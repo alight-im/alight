@@ -1,6 +1,7 @@
 // Runs TarwinPowerPorts' x64 terminal-power port on QEMU's q35 ACPI
-// machine, with the legacy and hardware-reduced sleeping-state ports
-// exercised in passive memory and the hardware-reduced port also exercised
+// machine, with the legacy and hardware-reduced sleeping-state ports and
+// the runtime fixed-event port exercised in passive memory and the
+// hardware-reduced port also exercised
 // through serial-port scratch registers before the terminal write. QEMU's
 // firmware facts are fixed by the machine model: PM1a
 // control is system-I/O port 0x604 with a 16-bit control register, its _S5
@@ -409,6 +410,209 @@ private func exerciseMemoryLegacySleep(
   return 0
 }
 
+/// Exercise the runtime fixed-event port in passive RAM. As with the
+/// sleeping-state accesses these are ordinary bytes rather than an SCI, so
+/// the probe can inspect the exact enable revisions, consumption ordering,
+/// trigger-dependent clear ordering, no-evidence answers and scan gaps
+/// without claiming interrupt hardware evidence.
+private func exerciseMemoryFixedEvents(
+  _ memory: UnsafeMutablePointer<UInt8>, physical: UInt64, virtual: UInt64
+) -> UInt64 {
+  var offset = 512
+  while offset < 768 {
+    unsafe memory[offset] = 0
+    offset += 1
+  }
+
+  guard
+    let eventA = x64ACPILegacyControlAccess(
+      space: 0, bitWidth: 32, bitOffset: 0, accessSize: 0,
+      address: physical + 512, mappedAddress: virtual + 512),
+    let eventB = x64ACPILegacyControlAccess(
+      space: 0, bitWidth: 32, bitOffset: 0, accessSize: 0,
+      address: physical + 528, mappedAddress: virtual + 528),
+    let events = X64ACPIPM1EventBlocks(pm1a: eventA, pm1b: eventB, byteLength: 4),
+    let gpeAccess = x64ACPICPEAccess(
+      space: 0, bitWidth: 32, bitOffset: 0, accessSize: 1,
+      address: physical + 544, mappedAddress: virtual + 544),
+    let gpe0 = X64ACPICPEBlock(access: gpeAccess, byteLength: 4),
+    let gpes = X64ACPICPEBlocks(gpe0: gpe0, gpe1: nil, gpe1Base: 0)
+  else { return 28 }
+  let port = X64ACPIFixedEventPort(events: events, gpes: gpes, la57: false)
+
+  // Runtime programming is a per-event read-modify-write in both PM1
+  // partitions: arming the sleep button preserves the power button enable,
+  // and disarming the power button preserves the sleep button enable.
+  write16LE(memory, at: 514, 0x0100)
+  write16LE(memory, at: 530, 0x0100)
+  guard port.programFixedEvent(.sleepButton, armed: true),
+    read16LE(memory, at: 514) == 0x0300,
+    read16LE(memory, at: 530) == 0x0300,
+    port.programFixedEvent(.powerButton, armed: false),
+    read16LE(memory, at: 514) == 0x0200,
+    read16LE(memory, at: 530) == 0x0200
+  else { return 29 }
+
+  // Fixed-GPE runtime programming is equally narrow: one event's bit in one
+  // enable byte changes while the other seven sibling bits survive. Event
+  // sixteen is outside this machine's zero-based GPE0-only number space.
+  unsafe memory[546] = 0x02
+  guard port.programGPE(2, armed: true), unsafe memory[546] == 0x06,
+    port.programGPE(1, armed: false), unsafe memory[546] == 0x04,
+    !port.programGPE(16, armed: true), unsafe memory[546] == 0x04
+  else { return 29 }
+
+  // Dispatch fixed power and sleep button events in ascending bit order
+  // before the ascending GPE scan. Event one is edge triggered, so its
+  // passive status byte has already received the exact one-bit clear when
+  // its consume closure runs. Event nine is level triggered, so its byte is
+  // still the pending byte during consumption and receives the clear only
+  // afterwards.
+  write16LE(memory, at: 512, 0x0300)
+  write16LE(memory, at: 528, 0x0300)
+  write16LE(memory, at: 514, 0x0300)
+  write16LE(memory, at: 530, 0x0300)
+  unsafe memory[544] = 0xff
+  unsafe memory[545] = 0xff
+  unsafe memory[546] = 0x02
+  unsafe memory[547] = 0x02
+  var fixedCount = UInt8(0)
+  var firstFixed = UInt8.max
+  var secondFixed = UInt8.max
+  var gpeCount = UInt8(0)
+  var firstGPE = UInt16.max
+  var secondGPE = UInt16.max
+  var edgeStatusDuring = UInt8(0)
+  var levelStatusDuring = UInt8(0)
+  var fixedBeforeGPE = false
+  let dispatch = port.dispatch(
+    edge: { $0 == 1 },
+    consumeFixed: { event in
+      if fixedCount == 0 {
+        firstFixed = event.rawValue
+      } else if fixedCount == 1 {
+        secondFixed = event.rawValue
+      }
+      fixedCount &+= 1
+    },
+    consumeGPE: { event in
+      if gpeCount == 0 {
+        firstGPE = event
+        edgeStatusDuring = unsafe memory[544]
+        fixedBeforeGPE = fixedCount == 2
+      } else if gpeCount == 1 {
+        secondGPE = event
+        levelStatusDuring = unsafe memory[545]
+      }
+      gpeCount &+= 1
+    })
+  guard dispatch.fixed.evidence,
+    dispatch.fixed.events == 0x0300,
+    dispatch.gpes?.eventsDispatched == 2,
+    dispatch.gpes?.gaps == 0,
+    fixedCount == 2, firstFixed == 8, secondFixed == 9,
+    gpeCount == 2, firstGPE == 1, secondGPE == 9,
+    fixedBeforeGPE,
+    edgeStatusDuring == 0x02, levelStatusDuring == 0xff,
+    unsafe memory[544] == 0x02, unsafe memory[545] == 0x02,
+    read16LE(memory, at: 512) == 0x0200,
+    read16LE(memory, at: 528) == 0x0200
+  else { return 30 }
+
+  // Firmware byte form uses two exact byte accesses for each complete PM1
+  // event register. The final passive bytes prove that both halves of the
+  // enable revision and of the per-event status clear were written.
+  guard
+    let byteEventA = x64ACPILegacyControlAccess(
+      space: 0, bitWidth: 32, bitOffset: 0, accessSize: 1,
+      address: physical + 640, mappedAddress: virtual + 640),
+    let byteEventB = x64ACPILegacyControlAccess(
+      space: 0, bitWidth: 32, bitOffset: 0, accessSize: 1,
+      address: physical + 656, mappedAddress: virtual + 656),
+    let byteEvents = X64ACPIPM1EventBlocks(
+      pm1a: byteEventA, pm1b: byteEventB, byteLength: 4)
+  else { return 31 }
+  let bytePort = X64ACPIFixedEventPort(events: byteEvents, gpes: nil, la57: false)
+  write16LE(memory, at: 642, 0x0100)
+  write16LE(memory, at: 658, 0x0100)
+  guard bytePort.programFixedEvent(.sleepButton, armed: true),
+    unsafe memory[642] == 0x00, unsafe memory[643] == 0x03,
+    unsafe memory[658] == 0x00, unsafe memory[659] == 0x03
+  else { return 31 }
+  write16LE(memory, at: 640, 0x0200)
+  write16LE(memory, at: 656, 0x0200)
+  var byteConsumed = UInt8(0)
+  let byteDispatch = bytePort.dispatch(
+    edge: { _ in false },
+    consumeFixed: { event in
+      if event == .sleepButton { byteConsumed &+= 1 }
+    },
+    consumeGPE: { _ in })
+  guard byteDispatch.fixed.evidence,
+    byteDispatch.fixed.events == x64acpiPM1SleepButtonStatusBit,
+    byteDispatch.gpes == nil, byteConsumed == 1,
+    unsafe memory[640] == 0x00, unsafe memory[641] == 0x02,
+    unsafe memory[656] == 0x00, unsafe memory[657] == 0x02
+  else { return 31 }
+
+  // A five-level-only fixed-register mapping is not readable or writable on
+  // this four-level machine. Programming refuses before the read-modify-
+  // write and dispatch reports absent fixed evidence rather than treating
+  // the missing bytes as zero.
+  let la57OnlyEventMapping = UInt64(0xff80) << 48
+    | ((physical + 576) & 0xfff)
+  let invalidEventA = X64ACPILegacyControlAccess.memory(
+    physical: physical + 576, mapped: la57OnlyEventMapping, accessBytes: 2)
+  guard
+    let invalidEvents = X64ACPIPM1EventBlocks(
+      pm1a: invalidEventA, pm1b: nil, byteLength: 4)
+  else { return 32 }
+  write16LE(memory, at: 576, 0x0100)
+  write16LE(memory, at: 578, 0x0100)
+  let invalidPort = X64ACPIFixedEventPort(events: invalidEvents, gpes: nil, la57: false)
+  var invalidConsumed = UInt8(0)
+  let invalidDispatch = invalidPort.dispatch(
+    edge: { _ in false },
+    consumeFixed: { _ in invalidConsumed &+= 1 },
+    consumeGPE: { _ in })
+  guard !invalidPort.programFixedEvent(.powerButton, armed: true),
+    read16LE(memory, at: 578) == 0x0100,
+    !invalidDispatch.fixed.evidence, invalidDispatch.fixed.events == 0,
+    invalidConsumed == 0
+  else { return 32 }
+
+  // GPE scan gaps are exact byte evidence: both byte positions of this
+  // invalid two-byte-half block are gaps, nothing is consumed and the fixed
+  // half of the same assertion still dispatches normally.
+  let la57OnlyDispatchGpeMapping = UInt64(0xff80) << 48
+    | ((physical + 592) & 0xfff)
+  guard
+    let invalidGpeAccess = x64ACPICPEAccess(
+      space: 0, bitWidth: 32, bitOffset: 0, accessSize: 1,
+      address: physical + 592, mappedAddress: la57OnlyDispatchGpeMapping),
+    let invalidGpe0 = X64ACPICPEBlock(access: invalidGpeAccess, byteLength: 4),
+    let invalidGpes = X64ACPICPEBlocks(gpe0: invalidGpe0, gpe1: nil, gpe1Base: 0)
+  else { return 33 }
+  write16LE(memory, at: 512, 0x0100)
+  write16LE(memory, at: 528, 0x0100)
+  write16LE(memory, at: 514, 0x0100)
+  write16LE(memory, at: 530, 0x0100)
+  let gapPort = X64ACPIFixedEventPort(events: events, gpes: invalidGpes, la57: false)
+  var gapFixed = UInt8(0)
+  var gapGPE = UInt8(0)
+  let gapDispatch = gapPort.dispatch(
+    edge: { _ in false },
+    consumeFixed: { _ in gapFixed &+= 1 },
+    consumeGPE: { _ in gapGPE &+= 1 })
+  guard gapDispatch.fixed.evidence,
+    gapDispatch.fixed.events == x64acpiPM1PowerButtonStatusBit,
+    gapDispatch.gpes?.eventsDispatched == 0,
+    gapDispatch.gpes?.gaps == 2,
+    gapFixed == 1, gapGPE == 0
+  else { return 33 }
+  return 0
+}
+
 /// Exercise the hardware-reduced sleeping-state port's system-I/O access
 /// path through the scratch registers of the probe's two 16550 serial ports.
 /// The scratch register is a plain byte store, not ACPI sleep hardware: this
@@ -533,6 +737,8 @@ public func probeMain() -> UInt64 {
     guard memoryResult == 0 else { return memoryResult }
     let legacySleepResult = exerciseMemoryLegacySleep(memory, physical: physical, virtual: virtual)
     guard legacySleepResult == 0 else { return legacySleepResult }
+    let fixedEventResult = exerciseMemoryFixedEvents(memory, physical: physical, virtual: virtual)
+    guard fixedEventResult == 0 else { return fixedEventResult }
     let ioSleepResult = exerciseIOHardwareReducedSleep()
     guard ioSleepResult == 0 else { return ioSleepResult }
 

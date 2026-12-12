@@ -756,3 +756,37 @@ public func acpiConsoleButtonProfile(
     ? 1 : 0
   return total
 }
+
+// Instantiates GPE event-method scanning, exact-space lookup and invocation
+// in the same embedded object profile. Namespace interpretation remains cold
+// boot work; the published rows are the fixed evidence later dispatch uses.
+public func acpiGPEEventProfile(
+  _ host: ProfileHost, _ table: UnsafeRawPointer, _ length: Int,
+  _ events: UnsafeMutablePointer<AcpiGPEEventMethod>, _ eventCount: Int
+) -> Int {
+  var acpi = AcpiInterpreter(host: host)
+  guard acpi.load(PinnedTable(bytes: UnsafeRawBufferPointer(start: table, count: length))) == nil
+  else { return 0 }
+  let eventBuffer = UnsafeMutableBufferPointer(start: events, count: eventCount)
+  guard case .success(let count) = acpiGPEEventMethods(&acpi, events: eventBuffer), count != 0
+  else { return 0 }
+  let rows = UnsafeBufferPointer(eventBuffer)
+  guard let event = acpiGPEEventMethod(
+    in: rows, count: count, event: events[0].event, space: events[0].space)
+  else { return count }
+  var total = count + Int(event.event) + (event.trigger == .edge ? 1 : 0)
+  if case .success = acpiInvokeGPEEvent(&acpi, event: event) { total += 1 }
+
+  let wakeStorage = UnsafeMutableBufferPointer<AcpiGPEWakeMethod>.allocate(capacity: 8)
+  defer { wakeStorage.deallocate() }
+  if case .success(let wakeCount) = acpiGPEWakeMethods(&acpi, methods: wakeStorage), wakeCount != 0 {
+    let wakeRows = UnsafeBufferPointer(wakeStorage)
+    if let wake = acpiGPEWakeMethod(
+      in: wakeRows, count: wakeCount, event: wakeStorage[0].event, space: wakeStorage[0].space)
+    {
+      total += Int(wake.event)
+      if case .success = acpiInvokeGPEWakeMethod(&acpi, method: wake) { total += 1 }
+    }
+  }
+  return total
+}

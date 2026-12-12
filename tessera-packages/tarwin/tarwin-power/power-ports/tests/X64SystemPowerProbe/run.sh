@@ -7,7 +7,8 @@
 # false answers, malformed firmware evidence is refused and the port's
 # memory-mapped access forms perform exact validated MMIO in passive probe
 # memory, including the legacy sleeping-state port's exact preparation,
-# entry, readback and clear bytes in word and byte form, the hardware-reduced
+# entry, readback and clear bytes in word and byte form, the runtime
+# fixed-event port's exact programming and dispatch bytes, the hardware-reduced
 # sleeping-state port's exact bytes in memory and through the scratch
 # registers of the machine's two serial ports, and no-store refusal when a
 # five-level-only canonical address is offered as the kernel mapping on this
@@ -63,4 +64,4 @@ run_probe "$out/x64-system-power-off-probe.elf" poweroff power-off-word
 run_probe "$out/x64-system-power-off-byte-probe.elf" poweroff-byte power-off-byte
 run_probe "$out/x64-system-power-restart-probe.elf" restart restart
 
-echo "x64 system power port: ACPI pre-effect validation, memory-mapped terminal and legacy/hardware-reduced sleep access, exact q35 byte/word S5 and reset writes and terminal machine effect passed"
+echo "x64 system power port: ACPI pre-effect validation, memory-mapped terminal, legacy/hardware-reduced sleep and fixed-event access, exact q35 byte/word S5 and reset writes and terminal machine effect passed"
