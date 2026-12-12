@@ -534,8 +534,12 @@ private func parseTrainPackage(path: String) throws -> ParsedArchive {
   let parsed = headerData.withUnsafeBytes {
     bytes -> (UInt64, UInt64, UInt8, UInt8, UInt8, UInt64, Digest256) in
     let formatVersion = readWord(bytes, at: 4, count: 4)
+    // Bytes 19...23 are the fixed header layout's zero padding between the
+    // train fields and the security version; a canonical archive carries
+    // nothing there.
     guard bytes[0] == 0x54, bytes[1] == 0x50, bytes[2] == 0x4B, bytes[3] == 0x31,
-      formatVersion == 1 || formatVersion == 2
+      formatVersion == 1 || formatVersion == 2,
+      bytes[19] == 0, bytes[20] == 0, bytes[21] == 0, bytes[22] == 0, bytes[23] == 0
     else { return (0, 0, 0, 0, 0, 0, .zero) }
     return (
       readWord(bytes, at: 8, count: 8), formatVersion, bytes[16], bytes[17], bytes[18],

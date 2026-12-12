@@ -4,16 +4,15 @@
 // completion tickets and a bounded transient inventory, TPM-controlled
 // entropy, exact fractional monotonic clock evidence with provision-authorized
 // clock setting and rate control, permanent-hierarchy authorization rotation,
-// capability discovery, self-test
-// evidence, machine-provisioned persistent attestation keys with exact
-// TPM2_ReadPublic, TPM2_Certify, TPM2_GetTime, TPM2_Quote and TPM2_NV_Certify
-// evidence, and the
-// ordinary/counter/bits/extend NV commands used by
-// Tarwin's boot chain, including authorized read/write locking and exact
-// reset-boundary NV behavior. Unsupported TPM commands
-// receive the architectural TPM_RC_COMMAND_CODE rather than being
-// approximated. Host entropy, monotonic time, attestation-key custody,
-// initial platform authorization and NV authorization values are machine
+// dictionary-attack protection with powered-time self-healing, capability
+// discovery, self-test evidence, machine-provisioned persistent attestation
+// keys with exact TPM2_ReadPublic, TPM2_Certify, TPM2_GetTime, TPM2_Quote and
+// TPM2_NV_Certify evidence, and the ordinary/counter/bits/extend NV commands
+// used by Tarwin's boot chain, including authorized read/write locking and
+// exact reset-boundary NV behavior. Unsupported TPM commands receive the
+// architectural TPM_RC_COMMAND_CODE rather than being approximated. Host
+// entropy, monotonic time, attestation-key custody, initial platform
+// authorization and NV authorization values are machine
 // inputs; the device never synthesizes any of them.
 
 public protocol VirtualTPMEntropySource: AnyObject {
@@ -460,6 +459,8 @@ public struct VirtualTPM {
   private static let rcSize: UInt32 = 0x95
   private static let rcInsufficient: UInt32 = 0x9a
   private static let rcObjectMemory: UInt32 = 0x902
+  private static let rcLockout: UInt32 = 0x921
+  private static let objectNoDA: UInt32 = 0x400
 
   private let entropy: any VirtualTPMEntropySource
   private let clock: any VirtualTPMClockSource
@@ -525,6 +526,40 @@ public struct VirtualTPM {
   /// `VirtualTPMSequence.slotCount`; empty at construction, at every reset
   /// boundary and after every Shutdown.
   private var sequences: [UInt32: VirtualTPMSequence] = [:]
+  /// Dictionary-attack state is persistent machine state, exactly as the
+  /// reference profile's manufacturing defaults: three unexpired failures,
+  /// one thousand seconds per self-healing step and one thousand seconds of
+  /// lockoutAuth recovery. `failedTries` counts authorization failures of
+  /// objects and NV indexes whose noDA/NO_DA attribute is clear. PCRs,
+  /// sequences and permanent entities other than TPM_RH_LOCKOUT are exempt.
+  /// The timers use the powered-time lane formed by TPMS_TIME_INFO.time plus
+  /// the orderly-reset offset below. Unlike TPMS_CLOCK_INFO.clock, that lane
+  /// cannot be moved by ClockSet; unlike uptime alone, an orderly reset can
+  /// carry already accumulated continuous-power time forward. It is not wall
+  /// time and does not advance while a snapshot or migration has the chip
+  /// stopped, which is the continuous-power interval the architecture means.
+  private var dictionaryAttackFailedTries: UInt32 = 0
+  private var dictionaryAttackMaxTries: UInt32 = 3
+  private var dictionaryAttackRecoveryTime: UInt32 = 1000
+  private var dictionaryAttackLockoutRecovery: UInt32 = 1000
+  private var dictionaryAttackLockoutAuthEnabled = true
+  private var dictionaryAttackSelfHealMilliseconds: UInt64 = 0
+  private var dictionaryAttackLockoutMilliseconds: UInt64 = 0
+  /// Powered time accumulated before the current uptime lane. A non-orderly
+  /// reset discards it, while an orderly reset carries it exactly as the
+  /// reference implementation's subtraction of the Shutdown STATE/CLEAR time
+  /// from its DA timer anchors does.
+  private var poweredTimeOffsetMilliseconds: UInt64 = 0
+  /// Powered time at the successful Shutdown that produced the current
+  /// orderly indication. The reference carries only that saved Time value
+  /// across reset, not any read-only interval that elapsed after Shutdown.
+  private var orderlyShutdownPoweredMilliseconds: UInt64 = 0
+  /// The persistent orderly-shutdown indication. Manufacturing starts in the
+  /// architectural Shutdown(CLEAR) state; the first successful Startup
+  /// consumes it and every later power cycle without a new orderly Shutdown
+  /// is a DA failure at Startup. Commands that make volatile state diverge
+  /// from the state Shutdown saved clear the indication again.
+  private var orderlyShutdownMode: UInt16? = 0
 
   /// `indexes` are the complete persistent NV inventory for this VM image.
   /// `entropy` and `clock` are VM-scoped machine inputs: entropy supplies all
@@ -759,6 +794,9 @@ public struct VirtualTPM {
   private func nvCredentialValid(
     _ index: VirtualTPMNVIndex, authHandle: UInt64, password: [UInt8], write: Bool
   ) -> Bool {
+    if nvSubjectToDictionaryAttack(index, authHandle: authHandle), dictionaryAttackLocked() {
+      return false
+    }
     if authHandle == UInt64(index.index) {
       let authorizationBit = write ? VirtualTPMNVIndex.authWrite : VirtualTPMNVIndex.authRead
       return index.attributes & authorizationBit != 0 && index.authorizationMatches(password)
@@ -775,17 +813,21 @@ public struct VirtualTPM {
   /// The response for a password that does not prove the named NV entity.
   /// An index without the operation's AUTH bit has no usable authValue, a
   /// format-zero unnumbered response. Permanent hierarchies are DA-exempt;
-  /// an NV index is not when its TPMA_NV_NO_DA bit is clear, so its failed
-  /// authorization is the architectural AUTH_FAIL rather than BAD_AUTH. This
-  /// device does not implement lockout timing, but it must not confuse a
-  /// credential mismatch with valid-but-insufficient NV authorization.
-  private func nvCredentialFailure(
-    _ index: VirtualTPMNVIndex, authHandle: UInt64, write: Bool, session number: UInt32 = 1
+  /// an NV index is not when its TPMA_NV_NO_DA bit is clear. Its failed
+  /// authorization increments the unexpired failure counter and is therefore
+  /// the architectural AUTH_FAIL rather than BAD_AUTH; once the counter is at
+  /// maxTries, even a correct authValue is refused before comparison with
+  /// LOCKOUT and the failure count does not increase again.
+  private mutating func nvCredentialFailure(
+    _ index: VirtualTPMNVIndex, authHandle: UInt64, write: Bool, session number: UInt32 = 1,
+    countFailure: Bool = true
   ) -> UInt32 {
     if authHandle == UInt64(index.index) {
       let authorizationBit = write ? VirtualTPMNVIndex.authWrite : VirtualTPMNVIndex.authRead
       guard index.attributes & authorizationBit != 0 else { return Self.rcAuthUnavailable }
       guard index.attributes & VirtualTPMNVIndex.noDA != 0 else {
+        guard !dictionaryAttackLocked() else { return Self.sessionError(Self.rcLockout, number) }
+        if countFailure { registerDictionaryAttackFailure(lockout: false) }
         return Self.sessionError(Self.rcAuthFail, number)
       }
     }
@@ -848,6 +890,7 @@ public struct VirtualTPM {
     else { return Self.failure(Self.parameterError(Self.rcSize, 1)) }
     if rawPcr != nullHandle {
       extendOnePcr(Int(rawPcr), digest: Array(command[(session.end + 6)..<(session.end + 38)]))
+      invalidateOrderlyShutdown()
     }
     return Self.success(tag: 0x8002, body: [], sessions: true)
   }
@@ -878,7 +921,10 @@ public struct VirtualTPM {
     else { return Self.failure(Self.parameterError(Self.rcSize, 1)) }
     let event = Array(command[(session.end + 2)..<command.count])
     let digest = TPM2SHA256.hash(event)
-    if rawPcr != nullHandle { extendOnePcr(Int(rawPcr), digest: digest) }
+    if rawPcr != nullHandle {
+      extendOnePcr(Int(rawPcr), digest: digest)
+      invalidateOrderlyShutdown()
+    }
     var body: [UInt8] = []
     tpmAppendBE(&body, 1, 4)
     tpmAppendBE(&body, 0x000b, 2)
@@ -906,6 +952,7 @@ public struct VirtualTPM {
     }
     pcrs[Int(rawPcr)] = [UInt8](repeating: 0, count: 32)
     pcrUpdateCounter &+= 1
+    invalidateOrderlyShutdown()
     return Self.success(tag: 0x8002, body: [], sessions: true)
   }
 
@@ -1344,6 +1391,134 @@ public struct VirtualTPM {
     timeAnchorNanoseconds = max(now, timeAnchorNanoseconds)
   }
 
+  /// Bring lazy dictionary-attack time forward to the same instant as the TPM
+  /// clocks. There is no separate timer lane in the synchronous device model;
+  /// the next command observes exactly the state a continuously powered chip
+  /// would have reached at that time. As in the reference implementation,
+  /// recoveryTime zero clears ordinary DA failure count immediately while
+  /// lockoutRecovery zero leaves lockoutAuth disabled until Startup.
+  private var poweredTimeMilliseconds: UInt64 {
+    if poweredTimeOffsetMilliseconds > UInt64.max - timeLogicalMilliseconds { return UInt64.max }
+    return poweredTimeOffsetMilliseconds + timeLogicalMilliseconds
+  }
+
+  private mutating func integrateDictionaryAttack(now: UInt64) {
+    integrateClocks(now: now)
+    let poweredTime = poweredTimeMilliseconds
+    if dictionaryAttackFailedTries != 0 {
+      if dictionaryAttackRecoveryTime == 0 {
+        dictionaryAttackFailedTries = 0
+      } else {
+        let interval = UInt64(dictionaryAttackRecoveryTime) * 1000
+        if poweredTime >= dictionaryAttackSelfHealMilliseconds {
+          let elapsed = poweredTime - dictionaryAttackSelfHealMilliseconds
+          let intervals = elapsed / interval
+          if intervals != 0 {
+            if UInt64(dictionaryAttackFailedTries) <= intervals {
+              dictionaryAttackFailedTries = 0
+            } else {
+              dictionaryAttackFailedTries -= UInt32(intervals)
+            }
+            dictionaryAttackSelfHealMilliseconds += intervals * interval
+          }
+        }
+      }
+    }
+    if !dictionaryAttackLockoutAuthEnabled, dictionaryAttackLockoutRecovery != 0 {
+      let interval = UInt64(dictionaryAttackLockoutRecovery) * 1000
+      if poweredTime >= dictionaryAttackLockoutMilliseconds,
+        poweredTime - dictionaryAttackLockoutMilliseconds >= interval
+      {
+        dictionaryAttackLockoutAuthEnabled = true
+      }
+    }
+  }
+
+  /// The ordinary DA-lockout predicate. maxTries zero is deliberately not a
+  /// disable value: the architecture makes it lock every DA-protected entity.
+  private func dictionaryAttackLocked() -> Bool {
+    dictionaryAttackFailedTries >= dictionaryAttackMaxTries
+  }
+
+  /// Register the only two kinds of authValue failure that have DA side
+  /// effects in this password-session profile. An ordinary protected entity
+  /// restarts the self-healing interval; TPM_RH_LOCKOUT instead disables
+  /// lockoutAuth for its own recovery interval. Both failures still return
+  /// TPM_RC_AUTH_FAIL for the command that caused them.
+  private mutating func registerDictionaryAttackFailure(lockout: Bool) {
+    if lockout {
+      dictionaryAttackLockoutAuthEnabled = false
+      dictionaryAttackLockoutMilliseconds = poweredTimeMilliseconds
+    } else {
+      if dictionaryAttackRecoveryTime != 0,
+        dictionaryAttackFailedTries < dictionaryAttackMaxTries
+      {
+        dictionaryAttackFailedTries += 1
+      }
+      dictionaryAttackSelfHealMilliseconds = poweredTimeMilliseconds
+    }
+  }
+
+  private func nvSubjectToDictionaryAttack(_ index: VirtualTPMNVIndex, authHandle: UInt64) -> Bool {
+    authHandle == UInt64(index.index) && index.attributes & VirtualTPMNVIndex.noDA == 0
+  }
+
+  private func attestationSubjectToDictionaryAttack(
+    _ key: VirtualTPMProvisionedAttestationKey?
+  ) -> Bool {
+    guard let key else { return false }
+    return (tpmBE(key.publicArea, 4, 4) ?? 0) & UInt64(Self.objectNoDA) == 0
+  }
+
+  /// Password validation for an attestation object or TPM_RH_NULL. While
+  /// ordinary DA lockout is active the authValue of a protected object is not
+  /// even compared; the caller's failure path reports LOCKOUT.
+  private func attestationCredentialValid(
+    _ key: VirtualTPMProvisionedAttestationKey?, password: [UInt8]
+  ) -> Bool {
+    if attestationSubjectToDictionaryAttack(key), dictionaryAttackLocked() { return false }
+    return tpmEqualSecret(password, key?.authorization ?? [])
+  }
+
+  /// The response for a bad lockoutAuth value, or for any use of lockoutAuth
+  /// while its own recovery lockout is active. The lockout special case is
+  /// independent of the ordinary failedTries lockout so that the recovery
+  /// commands remain usable when DA protection is doing its ordinary work.
+  private mutating func lockoutCredentialFailure(session number: UInt32) -> UInt32 {
+    guard dictionaryAttackLockoutAuthEnabled else {
+      return Self.sessionError(Self.rcLockout, number)
+    }
+    registerDictionaryAttackFailure(lockout: true)
+    return Self.sessionError(Self.rcAuthFail, number)
+  }
+
+  private func lockoutCredentialLocked() -> Bool {
+    !dictionaryAttackLockoutAuthEnabled
+  }
+
+  /// A successful mutation of state that Shutdown(CLEAR/STATE) accounted
+  /// for makes the previously recorded orderly shutdown inapplicable to the
+  /// next power cycle. The failed paths of write-nothing commands do not
+  /// reach this helper.
+  private mutating func invalidateOrderlyShutdown() {
+    orderlyShutdownMode = nil
+    orderlyShutdownPoweredMilliseconds = 0
+  }
+
+  /// The response for an attestation object's bad authValue. TPM_RH_NULL is
+  /// a permanent entity and therefore DA-exempt, as is a provisioned object
+  /// whose TPMA_OBJECT.noDA bit is set.
+  private mutating func attestationCredentialFailure(
+    _ key: VirtualTPMProvisionedAttestationKey?, session number: UInt32
+  ) -> UInt32 {
+    guard attestationSubjectToDictionaryAttack(key) else {
+      return Self.sessionError(Self.rcBadAuth, number)
+    }
+    guard !dictionaryAttackLocked() else { return Self.sessionError(Self.rcLockout, number) }
+    registerDictionaryAttackFailure(lockout: false)
+    return Self.sessionError(Self.rcAuthFail, number)
+  }
+
   /// TPM2_ClockRead. The response is the architectural TPMS_TIME_INFO:
   /// uptime since the _TPM_Init power/reset boundary first, then
   /// TPMS_CLOCK_INFO's powered clock, reset/restart counters and safe
@@ -1410,7 +1585,13 @@ public struct VirtualTPM {
     guard let current = hierarchyCredential(authHandle) else {
       return Self.failure(Self.handleError(Self.rcHandle, 1))
     }
+    if authHandle == 0x4000_000a, lockoutCredentialLocked() {
+      return Self.failure(Self.sessionError(Self.rcLockout, 1))
+    }
     guard tpmEqualSecret(session.password, current) else {
+      if authHandle == 0x4000_000a {
+        return Self.failure(lockoutCredentialFailure(session: 1))
+      }
       return Self.failure(Self.sessionError(Self.rcBadAuth, 1))
     }
     let replacement = Array(command[(session.end + 2)..<command.count])
@@ -1421,6 +1602,77 @@ public struct VirtualTPM {
     case 0x4000_000c: platformAuthorization = replacement
     default: break
     }
+    // PlatformAuth is state-clear hierarchy state in the reference model;
+    // the other hierarchy authValues are synchronous persistent NV updates.
+    if authHandle == 0x4000_000c { invalidateOrderlyShutdown() }
+    return Self.success(tag: 0x8002, body: [], sessions: true)
+  }
+
+  /// Parse the one lockoutAuth password session shared by the two dictionary
+  /// attack control commands. Authorization follows the generic lockout
+  /// entity rule rather than ordinary DA-lockout rule: while a prior bad
+  /// lockoutAuth is still inside lockoutRecovery, even the correct value is
+  /// refused with LOCKOUT; a bad value while enabled disables it again and
+  /// returns AUTH_FAIL.
+  private mutating func lockoutAuthorizedCommand(_ command: [UInt8], parameterBytes: Int)
+    -> VirtualTPMProvisionedParse
+  {
+    guard command.count >= 23, let authHandle = tpmBE(command, 10, 4) else {
+      return .failure(Self.rcInsufficient)
+    }
+    let session: VirtualTPMPasswordSession
+    switch Self.passwordSession(command, sizeAt: 14) {
+    case .failure(let code): return .failure(code)
+    case .success(let value): session = value
+    }
+    guard session.end + parameterBytes == command.count else {
+      return .failure(Self.parameterError(Self.rcSize, 1))
+    }
+    guard authHandle == 0x4000_000a else { return .failure(Self.handleError(Self.rcHandle, 1)) }
+    guard !lockoutCredentialLocked() else {
+      return .failure(Self.sessionError(Self.rcLockout, 1))
+    }
+    guard tpmEqualSecret(session.password, lockoutAuthorization) else {
+      return .failure(lockoutCredentialFailure(session: 1))
+    }
+    return .success(session.end)
+  }
+
+  /// TPM2_DictionaryAttackLockReset. Properly authorized lockoutAuth clears
+  /// the ordinary authorization-failure count atomically. It intentionally
+  /// does not alter maxTries or either recovery interval, nor does it bypass
+  /// the separate lockoutAuth failure throttle that gates the command itself.
+  private mutating func dictionaryAttackLockReset(_ command: [UInt8]) -> [UInt8] {
+    switch lockoutAuthorizedCommand(command, parameterBytes: 0) {
+    case .failure(let code): return Self.failure(code)
+    case .success:
+      dictionaryAttackFailedTries = 0
+      dictionaryAttackSelfHealMilliseconds = poweredTimeMilliseconds
+      return Self.success(tag: 0x8002, body: [], sessions: true)
+    }
+  }
+
+  /// TPM2_DictionaryAttackParameters. The three intervals and threshold are
+  /// persistent whole seconds exactly as marshalled. Following the current
+  /// TPM 2.0 errata embodied in the reference implementation, changing the
+  /// parameters does not itself clear failedTries: lowering maxTries at or
+  /// below the existing count may put the TPM directly into ordinary DA
+  /// lockout. recoveryTime zero disables future ordinary failure accounting
+  /// and the lazy self-healing step clears any existing count; maxTries zero
+  /// instead locks every DA-protected entity.
+  private mutating func dictionaryAttackParameters(_ command: [UInt8]) -> [UInt8] {
+    let parameterStart: Int
+    switch lockoutAuthorizedCommand(command, parameterBytes: 12) {
+    case .failure(let code): return Self.failure(code)
+    case .success(let value): parameterStart = value
+    }
+    guard let newMaxTries = tpmBE(command, parameterStart, 4),
+      let newRecoveryTime = tpmBE(command, parameterStart + 4, 4),
+      let newLockoutRecovery = tpmBE(command, parameterStart + 8, 4)
+    else { return Self.failure(Self.rcInsufficient) }
+    dictionaryAttackMaxTries = UInt32(newMaxTries)
+    dictionaryAttackRecoveryTime = UInt32(newRecoveryTime)
+    dictionaryAttackLockoutRecovery = UInt32(newLockoutRecovery)
     return Self.success(tag: 0x8002, body: [], sessions: true)
   }
 
@@ -1819,6 +2071,10 @@ public struct VirtualTPM {
     tpmAppendBE(&body, UInt64(attestation.count), 2)
     body.append(contentsOf: attestation)
     body.append(contentsOf: signature)
+    // Attestation publishes the clock state outside the chip. If this
+    // happens after Shutdown, the saved orderly state no longer represents
+    // what the guest can prove happened before power loss.
+    invalidateOrderlyShutdown()
     return Self.success(tag: 0x8002, body: body, sessions: true, sessionCount: sessionCount)
   }
 
@@ -1870,11 +2126,11 @@ public struct VirtualTPM {
     case .failure(let code): return Self.failure(code)
     case .success(let value): sessions = value
     }
-    guard tpmEqualSecret(sessions.first.password, object.authorization) else {
-      return Self.failure(Self.sessionError(Self.rcBadAuth, 1))
+    guard attestationCredentialValid(object, password: sessions.first.password) else {
+      return Self.failure(attestationCredentialFailure(object, session: 1))
     }
-    guard tpmEqualSecret(sessions.second.password, signer?.authorization ?? []) else {
-      return Self.failure(Self.sessionError(Self.rcBadAuth, 2))
+    guard attestationCredentialValid(signer, password: sessions.second.password) else {
+      return Self.failure(attestationCredentialFailure(signer, session: 2))
     }
 
     var position = sessions.end
@@ -1938,8 +2194,8 @@ public struct VirtualTPM {
     guard tpmEqualSecret(sessions.first.password, endorsementAuthorization) else {
       return Self.failure(Self.sessionError(Self.rcBadAuth, 1))
     }
-    guard tpmEqualSecret(sessions.second.password, signer?.authorization ?? []) else {
-      return Self.failure(Self.sessionError(Self.rcBadAuth, 2))
+    guard attestationCredentialValid(signer, password: sessions.second.password) else {
+      return Self.failure(attestationCredentialFailure(signer, session: 2))
     }
 
     var position = sessions.end
@@ -2006,8 +2262,8 @@ public struct VirtualTPM {
     case .failure(let code): return Self.failure(code)
     case .success(let value): session = value
     }
-    guard tpmEqualSecret(session.password, key?.authorization ?? []) else {
-      return Self.failure(Self.sessionError(Self.rcBadAuth, 1))
+    guard attestationCredentialValid(key, password: session.password) else {
+      return Self.failure(attestationCredentialFailure(key, session: 1))
     }
 
     var position = session.end
@@ -2193,7 +2449,9 @@ public struct VirtualTPM {
         (0x132, 0x0040_0000 | (1 << 25)),
         (0x134, 0x0040_0000 | (2 << 25)), (0x135, 0x0040_0000 | (2 << 25)),
         (0x136, 0x0040_0000 | (2 << 25)), (0x137, 0x0040_0000 | (2 << 25)),
-        (0x138, 0x0040_0000 | (2 << 25)), (0x13c, 1 << 25), (0x13d, 1 << 25),
+        (0x138, 0x0040_0000 | (2 << 25)),
+        (0x139, 0x0040_0000 | (1 << 25)), (0x13a, 0x0040_0000 | (1 << 25)),
+        (0x13c, 1 << 25), (0x13d, 1 << 25),
         (0x13e, 1 << 25), (0x143, 0), (0x144, 0), (0x145, 0), (0x148, 2 << 25),
         (0x14c, 2 << 25), (0x14e, 2 << 25),
         (0x14f, 0x0040_0000 | (2 << 25)), (0x158, 1 << 25), (0x15c, 1 << 25),
@@ -2265,7 +2523,7 @@ public struct VirtualTPM {
         return out
       }
       return finishList(entries)
-    case 6:  // TPM_CAP_TPM_PROPERTIES, fixed group.
+    case 6:  // TPM_CAP_TPM_PROPERTIES: the fixed and implemented variable groups.
       let fixed: UInt32 = 0x100
       // The fixed capability is the architectural publication of the same
       // vendor firmware evidence that attestation carries in
@@ -2273,7 +2531,7 @@ public struct VirtualTPM {
       // compile-time version with its own identity.
       let firmwareVersion1 = UInt32(truncatingIfNeeded: firmwareVersion >> 32)
       let firmwareVersion2 = UInt32(truncatingIfNeeded: firmwareVersion)
-      let values: [(UInt32, UInt32)] = [
+      var values: [(UInt32, UInt32)] = [
         (fixed, 0x322e_3000), (fixed + 1, 0), (fixed + 2, 159),
         (fixed + 3, 312), (fixed + 4, 2019), (fixed + 5, 0x5456_4d4d),
         (fixed + 6, 0x5456_4d4d), (fixed + 7, 0), (fixed + 8, 0), (fixed + 9, 0),
@@ -2296,6 +2554,19 @@ public struct VirtualTPM {
         (fixed + 39, 0), (fixed + 40, 0), (fixed + 41, 34), (fixed + 42, 34),
         (fixed + 43, 0), (fixed + 44, UInt32(Self.nvBufferLimit)), (fixed + 45, 0),
         (fixed + 46, 1024),
+      ]
+      // PT_VAR + 14...18 are the live dictionary-attack parameters. They are
+      // variable properties rather than machine-input constants because bad
+      // authValues, self-healing and the two lockout control commands change
+      // them. This profile still has no NV write rate limiting, so its write
+      // recovery property is architecturally zero.
+      let variable: UInt32 = 0x200
+      values += [
+        (variable + 14, dictionaryAttackFailedTries),
+        (variable + 15, dictionaryAttackMaxTries),
+        (variable + 16, dictionaryAttackRecoveryTime),
+        (variable + 17, dictionaryAttackLockoutRecovery),
+        (variable + 18, 0),
       ]
       let entries = values.filter { $0.0 >= property }.map {
         capabilityEntry(property: $0.0, value: $0.1)
@@ -2336,8 +2607,8 @@ public struct VirtualTPM {
     case .failure(let code): return Self.failure(code)
     case .success(let value): sessions = value
     }
-    guard tpmEqualSecret(sessions.first.password, signer?.authorization ?? []) else {
-      return Self.failure(Self.sessionError(Self.rcBadAuth, 1))
+    guard attestationCredentialValid(signer, password: sessions.first.password) else {
+      return Self.failure(attestationCredentialFailure(signer, session: 1))
     }
     guard nvCredentialValid(index, authHandle: authHandle, password: sessions.second.password, write: false)
     else {
@@ -2505,8 +2776,11 @@ public struct VirtualTPM {
     case .failure(let code): return Self.failure(code)
     case .success(let value): session = value
     }
-    guard session.end == command.count,
-      nvCredentialValid(index, authHandle: authHandle, password: session.password, write: true)
+    guard session.end == command.count else {
+      return Self.failure(nvCredentialFailure(
+        index, authHandle: authHandle, write: true, countFailure: false))
+    }
+    guard nvCredentialValid(index, authHandle: authHandle, password: session.password, write: true)
     else { return Self.failure(nvCredentialFailure(index, authHandle: authHandle, write: true)) }
     if index.attributes & VirtualTPMNVIndex.writeLocked != 0 { return Self.failure(Self.rcNVLocked) }
     guard nvAccessPermitted(index, authHandle: authHandle, write: true)
@@ -2534,8 +2808,11 @@ public struct VirtualTPM {
     case .failure(let code): return Self.failure(code)
     case .success(let value): session = value
     }
-    guard session.end + 8 == command.count,
-      nvCredentialValid(index, authHandle: authHandle, password: session.password, write: true)
+    guard session.end + 8 == command.count else {
+      return Self.failure(nvCredentialFailure(
+        index, authHandle: authHandle, write: true, countFailure: false))
+    }
+    guard nvCredentialValid(index, authHandle: authHandle, password: session.password, write: true)
     else { return Self.failure(nvCredentialFailure(index, authHandle: authHandle, write: true)) }
     if index.attributes & VirtualTPMNVIndex.writeLocked != 0 { return Self.failure(Self.rcNVLocked) }
     guard nvAccessPermitted(index, authHandle: authHandle, write: true)
@@ -2630,8 +2907,11 @@ public struct VirtualTPM {
     case .failure(let code): return Self.failure(code)
     case .success(let value): session = value
     }
-    guard session.end == command.count,
-      nvCredentialValid(index, authHandle: authHandle, password: session.password, write: write)
+    guard session.end == command.count else {
+      return Self.failure(nvCredentialFailure(
+        index, authHandle: authHandle, write: write, countFailure: false))
+    }
+    guard nvCredentialValid(index, authHandle: authHandle, password: session.password, write: write)
     else { return Self.failure(nvCredentialFailure(index, authHandle: authHandle, write: write)) }
     let lockBit = write ? VirtualTPMNVIndex.writeLocked : VirtualTPMNVIndex.readLocked
     if index.attributes & lockBit == 0 {
@@ -2735,6 +3015,23 @@ public struct VirtualTPM {
     out.put(counted: endorsementAuthorization)
     out.put(counted: platformAuthorization)
     out.put(counted: lockoutAuthorization)
+    // TVA2 extends the record with dictionary-attack state. It is separate
+    // from TVA1 so a record written before DA protection existed restores
+    // its counters and parameters at the reference manufacturing defaults,
+    // without confusing the FIFO transport bytes that follow the core record
+    // with this optional suffix.
+    out.bytes += [0x54, 0x56, 0x41, 0x32]
+    out.put(UInt64(dictionaryAttackFailedTries), 4)
+    out.put(UInt64(dictionaryAttackMaxTries), 4)
+    out.put(UInt64(dictionaryAttackRecoveryTime), 4)
+    out.put(UInt64(dictionaryAttackLockoutRecovery), 4)
+    out.put(dictionaryAttackLockoutAuthEnabled)
+    out.put(orderlyShutdownMode != nil)
+    out.put(UInt64(orderlyShutdownMode ?? 0), 2)
+    out.put(dictionaryAttackSelfHealMilliseconds, 8)
+    out.put(dictionaryAttackLockoutMilliseconds, 8)
+    out.put(poweredTimeOffsetMilliseconds, 8)
+    out.put(orderlyShutdownPoweredMilliseconds, 8)
   }
 
   /// Take a recorded state whole, or leave the TPM as it was: false for a
@@ -2839,6 +3136,47 @@ public struct VirtualTPM {
       recordedOwnerAuthorization.count <= 64, recordedEndorsementAuthorization.count <= 64,
       recordedPlatformAuthorization.count <= 64, recordedLockoutAuthorization.count <= 64
     else { return false }
+    // TVA2 is optional exactly for records written before dictionary-attack
+    // protection existed. StateReader is a value type, so probing a copy does
+    // not consume transport bytes from an old record; a transport active flag
+    // can never equal the marker's leading 'T'.
+    var recordedFailedTries: UInt32 = 0
+    var recordedMaxTries: UInt32 = 3
+    var recordedRecoveryTime: UInt32 = 1000
+    var recordedLockoutRecovery: UInt32 = 1000
+    var recordedLockoutAuthEnabled = true
+    // A pre-DA record cannot prove whether the power cycle it represents
+    // was orderly. Treat the missing evidence as non-orderly rather than
+    // manufacturing-fresh so upgrading cannot launder a power-failure count.
+    var recordedOrderlyShutdownMode: UInt16? = nil
+    var recordedSelfHealMilliseconds: UInt64 = 0
+    var recordedLockoutMilliseconds: UInt64 = 0
+    var recordedPoweredTimeOffsetMilliseconds: UInt64 = 0
+    var recordedOrderlyShutdownPoweredMilliseconds: UInt64 = 0
+    var extensionProbe = reader
+    if extensionProbe.take(4) == 0x3241_5654 {
+      reader = extensionProbe
+      recordedFailedTries = UInt32(reader.take(4))
+      recordedMaxTries = UInt32(reader.take(4))
+      recordedRecoveryTime = UInt32(reader.take(4))
+      recordedLockoutRecovery = UInt32(reader.take(4))
+      recordedLockoutAuthEnabled = reader.flag()
+      let hasOrderlyShutdown = reader.flag()
+      let orderlyShutdownValue = reader.take(2)
+      recordedOrderlyShutdownMode = hasOrderlyShutdown ? UInt16(orderlyShutdownValue) : nil
+      recordedSelfHealMilliseconds = reader.take(8)
+      recordedLockoutMilliseconds = reader.take(8)
+      recordedPoweredTimeOffsetMilliseconds = reader.take(8)
+      recordedOrderlyShutdownPoweredMilliseconds = reader.take(8)
+      let poweredTimeOverflow = recordedPoweredTimeOffsetMilliseconds > UInt64.max - recordedTime
+      let recordedPoweredTime = poweredTimeOverflow
+        ? UInt64.max : recordedPoweredTimeOffsetMilliseconds + recordedTime
+      guard !reader.failed,
+        recordedOrderlyShutdownMode == nil || recordedOrderlyShutdownMode! <= 1,
+        recordedOrderlyShutdownMode != nil || recordedOrderlyShutdownPoweredMilliseconds == 0,
+        recordedOrderlyShutdownPoweredMilliseconds <= recordedPoweredTime
+      else { return false }
+    }
     guard !reader.failed else { return false }
     initialized = wasInitialized
     tested = wasTested
@@ -2863,6 +3201,16 @@ public struct VirtualTPM {
     endorsementAuthorization = recordedEndorsementAuthorization
     platformAuthorization = recordedPlatformAuthorization
     lockoutAuthorization = recordedLockoutAuthorization
+    dictionaryAttackFailedTries = recordedFailedTries
+    dictionaryAttackMaxTries = recordedMaxTries
+    dictionaryAttackRecoveryTime = recordedRecoveryTime
+    dictionaryAttackLockoutRecovery = recordedLockoutRecovery
+    dictionaryAttackLockoutAuthEnabled = recordedLockoutAuthEnabled
+    orderlyShutdownMode = recordedOrderlyShutdownMode
+    dictionaryAttackSelfHealMilliseconds = recordedSelfHealMilliseconds
+    dictionaryAttackLockoutMilliseconds = recordedLockoutMilliseconds
+    poweredTimeOffsetMilliseconds = recordedPoweredTimeOffsetMilliseconds
+    orderlyShutdownPoweredMilliseconds = recordedOrderlyShutdownPoweredMilliseconds
     return true
   }
 
@@ -2874,6 +3222,7 @@ public struct VirtualTPM {
   /// here, before the following Startup, as the architecture's power/reset
   /// uptime does.
   public mutating func machineReset() {
+    let now = clock.monotonicNanoseconds()
     initialized = false
     tested = false
     // Volatile transient objects die at the power/reset boundary with the
@@ -2887,7 +3236,19 @@ public struct VirtualTPM {
     restartCount = 0
     timeLogicalMilliseconds = 0
     timeMillisecondFractionUnits = 0
-    timeAnchorNanoseconds = clock.monotonicNanoseconds()
+    timeAnchorNanoseconds = now
+    // Power interruption restarts continuous-time DA intervals rather than
+    // granting the already elapsed fractional interval credit. An orderly
+    // shutdown instead carries all accumulated powered time across the reset
+    // boundary by making it the offset of the new uptime lane. The persistent
+    // counters and parameters themselves survive either way.
+    if orderlyShutdownMode == nil {
+      poweredTimeOffsetMilliseconds = 0
+      dictionaryAttackSelfHealMilliseconds = 0
+      dictionaryAttackLockoutMilliseconds = 0
+    } else {
+      poweredTimeOffsetMilliseconds = orderlyShutdownPoweredMilliseconds
+    }
   }
 
   /// Execute one complete TPM command buffer. The result is always one complete
@@ -2906,6 +3267,14 @@ public struct VirtualTPM {
     }
     let code = UInt32(code64)
     let sessions = tag == 0x8002
+    let executionTimeNanoseconds = clock.monotonicNanoseconds()
+    // Time advances whether or not the next command is well formed once the
+    // TPM is started; pre-Startup commands stay in the architecture's dark
+    // interval. The TPM has no asynchronous lane of its own, so self-healing
+    // is integrated at the first command execution point that can observe it.
+    // Startup is the one special ordering case: the architecture accounts for
+    // the non-orderly power cycle before startup-time updating may heal it.
+    if initialized { integrateDictionaryAttack(now: executionTimeNanoseconds) }
     if code == 0x144 {  // TPM2_Startup
       guard !sessions else { return Self.failure(Self.rcAuthContext) }
       guard command.count == 12 else { return Self.failure(Self.rcCommandSize) }
@@ -2925,6 +3294,24 @@ public struct VirtualTPM {
         pcrs = saved
         restartCount &+= 1
       }
+      // Startup is where the architecture accounts for a power cycle that
+      // was not preceded by an orderly Shutdown still applicable to the
+      // current volatile state. Manufacturing's first Startup is orderly;
+      // each successful Startup then consumes the indication until a new
+      // Shutdown records it again.
+      if dictionaryAttackRecoveryTime != 0,
+        dictionaryAttackFailedTries < dictionaryAttackMaxTries,
+        orderlyShutdownMode == nil
+      {
+        dictionaryAttackFailedTries += 1
+      }
+      orderlyShutdownMode = nil
+      orderlyShutdownPoweredMilliseconds = 0
+      // A zero lockoutRecovery means lockoutAuth becomes usable only across
+      // the architectural reset-plus-Startup recovery boundary. With any
+      // nonzero interval its timed re-enable is the lazy self-healing step.
+      if dictionaryAttackLockoutRecovery == 0 { dictionaryAttackLockoutAuthEnabled = true }
+      integrateDictionaryAttack(now: executionTimeNanoseconds)
       initialized = true
       tested = false
       pcrUpdateCounter &+= 1
@@ -2951,6 +3338,8 @@ public struct VirtualTPM {
       // and context saving is outside this profile.
       savedPcrs = mode == 1 ? pcrs : nil
       sequences.removeAll()
+      orderlyShutdownMode = UInt16(mode)
+      orderlyShutdownPoweredMilliseconds = poweredTimeMilliseconds
       return Self.success(tag: tag, body: [], sessions: false)
     case 0x143:  // TPM2_SelfTest; the fixed profile has no deferred test state.
       guard !sessions else { return Self.failure(Self.rcAuthContext) }
@@ -3004,6 +3393,12 @@ public struct VirtualTPM {
     case 0x138:
       guard sessions else { return Self.failure(Self.rcAuthMissing) }
       return nvLock(command, write: true)
+    case 0x139:  // TPM2_DictionaryAttackLockReset
+      guard sessions else { return Self.failure(Self.rcAuthMissing) }
+      return dictionaryAttackLockReset(command)
+    case 0x13a:  // TPM2_DictionaryAttackParameters
+      guard sessions else { return Self.failure(Self.rcAuthMissing) }
+      return dictionaryAttackParameters(command)
     case 0x148:  // TPM2_Certify
       guard sessions else { return Self.failure(Self.rcAuthMissing) }
       return certify(command)

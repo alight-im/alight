@@ -462,6 +462,34 @@ final class TrainPackageArchiveTests: XCTestCase {
     }
   }
 
+  func testReservedHeaderPaddingIsRejected() throws {
+    let (root, _) = try makePublication()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let archive = FileManager.default.temporaryDirectory
+      .appendingPathComponent(UUID().uuidString).path
+    defer { try? FileManager.default.removeItem(atPath: archive) }
+    try packTrainPublication(directory: root.path, output: archive)
+
+    // The fixed header layout reserves bytes 19...23 as zero padding. An
+    // attacker who sets one and recomputes the trailer still holds nothing:
+    // the archive is not the canonical output of this packaging.
+    for offset in 19...23 {
+      let copy = try corruptedCopy(archive) { bytes in
+        bytes[offset] = 1
+        var hash = SHA256()
+        bytes[0..<bytes.count - trainPackageTrailerBytes].withUnsafeBytes { hash.update($0) }
+        let digest = hash.finish()
+        for index in 0..<32 { bytes[bytes.count - 32 + index] = digest.byte(index) }
+      }
+      defer { try? FileManager.default.removeItem(atPath: copy) }
+      XCTAssertThrowsError(try verifyTrainPackage(path: copy)) { error in
+        guard case TrainPackageArchiveError.malformedArchive = error else {
+          return XCTFail("expected malformedArchive, got \(error)")
+        }
+      }
+    }
+  }
+
   func testOverflowingIndexedObjectSizeIsRejected() throws {
     var bytes = [UInt8](
       repeating: 0,

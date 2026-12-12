@@ -258,38 +258,38 @@ private func transferNanoseconds() -> UInt64 {
   // hold exactly the prefix the destination's positions record will carry.
   var lostMemory: [MigrationFrame] = []
   var lostState: [MigrationStateFrame] = []
-  #expect(
-    transfer.stopAndCapture(
-      cpusExited: true,
-      dmaDrained: true,
-      inputsFrozen: true,
-      dirtyWords: [0],
-      irqTimerSaved: true,
-      destinationMemoryDurable: true,
-      readMemory: readMemory,
-      cpuState: { index in [0xc0, UInt8(index)] },
-      deviceState: { index in [0xd0, UInt8(index)] },
-      emitMemory: { frame, _ in
-        if frame.sequence == 0 { return memoryReceiver.accept(frame, write: writeMemory) }
-        lostMemory.append(frame)
-        return true
-      },
-      emitState: { frame, _ in
-        if frame.sequence < 2 {
-          return stateReceiver.accept(frame) { _ in true }
-        }
-        lostState.append(frame)
-        return true
-      }))
+  let firstCaptureSucceeded = transfer.stopAndCapture(
+    cpusExited: true,
+    dmaDrained: true,
+    inputsFrozen: true,
+    dirtyWords: [0],
+    irqTimerSaved: true,
+    destinationMemoryDurable: true,
+    readMemory: readMemory,
+    cpuState: { index in [0xc0, UInt8(index)] },
+    deviceState: { index in [0xd0, UInt8(index)] },
+    emitMemory: { frame, _ in
+      if frame.sequence == 0 { return memoryReceiver.accept(frame, write: writeMemory) }
+      lostMemory.append(frame)
+      return true
+    },
+    emitState: { frame, _ in
+      if frame.sequence < 2 {
+        return stateReceiver.accept(frame) { _ in true }
+      }
+      lostState.append(frame)
+      return true
+    })
+  #expect(firstCaptureSucceeded)
   #expect(transfer.checkpoint.phase == .captured)
   #expect(lostMemory.map(\.sequence) == [1])
   #expect(lostState.map(\.sequence) == [2, 3])
 
-  #expect(
-    transfer.reconcilePositions(
-      memoryNextSequence: memoryReceiver.nextSequence,
-      stateNextSequence: stateReceiver.nextSequence,
-      stateObjectCount: UInt64(stateReceiver.acceptedObjectCount)))
+  let positionsReconciled = transfer.reconcilePositions(
+    memoryNextSequence: memoryReceiver.nextSequence,
+    stateNextSequence: stateReceiver.nextSequence,
+    stateObjectCount: UInt64(stateReceiver.acceptedObjectCount))
+  #expect(positionsReconciled)
   #expect(transfer.memoryRepairPending)
   #expect(!transfer.memoryFinished)
   #expect(transfer.checkpoint.phase == .stopped)
@@ -298,25 +298,25 @@ private func transferNanoseconds() -> UInt64 {
 
   var repairedMemory: [MigrationFrame] = []
   var repairedState: [MigrationStateFrame] = []
-  #expect(
-    transfer.stopAndCapture(
-      cpusExited: true,
-      dmaDrained: true,
-      inputsFrozen: true,
-      dirtyWords: [0],
-      irqTimerSaved: true,
-      destinationMemoryDurable: true,
-      readMemory: readMemory,
-      cpuState: { index in [0xc0, UInt8(index)] },
-      deviceState: { index in [0xd0, UInt8(index)] },
-      emitMemory: { frame, _ in
-        repairedMemory.append(frame)
-        return memoryReceiver.accept(frame, write: writeMemory)
-      },
-      emitState: { frame, _ in
-        repairedState.append(frame)
-        return stateReceiver.accept(frame) { _ in true }
-      }))
+  let repairCaptureSucceeded = transfer.stopAndCapture(
+    cpusExited: true,
+    dmaDrained: true,
+    inputsFrozen: true,
+    dirtyWords: [0],
+    irqTimerSaved: true,
+    destinationMemoryDurable: true,
+    readMemory: readMemory,
+    cpuState: { index in [0xc0, UInt8(index)] },
+    deviceState: { index in [0xd0, UInt8(index)] },
+    emitMemory: { frame, _ in
+      repairedMemory.append(frame)
+      return memoryReceiver.accept(frame, write: writeMemory)
+    },
+    emitState: { frame, _ in
+      repairedState.append(frame)
+      return stateReceiver.accept(frame) { _ in true }
+    })
+  #expect(repairCaptureSucceeded)
 
   #expect(transfer.checkpoint.phase == .captured)
   #expect(!transfer.memoryRepairPending)

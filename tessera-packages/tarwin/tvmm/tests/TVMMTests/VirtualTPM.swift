@@ -1041,7 +1041,7 @@ private struct TPMFIFOAdapter: TPMFIFORegisters {
   #expect(word(fixedReply, 6, 4) == 0)
   #expect(fixedReply[10] == 0 && word(fixedReply, 11, 4) == 6)
   let fixedCount = Int(word(fixedReply, 15, 4))
-  #expect(fixedCount == 46)
+  #expect(fixedCount == 51)
   var fixed: [UInt64: UInt64] = [:]
   for i in 0..<fixedCount {
     fixed[word(fixedReply, 19 + i * 8, 4)] = word(fixedReply, 23 + i * 8, 4)
@@ -1074,14 +1074,14 @@ private struct TPMFIFOAdapter: TPMFIFORegisters {
   #expect(unpaginatedPcrReply[10] == 0 && word(unpaginatedPcrReply, 15, 4) == 1)
   #expect(word(capability(5, 1, 1), 6, 4) == 0x2c4)
 
-  let commandReply = capability(2, 0, 34)
+  let commandReply = capability(2, 0, 36)
   let commandCount = Int(word(commandReply, 15, 4))
-  #expect(commandCount == 34)
+  #expect(commandCount == 36)
   #expect(word(commandReply, 19, 4) == 0x0240_0128)
   #expect(word(commandReply, 23, 4) == 0x0240_0129)
   #expect(word(commandReply, 27, 4) == 0x0200_0130)
   let commands = Set((0..<commandCount).map { word(commandReply, 19 + $0 * 4, 4) & 0xffff })
-  #expect(commands == [0x128, 0x129, 0x130, 0x132, 0x134, 0x135, 0x136, 0x137, 0x138, 0x13c, 0x13d, 0x13e, 0x143, 0x144, 0x145, 0x148, 0x14c, 0x14e, 0x14f, 0x158, 0x15c, 0x165, 0x169, 0x173, 0x17a, 0x17b, 0x17c, 0x17d, 0x17e, 0x181, 0x182, 0x184, 0x185, 0x186])
+  #expect(commands == [0x128, 0x129, 0x130, 0x132, 0x134, 0x135, 0x136, 0x137, 0x138, 0x139, 0x13a, 0x13c, 0x13d, 0x13e, 0x143, 0x144, 0x145, 0x148, 0x14c, 0x14e, 0x14f, 0x158, 0x15c, 0x165, 0x169, 0x173, 0x17a, 0x17b, 0x17c, 0x17d, 0x17e, 0x181, 0x182, 0x184, 0x185, 0x186])
 }
 
 /// TPM_CAP_HANDLES enumerates exactly the VM image's preprovisioned NV
@@ -2252,7 +2252,7 @@ private func eventSequenceCompleteCommand(
   #expect(word(tpm.execute(nvCertifyCommand(size: 3, offset: 3)), 6, 4) == 0x146)
   #expect(word(tpm.execute(nvCertifyCommand(index: 0x0100_0042)), 6, 4) == 0x38b)
   #expect(word(tpm.execute(nvCertifyCommand(signer: 0x8100_0002)), 6, 4) == 0x18b)
-  #expect(word(tpm.execute(nvCertifyCommand(signerPassword: [])), 6, 4) == 0x9a2)
+  #expect(word(tpm.execute(nvCertifyCommand(signerPassword: [])), 6, 4) == 0x98e)
   #expect(word(tpm.execute(nvCertifyCommand(nvPassword: [])), 6, 4) == 0xaa2)
   #expect(key.signed.count == 1)
 
@@ -2328,7 +2328,7 @@ private func eventSequenceCompleteCommand(
 
   #expect(word(tpm.execute(getTimeCommand(privacyHandle: 0x4000_0001, privacyPassword: [7])), 6, 4) == 0x18b)
   #expect(word(tpm.execute(getTimeCommand(signer: 0x8100_0002, privacyPassword: [7])), 6, 4) == 0x28b)
-  #expect(word(tpm.execute(getTimeCommand(privacyPassword: [7], signerPassword: [])), 6, 4) == 0xaa2)
+  #expect(word(tpm.execute(getTimeCommand(privacyPassword: [7], signerPassword: [])), 6, 4) == 0xa8e)
   #expect(word(tpm.execute(getTimeCommand(privacyPassword: [7], scheme: [0, 0x14, 0, 0x0c])), 6, 4) == 0x2d2)
   #expect(key.signed.count == 2)
 }
@@ -2347,8 +2347,8 @@ private func eventSequenceCompleteCommand(
 
   #expect(word(tpm.execute(certifyCommand()), 6, 4) == 0)
   #expect(signer.signed.count == 1)
-  #expect(word(tpm.execute(certifyCommand(objectPassword: [])), 6, 4) == 0x9a2)
-  #expect(word(tpm.execute(certifyCommand(signerPassword: [])), 6, 4) == 0xaa2)
+  #expect(word(tpm.execute(certifyCommand(objectPassword: [])), 6, 4) == 0x98e)
+  #expect(word(tpm.execute(certifyCommand(signerPassword: [])), 6, 4) == 0xa8e)
   #expect(word(tpm.execute(certifyCommand(object: 0x8100_0003)), 6, 4) == 0x18b)
   #expect(word(tpm.execute(certifyCommand(signer: 0x8100_0003)), 6, 4) == 0x28b)
   #expect(word(tpm.execute(certifyCommand(scheme: [0, 0x14, 0, 0x0c])), 6, 4) == 0x2d2)
@@ -2527,7 +2527,7 @@ private func eventSequenceCompleteCommand(
 
   #expect(word(tpm.execute(quoteCommand(password: [5, 6, 0, 0])), 6, 4) == 0)
   #expect(key.signed.count == 1)
-  #expect(word(tpm.execute(quoteCommand(password: [5, 7])), 6, 4) == 0x9a2)
+  #expect(word(tpm.execute(quoteCommand(password: [5, 7])), 6, 4) == 0x98e)
   #expect(key.signed.count == 1)
   #expect(word(tpm.execute(quoteCommand(handle: 0x8100_0002)), 6, 4) == 0x18b)
   // Even a provider-supported RSA scheme is refused when the object's
@@ -2695,4 +2695,379 @@ private func eventSequenceCompleteCommand(
   var nonzeroReader = StateReader(legacyWriter.bytes)
   let nonzeroOutcome = nonzeroTarget.restoreState(from: &nonzeroReader)
   #expect(!nonzeroOutcome)
+}
+
+private func dictionaryAttackParametersCommand(
+  maxTries: UInt32, recoveryTime: UInt32, lockoutRecovery: UInt32, password: [UInt8] = []
+) -> [UInt8] {
+  provisionedCommand(
+    0x13a, authHandle: 0x4000_000a, password: password,
+    parameters: be(UInt64(maxTries), 4) + be(UInt64(recoveryTime), 4)
+      + be(UInt64(lockoutRecovery), 4))
+}
+
+private func dictionaryAttackLockResetCommand(password: [UInt8] = []) -> [UInt8] {
+  provisionedCommand(0x139, authHandle: 0x4000_000a, password: password, parameters: [])
+}
+
+/// Ordinary DA protection counts NV authValue failures, locks even the
+/// correct authValue at maxTries, and self-heals one count per powered
+/// recovery interval rather than on successful authorization.
+@Test func tpmDictionaryAttackCountsLocksAndSelfHealsNVAuthorization() throws {
+  let clock = TPMClock()
+  let index = try #require(
+    VirtualTPMNVIndex(
+      index: 0x0100_0060,
+      attributes: VirtualTPMNVIndex.authWrite | VirtualTPMNVIndex.authRead
+        | VirtualTPMNVIndex.written,
+      data: [0, 0, 0, 0], authorization: [1]))
+  var tpm = try #require(tpmFixture(clock: clock, indexes: [index]))
+  _ = tpm.execute(startupClear())
+  #expect(word(tpm.execute(dictionaryAttackParametersCommand(maxTries: 2, recoveryTime: 2, lockoutRecovery: 2)), 6, 4) == 0)
+
+  func variableProperties() -> [UInt64: UInt64] {
+    let reply = tpm.execute(command(
+      0x8001, 0x17a, be(6, 4) + be(0x20e, 4) + be(5, 4)))
+    #expect(word(reply, 6, 4) == 0)
+    let count = Int(word(reply, 15, 4))
+    #expect(count == 5)
+    var values: [UInt64: UInt64] = [:]
+    for entry in 0..<count {
+      values[word(reply, 19 + entry * 8, 4)] = word(reply, 23 + entry * 8, 4)
+    }
+    return values
+  }
+
+  #expect(variableProperties() == [0x20e: 0, 0x20f: 2, 0x210: 2, 0x211: 2, 0x212: 0])
+  #expect(word(tpm.execute(nvWriteCommand(index: 0x0100_0060, bytes: [9], password: [2])), 6, 4) == 0x98e)
+  #expect(variableProperties()[0x20e] == 1)
+  // DA recovery is powered time, not the owner-adjustable evidence Clock.
+  #expect(word(tpm.execute(provisionedCommand(
+    0x128, authHandle: 0x4000_000c, password: [9, 8, 7], parameters: be(100_000, 8))), 6, 4) == 0)
+  #expect(variableProperties()[0x20e] == 1)
+  // A successful authorization neither clears nor delays the unexpired
+  // failure count; only lockout reset or powered time does.
+  #expect(word(tpm.execute(nvWriteCommand(index: 0x0100_0060, bytes: [8], password: [1])), 6, 4) == 0)
+  #expect(variableProperties()[0x20e] == 1)
+  #expect(word(tpm.execute(nvWriteCommand(index: 0x0100_0060, bytes: [7], password: [2])), 6, 4) == 0x98e)
+  #expect(variableProperties()[0x20e] == 2)
+  // In lockout the correct authValue is not even compared. The failure is
+  // LOCKOUT and failedTries does not keep increasing past maxTries.
+  #expect(word(tpm.execute(nvWriteCommand(index: 0x0100_0060, bytes: [6], password: [1])), 6, 4) == 0x1221)
+  #expect(variableProperties()[0x20e] == 2)
+
+  clock.advance(nanoseconds: 2_000_000_000)
+  #expect(variableProperties()[0x20e] == 1)
+  #expect(word(tpm.execute(nvWriteCommand(index: 0x0100_0060, bytes: [5], password: [1])), 6, 4) == 0)
+  clock.advance(nanoseconds: 2_000_000_000)
+  #expect(variableProperties()[0x20e] == 0)
+}
+
+/// DA self-healing measures continuous powered time. An orderly reset keeps
+/// the already accumulated recovery interval; power loss discards it and is
+/// itself counted as one unexpired failure at Startup.
+@Test func tpmDictionaryAttackRecoveryTimeCrossesOrderlyResetOnly() throws {
+  let clock = TPMClock()
+  let index = try #require(
+    VirtualTPMNVIndex(
+      index: 0x0100_0064,
+      attributes: VirtualTPMNVIndex.authWrite | VirtualTPMNVIndex.written,
+      data: [0], authorization: [1]))
+  var tpm = try #require(tpmFixture(clock: clock, indexes: [index]))
+  _ = tpm.execute(startupClear())
+  #expect(word(tpm.execute(dictionaryAttackParametersCommand(maxTries: 3, recoveryTime: 2, lockoutRecovery: 1000)), 6, 4) == 0)
+  func failedTries() -> UInt64 {
+    let reply = tpm.execute(command(
+      0x8001, 0x17a, be(6, 4) + be(0x20e, 4) + be(5, 4)))
+    return word(reply, 23, 4)
+  }
+  func wrongAuthorization() {
+    #expect(word(tpm.execute(nvWriteCommand(index: 0x0100_0064, bytes: [9], password: [2])), 6, 4) == 0x98e)
+  }
+  func startup() {
+    #expect(word(tpm.execute(startupClear()), 6, 4) == 0)
+  }
+
+  wrongAuthorization()
+  clock.advance(nanoseconds: 1_000_000_000)
+  #expect(word(tpm.execute(command(0x8001, 0x145, [0, 0])), 6, 4) == 0)
+  // Time that passes after Shutdown but before the reset is not continuous
+  // powered time in the next machine epoch. Only the one second accumulated
+  // before Shutdown crosses the orderly boundary.
+  clock.advance(nanoseconds: 3_000_000_000)
+  tpm.machineReset()
+  startup()
+  #expect(failedTries() == 1)
+  clock.advance(nanoseconds: 999_000_000)
+  #expect(failedTries() == 1)
+  clock.advance(nanoseconds: 1_000_000)
+  #expect(failedTries() == 0)
+
+  wrongAuthorization()
+  clock.advance(nanoseconds: 1_000_000_000)
+  tpm.machineReset()
+  startup()
+  #expect(failedTries() == 2)
+  clock.advance(nanoseconds: 1_000_000_000)
+  #expect(failedTries() == 2)
+  clock.advance(nanoseconds: 1_000_000_000)
+  #expect(failedTries() == 1)
+}
+
+/// A DA failure after Shutdown has an anchor later than the powered time
+/// carried into the next epoch. That future offset is part of the reference
+/// arithmetic, not a reason to clamp the anchor at reset: healing resumes
+/// exactly where the continuous-power interval would have reached zero.
+@Test func tpmDictionaryAttackFailureAfterShutdownKeepsExactOrderlyAnchor() throws {
+  let clock = TPMClock()
+  let index = try #require(
+    VirtualTPMNVIndex(
+      index: 0x0100_0065,
+      attributes: VirtualTPMNVIndex.authWrite | VirtualTPMNVIndex.written,
+      data: [0], authorization: [1]))
+  var tpm = try #require(tpmFixture(clock: clock, indexes: [index]))
+  _ = tpm.execute(startupClear())
+  #expect(word(tpm.execute(dictionaryAttackParametersCommand(maxTries: 3, recoveryTime: 2, lockoutRecovery: 1000)), 6, 4) == 0)
+  func failedTries() -> UInt64 {
+    let reply = tpm.execute(command(
+      0x8001, 0x17a, be(6, 4) + be(0x20e, 4) + be(5, 4)))
+    return word(reply, 23, 4)
+  }
+
+  #expect(word(tpm.execute(nvWriteCommand(index: 0x0100_0065, bytes: [9], password: [2])), 6, 4) == 0x98e)
+  clock.advance(nanoseconds: 1_000_000_000)
+  #expect(word(tpm.execute(command(0x8001, 0x145, [0, 0])), 6, 4) == 0)
+  clock.advance(nanoseconds: 500_000_000)
+  #expect(word(tpm.execute(nvWriteCommand(index: 0x0100_0065, bytes: [8], password: [2])), 6, 4) == 0x98e)
+  tpm.machineReset()
+  #expect(word(tpm.execute(startupClear()), 6, 4) == 0)
+  #expect(failedTries() == 2)
+  clock.advance(nanoseconds: 2_400_000_000)
+  #expect(failedTries() == 2)
+  clock.advance(nanoseconds: 100_000_000)
+  #expect(failedTries() == 1)
+}
+
+/// TPM_RH_LOCKOUT has its own recovery throttle: one bad lockoutAuth disables
+/// it for lockoutRecovery, a correct value is LOCKOUT inside that interval,
+/// and lockout reset then clears ordinary DA state when the interval expires.
+@Test func tpmDictionaryAttackLockoutAuthIsThrottledAndRecovered() throws {
+  let clock = TPMClock()
+  var tpm = try #require(tpmFixture(clock: clock))
+  _ = tpm.execute(startupClear())
+  #expect(word(tpm.execute(dictionaryAttackParametersCommand(maxTries: 3, recoveryTime: 1000, lockoutRecovery: 1)), 6, 4) == 0)
+
+  // TPM_RH_LOCKOUT is the one DA-protected permanent entity wherever it
+  // authorizes a command, not only in the two dictionary-attack controls.
+  #expect(word(tpm.execute(provisionedCommand(
+    0x129, authHandle: 0x4000_000a, password: [1], parameters: be(1, 2) + [7])), 6, 4) == 0x98e)
+  #expect(word(tpm.execute(dictionaryAttackLockResetCommand()), 6, 4) == 0x1221)
+  clock.advance(nanoseconds: 999_000_000)
+  #expect(word(tpm.execute(dictionaryAttackLockResetCommand()), 6, 4) == 0x1221)
+  clock.advance(nanoseconds: 1_000_000)
+  #expect(word(tpm.execute(dictionaryAttackLockResetCommand()), 6, 4) == 0)
+
+  #expect(word(tpm.execute(dictionaryAttackLockResetCommand(password: [1])), 6, 4) == 0x98e)
+  clock.advance(nanoseconds: 1_000_000_000)
+  #expect(word(tpm.execute(dictionaryAttackLockResetCommand()), 6, 4) == 0)
+
+  // A zero lockoutRecovery disables timed self-healing of lockoutAuth. The
+  // architectural reset plus Startup boundary is what makes it usable again.
+  #expect(word(tpm.execute(dictionaryAttackParametersCommand(maxTries: 3, recoveryTime: 1000, lockoutRecovery: 0)), 6, 4) == 0)
+  #expect(word(tpm.execute(dictionaryAttackLockResetCommand(password: [1])), 6, 4) == 0x98e)
+  clock.advance(nanoseconds: 2_000_000_000)
+  #expect(word(tpm.execute(dictionaryAttackLockResetCommand()), 6, 4) == 0x1221)
+  tpm.machineReset()
+  #expect(word(tpm.execute(startupClear()), 6, 4) == 0)
+  #expect(word(tpm.execute(dictionaryAttackLockResetCommand()), 6, 4) == 0)
+}
+
+/// Startup accounts for power loss exactly once: the manufacturing state is
+/// orderly, reset without Shutdown adds one unexpired failure and an
+/// unchanged orderly Shutdown does not. This synchronous device commits an
+/// authorization failure atomically, so the probe itself is the count. A
+/// synchronous persistent NV write after Shutdown does not disturb orderly
+/// evidence; volatile PCR mutation does.
+@Test func tpmDictionaryAttackStartupAccountsForNonOrderlyPowerLoss() throws {
+  let index = try #require(
+    VirtualTPMNVIndex(
+      index: 0x0100_0063,
+      attributes: VirtualTPMNVIndex.authWrite | VirtualTPMNVIndex.authRead
+        | VirtualTPMNVIndex.written,
+      data: [0, 0, 0, 0], authorization: [1]))
+  var tpm = try #require(tpmFixture(indexes: [index]))
+  func startup() {
+    #expect(word(tpm.execute(startupClear()), 6, 4) == 0)
+  }
+  func failedTries() -> UInt64 {
+    let reply = tpm.execute(command(
+      0x8001, 0x17a, be(6, 4) + be(0x20e, 4) + be(5, 4)))
+    return word(reply, 23, 4)
+  }
+  func shutdownClear() {
+    #expect(word(tpm.execute(command(0x8001, 0x145, [0, 0])), 6, 4) == 0)
+  }
+  func powerCycle() {
+    tpm.machineReset()
+    startup()
+  }
+
+  startup()
+  #expect(word(tpm.execute(dictionaryAttackParametersCommand(maxTries: 10, recoveryTime: 1000, lockoutRecovery: 1000)), 6, 4) == 0)
+  #expect(failedTries() == 0)
+  powerCycle()
+  #expect(failedTries() == 1)
+
+  shutdownClear()
+  powerCycle()
+  #expect(failedTries() == 1)
+
+  shutdownClear()
+  // This synchronous device commits a failed authorization atomically, so a
+  // later power cycle cannot launder it. The wrong password is therefore an
+  // immediate AUTH_FAIL even when it follows Shutdown.
+  #expect(word(tpm.execute(nvWriteCommand(index: 0x0100_0063, bytes: [9], password: [2])), 6, 4) == 0x98e)
+  powerCycle()
+  #expect(failedTries() == 2)
+
+  shutdownClear()
+  #expect(word(tpm.execute(nvWriteCommand(index: 0x0100_0063, bytes: [8], password: [1])), 6, 4) == 0)
+  powerCycle()
+  #expect(failedTries() == 2)
+
+  shutdownClear()
+  #expect(word(tpm.execute(extendPcrCommand(8, digest: [UInt8](repeating: 7, count: 32))), 6, 4) == 0)
+  powerCycle()
+  #expect(failedTries() == 3)
+}
+
+/// DAStartup accounts for a power failure before startup-time powered time
+/// may heal it. At maxTries that ordering matters: the count is already
+/// saturated, Startup cannot increment it, and one completed recovery
+/// interval then lowers it rather than being cancelled by a later increment.
+@Test func tpmDictionaryAttackPowerFailureAccountingPrecedesStartupSelfHeal() throws {
+  let clock = TPMClock()
+  let index = try #require(
+    VirtualTPMNVIndex(
+      index: 0x0100_0062,
+      attributes: VirtualTPMNVIndex.authWrite | VirtualTPMNVIndex.written,
+      data: [0], authorization: [1]))
+  var tpm = try #require(tpmFixture(clock: clock, indexes: [index]))
+  _ = tpm.execute(startupClear())
+  #expect(word(tpm.execute(dictionaryAttackParametersCommand(maxTries: 2, recoveryTime: 1, lockoutRecovery: 1000)), 6, 4) == 0)
+  #expect(word(tpm.execute(nvWriteCommand(index: 0x0100_0062, bytes: [9], password: [2])), 6, 4) == 0x98e)
+  #expect(word(tpm.execute(nvWriteCommand(index: 0x0100_0062, bytes: [8], password: [2])), 6, 4) == 0x98e)
+
+  tpm.machineReset()
+  clock.advance(nanoseconds: 1_000_000_000)
+  // Pre-Startup commands are in the dark interval: this one fails without
+  // consuming the completed powered interval whose healing must follow
+  // Startup's power-failure accounting rather than precede it.
+  #expect(word(tpm.execute(command(
+    0x8001, 0x17a, be(6, 4) + be(0x20e, 4) + be(5, 4))), 6, 4) == 0x100)
+  #expect(word(tpm.execute(startupClear()), 6, 4) == 0)
+  let reply = tpm.execute(command(
+    0x8001, 0x17a, be(6, 4) + be(0x20e, 4) + be(5, 4)))
+  #expect(word(reply, 23, 4) == 1)
+}
+
+/// maxTries zero is an immediate lockout of DA-protected entities, while
+/// recoveryTime zero disables ordinary failure accounting rather than
+/// making every wrong password lock the chip.
+@Test func tpmDictionaryAttackParametersZeroValuesHaveArchitecturalMeanings() throws {
+  let index = try #require(
+    VirtualTPMNVIndex(
+      index: 0x0100_0061,
+      attributes: VirtualTPMNVIndex.authWrite | VirtualTPMNVIndex.authRead
+        | VirtualTPMNVIndex.written,
+      data: [0, 0, 0, 0], authorization: [1]))
+  var tpm = try #require(tpmFixture(indexes: [index]))
+  _ = tpm.execute(startupClear())
+
+  #expect(word(tpm.execute(dictionaryAttackParametersCommand(maxTries: 0, recoveryTime: 0, lockoutRecovery: 1000)), 6, 4) == 0)
+  #expect(word(tpm.execute(nvWriteCommand(index: 0x0100_0061, bytes: [1], password: [1])), 6, 4) == 0x1221)
+  #expect(word(tpm.execute(dictionaryAttackParametersCommand(maxTries: 3, recoveryTime: 0, lockoutRecovery: 1000)), 6, 4) == 0)
+  #expect(word(tpm.execute(nvWriteCommand(index: 0x0100_0061, bytes: [2], password: [2])), 6, 4) == 0x98e)
+  #expect(word(tpm.execute(nvWriteCommand(index: 0x0100_0061, bytes: [3], password: [2])), 6, 4) == 0x98e)
+  #expect(word(tpm.execute(nvWriteCommand(index: 0x0100_0061, bytes: [4], password: [1])), 6, 4) == 0)
+}
+
+/// Persistent attestation objects are DA-protected when TPMA_OBJECT.noDA is
+/// clear. Setting noDA keeps the same wrong password a BAD_AUTH without DA
+/// side effects, exactly as it does for a NO_DA NV index.
+@Test func tpmDictionaryAttackAppliesToAttestationObjectsUnlessNoDA() throws {
+  let key = TPMAttestationKey()
+  var tpm = try #require(tpmFixture(attestationKeys: [key]))
+  _ = tpm.execute(startupClear())
+  #expect(word(tpm.execute(dictionaryAttackParametersCommand(maxTries: 1, recoveryTime: 1000, lockoutRecovery: 1000)), 6, 4) == 0)
+  #expect(word(tpm.execute(quoteCommand(password: [5, 7])), 6, 4) == 0x98e)
+  #expect(word(tpm.execute(quoteCommand()), 6, 4) == 0x1221)
+
+  var noDAArea = rsaAttestationPublicArea()
+  noDAArea[6] |= 0x04
+  let noDAKey = TPMAttestationKey(publicArea: noDAArea)
+  var noDATpm = try #require(tpmFixture(attestationKeys: [noDAKey]))
+  _ = noDATpm.execute(startupClear())
+  #expect(word(noDATpm.execute(quoteCommand(password: [5, 7])), 6, 4) == 0x9a2)
+  #expect(word(noDATpm.execute(quoteCommand(password: [5, 7])), 6, 4) == 0x9a2)
+  #expect(word(noDATpm.execute(quoteCommand()), 6, 4) == 0)
+}
+
+/// DA counters, parameters, recovery enablement and their logical-time
+/// anchors are stopped-machine state. Migration carries the count without
+/// crediting the time the machine was stopped.
+@Test func tpmDictionaryAttackStateCrossesSnapshotsWithoutStoppedTimeCredit() throws {
+  let clock = TPMClock()
+  let index = try #require(
+    VirtualTPMNVIndex(
+      index: 0x0100_0062,
+      attributes: VirtualTPMNVIndex.authWrite | VirtualTPMNVIndex.authRead
+        | VirtualTPMNVIndex.written,
+      data: [0, 0, 0, 0], authorization: [1]))
+  var source = try #require(tpmFixture(clock: clock, indexes: [index]))
+  _ = source.execute(startupClear())
+  #expect(word(source.execute(dictionaryAttackParametersCommand(maxTries: 3, recoveryTime: 4, lockoutRecovery: 5)), 6, 4) == 0)
+  #expect(word(source.execute(nvWriteCommand(index: 0x0100_0062, bytes: [9], password: [2])), 6, 4) == 0x98e)
+  var writer = StateWriter()
+  source.encodeState(into: &writer)
+  // The host clock may move arbitrarily while the stopped state is in
+  // transit. Neither Clock nor the DA timers derive time from that gap.
+  clock.advance(nanoseconds: 10_000_000_000)
+
+  var restored = try #require(tpmFixture(clock: clock, indexes: [index]))
+  var reader = StateReader(writer.bytes)
+  #expect(restored.restoreState(from: &reader) && reader.finished)
+  func counter() -> UInt64 {
+    let reply = restored.execute(command(
+      0x8001, 0x17a, be(6, 4) + be(0x20e, 4) + be(5, 4)))
+    return word(reply, 23, 4)
+  }
+  #expect(counter() == 1)
+  clock.advance(nanoseconds: 4_000_000_000)
+  #expect(counter() == 0)
+
+  // Records written before DA protection existed end where TVA2 now begins.
+  // They remain admissible with manufacturing parameters, but missing
+  // orderly-shutdown evidence is conservatively non-orderly. The extension
+  // marker prevents an enclosing FIFO record's next byte from being mistaken
+  // for this optional core-state suffix.
+  var legacySource = try #require(tpmFixture(clock: clock, indexes: [index]))
+  _ = legacySource.execute(startupClear())
+  var legacyWriter = StateWriter()
+  legacySource.encodeState(into: &legacyWriter)
+  legacyWriter.bytes.removeLast(56)
+  var legacyTarget = try #require(tpmFixture(clock: clock, indexes: [index]))
+  var legacyReader = StateReader(legacyWriter.bytes)
+  #expect(legacyTarget.restoreState(from: &legacyReader) && legacyReader.finished)
+  let legacyRunningReply = legacyTarget.execute(command(
+    0x8001, 0x17a, be(6, 4) + be(0x20e, 4) + be(5, 4)))
+  #expect(word(legacyRunningReply, 23, 4) == 0)
+  legacyTarget.machineReset()
+  #expect(word(legacyTarget.execute(startupClear()), 6, 4) == 0)
+  let legacyReply = legacyTarget.execute(command(
+    0x8001, 0x17a, be(6, 4) + be(0x20e, 4) + be(5, 4)))
+  #expect(word(legacyReply, 23, 4) == 1)
+  #expect(word(legacyReply, 31, 4) == 3)
+  #expect(word(legacyReply, 39, 4) == 1000)
+  #expect(word(legacyReply, 47, 4) == 1000)
 }

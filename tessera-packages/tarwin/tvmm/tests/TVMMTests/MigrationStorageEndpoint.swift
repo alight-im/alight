@@ -200,7 +200,8 @@ private func feedStorageDestination(
   // before the second frame arrives. It is control evidence only there: it
   // must not rewind the storage source to sequence one and thereby duplicate
   // sequence one on that same connection.
-  let sameConnectionPositions = try #require(destination.makePositions())
+  let sameConnectionPositionsResult = destination.makePositions()
+  let sameConnectionPositions = try #require(sameConnectionPositionsResult)
   #expect(sameConnectionPositions.record.storageNextSequence == 1)
   #expect(confidentialSuccess(feedConfidentialSource(
     sameConnectionPositions.ciphertext, chunk: 5, source: &source)))
