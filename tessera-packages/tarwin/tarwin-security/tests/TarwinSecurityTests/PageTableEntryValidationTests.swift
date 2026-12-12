@@ -1644,6 +1644,64 @@ final class PageTableEntryValidationTests: XCTestCase {
     }
   }
 
+  func testImmutableAndProtectedBackingIsExactlyWriteBackMemory() {
+    let page: UInt64 = 0x4000_0000
+    let immutableRoles: [PageRole] = [
+      .signedImageCode, .sealedCompileCode, .kernelCode, .pageTable, .protectedRecord,
+    ]
+
+    // aarch64: MAIR index 0 is the one ordinary write-back selector for
+    // immutable and protected frames. Device, write-combining, uncached and
+    // tagged selectors are different access contracts over the same frame.
+    for role in immutableRoles {
+      let readOnlyLeaf = arm(address: page, readOnly: true)
+      XCTAssertTrue(allowed(readOnlyLeaf, .aarch64, space: .kernel, role: role))
+      for index in [UInt64(1), 2, 3, 4] {
+        let typedLeaf = (readOnlyLeaf & ~(UInt64(7) << 2)) | index << 2
+        XCTAssertFalse(
+          allowed(typedLeaf, .aarch64, space: .kernel, role: role, format: taggedArm),
+          "aarch64 attribute \(index) must not back \(role)")
+      }
+    }
+
+    // x64: PAT index 0 is the write-back selector. The uncacheable index 3
+    // and write-combining index 6 are valid object memory types but never the
+    // access contract of immutable code, tables or protected records.
+    for role in immutableRoles {
+      XCTAssertTrue(allowed(x64(address: page), .x64, space: .kernel, role: role))
+      let uncached = x64(address: page) | (1 << 4) | (1 << 3)
+      XCTAssertFalse(allowed(uncached, .x64, space: .kernel, role: role))
+      let writeCombining = x64(address: page) | (1 << 7) | (1 << 4)
+      XCTAssertFalse(allowed(writeCombining, .x64, space: .kernel, role: role))
+    }
+
+    // rv64: PBMT=PMA is the ordinary-memory encoding. NC and IO are override
+    // memory types no immutable or protected frame is published with.
+    for role in immutableRoles {
+      let leaf = rv(address: page, r: true) | 0xc0
+      XCTAssertTrue(allowed(leaf, .rv64, space: .kernel, role: role))
+      for type in [UInt64(1), 2] {
+        XCTAssertFalse(
+          allowed(leaf | type << 61, .rv64, space: .kernel, role: role),
+          "rv64 memory type \(type) must not back \(role)")
+      }
+    }
+
+    // Ordinary data roles keep their composition cache policy: the rule does
+    // not make anonymous, kernel or guest memory write-back-only, and the
+    // aarch64 kernel direct map's tagged normal memory remains admissible
+    // over kernel data exactly as its constructor publishes it.
+    let taggedKernelData = (arm(address: page) & ~(UInt64(7) << 2)) | (UInt64(4) << 2)
+    XCTAssertTrue(
+      allowed(taggedKernelData, .aarch64, space: .kernel, role: .kernelData, format: taggedArm))
+    let uncachedDevice = x64(address: page, writable: true) | (1 << 4) | (1 << 3)
+    XCTAssertTrue(allowed(uncachedDevice, .x64, space: .kernel, role: .deviceMemory))
+  }
+
+  private var taggedArm: ProtectedPageTableFormat {
+    .aarch64(lpa2: false, permissionIndirection: false, taggedMemory: true)
+  }
+
   func testGatedStoreWritesExactlyTheValidatedWordAndNothingWhenRefused() {
     var writer = GatedWriter()
     var stored: [UInt64] = []

@@ -17,9 +17,9 @@ public enum ServiceResume: Equatable {
   /// It never left, or the scheduler runs it again: it was switched to,
   /// woken, or took its scheduling context back.
   case resumed
-  /// It was parked in Service.receive and the deadline passed.
+  /// Its direct wait ended because the deadline passed.
   case timeout
-  /// It was parked in Service.receive and is being stopped.
+  /// Its direct wait ended because the thread is being stopped.
   case cancelled
 }
 
@@ -32,10 +32,12 @@ public enum ServiceResume: Equatable {
 ///
 /// The kernel that supplies this also owns the paths no system call drives,
 /// each a call of `KernelServiceSpace` on the CPU concerned with preemption
-/// off: `runWork` from the service notification's handler, `expire` from the
-/// timer armed for `nextDeadline(on:)`, `withdraw(thread:)` for a parked
-/// receiver whose deadline passed or which is told to stop, and
-/// `threadExited` when a thread ends.
+/// off: `runWork` from the service notification's handler, the exact deadline
+/// and cancellation ending of a receiver or donated caller, and `threadExited`
+/// when a thread ends. A composition whose direct operations do not carry a
+/// donated call's deadline instead arms a timer for `nextDeadline(on:)` and
+/// calls `expire`; the two expiry ownership forms are alternatives, never two
+/// authorities for the same donation.
 public protocol ServiceCallMachine: CallMachine, PortCompletionLendingMachine {
   associatedtype CPU: DirectSwitchCPU
 
@@ -50,10 +52,10 @@ public protocol ServiceCallMachine: CallMachine, PortCompletionLendingMachine {
   /// none, before preemption comes back, and return once the calling thread
   /// runs again. `body` has dropped every lock by then.
   ///
-  /// A caller still parked in Service.receive when `deadline` passes, or when
-  /// it is told to stop, is taken out of its wait with
-  /// `KernelServiceSpace.withdraw(thread:)` on its CPU and resumes with
-  /// `.timeout` or `.cancelled`.
+  /// A caller still off its processor when `deadline` passes, or when it is
+  /// told to stop, is taken out of the exact wait it owns on its CPU: a
+  /// parked Service.receive is withdrawn, and a donated synchronous call is
+  /// expired or cancelled. It resumes with `.timeout` or `.cancelled`.
   func onCPU<R>(deadline: UInt64, _ body: (inout CPU, UInt32) -> R) -> (R, ServiceResume)
 
   /// Run `body` on the scheduler's propagation graph under its lock, with
@@ -564,7 +566,12 @@ extension KernelServiceContext: BlockingChannelCallCaller {
           bytes: messageBytes, names: names,
           copyOnWriteAddress: copyOnWrite ? parameters.requestAddress : nil,
           byteCount: requestByteCount)
-        _ = machine.onCPU(deadline: .max) { cpu, index in
+        // The call's deadline belongs to the direct operation itself. If the
+        // body switches to a server, the operation remains outstanding with
+        // the donated context; if it queues instead, the caller never leaves
+        // its processor in this operation and the later object wait arms the
+        // same deadline again.
+        _ = machine.onCPU(deadline: deadline) { cpu, index in
           calls.withWriter { table, lifecycle in
             // A thread that still owes itself a retained request (IP-080) has
             // its message area in use: a reply could not be delivered there.

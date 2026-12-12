@@ -120,6 +120,33 @@ extension DirectSwitchCPU where Self: ~Copyable {
   }
 }
 
+/// The explicit terminal-cause form of the direct-switch boundary.
+///
+/// `withdraw` and `revoke` in `DirectSwitchCPU` mean an ordinary resume:
+/// the state machines use them when a queued request or peer death gives the
+/// waiting thread a result in memory. A scheduler that distinguishes why a
+/// direct operation ended also needs the same token-consuming transitions
+/// with that cause attached — notably `.deadline` when the architectural
+/// timer fires and `.cancelled` when the thread is stopped. This protocol
+/// names those operations without making the portable IPC state machine know
+/// the scheduler's result type.
+///
+/// Both operations have exactly the token rules of their base counterparts:
+/// they consume a still-live receiver or donation and answer false for a
+/// stale token. They never create a second completion path; the value of
+/// `end` only travels to the thread whose direct operation resumes.
+public protocol DirectSwitchEndingCPU: DirectSwitchCPU {
+  associatedtype End
+
+  /// Withdraw a still-parked receiver and make its direct operation resume
+  /// with `end`.
+  mutating func withdraw(_ wait: Receiver, now: UInt64, end: End) -> Bool
+
+  /// Revoke a still-outstanding donation and make the caller's direct
+  /// operation resume with `end`.
+  mutating func revoke(_ loan: Donation, now: UInt64, end: End) -> Bool
+}
+
 /// A copyable direct-switch CPU handle over pinned noncopyable processor
 /// state. Small `CallMachine` values can carry this handle while the state
 /// itself remains in scheduler-owned storage. The handle forwards every

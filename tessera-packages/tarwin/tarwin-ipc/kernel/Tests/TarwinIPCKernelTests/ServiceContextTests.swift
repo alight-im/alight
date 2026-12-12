@@ -1270,6 +1270,37 @@ final class ServiceContextTests: XCTestCase {
     XCTAssertEqual(rig.services.pointee.queuedCount, 0)
   }
 
+  func testADonatedCallDeadlineRevokesTheOutstandingDonation() {
+    let world = ServiceWorld()
+    let rig = world.rig
+    let channel = world.channel()
+    let request = serviceWire(9, response: false, fill: 6)
+    let answer = serviceWire(9, response: true, fill: 7)
+    let serving = rig.thread(server, on: 0, qos: SchedClass.interactive) {
+      () -> ServiceThread.Message in
+      var thread = ServiceThread(rig, world.server, slot: self.server)
+      let got = thread.receive(channel.b)
+      // Keep the service running without replying until the caller's
+      // twenty-millisecond deadline has passed.
+      Thread.sleep(forTimeInterval: 0.08)
+      _ = thread.reply(channel.b, transaction: got.transaction, answer)
+      return got
+    }
+    waitUntil { rig.parked(channel.endB, on: 0) == 1 }
+    let calling = rig.thread(client, on: 0, qos: SchedClass.background) {
+      () -> ServiceThread.Message in
+      var thread = ServiceThread(rig, world.client, slot: self.client)
+      return thread.call(
+        channel.a, request,
+        deadline: DispatchTime.now().uptimeNanoseconds + 20_000_000)
+    }
+    guard let served = serving.result(), let called = calling.result() else { return }
+    XCTAssertEqual(served, ServiceThread.Message(status: 0, transaction: 9, bytes: request))
+    XCTAssertEqual(called, ServiceThread.Message(status: status(25)))
+    XCTAssertNil(rig.services.pointee.nextDeadline(on: 0))
+    XCTAssertEqual(rig.services.pointee.queuedCount, 0)
+  }
+
   func testAReplyThatWaitsAnswersOneCallAndReturnsTheNextInOneSystemCall() {
     let world = ServiceWorld()
     let rig = world.rig

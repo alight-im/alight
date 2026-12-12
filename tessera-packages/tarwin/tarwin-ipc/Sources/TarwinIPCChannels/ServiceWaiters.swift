@@ -416,3 +416,36 @@ public struct ServiceWaiters<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     return woken
   }
 }
+
+extension WaitingService where CPU: DirectSwitchEndingCPU {
+  /// Withdraw the receiver and report the explicit direct-operation end to
+  /// the scheduler. The token rule is unchanged: false means the receiver
+  /// was already consumed, so no second terminal edge may be produced.
+  public func withdraw(cpu: inout CPU, now: UInt64, end: CPU.End) -> Bool {
+    cpu.withdraw(wait, now: now, end: end)
+  }
+}
+
+extension ServiceWaiters where CPU: DirectSwitchEndingCPU {
+  /// End the wait of `thread` with the explicit terminal cause `end`. This
+  /// is the scheduler timer and thread-cancellation form of
+  /// `withdraw(thread:cpu:now:)`; waking for queued work remains the ordinary
+  /// form because that wake is not a terminal cause.
+  public mutating func withdraw(thread: UInt64, cpu: inout CPU, now: UInt64, end: CPU.End) -> Bool {
+    var index = slots[bucket(thread)].threadHead
+    while index >= 0 {
+      guard let waiting = slots[index].waiting else {
+        index = slots[index].threadNext
+        continue
+      }
+      if waiting.wait.thread != thread {
+        index = slots[index].threadNext
+        continue
+      }
+      guard waiting.withdraw(cpu: &cpu, now: now, end: end) else { return false }
+      clear(index)
+      return true
+    }
+    return false
+  }
+}

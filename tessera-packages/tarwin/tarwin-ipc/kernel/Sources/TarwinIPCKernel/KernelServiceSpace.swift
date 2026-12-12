@@ -978,3 +978,81 @@ public struct KernelServiceSpace<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable, @
     return done
   }
 }
+
+extension KernelServiceSpace where CPU: DirectSwitchEndingCPU {
+  /// End the wait of `thread` with the scheduler's explicit terminal cause.
+  /// Deadline interrupts pass the scheduler's deadline value here rather
+  /// than letting the portable state machine report an ordinary resume.
+  // Invariant: `tables` is the pinned storage the initializer was promised.
+  @_semantics("tarwin.context.any")
+  public func withdraw(
+    thread: UInt64, cpu: inout CPU, on index: UInt32, now: UInt64, end: CPU.End
+  ) -> Bool {
+    lock.lock()
+    defer { lock.unlock() }
+    return unsafe locals[Int(index)].waiters.withdraw(
+      thread: thread, cpu: &cpu, now: now, end: end,
+      parking: &tables.pointee.parking, on: index)
+  }
+
+  /// Expire due donated calls while propagating the explicit scheduler end
+  /// to each revoked caller. Apart from that propagated cause this is the
+  /// same bounded heap drain as `expire`, including its serving-directory
+  /// repair after each cancellation.
+  // Invariant: As for `expire`.
+  @_semantics("tarwin.context.any")
+  public func expire(
+    cpu: inout CPU, on index: UInt32, now: UInt64, end: CPU.End, limit: Int = .max
+  ) -> Int {
+    var done = 0
+    while done < limit, let due = nextDeadline(on: index), due <= now {
+      guard case .cancelled = locals[Int(index)].active.expireNext(
+        now: now, cpu: &cpu, end: end)
+      else { break }
+      lock.lock()
+      unsafe tables.pointee.serving.unpark(
+        service: locals[Int(index)].active.lastEndedService, cpu: index)
+      lock.unlock()
+      done += 1
+    }
+    return done
+  }
+
+  /// Expire the due donation whose caller is exactly `thread`. This is the
+  /// scheduler's per-thread direct-deadline path: unlike the timer-object
+  /// heap drain, it must not substitute another expired caller for the one
+  /// whose architectural deadline interrupt is being handled.
+  // Invariant: As for `expire`.
+  @_semantics("tarwin.context.any")
+  public func expire(
+    thread: UInt64, cpu: inout CPU, on index: UInt32, now: UInt64, end: CPU.End
+  ) -> Bool {
+    guard case .cancelled = locals[Int(index)].active.expireForCaller(
+      thread, now: now, cpu: &cpu, end: end)
+    else { return false }
+    lock.lock()
+    unsafe tables.pointee.serving.unpark(
+      service: locals[Int(index)].active.lastEndedService, cpu: index)
+    lock.unlock()
+    return true
+  }
+
+  /// Cancel the live donation whose caller is exactly `thread`, normally
+  /// because that caller is being stopped. As with the exact deadline path,
+  /// no unrelated call may satisfy the operation; the result says whether
+  /// this exact thread owned a donation on this CPU.
+  // Invariant: As for `expire`.
+  @_semantics("tarwin.context.any")
+  public func cancel(
+    thread: UInt64, cpu: inout CPU, on index: UInt32, now: UInt64, end: CPU.End
+  ) -> Bool {
+    guard case .cancelled = locals[Int(index)].active.cancelForCaller(
+      thread, now: now, cpu: &cpu, end: end)
+    else { return false }
+    lock.lock()
+    unsafe tables.pointee.serving.unpark(
+      service: locals[Int(index)].active.lastEndedService, cpu: index)
+    lock.unlock()
+    return true
+  }
+}

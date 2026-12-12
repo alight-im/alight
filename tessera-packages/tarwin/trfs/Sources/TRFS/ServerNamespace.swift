@@ -212,7 +212,7 @@ extension ServerVolume {
     case .success(let found):
       guard found.type == .symlink else { return .failure(.invalidArgument) }
     }
-    switch readLink(node.object, into: outputBytes) {
+    switch unsafe readLink(node.object, into: outputBytes) {
     case .failure(let failure): return .failure(error(failure))
     case .success(let count): return .success(count)
     }

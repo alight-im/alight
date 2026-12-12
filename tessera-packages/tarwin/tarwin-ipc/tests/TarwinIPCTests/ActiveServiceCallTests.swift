@@ -309,6 +309,68 @@ final class ActiveServiceCallTests: XCTestCase {
     XCTAssertEqual(fixture.areaSizes[0].bytes, 0)
   }
 
+  func testExactCallerExpiryDoesNotSubstituteAnEarlierUnrelatedDeadline() {
+    let fixture = ActiveFixture()
+    var cpu = multiHarness(pairs: 2)
+    let storage = slots(capacity: 2)
+    defer { destroy(storage) }
+    var active = ActiveServiceCalls<DirectSwitchHarness>(slots: storage)!
+
+    var first = makeParkedCall(
+      fixture: fixture, cpu: &cpu, server: 1_000, caller: 5_000,
+      transaction: 61, deadline: 30)
+    install(first, into: &active, service: fixture.service, transaction: 61)
+    first = nil
+    var second = makeParkedCall(
+      fixture: fixture, cpu: &cpu, server: 1_001, caller: 5_001,
+      transaction: 62, deadline: 10)
+    install(second, into: &active, service: fixture.service, transaction: 62)
+    second = nil
+    XCTAssertEqual(active.nextDeadline, 10)
+
+    XCTAssertEqual(
+      active.expireForCaller(5_000, now: 30, cpu: &cpu, end: .deadline),
+      .cancelled(transaction: 61))
+    XCTAssertEqual(active.count, 1)
+    XCTAssertTrue(active.contains(service: fixture.service, transaction: 62))
+    XCTAssertEqual(
+      cpu.terminalEvents, [DirectSwitchHarness.TerminalEvent(thread: 5_000, end: .deadline)])
+
+    XCTAssertEqual(
+      active.expireForCaller(5_001, now: 30, cpu: &cpu, end: .deadline),
+      .cancelled(transaction: 62))
+    XCTAssertEqual(active.count, 0)
+    XCTAssertEqual(
+      cpu.terminalEvents,
+      [
+        DirectSwitchHarness.TerminalEvent(thread: 5_000, end: .deadline),
+        DirectSwitchHarness.TerminalEvent(thread: 5_001, end: .deadline),
+      ])
+  }
+
+  func testExactCallerCancellationDoesNotWaitForTheDeadline() {
+    let fixture = ActiveFixture()
+    var cpu = multiHarness(pairs: 1)
+    let storage = slots(capacity: 1)
+    defer { destroy(storage) }
+    var active = ActiveServiceCalls<DirectSwitchHarness>(slots: storage)!
+    var call = makeParkedCall(
+      fixture: fixture, cpu: &cpu, server: 1_000, caller: 5_000,
+      transaction: 63, deadline: .max)
+    install(call, into: &active, service: fixture.service, transaction: 63)
+    call = nil
+
+    XCTAssertEqual(
+      active.cancelForCaller(5_000, now: 3, cpu: &cpu, end: .cancelled),
+      .cancelled(transaction: 63))
+    XCTAssertEqual(active.count, 0)
+    XCTAssertEqual(
+      cpu.terminalEvents, [DirectSwitchHarness.TerminalEvent(thread: 5_000, end: .cancelled)])
+    XCTAssertEqual(
+      active.cancelForCaller(5_000, now: 4, cpu: &cpu, end: .cancelled), .none)
+    XCTAssertEqual(cpu.terminalEvents.count, 1)
+  }
+
   func testLateReplyDoesNotStealDeadlineVictim() {
     let fixture = ActiveFixture()
     var cpu = harness()

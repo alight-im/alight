@@ -1056,6 +1056,27 @@ public func pageTableEntryWriteAllowed(
       }
       guard leaf.memoryAttribute == deviceAttribute else { return false }
     }
+    // Immutable code, protected control data and translation tables are
+    // ordinary write-back memory on every architecture. The hardware access
+    // contract of those frames is not a cache policy a caller may choose:
+    // instruction fetch, page-table walking and the gate's own record and
+    // table access are defined over ordinary cacheable memory, and no Tarwin
+    // constructor publishes a device, non-cacheable, write-combining or
+    // tagged selector for them. A non-write-back leaf over such a frame is
+    // therefore foreign memory-ordering ownership evidence, not a variant of
+    // the same mapping. The write-back selector is zero in every
+    // architecture profile: aarch64 MAIR index 0, x64 PAT index 0 and rv64
+    // PBMT=PMA. Ordinary data roles are outside this rule: the aarch64
+    // kernel direct map legitimately publishes tagged normal memory over
+    // kernel data, and object cache policy remains a composition decision
+    // for ordinary anonymous and guest frames.
+    switch role {
+    case .signedImageCode, .sealedCompileCode, .kernelCode, .pageTable,
+      .protectedRecord:
+      guard leaf.memoryAttribute == 0 else { return false }
+    case .anonymous, .kernelData, .guestRam, .deviceMemory:
+      break
+    }
     if leaf.kernelExecutable {
       guard !user, role == .kernelCode else { return false }
     }

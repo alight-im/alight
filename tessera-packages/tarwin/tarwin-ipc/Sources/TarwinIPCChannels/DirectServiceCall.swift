@@ -411,3 +411,28 @@ public struct DirectServiceCall<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     return true
   }
 }
+
+extension DirectServiceCall where CPU: DirectSwitchEndingCPU {
+  /// Expire the call and return the donated scheduling context with the
+  /// explicit direct-operation end. As in the ordinary form, the local call
+  /// state changes only after both the exactly-once expiry transition and
+  /// the scheduler revocation succeed.
+  public mutating func expire(_ now: UInt64, cpu: inout CPU, end: CPU.End) -> Bool {
+    var next = call
+    guard next.expire(now), cpu.revoke(loan, now: now, end: end) else { return false }
+    call = next
+    return true
+  }
+
+  /// Cancel the call and return the donated scheduling context with the
+  /// explicit direct-operation end. The peer-closed bit keeps its transport
+  /// meaning; the scheduler end independently says why this caller resumed.
+  public mutating func cancel(
+    peerClosed: Bool, now: UInt64, cpu: inout CPU, end: CPU.End
+  ) -> Bool {
+    var next = call
+    guard next.cancel(peerClosed), cpu.revoke(loan, now: now, end: end) else { return false }
+    call = next
+    return true
+  }
+}

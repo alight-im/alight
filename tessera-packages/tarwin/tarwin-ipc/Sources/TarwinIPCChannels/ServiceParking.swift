@@ -390,6 +390,21 @@ extension ServiceWaiters where CPU: ~Copyable {
     return true
   }
 
+  /// End a parked receive with the scheduler's explicit terminal cause while
+  /// keeping the machine-wide parking directory exact. The scheduler token
+  /// is consumed first; a stale token leaves the directory untouched, just
+  /// as the ordinary withdrawal does.
+  public mutating func withdraw(
+    thread: UInt64, cpu: inout CPU, now: UInt64, end: CPU.End,
+    parking: inout ServiceParking, on cpuIndex: UInt32
+  ) -> Bool where CPU: DirectSwitchEndingCPU {
+    guard let service = service(ofWaiting: thread),
+      withdraw(thread: thread, cpu: &cpu, now: now, end: end)
+    else { return false }
+    parking.unpark(service: service, cpu: cpuIndex)
+    return true
+  }
+
   /// Withdraw every receiver of one service parked on this CPU. Teardown
   /// runs this on each CPU `parking.parkedCPU` still names.
   public mutating func withdrawAll(

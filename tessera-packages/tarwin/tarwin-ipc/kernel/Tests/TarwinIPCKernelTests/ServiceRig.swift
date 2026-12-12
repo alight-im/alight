@@ -230,7 +230,8 @@ final class ServiceRig: @unchecked Sendable {
   }
 
   /// Wait until `thread` executes on `cpu`. A receiver still parked when
-  /// `deadline` passes is withdrawn by its idle CPU's timer.
+  /// `deadline` passes is withdrawn by its idle CPU's timer; when the wait is
+  /// a donated synchronous call instead, the due active-call heap revokes it.
   private func waitForCPU(_ thread: UInt64, _ cpu: Int, deadline: UInt64 = .max) -> ServiceResume {
     var resume = ServiceResume.resumed
     while holder[cpu] != thread {

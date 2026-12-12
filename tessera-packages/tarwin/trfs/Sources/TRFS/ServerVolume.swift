@@ -611,7 +611,7 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
     else { return .failure(.invalid) }
     unsafe input.bytes[name.count] = 0
     for index in 0..<target.count { unsafe input.bytes[name.count + 1 + index] = target[index] }
-    let sent = unsafe name.count + 1 + target.count
+    let sent = name.count + 1 + target.count
     defer { for index in 0..<sent { unsafe input.bytes[index] = 0 } }
     switch call(.symbolicLink, node: parent, sent: sent, room: 8) {
     case .failure(let error): return .failure(error)

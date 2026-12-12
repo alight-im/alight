@@ -28,10 +28,18 @@ struct DirectSwitchHarness: DirectSwitchCPU {
     fileprivate let source: Int
   }
 
+  enum End: Equatable { case resumed, deadline, cancelled }
+
+  struct TerminalEvent: Equatable {
+    let thread: UInt64
+    let end: End
+  }
+
   private var slots: [Slot] = []
   private var active: Int? = nil
   private var epoch: UInt64 = 0
   private(set) var waitedService: UInt64 = 0
+  private(set) var terminalEvents: [TerminalEvent] = []
 
   init(now: UInt64, identity: UInt64) {
     precondition(identity != 0)
@@ -110,8 +118,13 @@ struct DirectSwitchHarness: DirectSwitchCPU {
   }
 
   mutating func withdraw(_ wait: Receiver, now: UInt64) -> Bool {
+    withdraw(wait, now: now, end: .resumed)
+  }
+
+  mutating func withdraw(_ wait: Receiver, now: UInt64, end: End) -> Bool {
     guard matches(wait, .receiving) else { return false }
     slots[wait.slot].state = .ready
+    terminalEvents.append(TerminalEvent(thread: wait.thread, end: end))
     return true
   }
 
@@ -170,8 +183,15 @@ struct DirectSwitchHarness: DirectSwitchCPU {
   }
 
   mutating func revoke(_ loan: Donation, now: UInt64) -> Bool {
+    revoke(loan, now: now, end: .resumed)
+  }
+
+  mutating func revoke(_ loan: Donation, now: UInt64, end: End) -> Bool {
     guard outstanding(loan) else { return false }
     restore(loan)
+    terminalEvents.append(TerminalEvent(thread: loan.caller, end: end))
     return true
   }
 }
+
+extension DirectSwitchHarness: DirectSwitchEndingCPU {}

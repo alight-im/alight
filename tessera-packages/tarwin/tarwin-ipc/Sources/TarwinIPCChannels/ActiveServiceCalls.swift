@@ -17,6 +17,7 @@ public struct ActiveServiceCallSlot<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable
   var transactionHead = -1, transactionPrev = -1, transactionNext = -1
   var endpointHead = -1, endpointPrev = -1, endpointNext = -1
   var serverHead = -1, serverPrev = -1, serverNext = -1
+  var callerHead = -1, callerPrev = -1, callerNext = -1
   /// The first heapCount slots use deadlineHeapEntry as the fixed embedded
   /// heap array. An installed slot's deadlineIndex is its position in that
   /// array; the two fields can coexist when one physical slot is both array
@@ -158,7 +159,7 @@ public struct ActiveServiceCalls<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     slots[index].transactionNext = -1
   }
 
-  private mutating func linkRuntime(_ index: Int, endpoint: UInt64, server: UInt64) {
+  private mutating func linkRuntime(_ index: Int, endpoint: UInt64, server: UInt64, caller: UInt64) {
     let endpointHome = bucket(endpoint)
     slots[index].endpointPrev = -1
     slots[index].endpointNext = slots[endpointHome].endpointHead
@@ -174,9 +175,19 @@ public struct ActiveServiceCalls<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
       slots[slots[index].serverNext].serverPrev = index
     }
     slots[serverHome].serverHead = index
+
+    let callerHome = bucket(caller)
+    slots[index].callerPrev = -1
+    slots[index].callerNext = slots[callerHome].callerHead
+    if slots[index].callerNext >= 0 {
+      slots[slots[index].callerNext].callerPrev = index
+    }
+    slots[callerHome].callerHead = index
   }
 
-  private mutating func unlinkRuntime(_ index: Int, endpoint: UInt64, server: UInt64) {
+  private mutating func unlinkRuntime(
+    _ index: Int, endpoint: UInt64, server: UInt64, caller: UInt64
+  ) {
     let endpointHome = bucket(endpoint)
     let endpointPrevious = slots[index].endpointPrev
     let endpointNext = slots[index].endpointNext
@@ -194,6 +205,15 @@ public struct ActiveServiceCalls<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     if serverNext >= 0 { slots[serverNext].serverPrev = serverPrevious }
     slots[index].serverPrev = -1
     slots[index].serverNext = -1
+
+    let callerHome = bucket(caller)
+    let callerPrevious = slots[index].callerPrev
+    let callerNext = slots[index].callerNext
+    if callerPrevious >= 0 { slots[callerPrevious].callerNext = callerNext }
+    else { slots[callerHome].callerHead = callerNext }
+    if callerNext >= 0 { slots[callerNext].callerPrev = callerPrevious }
+    slots[index].callerPrev = -1
+    slots[index].callerNext = -1
   }
 
   private func deadline(of index: Int) -> UInt64 {
@@ -284,9 +304,9 @@ public struct ActiveServiceCalls<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
     let endpoint = slots[index].endpoint
     let transaction = slots[index].transaction
     unlinkTransaction(index, service: service, transaction: transaction)
-    if let server = slots[index].call?.server {
+    if let server = slots[index].call?.server, let caller = slots[index].call?.caller {
       removeDeadline(index)
-      unlinkRuntime(index, endpoint: endpoint, server: server)
+      unlinkRuntime(index, endpoint: endpoint, server: server, caller: caller)
     }
     lastEndedService = slots[index].service
     slots[index].service = 0
@@ -317,6 +337,18 @@ public struct ActiveServiceCalls<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
 
   private func indexOf(service: UInt64, transaction: UInt64) -> Int? {
     transactionIndex(service: service, transaction: transaction, liveOnly: true)
+  }
+
+  /// The live call whose donated scheduling context belongs to `thread`.
+  /// Caller lookup is a hash chain like the other exact runtime keys: a
+  /// direct-deadline interrupt never scans this CPU's whole fixed slot array.
+  private func indexOfCaller(_ thread: UInt64) -> Int? {
+    var index = slots[bucket(thread)].callerHead
+    while index >= 0 {
+      if slots[index].call?.caller == thread { return index }
+      index = slots[index].callerNext
+    }
+    return nil
   }
 
   private func valid(_ reservation: borrowing ActiveServiceCallReservation) -> Bool {
@@ -371,9 +403,10 @@ public struct ActiveServiceCalls<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
       slots[reservation.index].transaction == call.transaction
     else { preconditionFailure("service-call donation does not match its reservation") }
     let server = call.server
+    let caller = call.caller
     slots[reservation.index].call = consume call
     linkRuntime(
-      reservation.index, endpoint: slots[reservation.index].endpoint, server: server)
+      reservation.index, endpoint: slots[reservation.index].endpoint, server: server, caller: caller)
     insertDeadline(reservation.index)
   }
 
@@ -682,5 +715,55 @@ public struct ActiveServiceCalls<CPU: DirectSwitchCPU & ~Copyable>: ~Copyable {
   /// blocked call on the same service at a time (IP-056).
   public func contains(service: ServiceEnd, transaction: UInt64) -> Bool {
     indexOf(service: service.service, transaction: transaction) != nil
+  }
+}
+
+extension ActiveServiceCalls where CPU: DirectSwitchEndingCPU {
+  /// Expire one due call while reporting the explicit scheduler end to the
+  /// caller whose donation is revoked. The deadline heap rule is unchanged:
+  /// only the earliest entry is examined, and an inconsistent or stale token
+  /// is surfaced rather than hidden by deleting call state.
+  public mutating func expireNext(now: UInt64, cpu: inout CPU, end: CPU.End) -> ActiveServiceCancel {
+    guard heapCount != 0 else { return .none }
+    let index = slots[0].deadlineHeapEntry
+    guard index >= 0, slots[index].call != nil else { return .inconsistent }
+    let deadline = deadline(of: index)
+    guard deadline != .max, now >= deadline else { return .none }
+    guard slots[index].call!.expire(now, cpu: &cpu, end: end) else { return .inconsistent }
+    let transaction = slots[index].transaction
+    clear(index)
+    return .cancelled(transaction: transaction)
+  }
+
+  /// Expire the due call whose scheduling context belongs to `thread`.
+  /// A direct-operation deadline interrupt names that exact thread; using
+  /// the heap there could revoke an unrelated earlier call and leave the
+  /// interrupted one asleep. Caller lookup follows the exact-thread hash
+  /// chain rather than scanning unrelated fixed storage in the interrupt.
+  public mutating func expireForCaller(
+    _ thread: UInt64, now: UInt64, cpu: inout CPU, end: CPU.End
+  ) -> ActiveServiceCancel {
+    guard let index = indexOfCaller(thread) else { return .none }
+    let deadline = deadline(of: index)
+    guard deadline != .max, now >= deadline else { return .none }
+    guard slots[index].call!.expire(now, cpu: &cpu, end: end) else { return .inconsistent }
+    let transaction = slots[index].transaction
+    clear(index)
+    return .cancelled(transaction: transaction)
+  }
+
+  /// Cancel the live call whose scheduling context belongs to `thread`,
+  /// whatever its deadline. This is the exact-caller form needed when that
+  /// thread is stopped: peer death and server exit have their own chains,
+  /// and neither may be substituted for cancellation of the caller itself.
+  public mutating func cancelForCaller(
+    _ thread: UInt64, now: UInt64, cpu: inout CPU, end: CPU.End
+  ) -> ActiveServiceCancel {
+    guard let index = indexOfCaller(thread) else { return .none }
+    guard slots[index].call!.cancel(peerClosed: false, now: now, cpu: &cpu, end: end)
+    else { return .inconsistent }
+    let transaction = slots[index].transaction
+    clear(index)
+    return .cancelled(transaction: transaction)
   }
 }

@@ -181,6 +181,25 @@ final class ServiceWaiterTests: XCTestCase {
     XCTAssertEqual(cpu.running, 2)
   }
 
+  func testDeadlineWithdrawalConsumesWaiterAndPropagatesTheTerminalCause() {
+    let fixture = WaiterFixture()
+    var cpu = cpuWithServerAndClient()
+    let storage = waiterSlots(1)
+    defer { destroyWaiterSlots(storage) }
+    var waiters = ServiceWaiters<DirectSwitchHarness>(slots: storage)!
+    XCTAssertTrue(
+      waiters.receive(
+        service: fixture.service, pair: fixture.pair, into: fixture.serverArea,
+        cpu: &cpu, now: 0))
+
+    XCTAssertTrue(waiters.withdraw(thread: 1, cpu: &cpu, now: 9, end: .deadline))
+    XCTAssertEqual(waiters.count, 0)
+    XCTAssertEqual(
+      cpu.terminalEvents, [DirectSwitchHarness.TerminalEvent(thread: 1, end: .deadline)])
+    XCTAssertFalse(waiters.withdraw(thread: 1, cpu: &cpu, now: 10, end: .deadline))
+    XCTAssertEqual(cpu.terminalEvents.count, 1)
+  }
+
   func testQueuedFallbackWithdrawsWaiterSoServerDrainsOlderMessage() {
     let fixture = WaiterFixture()
     var cpu = cpuWithServerAndClient()
@@ -1163,6 +1182,39 @@ final class ServiceParkingTests: XCTestCase {
       serverWaiters.wakeForQueuedMessage(
         service: fixture.service, pair: fixture.pair, cpu: &serverCPU, now: 3,
         parking: &parking, on: 1), ServiceQueuedWake.none)
+  }
+
+  func testTerminalWithdrawalKeepsTheParkingDirectoryExact() {
+    let fixture = WaiterFixture()
+    var cpu = DirectSwitchHarness(now: 0, identity: 1)
+    XCTAssertTrue(cpu.create(id: 1, qos: 5))
+    XCTAssertTrue(cpu.wake(1, now: 0))
+    XCTAssertEqual(cpu.select(now: 0), 1)
+    let storage = waiterSlots(2)
+    let parkStorage = parkSlots(4)
+    defer {
+      destroyWaiterSlots(storage)
+      parkStorage.deallocate()
+    }
+    var waiters = ServiceWaiters<DirectSwitchHarness>(slots: storage)!
+    var parking = ServiceParking(slots: parkStorage)!
+    XCTAssertTrue(
+      waiters.receive(
+        service: fixture.service, pair: fixture.pair, into: fixture.serverArea,
+        cpu: &cpu, now: 0, parking: &parking, on: 3))
+    XCTAssertEqual(parking.parked(service: fixture.service.service, cpu: 3), 1)
+
+    XCTAssertTrue(
+      waiters.withdraw(
+        thread: 1, cpu: &cpu, now: 8, end: .deadline, parking: &parking, on: 3))
+    XCTAssertEqual(parking.parked(service: fixture.service.service, cpu: 3), 0)
+    XCTAssertEqual(parking.count, 0)
+    XCTAssertEqual(
+      cpu.terminalEvents, [DirectSwitchHarness.TerminalEvent(thread: 1, end: .deadline)])
+    XCTAssertFalse(
+      waiters.withdraw(
+        thread: 1, cpu: &cpu, now: 9, end: .deadline, parking: &parking, on: 3))
+    XCTAssertEqual(parking.count, 0)
   }
 
   func testLocalReceiverIsPreferredAndDirectCallClearsTheDirectory() {
