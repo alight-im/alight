@@ -320,7 +320,8 @@ extension KernelFileContext: NamespaceContext {
     unsafe record.initializeMemory(as: UInt8.self, repeating: 0)
     let size = kind == .file ? mount.volume.length(base.view.object, in: snapshot) ?? 0 : 0
     var allocated: UInt64 = 0
-    if kind == .file && unsafe words[2] > 112 {
+    let responseBytes = unsafe words[2]
+    if kind == .file && responseBytes > 112 {
       guard let backed = mount.volume.allocatedBytes(of: base.view.object, in: snapshot)
       else { return .failed(FileCode.ioFailed) }
       allocated = backed

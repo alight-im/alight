@@ -61,6 +61,21 @@ public enum KernelSchedulerDeepDeadlineWithdrawal {
   }
 }
 
+/// The exact gate at which a returning processor's ordered hotplug
+/// restoration stopped. `.processorOnline` means placement was already open,
+/// so the operation had no proof that it was restoring the offline transition
+/// whose comparator and center generation were withdrawn; the registration was
+/// not touched. `.deepRegistrationUnavailable` means placement was still
+/// closed but the platform could not establish a positive replacement
+/// scheduler identity, so placement remains closed. Only `.restored` carries
+/// the replacement binding whose publication preceded reopening.
+public enum KernelSchedulerOfflineRestoration: Equatable, Sendable {
+  case invalidCPU
+  case processorOnline
+  case deepRegistrationUnavailable
+  case restored(KernelSchedulerDeepDeadlineBinding)
+}
+
 extension KernelScheduler {
   /// Move migratable threads and sleep timers off a processor being taken
   /// offline, one bounded pass at a time. Placement is closed first, so no
@@ -236,5 +251,46 @@ extension KernelScheduler {
     let binding = Platform.restoreDeepTimerScheduler(on: cpu)
     leave(mask)
     return binding
+  }
+
+  /// Restore one offlined processor's scheduler registration and reopen it to
+  /// placement in the same scheduler serialization. This is the ordered return
+  /// half of CPU hotplug: the replacement center generation must exist before
+  /// any wake may name the processor, because that first wake's publication
+  /// needs positive scheduler identity in the lane whose comparator belief was
+  /// discarded across power loss. Performing the two mutations under this one
+  /// lock leaves no window in which placement is open behind a withdrawn or
+  /// not-yet-restored registration.
+  ///
+  /// The closed placement bit is required hotplug evidence, not an incidental
+  /// precondition. If it is already open the operation refuses as
+  /// `.processorOnline` rather than replacing a live registration or hiding a
+  /// caller that missed the offline transition. If the platform cannot form a
+  /// positive replacement identity, placement remains closed and the machine
+  /// must keep the processor out of service. A successful result is therefore
+  /// exact evidence of both halves in order: deep registration first, open
+  /// placement second.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func restoreOfflineDeepDeadlineAndPlacement(
+    _ cpu: Int
+  ) -> KernelSchedulerOfflineRestoration {
+    guard cpu >= 0, cpu < cpuCount else { return .invalidCPU }
+    let mask = enter()
+    let old = unsafe environments[cpu]
+    guard !old.online else {
+      leave(mask)
+      return .processorOnline
+    }
+    guard let binding = Platform.restoreDeepTimerScheduler(on: cpu) else {
+      leave(mask)
+      return .deepRegistrationUnavailable
+    }
+    unsafe environments[cpu] = SchedulerCPUEnvironment(
+      online: true, thermalHeadroom: old.thermalHeadroom,
+      runningSiblingJob: old.runningSiblingJob)
+    unsafe coordinator.pointee.setOnline(cpu: cpu, true)
+    leave(mask)
+    return .restored(binding)
   }
 }

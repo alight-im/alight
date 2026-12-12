@@ -12,7 +12,7 @@ import TarwinSyncAdvanced
 /// ticket parking, wake consumption, timeout/cancellation resolution and
 /// interrupt mask intervals are the primitive compositions' unchanged, and
 /// operations with no thread-identity parameter at all — queue wake,
-/// completion publication, unpark publication, batch publication and close —
+/// completion publication, unpark publication, batch transfer and close —
 /// gain no convenience form because there is no identity for the binding to
 /// supply.
 extension HostedWaitQueue {

@@ -14,7 +14,9 @@ import PackageDescription
 // normal or throwing return, exactly-once initialization including scoped
 // scheduler-boundary execution whose throwing attempts are abandoned before
 // their error escapes, fixed lock-free word rings, bounded
-// blocking word queues with atomic caller-sized transfer batches, scoped
+// blocking word queues with atomic caller-sized transfer batches and scoped
+// single-word or serialized-batch publication/consumption sections whose
+// exact transfer edges surround throwing bodies correctly, scoped
 // semaphore permit and work-group activity sections — including exact
 // all-or-nothing activity batches — that republish or complete their exact
 // counted units across normal or throwing return,

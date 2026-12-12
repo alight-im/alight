@@ -1177,6 +1177,20 @@ final class HostedKernelPlatformTests: XCTestCase {
 
     XCTAssertFalse(composition.quiesceDeepTimerComparator(on: -1))
     XCTAssertFalse(composition.quiesceDeepTimerComparator(on: machine.cpuCount))
+    let restorationGates = try XCTUnwrap(machine.run(cpu: 1) {
+      (
+        composition.restoreOfflineDeepDeadlineAndPlacement(-1),
+        composition.restoreOfflineDeepDeadlineAndPlacement(machine.cpuCount),
+        composition.restoreOfflineDeepDeadlineAndPlacement(0)
+      )
+    })
+    XCTAssertEqual(restorationGates.0, .invalidCPU)
+    XCTAssertEqual(restorationGates.1, .invalidCPU)
+    // While placement is already open the ordered return operation is not a
+    // registration refresh: it must not replace the live generation or close
+    // and reopen the processor behind a caller that missed hotplug evidence.
+    XCTAssertEqual(restorationGates.2, .processorOnline)
+    XCTAssertNotNil(fixture.timerLanes.schedulerBinding(on: 0))
     var incomplete = KernelSchedulerEvacuation()
     incomplete.scanIncomplete = true
     guard
@@ -1271,10 +1285,33 @@ final class HostedKernelPlatformTests: XCTestCase {
     XCTAssertTrue(remote.mutation)
     XCTAssertEqual(remote.need?.action, DeepRemoteComparatorAction.none)
     XCTAssertNil(fixture.timerLanes.schedulerBinding(on: 0))
-    let restored = try XCTUnwrap(machine.run(cpu: 1) {
-      composition.restoreOfflineDeepDeadline(0)
+
+    // Ordered restoration is host-composed rather than a pair of independent
+    // calls: evacuation closes placement, the replacement center generation is
+    // registered underneath that closed gate, and only success reopens the
+    // processor. The registration and placement answers are then one exact
+    // hotplug result rather than evidence assembled from separate orderings.
+    let returnEvacuation = try XCTUnwrap(machine.run(cpu: 1) {
+      try XCTUnwrap(composition.evacuateOffline(0))
     })
+    XCTAssertTrue(kernelSchedulerEvacuationEmptiedProcessor(returnEvacuation))
+    XCTAssertFalse(try XCTUnwrap(machine.run(cpu: 1) {
+      try XCTUnwrap(composition.scheduler.processorEnvironment(0)).online
+    }))
+    let restoration = try XCTUnwrap(machine.run(cpu: 1) {
+      composition.restoreOfflineDeepDeadlineAndPlacement(0)
+    })
+    guard case .restored(let restored) = restoration else {
+      return XCTFail("closed placement with no lane fault must restore the returning CPU")
+    }
     XCTAssertEqual(fixture.timerLanes.schedulerBinding(on: 0), restored)
+    XCTAssertTrue(try XCTUnwrap(machine.run(cpu: 1) {
+      try XCTUnwrap(composition.scheduler.processorEnvironment(0)).online
+    }))
+    XCTAssertEqual(
+      try XCTUnwrap(machine.run(cpu: 1) {
+        composition.restoreOfflineDeepDeadlineAndPlacement(0)
+      }), .processorOnline)
   }
 
   /// The hosted machine's frequency topology is fixed when the scheduler is

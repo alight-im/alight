@@ -1772,4 +1772,430 @@ final class BoundedWordQueueTests: XCTestCase {
     XCTAssertEqual(maskDepth, 0)
     XCTAssertEqual(fixture.queue.snapshot().occupancy, 0)
   }
+
+  /// Scoped batch publication runs the producing body before one serialized
+  /// publication edge. The result carries both the body value and the exact
+  /// batch accounting, and the accepted words drain in input FIFO order.
+  func testScopedPublicationBatchPublishesExactPrefixAfterBody() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 4))
+    var machine = BoundedQueueMachine()
+    let input: [UInt64] = [31, 32, 33]
+    var bodyRuns = 0
+
+    let outcome = input.withUnsafeBufferPointer { words -> (Int, KernelBoundedWordQueueEnqueueBatchReport)? in
+      let result: BlockingScopedWordBatchPublicationResult<Int> =
+        fixture.queue.withPublicationBatchBlocking(words: words, machine: &machine) {
+          bodyRuns += 1
+          XCTAssertEqual(fixture.queue.snapshot().occupancy, 0)
+          return 19
+        }
+      guard case .published(let value, report: let report) = consume result else {
+        return nil
+      }
+      return (value, report)
+    }
+    let (value, report) = try XCTUnwrap(outcome)
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(value, 19)
+    XCTAssertEqual(
+      report,
+      KernelBoundedWordQueueEnqueueBatchReport(
+        accepted: 3, stored: 3, transferred: 0, stop: .complete))
+    XCTAssertTrue(machine.wakes.isEmpty)
+
+    var output = [UInt64](repeating: 0, count: 4)
+    let drained = output.withUnsafeMutableBufferPointer { destination in
+      fixture.queue.tryDequeueBatch(into: destination)
+    }
+    XCTAssertEqual(drained.dequeued, 3)
+    XCTAssertEqual(Array(output[..<drained.dequeued]), input)
+  }
+
+  /// Capacity exhaustion in a batch is exact report evidence rather than a
+  /// hidden retry. The body result is preserved, the unpublished suffix
+  /// remains caller-owned input and only the accepted prefix enters the
+  /// circular stream.
+  func testScopedPublicationBatchFullReportPreservesBodyAndSuffixOwnership() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 2))
+    var machine = BoundedQueueMachine()
+    let input: [UInt64] = [41, 42, 43, 44]
+
+    let outcome = input.withUnsafeBufferPointer { words -> (Int, KernelBoundedWordQueueEnqueueBatchReport)? in
+      let result: BlockingScopedWordBatchPublicationResult<Int> =
+        fixture.queue.withPublicationBatchBlocking(words: words, machine: &machine) {
+          return 6
+        }
+      guard case .published(let value, report: let report) = consume result else {
+        return nil
+      }
+      return (value, report)
+    }
+    let (value, report) = try XCTUnwrap(outcome)
+    XCTAssertEqual(value, 6)
+    XCTAssertEqual(
+      report,
+      KernelBoundedWordQueueEnqueueBatchReport(
+        accepted: 2, stored: 2, transferred: 0, stop: .full))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(41))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(42))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .empty)
+
+    // The caller still owns the suffix and can publish it later without any
+    // manufactured duplication of the first batch's accepted prefix.
+    let retryReport = input[2...].withUnsafeBufferPointer { words in
+      fixture.queue.tryEnqueueBatch(words)
+    }
+    XCTAssertEqual(retryReport.accepted, 2)
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(43))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(44))
+  }
+
+  /// A throwing batch producer still performs its serialized publication
+  /// before the error escapes. This is completion assistance for consumers
+  /// already represented as depending on the batch, not admission of extra
+  /// words beyond the exact input prefix the queue can accept.
+  func testScopedPublicationBatchPublishesAcrossThrow() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 3))
+    var machine = BoundedQueueMachine()
+    let input: [UInt64] = [45, 46]
+    var bodyRuns = 0
+
+    do {
+      try input.withUnsafeBufferPointer { words in
+        let throwing: BlockingScopedWordBatchPublicationResult<Int> =
+          try fixture.queue.withPublicationBatchBlocking(words: words, machine: &machine) { () -> Int in
+            bodyRuns += 1
+            throw ScopedWordFailure()
+          }
+        _ = consume throwing
+      }
+      XCTFail("throwing scoped batch publication body returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedWordFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(fixture.queue.snapshot().occupancy, 2)
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(45))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(46))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .empty)
+  }
+
+  /// Direct consumer handoffs inside scoped batch publication remain exact:
+  /// the first input words freeze in FIFO consumer wake snapshots and only
+  /// the remainder enters circular storage. Empty input is a complete empty
+  /// publication and still invokes its body once.
+  func testScopedPublicationBatchDirectTransferAndEmptyBatch() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 4))
+    var machine = BoundedQueueMachine()
+    guard case .queued(let consumer) = fixture.queue.dequeue(thread: 7, context: 107) else {
+      return XCTFail("consumer did not queue")
+    }
+    let input: [UInt64] = [47, 48]
+
+    let report = input.withUnsafeBufferPointer { words -> KernelBoundedWordQueueEnqueueBatchReport? in
+      let result: BlockingScopedWordBatchPublicationResult<Void> =
+        fixture.queue.withPublicationBatchBlocking(words: words, machine: &machine) {
+          XCTAssertEqual(fixture.queue.snapshot().queuedConsumers, 1)
+        }
+      guard case .published(_, report: let report) = consume result else { return nil }
+      return report
+    }
+    XCTAssertEqual(
+      try XCTUnwrap(report),
+      KernelBoundedWordQueueEnqueueBatchReport(
+        accepted: 2, stored: 1, transferred: 1, stop: .complete))
+    XCTAssertEqual(machine.wakes.count, 1)
+    XCTAssertEqual(machine.wakes[0].thread, 7)
+    XCTAssertEqual(machine.wakes[0].snapshot, 47)
+    XCTAssertEqual(fixture.queue.consumeWake(consumer), .consumed(.transferred(47)))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(48))
+
+    let emptyInput = UnsafeBufferPointer<UInt64>(start: nil, count: 0)
+    var emptyBodyRuns = 0
+    let emptyResult: BlockingScopedWordBatchPublicationResult<Int> =
+      fixture.queue.withPublicationBatchBlocking(words: emptyInput, machine: &machine) {
+        emptyBodyRuns += 1
+        return 2
+      }
+    guard case .published(let emptyValue, report: let emptyReport) = consume emptyResult else {
+      return XCTFail("empty scoped publication batch did not complete")
+    }
+    XCTAssertEqual(emptyBodyRuns, 1)
+    XCTAssertEqual(emptyValue, 2)
+    XCTAssertEqual(
+      emptyReport,
+      KernelBoundedWordQueueEnqueueBatchReport(
+        accepted: 0, stored: 0, transferred: 0, stop: .complete))
+    XCTAssertEqual(fixture.queue.snapshot().occupancy, 0)
+  }
+
+  /// Close before scoped batch publication is exact terminal batch evidence:
+  /// the body result is preserved, no word is accepted and circular storage
+  /// remains untouched even though nonempty input was supplied.
+  func testScopedPublicationBatchClosedReportPublishesNothingAfterBody() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 2))
+    var machine = BoundedQueueMachine()
+    guard case .closed = fixture.queue.close() else {
+      return XCTFail("close edge did not complete")
+    }
+    let input: [UInt64] = [95, 96]
+    var bodyRuns = 0
+
+    let outcome = input.withUnsafeBufferPointer { words -> (Int, KernelBoundedWordQueueEnqueueBatchReport)? in
+      let result: BlockingScopedWordBatchPublicationResult<Int> =
+        fixture.queue.withPublicationBatchBlocking(words: words, machine: &machine) {
+          bodyRuns += 1
+          return 11
+        }
+      guard case .published(let value, report: let report) = consume result else { return nil }
+      return (value, report)
+    }
+    let (value, report) = try XCTUnwrap(outcome)
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(value, 11)
+    XCTAssertEqual(
+      report,
+      KernelBoundedWordQueueEnqueueBatchReport(
+        accepted: 0, stored: 0, transferred: 0, stop: .closed))
+    XCTAssertTrue(machine.wakes.isEmpty)
+    XCTAssertEqual(fixture.queue.snapshot().occupancy, 0)
+    XCTAssertEqual(fixture.queue.tryDequeue(), .closed)
+  }
+
+  /// The interrupt-safe batch publication masks the complete serialized
+  /// accounting edge once, never the arbitrary producer body.
+  func testScopedPublicationBatchInterruptsMasksOnlyBatchEdge() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 2))
+    var machine = BoundedQueueMachine()
+    let input: [UInt64] = [49]
+    var maskDepth = 0
+    var maxDepth = 0
+    var bodySawMasked = false
+    let mask: () -> UInt64 = {
+      maskDepth += 1
+      maxDepth = max(maxDepth, maskDepth)
+      return UInt64(maskDepth)
+    }
+    let restore: (UInt64) -> Void = { _ in maskDepth -= 1 }
+
+    let outcome = input.withUnsafeBufferPointer { words -> Int? in
+      let result: BlockingScopedWordBatchPublicationResult<Int> =
+        fixture.queue.withPublicationBatchBlockingInterrupts(
+          words: words, machine: &machine, mask: mask, restore: restore
+        ) {
+          bodySawMasked = maskDepth != 0
+          return 8
+        }
+      guard case .published(let value, report: let report) = consume result else { return nil }
+      XCTAssertEqual(report.accepted, 1)
+      return value
+    }
+    XCTAssertEqual(try XCTUnwrap(outcome), 8)
+    XCTAssertFalse(bodySawMasked)
+    XCTAssertEqual(maxDepth, 1)
+    XCTAssertEqual(maskDepth, 0)
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(49))
+  }
+
+  /// Scoped batch consumption removes the exact FIFO prefix before invoking
+  /// its body. The body sees only initialized consumed words, and the result
+  /// carries the complete serialized batch report.
+  func testScopedConsumptionBatchDeliversExactFifoPrefix() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 4))
+    for word in [UInt64(51), 52, 53] {
+      XCTAssertEqual(fixture.queue.tryEnqueue(word), .stored)
+    }
+    var machine = BoundedQueueMachine()
+    var output = [UInt64](repeating: 0, count: 2)
+    var bodyWords: [UInt64] = []
+
+    let outcome = output.withUnsafeMutableBufferPointer { destination -> (Int, KernelBoundedWordQueueDequeueBatchReport)? in
+      let result: BlockingScopedWordBatchConsumptionResult<Int> =
+        fixture.queue.withConsumptionBatchBlocking(into: destination, machine: &machine) { words in
+          XCTAssertEqual(fixture.queue.snapshot().occupancy, 1)
+          bodyWords = Array(words)
+          return words.reduce(0) { $0 + Int($1) }
+        }
+      guard case .consumed(let value, report: let report) = consume result else { return nil }
+      return (value, report)
+    }
+    let (value, report) = try XCTUnwrap(outcome)
+    XCTAssertEqual(bodyWords, [51, 52])
+    XCTAssertEqual(value, 103)
+    XCTAssertEqual(
+      report,
+      KernelBoundedWordQueueDequeueBatchReport(
+        dequeued: 2, producerTransfers: 0, stop: .complete))
+    XCTAssertEqual(output, [51, 52])
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(53))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .empty)
+  }
+
+  /// A throwing batch-consuming body cannot compensate the removal edge.
+  /// Every consumed word remains exactly consumed, while words the batch did
+  /// not reach remain in circular FIFO order.
+  func testScopedConsumptionBatchThrowingBodyConsumesExactlyOnce() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 4))
+    for word in [UInt64(61), 62, 63] {
+      XCTAssertEqual(fixture.queue.tryEnqueue(word), .stored)
+    }
+    var machine = BoundedQueueMachine()
+    var output = [UInt64](repeating: 0, count: 2)
+    var bodyRuns = 0
+
+    do {
+      try output.withUnsafeMutableBufferPointer { destination in
+        let throwing: BlockingScopedWordBatchConsumptionResult<Int> =
+          try fixture.queue.withConsumptionBatchBlocking(into: destination, machine: &machine) { words -> Int in
+            bodyRuns += 1
+            XCTAssertEqual(Array(words), [61, 62])
+            throw ScopedWordFailure()
+          }
+        _ = consume throwing
+      }
+      XCTFail("throwing scoped batch consumption body returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedWordFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(output, [61, 62])
+    XCTAssertEqual(fixture.queue.snapshot().occupancy, 1)
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(63))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .empty)
+  }
+
+  /// Partial and drained-close batch evidence reaches the body as an exact
+  /// possibly-empty prefix. Empty output is a complete empty consumption,
+  /// not an invalid input invention.
+  func testScopedConsumptionBatchPartialCloseAndEmptyOutputEvidence() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 2))
+    XCTAssertEqual(fixture.queue.tryEnqueue(71), .stored)
+    var machine = BoundedQueueMachine()
+    var output = [UInt64](repeating: 0, count: 3)
+    var firstBodyWords: [UInt64]? = nil
+
+    let firstReport = output.withUnsafeMutableBufferPointer { destination -> KernelBoundedWordQueueDequeueBatchReport? in
+      let result: BlockingScopedWordBatchConsumptionResult<Void> =
+        fixture.queue.withConsumptionBatchBlocking(into: destination, machine: &machine) { words in
+          firstBodyWords = Array(words)
+        }
+      guard case .consumed(_, report: let report) = consume result else { return nil }
+      return report
+    }
+    XCTAssertEqual(firstBodyWords, [71])
+    XCTAssertEqual(
+      try XCTUnwrap(firstReport),
+      KernelBoundedWordQueueDequeueBatchReport(
+        dequeued: 1, producerTransfers: 0, stop: .empty))
+
+    guard case .closed = fixture.queue.close() else {
+      return XCTFail("close edge did not complete")
+    }
+    var closeBodyRuns = 0
+    let closeReport = output.withUnsafeMutableBufferPointer { destination -> KernelBoundedWordQueueDequeueBatchReport? in
+      let result: BlockingScopedWordBatchConsumptionResult<Void> =
+        fixture.queue.withConsumptionBatchBlocking(into: destination, machine: &machine) { words in
+          closeBodyRuns += 1
+          XCTAssertEqual(words.count, 0)
+        }
+      guard case .consumed(_, report: let report) = consume result else { return nil }
+      return report
+    }
+    XCTAssertEqual(closeBodyRuns, 1)
+    XCTAssertEqual(
+      try XCTUnwrap(closeReport),
+      KernelBoundedWordQueueDequeueBatchReport(
+        dequeued: 0, producerTransfers: 0, stop: .closed))
+
+    let emptyOutput = UnsafeMutableBufferPointer<UInt64>(start: nil, count: 0)
+    var emptyBodyRuns = 0
+    let emptyResult: BlockingScopedWordBatchConsumptionResult<Int> =
+      fixture.queue.withConsumptionBatchBlocking(into: emptyOutput, machine: &machine) { words in
+        emptyBodyRuns += 1
+        XCTAssertEqual(words.count, 0)
+        return 4
+      }
+    guard case .consumed(let emptyValue, report: let emptyReport) = consume emptyResult else {
+      return XCTFail("empty scoped consumption batch did not complete")
+    }
+    XCTAssertEqual(emptyBodyRuns, 1)
+    XCTAssertEqual(emptyValue, 4)
+    XCTAssertEqual(
+      emptyReport,
+      KernelBoundedWordQueueDequeueBatchReport(
+        dequeued: 0, producerTransfers: 0, stop: .complete))
+  }
+
+  /// Batch consumption transfers queued producer words into the positions it
+  /// frees before the body runs. The machine receives exact producer wake
+  /// evidence and the consumed output remains the original FIFO prefix.
+  func testScopedConsumptionBatchTransfersQueuedProducersBeforeBody() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 2))
+    XCTAssertEqual(fixture.queue.tryEnqueue(81), .stored)
+    XCTAssertEqual(fixture.queue.tryEnqueue(82), .stored)
+    guard case .queued(let producer) = fixture.queue.enqueue(
+      83, thread: 9, context: 109)
+    else { return XCTFail("producer did not queue") }
+    var machine = BoundedQueueMachine()
+    var output = [UInt64](repeating: 0, count: 2)
+    var bodyWords: [UInt64] = []
+
+    let report = output.withUnsafeMutableBufferPointer { destination -> KernelBoundedWordQueueDequeueBatchReport? in
+      let result: BlockingScopedWordBatchConsumptionResult<Void> =
+        fixture.queue.withConsumptionBatchBlocking(into: destination, machine: &machine) { words in
+          bodyWords = Array(words)
+          XCTAssertEqual(fixture.queue.snapshot().occupancy, 1)
+        }
+      guard case .consumed(_, report: let report) = consume result else { return nil }
+      return report
+    }
+    XCTAssertEqual(bodyWords, [81, 82])
+    XCTAssertEqual(
+      try XCTUnwrap(report),
+      KernelBoundedWordQueueDequeueBatchReport(
+        dequeued: 2, producerTransfers: 1, stop: .complete))
+    XCTAssertEqual(machine.wakes.count, 1)
+    XCTAssertEqual(machine.wakes[0].thread, 9)
+    XCTAssertEqual(machine.wakes[0].snapshot, 2)
+    XCTAssertEqual(fixture.queue.consumeWake(producer), .consumed(.transferred(2)))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(83))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .empty)
+  }
+
+  /// The interrupt-safe batch consumption masks the complete serialized
+  /// removal edge once, never the arbitrary consuming body.
+  func testScopedConsumptionBatchInterruptsMasksOnlyBatchEdge() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 2))
+    XCTAssertEqual(fixture.queue.tryEnqueue(91), .stored)
+    var machine = BoundedQueueMachine()
+    var output = [UInt64](repeating: 0, count: 1)
+    var maskDepth = 0
+    var maxDepth = 0
+    var bodySawMasked = false
+    let mask: () -> UInt64 = {
+      maskDepth += 1
+      maxDepth = max(maxDepth, maskDepth)
+      return UInt64(maskDepth)
+    }
+    let restore: (UInt64) -> Void = { _ in maskDepth -= 1 }
+
+    let outcome = output.withUnsafeMutableBufferPointer { destination -> Int? in
+      let result: BlockingScopedWordBatchConsumptionResult<Int> =
+        fixture.queue.withConsumptionBatchBlockingInterrupts(
+          into: destination, machine: &machine, mask: mask, restore: restore
+        ) { words in
+          bodySawMasked = maskDepth != 0
+          XCTAssertEqual(Array(words), [91])
+          return 10
+        }
+      guard case .consumed(let value, report: let report) = consume result else { return nil }
+      XCTAssertEqual(report.dequeued, 1)
+      return value
+    }
+    XCTAssertEqual(try XCTUnwrap(outcome), 10)
+    XCTAssertFalse(bodySawMasked)
+    XCTAssertEqual(maxDepth, 1)
+    XCTAssertEqual(maskDepth, 0)
+    XCTAssertEqual(fixture.queue.snapshot().occupancy, 0)
+  }
 }

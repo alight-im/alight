@@ -654,8 +654,19 @@ func probeQuiesceDeepComparator(on cpu: Int) -> Bool {
   guard cpu >= 0, cpu < cpuCount, let remoteCalls = probeDeepRemoteCalls()
   else { return false }
   let posted = unsafe remoteCalls.pointee.postQuiescence(on: cpu)
-  guard case .queued(let interruptTarget) = posted else { return false }
-  if interruptTarget, unsafe !remoteCalls.pointee.sendQuiescenceInterrupt(on: cpu) { return false }
+  let sendDrain: Bool
+  switch posted {
+  case .unavailable:
+    return false
+  case .queued(let interruptTarget):
+    sendDrain = interruptTarget
+  case .busy:
+    // Hotplug serialization makes a busy pinned call the same operation this
+    // caller is already waiting for. Its poster owes the one drain interrupt;
+    // sending another here would turn a wait into duplicate hardware evidence.
+    sendDrain = false
+  }
+  if sendDrain, unsafe !remoteCalls.pointee.sendQuiescenceInterrupt(on: cpu) { return false }
   let end = monotonic() &+ 20 * millisecond
   while unsafe !remoteCalls.pointee.quiesced(on: cpu) {
     guard monotonic() < end else { return false }
@@ -2245,9 +2256,11 @@ func controller() -> Never {
     // withdrawn generation and publish a new one; merely keeping the old key
     // would let a registration whose power-transition comparator state is
     // unknown carry later sleep deadlines.
-    guard let restored = scheduler.restoreOfflineDeepDeadline(target) else { fail(0xf9) }
+    let restoration = scheduler.restoreOfflineDeepDeadlineAndPlacement(target)
+    guard case .restored(let restored) = restoration else { fail(0xf9) }
     guard restored.key != evacuatedSource, restored.isValid(in: lane.pointee),
-      probeDeepSchedulerSource(on: target) == restored.key
+      probeDeepSchedulerSource(on: target) == restored.key,
+      scheduler.processorEnvironment(target)?.online == true
     else { fail(0xfa) }
     note("evacuation.deep-restored", 1)
 

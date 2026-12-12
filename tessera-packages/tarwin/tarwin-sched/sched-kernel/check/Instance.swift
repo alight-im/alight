@@ -485,6 +485,12 @@ public func checkSchedulerInstance(
         seen += withdrawal.mutation ? 2 : 1
       }
       if scheduler.restoreOfflineDeepDeadline(0) != nil { seen += 1 }
+      switch scheduler.restoreOfflineDeepDeadlineAndPlacement(0) {
+      case .invalidCPU: seen += 4
+      case .processorOnline: seen += 8
+      case .deepRegistrationUnavailable: seen += 16
+      case .restored(let binding): seen += binding.token &+ 32
+      }
     }
     _ = scheduler.setOnline(0, true)
   }

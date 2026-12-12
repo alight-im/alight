@@ -250,6 +250,17 @@ final class AcpiDeviceWakeTests: XCTestCase {
         extraObjects: wakeDevice("GED0", wakeName("_HID", wakeString("ACPI0013")))
           + emptyEvents))
     XCTAssertEqual(decodeDeviceWake(&emptyACPI).failure, .malformedWake)
+
+    let noPinEvents = wakeDevice(
+      "GPI0",
+      wakeGPIOEvents([wakeGPIOInterrupt(pin: UInt16.max)])
+        + wakeMethod("_EVT", argumentCount: 1, body: []))
+    var noPinACPI = loaded(
+      wakeTable(
+        deviceBody: emptyBody,
+        extraObjects: wakeDevice("GED0", wakeName("_HID", wakeString("ACPI0013")))
+          + noPinEvents))
+    XCTAssertEqual(decodeDeviceWake(&noPinACPI).failure, .malformedWake)
   }
 
   func testPackageWakeReferenceToOrdinaryDeviceIsMalformed() throws {

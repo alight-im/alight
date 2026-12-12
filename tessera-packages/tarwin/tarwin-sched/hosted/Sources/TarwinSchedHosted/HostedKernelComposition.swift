@@ -474,6 +474,30 @@ public final class HostedKernelSchedulerComposition<Owner: HostedKernelScheduler
     return scheduler.restoreOfflineDeepDeadline(cpu)
   }
 
+  /// Run the ordered return half of processor hotplug: invalidate the exact
+  /// per-CPU frequency-register evidence power loss destroyed, restore the
+  /// scheduler's replacement deadline-center generation, and only then reopen
+  /// the processor to placement. The scheduler operation keeps the latter two
+  /// mutations inside one scheduler-lock serialization, so no wake can choose
+  /// the returning processor while its lane still names the withdrawn
+  /// generation or no positive registration at all. The result names the gate
+  /// exactly; `.deepRegistrationUnavailable` leaves placement closed, while
+  /// `.processorOnline` is positive evidence that this ordering did not apply.
+  @discardableResult
+  public func restoreOfflineDeepDeadlineAndPlacement(
+    _ cpu: Int
+  ) -> KernelSchedulerOfflineRestoration {
+    // Frequency invalidation belongs to the offline return, not to a refused
+    // gate check. Hotplug serialization makes this closed-placement read the
+    // same transition evidence the scheduler operation rechecks under its
+    // lock; a CPU already in placement therefore keeps its live register
+    // belief untouched.
+    if scheduler.processorEnvironment(cpu)?.online == false {
+      Owner.frequencyRegisterContextLost(on: cpu)
+    }
+    return scheduler.restoreOfflineDeepDeadlineAndPlacement(cpu)
+  }
+
   /// Start every secondary processor through the machine's start firmware
   /// (Tarwin.md section 6.7). Each start is one asynchronous firmware call:
   /// it returns once firmware has accepted it, and the CPU arrives at the

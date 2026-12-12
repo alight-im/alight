@@ -108,10 +108,6 @@ private func acpiWakeUInt32<Host: AcpiHost>(
   return acpiUInt32(plain)
 }
 
-private func acpiWakeLittle16(_ bytes: [UInt8], _ at: Int) -> Int {
-  Int(bytes[at]) | Int(bytes[at + 1]) << 8
-}
-
 /// The number of GPIO Interrupt Connection descriptors in a controller's
 /// `_AEI`, or nil when the object is not exactly the resource-template Buffer
 /// ACPI defines. Every descriptor is checked structurally here because a
@@ -120,9 +116,9 @@ private func acpiWakeLittle16(_ bytes: [UInt8], _ at: Int) -> Int {
 /// own textual resource-source name must also resolve back to the controller;
 /// `_AEI` is defined as evidence for that controller's pins, not for pins of
 /// some other device.
-private func acpiGPIOEventDescriptorCount<Host: AcpiHost>(
+private func acpiGPIOEventTemplateForWake<Host: AcpiHost>(
   _ acpi: inout AcpiInterpreter<Host>, controller: AcpiNodeID
-) -> Int? {
+) -> [AcpiGPIOEventTemplateDescriptor]? {
   // ACPI requires one one-argument `_EVT` in the GPIO controller scope even
   // when some pins also have numbered methods; without it the `_AEI` rows do
   // not form the specified event interface at all.
@@ -136,57 +132,10 @@ private func acpiGPIOEventDescriptorCount<Host: AcpiHost>(
   case .absent, .failed, .value:
     return nil
   }
-
-  var count = 0
-  var at = 0
-  while at < bytes.count {
-    if bytes[at] == 0x79 {
-      guard at + 1 < bytes.count, bytes[at + 1] == 0, at + 2 == bytes.count else {
-        return nil
-      }
-      return count
-    }
-    guard bytes[at] == 0x8c, bytes.count - at >= 3 else { return nil }
-    let length = Int(bytes[at + 1]) | Int(bytes[at + 2]) << 8
-    guard length >= 22, bytes.count - at - 3 >= length else { return nil }
-    let end = at + 3 + length
-
-    // Fixed descriptor fields. Offsets in the resource template format are
-    // relative to the descriptor tag byte, not to the body.
-    guard bytes[at + 3] == 1, bytes[at + 4] == 0 else { return nil }
-    let generalLow = bytes[at + 5]
-    guard bytes[at + 6] == 0, generalLow & 0xfe == 0, generalLow & 1 != 0 else {
-      return nil
-    }
-    let interruptLow = bytes[at + 7]
-    guard bytes[at + 8] == 0, interruptLow & 0xe0 == 0 else { return nil }
-    let polarity = (interruptLow >> 1) & 0x03
-    guard polarity != 0x03, polarity != 0x02 || interruptLow & 1 != 0 else {
-      return nil
-    }
-    let pinConfiguration = bytes[at + 9]
-    guard pinConfiguration <= 0x03 || pinConfiguration >= 0x80 else { return nil }
-    guard bytes[at + 16] == 0 else { return nil }
-
-    let pinTableOffset = acpiWakeLittle16(bytes, at + 14)
-    let sourceOffset = acpiWakeLittle16(bytes, at + 17)
-    let vendorOffset = acpiWakeLittle16(bytes, at + 19)
-    let vendorLength = acpiWakeLittle16(bytes, at + 21)
-    guard pinTableOffset >= 23, sourceOffset >= pinTableOffset,
-      vendorOffset >= sourceOffset, vendorOffset + vendorLength == end - at,
-      (sourceOffset - pinTableOffset) & 1 == 0, sourceOffset - pinTableOffset >= 2
-    else { return nil }
-
-    var source = Array(bytes[(at + sourceOffset)..<(at + vendorOffset)])
-    if source.last == 0 { source.removeLast() }
-    guard !source.isEmpty, !source.contains(0),
-      acpi.lookup(source, from: controller) == controller
-    else { return nil }
-
-    count += 1
-    at = end
-  }
-  return nil
+  guard case .success(let descriptors) = acpiGPIOEventTemplateDescriptors(
+    &acpi, controller: controller, template: bytes)
+  else { return nil }
+  return descriptors
 }
 
 private func acpiWakeGPE<Host: AcpiHost>(
@@ -208,10 +157,11 @@ private func acpiWakeGPE<Host: AcpiHost>(
   // A GPIO controller is not identified by one fixed HID. `_AEI` is the
   // exact namespace evidence that its controller-relative interrupt indexes
   // are ACPI events. Its descriptors are counted and validated so the `_PRW`
-  // index is known to exist; a device without that exact resource-template
-  // evidence is not package-form wake evidence at all.
-  if let eventCount = acpiGPIOEventDescriptorCount(&acpi, controller: device),
-    bit < UInt32(eventCount)
+  // index is known to exist and to carry at least one usable pin; a device
+  // without that exact resource-template evidence is not package-form wake
+  // evidence at all.
+  if let descriptors = acpiGPIOEventTemplateForWake(&acpi, controller: device),
+    bit < UInt32(descriptors.count), !descriptors[Int(bit)].pins.isEmpty
   {
     return .gpioEvent(controller: device, index: bit)
   }

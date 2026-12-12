@@ -141,6 +141,26 @@ final class EvacuationTests: XCTestCase {
     return (total, passes)
   }
 
+  /// Ordered restoration is gated on the exact hotplug shape before the
+  /// platform hook is allowed to replace a registration: an absent CPU and an
+  /// already-online CPU mutate nothing, while a closed processor whose
+  /// platform cannot form positive deep-center identity remains closed. A
+  /// direct-comparator platform is exactly such a composition; deep-center
+  /// hotplug restoration cannot be inferred from its legacy timer hook.
+  func testOrderedRestorationGatesRegistrationAndPlacement() {
+    let scheduler = filled(threads: 1)
+    XCTAssertEqual(scheduler.restoreOfflineDeepDeadlineAndPlacement(-1), .invalidCPU)
+    XCTAssertEqual(
+      scheduler.restoreOfflineDeepDeadlineAndPlacement(cpus), .invalidCPU)
+    XCTAssertEqual(scheduler.restoreOfflineDeepDeadlineAndPlacement(0), .processorOnline)
+    XCTAssertEqual(scheduler.processorEnvironment(0)?.online, true)
+
+    XCTAssertTrue(scheduler.setOnline(0, false))
+    XCTAssertEqual(
+      scheduler.restoreOfflineDeepDeadlineAndPlacement(0), .deepRegistrationUnavailable)
+    XCTAssertEqual(scheduler.processorEnvironment(0)?.online, false)
+  }
+
   /// Sleeping threads leave the offlined processor for the survivors with
   /// their state, and their timers follow them with the exact deadline and
   /// window they were armed with.

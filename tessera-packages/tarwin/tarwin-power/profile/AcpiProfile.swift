@@ -820,3 +820,42 @@ public func acpiGenericEventDeviceProfile(
   }
   return total
 }
+
+// Instantiates GPIO-signaled event decoding, exact package/dispatch lookup
+// and invocation in the embedded object profile. GPIO-controller register
+// ownership, interrupt acknowledgement and deferred execution remain machine
+// composition.
+public func acpiGPIOEventDeviceProfile(
+  _ host: ProfileHost, _ table: UnsafeRawPointer, _ length: Int,
+  _ devices: UnsafeMutablePointer<AcpiGPIOEventDevice>, _ deviceCount: Int,
+  _ descriptors: UnsafeMutablePointer<AcpiGPIOEventDescriptor>, _ descriptorCount: Int,
+  _ pins: UnsafeMutablePointer<AcpiGPIOEventPin>, _ pinCount: Int
+) -> Int {
+  var acpi = AcpiInterpreter(host: host)
+  guard acpi.load(PinnedTable(bytes: UnsafeRawBufferPointer(start: table, count: length))) == nil
+  else { return 0 }
+  let deviceBuffer = UnsafeMutableBufferPointer(start: devices, count: deviceCount)
+  let descriptorBuffer = UnsafeMutableBufferPointer(start: descriptors, count: descriptorCount)
+  let pinBuffer = UnsafeMutableBufferPointer(start: pins, count: pinCount)
+  guard case .success(let counts) = acpiGPIOEventDevices(
+    &acpi, devices: deviceBuffer, descriptors: descriptorBuffer, pins: pinBuffer),
+    counts.pinCount != 0
+  else { return 0 }
+  var total = counts.deviceCount + counts.descriptorCount + counts.pinCount
+  let descriptorRows = UnsafeBufferPointer(descriptorBuffer)
+  let pinRows = UnsafeBufferPointer(pinBuffer)
+  if let first = pinRows.first,
+    let row = acpiGPIOEventPin(
+      in: pinRows, count: counts.pinCount, controller: first.controller, pin: first.pin)
+  {
+    total += Int(row.pin)
+    if let descriptor = acpiGPIOEventDescriptor(
+      in: descriptorRows, count: counts.descriptorCount,
+      controller: row.controller, index: row.descriptorIndex)
+    {
+      total += Int(descriptor.index)
+    }
+    if case .success = acpiInvokeGPIOEvent(&acpi, event: row) { total += 1 }
+  }
+  return total
+}

@@ -1670,6 +1670,29 @@ public enum BlockingScopedWordConsumptionResult<R: ~Copyable>: ~Copyable {
   case invalid
 }
 
+/// Result of a scoped bounded-word-queue batch publication section.
+/// `.published` pairs the body result with the exact serialized batch
+/// report. The report is the complete evidence: `accepted` and the stored/
+/// transferred split name how much of the input entered the queue, while
+/// `stop` distinguishes complete publication, capacity exhaustion with an
+/// unpublished caller-owned suffix and close before any publication. Batch
+/// admission is deliberately nonblocking, so there are no timeout,
+/// cancellation or fixed-wait-storage cases.
+public enum BlockingScopedWordBatchPublicationResult<R: ~Copyable>: ~Copyable {
+  case published(R, report: KernelBoundedWordQueueEnqueueBatchReport)
+}
+
+/// Result of a scoped bounded-word-queue batch consumption section.
+/// `.consumed` pairs the body result with the exact serialized batch
+/// report. The body has already received the consumed FIFO prefix whose
+/// length is `report.dequeued`; `stop` distinguishes output-capacity
+/// completion, open-queue emptiness and drained-close evidence. Batch
+/// removal is deliberately nonblocking, so there are no timeout,
+/// cancellation or fixed-wait-storage cases.
+public enum BlockingScopedWordBatchConsumptionResult<R: ~Copyable>: ~Copyable {
+  case consumed(R, report: KernelBoundedWordQueueDequeueBatchReport)
+}
+
 extension KernelBoundedWordQueue {
   /// Run `body` as the work whose completion publishes `word` and perform
   /// exactly that publication through the blocking adapter before returning,
@@ -1831,5 +1854,125 @@ extension KernelBoundedWordQueue {
     case .closed: return .closed
     case .invalid: return .invalid
     }
+  }
+
+  /// Run `body` as the work whose completion publishes the exact caller-
+  /// supplied word batch, then perform that serialized nonblocking batch
+  /// publication before returning, including when the body throws. The input
+  /// storage is the batch itself: the caller must initialize and pin it before
+  /// entry, freeze its contents before the body starts and neither mutate nor
+  /// reuse that storage until this operation has performed its publication.
+  /// The primitive copies no defensive batch because kernel scoped sections
+  /// cannot allocate; violating the freeze is caller-contract corruption.
+  /// The body runs outside every primitive gate. Publication is one atomic
+  /// accounting edge rather than a loop of single-word operations: direct consumer
+  /// handoffs are forwarded to the machine in FIFO order, circular storage
+  /// accepts the remaining prefix until capacity, and words at or beyond
+  /// `report.accepted` remain unpublished caller-owned input.
+  ///
+  /// Empty input is the primitive's complete empty publication, so the body
+  /// still runs exactly once and the returned report has `accepted == 0` and
+  /// `.complete`. This scope adds no sleeping admission: capacity exhaustion
+  /// and close are exact report evidence rather than hidden blocking or
+  /// partial retry. On throwing return the same batch publication happens
+  /// before the error escapes, giving failed batch production the same
+  /// completion assistance as the single-word scoped form.
+  @_semantics("tarwin.context.any")
+  public borrowing func withPublicationBatchBlocking<M: EdgeWaitBlockingMachine, R: ~Copyable>(
+    words input: UnsafeBufferPointer<UInt64>,
+    pause: () -> Void = {},
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedWordBatchPublicationResult<R> {
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = unsafe tryEnqueueBatchBlocking(pause: pause, input, machine: &machine)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+    let report = unsafe tryEnqueueBatchBlocking(pause: pause, input, machine: &machine)
+    return .published(value, report: report)
+  }
+
+  /// Interrupt-safe form of `withPublicationBatchBlocking`. One mask/restore
+  /// pair wraps the complete caller-selected accounting edge exactly as in
+  /// `tryEnqueueBatchBlockingInterrupts`; the arbitrary caller body is never
+  /// part of that architecture-masked interval.
+  @_semantics("tarwin.context.any")
+  public borrowing func withPublicationBatchBlockingInterrupts<M: EdgeWaitBlockingMachine, R: ~Copyable>(
+    words input: UnsafeBufferPointer<UInt64>,
+    pause: () -> Void = {},
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedWordBatchPublicationResult<R> {
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = unsafe tryEnqueueBatchBlockingInterrupts(
+          pause: pause, input, machine: &machine, mask: mask, restore: restore)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+    let report = unsafe tryEnqueueBatchBlockingInterrupts(
+      pause: pause, input, machine: &machine, mask: mask, restore: restore)
+    return .published(value, report: report)
+  }
+
+  /// Consume one serialized nonblocking batch into `output` and run `body`
+  /// once with the exact consumed FIFO prefix. The batch edge completes
+  /// before the body because those words are the work's input. The buffer
+  /// passed to the body starts at `output` and has length
+  /// `report.dequeued`; positions outside that prefix are not consumption
+  /// evidence. The pointer is valid only for the body invocation and must
+  /// not be stored or used after it returns.
+  ///
+  /// Empty output is the primitive's complete empty consumption, so the body
+  /// runs once with an empty prefix and the returned report has
+  /// `dequeued == 0` and `.complete`. When the body throws, the error escapes
+  /// without compensation publication: every word in the prefix was already
+  /// removed exactly once, and re-inserting it would reorder the stream and
+  /// can duplicate a later consumer's grant. Compositions needing retry or
+  /// dead-letter policy must carry that policy in the throwing body's own
+  /// evidence.
+  @_semantics("tarwin.context.any")
+  public borrowing func withConsumptionBatchBlocking<M: EdgeWaitBlockingMachine, R: ~Copyable>(
+    into output: UnsafeMutableBufferPointer<UInt64>,
+    pause: () -> Void = {},
+    machine: inout M,
+    _ body: (UnsafeBufferPointer<UInt64>) throws -> R
+  ) rethrows -> BlockingScopedWordBatchConsumptionResult<R> {
+    let report = unsafe tryDequeueBatchBlocking(pause: pause, into: output, machine: &machine)
+    precondition(
+      report.dequeued <= output.count,
+      "bounded word batch consumption report exceeded its output storage")
+    let words = unsafe UnsafeBufferPointer(start: output.baseAddress, count: report.dequeued)
+    return unsafe .consumed(try body(words), report: report)
+  }
+
+  /// Interrupt-safe form of `withConsumptionBatchBlocking`. One mask/restore
+  /// pair wraps the complete caller-selected removal and producer-transfer
+  /// edge exactly as in `tryDequeueBatchBlockingInterrupts`; the arbitrary
+  /// caller body is never part of that architecture-masked interval.
+  @_semantics("tarwin.context.any")
+  public borrowing func withConsumptionBatchBlockingInterrupts<M: EdgeWaitBlockingMachine, R: ~Copyable>(
+    into output: UnsafeMutableBufferPointer<UInt64>,
+    pause: () -> Void = {},
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: (UnsafeBufferPointer<UInt64>) throws -> R
+  ) rethrows -> BlockingScopedWordBatchConsumptionResult<R> {
+    let report = unsafe tryDequeueBatchBlockingInterrupts(
+      pause: pause, into: output, machine: &machine, mask: mask, restore: restore)
+    precondition(
+      report.dequeued <= output.count,
+      "bounded word batch consumption report exceeded its output storage")
+    let words = unsafe UnsafeBufferPointer(start: output.baseAddress, count: report.dequeued)
+    return unsafe .consumed(try body(words), report: report)
   }
 }

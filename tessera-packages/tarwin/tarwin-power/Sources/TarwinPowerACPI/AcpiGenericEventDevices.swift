@@ -95,88 +95,6 @@ private struct PendingGenericEventDevice {
   var events: [AcpiGenericEvent]
 }
 
-private enum AcpiNumberedEventName: Equatable {
-  case notEvent
-  case malformed
-  case event(UInt8, AcpiGPEEventTrigger)
-}
-
-private func acpiGenericHexDigit(_ byte: UInt8) -> UInt8? {
-  switch byte {
-  case UInt8(ascii: "0")...UInt8(ascii: "9"): return byte - UInt8(ascii: "0")
-  case UInt8(ascii: "A")...UInt8(ascii: "F"): return byte - UInt8(ascii: "A") + 10
-  default: return nil
-  }
-}
-
-private func acpiNumberedEventName(_ name: [UInt8]?) -> AcpiNumberedEventName {
-  guard let name, name.count == 4 else { return .notEvent }
-  guard name[0] == UInt8(ascii: "_") else { return .notEvent }
-  // `_EVT` is the generic fallback method, not a malformed two-digit `_Exx`
-  // name: `V` and `T` are ordinary letters in its separately specified name.
-  if name == [UInt8(ascii: "_"), UInt8(ascii: "E"), UInt8(ascii: "V"), UInt8(ascii: "T")] {
-    return .notEvent
-  }
-  let trigger: AcpiGPEEventTrigger
-  switch name[1] {
-  case UInt8(ascii: "L"): trigger = .level
-  case UInt8(ascii: "E"): trigger = .edge
-  default: return .notEvent
-  }
-  guard let high = acpiGenericHexDigit(name[2]), let low = acpiGenericHexDigit(name[3])
-  else { return .malformed }
-  let number = high << 4 | low
-  // ACPI gives the numbered-method fallback to event numbers less than
-  // 255. Although two hexadecimal digits can spell FF, event number 255 is
-  // outside that rule and remains `_EVT` evidence rather than a numbered
-  // method.
-  guard number < UInt8.max else { return .notEvent }
-  return .event(number, trigger)
-}
-
-private struct NumberedEventMethods {
-  var level: [AcpiNodeID?] = [AcpiNodeID?](repeating: nil, count: 256)
-  var edge: [AcpiNodeID?] = [AcpiNodeID?](repeating: nil, count: 256)
-}
-
-/// Validate the `_Lxx`/`_Exx` namespace evidence directly under one GED.
-/// Ordinary methods are irrelevant, but the reserved event-name form is exact:
-/// a malformed hexadecimal name, a nonzero argument count, duplicate methods
-/// or dual-trigger evidence make the device's event evidence unusable rather
-/// than leaving dispatch to guess which firmware statement is authoritative.
-private func acpiScanNumberedEventMethods<Host: AcpiHost>(
-  _ acpi: inout AcpiInterpreter<Host>, device: AcpiNodeID
-) -> Result<NumberedEventMethods, AcpiGenericEventFailure> {
-  var methods = NumberedEventMethods()
-  var child = acpi.firstChild(of: device)
-  while let node = child {
-    defer { child = acpi.nextSibling(of: node) }
-    guard case .method(let arguments) = acpi.kind(of: node) else { continue }
-    switch acpiNumberedEventName(acpi.name(of: node)) {
-    case .notEvent:
-      continue
-    case .malformed:
-      return .failure(.malformedDevice)
-    case .event(let number, let trigger):
-      guard arguments == 0 else { return .failure(.malformedDevice) }
-      let index = Int(number)
-      switch trigger {
-      case .level:
-        guard methods.level[index] == nil, methods.edge[index] == nil else {
-          return .failure(.conflictingEvent)
-        }
-        methods.level[index] = node
-      case .edge:
-        guard methods.level[index] == nil, methods.edge[index] == nil else {
-          return .failure(.conflictingEvent)
-        }
-        methods.edge[index] = node
-      }
-    }
-  }
-  return .success(methods)
-}
-
 /// Decode one `_CRS` buffer as the exact list of extended Interrupt
 /// descriptors a GED may carry. The small IRQ descriptor is not accepted as
 /// GED evidence: ACPI's GED interface names GSIVs, while the small form is a
@@ -256,10 +174,11 @@ private func acpiReadGenericEventDevice<Host: AcpiHost>(
   case .success(let decoded): interrupts = decoded
   case .failure(let failure): return .failure(failure)
   }
-  let numbered: NumberedEventMethods
+  let numbered: AcpiNumberedEventMethods
   switch acpiScanNumberedEventMethods(&acpi, device: device) {
   case .success(let methods): numbered = methods
-  case .failure(let failure): return .failure(failure)
+  case .failure(.malformed): return .failure(.malformedDevice)
+  case .failure(.conflicting): return .failure(.conflictingEvent)
   }
 
   var events: [AcpiGenericEvent] = []
