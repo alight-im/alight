@@ -20,14 +20,22 @@ public protocol Smmuv3Registers: ~Copyable {
   mutating func expired() -> Bool
 }
 
-private enum Reg {
+enum Smmuv3Reg {
   static let idr0: UInt32 = 0x00, idr1: UInt32 = 0x04, idr5: UInt32 = 0x14
   static let cr0: UInt32 = 0x20, cr0Ack: UInt32 = 0x24, cr1: UInt32 = 0x28, cr2: UInt32 = 0x2c
   static let gbpa: UInt32 = 0x44, irqCtrl: UInt32 = 0x50, irqCtrlAck: UInt32 = 0x54
   static let gerror: UInt32 = 0x60, gerrorN: UInt32 = 0x64
+  static let gerrorIrqAddress: UInt32 = 0x68, gerrorIrqData: UInt32 = 0x70
+  static let gerrorIrqAttributes: UInt32 = 0x74
   static let streamBase: UInt32 = 0x80, streamConfig: UInt32 = 0x88
   static let commandBase: UInt32 = 0x90, commandProd: UInt32 = 0x98, commandCons: UInt32 = 0x9c
   static let eventBase: UInt32 = 0xa0, eventProd: UInt32 = 0x100a8, eventCons: UInt32 = 0x100ac
+  static let eventIrqAddress: UInt32 = 0xb0, eventIrqData: UInt32 = 0xb8
+  static let eventIrqAttributes: UInt32 = 0xbc
+  static let pageRequestBase: UInt32 = 0xc0, pageRequestProd: UInt32 = 0x100c8
+  static let pageRequestCons: UInt32 = 0x100cc
+  static let pageRequestIrqAddress: UInt32 = 0xd0, pageRequestIrqData: UInt32 = 0xd8
+  static let pageRequestIrqAttributes: UInt32 = 0xdc
   static let extent: UInt32 = 0x20000
 }
 
@@ -56,6 +64,22 @@ struct Smmuv3Command {
     if let substream { low |= 1 << 11 | UInt64(substream) << 12 }
     return Smmuv3Command(low: low, high: UInt64(span) | address & ~UInt64(4095))
   }
+  static func pageResponse(
+    _ stream: UInt32, _ substream: UInt32?, _ group: UInt16, _ status: UInt64
+  ) -> Smmuv3Command {
+    var low = 0x41 | UInt64(stream) << 32
+    if let substream { low |= 1 << 11 | UInt64(substream) << 12 }
+    return Smmuv3Command(low: low, high: UInt64(group) | status << 12)
+  }
+}
+
+/// One SMMUv3 architectural interrupt source that can use a message-signalled
+/// doorbell. The command queue has no such interrupt; command completion is
+/// consumed through its queue position.
+public enum Smmuv3Interrupt: Equatable, Sendable {
+  case globalError
+  case eventQueue
+  case pageRequestQueue
 }
 
 /// Why a stream transaction was terminated. Only `outsideDomain` and
@@ -93,22 +117,27 @@ public struct Smmuv3Unit {
   public let streamBits: UInt8, substreamBits: UInt8, outputBits: UInt8
   public let maxAsid: UInt16
   public let coherent: Bool, ats: Bool, pageRequests: Bool
+  public let messageSignalledInterrupts: Bool
   public let granule16K: Bool, granule64K: Bool
   let twoLevelContexts: Bool, stallSelectable: Bool, hypervisor: Bool
   let streams: UInt64, twoLevelStreams: Bool
   let commands: UInt64, commandBits: UInt8
   let events: UInt64, eventBits: UInt8
+  let pageRequestQueue: UInt64, pageRequestBits: UInt8
   static let split: UInt8 = 8
+
+  /// Whether this unit has a kernel-owned page-request queue to service.
+  public var servicesPageRequests: Bool { pageRequestQueue != 0 }
 
   /// streamBits is the width the trusted platform routes (for example 16
   /// for one PCI segment); it never exceeds what the unit implements.
   public init?<R: Smmuv3Registers & ~Copyable, M: Smmuv3Memory & ~Copyable>(
     registerBytes: UInt32, streamBits: UInt8, registers r: inout R, memory: inout M
   ) {
-    guard registerBytes >= Reg.extent else { return nil }
-    let idr0 = r.read32(Reg.idr0)
-    let idr1 = r.read32(Reg.idr1)
-    let idr5 = r.read32(Reg.idr5)
+    guard registerBytes >= Smmuv3Reg.extent else { return nil }
+    let idr0 = r.read32(Smmuv3Reg.idr0)
+    let idr1 = r.read32(Smmuv3Reg.idr1)
+    let idr5 = r.read32(Smmuv3Reg.idr5)
     guard idr0 != .max, idr1 != .max, idr5 != .max else { return nil }
     let stall = (idr0 >> 24) & 3
     // Stage 1, AArch64 tables, little-endian or mixed structures, a stall
@@ -129,6 +158,11 @@ public struct Smmuv3Unit {
     let implemented = UInt8(idr1 & 63)
     let commandBits = min(UInt8((idr1 >> 21) & 31), 8)
     let eventBits = min(UInt8((idr1 >> 16) & 31), 7)
+    let wantsPageRequests = idr0 & (1 << 16) != 0
+    // Sixteen-byte entries, capped at one 4 KiB structure page exactly as
+    // the command queue is. The register encodes a base-two logarithm, so
+    // zero is one valid entry rather than absence of a queue.
+    let pageRequestBits = min(UInt8((idr1 >> 11) & 31), 8)
     guard streamBits > 0, streamBits <= implemented, implemented <= 32, commandBits >= 2,
       eventBits >= 1
     else { return nil }
@@ -143,13 +177,21 @@ public struct Smmuv3Unit {
       let events = memory.allocate(pages: 1), Self.aligned(events, limit, 4096),
       streams != commands, streams != events, commands != events
     else { return nil }
+    var pageRequestQueue: UInt64 = 0
+    if wantsPageRequests {
+      guard let queue = memory.allocate(pages: 1), Self.aligned(queue, limit, 4096),
+        queue != streams, queue != commands, queue != events
+      else { return nil }
+      pageRequestQueue = queue
+    }
     self.streamBits = streamBits
     substreamBits = min(UInt8((idr1 >> 6) & 31), 20)
     outputBits = output
     maxAsid = idr0 & (1 << 12) != 0 ? .max : 255
     coherent = idr0 & 16 != 0
     ats = idr0 & (1 << 10) != 0
-    pageRequests = idr0 & (1 << 16) != 0
+    pageRequests = wantsPageRequests
+    messageSignalledInterrupts = idr0 & (1 << 13) != 0
     granule16K = idr5 & 32 != 0
     granule64K = idr5 & 64 != 0
     twoLevelContexts = idr0 & (1 << 19) != 0
@@ -161,6 +203,8 @@ public struct Smmuv3Unit {
     self.commandBits = commandBits
     self.events = events
     self.eventBits = eventBits
+    self.pageRequestQueue = pageRequestQueue
+    self.pageRequestBits = pageRequestBits
   }
   static func aligned(_ p: UInt64, _ limit: UInt64, _ bytes: UInt64) -> Bool {
     p != 0 && p & 4095 == 0 && bytes != 0 && p <= limit && bytes - 1 <= limit - p
@@ -190,17 +234,17 @@ public struct Smmuv3Unit {
   public static func abortUntranslated<R: Smmuv3Registers & ~Copyable>(registers r: inout R)
     -> Bool
   {
-    let before = r.read32(Reg.gbpa)
-    guard before != .max, before & (1 << 31) == 0, r.read32(Reg.cr0) == 0,
-      r.read32(Reg.cr0Ack) == 0, r.read32(Reg.irqCtrl) == 0, r.read32(Reg.irqCtrlAck) == 0,
-      r.read32(Reg.gerror) == r.read32(Reg.gerrorN)
+    let before = r.read32(Smmuv3Reg.gbpa)
+    guard before != .max, before & (1 << 31) == 0, r.read32(Smmuv3Reg.cr0) == 0,
+      r.read32(Smmuv3Reg.cr0Ack) == 0, r.read32(Smmuv3Reg.irqCtrl) == 0, r.read32(Smmuv3Reg.irqCtrlAck) == 0,
+      r.read32(Smmuv3Reg.gerror) == r.read32(Smmuv3Reg.gerrorN)
     else { return false }
     if before & (1 << 20) != 0 { return true }
     let wanted = before | 1 << 20
-    r.write32(Reg.gbpa, wanted | 1 << 31)
+    r.write32(Smmuv3Reg.gbpa, wanted | 1 << 31)
     while true {
-      let now = r.read32(Reg.gbpa)
-      if now == wanted { return r.read32(Reg.cr0) == 0 }
+      let now = r.read32(Smmuv3Reg.gbpa)
+      if now == wanted { return r.read32(Smmuv3Reg.cr0) == 0 }
       if now == .max || now & (1 << 31) == 0 || r.expired() { return false }
     }
   }
@@ -212,55 +256,144 @@ public struct Smmuv3Unit {
   public func start<R: Smmuv3Registers & ~Copyable, M: Smmuv3Memory & ~Copyable>(
     allRequestersBlocked: Bool, registers r: inout R, memory: inout M
   ) -> Bool {
-    let gbpa = r.read32(Reg.gbpa)
-    guard allRequestersBlocked, r.read32(Reg.cr0) == 0, r.read32(Reg.cr0Ack) == 0, gbpa != .max,
+    let gbpa = r.read32(Smmuv3Reg.gbpa)
+    guard allRequestersBlocked, r.read32(Smmuv3Reg.cr0) == 0, r.read32(Smmuv3Reg.cr0Ack) == 0, gbpa != .max,
       gbpa & (1 << 20) != 0, gbpa & (1 << 31) == 0,
-      r.read32(Reg.gerror) == r.read32(Reg.gerrorN), r.read32(Reg.irqCtrl) == 0
+      r.read32(Smmuv3Reg.gerror) == r.read32(Smmuv3Reg.gerrorN), r.read32(Smmuv3Reg.irqCtrl) == 0
     else { return false }
     // Inner-shareable write-back for table and queue access.
-    r.write32(Reg.cr1, 3 << 10 | 1 << 8 | 1 << 6 | 3 << 4 | 1 << 2 | 1)
+    r.write32(Smmuv3Reg.cr1, 3 << 10 | 1 << 8 | 1 << 6 | 3 << 4 | 1 << 2 | 1)
     // Record invalid stream IDs; ignore CPU broadcast TLB maintenance.
-    r.write32(Reg.cr2, 2 | 4)
+    r.write32(Smmuv3Reg.cr2, 2 | 4)
+    // Firmware may have left MSI doorbells aimed while generation was off.
+    // Cold start clears every implemented doorbell before `enableInterrupts`
+    // can expose it; platform composition then programs exact replacements.
+    if messageSignalledInterrupts {
+      guard disableInterrupt(.globalError, registers: &r),
+        disableInterrupt(.eventQueue, registers: &r),
+        !servicesPageRequests || disableInterrupt(.pageRequestQueue, registers: &r)
+      else { return false }
+    }
     let streamBase = streams | 1 << 62
     let streamConfig: UInt32 =
       UInt32(streamBits) | (twoLevelStreams ? 1 << 16 | UInt32(Self.split) << 6 : 0)
-    r.write64(Reg.streamBase, streamBase)
-    r.write32(Reg.streamConfig, streamConfig)
+    r.write64(Smmuv3Reg.streamBase, streamBase)
+    r.write32(Smmuv3Reg.streamConfig, streamConfig)
     let commandBase = commands | 1 << 62 | UInt64(commandBits)
-    r.write64(Reg.commandBase, commandBase)
-    r.write32(Reg.commandProd, 0)
-    r.write32(Reg.commandCons, 0)
-    guard r.read64(Reg.streamBase) == streamBase, r.read32(Reg.streamConfig) == streamConfig,
-      r.read64(Reg.commandBase) == commandBase
+    r.write64(Smmuv3Reg.commandBase, commandBase)
+    r.write32(Smmuv3Reg.commandProd, 0)
+    r.write32(Smmuv3Reg.commandCons, 0)
+    guard r.read64(Smmuv3Reg.streamBase) == streamBase, r.read32(Smmuv3Reg.streamConfig) == streamConfig,
+      r.read64(Smmuv3Reg.commandBase) == commandBase
     else { return false }
     var control: UInt32 = 1 << 3
-    r.write32(Reg.cr0, control)
-    guard acknowledged(Reg.cr0Ack, control, &r),
+    r.write32(Smmuv3Reg.cr0, control)
+    guard acknowledged(Smmuv3Reg.cr0Ack, control, &r),
       execute(.allConfiguration, nil, registers: &r, memory: &memory),
       execute(
         .allNonSecureTranslations, hypervisor ? .allHypervisorTranslations : nil, registers: &r,
         memory: &memory)
     else { return false }
     let eventBase = events | 1 << 62 | UInt64(eventBits)
-    r.write64(Reg.eventBase, eventBase)
-    r.write32(Reg.eventProd, 0)
-    r.write32(Reg.eventCons, 0)
-    guard r.read64(Reg.eventBase) == eventBase else { return false }
+    r.write64(Smmuv3Reg.eventBase, eventBase)
+    r.write32(Smmuv3Reg.eventProd, 0)
+    r.write32(Smmuv3Reg.eventCons, 0)
+    guard r.read64(Smmuv3Reg.eventBase) == eventBase else { return false }
     control |= 1 << 2
-    r.write32(Reg.cr0, control)
-    guard acknowledged(Reg.cr0Ack, control, &r) else { return false }
+    r.write32(Smmuv3Reg.cr0, control)
+    guard acknowledged(Smmuv3Reg.cr0Ack, control, &r) else { return false }
+    if servicesPageRequests {
+      let requestBase = pageRequestQueue | 1 << 62 | UInt64(pageRequestBits)
+      r.write64(Smmuv3Reg.pageRequestBase, requestBase)
+      r.write32(Smmuv3Reg.pageRequestProd, 0)
+      r.write32(Smmuv3Reg.pageRequestCons, 0)
+      guard r.read64(Smmuv3Reg.pageRequestBase) == requestBase else { return false }
+      control |= 1 << 1
+      r.write32(Smmuv3Reg.cr0, control)
+      guard acknowledged(Smmuv3Reg.cr0Ack, control, &r) else { return false }
+    }
     // Translated (ATS) requests are checked against each stream's setting.
     control |= 1 | (ats ? 1 << 4 : 0)
-    r.write32(Reg.cr0, control)
-    return acknowledged(Reg.cr0Ack, control, &r)
+    r.write32(Smmuv3Reg.cr0, control)
+    return acknowledged(Smmuv3Reg.cr0Ack, control, &r)
   }
 
-  /// Route global-error and event-queue interrupts once the platform has
-  /// wired them. Polling `nextEvent` and command results stays correct
-  /// without them.
+  /// Route global-error, event-queue and implemented page-request-queue
+  /// interrupts once the platform has wired them. Polling `nextEvent`,
+  /// `nextPageRequest` and command results stays correct without them.
   public func enableInterrupts<R: Smmuv3Registers & ~Copyable>(registers r: inout R) -> Bool {
-    r.write32(Reg.irqCtrl, 1 | 4)
-    return acknowledged(Reg.irqCtrlAck, 1 | 4, &r)
+    let value: UInt32 = 1 | 4 | (servicesPageRequests ? 2 : 0)
+    r.write32(Smmuv3Reg.irqCtrl, value)
+    return acknowledged(Smmuv3Reg.irqCtrlAck, value, &r)
+  }
+
+  private func interruptOffsets(
+    _ interrupt: Smmuv3Interrupt
+  ) -> (address: UInt32, data: UInt32, attributes: UInt32, enable: UInt32) {
+    switch interrupt {
+    case .globalError:
+      return (
+        Smmuv3Reg.gerrorIrqAddress, Smmuv3Reg.gerrorIrqData,
+        Smmuv3Reg.gerrorIrqAttributes, 1)
+    case .eventQueue:
+      return (
+        Smmuv3Reg.eventIrqAddress, Smmuv3Reg.eventIrqData,
+        Smmuv3Reg.eventIrqAttributes, 4)
+    case .pageRequestQueue:
+      return (
+        Smmuv3Reg.pageRequestIrqAddress, Smmuv3Reg.pageRequestIrqData,
+        Smmuv3Reg.pageRequestIrqAttributes, 2)
+    }
+  }
+
+  /// Program one message-signalled interrupt doorbell while that interrupt
+  /// is generation-disabled and its acknowledgement is clear. `address` is
+  /// the physical MSI doorbell in the unit's output address width, four-byte
+  /// aligned and nonzero; `data` is the exact payload the platform interrupt
+  /// controller expects. The architectural attributes are device-nGnRE with
+  /// non-shareable scope. false means the unit does not implement MSI or this
+  /// interrupt source, the input cannot be represented, the source is already
+  /// enabled, or the complete register triple did not read back. Because the
+  /// source remains generation-disabled and quiescent throughout, retrying
+  /// the same complete triple after false is safe even if an earlier partial
+  /// write reached the unit.
+  public func programInterrupt<R: Smmuv3Registers & ~Copyable>(
+    _ interrupt: Smmuv3Interrupt, address: UInt64, data: UInt32, registers r: inout R
+  ) -> Bool {
+    guard messageSignalledInterrupts, address != 0, address & 3 == 0, address <= limit,
+      interrupt != .pageRequestQueue || servicesPageRequests
+    else { return false }
+    let offsets = interruptOffsets(interrupt)
+    guard r.read32(Smmuv3Reg.irqCtrl) & offsets.enable == 0,
+      r.read32(Smmuv3Reg.irqCtrlAck) & offsets.enable == 0
+    else { return false }
+    r.write64(offsets.address, address)
+    r.write32(offsets.data, data)
+    r.write32(offsets.attributes, 1)
+    return r.read64(offsets.address) == address && r.read32(offsets.data) == data
+      && r.read32(offsets.attributes) == 1
+  }
+
+  /// Disable one message-signalled doorbell while its interrupt generation
+  /// is off and its acknowledgement is clear. This is a register ownership
+  /// operation only: the platform must independently withdraw or reuse the
+  /// vector it had assigned to the old doorbell before enabling any
+  /// replacement.
+  public func disableInterrupt<R: Smmuv3Registers & ~Copyable>(
+    _ interrupt: Smmuv3Interrupt, registers r: inout R
+  ) -> Bool {
+    guard messageSignalledInterrupts,
+      interrupt != .pageRequestQueue || servicesPageRequests
+    else { return false }
+    let offsets = interruptOffsets(interrupt)
+    guard r.read32(Smmuv3Reg.irqCtrl) & offsets.enable == 0,
+      r.read32(Smmuv3Reg.irqCtrlAck) & offsets.enable == 0
+    else { return false }
+    r.write64(offsets.address, 0)
+    r.write32(offsets.data, 0)
+    r.write32(offsets.attributes, 0)
+    return r.read64(offsets.address) == 0 && r.read32(offsets.data) == 0
+      && r.read32(offsets.attributes) == 0
   }
 
   private var commandMask: UInt32 { (UInt32(2) << commandBits) - 1 }
@@ -284,7 +417,7 @@ public struct Smmuv3Unit {
       var at = consumer & commandMask
       guard put(.sync, at: &at, memory: &memory) else { return }
     }
-    r.write32(Reg.gerrorN, r.read32(Reg.gerrorN) ^ 1)
+    r.write32(Smmuv3Reg.gerrorN, r.read32(Smmuv3Reg.gerrorN) ^ 1)
   }
   /// Run up to two commands and a sync to completion. false is uncertain:
   /// the commands may still execute later, so every caller keeps what it
@@ -292,12 +425,12 @@ public struct Smmuv3Unit {
   func execute<R: Smmuv3Registers & ~Copyable, M: Smmuv3Memory & ~Copyable>(
     _ first: Smmuv3Command, _ second: Smmuv3Command?, registers r: inout R, memory: inout M
   ) -> Bool {
-    var producer = r.read32(Reg.commandProd)
+    var producer = r.read32(Smmuv3Reg.commandProd)
     guard producer != .max, producer & ~commandMask == 0 else { return false }
     // The serialized owner starts from a drained, error-free queue.
     while true {
-      let consumer = r.read32(Reg.commandCons)
-      let error = (r.read32(Reg.gerror) ^ r.read32(Reg.gerrorN)) & 1
+      let consumer = r.read32(Smmuv3Reg.commandCons)
+      let error = (r.read32(Smmuv3Reg.gerror) ^ r.read32(Smmuv3Reg.gerrorN)) & 1
       guard consumer != .max else { return false }
       if error != 0 {
         recover(consumer, &r, &memory)
@@ -309,10 +442,10 @@ public struct Smmuv3Unit {
     guard put(first, at: &producer, memory: &memory) else { return false }
     if let second { guard put(second, at: &producer, memory: &memory) else { return false } }
     guard put(.sync, at: &producer, memory: &memory) else { return false }
-    r.write32(Reg.commandProd, producer)
+    r.write32(Smmuv3Reg.commandProd, producer)
     while true {
-      let consumer = r.read32(Reg.commandCons)
-      let error = (r.read32(Reg.gerror) ^ r.read32(Reg.gerrorN)) & 1
+      let consumer = r.read32(Smmuv3Reg.commandCons)
+      let error = (r.read32(Smmuv3Reg.gerror) ^ r.read32(Smmuv3Reg.gerrorN)) & 1
       guard consumer != .max else { return false }
       if error != 0 {
         recover(consumer, &r, &memory)
@@ -369,17 +502,18 @@ public struct Smmuv3Unit {
   public func nextEvent<R: Smmuv3Registers & ~Copyable, M: Smmuv3Memory & ~Copyable>(
     registers r: inout R, memory: inout M
   ) -> Smmuv3EventPoll {
-    let producer = r.read32(Reg.eventProd)
-    let consumer = r.read32(Reg.eventCons)
+    let producer = r.read32(Smmuv3Reg.eventProd)
+    let consumer = r.read32(Smmuv3Reg.eventCons)
     guard producer != .max, consumer != .max else { return .fault }
     let mask = (UInt32(2) << eventBits) - 1
     let overflow = (producer ^ consumer) >> 31 != 0
-    let flag = producer & (1 << 31)
+    let producerOverflow = producer & (1 << 31)
+    let consumerOverflow = consumer & (1 << 31)
     let fill = (producer &- consumer) & mask
     guard fill <= UInt32(1) << eventBits else { return .fault }
     if fill == 0 {
       guard overflow else { return .empty }
-      r.write32(Reg.eventCons, consumer & mask | flag)
+      r.write32(Smmuv3Reg.eventCons, consumer & mask | producerOverflow)
       return .lost
     }
     let slot = events + UInt64(consumer & (mask >> 1)) * 32
@@ -403,7 +537,10 @@ public struct Smmuv3Unit {
       substream: head & (1 << 11) != 0 ? UInt32(truncatingIfNeeded: head >> 12) & 0xfffff : nil,
       address: kind == .outsideDomain ? address : 0,
       write: kind == .outsideDomain && detail & (1 << 35) == 0)
-    r.write32(Reg.eventCons, (consumer &+ 1) & mask | flag)
+    // Preserve the consumer overflow bit while entries drain. Copying the
+    // producer's bit is the empty-queue acknowledgement, not ordinary
+    // consumption, so every record in one overflow drain carries the loss.
+    r.write32(Smmuv3Reg.eventCons, (consumer &+ 1) & mask | consumerOverflow)
     return .event(event, lost: overflow)
   }
 }

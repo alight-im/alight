@@ -219,6 +219,10 @@ public struct SimulatedSCMISensor: Equatable, Sendable {
   public var timestamped = false
   public var configuredInterval: PlatformSensorUpdateInterval?
   public var rounding: PlatformSensorRounding = .automatic
+  /// Notification subscriptions made by the driver. They are platform
+  /// state, independent of whether the sensor itself is enabled.
+  public var tripPointNotifications = false
+  public var continuousUpdateNotifications = false
   public var values: [Int64]
   public var timestamps: [UInt64]
   public var history: [String] = []
@@ -457,12 +461,20 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     var eventArea: [UInt32]
     var pending: Command?
     var pendingEvent: EventCommand?
+    /// Events back-pressured behind the one the lane is currently unable
+    /// to publish. Platform notifications and delayed responses share the
+    /// one agent-directed area, so their order is the platform's order.
+    var queuedEvents: [EventCommand] = []
+    /// Whether a command-answer delayed response is outstanding. This is
+    /// distinct from a queued notification occupying the shared lane.
+    var delayedResponseInFlight = false
     var nanoseconds: UInt64 = 0
     var interruptAsserted = false
     var interrupts = 0
     var eventInterruptAsserted = false
     var eventInterrupts = 0
     var delayedResponses = 0
+    var sensorNotifications = 0
     var removed = false
     var faults: [SimulatedSCMIFault] = []
     var findings: [String] = []
@@ -493,6 +505,8 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
   public var eventInterrupts: Int { state.withLock { $0.eventInterrupts } }
   /// Completed delayed responses the platform published.
   public var delayedResponses: Int { state.withLock { $0.delayedResponses } }
+  /// Sensor notifications the platform published.
+  public var sensorNotifications: Int { state.withLock { $0.sensorNotifications } }
   public var hasEventChannel: Bool { state.withLock { $0.configuration.hasEventChannel } }
   /// The agent-directed shared-memory area. It is a separate object because
   /// the two sides' ownership direction is the command area's opposite.
@@ -525,6 +539,54 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
   public var systemPowerState: UInt32 { state.withLock { $0.configuration.systemPowerState } }
   public var systemPowerHistory: [String] {
     state.withLock { $0.configuration.systemPowerHistory }
+  }
+
+  /// Makes the platform emit one sensor notification exactly as supplied.
+  /// The convenience emitters build correct payloads; this raw form lets a
+  /// test model malformed platform evidence without changing the lane.
+  public func emitSensorNotification(message: UInt8, payload: [UInt32]) {
+    state.withLock { state in
+      Self.queueEvent(&state, message: message, payload: payload, at: state.nanoseconds)
+    }
+  }
+
+  /// Makes the platform emit a trip-point notification now. The test owns
+  /// the platform, so the event may model correct subscribed delivery or a
+  /// deliberately incorrect unsolicited one; the descriptor is encoded
+  /// exactly as the wire carries it.
+  public func emitSensorTripPoint(
+    identifier: UInt32, point: UInt8, positive: Bool, agent: UInt32 = 0
+  ) {
+    state.withLock { state in
+      guard state.configuration.sensors.contains(where: { $0.identifier == identifier }) else {
+        state.findings.append("trip notification for a sensor the model does not have")
+        return
+      }
+      var descriptor = UInt32(point)
+      if positive { descriptor |= 1 << 16 }
+      Self.queueEvent(
+        &state, message: 0, payload: [agent, identifier, descriptor], at: state.nanoseconds)
+    }
+  }
+
+  /// Makes the platform emit a continuous-update notification carrying the
+  /// sensor's current version-3 reading shape.
+  public func emitSensorUpdate(identifier: UInt32, agent: UInt32 = 0) {
+    state.withLock { state in
+      guard let sensor = state.configuration.sensors.first(where: { $0.identifier == identifier })
+      else {
+        state.findings.append("update notification for a sensor the model does not have")
+        return
+      }
+      guard let reading = Self.sensorReadingWords(
+        sensor, major: state.configuration.sensorVersion >> 16)
+      else {
+        state.findings.append("update notification for a sensor with malformed values")
+        return
+      }
+      Self.queueEvent(
+        &state, message: 1, payload: [agent, identifier] + reading, at: state.nanoseconds)
+    }
   }
 
   /// The platform is gone: the area and the doorbell fail.
@@ -613,6 +675,7 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
         state.findings.append("event store at \(offset) while the platform owns the area")
       }
       state.eventArea[Int(offset / 4)] = UInt32(truncatingIfNeeded: value)
+      if offset / 4 == 1, value & 1 != 0 { Self.finishEvent(&state) }
       return .success(())
     }
   }
@@ -679,6 +742,25 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     }
   }
 
+  /// Queues one platform-initiated sensor notification. The lane's single
+  /// shared-memory slot means FIFO back-pressure rather than overwrite.
+  private static func queueEvent(
+    _ state: inout State, message: UInt8, payload: [UInt32], at due: UInt64
+  ) {
+    guard state.configuration.hasEventChannel, payload.count <= state.eventArea.count - 7 else {
+      state.findings.append("the model's notification does not fit the event lane")
+      return
+    }
+    let header = UInt32(message) | UInt32(SCMIProtocolID.sensor) << 10 | UInt32(3) << 8
+    let event = EventCommand(header: header, payload: payload, due: due, fault: nil)
+    if state.pendingEvent == nil {
+      state.pendingEvent = event
+    } else {
+      state.queuedEvents.append(event)
+    }
+    finishEvent(&state)
+  }
+
   /// Publishes a delayed response whose time has come. The platform may
   /// use the agent-directed area only while the agent has published it
   /// free; a consumed previous event therefore back-pressures the lane
@@ -698,13 +780,25 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     case .delayedLength(let other)?: length = other
     default: break
     }
+    guard payload.count <= state.eventArea.count - 7 else {
+      state.findings.append("the model's event does not fit the event lane")
+      return
+    }
     state.eventArea[5] = length
     state.eventArea[6] = header
     for (index, value) in payload.enumerated() { state.eventArea[7 + index] = value }
     state.eventArea[1] = 0
     state.eventInterruptAsserted = true
     state.eventInterrupts += 1
-    state.delayedResponses += 1
+    if header >> 8 & 3 == 2 {
+      state.delayedResponseInFlight = false
+      state.delayedResponses += 1
+    } else {
+      state.sensorNotifications += 1
+    }
+    if !state.queuedEvents.isEmpty {
+      state.pendingEvent = state.queuedEvents.removeFirst()
+    }
   }
 
   /// Answers the command in flight when its time has come.
@@ -727,7 +821,7 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       case .busy?: answer = [status(-6)]
       case .status(let code)?: answer = [status(code)]
       default:
-        if wantsAsynchronousSensorRead, state.pendingEvent != nil {
+        if wantsAsynchronousSensorRead, state.delayedResponseInFlight {
           // The model advertises one pending sensor request in its
           // protocol attributes. A retry of one the agent timed out is
           // therefore busy until the platform finishes the first, rather
@@ -766,17 +860,23 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     }
     if let delayedPayload {
       guard state.configuration.hasEventChannel,
-        delayedPayload.count <= state.eventArea.count - 7, state.pendingEvent == nil
+        delayedPayload.count <= state.eventArea.count - 7
       else {
         state.findings.append("the model's delayed response does not fit the event lane")
         return
       }
       var eventDelay = state.configuration.delayedResponseNanoseconds
       if case .delayedLate(let nanoseconds)? = command.fault { eventDelay = nanoseconds }
-      state.pendingEvent = EventCommand(
+      let event = EventCommand(
         header: (command.header & ~(UInt32(3) << 8)) | (UInt32(2) << 8), payload: delayedPayload,
         due: state.nanoseconds &+ eventDelay,
         fault: command.fault)
+      state.delayedResponseInFlight = true
+      if state.pendingEvent == nil {
+        state.pendingEvent = event
+      } else {
+        state.queuedEvents.append(event)
+      }
       finishEvent(&state)
     }
   }
@@ -859,6 +959,28 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     }
     let flags = UInt32(count) | UInt32(remaining) << 16
     return [0, flags] + entries[skip..<(skip + count)].flatMap { $0 }
+  }
+
+  /// The version-specific reading words shared by reads and continuous
+  /// update notifications. Nil is malformed model configuration evidence.
+  private static func sensorReadingWords(_ sensor: SimulatedSCMISensor, major: UInt32)
+    -> [UInt32]?
+  {
+    if major < 3 {
+      guard sensor.axes.isEmpty, let value = sensor.values.first else { return nil }
+      return sensorParts(value)
+    }
+    let count = max(1, sensor.axes.count)
+    guard sensor.values.count >= count else { return nil }
+    var reading: [UInt32] = []
+    for index in 0..<count {
+      reading += sensorParts(sensor.values[index])
+      let timestamp = index < sensor.timestamps.count ? sensor.timestamps[index] : 0
+      reading += [
+        UInt32(truncatingIfNeeded: timestamp), UInt32(truncatingIfNeeded: timestamp >> 32),
+      ]
+    }
+    return reading
   }
 
   private static func sensorScale(_ exponent: Int) -> UInt32 {
@@ -1292,21 +1414,9 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       guard !asynchronous || sensor.supportsAsynchronousReads && configuration.hasEventChannel
       else { return [status(-1)] }
       guard sensor.enabled else { return [status(-2)] }
-      var reading: [UInt32] = []
-      if configuration.sensorVersion >> 16 < 3 {
-        guard sensor.axes.isEmpty, let value = sensor.values.first else { return [status(-10)] }
-        reading = sensorParts(value)
-      } else {
-        let count = max(1, sensor.axes.count)
-        guard sensor.values.count >= count else { return [status(-10)] }
-        for index in 0..<count {
-          reading += sensorParts(sensor.values[index])
-          let timestamp = index < sensor.timestamps.count ? sensor.timestamps[index] : 0
-          reading += [
-            UInt32(truncatingIfNeeded: timestamp), UInt32(truncatingIfNeeded: timestamp >> 32),
-          ]
-        }
-      }
+      guard let reading = sensorReadingWords(
+        sensor, major: configuration.sensorVersion >> 16)
+      else { return [status(-10)] }
       if asynchronous {
         // The immediate answer is bare acceptance. The complete response
         // repeats the sensor identifier before the same reading shape.
@@ -1326,8 +1436,29 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       let value = Int64(bitPattern: UInt64(parameters[2]) | UInt64(parameters[3]) << 32)
       configuration.sensors[index].history.append("trip \(point) \(value) direction \(control & 3)")
       return [0]
-    case (SCMIProtocolID.sensor, 0x4), (SCMIProtocolID.sensor, 0xb):
-      return [status(-1)]  // The model has no agent-directed event lane.
+    case (SCMIProtocolID.sensor, 0x4):
+      guard expects(2) else { return [status(-10)] }
+      guard configuration.hasEventChannel else { return [status(-1)] }
+      guard let index = configuration.sensors.firstIndex(where: { $0.identifier == parameters[0] })
+      else { return [status(-4)] }
+      guard parameters[1] & ~UInt32(1) == 0 else { return [status(-2)] }
+      configuration.sensors[index].tripPointNotifications = parameters[1] & 1 != 0
+      configuration.sensors[index].history.append("trip notifications \(parameters[1] & 1)")
+      return [0]
+    case (SCMIProtocolID.sensor, 0xb):
+      guard expects(2) else { return [status(-10)] }
+      guard configuration.sensorVersion >> 16 >= 3, configuration.hasEventChannel else {
+        return [status(-1)]
+      }
+      guard let index = configuration.sensors.firstIndex(where: { $0.identifier == parameters[0] })
+      else { return [status(-4)] }
+      guard parameters[1] & ~UInt32(1) == 0 else { return [status(-2)] }
+      guard configuration.sensors[index].supportsContinuousUpdateNotifications else {
+        return [status(-1)]
+      }
+      configuration.sensors[index].continuousUpdateNotifications = parameters[1] & 1 != 0
+      configuration.sensors[index].history.append("update notifications \(parameters[1] & 1)")
+      return [0]
 
     case (SCMIProtocolID.systemPower, 0x0):
       return expects(0) ? [0, configuration.systemPowerVersion] : [status(-10)]

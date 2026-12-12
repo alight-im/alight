@@ -103,6 +103,25 @@ final class SCMIAgent: Sendable {
   var phase: Phase { state.withLock { $0.phase } }
   var counters: SCMICounters { state.withLock { $0.platform.channel.counters } }
 
+  /// Drains one platform-initiated sensor event after the event interrupt.
+  /// Unlike a command this is admitted while suspended: subscriptions stay
+  /// platform state across the suspended epoch, and draining the lane keeps
+  /// wake evidence ordered until the family can be used again.
+  func serviceSensorEvents() -> Result<Bool, DriverError> {
+    state.withLock { state in
+      switch state.phase {
+      case .running, .suspended: break
+      case .leaving, .stopped, .removed: return .failure(.deviceRemoved)
+      }
+      do throws(DriverError) {
+        return .success(try state.platform.serviceSensorEvents())
+      } catch {
+        if error == .deviceRemoved { state.phase = .removed }
+        return .failure(error)
+      }
+    }
+  }
+
   func move(to phase: Phase, from allowed: [Phase]) -> Result<Void, DriverError> {
     state.withLock { state in
       guard state.phase != .removed else { return .failure(.deviceRemoved) }
@@ -294,6 +313,21 @@ public struct SCMISensors: PlatformSensorController {
         sensor: sensor, point: point, value: value, direction: direction)
     }
   }
+  public func setTripPointNotifications(sensor: Int, enabled: Bool) -> Result<Void, DriverError> {
+    agent.running { platform throws(DriverError) in
+      try platform.setSensorTripPointNotifications(sensor: sensor, enabled: enabled)
+    }
+  }
+  public func setContinuousUpdateNotifications(sensor: Int, enabled: Bool)
+    -> Result<Void, DriverError>
+  {
+    agent.running { platform throws(DriverError) in
+      try platform.setSensorContinuousUpdateNotifications(sensor: sensor, enabled: enabled)
+    }
+  }
+  public func takeEvents() -> Result<PlatformSensorEventDrain, DriverError> {
+    agent.running { platform throws(DriverError) in platform.takeSensorEvents() }
+  }
 }
 
 /// The system-power protocol's control surface. DeviceKit's power plane
@@ -387,6 +421,7 @@ public final class SCMIDriver: Driver {
   private struct Running: Sendable {
     let agent: SCMIAgent
     let interrupt: InterruptSource?
+    let eventInterrupt: InterruptSource?
     let log: any DriverLog
     let powercapDomainCount: Int?
     let hasSystemPower: Bool
@@ -396,6 +431,11 @@ public final class SCMIDriver: Driver {
   private let key: UInt64
   private let eventKey: UInt64?
   private let running = Mutex<Running?>(nil)
+
+  /// Transport evidence counters for diagnostics and tests.
+  public var counters: SCMICounters {
+    running.withLock { current in current?.agent.counters } ?? SCMICounters()
+  }
 
   /// The system-power control surface, once the driver is started on a
   /// platform that implements the protocol.
@@ -567,8 +607,9 @@ public final class SCMIDriver: Driver {
     let log = context.log()
     running.withLock {
       $0 = Running(
-        agent: agent, interrupt: interrupt, log: log,
-        powercapDomainCount: platform.powercap?.count, hasSystemPower: platform.systemPower != nil)
+        agent: agent, interrupt: interrupt, eventInterrupt: eventChannel == nil ? nil : eventSource,
+        log: log, powercapDomainCount: platform.powercap?.count,
+        hasSystemPower: platform.systemPower != nil)
     }
     func fail(_ error: DriverError) -> Result<Void, DriverError> {
       running.withLock { $0 = nil }
@@ -659,6 +700,27 @@ public final class SCMIDriver: Driver {
       level: .info, category: "lifecycle",
       message: "started: " + agent.summary() + (restart.map { ", restart \($0.count)" } ?? ""))
     return .success(())
+  }
+
+  /// A delivery of the agent-directed lane outside a command wait. The
+  /// kernel is completed while the agent still owns the shared lane, the
+  /// same ordering a command wait uses: the platform cannot publish the
+  /// next event before the interrupt is unmasked, so one event cannot be
+  /// coalesced away inside this service. Even malformed or unexpected
+  /// evidence releases the lane so one platform fault cannot jam every
+  /// later event.
+  public func eventInterruptDelivered() {
+    guard let current = running.withLock({ $0 }), let interrupt = current.eventInterrupt,
+      interrupt.noteDelivery() == .pending
+    else { return }
+    if case .failure(let error) = interrupt.complete() {
+      current.log.write(
+        level: .error, category: "interrupt", message: "event interrupt not completed: \(error)")
+    }
+    if case .failure(let error) = current.agent.serviceSensorEvents() {
+      current.log.write(
+        level: .error, category: "interrupt", message: "sensor event not serviced: \(error)")
+    }
   }
 
   /// A delivery outside any command: the answer of one the driver gave up

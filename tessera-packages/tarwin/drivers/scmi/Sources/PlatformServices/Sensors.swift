@@ -150,9 +150,8 @@ public struct PlatformSensorDescription: Equatable, Sendable {
   /// platform-to-agent lane and interrupt exist, and otherwise preserves
   /// the same reading through the synchronous command form.
   public let supportsAsynchronousReads: Bool
-  /// Capability evidence only: notifications require subscription state on
-  /// the platform's agent-directed channel, which this driver does not yet
-  /// implement.
+  /// Whether the platform can emit continuous-update notifications after
+  /// this agent subscribes the sensor on its agent-directed event lane.
   public let supportsContinuousUpdateNotifications: Bool
   /// Power-of-ten scale of platform timestamps, when readings carry them.
   public let timestampExponent: Int?
@@ -227,6 +226,34 @@ public enum PlatformSensorTripDirection: UInt32, Equatable, Sendable {
   case both = 3
 }
 
+/// The direction in which a trip-point threshold was crossed. Unlike the
+/// programming mask, one completed crossing is exactly one direction.
+public enum PlatformSensorTripCrossing: Equatable, Sendable {
+  case positive
+  case negative
+}
+
+/// One platform-initiated sensor event. `sensor` is the controller's
+/// zero-based resource number, already translated from the wire identifier;
+/// `agent` is the platform's agent evidence and is preserved rather than
+/// assumed to be this driver.
+public enum PlatformSensorEvent: Equatable, Sendable {
+  case tripPoint(sensor: Int, agent: UInt32, point: UInt8, crossing: PlatformSensorTripCrossing)
+  case continuousUpdate(sensor: Int, agent: UInt32, reading: PlatformSensorReading)
+}
+
+/// Events removed from the controller's bounded queue. `dropped` is the
+/// number discarded since the previous drain because the queue was full;
+/// discarding a whole event never leaves a partial one behind.
+public struct PlatformSensorEventDrain: Equatable, Sendable {
+  public let events: [PlatformSensorEvent]
+  public let dropped: UInt64
+  public init(events: [PlatformSensorEvent], dropped: UInt64) {
+    self.events = events
+    self.dropped = dropped
+  }
+}
+
 /// One sample of one scalar sensor or one axis. `timestamp` is nil when
 /// the platform supplies no timestamp or supplies the zero no-evidence
 /// value; its scale is the description's `timestampExponent`.
@@ -266,16 +293,29 @@ public protocol PlatformSensorController: Sendable {
   func setConfiguration(
     sensor: Int, _ configuration: PlatformSensorConfiguration
   ) -> Result<Void, DriverError>
-  /// Performs one synchronous read. Asynchronous completion is never
-  /// requested: a caller of this interface receives the reading or a
-  /// bounded refusal on the same command lane.
+  /// Performs one read. A platform sensor that advertises asynchronous
+  /// completion may use SCMI's delayed-response lane internally, but this
+  /// call still returns the reading or a bounded refusal.
   func read(sensor: Int) -> Result<PlatformSensorReading, DriverError>
-  /// Programs one trip point. Notification delivery itself remains part of
-  /// the platform's future agent-directed event lane; this operation is the
-  /// exact synchronous threshold programming half of that contract.
+  /// Programs one trip point. Delivery of the crossing additionally
+  /// requires `setTripPointNotifications`; the threshold programming itself
+  /// does not imply a subscription.
   func setTripPoint(
     sensor: Int, point: UInt8, value: Int64, direction: PlatformSensorTripDirection
   ) -> Result<Void, DriverError>
+  /// Subscribes or unsubscribes this agent to the sensor's trip-point
+  /// notifications. An interface without an agent-directed event lane is
+  /// `unsupported`; a sensor without trip points may still subscribe but
+  /// can never produce crossing evidence.
+  func setTripPointNotifications(sensor: Int, enabled: Bool) -> Result<Void, DriverError>
+  /// Subscribes or unsubscribes this agent to continuous-update
+  /// notifications. The sensor must advertise the capability on SCMI sensor
+  /// protocol version 3 or later, and the event lane must fit its exact
+  /// reading shape.
+  func setContinuousUpdateNotifications(sensor: Int, enabled: Bool) -> Result<Void, DriverError>
+  /// Removes the events already received from the platform's event lane.
+  /// The queue is bounded; `dropped` preserves exact overflow evidence.
+  func takeEvents() -> Result<PlatformSensorEventDrain, DriverError>
 }
 
 public enum PlatformSensorFamily: DeviceKitFamilyType {

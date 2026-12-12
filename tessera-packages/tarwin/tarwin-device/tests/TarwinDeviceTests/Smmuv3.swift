@@ -10,11 +10,13 @@ private final class Machine {
   var idr5: UInt32 = 1 << 4 | 5
   var r32: [UInt32: UInt32] = [0x44: 1 << 20], r64: [UInt32: UInt64] = [:]
   var stuck = false, acknowledges = true, deviceAnswers = true
+  var irqAck: UInt32?
   /// What the unit does with a global bypass update: take it, leave it
   /// pending forever, or complete it without changing the policy.
   enum BypassUpdate { case taken, pending, ignored }
   var bypassUpdate = BypassUpdate.taken
   var executed: [UInt8] = [], order: [String] = []
+  var responseCommands: [(low: UInt64, high: UInt64)] = []
   func consume() {
     guard !stuck, r32[0x20, default: 0] & 8 != 0,
       (r32[0x60, default: 0] ^ r32[0x64, default: 0]) & 1 == 0
@@ -31,6 +33,8 @@ private final class Machine {
       switch op {
       case 0x03, 0x04, 0x05, 0x11, 0x12, 0x20, 0x30: break
       case 0x40: pendingDevice = !deviceAnswers
+      case 0x41:
+        responseCommands.append((words[slot, default: 0], words[slot + 8, default: 0]))
       case 0x46:
         if pendingDevice { reason = 3 }
         pendingDevice = false
@@ -117,7 +121,7 @@ private struct Registers: Smmuv3Registers {
     case 0x04: m.idr1
     case 0x14: m.idr5
     case 0x24: m.acknowledges ? m.r32[0x20, default: 0] : 0
-    case 0x54: m.r32[0x50, default: 0]
+    case 0x54: m.irqAck ?? m.r32[0x50, default: 0]
     default: m.r32[o, default: 0]
     }
   }
@@ -150,9 +154,49 @@ final class Smmuv3Tests: XCTestCase {
     let machine = Machine()
     var m = Memory(m: machine)
     var r = Registers(m: machine)
-    let unit = Smmuv3Unit(registerBytes: 0x20000, streamBits: streamBits, registers: &r, memory: &m)!
+    let unit = Smmuv3Unit(
+      registerBytes: 0x20000, streamBits: streamBits, registers: &r, memory: &m)!
     XCTAssertTrue(unit.start(allRequestersBlocked: true, registers: &r, memory: &m))
     return (machine, unit, m, r)
+  }
+
+  private func priStarted() -> (Machine, Smmuv3Unit, Memory, Registers) {
+    let machine = Machine()
+    machine.idr1 |= 4 << 11  // sixteen PRI entries
+    var m = Memory(m: machine)
+    var r = Registers(m: machine)
+    let unit = Smmuv3Unit(registerBytes: 0x20000, streamBits: 8, registers: &r, memory: &m)!
+    XCTAssertTrue(unit.start(allRequestersBlocked: true, registers: &r, memory: &m))
+    return (machine, unit, m, r)
+  }
+
+  private func priRecord(
+    stream: UInt32 = 0x42, pasid: UInt32, group: UInt16, last: Bool,
+    address: UInt64, access: UInt64 = 1 << 60, pasidPresent: Bool = true
+  ) -> (UInt64, UInt64) {
+    let low =
+      UInt64(stream) | UInt64(pasid) << 32 | access | (last ? 1 << 62 : 0)
+      | (pasidPresent ? 1 << 63 : 0)
+    return (low, UInt64(group) | address)
+  }
+
+  private func offerPri(_ machine: Machine, _ record: (UInt64, UInt64)) {
+    let base = machine.r64[0xc0]! & 0x000f_ffff_ffff_ffe0
+    let producer = machine.r32[0x100c8]!
+    let position = producer & 31
+    let slot = base + UInt64(position & 0xf) * 16
+    machine.words[slot] = record.0
+    machine.words[slot + 8] = record.1
+    machine.r32[0x100c8] = ((position + 1) & 31) | (producer & (1 << 31))
+  }
+
+  private func priDomain(processes: [UInt64]) -> SvaDomain {
+    guard var domain = SvaDomain(group: 9, capacity: 8) else { fatalError("domain construction") }
+    for process in processes {
+      guard case .success = domain.bind(process: process, attach: { _ in true })
+      else { fatalError("test binding was not admitted") }
+    }
+    return domain
   }
 
   func testUnitRefusesUnsupportedHardware() {
@@ -198,7 +242,8 @@ final class Smmuv3Tests: XCTestCase {
     let good = attempt { _ in }
     XCTAssertTrue(good.0)
     XCTAssertEqual(good.1.executed, [0x04, 0x46, 0x30, 0x46])
-    XCTAssertEqual(good.1.r32[0x20]! & 0xd, 0xd)
+    XCTAssertEqual(good.1.r32[0x20]! & 0xf, 0xf)
+    XCTAssertNotEqual(good.1.r64[0xc0, default: 0], 0, "the implemented PRI queue is programmed")
     XCTAssertNotEqual(good.1.r32[0x44]! & (1 << 20), 0)
     // An unacknowledged enable or a stuck command queue fails closed.
     XCTAssertFalse(attempt { $0.acknowledges = false }.0)
@@ -441,6 +486,463 @@ final class Smmuv3Tests: XCTestCase {
     XCTAssertNil(machine.reach(9, 0x3000, write: true, substream: pasid))
   }
 
+  func testUnitWithoutPriLeavesItsQueueDisabled() {
+    let machine = Machine()
+    machine.idr0 &= ~(1 << 16)
+    var m = Memory(m: machine)
+    var r = Registers(m: machine)
+    let unit = Smmuv3Unit(registerBytes: 0x20000, streamBits: 8, registers: &r, memory: &m)!
+    XCTAssertFalse(unit.servicesPageRequests)
+    XCTAssertTrue(unit.start(allRequestersBlocked: true, registers: &r, memory: &m))
+    XCTAssertNil(machine.r64[0xc0])
+    XCTAssertEqual(machine.r32[0x20]! & 0xf, 0xd)
+    XCTAssertTrue(unit.enableInterrupts(registers: &r))
+    XCTAssertEqual(machine.r32[0x50], 1 | 4)
+    XCTAssertEqual(unit.nextPageRequest(page: 4096, registers: &r, memory: &m), .invalidQueue)
+  }
+
+  func testMessageSignalledInterruptProgrammingIsExactAndGenerationGated() {
+    let machine = Machine()
+    machine.idr0 |= 1 << 13
+    machine.idr1 |= 4 << 11
+    machine.r64[0xd0] = 0xdead_beef
+    machine.r32[0xd8] = 0x44
+    machine.r32[0xdc] = 1
+    var m = Memory(m: machine)
+    var r = Registers(m: machine)
+    let unit = Smmuv3Unit(registerBytes: 0x20000, streamBits: 8, registers: &r, memory: &m)!
+    XCTAssertTrue(unit.messageSignalledInterrupts)
+    XCTAssertTrue(unit.start(allRequestersBlocked: true, registers: &r, memory: &m))
+    XCTAssertEqual(machine.r64[0xd0], 0, "cold start clears a firmware-left doorbell")
+    XCTAssertEqual(machine.r32[0xd8], 0)
+    XCTAssertEqual(machine.r32[0xdc], 0)
+
+    XCTAssertFalse(unit.programInterrupt(.pageRequestQueue, address: 0, data: 0x35, registers: &r))
+    XCTAssertFalse(
+      unit.programInterrupt(.pageRequestQueue, address: 0x8000002, data: 0x35, registers: &r))
+    XCTAssertFalse(
+      unit.programInterrupt(.pageRequestQueue, address: 1 << 48, data: 0x35, registers: &r))
+    XCTAssertTrue(
+      unit.programInterrupt(.pageRequestQueue, address: 0x8000000, data: 0x35, registers: &r))
+    XCTAssertEqual(machine.r64[0xd0], 0x8000000)
+    XCTAssertEqual(machine.r32[0xd8], 0x35)
+    XCTAssertEqual(machine.r32[0xdc], 1)
+    XCTAssertTrue(unit.programInterrupt(.eventQueue, address: 0x8000004, data: 0x21, registers: &r))
+    XCTAssertEqual(machine.r64[0xb0], 0x8000004)
+    XCTAssertEqual(machine.r32[0xb8], 0x21)
+    XCTAssertEqual(machine.r32[0xbc], 1)
+    XCTAssertTrue(unit.disableInterrupt(.globalError, registers: &r))
+    XCTAssertEqual(machine.r64[0x68], 0)
+    XCTAssertEqual(machine.r32[0x70], 0)
+    XCTAssertEqual(machine.r32[0x74], 0)
+
+    XCTAssertTrue(unit.enableInterrupts(registers: &r))
+    XCTAssertFalse(
+      unit.programInterrupt(.pageRequestQueue, address: 0x8000000, data: 0x35, registers: &r),
+      "an enabled interrupt is never retargeted underneath its consumer")
+    XCTAssertFalse(unit.disableInterrupt(.pageRequestQueue, registers: &r))
+    machine.irqAck = 2
+    machine.r32[0x50] = 0
+    XCTAssertFalse(
+      unit.programInterrupt(.pageRequestQueue, address: 0x8000000, data: 0x35, registers: &r),
+      "a pending generation-disable acknowledgement is still live hardware state")
+    machine.irqAck = 0
+    XCTAssertTrue(
+      unit.programInterrupt(.pageRequestQueue, address: 0x8000000, data: 0x35, registers: &r))
+
+    let wiredOnly = Machine()
+    var mw = Memory(m: wiredOnly)
+    var rw = Registers(m: wiredOnly)
+    let unsupported = Smmuv3Unit(
+      registerBytes: 0x20000, streamBits: 8, registers: &rw, memory: &mw)!
+    XCTAssertFalse(unsupported.messageSignalledInterrupts)
+    XCTAssertFalse(
+      unsupported.programInterrupt(.eventQueue, address: 0x8000000, data: 1, registers: &rw))
+    XCTAssertFalse(unsupported.disableInterrupt(.eventQueue, registers: &rw))
+  }
+
+  func testPageRequestsAreValidatedConsumedOnceAndLossIsReported() {
+    let machine = Machine()
+    machine.idr1 |= 4 << 11  // sixteen PRI entries
+    var m = Memory(m: machine)
+    var r = Registers(m: machine)
+    let unit = Smmuv3Unit(registerBytes: 0x20000, streamBits: 8, registers: &r, memory: &m)!
+    XCTAssertTrue(unit.servicesPageRequests)
+    XCTAssertTrue(unit.start(allRequestersBlocked: true, registers: &r, memory: &m))
+    XCTAssertEqual(unit.nextPageRequest(page: 4096, registers: &r, memory: &m), .empty)
+    let queueBase = machine.r64[0xc0]! & 0x000f_ffff_ffff_ffe0
+    let positionMask = UInt32(31)
+    func offer(_ low: UInt64, _ high: UInt64, overflow: Bool = false) {
+      let consumer = machine.r32[0x100cc]!
+      let cons = consumer & positionMask
+      let slot = queueBase + UInt64(cons & 0xf) * 16
+      machine.words[slot] = low
+      machine.words[slot + 8] = high
+      var producer = (cons + 1) & positionMask
+      // The overflow bit is evidence by mismatch with the consumer's bit,
+      // not by the producer always carrying one particular value of it.
+      if overflow, consumer & (1 << 31) == 0 { producer |= 1 << 31 }
+      if !overflow, consumer & (1 << 31) != 0 { producer |= 1 << 31 }
+      machine.r32[0x100c8] = producer
+    }
+    func low(
+      stream: UInt32 = 0x42, pasid: UInt32 = 0x303, ssv: Bool = true,
+      access: UInt64 = 1 << 60, privileged: Bool = false
+    ) -> UInt64 {
+      UInt64(stream) | UInt64(pasid) << 32 | access | (privileged ? 1 << 58 : 0)
+        | 1 << 62 | (ssv ? 1 << 63 : 0)
+    }
+    func high(group: UInt64 = 0x81, address: UInt64 = 0x21_0000) -> UInt64 {
+      group | address
+    }
+
+    offer(low(), high())
+    guard case .request(let request, false) = unit.nextPageRequest(
+      page: 4096, registers: &r, memory: &m)
+    else { return XCTFail("a valid PRI record was not decoded") }
+    XCTAssertEqual(request.stream, 0x42)
+    XCTAssertEqual(request.pasid, 0x303)
+    XCTAssertEqual(request.address, 0x21_0000)
+    XCTAssertEqual(request.access, .read)
+    XCTAssertTrue(request.last)
+    XCTAssertEqual(request.group, 0x81)
+    XCTAssertEqual(machine.r32[0x100cc], 1)
+    XCTAssertEqual(machine.words[queueBase, default: 1], 0, "the consumed slot is cleared")
+    XCTAssertEqual(unit.nextPageRequest(page: 4096, registers: &r, memory: &m), .empty)
+
+    func nextDefect(
+      _ recordLow: UInt64, _ recordHigh: UInt64, page: UInt64 = 4096
+    ) -> Smmuv3PageRequestDefect? {
+      offer(recordLow, recordHigh)
+      guard case .invalid(let invalid, false) = unit.nextPageRequest(
+        page: page, registers: &r, memory: &m)
+      else {
+        XCTFail("a malformed PRI record was not rejected")
+        return nil
+      }
+      return invalid.defect
+    }
+    XCTAssertEqual(nextDefect(low() | 1 << 52, high()), .reservedFormat)
+    XCTAssertEqual(nextDefect(low(), high() | 1 << 9), .reservedFormat)
+    XCTAssertEqual(nextDefect(low(ssv: false), high()), .missingPasid)
+    XCTAssertEqual(nextDefect(low(pasid: 0), high()), .pasidZero)
+    XCTAssertEqual(nextDefect(low(pasid: 0x1_0000), high()), .pasidTooWide)
+    XCTAssertEqual(nextDefect(low(stream: 0x100), high()), .streamTooWide)
+    XCTAssertEqual(nextDefect(low(access: 0), high()), .noAccess)
+    XCTAssertEqual(nextDefect(low(privileged: true), high()), .privilegedRequest)
+    XCTAssertEqual(nextDefect(low(), high(address: 0x1000), page: 8192), .misalignedAddress)
+
+    // Failure of a malformed record names exactly the stream, absent-PASID
+    // evidence and page-request group the record carried.
+    offer(low(stream: 0x43, ssv: false), high(group: 0x45))
+    guard case .invalid(let malformed, false) = unit.nextPageRequest(
+      page: 4096, registers: &r, memory: &m)
+    else { return XCTFail("the answer test record was not decoded as invalid") }
+    machine.responseCommands = []
+    XCTAssertTrue(unit.failPageRequest(malformed, registers: &r, memory: &m))
+    XCTAssertEqual(machine.responseCommands.last?.low, 0x41 | UInt64(0x43) << 32)
+    XCTAssertEqual(machine.responseCommands.last?.high, 0x45 | 1 << 12)
+
+    // Overflow is explicit. If no records are present, the drained queue
+    // returns one loss marker and acknowledges the overflow position once.
+    let emptyCons = machine.r32[0x100cc]! & positionMask
+    machine.r32[0x100c8] = emptyCons | 1 << 31
+    XCTAssertEqual(unit.nextPageRequest(page: 4096, registers: &r, memory: &m), .lost)
+    XCTAssertEqual(unit.nextPageRequest(page: 4096, registers: &r, memory: &m), .empty)
+    offer(low(), high(), overflow: true)
+    // Add a second already-present record in the same overflow drain. Loss
+    // evidence belongs to both, not only to the first one consumed.
+    let overflowPosition = machine.r32[0x100cc]! & positionMask
+    let secondSlot = queueBase + UInt64((overflowPosition + 1) & 0xf) * 16
+    machine.words[secondSlot] = low(stream: 0x44)
+    machine.words[secondSlot + 8] = high(group: 0x82)
+    machine.r32[0x100c8] =
+      ((machine.r32[0x100c8]! & positionMask) + 1) & positionMask
+      | machine.r32[0x100c8]! & (1 << 31)
+    guard case .request(_, lost: true) = unit.nextPageRequest(
+      page: 4096, registers: &r, memory: &m),
+      case .request(let second, lost: true) = unit.nextPageRequest(
+        page: 4096, registers: &r, memory: &m)
+    else { return XCTFail("present records did not carry the loss evidence") }
+    XCTAssertEqual(second.stream, 0x44)
+    XCTAssertEqual(second.group, 0x82)
+    // Ordinary consumption preserves the consumer overflow bit; the empty
+    // drain is where that overflow position is acknowledged.
+    XCTAssertEqual(unit.nextPageRequest(page: 4096, registers: &r, memory: &m), .lost)
+    XCTAssertEqual(unit.nextPageRequest(page: 4096, registers: &r, memory: &m), .empty)
+
+    // A producer index claiming more records than the queue holds is refused.
+    let flag = machine.r32[0x100cc]! & (1 << 31)
+    machine.r32[0x100c8] = ((machine.r32[0x100cc]! & positionMask) + 20) & positionMask | flag
+    XCTAssertEqual(unit.nextPageRequest(page: 4096, registers: &r, memory: &m), .invalidQueue)
+  }
+
+  func testPageResponseCommandCarriesExactIdentityAndValidatesInputs() {
+    var (machine, unit, m, r) = started()
+    machine.executed = []
+    machine.responseCommands = []
+    let responseLow = 0x41 | 1 << 11 | UInt64(0x303) << 12 | UInt64(0x42) << 32
+    XCTAssertTrue(
+      unit.completePageRequest(
+        stream: 0x42, pasid: 0x303, group: 0x101, status: .success,
+        registers: &r, memory: &m))
+    // The consumed command is exactly the fire-and-forget PRI response; no
+    // invalidation-style completion sync is fabricated for it.
+    XCTAssertEqual(machine.executed, [0x41])
+    XCTAssertEqual(machine.responseCommands.last?.low, responseLow)
+    XCTAssertEqual(machine.responseCommands.last?.high, 0x101 | 2 << 12)
+    for attempt in [
+      unit.completePageRequest(
+        stream: 0x100, pasid: 0x303, group: 0x101, status: .failure,
+        registers: &r, memory: &m),
+      unit.completePageRequest(
+        stream: 0x42, pasid: 1 << 20, group: 0x101, status: .failure,
+        registers: &r, memory: &m),
+      unit.completePageRequest(
+        stream: 0x42, pasid: 0x303, group: 0x200, status: .failure,
+        registers: &r, memory: &m),
+      unit.completePageRequest(
+        stream: 0x42, pasid: 0, group: 0x101, status: .success,
+        registers: &r, memory: &m),
+      unit.completePageRequest(
+        stream: 0x42, pasid: 0x303, pasidPresent: false, group: 0x101, status: .success,
+        registers: &r, memory: &m),
+      unit.completePageRequest(
+        stream: 0x42, pasid: 0x1_0000, group: 0x101, status: .success,
+        registers: &r, memory: &m),
+    ] {
+      XCTAssertFalse(attempt)
+    }
+    XCTAssertTrue(
+      unit.completePageRequest(
+        stream: 0x42, pasid: 0, pasidPresent: false, group: 0x101, status: .failure,
+        registers: &r, memory: &m),
+      "failure can answer malformed no-PASID evidence")
+  }
+
+  func testPageRequestServiceInterleavesGroupsInQueueOrderAndAnswersAtLast() {
+    var (machine, unit, m, r) = priStarted()
+    let domain = priDomain(processes: [100, 200])
+    offerPri(machine, priRecord(pasid: 1, group: 5, last: false, address: 0x4000))
+    offerPri(machine, priRecord(pasid: 2, group: 7, last: true, address: 0x8000, access: 1 << 61))
+    offerPri(machine, priRecord(pasid: 1, group: 5, last: true, address: 0x5000))
+    var service = Smmuv3PageRequestService()
+    var pages: [(UInt64, UInt64, SvaPagePermissions)] = []
+
+    let batch = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &r, memory: &m
+    ) { process, address, access in
+      pages.append((process, address, access))
+      return true
+    }
+
+    XCTAssertEqual(batch.consumedRecords, 3)
+    XCTAssertEqual(batch.servicedPages, 3)
+    XCTAssertEqual(batch.answeredGroups, 2)
+    XCTAssertFalse(batch.responsesPending)
+    XCTAssertEqual(service.openGroupCount, 0)
+    XCTAssertEqual(pages.map { $0.0 }, [100, 200, 100])
+    XCTAssertEqual(pages.map { $0.1 }, [0x4000, 0x8000, 0x5000])
+    XCTAssertEqual(pages.map { $0.2 }, [.read, .write, .read])
+    XCTAssertEqual(machine.responseCommands.count, 2)
+    XCTAssertEqual(machine.responseCommands.map { UInt16($0.high & 0x1ff) }, [7, 5])
+    XCTAssertEqual(machine.responseCommands.map { ($0.high >> 12) & 3 }, [2, 2])
+    XCTAssertEqual(machine.responseCommands.map { UInt32(($0.low >> 12) & 0xfffff) }, [2, 1])
+    XCTAssertFalse(service.unresolvedRequests(stream: 0x42, pasid: 1, pasidPresent: true))
+  }
+
+  func testPageRequestServiceDeniesAnUnboundPasidWithoutFaultServicing() {
+    var (machine, unit, m, r) = priStarted()
+    let domain = priDomain(processes: [100])
+    offerPri(machine, priRecord(pasid: 6, group: 3, last: false, address: 0x4000))
+    offerPri(machine, priRecord(pasid: 6, group: 3, last: true, address: 0x5000))
+    var service = Smmuv3PageRequestService()
+    var serviceCalls = 0
+
+    let batch = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &r, memory: &m
+    ) { _, _, _ in
+      serviceCalls += 1
+      return true
+    }
+
+    XCTAssertEqual(batch.consumedRecords, 2)
+    XCTAssertEqual(batch.servicedPages, 0)
+    XCTAssertEqual(batch.answeredGroups, 1)
+    XCTAssertEqual(serviceCalls, 0)
+    XCTAssertEqual(machine.responseCommands.count, 1)
+    XCTAssertEqual(machine.responseCommands[0].high & 0x1ff, 3)
+    XCTAssertEqual((machine.responseCommands[0].high >> 12) & 3, 0, "unbound evidence is denied")
+  }
+
+  func testPageRequestServiceMalformedRecordPoisonsItsExactGroup() {
+    var (machine, unit, m, r) = priStarted()
+    let domain = priDomain(processes: [100])
+    offerPri(machine, priRecord(pasid: 1, group: 12, last: false, address: 0x4000))
+    offerPri(
+      machine,
+      priRecord(pasid: 1, group: 12, last: false, address: 0x5000, access: 0))
+    offerPri(machine, priRecord(pasid: 1, group: 12, last: true, address: 0x6000))
+    var service = Smmuv3PageRequestService()
+    var serviced = 0
+
+    let batch = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &r, memory: &m
+    ) { _, _, _ in
+      serviced += 1
+      return true
+    }
+
+    XCTAssertEqual(batch.consumedRecords, 3)
+    XCTAssertEqual(batch.malformedRecords, 1)
+    XCTAssertEqual(batch.answeredGroups, 1)
+    XCTAssertEqual(serviced, 1, "pages after malformed group evidence are not serviced")
+    XCTAssertEqual(machine.responseCommands.count, 1)
+    XCTAssertEqual(machine.responseCommands[0].high & 0x1ff, 12)
+    XCTAssertEqual((machine.responseCommands[0].high >> 12) & 3, 1)
+  }
+
+  func testPageRequestServiceRetriesOnlyPreVisibleResponsesAndHoldsIdentity() {
+    var (machine, unit, m, r) = priStarted()
+    let domain = priDomain(processes: [100])
+    offerPri(machine, priRecord(pasid: 1, group: 9, last: true, address: 0x4000))
+    var service = Smmuv3PageRequestService()
+    // A latched command-queue error is not owned by the response primitive:
+    // the response remains definitely pre-visible rather than being queued
+    // behind evidence whose recovery belongs to the invalidation owner.
+    machine.r32[0x60] = 1
+    machine.r32[0x64] = 0
+
+    let first = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &r, memory: &m
+    ) { _, _, _ in true }
+    XCTAssertTrue(first.responsesPending)
+    XCTAssertEqual(first.answeredGroups, 0)
+    XCTAssertEqual(service.openGroupCount, 1)
+    XCTAssertTrue(machine.responseCommands.isEmpty)
+    XCTAssertTrue(service.unresolvedRequests(stream: 0x42, pasid: 1, pasidPresent: true))
+
+    offerPri(machine, priRecord(pasid: 1, group: 9, last: true, address: 0x5000))
+    let conflict = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &r, memory: &m
+    ) { _, _, _ in
+      XCTFail("an answering group must never service another page")
+      return true
+    }
+    XCTAssertEqual(conflict.conflictingRecords, 1)
+    XCTAssertTrue(conflict.responsesPending)
+    XCTAssertEqual(service.openGroupCount, 1)
+
+    machine.r32[0x60] = 0
+    let second = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &r, memory: &m
+    ) { _, _, _ in
+      XCTFail("an answered group must never service another page")
+      return true
+    }
+    XCTAssertEqual(second.answeredGroups, 1)
+    XCTAssertFalse(second.responsesPending)
+    XCTAssertEqual(service.openGroupCount, 0)
+    XCTAssertFalse(service.unresolvedRequests(stream: 0x42, pasid: 1, pasidPresent: true))
+    XCTAssertEqual(machine.responseCommands.count, 1)
+    XCTAssertEqual(machine.responseCommands[0].high & 0x1ff, 9)
+    XCTAssertEqual(UInt32((machine.responseCommands[0].low >> 12) & 0xfffff), 1)
+    XCTAssertEqual((machine.responseCommands[0].high >> 12) & 3, 2)
+  }
+
+  func testPageRequestServiceOverflowFailsEveryStillCollectingGroup() {
+    var (machine, unit, m, r) = priStarted()
+    let domain = priDomain(processes: [100])
+    offerPri(machine, priRecord(pasid: 1, group: 10, last: false, address: 0x4000))
+    var service = Smmuv3PageRequestService()
+    let first = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &r, memory: &m
+    ) { _, _, _ in true }
+    XCTAssertEqual(first.consumedRecords, 1)
+    XCTAssertEqual(service.openGroupCount, 1)
+
+    // The empty producer position with the opposite overflow bit means the
+    // unit discarded records while software was draining. The still-open
+    // group can never rely on a later last-page mark from the same evidence
+    // generation, so it is failed rather than left waiting forever.
+    let consumer = machine.r32[0x100cc]!
+    machine.r32[0x100c8] = (consumer & 31) | ((consumer & (1 << 31)) ^ (1 << 31))
+    let batch = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &r, memory: &m
+    ) { _, _, _ in
+      XCTFail("lost requests never reach process faulting")
+      return true
+    }
+
+    XCTAssertTrue(batch.lostRequests)
+    XCTAssertEqual(batch.answeredGroups, 1)
+    XCTAssertEqual(service.openGroupCount, 0)
+    XCTAssertEqual(machine.responseCommands.count, 1)
+    XCTAssertEqual(machine.responseCommands[0].high & 0x1ff, 10)
+    XCTAssertEqual((machine.responseCommands[0].high >> 12) & 3, 1)
+  }
+
+  func testPageRequestServiceIndexesTwoHundredFiftySixOpenGroups() {
+    var (machine, unit, m, r) = priStarted()
+    let domain = priDomain(processes: [100, 200])
+    var service = Smmuv3PageRequestService()
+    var serviced = 0
+
+    for round: UInt16 in 0..<16 {
+      for item: UInt16 in 0..<16 {
+        let group = round * 16 + item
+        offerPri(
+          machine,
+          priRecord(
+            pasid: UInt32(group % 2 + 1), group: group, last: false,
+            address: 0x4000 + UInt64(group) * 4096))
+      }
+      let batch = service.drain(
+        unit: unit, domain: domain, page: 4096, registers: &r, memory: &m
+      ) { _, _, _ in
+        serviced += 1
+        return true
+      }
+      XCTAssertEqual(batch.consumedRecords, 16)
+      XCTAssertFalse(batch.capacityLimited)
+    }
+    XCTAssertEqual(service.openGroupCount, 256)
+    XCTAssertTrue(service.unresolvedRequests(stream: 0x42, pasid: 1, pasidPresent: true))
+    XCTAssertTrue(service.unresolvedRequests(stream: 0x42, pasid: 2, pasidPresent: true))
+
+    // A full table still finds an existing exact key: completing group zero
+    // must not require a fresh slot or scan the hardware queue.
+    offerPri(machine, priRecord(pasid: 1, group: 0, last: true, address: 0x5000))
+    let completing = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &r, memory: &m
+    ) { _, _, _ in
+      serviced += 1
+      return true
+    }
+    XCTAssertFalse(completing.capacityLimited)
+    XCTAssertEqual(completing.conflictingRecords, 0)
+    XCTAssertEqual(completing.answeredGroups, 1)
+    XCTAssertEqual(service.openGroupCount, 255)
+    XCTAssertEqual(machine.responseCommands.count, 1)
+    XCTAssertEqual(machine.responseCommands[0].high & 0x1ff, 0)
+
+    // The freed slot admits a different exact key through the same indexed
+    // path; group 256 is still inside the architected nine-bit group space.
+    offerPri(machine, priRecord(pasid: 2, group: 256, last: true, address: 0x8000))
+    let replacement = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &r, memory: &m
+    ) { process, _, _ in
+      serviced += 1
+      return process == 200
+    }
+    XCTAssertFalse(replacement.capacityLimited)
+    XCTAssertEqual(replacement.answeredGroups, 1)
+    XCTAssertEqual(service.openGroupCount, 255)
+    XCTAssertEqual(machine.responseCommands.count, 2)
+    XCTAssertEqual(machine.responseCommands[1].high & 0x1ff, 256)
+    XCTAssertEqual(serviced, 258)
+  }
+
   func testEventsAreClassifiedConsumedOnceAndLossIsReported() {
     var (machine, unit, m, r) = started()
     XCTAssertEqual(unit.nextEvent(registers: &r, memory: &m), .empty)
@@ -485,6 +987,9 @@ final class Smmuv3Tests: XCTestCase {
     guard case .event(_, lost: true) = unit.nextEvent(registers: &r, memory: &m) else {
       return XCTFail()
     }
+    // Ordinary consumption does not acknowledge overflow early: the drained
+    // queue returns one terminal loss marker and then acknowledges it once.
+    XCTAssertEqual(unit.nextEvent(registers: &r, memory: &m), .lost)
     XCTAssertEqual(unit.nextEvent(registers: &r, memory: &m), .empty)
     // An unbound substream is the device's doing; a bad context 0 is not.
     post(5, code: 0x0a, stream: 1, substream: 9, read: true, address: 0)

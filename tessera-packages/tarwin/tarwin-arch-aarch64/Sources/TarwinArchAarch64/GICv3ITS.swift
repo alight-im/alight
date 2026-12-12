@@ -515,6 +515,251 @@ public struct ArmGICITSCommandBatch: Equatable, Sendable {
   }
 }
 
+extension ArmGICITSCommandBatch {
+  /// Construct the complete creation sequence for one physical MSI route:
+  /// valid MAPD, valid MAPC, MAPTI and SYNC for the collection's target.
+  /// MAPD and MAPC precede the dependent MAPTI; SYNC is last. Device, event and
+  /// collection widths and the ITS target form are validated before the
+  /// batch exists, so nil means no partial command sequence was created.
+  /// The SYNC target is deliberately the same target written by MAPC: passing
+  /// an independent value here would let software prove completion of a
+  /// different redistributor while believing this route was visible.
+  ///
+  /// The LPI property table's implemented-width proof and the collection's
+  /// backing placement remain composition invariants. This constructor only
+  /// makes the already bounded command ordering impossible to split or
+  /// reorder before transactional publication.
+  @_semantics("tarwin.context.any")
+  public static func physicalMapping(
+    device: UInt32, interruptTranslationTablePhysical: UInt64, entriesLog2: UInt8,
+    collection: UInt16, target: ArmGICITSTarget,
+    event: UInt32, physicalInterrupt: UInt32,
+    capabilities: ArmGICITSCapabilities
+  ) -> Self? {
+    guard let mapDevice = ArmITSCommand.validatedMapDevice(
+      device: device,
+      interruptTranslationTablePhysical: interruptTranslationTablePhysical,
+      entriesLog2: entriesLog2, valid: true, capabilities: capabilities),
+      let mapCollection = ArmITSCommand.validatedMapCollection(
+        collection: collection, target: target, valid: true, capabilities: capabilities),
+      let mapEvent = ArmITSCommand.validatedMapEvent(
+        device: device, event: event, physicalInterrupt: physicalInterrupt,
+        collection: collection, capabilities: capabilities),
+      let synchronize = ArmITSCommand.validatedSynchronize(
+        target: target, capabilities: capabilities)
+    else { return nil }
+    var batch = Self()
+    guard batch.append(mapDevice), batch.append(mapCollection),
+      batch.append(mapEvent), batch.append(synchronize)
+    else { return nil }
+    return batch
+  }
+
+  /// Construct MOVI followed by SYNC for the redistributor target of the new
+  /// collection. The collection operand and target operand are separate
+  /// because MOVI names only the collection while SYNC names a redistributor;
+  /// the caller must already know that the collection is mapped to that
+  /// target. Keeping them adjacent in one transaction prevents the common
+  /// split sequence in which MOVI is published but its completion proof is
+  /// lost or accidentally targets the old CPU.
+  @_semantics("tarwin.context.any")
+  public static func physicalRetarget(
+    device: UInt32, event: UInt32, collection: UInt16,
+    synchronizationTarget target: ArmGICITSTarget,
+    capabilities: ArmGICITSCapabilities
+  ) -> Self? {
+    guard let move = ArmITSCommand.validatedMoveInterrupt(
+      device: device, event: event, collection: collection, capabilities: capabilities),
+      let synchronize = ArmITSCommand.validatedSynchronize(
+        target: target, capabilities: capabilities)
+    else { return nil }
+    var batch = Self()
+    guard batch.append(move), batch.append(synchronize) else { return nil }
+    return batch
+  }
+
+  /// Construct VMAPP and the VSYNC that completes it for `vpe`. VMAPP is
+  /// not self-synchronizing; Tarwin therefore closes the vPE mapping
+  /// interval before publishing dependent VMAPTI state as its own
+  /// synchronized pair.
+  ///
+  /// Table memory, vPE allocation, vCPU residency and the decision whether
+  /// the pending table is architecturally zeroed remain hypervisor
+  /// composition invariants; this batch carries the exact validated command
+  /// ordering only.
+  @_semantics("tarwin.context.any")
+  public static func directInjectionVPEMapping(
+    vpe: UInt16, target: ArmGICITSTarget,
+    pendingTable: UInt64, configurationTable: UInt64, tableBits: UInt8,
+    doorbell: UInt32,
+    allocate: Bool, pendingTableZeroed: Bool,
+    itsCapabilities: ArmGICITSCapabilities,
+    directCapabilities: ArmGICv41DirectInjectionCapabilities
+  ) -> Self? {
+    guard let mapVPE = ArmITSCommand.validatedMapVirtualPE(
+      vpe: vpe, target: target, pendingTable: pendingTable,
+      configurationTable: configurationTable, tableBits: tableBits,
+      doorbell: doorbell, allocate: allocate,
+      pendingTableZeroed: pendingTableZeroed,
+      itsCapabilities: itsCapabilities, capabilities: directCapabilities),
+      let synchronize = ArmITSCommand.validatedVirtualSynchronize(
+        vpe: vpe, capabilities: directCapabilities)
+    else { return nil }
+    var batch = Self()
+    guard batch.append(mapVPE), batch.append(synchronize) else { return nil }
+    return batch
+  }
+
+  /// Construct VMAPTI and VSYNC for adding another directly injected route
+  /// to an already mapped vPE. Completion of the pair, not merely queue
+  /// acceptance, is the point at which composition may treat the translation
+  /// as visible to the device.
+  @_semantics("tarwin.context.any")
+  public static func directInjectionRoute(
+    device: UInt32, event: UInt32, vpe: UInt16, virtualInterrupt: UInt32,
+    tableBits: UInt8,
+    itsCapabilities: ArmGICITSCapabilities,
+    directCapabilities: ArmGICv41DirectInjectionCapabilities
+  ) -> Self? {
+    guard let map = ArmITSCommand.validatedMapVirtualInterrupt(
+      device: device, event: event, vpe: vpe, virtualInterrupt: virtualInterrupt,
+      tableBits: tableBits,
+      itsCapabilities: itsCapabilities, directCapabilities: directCapabilities),
+      let synchronize = ArmITSCommand.validatedVirtualSynchronize(
+        vpe: vpe, capabilities: directCapabilities)
+    else { return nil }
+    var batch = Self()
+    guard batch.append(map), batch.append(synchronize) else { return nil }
+    return batch
+  }
+
+  /// Construct VMOVI and VSYNC for moving one directly injected route to
+  /// `vpe`. The virtual interrupt number is unchanged architecturally and is
+  /// therefore not an input here; guest interrupt ownership and the decision
+  /// that this move is the right serialization point remain composition
+  /// policy.
+  @_semantics("tarwin.context.any")
+  public static func directInjectionMoveRoute(
+    device: UInt32, event: UInt32, vpe: UInt16,
+    itsCapabilities: ArmGICITSCapabilities,
+    directCapabilities: ArmGICv41DirectInjectionCapabilities
+  ) -> Self? {
+    guard let move = ArmITSCommand.validatedMoveVirtualInterrupt(
+      device: device, event: event, vpe: vpe,
+      itsCapabilities: itsCapabilities, directCapabilities: directCapabilities),
+      let synchronize = ArmITSCommand.validatedVirtualSynchronize(
+        vpe: vpe, capabilities: directCapabilities)
+    else { return nil }
+    var batch = Self()
+    guard batch.append(move), batch.append(synchronize) else { return nil }
+    return batch
+  }
+
+  /// Construct DISCARD and VSYNC for removing one directly injected route.
+  /// Device masking, bound-interrupt completion and guest-visible teardown
+  /// ordering are deliberately outside this architecture primitive; once
+  /// those proofs exist, the translation removal and the completion marker
+  /// are one indivisible publication sequence.
+  @_semantics("tarwin.context.any")
+  public static func directInjectionDiscard(
+    device: UInt32, event: UInt32, vpe: UInt16,
+    itsCapabilities: ArmGICITSCapabilities,
+    directCapabilities: ArmGICv41DirectInjectionCapabilities
+  ) -> Self? {
+    guard let discard = ArmITSCommand.validatedDiscard(
+      device: device, event: event, capabilities: itsCapabilities),
+      directCapabilities.vpeIdentifierFits(vpe),
+      let synchronize = ArmITSCommand.validatedVirtualSynchronize(
+        vpe: vpe, capabilities: directCapabilities)
+    else { return nil }
+    var batch = Self()
+    guard batch.append(discard), batch.append(synchronize) else { return nil }
+    return batch
+  }
+
+  /// Construct VMOVP and VSYNC for one vPE migration. `sequence` and
+  /// `itsList` are exact architectural serialization operands rather than
+  /// policy the command constructor may invent. Completion of the VSYNC is
+  /// what closes the movement interval before the new residency value may be
+  /// relied on.
+  @_semantics("tarwin.context.any")
+  public static func directInjectionMoveVPE(
+    vpe: UInt16, target: ArmGICITSTarget, sequence: UInt16, itsList: UInt16,
+    doorbell: UInt32,
+    itsCapabilities: ArmGICITSCapabilities,
+    directCapabilities: ArmGICv41DirectInjectionCapabilities
+  ) -> Self? {
+    guard let move = ArmITSCommand.validatedMoveVirtualPE(
+      vpe: vpe, target: target, sequence: sequence, itsList: itsList,
+      doorbell: doorbell,
+      itsCapabilities: itsCapabilities, capabilities: directCapabilities),
+      let synchronize = ArmITSCommand.validatedVirtualSynchronize(
+        vpe: vpe, capabilities: directCapabilities)
+    else { return nil }
+    var batch = Self()
+    guard batch.append(move), batch.append(synchronize) else { return nil }
+    return batch
+  }
+
+  /// Construct VINVALL and VSYNC after wholesale replacement of one vPE's
+  /// virtual LPI configuration. The invalidation is scoped by vPE, so the
+  /// completion marker necessarily names the same identifier.
+  @_semantics("tarwin.context.any")
+  public static func directInjectionInvalidateAll(
+    vpe: UInt16,
+    directCapabilities: ArmGICv41DirectInjectionCapabilities
+  ) -> Self? {
+    guard let invalidate = ArmITSCommand.validatedInvalidateVirtualAll(
+      vpe: vpe, capabilities: directCapabilities),
+      let synchronize = ArmITSCommand.validatedVirtualSynchronize(
+        vpe: vpe, capabilities: directCapabilities)
+    else { return nil }
+    var batch = Self()
+    guard batch.append(invalidate), batch.append(synchronize) else { return nil }
+    return batch
+  }
+
+  /// Construct VSGI and VSYNC for one virtual-SGI configuration or pending-
+  /// bit clearing operation. CPU-interface GICv4.1 evidence is part of
+  /// `capabilities`; an ITS that merely accepts the byte encoding is not
+  /// enough to admit this sequence.
+  @_semantics("tarwin.context.any")
+  public static func directInjectionVirtualSGI(
+    vpe: UInt16, configuration: ArmGICv41VirtualSGIConfiguration,
+    clearPending: Bool,
+    capabilities: ArmGICv41VirtualSGICapabilities
+  ) -> Self? {
+    guard let command = ArmITSCommand.validatedVirtualSGI(
+      vpe: vpe, configuration: configuration, clearPending: clearPending,
+      capabilities: capabilities),
+      let synchronize = ArmITSCommand.validatedVirtualSynchronize(
+        vpe: vpe, capabilities: capabilities.directInjection)
+    else { return nil }
+    var batch = Self()
+    guard batch.append(command), batch.append(synchronize) else { return nil }
+    return batch
+  }
+
+  /// Construct INVDB and VSYNC after changing state that can make a vPE's
+  /// default-doorbell cache stale. The completion evidence is scoped to the
+  /// same vPE; publication order is fixed and cannot be reordered by the
+  /// caller.
+  @_semantics("tarwin.context.any")
+  public static func directInjectionInvalidateDoorbell(
+    vpe: UInt16,
+    directCapabilities: ArmGICv41DirectInjectionCapabilities
+  ) -> Self? {
+    guard let invalidate = ArmITSCommand.validatedInvalidateDoorbell(
+      vpe: vpe, capabilities: directCapabilities),
+      let synchronize = ArmITSCommand.validatedVirtualSynchronize(
+        vpe: vpe, capabilities: directCapabilities)
+    else { return nil }
+    var batch = Self()
+    guard batch.append(invalidate), batch.append(synchronize) else { return nil }
+    return batch
+  }
+}
+
 // MARK: - Command queue offsets
 
 /// Encode a GITS_CWRITER write placing the tail at a whole-command byte

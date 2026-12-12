@@ -20,7 +20,8 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   runs at and the limits it is kept inside. `PlatformSensor`
   (`PlatformSensorController`) is the platform's sensor resources: exact
   measurement type and decimal scale, scalar or multi-axis samples,
-  timestamps, update-interval configuration and trip points.
+  timestamps, update-interval configuration, trip points and subscribed
+  platform notifications.
 - `SCMIChannel` is one channel to the platform over the shared memory
   transport: a command is written into the area, the area is handed over,
   the doorbell is rung, and the answer is read when the platform hands the
@@ -98,8 +99,16 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   result is the delayed response of the same token; the immediate answer
   must be bare acceptance. Without any one of those composition pieces the
   same read remains synchronous, so capability discovery never makes a
-  synchronous-only interface less usable. Notification subscription is
-  still not implemented.
+  synchronous-only interface less usable. Trip-point and continuous-update
+  notification subscriptions use the protocol's exact sensor identifier and
+  enable bit. Notifications arriving while a delayed read is waiting are
+  routed in lane order rather than mistaken for the command answer;
+  notifications outside a command are serviced from the event interrupt.
+  Trip notifications preserve the agent, zero-based sensor resource,
+  trip-point index and positive/negative crossing evidence. Continuous
+  updates decode the same timestamped reading shape as a read. The family
+  drains events from a bounded 64-event queue and reports whole dropped
+  events exactly.
   Powercap domains cross the channel as their attributes publish them:
   the cap bounds, measurement-interval bounds, power unit and parent are
   immutable discovery evidence asked once, a cap or interval outside the
@@ -121,8 +130,8 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   and malformed evidence in the other. Both protocols use only the
   synchronous commands: an asynchronous cap change is never requested
   because no powercap operation has been given delayed-response semantics,
-  and the change notifications and the system-power transition notification
-  need notification subscriptions this driver does not yet implement.
+  while their change notifications and the system-power transition
+  notification still need protocol-specific subscription and routing.
   Statuses become
   `DriverError`s: not supported is `unsupported`; not found, denied and
   bad parameters are `invalidRequest`; the rest is `hardware`.
@@ -158,10 +167,12 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   direction and interrupt line; asynchronous sensor reads are accepted
   immediately and their delayed responses are published after the modeled
   delay, including the repeated sensor identifier and exact scalar or
-  per-axis reading shape. Its delayed-response faults cover late, foreign-token,
-  error-status and truncated completions; the model answers a further
-  asynchronous read busy while its advertised one-request pending capacity
-  is occupied.
+  per-axis reading shape. Sensor trip-point and continuous-update
+  notifications share the same lane in FIFO order, back-pressured while
+  the agent owns it, and the test side can emit their exact wire payloads.
+  Its delayed-response faults cover late, foreign-token, error-status and
+  truncated completions; the model answers a further asynchronous read
+  busy while its advertised one-request pending capacity is occupied.
 
 ## Evidence
 
@@ -179,8 +190,9 @@ measurement representation, scalar and multi-axis readings, timestamps,
 interrupt-driven asynchronous reads through a matching delayed response,
 synchronous fallback without the event lane, fallback when the event key or
 area cannot carry the form, malformed and late delayed completions,
-configuration, trip points, version 2 behavior and malformed inventory
-evidence;
+configuration, trip points, notification subscriptions and dispatch,
+interleaving with delayed reads, bounded queue overflow, suspended-event
+ordering, version 2 behavior and malformed inventory evidence;
 `DescriptionTests` the flattened-device-tree pin states;
 `DriverTests` the lifecycle and the channel against a platform that
 misbehaves; `ScaleTests` what each operation costs the platform, the same
@@ -194,11 +206,12 @@ the specification (Arm DEN 0056) and nothing holds it to a real platform.
 
 ## Not here
 
-- Notification subscription and event dispatch. Delayed responses exist for
-  sensor reads, but power domains and powercap operations still use only
-  synchronous forms: a power domain the platform only changes after
-  answering is `unsupported`, and no powercap cap change requests the
-  asynchronous form.
+- Notification subscription and event dispatch outside sensors. Sensor
+  trip-point and continuous-update notifications exist, but power-domain,
+  performance, powercap and system-power notifications do not. Power
+  domains and powercap operations still use only synchronous forms: a
+  power domain the platform only changes after answering is `unsupported`,
+  and no powercap cap change requests the asynchronous form.
 - Other transports (virtio, OP-TEE, ACPI PCC) and per-protocol channels.
 - The performance protocol's fastchannels, its statistics region and its
   change notifications, and the powercap protocol's fastchannels and change

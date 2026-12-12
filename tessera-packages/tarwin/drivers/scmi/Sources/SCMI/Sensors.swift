@@ -495,6 +495,28 @@ extension SCMIPlatform {
       "configuring a sensor")
   }
 
+  /// Decodes the version-3 reading shape shared by synchronous reads,
+  /// delayed responses and continuous-update notifications: each sample is
+  /// value low/high followed by timestamp low/high.
+  private static func decodeSensorReading(_ words: [UInt32], count: Int) throws(DriverError)
+    -> PlatformSensorReading
+  {
+    guard words.count == count * 4 else {
+      throw .hardware(UInt32(words.count), "the platform's sensor reading has the wrong shape")
+    }
+    var samples: [PlatformSensorSample] = []
+    samples.reserveCapacity(count)
+    for index in 0..<count {
+      let base = index * 4
+      let timestampWire = UInt64(words[base + 2]) | UInt64(words[base + 3]) << 32
+      samples.append(
+        PlatformSensorSample(
+          value: Self.sensorSigned64(words[base], words[base + 1]),
+          timestamp: timestampWire == 0 ? nil : timestampWire))
+    }
+    return PlatformSensorReading(samples: samples)
+  }
+
   /// Performs one read. A sensor that advertises the asynchronous form
   /// uses it when this platform composition has an agent-directed event
   /// lane: the immediate answer is only acceptance, and the reading is the
@@ -512,13 +534,35 @@ extension SCMIPlatform {
     // ask for an answer it physically cannot carry; the synchronous form
     // remains the protocol's fallback.
     let delayedPayloadWords = 2 + (sensors.major < 3 ? 2 : count * 4)
+    var notifications: [SCMIEventMessage] = []
     if description.supportsAsynchronousReads, var eventChannel = events,
       eventChannel.capacity >= delayedPayloadWords
     {
-      answer = try channel.callWithDelayedResponse(
-        SCMIProtocolID.sensor, SensorWire.readingGet, [description.identifier, 1],
-        events: &eventChannel, atLeast: 1, "a sensor reading")
+      var commandError: DriverError?
+      do throws(DriverError) {
+        answer = try channel.callWithDelayedResponse(
+          SCMIProtocolID.sensor, SensorWire.readingGet, [description.identifier, 1],
+          events: &eventChannel,
+          notification: { notifications.append($0) },
+          atLeast: 1, "a sensor reading")
+      } catch {
+        commandError = error
+        answer = []
+      }
       events = eventChannel
+      // Notifications interleaved with the wait remain evidence even when
+      // the command itself timed out or was refused. Parse them before
+      // surfacing either failure so no subscribed platform event is lost.
+      var notificationError: DriverError?
+      for event in notifications {
+        do throws(DriverError) {
+          if try !acceptSensorNotification(event) { channel.noteUnexpectedEvent() }
+        } catch {
+          if notificationError == nil { notificationError = error }
+        }
+      }
+      if let notificationError { throw notificationError }
+      if let commandError { throw commandError }
       asynchronous = true
     } else {
       answer = try channel.call(
@@ -541,20 +585,7 @@ extension SCMIPlatform {
       return PlatformSensorReading(
         samples: [PlatformSensorSample(value: Self.sensorSigned64(answer[0], answer[1]))])
     }
-    guard answer.count == count * 4 else {
-      throw .hardware(UInt32(answer.count), "the platform's sensor reading has the wrong shape")
-    }
-    var samples: [PlatformSensorSample] = []
-    samples.reserveCapacity(count)
-    for index in 0..<count {
-      let base = index * 4
-      let timestampWire = UInt64(answer[base + 2]) | UInt64(answer[base + 3]) << 32
-      samples.append(
-        PlatformSensorSample(
-          value: Self.sensorSigned64(answer[base], answer[base + 1]),
-          timestamp: timestampWire == 0 ? nil : timestampWire))
-    }
-    return PlatformSensorReading(samples: samples)
+    return try Self.decodeSensorReading(answer, count: count)
   }
 
   mutating func setSensorTripPoint(
@@ -571,4 +602,134 @@ extension SCMIPlatform {
       [description.identifier, control, UInt32(truncatingIfNeeded: bits), UInt32(bits >> 32)],
       "configuring a sensor trip point")
   }
+
+  /// The zero-based resource behind a sensor wire identifier, or nil when
+  /// the validated immutable inventory has no such identifier.
+  private func sensorResource(identifier: UInt32) -> Int? {
+    sensorDescriptions.first(where: { $0.value.identifier == identifier })?.key
+  }
+
+  private mutating func enqueueSensorEvent(_ event: PlatformSensorEvent) {
+    guard pendingSensorEvents.count < SCMIPlatform.maximumPendingSensorEvents else {
+      droppedSensorEvents += 1
+      return
+    }
+    pendingSensorEvents.append(event)
+  }
+
+  /// Validates and queues one sensor notification. False means the message
+  /// is not sensor notification evidence this agent subscribed to; the
+  /// caller counts it as unexpected rather than turning unrelated traffic
+  /// into terminal hardware evidence.
+  mutating func acceptSensorNotification(_ event: SCMIEventMessage) throws(DriverError) -> Bool {
+    guard event.type == SCMIEventMessage.notification, event.protocolID == SCMIProtocolID.sensor
+    else { return false }
+    guard event.message == 0 || event.message == 1 else { return false }
+    guard event.values.count >= 2 else {
+      throw .hardware(UInt32(event.values.count), "the platform's sensor notification is short")
+    }
+    let agent = event.values[0]
+    guard let sensor = sensorResource(identifier: event.values[1]),
+      let description = sensorDescriptions[sensor]
+    else { return false }
+
+    switch event.message {
+    case 0:
+      guard tripPointNotificationSensors.contains(sensor) else { return false }
+      guard event.values.count == 3 else {
+        throw .hardware(
+          UInt32(event.values.count), "the platform's sensor trip notification is malformed")
+      }
+      let wire = event.values[2]
+      // The notification descriptor carries the trip-point index in bits
+      // 0...7 and the crossing state in bit 16. A set state is a positive
+      // crossing; a clear state is a negative crossing.
+      guard wire & ~(UInt32(0xff) | UInt32(1) << 16) == 0 else {
+        throw .hardware(wire, "the platform's sensor trip notification has reserved bits set")
+      }
+      let point = UInt8(truncatingIfNeeded: wire)
+      guard point < description.tripPointCount else {
+        throw .hardware(wire, "the platform's sensor trip notification names no trip point")
+      }
+      enqueueSensorEvent(
+        .tripPoint(
+          sensor: sensor, agent: agent, point: point,
+          crossing: wire & 1 << 16 != 0 ? .positive : .negative))
+      return true
+
+    case 1:
+      guard continuousUpdateNotificationSensors.contains(sensor) else { return false }
+      let count = max(1, description.axes.count)
+      guard event.values.count == 2 + count * 4 else {
+        throw .hardware(
+          UInt32(event.values.count), "the platform's sensor update notification is malformed")
+      }
+      let reading = try Self.decodeSensorReading(Array(event.values.dropFirst(2)), count: count)
+      enqueueSensorEvent(.continuousUpdate(sensor: sensor, agent: agent, reading: reading))
+      return true
+
+    default:
+      return false
+    }
+  }
+
+  mutating func setSensorTripPointNotifications(sensor: Int, enabled: Bool) throws(DriverError) {
+    let description = try sensorDescription(sensor)
+    guard events != nil else {
+      throw .unsupported("the platform interface has no agent-directed event lane")
+    }
+    _ = try channel.call(
+      SCMIProtocolID.sensor, SensorWire.tripPointNotify,
+      [description.identifier, enabled ? 1 : 0], "subscribing to sensor trip notifications")
+    if enabled {
+      tripPointNotificationSensors.insert(sensor)
+    } else {
+      tripPointNotificationSensors.remove(sensor)
+    }
+  }
+
+  mutating func setSensorContinuousUpdateNotifications(sensor: Int, enabled: Bool)
+    throws(DriverError)
+  {
+    let description = try sensorDescription(sensor)
+    guard let sensors, sensors.major >= 3, description.supportsContinuousUpdateNotifications else {
+      throw .unsupported("the sensor has no continuous-update notifications")
+    }
+    let payloadWords = 2 + max(1, description.axes.count) * 4
+    guard let eventChannel = events, eventChannel.capacity >= payloadWords else {
+      throw .unsupported("the platform interface has no event lane for the sensor update")
+    }
+    _ = try channel.call(
+      SCMIProtocolID.sensor, SensorWire.continuousUpdateNotify,
+      [description.identifier, enabled ? 1 : 0], "subscribing to sensor update notifications")
+    if enabled {
+      continuousUpdateNotificationSensors.insert(sensor)
+    } else {
+      continuousUpdateNotificationSensors.remove(sensor)
+    }
+  }
+
+  /// Removes all sensor events already copied out of the event lane. This
+  /// is local driver state, not a platform command.
+  mutating func takeSensorEvents() -> PlatformSensorEventDrain {
+    let drain = PlatformSensorEventDrain(events: pendingSensorEvents, dropped: droppedSensorEvents)
+    pendingSensorEvents.removeAll(keepingCapacity: false)
+    droppedSensorEvents = 0
+    return drain
+  }
+
+  /// Services the event lane after its interrupt. Exactly one message is
+  /// consumed because the lane is owned until released; a following message
+  /// raises a following interrupt after the platform writes it.
+  mutating func serviceSensorEvents() throws(DriverError) -> Bool {
+    guard let eventChannel = events else {
+      throw .unsupported("the platform interface has no agent-directed event lane")
+    }
+    guard let event = try eventChannel.takeEvent() else { return false }
+    if try !acceptSensorNotification(event) {
+      channel.noteUnexpectedEvent()
+    }
+    return true
+  }
+
 }

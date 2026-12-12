@@ -509,6 +509,169 @@ private func directInjectionCapabilities(vpeBits: UInt8 = 16) -> ArmGICv41Direct
   #expect(virtual.endsInSynchronize)
 }
 
+@Test func itsPhysicalCommandSequenceBatchesOrderExactCommands() throws {
+  let caps = ArmGICITSCapabilities(typer: itsTyper())!
+  let target = ArmGICITSTarget.physical(0x0802_0000)
+  let mapping = try #require(ArmGICITSCommandBatch.physicalMapping(
+    device: 0x42, interruptTranslationTablePhysical: 0x0200_0000, entriesLog2: 12,
+    collection: 3, target: target,
+    event: 7, physicalInterrupt: 8192, capabilities: caps))
+
+  #expect(mapping.count == 4)
+  #expect(mapping.endsInSynchronize)
+  #expect(mapping.command(at: 0)?.word0 == 0x08 | UInt64(0x42) << 32)
+  #expect(mapping.command(at: 0)?.word1 == 11)
+  #expect(mapping.command(at: 0)?.word2 == UInt64(1) << 63 | 0x0200_0000)
+  #expect(mapping.command(at: 1)?.word0 == 0x09)
+  #expect(mapping.command(at: 1)?.word2 == 0x8000_0000_0802_0003)
+  #expect(mapping.command(at: 2)?.word0 == 0x0a | UInt64(0x42) << 32)
+  #expect(mapping.command(at: 2)?.word1 == 7 | UInt64(8192) << 32)
+  #expect(mapping.command(at: 2)?.word2 == 3)
+  #expect(mapping.command(at: 3)?.word0 == 0x05)
+  #expect(mapping.command(at: 3)?.word2 == 0x0000_0000_0802_0000)
+  #expect(mapping.command(at: 4) == nil)
+
+  let retarget = try #require(ArmGICITSCommandBatch.physicalRetarget(
+    device: 0x42, event: 7, collection: 9,
+    synchronizationTarget: target, capabilities: caps))
+  #expect(retarget.count == 2)
+  #expect(retarget.command(at: 0)?.word0 == 0x01 | UInt64(0x42) << 32)
+  #expect(retarget.command(at: 0)?.word1 == 7)
+  #expect(retarget.command(at: 0)?.word2 == 9)
+  #expect(retarget.command(at: 1)?.word0 == 0x05)
+  #expect(retarget.command(at: 1)?.word2 == 0x0000_0000_0802_0000)
+  #expect(retarget.endsInSynchronize)
+}
+
+@Test func itsPhysicalCommandSequenceBatchesRefuseMachineMismatches() {
+  let caps = ArmGICITSCapabilities(typer: itsTyper(deviceIDBits: 8))!
+  let target = ArmGICITSTarget.physical(0x0802_0000)
+  #expect(ArmGICITSCommandBatch.physicalMapping(
+    device: 256, interruptTranslationTablePhysical: 0x0200_0000, entriesLog2: 12,
+    collection: 3, target: target,
+    event: 7, physicalInterrupt: 8192, capabilities: caps) == nil)
+
+  let processorCaps = ArmGICITSCapabilities(typer: itsTyper(pta: false))!
+  #expect(ArmGICITSCommandBatch.physicalMapping(
+    device: 0x42, interruptTranslationTablePhysical: 0x0200_0000, entriesLog2: 12,
+    collection: 3, target: target,
+    event: 7, physicalInterrupt: 8192, capabilities: processorCaps) == nil)
+  #expect(ArmGICITSCommandBatch.physicalRetarget(
+    device: 0x42, event: 7, collection: 9,
+    synchronizationTarget: target, capabilities: processorCaps) == nil)
+}
+
+@Test func itsDirectInjectionVPEMappingBatchOrdersVMAPPBeforeVSYNC() throws {
+  let itsCaps = ArmGICITSCapabilities(typer: itsTyper())!
+  let direct = directInjectionCapabilities()
+  let batch = try #require(ArmGICITSCommandBatch.directInjectionVPEMapping(
+    vpe: 0x123, target: .physical(0x0802_0000),
+    pendingTable: 0x0210_0000, configurationTable: 0x0220_0000,
+    tableBits: 16, doorbell: 8192,
+    allocate: true, pendingTableZeroed: true,
+    itsCapabilities: itsCaps, directCapabilities: direct))
+
+  #expect(batch.count == 2)
+  #expect(batch.endsInSynchronize)
+  #expect(batch.command(at: 0)?.word0 == 0x0000_0000_0220_0329)
+  #expect(batch.command(at: 0)?.word1 == 0x0000_0123_0000_2000)
+  #expect(batch.command(at: 0)?.word2 == 0x8000_0000_0802_0000)
+  #expect(batch.command(at: 0)?.word3 == 0x0000_0000_0210_000f)
+  #expect(batch.command(at: 1)?.word0 == 0x25)
+  #expect(batch.command(at: 1)?.word1 == UInt64(0x123) << 32)
+  #expect(batch.command(at: 2) == nil)
+}
+
+@Test func itsDirectInjectionPairsFixOperationBeforeVSYNC() throws {
+  let itsCaps = ArmGICITSCapabilities(typer: itsTyper())!
+  let direct = directInjectionCapabilities()
+  let vpe = UInt16(0x123)
+
+  let route = try #require(ArmGICITSCommandBatch.directInjectionRoute(
+    device: 0x42, event: 7, vpe: vpe, virtualInterrupt: 8193, tableBits: 16,
+    itsCapabilities: itsCaps, directCapabilities: direct))
+  let moveRoute = try #require(ArmGICITSCommandBatch.directInjectionMoveRoute(
+    device: 0x42, event: 7, vpe: vpe,
+    itsCapabilities: itsCaps, directCapabilities: direct))
+  let discard = try #require(ArmGICITSCommandBatch.directInjectionDiscard(
+    device: 0x42, event: 7, vpe: vpe,
+    itsCapabilities: itsCaps, directCapabilities: direct))
+  let moveVPE = try #require(ArmGICITSCommandBatch.directInjectionMoveVPE(
+    vpe: vpe, target: .physical(0x0804_0000), sequence: 9, itsList: 3,
+    doorbell: 8192,
+    itsCapabilities: itsCaps, directCapabilities: direct))
+  let invalidateAll = try #require(ArmGICITSCommandBatch.directInjectionInvalidateAll(
+    vpe: vpe, directCapabilities: direct))
+  let sgiCapabilities = try #require(ArmGICv41VirtualSGICapabilities(
+    directInjection: direct, cpuFeatureIntersection: .gicv4_1))
+  let sgiConfiguration = try #require(ArmGICv41VirtualSGIConfiguration(
+    interrupt: 3, priority: 0x80, group1: false, enabled: true))
+  let virtualSGI = try #require(ArmGICITSCommandBatch.directInjectionVirtualSGI(
+    vpe: vpe, configuration: sgiConfiguration, clearPending: false,
+    capabilities: sgiCapabilities))
+  let invalidateDoorbell = try #require(ArmGICITSCommandBatch.directInjectionInvalidateDoorbell(
+    vpe: vpe, directCapabilities: direct))
+
+  let cases: [(batch: ArmGICITSCommandBatch, opcode: UInt64)] = [
+    (route, 0x2a), (moveRoute, 0x21), (discard, 0x0f), (moveVPE, 0x22),
+    (invalidateAll, 0x2d), (virtualSGI, 0x23), (invalidateDoorbell, 0x2e),
+  ]
+  for pair in cases {
+    #expect(pair.batch.count == 2)
+    #expect(pair.batch.endsInSynchronize)
+    #expect((pair.batch.command(at: 0)?.word0 ?? 0) & 0xff == pair.opcode)
+    #expect(pair.batch.command(at: 1)?.word0 == 0x25)
+    #expect(pair.batch.command(at: 1)?.word1 == UInt64(vpe) << 32)
+  }
+
+  #expect(moveVPE.command(at: 0)?.word0 == 0x22 | UInt64(9) << 32)
+  #expect(moveVPE.command(at: 0)?.word1 == UInt64(vpe) << 32 | 3)
+  #expect(moveVPE.command(at: 0)?.word2 == 0x8000_0000_0804_0000)
+  #expect(moveVPE.command(at: 0)?.word3 == 8192)
+  #expect(virtualSGI.command(at: 0)?.word0 == 0x0000_0003_0080_0123)
+}
+
+@Test func itsDirectInjectionBatchesRefuseMachineWidthMismatches() {
+  let itsCaps = ArmGICITSCapabilities(typer: itsTyper())!
+  let direct = directInjectionCapabilities(vpeBits: 8)
+  let vpe = UInt16(256)
+
+  #expect(ArmGICITSCommandBatch.directInjectionVPEMapping(
+    vpe: vpe, target: .physical(0x0802_0000),
+    pendingTable: 0x0210_0000, configurationTable: 0x0220_0000,
+    tableBits: 16, doorbell: 8192,
+    allocate: true, pendingTableZeroed: true,
+    itsCapabilities: itsCaps, directCapabilities: direct) == nil)
+  #expect(ArmGICITSCommandBatch.directInjectionRoute(
+    device: 0x42, event: 7, vpe: vpe, virtualInterrupt: 8193, tableBits: 16,
+    itsCapabilities: itsCaps, directCapabilities: direct) == nil)
+  #expect(ArmGICITSCommandBatch.directInjectionMoveRoute(
+    device: 0x42, event: 7, vpe: vpe,
+    itsCapabilities: itsCaps, directCapabilities: direct) == nil)
+  #expect(ArmGICITSCommandBatch.directInjectionDiscard(
+    device: 0x42, event: 7, vpe: vpe,
+    itsCapabilities: itsCaps, directCapabilities: direct) == nil)
+  #expect(ArmGICITSCommandBatch.directInjectionMoveVPE(
+    vpe: vpe, target: .physical(0x0804_0000), sequence: 9, itsList: 3,
+    doorbell: 8192,
+    itsCapabilities: itsCaps, directCapabilities: direct) == nil)
+  #expect(ArmGICITSCommandBatch.directInjectionInvalidateAll(
+    vpe: vpe, directCapabilities: direct) == nil)
+  #expect(ArmGICITSCommandBatch.directInjectionInvalidateDoorbell(
+    vpe: vpe, directCapabilities: direct) == nil)
+
+  #expect(ArmGICITSCommandBatch.directInjectionRoute(
+    device: 0x42, event: 7, vpe: 255, virtualInterrupt: 16_384, tableBits: 14,
+    itsCapabilities: itsCaps, directCapabilities: direct) == nil)
+  let processorCaps = ArmGICITSCapabilities(typer: itsTyper(pta: false))!
+  #expect(ArmGICITSCommandBatch.directInjectionVPEMapping(
+    vpe: 255, target: .physical(0x0802_0000),
+    pendingTable: 0x0210_0000, configurationTable: 0x0220_0000,
+    tableBits: 16, doorbell: 8192,
+    allocate: true, pendingTableZeroed: true,
+    itsCapabilities: processorCaps, directCapabilities: direct) == nil)
+}
+
 @Test func itsCommandBatchWriterPreflightIsTransactionalAndExactAtWrap() {
   // One to four commands fit an empty 4 KiB queue and advance modulo the
   // queue end. Zero or five is not a bounded architecture batch.

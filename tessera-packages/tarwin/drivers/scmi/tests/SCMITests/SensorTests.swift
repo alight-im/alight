@@ -288,4 +288,141 @@ final class SensorTests: XCTestCase {
       PlatformSensorReading(samples: [PlatformSensorSample(value: 23)]))
     XCTAssertEqual(bench.model.findings, [])
   }
+
+  func testNotificationSubscriptionsUseSparseIdentifiersAndExactWireControl() async throws {
+    let bench = try await started()
+    let sensors = try bench.sensors
+    try sensors.setTripPointNotifications(sensor: 0, enabled: true).get()
+    try sensors.setContinuousUpdateNotifications(sensor: 0, enabled: true).get()
+    XCTAssertTrue(bench.model.sensors[0].tripPointNotifications)
+    XCTAssertTrue(bench.model.sensors[0].continuousUpdateNotifications)
+    XCTAssertEqual(
+      bench.model.sensors[0].history.suffix(2),
+      ["trip notifications 1", "update notifications 1"])
+
+    try sensors.setTripPointNotifications(sensor: 0, enabled: false).get()
+    try sensors.setContinuousUpdateNotifications(sensor: 0, enabled: false).get()
+    XCTAssertFalse(bench.model.sensors[0].tripPointNotifications)
+    XCTAssertFalse(bench.model.sensors[0].continuousUpdateNotifications)
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testTripNotificationArrivingDuringDelayedReadIsQueuedBeforeAnswer() async throws {
+    let bench = try await started()
+    let sensors = try bench.sensors
+    try sensors.setTripPointNotifications(sensor: 0, enabled: true).get()
+
+    bench.model.emitSensorTripPoint(identifier: 7, point: 1, positive: true, agent: 9)
+    XCTAssertEqual(
+      try sensors.read(sensor: 0).get(),
+      PlatformSensorReading(samples: [
+        PlatformSensorSample(value: 2537, timestamp: 0x1234_5678_9abc_def0)
+      ]))
+    XCTAssertEqual(
+      try sensors.takeEvents().get(),
+      PlatformSensorEventDrain(
+        events: [.tripPoint(sensor: 0, agent: 9, point: 1, crossing: .positive)], dropped: 0))
+    XCTAssertEqual(try sensors.takeEvents().get(), PlatformSensorEventDrain(events: [], dropped: 0))
+    XCTAssertEqual(bench.model.sensorNotifications, 1)
+    XCTAssertEqual(bench.model.delayedResponses, 1)
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testContinuousUpdateNotificationIsServicedFromEventInterrupt() async throws {
+    let bench = try await started()
+    let sensors = try bench.sensors
+    try sensors.setContinuousUpdateNotifications(sensor: 0, enabled: true).get()
+
+    bench.model.emitSensorUpdate(identifier: 7, agent: 3)
+    XCTAssertTrue(bench.model.eventInterruptAsserted)
+    bench.driver.eventInterruptDelivered()
+    XCTAssertFalse(bench.model.eventInterruptAsserted)
+    XCTAssertEqual(bench.environment.eventLine.completions, 1)
+    XCTAssertEqual(
+      try sensors.takeEvents().get(),
+      PlatformSensorEventDrain(
+        events: [
+          .continuousUpdate(
+            sensor: 0, agent: 3,
+            reading: PlatformSensorReading(samples: [
+              PlatformSensorSample(value: 2537, timestamp: 0x1234_5678_9abc_def0)
+            ]))
+        ], dropped: 0))
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testUnsubscribedNotificationIsUnexpectedRatherThanQueued() async throws {
+    let bench = try await started()
+    let sensors = try bench.sensors
+    bench.model.emitSensorTripPoint(identifier: 7, point: 0, positive: false)
+    bench.driver.eventInterruptDelivered()
+    XCTAssertEqual(try sensors.takeEvents().get(), PlatformSensorEventDrain(events: [], dropped: 0))
+    XCTAssertEqual(bench.driver.counters.unexpectedEvents, 1)
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testMalformedSubscribedNotificationIsHardwareEvidence() async throws {
+    let bench = try await started()
+    let sensors = try bench.sensors
+    try sensors.setTripPointNotifications(sensor: 0, enabled: true).get()
+    bench.model.emitSensorNotification(message: 0, payload: [0, 7])
+    bench.driver.eventInterruptDelivered()
+    XCTAssertEqual(try sensors.takeEvents().get(), PlatformSensorEventDrain(events: [], dropped: 0))
+    XCTAssertTrue(bench.manager.journal.lines.contains { $0.contains("sensor event not serviced") })
+    XCTAssertEqual(bench.model.findings, [])
+
+    bench.model.emitSensorNotification(message: 0, payload: [0, 7, 1 << 17])
+    bench.driver.eventInterruptDelivered()
+    XCTAssertEqual(try sensors.takeEvents().get(), PlatformSensorEventDrain(events: [], dropped: 0))
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testNotificationQueueIsBoundedAndReportsWholeDroppedEvents() async throws {
+    let bench = try await started()
+    let sensors = try bench.sensors
+    try sensors.setTripPointNotifications(sensor: 0, enabled: true).get()
+    for _ in 0..<65 {
+      bench.model.emitSensorTripPoint(identifier: 7, point: 0, positive: false)
+    }
+    for _ in 0..<65 { bench.driver.eventInterruptDelivered() }
+    let drain = try sensors.takeEvents().get()
+    XCTAssertEqual(drain.events.count, 64)
+    XCTAssertEqual(drain.dropped, 1)
+    XCTAssertEqual(bench.model.sensorNotifications, 65)
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testSuspendedInterfaceDrainsEventLaneButFamilyWaitsForResume() async throws {
+    let bench = try await started()
+    let sensors = try bench.sensors
+    try sensors.setTripPointNotifications(sensor: 0, enabled: true).get()
+    try await bench.driver.suspend(target: .standby).get()
+
+    bench.model.emitSensorTripPoint(identifier: 7, point: 1, positive: false)
+    bench.driver.eventInterruptDelivered()
+    XCTAssertTrue(isInvalid(sensors.takeEvents()))
+    try await bench.driver.resume().get()
+    XCTAssertEqual(
+      try sensors.takeEvents().get(),
+      PlatformSensorEventDrain(
+        events: [.tripPoint(sensor: 0, agent: 0, point: 1, crossing: .negative)], dropped: 0))
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testNotificationSubscriptionsRequireTheirCapabilitiesAndLane() async throws {
+    let bench = try await started { configuration in
+      configuration.sensors[0].supportsContinuousUpdateNotifications = false
+    }
+    let sensors = try bench.sensors
+    try sensors.setTripPointNotifications(sensor: 0, enabled: true).get()
+    XCTAssertTrue(isUnsupported(sensors.setContinuousUpdateNotifications(sensor: 0, enabled: true)))
+
+    let synchronous = try await started { $0.hasEventChannel = false }
+    let synchronousSensors = try synchronous.sensors
+    XCTAssertTrue(
+      isUnsupported(synchronousSensors.setTripPointNotifications(sensor: 0, enabled: true)))
+    XCTAssertTrue(
+      isUnsupported(synchronousSensors.setContinuousUpdateNotifications(sensor: 0, enabled: true)))
+  }
+
 }

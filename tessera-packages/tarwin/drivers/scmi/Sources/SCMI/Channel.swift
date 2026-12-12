@@ -239,6 +239,11 @@ struct SCMIChannel: Sendable {
     }
   }
 
+  /// Counts a platform-initiated message no family claimed.
+  mutating func noteUnexpectedEvent() {
+    counters.unexpectedEvents += 1
+  }
+
   /// Runs one command whose complete answer is the platform-initiated
   /// delayed response of the same token. The immediate answer of such a
   /// command is the bare acceptance status; the result values are those
@@ -246,7 +251,8 @@ struct SCMIChannel: Sendable {
   /// command evidence and do not satisfy the wait.
   mutating func callWithDelayedResponse(
     _ protocolID: UInt8, _ message: UInt8, _ parameters: [UInt32] = [],
-    events: inout SCMIEventChannel, atLeast: Int = 0, _ what: String
+    events: inout SCMIEventChannel, notification: ((SCMIEventMessage) -> Void)? = nil,
+    atLeast: Int = 0, _ what: String
   ) throws(DriverError) -> [UInt32] {
     guard parameters.count <= capacity else {
       throw .invalidRequest("the command does not fit the channel")
@@ -281,11 +287,16 @@ struct SCMIChannel: Sendable {
           if orphanedDelayedResponses.count > 16 { orphanedDelayedResponses.removeFirst() }
           throw .deviceNotResponding
         }
-        // No notification subscription exists on this lane yet. One the
-        // platform sends anyway is unexpected evidence, not the answer to
-        // this command; the bounded wait continues for the command's token.
+        // A subscribed notification that arrives while a command waits is
+        // evidence in its own right. Hand it to the owner before looking
+        // for the command's token; other platform-initiated messages remain
+        // unexpected and are not the answer to this command.
         guard event.type == SCMIEventMessage.delayedResponse else {
-          counters.unexpectedEvents += 1
+          if event.type == SCMIEventMessage.notification, let notification {
+            notification(event)
+          } else {
+            counters.unexpectedEvents += 1
+          }
           continue
         }
         guard event.protocolID == protocolID, event.message == message, event.token == token
@@ -375,7 +386,7 @@ struct SCMIEventChannel: Sendable {
   /// when the delivery was not for a message in the area. Malformed
   /// evidence is released as well as reported: leaving the lane jammed
   /// would hide the failure and make every later event unreadable.
-  private func takeEvent() throws(DriverError) -> SCMIEventMessage? {
+  func takeEvent() throws(DriverError) -> SCMIEventMessage? {
     guard try load(Area.status) & Area.free == 0 else { return nil }
 
     func parsedEvent() throws(DriverError) -> SCMIEventMessage {

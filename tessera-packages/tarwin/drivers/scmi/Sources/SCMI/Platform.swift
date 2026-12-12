@@ -248,6 +248,18 @@ struct SCMIPlatform: Sendable {
   /// sensor source file; only that extension mutates it.
   var sensorDescriptions: [Int: PlatformSensorDescription] = [:]
   var sensorDescriptionsComplete = false
+  /// Sensor notification subscriptions this agent successfully made. The
+  /// keys are resource numbers, so notification routing does not depend on
+  /// the platform's sparse wire identifiers.
+  var tripPointNotificationSensors: Set<Int> = []
+  var continuousUpdateNotificationSensors: Set<Int> = []
+  /// Platform-initiated sensor events not yet taken by the family client.
+  /// The bound keeps a nonstop platform from converting its own event rate
+  /// into unbounded driver memory; overflow discards whole events and is
+  /// reported exactly on the next drain.
+  var pendingSensorEvents: [PlatformSensorEvent] = []
+  var droppedSensorEvents: UInt64 = 0
+  static let maximumPendingSensorEvents = 64
   /// Powercap domain evidence is immutable for the platform epoch, asked
   /// for once when first wanted. It is internal rather than private
   /// because the wire implementation is split into the powercap source
