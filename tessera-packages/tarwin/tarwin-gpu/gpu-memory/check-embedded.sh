@@ -42,6 +42,10 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     compile_module TarwinWaitDonation tarwin-syscall/wait-donation/Sources/TarwinWaitDonation
     compile_module TarwinGPUDonation tarwin-gpu/gpu-donation/Sources/TarwinGPUDonation
     compile_module TarwinBoot tarwin-boot/Sources/TarwinBoot
+    compile_module TarwinSecurity tarwin-security/Sources/TarwinSecurity
+    compile_module TarwinLoader tarwin-loader/Sources/TarwinLoader
+    compile_module TarwinRandomCore tarwin-security/random/Sources/TarwinRandomCore
+    compile_module TarwinKernelRandom tarwin-security/random/Sources/TarwinKernelRandom
     compile_module TarwinIPC tarwin-ipc/Sources/TarwinIPC
     compile_module TarwinIoCompletion tarwin-device/Sources/TarwinIoCompletion
     compile_module TarwinDevice tarwin-device/Sources/TarwinDevice

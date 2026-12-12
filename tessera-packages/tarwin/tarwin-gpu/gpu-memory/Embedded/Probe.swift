@@ -1,11 +1,14 @@
 import TarwinCallKernel
 import TarwinDevice
+import TarwinDeviceKernel
 import TarwinGPUDonation
 import TarwinGPUKernel
 import TarwinGPUMemory
+import TarwinKernelRandom
 import TarwinMM
 import TarwinObject
 import TarwinObjectCalls
+import TarwinRandomCore
 import TarwinSync
 import TarwinSyncCalls
 import TarwinSyscall
@@ -38,6 +41,33 @@ struct ProbeIommu: GpuSharedVirtualHardware {
   }
 }
 
+struct ProbeConfig: SlotConfigSpace {
+  func policy(offset: UInt32, width: UInt32) -> ConfigPolicy {
+    ConfigPolicy(writable: 0, plainReadWrite: false)
+  }
+  mutating func read(offset: UInt32, width: UInt32) -> ConfigReply { .unsupported }
+  mutating func write(offset: UInt32, width: UInt32, value: UInt32) -> Bool { false }
+}
+
+struct ProbeHardware: DevicePowerHardware, DeviceResetHardware {
+  mutating func configurePowerDomain(for target: DevicePowerState) -> DeviceControlCompletion {
+    .unsupported
+  }
+  mutating func writeBusPower(_ target: DevicePowerState) -> DeviceControlCompletion {
+    .unsupported
+  }
+  mutating func readBusPower() -> DevicePowerRead { .uncertain }
+  mutating func startReset(_ kind: DeviceResetKind) -> DeviceControlCompletion { .unsupported }
+  mutating func pollReset(_ kind: DeviceResetKind) -> DeviceControlCompletion { .unsupported }
+}
+
+struct ProbeTeardown: GroupTeardown {
+  mutating func maskInterrupts(group: UInt64) -> Bool { true }
+  mutating func revokeMaps(group: UInt64) -> Bool { true }
+  mutating func retireDma(group: UInt64) -> Bool { true }
+  mutating func reset(group: UInt64) -> Bool { true }
+}
+
 struct ProbeScheduler: DonationScheduler {
   let lent: UnsafeMutablePointer<UInt8>
   // Invariant: `lent` is the caller's pinned cell.
@@ -51,10 +81,19 @@ struct ProbeScheduler: DonationScheduler {
 /// A concrete call machine whose unrelated hooks are inert. The probe never
 /// runs; its purpose is to make the compiler specialize the production
 /// `GpuFenceServiceMachine` witnesses for a concrete composition.
-struct ProbeMachine: GpuFenceServiceMachine, GpuSharedVirtualServiceMachine {
+struct ProbeMachine: GpuFenceServiceMachine, GpuSharedVirtualServiceMachine,
+  GpuAddressReservationServiceMachine
+{
   typealias Copy = ProbeCopy
   typealias Word = ProbeWord
   typealias GpuFenceScheduler = ProbeScheduler
+  typealias Config = ProbeConfig
+  typealias Hardware = ProbeHardware
+  typealias Teardown = ProbeTeardown
+  typealias Dma = NoDeviceDma
+  typealias Interrupts = NoDeviceInterrupts
+  typealias Firmware = NoDeviceFirmware
+  typealias Doorbells = NoDeviceDoorbells
 
   let donation: FenceDonation
   let pins: FenceWordPins
@@ -62,6 +101,8 @@ struct ProbeMachine: GpuFenceServiceMachine, GpuSharedVirtualServiceMachine {
   let graph: UnsafePointer<WaitDonation>
   let memory: UnsafePointer<MemoryComposition>
   let invalidation: GpuSharedVirtualInvalidation
+  let random: UnsafeMutablePointer<KernelRandom>
+  let randomGate: UnsafePointer<KernelSpinLock>
 
   var copy: ProbeCopy { ProbeCopy() }
   var userRange: Range<UInt64> { 0..<1 }
@@ -74,6 +115,18 @@ struct ProbeMachine: GpuFenceServiceMachine, GpuSharedVirtualServiceMachine {
   var gpuFenceWordPins: FenceWordPins { pins }
   var gpuFenceWorkerThread: UInt64 { 1 }
   var gpuSharedVirtualInvalidation: GpuSharedVirtualInvalidation { invalidation }
+
+  // Invariant: `random` and `randomGate` are pinned initialized storage for
+  // the machine's life; the token operations are the concrete port's inert
+  // freestanding-probe operations.
+  func withGpuAddressReservationRandom<R>(
+    _ body: (UnsafeMutablePointer<KernelRandom>, RandomEpoch?) -> R
+  ) -> R {
+    let ticket = unsafe randomGate.pointee.lockInterrupts(mask: { 0 })
+    let result = body(random, .physical)
+    unsafe randomGate.pointee.unlockInterrupts(ticket, restore: { _ in })
+    return result
+  }
 
   // Invariant: `graph` is pinned initialized storage for the machine's life.
   func withGpuFenceWaitDonation<R>(_ body: (borrowing WaitDonation) -> R) -> R {
@@ -114,6 +167,12 @@ struct ProbeMachine: GpuFenceServiceMachine, GpuSharedVirtualServiceMachine {
     of process: UnsafeMutablePointer<ProcessCallState>
   ) -> ThreadApplyResult { .unsupported }
   func fenceSignaled(fence koid: UInt64, value: UInt64) {}
+
+  func configSpace(of node: RegistryNode) -> ProbeConfig? { nil }
+  func controlHardware(of node: RegistryNode) -> ProbeHardware { ProbeHardware() }
+  func isolate(group: UInt64, epoch: UInt64) -> Bool { false }
+  func teardown() -> ProbeTeardown { ProbeTeardown() }
+  func recordConfig(lease: GroupLease, payload: DeviceRecordingPayload) {}
 }
 
 // Invariant: Every pointer is the caller's pinned, initialized storage.
@@ -124,13 +183,16 @@ public func probe(
   pins: FenceWordPins,
   entries: UnsafeMutableBufferPointer<GpuSharedVirtualInvalidationEntry>,
   iommu: UnsafeMutablePointer<ProbeIommu>,
+  random: UnsafeMutablePointer<KernelRandom>,
+  randomGate: UnsafePointer<KernelSpinLock>,
   object: UnsafePointer<ObjectHeader>,
   lent: UnsafeMutablePointer<UInt8>
 ) -> UInt32 {
   let invalidation = GpuSharedVirtualInvalidation(entries: entries)
   let machine = ProbeMachine(
     donation: donation, pins: pins, scheduler: ProbeScheduler(lent: lent),
-    graph: graph, memory: memory, invalidation: invalidation)
+    graph: graph, memory: memory, invalidation: invalidation, random: random,
+    randomGate: randomGate)
   var status = machine.completionThread(group: 7, register: true)
   let invalidate: GpuSharedVirtualInvalidate = { raw, group, pasid, base, size in
     unsafe raw.assumingMemoryBound(to: ProbeIommu.self).pointee.invalidateRange(
@@ -143,6 +205,7 @@ public func probe(
     status &+= 2
   }
   machine.donate(fence: 9, group: 7, priority: 5)
+  if machine.addressReservationWord() == nil { status &+= 4 }
   _ = machine.gpuFenceLendingScheduler.baseClass(of: 1)
   machine.gpuFenceLendingScheduler.lend(1, class: nil)
   status &+= machine.completionThread(group: 0, register: false)

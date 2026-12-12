@@ -464,7 +464,7 @@ Direct non-PCI `iommus` specifiers compose into the same inventory when the call
 
 `MachineIommuAttachmentSet` (`Sources/TarwinFirmware/MachineIommuAttachments.swift`, DV-154) turns that inventory into the exact group-attachment decision a translation-unit owner needs before `IommuDomains.attach`. It is built once beside an inventory transaction and indexed by group: PCI device-tree and IORT evidence attach their translated stream identifiers, VT-d attaches the scoped requester and IVRS the device-table index, never the bus/device/function number by default. Aliased members contribute one unique sorted requester list, so two functions firmware deliberately delivers as one stream attach that stream exactly once. Direct device-tree specifiers remain binding-specific: the trusted unit owner supplies a decoder from `(controller node, exact cells)` to the scalar its backend programs, with repeated evidence decoded once; without that evidence the specifier is opaque rather than interpreted by cell position. A group is refused as a whole when any member lacks translation evidence, when a direct specifier cannot be decoded, or when usable evidence names more than one translation unit, because the singular-domain slot boundary cannot represent that group. Refusal values carry the exact missing members, opaque specifiers and conflicting units. Lookup is direct per group, and composition is benchmarked linear while lookup stays flat beside 4,096 unrelated groups. Multi-unit domain coordination, backend-specific direct-specifier validation and execution on physical firmware remain integration obligations.
 
-ACPI IORT PCI enumeration composes the same coverage rules for machines whose firmware is ACPI (DV-151). `FirmwareIortSet` (`Sources/TarwinDevice/IortMap.swift`) validates and indexes the complete immutable table once: the structural rules are exactly those of the per-requester reader `firmwareIortSmmuv3` — unknown node types, SMMUv1/v2 units, chained translation targets, malformed mappings anywhere in the table and duplicate segment claims poison the whole table rather than letting one requester's translation be guessed — while overlapping DMA input coverage of one root complex refuses that root complex alone as ambiguous firmware. Rows are validated whole before any lookup: exact input arithmetic, output streams that cannot leave the 32-bit space, single-mapping rows covering exactly their input base, and interrupt-terminating mappings to ITS groups validated but never treated as DMA rows. A table that fails validation is representable evidence whose every translation is `malformed`, so composition keeps enumerating the machine while refusing the slots firmware cannot isolate rather than failing machine-wide enumeration. Translation is binary search over input-sorted disjoint rows per segment, benchmarked flat at the 256-row per-node mapping cap, and vector-tested to agree with the per-requester reader on every covered and uncovered identifier. `MachinePciHost` carries the set as `.iort` evidence: during ECAM inventory the function's segment-local requester is translated once per host, requesters arriving under one (unit, stream) pair are aliases in the same inseparable group — stream numbers being scoped to their SMMU, identical numbers at two units never join — a requester outside every row or behind a malformed table has no coverage, and one uncovered member uncovers its whole hardware group exactly as on the device-tree path. The inventory publishes each covered function's exact `(unit, stream)` programming identity and carries the units' register windows in its kernel-owned MMIO evidence. Machine-owned unit drivers and execution on physical Arm firmware remain trusted-platform integration obligations.
+ACPI IORT PCI enumeration composes the same coverage rules for machines whose firmware is ACPI (DV-151). `FirmwareIortSet` (`Sources/TarwinDevice/IortMap.swift`) validates and indexes the complete immutable table once: the structural rules are exactly those of the per-requester reader `firmwareIortSmmuv3` — unknown node types, SMMUv1/v2 units, chained translation targets, malformed mappings anywhere in the table and duplicate segment claims poison the whole table rather than letting one requester's translation be guessed — while overlapping DMA input coverage of one root complex refuses that root complex alone as ambiguous firmware. Rows are validated whole before any lookup: exact input arithmetic, output streams that cannot leave the 32-bit space, single-mapping rows covering exactly their input base, and interrupt-terminating mappings to ITS groups validated but never treated as DMA rows. Those ITS rows are indexed independently rather than discarded: `FirmwareIortItsGroup` preserves the exact ordered hardware identifiers of each group, root complexes and named components carry disjoint input-sorted interrupt rows, and `interruptTranslation` answers the exact output identifier for one interrupt input or the exact unrouted/malformed evidence. Interrupt-row ambiguity or output overflow refuses interrupt routing for its owning node without discarding exact DMA rows beside it; the GIC ITS owner still supplies event allocation, vector routing and multi-ITS selection. A table that fails validation is representable evidence whose every translation is `malformed`, so composition keeps enumerating the machine while refusing the slots firmware cannot isolate rather than failing machine-wide enumeration. Translation is binary search over input-sorted disjoint rows per segment, benchmarked flat at the 256-row per-node mapping cap, and vector-tested to agree with the per-requester reader on every covered and uncovered identifier. `MachinePciHost` carries the set as `.iort` evidence: during ECAM inventory the function's segment-local requester is translated once per host, requesters arriving under one (unit, stream) pair are aliases in the same inseparable group — stream numbers being scoped to their SMMU, identical numbers at two units never join — a requester outside every row or behind a malformed table has no coverage, and one uncovered member uncovers its whole hardware group exactly as on the device-tree path. The inventory publishes each covered function's exact `(unit, stream)` programming identity and carries the units' register windows in its kernel-owned MMIO evidence. Machine-owned unit drivers and execution on physical Arm firmware remain trusted-platform integration obligations.
 
 ACPI DMAR PCI enumeration composes x64 legacy VT-d coverage into the same machine inventory (DV-152). `FirmwareVtdSet` (`Sources/TarwinDevice/VtdMap.swift`) validates and indexes the complete immutable table once, using the conservative shape of the per-requester reader `firmwareVtd`: exact header, checksum, address-width and reserved-field evidence; any number of whole DRHD structures at their real ACPI structure boundaries; direct endpoint scopes or INCLUDE_PCI_ALL; interrupt-source scopes; and no reserved-memory, bridge-path or unknown structures. Structural failure is representable evidence whose every translation is `malformed`, so enumeration still lists the machine while refusing slots firmware cannot isolate. A requester identifier firmware assigns to an I/O APIC or HPET is never endpoint coverage, even under INCLUDE_PCI_ALL. Direct endpoint rows are sorted once and answered by binary search; duplicating one endpoint scope makes exactly that requester's coverage ambiguous without inventing doubt about distinct validated endpoints. Coverage of one requester by two units, whether direct or through INCLUDE_PCI_ALL, is likewise ambiguous rather than a first-match answer. Because legacy VT-d translation keeps the requester identifier itself, `.vtd` evidence adds no stream aliases during ECAM inventory: covered functions keep the groups their PCI isolation evidence implies, an uncovered or ambiguous member uncovers its whole inseparable hardware group, and a malformed table refuses every function behind the host. The indexed resolver is vector-tested against the per-requester reader and benchmarked near the 64 KiB table bound. The inventory publishes each covered function's exact `(unit, requester)` programming identity and carries the unit register page in its kernel-owned MMIO evidence. VT-d unit programming, interrupt-remapping composition and execution on physical x64 firmware remain trusted-platform integration obligations.
 
@@ -547,34 +547,38 @@ complex, a performance-monitor group), duplicate coverage of the requester,
 SMMUv1/v2 units, vendor-specific SMMUv3 models, unknown node types, unknown
 flag bits and nonzero reserved fields each refuse the whole table rather than
 drive a device without the firmware's complete constraints. Mappings that
-terminate at an ITS group are validated and ignored because the kernel
-remaps every interrupt itself, so the ordinary pair of MSI and DMA mappings
+terminate at an ITS group are validated as interrupt-routing evidence rather
+than treated as DMA mappings, so the ordinary pair of MSI and DMA mappings
 real firmware gives one input range neither shadows the translation answer
-nor refuses the table. A machine whose root complexes chain translation or
-whose table mixes unit generations is simply not one this kernel grants
-slots on; there is no identity fallback. The indexed reader preserves the
-root complex's exact ATS attribute, memory-address-size limit, five-bit
-PASID capability evidence and revision-four flags, and preserves each
-SMMUv3 node's flags, proximity domain and device-ID mapping index with its
-interrupt numbers; reserved or architecturally undefined bits of those
-fields refuse the table rather than becoming silently ignored feature
-evidence. `FirmwareIortSet` also indexes named-component (platform-device)
-nodes once with the table: the exact object-name bytes, node flags, memory
-properties and memory-address-size limit are preserved, DMA rows are sorted
-and validated under the same disjoint-input and 32-bit output rules as PCI
-rows, input identifiers translate by binary search, and the complete output
-stream ranges are available for a platform binding that cannot name which
-input identifier a transaction used. Interrupt-terminating rows are
-validated but excluded. Overlapping rows or an empty object name malformed
-only that component and publish no partial rows; they do not poison
+nor refuses the table. The indexed table reader preserves their exact ITS
+group and output identifier for the interrupt-remapping owner; event-ID
+allocation and physical controller routing still belong to that owner. A
+machine whose root complexes chain translation or whose table mixes unit
+generations is simply not one this kernel grants slots on; there is no
+identity fallback. The indexed reader preserves the root complex's exact ATS
+attribute, memory-address-size limit, five-bit PASID capability evidence and
+revision-four flags, and preserves each SMMUv3 node's flags, proximity domain
+and device-ID mapping index with its interrupt numbers; reserved or
+architecturally undefined bits of those fields refuse the table rather than
+becoming silently ignored feature evidence. `FirmwareIortSet` also indexes
+named-component (platform-device) nodes once with the table: the exact
+object-name bytes, node flags, memory properties and memory-address-size
+limit are preserved, DMA rows are sorted and validated under the same
+disjoint-input and 32-bit output rules as PCI rows, input identifiers
+translate by binary search, and the complete output stream ranges are
+available for a platform binding that cannot name which input identifier a
+transaction used. Interrupt-terminating rows are validated, indexed and
+exposed separately from DMA rows. Overlapping rows or an empty object name
+malformed only that component and publish no partial rows; they do not poison
 unrelated root complexes, while undefined fixed bits are malformed table
 structure and refuse the whole table. Object-name lookup is byte exact and
 indexed, while duplicate names refuse the whole table because either node
 could otherwise be chosen as the same device. Interpretation of the node
 flags and allocation hints, use of the preserved ATS, memory-address-limit,
-PASID-capability, proximity-domain and device-ID-index evidence, ITS-group
-multi-MSI routing and PMCG counter use remain composition obligations of
-the inventory, exactly as the PCI ECAM walk's hot-plug evidence does.
+PASID-capability, proximity-domain and device-ID-index evidence, GIC ITS
+programming and multi-MSI routing and PMCG counter use remain composition
+obligations of the inventory, exactly as the PCI ECAM walk's hot-plug
+evidence does.
 
 ## RISC-V IOMMU: first-stage translation
 

@@ -113,6 +113,15 @@ final class SharedHost {
     return storage
   }
 
+  /// The memory manager's address-space name for a test process. It is
+  /// deliberately outside the small object-koid range so these tests cannot
+  /// pass by confusing the two process namespaces.
+  func memorySpace(_ process: ProcessKey) -> UInt64 { process.id + 0x1_0000_0000 }
+
+  /// The same namespace translation for the object identity a domain verdict
+  /// carries.
+  func memorySpace(forObjectProcess process: UInt64) -> UInt64 { process + 0x1_0000_0000 }
+
   /// A fresh manager-issued consent for the host's one live slot lease.
   /// Identifiers are never reused, including after a binding retires.
   func consent(process: UInt64, group: UInt64? = nil, epoch: UInt64? = nil) -> SvaConsentProof {
@@ -130,13 +139,14 @@ final class SharedHost {
     storage: UnsafeMutableBufferPointer<GpuTranslationRecord>? = nil,
     consent proof: SvaConsentProof? = nil,
     liveLease: GroupLease? = nil,
-    validConsent: SvaConsentProof? = nil
+    validConsent: SvaConsentProof? = nil,
+    memorySpace explicitMemorySpace: UInt64? = nil
   ) throws(GpuSharedVirtualRefusal) -> GpuSharedVirtualSpace {
     let proof = proof ?? consent(process: process.id)
     let live = liveLease ?? proof.lease
     let valid = validConsent ?? proof
     return try GpuSharedVirtualSpace(
-      process: process, consent: proof,
+      process: process, memorySpace: explicitMemorySpace ?? memorySpace(process), consent: proof,
       validateLease: { $0 == live }, validateConsent: { $0 == valid },
       context: context, device: 55, slotEpoch: 3, geometry: geometry,
       storage: storage ?? records(), domain: &domain.pointee, bindings: table.pointee,
@@ -182,7 +192,8 @@ final class SharedHost {
         page: UInt64(pageBytes))
     else { return nil }
     return GpuSharedVirtualSpace.pageRequest(
-      request, kind: .pageRequestInterface, domain: domain.pointee, bindings: table.pointee)
+      request, kind: .pageRequestInterface, domain: domain.pointee, bindings: table.pointee,
+      memorySpace: { self.memorySpace(forObjectProcess: $0) })
   }
 
   /// What the memory manager answers for a device page request.

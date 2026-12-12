@@ -30,8 +30,8 @@ public struct FirmwareSmmuv3: Equatable {
 /// nodes that cannot translate the traffic and unknown node types are
 /// rejected rather than driving a device without the firmware's complete
 /// translation constraints; interrupt-terminating mappings to ITS groups
-/// are validated and ignored because the kernel remaps every interrupt
-/// itself. The source must be the complete immutable table selected by the
+/// are validated as interrupt-routing evidence rather than treated as DMA.
+/// The source must be the complete immutable table selected by the
 /// ACPI root. Nil means the firmware does not isolate the requester through
 /// one generic SMMUv3, so no slot may be created for it.
 public func firmwareIortSmmuv3<S: ByteSource>(

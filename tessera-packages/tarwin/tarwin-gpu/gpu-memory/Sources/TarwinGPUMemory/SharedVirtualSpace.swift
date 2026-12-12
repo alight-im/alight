@@ -8,9 +8,10 @@ import TarwinObject
 /// architecture port that owns the IOMMU of the device's group implements
 /// it; the order in which the steps are asked for is `SvaDomain`'s.
 public protocol GpuSharedVirtualHardware: ~Copyable {
-  /// Pin the page tables of `process` for the device and program the IOMMU
-  /// so that `pasid` of `group` translates through them. False leaves
-  /// nothing pinned and nothing programmed.
+  /// Pin the page tables named by `process` — the memory manager's exact
+  /// address-space identity, not the process object koid — for the device
+  /// and program the IOMMU so that `pasid` of `group` translates through
+  /// them. False leaves nothing pinned and nothing programmed.
   mutating func attach(group: UInt64, pasid: UInt32, process: UInt64) -> Bool
   /// One step of the retirement of `pasid`. A step is repeated until it
   /// answers `complete` and is not asked for again after that.
@@ -79,13 +80,23 @@ public struct GpuSharedVirtualSpace: ~Copyable {
   /// The device group whose domain holds the PASID.
   public let group: UInt64
   public let pasid: UInt32
+  /// The memory manager's identity of the process page tables: the
+  /// boot-local, generation-checked address-space name a composition stores
+  /// as the process's `initialMap`, never the process object koid and never
+  /// a driver-restated value.
+  public let memorySpace: UInt64
   private let binding: SharedVirtualBindingHandle
   private var bound = true
   private var retirement = GpuSvaRetirement()
   private var began = false
 
   /// `process` is the owner of `userSpace` wherever one is passed later;
-  /// `consent` is the exact manager-issued proof that this process consented
+  /// `memorySpace` is the memory manager's exact address-space name of that
+  /// same live process. The consent proof and the device domain authenticate
+  /// the object-process identity, while the memory binding and page-table
+  /// pin use `memorySpace`; confusing those namespaces would bind another
+  /// tenant's tables or make memory revocations miss the device. `consent`
+  /// is the exact manager-issued proof that this process consented
   /// to the device-group lease whose driver asked for the binding. The two
   /// validation closures are the composition's live lease and manager-owned
   /// consent surfaces; they run before the memory manager or IOMMU is
@@ -96,7 +107,7 @@ public struct GpuSharedVirtualSpace: ~Copyable {
   // Invariant: `hardware` is addressed only for the duration of the bind,
   // through a pointer that does not leave it.
   public init<H: GpuSharedVirtualHardware & ~Copyable>(
-    process: ProcessKey, consent: SvaConsentProof,
+    process: ProcessKey, memorySpace: UInt64, consent: SvaConsentProof,
     validateLease: (GroupLease) -> Bool,
     validateConsent: (SvaConsentProof) -> Bool,
     context: UInt64, device: UInt64, slotEpoch: UInt64,
@@ -105,7 +116,7 @@ public struct GpuSharedVirtualSpace: ~Copyable {
     domain: inout SvaDomain, bindings: borrowing SharedVirtualAddressingTable,
     hardware: inout H
   ) throws(GpuSharedVirtualRefusal) {
-    guard consent.process == process.id else { throw .invalid }
+    guard memorySpace != 0, consent.process == process.id else { throw .invalid }
     // The PASID the domain will choose: the address space is made first, so
     // that nothing is bound when its arguments are refused. The domain is
     // serialized by its caller, so no other binding can take it before the
@@ -134,9 +145,9 @@ public struct GpuSharedVirtualSpace: ~Copyable {
         validateConsent: validateConsent
       ) { pasid in
         guard pasid == chosen,
-          let record = bindings.bind(device: group, pasid: pasid, process: process.id)
+          let record = bindings.bind(device: group, pasid: pasid, process: memorySpace)
         else { return false }
-        guard unsafe hardware.pointee.attach(group: group, pasid: pasid, process: process.id)
+        guard unsafe hardware.pointee.attach(group: group, pasid: pasid, process: memorySpace)
         else {
           // Nothing was attached, so there is no translation to invalidate.
           // Unbinding this exact fresh handle cannot fail; the closure is
@@ -161,6 +172,7 @@ public struct GpuSharedVirtualSpace: ~Copyable {
     space = made
     self.group = group
     pasid = chosen
+    self.memorySpace = memorySpace
     binding = handle
   }
 
@@ -205,8 +217,11 @@ public struct GpuSharedVirtualSpace: ~Copyable {
 
   /// The request the memory manager answers for a device page request of
   /// `domain` (`SharedVirtualAddressingTable.service` or `serviceFault`,
-  /// with the address space of the process the request names). The exact
-  /// nonzero page-table epoch is copied from the memory manager's live
+  /// with the address space of the process the request names). `memorySpace`
+  /// translates the object-process identity held by the domain into the exact
+  /// memory-manager address-space name; it is composition evidence, never a
+  /// driver-restated identifier. The exact nonzero page-table epoch is copied
+  /// from the memory manager's live
   /// binding, so a request queued across unbind and a later rebind of the
   /// same device, PASID and process is stale instead of valid again. A
   /// writable-executable request is malformed under Tarwin's memory
@@ -215,16 +230,32 @@ public struct GpuSharedVirtualSpace: ~Copyable {
   /// to the device.
   public static func pageRequest(
     _ request: SvaPageRequest, kind: DevicePageRequestKind, domain: borrowing SvaDomain,
-    bindings: borrowing SharedVirtualAddressingTable
+    bindings: borrowing SharedVirtualAddressingTable,
+    memorySpace: (UInt64) -> UInt64?
   ) -> DevicePageRequest? {
     guard case .service(let process, let address, let access) = domain.verdict(for: request),
       !(access.contains(.write) && access.contains(.execute)),
-      let epoch = bindings.pageTableEpoch(device: domain.group, pasid: request.pasid, process: process)
+      let map = memorySpace(process),
+      let epoch = bindings.pageTableEpoch(device: domain.group, pasid: request.pasid, process: map)
     else { return nil }
     return DevicePageRequest(
-      kind: kind, device: domain.group, pasid: request.pasid, process: process,
+      kind: kind, device: domain.group, pasid: request.pasid, process: map,
       address: address, write: access.contains(.write), execute: access.contains(.execute),
       pageTableEpoch: epoch)
+  }
+
+  /// The memory-manager request for a device page request of this space.
+  /// Only the exact object process that owns the space is translated through
+  /// its stored address-space name.
+  public func pageRequest(
+    _ request: SvaPageRequest, kind: DevicePageRequestKind, domain: borrowing SvaDomain,
+    bindings: borrowing SharedVirtualAddressingTable
+  ) -> DevicePageRequest? {
+    let owner = space.process.id
+    let map = memorySpace
+    return Self.pageRequest(
+      request, kind: kind, domain: domain, bindings: bindings,
+      memorySpace: { $0 == owner ? map : nil })
   }
 
   /// True once `retire` finished: the PASID is free, the page tables are

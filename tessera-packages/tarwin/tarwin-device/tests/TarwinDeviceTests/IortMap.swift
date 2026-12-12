@@ -194,6 +194,7 @@ final class IortMapTests: XCTestCase {
     let (table, _) = machine(segment: 3)
     let set = FirmwareIortSet(table: table)
     XCTAssertEqual(set.translation(segment: 0, requester: 0), .untranslated)
+    XCTAssertEqual(set.interruptTranslation(segment: 0, requester: 0), .unrouted)
     XCTAssertNotEqual(set.translation(segment: 3, requester: 0), .untranslated)
   }
 
@@ -255,6 +256,7 @@ final class IortMapTests: XCTestCase {
     let set = FirmwareIortSet(table: IortTableBytes(bytes: bytes))
     XCTAssertFalse(set.valid)
     XCTAssertEqual(set.translation(segment: 0, requester: 0), .malformed)
+    XCTAssertEqual(set.interruptTranslation(segment: 0, requester: 0), .malformed)
   }
 
   func testSmmuv1NodeRefusesTheWholeTable() {
@@ -285,9 +287,10 @@ final class IortMapTests: XCTestCase {
     XCTAssertFalse(set.valid)
   }
 
-  /// Interrupt-terminating mappings to an ITS group are validated and
-  /// ignored: they are not DMA rows, so a requester covered only by one is
-  /// untranslated, and the DMA rows beside it still translate exactly.
+  /// Interrupt-terminating mappings to an ITS group are validated as their
+  /// own evidence: they are not DMA rows, so a requester covered only by one
+  /// is untranslated for DMA, and the DMA rows beside it still translate
+  /// exactly.
   func testItsMappingsAreNotDmaRows() {
     let (table, starts) = iortAssemble { starts in
       [
@@ -305,6 +308,94 @@ final class IortMapTests: XCTestCase {
     XCTAssertTrue(set.valid)
     XCTAssertEqual(
       set.translation(segment: 0, requester: 0x42), .stream(unit: UInt64(starts[1]), streamId: 0x4042))
+  }
+
+  /// ITS groups and interrupt rows are indexed once with the immutable table.
+  /// The same input range may carry interrupt and DMA mappings, while output
+  /// displacement follows the mapping row exactly.
+  func testItsGroupInterruptRowsTranslateExactOutputIds() {
+    let (table, starts) = iortAssemble { starts in
+      [
+        iortItsGroup([3, 4]),
+        iortSmmuv3(),
+        iortRootComplex(
+          segment: 0,
+          mappings: [
+            iortMapping(0x100, 0x20, 0x8000, starts[0]),
+            iortMapping(0x100, 0x20, 0x4000, starts[1]),
+          ]),
+      ]
+    }
+    let set = FirmwareIortSet(table: table)
+    XCTAssertTrue(set.valid)
+    XCTAssertEqual(
+      set.itsGroups, [FirmwareIortItsGroup(offset: UInt64(starts[0]), identifiers: [3, 4])])
+    XCTAssertEqual(set.rootComplexes[0].interruptRows.count, 1)
+    XCTAssertFalse(set.rootComplexes[0].interruptRowsMalformed)
+    XCTAssertEqual(
+      set.interruptTranslation(segment: 0, requester: 0x100),
+      .output(itsGroup: UInt64(starts[0]), outputId: 0x8000))
+    XCTAssertEqual(
+      set.interruptTranslation(segment: 0, requester: 0x112),
+      .output(itsGroup: UInt64(starts[0]), outputId: 0x8012))
+    XCTAssertEqual(set.interruptTranslation(segment: 0, requester: 0xff), .unrouted)
+    XCTAssertEqual(set.interruptTranslation(segment: 0, requester: 0x120), .unrouted)
+    XCTAssertEqual(
+      set.translation(segment: 0, requester: 0x112), .stream(unit: UInt64(starts[1]), streamId: 0x4012))
+    XCTAssertEqual(set.itsGroup(at: UInt64(starts[0]))?.identifiers, [3, 4])
+    XCTAssertNil(set.itsGroup(at: UInt64(starts[1])))
+  }
+
+  /// A single interrupt mapping covers exactly its input base; its output is
+  /// exact rather than displaced by ignored count bits.
+  func testSingleInterruptMappingCoversExactlyItsInputBase() {
+    let (table, starts) = iortAssemble { starts in
+      [
+        iortItsGroup([7]),
+        iortSmmuv3(),
+        iortRootComplex(
+          segment: 0,
+          mappings: [iortMapping(0x42, 0xffff, 0x9000, starts[0], flags: 1)]),
+      ]
+    }
+    let set = FirmwareIortSet(table: table)
+    XCTAssertTrue(set.valid)
+    XCTAssertEqual(
+      set.interruptTranslation(segment: 0, requester: 0x42),
+      .output(itsGroup: UInt64(starts[0]), outputId: 0x9000))
+    XCTAssertEqual(set.interruptTranslation(segment: 0, requester: 0x41), .unrouted)
+    XCTAssertEqual(set.interruptTranslation(segment: 0, requester: 0x43), .unrouted)
+  }
+
+  /// Ambiguity or impossible arithmetic inside interrupt coverage refuses
+  /// interrupt routing only. Exact DMA rows beside the malformed interrupt
+  /// evidence remain usable rather than losing device isolation evidence.
+  func testMalformedInterruptRowsRefuseRoutingWithoutDiscardingDmaRows() {
+    for overflowing in [true, false] {
+      let (table, starts) = iortAssemble { starts in
+        let malformedInterrupt = overflowing
+          ? iortMapping(0, 0x20, 0xffff_fff0, starts[0])
+          : iortMapping(0x10, 0x20, 0x9000, starts[0])
+        return [
+          iortItsGroup([0]),
+          iortSmmuv3(),
+          iortRootComplex(
+            segment: 0,
+            mappings: [
+              iortMapping(0, 0x20, 0x8000, starts[0]),
+              malformedInterrupt,
+              iortMapping(0, 0x100, 0x4000, starts[1]),
+            ]),
+        ]
+      }
+      let set = FirmwareIortSet(table: table)
+      XCTAssertTrue(set.valid)
+      XCTAssertTrue(set.rootComplexes[0].interruptRowsMalformed)
+      XCTAssertTrue(set.rootComplexes[0].interruptRows.isEmpty)
+      XCTAssertEqual(set.interruptTranslation(segment: 0, requester: 0), .malformed)
+      XCTAssertEqual(
+        set.translation(segment: 0, requester: 0x42), .stream(unit: UInt64(starts[1]), streamId: 0x4042))
+    }
   }
 
   /// Fixed root-complex and unit-node fields are part of immutable
@@ -468,8 +559,8 @@ final class IortMapTests: XCTestCase {
     XCTAssertEqual(set.translation(segment: 0, requester: 0), .stream(unit: UInt64(starts[2]), streamId: 0x1000))
   }
 
-  /// Interrupt mappings beside a named component are validated and ignored
-  /// for DMA exactly as they are beside a root complex.
+  /// Interrupt mappings beside a named component are validated and indexed
+  /// without becoming DMA rows, exactly as they are beside a root complex.
   func testNamedComponentItsMappingsAreNotDmaRows() {
     let (table, starts) = iortAssemble { starts in
       [
@@ -489,6 +580,35 @@ final class IortMapTests: XCTestCase {
     XCTAssertEqual(
       set.namedComponents[0].streamRanges,
       [FirmwareIortStreamRange(unit: UInt64(starts[2]), outputBase: 0x4000, count: 0x10)])
+    XCTAssertEqual(
+      set.namedComponents[0].interruptTranslation(for: 4),
+      .output(itsGroup: UInt64(starts[0]), outputId: 4))
+    XCTAssertEqual(set.namedComponents[0].interruptTranslation(for: 0x10), .unrouted)
+  }
+
+  /// A component already unusable as device evidence publishes no interrupt
+  /// rows either: routing evidence must not grant authority through a binding
+  /// the table cannot associate with one platform device.
+  func testMalformedNamedComponentDoesNotExposeInterruptRows() {
+    let (table, _) = iortAssemble { starts in
+      [
+        iortItsGroup([0]),
+        iortNamedComponent(
+          name: "",
+          mappings: [
+            iortMapping(0, 1, 0x80, starts[0]),
+            iortMapping(0, 1, 0x40, starts[2]),
+          ]),
+        iortSmmuv3(),
+      ]
+    }
+    let set = FirmwareIortSet(table: table)
+    XCTAssertTrue(set.valid)
+    XCTAssertEqual(set.namedComponents.count, 1)
+    XCTAssertTrue(set.namedComponents[0].malformed)
+    XCTAssertTrue(set.namedComponents[0].rows.isEmpty)
+    XCTAssertTrue(set.namedComponents[0].interruptRows.isEmpty)
+    XCTAssertEqual(set.namedComponents[0].interruptTranslation(for: 0), .malformed)
   }
 
   /// An empty object name is terminated but cannot be associated with one
@@ -595,6 +715,37 @@ final class IortMapTests: XCTestCase {
       default:
         XCTFail("requester \(requester): indexed \(indexed) disagrees with the direct reader")
       }
+    }
+  }
+
+  /// Interrupt routing uses the same bounded indexed representation at the
+  /// per-node mapping cap; lookup does not scan firmware nodes or rows.
+  func testInterruptTranslationScalesWithRowsNotNodes() {
+    let (table, starts) = iortAssemble { starts in
+      var mappings: [[UInt8]] = []
+      for row in 0..<256 {
+        mappings.append(iortMapping(UInt64(row * 0x100), 0x100, UInt64(row * 0x100), starts[1]))
+      }
+      return [
+        iortRootComplex(segment: 0, mappings: mappings),
+        iortItsGroup([0]),
+      ]
+    }
+    let set = FirmwareIortSet(table: table)
+    XCTAssertTrue(set.valid)
+    XCTAssertEqual(
+      set.interruptTranslation(segment: 0, requester: 0xffff),
+      .output(itsGroup: UInt64(starts[1]), outputId: 0xffff))
+    measure {
+      var hit: UInt32 = 0
+      for round: UInt32 in 0..<10_000 {
+        if case .output(_, let output) = set.interruptTranslation(
+          segment: 0, requester: (round &* 97) & 0xffff)
+        {
+          hit &+= output & 1
+        }
+      }
+      XCTAssertEqual(hit, hit)
     }
   }
 

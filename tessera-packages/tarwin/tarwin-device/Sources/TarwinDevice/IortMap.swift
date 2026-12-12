@@ -42,6 +42,57 @@ public struct FirmwareIortUnit: Equatable, Sendable {
   public let deviceIdMappingIndex: UInt32
 }
 
+/// One validated ITS group node of the table. `offset` is the node's
+/// table-relative start and therefore its exact identity inside this table;
+/// `identifiers` are the GIC ITS hardware identifiers firmware grouped here.
+/// The list preserves the node's order because multi-ITS routing composition,
+/// not table parsing, chooses how identifiers are used.
+public struct FirmwareIortItsGroup: Equatable, Sendable {
+  public let offset: UInt64
+  public let identifiers: [UInt32]
+
+  public init(offset: UInt64, identifiers: [UInt32]) {
+    self.offset = offset
+    self.identifiers = identifiers
+  }
+}
+
+/// One validated interrupt ID mapping row. The output target is always an ITS
+/// group. These rows are not DMA rows: one input identifier may legitimately
+/// appear once in DMA coverage and once in interrupt coverage. `outputBase`
+/// is the output identifier at the row's input base; translation applies the
+/// same exact displacement rule as DMA rows, and single rows cover exactly
+/// their input base.
+public struct FirmwareIortInterruptRow: Equatable, Sendable {
+  public let inputBase: UInt32
+  /// The number of consecutive identifiers the row covers. A single-mapping
+  /// row covers exactly one: its input base.
+  public let idCount: UInt32
+  public let outputBase: UInt32
+  public let itsGroup: UInt64
+  public let single: Bool
+
+  /// The first identifier above the row's coverage, for ordering and
+  /// disjointness. Single rows cover exactly their input base.
+  public var inputEnd: UInt64 {
+    single ? UInt64(inputBase) &+ 1 : UInt64(inputBase) &+ UInt64(idCount)
+  }
+}
+
+/// The result of translating one interrupt input identifier through firmware's
+/// ITS-group mappings.
+public enum FirmwareIortInterruptTranslation: Equatable, Sendable {
+  /// Exactly one row covers the input identifier. `itsGroup` is the output
+  /// node's table offset; `outputId` is the row's output base plus the input
+  /// identifier's displacement inside the row. The interrupt-controller owner
+  /// interprets that output identifier for the architecture's ITS programming.
+  case output(itsGroup: UInt64, outputId: UInt32)
+  /// No interrupt row covers the input identifier.
+  case unrouted
+  /// The table or this node's interrupt rows are malformed.
+  case malformed
+}
+
 /// The result of translating one requester through one root complex's ID
 /// mappings.
 public enum FirmwareIortTranslation: Equatable, Sendable {
@@ -117,10 +168,17 @@ public struct FirmwareIortNamedComponent: Equatable, Sendable {
   public let memoryAddressSizeLimit: UInt8
   public let rows: [FirmwareIortRow]
   public let malformed: Bool
+  /// Input-base-sorted interrupt mappings to ITS groups. These rows are
+  /// independent of DMA rows: overlapping or overflowing interrupt evidence
+  /// makes only interrupt routing malformed, while malformed DMA or object
+  /// evidence still makes the component unusable as a whole.
+  public let interruptRows: [FirmwareIortInterruptRow]
+  public let interruptRowsMalformed: Bool
 
   public init(
     offset: UInt64, objectName: [UInt8], nodeFlags: UInt32, memoryProperties: UInt64,
-    memoryAddressSizeLimit: UInt8, rows: [FirmwareIortRow], malformed: Bool
+    memoryAddressSizeLimit: UInt8, rows: [FirmwareIortRow], malformed: Bool,
+    interruptRows: [FirmwareIortInterruptRow] = [], interruptRowsMalformed: Bool = false
   ) {
     self.offset = offset
     self.objectName = objectName
@@ -129,6 +187,8 @@ public struct FirmwareIortNamedComponent: Equatable, Sendable {
     self.memoryAddressSizeLimit = memoryAddressSizeLimit
     self.rows = malformed ? [] : rows
     self.malformed = malformed
+    self.interruptRows = malformed || interruptRowsMalformed ? [] : interruptRows
+    self.interruptRowsMalformed = interruptRowsMalformed
   }
 
   /// The component's cache-coherent attribute, using the same bit position
@@ -157,6 +217,28 @@ public struct FirmwareIortNamedComponent: Equatable, Sendable {
     return .untranslated
   }
 
+  /// Translate one device-local interrupt input identifier. Platform-device
+  /// bindings that do not expose such an identifier must not guess one; they
+  /// can use `interruptRows` only as complete routing evidence.
+  public func interruptTranslation(for input: UInt32) -> FirmwareIortInterruptTranslation {
+    guard !malformed, !interruptRowsMalformed else { return .malformed }
+    var low = 0
+    var high = interruptRows.count
+    while low < high {
+      let middle = (low + high) / 2
+      let row = interruptRows[middle]
+      if UInt64(input) < UInt64(row.inputBase) {
+        high = middle
+      } else if UInt64(input) >= row.inputEnd {
+        low = middle + 1
+      } else {
+        let displacement = row.single ? 0 : input &- row.inputBase
+        return .output(itsGroup: row.itsGroup, outputId: row.outputBase &+ displacement)
+      }
+    }
+    return .unrouted
+  }
+
   /// Every output stream interval firmware assigns this component. These
   /// are the conservative attachment identities of a device whose binding
   /// cannot name which input identifier a transaction used.
@@ -180,9 +262,18 @@ public struct FirmwareIortRootComplex: Equatable, Sendable {
   public let coherent: Bool
   /// Input-base-sorted DMA mapping rows. Disjointness is a parse-time
   /// invariant; mappings that terminate interrupts at an ITS group are not
-  /// rows here because the kernel remaps every interrupt itself.
+  /// rows here because they carry interrupt-routing evidence instead.
   public let rows: [FirmwareIortRow]
   public let malformed: Bool
+  /// Input-base-sorted interrupt mappings to ITS groups. They live beside,
+  /// never inside, `rows` because a PCI requester identifier can legitimately
+  /// have one DMA mapping and one interrupt mapping.
+  public let interruptRows: [FirmwareIortInterruptRow]
+  /// True when overlapping input coverage or impossible output arithmetic
+  /// makes interrupt routing ambiguous. This evidence failure is separate
+  /// from `malformed` DMA coverage: it never grants routing, but it also
+  /// never discards exact DMA translation evidence.
+  public let interruptRowsMalformed: Bool
   /// Raw fixed fields after the node header. Enumeration preserves them
   /// exactly; PASID and ATS feature composition interprets the architectural
   /// bit meanings under the device's own admission rules.
@@ -197,7 +288,8 @@ public struct FirmwareIortRootComplex: Equatable, Sendable {
   public init(
     segment: UInt16, coherent: Bool, rows: [FirmwareIortRow], malformed: Bool,
     memoryProperties: UInt64 = 0, atsAttribute: UInt32 = 0,
-    memoryAddressSizeLimit: UInt8 = 0, pasidCapabilities: UInt16 = 0, flags: UInt32 = 0
+    memoryAddressSizeLimit: UInt8 = 0, pasidCapabilities: UInt16 = 0, flags: UInt32 = 0,
+    interruptRows: [FirmwareIortInterruptRow] = [], interruptRowsMalformed: Bool = false
   ) {
     self.segment = segment
     self.coherent = coherent
@@ -208,6 +300,8 @@ public struct FirmwareIortRootComplex: Equatable, Sendable {
     self.memoryAddressSizeLimit = memoryAddressSizeLimit
     self.pasidCapabilities = pasidCapabilities
     self.flags = flags
+    self.interruptRows = interruptRowsMalformed ? [] : interruptRows
+    self.interruptRowsMalformed = interruptRowsMalformed
   }
 
   /// Translate one segment-local requester identifier. Binary search over
@@ -231,6 +325,29 @@ public struct FirmwareIortRootComplex: Equatable, Sendable {
     }
     return .untranslated
   }
+
+  /// Translate one segment-local interrupt input identifier, normally a PCI
+  /// requester identifier as firmware's MSI mapping names it. Binary search
+  /// over the disjoint sorted interrupt rows; output displacement follows
+  /// exactly the same mapping arithmetic as DMA rows.
+  public func interruptTranslation(for input: UInt32) -> FirmwareIortInterruptTranslation {
+    guard !interruptRowsMalformed else { return .malformed }
+    var low = 0
+    var high = interruptRows.count
+    while low < high {
+      let middle = (low + high) / 2
+      let row = interruptRows[middle]
+      if UInt64(input) < UInt64(row.inputBase) {
+        high = middle
+      } else if UInt64(input) >= row.inputEnd {
+        low = middle + 1
+      } else {
+        let displacement = row.single ? 0 : input &- row.inputBase
+        return .output(itsGroup: row.itsGroup, outputId: row.outputBase &+ displacement)
+      }
+    }
+    return .unrouted
+  }
 }
 
 /// The validated, indexed translation evidence of one complete immutable
@@ -245,6 +362,10 @@ public struct FirmwareIortSet: Equatable, Sendable {
   /// platform reserves each unit's register window and programs the unit;
   /// enumeration only names them as translation targets.
   public let units: [FirmwareIortUnit]
+  /// Every validated ITS group, sorted by table offset. Interrupt mappings
+  /// name groups by this exact table-relative offset rather than by array
+  /// position inside one immutable table generation.
+  public let itsGroups: [FirmwareIortItsGroup]
   /// Every validated root complex, sorted by segment.
   public let rootComplexes: [FirmwareIortRootComplex]
   /// Every named component in table order, with its own DMA rows indexed.
@@ -257,10 +378,12 @@ public struct FirmwareIortSet: Equatable, Sendable {
   private let namedComponentIndex: [[UInt8]: Int]
 
   private init(
-    units: [FirmwareIortUnit], rootComplexes: [FirmwareIortRootComplex],
+    units: [FirmwareIortUnit], itsGroups: [FirmwareIortItsGroup],
+    rootComplexes: [FirmwareIortRootComplex],
     namedComponents: [FirmwareIortNamedComponent], valid: Bool
   ) {
     self.units = units
+    self.itsGroups = itsGroups
     self.rootComplexes = rootComplexes
     self.namedComponents = namedComponents
     self.valid = valid
@@ -278,6 +401,26 @@ public struct FirmwareIortSet: Equatable, Sendable {
   public func namedComponent(forObjectName objectName: [UInt8]) -> FirmwareIortNamedComponent? {
     guard valid, let position = namedComponentIndex[objectName] else { return nil }
     return namedComponents[position]
+  }
+
+  /// The ITS group at one exact node offset, by binary search. Interrupt rows
+  /// carry offsets rather than array positions so this lookup is indexed.
+  public func itsGroup(at offset: UInt64) -> FirmwareIortItsGroup? {
+    guard valid else { return nil }
+    var low = 0
+    var high = itsGroups.count
+    while low < high {
+      let middle = (low + high) / 2
+      let group = itsGroups[middle]
+      if offset < group.offset {
+        high = middle
+      } else if offset > group.offset {
+        low = middle + 1
+      } else {
+        return group
+      }
+    }
+    return nil
   }
 
   /// The translation evidence of one segment. A malformed table or a
@@ -301,13 +444,38 @@ public struct FirmwareIortSet: Equatable, Sendable {
     return .untranslated
   }
 
+  /// The interrupt-routing evidence of one segment. This is independent of
+  /// DMA translation failure ownership: malformed interrupt rows refuse
+  /// interrupt routing without pretending firmware's DMA coverage was absent,
+  /// and exact DMA rows beside them remain DMA evidence.
+  public func interruptTranslation(segment: UInt16, requester: UInt32)
+    -> FirmwareIortInterruptTranslation
+  {
+    guard valid else { return .malformed }
+    var low = 0
+    var high = rootComplexes.count
+    while low < high {
+      let middle = (low + high) / 2
+      let complex = rootComplexes[middle]
+      if segment < complex.segment {
+        high = middle
+      } else if segment > complex.segment {
+        low = middle + 1
+      } else {
+        return complex.interruptTranslation(for: requester)
+      }
+    }
+    return .unrouted
+  }
+
   /// Parse and validate the complete table once. The parse never fails
   /// closed into absence: a malformed table is representable evidence whose
   /// every translation is `malformed`, so composition can keep enumerating
   /// the machine while refusing slots firmware cannot isolate.
   public init<S: ByteSource>(table: S) {
     func invalid() -> FirmwareIortSet {
-      FirmwareIortSet(units: [], rootComplexes: [], namedComponents: [], valid: false)
+      FirmwareIortSet(
+        units: [], itsGroups: [], rootComplexes: [], namedComponents: [], valid: false)
     }
     let length = table.byteCount()
     guard length >= 48, length <= 1 << 20 else { self = invalid(); return }
@@ -418,6 +586,7 @@ public struct FirmwareIortSet: Equatable, Sendable {
     // Validate every ID mapping of every node: exact shape, in-table output
     // reference and an output type that can terminate the mapping.
     var units: [FirmwareIortUnit] = []
+    var itsGroups: [FirmwareIortItsGroup] = []
     for node in nodes {
       if node.type == 4 {
         units.append(
@@ -428,6 +597,14 @@ public struct FirmwareIortSet: Equatable, Sendable {
             gerrGsiv: UInt32(le(node.at + 52, 4)), syncGsiv: UInt32(le(node.at + 56, 4)),
             flags: UInt32(le(node.at + 24, 4)), proximityDomain: UInt32(le(node.at + 60, 4)),
             deviceIdMappingIndex: UInt32(le(node.at + 64, 4))))
+      } else if node.type == 0 {
+        let count = le(node.at + 16, 4)
+        var identifiers: [UInt32] = []
+        identifiers.reserveCapacity(Int(count))
+        for index in 0..<count {
+          identifiers.append(UInt32(le(node.at + 20 + index * 4, 4)))
+        }
+        itsGroups.append(FirmwareIortItsGroup(offset: node.at, identifiers: identifiers))
       }
       for m in 0..<node.mappingCount {
         let entry = node.at + node.mappingOffset + m * 20
@@ -493,19 +670,63 @@ public struct FirmwareIortSet: Equatable, Sendable {
       return (malformed ? [] : rows, malformed)
     }
 
+    // Interrupt rows of one mapping-bearing node. They use the same bounded
+    // input/output arithmetic as DMA rows but are indexed independently:
+    // interrupt and DMA mappings may cover the same input identifiers, so
+    // cross-kind adjacency or coincidence is not an overlap. Only ambiguity
+    // inside interrupt coverage refuses interrupt routing for the owning
+    // node.
+    func interruptRows(
+      of node: (at: UInt64, type: UInt8, size: UInt64, mappingCount: UInt64, mappingOffset: UInt64)
+    ) -> (rows: [FirmwareIortInterruptRow], malformed: Bool) {
+      var rows: [FirmwareIortInterruptRow] = []
+      var malformed = false
+      for m in 0..<node.mappingCount {
+        let entry = node.at + node.mappingOffset + m * 20
+        let reference = le(entry + 12, 4)
+        guard nodeType(at: reference) == 0 else { continue }
+        let inputBase = UInt32(le(entry, 4))
+        let idCount = UInt32(le(entry + 4, 4))
+        let outputBase = UInt32(le(entry + 8, 4))
+        let single = le(entry + 16, 4) & 1 != 0
+        if !single, UInt64(outputBase) + UInt64(idCount) - 1 >= (1 << 32) {
+          malformed = true
+          break
+        }
+        rows.append(
+          FirmwareIortInterruptRow(
+            inputBase: inputBase, idCount: idCount, outputBase: outputBase,
+            itsGroup: reference, single: single))
+      }
+      if !malformed, rows.count > 1 {
+        rows.sort {
+          $0.inputBase != $1.inputBase ? $0.inputBase < $1.inputBase : $0.inputEnd < $1.inputEnd
+        }
+        for index in 1..<rows.count {
+          if UInt64(rows[index].inputBase) < rows[index - 1].inputEnd {
+            malformed = true
+            break
+          }
+        }
+      }
+      return (malformed ? [] : rows, malformed)
+    }
+
     var complexes: [FirmwareIortRootComplex] = []
     for node in nodes where node.type == 2 {
       let segment = UInt16(le(node.at + 28, 4) & 0xffff)
       guard le(node.at + 28, 4) <= UInt64(UInt16.max) else { self = invalid(); return }
       let coherent = le(node.at + 16, 8) & 0xffff_ffff == 1
       let rows = dmaRows(of: node)
+      let interrupts = interruptRows(of: node)
       complexes.append(
         FirmwareIortRootComplex(
           segment: segment, coherent: coherent, rows: rows.rows, malformed: rows.malformed,
           memoryProperties: le(node.at + 16, 8), atsAttribute: UInt32(le(node.at + 24, 4)),
           memoryAddressSizeLimit: UInt8(le(node.at + 32, 1)),
           pasidCapabilities: UInt16(le(node.at + 33, 2)),
-          flags: table.byteAt(node.at + 3) >= 4 ? UInt32(le(node.at + 36, 4)) : 0))
+          flags: table.byteAt(node.at + 3) >= 4 ? UInt32(le(node.at + 36, 4)) : 0,
+          interruptRows: interrupts.rows, interruptRowsMalformed: interrupts.malformed))
     }
 
     // Named components are platform-device DMA evidence. Their object-name
@@ -524,13 +745,15 @@ public struct FirmwareIortSet: Equatable, Sendable {
       let memoryProperties = le(node.at + 20, 8)
       let nodeFlags = UInt32(le(node.at + 16, 4))
       let rows = dmaRows(of: node)
+      let interrupts = interruptRows(of: node)
       let malformed = objectName.isEmpty || rows.malformed
       namedComponents.append(
         FirmwareIortNamedComponent(
           offset: node.at, objectName: objectName, nodeFlags: nodeFlags,
           memoryProperties: memoryProperties,
           memoryAddressSizeLimit: UInt8(le(node.at + 28, 1)),
-          rows: malformed ? [] : rows.rows, malformed: malformed))
+          rows: malformed ? [] : rows.rows, malformed: malformed,
+          interruptRows: interrupts.rows, interruptRowsMalformed: interrupts.malformed))
     }
     // Two root complexes claiming one segment, or two named components
     // carrying one object name, make firmware's device association ambiguous
@@ -543,7 +766,9 @@ public struct FirmwareIortSet: Equatable, Sendable {
     if Set(segments).count != segments.count { self = invalid(); return }
     complexes.sort { $0.segment < $1.segment }
     units.sort { $0.offset < $1.offset }
+    itsGroups.sort { $0.offset < $1.offset }
     self = FirmwareIortSet(
-      units: units, rootComplexes: complexes, namedComponents: namedComponents, valid: true)
+      units: units, itsGroups: itsGroups, rootComplexes: complexes,
+      namedComponents: namedComponents, valid: true)
   }
 }

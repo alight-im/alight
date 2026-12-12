@@ -28,7 +28,7 @@ final class SharedVirtualSpaceTests: XCTestCase {
       XCTAssertNotNil(host.map(copied, at: 16, private: true))
       XCTAssertNotNil(host.map(code, at: 24, .readExecute))
       guard var space = try? host.open(client) else { return XCTFail("the space was refused") }
-      XCTAssertEqual(host.iommu.attached[space.pasid], client.id, "the IOMMU was not programmed")
+      XCTAssertEqual(host.iommu.attached[space.pasid], host.memorySpace(client), "the IOMMU was not programmed")
       XCTAssertEqual(host.domain.pointee.binding(forProcess: client.id)?.pasid, space.pasid)
       XCTAssertEqual(space.space.kind, .sharedVirtual(pasid: space.pasid))
 
@@ -172,6 +172,46 @@ final class SharedVirtualSpaceTests: XCTestCase {
     }
   }
 
+
+  func testMemoryAndObjectProcessIdentitiesStaySeparate() {
+    withChargedClient { client, _, _ in
+      let host = SharedHost()
+      do {
+        _ = try host.open(client, memorySpace: 0)
+        XCTFail("a zero memory-space identity was bound")
+      } catch { XCTAssertEqual(error as? GpuSharedVirtualRefusal, .invalid) }
+      XCTAssertTrue(host.domain.pointee.isEmpty)
+      XCTAssertTrue(host.iommu.attached.isEmpty)
+
+      let (object, _) = host.object()
+      XCTAssertNotNil(host.map(object, at: 0))
+      guard let space = try? host.open(client) else { return XCTFail("the space was refused") }
+      XCTAssertEqual(space.memorySpace, host.memorySpace(client))
+      XCTAssertNotEqual(space.memorySpace, client.id)
+      guard let request = host.request(pasid: space.pasid, page: 0, .deviceRead)
+      else { return XCTFail("the binding did not authenticate a page request") }
+      XCTAssertEqual(request.process, host.memorySpace(client))
+      XCTAssertNotEqual(request.process, client.id)
+      XCTAssertNotNil(host.table.pointee.service(request, space: host.user.pointee))
+
+      // The same hardware tuple is not a memory binding of the object-process
+      // identity: a request restated in that namespace never receives an epoch.
+      guard
+        let wire = SvaPageRequest(
+          pasid: space.pasid, address: sharedBase, access: .deviceRead, last: true,
+          page: UInt64(pageBytes))
+      else { return XCTFail() }
+      XCTAssertNil(
+        GpuSharedVirtualSpace.pageRequest(
+          wire, kind: .pageRequestInterface, domain: host.domain.pointee,
+          bindings: host.table.pointee, memorySpace: { $0 }))
+      XCTAssertNotNil(
+        space.pageRequest(
+          wire, kind: .pageRequestInterface, domain: host.domain.pointee,
+          bindings: host.table.pointee))
+    }
+  }
+
   func testBindingAuthenticatesExactLiveLeaseAndConsentBeforeAttach() {
     withChargedClient { client, _, _ in
       let host = SharedHost()
@@ -188,7 +228,7 @@ final class SharedVirtualSpaceTests: XCTestCase {
       func nothingBound(_ message: String) {
         XCTAssertTrue(host.domain.pointee.isEmpty, message)
         XCTAssertTrue(host.iommu.attached.isEmpty, message)
-        guard let probe = host.table.pointee.bind(device: sharedGroup, pasid: 1, process: client.id)
+        guard let probe = host.table.pointee.bind(device: sharedGroup, pasid: 1, process: host.memorySpace(client))
         else { return XCTFail(message) }
         XCTAssertTrue(host.table.pointee.unbind(probe) { _, _, _ in true })
       }
@@ -230,7 +270,7 @@ final class SharedVirtualSpaceTests: XCTestCase {
       func nothingBound(_ message: String) {
         XCTAssertTrue(host.domain.pointee.isEmpty, message)
         XCTAssertTrue(host.iommu.attached.isEmpty, message)
-        guard let free = host.table.pointee.bind(device: sharedGroup, pasid: 1, process: client.id)
+        guard let free = host.table.pointee.bind(device: sharedGroup, pasid: 1, process: host.memorySpace(client))
         else { return XCTFail(message) }
         XCTAssertTrue(host.table.pointee.unbind(free) { _, _, _ in true })
       }
@@ -305,7 +345,7 @@ final class SharedVirtualSpaceTests: XCTestCase {
       XCTAssertTrue(space.retired)
       XCTAssertEqual(space.space.count, 0)
       XCTAssertNotNil(
-        host.table.pointee.bind(device: sharedGroup, pasid: space.pasid, process: client.id),
+        host.table.pointee.bind(device: sharedGroup, pasid: space.pasid, process: host.memorySpace(client)),
         "the memory manager still held the binding")
     }
   }

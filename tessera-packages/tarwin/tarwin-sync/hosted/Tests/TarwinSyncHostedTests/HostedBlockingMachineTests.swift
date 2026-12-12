@@ -5,739 +5,6 @@ import TarwinSyncAdvanced
 import TarwinSyncHosted
 import XCTest
 
-/// Reference-held fixed storage mirrors the pinned layout a composition uses
-/// while allowing concurrent host threads to reach the noncopyable primitive.
-private final class MutexFixture: @unchecked Sendable {
-  let waiters: UnsafeMutableBufferPointer<MutexWaiter>
-  let state: UnsafeMutablePointer<MutexQueueState>
-  let mutex: KernelMutex
-
-  init?(capacity: Int = 4) {
-    let waiters = UnsafeMutableBufferPointer<MutexWaiter>.allocate(capacity: capacity)
-    let state = UnsafeMutablePointer<MutexQueueState>.allocate(capacity: 1)
-    waiters.initialize(repeating: MutexWaiter())
-    state.initialize(to: MutexQueueState())
-    guard let mutex = KernelMutex(waiters: waiters, state: state) else {
-      waiters.deinitialize()
-      waiters.deallocate()
-      state.deinitialize(count: 1)
-      state.deallocate()
-      return nil
-    }
-    self.waiters = waiters
-    self.state = state
-    self.mutex = mutex
-  }
-
-  deinit {
-    waiters.deinitialize()
-    waiters.deallocate()
-    state.deinitialize(count: 1)
-    state.deallocate()
-  }
-}
-
-private final class RwFixture: @unchecked Sendable {
-  let state: UnsafeMutablePointer<RwLockState>
-  let readers: UnsafeMutableBufferPointer<RwReader>
-  let waiters: UnsafeMutableBufferPointer<RwWaiter>
-  let lock: KernelRwLock
-
-  init?(capacity: Int = 4) {
-    let state = UnsafeMutablePointer<RwLockState>.allocate(capacity: 1)
-    let readers = UnsafeMutableBufferPointer<RwReader>.allocate(capacity: capacity)
-    let waiters = UnsafeMutableBufferPointer<RwWaiter>.allocate(capacity: capacity)
-    state.initialize(to: RwLockState())
-    readers.initialize(repeating: RwReader())
-    waiters.initialize(repeating: RwWaiter())
-    guard let lock = KernelRwLock(state: state, readers: readers, waiters: waiters) else {
-      state.deinitialize(count: 1)
-      state.deallocate()
-      readers.deinitialize()
-      readers.deallocate()
-      waiters.deinitialize()
-      waiters.deallocate()
-      return nil
-    }
-    self.state = state
-    self.readers = readers
-    self.waiters = waiters
-    self.lock = lock
-  }
-
-  deinit {
-    state.deinitialize(count: 1)
-    state.deallocate()
-    readers.deinitialize()
-    readers.deallocate()
-    waiters.deinitialize()
-    waiters.deallocate()
-  }
-}
-
-private final class WaitFixture: @unchecked Sendable {
-  let sleepers: UnsafeMutableBufferPointer<WaitQueueSleeper>
-  let head: UnsafeMutablePointer<Int>
-  let tail: UnsafeMutablePointer<Int>
-  let queue: KernelWaitQueue
-
-  init?(capacity: Int = 4) {
-    let sleepers = UnsafeMutableBufferPointer<WaitQueueSleeper>.allocate(capacity: capacity)
-    let head = UnsafeMutablePointer<Int>.allocate(capacity: 1)
-    let tail = UnsafeMutablePointer<Int>.allocate(capacity: 1)
-    sleepers.initialize(repeating: WaitQueueSleeper())
-    head.initialize(to: -1)
-    tail.initialize(to: -1)
-    guard let queue = KernelWaitQueue(sleepers: sleepers, head: head, tail: tail) else {
-      sleepers.deinitialize()
-      sleepers.deallocate()
-      head.deinitialize(count: 1)
-      head.deallocate()
-      tail.deinitialize(count: 1)
-      tail.deallocate()
-      return nil
-    }
-    self.sleepers = sleepers
-    self.head = head
-    self.tail = tail
-    self.queue = queue
-  }
-
-  deinit {
-    sleepers.deinitialize()
-    sleepers.deallocate()
-    head.deinitialize(count: 1)
-    head.deallocate()
-    tail.deinitialize(count: 1)
-    tail.deallocate()
-  }
-}
-
-private final class EdgeFixture: @unchecked Sendable {
-  let sleepers: UnsafeMutableBufferPointer<EdgeWaitSleeper>
-  let head: UnsafeMutablePointer<Int>
-  let tail: UnsafeMutablePointer<Int>
-  let queue: KernelEdgeWaitQueue
-
-  init?(capacity: Int = 4) {
-    let sleepers = UnsafeMutableBufferPointer<EdgeWaitSleeper>.allocate(capacity: capacity)
-    let head = UnsafeMutablePointer<Int>.allocate(capacity: 1)
-    let tail = UnsafeMutablePointer<Int>.allocate(capacity: 1)
-    sleepers.initialize(repeating: EdgeWaitSleeper())
-    head.initialize(to: -1)
-    tail.initialize(to: -1)
-    guard let queue = KernelEdgeWaitQueue(sleepers: sleepers, head: head, tail: tail) else {
-      sleepers.deinitialize()
-      sleepers.deallocate()
-      head.deinitialize(count: 1)
-      head.deallocate()
-      tail.deinitialize(count: 1)
-      tail.deallocate()
-      return nil
-    }
-    self.sleepers = sleepers
-    self.head = head
-    self.tail = tail
-    self.queue = queue
-  }
-
-  deinit {
-    sleepers.deinitialize()
-    sleepers.deallocate()
-    head.deinitialize(count: 1)
-    head.deallocate()
-    tail.deinitialize(count: 1)
-    tail.deallocate()
-  }
-}
-
-private final class ThreadParkerFixture: @unchecked Sendable {
-  let sleepers: UnsafeMutableBufferPointer<EdgeWaitSleeper>
-  let head: UnsafeMutablePointer<Int>
-  let tail: UnsafeMutablePointer<Int>
-  let parker: ThreadParker
-
-  init?(capacity: Int = 1) {
-    let sleepers = UnsafeMutableBufferPointer<EdgeWaitSleeper>.allocate(capacity: capacity)
-    let head = UnsafeMutablePointer<Int>.allocate(capacity: 1)
-    let tail = UnsafeMutablePointer<Int>.allocate(capacity: 1)
-    sleepers.initialize(repeating: EdgeWaitSleeper())
-    head.initialize(to: -1)
-    tail.initialize(to: -1)
-    guard let queue = KernelEdgeWaitQueue(sleepers: sleepers, head: head, tail: tail) else {
-      sleepers.deinitialize()
-      sleepers.deallocate()
-      head.deinitialize(count: 1)
-      head.deallocate()
-      tail.deinitialize(count: 1)
-      tail.deallocate()
-      return nil
-    }
-    self.sleepers = sleepers
-    self.head = head
-    self.tail = tail
-    self.parker = ThreadParker(queue: consume queue)
-  }
-
-  deinit {
-    sleepers.deinitialize()
-    sleepers.deallocate()
-    head.deinitialize(count: 1)
-    head.deallocate()
-    tail.deinitialize(count: 1)
-    tail.deallocate()
-  }
-}
-
-private final class OnceFixture: @unchecked Sendable {
-  let waiters: UnsafeMutableBufferPointer<OnceWaiter>
-  let state: UnsafeMutablePointer<OnceQueueState>
-  let once: KernelOnce
-
-  init?(capacity: Int = 4) {
-    let waiters = UnsafeMutableBufferPointer<OnceWaiter>.allocate(capacity: capacity)
-    let state = UnsafeMutablePointer<OnceQueueState>.allocate(capacity: 1)
-    waiters.initialize(repeating: OnceWaiter())
-    state.initialize(to: OnceQueueState())
-    guard let once = KernelOnce(waiters: waiters, state: state) else {
-      waiters.deinitialize()
-      waiters.deallocate()
-      state.deinitialize(count: 1)
-      state.deallocate()
-      return nil
-    }
-    self.waiters = waiters
-    self.state = state
-    self.once = once
-  }
-
-  deinit {
-    waiters.deinitialize()
-    waiters.deallocate()
-    state.deinitialize(count: 1)
-    state.deallocate()
-  }
-}
-
-
-/// Fixed storage for one hosted condition composition: the private wait
-/// queue plus the caller-associated mutex remains in separate fixtures.
-private final class ConditionFixture: @unchecked Sendable {
-  let sleepers: UnsafeMutableBufferPointer<WaitQueueSleeper>
-  let head: UnsafeMutablePointer<Int>
-  let tail: UnsafeMutablePointer<Int>
-  let condition: KernelCondition
-
-  init?(capacity: Int = 4) {
-    let sleepers = UnsafeMutableBufferPointer<WaitQueueSleeper>.allocate(capacity: capacity)
-    let head = UnsafeMutablePointer<Int>.allocate(capacity: 1)
-    let tail = UnsafeMutablePointer<Int>.allocate(capacity: 1)
-    sleepers.initialize(repeating: WaitQueueSleeper())
-    head.initialize(to: -1)
-    tail.initialize(to: -1)
-    guard let queue = KernelWaitQueue(sleepers: sleepers, head: head, tail: tail) else {
-      sleepers.deinitialize()
-      sleepers.deallocate()
-      head.deinitialize(count: 1)
-      head.deallocate()
-      tail.deinitialize(count: 1)
-      tail.deallocate()
-      return nil
-    }
-    self.sleepers = sleepers
-    self.head = head
-    self.tail = tail
-    self.condition = KernelCondition(queue: consume queue)
-  }
-
-  deinit {
-    sleepers.deinitialize()
-    sleepers.deallocate()
-    head.deinitialize(count: 1)
-    head.deallocate()
-    tail.deinitialize(count: 1)
-    tail.deallocate()
-  }
-}
-
-private final class LatchFixture: @unchecked Sendable {
-  let state: UnsafeMutablePointer<KernelLatchState>
-  let sleepers: UnsafeMutableBufferPointer<WaitQueueSleeper>
-  let head: UnsafeMutablePointer<Int>
-  let tail: UnsafeMutablePointer<Int>
-  let latch: KernelLatch
-
-  init?(capacity: Int = 4, count: UInt64) {
-    let state = UnsafeMutablePointer<KernelLatchState>.allocate(capacity: 1)
-    let sleepers = UnsafeMutableBufferPointer<WaitQueueSleeper>.allocate(capacity: capacity)
-    let head = UnsafeMutablePointer<Int>.allocate(capacity: 1)
-    let tail = UnsafeMutablePointer<Int>.allocate(capacity: 1)
-    state.initialize(to: KernelLatchState())
-    sleepers.initialize(repeating: WaitQueueSleeper())
-    head.initialize(to: -1)
-    tail.initialize(to: -1)
-    guard let queue = KernelWaitQueue(sleepers: sleepers, head: head, tail: tail),
-      let latch = KernelLatch(state: state, queue: consume queue, count: count)
-    else {
-      state.deinitialize(count: 1)
-      state.deallocate()
-      sleepers.deinitialize()
-      sleepers.deallocate()
-      head.deinitialize(count: 1)
-      head.deallocate()
-      tail.deinitialize(count: 1)
-      tail.deallocate()
-      return nil
-    }
-    self.state = state
-    self.sleepers = sleepers
-    self.head = head
-    self.tail = tail
-    self.latch = latch
-  }
-
-  deinit {
-    state.deinitialize(count: 1)
-    state.deallocate()
-    sleepers.deinitialize()
-    sleepers.deallocate()
-    head.deinitialize(count: 1)
-    head.deallocate()
-    tail.deinitialize(count: 1)
-    tail.deallocate()
-  }
-}
-
-private final class SemaphoreFixture: @unchecked Sendable {
-  let state: UnsafeMutablePointer<KernelSemaphoreState>
-  let sleepers: UnsafeMutableBufferPointer<WaitQueueSleeper>
-  let head: UnsafeMutablePointer<Int>
-  let tail: UnsafeMutablePointer<Int>
-  let semaphore: KernelSemaphore
-
-  init?(capacity: Int = 4, initial: UInt64 = 0, maximum: UInt64 = 4) {
-    let state = UnsafeMutablePointer<KernelSemaphoreState>.allocate(capacity: 1)
-    let sleepers = UnsafeMutableBufferPointer<WaitQueueSleeper>.allocate(capacity: capacity)
-    let head = UnsafeMutablePointer<Int>.allocate(capacity: 1)
-    let tail = UnsafeMutablePointer<Int>.allocate(capacity: 1)
-    state.initialize(to: KernelSemaphoreState())
-    sleepers.initialize(repeating: WaitQueueSleeper())
-    head.initialize(to: -1)
-    tail.initialize(to: -1)
-    guard let queue = KernelWaitQueue(sleepers: sleepers, head: head, tail: tail),
-      let semaphore = KernelSemaphore(
-        state: state, queue: consume queue,
-        initialPermits: initial, maximumPermits: maximum)
-    else {
-      state.deinitialize(count: 1)
-      state.deallocate()
-      sleepers.deinitialize()
-      sleepers.deallocate()
-      head.deinitialize(count: 1)
-      head.deallocate()
-      tail.deinitialize(count: 1)
-      tail.deallocate()
-      return nil
-    }
-    self.state = state
-    self.sleepers = sleepers
-    self.head = head
-    self.tail = tail
-    self.semaphore = semaphore
-  }
-
-  deinit {
-    state.deinitialize(count: 1)
-    state.deallocate()
-    sleepers.deinitialize()
-    sleepers.deallocate()
-    head.deinitialize(count: 1)
-    head.deallocate()
-    tail.deinitialize(count: 1)
-    tail.deallocate()
-  }
-}
-
-private final class BoundedWordQueueFixture: @unchecked Sendable {
-  let state: UnsafeMutablePointer<KernelBoundedWordQueueState>
-  let values: UnsafeMutableBufferPointer<UInt64>
-  let producerValues: UnsafeMutableBufferPointer<UInt64>
-  let producerPublications: UnsafeMutableBufferPointer<UInt8>
-  let consumerPublications: UnsafeMutableBufferPointer<UInt8>
-  let producerSleepers: UnsafeMutableBufferPointer<EdgeWaitSleeper>
-  let producerHead: UnsafeMutablePointer<Int>
-  let producerTail: UnsafeMutablePointer<Int>
-  let consumerSleepers: UnsafeMutableBufferPointer<EdgeWaitSleeper>
-  let consumerHead: UnsafeMutablePointer<Int>
-  let consumerTail: UnsafeMutablePointer<Int>
-  let queue: KernelBoundedWordQueue
-
-  init?(capacity: Int, waiters: Int = 4) {
-    let state = UnsafeMutablePointer<KernelBoundedWordQueueState>.allocate(capacity: 1)
-    let values = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: capacity)
-    let producerValues = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: waiters)
-    let producerPublications = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: waiters)
-    let consumerPublications = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: waiters)
-    let producerSleepers = UnsafeMutableBufferPointer<EdgeWaitSleeper>.allocate(capacity: waiters)
-    let producerHead = UnsafeMutablePointer<Int>.allocate(capacity: 1)
-    let producerTail = UnsafeMutablePointer<Int>.allocate(capacity: 1)
-    let consumerSleepers = UnsafeMutableBufferPointer<EdgeWaitSleeper>.allocate(capacity: waiters)
-    let consumerHead = UnsafeMutablePointer<Int>.allocate(capacity: 1)
-    let consumerTail = UnsafeMutablePointer<Int>.allocate(capacity: 1)
-
-    state.initialize(to: KernelBoundedWordQueueState())
-    values.initialize(repeating: 0)
-    producerValues.initialize(repeating: 0)
-    producerPublications.initialize(repeating: 0)
-    consumerPublications.initialize(repeating: 0)
-    if let base = producerSleepers.baseAddress {
-      for index in 0..<waiters { base.advanced(by: index).initialize(to: EdgeWaitSleeper()) }
-    }
-    if let base = consumerSleepers.baseAddress {
-      for index in 0..<waiters { base.advanced(by: index).initialize(to: EdgeWaitSleeper()) }
-    }
-    producerHead.initialize(to: -1)
-    producerTail.initialize(to: -1)
-    consumerHead.initialize(to: -1)
-    consumerTail.initialize(to: -1)
-
-    func releaseStorage() {
-      state.deinitialize(count: 1)
-      state.deallocate()
-      values.deinitialize()
-      values.deallocate()
-      producerValues.deinitialize()
-      producerValues.deallocate()
-      producerPublications.deinitialize()
-      producerPublications.deallocate()
-      consumerPublications.deinitialize()
-      consumerPublications.deallocate()
-      if let base = producerSleepers.baseAddress {
-        for index in 0..<waiters { base.advanced(by: index).deinitialize(count: 1) }
-      }
-      producerSleepers.deallocate()
-      if let base = consumerSleepers.baseAddress {
-        for index in 0..<waiters { base.advanced(by: index).deinitialize(count: 1) }
-      }
-      consumerSleepers.deallocate()
-      producerHead.deinitialize(count: 1)
-      producerHead.deallocate()
-      producerTail.deinitialize(count: 1)
-      producerTail.deallocate()
-      consumerHead.deinitialize(count: 1)
-      consumerHead.deallocate()
-      consumerTail.deinitialize(count: 1)
-      consumerTail.deallocate()
-    }
-
-    guard let producers = KernelEdgeWaitQueue(
-      sleepers: producerSleepers, head: producerHead, tail: producerTail),
-      let consumers = KernelEdgeWaitQueue(
-        sleepers: consumerSleepers, head: consumerHead, tail: consumerTail),
-      let queue = KernelBoundedWordQueue(
-        state: state, values: values,
-        producerValues: producerValues,
-        producerPublications: producerPublications,
-        consumerPublications: consumerPublications,
-        producerQueue: consume producers,
-        consumerQueue: consume consumers)
-    else {
-      releaseStorage()
-      return nil
-    }
-
-    self.state = state
-    self.values = values
-    self.producerValues = producerValues
-    self.producerPublications = producerPublications
-    self.consumerPublications = consumerPublications
-    self.producerSleepers = producerSleepers
-    self.producerHead = producerHead
-    self.producerTail = producerTail
-    self.consumerSleepers = consumerSleepers
-    self.consumerHead = consumerHead
-    self.consumerTail = consumerTail
-    self.queue = queue
-  }
-
-  deinit {
-    state.deinitialize(count: 1)
-    state.deallocate()
-    values.deinitialize()
-    values.deallocate()
-    producerValues.deinitialize()
-    producerValues.deallocate()
-    producerPublications.deinitialize()
-    producerPublications.deallocate()
-    consumerPublications.deinitialize()
-    consumerPublications.deallocate()
-    if let base = producerSleepers.baseAddress {
-      for index in producerSleepers.indices { base.advanced(by: index).deinitialize(count: 1) }
-    }
-    producerSleepers.deallocate()
-    if let base = consumerSleepers.baseAddress {
-      for index in consumerSleepers.indices { base.advanced(by: index).deinitialize(count: 1) }
-    }
-    consumerSleepers.deallocate()
-    producerHead.deinitialize(count: 1)
-    producerHead.deallocate()
-    producerTail.deinitialize(count: 1)
-    producerTail.deallocate()
-    consumerHead.deinitialize(count: 1)
-    consumerHead.deallocate()
-    consumerTail.deinitialize(count: 1)
-    consumerTail.deallocate()
-  }
-}
-
-
-private final class AddressQueueFixture: @unchecked Sendable {
-  let buckets: UnsafeMutableBufferPointer<AddressBucket>
-  let sleepers: UnsafeMutableBufferPointer<AddressSleeper>
-  let queue: UnsafeMutablePointer<AddressQueue>
-
-  init?(bucketCount: Int = 4, sleeperCount: Int = 4) {
-    buckets = .allocate(capacity: bucketCount)
-    sleepers = .allocate(capacity: sleeperCount)
-    for index in buckets.indices {
-      buckets.baseAddress!.advanced(by: index).initialize(to: AddressBucket())
-    }
-    for index in sleepers.indices {
-      sleepers.baseAddress!.advanced(by: index).initialize(to: AddressSleeper())
-    }
-    queue = .allocate(capacity: 1)
-    guard let value = AddressQueue(buckets: buckets, sleepers: sleepers, pageBytes: 4096) else {
-      for index in buckets.indices { buckets.baseAddress!.advanced(by: index).deinitialize(count: 1) }
-      for index in sleepers.indices { sleepers.baseAddress!.advanced(by: index).deinitialize(count: 1) }
-      buckets.deallocate()
-      sleepers.deallocate()
-      queue.deallocate()
-      return nil
-    }
-    queue.initialize(to: value)
-  }
-
-  deinit {
-    queue.deinitialize(count: 1)
-    queue.deallocate()
-    for index in buckets.indices { buckets.baseAddress!.advanced(by: index).deinitialize(count: 1) }
-    for index in sleepers.indices { sleepers.baseAddress!.advanced(by: index).deinitialize(count: 1) }
-    buckets.deallocate()
-    sleepers.deallocate()
-  }
-}
-
-
-/// Fixed-storage owner for one reusable barrier and the embedded wait queue
-/// it adopts. Barrier waiter capacity must cover every participant but the
-/// final arriver, so the sleeper count tracks `parties - 1` exactly.
-private final class BarrierFixture: @unchecked Sendable {
-  let sleepers: UnsafeMutableBufferPointer<WaitQueueSleeper>
-  let head: UnsafeMutablePointer<Int>
-  let tail: UnsafeMutablePointer<Int>
-  let state: UnsafeMutablePointer<KernelBarrierState>
-  let barrier: KernelBarrier
-
-  init?(parties: UInt64, capacity: Int = 4) {
-    let sleepers = UnsafeMutableBufferPointer<WaitQueueSleeper>.allocate(capacity: capacity)
-    let head = UnsafeMutablePointer<Int>.allocate(capacity: 1)
-    let tail = UnsafeMutablePointer<Int>.allocate(capacity: 1)
-    let state = UnsafeMutablePointer<KernelBarrierState>.allocate(capacity: 1)
-    sleepers.initialize(repeating: WaitQueueSleeper())
-    head.initialize(to: -1)
-    tail.initialize(to: -1)
-    state.initialize(to: KernelBarrierState())
-    guard let queue = KernelWaitQueue(sleepers: sleepers, head: head, tail: tail),
-      let barrier = KernelBarrier(state: state, queue: queue, parties: parties)
-    else {
-      sleepers.deinitialize()
-      sleepers.deallocate()
-      head.deinitialize(count: 1)
-      head.deallocate()
-      tail.deinitialize(count: 1)
-      tail.deallocate()
-      state.deinitialize(count: 1)
-      state.deallocate()
-      return nil
-    }
-    self.sleepers = sleepers
-    self.head = head
-    self.tail = tail
-    self.state = state
-    self.barrier = barrier
-  }
-
-  deinit {
-    sleepers.deinitialize()
-    sleepers.deallocate()
-    head.deinitialize(count: 1)
-    head.deallocate()
-    tail.deinitialize(count: 1)
-    tail.deallocate()
-    state.deinitialize(count: 1)
-    state.deallocate()
-  }
-}
-
-/// Fixed-storage owner for one event and the embedded wait queue it adopts.
-private final class EventFixture: @unchecked Sendable {
-  let sleepers: UnsafeMutableBufferPointer<WaitQueueSleeper>
-  let head: UnsafeMutablePointer<Int>
-  let tail: UnsafeMutablePointer<Int>
-  let state: UnsafeMutablePointer<KernelEventState>
-  let event: KernelEvent
-
-  init?(mode: KernelEventMode, initiallySignaled: Bool = false, capacity: Int = 4) {
-    let sleepers = UnsafeMutableBufferPointer<WaitQueueSleeper>.allocate(capacity: capacity)
-    let head = UnsafeMutablePointer<Int>.allocate(capacity: 1)
-    let tail = UnsafeMutablePointer<Int>.allocate(capacity: 1)
-    let state = UnsafeMutablePointer<KernelEventState>.allocate(capacity: 1)
-    sleepers.initialize(repeating: WaitQueueSleeper())
-    head.initialize(to: -1)
-    tail.initialize(to: -1)
-    state.initialize(to: KernelEventState())
-    guard let queue = KernelWaitQueue(sleepers: sleepers, head: head, tail: tail),
-      let event = KernelEvent(
-        state: state, queue: queue, mode: mode, initiallySignaled: initiallySignaled)
-    else {
-      sleepers.deinitialize()
-      sleepers.deallocate()
-      head.deinitialize(count: 1)
-      head.deallocate()
-      tail.deinitialize(count: 1)
-      tail.deallocate()
-      state.deinitialize(count: 1)
-      state.deallocate()
-      return nil
-    }
-    self.sleepers = sleepers
-    self.head = head
-    self.tail = tail
-    self.state = state
-    self.event = event
-  }
-
-  deinit {
-    sleepers.deinitialize()
-    sleepers.deallocate()
-    head.deinitialize(count: 1)
-    head.deallocate()
-    tail.deinitialize(count: 1)
-    tail.deallocate()
-    state.deinitialize(count: 1)
-    state.deallocate()
-  }
-}
-
-/// Fixed-storage owner for one dynamic phaser, its registration records and
-/// the embedded wait queue it adopts.
-private final class PhaserFixture: @unchecked Sendable {
-  let sleepers: UnsafeMutableBufferPointer<WaitQueueSleeper>
-  let head: UnsafeMutablePointer<Int>
-  let tail: UnsafeMutablePointer<Int>
-  let state: UnsafeMutablePointer<KernelPhaserState>
-  let parties: UnsafeMutableBufferPointer<KernelPhaserParty>
-  let phaser: KernelPhaser
-
-  init?(partyCapacity: Int = 4, capacity: Int = 4) {
-    let sleepers = UnsafeMutableBufferPointer<WaitQueueSleeper>.allocate(capacity: capacity)
-    let head = UnsafeMutablePointer<Int>.allocate(capacity: 1)
-    let tail = UnsafeMutablePointer<Int>.allocate(capacity: 1)
-    let state = UnsafeMutablePointer<KernelPhaserState>.allocate(capacity: 1)
-    let parties = UnsafeMutableBufferPointer<KernelPhaserParty>.allocate(capacity: partyCapacity)
-    sleepers.initialize(repeating: WaitQueueSleeper())
-    head.initialize(to: -1)
-    tail.initialize(to: -1)
-    state.initialize(to: KernelPhaserState())
-    parties.initialize(repeating: KernelPhaserParty())
-    guard let queue = KernelWaitQueue(sleepers: sleepers, head: head, tail: tail),
-      let phaser = KernelPhaser(state: state, parties: parties, queue: queue)
-    else {
-      sleepers.deinitialize()
-      sleepers.deallocate()
-      head.deinitialize(count: 1)
-      head.deallocate()
-      tail.deinitialize(count: 1)
-      tail.deallocate()
-      state.deinitialize(count: 1)
-      state.deallocate()
-      parties.deinitialize()
-      parties.deallocate()
-      return nil
-    }
-    self.sleepers = sleepers
-    self.head = head
-    self.tail = tail
-    self.state = state
-    self.parties = parties
-    self.phaser = phaser
-  }
-
-  deinit {
-    sleepers.deinitialize()
-    sleepers.deallocate()
-    head.deinitialize(count: 1)
-    head.deallocate()
-    tail.deinitialize(count: 1)
-    tail.deallocate()
-    state.deinitialize(count: 1)
-    state.deallocate()
-    parties.deinitialize()
-    parties.deallocate()
-  }
-}
-
-/// Fixed-storage owner for one counted work group and the embedded wait
-/// queue it adopts.
-private final class WorkGroupFixture: @unchecked Sendable {
-  let sleepers: UnsafeMutableBufferPointer<WaitQueueSleeper>
-  let head: UnsafeMutablePointer<Int>
-  let tail: UnsafeMutablePointer<Int>
-  let state: UnsafeMutablePointer<KernelWorkGroupState>
-  let group: KernelWorkGroup
-
-  init?(initialActive: UInt64 = 0, maximumActive: UInt64 = 8, capacity: Int = 4) {
-    let sleepers = UnsafeMutableBufferPointer<WaitQueueSleeper>.allocate(capacity: capacity)
-    let head = UnsafeMutablePointer<Int>.allocate(capacity: 1)
-    let tail = UnsafeMutablePointer<Int>.allocate(capacity: 1)
-    let state = UnsafeMutablePointer<KernelWorkGroupState>.allocate(capacity: 1)
-    sleepers.initialize(repeating: WaitQueueSleeper())
-    head.initialize(to: -1)
-    tail.initialize(to: -1)
-    state.initialize(to: KernelWorkGroupState())
-    guard let queue = KernelWaitQueue(sleepers: sleepers, head: head, tail: tail),
-      let group = KernelWorkGroup(
-        state: state, queue: queue, initialActive: initialActive, maximumActive: maximumActive)
-    else {
-      sleepers.deinitialize()
-      sleepers.deallocate()
-      head.deinitialize(count: 1)
-      head.deallocate()
-      tail.deinitialize(count: 1)
-      tail.deallocate()
-      state.deinitialize(count: 1)
-      state.deallocate()
-      return nil
-    }
-    self.sleepers = sleepers
-    self.head = head
-    self.tail = tail
-    self.state = state
-    self.group = group
-  }
-
-  deinit {
-    sleepers.deinitialize()
-    sleepers.deallocate()
-    head.deinitialize(count: 1)
-    head.deallocate()
-    tail.deinitialize(count: 1)
-    tail.deallocate()
-    state.deinitialize(count: 1)
-    state.deallocate()
-  }
-}
-
 private final class ResultBox<Value>: @unchecked Sendable {
   private let lock = NSLock()
   private var stored: Value?
@@ -794,8 +61,8 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// thread in the handoff beside the exact ticket, so the first handoff
   /// wakes only the waiter of that mutex.
   func testIndependentMutexesShareMachineWithoutTicketConfusion() throws {
-    let first = try XCTUnwrap(MutexFixture(capacity: 2))
-    let second = try XCTUnwrap(MutexFixture(capacity: 2))
+    let first = try XCTUnwrap(HostedMutex(capacity: 2))
+    let second = try XCTUnwrap(HostedMutex(capacity: 2))
     let machine = HostedBlockingMachine()
 
     XCTAssertEqual(
@@ -858,7 +125,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// cancellation published after that grant loses in publication order and
   /// is consumed with the same park.
   func testMutexHandoffBeforeParkIsExactEarlyEvidence() throws {
-    let fixture = try XCTUnwrap(MutexFixture())
+    let fixture = try XCTUnwrap(HostedMutex())
     let machine = HostedBlockingMachine()
     XCTAssertEqual(
       fixture.mutex.lock(thread: 1, context: 11, precedence: 1, ownerRunning: false), .acquired)
@@ -887,7 +154,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// table first. The primitive nevertheless remains authoritative for
   /// ownership: its cancellation loses because ownership was transferred.
   func testCancellationBeforeHandoffWinsSchedulerRaceButNotPrimitiveGrant() throws {
-    let fixture = try XCTUnwrap(MutexFixture())
+    let fixture = try XCTUnwrap(HostedMutex())
     let machine = HostedBlockingMachine()
     XCTAssertEqual(
       fixture.mutex.lock(thread: 1, context: 11, precedence: 1, ownerRunning: false), .acquired)
@@ -914,7 +181,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// retracts the primitive ticket. The owner's later release therefore has
   /// no handoff to publish.
   func testMutexTimeoutRetractsPrimitiveTicket() throws {
-    let fixture = try XCTUnwrap(MutexFixture())
+    let fixture = try XCTUnwrap(HostedMutex())
     let machine = HostedBlockingMachine()
     XCTAssertEqual(
       fixture.mutex.lock(thread: 1, context: 11, precedence: 1, ownerRunning: false), .acquired)
@@ -940,7 +207,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// primitive still resolves the ownership transfer when cancellation is
   /// attempted afterwards.
   func testWakePublishedAfterDeadlineLosesActiveTimeoutRace() throws {
-    let fixture = try XCTUnwrap(MutexFixture())
+    let fixture = try XCTUnwrap(HostedMutex())
     let machine = HostedBlockingMachine()
     XCTAssertEqual(
       fixture.mutex.lock(thread: 1, context: 11, precedence: 1, ownerRunning: false), .acquired)
@@ -974,7 +241,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// still serializes cancellation against primitive handoff; here the edge
   /// wins before unlock, so the waiter is removed exactly.
   func testMutexCancellationRetractsPrimitiveTicket() throws {
-    let fixture = try XCTUnwrap(MutexFixture())
+    let fixture = try XCTUnwrap(HostedMutex())
     let machine = HostedBlockingMachine()
     XCTAssertEqual(
       fixture.mutex.lock(thread: 1, context: 11, precedence: 1, ownerRunning: false), .acquired)
@@ -998,7 +265,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// Cancellation before the scheduler park is retained as the same edge,
   /// rather than being lost in the admission-versus-park window.
   func testCancellationBeforeParkIsConsumedByThatPark() throws {
-    let fixture = try XCTUnwrap(MutexFixture())
+    let fixture = try XCTUnwrap(HostedMutex())
     let machine = HostedBlockingMachine()
     XCTAssertEqual(
       fixture.mutex.lock(thread: 1, context: 11, precedence: 1, ownerRunning: false), .acquired)
@@ -1020,7 +287,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// Wait-queue publication is forwarded through the same exact-ticket host
   /// parking machine, giving a real sleeping thread the queue's FIFO wake.
   func testWaitQueueBlockingWakeUsesHostedParking() throws {
-    let fixture = try XCTUnwrap(WaitFixture())
+    let fixture = try XCTUnwrap(HostedWaitQueue())
     let machine = HostedBlockingMachine()
 
     let waiter = runAsync {
@@ -1045,7 +312,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// the primitive cancellation race. It must not remain behind as a grant
   /// that suppresses cancellation of the thread's next independent admission.
   func testWakeAfterTimeoutDoesNotSuppressCancellationOfSuccessorAdmission() throws {
-    let fixture = try XCTUnwrap(MutexFixture())
+    let fixture = try XCTUnwrap(HostedMutex())
     let machine = HostedBlockingMachine()
     XCTAssertEqual(
       fixture.mutex.lock(thread: 1, context: 11, precedence: 1, ownerRunning: false), .acquired)
@@ -1086,7 +353,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// mutex tables. Donation is exact evidence while the hosted machine leaves
   /// actual host scheduling priority to the host.
   func testReaderBlockingWakeAndDonationEvidence() throws {
-    let fixture = try XCTUnwrap(RwFixture())
+    let fixture = try XCTUnwrap(HostedRwLock())
     let machine = HostedBlockingMachine()
     XCTAssertEqual(fixture.lock.writeLock(thread: 1, context: 11, precedence: 1), .acquired)
 
@@ -1122,7 +389,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// Selector-matched edge publication reaches a real host-thread park and
   /// owner-side consumption inside the adapter returns the frozen snapshot.
   func testEdgeWaitBlockingWakeUsesHostedParking() throws {
-    let fixture = try XCTUnwrap(EdgeFixture())
+    let fixture = try XCTUnwrap(HostedEdgeWaitQueue())
     let machine = HostedBlockingMachine()
 
     let waiter = runAsync {
@@ -1153,7 +420,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// carries the wake kind through the exact-ticket match so the primitive
   /// consumes completion rather than mistaking it for execution handoff.
   func testOnceCompletionWakesParkedWaiter() throws {
-    let fixture = try XCTUnwrap(OnceFixture())
+    let fixture = try XCTUnwrap(HostedOnce())
     let machine = HostedBlockingMachine()
     XCTAssertEqual(fixture.once.begin(thread: 1, context: 11, precedence: 1), .execute)
 
@@ -1205,8 +472,8 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// on a real parked host thread. The result is not merely queue readiness:
   /// the waiter returns only after owning the associated mutex again.
   func testConditionWaitSignalAndReacquireUseHostedParking() throws {
-    let mutexFixture = try XCTUnwrap(MutexFixture())
-    let conditionFixture = try XCTUnwrap(ConditionFixture())
+    let mutexFixture = try XCTUnwrap(HostedMutex())
+    let conditionFixture = try XCTUnwrap(HostedCondition())
     let machine = HostedBlockingMachine()
 
     let waiter = runAsync {
@@ -1250,7 +517,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// countdown. The batch consumes only the needed prefix and readies the
   /// parked waiter through the machine's exact wait ticket.
   func testLatchBatchBlockingWakesHostedWaiter() throws {
-    let fixture = try XCTUnwrap(LatchFixture(capacity: 2, count: 3))
+    let fixture = try XCTUnwrap(HostedLatch(capacity: 2, count: 3))
     let machine = HostedBlockingMachine()
 
     let waiter = runAsync {
@@ -1276,7 +543,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// thread. The permit is transferred before wake publication, so the woken
   /// waiter does not race later producers for it.
   func testSemaphoreBlockingGrantUsesHostedParking() throws {
-    let fixture = try XCTUnwrap(SemaphoreFixture(initial: 0, maximum: 2))
+    let fixture = try XCTUnwrap(HostedSemaphore(initialPermits: 0, maximumPermits: 2))
     let machine = HostedBlockingMachine()
 
     let waiter = runAsync {
@@ -1299,7 +566,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// frozen in edge evidence. Owner-side consumption inside the blocking
   /// adapter returns exactly that word rather than resampling the queue.
   func testBoundedWordQueueDirectTransferUsesHostedParking() throws {
-    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 2))
+    let fixture = try XCTUnwrap(HostedBoundedWordQueue(capacity: 2))
     let machine = HostedBlockingMachine()
 
     let consumer = runAsync {
@@ -1325,7 +592,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// Its retained word is not published, while the already buffered word
   /// remains drainable after close.
   func testBoundedWordQueueCloseWakesHostedProducer() throws {
-    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 1))
+    let fixture = try XCTUnwrap(HostedBoundedWordQueue(capacity: 1))
     let machine = HostedBlockingMachine()
     var mainMachine = machine
     XCTAssertEqual(fixture.queue.tryEnqueueBlocking(71, machine: &mainMachine), .stored)
@@ -1352,7 +619,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// parker, while owner-side consumption in the blocking adapter releases
   /// the one-slot edge storage before the park operation returns.
   func testThreadParkerBlockingUnparkUsesHostedParking() throws {
-    let fixture = try XCTUnwrap(ThreadParkerFixture())
+    let fixture = try XCTUnwrap(HostedThreadParker())
     let machine = HostedBlockingMachine()
 
     let parked = runAsync {
@@ -1382,7 +649,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// gate decides whether that cancellation retracted the ticket. A winning
   /// cancellation leaves no queued edge slot and no token behind.
   func testThreadParkerBlockingCancellationUsesHostedParking() throws {
-    let fixture = try XCTUnwrap(ThreadParkerFixture())
+    let fixture = try XCTUnwrap(HostedThreadParker())
     let machine = HostedBlockingMachine()
 
     let parked = runAsync {
@@ -1402,7 +669,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// A committed timed park uses the host monotonic deadline after admission
   /// and retracts the exact primitive ticket before returning timeout.
   func testThreadParkerBlockingTimeoutUsesHostedParking() throws {
-    let fixture = try XCTUnwrap(ThreadParkerFixture())
+    let fixture = try XCTUnwrap(HostedThreadParker())
     let machine = HostedBlockingMachine()
     let deadline = HostedBlockingMachine.monotonicNow() + 20_000_000
 
@@ -1427,7 +694,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// and the parked thread observes `.woken` rather than timing out in the
   /// admission-versus-park window.
   func testAddressWaitBlockingWakeUsesExactSleepTicket() throws {
-    let fixture = try XCTUnwrap(AddressQueueFixture())
+    let fixture = try XCTUnwrap(HostedAddressQueue())
     let machine = HostedBlockingMachine()
     let key = WaitAddress(frame: 41, offset: 0)
 
@@ -1456,7 +723,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// A hosted timeout removes the exact primitive ticket after the scheduler
   /// edge wins; no stale sleeper remains to consume a later unrelated wake.
   func testAddressWaitBlockingTimeoutRetractsTicket() throws {
-    let fixture = try XCTUnwrap(AddressQueueFixture())
+    let fixture = try XCTUnwrap(HostedAddressQueue())
     let machine = HostedBlockingMachine()
     let key = WaitAddress(frame: 42, offset: 0)
     let waiter = runAsync {
@@ -1479,7 +746,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// Scheduler cancellation is resolved by the queue after the machine
   /// resumes the thread, preserving exactly-once removal of the live ticket.
   func testAddressWaitBlockingCancellationRetractsTicket() throws {
-    let fixture = try XCTUnwrap(AddressQueueFixture())
+    let fixture = try XCTUnwrap(HostedAddressQueue())
     let machine = HostedBlockingMachine()
     let key = WaitAddress(frame: 43, offset: 0)
 
@@ -1504,7 +771,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// publication, including bits outside the waiter mask and without sampling
   /// a later object state.
   func testObjectWaitBlockingReturnsFrozenPublicationSignals() throws {
-    let fixture = try XCTUnwrap(AddressQueueFixture())
+    let fixture = try XCTUnwrap(HostedAddressQueue())
     let machine = HostedBlockingMachine()
     let key = WaitAddress(frame: 44, offset: 0)
 
@@ -1528,7 +795,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// Level-triggered object admission completes immediately when the masked
   /// bit is already present and never commits a scheduler block edge.
   func testObjectWaitBlockingImmediateLevelDoesNotPark() throws {
-    let fixture = try XCTUnwrap(AddressQueueFixture())
+    let fixture = try XCTUnwrap(HostedAddressQueue())
     var machine = HostedBlockingMachine()
     let key = WaitAddress(frame: 45, offset: 0)
 
@@ -1547,7 +814,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// Private sleeps use the same exact admission machinery but have no
   /// address wake; cancellation removes the ticket and ends the sleep.
   func testSleepBlockingCancellationRetractsPrivateTicket() throws {
-    let fixture = try XCTUnwrap(AddressQueueFixture())
+    let fixture = try XCTUnwrap(HostedAddressQueue())
     let machine = HostedBlockingMachine()
 
     let sleeper = runAsync {
@@ -1569,7 +836,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// leading admission completes. A target wake then releases the moved
   /// waiter without manufacturing a new ticket or losing FIFO order.
   func testAddressRequeueBlockingMovesExactTicketToTarget() throws {
-    let fixture = try XCTUnwrap(AddressQueueFixture())
+    let fixture = try XCTUnwrap(HostedAddressQueue())
     let machine = HostedBlockingMachine()
     let source = WaitAddress(frame: 46, offset: 0)
     let target = WaitAddress(frame: 47, offset: 0)
@@ -1615,7 +882,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// participant with exact FIFO wake evidence. The completing thread never
   /// parks: its own result is release without a machine edge of its own.
   func testBarrierFinalArrivalReleasesParkedHostParticipants() throws {
-    let fixture = try XCTUnwrap(BarrierFixture(parties: 3))
+    let fixture = try XCTUnwrap(HostedBarrier(parties: 3))
     let machine = HostedBlockingMachine()
 
     let first = runAsync {
@@ -1647,7 +914,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// does not carry a participant that is no longer waiting, so a later
   /// complete set of arrivals still needs every party.
   func testBarrierBlockingTimeoutRetractsArrival() throws {
-    let fixture = try XCTUnwrap(BarrierFixture(parties: 2))
+    let fixture = try XCTUnwrap(HostedBarrier(parties: 2))
     let machine = HostedBlockingMachine()
 
     let waiter = runAsync {
@@ -1672,7 +939,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// thread. The latched signal remains visible to later immediate waits
   /// because manual publication is not consumed by the transfer.
   func testEventManualSetBlockingWakesParkedHostWaiter() throws {
-    let fixture = try XCTUnwrap(EventFixture(mode: .manualReset))
+    let fixture = try XCTUnwrap(HostedEvent(mode: .manualReset))
     let machine = HostedBlockingMachine()
 
     let waiter = runAsync {
@@ -1696,7 +963,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// without parking. A later waiter commits fixed storage and its winning
   /// deadline retracts exactly that wait, leaving no latched state.
   func testEventAutoResetConsumptionAndTimeoutRetraction() throws {
-    let fixture = try XCTUnwrap(EventFixture(mode: .autoReset, initiallySignaled: true))
+    let fixture = try XCTUnwrap(HostedEvent(mode: .autoReset, initiallySignaled: true))
     let machine = HostedBlockingMachine()
 
     var immediateMachine = machine
@@ -1724,7 +991,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// arrives: the completing thread never parks, and the exact parked host
   /// thread of an earlier arrival is released with generation evidence.
   func testDynamicPhaserGenerationCompletesThroughHostedParking() throws {
-    let fixture = try XCTUnwrap(PhaserFixture())
+    let fixture = try XCTUnwrap(HostedPhaser())
     let machine = HostedBlockingMachine()
     guard case .registered(let first) = fixture.phaser.register(),
       case .registered(let second) = fixture.phaser.register()
@@ -1755,7 +1022,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// denominator inside the primitive gate, so the one remaining arrival
   /// completes the generation and releases its own parked host thread.
   func testDynamicPhaserDeregisterBlockingCompletesGeneration() throws {
-    let fixture = try XCTUnwrap(PhaserFixture())
+    let fixture = try XCTUnwrap(HostedPhaser())
     let machine = HostedBlockingMachine()
     guard case .registered(let first) = fixture.phaser.register(),
       case .registered(let second) = fixture.phaser.register()
@@ -1787,7 +1054,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// when the batch drains the active count to zero. The woken waiter's end
   /// is `.inactive`: the zero transition won before its resume edge.
   func testWorkGroupDrainReleasesParkedHostWaiter() throws {
-    let fixture = try XCTUnwrap(WorkGroupFixture(initialActive: 2, maximumActive: 4))
+    let fixture = try XCTUnwrap(HostedWorkGroup(initialActive: 2, maximumActive: 4))
     let machine = HostedBlockingMachine()
 
     let waiter = runAsync {
@@ -1810,7 +1077,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// active count is producer evidence and cannot be consumed by scheduler
   /// timeout resolution.
   func testWorkGroupWaitTimeoutPreservesActiveCount() throws {
-    let fixture = try XCTUnwrap(WorkGroupFixture(initialActive: 1, maximumActive: 4))
+    let fixture = try XCTUnwrap(HostedWorkGroup(initialActive: 1, maximumActive: 4))
     let machine = HostedBlockingMachine()
 
     let waiter = runAsync {
@@ -1835,7 +1102,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// read ownership remains active, and the final peer release converts it
   /// with exact wake evidence rather than a fresh acquisition race.
   func testRwLockUpgradeConversionCompletesThroughHostedParking() throws {
-    let fixture = try XCTUnwrap(RwFixture())
+    let fixture = try XCTUnwrap(HostedRwLock())
     let machine = HostedBlockingMachine()
     XCTAssertEqual(fixture.lock.readLock(thread: 1, context: 100, precedence: 1), .acquired)
     XCTAssertEqual(fixture.lock.readLock(thread: 49, context: 490, precedence: 1), .acquired)
@@ -1867,7 +1134,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// the blocking adapter retracts the exact primitive arrival so the
   /// generation cannot count a participant that never returns.
   func testBarrierBlockingCancellationRetractsArrival() throws {
-    let fixture = try XCTUnwrap(BarrierFixture(parties: 2))
+    let fixture = try XCTUnwrap(HostedBarrier(parties: 2))
     let machine = HostedBlockingMachine()
 
     let waiter = runAsync {
@@ -1889,7 +1156,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// Cancellation of a parked event wait retracts exactly that wait. The
   /// event's unpublished state is unchanged because no signal ever existed.
   func testEventBlockingCancellationRetractsWait() throws {
-    let fixture = try XCTUnwrap(EventFixture(mode: .manualReset))
+    let fixture = try XCTUnwrap(HostedEvent(mode: .manualReset))
     let machine = HostedBlockingMachine()
 
     let waiter = runAsync {
@@ -1911,7 +1178,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// with a second party registered but never arrived, the generation
   /// numerator returns to zero and the generation cannot complete.
   func testPhaserBlockingCancellationRetractsArrival() throws {
-    let fixture = try XCTUnwrap(PhaserFixture())
+    let fixture = try XCTUnwrap(HostedPhaser())
     let machine = HostedBlockingMachine()
     guard case .registered(let registration) = fixture.phaser.register(),
       case .registered = fixture.phaser.register()
@@ -1938,7 +1205,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// Cancellation of a parked work-group wait retracts only the wait; the
   /// producer-owned active count is unchanged producer evidence.
   func testWorkGroupWaitCancellationRetractsTicket() throws {
-    let fixture = try XCTUnwrap(WorkGroupFixture(initialActive: 1, maximumActive: 4))
+    let fixture = try XCTUnwrap(HostedWorkGroup(initialActive: 1, maximumActive: 4))
     let machine = HostedBlockingMachine()
 
     let waiter = runAsync {
@@ -1962,8 +1229,8 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// the same hosted machine before completing, exactly as the condition
   /// composition requires.
   func testConditionBroadcastWakesEveryParkedHostWaiter() throws {
-    let mutexFixture = try XCTUnwrap(MutexFixture())
-    let conditionFixture = try XCTUnwrap(ConditionFixture())
+    let mutexFixture = try XCTUnwrap(HostedMutex())
+    let conditionFixture = try XCTUnwrap(HostedCondition())
     let machine = HostedBlockingMachine()
 
     func parkedWaiter(_ thread: UInt64, context: UInt64) -> AsyncResult<ConditionWaitEnd> {
@@ -2011,7 +1278,7 @@ final class HostedBlockingMachineTests: XCTestCase {
   /// granted shared ownership by the downgrade edge rather than by a later
   /// release, and both owners then release shared ownership in order.
   func testRwLockDowngradeGrantsParkedReaderThroughHostedParking() throws {
-    let fixture = try XCTUnwrap(RwFixture())
+    let fixture = try XCTUnwrap(HostedRwLock())
     let machine = HostedBlockingMachine()
     XCTAssertEqual(fixture.lock.writeLock(thread: 1, context: 11, precedence: 1), .acquired)
 

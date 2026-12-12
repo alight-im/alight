@@ -4,10 +4,11 @@ import PackageDescription
 // The GPU package's memory over the kernel's memory manager (Tarwin section
 // 22.2): the word a fence's timeline value lives in, pinned in a Memory
 // object of `TarwinMM`, the machine composition that answers the fence
-// hooks with that pin table and the donation table, and a shared-virtual GPU
-// address space over the process's own mappings (section 22.1 rule 3). It is
-// a package of its own because tarwin-gpu and its kernel join do not depend
-// on the memory manager.
+// hooks with that pin table and the donation table, the machine-random draw
+// behind GPU address placement, and a shared-virtual GPU address space over
+// the process's own mappings (section 22.1 rule 3). It is a package of its
+// own because tarwin-gpu and its kernel join do not depend on the memory
+// manager or machine randomness.
 // Tarwin section 8.1 rule 1: compiled with strict memory safety.
 let package = Package(
   name: "TarwinGPUMemory", platforms: [.macOS(.v26)],
@@ -16,6 +17,7 @@ let package = Package(
     .package(name: "TarwinGPUDonation", path: "../gpu-donation"),
     .package(name: "TarwinGPUKernel", path: "../gpu-kernel"),
     .package(name: "TarwinMM", path: "../../tarwin-mm"),
+    .package(name: "TarwinRandom", path: "../../tarwin-security/random"),
     .package(name: "TarwinWaitDonation", path: "../../tarwin-syscall/wait-donation"),
     .package(name: "TarwinProviders", path: "../../tarwin-syscall/providers"),
     .package(name: "TarwinSyscall", path: "../../tarwin-syscall"),
@@ -32,6 +34,8 @@ let package = Package(
         .product(name: "TarwinGPUDonation", package: "TarwinGPUDonation"),
         .product(name: "TarwinGPUKernel", package: "TarwinGPUKernel"),
         .product(name: "TarwinMM", package: "TarwinMM"),
+        .product(name: "TarwinKernelRandom", package: "TarwinRandom"),
+        .product(name: "TarwinRandomCore", package: "TarwinRandom"),
         .product(name: "TarwinWaitDonation", package: "TarwinWaitDonation"),
         .product(name: "TarwinGPU", package: "tarwin-gpu"),
         .product(name: "TarwinDevice", package: "tarwin-device"),
@@ -44,6 +48,8 @@ let package = Package(
         .product(name: "TarwinGPUDonation", package: "TarwinGPUDonation"),
         .product(name: "TarwinGPUKernel", package: "TarwinGPUKernel"),
         .product(name: "TarwinMM", package: "TarwinMM"),
+        .product(name: "TarwinKernelRandom", package: "TarwinRandom"),
+        .product(name: "TarwinRandomCore", package: "TarwinRandom"),
         .product(name: "TarwinWaitDonation", package: "TarwinWaitDonation"),
         .product(name: "TarwinGPU", package: "tarwin-gpu"),
         .product(name: "TarwinDevice", package: "tarwin-device"),

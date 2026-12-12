@@ -9,6 +9,7 @@ let package = Package(
   name: "TarwinWaitDonation", platforms: [.macOS(.v26)],
   products: [.library(name: "TarwinWaitDonation", targets: ["TarwinWaitDonation"])],
   dependencies: [
+    .package(name: "TarwinProviders", path: "../providers"),
     .package(path: "../../tarwin-sync"),
     .package(path: "../../tarwin-sched"),
   ],
@@ -18,6 +19,9 @@ let package = Package(
       dependencies: [
         .product(name: "TarwinSync", package: "tarwin-sync"),
         .product(name: "TarwinSched", package: "tarwin-sched"),
+        .product(name: "TarwinCallKernel", package: "TarwinProviders"),
+        .product(name: "TarwinKernelCalls", package: "TarwinProviders"),
+        .product(name: "TarwinObjectCalls", package: "TarwinProviders"),
       ], swiftSettings: [.strictMemorySafety()]),
     .testTarget(
       name: "TarwinWaitDonationTests",
@@ -25,5 +29,9 @@ let package = Package(
         "TarwinWaitDonation",
         .product(name: "TarwinSync", package: "tarwin-sync"),
         .product(name: "TarwinSched", package: "tarwin-sched"),
+        .product(name: "TarwinCallKernel", package: "TarwinProviders"),
+        .product(name: "TarwinKernelCalls", package: "TarwinProviders"),
+        .product(name: "TarwinObjectCalls", package: "TarwinProviders"),
+        .product(name: "TarwinSyncCalls", package: "TarwinProviders"),
       ]),
   ])

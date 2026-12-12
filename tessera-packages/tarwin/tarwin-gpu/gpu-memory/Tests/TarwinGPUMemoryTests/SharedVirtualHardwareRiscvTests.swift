@@ -389,7 +389,7 @@ final class GpuRiscvIommuSharedVirtualCompositionTests: XCTestCase {
           let proof = host.consent(process: client.id)
           do {
             var space = try GpuSharedVirtualSpace(
-              process: client, consent: proof,
+              process: client, memorySpace: host.memorySpace(client), consent: proof,
               validateLease: { $0 == proof.lease }, validateConsent: { $0 == proof },
               context: 44, device: 55, slotEpoch: 3, geometry: host.geometry,
               storage: host.records(), domain: &host.domain.pointee, bindings: host.table.pointee,
@@ -441,7 +441,7 @@ final class GpuRiscvIommuSharedVirtualCompositionTests: XCTestCase {
                 domain: &host.domain.pointee, bindings: host.table.pointee,
                 hardware: &hardware))
             XCTAssertEqual(lane.events, ["stop\(pasid)", "stop\(pasid)", "drain\(pasid)"])
-            XCTAssertEqual(tables.releases, [client.id], "the exact pin was not released")
+            XCTAssertEqual(tables.releases, [host.memorySpace(client)], "the exact pin was not released")
             XCTAssertNil(
               reach(machine, pasid, page: 0, write: false),
               "the context still walked after release")
@@ -521,7 +521,7 @@ extension GpuRiscvIommuSharedVirtualCompositionTests {
           func open(_ process: ProcessKey) -> GpuSharedVirtualSpace? {
             let proof = host.consent(process: process.id)
             return try? GpuSharedVirtualSpace(
-              process: process, consent: proof,
+              process: process, memorySpace: host.memorySpace(process), consent: proof,
               validateLease: { $0 == proof.lease }, validateConsent: { $0 == proof },
               context: 44, device: 55, slotEpoch: 3, geometry: host.geometry,
               storage: host.records(), domain: &host.domain.pointee, bindings: host.table.pointee,
@@ -554,7 +554,7 @@ extension GpuRiscvIommuSharedVirtualCompositionTests {
             space.retire(domain: &host.domain.pointee, bindings: host.table.pointee,
               hardware: &hardware))
           XCTAssertTrue(space.retired)
-          XCTAssertEqual(tables.releases, [client.id], "the pin was not released exactly once")
+          XCTAssertEqual(tables.releases, [host.memorySpace(client)], "the pin was not released exactly once")
           XCTAssertNil(host.request(pasid: pasid, page: 0, .deviceRead))
 
           // The freed PASID is bound again by another consenting process.
