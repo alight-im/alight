@@ -77,11 +77,16 @@ public struct Smmuv3Translation<R: Smmuv3Registers, M: Smmuv3Memory>: DmaTransla
   public let unit: Smmuv3Unit
   public var registers: R
   public var memory: M
+  /// Width of substream identifiers domains of this value may carry. Zero
+  /// is the ordinary DMA-only profile; shared-virtual composition supplies
+  /// the machine-admitted width explicitly.
+  public let sharedPasidBits: UInt8
 
-  public init(unit: Smmuv3Unit, registers: R, memory: M) {
+  public init(unit: Smmuv3Unit, registers: R, memory: M, sharedPasidBits: UInt8 = 0) {
     self.unit = unit
     self.registers = registers
     self.memory = memory
+    self.sharedPasidBits = sharedPasidBits
   }
 
   // Page 0 is never an I/O virtual address of a domain.
@@ -91,7 +96,7 @@ public struct Smmuv3Translation<R: Smmuv3Registers, M: Smmuv3Memory>: DmaTransla
   public var deviceCaches: Bool { unit.ats }
 
   public mutating func makeDomain(id: UInt16) -> Smmuv3Domain? {
-    Smmuv3Domain(asid: id, substreamBits: 0, unit: unit, memory: &memory)
+    Smmuv3Domain(asid: id, substreamBits: sharedPasidBits, unit: unit, memory: &memory)
   }
   public mutating func bind(
     _ domain: borrowing Smmuv3Domain, requester: UInt32, deviceCache: Bool
@@ -220,11 +225,16 @@ public struct VtdScalableTranslation<R: VtdRegisters, M: VtdTableMemory>: DmaTra
   public let unit: VtdScalableUnit
   public var registers: R
   public var memory: M
+  /// Width of PASIDs domains of this value may carry. Zero is the ordinary
+  /// DMA-only profile; shared-virtual composition supplies the
+  /// machine-admitted width explicitly.
+  public let sharedPasidBits: UInt8
 
-  public init(unit: VtdScalableUnit, registers: R, memory: M) {
+  public init(unit: VtdScalableUnit, registers: R, memory: M, sharedPasidBits: UInt8 = 0) {
     self.unit = unit
     self.registers = registers
     self.memory = memory
+    self.sharedPasidBits = sharedPasidBits
   }
 
   public var aperture: DeviceRange { DeviceRange(base: 4096, length: (1 << 39) - 4096) }
@@ -233,7 +243,7 @@ public struct VtdScalableTranslation<R: VtdRegisters, M: VtdTableMemory>: DmaTra
   public var deviceCaches: Bool { unit.deviceTlb }
 
   public mutating func makeDomain(id: UInt16) -> VtdScalableDomain? {
-    VtdScalableDomain(id: id, pasidBits: 0, unit: unit, memory: &memory)
+    VtdScalableDomain(id: id, pasidBits: sharedPasidBits, unit: unit, memory: &memory)
   }
   public mutating func bind(
     _ domain: borrowing VtdScalableDomain, requester: UInt32, deviceCache: Bool
@@ -359,11 +369,16 @@ public struct RiscvIommuTranslation<R: RiscvIommuRegisters, M: RiscvIommuMemory>
   public let unit: RiscvIommuUnit
   public var registers: R
   public var memory: M
+  /// Width of process identifiers (PASIDs) domains of this value may
+  /// carry. Zero is the ordinary DMA-only profile; shared-virtual
+  /// composition supplies the machine-admitted width explicitly.
+  public let sharedPasidBits: UInt8
 
-  public init(unit: RiscvIommuUnit, registers: R, memory: M) {
+  public init(unit: RiscvIommuUnit, registers: R, memory: M, sharedPasidBits: UInt8 = 0) {
     self.unit = unit
     self.registers = registers
     self.memory = memory
+    self.sharedPasidBits = sharedPasidBits
   }
 
   public var aperture: DeviceRange { DeviceRange(base: 4096, length: (1 << 38) - 4096) }
@@ -372,7 +387,7 @@ public struct RiscvIommuTranslation<R: RiscvIommuRegisters, M: RiscvIommuMemory>
   public var deviceCaches: Bool { unit.ats }
 
   public mutating func makeDomain(id: UInt16) -> RiscvIommuDomain? {
-    RiscvIommuDomain(space: UInt32(id), processBits: 0, unit: unit, memory: &memory)
+    RiscvIommuDomain(space: UInt32(id), processBits: sharedPasidBits, unit: unit, memory: &memory)
   }
   public mutating func bind(
     _ domain: borrowing RiscvIommuDomain, requester: UInt32, deviceCache: Bool

@@ -34,6 +34,14 @@ public protocol SCMIEnvironment: Sendable {
   /// interface is synchronous-only.
   func eventSharedMemory(_ slot: DeviceSlotHandle)
     -> Result<(any MmioRegisterBackend)?, DriverError>
+  /// Memory the platform describes as one fastchannel, mapped into this
+  /// driver process. `address` and `byteCount` are exactly the wire
+  /// description; nil means this composition has no fastchannel mapping and
+  /// operations keep their ordinary command form. The environment remains
+  /// responsible for accepting only memory that belongs to the interface.
+  func fastChannelMemory(
+    _ slot: DeviceSlotHandle, address: UInt64, byteCount: UInt64
+  ) -> Result<(any MmioRegisterBackend)?, DriverError>
   /// The interrupt of the agent-directed event lane, unbound. It is
   /// distinct evidence from the command completion interrupt: without it a
   /// delayed response cannot be distinguished from the platform still
@@ -51,6 +59,11 @@ extension SCMIEnvironment {
   public func eventSharedMemory(_ slot: DeviceSlotHandle)
     -> Result<(any MmioRegisterBackend)?, DriverError>
   { .success(nil) }
+  public func fastChannelMemory(
+    _ slot: DeviceSlotHandle, address: UInt64, byteCount: UInt64
+  ) -> Result<(any MmioRegisterBackend)?, DriverError> {
+    .success(nil)
+  }
   public func eventInterrupt(_ slot: DeviceSlotHandle) -> Result<InterruptSource?, DriverError> {
     .success(nil)
   }
@@ -103,18 +116,18 @@ final class SCMIAgent: Sendable {
   var phase: Phase { state.withLock { $0.phase } }
   var counters: SCMICounters { state.withLock { $0.platform.channel.counters } }
 
-  /// Drains one platform-initiated sensor event after the event interrupt.
-  /// Unlike a command this is admitted while suspended: subscriptions stay
+  /// Drains one platform-initiated event after the event interrupt. Unlike
+  /// a command this is admitted while suspended: subscriptions stay
   /// platform state across the suspended epoch, and draining the lane keeps
-  /// wake evidence ordered until the family can be used again.
-  func serviceSensorEvents() -> Result<Bool, DriverError> {
+  /// wake evidence ordered until the families can be used again.
+  func serviceEvents() -> Result<Bool, DriverError> {
     state.withLock { state in
       switch state.phase {
       case .running, .suspended: break
       case .leaving, .stopped, .removed: return .failure(.deviceRemoved)
       }
       do throws(DriverError) {
-        return .success(try state.platform.serviceSensorEvents())
+        return .success(try state.platform.serviceEvents())
       } catch {
         if error == .deviceRemoved { state.phase = .removed }
         return .failure(error)
@@ -200,6 +213,22 @@ public struct SCMIClocks: ClockController {
       try platform.setDutyCycle(clock: clock, percent: percent)
     }
   }
+  /// Subscribes or unsubscribes this agent to completed rate transitions.
+  public func setRateNotifications(clock: Int, enabled: Bool) -> Result<Void, DriverError> {
+    agent.running { platform throws(DriverError) in
+      try platform.setClockRateNotifications(clock: clock, enabled: enabled)
+    }
+  }
+  /// Subscribes or unsubscribes this agent to rate changes requested by
+  /// another agent or by the platform itself.
+  public func setRateRequestNotifications(clock: Int, enabled: Bool) -> Result<Void, DriverError> {
+    agent.running { platform throws(DriverError) in
+      try platform.setClockRateRequestNotifications(clock: clock, enabled: enabled)
+    }
+  }
+  public func takeEvents() -> Result<SCMIClockEventDrain, DriverError> {
+    agent.running { platform throws(DriverError) in platform.takeClockEvents() }
+  }
 }
 
 /// The `Regulator` family's implementation.
@@ -242,6 +271,16 @@ public struct SCMIResets: ResetController {
   public func pulse(reset: Int) -> Result<Void, DriverError> {
     agent.running { platform throws(DriverError) in try platform.pulse(reset: reset) }
   }
+  /// Subscribes or unsubscribes this agent to reset-issued notifications
+  /// for the domain. Delivery is platform state; draining is local state.
+  public func setNotifications(reset: Int, enabled: Bool) -> Result<Void, DriverError> {
+    agent.running { platform throws(DriverError) in
+      try platform.setResetNotifications(reset: reset, enabled: enabled)
+    }
+  }
+  public func takeEvents() -> Result<SCMIResetEventDrain, DriverError> {
+    agent.running { platform throws(DriverError) in platform.takeResetEvents() }
+  }
 }
 
 /// The `PowerDomain` family's implementation.
@@ -256,6 +295,24 @@ public struct SCMIPowerDomains: PowerDomainController {
   }
   public func setOn(domain: Int, _ on: Bool) -> Result<Void, DriverError> {
     agent.running { platform throws(DriverError) in try platform.setOn(domain: domain, on) }
+  }
+  /// Subscribes or unsubscribes this agent to completed transitions of
+  /// the domain. Delivery is platform state; draining is local state.
+  public func setStateNotifications(domain: Int, enabled: Bool) -> Result<Void, DriverError> {
+    agent.running { platform throws(DriverError) in
+      try platform.setPowerDomainStateNotifications(domain: domain, enabled: enabled)
+    }
+  }
+  /// Subscribes or unsubscribes this agent to other agents' requests for
+  /// the domain, the shared-domain coordination evidence the protocol
+  /// keeps distinct from completed transitions.
+  public func setStateRequestNotifications(domain: Int, enabled: Bool) -> Result<Void, DriverError> {
+    agent.running { platform throws(DriverError) in
+      try platform.setPowerDomainStateRequestNotifications(domain: domain, enabled: enabled)
+    }
+  }
+  public func takeEvents() -> Result<SCMIPowerDomainEventDrain, DriverError> {
+    agent.running { platform throws(DriverError) in platform.takePowerDomainEvents() }
   }
 }
 
@@ -282,6 +339,23 @@ public struct SCMIPerformance: PerformanceController {
     agent.running { platform throws(DriverError) in
       try platform.setPerformanceLimits(domain: domain, limits: limits)
     }
+  }
+  /// Subscribes or unsubscribes this agent to changes in the domain's
+  /// allowed lower and upper levels.
+  public func setLimitsNotifications(domain: Int, enabled: Bool) -> Result<Void, DriverError> {
+    agent.running { platform throws(DriverError) in
+      try platform.setPerformanceLimitsNotifications(domain: domain, enabled: enabled)
+    }
+  }
+  /// Subscribes or unsubscribes this agent to completed changes in the
+  /// domain's performance level.
+  public func setLevelNotifications(domain: Int, enabled: Bool) -> Result<Void, DriverError> {
+    agent.running { platform throws(DriverError) in
+      try platform.setPerformanceLevelNotifications(domain: domain, enabled: enabled)
+    }
+  }
+  public func takeEvents() -> Result<SCMIPerformanceEventDrain, DriverError> {
+    agent.running { platform throws(DriverError) in platform.takePerformanceEvents() }
   }
 }
 
@@ -352,6 +426,17 @@ public struct SCMISystemPower: Sendable {
       try platform.setSystemPowerState(state, graceful: graceful)
     }
   }
+  /// Subscribes or unsubscribes this agent to system-power transition
+  /// requests made by other agents or the platform. The subscription is a
+  /// platform command; draining the events it produces is local state.
+  public func setNotifications(enabled: Bool) -> Result<Void, DriverError> {
+    agent.running { platform throws(DriverError) in
+      try platform.setSystemPowerNotifications(enabled: enabled)
+    }
+  }
+  public func takeEvents() -> Result<SCMISystemPowerEventDrain, DriverError> {
+    agent.running { platform throws(DriverError) in platform.takeSystemPowerEvents() }
+  }
 }
 
 /// The powercap protocol's control surface: the power ceilings of the
@@ -415,6 +500,33 @@ public struct SCMIPowercaps: Sendable {
     agent.running { platform throws(DriverError) in
       try platform.powercapMeasurements(domain: domain)
     }
+  }
+  /// Subscribes or unsubscribes this agent to cap and capping-interval
+  /// change events of the whole domain. Protocol version 3 events name
+  /// their CPL; version 2 events concern the domain's one limit and PAI.
+  public func setCapNotifications(domain: Int, enabled: Bool) -> Result<Void, DriverError> {
+    agent.running { platform throws(DriverError) in
+      try platform.setPowercapCapNotifications(domain: domain, enabled: enabled)
+    }
+  }
+  /// Subscribes or unsubscribes this agent to measurement events. The
+  /// thresholds are exact values in the domain's power scale and replace
+  /// the agent's prior thresholds on the wire, including when disabling.
+  /// In protocol version 3 the same subscription also carries measurement
+  /// averaging-interval changes when the domain advertises them.
+  public func setMeasurementNotifications(
+    domain: Int, enabled: Bool, lowerThreshold: UInt32, upperThreshold: UInt32
+  ) -> Result<Void, DriverError> {
+    agent.running { platform throws(DriverError) in
+      try platform.setPowercapMeasurementNotifications(
+        domain: domain, enabled: enabled, lowerThreshold: lowerThreshold,
+        upperThreshold: upperThreshold)
+    }
+  }
+  /// Drains powercap events already copied out of the platform's event
+  /// lane. This is local driver state and costs no platform command.
+  public func takeEvents() -> Result<PowercapEventDrain, DriverError> {
+    agent.running { platform throws(DriverError) in platform.takePowercapEvents() }
   }
 }
 
@@ -589,11 +701,16 @@ public final class SCMIDriver: Driver {
 
     var platform: SCMIPlatform
     do throws(DriverError) {
+      let fastChannelEnvironment = environment
+      let fastChannelMapping = SCMIFastChannelMemoryMapping { address, byteCount in
+        fastChannelEnvironment.fastChannelMemory(slot, address: address, byteCount: byteCount)
+      }
       platform = try SCMIPlatform(
         channel: try SCMIChannel(
           memory: memory, doorbell: doorbell,
           waiter: Waiter(environment: environment, interrupt: interrupt),
-          configuration: configuration), events: eventChannel)
+          configuration: configuration), events: eventChannel,
+        fastChannelMapping: fastChannelMapping)
     } catch { return .failure(error) }
     if platform.pinControl != nil {
       let pinDescription: SCMIPinControlDescription
@@ -720,9 +837,9 @@ public final class SCMIDriver: Driver {
       current.log.write(
         level: .error, category: "interrupt", message: "event interrupt not completed: \(error)")
     }
-    if case .failure(let error) = current.agent.serviceSensorEvents() {
+    if case .failure(let error) = current.agent.serviceEvents() {
       current.log.write(
-        level: .error, category: "interrupt", message: "sensor event not serviced: \(error)")
+        level: .error, category: "interrupt", message: "platform event not serviced: \(error)")
     }
   }
 

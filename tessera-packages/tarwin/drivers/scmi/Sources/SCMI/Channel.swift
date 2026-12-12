@@ -239,6 +239,39 @@ struct SCMIChannel: Sendable {
     }
   }
 
+  /// Probes `PROTOCOL_MESSAGE_ATTRIBUTES` for one message. Nil is the
+  /// protocol's exact not-found evidence that the message is unavailable to
+  /// this agent; other refusals remain command errors. The attributes word
+  /// itself is returned because its fastchannel bit is protocol evidence.
+  mutating func messageAttributes(
+    _ protocolID: UInt8, _ message: UInt8, _ what: String
+  ) throws(DriverError) -> UInt32? {
+    var attempt = 0
+    while true {
+      token = (token + 1) & 0x3ff
+      // PROTOCOL_MESSAGE_ATTRIBUTES is message 0x2 of every protocol.
+      let header = UInt32(0x2) | UInt32(protocolID) << 10 | token << 18
+      counters.commands += 1
+      let (status, values) = try exchange(header: header, [UInt32(message)])
+      if status == SCMIStatus.busy, attempt < configuration.busyRetries {
+        attempt += 1
+        counters.busyRetries += 1
+        waiter.pause(microseconds: 100 << UInt32(min(attempt, 6)))
+        continue
+      }
+      if status == SCMIStatus.notFound { return nil }
+      guard status == SCMIStatus.success else {
+        counters.refusals += 1
+        throw SCMIStatus.error(status, what)
+      }
+      guard values.count >= 1 else {
+        counters.malformedAnswers += 1
+        throw .hardware(UInt32(values.count), "the platform's message attributes answer is short")
+      }
+      return values[0]
+    }
+  }
+
   /// Counts a platform-initiated message no family claimed.
   mutating func noteUnexpectedEvent() {
     counters.unexpectedEvents += 1

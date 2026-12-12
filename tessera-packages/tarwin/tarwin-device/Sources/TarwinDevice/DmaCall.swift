@@ -31,6 +31,20 @@ public protocol DmaCallPlatform: ~Copyable {
   mutating func recordDmaMap(lease: GroupLease, memory: UInt64, span: DmaSpan, iova: UInt64)
 }
 
+/// The two hardware services a peer-aperture installation needs. They are
+/// separate from `DmaCallPlatform` because no Memory object, pin or
+/// DmaBuffer object participates in the transfer.
+public protocol DmaPeerCallPlatform: ~Copyable {
+  /// Acquire one mapping's reference to a peer consent reservation before
+  /// its entry exists. False refuses before hardware is touched.
+  mutating func acquirePeerConsent(_ consent: UInt64) -> Bool
+  /// Install exact bus physical frames of one peer-device aperture. False
+  /// leaves the domain entry in the same quarantine as any failed mapping.
+  mutating func mapPeer(
+    domain: UInt64, address: UInt64, aperture: DeviceRange, access: DmaAccess
+  ) -> Bool
+}
+
 private func dmaError(_ code: UInt32) -> CallResult { CallResult(status: syscallStatus(code, 5)) }
 
 public struct DmaCreateQuery {
@@ -144,6 +158,39 @@ public struct DmaCreateQuery {
           }
         }
       }
+  }
+}
+
+/// One authenticated peer-aperture installation beneath DeviceKit's consent
+/// transport. This is not a driver call object: the consent is already the
+/// exact agreement evidence, while the registry composition supplies the
+/// live slot state, domain and platform isolation verdict. The value exists
+/// inside the device model so the domain grant it constructs is proof of the
+/// composition's own lookup rather than a value a caller fabricated.
+public struct PeerDmaInstallation {
+  fileprivate let consent: PeerDmaConsent
+
+  public init(consent: PeerDmaConsent) { self.consent = consent }
+
+  /// Install into `backing` under its domain lock. `slot` must be the live
+  /// slot state of the consent's exact target lease; `randomWord` is one
+  /// unbiased word for this attempt. The answer is exactly the domain
+  /// operation's: refusal before an entry exists, retry for a colliding
+  /// address choice, quarantine for a failed installation and mapped for
+  /// success.
+  public func issue<B: DmaPeerCallPlatform & ~Copyable>(
+    slot: DeviceSlotState, backing: inout SlotDomain, randomWord: UInt64,
+    platform: inout B,
+    validateConsent: (PeerDmaConsent) -> Bool,
+    isolatedPath: (PeerDmaConsent) -> Bool
+  ) -> MapDma {
+    let grant = PinnedIoHandle(koid: backing.koid, kind: .iommuDomain, rights: 512)
+    return backing.createPeer(
+      grant, slot, consent.target.process, consent, randomWord,
+      { platform.acquirePeerConsent($0) }, validateConsent, isolatedPath,
+      { domain, address, aperture, access in
+        platform.mapPeer(domain: domain, address: address, aperture: aperture, access: access)
+      })
   }
 }
 

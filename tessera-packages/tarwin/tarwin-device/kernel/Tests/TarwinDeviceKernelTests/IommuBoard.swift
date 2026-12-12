@@ -17,14 +17,18 @@ final class BoardIommu {
   var offerCaches = false
   private let storage: [UnsafeMutableRawPointer]
 
-  init(groups: Int, requestersPerGroup: Int = 2, _ change: (IommuModel) -> Void = { _ in }) {
+  init(
+    groups: Int, requestersPerGroup: Int = 2, sharedPasidBits: UInt8 = 0,
+    _ change: (IommuModel) -> Void = { _ in }
+  ) {
     change(model)
     var memory = IommuModelMemory(m: model)
     var registers = IommuModelRegisters(m: model)
     let driver = RiscvIommuUnit(
       registerBytes: 0x1000, deviceBits: 16, registers: &registers, memory: &memory)!
     precondition(driver.start(allDevicesBlocked: true, registers: &registers, memory: &memory))
-    unit = BoardUnit(unit: driver, registers: registers, memory: memory)
+    unit = BoardUnit(
+      unit: driver, registers: registers, memory: memory, sharedPasidBits: sharedPasidBits)
     let records = UnsafeMutableBufferPointer<IommuGroupRecord<BoardUnit>>.allocate(capacity: groups)
     for index in records.indices { records.initializeElement(at: index, to: IommuGroupRecord()) }
     let bound = UnsafeMutableBufferPointer<IommuRequesterRecord<BoardUnit>>.allocate(
@@ -92,7 +96,25 @@ struct BoardPins: DmaMemoryPins {
     board.note { $0.pins[pin] = nil }
     return true
   }
-  mutating func releasePeerConsent(_ consent: UInt64) -> Bool { board.step("consent") }
+  mutating func acquirePeerConsent(_ consent: UInt64) -> Bool {
+    board.note {
+      guard consent != 0, !$0.refusePeerConsent else { return false }
+      $0.peerConsents[consent, default: 0] += 1
+      return true
+    }
+  }
+  mutating func releasePeerConsent(_ consent: UInt64) -> Bool {
+    guard board.step("consent") else { return false }
+    return board.note {
+      guard let references = $0.peerConsents[consent], references != 0 else { return false }
+      // Zero references of a live consent remain the same continuing
+      // reservation: the consent may validly be mapped again. Only consent
+      // revocation, not an ordinary mapping retirement, releases that
+      // underlying reservation.
+      $0.peerConsents[consent] = references - 1
+      return true
+    }
+  }
   mutating func randomWord() -> UInt64? { board.nextRandom() }
   mutating func recordDmaMap(lease: GroupLease, memory: UInt64, span: DmaSpan, iova: UInt64) {
     board.note { $0.dmaRecords.append("map-\(lease.group)") }
@@ -143,6 +165,18 @@ struct HostDma: DeviceDmaHardware {
     }
     return plain.map(
       lease: lease, address: address, pin: pin, span: span, memoryReadable: memoryReadable)
+  }
+  mutating func acquirePeerConsent(_ consent: UInt64) -> Bool {
+    if unit != nil { return unit!.acquirePeerConsent(consent) }
+    return plain.acquirePeerConsent(consent)
+  }
+  mutating func mapPeer(
+    lease: GroupLease, address: UInt64, aperture: DeviceRange, access: DmaAccess
+  ) -> Bool {
+    if unit != nil {
+      return unit!.mapPeer(lease: lease, address: address, aperture: aperture, access: access)
+    }
+    return plain.mapPeer(lease: lease, address: address, aperture: aperture, access: access)
   }
   mutating func detach(group: UInt64, epoch: UInt64, base: UInt64, bytes: UInt64) -> Bool {
     if unit != nil { return unit!.detach(group: group, epoch: epoch, base: base, bytes: bytes) }

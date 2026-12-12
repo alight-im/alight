@@ -5,8 +5,13 @@
 // agent-directed lane: the immediate answer is bare acceptance and the
 // delayed response of the same token is the completion. Without that lane
 // the command's synchronous form remains the protocol's fallback. The
-// fastchannel bits remain discovery evidence, and the change notifications
-// need protocol-specific subscription and routing.
+// one-word fastchannels are transport alternatives to the same operations:
+// version 2 uses cap and power-averaging-interval channels, while version
+// 3 makes cap and CAI channels per concurrent power limit, keeps MAI and
+// measurement power on their required zero-CPL selectors, and omits MAI
+// from the measurement fastchannel exactly as the wire specifies. Cap and
+// measurement-change notifications
+// use the same agent-directed lane after their exact subscription commands.
 //
 // Protocol version 2 calls one power averaging interval the PAI and uses
 // it both for measurement and enforcement. Version 3 separates the two as
@@ -83,6 +88,21 @@ public struct PowercapDomainDescription: Equatable, Sendable {
   /// The parent domain this one's draw is accounted inside, when the
   /// platform names one.
   public let parent: Int?
+  /// Whether changes of a power cap can produce `POWERCAP_CAP_CHANGED`
+  /// notifications. Protocol version 2's corresponding evidence covers the
+  /// one PAI as well; version 3 has the separate capping-interval bit below.
+  public let supportsCapChangeNotifications: Bool
+  /// Whether changes of a capping averaging interval can produce
+  /// `POWERCAP_CAP_CHANGED` notifications. Cap and interval notifications
+  /// share the protocol's one domain-wide subscription command.
+  public let supportsCappingIntervalChangeNotifications: Bool
+  /// Whether threshold crossings of the measured power can produce
+  /// `POWERCAP_MEASUREMENTS_CHANGED` notifications.
+  public let supportsMeasurementChangeNotifications: Bool
+  /// Whether changes of the measurement averaging interval can produce
+  /// `POWERCAP_MEASUREMENTS_CHANGED` notifications. Protocol version 2 has
+  /// no such evidence; its PAI changes belong to the cap notification.
+  public let supportsMeasurementIntervalChangeNotifications: Bool
   /// Whether any concurrent power limit's cap can be set. A domain whose
   /// limits are all fixed is read-only evidence.
   public var canSetCap: Bool { limits.contains { $0.canSetCap } }
@@ -93,7 +113,11 @@ public struct PowercapDomainDescription: Equatable, Sendable {
     maximumMeasurementAveragingIntervalMicroseconds: UInt32,
     measurementAveragingIntervalStepMicroseconds: UInt32,
     canSetCappingAveragingInterval: Bool, limits: [PowercapLimitDescription],
-    sustainablePower: UInt32?, accuracy: UInt32?, parent: Int?
+    sustainablePower: UInt32?, accuracy: UInt32?, parent: Int?,
+    supportsCapChangeNotifications: Bool = false,
+    supportsCappingIntervalChangeNotifications: Bool = false,
+    supportsMeasurementChangeNotifications: Bool = false,
+    supportsMeasurementIntervalChangeNotifications: Bool = false
   ) {
     self.name = name
     self.powerScale = powerScale
@@ -110,6 +134,10 @@ public struct PowercapDomainDescription: Equatable, Sendable {
     self.sustainablePower = sustainablePower
     self.accuracy = accuracy
     self.parent = parent
+    self.supportsCapChangeNotifications = supportsCapChangeNotifications
+    self.supportsCappingIntervalChangeNotifications = supportsCappingIntervalChangeNotifications
+    self.supportsMeasurementChangeNotifications = supportsMeasurementChangeNotifications
+    self.supportsMeasurementIntervalChangeNotifications = supportsMeasurementIntervalChangeNotifications
   }
 }
 
@@ -118,6 +146,37 @@ public struct PowercapDomainDescription: Equatable, Sendable {
 public struct PowercapMeasurements: Equatable, Sendable {
   public let power: UInt32
   public let averagingIntervalMicroseconds: UInt32
+}
+
+/// One platform-initiated powercap event. The domain and power-limit
+/// numbers are the controller's inventory positions; `agent` is the wire's
+/// identifier of the agent or entity whose change caused the event.
+public enum PowercapEvent: Equatable, Sendable {
+  /// A cap or capping averaging interval finished changing. Protocol
+  /// version 2 has no CPL field and no separate CAI: its limit is zero and
+  /// the interval is the domain's one PAI. Version 3 carries both the CAI
+  /// and the CPL identifier.
+  case capChanged(
+    domain: Int, agent: UInt32, cap: UInt32,
+    cappingAveragingIntervalMicroseconds: UInt32, limit: Int)
+  /// The measured power crossed a subscribed threshold or the measurement
+  /// averaging interval changed. Protocol version 2's notification has no
+  /// interval field, so its interval is nil rather than invented.
+  case measurementsChanged(
+    domain: Int, agent: UInt32, power: UInt32,
+    measurementAveragingIntervalMicroseconds: UInt32?)
+}
+
+/// Events removed from the powercap controller's bounded queue. `dropped`
+/// is the number discarded since the previous drain because the queue was
+/// full; discarding a whole event never leaves a partial one behind.
+public struct PowercapEventDrain: Equatable, Sendable {
+  public let events: [PowercapEvent]
+  public let dropped: UInt64
+  public init(events: [PowercapEvent], dropped: UInt64) {
+    self.events = events
+    self.dropped = dropped
+  }
 }
 
 extension SCMIPlatform {
@@ -129,6 +188,8 @@ extension SCMIPlatform {
     static let maiSet: UInt8 = 0x7
     static let nameGet: UInt8 = 0x8
     static let measurementsGet: UInt8 = 0x9
+    static let capNotify: UInt8 = 0xa
+    static let measurementsNotify: UInt8 = 0xb
     static let cpcAttributes: UInt8 = 0xd
     static let caiGet: UInt8 = 0xe
     static let caiSet: UInt8 = 0xf
@@ -138,10 +199,24 @@ extension SCMIPlatform {
     /// needs before answering the caller.
     static let asynchronousCapSet: UInt32 = 1 << 29
     static let asynchronousSet: UInt32 = 1 << 1
+    /// Protocol version 2 uses bit 31 for cap-or-PAI notifications and bit
+    /// 30 for measurement-threshold notifications. Version 3 splits the
+    /// evidence into measurement interval (31), measurement threshold (30),
+    /// cap (21), and CAI (19) notification bits.
+    static let legacyCapChangeNotifications: UInt32 = 1 << 31
+    static let measurementIntervalChangeNotifications: UInt32 = 1 << 31
+    static let measurementChangeNotifications: UInt32 = 1 << 30
+    static let capChangeNotifications: UInt32 = 1 << 21
+    static let caiChangeNotifications: UInt32 = 1 << 19
     static let capConfiguration: UInt32 = 1 << 27
     static let monitoring: UInt32 = 1 << 26
     static let maiConfiguration: UInt32 = 1 << 25
     static let caiConfiguration: UInt32 = 1 << 20
+    /// Bit 22 is the domain's general fastchannel evidence. Version 2's
+    /// cap and power-averaging-interval operations each have exact 32-bit
+    /// fastchannel payloads.
+    static let fastchannels: UInt32 = 1 << 22
+    static let describeFastChannel: UInt8 = 0xc
     static let extendedName: UInt32 = 1 << 28
     static let concurrentPowerLimits: UInt32 = 0xf << 15
     static let lowReserved: UInt32 = 0x7fff
@@ -173,6 +248,11 @@ struct PowercapDomainWireDescription: Equatable, Sendable {
   var measurementAveragingIntervalStep: UInt32
   var canSetCappingAveragingInterval: Bool
   var asynchronousCapSet: Bool
+  var fastchannels: Bool
+  var capChangeNotifications: Bool
+  var cappingIntervalChangeNotifications: Bool
+  var measurementChangeNotifications: Bool
+  var measurementIntervalChangeNotifications: Bool
   var limits: [PowercapLimitWireDescription]
   var sustainablePower: UInt32
   var accuracy: UInt32
@@ -376,6 +456,25 @@ extension SCMIPlatform {
       }
     }
 
+    let capNotifications: Bool
+    let cappingIntervalNotifications: Bool
+    let measurementNotifications: Bool
+    let measurementIntervalNotifications: Bool
+    if major >= 3 {
+      capNotifications = attributes & PowercapWire.capChangeNotifications != 0
+      cappingIntervalNotifications = attributes & PowercapWire.caiChangeNotifications != 0
+      measurementNotifications = attributes & PowercapWire.measurementChangeNotifications != 0
+      measurementIntervalNotifications =
+        attributes & PowercapWire.measurementIntervalChangeNotifications != 0
+    } else {
+      // Version 2's one cap-or-PAI notification bit covers both faces of
+      // the one averaging interval. Measurement notifications are only
+      // threshold crossings there; the notification has no interval field.
+      capNotifications = attributes & PowercapWire.legacyCapChangeNotifications != 0
+      cappingIntervalNotifications = capNotifications
+      measurementNotifications = attributes & PowercapWire.measurementChangeNotifications != 0
+      measurementIntervalNotifications = false
+    }
     let description = PowercapDomainWireDescription(
       name: name, powerScale: powerScale,
       canMeasure: attributes & PowercapWire.monitoring != 0,
@@ -385,6 +484,11 @@ extension SCMIPlatform {
       measurementAveragingIntervalStep: answer[7],
       canSetCappingAveragingInterval: canSetCai,
       asynchronousCapSet: attributes & PowercapWire.asynchronousCapSet != 0,
+      fastchannels: attributes & PowercapWire.fastchannels != 0,
+      capChangeNotifications: capNotifications,
+      cappingIntervalChangeNotifications: cappingIntervalNotifications,
+      measurementChangeNotifications: measurementNotifications,
+      measurementIntervalChangeNotifications: measurementIntervalNotifications,
       limits: limits,
       sustainablePower: answer[11], accuracy: answer[12], parent: answer[13])
     powercapDescriptions[domain] = description
@@ -427,7 +531,83 @@ extension SCMIPlatform {
           maximumCaiMicroseconds: $0.maximumCai, caiStepMicroseconds: $0.caiStep)
       },
       sustainablePower: wire.sustainablePower == 0 ? nil : wire.sustainablePower,
-      accuracy: wire.accuracy == 0 ? nil : wire.accuracy, parent: parent)
+      accuracy: wire.accuracy == 0 ? nil : wire.accuracy, parent: parent,
+      supportsCapChangeNotifications: wire.capChangeNotifications,
+      supportsCappingIntervalChangeNotifications: wire.cappingIntervalChangeNotifications,
+      supportsMeasurementChangeNotifications: wire.measurementChangeNotifications,
+      supportsMeasurementIntervalChangeNotifications: wire.measurementIntervalChangeNotifications)
+  }
+
+  /// Describes and maps one domain/power-limit selector's powercap
+  /// fastchannels once. Version 2 has cap and PAI channels for selector
+  /// zero. Version 3 makes cap and CAI channels per-CPL evidence while MAI
+  /// and measurement power channels use the protocol's required zero CPL
+  /// selector; all are exactly one 32-bit payload word. Missing evidence or
+  /// unmapped memory leaves that operation on its command form.
+  mutating func powercapFastChannels(
+    domain: Int, limit: Int = 0
+  ) throws(DriverError) -> SCMIPowercapFastChannels {
+    if powercapFastChannelsComplete[domain]?.contains(limit) == true {
+      return powercapFastChannelCache[domain]?[limit] ?? SCMIPowercapFastChannels()
+    }
+    func cache(_ channels: SCMIPowercapFastChannels) -> SCMIPowercapFastChannels {
+      var domainChannels = powercapFastChannelCache[domain] ?? [:]
+      domainChannels[limit] = channels
+      powercapFastChannelCache[domain] = domainChannels
+      var complete = powercapFastChannelsComplete[domain] ?? []
+      complete.insert(limit)
+      powercapFastChannelsComplete[domain] = complete
+      return channels
+    }
+    var channels = SCMIPowercapFastChannels()
+    let id = try powercapResource(domain)
+    let wire = try powercapWireDescription(domain: domain)
+    let powerLimit = try powercapLimit(wire, limit)
+    guard let powercap, let mapping = fastChannelMapping, wire.fastchannels
+    else { return cache(channels) }
+    let version3 = powercap.major >= 3
+    func describe(
+      _ message: UInt8, cpli: UInt32, allowsDoorbell: Bool, _ what: String
+    ) throws(DriverError) -> SCMIFastChannel? {
+      try describeFastChannel(
+        protocolID: SCMIProtocolID.powercap,
+        describeMessage: PowercapWire.describeFastChannel, domain: id,
+        message: message, selector: version3 ? cpli : nil, expectedBytes: 4,
+        mapping: mapping, allowsDoorbell: allowsDoorbell, what: what)
+    }
+
+    channels.capGet = try describe(
+      PowercapWire.capGet, cpli: UInt32(limit), allowsDoorbell: false,
+      "a powercap cap-get fastchannel")
+    if powerLimit.canSetCap {
+      channels.capSet = try describe(
+        PowercapWire.capSet, cpli: UInt32(limit), allowsDoorbell: true,
+        "a powercap cap-set fastchannel")
+    }
+    channels.measurementAveragingIntervalGet = try describe(
+      PowercapWire.maiGet, cpli: 0, allowsDoorbell: false,
+      "a powercap interval-get fastchannel")
+    if wire.canSetMeasurementAveragingInterval {
+      channels.measurementAveragingIntervalSet = try describe(
+        PowercapWire.maiSet, cpli: 0, allowsDoorbell: true,
+        "a powercap interval-set fastchannel")
+    }
+    if version3 {
+      channels.cappingAveragingIntervalGet = try describe(
+        PowercapWire.caiGet, cpli: UInt32(limit), allowsDoorbell: false,
+        "a powercap capping-interval-get fastchannel")
+      if wire.canSetCappingAveragingInterval {
+        channels.cappingAveragingIntervalSet = try describe(
+          PowercapWire.caiSet, cpli: UInt32(limit), allowsDoorbell: true,
+          "a powercap capping-interval-set fastchannel")
+      }
+      if wire.canMeasure {
+        channels.measurementsGet = try describe(
+          PowercapWire.measurementsGet, cpli: 0, allowsDoorbell: true,
+          "a powercap measurements-get fastchannel")
+      }
+    }
+    return cache(channels)
   }
 
   /// The ceiling one of the domain's power limits is kept inside now, in
@@ -436,6 +616,9 @@ extension SCMIPlatform {
     let id = try powercapResource(domain)
     let wire = try powercapWireDescription(domain: domain)
     _ = try powercapLimit(wire, limit)
+    if let fastchannel = try powercapFastChannels(domain: domain, limit: limit).capGet {
+      return try fastchannel.loadWord(0)
+    }
     let parameters = powercap!.major >= 3 ? [id, UInt32(limit)] : [id]
     let answer = try channel.call(
       SCMIProtocolID.powercap, PowercapWire.capGet, parameters, atLeast: 1,
@@ -466,6 +649,11 @@ extension SCMIPlatform {
     }
     let version3 = powercap!.major >= 3
     let what = "setting a powercap domain's cap"
+    if let fastchannel = try powercapFastChannels(domain: domain, limit: limit).capSet {
+      try fastchannel.storeWord(0, cap)
+      try fastchannel.ringDoorbell()
+      return
+    }
     let delayedPayloadWords = version3 ? 4 : 3
     if wire.asynchronousCapSet, let eventChannel = events,
       eventChannel.capacity >= delayedPayloadWords
@@ -501,6 +689,11 @@ extension SCMIPlatform {
   mutating func powercapMeasurementAveragingInterval(domain: Int) throws(DriverError) -> UInt32 {
     let id = try powercapResource(domain)
     _ = try powercapWireDescription(domain: domain)
+    if let fastchannel = try powercapFastChannels(domain: domain)
+      .measurementAveragingIntervalGet
+    {
+      return try fastchannel.loadWord(0)
+    }
     let answer = try channel.call(
       SCMIProtocolID.powercap, PowercapWire.maiGet, [id], atLeast: 1,
       "a powercap domain's measurement averaging interval")
@@ -520,6 +713,13 @@ extension SCMIPlatform {
     else {
       throw .invalidRequest("the powercap domain's bounds do not hold that interval")
     }
+    if let fastchannel = try powercapFastChannels(domain: domain)
+      .measurementAveragingIntervalSet
+    {
+      try fastchannel.storeWord(0, microseconds)
+      try fastchannel.ringDoorbell()
+      return
+    }
     _ = try channel.call(
       SCMIProtocolID.powercap, PowercapWire.maiSet, [id, 0, microseconds],
       "setting a powercap domain's measurement averaging interval")
@@ -535,10 +735,12 @@ extension SCMIPlatform {
     let wire = try powercapWireDescription(domain: domain)
     _ = try powercapLimit(wire, limit)
     if powercap!.major < 3 {
-      let answer = try channel.call(
-        SCMIProtocolID.powercap, PowercapWire.maiGet, [id], atLeast: 1,
-        "a powercap domain's averaging interval")
-      return answer[0]
+      return try powercapMeasurementAveragingInterval(domain: domain)
+    }
+    if let fastchannel = try powercapFastChannels(domain: domain, limit: limit)
+      .cappingAveragingIntervalGet
+    {
+      return try fastchannel.loadWord(0)
     }
     let answer = try channel.call(
       SCMIProtocolID.powercap, PowercapWire.caiGet, [id, UInt32(limit)], atLeast: 1,
@@ -560,12 +762,189 @@ extension SCMIPlatform {
     else {
       throw .invalidRequest("the powercap limit's bounds do not hold that interval")
     }
+    if powercap!.major < 3 {
+      try setPowercapMeasurementAveragingInterval(domain: domain, microseconds: microseconds)
+      return
+    }
+    if let fastchannel = try powercapFastChannels(domain: domain, limit: limit)
+      .cappingAveragingIntervalSet
+    {
+      try fastchannel.storeWord(0, microseconds)
+      try fastchannel.ringDoorbell()
+      return
+    }
     let parameters =
       powercap!.major >= 3 ? [id, 0, microseconds, UInt32(limit)] : [id, 0, microseconds]
     _ = try channel.call(
       SCMIProtocolID.powercap,
       powercap!.major >= 3 ? PowercapWire.caiSet : PowercapWire.maiSet, parameters,
       "setting a powercap limit's capping averaging interval")
+  }
+
+  /// Adds one already validated powercap event to the bounded local queue.
+  /// Overflow drops whole events and keeps exact drop evidence for the next
+  /// drain; platform traffic must never become unbounded driver memory.
+  mutating func enqueuePowercapEvent(_ event: PowercapEvent) {
+    if pendingPowercapEvents.count < Self.maximumPendingPowercapEvents {
+      pendingPowercapEvents.append(event)
+    } else {
+      droppedPowercapEvents += 1
+    }
+  }
+
+  /// Validates and queues one powercap notification. False means the
+  /// message is not powercap notification evidence this agent subscribed
+  /// to; malformed evidence of a subscribed notification is hardware
+  /// evidence rather than being reinterpreted or dropped silently.
+  mutating func acceptPowercapNotification(_ event: SCMIEventMessage) throws(DriverError) -> Bool {
+    guard event.type == SCMIEventMessage.notification, event.protocolID == SCMIProtocolID.powercap
+    else { return false }
+    guard event.message == 0 || event.message == 1 else { return false }
+    guard event.values.count >= 2 else {
+      throw .hardware(UInt32(event.values.count), "the platform's powercap notification is short")
+    }
+    let agent = event.values[0]
+    guard let powercap, event.values[1] < UInt32(powercap.count) else { return false }
+    let domain = Int(event.values[1])
+    let version3 = powercap.major >= 3
+
+    switch event.message {
+    case 0:
+      guard capNotificationPowercapDomains.contains(domain) else { return false }
+      let expected = version3 ? 5 : 4
+      guard event.values.count == expected else {
+        throw .hardware(
+          UInt32(event.values.count), "the platform's powercap cap notification is malformed")
+      }
+      guard let wire = powercapDescriptions[domain] else {
+        throw .hardware(event.values[1], "the platform's powercap cap notification is undescribed")
+      }
+      // Version 2 has no CPL field; the one long-term limit is necessarily
+      // identifier zero. Version 3 carries the CPL identifier explicitly.
+      let limit = version3 ? event.values[4] : 0
+      guard limit < UInt32(wire.limits.count) else {
+        throw .hardware(limit, "the platform's powercap cap notification names no power limit")
+      }
+      enqueuePowercapEvent(
+        .capChanged(
+          domain: domain, agent: agent, cap: event.values[2],
+          cappingAveragingIntervalMicroseconds: event.values[3], limit: Int(limit)))
+      return true
+
+    case 1:
+      guard measurementNotificationPowercapDomains.contains(domain) else { return false }
+      let expected = version3 ? 4 : 3
+      guard event.values.count == expected else {
+        throw .hardware(
+          UInt32(event.values.count),
+          "the platform's powercap measurement notification is malformed")
+      }
+      // Both protocol versions define the measurement notification's agent
+      // as zero: measurement-threshold and interval evidence is generated
+      // by the platform, not attributed to another agent's request.
+      guard agent == 0 else {
+        throw .hardware(agent, "the platform's powercap measurement notification names an agent")
+      }
+      enqueuePowercapEvent(
+        .measurementsChanged(
+          domain: domain, agent: agent, power: event.values[2],
+          measurementAveragingIntervalMicroseconds: version3 ? event.values[3] : nil))
+      return true
+
+    default:
+      return false
+    }
+  }
+
+  /// Whether the protocol makes a notification command available to this
+  /// agent. `PROTOCOL_MESSAGE_ATTRIBUTES` is discovery evidence rather
+  /// than a subscription; not-found is the exact absence of the command,
+  /// while a successful attributes answer must keep every reserved bit
+  /// clear in the wire versions implemented here.
+  private mutating func powercapNotificationCommandImplemented(
+    _ message: UInt8, _ what: String
+  ) throws(DriverError) -> Bool {
+    guard let attributes = try channel.messageAttributes(
+      SCMIProtocolID.powercap, message, what)
+    else { return false }
+    guard attributes & ~UInt32(1) == 0 else {
+      throw .hardware(attributes, "the platform's powercap message attributes are reserved")
+    }
+    return true
+  }
+
+  /// Subscribes or unsubscribes this agent to a domain's cap-change events.
+  /// The protocol's command is domain-wide: version 3 events can report a
+  /// cap or CAI change of any CPL, and version 2 events report a cap or
+  /// PAI change. A domain advertising only one of those causes still uses
+  /// the same subscription because the wire offers no finer selection.
+  mutating func setPowercapCapNotifications(domain: Int, enabled: Bool) throws(DriverError) {
+    let id = try powercapResource(domain)
+    let wire = try powercapWireDescription(domain: domain)
+    guard wire.capChangeNotifications || wire.cappingIntervalChangeNotifications else {
+      throw .unsupported("the powercap domain has no cap-change notifications")
+    }
+    guard let powercap else { throw .unsupported("the platform has no powercap domains") }
+    let payloadWords = powercap.major >= 3 ? 5 : 4
+    guard let eventChannel = events, eventChannel.capacity >= payloadWords else {
+      throw .unsupported("the platform interface has no event lane for a powercap notification")
+    }
+    guard try powercapNotificationCommandImplemented(
+      PowercapWire.capNotify, "subscribing to powercap cap notifications")
+    else {
+      throw .unsupported("the platform has no powercap cap-notification command")
+    }
+    _ = try channel.call(
+      SCMIProtocolID.powercap, PowercapWire.capNotify,
+      [id, enabled ? 1 : 0], "subscribing to powercap cap notifications")
+    if enabled {
+      capNotificationPowercapDomains.insert(domain)
+    } else {
+      capNotificationPowercapDomains.remove(domain)
+    }
+  }
+
+  /// Subscribes or unsubscribes this agent to a domain's measurement
+  /// events. The thresholds are the exact wire values in the domain's own
+  /// power scale and replace the agent's previous thresholds even when the
+  /// subscription is being disabled; there is no separate threshold-get or
+  /// threshold-set command in the protocol.
+  mutating func setPowercapMeasurementNotifications(
+    domain: Int, enabled: Bool, lowerThreshold: UInt32, upperThreshold: UInt32
+  ) throws(DriverError) {
+    let id = try powercapResource(domain)
+    let wire = try powercapWireDescription(domain: domain)
+    guard wire.measurementChangeNotifications || wire.measurementIntervalChangeNotifications else {
+      throw .unsupported("the powercap domain has no measurement-change notifications")
+    }
+    guard let powercap else { throw .unsupported("the platform has no powercap domains") }
+    let payloadWords = powercap.major >= 3 ? 4 : 3
+    guard let eventChannel = events, eventChannel.capacity >= payloadWords else {
+      throw .unsupported("the platform interface has no event lane for a powercap notification")
+    }
+    guard try powercapNotificationCommandImplemented(
+      PowercapWire.measurementsNotify, "subscribing to powercap measurement notifications")
+    else {
+      throw .unsupported("the platform has no powercap measurement-notification command")
+    }
+    _ = try channel.call(
+      SCMIProtocolID.powercap, PowercapWire.measurementsNotify,
+      [id, enabled ? 1 : 0, lowerThreshold, upperThreshold],
+      "subscribing to powercap measurement notifications")
+    if enabled {
+      measurementNotificationPowercapDomains.insert(domain)
+    } else {
+      measurementNotificationPowercapDomains.remove(domain)
+    }
+  }
+
+  /// Removes all powercap events already copied out of the event lane.
+  /// This is local driver state, not a platform command.
+  mutating func takePowercapEvents() -> PowercapEventDrain {
+    let drain = PowercapEventDrain(events: pendingPowercapEvents, dropped: droppedPowercapEvents)
+    pendingPowercapEvents.removeAll(keepingCapacity: false)
+    droppedPowercapEvents = 0
+    return drain
   }
 
   /// The domain's measured draw and the measurement interval it was
@@ -577,6 +956,19 @@ extension SCMIPlatform {
     let wire = try powercapWireDescription(domain: domain)
     guard wire.canMeasure else {
       throw .unsupported("the powercap domain does not measure its draw")
+    }
+    if powercap!.major >= 3 {
+      let fastchannels = try powercapFastChannels(domain: domain)
+      if let measurements = fastchannels.measurementsGet,
+        let interval = fastchannels.measurementAveragingIntervalGet
+      {
+        // Measurement is the one version-3 read fastchannel whose
+        // doorbell is legal: it is the request trigger when present.
+        try measurements.ringDoorbell()
+        return PowercapMeasurements(
+          power: try measurements.loadWord(0),
+          averagingIntervalMicroseconds: try interval.loadWord(0))
+      }
     }
     let answer = try channel.call(
       SCMIProtocolID.powercap, PowercapWire.measurementsGet, [id], atLeast: 2,

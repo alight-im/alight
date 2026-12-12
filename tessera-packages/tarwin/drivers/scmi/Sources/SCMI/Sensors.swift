@@ -556,7 +556,7 @@ extension SCMIPlatform {
       var notificationError: DriverError?
       for event in notifications {
         do throws(DriverError) {
-          if try !acceptSensorNotification(event) { channel.noteUnexpectedEvent() }
+          if try !acceptPlatformNotification(event) { channel.noteUnexpectedEvent() }
         } catch {
           if notificationError == nil { notificationError = error }
         }
@@ -720,13 +720,14 @@ extension SCMIPlatform {
 
   /// Services the event lane after its interrupt. Exactly one message is
   /// consumed because the lane is owned until released; a following message
-  /// raises a following interrupt after the platform writes it.
-  mutating func serviceSensorEvents() throws(DriverError) -> Bool {
+  /// raises a following interrupt after the platform writes it. The lane is
+  /// shared by every subscribed protocol, not only sensors.
+  mutating func serviceEvents() throws(DriverError) -> Bool {
     guard let eventChannel = events else {
       throw .unsupported("the platform interface has no agent-directed event lane")
     }
     guard let event = try eventChannel.takeEvent() else { return false }
-    if try !acceptSensorNotification(event) {
+    if try !acceptPlatformNotification(event) {
       channel.noteUnexpectedEvent()
     }
     return true

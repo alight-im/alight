@@ -443,6 +443,9 @@ final class VtdScalableTests: XCTestCase {
     machine.stuck = false
     XCTAssertTrue(d.invalidateContext(pasid: pasid, unit: unit, memory: &m, registers: &r))
     XCTAssertTrue(d.releaseContext(pasid: pasid, memory: &m))
+    XCTAssertFalse(
+      d.releaseContext(pasid: pasid, memory: &m),
+      "a vacant PASID carries no detached-context marker to release again")
     XCTAssertFalse(d.detachContext(pasid: pasid, memory: &m), "nothing bound")
     XCTAssertTrue(d.installContext(pasid: pasid, tables: tables, unit: unit, memory: &m))
     XCTAssertEqual(machine.reach(0x0500, va, write: false, pasid: pasid), 0xb000_0000)
@@ -863,7 +866,7 @@ final class VtdPageRequestServiceTests: XCTestCase {
   private func domain(processes: [UInt64]) -> SvaDomain {
     guard var domain = SvaDomain(group: 9, capacity: 8) else { fatalError("domain construction") }
     for process in processes {
-      guard case .success = domain.bind(process: process, attach: { _ in true })
+      guard case .success = bindTestProcess(&domain, process: process, attach: { _ in true })
       else { fatalError("test binding was not admitted") }
     }
     return domain

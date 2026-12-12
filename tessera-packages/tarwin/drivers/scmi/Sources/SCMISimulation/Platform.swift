@@ -49,6 +49,12 @@ public struct SimulatedSCMIClock: Equatable, Sendable {
   /// The clock's duty cycle as a percentage; nil is a clock without the
   /// version-3 extended configuration's duty-cycle type.
   public var dutyCyclePercent: UInt32?
+  /// Notification capability and this agent's subscription state. The
+  /// capability bits exist from clock protocol version 2.
+  public var rateChangeNotifications = false
+  public var rateChangeRequestedNotifications = false
+  public var rateNotificationsEnabled = false
+  public var rateRequestNotificationsEnabled = false
   /// The platform keeps the clock from this system.
   public var denied = false
   /// Every rate, enable state, parent and duty cycle the clock was given,
@@ -66,6 +72,9 @@ public struct SimulatedSCMIRegulator: Equatable, Sendable {
   public var levels: RegulatorLevels
   public var microvolts: Int64
   public var enabled = false
+  /// Version-2 attributes bit 31: whether the platform accepts the
+  /// asynchronous level-set form and completes it with a delayed response.
+  public var asynchronousLevelSet = false
   public var history: [String] = []
   public init(name: String, levels: RegulatorLevels, microvolts: Int64) {
     self.name = name
@@ -78,6 +87,12 @@ public struct SimulatedSCMIReset: Equatable, Sendable {
   public var name: String
   public var latencyMicroseconds: UInt32?
   public var asserted = false
+  /// Whether the platform can complete an autonomous reset after
+  /// answering, and whether reset-issued notifications exist. Notification
+  /// enablement is changed only by RESET_NOTIFY.
+  public var asynchronous = false
+  public var notifications = false
+  public var notificationsEnabled = false
   /// Whole resets the platform ran.
   public var pulses = 0
   public var history: [String] = []
@@ -99,6 +114,13 @@ public struct SimulatedSCMIPowerDomain: Equatable, Sendable {
   /// state itself changes when that response is published, not when the
   /// command is accepted.
   public var asynchronous = false
+  /// Notification capability and this agent's subscription state. The
+  /// capabilities are immutable platform evidence; the subscriptions are
+  /// changed only by the exact protocol commands.
+  public var stateChangeNotifications = false
+  public var stateChangeRequestedNotifications = false
+  public var stateNotificationsEnabled = false
+  public var stateRequestNotificationsEnabled = false
   public var history: [String] = []
   public init(name: String, state: UInt32 = 1 << 30) {
     self.name = name
@@ -160,9 +182,21 @@ public struct SimulatedSCMIPerformanceDomain: Equatable, Sendable {
   public var levels: [SimulatedSCMIPerformanceLevel]
   public var canSetLevel = true
   public var canSetLimits = true
+  public var levelChangeNotifications = false
+  public var limitsChangeNotifications = false
+  public var levelNotificationsEnabled = false
+  public var limitsNotificationsEnabled = false
   /// Whether the domain crosses the wire by table position; honored only
   /// when the platform's performance protocol is version 4.
   public var indexing = false
+  /// Whether the domain advertises performance fastchannels. The message
+  /// set is per-domain evidence used by both message attributes and
+  /// DESCRIBE_FASTCHANNEL; the default is all four operational messages.
+  public var fastchannels = false
+  public var fastchannelMessages: Set<UInt8> = [0x5, 0x6, 0x7, 0x8]
+  /// Whether the fastchannel descriptions carry a 32-bit doorbell. Without
+  /// one the model acts as a polling platform when simulated time advances.
+  public var fastchannelDoorbell = true
   public var rateLimitMicroseconds: UInt32 = 0
   public var sustainedFrequencyKilohertz: UInt32 = 0
   public var sustainedPerformanceLevel: UInt32 = 0
@@ -288,6 +322,31 @@ public struct SimulatedSCMIPowercapDomain: Equatable, Sendable {
   public var canSetCai = true
   /// Whether caps can be changed asynchronously, the attributes' bit 29.
   public var asynchronousCapSet = false
+  /// The domain attributes' fastchannel bit. Version 2 has cap and PAI
+  /// memory; version 3 adds CPL-addressed cap/CAI and zero-CPL
+  /// MAI/measurement memory.
+  public var fastchannels = false
+  /// Which powercap operations answer their fastchannel message attributes
+  /// and DESCRIBE_FASTCHANNEL. Version 2 uses 0x4...0x7; version 3 adds
+  /// measurements and the CAI operations.
+  public var fastchannelMessages: Set<UInt8> = [0x4, 0x5, 0x6, 0x7, 0x9, 0xe, 0xf]
+  /// Whether the set fastchannels have doorbells. Without one the model
+  /// is the polling form and applies written input when time advances.
+  public var fastchannelDoorbell = true
+  /// Notification support evidence. Version 2 encodes cap-or-PAI
+  /// notification support in bit 31 and measurement-threshold support in
+  /// bit 30. Version 3 splits the evidence into cap bit 21, CAI bit 19,
+  /// MAI bit 31, and measurement-threshold bit 30; the model exposes those
+  /// meanings directly rather than reusing the version-2 bit's name.
+  public var capChangeNotifications = false
+  public var cappingIntervalChangeNotifications = false
+  public var measurementChangeNotifications = false
+  public var measurementIntervalChangeNotifications = false
+  /// The subscriptions and thresholds this agent most recently programmed.
+  public var capNotificationsEnabled = false
+  public var measurementNotificationsEnabled = false
+  public var measurementLowerThreshold: UInt32 = 0
+  public var measurementUpperThreshold: UInt32 = 0
   public var limits: [SimulatedSCMIPowercapLimit]
   public var sustainablePower: UInt32 = 0
   public var accuracy: UInt32 = 0
@@ -362,6 +421,10 @@ public struct SimulatedSCMIConfiguration: Sendable {
   public var implementationVersion: UInt32? = 7
   public var baseVersion: UInt32 = 0x2_0000
   public var clockVersion: UInt32 = 0x3_0000
+  /// The protocol-attributes count of asynchronous clock-rate changes the
+  /// platform can have outstanding. Zero is the exact wire evidence that
+  /// only synchronous rate changes exist.
+  public var maximumPendingClockRateChanges = 0
   public var voltageVersion: UInt32 = 0x2_0000
   public var resetVersion: UInt32 = 0x3_0001
   public var powerVersion: UInt32 = 0x3_0001
@@ -373,6 +436,29 @@ public struct SimulatedSCMIConfiguration: Sendable {
   public var powerScaleMilliwatts = true
   public var powerScaleMicrowatts = false
   public var performanceDomains: [SimulatedSCMIPerformanceDomain] = []
+  /// Whether DESCRIBE_FASTCHANNEL deliberately reports a channel larger
+  /// than the operation's exact memory shape, or doorbell masks wider than
+  /// the described 32-bit doorbell. These are malformed-evidence fault
+  /// injection rather than platform configuration.
+  public var malformedFastchannelSizes = false
+  public var malformedFastchannelDoorbells = false
+  public var malformedFastchannelRateLimits = false
+  /// The preserve mask every described doorbell carries. A nonzero mask
+  /// exercises the exact read-modify-write form; bit zero overlaps the
+  /// model's set bit, so bit two is the ordinary fault-free fixture.
+  public var fastchannelDoorbellPreserveMask: UInt64 = 0
+  /// Other doorbell bits already present when the platform starts. They
+  /// let the oracle prove that preserved bits survive and every other bit
+  /// is cleared by the exact write.
+  public var fastchannelDoorbellInitialValue: UInt64 = 0
+  /// Whether GET fastchannels illegally carry doorbells. The measurement
+  /// read is the one version-3 powercap exception and is not part of this
+  /// fault.
+  public var malformedFastchannelGetDoorbells = false
+  /// Whether this composition declines to map the platform-described
+  /// fastchannel memory. The platform evidence remains exact; the driver
+  /// must keep the operations on commands.
+  public var fastchannelsUnmapped = false
   public var sensors: [SimulatedSCMISensor] = []
   public var powercapVersion: UInt32 = 0x2_0000
   public var powercapDomains: [SimulatedSCMIPowercapDomain] = []
@@ -387,6 +473,8 @@ public struct SimulatedSCMIConfiguration: Sendable {
   public var synchronousSystemPower = true
   /// Every transition the platform was asked to perform, in order.
   public var systemPowerHistory: [String] = []
+  /// Whether this agent most recently subscribed to transition requests.
+  public var systemPowerNotificationsEnabled = false
   public var clocks: [SimulatedSCMIClock] = []
   public var regulators: [SimulatedSCMIRegulator] = []
   public var resets: [SimulatedSCMIReset] = []
@@ -461,6 +549,9 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
   enum DelayedEffect: Sendable {
     case powerDomainTransition(domain: Int, state: UInt32)
     case powercapCap(domain: Int, limit: Int, cap: UInt32)
+    case clockRate(clock: Int, hertz: UInt64)
+    case regulatorLevel(regulator: Int, microvolts: Int64)
+    case resetPulse(reset: Int, state: UInt32)
   }
 
   struct EventCommand: Sendable {
@@ -475,12 +566,118 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     var publishes = true
   }
 
+  /// One fastchannel in the model's address space. `message` is the SCMI
+  /// message whose operational memory it is; powercap version 3 also keys
+  /// cap and CAI memory by concurrent power limit even though the memory
+  /// itself carries no domain or CPL header.
+  struct FastChannelKey: Hashable, Sendable {
+    var protocolID: UInt8
+    var domain: Int
+    var limit: Int
+    var message: UInt8
+  }
+
+  struct FastChannelRegion: Sendable {
+    var words: [UInt32]
+    var channelAddress: UInt64
+    var doorbellAddress: UInt64?
+    var doorbellValue: UInt64 = 0
+    var dirty = false
+
+    var channelBytes: UInt64 { UInt64(words.count * 4) }
+  }
+
+  private static func fastChannelAddress(
+    protocolID: UInt8, domain: Int, limit: Int = 0, message: UInt8, doorbell: Bool
+  ) -> UInt64 {
+    // The message number itself is the sparse ordinal, so the set and get
+    // channels of every protocol remain distinct without a direction table.
+    let ordinal = UInt64(message)
+    return (doorbell ? 0x1_0000_0000 : 0x8000_0000)
+      + UInt64(protocolID) * 0x100_0000 + UInt64(domain) * 0x1_0000
+      + UInt64(limit) * 0x1000 + ordinal * 0x20
+  }
+
+  private static func makeFastChannels(
+    _ configuration: SimulatedSCMIConfiguration
+  ) -> [FastChannelKey: FastChannelRegion] {
+    var regions: [FastChannelKey: FastChannelRegion] = [:]
+    for (domainIndex, domain) in configuration.performanceDomains.enumerated()
+    where domain.fastchannels {
+      for message in domain.fastchannelMessages {
+        let bytes: Int
+        switch message {
+        case 0x5, 0x6: bytes = 8
+        case 0x7, 0x8: bytes = 4
+        default: continue
+        }
+        let key = FastChannelKey(
+          protocolID: SCMIProtocolID.performance, domain: domainIndex, limit: 0, message: message)
+        regions[key] = FastChannelRegion(
+          words: [UInt32](repeating: 0, count: bytes / 4),
+          channelAddress: fastChannelAddress(
+            protocolID: SCMIProtocolID.performance, domain: domainIndex, limit: 0, message: message,
+            doorbell: false),
+          doorbellAddress: (domain.fastchannelDoorbell && (message == 0x5 || message == 0x7))
+            || (configuration.malformedFastchannelGetDoorbells && (message == 0x6 || message == 0x8))
+            ? fastChannelAddress(
+              protocolID: SCMIProtocolID.performance, domain: domainIndex, limit: 0, message: message,
+              doorbell: true) : nil,
+          doorbellValue: configuration.fastchannelDoorbellInitialValue)
+      }
+    }
+    let powercapVersion3 = configuration.powercapVersion >> 16 >= 3
+    for (domainIndex, domain) in configuration.powercapDomains.enumerated()
+    where domain.fastchannels {
+      for message in domain.fastchannelMessages {
+        let limits: [Int]
+        if powercapVersion3 {
+          switch message {
+          case 0x4, 0x5, 0xe, 0xf:
+            limits = Array(domain.limits.indices)
+          case 0x6, 0x7, 0x9:
+            limits = [0]
+          default:
+            continue
+          }
+        } else {
+          guard message == 0x4 || message == 0x5 || message == 0x6 || message == 0x7
+          else { continue }
+          limits = [0]
+        }
+        for limit in limits {
+          let key = FastChannelKey(
+            protocolID: SCMIProtocolID.powercap, domain: domainIndex, limit: limit,
+            message: message)
+          regions[key] = FastChannelRegion(
+            words: [0],
+            channelAddress: fastChannelAddress(
+              protocolID: SCMIProtocolID.powercap, domain: domainIndex, limit: limit,
+              message: message, doorbell: false),
+            doorbellAddress: (domain.fastchannelDoorbell
+              && (message == 0x5 || message == 0x7 || message == 0x9 || message == 0xf))
+              || (configuration.malformedFastchannelGetDoorbells
+                && (message == 0x4 || message == 0x6 || message == 0xe))
+              ? fastChannelAddress(
+                protocolID: SCMIProtocolID.powercap, domain: domainIndex, limit: limit,
+                message: message, doorbell: true) : nil,
+            doorbellValue: configuration.fastchannelDoorbellInitialValue)
+        }
+      }
+    }
+    return regions
+  }
+
   struct State: Sendable {
     var configuration: SimulatedSCMIConfiguration
     var area: [UInt32]
     var eventArea: [UInt32]
     var pending: Command?
     var pendingEvent: EventCommand?
+    /// Operational fastchannel memory by protocol, domain, CPL selector
+    /// and message. These regions are outside the command area and never
+    /// count as commands.
+    var fastChannels: [FastChannelKey: FastChannelRegion]
     /// Events back-pressured behind the one the lane is currently unable
     /// to publish. Platform notifications and delayed responses share the
     /// one agent-directed area, so their order is the platform's order.
@@ -500,6 +697,12 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     var eventInterrupts = 0
     var delayedResponses = 0
     var sensorNotifications = 0
+    var powercapNotifications = 0
+    var systemPowerNotifications = 0
+    var powerDomainNotifications = 0
+    var performanceNotifications = 0
+    var clockNotifications = 0
+    var resetNotifications = 0
     var removed = false
     var faults: [SimulatedSCMIFault] = []
     var findings: [String] = []
@@ -508,6 +711,7 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     var commands: [(UInt8, UInt8)] = []
     var commandParameters: [[UInt32]] = []
     var accesses = 0
+    var fastChannelAccesses = 0
   }
   fileprivate let state: Mutex<State>
   public let byteCount: UInt64
@@ -517,7 +721,11 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     var area = [UInt32](repeating: 0, count: Int(configuration.areaBytes / 4))
     if area.count > 1 { area[1] = 1 }  // The area starts out the agent's.
     let eventArea = [UInt32](repeating: 0, count: Int(configuration.eventAreaBytes / 4))
-    state = Mutex(State(configuration: configuration, area: area, eventArea: eventArea))
+    state = Mutex(
+      State(
+        configuration: configuration, area: area, eventArea: eventArea,
+        fastChannels: Self.makeFastChannels(configuration)))
+    state.withLock { Self.synchronizeFastChannels(&$0) }
   }
 
   // MARK: The test's side
@@ -534,6 +742,14 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
   public var delayedResponses: Int { state.withLock { $0.delayedResponses } }
   /// Sensor notifications the platform published.
   public var sensorNotifications: Int { state.withLock { $0.sensorNotifications } }
+  /// Powercap notifications the platform published.
+  public var powercapNotifications: Int { state.withLock { $0.powercapNotifications } }
+  /// System-power notifications the platform published.
+  public var systemPowerNotifications: Int { state.withLock { $0.systemPowerNotifications } }
+  public var powerDomainNotifications: Int { state.withLock { $0.powerDomainNotifications } }
+  public var performanceNotifications: Int { state.withLock { $0.performanceNotifications } }
+  public var clockNotifications: Int { state.withLock { $0.clockNotifications } }
+  public var resetNotifications: Int { state.withLock { $0.resetNotifications } }
   public var hasEventChannel: Bool { state.withLock { $0.configuration.hasEventChannel } }
   /// The agent-directed shared-memory area. It is a separate object because
   /// the two sides' ownership direction is the command area's opposite.
@@ -571,6 +787,9 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
   public var systemPowerState: UInt32 { state.withLock { $0.configuration.systemPowerState } }
   public var systemPowerHistory: [String] {
     state.withLock { $0.configuration.systemPowerHistory }
+  }
+  public var systemPowerNotificationsEnabled: Bool {
+    state.withLock { $0.configuration.systemPowerNotificationsEnabled }
   }
 
   /// Makes the platform emit one sensor notification exactly as supplied.
@@ -621,6 +840,412 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     }
   }
 
+  /// Makes the platform emit one powercap notification exactly as
+  /// supplied. The convenience emitters build correct version-dependent
+  /// payloads; this raw form lets a test model malformed evidence.
+  public func emitPowercapNotification(message: UInt8, payload: [UInt32]) {
+    state.withLock { state in
+      Self.queueEvent(
+        &state, protocolID: SCMIProtocolID.powercap, message: message, payload: payload,
+        at: state.nanoseconds)
+    }
+  }
+
+  /// Makes the platform emit a cap-or-interval change notification using
+  /// the domain's current cap and interval. Protocol version 2 omits the
+  /// CPL word; version 3 carries it exactly.
+  public func emitPowercapCapChange(domain: Int, limit: Int = 0, agent: UInt32 = 0) {
+    state.withLock { state in
+      guard state.configuration.powercapDomains.indices.contains(domain),
+        state.configuration.powercapDomains[domain].limits.indices.contains(limit)
+      else {
+        state.findings.append("cap notification for a powercap resource the model does not have")
+        return
+      }
+      let powercapDomain = state.configuration.powercapDomains[domain]
+      let resource = powercapDomain.limits[limit]
+      // Version 2's notification carries the domain's one PAI. Version 3
+      // carries the CPL's own CAI; the two are separate state there.
+      let interval = state.configuration.powercapVersion >> 16 >= 3 ? resource.cai : powercapDomain.mai
+      var payload = [agent, UInt32(domain), resource.cap, interval]
+      if state.configuration.powercapVersion >> 16 >= 3 { payload.append(UInt32(limit)) }
+      Self.queueEvent(
+        &state, protocolID: SCMIProtocolID.powercap, message: 0, payload: payload,
+        at: state.nanoseconds)
+    }
+  }
+
+  /// Makes the platform emit one system-power notification exactly as
+  /// supplied. The convenience emitter builds the correct four-word shape;
+  /// this raw form lets a test model malformed evidence.
+  public func emitSystemPowerNotification(payload: [UInt32]) {
+    state.withLock { state in
+      Self.queueEvent(
+        &state, protocolID: SCMIProtocolID.systemPower, message: 0, payload: payload,
+        at: state.nanoseconds)
+    }
+  }
+
+  /// Makes the platform emit a system-power transition notification. The
+  /// timeout is zero except where the test explicitly models a graceful
+  /// shutdown deadline.
+  public func emitSystemPowerTransition(
+    _ systemState: UInt32, graceful: Bool, agent: UInt32 = 0, timeoutMilliseconds: UInt32 = 0
+  ) {
+    emitSystemPowerNotification(
+      payload: [agent, graceful ? 1 : 0, systemState, timeoutMilliseconds])
+  }
+
+  /// Makes the platform emit a measurement-change notification using the
+  /// domain's current draw and measurement interval. Protocol version 2
+  /// omits the interval word; version 3 carries it exactly.
+  public func emitPowercapMeasurementChange(domain: Int, agent: UInt32 = 0) {
+    state.withLock { state in
+      guard state.configuration.powercapDomains.indices.contains(domain) else {
+        state.findings.append("measurement notification for a powercap domain the model does not have")
+        return
+      }
+      let resource = state.configuration.powercapDomains[domain]
+      var payload = [agent, UInt32(domain), resource.power]
+      if state.configuration.powercapVersion >> 16 >= 3 { payload.append(resource.mai) }
+      Self.queueEvent(
+        &state, protocolID: SCMIProtocolID.powercap, message: 1, payload: payload,
+        at: state.nanoseconds)
+    }
+  }
+
+  /// Makes the platform emit one clock notification exactly as supplied.
+  /// Message zero is a completed rate change and message one a requested
+  /// rate change.
+  public func emitClockNotification(message: UInt8, payload: [UInt32]) {
+    state.withLock { state in
+      Self.queueEvent(
+        &state, protocolID: SCMIProtocolID.clock, message: message, payload: payload,
+        at: state.nanoseconds)
+    }
+  }
+
+  /// Makes the platform emit the clock's current completed rate.
+  public func emitClockRateChange(clock: Int, agent: UInt32 = 0) {
+    state.withLock { state in
+      guard state.configuration.clocks.indices.contains(clock) else {
+        state.findings.append("clock notification for a clock the model does not have")
+        return
+      }
+      let hertz = state.configuration.clocks[clock].hertz
+      Self.queueEvent(
+        &state, protocolID: SCMIProtocolID.clock, message: 0,
+        payload: [agent, UInt32(clock), UInt32(truncatingIfNeeded: hertz), UInt32(hertz >> 32)],
+        at: state.nanoseconds)
+    }
+  }
+
+  /// Makes the platform emit another entity's requested rate. It need not
+  /// be a rate the clock can synthesize: this is coordination evidence
+  /// before the platform accepts or rejects the request.
+  public func emitClockRateChangeRequest(clock: Int, hertz: UInt64, agent: UInt32 = 0) {
+    emitClockNotification(
+      message: 1,
+      payload: [agent, UInt32(clock), UInt32(truncatingIfNeeded: hertz), UInt32(hertz >> 32)])
+  }
+
+  /// Makes the platform emit one reset notification exactly as supplied.
+  public func emitResetNotification(payload: [UInt32]) {
+    state.withLock { state in
+      Self.queueEvent(
+        &state, protocolID: SCMIProtocolID.reset, message: 0, payload: payload,
+        at: state.nanoseconds)
+    }
+  }
+
+  /// Makes the platform emit evidence that an entity reset the domain.
+  public func emitResetIssued(reset: Int, state resetState: UInt32 = 0, agent: UInt32 = 0) {
+    emitResetNotification(payload: [agent, UInt32(reset), resetState])
+  }
+
+  /// Makes the platform emit one power-domain notification exactly as
+  /// supplied. Message zero is a completed transition and message one a
+  /// request another agent made.
+  public func emitPowerDomainNotification(message: UInt8, payload: [UInt32]) {
+    state.withLock { state in
+      Self.queueEvent(
+        &state, protocolID: SCMIProtocolID.powerDomain, message: message, payload: payload,
+        at: state.nanoseconds)
+    }
+  }
+
+  /// Makes the platform emit the domain's completed transition evidence.
+  public func emitPowerDomainStateChange(
+    domain: Int, state newState: UInt32? = nil, agent: UInt32 = 0
+  ) {
+    state.withLock { state in
+      guard state.configuration.domains.indices.contains(domain) else {
+        state.findings.append("power notification for a domain the model does not have")
+        return
+      }
+      let wireState = newState ?? state.configuration.domains[domain].state
+      Self.queueEvent(
+        &state, protocolID: SCMIProtocolID.powerDomain, message: 0,
+        payload: [agent, UInt32(domain), wireState], at: state.nanoseconds)
+    }
+  }
+
+  /// Makes the platform emit another agent's requested transition.
+  public func emitPowerDomainStateChangeRequest(
+    domain: Int, requestedState: UInt32, agent: UInt32 = 0
+  ) {
+    emitPowerDomainNotification(message: 1, payload: [agent, UInt32(domain), requestedState])
+  }
+
+  /// Makes the platform emit one performance notification exactly as
+  /// supplied. Message zero is limits and message one is level.
+  public func emitPerformanceNotification(message: UInt8, payload: [UInt32]) {
+    state.withLock { state in
+      Self.queueEvent(
+        &state, protocolID: SCMIProtocolID.performance, message: message, payload: payload,
+        at: state.nanoseconds)
+    }
+  }
+
+  /// The performance level as the domain's negotiated wire carries it.
+  /// Zero remains zero only for limit sentinel use; level zero itself is
+  /// translated when it is a real indexed table entry.
+  private static func performanceWireLevel(
+    _ domain: SimulatedSCMIPerformanceDomain, level: UInt32, indexed: Bool,
+    zeroIsSentinel: Bool = true
+  ) -> UInt32 {
+    guard indexed, !zeroIsSentinel || level != 0 else { return level }
+    return domain.levels.first { $0.level == level }?.index ?? level
+  }
+
+  /// Publishes the model's current level and limits into the get
+  /// fastchannels. Set channels are agent-owned inputs and are never
+  /// overwritten by this synchronization.
+  private static func synchronizePerformanceFastChannels(_ state: inout State) {
+    for (key, region) in state.fastChannels {
+      guard key.protocolID == SCMIProtocolID.performance,
+        state.configuration.performanceDomains.indices.contains(key.domain)
+      else { continue }
+      let domain = state.configuration.performanceDomains[key.domain]
+      let indexed = domain.indexing && state.configuration.performanceVersion >> 16 >= 4
+      var region = region
+      switch key.message {
+      case 0x6:
+        guard region.words.count == 2 else { continue }
+        region.words[0] = performanceWireLevel(
+          domain, level: domain.upperLimit, indexed: indexed, zeroIsSentinel: true)
+        region.words[1] = performanceWireLevel(
+          domain, level: domain.lowerLimit, indexed: indexed, zeroIsSentinel: true)
+      case 0x8:
+        guard region.words.count == 1 else { continue }
+        region.words[0] = performanceWireLevel(
+          domain, level: domain.currentLevel, indexed: indexed, zeroIsSentinel: false)
+      default:
+        continue
+      }
+      state.fastChannels[key] = region
+    }
+  }
+
+  /// Publishes version-2 powercap state into the get fastchannels. Set
+  /// channels are agent-owned inputs and are never overwritten.
+  private static func synchronizePowercapFastChannels(_ state: inout State) {
+    for (key, region) in state.fastChannels {
+      guard key.protocolID == SCMIProtocolID.powercap,
+        state.configuration.powercapDomains.indices.contains(key.domain),
+        region.words.count == 1
+      else { continue }
+      let domain = state.configuration.powercapDomains[key.domain]
+      var region = region
+      switch key.message {
+      case 0x4:
+        guard domain.limits.indices.contains(key.limit) else { continue }
+        region.words[0] = domain.limits[key.limit].cap
+      case 0x6:
+        region.words[0] = domain.mai
+      case 0x9:
+        region.words[0] = domain.power
+      case 0xe:
+        guard domain.limits.indices.contains(key.limit) else { continue }
+        region.words[0] = domain.limits[key.limit].cai
+      default:
+        continue
+      }
+      state.fastChannels[key] = region
+    }
+  }
+
+  private static func synchronizeFastChannels(_ state: inout State) {
+    synchronizePerformanceFastChannels(&state)
+    synchronizePowercapFastChannels(&state)
+  }
+
+  /// The level a performance wire selector means, or nil when the domain's
+  /// immutable table does not contain it. Unlike limits, a level selector
+  /// of zero is an ordinary level when the table contains zero.
+  private static func performanceLevel(
+    fromWire wire: UInt32, domain: SimulatedSCMIPerformanceDomain, indexed: Bool
+  ) -> UInt32? {
+    if indexed {
+      return domain.levels.first { $0.index == wire }?.level
+    }
+    return domain.levels.contains { $0.level == wire } ? wire : nil
+  }
+
+  private static func performanceLimit(
+    fromWire wire: UInt32, domain: SimulatedSCMIPerformanceDomain, indexed: Bool
+  ) -> UInt32? {
+    wire == 0 ? 0 : performanceLevel(fromWire: wire, domain: domain, indexed: indexed)
+  }
+
+  /// Applies one version-2 powercap set fastchannel. The transport has no
+  /// status answer, so input outside the exact immutable bounds is ignored
+  /// and recorded rather than being approximated.
+  private static func applyPowercapFastChannel(_ state: inout State, key: FastChannelKey) {
+    guard let region = state.fastChannels[key],
+      state.configuration.powercapDomains.indices.contains(key.domain),
+      region.words.count == 1
+    else { return }
+    let domain = state.configuration.powercapDomains[key.domain]
+    let value = region.words[0]
+    let version3 = state.configuration.powercapVersion >> 16 >= 3
+    switch key.message {
+    case 0x5:
+      guard domain.limits.indices.contains(key.limit) else { return }
+      let limit = domain.limits[key.limit]
+      let capCanBeSet = domain.limits.count == 1 ? domain.canSetCap : limit.canSetCap
+      guard capCanBeSet,
+        value == 0 || value >= limit.minimumPowerCap && value <= limit.maximumPowerCap
+      else {
+        state.findings.append("powercap cap fastchannel input the domain cannot represent")
+        return
+      }
+      state.configuration.powercapDomains[key.domain].limits[key.limit].cap = value
+      state.configuration.powercapDomains[key.domain].history.append(
+        (key.limit == 0 ? "cap" : "cpl\(key.limit) cap") + " \(value)")
+    case 0x7:
+      guard domain.canSetMai,
+        value != 0, value >= domain.minimumMai, value <= domain.maximumMai
+      else {
+        state.findings.append("powercap interval fastchannel input the domain cannot represent")
+        return
+      }
+      state.configuration.powercapDomains[key.domain].mai = value
+      state.configuration.powercapDomains[key.domain].history.append(
+        (version3 ? "mai" : "pai") + " \(value)")
+    case 0x9:
+      // Measurement has no input payload. Its optional doorbell is the
+      // request trigger; the model keeps measured power visible in the
+      // channel, so ringing it is exactly a refresh with no extra state.
+      break
+    case 0xf:
+      guard version3, domain.limits.indices.contains(key.limit) else { return }
+      let limit = domain.limits[key.limit]
+      guard domain.canSetCai,
+        value != 0, value >= limit.minimumCai, value <= limit.maximumCai
+      else {
+        state.findings.append("powercap capping-interval fastchannel input the domain cannot represent")
+        return
+      }
+      state.configuration.powercapDomains[key.domain].limits[key.limit].cai = value
+      state.configuration.powercapDomains[key.domain].history.append(
+        (key.limit == 0 ? "cai" : "cpl\(key.limit) cai") + " \(value)")
+    default:
+      state.findings.append("doorbell for a read-only powercap fastchannel")
+      return
+    }
+    synchronizePowercapFastChannels(&state)
+  }
+
+  /// Applies one set fastchannel's input. The transport has no status or
+  /// completion answer, so input the immutable table cannot represent is
+  /// ignored and recorded as device-hostile agent behavior rather than
+  /// being approximated.
+  private static func applyFastChannel(_ state: inout State, key: FastChannelKey) {
+    if key.protocolID == SCMIProtocolID.powercap {
+      applyPowercapFastChannel(&state, key: key)
+      return
+    }
+    guard key.protocolID == SCMIProtocolID.performance,
+      let region = state.fastChannels[key],
+      state.configuration.performanceDomains.indices.contains(key.domain)
+    else { return }
+    let domain = state.configuration.performanceDomains[key.domain]
+    let indexed = domain.indexing && state.configuration.performanceVersion >> 16 >= 4
+    switch key.message {
+    case 0x5:
+      guard region.words.count == 2,
+        let upper = performanceLimit(fromWire: region.words[0], domain: domain, indexed: indexed),
+        let lower = performanceLimit(fromWire: region.words[1], domain: domain, indexed: indexed),
+        upper == 0 || lower == 0 || upper >= lower
+      else {
+        state.findings.append("performance limits fastchannel input the domain cannot represent")
+        return
+      }
+      state.configuration.performanceDomains[key.domain].upperLimit = upper
+      state.configuration.performanceDomains[key.domain].lowerLimit = lower
+      state.configuration.performanceDomains[key.domain].history.append("limits \(lower)...\(upper)")
+    case 0x7:
+      guard region.words.count == 1,
+        let level = performanceLevel(fromWire: region.words[0], domain: domain, indexed: indexed)
+      else {
+        state.findings.append("performance level fastchannel input the domain cannot represent")
+        return
+      }
+      state.configuration.performanceDomains[key.domain].currentLevel = level
+      state.configuration.performanceDomains[key.domain].history.append("level \(level)")
+    default:
+      state.findings.append("doorbell for a read-only performance fastchannel")
+      return
+    }
+    synchronizePerformanceFastChannels(&state)
+  }
+
+  /// Polling fastchannels are examined when platform time advances. A
+  /// doorbell fastchannel has already been applied by its doorbell write.
+  private static func finishFastChannels(_ state: inout State) {
+    for (key, region) in state.fastChannels where region.dirty {
+      state.fastChannels[key]?.dirty = false
+      applyFastChannel(&state, key: key)
+    }
+  }
+
+  /// Makes the platform emit the domain's current limits, translated to
+  /// the indexed wire when version 4 uses one.
+  public func emitPerformanceLimitsChange(domain: Int, agent: UInt32 = 0) {
+    state.withLock { state in
+      guard state.configuration.performanceDomains.indices.contains(domain) else {
+        state.findings.append("performance limits notification for a domain the model does not have")
+        return
+      }
+      let resource = state.configuration.performanceDomains[domain]
+      let indexed = resource.indexing && state.configuration.performanceVersion >> 16 >= 4
+      let upper = Self.performanceWireLevel(resource, level: resource.upperLimit, indexed: indexed)
+      let lower = Self.performanceWireLevel(resource, level: resource.lowerLimit, indexed: indexed)
+      Self.queueEvent(
+        &state, protocolID: SCMIProtocolID.performance, message: 0,
+        payload: [agent, UInt32(domain), upper, lower], at: state.nanoseconds)
+    }
+  }
+
+  /// Makes the platform emit the domain's current level, translated to
+  /// the indexed wire when version 4 uses one.
+  public func emitPerformanceLevelChange(domain: Int, agent: UInt32 = 0) {
+    state.withLock { state in
+      guard state.configuration.performanceDomains.indices.contains(domain) else {
+        state.findings.append("performance level notification for a domain the model does not have")
+        return
+      }
+      let resource = state.configuration.performanceDomains[domain]
+      let indexed = resource.indexing && state.configuration.performanceVersion >> 16 >= 4
+      let level = Self.performanceWireLevel(
+        resource, level: resource.currentLevel, indexed: indexed, zeroIsSentinel: false)
+      Self.queueEvent(
+        &state, protocolID: SCMIProtocolID.performance, message: 1,
+        payload: [agent, UInt32(domain), level], at: state.nanoseconds)
+    }
+  }
+
   /// The platform is gone: the area and the doorbell fail.
   public func remove() { state.withLock { $0.removed = true } }
   public func inject(_ fault: SimulatedSCMIFault) { state.withLock { $0.faults.append(fault) } }
@@ -631,13 +1256,122 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
   /// Something other than the driver changes a resource (firmware, another
   /// agent).
   public func change(_ body: (inout SimulatedSCMIConfiguration) -> Void) {
-    state.withLock { body(&$0.configuration) }
+    state.withLock { state in
+      body(&state.configuration)
+      Self.synchronizeFastChannels(&state)
+    }
   }
 
   public func advance(nanoseconds: UInt64) {
     state.withLock { state in
       state.nanoseconds &+= nanoseconds
       Self.finish(&state)
+    }
+  }
+
+  // MARK: Fastchannel memory
+
+  /// The mapped memory object for one platform-described fastchannel or
+  /// doorbell address. Addresses exist only when the model's domain
+  /// configuration advertises the corresponding message.
+  public func fastChannelMemory(
+    address: UInt64, byteCount: UInt64
+  ) -> (any MmioRegisterBackend)? {
+    state.withLock { state in
+      guard !state.configuration.fastchannelsUnmapped else { return nil }
+      for (key, region) in state.fastChannels {
+        if region.channelAddress == address, region.channelBytes == byteCount {
+          return SimulatedSCMIFastChannelMemory(
+            owner: self, key: key, doorbell: false, byteCount: byteCount)
+        }
+        if region.doorbellAddress == address, byteCount == 4 {
+          return SimulatedSCMIFastChannelMemory(
+            owner: self, key: key, doorbell: true, byteCount: byteCount)
+        }
+      }
+      return nil
+    }
+  }
+
+  /// One doorbell's current raw value, for exact mask evidence in tests.
+  public func fastChannelDoorbellValue(
+    protocolID: UInt8, domain: Int, limit: Int = 0, message: UInt8
+  ) -> UInt64? {
+    state.withLock {
+      $0.fastChannels[
+        FastChannelKey(protocolID: protocolID, domain: domain, limit: limit, message: message)
+      ]?.doorbellValue
+    }
+  }
+
+  /// Accesses of operational fastchannel memory, including doorbells.
+  /// These are deliberately separate from command-area accesses: one
+  /// fastchannel operation is not a protocol command.
+  public var fastChannelAccesses: Int { state.withLock { $0.fastChannelAccesses } }
+
+  fileprivate func loadFastChannel(
+    key: FastChannelKey, doorbell: Bool, offset: UInt64, width: MmioAccessWidth
+  ) -> Result<UInt64, DriverError> {
+    state.withLock { state in
+      guard !state.removed else { return .failure(.deviceRemoved) }
+      state.fastChannelAccesses += 1
+      guard let region = state.fastChannels[key] else { return .failure(.deviceRemoved) }
+      if doorbell {
+        guard width == .u32, offset == 0 else {
+          state.findings.append("fastchannel doorbell load of \(width) at \(offset)")
+          return .failure(.invalidRequest("not in the fastchannel doorbell"))
+        }
+        return .success(region.doorbellValue)
+      }
+      guard width == .u32, offset % 4 == 0, offset / 4 < UInt64(region.words.count) else {
+        state.findings.append("fastchannel load of \(width) at \(offset)")
+        return .failure(.invalidRequest("not in the fastchannel"))
+      }
+      return .success(UInt64(region.words[Int(offset / 4)]))
+    }
+  }
+
+  fileprivate func storeFastChannel(
+    key: FastChannelKey, doorbell: Bool, offset: UInt64, width: MmioAccessWidth, value: UInt64
+  ) -> Result<Void, DriverError> {
+    state.withLock { state in
+      guard !state.removed else { return .failure(.deviceRemoved) }
+      state.fastChannelAccesses += 1
+      guard var region = state.fastChannels[key] else { return .failure(.deviceRemoved) }
+      if doorbell {
+        guard width == .u32, offset == 0 else {
+          state.findings.append("fastchannel doorbell store of \(width) at \(offset)")
+          return .failure(.invalidRequest("not in the fastchannel doorbell"))
+        }
+        region.doorbellValue = value
+        state.fastChannels[key] = region
+        if value & 1 == 1 {
+          Self.applyFastChannel(&state, key: key)
+        } else {
+          state.findings.append("fastchannel doorbell store without the described set bit")
+        }
+        return .success(())
+      }
+      guard width == .u32, offset % 4 == 0, offset / 4 < UInt64(region.words.count) else {
+        state.findings.append("fastchannel store of \(width) at \(offset)")
+        return .failure(.invalidRequest("not in the fastchannel"))
+      }
+      let readOnly =
+        key.protocolID == SCMIProtocolID.performance
+        ? key.message == 0x6 || key.message == 0x8
+        : key.protocolID == SCMIProtocolID.powercap
+          && (key.message == 0x4 || key.message == 0x6 || key.message == 0x9 || key.message == 0xe)
+      if readOnly {
+        state.findings.append("store into a read-only fastchannel")
+      }
+      region.words[Int(offset / 4)] = UInt32(truncatingIfNeeded: value)
+      if region.doorbellAddress == nil,
+        key.message == 0x5 || key.message == 0x7 || key.message == 0xf
+      {
+        region.dirty = true
+      }
+      state.fastChannels[key] = region
+      return .success(())
     }
   }
 
@@ -755,6 +1489,12 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
             && (parameters?[0] ?? 0) & 1 != 0)
           || (id == SCMIProtocolID.powercap && message == 0x5
             && (powercapFlags ?? 0) & 2 != 0 && (powercapFlags ?? 0) & 1 == 0)
+          || (id == SCMIProtocolID.clock && message == 0x5
+            && (parameters?.first ?? 0) & 1 != 0 && (parameters?.first ?? 0) & 2 == 0)
+          || (id == SCMIProtocolID.voltage && message == 0x7
+            && (parameters?.count ?? 0) > 1 && (parameters?[1] ?? 0) & 1 != 0)
+          || (id == SCMIProtocolID.reset && message == 0x4
+            && (parameters?.count ?? 0) > 1 && ((parameters?[1] ?? 0) & 5) == 5)
         let first = state.faults[0]
         let delayedFault: Bool
         switch first {
@@ -780,16 +1520,17 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     }
   }
 
-  /// Queues one platform-initiated sensor notification. The lane's single
+  /// Queues one platform-initiated notification. The lane's single
   /// shared-memory slot means FIFO back-pressure rather than overwrite.
   private static func queueEvent(
-    _ state: inout State, message: UInt8, payload: [UInt32], at due: UInt64
+    _ state: inout State, protocolID: UInt8 = SCMIProtocolID.sensor, message: UInt8,
+    payload: [UInt32], at due: UInt64
   ) {
     guard state.configuration.hasEventChannel, payload.count <= state.eventArea.count - 7 else {
       state.findings.append("the model's notification does not fit the event lane")
       return
     }
-    let header = UInt32(message) | UInt32(SCMIProtocolID.sensor) << 10 | UInt32(3) << 8
+    let header = UInt32(message) | UInt32(protocolID) << 10 | UInt32(3) << 8
     let event = EventCommand(header: header, payload: payload, due: due, fault: nil, effect: nil)
     if state.pendingEvent == nil {
       state.pendingEvent = event
@@ -812,7 +1553,23 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       state.configuration.powercapDomains[domain].limits[limit].cap = cap
       state.configuration.powercapDomains[domain].history.append(
         (limit == 0 ? "cap" : "cpl\(limit) cap") + " \(cap)")
+    case .clockRate(let clock, let hertz):
+      state.configuration.clocks[clock].hertz = hertz
+      state.configuration.clocks[clock].history.append("\(hertz) Hz")
+    case .regulatorLevel(let regulator, let microvolts):
+      state.configuration.regulators[regulator].microvolts = microvolts
+      state.configuration.regulators[regulator].history.append("\(microvolts) uV")
+    case .resetPulse(let reset, let resetState):
+      state.configuration.resets[reset].pulses += 1
+      state.configuration.resets[reset].asserted = false
+      state.configuration.resets[reset].history.append("pulse")
+      if state.configuration.resets[reset].notificationsEnabled {
+        queueEvent(
+          &state, protocolID: SCMIProtocolID.reset, message: 0,
+          payload: [0, UInt32(reset), resetState], at: state.nanoseconds)
+      }
     }
+    synchronizePowercapFastChannels(&state)
   }
 
   /// Completes silent asynchronous operations waiting behind lane traffic.
@@ -871,8 +1628,20 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       state.delayedResponseInFlight = false
       state.delayedResponses += 1
       if let effect = event.effect { applyDelayedEffect(&state, effect, payload: payload) }
-    } else {
+    } else if UInt8(truncatingIfNeeded: header >> 10) == SCMIProtocolID.sensor {
       state.sensorNotifications += 1
+    } else if UInt8(truncatingIfNeeded: header >> 10) == SCMIProtocolID.powercap {
+      state.powercapNotifications += 1
+    } else if UInt8(truncatingIfNeeded: header >> 10) == SCMIProtocolID.systemPower {
+      state.systemPowerNotifications += 1
+    } else if UInt8(truncatingIfNeeded: header >> 10) == SCMIProtocolID.powerDomain {
+      state.powerDomainNotifications += 1
+    } else if UInt8(truncatingIfNeeded: header >> 10) == SCMIProtocolID.performance {
+      state.performanceNotifications += 1
+    } else if UInt8(truncatingIfNeeded: header >> 10) == SCMIProtocolID.clock {
+      state.clockNotifications += 1
+    } else if UInt8(truncatingIfNeeded: header >> 10) == SCMIProtocolID.reset {
+      state.resetNotifications += 1
     }
     if !state.queuedEvents.isEmpty {
       state.pendingEvent = state.queuedEvents.removeFirst()
@@ -881,6 +1650,7 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
 
   /// Answers the command in flight when its time has come.
   private static func finish(_ state: inout State) {
+    finishFastChannels(&state)
     finishEvent(&state)
     guard let command = state.pending, command.fault != .silent,
       state.nanoseconds >= command.due
@@ -894,6 +1664,7 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     var delayedPayload: [UInt32]?
     var delayedEffect: DelayedEffect?
     var delayedPublishes = true
+    var resetNotification: [UInt32]?
     if let parameters = command.parameters {
       let powercapFlags =
         parameters.count == 3 ? parameters[1] : parameters.count == 4 ? parameters[2] : 0
@@ -903,6 +1674,12 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
         || (id == SCMIProtocolID.powerDomain && message == 0x4 && parameters.count == 3
           && parameters[0] & 1 != 0)
         || (id == SCMIProtocolID.powercap && message == 0x5 && powercapFlags & 2 != 0)
+        || (id == SCMIProtocolID.clock && message == 0x5 && parameters.count == 4
+          && parameters[0] & 1 != 0)
+        || (id == SCMIProtocolID.voltage && message == 0x7 && parameters.count == 3
+          && parameters[1] & 1 != 0)
+        || (id == SCMIProtocolID.reset && message == 0x4 && parameters.count == 3
+          && (parameters[1] & 5) == 5)
       switch command.fault {
       case .busy?: answer = [status(-6)]
       case .status(let code)?: answer = [status(code)]
@@ -917,13 +1694,17 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
           answer = run(
             &state.configuration, room: state.area.count - 7, findings: &state.findings, id,
             message, parameters, endless: command.fault == .endlessList, delayed: &delayedPayload,
-            delayedEffect: &delayedEffect, delayedPublishes: &delayedPublishes)
+            delayedEffect: &delayedEffect, delayedPublishes: &delayedPublishes,
+            resetNotification: &resetNotification, fastChannels: state.fastChannels)
         }
       }
     } else {
       answer = [status(-10)]
     }
     if delayedPayload == nil { delayedEffect = nil }
+    if id == SCMIProtocolID.performance || id == SCMIProtocolID.powercap {
+      Self.synchronizeFastChannels(&state)
+    }
     let room = state.area.count - 7
     if answer.count > room {
       state.findings.append("the model's answer does not fit the area")
@@ -971,6 +1752,11 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
         state.silentEvents.append(event)
       }
       finishEvent(&state)
+    }
+    if let resetNotification {
+      queueEvent(
+        &state, protocolID: SCMIProtocolID.reset, message: 0, payload: resetNotification,
+        at: state.nanoseconds)
     }
   }
 
@@ -1180,7 +1966,8 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     _ configuration: inout SimulatedSCMIConfiguration, room: Int, findings: inout [String],
     _ id: UInt8, _ message: UInt8, _ parameters: [UInt32], endless: Bool,
     delayed: inout [UInt32]?, delayedEffect: inout DelayedEffect?,
-    delayedPublishes: inout Bool
+    delayedPublishes: inout Bool, resetNotification: inout [UInt32]?,
+    fastChannels: [FastChannelKey: FastChannelRegion]
   ) -> [UInt32] {
     let perAnswer = configuration.entriesPerAnswer
     func expects(_ count: Int) -> Bool {
@@ -1258,10 +2045,29 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       }
       return [0, UInt32(count)] + values
 
+    case (SCMIProtocolID.clock, 0x2):
+      guard expects(1) else { return [status(-10)] }
+      let supported: Bool
+      switch parameters[0] {
+      case 0x9:
+        supported = configuration.clocks.contains(where: { $0.rateChangeNotifications })
+      case 0xa:
+        supported = configuration.clocks.contains(where: { $0.rateChangeRequestedNotifications })
+      default:
+        supported = false
+      }
+      return supported && configuration.clockVersion >> 16 >= 2 && configuration.hasEventChannel
+        ? [0, 0] : [status(-4)]
     case (SCMIProtocolID.clock, 0x0):
       return expects(0) ? [0, configuration.clockVersion] : [status(-10)]
     case (SCMIProtocolID.clock, 0x1):
-      return expects(0) ? [0, UInt32(configuration.clocks.count)] : [status(-10)]
+      return expects(0)
+        ? [
+          0,
+          UInt32(configuration.clocks.count)
+            | UInt32(configuration.maximumPendingClockRateChanges) << 16,
+        ]
+        : [status(-10)]
     case (SCMIProtocolID.clock, 0x3), (SCMIProtocolID.clock, 0x4), (SCMIProtocolID.clock, 0x6),
       (SCMIProtocolID.clock, 0x8):
       guard expects(message == 0x4 ? 2 : 1) else { return [status(-10)] }
@@ -1279,7 +2085,10 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
           0,
           (clock.enabled ? 1 : 0) | (restricted ? 1 << 1 : 0)
             | (extended ? 1 << 27 : 0) | (topology ? 1 << 28 : 0)
-            | (long ? 1 << 29 : 0) | clock.attributeReservedBits,
+            | (long ? 1 << 29 : 0)
+            | (major >= 2 && clock.rateChangeRequestedNotifications ? 1 << 30 : 0)
+            | (major >= 2 && clock.rateChangeNotifications ? 1 << 31 : 0)
+            | clock.attributeReservedBits,
         ] + shortName(clock.name) + (major >= 2 ? [clock.enableDelayMicroseconds ?? 0] : [])
       case 0x4:
         switch clock.rates {
@@ -1299,6 +2108,26 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
         guard major >= 2 else { return [status(-1)] }
         return [0, 0] + words(clock.name, count: 16)
       }
+    case (SCMIProtocolID.clock, 0x9), (SCMIProtocolID.clock, 0xa):
+      guard configuration.clockVersion >> 16 >= 2 else { return [status(-1)] }
+      guard expects(2) else { return [status(-10)] }
+      guard parameters[0] < configuration.clocks.count else { return [status(-4)] }
+      guard parameters[1] <= 1 else { return [status(-2)] }
+      guard configuration.hasEventChannel else { return [status(-1)] }
+      let index = Int(parameters[0])
+      guard !configuration.clocks[index].denied else { return [status(-3)] }
+      let enabled = parameters[1] == 1
+      if message == 0x9 {
+        guard configuration.clocks[index].rateChangeNotifications else { return [status(-1)] }
+        configuration.clocks[index].rateNotificationsEnabled = enabled
+        configuration.clocks[index].history.append(enabled ? "rate notifications on" : "rate notifications off")
+      } else {
+        guard configuration.clocks[index].rateChangeRequestedNotifications else { return [status(-1)] }
+        configuration.clocks[index].rateRequestNotificationsEnabled = enabled
+        configuration.clocks[index].history.append(
+          enabled ? "request notifications on" : "request notifications off")
+      }
+      return [0]
     case (SCMIProtocolID.clock, 0xc):
       guard configuration.clockVersion >> 16 >= 3 else { return [status(-1)] }
       guard expects(2) else { return [status(-10)] }
@@ -1351,10 +2180,24 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       let clock = configuration.clocks[index]
       guard !clock.denied else { return [status(-3)] }
       if let permissions = clock.permissions, !permissions.canSetRate { return [status(-3)] }
-      guard parameters[0] & 1 == 0 else { return [status(-1)] }  // No delayed answers.
+      // Bits three and two select rounding, bit one suppresses the delayed
+      // response of an asynchronous change, and bit zero selects the
+      // asynchronous form. Everything else is reserved.
+      guard parameters[0] & 0xffff_fff0 == 0 else { return [status(-2)] }
       let wanted = UInt64(parameters[2]) | UInt64(parameters[3]) << 32
       guard let hertz = rounded(wanted, clock.rates, mode: parameters[0] >> 2 & 3) else {
         return [status(-2)]
+      }
+      if parameters[0] & 1 != 0 {
+        guard configuration.maximumPendingClockRateChanges > 0 else { return [status(-1)] }
+        let publishes = parameters[0] & 2 == 0
+        guard !publishes || configuration.hasEventChannel else { return [status(-1)] }
+        // The immediate answer is bare acceptance. The completion repeats
+        // the clock and actual rate; the rate itself changes only then.
+        delayed = [0, parameters[1], UInt32(truncatingIfNeeded: hertz), UInt32(hertz >> 32)]
+        delayedEffect = .clockRate(clock: index, hertz: hertz)
+        delayedPublishes = publishes
+        return [0]
       }
       configuration.clocks[index].hertz = hertz
       configuration.clocks[index].history.append("\(hertz) Hz")
@@ -1574,8 +2417,46 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
         (names[wanted] ?? "state \(wanted)") + (parameters[0] & 1 != 0 ? " graceful" : " forceful"))
       return [0]
     case (SCMIProtocolID.systemPower, 0x5):
-      return [status(-1)]  // The model has no agent-directed event lane.
+      guard expects(1) else { return [status(-10)] }
+      guard parameters[0] & ~UInt32(1) == 0 else { return [status(-2)] }
+      guard configuration.hasEventChannel else { return [status(-1)] }
+      let enabled = parameters[0] & 1 != 0
+      configuration.systemPowerNotificationsEnabled = enabled
+      configuration.systemPowerHistory.append("notifications " + (enabled ? "on" : "off"))
+      return [0]
 
+    case (SCMIProtocolID.powercap, 0x2):
+      guard expects(1) else { return [status(-10)] }
+      let major = configuration.powercapVersion >> 16
+      let supported: Bool
+      switch parameters[0] {
+      case 0x4, 0x5, 0x6, 0x7, 0x9, 0xe, 0xf:
+        let operation = UInt8(truncatingIfNeeded: parameters[0])
+        let validVersion = major < 3
+          ? operation == 0x4 || operation == 0x5 || operation == 0x6 || operation == 0x7
+          : true
+        let fast =
+          validVersion
+          && configuration.powercapDomains.contains {
+            $0.fastchannels && $0.fastchannelMessages.contains(operation)
+          }
+        return [0, fast ? 1 : 0]
+      case 0xa:
+        supported = configuration.powercapDomains.contains {
+          $0.capChangeNotifications || $0.cappingIntervalChangeNotifications
+        }
+      case 0xb:
+        supported = configuration.powercapDomains.contains { domain in
+          major >= 3
+            ? domain.measurementChangeNotifications || domain.measurementIntervalChangeNotifications
+            : domain.measurementChangeNotifications
+        }
+      default:
+        supported = false
+      }
+      // This model's notification commands exist only when the interface
+      // has the agent-directed lane that can carry their events.
+      return supported && configuration.hasEventChannel ? [0, 0] : [status(-4)]
     case (SCMIProtocolID.powercap, 0x0):
       return expects(0) ? [0, configuration.powercapVersion] : [status(-10)]
     case (SCMIProtocolID.powercap, 0x1):
@@ -1596,10 +2477,20 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       if domain.canMeasure { attributes |= 1 << 26 }
       if domain.canSetMai { attributes |= 1 << 25 }
       if domain.asynchronousCapSet { attributes |= 1 << 29 }
+      if domain.fastchannels { attributes |= 1 << 22 }
       if long { attributes |= 1 << 28 }
       if major >= 3 {
         if domain.canSetCai { attributes |= 1 << 20 }
+        if domain.capChangeNotifications { attributes |= 1 << 21 }
+        if domain.cappingIntervalChangeNotifications { attributes |= 1 << 19 }
+        if domain.measurementIntervalChangeNotifications { attributes |= 1 << 31 }
+        if domain.measurementChangeNotifications { attributes |= 1 << 30 }
         attributes |= UInt32(domain.limits.count & 0xf) << 15
+      } else {
+        if domain.capChangeNotifications || domain.cappingIntervalChangeNotifications {
+          attributes |= 1 << 31
+        }
+        if domain.measurementChangeNotifications { attributes |= 1 << 30 }
       }
       var answer = [0, attributes] + shortName(domain.name) + [
         domain.minimumMai, domain.maximumMai, domain.maiStep,
@@ -1622,6 +2513,44 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       return powercapLimitPiece(
         room: room, perAnswer: perAnswer, entries: entries, skip: Int(parameters[1]),
         endless: endless)
+    case (SCMIProtocolID.powercap, 0xc):
+      let version3 = configuration.powercapVersion >> 16 >= 3
+      guard expects(version3 ? 3 : 2) else { return [status(-10)] }
+      guard parameters[0] < configuration.powercapDomains.count else { return [status(-4)] }
+      let index = Int(parameters[0])
+      let domain = configuration.powercapDomains[index]
+      let messageID = UInt8(truncatingIfNeeded: parameters[1])
+      let supportedMessages: Set<UInt8> = version3
+        ? [0x4, 0x5, 0x6, 0x7, 0x9, 0xe, 0xf]
+        : [0x4, 0x5, 0x6, 0x7]
+      guard supportedMessages.contains(messageID) else { return [status(-4)] }
+      let needsLimit = messageID == 0x4 || messageID == 0x5 || messageID == 0xe || messageID == 0xf
+      let limit = version3 ? Int(parameters[2]) : 0
+      if !needsLimit {
+        guard limit == 0 else { return [status(-2)] }
+      } else {
+        guard domain.limits.indices.contains(limit) else { return [status(-4)] }
+      }
+      guard domain.fastchannels, domain.fastchannelMessages.contains(messageID),
+        let region = fastChannels[
+          FastChannelKey(
+            protocolID: SCMIProtocolID.powercap, domain: index, limit: needsLimit ? limit : 0,
+            message: messageID)]
+      else { return [status(-1)] }
+      let hasDoorbell = region.doorbellAddress != nil
+      let attributes: UInt32 = hasDoorbell ? 1 | (2 << 1) : 0
+      let doorbell = region.doorbellAddress ?? 0
+      return [
+        0, attributes, configuration.malformedFastchannelRateLimits ? 0x10_0000 : 0,
+        UInt32(truncatingIfNeeded: region.channelAddress), UInt32(region.channelAddress >> 32),
+        UInt32(region.channelBytes) + (configuration.malformedFastchannelSizes ? 4 : 0),
+        UInt32(truncatingIfNeeded: doorbell), UInt32(doorbell >> 32),
+        hasDoorbell ? 1 : 0, 0,
+        hasDoorbell ? UInt32(truncatingIfNeeded: configuration.fastchannelDoorbellPreserveMask) : 0,
+        hasDoorbell
+          ? UInt32(truncatingIfNeeded: configuration.fastchannelDoorbellPreserveMask >> 32)
+            | (configuration.malformedFastchannelDoorbells ? 1 : 0) : 0,
+      ]
     case (SCMIProtocolID.powercap, 0x4):
       let version3 = configuration.powercapVersion >> 16 >= 3
       guard expects(version3 ? 2 : 1) else { return [status(-10)] }
@@ -1717,8 +2646,40 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       let domain = configuration.powercapDomains[Int(parameters[0])]
       guard domain.canMeasure else { return [status(-1)] }
       return [0, domain.power, domain.mai]
-    case (SCMIProtocolID.powercap, 0xa), (SCMIProtocolID.powercap, 0xb):
-      return [status(-1)]  // The model has no agent-directed event lane.
+    case (SCMIProtocolID.powercap, 0xa):
+      guard expects(2) else { return [status(-10)] }
+      guard parameters[0] < configuration.powercapDomains.count else { return [status(-4)] }
+      guard parameters[1] & ~UInt32(1) == 0 else { return [status(-2)] }
+      guard configuration.hasEventChannel else { return [status(-1)] }
+      let index = Int(parameters[0])
+      let domain = configuration.powercapDomains[index]
+      let supported = domain.capChangeNotifications || domain.cappingIntervalChangeNotifications
+      guard supported else { return [status(-1)] }
+      let enabled = parameters[1] & 1 != 0
+      configuration.powercapDomains[index].capNotificationsEnabled = enabled
+      configuration.powercapDomains[index].history.append(
+        "cap notifications " + (enabled ? "on" : "off"))
+      return [0]
+    case (SCMIProtocolID.powercap, 0xb):
+      guard expects(4) else { return [status(-10)] }
+      guard parameters[0] < configuration.powercapDomains.count else { return [status(-4)] }
+      guard parameters[1] & ~UInt32(1) == 0 else { return [status(-2)] }
+      guard configuration.hasEventChannel else { return [status(-1)] }
+      let index = Int(parameters[0])
+      let domain = configuration.powercapDomains[index]
+      let supported =
+        configuration.powercapVersion >> 16 >= 3
+        ? domain.measurementChangeNotifications || domain.measurementIntervalChangeNotifications
+        : domain.measurementChangeNotifications
+      guard supported else { return [status(-1)] }
+      let enabled = parameters[1] & 1 != 0
+      configuration.powercapDomains[index].measurementNotificationsEnabled = enabled
+      configuration.powercapDomains[index].measurementLowerThreshold = parameters[2]
+      configuration.powercapDomains[index].measurementUpperThreshold = parameters[3]
+      configuration.powercapDomains[index].history.append(
+        "measurement notifications " + (enabled ? "on" : "off")
+          + " \(parameters[2])/\(parameters[3])")
+      return [0]
 
     case (SCMIProtocolID.pinControl, 0x0):
       return expects(0) ? [0, configuration.pinControlVersion] : [status(-10)]
@@ -1945,7 +2906,11 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       switch message {
       case 0x3:
         let long = regulator.name.utf8.count > 15 && major >= 2
-        return [0, long ? 1 << 30 : 0] + shortName(regulator.name)
+        return [
+          0,
+          (major >= 2 && regulator.asynchronousLevelSet ? 1 << 31 : 0)
+            | (long ? 1 << 30 : 0),
+        ] + shortName(regulator.name)
       case 0x4:
         func word(_ level: Int64) -> [UInt32] { [UInt32(bitPattern: Int32(clamping: level))] }
         switch regulator.levels {
@@ -1967,6 +2932,10 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
         return [0]
       case 0x6: return [0, regulator.enabled ? 7 : 0]
       case 0x7:
+        // Bit zero is the version-2 asynchronous request; every other
+        // flag is reserved rather than a platform extension the model can
+        // invent.
+        guard parameters[1] & ~UInt32(1) == 0 else { return [status(-2)] }
         let level = Int64(Int32(bitPattern: parameters[2]))
         let reachable: Bool
         switch regulator.levels {
@@ -1976,6 +2945,16 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
             level >= lowest && level <= highest && (step == 0 || (level - lowest) % step == 0)
         }
         guard reachable else { return [status(-2)] }
+        if parameters[1] & 1 != 0 {
+          guard major >= 2, regulator.asynchronousLevelSet, configuration.hasEventChannel
+          else { return [status(-1)] }
+          // The immediate answer is bare acceptance. The completion names
+          // the domain and exact signed level; the level itself changes
+          // when that completion arrives.
+          delayed = [0, parameters[0], parameters[2]]
+          delayedEffect = .regulatorLevel(regulator: index, microvolts: level)
+          return [0]
+        }
         configuration.regulators[index].microvolts = level
         configuration.regulators[index].history.append("\(level) uV")
         return [0]
@@ -1985,6 +2964,11 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
         return [0, 0] + words(regulator.name, count: 16)
       }
 
+    case (SCMIProtocolID.reset, 0x2):
+      guard expects(1) else { return [status(-10)] }
+      return parameters[0] == 0x5
+        && configuration.resets.contains(where: { $0.notifications })
+        && configuration.hasEventChannel ? [0, 0] : [status(-4)]
     case (SCMIProtocolID.reset, 0x0):
       return expects(0) ? [0, configuration.resetVersion] : [status(-10)]
     case (SCMIProtocolID.reset, 0x1):
@@ -1998,19 +2982,42 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       switch message {
       case 0x3:
         let long = reset.name.utf8.count > 15 && major >= 3
-        return [0, long ? 1 << 29 : 0, reset.latencyMicroseconds ?? 0xffff_ffff]
-          + shortName(reset.name)
+        return [
+          0,
+          (reset.asynchronous ? 1 << 31 : 0) | (reset.notifications ? 1 << 30 : 0)
+            | (long ? 1 << 29 : 0),
+          reset.latencyMicroseconds ?? 0xffff_ffff,
+        ] + shortName(reset.name)
       case 0x4:
-        guard parameters[1] & 4 == 0 else { return [status(-1)] }  // No delayed answers.
-        guard parameters[2] == 0 else { return [status(-2)] }
-        if parameters[1] & 1 != 0 {
+        let flags = parameters[1]
+        let resetState = parameters[2]
+        // Bits two through zero are asynchronous/autonomous/explicit. Bit
+        // two is valid only with autonomous reset; bit one is ignored in
+        // that form. Architectural reset-state identifiers above zero are
+        // reserved, while implementation-defined states are opaque.
+        guard flags & ~UInt32(7) == 0, flags & 1 != 0 || flags & 4 == 0,
+          resetState == 0 || resetState & 0x8000_0000 != 0
+        else { return [status(-2)] }
+        if flags & 1 != 0 {
+          if flags & 4 != 0 {
+            guard reset.asynchronous, configuration.hasEventChannel else { return [status(-1)] }
+            delayed = [0, parameters[0]]
+            delayedEffect = .resetPulse(reset: index, state: resetState)
+            return [0]
+          }
           configuration.resets[index].pulses += 1
           configuration.resets[index].asserted = false
           configuration.resets[index].history.append("pulse")
+          if configuration.resets[index].notificationsEnabled {
+            resetNotification = [0, parameters[0], resetState]
+          }
         } else {
-          let asserted = parameters[1] & 2 != 0
+          let asserted = flags & 2 != 0
           configuration.resets[index].asserted = asserted
           configuration.resets[index].history.append(asserted ? "assert" : "release")
+          if asserted, configuration.resets[index].notificationsEnabled {
+            resetNotification = [0, parameters[0], resetState]
+          }
         }
         return [0]
       default:
@@ -2018,6 +3025,30 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
         return [0, 0] + words(reset.name, count: 16)
       }
 
+    case (SCMIProtocolID.reset, 0x5):
+      guard expects(2) else { return [status(-10)] }
+      guard parameters[0] < configuration.resets.count else { return [status(-4)] }
+      guard parameters[1] <= 1 else { return [status(-2)] }
+      guard configuration.hasEventChannel else { return [status(-1)] }
+      let index = Int(parameters[0])
+      guard configuration.resets[index].notifications else { return [status(-1)] }
+      configuration.resets[index].notificationsEnabled = parameters[1] == 1
+      configuration.resets[index].history.append(
+        parameters[1] == 1 ? "notifications on" : "notifications off")
+      return [0]
+
+    case (SCMIProtocolID.powerDomain, 0x2):
+      guard expects(1) else { return [status(-10)] }
+      let supported: Bool
+      switch parameters[0] {
+      case 0x6:
+        supported = configuration.domains.contains(where: { $0.stateChangeNotifications })
+      case 0x7:
+        supported = configuration.domains.contains(where: { $0.stateChangeRequestedNotifications })
+      default:
+        supported = false
+      }
+      return supported && configuration.hasEventChannel ? [0, 0] : [status(-4)]
     case (SCMIProtocolID.powerDomain, 0x0):
       return expects(0) ? [0, configuration.powerVersion] : [status(-10)]
     case (SCMIProtocolID.powerDomain, 0x1):
@@ -2034,6 +3065,8 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
         return [
           0,
           (domain.synchronous ? 1 << 29 : 0) | (domain.asynchronous ? 1 << 30 : 0)
+            | (domain.stateChangeNotifications ? 1 << 31 : 0)
+            | (domain.stateChangeRequestedNotifications ? 1 << 28 : 0)
             | (long ? 1 << 27 : 0),
         ] + shortName(domain.name)
       case 0x5: return [0, domain.state]
@@ -2063,6 +3096,24 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       configuration.domains[index].state = parameters[2]
       configuration.domains[index].history.append(parameters[2] == 0 ? "on" : "off")
       return [0]
+    case (SCMIProtocolID.powerDomain, 0x6), (SCMIProtocolID.powerDomain, 0x7):
+      guard expects(2) else { return [status(-10)] }
+      guard parameters[0] < configuration.domains.count else { return [status(-4)] }
+      guard parameters[1] <= 1 else { return [status(-2)] }
+      guard configuration.hasEventChannel else { return [status(-1)] }
+      let index = Int(parameters[0])
+      let enabled = parameters[1] == 1
+      if message == 0x6 {
+        guard configuration.domains[index].stateChangeNotifications else { return [status(-1)] }
+        configuration.domains[index].stateNotificationsEnabled = enabled
+        configuration.domains[index].history.append(enabled ? "state notifications on" : "state notifications off")
+      } else {
+        guard configuration.domains[index].stateChangeRequestedNotifications else { return [status(-1)] }
+        configuration.domains[index].stateRequestNotificationsEnabled = enabled
+        configuration.domains[index].history.append(
+          enabled ? "request notifications on" : "request notifications off")
+      }
+      return [0]
 
     case (SCMIProtocolID.performance, 0x0):
       return expects(0) ? [0, configuration.performanceVersion] : [status(-10)]
@@ -2074,6 +3125,64 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       if configuration.powerScaleMicrowatts, major >= 3 { flags |= 2 << 16 }
       // No statistics region: address and size zero.
       return [0, flags, 0, 0, 0]
+    case (SCMIProtocolID.performance, 0x2):
+      guard expects(1) else { return [status(-10)] }
+      switch parameters[0] {
+      case 0x5, 0x6, 0x7, 0x8:
+        let message = UInt8(truncatingIfNeeded: parameters[0])
+        let fast = configuration.performanceDomains.contains {
+          $0.fastchannels && $0.fastchannelMessages.contains(message)
+        }
+        return [0, fast ? 1 : 0]
+      case 0x9:
+        guard configuration.performanceDomains.contains(where: { $0.limitsChangeNotifications }),
+          configuration.hasEventChannel
+        else { return [status(-4)] }
+        return [0, 0]
+      case 0xa:
+        guard configuration.performanceDomains.contains(where: { $0.levelChangeNotifications }),
+          configuration.hasEventChannel
+        else { return [status(-4)] }
+        return [0, 0]
+      default:
+        return [status(-4)]
+      }
+    case (SCMIProtocolID.performance, 0xb):
+      let performanceMajor = configuration.performanceVersion >> 16
+      let performanceMinor = configuration.performanceVersion & 0xffff
+      let performanceCapabilitySelector =
+        performanceMajor > 4 || performanceMajor == 4 && performanceMinor >= 1
+      guard expects(performanceCapabilitySelector ? 3 : 2) else { return [status(-10)] }
+      if performanceCapabilitySelector {
+        guard parameters[2] == 0 else { return [status(-2)] }
+      }
+      guard parameters[0] < configuration.performanceDomains.count else { return [status(-4)] }
+      let index = Int(parameters[0])
+      let domain = configuration.performanceDomains[index]
+      let messageID = UInt8(truncatingIfNeeded: parameters[1])
+      guard domain.fastchannels, domain.fastchannelMessages.contains(messageID),
+        let region = fastChannels[
+          FastChannelKey(
+            protocolID: SCMIProtocolID.performance, domain: index, limit: 0, message: messageID)]
+      else { return [status(-1)] }
+      let hasDoorbell = region.doorbellAddress != nil
+      // A 32-bit doorbell is width exponent two in bits 2...1. The model's
+      // set mask is bit zero and no existing bits need preservation.
+      let attributes: UInt32 = hasDoorbell ? 1 | (2 << 1) : 0
+      let doorbell = region.doorbellAddress ?? 0
+      return [
+        0, attributes,
+        (domain.rateLimitMicroseconds & 0x000f_ffff)
+          | (configuration.malformedFastchannelRateLimits ? 0x10_0000 : 0),
+        UInt32(truncatingIfNeeded: region.channelAddress), UInt32(region.channelAddress >> 32),
+        UInt32(region.channelBytes) + (configuration.malformedFastchannelSizes ? 4 : 0),
+        UInt32(truncatingIfNeeded: doorbell), UInt32(doorbell >> 32),
+        hasDoorbell ? 1 : 0, 0,
+        hasDoorbell ? UInt32(truncatingIfNeeded: configuration.fastchannelDoorbellPreserveMask) : 0,
+        hasDoorbell
+          ? UInt32(truncatingIfNeeded: configuration.fastchannelDoorbellPreserveMask >> 32)
+            | (configuration.malformedFastchannelDoorbells ? 1 : 0) : 0,
+      ]
     case (SCMIProtocolID.performance, 0x3), (SCMIProtocolID.performance, 0xc):
       guard expects(1) else { return [status(-10)] }
       guard parameters[0] < configuration.performanceDomains.count else { return [status(-4)] }
@@ -2086,6 +3195,9 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       var flags: UInt32 = 0
       if domain.canSetLimits { flags |= 1 << 31 }
       if domain.canSetLevel { flags |= 1 << 30 }
+      if domain.limitsChangeNotifications { flags |= 1 << 29 }
+      if domain.levelChangeNotifications { flags |= 1 << 28 }
+      if domain.fastchannels { flags |= 1 << 27 }
       if domain.name.utf8.count > 15, major >= 3 { flags |= 1 << 26 }
       let indexing = domain.indexing && major >= 4
       if indexing { flags |= 1 << 25 }
@@ -2171,6 +3283,29 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
         wire = domain.levels.first { $0.level == domain.currentLevel }?.index ?? wire
       }
       return [0, wire]
+    case (SCMIProtocolID.performance, 0x9), (SCMIProtocolID.performance, 0xa):
+      guard expects(2) else { return [status(-10)] }
+      guard parameters[0] < configuration.performanceDomains.count else { return [status(-4)] }
+      guard parameters[1] <= 1 else { return [status(-2)] }
+      guard configuration.hasEventChannel else { return [status(-1)] }
+      let index = Int(parameters[0])
+      let enabled = parameters[1] == 1
+      if message == 0x9 {
+        guard configuration.performanceDomains[index].limitsChangeNotifications else {
+          return [status(-1)]
+        }
+        configuration.performanceDomains[index].limitsNotificationsEnabled = enabled
+        configuration.performanceDomains[index].history.append(
+          enabled ? "limits notifications on" : "limits notifications off")
+      } else {
+        guard configuration.performanceDomains[index].levelChangeNotifications else {
+          return [status(-1)]
+        }
+        configuration.performanceDomains[index].levelNotificationsEnabled = enabled
+        configuration.performanceDomains[index].history.append(
+          enabled ? "level notifications on" : "level notifications off")
+      }
+      return [0]
     default:
       return [status(-1)]
     }
@@ -2205,6 +3340,29 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       return wanted - below <= above - wanted ? below : above
     default: return nil
     }
+  }
+}
+
+/// One simulated fastchannel memory area or doorbell. The backend performs
+/// no batching or reinterpretation: every access is exactly the access the
+/// driver asked for, with set-channel doorbell writes applying the input.
+struct SimulatedSCMIFastChannelMemory: MmioRegisterBackend {
+  let owner: SimulatedSCMIPlatform
+  let key: SimulatedSCMIPlatform.FastChannelKey
+  let doorbell: Bool
+  let byteCount: UInt64
+
+  func load(
+    offset: UInt64, width: MmioAccessWidth, ordering: MmioOrdering
+  ) -> Result<UInt64, DriverError> {
+    owner.loadFastChannel(key: key, doorbell: doorbell, offset: offset, width: width)
+  }
+
+  func store(
+    offset: UInt64, width: MmioAccessWidth, value: UInt64, ordering: MmioOrdering
+  ) -> Result<Void, DriverError> {
+    owner.storeFastChannel(
+      key: key, doorbell: doorbell, offset: offset, width: width, value: value)
   }
 }
 

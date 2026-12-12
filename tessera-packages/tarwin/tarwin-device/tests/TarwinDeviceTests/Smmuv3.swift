@@ -193,7 +193,7 @@ final class Smmuv3Tests: XCTestCase {
   private func priDomain(processes: [UInt64]) -> SvaDomain {
     guard var domain = SvaDomain(group: 9, capacity: 8) else { fatalError("domain construction") }
     for process in processes {
-      guard case .success = domain.bind(process: process, attach: { _ in true })
+      guard case .success = bindTestProcess(&domain, process: process, attach: { _ in true })
       else { fatalError("test binding was not admitted") }
     }
     return domain
@@ -484,6 +484,14 @@ final class Smmuv3Tests: XCTestCase {
       unit.invalidateDeviceCache(
         stream: 9, substream: pasid, address: 0, span: 52, registers: &r, memory: &m))
     XCTAssertTrue(d.releaseContext(substream: pasid, memory: &m))
+    XCTAssertFalse(
+      d.releaseContext(substream: pasid, memory: &m),
+      "a vacant substream carries no detached-context marker to release again")
+    machine.executed = []
+    XCTAssertFalse(
+      d.invalidateContext(substream: pasid, asid: 7, stream: 9, unit: unit, memory: &m, registers: &r),
+      "a vacant substream is not invalidated as though still quarantined")
+    XCTAssertTrue(machine.executed.isEmpty)
     XCTAssertTrue(d.installContext(substream: pasid, tables: tables(8), unit: unit, memory: &m))
     XCTAssertEqual(machine.reach(9, 0x3000, write: true, substream: pasid), 0x6000_0000)
     XCTAssertTrue(token.retire(requesterStoppedAndDrained: true, unit: unit, memory: &m, registers: &r))

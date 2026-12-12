@@ -80,6 +80,13 @@ final class SystemPowerCapTests: XCTestCase {
     XCTAssertTrue(isHardware(systemPower.state()))
   }
 
+  func testVendorDefinedStateAnswerIsOpaqueEvidence() async throws {
+    let bench = try await Bench.started(powerBoard())
+    bench.model.change { $0.systemPowerState = 0x8000_0007 }
+    let systemPower = try XCTUnwrap(bench.driver.systemPower)
+    XCTAssertEqual(try systemPower.state().get(), .other(0x8000_0007))
+  }
+
   func testLateOnlyPlatformRefusesSynchronousTransition() async throws {
     var configuration = powerBoard()
     configuration.synchronousSystemPower = false
@@ -410,5 +417,97 @@ final class SystemPowerCapTests: XCTestCase {
         XCTAssertTrue(isInvalid(result))
       }
     }
+  }
+
+  func testSystemPowerNotificationSubscriptionAndGracefulShutdownEvent() async throws {
+    var configuration = powerBoard()
+    configuration.hasEventChannel = true
+    let bench = try await Bench.started(configuration)
+    let systemPower = try XCTUnwrap(bench.driver.systemPower)
+
+    try systemPower.setNotifications(enabled: true).get()
+    XCTAssertEqual(bench.model.commandParameters().last, [1])
+    XCTAssertEqual(bench.model.systemPowerHistory, ["notifications on"])
+    XCTAssertTrue(bench.model.systemPowerNotificationsEnabled)
+
+    bench.model.emitSystemPowerTransition(0, graceful: true, agent: 8, timeoutMilliseconds: 5_000)
+    bench.driver.eventInterruptDelivered()
+    XCTAssertEqual(
+      try systemPower.takeEvents().get(),
+      SCMISystemPowerEventDrain(
+        events: [
+          SCMISystemPowerEvent(
+            agent: 8, graceful: true, state: .shutdown, timeoutMilliseconds: 5_000)
+        ], dropped: 0))
+    XCTAssertEqual(bench.model.systemPowerNotifications, 1)
+    XCTAssertEqual(bench.driver.counters.unexpectedEvents, 0)
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testSystemPowerForcefulNotificationHasNoTimeoutEvidence() async throws {
+    var configuration = powerBoard()
+    configuration.hasEventChannel = true
+    let bench = try await Bench.started(configuration)
+    let systemPower = try XCTUnwrap(bench.driver.systemPower)
+    try systemPower.setNotifications(enabled: true).get()
+
+    bench.model.emitSystemPowerTransition(1, graceful: false, agent: 3)
+    bench.driver.eventInterruptDelivered()
+    XCTAssertEqual(
+      try systemPower.takeEvents().get(),
+      SCMISystemPowerEventDrain(
+        events: [
+          SCMISystemPowerEvent(
+            agent: 3, graceful: false, state: .coldReset, timeoutMilliseconds: nil)
+        ], dropped: 0))
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testSystemPowerVendorNotificationPreservesOpaqueParameters() async throws {
+    var configuration = powerBoard()
+    configuration.hasEventChannel = true
+    let bench = try await Bench.started(configuration)
+    let systemPower = try XCTUnwrap(bench.driver.systemPower)
+    try systemPower.setNotifications(enabled: true).get()
+
+    bench.model.emitSystemPowerNotification(payload: [6, 0, 0x8000_0007, 0, 44, 55])
+    bench.driver.eventInterruptDelivered()
+    XCTAssertEqual(
+      try systemPower.takeEvents().get(),
+      SCMISystemPowerEventDrain(
+        events: [
+          SCMISystemPowerEvent(
+            agent: 6, graceful: false, state: .other(0x8000_0007),
+            timeoutMilliseconds: nil, vendorParameters: [44, 55])
+        ], dropped: 0))
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testSystemPowerNotificationsRequireTheLaneAndRejectMalformedEvidence() async throws {
+    let synchronous = try await Bench.started(powerBoard())
+    let synchronousPower = try XCTUnwrap(synchronous.driver.systemPower)
+    XCTAssertTrue(isUnsupported(synchronousPower.setNotifications(enabled: true)))
+
+    var configuration = powerBoard()
+    configuration.hasEventChannel = true
+    let bench = try await Bench.started(configuration)
+    let systemPower = try XCTUnwrap(bench.driver.systemPower)
+
+    bench.model.emitSystemPowerTransition(4, graceful: true)
+    bench.driver.eventInterruptDelivered()
+    XCTAssertEqual(bench.driver.counters.unexpectedEvents, 1)
+
+    try systemPower.setNotifications(enabled: true).get()
+    bench.model.emitSystemPowerNotification(payload: [0, 2, 4, 0])
+    bench.driver.eventInterruptDelivered()
+    XCTAssertEqual(
+      try systemPower.takeEvents().get(), SCMISystemPowerEventDrain(events: [], dropped: 0))
+    XCTAssertTrue(bench.manager.journal.lines.contains { $0.contains("platform event not serviced") })
+
+    bench.model.emitSystemPowerNotification(payload: [0, 1, 1, 10])
+    bench.driver.eventInterruptDelivered()
+    XCTAssertEqual(
+      try systemPower.takeEvents().get(), SCMISystemPowerEventDrain(events: [], dropped: 0))
+    XCTAssertEqual(bench.model.findings, [])
   }
 }

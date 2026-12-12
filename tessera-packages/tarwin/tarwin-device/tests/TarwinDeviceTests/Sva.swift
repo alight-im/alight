@@ -1,6 +1,23 @@
 import TarwinDevice
 import XCTest
 
+/// Tests that exercise retirement, lookup or page-request service rather
+/// than authentication still present an exact proof. The lease and consent
+/// validators accept it because the authentication order itself is tested
+/// below; using the real entry point keeps every other test on the same
+/// authority-bearing representation the kernel exposes.
+@discardableResult
+func bindTestProcess(
+  _ domain: inout SvaDomain, process: UInt64, attach: (UInt32) -> Bool
+) -> Result<SvaBinding, SvaBindRejection> {
+  let lease = GroupLease(node: 1, group: domain.group, process: 1, epoch: 1)
+  guard let proof = SvaConsentProof(id: process, process: process, lease: lease) else {
+    fatalError("test process identity cannot construct a consent proof")
+  }
+  return domain.bind(
+    consent: proof, validateLease: { _ in true }, validateConsent: { _ in true }, attach: attach)
+}
+
 final class SvaTests: XCTestCase {
   private func complete(_ group: UInt64, _ pasid: UInt32) -> SvaCompletion { .complete }
 
@@ -13,38 +30,38 @@ final class SvaTests: XCTestCase {
 
   func testBindAllocatesLowestFreeNonzeroPasid() {
     var domain = makeDomain()
-    let first = domain.bind(process: 100) { pasid in
+    let first = bindTestProcess(&domain, process: 100) { pasid in
       XCTAssertEqual(pasid, 1)
       return true
     }
     guard case .success(let a) = first else { return XCTFail("bind") }
     XCTAssertEqual(a.pasid, 1)
     XCTAssertEqual(a.process, 100)
-    guard case .success(let b) = domain.bind(process: 200, attach: { _ in true })
+    guard case .success(let b) = bindTestProcess(&domain, process: 200, attach: { _ in true })
     else { return XCTFail("bind") }
     XCTAssertEqual(b.pasid, 2)
     // One process never holds two bindings in a domain.
-    guard case .failure(let why) = domain.bind(process: 100, attach: { _ in true })
+    guard case .failure(let why) = bindTestProcess(&domain, process: 100, attach: { _ in true })
     else { return XCTFail("duplicate accepted") }
     XCTAssertEqual(why, .duplicateProcess)
   }
 
   func testAttachFailureAndCapacity() {
     var domain = makeDomain(capacity: 1)
-    guard case .failure(let why) = domain.bind(process: 1, attach: { _ in false })
+    guard case .failure(let why) = bindTestProcess(&domain, process: 1, attach: { _ in false })
     else { return XCTFail("failed attach bound") }
     XCTAssertEqual(why, .attachFailed)
     XCTAssertTrue(domain.isEmpty)
-    guard case .success = domain.bind(process: 1, attach: { _ in true })
+    guard case .success = bindTestProcess(&domain, process: 1, attach: { _ in true })
     else { return XCTFail("bind") }
-    guard case .failure(let full) = domain.bind(process: 2, attach: { _ in true })
+    guard case .failure(let full) = bindTestProcess(&domain, process: 2, attach: { _ in true })
     else { return XCTFail("over-capacity bind accepted") }
     XCTAssertEqual(full, .capacity)
   }
 
   func testCompletedRetirementReleasesEverything() {
     var domain = makeDomain()
-    guard case .success(let binding) = domain.bind(process: 100, attach: { _ in true })
+    guard case .success(let binding) = bindTestProcess(&domain, process: 100, attach: { _ in true })
     else { return XCTFail("bind") }
     var order: [String] = []
     func step(_ name: String) -> (UInt64, UInt32) -> SvaCompletion {
@@ -62,14 +79,14 @@ final class SvaTests: XCTestCase {
     XCTAssertEqual(order, ["stop", "detach", "iotlb", "atc", "drain", "release"])
     XCTAssertTrue(domain.isEmpty)
     // The PASID is reusable only after the complete sequence finished.
-    guard case .success(let again) = domain.bind(process: 100, attach: { _ in true })
+    guard case .success(let again) = bindTestProcess(&domain, process: 100, attach: { _ in true })
     else { return XCTFail("rebind") }
     XCTAssertEqual(again.pasid, 1)
   }
 
   func testUncertainStepQuarantinesAndResumesAtSameStep() {
     var domain = makeDomain()
-    guard case .success(let binding) = domain.bind(process: 100, attach: { _ in true })
+    guard case .success(let binding) = bindTestProcess(&domain, process: 100, attach: { _ in true })
     else { return XCTFail("bind") }
     var atcCalls = 0
     var releaseCalls = 0
@@ -111,8 +128,8 @@ final class SvaTests: XCTestCase {
 
   func testRetireAllLeavesQuarantineOccupied() {
     var domain = makeDomain()
-    guard case .success = domain.bind(process: 100, attach: { _ in true }),
-      case .success = domain.bind(process: 200, attach: { _ in true })
+    guard case .success = bindTestProcess(&domain, process: 100, attach: { _ in true }),
+      case .success = bindTestProcess(&domain, process: 200, attach: { _ in true })
     else { return XCTFail("bind") }
     var fail = true
     let maybeFault: (UInt64, UInt32) -> SvaCompletion = { _, _ in
@@ -150,7 +167,7 @@ final class SvaTests: XCTestCase {
     else { return XCTFail("valid request refused") }
     // No binding yet.
     XCTAssertEqual(domain.verdict(for: request), .noBinding)
-    guard case .success = domain.bind(process: 100, attach: { _ in true })
+    guard case .success = bindTestProcess(&domain, process: 100, attach: { _ in true })
     else { return XCTFail("bind") }
     XCTAssertEqual(
       domain.verdict(for: request),

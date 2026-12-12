@@ -276,6 +276,10 @@ struct Gate: DmaMemoryGate {
   }
   mutating func memoryNeedsDrain() { wakes.pointee += 1 }
   mutating func randomWord() -> UInt64? { 0x1234 }
+  mutating func acquirePeerConsent(_ consent: UInt64) -> Bool {
+    consents.append(consent)
+    return consent != 0
+  }
   mutating func releasePeerConsent(_ consent: UInt64) -> Bool {
     consents.append(consent)
     return consent != 0

@@ -11,6 +11,7 @@ private enum TransportError: Error { case unavailable }
 
 private final class TaskMappings: HostedTaskMappings {
   var commands: [HostedMapCommand] = []
+  var protections: [(address: UInt64, size: UInt64, protection: HostedProtection)] = []
   var fail = false
   var failMapAt: UInt64?
   var failNextMapAt: UInt64?
@@ -28,6 +29,11 @@ private final class TaskMappings: HostedTaskMappings {
   func unmap(address: UInt64, size: UInt64) throws {
     if fail { throw TransportError.unavailable }
     commands.removeAll { (address..<(address + size)).contains($0.address) }
+  }
+
+  func protect(address: UInt64, size: UInt64, protection: HostedProtection) throws {
+    if fail { throw TransportError.unavailable }
+    protections.append((address, size, protection))
   }
 
   func snapshot(address: UInt64, size: UInt64) throws -> HostedMemoryEntry {
@@ -350,6 +356,149 @@ private final class TaskMappings: HostedTaskMappings {
     reclaimed: { false }, terminate: { _ in }) == .noEligibleProcess)
 }
 
+@Test func protectionChangesSharedMappingsWithinEntryAuthority() throws {
+  let page = hostedPageSize
+  let task = TaskMappings()
+  let space = try HostedAddressSpace(window: page..<(2 * page), task: task)
+  let rw: HostedProtection = [.read, .write]
+  let entry = try HostedMemoryEntry.anonymous(size: page)
+  try space.map(.init(address: page, size: page, entry: entry, protection: rw))
+
+  try space.protect(address: page, size: page, protection: .read)
+  #expect(try space.fault(address: page, access: .write) == .protection)
+  try space.protect(address: page, size: page, protection: rw)
+  #expect(task.protections.count == 2)
+  #expect(task.protections.last?.protection == rw)
+  #expect(try space.fault(address: page, access: .write) == .notPresentOnHost)
+
+  try space.protect(address: page, size: page, protection: [])
+  #expect(task.protections.count == 3)
+  #expect(task.protections.last?.protection == [])
+  #expect(try space.fault(address: page, access: .read) == .protection)
+  #expect(throws: HostedMemoryError.invalidProtection) {
+    try space.protect(address: page, size: page, protection: [.write, .execute])
+  }
+}
+
+@Test func protectingACleanWritableFilePageForWriteTakesItsPrivateCopy() throws {
+  let page = hostedPageSize
+  let task = TaskMappings()
+  let space = try HostedAddressSpace(window: page..<(2 * page), task: task)
+  let rw: HostedProtection = [.read, .write]
+  var reads = 0
+  let backing = HostedFileBacking(size: page) { _, buffer in
+    reads += 1
+    buffer.initializeMemory(as: UInt8.self, repeating: 42)
+    return buffer.count
+  }
+  try space.reserveFile(address: page, size: page, backing: backing, offset: 0, protection: rw)
+  #expect(try space.fault(address: page, access: .read) == .mapped)
+  let shared = try #require(task.commands.first?.entry)
+
+  try space.protect(address: page, size: page, protection: rw)
+
+  #expect(reads == 1)
+  #expect(task.protections.count == 1)
+  #expect(task.protections.first?.protection == rw)
+  let privateCopy = try #require(task.commands.first?.entry)
+  #expect(privateCopy !== shared)
+  #expect(try space.fault(address: page, access: .write) == .notPresentOnHost)
+  let bytes = try privateCopy.mapLocally(protection: .read)
+  let pointer = try #require(UnsafeRawPointer(bitPattern: UInt(bytes.address)))
+  #expect(pointer.load(as: UInt8.self) == 42)
+}
+
+@Test func explicitlyReadOnlyWritableFilePageDoesNotUpgradeForWrite() throws {
+  let page = hostedPageSize
+  let task = TaskMappings()
+  let space = try HostedAddressSpace(window: page..<(2 * page), task: task)
+  var reads = 0
+  let backing = HostedFileBacking(size: page) { _, buffer in
+    reads += 1
+    return buffer.count
+  }
+  let rw: HostedProtection = [.read, .write]
+  try space.reserveFile(address: page, size: page, backing: backing, offset: 0, protection: rw)
+  #expect(try space.fault(address: page, access: .read) == .mapped)
+  let shared = try #require(task.commands.first?.entry)
+
+  try space.protect(address: page, size: page, protection: .read)
+  #expect(try space.fault(address: page, access: .write) == .protection)
+  #expect(task.commands.first?.entry === shared)
+  #expect(reads == 1)
+
+  try space.protect(address: page, size: page, protection: rw)
+  #expect(task.commands.first?.entry !== shared)
+  #expect(try space.fault(address: page, access: .write) == .notPresentOnHost)
+}
+
+@Test func readOnlyFileAuthorityStillRefusesWriteProtectionBeforeCopying() throws {
+  let page = hostedPageSize
+  let task = TaskMappings()
+  let space = try HostedAddressSpace(window: page..<(2 * page), task: task)
+  var reads = 0
+  let backing = HostedFileBacking(size: page) { _, buffer in
+    reads += 1
+    return buffer.count
+  }
+  try space.reserveFile(address: page, size: page, backing: backing, offset: 0, protection: .read)
+  #expect(try space.fault(address: page, access: .read) == .mapped)
+  let shared = try #require(task.commands.first?.entry)
+
+  #expect(throws: HostedMemoryError.invalidProtection) {
+    try space.protect(address: page, size: page, protection: [.read, .write])
+  }
+  #expect(reads == 1)
+  #expect(task.commands.first?.entry === shared)
+  #expect(task.protections.isEmpty)
+}
+
+@Test func sealedCodeProtectionCanMoveBetweenReadAndReadExecute() throws {
+  let page = hostedPageSize
+  let task = TaskMappings()
+  let space = try HostedAddressSpace(window: page..<(2 * page), task: task)
+  let byte: UInt8 = 0
+  let code = try withUnsafeBytes(of: byte) { bytes in
+    try HostedMemoryEntry.sealedCode(size: page, verifiedBytes: bytes)
+  }
+  let rx: HostedProtection = [.read, .execute]
+  try space.map(.init(address: page, size: page, entry: code, protection: rx))
+
+  try space.protect(address: page, size: page, protection: .read)
+  #expect(try space.fault(address: page, access: .execute) == .protection)
+  try space.protect(address: page, size: page, protection: rx)
+  #expect(try space.fault(address: page, access: .execute) == .notPresentOnHost)
+  #expect(task.protections.map(\.protection) == [.read, rx])
+  #expect(throws: HostedMemoryError.invalidProtection) {
+    try space.protect(address: page, size: page, protection: [.read, .write])
+  }
+}
+
+@Test func forkedSharedMappingsOwnIndependentProtectionState() throws {
+  let page = hostedPageSize
+  let parentTask = TaskMappings()
+  let parent = try HostedAddressSpace(window: page..<(2 * page), task: parentTask)
+  let rw: HostedProtection = [.read, .write]
+  let entry = try HostedMemoryEntry.anonymous(size: page)
+  try parent.map(.init(address: page, size: page, entry: entry, protection: rw))
+  try parent.protect(address: page, size: page, protection: [])
+
+  let childTask = TaskMappings()
+  let child = try parent.fork(into: childTask)
+  #expect(childTask.protections.contains { $0.protection.isEmpty })
+  #expect(try child.fault(address: page, access: .read) == .protection)
+
+  try parent.protect(address: page, size: page, protection: .read)
+  #expect(try parent.fault(address: page, access: .read) == .notPresentOnHost)
+  #expect(try child.fault(address: page, access: .read) == .protection)
+
+  try child.protect(address: page, size: page, protection: .read)
+  #expect(try child.fault(address: page, access: .read) == .notPresentOnHost)
+  try parent.protect(address: page, size: page, protection: [])
+  #expect(try parent.fault(address: page, access: .read) == .protection)
+  #expect(try child.fault(address: page, access: .read) == .notPresentOnHost)
+}
+
 @Test func pressureReclaimsOldestCleanFilePagesAndVolatileEntriesBeforeJetsam() throws {
   let page = hostedPageSize
   let task = TaskMappings()
@@ -447,6 +596,7 @@ private final class TaskMappings: HostedTaskMappings {
 
   let childTask = TaskMappings()
   let child = try parent.fork(into: childTask)
+  #expect(childTask.protections.isEmpty)
   #expect(try child.fault(address: page, access: .write) == .mapped)
   #expect(reads == 1)
   let childCommand = try #require(childTask.commands.first { $0.address == page })

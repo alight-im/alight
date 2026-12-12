@@ -6,6 +6,13 @@ import TarwinObject
 import TarwinSyscall
 import XCTest
 
+private func absentHotplugInventory(_ value: consuming KernelHotplugInventory?) -> Bool {
+  switch consume value {
+  case .none: true
+  case .some: false
+  }
+}
+
 /// The hot-plug publication buffer is the fixed-storage handoff into
 /// `KernelDeviceSpace.publishHotplug` (Tarwin §19.1): enumeration fills it
 /// without allocating while admission is frozen, replacement evidence comes
@@ -39,7 +46,9 @@ final class HotplugInventoryTests: XCTestCase {
     XCTAssertNotNil(KernelHotplugInventory.storageBytes(limit: HardwareRegistry.maximumLimit))
     let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: 16, alignment: 16)
     defer { storage.deallocate() }
-    XCTAssertNil(KernelHotplugInventory(limit: 64, storage: storage))
+    XCTAssertTrue(
+      absentHotplugInventory(KernelHotplugInventory(limit: 64, storage: storage)),
+      "undersized storage constructed a publication buffer")
   }
 
   /// A filled publication vends exactly the appended devices in order and
@@ -230,9 +239,9 @@ final class HotplugInventoryTests: XCTestCase {
       }
       return Double(best) / Double(count)
     }
-    _ = measure(count: 64)
-    let small = measure(count: 64)
-    let large = measure(count: 4_096)
+    _ = measure(64)
+    let small = measure(64)
+    let large = measure(4_096)
     print("hot-plug inventory fill: \(small) ns/device at 64, \(large) ns/device at 4096")
     XCTAssertLessThan(large, small * 4)
   }

@@ -692,7 +692,7 @@ public struct RiscvIommuDomain: ~Copyable {
   ) -> Bool {
     guard other != 0, other != space, other >> 20 == 0, unit.valid(device),
       let context = context(process, create: false, memory: &memory),
-      memory.word(context) == 0
+      memory.word(context) == 0, let table = memory.word(context + 8), table != 0
     else { return false }
     return unit.execute(
       .process(device, process), .addressSpace(other), registers: &registers, memory: &memory)
@@ -713,12 +713,14 @@ public struct RiscvIommuDomain: ~Copyable {
     return unit.execute(.address(other, address), nil, registers: &registers, memory: &memory)
   }
   /// After every device's `invalidateContext` (and device-cache
-  /// invalidation) succeeded: make the process ID reusable.
+  /// invalidation) succeeded: make the process ID reusable. The still nonzero
+  /// table word is the exact detached-context proof; a vacant entry is false
+  /// rather than an idempotently repeated release.
   public func releaseContext<M: RiscvIommuMemory & ~Copyable>(process: UInt32, memory: inout M)
     -> Bool
   {
     guard let context = context(process, create: false, memory: &memory),
-      memory.word(context) == 0
+      memory.word(context) == 0, let table = memory.word(context + 8), table != 0
     else { return false }
     return memory.publish(context + 8, 0)
   }

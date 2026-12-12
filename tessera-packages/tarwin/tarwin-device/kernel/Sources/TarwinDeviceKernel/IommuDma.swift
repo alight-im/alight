@@ -19,7 +19,12 @@ public protocol DmaMemoryPins {
   /// of its span; nil when the token names no pin or the page is outside it.
   mutating func frame(pin: UInt64, page: UInt64) -> UInt64?
   mutating func unpin(_ pin: UInt64) -> Bool
-  /// Give back the reservation of a peer consent (Tarwin §19.4 rule 4).
+  /// Acquire the aperture reservation of a peer consent before installing
+  /// one mapping that depends on it (Tarwin §19.4 rule 4). False refuses
+  /// the installation before any translation is touched.
+  mutating func acquirePeerConsent(_ consent: UInt64) -> Bool
+  /// Give back one retired mapping's reference to the reservation of a
+  /// peer consent (Tarwin §19.4 rule 4).
   mutating func releasePeerConsent(_ consent: UInt64) -> Bool
   /// One word from the kernel's random generator; nil when none is ready.
   mutating func randomWord() -> UInt64?
@@ -62,6 +67,10 @@ public struct IommuGroupRecord<T: DmaTranslation>: ~Copyable {
   var requesters = 0
   // Pages whose leaf is not vacant.
   var pages: UInt64 = 0
+  // Shared-virtual contexts installed in the domain and not yet released.
+  // They are not DMA pages, but they own the same domain lifetime: a lease
+  // cannot end while one is live or quarantined.
+  var sharedContexts: UInt64 = 0
   var domain: T.Domain? = nil
   // The next record without a group, or -1; in record 0, `free` is the
   // first of them.
@@ -210,9 +219,9 @@ public struct IommuDomains<T: DmaTranslation>: @unchecked Sendable {
     if records[record].state == IommuGroupRecord<T>.retiring {
       guard detach(group: group, unit: &unit) else { return false }
     }
-    guard records[record].state == IommuGroupRecord<T>.idle, records[record].pages == 0 else {
-      return false
-    }
+    guard records[record].state == IommuGroupRecord<T>.idle, records[record].pages == 0,
+      records[record].sharedContexts == 0
+    else { return false }
     if records[record].domain == nil {
       records[record].domain = unit.makeDomain(id: UInt16(record + 1))
       guard records[record].domain != nil else { return false }
@@ -284,7 +293,7 @@ public struct IommuDomains<T: DmaTranslation>: @unchecked Sendable {
     let record = find(group)
     // A group that was never attached has nothing to detach.
     guard record >= 0, records[record].state != IommuGroupRecord<T>.idle else { return true }
-    guard records[record].pages == 0 else { return false }
+    guard records[record].pages == 0, records[record].sharedContexts == 0 else { return false }
     records[record].state = IommuGroupRecord<T>.retiring
     let base = record * requesterLimit
     while records[record].requesters > 0 {
@@ -500,6 +509,183 @@ public struct IommuDomains<T: DmaTranslation>: @unchecked Sendable {
   }
 }
 
+extension IommuDomains where T: SvaTranslation {
+  @_semantics("tarwin.context.any")
+  private func sharedPasid(_ bits: UInt8, _ pasid: UInt32) -> Bool {
+    bits != 0 && pasid != 0 && pasid >> bits == 0
+  }
+
+  /// Install one process context in the live domain of (group, epoch). The
+  /// composition owns PASID uniqueness and the pin and exact identity of
+  /// `tables`; this layer only keeps the operation on the exact live group
+  /// and refuses a PASID the domain cannot carry.
+  @_semantics("tarwin.context.any")
+  public func installSharedContext(
+    group: UInt64, epoch: UInt64, pasid: UInt32, tables: T.ProcessTables, unit: inout T
+  ) -> SvaContextKey? {
+    let record = live(group, epoch)
+    guard record >= 0, records[record].domain != nil,
+      sharedPasid(unit.sharedPasidBits(of: records[record].domain!), pasid)
+    else { return nil }
+    guard let key = unit.installSharedContext(records[record].domain!, pasid: pasid, tables: tables)
+    else { return nil }
+    records[record].sharedContexts += 1
+    return key
+  }
+
+  /// Stop new hardware walks through a context being retired. Retirement
+  /// operations use the same quarantined-record rule as DMA page
+  /// retirement: a failed step is retried for the same epoch, even after
+  /// the group has begun leaving, and never in a newer lease's domain.
+  @_semantics("tarwin.context.any")
+  public func detachSharedContext(
+    group: UInt64, epoch: UInt64, pasid: UInt32, unit: inout T
+  ) -> Bool {
+    let record = retiring(group, epoch)
+    guard record >= 0, records[record].domain != nil,
+      sharedPasid(unit.sharedPasidBits(of: records[record].domain!), pasid)
+    else { return false }
+    return unit.detachSharedContext(records[record].domain!, pasid: pasid)
+  }
+
+  /// Invalidate the unit's cached copy of one detached process context.
+  /// The backend declares whether one domain-wide invalidation is exact or
+  /// the operation must be repeated once for every requester that can use
+  /// the shared context; callers do not branch on the architecture.
+  @_semantics("tarwin.context.any")
+  public func invalidateSharedContext(
+    group: UInt64, epoch: UInt64, pasid: UInt32, key: SvaContextKey, unit: inout T
+  ) -> Bool {
+    let record = retiring(group, epoch)
+    guard record >= 0, records[record].domain != nil,
+      sharedPasid(unit.sharedPasidBits(of: records[record].domain!), pasid)
+    else { return false }
+    switch unit.sharedContextInvalidationScope {
+    case .domain:
+      return unit.invalidateSharedContext(records[record].domain!, pasid: pasid, key: key, requester: nil)
+    case .requester:
+      for i in 0..<records[record].requesters {
+        guard
+          unit.invalidateSharedContext(
+            records[record].domain!, pasid: pasid, key: key,
+            requester: requesters[record * requesterLimit + i].requester)
+        else { return false }
+      }
+      return records[record].requesters != 0
+    }
+  }
+
+  /// The smallest naturally aligned power-of-two 4 KiB-page span covering
+  /// [base, base + bytes), as (address, span). `validSharedRange` has
+  /// already proved alignment and non-overflow.
+  @_semantics("tarwin.context.any")
+  private func sharedSpan(_ base: UInt64, _ bytes: UInt64) -> (address: UInt64, span: UInt8) {
+    let first = base >> 12
+    let last = (base + bytes - 1) >> 12
+    var span: UInt8 = 0
+    while first >> span != last >> span { span += 1 }
+    return (((first >> span) << span) << 12, span)
+  }
+
+  @_semantics("tarwin.context.any")
+  private func validSharedRange(_ base: UInt64, _ bytes: UInt64) -> Bool {
+    bytes != 0 && base & 4095 == 0 && bytes & 4095 == 0 && bytes <= UInt64.max - base
+  }
+
+  /// Invalidate a live process-address range in every requester's ATC for
+  /// exactly this PASID, by the smallest aligned power-of-two span that
+  /// covers it. The unit invalidation is a separate preceding operation;
+  /// reordering those steps can let a device refill its cache from the
+  /// unit's stale entry.
+  @_semantics("tarwin.context.any")
+  public func invalidateSharedContextDeviceCaches(
+    group: UInt64, epoch: UInt64, pasid: UInt32, base: UInt64, bytes: UInt64, unit: inout T
+  ) -> Bool {
+    let record = retiring(group, epoch)
+    guard record >= 0, records[record].domain != nil,
+      sharedPasid(unit.sharedPasidBits(of: records[record].domain!), pasid), validSharedRange(base, bytes)
+    else { return false }
+    if records[record].deviceCaches {
+      let covered = sharedSpan(base, bytes)
+      for i in 0..<records[record].requesters {
+        guard
+          unit.invalidateSharedDeviceCache(
+            requester: requesters[record * requesterLimit + i].requester, pasid: pasid,
+            address: covered.address, span: covered.span)
+        else { return false }
+      }
+    }
+    return true
+  }
+
+  /// Invalidate the whole PASID in every requester's ATC. This is the
+  /// retirement step after whole-context invalidation: span 52 covers the
+  /// architectural 4 KiB-page address space and backends encode it as the
+  /// invalidate-all form they support.
+  @_semantics("tarwin.context.any")
+  public func invalidateSharedContextDeviceCaches(
+    group: UInt64, epoch: UInt64, pasid: UInt32, unit: inout T
+  ) -> Bool {
+    let record = retiring(group, epoch)
+    guard record >= 0, records[record].domain != nil,
+      sharedPasid(unit.sharedPasidBits(of: records[record].domain!), pasid)
+    else { return false }
+    if records[record].deviceCaches {
+      for i in 0..<records[record].requesters {
+        guard
+          unit.invalidateSharedDeviceCache(
+            requester: requesters[record * requesterLimit + i].requester, pasid: pasid,
+            address: 0, span: 52)
+        else { return false }
+      }
+    }
+    return true
+  }
+
+  /// Invalidate one live process-address range after memory management
+  /// removed or narrowed it. Every unit page invalidation completes before
+  /// the first per-requester ATC invalidation; false leaves the affected
+  /// memory quarantined and the same call is retried unchanged.
+  @_semantics("tarwin.context.any")
+  public func invalidateSharedPages(
+    group: UInt64, epoch: UInt64, pasid: UInt32, key: SvaContextKey,
+    base: UInt64, bytes: UInt64, unit: inout T
+  ) -> Bool {
+    let record = retiring(group, epoch)
+    guard record >= 0, records[record].domain != nil,
+      sharedPasid(unit.sharedPasidBits(of: records[record].domain!), pasid), validSharedRange(base, bytes)
+    else { return false }
+    var done: UInt64 = 0
+    while done < bytes {
+      guard
+        unit.invalidateSharedContextPage(
+          records[record].domain!, pasid: pasid, key: key, address: base + done)
+      else { return false }
+      done += 4096
+    }
+    return invalidateSharedContextDeviceCaches(
+      group: group, epoch: epoch, pasid: pasid, base: base, bytes: bytes, unit: &unit)
+  }
+
+  /// Make a detached and fully invalidated process context vacant. The
+  /// caller still owns the separate release of the memory pin only after
+  /// this answers true.
+  @_semantics("tarwin.context.any")
+  public func releaseSharedContext(
+    group: UInt64, epoch: UInt64, pasid: UInt32, unit: inout T
+  ) -> Bool {
+    let record = retiring(group, epoch)
+    guard record >= 0, records[record].domain != nil,
+      sharedPasid(unit.sharedPasidBits(of: records[record].domain!), pasid)
+    else { return false }
+    guard records[record].sharedContexts != 0,
+      unit.releaseSharedContext(records[record].domain!, pasid: pasid)
+    else { return false }
+    records[record].sharedContexts -= 1
+    return true
+  }
+}
+
 /// The DMA hardware of a machine with a translation unit (Tarwin §19.4
 /// rule 1): `DeviceDmaHardware` over the unit's group domains and the
 /// memory manager's pins. A machine names it as its `Dma` and answers
@@ -553,6 +739,38 @@ public struct IommuDma<T: DmaTranslation, P: DmaMemoryPins>: DeviceDmaHardware {
     self.pins = pins
     return mapped
   }
+  /// Acquire one peer mapping's consent-reservation reference. The ledger
+  /// behind the memory pins owns the exact lifetime; this operation only
+  /// forwards it under the same device lock that orders installation and
+  /// retirement.
+  @_semantics("tarwin.context.any")
+  public mutating func acquirePeerConsent(_ consent: UInt64) -> Bool {
+    pins.acquirePeerConsent(consent)
+  }
+
+  /// Install one authenticated peer aperture with no Memory pin. The
+  /// source pages are still exact bus physical frames of the IOMMU; what
+  /// makes the transfer authorized is the caller's consent and ACS/path
+  /// evidence, not a host-memory pin. The table owner's read-authority
+  /// evidence is exactly the consent's own access: `.both` consents to
+  /// device reads, while device-write alone does not. A first stage
+  /// without a write-only encoding therefore refuses device-write-only
+  /// rather than widening the agreement.
+  @_semantics("tarwin.context.any")
+  public mutating func mapPeer(
+    lease: GroupLease, address: UInt64, aperture: DeviceRange, access: DmaAccess
+  ) -> Bool {
+    let page = unit.pageBytes
+    guard aperture.valid(), deviceAligned(aperture.base, page),
+      deviceAligned(aperture.length, page)
+    else { return false }
+    return domains.map(
+      group: lease.group, epoch: lease.epoch, address: address, bytes: aperture.length,
+      access: access, memoryReadable: access == .both, unit: &unit
+    ) { index in
+      aperture.base + index * page
+    }
+  }
   @_semantics("tarwin.context.any")
   public mutating func detach(group: UInt64, epoch: UInt64, base: UInt64, bytes: UInt64) -> Bool {
     domains.detachPages(group: group, epoch: epoch, base: base, bytes: bytes, unit: &unit)
@@ -592,6 +810,65 @@ public struct IommuDma<T: DmaTranslation, P: DmaMemoryPins>: DeviceDmaHardware {
   @_semantics("tarwin.context.any")
   public mutating func recordDmaUnmap(lease: GroupLease, iova: UInt64, bytes: UInt64) {
     pins.recordDmaUnmap(lease: lease, iova: iova, bytes: bytes)
+  }
+}
+
+extension IommuDma where T: SvaTranslation {
+  /// Install one pinned process context for exactly the live slot lease.
+  /// The memory and consent composition chooses the PASID and owns the
+  /// process-table pin; this object only joins that decision to the exact
+  /// group domain and unit it already serves for DMA.
+  @_semantics("tarwin.context.any")
+  public mutating func installSharedContext(
+    lease: GroupLease, pasid: UInt32, tables: T.ProcessTables
+  ) -> SvaContextKey? {
+    domains.installSharedContext(
+      group: lease.group, epoch: lease.epoch, pasid: pasid, tables: tables, unit: &unit)
+  }
+
+  /// Stop new hardware walks through the context. False is uncertainty:
+  /// the same lease's retirement is retried, never a replacement lease's.
+  @_semantics("tarwin.context.any")
+  public mutating func detachSharedContext(lease: GroupLease, pasid: UInt32) -> Bool {
+    domains.detachSharedContext(group: lease.group, epoch: lease.epoch, pasid: pasid, unit: &unit)
+  }
+
+  /// Invalidate the detached context in the unit, fanned out by the
+  /// backend-neutral scope before any device-cache invalidation.
+  @_semantics("tarwin.context.any")
+  public mutating func invalidateSharedContext(
+    lease: GroupLease, pasid: UInt32, key: SvaContextKey
+  ) -> Bool {
+    domains.invalidateSharedContext(
+      group: lease.group, epoch: lease.epoch, pasid: pasid, key: key, unit: &unit)
+  }
+
+  /// Invalidate the whole PASID in every offered device cache.
+  @_semantics("tarwin.context.any")
+  public mutating func invalidateSharedContextDeviceCaches(lease: GroupLease, pasid: UInt32)
+    -> Bool
+  {
+    domains.invalidateSharedContextDeviceCaches(
+      group: lease.group, epoch: lease.epoch, pasid: pasid, unit: &unit)
+  }
+
+  /// Invalidate one live process range in the unit first and then in every
+  /// offered device cache, all for exactly the PASID and architectural key
+  /// of the binding. False leaves the memory range quarantined for retry.
+  @_semantics("tarwin.context.any")
+  public mutating func invalidateSharedPages(
+    lease: GroupLease, pasid: UInt32, key: SvaContextKey, base: UInt64, bytes: UInt64
+  ) -> Bool {
+    domains.invalidateSharedPages(
+      group: lease.group, epoch: lease.epoch, pasid: pasid, key: key, base: base, bytes: bytes,
+      unit: &unit)
+  }
+
+  /// Make a fully detached and invalidated context vacant. Only after this
+  /// answers true may the memory composition release the process-table pin.
+  @_semantics("tarwin.context.any")
+  public mutating func releaseSharedContext(lease: GroupLease, pasid: UInt32) -> Bool {
+    domains.releaseSharedContext(group: lease.group, epoch: lease.epoch, pasid: pasid, unit: &unit)
   }
 }
 

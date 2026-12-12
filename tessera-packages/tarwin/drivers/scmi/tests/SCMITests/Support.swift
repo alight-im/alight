@@ -64,6 +64,11 @@ final class Environment: SCMIEnvironment, @unchecked Sendable {
   {
     .success(model.hasEventChannel ? model.eventMemory : nil)
   }
+  func fastChannelMemory(
+    _ slot: DeviceSlotHandle, address: UInt64, byteCount: UInt64
+  ) -> Result<(any MmioRegisterBackend)?, DriverError> {
+    .success(model.fastChannelMemory(address: address, byteCount: byteCount))
+  }
   func eventInterrupt(_ slot: DeviceSlotHandle) -> Result<InterruptSource?, DriverError> {
     .success(
       model.hasEventChannel

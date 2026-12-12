@@ -104,6 +104,44 @@ public struct AmdViSharedDomain: ~Copyable {
     return table + ((iova >> 12) & 511) * 8
   }
 
+  /// Read one host-table leaf without creating a table. A zero slot is
+  /// vacant; a present processor-format user leaf is live; a not-present
+  /// nonzero leaf is the detached quarantine marker of exactly that frame.
+  /// Any other encoding is damaged evidence and makes the domain unusable
+  /// rather than being reinterpreted as vacancy.
+  public func leaf<M: AmdViMemory & ~Copyable>(iova: UInt64, memory: inout M) -> DmaLeaf {
+    guard iova != 0, iova & 4095 == 0, iova < (1 << 39) else { return .damaged }
+    var table = root
+    var shift: UInt64 = 39
+    while shift > 12 {
+      let slot = table + ((iova >> shift) & 511) * 8
+      guard let link = memory.word(slot) else { return .damaged }
+      // An absent upper-level entry means the whole subtree is vacant; it
+      // is not damage. A present one must be exactly the link encoding the
+      // domain writes, or interpreting it as a table would hide corruption.
+      if link == 0 { return .vacant }
+      let next = link & Self.address
+      guard link == next | Self.link, AmdViUnit.page(next) else { return .damaged }
+      table = next
+      shift -= 9
+    }
+    let slot = table + ((iova >> 12) & 511) * 8
+    guard let word = memory.word(slot) else { return .damaged }
+    if word == 0 { return .vacant }
+    let frame = word & Self.address
+    guard AmdViUnit.page(frame) else { return .damaged }
+    if word & Self.present != 0 {
+      let bits = word & ~Self.address
+      let required = Self.present | Self.user | Self.accessed
+      let allowed = required | Self.write | Self.dirty
+      guard bits & required == required, bits & ~allowed == 0,
+        bits & Self.write == 0 || bits & Self.dirty != 0
+      else { return .damaged }
+      return .live(frame)
+    }
+    return word == frame ? .detached(frame) : .damaged
+  }
+
   /// The slot/domain owner supplies only a currently pinned, authorized
   /// frame. An existing entry cannot be widened or overwritten. Processor
   /// tables have no write-only encoding, so a device-write mapping is also

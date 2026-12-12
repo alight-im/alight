@@ -73,6 +73,21 @@ public protocol DeviceDmaHardware {
   mutating func map(
     lease: GroupLease, address: UInt64, pin: UInt64, span: DmaSpan, memoryReadable: Bool
   ) -> Bool
+  /// Acquire one mapping's reference to a peer consent reservation. False
+  /// refuses the mapping before an IOVA entry or translation exists.
+  mutating func acquirePeerConsent(_ consent: UInt64) -> Bool
+  /// Install one authenticated peer-device aperture at `address` in the
+  /// lease's domain (Tarwin §19.4 rule 4). The aperture's bus physical
+  /// pages are device memory, so no Memory pin exists; the caller acquires
+  /// the consent reservation before this operation and keeps it until the
+  /// entry's mandatory retirement sequence. Installation must carry exactly
+  /// `access`: a translation unit that cannot encode a write-only peer
+  /// mapping refuses it rather than widening the agreement the two drivers
+  /// made. False installs nothing or leaves the range in the same
+  /// retirement quarantine an ordinary failed mapping uses.
+  mutating func mapPeer(
+    lease: GroupLease, address: UInt64, aperture: DeviceRange, access: DmaAccess
+  ) -> Bool
   /// Remove the translations of a range from the domain's tables.
   mutating func detach(group: UInt64, epoch: UInt64, base: UInt64, bytes: UInt64) -> Bool
   /// Invalidate the unit's cached translations of the range and wait for
@@ -99,6 +114,16 @@ extension DeviceDmaHardware {
   public mutating func prepare(_ memory: UnsafePointer<ObjectHeader>, span: DmaSpan)
     -> DmaPrepared?
   { nil }
+  /// A machine with no peer-aperture operation has no reservation to hand
+  /// out for one.
+  @_semantics("tarwin.context.any")
+  public mutating func acquirePeerConsent(_ consent: UInt64) -> Bool { false }
+  /// A translation unit that has no peer-aperture operation has no way to
+  /// prove the transfer isolated, so it refuses rather than emulating one.
+  @_semantics("tarwin.context.any")
+  public mutating func mapPeer(
+    lease: GroupLease, address: UInt64, aperture: DeviceRange, access: DmaAccess
+  ) -> Bool { false }
 }
 
 /// The DMA of a machine that has none: no slot gets a domain, so no mapping

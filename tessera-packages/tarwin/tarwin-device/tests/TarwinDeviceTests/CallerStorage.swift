@@ -278,13 +278,12 @@ final class CallerStorageTests: XCTestCase {
       return XCTFail("init")
     }
     for process in 10...12 as ClosedRange<UInt64> {
-      guard case .success = domain.bind(process: process, attach: { _ in true }) else {
+      guard case .success = bindTestProcess(&domain, process: process, attach: { _ in true }) else {
         return XCTFail("bind")
       }
     }
-    guard case .failure(.capacity) = domain.bind(process: 13, attach: { _ in true }) else {
-      return XCTFail("bound beyond capacity")
-    }
+    guard case .failure(.capacity) = bindTestProcess(&domain, process: 13, attach: { _ in true })
+    else { return XCTFail("bound beyond capacity") }
     guard let middle = domain.binding(forProcess: 11) else { return XCTFail("lookup") }
     XCTAssertEqual(domain.binding(forPasid: middle.pasid), middle)
     let done: (UInt64, UInt32) -> SvaCompletion = { _, _ in .complete }
@@ -296,9 +295,8 @@ final class CallerStorageTests: XCTestCase {
     XCTAssertNotNil(domain.binding(forProcess: 10))
     XCTAssertNotNil(domain.binding(forProcess: 12))
     // The kernel picks the freed PASID for the next process.
-    guard case .success(let next) = domain.bind(process: 13, attach: { _ in true }) else {
-      return XCTFail("rebind")
-    }
+    guard case .success(let next) = bindTestProcess(&domain, process: 13, attach: { _ in true })
+    else { return XCTFail("rebind") }
     XCTAssertEqual(next.pasid, middle.pasid)
     XCTAssertEqual(domain.binding(forProcess: 13), next)
   }
@@ -309,7 +307,9 @@ final class CallerStorageTests: XCTestCase {
   func testSvaLookupBenchmarkIsFlatInBindings() {
     func measure(_ bindings: UInt64) -> UInt64 {
       var domain = SvaDomain(group: 4, capacity: SvaDomain.maximumCapacity)!
-      for process in 1...bindings { domain.bind(process: process &* 0x9e37, attach: { _ in true }) }
+      for process in 1...bindings {
+        bindTestProcess(&domain, process: process &* 0x9e37, attach: { _ in true })
+      }
       return fastest(9) {
         for round in 0..<60_000 as Range<UInt64> {
           let process = (1 + round % 8) &* 0x9e37

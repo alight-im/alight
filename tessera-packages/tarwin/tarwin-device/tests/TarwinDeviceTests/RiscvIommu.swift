@@ -258,7 +258,7 @@ final class RiscvIommuTests: XCTestCase {
   private func pageRequestDomain(processes: [UInt64]) -> SvaDomain {
     guard var domain = SvaDomain(group: 9, capacity: 8) else { fatalError("domain construction") }
     for process in processes {
-      guard case .success = domain.bind(process: process, attach: { _ in true })
+      guard case .success = bindTestProcess(&domain, process: process, attach: { _ in true })
       else { fatalError("test binding was not admitted") }
     }
     return domain
@@ -523,6 +523,14 @@ final class RiscvIommuTests: XCTestCase {
       machine.stuck = false
       XCTAssertTrue(d.invalidateContext(process: id, space: 9, device: 0x500, unit: unit, memory: &m, registers: &r))
       XCTAssertTrue(d.releaseContext(process: id, memory: &m))
+      XCTAssertFalse(
+        d.releaseContext(process: id, memory: &m),
+        "a vacant process ID carries no detached-context marker to release again")
+      machine.translationInvalidations.removeAll()
+      XCTAssertFalse(
+        d.invalidateContext(process: id, space: 9, device: 0x500, unit: unit, memory: &m, registers: &r),
+        "a vacant process ID is not invalidated as though still quarantined")
+      XCTAssertTrue(machine.translationInvalidations.isEmpty)
       XCTAssertFalse(d.detachContext(process: id, memory: &m), "nothing bound")
       XCTAssertTrue(d.installContext(process: id, tables: tables(11, .sv48), unit: unit, memory: &m))
       XCTAssertTrue(d.detachContext(process: id, memory: &m))

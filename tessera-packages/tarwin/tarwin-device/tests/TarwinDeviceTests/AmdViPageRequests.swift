@@ -296,7 +296,7 @@ final class AmdViPageRequestServiceTests: XCTestCase {
   private func domain(processes: [UInt64]) -> SvaDomain {
     guard var domain = SvaDomain(group: 9, capacity: 8) else { fatalError("domain construction") }
     for process in processes {
-      guard case .success = domain.bind(process: process, attach: { _ in true })
+      guard case .success = bindTestProcess(&domain, process: process, attach: { _ in true })
       else { fatalError("test binding was not admitted") }
     }
     return domain

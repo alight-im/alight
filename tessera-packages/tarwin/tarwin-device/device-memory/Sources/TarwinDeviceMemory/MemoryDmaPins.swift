@@ -17,8 +17,12 @@ public protocol DmaMemoryGate {
   /// One word from the kernel's random generator; nil when none is ready.
   /// Under the device lock.
   mutating func randomWord() -> UInt64?
-  /// Give back the reservation of a peer consent (Tarwin §19.4 rule 4).
-  /// Under the device lock.
+  /// Acquire one peer mapping's reference to the reservation of a peer
+  /// consent (Tarwin §19.4 rule 4). Under the device lock; false refuses
+  /// before an IOVA entry or translation exists.
+  mutating func acquirePeerConsent(_ consent: UInt64) -> Bool
+  /// Give back one retired mapping's reference to the reservation of a
+  /// peer consent (Tarwin §19.4 rule 4). Under the device lock.
   mutating func releasePeerConsent(_ consent: UInt64) -> Bool
   /// Developer-mode recording (Tarwin §33). Under the device lock.
   mutating func recordDmaMap(lease: GroupLease, memory: UInt64, span: DmaSpan, iova: UInt64)
@@ -76,6 +80,10 @@ public struct MemoryDmaPins<Gate: DmaMemoryGate>: DmaMemoryPins {
     guard pins.release(pin) else { return false }
     gate.memoryNeedsDrain()
     return true
+  }
+  @_semantics("tarwin.context.any")
+  public mutating func acquirePeerConsent(_ consent: UInt64) -> Bool {
+    gate.acquirePeerConsent(consent)
   }
   @_semantics("tarwin.context.any")
   public mutating func releasePeerConsent(_ consent: UInt64) -> Bool {

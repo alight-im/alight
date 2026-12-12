@@ -663,12 +663,14 @@ public struct VtdScalableDomain: ~Copyable {
       .processPage(id, pasid, address), nil, registers: &registers, memory: &memory)
   }
   /// After `invalidateContext` and every requester's device-cache
-  /// invalidation succeeded: make the PASID reusable.
+  /// invalidation succeeded: make the PASID reusable. The still nonzero table
+  /// word is the exact detached-context proof and is cleared last; a vacant
+  /// entry is false rather than an idempotently repeated release.
   public func releaseContext<M: VtdTableMemory & ~Copyable>(pasid: UInt32, memory: inout M) -> Bool {
-    guard let e = entry(pasid, create: false, memory: &memory), memory.word(e) == 0 else {
-      return false
-    }
-    return memory.publish(e + 16, 0) && memory.publish(e + 8, 0)
+    guard let e = entry(pasid, create: false, memory: &memory), memory.word(e) == 0,
+      let table = memory.word(e + 16), table != 0
+    else { return false }
+    return memory.publish(e + 8, 0) && memory.publish(e + 16, 0)
   }
 
   /// Install only on an isolated requester with bus mastering blocked. The

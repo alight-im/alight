@@ -136,18 +136,27 @@ public final class HostedAddressSpace {
     let cleanSince: UInt64?
     let privateFilePage: Bool
     let filePage: FilePageBacking?
+    /// The maximum protection this mapping may carry. For most mappings it
+    /// is the installed memory-entry command; for a file page it remains the
+    /// reservation's authority even when copy-on-write installs the resident
+    /// page read-only.
+    let authority: HostedProtection
     var protections: [(range: Range<UInt64>, access: HostedProtection)]
 
     init(
       command: HostedMapCommand, charged: Bool, cleanSince: UInt64?, privateFilePage: Bool,
-      filePage: FilePageBacking? = nil
+      filePage: FilePageBacking? = nil, logicalProtection: HostedProtection? = nil,
+      authority: HostedProtection? = nil
     ) {
       self.command = command
       self.charged = charged
       self.cleanSince = cleanSince
       self.privateFilePage = privateFilePage
       self.filePage = filePage
-      protections = [(command.address..<(command.address + command.size), command.protection)]
+      self.authority = authority ?? command.protection
+      protections = [
+        (command.address..<(command.address + command.size), logicalProtection ?? command.protection)
+      ]
     }
 
     func protection(at address: UInt64) -> (range: Range<UInt64>, access: HostedProtection) {
@@ -240,20 +249,35 @@ public final class HostedAddressSpace {
   }
 
   public func protect(address: UInt64, size: UInt64, protection: HostedProtection) throws {
-    guard protection.isValid, !protection.contains(.execute) else {
-      throw HostedMemoryError.invalidProtection
-    }
+    guard protection.isValid else { throw HostedMemoryError.invalidProtection }
     try lock.withLock {
       let range = try checkedRange(address: address, size: size)
       var affected: [Mapping] = []
       var cursor = address
       while cursor < range.upperBound {
-        guard let mapped = mapping(containing: cursor) else { throw HostedMemoryError.invalidRange }
+        guard var mapped = mapping(containing: cursor) else { throw HostedMemoryError.invalidRange }
         let command = mapped.command
-        guard command.copy, !command.protection.contains(.execute),
-          protection.isSubset(of: command.protection)
-        else { throw HostedMemoryError.invalidProtection }
         guard pins[command.address] == nil else { throw HostedMemoryError.pinned }
+        // A clean writable file page is shared read-only storage even when
+        // its logical mapping may become writable. Write authority therefore
+        // first takes the same copy-on-write upgrade a write fault would;
+        // otherwise vm_protect would let the host write reach the shared
+        // cache page without a fault. The upgrade changes no bytes and no
+        // logical protection, so having it precede a later host-protection
+        // refusal is the same residency-side effect a write fault can have.
+        if protection.contains(.write), mapped.filePage != nil, !mapped.privateFilePage {
+          guard let upgraded = try upgradeFileWrite(mapped) else {
+            throw HostedMemoryError.invalidProtection
+          }
+          mapped = upgraded
+        }
+        // Mapping authority is the memory-entry maximum for ordinary and
+        // private-copy pages. For a still-clean file page it remains the
+        // reservation's authority even though copy-on-write installed the
+        // resident shared page read-only.
+        guard protection.isSubset(of: mapped.authority) else {
+          throw HostedMemoryError.invalidProtection
+        }
         affected.append(mapped)
         cursor = command.address + command.size
       }
@@ -268,15 +292,25 @@ public final class HostedAddressSpace {
       let batch = try mappings.values.sorted { $0.command.address < $1.command.address }.map {
         mapping in
         let map = mapping.command
-        guard map.copy || mapping.privateFilePage else { return mapping }
+        guard map.copy || mapping.privateFilePage else {
+          // Protection is task state, not memory-object state. A shared
+          // backing entry is the same entry in parent and child, but the
+          // mapping record that carries each task's protection spans is not:
+          // sharing it would let one process's later Memory.protect rewrite
+          // the other's metadata.
+          return Mapping(command: map, charged: mapping.charged,
+            cleanSince: mapping.cleanSince, privateFilePage: mapping.privateFilePage,
+            filePage: mapping.filePage, authority: mapping.authority)
+        }
         guard mapping.protections.allSatisfy({ $0.access.contains(.read) }) else {
           throw HostedMemoryError.unreadableForkRange
         }
         let entry = try task.snapshot(address: map.address, size: map.size)
         let copy = try HostedMapCommand(address: map.address, size: map.size, entry: entry,
-          protection: map.protection, copy: true)
+          protection: mapping.authority, copy: true)
         return Mapping(command: copy, charged: mapping.charged,
-          cleanSince: nil, privateFilePage: mapping.privateFilePage)
+          cleanSince: nil, privateFilePage: mapping.privateFilePage,
+          authority: mapping.authority)
       }
       try child.installBatch(batch)
       do {
@@ -290,11 +324,20 @@ public final class HostedAddressSpace {
             throw HostedMemoryError.invalidRange
           }
         }
-        for original in mappings.values where original.command.copy {
+        for original in mappings.values {
           let installed = child.mappings[original.command.address]!
-          for span in original.protections where span.access != original.command.protection {
-            try child.task.protect(address: span.range.lowerBound,
-              size: span.range.upperBound - span.range.lowerBound, protection: span.access)
+          for span in original.protections where span.access != installed.command.protection {
+            // A clean writable file page is still the shared read-only cache
+            // page in the child. Carrying its logical write authority across
+            // fork must not expose that authority on shared storage; the
+            // child's first write fault takes its own private copy instead.
+            // Narrower protection is safe to install immediately.
+            let writeBeyondInstalled = original.filePage != nil && span.access.contains(.write)
+              && !original.command.protection.contains(.write)
+            if !writeBeyondInstalled {
+              try child.task.protect(address: span.range.lowerBound,
+                size: span.range.upperBound - span.range.lowerBound, protection: span.access)
+            }
           }
           installed.protections = original.protections
         }
@@ -342,8 +385,15 @@ public final class HostedAddressSpace {
     try lock.withLock {
       guard access == .read || access == .write || access == .execute else { return .protection }
       if let mapped = mapping(containing: address) {
-        if mapped.protection(at: address).access.contains(access) { return .notPresentOnHost }
-        if access == .write, try upgradeFileWrite(mapped) != nil { return .mapped }
+        let logical = mapped.protection(at: address).access
+        // A writable file page is installed read-only while it is still the
+        // shared clean cache page. Logical write authority therefore reaches
+        // the copy-on-write upgrade before the host can be called present;
+        // a range explicitly narrowed to read-only never takes that upgrade.
+        if access == .write, logical.contains(.write), try upgradeFileWrite(mapped) != nil {
+          return .mapped
+        }
+        if logical.contains(access) { return .notPresentOnHost }
         return .protection
       }
       if guardIndex.find(containing: address) != nil { return .protection }
@@ -419,7 +469,7 @@ public final class HostedAddressSpace {
           guard file.protection.contains(access) else { throw HostedMemoryError.invalidProtection }
           mapped = try pageIn(cursor, from: file, access: access)
         }
-        if access == .write, !mapped.protection(at: cursor).access.contains(.write),
+        if access == .write, mapped.protection(at: cursor).access.contains(.write),
           let upgraded = try upgradeFileWrite(mapped)
         {
           mapped = upgraded
@@ -458,7 +508,8 @@ public final class HostedAddressSpace {
     let filePage = FilePageBacking(backing: file.backing, offset: offset, protection: file.protection)
     let mapping = Mapping(command: command, charged: true,
       cleanSince: privateCopy ? nil : DispatchTime.now().uptimeNanoseconds,
-      privateFilePage: privateCopy, filePage: privateCopy ? nil : filePage)
+      privateFilePage: privateCopy, filePage: privateCopy ? nil : filePage,
+      logicalProtection: privateCopy ? nil : file.protection, authority: file.protection)
     try install(mapping)
     return mapping
   }
@@ -472,19 +523,52 @@ public final class HostedAddressSpace {
     guard let filePage = mapping.filePage, !mapping.privateFilePage,
       filePage.protection.contains(.write)
     else { return nil }
+    let address = mapping.command.address
+    let logical = mapping.protection(at: address).access
+    // A resident file page is one page, so its logical protection is uniform.
+    // The private replacement is installed at that protection rather than at
+    // the file reservation's maximum: upgrading for a later Memory.protect
+    // must not temporarily turn an explicitly read-only or inaccessible page
+    // into writable storage if the protection exchange itself fails. An empty
+    // protection cannot be the protection of an initial memory-entry map, so
+    // it is installed read-only and immediately narrowed by the same locked
+    // replacement operation.
+    let installedProtection = logical.isEmpty ? HostedProtection.read : logical
     let entry = try filePage.backing.page(at: filePage.offset, writable: true)
     let command = try HostedMapCommand(
-      address: mapping.command.address, size: mapping.command.size, entry: entry,
-      protection: filePage.protection)
+      address: address, size: mapping.command.size, entry: entry,
+      protection: installedProtection)
     let upgraded = Mapping(command: command, charged: mapping.charged, cleanSince: nil,
-      privateFilePage: true)
-    let address = mapping.command.address
+      privateFilePage: true, authority: filePage.protection)
+    // Replacing the backing entry does not mutate protection state. In
+    // particular, a range explicitly narrowed before the copy remains
+    // narrowed afterwards; the private copy only carries the authority that
+    // a later protection mutation or write access may use.
+    upgraded.protections = mapping.protections
     guard pins[address] == nil else { throw HostedMemoryError.pinned }
     try task.unmap(address: address, size: mapping.command.size)
+    var replacementInstalled = false
     do {
       try task.map(command)
+      replacementInstalled = true
+      if logical != installedProtection {
+        try task.protect(address: address, size: command.size, protection: logical)
+      }
     } catch {
-      do { try task.map(mapping.command) } catch { throw HostedMemoryError.rollbackFailed }
+      if replacementInstalled {
+        do { try task.unmap(address: address, size: command.size) }
+        catch { throw HostedMemoryError.rollbackFailed }
+      }
+      do {
+        try task.map(mapping.command)
+        // Logical write authority on a still-clean page was the implicit
+        // copy-on-write state, whose host mapping is deliberately read-only.
+        // Only an explicitly inaccessible range needs its narrowing restored;
+        // read is already the clean page's installed protection.
+        if logical.isEmpty {
+          try task.protect(address: address, size: mapping.command.size, protection: logical)
+        }
+      } catch { throw HostedMemoryError.rollbackFailed }
       throw error
     }
     mappingIndex.remove(base: address)

@@ -1020,6 +1020,79 @@ final class AmdViTests: XCTestCase {
 }
 
 extension AmdViTests {
+  /// The shared PASID-table domain still owes ordinary no-PASID DMA the
+  /// same quarantine and isolation behavior; requests without a PASID use
+  /// PASID 0's processor-format host table.
+  func testSharedTranslationServesTheKernelDmaPath() {
+    let (machine, unit, memory, registers) = started { $0.shareAddressSpaces() }
+    var translation = AmdViSharedTranslation(
+      unit: unit, registers: registers, memory: memory, sharedPasidBits: 8)
+    checkDmaTranslation(&translation, requesters: (0x0310, 0x0318), exactDirections: false) {
+      machine.reach(UInt16($0), $1, write: $2)
+    }
+  }
+
+  /// As a backend-neutral shared-virtual translation the same domain
+  /// exposes exact PASID install, keyed invalidation, PASID-tagged ATC
+  /// invalidation and non-idempotent release. The device-visible evidence is
+  /// still read through the independent PASID-table walk and cache model.
+  func testSharedTranslationServesTheKernelSvaPath() {
+    var (machine, unit, memory, registers) = started { $0.shareAddressSpaces() }
+    var translation = AmdViSharedTranslation(
+      unit: unit, registers: registers, memory: memory, sharedPasidBits: 8)
+    let domain = translation.makeDomain(id: 7)!
+    var binding = translation.bind(domain, requester: 0x0310, deviceCache: true)!
+    XCTAssertTrue(translation.activate(&binding))
+    XCTAssertEqual(translation.sharedPasidBits(of: domain), 8)
+    XCTAssertEqual(translation.sharedContextInvalidationScope, .domain)
+
+    let va: UInt64 = 0x7f12_3456_7000
+    let tables = AmdViProcessTables(
+      table: machine.processTables(va, 0xb000_0000, writable: false), fiveLevel: false,
+      privilegedRequestsExcluded: true)
+    XCTAssertNil(translation.installSharedContext(domain, pasid: 0, tables: tables))
+    XCTAssertNil(translation.installSharedContext(domain, pasid: 1 << 8, tables: tables))
+    guard let key = translation.installSharedContext(domain, pasid: 3, tables: tables) else {
+      return XCTFail("a vacant in-width PASID was not installed")
+    }
+    XCTAssertEqual(key, SvaContextKey(addressSpace: 0))
+    XCTAssertEqual(machine.reach(0x0310, va, write: false, ats: true, pasid: 3), 0xb000_0000)
+
+    // Live-page invalidation carries the zero architectural key exactly and
+    // reaches the unit before the PASID-tagged device-cache invalidation.
+    machine.words[machine.words.first { $0.value == 0xb000_0000 | 5 }!.key] = 0
+    XCTAssertFalse(
+      translation.invalidateSharedContextPage(
+        domain, pasid: 3, key: SvaContextKey(addressSpace: 1), address: va))
+    XCTAssertTrue(translation.invalidateSharedContextPage(domain, pasid: 3, key: key, address: va))
+    XCTAssertEqual(
+      machine.reach(0x0310, va, write: false, ats: true, pasid: 3), 0xb000_0000,
+      "the device's own PASID-tagged copy survives the unit invalidation")
+    XCTAssertTrue(
+      translation.invalidateSharedDeviceCache(requester: 0x0310, pasid: 3, address: va, span: 0))
+    XCTAssertNil(machine.reach(0x0310, va, write: false, ats: true, pasid: 3))
+
+    XCTAssertFalse(translation.invalidateSharedContext(domain, pasid: 3, key: key, requester: nil), "still live")
+    XCTAssertFalse(translation.releaseSharedContext(domain, pasid: 3), "still live")
+    XCTAssertTrue(translation.detachSharedContext(domain, pasid: 3))
+    XCTAssertFalse(
+      translation.invalidateSharedContext(
+        domain, pasid: 3, key: SvaContextKey(addressSpace: 1), requester: nil),
+      "AMD-Vi contexts are named by domain and PASID, never by a nonzero key")
+    XCTAssertFalse(
+      translation.invalidateSharedContext(domain, pasid: 3, key: key, requester: 0x0310),
+      "whole-context invalidation is domain-scoped, not per requester")
+    XCTAssertTrue(translation.invalidateSharedContext(domain, pasid: 3, key: key, requester: nil))
+    XCTAssertTrue(
+      translation.invalidateSharedDeviceCache(requester: 0x0310, pasid: 3, address: 0, span: 52))
+    XCTAssertTrue(translation.releaseSharedContext(domain, pasid: 3))
+    XCTAssertFalse(
+      translation.releaseSharedContext(domain, pasid: 3),
+      "a vacant PASID carries no detached-context marker to release again")
+    XCTAssertTrue(
+      binding.retire(deviceStoppedAndDrained: true, unit: unit, memory: &memory, registers: &registers))
+  }
+
   func testServesTheKernelDmaPathAsATranslation() {
     let (machine, unit, memory, registers) = started()
     var translation = AmdViTranslation(unit: unit, registers: registers, memory: memory)

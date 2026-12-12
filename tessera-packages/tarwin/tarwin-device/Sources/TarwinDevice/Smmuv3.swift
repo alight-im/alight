@@ -786,7 +786,7 @@ public struct Smmuv3Domain: ~Copyable {
   ) -> Bool {
     guard substream != 0, process != 0, process != asid, unit.valid(stream),
       let context = context(substream, create: false, memory: &memory),
-      memory.word(context) == 0
+      memory.word(context) == 0, let table = memory.word(context + 8), table != 0
     else { return false }
     return unit.execute(
       .contextConfiguration(stream, substream), .addressSpace(process), registers: &registers,
@@ -806,12 +806,14 @@ public struct Smmuv3Domain: ~Copyable {
     return unit.execute(.address(process, address), nil, registers: &registers, memory: &memory)
   }
   /// After every stream's `invalidateContext` (and device-cache
-  /// invalidation) succeeded: make the substream reusable.
+  /// invalidation) succeeded: make the substream reusable. The still nonzero
+  /// table word is the exact detached-context proof; a vacant entry is false
+  /// rather than an idempotently repeated release.
   public func releaseContext<M: Smmuv3Memory & ~Copyable>(substream: UInt32, memory: inout M)
     -> Bool
   {
     guard substream != 0, let context = context(substream, create: false, memory: &memory),
-      memory.word(context) == 0
+      memory.word(context) == 0, let table = memory.word(context + 8), table != 0
     else { return false }
     return memory.publish(context + 24, 0) && memory.publish(context + 8, 0)
   }

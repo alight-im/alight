@@ -14,9 +14,13 @@ final class IommuModel {
   var features: UInt32 = 0
   var r32: [UInt32: UInt32] = [:], r64: [UInt32: UInt64] = [:]
   var head: UInt32 = 0, commandControl: UInt32 = 0, faultControl: UInt32 = 0
+  var pageRequestControl: UInt32 = 0
   var deepest: UInt64 = 4
   var stuck = false, acknowledges = true, deviceAnswers = true, rejectNext = false
   var order: [String] = []
+  /// The raw architectural command words in completion order, for tests
+  /// that must prove the exact PASID, device, address and span operands.
+  var commands: [(low: UInt64, high: UInt64)] = []
   private var pendingDevice = false
   func process() {
     guard !stuck, commandControl & 1 != 0, commandControl & 0x700 == 0 else { return }
@@ -37,6 +41,7 @@ final class IommuModel {
         return
       }
       order.append("c\(op)")
+      commands.append((low: low, high: words[queue + UInt64(head) * 16 + 8, default: 0]))
       head = (head + 1) % 256
     }
   }
@@ -133,6 +138,9 @@ struct IommuModelRegisters: RiscvIommuRegisters {
     case 0x20: return m.head
     case 0x48: return m.commandControl | (m.acknowledges && m.commandControl & 1 != 0 ? 1 << 16 : 0)
     case 0x4c: return m.faultControl | (m.acknowledges && m.faultControl & 1 != 0 ? 1 << 16 : 0)
+    case 0x50:
+      return m.pageRequestControl
+        | (m.acknowledges && m.pageRequestControl & 1 != 0 ? 1 << 16 : 0)
     default: return m.r32[o, default: 0]
     }
   }
@@ -145,6 +153,7 @@ struct IommuModelRegisters: RiscvIommuRegisters {
     switch o {
     case 0x48: m.commandControl = (m.commandControl & 0x700 & ~v) | (v & 1)
     case 0x4c: m.faultControl = (m.faultControl & 0x300 & ~v) | (v & 1)
+    case 0x50: m.pageRequestControl = v & 1
     default: m.r32[o] = v
     }
     m.process()

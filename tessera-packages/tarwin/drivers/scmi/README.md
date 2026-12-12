@@ -70,7 +70,23 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   protocol version 4, on a domain the platform marks) as the level's
   position in its own table; the family never sees the positions, both
   directions of translation are indexed when the table is read, and zero
-  on the limits wire is no limit on that side, never a level. A level
+  on the limits wire is no limit on that side, never a level. Limit and
+  level notifications use the same translation, so the family never sees
+  an indexed wire position. A domain whose attributes advertise
+  fastchannels has the four operational messages described independently:
+  `PROTOCOL_MESSAGE_ATTRIBUTES` is checked first, protocol version 4.0's
+  two-word describe request is distinguished from 4.1's added zero
+  capability selector, the exact channel size is four bytes for a level
+  and eight for limits, the limits memory is
+  maximum then minimum, and indexed levels use the same translation as
+  command payloads. A set writes its whole payload before the described
+  exact-width masked doorbell write; a description without a doorbell is
+  the platform's polling form. Memory the composition cannot map, a
+  message without fastchannel evidence or a refused optional description
+  leaves only that operation on its ordinary command form. Contradictory
+  successful descriptions — reserved bits, the wrong size, a doorbell on
+  a read that must always be available, or a doorbell shape its width
+  cannot carry — are malformed firmware evidence. A level
   the domain's table does not hold is refused before the platform is
   asked; a repeated table entry is a benign firmware quirk only while
   both copies agree.
@@ -91,7 +107,40 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   type; the family reads and sets it as a percentage while the clock's
   enable state is left unchanged. A percentage above 100 is refused
   before the platform is asked, and one the platform reports is malformed
-  evidence.
+  evidence. The clock protocol attributes' nonzero asynchronous-change
+  capacity and the composition's event lane together select the protocol's
+  asynchronous rate set: the immediate answer is bare acceptance, the
+  delayed response of the same token is completion evidence, and its clock
+  and low/high rate words are the operation's result. Without either piece
+  the synchronous command remains, so a rate-set call never returns before
+  the form it used has completed. Version-2 clock rate notifications keep
+  completed transitions and rate-change requests distinct: the first is
+  validated against the clock's immutable rate description because it is
+  evidence of what the clock became, while the second is coordination
+  evidence and may name a
+  rate the platform has not accepted. Both preserve the exact 64-bit rate
+  and causing agent, and drain from their own bounded 64-event queue.
+  A voltage domain whose version-2 attributes carry the asynchronous
+  level-set bit uses the same completion discipline: the immediate answer
+  is bare acceptance, and the delayed response's domain and signed level
+  words are the exact completion evidence. Capability, lane and event-area
+  room are all required; without any one the synchronous level set is
+  used. The attributes answer is immutable evidence cached separately
+  from the public description, so selecting the form never depends on
+  walking the level list and repeated sets do not ask for it again.
+  Reset attributes bit 31 is the domain's asynchronous autonomous-reset
+  capability. With the event lane and room for RESET_COMPLETE, a pulse
+  uses the exact autonomous/asynchronous flags and the completion's
+  domain word is checked before the call returns; explicit assertion and
+  deassertion stay synchronous because the protocol's asynchronous flag
+  exists only for autonomous reset. Attributes bit 30 is reset-notification
+  capability. RESET_ISSUED preserves the causing agent and exact reset
+  state: architectural zero is cold reset, implementation-defined states
+  keep their low-bit identifier opaquely, and reserved architectural
+  identifiers are malformed evidence. Resets the model itself performs
+  generate the notification after the reset, including behind an
+  asynchronous completion on the same lane. Reset events drain from their
+  own bounded 64-event queue.
   Sensor reads preserve the version's exact scalar or per-axis shape. When
   a sensor advertises asynchronous reads and the interface composition
   supplies the agent-directed area, its interrupt and a distinct interrupt
@@ -120,9 +169,13 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   in the state when the call returns, as the family contract requires.
   Without the lane the transition cannot be promised, so the domain is
   `unsupported` rather than turned early; a domain advertising neither
-  form is `unsupported` before the platform is asked at all. Sensor
-  notifications interleaved with the wait are routed exactly as in a
-  delayed sensor read.
+  form is `unsupported` before the platform is asked at all. Notifications
+  interleaved with the wait are routed exactly as in a delayed sensor read.
+  Completed power-state transitions and requests made by other agents are
+  separate subscriptions because the wire keeps coordination evidence
+  distinct from the platform's selected result. Both validate the exact
+  state layout, preserve the causing agent, and drain from their own
+  bounded 64-event queue.
   Powercap domains cross the channel as their attributes publish them:
   the cap bounds, measurement-interval bounds, power unit and parent are
   immutable discovery evidence asked once, a cap or interval outside the
@@ -135,21 +188,50 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   domain with concurrent power capping has its CPL descriptors walked
   however many answers they take; their identifiers, count, bounds and
   CPL0 agreement with the domain attributes are checked, and operations
-  carry the exact CPL identifier. Cap zero disables a limit as the
+  carry the exact CPL identifier. A powercap domain whose attributes
+  advertise fastchannels has each supported operation described
+  independently as exactly one word with the same discovery, mapping,
+  doorbell and polling discipline as performance fastchannels. Version 2
+  uses cap and power-averaging-interval channels. Version 3 uses the
+  protocol's CPL selector: cap and CAI channels are per concurrent power
+  limit, MAI and measured-power channels use CPL zero, and measured power
+  is the measurement channel's only payload while the family takes MAI
+  from its own channel. A measurement channel's optional doorbell is the
+  request trigger and is rung before power and MAI are read.
+  Cap zero disables a limit as the
   protocol defines, rather than being rejected merely because it is below
-  the configurable range. A domain advertising asynchronous cap changes
+  the configurable range. When no fastchannel carries the change, a domain
+  advertising asynchronous cap changes
   uses that form when the agent-directed lane can carry its completion:
   the immediate answer is bare acceptance, the delayed response of the
   same token is the completion evidence, and version 2 and version 3's
   different domain, cap and CPL payloads are checked exactly. Without the
-  lane the synchronous command remains the protocol's fallback. The
-  system-power protocol controls the one system rather
+  lane the synchronous command remains the protocol's fallback. Powercap
+  notification subscriptions first use `PROTOCOL_MESSAGE_ATTRIBUTES`, then
+  send the exact domain, enable-bit and threshold words. Cap subscriptions
+  are domain-wide because the wire is; version 3 events carry the CAI and
+  CPL identifier while version 2 events carry the one PAI and have no CPL
+  word. Measurement subscriptions replace the caller's thresholds exactly,
+  and version 3 measurement events carry the MAI absent from version 2's
+  payload. Events are validated against the subscribed domain and the
+  immutable CPL inventory, routed in lane order even when they arrive while
+  an asynchronous cap change is waiting, and drained from their own bounded
+  64-event queue with whole dropped events counted. Performance
+  limit and level subscriptions likewise use `PROTOCOL_MESSAGE_ATTRIBUTES`
+  before their exact domain and enable-bit commands; events validate the
+  subscribed domain and immutable level table, reject inverted ranges or
+  unknown levels, and drain independently. The system-power
+  protocol controls the one system rather
   than numbered resources: power-up is evidence the platform reports,
-  never a transition a running system can ask for, and a state outside
-  the specification's values is refused before the wire in one direction
-  and malformed evidence in the other. Powercap change notifications and
-  the system-power transition notification still need protocol-specific
-  subscription and routing.
+  never a transition a running system can ask for, a state outside the
+  specification's values is refused before the wire in one direction,
+  reserved state evidence is malformed in the other, and vendor-defined
+  state evidence is preserved opaquely. Its transition notifier uses the
+  exact one-word subscription when the agent-directed lane exists. Events
+  preserve the causing agent, graceful or forceful request and state;
+  a graceful shutdown's nonzero platform timeout is preserved while
+  timeout words outside the one case the specification makes valid are
+  malformed evidence. They drain from their own bounded 64-event queue.
   Statuses become
   `DriverError`s: not supported is `unsupported`; not found, denied and
   bad parameters are `invalidRequest`; the rest is `hardware`.
@@ -169,7 +251,10 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   supply the agent-directed shared-memory area and its interrupt; the
   driver's composition admits that lane only when both exist together
   with a distinct completion key, and otherwise keeps asynchronous
-  protocol forms on their synchronous fallback.
+  protocol forms on their synchronous fallback. Environments may also map
+  fastchannel memory and doorbells by the exact platform-described address
+  and size; the environment is the trust boundary for those physical
+  addresses, and without the mapping the operations remain commands.
   `scmiPinControlDescription(deviceTree:path:)`
   reads the `protocol@19` node's direct `-pins` children out of a flattened
   device tree, including their phandles, string pin/group/function names
@@ -190,9 +275,21 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   when the delayed response is published, and one the platform reports as
   failed never happens. A powercap command that suppresses its delayed
   response completes silently after the same modeled delay.
-  Sensor trip-point and continuous-update notifications share the same
-  lane in FIFO order, back-pressured while the agent owns it, and the
-  test side can emit their exact wire payloads.
+  Sensor trip-point, continuous-update, powercap change, system-power
+  transition, power-domain state/request, performance limit/level and
+  clock rate/request notifications share the same lane in FIFO order,
+  back-pressured while the agent owns it, and the test side can emit their
+  exact wire payloads. The model
+  preserves each powercap domain's subscription state and measurement
+  thresholds, and emits version-dependent cap/CPL and measurement/MAI
+  payload shapes exactly. Performance and powercap fastchannels are
+  separate modeled address regions, with version-3 powercap cap/CAI
+  regions per CPL and MAI/measurement regions at CPL zero: get channels
+  mirror platform state, set channels apply valid input through their
+  exact doorbell write (with performance level indexing preserved), a
+  doorbell-less model applies input as a polling platform when time
+  advances, and access shape or read-only-channel misuse is oracle
+  evidence rather than a protocol command.
   Its delayed-response faults cover late, foreign-token, error-status and
   truncated completions; the model answers a further asynchronous command
   busy while its one outstanding asynchronous command is occupied.
@@ -207,8 +304,9 @@ of every operation checked against what the test keeps;
 `SystemPowerCapTests` the system-power transitions and powercap domains,
 their exact wire forms, version 2 power-averaging behavior, version 3
 measurement/capping interval separation, paginated concurrent power
-limits, refusals before the platform is asked and one-command operation
-costs; `SensorTests` sparse sensor identifiers, exact
+limits, system-power notification subscription, timeout evidence and
+malformed notification evidence, refusals before the platform is asked and
+one-command operation costs; `SensorTests` sparse sensor identifiers, exact
 measurement representation, scalar and multi-axis readings, timestamps,
 interrupt-driven asynchronous reads through a matching delayed response,
 synchronous fallback without the event lane, fallback when the event key or
@@ -216,13 +314,42 @@ area cannot carry the form, malformed and late delayed completions,
 configuration, trip points, notification subscriptions and dispatch,
 interleaving with delayed reads, bounded queue overflow, suspended-event
 ordering, version 2 behavior and malformed inventory evidence;
+`FastChannelTests` performance level and limits through shared memory
+without further commands, exact indexed translation across both transport
+forms, independent command fallback for one operation, doorbell-less
+polling application, malformed channel-size evidence, version-2 powercap
+cap/PAI fastchannels, version-3 CPL-addressed powercap fastchannels,
+measured-power mirroring, doorbell-less powercap polling and per-message
+command preservation;
 `PowerDomainAsyncTests` asynchronous power-domain transitions through
 the event lane, synchronous-form preservation on domains that have it,
 refusals before the platform is asked and malformed or failed delayed
 completions; `PowercapAsyncTests` version 2 and version 3 asynchronous
 cap wire forms and completions, synchronous fallback without a usable
 event lane, interleaved sensor notifications, malformed or failed delayed
-completions and the cap's completion-time state change; `DescriptionTests`
+completions and the cap's completion-time state change;
+`PowercapNotificationTests` version 2 and version 3 subscription wire
+forms, capability evidence, cap/PAI and cap/CAI/CPL payloads, measurement
+payloads with and without MAI, unsolicited and malformed event evidence,
+queue overflow, lane capability refusals and notification interleaving
+during asynchronous cap completion; `ResourceNotificationTests`
+power-domain transition and request subscriptions, exact power-state
+layout validation, performance limit and level subscriptions, indexed
+wire translation, malformed ranges and levels, unexpected events and
+bounded overflow; `ClockAsyncTests` asynchronous clock-rate capacity
+discovery, exact completion payloads and fallback, failed or malformed
+completions, silent ignored completions and notification interleaving;
+`RegulatorAsyncTests` asynchronous voltage capability evidence, exact
+signed completion payloads, version/lane/capability fallback, malformed
+completions and immutable-attribute caching;
+`ResetAsyncNotificationTests` asynchronous reset completion and fallback,
+automatic reset-issued events for pulses and explicit assertion,
+implementation-defined state decoding, exact subscriptions and malformed
+reserved-state evidence; `ClockNotificationTests`
+exact clock subscription
+discovery, 64-bit completed and requested rates, version and capability
+refusals, invalid completed-rate evidence and bounded overflow;
+`DescriptionTests`
 the flattened-device-tree pin states;
 `DriverTests` the lifecycle and the channel against a platform that
 misbehaves; `ScaleTests` what each operation costs the platform, the same
@@ -236,14 +363,8 @@ the specification (Arm DEN 0056) and nothing holds it to a real platform.
 
 ## Not here
 
-- Notification subscription and event dispatch outside sensors. Sensor
-  trip-point and continuous-update notifications exist, but power-domain,
-  performance, powercap and system-power notifications do not.
 - Other transports (virtio, OP-TEE, ACPI PCC) and per-protocol channels.
-- The performance protocol's fastchannels, its statistics region and its
-  change notifications, and the powercap protocol's fastchannels and change
-  notifications: levels, limits, caps and intervals cross the channel as
-  commands.
+- The performance protocol's statistics region and QoS controls.
 - A conformer of `SCMIEnvironment`, and the manager code that maps a
   device's `clocks`, `resets`, `power-domains`, `pinctrl-N` and supply
   properties onto these families: the driver runtime does not exist yet.

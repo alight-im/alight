@@ -368,7 +368,7 @@ final class SensorTests: XCTestCase {
     bench.model.emitSensorNotification(message: 0, payload: [0, 7])
     bench.driver.eventInterruptDelivered()
     XCTAssertEqual(try sensors.takeEvents().get(), PlatformSensorEventDrain(events: [], dropped: 0))
-    XCTAssertTrue(bench.manager.journal.lines.contains { $0.contains("sensor event not serviced") })
+    XCTAssertTrue(bench.manager.journal.lines.contains { $0.contains("platform event not serviced") })
     XCTAssertEqual(bench.model.findings, [])
 
     bench.model.emitSensorNotification(message: 0, payload: [0, 7, 1 << 17])

@@ -89,6 +89,9 @@ final class Board: @unchecked Sendable {
   var cached: [Translation] { note { $0.caches.values.flatMap { $0 } } }
   /// Pinned Memory spans by token.
   var pins: [UInt64: (memory: UInt64, offset: UInt64, bytes: UInt64)] = [:]
+  /// Live peer-consent mapping references by consent identifier.
+  var peerConsents: [UInt64: UInt64] = [:]
+  var refusePeerConsent = false
   var memoryBytes: [UInt64: UInt64] = [:]
   /// Groups whose isolation offers no DMA domain.
   var withoutDma: Set<UInt64> = []

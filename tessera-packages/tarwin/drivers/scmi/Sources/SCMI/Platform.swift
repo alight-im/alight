@@ -50,7 +50,11 @@ struct SCMIPlatform: Sendable {
     static let attributes: UInt8 = 0x3
     static let stateSet: UInt8 = 0x4
     static let stateGet: UInt8 = 0x5
+    static let stateNotify: UInt8 = 0x6
+    static let stateChangeRequestedNotify: UInt8 = 0x7
     static let nameGet: UInt8 = 0x8
+    static let stateChangeNotifications: UInt32 = 1 << 31
+    static let stateChangeRequestedNotifications: UInt32 = 1 << 28
     static let extendedName: UInt32 = 1 << 27
     /// The attributes word's transition evidence: bit 29 is a domain the
     /// platform changes before it answers, bit 30 one it may only finish
@@ -71,6 +75,8 @@ struct SCMIPlatform: Sendable {
     static let rateGet: UInt8 = 0x6
     static let configSet: UInt8 = 0x7
     static let nameGet: UInt8 = 0x8
+    static let rateNotify: UInt8 = 0x9
+    static let rateChangeRequestedNotify: UInt8 = 0xa
     static let configGet: UInt8 = 0xb
     static let possibleParentsGet: UInt8 = 0xc
     static let parentSet: UInt8 = 0xd
@@ -81,6 +87,8 @@ struct SCMIPlatform: Sendable {
     static let extendedConfiguration: UInt32 = 1 << 27
     static let parentClock: UInt32 = 1 << 28
     static let extendedName: UInt32 = 1 << 29
+    static let rateChangeRequestedNotifications: UInt32 = 1 << 30
+    static let rateChangeNotifications: UInt32 = 1 << 31
     static let unchanged: UInt32 = 3
     static let dutyCycleType: UInt32 = 1
     static let permissionState: UInt32 = 1 << 31
@@ -92,10 +100,14 @@ struct SCMIPlatform: Sendable {
   enum Reset {
     static let attributes: UInt8 = 0x3
     static let reset: UInt8 = 0x4
+    static let notify: UInt8 = 0x5
     static let nameGet: UInt8 = 0x6
     static let extendedName: UInt32 = 1 << 29
+    static let notifications: UInt32 = 1 << 30
+    static let asynchronous: UInt32 = 1 << 31
     static let autonomous: UInt32 = 1 << 0
     static let assert: UInt32 = 1 << 1
+    static let asynchronousReset: UInt32 = 1 << 2
     static let noLatency: UInt32 = 0xffff_ffff
   }
   enum Voltage {
@@ -107,6 +119,7 @@ struct SCMIPlatform: Sendable {
     static let levelGet: UInt8 = 0x8
     static let nameGet: UInt8 = 0x9
     static let extendedName: UInt32 = 1 << 30
+    static let asynchronousLevelSet: UInt32 = 1 << 31
     static let mode: UInt32 = 0xf
     static let on: UInt32 = 0x7
     static let off: UInt32 = 0x0
@@ -118,9 +131,15 @@ struct SCMIPlatform: Sendable {
     static let limitsGet: UInt8 = 0x6
     static let levelSet: UInt8 = 0x7
     static let levelGet: UInt8 = 0x8
+    static let limitsNotify: UInt8 = 0x9
+    static let levelNotify: UInt8 = 0xa
+    static let describeFastChannel: UInt8 = 0xb
     static let nameGet: UInt8 = 0xc
     static let setLimits: UInt32 = 1 << 31
     static let setLevel: UInt32 = 1 << 30
+    static let limitsChangeNotifications: UInt32 = 1 << 29
+    static let levelChangeNotifications: UInt32 = 1 << 28
+    static let fastchannels: UInt32 = 1 << 27
     static let extendedName: UInt32 = 1 << 26
     static let levelIndexing: UInt32 = 1 << 25
   }
@@ -161,6 +180,16 @@ struct SCMIPlatform: Sendable {
   struct Family: Sendable {
     let major: UInt16
     let count: Int
+    /// Protocol-wide asynchronous operations the platform can have
+    /// outstanding, where its attributes encode such a limit. Zero means
+    /// either no asynchronous form or no published limit.
+    let maximumPendingAsynchronous: Int
+
+    init(major: UInt16, count: Int, maximumPendingAsynchronous: Int = 0) {
+      self.major = major
+      self.count = count
+      self.maximumPendingAsynchronous = maximumPendingAsynchronous
+    }
   }
 
   /// Pin control has three resource spaces rather than one count: pins,
@@ -182,11 +211,32 @@ struct SCMIPlatform: Sendable {
     var groups: [Int]
   }
 
+  /// The immutable attributes evidence of one voltage domain. It is kept
+  /// apart from the public description because choosing the synchronous or
+  /// asynchronous level-set form must not depend on walking the level list.
+  struct RegulatorWireDescription: Sendable {
+    var shortName: [UInt32]
+    var extendedName: Bool
+    var asynchronousLevelSet: Bool
+  }
+
+  /// The immutable attributes evidence of one reset domain. Reset
+  /// completion and notification forms are needed independently of the
+  /// public name and latency description.
+  struct ResetWireDescription: Sendable {
+    var shortName: [UInt32]
+    var latency: UInt32
+    var extendedName: Bool
+    var asynchronous: Bool
+    var notifications: Bool
+  }
+
   /// One performance domain the platform implements. `indexing` is the
   /// version-4 wire on which levels cross the channel as their index in
   /// the domain's table rather than as the performance level itself.
   struct PerformanceResources: Sendable {
     let major: UInt16
+    let minor: UInt16
     let count: Int
     let powerScale: PerformancePowerScale
   }
@@ -210,6 +260,8 @@ struct SCMIPlatform: Sendable {
     var extendedName: Bool
     var synchronous: Bool
     var asynchronous: Bool
+    var stateChangeNotifications: Bool
+    var stateChangeRequestedNotifications: Bool
     var name: String?
   }
 
@@ -217,6 +269,9 @@ struct SCMIPlatform: Sendable {
     var indexing: Bool
     var canSetLevel: Bool
     var canSetLimits: Bool
+    var levelChangeNotifications: Bool
+    var limitsChangeNotifications: Bool
+    var fastchannels: Bool
     var name: String
     var sustainedLevel: UInt32?
     var sustainedFrequencyKilohertz: UInt32?
@@ -233,6 +288,9 @@ struct SCMIPlatform: Sendable {
   /// asynchronous. Nil means only synchronous commands exist; capability
   /// bits remain discovery evidence and the synchronous form is used.
   var events: SCMIEventChannel?
+  /// The composition's mapping surface for platform-described fastchannel
+  /// memory. Nil is a synchronous command-only composition.
+  let fastChannelMapping: SCMIFastChannelMemoryMapping?
   let identity: SCMIIdentity
   let baseVersion: UInt32
   let clocks: Family?
@@ -253,19 +311,43 @@ struct SCMIPlatform: Sendable {
   var pinStates: [SCMIResolvedPinControlStateDescription] = []
   /// Protocols the platform lists and then would not describe.
   let unusable: [UInt8]
-  private var clockDescriptions: [Int: ClockDescription] = [:]
+  /// Clock discovery is immutable for the platform epoch. It is internal
+  /// rather than private because notification validation is split into the
+  /// resource-notification source file.
+  var clockDescriptions: [Int: ClockDescription] = [:]
+  /// Immutable per-clock notification capability evidence from the
+  /// attributes word, indexed with the description it was discovered with.
+  var clockRateChangeNotificationSupport: [Int: Bool] = [:]
+  var clockRateChangeRequestedNotificationSupport: [Int: Bool] = [:]
   /// Whether each clock's immutable attributes carry the version-3 extended
   /// configuration bit. The bit means the configuration commands exist, not
   /// necessarily that their duty-cycle type does.
   private var clockExtendedConfigurations: [Int: Bool] = [:]
   private var clockControlEvidence: [Int: ClockControlEvidence] = [:]
+  private var regulatorWireDescriptions: [Int: RegulatorWireDescription] = [:]
   private var regulatorDescriptions: [Int: RegulatorDescription] = [:]
+  private var resetWireDescriptions: [Int: ResetWireDescription] = [:]
   private var resetDescriptions: [Int: ResetDescription] = [:]
   private var domainDescriptions: [Int: PowerDomainWireDescription] = [:]
   private var pinDescriptions: [Int: PinDescription] = [:]
   private var pinGroupDescriptions: [Int: PinGroupDescription] = [:]
   private var pinFunctionDescriptions: [Int: PinFunctionDescription] = [:]
-  private var performanceDescriptions: [Int: PerformanceDomainWireDescription] = [:]
+  /// Performance discovery is immutable for the platform epoch. It is
+  /// internal rather than private because notification validation is split
+  /// into the resource-notification source file.
+  var performanceDescriptions: [Int: PerformanceDomainWireDescription] = [:]
+  /// Fastchannels are immutable transport evidence for the same epoch.
+  /// `performanceFastChannelsComplete` distinguishes a domain already found
+  /// to have no usable channels from one never described, while keeping the
+  /// ordinary command form available in either case.
+  private var performanceFastChannelCache: [Int: SCMIPerformanceFastChannels] = [:]
+  private var performanceFastChannelsComplete: Set<Int> = []
+  /// Powercap fastchannels are the same immutable transport evidence.
+  /// Version 2 is per-domain; version 3 additionally keys cap and CAI
+  /// discovery by concurrent power limit while MAI and measurements use
+  /// the protocol's zero selector.
+  var powercapFastChannelCache: [Int: [Int: SCMIPowercapFastChannels]] = [:]
+  var powercapFastChannelsComplete: [Int: Set<Int>] = [:]
   /// Sensor discovery is immutable for the platform epoch. It is internal
   /// rather than private because the wire implementation is split into the
   /// sensor source file; only that extension mutates it.
@@ -283,6 +365,49 @@ struct SCMIPlatform: Sendable {
   var pendingSensorEvents: [PlatformSensorEvent] = []
   var droppedSensorEvents: UInt64 = 0
   static let maximumPendingSensorEvents = 64
+  /// Powercap notification subscriptions this agent successfully made.
+  /// The keys are resource numbers, matching the sensor subscription
+  /// state; the cap subscription is domain-wide even though each event
+  /// names one concurrent power limit.
+  var capNotificationPowercapDomains: Set<Int> = []
+  var measurementNotificationPowercapDomains: Set<Int> = []
+  /// Platform-initiated powercap events not yet taken by the composition.
+  /// Their bound is independent of the sensor queue because neither
+  /// protocol's evidence may starve the other's behind an event storm.
+  var pendingPowercapEvents: [PowercapEvent] = []
+  var droppedPowercapEvents: UInt64 = 0
+  static let maximumPendingPowercapEvents = 64
+  /// Whether this agent successfully subscribed to system-power transition
+  /// notifications, and their bounded local queue. The system-power
+  /// protocol has one system rather than numbered resources.
+  var systemPowerNotificationsEnabled = false
+  var pendingSystemPowerEvents: [SCMISystemPowerEvent] = []
+  var droppedSystemPowerEvents: UInt64 = 0
+  static let maximumPendingSystemPowerEvents = 64
+  /// Power-domain and performance notification subscriptions and queues.
+  /// As with every resource protocol, keys are family resource numbers,
+  /// not the wire identifiers those numbers happen to equal today.
+  var stateNotificationPowerDomains: Set<Int> = []
+  var stateRequestNotificationPowerDomains: Set<Int> = []
+  var pendingPowerDomainEvents: [SCMIPowerDomainEvent] = []
+  var droppedPowerDomainEvents: UInt64 = 0
+  static let maximumPendingPowerDomainEvents = 64
+  var limitsNotificationPerformanceDomains: Set<Int> = []
+  var levelNotificationPerformanceDomains: Set<Int> = []
+  var pendingPerformanceEvents: [SCMIPerformanceEvent] = []
+  var droppedPerformanceEvents: UInt64 = 0
+  static let maximumPendingPerformanceEvents = 64
+  var rateNotificationClocks: Set<Int> = []
+  var rateRequestNotificationClocks: Set<Int> = []
+  var pendingClockEvents: [SCMIClockEvent] = []
+  var droppedClockEvents: UInt64 = 0
+  static let maximumPendingClockEvents = 64
+  /// Reset-notification subscriptions and their independent bounded local
+  /// queue. Reset events can concern domains a caller never itself resets.
+  var notificationResets: Set<Int> = []
+  var pendingResetEvents: [SCMIResetEvent] = []
+  var droppedResetEvents: UInt64 = 0
+  static let maximumPendingResetEvents = 64
   /// Powercap domain evidence is immutable for the platform epoch, asked
   /// for once when first wanted. It is internal rather than private
   /// because the wire implementation is split into the powercap source
@@ -324,8 +449,12 @@ struct SCMIPlatform: Sendable {
 
   /// Asks the platform what it is. A platform whose base protocol is not
   /// one this driver knows is `unsupported`.
-  init(channel: SCMIChannel, events: SCMIEventChannel? = nil) throws(DriverError) {
+  init(
+    channel: SCMIChannel, events: SCMIEventChannel? = nil,
+    fastChannelMapping: SCMIFastChannelMemoryMapping? = nil
+  ) throws(DriverError) {
     self.events = events
+    self.fastChannelMapping = fastChannelMapping
     var channel = channel
     let base = SCMIProtocolID.base
     let reportedBaseVersion = try channel.call(
@@ -369,7 +498,10 @@ struct SCMIPlatform: Sendable {
       protocols: protocols)
 
     var unusable: [UInt8] = []
-    func family(_ id: UInt8, newestMajor: UInt16) throws(DriverError) -> Family? {
+    func family(
+      _ id: UInt8, newestMajor: UInt16, asynchronousMaximumMask: UInt32? = nil,
+      reservedMask: UInt32 = 0
+    ) throws(DriverError) -> Family? {
       guard protocols.contains(id) else { return nil }
       do throws(DriverError) {
         let reported = try channel.call(id, Common.version, atLeast: 1, "a protocol's version")[0]
@@ -377,7 +509,15 @@ struct SCMIPlatform: Sendable {
           &channel, id, reported: reported, newestMajor: newestMajor)
         let attributes = try channel.call(
           id, Common.attributes, atLeast: 1, "a protocol's attributes")[0]
-        return Family(major: UInt16(version >> 16), count: Int(attributes & 0xffff))
+        guard attributes & reservedMask == 0 else {
+          throw .hardware(attributes, "a protocol's attributes use reserved bits")
+        }
+        let maximumPending = asynchronousMaximumMask.map {
+          Int((attributes & $0) >> UInt32($0.trailingZeroBitCount))
+        } ?? 0
+        return Family(
+          major: UInt16(version >> 16), count: Int(attributes & 0xffff),
+          maximumPendingAsynchronous: maximumPending)
       } catch {
         // A platform that is not there fails the start; one that only will
         // not describe a protocol goes without it.
@@ -386,7 +526,9 @@ struct SCMIPlatform: Sendable {
         return nil
       }
     }
-    clocks = try family(SCMIProtocolID.clock, newestMajor: 3)
+    clocks = try family(
+      SCMIProtocolID.clock, newestMajor: 3, asynchronousMaximumMask: 0x00ff_0000,
+      reservedMask: 0xff00_0000)
     regulators = try family(SCMIProtocolID.voltage, newestMajor: 2)
     resets = try family(SCMIProtocolID.reset, newestMajor: 3)
     domains = try family(SCMIProtocolID.powerDomain, newestMajor: 3)
@@ -442,7 +584,8 @@ struct SCMIPlatform: Sendable {
         } else {
           powerScale = .unitless
         }
-        performance = PerformanceResources(major: major, count: count, powerScale: powerScale)
+        performance = PerformanceResources(
+          major: major, minor: UInt16(version & 0xffff), count: count, powerScale: powerScale)
       } catch {
         if error == .deviceRemoved || error == .deviceNotResponding { throw error }
         if case .hardware = error { throw error }
@@ -477,7 +620,7 @@ struct SCMIPlatform: Sendable {
   }
 
   /// The family's resource `index`, as the platform numbers it.
-  private func resource(_ family: Family?, _ index: Int, _ kind: String) throws(DriverError)
+  func resource(_ family: Family?, _ index: Int, _ kind: String) throws(DriverError)
     -> UInt32
   {
     guard let family else { throw .unsupported("the platform has no " + kind + "s") }
@@ -647,6 +790,10 @@ struct SCMIPlatform: Sendable {
     }
     clockExtendedConfigurations[clock] =
       answer[0] & Clock.extendedConfiguration != 0 && clocks!.major >= 3
+    clockRateChangeNotificationSupport[clock] =
+      answer[0] & Clock.rateChangeNotifications != 0 && clocks!.major >= 2
+    clockRateChangeRequestedNotificationSupport[clock] =
+      answer[0] & Clock.rateChangeRequestedNotifications != 0 && clocks!.major >= 2
     var possibleParents: [Int]?
     if answer[0] & Clock.parentClock != 0, clocks!.major >= 3 {
       possibleParents = try clockPossibleParents(id, clockCount: UInt32(clocks!.count))
@@ -701,10 +848,28 @@ struct SCMIPlatform: Sendable {
     case .up: round = 1
     case .closest: round = 2
     }
-    _ = try channel.call(
-      SCMIProtocolID.clock, Clock.rateSet,
-      [round << 2, id, UInt32(truncatingIfNeeded: hertz), UInt32(truncatingIfNeeded: hertz >> 32)],
-      "setting a clock's rate")
+    let parameters = [
+      round << 2, id, UInt32(truncatingIfNeeded: hertz), UInt32(truncatingIfNeeded: hertz >> 32),
+    ]
+    // The protocol publishes how many asynchronous rate changes it can
+    // queue. When it publishes a nonzero capacity and the composition has
+    // the agent-directed lane, use that completion rather than blocking the
+    // command lane for the transition. The delayed response carries the
+    // exact clock and resulting rate, so no follow-up read is needed.
+    if clocks!.maximumPendingAsynchronous > 0, let eventChannel = events,
+      eventChannel.capacity >= 4
+    {
+      var asynchronous = parameters
+      asynchronous[0] |= 1
+      let answer = try callWithDelayedResponse(
+        SCMIProtocolID.clock, Clock.rateSet, asynchronous, atLeast: 3,
+        "setting a clock's rate")
+      guard answer[0] == id else {
+        throw .hardware(answer[0], "the platform's clock completion names another clock")
+      }
+      return UInt64(answer[1]) | UInt64(answer[2]) << 32
+    }
+    _ = try channel.call(SCMIProtocolID.clock, Clock.rateSet, parameters, "setting a clock's rate")
     return try rate(clock: clock)
   }
 
@@ -798,15 +963,32 @@ struct SCMIPlatform: Sendable {
 
   // MARK: Regulators
 
+  /// The regulator attributes that determine the level-set form. They are
+  /// immutable platform evidence and are asked for once even when the
+  /// caller never asks for the regulator's public description.
+  mutating func regulatorWireDescription(
+    regulator: Int
+  ) throws(DriverError) -> RegulatorWireDescription {
+    let id = try resource(regulators, regulator, "regulator")
+    if let known = regulatorWireDescriptions[regulator] { return known }
+    let answer = try channel.call(
+      SCMIProtocolID.voltage, Voltage.attributes, [id], atLeast: 5, "a regulator")
+    let description = RegulatorWireDescription(
+      shortName: Array(answer[1..<5]),
+      extendedName: answer[0] & Voltage.extendedName != 0 && regulators!.major >= 2,
+      asynchronousLevelSet: answer[0] & Voltage.asynchronousLevelSet != 0 && regulators!.major >= 2)
+    regulatorWireDescriptions[regulator] = description
+    return description
+  }
+
   mutating func describe(regulator: Int) throws(DriverError) -> RegulatorDescription {
     let id = try resource(regulators, regulator, "regulator")
     if let known = regulatorDescriptions[regulator] { return known }
     let protocolID = SCMIProtocolID.voltage
-    let answer = try channel.call(protocolID, Voltage.attributes, [id], atLeast: 5, "a regulator")
+    let wire = try regulatorWireDescription(regulator: regulator)
     let name = try name(
-      protocolID, id, short: answer[1..<5],
-      extended: answer[0] & Voltage.extendedName != 0 && regulators!.major >= 2,
-      command: Voltage.nameGet)
+      protocolID, id, short: wire.shortName[...],
+      extended: wire.extendedName, command: Voltage.nameGet)
     let (entries, isRange) = try pieces(
       protocolID, Voltage.describeLevels, id, width: 1, "a regulator's levels")
     let values = entries.map { Int64(Int32(bitPattern: $0[$0.startIndex])) }
@@ -851,23 +1033,55 @@ struct SCMIPlatform: Sendable {
     guard let level = Int32(exactly: microvolts) else {
       throw .invalidRequest("no regulator of the platform reaches that level")
     }
+    let wire = try regulatorWireDescription(regulator: regulator)
+    let word = UInt32(bitPattern: level)
+    // Version 2's asynchronous level set completes with the domain and
+    // level on the agent-directed lane. The response is three payload
+    // words including its status; without that room only the synchronous
+    // form can prove completion.
+    if wire.asynchronousLevelSet, let eventChannel = events, eventChannel.capacity >= 3 {
+      let completion = try callWithDelayedResponse(
+        SCMIProtocolID.voltage, Voltage.levelSet, [id, 1, word], atLeast: 2,
+        "setting a regulator's level")
+      guard completion.count == 2, completion[0] == id, completion[1] == word else {
+        throw .hardware(
+          completion.first ?? UInt32(completion.count),
+          "the platform's regulator completion names another domain or level")
+      }
+      return
+    }
     _ = try channel.call(
-      SCMIProtocolID.voltage, Voltage.levelSet, [id, 0, UInt32(bitPattern: level)],
-      "setting a regulator's level")
+      SCMIProtocolID.voltage, Voltage.levelSet, [id, 0, word], "setting a regulator's level")
   }
 
   // MARK: Resets
 
+  /// The reset attributes that determine completion and notification
+  /// forms. They are immutable platform evidence and are asked for once
+  /// even when the caller never asks for the public description.
+  mutating func resetWireDescription(reset: Int) throws(DriverError) -> ResetWireDescription {
+    let id = try resource(resets, reset, "reset")
+    if let known = resetWireDescriptions[reset] { return known }
+    let answer = try channel.call(
+      SCMIProtocolID.reset, Reset.attributes, [id], atLeast: 6, "a reset")
+    let description = ResetWireDescription(
+      shortName: Array(answer[2..<6]), latency: answer[1],
+      extendedName: answer[0] & Reset.extendedName != 0 && resets!.major >= 3,
+      asynchronous: answer[0] & Reset.asynchronous != 0,
+      notifications: answer[0] & Reset.notifications != 0)
+    resetWireDescriptions[reset] = description
+    return description
+  }
+
   mutating func describe(reset: Int) throws(DriverError) -> ResetDescription {
     let id = try resource(resets, reset, "reset")
     if let known = resetDescriptions[reset] { return known }
-    let protocolID = SCMIProtocolID.reset
-    let answer = try channel.call(protocolID, Reset.attributes, [id], atLeast: 6, "a reset")
+    let wire = try resetWireDescription(reset: reset)
     let name = try name(
-      protocolID, id, short: answer[2..<6],
-      extended: answer[0] & Reset.extendedName != 0 && resets!.major >= 3, command: Reset.nameGet)
+      SCMIProtocolID.reset, id, short: wire.shortName[...],
+      extended: wire.extendedName, command: Reset.nameGet)
     let description = ResetDescription(
-      name: name, latencyMicroseconds: answer[1] == Reset.noLatency ? nil : answer[1])
+      name: name, latencyMicroseconds: wire.latency == Reset.noLatency ? nil : wire.latency)
     resetDescriptions[reset] = description
     return description
   }
@@ -881,6 +1095,21 @@ struct SCMIPlatform: Sendable {
 
   mutating func pulse(reset: Int) throws(DriverError) {
     let id = try resource(resets, reset, "reset")
+    let wire = try resetWireDescription(reset: reset)
+    // The asynchronous form exists only for an autonomous reset. Its
+    // completion is the domain word of RESET_COMPLETE; two payload words
+    // including the status must fit the event area.
+    if wire.asynchronous, let eventChannel = events, eventChannel.capacity >= 2 {
+      let completion = try callWithDelayedResponse(
+        SCMIProtocolID.reset, Reset.reset,
+        [id, Reset.autonomous | Reset.asynchronousReset, 0], atLeast: 1, "a reset")
+      guard completion.count == 1, completion[0] == id else {
+        throw .hardware(
+          completion.first ?? UInt32(completion.count),
+          "the platform's reset completion names another domain")
+      }
+      return
+    }
     _ = try channel.call(
       SCMIProtocolID.reset, Reset.reset, [id, Reset.autonomous, 0], "a reset")
   }
@@ -890,7 +1119,7 @@ struct SCMIPlatform: Sendable {
   /// The domain's immutable attributes evidence, asked for once: the
   /// transition forms the platform implements for it, with the short
   /// name and extended-name bit kept for the family's description.
-  private mutating func powerDomainWireDescription(
+  mutating func powerDomainWireDescription(
     domain: Int
   ) throws(DriverError) -> PowerDomainWireDescription {
     let id = try resource(domains, domain, "power domain")
@@ -902,6 +1131,8 @@ struct SCMIPlatform: Sendable {
       extendedName: answer[0] & Power.extendedName != 0 && domains!.major >= 3,
       synchronous: answer[0] & Power.synchronousTransitions != 0,
       asynchronous: answer[0] & Power.asynchronousTransitions != 0,
+      stateChangeNotifications: answer[0] & Power.stateChangeNotifications != 0,
+      stateChangeRequestedNotifications: answer[0] & Power.stateChangeRequestedNotifications != 0,
       name: nil)
     domainDescriptions[domain] = description
     return description
@@ -923,18 +1154,28 @@ struct SCMIPlatform: Sendable {
     let id = try resource(domains, domain, "power domain")
     let state = try channel.call(
       SCMIProtocolID.powerDomain, Power.stateGet, [id], atLeast: 1, "a power domain's state")[0]
-    switch state {
-    case 0: return .on
-    case Power.off: return .off
-    default:
-      return .other(identifier: state & Power.identifier, retains: state & Power.lost == 0)
-    }
+    return try Self.powerDomainState(wire: state)
+  }
+
+  /// Routes one platform notification to the protocol implementation that
+  /// subscribed to it. False means no current subscription claims it; the
+  /// caller counts that as unexpected evidence. Malformed evidence of a
+  /// claimed protocol is terminal for the observer, never silently treated
+  /// as another protocol's traffic.
+  mutating func acceptPlatformNotification(_ event: SCMIEventMessage) throws(DriverError) -> Bool {
+    if try acceptSensorNotification(event) { return true }
+    if try acceptPowercapNotification(event) { return true }
+    if try acceptSystemPowerNotification(event) { return true }
+    if try acceptPowerDomainNotification(event) { return true }
+    if try acceptPerformanceNotification(event) { return true }
+    if try acceptClockNotification(event) { return true }
+    return try acceptResetNotification(event)
   }
 
   /// Runs one asynchronous command whose completion is a delayed response
   /// on the agent-directed lane. Notifications interleaved with the wait
-  /// remain sensor evidence in their own right and are routed before the
-  /// command's outcome surfaces, exactly as in a delayed sensor read.
+  /// remain evidence in their own right and are routed before the command's
+  /// outcome surfaces, exactly as in a delayed sensor read.
   mutating func callWithDelayedResponse(
     _ protocolID: UInt8, _ message: UInt8, _ parameters: [UInt32], atLeast: Int, _ what: String
   ) throws(DriverError) -> [UInt32] {
@@ -955,7 +1196,7 @@ struct SCMIPlatform: Sendable {
     var notificationError: DriverError?
     for event in notifications {
       do throws(DriverError) {
-        if try !acceptSensorNotification(event) { channel.noteUnexpectedEvent() }
+        if try !acceptPlatformNotification(event) { channel.noteUnexpectedEvent() }
       } catch {
         if notificationError == nil { notificationError = error }
       }
@@ -997,7 +1238,7 @@ struct SCMIPlatform: Sendable {
 
   // MARK: Performance domains
 
-  private func performanceResource(_ domain: Int) throws(DriverError) -> UInt32 {
+  func performanceResource(_ domain: Int) throws(DriverError) -> UInt32 {
     guard let performance else {
       throw .unsupported("the platform has no performance domains")
     }
@@ -1013,7 +1254,7 @@ struct SCMIPlatform: Sendable {
   /// gives is sorted lowest first and checked before it is kept: a level
   /// the list repeats is a benign firmware quirk only while both copies
   /// say the same thing.
-  private mutating func performanceWireDescription(
+  mutating func performanceWireDescription(
     _ domain: Int
   ) throws(DriverError) -> PerformanceDomainWireDescription {
     if let known = performanceDescriptions[domain] { return known }
@@ -1071,7 +1312,10 @@ struct SCMIPlatform: Sendable {
     // the frequency of level zero is nothing, as is a level without one.
     let description = PerformanceDomainWireDescription(
       indexing: indexing, canSetLevel: answer[0] & Performance.setLevel != 0,
-      canSetLimits: answer[0] & Performance.setLimits != 0, name: name,
+      canSetLimits: answer[0] & Performance.setLimits != 0,
+      levelChangeNotifications: answer[0] & Performance.levelChangeNotifications != 0,
+      limitsChangeNotifications: answer[0] & Performance.limitsChangeNotifications != 0,
+      fastchannels: answer[0] & Performance.fastchannels != 0, name: name,
       sustainedLevel: answer[3] == 0 ? nil : answer[3],
       sustainedFrequencyKilohertz: answer[2] == 0 ? nil : answer[2], levels: levels,
       indicesByLevel: indicesByLevel, levelsByIndex: levelsByIndex)
@@ -1108,7 +1352,63 @@ struct SCMIPlatform: Sendable {
     return level
   }
 
-  private func performanceLevel(wire selector: UInt32, in description: PerformanceDomainWireDescription)
+  /// Describes and maps the domain's performance fastchannels once. Every
+  /// operation keeps its command form independently: a message without
+  /// fastchannel evidence, memory this composition cannot map or an optional
+  /// description the platform refuses simply leaves that operation's channel
+  /// nil. Successful contradictory descriptions remain hardware evidence.
+  mutating func performanceFastChannels(
+    domain: Int
+  ) throws(DriverError) -> SCMIPerformanceFastChannels {
+    if performanceFastChannelsComplete.contains(domain) {
+      return performanceFastChannelCache[domain] ?? SCMIPerformanceFastChannels()
+    }
+    var channels = SCMIPerformanceFastChannels()
+    let id = try performanceResource(domain)
+    guard let performance, let mapping = fastChannelMapping,
+      try performanceWireDescription(domain).fastchannels
+    else {
+      performanceFastChannelCache[domain] = channels
+      performanceFastChannelsComplete.insert(domain)
+      return channels
+    }
+    // The capability selector arrives in performance protocol 4.1. The
+    // operational level/limits messages have no QoS capability, so their
+    // selector is exactly zero where that word exists. Version 4.0
+    // already has indexing and fastchannels but still uses
+    // the two-word describe request.
+    let capability: UInt32? =
+      performance.major > 4 || performance.major == 4 && performance.minor >= 1 ? 0 : nil
+    channels.levelGet = try describeFastChannel(
+      protocolID: SCMIProtocolID.performance,
+      describeMessage: Performance.describeFastChannel, domain: id,
+      message: Performance.levelGet, selector: capability, expectedBytes: 4, mapping: mapping,
+      allowsDoorbell: false, what: "a performance level-get fastchannel")
+    channels.limitsGet = try describeFastChannel(
+      protocolID: SCMIProtocolID.performance,
+      describeMessage: Performance.describeFastChannel, domain: id,
+      message: Performance.limitsGet, selector: capability, expectedBytes: 8, mapping: mapping,
+      allowsDoorbell: false, what: "a performance limits-get fastchannel")
+    if try performanceWireDescription(domain).canSetLevel {
+      channels.levelSet = try describeFastChannel(
+        protocolID: SCMIProtocolID.performance,
+        describeMessage: Performance.describeFastChannel, domain: id,
+        message: Performance.levelSet, selector: capability, expectedBytes: 4, mapping: mapping,
+        allowsDoorbell: true, what: "a performance level-set fastchannel")
+    }
+    if try performanceWireDescription(domain).canSetLimits {
+      channels.limitsSet = try describeFastChannel(
+        protocolID: SCMIProtocolID.performance,
+        describeMessage: Performance.describeFastChannel, domain: id,
+        message: Performance.limitsSet, selector: capability, expectedBytes: 8, mapping: mapping,
+        allowsDoorbell: true, what: "a performance limits-set fastchannel")
+    }
+    performanceFastChannelCache[domain] = channels
+    performanceFastChannelsComplete.insert(domain)
+    return channels
+  }
+
+  func performanceLevel(wire selector: UInt32, in description: PerformanceDomainWireDescription)
     throws(DriverError) -> UInt32
   {
     guard description.indexing else { return selector }
@@ -1121,10 +1421,16 @@ struct SCMIPlatform: Sendable {
   mutating func performanceLevel(domain: Int) throws(DriverError) -> UInt32 {
     let id = try performanceResource(domain)
     let wire = try performanceWireDescription(domain)
-    let answer = try channel.call(
-      SCMIProtocolID.performance, Performance.levelGet, [id], atLeast: 1,
-      "a performance domain's level")
-    return try performanceLevel(wire: answer[0], in: wire)
+    let selector: UInt32
+    if let fastchannel = try performanceFastChannels(domain: domain).levelGet {
+      selector = try fastchannel.loadWord(0)
+    } else {
+      let answer = try channel.call(
+        SCMIProtocolID.performance, Performance.levelGet, [id], atLeast: 1,
+        "a performance domain's level")
+      selector = answer[0]
+    }
+    return try performanceLevel(wire: selector, in: wire)
   }
 
   mutating func setPerformanceLevel(domain: Int, level: UInt32) throws(DriverError) {
@@ -1133,9 +1439,14 @@ struct SCMIPlatform: Sendable {
       throw .unsupported("the performance domain's level cannot be set")
     }
     let selector = try performanceWireSelector(domain, level: level)
-    _ = try channel.call(
-      SCMIProtocolID.performance, Performance.levelSet, [id, selector],
-      "setting a performance domain's level")
+    if let fastchannel = try performanceFastChannels(domain: domain).levelSet {
+      try fastchannel.storeWord(0, selector)
+      try fastchannel.ringDoorbell()
+    } else {
+      _ = try channel.call(
+        SCMIProtocolID.performance, Performance.levelSet, [id, selector],
+        "setting a performance domain's level")
+    }
   }
 
   /// Zero on the wire is no limit on that side, never a level or an index:
@@ -1144,11 +1455,20 @@ struct SCMIPlatform: Sendable {
   mutating func performanceLimits(domain: Int) throws(DriverError) -> PerformanceLimits {
     let id = try performanceResource(domain)
     let wire = try performanceWireDescription(domain)
-    let answer = try channel.call(
-      SCMIProtocolID.performance, Performance.limitsGet, [id], atLeast: 2,
-      "a performance domain's limits")
-    let upper = answer[0] == 0 ? nil : try performanceLevel(wire: answer[0], in: wire)
-    let lower = answer[1] == 0 ? nil : try performanceLevel(wire: answer[1], in: wire)
+    let upperSelector: UInt32
+    let lowerSelector: UInt32
+    if let fastchannel = try performanceFastChannels(domain: domain).limitsGet {
+      upperSelector = try fastchannel.loadWord(0)
+      lowerSelector = try fastchannel.loadWord(4)
+    } else {
+      let answer = try channel.call(
+        SCMIProtocolID.performance, Performance.limitsGet, [id], atLeast: 2,
+        "a performance domain's limits")
+      upperSelector = answer[0]
+      lowerSelector = answer[1]
+    }
+    let upper = upperSelector == 0 ? nil : try performanceLevel(wire: upperSelector, in: wire)
+    let lower = lowerSelector == 0 ? nil : try performanceLevel(wire: lowerSelector, in: wire)
     return PerformanceLimits(lower: lower, upper: upper)
   }
 
@@ -1161,9 +1481,17 @@ struct SCMIPlatform: Sendable {
     if let ceiling = limits.upper { upper = try performanceWireSelector(domain, level: ceiling) }
     var lower: UInt32 = 0
     if let floor = limits.lower { lower = try performanceWireSelector(domain, level: floor) }
-    _ = try channel.call(
-      SCMIProtocolID.performance, Performance.limitsSet, [id, upper, lower],
-      "setting a performance domain's limits")
+    if let fastchannel = try performanceFastChannels(domain: domain).limitsSet {
+      // The fastchannel's memory shape is maximum first, minimum second,
+      // matching the command payload after its domain word.
+      try fastchannel.storeWord(0, upper)
+      try fastchannel.storeWord(4, lower)
+      try fastchannel.ringDoorbell()
+    } else {
+      _ = try channel.call(
+        SCMIProtocolID.performance, Performance.limitsSet, [id, upper, lower],
+        "setting a performance domain's limits")
+    }
   }
 
   // MARK: Pin control

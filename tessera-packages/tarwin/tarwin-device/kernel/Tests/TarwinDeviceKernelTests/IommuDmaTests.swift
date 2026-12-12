@@ -261,6 +261,295 @@ final class IommuDmaTests: XCTestCase {
     XCTAssertEqual(iommu.reach(0x111, made.second), Board.frame(memory: koid, page: 0))
   }
 
+  /// A peer-device aperture is installed as exact bus physical frames of
+  /// the target lease's domain, with no Memory pin involved. A consent for
+  /// device writes alone is not read authority: this first-stage unit has
+  /// no write-only leaf encoding, so the mapping is refused rather than
+  /// widened, while ordinary read and read/write apertures keep their
+  /// exact access through the independent architectural walk.
+  func testPeerAperturesMapExactFramesAndAccess() {
+    let iommu = BoardIommu(groups: 4)
+    iommu.requesters = [7: [0x108, 0x109]]
+    XCTAssertTrue(iommu.attach(group: 7, epoch: 1))
+    var dma = IommuDma(domains: iommu.domains, unit: iommu.unit, pins: BoardPins(board: Board()))
+    let lease = GroupLease(node: 1, group: 7, process: 1, epoch: 1)
+    let staleLease = GroupLease(node: 1, group: 7, process: 1, epoch: 2)
+    let source = DeviceRange(base: 0x4000_0000, length: 8192)
+
+    XCTAssertFalse(
+      dma.mapPeer(lease: staleLease, address: 0x2_0000, aperture: source, access: .both),
+      "a newer epoch never reaches the live lease's domain")
+    XCTAssertFalse(
+      dma.mapPeer(
+        lease: lease, address: 0x2_0000,
+        aperture: DeviceRange(base: source.base + 4095, length: 4096), access: .both))
+    XCTAssertFalse(
+      dma.mapPeer(
+        lease: lease, address: 0x2_0000,
+        aperture: DeviceRange(base: source.base, length: 4095), access: .both))
+    XCTAssertFalse(
+      dma.mapPeer(lease: lease, address: 0x2_0001, aperture: source, access: .both))
+    XCTAssertFalse(
+      dma.mapPeer(lease: lease, address: 0x2_0000, aperture: source, access: .deviceWrite),
+      "write-only peer access must not become device-readable on this first stage")
+    XCTAssertEqual(iommu.domains.pages(group: 7, epoch: 1), 0)
+
+    XCTAssertTrue(
+      dma.mapPeer(lease: lease, address: 0x2_0000, aperture: source, access: .deviceRead))
+    XCTAssertEqual(iommu.domains.pages(group: 7, epoch: 1), 2)
+    for requester: UInt32 in [0x108, 0x109] {
+      XCTAssertEqual(iommu.reach(requester, 0x2_0000), source.base)
+      XCTAssertEqual(iommu.reach(requester, 0x2_1000), source.base + 4096)
+      XCTAssertNil(iommu.reach(requester, 0x2_0000, write: true), "read access stayed read-only")
+      XCTAssertNil(iommu.reach(requester, 0x2_2000))
+    }
+    XCTAssertNil(iommu.reach(0x110, 0x2_0000), "another group never reaches the aperture")
+    XCTAssertFalse(
+      dma.mapPeer(lease: lease, address: 0x2_0000, aperture: source, access: .deviceRead),
+      "an occupied peer IOVA is never overwritten")
+
+    let writable = DeviceRange(base: 0x5000_0000, length: 4096)
+    XCTAssertTrue(
+      dma.mapPeer(lease: lease, address: 0x3_0000, aperture: writable, access: .both))
+    XCTAssertEqual(iommu.reach(0x108, 0x3_0000), writable.base)
+    XCTAssertEqual(iommu.reach(0x108, 0x3_0000, write: true), writable.base)
+
+    // Peer entries retire through exactly the ordinary range sequence:
+    // detach, unit invalidation, every offered ATC, write drain and only
+    // then release of the reservation the domain entry carries.
+    XCTAssertTrue(dma.detach(group: 7, epoch: 1, base: 0x2_0000, bytes: 8192))
+    XCTAssertNil(iommu.reach(0x108, 0x2_0000))
+    XCTAssertTrue(dma.invalidateTranslations(group: 7, epoch: 1, base: 0x2_0000, bytes: 8192))
+    XCTAssertTrue(dma.invalidateDeviceCaches(group: 7, epoch: 1, base: 0x2_0000, bytes: 8192))
+    XCTAssertTrue(dma.drainWrites(group: 7, epoch: 1, base: 0x2_0000, bytes: 8192))
+    XCTAssertTrue(
+      dma.mapPeer(lease: lease, address: 0x2_0000, aperture: source, access: .deviceRead),
+      "a fully drained peer IOVA is reusable")
+  }
+
+  /// The registry composition installs a peer consent only into the exact
+  /// live target lease it names, after acquiring the consent reservation.
+  /// Withdrawing that consent retires every mapping made from it while both
+  /// slots live, and revoking the source slot fences a later mapping out of
+  /// the target domain before the source group may be reset or reused.
+  func testPeerConsentInstallsInTargetDomainAndSourceRevocationFencesIt() {
+    let (host, iommu) = host()
+    var driver = DeviceKernel(host, host.process(handles: 32))
+    let sourceNode = host.node(1)
+    let targetNode = host.node(2)
+    let sourceSlot = driver.slot(sourceNode)
+    let targetSlot = driver.slot(targetNode)
+    _ = driver.domain(of: targetSlot)
+    let process = driver.process.pointee.koid
+    func lease(_ node: UInt64, _ group: UInt64) -> GroupLease {
+      let epoch = host.board.isolated.first { $0.group == group }!.epoch
+      return GroupLease(node: node, group: group, process: process, epoch: epoch)
+    }
+    let sourceLease = lease(sourceNode, 7)
+    let targetLease = lease(targetNode, 8)
+    let aperture = DeviceRange(base: 0x4000_0000, length: 8192)
+    func consent(id: UInt64, target: GroupLease) -> PeerDmaConsent {
+      PeerDmaConsent(
+        id: id, source: sourceLease, target: target, aperture: aperture, access: .deviceRead)!
+    }
+    var dma = HostDma(board: host.board)
+
+    var validated: [UInt64] = []
+    var isolated = 0
+    func install(_ consent: PeerDmaConsent) -> MapDma {
+      host.devices.pointee.createPeerMapping(
+        consent: consent, dma: &dma,
+        validateConsent: {
+          validated.append($0.id)
+          return $0 == consent
+        },
+        isolatedPath: { _ in
+          isolated += 1
+          return true
+        })
+    }
+
+    let staleTarget = GroupLease(
+      node: targetLease.node, group: targetLease.group, process: process,
+      epoch: targetLease.epoch + 1)
+    XCTAssertEqual(install(consent(id: 90, target: staleTarget)), .refused)
+    XCTAssertTrue(validated.isEmpty, "a stale lease never reaches consent authentication")
+    XCTAssertTrue(host.board.peerConsents.isEmpty)
+
+    let live = consent(id: 91, target: targetLease)
+    host.board.refusePeerConsent = true
+    XCTAssertEqual(install(live), .refused)
+    XCTAssertEqual(validated, [91])
+    XCTAssertEqual(isolated, 1)
+    XCTAssertTrue(host.board.peerConsents.isEmpty)
+    host.board.refusePeerConsent = false
+
+    let made = install(live)
+    guard case .mapped(var mapping) = made else {
+      XCTFail("authenticated live peer consent was not installed: \(made)")
+      return
+    }
+    XCTAssertEqual(validated, [91, 91])
+    XCTAssertEqual(isolated, 2)
+    XCTAssertEqual(host.board.peerConsents[91], 1)
+    XCTAssertEqual(iommu.reach(0x110, mapping.address), aperture.base)
+    XCTAssertEqual(iommu.reach(0x110, mapping.address + 4096), aperture.base + 4096)
+    XCTAssertNil(iommu.reach(0x110, mapping.address, write: true))
+    XCTAssertNil(iommu.reach(0x108, mapping.address), "the source group's domain is unchanged")
+
+    // Several mappings may share one continuing consent. Revoking that
+    // consent retires exactly all of them in the target domain, even while
+    // both slots and their leases remain live.
+    guard case .mapped(let second) = install(live) else {
+      XCTFail("a second mapping of the live consent was not installed")
+      return
+    }
+    XCTAssertEqual(host.board.peerConsents[91], 2)
+    XCTAssertTrue(host.devices.pointee.retirePeerConsentMappings(consent: live, dma: &dma))
+    XCTAssertNil(iommu.reach(0x110, mapping.address))
+    XCTAssertNil(iommu.reach(0x110, second.address))
+    XCTAssertEqual(host.board.peerConsents[91], 0)
+
+    let replacement = consent(id: 92, target: targetLease)
+    guard case .mapped(let remapped) = install(replacement) else {
+      XCTFail("a fresh live consent could not be mapped")
+      return
+    }
+    mapping = remapped
+    XCTAssertEqual(host.board.peerConsents[92], 1)
+    XCTAssertEqual(iommu.reach(0x110, mapping.address), aperture.base)
+
+    driver.close(sourceSlot)
+    host.settleAll()
+    XCTAssertEqual(host.devices.pointee.pendingCount, 0)
+    XCTAssertNil(iommu.reach(0x110, mapping.address))
+    XCTAssertNil(iommu.reach(0x110, mapping.address + 4096))
+    XCTAssertEqual(
+      host.board.peerConsents[92], 0,
+      "the retired mapping dropped its consent-reservation reference")
+  }
+
+  /// Shared-virtual live-range invalidation reaches the unit before every
+  /// requester's PASID-tagged ATC invalidation, and an unanswered device
+  /// leaves the exact call retryable rather than half-forgotten.
+  func testSharedPagesAreInvalidatedInUnitBeforeEveryDeviceCache() {
+    let iommu = BoardIommu(groups: 4, sharedPasidBits: 8)
+    iommu.requesters = [7: [0x108, 0x109]]
+    iommu.offerCaches = true
+    XCTAssertTrue(iommu.attach(group: 7, epoch: 1))
+    var unit = iommu.unit
+    let lease = GroupLease(node: 1, group: 7, process: 1, epoch: 1)
+    let staleLease = GroupLease(node: 1, group: 7, process: 1, epoch: 2)
+    var dma = IommuDma(domains: iommu.domains, unit: unit, pins: BoardPins(board: Board()))
+    let structure = IommuModelMemory(m: iommu.model)
+    let root = structure.allocatePage()!
+    let tables = RiscvIommuProcessTables(table: root, space: 77, mode: .sv39)
+    XCTAssertNil(
+      dma.installSharedContext(lease: lease, pasid: 0, tables: tables))
+    XCTAssertNil(
+      dma.installSharedContext(lease: lease, pasid: 256, tables: tables))
+    XCTAssertNil(
+      dma.installSharedContext(lease: staleLease, pasid: 9, tables: tables),
+      "a newer epoch never reaches the live lease's domain")
+    let key = dma.installSharedContext(lease: lease, pasid: 9, tables: tables)
+    XCTAssertEqual(key?.addressSpace, 77)
+    XCTAssertFalse(
+      iommu.domains.detach(group: 7, unit: &unit),
+      "the lease ended while a shared context owned its domain")
+
+    iommu.model.order.removeAll()
+    iommu.model.commands.removeAll()
+    let wrongKey = SvaContextKey(addressSpace: 78)
+    XCTAssertFalse(
+      dma.invalidateSharedPages(lease: lease, pasid: 9, key: wrongKey, base: 0x6000, bytes: 8192),
+      "a live page invalidation must carry the context's exact address-space key")
+    XCTAssertFalse(
+      dma.invalidateSharedPages(lease: lease, pasid: 9, key: key!, base: 0x6001, bytes: 4096))
+    XCTAssertFalse(
+      dma.invalidateSharedPages(lease: lease, pasid: 9, key: key!, base: 0x6000, bytes: 4095))
+    XCTAssertFalse(
+      dma.invalidateSharedPages(lease: lease, pasid: 9, key: key!, base: UInt64.max - 4095, bytes: 8192))
+    XCTAssertTrue(iommu.model.order.isEmpty, "malformed evidence reached the command queue")
+    XCTAssertTrue(
+      dma.invalidateSharedPages(lease: lease, pasid: 9, key: key!, base: 0x6000, bytes: 8192))
+    XCTAssertEqual(
+      iommu.model.order.filter { $0.hasPrefix("c") },
+      ["c1", "c2", "c1", "c2", "c4", "c2", "c4", "c2"])
+    let commands = iommu.model.commands
+    XCTAssertEqual(commands.count, 8)
+    let pageInvalidation = UInt64(1) | 1 << 10 | UInt64(77) << 12 | 1 << 32
+    XCTAssertEqual(commands[0].low, pageInvalidation)
+    XCTAssertEqual(commands[0].high, 0x1800)
+    XCTAssertEqual(commands[2].low, pageInvalidation)
+    XCTAssertEqual(commands[2].high, 0x1c00)
+    for (index, requester) in [(4, UInt32(0x108)), (6, UInt32(0x109))] {
+      XCTAssertEqual(commands[index].low & 0x7f, 4)
+      XCTAssertEqual((commands[index].low >> 12) & 0xfffff, 9, "wrong PASID in ATC invalidation")
+      XCTAssertEqual((commands[index].low >> 40) & 0xffff, UInt64(requester))
+      XCTAssertEqual(commands[index].high, 0x7800, "two pages are covered by one aligned span")
+    }
+
+    iommu.model.deviceAnswers = false
+    iommu.model.order.removeAll()
+    XCTAssertFalse(
+      dma.invalidateSharedPages(lease: lease, pasid: 9, key: key!, base: 0x6000, bytes: 8192),
+      "an unanswered ATC invalidation is not completion")
+    XCTAssertEqual(
+      iommu.model.order.filter { $0.hasPrefix("c") }, ["c1", "c2", "c1", "c2", "c4", "c2"])
+    iommu.model.deviceAnswers = true
+    XCTAssertTrue(
+      dma.invalidateSharedPages(lease: lease, pasid: 9, key: key!, base: 0x6000, bytes: 8192))
+  }
+
+  /// Whole shared-context retirement is backend-neutral: on this unit the
+  /// context invalidation is per requester, then every PASID-tagged ATC is
+  /// drained, and the PASID is not reusable until the release completes.
+  func testSharedContextRetirementFansOutBeforeThePasidIsReused() {
+    let iommu = BoardIommu(groups: 4, sharedPasidBits: 8)
+    iommu.requesters = [7: [0x108, 0x109]]
+    iommu.offerCaches = true
+    XCTAssertTrue(iommu.attach(group: 7, epoch: 1))
+    var unit = iommu.unit
+    let lease = GroupLease(node: 1, group: 7, process: 1, epoch: 1)
+    var dma = IommuDma(domains: iommu.domains, unit: unit, pins: BoardPins(board: Board()))
+    let structure = IommuModelMemory(m: iommu.model)
+    let root = structure.allocatePage()!
+    let tables = RiscvIommuProcessTables(table: root, space: 81, mode: .sv39)
+    let key = dma.installSharedContext(lease: lease, pasid: 5, tables: tables)
+    XCTAssertEqual(key?.addressSpace, 81)
+
+    XCTAssertTrue(dma.detachSharedContext(lease: lease, pasid: 5))
+    iommu.model.order.removeAll()
+    iommu.model.commands.removeAll()
+    XCTAssertTrue(
+      dma.invalidateSharedContext(lease: lease, pasid: 5, key: key!))
+    XCTAssertTrue(
+      dma.invalidateSharedContextDeviceCaches(lease: lease, pasid: 5))
+    XCTAssertEqual(
+      iommu.model.order.filter { $0.hasPrefix("c") },
+      ["c3", "c1", "c2", "c3", "c1", "c2", "c4", "c2", "c4", "c2"])
+    let commands = iommu.model.commands
+    for (base, requester) in [(0, UInt32(0x108)), (3, UInt32(0x109))] {
+      XCTAssertEqual((commands[base].low >> 12) & 0xfffff, 5)
+      XCTAssertEqual((commands[base].low >> 40) & 0xffff, UInt64(requester))
+      XCTAssertEqual((commands[base + 1].low >> 12) & 0xfffff, 81)
+      XCTAssertEqual((commands[base + 1].low >> 32) & 1, 1)
+    }
+    for index in [6, 8] {
+      XCTAssertEqual((commands[index].low >> 12) & 0xfffff, 5)
+      XCTAssertEqual(commands[index].high, 0x7fff_ffff_ffff_f000 | 1 << 11)
+    }
+    XCTAssertNil(
+      dma.installSharedContext(lease: lease, pasid: 5, tables: tables),
+      "a quarantined PASID is not vacant")
+    XCTAssertTrue(dma.releaseSharedContext(lease: lease, pasid: 5))
+    XCTAssertNotNil(
+      dma.installSharedContext(lease: lease, pasid: 5, tables: tables))
+    XCTAssertFalse(
+      iommu.domains.detach(group: 7, unit: &unit),
+      "a rebound shared context does not count as released")
+  }
+
   /// The group index against a plain set, through many arrivals and
   /// departures: a group is found whatever else came and went.
   func testGroupsAreFoundWhateverElseIsAttached() {

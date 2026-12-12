@@ -69,6 +69,26 @@ public enum SlotCreation: Equatable {
   case refused
 }
 
+// The peer half of the machine's DMA hardware as `PeerDmaInstallation`
+// drives it. The pointer exists only for one locked installation call, so
+// hardware state is mutated in place rather than in a copied handle.
+@unsafe
+private struct KernelPeerDmaPlatform<D: DeviceDmaHardware>: DmaPeerCallPlatform {
+  let dma: UnsafeMutablePointer<D>
+  let lease: GroupLease
+
+  @_semantics("tarwin.context.any")
+  mutating func acquirePeerConsent(_ consent: UInt64) -> Bool {
+    unsafe dma.pointee.acquirePeerConsent(consent)
+  }
+  @_semantics("tarwin.context.any")
+  mutating func mapPeer(
+    domain: UInt64, address: UInt64, aperture: DeviceRange, access: DmaAccess
+  ) -> Bool {
+    unsafe dma.pointee.mapPeer(lease: lease, address: address, aperture: aperture, access: access)
+  }
+}
+
 /// The kernel's storage for `DeviceSlot` objects and the lock of the device
 /// registry they are leases of (Tarwin §19.1, §19.2).
 ///
@@ -1331,6 +1351,105 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
     return body(slot, binding, &spaces[slot])
   }
 
+  /// Install one DeviceKit-authenticated peer aperture in the live target
+  /// domain its consent names (Tarwin §19.4 rule 4). This is the kernel
+  /// composition beneath whatever transport delivers the consent; it is not
+  /// a driver call. The consent itself supplies the exact target lease, so a
+  /// stale group epoch, wrong node or wrong driver process never reaches the
+  /// domain or the IOMMU. Authentication and the platform isolation verdict
+  /// remain the caller's exact manager/platform evidence, while reservation
+  /// acquisition, random IOVA choice and hardware installation are composed
+  /// here under the same device lock as source and target revocation.
+  ///
+  /// `.retry` means the unbiased address choice collided or no random word
+  /// was ready; the same consent may be retried. `.refused` means authority,
+  /// admission or reservation acquisition failed before a mapping exists.
+  /// `.quarantined` means the domain entry owns the acquired reservation
+  /// until the mandatory retirement sequence completes.
+  // Invariant: `dma` is the machine's DMA hardware for this call and does
+  // not reenter the space. `registry` is the pinned registry reached only
+  // under the device lock.
+  @_semantics("tarwin.context.any")
+  public func createPeerMapping<D: DeviceDmaHardware>(
+    consent: PeerDmaConsent, dma: inout D,
+    validateConsent: (PeerDmaConsent) -> Bool,
+    isolatedPath: (PeerDmaConsent) -> Bool
+  ) -> MapDma {
+    plane.lock()
+    defer { plane.unlock() }
+    guard let spaces else { return .refused }
+    let slot = find(group: consent.target.group)
+    guard slot != -1, !records[slot].revoked, spaces[slot].koid != 0,
+      lease(slot) == consent.target
+    else { return .refused }
+    let lease = consent.target
+    guard
+      let slotState = unsafe registry.pointee.activeSlot(
+        lease, process: lease.process, node: lease.node)
+    else { return .refused }
+    let query = PeerDmaInstallation(consent: consent)
+    return withUnsafeMutablePointer(to: &dma) { dma in
+      var platform = unsafe KernelPeerDmaPlatform(dma: dma, lease: lease)
+      for _ in 0..<16 {
+        guard let word = unsafe dma.pointee.randomWord() else { return .retry }
+        switch query.issue(
+          slot: slotState, backing: &spaces[slot], randomWord: word, platform: &platform,
+          validateConsent: validateConsent, isolatedPath: isolatedPath)
+        {
+        case .retry: continue
+        case let outcome: return outcome
+        }
+      }
+      return .retry
+    }
+  }
+
+  /// Retire every mapping made from one revoked peer consent in its target
+  /// domain. DeviceKit's consent identifier is the authority key; the rest
+  /// of the consent is used only to find the exact target lease it was
+  /// minted for. True means no live target-domain mapping of the consent
+  /// remains. When the target lease itself is gone or already revoking,
+  /// target teardown owns the same entries, so the consent-specific sweep
+  /// is complete from the revoke caller's perspective. False leaves every
+  /// unfinished entry quarantined at its exact step for retry.
+  // Invariant: As in `createPeerMapping`.
+  @_semantics("tarwin.context.any")
+  public func retirePeerConsentMappings<D: DeviceDmaHardware>(
+    consent: PeerDmaConsent, dma: inout D
+  ) -> Bool {
+    plane.lock()
+    defer { plane.unlock() }
+    guard let spaces else { return true }
+    let slot = find(group: consent.target.group)
+    guard slot != -1, spaces[slot].koid != 0, lease(slot) == consent.target
+    else { return true }
+    guard !spaces[slot].revoking else { return true }
+    let lease = consent.target
+    return withUnsafeMutablePointer(to: &dma) { dma in
+      spaces[slot].retirePeerConsent(
+        consent.id,
+        detach: { _, base, bytes in
+          unsafe dma.pointee.detach(group: lease.group, epoch: lease.epoch, base: base, bytes: bytes)
+        },
+        invalidate: { _, base, bytes in
+          unsafe dma.pointee.invalidateTranslations(
+            group: lease.group, epoch: lease.epoch, base: base, bytes: bytes)
+        },
+        drainAtcs: { _, base, bytes in
+          unsafe dma.pointee.invalidateDeviceCaches(
+            group: lease.group, epoch: lease.epoch, base: base, bytes: bytes)
+        },
+        drainWrites: { _, base, bytes in
+          unsafe dma.pointee.drainWrites(
+            group: lease.group, epoch: lease.epoch, base: base, bytes: bytes)
+        },
+        releaseReservation: { token in
+          unsafe dma.pointee.release(.peerConsent(token))
+        },
+        retired: { _ in })
+    }
+  }
+
   /// A fresh `DmaBuffer` object for a mapping in the domain of slot object
   /// `slot`, charged to `job`, with one reference the caller owns; nil when
   /// the pool is empty. Call it only inside a `visitDomain` body, with
@@ -1884,11 +2003,62 @@ public struct KernelDeviceSpace: ~Copyable, @unchecked Sendable {
     return freed
   }
 }
+// Caller holds the device lock. Fence every target domain's peer mappings
+// whose source aperture belonged to the group and epoch being revoked
+// (Tarwin §19.4 rule 4). The target devices are still running: this is the
+// ordinary synchronous unmap sequence in each target domain, not a target
+// teardown. Every target is attempted on every call, so one uncertain
+// target cannot hide behind another; the source epoch is not over, and its
+// aperture cannot be reused, while any target mapping of it remains.
+// Invariant: `dma` points at the caller's hardware for this call.
+@_semantics("tarwin.context.any")
+private func retirePeerSourceMappings<D: DeviceDmaHardware>(
+  _ spaces: DeviceSlab<SlotDomain>?, excluding sourceSlot: Int, sourceGroup: UInt64,
+  sourceEpoch: UInt64, dma: UnsafeMutablePointer<D>
+) -> Bool {
+  guard let spaces else { return true }
+  var complete = true
+  for target in 0..<spaces.count {
+    // A target already inside its own revocation is retiring every mapping,
+    // this one included, through `revokeAll`; asking its sealed domain for
+    // the narrower sweep would otherwise report a spurious unfinished peer.
+    guard target != sourceSlot, spaces[target].koid != 0, !spaces[target].revoking
+    else { continue }
+    let group = spaces[target].group
+    let epoch = spaces[target].epoch
+    let retired = spaces[target].retirePeerSource(
+      sourceGroup: sourceGroup, sourceEpoch: sourceEpoch,
+      detach: { _, base, bytes in
+        unsafe dma.pointee.detach(group: group, epoch: epoch, base: base, bytes: bytes)
+      },
+      invalidate: { _, base, bytes in
+        unsafe dma.pointee.invalidateTranslations(
+          group: group, epoch: epoch, base: base, bytes: bytes)
+      },
+      drainAtcs: { _, base, bytes in
+        unsafe dma.pointee.invalidateDeviceCaches(
+          group: group, epoch: epoch, base: base, bytes: bytes)
+      },
+      drainWrites: { _, base, bytes in
+        unsafe dma.pointee.drainWrites(
+          group: group, epoch: epoch, base: base, bytes: bytes)
+      },
+      releaseReservation: { consent in
+        unsafe dma.pointee.release(.peerConsent(consent))
+      },
+      retired: { _ in })
+    complete = retired && complete
+  }
+  return complete
+}
+
 // Caller holds the device lock. Retire every mapping of a slot's domain
 // (Tarwin §19.4 rule 3, at teardown): seal it against new mappings, then,
 // once the group's requesters are stopped and drained, detach each
 // mapping, complete the unit's and the devices' invalidations, wait out
-// writes in flight and only then give its pin back. False while a step is
+// writes in flight and only then give its pin back. The same step fences
+// peer users of the slot's apertures everywhere else before the group may
+// be reset or its device memory reassigned. False while a step is
 // unfinished; what remains stays quarantined and is tried again.
 // Invariant: `dma` points at the caller's hardware for this call.
 @_semantics("tarwin.context.any")
@@ -1896,10 +2066,12 @@ private func revokeDomain<D: DeviceDmaHardware>(
   _ spaces: DeviceSlab<SlotDomain>?, _ slot: Int, _ lease: GroupLease, stopped: Bool,
   dma: UnsafeMutablePointer<D>
 ) -> Bool {
-  guard let spaces, spaces[slot].koid != 0 else { return stopped }
+  let peers = retirePeerSourceMappings(
+    spaces, excluding: slot, sourceGroup: lease.group, sourceEpoch: lease.epoch, dma: dma)
+  guard let spaces, spaces[slot].koid != 0 else { return stopped && peers }
   let group = lease.group
   let epoch = lease.epoch
-  return spaces[slot].revokeAll(
+  let own = spaces[slot].revokeAll(
     group: group, epoch: epoch, requestersStoppedAndDrained: stopped,
     detach: { _, base, bytes in
       guard unsafe dma.pointee.detach(group: group, epoch: epoch, base: base, bytes: bytes)
@@ -1920,6 +2092,7 @@ private func revokeDomain<D: DeviceDmaHardware>(
     },
     releaseReservation: { unsafe dma.pointee.release($0) },
     retired: { _, _ in })
+  return own && peers
 }
 
 

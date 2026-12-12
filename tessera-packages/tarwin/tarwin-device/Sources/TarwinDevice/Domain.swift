@@ -139,12 +139,15 @@ public struct SlotDomain: ~Copyable {
   /// Install one authenticated peer aperture in this target domain. The
   /// caller holds the target domain lock and supplies DeviceKit's live-pair
   /// authentication plus the platform's ACS/IOMMU path verdict. The physical
-  /// aperture is device memory, so there is no memory-object pin; the consent
-  /// reservation remains held until the same synchronous retirement sequence
-  /// as an ordinary DMA mapping completes.
+  /// aperture is device memory, so there is no memory-object pin. After every
+  /// authentication and admission check passes, `acquireConsent` takes the
+  /// mapping's reference before the entry exists or the IOMMU is touched;
+  /// the reservation remains held until the same synchronous retirement
+  /// sequence as an ordinary DMA mapping completes.
   public mutating func createPeer(
     _ domain: borrowing PinnedIoHandle, _ slot: DeviceSlotState, _ process: UInt64,
     _ consent: PeerDmaConsent, _ randomWord: UInt64,
+    _ acquireConsent: (UInt64) -> Bool,
     _ validateConsent: (PeerDmaConsent) -> Bool,
     _ isolatedPath: (PeerDmaConsent) -> Bool,
     _ installPeer: (UInt64, UInt64, DeviceRange, DmaAccess) -> Bool
@@ -168,6 +171,11 @@ public struct SlotDomain: ~Copyable {
     case .unavailable:
       return .retry
     case .selected(let iova):
+      // The reservation reference must exist before the mapping can exist.
+      // Taking it here, after admission and before the entry is published,
+      // makes an acquisition failure an ordinary refusal rather than a
+      // quarantined mapping whose retirement could never release anything.
+      guard acquireConsent(consent.id) else { return .refused }
       serial += 1
       var entry = DomainEntry(
         id: serial,
@@ -207,6 +215,36 @@ public struct SlotDomain: ~Copyable {
       guard let peer = entries[i].peer,
         peer.sourceGroup == sourceGroup, peer.sourceEpoch == sourceEpoch
       else { continue }
+      let id = entries[i].id
+      guard retireEntry(i, detach, invalidate, drainAtcs, drainWrites, releaseReservation)
+      else { return false }
+      retired(id)
+    }
+    return true
+  }
+
+  /// Retire every peer mapping made from exactly one revoked consent. The
+  /// consent identifier, not a driver-restated aperture or IOVA, is the
+  /// authority key: several mappings may share one continuing consent and
+  /// all of them end when DeviceKit withdraws or invalidates it. Each entry
+  /// still completes the full synchronous retirement sequence before its
+  /// reservation reference is dropped; a failed step leaves that entry
+  /// quarantined for the same call to retry, while entries already retired
+  /// are not revisited.
+  public mutating func retirePeerConsent(
+    _ consent: UInt64,
+    detach: (UInt64, UInt64, UInt64) -> Bool,
+    invalidate: (UInt64, UInt64, UInt64) -> Bool,
+    drainAtcs: (UInt64, UInt64, UInt64) -> Bool,
+    drainWrites: (UInt64, UInt64, UInt64) -> Bool,
+    releaseReservation: (UInt64) -> Bool,
+    retired: (UInt64) -> Void
+  ) -> Bool {
+    guard !revoking else { return false }
+    var i = count
+    while i > 0 {
+      i -= 1
+      guard entries[i].peer?.consent == consent else { continue }
       let id = entries[i].id
       guard retireEntry(i, detach, invalidate, drainAtcs, drainWrites, releaseReservation)
       else { return false }
