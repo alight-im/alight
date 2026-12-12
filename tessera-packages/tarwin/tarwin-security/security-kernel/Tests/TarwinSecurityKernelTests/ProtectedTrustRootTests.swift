@@ -151,6 +151,49 @@ final class ProtectedTrustRootTests: XCTestCase {
     }
   }
 
+  /// Withdrawal of a predecessor must not hide a later root that remains
+  /// enrolled. The exact hazard is a lookup that copies the predecessor's
+  /// live header before withdrawal and its erased zero chain afterwards:
+  /// without coherent-incarnation validation that torn pair looks like the
+  /// end of the bucket. Mutation evidence must restart the bounded walk at
+  /// the bucket head, where the unlinked predecessor no longer stands between
+  /// the reader and the target.
+  func testLookupRestartsWhenWithdrawalTearsAPredecessorChainNode() throws {
+    let fixture = try XCTUnwrap(Fixture(trustRoots: 2))
+    // These distinct 64-byte certificates collide in the two-bucket fixture
+    // under the store's fixed FNV-1a-shaped index hash.
+    let target = [UInt8](repeating: 0x41, count: 64)
+    var predecessor = [UInt8](repeating: 0x42, count: 64)
+    predecessor[0] = 5
+    let trust = try XCTUnwrap(fixture.data.layout.trustRootLayout)
+    let predecessorFirst = try XCTUnwrap(trust.firstWord(ofSlot: 1))
+    let predecessorChainWord = fixture.data.layout.trustFirstWord + predecessorFirst + 6
+
+    withBytes(target) { targetBytes in
+      withBytes(predecessor) { predecessorBytes in
+        fixture.port.run(cpu: 0) {
+          XCTAssertEqual(fixture.data.enrollTrustRoot(targetBytes, as: .release), .enrolled(slot: 0))
+          XCTAssertEqual(
+            fixture.data.enrollTrustRoot(predecessorBytes, as: .device), .enrolled(slot: 1))
+        }
+        XCTAssertEqual(fixture.data.trustRootPages.load(predecessorFirst + 6), 1)
+        XCTAssertEqual(fixture.data.trustRootClass(ofRoot: targetBytes), .release)
+
+        var withdrew = false
+        fixture.port.whileLoading = { word in
+          guard word == predecessorChainWord else { return }
+          fixture.port.whileLoading = nil
+          fixture.port.run(cpu: 0) {
+            XCTAssertEqual(fixture.data.withdrawTrustRoot(predecessorBytes), .withdrawn)
+          }
+          withdrew = true
+        }
+        XCTAssertEqual(fixture.data.trustRootClass(ofRoot: targetBytes), .release)
+        XCTAssertTrue(withdrew)
+      }
+    }
+  }
+
   func testMalformedInputAndOverlapRefuseBeforeAnyWrite() throws {
     let fixture = try XCTUnwrap(Fixture(trustRoots: 1))
     let noStorage = try XCTUnwrap(Fixture())

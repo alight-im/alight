@@ -17,11 +17,14 @@ import TarwinSecurity
 // edges are explicit memory-ordering edges: release fences publish complete
 // records and bucket links, acquire fences order dependent record reads,
 // and sequential-consistency fences keep withdrawal and validation rereads
-// on opposite sides of the operations they authenticate. A positive reader
-// then revalidates that exact generation and metadata after the byte
-// comparison, so it sees the root before or after one of those transitions,
-// never a partial certificate or a later same-slot root mistaken for the
-// first.
+// on opposite sides of the operations they authenticate. Every chain node a
+// lookup uses is decoded as one coherent incarnation; a node that vanishes
+// or changes underneath the walk is mutation evidence and the walk restarts
+// a bounded number of times from the bucket head. A positive reader then
+// revalidates that exact generation and metadata after the byte comparison,
+// so it sees the root before or after one of those transitions, never a
+// partial certificate, a stale chain end or a later same-slot root mistaken
+// for the first.
 
 /// One boot-carried image trust root: immutable DER bytes and the signer
 /// class they enroll. The buffer is evidence read by the boot boundary; it
@@ -165,9 +168,25 @@ extension ProtectedTrustRootWithdrawal: GateRefusable {
   }
 }
 
-private enum ProtectedTrustSlotState {
+private enum ProtectedTrustSlotState: Equatable {
   case empty
   case enrolled(ProtectedTrustSlotRecord)
+  case corrupt
+}
+
+/// One initial decode plus three bounded retries. A live writer clears or
+/// replaces only one small fixed record; persistent instability is corruption
+/// or continuous mutation evidence and fails closed rather than spinning in a
+/// lock-free reader.
+private let protectedTrustSlotReadAttempts = 4
+
+/// One initial chain walk plus three bounded restarts after mutation evidence.
+private let protectedTrustRootLookupAttempts = 4
+
+private enum ProtectedTrustRootLookupPass {
+  case enrolled(SigningRole)
+  case notEnrolled
+  case retry
   case corrupt
 }
 
@@ -257,6 +276,27 @@ extension KernelProtectedData {
         generation: generation, chain: chain))
   }
 
+  /// Decode one slot as one coherent incarnation. A single ordered copy can
+  /// otherwise be torn across withdrawal: the header may come from the live
+  /// record while the chain word is already erased, making a live predecessor
+  /// look like the end of the bucket. The validation copy is fenced after the
+  /// first copy. Equality is incarnation evidence because withdrawal never
+  /// returns a slot to live and re-enrollment advances the generation; a
+  /// mutation interleaving the copies therefore cannot produce the same
+  /// complete record. Persistent mutation or corruption is bounded no-answer
+  /// evidence rather than a reader spin.
+  private func coherentTrustSlotState(_ slot: Int) -> ProtectedTrustSlotState {
+    var attempt = 0
+    while attempt < protectedTrustSlotReadAttempts {
+      let first = trustSlotState(slot)
+      kernelMemoryFenceSeqCst()
+      let second = trustSlotState(slot)
+      if first == second { return first }
+      attempt += 1
+    }
+    return .corrupt
+  }
+
   /// Constant-time equality over the certificate length. The length itself
   /// is public certificate shape; byte positions never change the amount of
   /// comparison work.
@@ -280,46 +320,84 @@ extension KernelProtectedData {
         first: first, byteCount: record.byteCount, certificate: certificate)
   }
 
-  /// The signer class of the exact root bytes, or nil when they are not
-  /// enrolled. Lookup follows the protected hash bucket, but a positive
-  /// answer is always decided by the complete protected certificate bytes.
-  /// Chain traversal is bounded by the fixed root capacity, so corrupt
-  /// protected metadata cannot turn a query into an unbounded walk.
-  public func trustRootClass(ofRoot certificate: UnsafeRawBufferPointer) -> SigningRole? {
-    guard let trustLayout = layout.trustRootLayout,
-      !certificate.isEmpty, certificate.baseAddress != nil,
-      certificate.count <= ProtectedTrustRootLayout.maximumCertificateByteCount
-    else { return nil }
-    let hash = trustRootHash(certificate)
+  /// Walk one bucket once. Every node is decoded as one coherent incarnation
+  /// before its chain or certificate evidence is used. An empty node reached
+  /// from a chain is mutation or corruption evidence: a consistent chain never
+  /// names an empty slot. The walk therefore restarts at the bucket head
+  /// rather than treating a torn erased chain word as the end of the chain;
+  /// this is what keeps withdrawal of an unrelated predecessor from hiding a
+  /// later root that remains enrolled.
+  private func trustRootLookupPass(
+    certificate: UnsafeRawBufferPointer, hash: UInt64, trustLayout: ProtectedTrustRootLayout
+  ) -> ProtectedTrustRootLookupPass {
     var encoded = trustRootPages.load(trustLayout.bucketWord(forHash: hash))
     // The bucket head is the publication edge of a complete enrollment. Its
     // acquire half must precede the record reads the link leads to.
     kernelMemoryFenceAcquire()
     var steps = 0
     while encoded != 0, steps < trustLayout.rootCapacity {
-      guard encoded <= UInt64(trustLayout.rootCapacity) else { return nil }
+      guard encoded <= UInt64(trustLayout.rootCapacity) else { return .corrupt }
       let slot = Int(encoded - 1)
-      guard let first = trustLayout.firstWord(ofSlot: slot),
-        case .enrolled(let record) = trustSlotState(slot)
-      else { return nil }
-      if trustCertificateMatches(
-        first: first, record: record, certificate: certificate, hash: hash)
-      {
-        // The bytes are immutable only while exactly this generation of the
-        // slot remains live. Re-decoding after the comparison proves the
-        // comparison did not span withdrawal or a withdrawal/re-enrollment
-        // ABA in the same slot; if it did, this answer is no evidence and
-        // lookup fails closed rather than returning bytes cleared or replaced
-        // underneath it. The validation reread itself must remain after the
-        // comparison it authenticates; otherwise a weakly ordered processor
-        // could prove the old generation before reading replacement bytes.
-        kernelMemoryFenceSeqCst()
-        guard case .enrolled(let still) = trustSlotState(slot), still == record
-        else { return nil }
-        return record.role
+      guard let first = trustLayout.firstWord(ofSlot: slot) else { return .corrupt }
+      switch coherentTrustSlotState(slot) {
+      case .enrolled(let record):
+        if trustCertificateMatches(
+          first: first, record: record, certificate: certificate, hash: hash)
+        {
+          // The bytes are immutable only while exactly this generation of the
+          // slot remains live. Re-decoding after the comparison proves the
+          // comparison did not span withdrawal or a withdrawal/re-enrollment
+          // ABA in the same slot; if it did, this answer is no evidence and
+          // lookup retries rather than returning bytes cleared or replaced
+          // underneath it. The validation reread itself must remain after the
+          // comparison it authenticates; otherwise a weakly ordered processor
+          // could prove the old generation before reading replacement bytes.
+          kernelMemoryFenceSeqCst()
+          guard case .enrolled(let still) = coherentTrustSlotState(slot), still == record
+          else { return .retry }
+          return .enrolled(record.role)
+        }
+        encoded = record.chain
+        steps += 1
+      case .empty:
+        // A chain belonging to one consistent instant cannot contain an
+        // empty slot. The reader either copied the link before a withdrawal
+        // and the slot afterwards, or the protected words are corrupt. Both
+        // are answered by a bounded fresh walk, never by treating the copied
+        // zero chain of the erased record as proof that later roots are absent.
+        return .retry
+      case .corrupt:
+        return .corrupt
       }
-      encoded = record.chain
-      steps += 1
+    }
+    return .notEnrolled
+  }
+
+  /// The signer class of the exact root bytes, or nil when they are not
+  /// enrolled. Lookup follows the protected hash bucket, but a positive
+  /// answer is always decided by the complete protected certificate bytes.
+  /// Chain traversal is bounded by the fixed root capacity, and mutation
+  /// evidence restarts it at most a fixed number of times, so corrupt or
+  /// continuously changing protected metadata cannot turn a query into an
+  /// unbounded walk and cannot hide a root that remains enrolled.
+  public func trustRootClass(ofRoot certificate: UnsafeRawBufferPointer) -> SigningRole? {
+    guard let trustLayout = layout.trustRootLayout,
+      !certificate.isEmpty, certificate.baseAddress != nil,
+      certificate.count <= ProtectedTrustRootLayout.maximumCertificateByteCount
+    else { return nil }
+    let hash = trustRootHash(certificate)
+    var attempt = 0
+    while attempt < protectedTrustRootLookupAttempts {
+      switch trustRootLookupPass(
+        certificate: certificate, hash: hash, trustLayout: trustLayout)
+      {
+      case .enrolled(let role):
+        return role
+      case .notEnrolled, .corrupt:
+        return nil
+      case .retry:
+        attempt += 1
+      }
     }
     return nil
   }

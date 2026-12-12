@@ -147,6 +147,36 @@ final class PortRingTests: XCTestCase {
     XCTAssertEqual(user.enter(port, deadline: soon), timedOut)
   }
 
+  /// Tarwin §9.1: closing the exact name a ring consumer entered through
+  /// cancels that sleep. A duplicate name is a different waiting capability
+  /// and stays asleep for the completion that arrives later.
+  func testClosingTheNameCancelsAnEnterSleeper() {
+    let host = Host(channels: 1)
+    let process = host.process(handles: 8)
+    var user = RingUser(host, process)
+    let memory = host.memory(bytes: Int(RingUser.length), in: process)
+    let port = user.create(memory: memory.name).first
+    let copy = user.kernel.call(TarwinCall.handleDuplicate, [port, .max])
+    XCTAssertEqual(copy.status, 0)
+    let first = Running { () -> UInt64 in
+      var other = RingUser(host, process, thread: 1)
+      return other.enter(port, deadline: .max)
+    }
+    waitUntil { host.isBlocked(1) }
+    let second = Running { () -> UInt64 in
+      var other = RingUser(host, process, thread: 2)
+      return other.enter(copy.first, deadline: .max)
+    }
+    waitUntil { host.isBlocked(2) }
+
+    user.kernel.close(port)
+
+    XCTAssertEqual(first.result(), cancelled)
+    XCTAssertTrue(host.isBlocked(2))
+    XCTAssertEqual(user.kernel.post(copy.first, key: 6), 0)
+    XCTAssertEqual(second.result(), 0)
+  }
+
   /// §9.3.2 and §10.5 rule 1: the Memory handle is checked for existence,
   /// type and rights in that order, the range must lie in the object, and
   /// one range backs one port. A refused creation leaves no port, no handle

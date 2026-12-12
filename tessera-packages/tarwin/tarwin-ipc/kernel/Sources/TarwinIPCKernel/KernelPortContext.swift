@@ -396,26 +396,46 @@ extension KernelPortContext: PortEnterCaller {
     let machine = calls.machine
     let process = unsafe calls.process.pointee.koid
     var scheduler = waiter()
-    let result = calls.withWriter { table, lifecycle -> PortEnterOutcome<KernelPortWaitTicket> in
-      let header: UnsafePointer<ObjectHeader>
-      switch table.reader.pinWithinEpoch(name, kind: TarwinKind.port, need: 0) {
-      case .invalidHandle: return .completed(failure(2))
-      case .wrongType: return .completed(failure(3))
-      case .accessDenied: return .completed(failure(4))
-      case .found(let grant):
-        unsafe header = grant.header
-        // The table's own reference stays under its lock.
-        unsafe grant.drop { unsafe lifecycle.retire($0) }
+    var outcome: PortEnterOutcome<KernelPortWaitTicket>? = nil
+    // Open the wait pin before taking the handle-table and port locks. If
+    // the turn parks, `withWaitObject` revalidates that publication only
+    // after both locks have been dropped; a close concurrent with the turn
+    // therefore cancels the sleep without reversing the lock order.
+    let wait = unsafe calls.withWaitObject(name: name, mask: UInt32(TarwinRights.wait)) { pinned in
+      let result = calls.withWriter { table, lifecycle -> PortEnterOutcome<KernelPortWaitTicket> in
+        let header: UnsafePointer<ObjectHeader>
+        switch table.reader.pinWithinEpoch(name, kind: TarwinKind.port, need: 0) {
+        case .invalidHandle: return .completed(failure(2))
+        case .wrongType: return .completed(failure(3))
+        case .accessDenied: return .completed(failure(4))
+        case .found(let grant):
+          unsafe header = grant.header
+          // The table's own reference stays under its lock.
+          unsafe grant.drop { unsafe lifecycle.retire($0) }
+        }
+        guard unsafe pinned == header else { return .completed(failure(2)) }
+        var work = unsafe CorePortRingWork(
+          backend: machine.ringBackend(
+            KernelPortNotifications(objects: objects, machine: machine, header: header)))
+        return unsafe ports.pointee.withPort(header) { port in
+          body(&port, &table, process, &work, &scheduler, machine.monotonic())
+        } ?? .completed(failure(3))
       }
-      var work = unsafe CorePortRingWork(
-        backend: machine.ringBackend(
-          KernelPortNotifications(objects: objects, machine: machine, header: header)))
-      return unsafe ports.pointee.withPort(header) { port in
-        body(&port, &table, process, &work, &scheduler, machine.monotonic())
-      } ?? .completed(failure(3))
+      outcome = result
+      switch result {
+      case .completed(let result): return .completed(result)
+      case .blocked(let ticket): return .blocked(ticket.sleep)
+      }
     }
     settle()
-    return result
+    if let outcome { return outcome }
+    switch wait {
+    case .completed(let result): return .completed(result)
+    case .blocked:
+      // A blocked outcome is always produced by `body` and therefore also
+      // fills `outcome`; this is only the fail-closed impossible remainder.
+      return .completed(failure(23))
+    }
   }
 
   public mutating func park(_ ticket: KernelPortWaitTicket) -> PortWaitEnd {
@@ -476,55 +496,122 @@ public struct KernelPortWaiter<M: PortCallMachine>: PortWaitScheduler {
     on port: UnsafePointer<ObjectHeader>, deadline: UInt64, now: UInt64
   ) -> Ticket? { nil }
 
-  /// The caller holds the table lock and the port's lock and has found the
-  /// queue empty under them, which is what the sleeper is armed on.
-  // Invariant: `port` is the live port whose lock the caller holds; the
-  // object the name resolves to is pinned for the body. The wait table is
-  // the object space's pinned storage.
-  public mutating func enrollWaiter(
-    named name: UInt64, on port: UnsafePointer<ObjectHeader>, deadline: UInt64, now: UInt64
+  /// Admit this waiter to completion lending, when the kernel composes it.
+  /// The waiter number in the result is zero when lending is absent.
+  // Invariant: `completionWaits` is the pinned initialized table the context
+  // was promised; propagation is entered only through the machine boundary.
+  @_semantics("tarwin.context.any")
+  private func lendCompletion(port koid: UInt64) -> UInt64? {
+    guard let waits = unsafe completionWaits,
+      let boundary = calls.machine as? any PortCompletionLendingMachine
+    else { return 0 }
+    let waiter = boundary.thread
+    // A composition that promised completion lending cannot represent an
+    // anonymous waiter. Fail closed before consuming a sleep-ticket slot.
+    guard waiter != 0 else { return nil }
+    let admission = boundary.withPropagation { graph, baseClass, apply in
+      unsafe waits.pointee.block(
+        port: koid, waiter: waiter, graph: &graph, baseClass: baseClass, apply: apply)
+    }
+    switch admission {
+    case .done, .inconsistent: return waiter
+    case .invalid, .duplicate, .noSpace, .absent: return nil
+    }
+  }
+
+  /// Arm a waiter whose handle-name pin has already been opened. The caller
+  /// holds the port's lock and has found the queue empty under it, which is
+  /// what the sleeper is armed on.
+  // Invariant: `port` is the live port whose lock the caller holds; the wait
+  // table is the object space's pinned storage.
+  @_semantics("tarwin.context.any")
+  private func enrollPreparedWaiter(
+    on port: UnsafePointer<ObjectHeader>, deadline: UInt64, now: UInt64
   ) -> Ticket? {
     let calls = self.calls
     let koid = unsafe port.pointee.koid
-    var lendingWaiter: UInt64 = 0
-    if let waits = unsafe completionWaits,
-      let boundary = calls.machine as? any PortCompletionLendingMachine
-    {
-      let waiter = boundary.thread
-      // A composition that promised completion lending cannot represent an
-      // anonymous waiter. Fail closed before consuming a sleep-ticket slot.
-      guard waiter != 0 else { return nil }
-      let admission = boundary.withPropagation { graph, baseClass, apply in
-        unsafe waits.pointee.block(
-          port: koid, waiter: waiter, graph: &graph, baseClass: baseClass, apply: apply)
-      }
-      switch admission {
-      case .done, .inconsistent: lendingWaiter = waiter
-      case .invalid, .duplicate, .noSpace, .absent: return nil
-      }
+    guard let lendingWaiter = lendCompletion(port: koid) else { return nil }
+    let armed = unsafe calls.objectWaits.pointee.arm(
+      slot: calls.threadSlot, key: waitKey(koid), width: 4, expected: 0, deadline: deadline,
+      // The caller found the queue empty under the port's lock, and a
+      // completion wakes by key under that lock, so nothing is compared:
+      // `READABLE` may be set for parked work this thread goes on to
+      // carry out, or that is another process's.
+      load: { 0 }, now: { now },
+      change: { calls.change($0, deadline: deadline) })
+    guard case .blocked(let ticket) = armed else {
+      unblockCompletion(waiter: lendingWaiter)
+      return nil
     }
+    return Ticket(sleep: ticket, port: koid, waiter: lendingWaiter)
+  }
+
+  /// The caller holds the table lock and the port's lock and has found the
+  /// queue empty under them, which is what the sleeper is armed on. In the
+  /// kernel composition the caller has also opened the exact handle-name pin
+  /// around the whole locked attempt (`withPinnedWaiter` for `Port.wait`,
+  /// the `Port.enter` resolution for that call). Opening a second pin here
+  /// would reacquire the handle-table lock beneath the port lock, reversing
+  /// the kernel's lock order.
+  // Invariant: `port` is the live port whose lock the caller holds; its
+  // object is pinned through `name` by the caller. The wait table is the
+  // object space's pinned storage.
+  public mutating func enrollWaiter(
+    named name: UInt64, on port: UnsafePointer<ObjectHeader>, deadline: UInt64, now: UInt64
+  ) -> Ticket? {
+    unsafe enrollPreparedWaiter(on: port, deadline: deadline, now: now)
+  }
+
+  /// Open the exact handle-name pin before the port and table locks of a
+  /// `Port.wait` attempt. The enrollment closure runs inside those locks but
+  /// only arms the wait; publication revalidation in `withWaitObject` then
+  /// happens after they have been dropped, preserving the kernel's lock
+  /// order (handle table, port, wait table).
+  // Invariant: `body` is nonescaping and its enrollment closure is used only
+  // inside it. The pinned object is the one `body` compares with the port it
+  // resolved; no reference escapes this method.
+  public mutating func withPinnedWaiter<Outcome>(
+    named name: UInt64,
+    _ body: (
+      UnsafePointer<ObjectHeader>?,
+      (UnsafePointer<ObjectHeader>, UInt64, UInt64) -> Ticket?
+    ) -> Outcome
+  ) -> PortWaitPin<Outcome> {
+    let calls = self.calls
+    var outcome: Outcome? = nil
     var enrolled: Ticket? = nil
-    _ = unsafe calls.withWaitObject(name: name, mask: 1) { object in
-      guard unsafe object == port else { return .completed(failure(2)) }
-      let armed = unsafe calls.objectWaits.pointee.arm(
-        slot: calls.threadSlot, key: waitKey(koid), width: 4, expected: 0, deadline: deadline,
-        // The caller found the queue empty under the port's lock, and a
-        // completion wakes by key under that lock, so nothing is compared:
-        // `READABLE` may be set for parked work this thread goes on to
-        // carry out, or that is another process's.
-        load: { 0 }, now: { now },
-        change: { calls.change($0, deadline: deadline) })
-      guard case .blocked(let ticket) = armed else { return .completed(failure(23)) }
-      enrolled = Ticket(sleep: ticket, port: koid, waiter: lendingWaiter)
-      return .blocked(ticket)
+    let result = unsafe calls.withWaitObject(name: name, mask: UInt32(TarwinRights.wait)) { object in
+      let enroll: (UnsafePointer<ObjectHeader>, UInt64, UInt64) -> Ticket? = {
+        port, deadline, now in
+        guard let ticket = unsafe enrollPreparedWaiter(on: port, deadline: deadline, now: now)
+        else { return nil }
+        enrolled = ticket
+        return ticket
+      }
+      outcome = unsafe body(object, enroll)
+      if let enrolled { return .blocked(enrolled.sleep) }
+      return .completed(CallResult())
     }
-    if enrolled == nil { unblockCompletion(waiter: lendingWaiter) }
-    return enrolled
+    if let outcome { return .pinned(outcome) }
+    switch result {
+    case .completed(let result): return .refused(result)
+    case .blocked:
+      // `withWaitObject` can produce a blocked result only after `body` has
+      // enrolled, which also fills `outcome`. This is the fail-closed form
+      // of the impossible remainder.
+      return .refused(failure(23))
+    }
   }
 
   public mutating func parkWaiter(_ ticket: Ticket) -> PortWaitEnd {
+    let waitEnd = calls.park(ticket.sleep)
+    // The shared parking primitive only performs the thread switch. The
+    // object-wait pin belongs to this terminal completion edge and is
+    // released by the thread that waited, outside the wait-table and object
+    // locks.
+    calls.finishedObjectWait(ticket.sleep, reason: waitEnd)
     let end: PortWaitEnd
-    switch calls.park(ticket.sleep) {
+    switch waitEnd {
     case .woken: end = .woken
     case .timeout: end = .timeout
     case .cancelled: end = .cancelled

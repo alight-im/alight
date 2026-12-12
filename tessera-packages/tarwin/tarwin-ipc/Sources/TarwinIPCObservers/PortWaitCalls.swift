@@ -8,6 +8,15 @@ public enum PortWaitEnd {
   case woken, timeout, cancelled
 }
 
+/// The result of opening the handle-name pin of a port wait. `pinned` is
+/// the attempt body run inside that pin (or inside no pin, in a composition
+/// without handle-close cancellation); `refused` is the pin resolution's own
+/// failure before the attempt body could run.
+public enum PortWaitPin<Outcome> {
+  case pinned(Outcome)
+  case refused(CallResult)
+}
+
 /// The implementation owns the waiter slots and their timers. Enrollment is
 /// always under the observed port's lock, so a completion cannot post between
 /// the empty-queue check and enrollment. A successful ticket is consumed by
@@ -24,6 +33,21 @@ public protocol PortWaitScheduler {
   mutating func enrollWaiter(
     named name: UInt64, on port: UnsafePointer<ObjectHeader>, deadline: UInt64, now: UInt64
   ) -> Ticket?
+  /// Run a port-wait attempt inside the handle-name pin that makes a close
+  /// of that name cancel the sleep (Tarwin §9.1). The pin is opened before
+  /// the port and table locks of `body`, so a kernel implementation can
+  /// revalidate the publication after `body` has dropped those locks. The
+  /// enrollment closure `body` receives must be the only operation that
+  /// enrolls the waiter; it remains valid only inside `body`. The object
+  /// pointer is the pin's resolution, or nil in an implementation without
+  /// handle-close cancellation.
+  mutating func withPinnedWaiter<Outcome>(
+    named name: UInt64,
+    _ body: (
+      UnsafePointer<ObjectHeader>?,
+      (UnsafePointer<ObjectHeader>, UInt64, UInt64) -> Ticket?
+    ) -> Outcome
+  ) -> PortWaitPin<Outcome>
   /// A waiter that was woken for a completion left `Port.wait` without
   /// taking one (its name was closed between the wake and its return). An
   /// implementation that wakes one waiter per completion wakes the next
@@ -37,6 +61,21 @@ extension PortWaitScheduler {
   ) -> Ticket? {
     unsafe enrollWaiter(on: port, deadline: deadline, now: now)
   }
+
+  /// Scheduler implementations outside a kernel object space have no handle
+  /// pin to open; enrollment is the protocol operation unchanged.
+  public mutating func withPinnedWaiter<Outcome>(
+    named name: UInt64,
+    _ body: (
+      UnsafePointer<ObjectHeader>?,
+      (UnsafePointer<ObjectHeader>, UInt64, UInt64) -> Ticket?
+    ) -> Outcome
+  ) -> PortWaitPin<Outcome> {
+    .pinned(unsafe body(nil) { port, deadline, now in
+      unsafe enrollWaiter(named: name, on: port, deadline: deadline, now: now)
+    })
+  }
+
   public mutating func passWake(_ ticket: Ticket) {}
 }
 
@@ -76,7 +115,7 @@ private func writeLittleEndian<T: FixedWidthInteger>(
   _ value: T, at base: UnsafeMutableRawPointer, offset: Int
 ) {
   var little = value.littleEndian
-  unsafe withUnsafeBytes(of: &little) { bytes in
+  withUnsafeBytes(of: &little) { bytes in
     unsafe (base + offset).copyMemory(from: bytes.baseAddress!, byteCount: bytes.count)
   }
 }
@@ -129,41 +168,61 @@ public enum SplitPortWaitCalls {
     guard let output = portSpan(address, byteCount, within: memory.userRange) else {
       return finish(1)
     }
-    var ticket: Scheduler.Ticket?
-    let result = unsafe memory.withWritableCompletions(output) { buffer in
+    var outcome: PortWaitBegin<Scheduler.Ticket>? = nil
+    var operationResult: CallResult? = nil
+    let written = unsafe memory.withWritableCompletions(output) { buffer in
       guard buffer.count == Int(byteCount), let base = buffer.baseAddress else {
         return portWaitFailure(1)
       }
-      return space.withPort(named: name) { entry, table, work, now in
-        let auth = entry.authorize(name, need: 1 << 7, table: table)
-        guard auth == 0 else { return portWaitFailure(auth) }
-        // Ring ownership is exclusive: consuming a published ring record here
-        // would corrupt the shared-memory consumer's ordering. Ring users use
-        // the ring; synchronous wait remains available on ringless ports.
-        guard !entry.hasCompletionRing else { return portWaitFailure(22) }
-        var count = 0
-        let id = unsafe entry.header.pointee.koid
-        entry.withQueue(notify: { work.portEvent($0) }) { queue in
-          while count < Int(max),
-            let packet = queue.take(rearm: { work.portEvent(.rearm(id, $0)) })
-          {
-            unsafe writeCompletion(packet, at: base + count * 64)
-            count += 1
+      let pinnedOutcome: PortWaitPin<PortWaitBegin<Scheduler.Ticket>> = unsafe scheduler
+        .withPinnedWaiter(named: name) { pinned, enroll in
+        var ticket: Scheduler.Ticket?
+        let result = space.withPort(named: name) { entry, table, work, now in
+          let auth = entry.authorize(name, need: 1 << 7, table: table)
+          guard auth == 0 else { return portWaitFailure(auth) }
+          // The pin and this final resolution must still name the same port.
+          // A close or replacement between them makes the call fail before a
+          // waiter is committed rather than pinning the sleep to another object.
+          if let pinnedPort = unsafe pinned, unsafe pinnedPort != entry.header {
+            return portWaitFailure(2)
           }
+          // Ring ownership is exclusive: consuming a published ring record here
+          // would corrupt the shared-memory consumer's ordering. Ring users use
+          // the ring; synchronous wait remains available on ringless ports.
+          guard !entry.hasCompletionRing else { return portWaitFailure(22) }
+          var count = 0
+          let id = unsafe entry.header.pointee.koid
+          entry.withQueue(notify: { work.portEvent($0) }) { queue in
+            while count < Int(max),
+              let packet = queue.take(rearm: { work.portEvent(.rearm(id, $0)) })
+            {
+              unsafe writeCompletion(packet, at: base + count * 64)
+              count += 1
+            }
+          }
+          if count != 0 { return CallResult(first: UInt64(count)) }
+          if deadline == 0 || (deadline != .max && now >= deadline) {
+            return portWaitFailure(25)
+          }
+          guard let enrolled = unsafe enroll(entry.header, deadline, now)
+          else { return portWaitFailure(30) }
+          ticket = enrolled
+          return CallResult()
         }
-        if count != 0 { return CallResult(first: UInt64(count)) }
-        if deadline == 0 || (deadline != .max && now >= deadline) {
-          return portWaitFailure(25)
-        }
-        guard let enrolled = unsafe scheduler.enrollWaiter(
-          named: name, on: entry.header, deadline: deadline, now: now)
-        else { return portWaitFailure(30) }
-        ticket = enrolled
-        return CallResult()
+        operationResult = result
+        if let ticket { return .blocked(ticket) }
+        return .completed(result)
       }
-    } ?? portWaitFailure(1)
-    if let ticket { return .blocked(ticket) }
-    return .completed(result)
+      switch pinnedOutcome {
+      case .pinned(let result): outcome = result
+      case .refused(let result):
+        outcome = .completed(result)
+        operationResult = result
+      }
+      return operationResult ?? portWaitFailure(1)
+    }
+    guard written != nil, let outcome else { return finish(1) }
+    return outcome
   }
 }
 

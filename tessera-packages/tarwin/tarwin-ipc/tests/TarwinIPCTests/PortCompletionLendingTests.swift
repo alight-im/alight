@@ -160,6 +160,46 @@ final class PortCompletionLendingTests: XCTestCase {
     XCTAssertEqual(f.waits.pointee.waiterCount, 0)
   }
 
+  /// A decorator around a handle-pinning scheduler must use the base pin
+  /// scope rather than the default unpinned protocol implementation. The
+  /// probe has no namespace, but this exercises the adapter and its lending
+  /// record for the same enrollment contract.
+  func testPinnedWaiterEnrollmentLendsThroughTheBasePinScope() {
+    let f = LendingFixture(thread: waiter)
+    f.machine.base = [waiter: SchedClass.interactive, server: SchedClass.background]
+    f.lending.beginWork(port: f.port, source: service, operation: 1, owner: server)
+
+    let outcome = f.lending.withPinnedWaiter(named: 7) { object, enroll in
+      XCTAssertNil(object)
+      return enroll(f.header, .max, 0)
+    }
+    guard case .pinned(let ticket) = outcome, let ticket else {
+      return XCTFail("the pinned enrollment failed")
+    }
+    XCTAssertEqual(f.lending.base.enrolled, 1)
+    XCTAssertEqual(f.machine.effective(server), SchedClass.interactive)
+    XCTAssertEqual(f.lending.parkWaiter(ticket), .woken)
+    XCTAssertEqual(f.machine.effective(server), SchedClass.background)
+    XCTAssertEqual(f.waits.pointee.waiterCount, 0)
+  }
+
+  /// A base refusal inside the pin scope rolls the lending record back rather
+  /// than leaving the thread registered as a waiter it never became.
+  func testPinnedWaiterRollsBackWhenTheBaseRefuses() {
+    let f = LendingFixture(thread: waiter)
+    f.lending.base.failEnrollment = true
+
+    let outcome = f.lending.withPinnedWaiter(named: 7) { _, enroll in
+      enroll(f.header, .max, 0)
+    }
+
+    guard case .pinned(let ticket) = outcome else {
+      return XCTFail("the pin scope itself was refused")
+    }
+    XCTAssertNil(ticket)
+    XCTAssertEqual(f.waits.pointee.waiterCount, 0)
+  }
+
   /// Passing a wake after a terminal park does not resurrect or duplicate the
   /// lending record: the woken thread is no longer blocked on the port.
   func testPassingAWakeDoesNotLendAfterTerminalPark() {

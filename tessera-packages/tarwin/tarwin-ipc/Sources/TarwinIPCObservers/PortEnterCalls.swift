@@ -12,7 +12,11 @@ public protocol PortEnterCaller {
   associatedtype Scheduler: PortWaitScheduler
   /// Hold the port and the caller's table locks across the body, exactly as
   /// for the public port calls. The operands are the caller process's KOID,
-  /// the capture implementation and the monotonic clock.
+  /// the capture implementation and the monotonic clock. An implementation
+  /// with handle-close cancellation must open the exact-name wait pin before
+  /// those locks and keep it open until the body's enrollment outcome is
+  /// known; opening it inside the body would re-enter the table lock beneath
+  /// the port lock.
   mutating func withPort(
     named: UInt64,
     _ body: (inout PortObject, inout HandleTable, UInt64, inout Work, inout Scheduler, UInt64) ->

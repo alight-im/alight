@@ -228,6 +228,26 @@ final class PortSpaceTests: XCTestCase {
     XCTAssertEqual(second.result(), [5])
   }
 
+  /// Withdrawing Wait in handle replacement revokes the operation that
+  /// intersected it: the sleeper pinned to the old capability completes
+  /// cancelled even though the port itself still has a writeable name.
+  func testReplacementDroppingWaitCancelsItsSleeper() {
+    let host = Host(channels: 1)
+    let process = host.process(handles: 8)
+    var kernel = PortKernel(host, process)
+    let port = kernel.create()
+    let sleeper = Running { () -> UInt64 in
+      var other = PortKernel(host, process, thread: 1)
+      return other.take(port, deadline: .max).status
+    }
+    waitUntil { host.isBlocked(1) }
+
+    let replacement = kernel.call(TarwinCall.handleReplace, [port, TarwinRights.write])
+
+    XCTAssertEqual(replacement.status, 0)
+    XCTAssertEqual(sleeper.result(), cancelled)
+  }
+
   /// Only a port name reaches a port, and only with the right the call
   /// needs.
   func testOnlyPortNamesWithTheRightReachAPort() {

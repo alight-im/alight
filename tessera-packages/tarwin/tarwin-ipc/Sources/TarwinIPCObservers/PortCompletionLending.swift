@@ -157,6 +157,53 @@ public struct PortCompletionLending<
     unsafe enroll(named: name, on: port, deadline: deadline, now: now)
   }
 
+  /// Forward the base scheduler's handle-name pin while adapting enrollment
+  /// through this scheduler's ticket type. The lending record is still
+  /// installed before the base sleep ticket, now without opening a second
+  /// handle pin beneath the port lock.
+  // Invariant: As for `enroll`. `machine` and `waits` are copied before the
+  // base pin scope so the adapted enrollment does not re-enter this value
+  // while `base` is borrowed.
+  @_semantics("tarwin.context.any")
+  public mutating func withPinnedWaiter<Outcome>(
+    named name: UInt64,
+    _ body: (
+      UnsafePointer<ObjectHeader>?,
+      (UnsafePointer<ObjectHeader>, UInt64, UInt64) -> Ticket?
+    ) -> Outcome
+  ) -> PortWaitPin<Outcome> {
+    let machine = self.machine
+    let waits = unsafe self.waits
+    func remove(_ waiter: UInt64) {
+      _ = machine.withPropagation { graph, baseClass, apply in
+        unsafe waits.pointee.unblock(
+          waiter: waiter, graph: &graph, baseClass: baseClass, apply: apply)
+      }
+    }
+    return unsafe base.withPinnedWaiter(named: name) { object, baseEnroll in
+      let enroll: (UnsafePointer<ObjectHeader>, UInt64, UInt64) -> Ticket? = {
+        port, deadline, now in
+        let waiter = machine.thread
+        guard waiter != 0 else { return nil }
+        let koid = unsafe port.pointee.koid
+        let admission = machine.withPropagation { graph, baseClass, apply in
+          unsafe waits.pointee.block(
+            port: koid, waiter: waiter, graph: &graph, baseClass: baseClass, apply: apply)
+        }
+        switch admission {
+        case .done, .inconsistent: break
+        case .invalid, .duplicate, .noSpace, .absent: return nil
+        }
+        guard let enrolled = unsafe baseEnroll(port, deadline, now) else {
+          remove(waiter)
+          return nil
+        }
+        return Ticket(base: enrolled, waiter: waiter)
+      }
+      return unsafe body(object, enroll)
+    }
+  }
+
   /// Park an enrolled waiter exactly once. However the sleep ends, the
   /// thread is then no longer a port waiter and its lending record is removed
   /// before the terminal result is returned.

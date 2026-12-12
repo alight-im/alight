@@ -24,13 +24,20 @@
 /// memory,accumulator forms 0xf2 0x0f 0x38 0xf0/0xf1, the ADX memory-source
 /// ADCX/ADOX forms 0x66/0xf3 0x0f 0x38 0xf6, the memory-source POPCNT
 /// form 0xf3 0x0f 0xb8, the CMOVcc register,memory forms 0x0f 0x40
-/// through 0x0f 0x4f, and the bit scans 0x0f bc/0xbd — BSF and BSR plain,
-/// TZCNT and LZCNT with the mandatory F3 byte. A conditional move reads
+/// through 0x0f 0x4f, the bit scans 0x0f bc/0xbd — BSF and BSR plain,
+/// TZCNT and LZCNT with the mandatory F3 byte — and the scalar BMI memory
+/// forms: BMI1 ANDN, BLSI, BLSMSK, BLSR and BEXTR, plus
+/// BMI2 BZHI, PDEP, PEXT, RORX, SARX, SHLX, SHRX and MULX. A conditional
+/// move reads
 /// its memory source whether or not the predicate holds — which is why
 /// the access faulted at all — but writes its destination only when the
 /// fault-time flag image satisfies the condition, and never changes a
 /// status flag. A zero-source BSF or BSR likewise writes no destination.
-/// It does not
+/// MULX's two independent destination registers are exact fault-time
+/// evidence: the fixed register word names its high-half ModRM destination,
+/// while completion writes the low half to the VEX.vvvv destination first so
+/// that equal destinations retire with the high half exactly as the
+/// architecture requires. It does not
 /// collapse memory-destination read-modify-write instructions into this
 /// read-only shape. The one-operand MUL and IMUL forms write their
 /// double-width AX or DX:AX register pair through the same completion
@@ -45,6 +52,8 @@ public enum X64MMIOArithmeticKind {
   case bts, btr, btc
   case imul, mul, imulOne, crc32, adcx, adox, popcnt
   case cmov, bsf, bsr, tzcnt, lzcnt
+  case andn, blsi, blsmsk, blsr, bextr, bzhi
+  case pdep, pext, rorx, sarx, shlx, shrx, mulx
   case xadd, cmpxchg, cmpxchg8b
   case rol, ror, rcl, rcr, shl, shr, sar
 }
@@ -58,6 +67,8 @@ public struct X64MMIOReadOperation {
   /// `x64MMIONoTargetRegister` for CMP and the other flag-only forms. A
   /// one-operand multiplication names RAX here because the fixed record has
   /// one register word; completion writes the architectural AX or DX:AX pair.
+  /// MULX names its high-half ModRM destination here; completion writes its
+  /// low-half VEX.vvvv destination as well.
   public let register: UInt64
   public let kind: X64MMIOArithmeticKind
 
@@ -92,6 +103,11 @@ public struct X64MMIOReadOperation {
   /// sixteen-bit form needs those stopped upper bits when it merges DX;
   /// wider forms replace the whole architectural output width.
   private let originalPairedRegister: UInt64
+  /// The independent low-half destination of MULX, or the no-target value
+  /// for every operation with at most one variable register destination.
+  /// Keeping the index rather than only its fault-time value is necessary
+  /// because MULX never reads either destination as an input.
+  private let pairedRegister: UInt64
 
   static func mask(_ width: UInt64) -> UInt64 {
     width == 8 ? UInt64.max : (UInt64(1) << (width * 8)) - 1
@@ -159,10 +175,31 @@ public struct X64MMIOReadOperation {
     var rexPresent = false
     var rexW = false
     var rexR = false
+    /// Whether any REX byte occurred in the legacy-prefix region. REX's
+    /// width/register effects can be cancelled by a following legacy byte,
+    /// but its presence still makes a later VEX prefix contradictory: VEX
+    /// replaces REX rather than composing with it.
+    var rexBytePresent = false
     var opcodeEscape = false
     var opcodeMap38 = false
     var opcode: UInt8 = 0
     var haveOpcode = false
+    /// Three-byte VEX prefix evidence for the BMI memory-source forms. The
+    /// prefix itself selects the 0x0f 38 or 0x0f 3a opcode map, so those
+    /// encodings carry no literal escape bytes after it.
+    var vex = false
+    var vexW = false
+    var vexPP: UInt8 = 0
+    var vexMap: UInt8 = 0
+    var vexRext = false
+    /// The decoded VEX.vvvv register number in architectural ModRM order.
+    /// It is a source/control register of the RVM/RMV forms and the
+    /// destination register of BLSI/BLSMSK/BLSR. In non-sixty-four-bit mode
+    /// only its low three bits are architectural register evidence. RORX is
+    /// different: its encoded field is reserved exactly rather than being a
+    /// register, so the unmasked inverted field is retained separately.
+    var vexRegister: UInt64 = 0
+    var vexRegisterRaw: UInt64 = 0
 
     while !haveOpcode {
       guard let byte = nextByte() else { return nil }
@@ -213,6 +250,40 @@ public struct X64MMIOReadOperation {
         rexPresent = true
         rexW = byte & 8 != 0
         rexR = byte & 4 != 0
+        rexBytePresent = true
+      case 0xc4 where !vex:
+        // Three-byte VEX in the 0x0f 38 or 0x0f 3a map. L'L must be LZ for
+        // every scalar BMI form; L=1 is architecturally invalid. The opcode
+        // byte follows the two payload bytes directly rather than an 0x0f
+        // escape byte, and the low two payload bits are the prefix class.
+        // VEX replaces 0x66, F2, F3 and REX rather than composing with them;
+        // only segment and address-size bytes may precede it. Any of those
+        // replaced bytes in the prefix region is a byte stream the processor
+        // would reject before the memory access, never MMIO evidence.
+        // Outside sixty-four-bit mode C4 is also the legacy LES opcode. A
+        // payload byte whose ModRM mode bits are not three belongs to that
+        // memory-source segment-load instruction, never to VEX; those bytes
+        // remain on the architectural escape path here because LES has two
+        // independent destination registers. When the mode bits are three,
+        // the register-extension bits themselves carry no non-64 meaning.
+        guard let first = nextByte(), let second = nextByte(), let encoded = nextByte()
+        else { return nil }
+        let map = first & 0x1f
+        guard map == 2 || map == 3, second & 4 == 0, !operandOverride, repeatPrefix == 0,
+          !rexBytePresent, longMode || first & 0xc0 == 0xc0
+        else { return nil }
+        vex = true
+        vexMap = map
+        vexRext = longMode && first & 0x80 == 0
+        vexW = second & 0x80 != 0
+        vexPP = second & 3
+        vexRegisterRaw = UInt64(((~second) >> 3) & 0xf)
+        vexRegister = longMode ? vexRegisterRaw : vexRegisterRaw & 7
+        rexPresent = false
+        rexW = false
+        rexR = false
+        opcode = encoded
+        haveOpcode = true
       default:
         // 0x0f introduces a two-byte opcode. A second escape byte is never
         // part of the integer encodings represented here.
@@ -246,7 +317,31 @@ public struct X64MMIOReadOperation {
     var groupThree = false
     var operation: X64MMIOArithmeticKind
 
-    if opcodeEscape {
+    if vex {
+      // The scalar BMI memory-source forms. Their VEX map and prefix class
+      // are opcode evidence, not optional performance hints: opcode 0xf7 is
+      // BEXTR without a prefix class and one of the three flagless variable
+      // shifts in each prefix class, while opcode 0xf5 similarly separates
+      // BZHI from PDEP and PEXT. BLSI/BLSMSK/BLSR share opcode 0xf3; their
+      // ModRM digit is validated below because it is an opcode extension.
+      switch (vexMap, vexPP, opcode) {
+      case (2, 0, 0xf2): operation = .andn
+      case (2, 0, 0xf3): operation = .blsi
+      case (2, 0, 0xf5): operation = .bzhi
+      case (2, 0, 0xf7): operation = .bextr
+      case (2, 3, 0xf5): operation = .pdep
+      case (2, 2, 0xf5): operation = .pext
+      case (2, 3, 0xf6): operation = .mulx
+      case (3, 3, 0xf0): operation = .rorx
+      case (2, 2, 0xf7): operation = .sarx
+      case (2, 1, 0xf7): operation = .shlx
+      case (2, 3, 0xf7): operation = .shrx
+      default:
+        // Every other VEX memory form is outside this scalar one-read
+        // protocol.
+        return nil
+      }
+    } else if opcodeEscape {
       if opcodeMap38 {
         switch opcode {
         case 0xf0, 0xf1:
@@ -348,21 +443,28 @@ public struct X64MMIOReadOperation {
       }
     }
 
-    switch opcode {
-    case 0xf6 where opcodeMap38:
-      // The 0x66 of ADCX is a mandatory opcode prefix, not a sixteen-bit
-      // operand-size override. ADX is thirty-two-bit unless REX.W promotes it.
-      accessWidth = rexW ? 8 : 4
-    case 0x80, 0xf6:
-      accessWidth = 1
-    case 0x81, 0x83, 0xf7:
-      accessWidth = operandWidth
-    case 0xf0 where opcodeMap38:
-      accessWidth = 1
-    case 0xf1 where opcodeMap38:
-      accessWidth = operandWidth
-    default:
-      accessWidth = opcodeEscape ? operandWidth : ((opcode & 1) == 0 ? 1 : operandWidth)
+    if vex {
+      // BMI has no sixteen-bit form. Sixty-four-bit width exists only in
+      // long mode with VEX.W1; in every other mode the architectural operand
+      // is thirty-two bits and VEX.W carries no width meaning.
+      accessWidth = longMode && vexW ? 8 : 4
+    } else {
+      switch opcode {
+      case 0xf6 where opcodeMap38:
+        // The 0x66 of ADCX is a mandatory opcode prefix, not a sixteen-bit
+        // operand-size override. ADX is thirty-two-bit unless REX.W promotes it.
+        accessWidth = rexW ? 8 : 4
+      case 0x80, 0xf6:
+        accessWidth = 1
+      case 0x81, 0x83, 0xf7:
+        accessWidth = operandWidth
+      case 0xf0 where opcodeMap38:
+        accessWidth = 1
+      case 0xf1 where opcodeMap38:
+        accessWidth = operandWidth
+      default:
+        accessWidth = opcodeEscape ? operandWidth : ((opcode & 1) == 0 ? 1 : operandWidth)
+      }
     }
     // CRC32's byte memory form still has an r32/r64 destination: its ModRM
     // register field never names AH/CH/DH/BH the way a byte ALU destination
@@ -377,7 +479,31 @@ public struct X64MMIOReadOperation {
     let digit = UInt64((modrm >> 3) & 7)
     var registerIndex: UInt64 = 0
     var byteLane: UInt64 = 0
-    if groupThree {
+    if vex {
+      byteLane = 0
+      if operation == .blsi && opcode == 0xf3 {
+        // The VM forms encode their destination in VEX.vvvv; the ModRM
+        // register field is the opcode extension rather than a register.
+        switch digit {
+        case 1: operation = .blsr
+        case 2: operation = .blsmsk
+        case 3: operation = .blsi
+        default: return nil
+        }
+        registerIndex = vexRegister
+      } else {
+        // RORX reserves VEX.vvvv as all ones in the encoding, which the
+        // inverted field decode represents as zero in every bit. Unlike a
+        // register-bearing field, the reserved high bit is not ignored in
+        // non-64-bit modes. The RVM/RMV forms instead use the mode-effective
+        // VEX.vvvv value as their source/control register and ModRM.reg as
+        // their destination.
+        if operation == .rorx {
+          guard vexRegisterRaw == 0 else { return nil }
+        }
+        registerIndex = digit + (vexRext ? 8 : 0)
+      }
+    } else if groupThree {
       switch digit {
       case 0:
         operation = .test
@@ -447,7 +573,10 @@ public struct X64MMIOReadOperation {
     guard skipBytes(displacement) else { return nil }
 
     var immediateOperand: UInt64 = 0
-    if !usesRegisterOperand && operation != .mul && operation != .imulOne {
+    if operation == .rorx {
+      guard let count = nextByte() else { return nil }
+      immediateOperand = UInt64(count)
+    } else if !usesRegisterOperand && operation != .mul && operation != .imulOne {
       let immediateBytes: UInt64
       switch opcode {
       case 0x80, 0x83, 0xf6, 0xba, 0x6b:
@@ -482,7 +611,24 @@ public struct X64MMIOReadOperation {
       let raw = readGPR(registerIndex)
       originalRegister = raw
       originalPairedRegister = 0
-      if operation == .crc32 {
+      if vex {
+        switch operation {
+        case .blsi, .blsmsk, .blsr:
+          // Memory is the only arithmetic input of the VM forms.
+          operand = 0
+        case .rorx:
+          operand = immediateOperand
+        case .mulx:
+          // EDX/RDX is the implicit multiplicand. Neither independent
+          // destination is an arithmetic input, even when one aliases it.
+          operand = readGPR(2) & Self.mask(accessWidth)
+        default:
+          // The VEX.vvvv source/control register is captured once here. A
+          // machine-owner register rewrite while the device read is pending
+          // cannot become a second operand fetch of the same instruction.
+          operand = readGPR(vexRegister) & Self.mask(accessWidth)
+        }
+      } else if operation == .crc32 {
         // The accumulator input is always the destination's low doubleword,
         // independent of the source width or REX.W's destination width.
         operand = raw & 0xffff_ffff
@@ -515,6 +661,7 @@ public struct X64MMIOReadOperation {
     cmovCondition = operation == .cmov ? opcode & 0xf : 0
     self.outputWidth = outputWidth
     self.originalPairedRegister = originalPairedRegister
+    pairedRegister = operation == .mulx ? vexRegister : x64MMIONoTargetRegister
     self.register = writesRegister ? registerIndex : x64MMIONoTargetRegister
     kind = operation
   }
@@ -647,10 +794,135 @@ public struct X64MMIOReadOperation {
     _ kind: X64MMIOArithmeticKind, left: UInt64, right: UInt64, width: UInt64,
     inputFlags: UInt64, flags: UInt64
   ) -> (result: UInt64, flags: UInt64) {
+    if kind == .andn || kind == .blsi || kind == .blsmsk || kind == .blsr
+      || kind == .bextr || kind == .bzhi || kind == .pdep || kind == .pext
+      || kind == .rorx || kind == .sarx || kind == .shlx || kind == .shrx
+    {
+      // The scalar BMI memory forms. `left` is the fault-time VEX.vvvv
+      // source/control word (or RORX's immediate), while `right` is the
+      // device memory datum. PDEP/PEXT use memory as their mask; the shifts
+      // and RORX publish no flags at all. Where the architecture marks AF,
+      // PF or SF undefined the composition deterministically preserves the
+      // completion image rather than inventing data-dependent values, the
+      // same publication rule as the legacy integer operations.
+      let mask = Self.mask(width)
+      let bits = width * 8
+      let sign = UInt64(1) << (bits - 1)
+      let memory = right & mask
+      let operand = left & mask
+      let result: UInt64
+      switch kind {
+      case .andn:
+        result = ~operand & memory
+      case .blsi:
+        result = (0 &- memory) & memory
+      case .blsmsk:
+        result = (memory &- 1) ^ memory
+      case .blsr:
+        result = (memory &- 1) & memory
+      case .bextr:
+        let start = operand & 0xff
+        let length = (operand >> 8) & 0xff
+        if start < bits && length != 0 {
+          let available = bits - start
+          let taken = length < available ? length : available
+          let takenMask = taken == 64 ? UInt64.max : (UInt64(1) << taken) - 1
+          result = (memory >> start) & takenMask
+        } else {
+          result = 0
+        }
+      case .bzhi:
+        let index = operand & 0xff
+        if index < bits {
+          result = index == 0 ? 0 : memory & ((UInt64(1) << index) - 1)
+        } else {
+          result = memory
+        }
+      case .pdep, .pext:
+        var gathered: UInt64 = 0
+        var compactIndex: UInt64 = 0
+        var bitIndex: UInt64 = 0
+        while bitIndex < bits {
+          let maskBit = UInt64(1) << bitIndex
+          if memory & maskBit != 0 {
+            if kind == .pdep {
+              if operand & (UInt64(1) << compactIndex) != 0 { gathered |= maskBit }
+            } else if operand & maskBit != 0 {
+              gathered |= UInt64(1) << compactIndex
+            }
+            compactIndex += 1
+          }
+          bitIndex += 1
+        }
+        result = gathered
+      case .rorx:
+        let count = operand & (bits - 1)
+        result = count == 0 ? memory : ((memory >> count) | (memory << (bits - count))) & mask
+      case .sarx:
+        let count = operand & (bits - 1)
+        var shifted = memory
+        var remaining = count
+        while remaining != 0 {
+          shifted = (shifted >> 1) | (shifted & sign)
+          remaining -= 1
+        }
+        result = shifted
+      case .shlx:
+        let count = operand & (bits - 1)
+        result = (memory << count) & mask
+      case .shrx:
+        let count = operand & (bits - 1)
+        result = memory >> count
+      default:
+        result = memory
+      }
+
+      let carryFlag = UInt64(1)
+      let zeroFlag = UInt64(1) << 6
+      let signFlag = UInt64(1) << 7
+      let overflowFlag = UInt64(1) << 11
+      var next = flags
+      switch kind {
+      case .andn:
+        next &= ~(carryFlag | zeroFlag | signFlag | overflowFlag)
+        if result == 0 { next |= zeroFlag }
+        if result & sign != 0 { next |= signFlag }
+      case .blsi, .blsr:
+        next &= ~(carryFlag | zeroFlag | signFlag | overflowFlag)
+        if result == 0 { next |= zeroFlag }
+        if result & sign != 0 { next |= signFlag }
+        if kind == .blsi ? memory != 0 : memory == 0 { next |= carryFlag }
+      case .blsmsk:
+        next &= ~(carryFlag | zeroFlag | signFlag | overflowFlag)
+        if result & sign != 0 { next |= signFlag }
+        if memory == 0 { next |= carryFlag }
+      case .bextr:
+        next &= ~(carryFlag | zeroFlag | overflowFlag)
+        if result == 0 { next |= zeroFlag }
+      case .bzhi:
+        next &= ~(carryFlag | zeroFlag | signFlag | overflowFlag)
+        if result == 0 { next |= zeroFlag }
+        if result & sign != 0 { next |= signFlag }
+        if (operand & 0xff) > bits - 1 { next |= carryFlag }
+      default:
+        break
+      }
+      return (result, next)
+    }
+
     if kind == .mul || kind == .imulOne {
       let product = oneOperandMultiply(
         kind, multiplicand: left, multiplier: right, width: width, flags: flags)
       return (product.low, product.flags)
+    }
+
+    if kind == .mulx {
+      // MULX's low half is the single scalar result representable in this
+      // arithmetic image; `completeLoad` uses the same full product to write
+      // the independent high half. No status flag is input or output.
+      let product = oneOperandMultiply(
+        .mul, multiplicand: left, multiplier: right, width: width, flags: flags)
+      return (product.low, flags)
     }
 
     if kind == .crc32 {
@@ -1007,7 +1279,7 @@ public struct X64MMIOReadOperation {
       default: result = left
       }
       carryOut = selected
-    case .imul, .mul, .imulOne, .crc32, .adcx, .adox, .popcnt, .cmov, .bsf, .bsr, .tzcnt, .lzcnt, .rol, .ror, .rcl, .rcr, .shl, .shr, .sar, .cmpxchg8b:
+    case .imul, .mul, .imulOne, .crc32, .adcx, .adox, .popcnt, .cmov, .bsf, .bsr, .tzcnt, .lzcnt, .andn, .blsi, .blsmsk, .blsr, .bextr, .bzhi, .pdep, .pext, .rorx, .sarx, .shlx, .shrx, .mulx, .rol, .ror, .rcl, .rcr, .shl, .shr, .sar, .cmpxchg8b:
       // These operations evaluate and publish in their own exact clauses
       // above and never reach the shared integer publication. CMPXCHG8B is
       // decoded only by the memory-destination state machine, whose compare
@@ -1094,6 +1366,21 @@ public struct X64MMIOReadOperation {
         kind, multiplicand: operand, multiplier: memory, width: width, flags: flags)
       writeMultiplyResult(low: product.low, high: product.high, writeGPR: writeGPR)
       return product.flags
+    }
+    if kind == .mulx {
+      // Memory is the multiplier and EDX/RDX captured at fault time is the
+      // multiplicand. The low half retires in the VEX.vvvv destination and
+      // the high half in the ModRM destination. This write order is
+      // architectural, not incidental: when both operands name the same
+      // register that register contains the high half. Thirty-two-bit halves
+      // zero-extend their independent destinations in sixty-four-bit mode.
+      let product = Self.oneOperandMultiply(
+        .mul, multiplicand: operand, multiplier: memory, width: width, flags: flags)
+      let lowWrite = width == 4 ? product.low & 0xffff_ffff : product.low
+      let highWrite = width == 4 ? product.high & 0xffff_ffff : product.high
+      writeGPR(pairedRegister, lowWrite)
+      writeGPR(register, highWrite)
+      return flags
     }
     if kind == .cmov {
       // The memory read is unconditional, but the destination write is the
