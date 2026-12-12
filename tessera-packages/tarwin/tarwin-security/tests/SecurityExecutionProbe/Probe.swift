@@ -1047,7 +1047,10 @@ func protectedData(_ report: inout Report) {
   report.check(
     suite, "alias-encryption-geometry", "admitted",
     amdEncoding?.dataAddressBits == 32 && amdEncoding?.encryptionBitMask == UInt64(1) << 35
-      && encryption?.dataAddressBits == 32 && encryptedAlias != nil)
+      && encryption?.dataAddressBits == 32 && encryptedAlias != nil
+      && encryption?.validationEvidence == .amdEncrypted
+      && encryption?.pageTableAddressing?.encryptionEncodingKind == .amd
+      && encryption?.pageTableAddressing?.encryptionMetadataMask == UInt64(1) << 35)
   // A leaf inside the reduced data width carries the exact C-bit beside an
   // exact data address; the same frame on the unencrypted machine encodes
   // without it.
@@ -1098,6 +1101,9 @@ func protectedData(_ report: inout Report) {
   report.check(
     suite, "alias-intel-keyid-leaf", "exact",
     intelEncryption?.dataAddressBits == 32 && intelAlias != nil
+      && intelEncryption?.validationEvidence == .intelKeyID(5)
+      && intelEncryption?.pageTableAddressing?.encryptionEncodingKind == .intel
+      && intelEncryption?.pageTableAddressing?.encryptionMetadataMask == UInt64(0xf) << 32
       && intelLeaf == 0x1000 | 1 | 2 | (UInt64(1) << 63) | (UInt64(5) << 32))
   report.check(
     suite, "alias-intel-keyid-width", "exact",

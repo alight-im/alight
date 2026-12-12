@@ -44,7 +44,7 @@ final class ObjectControlWireEdgeTests: XCTestCase {
   }
 
   func testObjectSignalMissingRightIsAccessDeniedBeforeVocabulary() {
-    let plan = signalPlan(signalRightHeld: false, setWord: 1 << 16)
+    let plan = signalPlan(setWord: 1 << 16, signalRightHeld: false)
     XCTAssertEqual(plan.outcome, .refused(.accessDenied))
     XCTAssertEqual(
       plan.steps,

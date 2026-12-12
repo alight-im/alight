@@ -254,24 +254,28 @@ public actor ClientApi {
     token = config.token
   }
 
-  /// Sends a request, and for an `idempotent` one (a read: asking again
-  /// changes nothing on the server) tries again while every server failed
-  /// transiently — timed out, lost or was refused its connection, or
-  /// answered 502, 503 or 504 — on the ``TransientRetry`` schedule. A long fetch is hundreds
-  /// of such reads; one busy moment on the server must not fail all of
-  /// them. A write is never repeated: its first try may have landed.
+  /// Sends a request, and tries again on the ``TransientRetry`` schedule
+  /// while the failure cannot have changed anything on the server. For an
+  /// `idempotent` one (a read: asking again changes nothing) that is every
+  /// transient failure — a timeout, a lost or refused connection, a 502,
+  /// 503 or 504. A long fetch is hundreds of such reads; one busy moment
+  /// on the server must not fail all of them. A write is repeated only
+  /// when the failure proves the request never arrived — the connection
+  /// was refused, so not a byte of it reached the server: a server that
+  /// is restarting or momentarily overloaded then no longer fails a push
+  /// outright, while a write whose fate is uncertain (it may have landed
+  /// before the connection dropped) is still never repeated.
   private func send(
     idempotent: Bool = false,
     _ makeRequest: (String) throws -> URLRequest
   ) async throws -> (Data, HTTPURLResponse) {
-    guard idempotent else { return try await sendOnce(makeRequest) }
     let clock = ContinuousClock()
     let deadline = clock.now + transientRetry.window
     var pause = transientRetry.firstPause
     while true {
       let outcome: Result<(Data, HTTPURLResponse), any Error>
       do {
-        outcome = .success(try await sendOnce(makeRequest))
+        outcome = .success(try await sendOnce(idempotent: idempotent, makeRequest))
       } catch {
         outcome = .failure(error)
       }
@@ -279,9 +283,12 @@ public actor ClientApi {
       var wait = pause
       switch outcome {
       case .success((_, let response)):
-        transient = [502, 503, 504].contains(response.statusCode)
+        // A write is never repeated on a server answer: even a load-
+        // shedder's 503 cannot be told apart from one written after the
+        // request was already handled.
+        transient = idempotent && [502, 503, 504].contains(response.statusCode)
         // Cairn's load shedder supplies Retry-After in seconds.
-        if response.statusCode == 503,
+        if transient, response.statusCode == 503,
           let delay = response.value(forHTTPHeaderField: "Retry-After")?
             .trimmingCharacters(in: .whitespaces),
           !delay.isEmpty, delay.utf8.allSatisfy({ (48...57).contains($0) })
@@ -289,7 +296,9 @@ public actor ClientApi {
           wait = max(pause, .seconds(Int64(delay) ?? Int64.max))
         }
       case .failure(let error as URLError):
-        transient = error.code.retriesAfterAPause
+        transient = idempotent
+          ? error.code.retriesAfterAPause
+          : error.code.provesTheRequestNeverArrived
       case .failure:
         transient = false
       }
@@ -300,8 +309,12 @@ public actor ClientApi {
   }
 
   /// Sends a request to the servers in turn until one answers with
-  /// something other than "unavailable" — Rust `Api::send`.
+  /// something other than "unavailable" — Rust `Api::send`. A write moves
+  /// to the next server only when the failure proves it never arrived:
+  /// a write that timed out may have landed on the first server, and
+  /// asking the next one would apply it twice.
   private func sendOnce(
+    idempotent: Bool = false,
     _ makeRequest: (String) throws -> URLRequest
   ) async throws -> (Data, HTTPURLResponse) {
     followConfig()
@@ -324,7 +337,10 @@ public actor ClientApi {
         }
         current = index
         return reply
-      } catch let error as URLError where error.code.retriesOnNextServer {
+      } catch let error as URLError
+      where error.code.retriesOnNextServer
+        && (idempotent || error.code.provesTheRequestNeverArrived)
+      {
         lastError = error
         continue
       }
@@ -429,9 +445,12 @@ public actor ClientApi {
     return try Self.decodeJSON(of: Self.check(reply))
   }
 
-  /// Rust `Api::post`.
-  public func post(_ path: String, body: JSONValue) async throws -> JSONValue {
-    let reply = try await send { root in
+  /// Rust `Api::post`. `idempotent` marks a POST that is a read in
+  /// effect — the body only carries what a GET cannot, and asking again
+  /// changes nothing on the server — so transient failures are retried
+  /// like a read's.
+  public func post(_ path: String, body: JSONValue, idempotent: Bool = false) async throws -> JSONValue {
+    let reply = try await send(idempotent: idempotent) { root in
       try self.postJSON(root, "/vcs\(path)", body: body)
     }
     return try Self.decodeJSON(of: Self.check(reply))
@@ -552,7 +571,8 @@ public actor ClientApi {
       let slice = files[offset..<min(offset + 2000, files.count)]
       let answer = try await post(
         "/blobs/missing",
-        body: json(["ids": .array(slice.map { .string($0.blobId) })]))
+        body: json(["ids": .array(slice.map { .string($0.blobId) })]),
+        idempotent: true)
       missing.formUnion(answer["missing"]?.array?.compactMap(\.string) ?? [])
       offset += slice.count
     }
@@ -687,6 +707,16 @@ extension URLError.Code {
     default:
       return false
     }
+  }
+
+  /// The connection was refused: not a byte of the request reached the
+  /// server, so even a write may be asked again — its first try never
+  /// arrived. This is the one failure a server restart or crash loop
+  /// produces while the network itself is fine, and the one under which
+  /// repeating a write can never apply it twice. Timeouts and lost
+  /// connections are uncertain: the request may already have landed.
+  fileprivate var provesTheRequestNeverArrived: Bool {
+    self == .cannotConnectToHost
   }
 }
 

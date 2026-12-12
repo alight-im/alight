@@ -320,6 +320,78 @@ private func jsonBody(_ request: URLRequest) throws -> JSONValue {
   #expect(await transport.requests.count == 1)
 }
 
+@Test func testWriteRetriesARefusedConnection() async throws {
+  // A refused connection means not a byte reached the server — the write
+  // never arrived — so a restarting server does not fail a push outright.
+  let transport = FakeTransport([
+    .fail(URLError(.cannotConnectToHost)),
+    .respond(status: 200, body: Data("{}".utf8)),
+  ])
+  let api = try testApi(transport, transientRetry: quickRetry)
+  _ = try await api.post("/merge", body: json(["base": .number(1)]))
+  #expect(await transport.requests.count == 2)
+}
+
+@Test func testWriteIsNotRepeatedAfterALostConnection() async throws {
+  // A lost connection may mean the write landed before the drop.
+  let transport = FakeTransport([
+    .fail(URLError(.networkConnectionLost)),
+    .respond(status: 200, body: Data("{}".utf8)),
+  ])
+  let api = try testApi(transport, transientRetry: quickRetry)
+  await #expect(throws: URLError.self) {
+    _ = try await api.post("/merge", body: json(["base": .number(1)]))
+  }
+  #expect(await transport.requests.count == 1)
+}
+
+@Test func testWriteDoesNotFailOverAfterATimeout() async throws {
+  // A write that timed out may have landed on the first server: asking
+  // the next one would apply it twice.
+  let transport = FakeTransport([
+    .fail(URLError(.timedOut)),
+    .respond(status: 200, body: Data("{}".utf8)),
+  ])
+  let api = try testApi(transport, server: "http://a,http://b", transientRetry: quickRetry)
+  await #expect(throws: URLError.self) {
+    _ = try await api.post("/merge", body: json(["base": .number(1)]))
+  }
+  let requests = await transport.requests
+  #expect(requests.count == 1)
+  #expect(requests.first?.url?.host() == "a")
+}
+
+@Test func testWriteFailsOverWhenRefused() async throws {
+  let transport = FakeTransport([
+    .fail(URLError(.cannotConnectToHost)),
+    .respond(status: 200, body: Data("{}".utf8)),
+  ])
+  let api = try testApi(transport, server: "http://a,http://b", transientRetry: quickRetry)
+  _ = try await api.post("/merge", body: json(["base": .number(1)]))
+  let requests = await transport.requests
+  #expect(requests.count == 2)
+  #expect(requests[1].url?.host() == "b")
+}
+
+@Test func testMissingBlobsAskAgainAfterATimeout() async throws {
+  // `/blobs/missing` only asks: the POST body carries what a GET cannot,
+  // and a transient failure is retried like a read's.
+  let root = FileManager.default.temporaryDirectory
+    .appendingPathComponent("cairn-test-upload-\(UUID().uuidString)")
+  try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+  defer { try? FileManager.default.removeItem(at: root) }
+  let file = root.appendingPathComponent("file.txt")
+  try Data("payload".utf8).write(to: file)
+  let transport = FakeTransport([
+    .fail(URLError(.timedOut)),
+    .respond(status: 200, body: Data(#"{"missing":["one"]}"#.utf8)),
+    .respond(status: 200, body: Data(#"{"ids":["one"]}"#.utf8)),
+  ])
+  let api = try testApi(transport, transientRetry: quickRetry)
+  #expect(try await api.uploadMissing([(blobId: "one", path: file)]) == 1)
+  #expect(await transport.requests.count == 3)
+}
+
 @Test(arguments: ["120", "99999999999999999999999999999"])
 func testReadHonorsRetryAfterBeyondItsWindow(seconds: String) async throws {
   let transport = FakeTransport([

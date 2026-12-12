@@ -1,6 +1,7 @@
 #if arch(x86_64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
   import KCore
   import TarwinArchX64
+  import TarwinSecurity
   import TarwinSecurityKernel
 
   /// Memory-encryption geometry evidence for an x64 protected writable
@@ -51,6 +52,36 @@
       return Self(
         form: .intel(geometry, keyID: keyID), hostAddressBits: geometry.hostAddressBits,
         dataAddressBits: geometry.dataAddressBits)
+    }
+
+    /// The same ownership in the form protected translation-entry validation
+    /// requires for a keyed protected-memory leaf. Keeping the conversion
+    /// beside the port evidence prevents a composition from pairing one
+    /// encryption domain with the alias and another with the gated writer.
+    public var validationEvidence: X64ProtectedMemoryEncryptionEvidence {
+      switch form {
+      case .amd:
+        return .amdEncrypted
+      case .intel(_, let keyID):
+        return .intelKeyID(keyID)
+      }
+    }
+
+    /// The same geometry in the form protected translation-entry validation
+    /// uses for physical-field decoding. Nil cannot occur for the already
+    /// admitted AMD or Intel geometry, but conversion remains exact rather
+    /// than trapping if the two evidence surfaces ever diverge.
+    public var pageTableAddressing: X64PageTableAddressing? {
+      switch form {
+      case .amd(let encoding):
+        return X64PageTableAddressing(
+          hostAddressBits: encoding.hostAddressBits,
+          amdEncryptedDataAddressBits: encoding.dataAddressBits,
+          amdEncryptionBitPosition: encoding.encryptionBitPosition)
+      case .intel(let geometry, _):
+        return X64PageTableAddressing(
+          hostAddressBits: geometry.hostAddressBits, intelKeyIDBits: geometry.keyIDBits)
+      }
     }
 
     /// The exact alias leaf under this encryption geometry, or zero when

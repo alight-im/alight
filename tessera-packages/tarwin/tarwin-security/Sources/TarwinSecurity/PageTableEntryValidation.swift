@@ -20,6 +20,35 @@ public enum PageTableSpace: Equatable, Sendable {
   case kernel
 }
 
+/// Which vendor encoding `X64PageTableAddressing.encryptionMetadataMask`
+/// carries. The mask shape alone is not sufficient evidence: a one-bit Intel
+/// KeyID field and AMD's one C-bit have different ownership meanings.
+public enum X64MemoryEncryptionEncodingKind: Equatable, Sendable {
+  case none
+  case amd
+  case intel
+}
+
+/// The exact encryption domain whose alias the protected-memory port uses
+/// for its writable leaf. This is composition ownership evidence, not a
+/// preference: on an encrypted machine the unencrypted alias and an encrypted
+/// alias are different memory contexts, and on Intel every nonzero KeyID is a
+/// different context. User memory objects and guests can have independent
+/// domains; this evidence belongs only to the protected kernel-memory alias.
+public enum X64ProtectedMemoryEncryptionEvidence: Equatable, Sendable {
+  /// The protected writable alias uses the architectural unencrypted alias.
+  case unencrypted
+  /// The protected writable alias uses AMD's encrypted memory alias (C-bit
+  /// set) under the exact geometry carried by the format's addressing evidence.
+  case amdEncrypted
+  /// The protected writable alias uses exactly this Intel KeyID under the
+  /// activated KeyID geometry carried by the format's addressing evidence.
+  /// KeyID zero is the architectural unencrypted alias and remains useful as
+  /// exact evidence on a machine whose KeyID reduction still narrows the data
+  /// physical-address width.
+  case intelKeyID(UInt32)
+}
+
 /// x64 physical-address geometry for page-table entries.
 ///
 /// Tarwin's x64 constructors support host widths from 32 through 52 bits.
@@ -41,27 +70,32 @@ public struct X64PageTableAddressing: Equatable, Sendable {
   /// AMD geometry has exactly one bit here; Intel geometry has the contiguous
   /// activated KeyID field; zero means no encryption encoding.
   public let encryptionMetadataMask: UInt64
+  /// The vendor encoding that gave `encryptionMetadataMask` its meaning.
+  public let encryptionEncodingKind: X64MemoryEncryptionEncodingKind
 
   private init(
     uncheckedHostAddressBits hostAddressBits: UInt8, dataAddressBits: UInt8,
-    encryptionMetadataMask: UInt64
+    encryptionMetadataMask: UInt64, encryptionEncodingKind: X64MemoryEncryptionEncodingKind
   ) {
     self.hostAddressBits = hostAddressBits
     self.dataAddressBits = dataAddressBits
     self.encryptionMetadataMask = encryptionMetadataMask
+    self.encryptionEncodingKind = encryptionEncodingKind
   }
 
   /// The narrowest unencrypted profile. With no machine width evidence this
   /// is the fail-closed geometry: addresses at or above 4 GiB are refused
   /// rather than assumed representable.
   public static let minimumUnencrypted = Self(
-    uncheckedHostAddressBits: 32, dataAddressBits: 32, encryptionMetadataMask: 0)
+    uncheckedHostAddressBits: 32, dataAddressBits: 32, encryptionMetadataMask: 0,
+    encryptionEncodingKind: .none)
 
   /// The architectural maximum unencrypted width. This constant only names a
   /// geometry; it is valid evidence only when the machine really has a
   /// 52-bit unencrypted physical-address implementation.
   public static let architecturalMaximumUnencrypted = Self(
-    uncheckedHostAddressBits: 52, dataAddressBits: 52, encryptionMetadataMask: 0)
+    uncheckedHostAddressBits: 52, dataAddressBits: 52, encryptionMetadataMask: 0,
+    encryptionEncodingKind: .none)
 
   /// Unencrypted x64 physical addressing of exactly `hostAddressBits` bits.
   public init?(hostAddressBits: UInt8) {
@@ -69,6 +103,7 @@ public struct X64PageTableAddressing: Equatable, Sendable {
     self.hostAddressBits = hostAddressBits
     dataAddressBits = hostAddressBits
     encryptionMetadataMask = 0
+    encryptionEncodingKind = .none
   }
 
   /// AMD encrypted x64 physical addressing. The geometry is exact CPUID
@@ -89,6 +124,7 @@ public struct X64PageTableAddressing: Equatable, Sendable {
     self.hostAddressBits = hostAddressBits
     dataAddressBits = amdEncryptedDataAddressBits
     encryptionMetadataMask = UInt64(1) << UInt64(amdEncryptionBitPosition)
+    encryptionEncodingKind = .amd
   }
 
   /// Intel encrypted x64 physical addressing with `keyIDBits` activated high
@@ -107,6 +143,7 @@ public struct X64PageTableAddressing: Equatable, Sendable {
     encryptionMetadataMask = intelKeyIDBits == 0
       ? 0
       : ((UInt64(1) << UInt64(intelKeyIDBits)) - 1) << UInt64(dataBits)
+    encryptionEncodingKind = .intel
   }
 }
 
@@ -247,6 +284,7 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
   let x64LA57: Bool
   let x64Page1GiB: Bool
   let x64Addressing: X64PageTableAddressing
+  let x64ProtectedMemoryEncryption: X64ProtectedMemoryEncryptionEvidence
   let x64UserProtectionKeys: Bool
   let x64SupervisorProtectionKeys: Bool
   let x64ProtectedSupervisorKey: UInt8
@@ -264,6 +302,7 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
     aarch64Addressing: Aarch64PageTableAddressing = .minimum,
     x64LA57: Bool = false, x64Page1GiB: Bool = false,
     x64Addressing: X64PageTableAddressing = .minimumUnencrypted,
+    x64ProtectedMemoryEncryption: X64ProtectedMemoryEncryptionEvidence = .unencrypted,
     x64UserProtectionKeys: Bool = false, x64SupervisorProtectionKeys: Bool = false,
     x64ProtectedSupervisorKey: UInt8 = 0,
     rv64Sv57: Bool = false, rv64ExtendedSoftwareBits: Bool = false,
@@ -281,6 +320,7 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
     self.x64LA57 = x64LA57
     self.x64Page1GiB = x64Page1GiB
     self.x64Addressing = x64Addressing
+    self.x64ProtectedMemoryEncryption = x64ProtectedMemoryEncryption
     self.x64UserProtectionKeys = x64UserProtectionKeys
     self.x64SupervisorProtectionKeys = x64SupervisorProtectionKeys
     self.x64ProtectedSupervisorKey = x64ProtectedSupervisorKey
@@ -339,15 +379,23 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
   /// the nonzero supervisor key whose closed/open write state protects
   /// protected records and page-table memory. Key zero is ordinary kernel
   /// memory's unrestricted key, never protected ownership evidence.
+  /// `protectedMemoryEncryption` is exact composition evidence for the
+  /// encryption domain of the protected-memory port's writable alias. It is
+  /// deliberately scoped to that alias: user objects, guests and device-shared
+  /// memory have independent encryption ownership. Its conservative default is
+  /// the unencrypted alias, so an encrypted protected alias fails closed until
+  /// its exact AMD or Intel ownership evidence is supplied.
   public static func x64(
     la57: Bool, page1GiB: Bool,
     addressing: X64PageTableAddressing = .minimumUnencrypted,
+    protectedMemoryEncryption: X64ProtectedMemoryEncryptionEvidence = .unencrypted,
     userProtectionKeys: Bool = false, supervisorProtectionKeys: Bool = false,
     protectedSupervisorKey: UInt8 = 0
   ) -> Self {
     Self(
       architecture: .x64, x64LA57: la57, x64Page1GiB: page1GiB,
-      x64Addressing: addressing, x64UserProtectionKeys: userProtectionKeys,
+      x64Addressing: addressing, x64ProtectedMemoryEncryption: protectedMemoryEncryption,
+      x64UserProtectionKeys: userProtectionKeys,
       x64SupervisorProtectionKeys: supervisorProtectionKeys,
       x64ProtectedSupervisorKey: protectedSupervisorKey)
   }
@@ -683,6 +731,16 @@ private func decodeAArch64(
     userAccessible = userAccess
     userExecutable = userAccess && !bit(word, 54)
     kernelExecutable = !bit(word, 53)
+    // UXN is part of the exact kernel-leaf permission encoding even though
+    // it cannot widen an already user-inaccessible leaf. Tarwin's kernel
+    // constructors set it on every kernel-half leaf — data, read-only, code
+    // and device alike — hardware never rewrites it, and no protection edit
+    // has a form that clears it. A clear UXN beside clear AP user access is
+    // therefore foreign permission-word state, not an ignored spelling of
+    // the same kernel-only mapping. In the guarded layout UXN is already an
+    // exact bit of the admitted permission index, so this constructor split
+    // belongs only to the direct layout.
+    guard userAccess || bit(word, 54) else { return nil }
   }
   // In the direct permission layout DBM is not an independent attribute:
   // setting it places the leaf in Tarwin's user dirty-tracking lifecycle.
@@ -770,6 +828,32 @@ private func decodeAArch64(
       userExecutable: userExecutable, kernelExecutable: kernelExecutable,
       memoryAttribute: memoryAttribute, global: !bit(word, 11),
       branchTargetGuarded: bit(word, 50), controlFlowWritable: controlFlowWritable))
+}
+
+/// Whether one keyed protected-memory leaf carries exactly the encryption
+/// metadata of the composition's protected writable alias. The reduced data
+/// frame number remains the role lookup key; the metadata is the encryption
+/// context. A mismatch is never a weaker spelling of the same memory: it is a
+/// plaintext/ciphertext confusion or another key's memory.
+@_semantics("tarwin.context.any")
+private func x64ProtectedMemoryEncryptionMatches(
+  _ word: UInt64, format: ProtectedPageTableFormat
+) -> Bool {
+  let addressing = format.x64Addressing
+  let metadata = word & addressing.encryptionMetadataMask
+  switch format.x64ProtectedMemoryEncryption {
+  case .unencrypted:
+    return metadata == 0
+  case .amdEncrypted:
+    return addressing.encryptionEncodingKind == .amd
+      && addressing.encryptionMetadataMask != 0
+      && metadata == addressing.encryptionMetadataMask
+  case .intelKeyID(let keyID):
+    guard addressing.encryptionEncodingKind == .intel else { return false }
+    let maximumKeyID = addressing.encryptionMetadataMask >> UInt64(addressing.dataAddressBits)
+    guard UInt64(keyID) <= maximumKeyID else { return false }
+    return metadata == UInt64(keyID) << UInt64(addressing.dataAddressBits)
+  }
 }
 
 /// x64 table-pointer publication state. Tarwin's root constructors publish a
@@ -910,7 +994,7 @@ private func decodeX64(
 /// RISC-V Sv48/Sv57 entry with mandatory Svpbmt, Svnapot and Zicfiss. Depth
 /// 0 is the 4 KiB level. Sv57 alone has depth 4. Bits 58:54 are always
 /// reserved; bits 60:59 are nonzero-reserved without machine-wide
-/// Svrsw60t59b evidence and leaf-local software metadata with it.
+/// Svrsw60t59b evidence and exact leaf-local software metadata with it.
 private func decodeRV64(
   _ word: UInt64, _ depth: UInt8, format: ProtectedPageTableFormat
 ) -> DecodedPageTableEntry? {
@@ -964,9 +1048,13 @@ private func decodeRV64(
       guard bit(word, 7) else { return nil }
     }
   } else {
-    // No other write-without-read encoding exists. Execute-only and
-    // read/execute combinations remain architectural leaf permissions.
-    guard readable || !writable else { return nil }
+    // No other write-without-read encoding exists. An execute-only leaf is
+    // architecturally encodable, but Tarwin's stage-one mapping contract is
+    // read-capable: user mappings require read permission and the rv64 user
+    // and supervisor constructors set R in every ordinary leaf, including
+    // read-execute code. Execute-only remains a guest second-stage
+    // permission contract, not a host stage-one publication form.
+    guard readable else { return nil }
   }
   var byteCount = UInt64(4_096) << (9 * UInt64(depth))
   var base = frame
@@ -979,6 +1067,18 @@ private func decodeRV64(
     base = frame & ~UInt64(0xF)
   } else {
     guard frame & ((UInt64(1) << (9 * UInt64(depth))) - 1) == 0 else { return nil }
+  }
+  // Svrsw60t59b metadata is an ownership payload, not a decoration hardware
+  // may ignore anywhere. Tarwin's metadata publication operations construct
+  // ordinary readable user leaves one final-level 4 KiB page at a time; the
+  // dirty-tracked form of the same operation is a readable non-executable
+  // user leaf. Neither operation has a kernel, large-leaf, NAPOT,
+  // execute-only or shadow-stack form. Hardware's indifference to the bits
+  // does not make those other uses produced state: accepting them would let
+  // one word claim metadata ownership over an extent, privilege class or
+  // control-flow encoding outside the contract that owns the payload.
+  if extendedMetadata != 0 {
+    guard depth == 0, user, readable, !contiguous else { return nil }
   }
   // Tarwin uses only the low architecturally ignored RSW bit, and only as
   // dirty-tracking ownership of ordinary user data. Bit 9 has no Tarwin
@@ -1171,7 +1271,8 @@ public func pageTableEntryWriteAllowed(
         // ordinary writable mapping the keyed port publishes.
         guard protectionKey == activeFormat.x64ProtectedSupervisorKey,
           protectedStorageRole, bit(word, 1), !leaf.kernelExecutable,
-          leaf.memoryAttribute == 0
+          leaf.memoryAttribute == 0,
+          x64ProtectedMemoryEncryptionMatches(word, format: activeFormat)
         else { return false }
         keyedProtectedStorage = true
       }
@@ -1218,15 +1319,20 @@ public func pageTableEntryWriteAllowed(
     // mapped read-only for inspection, but it was never writable data whose
     // writeback lifecycle the memory manager may own. Anonymous memory is the
     // user-reachable ordinary-data role in that lifecycle. As on x64, an
-    // unmarked writable ordinary anonymous leaf is untracked and remains in
-    // the conservative already-dirty form: hardware never clears D and no
-    // untracked owner consumes the evidence. The write-without-read
+    // unmarked writable user leaf is untracked whatever its backing, and the
+    // translation format publishes every untracked writable user leaf in the
+    // conservative already-dirty form — anonymous data, guest RAM and device
+    // objects alike — because publication itself is the last certain write
+    // observation, hardware never clears D, and the only re-arming edit is
+    // defined for a marked leaf. A writable unmarked user leaf with D clear
+    // is therefore foreign state in every backing role, not live conservative
+    // evidence and not exact clean evidence. The write-without-read
     // shadow-stack encoding is control-flow memory, not ordinary writable
     // data, and is outside this publication rule.
     if architecture == .rv64 {
       if bit(word, 8) {
         guard role == .anonymous else { return false }
-      } else if user, role == .anonymous, bit(word, 1), bit(word, 2) {
+      } else if user, bit(word, 1), bit(word, 2) {
         guard bit(word, 7) else { return false }
       }
     }
@@ -1259,6 +1365,17 @@ public func pageTableEntryWriteAllowed(
       if !user && (architecture == .x64 || architecture == .rv64) {
         guard !leaf.global else { return false }
       }
+    }
+    // AArch64 kernel RAM has only the memory-type encodings its constructors
+    // publish: ordinary write-back memory, or tagged normal memory when exact
+    // machine evidence admits the tagged kernel heap/direct-map form. The
+    // object-policy non-cacheable and write-combining selectors exist for user
+    // memory objects, while MAIR index 1 is device-register memory; none is a
+    // kernel-data constructor encoding. Device apertures and user memory
+    // objects keep their own backing-role rules, so this is not a claim that
+    // those selectors are malformed in the abstract.
+    if architecture == .aarch64 && !user && role == .kernelData {
+      guard leaf.memoryAttribute == 0 || leaf.memoryAttribute == 4 else { return false }
     }
     // AArch64 tagged normal memory is not merely another cache-policy
     // spelling. It carries allocation-tag ownership: user translations use it

@@ -210,6 +210,36 @@ final class PageTableEntryValidationTests: XCTestCase {
     XCTAssertFalse(allowed(rv(address: page, r: true, w: true), .rv64, space: .kernel, role: .kernelCode))
   }
 
+  func testRv64HostStageOneLeavesAreReadCapable() {
+    let page: UInt64 = 0x4000_0000
+
+    // rv64 hardware has an execute-only encoding, but Tarwin's memory-object
+    // contract requires read permission before publication, the rv64 user
+    // constructors set R in every ordinary leaf and the rv64 translation
+    // format decodes only user+readable leaves. Execute-only is a guest
+    // second-stage permission contract, not host stage-one publication state.
+    let userExecuteOnly = rv(address: page, x: true, user: true)
+    XCTAssertFalse(allowed(userExecuteOnly, .rv64, space: .user, role: .signedImageCode))
+    XCTAssertNil(decodePageTableEntry(userExecuteOnly, architecture: .rv64, depthFromLeaf: 0))
+    let kernelExecuteOnly = rv(address: page, x: true)
+    XCTAssertFalse(allowed(kernelExecuteOnly, .rv64, space: .kernel, role: .kernelCode))
+    XCTAssertFalse(
+      allowed(
+        rv(address: 0x4200_0000, x: true, user: true), .rv64, depth: 1,
+        space: .user, role: .signedImageCode))
+    let napotExecuteOnly = rv(address: 0x4001_8000, x: true, user: true) | (UInt64(1) << 63)
+    XCTAssertFalse(allowed(napotExecuteOnly, .rv64, space: .user, role: .signedImageCode))
+
+    // Read-execute remains the exact code form in both halves, and the
+    // W-without-R Zicfiss control-flow encoding is not treated as an
+    // ordinary unreadable data leaf.
+    XCTAssertTrue(
+      allowed(rv(address: page, r: true, x: true, user: true), .rv64, space: .user, role: .signedImageCode))
+    XCTAssertTrue(allowed(rv(address: page, r: true, x: true), .rv64, space: .kernel, role: .kernelCode))
+    XCTAssertTrue(
+      allowed(rv(address: page, w: true, user: true), .rv64, space: .user, role: .anonymous))
+  }
+
   func testKernelMemoryNeverReachesUserMode() {
     let page: UInt64 = 0x8000_0000
     for role in [PageRole.kernelCode, .kernelData, .pageTable, .protectedRecord] {
@@ -231,9 +261,69 @@ final class PageTableEntryValidationTests: XCTestCase {
     XCTAssertFalse(allowed(rv(address: page, r: true), .rv64, space: .user, role: .kernelData))
     // UXN never grants user access by itself: with AP user access clear the
     // mapping is kernel-only whether or not the user execute-never bit is
-    // set. Such an entry is valid kernel data in the kernel half.
-    XCTAssertTrue(
+    // set. That behavioral fact does not make both encodings produced state,
+    // though: Tarwin's kernel constructors always set UXN, so the clear form
+    // is foreign permission-word state even though it remains kernel-only.
+    XCTAssertFalse(
       allowed(arm(address: page, uxn: false), .aarch64, space: .kernel, role: .kernelData))
+  }
+
+  func testAarch64DirectKernelLeavesCarryConstructorUXNExactly() {
+    let page: UInt64 = 0x4000_0000
+
+    // The direct-layout kernel leaf constructors set UXN on every kernel-half
+    // leaf and PXN according to execute authority. Clearing UXN cannot widen
+    // a user-inaccessible leaf, but no constructor, hardware update or
+    // protection edit produces the clear form; accepting it would launder
+    // foreign permission-bit state because its access result happens to
+    // coincide with the constructor encoding.
+    let writable = arm(address: page)
+    XCTAssertTrue(allowed(writable, .aarch64, space: .kernel, role: .kernelData))
+    XCTAssertFalse(
+      allowed(writable & ~(UInt64(1) << 54), .aarch64, space: .kernel, role: .kernelData))
+
+    let readOnly = arm(address: page, readOnly: true)
+    XCTAssertTrue(allowed(readOnly, .aarch64, space: .kernel, role: .kernelData))
+    XCTAssertFalse(
+      allowed(readOnly & ~(UInt64(1) << 54), .aarch64, space: .kernel, role: .kernelData))
+
+    let code = arm(address: page, readOnly: true, pxn: false)
+    XCTAssertTrue(allowed(code, .aarch64, space: .kernel, role: .kernelCode))
+    XCTAssertFalse(
+      allowed(code & ~(UInt64(1) << 54), .aarch64, space: .kernel, role: .kernelCode))
+
+    let device = arm(address: page, shareability: 2) | (UInt64(1) << 2)
+    XCTAssertTrue(allowed(device, .aarch64, space: .kernel, role: .deviceMemory))
+    XCTAssertFalse(
+      allowed(device & ~(UInt64(1) << 54), .aarch64, space: .kernel, role: .deviceMemory))
+
+    // The same constructor bit is exact at block depth. A user executable
+    // leaf still clears UXN as its permission meaning requires; the rule is
+    // not that bit 54 is universally set.
+    let block = arm(address: page, block: true)
+    XCTAssertTrue(allowed(block, .aarch64, depth: 1, space: .kernel, role: .kernelData))
+    XCTAssertFalse(
+      allowed(
+        block & ~(UInt64(1) << 54), .aarch64, depth: 1,
+        space: .kernel, role: .kernelData))
+    XCTAssertTrue(
+      allowed(
+        arm(address: page, userAccess: true, readOnly: true, uxn: false), .aarch64,
+        space: .user, role: .signedImageCode))
+
+    // Under permission indirection bit 54 is part of the architectural
+    // PIIndex rather than a separate constructor invariant. The valid kernel
+    // read-write index remains admitted there, while clearing UXN changes the
+    // index to an unassigned one and is already refused as malformed rather
+    // than as harmless ignored state.
+    let guarded = ProtectedPageTableFormat.aarch64(
+      lpa2: false, permissionIndirection: true)
+    XCTAssertTrue(
+      allowed(writable, .aarch64, space: .kernel, role: .kernelData, format: guarded))
+    XCTAssertFalse(
+      allowed(
+        writable & ~(UInt64(1) << 54), .aarch64,
+        space: .kernel, role: .kernelData, format: guarded))
   }
 
   func testKernelExecutesOnlyKernelCodeAndNeverUserReachablePages() {
@@ -641,15 +731,17 @@ final class PageTableEntryValidationTests: XCTestCase {
       allowed(
         keyedProtected, .x64, space: .kernel, role: .pageTable,
         format: exactSupervisorKeys))
-    // Memory encryption is orthogonal exact machine geometry: the keyed
-    // protected publication retains its encrypted-memory alias metadata while
-    // the role lookup still uses the reduced data frame number.
+    // Memory encryption geometry is orthogonal to the reduced frame-number
+    // lookup, while the keyed writable publication also carries exact
+    // encryption-domain ownership evidence. This format is the composition
+    // whose protected alias is AMD-encrypted.
     let encrypted = try XCTUnwrap(
       X64PageTableAddressing(
         hostAddressBits: 48, amdEncryptedDataAddressBits: 43,
         amdEncryptionBitPosition: 46))
     let exactEncryptedKeys = ProtectedPageTableFormat.x64(
       la57: false, page1GiB: false, addressing: encrypted,
+      protectedMemoryEncryption: .amdEncrypted,
       supervisorProtectionKeys: true, protectedSupervisorKey: 1)
     XCTAssertTrue(
       allowed(
@@ -699,6 +791,101 @@ final class PageTableEntryValidationTests: XCTestCase {
     XCTAssertFalse(
       allowed(
         keyedTable, .x64, depth: 1, space: .user, role: .pageTable, format: bothKeys))
+  }
+
+  func testX64KeyedProtectedMemoryEncryptionDomainIsExact() throws {
+    let key = UInt64(1) << 59
+    let keyedProtected = x64(address: 0x4000_0000, writable: true) | key
+
+    // AMD's C-bit is binary alias ownership. With exact encrypted-alias
+    // evidence the keyed port leaf must carry the bit; with exact
+    // unencrypted-alias evidence it must not. Neither form is a weaker or
+    // equivalent spelling of the other memory context.
+    let amdAddressing = try XCTUnwrap(
+      X64PageTableAddressing(
+        hostAddressBits: 48, amdEncryptedDataAddressBits: 43,
+        amdEncryptionBitPosition: 46))
+    let amdEncrypted = keyedProtected | (UInt64(1) << 46)
+    let amdFormat = ProtectedPageTableFormat.x64(
+      la57: false, page1GiB: false, addressing: amdAddressing,
+      protectedMemoryEncryption: .amdEncrypted,
+      supervisorProtectionKeys: true, protectedSupervisorKey: 1)
+    XCTAssertTrue(
+      allowed(
+        amdEncrypted, .x64, space: .kernel, role: .protectedRecord,
+        format: amdFormat))
+    XCTAssertTrue(
+      allowed(
+        amdEncrypted, .x64, space: .kernel, role: .pageTable,
+        format: amdFormat))
+    XCTAssertFalse(
+      allowed(
+        keyedProtected, .x64, space: .kernel, role: .protectedRecord,
+        format: amdFormat))
+    let amdUnencryptedFormat = ProtectedPageTableFormat.x64(
+      la57: false, page1GiB: false, addressing: amdAddressing,
+      protectedMemoryEncryption: .unencrypted,
+      supervisorProtectionKeys: true, protectedSupervisorKey: 1)
+    XCTAssertTrue(
+      allowed(
+        keyedProtected, .x64, space: .kernel, role: .protectedRecord,
+        format: amdUnencryptedFormat))
+    XCTAssertFalse(
+      allowed(
+        amdEncrypted, .x64, space: .kernel, role: .protectedRecord,
+        format: amdUnencryptedFormat))
+    let wrongVendor = ProtectedPageTableFormat.x64(
+      la57: false, page1GiB: false, addressing: amdAddressing,
+      protectedMemoryEncryption: .intelKeyID(1),
+      supervisorProtectionKeys: true, protectedSupervisorKey: 1)
+    XCTAssertFalse(
+      allowed(
+        amdEncrypted, .x64, space: .kernel, role: .protectedRecord,
+        format: wrongVendor))
+
+    // Intel's KeyID is a numeric encryption context inside the activated
+    // contiguous field. The exact owned key must match; zero remains the
+    // architectural unencrypted alias and can itself be exact composition
+    // evidence while the KeyID reduction still governs data-address width.
+    let intelAddressing = try XCTUnwrap(
+      X64PageTableAddressing(hostAddressBits: 48, intelKeyIDBits: 4))
+    let intelKeyFive = keyedProtected | (UInt64(5) << 44)
+    let intelKeyFiveFormat = ProtectedPageTableFormat.x64(
+      la57: false, page1GiB: false, addressing: intelAddressing,
+      protectedMemoryEncryption: .intelKeyID(5),
+      supervisorProtectionKeys: true, protectedSupervisorKey: 1)
+    XCTAssertTrue(
+      allowed(
+        intelKeyFive, .x64, space: .kernel, role: .protectedRecord,
+        format: intelKeyFiveFormat))
+    XCTAssertFalse(
+      allowed(
+        keyedProtected | (UInt64(6) << 44), .x64, space: .kernel,
+        role: .protectedRecord, format: intelKeyFiveFormat))
+    XCTAssertFalse(
+      allowed(
+        keyedProtected, .x64, space: .kernel, role: .protectedRecord,
+        format: intelKeyFiveFormat))
+    let intelKeyZeroFormat = ProtectedPageTableFormat.x64(
+      la57: false, page1GiB: false, addressing: intelAddressing,
+      protectedMemoryEncryption: .intelKeyID(0),
+      supervisorProtectionKeys: true, protectedSupervisorKey: 1)
+    XCTAssertTrue(
+      allowed(
+        keyedProtected, .x64, space: .kernel, role: .protectedRecord,
+        format: intelKeyZeroFormat))
+    XCTAssertFalse(
+      allowed(
+        intelKeyFive, .x64, space: .kernel, role: .protectedRecord,
+        format: intelKeyZeroFormat))
+    let outOfRangeKeyFormat = ProtectedPageTableFormat.x64(
+      la57: false, page1GiB: false, addressing: intelAddressing,
+      protectedMemoryEncryption: .intelKeyID(16),
+      supervisorProtectionKeys: true, protectedSupervisorKey: 1)
+    XCTAssertFalse(
+      allowed(
+        keyedProtected | (UInt64(15) << 44), .x64, space: .kernel,
+        role: .protectedRecord, format: outOfRangeKeyFormat))
   }
 
   func testAarch64OutputAddressIsNotTruncatedToAnotherFrame() {
@@ -757,26 +944,59 @@ final class PageTableEntryValidationTests: XCTestCase {
     XCTAssertEqual(seen.first?.1, 16_384)
   }
 
-  func testRv64ExtendedSoftwareMetadataRequiresEvidenceAndIsLeafLocal() {
+  func testRv64ExtendedSoftwareMetadataRequiresEvidenceAndIsExactUserLeafPublication() {
     let metadata = UInt64(1) << 59
-    let leaf = rv(address: 0x4000_0000, r: true, user: true) | metadata
+    let extended = ProtectedPageTableFormat.rv64(sv57: false, extendedSoftwareBits: true)
+    let page: UInt64 = 0x4000_0000
+    let leaf = rv(address: page, r: true, user: true) | metadata
     XCTAssertFalse(allowed(leaf, .rv64, space: .user, role: .anonymous))
+    XCTAssertTrue(allowed(leaf, .rv64, space: .user, role: .anonymous, format: extended))
+
+    // The publication operations are ordinary final-level user leaves. That
+    // includes both the plain readable forms and the dirty-tracked writable
+    // form whose low RSW marker owns exact first-write evidence; A/D remain
+    // live machine state beside the opaque metadata payload.
+    let writable = rv(address: page, r: true, w: true, user: true) | 0xc0 | metadata
+    XCTAssertTrue(allowed(writable, .rv64, space: .user, role: .anonymous, format: extended))
+    let tracked = rv(address: page, r: true, w: true, user: true)
+      | (UInt64(1) << 8) | (UInt64(1) << 6) | metadata
+    XCTAssertTrue(allowed(tracked, .rv64, space: .user, role: .anonymous, format: extended))
     XCTAssertTrue(
       allowed(
-        leaf, .rv64, space: .user, role: .anonymous,
-        format: .rv64(sv57: false, extendedSoftwareBits: true)))
+        tracked | (UInt64(1) << 7), .rv64, space: .user, role: .anonymous,
+        format: extended))
+    let executable = rv(address: page, r: true, x: true, user: true) | metadata
+    XCTAssertTrue(
+      allowed(executable, .rv64, space: .user, role: .signedImageCode, format: extended))
 
     // Even with the extension, branch entries carry no leaf-local metadata.
     let branch = rv(address: 0x1_0000_0000) | metadata
     XCTAssertFalse(
-      allowed(
-        branch, .rv64, depth: 1, space: .user, role: .pageTable,
-        format: .rv64(sv57: false, extendedSoftwareBits: true)))
+      allowed(branch, .rv64, depth: 1, space: .user, role: .pageTable, format: extended))
+
+    // Hardware ignoring the bits does not make every leaf shape a metadata
+    // owner. No publication operation constructs a kernel, execute-only,
+    // large-leaf or NAPOT metadata leaf; those words are foreign ownership
+    // evidence rather than harmless software state. Shadow-stack memory is
+    // already control-flow state and is excluded by its exact publication
+    // shape as well.
+    let kernel = rv(address: page, r: true) | metadata
+    XCTAssertFalse(allowed(kernel, .rv64, space: .kernel, role: .kernelData, format: extended))
+    let executeOnly = rv(address: page, x: true, user: true) | metadata
+    XCTAssertFalse(
+      allowed(executeOnly, .rv64, space: .user, role: .signedImageCode, format: extended))
+    let large = rv(address: page, r: true, user: true) | metadata
+    XCTAssertFalse(
+      allowed(large, .rv64, depth: 1, space: .user, role: .anonymous, format: extended))
+    let napot = rv(address: 0x4001_8000, r: true, user: true)
+      | (UInt64(1) << 63) | metadata
+    XCTAssertFalse(allowed(napot, .rv64, space: .user, role: .anonymous, format: extended))
+
     // Bits 58:54 remain reserved in every feature state.
     XCTAssertFalse(
       allowed(
         leaf | (UInt64(1) << 58), .rv64, space: .user, role: .anonymous,
-        format: .rv64(sv57: false, extendedSoftwareBits: true)))
+        format: extended))
   }
 
   func testAarch64PermissionOverlayIndexRequiresEvidenceAndDoesNotGrantAuthority() {
@@ -1695,6 +1915,22 @@ final class PageTableEntryValidationTests: XCTestCase {
         largeUntrackedDirty & ~(UInt64(1) << 7), .rv64, depth: 1,
         space: .user, role: .anonymous))
 
+    // The conservative already-dirty publication form is not anonymous-only
+    // ownership: the translation format publishes every untracked writable
+    // user leaf with D set whatever its backing, hardware never clears the
+    // bit, and the only re-arming edit is defined for a marked leaf. A
+    // writable unmarked user leaf with D clear is foreign state over guest
+    // RAM and device backing exactly as over anonymous memory. The exact
+    // device memory type is still required for device backing.
+    XCTAssertTrue(allowed(untrackedDirty, .rv64, space: .user, role: .guestRam))
+    XCTAssertFalse(allowed(untrackedClean, .rv64, space: .user, role: .guestRam))
+    let deviceUntrackedDirty = untrackedDirty | (UInt64(2) << 61)
+    XCTAssertTrue(allowed(deviceUntrackedDirty, .rv64, space: .user, role: .deviceMemory))
+    XCTAssertFalse(
+      allowed(deviceUntrackedDirty & ~(UInt64(1) << 7), .rv64, space: .user, role: .deviceMemory))
+    XCTAssertFalse(
+      allowed(untrackedDirty, .rv64, space: .user, role: .deviceMemory))
+
     let sealedTracked = rv(address: page, r: true, user: true)
       | marker | (UInt64(1) << 6) | (UInt64(1) << 7)
     XCTAssertTrue(allowed(sealedTracked, .rv64, space: .user, role: .anonymous))
@@ -1974,6 +2210,63 @@ final class PageTableEntryValidationTests: XCTestCase {
         .aarch64, depth: 1, space: .user, role: .deviceMemory))
   }
 
+  func testAarch64KernelDataMemoryTypeIsExactBackingOwnership() {
+    let page: UInt64 = 0x4000_0000
+    func typed(_ leaf: UInt64, _ index: UInt64) -> UInt64 {
+      (leaf & ~(UInt64(7) << 2)) | index << 2
+    }
+
+    // Kernel RAM constructors publish ordinary write-back memory, plus tagged
+    // normal memory for the evidenced tagged heap/direct-map form. MAIR index
+    // 1 is device-register memory and indices 2/3 are user object cache-policy
+    // selectors; none is a kernel-data access contract even when the leaf's
+    // permissions, shareability and backing role otherwise fit.
+    XCTAssertTrue(allowed(arm(address: page), .aarch64, space: .kernel, role: .kernelData))
+    for index in [UInt64(1), 2, 3] {
+      let shareability: UInt64 = index == 1 ? 2 : 3
+      let leaf = typed(arm(address: page, shareability: shareability), index)
+      XCTAssertFalse(
+        allowed(leaf, .aarch64, space: .kernel, role: .kernelData),
+        "aarch64 kernel data must not use MAIR index \(index)")
+      let block = typed(arm(address: page, block: true, shareability: shareability), index)
+      XCTAssertFalse(
+        allowed(block, .aarch64, depth: 1, space: .kernel, role: .kernelData),
+        "aarch64 kernel-data block must not use MAIR index \(index)")
+    }
+
+    // Permission indirection changes the permission encoding, not memory-type
+    // ownership. The same device and object-policy selectors are foreign over
+    // kernel RAM in the guarded layout.
+    let guarded = ProtectedPageTableFormat.aarch64(
+      lpa2: false, permissionIndirection: true)
+    for index in [UInt64(1), 2, 3] {
+      let shareability: UInt64 = index == 1 ? 2 : 3
+      let leaf = typed(arm(address: page, shareability: shareability), index)
+      XCTAssertFalse(
+        allowed(leaf, .aarch64, space: .kernel, role: .kernelData, format: guarded),
+        "guarded aarch64 kernel data must not use MAIR index \(index)")
+    }
+
+    // The exact tagged-kernel-memory constructor vocabulary remains valid only
+    // with machine evidence, and the device/object selectors remain valid in
+    // their own backing roles. This backing rule does not narrow user memory
+    // object cache policy or device-register memory.
+    let tagged = typed(arm(address: page), 4)
+    XCTAssertTrue(
+      allowed(tagged, .aarch64, space: .kernel, role: .kernelData, format: taggedArm))
+    XCTAssertFalse(allowed(tagged, .aarch64, space: .kernel, role: .kernelData))
+    XCTAssertTrue(
+      allowed(
+        arm(address: page, shareability: 2) | (UInt64(1) << 2), .aarch64,
+        space: .kernel, role: .deviceMemory))
+    for index in [UInt64(2), 3] {
+      XCTAssertTrue(
+        allowed(
+          typed(arm(address: page, userAccess: true), index), .aarch64,
+          space: .user, role: .anonymous))
+    }
+  }
+
   func testAarch64TaggedMemoryBackingIsExactTagOwnership() {
     let page: UInt64 = 0x4000_0000
     func tagged(_ leaf: UInt64) -> UInt64 {
@@ -2088,10 +2381,10 @@ final class PageTableEntryValidationTests: XCTestCase {
       }
     }
 
-    // Ordinary data roles keep their composition cache policy: the rule does
-    // not make anonymous, kernel or guest memory write-back-only, and the
-    // aarch64 kernel direct map's tagged normal memory remains admissible
-    // over kernel data exactly as its constructor publishes it.
+    // Ordinary user and guest data roles keep their composition cache policy:
+    // the immutable-backing rule does not make every data frame write-back-only.
+    // The aarch64 kernel direct map's tagged normal memory likewise remains
+    // admissible over kernel data exactly as its constructor publishes it.
     let taggedKernelData = (arm(address: page) & ~(UInt64(7) << 2)) | (UInt64(4) << 2)
     XCTAssertTrue(
       allowed(taggedKernelData, .aarch64, space: .kernel, role: .kernelData, format: taggedArm))
