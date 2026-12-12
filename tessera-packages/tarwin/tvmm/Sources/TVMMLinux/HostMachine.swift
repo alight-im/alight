@@ -63,9 +63,11 @@ public struct HostMachineConfiguration {
   /// Persistent attestation keys provisioned into the machine's TPM. They
   /// are VM-image machine inputs: the embedder owns their private-key
   /// custody and chooses stable handles, public areas, qualified names and
-  /// authorization values for the machine. Empty: the TPM implements the
-  /// Quote command but has no object that can answer it.
-  public var tpmAttestationKeys: [any VirtualTPMAttestationKey] = []
+  /// authorization values for the machine. Key operations run on the
+  /// machine's concurrency domain, so machine composition admits only
+  /// sendable custody objects. Empty: the TPM implements the Quote command
+  /// but has no object that can answer it.
+  public var tpmAttestationKeys: [any VirtualTPMAttestationKey & Sendable] = []
   /// The initial platform-hierarchy credential provisioned into the TPM.
   /// The control plane may rotate it with TPM2_HierarchyChangeAuth; after
   /// that only the rotated current credential is valid. Empty: the
@@ -1216,9 +1218,11 @@ enum HostMachine {
     guard let model = VirtualTPM(
       entropy: TpmEntropy(), clock: TpmClock(),
       platformAuthorization: configuration.tpmPlatformAuthorization, indexes: [],
-      attestationKeys: configuration.tpmAttestationKeys,
+      attestationKeys: configuration.tpmAttestationKeys.map { $0 as any VirtualTPMAttestationKey },
       firmwareVersion: configuration.tpmFirmwareVersion)
-    else { return .failure(.host) }
+    else {
+      return .failure(.configuration("invalid TPM attestation key provisioning"))
+    }
     let tpm = TvmmTpmWindow(tpm: model)
 
     // The boot image, unless the machine starts from a snapshot.

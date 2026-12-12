@@ -22,7 +22,7 @@ public enum FixedAcpiSystemPowerFailure: UInt8, Equatable, Sendable, Error {
   /// SLEEP_STATUS_REG violates ACPI's space, width, offset or PCI
   /// device/function-number contract, is a partially zero optional register,
   /// or exactly one of the hardware-reduced sleep register pair is present.
-  case malformedSleepStatusRegister = 4
+  case malformedSleepStatusRegister = 5
   /// A PM1 control-block address is partially zero, misaligned, outside the
   /// system-memory/system-I/O spaces ACPI gives that register grouping, or
   /// wider than its byte/word access contract.

@@ -149,6 +149,37 @@ private func extendPcrCommand(_ index: UInt8, digest: [UInt8]) -> [UInt8] {
   #expect(hex(TPM2SHA512Family.hash384(Array("abc".utf8))) == "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7")
   #expect(hex(TPM2SHA512Family.hash512([])) == "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e")
   #expect(hex(TPM2SHA512Family.hash512(Array("abc".utf8))) == "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f")
+
+  // Quote's concatenated-PCR input is a whole number of SHA-256 digests;
+  // these zero-message vectors independently cover the one-block, boundary
+  // and multi-block SHA-512-family padding forms used by those inputs.
+  let zeroVectors: [(Int, String, String)] = [
+    (
+      32,
+      "a38fff4ba26c15e4ac9cde8c03103ac89080fd47545fde9446c8f192729eab7bd03a4d5c3187f75fe2a71b0ee50a4a40",
+      "5046adc1dba838867b2bbbfdd0c3423e58b57970b5267a90f57960924a87f1960a6a85eaa642dac835424b5d7c8d637c00408c7a73da672b7f498521420b6dd3"
+    ),
+    (
+      96,
+      "f57bb7ed82c6ae4a29e6c9879338c592c7d42a39135583e8ccbe3940f2344b0eb6eb8503db0ffd6a39ddd00cd07d8317",
+      "e866b15da9e5b18d4b3bde250fc08a208399440f37471313c5b4006e4151b0f4464b2cd7246899935d58660c0749cd11570bb8240760a6e46bb175be18cdaffe"
+    ),
+    (
+      112,
+      "3e0cbf3aee0e3aa70415beae1bd12dd7db821efa446440f12132edffce76f635e53526a111491e75ee8e27b9700eec20",
+      "2be2e788c8a8adeaa9c89a7f78904cacea6e39297d75e0573a73c756234534d6627ab4156b48a6657b29ab8beb73334040ad39ead81446bb09c70704ec707952"
+    ),
+    (
+      160,
+      "f59d532f18bf8d2dd6d3ad234500d9d2d3565ff2d6be90f729b361e7ab2f351aca32a81c7fc491468f8a263cee12b5cb",
+      "648b2c1f8d18e1ca70a5be5ce9cc94870238d293eb355b19e6744084b4f29b8f3ca8735b5cda64eb5e1c790b26804f124e6c12d8c3f71cfc225002437a2350d2"
+    ),
+  ]
+  for (count, expected384, expected512) in zeroVectors {
+    let zeros = [UInt8](repeating: 0, count: count)
+    #expect(hex(TPM2SHA512Family.hash384(zeros)) == expected384)
+    #expect(hex(TPM2SHA512Family.hash512(zeros)) == expected512)
+  }
 }
 
 @Test func tpmStartupPCRExtendAndReadUseExactSHA256Bank() throws {
@@ -836,7 +867,7 @@ private struct TPMFIFOAdapter: TPMFIFORegisters {
   // VirtualTPM's state is an embedded self-delimiting record: bytes after
   // it belong to the enclosing FIFO state and are not for this layer to
   // consume or reject.
-  var embeddedBytes = writer.bytes + [1, 0, 0, 0, 0]
+  let embeddedBytes = writer.bytes + [1, 0, 0, 0, 0]
   var embeddedTarget = try #require(tpmFixture())
   var embedded = StateReader(embeddedBytes)
   let embeddedState = embeddedTarget.restoreState(from: &embedded)
@@ -2631,4 +2662,37 @@ private func eventSequenceCompleteCommand(
   var firmwareReader = StateReader(writer.bytes)
   let firmwareOutcome = wrongFirmware.restoreState(from: &firmwareReader)
   #expect(!firmwareOutcome)
+}
+
+/// TPM_RH_NULL can quote without any provisioned key, so nonzero firmware
+/// evidence is machine shape even in the zero-key inventory. The all-zero
+/// legacy form remains the pre-attestation stopped-state record exactly.
+@Test func tpmFirmwareEvidenceIsMachineShapeWithoutAttestationKeys() throws {
+  var source = try #require(tpmFixture(firmwareVersion: 0x0102_0304))
+  _ = source.execute(startupClear())
+  var writer = StateWriter()
+  source.encodeState(into: &writer)
+
+  var matching = try #require(tpmFixture(firmwareVersion: 0x0102_0304))
+  var matchingReader = StateReader(writer.bytes)
+  #expect(matching.restoreState(from: &matchingReader) && matchingReader.finished)
+
+  var zeroTarget = try #require(tpmFixture())
+  var zeroTargetReader = StateReader(writer.bytes)
+  let zeroTargetOutcome = zeroTarget.restoreState(from: &zeroTargetReader)
+  #expect(!zeroTargetOutcome)
+
+  var legacySource = try #require(tpmFixture())
+  _ = legacySource.execute(startupClear())
+  var legacyWriter = StateWriter()
+  legacySource.encodeState(into: &legacyWriter)
+
+  var legacyTarget = try #require(tpmFixture())
+  var legacyReader = StateReader(legacyWriter.bytes)
+  #expect(legacyTarget.restoreState(from: &legacyReader) && legacyReader.finished)
+
+  var nonzeroTarget = try #require(tpmFixture(firmwareVersion: 0x0102_0304))
+  var nonzeroReader = StateReader(legacyWriter.bytes)
+  let nonzeroOutcome = nonzeroTarget.restoreState(from: &nonzeroReader)
+  #expect(!nonzeroOutcome)
 }

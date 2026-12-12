@@ -1844,7 +1844,8 @@ public struct VirtualTPM {
   /// password sessions; the signing key then signs TPM-generated evidence of
   /// the certified object's exact Name and qualified Name. TPM_RH_NULL is an
   /// architectural signing handle too: it returns the same attestation with
-  /// an empty qualified signer and a NULL signature. Anonymous signing
+  /// the permanent null handle's four-octet Name as qualified signer and a
+  /// NULL signature. Anonymous signing
   /// schemes are outside this profile, so a real signer's certified qualified
   /// Name is never suppressed.
   private mutating func certify(_ command: [UInt8]) -> [UInt8] {
@@ -2706,9 +2707,11 @@ public struct VirtualTPM {
     // so their secret authorization is never written. The public inventory,
     // default schemes and firmware evidence are nevertheless part of the
     // machine-shape contract: a snapshot taken with one key set must not
-    // restore into a TPM whose quotes would name another key set. Machines
-    // without keys keep the pre-existing record form exactly.
-    if !attestationKeys.isEmpty {
+    // restore into a TPM whose quotes would name another key set. Firmware
+    // evidence is observable through TPM_RH_NULL even when no key exists, so
+    // a nonzero value must also be machine shape. The zero-key/zero-firmware
+    // form remains exactly the record written before attestation existed.
+    if !attestationKeys.isEmpty || firmwareVersion != 0 {
       out.put(UInt64(attestationKeys.count), 1)
       for handle in attestationKeys.keys.sorted() {
         let key = attestationKeys[handle]!
@@ -2805,7 +2808,7 @@ public struct VirtualTPM {
         event: event, auth: auth, hasher: hasher, prefix: prefix,
         firstBufferSeen: firstBufferSeen, firstBufferTooShort: firstBufferTooShort)
     }
-    if !attestationKeys.isEmpty {
+    if !attestationKeys.isEmpty || firmwareVersion != 0 {
       let keyCount = Int(reader.take(1))
       guard keyCount == attestationKeys.count else { return false }
       var seenKeys: Set<UInt32> = []
