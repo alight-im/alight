@@ -757,6 +757,10 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     "fuzz.update", suite: "boot-update", package: "conformance/fuzz", filter: "UpdateFuzzTests",
     relatedCases: bootCases + ["loader.train-target"], additionalSuites: ["loader-signing"]),
   HostSuiteEntry(
+    "fuzz.packaging", suite: "boot-update", package: "conformance/fuzz",
+    filter: "PackagingFuzzTests",
+    relatedCases: ["boot.rollback", "boot.recovery", "boot.ab-fallback"]),
+  HostSuiteEntry(
     "fuzz.power-wakelocks", suite: "power", package: "conformance/fuzz",
     filter: "PowerFuzzTests", relatedCases: powerCases),
   HostSuiteEntry(

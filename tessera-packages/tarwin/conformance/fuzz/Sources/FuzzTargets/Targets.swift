@@ -12,6 +12,7 @@ import MemoryFuzz
 import NetFuzz
 import NvmeFuzz
 import ObjectFuzz
+import PackagingFuzz
 import RingPeerFuzz
 import HardeningFuzz
 import PanicFuzz
@@ -39,7 +40,7 @@ public func fuzzDrivers() -> [FuzzDriver] {
     FuzzDriver(TvmmFsFuzz.self), FuzzDriver(TvmmVsockFuzz.self), FuzzDriver(TvmmIommuFuzz.self),
     FuzzDriver(TvmmTpmFuzz.self),
     FuzzDriver(GpuMemoryFuzz.self), FuzzDriver(GpuFenceFuzz.self), FuzzDriver(GpuDoorbellFuzz.self), FuzzDriver(GpuQueueFuzz.self),
-    FuzzDriver(PowerWakeFuzz.self), FuzzDriver(ObjectHandleFuzz.self), FuzzDriver(ChannelWireFuzz.self), FuzzDriver(ServiceCallFuzz.self),
+    FuzzDriver(PowerWakeFuzz.self), FuzzDriver(ObjectHandleFuzz.self), FuzzDriver(PackagingFuzz.self), FuzzDriver(ChannelWireFuzz.self), FuzzDriver(ServiceCallFuzz.self),
     FuzzDriver(SyncWaitFuzz.self), FuzzDriver(JournalFuzz.self), FuzzDriver(SyscallDispatchFuzz.self), FuzzDriver(BlockFuzz.self),
   ]
 }

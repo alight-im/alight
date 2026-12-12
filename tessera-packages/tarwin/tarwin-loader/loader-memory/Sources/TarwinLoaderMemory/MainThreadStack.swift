@@ -38,8 +38,9 @@ public enum ProcessThreadStackResult: Equatable {
   /// The process already has its initial stack.
   case alreadyMade
   /// The requested or default size cannot be represented as nonzero whole
-  /// pages, the base is misaligned, or the guarded extent cannot be
-  /// represented in the address space.
+  /// pages, the base is misaligned, the guarded extent cannot be represented
+  /// in the address space, or startup composition cannot prove the pinned
+  /// stack record separate from the other memory it mutates.
   case layoutRefused
   /// No anonymous object or frame for the stack.
   case outOfMemory

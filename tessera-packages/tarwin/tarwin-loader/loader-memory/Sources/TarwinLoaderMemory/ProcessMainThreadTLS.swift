@@ -42,9 +42,10 @@ extension ProcessImageMemoryInstaller {
   /// are not evidence elements. The storage is filled in process order and
   /// passed directly to `ProcessMainThreadArea.make`; no copy or allocation
   /// is made. The evidence scratch, output area record and copy scratch must
-  /// also be disjoint from the installer's pinned slots, TLS layout and frame:
-  /// they are write-capable inputs to this edge, so overlap could corrupt the
-  /// state that gathers or proves the evidence while it is being used. Every
+  /// also be disjoint from the installer's pinned slots, TLS layout and frame
+  /// and from every pinned process table: they are write-capable inputs to
+  /// this edge, so overlap could corrupt the state that gathers or proves
+  /// the evidence while it is being used. Every
   /// image must still be open and bound in this installer. A nil entry is not
   /// skipped, because skipping an initial image would build a thread area for
   /// a different process than the registered one.
@@ -67,12 +68,17 @@ extension ProcessImageMemoryInstaller {
     scratch: UnsafeMutableRawBufferPointer
   ) -> ProcessMainThreadAreaPreparation {
     guard pinnedMemoryIsOwned else { return .installerMemoryInvalid }
+    let imageScratchExtent = loaderMemoryTypedExtent(imageScratch)
+    let areaExtent = loaderMemoryExtent(
+      UnsafeRawPointer(area), MemoryLayout<ProcessThreadArea>.stride)
+    let scratchExtent = loaderMemoryExtent(scratch.baseAddress, scratch.count)
     guard
-      separateFromPinnedMemory(loaderMemoryTypedExtent(imageScratch)),
-      separateFromPinnedMemory(
-        loaderMemoryExtent(
-          UnsafeRawPointer(area), MemoryLayout<ProcessThreadArea>.stride)),
-      separateFromPinnedMemory(loaderMemoryExtent(scratch.baseAddress, scratch.count))
+      separateFromPinnedMemory(imageScratchExtent),
+      separateFromPinnedMemory(areaExtent),
+      separateFromPinnedMemory(scratchExtent),
+      process.extentIsOutsideProcessStorage(imageScratchExtent),
+      process.extentIsOutsideProcessStorage(areaExtent),
+      process.extentIsOutsideProcessStorage(scratchExtent)
     else { return .refused(.layoutRefused) }
     guard let initialCount = initialImageCount, initialCount <= process.count
     else { return .refused(.layoutRefused) }

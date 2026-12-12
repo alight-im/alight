@@ -103,7 +103,11 @@ extension ProcessImageMemoryInstaller {
   /// evidence; the later transition reproves admission against that retained
   /// fact rather than trusting the handoff value being checked. Preparation
   /// performs no allocation; its cost is the one-time TLS template copy plus
-  /// one constant-time step per initializer.
+  /// one constant-time step per initializer. The pinned stack record is
+  /// proved outside installer memory, every process table and the TLS-area
+  /// input extents before either startup record is written: initializers run
+  /// only after both records are committed, so neither record may rewrite
+  /// the evidence that admits or drives them.
   public mutating func prepareInitialThread(
     process: inout ProcessImageSet<Self>,
     executable index: Int,
@@ -118,6 +122,20 @@ extension ProcessImageMemoryInstaller {
     bootstrapChannel: UInt64,
     invoke: (ProcessImageInitializer) -> Bool
   ) -> ProcessInitialThreadPreparation {
+    guard
+      let imageScratchExtent = loaderMemoryTypedExtent(imageScratch),
+      let areaExtent = loaderMemoryExtent(
+        UnsafeRawPointer(area), MemoryLayout<ProcessThreadArea>.stride),
+      let stackExtent = loaderMemoryExtent(
+        UnsafeRawPointer(stack), MemoryLayout<ProcessThreadStack>.stride),
+      let scratchExtent = loaderMemoryExtent(scratch.baseAddress, scratch.count),
+      separateFromPinnedMemory(stackExtent),
+      process.extentIsOutsideProcessStorage(stackExtent),
+      loaderMemorySeparate(stackExtent, imageScratchExtent),
+      loaderMemorySeparate(stackExtent, areaExtent),
+      loaderMemorySeparate(stackExtent, scratchExtent)
+    else { return .stackNotMade(.layoutRefused) }
+
     let areaPreparation = makeMainThreadArea(
       process: process, imageScratch: imageScratch, space: space, base: base,
       objects: objects, area: area, scratch: scratch)

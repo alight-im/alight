@@ -50,7 +50,9 @@ extension ProcessImageMemoryInstaller {
   /// being relied on. A substituted entry, a different bootstrap argument,
   /// an unmade or mismatched stack or area, an unfinished initializer cursor,
   /// or an executable other than the launched process image refuses the
-  /// transition.
+  /// transition. The two pinned records must also be outside installer memory
+  /// and every process table: they are evidence input to a transition that
+  /// changes which process state later image loads may mutate.
   ///
   /// Success is idempotent: repeating the same exact handoff after the
   /// transition answers `.alreadyStarted`. Failure never changes the context.
@@ -68,6 +70,8 @@ extension ProcessImageMemoryInstaller {
     guard let areaExtent = loaderMemoryPointerExtent(area),
       let stackExtent = loaderMemoryPointerExtent(stack), pinnedMemoryIsOwned,
       separateFromPinnedMemory(areaExtent), separateFromPinnedMemory(stackExtent),
+      process.extentIsOutsideProcessStorage(areaExtent),
+      process.extentIsOutsideProcessStorage(stackExtent),
       loaderMemorySeparate(areaExtent, stackExtent)
     else { return .invalid }
 

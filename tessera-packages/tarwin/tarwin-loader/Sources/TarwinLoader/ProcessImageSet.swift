@@ -300,6 +300,33 @@ public struct ProcessImageSet<Installer: ProcessImageInstaller>: ~Copyable {
     self.tables = ProcessImageTables(records: registrations)
   }
 
+  /// Whether one memory extent is outside every table this process owns for
+  /// its lifetime. Operations write caller-pinned memory while reading and
+  /// mutating process state; even a role a lower layer does not receive as
+  /// input must therefore prove it cannot rewrite entries, frames, module
+  /// records or trap registrations. Nil is not ownership evidence.
+  public func extentIsOutsideProcessStorage(_ extent: Range<UInt>?) -> Bool {
+    guard let extent else { return false }
+    return !extent.overlaps(entriesExtent) && !extent.overlaps(framesExtent)
+      && !extent.overlaps(modulesExtent) && !extent.overlaps(registrationsExtent)
+  }
+
+  /// Whether caller-pinned operation scratch is outside every table this
+  /// process owns for its lifetime.
+  public func scratchIsOutsideProcessStorage<T>(
+    _ scratch: UnsafeMutableBufferPointer<T>
+  ) -> Bool {
+    extentIsOutsideProcessStorage(pinnedBufferExtent(scratch))
+  }
+
+  /// Whether immutable caller-pinned operation input is outside every table
+  /// this process owns for its lifetime.
+  public func scratchIsOutsideProcessStorage<T>(
+    _ scratch: UnsafeBufferPointer<T>
+  ) -> Bool {
+    extentIsOutsideProcessStorage(pinnedBufferExtent(scratch))
+  }
+
   /// Mutate the process's module table for the atomic resolution half of a
   /// batch closure install.
   ///

@@ -1199,23 +1199,56 @@ final class PageTableEntryValidationTests: XCTestCase {
     // Tarwin publishes user-walk tables with exactly P+RW+U and kernel or
     // transition tables with exactly P+RW. A user root also carries imported
     // kernel-half branches with their P+RW construction flags; word-local
-    // validation cannot distinguish those slots from lower-half slots, so the
-    // user vocabulary is the exact union. The kernel-only half never carries
-    // the hierarchical User bit.
+    // validation cannot distinguish those root slots from lower-half slots,
+    // so only root depth admits the union. Below the root every branch of a
+    // user table is constructed with user flags: no import writes a
+    // kernel-only branch there. The kernel-only half never carries the
+    // hierarchical User bit.
     XCTAssertTrue(allowed(userTable, .x64, depth: 1, space: .user, role: .pageTable))
     XCTAssertTrue(allowed(kernelTable, .x64, depth: 1, space: .kernel, role: .pageTable))
-    XCTAssertTrue(allowed(kernelTable, .x64, depth: 1, space: .user, role: .pageTable))
+    XCTAssertFalse(allowed(kernelTable, .x64, depth: 1, space: .user, role: .pageTable))
     XCTAssertFalse(allowed(userTable, .x64, depth: 1, space: .kernel, role: .pageTable))
+    // Four-level root depth is 3. There the imported upper-half kernel
+    // branches are exact publication state even though the root's own flag
+    // constructor is the user vocabulary.
+    XCTAssertTrue(allowed(userTable, .x64, depth: 3, space: .user, role: .pageTable))
+    XCTAssertTrue(allowed(kernelTable, .x64, depth: 3, space: .user, role: .pageTable))
 
     // The x64 walker sets the accessed bit in paging-structure entries it
     // uses. Imported or copied live state may therefore carry it, just as
     // constructors may publish it clear; both values are exact branch state.
+    // Accessed state does not change which hierarchical position may carry
+    // imported kernel flags.
     let accessed = UInt64(1) << 5
     XCTAssertTrue(allowed(userTable | accessed, .x64, depth: 1, space: .user, role: .pageTable))
-    XCTAssertTrue(allowed(kernelTable | accessed, .x64, depth: 1, space: .user, role: .pageTable))
+    XCTAssertFalse(
+      allowed(kernelTable | accessed, .x64, depth: 1, space: .user, role: .pageTable))
+    XCTAssertTrue(allowed(kernelTable | accessed, .x64, depth: 3, space: .user, role: .pageTable))
     XCTAssertTrue(allowed(kernelTable | accessed, .x64, depth: 1, space: .kernel, role: .pageTable))
     XCTAssertFalse(
       allowed(userTable | accessed, .x64, depth: 1, space: .kernel, role: .pageTable))
+
+    // LA57 moves the root one level higher. Depth 3 is then an ordinary
+    // lower user-table position rather than the importing root.
+    let la57 = ProtectedPageTableFormat.x64(la57: true, page1GiB: false)
+    XCTAssertFalse(
+      allowed(kernelTable, .x64, depth: 3, space: .user, role: .pageTable, format: la57))
+    XCTAssertTrue(
+      allowed(kernelTable, .x64, depth: 4, space: .user, role: .pageTable, format: la57))
+    XCTAssertTrue(
+      allowed(userTable, .x64, depth: 3, space: .user, role: .pageTable, format: la57))
+
+    // Spaceless inspection has no target-half evidence at all. It therefore
+    // still decodes either produced branch vocabulary even below the root;
+    // the positional refusal belongs to the write decision, not to a claim
+    // that the word cannot be a valid kernel table branch.
+    guard case .table(let inspectedTable)? = decodePageTableEntry(
+      kernelTable, architecture: .x64, depthFromLeaf: 1)
+    else {
+      XCTFail("spaceless inspection must decode a produced kernel branch")
+      return
+    }
+    XCTAssertEqual(inspectedTable, table)
 
     // Read-only table hierarchies, hierarchical NX, cache controls, dirty,
     // globalness and ignored software bits are all outside the constructors'
@@ -1769,7 +1802,6 @@ final class PageTableEntryValidationTests: XCTestCase {
     // selector is part of the decoded hardware meaning.
     for type in UInt64(0)...2 {
       let word = rv(address: page, r: true, w: true) | type << 61 | (UInt64(1) << 7)
-      XCTAssertTrue(allowed(word, .rv64, space: .kernel, role: .kernelData))
       guard case .leaf(let leaf) = decodePageTableEntry(
         word, architecture: .rv64, depthFromLeaf: 0, space: .kernel)
       else {
@@ -2345,6 +2377,63 @@ final class PageTableEntryValidationTests: XCTestCase {
           typed(arm(address: page, userAccess: true), index), .aarch64,
           space: .user, role: .anonymous))
     }
+  }
+
+  func testX64AndRv64KernelDataMemoryTypeIsExactBackingOwnership() {
+    let page: UInt64 = 0x4000_0000
+
+    // x64 kernel RAM constructors publish write-back memory. PAT index 3 is
+    // the uncached/device object contract and index 6 is write-combining;
+    // neither is a kernel-data access contract even when permissions and the
+    // backing role otherwise fit. The rule is the same at base-page and
+    // large-leaf grains, including the large leaf's bit-12 high PAT bit.
+    XCTAssertTrue(allowed(x64(address: page, writable: true), .x64, space: .kernel, role: .kernelData))
+    let x64Uncached = x64(address: page, writable: true) | (1 << 4) | (1 << 3)
+    XCTAssertFalse(
+      allowed(x64Uncached, .x64, space: .kernel, role: .kernelData),
+      "x64 kernel data must not use the uncached/device PAT index")
+    let x64WriteCombining = x64(address: page, writable: true) | (1 << 7) | (1 << 4)
+    XCTAssertFalse(
+      allowed(x64WriteCombining, .x64, space: .kernel, role: .kernelData),
+      "x64 kernel data must not use the write-combining PAT index")
+    XCTAssertTrue(
+      allowed(
+        x64(address: page, writable: true, large: true), .x64, depth: 1,
+        space: .kernel, role: .kernelData))
+    let x64LargeWriteCombining = x64(address: page, writable: true, large: true)
+      | (UInt64(1) << 12) | (UInt64(1) << 4)
+    XCTAssertFalse(
+      allowed(
+        x64LargeWriteCombining, .x64, depth: 1, space: .kernel, role: .kernelData),
+      "x64 kernel-data large leaves must not use the write-combining PAT index")
+
+    // rv64 kernel RAM constructors publish PBMT=PMA. NC is the object-policy
+    // write-combining/uncached override and IO is strongly ordered device
+    // memory; neither is a kernel-data access contract. The exact backing
+    // rule applies to both base pages and non-NAPOT large leaves.
+    let rvKernelData = rv(address: page, r: true, w: true) | (UInt64(1) << 7)
+    XCTAssertTrue(allowed(rvKernelData, .rv64, space: .kernel, role: .kernelData))
+    for type in [UInt64(1), 2] {
+      XCTAssertFalse(
+        allowed(rvKernelData | type << 61, .rv64, space: .kernel, role: .kernelData),
+        "rv64 kernel data must not use PBMT value \(type)")
+      XCTAssertFalse(
+        allowed(
+          rvKernelData | type << 61, .rv64, depth: 1, space: .kernel, role: .kernelData),
+        "rv64 kernel-data large leaves must not use PBMT value \(type)")
+    }
+    XCTAssertTrue(
+      allowed(rvKernelData, .rv64, depth: 1, space: .kernel, role: .kernelData))
+
+    // The backing rule does not narrow user memory-object cache policy or
+    // device-register memory. A user object may still carry the NC override,
+    // and device backing keeps its exact IO contract.
+    let rvUserUncached = rv(address: page, r: true, w: true, user: true)
+      | (UInt64(1) << 61) | (UInt64(1) << 7)
+    XCTAssertTrue(allowed(rvUserUncached, .rv64, space: .user, role: .anonymous))
+    let rvDevice = rv(address: page, r: true, w: true)
+      | (UInt64(2) << 61) | (UInt64(1) << 7)
+    XCTAssertTrue(allowed(rvDevice, .rv64, space: .kernel, role: .deviceMemory))
   }
 
   func testAarch64TaggedMemoryBackingIsExactTagOwnership() {

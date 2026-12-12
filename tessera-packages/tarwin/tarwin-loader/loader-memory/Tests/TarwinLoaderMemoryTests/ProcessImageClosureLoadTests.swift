@@ -1,3 +1,4 @@
+import Foundation
 import XCTest
 @testable import TarwinLoaderMemory
 @testable import TarwinLoader
@@ -1960,7 +1961,8 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     process: inout ProcessImageSet<PublicationProcess.Installer>,
     closure: inout [LinkClosureImage], slots: [Int], order: [LoaderImageLoadStep],
     starts: [UInt64], moduleRecords: UnsafeMutableBufferPointer<ImageModuleRecord>,
-    context: ImageInitializerContext = .processMainThread
+    context: ImageInitializerContext = .processMainThread,
+    overlapProcessRecordsWithHandles: Bool = false
   ) -> (ProcessImageClosurePublication, [ProcessImageInstalled?], [ImageModuleHandle?]) {
     let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 4)
     words.initialize(repeating: 0)
@@ -1972,6 +1974,12 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     var marks = [UInt32](repeating: 0, count: closure.count)
     var installed = [ProcessImageInstalled?](repeating: nil, count: closure.count)
     var result: ProcessImageClosurePublication = .invalid
+    var overlappingHandles: UnsafeMutableBufferPointer<ImageModuleHandle?>?
+    if overlapProcessRecordsWithHandles, let base = moduleRecords.baseAddress {
+      overlappingHandles = UnsafeMutableBufferPointer(
+        start: UnsafeMutableRawPointer(base).assumingMemoryBound(to: ImageModuleHandle?.self),
+        count: closure.count)
+    }
     closure.withUnsafeMutableBufferPointer { imageBuffer in
       slots.withUnsafeBufferPointer { slotBuffer in
         order.withUnsafeBufferPointer { orderBuffer in
@@ -1986,7 +1994,7 @@ final class ProcessImageClosureLoadTests: XCTestCase {
                       words: UnsafeMutableBufferPointer(
                         start: words.baseAddress, count: Int(starts.last ?? 0)),
                       starts: startBuffer),
-                    handles: handleBuffer, orderMarks: markBuffer,
+                    handles: overlappingHandles ?? handleBuffer, orderMarks: markBuffer,
                     moduleRecords: moduleRecords, installed: installedBuffer,
                     closureRecords: publicationRecords, context: context)
                 }
@@ -2038,6 +2046,33 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     XCTAssertEqual(installer.openCount, 0)
     XCTAssertEqual(owner.moduleState("aaa"), .absent)
     XCTAssertEqual(owner.moduleState("bbb"), .absent)
+  }
+
+  /// Batch handoff storage may not alias the process module table it is
+  /// resolved and committed into. The composed publication edge sees both
+  /// extents and refuses before ownership transfer: no placement is drawn
+  /// and the caller's two opens remain its own.
+  func testPublicationInputOverlappingProcessModuleStorageIsInvalidBeforeBatchWork() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    guard
+      let opened = openedClosure(harness, installer: &installer)
+    else { throw XCTSkip("closure fixtures do not build") }
+    var closure = opened.closure
+    let owner = PublicationProcess(images: 4, registrations: 2)
+
+    let (result, installed, handles) = runPublication(
+      installer: &installer, process: &owner.process, closure: &closure,
+      slots: opened.slots, order: opened.order, starts: opened.starts,
+      moduleRecords: owner.moduleRecords, overlapProcessRecordsWithHandles: true)
+
+    XCTAssertEqual(result, .invalid)
+    XCTAssertEqual(owner.process.count, 0)
+    XCTAssertTrue(installed.allSatisfy { $0 == nil })
+    XCTAssertTrue(handles.allSatisfy { $0 == nil })
+    XCTAssertEqual(installer.openCount, 2)
+    for slot in opened.slots { installer.close(slot) }
+    XCTAssertEqual(installer.openCount, 0)
   }
 
   // Registration capacity is validated before publication mutates the
@@ -2342,6 +2377,209 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     XCTAssertEqual(installer.openCount, 0)
   }
 
+  /// A hash table smaller than the closure capacity is malformed storage,
+  /// not permission for distinct-module lookup to degenerate into a scan.
+  /// The shape refusal happens before the first import is opened.
+  func testDiscoveryRefusesUndersizedHashStorageBeforeOpeningImports() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    let aaaFixture = try ClosureImageFixture(imports: [], exports: ["object"])
+    let rootFixture = try ClosureImageFixture(
+      imports: [(ClosureImageFixture.importSlot(0), "aaa", "object")], exports: ["entryObject"])
+    let aaa = try XCTUnwrap(
+      ClosureImage(fixture: aaaFixture, name: "aaa", reservationBytes: reservationBytes))
+    let root = try XCTUnwrap(
+      ClosureImage(fixture: rootFixture, name: "", reservationBytes: reservationBytes))
+    harness.provider.images["aaa"] = (
+      aaa.admission, resources(for: aaa, token: 1, imports: 0, objects: UnsafePointer(harness.objects)))
+
+    let opened = installer.openExecutable(
+      root.admission,
+      resources: resources(
+        for: root, token: 2, imports: 1, objects: UnsafePointer(harness.objects), exports: false),
+      owner: ProcessImageOwner(process: 7, jobCeiling: 0))
+    guard case .opened(let rootSlot, _) = opened else {
+      XCTFail("executable did not open")
+      return
+    }
+    let owner = PublicationProcess(images: 2, registrations: 1)
+    let entries = UnsafeMutableBufferPointer<LinkClosureDiscoveryEntry>.allocate(capacity: 2)
+    let buckets = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: 1)
+    let chains = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: 2)
+    let sorted = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: 2)
+    let images = UnsafeMutableBufferPointer<LinkClosureImage>.allocate(capacity: 2)
+    let slots = UnsafeMutableBufferPointer<Int>.allocate(capacity: 2)
+    let moduleImages = UnsafeMutableBufferPointer<LinkModuleImage>.allocate(capacity: 2)
+    let starts = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 3)
+    buckets.initialize(repeating: 0)
+    chains.initialize(repeating: 0)
+    sorted.initialize(repeating: 0)
+    slots.initialize(repeating: -1)
+    starts.initialize(repeating: 0)
+    defer {
+      starts.deallocate(); moduleImages.deallocate(); slots.deallocate(); images.deallocate()
+      sorted.deallocate(); chains.deallocate(); buckets.deallocate(); entries.deallocate()
+    }
+
+    let result = installer.discoverLinkClosure(
+      root: rootSlot, process: owner.process,
+      storage: LinkClosureDiscoveryStorage(
+        entries: entries, buckets: buckets, chains: chains, sorted: sorted,
+        images: images, slots: slots, moduleImages: moduleImages, importStarts: starts))
+
+    XCTAssertEqual(result, .invalid)
+    XCTAssertEqual(installer.openCount, 1)
+    installer.close(rootSlot)
+    XCTAssertEqual(installer.openCount, 0)
+  }
+
+  /// Discovery scratch is memory the operation writes before and while it
+  /// owns opens. It therefore may not overlap the installer's pinned slot
+  /// state or any process table: even the first hash-table initialization
+  /// would corrupt ownership records discovery itself depends on.
+  func testDiscoveryRefusesScratchOverlappingPersistentImageStateBeforeWriting() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    let rootFixture = try ClosureImageFixture(imports: [], exports: ["entryObject"])
+    let root = try XCTUnwrap(
+      ClosureImage(fixture: rootFixture, name: "", reservationBytes: reservationBytes))
+    let opened = installer.openExecutable(
+      root.admission,
+      resources: resources(
+        for: root, token: 1, imports: 0, objects: UnsafePointer(harness.objects), exports: false),
+      owner: ProcessImageOwner(process: 7, jobCeiling: 0))
+    guard case .opened(let rootSlot, _) = opened else {
+      XCTFail("executable did not open")
+      return
+    }
+    let owner = PublicationProcess(images: 2, registrations: 1)
+    let entries = UnsafeMutableBufferPointer<LinkClosureDiscoveryEntry>.allocate(capacity: 2)
+    let chains = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: 2)
+    let sorted = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: 2)
+    let images = UnsafeMutableBufferPointer<LinkClosureImage>.allocate(capacity: 2)
+    let slots = UnsafeMutableBufferPointer<Int>.allocate(capacity: 2)
+    let moduleImages = UnsafeMutableBufferPointer<LinkModuleImage>.allocate(capacity: 2)
+    let starts = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 3)
+    chains.initialize(repeating: 0)
+    sorted.initialize(repeating: 0)
+    slots.initialize(repeating: -1)
+    starts.initialize(repeating: 0)
+    defer {
+      starts.deallocate(); moduleImages.deallocate(); slots.deallocate(); images.deallocate()
+      sorted.deallocate(); chains.deallocate(); entries.deallocate()
+    }
+
+    let result = harness.slots.baseAddress!.withMemoryRebound(to: UInt32.self, capacity: 2) {
+      overlappingBuckets in
+      installer.discoverLinkClosure(
+        root: rootSlot, process: owner.process,
+        storage: LinkClosureDiscoveryStorage(
+          entries: entries,
+          buckets: UnsafeMutableBufferPointer(start: overlappingBuckets, count: 2),
+          chains: chains, sorted: sorted, images: images, slots: slots,
+          moduleImages: moduleImages, importStarts: starts))
+    }
+
+    XCTAssertEqual(result, .invalid)
+    XCTAssertEqual(installer.openCount, 1)
+
+    let processOverlap = owner.moduleRecords.baseAddress!.withMemoryRebound(
+      to: UInt32.self, capacity: 2
+    ) { overlappingBuckets in
+      installer.discoverLinkClosure(
+        root: rootSlot, process: owner.process,
+        storage: LinkClosureDiscoveryStorage(
+          entries: entries,
+          buckets: UnsafeMutableBufferPointer(start: overlappingBuckets, count: 2),
+          chains: chains, sorted: sorted, images: images, slots: slots,
+          moduleImages: moduleImages, importStarts: starts))
+    }
+    XCTAssertEqual(processOverlap, .invalid)
+    XCTAssertEqual(installer.openCount, 1)
+
+    installer.close(rootSlot)
+    XCTAssertEqual(installer.openCount, 0)
+  }
+
+  /// Nanoseconds for one discovery whose root imports the same framework
+  /// `importCount` times. The framework is opened once; every later import
+  /// is the hash-table probe that keeps repeated imports from rescanning
+  /// the closure.
+  private func repeatedImportDiscoveryCost(importCount: Int) throws -> UInt64 {
+    var best = UInt64.max
+    for _ in 0..<5 {
+      guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+      var installer = harness.installer()
+      let imports: [(slot: UInt64, module: String, symbol: String)] = (0..<importCount).map {
+        (slot: ClosureImageFixture.importSlot(UInt64($0)), module: "a", symbol: "x")
+      }
+      guard
+        let aaaFixture = try? ClosureImageFixture(imports: [], exports: ["x"]),
+        let rootFixture = try? ClosureImageFixture(imports: imports, exports: ["entryObject"]),
+        let aaa = ClosureImage(fixture: aaaFixture, name: "a", reservationBytes: reservationBytes),
+        let root = ClosureImage(fixture: rootFixture, name: "", reservationBytes: reservationBytes)
+      else { throw XCTSkip("closure fixtures do not build") }
+      harness.provider.images["a"] = (
+        aaa.admission,
+        resources(for: aaa, token: 1, imports: 0, objects: UnsafePointer(harness.objects)))
+
+      let opened = installer.openExecutable(
+        root.admission,
+        resources: resources(
+          for: root, token: 2, imports: importCount,
+          objects: UnsafePointer(harness.objects), exports: false),
+        owner: ProcessImageOwner(process: 7, jobCeiling: 0))
+      guard case .opened(let rootSlot, _) = opened else {
+        XCTFail("executable did not open")
+        return UInt64.max
+      }
+      let owner = PublicationProcess(images: 2, registrations: 1)
+
+      let entries = UnsafeMutableBufferPointer<LinkClosureDiscoveryEntry>.allocate(capacity: 2)
+      let buckets = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: 4)
+      let chains = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: 2)
+      let sorted = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: 2)
+      let images = UnsafeMutableBufferPointer<LinkClosureImage>.allocate(capacity: 2)
+      let slots = UnsafeMutableBufferPointer<Int>.allocate(capacity: 2)
+      let moduleImages = UnsafeMutableBufferPointer<LinkModuleImage>.allocate(capacity: 2)
+      let starts = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 3)
+      buckets.initialize(repeating: 0)
+      chains.initialize(repeating: 0)
+      sorted.initialize(repeating: 0)
+      slots.initialize(repeating: -1)
+      starts.initialize(repeating: 0)
+      defer {
+        starts.deallocate(); moduleImages.deallocate(); slots.deallocate(); images.deallocate()
+        sorted.deallocate(); chains.deallocate(); buckets.deallocate(); entries.deallocate()
+      }
+
+      let start = DispatchTime.now().uptimeNanoseconds
+      let result = installer.discoverLinkClosure(
+        root: rootSlot, process: owner.process,
+        storage: LinkClosureDiscoveryStorage(
+          entries: entries, buckets: buckets, chains: chains, sorted: sorted,
+          images: images, slots: slots, moduleImages: moduleImages, importStarts: starts))
+      best = min(best, DispatchTime.now().uptimeNanoseconds - start)
+      XCTAssertEqual(result, .discovered(count: 2))
+      XCTAssertEqual(starts[2], UInt64(importCount))
+      for index in 0..<2 where slots[index] >= 0 { installer.close(slots[index]) }
+      XCTAssertEqual(installer.openCount, 0)
+    }
+    return best
+  }
+
+  /// Discovery reads every import record once, but duplicate imports must
+  /// not rescan the closure they have already shaped. Increasing the import
+  /// count twelve-fold therefore admits the constant cost of opening and
+  /// sorting the same two-node closure plus linear record iteration;
+  /// quadratic duplicate handling would cost well over a hundred times more.
+  func testDiscoveryCostWithRepeatedImportsIsLinearInImportRecords() throws {
+    let few = try repeatedImportDiscoveryCost(importCount: 8)
+    let many = try repeatedImportDiscoveryCost(importCount: 96)
+    print("closure discovery: \(few) ns for 8 repeated imports, \(many) ns for 96")
+    XCTAssertLessThan(many, few * 36, "8 imports: \(few) ns, 96 imports: \(many) ns")
+  }
+
   /// Backing storage of one composed process-image loader. Unlike the
   /// publication helper this fixture deliberately does not construct a second
   /// `ProcessImageSet`: the composition under test is the sole owner of these
@@ -2541,6 +2779,58 @@ final class ProcessImageClosureLoadTests: XCTestCase {
     XCTAssertEqual(result, .cyclic)
     XCTAssertEqual(owner.process.count, 0)
     XCTAssertEqual(installer.openCount, 1)
+    installer.close(rootSlot)
+    XCTAssertEqual(installer.openCount, 0)
+  }
+
+  /// The composed operation sees roles no lower layer sees together. Edge
+  /// scratch overlapping a live process table would corrupt that table when
+  /// planning writes it; edge scratch overlapping discovery entries would
+  /// corrupt the exact-open evidence rollback still needs. Both are
+  /// malformed before discovery writes or opens anything.
+  func testCompleteClosureOperationRefusesCrossPhaseOrPersistentScratchOverlap() throws {
+    guard let harness = Harness() else { throw XCTSkip("harness does not build") }
+    var installer = harness.installer()
+    let rootFixture = try ClosureImageFixture(imports: [], exports: ["entryObject"], processEntry: true)
+    let root = try XCTUnwrap(
+      ClosureImage(fixture: rootFixture, name: "", reservationBytes: reservationBytes))
+    let opened = installer.openExecutable(
+      root.admission,
+      resources: resources(
+        for: root, token: 1, imports: 0, objects: UnsafePointer(harness.objects), exports: false),
+      owner: ProcessImageOwner(process: 7, jobCeiling: 0))
+    guard case .opened(let rootSlot, _) = opened else {
+      XCTFail("executable did not open")
+      return
+    }
+    let owner = PublicationProcess(images: 2, registrations: 1)
+    let pinned = ClosureLoadStorageFixture(capacity: 2, edgeCapacity: 1, importCapacity: 1)
+    var storage = pinned.storage
+
+    let processOverlap = owner.moduleRecords.baseAddress!.withMemoryRebound(
+      to: LoaderDependencyEdge.self, capacity: 1
+    ) { overlappingEdges in
+      storage.edges = UnsafeMutableBufferPointer(start: overlappingEdges, count: 1)
+      return installer.loadLinkClosure(
+        root: rootSlot, process: &owner.process, storage: storage,
+        moduleRecords: owner.moduleRecords)
+    }
+    XCTAssertEqual(processOverlap, .invalid)
+    XCTAssertEqual(owner.process.count, 0)
+    XCTAssertEqual(installer.openCount, 1)
+
+    let crossPhaseOverlap = storage.discovery.entries.baseAddress!.withMemoryRebound(
+      to: LoaderDependencyEdge.self, capacity: 1
+    ) { overlappingEdges in
+      storage.edges = UnsafeMutableBufferPointer(start: overlappingEdges, count: 1)
+      return installer.loadLinkClosure(
+        root: rootSlot, process: &owner.process, storage: storage,
+        moduleRecords: owner.moduleRecords)
+    }
+    XCTAssertEqual(crossPhaseOverlap, .invalid)
+    XCTAssertEqual(owner.process.count, 0)
+    XCTAssertEqual(installer.openCount, 1)
+
     installer.close(rootSlot)
     XCTAssertEqual(installer.openCount, 0)
   }

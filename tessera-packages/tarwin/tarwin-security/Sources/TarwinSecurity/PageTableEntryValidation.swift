@@ -871,13 +871,17 @@ private func x64ProtectedMemoryEncryptionMatches(
 /// frozen-half copy or live-table edit may therefore carry either value even
 /// though constructors publish it clear. Imported kernel-half branches keep
 /// their kernel flags
-/// even when physically copied into a user root. Because a word-local write
-/// to a user root does not say whether the slot is in the lower or imported
-/// upper half, `.user` admits the union of those two produced vocabularies;
-/// `.kernel` is the kernel template/transition vocabulary alone.
+/// even when physically copied into a user root. Only the root can contain
+/// those imported branches: lower-level user tables are built entirely with
+/// the user-table flags. Because a word-local write to a user root does not
+/// say whether the slot is in the lower or imported upper half, `.user` at
+/// root depth admits the union of those two produced vocabularies; below the
+/// root it admits exactly the user vocabulary. `.kernel` is the kernel
+/// template/transition vocabulary alone.
 @_semantics("tarwin.context.any")
 private func x64PublishedTable(
-  _ word: UInt64, physicalAddress: UInt64, space: PageTableSpace?
+  _ word: UInt64, physicalAddress: UInt64, space: PageTableSpace?,
+  importedKernelBranchesPossible: Bool
 ) -> DecodedPageTableEntry? {
   let flags = word & 0xFFF
   // Hierarchical NX is a real permission control and bits 52:58 are
@@ -888,10 +892,16 @@ private func x64PublishedTable(
   let constructorFlags = flags & ~UInt64(0x20)
   if space == .kernel {
     guard constructorFlags == 3 else { return nil }
-  } else {
+  } else if importedKernelBranchesPossible || space == nil {
     // User roots and inspection without a target half decode the union of
     // the lower-half user vocabulary and imported upper-half kernel flags.
     guard constructorFlags == 3 || constructorFlags == 7 else { return nil }
+  } else {
+    // No user-table constructor or upper-half import publishes kernel-only
+    // flags below the root. Accepting them there would launder a branch that
+    // makes user translation leaves unreachable through foreign hierarchy
+    // state.
+    guard constructorFlags == 7 else { return nil }
   }
   return .table(physicalAddress: physicalAddress)
 }
@@ -924,7 +934,9 @@ private func decodeX64(
       // Protection keys exist only on leaves; a nonzero key field on a table
       // pointer is not one of Tarwin's encodings.
       guard protectionKeyBits == 0 else { return nil }
-      return x64PublishedTable(word, physicalAddress: output, space: space)
+      return x64PublishedTable(
+        word, physicalAddress: output, space: space,
+        importedKernelBranchesPossible: false)
     }
     guard depth == 1 || format.x64Page1GiB else { return nil }
     byteCount = depth == 1 ? 2 << 20 : 1 << 30
@@ -934,7 +946,9 @@ private func decodeX64(
   default:
     // The page-size bit is reserved in the upper levels.
     guard !large, protectionKeyBits == 0 else { return nil }
-    return x64PublishedTable(word, physicalAddress: output, space: space)
+    return x64PublishedTable(
+      word, physicalAddress: output, space: space,
+      importedKernelBranchesPossible: depth == (format.x64LA57 ? 4 : 3))
   }
   let user = bit(word, 2)
   if protectionKeyBits != 0 {
@@ -1388,16 +1402,23 @@ public func pageTableEntryWriteAllowed(
         guard !leaf.global else { return false }
       }
     }
-    // AArch64 kernel RAM has only the memory-type encodings its constructors
-    // publish: ordinary write-back memory, or tagged normal memory when exact
-    // machine evidence admits the tagged kernel heap/direct-map form. The
-    // object-policy non-cacheable and write-combining selectors exist for user
-    // memory objects, while MAIR index 1 is device-register memory; none is a
-    // kernel-data constructor encoding. Device apertures and user memory
-    // objects keep their own backing-role rules, so this is not a claim that
-    // those selectors are malformed in the abstract.
-    if architecture == .aarch64 && !user && role == .kernelData {
-      guard leaf.memoryAttribute == 0 || leaf.memoryAttribute == 4 else { return false }
+    // Kernel RAM has only the memory-type encodings its constructors
+    // publish. Every architecture uses ordinary write-back memory for the
+    // kernel's own data; aarch64 additionally has tagged normal memory when
+    // exact machine evidence admits the tagged kernel heap/direct-map form.
+    // The object-policy non-cacheable and write-combining selectors exist for
+    // user memory objects, while the device selectors belong to device
+    // backing; none is a kernel-data constructor encoding. Device apertures,
+    // DMA object backing and user memory objects keep their own backing-role
+    // rules, so this is not a claim that those selectors are malformed in the
+    // abstract.
+    if !user && role == .kernelData {
+      switch architecture {
+      case .aarch64:
+        guard leaf.memoryAttribute == 0 || leaf.memoryAttribute == 4 else { return false }
+      case .x64, .rv64:
+        guard leaf.memoryAttribute == 0 else { return false }
+      }
     }
     // AArch64 tagged normal memory is not merely another cache-policy
     // spelling. It carries allocation-tag ownership: user translations use it
@@ -1422,10 +1443,10 @@ public func pageTableEntryWriteAllowed(
     // therefore foreign memory-ordering ownership evidence, not a variant of
     // the same mapping. The write-back selector is zero in every
     // architecture profile: aarch64 MAIR index 0, x64 PAT index 0 and rv64
-    // PBMT=PMA. Ordinary data roles are outside this rule: the aarch64
-    // kernel direct map legitimately publishes tagged normal memory over
-    // kernel data, and object cache policy remains a composition decision
-    // for ordinary anonymous and guest frames.
+    // PBMT=PMA. Ordinary user and guest data roles are outside this rule:
+    // object cache policy remains a composition decision for anonymous and
+    // guest frames. Kernel data has its own exact backing rule immediately
+    // above, including the aarch64 direct map's evidenced tagged form.
     switch role {
     case .signedImageCode, .sealedCompileCode, .kernelCode, .pageTable,
       .protectedRecord:

@@ -52,12 +52,29 @@ extension ProcessImageMemoryInstaller {
   /// memory remains. The operation allocates nothing. Image unloading is
   /// linear in the images the process still has open, as process teardown
   /// must be, while the two initial-thread discards are constant-time.
+  /// Malformed record storage is fail-closed ownership input: if the area
+  /// or stack record overlaps installer memory, a process table or the other
+  /// record, no teardown write is safe and every field of the result is
+  /// false.
   public mutating func discardInitialThread(
     process: inout ProcessImageSet<Self>,
     area: UnsafeMutablePointer<ProcessThreadArea>,
     stack: UnsafeMutablePointer<ProcessThreadStack>,
     machine: inout Machine
   ) -> ProcessInitialThreadTeardown {
+    guard pinnedMemoryIsOwned,
+      let areaExtent = loaderMemoryExtent(
+        UnsafeRawPointer(area), MemoryLayout<ProcessThreadArea>.stride),
+      let stackExtent = loaderMemoryExtent(
+        UnsafeRawPointer(stack), MemoryLayout<ProcessThreadStack>.stride),
+      separateFromPinnedMemory(areaExtent), separateFromPinnedMemory(stackExtent),
+      process.extentIsOutsideProcessStorage(areaExtent),
+      process.extentIsOutsideProcessStorage(stackExtent),
+      loaderMemorySeparate(areaExtent, stackExtent)
+    else {
+      return ProcessInitialThreadTeardown(
+        stackDiscarded: false, areaDiscarded: false, imagesUnloaded: false)
+    }
     let stackDone = ProcessMainThreadStack.discard(space: space, stack: stack, machine: &machine)
     let areaDone = ProcessMainThreadArea.discard(space: space, area: area, machine: &machine)
     process.unloadAll(installer: &self)

@@ -41,7 +41,13 @@ private func closureOperationRebased<T>(
 /// operation rebases every output to the discovered count. No hidden storage
 /// is allocated: insufficient edge or import-address storage is an explicit
 /// refusal and every overlap rule of discovery, dependency planning,
-/// resolution, memory installation and adoption still applies.
+/// resolution, memory installation and adoption still applies. Every scratch
+/// role must also be outside the installer's pinned memory and every process
+/// table. Discovery entries remain rollback evidence across planning, so they
+/// may not overlap any post-discovery write; the closure-shaped image, slot
+/// and import-start input may not overlap planner output or scratch. Scratch
+/// whose lifetime ends in one phase may be reused in a later phase when those
+/// live-range rules still hold.
 public struct LinkClosureLoadStorage {
   /// Discovery entries, hash storage and the closure-shaped output arrays.
   public var discovery: LinkClosureDiscoveryStorage
@@ -146,6 +152,94 @@ extension ProcessImageMemoryInstaller {
       && storage.installed.count == capacity && storage.closureRecords.count == capacity
   }
 
+  /// Whether every scratch role of the complete operation is outside the
+  /// persistent installer and process memory it can otherwise corrupt, and
+  /// whether roles live across the planning boundary are separate from the
+  /// writes planning makes. Lower layers prove the concurrent inputs they
+  /// can see; this composition alone sees discovery entries that must
+  /// survive planning for rollback, the closure-shaped batch input and the
+  /// scratch of every phase at once. Scratch whose lifetime ends with one
+  /// phase may deliberately be reused by a later phase.
+  private func closureLoadStorageOwnership(
+    _ storage: LinkClosureLoadStorage,
+    process: borrowing ProcessImageSet<ProcessImageMemoryInstaller<Port, Provider>>
+  ) -> Bool {
+    guard
+      let entriesExtent = loaderMemoryTypedExtent(storage.discovery.entries),
+      let bucketsExtent = loaderMemoryTypedExtent(storage.discovery.buckets),
+      let chainsExtent = loaderMemoryTypedExtent(storage.discovery.chains),
+      let sortedExtent = loaderMemoryTypedExtent(storage.discovery.sorted),
+      let imagesExtent = loaderMemoryTypedExtent(storage.discovery.images),
+      let slotsExtent = loaderMemoryTypedExtent(storage.discovery.slots),
+      let moduleImagesExtent = loaderMemoryTypedExtent(storage.discovery.moduleImages),
+      let startsExtent = loaderMemoryTypedExtent(storage.discovery.importStarts),
+      let edgesExtent = loaderMemoryTypedExtent(storage.edges),
+      let nodesExtent = loaderMemoryTypedExtent(storage.nodes),
+      let orderExtent = loaderMemoryTypedExtent(storage.order),
+      let indegreeExtent = loaderMemoryTypedExtent(storage.indegree),
+      let queueExtent = loaderMemoryTypedExtent(storage.queue),
+      let edgeStartsExtent = loaderMemoryTypedExtent(storage.edgeStarts),
+      let wordsExtent = loaderMemoryTypedExtent(storage.importWords),
+      let handlesExtent = loaderMemoryTypedExtent(storage.handles),
+      let marksExtent = loaderMemoryTypedExtent(storage.orderMarks),
+      let installedExtent = loaderMemoryTypedExtent(storage.installed),
+      let recordsExtent = loaderMemoryTypedExtent(storage.closureRecords)
+    else { return false }
+
+    func outsidePersistent<T>(
+      _ buffer: UnsafeMutableBufferPointer<T>, _ extent: Range<UInt>
+    ) -> Bool {
+      separateFromPinnedMemory(extent) && process.scratchIsOutsideProcessStorage(buffer)
+    }
+    guard outsidePersistent(storage.discovery.entries, entriesExtent),
+      outsidePersistent(storage.discovery.buckets, bucketsExtent),
+      outsidePersistent(storage.discovery.chains, chainsExtent),
+      outsidePersistent(storage.discovery.sorted, sortedExtent),
+      outsidePersistent(storage.discovery.images, imagesExtent),
+      outsidePersistent(storage.discovery.slots, slotsExtent),
+      outsidePersistent(storage.discovery.moduleImages, moduleImagesExtent),
+      outsidePersistent(storage.discovery.importStarts, startsExtent),
+      outsidePersistent(storage.edges, edgesExtent),
+      outsidePersistent(storage.nodes, nodesExtent),
+      outsidePersistent(storage.order, orderExtent),
+      outsidePersistent(storage.indegree, indegreeExtent),
+      outsidePersistent(storage.queue, queueExtent),
+      outsidePersistent(storage.edgeStarts, edgeStartsExtent),
+      outsidePersistent(storage.importWords, wordsExtent),
+      outsidePersistent(storage.handles, handlesExtent),
+      outsidePersistent(storage.orderMarks, marksExtent),
+      outsidePersistent(storage.installed, installedExtent),
+      outsidePersistent(storage.closureRecords, recordsExtent)
+    else { return false }
+
+    // Discovery entries remain live after discovery precisely so a refusal
+    // before batch ownership transfer can close exactly what discovery
+    // opened. Every post-discovery write must therefore be outside them.
+    guard loaderMemorySeparate(entriesExtent, edgesExtent),
+      loaderMemorySeparate(entriesExtent, nodesExtent),
+      loaderMemorySeparate(entriesExtent, orderExtent),
+      loaderMemorySeparate(entriesExtent, indegreeExtent),
+      loaderMemorySeparate(entriesExtent, queueExtent),
+      loaderMemorySeparate(entriesExtent, edgeStartsExtent),
+      loaderMemorySeparate(entriesExtent, wordsExtent),
+      loaderMemorySeparate(entriesExtent, handlesExtent),
+      loaderMemorySeparate(entriesExtent, marksExtent),
+      loaderMemorySeparate(entriesExtent, installedExtent),
+      loaderMemorySeparate(entriesExtent, recordsExtent)
+    else { return false }
+
+    // The closure-shaped images, slots and import starts are batch input
+    // written by discovery but not inputs of the generic planner. Planning
+    // writes must not be able to rewrite them before memory installation.
+    func outsidePlanningWrites(_ extent: Range<UInt>) -> Bool {
+      loaderMemorySeparate(extent, edgesExtent) && loaderMemorySeparate(extent, nodesExtent)
+        && loaderMemorySeparate(extent, orderExtent) && loaderMemorySeparate(extent, indegreeExtent)
+        && loaderMemorySeparate(extent, queueExtent) && loaderMemorySeparate(extent, edgeStartsExtent)
+    }
+    return outsidePlanningWrites(imagesExtent) && outsidePlanningWrites(slotsExtent)
+      && outsidePlanningWrites(startsExtent)
+  }
+
   /// Close every image discovery opened, never the caller's root. This is
   /// used only before batch ownership transfer; after that the batch's own
   /// rollback is the exact ownership path.
@@ -186,7 +280,8 @@ extension ProcessImageMemoryInstaller {
     moduleRecords: UnsafeMutableBufferPointer<ImageModuleRecord>
   ) -> ProcessImageClosureLoad {
     guard pinnedMemoryIsOwned, Self.closureLoadStorageShape(storage),
-      process.modules.usesBacking(moduleRecords)
+      process.modules.usesBacking(moduleRecords),
+      closureLoadStorageOwnership(storage, process: process)
     else { return .invalid }
 
     let discovery = discoverLinkClosure(

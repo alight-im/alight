@@ -327,6 +327,7 @@ typealias InstallInstaller = ProcessImageMemoryInstaller<HostedProtectedPort, In
 final class InstallProcess {
   let state: InstallProcessState
   let layout: UnsafeMutablePointer<StaticTLSLayout>
+  let moduleRecords: UnsafeMutableBufferPointer<ImageModuleRecord>
   var images: ProcessImageSet<InstallInstaller>
   var installer: InstallInstaller
   private let pins = InstallPins()
@@ -336,10 +337,11 @@ final class InstallProcess {
     state = try InstallProcessState(kernel, images: images)
     layout = pins.pointer(
       try XCTUnwrap(StaticTLSLayout(machine: ElfMachine.aarch64, threadPointerAlignment: 64)))
+    moduleRecords = pins.buffer(images, ImageModuleRecord())
     guard
       let madeImages = ProcessImageSet<InstallInstaller>(
         entries: .allocate(capacity: images), frames: .allocate(capacity: images),
-        modules: pins.buffer(images, ImageModuleRecord()),
+        modules: moduleRecords,
         registrations: pins.buffer(images, ProcessImageRecord()))
     else { throw XCTSkip("process image storage overlaps") }
     self.images = madeImages
@@ -653,6 +655,22 @@ final class ProcessImageInstallTests: XCTestCase {
         .refused(.layoutRefused))
       XCTAssertFalse(area.pointee.isMade)
 
+      // Evidence output overlapping any process table is the same ownership
+      // violation at this composition edge: filling even the first record
+      // would rewrite the process state being walked. Without the proof this
+      // undersized buffer would merely answer `scratchTooSmall`.
+      let processOverlappingEvidence = process.moduleRecords.baseAddress!.withMemoryRebound(
+        to: ProcessTLSImage.self, capacity: 1
+      ) { overlapping in
+        process.installer.makeMainThreadArea(
+          process: process.images,
+          imageScratch: UnsafeMutableBufferPointer(start: overlapping, count: 1),
+          space: process.state.space, base: areaBase, objects: kernel.objects,
+          area: area, scratch: scratch)
+      }
+      XCTAssertEqual(processOverlappingEvidence, .refused(.layoutRefused))
+      XCTAssertFalse(area.pointee.isMade)
+
       let prepared = process.installer.makeMainThreadArea(
         process: process.images, imageScratch: evidence, space: process.state.space,
         base: areaBase, objects: kernel.objects, area: area, scratch: scratch)
@@ -711,6 +729,42 @@ final class ProcessImageInstallTests: XCTestCase {
       let areaBase: UInt64 = 1 << 41
       let stackBase: UInt64 = 1 << 42
       var invoked: [ProcessImageInitializer] = []
+      let processOverlappingStack = process.moduleRecords.baseAddress!.withMemoryRebound(
+        to: ProcessThreadStack.self, capacity: 1
+      ) { overlapping in
+        process.installer.prepareInitialThread(
+          process: &process.images, executable: 1, imageScratch: evidence, base: areaBase,
+          area: area, requestedStackBytes: 0, defaultStackBytes: 65536, stackBase: stackBase,
+          stack: overlapping, scratch: scratch, bootstrapChannel: 0x51
+        ) { _ in true }
+      }
+      XCTAssertEqual(processOverlappingStack, .stackNotMade(.layoutRefused))
+      XCTAssertFalse(area.pointee.isMade)
+
+      let pinnedOverlappingStack = UnsafeMutableRawPointer(process.layout).withMemoryRebound(
+        to: ProcessThreadStack.self, capacity: 1
+      ) { overlapping in
+        process.installer.prepareInitialThread(
+          process: &process.images, executable: 1, imageScratch: evidence, base: areaBase,
+          area: area, requestedStackBytes: 0, defaultStackBytes: 65536, stackBase: stackBase,
+          stack: overlapping, scratch: scratch, bootstrapChannel: 0x51
+        ) { _ in true }
+      }
+      XCTAssertEqual(pinnedOverlappingStack, .stackNotMade(.layoutRefused))
+      XCTAssertFalse(area.pointee.isMade)
+
+      let areaOverlappingStack = UnsafeMutableRawPointer(area).withMemoryRebound(
+        to: ProcessThreadStack.self, capacity: 1
+      ) { overlapping in
+        process.installer.prepareInitialThread(
+          process: &process.images, executable: 1, imageScratch: evidence, base: areaBase,
+          area: area, requestedStackBytes: 0, defaultStackBytes: 65536, stackBase: stackBase,
+          stack: overlapping, scratch: scratch, bootstrapChannel: 0x51
+        ) { _ in true }
+      }
+      XCTAssertEqual(areaOverlappingStack, .stackNotMade(.layoutRefused))
+      XCTAssertFalse(area.pointee.isMade)
+
       let prepared = process.installer.prepareInitialThread(
         process: &process.images, executable: 1, imageScratch: evidence, base: areaBase,
         area: area, requestedStackBytes: 0, defaultStackBytes: 65536, stackBase: stackBase,
@@ -810,6 +864,16 @@ final class ProcessImageInstallTests: XCTestCase {
       XCTAssertFalse(stack.pointee.isMade)
       let startupLog = ImageMachineLog(storage: [])
       var machine = LoggedImageMachine(log: startupLog, objects: kernel.objects)
+      let processOverlappingArea = process.moduleRecords.baseAddress!.withMemoryRebound(
+        to: ProcessThreadArea.self, capacity: 1
+      ) { overlapping in
+        process.installer.discardInitialThread(
+          process: &process.images, area: overlapping, stack: stack, machine: &machine)
+      }
+      XCTAssertEqual(
+        processOverlappingArea,
+        ProcessInitialThreadTeardown(stackDiscarded: false, areaDiscarded: false, imagesUnloaded: false))
+      XCTAssertFalse(process.isEmpty)
       XCTAssertEqual(
         process.installer.discardInitialThread(
           process: &process.images, area: area, stack: stack, machine: &machine),
@@ -842,6 +906,19 @@ final class ProcessImageInstallTests: XCTestCase {
       guard case .prepared(let initial) = prepared else {
         return XCTFail("startup was not prepared: \(prepared)")
       }
+      XCTAssertEqual(process.installer.context, .processMainThread)
+
+      // A record overlapping process-owned tables is not pinned handoff
+      // evidence at all. The transition refuses before interpreting its
+      // bytes as an area or stack and leaves the initializer context alone.
+      let processOverlappingArea = process.moduleRecords.baseAddress!.withMemoryRebound(
+        to: ProcessThreadArea.self, capacity: 1
+      ) { overlapping in
+        process.installer.startLoadingThreadImages(
+          process: process.images, executable: 1, initial: initial,
+          area: UnsafePointer(overlapping), stack: UnsafePointer(stack))
+      }
+      XCTAssertEqual(processOverlappingArea, .invalid)
       XCTAssertEqual(process.installer.context, .processMainThread)
 
       // A handoff fact cannot be substituted after preparation. The exact

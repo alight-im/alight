@@ -428,6 +428,10 @@ extension ProcessImageMemoryInstaller {
   /// is the publication edge's witness of the installer's current thread
   /// context: a mismatch is malformed input rather than a batch whose
   /// initializers and TLS completion silently belong to different edges.
+  /// Every closure input, output and scratch buffer except the module
+  /// table's own backing must additionally be outside the process's pinned
+  /// entry, frame, module-record and registration tables: the composition
+  /// mutates those tables while rereading and writing this caller memory.
   ///
   /// `.invalid` is a refusal before ownership transfer: every image the
   /// caller opened remains the caller's to close. Every other refusal is
@@ -471,6 +475,15 @@ extension ProcessImageMemoryInstaller {
       let recordsExtent = closureInstallMutableTypedExtent(moduleRecords),
       let installedExtent = closureInstallMutableTypedExtent(installed),
       let publicationExtent = closureInstallMutableTypedExtent(closureRecords),
+      process.scratchIsOutsideProcessStorage(images),
+      process.scratchIsOutsideProcessStorage(slots),
+      process.scratchIsOutsideProcessStorage(order),
+      process.scratchIsOutsideProcessStorage(addresses.starts),
+      process.scratchIsOutsideProcessStorage(addresses.words),
+      process.scratchIsOutsideProcessStorage(handles),
+      process.scratchIsOutsideProcessStorage(orderMarks),
+      process.scratchIsOutsideProcessStorage(installed),
+      process.scratchIsOutsideProcessStorage(closureRecords),
       closureInstallSeparate(publicationExtent, imagesExtent),
       closureInstallSeparate(publicationExtent, slotsExtent),
       closureInstallSeparate(publicationExtent, orderExtent),

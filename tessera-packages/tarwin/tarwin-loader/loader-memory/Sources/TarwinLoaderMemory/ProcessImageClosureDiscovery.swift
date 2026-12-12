@@ -49,12 +49,17 @@ public struct LinkClosureDiscoveryEntry {
 /// Caller-pinned input and output storage of closure discovery.
 ///
 /// `entries` and `images` bound the closure. `buckets` must be a nonempty
-/// power of two; `chains`, `sorted`, `slots` and `moduleImages` must have the
-/// same count as `entries`, and `importStarts` one element more. `images`,
+/// power of two no smaller than `entries`, so distinct-module lookup remains
+/// hash-chain work rather than a scan of the closure being discovered;
+/// `chains`, `sorted`, `slots` and `moduleImages` must have the same count as
+/// `entries`, and `importStarts` one element more. `images`,
 /// `slots`, `moduleImages` and `importStarts` are written only in their first
 /// `discovered count` elements (all `importStarts` elements through that
 /// count), so the caller rebases them to the returned count for the planner
-/// and batch installer.
+/// and batch installer. Every buffer must be outside the installer's pinned
+/// memory and the process's entry, frame, module-record and registration
+/// tables: discovery writes this scratch while both owners' persistent state
+/// is live.
 public struct LinkClosureDiscoveryStorage {
   public var entries: UnsafeMutableBufferPointer<LinkClosureDiscoveryEntry>
   public var buckets: UnsafeMutableBufferPointer<UInt32>
@@ -132,17 +137,23 @@ extension ProcessImageMemoryInstaller {
     let capacity = storage.entries.count
     return capacity != 0 && capacity <= Int(UInt32.max) && !storage.buckets.isEmpty
       && storage.buckets.count.nonzeroBitCount == 1
-      && storage.buckets.count <= Int(UInt32.max)
+      && storage.buckets.count >= capacity && storage.buckets.count <= Int(UInt32.max)
       && storage.chains.count == capacity && storage.sorted.count == capacity
       && storage.images.count == capacity && storage.slots.count == capacity
       && storage.moduleImages.count == capacity && storage.importStarts.count == capacity + 1
   }
 
-  /// The extents discovery writes must be pairwise disjoint. This is not a
-  /// complete proof of provider resource ownership (opening an image proves
-  /// that separately); it is the proof that discovery bookkeeping cannot
-  /// rewrite the closure-shaped output another part of the same call writes.
-  private static func discoveryStorageOwnership(_ storage: LinkClosureDiscoveryStorage) -> Bool {
+  /// The extents discovery writes must be pairwise disjoint and separate
+  /// from the installer's pinned slots, TLS layout and page frame. This is
+  /// not a complete proof of provider resource ownership (opening an image
+  /// proves that separately); it is the proof that discovery bookkeeping
+  /// cannot rewrite the closure-shaped output another part of the same call
+  /// writes, or persistent installer state rollback and image ownership
+  /// later depend on.
+  private func discoveryStorageOwnership(
+    _ storage: LinkClosureDiscoveryStorage,
+    process: borrowing ProcessImageSet<ProcessImageMemoryInstaller<Port, Provider>>
+  ) -> Bool {
     guard let entries = loaderMemoryTypedExtent(storage.entries),
       let buckets = loaderMemoryTypedExtent(storage.buckets),
       let chains = loaderMemoryTypedExtent(storage.chains),
@@ -154,6 +165,19 @@ extension ProcessImageMemoryInstaller {
     else { return false }
     // Keep the proof scalar: allocating even a fixed array of extents would
     // violate the kernel loader's no-allocation contract.
+    guard separateFromPinnedMemory(entries) && separateFromPinnedMemory(buckets)
+      && separateFromPinnedMemory(chains) && separateFromPinnedMemory(sorted)
+      && separateFromPinnedMemory(images) && separateFromPinnedMemory(slots)
+      && separateFromPinnedMemory(moduleImages) && separateFromPinnedMemory(importStarts)
+      && process.scratchIsOutsideProcessStorage(storage.entries)
+      && process.scratchIsOutsideProcessStorage(storage.buckets)
+      && process.scratchIsOutsideProcessStorage(storage.chains)
+      && process.scratchIsOutsideProcessStorage(storage.sorted)
+      && process.scratchIsOutsideProcessStorage(storage.images)
+      && process.scratchIsOutsideProcessStorage(storage.slots)
+      && process.scratchIsOutsideProcessStorage(storage.moduleImages)
+      && process.scratchIsOutsideProcessStorage(storage.importStarts)
+    else { return false }
     return loaderMemorySeparate(entries, buckets) && loaderMemorySeparate(entries, chains)
       && loaderMemorySeparate(entries, sorted) && loaderMemorySeparate(entries, images)
       && loaderMemorySeparate(entries, slots) && loaderMemorySeparate(entries, moduleImages)
@@ -261,7 +285,7 @@ extension ProcessImageMemoryInstaller {
     storage: LinkClosureDiscoveryStorage
   ) -> ProcessImageClosureDiscovery {
     guard pinnedMemoryIsOwned, Self.discoveryStorageShape(storage),
-      Self.discoveryStorageOwnership(storage)
+      discoveryStorageOwnership(storage, process: process)
     else { return .invalid }
     guard let rootOpen = opened(root), rootOpen.bound == nil,
       let rootValidated = rootOpen.resources.validatedLink
