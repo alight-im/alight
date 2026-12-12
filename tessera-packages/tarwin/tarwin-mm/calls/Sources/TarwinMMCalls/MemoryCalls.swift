@@ -123,6 +123,17 @@ public protocol MemoryCallContext {
   /// nil when the composition has no generator; such a call then fails
   /// instead of being placed predictably.
   func drawPlacementEntropy() -> UInt64?
+  /// The validated firmware memory node in which backing first touched by
+  /// the thread executing this context should be allocated, or nil when the
+  /// machine cannot name the executing processor or no topology is installed.
+  /// This is point-in-time placement evidence for one serialized backing
+  /// operation, never a durable process or object attribute: migration after
+  /// allocation is ordinary NUMA motion, and an operation that retries after
+  /// sleeping asks again. Channel page capture runs outside a Memory call but
+  /// still materializes backing for the sending or receiving thread, so the
+  /// call layer reads the same hint here rather than only at the system-call
+  /// boundary.
+  func firstTouchMemoryNode() -> Int?
   /// The serialized memory composition state. Class-bound contexts mutate
   /// the composition in place through this property; the value itself is
   /// noncopyable fixed-composition state, never a copied snapshot.
@@ -144,6 +155,18 @@ public protocol MemoryCallContext {
 
 extension MemoryCallContext {
   public func drawPlacementEntropy() -> UInt64? { nil }
+  /// Contexts without processor or topology evidence keep the object space's
+  /// deterministic unhinted fallback rather than guessing at locality.
+  public func firstTouchMemoryNode() -> Int? { nil }
+
+  /// Run one serialized memory operation with this context's first-touch
+  /// node installed in the object space. The scope restores any outer hint,
+  /// so a Memory call's whole-call placement evidence and a nested channel
+  /// transfer operation never overwrite one another.
+  public func withFirstTouchMemoryNode<R>(_ body: () -> R) -> R {
+    memory.objects.withAllocationNode(firstTouchMemoryNode(), body)
+  }
+
   public func mappingAdded(_ object: MemoryObjectHandle, offset: UInt64, bytes: UInt64) -> Bool { true }
   public func mappingRemoved(_ object: MemoryObjectHandle, offset: UInt64, bytes: UInt64) {}
 

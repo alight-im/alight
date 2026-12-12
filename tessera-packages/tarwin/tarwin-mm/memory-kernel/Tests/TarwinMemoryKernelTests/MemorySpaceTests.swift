@@ -20,6 +20,21 @@ final class MemorySpaceTests: XCTestCase {
     return host.composition.pointee.object(forKoid: koid)
   }
 
+  /// Channel page capture uses the memory context outside the Memory
+  /// provider, so the context itself must derive the same current-CPU first
+  /// touch node that the provider installs for a synchronous call.
+  func testMemoryContextAnswersTheCallingProcessorsMemoryNode() {
+    let host = Host(pages: 32, twoMemoryNodes: true)
+    let local = Client(host, cpu: 0)
+    let remote = Client(host, cpu: 7)
+    XCTAssertEqual(
+      KernelMemoryContext(calls: local.calls, space: UnsafePointer(host.memory))?
+        .firstTouchMemoryNode(), 0)
+    XCTAssertEqual(
+      KernelMemoryContext(calls: remote.calls, space: UnsafePointer(host.memory))?
+        .firstTouchMemoryNode(), 1)
+  }
+
   func testMemoryObjectWriteUsesTheCallingProcessorsMemoryNode() {
     let host = Host(pages: 32, twoMemoryNodes: true)
     var local = Client(host, cpu: 0)

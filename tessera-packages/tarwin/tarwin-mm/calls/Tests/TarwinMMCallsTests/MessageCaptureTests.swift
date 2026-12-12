@@ -25,10 +25,43 @@ private final class CaptureHarness {
   let records: UnsafeMutableBufferPointer<MessageCaptureRecord>
   let table = UnsafeMutablePointer<MessageCaptureTable>.allocate(capacity: 1)
   let context = MockMemoryContext()
+  let cpuNodeBuffer = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 1)
+  let distanceBuffer = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 4)
+  let nodeRangeBuffer = UnsafeMutableBufferPointer<MemoryNodeRange>.allocate(capacity: 2)
+  let nodeRankingBuffer = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 4)
+  let nodeCPUBuffer = UnsafeMutableBufferPointer<UInt16>.allocate(capacity: 1)
+  let nodeCPUStartBuffer = UnsafeMutableBufferPointer<UInt16>.allocate(capacity: 3)
 
-  init(captures: Int = 4) {
+  /// `memoryNodes` installs a two-node firmware topology over the harness's
+  /// 64 frame slots: frames 0...31 are node zero and frames 32...63 node
+  /// one. The addresses are object-space frame identity only; the host-test
+  /// backing bytes remain the flat pinned allocation above.
+  init(captures: Int = 4, memoryNodes: Bool = false) {
     records = .allocate(capacity: captures)
     reserveWords[0] = 0
+    cpuNodeBuffer.initialize(repeating: 0)
+    distanceBuffer.initialize(repeating: 0)
+    nodeRangeBuffer.initialize(repeating: MemoryNodeRange(base: 0, length: 0, node: 0))
+    nodeRankingBuffer.initialize(repeating: 0)
+    nodeCPUBuffer.initialize(repeating: 0)
+    nodeCPUStartBuffer.initialize(repeating: 0)
+    var topology: MemoryNodeTopology? = nil
+    let frameBase = UInt64(0x20_0000)
+    if memoryNodes {
+      cpuNodeBuffer[0] = 0
+      distanceBuffer[0] = MemoryNodeTopology.localDistance
+      distanceBuffer[1] = 20
+      distanceBuffer[2] = 20
+      distanceBuffer[3] = MemoryNodeTopology.localDistance
+      let half = UInt64(32 * page)
+      nodeRangeBuffer[0] = MemoryNodeRange(base: frameBase, length: half, node: 0)
+      nodeRangeBuffer[1] = MemoryNodeRange(base: frameBase + half, length: half, node: 1)
+      nodeCPUBuffer[0] = 0
+      topology = MemoryNodeTopology(
+        nodeCount: 2, cpuCount: 1,
+        cpuNode: cpuNodeBuffer, distances: distanceBuffer, ranges: nodeRangeBuffer,
+        rankings: nodeRankingBuffer, nodeCPUs: nodeCPUBuffer, nodeCPUStart: nodeCPUStartBuffer)
+    }
     let memoryIndex = UnsafeMutablePointer<MemoryObjectSpaceIndex>.allocate(capacity: 1)
     memoryIndex.initialize(to: MemoryObjectSpaceIndex())
     let addressIndex = UnsafeMutablePointer<UserAddressSpaceIndex>.allocate(capacity: 1)
@@ -36,7 +69,8 @@ private final class CaptureHarness {
     let space = MemoryObjectSpace(
       objects: objects, entries: entries, pages: pages, bytes: bytes,
       index: memoryIndex, pageCapacity: 16, pageSize: page,
-      contiguousReserve: UnsafeBufferPointer(reserveWords), physicalMemory: nil)!
+      contiguousReserve: UnsafeBufferPointer(reserveWords), physicalMemory: nil,
+      nodeTopology: topology, frameBase: memoryNodes ? frameBase : 0)!
     let address = UserAddressSpace(
       mappings: mappings, reservations: reservations, index: addressIndex,
       architecture: .x64, userBits: 47)!
@@ -286,6 +320,49 @@ final class MessageCaptureTests: XCTestCase {
     XCTAssertEqual(harness.table.pointee.held, 1)
     queue.closeReceiver(transfers: &transfers) { _ in XCTFail("no handles were sent") }
     XCTAssertEqual(harness.table.pointee.held, 0)
+  }
+
+  /// Copy capture is outside the Memory provider's whole-call placement
+  /// scope, but the sending thread is still the thread that first touches the
+  /// copied backing. Firmware topology placement therefore follows the
+  /// capture context, and the scoped hint is restored when capture returns.
+  func testCopiedCaptureBackingUsesTheSendersFirstTouchMemoryNode() {
+    let harness = CaptureHarness(memoryNodes: true)
+    harness.context.firstTouchNode = 1
+    let length = 4 * page
+    harness.userBytes(at: base, [UInt8](repeating: 0x5a, count: length))
+    guard case .captured(let token) = harness.captures.capture(address: base, byteCount: length)
+    else { return XCTFail("capture") }
+    guard let capture = harness.table.pointee.capture(token),
+      case .frame(let frame)? = harness.context.memory.objects.translationFrame(
+        capture.object, page: 0)?.location
+    else { return XCTFail("copied capture backing is not resident") }
+    XCTAssertEqual(harness.context.memory.objects.frameMemoryNode(frame), 1)
+    XCTAssertEqual(harness.context.memoryIndexPtr!.pointee.allocationNode, -1)
+    harness.captures.release(token)
+  }
+
+  /// Restoration performed while the receiver reads a captured message is the
+  /// receiver's first touch. The object operation must therefore execute
+  /// inside the receiver context's node scope rather than inheriting either
+  /// no locality or the sender's placement evidence.
+  func testCaptureReadRestoresBackingInTheReceiversFirstTouchMemoryNode() {
+    let harness = CaptureHarness(memoryNodes: true)
+    let length = 4 * page
+    harness.userBytes(at: base, [UInt8](repeating: 0x5a, count: length))
+    guard case .captured(let token) = harness.captures.capture(address: base, byteCount: length)
+    else { return XCTFail("capture") }
+    var observedNodes: [Int?] = []
+    harness.context.readAction = { object, offset, output in
+      observedNodes.append(harness.context.memoryIndexPtr!.pointee.allocationNode)
+      return harness.context.memory.readObject(object, offset: offset, into: output)
+    }
+    harness.context.firstTouchNode = 0
+    XCTAssertNotNil(harness.read(token, page))
+    XCTAssertEqual(observedNodes.count, 1)
+    XCTAssertEqual(observedNodes[0], 0)
+    XCTAssertEqual(harness.context.memoryIndexPtr!.pointee.allocationNode, -1)
+    harness.captures.release(token)
   }
 
   /// The table's cost does not grow with the captures it holds: a million

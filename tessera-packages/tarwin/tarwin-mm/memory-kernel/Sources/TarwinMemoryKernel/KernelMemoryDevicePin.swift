@@ -73,7 +73,9 @@ extension KernelMemorySpace {
   /// means the complete frame proof failed after pinning and the pin was
   /// rolled back in the same serialization. The caller releases `.pinned`
   /// ownership through `unpinObject` exactly once, only after the device's
-  /// translations and writes are drained. When `pressure` is present, the
+  /// translations and writes are drained. `firstTouchCPU` supplies the
+  /// admitting thread's current processor for topology placement of backing
+  /// materialized or restored by the pin. When `pressure` is present, the
   /// completed serialized admission attempt is sampled for a free-memory
   /// threshold crossing because restoration for pinning is backing allocation
   /// even when a later refusal publishes no frame.
@@ -88,7 +90,8 @@ extension KernelMemorySpace {
     translations: T,
     director: UnsafePointer<VirtFaultDirector>? = nil,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool,
-    pressure: UnsafePointer<KernelMemoryPressure<Lock>>? = nil
+    pressure: UnsafePointer<KernelMemoryPressure<Lock>>? = nil,
+    firstTouchCPU: Int? = nil
   ) -> KernelMemoryDevicePinResult {
     guard pageRange.lowerBound >= 0, pageRange.lowerBound < pageRange.upperBound,
       output.count == pageRange.upperBound - pageRange.lowerBound
@@ -119,8 +122,18 @@ extension KernelMemorySpace {
         page += 1
       }
 
-      guard unsafe composition.pointee.pinObject(object, pageRange: pageRange)  // Invariant: as above; the pin is of live object state under the memory lock.
-      else { return .backingUnavailable }
+      var allocationNode: Int? = nil
+      if let firstTouchCPU {
+        allocationNode = unsafe composition.pointee.objects.allocationNode(forCPU: firstTouchCPU)  // Invariant: as above; topology is immutable composition state read under the memory lock.
+      }
+      // Materializing demand-zero backing and restoring compressed, swapped
+      // or file backing for the pin are first touch by the thread performing
+      // device admission. Device DMA is not itself NUMA first-touch evidence,
+      // but the zero fill and restoration copies this thread executes are.
+      let pinAcquired = unsafe composition.pointee.objects.withAllocationNode(allocationNode) {
+        unsafe composition.pointee.pinObject(object, pageRange: pageRange)  // Invariant: as above; the pin is of live object state under the memory lock.
+      }
+      guard pinAcquired else { return .backingUnavailable }
 
       // Prove the whole frame set before writing one caller element. Once
       // the pin exists its frames cannot leave under this serialization, so

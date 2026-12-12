@@ -277,6 +277,14 @@ extension KernelMemoryContext: MemoryCallContext {
   }
 
   public func drawPlacementEntropy() -> UInt64? { calls.machine.placementEntropy() }
+
+  /// The caller thread's current first-touch node. Channel capture and large
+  /// message transfer use the memory context outside the Memory provider's
+  /// whole-call placement scope, so the context itself carries exactly the
+  /// same machine topology derivation for those backing operations.
+  public func firstTouchMemoryNode() -> Int? {
+    firstTouchAllocationNode(of: calls.machine, in: memory.objects)
+  }
 }
 
 /// The context that takes a dead address space down: `Memory.unmap`'s

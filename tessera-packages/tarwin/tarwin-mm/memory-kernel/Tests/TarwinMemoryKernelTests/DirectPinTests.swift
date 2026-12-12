@@ -96,7 +96,7 @@ final class DirectPinTests: XCTestCase {
 
   private func pinWithFrames(
     _ host: Host, _ object: MemoryObjectHandle, _ pages: Range<Int>, sentinel: TranslationFrame,
-    outputCount: Int? = nil
+    outputCount: Int? = nil, firstTouchCPU: Int? = nil
   ) -> (written: Bool, frames: [TranslationFrame]) {
     var output = [TranslationFrame](repeating: sentinel, count: outputCount ?? pages.count)
     let written = output.withUnsafeMutableBufferPointer { buffer in
@@ -105,7 +105,7 @@ final class DirectPinTests: XCTestCase {
         invalidateDevice: { device, pasid, base, size in
           host.machine().invalidateDeviceTranslations(
             device: device, pasid: pasid, base: base, size: size)
-        })
+        }, firstTouchCPU: firstTouchCPU)
     }
     return (written, output)
   }
@@ -113,7 +113,8 @@ final class DirectPinTests: XCTestCase {
   private func pinForDevice(
     _ host: Host, _ object: MemoryObjectHandle, _ pages: Range<Int>, sentinel: TranslationFrame,
     outputCount: Int? = nil,
-    pressure: UnsafePointer<KernelMemoryPressure<HostLock>>? = nil
+    pressure: UnsafePointer<KernelMemoryPressure<HostLock>>? = nil,
+    firstTouchCPU: Int? = nil
   ) -> (admission: KernelMemoryDevicePinResult, frames: [TranslationFrame]) {
     var output = [TranslationFrame](repeating: sentinel, count: outputCount ?? pages.count)
     let admission = output.withUnsafeMutableBufferPointer { buffer in
@@ -122,7 +123,7 @@ final class DirectPinTests: XCTestCase {
         invalidateDevice: { device, pasid, base, size in
           host.machine().invalidateDeviceTranslations(
             device: device, pasid: pasid, base: base, size: size)
-        }, pressure: pressure)
+        }, pressure: pressure, firstTouchCPU: firstTouchCPU)
     }
     return (admission, output)
   }
@@ -140,6 +141,46 @@ final class DirectPinTests: XCTestCase {
       protection: Client.readWrite, rights: TarwinRights.read | TarwinRights.write,
       at: address, in: map, machine: host.machine())
     return placed ?? nil
+  }
+
+  /// Device-pin admission materializes demand-zero backing itself. That
+  /// zero-filled first touch belongs to the thread performing admission, so
+  /// all three pinning surfaces place it by the current processor's firmware
+  /// memory node rather than treating device ownership as node-neutral.
+  func testDevicePinMaterializationUsesTheAdmittingProcessorsMemoryNode() {
+    let host = Host(pages: 32, twoMemoryNodes: true)
+    guard let pinned = create(host, pages: 1),
+      let framed = create(host, pages: 1),
+      let admitted = create(host, pages: 1),
+      let sentinelObject = create(host, pages: 1),
+      write(host, sentinelObject, bytes: [0x71]) == true,
+      let sentinel = host.memory.pointee.objectTranslationFrame(sentinelObject, page: 0)
+    else { return XCTFail("object creation refused") }
+
+    XCTAssertTrue(
+      host.memory.pointee.pinObject(
+        pinned, pageRange: 0..<1, translations: host.translations,
+        invalidateDevice: { device, pasid, base, size in
+          host.machine().invalidateDeviceTranslations(
+            device: device, pasid: pasid, base: base, size: size)
+        }, firstTouchCPU: 0))
+    let frameAnswer = pinWithFrames(host, framed, 0..<1, sentinel: sentinel, firstTouchCPU: 7)
+    XCTAssertTrue(frameAnswer.written)
+    let admission = pinForDevice(host, admitted, 0..<1, sentinel: sentinel, firstTouchCPU: 7)
+    XCTAssertEqual(admission.admission, .pinned)
+
+    guard let first = host.memory.pointee.objectTranslationFrame(pinned, page: 0),
+      case .frame(let firstFrame) = first.location,
+      case .frame(let secondFrame) = frameAnswer.frames[0].location,
+      case .frame(let thirdFrame) = admission.frames[0].location
+    else { return XCTFail("pinned backing did not publish frames") }
+    XCTAssertEqual(host.composition.pointee.objects.frameMemoryNode(firstFrame), 0)
+    XCTAssertEqual(host.composition.pointee.objects.frameMemoryNode(secondFrame), 1)
+    XCTAssertEqual(host.composition.pointee.objects.frameMemoryNode(thirdFrame), 1)
+    XCTAssertEqual(host.memory.pointee.unpinObject(pinned, pageRange: 0..<1), true)
+    XCTAssertEqual(host.memory.pointee.unpinObject(framed, pageRange: 0..<1), true)
+    XCTAssertEqual(host.memory.pointee.unpinObject(admitted, pageRange: 0..<1), true)
+    XCTAssertEqual(destroy(host, sentinelObject), true)
   }
 
   /// A demand-zero hole has no publishable frame. Materialization supplies

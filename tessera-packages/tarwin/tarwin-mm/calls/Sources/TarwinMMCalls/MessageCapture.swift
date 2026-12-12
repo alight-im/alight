@@ -81,20 +81,26 @@ public struct MemoryMessageCaptures<C: MemoryCallContext> {
     var copied = 0
     var faulted = false
     var failed = false
-    withUnsafeMutableBytes(of: &chunk) { storage in
-      while copied < byteCount {
-        let count = min(storage.count, byteCount - copied)
-        let piece = UnsafeMutableRawBufferPointer(start: storage.baseAddress, count: count)
-        guard context.copyIn(address: address + UInt64(copied), into: piece) else {
-          faulted = true
-          return
+    // Copy capture is not one of the Memory calls whose provider scope already
+    // carries first-touch evidence, yet the backing it materializes is first
+    // touched by the sending thread exactly as a Memory.write is. Keep the
+    // node scoped to this serialized population operation.
+    context.withFirstTouchMemoryNode {
+      withUnsafeMutableBytes(of: &chunk) { storage in
+        while copied < byteCount {
+          let count = min(storage.count, byteCount - copied)
+          let piece = UnsafeMutableRawBufferPointer(start: storage.baseAddress, count: count)
+          guard context.copyIn(address: address + UInt64(copied), into: piece) else {
+            faulted = true
+            return
+          }
+          guard context.writeMemoryObject(object, offset: copied, from: UnsafeRawBufferPointer(piece))
+          else {
+            failed = true
+            return
+          }
+          copied += count
         }
-        guard context.writeMemoryObject(object, offset: copied, from: UnsafeRawBufferPointer(piece))
-        else {
-          failed = true
-          return
-        }
-        copied += count
       }
     }
     guard !faulted, !failed else {
@@ -145,9 +151,15 @@ public struct MemoryMessageCaptures<C: MemoryCallContext> {
       byteCount <= capture.byteCount, byteCount <= output.count
     else { return false }
     if byteCount == 0 { return true }
-    return context.readMemoryObject(
-      capture.object, offset: 0,
-      into: UnsafeMutableRawBufferPointer(start: output.baseAddress, count: byteCount))
+    // Reading a queued capture can restore compressed, swapped or file
+    // backing. That restoration is first touch by the receiving thread, not
+    // by the sender whose original pages the capture preserves, so install the
+    // receiver context's current node for exactly this backing operation.
+    return context.withFirstTouchMemoryNode {
+      context.readMemoryObject(
+        capture.object, offset: 0,
+        into: UnsafeMutableRawBufferPointer(start: output.baseAddress, count: byteCount))
+    }
   }
 
   /// End a capture and give its pages back. A token that names no capture is

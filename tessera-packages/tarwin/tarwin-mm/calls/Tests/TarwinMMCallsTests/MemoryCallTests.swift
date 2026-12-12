@@ -81,6 +81,12 @@ final class MockMemoryContext: MemoryCallContext {
     placementDraws.isEmpty ? nil : placementDraws.removeFirst()
   }
 
+  /// The host harness stands in for the machine's current-processor topology
+  /// evidence. Tests set it directly because channel transfer placement is a
+  /// thread observation, not a property of the memory object.
+  var firstTouchNode: Int?
+  func firstTouchMemoryNode() -> Int? { firstTouchNode }
+
   func copyIn(address: UInt64, into output: UnsafeMutableRawBufferPointer) -> Bool {
     for i in output.indices {
       guard let b = flatMemoryBox.bytes[address + UInt64(i)] else { return false }

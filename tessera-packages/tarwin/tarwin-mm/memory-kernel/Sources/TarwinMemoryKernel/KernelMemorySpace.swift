@@ -1442,8 +1442,11 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   /// retire the same reverse-index consumers in the memory-owner operation.
   /// False when the pin is refused, the tables refuse, or the caller is not
   /// a thread that may sleep; nothing is pinned then. The work is the pages
-  /// pinned and the address spaces that map the ones copied. When `pressure`
-  /// is present, the completed serialized pin attempt is sampled for a
+  /// pinned and the address spaces that map the ones copied. Backing
+  /// materialized or restored for the pin is first touch by the thread that
+  /// performs the admission; `firstTouchCPU` is the machine's current-CPU
+  /// evidence for that thread where firmware topology is installed. When
+  /// `pressure` is present, the completed serialized pin attempt is sampled for a
   /// free-memory threshold crossing because restoration for pinning is
   /// backing allocation even when a later refusal retains no pin.
   // Invariant: `composition` is the pinned composition the initializer was
@@ -1454,7 +1457,8 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
     _ object: MemoryObjectHandle, pageRange: Range<Int>, translations: T,
     director: UnsafePointer<VirtFaultDirector>? = nil,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool,
-    pressure: UnsafePointer<KernelMemoryPressure<Lock>>? = nil
+    pressure: UnsafePointer<KernelMemoryPressure<Lock>>? = nil,
+    firstTouchCPU: Int? = nil
   ) -> Bool {
     let pinned: Bool? = serialized {
       var page = pageRange.lowerBound
@@ -1468,7 +1472,15 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
         }
         page += 1
       }
-      return unsafe composition.pointee.pinObject(object, pageRange: pageRange)
+      var allocationNode: Int? = nil
+      if let firstTouchCPU {
+        allocationNode = unsafe composition.pointee.objects.allocationNode(forCPU: firstTouchCPU)  // Invariant: composition is the pinned kernel memory composition, alive for the kernel lifetime; topology is immutable state read under the memory lock.
+      }
+      // Demand-zero materialization and backing restoration for the pin are
+      // first touch by the thread performing this device-admission operation.
+      return unsafe composition.pointee.objects.withAllocationNode(allocationNode) {
+        unsafe composition.pointee.pinObject(object, pageRange: pageRange)  // Invariant: as above; the pin is of live object state under the memory lock.
+      }
     }
     if pinned != nil, let pressure {
       _ = unsafe pressure.pointee.sampleFreeMemory()  // Invariant: `pressure` is the composition's pinned pressure object, alive for the kernel lifetime; the sample itself serializes with memory ownership.
@@ -1496,9 +1508,11 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   /// invalidation refuses the copy-on-write withdrawal, backing cannot be
   /// restored or pinned, or a page the pin succeeded for has no publishable
   /// frame. The last case rolls the whole pin back before answering rather
-  /// than letting a device program partial ownership. The caller still
-  /// releases a successful pin through `unpinObject` exactly once after its
-  /// device translations and writes are drained. When `pressure` is present,
+  /// than letting a device program partial ownership. Backing materialized
+  /// or restored for the pin is first touch by the admitting thread, whose
+  /// current processor is `firstTouchCPU` when the machine can supply it.
+  /// The caller still releases a successful pin through `unpinObject` exactly
+  /// once after its device translations and writes are drained. When `pressure` is present,
   /// the completed serialized pin attempt is sampled for a free-memory
   /// threshold crossing because restoration for pinning is backing allocation
   /// even when a later refusal publishes no frame.
@@ -1513,7 +1527,8 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
     translations: T,
     director: UnsafePointer<VirtFaultDirector>? = nil,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool,
-    pressure: UnsafePointer<KernelMemoryPressure<Lock>>? = nil
+    pressure: UnsafePointer<KernelMemoryPressure<Lock>>? = nil,
+    firstTouchCPU: Int? = nil
   ) -> Bool {
     guard pageRange.lowerBound >= 0, pageRange.lowerBound < pageRange.upperBound,
       output.count == pageRange.upperBound - pageRange.lowerBound
@@ -1533,8 +1548,16 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
         }
         page += 1
       }
-      guard unsafe composition.pointee.pinObject(object, pageRange: pageRange)  // Invariant: as above; the pin is of live object state under the memory lock.
-      else { return false }
+      var allocationNode: Int? = nil
+      if let firstTouchCPU {
+        allocationNode = unsafe composition.pointee.objects.allocationNode(forCPU: firstTouchCPU)  // Invariant: as above; topology is immutable state read under the memory lock.
+      }
+      // The pin's materialization/restoration is the admitting thread's
+      // first touch even though the consumer is a device.
+      let pinAcquired = unsafe composition.pointee.objects.withAllocationNode(allocationNode) {
+        unsafe composition.pointee.pinObject(object, pageRange: pageRange)  // Invariant: as above; the pin is of live object state under the memory lock.
+      }
+      guard pinAcquired else { return false }
       // Validate the complete frame set before writing one caller element.
       // Once the pin exists its frames cannot leave under this serialization,
       // so the second pass cannot observe a page the first proved resident.

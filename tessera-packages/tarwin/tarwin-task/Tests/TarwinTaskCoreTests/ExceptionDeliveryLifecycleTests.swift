@@ -115,6 +115,30 @@ private func withExceptionJobs<T>(
   }
 }
 
+private func withDeliveryExchangeTable<T>(
+  capacity: Int = 8,
+  firstSerial: UInt64 = 1,
+  _ body: (inout ExceptionExchangeTable) throws -> T
+) throws -> T {
+  var exchangeStorage = [ExceptionExchangeSlot](
+    repeating: ExceptionExchangeSlot(), count: capacity)
+  var threadIndex = [Int](repeating: -1, count: 8)
+  var handlerIndex = [Int](repeating: -1, count: 8)
+  return try exchangeStorage.withUnsafeMutableBufferPointer { exchanges in
+    try threadIndex.withUnsafeMutableBufferPointer { threadBuckets in
+      try handlerIndex.withUnsafeMutableBufferPointer { handlerBuckets in
+        guard var table = ExceptionExchangeTable(
+          exchangeStorage: exchanges,
+          threadIndex: threadBuckets,
+          handlerIndex: handlerBuckets,
+          firstSerial: firstSerial)
+        else { throw ExceptionDeliveryTestFailure.construction }
+        return try body(&table)
+      }
+    }
+  }
+}
+
 private func startExceptionThread(
   _ lifecycle: inout ProcessExecutionLifecycle, _ token: ThreadExecutionToken
 ) -> Bool {
@@ -243,6 +267,118 @@ private func withBackingFailureEvidence<T>(
       #expect(delivered == [10, 20, 30])
       #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.phase == .running)
       #expect(lifecycle.isTerminated == false)
+    }
+  }
+}
+
+@Test func exchangeBackedPublicationResumesThroughExactLifecycleLane() throws {
+  try withExceptionLifecycle { lifecycle in
+    try withExceptionJobs { jobs in
+      #expect(startExceptionThread(&lifecycle, lifecycle.mainThread))
+      #expect(lifecycle.setThreadExceptionChannel(of: lifecycle.mainThread, to: 10) == true)
+      #expect(lifecycle.setProcessExceptionChannel(to: 20) == true)
+
+      try withDeliveryExchangeTable { table in
+        var outputBytes = [UInt8](repeating: 0, count: 1_024)
+        var attempts: [(channel: UInt64, lane: ExceptionOfferLane, exchange: UInt64)] = []
+        var offerShapeValid = true
+        let outcome = outputBytes.withUnsafeMutableBytes { output in
+          withExceptionMessage { message in
+            lifecycle.deliverExceptionWithProjectedExchangePublication(
+              message,
+              faulting: lifecycle.mainThread,
+              jobs: &jobs,
+              systemCrashHandler: 99,
+              exchangeTable: &table,
+              threadKoid: 0x1111,
+              processKoid: 0x2222,
+              resources: exceptionResources(),
+              offerOutput: output,
+              recordCrashReport: { _ in
+                Issue.record("a handled exception must not record a crash report")
+                return false
+              },
+              sendAndWait: { channel, lane, exchange, _, bytes in
+                attempts.append((channel, lane, exchange))
+                guard case .valid(let offer) = ExceptionOfferWire.parse(bytes) else {
+                  offerShapeValid = false
+                  return .transportRefused
+                }
+                offerShapeValid = offerShapeValid
+                  && offer.exchange == exchange
+                  && offer.lane == lane
+                  && offer.threadKoid == 0x1111
+                  && offer.processKoid == 0x2222
+                return channel == 10 ? .answered(.unhandled) : .answered(.resumeThread)
+              })
+          }
+        }
+
+        #expect(outcome == .threadResumed(channel: 20))
+        #expect(attempts.map { $0.channel } == [10, 20])
+        #expect(attempts.map { $0.lane } == [
+          .thread(threadKoid: 0x1111), .process(processKoid: 0x2222),
+        ])
+        #expect(attempts.map { $0.exchange } == [1, 2])
+        #expect(offerShapeValid)
+        #expect(table.occupiedCount == 0)
+        #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.phase == .running)
+        #expect(lifecycle.isTerminated == false)
+      }
+    }
+  }
+}
+
+@Test func exchangeBackedPublicationRejectsCollectorISAMismatchBeforeOpeningAnExchange() throws {
+  try withExceptionLifecycle { lifecycle in
+    try withExceptionJobs { jobs in
+      #expect(startExceptionThread(&lifecycle, lifecycle.mainThread))
+      #expect(lifecycle.setThreadExceptionChannel(of: lifecycle.mainThread, to: 10) == true)
+      let vectorWords = [UInt64](
+        repeating: 0, count: PublicCrashRegisterShape.wordCount(for: .rv64))
+      let vector = vectorWords.withUnsafeBufferPointer { words in
+        PublicCrashRegisterVector(isa: .rv64, words: words)
+      }
+      guard let vector else {
+        Issue.record("rv64 public vector construction failed")
+        return
+      }
+
+      try withDeliveryExchangeTable { table in
+        var outputBytes = [UInt8](repeating: 0, count: 1_024)
+        var attempts = 0
+        let outcome = outputBytes.withUnsafeMutableBytes { output in
+          withExceptionMessage { message in
+            lifecycle.deliverExceptionWithExchangePublication(
+              message,
+              faulting: lifecycle.mainThread,
+              jobs: &jobs,
+              systemCrashHandler: nil,
+              exchangeTable: &table,
+              threadKoid: 0x1111,
+              processKoid: 0x2222,
+              resources: exceptionResources(),
+              registers: vector,
+              offerOutput: output,
+              recordCrashReport: { _ in false },
+              sendAndWait: { _, _, _, _, _ in
+                attempts += 1
+                return .answered(.resumeThread)
+              })
+          }
+        }
+
+        #expect(outcome == .invalidExceptionEvidence)
+        #expect(attempts == 0)
+        #expect(table.occupiedCount == 0)
+        guard case .opened(let token, let serial) = table.open(thread: 900, handler: 901)
+        else {
+          Issue.record("exchange opening after ISA refusal failed")
+          return
+        }
+        #expect(serial == 1)
+        #expect(table.close(token) == .closed(.pending))
+      }
     }
   }
 }
