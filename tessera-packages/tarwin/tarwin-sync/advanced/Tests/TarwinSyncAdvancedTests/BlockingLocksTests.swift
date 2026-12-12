@@ -1944,4 +1944,408 @@ final class BlockingLocksTests: XCTestCase {
     XCTAssertTrue(machine.edgeParks.isEmpty)
     XCTAssertEqual(fixture.queue.pointee.queuedCount(), 0)
   }
+
+  /// A scoped wait-queue wake publication pairs the body result with exact
+  /// FIFO wake evidence on normal return. The body runs before publication
+  /// and every woken waiter's frozen exact-ticket evidence reaches the
+  /// scheduler machine inside the publication edge before the result
+  /// escapes.
+  func testScopedWakeReturnsEvidenceAndExactFifoOrder() throws {
+    let fixture = try XCTUnwrap(WaitFixture())
+    var machine = BlockingMachine()
+    for thread in UInt64(1)...UInt64(3) {
+      XCTAssertNotNil(fixture.queue.prepare(thread: thread, context: 100 + thread))
+    }
+
+    // The machine is a class: a second reference is the same object without
+    // overlapping the inout access the publication edge uses.
+    let machineRead = machine
+    let result: BlockingScopedWakeResult<Int> = fixture.queue.withWakeBlocking(
+      count: 2, machine: &machine
+    ) {
+      XCTAssertTrue(machineRead.waitWakes.isEmpty)
+      XCTAssertEqual(fixture.queue.queuedCount(), 3)
+      return 17
+    }
+    guard case .woken(let value, count: let count) = consume result else {
+      return XCTFail("scoped wake did not preserve publication evidence")
+    }
+    XCTAssertEqual(value, 17)
+    XCTAssertEqual(count, 2)
+    XCTAssertEqual(machine.waitWakes.map(\.thread), [1, 2])
+    XCTAssertEqual(machine.waitWakes.map(\.context), [101, 102])
+    XCTAssertEqual(fixture.queue.queuedCount(), 1)
+  }
+
+  /// A scoped wake over an empty queue is the primitive's complete empty
+  /// publication: the body still runs exactly once and the zero count is
+  /// exact evidence. A caller-selected zero count is the primitive's valid
+  /// wake-nobody spelling, not a refusal, so the body runs once there too.
+  func testScopedWakeEmptyAndZeroCountAreExactEmptyPublications() throws {
+    let fixture = try XCTUnwrap(WaitFixture())
+    var machine = BlockingMachine()
+
+    var bodyRuns = 0
+    let empty: BlockingScopedWakeResult<Int> = fixture.queue.withWakeBlocking(
+      count: 1, machine: &machine
+    ) {
+      bodyRuns += 1
+      return 5
+    }
+    guard case .woken(let emptyValue, count: 0) = consume empty else {
+      return XCTFail("empty scoped wake was not exact zero evidence")
+    }
+    XCTAssertEqual(emptyValue, 5)
+
+    XCTAssertNotNil(fixture.queue.prepare(thread: 1, context: 101))
+    let zero: BlockingScopedWakeResult<Int> = fixture.queue.withWakeBlocking(
+      count: 0, machine: &machine
+    ) {
+      bodyRuns += 1
+      return 6
+    }
+    guard case .woken(let zeroValue, count: 0) = consume zero else {
+      return XCTFail("zero-count scoped wake was not exact zero evidence")
+    }
+    XCTAssertEqual(zeroValue, 6)
+    XCTAssertEqual(bodyRuns, 2)
+    XCTAssertTrue(machine.waitWakes.isEmpty)
+    XCTAssertEqual(fixture.queue.queuedCount(), 1)
+    XCTAssertEqual(fixture.queue.wakeBlocking(count: .max, machine: &machine), 1)
+  }
+
+  /// A throwing scoped producer still performs exactly one wake publication
+  /// before the error escapes: the parked owners are released whether the
+  /// fallible machine work succeeded or not, and no compensation edge exists.
+  func testScopedWakePublishesAcrossThrow() throws {
+    let fixture = try XCTUnwrap(WaitFixture())
+    var machine = BlockingMachine()
+    XCTAssertNotNil(fixture.queue.prepare(thread: 1, context: 101))
+    XCTAssertNotNil(fixture.queue.prepare(thread: 2, context: 102))
+
+    var bodyRuns = 0
+    do {
+      let throwing: BlockingScopedWakeResult<Int> = try fixture.queue.withWakeBlocking(
+        count: .max, machine: &machine
+      ) { () -> Int in
+        bodyRuns += 1
+        throw BlockingScopedFailure()
+      }
+      _ = consume throwing
+      XCTFail("throwing scoped wake returned normally")
+    } catch {
+      XCTAssertTrue(error is BlockingScopedFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(machine.waitWakes.map(\.thread), [1, 2])
+    XCTAssertEqual(fixture.queue.queuedCount(), 0)
+  }
+
+  /// The interrupt-safe scoped wake keeps the body outside the architecture
+  /// mask and uses one mask/restore pair for the complete queue-gated FIFO
+  /// drain, including in-gate scheduler forwarding.
+  func testScopedWakeInterruptsMasksQueueGateOnly() throws {
+    let fixture = try XCTUnwrap(WaitFixture())
+    var machine = BlockingMachine()
+    XCTAssertNotNil(fixture.queue.prepare(thread: 1, context: 101))
+
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 41
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    let result: BlockingScopedWakeResult<Int> = fixture.queue.withWakeBlockingInterrupts(
+      count: 1, machine: &machine, mask: mask, restore: restore
+    ) {
+      XCTAssertTrue(events.isEmpty)
+      return 6
+    }
+    guard case .woken(let value, count: 1) = consume result else {
+      return XCTFail("masked scoped wake did not preserve wake evidence")
+    }
+    XCTAssertEqual(value, 6)
+    XCTAssertEqual(events, ["mask", "restore:41"])
+    XCTAssertEqual(machine.waitWakes.map(\.thread), [1])
+    XCTAssertEqual(fixture.queue.queuedCount(), 0)
+  }
+
+  /// The interrupt-safe scoped wake publishes across a throw with the same
+  /// single mask/restore pair: the error escapes only after the exact FIFO
+  /// drain is complete.
+  func testScopedWakeInterruptsPublishesAcrossThrow() throws {
+    let fixture = try XCTUnwrap(WaitFixture())
+    var machine = BlockingMachine()
+    XCTAssertNotNil(fixture.queue.prepare(thread: 1, context: 101))
+
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 55
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    do {
+      let throwing: BlockingScopedWakeResult<Int> = try fixture.queue.withWakeBlockingInterrupts(
+        count: 1, machine: &machine, mask: mask, restore: restore
+      ) { () -> Int in
+        throw BlockingScopedFailure()
+      }
+      _ = consume throwing
+      XCTFail("throwing scoped interrupt wake returned normally")
+    } catch {
+      XCTAssertTrue(error is BlockingScopedFailure)
+    }
+    XCTAssertEqual(events, ["mask", "restore:55"])
+    XCTAssertEqual(machine.waitWakes.map(\.thread), [1])
+    XCTAssertEqual(fixture.queue.queuedCount(), 0)
+  }
+
+  /// A scoped edge wake publication pairs the body result with exact FIFO
+  /// evidence on normal return. Every woken waiter's frozen exact-ticket
+  /// evidence, including the caller-selected snapshot installed in the same
+  /// gate edge as its release, reaches the scheduler machine inside the
+  /// publication edge before the result escapes.
+  func testScopedEdgeWakeReturnsEvidenceAndExactFrozenSnapshot() throws {
+    let fixture = try XCTUnwrap(EdgeFixture())
+    var machine = BlockingMachine()
+    for thread in UInt64(1)...UInt64(2) {
+      guard case .queued = fixture.queue.pointee.prepare(
+        thread: thread, context: 100 + thread, sample: { nil })
+      else { return XCTFail("edge waiter \(thread) did not queue") }
+    }
+
+    let machineRead = machine
+    let result: BlockingScopedEdgeWakeResult<Int> = fixture.queue.pointee.withWakeBlocking(
+      count: 1, snapshot: 0xAB, machine: &machine
+    ) {
+      XCTAssertTrue(machineRead.edgeWakes.isEmpty)
+      XCTAssertEqual(fixture.queue.pointee.queuedCount(), 2)
+      return 17
+    }
+    guard case .woken(let value, count: let count) = consume result else {
+      return XCTFail("scoped edge wake did not preserve publication evidence")
+    }
+    XCTAssertEqual(value, 17)
+    XCTAssertEqual(count, 1)
+    XCTAssertEqual(machine.edgeWakes.map(\.thread), [1])
+    XCTAssertEqual(machine.edgeWakes.map(\.snapshot), [0xAB])
+    XCTAssertEqual(fixture.queue.pointee.queuedCount(), 1)
+  }
+
+  /// A scoped selector-matched publication wakes exactly the level-matched
+  /// waiters in FIFO order; unrelated selector bits yielding zero are exact
+  /// evidence rather than lost publication.
+  func testScopedEdgeWakeMatchingPublishesExactLevelMatches() throws {
+    let fixture = try XCTUnwrap(EdgeFixture())
+    var machine = BlockingMachine()
+    guard case .queued = fixture.queue.pointee.prepare(
+      thread: 1, context: 101, selector: 0x1, sample: { nil })
+    else { return XCTFail("first waiter did not queue") }
+    guard case .queued = fixture.queue.pointee.prepare(
+      thread: 2, context: 102, selector: 0x2, sample: { nil })
+    else { return XCTFail("second waiter did not queue") }
+    guard case .queued = fixture.queue.pointee.prepare(
+      thread: 3, context: 103, selector: 0x3, sample: { nil })
+    else { return XCTFail("third waiter did not queue") }
+
+    let result: BlockingScopedEdgeWakeResult<Int> =
+      fixture.queue.pointee.withWakeMatchingBlocking(
+        count: .max, bits: 0x1, snapshot: 0xF0, machine: &machine
+      ) { 23 }
+    guard case .woken(let value, count: 2) = consume result else {
+      return XCTFail("scoped matched edge wake did not preserve exact match evidence")
+    }
+    XCTAssertEqual(value, 23)
+    XCTAssertEqual(machine.edgeWakes.map(\.thread), [1, 3])
+    XCTAssertEqual(machine.edgeWakes.map(\.snapshot), [0xF0, 0xF0])
+    XCTAssertEqual(fixture.queue.pointee.queuedCount(), 1)
+
+    machine.edgeWakes.removeAll(keepingCapacity: true)
+    let unrelated: BlockingScopedEdgeWakeResult<Int> =
+      fixture.queue.pointee.withWakeMatchingBlocking(
+        count: .max, bits: 0x8, snapshot: 0xE0, machine: &machine
+      ) { 24 }
+    guard case .woken(let unrelatedValue, count: 0) = consume unrelated else {
+      return XCTFail("unrelated scoped matched wake was not exact zero evidence")
+    }
+    XCTAssertEqual(unrelatedValue, 24)
+    XCTAssertTrue(machine.edgeWakes.isEmpty)
+    XCTAssertEqual(fixture.queue.pointee.queuedCount(), 1)
+  }
+
+  /// A throwing scoped edge producer still performs exactly one publication
+  /// before the error escapes: the parked owners are released with their
+  /// frozen snapshots whether the fallible machine work succeeded or not.
+  func testScopedEdgeWakePublishesAcrossThrow() throws {
+    let fixture = try XCTUnwrap(EdgeFixture())
+    var machine = BlockingMachine()
+    guard case .queued = fixture.queue.pointee.prepare(
+      thread: 1, context: 101, sample: { nil })
+    else { return XCTFail("edge waiter did not queue") }
+
+    var bodyRuns = 0
+    do {
+      let throwing: BlockingScopedEdgeWakeResult<Int> =
+        try fixture.queue.pointee.withWakeBlocking(
+          count: 1, snapshot: 0xC0, machine: &machine
+        ) { () -> Int in
+          bodyRuns += 1
+          throw BlockingScopedFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped edge wake returned normally")
+    } catch {
+      XCTAssertTrue(error is BlockingScopedFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(machine.edgeWakes.map(\.thread), [1])
+    XCTAssertEqual(machine.edgeWakes.map(\.snapshot), [0xC0])
+    XCTAssertEqual(fixture.queue.pointee.queuedCount(), 0)
+  }
+
+  /// The interrupt-safe scoped edge wake keeps the body outside the
+  /// architecture mask and uses one mask/restore pair for the complete
+  /// queue-gated FIFO drain, including in-gate scheduler forwarding.
+  func testScopedEdgeWakeInterruptsMasksQueueGateOnly() throws {
+    let fixture = try XCTUnwrap(EdgeFixture())
+    var machine = BlockingMachine()
+    guard case .queued = fixture.queue.pointee.prepare(
+      thread: 1, context: 101, sample: { nil })
+    else { return XCTFail("edge waiter did not queue") }
+
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 41
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    let result: BlockingScopedEdgeWakeResult<Int> =
+      fixture.queue.pointee.withWakeBlockingInterrupts(
+        count: 1, snapshot: 0xAB, machine: &machine, mask: mask, restore: restore
+      ) {
+        XCTAssertTrue(events.isEmpty)
+        return 6
+      }
+    guard case .woken(let value, count: 1) = consume result else {
+      return XCTFail("masked scoped edge wake did not preserve wake evidence")
+    }
+    XCTAssertEqual(value, 6)
+    XCTAssertEqual(events, ["mask", "restore:41"])
+    XCTAssertEqual(machine.edgeWakes.map(\.thread), [1])
+    XCTAssertEqual(fixture.queue.pointee.queuedCount(), 0)
+  }
+
+  /// The interrupt-safe scoped matched wake publishes across a throw with
+  /// the same single mask/restore pair: the error escapes only after the
+  /// exact matched drain is complete.
+  func testScopedEdgeWakeMatchingInterruptsPublishesAcrossThrow() throws {
+    let fixture = try XCTUnwrap(EdgeFixture())
+    var machine = BlockingMachine()
+    guard case .queued = fixture.queue.pointee.prepare(
+      thread: 1, context: 101, selector: 0x1, sample: { nil })
+    else { return XCTFail("edge waiter did not queue") }
+
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 55
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    do {
+      let throwing: BlockingScopedEdgeWakeResult<Int> =
+        try fixture.queue.pointee.withWakeMatchingBlockingInterrupts(
+          count: .max, bits: 0x1, snapshot: 0xF0, machine: &machine,
+          mask: mask, restore: restore
+        ) { () -> Int in
+          throw BlockingScopedFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped interrupt matched wake returned normally")
+    } catch {
+      XCTAssertTrue(error is BlockingScopedFailure)
+    }
+    XCTAssertEqual(events, ["mask", "restore:55"])
+    XCTAssertEqual(machine.edgeWakes.map(\.thread), [1])
+    XCTAssertEqual(machine.edgeWakes.map(\.snapshot), [0xF0])
+    XCTAssertEqual(fixture.queue.pointee.queuedCount(), 0)
+  }
+
+  /// Scoped wake publication turnover at fixed scale: each iteration refills
+  /// the queue to capacity and drains it through one scoped wake-all, so the
+  /// measurement covers the complete body/publication edge rather than
+  /// queue operations alone.
+  func testScopedWakeBenchmarkAtScale() throws {
+    let count = 128
+    let fixture = try XCTUnwrap(WaitFixture(capacity: count))
+    var machine = BlockingMachine()
+
+    measure {
+      for index in 1...count {
+        let thread = UInt64(index)
+        XCTAssertNotNil(fixture.queue.prepare(thread: thread, context: 100 + thread))
+      }
+      let result: BlockingScopedWakeResult<Int> = fixture.queue.withWakeBlocking(
+        count: .max, machine: &machine
+      ) { 1 }
+      guard case .woken(_, count: let woken) = consume result else {
+        XCTFail("scoped wake did not complete")
+        return
+      }
+      XCTAssertEqual(woken, UInt32(count))
+      machine.waitWakes.removeAll(keepingCapacity: true)
+    }
+    XCTAssertEqual(fixture.queue.queuedCount(), 0)
+  }
+
+  /// Scoped edge wake publication turnover at fixed scale, same shape as the
+  /// bare queue benchmark but carrying the frozen snapshot publication.
+  func testScopedEdgeWakeBenchmarkAtScale() throws {
+    let count = 128
+    let fixture = try XCTUnwrap(EdgeFixture(capacity: count))
+    var machine = BlockingMachine()
+
+    measure {
+      for index in 1...count {
+        let thread = UInt64(index)
+        guard case .queued = fixture.queue.pointee.prepare(
+          thread: thread, context: 100 + thread, sample: { nil })
+        else {
+          XCTFail("edge waiter admission failed")
+          return
+        }
+      }
+      let result: BlockingScopedEdgeWakeResult<Int> = fixture.queue.pointee.withWakeBlocking(
+        count: .max, snapshot: 0xAB, machine: &machine
+      ) { 1 }
+      guard case .woken(_, count: let woken) = consume result else {
+        XCTFail("scoped edge wake did not complete")
+        return
+      }
+      XCTAssertEqual(woken, UInt32(count))
+      // Edge slots stay in their woken state until the owner consumes the
+      // completion; without consumption the fixed storage would be full on
+      // the next turnover exactly as the primitive's exactly-once evidence
+      // rule requires.
+      for wake in machine.edgeWakes {
+        guard case .consumed = fixture.queue.pointee.consumeWake(wake.ticket) else {
+          XCTFail("edge wake was not consumable exactly once")
+          return
+        }
+      }
+      machine.edgeWakes.removeAll(keepingCapacity: true)
+    }
+    XCTAssertEqual(fixture.queue.pointee.queuedCount(), 0)
+  }
 }

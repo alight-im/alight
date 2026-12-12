@@ -76,6 +76,32 @@ public enum BlockingScopedConditionResult<R: ~Copyable>: ~Copyable {
   case reacquireFailed(ConditionWaitOutcome, BlockingAcquireEnd)
 }
 
+/// Result of a scoped condition signal or broadcast publication section.
+/// The body is the fallible machine work whose completion publishes the
+/// wake; it runs exactly once for every entry-validated ownership proof.
+/// On normal return the body result is paired with the exact deferred
+/// publication evidence: `.woken` carries the count of queued waiters whose
+/// exact FIFO wake evidence reached the scheduler machine inside the
+/// publication edge before the result escaped. A zero count is the
+/// primitive's complete empty publication rather than an error, exactly as
+/// in `signalBlocking` and `broadcastBlocking` themselves. `.invalid` is
+/// upfront refusal that runs no body and mutates no queue state: the calling
+/// thread did not own the associated mutex at entry, so no publication this
+/// scope could perform would be valid — ownership does not depend on the
+/// body. When the body throws, the same publication still runs before the
+/// error escapes, but no result exists to carry its evidence.
+///
+/// This is completion assistance rather than admission: the caller retains
+/// the obligation to hold the mutex continuously across the whole section.
+/// A body that released or transferred that ownership would make the
+/// deferred publication's revalidation fail after the upfront proof; that
+/// contradiction is a violation of the scoped contract and traps rather
+/// than being reclassified as evidence.
+public enum BlockingScopedConditionSignalResult<R: ~Copyable>: ~Copyable {
+  case woken(R, count: UInt32)
+  case invalid
+}
+
 /// Scheduler boundary for a blocking condition variable. It is the union of
 /// the mutex and wait-queue machine contracts rather than a third scheduler
 /// primitive: mutex ownership handoff, wait readiness, parking and priority
@@ -1378,5 +1404,153 @@ public struct KernelCondition: ~Copyable {
     else { return .invalid }
     return .woken(queue.wakeBlockingInterrupts(
       pause: pause, count: .max, machine: &machine, mask: mask, restore: restore))
+  }
+
+  /// Run `body` as the work whose completion signals the oldest waiter, if
+  /// one is queued, and perform that publication before returning, including
+  /// when the body throws. Entry validates exactly the ownership question the
+  /// publication edge asks: a thread that does not own `mutex` can never
+  /// publish this signal, so the refusal is upfront `.invalid` evidence that
+  /// runs no body and mutates no queue state. Otherwise the body runs once
+  /// outside every primitive gate while the caller continues to own the
+  /// mutex, after which the scope performs exactly one mutex-validated
+  /// signal through the blocking adapter. Normal return pairs the body value
+  /// with the exact FIFO woken count; a zero count is the complete empty
+  /// publication of a signal that found no waiter, not an error. The caller
+  /// must hold the mutex continuously across the section: a publication that
+  /// reports `.invalid` after the proven entry ownership means the body
+  /// released or transferred the mutex inside the scope, which is a scoped
+  /// contract violation and traps rather than evidence.
+  @_semantics("tarwin.context.any")
+  public borrowing func withSignalBlocking<M: ConditionBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    mutex: borrowing KernelMutex,
+    thread: UInt64,
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedConditionSignalResult<R> {
+    guard thread != 0, mutex.currentOwner() == thread else { return .invalid }
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = signalBlocking(pause: pause, mutex: mutex, thread: thread, machine: &machine)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    switch signalBlocking(pause: pause, mutex: mutex, thread: thread, machine: &machine) {
+    case .woken(let count):
+      return .woken(value, count: count)
+    case .invalid:
+      preconditionFailure("scoped condition signal contradicted proven mutex ownership")
+    }
+  }
+
+  /// Interrupt-safe form of `withSignalBlocking`. The mask/restore pair
+  /// wraps only the queue-gated FIFO wake and its bounded in-gate scheduler
+  /// forwarding inside the deferred publication; the arbitrary caller body
+  /// is never architecture-masked.
+  @_semantics("tarwin.context.any")
+  public borrowing func withSignalBlockingInterrupts<M: ConditionBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    mutex: borrowing KernelMutex,
+    thread: UInt64,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedConditionSignalResult<R> {
+    guard thread != 0, mutex.currentOwner() == thread else { return .invalid }
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = signalBlockingInterrupts(
+          pause: pause, mutex: mutex, thread: thread,
+          machine: &machine, mask: mask, restore: restore)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    switch signalBlockingInterrupts(
+      pause: pause, mutex: mutex, thread: thread,
+      machine: &machine, mask: mask, restore: restore)
+    {
+    case .woken(let count):
+      return .woken(value, count: count)
+    case .invalid:
+      preconditionFailure("scoped condition signal contradicted proven mutex ownership")
+    }
+  }
+
+  /// Run `body` as the work whose completion broadcasts to every currently
+  /// queued waiter in FIFO order and perform that publication before
+  /// returning, including when the body throws. Admission, upfront refusal,
+  /// empty-publication evidence and the continuous-ownership contract are
+  /// exactly those of `withSignalBlocking`; the publication edge is the
+  /// primitive broadcast, so waiters admitted after the drain are not part
+  /// of this publication generation.
+  @_semantics("tarwin.context.any")
+  public borrowing func withBroadcastBlocking<M: ConditionBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    mutex: borrowing KernelMutex,
+    thread: UInt64,
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedConditionSignalResult<R> {
+    guard thread != 0, mutex.currentOwner() == thread else { return .invalid }
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = broadcastBlocking(pause: pause, mutex: mutex, thread: thread, machine: &machine)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    switch broadcastBlocking(pause: pause, mutex: mutex, thread: thread, machine: &machine) {
+    case .woken(let count):
+      return .woken(value, count: count)
+    case .invalid:
+      preconditionFailure("scoped condition broadcast contradicted proven mutex ownership")
+    }
+  }
+
+  /// Interrupt-safe form of `withBroadcastBlocking`. The mask/restore pair
+  /// wraps only the queue-gated FIFO drain and its bounded in-gate scheduler
+  /// forwarding inside the deferred publication; the arbitrary caller body
+  /// is never architecture-masked.
+  @_semantics("tarwin.context.any")
+  public borrowing func withBroadcastBlockingInterrupts<M: ConditionBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    mutex: borrowing KernelMutex,
+    thread: UInt64,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedConditionSignalResult<R> {
+    guard thread != 0, mutex.currentOwner() == thread else { return .invalid }
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = broadcastBlockingInterrupts(
+          pause: pause, mutex: mutex, thread: thread,
+          machine: &machine, mask: mask, restore: restore)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    switch broadcastBlockingInterrupts(
+      pause: pause, mutex: mutex, thread: thread,
+      machine: &machine, mask: mask, restore: restore)
+    {
+    case .woken(let count):
+      return .woken(value, count: count)
+    case .invalid:
+      preconditionFailure("scoped condition broadcast contradicted proven mutex ownership")
+    }
   }
 }

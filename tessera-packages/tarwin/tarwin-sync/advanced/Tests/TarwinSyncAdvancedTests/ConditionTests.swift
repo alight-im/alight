@@ -1507,6 +1507,325 @@ final class ConditionTests: XCTestCase {
     XCTAssertEqual(fixture.condition.queuedCount(), 0)
   }
 
+  /// Queue `count` waiters in FIFO order, each releasing the mutex after
+  /// admission, exactly as a real condition composition leaves them parked.
+  private func queueWaiters(
+    _ fixture: ConditionFixture,
+    count: Int,
+    base: Int = 1
+  ) {
+    for index in 0..<count {
+      let thread = UInt64(base + index)
+      let context = UInt64(1_000 + base + index)
+      XCTAssertTrue(fixture.acquire(thread: thread, context: context))
+      guard case .queued = fixture.condition.prepareForWait(
+        mutex: fixture.mutex, thread: thread, context: context)
+      else {
+        XCTFail("fixed waiter admission failed")
+        return
+      }
+      XCTAssertEqual(fixture.mutex.unlock(thread: thread), .unlocked)
+    }
+  }
+
+  /// A scoped signal publication pairs the body result with exact wake
+  /// evidence on normal return. The body runs before publication with the
+  /// mutex still owned, the oldest waiter's frozen wake evidence reaches the
+  /// scheduler machine inside the publication edge, and exactly one waiter
+  /// leaves the queue.
+  func testScopedSignalReturnsEvidenceAndExactFifoWake() throws {
+    let fixture = try fixture()
+    var machine = ConditionMachine()
+    queueWaiters(fixture, count: 2)
+    XCTAssertTrue(fixture.acquire(thread: 900, context: 900_001))
+
+    // The machine is a class: a second reference is the same object without
+    // overlapping the inout access the publication edge uses.
+    let machineRead = machine
+    let result: BlockingScopedConditionSignalResult<Int> =
+      fixture.condition.withSignalBlocking(
+        mutex: fixture.mutex, thread: 900, machine: &machine
+      ) {
+        XCTAssertTrue(machineRead.wakes.isEmpty)
+        XCTAssertEqual(fixture.condition.queuedCount(), 2)
+        return 17
+      }
+    guard case .woken(let value, count: let count) = consume result else {
+      return XCTFail("scoped condition signal did not preserve publication evidence")
+    }
+    XCTAssertEqual(value, 17)
+    XCTAssertEqual(count, 1)
+    XCTAssertEqual(machine.wakes.map(\.thread), [1])
+    XCTAssertEqual(machine.wakes.map(\.context), [1_001])
+    XCTAssertEqual(fixture.condition.queuedCount(), 1)
+    XCTAssertEqual(fixture.mutex.unlock(thread: 900), .unlocked)
+  }
+
+  /// A scoped signal over an empty queue is the primitive's complete empty
+  /// publication: the body still runs exactly once and the zero count is
+  /// exact evidence rather than an error.
+  func testScopedSignalEmptyQueueIsExactZeroEvidence() throws {
+    let fixture = try fixture()
+    var machine = ConditionMachine()
+    XCTAssertTrue(fixture.acquire(thread: 900, context: 900_001))
+
+    var bodyRuns = 0
+    let result: BlockingScopedConditionSignalResult<Int> =
+      fixture.condition.withSignalBlocking(
+        mutex: fixture.mutex, thread: 900, machine: &machine
+      ) {
+        bodyRuns += 1
+        return 5
+      }
+    guard case .woken(let value, count: 0) = consume result else {
+      return XCTFail("empty scoped condition signal was not exact zero evidence")
+    }
+    XCTAssertEqual(value, 5)
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertTrue(machine.wakes.isEmpty)
+    XCTAssertEqual(fixture.mutex.unlock(thread: 900), .unlocked)
+  }
+
+  /// A throwing scoped producer still performs exactly one signal before the
+  /// error escapes: the parked owner is released whether the fallible machine
+  /// work succeeded or not, and no compensation edge exists.
+  func testScopedSignalPublishesAcrossThrow() throws {
+    let fixture = try fixture()
+    var machine = ConditionMachine()
+    queueWaiters(fixture, count: 1)
+    XCTAssertTrue(fixture.acquire(thread: 900, context: 900_001))
+
+    var bodyRuns = 0
+    do {
+      let throwing: BlockingScopedConditionSignalResult<Int> =
+        try fixture.condition.withSignalBlocking(
+          mutex: fixture.mutex, thread: 900, machine: &machine
+        ) { () -> Int in
+          bodyRuns += 1
+          throw ScopedConditionFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped condition signal returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedConditionFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(machine.wakes.map(\.thread), [1])
+    XCTAssertEqual(fixture.condition.queuedCount(), 0)
+    XCTAssertEqual(fixture.mutex.unlock(thread: 900), .unlocked)
+  }
+
+  /// A thread that does not own the associated mutex at entry is upfront
+  /// `.invalid` refusal: ownership does not depend on the body, so no body
+  /// runs and no queue state is mutated.
+  func testScopedSignalNonOwnerRunsNoBodyAndMutatesNothing() throws {
+    let fixture = try fixture()
+    var machine = ConditionMachine()
+    queueWaiters(fixture, count: 1)
+    XCTAssertTrue(fixture.acquire(thread: 900, context: 900_001))
+
+    var bodyRuns = 0
+    let result: BlockingScopedConditionSignalResult<Int> =
+      fixture.condition.withSignalBlocking(
+        mutex: fixture.mutex, thread: 901, machine: &machine
+      ) {
+        bodyRuns += 1
+        return 3
+      }
+    guard case .invalid = consume result else {
+      return XCTFail("non-owner scoped condition signal was not refused upfront")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertTrue(machine.wakes.isEmpty)
+    XCTAssertEqual(fixture.condition.queuedCount(), 1)
+
+    // A zero thread identity is invalid for the same reason.
+    let zeroThread: BlockingScopedConditionSignalResult<Int> =
+      fixture.condition.withSignalBlocking(
+        mutex: fixture.mutex, thread: 0, machine: &machine
+      ) {
+        bodyRuns += 1
+        return 4
+      }
+    guard case .invalid = consume zeroThread else {
+      return XCTFail("zero-thread scoped condition signal was not refused upfront")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertEqual(fixture.mutex.unlock(thread: 900), .unlocked)
+  }
+
+  /// A scoped broadcast drains exactly the queued generation in FIFO order:
+  /// every woken count and scheduler ordering is exact publication evidence
+  /// carried beside the body result.
+  func testScopedBroadcastDrainsExactGenerationInFifoOrder() throws {
+    let count = 32
+    let fixture = try fixture(capacity: count)
+    var machine = ConditionMachine()
+    queueWaiters(fixture, count: count)
+    XCTAssertTrue(fixture.acquire(thread: 900, context: 900_001))
+
+    let result: BlockingScopedConditionSignalResult<Int> =
+      fixture.condition.withBroadcastBlocking(
+        mutex: fixture.mutex, thread: 900, machine: &machine
+      ) { 23 }
+    guard case .woken(let value, count: let woken) = consume result else {
+      return XCTFail("scoped condition broadcast did not preserve publication evidence")
+    }
+    XCTAssertEqual(value, 23)
+    XCTAssertEqual(woken, UInt32(count))
+    XCTAssertEqual(machine.wakes.map(\.thread), (1...count).map { UInt64($0) })
+    XCTAssertEqual(fixture.condition.queuedCount(), 0)
+    XCTAssertEqual(fixture.mutex.unlock(thread: 900), .unlocked)
+  }
+
+  /// The interrupt-safe scoped signal keeps the body outside the
+  /// architecture mask and uses one mask/restore pair for the complete
+  /// queue-gated publication edge, including in-gate scheduler forwarding.
+  func testScopedSignalInterruptsMasksQueueGateOnly() throws {
+    let fixture = try fixture()
+    var machine = ConditionMachine()
+    queueWaiters(fixture, count: 1)
+    XCTAssertTrue(fixture.acquire(thread: 900, context: 900_001))
+
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 41
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    let result: BlockingScopedConditionSignalResult<Int> =
+      fixture.condition.withSignalBlockingInterrupts(
+        mutex: fixture.mutex, thread: 900, machine: &machine,
+        mask: mask, restore: restore
+      ) {
+        XCTAssertTrue(events.isEmpty)
+        return 6
+      }
+    guard case .woken(let value, count: 1) = consume result else {
+      return XCTFail("masked scoped condition signal did not preserve wake evidence")
+    }
+    XCTAssertEqual(value, 6)
+    XCTAssertEqual(events, ["mask", "restore:41"])
+    XCTAssertEqual(machine.wakes.map(\.thread), [1])
+    XCTAssertEqual(fixture.condition.queuedCount(), 0)
+    XCTAssertEqual(fixture.mutex.unlock(thread: 900), .unlocked)
+  }
+
+  /// The interrupt-safe scoped broadcast publishes across a throw with the
+  /// same single mask/restore pair: the error escapes only after the exact
+  /// generation drain is complete.
+  func testScopedBroadcastInterruptsPublishesAcrossThrow() throws {
+    let count = 4
+    let fixture = try fixture(capacity: count)
+    var machine = ConditionMachine()
+    queueWaiters(fixture, count: count)
+    XCTAssertTrue(fixture.acquire(thread: 900, context: 900_001))
+
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 55
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    do {
+      let throwing: BlockingScopedConditionSignalResult<Int> =
+        try fixture.condition.withBroadcastBlockingInterrupts(
+          mutex: fixture.mutex, thread: 900, machine: &machine,
+          mask: mask, restore: restore
+        ) { () -> Int in
+          throw ScopedConditionFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped condition broadcast returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedConditionFailure)
+    }
+    XCTAssertEqual(events, ["mask", "restore:55"])
+    XCTAssertEqual(machine.wakes.map(\.thread), (1...count).map { UInt64($0) })
+    XCTAssertEqual(fixture.condition.queuedCount(), 0)
+    XCTAssertEqual(fixture.mutex.unlock(thread: 900), .unlocked)
+  }
+
+  /// Publication requires ownership, not waiter admission order: a scoped
+  /// signal whose body observes producer-side state before publishing still
+  /// wakes exactly the waiters that were queued before the publication edge,
+  /// never a waiter admitted by the body itself after admission closed.
+  func testScopedSignalPublicationIsOneAtomicEdge() throws {
+    let fixture = try fixture()
+    var machine = ConditionMachine()
+    queueWaiters(fixture, count: 2)
+    XCTAssertTrue(fixture.acquire(thread: 900, context: 900_001))
+
+    let machineRead = machine
+    let result: BlockingScopedConditionSignalResult<Int> =
+      fixture.condition.withSignalBlocking(
+        mutex: fixture.mutex, thread: 900, machine: &machine
+      ) {
+        // The body runs outside every gate but with the mutex owned, so no
+        // signal or broadcast can be published by a peer in between.
+        XCTAssertEqual(fixture.condition.queuedCount(), 2)
+        XCTAssertTrue(machineRead.wakes.isEmpty)
+        return 11
+      }
+    guard case .woken(_, count: 1) = consume result else {
+      return XCTFail("scoped signal did not publish exactly one wake")
+    }
+    // The second waiter is untouched and still consumable by a later
+    // publication edge.
+    XCTAssertEqual(fixture.condition.queuedCount(), 1)
+    XCTAssertEqual(
+      fixture.condition.signalBlocking(
+        mutex: fixture.mutex, thread: 900, machine: &machine),
+      .woken(1))
+    XCTAssertEqual(machine.wakes.map(\.thread), [1, 2])
+    XCTAssertEqual(fixture.condition.queuedCount(), 0)
+    XCTAssertEqual(fixture.mutex.unlock(thread: 900), .unlocked)
+  }
+
+  /// Scoped broadcast publication turnover at fixed scale: each iteration
+  /// refills the queue to capacity, then drains it through one scoped
+  /// broadcast whose body is measured as part of the complete
+  /// body/publication edge.
+  func testScopedBroadcastTurnoverBenchmarkAtScale() throws {
+    let count = 128
+    let fixture = try fixture(capacity: count)
+    var machine = ConditionMachine()
+
+    measure {
+      for index in 1...count {
+        let thread = UInt64(index)
+        let context = UInt64(2_000 + index)
+        XCTAssertTrue(fixture.acquire(thread: thread, context: context))
+        guard case .queued = fixture.condition.prepareForWait(
+          mutex: fixture.mutex, thread: thread, context: context)
+        else {
+          XCTFail("fixed waiter admission failed")
+          return
+        }
+        XCTAssertEqual(fixture.mutex.unlock(thread: thread), .unlocked)
+      }
+      XCTAssertTrue(fixture.acquire(thread: 900, context: 900_001))
+      let result: BlockingScopedConditionSignalResult<Int> =
+        fixture.condition.withBroadcastBlocking(
+          mutex: fixture.mutex, thread: 900, machine: &machine
+        ) { 1 }
+      guard case .woken(_, count: let woken) = consume result else {
+        XCTFail("scoped broadcast did not complete")
+        return
+      }
+      XCTAssertEqual(woken, UInt32(count))
+      machine.wakes.removeAll(keepingCapacity: true)
+      XCTAssertEqual(fixture.mutex.unlock(thread: 900), .unlocked)
+    }
+    XCTAssertEqual(fixture.condition.queuedCount(), 0)
+  }
+
   func testBroadcastTurnoverBenchmarkAtScale() throws {
     let count = 128
     let fixture = try fixture(capacity: count)

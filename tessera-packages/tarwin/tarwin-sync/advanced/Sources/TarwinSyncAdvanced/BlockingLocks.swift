@@ -267,6 +267,37 @@ public enum BlockingScopedEventSignalResult<R: ~Copyable>: ~Copyable {
   case alreadySignaled(R)
 }
 
+/// Result of a scoped wait-queue wake publication section. The body is the
+/// work whose completion wakes up to the caller-selected count of waiters
+/// in FIFO order; it runs exactly once in every case because the bare wake
+/// edge has no admission or refusal surface. `.woken` pairs the body result
+/// with the exact count of waiters whose frozen exact-ticket wake evidence
+/// reached the scheduler machine inside the publication edge before the
+/// result escaped. A zero count is exact evidence — the complete empty
+/// publication of a wake that found no waiter, or the primitive's valid
+/// wake-nobody spelling for a caller-selected zero count — never a refusal.
+/// When the body throws, the same publication still runs before the error
+/// escapes, but no result exists to carry its evidence.
+public enum BlockingScopedWakeResult<R: ~Copyable>: ~Copyable {
+  case woken(R, count: UInt32)
+}
+
+/// Result of a scoped edge-wait-queue wake publication section. The body is
+/// the work whose completion publishes one FIFO or selector-matched edge
+/// wake carrying its exact frozen snapshot; it runs exactly once in every
+/// case because the edge wake edge has no admission or refusal surface.
+/// `.woken` pairs the body result with the exact count of waiters whose
+/// frozen exact-ticket evidence — snapshot included — reached the scheduler
+/// machine inside the publication edge before the result escaped. A zero
+/// count is exact evidence: the complete empty publication of a wake that
+/// found no waiter, a wake-nobody caller-selected zero count, or a matched
+/// wake whose bits intersected no queued selector, never a refusal. When
+/// the body throws, the same publication still runs before the error
+/// escapes, but no result exists to carry its evidence.
+public enum BlockingScopedEdgeWakeResult<R: ~Copyable>: ~Copyable {
+  case woken(R, count: UInt32)
+}
+
 /// Completion of a blocking reusable-barrier arrival.
 public enum BlockingBarrierEnd: Equatable, Sendable {
   /// The caller's generation completed. This includes the final arrival,
@@ -1862,6 +1893,71 @@ extension KernelWaitQueue {
       ready: { wake in machine.wakeWait(wake) },
       mask: mask, restore: restore)
   }
+
+  /// Run `body` as the work whose completion wakes up to `count` waiters in
+  /// FIFO order and perform that publication before returning, including
+  /// when the body throws. The bare wait queue's wake edge has no admission
+  /// or refusal surface: there is no key, ownership or capacity question to
+  /// answer upfront, so the body always runs exactly once outside the queue
+  /// gate, after which the scope performs exactly one wake publication
+  /// through the blocking adapter. Normal return pairs the body value with
+  /// the exact FIFO woken count; a zero count is exact evidence — either
+  /// the complete empty publication of a wake that found no waiter, or the
+  /// caller-selected zero count, which the primitive treats as waking
+  /// nobody rather than invalid input, so the body still runs once and the
+  /// empty publication is never reclassified as a refusal. `UInt32.max`
+  /// remains the primitive's wake-all spelling. Every woken waiter's frozen
+  /// exact-ticket wake evidence reaches the same scheduler machine inside
+  /// the publication edge before the result escapes.
+  @_semantics("tarwin.context.any")
+  public borrowing func withWakeBlocking<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    count: UInt32,
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedWakeResult<R> {
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = wakeBlocking(pause: pause, count: count, machine: &machine)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    let woken = wakeBlocking(pause: pause, count: count, machine: &machine)
+    return .woken(value, count: woken)
+  }
+
+  /// Interrupt-safe form of `withWakeBlocking`. The mask/restore pair wraps
+  /// only the queue-gated FIFO drain and its bounded in-gate scheduler
+  /// forwarding inside the deferred publication; the arbitrary caller body
+  /// is never architecture-masked.
+  @_semantics("tarwin.context.any")
+  public borrowing func withWakeBlockingInterrupts<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    count: UInt32,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedWakeResult<R> {
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = wakeBlockingInterrupts(
+          pause: pause, count: count, machine: &machine,
+          mask: mask, restore: restore)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    let woken = wakeBlockingInterrupts(
+      pause: pause, count: count, machine: &machine,
+      mask: mask, restore: restore)
+    return .woken(value, count: woken)
+  }
 }
 
 extension KernelCompletion {
@@ -2384,6 +2480,138 @@ extension KernelEdgeWaitQueue {
       pause: pause, count: count, bits: bits, snapshot: snapshot,
       mask: mask, restore: restore,
       ready: { wake in machine.wakeEdgeWait(wake) })
+  }
+
+  /// Run `body` as the work whose completion publishes one FIFO edge wake
+  /// carrying the exact caller-selected frozen snapshot, and perform that
+  /// publication before returning, including when the body throws. The edge
+  /// wake edge has no admission or refusal surface: there is no key,
+  /// ownership or capacity question to answer upfront, so the body always
+  /// runs exactly once outside the queue gate, after which the scope
+  /// performs exactly one wake publication through the blocking adapter.
+  /// Normal return pairs the body value with the exact FIFO woken count; a
+  /// zero count is exact evidence — the complete empty publication of a
+  /// wake that found no waiter, or the primitive's valid wake-nobody
+  /// spelling for a caller-selected zero count — never a refusal. Every
+  /// woken waiter's frozen exact-ticket evidence, including the snapshot
+  /// installed in the same gate edge as its release, reaches the same
+  /// scheduler machine inside the publication edge before the result
+  /// escapes.
+  @_semantics("tarwin.context.any")
+  public borrowing func withWakeBlocking<M: EdgeWaitBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    count: UInt32,
+    snapshot: UInt64 = 0,
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedEdgeWakeResult<R> {
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = wakeBlocking(pause: pause, count: count, snapshot: snapshot, machine: &machine)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    let woken = wakeBlocking(pause: pause, count: count, snapshot: snapshot, machine: &machine)
+    return .woken(value, count: woken)
+  }
+
+  /// Interrupt-safe form of `withWakeBlocking`. The mask/restore pair wraps
+  /// only the queue-gated FIFO drain and its bounded in-gate scheduler
+  /// forwarding inside the deferred publication; the arbitrary caller body
+  /// is never architecture-masked.
+  @_semantics("tarwin.context.any")
+  public borrowing func withWakeBlockingInterrupts<M: EdgeWaitBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    count: UInt32,
+    snapshot: UInt64 = 0,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedEdgeWakeResult<R> {
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = wakeBlockingInterrupts(
+          pause: pause, count: count, snapshot: snapshot,
+          machine: &machine, mask: mask, restore: restore)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    let woken = wakeBlockingInterrupts(
+      pause: pause, count: count, snapshot: snapshot,
+      machine: &machine, mask: mask, restore: restore)
+    return .woken(value, count: woken)
+  }
+
+  /// Run `body` as the work whose completion publishes one selector-matched
+  /// edge wake and perform that publication before returning, including when
+  /// the body throws. Admission, empty-publication evidence and interrupt
+  /// masking are exactly those of `withWakeBlocking`; the publication edge is
+  /// the primitive selector-matched wake, so the exact count of woken
+  /// waiters is the count of level-matched waiters whose frozen publication
+  /// snapshots were installed in the same gate edge as their release, and
+  /// unrelated selector bits yielding zero are exact evidence rather than
+  /// lost publication.
+  @_semantics("tarwin.context.any")
+  public borrowing func withWakeMatchingBlocking<M: EdgeWaitBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    count: UInt32,
+    bits: UInt64,
+    snapshot: UInt64,
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedEdgeWakeResult<R> {
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = wakeMatchingBlocking(
+          pause: pause, count: count, bits: bits, snapshot: snapshot, machine: &machine)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    let woken = wakeMatchingBlocking(
+      pause: pause, count: count, bits: bits, snapshot: snapshot, machine: &machine)
+    return .woken(value, count: woken)
+  }
+
+  /// Interrupt-safe form of `withWakeMatchingBlocking`. The mask/restore
+  /// pair wraps only the queue-gated matched drain and its bounded in-gate
+  /// scheduler forwarding inside the deferred publication; the arbitrary
+  /// caller body is never architecture-masked.
+  @_semantics("tarwin.context.any")
+  public borrowing func withWakeMatchingBlockingInterrupts<M: EdgeWaitBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    count: UInt32,
+    bits: UInt64,
+    snapshot: UInt64,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedEdgeWakeResult<R> {
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = wakeMatchingBlockingInterrupts(
+          pause: pause, count: count, bits: bits, snapshot: snapshot,
+          machine: &machine, mask: mask, restore: restore)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    let woken = wakeMatchingBlockingInterrupts(
+      pause: pause, count: count, bits: bits, snapshot: snapshot,
+      machine: &machine, mask: mask, restore: restore)
+    return .woken(value, count: woken)
   }
 }
 
