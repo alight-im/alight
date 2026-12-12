@@ -128,9 +128,9 @@ func remoteProtocolAnswersLldbDiscoveryAndRegisterPackets() {
   var machine = Machine(registers: [0xab, 0xcd], memory: .init(repeating: 0, count: 256))
   let session = stoppedSession()
   var result = run("qSupported", &machine, session: session)
-  #expect(result.0 == .replied && unpack(result.1) == "PacketSize=1000;QListThreadsInStopReply+;vContSupported+")
+  #expect(result.0 == .replied && unpack(result.1) == "PacketSize=1000;QListThreadsInStopReply+;vContSupported+;qXfer:threads:read+")
   result = run("qSupported:xmlRegisters=aarch64;multiprocess+", &machine, session: session)
-  #expect(result.0 == .replied && unpack(result.1) == "PacketSize=1000;QListThreadsInStopReply+;vContSupported+")
+  #expect(result.0 == .replied && unpack(result.1) == "PacketSize=1000;QListThreadsInStopReply+;vContSupported+;qXfer:threads:read+")
   result = run("qSupportedX", &machine, session: session)
   #expect(result.0 == .replied && unpack(result.1) == "")
   result = run("qfThreadInfo", &machine, session: session)
@@ -206,7 +206,7 @@ func noAcknowledgeModeIsOfferedAndAcceptedOnlyOnAReliableTransport() {
     packetBytes("qSupported"), &machine, session: session, reliableTransport: true)
   #expect(
     result.0 == .replied
-      && unpack(result.1) == "PacketSize=1000;QListThreadsInStopReply+;vContSupported+;QStartNoAckMode+")
+      && unpack(result.1) == "PacketSize=1000;QListThreadsInStopReply+;vContSupported+;QStartNoAckMode+;qXfer:threads:read+")
 
   result = runBytes(packetBytes("QStartNoAckMode"), &machine, session: session)
   #expect(result.0 == .replied && unpack(result.1) == "")
@@ -225,7 +225,7 @@ func remoteProtocolAdvertisesAndTransfersTheComposedTargetDescriptionInChunks() 
   let xml = packetBytes(xmlText)
   let session = stoppedSession()
   var result = run("qSupported:xmlRegisters=aarch64", &machine, xml: xml, session: session)
-  #expect(unpack(result.1) == "PacketSize=1000;QListThreadsInStopReply+;qXfer:features:read+;vContSupported+")
+  #expect(unpack(result.1) == "PacketSize=1000;QListThreadsInStopReply+;qXfer:features:read+;vContSupported+;qXfer:threads:read+")
   result = run("qXfer:features:read:target.xml:0,8", &machine, xml: xml, session: session)
   #expect(result.0 == .replied && unpack(result.1) == "m" + String(xmlText.prefix(8)))
   result = run("qXfer:features:read:target.xml:8,100", &machine, xml: xml, session: session)
@@ -234,6 +234,107 @@ func remoteProtocolAdvertisesAndTransfersTheComposedTargetDescriptionInChunks() 
   #expect(result.0 == .replied && unpack(result.1) == "l")
   result = run("qXfer:features:read:target.xml:0,0", &machine, xml: xml, session: session)
   #expect(result.0 == .replied && unpack(result.1) == "")
+}
+
+@Test
+func remoteProtocolAdvertisesAndTransfersTheCanonicalThreadListXml() {
+  var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 16))
+  let session = stoppedSession()
+  let xmlText =
+    "<?xml version=\"1.0\"?><threads>"
+    + "<thread id=\"1\"/><thread id=\"2\"/><thread id=\"3\"/>"
+    + "</threads>"
+  let total = Int(xmlText.utf8.count)
+
+  var result = run("qSupported", &machine, session: session, threadCount: 3)
+  #expect(
+    result.0 == .replied
+      && unpack(result.1)
+        == "PacketSize=1000;QListThreadsInStopReply+;vContSupported+;qXfer:threads:read+")
+
+  result = run("qfThreadInfo", &machine, session: session, threadCount: 3)
+  #expect(unpack(result.1) == "m1,2,3")
+  result = run("qsThreadInfo", &machine, session: session, threadCount: 3)
+  #expect(unpack(result.1) == "l")
+  result = run("qXfer:threads:read::0,100", &machine, session: session, threadCount: 3)
+  #expect(result.0 == .replied && unpack(result.1) == "l" + xmlText)
+
+  // A chunk ending before the document end is explicitly more-data form; the
+  // final one-byte chunk carries the document's closing angle bracket.
+  result = run(
+    "qXfer:threads:read::0,\(String(total - 1, radix: 16))", &machine,
+    session: session, threadCount: 3)
+  #expect(unpack(result.1) == "m" + xmlText.prefix(total - 1))
+  result = run(
+    "qXfer:threads:read::\(String(total - 1, radix: 16)),10", &machine,
+    session: session, threadCount: 3)
+  #expect(unpack(result.1) == "l>")
+  result = run(
+    "qXfer:threads:read::\(String(total, radix: 16)),10", &machine,
+    session: session, threadCount: 3)
+  #expect(unpack(result.1) == "l")
+
+  // A nonempty annex, a zero length and trailing or missing fields are not
+  // the exact transfer packet. Invalid machine processor counts do not
+  // advertise or answer the document at all.
+  result = run("qXfer:threads:read:annex:0,10", &machine, session: session, threadCount: 3)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+  result = run("qXfer:threads:read::0,0", &machine, session: session, threadCount: 3)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+  result = run("qXfer:threads:read::0", &machine, session: session, threadCount: 3)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+  result = run("qXfer:threads:read::x,10", &machine, session: session, threadCount: 3)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+  result = run("qXfer:threads:read::0,10x", &machine, session: session, threadCount: 3)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+  result = run("qSupported", &machine, session: session, threadCount: 0)
+  #expect(unpack(result.1)?.contains("qXfer:threads:read+") == false)
+  result = run("qXfer:threads:read::0,10", &machine, session: session, threadCount: 0)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+  result = run("qXfer:threads:read::0,10", &machine, session: session, threadCount: 4_097)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+}
+
+@Test
+func threadListXmlUsesCanonicalHexadecimalProcessorIDsAtTheMachineBoundary() {
+  let count = debugThreadListXmlBytes(threadCount: 4_096)
+  #expect(count != nil)
+  var bytes: [UInt8] = []
+  walkDebugThreadListXml(threadCount: 4_096) { bytes.append($0) }
+  #expect(UInt64(bytes.count) == count)
+  let text = String(decoding: bytes, as: UTF8.self)
+  #expect(text.hasPrefix("<?xml version=\"1.0\"?><threads><thread id=\"1\"/>"))
+  #expect(text.hasSuffix("<thread id=\"fff\"/><thread id=\"1000\"/></threads>"))
+  #expect(text.contains("<thread id=\"0x1\"/>") == false)
+  #expect(text.contains("core=") == false)
+
+  // Reassemble the whole boundary-size document through the packet chunk
+  // contract. This exercises every `m` continuation rather than only the
+  // formatting walker: each nonempty chunk advances exactly its payload byte
+  // count, and the first `l` chunk completes the same canonical bytes.
+  var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 16))
+  let session = stoppedSession()
+  var transferred = ""
+  var offset: UInt64 = 0
+  var chunks = 0
+  while chunks < 512 {
+    let result = run(
+      "qXfer:threads:read::\(String(offset, radix: 16)),100", &machine,
+      session: session, threadCount: 4_096)
+    guard let payload = unpack(result.1), let marker = payload.first else {
+      Issue.record("thread-list chunk was not a complete packet")
+      return
+    }
+    transferred += String(payload.dropFirst())
+    chunks += 1
+    if marker == "l" { break }
+    #expect(marker == "m")
+    let advanced = UInt64(payload.count - 1)
+    #expect(advanced != 0)
+    offset += advanced
+  }
+  #expect(chunks < 512)
+  #expect(transferred == text)
 }
 
 @Test

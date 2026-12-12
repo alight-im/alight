@@ -33,16 +33,17 @@ public func armVirtualGICVMControlAdmitted(
 }
 
 /// Exact CPU-interface state of one stopped vCPU. `capabilities` is fixed
-/// machine-shape evidence. The two control values are mutable only through
-/// validating replacement operations because their representability depends
-/// on that evidence. The list-register and active-priority banks are values
-/// with their own fixed-capacity architectural mutation rules.
+/// machine-shape evidence. Control values and architectural banks are mutable
+/// only through operations on this value, so a bank captured for another
+/// machine shape can never be substituted behind the snapshot format's back.
+/// The bank operations themselves retain their architectural all-or-nothing
+/// and fixed-capacity rules.
 public struct ArmVirtualGICCpuInterfaceState: Equatable, Sendable {
   public let capabilities: ArmVirtualGICCapabilities
   public private(set) var vmControl: ArmVirtualGICVMControl
   public private(set) var hypervisorControl: ArmVirtualGICHypervisorControl
-  public var listRegisters: ArmVirtualGICListRegisterBank
-  public var activePriorities: ArmVirtualGICActivePriorities
+  public private(set) var listRegisters: ArmVirtualGICListRegisterBank
+  public private(set) var activePriorities: ArmVirtualGICActivePriorities
 
   /// Construct one coherent stopped-interface state. Every component must
   /// belong to the same capability shape. List registers and active
@@ -115,6 +116,82 @@ public struct ArmVirtualGICCpuInterfaceState: Equatable, Sendable {
     else { return false }
     hypervisorControl = hypervisorControl.replacingControlBits(controlWriteValue)
     return true
+  }
+
+  /// Write one architectural list register through this interface's own
+  /// machine shape. False leaves the bank untouched. Passing nil clears the
+  /// slot exactly; unimplemented slots and noncanonical interrupt state are
+  /// refused by the bank.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func writeListRegister(
+    _ index: Int, _ value: ArmVirtualGICListRegister?
+  ) -> Bool {
+    listRegisters.write(index, value)
+  }
+
+  /// Install one canonical interrupt in the first architecturally empty
+  /// implemented list register. The returned index is architectural state:
+  /// holes are never compacted behind hardware's back.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func installListRegisterFirstEmpty(
+    _ value: ArmVirtualGICListRegister
+  ) -> Int? {
+    listRegisters.installFirstEmpty(value)
+  }
+
+  /// Fold a complete raw machine list-register readback into this state
+  /// all-or-nothing. False means the readback was malformed or belonged to a
+  /// different machine shape and the existing bank is unchanged.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func foldRawMachineListRegisters(
+    _ rawRegisters: UnsafeBufferPointer<UInt64>
+  ) -> Bool {
+    unsafe listRegisters.foldRawMachineBank(rawRegisters)
+  }
+
+  /// Perform the architectural virtual-interrupt acknowledgement scan over
+  /// this coherent state. A spurious outcome performs no mutation; an
+  /// acknowledgement marks exactly one list register active and sets its
+  /// active-priority bit as one transition.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func acknowledgeVirtualInterrupt(
+    group1: Bool
+  ) -> ArmVirtualGICAcknowledgeOutcome {
+    armVirtualGICAcknowledge(
+      group1: group1, vmcr: vmControl,
+      listRegisters: &listRegisters, activePriorities: &activePriorities)
+  }
+
+  /// Perform the architectural virtual end-of-interrupt transition over the
+  /// list-register and active-priority halves of this state. The returned
+  /// outcome remains the exact evidence for any EOIcount maintenance
+  /// obligation: this helper does not invent a count update when the
+  /// architectural scan reports missing active evidence.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func endVirtualInterrupt(
+    group1: Bool, virtualInterruptID: UInt32
+  ) -> ArmVirtualGICEndOfInterruptOutcome {
+    armVirtualGICEndOfInterrupt(
+      group1: group1, virtualInterruptID: virtualInterruptID, vmcr: vmControl,
+      listRegisters: &listRegisters, activePriorities: &activePriorities)
+  }
+
+  /// Perform the separate virtual deactivation write over this state's list
+  /// registers. Active-priority state is deliberately untouched, exactly as
+  /// the architectural DIR operation requires.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func deactivateVirtualInterrupt(
+    _ virtualInterruptID: UInt32
+  ) -> ArmVirtualGICDeactivationOutcome {
+    armVirtualGICDeactivate(
+      virtualInterruptID: virtualInterruptID, vmcr: vmControl,
+      listRegisters: &listRegisters)
   }
 
   /// Fixed-width canonical image of the complete stopped CPU-interface
@@ -253,18 +330,40 @@ public struct ArmVirtualGICCpuInterfaceSnapshot: Equatable, Sendable {
     self.decodedState = decodedState
   }
 
-  /// Validate one fixed word buffer in transfer order. This is the boundary
-  /// a register-set implementation calls before pinning or publishing input;
-  /// malformed input is refused before any live vCPU object is entered.
+  /// Validate and copy one fixed word buffer in transfer order. This is the
+  /// boundary a register-set implementation calls before pinning or
+  /// publishing input: malformed input is refused before any live vCPU object
+  /// is entered, and successful input becomes one immutable canonical value.
   @_semantics("tarwin.context.any")
-  public static func valid(_ words: UnsafeBufferPointer<UInt64>) -> Bool {
+  public init?(words: UnsafeBufferPointer<UInt64>) {
     guard words.count == ArmVirtualGICCpuInterfaceSnapshotLayout.wordCount
-    else { return false }
+    else { return nil }
     var fixed = InlineArray<32, UInt64>(repeating: 0)
     for index in 0..<ArmVirtualGICCpuInterfaceSnapshotLayout.wordCount {
       unsafe fixed[index] = words[index]
     }
-    return decode(fixed) != nil
+    guard let decodedState = Self.decode(fixed) else { return nil }
+    self.words = fixed
+    self.decodedState = decodedState
+  }
+
+  /// Validate one fixed word buffer in transfer order without retaining it.
+  @_semantics("tarwin.context.any")
+  public static func valid(_ words: UnsafeBufferPointer<UInt64>) -> Bool {
+    unsafe Self(words: words) != nil
+  }
+
+  /// Copy the canonical thirty-two words into caller-owned transfer storage.
+  /// False for the wrong count; nothing is written in that case.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func copyWords(into output: UnsafeMutableBufferPointer<UInt64>) -> Bool {
+    guard output.count == ArmVirtualGICCpuInterfaceSnapshotLayout.wordCount
+    else { return false }
+    for index in 0..<ArmVirtualGICCpuInterfaceSnapshotLayout.wordCount {
+      unsafe output[index] = words[index]
+    }
+    return true
   }
 
   /// Restore the complete architectural interface state as a value. This is

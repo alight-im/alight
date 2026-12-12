@@ -232,7 +232,20 @@ private func corruptedVGICSnapshot(
     #expect(ArmVirtualGICCpuInterfaceSnapshot.valid(buffer))
     #expect(!ArmVirtualGICCpuInterfaceSnapshot.valid(
       UnsafeBufferPointer(rebasing: buffer.dropLast())))
+    let decoded = ArmVirtualGICCpuInterfaceSnapshot(words: buffer)
+    #expect(decoded?.restore() == state)
   }
+
+  var outgoing = [UInt64](repeating: 0, count: Layout.wordCount)
+  let copied = outgoing.withUnsafeMutableBufferPointer { state.snapshot.copyWords(into: $0) }
+  #expect(copied)
+  #expect(outgoing == transfer)
+  var shortOutput = [UInt64](repeating: 7, count: Layout.wordCount - 1)
+  let shortCopy = shortOutput.withUnsafeMutableBufferPointer {
+    state.snapshot.copyWords(into: $0)
+  }
+  #expect(!shortCopy)
+  #expect(shortOutput == [UInt64](repeating: 7, count: Layout.wordCount - 1))
 }
 
 @Test func virtualGICControlReplacementIsAtomicAndMachineShapeChecked() throws {
@@ -268,4 +281,63 @@ private func corruptedVGICSnapshot(
   let folded = ArmVirtualGICHypervisorControl(controlWriteValue: writeable, eoiCount: 9)
   #expect({ state.replaceHypervisorControl(folded) }())
   #expect(state.hypervisorControl.eoiCount == 9)
+}
+
+@Test func virtualGICCPUInterfaceStateMutatesOnlyThroughArchitecturalOperations() throws {
+  let capabilities = try #require(snapshotCapabilities())
+  var state = try #require(ArmVirtualGICCpuInterfaceState(
+    capabilities: capabilities,
+    vmControl: snapshotVMControl(),
+    hypervisorControl: snapshotHCR(),
+    listRegisters: ArmVirtualGICListRegisterBank(capabilities: capabilities),
+    activePriorities: ArmVirtualGICActivePriorities(capabilities: capabilities)))
+  let pending = try #require(ArmVirtualGICListRegister(
+    virtualInterruptID: 42, priority: 0x40, group1: false, state: .pending,
+    hardwareBackedPhysicalID: 42))
+
+  #expect({ state.installListRegisterFirstEmpty(pending) }() == 0)
+  #expect({ state.acknowledgeVirtualInterrupt(group1: false) }()
+    == .acknowledged(virtualInterruptID: 42, listRegister: 0, priority: 0x40))
+  #expect(state.listRegisters.register(0)?.state == .active)
+  #expect(state.activePriorities.highestActivePriority == 0x40)
+
+  #expect({ state.endVirtualInterrupt(group1: false, virtualInterruptID: 42) }()
+    == .priorityDropOnly(droppedPriority: 0x40, listRegister: 0))
+  #expect(state.activePriorities.isIdle)
+  #expect(state.listRegisters.register(0)?.state == .active)
+  #expect({ state.deactivateVirtualInterrupt(42) }()
+    == .deactivated(listRegister: 0, physicalInterruptID: 42))
+  #expect(state.listRegisters.register(0)?.state == .invalid)
+  #expect(state.listRegisters.register(0)?.physicalInterruptID == 42)
+
+  #expect({ state.writeListRegister(0, nil) }())
+  #expect(state.listRegisters.rawRegister(0) == 0)
+  #expect({ !state.writeListRegister(8, pending) }())
+  #expect({ state.installListRegisterFirstEmpty(pending) }() == 0)
+  let validated = try #require(ArmVirtualGICCpuInterfaceSnapshot(words: state.snapshot.words))
+  #expect(validated.restore() == state)
+}
+
+@Test func virtualGICCPUInterfaceStateMutationRefusalIsAtomic() throws {
+  let capabilities = try #require(snapshotCapabilities())
+  var state = try #require(ArmVirtualGICCpuInterfaceState(
+    capabilities: capabilities,
+    vmControl: snapshotVMControl(),
+    hypervisorControl: snapshotHCR(),
+    listRegisters: ArmVirtualGICListRegisterBank(capabilities: capabilities),
+    activePriorities: ArmVirtualGICActivePriorities(capabilities: capabilities)))
+  let original = state
+  let noncanonical = try #require(ArmVirtualGICListRegister(
+    virtualInterruptID: 42, priority: 0x41, group1: false, state: .pending))
+
+  #expect({ !state.writeListRegister(0, noncanonical) }())
+  #expect(state == original)
+  #expect({ state.installListRegisterFirstEmpty(noncanonical) }() == nil)
+  #expect(state == original)
+
+  var raw = [UInt64](repeating: 0, count: 16)
+  raw[0] = noncanonical.rawValue
+  let refused = raw.withUnsafeBufferPointer { state.foldRawMachineListRegisters($0) }
+  #expect(!refused)
+  #expect(state == original)
 }

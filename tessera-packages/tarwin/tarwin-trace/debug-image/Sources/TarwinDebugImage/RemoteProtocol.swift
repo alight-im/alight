@@ -107,7 +107,7 @@ func finishSimpleReply(_ kind: UInt8, _ send: (UInt8) -> Void) {
 
 func replyPacketSize(
   _ send: (UInt8) -> Void, targetXml: Bool, reliableTransport: Bool, memoryMap: Bool,
-  threadSuffix: Bool, listThreads: Bool
+  threadSuffix: Bool, listThreads: Bool, threads: Bool
 ) {
   // "PacketSize=1000" in hexadecimal, with target-description transfer only
   // when the verified composition actually supplied XML. The input reader
@@ -129,6 +129,10 @@ func replyPacketSize(
     59, 113, 88, 102, 101, 114, 58, 109, 101, 109, 111, 114, 121, 45, 109, 97, 112,
     58, 114, 101, 97, 100, 43,
   ]  // ;qXfer:memory-map:read+
+  let threadListXfer: InlineArray<20, UInt8> = [
+    59, 113, 88, 102, 101, 114, 58, 116, 104, 114, 101, 97, 100, 115, 58, 114,
+    101, 97, 100, 43,
+  ]  // ;qXfer:threads:read+
   var out = Reply()
   send(36)
   for i in 0..<15 { out.byte(bytes[i], send) }
@@ -138,6 +142,7 @@ func replyPacketSize(
   for i in 0..<16 { out.byte(vcont[i], send) }
   if reliableTransport { for i in 0..<17 { out.byte(noAcknowledge[i], send) } }
   if memoryMap { for i in 0..<23 { out.byte(memoryMapXfer[i], send) } }
+  if threads { for i in 0..<20 { out.byte(threadListXfer[i], send) } }
   out.finish(send)
 }
 
@@ -600,7 +605,8 @@ public func handleDebugPacket(
         regionCount: memoryMapRegionCount, region: memoryMapRegion) != nil,
       threadSuffix: threadRegisterByte != nil && setThreadRegisterByte != nil
         && threadCount >= 1 && threadCount <= 4096,
-      listThreads: debugStopThreadListFits(threadCount))
+      listThreads: debugStopThreadListFits(threadCount),
+      threads: debugThreadListXmlBytes(threadCount: threadCount) != nil)
     return .replied
   }
   if n == 22 && packetStartsWith(n, get, "QThreadSuffixSupported") {
@@ -722,6 +728,28 @@ public func handleDebugPacket(
       offset.value, length.value,
       regionCount: memoryMapRegionCount, region: memoryMapRegion, send)
     {
+      return .replied
+    }
+    finishSimpleReply(0, send)
+    return .replied
+  }
+  if n > 20 && command == 113 && get(1) == 88 && get(2) == 102 && get(3) == 101
+    && get(4) == 114 && get(5) == 58 && get(6) == 116 && get(7) == 104
+    && get(8) == 114 && get(9) == 101 && get(10) == 97 && get(11) == 100
+    && get(12) == 115 && get(13) == 58 && get(14) == 114 && get(15) == 101
+    && get(16) == 97 && get(17) == 100 && get(18) == 58 && get(19) == 58
+  {  // qXfer:threads:read::offset,length, with the empty annex
+    let offset = scanHex(n, get, 20)
+    if !offset.valid || offset.next >= n || get(offset.next) != 44 {
+      finishSimpleReply(0, send)
+      return .replied
+    }
+    let length = scanHex(n, get, offset.next + 1)
+    if !length.valid || length.next != n || length.value == 0 {
+      finishSimpleReply(0, send)
+      return .replied
+    }
+    if replyThreadListXml(offset.value, length.value, threadCount: threadCount, send) {
       return .replied
     }
     finishSimpleReply(0, send)

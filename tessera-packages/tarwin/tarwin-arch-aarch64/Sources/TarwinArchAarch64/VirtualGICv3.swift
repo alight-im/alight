@@ -1416,5 +1416,89 @@ public func armVirtualGICHypervisorControlAdmitted(
       ichWriteAPR(group1 ? 1 : 0, UInt64(index), UInt64(value))
       return true
     }
+
+    /// Capture the complete stopped CPU-interface state for one machine
+    /// shape. The caller must already serialize the stopped vCPU and own the
+    /// hypervisor registers on this CPU; the architecture supplies no atomic
+    /// multi-register sample. The machine's ICH_VTR evidence is reread and
+    /// must exactly equal the supplied shape before any payload register is
+    /// sampled. Nil means any register carried malformed or cross-shape
+    /// evidence, in which case no partial canonical state is manufactured.
+    @_semantics("tarwin.context.any")
+    public static func captureCpuInterfaceState(
+      capabilities: ArmVirtualGICCapabilities
+    ) -> ArmVirtualGICCpuInterfaceState? {
+      guard readCapabilities() == capabilities,
+        let vmControl = readVMControl(),
+        let hypervisorControl = readHypervisorControl(),
+        let listRegisters = readListRegisterBank(capabilities: capabilities),
+        let activePriorities = readActivePriorities(capabilities: capabilities)
+      else { return nil }
+      return ArmVirtualGICCpuInterfaceState(
+        capabilities: capabilities,
+        vmControl: vmControl,
+        hypervisorControl: hypervisorControl,
+        listRegisters: listRegisters,
+        activePriorities: activePriorities)
+    }
+
+    /// Capture the complete stopped CPU-interface state directly in the
+    /// canonical fixed-width snapshot format.
+    @_semantics("tarwin.context.any")
+    public static func captureCpuInterfaceSnapshot(
+      capabilities: ArmVirtualGICCapabilities
+    ) -> ArmVirtualGICCpuInterfaceSnapshot? {
+      guard let state = captureCpuInterfaceState(capabilities: capabilities)
+      else { return nil }
+      return state.snapshot
+    }
+
+    /// Publish one coherent stopped CPU-interface state and prove the exact
+    /// machine image by readback. The machine's ICH_VTR evidence must exactly
+    /// equal the state's fixed shape before the first payload write. Active-
+    /// priority and list-register payloads are installed before the VMCR/HCR
+    /// control images so the control halves are the last architectural state
+    /// to become visible. This ordering is not a residency or maintenance-
+    /// quiescence proof: the caller must stop the vCPU, own this CPU's
+    /// hypervisor registers and prevent entry or live maintenance delivery
+    /// for the whole transfer.
+    ///
+    /// False after validation means the machine rejected or failed to retain
+    /// part of the exact image. As with every multi-register publication the
+    /// transfer cannot be rolled back atomically, so the caller must treat the
+    /// vCPU's machine context as unenterable until it has repaired or
+    /// discarded that context.
+    @_semantics("tarwin.context.any")
+    @discardableResult
+    public static func publishCpuInterfaceState(
+      _ state: ArmVirtualGICCpuInterfaceState
+    ) -> Bool {
+      let capabilities = state.capabilities
+      guard readCapabilities() == capabilities,
+        armVirtualGICVMControlAdmitted(state.vmControl, capabilities: capabilities),
+        armVirtualGICHypervisorControlAdmitted(
+          controlWriteValue: state.hypervisorControl.controlWriteValue,
+          capabilities: capabilities)
+      else { return false }
+
+      writeActivePriorities(state.activePriorities)
+      writeListRegisterBank(state.listRegisters)
+      writeVMControl(state.vmControl)
+      writeHypervisorControl(state.hypervisorControl)
+      guard let readback = captureCpuInterfaceState(capabilities: capabilities)
+      else { return false }
+      return readback == state
+    }
+
+    /// Publish one already validated canonical snapshot. The image is
+    /// restored as one whole architectural value before the first machine
+    /// write; malformed input can therefore never produce a partial transfer.
+    @_semantics("tarwin.context.any")
+    @discardableResult
+    public static func publishCpuInterfaceSnapshot(
+      _ snapshot: ArmVirtualGICCpuInterfaceSnapshot
+    ) -> Bool {
+      publishCpuInterfaceState(snapshot.restore())
+    }
   }
 #endif
