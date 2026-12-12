@@ -93,12 +93,20 @@ library_sources() {
 }
 
 # build_library_modules: every module of $library_modules into $dir, the
-# gate module as the native image a Tarwin program links.
+# gate module as the native image a Tarwin program links. One module failing
+# must not hide whether the rest of the matrix compiles; the exact failing
+# target:module rows are left in built_module_failures and the result is
+# nonzero for callers that only need the pass/fail fact.
 build_library_modules() {
+    built_module_failures=
     for entry in $library_modules; do
         name=${entry%%:*}
+        echo "COMPILE $target:$name"
         # shellcheck disable=SC2046
-        compile -D TARWIN_NATIVE_IMAGE -module-name "$name" -emit-module \
-            -emit-module-path "$dir/$name.swiftmodule" $(library_sources "${entry#*:}")
+        if ! compile -D TARWIN_NATIVE_IMAGE -module-name "$name" -emit-module \
+            -emit-module-path "$dir/$name.swiftmodule" $(library_sources "${entry#*:}"); then
+            built_module_failures="$built_module_failures $target:$name"
+        fi
     done
+    [ -z "$built_module_failures" ]
 }

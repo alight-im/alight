@@ -77,6 +77,25 @@ private func parkOnceWaiter(
   }
 }
 
+private struct HostedOnceScopedFailure: Error {}
+
+private final class HostedOnceCounter: @unchecked Sendable {
+  private let lock = NSLock()
+  private var value = 0
+
+  func increment() {
+    lock.lock()
+    value += 1
+    lock.unlock()
+  }
+
+  func load() -> Int {
+    lock.lock()
+    defer { lock.unlock() }
+    return value
+  }
+}
+
 final class HostedOnceEvidenceTests: XCTestCase {
   /// Abandoning a retryable attempt hands execution to the oldest parked
   /// waiter inside the same gate edge. That waiter's wake kind is execution
@@ -267,5 +286,154 @@ final class HostedOnceEvidenceTests: XCTestCase {
     XCTAssertEqual(fixture.once.begin(thread: 2, context: 21, precedence: 1), .execute)
     XCTAssertEqual(fixture.once.finishBlocking(thread: 2, machine: &machine), .completed(woken: 0))
     XCTAssertEqual(fixture.once.begin(thread: 3, context: 31, precedence: 1), .complete)
+  }
+
+  /// The bound scoped form supplies only identity. Without a live host-thread
+  /// binding it answers nil before touching the once: no executor is admitted
+  /// and the initialization body is never invoked.
+  func testScopedOnceCurrentThreadUnboundDoesNotTouchPrimitive() throws {
+    let fixture = try XCTUnwrap(HostedOnce())
+    let machine = HostedBlockingMachine()
+    var bodyCount = 0
+
+    XCTAssertNil(
+      fixture.executeCurrentThreadBlocking(
+        context: 900, precedence: 4, machine: machine
+      ) {
+        bodyCount += 1
+      })
+    XCTAssertEqual(bodyCount, 0)
+    XCTAssertFalse(fixture.once.isComplete())
+  }
+
+  /// A bound scoped execution runs the body once and publishes permanent
+  /// completion before returning. Re-entering from the same bound thread then
+  /// observes completion rather than executing a second body.
+  func testScopedOnceCurrentThreadBoundExecutionPublishesCompletion() throws {
+    let fixture = try XCTUnwrap(HostedOnce())
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(90))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+    var bodyCount = 0
+
+    XCTAssertEqual(
+      fixture.executeCurrentThreadBlocking(
+        context: 900, precedence: 4, machine: machine
+      ) {
+        bodyCount += 1
+      },
+      .executed)
+    XCTAssertEqual(bodyCount, 1)
+    XCTAssertTrue(fixture.once.isComplete())
+
+    XCTAssertEqual(
+      fixture.executeCurrentThreadBlocking(
+        context: 900, precedence: 4, machine: machine
+      ) {
+        bodyCount += 1
+      },
+      .complete)
+    XCTAssertEqual(bodyCount, 1)
+  }
+
+  /// The hosted interrupt form inherits the primitive boundary exactly:
+  /// admission and completion publication are masked state mutations, while
+  /// the arbitrary initialization body runs outside the architecture mask.
+  func testScopedOnceCurrentThreadInterruptsMaskGateEdgesButNotBody() throws {
+    let fixture = try XCTUnwrap(HostedOnce())
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(91))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+    var depth = 0
+    var events: [String] = []
+    func mask() -> UInt64 {
+      depth += 1
+      events.append("mask")
+      return 42
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore\(token)")
+      depth -= 1
+    }
+
+    XCTAssertEqual(
+      fixture.executeCurrentThreadBlockingInterrupts(
+        context: 910, precedence: 4, machine: machine,
+        mask: mask, restore: restore
+      ) {
+        events.append("body")
+        XCTAssertEqual(depth, 0)
+      },
+      .executed)
+    XCTAssertEqual(events, ["mask", "restore42", "body", "mask", "restore42"])
+    XCTAssertEqual(depth, 0)
+    XCTAssertTrue(fixture.once.isComplete())
+  }
+
+  /// A real host-thread executor that throws does not strand a parked peer.
+  /// Abandonment is published before the error escapes the first scoped call;
+  /// the oldest bound waiter resumes with executor duty, runs its body once
+  /// and publishes completion. Neither body runs a second time.
+  func testScopedOnceCurrentThreadThrowingExecutorHandsRetryToParkedBoundWaiter() throws {
+    let fixture = try XCTUnwrap(HostedOnce())
+    let machine = HostedBlockingMachine()
+    let firstStarted = DispatchSemaphore(value: 0)
+    let allowThrow = DispatchSemaphore(value: 0)
+    let firstBodyCount = HostedOnceCounter()
+    let inheritedBodyCount = HostedOnceCounter()
+
+    let first = runOnceAsync { () -> String in
+      XCTAssertTrue(machine.bindCurrentThread(92))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      do {
+        _ = try fixture.executeCurrentThreadBlocking(
+          context: 920, precedence: 4, machine: machine
+        ) {
+          firstBodyCount.increment()
+          firstStarted.signal()
+          _ = allowThrow.wait(timeout: .now() + 2)
+          throw HostedOnceScopedFailure()
+        }
+        return "missing error"
+      } catch {
+        return error is HostedOnceScopedFailure ? "failure" : "wrong error"
+      }
+    }
+
+    guard firstStarted.wait(timeout: .now() + 2) == .success else {
+      return XCTFail("first scoped executor did not enter its body")
+    }
+
+    let second = runOnceAsync { () -> BlockingOnceExecutionResult? in
+      XCTAssertTrue(machine.bindCurrentThread(93))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      return fixture.executeCurrentThreadBlocking(
+        context: 930, precedence: 5, machine: machine
+      ) {
+        inheritedBodyCount.increment()
+      }
+    }
+
+    XCTAssertTrue(waitForOnceCondition { machine.isParked(thread: 93) })
+    allowThrow.signal()
+
+    XCTAssertEqual(finishOnce(first), "failure")
+    XCTAssertEqual(finishOnce(second), .executed)
+    XCTAssertEqual(firstBodyCount.load(), 1)
+    XCTAssertEqual(inheritedBodyCount.load(), 1)
+    XCTAssertTrue(fixture.once.isComplete())
+    XCTAssertEqual(machine.parkedThreadCount, 0)
+
+    XCTAssertTrue(machine.bindCurrentThread(94))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+    var observerBodyCount = 0
+    XCTAssertEqual(
+      fixture.executeCurrentThreadBlocking(
+        context: 940, precedence: 1, machine: machine
+      ) {
+        observerBodyCount += 1
+      },
+      .complete)
+    XCTAssertEqual(observerBodyCount, 0)
   }
 }

@@ -1,5 +1,6 @@
 import Synchronization
 import TarwinProbe
+import TarwinSecurity
 import TarwinProbeSecurity
 
 // Device-key probe authentication at the kernel composition boundary
@@ -136,6 +137,15 @@ private func probeVerificationBufferDisjoint(
     first.baseAddress, UInt64(first.count), second.baseAddress, UInt64(second.count))
 }
 
+@unsafe
+@inline(__always)
+private func probeVerificationBufferDisjointWork(
+  _ buffer: UnsafeRawBufferPointer, _ workBase: UnsafeRawPointer?, _ workBytes: UInt64
+) -> Bool {
+  unsafe probeVerificationStorageDisjoint(
+    buffer.baseAddress, UInt64(buffer.count), workBase, workBytes)
+}
+
 public enum ProbeImageVerification: Equatable, Sendable {
   case authentic(ProbeBuildIdentifier)
   /// The image or detached signature extent is malformed or larger than the
@@ -187,7 +197,7 @@ public struct ProbeSignatureVerifier<Trust: ProbeVerificationTrust>: ~Copyable {
   /// The fixed number of `Int32` lanes consumed by the ML-DSA-65 half of one
   /// probe verification. It is exposed as composition evidence so boot memory
   /// does not duplicate this private algorithm constant by hand.
-  public static var workElementCount: Int { 2048 }
+  public static var workElementCount: Int { mldsa65VerificationWorkCount }
 
   /// Bytes of scratch needed for images up to `imageBytes`, the exact
   /// canonical domain/length/image signing input.
@@ -195,10 +205,12 @@ public struct ProbeSignatureVerifier<Trust: ProbeVerificationTrust>: ~Copyable {
     probeSigningInputBytes(imageBytes)
   }
 
-  /// `scratch` and `work` are pinned kernel memory disjoint from every image,
-  /// signature and key buffer. They must stay untouched by everything else
-  /// for the verifier's life. Nil when they cannot hold one largest image or
-  /// the trust source's keys are not the hybrid device key sizes.
+  /// `scratch` and `work` are pinned kernel memory. During verification the
+  /// resident image, detached signature, two public-key extents, canonical-input
+  /// scratch and work lanes must be pairwise byte-disjoint; the workspace itself
+  /// must stay untouched by everything else for the verifier's life. Nil when
+  /// they cannot hold one largest image or the trust source's keys are not the
+  /// hybrid device key sizes.
   public init?(
     trust: Trust, maximumImageBytes: UInt64,
     scratch: UnsafeMutableRawBufferPointer,
@@ -210,7 +222,7 @@ public struct ProbeSignatureVerifier<Trust: ProbeVerificationTrust>: ~Copyable {
       UInt64(scratch.count) >= scratchBytes,
       work.count >= Self.workElementCount,
       unsafe trust.probeEd25519PublicKey().count == 32,
-      unsafe trust.probeMLDSA65PublicKey().count == 1952
+      unsafe trust.probeMLDSA65PublicKey().count == mldsa65PublicKeyByteCount
     else { return nil }
     self.trust = trust
     self.maximumImageBytes = maximumImageBytes
@@ -221,7 +233,10 @@ public struct ProbeSignatureVerifier<Trust: ProbeVerificationTrust>: ~Copyable {
   /// Verify the detached hybrid device-key signature over exactly `image`.
   /// The image bytes are read only from the caller's immutable pinned buffer;
   /// the canonical signing-input copy is built in the fixed scratch and never
-  /// escapes. Revocation and train admission are evaluated as one atomic
+  /// escapes. Every pair of image, signature, public-key, scratch and work
+  /// extents is proved byte-disjoint before the build identifier is digested,
+  /// so a malformed overlap writes nothing and reaches neither cryptographic
+  /// primitive. Revocation and train admission are evaluated as one atomic
   /// publication snapshot before the cryptographic precheck and again after
   /// the long hybrid verification, so a train update during cryptography
   /// cannot leave a newly revoked build admitted.
@@ -250,14 +265,34 @@ public struct ProbeSignatureVerifier<Trust: ProbeVerificationTrust>: ~Copyable {
       UInt64(imageCount) <= maximumImageBytes,
       UInt64(signatureCount) == ProbeDeviceSignatureLayout.bytes,
       ed25519KeyCount == 32,
-      mldsa65KeyCount == 1952,
+      mldsa65KeyCount == mldsa65PublicKeyByteCount,
       !workByteCount.overflow,
+      // Verification storage is a pairwise-exclusive system, not merely a
+      // rule that the image does not overlap each other object. Canonicalization
+      // writes scratch while both cryptographic primitives read their keys and
+      // detached signature, and ML-DSA owns its work lanes; an overlap between
+      // any pair can therefore rewrite evidence or intermediate state even when
+      // the image itself is disjoint from everything.
       unsafe probeVerificationBufferDisjoint(image, signature),
       unsafe probeVerificationBufferDisjoint(image, ed25519Key),
       unsafe probeVerificationBufferDisjoint(image, mldsa65Key),
       unsafe probeVerificationBufferDisjoint(image, UnsafeRawBufferPointer(scratch)),
-      unsafe probeVerificationStorageDisjoint(
-        image.baseAddress, UInt64(imageCount), workBase, workByteCount.partialValue)
+      unsafe probeVerificationBufferDisjointWork(
+        image, workBase, workByteCount.partialValue),
+      unsafe probeVerificationBufferDisjoint(signature, ed25519Key),
+      unsafe probeVerificationBufferDisjoint(signature, mldsa65Key),
+      unsafe probeVerificationBufferDisjoint(signature, UnsafeRawBufferPointer(scratch)),
+      unsafe probeVerificationBufferDisjointWork(
+        signature, workBase, workByteCount.partialValue),
+      unsafe probeVerificationBufferDisjoint(ed25519Key, mldsa65Key),
+      unsafe probeVerificationBufferDisjoint(ed25519Key, UnsafeRawBufferPointer(scratch)),
+      unsafe probeVerificationBufferDisjointWork(
+        ed25519Key, workBase, workByteCount.partialValue),
+      unsafe probeVerificationBufferDisjoint(mldsa65Key, UnsafeRawBufferPointer(scratch)),
+      unsafe probeVerificationBufferDisjointWork(
+        mldsa65Key, workBase, workByteCount.partialValue),
+      unsafe probeVerificationBufferDisjointWork(
+        UnsafeRawBufferPointer(scratch), workBase, workByteCount.partialValue)
     else { return .malformedInput }
 
     var digestScratch = ProbeBlake3Scratch()

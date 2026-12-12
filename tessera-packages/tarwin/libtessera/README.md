@@ -408,16 +408,26 @@ second thread replaces.
 
 compiles every method of the surface to machine code for the gate a native
 image has (`NativeHardwareGate`), as Embedded Swift with `-no-allocations`.
-It also assembles the counter and thread-pointer routines for each target,
-requires exactly one counter instruction in the counter routine and links
-both with the library. Every assembler, compiler, linker and object-tool
-invocation of the embedded compile and target probe is one machine-wide
-compile-queue admission through the conformance harness's compile boundary;
-when the enclosing platform gate already holds that admission, the scripts use
-the real toolchain directly rather than nesting a queue wait.
+Each target first compiles an empty Embedded Swift source as toolchain
+preflight; failure there is missing harness equipment rather than a
+LibTessera regression. The gate then attempts every target/module row even
+after a failure and reports the exact failing `target:module` rows, so one
+row cannot hide the rest of the matrix. Implementation rows from targets
+whose preflights pass remain failures even when another target's equipment
+is missing. It also assembles the counter and
+thread-pointer routines for each target, requires exactly one counter
+instruction in the counter routine and links both with the library. Every
+assembler, compiler, linker and object-tool invocation of the embedded
+compile and target probe is one machine-wide compile-queue admission through
+the conformance harness's compile boundary; when the enclosing platform gate
+already holds that admission, the scripts use the real toolchain directly
+rather than nesting a queue wait.
 `Tests/CompileQueueProbe/run.sh` proves LibTessera's entry point uses that
 boundary with fake tools, including harness toolchain identity,
 outer-admission behavior and missing-queue refusal.
+`Tests/EmbeddedMatrixProbe/run.sh` uses fake toolchains to prove the compile
+gate's row reporting, independent target matrices and preflight
+classification without depending on the host's Embedded Swift equipment.
 
     Tests/TargetProbe/run.sh [aarch64|x64|rv64 ...]
 

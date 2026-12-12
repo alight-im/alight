@@ -180,7 +180,7 @@ private func admission(
   let wideASID = try admissionSystemCapabilities(asidBits: 16)
   #expect(try admission(systemCapabilities: wideASID) == nil)
   let wideMachine = try admissionMachine(asid16: true)
-  #expect(try admission(systemCapabilities: wideASID, machine: wideMachine) != nil)
+  #expect(try admission(machine: wideMachine, systemCapabilities: wideASID) != nil)
 }
 
 @Test func guestRunAdmissionRejectsHardwareUpdateWithoutMachineEvidence() throws {

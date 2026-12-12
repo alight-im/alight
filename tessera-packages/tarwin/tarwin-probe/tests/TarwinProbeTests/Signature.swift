@@ -70,6 +70,24 @@ private func hybridResult(
   }
 }
 
+@Test func probeByteStorageDisjointnessIsEndExclusiveAndRejectsOverflow() {
+  let sixteen = UnsafeRawPointer(bitPattern: 16)
+  let twenty = UnsafeRawPointer(bitPattern: 20)
+  let twentyFour = UnsafeRawPointer(bitPattern: 24)
+  #expect(probeByteStorageDisjoint(sixteen, 4, twenty, 4))
+  #expect(probeByteStorageDisjoint(twenty, 4, sixteen, 4))
+  #expect(!probeByteStorageDisjoint(sixteen, 5, twenty, 4))
+  #expect(!probeByteStorageDisjoint(sixteen, 4, nil, 4))
+  #expect(!probeByteStorageDisjoint(sixteen, 0, twenty, 4))
+
+  // An end that cannot be represented is not treated as disjoint by wrap:
+  // storage [UInt.max - 1, UInt.max + 1) would occupy two bytes but its
+  // half-open end overflows the machine word.
+  let high = UnsafeRawPointer(bitPattern: UInt.max - 1)
+  #expect(!probeByteStorageDisjoint(high, 2, twentyFour, 4))
+  #expect(!probeByteStorageDisjoint(twentyFour, 4, high, 2))
+}
+
 @Test func hybridProbeVerificationBindsExactInputAndSignatureHalves() {
   let image: [UInt8] = [1, 2, 3, 4, 5]
   let edKey = [UInt8](repeating: 0x11, count: 32)
@@ -243,6 +261,111 @@ private func hybridResult(
   }
   #expect(workOverlapResult == .invalid)
   #expect(cryptoCalls == 0)
+}
+
+@Test func hybridProbeVerificationRejectsAliasedIndependentInputs() {
+  let image: [UInt8] = [1]
+  var scratch = [UInt8](
+    repeating: 0, count: Int(probeSigningInputBytes(UInt64(image.count))!))
+  var work = [Int32](repeating: 0, count: 2048)
+  let sizes = [
+    Int(ProbeDeviceSignatureLayout.bytes),
+    32,
+    1952,
+  ]
+  let labels = ["signature", "ed25519 key", "ML-DSA-65 key"]
+  let spacing = 4096
+  var cryptoCalls = 0
+  let edVerify: (UnsafeRawBufferPointer, UnsafeRawBufferPointer, UnsafeRawBufferPointer) -> Bool = {
+    _, _, _ in
+    cryptoCalls += 1
+    return true
+  }
+  let mlVerify: (
+    UnsafeRawBufferPointer, UnsafeRawBufferPointer, UnsafeRawBufferPointer,
+    UnsafeRawBufferPointer, UnsafeMutableBufferPointer<Int32>
+  ) -> Bool = { _, _, _, _, _ in
+    cryptoCalls += 1
+    return true
+  }
+
+  for pair in [(0, 1), (0, 2), (1, 2)] {
+    let storageBytes = spacing * sizes.count
+    let base = UnsafeMutableRawPointer.allocate(byteCount: storageBytes, alignment: 16)
+    base.initializeMemory(as: UInt8.self, repeating: 0, count: storageBytes)
+    defer { base.deallocate() }
+    var positions = [0, spacing, 2 * spacing]
+    positions[pair.1] = positions[pair.0] + 1
+    let buffers = positions.enumerated().map { index, offset in
+      UnsafeRawBufferPointer(start: base + offset, count: sizes[index])
+    }
+    for index in scratch.indices { scratch[index] = 0xa5 }
+    for index in work.indices { work[index] = 0x5a5a5a5a }
+    scratch.withUnsafeMutableBytes { scratch in
+      work.withUnsafeMutableBufferPointer { work in
+        let result = verifyProbeDeviceSignatureHybrid(
+          imageLength: UInt64(image.count), imageByte: { image[Int($0)] },
+          signature: buffers[0], ed25519Key: buffers[1], mldsa65Key: buffers[2],
+          thisDevice: true, revoked: false, scratch: scratch, work: work,
+          edVerify: edVerify, mlVerify: mlVerify)
+        #expect(
+          result == .invalid,
+          "\(labels[pair.0]) aliasing \(labels[pair.1]) reached \(result)")
+        #expect(
+          scratch.allSatisfy { $0 == 0xa5 },
+          "\(labels[pair.0]) aliasing \(labels[pair.1]) rewrote canonical-input scratch")
+      }
+    }
+    #expect(
+      work.allSatisfy { $0 == 0x5a5a5a5a },
+      "\(labels[pair.0]) aliasing \(labels[pair.1]) rewrote ML-DSA work")
+  }
+  #expect(cryptoCalls == 0)
+}
+
+@Test func hybridProbeVerificationAcceptsExactlyAdjacentIndependentInputs() {
+  let image: [UInt8] = [1]
+  let signatureBytes = Int(ProbeDeviceSignatureLayout.bytes)
+  let edBytes = 32
+  let mlBytes = 1952
+  let totalBytes = signatureBytes + edBytes + mlBytes
+  let base = UnsafeMutableRawPointer.allocate(byteCount: totalBytes, alignment: 16)
+  defer { base.deallocate() }
+  let immutableStorage = UnsafeMutableRawBufferPointer(start: base, count: totalBytes)
+  for index in 0..<totalBytes {
+    immutableStorage[index] = UInt8(truncatingIfNeeded: 19 &+ index &* 31)
+  }
+
+  // End-exclusive ranges may touch. The detached signature ends exactly where
+  // the Ed25519 key begins, and that key ends exactly where the ML-DSA-65 key
+  // begins; none of those facts makes either independent input alias another.
+  let signature = UnsafeRawBufferPointer(start: base, count: signatureBytes)
+  let edKey = UnsafeRawBufferPointer(start: base + signatureBytes, count: edBytes)
+  let mlKey = UnsafeRawBufferPointer(start: base + signatureBytes + edBytes, count: mlBytes)
+  var scratch = [UInt8](
+    repeating: 0, count: Int(probeSigningInputBytes(UInt64(image.count))!))
+  var work = [Int32](repeating: 0, count: 2048)
+  var cryptoCalls = 0
+  let result = scratch.withUnsafeMutableBytes { scratch in
+    work.withUnsafeMutableBufferPointer { work in
+      verifyProbeDeviceSignatureHybrid(
+        imageLength: UInt64(image.count), imageByte: { image[Int($0)] },
+        signature: signature, ed25519Key: edKey, mldsa65Key: mlKey,
+        thisDevice: true, revoked: false, scratch: scratch, work: work,
+        edVerify: { key, signature, message in
+          cryptoCalls += 1
+          return key.count == edBytes && signature.count == 64
+            && message.count == image.count + 30
+        },
+        mlVerify: { key, message, context, signature, work in
+          cryptoCalls += 1
+          return key.count == mlBytes && message.count == image.count + 30
+            && context.count == 0 && signature.count == 3309 && work.count >= 2048
+        })
+    }
+  }
+  #expect(result == .valid)
+  #expect(cryptoCalls == 2)
 }
 
 @Test func productionProbeSignatureVerificationRejectsAWellFormedButWrongSignature() {

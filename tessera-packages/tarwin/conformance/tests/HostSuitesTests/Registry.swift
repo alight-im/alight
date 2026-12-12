@@ -615,7 +615,7 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
     "harness.process-control", "harness.qemu-matrix", "harness.qemu-suite-adapter",
     "harness.spec-audit-foundation-verification", "harness.spec-audit-systems-verification",
     "harness.validation-documentation-verification", "harness.compile-queue",
-    "harness.libtessera-compile-queue",
+    "harness.libtessera-compile-queue", "harness.libtessera-embedded-matrix",
   ]
   #expect(ids.map { hostWiringProjection($0, root: root) } == [
     ["harness.acceptance", "swift-test", "harness", "conformance", "AcceptanceTests", "", "", "", "present"],
@@ -646,6 +646,10 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
     [
       "harness.libtessera-compile-queue", "script", "harness",
       "libtessera/Tests/CompileQueueProbe", "run.sh", "", "", "", "present",
+    ],
+    [
+      "harness.libtessera-embedded-matrix", "script", "harness",
+      "libtessera/Tests/EmbeddedMatrixProbe", "run.sh", "", "", "", "present",
     ],
   ])
   #expect(Set(hostSuiteEntries(suite: "harness").map(\.id)) == Set(ids))
@@ -943,10 +947,18 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
   #expect(embedded.contains(". \"$tests/compile-queue.sh\""))
   #expect(embedded.components(separatedBy: "libtessera_compile ").count - 1 == 1)
   #expect(embedded.contains("libtessera_compile \"$swiftc\" -target \"$target\""))
+  #expect(embedded.contains("COMPILE $target:$name"))
+  #expect(embedded.contains("built_module_failures=\"$built_module_failures $target:$name\""))
+  #expect(embedded.contains("[ -z \"$built_module_failures\" ]"))
 
   let embeddedCheck = try String(
     contentsOf: root.appendingPathComponent("libtessera/Tests/check-embedded.sh"), encoding: .utf8)
   #expect(embeddedCheck.components(separatedBy: "libtessera_compile ").count - 1 == 7)
+  #expect(embeddedCheck.contains("PREFLIGHT $target:embedded-preflight"))
+  #expect(embeddedCheck.contains("preflight_failures=\"$preflight_failures $target:embedded-preflight\""))
+  #expect(embeddedCheck.contains("LibTessera Embedded Swift preflight FAILED for:$preflight_failures"))
+  #expect(embeddedCheck.contains("LibTessera Embedded Swift compile FAILED for:$failures"))
+  #expect(embeddedCheck.contains("exit 2"))
   #expect(!embeddedCheck.contains("nice -n 10 \"$clang\""))
   #expect(!embeddedCheck.contains("\n    \"$lld\" "))
   #expect(!embeddedCheck.contains("\n    \"$nm\" "))
@@ -973,6 +985,30 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
     "TARWIN_SWIFTQ was not honoured",
     "missing swiftq exited",
     "missing-equipment refusal passed",
+  ] {
+    #expect(probe.contains(needle), Comment(rawValue: needle))
+  }
+}
+
+@Test func libtesseraEmbeddedMatrixProbeIsCompleteHarnessEvidence() throws {
+  let root = tarwinRoot()
+  let entry = try #require(hostSuiteEntry(id: "harness.libtessera-embedded-matrix"))
+  #expect(
+    entry.suite == "harness" && entry.packagePath == "libtessera/Tests/EmbeddedMatrixProbe"
+      && entry.filter == "run.sh" && entry.relatedCases.isEmpty && entry.requirements.isEmpty)
+  let probe = try String(
+    contentsOf: root.appendingPathComponent("libtessera/Tests/EmbeddedMatrixProbe/run.sh"),
+    encoding: .utf8)
+  for needle in [
+    "SWIFTQ_HELD=yes",
+    "FAIL_COMPILE_ROWS=",
+    "did not continue its compile matrix",
+    "an independent rv64 row was reported as a failure",
+    "x64 source rows ran after their preflight failure",
+    "mixed preflight and compile failures exited",
+    "the mixed run did not report the implementation row",
+    "LibTessera Embedded Swift preflight FAILED for:",
+    "target:module rows, independent targets and preflight classification passed",
   ] {
     #expect(probe.contains(needle), Comment(rawValue: needle))
   }

@@ -45,14 +45,25 @@ func verifyProbeDeviceSignatureHybrid(
   var workBase: UnsafeRawPointer?
   if let base = work.baseAddress { workBase = UnsafeRawPointer(base) }
   guard signature.count == Int(ProbeDeviceSignatureLayout.bytes),
-    ed25519Key.count == 32, mldsa65Key.count == 1952, work.count >= 2048,
+    ed25519Key.count == 32, mldsa65Key.count == mldsa65PublicKeyByteCount,
+    work.count >= mldsa65VerificationWorkCount,
     !workBytes.overflow,
     let messageBytes = probeSigningInputBytes(imageLength),
     messageBytes <= UInt64(scratch.count), scratch.baseAddress != nil,
-    // Mutable verification storage must not rewrite any immutable input, and
+    // The detached signature and the two key halves are independent immutable
+    // inputs. Mutable verification storage must not rewrite any of them, and
     // the message workspace must not rewrite the primitive workspace. The
     // image itself is exposed only by an accessor, so physical image memory
     // remains pinned disjoint by the composition behind that abstraction.
+    probeByteStorageDisjoint(
+      signature.baseAddress, UInt64(signature.count),
+      ed25519Key.baseAddress, UInt64(ed25519Key.count)),
+    probeByteStorageDisjoint(
+      signature.baseAddress, UInt64(signature.count),
+      mldsa65Key.baseAddress, UInt64(mldsa65Key.count)),
+    probeByteStorageDisjoint(
+      ed25519Key.baseAddress, UInt64(ed25519Key.count),
+      mldsa65Key.baseAddress, UInt64(mldsa65Key.count)),
     probeByteStorageDisjoint(
       scratch.baseAddress, UInt64(scratch.count),
       signature.baseAddress, UInt64(signature.count)),
@@ -81,7 +92,8 @@ func verifyProbeDeviceSignatureHybrid(
   // Build the contiguous input required by the cryptographic primitives in
   // caller-pinned scratch. Disjointness is proven above, so creating that
   // input cannot rewrite the signature, either trusted public key or the
-  // primitive work buffer. No heap or probe-writable memory is involved.
+  // primitive work buffer, and no immutable input aliases another. No heap or
+  // probe-writable memory is involved.
   var index: UInt64 = 0
   while index < messageBytes {
     scratch[Int(index)] = probeSigningInputByte(

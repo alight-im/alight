@@ -2416,7 +2416,7 @@ private let flashTestRegions: [(start: UInt64, length: UInt64, type: DebugMemory
 
 @Test
 func flashCommandsAreUnsupportedWithoutBothCompositionAccessors() {
-  var machine = FlashMachine()
+  let machine = FlashMachine()
   let session = stoppedSession()
   // No accessors: the whole feature is absent and every flash packet is the
   // protocol's unsupported empty reply, exactly like any unimplemented
@@ -2441,7 +2441,7 @@ func flashCommandsAreUnsupportedWithoutBothCompositionAccessors() {
 
 @Test
 func flashDoneAnswersExactlyWhenTheFeatureExists() {
-  var machine = FlashMachine()
+  let machine = FlashMachine()
   let session = stoppedSession()
   let result = runFlash(
     "vFlashDone", session: session, regions: flashTestRegions, machine: machine)
@@ -2454,7 +2454,7 @@ func flashDoneAnswersExactlyWhenTheFeatureExists() {
 
 @Test
 func flashEraseRunsOnlyInsideMapProvenFlash() {
-  var machine = FlashMachine()
+  let machine = FlashMachine()
   let session = stoppedSession()
   // A whole valid flash range erases exactly once with the packet's exact
   // numbers, including across abutting flash regions, which are one
@@ -2506,7 +2506,7 @@ func flashEraseRunsOnlyInsideMapProvenFlash() {
 
 @Test
 func flashEraseMalformedFieldsAndMachineFailureAreExactErrors() {
-  var machine = FlashMachine()
+  let machine = FlashMachine()
   let session = stoppedSession()
   var result = runFlash(
     "vFlashErase:80000000", session: session, regions: flashTestRegions, machine: machine)
@@ -2532,7 +2532,7 @@ func flashEraseMalformedFieldsAndMachineFailureAreExactErrors() {
 
 @Test
 func flashWriteProgramsAscendingBytesInsideProvenFlash() {
-  var machine = FlashMachine()
+  let machine = FlashMachine()
   let session = stoppedSession()
   // Two binary bytes program in ascending order through the composition
   // accessor. The binary payload is already unescaped by the packet reader.

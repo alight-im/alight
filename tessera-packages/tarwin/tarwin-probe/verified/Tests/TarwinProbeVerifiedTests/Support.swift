@@ -104,13 +104,16 @@ func canonicalProbeImage(
   train: ProbeTrainVersion = verifiedTestTrain,
   hardening: UInt64 = verifiedTestHardening,
   cost: UInt64 = 1000,
-  maps: [ProbeMapShape] = []
+  maps: [ProbeMapShape] = [],
+  architecture: ProbeArchitecture = .x64,
+  text: [UInt8]? = nil
 ) -> [UInt8]? {
+  let text = text ?? verifiedX64Text
   let manifestLength = ProbeManifestLayout.headerBytes
     + UInt64(maps.count) * ProbeManifestLayout.mapBytes
   var manifest = [UInt8](repeating: 0, count: Int(manifestLength))
   guard encodeProbeManifest(
-    hook: hook, hookIdentifier: hookIdentifier, architecture: .x64,
+    hook: hook, hookIdentifier: hookIdentifier, architecture: architecture,
     train: train, hardening: hardening, worstCaseCost: cost,
     mapCount: UInt64(maps.count),
     map: { index in index < UInt64(maps.count) ? maps[Int(index)] : nil },
@@ -123,9 +126,9 @@ func canonicalProbeImage(
 
   var output = [UInt8](repeating: 0, count: 8192)
   let imageBytes = emitProbeELFImage(
-    architecture: .x64,
-    codeBytes: UInt64(verifiedX64Text.count),
-    codeByte: { verifiedX64Text[Int($0)] },
+    architecture: architecture,
+    codeBytes: UInt64(text.count),
+    codeByte: { text[Int($0)] },
     entryOffset: 0,
     elfFlags: 0,
     manifestBytes: UInt64(manifest.count),

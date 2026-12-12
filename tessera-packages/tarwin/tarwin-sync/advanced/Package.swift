@@ -6,7 +6,9 @@ import PackageDescription
 // handling, mutex/condition-variable composition, fixed-storage counting
 // semaphores, reusable fixed-party barriers, dynamically registered phase
 // barriers, countdown latches, dynamically counted work groups, resettable
-// events, exactly-once initialization, fixed lock-free word rings, bounded
+// events, exactly-once initialization including scoped scheduler-boundary
+// execution whose throwing attempts are abandoned before their error escapes,
+// fixed lock-free word rings, bounded
 // blocking word queues with atomic caller-sized transfer batches, scoped
 // sleeping mutex and reader-writer critical sections that release exact
 // ownership across normal or throwing return, including scoped continuous

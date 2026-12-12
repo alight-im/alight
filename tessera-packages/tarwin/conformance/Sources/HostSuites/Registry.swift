@@ -287,6 +287,9 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     script: "harness.libtessera-compile-queue", suite: "harness",
     path: "libtessera/Tests/CompileQueueProbe/run.sh", relatedCases: []),
   HostSuiteEntry(
+    script: "harness.libtessera-embedded-matrix", suite: "harness",
+    path: "libtessera/Tests/EmbeddedMatrixProbe/run.sh", relatedCases: []),
+  HostSuiteEntry(
     "conformance.objects", suite: "objects-ipc", package: "conformance",
     filter: "ObjectConformanceTests", relatedCases: objectCases),
   HostSuiteEntry(
@@ -743,6 +746,10 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     "fuzz.probe-verifier", suite: "probes", package: "conformance/fuzz",
     filter: "ProbeVerifierFuzzTests",
     relatedCases: ["probes.verifier-positive", "probes.verifier-negative"]),
+  HostSuiteEntry(
+    "fuzz.probe-verified-admission", suite: "probes", package: "conformance/fuzz",
+    filter: "ProbeVerifiedAdmissionFuzzTests",
+    relatedCases: ["probes.verifier-positive", "probes.verifier-negative", "probes.signed-native"]),
   HostSuiteEntry(
     "fuzz.boot", suite: "boot-update", package: "conformance/fuzz", filter: "BootFuzzTests",
     relatedCases: ["boot.ab-fallback", "boot.rollback"]),

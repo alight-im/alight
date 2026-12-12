@@ -755,6 +755,23 @@ public enum BlockingOnceEnd: Equatable, Sendable {
   case invalid
 }
 
+/// Completion of one scoped initialization execution. `.executed` means this
+/// call owned the executor duty, ran its initialization body exactly once and
+/// published permanent completion before returning. `.complete` means the
+/// initialization was already or became complete without this call running a
+/// body. Timeout, cancellation, fixed-capacity and identity evidence preserve
+/// the underlying blocking admission exactly and mean no body ran in this
+/// call. A body error is not one of these cases: the attempt is abandoned
+/// first and the body's exact error then escapes.
+public enum BlockingOnceExecutionResult: Equatable, Sendable {
+  case executed
+  case complete
+  case timeout
+  case cancelled
+  case full
+  case invalid
+}
+
 /// Scheduler boundary for blocking `KernelOnce` admission. The same machine
 /// rules as the other blocking adapters apply: park is thread-context work,
 /// the primitive resolves timeout against grant after the machine resumes,
@@ -966,5 +983,139 @@ extension KernelOnce {
       pause: pause, thread: thread, mask: mask, restore: restore)
     if case .handedOff(let wake) = result { machine.wakeOnce(wake) }
     return result
+  }
+
+  /// Execute one complete initialization attempt as a scoped scheduler-boundary
+  /// composition. Admission is exactly `beginBlocking`: immediate executors,
+  /// waiters whose completion grants win, and waiters whose execution handoff
+  /// wins all preserve their existing evidence. Only `.execute` enters the
+  /// body. The body runs outside every primitive queue gate; the state
+  /// machine itself still contains no initialization policy.
+  ///
+  /// A body that returns normally is publication authority: completion is
+  /// finished and all frozen waiter wakes are routed through the machine
+  /// before `.executed` returns. A throwing body is a retryable uncommitted
+  /// attempt by contract. Its abandonment is published before the same error
+  /// escapes, so the oldest queued waiter can already have inherited executor
+  /// duty; exactly-once success is still not complete until some executor's
+  /// body returns normally. The body must therefore roll back or never commit
+  /// every partial initialization edge before throwing. Finish or abandonment
+  /// evidence contradicting the executor duty proven by admission is primitive
+  /// ownership corruption rather than initialization evidence and traps.
+  @_semantics("tarwin.context.any")
+  public borrowing func executeBlocking<M: OnceBlockingMachine>(
+    thread: UInt64,
+    context: UInt64,
+    precedence: UInt32,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: inout M,
+    _ body: () throws -> Void
+  ) rethrows -> BlockingOnceExecutionResult {
+    switch beginBlocking(
+      thread: thread, context: context, precedence: precedence,
+      pause: pause, deadline: deadline, machine: &machine)
+    {
+    case .execute:
+      break
+    case .complete:
+      return .complete
+    case .timeout:
+      return .timeout
+    case .cancelled:
+      return .cancelled
+    case .full:
+      return .full
+    case .invalid:
+      return .invalid
+    }
+
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        switch abandonBlocking(thread: thread, pause: pause, machine: &machine) {
+        case .idle, .handedOff:
+          break
+        case .invalid:
+          preconditionFailure("scoped once abandonment contradicted proven executor ownership")
+        }
+      }
+    }
+    try body()
+    bodySucceeded = true
+
+    switch finishBlocking(thread: thread, pause: pause, machine: &machine) {
+    case .completed:
+      return .executed
+    case .invalid:
+      preconditionFailure("scoped once completion contradicted proven executor ownership")
+    }
+  }
+
+  /// Interrupt-safe form of `executeBlocking`. Admission, cancellation
+  /// resolution, completion publication and retryable abandonment use the
+  /// primitive's masked gate forms, but the scheduler park and the caller's
+  /// initialization body remain outside the architecture mask. Masking an
+  /// arbitrary initialization body would export unbounded nonblocking work
+  /// into interrupt latency and is not needed for primitive state integrity:
+  /// executor ownership is thread-context duty, while interrupt-driven wake
+  /// or cancellation operations serialize only through the masked gate edges.
+  @_semantics("tarwin.context.any")
+  public borrowing func executeBlockingInterrupts<M: OnceBlockingMachine>(
+    thread: UInt64,
+    context: UInt64,
+    precedence: UInt32,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> Void
+  ) rethrows -> BlockingOnceExecutionResult {
+    switch beginBlockingInterrupts(
+      thread: thread, context: context, precedence: precedence,
+      pause: pause, deadline: deadline, machine: &machine,
+      mask: mask, restore: restore)
+    {
+    case .execute:
+      break
+    case .complete:
+      return .complete
+    case .timeout:
+      return .timeout
+    case .cancelled:
+      return .cancelled
+    case .full:
+      return .full
+    case .invalid:
+      return .invalid
+    }
+
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        switch abandonBlockingInterrupts(
+          thread: thread, pause: pause, machine: &machine,
+          mask: mask, restore: restore)
+        {
+        case .idle, .handedOff:
+          break
+        case .invalid:
+          preconditionFailure("scoped once abandonment contradicted proven executor ownership")
+        }
+      }
+    }
+    try body()
+    bodySucceeded = true
+
+    switch finishBlockingInterrupts(
+      thread: thread, pause: pause, machine: &machine,
+      mask: mask, restore: restore)
+    {
+    case .completed:
+      return .executed
+    case .invalid:
+      preconditionFailure("scoped once completion contradicted proven executor ownership")
+    }
   }
 }

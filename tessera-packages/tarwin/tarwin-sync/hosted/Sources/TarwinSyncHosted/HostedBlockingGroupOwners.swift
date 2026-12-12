@@ -110,6 +110,50 @@ extension HostedOnce {
       thread: thread, pause: pause, machine: &boundary,
       mask: mask, restore: restore)
   }
+
+  /// Execute one scoped initialization attempt through the calling thread's
+  /// machine binding. The primitive composition preserves immediate executor,
+  /// inherited executor, completion observer, timeout, cancellation,
+  /// capacity and identity evidence exactly; nil is answered before touching
+  /// once state when this host thread owns no binding. A normal body return
+  /// publishes permanent completion before `.executed` escapes, while a throw
+  /// first publishes retryable abandonment and then rethrows unchanged.
+  public func executeCurrentThreadBlocking(
+    context: UInt64,
+    precedence: UInt32,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    _ body: () throws -> Void
+  ) rethrows -> BlockingOnceExecutionResult? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return try once.executeBlocking(
+      thread: thread, context: context, precedence: precedence,
+      pause: pause, deadline: deadline, machine: &boundary, body)
+  }
+
+  /// Interrupt-safe form of `executeCurrentThreadBlocking`. The once state
+  /// mutations are masked exactly as in the primitive composition; the host
+  /// park and arbitrary initialization body remain outside the architecture
+  /// mask. Nil binding evidence is still produced before any state access.
+  public func executeCurrentThreadBlockingInterrupts(
+    context: UInt64,
+    precedence: UInt32,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> Void
+  ) rethrows -> BlockingOnceExecutionResult? {
+    guard let thread = machine.currentBoundThread() else { return nil }
+    var boundary = machine
+    return try once.executeBlockingInterrupts(
+      thread: thread, context: context, precedence: precedence,
+      pause: pause, deadline: deadline, machine: &boundary,
+      mask: mask, restore: restore, body)
+  }
 }
 
 extension HostedCondition {
