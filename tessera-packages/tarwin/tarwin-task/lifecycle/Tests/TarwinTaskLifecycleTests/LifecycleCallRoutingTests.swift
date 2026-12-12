@@ -76,7 +76,7 @@ extension LifecycleTaskContext: CrashReporterContext {
 
 extension LifecycleTaskContext: ThreadCreationContext {
   func createThread(_ launch: ThreadLaunch) -> ThreadCreateOutcome { .badState }
-  func startThread(named: UInt64) -> ThreadStartOutcome { .badState }
+  func startThread(named: UInt64) -> TarwinObjectCalls.ThreadStartOutcome { .badState }
 }
 
 extension LifecycleTaskContext: ThreadManagementContext {

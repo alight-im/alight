@@ -13,7 +13,7 @@ private final class CanonicalThreadCreationContext {
   var launches: [ThreadLaunch] = []
   var starts: [UInt64] = []
   var createOutcome: ThreadCreateOutcome = .created(91)
-  var startOutcome: ThreadStartOutcome = .started
+  var startOutcome: TarwinObjectCalls.ThreadStartOutcome = .started
 
   init(selfAddress: UInt64) {
     for index in 0..<8 {
@@ -39,7 +39,7 @@ extension CanonicalThreadCreationContext: ThreadCreationContext {
     return createOutcome
   }
 
-  func startThread(named: UInt64) -> ThreadStartOutcome {
+  func startThread(named: UInt64) -> TarwinObjectCalls.ThreadStartOutcome {
     starts.append(named)
     return startOutcome
   }
@@ -185,7 +185,7 @@ final class LifecycleThreadCreationCallsTests: XCTestCase {
   }
 
   func testStartThreadAuthorityAndOutcomeMappingArePreserved() {
-    let outcomes: [(ThreadStartOutcome, UInt32)] = [
+    let outcomes: [(TarwinObjectCalls.ThreadStartOutcome, UInt32)] = [
       (.started, 0),
       (.invalidHandle, 2),
       (.wrongType, 3),

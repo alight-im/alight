@@ -156,7 +156,7 @@ final class Host: @unchecked Sendable {
   init(
     events: Int, threads: Int = 8, cpus: Int = 8, userWords: Int = 512, jobs: Int = 16,
     processes: Int = 16, rootLimits: JobLimits = Host.wide, threadObjects: Int = 16,
-    lanes: Int = 16
+    lanes: Int = 16, firstExceptionSerial: UInt64 = 1
   ) {
     exceptions = lanes > 0 ? .allocate(capacity: 1) : nil
     threadSpace = .allocate(capacity: 1)
@@ -219,7 +219,8 @@ final class Host: @unchecked Sendable {
           space: UnsafePointer(space), lanes: slab(ExceptionLaneSlot.self, lanes),
           laneIndex: slab(Int.self, buckets),
           exchanges: slab(ExceptionExchangeSlot.self, threads),
-          threadIndex: slab(Int.self, 16), handlerIndex: slab(Int.self, 16))!)
+          threadIndex: slab(Int.self, 16), handlerIndex: slab(Int.self, 16),
+          firstSerial: firstExceptionSerial)!)
       tasks.pointee.bind(exceptions: UnsafePointer(exceptions))
     }
   }

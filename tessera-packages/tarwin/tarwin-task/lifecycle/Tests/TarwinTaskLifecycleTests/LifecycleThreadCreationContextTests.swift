@@ -37,7 +37,7 @@ extension ThreadCreationBoundaryContext: ThreadCreationContext {
     return .created(91)
   }
 
-  func startThread(named: UInt64) -> ThreadStartOutcome {
+  func startThread(named: UInt64) -> TarwinObjectCalls.ThreadStartOutcome {
     starts.append(named)
     return .started
   }

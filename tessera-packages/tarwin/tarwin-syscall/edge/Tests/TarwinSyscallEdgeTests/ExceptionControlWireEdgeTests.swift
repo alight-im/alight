@@ -190,4 +190,17 @@ final class ExceptionControlWireEdgeTests: XCTestCase {
         .matchOpenExchange,
       ])
   }
+
+  func testExceptionExchangeSerialsAreNonzeroAndFailClosedAtExhaustion() {
+    XCTAssertEqual(
+      assessExceptionExchangeSerialIssue(current: 1),
+      .issued(serial: 1, next: 2))
+    XCTAssertEqual(
+      assessExceptionExchangeSerialIssue(current: UInt64.max - 1),
+      .issued(serial: UInt64.max - 1, next: UInt64.max))
+    XCTAssertEqual(
+      assessExceptionExchangeSerialIssue(current: UInt64.max),
+      .issued(serial: UInt64.max, next: 0))
+    XCTAssertEqual(assessExceptionExchangeSerialIssue(current: 0), .exhausted)
+  }
 }

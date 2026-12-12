@@ -216,6 +216,24 @@ public func assessDebugUnbindExceptionWire(
     ownership: .removedWithoutAnsweringExchanges)
 }
 
+/// The result of issuing one exception-exchange serial. Every nonzero
+/// UInt64 value may be issued exactly once in monotonic order. Issuing
+/// `UInt64.max` moves the counter to terminal zero; terminal zero opens no
+/// further exchange. This fail-closed edge is what makes the exchange
+/// identity words never zero and never reused rather than merely unlikely
+/// to repeat in practice.
+public enum ExceptionExchangeSerialIssue: Equatable, Sendable {
+  case issued(serial: UInt64, next: UInt64)
+  case exhausted
+}
+
+public func assessExceptionExchangeSerialIssue(
+  current: UInt64
+) -> ExceptionExchangeSerialIssue {
+  guard current != 0 else { return .exhausted }
+  return .issued(serial: current, next: current &+ 1)
+}
+
 /// What the exchange registry knows about the answer's three exact
 /// identity words. All three must match one pending exchange: the
 /// never-reused thread koid, the never-reused exchange serial and the koid

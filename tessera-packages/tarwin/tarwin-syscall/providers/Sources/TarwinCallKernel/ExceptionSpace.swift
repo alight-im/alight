@@ -82,14 +82,17 @@ public struct KernelExceptionSpace: ~Copyable, @unchecked Sendable {
   private let lock = KernelSpinLock(class: .callExceptions)
   private let freeLane = Atomic<Int>(0)
   private let boundLanes = Atomic<Int>(0)
-  private let nextSerial = Atomic<UInt64>(1)
+  private let nextSerial: Atomic<UInt64>
   private let openExchanges = Atomic<Int>(0)
 
   /// All storage is the caller's, pinned for the life of the space and
   /// reached only through it; it may be uninitialized. `exchanges` has one
   /// record per wait slot of `space`'s wait tables. `space` outlives this
   /// value, which the task space is told of with
-  /// `KernelTaskSpace.bind(exceptions:)`.
+  /// `KernelTaskSpace.bind(exceptions:)`. `firstSerial` is the first
+  /// exchange identifier the space will issue and must be nonzero; the
+  /// default production value is one, while machine tests may begin near
+  /// the end of the nonzero numbering to prove its terminal edge.
   // Invariant: The caller's promise above, taken once. Every slab index
   // written below is inside the count just checked.
   @_semantics("tarwin.context.any")
@@ -99,9 +102,11 @@ public struct KernelExceptionSpace: ~Copyable, @unchecked Sendable {
     laneIndex: UnsafeMutableBufferPointer<Int>,
     exchanges: UnsafeMutableBufferPointer<ExceptionExchangeSlot>,
     threadIndex: UnsafeMutableBufferPointer<Int>,
-    handlerIndex: UnsafeMutableBufferPointer<Int>
+    handlerIndex: UnsafeMutableBufferPointer<Int>,
+    firstSerial: UInt64 = 1
   ) {
-    guard let lanes = unsafe PinnedSlab(lanes), let laneIndex = unsafe PinnedSlab(laneIndex),
+    guard firstSerial != 0,
+      let lanes = unsafe PinnedSlab(lanes), let laneIndex = unsafe PinnedSlab(laneIndex),
       let exchanges = unsafe PinnedSlab(exchanges), let threadIndex = unsafe PinnedSlab(threadIndex),
       let handlerIndex = unsafe PinnedSlab(handlerIndex)
     else { return nil }
@@ -111,6 +116,7 @@ public struct KernelExceptionSpace: ~Copyable, @unchecked Sendable {
     self.exchanges = exchanges
     self.threadIndex = threadIndex
     self.handlerIndex = handlerIndex
+    nextSerial = Atomic(firstSerial)
     for slot in 0..<lanes.count {
       lanes.initialize(slot, to: ExceptionLaneSlot())
       lanes[slot].next = slot + 1 < lanes.count ? slot + 1 : -1
@@ -409,14 +415,18 @@ public struct KernelExceptionSpace: ~Copyable, @unchecked Sendable {
   /// Thread `thread`, in wait slot `slot`, is about to offer an exception to
   /// the handler object `handler`: open the exchange and return its
   /// identifier, never zero and never reused. Nil when the slot is not one
-  /// of the space's or already has an exchange open.
+  /// of the space's, already has an exchange open, or the nonzero serial
+  /// numbering is exhausted. Issuing `UInt64.max` moves the counter to its
+  /// terminal zero state rather than wrapping into a reused or zero serial.
   @_semantics("tarwin.context.any")
   func open(slot: Int, thread: UInt64, handler: UInt64) -> UInt64? {
     guard UInt(bitPattern: slot) < UInt(bitPattern: exchanges.count) else { return nil }
     lock.lock()
     defer { lock.unlock() }
     guard exchanges[slot].state == .idle else { return nil }
-    let serial = nextSerial.wrappingAdd(1, ordering: .relaxed).oldValue
+    let serial = nextSerial.load(ordering: .relaxed)
+    guard serial != 0 else { return nil }
+    nextSerial.store(serial &+ 1, ordering: .relaxed)
     openExchanges.wrappingAdd(1, ordering: .relaxed)
     exchanges[slot].state = .pending
     exchanges[slot].thread = thread
