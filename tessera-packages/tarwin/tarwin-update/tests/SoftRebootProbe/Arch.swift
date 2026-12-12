@@ -208,6 +208,13 @@ func busyWait(nanoseconds wait: UInt64) {
       && SoftRebootTrampolineEntryControl.aarch64ExtendedMemoryAttributeNeutral(
         mair2EL2: probe_evidence(262), amair2EL2: probe_evidence(263),
         mair2EL12: probe_evidence(264), amair2EL12: probe_evidence(265))
+      // SCTLR2 is live execution enablement and trap policy in both banks.
+      // The probe arms every architecturally defined control in the dormant
+      // non-host word only, because the live host word's nonzero policy
+      // would rewrite the behavior of the few instructions before the jump;
+      // feature absence leaves architectural zero padding in both samples.
+      && SoftRebootTrampolineEntryControl.aarch64ExtendedSystemControlNeutral(
+        sctlr2EL2: probe_evidence(313), sctlr2EL12: probe_evidence(314))
       // S2POR_EL1 is the stopped non-host machine's stage-two overlay
       // policy. It is inert while HCR closes stage two, so the probe poisons
       // it positively where FEAT_S2POE exists and expects exact zero here.

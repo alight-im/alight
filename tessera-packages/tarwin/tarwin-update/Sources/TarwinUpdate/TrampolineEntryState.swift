@@ -503,6 +503,35 @@ public enum SoftRebootTrampolineEntryControl {
     tcr2EL12 == 0 && pirEL12 == 0 && pire0EL12 == 0 && porEL12 == 0
   }
 
+  /// aarch64: whether inherited extended system-control state is neutral.
+  ///
+  /// `sctlr2EL2` is the live host extended system-control register and
+  /// `sctlr2EL12` the dormant non-host half, reached through its EL12 alias,
+  /// each sampled at the entered kernel's first instruction where
+  /// ID_AA64MMFR3_EL1.SCTLRX enumerates FEAT_SCTLR2, and zero padding where
+  /// the feature is absent. Both implemented words must be exactly zero.
+  /// Every defined SCTLR2 field is an enable or trap-policy control of the
+  /// machine being replaced: the error-exception enables and their masking
+  /// control decide how error evidence of the replacement machine is raised,
+  /// masked and delivered, the pointer-authentication mask enables decide
+  /// whether authored state can be masked at comparison, and the remaining
+  /// extension enables decide whether later architectural mechanisms are
+  /// live for the executing machine at all. None of that is initial machine
+  /// state: a nonzero word in either bank is the replaced kernel's execution
+  /// policy, and the dormant half becomes live again with a later
+  /// lower-machine publication even though no lower machine executes at the
+  /// handoff. In Tarwin's VHE host regime the plain SCTLR2_EL1 encoding
+  /// redirects to the live host bank, so the EL12 alias is the only
+  /// architectural access to the dormant half. Zero is the fail closed
+  /// boundary: the entered kernel publishes its own execution-control
+  /// composition before any of these mechanisms can deliver, compare or trap
+  /// on its behalf.
+  public static func aarch64ExtendedSystemControlNeutral(
+    sctlr2EL2: UInt64, sctlr2EL12: UInt64
+  ) -> Bool {
+    sctlr2EL2 == 0 && sctlr2EL12 == 0
+  }
+
   /// aarch64: whether inherited Statistical Profiling Extension composition
   /// is neutral.
   ///

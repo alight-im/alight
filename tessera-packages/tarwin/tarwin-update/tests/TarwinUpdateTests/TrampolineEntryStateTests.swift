@@ -451,6 +451,24 @@ import Testing
     #expect(!neutral(por: 0x7777))
   }
 
+  /// Extended system control is exact in both banks: zero is fail-closed
+  /// absence of the replaced kernel's execution policy in the live host and
+  /// dormant non-host registers, not initial state inherited across the
+  /// jump. One surviving bit in either word fails entry.
+  @Test func aarch64ExtendedSystemControlNeutralStateIsExact() {
+    func neutral(sctlr2: UInt64 = 0, sctlr2_12: UInt64 = 0) -> Bool {
+      SoftRebootTrampolineEntryControl.aarch64ExtendedSystemControlNeutral(
+        sctlr2EL2: sctlr2, sctlr2EL12: sctlr2_12)
+    }
+    #expect(neutral())
+    #expect(!neutral(sctlr2: 1 << 2))
+    #expect(!neutral(sctlr2: 1 << 12))
+    #expect(!neutral(sctlr2: 0x1ffc))
+    #expect(!neutral(sctlr2_12: 1 << 7))
+    #expect(!neutral(sctlr2_12: 0x1ffc))
+    #expect(!neutral(sctlr2: 0x1ffc, sctlr2_12: 0x1ffc))
+  }
+
   /// SPE composition must be erased exactly, while PMBSR's writable low
   /// architectural state is exact. High RES0 bits do not fail entry because
   /// they are not writable composition; no sticky syndrome, collision or

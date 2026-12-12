@@ -39,7 +39,9 @@ public protocol PresenceContext {
   /// Copy the validated request and send it to the Presence service.
   /// `number` is the exact call number; `words` are the caller's registers.
   mutating func forward(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> PresenceOutcome
-  /// Validate one user span.
+  /// Validate one user span by address arithmetic alone. This is fixed wire
+  /// shape and may run before capability evidence; it must not read the user
+  /// memory the span names.
   mutating func spanInRange(_ address: UInt64, _ count: UInt64) -> Bool
   /// Copy through the fault-recoverable unprivileged user accessor. The
   /// provider uses it only for the Appendix A.3 argument tail, whose span
@@ -141,31 +143,38 @@ public struct PresenceCalls<C: PresenceContext>: CallProvider {
     guard let count = argumentCount(for: number), words.count == Int(count) else {
       return Self.error(argumentCount(for: number) == nil ? 10 : 1)
     }
+    // Every check before the first handle proof is register-only wire-shape
+    // validation: proving a user range here is not a user-memory access. The
+    // fixed records themselves are copied only after the capability chain in
+    // `forward`, so a missing or underprivileged handle can never be probed
+    // through a faulting or malformed copy, while malformed trap words can
+    // never be hidden behind mutable handle state.
     switch number {
     case TarwinCall.grantRequest:
       // presence, target, rights, lifetime, forProcess, token, port, key.
+      guard unsafe words[2] != 0, unsafe words[2] & ~TarwinRights.validMask == 0, unsafe words[3] <= 2,
+        unsafe token(words[5])
+      else { return Self.error(1) }
       if let failure = unsafe presence(words[0], need: TarwinRights.grant, port: words[6]) {
         return failure
       }
       // The Node the caller already holds. Which rights it carries now, and
-      // so whether the request widens them, is the boundary's to read.
+      // so whether the request widens them, is the boundary's to read when
+      // the request is republished for forwarding.
       if let failure = unsafe context.preflight(
         handle: words[1], kind: TarwinKind.node, need: 0, port: words[6])
       {
         return Self.map(failure)
       }
-      guard unsafe words[2] != 0, unsafe words[2] & ~TarwinRights.validMask == 0, unsafe words[3] <= 2 else {
-        return Self.error(1)
-      }
       if let failure = unsafe brokered(words[4]) { return failure }
-      guard unsafe token(words[5]) else { return Self.error(1) }
     case TarwinCall.pickerPresent:
       // presence, mode, options, token, port, key.
+      guard unsafe words[1] <= 5, unsafe context.spanInRange(words[2], Self.pickerOptionBytes),
+        unsafe token(words[3])
+      else { return Self.error(1) }
       if let failure = unsafe presence(words[0], need: TarwinRights.grant, port: words[4]) {
         return failure
       }
-      guard unsafe words[1] <= 5, unsafe context.spanInRange(words[2], Self.pickerOptionBytes), unsafe token(words[3])
-      else { return Self.error(1) }
     case TarwinCall.grantRestore:
       // presence, grant id (two words), port, key.
       if let failure = unsafe presence(words[0], need: TarwinRights.grant, port: words[3]) {
@@ -179,33 +188,33 @@ public struct PresenceCalls<C: PresenceContext>: CallProvider {
       }
     case TarwinCall.grantList:
       // presence, out, out length, port, key.
+      guard unsafe output(words[1], words[2]) else { return Self.error(1) }
       if let failure = unsafe presence(words[0], need: TarwinRights.inspect, port: words[3]) {
         return failure
       }
-      guard unsafe output(words[1], words[2]) else { return Self.error(1) }
     case TarwinCall.grantInfo:
       // grant id (two words), out, out length, port, key.
+      guard unsafe output(words[2], words[3]) else { return Self.error(1) }
       if let failure = unsafe context.preflight(handle: 0, kind: 0, need: 0, port: words[4]) {
         return Self.map(failure)
       }
-      guard unsafe output(words[2], words[3]) else { return Self.error(1) }
     case TarwinCall.authorizationRequest:
       // presence, capability, its length, parameters, their length,
       // forProcess, token, port, key.
+      guard unsafe name(words[1], words[2]), unsafe words[4] <= Self.maximumParameterBytes,
+        unsafe words[4] == 0 || context.spanInRange(words[3], words[4]),
+        unsafe token(words[6])
+      else { return Self.error(1) }
       if let failure = unsafe presence(words[0], need: TarwinRights.grant, port: words[7]) {
         return failure
       }
-      guard unsafe name(words[1], words[2]), unsafe words[4] <= Self.maximumParameterBytes,
-        unsafe words[4] == 0 || context.spanInRange(words[3], words[4])
-      else { return Self.error(1) }
       if let failure = unsafe brokered(words[5]) { return failure }
-      guard unsafe token(words[6]) else { return Self.error(1) }
     default:
       // Settings.redirect: presence, setting, its length, token, port, key.
+      guard unsafe name(words[1], words[2]), unsafe token(words[3]) else { return Self.error(1) }
       if let failure = unsafe presence(words[0], need: TarwinRights.grant, port: words[4]) {
         return failure
       }
-      guard unsafe name(words[1], words[2]), unsafe token(words[3]) else { return Self.error(1) }
     }
     return unsafe Self.map(context.forward(number: number, words: words))
   }

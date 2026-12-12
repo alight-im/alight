@@ -708,7 +708,8 @@ for samples in [1_024, 16_384] {
 // first-instruction sample: the live aarch64 host counter control and dormant
 // non-host control, the five host and five dormant non-host stage-one
 // translation-composition words, four dormant non-host extended
-// translation-policy words,
+// translation-policy words, the two live/dormant extended system-control
+// words,
 // two aarch64 trace-filter controls, the five live/dormant scalable-vector mode/length controls,
 // four ordinary floating-point/vector lane words, seven scalable-vector and
 // matrix lane reductions and four hypervisor
@@ -723,7 +724,7 @@ for samples in [1_024, 16_384] {
 for samples in [1_024, 16_384] {
   measure(
     "trampoline translation/counter/vector-control residue, \(samples) samples",
-    units: samples * 119, unit: "control word"
+    units: samples * 121, unit: "control word"
   ) {
     var total: UInt64 = 0
     for _ in 0..<samples {
@@ -739,6 +740,8 @@ for samples in [1_024, 16_384] {
           tcr2EL12: 0, pirEL12: 0, pire0EL12: 0, porEL12: 0),
         SoftRebootTrampolineEntryControl.aarch64ExtendedMemoryAttributeNeutral(
           mair2EL2: 0, amair2EL2: 0, mair2EL12: 0, amair2EL12: 0),
+        SoftRebootTrampolineEntryControl.aarch64ExtendedSystemControlNeutral(
+          sctlr2EL2: 0, sctlr2EL12: 0),
         SoftRebootTrampolineEntryControl.aarch64Stage2OverlayNeutral(s2porEL1: 0),
         SoftRebootTrampolineEntryControl.aarch64StatisticalProfilingNeutral(
           pmscrEL2: 0, pmscrEL12: 0, pmsicrEL1: 0, pmsirrEL1: 0,

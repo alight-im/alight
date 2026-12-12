@@ -804,7 +804,32 @@ tarwin_soft_reboot_trampoline:
     msr s3_4_c10_c2_4, xzr        /* POR_EL2 */
     msr s3_3_c10_c2_4, xzr        /* POR_EL0 */
     msr s3_5_c10_c2_4, xzr        /* POR_EL12: dormant non-host kernel overlay */
-83: /* MAIR2/AMAIR2 extend the memory-attribute composition where
+83: /* SCTLR2 is the extended execution-control file where
+     * ID_AA64MMFR3_EL1.SCTLRX (bits [7:4], encoding one) enumerates
+     * FEAT_SCTLR2.  Every defined field is an enable or trap-policy control:
+     * the error-exception enables and their masking control decide how error
+     * evidence is raised and delivered, the pointer-authentication mask
+     * enables decide whether authored state can be masked at comparison, and
+     * the remaining extension enables decide whether later architectural
+     * mechanisms are live for the executing machine at all.  None of that is
+     * initial machine state merely because no lower machine is running: a
+     * surviving nonzero word is the replaced kernel's execution policy, and
+     * the dormant half becomes live again with a later lower-machine
+     * publication.  Zero closes every control in both the live host and
+     * dormant non-host banks; the entered kernel publishes its own
+     * execution-control composition before any of these mechanisms can
+     * deliver, compare or trap on its behalf.  As with the neighboring
+     * optional registers, access only the register whose own feature is
+     * enumerated: the encodings do not exist without FEAT_SCTLR2.  The EL12
+     * alias is mandatory for the dormant bank while E2H is set because the
+     * plain EL1 encoding redirects to the live host bank. */
+    ubfx x5, x4, #4, #4           /* SCTLRX */
+    cmp x5, #1
+    b.ne .Lsctlr2_done
+    msr s3_4_c1_c0_3, xzr         /* SCTLR2_EL2 */
+    msr s3_5_c1_c0_3, xzr         /* SCTLR2_EL12: dormant non-host extended control */
+.Lsctlr2_done:
+    /* MAIR2/AMAIR2 extend the memory-attribute composition where
      * ID_AA64MMFR3_EL1.AIE (bits [27:24], encoding one) enumerates FEAT_AIE.
      * Their meanings only become live through the TCR2 extension controls
      * already erased above, but the words themselves are the replaced

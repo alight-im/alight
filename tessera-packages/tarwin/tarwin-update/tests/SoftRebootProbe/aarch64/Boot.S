@@ -724,6 +724,19 @@ _start:
     mrs x11, s3_5_c10_c3_1          /* AMAIR2_EL12 */
     str x11, [x9, #2120]
 .Lprobe_aie_entry_done:
+    /* Extended system-control state at the same first instruction, gated on
+     * the same MMFR3 word's SCTLRX field independently of the attribute
+     * gate above.  The samples are the live host word and the dormant
+     * non-host half reached through its EL12 alias; absence of FEAT_SCTLR2
+     * leaves architectural zero padding because the encodings do not exist. */
+    ubfx x11, x10, #4, #4           /* SCTLRX */
+    cmp x11, #1
+    b.ne .Lprobe_sctlr2_entry_done
+    mrs x11, s3_4_c1_c0_3           /* SCTLR2_EL2 */
+    str x11, [x9, #2504]
+    mrs x11, s3_5_c1_c0_3           /* SCTLR2_EL12: dormant non-host control */
+    str x11, [x9, #2512]
+.Lprobe_sctlr2_entry_done:
     /* Statistical-profiling composition at the same first instruction.  The
      * samples are conditional on PMSVer because the register encodings do not
      * exist at all without FEAT_SPE. */
@@ -2390,6 +2403,21 @@ function probe_enter_trampoline
     msr s3_5_c10_c2_1, x15          /* MAIR2_EL12 */
     msr s3_5_c10_c3_1, x15          /* AMAIR2_EL12 */
 .Lprobe_aie_poison_done:
+    /* Positive dormant extended-system-control residue.  Every defined
+     * SCTLR2 field is a live execution enable or trap policy, so the live
+     * host word is deliberately left zero here for the same reason as live
+     * host TCR2: nonzero error-exception, masking or pointer-authentication
+     * policy would rewrite the behavior of the few instructions before the
+     * jump.  The dormant non-host bank has no such constraint because no
+     * lower machine executes in this interval; arming every architecturally
+     * defined control there proves erasure at entry, while feature absence
+     * leaves architectural zero padding. */
+    ubfx x15, x14, #4, #4           /* SCTLRX */
+    cmp x15, #1
+    b.ne .Lprobe_sctlr2_poison_done
+    mov x15, #0x1ffc                /* every architecturally defined control */
+    msr s3_5_c1_c0_3, x15           /* SCTLR2_EL12 */
+.Lprobe_sctlr2_poison_done:
     isb
     /* Positive statistical-profiling residue.  The interval and count are
      * armed before the host enable bits, so no sample can be due in the few

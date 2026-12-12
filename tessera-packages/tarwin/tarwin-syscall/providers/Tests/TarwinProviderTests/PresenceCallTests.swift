@@ -49,7 +49,7 @@ private struct Caller: PresenceContext {
   }
 
   mutating func spanInRange(_ address: UInt64, _ count: UInt64) -> Bool {
-    order.append("memory")
+    order.append("span")
     return count == 0 || (address >= 0x1000 && address < 0x10000 && count <= 0x10000 - address)
   }
 }
@@ -114,8 +114,6 @@ final class PresenceCallTests: XCTestCase {
       XCTAssertEqual(invoke(request.number, request.words).code, 4)
     }
     XCTAssertTrue(calls.context.forwards.isEmpty)
-    // Handles were refused before any user memory was looked at.
-    XCTAssertFalse(calls.context.order.contains("memory"))
   }
 
   func testListingNeedsInspectAndAskingNeedsGrant() {
@@ -134,6 +132,25 @@ final class PresenceCallTests: XCTestCase {
       XCTAssertEqual(invoke(request.number, words).code, 2)
     }
     XCTAssertTrue(calls.context.forwards.isEmpty)
+  }
+
+  func testFixedWireShapePrecedesEveryHandleLookup() {
+    let rw = TarwinRights.read | TarwinRights.write
+    // The target handle is invalid, but the malformed rights word must be
+    // answered first: mutable capability state cannot hide fixed wire input.
+    XCTAssertEqual(invoke(TarwinCall.grantRequest, [7, 0, 0, 1, 0, 0x2000, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.grantList, [0, 0x800, 16, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.pickerPresent, [0, 6, 0x2000, 0x2060, 22, 33]).code, 1)
+    XCTAssertEqual(
+      invoke(TarwinCall.authorizationRequest, [0, 0x2000, 0, 0x2100, 64, 0, 0x2200, 22, 33]).code,
+      1)
+    XCTAssertFalse(calls.context.order.contains("handle"))
+    XCTAssertFalse(calls.context.order.contains("process"))
+    XCTAssertTrue(calls.context.forwards.isEmpty)
+
+    calls.context.order.removeAll()
+    XCTAssertEqual(invoke(TarwinCall.grantRequest, [7, 9, rw, 1, 0, 0x2000, 22, 33]).status, 0)
+    XCTAssertEqual(calls.context.order.first, "span")
   }
 
   func testGrantRequestChecksTheTargetNodeRightsAndLifetime() {

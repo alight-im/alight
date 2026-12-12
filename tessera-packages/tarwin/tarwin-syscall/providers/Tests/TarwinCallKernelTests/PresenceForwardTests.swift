@@ -166,6 +166,31 @@ final class PresenceForwardTests: XCTestCase {
     XCTAssertEqual(world.host.forwardedPresence().count, 1)
   }
 
+  /// Fixed trap input is answered before mutable handle evidence can be
+  /// probed. These are the same malformed words the independent edge oracle
+  /// puts in its first phase, here through the production task context.
+  func testFixedInputIsRefusedBeforeHandleEvidence() {
+    let world = PresenceWorld()
+    XCTAssertEqual(world.grantRequest(presence: 0x7777, rights: 0).status, invalidArgument)
+
+    var picker = world.picker()
+    picker[0] = 0x7777
+    picker[1] = 6
+    XCTAssertEqual(world.call(TarwinCall.pickerPresent, picker).status, invalidArgument)
+
+    XCTAssertEqual(
+      world.call(TarwinCall.grantList, [0x7777, world.text, UInt64(UInt32.max) + 1, world.port, 5])
+        .status,
+      invalidArgument)
+    XCTAssertEqual(
+      world.call(
+        TarwinCall.authorizationRequest,
+        [0x7777, world.text, 0, world.text + 32, 8, 0, world.token, world.port, 9]
+      ).status,
+      invalidArgument)
+    XCTAssertTrue(world.host.forwardedPresence().isEmpty)
+  }
+
   /// A token outside the caller's memory is refused; one inside the range
   /// that cannot be read is refused as well.
   func testATokenThatCannotBeReadIsRefused() {
