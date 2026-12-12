@@ -159,9 +159,9 @@ public struct ArmProbeFrameTablePublication: Equatable, Sendable {
     unsafe control.pointee.probeFrameTable = base
     unsafe control.pointee.probeFrameSlots = slots
     unsafe control.pointee.probeFrameSlot = publication.slotAddress
-    return unsafe control.pointee.probeFrameTable == base
-      && unsafe control.pointee.probeFrameSlots == slots
-      && unsafe control.pointee.probeFrameSlot == publication.slotAddress
+    return (unsafe control.pointee.probeFrameTable == base)
+      && (unsafe control.pointee.probeFrameSlots == slots)
+      && (unsafe control.pointee.probeFrameSlot == publication.slotAddress)
   }
 
   /// Withdraw this CPU's helper-frame table before dispatcher storage is

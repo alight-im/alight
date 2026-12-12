@@ -27,7 +27,7 @@ public enum X64MMIOArithmeticKind {
   case inc, dec, not, neg
   case bts, btr, btc
   case imul
-  case xadd
+  case xadd, cmpxchg, cmpxchg8b
   case rol, ror, rcl, rcr, shl, shr, sar
 }
 
@@ -593,7 +593,10 @@ public struct X64MMIOReadOperation {
       }
       overflow = (left ^ right) & sign == 0 && (left ^ result) & sign != 0
       auxiliary = (left ^ right ^ result) & 0x10
-    case .cmp, .sub, .sbb:
+    case .cmp, .sub, .sbb, .cmpxchg:
+      // CMPXCHG's flag result is exactly its accumulator comparison. The
+      // conditional write data and accumulator writeback are decided by the
+      // modify-operation state machine rather than by this shared subtraction.
       let borrowIn: UInt64 = kind == .sbb ? inputFlags & 1 : 0
       result = (left &- right &- borrowIn) & mask
       carryOut = borrowIn == 0 ? left < right : left <= right
@@ -641,9 +644,11 @@ public struct X64MMIOReadOperation {
       default: result = left
       }
       carryOut = selected
-    case .imul, .rol, .ror, .rcl, .rcr, .shl, .shr, .sar:
+    case .imul, .rol, .ror, .rcl, .rcr, .shl, .shr, .sar, .cmpxchg8b:
       // These operations evaluate and publish in their own exact clauses
-      // above and never reach the shared integer publication.
+      // above and never reach the shared integer publication. CMPXCHG8B is
+      // decoded only by the memory-destination state machine, whose compare
+      // affects ZF alone.
       result = left
     }
 
@@ -661,7 +666,7 @@ public struct X64MMIOReadOperation {
     default:
       next = flags & ~statusMask
       switch kind {
-      case .add, .adc, .cmp, .sub, .sbb, .inc, .dec, .neg, .xadd:
+      case .add, .adc, .cmp, .sub, .sbb, .inc, .dec, .neg, .xadd, .cmpxchg:
         if carryOut { next |= 1 }
         if auxiliary != 0 { next |= UInt64(1) << 4 }
         if overflow { next |= UInt64(1) << 11 }
@@ -714,10 +719,18 @@ public struct X64MMIOReadOperation {
 /// The decoder covers ADD/OR/ADC/SBB/AND/SUB/XOR memory,register forms,
 /// their group-one immediate forms, the unary INC/DEC/NOT/NEG groups, the
 /// BTS/BTR/BTC memory bit-string forms, the group-two ROL/ROR/RCL/RCR/
-/// SHL/SHR/SAR shift and rotate forms and XADD memory,register. CMPXCHG is
-/// not represented: whether its write half exists at all depends on the
-/// device bytes themselves, which an unconditional ordered pair cannot
-/// express. LOCK is deliberately refused:
+/// SHL/SHR/SAR shift and rotate forms, XADD memory,register, CMPXCHG
+/// memory,register and CMPXCHG8B. CMPXCHG's write data is conditional but
+/// the write cycle itself is not: equality writes the replacement operand,
+/// while inequality writes the supplied memory bytes back and retires them
+/// in the accumulator. CMPXCHG8B has the same unconditional write cycle for
+/// its EDX:EAX comparison and ECX:EBX replacement pair, and affects ZF alone.
+/// That writeback is an observable device effect even though ordinary memory
+/// would be unchanged. CMPXCHG16B is not represented: its sixteen-byte effects
+/// cannot travel in this scalar operation protocol. XCHG is not represented:
+/// a memory XCHG is implicitly atomic even without a LOCK prefix, and
+/// independent device transactions cannot supply that atomicity. LOCK is
+/// deliberately refused for the same reason:
 /// two exits preserve effect order but cannot
 /// provide the atomicity the prefix requires against another processor
 /// accessing the same device. A locked instruction remains on the
@@ -735,17 +748,28 @@ public struct X64MMIOMemoryModifyOperation {
   /// cannot become a second operand fetch of the same pending instruction.
   private let operand: UInt64
   private let inputFlags: UInt64
-  /// XADD's architectural register target in ModRM order, or
-  /// `x64MMIONoTargetRegister` for every other operation, whose register
-  /// operand is a pure input.
+  /// The architectural register target that can receive the original memory
+  /// bytes: XADD's explicit register in ModRM order, CMPXCHG's implicit
+  /// accumulator after an unequal comparison or `x64MMIONoTargetRegister`
+  /// for every other operation, whose register operand is a pure input.
+  /// CMPXCHG8B's accumulator is a register pair handled directly by `finish`.
   private let writebackRegister: UInt64
   private let originalRegister: UInt64
   private let byteLane: UInt64
   private var writeData: UInt64?
   private var completedFlags: UInt64?
   /// The memory bytes the machine owner supplied, retained for XADD's
-  /// register writeback until the write half retires.
+  /// register writeback or a failing compare-exchange accumulator writeback
+  /// until the instruction retires.
   private var memoryInput: UInt64?
+  /// CMPXCHG's accumulator lane, or CMPXCHG8B's packed EDX:EAX pair,
+  /// captured at fault time. Zero for every other operation, whose
+  /// arithmetic has no third input.
+  private let accumulator: UInt64
+  /// True when the original memory bytes must retire into architectural
+  /// registers: XADD always, either compare-exchange form only after an
+  /// unequal comparison.
+  private var writebackMemory = false
 
   /// Decode one EPT/NPT data violation caused by a memory-destination ALU
   /// instruction. Hardware access bits differ in whether a read-modify-write
@@ -753,8 +777,10 @@ public struct X64MMIOMemoryModifyOperation {
   /// is the authority that both effects exist. The decoder therefore requires
   /// the write bit and accepts either value of the read bit, while retaining
   /// the same exact length and registered-device evidence as the scalar MOV
-  /// decoder. It is valid only for device ownership in which neither half of
-  /// the access has already completed.
+  /// decoder. CMPXCHG needs no exception: the architecture performs the
+  /// destination write even when the comparison fails, writing the original
+  /// bytes back. It is valid only for device ownership in which neither half
+  /// of the access has already completed.
   public init?(
     qualification: UInt64,
     guestPhysicalAddress: UInt64,
@@ -870,6 +896,15 @@ public struct X64MMIOMemoryModifyOperation {
         // original memory value is the register's architectural result. Its
         // arithmetic is exactly addition without a carry input.
         operation = .xadd
+      case 0xb0, 0xb1:
+        // CMPXCHG memory,register. The register operand is the replacement
+        // data; the implicit accumulator is captured after validation.
+        operation = .cmpxchg
+      case 0xc7:
+        // CMPXCHG8B has no ModRM register operand: the digit selects group
+        // one and the architectural register pairs are implicit.
+        usesRegisterOperand = false
+        operation = .cmpxchg8b
       case 0xba:
         usesRegisterOperand = false
         immediateGroup = true
@@ -908,7 +943,13 @@ public struct X64MMIOMemoryModifyOperation {
 
     let accessWidth: UInt64
     if opcodeEscape {
-      accessWidth = opcode == 0xc0 ? 1 : operandWidth
+      if opcode == 0xc0 || opcode == 0xb0 {
+        accessWidth = 1
+      } else if opcode == 0xc7 {
+        accessWidth = 8
+      } else {
+        accessWidth = operandWidth
+      }
     } else {
       switch opcode {
       case 0x80, 0xfe, 0xf6:
@@ -1006,6 +1047,13 @@ public struct X64MMIOMemoryModifyOperation {
       }
     }
 
+    if operation == .cmpxchg8b {
+      // Group digit one is CMPXCHG8B. REX.W promotes the same encoding to
+      // the sixteen-byte form, whose two independent scalar write data words
+      // cannot be one honest ordered device effect in this protocol.
+      guard digit == 1, !(longMode && rexW) else { return nil }
+    }
+
     // The effective address is the fault evidence supplied by hardware; the
     // displacement bytes still decide the exact instruction length.
     let rm = UInt64(modrm & 7)
@@ -1066,6 +1114,10 @@ public struct X64MMIOMemoryModifyOperation {
     let rawRegister = usesRegisterOperand ? readGPR(registerIndex) : 0
     if usesRegisterOperand {
       operand = accessWidth == 1 && byteLane != 0 ? (rawRegister >> 8) & 0xff : rawRegister & X64MMIOReadOperation.mask(accessWidth)
+    } else if operation == .cmpxchg8b {
+      // ECX:EBX is the replacement pair, high half first architecturally
+      // but packed here in the little-endian scalar order of the m64 datum.
+      operand = (readGPR(3) & 0xffff_ffff) | ((readGPR(1) & 0xffff_ffff) << 32)
     } else if immediateGroup || shiftImmediate {
       operand = immediateOperand
     } else if shiftGroup {
@@ -1087,10 +1139,28 @@ public struct X64MMIOMemoryModifyOperation {
       writebackRegister = registerIndex
       originalRegister = rawRegister
       self.byteLane = byteLane
+      accumulator = 0
+    } else if operation == .cmpxchg {
+      // The architectural writeback target of a failed comparison is the
+      // accumulator, never the replacement-data register. Byte comparisons
+      // always use AL rather than a legacy high-byte lane.
+      writebackRegister = 0
+      originalRegister = readGPR(0)
+      self.byteLane = 0
+      accumulator = originalRegister & X64MMIOReadOperation.mask(accessWidth)
+    } else if operation == .cmpxchg8b {
+      // EDX:EAX is the accumulator pair in the same little-endian packing
+      // as the faulting m64 cell. Register writeback is a pair and is
+      // handled directly by `finish`, not by the single-register fields.
+      writebackRegister = x64MMIONoTargetRegister
+      originalRegister = 0
+      self.byteLane = 0
+      accumulator = (readGPR(0) & 0xffff_ffff) | ((readGPR(2) & 0xffff_ffff) << 32)
     } else {
       writebackRegister = x64MMIONoTargetRegister
       originalRegister = 0
       self.byteLane = 0
+      accumulator = 0
     }
   }
 
@@ -1107,18 +1177,41 @@ public struct X64MMIOMemoryModifyOperation {
   /// operation until the write half has completed.
   public mutating func completeRead(_ value: UInt64, flags: UInt64) {
     let memory = value & X64MMIOReadOperation.mask(width)
+    if kind == .cmpxchg {
+      let comparison = X64MMIOReadOperation.arithmetic(
+        .cmp, left: accumulator, right: memory, width: width,
+        inputFlags: inputFlags, flags: flags)
+      let equal = memory == accumulator
+      writeData = equal ? operand : memory
+      completedFlags = comparison.flags
+      memoryInput = memory
+      writebackMemory = !equal
+      return
+    }
+    if kind == .cmpxchg8b {
+      let equal = memory == accumulator
+      writeData = equal ? operand : memory
+      // CMPXCHG8B alters ZF alone; every other status flag keeps the
+      // completion image exactly.
+      completedFlags = equal ? flags | 0x40 : flags & ~UInt64(0x40)
+      memoryInput = memory
+      writebackMemory = !equal
+      return
+    }
     let arithmetic = X64MMIOReadOperation.arithmetic(
       kind, left: memory, right: operand, width: width,
       inputFlags: inputFlags, flags: flags)
     writeData = arithmetic.result
     completedFlags = arithmetic.flags
     memoryInput = memory
+    writebackMemory = kind == .xadd
   }
 
-  /// The second ordered device effect, nil if the read half has not been
-  /// completed. Its datum is a computed arithmetic result, so it deliberately
-  /// does not name the source register as though the raw register word were
-  /// being stored.
+  /// The second ordered device effect, nil only if the read half has not
+  /// been completed. Its datum is a computed arithmetic result, CMPXCHG's
+  /// captured replacement word or the original bytes written back by a failed
+  /// CMPXCHG, so it deliberately does not name the source register as though
+  /// the raw register word were being stored.
   public func writeExit() -> ExitRecord? {
     guard let writeData else { return nil }
     return ExitRecord(
@@ -1127,15 +1220,24 @@ public struct X64MMIOMemoryModifyOperation {
   }
 
   /// Retire the operation after the machine owner has accepted the write.
-  /// XADD's register target receives the original memory bytes through
-  /// `writeGPR` with the width's exact lane semantics: a four-byte exchange
+  /// XADD's register target, CMPXCHG's failing accumulator and CMPXCHG8B's
+  /// failing EDX:EAX pair receive the original memory bytes through
+  /// `writeGPR` with the width's exact lane semantics: a four-byte write
   /// zeroes the upper half of the register, narrower forms merge their lane
-  /// of the stopped image. The returned image is the complete architectural
-  /// RFLAGS value. Nil is state-composition evidence that the read half was
-  /// never completed.
+  /// of the stopped image and CMPXCHG8B writes its two dwords separately.
+  /// The returned image is the complete architectural RFLAGS value. Nil is
+  /// state-composition evidence that the read half was never completed.
   public mutating func finish(writeGPR: (UInt64, UInt64) -> Void) -> UInt64? {
     let flags = completedFlags
-    if writebackRegister != x64MMIONoTargetRegister, let memory = memoryInput {
+    if kind == .cmpxchg8b, writebackMemory, let memory = memoryInput {
+      // A failed comparison retires the low and high dwords into EAX and
+      // EDX respectively. As with the other scalar writebacks, each dword
+      // register write is zero-extended in the kernel's architectural image.
+      writeGPR(0, memory & 0xffff_ffff)
+      writeGPR(2, (memory >> 32) & 0xffff_ffff)
+    } else if writebackMemory, writebackRegister != x64MMIONoTargetRegister,
+      let memory = memoryInput
+    {
       let writeback: UInt64
       if width == 8 {
         writeback = memory
@@ -1153,12 +1255,14 @@ public struct X64MMIOMemoryModifyOperation {
     writeData = nil
     completedFlags = nil
     memoryInput = nil
+    writebackMemory = false
     return flags
   }
 
-  /// The no-writeback retirement of every operation except XADD. XADD
-  /// retired through this form silently drops its architectural register
-  /// result, so compositions that can decode XADD must use the closure form.
+  /// The no-writeback retirement convenience. XADD and a failed CMPXCHG or
+  /// CMPXCHG8B retired through this form silently drop their architectural
+  /// register results, so compositions that can decode them must use the
+  /// closure form.
   public mutating func finish() -> UInt64? {
     finish { _, _ in }
   }

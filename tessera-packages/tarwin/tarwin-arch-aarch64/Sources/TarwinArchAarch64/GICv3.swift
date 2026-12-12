@@ -1264,17 +1264,6 @@ public func armGICv41VPEPendingBaseReadbackState(_ rawValue: UInt64) -> (dirty: 
     }
     @_semantics("tarwin.context.any")
     public func write64(at offset: UInt64, _ value: UInt64) { mmioStore64(address(offset), value) }
-    /// Trigger one already configured virtual SGI through GITS_SGIR. False
-    /// means the architectural SGI number is unrepresentable; vPE width and
-    /// configuration correctness are validated before this machine write by
-    /// the direct-injection composition.
-    @_semantics("tarwin.context.any")
-    public func triggerVirtualSGI(vpe: UInt16, interrupt: UInt8) -> Bool {
-      guard let value = armGICv41VirtualSGITriggerValue(vpe: vpe, interrupt: interrupt)
-      else { return false }
-      write64(.virtualSGITrigger, value)
-      return true
-    }
 
     @_semantics("tarwin.context.any")
     public func synchronize() { mmioSync() }
@@ -1619,6 +1608,19 @@ public func armGICv41VPEPendingBaseReadbackState(_ rawValue: UInt64) -> (dirty: 
     public func write64(_ offset: ArmGICITSOffset, _ value: UInt64) {
       mmioStore64(base + offset.rawValue, value)
     }
+
+    /// Trigger one already configured virtual SGI through GITS_SGIR. False
+    /// means the architectural SGI number is unrepresentable; vPE width and
+    /// configuration correctness are validated before this machine write by
+    /// the direct-injection composition.
+    @_semantics("tarwin.context.any")
+    public func triggerVirtualSGI(vpe: UInt16, interrupt: UInt8) -> Bool {
+      guard let value = armGICv41VirtualSGITriggerValue(vpe: vpe, interrupt: interrupt)
+      else { return false }
+      write64(.virtualSGITrigger, value)
+      return true
+    }
+
     @_semantics("tarwin.context.any")
     public func writeTableBase(index: UInt8, value: UInt64) -> Bool {
       guard index < 8 else { return false }
@@ -1689,6 +1691,67 @@ public func armGICv41VPEPendingBaseReadbackState(_ rawValue: UInt64) -> (dirty: 
       cacheCleanPoC(entry)
       cacheCleanPoC(entry + 16)
       mmioStore64(its + ArmGICITSOffset.commandWrite.rawValue, value)
+      return true
+    }
+
+    /// Publish one fixed bounded command batch transactionally. The queue
+    /// writer and reader are validated and the whole batch is prefitted
+    /// before the first queue-memory write; the entries are then copied in
+    /// order, cleaned to the point of coherence, and committed by one final
+    /// GITS_CWRITER update. False means no command in the batch became
+    /// visible to the ITS: either preflight failed before any write, or an
+    /// impossible post-preflight inconsistency stopped before the committing
+    /// writer update. True means every command became visible in publication
+    /// order.
+    ///
+    /// Completion waiting remains composition-owned. A batch whose last
+    /// command is SYNC or VSYNC is drained architecturally only when the ITS
+    /// has consumed that final command; `isDrained` is the single machine
+    /// sample a bounded wait may repeat.
+    // Invariant: `armGICITSCommandQueueBatchWriter` proved that every offset
+    // visited below is a whole in-queue command slot and that the slots were
+    // free at the preflight sample. The command lock makes this the only
+    // writer, so the ITS cannot consume any of them until the single writer
+    // update after all cache maintenance. The caller pinned the whole queue.
+    @_semantics("tarwin.context.any")
+    public func publish(_ batch: ArmGICITSCommandBatch) -> Bool {
+      let writer = mmioLoad64(its + ArmGICITSOffset.commandWrite.rawValue)
+      guard writer & ~UInt64(0xf_ffe0) == 0,
+        let reader = armGICITSCommandReaderValue(
+          mmioLoad64(its + ArmGICITSOffset.commandRead.rawValue)),
+        !reader.stalled
+      else { return false }
+      let tail = UInt32(writer)
+      guard
+        let finalTail = armGICITSCommandQueueBatchWriter(
+          writer: tail, reader: reader.byteOffset, queueBytes: queueBytes,
+          commandCount: batch.count),
+        let finalValue = armGICITSCommandWriterValue(
+          byteOffset: finalTail, queueBytes: queueBytes)
+      else { return false }
+
+      var entryOffset = tail
+      var index = 0
+      while index < Int(batch.count) {
+        guard let command = batch.command(at: index),
+          let next = armGICITSCommandQueueAdvance(
+            byteOffset: entryOffset, queueBytes: queueBytes)
+        else { return false }
+        let entry = queue + UInt64(entryOffset)
+        let words = unsafe UnsafeMutablePointer<UInt64>(bitPattern: UInt(entry))!
+        unsafe words[0] = command.word0
+        unsafe words[1] = command.word1
+        unsafe words[2] = command.word2
+        unsafe words[3] = command.word3
+        // As for a single command, the smallest cache line the architecture
+        // allows is sixteen bytes and the ITS reads memory, not this CPU's
+        // cache. Cleaning precedes the one committing writer update.
+        cacheCleanPoC(entry)
+        cacheCleanPoC(entry + 16)
+        entryOffset = next
+        index += 1
+      }
+      mmioStore64(its + ArmGICITSOffset.commandWrite.rawValue, finalValue)
       return true
     }
 

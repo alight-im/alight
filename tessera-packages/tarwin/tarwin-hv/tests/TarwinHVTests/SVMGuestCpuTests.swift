@@ -469,6 +469,71 @@ private final class Guest {
   #expect(guest.cpus[0].pc == 0x1002 && guest.registers()[0] == 5)
 }
 
+@Test func svmDeviceCompareExchangeEqualWritesBeforeRetiring() throws {
+  let guest = try Guest()
+  let system = guest.registers() + 16
+  system[0] = 1 | 1 << 4
+  system[8] = 8 | 0xc9b << 16 | 0xffff_ffff << 32
+  system[9] = 0
+  guest.cpus[0].systemDirty = true
+  guest.cpus[0].pc = 0x1000
+  guest.cpus[0].flags = 2
+  guest.replay.script.append { replay, r in
+    // cmpxchg [rbx], ecx. r[1] is RCX in the VMRUN spill image; RAX is the
+    // accumulator carried by the VMCB.
+    r[0] = 0xd000_0010
+    r[1] = 5
+    replay.write(VMCB.rax, UInt64(7))
+    replay.fetched([0x0f, 0xb1, 0x0b])
+    replay.stop(SVMExitCode.nestedPageFault, info1: 2, info2: 0xd000_0010, step: 3)
+  }
+
+  let read = try guest.exit()
+  #expect(read.reason == .mmio && !read.write && read.width == 4)
+  let supplied = guest.cpus[0].completion.supply(7)
+  #expect(supplied)
+  let write = try guest.exit()
+  #expect(write.write && write.data == 5 && write.width == 4)
+  #expect(guest.cpus[0].pc == 0x1000 && guest.cpus[0].flags == 2)
+
+  _ = guest.run()
+  #expect(guest.cpus[0].flags == 2 | 4 | 0x40)
+  #expect(guest.registers()[0] == 7 && guest.registers()[2] == 5)
+  #expect(guest.cpus[0].pc == 0x1003)
+}
+
+@Test func svmDeviceCompareExchangeFailureWritesBackBeforeRetiring() throws {
+  let guest = try Guest()
+  let system = guest.registers() + 16
+  system[0] = 1 | 1 << 4
+  system[8] = 8 | 0xc9b << 16 | 0xffff_ffff << 32
+  system[9] = 0
+  guest.cpus[0].systemDirty = true
+  guest.cpus[0].pc = 0x1000
+  guest.cpus[0].flags = 2
+  guest.replay.script.append { replay, r in
+    // A failed comparison still performs the architectural destination
+    // write, with the original memory bytes as its data.
+    r[0] = 0xd000_0010
+    r[1] = 5
+    replay.write(VMCB.rax, UInt64(7))
+    replay.fetched([0x0f, 0xb1, 0x0b])
+    replay.stop(SVMExitCode.nestedPageFault, info1: 2, info2: 0xd000_0010, step: 3)
+  }
+
+  let read = try guest.exit()
+  #expect(read.reason == .mmio && !read.write && read.width == 4)
+  let supplied = guest.cpus[0].completion.supply(9)
+  #expect(supplied)
+  let write = try guest.exit()
+  #expect(write.write && write.data == 9 && write.width == 4)
+  #expect(guest.cpus[0].pc == 0x1000 && guest.cpus[0].flags == 2)
+  _ = guest.run()
+  #expect(guest.cpus[0].flags == 2 | 1 | 0x10 | 0x80)
+  #expect(guest.registers()[0] == 9 && guest.registers()[2] == 5)
+  #expect(guest.cpus[0].pc == 0x1003)
+}
+
 @Test func svmControlRegistersFollowTheMachinePolicy() throws {
   let guest = try Guest()
   // MOV CR4, RAX with CR4.PAE set, which the machine offers.

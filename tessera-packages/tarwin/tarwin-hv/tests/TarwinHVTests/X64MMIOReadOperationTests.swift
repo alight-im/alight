@@ -490,8 +490,9 @@ private func x64MemoryModify(
 }
 
 @Test func x64MemoryDestinationRefusesNonRepresentableShapesAndLateAuthority() throws {
-  // A write bit is required, instruction fetch and missing linear-address
-  // evidence are not data accesses, and mod=3 is not memory.
+  // A write bit is required for an unconditional memory-destination write,
+  // instruction fetch and missing linear-address evidence are not data
+  // accesses, and mod=3 is not memory.
   #expect(x64MemoryModify([0x01, 0x03], qualification: 0x41) == nil)
   #expect(x64MemoryModify([0x01, 0x03], qualification: 0x42 | 4) == nil)
   #expect(x64MemoryModify([0x01, 0x03], qualification: 2) == nil)
@@ -759,10 +760,139 @@ private func x64MemoryModify(
   _ = highByte.finish { _, word in highWritten = word }
   #expect(highWritten == 0x3000)
 
-  // CMPXCHG's write half is conditional on the device bytes, so it stays on
-  // the architectural escape path rather than decoding here.
-  #expect(x64MemoryModify([0x0f, 0xb1, 0x03], registers: [0: 1]) == nil)
-  #expect(x64MemoryModify([0x0f, 0xb0, 0x03], registers: [0: 1]) == nil)
+  // Memory XCHG is implicitly atomic even without LOCK, so it stays on the
+  // architectural escape path rather than becoming two independent device
+  // transactions.
+  #expect(x64MemoryModify([0x87, 0x03], registers: [0: 1]) == nil)
+  #expect(x64MemoryModify([0x86, 0x03], registers: [0: 1]) == nil)
+}
+
+@Test func x64MemoryDestinationCompareExchangeEqualExposesReplacementWrite() throws {
+  // cmpxchg [rbx], ecx (0f b1 /r with ModRM reg=1): RAX's low dword is the
+  // comparison operand and ECX is the replacement datum captured at fault.
+  var access = try #require(
+    x64MemoryModify([0x0f, 0xb1, 0x0b], registers: [0: 7, 1: 5]))
+  #expect(access.kind == .cmpxchg && access.width == 4 && access.instructionLength == 3)
+  #expect(access.writeExit() == nil)
+  access.completeRead(7, flags: 2)
+  let write = try #require(access.writeExit())
+  #expect(write.write && write.data == 5 && write.width == 4)
+  var written = false
+  let flags = access.finish { _, _ in written = true }
+  // Equality leaves the accumulator untouched. The comparison result is
+  // exactly zero: ZF and PF set, CF, AF, SF and OF clear over bit one.
+  #expect(!written && flags == 2 | 4 | 0x40)
+  #expect(access.finish() == nil)
+
+  // Zero replacement data is still an owed write: the optional state is
+  // presence of the second effect, never a nonzero sentinel.
+  var zero = try #require(
+    x64MemoryModify([0x0f, 0xb1, 0x0b], registers: [0: 7, 1: 0]))
+  zero.completeRead(7, flags: 2)
+  let zeroWrite = try #require(zero.writeExit())
+  #expect(zeroWrite.write && zeroWrite.data == 0)
+}
+
+@Test func x64MemoryDestinationCompareExchangeFailureWritesBackMemory() throws {
+  // CMPXCHG has the same write-class evidence requirement as every other
+  // represented memory-destination operation: even a failed comparison
+  // performs the architectural destination write, with the original bytes
+  // as its data.
+  #expect(x64MemoryModify([0x0f, 0xb1, 0x0b], qualification: 0x41, registers: [0: 7, 1: 5]) == nil)
+  var access = try #require(
+    x64MemoryModify([0x0f, 0xb1, 0x0b], registers: [0: 7, 1: 5]))
+  access.completeRead(9, flags: 2)
+  let write = try #require(access.writeExit())
+  #expect(write.write && write.data == 9 && write.width == 4)
+  var accumulator: UInt64 = 0
+  var writtenIndex: UInt64 = x64MMIONoTargetRegister
+  let flags = access.finish { index, word in
+    writtenIndex = index
+    accumulator = word
+  }
+  // Seven minus nine sets CF, AF and SF. The failing comparison writes the
+  // device bytes into EAX, which zero-extends into RAX.
+  #expect(writtenIndex == 0 && accumulator == 9)
+  #expect(flags == 2 | 1 | 0x10 | 0x80)
+}
+
+@Test func x64MemoryDestinationCompareExchangeByteAndWideFormsAreExact() throws {
+  // cmpxchg [rbx], ch: without REX register digit five is the byte lane
+  // one of RCX. Its replacement datum is 0x12, while the comparison
+  // accumulator remains AL rather than a high-byte accumulator.
+  var byte = try #require(
+    x64MemoryModify([0x0f, 0xb0, 0x2b], registers: [0: 0xff07, 1: 0x1200]))
+  #expect(byte.kind == .cmpxchg && byte.width == 1)
+  byte.completeRead(9, flags: 2)
+  #expect(byte.writeExit()?.data == 9)
+  var byteAccumulator: UInt64 = 0
+  _ = byte.finish { _, word in byteAccumulator = word }
+  // The failed comparison replaces only AL in the stopped RAX image.
+  #expect(byteAccumulator == 0xff09)
+
+  var equalByte = try #require(
+    x64MemoryModify([0x0f, 0xb0, 0x2b], registers: [0: 0xff07, 1: 0x1200]))
+  equalByte.completeRead(7, flags: 2)
+  #expect(equalByte.writeExit()?.data == 0x12)
+
+  // REX.W selects the qword form and extends the replacement register with
+  // REX.R exactly as the other scalar integer forms do.
+  var wide = try #require(
+    x64MemoryModify([0x4c, 0x0f, 0xb1, 0x0b], registers: [0: 7, 9: 5]))
+  #expect(wide.kind == .cmpxchg && wide.width == 8 && wide.instructionLength == 4)
+  wide.completeRead(7, flags: 2)
+  #expect(wide.writeExit()?.data == 5)
+}
+
+@Test func x64MemoryDestinationCompareExchangeBytePairUsesImplicitRegisterPairs() throws {
+  // cmpxchg8b [rbx] (0f c7 /1). EDX:EAX is the accumulator and ECX:EBX the
+  // replacement, each high dword first architecturally but little-endian in
+  // the m64 memory datum.
+  let accumulator: UInt64 = 0x1111_1111_2222_2222
+  let replacement: UInt64 = 0x3333_3333_4444_4444
+  let registers: [UInt64: UInt64] = [
+    0: 0xffff_0000_2222_2222,
+    1: 0xffff_0000_3333_3333,
+    2: 0xffff_0000_1111_1111,
+    3: 0xffff_0000_4444_4444,
+  ]
+  var equal = try #require(
+    x64MemoryModify([0x0f, 0xc7, 0x0b], registers: registers))
+  #expect(equal.kind == .cmpxchg8b && equal.width == 8 && equal.instructionLength == 3)
+  equal.completeRead(accumulator, flags: 2 | 1 | 0x10 | 0x80)
+  #expect(equal.writeExit()?.data == replacement)
+  var equalRegisterWrite = false
+  let equalFlags = equal.finish { _, _ in equalRegisterWrite = true }
+  // Equality has no accumulator writeback. CF, AF and SF are unaffected;
+  // only ZF is set.
+  #expect(!equalRegisterWrite && equalFlags == 2 | 1 | 0x10 | 0x40 | 0x80)
+
+  let memory: UInt64 = 0x5555_5555_6666_6666
+  var failure = try #require(
+    x64MemoryModify([0x0f, 0xc7, 0x0b], registers: registers))
+  failure.completeRead(memory, flags: 2 | 1 | 0x40)
+  // The destination write exists even though the comparison failed; its
+  // datum is the original memory value.
+  #expect(failure.writeExit()?.data == memory)
+  var ax: UInt64 = 0
+  var dx: UInt64 = 0
+  let failureFlags = failure.finish { index, word in
+    if index == 0 { ax = word }
+    if index == 2 { dx = word }
+  }
+  #expect(ax == 0x6666_6666 && dx == 0x5555_5555)
+  // CF is unaffected while ZF is cleared; no other status bit is computed.
+  #expect(failureFlags == 2 | 1)
+
+  // REX.W makes this encoding CMPXCHG16B, whose sixteen-byte datum cannot
+  // travel in this scalar protocol; other group digits are not the form.
+  #expect(x64MemoryModify([0x48, 0x0f, 0xc7, 0x0b], registers: registers) == nil)
+  #expect(x64MemoryModify([0x0f, 0xc7, 0x33], registers: registers) == nil)
+  // Operand-size bytes do not narrow the fixed m64 access, only the exact
+  // instruction length.
+  let fixedWidth = try #require(
+    x64MemoryModify([0x66, 0x0f, 0xc7, 0x0b], registers: registers))
+  #expect(fixedWidth.width == 8 && fixedWidth.instructionLength == 4)
 }
 
 private func x64String(

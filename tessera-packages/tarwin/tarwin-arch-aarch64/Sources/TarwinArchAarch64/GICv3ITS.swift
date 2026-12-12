@@ -449,6 +449,72 @@ extension ArmITSCommand {
   }
 }
 
+// MARK: - Bounded command batches
+
+/// A fixed-capacity physical ITS command batch. Publication is transactional:
+/// either every live command becomes visible to the ITS in order, or none
+/// does. Four commands cover the architecture composition's longest bounded
+/// sequence (device/collection/event construction followed by the matching
+/// synchronization, and the direct-injection command/VSYNC pairs) without
+/// allocation on interrupt-management paths.
+///
+/// The batch does not impose one completion discipline. Physical translation
+/// sequences complete through SYNC and GICv4.1 virtual sequences through
+/// VSYNC; `endsInSynchronize` is machine-readable evidence for composition
+/// policy, not a constraint on what may be queued.
+public struct ArmGICITSCommandBatch: Equatable, Sendable {
+  public static let capacity: UInt8 = 4
+
+  private var commands: InlineArray<4, ArmITSCommand>
+  public private(set) var count: UInt8
+
+  @_semantics("tarwin.context.any")
+  public init() {
+    commands = InlineArray(repeating: ArmITSCommand())
+    count = 0
+  }
+
+  /// Append one command in publication order. False means the fixed capacity
+  /// is full; that is a caller construction error rather than queue
+  /// backpressure because these sequences are statically bounded.
+  @_semantics("tarwin.context.any")
+  public mutating func append(_ command: ArmITSCommand) -> Bool {
+    guard count < Self.capacity else { return false }
+    commands[Int(count)] = command
+    count += 1
+    return true
+  }
+
+  /// One live command, or nil outside the publication prefix. Unused capacity
+  /// is not a command and is never copied to the queue.
+  @_semantics("tarwin.context.any")
+  public func command(at index: Int) -> ArmITSCommand? {
+    guard index >= 0, index < Int(count) else { return nil }
+    return commands[index]
+  }
+
+  /// Whether the final live command is one of the architecture's two command
+  /// completion markers: physical SYNC or GICv4.1 VSYNC.
+  @_semantics("tarwin.context.any")
+  public var endsInSynchronize: Bool {
+    guard count != 0, let last = command(at: Int(count) - 1) else { return false }
+    let opcode = last.word0 & 0xff
+    return opcode == ArmITSCommandOpcode.synchronize.rawValue
+      || opcode == ArmITSCommandOpcode.virtualSynchronize.rawValue
+  }
+
+  /// Batches compare only their live publication prefix. Bytes beyond `count`
+  /// are unused capacity, not input consumed by the ITS.
+  @_semantics("tarwin.context.any")
+  public static func == (left: Self, right: Self) -> Bool {
+    guard left.count == right.count else { return false }
+    for index in 0..<Int(left.count) {
+      if left.commands[index] != right.commands[index] { return false }
+    }
+    return true
+  }
+}
+
 // MARK: - Command queue offsets
 
 /// Encode a GITS_CWRITER write placing the tail at a whole-command byte
@@ -501,6 +567,33 @@ public func armGICITSCommandQueueFreeBytes(
   else { return nil }
   if reader > writer { return reader - writer - 32 }
   return queueBytes - writer + reader - 32
+}
+
+/// Preflight one bounded batch against the circular queue and return the
+/// writer offset after its final command. Nil means the batch is empty or
+/// over fixed capacity, either register offset is malformed, or free space is
+/// insufficient. Performing this calculation before the first queue-memory
+/// write is what makes publication all-or-none: memory writes alone are not
+/// visible to the ITS because only the final GITS_CWRITER update commits the
+/// batch.
+@_semantics("tarwin.context.any")
+public func armGICITSCommandQueueBatchWriter(
+  writer: UInt32, reader: UInt32, queueBytes: UInt32, commandCount: UInt8
+) -> UInt32? {
+  guard commandCount != 0, commandCount <= ArmGICITSCommandBatch.capacity,
+    let free = armGICITSCommandQueueFreeBytes(
+      writer: writer, reader: reader, queueBytes: queueBytes),
+    free >= UInt32(commandCount) * UInt32(ArmITSCommand.byteCount)
+  else { return nil }
+  var tail = writer
+  var remaining = commandCount
+  while remaining != 0 {
+    guard let next = armGICITSCommandQueueAdvance(byteOffset: tail, queueBytes: queueBytes)
+    else { return nil }
+    tail = next
+    remaining -= 1
+  }
+  return tail
 }
 
 // MARK: - Table read-back

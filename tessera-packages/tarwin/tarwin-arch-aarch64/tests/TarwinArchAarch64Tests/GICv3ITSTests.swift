@@ -465,6 +465,81 @@ private func directInjectionCapabilities(vpeBits: UInt8 = 16) -> ArmGICv41Direct
   #expect(armGICITSCommandQueueFreeBytes(writer: 16, reader: 0, queueBytes: 4096) == nil)
 }
 
+@Test func itsCommandBatchPreservesExactPublicationPrefixAndCompletionEvidence() {
+  var batch = ArmGICITSCommandBatch()
+  #expect(batch.count == 0)
+  #expect(batch.command(at: 0) == nil)
+  #expect(!batch.endsInSynchronize)
+
+  let interrupt = ArmITSCommand(word0: 0x03, word1: 7, word2: 0x1122, word3: 0x3344)
+  let firstAppend = batch.append(interrupt)
+  #expect(firstAppend)
+  #expect(batch.count == 1)
+  #expect(batch.command(at: 0) == interrupt)
+  #expect(batch.command(at: 1) == nil)
+  #expect(batch.command(at: -1) == nil)
+  #expect(!batch.endsInSynchronize)
+
+  let sync = ArmITSCommand(word0: ArmITSCommandOpcode.synchronize.rawValue, word2: 0x0802_0000)
+  let syncAppend = batch.append(sync)
+  #expect(syncAppend)
+  #expect(batch.command(at: 1) == sync)
+  #expect(batch.endsInSynchronize)
+
+  let copy = batch
+  #expect(copy == batch)
+  var shorter = ArmGICITSCommandBatch()
+  let shorterAppend = shorter.append(interrupt)
+  #expect(shorterAppend)
+  #expect(shorter != batch)
+
+  let thirdAppend = batch.append(interrupt)
+  let fourthAppend = batch.append(interrupt)
+  #expect(thirdAppend)
+  #expect(fourthAppend)
+  #expect(batch.count == ArmGICITSCommandBatch.capacity)
+  let overflowAppend = batch.append(interrupt)
+  #expect(!overflowAppend)
+  #expect(batch.count == ArmGICITSCommandBatch.capacity)
+
+  var virtual = ArmGICITSCommandBatch()
+  let virtualAppend = virtual.append(
+    ArmITSCommand(word0: ArmITSCommandOpcode.virtualSynchronize.rawValue))
+  #expect(virtualAppend)
+  #expect(virtual.endsInSynchronize)
+}
+
+@Test func itsCommandBatchWriterPreflightIsTransactionalAndExactAtWrap() {
+  // One to four commands fit an empty 4 KiB queue and advance modulo the
+  // queue end. Zero or five is not a bounded architecture batch.
+  #expect(armGICITSCommandQueueBatchWriter(
+    writer: 0, reader: 0, queueBytes: 4096, commandCount: 1) == 32)
+  #expect(armGICITSCommandQueueBatchWriter(
+    writer: 0, reader: 0, queueBytes: 4096, commandCount: 4) == 128)
+  #expect(armGICITSCommandQueueBatchWriter(
+    writer: 0, reader: 0, queueBytes: 4096, commandCount: 0) == nil)
+  #expect(armGICITSCommandQueueBatchWriter(
+    writer: 0, reader: 0, queueBytes: 4096, commandCount: 5) == nil)
+
+  // writer 4064 with reader 64 has exactly two free entries: the first wraps
+  // to zero and the final writer is 32. A third would overtake the reader.
+  #expect(armGICITSCommandQueueFreeBytes(
+    writer: 4064, reader: 64, queueBytes: 4096) == 64)
+  #expect(armGICITSCommandQueueBatchWriter(
+    writer: 4064, reader: 64, queueBytes: 4096, commandCount: 2) == 32)
+  #expect(armGICITSCommandQueueBatchWriter(
+    writer: 4064, reader: 64, queueBytes: 4096, commandCount: 3) == nil)
+
+  // The reserved empty-entry invariant means a full-but-one queue cannot
+  // accept even one more command, and malformed offsets fail closed.
+  #expect(armGICITSCommandQueueBatchWriter(
+    writer: 0, reader: 32, queueBytes: 4096, commandCount: 1) == nil)
+  #expect(armGICITSCommandQueueBatchWriter(
+    writer: 16, reader: 0, queueBytes: 4096, commandCount: 1) == nil)
+  #expect(armGICITSCommandQueueBatchWriter(
+    writer: 0, reader: 4096, queueBytes: 4096, commandCount: 1) == nil)
+}
+
 @Test func itsTableBaseReadbackRoundtripsTheExactEncoding() {
   let encoded4K = armGICITSTableBase(
     type: .device, physical: 0x0800_0000, entrySize: 8, pages: 2, pageSize: .page4K)

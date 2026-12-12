@@ -959,6 +959,12 @@ tarwin_rv64_fp_save:
     vs8r.v v16, (t3)
     add t3, t3, t2
     vs8r.v v24, (t3)
+    /* The copy is exact rather than destructive: once the whole-register
+       stores no longer depend on a zero prestart, the interrupted element
+       index captured above is live again.  Kernel floating-point brackets
+       still replace it with their reset control state themselves. */
+    ld t0, TARWIN_RV64_FP_VSTART(a0)
+    csrw vstart, t0
     ret
 9:  unimp
 

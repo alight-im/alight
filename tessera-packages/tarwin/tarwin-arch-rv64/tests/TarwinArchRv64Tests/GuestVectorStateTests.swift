@@ -182,6 +182,20 @@ private func storeGuestVectorWord(
     address: UInt64(UInt(bitPattern: image.baseAddress)), count: bytes - 1, vlenb: 8192))
 }
 
+@Test func guestVectorImageDisjointnessIsExactAtBothBoundaries() throws {
+  let bytes = try #require(Rv64GuestVectorStateLayout.byteCount(vlenb: 16))
+  let storage = UnsafeMutableRawBufferPointer.allocate(byteCount: bytes * 2, alignment: 64)
+  defer { storage.deallocate() }
+  let first = UnsafeRawBufferPointer(rebasing: storage[..<bytes])
+  let adjacent = UnsafeRawBufferPointer(rebasing: storage[bytes..<(bytes * 2)])
+  let overlapping = UnsafeRawBufferPointer(rebasing: storage[1..<(bytes + 1)])
+
+  #expect(rv64GuestVectorImagesDisjoint(first, adjacent))
+  #expect(rv64GuestVectorImagesDisjoint(adjacent, first))
+  #expect(!rv64GuestVectorImagesDisjoint(first, overlapping))
+  #expect(!rv64GuestVectorImagesDisjoint(overlapping, first))
+}
+
 private func storeMachineContextWord(
   _ context: UnsafeMutableRawBufferPointer, _ offset: Int, _ value: UInt64
 ) {

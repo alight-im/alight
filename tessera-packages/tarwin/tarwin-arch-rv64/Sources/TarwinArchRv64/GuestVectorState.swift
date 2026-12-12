@@ -294,8 +294,11 @@ public func rv64GuestVectorControl(
     UnsafeRawBufferPointer(image), capabilities: capabilities)
 }
 
+/// Whether two transfer images cannot overlap. A host and guest image that
+/// alias would make the entry bracket destroy the state it is required to
+/// restore, so overlap is malformed composition input rather than a copy.
 @_semantics("tarwin.context.any")
-private func rv64VectorTransferRangesDisjoint(
+public func rv64GuestVectorImagesDisjoint(
   _ first: UnsafeRawBufferPointer, _ second: UnsafeRawBufferPointer
 ) -> Bool {
   guard let firstBase = first.baseAddress, let secondBase = second.baseAddress else { return false }
@@ -362,7 +365,7 @@ private func rv64VectorTransferCopy(
     Rv64GuestVectorStateLayout.validStorage(
       address: UInt64(UInt(bitPattern: imageBase)), count: image.count,
       vlenb: capabilities.vectorLengthBytes),
-    unsafe rv64VectorTransferRangesDisjoint(
+    unsafe rv64GuestVectorImagesDisjoint(
       machineContext, UnsafeRawBufferPointer(image))
   else { return false }
 
@@ -439,7 +442,7 @@ private func rv64VectorTransferCopy(
     Rv64MachineContextLayout.validStorage(
       address: UInt64(UInt(bitPattern: contextBase)), count: machineContext.count,
       vlenb: capabilities.vectorLengthBytes),
-    unsafe rv64VectorTransferRangesDisjoint(
+    unsafe rv64GuestVectorImagesDisjoint(
       image, UnsafeRawBufferPointer(machineContext)),
     unsafe rv64GuestVectorImageValid(image, capabilities: capabilities)
   else { return false }
@@ -469,3 +472,126 @@ private func rv64VectorTransferCopy(
     byteCount: vectorBytes)
   return true
 }
+
+#if arch(riscv64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
+  @_extern(c, "tarwin_rv64_fp_save")
+  @_semantics("tarwin.context.any")
+  private func rv64GuestVectorSave(_ storage: UInt64, _ vlenb: UInt64)
+
+  @_extern(c, "tarwin_rv64_fp_restore")
+  @_semantics("tarwin.context.any")
+  private func rv64GuestVectorRestore(_ storage: UInt64, _ vlenb: UInt64)
+
+  // Invariant: `validStorage` has proved one aligned image of exactly the
+  // machine-dependent transfer size. The assembly copy writes or reads
+  // exactly that shape and stops rather than write when the hart's `vlenb`
+  // differs. The caller owns the image and interrupt exclusion of the live
+  // lane.
+  @_semantics("tarwin.context.any")
+  private func rv64GuestVectorImageAddress(
+    _ image: UnsafeRawBufferPointer,
+    capabilities: Rv64GuestVectorCapabilities
+  ) -> UInt64? {
+    guard let base = image.baseAddress else { return nil }
+    let address = UInt64(UInt(bitPattern: base))
+    return Rv64GuestVectorStateLayout.validStorage(
+      address: address, count: image.count, vlenb: capabilities.vectorLengthBytes)
+      ? address : nil
+  }
+
+  /// Capture the live scalar floating-point and complete RVV state of the
+  /// current hart into one canonical transfer image. The caller owns
+  /// interrupt exclusion and the execution lane whose registers are live.
+  /// The copy itself is non-destructive: the assembly primitive temporarily
+  /// zeroes `vstart` only while whole-register stores move the register file,
+  /// then restores the captured interrupted element index before returning.
+  /// False means the storage shape or post-copy architectural validation
+  /// failed; machine state that fails validation is evidence of a hart or
+  /// composition defect, never an image a migration may reinterpret.
+  @_semantics("tarwin.context.any")
+  @unsafe public func captureRv64GuestVectorState(
+    into image: UnsafeMutableRawBufferPointer,
+    capabilities: Rv64GuestVectorCapabilities
+  ) -> Bool {
+    guard let address = unsafe rv64GuestVectorImageAddress(
+      UnsafeRawBufferPointer(image), capabilities: capabilities)
+    else { return false }
+    // The copy primitive owns every architectural field but not the two
+    // reserved format qwords. Clear exactly those bytes before the capture
+    // so a reused image cannot carry hidden state across the transfer.
+    for offset in Rv64GuestVectorStateLayout.reservedBase..<Rv64GuestVectorStateLayout.vectorRegisters {
+      unsafe image[offset] = 0
+    }
+    rv64GuestVectorSave(address, capabilities.vectorLengthBytes)
+    return unsafe rv64GuestVectorImageValid(
+      UnsafeRawBufferPointer(image), capabilities: capabilities)
+  }
+
+  /// Install one validated transfer image as the live scalar floating-point
+  /// and vector state of the current hart. Validation precedes the copy, so
+  /// malformed migration input cannot fault the kernel or partially
+  /// reinterpret vector control state. The caller owns interrupt exclusion
+  /// and must not return to another execution lane before restoring that
+  /// lane's state.
+  @_semantics("tarwin.context.any")
+  @unsafe public func installRv64GuestVectorState(
+    _ image: UnsafeRawBufferPointer,
+    capabilities: Rv64GuestVectorCapabilities
+  ) -> Bool {
+    guard let address = unsafe rv64GuestVectorImageAddress(image, capabilities: capabilities),
+      unsafe rv64GuestVectorImageValid(image, capabilities: capabilities)
+    else { return false }
+    rv64GuestVectorRestore(address, capabilities.vectorLengthBytes)
+    return true
+  }
+
+  // Invariant: The address was validated by `rv64GuestVectorImageAddress`
+  // and the image was captured from this hart, so its control words are
+  // already architectural hardware state. This restore is only for the host
+  // half of one exact bracket, never for untrusted migration input.
+  @_semantics("tarwin.context.any")
+  @unsafe private func rv64RestoreCapturedVectorState(
+    _ image: UnsafeRawBufferPointer,
+    capabilities: Rv64GuestVectorCapabilities
+  ) {
+    if let address = unsafe rv64GuestVectorImageAddress(image, capabilities: capabilities) {
+      rv64GuestVectorRestore(address, capabilities.vectorLengthBytes)
+    }
+  }
+
+  /// Run an rv64 guest with its complete scalar floating-point/vector state
+  /// installed. `hostImage` and `guestImage` are caller-pinned, disjoint
+  /// transfer images for the machine's uniform VLEN. The host state is
+  /// captured first, the validated guest image is live across the guest run,
+  /// the exit state is captured back into `guestImage`, and the captured
+  /// host state is restored before this wrapper returns. False means no
+  /// guest instruction ran, either because the ordinary run-state operands
+  /// or the vector images were malformed.
+  ///
+  /// The wrapper performs no allocation and no floating-point or vector work
+  /// of its own. The caller holds the same interrupt exclusion required by
+  /// `rvRunGuest`; that exclusion is what makes the four-state bracket
+  /// indivisible with respect to the host lane.
+  @_semantics("tarwin.context.any")
+  @unsafe public func rvRunGuestWithVectorState(
+    state: UnsafeMutableBufferPointer<UInt64>,
+    hostImage: UnsafeMutableRawBufferPointer,
+    guestImage: UnsafeMutableRawBufferPointer,
+    capabilities: Rv64GuestVectorCapabilities
+  ) -> Bool {
+    guard unsafe rv64GuestVectorImagesDisjoint(
+      UnsafeRawBufferPointer(hostImage), UnsafeRawBufferPointer(guestImage)),
+      unsafe rv64GuestVectorImageValid(
+        UnsafeRawBufferPointer(guestImage), capabilities: capabilities),
+      unsafe captureRv64GuestVectorState(into: hostImage, capabilities: capabilities)
+    else { return false }
+    guard unsafe installRv64GuestVectorState(
+      UnsafeRawBufferPointer(guestImage), capabilities: capabilities)
+    else { return false }
+    let ran = unsafe rvRunGuest(state: state)
+    _ = unsafe captureRv64GuestVectorState(into: guestImage, capabilities: capabilities)
+    unsafe rv64RestoreCapturedVectorState(
+      UnsafeRawBufferPointer(hostImage), capabilities: capabilities)
+    return ran
+  }
+#endif

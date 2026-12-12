@@ -381,6 +381,9 @@ labelled_pad:
     la a0, fp_storage
     li a1, 16
     call tarwin_rv64_fp_save
+    /* Capture itself is non-destructive: the interrupted element index must
+       still be live before the test deliberately replaces the state. */
+    CHECK_VECTOR_STATE 0x1000, VECTOR_A_VTYPE, VECTOR_A_VL, VECTOR_A_VSTART, VECTOR_A_VCSR
     SET_VECTOR_STATE 0x2000, VECTOR_B_VTYPE, VECTOR_B_VL, VECTOR_B_VSTART, VECTOR_B_VCSR
     la a0, fp_storage
     li a1, 16

@@ -665,6 +665,78 @@ private final class Guest {
   #expect(guest.cpus[1].pc == 0x1006 && guest.registers(1)[0] == 5)
 }
 
+@Test func vmxDeviceCompareExchangeEqualWritesBeforeRetiring() throws {
+  let guest = try Guest(cpuCount: 2)
+  let system = guest.registers(1) + 16
+  system[0] = 1 | 1 << 4
+  system[8] = 8 | 0xc9b << 16 | 0xffff_ffff << 32
+  system[9] = 0
+  guest.cpus[1].systemDirty = true
+  guest.cpus[1].pc = 0x1000
+  guest.cpus[1].flags = 2
+  guest.registers(1)[0] = 7
+  // RCX is word two in the vCPU's spill layout.
+  guest.registers(1)[2] = 5
+  // cmpxchg [0xd0000010], ecx.
+  let bytes: [UInt8] = [0x0f, 0xb1, 0x0d, 0x10, 0x00, 0x00, 0xd0]
+  for (index, byte) in bytes.enumerated() { guest.replay.memory[0x1000 + index] = byte }
+  guest.replay.script.append { replay, _ in
+    replay.fields[0x2400] = 0xd000_0010
+    replay.stop(48, qualification: 2 | 1 << 7, length: 7)
+  }
+
+  let read = try guest.exit(1)
+  #expect(read.reason == .mmio && !read.write && read.width == 4)
+  #expect(read.address == 0xd000_0010 && read.registerIndex == x64MMIONoTargetRegister)
+  let supplied = guest.cpus[1].completion.supply(7)
+  #expect(supplied)
+  let write = try guest.exit(1)
+  #expect(write.write && write.data == 5 && write.width == 4)
+  // The replacement write is still outstanding, so neither the comparison
+  // flags nor the program counter may be visible yet.
+  #expect(guest.cpus[1].flags == 2 && guest.cpus[1].pc == 0x1000)
+
+  _ = guest.run(1)
+  #expect(guest.cpus[1].flags == 2 | 4 | 0x40)
+  #expect(guest.registers(1)[0] == 7 && guest.registers(1)[2] == 5)
+  #expect(guest.cpus[1].pc == 0x1007)
+}
+
+@Test func vmxDeviceCompareExchangeFailureWritesBackBeforeRetiring() throws {
+  let guest = try Guest(cpuCount: 2)
+  let system = guest.registers(1) + 16
+  system[0] = 1 | 1 << 4
+  system[8] = 8 | 0xc9b << 16 | 0xffff_ffff << 32
+  system[9] = 0
+  guest.cpus[1].systemDirty = true
+  guest.cpus[1].pc = 0x1000
+  guest.cpus[1].flags = 2
+  guest.registers(1)[0] = 7
+  guest.registers(1)[2] = 5
+  // cmpxchg [0xd0000010], ecx. A failed comparison still performs the
+  // architectural destination write, with the original memory bytes as data.
+  let bytes: [UInt8] = [0x0f, 0xb1, 0x0d, 0x10, 0x00, 0x00, 0xd0]
+  for (index, byte) in bytes.enumerated() { guest.replay.memory[0x1000 + index] = byte }
+  guest.replay.script.append { replay, _ in
+    replay.fields[0x2400] = 0xd000_0010
+    replay.stop(48, qualification: 2 | 1 << 7, length: 7)
+  }
+
+  let read = try guest.exit(1)
+  #expect(read.reason == .mmio && !read.write && read.width == 4)
+  let supplied = guest.cpus[1].completion.supply(9)
+  #expect(supplied)
+  let write = try guest.exit(1)
+  #expect(write.write && write.data == 9 && write.width == 4)
+  #expect(guest.cpus[1].flags == 2 && guest.cpus[1].pc == 0x1000)
+  _ = guest.run(1)
+  // Seven minus nine sets CF, AF and SF. The device bytes retire into EAX,
+  // zero-extending into RAX, only after their writeback has completed.
+  #expect(guest.cpus[1].flags == 2 | 1 | 0x10 | 0x80)
+  #expect(guest.registers(1)[0] == 9 && guest.registers(1)[2] == 5)
+  #expect(guest.cpus[1].pc == 0x1007)
+}
+
 @Test func vmxDeviceRepeatStoreIteratesOncePerExitUntilTheCountEnds() throws {
   let guest = try Guest(cpuCount: 2)
   let system = guest.registers(1) + 16

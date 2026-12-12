@@ -128,3 +128,38 @@ struct TPM2SHA256 {
     return state.finish()
   }
 }
+
+extension TPM2SHA256 {
+  /// The complete streaming state in a stopped machine's record. A sequence
+  /// object paused mid-message is guest-observable state: a snapshot that
+  /// dropped it would let the same handle complete with a different digest
+  /// after a restore, which no power boundary excuses.
+  func encodeState(into out: inout StateWriter) {
+    let words: [UInt32] = [h.0, h.1, h.2, h.3, h.4, h.5, h.6, h.7]
+    for word in words { out.put(UInt64(word), 4) }
+    out.put(total, 8)
+    out.put(UInt64(fill), 1)
+    for index in 0..<64 { out.put(UInt64(block[index]), 1) }
+    out.put(finished)
+  }
+
+  /// The inverse of `encodeState`. A finished state is terminal: no live
+  /// sequence can hold one, so a record containing it is foreign state.
+  static func decodeState(from reader: inout StateReader) -> TPM2SHA256? {
+    var state = TPM2SHA256()
+    let words = (0..<8).map { _ in UInt32(reader.take(4)) }
+    state.h = (words[0], words[1], words[2], words[3], words[4], words[5], words[6], words[7])
+    state.total = reader.take(8)
+    let fill = Int(reader.take(1))
+    var block = InlineArray<64, UInt8>(repeating: 0)
+    for index in 0..<64 { block[index] = UInt8(reader.take(1)) }
+    let finished = reader.flag()
+    guard !reader.failed, !finished, fill < 64 else { return nil }
+    // `total` and `fill` are not independent: the uncounted bytes of a block
+    // are exactly the total modulo the block size. Anything else is foreign.
+    guard state.total % 64 == UInt64(fill) else { return nil }
+    state.fill = fill
+    state.block = block
+    return state
+  }
+}
