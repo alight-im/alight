@@ -1970,11 +1970,318 @@ private func recursionDiagnostics(in sil: String, module: String) -> [String] {
       """)
   }
 
+  // A reporting-overflow instance witness has a different indirect shape
+  // from the static operators: output, right operand, then self, and no
+  // trailing metatype. The operation writes the partial integer through the
+  // output cell; this shape checks that memory result exactly.
+  func exactIndirectReportingOverflowPartial(
+    type: String, initializer: String, comparison: String,
+    left: Int, right: Int, expectedPartial: Int,
+    callee: String, substitution: String, applicationType: String
+  ) -> String {
+    program(body: """
+      bb0:
+        %40 = metatype $@thin \(type).Type
+        %41 = integer_literal $Builtin.IntLiteral, \(left), loc "ex.swift":2:9, scope 2
+        %42 = function_ref @\(initializer) : $@convention(method) (Builtin.IntLiteral, @thin \(type).Type) -> \(type), loc "ex.swift":2:9, scope 2
+        %43 = apply %42(%41, %40) : $@convention(method) (Builtin.IntLiteral, @thin \(type).Type) -> \(type), loc "ex.swift":2:9, scope 2
+        %44 = integer_literal $Builtin.IntLiteral, \(right), loc "ex.swift":2:13, scope 2
+        %45 = apply %42(%44, %40) : $@convention(method) (Builtin.IntLiteral, @thin \(type).Type) -> \(type), loc "ex.swift":2:13, scope 2
+        %46 = alloc_stack $\(type), loc "ex.swift":2:10, scope 2
+        %47 = alloc_stack $\(type), loc "ex.swift":2:10, scope 2
+        store %43 to [trivial] %47, loc "ex.swift":2:10, scope 2
+        %48 = alloc_stack $\(type), loc "ex.swift":2:14, scope 2
+        store %45 to [trivial] %48, loc "ex.swift":2:14, scope 2
+        %49 = \(callee)
+        %50 = apply %49<\(substitution)>(%46, %48, %47) : \(applicationType), loc "ex.swift":2:11, scope 2
+        %51 = load [trivial] %46 : $*\(type), loc "ex.swift":2:11, scope 2
+        %52 = integer_literal $Builtin.IntLiteral, \(expectedPartial), loc "ex.swift":2:18, scope 2
+        %53 = apply %42(%52, %40) : $@convention(method) (Builtin.IntLiteral, @thin \(type).Type) -> \(type), loc "ex.swift":2:18, scope 2
+        %54 = function_ref @\(comparison) : $@convention(method) (\(type), \(type), @thin \(type).Type) -> Bool, loc "ex.swift":2:15, scope 2
+        %55 = apply %54(%51, %53, %40) : $@convention(method) (\(type), \(type), @thin \(type).Type) -> Bool, loc "ex.swift":2:15, scope 2
+        %56 = struct_extract %55, #Bool._value, loc "ex.swift":2:15, scope 2
+        cond_br %56, bb1, bb2, loc "ex.swift":2:5, scope 2
+      bb1:
+        \(indented(save))
+        \(indented(use))
+        \(indented(restore))
+        br bb3, loc "ex.swift":6:3, scope 2
+      bb2:
+        \(indented(use))
+        br bb3, loc "ex.swift":7:3, scope 2
+      \(epilogue)
+      """)
+  }
+
+  // The direct SSA result of the same witness is the overflow Boolean. The
+  // edge corresponding to `expectedOverflow` is bracketed and the other edge
+  // is poisoned, so the fixture is clean only when that Boolean is exact.
+  func exactIndirectReportingOverflowFlag(
+    type: String, initializer: String,
+    left: Int, right: Int, expectedOverflow: Bool,
+    callee: String, substitution: String, applicationType: String
+  ) -> String {
+    let bracketed = indented(save) + "\n" + indented(use) + "\n" + indented(restore)
+    let unbracketed = indented(use)
+    let overflowBody = expectedOverflow ? bracketed : unbracketed
+    let normalBody = expectedOverflow ? unbracketed : bracketed
+    return program(body: """
+      bb0:
+        %40 = metatype $@thin \(type).Type
+        %41 = integer_literal $Builtin.IntLiteral, \(left), loc "ex.swift":2:9, scope 2
+        %42 = function_ref @\(initializer) : $@convention(method) (Builtin.IntLiteral, @thin \(type).Type) -> \(type), loc "ex.swift":2:9, scope 2
+        %43 = apply %42(%41, %40) : $@convention(method) (Builtin.IntLiteral, @thin \(type).Type) -> \(type), loc "ex.swift":2:9, scope 2
+        %44 = integer_literal $Builtin.IntLiteral, \(right), loc "ex.swift":2:13, scope 2
+        %45 = apply %42(%44, %40) : $@convention(method) (Builtin.IntLiteral, @thin \(type).Type) -> \(type), loc "ex.swift":2:13, scope 2
+        %46 = alloc_stack $\(type), loc "ex.swift":2:10, scope 2
+        %47 = alloc_stack $\(type), loc "ex.swift":2:10, scope 2
+        store %43 to [trivial] %47, loc "ex.swift":2:10, scope 2
+        %48 = alloc_stack $\(type), loc "ex.swift":2:14, scope 2
+        store %45 to [trivial] %48, loc "ex.swift":2:14, scope 2
+        %49 = \(callee)
+        %50 = apply %49<\(substitution)>(%46, %48, %47) : \(applicationType), loc "ex.swift":2:11, scope 2
+        %51 = struct_extract %50, #Bool._value, loc "ex.swift":2:11, scope 2
+        cond_br %51, bb1, bb2, loc "ex.swift":2:5, scope 2
+      bb1:
+        \(overflowBody)
+        br bb3, loc "ex.swift":6:3, scope 2
+      bb2:
+        \(normalBody)
+        br bb3, loc "ex.swift":7:3, scope 2
+      \(epilogue)
+      """)
+  }
+
   let binaryIntegerWitnessType = "$@convention(witness_method: BinaryInteger) <τ_0_0 where τ_0_0 : BinaryInteger><τ_1_0 where τ_1_0 : BinaryInteger> (@in_guaranteed τ_0_0, @in_guaranteed τ_1_0, @thick τ_0_0.Type) -> @out τ_0_0"
+  let binaryIntegerSameTypeWitnessType = "$@convention(witness_method: BinaryInteger) <τ_0_0 where τ_0_0 : BinaryInteger> (@in_guaranteed τ_0_0, @in_guaranteed τ_0_0, @thick τ_0_0.Type) -> @out τ_0_0"
+  let additiveArithmeticWitnessType = "$@convention(witness_method: AdditiveArithmetic) <τ_0_0 where τ_0_0 : AdditiveArithmetic> (@in_guaranteed τ_0_0, @in_guaranteed τ_0_0, @thick τ_0_0.Type) -> @out τ_0_0"
+  let numericWitnessType = "$@convention(witness_method: Numeric) <τ_0_0 where τ_0_0 : Numeric> (@in_guaranteed τ_0_0, @in_guaranteed τ_0_0, @thick τ_0_0.Type) -> @out τ_0_0"
   let unaryBinaryIntegerWitnessType = "$@convention(witness_method: BinaryInteger) <τ_0_0 where τ_0_0 : BinaryInteger> (@in_guaranteed τ_0_0, @thick τ_0_0.Type) -> @out τ_0_0"
   let unarySignedNumericWitnessType = "$@convention(witness_method: SignedNumeric) <τ_0_0 where τ_0_0 : SignedNumeric> (@in_guaranteed τ_0_0, @thick τ_0_0.Type) -> @out τ_0_0"
   let fixedWidthIntegerWitnessType = "$@convention(witness_method: FixedWidthInteger) <τ_0_0 where τ_0_0 : FixedWidthInteger> (@in_guaranteed τ_0_0, @in_guaranteed τ_0_0, @thick τ_0_0.Type) -> @out τ_0_0"
   let fixedWidthIntegerExtensionType = "$@convention(method) <τ_0_0 where τ_0_0 : FixedWidthInteger> (@in_guaranteed τ_0_0, @in_guaranteed τ_0_0, @thick τ_0_0.Type) -> @out τ_0_0"
+  let reportingOverflowWitnessType = "$@convention(witness_method: FixedWidthInteger) <τ_0_0 where τ_0_0 : FixedWidthInteger> (@in_guaranteed τ_0_0, @in_guaranteed τ_0_0) -> (@out τ_0_0, Bool)"
+
+  // Ordinary arithmetic witnesses write their result through indirect memory
+  // just as shifts do. Exact non-trapping operands therefore select the exact
+  // control-flow edge: `100 + 20 == 120` in eight signed bits.
+  let exactWitnessAddition = exactIndirectBinaryCoreOperation(
+    type: "Int8", initializer: "$ss4Int8V22_builtinIntegerLiteralABBI_tcfC",
+    comparison: "$ss4Int8V2eeoiySbAB_ABtFZ",
+    left: 100, right: 20, expected: 120,
+    callee: "witness_method $Int8, #AdditiveArithmetic.\"+\" : <Self where Self : AdditiveArithmetic> (Self.Type) -> (Self, Self) -> Self : \(additiveArithmeticWitnessType)",
+    substitution: "Int8", applicationType: additiveArithmeticWitnessType)
+  #expect(diagnostics(of: exactWitnessAddition).isEmpty)
+
+  // Unsigned subtraction is exact only on its non-trapping edge:
+  // `100 - 20 == 80` in `UInt8`.
+  let exactWitnessSubtraction = exactIndirectBinaryCoreOperation(
+    type: "UInt8", initializer: "$ss5UInt8V22_builtinIntegerLiteralABBI_tcfC",
+    comparison: "$ss5UInt8V2eeoiySbAB_ABtFZ",
+    left: 100, right: 20, expected: 80,
+    callee: "witness_method $UInt8, #AdditiveArithmetic.\"-\" : <Self where Self : AdditiveArithmetic> (Self.Type) -> (Self, Self) -> Self : \(additiveArithmeticWitnessType)",
+    substitution: "UInt8", applicationType: additiveArithmeticWitnessType)
+  #expect(diagnostics(of: exactWitnessSubtraction).isEmpty)
+
+  // Multiplication is a `Numeric` witness rather than an additive one.
+  let exactWitnessMultiplication = exactIndirectBinaryCoreOperation(
+    type: "Int16", initializer: "$ss5Int16V22_builtinIntegerLiteralABBI_tcfC",
+    comparison: "$ss5Int16V2eeoiySbAB_ABtFZ",
+    left: 30, right: 40, expected: 1200,
+    callee: "witness_method $Int16, #Numeric.\"*\" : <Self where Self : Numeric> (Self.Type) -> (Self, Self) -> Self : \(numericWitnessType)",
+    substitution: "Int16", applicationType: numericWitnessType)
+  #expect(diagnostics(of: exactWitnessMultiplication).isEmpty)
+
+  // Fixed-width division and remainder use truncating core integer semantics
+  // on the edge where the divisor is nonzero and no division overflow occurs.
+  let exactWitnessDivision = exactIndirectBinaryCoreOperation(
+    type: "Int8", initializer: "$ss4Int8V22_builtinIntegerLiteralABBI_tcfC",
+    comparison: "$ss4Int8V2eeoiySbAB_ABtFZ",
+    left: -100, right: 5, expected: -20,
+    callee: "witness_method $Int8, #BinaryInteger.\"/\" : <Self where Self : BinaryInteger> (Self.Type) -> (Self, Self) -> Self : \(binaryIntegerSameTypeWitnessType)",
+    substitution: "Int8", applicationType: binaryIntegerSameTypeWitnessType)
+  #expect(diagnostics(of: exactWitnessDivision).isEmpty)
+
+  let exactWitnessRemainder = exactIndirectBinaryCoreOperation(
+    type: "UInt8", initializer: "$ss5UInt8V22_builtinIntegerLiteralABBI_tcfC",
+    comparison: "$ss5UInt8V2eeoiySbAB_ABtFZ",
+    left: 250, right: 20, expected: 10,
+    callee: "witness_method $UInt8, #BinaryInteger.\"%\" : <Self where Self : BinaryInteger> (Self.Type) -> (Self, Self) -> Self : \(binaryIntegerSameTypeWitnessType)",
+    substitution: "UInt8", applicationType: binaryIntegerSameTypeWitnessType)
+  #expect(diagnostics(of: exactWitnessRemainder).isEmpty)
+
+  // BinaryInteger bitwise witnesses are pure operations on the same indirect
+  // memory shape. Each result is width-exact even when a sign bit is set.
+  let exactWitnessBitwiseAnd = exactIndirectBinaryCoreOperation(
+    type: "UInt8", initializer: "$ss5UInt8V22_builtinIntegerLiteralABBI_tcfC",
+    comparison: "$ss5UInt8V2eeoiySbAB_ABtFZ",
+    left: 84, right: 54, expected: 20,
+    callee: "witness_method $UInt8, #BinaryInteger.\"&\" : <Self where Self : BinaryInteger> (Self.Type) -> (Self, Self) -> Self : \(binaryIntegerSameTypeWitnessType)",
+    substitution: "UInt8", applicationType: binaryIntegerSameTypeWitnessType)
+  #expect(diagnostics(of: exactWitnessBitwiseAnd).isEmpty)
+
+  let exactWitnessBitwiseOr = exactIndirectBinaryCoreOperation(
+    type: "UInt8", initializer: "$ss5UInt8V22_builtinIntegerLiteralABBI_tcfC",
+    comparison: "$ss5UInt8V2eeoiySbAB_ABtFZ",
+    left: 80, right: 6, expected: 86,
+    callee: "witness_method $UInt8, #BinaryInteger.\"|\" : <Self where Self : BinaryInteger> (Self.Type) -> (Self, Self) -> Self : \(binaryIntegerSameTypeWitnessType)",
+    substitution: "UInt8", applicationType: binaryIntegerSameTypeWitnessType)
+  #expect(diagnostics(of: exactWitnessBitwiseOr).isEmpty)
+
+  let exactWitnessBitwiseXor = exactIndirectBinaryCoreOperation(
+    type: "UInt8", initializer: "$ss5UInt8V22_builtinIntegerLiteralABBI_tcfC",
+    comparison: "$ss5UInt8V2eeoiySbAB_ABtFZ",
+    left: 85, right: 15, expected: 90,
+    callee: "witness_method $UInt8, #BinaryInteger.\"^\" : <Self where Self : BinaryInteger> (Self.Type) -> (Self, Self) -> Self : \(binaryIntegerSameTypeWitnessType)",
+    substitution: "UInt8", applicationType: binaryIntegerSameTypeWitnessType)
+  #expect(diagnostics(of: exactWitnessBitwiseXor).isEmpty)
+
+  // `120 + 10` traps in `Int8`; it has no wrapped normal result that could
+  // make the following comparison exact and prune the unbracketed edge.
+  let trappingWitnessAddition = exactIndirectBinaryCoreOperation(
+    type: "Int8", initializer: "$ss4Int8V22_builtinIntegerLiteralABBI_tcfC",
+    comparison: "$ss4Int8V2eeoiySbAB_ABtFZ",
+    left: 120, right: 10, expected: -126,
+    callee: "witness_method $Int8, #AdditiveArithmetic.\"+\" : <Self where Self : AdditiveArithmetic> (Self.Type) -> (Self, Self) -> Self : \(additiveArithmeticWitnessType)",
+    substitution: "Int8", applicationType: additiveArithmeticWitnessType)
+  #expect(
+    diagnostics(of: trappingWitnessAddition) == [
+      "ex.swift:2:6: error: 'bracketed()' uses floating-point or vector state before the bracketing lazy save"
+    ])
+
+  // Division by zero is likewise a trap, not an exact zero result.
+  let trappingWitnessDivision = exactIndirectBinaryCoreOperation(
+    type: "Int8", initializer: "$ss4Int8V22_builtinIntegerLiteralABBI_tcfC",
+    comparison: "$ss4Int8V2eeoiySbAB_ABtFZ",
+    left: 4, right: 0, expected: 0,
+    callee: "witness_method $Int8, #BinaryInteger.\"/\" : <Self where Self : BinaryInteger> (Self.Type) -> (Self, Self) -> Self : \(binaryIntegerSameTypeWitnessType)",
+    substitution: "Int8", applicationType: binaryIntegerSameTypeWitnessType)
+  #expect(
+    diagnostics(of: trappingWitnessDivision) == [
+      "ex.swift:2:6: error: 'bracketed()' uses floating-point or vector state before the bracketing lazy save"
+    ])
+
+  func fixedWidthReportingWitness(_ type: String, _ requirement: String) -> String {
+    "witness_method $\(type), #FixedWidthInteger.\(requirement) : <Self where Self : FixedWidthInteger> (Self) -> (Self) -> (partialValue: Self, overflow: Bool) : \(reportingOverflowWitnessType)"
+  }
+
+  // Reporting-overflow addition completes instead of trapping. The wrapped
+  // partial value and the overflow flag are both exact in either direction:
+  // `100 + 20` is `(120, false)` and `120 + 10` is `(-126, true)` in `Int8`.
+  let additionReportPartial = exactIndirectReportingOverflowPartial(
+    type: "Int8", initializer: "$ss4Int8V22_builtinIntegerLiteralABBI_tcfC",
+    comparison: "$ss4Int8V2eeoiySbAB_ABtFZ",
+    left: 120, right: 10, expectedPartial: -126,
+    callee: fixedWidthReportingWitness("Int8", "addingReportingOverflow"),
+    substitution: "Int8", applicationType: reportingOverflowWitnessType)
+  #expect(diagnostics(of: additionReportPartial).isEmpty)
+  let additionReportOverflow = exactIndirectReportingOverflowFlag(
+    type: "Int8", initializer: "$ss4Int8V22_builtinIntegerLiteralABBI_tcfC",
+    left: 120, right: 10, expectedOverflow: true,
+    callee: fixedWidthReportingWitness("Int8", "addingReportingOverflow"),
+    substitution: "Int8", applicationType: reportingOverflowWitnessType)
+  #expect(diagnostics(of: additionReportOverflow).isEmpty)
+  let additionReportNoOverflow = exactIndirectReportingOverflowFlag(
+    type: "Int8", initializer: "$ss4Int8V22_builtinIntegerLiteralABBI_tcfC",
+    left: 100, right: 20, expectedOverflow: false,
+    callee: fixedWidthReportingWitness("Int8", "addingReportingOverflow"),
+    substitution: "Int8", applicationType: reportingOverflowWitnessType)
+  #expect(diagnostics(of: additionReportNoOverflow).isEmpty)
+
+  // Unsigned subtraction reporting uses modulo-width bits: `1 - 10` is
+  // `(247, true)` in `UInt8`.
+  let subtractionReportPartial = exactIndirectReportingOverflowPartial(
+    type: "UInt8", initializer: "$ss5UInt8V22_builtinIntegerLiteralABBI_tcfC",
+    comparison: "$ss5UInt8V2eeoiySbAB_ABtFZ",
+    left: 1, right: 10, expectedPartial: 247,
+    callee: fixedWidthReportingWitness("UInt8", "subtractingReportingOverflow"),
+    substitution: "UInt8", applicationType: reportingOverflowWitnessType)
+  #expect(diagnostics(of: subtractionReportPartial).isEmpty)
+  let subtractionReportOverflow = exactIndirectReportingOverflowFlag(
+    type: "UInt8", initializer: "$ss5UInt8V22_builtinIntegerLiteralABBI_tcfC",
+    left: 1, right: 10, expectedOverflow: true,
+    callee: fixedWidthReportingWitness("UInt8", "subtractingReportingOverflow"),
+    substitution: "UInt8", applicationType: reportingOverflowWitnessType)
+  #expect(diagnostics(of: subtractionReportOverflow).isEmpty)
+
+  // Narrow multiplication uses the whole mathematical product for the flag:
+  // `300 * 300` is `(24464, true)` in `Int16`.
+  let multiplicationReportPartial = exactIndirectReportingOverflowPartial(
+    type: "Int16", initializer: "$ss5Int16V22_builtinIntegerLiteralABBI_tcfC",
+    comparison: "$ss5Int16V2eeoiySbAB_ABtFZ",
+    left: 300, right: 300, expectedPartial: 24464,
+    callee: fixedWidthReportingWitness("Int16", "multipliedReportingOverflow"),
+    substitution: "Int16", applicationType: reportingOverflowWitnessType)
+  #expect(diagnostics(of: multiplicationReportPartial).isEmpty)
+  let multiplicationReportOverflow = exactIndirectReportingOverflowFlag(
+    type: "Int16", initializer: "$ss5Int16V22_builtinIntegerLiteralABBI_tcfC",
+    left: 300, right: 300, expectedOverflow: true,
+    callee: fixedWidthReportingWitness("Int16", "multipliedReportingOverflow"),
+    substitution: "Int16", applicationType: reportingOverflowWitnessType)
+  #expect(diagnostics(of: multiplicationReportOverflow).isEmpty)
+
+  // Word-width signed multiplication needs the high word as well as the low
+  // wrapped result: `4_000_000_000²` overflows `Int` and wraps to the exact
+  // negative partial value below.
+  let wordMultiplicationReportPartial = exactIndirectReportingOverflowPartial(
+    type: "Int", initializer: "$sSi22_builtinIntegerLiteralSiBI_tcfC",
+    comparison: "$sSi2eeoiySbSi_SitFZ",
+    left: 4_000_000_000, right: 4_000_000_000, expectedPartial: -2_446_744_073_709_551_616,
+    callee: fixedWidthReportingWitness("Int", "multipliedReportingOverflow"),
+    substitution: "Int", applicationType: reportingOverflowWitnessType)
+  #expect(diagnostics(of: wordMultiplicationReportPartial).isEmpty)
+  let wordMultiplicationReportOverflow = exactIndirectReportingOverflowFlag(
+    type: "Int", initializer: "$sSi22_builtinIntegerLiteralSiBI_tcfC",
+    left: 4_000_000_000, right: 4_000_000_000, expectedOverflow: true,
+    callee: fixedWidthReportingWitness("Int", "multipliedReportingOverflow"),
+    substitution: "Int", applicationType: reportingOverflowWitnessType)
+  #expect(diagnostics(of: wordMultiplicationReportOverflow).isEmpty)
+
+  // Division reporting has exact nontrapping results even for division by
+  // zero: the partial value is the dividend and the flag is true. The signed
+  // minimum divided by negative one is the only nonzero divisor overflow.
+  let zeroDivisionReportPartial = exactIndirectReportingOverflowPartial(
+    type: "Int8", initializer: "$ss4Int8V22_builtinIntegerLiteralABBI_tcfC",
+    comparison: "$ss4Int8V2eeoiySbAB_ABtFZ",
+    left: 4, right: 0, expectedPartial: 4,
+    callee: fixedWidthReportingWitness("Int8", "dividedReportingOverflow"),
+    substitution: "Int8", applicationType: reportingOverflowWitnessType)
+  #expect(diagnostics(of: zeroDivisionReportPartial).isEmpty)
+  let zeroDivisionReportOverflow = exactIndirectReportingOverflowFlag(
+    type: "Int8", initializer: "$ss4Int8V22_builtinIntegerLiteralABBI_tcfC",
+    left: 4, right: 0, expectedOverflow: true,
+    callee: fixedWidthReportingWitness("Int8", "dividedReportingOverflow"),
+    substitution: "Int8", applicationType: reportingOverflowWitnessType)
+  #expect(diagnostics(of: zeroDivisionReportOverflow).isEmpty)
+  let minimumDivisionReportPartial = exactIndirectReportingOverflowPartial(
+    type: "Int8", initializer: "$ss4Int8V22_builtinIntegerLiteralABBI_tcfC",
+    comparison: "$ss4Int8V2eeoiySbAB_ABtFZ",
+    left: -128, right: -1, expectedPartial: -128,
+    callee: fixedWidthReportingWitness("Int8", "dividedReportingOverflow"),
+    substitution: "Int8", applicationType: reportingOverflowWitnessType)
+  #expect(diagnostics(of: minimumDivisionReportPartial).isEmpty)
+  let ordinaryDivisionReportNoOverflow = exactIndirectReportingOverflowFlag(
+    type: "Int8", initializer: "$ss4Int8V22_builtinIntegerLiteralABBI_tcfC",
+    left: -100, right: 5, expectedOverflow: false,
+    callee: fixedWidthReportingWitness("Int8", "dividedReportingOverflow"),
+    substitution: "Int8", applicationType: reportingOverflowWitnessType)
+  #expect(diagnostics(of: ordinaryDivisionReportNoOverflow).isEmpty)
+
+  // For the signed minimum divided by negative one, the reported remainder
+  // is exact zero while the overflow flag remains true.
+  let minimumRemainderReportPartial = exactIndirectReportingOverflowPartial(
+    type: "Int8", initializer: "$ss4Int8V22_builtinIntegerLiteralABBI_tcfC",
+    comparison: "$ss4Int8V2eeoiySbAB_ABtFZ",
+    left: -128, right: -1, expectedPartial: 0,
+    callee: fixedWidthReportingWitness("Int8", "remainderReportingOverflow"),
+    substitution: "Int8", applicationType: reportingOverflowWitnessType)
+  #expect(diagnostics(of: minimumRemainderReportPartial).isEmpty)
+  let minimumRemainderReportOverflow = exactIndirectReportingOverflowFlag(
+    type: "Int8", initializer: "$ss4Int8V22_builtinIntegerLiteralABBI_tcfC",
+    left: -128, right: -1, expectedOverflow: true,
+    callee: fixedWidthReportingWitness("Int8", "remainderReportingOverflow"),
+    substitution: "Int8", applicationType: reportingOverflowWitnessType)
+  #expect(diagnostics(of: minimumRemainderReportOverflow).isEmpty)
 
   // A regular left shift is a generic `BinaryInteger` witness in silgen.
   // The pure operation reads two exact memory operands and writes the exact

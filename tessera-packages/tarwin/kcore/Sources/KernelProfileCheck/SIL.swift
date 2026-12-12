@@ -2251,6 +2251,133 @@ struct SILParser {
       return integerFromBits(resultBits, width: width, signed: signed)
     }
 
+    /// The exact result of an ordinary core fixed-width arithmetic or bitwise
+    /// operation on the normal, non-trapping control-flow edge. Arithmetic
+    /// overflow, division by zero and the signed minimum divided by negative
+    /// one are traps rather than normal results, so they carry no exact value;
+    /// an unsigned result whose positive value the host integer cannot hold is
+    /// likewise left opaque instead of being coerced through a sign bit.
+    func exactOrdinaryInteger(
+      operation: String, left: Int, right: Int, width: Int, signed: Bool
+    ) -> Int? {
+      guard integerIsRepresentable(left, width: width, signed: signed),
+        integerIsRepresentable(right, width: width, signed: signed)
+      else { return nil }
+      let result: Int?
+      switch operation {
+      case "add":
+        let (value, overflow) = left.addingReportingOverflow(right)
+        result = overflow ? nil : value
+      case "subtract":
+        let (value, overflow) = left.subtractingReportingOverflow(right)
+        result = overflow ? nil : value
+      case "multiply":
+        let (value, overflow) = left.multipliedReportingOverflow(by: right)
+        result = overflow ? nil : value
+      case "divide", "remainder":
+        let signedMinimum = width == 64 ? Int.min : -(1 << (width - 1))
+        guard right != 0, !(signed && left == signedMinimum && right == -1) else { return nil }
+        result = operation == "divide" ? left / right : left % right
+      case "and":
+        result = integerFromBits(
+          integerBits(left, width: width) & integerBits(right, width: width),
+          width: width, signed: signed)
+      case "or":
+        result = integerFromBits(
+          integerBits(left, width: width) | integerBits(right, width: width),
+          width: width, signed: signed)
+      case "xor":
+        result = integerFromBits(
+          integerBits(left, width: width) ^ integerBits(right, width: width),
+          width: width, signed: signed)
+      default:
+        result = nil
+      }
+      guard let result, integerIsRepresentable(result, width: width, signed: signed)
+      else { return nil }
+      return result
+    }
+
+    /// The exact partial result and overflow flag of a core fixed-width
+    /// reporting-overflow operation. Unlike the ordinary operators, these
+    /// operations complete on overflow and division by zero: the partial value
+    /// wraps or is the dividend in the undefined cases, while the Boolean edge
+    /// is always exact when both inputs are exact. A partial unsigned value
+    /// beyond the host integer remains opaque without making the flag opaque.
+    func exactReportingOverflowInteger(
+      operation: String, left: Int, right: Int, width: Int, signed: Bool
+    ) -> (partial: Int?, overflow: Bool)? {
+      guard width == 8 || width == 16 || width == 32 || width == 64,
+        integerIsRepresentable(left, width: width, signed: signed),
+        integerIsRepresentable(right, width: width, signed: signed)
+      else { return nil }
+
+      let mask = fixedWidthMask(width)
+      let leftBits = integerBits(left, width: width)
+      let rightBits = integerBits(right, width: width)
+      let resultBits: UInt64
+      let overflow: Bool
+      switch operation {
+      case "add", "subtract":
+        resultBits = operation == "add"
+          ? (leftBits &+ rightBits) & mask
+          : (leftBits &- rightBits) & mask
+        let sign = UInt64(1) << UInt64(width - 1)
+        if signed {
+          let leftNegative = leftBits & sign != 0
+          let rightNegative = rightBits & sign != 0
+          let resultNegative = resultBits & sign != 0
+          overflow = operation == "add"
+            ? leftNegative == rightNegative && resultNegative != leftNegative
+            : leftNegative != rightNegative && resultNegative != leftNegative
+        } else {
+          overflow = operation == "add" ? resultBits < leftBits : leftBits < rightBits
+        }
+      case "multiply":
+        resultBits = (leftBits &* rightBits) & mask
+        if signed {
+          if width == 64 {
+            let product = Int64(left).multipliedFullWidth(by: Int64(right))
+            let sign = UInt64(1) << 63
+            let signExtension: Int64 = (product.low & sign) == 0 ? 0 : -1
+            overflow = product.high != signExtension
+          } else {
+            // At most thirty-two input bits on each side keep the mathematical
+            // product inside the host integer, so the target-width test below
+            // is exact rather than itself wrapped.
+            let product = left * right
+            overflow = !integerIsRepresentable(product, width: width, signed: true)
+          }
+        } else if width == 64 {
+          overflow = leftBits.multipliedFullWidth(by: rightBits).high != 0
+        } else {
+          // The narrower unsigned product likewise fits in one host word.
+          overflow = leftBits * rightBits > mask
+        }
+      case "divide", "remainder":
+        let minimum = width == 64 ? Int.min : -(1 << (width - 1))
+        if right == 0 {
+          // Both division and remainder report overflow for a zero divisor
+          // and use the dividend as the undefined partial value.
+          resultBits = leftBits
+          overflow = true
+        } else {
+          let divisionOverflow = signed && left == minimum && right == -1
+          overflow = divisionOverflow
+          let partial: Int
+          if operation == "divide" {
+            partial = divisionOverflow ? left : left / right
+          } else {
+            partial = divisionOverflow ? 0 : left % right
+          }
+          resultBits = integerBits(partial, width: width)
+        }
+      default:
+        return nil
+      }
+      return (integerFromBits(resultBits, width: width, signed: signed), overflow)
+    }
+
     /// Interpret the direct, non-generic applications the compiler emits for
     /// literals, arithmetic and comparisons of the concrete fixed-width core
     /// integer types and for `Bool`. The mangled spellings are part of the
@@ -2801,7 +2928,7 @@ struct SILParser {
     /// write through their input addresses, so the ordinary escape rule would
     /// be unnecessary conservative impairment; every other application keeps
     /// that fail-closed rule.
-    func exactCoreIntegerMemoryApplication() -> (output: SILMemoryLocation, value: SILValue)? {
+    func exactCoreIntegerMemoryApplication() -> (output: SILMemoryLocation, value: SILValue, result: SILValue?)? {
       guard opcode == "apply" || opcode == "try_apply" || opcode == "begin_apply" else { return nil }
       let ids = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart)
       guard let calleeID = ids.first, let callee = values[calleeID] else { return nil }
@@ -2837,11 +2964,24 @@ struct SILParser {
       {
         type = witnessType
         switch key {
+        case "AdditiveArithmetic.\"+\"": operation = "add"
+        case "AdditiveArithmetic.\"-\"": operation = "subtract"
+        case "Numeric.\"*\"": operation = "multiply"
+        case "BinaryInteger.\"/\"": operation = "divide"
+        case "BinaryInteger.\"%\"": operation = "remainder"
+        case "BinaryInteger.\"&\"": operation = "and"
+        case "BinaryInteger.\"|\"": operation = "or"
+        case "BinaryInteger.\"^\"": operation = "xor"
         case "BinaryInteger.\"<<\"": operation = "shiftLeft"
         case "BinaryInteger.\">>\"": operation = "shiftRight"
         case "BinaryInteger.\"~\"": operation = "complement"
         case "SignedNumeric.\"-\"": operation = "negate"
         case "FixedWidthInteger.\"&*\"": operation = "wrappingMultiply"
+        case "FixedWidthInteger.addingReportingOverflow": operation = "reportingAdd"
+        case "FixedWidthInteger.subtractingReportingOverflow": operation = "reportingSubtract"
+        case "FixedWidthInteger.multipliedReportingOverflow": operation = "reportingMultiply"
+        case "FixedWidthInteger.dividedReportingOverflow": operation = "reportingDivide"
+        case "FixedWidthInteger.remainderReportingOverflow": operation = "reportingRemainder"
         default: operation = nil
         }
       } else if case .function(let symbol) = callee.origin {
@@ -2861,12 +3001,33 @@ struct SILParser {
       }
       guard let type, let operation else { return nil }
 
+      if operation.hasPrefix("reporting") {
+        // Reporting-overflow methods are instance witnesses rather than static
+        // operators: the indirect arguments are output, right operand and self,
+        // with no trailing metatype. Their direct SSA result is the overflow
+        // Boolean while the partial integer is written through the output
+        // address.
+        let arithmetic = String(operation.dropFirst("reporting".count)).lowercased()
+        guard argumentIDs.count == 3, let right = exactInput(1), let left = exactInput(2),
+          let report = exactReportingOverflowInteger(
+            operation: arithmetic, left: left, right: right,
+            width: type.width, signed: type.signed)
+        else { return nil }
+        let partial = report.partial.map { typedIntegerValue($0) }
+          ?? SILValue(origin: .unknown, noEscape: false)
+        return (output, partial, typedBoolValue(report.overflow))
+      }
+
       let result: Int?
       switch operation {
-      case "shiftLeft", "shiftRight", "wrappingAdd", "wrappingSubtract", "wrappingMultiply":
+      case "add", "subtract", "multiply", "divide", "remainder", "and", "or", "xor",
+        "shiftLeft", "shiftRight", "wrappingAdd", "wrappingSubtract", "wrappingMultiply":
         guard argumentIDs.count == 4, let left = exactInput(1), let right = exactInput(2)
         else { return nil }
         switch operation {
+        case "add", "subtract", "multiply", "divide", "remainder", "and", "or", "xor":
+          result = exactOrdinaryInteger(
+            operation: operation, left: left, right: right, width: type.width, signed: type.signed)
         case "shiftLeft":
           result = exactShiftedInteger(
             left: left, right: right, width: type.width, signed: type.signed,
@@ -2905,7 +3066,7 @@ struct SILParser {
       }
       guard let result, integerIsRepresentable(result, width: type.width, signed: type.signed)
       else { return nil }
-      return (output, typedIntegerValue(result))
+      return (output, typedIntegerValue(result), nil)
     }
 
     /// Interpret `Equatable` and `Comparable` operations for the core scalar
@@ -3760,6 +3921,7 @@ struct SILParser {
       define(
         exactCoreLibraryApplicationValue(calleeID: calleeID, arguments: arguments)
           ?? exactComparisonApplication.value
+          ?? exactIntegerMemoryApplication?.result
           ?? SILValue(origin: .unknown, noEscape: false))
     case "init_existential_addr":
       // The concrete value of an opaque existential is one exact child cell
