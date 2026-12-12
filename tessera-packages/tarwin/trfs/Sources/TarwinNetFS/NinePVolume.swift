@@ -227,6 +227,23 @@ public final class NinePVolume: WritableVolume {
     nodes[id]?.paths.removeAll { $0.parent == parent && $0.name == name }
   }
 
+  /// Answers whether `start` is `ancestor` or one of its descendants in the
+  /// exported directory tree. Directories cannot be hard-linked in the A.5
+  /// namespace, so the exact path lineage this volume maintains is complete;
+  /// every ancestor had to be published before a descendant id could be used
+  /// in a request. The node-count bound turns cache corruption into failure
+  /// rather than an unbounded loop.
+  private func lineageContains(_ ancestor: UInt64, start: UInt64) throws -> Bool {
+    var current = start
+    for _ in 0...nodes.count {
+      if current == ancestor { return true }
+      if current == root { return false }
+      guard let path = nodes[current]?.paths.first else { throw FsFailure(.io) }
+      current = path.parent
+    }
+    throw FsFailure(.io)
+  }
+
   private func replacePath(
     id: UInt64, parent: UInt64, name: [UInt8], destination: UInt64, newName: [UInt8]
   ) {
@@ -647,18 +664,59 @@ public final class NinePVolume: WritableVolume {
         throw FsFailure(.unsupported)
       }
       let id = try lookup(parent: parent, name: name)
+      if parent == destination, name == newName {
+        // Renaming one exact link onto itself is already in its only final
+        // state. That no-op is not proof that the destination was absent for
+        // no-replace: the occupied destination still makes that mode fail.
+        guard mode != .noReplace else { throw FsFailure(.exists) }
+        return
+      }
+      let sourceIsDirectory = node(id).qid.type & 0x80 != 0
       var displaced: UInt64?
-      if let existing = try? lookup(parent: destination, name: newName) {
-        if existing == id { return }
+      var destinationExists = false
+      var destinationIsDirectory = false
+      do {
+        let existing = try lookup(parent: destination, name: newName)
+        destinationExists = true
+        destinationIsDirectory = node(existing).qid.type & 0x80 != 0
         if mode == .noReplace { throw FsFailure(.exists) }
         if client.dialect != .linux {
           // Base 9P wstat refuses an existing final name. Removing it first
           // would create a client-side window in which neither name referred
           // to the destination, so replace cannot be emulated atomically.
+          // This remains true when both names are hard links to one object:
+          // the correct replace removes only the source link, but wstat has
+          // no transaction that can express it while the final name exists.
           throw FsFailure(.unsupported)
         }
-        displaced = existing
-      } else if client.dialect != .linux, mode == .replace {
+        // A distinct object occupying the destination loses that path. When
+        // both names already denote the source object, replace instead only
+        // unlinks the source name; the destination path must stay attached.
+        if existing != id { displaced = existing }
+      } catch let failure as FsFailure {
+        // Absence admits the rename. Any other answer is not absence: an
+        // I/O or framing failure cannot prove that no destination will be
+        // displaced, so the operation must stop before its mutating wstat.
+        guard failure.status == .notFound else { throw failure }
+        if client.dialect != .linux, mode == .replace {
+          throw FsFailure(.unsupported)
+        }
+      }
+      // A.5 rename is not POSIX renameat verbatim: replace never displaces
+      // a directory, and a directory may move only to an absent destination.
+      // The wire operation is still the server's atomic rename; these type
+      // facts are proved before it is issued rather than inferred from a
+      // failure string afterwards.
+      if destinationExists, sourceIsDirectory || destinationIsDirectory {
+        throw FsFailure(.unsupported)
+      }
+      if !destinationExists, client.dialect == .linux, sourceIsDirectory,
+        try lineageContains(id, start: destination)
+      {
+        // Moving a directory beneath itself would turn the exported tree
+        // into a cycle. 9P2000.L renameat may be implemented by a server
+        // with POSIX-like ancestry rules, but A.5 requires this proof of
+        // every server and the volume's exact lineage already carries it.
         throw FsFailure(.unsupported)
       }
       if client.dialect == .linux {

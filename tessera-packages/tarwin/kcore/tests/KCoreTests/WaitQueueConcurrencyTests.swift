@@ -130,6 +130,23 @@ private final class WaitQueueBox<Backend: KernelSleepLockBackend>: @unchecked Se
   init(backend: Backend) { queue = KernelWaitQueue(backend: backend) }
 }
 
+private final class CompletionOutcomes: @unchecked Sendable {
+  private let lock = NSLock()
+  private var values: [Int: KernelWaitOutcome] = [:]
+
+  func record(_ outcome: KernelWaitOutcome, at index: Int) {
+    lock.lock()
+    values[index] = outcome
+    lock.unlock()
+  }
+
+  func snapshot() -> [Int: KernelWaitOutcome] {
+    lock.lock()
+    defer { lock.unlock() }
+    return values
+  }
+}
+
 /// Every thread asleep on the incomplete word must be woken by the single
 /// completion edge and observe the completed state; none may time out.
 @Test func kernelCompletionWakeReachesEveryQueuedWaiterUnderContention() {
@@ -137,16 +154,12 @@ private final class WaitQueueBox<Backend: KernelSleepLockBackend>: @unchecked Se
   let box = CompletionBox(backend: backend)
 
   let finished = DispatchGroup()
-  var outcomes = [Int: KernelWaitOutcome]()
-  let outcomesLock = NSLock()
+  let outcomes = CompletionOutcomes()
   for index in 0..<4 {
     finished.enter()
     Thread {
       defer { finished.leave() }
-      let outcome = box.completion.wait()
-      outcomesLock.lock()
-      outcomes[index] = outcome
-      outcomesLock.unlock()
+      outcomes.record(box.completion.wait(), at: index)
     }.start()
   }
 
@@ -155,9 +168,7 @@ private final class WaitQueueBox<Backend: KernelSleepLockBackend>: @unchecked Se
   #expect(completed)
   #expect(finished.wait(timeout: .now() + .seconds(4)) == .success)
   #expect(backend.timeoutCount() == 0)
-  outcomesLock.lock()
-  let observed = outcomes
-  outcomesLock.unlock()
+  let observed = outcomes.snapshot()
   #expect(observed.count == 4)
   #expect(observed.values.allSatisfy { $0 == .signalled })
 }

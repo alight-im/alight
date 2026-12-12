@@ -147,38 +147,58 @@ work-in-progress implementation speaking base 9P2000 and 9P2000.u (never
 below, while its client helpers for open, read and create carry incorrect
 message types, reply parsing or payload lengths in 0.3.3, so the client
 harness assembles those three fixed payload layouts from the package's own
-field codecs and documents each use. Its client receive loop retires a frame
-only when more than seven bytes are buffered, so a correct zero-payload
-reply (Rclunk, Rremove, Rwstat) is never reported to its caller when it is
-the tail of the byte stream; operations with empty replies are therefore
-fired without awaiting them and are proved through the non-empty reply of
-the next operation on the same ordered stream. Every other client operation
-uses the unmodified upstream helper.
+field codecs and documents each use. Its Rerror parser intends to attach the
+decoded error and request fields to the upstream exception object but passes
+those values as keyword arguments to `Exception`, which rejects them before
+the object exists; the harness constructs the same upstream exception through
+the package's own byte-field codec without forwarding the keywords. Its
+client receive loop retires a frame only when more than seven bytes are
+buffered, so a correct zero-payload reply (Rclunk, Rremove, Rwstat) is never
+reported to its caller when it is the tail of the byte stream; operations
+with empty replies are therefore fired without awaiting them and are proved
+through the non-empty reply of the next operation on the same ordered
+stream. Every other client operation uses the unmodified upstream helper.
 
 `Aio9pInteropTests` exercises both directions end to end:
 
 - `tools/aio9p_client.py` drives the production `NinePServer` as a real
   subprocess over a socket pair: exact-version negotiation, attach, fid
-  cloning, create, positional writes through the unmodified upstream write
-  helper, exact reads, directory enumeration parsed by the package's own
-  stat record parser, a multi-component walk, removal, wstat truncation and
-  same-directory rename, dot and dot-dot walk resolution, and a failed walk
-  whose exact-shape base Rerror the package's own error parser accepts.
+  cloning, create, contiguous and sparse positional writes through the
+  unmodified upstream write helper, exact reads, directory enumeration
+  parsed by the package's own stat record parser, a multi-component walk,
+  removal, open-time truncation, wstat truncation and same-directory rename,
+  read-only open-mode and unopened-fid enforcement, dot and dot-dot walk
+  resolution, and a failed walk whose exact-shape base Rerror the package's
+  own error parser accepts.
   The backing volume is cross-checked in Swift afterwards: the bytes the
   third-party client wrote are exactly the bytes the volume holds, and the
   removed object is gone.
 - The production `NinePVolume` mounts `tools/aio9p_server.py` (aio9p's
   in-memory example server) over a unix domain socket. Negotiation falls
-  back to base 9P2000 exactly once, root stat evidence and an empty
-  enumeration cross the wire, and one documented base-dialect deviation of
-  this third-party server is exercised exactly: it answers a failed walk
-  with the 9P2000.u errno word appended to a base-dialect Rerror. The
-  strict client refuses trailing bytes in a reply shape it validated, so
-  the volume reports I/O failure and fences the mount rather than treating
-  wire damage as absence. Because the server's own creation path probes
-  absence the same way, mutating volume operations cannot interoperate with
-  this server example; the positive surface above is the exact extent of
-  the interoperable contract.
+  back to base 9P2000 exactly once. The harness seeds only the server's
+  initial in-memory tree through aio9p's own qid, stat and content records;
+  lookup of file and directory names, nonempty stat-record enumeration,
+  positional reads, replacement and end-of-file-growing positional writes
+  to an existing file and removal of a file and an empty directory then
+  cross the third-party server implementation unchanged. This upstream
+  example removes directories without enforcing emptiness, so
+  nonempty-directory removal is outside the interoperable surface rather
+  than evidence of that semantic. Its wstat implementation writes only the
+  replacement stat metadata, never the backing bytes or directory entries:
+  a shrink followed by regrowth revives bytes a truthful truncation made
+  unreachable, and a metadata rename does not change the walkable namespace,
+  so resize and rename are boundaries rather than positive interoperability.
+  A positional write beyond EOF receives this server's zero-count answer and
+  is reported as I/O failure without publishing a partial count or fencing
+  the well-formed stream. One documented base-dialect deviation is still
+  exercised exactly: the server answers a failed walk with the 9P2000.u
+  errno word appended to a base-dialect Rerror. The strict client refuses
+  trailing bytes in a reply shape it validated, so the volume reports I/O
+  failure and fences the mount rather than treating wire damage as absence.
+  Because the volume's creation and rename paths probe absence the same
+  way, those mutating operations cannot interoperate with this server
+  example; the positive surface above is the exact extent of the
+  interoperable contract.
 
 Interop with QEMU's virtio-9p server or the Linux v9fs client remains
 missing evidence; neither is installable evidence on the host platforms

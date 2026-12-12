@@ -95,6 +95,95 @@ final class HostFolderWatchTests: XCTestCase {
     XCTAssertGreaterThan(mount.link.overflows, second, "a removal after re-arming never arrived")
   }
 
+  /// A directory moved inside the granted tree keeps recursive coverage at
+  /// its new name: the move itself is one overflow batch, and a file created
+  /// beneath the moved directory afterwards is another. The exact host
+  /// mechanism differs, but the wire-visible contract is the same on every
+  /// hosted platform.
+  func testMovedDirectoryKeepsRecursiveCoverage() throws {
+    mkdir(dir + "/docs/movable", 0o755)
+    writeFile(dir + "/docs/movable/already.txt", "before the move")
+    var volume = mount.mount(dir, watchStage: true)
+    XCTAssertTrue(volume.armServerWatch())
+    pump(2)
+
+    XCTAssertEqual(rename(dir + "/docs/movable", dir + "/docs/moved"), 0)
+    XCTAssertTrue(deliverOverflow(&volume, attempts: 120), "the in-tree move never reached the mount")
+
+    let first = mount.link.overflows
+    writeFile(dir + "/docs/moved/inside.txt", "after the move")
+    var rounds = 0
+    while mount.link.overflows == first, rounds < 120 {
+      pump(2)
+      _ = volume.pollServerWatch()
+      usleep(50_000)
+      rounds += 1
+    }
+    XCTAssertGreaterThan(
+      mount.link.overflows, first,
+      "a change beneath the moved directory never arrived")
+  }
+
+  /// A tree moved in from outside the grant had no watch before the move.
+  /// The destination event must admit every existing descendant before the
+  /// overflow is served; the second batch proves bytes inside that moved-in
+  /// tree are covered rather than only the directory edge itself.
+  func testDirectoryMovedIntoTheGrantGainsRecursiveCoverage() throws {
+    let outside = tempDir()
+    defer { removeTree(outside) }
+    mkdir(outside + "/incoming", 0o755)
+    writeFile(outside + "/incoming/already.txt", "before the move")
+
+    var volume = mount.mount(dir, watchStage: true)
+    XCTAssertTrue(volume.armServerWatch())
+    pump(2)
+
+    XCTAssertEqual(rename(outside + "/incoming", dir + "/docs/incoming"), 0)
+    XCTAssertTrue(deliverOverflow(&volume, attempts: 120), "the move into the grant never reached the mount")
+
+    let first = mount.link.overflows
+    writeFile(dir + "/docs/incoming/after.txt", "after the move")
+    var rounds = 0
+    while mount.link.overflows == first, rounds < 120 {
+      pump(2)
+      _ = volume.pollServerWatch()
+      usleep(50_000)
+      rounds += 1
+    }
+    XCTAssertGreaterThan(
+      mount.link.overflows, first,
+      "a change beneath the moved-in tree never arrived")
+  }
+
+  /// A tree moved out of the grant loses coverage with the move: changes
+  /// beneath its outside name are no longer outside changes of the served
+  /// folder and must not raise a batch. The first overflow is the move
+  /// itself; the quiet interval after it is the assertion.
+  func testDirectoryMovedOutOfTheGrantLosesCoverage() throws {
+    let outside = tempDir()
+    defer { removeTree(outside) }
+    mkdir(dir + "/docs/outgoing", 0o755)
+    writeFile(dir + "/docs/outgoing/already.txt", "before the move")
+
+    var volume = mount.mount(dir, watchStage: true)
+    XCTAssertTrue(volume.armServerWatch())
+    pump(2)
+
+    XCTAssertEqual(rename(dir + "/docs/outgoing", outside + "/outgoing"), 0)
+    XCTAssertTrue(deliverOverflow(&volume, attempts: 120), "the move out of the grant never reached the mount")
+
+    let first = mount.link.overflows
+    writeFile(outside + "/outgoing/no-longer-watched.txt", "outside")
+    for _ in 0..<12 {
+      pump(2)
+      _ = volume.pollServerWatch()
+      usleep(50_000)
+    }
+    XCTAssertEqual(
+      mount.link.overflows, first,
+      "a change beneath the moved-out tree was still reported")
+  }
+
   func testOrdinaryRequestsAreAnsweredWhileTheWatchIsParked() throws {
     var volume = mount.mount(dir, watchStage: true)
     XCTAssertTrue(volume.armServerWatch())

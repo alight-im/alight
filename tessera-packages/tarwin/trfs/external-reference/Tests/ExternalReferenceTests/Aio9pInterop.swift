@@ -377,10 +377,10 @@ final class Aio9pInteropTests: XCTestCase {
   /// frames: version negotiation, attach, fid cloning, create, positional
   /// writes through aio9p's unmodified write helper, exact reads, directory
   /// enumeration parsed by aio9p's own stat record parser, a multi-component
-  /// walk, removal and a failed walk whose exact-shape Rerror aio9p's own
-  /// error parser accepts. The backing volume is cross-checked afterwards
-  /// in Swift: the bytes the third-party client wrote are exactly the bytes
-  /// the volume holds.
+  /// walk, removal, open-time and wstat truncation, read-only open-mode
+  /// enforcement and a failed walk whose exact-shape Rerror aio9p's own
+  /// error parser accepts. Afterwards Swift cross-checks that the backing
+  /// volume holds exactly the written bytes.
   func testThirdPartyClientDrivesProductionServer() throws {
     let backing = Aio9pBackingVolume()
     let harness = try XCTUnwrap(Aio9pClientProcess(
@@ -388,7 +388,13 @@ final class Aio9pInteropTests: XCTestCase {
     try harness.finish()
 
     let alpha = try backing.lookup(parent: 1, name: Array("alpha".utf8))
-    XCTAssertEqual(try backing.read(alpha, offset: 0, count: 64), Array("third-party-client".utf8))
+    let sparseAlpha = Array("third-party-client".utf8)
+      + [UInt8](repeating: 0, count: 6)
+      + Array("far".utf8)
+    XCTAssertEqual(try backing.read(alpha, offset: 0, count: 64), sparseAlpha)
+    XCTAssertEqual(try backing.read(alpha, offset: 18, count: 6), [UInt8](repeating: 0, count: 6))
+    let truncated = try backing.lookup(parent: 1, name: Array("trunc".utf8))
+    XCTAssertEqual(try backing.read(truncated, offset: 0, count: 64), Array("z".utf8))
     let sub = try backing.lookup(parent: 1, name: Array("sub".utf8))
     XCTAssertEqual(try backing.attributes(sub).type, .directory)
     XCTAssertNil(try backing.entry(parent: sub, index: 0))
@@ -399,8 +405,14 @@ final class Aio9pInteropTests: XCTestCase {
 
   /// In the other direction the production client and volume mount the
   /// third-party server. Version negotiation falls back to base 9P2000
-  /// exactly once, the root's stat evidence and an empty enumeration cross
-  /// the wire, and the documented base-dialect deviation of this server
+  /// exactly once. The harness seeds only the upstream server's in-memory
+  /// tree; lookup, stat-record enumeration, positional read and write and
+  /// remove then cross the third-party wire implementation unchanged. The
+  /// upstream server's wstat implementation edits only its stat record, so a
+  /// truncation is not resize interoperability: bytes it claims were cut
+  /// reappear when the length is raised again, which this test proves as the
+  /// boundary rather than treating as a successful filesystem resize. Finally
+  /// the documented base-dialect deviation of this server
   /// implementation is exercised exactly: it answers a failed walk with the
   /// 9P2000.u errno word appended to a base Rerror, which the strict client
   /// refuses as malformed framing and the mount fences rather than guessing
@@ -452,10 +464,83 @@ final class Aio9pInteropTests: XCTestCase {
     // selected base 9P2000 when offered it, exactly the documented fallback.
     XCTAssertEqual(client.dialect, .base)
 
-    // Positive wire evidence: the root is a directory and the empty example
-    // tree enumerates no entries.
+    // Positive wire evidence: the seeded tree is walked, enumerated, read,
+    // written and removed through upstream's own server behavior. The resize
+    // sequence below is boundary evidence only, not positive resize evidence.
     XCTAssertEqual(try mounted.attributes(mounted.root).type, .directory)
-    XCTAssertNil(try mounted.entry(parent: mounted.root, index: 0))
+    var names: [[UInt8]] = []
+    var index: UInt64 = 0
+    while let entry = try mounted.entry(parent: mounted.root, index: index) {
+      names.append(entry.name)
+      index += 1
+    }
+    XCTAssertEqual(
+      names,
+      [Array("dir".utf8), Array("empty".utf8), Array("seed.txt".utf8)])
+
+    let seed = try mounted.lookup(parent: mounted.root, name: Array("seed.txt".utf8))
+    XCTAssertEqual(try mounted.attributes(seed).type, .file)
+    XCTAssertEqual(try mounted.attributes(seed).size, 23)
+    XCTAssertEqual(try mounted.read(seed, offset: 0, count: 64), Array("third-party-server-seed".utf8))
+    XCTAssertEqual(try mounted.read(seed, offset: 6, count: 5), Array("party".utf8))
+
+    let directory = try mounted.lookup(parent: mounted.root, name: Array("dir".utf8))
+    XCTAssertEqual(try mounted.attributes(directory).type, .directory)
+    let nested = try mounted.lookup(parent: directory, name: Array("nested.txt".utf8))
+    XCTAssertEqual(try mounted.read(nested, offset: 0, count: 32), Array("nested-payload".utf8))
+    XCTAssertEqual(try mounted.entry(parent: directory, index: 0)?.name, Array("nested.txt".utf8))
+    XCTAssertNil(try mounted.entry(parent: directory, index: 1))
+
+    XCTAssertEqual(try mounted.write(seed, offset: 6, bytes: Array("WIRE!".utf8)), 5)
+    XCTAssertEqual(try mounted.read(seed, offset: 0, count: 64), Array("third-WIRE!-server-seed".utf8))
+    // This upstream server answers zero to a positional write beyond EOF.
+    // That is never a successful sparse write: the volume reports I/O
+    // failure, publishes no partial count and stays usable for later wire
+    // operations because the frame itself was well formed.
+    XCTAssertThrowsError(try mounted.write(seed, offset: 64, bytes: Array("gap".utf8))) {
+      XCTAssertEqual(($0 as? FsFailure)?.status, .io)
+    }
+    XCTAssertFalse(mounted.broken)
+    XCTAssertEqual(try mounted.read(seed, offset: 0, count: 64), Array("third-WIRE!-server-seed".utf8))
+    XCTAssertEqual(try mounted.write(seed, offset: 23, bytes: Array("+END".utf8)), 4)
+    XCTAssertEqual(try mounted.attributes(seed).size, 27)
+    XCTAssertEqual(try mounted.read(seed, offset: 0, count: 64), Array("third-WIRE!-server-seed+END".utf8))
+    // This upstream server's wstat writes the replacement length into its
+    // stat record but never changes the backing byte string. The first
+    // answer after a shrink looks consistent only because the volume caps its
+    // read at the server-advertised EOF; growing the length again exposes
+    // bytes a truthful truncation had made unreachable. That exact behavior
+    // is the non-interoperability boundary, so resize is not part of the
+    // positive surface claimed for this server.
+    try mounted.resize(seed, to: 11)
+    XCTAssertEqual(try mounted.attributes(seed).size, 11)
+    try mounted.resize(seed, to: 20)
+    XCTAssertEqual(try mounted.attributes(seed).size, 20)
+    XCTAssertEqual(
+      try mounted.read(seed, offset: 0, count: 64),
+      Array("third-WIRE!-server-s".utf8),
+      "the upstream server revives bytes instead of zeroing regrowth after truncation")
+    try mounted.remove(parent: mounted.root, name: Array("seed.txt".utf8))
+    names.removeAll()
+    index = 0
+    while let entry = try mounted.entry(parent: mounted.root, index: index) {
+      names.append(entry.name)
+      index += 1
+    }
+    XCTAssertEqual(names, [Array("dir".utf8), Array("empty".utf8)])
+
+    // Removing an empty directory uses the same remove transaction on a
+    // directory qid. The upstream server does not model a nonempty-directory
+    // refusal, so this positive evidence is deliberately limited to the
+    // empty case rather than implying that semantic.
+    try mounted.remove(parent: mounted.root, name: Array("empty".utf8))
+    names.removeAll()
+    index = 0
+    while let entry = try mounted.entry(parent: mounted.root, index: index) {
+      names.append(entry.name)
+      index += 1
+    }
+    XCTAssertEqual(names, [Array("dir".utf8)])
 
     // The deviation probe: a walk to an absent name makes this third-party
     // server answer a base Rerror carrying the trailing 9P2000.u errno word.

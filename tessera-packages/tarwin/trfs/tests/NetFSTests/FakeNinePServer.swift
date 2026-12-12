@@ -54,6 +54,11 @@ final class FakeNinePServerTransport: NinePByteTransport {
   /// short. The client must treat this as terminal rather than completing
   /// the indivisible append with a second racing transaction.
   var shortAppendWrite = false
+  /// Exact walk components the server answers with an I/O error rather than
+  /// absence, used to test operations that probe a destination before mutation.
+  var failingWalkNames: Set<[UInt8]> = []
+  private(set) var wstatSeen = 0
+  private(set) var renameatSeen = 0
   var fidCount: Int { fids.count }
 
   func writeAll(_ bytes: [UInt8]) -> Bool {
@@ -219,6 +224,7 @@ final class FakeNinePServerTransport: NinePByteTransport {
       for _ in 0..<count {
         let (name, next) = try text(payload, at)
         at = next
+        if failingWalkNames.contains(name) { throw FakeFailure.bad }
         guard let child = node.children[name] else { throw FakeFailure.notFound }
         node = child
         qids.append(qid(node))
@@ -425,6 +431,7 @@ final class FakeNinePServerTransport: NinePByteTransport {
       try move(sourceParent, node.name, destinationNode, name)
       return (.rRename, [])
     case .tRenameat:
+      renameatSeen += 1
       let source = u32(payload, 0)
       let (oldName, afterOld) = try text(payload, 4)
       let destination = u32(payload, afterOld)
@@ -472,6 +479,7 @@ final class FakeNinePServerTransport: NinePByteTransport {
       guard payload.count == 4, let node = fids[u32(payload, 0)] else { throw FakeFailure.badFid }
       return (.rStat, NinePWire.u16(UInt16(try stat(node).count)) + (try stat(node)))
     case .tWstat:
+      wstatSeen += 1
       guard payload.count >= 6, let node = fids[u32(payload, 0)] else { throw FakeFailure.badFid }
       let (wire, _) = try NinePWire.statPayloadFrom(Array(payload[4...]))
       if wire.length != NineP.noTouch64 {

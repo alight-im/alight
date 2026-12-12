@@ -47,6 +47,7 @@ from aio9p.stat import Py9P2000Stat
 
 OREAD = 0
 ORDWR = 2
+OTRUNC = 16
 DMDIR = 0x80000000
 NOFID = b"\xff\xff\xff\xff"
 
@@ -104,7 +105,7 @@ def stat_records(data):
 
 async def scenario(client):
     msize, _ = await client.negotiate(versionstring=b"9P2000", maxsize=8192)
-    assert msize <= 8192, msize
+    assert msize == 8192, msize
 
     rootqid = await p9_attach(client, fid(1), NOFID, b"tarwin", b"")
     assert len(rootqid) == 13
@@ -121,9 +122,51 @@ async def scenario(client):
     assert (await read_fid(client, 2, 5, 5)) == b"-part"
     assert (await read_fid(client, 2, 18, 8)) == b""
 
+    # A positional write beyond EOF is a sparse extension, never an implicit
+    # append: positions 18 through 23 read as zero before the far bytes.
+    written = await p9_write(client, fid(2), 24, b"far")
+    assert written == 3, written
+    sparse = b"third-party-client" + (b"\0" * 6) + b"far"
+    assert (await read_fid(client, 2, 0, 64)) == sparse
+    assert (await read_fid(client, 2, 18, 6)) == b"\0" * 6
+
     # The file is reachable by name from the root afterwards.
     qids = await p9_walk(client, fid(1), fid(3), (b"alpha",))
     assert len(qids) == 1, qids
+    assert not qids[0][0] & 0x80, qids[0].hex()  # a file, not QTDIR
+
+    # Object operations require the open transaction: reading the walked but
+    # not yet opened fid is an error, and the error costs the fid nothing.
+    raised = None
+    try:
+        await read_fid(client, 3, 0, 1)
+    except Py9PError as error:
+        raised = error
+    assert raised is not None, "an unopened fid accepted a read"
+
+    # The mode granted at open is enforced on later operations: a write on
+    # this read-only file fid is a protocol error, never a partial mutation.
+    await open_fid(client, 3, OREAD)
+    raised = None
+    try:
+        await p9_write(client, fid(3), 0, b"denied")
+    except Py9PError as error:
+        raised = error
+    assert raised is not None, "a read-only fid accepted a write"
+    assert (await read_fid(client, 3, 0, 64)) == sparse
+
+    # Opening a separately walked fid with OTRUNC atomically discards the
+    # file's prior bytes before any write on that fid.
+    await p9_walk(client, fid(1), fid(14), ())
+    await create_in(client, 14, b"trunc", 0o644, ORDWR)
+    written = await p9_write(client, fid(14), 0, b"before")
+    assert written == 6, written
+    await p9_walk(client, fid(1), fid(15), (b"trunc",))
+    await open_fid(client, 15, ORDWR | OTRUNC)
+    assert (await read_fid(client, 15, 0, 64)) == b""
+    written = await p9_write(client, fid(15), 0, b"z")
+    assert written == 1, written
+    assert (await read_fid(client, 15, 0, 64)) == b"z"
 
     # Create a directory, then a file inside it, and enumerate the
     # directory's byte stream through aio9p's own stat parser.
@@ -147,6 +190,8 @@ async def scenario(client):
     # enumeration behind it on the same ordered stream is the proof.
     qids = await p9_walk(client, fid(1), fid(7), (b"sub", b"inner"))
     assert len(qids) == 2, qids
+    assert qids[0][0] & 0x80, qids[0].hex()
+    assert not qids[1][0] & 0x80, qids[1].hex()
     fire(client, (c.TREMOVE, 4, (fid(7),)))
 
     await p9_walk(client, fid(1), fid(8), (b"sub",))
@@ -212,6 +257,22 @@ async def main():
     # pipe or a log stream.
     transport_socket = socket.socket(fileno=0)
     client = Py9PClient(remote={"sock": transport_socket}, maxsize=8192)
+
+    # aio9p 0.3.3's error parser intends to attach the decoded error string
+    # and request fields to Py9PError, but passes those keyword arguments
+    # through to Exception.__init__, which rejects them before the exception
+    # can exist. Decode with the same upstream byte-field codec and construct
+    # the same upstream exception without forwarding the keywords, preserving
+    # the intended object the package's callers catch.
+    def error_parser(tmsg_type, tmsg_fields, errmsgbody):
+        (errmsg,) = extract_bytefields(errmsgbody, 0, 1)
+        error = Py9PError(errmsgbody)
+        error.errmsg = errmsg
+        error.tmsg_type = tmsg_type
+        error.tmsg_fields = tmsg_fields
+        return error
+
+    client._connection._errparser = error_parser
     await client.connect({"sock": transport_socket})
     try:
         await scenario(client)

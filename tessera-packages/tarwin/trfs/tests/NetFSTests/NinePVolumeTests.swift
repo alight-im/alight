@@ -183,6 +183,29 @@ final class NinePVolumeTests: XCTestCase {
     }
   }
 
+  /// Absence of the destination is the only answer that admits rename.
+  /// An I/O-shaped lookup failure cannot prove that no destination object
+  /// will be displaced, so the operation must stop before its mutating wstat
+  /// while leaving the well-formed session usable.
+  func testBaseRenameLookupFailureIsNotAbsence() throws {
+    let transport = FakeNinePServerTransport()
+    let volume = try NinePVolume(
+      client: NinePClient(transport: transport), user: Array("tarwin".utf8))
+    let file = try volume.create(parent: volume.root, name: Array("file".utf8), directory: false)
+    transport.failingWalkNames.insert(Array("renamed".utf8))
+
+    XCTAssertThrowsError(
+      try volume.rename(
+        parent: volume.root, name: Array("file".utf8), to: volume.root,
+        newName: Array("renamed".utf8), mode: .noReplace)
+    ) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .io)
+    }
+    XCTAssertEqual(transport.wstatSeen, 0)
+    XCTAssertEqual(try volume.lookup(parent: volume.root, name: Array("file".utf8)), file)
+    XCTAssertFalse(volume.broken)
+  }
+
   /// A small negotiated message size forces the volume to respect both the
   /// frame overhead and the server iounit. Data beyond one message still has
   /// correct positional semantics because callers can issue successive A.5
@@ -413,6 +436,112 @@ final class NinePVolumeTests: XCTestCase {
     XCTAssertEqual(try volume.read(file, offset: 0, count: 16), Array("payload".utf8))
     XCTAssertEqual(try volume.write(file, offset: 7, bytes: Array("!".utf8)), 1)
     XCTAssertEqual(try volume.read(file, offset: 0, count: 16), Array("payload!".utf8))
+  }
+
+  /// Rename modes are defined over directory entries, not object identity
+  /// alone. Replacing a hard link with another name of the same file unlinks
+  /// only the source entry; the destination entry and object remain. This is
+  /// observable only in the Linux dialect because base 9P cannot replace an
+  /// occupied final name in one transaction.
+  func testLinuxRenameOntoSameObjectRemovesOnlySourceLink() throws {
+    let (volume, _) = try volume(linux: true)
+    let file = try volume.create(parent: volume.root, name: Array("first".utf8), directory: false)
+    XCTAssertEqual(try volume.write(file, offset: 0, bytes: Array("same".utf8)), 4)
+    try volume.link(file, into: volume.root, name: Array("second".utf8))
+    XCTAssertEqual(try volume.lookup(parent: volume.root, name: Array("second".utf8)), file)
+
+    try volume.rename(
+      parent: volume.root, name: Array("first".utf8), to: volume.root,
+      newName: Array("second".utf8), mode: .replace)
+
+    XCTAssertThrowsError(try volume.lookup(parent: volume.root, name: Array("first".utf8))) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .notFound)
+    }
+    XCTAssertEqual(try volume.lookup(parent: volume.root, name: Array("second".utf8)), file)
+    XCTAssertEqual(try volume.read(file, offset: 0, count: 8), Array("same".utf8))
+  }
+
+  /// A.5 directory rename rules are part of the volume operation, not a
+  /// behavior optional to whichever POSIX-like server is behind 9P2000.L:
+  /// replace never displaces a directory and a directory never moves into
+  /// itself or a descendant. The failures must occur before renameat because
+  /// the wire mutation would otherwise be irreversible.
+  func testLinuxDirectoryRenameRulesAreEnforcedBeforeWireMutation() throws {
+    let (volume, transport) = try volume(linux: true)
+    let outer = try volume.create(parent: volume.root, name: Array("outer".utf8), directory: true)
+    let inner = try volume.create(parent: outer, name: Array("inner".utf8), directory: true)
+    let file = try volume.create(parent: volume.root, name: Array("file".utf8), directory: false)
+    let empty = try volume.create(parent: volume.root, name: Array("empty".utf8), directory: true)
+    let initialRenameat = transport.renameatSeen
+
+    XCTAssertThrowsError(
+      try volume.rename(
+        parent: volume.root, name: Array("file".utf8), to: volume.root,
+        newName: Array("empty".utf8), mode: .replace)
+    ) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .unsupported)
+    }
+    XCTAssertThrowsError(
+      try volume.rename(
+        parent: volume.root, name: Array("outer".utf8), to: volume.root,
+        newName: Array("empty".utf8), mode: .replace)
+    ) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .unsupported)
+    }
+    XCTAssertThrowsError(
+      try volume.rename(
+        parent: volume.root, name: Array("outer".utf8), to: outer,
+        newName: Array("cycle".utf8), mode: .replace)
+    ) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .unsupported)
+    }
+    XCTAssertThrowsError(
+      try volume.rename(
+        parent: volume.root, name: Array("outer".utf8), to: inner,
+        newName: Array("descendant".utf8), mode: .replace)
+    ) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .unsupported)
+    }
+    XCTAssertEqual(transport.renameatSeen, initialRenameat)
+    XCTAssertEqual(try volume.lookup(parent: volume.root, name: Array("outer".utf8)), outer)
+    XCTAssertEqual(try volume.lookup(parent: outer, name: Array("inner".utf8)), inner)
+    XCTAssertEqual(try volume.lookup(parent: volume.root, name: Array("file".utf8)), file)
+
+    // Moving upward out of the descendant is outside the prohibited cycle
+    // and remains the server's atomic renameat transaction.
+    try volume.rename(
+      parent: outer, name: Array("inner".utf8), to: volume.root,
+      newName: Array("escaped".utf8), mode: .replace)
+    XCTAssertEqual(transport.renameatSeen, initialRenameat + 1)
+    XCTAssertEqual(try volume.lookup(parent: volume.root, name: Array("escaped".utf8)), inner)
+    XCTAssertThrowsError(try volume.lookup(parent: outer, name: Array("inner".utf8)))
+  }
+
+  /// The exact same directory entry is already in its final state for
+  /// replace, while no-replace still fails because its destination exists.
+  /// The answer comes after proving the source exists, never before it.
+  func testBaseRenameExactSameLink() throws {
+    let (volume, _) = try volume()
+    let file = try volume.create(parent: volume.root, name: Array("file".utf8), directory: false)
+
+    try volume.rename(
+      parent: volume.root, name: Array("file".utf8), to: volume.root,
+      newName: Array("file".utf8), mode: .replace)
+    XCTAssertEqual(try volume.lookup(parent: volume.root, name: Array("file".utf8)), file)
+    XCTAssertThrowsError(
+      try volume.rename(
+        parent: volume.root, name: Array("file".utf8), to: volume.root,
+        newName: Array("file".utf8), mode: .noReplace)
+    ) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .exists)
+    }
+    XCTAssertThrowsError(
+      try volume.rename(
+        parent: volume.root, name: Array("missing".utf8), to: volume.root,
+        newName: Array("missing".utf8), mode: .replace)
+    ) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .notFound)
+    }
   }
 
   /// A base-9P directory record contains a qid but no fid. Enumeration must
