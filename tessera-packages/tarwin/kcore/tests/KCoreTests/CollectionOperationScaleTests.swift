@@ -575,6 +575,58 @@ private struct ScaleHeapRecord: IntrusiveHeapNode {
   #expect(large < small * 12 + 100)
 }
 
+/// A fixed-size local fixed-ring batch copies the elements it moves and uses
+/// the serialized head/count words directly. Slot lookup and wrap splitting
+/// must not scan the backing storage, so the same batch size must cost
+/// essentially the same in a small ring and a ring with 64 times the slots.
+@Test func fixedRingBatchOperationCostDoesNotFollowRingCapacity() {
+  let clock = ContinuousClock()
+  let batchCount = 16
+  func cost(capacity: Int, rounds: Int) -> Double {
+    let elements = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: capacity)
+    elements.initialize(repeating: 0)
+    let input = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: batchCount)
+    input.initialize(repeating: 1)
+    let output = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: batchCount)
+    output.initialize(repeating: 0)
+    defer {
+      elements.deallocate()
+      input.deallocate()
+      output.deallocate()
+    }
+    guard let inputBase = input.baseAddress, let outputBase = output.baseAddress else {
+      Issue.record("scale fixed-ring batch storage had no base")
+      return .infinity
+    }
+    var ring = FixedRing(storage: elements)
+    let source = UnsafeBufferPointer(start: inputBase, count: batchCount)
+    let destination = UnsafeMutableBufferPointer(start: outputBase, count: batchCount)
+    var best = Double.infinity
+    for _ in 0..<5 {
+      var sink: UInt64 = 0
+      let elapsed = clock.measure {
+        for _ in 0..<rounds {
+          if ring.pushBatch(source) != batchCount
+            || ring.popBatch(into: destination) != batchCount
+          {
+            Issue.record("scale fixed-ring batch operation failed")
+            return
+          }
+          sink ^= outputBase[0]
+        }
+      }
+      if sink == UInt64.max { Issue.record("unreachable benchmark sink") }
+      best = min(best, nanoseconds(elapsed) / Double(rounds * batchCount * 2))
+    }
+    return best
+  }
+
+  let small = cost(capacity: 64, rounds: 10_000)
+  let large = cost(capacity: 4_096, rounds: 1_000)
+  print("fixed-ring batch operations: \(small) ns/element at 64 slots, \(large) ns/element at 4096 slots")
+  #expect(large < small * 12 + 100)
+}
+
 /// A fixed-size SPSC batch copies the elements it moves and publishes one
 /// cursor per batch. Neither cursor arithmetic nor slot lookup may scan the
 /// ring backing, so the same batch size must cost essentially the same in a

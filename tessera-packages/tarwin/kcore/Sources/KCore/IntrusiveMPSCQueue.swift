@@ -38,12 +38,44 @@ public enum KernelIntrusiveMPSCDequeue: @unsafe Equatable {
   }
 }
 
+/// Why a bounded multi-producer/single-consumer queue drain stopped.
+public enum KernelIntrusiveMPSCDrainEnd: UInt8, Equatable, Sendable {
+  /// No node remained visibly linked when the last consumer attempt ran.
+  case queueEmpty = 0
+  /// The caller's node-count quantum was reached. The queue may be empty or
+  /// may still contain nodes; a later drain is the exact way to distinguish
+  /// those states without consuming beyond the quantum.
+  case quantum = 1
+  /// A producer claimed a queue position but its link was not yet visible.
+  /// Nothing is lost; a later drain observes the completed publication.
+  case producerInFlight = 2
+  /// Another consumer attempt was active before this drain began.
+  case consumerBusy = 3
+}
+
+/// Accounting for one bounded MPSC drain. `popped` is exactly the number of
+/// nodes whose ownership transferred to the consumer callback in this
+/// invocation. The count bound is exact even when producers publish
+/// concurrently; whether such a producer enters the quantum depends on when
+/// its link completes.
+public struct KernelIntrusiveMPSCDrainReport: Equatable, Sendable {
+  public var popped: Int
+  public var end: KernelIntrusiveMPSCDrainEnd
+
+  @_semantics("tarwin.context.any")
+  public init(popped: Int = 0, end: KernelIntrusiveMPSCDrainEnd = .quantum) {
+    self.popped = popped
+    self.end = end
+  }
+}
+
 /// The fixed link cell of `KernelIntrusiveMPSCQueue`. The cell is normally
 /// embedded in, or kept beside, the object being queued. It never owns that
 /// object and the queue never allocates a copy of either one.
 ///
-/// A cell may be reused only after the consumer has returned it from `pop`.
-/// Reusing it while linked aliases queue memory and corrupts the queue. The
+/// A cell may be reused only after the consumer has returned it from `pop` or
+/// transferred it to a `drain` callback. Reusing it while linked aliases queue
+/// memory and corrupts the queue. The
 /// opaque payload word is written by each push before publication; it commonly
 /// names the containing object, a generation or a type-tagged token. Its
 /// meaning is entirely the composition's.
@@ -60,9 +92,9 @@ public struct KernelIntrusiveMPSCNode: ~Copyable, @unchecked Sendable {
 /// A lock-free multi-producer/single-consumer FIFO queue over caller-owned
 /// intrusive nodes. Producers may post concurrently from any processor and any
 /// kernel context; each successful push is a constant number of atomic
-/// operations. Exactly one logical consumer may pop at a time. The consumer
-/// does not allocate or wait, and a bounded pop loop stays bounded however
-/// many nodes producers have queued.
+/// operations. Exactly one logical consumer may pop or drain at a time. The
+/// consumer does not allocate or wait, and `drain` makes a bounded FIFO
+/// quantum one consumer exclusion however many nodes producers have queued.
 ///
 /// The queue uses a permanent caller-pinned stub cell. The stub is never
 /// returned as a producer's node. It exists so the final real node can be
@@ -140,23 +172,17 @@ public struct KernelIntrusiveMPSCQueue: ~Copyable, @unchecked Sendable {
     unsafe predecessorNode.pointee.next.storeRelease(raw)
   }
 
-  /// Remove the oldest visible node, if one is completely linked. Exactly one
-  /// logical consumer may call this operation; the atomic consumer guard makes
-  /// accidental concurrent or reentrant use fail as `.busy` instead of
-  /// corrupting the tail. Interrupt-driven compositions must treat that busy
-  /// result as a reason to let the outer consumer finish.
+  /// Remove the oldest visible node while the caller already owns the
+  /// consumer-activity word. This helper performs no consumer exclusion of its
+  /// own; `pop` and `drain` establish exactly one active consumer before
+  /// calling it.
   // Invariant: every non-stub pointer in the chain was supplied by `push`,
-  // whose contract pins it until this operation returns it. The consumer owns
+  // whose contract pins it until this operation returns it. The caller owns
   // the tail word through the active-consumer compare-exchange. Before a node
   // is returned `tail` is advanced beyond it, so the queue no longer
   // references that node and the consumer may consume or reuse it.
   @_semantics("tarwin.context.any")
-  @unsafe public borrowing func pop() -> KernelIntrusiveMPSCDequeue {
-    guard
-      consumerActive.compareExchangeAcqRel(expected: 0, desired: 1).exchanged
-    else { return unsafe .busy }
-    defer { consumerActive.storeRelease(0) }
-
+  @unsafe private borrowing func popActive() -> KernelIntrusiveMPSCDequeue {
     var tailRaw = unsafe tail.loadRelaxed()
     guard var tailNode = unsafe Self.node(tailRaw) else {
       preconditionFailure("KernelIntrusiveMPSCQueue tail was not initialized")
@@ -209,6 +235,78 @@ public struct KernelIntrusiveMPSCQueue: ~Copyable, @unchecked Sendable {
     guard let next = unsafe nextRaw else { return unsafe .busy }
     unsafe tail.storeRelaxed(next)
     return unsafe .node(tailNode, payload: tailNode.pointee.payloadWord.loadRelaxed())
+  }
+
+  /// Remove the oldest visible node, if one is completely linked. Exactly one
+  /// logical consumer may call this operation; the atomic consumer guard makes
+  /// accidental concurrent or reentrant use fail as `.busy` instead of
+  /// corrupting the tail. Interrupt-driven compositions must treat that busy
+  /// result as a reason to let the outer consumer finish.
+  // Invariant: the active-consumer compare-exchange transfers the tail word to
+  // this invocation for the duration of `popActive`; every node it returns was
+  // supplied by `push` and remains pinned until that ownership transfer.
+  @_semantics("tarwin.context.any")
+  @unsafe public borrowing func pop() -> KernelIntrusiveMPSCDequeue {
+    guard
+      consumerActive.compareExchangeAcqRel(expected: 0, desired: 1).exchanged
+    else { return unsafe .busy }
+    defer { consumerActive.storeRelease(0) }
+    return unsafe popActive()
+  }
+
+  /// Consume at most `maximum` oldest visible nodes in FIFO order, invoking
+  /// `consume` once for each. Ownership of a node transfers before its
+  /// callback runs: the queue has already advanced beyond it, so the callback
+  /// may destroy or reuse the containing object and the drain never touches
+  /// that storage again. Passing zero is valid, pops nothing and reports
+  /// `.quantum`. The quantum is a count bound, not a snapshot of the queue at
+  /// entry: a producer whose link completes while the drain is running may be
+  /// consumed in the same invocation when the count bound permits.
+  ///
+  /// Exactly one logical consumer may drain the queue. A reentrant or
+  /// concurrent attempt reports `.consumerBusy` without consuming anything;
+  /// a producer whose head claim is visible before its link reports
+  /// `.producerInFlight` after any complete nodes before it have transferred.
+  /// Neither result is loss. Reaching `maximum` reports `.quantum` even if
+  /// the queue is now empty: the quantum bound remains exact and emptiness is
+  /// left to the next consumer attempt rather than adding hidden
+  /// synchronization work to a full quantum. The callback runs in the caller's
+  /// execution context; in AnyContext use it must not sleep.
+  // Invariant: the active-consumer compare-exchange transfers the tail word
+  // to this invocation for the whole quantum. Every node passed to `consume`
+  // was supplied by `push`, pinned until ownership transfer, and is no longer
+  // referenced by the queue; the invocation never dereferences it after the
+  // callback.
+  @_semantics("tarwin.context.any")
+  @unsafe public borrowing func drain(
+    maximum: Int,
+    consume: (UnsafeMutablePointer<KernelIntrusiveMPSCNode>, UInt64) -> Void
+  ) -> KernelIntrusiveMPSCDrainReport {
+    guard maximum > 0 else {
+      return KernelIntrusiveMPSCDrainReport(end: .quantum)
+    }
+    guard
+      consumerActive.compareExchangeAcqRel(expected: 0, desired: 1).exchanged
+    else {
+      return KernelIntrusiveMPSCDrainReport(end: .consumerBusy)
+    }
+    defer { consumerActive.storeRelease(0) }
+
+    var report = KernelIntrusiveMPSCDrainReport(end: .quantum)
+    while report.popped < maximum {
+      switch unsafe popActive() {
+      case .node(let node, payload: let payload):
+        report.popped += 1
+        unsafe consume(node, payload)
+      case .empty:
+        report.end = .queueEmpty
+        return report
+      case .busy:
+        report.end = .producerInFlight
+        return report
+      }
+    }
+    return report
   }
 
   /// Diagnostic snapshot for tests and debug compositions. Because producers

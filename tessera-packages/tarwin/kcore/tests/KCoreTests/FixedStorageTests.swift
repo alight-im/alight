@@ -65,6 +65,69 @@ import Testing
   }
 }
 
+@Test func fixedRingBatchPrefixesAreExactAcrossWrapAndBackpressure() {
+  var raw = [UInt64](repeating: 0, count: 3)
+  raw.withUnsafeMutableBufferPointer { storage in
+    var ring = FixedRing(storage: storage)
+
+    let input: [UInt64] = [1, 2, 3, 4]
+    let acceptedInitially = input.withUnsafeBufferPointer { ring.pushBatch($0) }
+    #expect(acceptedInitially == 3)
+    #expect(ring.count == 3 && ring.isFull)
+
+    var firstOutput = [UInt64](repeating: 0xff, count: 2)
+    let removedFirst = firstOutput.withUnsafeMutableBufferPointer {
+      ring.popBatch(into: $0)
+    }
+    #expect(removedFirst == 2)
+    #expect(firstOutput == [1, 2])
+    #expect(ring.count == 1)
+
+    // The live tail now wraps: capacity three, head two and one live entry
+    // means the two free slots are zero and one. The short input prefix must
+    // fill them in FIFO order rather than overwriting the live entry.
+    let wrappedInput: [UInt64] = [4, 5, 6]
+    let acceptedWrapped = wrappedInput.withUnsafeBufferPointer { ring.pushBatch($0) }
+    #expect(acceptedWrapped == 2)
+    #expect(ring.count == 3 && ring.isFull)
+
+    var secondOutput = [UInt64](repeating: 0xff, count: 4)
+    let removedSecond = secondOutput.withUnsafeMutableBufferPointer {
+      ring.popBatch(into: $0)
+    }
+    #expect(removedSecond == 3)
+    #expect(secondOutput == [3, 4, 5, 0xff])
+    #expect(ring.count == 0 && ring.isEmpty)
+
+    var untouched = [UInt64](repeating: 0xff, count: 2)
+    let removedEmpty = untouched.withUnsafeMutableBufferPointer {
+      ring.popBatch(into: $0)
+    }
+    #expect(removedEmpty == 0)
+    #expect(untouched == [0xff, 0xff])
+
+    let emptyInput: [UInt64] = []
+    let acceptedEmpty = emptyInput.withUnsafeBufferPointer { ring.pushBatch($0) }
+    #expect(acceptedEmpty == 0)
+    #expect(ring.count == 0)
+  }
+}
+
+@Test func fixedRingBatchOperationsRefuseZeroCapacityWithoutIndexingIt() {
+  var raw: [UInt64] = []
+  raw.withUnsafeMutableBufferPointer { storage in
+    var ring = FixedRing(storage: storage)
+    let input: [UInt64] = [1]
+    let accepted = input.withUnsafeBufferPointer { ring.pushBatch($0) }
+    var output: [UInt64] = [0xff]
+    let removed = output.withUnsafeMutableBufferPointer { ring.popBatch(into: $0) }
+    #expect(accepted == 0)
+    #expect(removed == 0)
+    #expect(output == [0xff])
+    #expect(ring.count == 0 && ring.isEmpty && ring.isFull)
+  }
+}
+
 @Test func utf8ValidationAcceptsScalarsAndRejectsBadBytes() {
   func valid(_ bytes: [UInt8]) -> Bool {
     bytes.withUnsafeBytes { validUTF8($0) }

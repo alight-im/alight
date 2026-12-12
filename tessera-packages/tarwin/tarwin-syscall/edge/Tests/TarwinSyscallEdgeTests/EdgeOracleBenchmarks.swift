@@ -165,3 +165,39 @@ extension EdgeOracleBenchmarks {
     XCTAssertEqual(clean, iterations * 5)
   }
 }
+
+extension EdgeOracleBenchmarks {
+  func testSynchronizationTimerWireBenchmark() {
+    let iterations = 500_000
+    var accepted = 0
+    let range: Range<UInt64> = 0x1000..<0x9000
+    reportOracleBest("synchronizationTimerWireValidation", iterations: iterations) {
+      for index in 0..<iterations {
+        let word = UInt64(0x2000 + (index & 0xff) * 8)
+        if case .valid = assessSyncWaitWire(
+          width: index & 1 == 0 ? .bits32 : .bits64,
+          address: word, expected: UInt64(index), deadline: UInt64(index &* 3),
+          userRange: range)
+        {
+          accepted += 1
+        }
+        if case .valid = assessSyncRequeueWire(
+          sourceAddress: word, wakeCountWord: UInt64(index & 3),
+          targetAddress: word + 0x1000, moveCountWord: UInt64(index & 1),
+          userRange: range)
+        {
+          accepted += 1
+        }
+        if case .validPeriodic = assessTimerSetPeriodicWire(
+          period: UInt64(index + 1), optionsWord: UInt64(index & 1))
+        {
+          accepted += 1
+        }
+        if assessRandomFillWire(outputAddress: word, userRange: range) == .valid {
+          accepted += 1
+        }
+      }
+    }
+    XCTAssertEqual(accepted, iterations * 20)
+  }
+}

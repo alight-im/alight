@@ -88,7 +88,7 @@ private struct SplitMix {
       var steps = 0
       var mismatches = 0
       while steps < 2_000 {
-        let choice = random.next() % 3
+        let choice = random.next() % 5
         if choice == 0 {
           let pushed = ring.push(nextValue)
           if model.count < capacity {
@@ -105,9 +105,30 @@ private struct SplitMix {
           } else if popped != model.removeFirst() {
             mismatches += 1
           }
-        } else {
+        } else if choice == 2 {
           let peeked = ring.peekFirst()
           if peeked != model.first { mismatches += 1 }
+        } else if choice == 3 {
+          let offered = Int(random.next() % UInt64(capacity + 3))
+          let values = (0..<offered).map { nextValue &+ UInt64($0) }
+          let accepted = values.withUnsafeBufferPointer { ring.pushBatch($0) }
+          let expected = min(offered, capacity - model.count)
+          if accepted != expected { mismatches += 1 }
+          for index in 0..<min(accepted, offered) { model.append(values[index]) }
+          nextValue &+= UInt64(accepted)
+        } else {
+          let requested = Int(random.next() % UInt64(capacity + 3))
+          var output = [UInt64](repeating: .max, count: requested)
+          let removed = output.withUnsafeMutableBufferPointer { ring.popBatch(into: $0) }
+          let expected = min(requested, model.count)
+          if removed != expected { mismatches += 1 }
+          for index in 0..<min(removed, requested) {
+            if output[index] != model[index] { mismatches += 1 }
+          }
+          for index in removed..<requested where output[index] != .max {
+            mismatches += 1
+          }
+          if removed <= model.count { model.removeFirst(removed) }
         }
         if ring.count != model.count { mismatches += 1 }
         if ring.isEmpty != model.isEmpty { mismatches += 1 }
