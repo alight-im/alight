@@ -335,10 +335,10 @@ asm_clang=${TARWIN_EMBEDDED_TOOLCHAIN_CLANG:-clang}
 # spelling the restrictions prevent: the scalar and SIMD register views,
 # the floating-point control/status/mode registers, SVE vector and predicate
 # registers, the first-fault register access instructions (including
-# `setffr`, which names no operand), SME ZA and ZT0 state, and the slice
-# spelling `za[w12, 0]` whose opening bracket a punctuation-list scan does
-# not treat as a boundary. Each fixture must be refused by the instruction
-# scan, not by the unwind-table half of the rule.
+# `setffr`, which names no operand), SME ZA and ZT0 state in the bare, the
+# numbered-tile and the slice spelling `za[w12, 0]` whose opening bracket a
+# punctuation-list scan does not treat as a boundary. Each fixture must be
+# refused by the instruction scan, not by the unwind-table half of the rule.
 aarch64_scan_fixture() { # name, march, assembly on standard input
   name=$1; march=$2
   cat >"$out/$name.S"
@@ -385,7 +385,8 @@ ordinary: $body
  ret
 ASM
 done
-for body in 'zero {za}' 'str za[w12, 0], [x15]' 'zero {zt0}' 'str zt0, [x15]'; do
+for body in 'zero {za}' 'str za[w12, 0], [x15]' 'zero {zt0}' 'str zt0, [x15]' \
+  'zero {za0.d}'; do
   aarch64_scan_fixture aarch64sme armv9.2-a+sve2+sme2 "$body" <<ASM
 .text
 .globl ordinary
@@ -563,23 +564,81 @@ fi
 # store names only the stack pointer. Each assembled fixture must be
 # refused, and the refusal must be the instruction scan — the fixtures carry
 # no unwind tables, so an empty scan file would mean the refusal came from
-# the wrong half of the rule.
-x64_scan_fixture() { # name, assembly on standard input
-  name=$1
+# the wrong half of the rule. The fixtures below cover every branch of the
+# scan: each register-view spelling, each mnemonic family in both its plain
+# and its VEX or extended forms, and the tile state whose only evidence is
+# a tmm operand.
+x64_scan_fixture() { # name, description, assembler flags..., assembly on standard input
+  name=$1; description=$2; shift 2
   cat >"$out/$name.S"
-  "$asm_clang" --target=x86_64-unknown-elf -c "$out/$name.S" -o "$out/x64-$name.o" 2>"$out/x64-$name.asm.log" \
+  "$asm_clang" --target=x86_64-unknown-elf "$@" -c "$out/$name.S" -o "$out/x64-$name.o" 2>"$out/x64-$name.asm.log" \
     || { cat "$out/x64-$name.asm.log" >&2; exit 1; }
   if (x64_object_is_general_only "$name") 2>/dev/null; then
-    echo "the x86-64 machine-code scan accepted \`$2\`" >&2; exit 1
+    echo "the x86-64 machine-code scan accepted \`$description\`" >&2; exit 1
   fi
   [ -s "$out/x64-$name.fp" ] \
-    || { echo "the x86-64 machine-code scan did not see \`$2\`" >&2; exit 1; }
+    || { echo "the x86-64 machine-code scan did not see \`$description\`" >&2; exit 1; }
 }
 for body in 'fninit' 'fld %st(1)' 'ldmxcsr (%rdi)' 'stmxcsr (%rdi)' \
   'xsave64 (%rdi)' 'xrstor64 (%rsi)' 'emms' 'movq %mm3, %rax' \
   'kmovq %k1, %rax' 'movq %rax, -8(%rsp)' 'vmovdqa %ymm1, (%rdi)' \
   'vpxord %zmm2, %zmm2, %zmm2'; do
   x64_scan_fixture x64stranger "$body" <<ASM
+.text
+.globl ordinary
+.type ordinary, @function
+ordinary: $body
+ ret
+ASM
+done
+# The remaining branches of the same scan, each proven by an instruction
+# spelled exactly the way the branch is written: the SSE register view the
+# compiled fixtures reach only through the compiler's own register choices,
+# the VEX spellings of the MXCSR access instructions, the compacted,
+# optimized and supervisor XSAVE forms, and the AMX tile state — the
+# tile-configuration instructions, which name memory or nothing, and a
+# tile-data instruction whose only evidence is the tmm operand itself.
+for body in 'movaps %xmm1, %xmm0' 'movups %xmm7, (%rdi)'; do
+  x64_scan_fixture x64sse "$body" <<ASM
+.text
+.globl ordinary
+.type ordinary, @function
+ordinary: $body
+ ret
+ASM
+done
+for body in 'vldmxcsr (%rdi)' 'vstmxcsr (%rdi)'; do
+  x64_scan_fixture x64vmxcsr "$body" -mavx <<ASM
+.text
+.globl ordinary
+.type ordinary, @function
+ordinary: $body
+ ret
+ASM
+done
+x64_scan_fixture x64xsavec 'xsavec64 (%rdi)' -mxsavec <<'ASM'
+.text
+.globl ordinary
+.type ordinary, @function
+ordinary: xsavec64 (%rdi)
+ ret
+ASM
+x64_scan_fixture x64xsaveopt 'xsaveopt64 (%rdi)' -mxsaveopt <<'ASM'
+.text
+.globl ordinary
+.type ordinary, @function
+ordinary: xsaveopt64 (%rdi)
+ ret
+ASM
+x64_scan_fixture x64xrstors 'xrstors64 (%rdi)' -mxsaves <<'ASM'
+.text
+.globl ordinary
+.type ordinary, @function
+ordinary: xrstors64 (%rdi)
+ ret
+ASM
+for body in 'ldtilecfg (%rdi)' 'sttilecfg (%rdi)' 'tilerelease' 'tilezero %tmm2'; do
+  x64_scan_fixture x64tile "$body" -mamx-tile <<ASM
 .text
 .globl ordinary
 .type ordinary, @function
@@ -789,6 +848,40 @@ rv64_scan_fixture rv64vlen rv64gcv 'vsetvli a0, a1, e8, m1, ta, ma' <<'ASM'
 ordinary: vsetvli a0, a1, e8, m1, ta, ma
  ret
 ASM
+# The vector half of the same scan: an arithmetic and a load instruction
+# whose only evidence is a v0..v31 operand, and the vector control and
+# status CSRs, whose access names no data register at all. Each is a branch
+# of the scan the f-register fixtures cannot reach.
+for body in 'vadd.vv v1, v2, v3' 'vle8.v v0, (a0)'; do
+  rv64_scan_fixture rv64vector rv64gcv "$body" <<ASM
+.text
+.globl ordinary
+.type ordinary, @function
+ordinary: $body
+ ret
+ASM
+done
+for body in 'csrr a0, vcsr' 'csrr a0, vstart' 'csrrw a1, vxrm, a2' 'csrrs zero, vxsat, a3'; do
+  rv64_scan_fixture rv64vcsr rv64gcv "$body" <<ASM
+.text
+.globl ordinary
+.type ordinary, @function
+ordinary: $body
+ ret
+ASM
+done
+# The compressed floating-point forms print as `c.f*` mnemonics, the one
+# family of the scan that is neither an operand spelling nor an uncompressed
+# mnemonic.
+for body in 'c.fld fa0, 8(a0)' 'c.fsd fa2, 8(a0)'; do
+  rv64_scan_fixture rv64compressed rv64gc "$body" <<ASM
+.text
+.globl ordinary
+.type ordinary, @function
+ordinary: $body
+ ret
+ASM
+done
 printf 'not an ELF object\n' >"$out/rv64-corrupt.o"
 if (rv64_object_is_general_only corrupt) 2>/dev/null; then
   echo "the rv64 machine-code scan accepted a malformed object" >&2
