@@ -56,9 +56,9 @@ private func buildIdentifier(_ number: UInt64) -> [UInt8] {
 /// mutation lock or copying them into heap tables.
 final class ProtectedRevocationTests: XCTestCase {
   func testInstallPacksCanonicalBytesAcrossPagesAndBinarySearchesThem() throws {
-    let fixture = try XCTUnwrap(Fixture(pageWordCount: 40, revocationPages: 2))
+    let fixture = try XCTUnwrap(Fixture(pageWordCount: 48, revocationPages: 2))
     let wire = try XCTUnwrap(revocationTestWire(week: 1, buildCount: 16, serialValues: [3, 9]))
-    XCTAssertGreaterThan(wire.count, 40 * 8 - 8)
+    XCTAssertGreaterThan(wire.count, 48 * 8 - 8)
     try fixture.port.run(cpu: 0) {
       wire.withUnsafeBytes { bytes in
         XCTAssertEqual(
@@ -141,7 +141,7 @@ final class ProtectedRevocationTests: XCTestCase {
       }
     }
 
-    let small = try XCTUnwrap(Fixture(pageWordCount: 40, revocationPages: 1))
+    let small = try XCTUnwrap(Fixture(pageWordCount: 48, revocationPages: 1))
     let large = try XCTUnwrap(revocationTestWire(week: 1, buildCount: 20, serialValues: []))
     XCTAssertGreaterThan(large.count, small.data.revocationByteCapacity)
     try small.port.run(cpu: 0) {

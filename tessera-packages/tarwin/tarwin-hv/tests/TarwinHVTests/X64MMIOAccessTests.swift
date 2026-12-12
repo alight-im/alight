@@ -488,3 +488,38 @@ private func vectorLanes(
   scalarCompletion.exited(scalar.exit { _ in 0 }, instructionLength: UInt8(scalar.instructionLength))
   #expect(scalarCompletion.resume() == .incomplete)
 }
+
+@Test func x64MMIONonTemporalStoreUsesDecodedWidthAndRegisterData() throws {
+  // movnti [rbx], rax: a plain eight-byte write of the register image, with
+  // its write-combining memory ordering irrelevant to the device effect.
+  let wide = try #require(
+    x64MMIO(
+      [0x48, 0x0f, 0xc3, 0x03], qualification: 0x42,
+      registers: [0: 0x1234_5678_9abc_def0]))
+  #expect(wide.write && wide.width == 8 && wide.register == 0)
+  #expect(wide.instructionLength == 4)
+  let record = wide.exit { $0 == 0 ? 0x1234_5678_9abc_def0 : 0 }
+  #expect(record.write && record.data == 0x1234_5678_9abc_def0 && !record.vector)
+
+  // Without REX.W the store is thirty-two bits of the same register.
+  let narrow = try #require(
+    x64MMIO([0x0f, 0xc3, 0x03], qualification: 0x42, registers: [0: 0xaabb_ccdd_1122_3344]))
+  #expect(narrow.width == 4)
+  #expect(narrow.exit { $0 == 0 ? 0xaabb_ccdd_1122_3344 : 0 }.data == 0x1122_3344)
+
+  // REX.R extends the store source into the high register file.
+  let extended = try #require(
+    x64MMIO([0x4c, 0x0f, 0xc3, 0x0b], qualification: 0x42, registers: [9: 0x77]))
+  #expect(extended.register == 9)
+  #expect(extended.exit { $0 == 9 ? 0x77 : 0 }.data == 0x77)
+}
+
+@Test func x64MMIONonTemporalStoreRefusesContradictoryEvidenceExactly() {
+  // MOVNTI never reads memory and has no register-register form.
+  #expect(x64MMIO([0x48, 0x0f, 0xc3, 0x03], qualification: 0x41) == nil)
+  #expect(x64MMIO([0x48, 0x0f, 0xc3, 0xc3], qualification: 0x42) == nil)
+  // Bytes outside a registered device never become an emulated store.
+  #expect(x64MMIO([0x48, 0x0f, 0xc3, 0x03], qualification: 0x42, admitted: false) == nil)
+  // Exact length validation applies.
+  #expect(x64MMIO([0x48, 0x0f, 0xc3, 0x03], qualification: 0x42, length: 5) == nil)
+}

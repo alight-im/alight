@@ -23,6 +23,7 @@ probes.verifier-positive
 probes.verifier-negative
 probes.hooks
 limits.physical-memory
+limits.numa-nodes
 limits.processes
 limits.threads-default
 limits.threads-policy

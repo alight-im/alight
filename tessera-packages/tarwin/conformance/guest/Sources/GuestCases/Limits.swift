@@ -13,10 +13,6 @@ import TarwinTime
 // On-target cases for the §32 limits that have a kernel mechanism on main.
 // Each hands the engine in LimitEngine.swift the mechanism that enforces the
 // limit; none states the limit itself.
-//
-// One §32 limit has no case, because no kernel package yet holds a
-// mechanism that enforces it: NUMA nodes. Its plan key gets no frame, so a
-// run that plans it ends `incomplete`.
 
 #if arch(arm64)
   private let memoryArchitecture = MemoryArchitecture.aarch64
@@ -102,6 +98,59 @@ private func physicalMemory(_ context: inout CaseContext) {
   }
   result.heapRestored = heap.restored
   reportMaximum(&context, unit: "bytes", override: false, result)
+}
+
+private func numaNodes(_ context: inout CaseContext) {
+  let heap = HeapMark()
+  // The mechanism is the memory manager's machine-topology validation: a
+  // firmware statement of `total` nodes either validates as a machine whole
+  // or is refused before any table is written. The exact search doubles
+  // from one node, so the largest population it ever constructs is the first
+  // power of two past the boundary; storage is sized for that probe, never
+  // for the boundary itself, and one CPU in node zero with no memory ranges
+  // is a valid machine at every population.
+  let probeStorage = 128
+  let cpuNode = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 1)
+  cpuNode.initialize(repeating: 0)
+  let distances = UnsafeMutableBufferPointer<UInt8>.allocate(
+    capacity: probeStorage * probeStorage)
+  let rankings = UnsafeMutableBufferPointer<UInt8>.allocate(
+    capacity: probeStorage * probeStorage)
+  let ranges = UnsafeMutableBufferPointer<MemoryNodeRange>.allocate(capacity: 1)
+  let nodeCPUs = UnsafeMutableBufferPointer<UInt16>.allocate(capacity: 1)
+  let nodeCPUStart = UnsafeMutableBufferPointer<UInt16>.allocate(capacity: probeStorage + 1)
+  var result = measureLimit(actors: context.actors) { total in
+    guard total >= 1, total <= UInt64(probeStorage) else { return false }
+    let count = Int(total)
+    var row = 0
+    while row < count {
+      var column = 0
+      while column < count {
+        distances[row * count + column] =
+          row == column
+          ? MemoryNodeTopology.localDistance : MemoryNodeTopology.localDistance &+ 10
+        column &+= 1
+      }
+      row &+= 1
+    }
+    return MemoryNodeTopology(
+      nodeCount: count, cpuCount: 1,
+      cpuNode: UnsafeMutableBufferPointer(rebasing: cpuNode[0..<1]),
+      distances: UnsafeMutableBufferPointer(rebasing: distances[0..<(count * count)]),
+      ranges: UnsafeMutableBufferPointer(rebasing: ranges[0..<0]),
+      rankings: UnsafeMutableBufferPointer(rebasing: rankings[0..<(count * count)]),
+      nodeCPUs: UnsafeMutableBufferPointer(rebasing: nodeCPUs[0..<1]),
+      nodeCPUStart: UnsafeMutableBufferPointer(rebasing: nodeCPUStart[0..<(count + 1)])) != nil
+  }
+  cpuNode.deinitialize()
+  cpuNode.deallocate()
+  distances.deallocate()
+  rankings.deallocate()
+  ranges.deallocate()
+  nodeCPUs.deallocate()
+  nodeCPUStart.deallocate()
+  result.heapRestored = heap.restored
+  reportMaximum(&context, unit: "nodes", override: false, result)
 }
 
 private func processes(_ context: inout CaseContext) {
@@ -599,6 +648,7 @@ func limitCases() -> [GuestCase] {
   [
     GuestCase("limits.cpus", processors),
     GuestCase("limits.physical-memory", physicalMemory),
+    GuestCase("limits.numa-nodes", numaNodes),
     GuestCase("limits.processes", processes),
     GuestCase("limits.threads-default") { threads(&$0, policyOverride: false) },
     GuestCase("limits.threads-policy") { threads(&$0, policyOverride: true) },

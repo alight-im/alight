@@ -135,8 +135,14 @@ also shows that the mapping refused when the records are used up is admitted
 as soon as one is released. The machine needs memory for that many records
 beside the guest's heap; `run-plan.sh`'s default is enough.
 
-NUMA nodes have no case yet: no kernel package holds a mechanism that
-enforces them.
+`limits.numa-nodes` measures the §32 NUMA-node ceiling on `TarwinMM`'s
+machine-topology validation: a firmware statement of so many nodes, each at
+the local distance from itself and farther from every other, with one CPU in
+node zero and no memory ranges, either validates as a machine whole or is
+refused before any table is written. The exact search doubles from one node,
+so the largest population it ever constructs is the first power of two past
+the boundary; the case's validation storage is sized for that probe and
+never states the boundary itself.
 
 The Hypervisor mechanism frames now cover the generic lifecycle, register,
 interrupt-routing, translation-shootdown and exit-decoding population that

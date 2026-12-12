@@ -398,6 +398,16 @@ public struct X64MMIOAccess {
         accessWidth = extended == 0xb6 || extended == 0xbe ? 1 : 2
         outputWidth = operandWidth
         signExtend = extended == 0xbe || extended == 0xbf
+      case 0xc3:
+        // MOVNTI memory, register: the non-temporal scalar integer store.
+        // Its write-combining memory-ordering evidence does not change what
+        // a single store does to a device, so it is exactly the plain write
+        // of its operand width. There is no byte form and no VEX or EVEX
+        // encoding in this decoder's maps; repeat-class bytes are inert
+        // length bytes rather than opcode evidence.
+        guard writeFault, !vex, !evex else { return nil }
+        accessWidth = operandWidth
+        outputWidth = operandWidth
       case 0x10, 0x11:
         // MOVUPS/UPD whole-image moves, or the scalar MOVSS/MOVSD memory
         // forms, which zero the rest of the lanes they write exactly like a

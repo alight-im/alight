@@ -1212,3 +1212,215 @@ private func x64String(
   #expect(x64String([0xab], length: 2) == nil)
   #expect(x64String([0xf3], length: 1) == nil)
 }
+
+@Test func x64ConditionalMoveDecodesWidthsAndRegisterTargetsExactly() throws {
+  // cmovne rax, [rbx]: REX.W selects the eight-byte form, opcode 0x45 the
+  // not-equal predicate. Memory is the read-only source.
+  let wide = try #require(x64Compare([0x48, 0x0f, 0x45, 0x03]))
+  #expect(wide.kind == .cmov && wide.width == 8 && wide.instructionLength == 4)
+  #expect(wide.register == 0)
+  let record = wide.exit()
+  #expect(record.reason == .mmio && !record.write && record.width == 8)
+  #expect(record.registerIndex == 0 && record.data == 0)
+
+  // cmove ecx, [rbx] without REX.W is the four-byte form.
+  let word32 = try #require(x64Compare([0x0f, 0x44, 0x03]))
+  #expect(word32.kind == .cmov && word32.width == 4)
+
+  // The operand-size prefix selects the sixteen-bit form.
+  let word16 = try #require(x64Compare([0x66, 0x0f, 0x44, 0x03]))
+  #expect(word16.width == 2 && word16.instructionLength == 4)
+
+  // REX.R extends the destination into the high register file: cmovs r9, [rbx].
+  let extended = try #require(x64Compare([0x4c, 0x0f, 0x48, 0x0b]))
+  #expect(extended.kind == .cmov && extended.width == 8 && extended.register == 9)
+}
+
+@Test func x64ConditionalMoveWritesOnlyWhenThePredicateHolds() throws {
+  // cmovne rax, [rbx] decoded with ZF clear: the write happens.
+  let notEqual = try #require(
+    x64Compare([0x48, 0x0f, 0x45, 0x03], flags: 0x202, registers: [0: 0xdead]))
+  var writes: [UInt64: UInt64] = [:]
+  let completionFlags = notEqual.completeLoad(0x1234_5678, flags: 0x202) { index, word in
+    writes[index] = word
+  }
+  #expect(writes[0] == 0x1234_5678)
+  // No status flag ever changes: the completion image is exactly the
+  // stopped image the machine owner supplied.
+  #expect(completionFlags == 0x202)
+
+  // The same instruction decoded with ZF set writes nothing at all.
+  let equal = try #require(
+    x64Compare([0x48, 0x0f, 0x45, 0x03], flags: 0x202 | 0x40, registers: [0: 0xdead]))
+  var forbiddenWrites = 0
+  let unchanged = equal.completeLoad(0x1234, flags: 0x202 | 0x40) { _, _ in
+    forbiddenWrites += 1
+  }
+  #expect(forbiddenWrites == 0)
+  #expect(unchanged == 0x202 | 0x40)
+}
+
+@Test func x64ConditionalMoveEvaluatesTheFaultTimeFlagImage() throws {
+  // The predicate is fixed when the instruction faults: cmovne decoded
+  // against a zero-set image never writes, even when the machine owner's
+  // completion image clears ZF while the exit is outstanding.
+  let frozen = try #require(
+    x64Compare([0x48, 0x0f, 0x45, 0x03], flags: 2 | 0x40, registers: [0: 0xdead]))
+  var forbiddenWrites = 0
+  _ = frozen.completeLoad(0x1234, flags: 2) { _, _ in forbiddenWrites += 1 }
+  #expect(forbiddenWrites == 0)
+
+  // And the true case writes even when the completion image contradicts it.
+  let frozenTrue = try #require(
+    x64Compare([0x48, 0x0f, 0x45, 0x03], flags: 2, registers: [0: 0xdead]))
+  var writes: [UInt64: UInt64] = [:]
+  _ = frozenTrue.completeLoad(0x99, flags: 2 | 0x40) { index, word in writes[index] = word }
+  #expect(writes[0] == 0x99)
+}
+
+@Test func x64ConditionalMoveWritebackWidthsAreExact() throws {
+  // A true thirty-two-bit predicate write zero-extends into the full
+  // register, exactly like every thirty-two-bit destination write.
+  let zeroExtended = try #require(
+    x64Compare([0x0f, 0x45, 0x03], flags: 2, registers: [0: 0xffff_ffff_0000_0000]))
+  var writes32: [UInt64: UInt64] = [:]
+  _ = zeroExtended.completeLoad(0x8000_0001, flags: 2) { index, word in writes32[index] = word }
+  #expect(writes32[0] == 0x8000_0001)
+
+  // The sixteen-bit form preserves the unaffected upper bits of the
+  // destination image.
+  let partial = try #require(
+    x64Compare([0x66, 0x0f, 0x45, 0x03], flags: 2, registers: [0: 0xffff_ffff_0000]))
+  var writes16: [UInt64: UInt64] = [:]
+  _ = partial.completeLoad(0x1234, flags: 2) { index, word in writes16[index] = word }
+  #expect(writes16[0] == 0xffff_ffff_1234)
+}
+
+@Test func x64ConditionalMoveEvaluatesEveryPredicateClass() throws {
+  // cmovl r64, [rbx] (SF != OF): sign set and overflow clear is less-than.
+  let less = try #require(x64Compare([0x48, 0x0f, 0x4c, 0x03], flags: 2 | 0x80))
+  var lessWrites: [UInt64: UInt64] = [:]
+  _ = less.completeLoad(0x55, flags: 2) { index, word in lessWrites[index] = word }
+  #expect(lessWrites[0] == 0x55)
+
+  // cmovge with the same sign-set/overflow-clear image writes nothing.
+  let notLess = try #require(x64Compare([0x48, 0x0f, 0x4d, 0x03], flags: 2 | 0x80))
+  var forbiddenWrites = 0
+  _ = notLess.completeLoad(0x55, flags: 2) { _, _ in forbiddenWrites += 1 }
+  #expect(forbiddenWrites == 0)
+
+  // cmovbe (CF or ZF): either bit alone satisfies the unsigned predicate.
+  let belowEqual = try #require(x64Compare([0x48, 0x0f, 0x46, 0x03], flags: 2 | 1))
+  var beWrites: [UInt64: UInt64] = [:]
+  _ = belowEqual.completeLoad(0x77, flags: 2) { index, word in beWrites[index] = word }
+  #expect(beWrites[0] == 0x77)
+
+  // cmova with carry set writes nothing even when zero is clear.
+  let above = try #require(x64Compare([0x48, 0x0f, 0x47, 0x03], flags: 2 | 1))
+  var forbiddenAbove = 0
+  _ = above.completeLoad(0x77, flags: 2) { _, _ in forbiddenAbove += 1 }
+  #expect(forbiddenAbove == 0)
+
+  // cmovpe on even parity of the low byte predicate image.
+  let parity = try #require(x64Compare([0x48, 0x0f, 0x4a, 0x03], flags: 2 | 4))
+  var parityWrites: [UInt64: UInt64] = [:]
+  _ = parity.completeLoad(0x88, flags: 2) { index, word in parityWrites[index] = word }
+  #expect(parityWrites[0] == 0x88)
+}
+
+@Test func x64ConditionalMoveRefusesMalformedEvidenceExactly() {
+  // A register-only encoding cannot be the memory fault.
+  #expect(x64Compare([0x48, 0x0f, 0x45, 0xc3]) == nil)
+  // CMOVcc never writes memory, so a write fault contradicts the decode.
+  #expect(x64Compare([0x48, 0x0f, 0x45, 0x03], qualification: 0x42) == nil)
+  // LOCK is undefined over every memory-source register form.
+  #expect(x64Compare([0xf0, 0x48, 0x0f, 0x45, 0x03]) == nil)
+  // Bytes outside a registered device never become an emulated effect.
+  #expect(x64Compare([0x48, 0x0f, 0x45, 0x03], admitted: false) == nil)
+  // Exact length validation: trailing or truncated encodings cannot decode.
+  #expect(x64Compare([0x48, 0x0f, 0x45, 0x03], length: 5) == nil)
+  #expect(x64Compare([0x48, 0x0f, 0x45], length: 3) == nil)
+}
+
+@Test func x64BitScanDecodesFormsAndCountsExactly() throws {
+  // bsf rax, [rbx]: the unprefixed forward scan finds the least significant
+  // set bit and clears ZF for a nonzero source.
+  let forward = try #require(x64Compare([0x48, 0x0f, 0xbc, 0x03]))
+  #expect(forward.kind == .bsf && forward.width == 8 && forward.instructionLength == 4)
+  var forwardWrites: [UInt64: UInt64] = [:]
+  let forwardFlags = forward.completeLoad(0x1000, flags: 2) { index, word in
+    forwardWrites[index] = word
+  }
+  #expect(forwardWrites[0] == 12)
+  #expect(forwardFlags & 0x40 == 0)
+
+  // bsr rax, [rbx] finds the most significant set bit instead.
+  let reverse = try #require(x64Compare([0x48, 0x0f, 0xbd, 0x03]))
+  var reverseWrites: [UInt64: UInt64] = [:]
+  _ = reverse.completeLoad(0x1000, flags: 2) { index, word in reverseWrites[index] = word }
+  #expect(reverseWrites[0] == 12)
+  var reverseWrites2: [UInt64: UInt64] = [:]
+  _ = reverse.completeLoad(0x1_0000_0000, flags: 2) { index, word in reverseWrites2[index] = word }
+  #expect(reverseWrites2[0] == 32)
+}
+
+@Test func x64BitScanZeroSourceSuppressesWritebackAndSetsZero() throws {
+  // A zero source makes BSF write nothing at all while setting ZF; every
+  // other status bit preserves the completion image exactly.
+  let scan = try #require(
+    x64Compare([0x48, 0x0f, 0xbc, 0x03], registers: [0: 0xdead_beef]))
+  var forbiddenWrites = 0
+  let flags = scan.completeLoad(0, flags: 2 | 0x800) { _, _ in forbiddenWrites += 1 }
+  #expect(forbiddenWrites == 0)
+  #expect(flags & 0x40 != 0)
+  #expect(flags & 0x800 != 0)
+
+  // A nonzero source writes exactly even when the value's only bit is the
+  // top one, and preserves undefined flag evidence rather than inventing it.
+  var writes: [UInt64: UInt64] = [:]
+  let nonzero = scan.completeLoad(0x8000_0000_0000_0000, flags: 2 | 0x800) { index, word in
+    writes[index] = word
+  }
+  #expect(writes[0] == 63)
+  #expect(nonzero & 0x40 == 0 && nonzero & 0x800 != 0)
+}
+
+@Test func x64BitScanCountedFormsAreExactForEveryInput() throws {
+  // tzcnt rax, [rbx]: the mandatory F3 byte names the counted form. A zero
+  // source counts the whole width and sets CF with ZF clear.
+  let trailing = try #require(x64Compare([0xf3, 0x48, 0x0f, 0xbc, 0x03]))
+  #expect(trailing.kind == .tzcnt && trailing.width == 8 && trailing.instructionLength == 5)
+  var zeroWrites: [UInt64: UInt64] = [:]
+  let zeroFlags = trailing.completeLoad(0, flags: 2) { index, word in zeroWrites[index] = word }
+  #expect(zeroWrites[0] == 64)
+  #expect(zeroFlags & 1 != 0 && zeroFlags & 0x40 == 0)
+
+  // A source with bit zero set counts zero, clearing CF and setting ZF.
+  var lowWrites: [UInt64: UInt64] = [:]
+  let lowFlags = trailing.completeLoad(0x1, flags: 2) { index, word in lowWrites[index] = word }
+  #expect(lowWrites[0] == 0)
+  #expect(lowFlags & 1 == 0 && lowFlags & 0x40 != 0)
+
+  // lzcnt ecx, [rbx] without REX.W counts in thirty-two bits and the
+  // writeback zero-extends into the full register.
+  let leading = try #require(
+    x64Compare([0xf3, 0x0f, 0xbd, 0x03], registers: [0: 0xffff_ffff_0000_0000]))
+  #expect(leading.kind == .lzcnt && leading.width == 4)
+  var leadWrites: [UInt64: UInt64] = [:]
+  _ = leading.completeLoad(0x8000_0000, flags: 2) { index, word in leadWrites[index] = word }
+  #expect(leadWrites[0] == 0)
+  var zeroLead: [UInt64: UInt64] = [:]
+  let zeroLeadFlags = leading.completeLoad(0, flags: 2) { index, word in zeroLead[index] = word }
+  #expect(zeroLead[0] == 32)
+  #expect(zeroLeadFlags & 1 != 0)
+}
+
+@Test func x64BitScanRefusesMalformedEvidenceExactly() {
+  // Register-only encodings and write faults contradict the read shape.
+  #expect(x64Compare([0x48, 0x0f, 0xbc, 0xc3]) == nil)
+  #expect(x64Compare([0x48, 0x0f, 0xbc, 0x03], qualification: 0x42) == nil)
+  // Bytes outside a registered device never become an emulated scan.
+  #expect(x64Compare([0x48, 0x0f, 0xbc, 0x03], admitted: false) == nil)
+  // Exact length validation applies to the prefixed forms too.
+  #expect(x64Compare([0xf3, 0x48, 0x0f, 0xbc, 0x03], length: 6) == nil)
+}

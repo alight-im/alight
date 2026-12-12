@@ -20,8 +20,15 @@
 /// digit four, the truncated signed multiply forms IMUL register,memory
 /// (0x0f af) and IMUL register,memory,immediate (0x69 and 0x6b), and CRC32
 /// memory,accumulator forms 0xf2 0x0f 0x38 0xf0/0xf1, the ADX memory-source
-/// ADCX/ADOX forms 0x66/0xf3 0x0f 0x38 0xf6, and the memory-source POPCNT
-/// form 0xf3 0x0f 0xb8. It does not
+/// ADCX/ADOX forms 0x66/0xf3 0x0f 0x38 0xf6, the memory-source POPCNT
+/// form 0xf3 0x0f 0xb8, the CMOVcc register,memory forms 0x0f 0x40
+/// through 0x0f 0x4f, and the bit scans 0x0f bc/0xbd — BSF and BSR plain,
+/// TZCNT and LZCNT with the mandatory F3 byte. A conditional move reads
+/// its memory source whether or not the predicate holds — which is why
+/// the access faulted at all — but writes its destination only when the
+/// fault-time flag image satisfies the condition, and never changes a
+/// status flag. A zero-source BSF or BSR likewise writes no destination.
+/// It does not
 /// collapse memory-destination read-modify-write instructions into this
 /// read-only shape. The one-operand multiplication and division digits of
 /// 0xf6/0xf7 are not represented: MUL and the one-operand IMUL write the
@@ -34,6 +41,7 @@ public enum X64MMIOArithmeticKind {
   case inc, dec, not, neg
   case bts, btr, btc
   case imul, crc32, adcx, adox, popcnt
+  case cmov, bsf, bsr, tzcnt, lzcnt
   case xadd, cmpxchg, cmpxchg8b
   case rol, ror, rcl, rcr, shl, shr, sar
 }
@@ -71,6 +79,10 @@ public struct X64MMIOReadOperation {
   /// this input image.
   private let inputFlags: UInt64
   private let byteLane: UInt64
+  /// The CMOVcc predicate nibble, the low four bits of opcodes 0x0f 0x40
+  /// through 0x0f 0x4f. Zero for every other operation, which has no
+  /// predicate to evaluate.
+  private let cmovCondition: UInt8
 
   static func mask(_ width: UInt64) -> UInt64 {
     width == 8 ? UInt64.max : (UInt64(1) << (width * 8)) - 1
@@ -262,6 +274,23 @@ public struct X64MMIOReadOperation {
           // POPCNT is this encoding only with its mandatory F3 prefix.
           guard repeatPrefix == 0xf3 else { return nil }
           operation = .popcnt
+        case 0xbc, 0xbd:
+          // Bit scans: BSF and BSF's reverse form BSR unprefixed, TZCNT
+          // and LZCNT with the mandatory F3 byte. The prefixed forms are
+          // exact separate operations on every processor this hypervisor
+          // runs guests for, never a repetition of the unprefixed scan.
+          if repeatPrefix == 0xf3 {
+            operation = opcode == 0xbc ? .tzcnt : .lzcnt
+          } else {
+            operation = opcode == 0xbc ? .bsf : .bsr
+          }
+        case 0x40...0x4f:
+          // CMOVcc register, memory. The opcode's low nibble is the
+          // predicate; there is no byte form, so the access width is always
+          // the operand width. No VEX or EVEX conditional move exists in
+          // these integer maps, and repeat bytes are inert length bytes
+          // rather than opcode evidence here.
+          operation = .cmov
         default:
           return nil
         }
@@ -440,6 +469,7 @@ public struct X64MMIOReadOperation {
     self.originalRegister = originalRegister
     inputFlags = flags
     self.byteLane = byteLane
+    cmovCondition = operation == .cmov ? opcode & 0xf : 0
     self.outputWidth = outputWidth
     self.register = writesRegister ? registerIndex : x64MMIONoTargetRegister
     kind = operation
@@ -526,6 +556,57 @@ public struct X64MMIOReadOperation {
       var next = flags & ~statusMask
       if source == 0 { next |= UInt64(1) << 6 }
       return (count, next)
+    }
+
+    if kind == .bsf || kind == .bsr || kind == .tzcnt || kind == .lzcnt {
+      // The bit scans. Memory is the source (`right` in this decoder's
+      // operand order); there is no second arithmetic input. BSF and TZCNT
+      // count from the least significant bit, BSR and LZCNT from the most
+      // significant. TZCNT and LZCNT are exact for every input: a zero
+      // source counts the whole width, CF alone reports that zero source
+      // and ZF reports a zero count. BSF and BSR set ZF on a zero source
+      // and leave their destination unwritten — the register write is
+      // suppressed in `completeLoad` — while every other status bit is
+      // architecturally undefined for all four scans, so the composition
+      // deterministically preserves the completion image rather than
+      // inventing data-dependent values.
+      let source = right & Self.mask(width)
+      let bits = width * 8
+      var result: UInt64 = 0
+      if kind == .bsf || kind == .tzcnt {
+        var index: UInt64 = 0
+        var scan: UInt64 = bits
+        while index < bits {
+          if source & (UInt64(1) << index) != 0 {
+            scan = index
+            break
+          }
+          index += 1
+        }
+        result = scan
+      } else {
+        var index = bits
+        var scan: UInt64 = bits
+        while index > 0 {
+          index -= 1
+          if source & (UInt64(1) << index) != 0 {
+            scan = kind == .bsr ? index : bits - 1 - index
+            break
+          }
+        }
+        result = scan
+      }
+      let carryFlag = UInt64(1)
+      let zeroFlag = UInt64(1) << 6
+      var next = flags
+      switch kind {
+      case .tzcnt, .lzcnt:
+        if source == 0 { next |= carryFlag } else { next &= ~carryFlag }
+        if result == 0 { next |= zeroFlag } else { next &= ~zeroFlag }
+      default:
+        if source == 0 { next |= zeroFlag } else { next &= ~zeroFlag }
+      }
+      return (result, next)
     }
 
     if kind == .adcx || kind == .adox {
@@ -789,7 +870,7 @@ public struct X64MMIOReadOperation {
       default: result = left
       }
       carryOut = selected
-    case .imul, .crc32, .adcx, .adox, .popcnt, .rol, .ror, .rcl, .rcr, .shl, .shr, .sar, .cmpxchg8b:
+    case .imul, .crc32, .adcx, .adox, .popcnt, .cmov, .bsf, .bsr, .tzcnt, .lzcnt, .rol, .ror, .rcl, .rcr, .shl, .shr, .sar, .cmpxchg8b:
       // These operations evaluate and publish in their own exact clauses
       // above and never reach the shared integer publication. CMPXCHG8B is
       // decoded only by the memory-destination state machine, whose compare
@@ -830,6 +911,36 @@ public struct X64MMIOReadOperation {
     return (result, next)
   }
 
+  /// The CMOVcc predicate of the architectural condition-code table over
+  /// the fault-time flag image: overflow, carry, zero, sign and parity bits
+  /// in their architectural positions, with the signed conditions comparing
+  /// SF against OF exactly as the opcode nibble orders them.
+  private static func cmovConditionHolds(_ condition: UInt8, flags: UInt64) -> Bool {
+    let carry = flags & 1 != 0
+    let parity = flags & (UInt64(1) << 2) != 0
+    let zero = flags & (UInt64(1) << 6) != 0
+    let sign = flags & (UInt64(1) << 7) != 0
+    let overflow = flags & (UInt64(1) << 11) != 0
+    switch condition {
+    case 0x0: return overflow
+    case 0x1: return !overflow
+    case 0x2: return carry
+    case 0x3: return !carry
+    case 0x4: return zero
+    case 0x5: return !zero
+    case 0x6: return carry || zero
+    case 0x7: return !carry && !zero
+    case 0x8: return sign
+    case 0x9: return !sign
+    case 0xa: return parity
+    case 0xb: return !parity
+    case 0xc: return sign != overflow
+    case 0xd: return sign == overflow
+    case 0xe: return zero || sign != overflow
+    default: return !zero && sign == overflow
+    }
+  }
+
   /// Apply the supplied memory bytes and invoke `writeGPR` for the register
   ///-destination forms. The returned value is the complete stopped RFLAGS
   /// image after the instruction.
@@ -838,10 +949,28 @@ public struct X64MMIOReadOperation {
   ) -> UInt64 {
     let mask = Self.mask(width)
     let memory = value & mask
+    if kind == .cmov {
+      // The memory read is unconditional, but the destination write is the
+      // predicate's only effect and a false predicate writes nothing at
+      // all: in particular the upper half of a thirty-two-bit destination
+      // is not zeroed, because no write occurs. No status flag changes for
+      // either outcome. The predicate evaluates against the stopped image
+      // captured when the instruction faulted, never against a flag image
+      // rewritten while its memory exit was outstanding.
+      if Self.cmovConditionHolds(cmovCondition, flags: inputFlags) {
+        writeGPR(register, registerWriteback(memory))
+      }
+      return flags
+    }
     let arithmetic = Self.arithmetic(
       kind, left: memoryIsLeft ? memory : operand, right: memoryIsLeft ? operand : memory,
       width: width, inputFlags: inputFlags, flags: flags)
-    if register != x64MMIONoTargetRegister {
+    // BSF and BSR write no destination at all for a zero source: the
+    // architecture leaves that output undefined, and the one behavior every
+    // processor agrees on is that the register keeps its previous value.
+    // TZCNT and LZCNT instead write their exact full-width count.
+    let scanSuppressed = (kind == .bsf || kind == .bsr) && memory == 0
+    if register != x64MMIONoTargetRegister && !scanSuppressed {
       writeGPR(register, registerWriteback(arithmetic.result))
     }
     return arithmetic.flags

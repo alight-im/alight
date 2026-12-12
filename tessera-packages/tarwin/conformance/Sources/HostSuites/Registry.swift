@@ -231,7 +231,7 @@ private let hostedKernelExtendedEvidenceCases = [
   "power.10000-cycles", "power.connected-standby", "power.wake", "power.thermal",
   "device.dma-isolation", "device.interrupts", "device.restart-under-load", "device.hotplug-removal",
   "probes.verifier-positive", "probes.verifier-negative", "probes.hooks",
-  "limits.physical-memory", "limits.processes", "limits.threads-default", "limits.threads-policy",
+  "limits.physical-memory", "limits.numa-nodes", "limits.processes", "limits.threads-default", "limits.threads-policy",
   "limits.handles-default", "limits.handles-policy", "limits.channel-bytes", "limits.channel-handles",
   "limits.queue-default", "limits.queue-option", "limits.port-packets",
   "limits.ring-range-and-power-of-two", "limits.mappings", "limits.memory-object-bytes",
@@ -858,7 +858,7 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     script: "integration.qemu-limits-guest", suite: "limits",
     path: "conformance/check-limits-guest.sh",
     relatedCases: [
-      "limits.cpus", "limits.physical-memory", "limits.processes", "limits.threads-default",
+      "limits.cpus", "limits.physical-memory", "limits.numa-nodes", "limits.processes", "limits.threads-default",
       "limits.threads-policy",
       "limits.handles-default", "limits.handles-policy", "limits.channel-bytes",
       "limits.channel-handles", "limits.queue-default", "limits.queue-option",
