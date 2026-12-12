@@ -1631,6 +1631,35 @@ _start:
     or %rdx, %rax
     mov %rax, probe_evidence_words + 1056(%rip) /* 132: clock modulation */
 .Lprobe_clock_modulation_done:
+    /* Thermal interrupt generation control is live interrupt ownership.
+     * Sample both MSRs behind the same CPUID leaf-six enumeration the
+     * trampoline uses; machines without the digital thermal sensor facility
+     * or package thermal management retain zero padding. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $6, %eax
+    jb .Lprobe_thermal_interrupt_done
+    mov $6, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %eax, %r14d                 /* thermal facility evidence */
+    test $1, %r14d                  /* digital thermal sensor facility */
+    jz .Lprobe_thermal_interrupt_core_sampled
+    mov $0x1b2, %ecx                /* IA32_THERM_INTERRUPT */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 1160(%rip) /* 145: thermal interrupt control */
+.Lprobe_thermal_interrupt_core_sampled:
+    test $0x40, %r14d               /* package thermal management */
+    jz .Lprobe_thermal_interrupt_done
+    mov $0x1b3, %ecx                /* IA32_PACKAGE_THERM_INTERRUPT */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 1168(%rip) /* 146: package thermal interrupt control */
+.Lprobe_thermal_interrupt_done:
     /* Machine-check controls are sampled before the entered kernel can publish
      * its own error ownership.  The OR reductions cover exactly the implemented
      * bank width; status, address and miscellaneous registers are hardware
@@ -2730,6 +2759,33 @@ function probe_enter_trampoline
     mov $0x19a, %ecx                /* IA32_CLOCK_MODULATION */
     wrmsr
 .Lprobe_clock_modulation_poison_done:
+    /* Positive thermal interrupt generation residue.  The enable bits are
+     * valid architectural control: a nonzero first-instruction sample would
+     * mean the replaced kernel's thermal interrupt generation survives into
+     * the replacement machine.  Absent facilities keep zero padding. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $6, %eax
+    jb .Lprobe_thermal_interrupt_poison_done
+    mov $6, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %eax, %r14d                 /* thermal facility evidence */
+    test $1, %r14d                  /* digital thermal sensor facility */
+    jz .Lprobe_thermal_interrupt_core_poisoned
+    mov $1, %eax                    /* high-temperature interrupt enabled */
+    xor %edx, %edx
+    mov $0x1b2, %ecx                /* IA32_THERM_INTERRUPT */
+    wrmsr
+.Lprobe_thermal_interrupt_core_poisoned:
+    test $0x40, %r14d               /* package thermal management */
+    jz .Lprobe_thermal_interrupt_poison_done
+    mov $1, %eax                    /* package high-temperature interrupt enabled */
+    xor %edx, %edx
+    mov $0x1b3, %ecx                /* IA32_PACKAGE_THERM_INTERRUPT */
+    wrmsr
+.Lprobe_thermal_interrupt_poison_done:
     /* Positive machine-check reporting residue.  Every implemented CTL bank
      * receives the same all-sources reporting composition Tarwin publishes,
      * corrected-interrupt banks receive a valid enable and first-error

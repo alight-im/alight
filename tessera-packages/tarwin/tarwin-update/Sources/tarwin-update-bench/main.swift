@@ -727,6 +727,8 @@ for samples in [1_024, 16_384] {
         SoftRebootTrampolineEntryControl.x64HardwarePStateControlNeutral(control: 0),
         SoftRebootTrampolineEntryControl.x64EnergyPerformanceBiasNeutral(bias: 0),
         SoftRebootTrampolineEntryControl.x64ClockModulationControlNeutral(modulation: 0),
+        SoftRebootTrampolineEntryControl.x64ThermalInterruptControlNeutral(
+          control: 0, packageControl: 0),
         SoftRebootTrampolineEntryControl.x64MachineCheckControlNeutral(
           machineCheckSupport: 1, bankCount: 4,
           globalControl: 0, controlOr: 0,

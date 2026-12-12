@@ -32,6 +32,12 @@
 //   is idle, and direct runnable-to-runnable switches between them prove
 //   same-processor preemption rather than mere machine-wide progress
 //   (sections 12.2, 12.6 rule 3 and 12.8);
+// - mutating one such confined thread's relative priority and requested
+//   slice while both stay live redistributes their weighted sharing in the
+//   exact direction of the mutation in both directions and back, an
+//   out-of-range priority or slice is refused atomically with the last
+//   accepted distribution undisturbed, and the longest slice keeps the
+//   even split the equal weights install (section 12.2);
 // - a synchronous-IPC server runs on its caller's interactive scheduling
 //   context while the machine-accounting boundary and the process-energy run
 //   book keep the donated service charged to that caller, not to the server's
@@ -1202,6 +1208,22 @@ func shares(
   return lowest
 }
 
+/// Percent of the elapsed window each confined-pair worker was charged
+/// while the controller slept, first then second. The pair shares one
+/// processor, so the exact split of their sum is the EEVDF weight evidence
+/// the live-mutation scenario reads; the controller's own wake-up is not
+/// charged to either worker.
+func pairShares(_ window: UInt64) -> (UInt64, UInt64) {
+  let firstBefore = service(preemptionFirstThread)
+  let secondBefore = service(preemptionSecondThread)
+  let began = monotonic()
+  rest(window)
+  let elapsed = monotonic() &- began
+  let first = (service(preemptionFirstThread) &- firstBefore) * 100 / elapsed
+  let second = (service(preemptionSecondThread) &- secondBefore) * 100 / elapsed
+  return (first, second)
+}
+
 func pulls() -> UInt64 {
   var total: UInt64 = 0
   for cpu in 0..<cpuCount { total &+= scheduler.processorCounts(cpu)?.pulls ?? 0 }
@@ -1393,6 +1415,114 @@ func controller() -> Never {
     preemptionPairEnabled = 0
     guard case .removed = scheduler.remove(preemptionFirstThread) else { fail(0xa7) }
     guard case .removed = scheduler.remove(preemptionSecondThread) else { fail(0xa8) }
+    clearWords(preemptionFirstThread)
+    clearWords(preemptionSecondThread)
+  }
+
+  // Live priority-and-slice mutation (section 12.2): the same confined
+  // pair, recreated rather than reweighted by removal, proves that
+  // `setPriorityAndSlice` redistributes weighted sharing on real contended
+  // preemption while both threads stay live on their processor. At the
+  // equal default weights the split is even; raising the first worker to
+  // the highest relative priority moves the split toward it, lowering it
+  // below the second worker's weight inverts the split, and restoring the
+  // default returns the even distribution. A mutation whose priority or
+  // slice is outside the section's ranges is refused atomically: the
+  // distribution measured afterward is still the one the last accepted
+  // mutation installed, so the refused call rewrote no service state. A
+  // slice-only mutation is accepted, and the even split at the longest
+  // slice is the evidence that the slice request does not distort the
+  // weighting. Every mutation crosses processors: the controller issues it
+  // while the pair spins on the confined processor.
+  do {
+    let target = Int(preemptionProbeCPU)
+    preemptionPairEnabled = 1
+    start(preemptionFirstThread, qos: SchedClass.normal, mode: Mode.spin)
+    start(preemptionSecondThread, qos: SchedClass.normal, mode: Mode.spin)
+    guard resident(preemptionFirstThread) == target,
+      resident(preemptionSecondThread) == target
+    else { fail(0x13) }
+
+    let baseline = pairShares(120 * millisecond)
+    guard baseline.0 >= 35, baseline.1 >= 35 else { fail(0x14) }
+    note("mutation.baseline.first.percent", baseline.0)
+    note("mutation.baseline.second.percent", baseline.1)
+
+    // Weight 32 against 17: the raised worker must take the larger share
+    // without starving the other.
+    guard case .reclassified = scheduler.setPriorityAndSlice(
+      preemptionFirstThread, priority: 15, slice: 3_000_000)
+    else { fail(0x15) }
+    let raised = pairShares(120 * millisecond)
+    guard raised.0 >= 55, raised.1 >= 20, raised.0 > raised.1 &+ 15 else { fail(0x16) }
+    note("mutation.raised.first.percent", raised.0)
+    note("mutation.raised.second.percent", raised.1)
+
+    // Weight 9 against 17: the same thread, lowered live, must now take
+    // the smaller share.
+    guard case .reclassified = scheduler.setPriorityAndSlice(
+      preemptionFirstThread, priority: -8, slice: 3_000_000)
+    else { fail(0x17) }
+    let lowered = pairShares(120 * millisecond)
+    guard lowered.1 >= 55, lowered.0 >= 20, lowered.1 > lowered.0 &+ 15 else { fail(0x18) }
+    note("mutation.lowered.first.percent", lowered.0)
+    note("mutation.lowered.second.percent", lowered.1)
+
+    // Out-of-range parameters are refused atomically. Priority 16 and the
+    // twenty-five-millisecond slice are both outside section 12.2's
+    // ranges; the split afterward is still the lowered one, so neither
+    // refusal rewrote the weight the last accepted mutation installed.
+    guard case .rejected = scheduler.setPriorityAndSlice(
+      preemptionFirstThread, priority: 16, slice: 3_000_000)
+    else { fail(0x19) }
+    guard case .rejected = scheduler.setPriorityAndSlice(
+      preemptionFirstThread, priority: -8, slice: 25_000_000)
+    else { fail(0x1a) }
+    let kept = pairShares(120 * millisecond)
+    guard kept.1 > kept.0 &+ 15, kept.0 >= 20 else { fail(0x1b) }
+    note("mutation.refused.first.percent", kept.0)
+    note("mutation.refused.second.percent", kept.1)
+
+    // Restoring the default weight returns the even split, and a slice-only
+    // mutation to the longest request is accepted without distorting it.
+    guard case .reclassified = scheduler.setPriorityAndSlice(
+      preemptionFirstThread, priority: 0, slice: 3_000_000)
+    else { fail(0x38) }
+    let restored = pairShares(120 * millisecond)
+    guard restored.0 >= 35, restored.1 >= 35 else { fail(0x39) }
+    note("mutation.restored.first.percent", restored.0)
+    note("mutation.restored.second.percent", restored.1)
+
+    guard case .reclassified = scheduler.setPriorityAndSlice(
+      preemptionFirstThread, priority: 0, slice: 20_000_000)
+    else { fail(0x3a) }
+    guard case .reclassified = scheduler.setPriorityAndSlice(
+      preemptionSecondThread, priority: 0, slice: 20_000_000)
+    else { fail(0x3b) }
+    let longSlice = pairShares(120 * millisecond)
+    guard longSlice.0 >= 35, longSlice.1 >= 35 else { fail(0x3c) }
+    note("mutation.longslice.first.percent", longSlice.0)
+    note("mutation.longslice.second.percent", longSlice.1)
+
+    // Park both workers cooperatively and remove them, as the preemption
+    // scenario does.
+    word(preemptionFirstThread, Field.releasesLeft).pointee = 0
+    word(preemptionFirstThread, Field.mode).pointee = Mode.periodic
+    word(preemptionSecondThread, Field.releasesLeft).pointee = 0
+    word(preemptionSecondThread, Field.mode).pointee = Mode.periodic
+    var waited: UInt64 = 0
+    while word(preemptionFirstThread, Field.finished).pointee == 0 ||
+      word(preemptionSecondThread, Field.finished).pointee == 0
+    {
+      guard waited < 20 else { fail(0x3d) }
+      rest(millisecond)
+      waited &+= 1
+    }
+    preemptionPairEnabled = 0
+    guard case .removed = scheduler.remove(preemptionFirstThread) else { fail(0x3e) }
+    guard case .removed = scheduler.remove(preemptionSecondThread) else { fail(0x3f) }
+    clearWords(preemptionFirstThread)
+    clearWords(preemptionSecondThread)
   }
 
   // Synchronous-IPC donation (sections 12.5 and 16.4): leave only the

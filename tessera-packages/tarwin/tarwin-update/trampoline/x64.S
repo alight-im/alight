@@ -21,7 +21,8 @@
  * delivery-mask state, user-wait and user-monitor policy, hardware-duty-cycle
  * force-idle ownership, hardware P-state package, notification,
  * package-control polarity and per-thread request control, energy/performance
- * bias and software clock modulation, machine-check reporting/routing
+ * bias and software clock modulation, core and package thermal interrupt
+ * generation control, machine-check reporting/routing
  * ownership, ENQCMD process-address-space identity,
  * MPX supervisor bounds ownership and user
  * bounds-register/configuration XSAVE state, and APX extended integer lanes,
@@ -1119,9 +1120,7 @@ tarwin_soft_reboot_trampoline_long:
      * replacement machine throttled before its power composition has run.
      * CPUID.1:EDX bit 22 is the architectural enumeration of the onboard
      * thermal-control and software clock-modulation MSR facility.  Zero is
-     * the disabled handoff; thermal status is evidence rather than control
-     * and thermal interrupt policy belongs to the device/power quiesce
-     * boundary. */
+     * the disabled handoff; thermal status is evidence rather than control. */
     xor %eax, %eax
     xor %ecx, %ecx
     cpuid
@@ -1137,6 +1136,42 @@ tarwin_soft_reboot_trampoline_long:
     mov $0x19a, %ecx                /* IA32_CLOCK_MODULATION: modulation disabled */
     wrmsr
 .Lclock_modulation_reset_done:
+    /* Thermal interrupt generation is live interrupt ownership independent
+     * of the device/power quiesce: while any enable bit survives, thermal
+     * events of the replacement machine are still delivered through the
+     * thermal LVT before the entered kernel owns either the generation
+     * control or the vector.  CPUID.06H:EAX bit 0 enumerates the digital
+     * thermal sensor facility behind IA32_THERM_INTERRUPT; bit 6 enumerates
+     * package thermal management behind IA32_PACKAGE_THERM_INTERRUPT.  Zero
+     * is the architectural reset handoff in both registers: no temperature
+     * transition or threshold crossing generates an interrupt.  Thermal
+     * status registers are machine evidence rather than control and are
+     * deliberately not written. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $6, %eax
+    jb .Lthermal_interrupt_reset_done
+    mov $6, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $1, %eax                   /* digital thermal sensor facility */
+    jz .Lthermal_interrupt_core_done
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0x1b2, %ecx                /* IA32_THERM_INTERRUPT: generation disabled */
+    wrmsr
+.Lthermal_interrupt_core_done:
+    mov $6, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x40, %eax                /* package thermal management */
+    jz .Lthermal_interrupt_reset_done
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0x1b3, %ecx                /* IA32_PACKAGE_THERM_INTERRUPT: generation disabled */
+    wrmsr
+.Lthermal_interrupt_reset_done:
     /* Machine-check reporting is execution-control composition, not passive
      * error evidence.  CR4.MCE is the master delivery control left live by
      * the common CR4 reset below, IA32_MCG_CTL and the per-bank MCi_CTL words

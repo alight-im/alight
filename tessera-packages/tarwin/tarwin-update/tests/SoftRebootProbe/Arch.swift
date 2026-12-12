@@ -641,6 +641,12 @@ func busyWait(nanoseconds wait: UInt64) {
       // word itself must be exactly the disabled handoff.
       && SoftRebootTrampolineEntryControl.x64ClockModulationControlNeutral(
         modulation: probe_evidence(132))
+      // Thermal interrupt generation enables are live interrupt ownership:
+      // masking the thermal LVT does not retract generation control the
+      // entered kernel has not yet audited. Zero is the architectural reset
+      // handoff; absent facilities contribute zero padding.
+      && SoftRebootTrampolineEntryControl.x64ThermalInterruptControlNeutral(
+        control: probe_evidence(145), packageControl: probe_evidence(146))
       // Machine-check CTL/CTL2 banks, global reporting, LMCE routing and the
       // CR4 master enable decide which later errors interrupt execution and
       // where. Width-exact zero control reductions close that reporting

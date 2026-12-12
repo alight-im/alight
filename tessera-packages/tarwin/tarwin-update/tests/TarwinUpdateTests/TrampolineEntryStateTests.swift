@@ -1235,6 +1235,24 @@ import Testing
     }
   }
 
+  /// Thermal interrupt generation enables are live interrupt ownership.
+  /// Only exact zero in both registers is the architectural reset handoff;
+  /// any enable residue in either the core or the package control is the
+  /// replaced kernel's generation composition surviving the jump.
+  @Test func x64ThermalInterruptControlNeutralStateIsExact() {
+    #expect(
+      SoftRebootTrampolineEntryControl.x64ThermalInterruptControlNeutral(
+        control: 0, packageControl: 0))
+    for residue in [UInt64(1), 2, 0x10, 0x8000, 1 << 24, 1 << 32, UInt64.max] {
+      #expect(
+        !SoftRebootTrampolineEntryControl.x64ThermalInterruptControlNeutral(
+          control: residue, packageControl: 0))
+      #expect(
+        !SoftRebootTrampolineEntryControl.x64ThermalInterruptControlNeutral(
+          control: 0, packageControl: residue))
+    }
+  }
+
   /// Machine-check CTL/CTL2, global, local-routing and CR4 master controls
   /// are execution-control composition. Exact width evidence is required on a
   /// supporting machine; hardware error status/address/miscellaneous records

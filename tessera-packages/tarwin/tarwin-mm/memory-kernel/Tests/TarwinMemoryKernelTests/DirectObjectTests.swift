@@ -59,8 +59,10 @@ final class DirectObjectTests: XCTestCase {
   /// Compress one resident composition-owned page through the memory owner's
   /// real reclamation path. The loop is bounded by reclamation evidence, not
   /// by a guessed aging count.
-  private func compressResidentObject(_ host: Host, _ object: MemoryObjectHandle) -> Bool {
-    for _ in 0..<8 where backing(host, object) == .resident {
+  private func compressResidentObject(
+    _ host: Host, _ object: MemoryObjectHandle, page: Int = 0
+  ) -> Bool {
+    for _ in 0..<8 where backing(host, object, page: page) == .resident {
       guard
         let step = host.memory.pointee.reclaimStep(
           device: .laptop, coldThreshold: .max, translations: host.translations,
@@ -71,7 +73,7 @@ final class DirectObjectTests: XCTestCase {
         step != .exhausted
       else { return false }
     }
-    return backing(host, object) == .compressed
+    return backing(host, object, page: page) == .compressed
   }
 
   private func clone(_ host: Host, _ object: MemoryObjectHandle) -> MemoryObjectHandle? {
@@ -97,6 +99,28 @@ final class DirectObjectTests: XCTestCase {
     KernelMemorySpace<HostLock>.sliceObjectCopyOnWrite(
       UnsafePointer(host.memory), object: object, offset: offset, length: length,
       machine: host.machine()) ?? nil
+  }
+
+  private func resize(_ host: Host, _ object: MemoryObjectHandle, size: UInt64) -> Bool? {
+    KernelMemorySpace<HostLock>.resizeObject(
+      UnsafePointer(host.memory), object: object, size: size)
+  }
+
+  private func lockObject(_ host: Host, _ object: MemoryObjectHandle) -> Bool?? {
+    KernelMemorySpace<HostLock>.lockObject(UnsafePointer(host.memory), object: object)
+  }
+
+  private func unlockObject(_ host: Host, _ object: MemoryObjectHandle) -> Bool? {
+    KernelMemorySpace<HostLock>.unlockObject(UnsafePointer(host.memory), object: object)
+  }
+
+  private func reclaimOnce(_ host: Host) -> ReclaimMechanism? {
+    host.memory.pointee.reclaimStep(
+      device: .laptop, coldThreshold: .max, translations: host.translations,
+      invalidateDevice: { device, pasid, base, size in
+        host.machine().invalidateDeviceTranslations(
+          device: device, pasid: pasid, base: base, size: size)
+      })
   }
 
   private func map(
@@ -545,6 +569,200 @@ final class DirectObjectTests: XCTestCase {
     XCTAssertEqual(destroy(host, parent), false)
     XCTAssertEqual(destroy(host, window), true)
     XCTAssertEqual(destroy(host, parent), true)
+  }
+
+  /// Growth preserves the existing bytes and extends the object with
+  /// demand-zero memory; truncation drops the tail rather than letting stale
+  /// bytes reappear when the object grows again.
+  func testResizeGrowthAndTruncationHaveExactBytes() {
+    let host = Host()
+    guard let object = create(host, pages: 1) else {
+      return XCTFail("object creation refused")
+    }
+    let input = [UInt8](repeating: 0x6e, count: 96)
+    XCTAssertEqual(write(host, object, bytes: input), true)
+    XCTAssertEqual(resize(host, object, size: 3 * Host.pageSize), true)
+    XCTAssertEqual(read(host, object, count: 96), input)
+    XCTAssertEqual(
+      read(host, object, offset: Int(2 * Host.pageSize), count: 64),
+      [UInt8](repeating: 0, count: 64))
+
+    XCTAssertEqual(
+      write(host, object, offset: Int(Host.pageSize), bytes: [UInt8](repeating: 0x6f, count: 64)),
+      true)
+    XCTAssertEqual(resize(host, object, size: Host.pageSize), true)
+    XCTAssertNil(read(host, object, offset: Int(Host.pageSize), count: 1))
+    XCTAssertEqual(resize(host, object, size: 0), true)
+    XCTAssertNil(read(host, object, count: 1))
+    XCTAssertEqual(resize(host, object, size: 3 * Host.pageSize), true)
+    XCTAssertEqual(
+      read(host, object, count: 64), [UInt8](repeating: 0, count: 64))
+    XCTAssertEqual(
+      read(host, object, offset: Int(Host.pageSize), count: 64),
+      [UInt8](repeating: 0, count: 64),
+      "truncated backing must not reappear after regrowth")
+    XCTAssertEqual(destroy(host, object), true)
+  }
+
+  /// Truncation is backing-transparent in the dropping direction too: a
+  /// compressed tail is discarded exactly once, so regrowth is demand-zero
+  /// rather than restoration of the compressed bytes.
+  func testResizeTruncationDropsCompressedBacking() {
+    let host = Host(compressedSlots: 2)
+    guard let object = create(host, pages: 2) else {
+      return XCTFail("object creation refused")
+    }
+    let input = [UInt8](repeating: 0x5a, count: 128)
+    XCTAssertEqual(
+      write(host, object, offset: Int(Host.pageSize), bytes: input), true)
+    XCTAssertTrue(compressResidentObject(host, object, page: 1))
+
+    XCTAssertEqual(resize(host, object, size: Host.pageSize), true)
+    XCTAssertEqual(resize(host, object, size: 2 * Host.pageSize), true)
+    XCTAssertEqual(
+      read(host, object, offset: Int(Host.pageSize), count: 128),
+      [UInt8](repeating: 0, count: 128))
+    XCTAssertEqual(destroy(host, object), true)
+  }
+
+  /// A shared window is shape ownership of the parent's entries. Cutting
+  /// through it refuses before backing changes; after the window is
+  /// destroyed the same truncation is exact.
+  func testResizeRefusesToCutThroughSharedSlice() {
+    let host = Host()
+    guard let parent = create(host, pages: 3) else {
+      return XCTFail("object creation refused")
+    }
+    guard let window = sharedSlice(host, parent, offset: 2 * Host.pageSize, length: Host.pageSize)
+    else { return XCTFail("shared slice creation refused") }
+    XCTAssertEqual(resize(host, parent, size: 2 * Host.pageSize), false)
+    XCTAssertEqual(resize(host, parent, size: 3 * Host.pageSize), true)
+    XCTAssertEqual(destroy(host, window), true)
+    XCTAssertEqual(resize(host, parent, size: 2 * Host.pageSize), true)
+    XCTAssertEqual(destroy(host, parent), true)
+  }
+
+  /// The mapping owner blocks truncation of exactly the mapped tail. A
+  /// mapping confined to the surviving prefix does not make the object
+  /// immutable: the memory owner can still drop the unmapped tail while the
+  /// prefix remains mapped and readable.
+  func testResizeTruncatesOnlyOutsideLiveMappings() {
+    let host = Host()
+    var client = Client(host)
+    guard let object = create(host, pages: 2) else {
+      return XCTFail("object creation refused")
+    }
+    let input = [UInt8](repeating: 0x71, count: 64)
+    XCTAssertEqual(write(host, object, bytes: input), true)
+    XCTAssertEqual(map(host, &client, object, pages: 1, at: base), base)
+    XCTAssertEqual(resize(host, object, size: Host.pageSize), true)
+    XCTAssertEqual(read(host, object, count: 64), input)
+
+    guard let whole = create(host, pages: 2) else {
+      return XCTFail("second object creation refused")
+    }
+    XCTAssertEqual(map(host, &client, whole, pages: 2, at: base + 4 * Host.pageSize),
+      base + 4 * Host.pageSize)
+    XCTAssertEqual(resize(host, whole, size: Host.pageSize), false)
+  }
+
+  /// Resize geometry and shape ownership are Memory.resize's own: a byte
+  /// size outside the page quantum or representable object geometry, a
+  /// physical object and a sealed object all refuse before mutation.
+  func testResizeRefusesMalformedAndImmutableShapes() {
+    let host = Host(deviceFrames: 1)
+    guard let object = create(host, pages: 2) else {
+      return XCTFail("object creation refused")
+    }
+    XCTAssertEqual(resize(host, object, size: Host.pageSize + 1), false)
+    XCTAssertEqual(resize(host, object, size: UInt64.max - (Host.pageSize - 1)), false)
+    XCTAssertEqual(resize(host, object, size: 2 * Host.pageSize), true)
+    XCTAssertEqual(seal(host, object), true)
+    XCTAssertEqual(resize(host, object, size: Host.pageSize), false)
+    XCTAssertEqual(destroy(host, object), true)
+
+    guard
+      let physical = KernelMemorySpace<HostLock>.createObject(
+        UnsafePointer(host.memory), kind: .physical, pages: 1,
+        physicalBase: 31 * Host.pageSize, physicalUse: .mmioRange) ?? nil
+    else { return XCTFail("physical object creation refused") }
+    XCTAssertEqual(resize(host, physical, size: 2 * Host.pageSize), false)
+    XCTAssertEqual(destroy(host, physical), true)
+  }
+
+  /// Process-visible Memory objects belong to the caller-backed resize and
+  /// purge operations. The composition-owned path must not become a second,
+  /// rightless interface to them even when it can recover their object
+  /// identity internally.
+  func testResizeAndPurgeControlRefuseCallerBoundObjects() {
+    let host = Host()
+    var client = Client(host)
+    let made = client.create(pages: 1)
+    XCTAssertEqual(made.status, 0)
+    var object: MemoryObjectHandle? = nil
+    _ = client.calls.withObject(named: made.first, need: 0) { header in
+      object = host.memory.pointee.memory.object(forKoid: header.pointee.koid)
+    }
+    guard let bound = object else { return XCTFail("the created object has no memory object") }
+    XCTAssertEqual(resize(host, bound, size: 2 * Host.pageSize), false)
+    XCTAssertNil(lockObject(host, bound) ?? nil)
+    XCTAssertEqual(unlockObject(host, bound), false)
+  }
+
+  /// Discardable creation makes the object volatile before the first backing
+  /// page exists; the write's materialization joins the volatile reclamation
+  /// class, pressure can purge it, and the locking edge reports the loss
+  /// exactly.
+  func testDiscardableCreationPurgesAndReportsLoss() {
+    let host = Host()
+    guard
+      let object = KernelMemorySpace<HostLock>.createObject(
+        UnsafePointer(host.memory), kind: .anonymous, pages: 1, discardable: true) ?? nil
+    else { return XCTFail("discardable object creation refused") }
+    XCTAssertEqual(write(host, object, bytes: [UInt8](repeating: 0x77, count: 128)), true)
+
+    XCTAssertEqual(reclaimOnce(host), .purgeVolatile)
+    XCTAssertEqual(read(host, object, count: 128), [UInt8](repeating: 0, count: 128))
+    XCTAssertEqual(lockObject(host, object) ?? nil, false)
+    XCTAssertEqual(destroy(host, object), true)
+  }
+
+  /// Locking is genuine exclusion from the purge rung, not merely a flag:
+  /// memory written before the lock survives pressure, and explicitly
+  /// unlocking returns the same object to volatile reclamation.
+  func testLockSurvivesPressureUntilUnlock() {
+    let host = Host()
+    guard
+      let object = KernelMemorySpace<HostLock>.createObject(
+        UnsafePointer(host.memory), kind: .anonymous, pages: 1, discardable: true) ?? nil
+    else { return XCTFail("discardable object creation refused") }
+    let input = [UInt8](repeating: 0x78, count: 128)
+    XCTAssertEqual(write(host, object, bytes: input), true)
+    XCTAssertEqual(lockObject(host, object) ?? nil, true)
+
+    _ = reclaimOnce(host)
+    XCTAssertEqual(read(host, object, count: 128), input)
+    XCTAssertEqual(unlockObject(host, object), true)
+    XCTAssertEqual(reclaimOnce(host), .purgeVolatile)
+    XCTAssertEqual(read(host, object, count: 128), [UInt8](repeating: 0, count: 128))
+    XCTAssertEqual(lockObject(host, object) ?? nil, false)
+    XCTAssertEqual(destroy(host, object), true)
+  }
+
+  /// Purgeable creation follows the object space's backing kinds: code and
+  /// physical memory are not volatile anonymous data, and refusal consumes
+  /// no object slot.
+  func testDiscardableCreationRefusesIneligibleKinds() {
+    let host = Host(objects: 1, deviceFrames: 1)
+    XCTAssertNil(
+      KernelMemorySpace<HostLock>.createObject(
+        UnsafePointer(host.memory), kind: .code, pages: 1, discardable: true) ?? nil)
+    XCTAssertNil(
+      KernelMemorySpace<HostLock>.createObject(
+        UnsafePointer(host.memory), kind: .physical, pages: 1,
+        physicalBase: 31 * Host.pageSize, physicalUse: .mmioRange,
+        discardable: true) ?? nil)
+    XCTAssertNotNil(create(host, pages: 1), "the refused creations consumed the only object slot")
   }
 
   /// Slice geometry is Memory.slice's own: nonzero whole-page memory inside

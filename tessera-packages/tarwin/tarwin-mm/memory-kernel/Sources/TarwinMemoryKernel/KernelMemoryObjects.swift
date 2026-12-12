@@ -3,18 +3,19 @@ import TarwinMM
 import TarwinMMVirt
 
 // The memory space's own composition-owned object lifecycle (decisions
-// MM-255 and MM-256). `Memory.create`, `Memory.slice`, `Memory.read` and
-// object sealing are operations a process reaches through handles and
-// rights; the kernel subsystems that build a process before it runs — the
-// loader creating an image's data template, copy-on-write cloning or
-// windowing that template for one process, reading relocation or TLS bytes
-// back, sealing verified code, and rolling the objects away when a later
-// load step refuses — own no such handle. They may nevertheless never use
-// the object space as though it were the owner of process memory: clone and
-// seal change write authority, so every cached writable translation of the
-// exact backing must leave first, and destruction is valid only while no
-// mapping or memory-space ownership record names the object. This file is
-// the one lifecycle path composition code may take.
+// MM-255 through MM-258). `Memory.create`, `Memory.resize`, `Memory.slice`,
+// `Memory.read`, object sealing and purgeable-object control are operations
+// a process reaches through handles and rights; the kernel subsystems that
+// build a process before it runs — the loader creating an image's data
+// template, resizing or copy-on-write cloning that template for one process,
+// reading relocation or TLS bytes back, sealing verified code, and rolling
+// the objects away when a later load step refuses — own no such handle.
+// They may nevertheless never use the object space as though it were the
+// owner of process memory: clone and seal change write authority, so every
+// cached writable translation of the exact backing must leave first; resize
+// and destruction consume backing ownership, so they are valid only under
+// the mapping, alias and exclusive-ownership proofs this memory space can
+// make. This file is the one lifecycle path composition code may take.
 
 extension KernelMemorySpace {
   /// Create a composition-owned memory object of `pages` pages (decision
@@ -29,7 +30,10 @@ extension KernelMemorySpace {
   /// clone, shared-window and empty objects are not created here: file
   /// backing carries storage ownership this operation does not have, while
   /// clone and shared-window objects exist only as derivatives of existing
-  /// backing.
+  /// backing. `discardable` is the composition-owned form of Memory.create's
+  /// Discardable option for anonymous and contiguous memory: the object is
+  /// volatile before it has backing, so its first materialization joins the
+  /// exact volatile reclamation class without a second ownership edge.
   ///
   /// This is the one path composition code may create those objects through.
   /// Creating them beside the memory space would leave no disciplined
@@ -39,8 +43,9 @@ extension KernelMemorySpace {
   ///
   /// The outer nil is a caller that may not sleep. The inner nil is every
   /// creation refusal of the object space — an unsupported kind or physical
-  /// parameter shape, object storage exhaustion, or no contiguous reserve
-  /// run — with nothing created.
+  /// parameter shape, a discardable kind the object space cannot admit,
+  /// object storage exhaustion, or no contiguous reserve run — with nothing
+  /// created.
   // Invariant: `space` is the pinned memory space, the caller's promise, as
   // for `settle`; the returned object is the caller's until it is mapped or
   // destroyed through this same memory space.
@@ -48,7 +53,8 @@ extension KernelMemorySpace {
   public static func createObject(
     _ space: UnsafePointer<KernelMemorySpace<Lock>>,
     kind: MemoryObjectKind, pages: Int,
-    physicalBase: UInt64? = nil, physicalUse: PhysicalMemoryUse? = nil
+    physicalBase: UInt64? = nil, physicalUse: PhysicalMemoryUse? = nil,
+    discardable: Bool = false
   ) -> MemoryObjectHandle?? {
     return unsafe space.pointee.serialized {
       switch kind {
@@ -61,10 +67,29 @@ extension KernelMemorySpace {
       case .empty, .file, .clone, .shared:
         return nil
       }
+      // Only anonymous and contiguous creation can carry the purgeable
+      // ownership of Memory.create's Discardable option. Clone and file
+      // objects are derivatives, and code or physical memory is not a
+      // volatile-backing kind in the object space.
+      if discardable, kind != .anonymous && kind != .contiguous { return nil }
       // Invariant: as for the function; creation is of the composition's
       // own live state under the memory lock.
-      return unsafe space.pointee.memory.objects.create(
-        kind: kind, pages: pages, physicalBase: physicalBase, physicalUse: physicalUse)
+      guard
+        let object = unsafe space.pointee.memory.objects.create(
+          kind: kind, pages: pages, physicalBase: physicalBase, physicalUse: physicalUse)
+      else { return nil }
+      if discardable {
+        // Invariant: as above; the transition is of the object just created,
+        // still unmapped and exclusively owned by this composition path.
+        guard unsafe space.pointee.memory.objects.markPurgeable(object, volatile: true) != nil
+        else {
+          // Invariant: as above; rollback destroys only the object just
+          // created, still unmapped and exclusively owned by this path.
+          _ = unsafe space.pointee.memory.destroyObject(object)
+          return nil
+        }
+      }
+      return object
     }
   }
 
@@ -277,6 +302,142 @@ extension KernelMemorySpace {
       // live state under the memory lock.
       return unsafe space.pointee.memory.sliceObjectCopyOnWrite(
         object, offset: pageOffset, count: pageCount)
+    }
+  }
+
+  /// Resize the composition-owned object `object` to exactly `size` bytes
+  /// (decision MM-257). This is `Memory.resize` minus the caller mechanics:
+  /// there is no handle to resolve, no manage right to check because the
+  /// composition is the authority that right gates, and no caller-visible
+  /// resizability bit because the object never had a Memory.create binding.
+  /// The behavioral shape is unchanged. The size is whole memory-object
+  /// pages; physical, shared, file-backed and sealed objects refuse; growth
+  /// is demand-zero; truncation validates and drops resident, compressed
+  /// and swapped backing through the composition's providers exactly once;
+  /// file-backed objects refuse rather than resizing pager ownership; and
+  /// pinned, aliased or otherwise still-owned backing refuses before any
+  /// page is released.
+  ///
+  /// A truncation is also refused when any address space the memory space
+  /// knows maps part of the tail being removed, or when a shared window
+  /// aliases entries outside the new shape. Those are the two ownership
+  /// proofs the object space cannot know by itself: dropping the backing
+  /// while a mapping still names it would leave a fault path reaching a
+  /// page the object no longer has, and cutting through a shared window
+  /// would change the window's shape without its owner. A translation of a
+  /// truncated page cannot exist without such a mapping in this
+  /// composition, so successful truncation has no processor or device
+  /// translation left to withdraw. Backing shared copy-on-write outside the
+  /// truncated object remains owned by its surviving objects and needs no
+  /// revocation.
+  ///
+  /// The operation refuses an object a process-visible Memory binding
+  /// names: that object's shape belongs to the caller-backed `Memory.resize`
+  /// path, not to this composition-owned one. An internal mapping-owned
+  /// object has no such caller, so the memory owner may resize it when the
+  /// mapping and backing proofs above pass.
+  ///
+  /// The result is nil when the caller is not a thread that may sleep and
+  /// false for a stale object, malformed size, caller-visible object,
+  /// blocked truncation or backing-provider refusal. False changes no
+  /// object shape and drops no backing. True means the object has exactly
+  /// the requested page count.
+  // Invariant: `space` is the pinned memory space, the caller's promise, as
+  // for `settle`; the caller owns the object under the composition-owned
+  // lifecycle contract.
+  @_semantics("tarwin.context.sleepable")
+  public static func resizeObject(
+    _ space: UnsafePointer<KernelMemorySpace<Lock>>, object: MemoryObjectHandle, size: UInt64
+  ) -> Bool? {
+    return unsafe space.pointee.serialized {
+      guard let info = unsafe space.pointee.memory.objects.info(object) else { return false }  // Invariant: as for `cloneObject`.
+      let pageSize = UInt64(unsafe space.pointee.memory.objects.pageSize)  // Invariant: as for `cloneObject`.
+      guard size % pageSize == 0, size / pageSize <= UInt64(Int.max) else { return false }
+      let pages = Int(size / pageSize)
+      // Process-visible objects are the caller-backed Memory operation's
+      // ownership. This composition path must not become a second,
+      // rightless resize interface to them.
+      if unsafe space.pointee.memory.koid(forObject: object) != nil { return false }
+      let (oldBytes, overflow) = UInt64(info.pages).multipliedReportingOverflow(by: pageSize)
+      guard !overflow else { return false }
+      if size < oldBytes {
+        let removed = oldBytes - size
+        // Invariant: as for the function; both ownership checks are of the
+        // memory space's own live state under the memory lock.
+        if unsafe space.pointee.objectRangeIsMapped(object, offset: size, length: removed) {
+          return false
+        }
+        if unsafe space.pointee.memory.objects.sharedSliceBlocksResize(object, pages: pages) {
+          return false
+        }
+      }
+      // Invariant: as for the function; resizing is of the composition's
+      // own live state under the memory lock and uses its compressed, swap
+      // and pager providers.
+      return unsafe space.pointee.memory.resizeObject(object, pages: pages)
+    }
+  }
+
+  /// Take the composition-owned purgeable object `object` out of the
+  /// volatile reclamation class and report whether its contents survived
+  /// (decision MM-258). This is `Memory.lock` minus the handle, manage
+  /// right and Discardable binding bit: the composition is the authority
+  /// those caller mechanics gate, and the object became purgeable either at
+  /// `createObject(..., discardable: true)` or through `unlockObject`.
+  /// Locking is the exact observation edge of section 13.8's purgeable
+  /// memory: false means pressure discarded at least one backing page while
+  /// the object was volatile, so later reads are demand-zero rather than
+  /// the bytes the owner wrote; true means no loss was recorded in that
+  /// volatile epoch. Either survival answer consumes the loss evidence and
+  /// leaves the object nonvolatile until it is explicitly unlocked again.
+  ///
+  /// The outer nil is a caller that may not sleep. The inner nil is a
+  /// stale object, an object kind the object space does not admit to the
+  /// purgeable lifecycle, or an object a process-visible Memory binding
+  /// names. The inner value is the survival bit.
+  // Invariant: `space` is the pinned memory space, the caller's promise, as
+  // for `settle`; the caller owns the object under the composition-owned
+  // lifecycle contract.
+  @_semantics("tarwin.context.sleepable")
+  public static func lockObject(
+    _ space: UnsafePointer<KernelMemorySpace<Lock>>, object: MemoryObjectHandle
+  ) -> Bool?? {
+    return unsafe space.pointee.serialized {
+      if unsafe space.pointee.memory.koid(forObject: object) != nil { return nil }  // Invariant: as for `resizeObject`.
+      // Invariant: as for the function; the purge transition is of the
+      // composition's own live state under the memory lock.
+      return unsafe space.pointee.memory.objects.markPurgeable(object, volatile: false)
+    }
+  }
+
+  /// Return the composition-owned object `object` to the volatile
+  /// reclamation class (decision MM-258), the composition-owned form of
+  /// `Memory.unlock`. From here pressure may revoke every translation of
+  /// the whole object and discard its resident, compressed, swapped and
+  /// file-lease backing through the ordinary reclaim rung; pinned frames
+  /// and write-sealed shared ownership still block the discard exactly as
+  /// they do for caller-owned volatile memory. Unlocking an already
+  /// volatile object is the object space's idempotent edge. It does not
+  /// erase a loss already recorded: the next `lockObject` still reports
+  /// that loss exactly once.
+  ///
+  /// The result is nil when the caller is not a thread that may sleep and
+  /// false for a stale object, an object kind the object space does not
+  /// admit to the purgeable lifecycle, or an object a process-visible
+  /// Memory binding names. True means the object is volatile.
+  // Invariant: `space` is the pinned memory space, the caller's promise, as
+  // for `settle`; the caller owns the object under the composition-owned
+  // lifecycle contract.
+  @_semantics("tarwin.context.sleepable")
+  public static func unlockObject(
+    _ space: UnsafePointer<KernelMemorySpace<Lock>>, object: MemoryObjectHandle
+  ) -> Bool? {
+    return unsafe space.pointee.serialized {
+      if unsafe space.pointee.memory.koid(forObject: object) != nil { return false }  // Invariant: as for `resizeObject`.
+      // Invariant: as for `lockObject`.
+      guard let marked = unsafe space.pointee.memory.objects.markPurgeable(object, volatile: true)
+      else { return false }
+      return marked
     }
   }
 

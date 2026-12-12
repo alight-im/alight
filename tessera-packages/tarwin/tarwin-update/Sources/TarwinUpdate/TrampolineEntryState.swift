@@ -1379,10 +1379,35 @@ public enum SoftRebootTrampolineEntryControl {
   /// power and scheduling composition: a nonzero surviving word can throttle
   /// the replacement machine before its power composition has run. Zero is
   /// the architectural disabled handoff. Thermal status is machine evidence
-  /// rather than this ownership control, and interrupt enables live in the
-  /// separate device/power quiesce boundary.
+  /// rather than this ownership control.
   public static func x64ClockModulationControlNeutral(modulation: UInt64) -> Bool {
     modulation == 0
+  }
+
+  /// x64: whether inherited thermal interrupt generation control is neutral.
+  ///
+  /// `control` is the `IA32_THERM_INTERRUPT` sample at the entered kernel's
+  /// first instruction where CPUID leaf six enumerates the digital thermal
+  /// sensor facility, and `packageControl` is the
+  /// `IA32_PACKAGE_THERM_INTERRUPT` sample where leaf six enumerates package
+  /// thermal management; both are zero padding where the corresponding
+  /// architectural contract does not exist, and both must be exactly zero.
+  /// The enable bits are live interrupt-generation ownership rather than
+  /// thermal policy residue: a surviving nonzero word means temperature
+  /// transitions and threshold crossings of the replacement machine still
+  /// generate delivery through the thermal LVT before the entered kernel
+  /// owns either the generation control or the vector. Masking the LVT
+  /// entry, as the device quiesce does, does not retract the generation
+  /// control because the entered kernel reprograms the local vector table
+  /// before it could have audited this MSR pair. Zero is the architectural
+  /// reset handoff in both registers: no temperature transition or threshold
+  /// crossing generates an interrupt. The thermal status registers are
+  /// hardware evidence of real temperature events rather than ownership
+  /// control and are deliberately outside this predicate.
+  public static func x64ThermalInterruptControlNeutral(
+    control: UInt64, packageControl: UInt64
+  ) -> Bool {
+    control == 0 && packageControl == 0
   }
 
   /// x64: whether inherited machine-check reporting control is neutral.
