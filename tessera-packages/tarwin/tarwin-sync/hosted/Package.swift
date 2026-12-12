@@ -44,7 +44,9 @@ import PackageDescription
 // consumption, bound scoped physical-address and synchronous-object wait
 // observation sections whose sleeper-slot ownership spans scheduler
 // resolution and consumer work after exact wake or frozen signal evidence,
-// and bound scoped permanent-completion,
+// bound scoped private-sleep observation sections whose bodies run only
+// after exact monotonic deadline retraction, and bound scoped
+// permanent-completion,
 // countdown-latch, event and work-group observation sections whose consumer
 // bodies run only after exact completion, open, signal or drain evidence.
 let package = Package(

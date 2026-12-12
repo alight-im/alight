@@ -84,6 +84,8 @@ private final class HostedAddressWord: @unchecked Sendable {
   let value = Atomic<UInt64>(0)
 }
 
+private struct HostedAddressScopedFailure: Error {}
+
 final class HostedAddressSlotBindingTests: XCTestCase {
   /// Sleeper slots are fixed execution-context storage. The hosted owner
   /// machine-checks one live owner per slot and one slot per live host thread,
@@ -142,6 +144,17 @@ final class HostedAddressSlotBindingTests: XCTestCase {
       }
     guard case .unbound = consume unboundScopedObjectWait else {
       return XCTFail("unbound scoped object wait did not answer unbound")
+    }
+    let unboundScopedSleep: HostedBlockingScopedSleepResult<Int> =
+      owner.withSleepCurrentThreadBlocking(
+        deadline: .max, machine: &machine,
+        now: { HostedBlockingMachine.monotonicNow() }
+      ) {
+        unboundScopedBodyRuns += 1
+        return 1
+      }
+    guard case .unbound = consume unboundScopedSleep else {
+      return XCTFail("unbound scoped private sleep did not answer unbound")
     }
     XCTAssertEqual(unboundScopedBodyRuns, 0)
 
@@ -473,6 +486,104 @@ final class HostedAddressSlotBindingTests: XCTestCase {
     XCTAssertEqual(machine.parkedThreadCount, 0)
   }
 
+  /// The scoped bound private sleep runs its body only after the hosted
+  /// monotonic deadline wins and exact ticket retraction is complete. Slot
+  /// ownership remains occupied for the body even though the sleep ticket is
+  /// already finished, then becomes unbindable when the scope ends.
+  func testBoundScopedPrivateSleepRunsBodyAfterRealDeadline() throws {
+    let owner = try XCTUnwrap(HostedAddressQueue(bucketCount: 2, sleeperCount: 1))
+    let machine = HostedBlockingMachine()
+
+    let sleeper = runHostedAddressAsync { () -> Int in
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(44))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      XCTAssertEqual(owner.bindCurrentThread(), 0)
+      defer { XCTAssertTrue(owner.unbindCurrentThread()) }
+      let machineRead = machine
+      let deadline = HostedBlockingMachine.monotonicNow() + 50_000_000
+      let result: HostedBlockingScopedSleepResult<Int> =
+        owner.withSleepCurrentThreadBlocking(
+          deadline: deadline, machine: &machine,
+          now: { HostedBlockingMachine.monotonicNow() }
+        ) {
+          XCTAssertEqual(machineRead.parkedThreadCount, 0)
+          XCTAssertFalse(owner.unbindCurrentThread())
+          return 53
+        }
+      guard case .elapsed(let value) = consume result else { return -1 }
+      return value
+    }
+
+    XCTAssertTrue(waitForHostedAddressCondition { machine.isParked(thread: 44) })
+    XCTAssertEqual(finishHostedAddress(sleeper), 53)
+    XCTAssertEqual(machine.parkedThreadCount, 0)
+  }
+
+  /// Scheduler cancellation is not elapsed time even when it is published by
+  /// another host thread while the scoped sleep is parked. The body does not
+  /// run, and the primitive cancellation still retracts the exact ticket.
+  func testBoundScopedPrivateSleepCancellationRunsNoBody() throws {
+    let owner = try XCTUnwrap(HostedAddressQueue(bucketCount: 2, sleeperCount: 1))
+    let machine = HostedBlockingMachine()
+
+    let sleeper = runHostedAddressAsync { () -> Int in
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(45))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      XCTAssertEqual(owner.bindCurrentThread(), 0)
+      defer { XCTAssertTrue(owner.unbindCurrentThread()) }
+      let result: HostedBlockingScopedSleepResult<Int> =
+        owner.withSleepCurrentThreadBlocking(
+          deadline: .max, machine: &machine,
+          now: { HostedBlockingMachine.monotonicNow() }
+        ) {
+          return 77
+        }
+      guard case .cancelled = consume result else { return -1 }
+      return 1
+    }
+
+    XCTAssertTrue(waitForHostedAddressCondition { machine.isParked(thread: 45) })
+    machine.cancelPark(thread: 45)
+    XCTAssertEqual(finishHostedAddress(sleeper), 1)
+    XCTAssertEqual(machine.parkedThreadCount, 0)
+  }
+
+  /// A throwing elapsed-time body escapes after exact ticket retraction.
+  /// Ending the scoped slot use still makes the fixed sleeper storage
+  /// unbindable; no synthetic sleeper is left behind to preserve the error.
+  func testBoundScopedPrivateSleepThrowingBodyReleasesSlotUse() throws {
+    let owner = try XCTUnwrap(HostedAddressQueue(bucketCount: 2, sleeperCount: 1))
+    var machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(46))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+    XCTAssertEqual(owner.bindCurrentThread(), 0)
+    var ownerUnbound = false
+    defer {
+      if !ownerUnbound { XCTAssertTrue(owner.unbindCurrentThread()) }
+    }
+
+    do {
+      let result: HostedBlockingScopedSleepResult<Int> =
+        try owner.withSleepCurrentThreadBlocking(
+          deadline: HostedBlockingMachine.monotonicNow() + 1_000_000,
+          machine: &machine,
+          now: { HostedBlockingMachine.monotonicNow() }
+        ) { () -> Int in
+          throw HostedAddressScopedFailure()
+        }
+      _ = consume result
+      XCTFail("throwing scoped private sleep returned normally")
+    } catch {
+      XCTAssertTrue(error is HostedAddressScopedFailure)
+    }
+
+    XCTAssertTrue(owner.unbindCurrentThread())
+    ownerUnbound = true
+    XCTAssertEqual(machine.parkedThreadCount, 0)
+  }
+
   /// Interrupt-safe bound forms retain the primitive's exact mask intervals.
   /// Immediate admission results never enter the scheduler, yet each form
   /// still masks before the bucket edge and restores the exact token after it.
@@ -516,10 +627,25 @@ final class HostedAddressSlotBindingTests: XCTestCase {
         now: { 1 }),
       .timeout)
 
+    let scopedSleep: HostedBlockingScopedSleepResult<Int> =
+      owner.withSleepCurrentThreadBlockingInterrupts(
+        deadline: 0, machine: &machine,
+        mask: mask, restore: restore,
+        now: { 1 }
+      ) {
+        events.append("sleepBody")
+        return 6
+      }
+    guard case .elapsed(let scopedSleepValue) = consume scopedSleep else {
+      return XCTFail("scoped interrupt private sleep lost immediate expiry")
+    }
+    XCTAssertEqual(scopedSleepValue, 6)
+
     XCTAssertEqual(events, [
       "mask", "restore:91",
       "mask", "restore:91",
       "mask", "restore:91",
+      "mask", "restore:91", "sleepBody",
     ])
     XCTAssertTrue(owner.unbindCurrentThread())
   }

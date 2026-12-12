@@ -38,7 +38,9 @@ import PackageDescription
 // wake/move transfer preserves live-selection width refusal as atomic
 // evidence, scoped physical-address and synchronous-object wait observation
 // sections whose bodies run only after exact wake evidence or frozen
-// publication words, and scoped wait-queue observation sections that run
+// publication words, scoped private-sleep observation sections whose bodies
+// run only after exact monotonic deadline retraction, and scoped wait-queue
+// observation sections that run
 // consumer work only after exact wake evidence, including edge snapshots
 // whose owner-side consumption is already complete, scoped
 // permanent-completion,

@@ -414,6 +414,7 @@ final class AddressBlockingTests: XCTestCase {
     machine.changes.removeAll()
     var ownerSamples = 0
     var bodySawNoPublication = false
+    let machineRead = machine
 
     let result: BlockingScopedAddressRequeueResult<Int> =
       fixture.queue.pointee.withRequeueBlocking(
@@ -423,7 +424,7 @@ final class AddressBlockingTests: XCTestCase {
           return 91
         }
       ) {
-        bodySawNoPublication = machine.changes.isEmpty && ownerSamples == 0
+        bodySawNoPublication = machineRead.changes.isEmpty && ownerSamples == 0
         return 42
       }
 
@@ -803,6 +804,185 @@ final class AddressBlockingTests: XCTestCase {
     XCTAssertEqual(value, 0x8)
     XCTAssertEqual(events, ["mask", "restore:77"])
     XCTAssertTrue(machine.parks.isEmpty)
+  }
+
+  /// A scoped private sleep treats the monotonic timeout as its positive
+  /// completion edge. The body runs after exact ticket retraction and sees
+  /// the timeout evidence that won the primitive/scheduler race.
+  func testScopedSleepRunsBodyAfterExactTimeoutRetraction() throws {
+    let fixture = try XCTUnwrap(AddressBlockingFixture())
+    var machine = AddressBlockingTestMachine()
+    let machineRead = machine
+    machine.end = .timeout
+    var bodySawTimeout = false
+
+    let result: BlockingScopedSleepResult<Int> =
+      fixture.queue.pointee.withSleepBlocking(
+        slot: 0, deadline: 100, machine: &machine, now: { 0 }
+      ) {
+        bodySawTimeout = machineRead.readyCount(reason: .timeout) == 1
+        return 42
+      }
+    guard case .elapsed(let value) = consume result else {
+      return XCTFail("scoped private sleep did not report elapsed completion")
+    }
+    XCTAssertEqual(value, 42)
+    XCTAssertTrue(bodySawTimeout)
+    XCTAssertEqual(machine.parks.count, 1)
+    XCTAssertEqual(machine.finished, machine.parks)
+  }
+
+  /// Cancellation and invalid sleep input are not elapsed-time evidence.
+  /// Neither runs the scoped body; a winning cancellation still retracts the
+  /// exact ticket through the primitive rather than the scheduler machine.
+  func testScopedSleepRefusalsRunNoBody() throws {
+    let fixture = try XCTUnwrap(AddressBlockingFixture())
+    var machine = AddressBlockingTestMachine()
+    machine.end = .cancelled
+    var bodyRuns = 0
+
+    let cancelled: BlockingScopedSleepResult<Int> =
+      fixture.queue.pointee.withSleepBlocking(
+        slot: 0, deadline: 100, machine: &machine, now: { 0 }
+      ) {
+        bodyRuns += 1
+        return 1
+      }
+    guard case .cancelled = consume cancelled else {
+      return XCTFail("scoped private sleep did not preserve cancellation")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertEqual(machine.readyCount(reason: .cancelled), 1)
+
+    machine.changes.removeAll()
+    let invalid: BlockingScopedSleepResult<Int> =
+      fixture.queue.pointee.withSleepBlocking(
+        slot: 99, deadline: 100, machine: &machine, now: { 0 }
+      ) {
+        bodyRuns += 1
+        return 1
+      }
+    guard case .invalid = consume invalid else {
+      return XCTFail("invalid scoped private sleep was not preserved")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertTrue(machine.changes.isEmpty)
+
+    guard
+      case .blocked(let occupied) = fixture.queue.pointee.armSleep(
+        slot: 0, deadline: .max, now: { 0 },
+        change: { machine.publishAddressChange($0) })
+    else { return XCTFail("could not occupy the fixed sleep slot") }
+    machine.changes.removeAll()
+    let badState: BlockingScopedSleepResult<Int> =
+      fixture.queue.pointee.withSleepBlocking(
+        slot: 0, deadline: 100, machine: &machine, now: { 0 }
+      ) {
+        bodyRuns += 1
+        return 1
+      }
+    guard case .badState = consume badState else {
+      return XCTFail("occupied scoped private sleep did not preserve bad state")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertTrue(machine.changes.isEmpty)
+    XCTAssertTrue(machine.parks.isEmpty)
+    XCTAssertTrue(
+      fixture.queue.pointee.finish(occupied, reason: .cancelled) {
+        machine.publishAddressChange($0)
+      })
+  }
+
+  /// A private sleep has no valid address publication. If the machine
+  /// nevertheless answers woken, that is scheduler-contract evidence rather
+  /// than permission to run elapsed-time consumer work.
+  func testScopedSleepMachineWakeEvidenceRunsNoBody() throws {
+    let fixture = try XCTUnwrap(AddressBlockingFixture())
+    var machine = AddressBlockingTestMachine()
+    machine.end = .woken
+    var bodyRuns = 0
+
+    let result: BlockingScopedSleepResult<Int> =
+      fixture.queue.pointee.withSleepBlocking(
+        slot: 0, deadline: 100, machine: &machine, now: { 0 }
+      ) {
+        bodyRuns += 1
+        return 1
+      }
+    guard case .woken = consume result else {
+      return XCTFail("scoped private sleep did not preserve machine wake evidence")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertEqual(machine.readyCount(reason: .timeout), 0)
+    XCTAssertEqual(machine.finished, machine.parks)
+  }
+
+  /// A throwing elapsed-time body cannot manufacture another sleep ticket.
+  /// The original deadline retraction remains exactly once, and the fixed
+  /// sleeper slot is reusable after the error escapes.
+  func testScopedSleepThrowingBodyDoesNotReinsertTicket() throws {
+    let fixture = try XCTUnwrap(AddressBlockingFixture())
+    var machine = AddressBlockingTestMachine()
+    machine.end = .timeout
+    var bodyRuns = 0
+
+    do {
+      let throwing: BlockingScopedSleepResult<Int> =
+        try fixture.queue.pointee.withSleepBlocking(
+          slot: 0, deadline: 100, machine: &machine, now: { 0 }
+        ) { () -> Int in
+          bodyRuns += 1
+          throw ScopedAddressWakeFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped private sleep returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedAddressWakeFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(machine.readyCount(reason: .timeout), 1)
+
+    guard
+      case .blocked(let successor) = fixture.queue.pointee.armSleep(
+        slot: 0, deadline: .max, now: { 0 },
+        change: { machine.publishAddressChange($0) })
+    else { return XCTFail("scoped sleep did not leave its fixed slot reusable") }
+    XCTAssertTrue(
+      fixture.queue.pointee.finish(successor, reason: .cancelled) {
+        machine.publishAddressChange($0)
+      })
+  }
+
+  /// Immediate deadline expiry is still the primitive's exact masked
+  /// admission edge, while the elapsed-time body runs after restoration
+  /// outside the architecture mask and without scheduler parking.
+  func testScopedSleepInterruptsRestoresMaskBeforeBody() throws {
+    let fixture = try XCTUnwrap(AddressBlockingFixture())
+    var machine = AddressBlockingTestMachine()
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 81
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    let result: BlockingScopedSleepResult<Int> =
+      fixture.queue.pointee.withSleepBlockingInterrupts(
+        slot: 0, deadline: 10, machine: &machine,
+        mask: mask, restore: restore, now: { 20 }
+      ) {
+        events.append("body")
+        return 9
+      }
+    guard case .elapsed(let value) = consume result else {
+      return XCTFail("masked scoped private sleep lost immediate expiry")
+    }
+    XCTAssertEqual(value, 9)
+    XCTAssertEqual(events, ["mask", "restore:81", "body"])
+    XCTAssertTrue(machine.parks.isEmpty)
+    XCTAssertTrue(machine.changes.isEmpty)
   }
 
 }

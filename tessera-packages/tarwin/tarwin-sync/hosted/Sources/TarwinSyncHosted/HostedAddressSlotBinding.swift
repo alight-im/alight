@@ -39,6 +39,21 @@ public enum HostedBlockingScopedObjectWaitResult<R: ~Copyable>: ~Copyable {
   case unbound
 }
 
+/// Result of a scoped current-thread private-sleep observation section.
+/// `.elapsed` means the monotonic deadline was the exact completion edge and
+/// the body ran once; the other advanced cases preserve exact evidence.
+/// `.unbound` means no sleeper slot belongs to the calling host thread, so
+/// neither queue state nor the body was touched.
+public enum HostedBlockingScopedSleepResult<R: ~Copyable>: ~Copyable {
+  case elapsed(R)
+  case cancelled
+  case woken
+  case badState
+  case fault
+  case invalid
+  case unbound
+}
+
 /// Serialization for hosted address-queue sleeper-slot binding. The wait
 /// primitive itself remains its fixed bucket gates; this mutex protects only
 /// host-thread ownership bookkeeping and is never held while the primitive
@@ -293,6 +308,36 @@ extension HostedAddressQueue {
       pause: pause, slot: slot, deadline: deadline, machine: &machine, now: now)
   }
 
+  /// Complete one scoped private sleep through the calling thread's bound
+  /// sleeper slot. The body runs once only after the monotonic deadline is
+  /// the exact completion edge; cancellation, machine wake evidence, bad
+  /// state, fault and invalid evidence run no body. `.unbound` touches no
+  /// queue state and runs no body. Slot ownership is retained across
+  /// scheduler resolution and the body, so the body cannot unbind the fixed
+  /// storage whose admission evidence the scope consumed.
+  public func withSleepCurrentThreadBlocking<M: AddressBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    deadline: UInt64,
+    machine: inout M,
+    now: () -> UInt64,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedSleepResult<R> {
+    guard let slot = currentBoundSlot() else { return .unbound }
+    beginSlotUse(slot)
+    defer { endSlotUse(slot) }
+    switch try queue.pointee.withSleepBlocking(
+      pause: pause, slot: slot, deadline: deadline, machine: &machine,
+      now: now, body)
+    {
+    case .elapsed(let value): return .elapsed(value)
+    case .cancelled: return .cancelled
+    case .woken: return .woken
+    case .badState: return .badState
+    case .fault: return .fault
+    case .invalid: return .invalid
+    }
+  }
+
   /// Complete one scoped physical-address wait through the calling thread's
   /// bound sleeper slot. The body runs once only after the exact wake edge
   /// wins and the primitive/scheduler ticket race is fully resolved. Timeout,
@@ -497,5 +542,35 @@ extension HostedAddressQueue {
     return queue.pointee.sleepBlockingInterrupts(
       pause: pause, slot: slot, deadline: deadline, machine: &machine,
       mask: mask, restore: restore, now: now)
+  }
+
+  /// Interrupt-safe scoped private sleep through the calling thread's bound
+  /// sleeper slot. Primitive admission and cancellation resolution keep the
+  /// exact mask/restore pairing; host parking and the body remain outside
+  /// the architecture mask. `.unbound` masks nothing, touches no queue state
+  /// and runs no body.
+  public func withSleepCurrentThreadBlockingInterrupts<M: AddressBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    deadline: UInt64,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    now: () -> UInt64,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedSleepResult<R> {
+    guard let slot = currentBoundSlot() else { return .unbound }
+    beginSlotUse(slot)
+    defer { endSlotUse(slot) }
+    switch try queue.pointee.withSleepBlockingInterrupts(
+      pause: pause, slot: slot, deadline: deadline, machine: &machine,
+      mask: mask, restore: restore, now: now, body)
+    {
+    case .elapsed(let value): return .elapsed(value)
+    case .cancelled: return .cancelled
+    case .woken: return .woken
+    case .badState: return .badState
+    case .fault: return .fault
+    case .invalid: return .invalid
+    }
   }
 }

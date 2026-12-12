@@ -38,7 +38,8 @@ public struct ProcessCreateRequest {
   public let executable, bootstrap: UInt64
   public let identity: ProcessIdentity
   /// The entitlements the Launcher derived; the process holds those of them
-  /// its executable's signed note declares and its job's ceiling allows.
+  /// its executable's signed note declares. Job ceilings are applied whenever
+  /// that stored word is used, not destructively copied into it here.
   public let entitlements: UInt64
   /// The main thread's stack; zero asks for the default.
   public let stackSize: UInt64
@@ -161,7 +162,9 @@ public struct ProcessCreationCalls<C: ProcessCreationContext>: CallProvider {
     guard copied else { return Self.error(1) }
     let source = storage[6] & 0xffff_ffff
     let flags = storage[6] >> 32
-    guard flags & ~3 == 0, source <= 0xff, storage[7] == 0 else { return Self.error(1) }
+    guard storage[0] != 0, storage[1] != 0, flags & ~3 == 0, source <= 3,
+      storage[7] == 0, source != 2 || flags & 1 != 0
+    else { return Self.error(1) }
     return Self.result(
       context.createProcess(
         ProcessCreateRequest(

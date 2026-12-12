@@ -132,6 +132,23 @@ public enum BlockingSleepEnd: Equatable, Sendable {
   case invalid
 }
 
+/// Result of a scoped private-sleep observation section. `.elapsed` means
+/// the monotonic deadline was the exact completion edge — either the parked
+/// ticket's timeout retraction or the already-expired admission edge — and
+/// the body then ran once. Cancellation, machine wake evidence, bad fixed
+/// state, fault and invalid input run no body. A throwing body escapes
+/// without fabricating another sleeper: the elapsed ticket was already
+/// retracted exactly once, and synthetic reinsertion would reorder unrelated
+/// private-sleep demand in the fixed slot.
+public enum BlockingScopedSleepResult<R: ~Copyable>: ~Copyable {
+  case elapsed(R)
+  case cancelled
+  case woken
+  case badState
+  case fault
+  case invalid
+}
+
 /// Scheduler boundary for blocking `AddressQueue` composition.
 ///
 /// `publishAddressChange` observes the exact change callback while the queue
@@ -595,6 +612,76 @@ extension AddressQueue {
         mask: mask, restore: restore)
       if woken { return .woken }
       return outcome == .timeout ? .timeout : .cancelled
+    }
+  }
+
+  /// Complete one private sleep and run `body` once only when its monotonic
+  /// deadline is the exact completion edge. Cancellation, machine wake
+  /// evidence, bad fixed state, admission fault and invalid input run no
+  /// body. The body runs after primitive and scheduler race resolution, so a
+  /// timeout that lost to impossible machine wake evidence is not mistaken
+  /// for elapsed time. A throwing body escapes without synthetic
+  /// reinsertion: a completed sleep ticket was already retracted exactly
+  /// once, while a refusal either never committed or was retracted by its
+  /// own terminal edge.
+  @_semantics("tarwin.context.any")
+  public borrowing func withSleepBlocking<M: AddressBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    slot: Int,
+    deadline: UInt64,
+    machine: inout M,
+    now: () -> UInt64,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedSleepResult<R> {
+    switch sleepBlocking(
+      pause: pause, slot: slot, deadline: deadline, machine: &machine, now: now)
+    {
+    case .timeout:
+      return .elapsed(try body())
+    case .cancelled:
+      return .cancelled
+    case .woken:
+      return .woken
+    case .badState:
+      return .badState
+    case .fault:
+      return .fault
+    case .invalid:
+      return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withSleepBlocking`. Primitive admission and
+  /// timeout or cancellation resolution keep their exact mask/restore
+  /// pairing; the scheduler park and the caller body are never
+  /// architecture-masked.
+  @_semantics("tarwin.context.any")
+  public borrowing func withSleepBlockingInterrupts<M: AddressBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    slot: Int,
+    deadline: UInt64,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    now: () -> UInt64,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedSleepResult<R> {
+    switch sleepBlockingInterrupts(
+      pause: pause, slot: slot, deadline: deadline, machine: &machine,
+      mask: mask, restore: restore, now: now)
+    {
+    case .timeout:
+      return .elapsed(try body())
+    case .cancelled:
+      return .cancelled
+    case .woken:
+      return .woken
+    case .badState:
+      return .badState
+    case .fault:
+      return .fault
+    case .invalid:
+      return .invalid
     }
   }
 
