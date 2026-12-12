@@ -2367,6 +2367,38 @@ private func udpFrame(
   return frame
 }
 
+/// Make one IPv4 fragment from the payload of an unfragmented fixed-header
+/// test frame. The fragment header retains the original addresses, protocol,
+/// TTL and identification while spelling exactly its own total length and
+/// fragment field; DF is cleared because fragmentation contradicts it.
+private func ipv4Fragment(
+  of frame: [UInt8], offset: Int, bytes: Int, more: Bool,
+  identification: UInt16 = 0x4000
+) -> [UInt8] {
+  #expect(offset >= 0 && offset % 8 == 0 && bytes >= 0)
+  #expect(offset + bytes <= frame.count - 34)
+  var fragment = [UInt8](repeating: 0, count: 14 + 20 + bytes)
+  for index in 0..<14 { fragment[index] = frame[index] }
+  for index in 0..<20 { fragment[14 + index] = frame[14 + index] }
+  let total = 20 + bytes
+  fragment[16] = UInt8(total >> 8)
+  fragment[17] = UInt8(total & 0xff)
+  fragment[18] = UInt8(identification >> 8)
+  fragment[19] = UInt8(identification & 0xff)
+  let field = (more ? UInt16(0x2000) : 0) | UInt16(offset / 8)
+  fragment[20] = UInt8(field >> 8)
+  fragment[21] = UInt8(field & 0xff)
+  fragment[24] = 0
+  fragment[25] = 0
+  for index in 0..<bytes { fragment[34 + index] = frame[34 + offset + index] }
+  var header: [UInt8] = []
+  for index in 0..<20 { header.append(fragment[14 + index]) }
+  let checksum = UInt16(~checksumBytes(0, header) & 0xffff)
+  fragment[24] = UInt8(checksum >> 8)
+  fragment[25] = UInt8(checksum & 0xff)
+  return fragment
+}
+
 private func parseICMPErrorFrame(_ frame: [UInt8])
   -> (ethernet: DebugEthernetFrame, ipv4: DebugIPv4Packet, icmpBase: Int)?
 {
@@ -2409,6 +2441,154 @@ func networkEndpointAnswersClosedUDPInputWithExactPortUnreachable() {
   for index in 0..<28 {
     #expect(frame[error.icmpBase + 8 + index] == input[14 + index])
   }
+}
+
+@Test
+func networkEndpointRateLimitsICMPErrorsWithoutChargingMalformedInputOrEcho() {
+  let harness = EndpointHarness()
+  // Damage is not closed-port evidence and must not consume the endpoint's
+  // one network-layer error token. The first validated error is immediate.
+  harness.receive(udpFrame(damageChecksum: true), now: 0)
+  harness.receive(udpFrame(), now: 0)
+  #expect(harness.emitted.count == 1)
+
+  // Port and protocol unreachables share one endpoint-wide rate limiter.
+  harness.receive(udpFrame(), now: 1)
+  harness.receive(unknownProtocolFrame(), now: 2)
+  #expect(harness.emitted.count == 1)
+
+  // Echo is ordinary mandatory host service, not an ICMP error, and remains
+  // answered while error generation is limited.
+  harness.receive(icmpEchoFrame(), now: 3)
+  #expect(harness.emitted.count == 2)
+
+  harness.receive(udpFrame(), now: 999_999_999)
+  #expect(harness.emitted.count == 2)
+  harness.receive(udpFrame(), now: 1_000_000_000)
+  #expect(harness.emitted.count == 3)
+  guard let frame = harness.emitted.last,
+    let error = parseICMPErrorFrame(frame)
+  else {
+    Issue.record("rate-interval ICMP reply did not parse")
+    return
+  }
+  #expect(frame[error.icmpBase] == 3)
+  #expect(frame[error.icmpBase + 1] == 3)
+}
+
+@Test
+func networkEndpointZeroICMPErrorIntervalIsExplicitUnlimitedComposition() {
+  let harness = EndpointHarness()
+  harness.endpoint = DebugNetworkEndpoint(
+    configuration: DebugNetworkConfiguration(
+      localMAC: endpointLocalMAC, localIPv4: endpointLocalIP, port: endpointPort,
+      initialSequence: harness.initialSequence, retransmitNanoseconds: 200,
+      icmpErrorNanoseconds: 0))
+  harness.receive(udpFrame(), now: 0)
+  harness.receive(udpFrame(), now: 0)
+  harness.receive(unknownProtocolFrame(), now: 0)
+  #expect(harness.emitted.count == 3)
+}
+
+@Test
+func networkEndpointReassemblesOutOfOrderUDPFragmentsBeforePortUnreachable() {
+  let harness = EndpointHarness()
+  let payload = (0..<33).map { UInt8(0x40 + $0) }
+  let complete = udpFrame(payload: payload)
+  let datagramBytes = 8 + payload.count
+  let first = ipv4Fragment(of: complete, offset: 0, bytes: 24, more: true)
+  let final = ipv4Fragment(
+    of: complete, offset: 24, bytes: datagramBytes - 24, more: false)
+
+  harness.receive(final, now: 0)
+  // Exact network duplication is harmless but does not complete or poison
+  // the fixed reassembly slot.
+  harness.receive(final, now: 1)
+  #expect(harness.emitted.isEmpty)
+  harness.receive(first, now: 2)
+  #expect(harness.emitted.count == 1)
+
+  guard let frame = harness.emitted.last,
+    let error = parseICMPErrorFrame(frame)
+  else {
+    Issue.record("fragmented UDP input did not produce one ICMP error")
+    return
+  }
+  #expect(frame[error.icmpBase] == 3)
+  #expect(frame[error.icmpBase + 1] == 3)
+  let quote = error.icmpBase + 8
+  // The quoted Internet header is the canonical reassembled datagram header:
+  // complete total length, no fragment bits and the original identification.
+  #expect(frame[quote + 2] == 0)
+  #expect(frame[quote + 3] == UInt8(20 + datagramBytes))
+  #expect(frame[quote + 4] == 0x40)
+  #expect(frame[quote + 5] == 0)
+  #expect(frame[quote + 6] == 0)
+  #expect(frame[quote + 7] == 0)
+  for index in 0..<8 {
+    #expect(frame[quote + 20 + index] == complete[34 + index])
+  }
+}
+
+@Test
+func networkEndpointReassemblesAFragmentedTCPSynchronizerBeforeUse() {
+  let harness = EndpointHarness()
+  let syn = peerTCPFrame(sequence: 100, acknowledgement: 0, flags: DebugTCPFlag.syn)
+  let first = ipv4Fragment(of: syn, offset: 0, bytes: 16, more: true)
+  let final = ipv4Fragment(of: syn, offset: 16, bytes: 4, more: false)
+
+  harness.receive(final, now: 0)
+  #expect(harness.emitted.isEmpty)
+  harness.receive(first, now: 1)
+  #expect(harness.emitted.count == 1)
+  guard let synack = parseEndpointFrame(harness.emitted[0]) else {
+    Issue.record("reassembled synchronizer did not produce a SYN-ACK")
+    return
+  }
+  #expect(synack.tcp.sequence == 5000)
+  #expect(synack.tcp.acknowledgement == 101)
+  #expect(synack.tcp.flags & (DebugTCPFlag.syn | DebugTCPFlag.ack) == DebugTCPFlag.syn | DebugTCPFlag.ack)
+
+  harness.receive(
+    peerTCPFrame(sequence: 101, acknowledgement: 5001, flags: DebugTCPFlag.ack, payload: [97]),
+    now: 2)
+  #expect(harness.connects == 1)
+  #expect(harness.received == [97])
+}
+
+@Test
+func networkEndpointFragmentOverlapAndTimeoutFailClosedWithoutPermanentPoisoning() {
+  let harness = EndpointHarness()
+  let payload = (0..<33).map { UInt8(0x80 + $0) }
+  let complete = udpFrame(payload: payload)
+  let datagramBytes = 8 + payload.count
+  let first = ipv4Fragment(of: complete, offset: 0, bytes: 16, more: true)
+  var overlap = ipv4Fragment(of: complete, offset: 8, bytes: 16, more: true)
+  overlap[34] ^= 1
+  let middle = ipv4Fragment(of: complete, offset: 16, bytes: 16, more: true)
+  let final = ipv4Fragment(
+    of: complete, offset: 32, bytes: datagramBytes - 32, more: false)
+
+  harness.receive(first, now: 0)
+  harness.receive(overlap, now: 1)
+  harness.receive(middle, now: 2)
+  harness.receive(final, now: 3)
+  #expect(harness.emitted.isEmpty)
+  // The contradictory datagram was discarded rather than interpreted, but a
+  // later exact retransmission of the missing first fragment can still build
+  // a new consistent datagram from the subsequently cached pieces.
+  harness.receive(first, now: 4)
+  #expect(harness.emitted.count == 1)
+
+  let timeoutHarness = EndpointHarness()
+  let timeoutFirst = ipv4Fragment(of: complete, offset: 0, bytes: 24, more: true)
+  let timeoutFinal = ipv4Fragment(
+    of: complete, offset: 24, bytes: datagramBytes - 24, more: false)
+  timeoutHarness.receive(timeoutFirst, now: 0)
+  timeoutHarness.receive(timeoutFinal, now: 15_000_000_000)
+  #expect(timeoutHarness.emitted.isEmpty)
+  timeoutHarness.receive(timeoutFirst, now: 15_000_000_001)
+  #expect(timeoutHarness.emitted.count == 1)
 }
 
 @Test

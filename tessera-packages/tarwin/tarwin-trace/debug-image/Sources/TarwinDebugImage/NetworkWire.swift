@@ -184,12 +184,24 @@ public struct DebugIPv4Packet: Sendable, Equatable {
   public let headerBytes: UInt64
   public let payloadOffset: UInt64
   public let payloadBytes: UInt64
+  /// Payload offset of this fragment in the original datagram, in bytes.
+  /// A complete unfragmented packet has offset zero.
+  public let fragmentOffset: UInt64
+  /// Whether the sender states that later fragments follow this one.
+  public let moreFragments: Bool
+
+  public var fragmented: Bool { fragmentOffset != 0 || moreFragments }
 }
 
-/// Parse an unfragmented IPv4 packet in an Ethernet payload. Header options
-/// are skipped after the header checksum proves them; fragments are refused
-/// because the debug transport carries small datagrams with DF set and has no
-/// reassembly storage.
+/// Parse one IPv4 packet or fragment in an Ethernet payload. Header options
+/// are skipped after the header checksum proves them. Fragment metadata is
+/// exposed rather than exposing half a datagram as transport input: the
+/// endpoint's fixed reassembly cache is the only consumer allowed to turn
+/// these pieces into a complete packet. A nonfinal fragment whose payload is
+/// not a multiple of eight bytes cannot occupy the fragment offset grammar
+/// and is malformed. DF is accepted only on unfragmented input; setting it on
+/// a fragment contradicts the fragmentation evidence itself. The reserved
+/// bit must always be zero.
 public func parseDebugIPv4Packet(
   length: UInt64, byte: (UInt64) -> UInt8
 ) -> DebugIPv4Packet? {
@@ -200,14 +212,19 @@ public func parseDebugIPv4Packet(
   else { return nil }
   let total = UInt64(debugNet16(byte, 2))
   guard total >= headerBytes, total <= length else { return nil }
-  // No fragment offset and no more-fragments bit. The reserved bit must be
-  // zero; DF is allowed and is what the endpoint itself emits.
-  guard debugNet16(byte, 6) & 0xbfff == 0 else { return nil }
+  let fragmentField = debugNet16(byte, 6)
+  guard fragmentField & 0x8000 == 0 else { return nil }
+  let moreFragments = fragmentField & 0x2000 != 0
+  let fragmentOffset = UInt64(fragmentField & 0x1fff) * 8
+  let payloadBytes = total - headerBytes
+  if fragmentField & 0x4000 != 0, fragmentOffset != 0 || moreFragments { return nil }
+  if moreFragments && (payloadBytes == 0 || payloadBytes & 7 != 0) { return nil }
   guard debugInternetChecksum(bytes: headerBytes, byte: byte) == 0 else { return nil }
   return DebugIPv4Packet(
     source: debugNet32(byte, 12), destination: debugNet32(byte, 16), proto: byte(9),
     identification: debugNet16(byte, 4), timeToLive: byte(8), headerBytes: headerBytes,
-    payloadOffset: headerBytes, payloadBytes: total - headerBytes)
+    payloadOffset: headerBytes, payloadBytes: payloadBytes,
+    fragmentOffset: fragmentOffset, moreFragments: moreFragments)
 }
 
 /// Write one fixed-header IPv4 packet with DF set and a correct checksum.

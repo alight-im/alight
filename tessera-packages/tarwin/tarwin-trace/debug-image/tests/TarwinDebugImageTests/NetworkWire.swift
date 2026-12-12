@@ -96,7 +96,7 @@ func networkWireHeadersRoundTripAndPayloadIsProtected() {
 }
 
 @Test
-func networkWireRefusesCorruptionTruncationAndFragments() {
+func networkWireRefusesCorruptionTruncationAndMalformedFragments() {
   let frame = wireFrame(payloadBytes: 97)
   #expect(parseFrame(frame) != nil)
 
@@ -115,17 +115,41 @@ func networkWireRefusesCorruptionTruncationAndFragments() {
   ipError[14 + 8] ^= 1
   #expect(parseFrame(ipError) == nil)
 
-  // A fragmented packet is refused even when its checksum is repaired: the
-  // debug endpoint has no reassembly storage and must not expose half a
-  // segment as a stream.
-  var fragment = frame
-  fragment[14 + 6] |= 0x20
+  // A well-formed fragment now parses as fragment metadata rather than as a
+  // complete datagram. The endpoint's reassembly cache is responsible for
+  // ensuring transport input never sees the piece directly. A TCP payload of
+  // 108 bytes makes the 128-byte fragmented Internet payload a multiple of
+  // eight, as a nonfinal fragment requires.
+  var fragment = wireFrame(payloadBytes: 108)
+  fragment[14 + 6] = 0x20
+  fragment[14 + 7] = 0
   fragment[14 + 10] = 0
   fragment[14 + 11] = 0
   let sum = debugInternetChecksum(bytes: 20) { fragment[Int($0) + 14] }
   fragment[14 + 10] = UInt8(sum >> 8)
   fragment[14 + 11] = UInt8(sum & 0xff)
-  #expect(parseFrame(fragment) == nil)
+  guard let ethernet = parseDebugEthernetFrame(length: UInt64(fragment.count), byte: { fragment[Int($0)] }),
+    let ipv4 = parseDebugIPv4Packet(length: ethernet.payloadBytes, byte: {
+      fragment[Int($0 + ethernet.payloadOffset)]
+    })
+  else {
+    Issue.record("well-formed fragment metadata did not parse")
+    return
+  }
+  #expect(ipv4.fragmented)
+  #expect(ipv4.moreFragments)
+  #expect(ipv4.fragmentOffset == 0)
+
+  // A nonfinal fragment whose payload is not a multiple of eight bytes
+  // cannot occupy the fragment offset grammar and remains malformed.
+  var badFragment = frame
+  badFragment[14 + 6] = 0x20
+  badFragment[14 + 10] = 0
+  badFragment[14 + 11] = 0
+  let badSum = debugInternetChecksum(bytes: 20) { badFragment[Int($0) + 14] }
+  badFragment[14 + 10] = UInt8(badSum >> 8)
+  badFragment[14 + 11] = UInt8(badSum & 0xff)
+  #expect(parseFrame(badFragment) == nil)
 }
 
 @Test

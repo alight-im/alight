@@ -40,7 +40,7 @@ public struct LifecycleCalls<
   private var threadObject: ThreadCalls<ObjectContext>
   private var threadExit: ThreadExitCalls<TaskContext>
   private var crashReporter: CrashReporterCalls<TaskContext>
-  private var threadCreation: ThreadCreationCalls<LifecycleThreadCreationContext<TaskContext>>
+  private var threadCreation: LifecycleThreadCreationCalls<TaskContext>
   private var threadManagement: LifecycleThreadManagementCalls<TaskContext>
   private var threadControl: ThreadControlCalls<LifecycleThreadControlContext<TaskContext>>
   private var threadSpawn: LifecycleThreadSpawnCalls<TaskContext>
@@ -53,7 +53,9 @@ public struct LifecycleCalls<
   /// zero-selects-default form fails closed rather than manufacturing a
   /// geometry the machine cannot prove. `threadSpawnISA` is the exact
   /// userspace ISA evidence used to resolve Thread.spawn's default guard
-  /// page; it is fixed by the kernel machine composition.
+  /// page; it is fixed by the kernel machine composition. Thread.create's
+  /// scalar geometry is architecture-independent because it names an existing
+  /// user mapping; page and machine-frame facts remain memory/machine proofs.
   @_semantics("tarwin.context.any")
   public init(
     task: TaskContext,
@@ -75,8 +77,7 @@ public struct LifecycleCalls<
     threadObject = ThreadCalls(context: object)
     threadExit = ThreadExitCalls(context: task)
     crashReporter = CrashReporterCalls(context: task)
-    threadCreation = ThreadCreationCalls(
-      context: LifecycleThreadCreationContext(base: task))
+    threadCreation = LifecycleThreadCreationCalls(context: task)
     threadManagement = LifecycleThreadManagementCalls(context: task)
     threadControl = ThreadControlCalls(
       context: LifecycleThreadControlContext(base: task))

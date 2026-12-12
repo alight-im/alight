@@ -6,11 +6,12 @@
 # point-of-no-return write, each boot proves absent mechanisms are pre-effect
 # false answers, malformed firmware evidence is refused and the port's
 # memory-mapped access forms perform exact validated MMIO in passive probe
-# memory, including the hardware-reduced sleeping-state port's exact
-# preparation, entry, readback and clear bytes in memory and through the
-# scratch registers of the machine's two serial ports, and no-store refusal
-# when a five-level-only canonical address is offered as the kernel mapping
-# on this four-level machine. The serial scratch registers are plain byte
+# memory, including the legacy sleeping-state port's exact preparation,
+# entry, readback and clear bytes in word and byte form, the hardware-reduced
+# sleeping-state port's exact bytes in memory and through the scratch
+# registers of the machine's two serial ports, and no-store refusal when a
+# five-level-only canonical address is offered as the kernel mapping on this
+# four-level machine. The serial scratch registers are plain byte
 # stores: they evidence the production system-I/O access path, not ACPI
 # sleeping-state hardware.
 #
@@ -62,4 +63,4 @@ run_probe "$out/x64-system-power-off-probe.elf" poweroff power-off-word
 run_probe "$out/x64-system-power-off-byte-probe.elf" poweroff-byte power-off-byte
 run_probe "$out/x64-system-power-restart-probe.elf" restart restart
 
-echo "x64 system power port: ACPI pre-effect validation, memory-mapped terminal and hardware-reduced sleep access, exact q35 byte/word S5 and reset writes and terminal machine effect passed"
+echo "x64 system power port: ACPI pre-effect validation, memory-mapped terminal and legacy/hardware-reduced sleep access, exact q35 byte/word S5 and reset writes and terminal machine effect passed"

@@ -566,6 +566,60 @@ final class ServerVolumeCallTests: XCTestCase {
     XCTAssertEqual(read(&c, file.result0, 16, at: 0).1, Array("three".utf8))
   }
 
+  /// Enum and flags arguments outside their LibTessera wire enums are
+  /// malformed input on a server volume exactly as on a TRFS volume: the
+  /// call is refused before the server is asked anything.
+  func testMalformedEnumAndFlagArgumentsNeverReachTheServer() throws {
+    let host = CallHost()
+    let server = host.serve()
+    server.add(1, "note", bytes: "hello")
+    server.add(1, "other", bytes: "world")
+    var c = Caller(host)
+    let root = c.serverRoot()
+    let note = open(&c, lookup(&c, root, "note").result0, mode: TrfsOpenMode.read | TrfsOpenMode.write)
+    XCTAssertEqual(note.error, 0)
+
+    func mutations() -> Int {
+      server.seen.filter { $0.op != .getAttributes && $0.op != .lookup }.count
+    }
+    let before = mutations()
+
+    // LockMode is Shared or Exclusive; SyncOptions is Data or All. A value
+    // outside the enum is refused before submission, so the server is never
+    // asked; the spelled forms work exactly as on a TRFS volume.
+    XCTAssertEqual(refusal(&c, TarwinCall.fileLock, [note.result0, 0, 100, 2]), syscallStatus(1, 1))
+    XCTAssertEqual(c.submit(TarwinCall.fileLock, [note.result0, 0, 100, 1]).error, 0)
+    XCTAssertEqual(c.call(TarwinCall.fileUnlock, [note.result0, 0, 100]).status, 0)
+    XCTAssertEqual(refusal(&c, TarwinCall.fileSync, [note.result0, 2]), syscallStatus(1, 1))
+    XCTAssertEqual(c.submit(TarwinCall.fileSync, [note.result0, 1]).error, 0)
+
+    // CreateKind, CreateOptions, DeleteOptions and RenameOptions end at
+    // their defined bits; a call outside them changes nothing and is never
+    // sent. The Exclusive+OpenExisting and Replace+Exchange combinations are
+    // refused with the out-of-range bits.
+    let bad = c.put("bad", at: 0)
+    XCTAssertEqual(
+      refusal(&c, TarwinCall.nodeCreate, [root, bad, 3, 2, 0, TarwinRights.same]), syscallStatus(1, 1))
+    XCTAssertEqual(
+      refusal(&c, TarwinCall.nodeCreate, [root, bad, 3, 0, 4, TarwinRights.same]), syscallStatus(1, 1))
+    XCTAssertEqual(
+      refusal(&c, TarwinCall.nodeCreate, [root, bad, 3, 0, 3, TarwinRights.same]), syscallStatus(1, 1))
+    XCTAssertNil(server.node("bad"))
+    let at = c.put("note", at: 0)
+    XCTAssertEqual(refusal(&c, TarwinCall.nodeDelete, [root, at, 4, 4]), syscallStatus(1, 1))
+    XCTAssertEqual(server.text("note"), "hello")
+    let old = c.put("note", at: 0), new = c.put("other", at: 512)
+    XCTAssertEqual(refusal(&c, TarwinCall.nodeRename, [root, old, 4, root, new, 5, 4]), syscallStatus(1, 1))
+    XCTAssertEqual(refusal(&c, TarwinCall.nodeRename, [root, old, 4, root, new, 5, 3]), syscallStatus(1, 1))
+    XCTAssertEqual(server.text("note"), "hello")
+    XCTAssertEqual(server.text("other"), "world")
+
+    // Only the valid sync reached the server as a mutation: no malformed
+    // call produced a request.
+    XCTAssertEqual(server.seen.filter { $0.op == .create || $0.op == .remove || $0.op == .rename }.count, 0)
+    XCTAssertEqual(mutations() - before, 1, "the one valid File.sync is the only mutation asked")
+  }
+
   func testAllocateOnAServerVolume() throws {
     let host = CallHost()
     let server = host.serve()

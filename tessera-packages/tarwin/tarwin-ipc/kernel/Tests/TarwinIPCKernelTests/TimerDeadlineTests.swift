@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import TarwinIPCKernel
 import TarwinIPCObservers
 import TarwinTime
@@ -195,6 +196,54 @@ final class TimerDeadlineTests: XCTestCase {
     }
   }
 
+  /// The lane-assignment table is the machine hook's fixed routing half:
+  /// only a newly appearing post asks for a worker, the answer is the shard's
+  /// atomically installed CPU owner, an unassigned owner is explicit, and an
+  /// already carried post performs no duplicate scheduling.
+  func testShardPostingAssignmentsRouteOnlyNewPostsToTheirLaneOwner() throws {
+    let host = Host(channels: 1, timerShards: 2)
+    let signalStorage = UnsafeMutableBufferPointer<KernelTimerDeadlineSignal>.allocate(capacity: 2)
+    defer {
+      signalStorage.baseAddress?.deinitialize(count: signalStorage.count)
+      signalStorage.deallocate()
+    }
+    guard
+      let posts = KernelTimerDeadlinePosts(
+        storage: signalStorage, timers: UnsafePointer(host.timers))
+    else {
+      XCTFail("valid timer posting storage was refused")
+      return
+    }
+    let ownerStorage = UnsafeMutableBufferPointer<Atomic<UInt32>>.allocate(capacity: 2)
+    defer {
+      ownerStorage.baseAddress?.deinitialize(count: ownerStorage.count)
+      ownerStorage.deallocate()
+    }
+    guard
+      let assignments = KernelTimerDeadlineLaneAssignments(
+        storage: ownerStorage, timers: UnsafePointer(host.timers))
+    else {
+      XCTFail("valid timer lane-assignment storage was refused")
+      return
+    }
+
+    XCTAssertEqual(assignments.count, 2)
+    XCTAssertNil(assignments.owner(of: 0))
+    XCTAssertEqual(assignments.postForHook(shard: 1, posts: posts), .noOwner)
+    XCTAssertTrue(assignments.assign(shard: 0, cpu: 3))
+    XCTAssertEqual(assignments.owner(of: 0), 3)
+    XCTAssertEqual(assignments.postForHook(shard: 0, posts: posts), .schedule(cpu: 3))
+    XCTAssertEqual(assignments.postForHook(shard: 0, posts: posts), .carried)
+    XCTAssertEqual(assignments.postForHook(shard: 2, posts: posts), .invalid)
+    XCTAssertFalse(assignments.assign(shard: 2, cpu: 0))
+    XCTAssertFalse(assignments.assign(shard: 0, cpu: .max))
+
+    XCTAssertTrue(assignments.assign(shard: 1, cpu: 4))
+    XCTAssertEqual(assignments.owner(of: 1), 4)
+    XCTAssertTrue(assignments.assign(shard: 0, cpu: nil))
+    XCTAssertNil(assignments.owner(of: 0))
+  }
+
   /// A hook carries no deadline value. If the timer is rearmed later before
   /// the lane worker runs, the worker publishes the shard's authoritative
   /// atomic head rather than resurrecting the earlier hook's stale instant.
@@ -220,6 +269,88 @@ final class TimerDeadlineTests: XCTestCase {
       XCTAssertFalse(pass.again)
       XCTAssertEqual(pass.comparator, .armed(counter: 200, changed: true, uncertain: false))
       XCTAssertEqual(hardware.programmed, 200)
+    }
+  }
+
+  /// CPU-offline migration keeps the machine's two kinds of routing evidence
+  /// in step: the atomic assignment table chooses the destination for later
+  /// posts, while the copyable lane-source snapshot picks up the replacement
+  /// registration key for resume republication in that destination lane.
+  func testMigrationUpdatesPostingOwnerAndResumeSourceSnapshot() throws {
+    let host = Host(channels: 1, timerShards: 1)
+    host.manualClock.store(10, ordering: .relaxed)
+    var kernel = TimerKernel(host, host.process(handles: 16))
+    let port = kernel.kernel.create()
+    let timer = kernel.timer(clock: .boot)
+    XCTAssertEqual(kernel.set(timer, at: 150, port: port, key: 6), 0)
+
+    let signalStorage = UnsafeMutableBufferPointer<KernelTimerDeadlineSignal>.allocate(capacity: 1)
+    defer {
+      signalStorage.baseAddress?.deinitialize(count: 1)
+      signalStorage.deallocate()
+    }
+    guard
+      let posts = KernelTimerDeadlinePosts(
+        storage: signalStorage, timers: UnsafePointer(host.timers))
+    else {
+      XCTFail("valid timer posting storage was refused")
+      return
+    }
+    let ownerStorage = UnsafeMutableBufferPointer<Atomic<UInt32>>.allocate(capacity: 1)
+    defer {
+      ownerStorage.baseAddress?.deinitialize(count: 1)
+      ownerStorage.deallocate()
+    }
+    guard
+      let assignments = KernelTimerDeadlineLaneAssignments(
+        storage: ownerStorage, timers: UnsafePointer(host.timers))
+    else {
+      XCTFail("valid timer lane-assignment storage was refused")
+      return
+    }
+
+    try withLane { oldLane in
+      try withLane { newLane in
+        guard
+          var router = KernelTimerDeadlineRouter(
+            lane: &oldLane, shard: 0, token: 27, timers: UnsafePointer(host.timers))
+        else {
+          XCTFail("valid timer deadline router was refused")
+          return
+        }
+        XCTAssertTrue(assignments.assign(shard: 0, cpu: 0))
+        XCTAssertEqual(assignments.postForHook(shard: 0, posts: posts), .schedule(cpu: 0))
+        XCTAssertTrue(
+          router.moveToLane(
+            fromLane: &oldLane, toLane: &newLane, posts: posts,
+            timers: UnsafePointer(host.timers)))
+        XCTAssertTrue(assignments.assign(shard: 0, cpu: 1))
+        XCTAssertEqual(assignments.postForHook(shard: 0, posts: posts), .carried)
+
+        // The migration rendezvous's one unconditional destination-worker
+        // kick claims the post that crossed the move. Only after that bounded
+        // pass does a later hook become a new scheduling edge.
+        XCTAssertTrue(signalStorage[0].begin())
+        XCTAssertFalse(signalStorage[0].finish())
+        XCTAssertEqual(assignments.postForHook(shard: 0, posts: posts), .schedule(cpu: 1))
+
+        let snapshot = router.laneSource
+        XCTAssertEqual(snapshot.shard, 0)
+        XCTAssertEqual(snapshot.token, 27)
+        let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+        var hardware = TimerDeadlineHardware(counter: 10)
+        let sources = [snapshot]
+        let resumed = try sources.withUnsafeBufferPointer { buffer in
+          try XCTUnwrap(
+            reprogramKernelTimerDeadlineLaneAfterSleep(
+              lane: &newLane, sources: buffer, timers: UnsafePointer(host.timers),
+              clock: clock, hardware: &hardware))
+        }
+        XCTAssertEqual(resumed.sources, 1)
+        XCTAssertEqual(resumed.republished, 1)
+        XCTAssertEqual(
+          resumed.comparator, .armed(counter: 150, changed: true, uncertain: false))
+      }
     }
   }
 
@@ -397,5 +528,216 @@ final class TimerDeadlineTests: XCTestCase {
     }
 
     XCTAssertEqual(kernel.take(port).map(\.key), [6])
+  }
+
+  /// A lane can own several timer-shard sources after CPU-offline migration.
+  /// Resume republishes every one before the single final comparator replan:
+  /// two future Boot deadlines initially cost exactly one architectural
+  /// program, and sleep turns the complete post-sleep center into one
+  /// immediate-interrupt decision rather than a sequence of stale per-shard
+  /// decisions.
+  func testResumeRepublicationReprogramsEveryShardOfALaneInOneComparatorPass() throws {
+    let host = Host(channels: 1, timerShards: 2)
+    host.manualClock.store(10, ordering: .relaxed)
+    let process = host.process(handles: 32)
+    var firstKernel = TimerKernel(host, process, thread: 0)
+    var secondKernel = TimerKernel(host, process, thread: 1)
+    let port = firstKernel.kernel.create()
+    let firstTimer = firstKernel.timer(clock: .boot)
+    let secondTimer = secondKernel.timer(clock: .boot)
+    XCTAssertEqual(firstKernel.set(firstTimer, at: 150, port: port, key: 6), 0)
+    XCTAssertEqual(secondKernel.set(secondTimer, at: 180, port: port, key: 7), 0)
+    XCTAssertEqual(host.timers.pointee.nextDeadline(shard: 0), 150)
+    XCTAssertEqual(host.timers.pointee.nextDeadline(shard: 1), 180)
+
+    try withLane { lane in
+      let storage = UnsafeMutableBufferPointer<KernelTimerDeadlineLaneSource>.allocate(capacity: 2)
+      var initialized = 0
+      defer {
+        if initialized != 0 { storage.baseAddress?.deinitialize(count: initialized) }
+        storage.deallocate()
+      }
+      guard
+        let first = KernelTimerDeadlineRouter(
+          lane: &lane, shard: 0, token: 27, timers: UnsafePointer(host.timers))
+      else {
+        XCTFail("the first timer deadline router was refused")
+        return
+      }
+      storage.initializeElement(at: 0, to: first.laneSource)
+      initialized = 1
+      guard
+        let second = KernelTimerDeadlineRouter(
+          lane: &lane, shard: 1, token: 28, timers: UnsafePointer(host.timers))
+      else {
+        XCTFail("the second timer deadline router was refused")
+        return
+      }
+      storage.initializeElement(at: 1, to: second.laneSource)
+      initialized = 2
+
+      let sources = UnsafeBufferPointer(storage)
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      var hardware = TimerDeadlineHardware(counter: 10)
+      let initial = try XCTUnwrap(
+        reprogramKernelTimerDeadlineLaneAfterSleep(
+          lane: &lane, sources: sources, timers: UnsafePointer(host.timers),
+          clock: clock, hardware: &hardware))
+      XCTAssertEqual(
+        initial,
+        KernelTimerDeadlineResumePass(
+          sources: 2, republished: 2,
+          comparator: .armed(counter: 150, changed: true, uncertain: false)))
+      XCTAssertEqual(hardware.programs, 1)
+      XCTAssertEqual(hardware.programmed, 150)
+
+      host.timers.pointee.systemSlept(for: 1000)
+      XCTAssertEqual(host.timers.pointee.nextDeadline(shard: 0), 0)
+      XCTAssertEqual(host.timers.pointee.nextDeadline(shard: 1), 0)
+      let programsBeforeResume = hardware.programs
+      let cancelsBeforeResume = hardware.cancels
+      let resumed = try XCTUnwrap(
+        reprogramKernelTimerDeadlineLaneAfterSleep(
+          lane: &lane, sources: sources, timers: UnsafePointer(host.timers),
+          clock: clock, hardware: &hardware))
+      XCTAssertEqual(
+        resumed,
+        KernelTimerDeadlineResumePass(sources: 2, republished: 2, comparator: .fireNow))
+      XCTAssertEqual(hardware.programs, programsBeforeResume)
+      XCTAssertEqual(hardware.cancels, cancelsBeforeResume + 1)
+      XCTAssertNil(hardware.programmed)
+    }
+
+    _ = firstKernel.context.fire(shard: 0)
+    _ = firstKernel.context.fire(shard: 1)
+    XCTAssertEqual(firstKernel.take(port, max: 4).map(\.key), [6, 7])
+  }
+
+  /// Validation of a resume source-record set is a separate pass. A key
+  /// registered in another lane refuses the whole resume before any center
+  /// publication or comparator write, so a routing mistake cannot leave half
+  /// of one lane's post-sleep state standing behind an unowned key.
+  func testResumeRepublicationRefusesAForeignLaneKeyBeforeTouchingTheLane() throws {
+    let host = Host(channels: 1, timerShards: 1)
+    host.manualClock.store(10, ordering: .relaxed)
+    var kernel = TimerKernel(host, host.process(handles: 16))
+    let port = kernel.kernel.create()
+    let timer = kernel.timer(clock: .boot)
+    XCTAssertEqual(kernel.set(timer, at: 150, port: port, key: 6), 0)
+
+    try withLane { owningLane in
+      try withLane { foreignLane in
+        let storage = UnsafeMutableBufferPointer<KernelTimerDeadlineLaneSource>.allocate(capacity: 1)
+        var initialized = false
+        defer {
+          if initialized { storage.baseAddress?.deinitialize(count: 1) }
+          storage.deallocate()
+        }
+        guard
+          let router = KernelTimerDeadlineRouter(
+            lane: &owningLane, shard: 0, token: 27, timers: UnsafePointer(host.timers))
+        else {
+          XCTFail("valid timer deadline router was refused")
+          return
+        }
+        storage.initializeElement(at: 0, to: router.laneSource)
+        initialized = true
+
+        let sources = UnsafeBufferPointer(storage)
+        let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+        var hardware = TimerDeadlineHardware(counter: 10)
+        XCTAssertNil(
+          reprogramKernelTimerDeadlineLaneAfterSleep(
+            lane: &foreignLane, sources: sources, timers: UnsafePointer(host.timers),
+            clock: clock, hardware: &hardware))
+        XCTAssertEqual(hardware.programs, 0)
+        XCTAssertEqual(hardware.cancels, 0)
+        let now = try XCTUnwrap(clock.read(counter: 10))
+        XCTAssertNil(foreignLane.nextDeadline(at: now))
+
+        let correct = try XCTUnwrap(
+          reprogramKernelTimerDeadlineLaneAfterSleep(
+            lane: &owningLane, sources: sources, timers: UnsafePointer(host.timers),
+            clock: clock, hardware: &hardware))
+        XCTAssertEqual(correct.sources, 1)
+        XCTAssertEqual(correct.republished, 1)
+        XCTAssertEqual(
+          correct.comparator, .armed(counter: 150, changed: true, uncertain: false))
+      }
+    }
+  }
+
+  /// The copyable resume record's token is validated as well as its key. A
+  /// mismatched token is refused before publication or comparator mutation,
+  /// preventing a fixed assignment array with torn rendezvous evidence from
+  /// republishing a shard through an unrelated registration.
+  func testResumeRepublicationRefusesAMismatchedTokenBeforeTouchingTheLane() throws {
+    let host = Host(channels: 1, timerShards: 1)
+    host.manualClock.store(10, ordering: .relaxed)
+    var kernel = TimerKernel(host, host.process(handles: 16))
+    let port = kernel.kernel.create()
+    let timer = kernel.timer(clock: .boot)
+    XCTAssertEqual(kernel.set(timer, at: 150, port: port, key: 6), 0)
+
+    try withLane { lane in
+      guard
+        let router = KernelTimerDeadlineRouter(
+          lane: &lane, shard: 0, token: 27, timers: UnsafePointer(host.timers))
+      else {
+        XCTFail("valid timer deadline router was refused")
+        return
+      }
+      let wrong = [
+        KernelTimerDeadlineLaneSource(shard: 0, token: 28, source: router.source)
+      ]
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      var hardware = TimerDeadlineHardware(counter: 10)
+      XCTAssertNil(
+        wrong.withUnsafeBufferPointer { sources in
+          reprogramKernelTimerDeadlineLaneAfterSleep(
+            lane: &lane, sources: sources, timers: UnsafePointer(host.timers),
+            clock: clock, hardware: &hardware)
+        })
+      XCTAssertEqual(hardware.programs, 0)
+      XCTAssertEqual(hardware.cancels, 0)
+      let now = try XCTUnwrap(clock.read(counter: 10))
+      XCTAssertNil(lane.nextDeadline(at: now))
+
+      let correct = [router.laneSource]
+      let pass = try correct.withUnsafeBufferPointer { sources in
+        try XCTUnwrap(
+          reprogramKernelTimerDeadlineLaneAfterSleep(
+            lane: &lane, sources: sources, timers: UnsafePointer(host.timers),
+            clock: clock, hardware: &hardware))
+      }
+      XCTAssertEqual(pass.republished, 1)
+      XCTAssertEqual(
+        pass.comparator, .armed(counter: 150, changed: true, uncertain: false))
+    }
+  }
+
+  /// CPU-offline migration can leave a lane with no timer-object shard while
+  /// still leaving its own scheduler and queue deadlines in the same center.
+  /// An empty source-record buffer is therefore a valid resume input: no
+  /// shard work is invented, but the lane's comparator is still replanned
+  /// once from its complete center.
+  func testResumeRepublicationWithNoShardStillReplansTheLaneComparatorOnce() throws {
+    let host = Host(channels: 1, timerShards: 1)
+    try withLane { lane in
+      let sources = UnsafeBufferPointer<KernelTimerDeadlineLaneSource>(start: nil, count: 0)
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      var hardware = TimerDeadlineHardware(counter: 10)
+      let pass = try XCTUnwrap(
+        reprogramKernelTimerDeadlineLaneAfterSleep(
+          lane: &lane, sources: sources, timers: UnsafePointer(host.timers),
+          clock: clock, hardware: &hardware))
+      XCTAssertEqual(
+        pass,
+        KernelTimerDeadlineResumePass(
+          sources: 0, republished: 0,
+          comparator: .idle(cancelled: false, uncertain: false)))
+      XCTAssertEqual(hardware.programs, 0)
+      XCTAssertEqual(hardware.cancels, 0)
+    }
   }
 }

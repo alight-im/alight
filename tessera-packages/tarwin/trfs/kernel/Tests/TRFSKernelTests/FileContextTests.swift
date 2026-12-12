@@ -581,4 +581,130 @@ final class FileContextTests: XCTestCase {
     XCTAssertTrue(c.close(held[0]))
     XCTAssertEqual(open(&c, node, mode: 1).error, 0)
   }
+
+  /// The providers refuse enum and flags arguments outside their LibTessera
+  /// wire enums synchronously, before any volume is asked: nothing is
+  /// submitted, nothing completes and nothing changes.
+  func testEnumAndFlagArgumentsOutsideTheirWireEnumsAreRefusedUnchanged() {
+    var c = Caller(CallHost())
+    let root = c.root()
+    let node = create(&c, root, "m").result0
+    let file = open(&c, node, mode: 3).result0
+
+    func refused(_ number: UInt64, _ arguments: [UInt64], line: UInt = #line) {
+      c.key += 1
+      XCTAssertEqual(c.call(number, arguments + [c.port, c.key]).status, status(1), line: line)
+      XCTAssertNil(c.take(), "a refused call posts no completion", line: line)
+    }
+
+    // LockMode is Shared or Exclusive: another value is malformed input,
+    // never a silent shared lock, and it locks nothing.
+    refused(TarwinCall.fileLock, [file, 0, 100, 2])
+    XCTAssertEqual(c.submit(TarwinCall.fileLock, [file, 0, 100, 1]).error, 0)
+    XCTAssertEqual(c.call(TarwinCall.fileUnlock, [file, 0, 100]).status, 0)
+
+    // SyncOptions is Data or All; both spell TRFS's one flush, 2 spells none.
+    refused(TarwinCall.fileSync, [file, 2])
+    XCTAssertEqual(c.submit(TarwinCall.fileSync, [file, 0]).error, 0)
+    XCTAssertEqual(c.submit(TarwinCall.fileSync, [file, 1]).error, 0)
+
+    // CreateKind is File or Directory; CreateOptions bits end at OpenExisting
+    // and the Exclusive+OpenExisting combination is refused with them.
+    let bad = c.put("bad", at: 0)
+    refused(TarwinCall.nodeCreate, [root, bad, 3, 2, 0, all])
+    refused(TarwinCall.nodeCreate, [root, bad, 3, 0, 4, all])
+    refused(TarwinCall.nodeCreate, [root, bad, 3, 1, 4, all])
+    refused(TarwinCall.nodeCreate, [root, bad, 3, 0, 3, all])
+    XCTAssertEqual(lookup(&c, root, "bad").error, 20)
+    let made = c.submit(TarwinCall.nodeCreate, [root, bad, 3, 1, 0, all])
+    XCTAssertEqual(made.error, 0)
+    XCTAssertEqual(c.submit(TarwinCall.nodeInfo, [made.result0, c.address(8192), 128]).error, 0)
+    XCTAssertEqual(load(c, 8192, as: UInt32.self), 1, "a valid directory kind still creates")
+
+    // DeleteOptions bits end at Permanent. A deletion with bits outside the
+    // flags removes nothing; the Permanent bit is ignored exactly as before.
+    _ = create(&c, root, "victim")
+    let at = c.put("victim", at: 0)
+    refused(TarwinCall.nodeDelete, [root, at, 6, 4])
+    XCTAssertEqual(lookup(&c, root, "victim").error, 0)
+    XCTAssertEqual(c.submit(TarwinCall.nodeDelete, [root, at, 6, 2]).error, 0)
+    XCTAssertEqual(lookup(&c, root, "victim").error, 20)
+
+    // Allocate options end at their flags and a clone never has its source
+    // for a destination: both are refused before the file is touched.
+    let text = Array("copy me".utf8)
+    XCTAssertEqual(write(&c, file, text, at: 0).error, 0)
+    refused(TarwinCall.fileAllocate, [file, 0, 1, 4])
+    refused(TarwinCall.fileClone, [file, file])
+    XCTAssertEqual(c.submit(TarwinCall.fileAllocate, [file, 0, 1, 0]).error, 0)
+    let copy = open(&c, create(&c, root, "copy").result0, mode: 3).result0
+    XCTAssertEqual(c.submit(TarwinCall.fileClone, [copy, file]).error, 0)
+    XCTAssertEqual(read(&c, copy, 7, at: 0).1, text)
+
+    // RenameOptions bits end at Exchange: a mode with wider bits is malformed
+    // input exactly as the Replace+Exchange combination is, and neither moves
+    // anything.
+    _ = create(&c, root, "from")
+    _ = create(&c, root, "to")
+    let old = c.put("from", at: 0), new = c.put("to", at: 512)
+    refused(TarwinCall.nodeRename, [root, old, 4, root, new, 2, 4])
+    refused(TarwinCall.nodeRename, [root, old, 4, root, new, 2, 3])
+    XCTAssertEqual(lookup(&c, root, "from").error, 0, "nothing moved")
+    XCTAssertEqual(
+      c.submit(TarwinCall.nodeRename, [root, old, 4, root, new, 2, 1]).error, 0)
+    XCTAssertEqual(lookup(&c, root, "from").error, 20)
+    XCTAssertEqual(lookup(&c, root, "to").error, 0)
+  }
+
+  /// The providers refuse open modes outside their bits or with no access
+  /// bit, watch masks outside their bits or with no event class, and scatter
+  /// lists beyond the entry cap or outside user memory — all synchronously,
+  /// before anything is submitted, minted or written.
+  func testOpenModesWatchMasksAndScatterListsAreRefusedUnchanged() {
+    var c = Caller(CallHost())
+    let root = c.root()
+    let node = create(&c, root, "m").result0
+
+    // OpenMode is bits 0-5 with at least one access bit in bits 0-3: zero,
+    // a flag bit alone and a bit past bit 5 are all malformed input.
+    func refusedOpen(_ mode: UInt64, line: UInt = #line) {
+      c.key += 1
+      XCTAssertEqual(
+        c.call(TarwinCall.fileOpen, [node, mode, c.port, c.key]).status, status(1), line: line)
+      XCTAssertNil(c.take(), "a refused open posts no completion", line: line)
+    }
+    refusedOpen(0)
+    refusedOpen(0x10)
+    refusedOpen(0x40)
+    XCTAssertEqual(open(&c, node, mode: 1).error, 0, "a valid mode still opens")
+
+    // WatchMask is event classes in bits 0-4 plus Recursive at bit 8: empty,
+    // Recursive alone and a wider bit are all malformed input. The call
+    // completes inline, so a refusal mints nothing at all.
+    XCTAssertEqual(c.call(TarwinCall.nodeWatch, [node, 0]).status, status(1))
+    XCTAssertEqual(c.call(TarwinCall.nodeWatch, [node, 0x100]).status, status(1))
+    XCTAssertEqual(c.call(TarwinCall.nodeWatch, [node, 0x200]).status, status(1))
+    let watch = c.call(TarwinCall.nodeWatch, [node, 0x04])
+    XCTAssertEqual(watch.status, 0)
+    XCTAssertTrue(c.close(watch.first))
+
+    // A scatter list is at most 1024 entries and itself inside user memory:
+    // past the cap or outside the range is malformed input, and nothing is
+    // submitted either way.
+    let file = open(&c, node, mode: 3).result0
+    func refusedWrite(_ list: UInt64, _ count: UInt64, line: UInt = #line) {
+      c.key += 1
+      XCTAssertEqual(
+        c.call(TarwinCall.fileWrite, [file, 0, list, count, c.port, c.key]).status,
+        status(1), line: line)
+      XCTAssertNil(c.take(), "a refused write posts no completion", line: line)
+    }
+    refusedWrite(2048, 1025)
+    refusedWrite(0x2_0000_0000, 1)
+    refusedWrite(0, 1)
+    XCTAssertEqual(c.submit(TarwinCall.nodeInfo, [node, c.address(8192), 128]).error, 0)
+    XCTAssertEqual(load(c, 8200, as: UInt64.self), 0, "no byte landed anywhere")
+    XCTAssertEqual(write(&c, file, Array("ok".utf8), at: 0).error, 0)
+    XCTAssertEqual(read(&c, file, 2, at: 0).1, Array("ok".utf8))
+  }
 }

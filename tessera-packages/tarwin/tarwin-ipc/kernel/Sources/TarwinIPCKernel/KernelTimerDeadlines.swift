@@ -1,3 +1,4 @@
+import Synchronization
 import TarwinTime
 import TarwinTimeDeep
 
@@ -111,6 +112,145 @@ public struct KernelTimerDeadlinePosts: ~Copyable, @unchecked Sendable {
   }
 }
 
+/// What a timer-shard deadline hook did to the lane-worker scheduler.
+/// `.carried` means the change is already represented by an outstanding post
+/// or running worker, so scheduling nothing is exact rather than loss.
+public enum KernelTimerDeadlineHookPost: Equatable, Sendable {
+  /// The post newly appeared and this CPU owns the shard now; schedule its
+  /// serialized lane worker.
+  case schedule(cpu: UInt32)
+  /// The shard's signal was already posted or owned by a worker.
+  case carried
+  /// The post newly appeared but the composition has not assigned the shard
+  /// to an online lane. The assignment or migration path must schedule the
+  /// destination worker once when it installs an owner; migration does so
+  /// unconditionally, as documented on the assignment table.
+  case noOwner
+  /// The shard is outside the pinned timer space.
+  case invalid
+}
+
+/// The machine's fixed shard-to-lane assignment table for timer deadline
+/// posts. `KernelTimerDeadlinePosts` knows only signal coalescing; this table
+/// is the other half a machine hook needs in order to choose the CPU whose
+/// serialized deep-timer lane worker must run. It deliberately contains no
+/// source keys: registration ownership stays in routers, while this atomic
+/// routing evidence can be read under caller locks after `post` succeeds.
+///
+/// Entries begin unassigned. Boot assigns each shard when it registers that
+/// shard's router in the initial lane. CPU offline replaces an entry only
+/// after the rendezvous has successfully moved the registration, then
+/// schedules the destination lane worker once even if no hook answered
+/// `.schedule` for it. That unconditional bounded kick is part of the
+/// migration protocol: a post can cross the window in which hooks still read
+/// the retired owner, and the destination worker's authoritative shard read
+/// subsumes it. The registration move's double publication covers arming
+/// already present at the move; later posts are either routed to the new
+/// owner or carried by that kick.
+@safe
+public struct KernelTimerDeadlineLaneAssignments: ~Copyable, @unchecked Sendable {
+  private let owners: ChannelSlab<Atomic<UInt32>>
+
+  /// The number of shard entries, exactly the timer space's shard count in a
+  /// valid composition.
+  public var count: Int { owners.count }
+
+  /// `storage` is pinned and reached only through this value until the
+  /// kernel's timer space is gone. It may be uninitialized; every element is
+  /// initialized here to the unassigned owner. The count must exactly match
+  /// the pinned timer space's shard count.
+  // Invariant: the caller's promise above, taken once; `timers` is the pinned
+  // kernel timer space the entries describe.
+  @_semantics("tarwin.context.any")
+  public init?(
+    storage: UnsafeMutableBufferPointer<Atomic<UInt32>>,
+    timers: UnsafePointer<KernelTimerSpace>
+  ) {
+    let shardCount = unsafe timers.pointee.shardCount
+    guard let owners = unsafe ChannelSlab(storage), owners.count == shardCount else { return nil }
+    self.owners = owners
+    for index in 0..<owners.count {
+      owners.initialize(index, to: Atomic<UInt32>(.max))
+    }
+  }
+
+  /// The online CPU currently assigned to `shard`, nil when the shard is
+  /// invalid or has no lane owner. The answer is routing evidence at one
+  /// atomic instant; the posting protocol above is what makes migration safe.
+  // Invariant: the initializer's pinned-storage promise.
+  @_semantics("tarwin.context.any")
+  public borrowing func owner(of shard: Int) -> UInt32? {
+    guard shard >= 0, shard < owners.count else { return nil }
+    let cpu = owners[shard].load(ordering: .acquiring)
+    guard cpu != .max else { return nil }
+    return cpu
+  }
+
+  /// Assign `shard` to `cpu`, or make it unassigned when `cpu` is nil.
+  /// Registration movement itself belongs to `KernelTimerDeadlineRouter`;
+  /// this store is only worker routing. During CPU-offline migration the
+  /// replacement owner is stored only after `moveToLane` has succeeded, so a
+  /// hook that reads the destination cannot reach a lane before the
+  /// registration exists there; the rendezvous then schedules the destination
+  /// worker once whether or not a concurrent hook routed there. False means
+  /// the shard is outside the table or the CPU is `UInt32.max`, the fixed
+  /// unassigned sentinel.
+  // Invariant: the caller serializes assignment changes with the lane
+  // registration move they describe. Hook readers are atomic and never mutate.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public borrowing func assign(shard: Int, cpu: UInt32?) -> Bool {
+    guard shard >= 0, shard < owners.count else { return false }
+    if let cpu {
+      guard cpu != .max else { return false }
+      owners[shard].store(cpu, ordering: .releasing)
+    } else {
+      owners[shard].store(.max, ordering: .releasing)
+    }
+    return true
+  }
+
+  /// The complete machine-hook half of a deadline change: coalesce the post
+  /// and, only when this is the newly appearing post, answer which lane owner
+  /// must be scheduled. The machine performs no scan, stores no stale
+  /// deadline value and never invokes a lane under the caller locks that
+  /// raised the hook.
+  // Invariant: `posts` is the pinned posting table for the same timer space.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public borrowing func postForHook(
+    shard: Int, posts: borrowing KernelTimerDeadlinePosts
+  ) -> KernelTimerDeadlineHookPost {
+    guard shard >= 0, shard < owners.count else { return .invalid }
+    guard posts.post(shard: shard) else { return .carried }
+    guard let cpu = owner(of: shard) else { return .noOwner }
+    return .schedule(cpu: cpu)
+  }
+}
+
+/// Copyable shard/source routing evidence for one timer-shard registration
+/// currently assigned to a deep lane. Unlike the noncopyable router that owns
+/// registration operations, this value is only a fixed-storage index record:
+/// a composition may keep per-lane arrays of these records, rewrite them in a
+/// CPU-offline rendezvous and scan them during system-resume republication.
+/// A stale record cannot republish a moved registration because its key fails
+/// the destination lane's live-registration check.
+public struct KernelTimerDeadlineLaneSource: Equatable, Sendable {
+  /// The timer-object shard whose atomic head is published.
+  public let shard: Int
+  /// The stable diagnostic token the registration must still carry.
+  public let token: UInt64
+  /// The shard's live registration in the lane this record is for.
+  public let source: DeepDeadlineKey
+
+  @_semantics("tarwin.context.any")
+  public init(shard: Int, token: UInt64, source: DeepDeadlineKey) {
+    self.shard = shard
+    self.token = token
+    self.source = source
+  }
+}
+
 /// One timer shard's registration and split-interrupt routing in the deep
 /// per-CPU lane that currently owns it. Boot makes one beside that lane,
 /// with a stable nonzero diagnostic token distinct from every other source
@@ -135,6 +275,14 @@ public struct KernelTimerDeadlineRouter: ~Copyable, @unchecked Sendable {
   public private(set) var source: DeepDeadlineKey
   /// The stable diagnostic token every registration of this shard uses.
   public let token: UInt64
+
+  /// Copyable routing evidence for fixed per-lane assignment storage. The
+  /// value is a snapshot for the composition's serialized lane management;
+  /// CPU-offline migration must replace it when `moveToLane` replaces `source`.
+  @_semantics("tarwin.context.any")
+  public var laneSource: KernelTimerDeadlineLaneSource {
+    KernelTimerDeadlineLaneSource(shard: shard, token: token, source: source)
+  }
 
   /// Register `shard` in `lane`. Nil means the token is zero, the shard is
   /// outside the pinned timer space, or the lane cannot take another source.
@@ -417,6 +565,92 @@ public func programKernelTimerDeadline<Hardware: DeepDeadlineTimerHardware>(
     source,
     publication: kernelTimerDeepDeadlinePublication(deadline),
     clock: clock, hardware: &hardware)
+}
+
+/// Exact evidence of one system-resume republication pass over the timer
+/// shard sources of a deep lane. `sources` is the fixed number of source
+/// records the composition owns in that lane, `republished` the number whose
+/// current shard head was written to the center, and `comparator` the one
+/// final architectural-timer decision made from the whole post-resume center.
+public struct KernelTimerDeadlineResumePass: Equatable, Sendable {
+  public let sources: Int
+  public let republished: Int
+  public let comparator: DeepTicklessUpdate
+
+  @_semantics("tarwin.context.any")
+  public init(sources: Int, republished: Int, comparator: DeepTicklessUpdate) {
+    self.sources = sources
+    self.republished = republished
+    self.comparator = comparator
+  }
+}
+
+/// Republish every timer-shard source a composition owns in `lane` after a
+/// system sleep, then replan the lane's architectural comparator exactly
+/// once. This is the multi-source form of the rule at the top of this file:
+/// `KernelTimerSpace.systemSlept(for:)` changes every shard outside the
+/// ordinary hook path, so posting one signal a shard would only recreate the
+/// pre-sleep edge-work queue. Resume instead reads each shard's authoritative
+/// post-sleep head directly.
+///
+/// `sources` is pinned fixed storage of the shard/source records currently
+/// assigned to this lane, normally one shard for its CPU plus any shards
+/// CPU-offline migration moved here. The records are copyable precisely so a
+/// rendezvous can rebuild this assignment array without moving the
+/// noncopyable routers that perform registration operations. This is not a
+/// scan of the timer space: shards owned by other lanes must not appear, and
+/// a lane with no migrated or same-indexed shard passes an empty buffer.
+/// Every registration is validated before the first publication. Nil means a
+/// record is not a live Monotonic registration of this lane, its diagnostic
+/// token is zero or does not match the registration, or its shard is outside
+/// the timer space; because validation is a separate bounded pass,
+/// that refusal leaves both the center and the comparator untouched. After
+/// validation the lane serialization excludes unregistration, so the
+/// publication pass cannot partially fail in a correct composition.
+///
+/// The comparator is deliberately not written once per shard. Publications
+/// only mutate center state; one final replan then sees the complete
+/// post-resume center, including a Boot timer made due by the accumulated
+/// sleep offset. The cost is two bounded passes over the fixed source-record
+/// buffer plus one comparator replan, never the number of armed timer objects.
+// Invariant: called on the lane's owning CPU under its serialization, after
+// `KernelTimerSpace.systemSlept(for:)` has completed and before the lane is
+// relied on again. `sources` is pinned initialized storage whose every record
+// belongs to this lane; `hardware` is this lane's comparator and `timers` is
+// pinned kernel storage. No handle-table, port or timer-shard lock is held.
+@_semantics("tarwin.context.any")
+@discardableResult
+public func reprogramKernelTimerDeadlineLaneAfterSleep<Hardware: DeepDeadlineTimerHardware>(
+  lane: inout DeepTimerLane,
+  sources: UnsafeBufferPointer<KernelTimerDeadlineLaneSource>,
+  timers: UnsafePointer<KernelTimerSpace>, clock: SystemClocks,
+  hardware: inout Hardware
+) -> KernelTimerDeadlineResumePass? {
+  let shardCount = unsafe timers.pointee.shardCount
+  for index in 0..<sources.count {
+    guard let record = unsafe sources.baseAddress?.advanced(by: index) else { return nil }
+    let source = unsafe record.pointee.source
+    let token = unsafe record.pointee.token
+    let shard = unsafe record.pointee.shard
+    guard lane.deadlineSourceDomain(source) == .monotonic,
+      lane.deadlineSourceToken(source) == token,
+      token != 0, shard >= 0, shard < shardCount
+    else { return nil }
+  }
+
+  var republished = 0
+  for index in 0..<sources.count {
+    let record = unsafe sources.baseAddress!.advanced(by: index)
+    let source = unsafe record.pointee.source
+    let shard = unsafe record.pointee.shard
+    guard unsafe publishKernelTimerDeadline(
+      lane: &lane, source: source, timers: timers, shard: shard)
+    else { return nil }
+    republished += 1
+  }
+  let comparator = lane.replanComparator(clock: clock, hardware: &hardware)
+  return KernelTimerDeadlineResumePass(
+    sources: sources.count, republished: republished, comparator: comparator)
 }
 
 /// Whether the pre-drain comparator-interrupt root is both this timer shard's

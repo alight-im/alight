@@ -19,16 +19,29 @@ public struct DebugNetworkConfiguration: Sendable, Equatable {
   /// the endpoint does not pretend a fixed value is random.
   public let initialSequence: UInt32
   public let retransmitNanoseconds: UInt64
+  /// Minimum interval between emitted ICMP destination-unreachable errors.
+  /// The first validated error is emitted immediately; zero deliberately
+  /// disables rate limiting. Echo replies are mandatory host service, not
+  /// errors, and are not charged against this interval.
+  public let icmpErrorNanoseconds: UInt64
+  /// Maximum age of one partially reassembled IPv4 datagram. The cache has
+  /// one fixed slot, so later fragments must not be able to extend the first
+  /// fragment's deadline indefinitely.
+  public let fragmentReassemblyNanoseconds: UInt64
 
   public init(
     localMAC: DebugMacAddress, localIPv4: UInt32, port: UInt16,
-    initialSequence: UInt32, retransmitNanoseconds: UInt64 = 200_000_000
+    initialSequence: UInt32, retransmitNanoseconds: UInt64 = 200_000_000,
+    icmpErrorNanoseconds: UInt64 = 1_000_000_000,
+    fragmentReassemblyNanoseconds: UInt64 = 15_000_000_000
   ) {
     self.localMAC = localMAC
     self.localIPv4 = localIPv4
     self.port = port
     self.initialSequence = initialSequence
     self.retransmitNanoseconds = retransmitNanoseconds
+    self.icmpErrorNanoseconds = icmpErrorNanoseconds
+    self.fragmentReassemblyNanoseconds = fragmentReassemblyNanoseconds
   }
 }
 
@@ -107,6 +120,22 @@ public struct DebugNetworkEndpoint: ~Copyable {
   private var finPending = false
   private var peerInputClosed = false
   private var disconnectReported = false
+  private var icmpErrorAt: UInt64 = 0
+  private var icmpErrorEmitted = false
+
+  private var fragmentActive = false
+  private var fragmentSource: UInt32 = 0
+  private var fragmentDestination: UInt32 = 0
+  private var fragmentProto: UInt8 = 0
+  private var fragmentIdentification: UInt16 = 0
+  private var fragmentStartedAt: UInt64 = 0
+  private var fragmentHeaderBytes: UInt64 = 0
+  private var fragmentPayloadEnd: UInt64 = 0
+  private var fragmentEndKnown = false
+  private var fragmentHeader = InlineArray<60, UInt8>(repeating: 0)
+  private var fragmentPayload = InlineArray<2_048, UInt8>(repeating: 0)
+  private var fragmentCoverage = InlineArray<32, UInt8>(repeating: 0)
+  private var fragmentWire = InlineArray<2_108, UInt8>(repeating: 0)
 
   private var inFlightFrame = InlineArray<1514, UInt8>(repeating: 0)
   private var inFlightFrameBytes: UInt64 = 0
@@ -266,6 +295,195 @@ public struct DebugNetworkEndpoint: ~Copyable {
     inFlightZeroWindowProbe = false
   }
 
+  private func fragmentCovered(_ unit: UInt64) -> Bool {
+    fragmentCoverage[Int(unit / 8)] & (UInt8(1) << UInt8(unit & 7)) != 0
+  }
+
+  private mutating func coverFragment(_ unit: UInt64) {
+    fragmentCoverage[Int(unit / 8)] |= UInt8(1) << UInt8(unit & 7)
+  }
+
+  private mutating func clearFragmentCache() {
+    fragmentActive = false
+    fragmentSource = 0
+    fragmentDestination = 0
+    fragmentProto = 0
+    fragmentIdentification = 0
+    fragmentStartedAt = 0
+    fragmentHeaderBytes = 0
+    fragmentPayloadEnd = 0
+    fragmentEndKnown = false
+    fragmentCoverage = InlineArray<32, UInt8>(repeating: 0)
+  }
+
+  /// Add one validated IPv4 fragment to the single fixed reassembly slot.
+  /// The slot is keyed by the RFC 791 datagram tuple (source, destination,
+  /// protocol and identification); one slot is sufficient for this polled
+  /// endpoint and bounds worst-case memory exactly. Out-of-order pieces are
+  /// accepted, exact retransmissions are ignored, overlapping but different
+  /// bytes or contradictory final lengths fail closed by discarding the whole
+  /// datagram, and the deadline runs from the first piece rather than being
+  /// renewed by later pieces. On completion `fragmentWire` contains one
+  /// canonical unfragmented IPv4 datagram whose total length and header
+  /// checksum describe the reassembled payload.
+  private mutating func receiveIPv4Fragment(
+    ethernet: DebugEthernetFrame,
+    ipv4: DebugIPv4Packet,
+    byte: (UInt64) -> UInt8,
+    now: UInt64
+  ) -> DebugIPv4Packet? {
+    if fragmentActive,
+      now &- fragmentStartedAt >= configuration.fragmentReassemblyNanoseconds
+    { clearFragmentCache() }
+
+    let matches = fragmentActive && fragmentSource == ipv4.source
+      && fragmentDestination == ipv4.destination && fragmentProto == ipv4.proto
+      && fragmentIdentification == ipv4.identification
+    if !matches {
+      fragmentActive = true
+      fragmentSource = ipv4.source
+      fragmentDestination = ipv4.destination
+      fragmentProto = ipv4.proto
+      fragmentIdentification = ipv4.identification
+      fragmentStartedAt = now
+      fragmentHeaderBytes = 0
+      fragmentPayloadEnd = 0
+      fragmentEndKnown = false
+      fragmentCoverage = InlineArray<32, UInt8>(repeating: 0)
+    }
+
+    let end = ipv4.fragmentOffset + ipv4.payloadBytes
+    guard end <= 2_048 else {
+      clearFragmentCache()
+      return nil
+    }
+    if !ipv4.moreFragments {
+      if fragmentEndKnown, fragmentPayloadEnd != end {
+        clearFragmentCache()
+        return nil
+      }
+    }
+
+    let firstUnit = ipv4.fragmentOffset / 8
+    let unitCount = (ipv4.payloadBytes + 7) / 8
+    var overlap = false
+    var fullyCovered = ipv4.payloadBytes != 0
+    var unit: UInt64 = 0
+    while unit < unitCount {
+      let covered = fragmentCovered(firstUnit + unit)
+      overlap = overlap || covered
+      fullyCovered = fullyCovered && covered
+      unit += 1
+    }
+
+    if overlap {
+      // Network duplication can retransmit exactly the same piece. That is
+      // harmless only when every overlapping byte is identical; partial or
+      // contradictory overlap has no safe byte-order interpretation.
+      guard fullyCovered else {
+        clearFragmentCache()
+        return nil
+      }
+      var equal = true
+      var index: UInt64 = 0
+      while index < ipv4.payloadBytes {
+        if fragmentPayload[Int(ipv4.fragmentOffset + index)]
+          != byte(ethernet.payloadOffset + ipv4.payloadOffset + index)
+        {
+          equal = false
+          break
+        }
+        index += 1
+      }
+      if ipv4.fragmentOffset == 0 {
+        index = 0
+        while index < ipv4.headerBytes {
+          if fragmentHeaderBytes != ipv4.headerBytes
+            || fragmentHeader[Int(index)] != byte(ethernet.payloadOffset + index)
+          {
+            equal = false
+            break
+          }
+          index += 1
+        }
+      }
+      if !equal { clearFragmentCache() }
+      return nil
+    }
+
+    if ipv4.fragmentOffset == 0 {
+      var index: UInt64 = 0
+      while index < ipv4.headerBytes {
+        fragmentHeader[Int(index)] = byte(ethernet.payloadOffset + index)
+        index += 1
+      }
+      fragmentHeaderBytes = ipv4.headerBytes
+    }
+    var index: UInt64 = 0
+    while index < ipv4.payloadBytes {
+      fragmentPayload[Int(ipv4.fragmentOffset + index)] =
+        byte(ethernet.payloadOffset + ipv4.payloadOffset + index)
+      index += 1
+    }
+    unit = 0
+    while unit < unitCount {
+      coverFragment(firstUnit + unit)
+      unit += 1
+    }
+    if !ipv4.moreFragments {
+      fragmentPayloadEnd = end
+      fragmentEndKnown = true
+    }
+
+    guard fragmentHeaderBytes != 0, fragmentEndKnown else { return nil }
+    let neededUnits = (fragmentPayloadEnd + 7) / 8
+    unit = 0
+    while unit < neededUnits {
+      guard fragmentCovered(unit) else { return nil }
+      unit += 1
+    }
+    // Bytes beyond the final end cannot be part of the same datagram. They
+    // indicate contradictory sender fragmentation rather than extra evidence.
+    while unit < 256 {
+      if fragmentCovered(unit) {
+        clearFragmentCache()
+        return nil
+      }
+      unit += 1
+    }
+
+    var headerIndex: UInt64 = 0
+    while headerIndex < fragmentHeaderBytes {
+      fragmentWire[Int(headerIndex)] = fragmentHeader[Int(headerIndex)]
+      headerIndex += 1
+    }
+    let total = fragmentHeaderBytes + fragmentPayloadEnd
+    fragmentWire[2] = UInt8(total >> 8)
+    fragmentWire[3] = UInt8(total & 0xff)
+    fragmentWire[6] = 0
+    fragmentWire[7] = 0
+    fragmentWire[10] = 0
+    fragmentWire[11] = 0
+    let checksum = debugInternetChecksum(bytes: fragmentHeaderBytes) {
+      fragmentWire[Int($0)]
+    }
+    fragmentWire[10] = UInt8(checksum >> 8)
+    fragmentWire[11] = UInt8(checksum & 0xff)
+    index = 0
+    while index < fragmentPayloadEnd {
+      fragmentWire[Int(fragmentHeaderBytes + index)] = fragmentPayload[Int(index)]
+      index += 1
+    }
+
+    let assembled = DebugIPv4Packet(
+      source: fragmentSource, destination: fragmentDestination, proto: fragmentProto,
+      identification: fragmentIdentification, timeToLive: fragmentHeader[8],
+      headerBytes: fragmentHeaderBytes, payloadOffset: fragmentHeaderBytes,
+      payloadBytes: fragmentPayloadEnd, fragmentOffset: 0, moreFragments: false)
+    clearFragmentCache()
+    return assembled
+  }
+
   private mutating func receiveArp(
     ethernet: DebugEthernetFrame,
     byte: (UInt64) -> UInt8,
@@ -338,6 +556,23 @@ public struct DebugNetworkEndpoint: ~Copyable {
     emitFrame(max(14 + 20 + 8 + echo.dataBytes, 60)) { frame[Int($0)] }
   }
 
+  /// Admit one ICMP error emission under the endpoint-wide rate limit. RFC
+  /// 1122 requires errors to be rate limited; the stopped machine has no
+  /// timer wheel or peer-table allocation here, so one fixed token applies
+  /// across error kinds and peers. Only a validated error consumes the token:
+  /// malformed input, echo service and TCP resets are not ICMP errors. The
+  /// state deliberately survives connection reset because it is network-layer
+  /// behavior, not connection state. Wrapping subtraction follows the same
+  /// monotonic nanosecond clock as retransmission.
+  private mutating func admitICMPError(now: UInt64) -> Bool {
+    if icmpErrorEmitted,
+      now &- icmpErrorAt < configuration.icmpErrorNanoseconds
+    { return false }
+    icmpErrorEmitted = true
+    icmpErrorAt = now
+    return true
+  }
+
   /// Emit one bounded IPv4 destination-unreachable refusal. RFC 792's quote
   /// is the original IPv4 header and the first sixty-four bits of its payload;
   /// a shorter proven payload contributes all its bytes. Variable IPv4 options
@@ -345,13 +580,15 @@ public struct DebugNetworkEndpoint: ~Copyable {
   /// link tuple and touches no TCP connection state. Exact unicast admission
   /// above supplies RFC 1122's broadcast and multicast error silence by
   /// construction.
-  private func sendIPv4Unreachable(
+  private mutating func sendIPv4Unreachable(
     code: UInt8,
     ethernet: DebugEthernetFrame,
     ipv4: DebugIPv4Packet,
     byte: (UInt64) -> UInt8,
+    now: UInt64,
     emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
   ) {
+    guard admitICMPError(now: now) else { return }
     let quotedBytes = ipv4.headerBytes + min(ipv4.payloadBytes, 8)
     var frame = InlineArray<128, UInt8>(repeating: 0)
     writeDebugEthernetHeader(
@@ -375,14 +612,16 @@ public struct DebugNetworkEndpoint: ~Copyable {
   /// is closed evidence. A validated UDP datagram always has the eight payload
   /// bytes RFC 792 asks the error quote to carry. A damaged datagram is not
   /// proof of closed-port input and remains silent.
-  private func sendUDPPortUnreachable(
+  private mutating func sendUDPPortUnreachable(
     ethernet: DebugEthernetFrame,
     ipv4: DebugIPv4Packet,
     byte: (UInt64) -> UInt8,
+    now: UInt64,
     emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
   ) {
     sendIPv4Unreachable(
-      code: 3, ethernet: ethernet, ipv4: ipv4, byte: byte, emitFrame: emitFrame)
+      code: 3, ethernet: ethernet, ipv4: ipv4, byte: byte, now: now,
+      emitFrame: emitFrame)
   }
 
   /// Emit RFC 9293's reset for TCP input that has no connection control
@@ -451,6 +690,47 @@ public struct DebugNetworkEndpoint: ~Copyable {
       debugNetworkUnicastIPv4(ipv4.source)
     else { return }
 
+    if ipv4.fragmented {
+      guard let assembled = receiveIPv4Fragment(
+        ethernet: ethernet, ipv4: ipv4, byte: byte, now: now)
+      else { return }
+      // The logical datagram begins at byte zero of the fixed reassembly
+      // wire. Its Ethernet evidence remains that of the completing fragment:
+      // link identity is path state rather than part of the IPv4 datagram
+      // tuple, and replies use the freshest path to the peer.
+      let wire = fragmentWire
+      let logicalEthernet = DebugEthernetFrame(
+        destination: ethernet.destination, source: ethernet.source,
+        etherType: ethernet.etherType, payloadOffset: 0,
+        payloadBytes: assembled.headerBytes + assembled.payloadBytes)
+      receiveIPv4Datagram(
+        ethernet: logicalEthernet, ipv4: assembled, byte: { wire[Int($0)] },
+        now: now, stream: &stream, connect: connect, disconnect: disconnect,
+        receiveByte: receiveByte, emitFrame: emitFrame)
+      return
+    }
+
+    receiveIPv4Datagram(
+      ethernet: ethernet, ipv4: ipv4, byte: byte, now: now, stream: &stream,
+      connect: connect, disconnect: disconnect, receiveByte: receiveByte,
+      emitFrame: emitFrame)
+  }
+
+  /// Process one complete unicast IPv4 datagram. `byte` is indexed exactly
+  /// like an Ethernet frame whose IPv4 payload begins at
+  /// `ethernet.payloadOffset`; reassembly passes a fixed logical wire rather
+  /// than re-exposing individual fragments to transport parsing.
+  private mutating func receiveIPv4Datagram(
+    ethernet: DebugEthernetFrame,
+    ipv4: DebugIPv4Packet,
+    byte: (UInt64) -> UInt8,
+    now: UInt64,
+    stream: inout DebugOutputBuffer,
+    connect: () -> Bool,
+    disconnect: () -> Void,
+    receiveByte: (UInt8, inout DebugOutputBuffer) -> Void,
+    emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
+  ) {
     if ipv4.proto == 1 {
       receiveICMPv4(ethernet: ethernet, ipv4: ipv4, byte: byte, emitFrame: emitFrame)
       return
@@ -466,7 +746,8 @@ public struct DebugNetworkEndpoint: ~Copyable {
         length: ipv4.payloadBytes, source: ipv4.source, destination: ipv4.destination,
         byte: { byte(ethernet.payloadOffset + ipv4.payloadOffset + $0) }) != nil
       else { return }
-      sendUDPPortUnreachable(ethernet: ethernet, ipv4: ipv4, byte: byte, emitFrame: emitFrame)
+      sendUDPPortUnreachable(
+        ethernet: ethernet, ipv4: ipv4, byte: byte, now: now, emitFrame: emitFrame)
       return
     }
 
@@ -477,7 +758,8 @@ public struct DebugNetworkEndpoint: ~Copyable {
       // the exact refusal; unlike malformed UDP there is no protocol payload
       // grammar here to validate before the refusal.
       sendIPv4Unreachable(
-        code: 2, ethernet: ethernet, ipv4: ipv4, byte: byte, emitFrame: emitFrame)
+        code: 2, ethernet: ethernet, ipv4: ipv4, byte: byte, now: now,
+        emitFrame: emitFrame)
       return
     }
 

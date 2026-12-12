@@ -2125,6 +2125,410 @@ import TarwinPower
     }
   }
 
+  /// The x64 legacy ACPI sleeping-state port over the validated PM1 control
+  /// entry, the fixed PM1 event blocks and the machine's optional fixed GPE
+  /// blocks. The port is deliberately narrower than the system-sleep
+  /// composition: it performs the fixed registers' exact port-I/O and MMIO
+  /// accesses, while `_TTS`/`_PTS`/`_WAK`, device quiescing, interrupt-controller
+  /// wake evidence and the decision to enter a state remain composition work.
+  ///
+  /// Construction joins evidence that the FADT carries separately and refuses
+  /// a control block that is also named as an event block: one hardware range
+  /// cannot be both the write that enters sleep and the status/enable pair
+  /// whose readback proves what happened. Every memory access is revalidated
+  /// against the machine's paging mode immediately before use, because the
+  /// discovery-time mapping evidence cannot know whether the kernel selected
+  /// four- or five-level paging. Entry preflights the control write and the
+  /// complete wake readback surface before the first access with an effect;
+  /// entering without that evidence would manufacture a transition whose
+  /// outcome or cause can never be known.
+  @safe public struct X64ACPILegacySleepPort: Sendable {
+    private let entry: X64ACPILegacySleepEntry
+    private let events: X64ACPIPM1EventBlocks
+    private let gpes: X64ACPICPEBlocks?
+    private let la57: Bool
+
+    public init?(
+      entry: X64ACPILegacySleepEntry,
+      events: X64ACPIPM1EventBlocks,
+      gpes: X64ACPICPEBlocks? = nil,
+      la57: Bool
+    ) {
+      guard !x64ACPIPM1SameBlock(entry.pm1a, events.pm1a) else { return nil }
+      if let pm1b = entry.pm1b {
+        guard !x64ACPIPM1SameBlock(pm1b, events.pm1a) else { return nil }
+      }
+      if let pm1b = events.pm1b {
+        guard !x64ACPIPM1SameBlock(entry.pm1a, pm1b) else { return nil }
+        if let controlB = entry.pm1b {
+          guard !x64ACPIPM1SameBlock(controlB, pm1b) else { return nil }
+        }
+      }
+      self.entry = entry
+      self.events = events
+      self.gpes = gpes
+      self.la57 = la57
+    }
+
+    @_semantics("tarwin.context.any")
+    private func portAt(_ port: UInt16, byteOffset: UInt16) -> UInt16? {
+      let address = UInt32(port) + UInt32(byteOffset)
+      guard address <= UInt32(UInt16.max) else { return nil }
+      return UInt16(address)
+    }
+
+    @_semantics("tarwin.context.any")
+    private func mappedAt(_ mapped: UInt64, byteOffset: UInt16) -> UInt64? {
+      let (address, overflow) = mapped.addingReportingOverflow(UInt64(byteOffset))
+      return overflow ? nil : address
+    }
+
+    /// Whether one byte of a fixed register block can be accessed. GPE
+    /// registers are byte wide, so this is their access form regardless of
+    /// the block base's firmware access granularity evidence.
+    @_semantics("tarwin.context.any")
+    private func byteAccessValid(
+      _ access: X64ACPILegacyControlAccess, byteOffset: UInt16
+    ) -> Bool {
+      switch access {
+      case .port(let port, _):
+        guard let address = portAt(port, byteOffset: byteOffset) else { return false }
+        return x64PortAccessValid(address, width: 1)
+      case .memory(_, let mapped, _):
+        guard let address = mappedAt(mapped, byteOffset: byteOffset) else { return false }
+        return x64MMIOAccessValid(address, width: 1, la57: la57)
+      }
+    }
+
+    /// Whether one naturally aligned 16-bit access can be performed at a
+    /// fixed-block byte offset in the machine's actual paging mode.
+    @_semantics("tarwin.context.any")
+    private func wordAccessValid(
+      _ access: X64ACPILegacyControlAccess, byteOffset: UInt16
+    ) -> Bool {
+      switch access {
+      case .port(let port, _):
+        guard let address = portAt(port, byteOffset: byteOffset) else { return false }
+        return x64PortAccessValid(address, width: 2)
+      case .memory(_, let mapped, _):
+        guard let address = mappedAt(mapped, byteOffset: byteOffset) else { return false }
+        return x64MMIOAccessValid(address, width: 2, la57: la57)
+      }
+    }
+
+    /// Whether the complete 16-bit PM1 register at `byteOffset` can be
+    /// accessed in the block's firmware-selected byte or word form.
+    @_semantics("tarwin.context.any")
+    private func pm1AccessValid(
+      _ access: X64ACPILegacyControlAccess, byteOffset: UInt8
+    ) -> Bool {
+      let offset = UInt16(byteOffset)
+      let accessBytes: UInt8
+      switch access {
+      case .port(_, let bytes): accessBytes = bytes
+      case .memory(_, _, let bytes): accessBytes = bytes
+      }
+      if accessBytes == 1 {
+        return byteAccessValid(access, byteOffset: offset)
+          && byteAccessValid(access, byteOffset: offset + 1)
+      }
+      return wordAccessValid(access, byteOffset: offset)
+    }
+
+    @_semantics("tarwin.context.any")
+    private func readByte(
+      _ access: X64ACPILegacyControlAccess, byteOffset: UInt16
+    ) -> UInt8? {
+      guard byteAccessValid(access, byteOffset: byteOffset) else { return nil }
+      switch access {
+      case .port(let port, _):
+        guard let address = portAt(port, byteOffset: byteOffset) else { return nil }
+        return x64PortRead8(address)
+      case .memory(_, let mapped, _):
+        guard let address = mappedAt(mapped, byteOffset: byteOffset) else { return nil }
+        return x64MMIORead8(address: address, la57: la57)
+      }
+    }
+
+    @_semantics("tarwin.context.any")
+    @discardableResult
+    private func writeByte(
+      _ access: X64ACPILegacyControlAccess, byteOffset: UInt16, value: UInt8
+    ) -> Bool {
+      guard byteAccessValid(access, byteOffset: byteOffset) else { return false }
+      switch access {
+      case .port(let port, _):
+        guard let address = portAt(port, byteOffset: byteOffset) else { return false }
+        x64PortWrite8(address, value)
+        return true
+      case .memory(_, let mapped, _):
+        guard let address = mappedAt(mapped, byteOffset: byteOffset) else { return false }
+        return x64MMIOWrite8(address: address, value: value, la57: la57)
+      }
+    }
+
+    /// Read one 16-bit PM1 register. Firmware's byte form is exactly two
+    /// byte reads in ascending order because every bit of an event status or
+    /// enable register is significant; the control register is the separate
+    /// narrower case below.
+    @_semantics("tarwin.context.any")
+    private func readPM1Register(
+      _ access: X64ACPILegacyControlAccess, byteOffset: UInt8
+    ) -> UInt16? {
+      guard pm1AccessValid(access, byteOffset: byteOffset) else { return nil }
+      let offset = UInt16(byteOffset)
+      switch access {
+      case .port(let port, let accessBytes):
+        guard let address = portAt(port, byteOffset: offset) else { return nil }
+        if accessBytes == 1 {
+          guard let low = readByte(access, byteOffset: offset),
+            let high = readByte(access, byteOffset: offset + 1)
+          else { return nil }
+          return UInt16(low) | UInt16(high) << 8
+        }
+        return x64PortRead16(address)
+      case .memory(_, let mapped, let accessBytes):
+        if accessBytes == 1 {
+          guard let low = readByte(access, byteOffset: offset),
+            let high = readByte(access, byteOffset: offset + 1)
+          else { return nil }
+          return UInt16(low) | UInt16(high) << 8
+        }
+        guard let address = mappedAt(mapped, byteOffset: offset) else { return nil }
+        return x64MMIORead16(address: address, la57: la57)
+      }
+    }
+
+    /// Write one 16-bit PM1 event register. Byte form writes low then high
+    /// in ascending order; both accesses are prevalidated before either one,
+    /// so the ordering is deterministic without creating a partial write
+    /// failure path. Word form is one exact 16-bit access.
+    @_semantics("tarwin.context.any")
+    @discardableResult
+    private func writePM1Register(
+      _ access: X64ACPILegacyControlAccess, byteOffset: UInt8, value: UInt16
+    ) -> Bool {
+      guard pm1AccessValid(access, byteOffset: byteOffset) else { return false }
+      let offset = UInt16(byteOffset)
+      switch access {
+      case .port(let port, let accessBytes):
+        if accessBytes == 1 {
+          guard writeByte(access, byteOffset: offset, value: UInt8(truncatingIfNeeded: value)),
+            writeByte(access, byteOffset: offset + 1, value: UInt8(truncatingIfNeeded: value >> 8))
+          else { return false }
+          return true
+        }
+        guard let address = portAt(port, byteOffset: offset) else { return false }
+        return x64PortWrite16(address, value)
+      case .memory(_, let mapped, let accessBytes):
+        if accessBytes == 1 {
+          guard writeByte(access, byteOffset: offset, value: UInt8(truncatingIfNeeded: value)),
+            writeByte(access, byteOffset: offset + 1, value: UInt8(truncatingIfNeeded: value >> 8))
+          else { return false }
+          return true
+        }
+        guard let address = mappedAt(mapped, byteOffset: offset) else { return false }
+        return x64MMIOWrite16(address: address, value: value, la57: la57)
+      }
+    }
+
+    /// Whether the PM1 control access needed for entry is valid. In byte
+    /// form only the register's second byte is touched: SLP_TYP and SLP_EN
+    /// live there, while the low byte is neither read nor written merely to
+    /// satisfy an artificial wider access.
+    @_semantics("tarwin.context.any")
+    private func controlAccessValid(_ access: X64ACPILegacyControlAccess) -> Bool {
+      let accessBytes: UInt8
+      switch access {
+      case .port(_, let bytes): accessBytes = bytes
+      case .memory(_, _, let bytes): accessBytes = bytes
+      }
+      if accessBytes == 1 {
+        return byteAccessValid(access, byteOffset: 1)
+      }
+      return wordAccessValid(access, byteOffset: 0)
+    }
+
+    @_semantics("tarwin.context.any")
+    private func readControl(_ access: X64ACPILegacyControlAccess) -> UInt16? {
+      guard controlAccessValid(access) else { return nil }
+      let accessBytes: UInt8
+      switch access {
+      case .port(_, let bytes): accessBytes = bytes
+      case .memory(_, _, let bytes): accessBytes = bytes
+      }
+      if accessBytes == 1 {
+        return readByte(access, byteOffset: 1).map { UInt16($0) << 8 }
+      }
+      return readPM1Register(access, byteOffset: 0)
+    }
+
+    @_semantics("tarwin.context.any")
+    @discardableResult
+    private func writeControl(_ access: X64ACPILegacyControlAccess, value: UInt16) -> Bool {
+      guard controlAccessValid(access) else { return false }
+      let accessBytes: UInt8
+      switch access {
+      case .port(_, let bytes): accessBytes = bytes
+      case .memory(_, _, let bytes): accessBytes = bytes
+      }
+      if accessBytes == 1 {
+        return writeByte(access, byteOffset: 1, value: UInt8(truncatingIfNeeded: value >> 8))
+      }
+      return writePM1Register(access, byteOffset: 0, value: value)
+    }
+
+    @_semantics("tarwin.context.any")
+    private func pm1StatusAccessValid() -> Bool {
+      guard pm1AccessValid(events.pm1a, byteOffset: 0) else { return false }
+      if let pm1b = events.pm1b {
+        guard pm1AccessValid(pm1b, byteOffset: 0) else { return false }
+      }
+      return true
+    }
+
+    @_semantics("tarwin.context.any")
+    private func pm1EventAccessValid() -> Bool {
+      guard pm1StatusAccessValid(),
+        pm1AccessValid(events.pm1a, byteOffset: events.enableByteOffset)
+      else { return false }
+      if let pm1b = events.pm1b {
+        guard pm1AccessValid(pm1b, byteOffset: events.enableByteOffset) else { return false }
+      }
+      return true
+    }
+
+    @_semantics("tarwin.context.any")
+    private func gpeBlockAccessValid(_ block: X64ACPICPEBlock) -> Bool {
+      var index = UInt8(0)
+      while index < block.halfByteLength {
+        guard byteAccessValid(block.access, byteOffset: UInt16(index)),
+          byteAccessValid(
+            block.access,
+            byteOffset: UInt16(block.enableByteOffset) + UInt16(index))
+        else { return false }
+        index &+= 1
+      }
+      return true
+    }
+
+    @_semantics("tarwin.context.any")
+    private func gpeAccessValid() -> Bool {
+      guard let gpes else { return true }
+      if let gpe0 = gpes.gpe0 {
+        guard gpeBlockAccessValid(gpe0) else { return false }
+      }
+      if let gpe1 = gpes.gpe1 {
+        guard gpeBlockAccessValid(gpe1) else { return false }
+      }
+      return true
+    }
+
+    @_semantics("tarwin.context.any")
+    private func preparationAccessValid() -> Bool {
+      pm1EventAccessValid() && gpeAccessValid()
+    }
+
+    @_semantics("tarwin.context.any")
+    private func entryAccessValid() -> Bool {
+      guard controlAccessValid(entry.pm1a), pm1StatusAccessValid(), gpeAccessValid()
+      else { return false }
+      if let pm1b = entry.pm1b {
+        guard controlAccessValid(pm1b) else { return false }
+      }
+      return true
+    }
+
+    /// Perform one sleep entry's fixed-register wake preparation in the
+    /// exact order of `x64PrepareACPISleepWakes`: clear fixed GPE status,
+    /// program the total GPE arming, clear implemented sticky PM1 status
+    /// bits and program the support-masked PM1 enables. Nil means the write
+    /// surface was not completely accessible and no preparation write was
+    /// issued; a partial preparation is never a harmless preparation.
+    @_semantics("tarwin.context.any")
+    public func prepare(
+      arming: X64ACPIPM1SleepWakeArming,
+      timerSupport: Bool, globalSupport: Bool,
+      fixedPowerButtonSupport: Bool, fixedSleepButtonSupport: Bool,
+      rtcFixedStatusSupport: Bool, pciExpressWakeSupport: Bool,
+      armedGPE: (UInt16) -> Bool
+    ) -> X64ACPISleepWakePreparation? {
+      guard preparationAccessValid() else { return nil }
+      return x64PrepareACPISleepWakes(
+        pm1: events, arming: arming,
+        timerSupport: timerSupport, globalSupport: globalSupport,
+        fixedPowerButtonSupport: fixedPowerButtonSupport,
+        fixedSleepButtonSupport: fixedSleepButtonSupport,
+        rtcFixedStatusSupport: rtcFixedStatusSupport,
+        pciExpressWakeSupport: pciExpressWakeSupport,
+        gpes: gpes, armedGPE: armedGPE,
+        writePM1: { _ = writePM1Register($0, byteOffset: $1, value: $2) },
+        writeGPE: { _ = writeByte($0, byteOffset: UInt16($1), value: $2) })
+    }
+
+    /// Issue the legacy sleeping-state entry write in ACPI's PM1a-before-
+    /// PM1b order. False is a pre-effect refusal: the control accesses or
+    /// the readback evidence surface are not completely accessible, or a
+    /// described control partition's pre-write read produced no answer. True
+    /// means the point-of-no-return PM1a write was issued; the platform can
+    /// still refuse the state or wake immediately, so only the readback's
+    /// WAK_STS evidence says what happened.
+    @_semantics("tarwin.context.any")
+    public func enter() -> Bool {
+      guard entryAccessValid() else { return false }
+      return x64WriteACPILegacySleepEntry(
+        entry,
+        read: { readControl($0) },
+        write: { _ = writeControl($0, value: $1) })
+    }
+
+    /// Read the logical PM1 status word through both described partitions
+    /// and classify one resumed execution. Nothing is cleared: WAK_STS is
+    /// sticky evidence owned by the path that consumes the outcome.
+    @_semantics("tarwin.context.any")
+    public func wakeOutcome() -> X64ACPISleepOutcome {
+      x64ACPILegacySleepOutcome(
+        status: x64ReadACPIPM1EventStatus(
+          events,
+          read: { readPM1Register($0, byteOffset: $1) }))
+    }
+
+    /// Perform the complete fixed wake-cause readback: decode the logical
+    /// PM1 status word and scan the fixed GPE blocks for enabled-and-pending
+    /// events in ascending order, delivering each exact event number to
+    /// `gpeCause`. The readback clears nothing; consumed causes are cleared
+    /// through `clearStatus(bits:)` by the path that consumed them.
+    @_semantics("tarwin.context.any")
+    public func wakeCauses(gpeCause: (UInt16) -> Void) -> X64ACPIWakeReadback {
+      x64ReadACPIWakeCauses(
+        pm1: events, gpes: gpes,
+        readPM1: { readPM1Register($0, byteOffset: $1) },
+        readGPE: { readByte($0, byteOffset: UInt16($1)) },
+        gpeCause: gpeCause)
+    }
+
+    /// Clear implemented sticky PM1 status bits in every described
+    /// partition and return the exact masked value written. Nil means one
+    /// status access was invalid and no clear was issued. Bits outside the
+    /// implemented write-one-to-clear mask are dropped by the underlying
+    /// arithmetic before the first access.
+    @_semantics("tarwin.context.any")
+    public func clearStatus(bits: UInt16) -> UInt16? {
+      guard pm1StatusAccessValid() else { return nil }
+      return x64ClearACPIPM1EventStatus(
+        events, bits: bits,
+        write: { _ = writePM1Register($0, byteOffset: $1, value: $2) })
+    }
+
+    /// Clear WAK_STS after the outcome evidence has been consumed. The
+    /// returned value is exactly the one-bit clear written to both described
+    /// partitions; nil means no write was issued.
+    @_semantics("tarwin.context.any")
+    public func clearWakeStatus() -> UInt16? {
+      clearStatus(bits: x64acpiPM1WakeStatusBit)
+    }
+  }
+
   /// The x64 terminal-power port over the platform's validated ACPI terminal
   /// registers. `powerOff` is nil on a machine with no admitted S5 mechanism;
   /// `reset` is nil when the FADT has no valid reset register. System-memory

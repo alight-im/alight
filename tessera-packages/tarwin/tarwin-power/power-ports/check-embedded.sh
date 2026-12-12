@@ -11,8 +11,8 @@
 # `tests/Aarch64SystemPowerProbe` boots the PSCI terminal-power boundary and
 # `tests/Rv64SystemPowerProbe` boots the SBI terminal-power boundary and
 # `tests/X64SystemPowerProbe` boots the ACPI terminal-power boundary and
-# exercises the hardware-reduced sleeping-state port in passive memory and
-# serial-port scratch registers).
+# exercises the legacy and hardware-reduced sleeping-state ports in passive
+# memory and the hardware-reduced port through serial-port scratch registers).
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
@@ -50,7 +50,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
             port="ArmIdlePort ArmSystemPowerPort"
             compile_module TarwinArchAarch64 tarwin-arch-aarch64/Sources/TarwinArchAarch64 ;;
         x86_64-*)
-            port="X64IdlePort X64HaltIdlePort X64PerformancePort X64SystemPowerPort X64ACPIHardwareReducedSleepPort"
+            port="X64IdlePort X64HaltIdlePort X64PerformancePort X64SystemPowerPort X64ACPIHardwareReducedSleepPort X64ACPILegacySleepPort"
             compile_module TarwinArchX64 tarwin-arch-x64/Sources/TarwinArchX64 ;;
         riscv64-*)
             port="RvIdlePort RvPerformancePort RvSystemPowerPort"

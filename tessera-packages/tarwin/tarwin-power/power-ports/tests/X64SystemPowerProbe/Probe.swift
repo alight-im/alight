@@ -1,7 +1,8 @@
 // Runs TarwinPowerPorts' x64 terminal-power port on QEMU's q35 ACPI
-// machine, with the hardware-reduced sleeping-state port exercised in
-// passive memory and serial-port scratch registers before the terminal
-// write. QEMU's firmware facts are fixed by the machine model: PM1a
+// machine, with the legacy and hardware-reduced sleeping-state ports
+// exercised in passive memory and the hardware-reduced port also exercised
+// through serial-port scratch registers before the terminal write. QEMU's
+// firmware facts are fixed by the machine model: PM1a
 // control is system-I/O port 0x604 with a 16-bit control register, its _S5
 // package carries sleep type zero, and the FADT reset register is port
 // 0xcf9 with reset value 0x0f.
@@ -215,6 +216,199 @@ private func exerciseMemoryPowerOff(
   return 0
 }
 
+/// Exercise the legacy sleeping-state port in passive RAM. The writes are
+/// ACPI's exact fixed-register byte patterns but ordinary memory here, so
+/// write-one-to-clear bits remain visible as the bytes the port issued and
+/// the whole preparation/entry/readback sequence can be inspected without
+/// claiming a machine sleep effect.
+private func exerciseMemoryLegacySleep(
+  _ memory: UnsafeMutablePointer<UInt8>, physical: UInt64, virtual: UInt64
+) -> UInt64 {
+  var offset = 256
+  while offset < 512 {
+    unsafe memory[offset] = 0
+    offset += 1
+  }
+
+  guard
+    let eventA = x64ACPILegacyControlAccess(
+      space: 0, bitWidth: 32, bitOffset: 0, accessSize: 0,
+      address: physical + 256, mappedAddress: virtual + 256),
+    let eventB = x64ACPILegacyControlAccess(
+      space: 0, bitWidth: 32, bitOffset: 0, accessSize: 0,
+      address: physical + 272, mappedAddress: virtual + 272),
+    let events = X64ACPIPM1EventBlocks(pm1a: eventA, pm1b: eventB, byteLength: 4),
+    let controlA = x64ACPILegacyControlAccess(
+      space: 0, bitWidth: 16, bitOffset: 0, accessSize: 0,
+      address: physical + 288, mappedAddress: virtual + 288),
+    let controlB = x64ACPILegacyControlAccess(
+      space: 0, bitWidth: 16, bitOffset: 0, accessSize: 0,
+      address: physical + 304, mappedAddress: virtual + 304),
+    let entry = X64ACPILegacySleepEntry(
+      pm1a: controlA, pm1b: controlB, controlLength: 2, sleepTypeA: 3, sleepTypeB: 4),
+    let gpeAccess = x64ACPICPEAccess(
+      space: 0, bitWidth: 32, bitOffset: 0, accessSize: 1,
+      address: physical + 320, mappedAddress: virtual + 320),
+    let gpe0 = X64ACPICPEBlock(access: gpeAccess, byteLength: 4),
+    let gpes = X64ACPICPEBlocks(gpe0: gpe0, gpe1: nil, gpe1Base: 0),
+    let port = X64ACPILegacySleepPort(
+      entry: entry, events: events, gpes: gpes, la57: false)
+  else { return 20 }
+
+  // A control block that is also the event block cannot be both the entry
+  // write and the readback evidence; joining that malformed composition is
+  // refused before any machine access.
+  guard
+    let overlappingEntry = X64ACPILegacySleepEntry(
+      pm1a: eventA, pm1b: nil, controlLength: 2, sleepTypeA: 1, sleepTypeB: 1)
+  else { return 20 }
+  if X64ACPILegacySleepPort(
+    entry: overlappingEntry, events: events, gpes: gpes, la57: false
+  ) != nil { return 20 }
+
+  // Preparation clears every GPE status byte with 0xff, writes the total
+  // arming byte by byte, writes the implemented PM1 write-one-to-clear mask
+  // and programs the support-masked enable words in both partitions. In
+  // passive memory those exact writes remain readable as bytes.
+  guard
+    let preparation = port.prepare(
+      arming: X64ACPIPM1SleepWakeArming(
+        rtcAlarm: true, powerButton: true, sleepButton: false, pciExpressWake: false),
+      timerSupport: true, globalSupport: true,
+      fixedPowerButtonSupport: true, fixedSleepButtonSupport: true,
+      rtcFixedStatusSupport: true, pciExpressWakeSupport: true,
+      armedGPE: { $0 == 1 || $0 == 9 })
+  else { return 21 }
+  guard preparation.pm1StatusClear == 0xc731,
+    preparation.pm1EnableWritten == 0x4500,
+    preparation.gpeStatusBytesCleared == 2,
+    preparation.gpeEnableBytesWritten == 2,
+    read16LE(memory, at: 256) == 0xc731,
+    read16LE(memory, at: 258) == 0x4500,
+    read16LE(memory, at: 272) == 0xc731,
+    read16LE(memory, at: 274) == 0x4500,
+    unsafe memory[320] == 0xff, unsafe memory[321] == 0xff,
+    unsafe memory[322] == 0x02, unsafe memory[323] == 0x02
+  else { return 21 }
+
+  // Entry ORs the two partitioned control reads, preserves unrelated bits,
+  // and writes PM1a before PM1b. Type three and four occupy SLP_TYP while
+  // SLP_EN is set in the same write.
+  write16LE(memory, at: 288, 0x0001)
+  write16LE(memory, at: 304, 0x0200)
+  guard port.enter(),
+    read16LE(memory, at: 288) == 0x2e01,
+    read16LE(memory, at: 304) == 0x3201
+  else { return 22 }
+
+  // The preparation clear byte left WAK_STS visible in passive memory, so
+  // the outcome is positive by the exact bit arithmetic. The GPE scan sees
+  // the two armed byte positions because every passive status bit is set.
+  guard port.wakeOutcome() == .slept else { return 23 }
+  var causeCount = UInt16(0)
+  var firstCause = UInt16.max
+  var secondCause = UInt16.max
+  let readback = port.wakeCauses { event in
+    if causeCount == 0 {
+      firstCause = event
+    } else if causeCount == 1 {
+      secondCause = event
+    }
+    causeCount &+= 1
+  }
+  guard readback.pm1Cause?.wake == true, readback.gpeScanGaps == 0,
+    causeCount == 2, firstCause == 1, secondCause == 9
+  else { return 23 }
+
+  // A clear status word is the negative outcome, and after consumption the
+  // exact WAK_STS write-one-to-clear word reaches both partitions.
+  write16LE(memory, at: 256, 0)
+  write16LE(memory, at: 272, 0)
+  guard port.wakeOutcome() == .notSlept,
+    port.clearWakeStatus() == x64acpiPM1WakeStatusBit,
+    read16LE(memory, at: 256) == 0x8000,
+    read16LE(memory, at: 272) == 0x8000
+  else { return 24 }
+
+  // Firmware byte access uses two ascending byte accesses for a complete
+  // PM1 event register, while PM1 control touches only its second byte
+  // because SLP_TYP/SLP_EN live there. Low control bytes are left exactly
+  // alone rather than overwritten for artificial alignment.
+  guard
+    let byteEventA = x64ACPILegacyControlAccess(
+      space: 0, bitWidth: 32, bitOffset: 0, accessSize: 1,
+      address: physical + 384, mappedAddress: virtual + 384),
+    let byteEventB = x64ACPILegacyControlAccess(
+      space: 0, bitWidth: 32, bitOffset: 0, accessSize: 1,
+      address: physical + 400, mappedAddress: virtual + 400),
+    let byteEvents = X64ACPIPM1EventBlocks(
+      pm1a: byteEventA, pm1b: byteEventB, byteLength: 4),
+    let byteControlA = x64ACPILegacyControlAccess(
+      space: 0, bitWidth: 16, bitOffset: 0, accessSize: 1,
+      address: physical + 416, mappedAddress: virtual + 416),
+    let byteControlB = x64ACPILegacyControlAccess(
+      space: 0, bitWidth: 16, bitOffset: 0, accessSize: 1,
+      address: physical + 432, mappedAddress: virtual + 432),
+    let byteEntry = X64ACPILegacySleepEntry(
+      pm1a: byteControlA, pm1b: byteControlB,
+      controlLength: 2, sleepTypeA: 3, sleepTypeB: 4),
+    let bytePort = X64ACPILegacySleepPort(
+      entry: byteEntry, events: byteEvents, gpes: nil, la57: false)
+  else { return 25 }
+  guard
+    bytePort.prepare(
+      arming: X64ACPIPM1SleepWakeArming(
+        rtcAlarm: true, powerButton: true, sleepButton: false, pciExpressWake: false),
+      timerSupport: true, globalSupport: true,
+      fixedPowerButtonSupport: true, fixedSleepButtonSupport: true,
+      rtcFixedStatusSupport: true, pciExpressWakeSupport: true,
+      armedGPE: { _ in false }) != nil,
+    unsafe memory[384] == 0x31, unsafe memory[385] == 0xc7,
+    unsafe memory[386] == 0x00, unsafe memory[387] == 0x45,
+    unsafe memory[400] == 0x31, unsafe memory[401] == 0xc7,
+    unsafe memory[402] == 0x00, unsafe memory[403] == 0x45
+  else { return 25 }
+  unsafe memory[416] = 0xaa
+  unsafe memory[417] = 0x01
+  unsafe memory[432] = 0x55
+  unsafe memory[433] = 0x02
+  guard bytePort.enter(),
+    unsafe memory[416] == 0xaa, unsafe memory[417] == 0x2f,
+    unsafe memory[432] == 0x55, unsafe memory[433] == 0x33
+  else { return 26 }
+
+  // Entry preflights the complete wake readback surface. Here the fixed GPE
+  // block's mapping is canonical only in five-level paging on this four-level
+  // machine, so neither preparation nor the control entry write may begin.
+  let la57OnlyGpeMapping = UInt64(0xff80) << 48
+    | ((physical + 352) & 0xfff)
+  guard
+    let invalidGpeAccess = x64ACPICPEAccess(
+      space: 0, bitWidth: 32, bitOffset: 0, accessSize: 1,
+      address: physical + 352, mappedAddress: la57OnlyGpeMapping),
+    let invalidGpe0 = X64ACPICPEBlock(access: invalidGpeAccess, byteLength: 4),
+    let invalidGpes = X64ACPICPEBlocks(gpe0: invalidGpe0, gpe1: nil, gpe1Base: 0),
+    let invalidPort = X64ACPILegacySleepPort(
+      entry: entry, events: events, gpes: invalidGpes, la57: false)
+  else { return 27 }
+  write16LE(memory, at: 288, 0x0001)
+  write16LE(memory, at: 304, 0x0200)
+  guard
+    invalidPort.prepare(
+      arming: X64ACPIPM1SleepWakeArming(
+        rtcAlarm: true, powerButton: true, sleepButton: false, pciExpressWake: false),
+      timerSupport: true, globalSupport: true,
+      fixedPowerButtonSupport: true, fixedSleepButtonSupport: true,
+      rtcFixedStatusSupport: true, pciExpressWakeSupport: true,
+      armedGPE: { _ in false }) == nil,
+    read16LE(memory, at: 256) == 0x8000,
+    !invalidPort.enter(),
+    read16LE(memory, at: 288) == 0x0001,
+    read16LE(memory, at: 304) == 0x0200
+  else { return 27 }
+  return 0
+}
+
 /// Exercise the hardware-reduced sleeping-state port's system-I/O access
 /// path through the scratch registers of the probe's two 16550 serial ports.
 /// The scratch register is a plain byte store, not ACPI sleep hardware: this
@@ -337,6 +531,8 @@ public func probeMain() -> UInt64 {
   #else
     let memoryResult = exerciseMemoryPowerOff(memory, physical: physical, virtual: virtual)
     guard memoryResult == 0 else { return memoryResult }
+    let legacySleepResult = exerciseMemoryLegacySleep(memory, physical: physical, virtual: virtual)
+    guard legacySleepResult == 0 else { return legacySleepResult }
     let ioSleepResult = exerciseIOHardwareReducedSleep()
     guard ioSleepResult == 0 else { return ioSleepResult }
 

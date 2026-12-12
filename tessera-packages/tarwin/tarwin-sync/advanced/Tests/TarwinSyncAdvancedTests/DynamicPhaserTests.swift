@@ -3,6 +3,8 @@ import Foundation
 import Synchronization
 import XCTest
 
+private struct ScopedPhaserFailure: Error {}
+
 @testable import TarwinSync
 @testable import TarwinSyncAdvanced
 
@@ -788,6 +790,194 @@ final class DynamicPhaserTests: XCTestCase {
       fixture.phaser.snapshot(),
       KernelPhaserSnapshot(
         generation: 1, registered: 3, arrived: 0, queued: 0, capacity: 3))
+  }
+
+  /// A scoped registration runs its body exactly once while the exact
+  /// capability is live and retires that registration across normal or
+  /// throwing return. Retiring the only registration completes the empty
+  /// generation, so repeated scopes also prove that the fixed slot and its
+  /// replacement serial remain reusable rather than stranded.
+  func testScopedRegistrationReturnsValueAndRetiresAcrossThrow() throws {
+    let fixture = try XCTUnwrap(PhaserFixture(partyCapacity: 2, waiterCapacity: 1))
+    var machine = PhaserMachine()
+    var escaped: PhaserRegistration?
+
+    let result: BlockingScopedPhaserRegistrationResult<Int> =
+      fixture.phaser.withRegistrationBlocking(machine: &machine) { registration in
+        escaped = registration
+        XCTAssertEqual(
+          fixture.phaser.snapshot(),
+          KernelPhaserSnapshot(
+            generation: 0, registered: 1, arrived: 0, queued: 0, capacity: 2))
+        return registration.slot + 31
+      }
+    switch consume result {
+    case .completed(let value):
+      XCTAssertEqual(value, 31)
+    default:
+      XCTFail("uncontended scoped registration did not complete")
+    }
+    XCTAssertEqual(
+      fixture.phaser.snapshot(),
+      KernelPhaserSnapshot(
+        generation: 1, registered: 0, arrived: 0, queued: 0, capacity: 2))
+    XCTAssertTrue(machine.wakes.isEmpty)
+    let stale = try XCTUnwrap(escaped)
+    XCTAssertEqual(fixture.phaser.arrive(stale, thread: 9, context: 109), .invalid)
+
+    var bodyRuns = 0
+    do {
+      let throwing: BlockingScopedPhaserRegistrationResult<Int> =
+        try fixture.phaser.withRegistrationBlocking(machine: &machine) { registration in
+          bodyRuns += 1
+          XCTAssertEqual(registration.slot, stale.slot)
+          throw ScopedPhaserFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped registration body returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedPhaserFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(
+      fixture.phaser.snapshot(),
+      KernelPhaserSnapshot(
+        generation: 2, registered: 0, arrived: 0, queued: 0, capacity: 2))
+    XCTAssertTrue(machine.wakes.isEmpty)
+  }
+
+  /// Scoped refusal is the primitive's exact registration evidence. Full
+  /// fixed registration storage never runs the body and changes neither the
+  /// live population nor the generation.
+  func testScopedRegistrationFullRunsNoBodyAndRegistersNothing() throws {
+    let fixture = try XCTUnwrap(PhaserFixture(partyCapacity: 1, waiterCapacity: 1))
+    guard fixture.registerParty() != nil else {
+      return XCTFail("fixed registration capacity was not admitted")
+    }
+    var machine = PhaserMachine()
+    var bodyRuns = 0
+
+    let result: BlockingScopedPhaserRegistrationResult<Int> =
+      fixture.phaser.withRegistrationBlocking(machine: &machine) { _ in
+        bodyRuns += 1
+        return 1
+      }
+    guard case .full = consume result else {
+      return XCTFail("fixed-capacity refusal was not preserved")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertEqual(
+      fixture.phaser.snapshot(),
+      KernelPhaserSnapshot(
+        generation: 0, registered: 1, arrived: 0, queued: 0, capacity: 1))
+  }
+
+  /// The deferred retirement is an ordinary generation-accounting edge. A
+  /// scoped party that arrives inside its body remains counted as it leaves;
+  /// when that arrive-and-leave reaches the reduced denominator, the exact
+  /// FIFO release batch is forwarded to the scheduler machine before the
+  /// scoped result escapes.
+  func testScopedRegistrationArriveAndLeaveReleasesGenerationThroughMachine() throws {
+    let fixture = try XCTUnwrap(PhaserFixture(partyCapacity: 4, waiterCapacity: 3))
+    guard let first = fixture.registerParty(), let second = fixture.registerParty(),
+      fixture.registerParty() != nil
+    else { return XCTFail("registrations were not admitted") }
+    guard case .queued = fixture.phaser.arrive(first, thread: 1, context: 101),
+      case .queued = fixture.phaser.arrive(second, thread: 2, context: 102)
+    else { return XCTFail("initial arrivals did not queue") }
+    var machine = PhaserMachine()
+
+    let result: BlockingScopedPhaserRegistrationResult<Int> =
+      fixture.phaser.withRegistrationBlocking(machine: &machine) { registration in
+        guard case .queued = fixture.phaser.arrive(
+          registration, thread: 4, context: 104)
+        else {
+          XCTFail("scoped registration did not commit its arrival")
+          return 0
+        }
+        XCTAssertEqual(
+          fixture.phaser.snapshot(),
+          KernelPhaserSnapshot(
+            generation: 0, registered: 4, arrived: 3, queued: 3, capacity: 4))
+        return 5
+      }
+    guard case .completed(let value) = consume result else {
+      return XCTFail("scoped registration did not complete")
+    }
+    XCTAssertEqual(value, 5)
+    XCTAssertEqual(machine.wakes.map(\.thread), [1, 2, 4])
+    XCTAssertEqual(machine.wakes.map(\.context), [101, 102, 104])
+    XCTAssertEqual(
+      fixture.phaser.snapshot(),
+      KernelPhaserSnapshot(
+        generation: 1, registered: 3, arrived: 0, queued: 0, capacity: 4))
+  }
+
+  /// The interrupt-safe scoped form masks exactly registration admission and
+  /// deferred retirement. The body runs outside every architecture-masked
+  /// interval even though it receives the live registration capability.
+  func testScopedRegistrationInterruptFormMasksPrimitiveEdgesOnly() throws {
+    let fixture = try XCTUnwrap(PhaserFixture(partyCapacity: 2, waiterCapacity: 1))
+    var machine = PhaserMachine()
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 77
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    let result: BlockingScopedPhaserRegistrationResult<Int> =
+      fixture.phaser.withRegistrationBlockingInterrupts(
+        machine: &machine, mask: mask, restore: restore
+      ) { _ in
+        events.append("body")
+        XCTAssertEqual(events, ["mask", "restore:77", "body"])
+        return 9
+      }
+    guard case .completed(let value) = consume result else {
+      return XCTFail("scoped registration did not complete")
+    }
+    XCTAssertEqual(value, 9)
+    XCTAssertEqual(events, [
+      "mask", "restore:77",
+      "body",
+      "mask", "restore:77",
+    ])
+    XCTAssertEqual(
+      fixture.phaser.snapshot(),
+      KernelPhaserSnapshot(
+        generation: 1, registered: 0, arrived: 0, queued: 0, capacity: 2))
+  }
+
+  /// Scoped registration turnover is two constant-time fixed-table edges:
+  /// admit one free record and retire exactly it. The measured loop pins the
+  /// composition to slot reuse with no parking, no wake and no scan of the
+  /// registration capacity.
+  func testScopedRegistrationTurnoverBenchmark() throws {
+    let fixture = try XCTUnwrap(PhaserFixture(partyCapacity: 2, waiterCapacity: 1))
+    var machine = PhaserMachine()
+    var sections = 0
+    var failed = false
+    measure {
+      for _ in 0..<1024 {
+        let section: BlockingScopedPhaserRegistrationResult<Void> =
+          fixture.phaser.withRegistrationBlocking(machine: &machine) { _ in }
+        guard case .completed = consume section else {
+          failed = true
+          continue
+        }
+        sections &+= 1
+      }
+    }
+    XCTAssertFalse(failed)
+    XCTAssertGreaterThan(sections, 0)
+    XCTAssertTrue(machine.waitParks.isEmpty)
+    XCTAssertTrue(machine.wakes.isEmpty)
+    XCTAssertEqual(fixture.phaser.snapshot().registered, 0)
+    XCTAssertEqual(fixture.phaser.snapshot().arrived, 0)
+    XCTAssertEqual(fixture.phaser.snapshot().queued, 0)
   }
 
   func testGenerationTurnoverBenchmark() throws {

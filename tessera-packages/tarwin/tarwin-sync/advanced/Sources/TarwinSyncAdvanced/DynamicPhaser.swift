@@ -153,6 +153,21 @@ public enum BlockingPhaserEnd: Equatable, Sendable {
   case invalid
 }
 
+/// Result of a scoped dynamic-phase registration section. `.completed` means
+/// one registration was admitted, the body ran exactly once with that exact
+/// capability and the registration was retired before the result returned,
+/// including when the body threw. Every other case is the exact registration
+/// admission evidence and means the body did not run and no registration
+/// became live. A registration carries no owner identity, so the retirement
+/// edge cannot validate a finisher; the exact-retirement guarantee is instead
+/// structural in the scoped composition, which never retires the admitted
+/// registration through any other path.
+public enum BlockingScopedPhaserRegistrationResult<R: ~Copyable>: ~Copyable {
+  case completed(R)
+  case full
+  case serialExhausted
+}
+
 /// Fixed-storage phase barrier with dynamic registration.
 ///
 /// `KernelBarrier` expresses a rendezvous whose party count never changes.
@@ -608,5 +623,81 @@ public struct KernelPhaser: ~Copyable {
     deregisterInterrupts(
       pause: pause, registration, mask: mask, restore: restore,
       release: { machine.wakeWait($0) })
+  }
+
+  /// Run `body` with exactly one live dynamic-phase registration and retire
+  /// that registration before returning, including when the body throws.
+  /// Registration itself never parks: `.full` and `.serialExhausted` are the
+  /// exact non-scoped admission evidence and run no body. The body receives
+  /// the capability so it can arrive in the generation whose membership it
+  /// joined; copying that capability out of the body does not extend its
+  /// lifetime, because retirement before the result makes every escaped copy
+  /// stale evidence. The scoped composition owns that retirement edge:
+  /// independently deregistering the live capability inside the body is an
+  /// ownership contradiction and traps when the deferred edge runs.
+  ///
+  /// The deferred retirement is the ordinary exact deregistration edge. If
+  /// reducing the denominator completes the generation — including the case
+  /// in which the scoped party had already committed its own arrival — every
+  /// frozen FIFO release is forwarded to the same machine before the result
+  /// or error escapes. `.invalid` of that retirement after a proven admission
+  /// is fixed-table corruption rather than body evidence and traps.
+  @_semantics("tarwin.context.any")
+  public borrowing func withRegistrationBlocking<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    machine: inout M,
+    _ body: (PhaserRegistration) throws -> R
+  ) rethrows -> BlockingScopedPhaserRegistrationResult<R> {
+    switch register(pause: pause) {
+    case .registered(let registration):
+      defer {
+        switch deregisterBlocking(registration, pause: pause, machine: &machine) {
+        case .deregistered, .completed:
+          break
+        case .invalid:
+          preconditionFailure("scoped phaser retirement contradicted proven registration")
+        }
+      }
+      return .completed(try body(registration))
+    case .full:
+      return .full
+    case .serialExhausted:
+      return .serialExhausted
+    }
+  }
+
+  /// Interrupt-safe form of `withRegistrationBlocking`. The mask/restore
+  /// pair wraps only the generation-gate sections of registration admission
+  /// and deferred retirement, exactly as in the underlying interrupt forms.
+  /// Release evidence callbacks remain the bounded fixed work those edges
+  /// already perform inside their gates; the scheduler transition they
+  /// represent and the arbitrary caller body are outside the mask.
+  @_semantics("tarwin.context.any")
+  public borrowing func withRegistrationBlockingInterrupts<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: (PhaserRegistration) throws -> R
+  ) rethrows -> BlockingScopedPhaserRegistrationResult<R> {
+    switch registerInterrupts(pause: pause, mask: mask, restore: restore) {
+    case .registered(let registration):
+      defer {
+        switch deregisterBlockingInterrupts(
+          registration, pause: pause, machine: &machine,
+          mask: mask, restore: restore)
+        {
+        case .deregistered, .completed:
+          break
+        case .invalid:
+          preconditionFailure("scoped phaser retirement contradicted proven registration")
+        }
+      }
+      return .completed(try body(registration))
+    case .full:
+      return .full
+    case .serialExhausted:
+      return .serialExhausted
+    }
   }
 }
