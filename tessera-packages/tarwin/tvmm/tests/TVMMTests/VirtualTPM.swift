@@ -158,6 +158,23 @@ private func passwordArea(_ password: [UInt8]) -> [UInt8] {
   #expect(Array(after[16..<24]) == [0, 0, 0, 0, 0, 0, 0, 8])
 }
 
+@Test func tpmPcrExtendNullHandleAndLocalityFollowArchitecture() throws {
+  var tpm = try #require(tpmFixture())
+  _ = tpm.execute(startupClear())
+  let digest = [UInt8](repeating: 0x55, count: 32)
+  func extend(handle: UInt32, password: [UInt8] = []) -> [UInt8] {
+    command(
+      0x8002, 0x182,
+      be(UInt64(handle), 4) + passwordArea(password) + be(1, 4) + be(0x000b, 2) + digest)
+  }
+  #expect(word(tpm.execute(extend(handle: 8, password: [1])), 6, 4) == 0x9a2)
+  #expect(word(tpm.execute(extend(handle: 0x4000_0007)), 6, 4) == 0)
+  #expect(word(tpm.execute(extend(handle: 17)), 6, 4) == 0x907)
+  #expect(word(tpm.execute(extend(handle: 24)), 6, 4) == 0x18b)
+  let read = tpm.execute(command(0x8001, 0x17e, [0, 0, 0, 1, 0, 11, 3, 0, 1, 0]))
+  #expect(Array(read[30..<62]) == [UInt8](repeating: 0, count: 32))
+}
+
 @Test func tpmRejectsUnsupportedCommandsAndMalformedPCRDigestsWithoutEffects() throws {
   var tpm = try #require(tpmFixture())
   _ = tpm.execute(startupClear())
@@ -367,7 +384,7 @@ private struct TPMFIFOAdapter: TPMFIFORegisters {
 @Test func tpmHashProducesSha256AndArchitecturalHashcheckTickets() throws {
   var tpm = try #require(tpmFixture())
   _ = tpm.execute(startupClear())
-  let data = Array("abc".utf8)
+  let data = Array("safe".utf8)
   func hash(_ data: [UInt8], hierarchy: UInt32) -> [UInt8] {
     tpm.execute(command(
       0x8001, 0x17d,
@@ -381,13 +398,20 @@ private struct TPMFIFOAdapter: TPMFIFORegisters {
   #expect(word(nullResponse, 46, 4) == 0x4000_0007)
   #expect(word(nullResponse, 50, 2) == 0)
 
-  // HMAC key 00..1f over TPM_ST_HASHCHECK || SHA256 || TPM2B_DIGEST(sha256("abc")),
+  // HMAC key 00..1f over TPM_ST_HASHCHECK || SHA256 || TPM2B_DIGEST(sha256("safe")),
   // independently pinned against RFC 2104 HMAC-SHA256.
   let platformResponse = hash(data, hierarchy: 0x4000_000c)
   #expect(word(platformResponse, 6, 4) == 0)
   #expect(word(platformResponse, 46, 4) == 0x4000_000c)
   #expect(word(platformResponse, 50, 2) == 32)
-  #expect(Array(platformResponse[52..<84]).map { String(format: "%02x", $0) }.joined() == "a5d274adb36f06b03df6987d3991ffbf1f04adecfe84378a3121bbd63f07c144")
+  #expect(Array(platformResponse[52..<84]).map { String(format: "%02x", $0) }.joined() == "4743f42db71406a5253d6f74a1da58109cc46471f909fea00efad77fb3692867")
+
+  // Fewer than four input bytes can never be tested against the complete
+  // generated-value prefix, so they are unsafe even when otherwise harmless.
+  let shortResponse = hash(Array("abc".utf8), hierarchy: 0x4000_000c)
+  #expect(word(shortResponse, 6, 4) == 0)
+  #expect(word(shortResponse, 46, 4) == 0x4000_0007)
+  #expect(word(shortResponse, 50, 2) == 0)
 
   let generated: [UInt8] = [0xff, 0x54, 0x43, 0x47, 0]
   let unsafeResponse = hash(generated, hierarchy: 0x4000_000c)
@@ -728,6 +752,11 @@ private struct TPMFIFOAdapter: TPMFIFORegisters {
   _ = largeTpm.execute(startupClear())
   #expect(word(largeTpm.execute(readCommand(0x0100_0021, size: 1024)), 6, 4) == 0)
   #expect(word(largeTpm.execute(readCommand(0x0100_0021, size: 1025)), 6, 4) != 0)
+  // A zero-length selection at the end of the index is a valid empty read.
+  let empty = largeTpm.execute(readCommand(0x0100_0021, size: 0, offset: 2048))
+  #expect(word(empty, 6, 4) == 0)
+  #expect(word(empty, 14, 2) == 0)
+  #expect(empty.count == 21)
 }
 
 private func nvLockCommand(_ code: UInt32, index: UInt32, password: [UInt8] = []) -> [UInt8] {
@@ -736,11 +765,31 @@ private func nvLockCommand(_ code: UInt32, index: UInt32, password: [UInt8] = []
     be(UInt64(index), 4) + be(UInt64(index), 4) + passwordArea(password))
 }
 
-private func nvWriteCommand(index: UInt32, bytes: [UInt8], offset: UInt16 = 0) -> [UInt8] {
+private func nvWriteCommand(
+  index: UInt32, bytes: [UInt8], offset: UInt16 = 0, password: [UInt8] = []
+) -> [UInt8] {
   command(
     0x8002, 0x137,
-    be(UInt64(index), 4) + be(UInt64(index), 4) + passwordArea([])
+    be(UInt64(index), 4) + be(UInt64(index), 4) + passwordArea(password)
       + be(UInt64(bytes.count), 2) + bytes + be(UInt64(offset), 2))
+}
+
+/// TPM2_NV_Write merges zero or more octets. Even the empty merge is a
+/// successful write and therefore initializes the index.
+@Test func tpmNvWriteAllowsAnEmptyWriteAndMarksWritten() throws {
+  let index = try #require(
+    VirtualTPMNVIndex(
+      index: 0x0100_002f,
+      attributes: VirtualTPMNVIndex.authWrite | VirtualTPMNVIndex.authRead,
+      data: [1, 2, 3, 4], authorization: []))
+  var tpm = try #require(tpmFixture(indexes: [index]))
+  _ = tpm.execute(startupClear())
+  #expect(word(tpm.execute(nvWriteCommand(index: 0x0100_002f, bytes: [], offset: 4)), 6, 4) == 0)
+  let read = tpm.execute(command(
+    0x8002, 0x14e,
+    be(0x0100_002f, 4) + be(0x0100_002f, 4) + passwordArea([]) + [0, 0, 0, 4]))
+  #expect(word(read, 6, 4) == 0)
+  #expect(word(read, 14, 2) == 0)
 }
 
 /// TPM2_NV_WriteLock is an authorized TPM state transition, not host policy:
@@ -759,6 +808,10 @@ private func nvWriteCommand(index: UInt32, bytes: [UInt8], offset: UInt16 = 0) -
   #expect(word(tpm.execute(nvWriteCommand(index: 0x0100_0030, bytes: [9, 8, 7, 6])), 6, 4) == 0)
   #expect(word(tpm.execute(nvLockCommand(0x138, index: 0x0100_0030)), 6, 4) == 0)
   #expect(word(tpm.execute(nvLockCommand(0x138, index: 0x0100_0030)), 6, 4) == 0)
+  // Credential validation is evaluated before the lock state: a bad
+  // password is an authorization failure even though the index is already
+  // locked. The index is not NO_DA, so this is session-1 TPM_RC_AUTH_FAIL.
+  #expect(word(tpm.execute(nvWriteCommand(index: 0x0100_0030, bytes: [0, 0, 0, 0], password: [1])), 6, 4) == 0x98e)
   #expect(word(tpm.execute(nvWriteCommand(index: 0x0100_0030, bytes: [0, 0, 0, 0])), 6, 4) == 0x148)
 
   let publicReply = tpm.execute(command(0x8001, 0x169, be(0x0100_0030, 4)))
@@ -829,7 +882,7 @@ private func nvWriteCommand(index: UInt32, bytes: [UInt8], offset: UInt16 = 0) -
   var tpm = try #require(tpmFixture(indexes: [lockable, plain]))
   _ = tpm.execute(startupClear())
 
-  #expect(word(tpm.execute(nvLockCommand(0x138, index: 0x0100_0032, password: [3, 2, 1])), 6, 4) == 0x149)
+  #expect(word(tpm.execute(nvLockCommand(0x138, index: 0x0100_0032, password: [3, 2, 1])), 6, 4) == 0x98e)
   var publicReply = tpm.execute(command(0x8001, 0x169, be(0x0100_0032, 4)))
   #expect(word(publicReply, 18, 4) & UInt64(VirtualTPMNVIndex.writeLocked) == 0)
   #expect(word(tpm.execute(nvLockCommand(0x138, index: 0x0100_0032, password: [1, 2, 3])), 6, 4) == 0)
@@ -837,6 +890,28 @@ private func nvWriteCommand(index: UInt32, bytes: [UInt8], offset: UInt16 = 0) -
   #expect(word(tpm.execute(nvLockCommand(0x138, index: 0x0100_0033)), 6, 4) != 0)
   publicReply = tpm.execute(command(0x8001, 0x169, be(0x0100_0033, 4)))
   #expect(word(publicReply, 18, 4) & UInt64(VirtualTPMNVIndex.writeLocked) == 0)
+
+  // A NO_DA index reports the same bad credential without DA side effects,
+  // while an index whose AUTHWRITE bit is absent has no authValue available
+  // for this operation at all. Both answers name session one.
+  let noDAIndex = try #require(
+    VirtualTPMNVIndex(
+      index: 0x0100_0038,
+      attributes: VirtualTPMNVIndex.authWrite | VirtualTPMNVIndex.writeUntilRestart
+        | VirtualTPMNVIndex.noDA,
+      data: [0, 0, 0, 0], authorization: [1]))
+  var noDATpm = try #require(tpmFixture(indexes: [noDAIndex]))
+  _ = noDATpm.execute(startupClear())
+  #expect(word(noDATpm.execute(nvLockCommand(0x138, index: 0x0100_0038, password: [2])), 6, 4) == 0x9a2)
+
+  let unavailable = try #require(
+    VirtualTPMNVIndex(
+      index: 0x0100_0039,
+      attributes: VirtualTPMNVIndex.writeUntilRestart,
+      data: [0, 0, 0, 0], authorization: [1]))
+  var unavailableTpm = try #require(tpmFixture(indexes: [unavailable]))
+  _ = unavailableTpm.execute(startupClear())
+  #expect(word(unavailableTpm.execute(nvLockCommand(0x138, index: 0x0100_0039, password: [1])), 6, 4) == 0x12f)
 }
 
 /// A write-define lock is persistent in tvmm's profile because runtime
@@ -853,11 +928,22 @@ private func nvWriteCommand(index: UInt32, bytes: [UInt8], offset: UInt16 = 0) -
   #expect(word(tpm.execute(nvWriteCommand(index: 0x0100_0036, bytes: [0, 0, 0, 0])), 6, 4) == 0x148)
   let publicReply = tpm.execute(command(0x8001, 0x169, be(0x0100_0036, 4)))
   #expect(word(publicReply, 18, 4) & UInt64(VirtualTPMNVIndex.writeLocked) != 0)
+
+  // Even TPMA_NV_WRITEDEFINE cannot strand an index that has never been
+  // written: Startup(CLEAR) removes the lock in that case.
+  let unwrittenAttributes = VirtualTPMNVIndex.authWrite | VirtualTPMNVIndex.writeDefine
+    | VirtualTPMNVIndex.writeLocked
+  let unwritten = try #require(
+    VirtualTPMNVIndex(
+      index: 0x0100_0037, attributes: unwrittenAttributes, data: [1, 2, 3, 4], authorization: []))
+  var restarted = try #require(tpmFixture(indexes: [unwritten]))
+  _ = restarted.execute(startupClear())
+  #expect(word(restarted.execute(nvWriteCommand(index: 0x0100_0037, bytes: [0, 0, 0, 0])), 6, 4) == 0)
 }
 
 /// Startup(CLEAR) is also the non-volatile clear-at-restart boundary:
-/// contents marked clear-at-restart become unwritten zeroes, while an
-/// ordinary index keeps its guest-visible bytes.
+/// contents marked clear-at-restart become unwritten while their storage is
+/// preserved underneath, and an ordinary index keeps its guest-visible bytes.
 @Test func tpmStartupClearAppliesNonVolatileRestartSemantics() throws {
   let clearing = try #require(
     VirtualTPMNVIndex(
@@ -908,13 +994,18 @@ private func sequenceCompleteCommand(
       + be(UInt64(hierarchy), 4))
 }
 
-private func eventSequenceCompleteCommand(_ pcr: UInt32, _ handle: UInt32, bytes: [UInt8])
-  -> [UInt8]
-{
-  let emptySession: [UInt8] = [64, 0, 0, 9, 0, 0, 0, 0, 0]
+private func eventSequenceCompleteCommand(
+  _ pcr: UInt32, _ handle: UInt32, bytes: [UInt8], sequencePassword: [UInt8] = []
+) -> [UInt8] {
+  func session(_ password: [UInt8]) -> [UInt8] {
+    [64, 0, 0, 9, 0, 0, 0] + be(UInt64(password.count), 2) + password
+  }
+  let pcrSession = session([])
+  let sequenceSession = session(sequencePassword)
   return command(
     0x8002, 0x185,
-    be(UInt64(pcr), 4) + be(UInt64(handle), 4) + be(18, 4) + emptySession + emptySession
+    be(UInt64(pcr), 4) + be(UInt64(handle), 4)
+      + be(UInt64(pcrSession.count + sequenceSession.count), 4) + pcrSession + sequenceSession
       + be(UInt64(bytes.count), 2) + bytes)
 }
 
@@ -974,28 +1065,70 @@ private func eventSequenceCompleteCommand(_ pcr: UInt32, _ handle: UInt32, bytes
   #expect(Array(completed[48..<88]) == Array(oneShot[44...]))
 }
 
-/// An HMAC sequence keys the measurement with exactly the start auth value:
-/// the completed digest is HMAC-SHA256 of the concatenated message under
-/// that key, matching the standard test vector.
-@Test func tpmHmacSequenceKeysTheDigestWithItsAuthValue() throws {
+/// Sign-safety evidence is first-buffer exact rather than a property of the
+/// concatenated message: a first SequenceUpdate shorter than four bytes makes
+/// the completion ticket the architectural NULL ticket even when the whole
+/// message never opens with TPM_GENERATED_VALUE, while a first buffer of at
+/// least four safe bytes receives hierarchy evidence.
+@Test func tpmSequenceTicketsUseTheFirstBufferExactly() throws {
   var tpm = try #require(tpmFixture())
   _ = tpm.execute(startupClear())
-  let key = Array("key".utf8)
-  let message = Array("The quick brown fox jumps over the lazy dog".utf8)
+  let message = Array("safe measurement bytes".utf8)
 
-  let started = tpm.execute(sequenceStartCommand(auth: key, algorithm: 0x0010))
+  let started = tpm.execute(sequenceStartCommand(auth: [], algorithm: 0x000b))
+  let shortHandle = UInt32(word(started, 10, 4))
+  _ = tpm.execute(sequenceUpdateCommand(shortHandle, password: [], bytes: Array(message[0..<2])))
+  let shortFirst = tpm.execute(
+    sequenceCompleteCommand(shortHandle, password: [], bytes: Array(message[2...]), hierarchy: 0x4000_0001))
+  #expect(word(shortFirst, 6, 4) == 0)
+  #expect(word(shortFirst, 50, 4) == 0x4000_0007)
+  #expect(word(shortFirst, 54, 2) == 0)
+
+  let second = tpm.execute(sequenceStartCommand(auth: [], algorithm: 0x000b))
+  let safeHandle = UInt32(word(second, 10, 4))
+  _ = tpm.execute(sequenceUpdateCommand(safeHandle, password: [], bytes: Array(message[0..<4])))
+  let safeFirst = tpm.execute(
+    sequenceCompleteCommand(safeHandle, password: [], bytes: Array(message[4...]), hierarchy: 0x4000_0001))
+  #expect(word(safeFirst, 6, 4) == 0)
+  #expect(word(safeFirst, 50, 4) == 0x4000_0001)
+  #expect(word(safeFirst, 54, 2) == 32)
+  #expect(Array(safeFirst[16..<48]) == Array(shortFirst[16..<48]))
+}
+
+/// TPM_ALG_NULL starts an event sequence even when its authValue is not
+/// empty. That value authorizes updates and completion exactly; it never
+/// turns the object into an HMAC sequence, because HMAC sequences require a
+/// keyed-hash object outside this machine profile.
+@Test func tpmEventSequenceUsesItsAuthValueExactly() throws {
+  var tpm = try #require(tpmFixture())
+  _ = tpm.execute(startupClear())
+  let authorization = Array("event authorization".utf8)
+  let message = Array("authorized event bytes".utf8)
+
+  let started = tpm.execute(sequenceStartCommand(auth: authorization, algorithm: 0x0010))
   #expect(word(started, 6, 4) == 0)
   let handle = UInt32(word(started, 10, 4))
 
   // Authorization is the sequence's authValue: the empty password and a
   // wrong password are both refused before any byte enters the message.
-  #expect(word(tpm.execute(sequenceUpdateCommand(handle, password: [], bytes: message)), 6, 4) == 0x149)
-  #expect(word(tpm.execute(sequenceUpdateCommand(handle, password: [1], bytes: message)), 6, 4) == 0x149)
-  #expect(word(tpm.execute(sequenceUpdateCommand(handle, password: key, bytes: Array(message[0..<20]))), 6, 4) == 0)
+  #expect(word(tpm.execute(sequenceUpdateCommand(handle, password: [], bytes: message)), 6, 4) == 0x9a2)
+  #expect(word(tpm.execute(sequenceUpdateCommand(handle, password: [1], bytes: message)), 6, 4) == 0x9a2)
+  #expect(word(tpm.execute(sequenceUpdateCommand(handle, password: authorization, bytes: Array(message[0..<11]))), 6, 4) == 0)
+
+  // It is still an event sequence: SequenceComplete is the wrong mode, and
+  // EventSequenceComplete rejects the wrong object authorization without
+  // consuming the sequence.
+  #expect(word(tpm.execute(sequenceCompleteCommand(handle, password: authorization, bytes: [], hierarchy: 0x4000_0007)), 6, 4) == 0x89 + 0x100)
+  #expect(word(tpm.execute(eventSequenceCompleteCommand(8, handle, bytes: Array(message[11...]), sequencePassword: [])), 6, 4) == 0xaa2)
   let completed = tpm.execute(
-    sequenceCompleteCommand(handle, password: key, bytes: Array(message[20...]), hierarchy: 0x4000_0007))
+    eventSequenceCompleteCommand(8, handle, bytes: Array(message[11...]), sequencePassword: authorization))
   #expect(word(completed, 6, 4) == 0)
-  #expect(hex(Array(completed[16..<48])) == "f7bc83f430538424b13298e6aa6fb143ef4d59a14946175997479dbc2d1a3cd8")
+  #expect(Array(completed[20..<52]) == TPM2SHA256.hash(message))
+  // Two password authorizations produce two architectural response session
+  // triplets after the parameter area.
+  #expect(completed.count == 62)
+  #expect(word(completed, 2, 4) == 62)
+  #expect(Array(completed[52..<62]) == [0, 0, 1, 0, 0, 0, 0, 1, 0, 0])
 }
 
 /// An event sequence finishes only through TPM2_EventSequenceComplete: the
@@ -1014,7 +1147,7 @@ private func eventSequenceCompleteCommand(_ pcr: UInt32, _ handle: UInt32, bytes
 
   // SequenceComplete refuses an event sequence without consuming it.
   // TPM_RC_MODE(0x89) with the first-handle parameter notation.
-  #expect(word(tpm.execute(sequenceCompleteCommand(handle, password: [], bytes: [], hierarchy: 0x4000_0007)), 6, 4) == 0x89 + 0x40 + 0x100)
+  #expect(word(tpm.execute(sequenceCompleteCommand(handle, password: [], bytes: [], hierarchy: 0x4000_0007)), 6, 4) == 0x89 + 0x100)
 
   let digest = TPM2SHA256.hash(message)
   let expectedPcr = TPM2SHA256.hash([UInt8](repeating: 0, count: 32) + digest)
@@ -1033,7 +1166,7 @@ private func eventSequenceCompleteCommand(_ pcr: UInt32, _ handle: UInt32, bytes
   // EventSequenceComplete on a plain hash sequence is equally the wrong mode.
   let plain = tpm.execute(sequenceStartCommand(auth: [], algorithm: 0x000b))
   let plainHandle = UInt32(word(plain, 10, 4))
-  #expect(word(tpm.execute(eventSequenceCompleteCommand(8, plainHandle, bytes: [])), 6, 4) == 0x89 + 0x40 + 0x200)
+  #expect(word(tpm.execute(eventSequenceCompleteCommand(8, plainHandle, bytes: [])), 6, 4) == 0x89 + 0x200)
 }
 
 /// TPM2_PCR_Event semantics carry over to TPM_RH_NULL: the null handle
@@ -1164,16 +1297,17 @@ private func eventSequenceCompleteCommand(_ pcr: UInt32, _ handle: UInt32, bytes
   #expect(word(tpm.execute(sequenceStartCommand(auth: [], algorithm: 0x000b)), 6, 4) == 0x902)
 }
 
-/// TPM2_NV_SetBits joins mask bits into a bit-field index exactly: set bits
-/// in the mask stick, clear mask bits change nothing, ordinary write refuses
-/// the index, and reading back shows the union with the written bit set.
+/// TPM2_NV_SetBits joins mask bits into a bit-field index exactly: an
+/// unwritten index starts from zero regardless of its undefined storage, set
+/// bits in the mask stick, clear mask bits change nothing, ordinary write
+/// refuses the index, and reading back shows the union with the written bit set.
 @Test func tpmNVSetBitsUnionsExactlyAndRefusesOrdinaryWrite() throws {
   let bitsIndex = try #require(
     VirtualTPMNVIndex(
       index: 0x0100_0040,
       attributes: VirtualTPMNVIndex.authWrite | VirtualTPMNVIndex.authRead
         | (VirtualTPMNVIndex.bits << 4),
-      data: [UInt8](repeating: 0, count: 8), authorization: []))
+      data: [UInt8](repeating: 0xff, count: 8), authorization: []))
   var tpm = try #require(tpmFixture(indexes: [bitsIndex]))
   _ = tpm.execute(startupClear())
 
@@ -1198,19 +1332,20 @@ private func eventSequenceCompleteCommand(_ pcr: UInt32, _ handle: UInt32, bytes
       0x8002, 0x137,
       be(0x0100_0040, 4) + be(0x0100_0040, 4) + passwordArea([])
         + [0, 8, 0, 0, 0, 0, 0, 0, 0, 0] + [0, 0]))
-  #expect(word(write, 6, 4) == 0x148)
+  #expect(word(write, 6, 4) == 0x82)
 }
 
 /// TPM2_NV_Extend chains exactly as a PCR does over the index's own storage:
-/// each extension hashes the old contents concatenated with the extend data,
-/// and the chain commits to order.
+/// an unwritten index starts from a zero digest regardless of its undefined
+/// storage, each extension hashes the old contents concatenated with the
+/// extend data, and the chain commits to order.
 @Test func tpmNVExtendChainsInOrder() throws {
   let extendIndex = try #require(
     VirtualTPMNVIndex(
       index: 0x0100_0041,
       attributes: VirtualTPMNVIndex.authWrite | VirtualTPMNVIndex.authRead
         | (VirtualTPMNVIndex.extend << 4),
-      data: [UInt8](repeating: 0, count: 32), authorization: []))
+      data: [UInt8](repeating: 0xff, count: 32), authorization: []))
   var tpm = try #require(tpmFixture(indexes: [extendIndex]))
   _ = tpm.execute(startupClear())
 
@@ -1243,8 +1378,8 @@ private func eventSequenceCompleteCommand(_ pcr: UInt32, _ handle: UInt32, bytes
       0x8002, 0x137,
       be(0x0100_0041, 4) + be(0x0100_0041, 4) + passwordArea([])
         + be(32, 2) + [UInt8](repeating: 1, count: 32) + [0, 0]))
-  #expect(word(write, 6, 4) == 0x148)
+  #expect(word(write, 6, 4) == 0x82)
   #expect(word(tpm.execute(command(
     0x8002, 0x134,
-    be(0x0100_0041, 4) + be(0x0100_0041, 4) + passwordArea([]))), 6, 4) == 0x148)
+    be(0x0100_0041, 4) + be(0x0100_0041, 4) + passwordArea([]))), 6, 4) == 0x282)
 }

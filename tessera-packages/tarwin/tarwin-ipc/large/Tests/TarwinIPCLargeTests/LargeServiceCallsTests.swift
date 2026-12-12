@@ -477,6 +477,45 @@ final class LargeServiceCallsTests: XCTestCase {
     XCTAssertEqual(witness.entries, 1)
   }
 
+  /// rv64 carries seven direct words: the tail holds words six to eleven.
+  /// The same blocking call reaches its start with the tail's deadline word
+  /// exactly where the wire contract puts it.
+  func testDispatchGathersBlockingChannelCallTailOnRv64() {
+    let witness = ServiceSerializationWitness()
+    let state = makeServiceProbeState()
+    defer { destroyServiceProbeState(state) }
+    let context = serviceProbeContext(witness: witness, state: state)
+    let tail: UInt64 = 6144
+    let input = ServiceCopyingUserInput(words: [
+      tail: 128,
+      tail + 8: 0,
+      tail + 16: 0,
+      tail + 24: 777,
+      tail + 32: 0,
+      tail + 40: 0,
+    ])
+    var provider = LargeCallServiceCalls(
+      asynchronous: ServiceProbeAsyncCaller(), context: context, serialization: witness,
+      input: input)
+    let registers = CallRegisters(1, 4096, 24, 0, 0, 8192, tail)
+    var scratch = [UInt64](repeating: 0, count: 12)
+
+    let outcome = scratch.withUnsafeMutableBufferPointer { storage in
+      dispatchCall(
+        isa: .rv64, savedPC: 0x1000, libraryCode: 0x1000..<0x1010,
+        userRange: 4096..<65_536, number: TarwinCall.channelCall,
+        registers: registers, scratch: storage, provider: &provider)
+    }
+
+    guard case .returned(let result) = outcome else {
+      return XCTFail("the blocking call must dispatch, not be refused")
+    }
+    XCTAssertEqual(result.status, syscallStatus(23, 1))
+    XCTAssertEqual(provider.context.blockingStarts, 1)
+    XCTAssertEqual(provider.input.captures, 1)
+    XCTAssertEqual(provider.asynchronous.portUses, 0)
+  }
+
   /// The copy hook itself: exact words through the immutable-input boundary,
   /// written back whether the capture succeeds or fails, and a refusal for a
   /// span outside the user range or memory the image does not hold.

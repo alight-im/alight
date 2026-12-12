@@ -1,6 +1,6 @@
 // A bounded TPM 2.0 measured-boot device for one VM. The implemented profile
 // is a SHA-256 PCR bank, exact PCR extend/event/reset behavior, one-shot
-// SHA-256 hashing, the hash/HMAC/event sequence object family with exact
+// SHA-256 hashing, the hash/event sequence object family with exact
 // completion tickets and a bounded transient inventory, TPM-controlled
 // entropy, monotonic clock evidence, capability discovery, self-test
 // evidence and the ordinary/counter/bits/extend NV commands used by
@@ -72,6 +72,7 @@ public struct VirtualTPMNVIndex {
   public static let clearAtRestart: UInt32 = 0x0800_0000
   /// The index may be read-locked until the next TPM reset boundary.
   public static let readUntilRestart: UInt32 = 0x8000_0000
+  public static let noDA: UInt32 = 0x0200_0000
   public static let ppWrite: UInt32 = 0x0000_0001
   public static let authWrite: UInt32 = 0x0000_0004
   public static let ppRead: UInt32 = 0x0001_0000
@@ -174,6 +175,7 @@ public struct VirtualTPMNVIndex {
   /// TPM2_NV_SetBits's whole effect on a bit-field index: the mask's set
   /// bits join the stored ones.
   mutating func orBits(_ mask: ArraySlice<UInt8>) {
+    if attributes & Self.written == 0 { data = [UInt8](repeating: 0, count: data.count) }
     for (i, byte) in mask.enumerated() { data[i] |= byte }
     attributes |= Self.written
   }
@@ -181,7 +183,7 @@ public struct VirtualTPMNVIndex {
   /// TPM2_NV_Extend's whole effect on a hash-chain index: the new contents
   /// are the digest of the old ones concatenated with the extend data.
   mutating func extendChain(with bytes: ArraySlice<UInt8>) {
-    var input = data
+    var input = attributes & Self.written == 0 ? [UInt8](repeating: 0, count: data.count) : data
     input.append(contentsOf: bytes)
     data = TPM2SHA256.hash(input)
     attributes |= Self.written
@@ -195,15 +197,15 @@ public struct VirtualTPMNVIndex {
   }
 
   /// The non-volatile effects of the TPM reset that a Startup(CLEAR)
-  /// follows: until-restart locks reopen and clear-at-restart contents
-  /// return to unwritten zeroes. Persistent locks and ordinary contents are
-  /// machine state and remain exactly as they were.
+  /// follows. Read locks always reopen. CLEAR_STCLEAR makes the index
+  /// unwritten without erasing the storage underneath it, and a write lock
+  /// then persists only for a written TPMA_NV_WRITEDEFINE index — locking an
+  /// unwritten index can never strand it permanently.
   mutating func resetForRestart() {
-    if attributes & Self.writeUntilRestart != 0 { attributes &= ~Self.writeLocked }
-    if attributes & Self.readUntilRestart != 0 { attributes &= ~Self.readLocked }
-    if attributes & Self.clearAtRestart != 0 {
-      attributes &= ~Self.written
-      data = [UInt8](repeating: 0, count: data.count)
+    attributes &= ~Self.readLocked
+    if attributes & Self.clearAtRestart != 0 { attributes &= ~Self.written }
+    if attributes & Self.written == 0 || attributes & Self.writeDefine == 0 {
+      attributes &= ~Self.writeLocked
     }
   }
 }
@@ -213,11 +215,24 @@ private struct VirtualTPMPasswordSession {
   let password: [UInt8]
 }
 
-/// One loaded hash, HMAC or event sequence object. Sequence objects are
-/// transient TPM state with handles in the transient range: they end with
-/// the command that completes or flushes them, at Shutdown and at the
-/// machine reset boundary, and a stopped machine's record carries them whole
-/// because a guest mid-measurement can observe their loss.
+private struct VirtualTPMTwoPasswordSessions {
+  let first: VirtualTPMPasswordSession
+  let second: VirtualTPMPasswordSession
+  let end: Int
+}
+
+private enum VirtualTPMTwoSessionParse {
+  case success(VirtualTPMTwoPasswordSessions)
+  case failure(UInt32)
+}
+
+/// One loaded hash or event sequence object. Sequence objects are transient
+/// TPM state with handles in the transient range: they end with the command
+/// that completes or flushes them, at Shutdown and at the machine reset
+/// boundary, and a stopped machine's record carries them whole because a
+/// guest mid-measurement can observe their loss. HMAC sequences are outside
+/// this profile because they are started only through a keyed-hash object;
+/// the object layer itself is outside the profile.
 private struct VirtualTPMSequence {
   /// The bounded transient-object inventory. A fixed slot count keeps
   /// handle allocation constant-work and makes TPM_RC_OBJECT_MEMORY a
@@ -225,25 +240,29 @@ private struct VirtualTPMSequence {
   static let slotCount = 4
   static let firstHandle: UInt32 = 0x8000_0000
 
-  /// An event sequence: started with TPM_ALG_NULL and empty auth, completed
-  /// only through TPM2_EventSequenceComplete.
+  /// An event sequence: started with TPM_ALG_NULL, completed only through
+  /// TPM2_EventSequenceComplete.
   var event: Bool
-  /// The sequence object's authValue. Hash sequences started with a
-  /// non-empty auth and every HMAC sequence authorize their use against it;
-  /// event sequences and empty-auth hash sequences authorize against the
-  /// empty password exactly as the PCR authority does.
+  /// The sequence object's authValue. TPM2_HashSequenceStart assigns it to
+  /// hash and event sequences alike, and every use of the object authorizes
+  /// against exactly these bytes.
   var auth: [UInt8]
-  /// The HMAC key of an HMAC sequence; nil for plain hash and event
-  /// sequences. The streaming state below is pre-seeded with the key's
-  /// inner pad block at start, so updates accumulate exactly the HMAC
-  /// inner input.
-  var hmacKey: [UInt8]?
   var hasher: TPM2SHA256
   /// The first message bytes, at most four: the TPM_GENERATED prefix test
   /// that decides whether a completion ticket can vouch for the digest.
   var prefix: [UInt8]
+  /// Whether a SequenceUpdate or completion buffer has been presented. The
+  /// architecture intentionally does not accumulate the sign-safety test
+  /// across several calls: if that first buffer has fewer than four bytes,
+  /// the digest is unsafe no matter what later bytes are.
+  var firstBufferSeen = false
+  var firstBufferTooShort = false
 
   mutating func update(_ bytes: ArraySlice<UInt8>) {
+    if !firstBufferSeen {
+      firstBufferSeen = true
+      firstBufferTooShort = bytes.count < 4
+    }
     if prefix.count < 4 {
       let take = min(4 - prefix.count, bytes.count)
       prefix.append(contentsOf: bytes.prefix(take))
@@ -251,20 +270,10 @@ private struct VirtualTPMSequence {
     hasher.add(Array(bytes))
   }
 
-  /// The completed message digest or HMAC. The key is at most 64 bytes, so
-  /// it never needs the spec's hash-the-key normalization; the outer pad is
-  /// applied over the finished inner digest exactly as HMAC defines.
+  /// The completed message digest.
   func result() -> [UInt8] {
     var copy = hasher
-    let inner = copy.finish()
-    guard let key = hmacKey else { return inner }
-    var outerInput: [UInt8] = []
-    for index in 0..<64 {
-      let keyByte: UInt8 = index < key.count ? key[index] : 0
-      outerInput.append(keyByte ^ 0x5c)
-    }
-    outerInput.append(contentsOf: inner)
-    return TPM2SHA256.hash(outerInput)
+    return copy.finish()
   }
 }
 
@@ -285,7 +294,6 @@ public struct VirtualTPM {
 
   private static let rcInitialize: UInt32 = 0x100
   private static let rcFailure: UInt32 = 0x101
-  private static let rcSequence: UInt32 = 0x103
   private static let rcAuthMissing: UInt32 = 0x125
   private static let rcCommandSize: UInt32 = 0x142
   private static let rcCommandCode: UInt32 = 0x143
@@ -293,10 +301,15 @@ public struct VirtualTPM {
   private static let rcNVRange: UInt32 = 0x146
   private static let rcNVLocked: UInt32 = 0x148
   private static let rcNVAuthorization: UInt32 = 0x149
+  private static let rcAuthUnavailable: UInt32 = 0x12f
+  private static let rcAuthFail: UInt32 = 0x8e
+  private static let rcNonce: UInt32 = 0x8f
+  private static let rcBadAuth: UInt32 = 0xa2
   private static let rcNVUninitialized: UInt32 = 0x14a
   private static let rcNeedsTest: UInt32 = 0x153
   private static let rcLocality: UInt32 = 0x907
   private static let rcBadTag: UInt32 = 0x01e
+  private static let rcAttributes: UInt32 = 0x82
   private static let rcHash: UInt32 = 0x83
   private static let rcValue: UInt32 = 0x84
   private static let rcHierarchy: UInt32 = 0x85
@@ -414,9 +427,11 @@ public struct VirtualTPM {
       now: clock.monotonicNanoseconds()).value
   }
 
-  private static func success(tag: UInt16, body: [UInt8], sessions: Bool) -> [UInt8] {
+  private static func success(tag: UInt16, body: [UInt8], sessions: Bool, sessionCount: Int = 1)
+    -> [UInt8]
+  {
     var out: [UInt8] = []
-    let sessionBytes = sessions ? 5 : 0
+    let sessionBytes = sessions ? 5 * sessionCount : 0
     let parameterBytes = sessions ? 4 : 0
     tpmAppendBE(&out, UInt64(tag), 2)
     tpmAppendBE(&out, UInt64(10 + parameterBytes + body.count + sessionBytes), 4)
@@ -424,12 +439,14 @@ public struct VirtualTPM {
     if sessions {
       tpmAppendBE(&out, UInt64(body.count), 4)
       out.append(contentsOf: body)
-      // One completed password session: empty nonceTPM, no continuing session
-      // state owned by this profile, and empty auth. The continue bit is set
-      // in the architectural response position consumed by the boot client.
-      tpmAppendBE(&out, 0, 2)
-      out.append(1)
-      tpmAppendBE(&out, 0, 2)
+      // Each completed password session produces one response triplet:
+      // empty nonceTPM, its attributes with continueSession set, and empty
+      // auth. Password sessions have no continuing TPM-owned state.
+      for _ in 0..<sessionCount {
+        tpmAppendBE(&out, 0, 2)
+        out.append(1)
+        tpmAppendBE(&out, 0, 2)
+      }
     } else {
       out.append(contentsOf: body)
     }
@@ -448,6 +465,14 @@ public struct VirtualTPM {
     base + 0x40 + number * 0x100
   }
 
+  private static func handleError(_ base: UInt32, _ number: UInt32) -> UInt32 {
+    base + number * 0x100
+  }
+
+  private static func sessionError(_ base: UInt32, _ number: UInt32) -> UInt32 {
+    base + 0x800 + number * 0x100
+  }
+
   private static func passwordSession(
     _ command: [UInt8], sizeAt: Int
   ) -> VirtualTPMSessionParse {
@@ -457,9 +482,15 @@ public struct VirtualTPM {
     let start = sizeAt + 4
     let size = Int(authorizationSize)
     guard size <= command.count - start, size >= 9 else { return .failure(Self.rcAuthMissing) }
-    guard tpmBE(command, start, 4) == UInt64(Self.passwordSessionHandle),
-      tpmBE(command, start + 4, 2) == 0, command[start + 6] <= 1
-    else { return .failure(Self.rcNVAuthorization) }
+    guard tpmBE(command, start, 4) == UInt64(Self.passwordSessionHandle) else {
+      return .failure(Self.sessionError(Self.rcHandle, 1))
+    }
+    guard tpmBE(command, start + 4, 2) == 0 else {
+      return .failure(Self.sessionError(Self.rcNonce, 1))
+    }
+    guard command[start + 6] & 0xfe == 0 else {
+      return .failure(Self.sessionError(Self.rcAttributes, 1))
+    }
     let passwordSize = Int(tpmBE(command, start + 7, 2) ?? 0xffff)
     guard passwordSize <= 64, size == 9 + passwordSize else { return .failure(Self.rcAuthsize) }
     return .success(
@@ -474,16 +505,54 @@ public struct VirtualTPM {
     return nv[UInt32(raw)]
   }
 
-  private func nvAuthorized(
+  /// Validate the password against the entity named by authHandle. For an
+  /// NV index this is also where its AUTHWRITE/AUTHREAD bit applies; for the
+  /// platform hierarchy the password is the hierarchy credential and the
+  /// index's PPWRITE/PPREAD permission is a separate access check.
+  private func nvCredentialValid(
     _ index: VirtualTPMNVIndex, authHandle: UInt64, password: [UInt8], write: Bool
   ) -> Bool {
-    let readBit = write ? VirtualTPMNVIndex.authWrite : VirtualTPMNVIndex.authRead
-    let platformBit = write ? VirtualTPMNVIndex.ppWrite : VirtualTPMNVIndex.ppRead
-    if index.attributes & readBit != 0 && authHandle == UInt64(index.index) {
-      return index.authorizationMatches(password)
+    if authHandle == UInt64(index.index) {
+      let authorizationBit = write ? VirtualTPMNVIndex.authWrite : VirtualTPMNVIndex.authRead
+      return index.attributes & authorizationBit != 0 && index.authorizationMatches(password)
     }
-    if index.attributes & platformBit != 0 && authHandle == UInt64(Self.platformHandle) {
+    if authHandle == UInt64(Self.platformHandle) {
       return tpmEqualSecret(password, platformAuthorization)
+    }
+    return false
+  }
+
+  /// The response for a password that does not prove the named NV entity.
+  /// An index without the operation's AUTH bit has no usable authValue, a
+  /// format-zero unnumbered response. Permanent hierarchies are DA-exempt;
+  /// an NV index is not when its TPMA_NV_NO_DA bit is clear, so its failed
+  /// authorization is the architectural AUTH_FAIL rather than BAD_AUTH. This
+  /// device does not implement lockout timing, but it must not confuse a
+  /// credential mismatch with valid-but-insufficient NV authorization.
+  private func nvCredentialFailure(
+    _ index: VirtualTPMNVIndex, authHandle: UInt64, write: Bool
+  ) -> UInt32 {
+    if authHandle == UInt64(index.index) {
+      let authorizationBit = write ? VirtualTPMNVIndex.authWrite : VirtualTPMNVIndex.authRead
+      guard index.attributes & authorizationBit != 0 else { return Self.rcAuthUnavailable }
+      guard index.attributes & VirtualTPMNVIndex.noDA != 0 else {
+        return Self.sessionError(Self.rcAuthFail, 1)
+      }
+    }
+    return Self.sessionError(Self.rcBadAuth, 1)
+  }
+
+  /// The authorization-policy half of the NV access checks. Index
+  /// authorization has already proven the operation-specific AUTH bit in
+  /// credential validation; owner and platform handles still need the
+  /// matching index permission bit.
+  private func nvAccessPermitted(
+    _ index: VirtualTPMNVIndex, authHandle: UInt64, write: Bool
+  ) -> Bool {
+    if authHandle == UInt64(index.index) { return true }
+    if authHandle == UInt64(Self.platformHandle) {
+      let platformBit = write ? VirtualTPMNVIndex.ppWrite : VirtualTPMNVIndex.ppRead
+      return index.attributes & platformBit != 0
     }
     return false
   }
@@ -501,8 +570,12 @@ public struct VirtualTPM {
 
   private mutating func extend(_ command: [UInt8]) -> [UInt8] {
     guard command.count >= 27 else { return Self.failure(Self.rcInsufficient) }
-    guard let rawPcr = tpmBE(command, 10, 4), Self.extendAllowed(rawPcr)
-    else { return Self.failure(Self.parameterError(Self.rcValue, 1)) }
+    guard let rawPcr = tpmBE(command, 10, 4) else { return Self.failure(Self.rcInsufficient) }
+    let nullHandle: UInt64 = 0x4000_0007
+    if rawPcr != nullHandle {
+      guard rawPcr < 24 else { return Self.failure(Self.handleError(Self.rcHandle, 1)) }
+      guard Self.extendAllowed(rawPcr) else { return Self.failure(Self.rcLocality) }
+    }
     let session: VirtualTPMPasswordSession
     switch Self.passwordSession(command, sizeAt: 14) {
     case .failure(let code): return Self.failure(code)
@@ -511,12 +584,16 @@ public struct VirtualTPM {
     // PCR extension in locality zero uses the PCR's implicit write authority.
     // The password session must therefore be exactly the empty password session;
     // accepting a caller-chosen secret here would create a second PCR authority.
-    guard session.password.isEmpty else { return Self.failure(Self.rcNVAuthorization) }
+    guard session.password.isEmpty else {
+      return Self.failure(Self.sessionError(Self.rcBadAuth, 1))
+    }
     guard session.end + 38 == command.count,
       tpmBE(command, session.end, 4) == 1,
       tpmBE(command, session.end + 4, 2) == 0x000b
-    else { return Self.failure(Self.parameterError(Self.rcSize, 2)) }
-    extendOnePcr(Int(rawPcr), digest: Array(command[(session.end + 6)..<(session.end + 38)]))
+    else { return Self.failure(Self.parameterError(Self.rcSize, 1)) }
+    if rawPcr != nullHandle {
+      extendOnePcr(Int(rawPcr), digest: Array(command[(session.end + 6)..<(session.end + 38)]))
+    }
     return Self.success(tag: 0x8002, body: [], sessions: true)
   }
 
@@ -529,15 +606,18 @@ public struct VirtualTPM {
     guard command.count >= 27 else { return Self.failure(Self.rcInsufficient) }
     guard let rawPcr = tpmBE(command, 10, 4) else { return Self.failure(Self.rcInsufficient) }
     let nullHandle: UInt64 = 0x4000_0007
-    guard rawPcr == nullHandle || Self.extendAllowed(rawPcr) else {
-      return Self.failure(Self.parameterError(Self.rcValue, 1))
+    if rawPcr != nullHandle {
+      guard rawPcr < 24 else { return Self.failure(Self.handleError(Self.rcHandle, 1)) }
+      guard Self.extendAllowed(rawPcr) else { return Self.failure(Self.rcLocality) }
     }
     let session: VirtualTPMPasswordSession
     switch Self.passwordSession(command, sizeAt: 14) {
     case .failure(let code): return Self.failure(code)
     case .success(let value): session = value
     }
-    guard session.password.isEmpty else { return Self.failure(Self.rcNVAuthorization) }
+    guard session.password.isEmpty else {
+      return Self.failure(Self.sessionError(Self.rcBadAuth, 1))
+    }
     guard session.end + 2 <= command.count, let eventSize = tpmBE(command, session.end, 2),
       eventSize <= 1024, session.end + 2 + Int(eventSize) == command.count
     else { return Self.failure(Self.parameterError(Self.rcSize, 1)) }
@@ -558,7 +638,7 @@ public struct VirtualTPM {
   private mutating func pcrReset(_ command: [UInt8]) -> [UInt8] {
     guard command.count >= 27 else { return Self.failure(Self.rcInsufficient) }
     guard let rawPcr = tpmBE(command, 10, 4), rawPcr < 24 else {
-      return Self.failure(Self.parameterError(Self.rcHandle, 1))
+      return Self.failure(Self.handleError(Self.rcHandle, 1))
     }
     guard rawPcr == 16 || rawPcr == 23 else { return Self.failure(Self.rcLocality) }
     let session: VirtualTPMPasswordSession
@@ -567,7 +647,7 @@ public struct VirtualTPM {
     case .success(let value): session = value
     }
     guard session.end == command.count, session.password.isEmpty else {
-      return Self.failure(Self.rcNVAuthorization)
+      return Self.failure(Self.sessionError(Self.rcBadAuth, 1))
     }
     pcrs[Int(rawPcr)] = [UInt8](repeating: 0, count: 32)
     pcrUpdateCounter &+= 1
@@ -602,7 +682,8 @@ public struct VirtualTPM {
     tpmAppendBE(&body, 32, 2)
     body.append(contentsOf: digest)
     guard let ticket = hashcheckTicket(
-      digest: digest, hierarchy: hierarchy, unsafe: Self.generatedPrefixUnsafe(data))
+      digest: digest, hierarchy: hierarchy,
+      unsafe: data.count < 4 || Self.generatedPrefixUnsafe(data))
     else { return Self.failure(Self.rcFailure) }
     body.append(contentsOf: ticket)
     return Self.success(tag: 0x8001, body: body, sessions: false)
@@ -666,7 +747,7 @@ public struct VirtualTPM {
   /// or after them.
   private static func twoPasswordSessions(
     _ command: [UInt8], sizeAt: Int
-  ) -> VirtualTPMSessionParse {
+  ) -> VirtualTPMTwoSessionParse {
     guard let authorizationSize = tpmBE(command, sizeAt, 4), authorizationSize <= 4096,
       authorizationSize <= UInt64(command.count), sizeAt + 4 <= command.count
     else { return .failure(Self.rcInsufficient) }
@@ -675,31 +756,46 @@ public struct VirtualTPM {
     guard size <= command.count - start else { return .failure(Self.rcAuthMissing) }
     let areaEnd = start + size
 
-    func oneSession(_ at: Int, limit: Int) -> VirtualTPMPasswordSession? {
-      guard limit - at >= 9, tpmBE(command, at, 4) == UInt64(Self.passwordSessionHandle),
-        tpmBE(command, at + 4, 2) == 0, command[at + 6] <= 1
-      else { return nil }
+    func oneSession(_ at: Int, limit: Int, number: UInt32) -> VirtualTPMSessionParse {
+      guard limit - at >= 9 else { return .failure(Self.rcAuthMissing) }
+      guard tpmBE(command, at, 4) == UInt64(Self.passwordSessionHandle) else {
+        return .failure(Self.sessionError(Self.rcHandle, number))
+      }
+      guard tpmBE(command, at + 4, 2) == 0 else {
+        return .failure(Self.sessionError(Self.rcNonce, number))
+      }
+      guard command[at + 6] & 0xfe == 0 else {
+        return .failure(Self.sessionError(Self.rcAttributes, number))
+      }
       let passwordSize = Int(tpmBE(command, at + 7, 2) ?? 0xffff)
-      guard passwordSize <= 64, 9 + passwordSize <= limit - at else { return nil }
-      return VirtualTPMPasswordSession(
-        end: at + 9 + passwordSize, password: Array(command[(at + 9)..<(at + 9 + passwordSize)]))
+      guard passwordSize <= 64, 9 + passwordSize <= limit - at else {
+        return .failure(Self.sessionError(Self.rcSize, number))
+      }
+      return .success(
+        VirtualTPMPasswordSession(
+          end: at + 9 + passwordSize, password: Array(command[(at + 9)..<(at + 9 + passwordSize)])))
     }
 
-    guard size >= 18, let first = oneSession(start, limit: areaEnd),
-      let second = oneSession(first.end, limit: areaEnd), second.end == areaEnd
-    else { return .failure(Self.rcAuthMissing) }
-    // The sessions are validated as one unit; the caller reads the two
-    // passwords back out of the command at the same offsets.
-    return .success(
-      VirtualTPMPasswordSession(end: areaEnd, password: first.password + second.password))
+    guard size >= 18 else { return .failure(Self.rcAuthMissing) }
+    let first: VirtualTPMPasswordSession
+    switch oneSession(start, limit: areaEnd, number: 1) {
+    case .failure(let code): return .failure(code)
+    case .success(let value): first = value
+    }
+    let second: VirtualTPMPasswordSession
+    switch oneSession(first.end, limit: areaEnd, number: 2) {
+    case .failure(let code): return .failure(code)
+    case .success(let value): second = value
+    }
+    guard second.end == areaEnd else { return .failure(Self.rcAuthsize) }
+    return .success(VirtualTPMTwoPasswordSessions(first: first, second: second, end: areaEnd))
   }
 
   /// TPM2_HashSequenceStart. A SHA-256 algorithm starts a plain hash
-  /// sequence; TPM_ALG_NULL with a non-empty auth starts an HMAC sequence
-  /// keyed by exactly those bytes, and TPM_ALG_NULL with empty auth starts
-  /// an event sequence, which only TPM2_EventSequenceComplete may finish.
-  /// No other algorithm exists in this profile, and no command-defined
-  /// sequence outlives the object inventory's four slots.
+  /// sequence and TPM_ALG_NULL starts an event sequence; in both cases the
+  /// auth parameter becomes the sequence object's authValue. No other
+  /// algorithm exists in this profile, and no command-defined sequence
+  /// outlives the object inventory's four slots.
   private mutating func hashSequenceStart(_ command: [UInt8]) -> [UInt8] {
     guard command.count >= 14, let authSize = tpmBE(command, 10, 2), authSize <= 64,
       12 + Int(authSize) + 2 == command.count
@@ -718,20 +814,8 @@ public struct VirtualTPM {
     }
     var handle = VirtualTPMSequence.firstHandle
     while sequences[handle] != nil { handle += 1 }
-    var sequence = VirtualTPMSequence(
-      event: algorithm == nullAlgorithm && auth.isEmpty,
-      auth: auth,
-      hmacKey: algorithm == nullAlgorithm && !auth.isEmpty ? auth : nil,
-      hasher: TPM2SHA256(), prefix: [])
-    if let key = sequence.hmacKey {
-      var innerPad: [UInt8] = []
-      for index in 0..<64 {
-        let keyByte: UInt8 = index < key.count ? key[index] : 0
-        innerPad.append(keyByte ^ 0x36)
-      }
-      sequence.hasher.add(innerPad)
-    }
-    sequences[handle] = sequence
+    sequences[handle] = VirtualTPMSequence(
+      event: algorithm == nullAlgorithm, auth: auth, hasher: TPM2SHA256(), prefix: [])
     var body: [UInt8] = []
     tpmAppendBE(&body, UInt64(handle), 4)
     return Self.success(tag: 0x8001, body: body, sessions: false)
@@ -751,14 +835,14 @@ public struct VirtualTPM {
   {
     guard command.count >= 27, let rawHandle = tpmBE(command, 10, 4),
       rawHandle <= UInt64(UInt32.max), let sequence = sequences[UInt32(rawHandle)]
-    else { return .failure(Self.parameterError(Self.rcHandle, number)) }
+    else { return .failure(Self.handleError(Self.rcHandle, number)) }
     let session: VirtualTPMPasswordSession
     switch Self.passwordSession(command, sizeAt: 14) {
     case .failure(let code): return .failure(code)
     case .success(let value): session = value
     }
     guard tpmEqualSecret(session.password, sequence.auth) else {
-      return .failure(Self.rcNVAuthorization)
+      return .failure(Self.sessionError(Self.rcBadAuth, 1))
     }
     return .success(sequence, session.end)
   }
@@ -773,7 +857,7 @@ public struct VirtualTPM {
       guard parameterStart + 2 <= command.count,
         let size = tpmBE(command, parameterStart, 2), size <= 1024,
         parameterStart + 2 + Int(size) == command.count
-      else { return Self.failure(Self.parameterError(Self.rcSize, 2)) }
+      else { return Self.failure(Self.parameterError(Self.rcSize, 1)) }
       var updated = sequence
       updated.update(command[(parameterStart + 2)..<command.count])
       guard let rawHandle = tpmBE(command, 10, 4) else { return Self.failure(Self.rcInsufficient) }
@@ -783,35 +867,36 @@ public struct VirtualTPM {
   }
 
   /// TPM2_SequenceComplete. The final buffer joins the accumulated message
-  /// before the digest or HMAC closes over it; the sequence object is
-  /// consumed either way. Event sequences are the wrong type here and keep
-  /// their object: only TPM2_EventSequenceComplete finishes them.
+  /// before the digest closes over it; the sequence object is consumed only
+  /// by a successful completion. Event sequences are the wrong type here and
+  /// keep their object: only TPM2_EventSequenceComplete finishes them.
   private mutating func sequenceComplete(_ command: [UInt8]) -> [UInt8] {
     switch sequenceAuthorization(command, parameter: 1) {
     case .failure(let code): return Self.failure(code)
     case .success(let sequence, let parameterStart):
-      guard !sequence.event else { return Self.failure(Self.parameterError(Self.rcMode, 1)) }
+      guard !sequence.event else { return Self.failure(Self.handleError(Self.rcMode, 1)) }
       guard parameterStart + 2 <= command.count,
         let size = tpmBE(command, parameterStart, 2), size <= 1024,
         parameterStart + 2 + Int(size) + 4 == command.count,
         let rawHierarchy = tpmBE(command, command.count - 4, 4)
-      else { return Self.failure(Self.parameterError(Self.rcSize, 2)) }
+      else { return Self.failure(Self.parameterError(Self.rcSize, 1)) }
       let hierarchy = UInt32(rawHierarchy)
       let ticketHierarchies: Set<UInt32> = [0x4000_0001, 0x4000_000b, 0x4000_000c]
       guard hierarchy == Self.nullHierarchyHandle || ticketHierarchies.contains(hierarchy) else {
-        return Self.failure(Self.parameterError(Self.rcHierarchy, 3))
+        return Self.failure(Self.parameterError(Self.rcHierarchy, 2))
       }
       var completed = sequence
       completed.update(command[(parameterStart + 2)..<(parameterStart + 2 + Int(size))])
-      guard let rawHandle = tpmBE(command, 10, 4) else { return Self.failure(Self.rcInsufficient) }
-      sequences.removeValue(forKey: UInt32(rawHandle))
       let digest = completed.result()
-      // HMAC output is keyed evidence of outside input and cannot masquerade
-      // as a measurement of TPM-generated bytes; the generated-prefix test
-      // applies to unkeyed hash measurements only.
-      let unsafe = sequence.hmacKey == nil && Self.generatedPrefixUnsafe(completed.prefix)
+      // The architecture's sign-safety test is deliberately first-buffer
+      // exact: it does not accumulate four bytes over separate calls. A short
+      // first buffer is unsafe even when later bytes do not have the
+      // generated-value prefix.
+      let unsafe = completed.firstBufferTooShort || Self.generatedPrefixUnsafe(completed.prefix)
       guard let ticket = hashcheckTicket(digest: digest, hierarchy: hierarchy, unsafe: unsafe)
       else { return Self.failure(Self.rcFailure) }
+      guard let rawHandle = tpmBE(command, 10, 4) else { return Self.failure(Self.rcInsufficient) }
+      sequences.removeValue(forKey: UInt32(rawHandle))
       var body: [UInt8] = []
       tpmAppendBE(&body, 32, 2)
       body.append(contentsOf: digest)
@@ -826,24 +911,31 @@ public struct VirtualTPM {
   /// measuring without extending — and the answer is the bank's digest list.
   private mutating func eventSequenceComplete(_ command: [UInt8]) -> [UInt8] {
     guard command.count >= 31 else { return Self.failure(Self.rcInsufficient) }
-    guard let rawPcr = tpmBE(command, 10, 4), let rawHandle = tpmBE(command, 14, 4),
-      rawHandle <= UInt64(UInt32.max)
-    else { return Self.failure(Self.parameterError(Self.rcHandle, 1)) }
-    guard rawPcr == UInt64(Self.nullHierarchyHandle) || Self.extendAllowed(rawPcr) else {
-      return Self.failure(Self.parameterError(Self.rcValue, 1))
+    guard let rawPcr = tpmBE(command, 10, 4), let rawHandle = tpmBE(command, 14, 4)
+    else { return Self.failure(Self.rcInsufficient) }
+    if rawPcr != UInt64(Self.nullHierarchyHandle) {
+      guard rawPcr < 24 else { return Self.failure(Self.handleError(Self.rcHandle, 1)) }
+      guard Self.extendAllowed(rawPcr) else { return Self.failure(Self.rcLocality) }
     }
     guard let sequence = sequences[UInt32(rawHandle)] else {
-      return Self.failure(Self.parameterError(Self.rcHandle, 2))
+      return Self.failure(Self.handleError(Self.rcHandle, 2))
     }
-    guard sequence.event else { return Self.failure(Self.parameterError(Self.rcMode, 2)) }
-    let sessions: VirtualTPMPasswordSession
+    guard sequence.event else { return Self.failure(Self.handleError(Self.rcMode, 2)) }
+    let sessions: VirtualTPMTwoPasswordSessions
     switch Self.twoPasswordSessions(command, sizeAt: 18) {
     case .failure(let code): return Self.failure(code)
     case .success(let value): sessions = value
     }
-    // Both authorizations are the empty password: the PCR's locality-zero
-    // write authority and the event sequence's always-empty authValue.
-    guard sessions.password.isEmpty else { return Self.failure(Self.rcNVAuthorization) }
+    // The first authorization is the PCR's locality-zero write authority,
+    // which is empty in this machine profile. The second is exactly the
+    // event sequence object's authValue; HashSequenceStart may have given it
+    // a non-empty value.
+    guard sessions.first.password.isEmpty else {
+      return Self.failure(Self.sessionError(Self.rcBadAuth, 1))
+    }
+    guard tpmEqualSecret(sessions.second.password, sequence.auth) else {
+      return Self.failure(Self.sessionError(Self.rcBadAuth, 2))
+    }
     guard sessions.end + 2 <= command.count,
       let size = tpmBE(command, sessions.end, 2), size <= 1024,
       sessions.end + 2 + Int(size) == command.count
@@ -859,7 +951,7 @@ public struct VirtualTPM {
     tpmAppendBE(&body, 1, 4)
     tpmAppendBE(&body, 0x000b, 2)
     body.append(contentsOf: digest)
-    return Self.success(tag: 0x8002, body: body, sessions: true)
+    return Self.success(tag: 0x8002, body: body, sessions: true, sessionCount: 2)
   }
 
   /// TPM2_FlushContext for this profile's one transient object kind. Flushing
@@ -871,7 +963,7 @@ public struct VirtualTPM {
       rawHandle <= UInt64(UInt32.max)
     else { return Self.failure(Self.parameterError(Self.rcSize, 1)) }
     guard sequences.removeValue(forKey: UInt32(rawHandle)) != nil else {
-      return Self.failure(Self.parameterError(Self.rcHandle, 1))
+      return Self.failure(Self.handleError(Self.rcHandle, 1))
     }
     return Self.success(tag: 0x8001, body: [], sessions: false)
   }
@@ -1102,9 +1194,8 @@ public struct VirtualTPM {
 
   private func nvPublic(_ command: [UInt8]) -> [UInt8] {
     guard command.count == 14 else { return Self.failure(Self.parameterError(Self.rcSize, 1)) }
-    guard let raw = tpmBE(command, 10, 4), let index = nvIndex(raw) else {
-      return Self.failure(Self.parameterError(Self.rcHandle, 1))
-    }
+    guard let raw = tpmBE(command, 10, 4) else { return Self.failure(Self.rcInsufficient) }
+    guard let index = nvIndex(raw) else { return Self.failure(Self.handleError(Self.rcHandle, 1)) }
     var body: [UInt8] = []
     let publicArea = index.publicArea()
     tpmAppendBE(&body, UInt64(publicArea.count), 2)
@@ -1115,29 +1206,32 @@ public struct VirtualTPM {
 
   private mutating func nvRead(_ command: [UInt8]) -> [UInt8] {
     guard command.count >= 23 else { return Self.failure(Self.rcInsufficient) }
-    guard let authHandle = tpmBE(command, 10, 4), let rawIndex = tpmBE(command, 14, 4),
-      let index = nvIndex(rawIndex)
-    else { return Self.failure(Self.parameterError(Self.rcHandle, 1)) }
+    guard let authHandle = tpmBE(command, 10, 4), let rawIndex = tpmBE(command, 14, 4)
+    else { return Self.failure(Self.rcInsufficient) }
+    guard let index = nvIndex(rawIndex) else { return Self.failure(Self.handleError(Self.rcHandle, 2)) }
     let session: VirtualTPMPasswordSession
     switch Self.passwordSession(command, sizeAt: 18) {
     case .failure(let code): return Self.failure(code)
     case .success(let value): session = value
     }
-    guard nvAuthorized(index, authHandle: authHandle, password: session.password, write: false)
-    else { return Self.failure(Self.rcNVAuthorization) }
+    guard nvCredentialValid(index, authHandle: authHandle, password: session.password, write: false)
+    else { return Self.failure(nvCredentialFailure(index, authHandle: authHandle, write: false)) }
     guard session.end + 4 == command.count, let size = tpmBE(command, session.end, 2),
       let offset = tpmBE(command, session.end + 2, 2)
     else { return Self.failure(Self.parameterError(Self.rcSize, 2)) }
     if index.attributes & VirtualTPMNVIndex.readLocked != 0 { return Self.failure(Self.rcNVLocked) }
+    guard nvAccessPermitted(index, authHandle: authHandle, write: false)
+    else { return Self.failure(Self.rcNVAuthorization) }
     if index.attributes & VirtualTPMNVIndex.written == 0 {
       return Self.failure(Self.rcNVUninitialized)
     }
-    guard size != 0, size <= UInt64(index.data.count),
-      offset <= UInt64(index.data.count) - size
-    else { return Self.failure(Self.parameterError(Self.rcNVRange, 2)) }
     guard size <= UInt64(Self.nvBufferLimit) else {
       return Self.failure(Self.parameterError(Self.rcValue, 1))
     }
+    guard offset <= UInt64(index.data.count) else {
+      return Self.failure(Self.parameterError(Self.rcValue, 2))
+    }
+    guard size <= UInt64(index.data.count) - offset else { return Self.failure(Self.rcNVRange) }
     var body: [UInt8] = []
     tpmAppendBE(&body, size, 2)
     body.append(contentsOf: index.data[Int(offset)..<Int(offset + size)])
@@ -1146,34 +1240,39 @@ public struct VirtualTPM {
 
   private mutating func nvWrite(_ command: [UInt8]) -> [UInt8] {
     guard command.count >= 23 else { return Self.failure(Self.rcInsufficient) }
-    guard let authHandle = tpmBE(command, 10, 4), let rawIndex = tpmBE(command, 14, 4),
-      var index = nvIndex(rawIndex)
-    else { return Self.failure(Self.parameterError(Self.rcHandle, 1)) }
-    // TPM2_NV_Write is the ordinary index's write path. Counters, bit
-    // fields and hash chains each have exactly one command of their own;
-    // the architectural error for writing them here is the same lock class
-    // of refusal the counter already had.
-    if index.type != VirtualTPMNVIndex.ordinary || index.attributes & VirtualTPMNVIndex.writeLocked != 0
-    {
-      return Self.failure(Self.rcNVLocked)
+    guard let authHandle = tpmBE(command, 10, 4), let rawIndex = tpmBE(command, 14, 4)
+    else { return Self.failure(Self.rcInsufficient) }
+    guard var index = nvIndex(rawIndex) else {
+      return Self.failure(Self.handleError(Self.rcHandle, 2))
     }
     let session: VirtualTPMPasswordSession
     switch Self.passwordSession(command, sizeAt: 18) {
     case .failure(let code): return Self.failure(code)
     case .success(let value): session = value
     }
-    guard nvAuthorized(index, authHandle: authHandle, password: session.password, write: true)
-    else { return Self.failure(Self.rcNVAuthorization) }
+    guard nvCredentialValid(index, authHandle: authHandle, password: session.password, write: true)
+    else { return Self.failure(nvCredentialFailure(index, authHandle: authHandle, write: true)) }
     guard session.end + 4 <= command.count, let size = tpmBE(command, session.end, 2),
-      size != 0, size <= UInt64(Self.nvBufferLimit),
+      size <= UInt64(Self.nvBufferLimit),
       session.end + 2 + Int(size) + 2 == command.count,
-      let offset = tpmBE(command, session.end + 2 + Int(size), 2),
-      size <= UInt64(index.data.count), offset <= UInt64(index.data.count) - size
+      let offset = tpmBE(command, session.end + 2 + Int(size), 2)
     else { return Self.failure(Self.parameterError(Self.rcNVRange, 2)) }
-    if index.attributes & VirtualTPMNVIndex.writeAll != 0,
-      offset != 0 || Int(size) != index.data.count
-    {
+    // TPM2_NV_Write is the ordinary index's write path. Counters, bit
+    // fields and hash chains each have exactly one command of their own.
+    // Session authorization is evaluated before the lock state; lock state
+    // is then evaluated before the index type, matching the common NV write
+    // access path. TPM2_NV_Write's own wrong-type answer is the unadorned
+    // architectural attributes error.
+    if index.attributes & VirtualTPMNVIndex.writeLocked != 0 { return Self.failure(Self.rcNVLocked) }
+    guard nvAccessPermitted(index, authHandle: authHandle, write: true)
+    else { return Self.failure(Self.rcNVAuthorization) }
+    if index.type != VirtualTPMNVIndex.ordinary { return Self.failure(Self.rcAttributes) }
+    guard offset <= UInt64(index.data.count) else {
       return Self.failure(Self.parameterError(Self.rcValue, 2))
+    }
+    guard size <= UInt64(index.data.count) - offset else { return Self.failure(Self.rcNVRange) }
+    if index.attributes & VirtualTPMNVIndex.writeAll != 0, Int(size) != index.data.count {
+      return Self.failure(Self.rcNVRange)
     }
     index.write(command[(session.end + 2)..<(session.end + 2 + Int(size))], at: Int(offset))
     nv[index.index] = index
@@ -1182,12 +1281,10 @@ public struct VirtualTPM {
 
   private mutating func nvIncrement(_ command: [UInt8]) -> [UInt8] {
     guard command.count >= 18 else { return Self.failure(Self.rcInsufficient) }
-    guard let authHandle = tpmBE(command, 10, 4), let rawIndex = tpmBE(command, 14, 4),
-      var index = nvIndex(rawIndex)
-    else { return Self.failure(Self.parameterError(Self.rcHandle, 1)) }
-    if index.type != VirtualTPMNVIndex.counter || index.attributes & VirtualTPMNVIndex.writeLocked != 0
-    {
-      return Self.failure(Self.rcNVLocked)
+    guard let authHandle = tpmBE(command, 10, 4), let rawIndex = tpmBE(command, 14, 4)
+    else { return Self.failure(Self.rcInsufficient) }
+    guard var index = nvIndex(rawIndex) else {
+      return Self.failure(Self.handleError(Self.rcHandle, 2))
     }
     let session: VirtualTPMPasswordSession
     switch Self.passwordSession(command, sizeAt: 18) {
@@ -1195,8 +1292,14 @@ public struct VirtualTPM {
     case .success(let value): session = value
     }
     guard session.end == command.count,
-      nvAuthorized(index, authHandle: authHandle, password: session.password, write: true)
+      nvCredentialValid(index, authHandle: authHandle, password: session.password, write: true)
+    else { return Self.failure(nvCredentialFailure(index, authHandle: authHandle, write: true)) }
+    if index.attributes & VirtualTPMNVIndex.writeLocked != 0 { return Self.failure(Self.rcNVLocked) }
+    guard nvAccessPermitted(index, authHandle: authHandle, write: true)
     else { return Self.failure(Self.rcNVAuthorization) }
+    if index.type != VirtualTPMNVIndex.counter {
+      return Self.failure(Self.handleError(Self.rcAttributes, 2))
+    }
     index.increment()
     nv[index.index] = index
     return Self.success(tag: 0x8002, body: [], sessions: true)
@@ -1207,12 +1310,10 @@ public struct VirtualTPM {
   /// the operation is idempotent exactly as the architecture's OR is.
   private mutating func nvSetBits(_ command: [UInt8]) -> [UInt8] {
     guard command.count >= 18 else { return Self.failure(Self.rcInsufficient) }
-    guard let authHandle = tpmBE(command, 10, 4), let rawIndex = tpmBE(command, 14, 4),
-      var index = nvIndex(rawIndex)
-    else { return Self.failure(Self.parameterError(Self.rcHandle, 1)) }
-    if index.type != VirtualTPMNVIndex.bits || index.attributes & VirtualTPMNVIndex.writeLocked != 0
-    {
-      return Self.failure(Self.rcNVLocked)
+    guard let authHandle = tpmBE(command, 10, 4), let rawIndex = tpmBE(command, 14, 4)
+    else { return Self.failure(Self.rcInsufficient) }
+    guard var index = nvIndex(rawIndex) else {
+      return Self.failure(Self.handleError(Self.rcHandle, 2))
     }
     let session: VirtualTPMPasswordSession
     switch Self.passwordSession(command, sizeAt: 18) {
@@ -1220,8 +1321,14 @@ public struct VirtualTPM {
     case .success(let value): session = value
     }
     guard session.end + 8 == command.count,
-      nvAuthorized(index, authHandle: authHandle, password: session.password, write: true)
+      nvCredentialValid(index, authHandle: authHandle, password: session.password, write: true)
+    else { return Self.failure(nvCredentialFailure(index, authHandle: authHandle, write: true)) }
+    if index.attributes & VirtualTPMNVIndex.writeLocked != 0 { return Self.failure(Self.rcNVLocked) }
+    guard nvAccessPermitted(index, authHandle: authHandle, write: true)
     else { return Self.failure(Self.rcNVAuthorization) }
+    if index.type != VirtualTPMNVIndex.bits {
+      return Self.failure(Self.handleError(Self.rcAttributes, 2))
+    }
     index.orBits(command[session.end..<(session.end + 8)])
     nv[index.index] = index
     return Self.success(tag: 0x8002, body: [], sessions: true)
@@ -1233,12 +1340,10 @@ public struct VirtualTPM {
   /// PCR's history does.
   private mutating func nvExtend(_ command: [UInt8]) -> [UInt8] {
     guard command.count >= 20 else { return Self.failure(Self.rcInsufficient) }
-    guard let authHandle = tpmBE(command, 10, 4), let rawIndex = tpmBE(command, 14, 4),
-      var index = nvIndex(rawIndex)
-    else { return Self.failure(Self.parameterError(Self.rcHandle, 1)) }
-    if index.type != VirtualTPMNVIndex.extend || index.attributes & VirtualTPMNVIndex.writeLocked != 0
-    {
-      return Self.failure(Self.rcNVLocked)
+    guard let authHandle = tpmBE(command, 10, 4), let rawIndex = tpmBE(command, 14, 4)
+    else { return Self.failure(Self.rcInsufficient) }
+    guard var index = nvIndex(rawIndex) else {
+      return Self.failure(Self.handleError(Self.rcHandle, 2))
     }
     let session: VirtualTPMPasswordSession
     switch Self.passwordSession(command, sizeAt: 18) {
@@ -1248,8 +1353,14 @@ public struct VirtualTPM {
     guard session.end + 2 <= command.count, let size = tpmBE(command, session.end, 2),
       size <= 1024, session.end + 2 + Int(size) == command.count
     else { return Self.failure(Self.parameterError(Self.rcSize, 2)) }
-    guard nvAuthorized(index, authHandle: authHandle, password: session.password, write: true)
+    guard nvCredentialValid(index, authHandle: authHandle, password: session.password, write: true)
+    else { return Self.failure(nvCredentialFailure(index, authHandle: authHandle, write: true)) }
+    if index.attributes & VirtualTPMNVIndex.writeLocked != 0 { return Self.failure(Self.rcNVLocked) }
+    guard nvAccessPermitted(index, authHandle: authHandle, write: true)
     else { return Self.failure(Self.rcNVAuthorization) }
+    if index.type != VirtualTPMNVIndex.extend {
+      return Self.failure(Self.handleError(Self.rcAttributes, 2))
+    }
     index.extendChain(with: command[(session.end + 2)..<command.count])
     nv[index.index] = index
     return Self.success(tag: 0x8002, body: [], sessions: true)
@@ -1265,24 +1376,28 @@ public struct VirtualTPM {
   /// any byte or counter changes.
   private mutating func nvLock(_ command: [UInt8], write: Bool) -> [UInt8] {
     guard command.count >= 18 else { return Self.failure(Self.rcInsufficient) }
-    guard let authHandle = tpmBE(command, 10, 4), let rawIndex = tpmBE(command, 14, 4),
-      var index = nvIndex(rawIndex)
-    else { return Self.failure(Self.parameterError(Self.rcHandle, 1)) }
+    guard let authHandle = tpmBE(command, 10, 4), let rawIndex = tpmBE(command, 14, 4)
+    else { return Self.failure(Self.rcInsufficient) }
+    guard var index = nvIndex(rawIndex) else {
+      return Self.failure(Self.handleError(Self.rcHandle, 2))
+    }
     let session: VirtualTPMPasswordSession
     switch Self.passwordSession(command, sizeAt: 18) {
     case .failure(let code): return Self.failure(code)
     case .success(let value): session = value
     }
     guard session.end == command.count,
-      nvAuthorized(index, authHandle: authHandle, password: session.password, write: write)
-    else { return Self.failure(Self.rcNVAuthorization) }
+      nvCredentialValid(index, authHandle: authHandle, password: session.password, write: write)
+    else { return Self.failure(nvCredentialFailure(index, authHandle: authHandle, write: write)) }
     let lockBit = write ? VirtualTPMNVIndex.writeLocked : VirtualTPMNVIndex.readLocked
     if index.attributes & lockBit == 0 {
+      guard nvAccessPermitted(index, authHandle: authHandle, write: write)
+      else { return Self.failure(Self.rcNVAuthorization) }
       let authority = write
         ? VirtualTPMNVIndex.writeDefine | VirtualTPMNVIndex.writeUntilRestart
         : VirtualTPMNVIndex.readUntilRestart
       guard index.attributes & authority != 0 else {
-        return Self.failure(Self.parameterError(Self.rcHandle, 2))
+        return Self.failure(Self.handleError(Self.rcAttributes, 2))
       }
       index.lock(write: write)
       nv[index.index] = index
@@ -1323,9 +1438,9 @@ public struct VirtualTPM {
       out.put(UInt64(key), 4)
       out.put(sequence.event)
       out.put(counted: sequence.auth)
-      out.put(sequence.hmacKey != nil)
-      out.put(counted: sequence.hmacKey ?? [])
       out.put(counted: sequence.prefix)
+      out.put(sequence.firstBufferSeen)
+      out.put(sequence.firstBufferTooShort)
       sequence.hasher.encodeState(into: &out)
     }
   }
@@ -1378,23 +1493,23 @@ public struct VirtualTPM {
       let handle = UInt32(reader.take(4))
       let event = reader.flag()
       let auth = reader.counted()
-      let keyed = reader.flag()
-      let key = reader.counted()
       let prefix = reader.counted()
-      guard !reader.failed, prefix.count <= 4, auth.count <= 64, key.count <= 64,
+      let firstBufferSeen = reader.flag()
+      let firstBufferTooShort = reader.flag()
+      guard !reader.failed, prefix.count <= 4, auth.count <= 64,
         handle >= VirtualTPMSequence.firstHandle,
         handle < VirtualTPMSequence.firstHandle &+ UInt32(VirtualTPMSequence.slotCount),
         recordedSequences[handle] == nil, let hasher = TPM2SHA256.decodeState(from: &reader)
       else { return false }
-      // The construction invariants of each sequence kind: an event sequence
-      // is unkeyed with empty auth, an HMAC sequence's key is exactly its
-      // authValue, and a key is present exactly when the object is keyed.
-      // Anything else is foreign state, not a benign variation.
-      guard keyed == !key.isEmpty, !keyed || key == auth,
-        !event || (!keyed && auth.isEmpty)
+      // The first-buffer evidence has construction invariants too: no buffer
+      // can have been short before one existed, and bytes cannot be recorded
+      // when no buffer was ever presented. Anything else is foreign state,
+      // not a benign variation.
+      guard !firstBufferTooShort || firstBufferSeen, firstBufferSeen || prefix.isEmpty
       else { return false }
       recordedSequences[handle] = VirtualTPMSequence(
-        event: event, auth: auth, hmacKey: keyed ? key : nil, hasher: hasher, prefix: prefix)
+        event: event, auth: auth, hasher: hasher, prefix: prefix,
+        firstBufferSeen: firstBufferSeen, firstBufferTooShort: firstBufferTooShort)
     }
     guard !reader.failed else { return false }
     initialized = wasInitialized
