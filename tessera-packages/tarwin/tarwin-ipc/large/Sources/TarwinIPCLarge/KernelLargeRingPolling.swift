@@ -860,16 +860,12 @@ extension SerializedLargeRingPollMachine where M: KernelLargeRingPollPassMachine
   }
 }
 
-/// How a production ring-polling composition finds the ring-owner process's
-/// kernel-memory buffer account. This is deliberately separate from the
-/// memory type: service processes may be accounted through a process table,
-/// job ledger or fixed bootstrap record depending on the kernel image, while
-/// the channel algorithm needs only the account number.
-public protocol KernelLargeRingPollAccounting {
-  /// The buffer account charged for kernel memory held for `process`.
-  @_semantics("tarwin.context.any")
-  func bufferAccount(for process: UnsafeMutablePointer<ProcessCallState>) -> UInt64
-}
+/// How a production large-message ring-polling composition finds the
+/// ring-owner process's kernel-memory buffer account. This is the shared
+/// kernel ring-polling boundary: service processes may be accounted through
+/// a process table, job ledger or fixed bootstrap record depending on the
+/// kernel image, while the channel algorithm needs only the account number.
+public typealias KernelLargeRingPollAccounting = KernelRingPollAccounting
 
 /// Production memory-manager-backed `KernelRingPollComposition` (Tarwin
 /// §10.5 and §16.1).
