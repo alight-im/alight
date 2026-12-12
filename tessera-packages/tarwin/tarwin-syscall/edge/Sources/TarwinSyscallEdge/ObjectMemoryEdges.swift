@@ -144,18 +144,16 @@ public func assessObjectWaitWire(_ maskWord: UInt64) -> ObjectWaitWireAssessment
 }
 
 /// The generic Object.waitAsync wire edge. Options are LibTessera's Once,
-/// Repeat and Edge ordinal values 0, 1 and 2; the mask is likewise nonzero
-/// and width-exact before object-kind vocabulary is consulted.
+/// Repeat and Edge ordinal values 0, 1 and 2. Unlike a synchronous wait, an
+/// asynchronous zero mask is valid wire input: it can never be satisfied but
+/// still occupies, cancels, migrates and destroys exactly one observer.
+/// Width and option shape remain independent of object-kind vocabulary.
 public func assessObjectWaitAsyncWire(
   maskWord: UInt64, optionWord: UInt64
 ) -> ObjectWaitWireAssessment {
-  switch assessObjectWaitWire(maskWord) {
-  case .valid(let mask):
-    guard optionWord <= 2 else { return .refused(.unknownOption(optionWord)) }
-    return .valid(mask: mask)
-  case .refused(let issue):
-    return .refused(issue)
-  }
+  guard let mask = UInt32(exactly: maskWord) else { return .refused(.maskNotUInt32) }
+  guard optionWord <= 2 else { return .refused(.unknownOption(optionWord)) }
+  return .valid(mask: mask)
 }
 
 public enum ObjectInfoWireIssue: Equatable, Sendable {

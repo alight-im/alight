@@ -11,10 +11,11 @@ private func arm(
   var word: UInt64 = address | 1 | (1 << 10)
   if !block { word |= 2 }
   if table { return address | 3 }
-  if userAccess { word |= 1 << 6 }
+  if userAccess { word |= 1 << 6; word |= 1 << 11 }
   if readOnly { word |= 1 << 7 }
   if uxn { word |= 1 << 54 }
   if pxn { word |= 1 << 53 }
+  if (userAccess && !uxn) || !pxn { word |= 1 << 50 }
   return word
 }
 
@@ -612,12 +613,12 @@ final class PageTableEntryValidationTests: XCTestCase {
     // Index 14 is a user guarded-control-stack leaf: control-flow write
     // authority, no execution. Index 9 is the same authority in the kernel
     // half. Neither may be backed by immutable code.
-    let userGCS = arm(address: page) | (UInt64(1) << 51)
+    let userGCS = arm(address: page) | (UInt64(1) << 51) | (UInt64(1) << 11)
     XCTAssertTrue(
       allowed(userGCS, .aarch64, space: .user, role: .anonymous, format: guarded))
     XCTAssertFalse(
       allowed(userGCS, .aarch64, space: .user, role: .signedImageCode, format: guarded))
-    let kernelGCS = arm(address: page, userAccess: true, pxn: false)
+    let kernelGCS = (arm(address: page, pxn: false) & ~(UInt64(1) << 50)) | (UInt64(1) << 6)
     XCTAssertTrue(
       allowed(kernelGCS, .aarch64, space: .kernel, role: .kernelData, format: guarded))
     XCTAssertFalse(
@@ -641,6 +642,254 @@ final class PageTableEntryValidationTests: XCTestCase {
       allowed(rv(address: page, w: true, user: true), .rv64, space: .user, role: .anonymous))
     XCTAssertFalse(
       allowed(rv(address: page, w: true, user: true), .rv64, space: .user, role: .signedImageCode))
+  }
+
+  func testMemoryAttributeSelectorsAreExactMachineEncodings() throws {
+    let page: UInt64 = 0x4000_0000
+
+    // AArch64 MAIR indices 0...3 are Tarwin's ordinary object cache-policy
+    // selectors. The decoded leaf reports the exact selector hardware uses.
+    for index in UInt64(0)...3 {
+      let word = arm(address: page, userAccess: true) | index << 2
+      XCTAssertTrue(allowed(word, .aarch64, space: .user, role: .anonymous))
+      guard case .leaf(let leaf) = decodePageTableEntry(
+        word, architecture: .aarch64, depthFromLeaf: 0, space: .user)
+      else {
+        XCTFail("ordinary MAIR index \(index) did not decode as a leaf")
+        continue
+      }
+      XCTAssertEqual(leaf.memoryAttribute, UInt8(index))
+    }
+
+    // MAIR index 4 is tagged normal memory only after machine-wide MTE and
+    // exact tagged-MAIR activation evidence. Indices 5...7 are never Tarwin
+    // stage-one memory types even when that evidence exists.
+    let tagged = arm(address: page, userAccess: true) | (UInt64(4) << 2)
+    let taggedFormat = ProtectedPageTableFormat.aarch64(
+      lpa2: false, permissionIndirection: false, taggedMemory: true)
+    XCTAssertFalse(allowed(tagged, .aarch64, space: .user, role: .anonymous))
+    XCTAssertTrue(
+      allowed(tagged, .aarch64, space: .user, role: .anonymous, format: taggedFormat))
+    guard case .leaf(let taggedLeaf) = decodePageTableEntry(
+      tagged, architecture: .aarch64, depthFromLeaf: 0, space: .user, format: taggedFormat)
+    else {
+      return XCTFail("evidenced tagged-memory leaf did not decode")
+    }
+    XCTAssertEqual(taggedLeaf.memoryAttribute, 4)
+    for index in UInt64(5)...7 {
+      XCTAssertFalse(
+        allowed(
+          arm(address: page, userAccess: true) | index << 2,
+          .aarch64, space: .user, role: .anonymous, format: taggedFormat))
+    }
+
+    // x64 PAT indices 0 (WB), 3 (UC for uncached/device) and 6 (WC) are the
+    // complete fixed image. Reset/legacy aliases for WT, UC- and the duplicate
+    // entries are foreign memory-type contracts rather than spelling variants.
+    for index in [UInt64(0), 3, 6] {
+      var word = x64(address: page, writable: true, user: true)
+      if index & 4 != 0 { word |= 1 << 7 }
+      if index & 2 != 0 { word |= 1 << 4 }
+      if index & 1 != 0 { word |= 1 << 3 }
+      XCTAssertTrue(allowed(word, .x64, space: .user, role: .anonymous))
+      guard case .leaf(let leaf) = decodePageTableEntry(
+        word, architecture: .x64, depthFromLeaf: 0, space: .user)
+      else {
+        XCTFail("valid PAT index \(index) did not decode as a leaf")
+        continue
+      }
+      XCTAssertEqual(leaf.memoryAttribute, UInt8(index))
+    }
+    for index in [UInt64(1), 2, 4, 5, 7] {
+      var word = x64(address: page, writable: true, user: true)
+      if index & 4 != 0 { word |= 1 << 7 }
+      if index & 2 != 0 { word |= 1 << 4 }
+      if index & 1 != 0 { word |= 1 << 3 }
+      XCTAssertFalse(allowed(word, .x64, space: .user, role: .anonymous))
+    }
+
+    // In a large x64 leaf bit 7 is the page-size bit and bit 12 is the high
+    // PAT-index bit. Index 6 therefore spans the page-size/PAT boundary, while
+    // the physical-address extraction still removes the memory-type bit.
+    let largeWriteCombining = x64(address: 0x4020_0000, user: true, large: true)
+      | (UInt64(1) << 12) | (UInt64(1) << 4)
+    XCTAssertTrue(
+      allowed(largeWriteCombining, .x64, depth: 1, space: .user, role: .anonymous))
+    guard case .leaf(let largeLeaf) = decodePageTableEntry(
+      largeWriteCombining, architecture: .x64, depthFromLeaf: 1, space: .user)
+    else {
+      return XCTFail("valid large-page WC leaf did not decode")
+    }
+    XCTAssertEqual(largeLeaf.memoryAttribute, 6)
+    XCTAssertEqual(largeLeaf.physicalAddress, 0x4020_0000)
+    let largeForeignType = x64(address: 0x4020_0000, user: true, large: true) | (UInt64(1) << 3)
+    XCTAssertFalse(
+      allowed(largeForeignType, .x64, depth: 1, space: .user, role: .anonymous))
+
+    // Mandatory Svpbmt has three defined Tarwin memory types: PMA, NC and IO.
+    // The reserved fourth encoding remains refused, and the exact defined
+    // selector is part of the decoded hardware meaning.
+    for type in UInt64(0)...2 {
+      let word = rv(address: page, r: true, w: true) | type << 61
+      XCTAssertTrue(allowed(word, .rv64, space: .kernel, role: .kernelData))
+      guard case .leaf(let leaf) = decodePageTableEntry(
+        word, architecture: .rv64, depthFromLeaf: 0, space: .kernel)
+      else {
+        XCTFail("valid PBMT value \(type) did not decode as a leaf")
+        continue
+      }
+      XCTAssertEqual(leaf.memoryAttribute, UInt8(type))
+    }
+    XCTAssertFalse(
+      allowed(rv(address: page, r: true, w: true) | (UInt64(3) << 61),
+        .rv64, space: .kernel, role: .kernelData))
+  }
+
+  func testAarch64ExecutableLeavesAreExactlyBranchTargetGuarded() throws {
+    let page: UInt64 = 0x4000_0000
+    let guardBit = UInt64(1) << 50
+
+    // User signed code and kernel code both publish as guarded pages in the
+    // mandatory-BTI machine profile. The decoded leaf exposes that exact
+    // control-flow evidence.
+    let userCode = arm(address: page, userAccess: true, readOnly: true, uxn: false)
+    XCTAssertTrue(allowed(userCode, .aarch64, space: .user, role: .signedImageCode))
+    guard case .leaf(let userLeaf) = decodePageTableEntry(
+      userCode, architecture: .aarch64, depthFromLeaf: 0, space: .user)
+    else {
+      return XCTFail("guarded aarch64 user code did not decode")
+    }
+    XCTAssertTrue(userLeaf.branchTargetGuarded)
+    let kernelCode = arm(address: page, readOnly: true, pxn: false)
+    XCTAssertTrue(allowed(kernelCode, .aarch64, space: .kernel, role: .kernelCode))
+    guard case .leaf(let kernelLeaf) = decodePageTableEntry(
+      kernelCode, architecture: .aarch64, depthFromLeaf: 0, space: .kernel)
+    else {
+      return XCTFail("guarded aarch64 kernel code did not decode")
+    }
+    XCTAssertTrue(kernelLeaf.branchTargetGuarded)
+
+    // An executable leaf without the guard bypasses landing-pad enforcement;
+    // a guard on data is foreign control-flow state rather than a harmless
+    // attribute.
+    XCTAssertFalse(
+      allowed(userCode & ~guardBit, .aarch64, space: .user, role: .signedImageCode))
+    XCTAssertFalse(
+      allowed(kernelCode & ~guardBit, .aarch64, space: .kernel, role: .kernelCode))
+    let userData = arm(address: page, userAccess: true)
+    XCTAssertTrue(allowed(userData, .aarch64, space: .user, role: .anonymous))
+    XCTAssertFalse(
+      allowed(userData | guardBit, .aarch64, space: .user, role: .anonymous))
+    let kernelData = arm(address: page)
+    XCTAssertFalse(
+      allowed(kernelData | guardBit, .aarch64, space: .kernel, role: .kernelData))
+
+    // Permission indirection changes only the permission-index bits. Bit 50
+    // remains the same mandatory guard outside that index.
+    let guarded = ProtectedPageTableFormat.aarch64(lpa2: false, permissionIndirection: true)
+    XCTAssertTrue(
+      allowed(userCode, .aarch64, space: .user, role: .signedImageCode, format: guarded))
+    XCTAssertFalse(
+      allowed(
+        userCode & ~guardBit, .aarch64, space: .user, role: .signedImageCode,
+        format: guarded))
+  }
+
+  func testUserTranslationsAreNeverGlobal() throws {
+    let page: UInt64 = 0x4000_0000
+
+    // Tarwin's aarch64 user constructors set nG; the shared kernel-half
+    // constructors leave it clear. Both directions are exact, not merely a
+    // preference: an ASID-tagged kernel leaf and a global user leaf are both
+    // outside the translation vocabulary.
+    let armUser = arm(address: page, userAccess: true)
+    XCTAssertTrue(allowed(armUser, .aarch64, space: .user, role: .anonymous))
+    guard case .leaf(let armUserLeaf) = decodePageTableEntry(
+      armUser, architecture: .aarch64, depthFromLeaf: 0, space: .user)
+    else {
+      return XCTFail("ordinary aarch64 user leaf did not decode")
+    }
+    XCTAssertFalse(armUserLeaf.global)
+    XCTAssertFalse(
+      allowed(armUser & ~(UInt64(1) << 11), .aarch64, space: .user, role: .anonymous))
+    let armKernel = arm(address: page)
+    XCTAssertTrue(allowed(armKernel, .aarch64, space: .kernel, role: .kernelData))
+    guard case .leaf(let armKernelLeaf) = decodePageTableEntry(
+      armKernel, architecture: .aarch64, depthFromLeaf: 0, space: .kernel)
+    else {
+      return XCTFail("ordinary aarch64 kernel leaf did not decode")
+    }
+    XCTAssertTrue(armKernelLeaf.global)
+    XCTAssertFalse(
+      allowed(
+        armKernel | (UInt64(1) << 11), .aarch64,
+        space: .kernel, role: .kernelData))
+
+    // x64 and rv64 kernel mappings have an explicit global composition
+    // choice, but a global user mapping can survive a root switch and label
+    // another process's virtual address with this process's backing frame.
+    let x64UserGlobal = x64(address: page, writable: true, user: true) | (UInt64(1) << 8)
+    XCTAssertFalse(allowed(x64UserGlobal, .x64, space: .user, role: .anonymous))
+    let x64KernelGlobal = x64(address: page, writable: true) | (UInt64(1) << 8)
+    XCTAssertTrue(allowed(x64KernelGlobal, .x64, space: .kernel, role: .kernelData))
+    guard case .leaf(let x64Leaf) = decodePageTableEntry(
+      x64KernelGlobal, architecture: .x64, depthFromLeaf: 0, space: .kernel)
+    else {
+      return XCTFail("global x64 kernel leaf did not decode")
+    }
+    XCTAssertTrue(x64Leaf.global)
+
+    let rvUserGlobal = rv(address: page, r: true, w: true, user: true) | (UInt64(1) << 5)
+    XCTAssertFalse(allowed(rvUserGlobal, .rv64, space: .user, role: .anonymous))
+    let rvKernelGlobal = rv(address: page, r: true, w: true) | (UInt64(1) << 5)
+    XCTAssertTrue(allowed(rvKernelGlobal, .rv64, space: .kernel, role: .kernelData))
+    guard case .leaf(let rvLeaf) = decodePageTableEntry(
+      rvKernelGlobal, architecture: .rv64, depthFromLeaf: 0, space: .kernel)
+    else {
+      return XCTFail("global rv64 kernel leaf did not decode")
+    }
+    XCTAssertTrue(rvLeaf.global)
+  }
+
+  func testDeviceMemoryRequiresItsArchitecturalMemoryType() {
+    let page: UInt64 = 0x4000_0000
+
+    // Device-nGnRE is MAIR index 1 in Tarwin's aarch64 image. WB, normal
+    // non-cacheable and tagged memory are all different access contracts.
+    XCTAssertTrue(
+      allowed(
+        arm(address: page) | (UInt64(1) << 2), .aarch64,
+        space: .kernel, role: .deviceMemory))
+    for index in [UInt64(0), 2, 3] {
+      XCTAssertFalse(
+        allowed(
+          arm(address: page) | index << 2, .aarch64,
+          space: .kernel, role: .deviceMemory))
+    }
+
+    // x64 has no distinct device memory type: device and uncached object
+    // policies share the architected UC PAT entry 3. WB and WC are not device
+    // mappings even though all three indices are valid object memory types.
+    let x64Device = x64(address: page, writable: true) | (1 << 4) | (1 << 3)
+    XCTAssertTrue(allowed(x64Device, .x64, space: .kernel, role: .deviceMemory))
+    XCTAssertFalse(
+      allowed(x64(address: page, writable: true), .x64, space: .kernel, role: .deviceMemory))
+    let x64WriteCombining = x64(address: page, writable: true) | (1 << 7) | (1 << 4)
+    XCTAssertFalse(allowed(x64WriteCombining, .x64, space: .kernel, role: .deviceMemory))
+
+    // rv64 device memory is exactly PBMT=IO. PMA is cacheable RAM and NC is
+    // the weaker non-cacheable/write-combining override, not strongly ordered
+    // device memory.
+    XCTAssertTrue(
+      allowed(
+        rv(address: page, r: true, w: true) | (UInt64(2) << 61),
+        .rv64, space: .kernel, role: .deviceMemory))
+    for type in [UInt64(0), 1] {
+      XCTAssertFalse(
+        allowed(
+          rv(address: page, r: true, w: true) | type << 61,
+          .rv64, space: .kernel, role: .deviceMemory))
+    }
   }
 
   func testGatedStoreWritesExactlyTheValidatedWordAndNothingWhenRefused() {

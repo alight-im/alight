@@ -65,8 +65,16 @@ final class ObjectMemoryEdgeTests: XCTestCase {
     }
     XCTAssertEqual(
       assessObjectWaitAsyncWire(maskWord: 8, optionWord: 3), .refused(.unknownOption(3)))
+    // Zero is valid asynchronous wire input even though a synchronous wait
+    // could never wake from it; object-kind vocabulary remains separate.
+    for option: UInt64 in [0, 1, 2] {
+      XCTAssertEqual(assessObjectWaitAsyncWire(maskWord: 0, optionWord: option), .valid(mask: 0))
+    }
     XCTAssertEqual(
-      assessObjectWaitAsyncWire(maskWord: 0, optionWord: 9), .refused(.emptyMask))
+      assessObjectWaitAsyncWire(maskWord: 0, optionWord: 9), .refused(.unknownOption(9)))
+    XCTAssertEqual(
+      assessObjectWaitAsyncWire(maskWord: UInt64(UInt32.max) + 1, optionWord: 0),
+      .refused(.maskNotUInt32))
   }
 
   func testObjectInfoWireWidthsAndWholeOutputSpan() {

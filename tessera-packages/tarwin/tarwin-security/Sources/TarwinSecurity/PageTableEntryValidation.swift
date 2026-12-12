@@ -135,6 +135,7 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
   let aarch64KernelPermissionOverlay: Bool
   let aarch64UserPermissionOverlay: Bool
   let aarch64TableAccessFlag: Bool
+  let aarch64TaggedMemory: Bool
   let x64LA57: Bool
   let x64Page1GiB: Bool
   let x64Addressing: X64PageTableAddressing
@@ -148,7 +149,7 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
     aarch64PermissionIndirection: Bool = false,
     aarch64KernelPermissionOverlay: Bool = false,
     aarch64UserPermissionOverlay: Bool = false,
-    aarch64TableAccessFlag: Bool = false,
+    aarch64TableAccessFlag: Bool = false, aarch64TaggedMemory: Bool = false,
     x64LA57: Bool = false, x64Page1GiB: Bool = false,
     x64Addressing: X64PageTableAddressing = .minimumUnencrypted,
     x64UserProtectionKeys: Bool = false, x64SupervisorProtectionKeys: Bool = false,
@@ -160,6 +161,7 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
     self.aarch64KernelPermissionOverlay = aarch64KernelPermissionOverlay
     self.aarch64UserPermissionOverlay = aarch64UserPermissionOverlay
     self.aarch64TableAccessFlag = aarch64TableAccessFlag
+    self.aarch64TaggedMemory = aarch64TaggedMemory
     self.x64LA57 = x64LA57
     self.x64Page1GiB = x64Page1GiB
     self.x64Addressing = x64Addressing
@@ -179,17 +181,22 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
   /// respectively is enabled for the half being edited. Without the half's
   /// evidence leaf bits [62:60] remain reserved there. `hardwareTableAccessFlag`
   /// is machine-wide FEAT_HAFT evidence for the table-descriptor aging bit;
-  /// without it a set bit remains reserved.
+  /// without it a set bit remains reserved. `taggedMemory` is machine-wide
+  /// FEAT_MTE2 evidence plus exact evidence that MAIR index 4 is programmed
+  /// as tagged normal write-back memory in the active translation regime;
+  /// without it that memory-type selector is not a Tarwin encoding.
   public static func aarch64(
     lpa2: Bool, permissionIndirection: Bool, hardwareTableAccessFlag: Bool = false,
-    kernelPermissionOverlay: Bool = false, userPermissionOverlay: Bool = false
+    kernelPermissionOverlay: Bool = false, userPermissionOverlay: Bool = false,
+    taggedMemory: Bool = false
   ) -> Self {
     Self(
       architecture: .aarch64, aarch64LPA2: lpa2,
       aarch64PermissionIndirection: permissionIndirection,
       aarch64KernelPermissionOverlay: kernelPermissionOverlay,
       aarch64UserPermissionOverlay: userPermissionOverlay,
-      aarch64TableAccessFlag: hardwareTableAccessFlag)
+      aarch64TableAccessFlag: hardwareTableAccessFlag,
+      aarch64TaggedMemory: taggedMemory)
   }
 
   /// x64 paging. `la57` is exact machine-wide evidence for the active
@@ -258,11 +265,29 @@ public struct PageTableLeaf: Equatable, Sendable {
   /// This is encoding evidence only; which roles may use that form remains a
   /// policy decision of `pageTableEntryWriteAllowed`.
   public let memoryEncrypted: Bool
+  /// The architecture's exact memory-attribute selector in the leaf: the
+  /// MAIR AttrIndx on aarch64, PAT index on x64 and Svpbmt value on rv64.
+  /// It is the selector hardware uses, not a caller's cache-policy claim;
+  /// whether one selector names device, cacheable, write-combining or tagged
+  /// memory is fixed by the architecture profile documented in the decoder.
+  public let memoryAttribute: UInt8
+  /// The translation is global rather than tagged by the machine's
+  /// address-space identifier. On aarch64 this is the inverse of the leaf's
+  /// nG bit; on x64 and rv64 it is the architectural G bit. Global user
+  /// translations are never valid because they can outlive the root whose
+  /// address space authorized them.
+  public let global: Bool
+  /// The leaf carries the architecture's branch-target guard for executable
+  /// memory. Only aarch64 has such a leaf bit in Tarwin's machine profile;
+  /// x64 and rv64 report false because their control-flow mechanisms do not
+  /// use a translation-entry landing-pad guard.
+  public let branchTargetGuarded: Bool
 
   public init(
     physicalAddress: UInt64, byteCount: UInt64, writable: Bool,
     userAccessible: Bool, userExecutable: Bool, kernelExecutable: Bool,
-    memoryEncrypted: Bool = false
+    memoryEncrypted: Bool = false, memoryAttribute: UInt8 = 0,
+    global: Bool = false, branchTargetGuarded: Bool = false
   ) {
     self.physicalAddress = physicalAddress
     self.byteCount = byteCount
@@ -271,6 +296,9 @@ public struct PageTableLeaf: Equatable, Sendable {
     self.userExecutable = userExecutable
     self.kernelExecutable = kernelExecutable
     self.memoryEncrypted = memoryEncrypted
+    self.memoryAttribute = memoryAttribute
+    self.global = global
+    self.branchTargetGuarded = branchTargetGuarded
   }
 }
 
@@ -402,6 +430,23 @@ private func decodeAArch64(
     // The root level has no leaf block in either format.
     return nil
   }
+  // AttrIndx is the exact memory-type selector of the active MAIR image.
+  // Indices 0...3 are Tarwin's ordinary/device/write-combining/uncached
+  // object-policy selectors. Index 4 is tagged normal memory only after
+  // machine-wide FEAT_MTE2 evidence and exact tagged-MAIR activation; without
+  // that evidence its encoding is not one this machine can produce. Indices
+  // 5...7 are never Tarwin stage-one leaf encodings: Tarwin programs no other
+  // memory type there, so admitting them would silently accept a foreign
+  // memory-ordering or cacheability contract for the backing page.
+  let memoryAttribute = UInt8((word >> 2) & 7)
+  switch memoryAttribute {
+  case 0...3:
+    break
+  case 4:
+    guard format.aarch64TaggedMemory else { return nil }
+  default:
+    return nil
+  }
   let writable: Bool
   let userAccessible: Bool
   let userExecutable: Bool
@@ -471,11 +516,19 @@ private func decodeAArch64(
     userExecutable = userAccess && !bit(word, 54)
     kernelExecutable = !bit(word, 53)
   }
+  // BTI is mandatory in Tarwin's aarch64 machine profile. Every executable
+  // leaf carries the guarded-page bit so an indirect branch must land on a
+  // BTI, and no non-executable leaf carries a foreign control-flow marker.
+  // The rule is identical under direct and permission-indirect permissions:
+  // bit 50 is outside the PIIndex in both layouts.
+  guard bit(word, 50) == (userExecutable || kernelExecutable) else { return nil }
   return .leaf(
     PageTableLeaf(
       physicalAddress: output, byteCount: byteCount,
       writable: writable, userAccessible: userAccessible,
-      userExecutable: userExecutable, kernelExecutable: kernelExecutable))
+      userExecutable: userExecutable, kernelExecutable: kernelExecutable,
+      memoryAttribute: memoryAttribute, global: !bit(word, 11),
+      branchTargetGuarded: bit(word, 50)))
 }
 
 /// x64 paging entry. Depth 0 is the page table, 1 the page directory, 2 the
@@ -527,6 +580,19 @@ private func decodeX64(
     guard (user ? format.x64UserProtectionKeys : format.x64SupervisorProtectionKeys)
     else { return nil }
   }
+  // Tarwin publishes one exact PAT image before composition. Leaf memory
+  // selectors are therefore not arbitrary encodings: index 0 is write-back,
+  // index 3 is the architected uncacheable type shared by uncached and
+  // device object policies, and index 6 is the write-combining entry
+  // reprogrammed from UC-. The reset/legacy indices 1, 2, 4, 5 and 7 are not
+  // produced by any Tarwin constructor and are refused rather than silently
+  // giving the target frame a foreign memory type. In a 4 KiB leaf the high
+  // PAT-index bit is bit 7; in a large leaf bit 7 is the page-size bit and
+  // the high PAT-index bit moves to bit 12.
+  let memoryAttribute = UInt8(
+    (bit(word, depth == 0 ? 7 : 12) ? 4 : 0)
+      | (bit(word, 4) ? 2 : 0) | (bit(word, 3) ? 1 : 0))
+  guard memoryAttribute == 0 || memoryAttribute == 3 || memoryAttribute == 6 else { return nil }
   let executable = !bit(word, 63)
   // CET is mandatory in Tarwin's x64 machine profile. With CET active a leaf
   // with Write clear and Dirty set is a shadow-stack page: ordinary writes
@@ -542,7 +608,8 @@ private func decodeX64(
       physicalAddress: output & ~(byteCount - 1), byteCount: byteCount,
       writable: bit(word, 1) || controlFlowWritable, userAccessible: user,
       userExecutable: user && executable, kernelExecutable: !user && executable,
-      memoryEncrypted: memoryEncrypted))
+      memoryEncrypted: memoryEncrypted, memoryAttribute: memoryAttribute,
+      global: bit(word, 8)))
 }
 
 /// RISC-V Sv48/Sv57 entry with mandatory Svpbmt, Svnapot and Zicfiss. Depth
@@ -602,7 +669,8 @@ private func decodeRV64(
     PageTableLeaf(
       physicalAddress: base << 12, byteCount: byteCount, writable: writable,
       userAccessible: user, userExecutable: user && executable,
-      kernelExecutable: !user && executable))
+      kernelExecutable: !user && executable, memoryAttribute: UInt8(memoryType),
+      global: bit(word, 5)))
 }
 
 /// Decode the word about to be stored into a translation table.
@@ -664,6 +732,20 @@ public func pageTableEntryWriteAllowed(
   case .leaf(let leaf):
     let user = leaf.userAccessible || leaf.userExecutable
     guard user == (space == .user) else { return false }
+    // A user translation belongs to one address-space identifier. If it is
+    // global it can survive the root switch into another process and continue
+    // to authorize the old process's frame at the same virtual address. The
+    // inversion is exact on aarch64: its user constructors set nG and its
+    // shared kernel-half constructors leave nG clear, so a kernel leaf that
+    // is ASID-tagged is also outside Tarwin's encoding vocabulary. x64 and
+    // rv64 have an explicit kernel-global composition choice, but it remains
+    // forbidden for every user leaf.
+    switch architecture {
+    case .aarch64:
+      guard leaf.global != user else { return false }
+    case .x64, .rv64:
+      guard !(user && leaf.global) else { return false }
+    }
     guard !(leaf.writable && (leaf.userExecutable || leaf.kernelExecutable)) else { return false }
     guard let role = targetRole(leaf.physicalAddress, leaf.byteCount) else { return false }
     // Tarwin's x64 encrypted-memory constructors never encrypt device MMIO:
@@ -671,6 +753,21 @@ public func pageTableEntryWriteAllowed(
     // Other roles' encryption domains are composition policy carried by the
     // translation builders, but this cross-domain case is never admissible.
     if leaf.memoryEncrypted && role == .deviceMemory { return false }
+    if role == .deviceMemory {
+      // Device memory is not ordinary RAM with a different owner. Its exact
+      // architectural memory type suppresses cacheable, speculative and
+      // weakly ordered access to registers: Device-nGnRE on aarch64, UC on
+      // x64 and PBMT=IO on rv64. A cacheable or merely non-cacheable mapping
+      // of the same frame is a different hardware access contract and is not
+      // admitted as device memory.
+      let deviceAttribute: UInt8
+      switch architecture {
+      case .aarch64: deviceAttribute = 1
+      case .x64: deviceAttribute = 3
+      case .rv64: deviceAttribute = 2
+      }
+      guard leaf.memoryAttribute == deviceAttribute else { return false }
+    }
     if leaf.kernelExecutable {
       guard !user, role == .kernelCode else { return false }
     }

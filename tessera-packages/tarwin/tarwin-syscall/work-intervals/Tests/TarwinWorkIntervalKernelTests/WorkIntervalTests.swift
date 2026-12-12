@@ -101,11 +101,13 @@ final class WorkIntervalTests: XCTestCase {
 
     XCTAssertEqual(client.complete(interval, epoch: 1), status(23))
     XCTAssertEqual(client.begin(interval, start: 2_000, deadline: 2_000).status, status(1))
+    XCTAssertEqual(client.begin(interval, start: 0, deadline: 0).status, status(1))
     let begun = client.begin(interval, start: 0, deadline: 2_000)
     XCTAssertEqual(begun.status, 0)
     XCTAssertNotEqual(begun.first, 0)
     XCTAssertEqual(host.intervals.pointee.activeCount, 1)
     XCTAssertEqual(client.begin(interval, start: 0, deadline: 3_000).status, status(23))
+    XCTAssertEqual(client.complete(interval, epoch: 0), status(1))
     XCTAssertEqual(client.complete(interval, epoch: begun.first + 1), status(1))
 
     host.clock = 2_100
