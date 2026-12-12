@@ -104,6 +104,23 @@ public struct KernelRingDequeueBatchReport: Equatable, Sendable {
   }
 }
 
+/// Result of a scoped fixed-ring batch publication section. The body result
+/// is paired with the exact report of the one publication edge performed
+/// after the body ended: positions before `accepted` were published in input
+/// order, while positions from `accepted` onward remain unpublished caller
+/// input even when the stop reason is `.full`.
+public enum KernelRingScopedBatchPublicationResult<R: ~Copyable>: ~Copyable {
+  case published(R, report: KernelRingEnqueueBatchReport)
+}
+
+/// Result of a scoped fixed-ring batch consumption section. The body result
+/// is paired with the exact report of the one removal edge whose copied FIFO
+/// prefix was passed to that body. Positions outside `0..<dequeued` were not
+/// consumption evidence.
+public enum KernelRingScopedBatchConsumptionResult<R: ~Copyable>: ~Copyable {
+  case consumed(R, report: KernelRingDequeueBatchReport)
+}
+
 /// Bounded single-producer/single-consumer word ring in caller-pinned storage.
 ///
 /// This is the specialized ring for exactly one publication context and
@@ -915,5 +932,162 @@ public struct KernelMpmcWordRing: ~Copyable, Sendable {
       producer: producerPosition.load(ordering: .relaxed),
       consumer: consumerPosition.load(ordering: .relaxed),
       capacity: UInt64(cells.count))
+  }
+}
+
+extension KernelSpscWordRing {
+  /// Run `body` once as the producer-side work whose end publishes `input`,
+  /// then perform exactly that one batch publication before the result or
+  /// error escapes, including when the body throws. The body runs outside
+  /// every ring atomic section. Publication has no input shape the scope can
+  /// refuse upfront — even zero-width input is a complete empty edge — while
+  /// capacity depends on live ring state, so the body always runs exactly
+  /// once.
+  ///
+  /// Normal return pairs the body value with the exact report of the scope's
+  /// publication edge. Empty input is the primitive's complete empty
+  /// publication, and a partial report leaves positions from `accepted`
+  /// onward unpublished in original order. A throwing body does not suppress
+  /// publication: the scoped contract is for compositions whose producer-side
+  /// work ending — successfully or not — is the edge that makes the prepared
+  /// batch visible. Compositions whose failed work must leave input
+  /// unpublished need a different explicit state publication. Input storage
+  /// is the batch itself: the caller must initialize and pin it before entry,
+  /// freeze its contents before the body starts and neither mutate nor reuse
+  /// that storage until the deferred publication edge has completed. The
+  /// primitive copies no defensive batch because kernel scoped sections
+  /// cannot allocate; violating the freeze is caller-contract corruption.
+  @_semantics("tarwin.context.any")
+  public borrowing func withPublicationBatch<R: ~Copyable>(
+    words input: UnsafeBufferPointer<UInt64>,
+    _ body: () throws -> R
+  ) rethrows -> KernelRingScopedBatchPublicationResult<R> {
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = unsafe enqueueBatch(input)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+    let report = unsafe enqueueBatch(input)
+    return .published(value, report: report)
+  }
+
+  /// Consume one batch into `output` and run `body` once with its exact FIFO
+  /// prefix. The removal edge completes before the body because those words
+  /// are the work's input. The buffer passed to the body starts at `output`,
+  /// has length `report.dequeued` and is valid only for that invocation;
+  /// positions outside the prefix are not consumption evidence.
+  ///
+  /// Empty output is the primitive's complete empty consumption, while an
+  /// empty ring gives a zero-length prefix with `.empty` evidence. In both
+  /// cases the body still runs once because the report, not hidden control
+  /// flow, carries admission evidence. When the body throws, the error escapes
+  /// without compensation publication: every word in the prefix was already
+  /// removed exactly once, and re-inserting it would reorder the stream or
+  /// duplicate a later producer's use of the reclaimed position.
+  @_semantics("tarwin.context.any")
+  public borrowing func withConsumptionBatch<R: ~Copyable>(
+    into output: UnsafeMutableBufferPointer<UInt64>,
+    _ body: (UnsafeBufferPointer<UInt64>) throws -> R
+  ) rethrows -> KernelRingScopedBatchConsumptionResult<R> {
+    let report = unsafe dequeueBatch(into: output)
+    precondition(
+      report.dequeued <= output.count,
+      "ring batch consumption report exceeded its output storage")
+    let words = unsafe UnsafeBufferPointer(start: output.baseAddress, count: report.dequeued)
+    return unsafe .consumed(try body(words), report: report)
+  }
+}
+
+extension KernelMpscWordRing {
+  /// Multi-producer form of the scoped ring batch publication section. The
+  /// caller's relaxation hint shapes only position-claim retries of the
+  /// deferred publication edge, never the arbitrary body. Every other rule is
+  /// the single-producer scope's: the body runs exactly once, exactly one
+  /// publication edge follows normal or throwing exit, and the returned report
+  /// names the exact input prefix admitted by that edge.
+  @_semantics("tarwin.context.any")
+  public borrowing func withPublicationBatch<R: ~Copyable>(
+    words input: UnsafeBufferPointer<UInt64>,
+    pause: (UInt32) -> Void = { _ in },
+    _ body: () throws -> R
+  ) rethrows -> KernelRingScopedBatchPublicationResult<R> {
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = unsafe enqueueBatch(input, pause: pause)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+    let report = unsafe enqueueBatch(input, pause: pause)
+    return .published(value, report: report)
+  }
+
+  /// Single-consumer form of the scoped ring batch consumption section. The
+  /// contiguous published prefix is copied and its cell generations are
+  /// released before the body runs; a publication still pending at the next
+  /// position remains exact `.empty` evidence rather than being skipped.
+  /// Throwing consumption performs no compensation because the prefix was
+  /// already removed exactly once.
+  @_semantics("tarwin.context.any")
+  public borrowing func withConsumptionBatch<R: ~Copyable>(
+    into output: UnsafeMutableBufferPointer<UInt64>,
+    _ body: (UnsafeBufferPointer<UInt64>) throws -> R
+  ) rethrows -> KernelRingScopedBatchConsumptionResult<R> {
+    let report = unsafe dequeueBatch(into: output)
+    precondition(
+      report.dequeued <= output.count,
+      "ring batch consumption report exceeded its output storage")
+    let words = unsafe UnsafeBufferPointer(start: output.baseAddress, count: report.dequeued)
+    return unsafe .consumed(try body(words), report: report)
+  }
+}
+
+extension KernelMpmcWordRing {
+  /// General-ring scoped batch publication section. Position admission
+  /// remains lock-free contention rather than FIFO service; `pause` shapes
+  /// only retries of the deferred claim and never runs around the body. The
+  /// scope adds exactly one publication edge after normal or throwing body
+  /// exit and preserves the exact accepted-prefix report on normal return.
+  /// Input initialization, pinning and freezing are the single-producer
+  /// scope's unchanged caller contract.
+  @_semantics("tarwin.context.any")
+  public borrowing func withPublicationBatch<R: ~Copyable>(
+    words input: UnsafeBufferPointer<UInt64>,
+    pause: (UInt32) -> Void = { _ in },
+    _ body: () throws -> R
+  ) rethrows -> KernelRingScopedBatchPublicationResult<R> {
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = unsafe enqueueBatch(input, pause: pause)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+    let report = unsafe enqueueBatch(input, pause: pause)
+    return .published(value, report: report)
+  }
+
+  /// General-ring scoped batch consumption section. The contiguous occupied
+  /// prefix is claimed, copied and released exactly once before the body
+  /// runs; `pause` shapes only consumer-position claim retries, never the
+  /// arbitrary consumption work. A throwing body escapes without reinserting
+  /// or republishing the consumed prefix.
+  @_semantics("tarwin.context.any")
+  public borrowing func withConsumptionBatch<R: ~Copyable>(
+    into output: UnsafeMutableBufferPointer<UInt64>,
+    pause: (UInt32) -> Void = { _ in },
+    _ body: (UnsafeBufferPointer<UInt64>) throws -> R
+  ) rethrows -> KernelRingScopedBatchConsumptionResult<R> {
+    let report = unsafe dequeueBatch(into: output, pause: pause)
+    precondition(
+      report.dequeued <= output.count,
+      "ring batch consumption report exceeded its output storage")
+    let words = unsafe UnsafeBufferPointer(start: output.baseAddress, count: report.dequeued)
+    return unsafe .consumed(try body(words), report: report)
   }
 }

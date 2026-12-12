@@ -1,5 +1,10 @@
+import CairnAPIExternalFramework
 import CairnExternalFramework
 import Foundation
+
+#if canImport(FoundationNetworking)
+  import FoundationNetworking
+#endif
 
 #if canImport(Glibc)
   import Glibc
@@ -112,13 +117,27 @@ actor BenchApi: WorkspaceApi {
   func main(repo: String) async throws -> UInt64 { newest }
 }
 
+/// A transport that must never be used by a credential-maintenance pass whose
+/// token is comfortably inside its lifetime: any request is a benchmark bug.
+private actor CredentialBenchTransport: ClientTransport {
+  private(set) var requests = 0
+
+  func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    requests += 1
+    throw ClientError("credential maintenance unexpectedly made a request")
+  }
+}
+
 struct BenchOptions {
   var files = 10_000
   var fileBytes = 64
   var repeats = 3
   var keep = false
   var useExisting = false
-  var cases: Set<String> = ["status-cold", "status-warm", "status-warm-restart", "status-path", "diff-warm"]
+  var cases: Set<String> = [
+    "status-cold", "status-warm", "status-warm-restart", "status-path", "diff-warm",
+    "credential-maintenance",
+  ]
   var label = "run"
   var root = FileManager.default.temporaryDirectory
     .appendingPathComponent("cairn-bench-\(UUID().uuidString)", isDirectory: true)
@@ -191,6 +210,8 @@ func usage() -> Never {
     output-remove         iterative removal of a generated-output tree
     inode-renames         2,000 build-output renames with --files paths already
                           numbered (the file system's path ↔ inode map)
+    credential-maintenance  --files daemon maintenance checks against an unchanged,
+                          unexpired credential (one config stat each, no request)
 
   """.utf8))
   exit(2)
@@ -373,7 +394,11 @@ do {
   if !options.useExisting {
     try? FileManager.default.removeItem(at: options.root)
   }
-  if !options.useExisting {
+  let needsSeededTree = !options.cases.isDisjoint(with: [
+    "snapshot-load", "status-cold", "status-warm", "status-warm-restart", "status-path",
+    "diff-warm", "sync-snapshot", "fetch-prefetch",
+  ])
+  if !options.useExisting, needsSeededTree {
     let written = try await writeTree(root: root, files: options.files, fileBytes: options.fileBytes)
     // Seed the immutable base snapshot before measurement and drop the
     // generator's copy. The benchmark is for the client; keeping a second
@@ -563,6 +588,39 @@ do {
       ) {
         removeOutputFolder(root: workspaceRoot.path(percentEncoded: false), folder: ".build")
       }
+    }
+  }
+  if options.cases.contains("credential-maintenance") {
+    // The daemon wakes on this path every ten minutes for its whole uptime.
+    // With a credential comfortably inside its lifetime, each pass is exactly
+    // the followed-config stat and an expiry comparison; it must never make
+    // a request, however many agents or maintenance passes the machine sees.
+    let credentialHome = options.root.appendingPathComponent("credential-home", isDirectory: true)
+    try FileManager.default.createDirectory(at: credentialHome, withIntermediateDirectories: true)
+    try ClientConfig(
+      server: "http://bench", token: "cairn_cli_bench",
+      tokenExpiresAt: Date().timeIntervalSince1970 + ClientApi.cliTokenLifetime)
+      .save(homeDirectory: credentialHome)
+    let transport = CredentialBenchTransport()
+    let client = try ClientApi(
+      following: FollowedConfig(homeDirectory: credentialHome, environment: [:]),
+      transport: transport)
+    for repeatIndex in 0..<options.repeats {
+      _ = try await measure(
+        label: options.label, caseName: "credential-maintenance", files: options.files,
+        fileBytes: options.fileBytes, repeatIndex: repeatIndex,
+        changes: { checks in checks }
+      ) {
+        var checks = 0
+        for _ in 0..<options.files {
+          await client.maintainCredentials()
+          checks += 1
+        }
+        return checks
+      }
+    }
+    if await transport.requests != 0 {
+      throw ClientError("credential maintenance made a request for an unexpired credential")
     }
   }
   if options.cases.contains("inode-renames") {

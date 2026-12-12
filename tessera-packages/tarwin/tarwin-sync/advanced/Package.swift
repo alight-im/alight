@@ -13,10 +13,12 @@ import PackageDescription
 // scoped completion sections whose terminating work still publishes across
 // normal or throwing return, exactly-once initialization including scoped
 // scheduler-boundary execution whose throwing attempts are abandoned before
-// their error escapes, fixed lock-free word rings, bounded
-// blocking word queues with atomic caller-sized transfer batches and scoped
-// single-word or serialized-batch publication/consumption sections whose
-// exact transfer edges surround throwing bodies correctly, scoped
+// their error escapes, fixed lock-free word rings with scoped exact batch
+// publication/consumption sections whose transfer edges surround throwing
+// bodies correctly, bounded blocking word queues with atomic caller-sized
+// transfer batches and scoped single-word or serialized-batch
+// publication/consumption sections whose exact transfer edges surround
+// throwing bodies correctly, scoped
 // semaphore permit publication sections whose exact capacity-validated
 // batches surround throwing bodies correctly, scoped semaphore permit
 // acquisition and work-group activity sections — including exact

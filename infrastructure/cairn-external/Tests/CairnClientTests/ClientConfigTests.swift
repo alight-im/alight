@@ -36,6 +36,35 @@ private func tempHome(_ name: String) -> URL {
   try FileManager.default.removeItem(at: home)
 }
 
+@Test func testTokenExpiryRoundTripsAndNeverAppliesToAnEnvironmentToken() throws {
+  let home = tempHome("token-expiry")
+  let expiry = Date().timeIntervalSince1970 + 3600
+  try ClientConfig(server: "http://server", token: "file-token", tokenExpiresAt: expiry)
+    .save(homeDirectory: home)
+  #expect(ClientConfig.load(environment: ["CAIRN_HOME": home.path]).tokenExpiresAt == expiry)
+  let overridden = ClientConfig.load(environment: [
+    "CAIRN_HOME": home.path,
+    "CAIRN_TOKEN": "environment-token",
+  ])
+  #expect(overridden.tokenExpiresAt == nil)
+  try FileManager.default.removeItem(at: home)
+}
+
+#if canImport(Darwin) || canImport(Glibc)
+  @Test func testConfigLockExcludesAnotherWriter() throws {
+    let home = tempHome("config-lock")
+    let first = try ConfigFileLock.acquire(homeDirectory: home, blocking: true)
+    #expect(first != nil)
+    let blocked = try ConfigFileLock.acquire(homeDirectory: home, blocking: false)
+    #expect(blocked == nil)
+    first?.unlock()
+    let after = try ConfigFileLock.acquire(homeDirectory: home, blocking: false)
+    #expect(after != nil)
+    after?.unlock()
+    try FileManager.default.removeItem(at: home)
+  }
+#endif
+
 @Test func testEnvironmentWinsOverTheFile() throws {
   let home = tempHome("env")
   try ClientConfig(server: "http://file", token: "file-token")

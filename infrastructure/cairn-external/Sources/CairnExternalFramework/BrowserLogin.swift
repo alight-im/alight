@@ -33,12 +33,16 @@ public enum BrowserLogin {
     return actual == server
   }
 
-  /// The `state` + `token` form body posted back by the Cairn page: both
-  /// fields exactly once, nothing else, the state we sent, and a token in
-  /// the CLI credential shape (`cairn_cli_…`, ≤ 120 bytes of `[0-9A-Za-z_-]`).
-  static func validCallback(_ body: String, expectedState: String) -> String? {
+  /// The `state` + `token` form body posted back by the Cairn page, with an
+  /// optional `expires_in_days` from the credential answer: each field
+  /// exactly once, nothing else, the state we sent, and a token in the CLI
+  /// credential shape (`cairn_cli_…`, ≤ 120 bytes of `[0-9A-Za-z_-]`).
+  static func validCallback(
+    _ body: String, expectedState: String
+  ) -> (token: String, expiresAt: TimeInterval?)? {
     var state: String?
     var token: String?
+    var lifetimeDays: String?
     for field in body.split(separator: "&", omittingEmptySubsequences: false) {
       guard let equals = field.firstIndex(of: "=") else { return nil }
       let name = String(field[..<equals])
@@ -48,6 +52,8 @@ public enum BrowserLogin {
         state = value
       case "token" where token == nil:
         token = value
+      case "expires_in_days" where lifetimeDays == nil:
+        lifetimeDays = value
       default:
         return nil
       }
@@ -63,7 +69,15 @@ public enum BrowserLogin {
           || byte == UInt8(ascii: "_") || byte == UInt8(ascii: "-")
       })
     else { return nil }
-    return token
+    var expiresAt: TimeInterval?
+    if let lifetimeDays {
+      guard !lifetimeDays.isEmpty,
+        lifetimeDays.utf8.allSatisfy({ (UInt8(ascii: "0")...UInt8(ascii: "9")).contains($0) }),
+        let days = Double(lifetimeDays), days.isFinite, days > 0
+      else { return nil }
+      expiresAt = Date().timeIntervalSince1970 + days * 24 * 60 * 60
+    }
+    return (token, expiresAt)
   }
 
   /// The program and arguments that open `url` in the user's browser.
@@ -123,7 +137,11 @@ public enum BrowserLogin {
       stateBytes[index] = UInt8.random(in: .min ... .max)
     }
     let state = stateBytes.map { String(format: "%02x", $0) }.joined()
-    let link = "\(server)/cli-login?port=\(port)&state=\(state)" + (alight ? "&via=alight" : "")
+    // `expiry=1` is a capability flag, not data: a current page posts the
+    // credential lifetime only when the CLI says it understands that field,
+    // so a new page never breaks login for an older CLI's strict form check.
+    let link = "\(server)/cli-login?port=\(port)&state=\(state)&expiry=1"
+      + (alight ? "&via=alight" : "")
     print(
       "Authorize Cairn CLI in your browser. This request expires in \(loginRequestTTL.components.seconds / 60) minutes."
     )
@@ -170,16 +188,22 @@ public enum BrowserLogin {
       let bodyText =
         request.body.count <= 4096
         ? String(data: request.body, encoding: .utf8) : nil
-      var token: String? = nil
+      var credential: (token: String, expiresAt: TimeInterval?)?
       if failure == nil, let bodyText {
-        token = validCallback(bodyText, expectedState: state)
+        credential = validCallback(bodyText, expectedState: state)
       }
-      if failure == nil && token == nil {
+      if failure == nil && credential == nil {
         failure = "callback state or credential did not match the request"
       }
       var result = false
-      if let token {
-        let config = ClientConfig(server: server, token: token)
+      if let credential {
+        var config = ClientConfig(server: server, token: credential.token)
+        // Current Cairn pages post the lifetime the server just issued. A
+        // page from before that field still leaves a fresh credential, so
+        // the server's documented CLI lifetime is the backward-compatible
+        // fallback. Saving the expiry lets the daemon rotate it in time.
+        config.tokenExpiresAt = credential.expiresAt
+          ?? Date().timeIntervalSince1970 + ClientApi.cliTokenLifetime
         do {
           let api = try ClientApi(config: config)
           let user = try await api.getApi("/me")

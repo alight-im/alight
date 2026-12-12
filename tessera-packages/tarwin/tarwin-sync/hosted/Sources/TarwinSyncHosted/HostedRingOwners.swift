@@ -39,6 +39,25 @@ public enum HostedRingCurrentDequeueBatchResult: Equatable, Sendable {
   case unbound
 }
 
+/// Result of a scoped producer batch through the calling host thread's
+/// bound singular role. `.published` preserves the advanced composition's
+/// exact body/report pairing; `.unbound` means the thread does not own the
+/// role and neither the body nor ring state was touched.
+public enum HostedRingScopedBatchPublicationResult<R: ~Copyable>: ~Copyable {
+  case published(R, report: KernelRingEnqueueBatchReport)
+  case unbound
+}
+
+/// Result of a scoped consumer batch through the calling host thread's
+/// bound singular role. `.consumed` preserves the advanced composition's
+/// exact body/report pairing after the removal edge; `.unbound` means the
+/// thread does not own the role and neither the body nor ring state was
+/// touched.
+public enum HostedRingScopedBatchConsumptionResult<R: ~Copyable>: ~Copyable {
+  case consumed(R, report: KernelRingDequeueBatchReport)
+  case unbound
+}
+
 /// Minimal pthread mutex used to serialize hosted ring role ownership. The
 /// ring protocol itself remains lock-free; this mutex only protects the
 /// hosted composition's host-thread role tables.
@@ -181,6 +200,8 @@ public final class HostedSpscWordRing: @unchecked Sendable {
   private let monitor = HostedRingBindingMonitor()
   private var producerHost: UInt64?
   private var consumerHost: UInt64?
+  private var producerUseDepth = 0
+  private var consumerUseDepth = 0
 
   /// Create a ring owner. `capacity` is the complete fixed value count and
   /// must be a power of two greater than one, exactly as the primitive's
@@ -229,15 +250,56 @@ public final class HostedSpscWordRing: @unchecked Sendable {
     return true
   }
 
+  private func beginScopedProducerUse(host: UInt64) -> Bool {
+    monitor.lock()
+    guard producerHost == host else {
+      monitor.unlock()
+      return false
+    }
+    producerUseDepth += 1
+    monitor.unlock()
+    return true
+  }
+
+  private func endScopedProducerUse(host: UInt64) {
+    monitor.lock()
+    precondition(
+      producerHost == host && producerUseDepth > 0,
+      "scoped ring producer use ended without its live role")
+    producerUseDepth -= 1
+    monitor.unlock()
+  }
+
+  private func beginScopedConsumerUse(host: UInt64) -> Bool {
+    monitor.lock()
+    guard consumerHost == host else {
+      monitor.unlock()
+      return false
+    }
+    consumerUseDepth += 1
+    monitor.unlock()
+    return true
+  }
+
+  private func endScopedConsumerUse(host: UInt64) {
+    monitor.lock()
+    precondition(
+      consumerHost == host && consumerUseDepth > 0,
+      "scoped ring consumer use ended without its live role")
+    consumerUseDepth -= 1
+    monitor.unlock()
+  }
+
   /// End the calling thread's producer role. False means the role belongs
-  /// to another live thread or was never bound here. Ring operations leave
-  /// no live ticket behind, so a successful unbind is complete role
-  /// ownership retirement rather than cancellation of data transfer.
+  /// to another live thread, was never bound here, or is inside a scoped
+  /// batch section. Ring operations leave no live ticket behind, so a
+  /// successful unbind is complete role ownership retirement rather than
+  /// cancellation of data transfer.
   @discardableResult
   public func unbindCurrentThreadAsProducer() -> Bool {
     let host = hostedRingCurrentHostThreadKey()
     monitor.lock()
-    guard producerHost == host else {
+    guard producerHost == host, producerUseDepth == 0 else {
       monitor.unlock()
       return false
     }
@@ -253,7 +315,7 @@ public final class HostedSpscWordRing: @unchecked Sendable {
   public func unbindCurrentThreadAsConsumer() -> Bool {
     let host = hostedRingCurrentHostThreadKey()
     monitor.lock()
-    guard consumerHost == host else {
+    guard consumerHost == host, consumerUseDepth == 0 else {
       monitor.unlock()
       return false
     }
@@ -317,6 +379,46 @@ public final class HostedSpscWordRing: @unchecked Sendable {
     return .report(ring.dequeueBatch(into: output))
   }
 
+  /// Run `body` as the producer-side work whose end publishes `input`,
+  /// through the calling thread's bound singular producer role. Role proof
+  /// happens once at entry, then a scoped use-depth keeps that role bound
+  /// until the body and deferred publication edge have completed; an unbind
+  /// attempted inside the body fails instead of opening a second-producer
+  /// window. `.unbound` runs neither body nor publication. Normal or
+  /// throwing body exit performs the advanced scope's unchanged exactly-one
+  /// batch edge.
+  public func withPublicationBatchCurrentThread<R: ~Copyable>(
+    words input: UnsafeBufferPointer<UInt64>,
+    _ body: () throws -> R
+  ) rethrows -> HostedRingScopedBatchPublicationResult<R> {
+    let host = hostedRingCurrentHostThreadKey()
+    guard beginScopedProducerUse(host: host) else { return .unbound }
+    defer { endScopedProducerUse(host: host) }
+    switch try ring.withPublicationBatch(words: input, body) {
+    case .published(let value, report: let report):
+      return .published(value, report: report)
+    }
+  }
+
+  /// Consume one batch through the calling thread's bound singular consumer
+  /// role and run `body` once with its exact FIFO prefix. Scoped use-depth
+  /// keeps the role bound through removal and body; an unbind attempted
+  /// inside the body fails. `.unbound` runs neither removal nor body.
+  /// Consumption ownership, exact prefix evidence and throwing
+  /// non-reinsertion are the advanced scope's unchanged.
+  public func withConsumptionBatchCurrentThread<R: ~Copyable>(
+    into output: UnsafeMutableBufferPointer<UInt64>,
+    _ body: (UnsafeBufferPointer<UInt64>) throws -> R
+  ) rethrows -> HostedRingScopedBatchConsumptionResult<R> {
+    let host = hostedRingCurrentHostThreadKey()
+    guard beginScopedConsumerUse(host: host) else { return .unbound }
+    defer { endScopedConsumerUse(host: host) }
+    switch try ring.withConsumptionBatch(into: output, body) {
+    case .consumed(let value, report: let report):
+      return .consumed(value, report: report)
+    }
+  }
+
   /// Release every SPSC role belonging to the calling thread. This is the
   /// pthread-teardown edge; because neither role has a live ticket object,
   /// normal thread exit proves that this thread is no longer inside either
@@ -355,6 +457,7 @@ public final class HostedMpscWordRing: @unchecked Sendable {
 
   private let monitor = HostedRingBindingMonitor()
   private var consumerHost: UInt64?
+  private var consumerUseDepth = 0
 
   /// Create a ring owner. `capacity` is the complete fixed cell count and
   /// must be a power of two greater than one.
@@ -388,13 +491,34 @@ public final class HostedMpscWordRing: @unchecked Sendable {
     return true
   }
 
+  private func beginScopedConsumerUse(host: UInt64) -> Bool {
+    monitor.lock()
+    guard consumerHost == host else {
+      monitor.unlock()
+      return false
+    }
+    consumerUseDepth += 1
+    monitor.unlock()
+    return true
+  }
+
+  private func endScopedConsumerUse(host: UInt64) {
+    monitor.lock()
+    precondition(
+      consumerHost == host && consumerUseDepth > 0,
+      "scoped MPSC ring consumer use ended without its live role")
+    consumerUseDepth -= 1
+    monitor.unlock()
+  }
+
   /// End the calling thread's consumer role. False means the role belongs
-  /// to another live thread or was never bound here.
+  /// to another live thread, was never bound here, or is inside a scoped
+  /// batch section.
   @discardableResult
   public func unbindCurrentThreadAsConsumer() -> Bool {
     let host = hostedRingCurrentHostThreadKey()
     monitor.lock()
-    guard consumerHost == host else {
+    guard consumerHost == host, consumerUseDepth == 0 else {
       monitor.unlock()
       return false
     }
@@ -430,6 +554,26 @@ public final class HostedMpscWordRing: @unchecked Sendable {
   ) -> HostedRingCurrentDequeueBatchResult {
     guard currentThreadIsConsumer() else { return .unbound }
     return .report(ring.dequeueBatch(into: output))
+  }
+
+  /// Consume one batch through the calling thread's bound singular consumer
+  /// role and run `body` once with its exact contiguous FIFO prefix. Scoped
+  /// use-depth keeps the role bound through removal and body; an unbind
+  /// attempted inside the body fails. `.unbound` runs neither removal nor
+  /// body. Publication remains deliberately unbound because the MPSC
+  /// protocol admits any number of producers; only the position-writing
+  /// consumer role is machine-checked.
+  public func withConsumptionBatchCurrentThread<R: ~Copyable>(
+    into output: UnsafeMutableBufferPointer<UInt64>,
+    _ body: (UnsafeBufferPointer<UInt64>) throws -> R
+  ) rethrows -> HostedRingScopedBatchConsumptionResult<R> {
+    let host = hostedRingCurrentHostThreadKey()
+    guard beginScopedConsumerUse(host: host) else { return .unbound }
+    defer { endScopedConsumerUse(host: host) }
+    switch try ring.withConsumptionBatch(into: output, body) {
+    case .consumed(let value, report: let report):
+      return .consumed(value, report: report)
+    }
   }
 
   /// Release the consumer role if it belongs to the calling thread. This is

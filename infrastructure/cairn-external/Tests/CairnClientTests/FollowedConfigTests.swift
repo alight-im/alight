@@ -30,11 +30,63 @@ private actor RecordingTransport: ClientTransport {
 }
 
 /// A fresh home holding `config.json` with this server and token.
-private func home(server: String, token: String) throws -> URL {
+private func home(server: String, token: String, tokenExpiresAt: TimeInterval? = nil) throws -> URL {
   let home = FileManager.default.temporaryDirectory
     .appendingPathComponent("cairn-followed-\(UUID().uuidString)", isDirectory: true)
-  try ClientConfig(server: server, token: token).save(homeDirectory: home)
+  try ClientConfig(server: server, token: token, tokenExpiresAt: tokenExpiresAt)
+    .save(homeDirectory: home)
   return home
+}
+
+/// Answers cli-token rotation with a fresh credential and every other
+/// request with an empty object, recording the order and bearer tokens used.
+private actor RefreshTransport: ClientTransport {
+  private(set) var requests: [URLRequest] = []
+  let refreshStatus: Int
+
+  init(refreshStatus: Int = 200) {
+    self.refreshStatus = refreshStatus
+  }
+
+  func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    requests.append(request)
+    guard let url = request.url else { throw ClientError("a request without a URL") }
+    let refresh = url.path == "/api/auth/cli-token"
+    let status = refresh ? refreshStatus : 200
+    let body = refresh && status == 200
+      ? Data(#"{"token":"cairn_cli_renewed","expiresInDays":90}"#.utf8)
+      : Data("{}".utf8)
+    guard let response = HTTPURLResponse(url: url, statusCode: status, httpVersion: nil, headerFields: nil)
+    else { throw ClientError("could not build a test response") }
+    return (body, response)
+  }
+}
+
+/// A rotation answer during which another writer signs the machine in. It
+/// exercises the race where refresh must notice the login and abandon its
+/// replacement instead of writing the old credential transaction over it.
+private actor ReplacingRefreshTransport: ClientTransport {
+  private(set) var requests: [URLRequest] = []
+  let home: URL
+
+  init(home: URL) {
+    self.home = home
+  }
+
+  func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    requests.append(request)
+    guard let url = request.url else { throw ClientError("a request without a URL") }
+    if url.path == "/api/auth/cli-token" {
+      try? ClientConfig(server: "http://cairn.example", token: "cairn_cli_login")
+        .save(homeDirectory: home)
+    }
+    let body = url.path == "/api/auth/cli-token"
+      ? Data(#"{"token":"cairn_cli_renewed","expiresInDays":90}"#.utf8)
+      : Data("{}".utf8)
+    guard let response = HTTPURLResponse(url: url, statusCode: 200, httpVersion: nil, headerFields: nil)
+    else { throw ClientError("could not build a test response") }
+    return (body, response)
+  }
 }
 
 @Suite("a client that follows config.json")
@@ -92,6 +144,96 @@ struct FollowedConfigTests {
     let after = try await transport.last()
     #expect(after.host == "env.example")
     #expect(after.authorization == "Bearer second")
+  }
+
+  @Test func aCliTokenNearExpiryIsRotatedSavedAndUsed() async throws {
+    let home = try home(
+      server: "http://cairn.example", token: "cairn_cli_original",
+      tokenExpiresAt: Date().timeIntervalSince1970 + 60)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let transport = RefreshTransport()
+    let api = try ClientApi(
+      following: FollowedConfig(homeDirectory: home, environment: [:]), transport: transport)
+
+    _ = try await api.getApi("/health")
+    let requests = await transport.requests
+    #expect(requests.map { $0.url?.path } == ["/api/auth/cli-token", "/api/health"])
+    #expect(
+      requests.map { $0.value(forHTTPHeaderField: "Authorization") }
+        == ["Bearer cairn_cli_original", "Bearer cairn_cli_renewed"])
+    let saved = try ClientConfig.read(homeDirectory: home, environment: [:])
+    #expect(saved.token == "cairn_cli_renewed")
+    #expect(saved.tokenExpiresAt != nil)
+  }
+
+  @Test func aLegacyCliTokenWithoutAnExpiryIsRotatedOnce() async throws {
+    let home = try home(server: "http://cairn.example", token: "cairn_cli_legacy")
+    defer { try? FileManager.default.removeItem(at: home) }
+    let transport = RefreshTransport()
+    let api = try ClientApi(
+      following: FollowedConfig(homeDirectory: home, environment: [:]), transport: transport)
+
+    _ = try await api.getApi("/health")
+    _ = try await api.getApi("/health")
+    let saved = try ClientConfig.read(homeDirectory: home, environment: [:])
+    #expect(saved.token == "cairn_cli_renewed")
+    #expect(await api.settings().token == "cairn_cli_renewed")
+    let legacyRequests = await transport.requests
+    #expect(
+      legacyRequests.map { $0.url?.path }
+        == ["/api/auth/cli-token", "/api/health", "/api/health"])
+  }
+
+  @Test func aFailedRotationDoesNotFailARequestTheCurrentTokenCanServe() async throws {
+    let home = try home(
+      server: "http://cairn.example", token: "cairn_cli_original",
+      tokenExpiresAt: Date().timeIntervalSince1970 + 60)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let transport = RefreshTransport(refreshStatus: 500)
+    let api = try ClientApi(
+      following: FollowedConfig(homeDirectory: home, environment: [:]), transport: transport)
+
+    _ = try await api.getApi("/health")
+    let requests = await transport.requests
+    #expect(requests.map { $0.url?.path } == ["/api/auth/cli-token", "/api/health"])
+    #expect(try ClientConfig.read(homeDirectory: home, environment: [:]).token == "cairn_cli_original")
+  }
+
+  @Test func aLoginWhileRotationIsInFlightIsNeverOverwritten() async throws {
+    let home = try home(
+      server: "http://cairn.example", token: "cairn_cli_original",
+      tokenExpiresAt: Date().timeIntervalSince1970 + 60)
+    defer { try? FileManager.default.removeItem(at: home) }
+    let transport = ReplacingRefreshTransport(home: home)
+    let api = try ClientApi(
+      following: FollowedConfig(homeDirectory: home, environment: [:]), transport: transport)
+
+    _ = try await api.getApi("/health")
+    let saved = try ClientConfig.read(homeDirectory: home, environment: [:])
+    #expect(saved.token == "cairn_cli_login")
+  }
+
+  @Test func externallyManagedAndEnvironmentTokensAreNotRotatedIntoTheFile() async throws {
+    let alightHome = try home(server: "http://cairn.example", token: "alk_externally_managed")
+    defer { try? FileManager.default.removeItem(at: alightHome) }
+    let alightTransport = RefreshTransport()
+    let alightApi = try ClientApi(
+      following: FollowedConfig(homeDirectory: alightHome, environment: [:]), transport: alightTransport)
+    _ = try await alightApi.getApi("/health")
+    let alightRequests = await alightTransport.requests
+    #expect(alightRequests.map { $0.url?.path } == ["/api/health"])
+
+    let environmentHome = try home(server: "http://cairn.example", token: "cairn_cli_file")
+    defer { try? FileManager.default.removeItem(at: environmentHome) }
+    let environmentTransport = RefreshTransport()
+    let environmentApi = try ClientApi(
+      following: FollowedConfig(
+        homeDirectory: environmentHome, environment: ["CAIRN_TOKEN": "cairn_cli_environment"]),
+      transport: environmentTransport)
+    _ = try await environmentApi.getApi("/health")
+    let environmentRequests = await environmentTransport.requests
+    #expect(environmentRequests.map { $0.url?.path } == ["/api/health"])
+    #expect(try ClientConfig.read(homeDirectory: environmentHome, environment: [:]).token == "cairn_cli_file")
   }
 }
 

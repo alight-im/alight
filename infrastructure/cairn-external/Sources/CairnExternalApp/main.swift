@@ -515,7 +515,10 @@ func run(_ raw: [String]) async throws {
     break
   }
 
-  let api = try ClientApi(config: ClientConfig.load())
+  // Follow the machine's config in long-running commands (`agent` above all)
+  // and give every command the chance to rotate an expiring CLI credential;
+  // a user who never mounts a workspace has no daemon doing it for them.
+  let api = try ClientApi(following: FollowedConfig())
   switch command {
   case "transport":
     return try await transport(api: api, arguments)
@@ -952,11 +955,24 @@ func login(_ arguments: Cli.Args) async throws {
   while server.hasSuffix("/") {
     server.removeLast()
   }
-  let config = ClientConfig(server: server, token: try arg(arguments, 1, "token"))
+  var config = ClientConfig(server: server, token: try arg(arguments, 1, "token"))
+  let api = try ClientApi(config: config)
   do {
-    _ = try await ClientApi(config: config).get("/repos")
+    _ = try await api.get("/repos")
   } catch {
     throw ClientError("the server refused the token")
+  }
+  // A Cairn session or CLI credential expires and its age is unknown to the
+  // file format when typed by hand. Exchange it for a fresh CLI credential
+  // whose expiry is known exactly. Alight keys and delegation tokens are
+  // externally managed and cannot be exchanged this way; when the exchange
+  // is unavailable, the valid token is still saved and the daemon retries
+  // the rotation before use.
+  if !config.token.hasPrefix("alk_"), !config.token.hasPrefix("adt1."),
+    let issued = try? await api.issueCliToken()
+  {
+    config.token = issued.token
+    config.tokenExpiresAt = issued.expiresAt
   }
   try config.save()
   print("signed in to \(config.server)")

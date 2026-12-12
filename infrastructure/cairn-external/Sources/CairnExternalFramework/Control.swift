@@ -2021,6 +2021,7 @@ public actor Daemon {
       "cairnd: listening on 127.0.0.1:\(server.port), \(live.count) workspace(s)\n".utf8))
     exitWhenIdle()
     keepWorkspacesCurrent()
+    keepCredentialsCurrent()
     trimCacheRegularly()
     keepFileSystemsMounted()
     // Rust blocks in `incoming_requests` and spawns a thread per request.
@@ -2182,6 +2183,28 @@ public actor Daemon {
       }
     }
   #endif
+
+  /// Immediately and then every ten minutes, keep the followed credential
+  /// ahead of its expiry. Requests do the same before use, but a daemon whose
+  /// workspaces are idle for weeks still has to rotate in time; waiting for
+  /// the first request after expiry would make the refresh credential itself
+  /// useless. The check is one config `stat` unless rotation is due.
+  private func keepCredentialsCurrent() {
+    let api = self.api
+    Task.detached {
+      let tenMinutes = Duration.seconds(600)
+      while true {
+        if let client = api as? ClientApi {
+          await client.maintainCredentials()
+        }
+        do {
+          try await Task.sleep(for: tenMinutes)
+        } catch {
+          return
+        }
+      }
+    }
+  }
 
   /// A minute after the start and then every ten minutes, the machine
   /// cache is held to its budget (`MachineCache.maintain`): least recently

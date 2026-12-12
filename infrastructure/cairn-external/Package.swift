@@ -75,7 +75,10 @@ let package = Package(
     ),
     .executableTarget(name: "CairnExternalApp", dependencies: ["CairnExternalFramework"]),
     .executableTarget(name: "CairnDaemonExternalApp", dependencies: ["CairnExternalFramework"]),
-    .executableTarget(name: "cairn-bench", dependencies: ["CairnExternalFramework"]),
+    .executableTarget(
+      name: "cairn-bench",
+      dependencies: ["CairnExternalFramework", "CairnAPIExternalFramework"]
+    ),
     .testTarget(name: "CairnMergeTests", dependencies: ["CairnMerge"]),
     .testTarget(
       name: "CairnClientTests",

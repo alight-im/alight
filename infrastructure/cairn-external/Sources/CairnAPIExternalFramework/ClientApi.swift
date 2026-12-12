@@ -148,6 +148,7 @@ public actor ClientApi {
   /// The server that answered last — Rust's `AtomicUsize`.
   private var current = 0
   private var token: String
+  private var tokenExpiresAt: TimeInterval?
   private let transport: any ClientTransport
   /// The file this client follows, and the version of it last read.
   private let followed: FollowedConfig?
@@ -155,6 +156,21 @@ public actor ClientApi {
   /// How a read that met a transient failure is tried again: the first
   /// pause, doubled after each try up to 30 seconds, for at most `window`.
   private let transientRetry: TransientRetry
+  /// Refresh is best-effort and serialized; a failure waits this long before
+  /// another request tries it again, so an outage never adds one credential
+  /// round-trip to every operation.
+  private var refreshingCliToken = false
+  private var cliTokenRefreshNotBefore = 0.0
+
+  /// The lifetime the server gives a CLI credential. Current login flows
+  /// carry the answer's expiry explicitly; this is only the compatibility
+  /// fallback for a browser page old enough not to post it.
+  public static let cliTokenLifetime: TimeInterval = 90 * 24 * 60 * 60
+  /// Rotate a CLI credential with this much of its life still left. A month
+  /// is deliberately generous: a machine may be offline or the server may be
+  /// down for days without letting a perfectly usable credential expire.
+  private static let cliTokenRefreshMargin: TimeInterval = 30 * 24 * 60 * 60
+  private static let cliTokenRefreshRetryPause: TimeInterval = 10 * 60
 
   /// Rust `Api::new`.
   public init(
@@ -195,6 +211,7 @@ public actor ClientApi {
     self.roots = servers.map { "\($0)/api" }
     self.server = servers.joined(separator: ",")
     self.token = config.token
+    self.tokenExpiresAt = config.tokenExpiresAt
     self.transport = transport
     self.followed = followed
     self.followedStamp = stamp
@@ -252,6 +269,123 @@ public actor ClientApi {
       current = 0
     }
     token = config.token
+    tokenExpiresAt = config.tokenExpiresAt
+  }
+
+  /// Mints an independent CLI credential from the credential this client is
+  /// using. The server keeps the old one valid until its own expiry; the
+  /// answer is the token to store and when that replacement expires, in
+  /// seconds since 1970.
+  public func issueCliToken() async throws -> (token: String, expiresAt: TimeInterval) {
+    let answer = try await postApi("/auth/cli-token", body: .object([:]))
+    guard let token = answer["token"]?.string, token.hasPrefix("cairn_cli_") else {
+      throw ClientError("the server answered cli-token without a valid CLI credential")
+    }
+    let lifetime: TimeInterval
+    if let days = answer["expiresInDays"]?.double {
+      guard days.isFinite, days > 0 else {
+        throw ClientError("the server answered cli-token with an invalid expiry")
+      }
+      lifetime = days * 24 * 60 * 60
+    } else {
+      lifetime = Self.cliTokenLifetime
+    }
+    return (token, Date().timeIntervalSince1970 + lifetime)
+  }
+
+  /// Whether the CLI credential in use is close enough to expiry to rotate.
+  /// A missing expiry is how configs written before credential refresh say
+  /// "unknown": rotate once, then carry every replacement's expiry forward.
+  private func cliTokenNeedsRefresh(_ token: String, expiresAt: TimeInterval?, now: TimeInterval) -> Bool {
+    guard token.hasPrefix("cairn_") else { return false }
+    guard let expiresAt else { return true }
+    return expiresAt <= now + Self.cliTokenRefreshMargin
+  }
+
+  /// Takes in the followed config and rotates its credential when due. The
+  /// daemon calls this on its maintenance clock as well as requests calling
+  /// it before use: a machine idle through the whole refresh margin still
+  /// has its credential renewed before expiry. It never throws; a failure is
+  /// retried on a later maintenance pass or request.
+  public func maintainCredentials() async {
+    followConfig()
+    await refreshFollowedCliTokenIfNeeded()
+  }
+
+  /// Rotates the followed file's CLI credential before it can expire.
+  ///
+  /// This is deliberately part of the client, not of an external shim or
+  /// repair job: every long-lived daemon already follows `config.json`, so
+  /// the same path that notices a login keeps the credential it uses alive.
+  /// Refresh is best-effort. A server or network failure must not fail an
+  /// operation that the current credential can still serve, so failures only
+  /// back the next attempt off.
+  private func refreshFollowedCliTokenIfNeeded() async {
+    guard let followed, followed.environment["CAIRN_TOKEN"] == nil, !refreshingCliToken else { return }
+    let now = Date().timeIntervalSince1970
+    guard now >= cliTokenRefreshNotBefore,
+      cliTokenNeedsRefresh(token, expiresAt: tokenExpiresAt, now: now)
+    else { return }
+    refreshingCliToken = true
+    defer { refreshingCliToken = false }
+    do {
+      // One machine-wide refresh may be in flight. This separate lock may
+      // span the network request because logins and config writes never take
+      // it; a stalled server therefore cannot stall a person logging in.
+      // Config-lock critical sections below still never span the network.
+      guard let rotationLock = try ConfigFileLock.acquire(
+        homeDirectory: followed.homeDirectory, blocking: false,
+        file: "config.json.refresh.lock")
+      else { return }
+      defer { rotationLock.unlock() }
+
+      // Read under the config lock, drop it while minting the replacement,
+      // then take it again and prove the file still names the same server
+      // and credential before writing. A login in between is never
+      // overwritten; a non-cooperating edit is never made worse either.
+      let fileConfig: ClientConfig
+      do {
+        guard let lock = try ConfigFileLock.acquire(
+          homeDirectory: followed.homeDirectory, blocking: false)
+        else { return }
+        defer { lock.unlock() }
+        fileConfig = try ClientConfig.read(
+          homeDirectory: followed.homeDirectory, environment: [:])
+      }
+      guard fileConfig.token == token,
+        cliTokenNeedsRefresh(fileConfig.token, expiresAt: fileConfig.tokenExpiresAt, now: now)
+      else { return }
+      let issued = try await issueCliToken()
+      var writtenStamp: FollowedConfig.Stamp?
+      do {
+        guard let lock = try ConfigFileLock.acquire(
+          homeDirectory: followed.homeDirectory, blocking: false)
+        else { return }
+        defer { lock.unlock() }
+        let currentConfig = try ClientConfig.read(
+          homeDirectory: followed.homeDirectory, environment: [:])
+        guard currentConfig.server == fileConfig.server,
+          currentConfig.token == fileConfig.token,
+          cliTokenNeedsRefresh(
+            currentConfig.token, expiresAt: currentConfig.tokenExpiresAt, now: now)
+        else { return }
+        var updated = currentConfig
+        updated.token = issued.token
+        updated.tokenExpiresAt = issued.expiresAt
+        try updated.writeUnlocked(homeDirectory: followed.homeDirectory)
+        // Take the written file's stamp while the lock still excludes every
+        // cooperating writer. Stamping after unlocking could attribute a
+        // later login's file version to the token still in memory here,
+        // hiding that login from follow-up requests entirely.
+        writtenStamp = followed.stamp()
+      }
+      token = issued.token
+      tokenExpiresAt = issued.expiresAt
+      followedStamp = writtenStamp
+      cliTokenRefreshNotBefore = 0
+    } catch {
+      cliTokenRefreshNotBefore = Date().timeIntervalSince1970 + Self.cliTokenRefreshRetryPause
+    }
   }
 
   /// Sends a request, and tries again on the ``TransientRetry`` schedule
@@ -330,6 +464,7 @@ public actor ClientApi {
     _ makeRequest: (String) throws -> URLRequest
   ) async throws -> (Data, HTTPURLResponse) {
     followConfig()
+    await refreshFollowedCliTokenIfNeeded()
     let start = current
     var lastError: Error? = nil
     for offset in 0..<roots.count {

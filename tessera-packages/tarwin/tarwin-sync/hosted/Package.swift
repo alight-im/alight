@@ -22,7 +22,10 @@ import PackageDescription
 // publication boundary, host-thread-lifetime MCS
 // execution-context node binding with exact live-ticket recycling rules and
 // host-thread-lifetime singular ring-role binding for SPSC producer/consumer
-// and MPSC consumer position-writing authority, plus host-thread-lifetime
+// and MPSC consumer position-writing authority, including scoped
+// current-thread batch publication/consumption sections whose use-depth
+// prevents body-time role retirement and whose unbound evidence runs
+// neither the body nor ring state, plus host-thread-lifetime
 // address-queue sleeper-slot binding and exact current-thread blocking waits,
 // and current-thread blocking forms of the hosted sleeping mutex,
 // reader-writer lock, exactly-once cell including bound scoped execution

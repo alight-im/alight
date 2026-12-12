@@ -40,6 +40,8 @@ private final class HostedRingRecorder: @unchecked Sendable {
   }
 }
 
+private struct HostedScopedRingFailure: Error {}
+
 private final class HostedRingResultBox<Value>: @unchecked Sendable {
   private let lock = NSLock()
   private var stored: Value?
@@ -442,4 +444,167 @@ final class HostedRingOwnerTests: XCTestCase {
     XCTAssertTrue(recycled)
     XCTAssertTrue(owner.unbindCurrentThreadAsConsumer())
   }
+
+  /// Scoped SPSC batches use the same machine-checked singular roles as the
+  /// unscoped batch surface. An unbound thread runs neither the caller body
+  /// nor a ring edge; after binding, publication and consumption preserve
+  /// the exact report and FIFO prefix through the hosted forwarding layer,
+  /// while body-time unbind is refused until scoped use ends.
+  func testHostedSpscScopedBatchesRequireRolesAndPreserveExactEvidence() throws {
+    let owner = try XCTUnwrap(HostedSpscWordRing(capacity: 4))
+    let input: [UInt64] = [71, 72]
+    var output = [UInt64](repeating: .max, count: 2)
+    var publicationBodies = 0
+    var consumptionBodies = 0
+    var producerUnbindInBody: Bool?
+    var consumerUnbindInBody: Bool?
+
+    let unboundPublication = input.withUnsafeBufferPointer { buffer -> Bool in
+      let result: HostedRingScopedBatchPublicationResult<Int> =
+        owner.withPublicationBatchCurrentThread(words: buffer) {
+          publicationBodies += 1
+          return 1
+        }
+      guard case .unbound = consume result else { return false }
+      return true
+    }
+    let unboundConsumption = output.withUnsafeMutableBufferPointer { buffer -> Bool in
+      let result: HostedRingScopedBatchConsumptionResult<Int> =
+        owner.withConsumptionBatchCurrentThread(into: buffer) { words in
+          consumptionBodies += 1
+          return words.count
+        }
+      guard case .unbound = consume result else { return false }
+      return true
+    }
+    XCTAssertTrue(unboundPublication)
+    XCTAssertTrue(unboundConsumption)
+    XCTAssertEqual(publicationBodies, 0)
+    XCTAssertEqual(consumptionBodies, 0)
+    XCTAssertEqual(owner.ring.positions().outstanding, 0)
+    XCTAssertEqual(output, [.max, .max])
+
+    XCTAssertTrue(owner.bindCurrentThreadAsProducer())
+    XCTAssertTrue(owner.bindCurrentThreadAsConsumer())
+    let publication: (Int, KernelRingEnqueueBatchReport) =
+      input.withUnsafeBufferPointer { buffer in
+        let result: HostedRingScopedBatchPublicationResult<Int> =
+          owner.withPublicationBatchCurrentThread(words: buffer) {
+            publicationBodies += 1
+            producerUnbindInBody = owner.unbindCurrentThreadAsProducer()
+            return 11
+          }
+        guard case .published(let value, report: let report) = consume result else {
+          XCTFail("bound scoped ring publication was unbound")
+          return (0, KernelRingEnqueueBatchReport(accepted: 0, stop: .full))
+        }
+        return (value, report)
+      }
+    XCTAssertEqual(publication.0, 11)
+    XCTAssertEqual(publication.1, KernelRingEnqueueBatchReport(accepted: 2, stop: .complete))
+
+    let consumption: ([UInt64], KernelRingDequeueBatchReport) =
+      output.withUnsafeMutableBufferPointer { buffer in
+        let result: HostedRingScopedBatchConsumptionResult<[UInt64]> =
+          owner.withConsumptionBatchCurrentThread(into: buffer) { words in
+            consumptionBodies += 1
+            consumerUnbindInBody = owner.unbindCurrentThreadAsConsumer()
+            return Array(words)
+          }
+        guard case .consumed(let value, report: let report) = consume result else {
+          XCTFail("bound scoped ring consumption was unbound")
+          return ([], KernelRingDequeueBatchReport(dequeued: 0, stop: .empty))
+        }
+        return (value, report)
+      }
+    XCTAssertEqual(consumption.0, [71, 72])
+    XCTAssertEqual(consumption.1, KernelRingDequeueBatchReport(dequeued: 2, stop: .complete))
+    XCTAssertEqual(publicationBodies, 1)
+    XCTAssertEqual(consumptionBodies, 1)
+    XCTAssertEqual(producerUnbindInBody, false)
+    XCTAssertEqual(consumerUnbindInBody, false)
+    XCTAssertEqual(owner.ring.dequeue(), .empty)
+    XCTAssertTrue(owner.unbindCurrentThreadAsProducer())
+    XCTAssertTrue(owner.unbindCurrentThreadAsConsumer())
+  }
+
+  /// A throwing hosted scoped body cannot strand producer use-depth: the
+  /// advanced edge still publishes before the error escapes, and the hosted
+  /// role can retire normally after the scope.
+  func testHostedSpscThrowingScopedPublicationReleasesRoleUseAfterEdge() throws {
+    let owner = try XCTUnwrap(HostedSpscWordRing(capacity: 4))
+    let input: [UInt64] = [91]
+    XCTAssertTrue(owner.bindCurrentThreadAsProducer())
+
+    do {
+      try input.withUnsafeBufferPointer { buffer in
+        let result: HostedRingScopedBatchPublicationResult<Int> =
+          try owner.withPublicationBatchCurrentThread(words: buffer) { () -> Int in
+            throw HostedScopedRingFailure()
+          }
+        _ = consume result
+      }
+      XCTFail("throwing hosted scoped ring publication returned normally")
+    } catch {
+      XCTAssertTrue(error is HostedScopedRingFailure)
+    }
+
+    XCTAssertEqual(owner.ring.dequeue(), .value(91))
+    XCTAssertEqual(owner.ring.dequeue(), .empty)
+    XCTAssertTrue(owner.unbindCurrentThreadAsProducer())
+  }
+
+  /// Scoped MPSC consumption machine-checks only the singular consumer role:
+  /// producers remain deliberately unbound, an unbound consumer runs no body
+  /// and removes nothing, and the bound consumer receives the exact contiguous
+  /// FIFO prefix published into the owned ring while body-time unbind is
+  /// refused until scoped use ends.
+  func testHostedMpscScopedConsumptionRequiresConsumerRoleAndPreservesEvidence() throws {
+    let owner = try XCTUnwrap(HostedMpscWordRing(capacity: 4))
+    var output = [UInt64](repeating: .max, count: 3)
+    var bodies = 0
+    var unbindInBody: Bool?
+
+    let unbound = output.withUnsafeMutableBufferPointer { buffer -> Bool in
+      let result: HostedRingScopedBatchConsumptionResult<Int> =
+        owner.withConsumptionBatchCurrentThread(into: buffer) { words in
+          bodies += 1
+          return words.count
+        }
+      guard case .unbound = consume result else { return false }
+      return true
+    }
+    XCTAssertTrue(unbound)
+    XCTAssertEqual(bodies, 0)
+    XCTAssertEqual(output, [.max, .max, .max])
+    XCTAssertEqual(owner.ring.dequeue(), .empty)
+
+    let input: [UInt64] = [81, 82]
+    XCTAssertEqual(
+      input.withUnsafeBufferPointer { owner.ring.enqueueBatch($0) },
+      KernelRingEnqueueBatchReport(accepted: 2, stop: .complete))
+    XCTAssertTrue(owner.bindCurrentThreadAsConsumer())
+    let consumption: ([UInt64], KernelRingDequeueBatchReport) =
+      output.withUnsafeMutableBufferPointer { buffer in
+        let result: HostedRingScopedBatchConsumptionResult<[UInt64]> =
+          owner.withConsumptionBatchCurrentThread(into: buffer) { words in
+            bodies += 1
+            unbindInBody = owner.unbindCurrentThreadAsConsumer()
+            return Array(words)
+          }
+        guard case .consumed(let value, report: let report) = consume result else {
+          XCTFail("bound scoped MPSC consumption was unbound")
+          return ([], KernelRingDequeueBatchReport(dequeued: 0, stop: .empty))
+        }
+        return (value, report)
+      }
+
+    XCTAssertEqual(consumption.0, [81, 82])
+    XCTAssertEqual(consumption.1, KernelRingDequeueBatchReport(dequeued: 2, stop: .empty))
+    XCTAssertEqual(bodies, 1)
+    XCTAssertEqual(unbindInBody, false)
+    XCTAssertEqual(owner.ring.dequeue(), .empty)
+    XCTAssertTrue(owner.unbindCurrentThreadAsConsumer())
+  }
+
 }

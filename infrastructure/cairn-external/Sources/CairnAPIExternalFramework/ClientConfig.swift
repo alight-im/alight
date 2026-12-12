@@ -17,10 +17,16 @@ public struct ClientConfig: Codable, Sendable, Equatable {
   public var server: String
   /// The bearer token from `cairn login`.
   public var token: String
+  /// When the bearer token stops being accepted, in seconds since 1970.
+  /// Alight API keys and delegation tokens are not Cairn session credentials
+  /// and leave this empty; a missing value on a CLI token means the client
+  /// must refresh it once to learn the replacement's expiry.
+  public var tokenExpiresAt: TimeInterval?
 
-  public init(server: String = "", token: String = "") {
+  public init(server: String = "", token: String = "", tokenExpiresAt: TimeInterval? = nil) {
     self.server = server
     self.token = token
+    self.tokenExpiresAt = tokenExpiresAt
   }
 
   /// The `~/.cairn` directory — `CAIRN_HOME` when set, else the shared
@@ -180,6 +186,9 @@ public struct ClientConfig: Codable, Sendable, Equatable {
     }
     if let token = environment["CAIRN_TOKEN"] {
       config.token = token
+      // The expiry in the file belongs to the file's token, never to a
+      // different credential supplied for this one process.
+      config.tokenExpiresAt = nil
     }
     while config.server.hasSuffix("/") {
       config.server.removeLast()
@@ -207,17 +216,84 @@ public struct ClientConfig: Codable, Sendable, Equatable {
   }
 
   /// Rust `Config::save` — `config.json` under `home`, written like a
-  /// secret.
+  /// secret. Every writer holds `config.json.lock` first: a login and a
+  /// token refresh on the same machine are serialized instead of racing
+  /// their read-check-write transactions.
   public func save(
     homeDirectory: URL = ClientConfig.home()
   ) throws {
-    try FileManager.default.createDirectory(
-      at: homeDirectory, withIntermediateDirectories: true)
+    guard let lock = try ConfigFileLock.acquire(homeDirectory: homeDirectory, blocking: true)
+    else { throw ClientError("could not lock config.json") }
+    defer { lock.unlock() }
+    try writeUnlocked(homeDirectory: homeDirectory)
+  }
+
+  /// Writes this config when the caller already holds the config lock.
+  func writeUnlocked(homeDirectory: URL) throws {
     let encoder = JSONEncoder()
     encoder.outputFormatting = [.prettyPrinted]
     try writePrivateFile(
       at: homeDirectory.appendingPathComponent("config.json"),
       contents: encoder.encode(self))
+  }
+}
+
+/// A cross-process `flock` on a config-maintenance side file. Readers never
+/// take these locks: the config itself is always replaced atomically, and
+/// making every request wait behind a login or refresh would turn one stuck
+/// writer into a machine-wide outage.
+final class ConfigFileLock: @unchecked Sendable {
+  private var descriptor: Int32?
+
+  private init(descriptor: Int32?) {
+    self.descriptor = descriptor
+  }
+
+  /// Locks `file` inside `homeDirectory`. A non-blocking try answers nil
+  /// while another process holds it; a blocking acquisition waits. The lock
+  /// is on a side file because `config.json` is replaced by rename.
+  static func acquire(
+    homeDirectory: URL, blocking: Bool, file: String = "config.json.lock"
+  ) throws -> ConfigFileLock? {
+    try FileManager.default.createDirectory(
+      at: homeDirectory, withIntermediateDirectories: true)
+    #if canImport(Darwin) || canImport(Glibc)
+      let path = homeDirectory.appendingPathComponent(file)
+      let descriptor = open(path.path(percentEncoded: false), O_RDWR | O_CREAT, 0o600)
+      guard descriptor >= 0 else {
+        throw posixFailure("open", path: path)
+      }
+      var operation = LOCK_EX
+      if !blocking { operation |= LOCK_NB }
+      guard flock(descriptor, operation) == 0 else {
+        let failure = errno
+        close(descriptor)
+        if !blocking, failure == EWOULDBLOCK || failure == EAGAIN {
+          return nil
+        }
+        throw ClientError(
+          "lock \(path.path(percentEncoded: false))",
+          underlying: ClientError(String(cString: strerror(failure))))
+      }
+      return ConfigFileLock(descriptor: descriptor)
+    #else
+      // The Windows port does not yet expose a flock equivalent here; the
+      // atomic replacement still protects readers there.
+      return ConfigFileLock(descriptor: nil)
+    #endif
+  }
+
+  func unlock() {
+    guard let descriptor else { return }
+    self.descriptor = nil
+    #if canImport(Darwin) || canImport(Glibc)
+      _ = flock(descriptor, LOCK_UN)
+      close(descriptor)
+    #endif
+  }
+
+  deinit {
+    unlock()
   }
 }
 
@@ -301,6 +377,22 @@ public func writePrivateFile(at path: URL, contents: Data) throws {
     closed = true
     guard rename(temporary.path, path.path) == 0 else {
       throw posixFailure("replace", path: path)
+    }
+    // The file's own fsync is not enough: a crash can still lose the
+    // directory entry for the rename. Flush the directory so the whole
+    // replacement is as durable as the secret it protects.
+    let directory = path.deletingLastPathComponent()
+    let directoryDescriptor = open(directory.path(percentEncoded: false), O_RDONLY)
+    guard directoryDescriptor >= 0 else {
+      throw posixFailure("open", path: directory)
+    }
+    let syncResult = fsync(directoryDescriptor)
+    let syncError = errno
+    close(directoryDescriptor)
+    guard syncResult == 0 else {
+      throw ClientError(
+        "sync \(directory.path(percentEncoded: false))",
+        underlying: ClientError(String(cString: strerror(syncError))))
     }
   } catch {
     if !closed { close(descriptor) }
