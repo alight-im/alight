@@ -37,6 +37,10 @@ struct IntelTDXSEAMCallEvidenceTests {
       X64TDXSEAMCallLeaf.systemConfigure,
       X64TDXSEAMCallLeaf.memoryRegionInitialize,
       X64TDXSEAMCallLeaf.keyConfigure,
+      X64TDXSEAMCallLeaf.physicalMemoryCacheWriteback,
+      X64TDXSEAMCallLeaf.physicalMemoryPageWriteback,
+      X64TDXSEAMCallLeaf.physicalMemoryPAMTAdd,
+      X64TDXSEAMCallLeaf.physicalMemoryPAMTRemove,
       X64TDXSEAMCallLeaf.systemShutdown,
       X64TDXSEAMCallLeaf.systemUpdate,
       X64TDXSEAMCallLeaf.systemDisable,
@@ -71,7 +75,15 @@ struct IntelTDXSEAMCallEvidenceTests {
     #expect(resumable.resumableInterruption)
     #expect(!resumable.entropyRetry)
 
+    let noKeyWaiting = X64TDXSEAMCallStatus(
+      rawValue: X64TDXSEAMCallStatusValue.noHKIDReadyToWritebackCache)
+    #expect(!noKeyWaiting.error)
+    #expect(!noKeyWaiting.succeeded)
+    #expect(noKeyWaiting.noHKIDReadyToWritebackCache)
+    #expect(!noKeyWaiting.resumableInterruption)
+
     #expect(X64TDXSEAMCallStatus(rawValue: 0).succeeded)
+    #expect(!X64TDXSEAMCallStatus(rawValue: 0).noHKIDReadyToWritebackCache)
   }
 
   @Test("Only exact architectural entropy and resumable statuses select those behaviors")

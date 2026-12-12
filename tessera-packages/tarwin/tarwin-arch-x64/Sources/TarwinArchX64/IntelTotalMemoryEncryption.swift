@@ -381,4 +381,21 @@ public struct X64IntelTDXHostKeyIDEvidence: Equatable, Sendable {
   /// that the TDX module is loaded or initialized.
   @_semantics("tarwin.context.any")
   public var hasGuestKeyIDCapacity: Bool { partition.tdxGuestKeyIDs != nil }
+
+  /// Decode the locked MSRs against the narrowest validated physical width of
+  /// the folded online machine. Supplying a boot CPU width directly would be
+  /// too broad for a heterogeneous machine; nil here is therefore both MSR and
+  /// machine-width refusal.
+  @_semantics("tarwin.context.any")
+  public init?(
+    activationMSR: UInt64,
+    partitioningMSR: UInt64,
+    machine: X64ProcessorSetFeatures
+  ) {
+    guard let widths = machine.machineWideAddressWidths else { return nil }
+    self.init(
+      activationMSR: activationMSR,
+      partitioningMSR: partitioningMSR,
+      hostAddressBits: widths.physicalAddressBits)
+  }
 }

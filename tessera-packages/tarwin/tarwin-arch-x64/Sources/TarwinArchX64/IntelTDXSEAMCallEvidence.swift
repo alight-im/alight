@@ -5,7 +5,7 @@
 /// the ordered TDX module lifecycle, exact TDMR/PAMT ownership and KeyID
 /// lifetime evidence.
 
-/// Host module leaf numbers used by the TDX initialization lifecycle. These
+/// Host module leaf numbers used by the TDX lifecycle and physical-memory control. These
 /// constants are architectural numbers, not a capability policy. The presence
 /// of a number in this namespace never means the loaded module implements it;
 /// only a successful SEAMCALL made at the correct point in the lifecycle can
@@ -22,12 +22,23 @@ public enum X64TDXSEAMCallLeaf {
   /// Continue initialization of one TDX memory region. This leaf is resumable:
   /// an interrupted-resumable status is progress evidence, not failure.
   public static let memoryRegionInitialize: UInt16 = 36
-  /// Configure the module-global KeyID after memory regions are initialized.
+  /// Configure the module-global KeyID after system configuration has bound
+  /// that KeyID and before TDMR initialization consumes PAMT through it.
   public static let keyConfigure: UInt16 = 31
   /// Shut the module down through the architectural handoff token.
   public static let systemShutdown: UInt16 = 52
   /// Apply a TDX module runtime update.
   public static let systemUpdate: UInt16 = 53
+  /// Write back cachelines of TDX-private memory before KeyID destruction.
+  /// RCX selects the initial operation or its architectural resumption.
+  public static let physicalMemoryCacheWriteback: UInt16 = 40
+  /// Write back and invalidate one keyed TDX-private physical page.
+  public static let physicalMemoryPageWriteback: UInt16 = 41
+  /// Install dynamic-PAMT backing for one 2 MiB physical region.
+  public static let physicalMemoryPAMTAdd: UInt16 = 58
+  /// Remove dynamic-PAMT backing from one 2 MiB physical region and return
+  /// its two backing pages in the common output registers.
+  public static let physicalMemoryPAMTRemove: UInt16 = 59
   /// Disable TDX on a machine where runtime update support requires it.
   public static let systemDisable: UInt16 = 69
 }
@@ -101,6 +112,10 @@ public enum X64TDXSEAMCallStatusValue {
   public static let randomNoEntropy: UInt64 = 0x8000_0203_0000_0000
   /// A long-running leaf was interrupted with enough state to resume it.
   public static let interruptedResumable: UInt64 = 0x8000_0003_0000_0000
+  /// TDH.PHYMEM.CACHE.WB found no private KeyID waiting for cache writeback.
+  /// This is an exact non-error module status; whether it completes a wider
+  /// key-destruction proof depends on the composition's serialization evidence.
+  public static let noHKIDReadyToWritebackCache: UInt64 = 0x0000_0821_0000_0000
   /// A module-global resource is busy. Correct composition obeys its
   /// serialization owner instead of turning this into uncontrolled spinning.
   public static let systemBusy: UInt64 = 0x8000_0202_0000_0000
@@ -172,6 +187,14 @@ public struct X64TDXSEAMCallStatus: Equatable, Sendable {
   @_semantics("tarwin.context.any")
   public var resumableInterruption: Bool {
     rawValue == X64TDXSEAMCallStatusValue.interruptedResumable
+  }
+
+  /// Whether the value is TDH.PHYMEM.CACHE.WB's exact no-key-waiting status.
+  /// It is not raw success and must not be generalized into one; composition
+  /// may use it only with the serialization proof described by the leaf.
+  @_semantics("tarwin.context.any")
+  public var noHKIDReadyToWritebackCache: Bool {
+    rawValue == X64TDXSEAMCallStatusValue.noHKIDReadyToWritebackCache
   }
 }
 

@@ -31,10 +31,13 @@ public enum SoftRebootTrampolineEntryControl {
   /// optional protection controls and must likewise be clear. EnRCTX (bit 10)
   /// is EL0's grant of the prediction-restriction instructions and must be
   /// closed for the same reason. `gcscrEL2` and
-  /// `gcscre0EL1` are the two GCS controls when ID_AA64PFR1_EL1.GCS is
-  /// implemented, and zero when it is not; they must be exactly zero, since
-  /// even one enable or locked bit would make the first calls of the new
-  /// kernel use guarded-control-stack state owned by the old kernel.
+  /// `gcscre0EL1` are the live host and stopped-user GCS controls when
+  /// ID_AA64PFR1_EL1.GCS is implemented, and zero when it is not; they must
+  /// be exactly zero, since even one enable or locked bit would make the
+  /// first calls of the new kernel use guarded-control-stack state owned by
+  /// the old kernel. The dormant non-host control is deliberately separate:
+  /// `aarch64DormantGCSControlNeutral` proves the EL12 bank that neither of
+  /// these two encodings can reach in Tarwin's VHE host regime.
   public static func aarch64Neutral(
     sctlrEL2: UInt64, pan: UInt64, tco: UInt64, gcscrEL2: UInt64, gcscre0EL1: UInt64
   ) -> Bool {
@@ -50,9 +53,10 @@ public enum SoftRebootTrampolineEntryControl {
   /// dormant non-host kernel-half pointer and `gcsprEL0` the lower-exception
   /// pointer at the entered kernel's first instruction where FEAT_GCS is
   /// implemented; each is zero padding where the feature is absent. All three
-  /// implemented words must be exactly zero. Closing GCSCR_EL2 and GCSCRE0_EL1
-  /// makes the pointers inert, but does not erase the memory cursors
-  /// themselves: a later enable would otherwise resume pushing, popping or
+  /// implemented words must be exactly zero. Closing the live host, dormant
+  /// non-host and stopped-user controls makes the pointers inert, but does
+  /// not erase the memory cursors themselves: a later enable would otherwise
+  /// resume pushing, popping or
   /// comparing control-flow entries at addresses chosen by the kernel being
   /// replaced. The dormant EL1 word is machine composition exactly like the
   /// dormant non-host counter control of the same regime and is sampled
@@ -67,6 +71,23 @@ public enum SoftRebootTrampolineEntryControl {
     gcsprEL2: UInt64, gcsprEL1: UInt64, gcsprEL0: UInt64
   ) -> Bool {
     gcsprEL2 == 0 && gcsprEL1 == 0 && gcsprEL0 == 0
+  }
+
+  /// aarch64: whether inherited dormant non-host guarded-control-stack
+  /// control is neutral.
+  ///
+  /// `gcscrEL12` is the non-host kernel-half GCS control reached through its
+  /// EL12 alias at the entered kernel's first instruction where FEAT_GCS is
+  /// implemented, and zero padding where the feature is absent. It must be
+  /// exactly zero. In Tarwin's EL2&0 host regime the plain GCSCR_EL1 encoding
+  /// redirects to the live host GCSCR_EL2 bank, so the EL12 alias is the only
+  /// architectural access to the dormant half. Closing GCSCR_EL2 and
+  /// GCSCRE0_EL1 does not erase this lower-machine control: enable, lock and
+  /// trap policy left in it become live again with a later lower-machine
+  /// publication. Zero is the fail-closed boundary until the entered kernel
+  /// publishes its own control-stack composition.
+  public static func aarch64DormantGCSControlNeutral(gcscrEL12: UInt64) -> Bool {
+    gcscrEL12 == 0
   }
 
   /// aarch64: whether inherited thread-identity register state is neutral.
@@ -485,33 +506,40 @@ public enum SoftRebootTrampolineEntryControl {
   /// aarch64: whether inherited Statistical Profiling Extension composition
   /// is neutral.
   ///
-  /// The samples are PMSCR_EL2, PMSICR_EL1, PMSIRR_EL1, PMSFCR_EL1, PMSEVFR_EL1,
+  /// The samples are PMSCR_EL2, the dormant non-host PMSCR_EL12,
+  /// PMSICR_EL1, PMSIRR_EL1, PMSFCR_EL1, PMSEVFR_EL1,
   /// PMSLATFR_EL1, PMSNEVFR_EL1, PMSDSFR_EL1, PMBLIMITR_EL1,
   /// PMBPTR_EL1 and PMBSR_EL1 at the entered kernel's first
   /// instruction, or zero padding when ID_AA64DFR0_EL1.PMSVer says the
   /// extension is absent. The control, count, interval, filter and latency
-  /// words and both buffer composition words must be exactly zero. PMSNEVFR
-  /// and PMSDSFR are zero padding where PMSIDR_EL1 does not enumerate their
-  /// extended-event or data-source filtering features. PMBSR is different: it
-  /// contains sticky buffer-management state rather than composition, so the
-  /// sticky event, external-abort, service, collision, data-loss and syndrome
-  /// state must all be clear. The trampoline disables host profiling while
-  /// translation is still on, context-synchronizes that disable, drains
-  /// records with the architectural PSB/DSB sequence, then erases the buffer
-  /// pointer and write status.
+  /// words and both buffer composition words must be exactly zero. In
+  /// Tarwin's VHE host regime the plain PMSCR_EL1 encoding redirects to the
+  /// live host bank, so the dormant non-host control is visible only through
+  /// its EL12 alias. The count, interval, filter and buffer registers are
+  /// unbanked architectural composition rather than redirected host state.
+  /// PMSNEVFR and PMSDSFR are zero padding where PMSIDR_EL1 does not
+  /// enumerate their extended-event or data-source filtering features.
+  /// PMBSR is different: it contains sticky buffer-management state rather
+  /// than composition, so the sticky event, external-abort, service,
+  /// collision, data-loss and syndrome state must all be clear. The
+  /// trampoline disables live host profiling and erases the dormant control
+  /// while translation is still on, context-synchronizes that disable,
+  /// drains records with the architectural PSB/DSB sequence, then erases the
+  /// buffer pointer and write status.
   /// Without that ordering a sampling engine of the replaced kernel could
   /// continue writing profiling records into memory the handoff has released,
   /// or leave PMBIRQ service state pending for an interrupt the entered
   /// kernel has not yet programmed.
   public static func aarch64StatisticalProfilingNeutral(
-    pmscrEL2: UInt64, pmsicrEL1: UInt64, pmsirrEL1: UInt64,
+    pmscrEL2: UInt64, pmscrEL12: UInt64, pmsicrEL1: UInt64, pmsirrEL1: UInt64,
     pmsfcrEL1: UInt64, pmsevfrEL1: UInt64, pmslatfrEL1: UInt64,
     pmsnevfrEL1: UInt64, pmsdsfrEL1: UInt64, pmblimitrEL1: UInt64,
     pmbptrEL1: UInt64, pmbsrEL1: UInt64
   ) -> Bool {
-    return pmscrEL2 == 0 && pmsicrEL1 == 0 && pmsirrEL1 == 0 && pmsfcrEL1 == 0
-      && pmsevfrEL1 == 0 && pmslatfrEL1 == 0 && pmsnevfrEL1 == 0 && pmsdsfrEL1 == 0
-      && pmblimitrEL1 == 0 && pmbptrEL1 == 0 && pmbsrEL1 & 0xffff_ffff == 0
+    return pmscrEL2 == 0 && pmscrEL12 == 0 && pmsicrEL1 == 0 && pmsirrEL1 == 0
+      && pmsfcrEL1 == 0 && pmsevfrEL1 == 0 && pmslatfrEL1 == 0 && pmsnevfrEL1 == 0
+      && pmsdsfrEL1 == 0 && pmblimitrEL1 == 0 && pmbptrEL1 == 0
+      && pmbsrEL1 & 0xffff_ffff == 0
   }
 
   /// aarch64: whether inherited trace-filter control is neutral.
@@ -593,33 +621,40 @@ public enum SoftRebootTrampolineEntryControl {
   /// be exactly zero: streaming mode changes the meaning of the vector lane
   /// and active ZA storage is per-lane matrix composition of the kernel being
   /// replaced, not part of tarboot's handoff. `zcrEL2` and `smcrEL2` are the
-  /// host vector-length controls where SVE and SME are implemented, and zero
-  /// padding where they are not. Their four-bit LEN fields must be zero, the
-  /// 128-bit minimum on which the entered kernel's ordinary vector baseline
-  /// is composed. Upper implementation-defined bits are outside the contract:
-  /// Tarwin's vector composition preserves them rather than inventing reset
-  /// state.
+  /// host vector-length controls where SVE and SME are implemented, while
+  /// `zcrEL12` and `smcrEL12` are the dormant non-host halves reached through
+  /// their EL12 aliases; absent mechanisms contribute zero padding. Their
+  /// four-bit LEN fields must be zero, the 128-bit minimum on which the
+  /// entered kernel's ordinary vector baseline is composed. Upper
+  /// implementation-defined bits are outside the contract: Tarwin's vector
+  /// composition preserves them rather than inventing reset state.
   ///
   /// SMCR's two architectural streaming controls are exact rather than all
-  /// zero. FA64 (bit 31) must be clear because Tarwin's streaming-state image
-  /// has no FFR component. EZT0 (bit 30) must be present exactly when
-  /// `sme2Evidence` is nonzero, which the caller derives from machine-wide
-  /// FEAT_SME2 admission rather than trusting the replaced kernel. A machine
-  /// with no SME2 has no ZT0 state to expose; a machine admitted for SME2
-  /// must not lose that part of its documented vector composition because of
-  /// a soft reboot. The trampoline opens vector access on the executing
+  /// zero in both banks. FA64 (bit 31) must be clear because Tarwin's
+  /// streaming-state image has no FFR component. EZT0 (bit 30) must be
+  /// present exactly when `sme2Evidence` is nonzero, which the caller derives
+  /// from machine-wide FEAT_SME2 admission rather than trusting the replaced
+  /// kernel. A machine with no SME2 has no ZT0 state to expose; a machine
+  /// admitted for SME2 must not lose that part of its documented vector
+  /// composition because of a soft reboot. The dormant halves are not initial
+  /// state merely because no lower machine is running at the handoff: their
+  /// lengths and streaming controls become live again with a later lower-
+  /// machine publication. The trampoline opens vector access on the executing
   /// lane to erase the scalable data lanes and write this control state,
   /// then returns CPTR_EL2 and CPACR_EL1 to the exact ordinary-floating-point
   /// baseline proven by `aarch64HostControlNeutral`.
   public static func aarch64ScalableVectorControlNeutral(
-    svcr: UInt64, zcrEL2: UInt64, smcrEL2: UInt64, sme2Evidence: UInt64
+    svcr: UInt64, zcrEL2: UInt64, zcrEL12: UInt64,
+    smcrEL2: UInt64, smcrEL12: UInt64, sme2Evidence: UInt64
   ) -> Bool {
     let lengthMask: UInt64 = 0xf
     let ezt0: UInt64 = 1 << 30
     let fa64: UInt64 = 1 << 31
-    guard svcr == 0, zcrEL2 & lengthMask == 0, smcrEL2 & (lengthMask | fa64) == 0
+    guard svcr == 0, zcrEL2 & lengthMask == 0, zcrEL12 & lengthMask == 0,
+      smcrEL2 & (lengthMask | fa64) == 0, smcrEL12 & (lengthMask | fa64) == 0
     else { return false }
     return (smcrEL2 & ezt0 != 0) == (sme2Evidence != 0)
+      && (smcrEL12 & ezt0 != 0) == (sme2Evidence != 0)
   }
 
   /// aarch64: whether inherited ordinary floating-point/vector lane state is

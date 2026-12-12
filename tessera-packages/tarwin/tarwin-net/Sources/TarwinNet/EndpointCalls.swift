@@ -69,6 +69,15 @@ public protocol EndpointCallContext: AnyObject {
   func pinTransmit(
     header: [UInt8], spans: [(address: UInt64, length: Int)]
   ) -> TransmitScatterPin?
+  /// Pin every nonempty user payload span and the kernel-owned UDP header,
+  /// whose checked view is valid only for this call (decision NET-183). The
+  /// implementation must copy the header into memory covered by the returned
+  /// pin before returning. The network stack may overwrite the viewed scratch
+  /// with the next packet it encodes. The vector and ownership contract is
+  /// exactly `pinTransmit`'s.
+  func pinTransmitPacket(
+    header: PacketBytes, spans: [(address: UInt64, length: Int)]
+  ) -> TransmitScatterPin?
   /// Release one grouped transmit pin exactly once.
   func releaseTransmit(pin: UInt64)
   /// The generation's worker. Calls arrive serialized with the task loop.
@@ -499,7 +508,9 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
   /// nil means the shape or composition cannot use zero-copy and the caller
   /// must use the ordinary copy path. Otherwise the worker already owns the
   /// publication decision; the returned operation only turns transmit-pin
-  /// release into the endpoint completion. UDP has no retransmission and no
+  /// release into the endpoint completion. The kernel-owned header is encoded
+  /// in the pump's fixed packet memory and pinned through the synchronous
+  /// packet-view primitive (decision NET-183). UDP has no retransmission and no
   /// delivery acknowledgment, so every bridge disposition completes a
   /// non-cancelled send successfully — the completion denotes memory release,
   /// not wire delivery.
@@ -528,7 +539,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       departure: departure,
       checksum: { ctx.checksumIn(spans: spans) },
       pin: { header in
-        ctx.pinTransmit(header: header, spans: spans)
+        ctx.pinTransmitPacket(header: header, spans: spans)
       },
       releasePin: { ctx.releaseTransmit(pin: $0) },
       completion: { disposition in

@@ -122,6 +122,23 @@ import TarwinArchX64
   }
 }
 
+@Test func xsaveAndSelfSnoopDecodeOnlyTheirExactCpuidBits() {
+  var snapshot = [UInt64](repeating: 0, count: 32)
+  snapshot[0] = 13
+  snapshot[4] = 0x80000007
+  func read(_ words: [UInt64]) -> X64TargetFeatures {
+    words.withUnsafeBufferPointer { X64TargetFeatures($0)! }
+  }
+
+  #expect(!read(snapshot).xsave && !read(snapshot).selfSnoop)
+  snapshot[10] = UInt64(1) << 26
+  #expect(read(snapshot).xsave && !read(snapshot).selfSnoop)
+  snapshot[11] = UInt64(1) << 27
+  #expect(read(snapshot).xsave && read(snapshot).selfSnoop)
+  snapshot[10] = 0
+  #expect(!read(snapshot).xsave && read(snapshot).selfSnoop)
+}
+
 @Test func amdIBPBEvidenceUsesOnlyTheExtendedLeaf80000008Rows() {
   var snapshot = [UInt64](repeating: 0, count: 40)
   snapshot[0] = 13
@@ -658,7 +675,7 @@ import TarwinArchX64
     for bit in allowedOnes { result |= UInt64(1) << UInt64(32 + bit) }
     return result
   }
-  func target(tme: Bool) -> X64TargetFeatures {
+  func target(tme: Bool, selfSnoop: Bool = false, movdir64b: Bool = false, vmxInstruction: Bool = true) -> X64TargetFeatures {
     var words = [UInt64](repeating: 0, count: x64RuntimeFeatureSnapshotWordCount)
     words[0] = 13
     words[4] = 0x80000008
@@ -672,7 +689,10 @@ import TarwinArchX64
     for (row, bits) in required {
       for bit in bits { words[row] |= UInt64(1) << UInt64(bit) }
     }
+    if !vmxInstruction { words[10] &= ~(UInt64(1) << 5) }
+    if selfSnoop { words[11] |= UInt64(1) << 27 }
     if tme { words[14] |= X64IntelTMEProcessorFeature.cpuid7ECXBit }
+    if movdir64b { words[14] |= UInt64(1) << 28 }
     return words.withUnsafeBufferPointer { X64TargetFeatures($0)! }
   }
   let hypervisor = X64HypervisorEvidence(
@@ -690,4 +710,31 @@ import TarwinArchX64
   #expect(machine.featureIsMachineWide(.totalMemoryEncryption))
   machine.insert(X64CPUFeatureEvidence(target: target(tme: false), hypervisor: hypervisor))
   #expect(!machine.featureIsMachineWide(.totalMemoryEncryption))
+
+  var tdxMachine = X64ProcessorSetFeatures()
+  tdxMachine.insert(X64CPUFeatureEvidence(
+    target: target(tme: true, selfSnoop: true, movdir64b: true), hypervisor: hypervisor))
+  #expect(tdxMachine.tdxHostProcessorPrerequisitesOnEveryCPU)
+  tdxMachine.insert(X64CPUFeatureEvidence(
+    target: target(tme: true, selfSnoop: true, movdir64b: false), hypervisor: hypervisor))
+  #expect(!tdxMachine.tdxHostProcessorPrerequisitesOnEveryCPU)
+
+  var noSelfSnoop = X64ProcessorSetFeatures()
+  noSelfSnoop.insert(X64CPUFeatureEvidence(
+    target: target(tme: true, selfSnoop: false, movdir64b: true), hypervisor: hypervisor))
+  #expect(!noSelfSnoop.tdxHostProcessorPrerequisitesOnEveryCPU)
+  var noTME = X64ProcessorSetFeatures()
+  noTME.insert(X64CPUFeatureEvidence(
+    target: target(tme: false, selfSnoop: true, movdir64b: true), hypervisor: hypervisor))
+  #expect(!noTME.tdxHostProcessorPrerequisitesOnEveryCPU)
+  var noVMX = X64ProcessorSetFeatures()
+  noVMX.insert(X64CPUFeatureEvidence(
+    target: target(tme: true, selfSnoop: true, movdir64b: true, vmxInstruction: false),
+    hypervisor: X64HypervisorEvidence(
+      vmxCPUID: false,
+      pinBasedControls: controlMSR([7]), primaryControls: controlMSR([31]),
+      secondaryControls: controlMSR([1, 7]), eptVpidCapability: 0,
+      svmCPUID: true, svmFeaturesEDX: 1 | (1 << 13), svmASIDCount: 2)))
+  #expect(noVMX.supportsTarwin)
+  #expect(!noVMX.tdxHostProcessorPrerequisitesOnEveryCPU)
 }

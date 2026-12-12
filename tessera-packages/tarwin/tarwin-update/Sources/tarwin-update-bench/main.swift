@@ -175,17 +175,19 @@ for samples in [1_024, 16_384] {
   }
 }
 
-// aarch64 guarded-control-stack pointer neutrality is a fixed three-word
-// first-instruction sample. The proof is independent of the depth or memory
-// contents of any control stack the replaced kernel used.
+// aarch64 guarded-control-stack dormant-control and pointer neutrality is a
+// fixed four-word first-instruction sample. The proof is independent of the
+// depth or memory contents of any control stack the replaced kernel used.
 for samples in [1_024, 16_384] {
   measure(
-    "aarch64 trampoline GCS-pointer residue, \(samples) samples",
-    units: samples * 3, unit: "control word"
+    "aarch64 trampoline GCS-control/pointer residue, \(samples) samples",
+    units: samples * 4, unit: "control word"
   ) {
     var total: UInt64 = 0
     for _ in 0..<samples {
-      if SoftRebootTrampolineEntryControl.aarch64GCSPointerNeutral(gcsprEL2: 0, gcsprEL1: 0, gcsprEL0: 0) {
+      if SoftRebootTrampolineEntryControl.aarch64DormantGCSControlNeutral(gcscrEL12: 0),
+        SoftRebootTrampolineEntryControl.aarch64GCSPointerNeutral(gcsprEL2: 0, gcsprEL1: 0, gcsprEL0: 0)
+      {
         total &+= 1
       }
     }
@@ -707,7 +709,7 @@ for samples in [1_024, 16_384] {
 // non-host control, the five host and five dormant non-host stage-one
 // translation-composition words, four dormant non-host extended
 // translation-policy words,
-// two aarch64 trace-filter controls, the three scalable-vector mode/length controls,
+// two aarch64 trace-filter controls, the five live/dormant scalable-vector mode/length controls,
 // four ordinary floating-point/vector lane words, seven scalable-vector and
 // matrix lane reductions and four hypervisor
 // translation/trap controls, five active PMU control words, one activity-monitor
@@ -721,7 +723,7 @@ for samples in [1_024, 16_384] {
 for samples in [1_024, 16_384] {
   measure(
     "trampoline translation/counter/vector-control residue, \(samples) samples",
-    units: samples * 116, unit: "control word"
+    units: samples * 119, unit: "control word"
   ) {
     var total: UInt64 = 0
     for _ in 0..<samples {
@@ -739,9 +741,9 @@ for samples in [1_024, 16_384] {
           mair2EL2: 0, amair2EL2: 0, mair2EL12: 0, amair2EL12: 0),
         SoftRebootTrampolineEntryControl.aarch64Stage2OverlayNeutral(s2porEL1: 0),
         SoftRebootTrampolineEntryControl.aarch64StatisticalProfilingNeutral(
-          pmscrEL2: 0, pmsicrEL1: 0, pmsirrEL1: 0, pmsfcrEL1: 0,
-          pmsevfrEL1: 0, pmslatfrEL1: 0, pmsnevfrEL1: 0, pmsdsfrEL1: 0,
-          pmblimitrEL1: 0, pmbptrEL1: 0, pmbsrEL1: 1 << 63),
+          pmscrEL2: 0, pmscrEL12: 0, pmsicrEL1: 0, pmsirrEL1: 0,
+          pmsfcrEL1: 0, pmsevfrEL1: 0, pmslatfrEL1: 0, pmsnevfrEL1: 0,
+          pmsdsfrEL1: 0, pmblimitrEL1: 0, pmbptrEL1: 0, pmbsrEL1: 1 << 63),
         SoftRebootTrampolineEntryControl.aarch64BranchRecordControlNeutral(
           brbcrEL2: 0, brbcrEL12: 0, brbfcrEL1: 1 << 7, brbtsEL1: 0,
           brbeEvidence: 1),
@@ -750,7 +752,8 @@ for samples in [1_024, 16_384] {
           trblimitrEL1: 0, trbptrEL1: 0, trbbaserEL1: 0, trbsrEL1: 0,
           trbmarEL1: 0, trbtrgEL1: 0, trbmpamEL1: 0, trbeEvidence: 1),
         SoftRebootTrampolineEntryControl.aarch64ScalableVectorControlNeutral(
-          svcr: 0, zcrEL2: 0, smcrEL2: 1 << 30, sme2Evidence: 1),
+          svcr: 0, zcrEL2: 0, zcrEL12: 0,
+          smcrEL2: 1 << 30, smcrEL12: 1 << 30, sme2Evidence: 1),
         SoftRebootTrampolineEntryControl.aarch64OrdinaryVectorStateNeutral(
           vectorOrLow: 0, vectorOrHigh: 0, fpcr: 0, fpsr: 0),
         SoftRebootTrampolineEntryControl.aarch64ScalableVectorStateNeutral(

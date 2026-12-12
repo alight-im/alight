@@ -26,7 +26,9 @@ private final class ZeroCopyContext: EndpointCallContext {
   var pins: [UInt64: Pin] = [:]
   var nextPin: UInt64 = 1
   var pinningEnabled = true
+  var pinningSucceeds = true
   var gatherPinningEnabled = true
+  var packetHeaderPins = 0
   var canPinContiguousTransmit: Bool { pinningEnabled }
   var canPinTransmit: Bool { pinningEnabled && gatherPinningEnabled }
   var copyInPayloadBytes = 0
@@ -138,7 +140,7 @@ private final class ZeroCopyContext: EndpointCallContext {
   ) -> TransmitScatterPin? {
     let nonempty = spans.filter { $0.length > 0 }
     let payloadBytes = nonempty.reduce(0) { $0 + $1.length }
-    guard pinningEnabled, payloadBytes > 0, checksumIn(spans: nonempty) != nil
+    guard pinningEnabled, pinningSucceeds, payloadBytes > 0, checksumIn(spans: nonempty) != nil
     else { return nil }
     let token = nextPin
     nextPin += 1
@@ -161,6 +163,17 @@ private final class ZeroCopyContext: EndpointCallContext {
       payloadSpans: nonempty, vectors: vectors)
     return TransmitScatterPin(
       token: token, memory: 99, listOffset: token * 0x1000, vectors: vectors)
+  }
+
+  /// Exercise the packet-view composition primitive. The harness still keeps
+  /// an array as test evidence, but production of that evidence begins from
+  /// the synchronous fixed header view rather than from a stack-materialized
+  /// header array.
+  func pinTransmitPacket(
+    header: PacketBytes, spans: [(address: UInt64, length: Int)]
+  ) -> TransmitScatterPin? {
+    packetHeaderPins += 1
+    return pinTransmit(header: packetCopy(header), spans: spans)
   }
 
   func pinContiguousTransmit(
@@ -275,6 +288,8 @@ final class EndpointZeroCopyTests: XCTestCase {
     XCTAssertEqual(pin.vectors.count, 3)
     XCTAssertEqual(pin.vectors.reduce(0) { $0 + Int($1.bytes) }, 28 + payload.count)
     XCTAssertEqual(ctx.copyInPayloadBytes, 0)
+    XCTAssertEqual(ctx.packetHeaderPins, 1)
+    XCTAssertEqual(ctx.worker.referencedTransmitPacket(pin: token), pin.header)
 
     // The kernel-owned header plus the still-referenced user payload is a
     // valid UDP wire datagram; checksum coverage came from checksumIn, not a
@@ -475,6 +490,34 @@ final class EndpointZeroCopyTests: XCTestCase {
     XCTAssertEqual(ctx.completions[0].error, 0)
     XCTAssertEqual(ctx.completions[0].result0, UInt64(payload.count))
     XCTAssertGreaterThan(ctx.copyInPayloadBytes, 0)
+  }
+
+  func testPinRefusalFallbackDoesNotChargePacingTwice() {
+    let ctx = ZeroCopyContext()
+    ctx.setup()
+    ctx.pinningSucceeds = false
+    var provider = EndpointSyncCalls(ctx)
+    let handle = udpEndpoint(&provider, ctx)
+    XCTAssertTrue(
+      ctx.worker.pump.setDatagramRate(
+        source: [192, 0, 2, 3], destination: [192, 0, 2, 4], sourcePort: 5678,
+        destinationPort: 1234, bytesPerSecond: 1_000_000_000))
+    let payload = [UInt8](repeating: 3, count: 100)
+    submitSendTo(&provider, ctx, handle: handle, payload: payload)
+
+    // Capable composition refused the pin, so copy mode owns the send. The
+    // failed referenced probe cannot advance pacing state: this datagram is
+    // due at the pass time, not one phantom frame-time later.
+    XCTAssertTrue(ctx.pins.isEmpty)
+    ctx.worker.runPass(at: 1)
+    var transmitted = 0
+    XCTAssertEqual(
+      ctx.bridge.drain(at: 1, congested: false) { bytes, _, _, _, _ in
+        XCTAssertEqual(bytes.count, 28 + payload.count)
+        transmitted += 1
+        return true
+      }, 1)
+    XCTAssertEqual(transmitted, 1)
   }
 
   func testFilteredEgressFallsBackToCopyMode() {

@@ -27,7 +27,7 @@ func cpuid(_ leaf: UInt32) -> InlineArray<4, UInt32> {
   // Invariant: the InlineArray is four contiguous aligned UInt32 words for
   // the whole call, and the assembly primitive writes exactly those words.
   _ = withUnsafeMutableBytes(of: &row) { raw in
-    unsafe x64ReadCPUID(leaf: leaf, subleaf: 0, into: raw.bindMemory(to: UInt32.self))
+    unsafe x64ReadCPUID(leaf: leaf, subleaf: 0, into: unsafe raw.bindMemory(to: UInt32.self))
   }
   return row
 }

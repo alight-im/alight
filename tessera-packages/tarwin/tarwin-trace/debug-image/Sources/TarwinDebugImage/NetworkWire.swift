@@ -393,6 +393,54 @@ public func writeDebugTCPHeader(
   return true
 }
 
+/// Write the one options-bearing TCP control header this endpoint emits: a
+/// SYN+ACK carrying exactly the Maximum Segment Size option. The four-byte
+/// option is already word aligned, so the header is 24 bytes with no padding.
+/// TCP MSS names data bytes rather than the fixed header or options. No
+/// payload is part of this control header, and no other negotiated extension
+/// is implied by it.
+public func writeDebugTCPSynAckHeader(
+  sourcePort: UInt16, destinationPort: UInt16, sequence: UInt32,
+  acknowledgement: UInt32, window: UInt16,
+  source: UInt32, destination: UInt32, maximumSegmentBytes: UInt16,
+  put: (UInt64, UInt8) -> Void
+) -> Bool {
+  guard maximumSegmentBytes != 0 else { return false }
+  var header = InlineArray<24, UInt8>(repeating: 0)
+  header[0] = UInt8(sourcePort >> 8)
+  header[1] = UInt8(sourcePort & 0xff)
+  header[2] = UInt8(destinationPort >> 8)
+  header[3] = UInt8(destinationPort & 0xff)
+  header[4] = UInt8(sequence >> 24)
+  header[5] = UInt8((sequence >> 16) & 0xff)
+  header[6] = UInt8((sequence >> 8) & 0xff)
+  header[7] = UInt8(sequence & 0xff)
+  header[8] = UInt8(acknowledgement >> 24)
+  header[9] = UInt8((acknowledgement >> 16) & 0xff)
+  header[10] = UInt8((acknowledgement >> 8) & 0xff)
+  header[11] = UInt8(acknowledgement & 0xff)
+  header[12] = UInt8((24 / 4) << 4)
+  header[13] = DebugTCPFlag.syn | DebugTCPFlag.ack
+  header[14] = UInt8(window >> 8)
+  header[15] = UInt8(window & 0xff)
+  header[20] = 2  // Maximum Segment Size
+  header[21] = 4
+  header[22] = UInt8(maximumSegmentBytes >> 8)
+  header[23] = UInt8(maximumSegmentBytes & 0xff)
+  let sum = debugTCPChecksumSum(
+    source: source, destination: destination, tcpBytes: 24
+  ) { header[Int($0)] }
+  let checksum = UInt16(~sum & 0xffff)
+  header[16] = UInt8((checksum == 0 ? 0xffff : checksum) >> 8)
+  header[17] = UInt8((checksum == 0 ? 0xffff : checksum) & 0xff)
+  var index = 0
+  while index < 24 {
+    put(UInt64(index), header[index])
+    index += 1
+  }
+  return true
+}
+
 /// An ICMPv4 echo request carried as an IPv4 payload, validated far enough
 /// for the stopped-machine endpoint to answer it. `dataBytes` is the count
 /// of octets after the eight-byte echo header; the data itself is never

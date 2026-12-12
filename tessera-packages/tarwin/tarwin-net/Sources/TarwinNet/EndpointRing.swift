@@ -157,6 +157,11 @@ final class EndpointRingCallContext<Base: EndpointRingContext>: EndpointCallCont
   func pinTransmit(header: [UInt8], spans: [(address: UInt64, length: Int)]) -> TransmitScatterPin? {
     base.pinTransmit(header: header, spans: spans)
   }
+  func pinTransmitPacket(
+    header: PacketBytes, spans: [(address: UInt64, length: Int)]
+  ) -> TransmitScatterPin? {
+    base.pinTransmitPacket(header: header, spans: spans)
+  }
   func releaseTransmit(pin: UInt64) { base.releaseTransmit(pin: pin) }
   var worker: NetWorker { base.worker }
   func mintEndpoint(rights: UInt64) -> (koid: UInt64, handle: UInt64)? {

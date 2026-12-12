@@ -214,10 +214,11 @@ public final class NetPump {
   /// fragment at a time through this memory rather than materializing a
   /// vector whose size peer-visible payload length chooses.
   private let udpFragmentationStore: UdpFragmentationScratchStore
-  /// Fixed current-packet scratch of UDP output (decision NET-181).
-  /// Singleton datagrams, software-segmentation output and receive-train
-  /// re-heading stream one packet at a time through this memory rather than
-  /// materializing a vector whose size peer-visible payload length chooses.
+  /// Fixed current-packet scratch of UDP output (decisions NET-181 and
+  /// NET-183). Singleton datagrams, referenced egress headers,
+  /// software-segmentation output and receive-train re-heading stream one
+  /// packet at a time through this memory rather than materializing a vector
+  /// whose size peer-visible payload length chooses.
   private let udpSegmentationStore: UdpSegmentationScratchStore
   /// Fixed current-packet scratch of ICMP generation (decision NET-182).
   /// Echo requests and replies, port-unreachable and Parameter Problem
@@ -556,11 +557,12 @@ public final class NetPump {
   /// honestly refuses what its scratch cannot encode.
   ///
   /// `udpSegmentationBytes` is the capacity of the fixed packet extent used
-  /// for singleton UDP output, software UDP segmentation and receive-train
-  /// re-heading (decision NET-181), at most
-  /// `UdpSegmentation.packetByteLimit`. The default admits every datagram or
-  /// segment train the non-jumbogram profile can encode; a smaller explicit
-  /// composition bound honestly refuses what its scratch cannot encode.
+  /// for singleton UDP output, referenced egress header generation, software
+  /// UDP segmentation and receive-train re-heading (decisions NET-181 and
+  /// NET-183), at most `UdpSegmentation.packetByteLimit`. The default admits
+  /// every datagram or segment train the non-jumbogram profile can encode; a
+  /// smaller explicit composition bound honestly refuses what its scratch
+  /// cannot encode.
   ///
   /// `icmpGenerationBytes` is the capacity of the fixed packet extent used
   /// for ICMP echo and error generation (decision NET-182), at most
@@ -2501,6 +2503,35 @@ public final class NetPump {
       route, bytes, at: now, background: background, checksumPartial: udpChecksumOffload,
       publish: publish)
     return .packet(bytes)
+  }
+
+  /// Write the kernel-owned IP/UDP header of one datagram into the pump's
+  /// fixed packet scratch and expose it synchronously to `use` (decision
+  /// NET-183). The payload itself is elsewhere: referenced egress checksummed
+  /// it in user memory and groups its pages separately. `use` must copy
+  /// whatever it needs into memory whose lifetime it owns before returning;
+  /// the scratch is overwritten by the next packet writer.
+  /// No byte of the header is published or committed when the result is not
+  /// `.written`.
+  @discardableResult
+  public func writeDatagramHeader(
+    _ route: UdpRoute, payloadBytes: Int, payloadChecksum: UInt32?, checksumOffload: Bool,
+    use: (PacketBytes) -> Void
+  ) -> PacketWrite {
+    guard let source = NetAddress(route.source), let destination = NetAddress(route.destination),
+      source.family == route.family, destination.family == route.family
+    else { return .invalid }
+    let path = IpPath(
+      source: source, destination: destination, hops: route.hops, mtu: route.mtu,
+      dscp: route.dscp)
+    var writer = PacketWriter(udpSegmentationStore.packet)
+    let outcome = writeUdpHeader(
+      path, sourcePort: route.sourcePort, destinationPort: route.destinationPort,
+      payloadBytes: payloadBytes, payloadChecksum: payloadChecksum,
+      checksumOffload: checksumOffload, to: &writer)
+    guard outcome == .written else { return outcome }
+    use(writer.written)
+    return .written
   }
 
   /// Encode one oversized IPv6 UDP datagram in fixed scratch, divide exactly

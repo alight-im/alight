@@ -84,8 +84,9 @@ _start:
     str x0, [x9, #24]
     /* GCS is optional.  Record whether the machine implements it and, when
      * it does, the control and pointer state the entered kernel inherited:
-     * the reserved trampoline must have left both controls closed and all
-     * three memory cursors empty before its first call. */
+     * the reserved trampoline must have left the live host, dormant non-host
+     * and user controls closed and all three memory cursors empty before its
+     * first call. */
     mrs x10, id_aa64pfr1_el1
     ubfx x10, x10, #44, #4
     str x10, [x9, #32]
@@ -94,6 +95,8 @@ _start:
     str x11, [x9, #40]
     mrs x11, s3_0_c2_c5_2         /* GCSCRE0_EL1 */
     str x11, [x9, #48]
+    mrs x11, s3_5_c2_c5_0         /* GCSCR_EL12: dormant non-host control */
+    str x11, [x9, #2472]
     mrs x11, s3_4_c2_c5_1         /* GCSPR_EL2 */
     str x11, [x9, #1536]
     mrs x11, s3_5_c2_c5_1         /* GCSPR_EL12: dormant non-host state */
@@ -171,6 +174,8 @@ _start:
     cbz x10, 20f
     mrs x11, s3_4_c1_c2_0           /* ZCR_EL2 */
     str x11, [x9, #1056]
+    mrs x11, s3_5_c1_c2_0           /* ZCR_EL12: dormant non-host length */
+    str x11, [x9, #2480]
 20: mrs x10, id_aa64pfr1_el1
     ubfx x10, x10, #24, #4          /* SME */
     cmp x10, #2
@@ -181,6 +186,8 @@ _start:
     str x11, [x9, #1048]
     mrs x11, s3_4_c1_c2_6           /* SMCR_EL2 */
     str x11, [x9, #1064]
+    mrs x11, s3_5_c1_c2_6           /* SMCR_EL12: dormant non-host streaming control */
+    str x11, [x9, #2488]
 21:
 #ifndef PROBE_OLD
     /* Scalable-vector lane state at the same entry boundary.  The entered
@@ -725,6 +732,8 @@ _start:
     cbz x11, 26f
     mrs x11, s3_4_c9_c9_0           /* PMSCR_EL2 */
     str x11, [x9, #1240]
+    mrs x11, s3_5_c9_c9_0           /* PMSCR_EL12: dormant non-host control */
+    str x11, [x9, #2496]
     mrs x11, s3_0_c9_c9_2           /* PMSICR_EL1 */
     str x11, [x9, #1248]
     mrs x11, s3_0_c9_c9_3           /* PMSIRR_EL1 */
@@ -1800,15 +1809,20 @@ function probe_enter_trampoline
     msr sctlr_el2, x15
     isb
 1:  msr ssbs, #0
-    /* Positive guarded-control-stack pointer residue.  The probe never opens
-     * GCS execution here, so no cursor can be consumed in the few scalar
-     * instructions before the trampoline; their aligned nonzero values prove
-     * the copied page erased dormant memory identity rather than observing
-     * reset state.  A machine without FEAT_GCS leaves architectural zero
-     * padding because the register encodings do not exist. */
+    /* Positive guarded-control-stack control and pointer residue.  The
+     * dormant control bank is inactive while this host scalar wrapper runs,
+     * so arming its exception-lock bit cannot make the probe itself use
+     * control-stack execution.  The probe never opens GCS execution here, so no
+     * cursor can be consumed in the few scalar instructions before the
+     * trampoline; their aligned nonzero values prove the copied page erased
+     * dormant memory identity rather than observing reset state.  A machine
+     * without FEAT_GCS leaves architectural zero padding because the register
+     * encodings do not exist. */
     mrs x15, id_aa64pfr1_el1
     ubfx x15, x15, #44, #4          /* GCS */
     cbz x15, 2f
+    mov x14, #(1 << 6)              /* dormant exception-lock control residue */
+    msr s3_5_c2_c5_0, x14           /* GCSCR_EL12 */
     mov x15, #0x5150                /* nonzero and eight-byte aligned */
     msr s3_4_c2_c5_1, x15           /* GCSPR_EL2 */
     msr s3_5_c2_c5_1, x15           /* GCSPR_EL12: dormant non-host state */
@@ -2272,6 +2286,7 @@ function probe_enter_trampoline
     mrs x14, s3_4_c1_c2_0           /* ZCR_EL2 */
     orr x14, x14, #3                /* nonzero LEN residue */
     msr s3_4_c1_c2_0, x14           /* ZCR_EL2 */
+    msr s3_5_c1_c2_0, x14           /* ZCR_EL12: dormant non-host residue */
 2:  mrs x15, id_aa64pfr1_el1
     ubfx x15, x15, #24, #4          /* SME */
     cbz x15, 4f
@@ -2284,6 +2299,7 @@ function probe_enter_trampoline
     b.lo 3f
     bic x14, x14, #(1 << 30)        /* EZT0 wrongly missing on SME2 */
 3:  msr s3_4_c1_c2_6, x14           /* SMCR_EL2 */
+    msr s3_5_c1_c2_6, x14           /* SMCR_EL12: dormant non-host residue */
 4:  isb
     /* Poison the host and vector trap regime with valid non-baseline state.
      * The hypervisor-control optional bits below route or virtualize only
@@ -2404,6 +2420,7 @@ function probe_enter_trampoline
     msr s3_0_c9_c10_1, x15          /* PMBPTR_EL1 */
     mov x15, #3                     /* E0HSPE and E2SPE */
     msr s3_4_c9_c9_0, x15           /* PMSCR_EL2 */
+    msr s3_5_c9_c9_0, x15           /* PMSCR_EL12: dormant non-host residue */
     isb
 35: /* Positive branch-record residue.  Host recording is architecturally
      * enabled for the few branches into the trampoline, so BRB IALL has real

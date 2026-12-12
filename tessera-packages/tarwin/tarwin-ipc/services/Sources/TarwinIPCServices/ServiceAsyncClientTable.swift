@@ -14,6 +14,13 @@ public struct ServiceAsyncClientCallSlot {
   var responseByteCapacity = 0
   var responseHandlesAddress: UInt = 0
   var responseHandleCapacity = 0
+  /// Lifecycle epoch at submission. Epoch evidence is exact client routing
+  /// state, not transport ownership: a retiring operation still completes
+  /// exactly once on the key and transaction it was submitted with.
+  var epoch: UInt64 = 0
+  /// Whether a lifecycle boundary has sealed this operation into the drain
+  /// of an older epoch or of the closed table.
+  var retiring = false
   var nextFree = -1
 
   public init() {}
@@ -26,6 +33,10 @@ public struct ServiceAsyncClientCallSlot {
 public enum ServiceAsyncClientTableSubmission: Equatable {
   case submitted(key: UInt64, transaction: UInt64)
   case noSpace
+  /// The table is terminally closed. No request was encoded and no request
+  /// handles moved; unlike `noSpace`, later capacity cannot change this
+  /// answer because the lifecycle edge is not reversible.
+  case closed
   case failed(ServiceClientFailure)
 }
 
@@ -91,6 +102,93 @@ public struct ServiceAsyncClientCancellationSweep: Equatable {
   }
 }
 
+/// The lifecycle state of the whole asynchronous client table. `live` is
+/// every operation whose terminal completion is still owed. `retiring` is
+/// the subset sealed behind an epoch boundary or terminal close; a retiring
+/// operation never loses its response-storage ownership until that completion
+/// is consumed. `drained` means no retiring operation remains. Operations of
+/// the current epoch do not count against it: a reconnection drain is exact
+/// evidence about the old service epoch, not a demand that the replacement
+/// epoch stop accepting work.
+public struct ServiceAsyncClientLifecycleState: Equatable {
+  public let epoch: UInt64
+  public let live: Int
+  public let retiring: Int
+  public let accepting: Bool
+
+  public var drained: Bool { retiring == 0 }
+
+  @_semantics("tarwin.context.any")
+  public init(epoch: UInt64, live: Int, retiring: Int, accepting: Bool) {
+    self.epoch = epoch
+    self.live = live
+    self.retiring = retiring
+    self.accepting = accepting
+  }
+}
+
+/// The lifecycle evidence of one live operation. Nil from the query means
+/// the key is stale or unknown. `retiring` means an epoch boundary or close
+/// has already requested cancellation of the operation; `epoch` is the
+/// client epoch in which it was submitted.
+public struct ServiceAsyncClientOperationLifecycle: Equatable {
+  public let epoch: UInt64
+  public let retiring: Bool
+
+  @_semantics("tarwin.context.any")
+  public init(epoch: UInt64, retiring: Bool) {
+    self.epoch = epoch
+    self.retiring = retiring
+  }
+}
+
+/// Exact evidence of starting a new service epoch. `newlyRetiring` counts
+/// operations that crossed a retiring boundary for the first time; operations
+/// already retiring from an older boundary are not counted twice but are
+/// still included in the cancellation sweep, so a transition can retry a
+/// cancellation the previous transport refused. `retiring` is the total
+/// drain obligation after the boundary.
+public struct ServiceAsyncClientEpochTransition: Equatable {
+  public let epoch: UInt64
+  public let newlyRetiring: Int
+  public let retiring: Int
+  public let cancellation: ServiceAsyncClientCancellationSweep
+
+  @_semantics("tarwin.context.any")
+  public init(
+    epoch: UInt64, newlyRetiring: Int, retiring: Int,
+    cancellation: ServiceAsyncClientCancellationSweep
+  ) {
+    self.epoch = epoch
+    self.newlyRetiring = newlyRetiring
+    self.retiring = retiring
+    self.cancellation = cancellation
+  }
+}
+
+/// Exact evidence of closing a client table. The first close is terminal for
+/// submissions; later close calls are cancellation retries for operations
+/// whose terminal packets are still outstanding, not new lifecycle edges.
+public struct ServiceAsyncClientCloseTransition: Equatable {
+  public let newlyClosed: Bool
+  public let epoch: UInt64
+  public let newlyRetiring: Int
+  public let retiring: Int
+  public let cancellation: ServiceAsyncClientCancellationSweep
+
+  @_semantics("tarwin.context.any")
+  public init(
+    newlyClosed: Bool, epoch: UInt64, newlyRetiring: Int, retiring: Int,
+    cancellation: ServiceAsyncClientCancellationSweep
+  ) {
+    self.newlyClosed = newlyClosed
+    self.epoch = epoch
+    self.newlyRetiring = newlyRetiring
+    self.retiring = retiring
+    self.cancellation = cancellation
+  }
+}
+
 /// Fixed-storage routing of concurrent asynchronous service calls.
 ///
 /// `ServiceAsyncClient` validates one operation when the caller supplies its
@@ -101,6 +199,14 @@ public struct ServiceAsyncClientCancellationSweep: Equatable {
 /// allocation, transaction scan or cost proportional to unrelated live or
 /// completed calls. The table has no lock; the client task or pump that owns
 /// it serializes mutation, exactly as it serializes the channel adapter.
+///
+/// Lifecycle epochs are client ownership boundaries, not transport generation
+/// numbers. `beginEpoch` is the reconnection edge: it seals the operations
+/// already live into a constant-time retirement count while new work may be
+/// submitted for the replacement epoch. `close` is terminal for submissions.
+/// Neither edge changes exactly-once completion ownership. Retirement is
+/// drain evidence only; every old operation still owns its pinned response
+/// storage until its terminal packet is consumed and validated.
 ///
 /// Pinning contract: for every submitted operation the request storage,
 /// response byte storage and response-handle storage remain valid, mutually
@@ -114,6 +220,11 @@ public struct ServiceAsyncClientCallTable {
   private var freeHead = -1
   /// Live asynchronous operations; the ceiling is the slot count.
   public private(set) var count = 0
+  /// Live operations sealed behind an epoch boundary or terminal close.
+  /// Maintained incrementally at slot release; reading it never scans.
+  public private(set) var retiringCount = 0
+  private var currentEpoch: UInt64 = 1
+  private var acceptingSubmissions = true
 
   /// Initialize a table over initialized slot storage pinned for its life.
   /// Nil when there is no slot or the index cannot fit in the low key word.
@@ -131,6 +242,26 @@ public struct ServiceAsyncClientCallTable {
 
   public var capacity: Int {
     @_semantics("tarwin.context.any") get { slots.count }
+  }
+
+  /// The exact lifecycle state of the table. This is constant-time evidence
+  /// over the same fixed slots as submission and completion.
+  public var lifecycle: ServiceAsyncClientLifecycleState {
+    @_semantics("tarwin.context.any") get {
+      ServiceAsyncClientLifecycleState(
+        epoch: currentEpoch, live: count, retiring: retiringCount,
+        accepting: acceptingSubmissions)
+    }
+  }
+
+  /// The lifecycle evidence of the live operation `key` names, or nil for a
+  /// stale or unknown key. Reading it never exposes or mutates response
+  /// storage.
+  @_semantics("tarwin.context.any")
+  public func operationLifecycle(for key: UInt64) -> ServiceAsyncClientOperationLifecycle? {
+    guard let index = liveIndex(for: key) else { return nil }
+    return ServiceAsyncClientOperationLifecycle(
+      epoch: slots[index].epoch, retiring: slots[index].retiring)
   }
 
   private static func key(index: Int, generation: UInt32) -> UInt64 {
@@ -168,9 +299,31 @@ public struct ServiceAsyncClientCallTable {
     slots[index].responseByteCapacity = 0
     slots[index].responseHandlesAddress = 0
     slots[index].responseHandleCapacity = 0
+    if slots[index].retiring { retiringCount -= 1 }
+    slots[index].epoch = 0
+    slots[index].retiring = false
     slots[index].nextFree = freeHead
     freeHead = index
     count -= 1
+  }
+
+  /// Mark every live operation that is not already retiring as part of the
+  /// drain of the lifecycle boundary being made. Returns only newly marked
+  /// operations; a repeated boundary never double-counts an older one.
+  private mutating func retireLiveOperations() -> Int {
+    var newly = 0
+    for index in slots.indices {
+      guard slots[index].active, !slots[index].retiring else { continue }
+      slots[index].retiring = true
+      newly += 1
+    }
+    retiringCount += newly
+    return newly
+  }
+
+  private mutating func advanceEpoch() {
+    currentEpoch = currentEpoch &+ 1
+    if currentEpoch == 0 { currentEpoch = 1 }
   }
 
   /// Allocate one operation, encode and submit it, and pin its response
@@ -194,6 +347,7 @@ public struct ServiceAsyncClientCallTable {
     responseHandles: UnsafeMutableBufferPointer<UInt64>,
     deadline: UInt64
   ) -> ServiceAsyncClientTableSubmission {
+    guard acceptingSubmissions else { return .closed }
     guard freeHead != -1 else { return .noSpace }
     let index = freeHead
     freeHead = slots[index].nextFree
@@ -215,6 +369,8 @@ public struct ServiceAsyncClientCallTable {
     slots[index].active = true
     slots[index].transaction = transaction
     slots[index].ordinal = ordinal
+    slots[index].epoch = currentEpoch
+    slots[index].retiring = false
     slots[index].responseAddress = UInt(bitPattern: response.baseAddress)
     slots[index].responseByteCapacity = response.count
     slots[index].responseHandlesAddress = UInt(bitPattern: responseHandles.baseAddress)
@@ -245,10 +401,82 @@ public struct ServiceAsyncClientCallTable {
     return .requested(key: key, outcome: outcome)
   }
 
-  /// Request cancellation of every operation live in the table. This is a
-  /// lifecycle edge for teardown, service reconnection or a controlled
-  /// reset: it visits the fixed slot array once and sends one cancellation
-  /// for each live key. It deliberately releases no slot. Every operation
+  /// Begin a new service epoch, sealing every operation of older epochs into
+  /// the retirement drain and requesting cancellation of all of them. This is
+  /// the reconnection boundary: after it returns, the owner can replace its
+  /// channel adapter and keep submitting work of the new epoch while the old
+  /// epoch's terminal completions drain. Retirement never releases a slot or
+  /// publishes a completion; pinned response storage remains owned until each
+  /// old operation's one terminal packet is consumed.
+  ///
+  /// The cancellation sweep deliberately covers operations already retiring
+  /// from an older epoch as well as the ones this boundary newly seals. A
+  /// transport refusal is therefore retryable at the next lifecycle boundary
+  /// without making the earlier operation look current again. Nil means the
+  /// table is terminally closed.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func beginEpoch<Channel: ServiceAsyncClientChannel & ~Copyable>(
+    channel: inout Channel,
+    each: (UInt64, ServiceAsyncClientCancellation) -> Void
+  ) -> ServiceAsyncClientEpochTransition? {
+    guard acceptingSubmissions else { return nil }
+    let newly = retireLiveOperations()
+    advanceEpoch()
+    let sweep = cancelAll(channel: &channel, each: each)
+    return ServiceAsyncClientEpochTransition(
+      epoch: currentEpoch, newlyRetiring: newly, retiring: retiringCount,
+      cancellation: sweep)
+  }
+
+  /// The observational form of `beginEpoch`, for a reconnection edge that
+  /// needs only exact aggregate evidence.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func beginEpoch<Channel: ServiceAsyncClientChannel & ~Copyable>(
+    channel: inout Channel
+  ) -> ServiceAsyncClientEpochTransition? {
+    beginEpoch(channel: &channel) { _, _ in }
+  }
+
+  /// Terminally close the table to new submissions and request cancellation
+  /// of every live operation. The first close is a lifecycle edge; subsequent
+  /// calls are exact cancellation retries for still-outstanding operations.
+  /// Neither form releases a slot: only terminal completion consumption does,
+  /// so teardown cannot reuse response storage early even when every
+  /// cancellation request was accepted.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func close<Channel: ServiceAsyncClientChannel & ~Copyable>(
+    channel: inout Channel,
+    each: (UInt64, ServiceAsyncClientCancellation) -> Void
+  ) -> ServiceAsyncClientCloseTransition {
+    let newlyClosed = acceptingSubmissions
+    acceptingSubmissions = false
+    let newly = retireLiveOperations()
+    if newlyClosed { advanceEpoch() }
+    let sweep = cancelAll(channel: &channel, each: each)
+    return ServiceAsyncClientCloseTransition(
+      newlyClosed: newlyClosed, epoch: currentEpoch, newlyRetiring: newly,
+      retiring: retiringCount, cancellation: sweep)
+  }
+
+  /// The observational form of `close`, for teardown that needs only exact
+  /// aggregate evidence.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func close<Channel: ServiceAsyncClientChannel & ~Copyable>(
+    channel: inout Channel
+  ) -> ServiceAsyncClientCloseTransition {
+    close(channel: &channel) { _, _ in }
+  }
+
+  /// Request cancellation of every operation live in the table. This is the
+  /// transport sweep primitive used by lifecycle edges: it visits the fixed
+  /// slot array once and sends one cancellation for each live key. It does
+  /// not itself open a service epoch or close the table; `beginEpoch` and
+  /// `close` own those lifecycle transitions and their exact retirement
+  /// accounting. The sweep deliberately releases no slot. Every operation
   /// still ends only when its terminal completion is consumed, so pinned
   /// response storage remains owned by those outstanding completions.
   ///

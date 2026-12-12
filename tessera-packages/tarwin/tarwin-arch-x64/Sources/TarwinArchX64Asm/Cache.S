@@ -64,6 +64,21 @@ tarwin_x64_cache_cldemote:
     ret
 .size tarwin_x64_cache_cldemote, . - tarwin_x64_cache_cldemote
 
+/* void tarwin_x64_cache_wbinvd(void)
+ * Write back and invalidate every cache level associated with the executing
+ * logical processor.  This is a machine-state operation selected only by an
+ * architecture contract such as Intel TDX global-key conversion; it is not a
+ * substitute for exact line maintenance or ordinary coherent ownership.
+ */
+.balign 16
+.globl tarwin_x64_cache_wbinvd
+.type tarwin_x64_cache_wbinvd, @function
+tarwin_x64_cache_wbinvd:
+    endbr64
+    wbinvd
+    ret
+.size tarwin_x64_cache_wbinvd, . - tarwin_x64_cache_wbinvd
+
 /* void tarwin_x64_cache_sfence(void)
  * Completion fence for weakly ordered optimized cache maintenance.
  */

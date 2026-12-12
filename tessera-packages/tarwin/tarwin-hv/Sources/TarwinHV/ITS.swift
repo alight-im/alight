@@ -26,6 +26,11 @@ private struct VGicItsSlot {
   var device: UInt16 = 0
   var event: UInt32 = 0
   var collection: UInt8 = 0
+  /// The effective redistributor target. Normally this follows the
+  /// collection mapping, but MOVALL can move interrupt state without making
+  /// the collection table name a different redistributor. `UInt16.max` is
+  /// no target; cpuCount is bounded at 512, so the sentinel is unambiguous.
+  var cpu: UInt16 = .max
   var intid: UInt32 = 0
   var priority: UInt8 = 0x80
 }
@@ -81,6 +86,37 @@ public struct VGicv3ITS {
     collection < UInt32(itsCollectionCount)
   }
 
+  /// A device-carrying first word carries the opcode in bits [7:0] and the
+  /// DeviceID in bits [63:32]; every other low-half bit is RES0 in the
+  /// architectural packet encoding.
+  private func deviceWordIsExact(_ word: UInt64) -> Bool {
+    word & 0x0000_0000_ffff_ff00 == 0
+  }
+
+  /// Commands that do not carry a DeviceID have no first-word operand beyond
+  /// the opcode at all.
+  private func controlWordIsExact(_ word: UInt64) -> Bool {
+    word >> 8 == 0
+  }
+
+  /// This vITS exposes linear processor-number targets (GITS_TYPER.PTA=0):
+  /// a target names the vCPU index in command bits [31:16]. Bits [51:32]
+  /// are RES0 in that form. `lowHalf` is the collection field where one is
+  /// architecturally present, and `validBit` the V bit where one is present.
+  private func targetWordShapeIsExact(
+    _ word: UInt64, lowHalf: Bool, validBit: Bool
+  ) -> Bool {
+    var allowed = UInt64(0xffff) << 16
+    if lowHalf { allowed |= 0xffff }
+    if validBit { allowed |= UInt64(1) << 63 }
+    return word & ~allowed == 0
+  }
+
+  private func targetNumber(_ word: UInt64) -> Int? {
+    let target = Int((word >> 16) & 0xffff)
+    return target >= 0 && target < cpuCount ? target : nil
+  }
+
   private func bit(_ index: Int) -> UInt64 { UInt64(1) << UInt64(index % 64) }
   private func slotFree(_ index: Int) -> Bool {
     freeWords[index / 64] & bit(index) != 0
@@ -126,27 +162,44 @@ public struct VGicv3ITS {
     }
   }
 
+  private mutating func destroyDeviceTranslations(_ entry: VGicItsDeviceEntry) {
+    var index = Int(entry.base)
+    while index < Int(entry.base) + Int(entry.entries) {
+      slots[index] = VGicItsSlot()
+      index += 1
+    }
+    release(base: Int(entry.base), entries: Int(entry.entries))
+  }
+
   /// MAPD's logical effect. `eventBits` is the size of the event namespace
-  /// (`1 << eventBits` events). Devices cannot be remapped while valid; a
-  /// driver must explicitly unmap after discarding every event.
+  /// (`1 << eventBits` events). The wire encoding stores eventBits - 1, so
+  /// zero is not an architectural namespace width. Mapping an already mapped
+  /// device is not an
+  /// alias or a no-op: it invalidates the old translation state before the
+  /// replacement is installed. If replacement allocation fails, the old
+  /// mapping is not restored; that ordering is architectural invalidation,
+  /// not a transactional database update.
   public mutating func mapDevice(_ device: UInt32, eventBits: UInt8) -> Bool {
-    guard validDevice(device), eventBits <= 12, !devices[Int(device)].valid else { return false }
+    guard validDevice(device), eventBits >= 1, eventBits <= 12 else { return false }
+    let old = devices[Int(device)]
+    if old.valid { destroyDeviceTranslations(old) }
     let entries = 1 << Int(eventBits)
-    guard let base = allocate(entries: entries) else { return false }
+    guard let base = allocate(entries: entries) else {
+      devices[Int(device)] = VGicItsDeviceEntry()
+      return false
+    }
     devices[Int(device)] = VGicItsDeviceEntry(valid: true, base: base, entries: UInt16(entries))
     return true
   }
 
+  /// Unmap a device. Like MAPD replacement, this invalidates every
+  /// translation in its ITT rather than refusing merely because edges exist.
+  /// Unmapping a device that was already unmapped is architecturally
+  /// complete: there is no second mapping to invalidate.
   public mutating func unmapDevice(_ device: UInt32) -> Bool {
     guard validDevice(device) else { return false }
     let entry = devices[Int(device)]
-    guard entry.valid else { return false }
-    var index = Int(entry.base)
-    while index < Int(entry.base) + Int(entry.entries) {
-      if slots[index].occupied { return false }
-      index += 1
-    }
-    release(base: Int(entry.base), entries: Int(entry.entries))
+    if entry.valid { destroyDeviceTranslations(entry) }
     devices[Int(device)] = VGicItsDeviceEntry()
     return true
   }
@@ -161,17 +214,32 @@ public struct VGicv3ITS {
   public mutating func mapCollection(_ collection: UInt32, cpu: Int) -> Bool {
     guard validCollection(collection), cpu >= 0 && cpu < cpuCount else { return false }
     collections[Int(collection)] = VGicItsCollectionEntry(valid: true, cpu: UInt16(cpu))
+    // Mapping or retargeting a collection is newer routing evidence than a
+    // preceding MOVALL for translations still naming that collection.
+    var index = 0
+    while index < itsTranslationCount {
+      if slots[index].occupied, slots[index].collection == UInt8(collection) {
+        slots[index].cpu = UInt16(cpu)
+      }
+      index += 1
+    }
     return true
   }
 
+  /// Unmap a collection target. Translations naming the collection are not
+  /// destroyed: the architectural collection number remains in their ITTEs
+  /// and can be mapped again later. While unmapped they simply have no
+  /// redistributor target, so posting cannot latch a stranded edge.
   public mutating func unmapCollection(_ collection: UInt32) -> Bool {
-    guard validCollection(collection), collections[Int(collection)].valid else { return false }
+    guard validCollection(collection) else { return false }
+    collections[Int(collection)] = VGicItsCollectionEntry()
     var index = 0
     while index < itsTranslationCount {
-      if slots[index].occupied && slots[index].collection == UInt8(collection) { return false }
+      if slots[index].occupied, slots[index].collection == UInt8(collection) {
+        slots[index].cpu = .max
+      }
       index += 1
     }
-    collections[Int(collection)] = VGicItsCollectionEntry()
     return true
   }
 
@@ -204,14 +272,20 @@ public struct VGicv3ITS {
   public mutating func mapInterrupt(
     device: UInt32, event: UInt32, collection: UInt32, intid: UInt32
   ) -> Bool {
-    guard validCollection(collection), collections[Int(collection)].valid,
+    // MAPI/MAPTI name a collection even before that collection has a
+    // redistributor target. The ITTE records the collection number; only
+    // delivery requires a mapped target. This is why the command error space
+    // has no MAPTI unmapped-collection error.
+    guard validCollection(collection),
       validLpi(intid), let index = slotIndex(device: device, event: event),
       !slots[index].occupied, !intidInUse(intid)
     else { return false }
+    let target = collections[Int(collection)]
     slots[index] = VGicItsSlot(
       occupied: true, enabled: false, pending: false, active: false,
       device: UInt16(device), event: event,
-      collection: UInt8(collection), intid: intid, priority: 0x80)
+      collection: UInt8(collection), cpu: target.valid ? target.cpu : .max,
+      intid: intid, priority: 0x80)
     return true
   }
 
@@ -221,6 +295,7 @@ public struct VGicv3ITS {
   /// target CPU interface until end-of-interrupt.
   public mutating func discardInterrupt(device: UInt32, event: UInt32) -> Bool {
     guard let index = slotIndex(device: device, event: event), slots[index].occupied,
+      collections[Int(slots[index].collection)].valid,
       !slots[index].active
     else { return false }
     slots[index] = VGicItsSlot()
@@ -229,7 +304,9 @@ public struct VGicv3ITS {
 
   /// CLEAR drops a latched edge without dropping the translation.
   public mutating func clearInterrupt(device: UInt32, event: UInt32) -> Bool {
-    guard let index = slotIndex(device: device, event: event), slots[index].occupied else {
+    guard let index = slotIndex(device: device, event: event), slots[index].occupied,
+      collections[Int(slots[index].collection)].valid
+    else {
       return false
     }
     slots[index].pending = false
@@ -254,19 +331,20 @@ public struct VGicv3ITS {
     return true
   }
 
-  /// MOVI's atomic logical effect. Validation covers both endpoints before
-  /// either visible field changes. Pending edges move with the translation;
-  /// an active interrupt is refused because the CPU-interface acknowledge /
-  /// end-of-interrupt pair belongs to the INTID that was presented.
-  public mutating func moveInterrupt(
-    device: UInt32, event: UInt32, collection: UInt32, intid: UInt32
-  ) -> Bool {
-    guard validCollection(collection), collections[Int(collection)].valid, validLpi(intid),
+  /// MOVI's atomic logical effect. The command retargets the existing ITTE
+  /// to another mapped collection; it carries no replacement INTID, so the
+  /// virtual interrupt number necessarily moves unchanged with pending
+  /// state. An active interrupt is refused because the CPU-interface
+  /// acknowledge / end-of-interrupt pair belongs to the INTID that was
+  /// presented.
+  public mutating func moveInterrupt(device: UInt32, event: UInt32, collection: UInt32) -> Bool {
+    guard validCollection(collection), collections[Int(collection)].valid,
       let index = slotIndex(device: device, event: event), slots[index].occupied,
-      !slots[index].active, !intidInUse(intid, except: index)
+      collections[Int(slots[index].collection)].valid,
+      !slots[index].active
     else { return false }
     slots[index].collection = UInt8(collection)
-    slots[index].intid = intid
+    slots[index].cpu = collections[Int(collection)].cpu
     return true
   }
 
@@ -275,10 +353,10 @@ public struct VGicv3ITS {
       return nil
     }
     let slot = slots[index]
-    let collection = collections[Int(slot.collection)]
+    guard slot.cpu != .max else { return nil }
     return VGicItsTranslation(
       device: device, event: event, collection: UInt32(slot.collection), intid: slot.intid,
-      cpu: Int(collection.cpu), priority: slot.priority)
+      cpu: Int(slot.cpu), priority: slot.priority)
   }
 
   /// A device MSI/MSI-X edge. Unknown or discarded translations cannot latch
@@ -287,6 +365,11 @@ public struct VGicv3ITS {
     guard let index = slotIndex(device: device, event: event), slots[index].occupied else {
       return false
     }
+    // A translation whose collection has no redistributor target is not a
+    // delivered pending edge. It becomes deliverable only if a later MAPC
+    // gives that collection a target; a device edge arriving before then is
+    // blocked rather than latched into unreachable state.
+    guard slots[index].cpu != .max else { return false }
     slots[index].pending = true
     return true
   }
@@ -316,8 +399,7 @@ public struct VGicv3ITS {
     while index < itsTranslationCount {
       let slot = slots[index]
       if slot.occupied, slot.pending, slot.enabled,
-        collections[Int(slot.collection)].valid,
-        Int(collections[Int(slot.collection)].cpu) == cpu,
+        slot.cpu != .max, Int(slot.cpu) == cpu,
         slot.priority < priorityMask, slot.priority < runningPriority
       {
         let candidate = VGicItsTranslation(
@@ -341,7 +423,7 @@ public struct VGicv3ITS {
       slots[index].collection == UInt8(translation.collection),
       slots[index].intid == translation.intid,
       slots[index].priority == translation.priority,
-      collectionTarget(translation.collection) == translation.cpu
+      slots[index].cpu != .max, Int(slots[index].cpu) == translation.cpu
     else { return nil }
     return index
   }
@@ -369,8 +451,7 @@ public struct VGicv3ITS {
     while index < itsTranslationCount {
       let slot = slots[index]
       if slot.occupied, slot.active, slot.intid == intid,
-        collections[Int(slot.collection)].valid,
-        Int(collections[Int(slot.collection)].cpu) == cpu
+        slot.cpu != .max, Int(slot.cpu) == cpu
       {
         slots[index].active = false
         return true
@@ -378,6 +459,121 @@ public struct VGicv3ITS {
       index += 1
     }
     return false
+  }
+
+  /// MOVALL's logical effect: move the effective redistributor target of
+  /// every translation currently targeting `source` to `destination` without
+  /// rewriting any collection mapping. The distinction matters when a later
+  /// MAPC retargets a collection: that newer collection operation again
+  /// determines the targets of translations naming it, while the collection
+  /// identifiers observed by the guest never move merely because MOVALL did.
+  public mutating func moveAllInterrupts(from source: Int, to destination: Int) -> Bool {
+    guard source >= 0 && source < cpuCount, destination >= 0 && destination < cpuCount
+    else { return false }
+    if source == destination { return true }
+    var index = 0
+    while index < itsTranslationCount {
+      if slots[index].occupied, slots[index].cpu != .max, Int(slots[index].cpu) == source {
+        slots[index].cpu = UInt16(destination)
+      }
+      index += 1
+    }
+    return true
+  }
+
+  /// Execute one architectural 32-byte ITS command packet synchronously.
+  /// The packet is the little-endian command-queue wire encoding; because
+  /// the translation state is kernel-owned and every operation here is
+  /// atomic, execution has no asynchronous command cache or partial-commit
+  /// state. False is the virtual command-error outcome: operands naming no
+  /// representable device, event, collection or target fail before mutation,
+  /// reserved/unknown opcodes are not interpreted as other commands, and the
+  /// implementation never silently drops a command it did not execute.
+  public mutating func execute(command: ItsCommand) -> Bool {
+    let opcode = command[0] & 0xff
+    let device = UInt32(command[0] >> 32)
+    let event = UInt32(command[1] & 0xffff_ffff)
+    let physical = UInt32(command[1] >> 32)
+    let collection = UInt32(command[2] & 0xffff)
+    let validBit = UInt64(1) << 63
+    let valid = command[2] & validBit != 0
+
+    switch opcode {
+    case 0x08:  // MAPD
+      // Word one carries eventID-bits - 1 in bits [4:0]. Word two carries
+      // the 256-byte-aligned ITT address identity-positioned in bits
+      // [51:8]; this vITS owns authoritative translations rather than
+      // reading that memory, but the wire shape is still exact.
+      let ittMask = UInt64(0x000f_ffff_ffff_ff00)
+      guard deviceWordIsExact(command[0]), command[1] & ~UInt64(0x1f) == 0,
+        command[2] & ~(ittMask | validBit) == 0, command[3] == 0
+      else { return false }
+      if valid {
+        let eventBits = UInt8(command[1] & 0x1f) + 1
+        return mapDevice(device, eventBits: eventBits)
+      }
+      return unmapDevice(device)
+    case 0x09:  // MAPC
+      guard controlWordIsExact(command[0]), command[1] == 0, command[3] == 0,
+        targetWordShapeIsExact(command[2], lowHalf: true, validBit: true)
+      else { return false }
+      if valid {
+        guard let target = targetNumber(command[2]) else { return false }
+        return mapCollection(collection, cpu: target)
+      }
+      return unmapCollection(collection)
+    case 0x0a:  // MAPTI
+      guard deviceWordIsExact(command[0]), command[2] >> 16 == 0, command[3] == 0
+      else { return false }
+      return mapInterrupt(device: device, event: event, collection: collection, intid: physical)
+    case 0x0b:  // MAPI: the virtual INTID is the event number.
+      guard deviceWordIsExact(command[0]), command[1] >> 32 == 0,
+        command[2] >> 16 == 0, command[3] == 0
+      else { return false }
+      return mapInterrupt(device: device, event: event, collection: collection, intid: event)
+    case 0x01:  // MOVI
+      guard deviceWordIsExact(command[0]), command[1] >> 32 == 0,
+        command[2] >> 16 == 0, command[3] == 0
+      else { return false }
+      return moveInterrupt(device: device, event: event, collection: collection)
+    case 0x0f, 0x04, 0x03, 0x0c:  // DISCARD, CLEAR, INT, INV
+      guard deviceWordIsExact(command[0]), command[1] >> 32 == 0,
+        command[2] == 0, command[3] == 0
+      else { return false }
+      switch opcode {
+      case 0x0f: return discardInterrupt(device: device, event: event)
+      case 0x04: return clearInterrupt(device: device, event: event)
+      case 0x03: return postInterrupt(device: device, event: event)
+      default: return invalidateInterrupt(device: device, event: event)
+      }
+    case 0x0e:  // MOVALL: source in word two, destination in word three.
+      // This virtual implementation uses linear processor-number targets.
+      // The processor-number MOVALL form is outside the architecture's
+      // guaranteed contract, but its input is undefined rather than a
+      // different command; handling it with the same exact logical movement
+      // keeps virtual CPU hot-unplug deterministic without claiming that a
+      // physical PTA=0 ITS must accept it.
+      guard controlWordIsExact(command[0]), command[1] == 0,
+        targetWordShapeIsExact(command[2], lowHalf: false, validBit: false),
+        targetWordShapeIsExact(command[3], lowHalf: false, validBit: false),
+        let source = targetNumber(command[2]), let destination = targetNumber(command[3])
+      else { return false }
+      return moveAllInterrupts(from: source, to: destination)
+    case 0x0d:  // INVALL
+      guard controlWordIsExact(command[0]), command[1] == 0,
+        command[2] >> 16 == 0, command[3] == 0,
+        collectionTarget(collection) != nil
+      else { return false }
+      return invalidateAll()
+    case 0x05:  // SYNC: synchronous translation state is always complete.
+      guard controlWordIsExact(command[0]), command[1] == 0, command[3] == 0,
+        targetWordShapeIsExact(command[2], lowHalf: false, validBit: false),
+        targetNumber(command[2]) != nil
+      else { return false }
+      return true
+    default:
+      return false
+    }
   }
 
   /// Numerically highest priority (lowest value) among this CPU's active
@@ -390,8 +586,7 @@ public struct VGicv3ITS {
     while index < itsTranslationCount {
       let slot = slots[index]
       if slot.occupied, slot.active,
-        collections[Int(slot.collection)].valid,
-        Int(collections[Int(slot.collection)].cpu) == cpu,
+        slot.cpu != .max, Int(slot.cpu) == cpu,
         slot.priority < best
       {
         best = slot.priority

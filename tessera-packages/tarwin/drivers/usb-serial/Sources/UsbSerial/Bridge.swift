@@ -36,12 +36,29 @@ public enum UsbSerialDialect: Equatable, Sendable {
   /// either an FT8U232AM or an FT232B whose release number is corrupted;
   /// only its latency-timer answer tells them apart before bring-up.
   case ftdi8u232amOrB
-  /// WCH CH340 and CH341 in serial mode.
-  case ch34x
+  /// WCH CH340 and CH341 in serial mode. Their identity does not say
+  /// whether the chip has the whole prescaler and the break register;
+  /// the break-register read at bring-up decides (`CH34xVariant`).
+  case ch34x(CH34xVariant)
   /// Prolific PL2303-family chips. The releases differ in their clocking
   /// and in whether the older divisor encoding exists; the MP release is
   /// the PL256x multi-port family.
   case pl2303(PL2303Variant)
+}
+
+/// What a CH34x is known to have. The chips share one identity, so the
+/// descriptor says nothing of this: a read of the break register before
+/// bring-up is the evidence. A chip whose read stalls has the limited
+/// prescaler as well as no break register: the two limitations are one
+/// hardware variant.
+public enum CH34xVariant: Equatable, Sendable {
+  /// Not yet proved: no line request may be encoded for the chip.
+  case unknown
+  /// The whole prescaler and the break register.
+  case full
+  /// The lower base clock is required below the fastest prescaler, and
+  /// the chip has no break register.
+  case limitedPrescaler
 }
 
 /// A release of the PL2303 family, told apart by the device descriptor.
@@ -101,7 +118,7 @@ public struct UsbSerialBridge: Equatable, Sendable {
       default: return false
       }
     case .pl2303: return product == 0x2533
-    case .cp210x, .ch34x: return false
+    case .cp210x, .ch34x(_): return false
     }
   }
 
@@ -148,7 +165,7 @@ public struct UsbSerialBridge: Equatable, Sendable {
   func dialect(of device: UsbDeviceDescriptor) -> UsbSerialDialect? {
     switch family {
     case .cp210x: return .cp210x
-    case .ch34x: return .ch34x
+    case .ch34x: return .ch34x(.unknown)
     case .pl2303:
       // The releases are told apart as their maker's driver does: the
       // original H predates the 64-byte control endpoint and USB 1.1
@@ -254,7 +271,7 @@ extension UsbSerialFunction {
       dataSetting: 0,
       notification: {
         switch dialect {
-        case .ch34x:
+        case .ch34x(_):
           return setting.endpoints.first {
             $0.isInput && $0.transferType == .interrupt && $0.maxPacketBytes >= 4
           }
@@ -299,8 +316,11 @@ extension UsbSerialFunction {
       // The latency-timer probe resolves this ambiguous release before
       // any line request is made.
       return nil
-    case .ch34x:
-      // The chip's version, which starts it listening, then serial mode.
+    case .ch34x(let variant):
+      // The unresolved chip is never spoken to: the break-register probe
+      // chooses the variant before bring-up. The chip's version, which
+      // starts it listening, then serial mode.
+      guard variant != .unknown else { return nil }
       return [
         UsbSerialControl(requestType: 0xc0, request: 0x5f, inputLength: 2),
         UsbSerialControl(requestType: 0x40, request: 0xa1),
@@ -414,9 +434,10 @@ extension UsbSerialFunction {
       return ftdiRequests(divisor, channelled: false)
     case .ftdi8u232amOrB:
       return nil
-    case .ch34x:
-      guard coding.stopBits != .onePointFive,
-        let divisor = Self.ch34xDivisor(bitsPerSecond: rate)
+    case .ch34x(let variant):
+      guard variant != .unknown, coding.stopBits != .onePointFive,
+        let divisor = Self.ch34xDivisor(
+          bitsPerSecond: rate, limitedPrescaler: variant == .limitedPrescaler)
       else { return nil }
       // The line control register: receive and transmit on, then framing.
       var control: UInt16 = 0xc0 | UInt16(coding.dataBits - 5)
@@ -460,7 +481,7 @@ extension UsbSerialFunction {
         UsbSerialControl(
           requestType: 0x40, request: 1, value: 0x0300 | bits, index: ftdiChannel ?? 0)
       ]
-    case .ch34x:
+    case .ch34x(_):
       // DTR is bit 5 and RTS bit 6, and the chip takes them inverted.
       let levels: UInt16 = (lines.contains(.dataTerminalReady) ? 0x20 : 0)
         | (lines.contains(.requestToSend) ? 0x40 : 0)
@@ -505,7 +526,10 @@ extension UsbSerialFunction {
       ]
     case .ftdi8u232amOrB:
       return nil
-    case .ch34x:
+    case .ch34x(let variant):
+      // A chip without the register has no break control at all; the
+      // driver never imitates one by corrupting the baud rate.
+      guard variant == .full else { return nil }
       // The line control register as the coding has it, then the break
       // register below it: bit 0 low holds the line. While the hold
       // stands the transmitter is taken out of the line control
@@ -661,12 +685,15 @@ extension UsbSerialFunction {
   /// register (256 less the divisor) above the prescaler register (bits 0
   /// and 1 the prescaler, bit 2 the undivided clock). The rate is 48 MHz
   /// over 2^(12 - 3 * prescaler - bit 2) over the divisor. Nil when no
-  /// setting comes close enough.
-  static func ch34xDivisor(bitsPerSecond rate: UInt32) -> UInt16? {
+  /// setting comes close enough. On the limited variant the undivided
+  /// clock exists only with the fastest prescaler; below it the lower
+  /// base clock is required.
+  static func ch34xDivisor(bitsPerSecond rate: UInt32, limitedPrescaler: Bool = false) -> UInt16? {
     guard rate > 0 else { return nil }
     var best: (apart: UInt64, word: UInt16)?
     for prescaler in 0...3 {
       for undivided in 0...1 {
+        if limitedPrescaler, prescaler < 3, undivided == 1 { continue }
         let step = UInt64(1) << UInt64(12 - 3 * prescaler - undivided)
         let ideal = (48_000_000 + step * UInt64(rate) / 2) / (step * UInt64(rate))
         // With the undivided clock the chip takes divisors from 9 only.

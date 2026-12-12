@@ -34,11 +34,19 @@ PD-114 to PD-117 record what the specifications leave open.
   is answered `unsupported` and the line stays. An FTDI chip's two status
   bytes at the head of every packet are taken out of the bytes and turned
   into modem signals and line errors; a CH34x tells its input lines on its
-  interrupt endpoint. A CP210x does not tell them: the driver proves
-  `GET_MDMSTS` as the port comes up, then asks for the modem status after
-  each status-poll deadline and does not invent a change the samples do not
-  show. A bridge that declines the request keeps its byte port without the
-  signal capability.
+  interrupt endpoint. The CH34x identities hide two hardware variants:
+  before the chip's version, serial mode or any baud-rate request the
+  driver reads the break register; an answer proves the whole prescaler
+  and break register, while a stall resolves the variant whose undivided
+  clock exists only at the fastest prescaler and which has no break
+  register. That variant's rates are encoded on the lower base clock the
+  hardware requires, and its port does not claim a break it cannot send;
+  lowering the baud rate to imitate one corrupts input while it stands,
+  is not a break, and is never done. A CP210x does not tell them: the
+  driver proves `GET_MDMSTS` as the port comes up, then asks for the modem
+  status after each status-poll deadline and does not invent a change the
+  samples do not show. A bridge that declines the request keeps its byte
+  port without the signal capability.
   Prolific's multi-port PL256x chips keep the PL2303's class-shaped line
   coding and control-line requests, address every request to one port's
   interface, reset that port through their vendor UART-reset request as it
@@ -61,9 +69,9 @@ PD-114 to PD-117 record what the specifications leave open.
   bridge chip instead holds the break until told to end it, so the
   driver is the timer: the hold begins when the chip takes the break-on
   control of its dialect (bit 14 of FTDI's data characteristics, CP210x
-  SET_BREAK, the CH34x break register with the transmitter held out of
-  the line control so no byte in flight can end the hold early, the
-  PL2303 family's class-shaped BREAK), a break of 0xffff stands until a
+  SET_BREAK, a whole CH34x's break register with the transmitter held
+  out of the line control so no byte in flight can end the hold early,
+  the PL2303 family's class-shaped BREAK), a break of 0xffff stands until a
   break of zero, and any other length is certified against the driver's
   own deadline waits, so the line is held at least the milliseconds
   asked for and never less, however the CP210x status poll interleaves
@@ -76,9 +84,10 @@ PD-114 to PD-117 record what the specifications leave open.
   place, still timed, so the autonomous end comes for it as before; and
   one that declines that autonomous end cannot be trusted — whether the
   line is still held is not known and every later byte may be more break
-  rather than data — so the function ends. The second
-  port of a CP2105 answers no break request and does not claim the
-  capability. It holds the client end
+  rather than data — so the function ends. The second port of a CP2105
+  answers no break request and does not claim the capability, nor does
+  the limited CH34x variant whose probe proved it has no break register.
+  The driver holds the client end
   of a `UsbDevice` ring session (`drivers/usb`, `UsbDeviceRing`) scoped to
   the function's interfaces and serves the driver end of the port's ring
   pair. `start()` brings the function up (lines lowered, line coding read,
@@ -128,7 +137,8 @@ PD-114 to PD-117 record what the specifications leave open.
   before each, and can stall, hold its output, burst input and raise
   SERIAL_STATE notifications split over packets.
   `SimulatedCP210x` (one or two ports), `SimulatedFTDI` (the legacy
-  FT8U232AM, full and high speed), `SimulatedCH340`, `SimulatedPL2303` and
+  FT8U232AM, full and high speed), `SimulatedCH340` (whole or the
+  limited-prescaler, breakless variant), `SimulatedPL2303` and
   `SimulatedPL256X` (two or four ports) model the bridge chips
   from their makers' documents: each works out the line from the divisors
   and registers it is given, refuses bytes before it is brought up, and
@@ -146,12 +156,6 @@ after millions of bytes and thousands of requests as at the start.
     nice -n 10 swift test -j 2 --filter UsbSerialTests.DriverTests
 
 ## Not written
-
-- The CH34x variant with the limited prescaler and no break register is
-  not told apart at bring-up: its break write is answered unsupported
-  when the chip declines it, which is exact but later than the capability
-  claim. Lowering the baud rate to imitate a break, which corrupts input
-  while it stands, is not a break and is never done.
 
 - Bridges sold under another vendor and product than the chip maker's, and
   the other PSTN models.

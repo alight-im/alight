@@ -27,14 +27,16 @@ public struct UsbSerialFunction: Equatable, Sendable {
   /// The function has SEND_BREAK (PSTN 1.2, table 4), or is a bridge
   /// chip with a break control. A bridge holds the break until told to
   /// end it, so the driver times the hold itself; the second port of a
-  /// CP2105, which answers no break request, does not claim the
-  /// capability.
+  /// CP2105, which answers no break request, and the limited CH34x
+  /// variant, whose bring-up probe found no break register, do not claim
+  /// the capability.
   public var sendsBreak: Bool {
     switch dialect {
     case .acm: return capabilities & 1 << 2 != 0
     case .cp210x: return !breaklessPort
     case .ftdi8u232amOrB: return false
-    case .ftdi, .ftdi8u232am, .ch34x, .pl2303: return true
+    case .ch34x(let variant): return variant == .full
+    case .ftdi, .ftdi8u232am, .pl2303: return true
     }
   }
 
@@ -50,7 +52,7 @@ public struct UsbSerialFunction: Equatable, Sendable {
   /// port's capability is `UsbSerialRegistration.reportsSignals`.
   public var reportsSignals: Bool {
     switch dialect {
-    case .acm, .ch34x, .pl2303: return notification != nil
+    case .acm, .ch34x(_), .pl2303: return notification != nil
     case .ftdi, .ftdi8u232am, .ftdi8u232amOrB: return true
     case .cp210x: return false
     }

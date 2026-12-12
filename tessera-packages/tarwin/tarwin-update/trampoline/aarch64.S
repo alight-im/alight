@@ -428,8 +428,10 @@ tarwin_soft_reboot_trampoline:
      * old translation/caching state; a kernel entered by tarboot starts with
      * them off and installs its own keys before any other kernel code.  GCS
      * is optional: where ID_AA64PFR1_EL1.GCS (bits [47:44]) exists, turn off
-     * the EL2 and EL0 controls before the first call of the new entry shim,
-     * which must not push onto the old kernel's guarded control stack.  The
+     * the live EL2, dormant non-host EL12 and EL0 controls before the first
+     * call of the new entry shim, which must not push onto the old kernel's
+     * guarded control stack.  The dormant control uses its EL12 alias because
+     * VHE redirects the plain EL1 encoding to the live host bank.  The
      * pointer registers are then erased as well.  Closing the controls makes
      * them inert but does not erase the memory cursors: a later enable would
      * otherwise resume pushing, popping or comparing entries at addresses
@@ -448,6 +450,7 @@ tarwin_soft_reboot_trampoline:
     ubfx x4, x4, #44, #4
     cbz x4, 3f
     msr s3_4_c2_c5_0, xzr         /* GCSCR_EL2 */
+    msr s3_5_c2_c5_0, xzr         /* GCSCR_EL12: dormant non-host control */
     msr s3_0_c2_c5_2, xzr         /* GCSCRE0_EL1 */
     isb
     .inst 0xd503227f              /* gcsb dsync: complete old control-stack effects */
@@ -610,7 +613,8 @@ tarwin_soft_reboot_trampoline:
 88: /* Statistical profiling is asynchronous memory-writing execution state,
      * not merely another performance monitor.  Where ID_AA64DFR0_EL1.PMSVer
      * (bits [35:32]) says FEAT_SPE exists, disable host EL2 and host-user
-     * sample generation while stage-one translation is still live.  An ISB
+     * sample generation while stage-one translation is still live and erase
+     * the dormant non-host control bank through its EL12 alias.  An ISB
      * keeps later trampoline instructions from being sampled, PSB/DSB drains
      * every accepted record into the old kernel's buffer, and a second ISB
      * after closing that buffer ends hardware ownership of its writes.  Only
@@ -626,6 +630,7 @@ tarwin_soft_reboot_trampoline:
     ubfx x4, x4, #32, #4           /* PMSVer */
     cbz x4, 84f
     msr s3_4_c9_c9_0, xzr          /* PMSCR_EL2: E2SPE/E0HSPE closed */
+    msr s3_5_c9_c9_0, xzr          /* PMSCR_EL12: dormant non-host control */
     isb                            /* no later instruction is sampled */
     hint #17                       /* PSB CSYNC */
     dsb nsh
@@ -1151,10 +1156,14 @@ tarwin_soft_reboot_trampoline:
      * z/p/FFR byte at the implementation's effective maximum length before
      * restoring the 128-bit minimum, erase ZA and SME2's fixed ZT0 lookup
      * table, and erase the streaming-mode z/p lane at its own effective
-     * maximum.  ZCR_EL2 and SMCR_EL2 are encoded numerically: the optional
-     * instruction namespaces are enabled only so conditional SVE/SME data
-     * instructions assemble, while these system-register spellings stay on
-     * the baseline target's explicit encoding path. */
+     * maximum.  The dormant non-host length and streaming-control banks are
+     * restored through their EL12 aliases as well: no lower machine survives
+     * the handoff, but that composition becomes live again with a later
+     * lower-machine publication.  ZCR_EL2 and SMCR_EL2 are encoded
+     * numerically: the optional instruction namespaces are enabled only so
+     * conditional SVE/SME data instructions assemble, while these
+     * system-register spellings stay on the baseline target's explicit
+     * encoding path. */
     mrs x4, id_aa64pfr1_el1
     ubfx x4, x4, #24, #4          /* SME */
     cbz x4, .Ltarwin_sme_matrix_erased
@@ -1192,6 +1201,9 @@ tarwin_soft_reboot_trampoline:
     mrs x5, s3_4_c1_c2_0          /* ZCR_EL2 */
     bic x5, x5, #0xf              /* LEN: 128 bits */
     msr s3_4_c1_c2_0, x5          /* ZCR_EL2 */
+    mrs x6, s3_5_c1_c2_0          /* ZCR_EL12: dormant non-host length */
+    bic x6, x6, #0xf              /* LEN: the same 128-bit minimum */
+    msr s3_5_c1_c2_0, x6          /* ZCR_EL12 */
 .Ltarwin_sve_lane_erased:
     mrs x4, id_aa64pfr1_el1
     ubfx x4, x4, #24, #4          /* SME */
@@ -1216,6 +1228,15 @@ tarwin_soft_reboot_trampoline:
     orr x5, x5, #(1 << 30)        /* ZT0 is part of Tarwin's SME2 state */
 .Ltarwin_smcr_ready:
     msr s3_4_c1_c2_6, x5          /* SMCR_EL2 */
+    mrs x6, s3_5_c1_c2_6          /* SMCR_EL12: dormant non-host streaming control */
+    bic x6, x6, #0xf              /* LEN: 128 bits */
+    bic x6, x6, #(1 << 31)        /* FA64 closed */
+    bic x6, x6, #(1 << 30)        /* EZT0 only for the admitted SME2 profile */
+    cmp x4, #2                    /* FEAT_SME2 and later */
+    b.lo .Ltarwin_smcr_el12_ready
+    orr x6, x6, #(1 << 30)        /* ZT0 remains part of Tarwin's SME2 state */
+.Ltarwin_smcr_el12_ready:
+    msr s3_5_c1_c2_6, x6          /* SMCR_EL12 */
     mov x5, xzr
     msr svcr, x5                  /* streaming mode and ZA both inactive */
 .Ltarwin_scalable_lane_done:

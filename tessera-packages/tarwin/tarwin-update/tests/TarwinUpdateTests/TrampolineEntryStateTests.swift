@@ -42,6 +42,16 @@ import Testing
     #expect(!SoftRebootTrampolineEntryControl.aarch64GCSPointerNeutral(gcsprEL2: 0x1000, gcsprEL1: 0x1800, gcsprEL0: 0x2000))
   }
 
+  /// The dormant non-host guarded-control-stack control is independent of
+  /// the live host and stopped-user control words: one surviving enable,
+  /// lock or trap-policy bit makes the handoff non-neutral.
+  @Test func aarch64DormantGCSControlNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.aarch64DormantGCSControlNeutral(gcscrEL12: 0))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64DormantGCSControlNeutral(gcscrEL12: 1))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64DormantGCSControlNeutral(gcscrEL12: 1 << 6))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64DormantGCSControlNeutral(gcscrEL12: 1 << 63))
+  }
+
   /// Every aarch64 thread-identity register is independently observable:
   /// one surviving per-CPU or thread-local identity word is not neutral.
   @Test func aarch64ThreadIdentityNeutralStateIsExact() {
@@ -447,20 +457,21 @@ import Testing
   /// service cause may cross the jump.
   @Test func aarch64StatisticalProfilingNeutralStateIsExact() {
     func neutral(
-      pmscr: UInt64 = 0, pmsicr: UInt64 = 0, pmsirr: UInt64 = 0,
-      pmsfcr: UInt64 = 0, pmsevfr: UInt64 = 0, pmslatfr: UInt64 = 0,
-      pmsnevfr: UInt64 = 0, pmsdsfr: UInt64 = 0, pmblimitr: UInt64 = 0,
-      pmbptr: UInt64 = 0, pmbsr: UInt64 = 0
+      pmscr: UInt64 = 0, pmscr12: UInt64 = 0, pmsicr: UInt64 = 0,
+      pmsirr: UInt64 = 0, pmsfcr: UInt64 = 0, pmsevfr: UInt64 = 0,
+      pmslatfr: UInt64 = 0, pmsnevfr: UInt64 = 0, pmsdsfr: UInt64 = 0,
+      pmblimitr: UInt64 = 0, pmbptr: UInt64 = 0, pmbsr: UInt64 = 0
     ) -> Bool {
       SoftRebootTrampolineEntryControl.aarch64StatisticalProfilingNeutral(
-        pmscrEL2: pmscr, pmsicrEL1: pmsicr, pmsirrEL1: pmsirr,
-        pmsfcrEL1: pmsfcr, pmsevfrEL1: pmsevfr, pmslatfrEL1: pmslatfr,
-        pmsnevfrEL1: pmsnevfr, pmsdsfrEL1: pmsdsfr, pmblimitrEL1: pmblimitr,
-        pmbptrEL1: pmbptr, pmbsrEL1: pmbsr)
+        pmscrEL2: pmscr, pmscrEL12: pmscr12, pmsicrEL1: pmsicr,
+        pmsirrEL1: pmsirr, pmsfcrEL1: pmsfcr, pmsevfrEL1: pmsevfr,
+        pmslatfrEL1: pmslatfr, pmsnevfrEL1: pmsnevfr, pmsdsfrEL1: pmsdsfr,
+        pmblimitrEL1: pmblimitr, pmbptrEL1: pmbptr, pmbsrEL1: pmbsr)
     }
     #expect(neutral())
     #expect(neutral(pmbsr: 1 << 63))
     #expect(!neutral(pmscr: 3))
+    #expect(!neutral(pmscr12: 3))
     #expect(!neutral(pmsicr: 0xffff_ff00))
     #expect(!neutral(pmsirr: 0xffff_ff00))
     #expect(!neutral(pmsfcr: 7))
@@ -540,20 +551,23 @@ import Testing
   }
 
   /// aarch64 scalable-vector control has exact polarity rather than generic
-  /// zeroing: SVCR and both length fields are closed, FA64 is closed, EZT0 is
-  /// present exactly for admitted SME2, and implementation-defined upper
-  /// control bits are preserved rather than mistaken for residue.
+  /// zeroing: SVCR and every live/dormant length field is closed, FA64 is
+  /// closed in both banks, EZT0 is present exactly for admitted SME2, and
+  /// implementation-defined upper control bits are preserved rather than
+  /// mistaken for residue.
   @Test func aarch64ScalableVectorControlNeutralStateIsExact() {
     let upperZcr = (UInt64(1) << 63) | (1 << 4)
     let upperSmcr = (UInt64(1) << 63) | (1 << 29)
     let ezt0 = UInt64(1) << 30
     func neutral(
-      svcr: UInt64 = 0, zcr: UInt64? = nil, smcr: UInt64? = nil,
-      sme2: UInt64 = 1
+      svcr: UInt64 = 0, zcr: UInt64? = nil, zcr12: UInt64? = nil,
+      smcr: UInt64? = nil, smcr12: UInt64? = nil, sme2: UInt64 = 1
     ) -> Bool {
-      SoftRebootTrampolineEntryControl.aarch64ScalableVectorControlNeutral(
-        svcr: svcr, zcrEL2: zcr ?? upperZcr, smcrEL2: smcr ?? (upperSmcr | ezt0),
-        sme2Evidence: sme2)
+      let hostZcr = zcr ?? upperZcr
+      let hostSmcr = smcr ?? (upperSmcr | ezt0)
+      return SoftRebootTrampolineEntryControl.aarch64ScalableVectorControlNeutral(
+        svcr: svcr, zcrEL2: hostZcr, zcrEL12: zcr12 ?? hostZcr,
+        smcrEL2: hostSmcr, smcrEL12: smcr12 ?? hostSmcr, sme2Evidence: sme2)
     }
     #expect(neutral())
     // Without SME2 the same machine evidence is zero padding and EZT0 must
@@ -564,14 +578,19 @@ import Testing
     }
     for length in [UInt64(1), 2, 0xf] {
       #expect(!neutral(zcr: upperZcr | length))
+      #expect(!neutral(zcr12: upperZcr | length))
       #expect(!neutral(smcr: upperSmcr | ezt0 | length))
+      #expect(!neutral(smcr12: upperSmcr | ezt0 | length))
     }
     #expect(!neutral(smcr: upperSmcr | ezt0 | (UInt64(1) << 31)))
+    #expect(!neutral(smcr12: upperSmcr | ezt0 | (UInt64(1) << 31)))
     // SME2's ZT0 state is part of Tarwin's exact streaming profile: neither
     // its loss on an admitted machine nor its activation without that machine
     // evidence is neutral.
     #expect(!neutral(smcr: upperSmcr))
+    #expect(!neutral(smcr12: upperSmcr))
     #expect(!neutral(zcr: 0, smcr: ezt0, sme2: 0))
+    #expect(!neutral(zcr: 0, smcr: 0, smcr12: ezt0, sme2: 0))
   }
 
   /// The ordinary vector lane is neutral only when the exact OR reduction

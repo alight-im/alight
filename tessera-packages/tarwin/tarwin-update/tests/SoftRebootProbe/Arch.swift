@@ -106,6 +106,12 @@ func busyWait(nanoseconds wait: UInt64) {
       && SoftRebootTrampolineEntryControl.aarch64Neutral(
         sctlrEL2: probe_evidence(1), pan: probe_evidence(7), tco: probe_evidence(19),
         gcscrEL2: probe_evidence(5), gcscre0EL1: probe_evidence(6))
+      // GCSCR_EL12 is the dormant non-host kernel-half control. The old
+      // kernel arms its exception-lock bit where FEAT_GCS exists; zero at entry
+      // proves the copied trampoline erased control policy that the live host
+      // and stopped-user control words do not cover.
+      && SoftRebootTrampolineEntryControl.aarch64DormantGCSControlNeutral(
+        gcscrEL12: probe_evidence(309))
       // GCSPR_EL2, GCSPR_EL1 and GCSPR_EL0 are dormant memory cursors rather
       // than ordinary integer state. The old kernel poisons all three where
       // FEAT_GCS exists; zero at entry proves the copied trampoline erased the
@@ -208,11 +214,13 @@ func busyWait(nanoseconds wait: UInt64) {
       && SoftRebootTrampolineEntryControl.aarch64Stage2OverlayNeutral(
         s2porEL1: probe_evidence(266))
       // SPE is asynchronous memory-writing profiling machinery. The probe
-      // arms nonzero host-enable, interval/filter and buffer composition with
-      // the buffer itself disabled; absence leaves architectural zero padding.
+      // arms nonzero live/dormant enable, interval/filter and buffer
+      // composition with the buffer itself disabled; absence leaves
+      // architectural zero padding.
       && SoftRebootTrampolineEntryControl.aarch64StatisticalProfilingNeutral(
-        pmscrEL2: probe_evidence(155), pmsicrEL1: probe_evidence(156),
-        pmsirrEL1: probe_evidence(157), pmsfcrEL1: probe_evidence(158),
+        pmscrEL2: probe_evidence(155), pmscrEL12: probe_evidence(312),
+        pmsicrEL1: probe_evidence(156), pmsirrEL1: probe_evidence(157),
+        pmsfcrEL1: probe_evidence(158),
         pmsevfrEL1: probe_evidence(159), pmslatfrEL1: probe_evidence(160),
         pmsnevfrEL1: probe_evidence(161), pmsdsfrEL1: probe_evidence(162),
         pmblimitrEL1: probe_evidence(163), pmbptrEL1: probe_evidence(164),
@@ -238,13 +246,15 @@ func busyWait(nanoseconds wait: UInt64) {
         trbbaserEL1: probe_evidence(173), trbsrEL1: probe_evidence(174),
         trbmarEL1: probe_evidence(175), trbtrgEL1: probe_evidence(176),
         trbmpamEL1: probe_evidence(177), trbeEvidence: probe_evidence(178))
-      // SVCR, ZCR_EL2 and SMCR_EL2 are scalable-vector execution-control
-      // residue. Zero padding represents mechanisms the machine does not
-      // implement; the normalized SME2 evidence decides whether EZT0 is
-      // required in the exact streaming profile rather than being absent.
+      // SVCR and the live/dormant ZCR and SMCR banks are scalable-vector
+      // execution-control residue. Zero padding represents mechanisms the
+      // machine does not implement; the normalized SME2 evidence decides
+      // whether EZT0 is required in the exact streaming profile rather than
+      // being absent.
       && SoftRebootTrampolineEntryControl.aarch64ScalableVectorControlNeutral(
-        svcr: probe_evidence(131), zcrEL2: probe_evidence(132), smcrEL2: probe_evidence(133),
-        sme2Evidence: probe_evidence(134))
+        svcr: probe_evidence(131), zcrEL2: probe_evidence(132),
+        zcrEL12: probe_evidence(310), smcrEL2: probe_evidence(133),
+        smcrEL12: probe_evidence(311), sme2Evidence: probe_evidence(134))
       // q0...q31, FPCR and FPSR are live lane state rather than access
       // control. The old kernel poisons all thirty-two vector registers and
       // both control/status words while access is open; entry records their

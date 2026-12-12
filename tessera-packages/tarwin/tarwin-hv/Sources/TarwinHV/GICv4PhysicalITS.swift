@@ -68,6 +68,164 @@ public protocol GICv4PhysicalCommandQueue {
   mutating func waitForCompletion() -> Bool
 }
 
+/// The register, queue-memory and ordering operations of one physical ITS
+/// command ring. Offsets are architectural byte offsets in the ITS frame.
+///
+/// The implementation owns how MMIO and queue memory are reached. Register
+/// reads must include every architecturally meaningful status bit and must
+/// fail closed when the machine cannot prove a value. A false register-write
+/// result means the write was definitely not accepted; an uncertain posted
+/// write is not a valid implementation of this protocol. Command-memory
+/// writes are little-endian 32-byte command packets. They are not visible to
+/// the ITS merely because they reached memory: `synchronizeCommandMemory`
+/// performs the cache maintenance and architectural barrier needed for every
+/// command written since the preceding synchronization, before the producer
+/// index is updated.
+public protocol GICv4ITSCommandRingInterface {
+  mutating func readRegister(offset: UInt64) -> UInt64?
+  mutating func writeRegister(offset: UInt64, value: UInt64) -> Bool
+  mutating func writeCommand(byteOffset: UInt32, command: ItsCommand) -> Bool
+  mutating func synchronizeCommandMemory() -> Bool
+}
+
+/// A serialized physical ITS command ring implementing
+/// `GICv4PhysicalCommandQueue` over the architectural GITS_CWRITER/GITS_CREADR
+/// producer-consumer mechanism. The architecture-neutral coordinator above
+/// therefore has a production queue implementation rather than only a test
+/// closure, while cache maintenance, MMIO and queue placement stay with the
+/// machine owner through `GICv4ITSCommandRingInterface`.
+///
+/// Construction adopts only an empty, quiescent ring. The machine owner must
+/// already have installed GITS_CBASER for pinned, naturally sized command
+/// memory and must have enabled the ITS for command execution. Sole ownership
+/// is part of the type's contract: no other writer may move GITS_CWRITER.
+/// The producer index is advanced only after every packet and the required
+/// memory-ordering point complete, so a failure before that write is a clean
+/// all-or-none publication failure. Once the index write succeeds the batch
+/// is hardware-visible even if completion evidence is later lost.
+public struct GICv4ITSCommandRing<Interface: GICv4ITSCommandRingInterface>:
+  GICv4PhysicalCommandQueue
+{
+  // Computed because Swift does not permit stored static properties in a
+  // generic type; these remain compile-time architectural constants in use.
+  public static var controlWriterOffset: UInt64 { 0x88 }
+  public static var controlReaderOffset: UInt64 { 0x90 }
+  public static var commandBytes: UInt32 { 32 }
+  public static var maximumQueueBytes: UInt32 { 256 * 4096 }
+
+  private var interface: Interface
+  public let queueBytes: UInt32
+  /// Additional reads permitted after the first completion sample. Zero still
+  /// samples once; the architecture supplies no timeout, so the bound is a
+  /// machine-owner policy rather than hidden unbounded spinning.
+  public let completionPolls: UInt32
+  /// The last producer offset committed to GITS_CWRITER by this owner.
+  public private(set) var writerOffset: UInt32
+
+  private static func validQueueBytes(_ bytes: UInt32) -> Bool {
+    // GITS_CBASER describes command memory in whole 4 KiB pages. Smaller or
+    // misaligned arithmetic may be a useful mathematical ring, but it is not
+    // a queue the architectural register can name.
+    bytes >= 4096 && bytes & 4095 == 0 && bytes <= maximumQueueBytes
+  }
+
+  private static func controlOffset(_ raw: UInt64, queueBytes: UInt32)
+    -> (byteOffset: UInt32, flag: Bool)?
+  {
+    // Bits [19:5] are the byte offset. Bit zero is CREADR.Stalled or
+    // CWRITER.Retry depending on the register; bits [4:1] are reserved in
+    // both. Rejecting reserved or misaligned evidence prevents an error
+    // report from masquerading as forward progress.
+    guard raw & ~UInt64(0xf_ffff) == 0, raw & 0x1e == 0 else { return nil }
+    let offset = UInt32(raw & 0x000f_ffe0)
+    guard offset < queueBytes else { return nil }
+    return (offset, raw & 1 != 0)
+  }
+
+  private static func advanced(_ offset: UInt32, queueBytes: UInt32) -> UInt32 {
+    let next = offset + commandBytes
+    return next == queueBytes ? 0 : next
+  }
+
+  private static func freeBytes(writer: UInt32, reader: UInt32, queueBytes: UInt32) -> UInt32 {
+    if reader > writer { return reader - writer - commandBytes }
+    return queueBytes - writer + reader - commandBytes
+  }
+
+  /// Adopt an empty ring. Equality of the two offsets is the architectural
+  /// empty condition; adopting a nonempty ring would make this owner wait on
+  /// or overwrite commands whose transaction it did not publish.
+  public init?(interface: Interface, queueBytes: UInt32, completionPolls: UInt32) {
+    guard Self.validQueueBytes(queueBytes) else { return nil }
+    self.interface = interface
+    self.queueBytes = queueBytes
+    self.completionPolls = completionPolls
+    writerOffset = 0
+    guard adoptQuiescentRing() else { return nil }
+  }
+
+  /// Re-adopt the ring after the machine owner has reset it and quiesced all
+  /// consumers. This performs the same empty-ring proof as initialization and
+  /// is the ring-side counterpart of coordinator recovery.
+  public mutating func adoptQuiescentRing() -> Bool {
+    guard let rawReader = interface.readRegister(offset: Self.controlReaderOffset),
+      let rawWriter = interface.readRegister(offset: Self.controlWriterOffset),
+      let reader = Self.controlOffset(rawReader, queueBytes: queueBytes),
+      let writer = Self.controlOffset(rawWriter, queueBytes: queueBytes),
+      !reader.flag, !writer.flag, reader.byteOffset == writer.byteOffset
+    else { return false }
+    writerOffset = writer.byteOffset
+    return true
+  }
+
+  /// Publish a batch atomically at the current producer tail. Preflighting
+  /// the circular free space before the first packet write and committing
+  /// only through the final GITS_CWRITER update prevents a full or failing
+  /// queue from exposing a prefix of the batch.
+  public mutating func publish(_ batch: GICv4CommandBatch) -> Bool {
+    guard batch.count != 0 else { return false }
+    guard let rawReader = interface.readRegister(offset: Self.controlReaderOffset),
+      let rawWriter = interface.readRegister(offset: Self.controlWriterOffset),
+      let reader = Self.controlOffset(rawReader, queueBytes: queueBytes),
+      let writer = Self.controlOffset(rawWriter, queueBytes: queueBytes),
+      !writer.flag, writer.byteOffset == writerOffset,
+      !reader.flag,
+      Self.freeBytes(writer: writerOffset, reader: reader.byteOffset, queueBytes: queueBytes)
+        >= UInt32(batch.count) * Self.commandBytes
+    else { return false }
+
+    var tail = writerOffset
+    for index in 0..<Int(batch.count) {
+      guard interface.writeCommand(byteOffset: tail, command: batch.commands[index])
+      else { return false }
+      tail = Self.advanced(tail, queueBytes: queueBytes)
+    }
+    guard interface.synchronizeCommandMemory(),
+      interface.writeRegister(offset: Self.controlWriterOffset, value: UInt64(tail))
+    else { return false }
+    writerOffset = tail
+    return true
+  }
+
+  /// Wait until GITS_CREADR reaches the last committed producer offset.
+  /// Command execution is in queue order, so this also proves every earlier
+  /// command published by this ring. A malformed reader value, the stalled
+  /// flag or exhaustion of the bounded poll leaves completion unknown; the
+  /// coordinator owns the resulting quarantine decision.
+  public mutating func waitForCompletion() -> Bool {
+    var remaining = completionPolls
+    while true {
+      guard let rawReader = interface.readRegister(offset: Self.controlReaderOffset),
+        let reader = Self.controlOffset(rawReader, queueBytes: queueBytes),
+        !reader.flag
+      else { return false }
+      if reader.byteOffset == writerOffset { return true }
+      guard remaining != 0 else { return false }
+      remaining -= 1
+    }
+  }
+}
+
 /// The machine-wide coordinator that mirrors direct-injection state onto the
 /// physical ITS. It owns neither vPE identifiers nor table memory; it owns
 /// command ordering, synchronization and the conservative failure state.
@@ -147,7 +305,7 @@ public struct GICv4DirectInjectionCoordinator<Queue: GICv4PhysicalCommandQueue> 
   public mutating func synchronizeVpeMove(
     _ command: ItsCommand, vpeID: UInt16, doorbell: UInt32
   ) -> Bool {
-    guard doorbell >= 8192,
+    guard doorbell >= 8192 && doorbell <= 0x00ff_ffff,
       command[0] & 0xff == 0x22,
       command[1] >> 32 == UInt64(vpeID),
       command[3] == UInt64(doorbell)

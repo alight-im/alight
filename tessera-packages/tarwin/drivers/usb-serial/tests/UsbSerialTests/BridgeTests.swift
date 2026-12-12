@@ -142,7 +142,7 @@ final class BridgeTests: XCTestCase {
     let registration = try XCTUnwrap(try rig.start())
     XCTAssertEqual(rig.driver.state, .running)
     XCTAssertEqual(rig.events, [.ready(registration)])
-    XCTAssertEqual(registration.sendsBreak, rig.function.sendsBreak)
+    XCTAssertEqual(registration.sendsBreak, rig.driver.function.sendsBreak)
     let first = try XCTUnwrap(rig.driver.lineCoding)
     assertLine(rig.chip, is: first)
     XCTAssertFalse(rig.chip.line.dataTerminalReady)
@@ -197,7 +197,7 @@ final class BridgeTests: XCTestCase {
     // it; the timing and interleaving are BreakTests' subject.
     rig.client.request(.sendBreak(milliseconds: 10, tag: 1000))
     XCTAssertTrue(try rig.run { rig.client.replies[1000] != nil })
-    if rig.function.sendsBreak {
+    if rig.driver.function.sendsBreak {
       XCTAssertEqual(rig.client.replies[1000], .done)
       XCTAssertTrue(rig.chip.line.breaking)
       rig.collect(rig.driver.deadlinePassed())
@@ -549,6 +549,8 @@ final class BridgeTests: XCTestCase {
 
   func testCH340() throws {
     let rig = try BridgeRig(SimulatedCH340())
+    XCTAssertEqual(rig.function.dialect, .ch34x(.unknown))
+    XCTAssertFalse(rig.function.sendsBreak)
     XCTAssertTrue(rig.function.reportsSignals)
     try exercise(
       rig, rates: [50, 110] + common,
@@ -561,6 +563,8 @@ final class BridgeTests: XCTestCase {
     XCTAssertEqual(try rig.set(coding(20), tag: 2001), .unsupported)
     XCTAssertEqual(try rig.set(coding(20_000_000), tag: 2002), .unsupported)
     assertLine(rig.chip, is: coding(19_200))
+    XCTAssertEqual(rig.driver.function.dialect, .ch34x(.full))
+    XCTAssertEqual(Array(rig.chip.vendorRequests.prefix(3)), [0x95, 0x5f, 0xa1])
 
     rig.chip.setInputs(.init(dataSetReady: true))
     XCTAssertTrue(try rig.run { rig.client.signals.count == 1 })
@@ -572,6 +576,68 @@ final class BridgeTests: XCTestCase {
       rig.client.signals,
       [[.dataSetReady], [.dataSetReady, .carrierDetect, .ringIndicator], []])
     rig.assertClean()
+  }
+
+  /// The CH34x subset without a break register is told apart before any
+  /// baud-rate request: its probe stall resolves the limited prescaler,
+  /// rates are encoded with the lower base clock below the fastest
+  /// prescaler, and the port never claims a break it cannot send.
+  func testCH340LimitedPrescalerIsProbedAndNeverClaimedToBreak() throws {
+    let rig = try BridgeRig(SimulatedCH340(limitedPrescaler: true))
+    XCTAssertEqual(rig.function.dialect, .ch34x(.unknown))
+    let registration = try XCTUnwrap(try rig.start())
+    XCTAssertEqual(rig.driver.function.dialect, .ch34x(.limitedPrescaler))
+    XCTAssertFalse(registration.sendsBreak)
+    XCTAssertTrue(registration.reportsSignals)
+    XCTAssertTrue(rig.chip.enabled)
+    assertLine(rig.chip, is: coding(9600))
+    XCTAssertEqual(Array(rig.chip.vendorRequests.prefix(3)), [0x95, 0x5f, 0xa1])
+
+    // These rates have a nearer undivided-clock encoding on the whole
+    // chip. The limited variant cannot use that clock below prescaler
+    // three, so the divisor words are the lower-base-clock encodings.
+    var tag: UInt32 = 1
+    for rate: UInt32 in [110, 38_400, 115_200] {
+      XCTAssertEqual(try rig.set(coding(rate), tag: tag), .done, "\(rate)")
+      assertLine(rig.chip, is: coding(rate))
+      tag += 1
+    }
+    XCTAssertEqual(Array(rig.chip.rateRegisterWrites.suffix(3)), [0x9580, 0x6483, 0xcc83])
+
+    rig.client.request(.sendBreak(milliseconds: 250, tag: 20))
+    XCTAssertTrue(try rig.run { rig.client.replies[20] != nil })
+    XCTAssertEqual(rig.client.replies[20], .unsupported)
+    XCTAssertFalse(rig.chip.line.breaking)
+    XCTAssertEqual(rig.driver.state, .running)
+
+    // Bytes and the interrupt status are unaffected by the missing
+    // break capability.
+    XCTAssertEqual(rig.client.send([1, 2, 3]), 3)
+    XCTAssertTrue(try rig.run { rig.chip.sent.count == 3 })
+    rig.chip.receive([4, 5])
+    XCTAssertTrue(try rig.run { rig.client.received.count == 2 })
+    rig.chip.setInputs(.init(dataSetReady: true, carrier: true))
+    XCTAssertTrue(try rig.run { !rig.client.signals.isEmpty })
+    XCTAssertEqual(rig.client.signals.last, [.dataSetReady, .carrierDetect])
+    rig.assertClean()
+  }
+
+  /// A probe answer that is not the register's two bytes is not variant
+  /// evidence: the function is given up rather than spoken to with a
+  /// guessed clocking.
+  func testCH340ProbeThatDoesNotAnswerIsGivenUp() throws {
+    let rig = try BridgeRig(SimulatedCH340())
+    var first = true
+    rig.chip.tamper = { response in
+      guard first else { return response }
+      first = false
+      return .data([0])
+    }
+    XCTAssertNil(try rig.start())
+    XCTAssertEqual(rig.driver.state, .failed)
+    XCTAssertFalse(rig.chip.enabled)
+    XCTAssertEqual(rig.chip.vendorRequests, [0x95])
+    guard case .failed = rig.events.last else { return XCTFail("\(rig.events)") }
   }
 
   func testPL2303HXN() throws {
@@ -795,7 +861,9 @@ final class BridgeTests: XCTestCase {
       (
         "FT232HP",
         { SimulatedFTDI(highSpeed: true, product: 0x6045, release: 0x3300) }, nil),
-      ("CH340", { SimulatedCH340() }, nil), ("CP210x", { SimulatedCP210x() }, 0),
+      ("CH340", { SimulatedCH340() }, nil),
+      ("CH340 limited", { SimulatedCH340(limitedPrescaler: true) }, nil),
+      ("CP210x", { SimulatedCP210x() }, 0),
       ("CP2105 second port", { SimulatedCP210x(ports: 2) }, 1),
       ("PL2303", { SimulatedPL2303() }, nil),
     ]
@@ -809,7 +877,13 @@ final class BridgeTests: XCTestCase {
       guard case .success = result else { return XCTFail("\(name): \(result)") }
       let endpoint = try XCTUnwrap(bench.endpoint)
       XCTAssertEqual(bench.manager.registered?.family, SerialFamily.familyName)
-      XCTAssertEqual(endpoint.description.sendsBreak, bench.function.sendsBreak, name)
+      let expectedBreak: Bool
+      if let ch34x = bench.bus.device as? SimulatedCH340 {
+        expectedBreak = !ch34x.limitedPrescaler
+      } else {
+        expectedBreak = bench.function.sendsBreak
+      }
+      XCTAssertEqual(endpoint.description.sendsBreak, expectedBreak, name)
       XCTAssertEqual(
         endpoint.description.reportsSignals,
         bench.function.reportsSignals || bench.function.dialect == .cp210x)

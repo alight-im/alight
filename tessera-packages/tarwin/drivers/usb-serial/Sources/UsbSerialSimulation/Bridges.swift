@@ -460,11 +460,22 @@ public final class SimulatedFTDI: SimulatedSerialBridge {
 }
 
 /// A CH340: registers written by vendor requests to the device, and the
-/// input lines on an interrupt endpoint.
+/// input lines on an interrupt endpoint. The limited variant shares the
+/// same identity: it stalls a read of the break register it does not
+/// have, and its prescaler has the undivided clock only at its fastest
+/// setting.
 public final class SimulatedCH340: SimulatedSerialBridge {
   private var statusOwed = false
+  /// The variant with no break register and the limited prescaler.
+  public let limitedPrescaler: Bool
+  /// The divisor-register words the host wrote, oldest first: evidence
+  /// of which prescaler and base clock a rate was encoded with.
+  public private(set) var rateRegisterWrites: [UInt16] = []
+  /// Vendor request numbers the host made, oldest first.
+  public private(set) var vendorRequests: [UInt8] = []
 
-  public init() {
+  public init(limitedPrescaler: Bool = false) {
+    self.limitedPrescaler = limitedPrescaler
     super.init(
       speed: .full,
       configurations: [
@@ -493,11 +504,12 @@ public final class SimulatedCH340: SimulatedSerialBridge {
   }
 
   public override func classRequest(_ setup: SimulatedSetup, _ data: [UInt8]) -> SimulatedResponse? {
-    if stallControlNext > 0 { stallControlNext -= 1; return .stall }
     guard setup.requestType & 0x7f == 0x40 else {
       noteProtocolError("a request that is not a vendor request to the device")
       return .stall
     }
+    vendorRequests.append(setup.request)
+    if stallControlNext > 0 { stallControlNext -= 1; return .stall }
     let input = setup.requestType & 0x80 != 0
     let before = line
     defer { if line != before { lineChanged() } }
@@ -508,11 +520,18 @@ public final class SimulatedCH340: SimulatedSerialBridge {
       enabled = true
       return .ack
     case 0x95 where input:  // Read registers
-      guard setup.value == 0x0706 else {
+      switch setup.value {
+      case 0x0706:
+        return .data([status, 0])
+      case 0x0005:
+        // A chip without the break register stalls the read plainly;
+        // that is how the host tells the variant before bring-up.
+        guard !limitedPrescaler else { return .stall }
+        return .data([line.breaking ? 0 : 1, 0])
+      default:
         noteProtocolError("a read of registers this model of the chip does not have")
         return .stall
       }
-      return .data([status, 0])
     case 0x9a where !input:  // Write two registers: the value names them
       guard enabled else {
         noteProtocolError("a register written before serial mode")
@@ -529,6 +548,11 @@ public final class SimulatedCH340: SimulatedSerialBridge {
           noteProtocolError("a divisor the chip cannot count")
           return .stall
         }
+        guard !limitedPrescaler || prescaler == 3 || undivided == 0 else {
+          noteProtocolError("the undivided clock below the fastest prescaler")
+          return .stall
+        }
+        rateRegisterWrites.append(setup.index)
         line.bitsPerSecond = 48_000_000 / ((1 << UInt32(12 - 3 * prescaler - undivided)) * divisor)
       case 0x2518:
         let control = setup.index
@@ -540,6 +564,7 @@ public final class SimulatedCH340: SimulatedSerialBridge {
         line.stopHalves = control & 0x04 != 0 ? 4 : 2
         line.parity = control & 0x08 == 0 ? 0 : [1, 2, 3, 4][Int(control >> 4 & 3)]
       case 0x1805:
+        guard !limitedPrescaler else { return .stall }
         // The break register below the line control register. Bit 0 of
         // the break register is NBREAK: low, the line is held in the
         // break state until the bit is put back. The transmitter's bit

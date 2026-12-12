@@ -68,6 +68,29 @@ import TarwinArchX64
   #expect(!plain.lass && !plain.fred)
 }
 
+@Test func movdir64bEvidenceIsExactAndIntersectsMachineWide() {
+  func evidence(_ ecx: UInt64) -> X64OptionalMachineFeatureEvidence {
+    X64OptionalMachineFeatureEvidence(
+      cpuid7EBX: 0, cpuid7EDX: 0, cpuid7Subleaf1EAX: 0, cpuid7Subleaf1EDX: 0,
+      xsaveSubleaf0EAX: x64XSaveOrdinaryComponentMask, xsaveSubleaf1EAX: 0,
+      avx10Subleaf0EBX: 0, cpuid7ECX: ecx)
+  }
+
+  let present = evidence(UInt64(1) << 28)
+  let absent = evidence(0)
+  #expect(present.movdir64b)
+  #expect(!absent.movdir64b)
+  #expect(present.intersected(with: present).movdir64b)
+  #expect(!present.intersected(with: absent).movdir64b)
+
+  var one = X64OptionalMachineFeatureSet()
+  #expect(!one.movdir64bOnEveryCPU)
+  one.insert(present)
+  #expect(one.movdir64bOnEveryCPU)
+  one.insert(absent)
+  #expect(!one.movdir64bOnEveryCPU)
+}
+
 @Test func machineWideOptionalEvidenceIsTheExactIntersection() {
   func evidence(
     avx512F: Bool, amxTile: Bool, apx: Bool, lass: Bool, fred: Bool,

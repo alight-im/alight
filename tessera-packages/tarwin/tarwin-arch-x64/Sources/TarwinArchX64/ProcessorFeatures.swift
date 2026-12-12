@@ -195,6 +195,12 @@ public struct X64TargetFeatures: Sendable {
   /// is instruction presence only: frequency, synchronization and conversion
   /// evidence remain time-composition facts.
   public let timestampCounter: Bool
+  /// CPUID.1:ECX[26], the architectural XSAVE/XRSTOR instruction evidence.
+  /// OS enablement through XCR0 remains a separate control transition.
+  public let xsave: Bool
+  /// CPUID.1:EDX[27], the processor self-snoop cache-coherence evidence
+  /// required by Intel TDX host execution.
+  public let selfSnoop: Bool
   /// CPUID.1:EDX[16], the page attribute table. Tarwin's user, kernel and
   /// device leaf encodings rely on exact PAT memory types, so a processor
   /// without the mechanism cannot be admitted as a Tarwin x64 CPU.
@@ -298,6 +304,8 @@ public struct X64TargetFeatures: Sendable {
     invariantCounter = has(23, 1 << 8)
     deadlineTimer = has(10, 1 << 24)
     timestampCounter = has(11, 1 << 4)
+    xsave = has(10, UInt64(1) << 26)
+    selfSnoop = has(11, UInt64(1) << 27)
     pageAttributeTable = has(11, UInt64(1) << 16)
     hasX2APICAndTSC = has(10, 1 << 21) && has(11, (1 << 4) | (1 << 5) | (1 << 9))
 
@@ -451,6 +459,19 @@ public struct X64ProcessorSetFeatures: Sendable {
   public private(set) var vmxMandatoryOnEveryCPU = true
   public private(set) var svmMandatoryOnEveryCPU = true
   public private(set) var commonOptionalFeatures = X64OptionalProcessorFeatures()
+  /// Whether every inserted CPU carries Intel TME architecture evidence. The
+  /// raw accumulator is fail-closed through the publication below because an
+  /// empty machine must never publish TDX prerequisites.
+  public private(set) var totalMemoryEncryptionOnEveryCPU = false
+  /// Whether every inserted CPU carries CPUID.1:EDX[27] self-snoop evidence,
+  /// the cache-coherence evidence required for TDX host execution.
+  public private(set) var selfSnoopOnEveryCPU = false
+  /// Whether every inserted CPU carries CPUID.1:ECX[5] VMX instruction
+  /// evidence. This is intentionally weaker than Tarwin's full VMX guest
+  /// admission closure: TDX uses VMX root operation, while EPT, posted-
+  /// interrupt and unrestricted-guest controls belong to VMX guest admission,
+  /// not to TDX module-host admission.
+  public private(set) var vmxInstructionOnEveryCPU = false
   /// Exact cache-maintenance evidence usable on every inserted CPU, with the
   /// conservative common line interval. Nil means at least one CPU lacks the
   /// architectural baseline or no CPU has been inserted.
@@ -501,6 +522,16 @@ public struct X64ProcessorSetFeatures: Sendable {
       && cpu.hypervisor.mandatoryComplete
     vmxMandatoryOnEveryCPU = vmxMandatoryOnEveryCPU && cpu.hypervisor.vmxMandatory
     svmMandatoryOnEveryCPU = svmMandatoryOnEveryCPU && cpu.hypervisor.svmMandatory
+    if first {
+      totalMemoryEncryptionOnEveryCPU = cpu.target.totalMemoryEncryption
+      selfSnoopOnEveryCPU = cpu.target.selfSnoop
+      vmxInstructionOnEveryCPU = cpu.target.vmx
+    } else {
+      totalMemoryEncryptionOnEveryCPU = totalMemoryEncryptionOnEveryCPU
+        && cpu.target.totalMemoryEncryption
+      selfSnoopOnEveryCPU = selfSnoopOnEveryCPU && cpu.target.selfSnoop
+      vmxInstructionOnEveryCPU = vmxInstructionOnEveryCPU && cpu.target.vmx
+    }
 
     if let widths = cpu.target.addressWidthEvidence.widths {
       if first {
@@ -627,6 +658,19 @@ public struct X64ProcessorSetFeatures: Sendable {
   public var machineWideOptionalMachineFeatures: X64OptionalMachineFeatureEvidence? {
     guard supportsTarwin else { return nil }
     return intersectedOptionalMachineFeatures
+  }
+
+  /// Processor evidence required before a uniform Intel TDX host can execute
+  /// module SEAMCALLs on every online CPU. `supportsTarwin` already proves the
+  /// baseline x64 closure, including XSAVE instructions and validated address
+  /// widths; this adds the TDX-specific uniform-VMX, TME, self-snoop and
+  /// machine-wide MOVDIR64B requirements. Firmware KeyID evidence and module
+  /// metadata remain separate host evidence.
+  @_semantics("tarwin.context.any")
+  public var tdxHostProcessorPrerequisitesOnEveryCPU: Bool {
+    supportsTarwin && vmxInstructionOnEveryCPU && totalMemoryEncryptionOnEveryCPU
+      && selfSnoopOnEveryCPU
+      && (machineWideOptionalMachineFeatures?.movdir64b ?? false)
   }
 
   /// Complete machine-wide APX eager-state hardware closure.

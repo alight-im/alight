@@ -311,6 +311,82 @@ func networkEndpointHandshakeDeliversStreamAndStopsAtOutputAcknowledgement() {
 }
 
 @Test
+func networkEndpointSynAckAdvertisesExactlyTheEthernetFrameMSS() {
+  let harness = EndpointHarness()
+  harness.receive(peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn))
+  #expect(harness.emitted.count == 1)
+  let frame = harness.emitted[0]
+  guard let synack = parseEndpointFrame(frame) else {
+    Issue.record("MSS-bearing SYN+ACK did not parse")
+    return
+  }
+  #expect(synack.tcp.flags == DebugTCPFlag.syn | DebugTCPFlag.ack)
+  #expect(synack.tcp.sequence == 5000)
+  #expect(synack.tcp.acknowledgement == 1001)
+  #expect(synack.tcp.headerBytes == 24)
+  #expect(synack.tcp.payloadBytes == 0)
+  #expect(synack.ipv4.payloadBytes == 24)
+  #expect(synack.payloadOffset == 58)
+  // Kind 2, length 4, value 1460 (0x05b4): the TCP payload capacity of one
+  // unpadded 1514-byte Ethernet frame after exact IPv4 and TCP fixed headers.
+  #expect(Array(frame[54..<58]) == [2, 4, 0x05, 0xb4])
+  #expect(frame.count == 60)
+  #expect(frame[58] == 0)
+  #expect(frame[59] == 0)
+
+  // Retransmission of the synchronizer carries the same negotiated
+  // advertisement byte for byte rather than rewriting options per emission.
+  harness.poll(now: 200)
+  #expect(harness.emitted.count == 2)
+  #expect(harness.emitted[1] == frame)
+}
+
+@Test
+func networkEndpointOnlyTheSynAckCarriesTheMSSOption() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.close(now: 10)
+  guard let fin = parseEndpointFrame(harness.emitted.last ?? []) else {
+    Issue.record("FIN did not parse")
+    return
+  }
+  #expect(fin.tcp.flags & DebugTCPFlag.fin != 0)
+  #expect(fin.tcp.headerBytes == DebugNetworkLayout.tcpHeaderBytes)
+  #expect(fin.ipv4.payloadBytes == DebugNetworkLayout.tcpHeaderBytes)
+}
+
+@Test
+func networkEndpointAcceptsInputExactlyAtItsAdvertisedMSS() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.emitted.removeAll()
+  let payload = [UInt8](repeating: 0xa5, count: 1_460)
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001,
+      flags: DebugTCPFlag.psh | DebugTCPFlag.ack, payload: payload))
+  #expect(harness.received == payload)
+  #expect(harness.endpoint.phase == .established)
+  #expect(harness.emitted.count == 1)
+  guard let acknowledgement = parseEndpointFrame(harness.emitted[0]) else {
+    Issue.record("full-MSS acknowledgement did not parse")
+    return
+  }
+  #expect(acknowledgement.tcp.acknowledgement == UInt32(1001 + 1_460))
+
+  // One byte more is a 1,515-byte Ethernet frame before the FCS and never
+  // reaches TCP parsing. The boundary is exact rather than a truncated or
+  // partially acknowledged input segment.
+  let oversized = [UInt8](repeating: 0x5a, count: 1_461)
+  harness.receive(
+    peerTCPFrame(
+      sequence: UInt32(1001 + 1_460), acknowledgement: 5001,
+      flags: DebugTCPFlag.psh | DebugTCPFlag.ack, payload: oversized))
+  #expect(harness.received == payload)
+  #expect(harness.emitted.count == 1)
+}
+
+@Test
 func networkEndpointResetsClosedPortInputUsingRfc9293Evidence() {
   let harness = EndpointHarness()
   harness.receive(

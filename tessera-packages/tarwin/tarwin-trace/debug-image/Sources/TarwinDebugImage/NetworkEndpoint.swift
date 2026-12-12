@@ -7,9 +7,10 @@
 // evidence, RFC 1191 path-MTU resegmentation of the connection's output,
 // RFC 5961 challenge-acknowledgement hardening, RFC 6298 round-trip
 // measurement with Karn's retransmission exclusion, a bounded retransmission
-// timeout ceiling, the RFC's SYN-loss reinitialization rule and canonical
-// refusal of wire forms the endpoint did not negotiate. The network stack of
-// the stopped kernel is never touched.
+// timeout ceiling, the RFC's SYN-loss reinitialization rule, an exact MSS
+// advertisement in the synchronizing acknowledgement and canonical refusal
+// of wire forms the endpoint did not negotiate. The network stack of the
+// stopped kernel is never touched.
 
 public struct DebugNetworkConfiguration: Sendable, Equatable {
   /// The endpoint's only station identity. It must be a nonzero unicast MAC
@@ -1325,9 +1326,10 @@ public struct DebugNetworkEndpoint: ~Copyable {
 
   /// Parse TCP options far enough to know what was negotiated. Offered
   /// options in a SYN are not interpreted unless this endpoint uses them
-  /// (MSS); because the SYN+ACK carries no options, timestamp, window-scale,
-  /// SACK and every other extension is absent for the connection's life.
-  /// Their later use is therefore refused here instead of being half-read.
+  /// (MSS); because the SYN+ACK carries only this endpoint's MSS
+  /// advertisement, timestamp, window-scale, SACK and every other extension
+  /// is absent for the connection's life. Their later use is therefore
+  /// refused here instead of being half-read.
   private func inspectTCPOptions(
     _ tcp: DebugTCPSegment, byte: (UInt64) -> UInt8, base: UInt64, syn: Bool
   ) -> UInt64? {
@@ -1971,17 +1973,36 @@ public struct DebugNetworkEndpoint: ~Copyable {
       destination: peerMAC, source: configuration.localMAC,
       etherType: DebugEtherType.ipv4
     ) { frame[Int($0)] = $1 }
-    _ = writeDebugTCPHeader(
-      sourcePort: configuration.port, destinationPort: peerPort,
-      sequence: localNext, acknowledgement: peerNext,
-      flags: flags, window: Self.receiveWindow,
-      source: configuration.localIPv4, destination: peerIPv4,
-      payloadBytes: 0, payload: { _ in 0 }
-    ) { frame[Int($0) + 34] = $1 }
+    let synchronizing = flags == (DebugTCPFlag.syn | DebugTCPFlag.ack)
+    let tcpBytes: UInt64
+    if synchronizing {
+      // Advertise exactly the largest TCP payload one unpadded Ethernet
+      // frame can carry to this endpoint. The MSS option is word-aligned by
+      // itself and does not negotiate timestamps, window scaling, SACK or
+      // any other extension.
+      _ = writeDebugTCPSynAckHeader(
+        sourcePort: configuration.port, destinationPort: peerPort,
+        sequence: localNext, acknowledgement: peerNext,
+        window: Self.receiveWindow,
+        source: configuration.localIPv4, destination: peerIPv4,
+        maximumSegmentBytes: UInt16(
+          Self.maximumFrameBytes - Self.tcpHeaderAndIPv4AndEthernetBytes)
+      ) { frame[Int($0) + 34] = $1 }
+      tcpBytes = 24
+    } else {
+      _ = writeDebugTCPHeader(
+        sourcePort: configuration.port, destinationPort: peerPort,
+        sequence: localNext, acknowledgement: peerNext,
+        flags: flags, window: Self.receiveWindow,
+        source: configuration.localIPv4, destination: peerIPv4,
+        payloadBytes: 0, payload: { _ in 0 }
+      ) { frame[Int($0) + 34] = $1 }
+      tcpBytes = DebugNetworkLayout.tcpHeaderBytes
+    }
     _ = writeDebugIPv4Header(
       source: configuration.localIPv4, destination: peerIPv4, proto: 6,
       identification: 0, timeToLive: 64,
-      payloadBytes: DebugNetworkLayout.tcpHeaderBytes
+      payloadBytes: tcpBytes
     ) { frame[Int($0) + 14] = $1 }
   }
 

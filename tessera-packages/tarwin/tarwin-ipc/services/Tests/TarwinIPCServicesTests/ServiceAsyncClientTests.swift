@@ -756,4 +756,215 @@ final class ServiceAsyncClientTests: XCTestCase {
       XCTAssertEqual(table.count, 2)
     }
   }
+
+  private func terminalSuccessPacket(
+    key: UInt64,
+    transaction: UInt64,
+    response: UnsafeMutableRawBufferPointer
+  ) -> PortPacket {
+    let bytes = writeAsyncResponse(into: response, transaction: transaction, ordinal: ordinal())
+    var packet = asyncPacket(bytes: bytes)
+    packet.key = key
+    return packet
+  }
+
+  func testEpochTransitionRetiresOldOperationsWithoutBlockingTheNewEpoch() {
+    withTable(capacity: 3) { table in
+      var channel = ScriptedAsyncChannel()
+      let first = AsyncBufferSet()
+      let second = AsyncBufferSet()
+      let third = AsyncBufferSet()
+      guard let submitted = submitTwoTableOperations(
+        table: &table, channel: &channel, first: first, second: second)
+      else { return XCTFail("the submissions did not enter the table") }
+
+      XCTAssertEqual(
+        table.lifecycle,
+        ServiceAsyncClientLifecycleState(epoch: 1, live: 2, retiring: 0, accepting: true))
+      XCTAssertEqual(
+        table.operationLifecycle(for: submitted.firstKey),
+        ServiceAsyncClientOperationLifecycle(epoch: 1, retiring: false))
+
+      let transition = table.beginEpoch(channel: &channel)
+      XCTAssertEqual(
+        transition,
+        ServiceAsyncClientEpochTransition(
+          epoch: 2, newlyRetiring: 2, retiring: 2,
+          cancellation: ServiceAsyncClientCancellationSweep(
+            live: 2, requests: 2, acceptedOperations: 2, alreadyTerminal: 0, failed: 0)))
+      XCTAssertEqual(channel.cancelKeys, [submitted.firstKey, submitted.secondKey])
+      XCTAssertEqual(table.count, 2)
+      XCTAssertEqual(
+        table.operationLifecycle(for: submitted.firstKey),
+        ServiceAsyncClientOperationLifecycle(epoch: 1, retiring: true))
+      XCTAssertEqual(table.lifecycle.retiring, 2)
+      XCTAssertFalse(table.lifecycle.drained)
+
+      var encoder = AsyncOneByteRequest()
+      let three = table.submit(
+        channel: &channel, ordinal: ordinal(), version: 1, encoder: &encoder,
+        request: third.request, requestHandles: third.requestHandles,
+        response: third.response, responseHandles: third.responseHandles,
+        deadline: 300)
+      guard case .submitted(let thirdKey, let thirdTransaction) = three else {
+        return XCTFail("new-epoch submission failed: \(three)")
+      }
+      XCTAssertEqual(
+        table.operationLifecycle(for: thirdKey),
+        ServiceAsyncClientOperationLifecycle(epoch: 2, retiring: false))
+      XCTAssertEqual(
+        table.lifecycle,
+        ServiceAsyncClientLifecycleState(epoch: 2, live: 3, retiring: 2, accepting: true))
+
+      let firstPacket = terminalSuccessPacket(
+        key: submitted.firstKey, transaction: submitted.firstTransaction,
+        response: first.response)
+      XCTAssertEqual(
+        table.complete(channel: &channel, completion: firstPacket),
+        .completed(
+          key: submitted.firstKey,
+          outcome: .reply(version: 202610, flags: 0, bodyBytes: 8, handles: 0)))
+      XCTAssertEqual(table.lifecycle.live, 2)
+      XCTAssertEqual(table.lifecycle.retiring, 1)
+      XCTAssertNil(table.operationLifecycle(for: submitted.firstKey))
+
+      let thirdPacket = terminalSuccessPacket(
+        key: thirdKey, transaction: thirdTransaction, response: third.response)
+      XCTAssertEqual(
+        table.complete(channel: &channel, completion: thirdPacket),
+        .completed(
+          key: thirdKey,
+          outcome: .reply(version: 202610, flags: 0, bodyBytes: 8, handles: 0)))
+      XCTAssertEqual(table.lifecycle.live, 1)
+      XCTAssertEqual(table.lifecycle.retiring, 1)
+      XCTAssertFalse(table.lifecycle.drained)
+
+      let secondPacket = terminalSuccessPacket(
+        key: submitted.secondKey, transaction: submitted.secondTransaction,
+        response: second.response)
+      XCTAssertEqual(
+        table.complete(channel: &channel, completion: secondPacket),
+        .completed(
+          key: submitted.secondKey,
+          outcome: .reply(version: 202610, flags: 0, bodyBytes: 8, handles: 0)))
+      XCTAssertEqual(
+        table.lifecycle,
+        ServiceAsyncClientLifecycleState(epoch: 2, live: 0, retiring: 0, accepting: true))
+      XCTAssertTrue(table.lifecycle.drained)
+    }
+  }
+
+  func testRepeatedEpochTransitionsRetryOldCancellationsWithoutDoubleCounting() {
+    withTable(capacity: 2) { table in
+      var channel = ScriptedAsyncChannel()
+      let first = AsyncBufferSet()
+      let second = AsyncBufferSet()
+      var firstEncoder = AsyncOneByteRequest()
+      let one = table.submit(
+        channel: &channel, ordinal: ordinal(), version: 1, encoder: &firstEncoder,
+        request: first.request, requestHandles: first.requestHandles,
+        response: first.response, responseHandles: first.responseHandles,
+        deadline: 100)
+      guard case .submitted(let firstKey, _) = one else {
+        return XCTFail("first submission failed: \(one)")
+      }
+
+      let refused = ServiceWireError(code: 3, subsystem: 1, flags: 0, detail: 0)
+      channel.cancelOutcome = .failure(refused)
+      let firstTransition = table.beginEpoch(channel: &channel)
+      XCTAssertEqual(firstTransition?.newlyRetiring, 1)
+      XCTAssertEqual(firstTransition?.cancellation.failed, 1)
+      XCTAssertEqual(table.lifecycle.retiring, 1)
+
+      channel.cancelOutcome = .operations(1)
+      var secondEncoder = AsyncOneByteRequest()
+      let two = table.submit(
+        channel: &channel, ordinal: ordinal(), version: 1, encoder: &secondEncoder,
+        request: second.request, requestHandles: second.requestHandles,
+        response: second.response, responseHandles: second.responseHandles,
+        deadline: 200)
+      guard case .submitted(let secondKey, _) = two else {
+        return XCTFail("second submission failed: \(two)")
+      }
+
+      let secondTransition = table.beginEpoch(channel: &channel)
+      XCTAssertEqual(
+        secondTransition,
+        ServiceAsyncClientEpochTransition(
+          epoch: 3, newlyRetiring: 1, retiring: 2,
+          cancellation: ServiceAsyncClientCancellationSweep(
+            live: 2, requests: 2, acceptedOperations: 2, alreadyTerminal: 0, failed: 0)))
+      XCTAssertEqual(channel.cancelKeys, [firstKey, firstKey, secondKey])
+      XCTAssertEqual(
+        table.operationLifecycle(for: firstKey),
+        ServiceAsyncClientOperationLifecycle(epoch: 1, retiring: true))
+      XCTAssertEqual(
+        table.operationLifecycle(for: secondKey),
+        ServiceAsyncClientOperationLifecycle(epoch: 2, retiring: true))
+    }
+  }
+
+  func testCloseSealsSubmissionsAndDrainsOnlyThroughTerminalCompletions() {
+    withTable(capacity: 2) { table in
+      var channel = ScriptedAsyncChannel()
+      let buffers = AsyncBufferSet()
+      var encoder = AsyncOneByteRequest()
+      let submitted = table.submit(
+        channel: &channel, ordinal: ordinal(), version: 1, encoder: &encoder,
+        request: buffers.request, requestHandles: buffers.requestHandles,
+        response: buffers.response, responseHandles: buffers.responseHandles,
+        deadline: 100)
+      guard case .submitted(let key, let transaction) = submitted else {
+        return XCTFail("submission failed: \(submitted)")
+      }
+
+      let close = table.close(channel: &channel)
+      XCTAssertEqual(
+        close,
+        ServiceAsyncClientCloseTransition(
+          newlyClosed: true, epoch: 2, newlyRetiring: 1, retiring: 1,
+          cancellation: ServiceAsyncClientCancellationSweep(
+            live: 1, requests: 1, acceptedOperations: 1, alreadyTerminal: 0, failed: 0)))
+      XCTAssertEqual(
+        table.lifecycle,
+        ServiceAsyncClientLifecycleState(epoch: 2, live: 1, retiring: 1, accepting: false))
+
+      let callsBeforeCloseSubmission = channel.calls
+      let late = AsyncBufferSet()
+      let refused = table.submit(
+        channel: &channel, ordinal: ordinal(), version: 1, encoder: &encoder,
+        request: late.request, requestHandles: late.requestHandles,
+        response: late.response, responseHandles: late.responseHandles,
+        deadline: 100)
+      XCTAssertEqual(refused, .closed)
+      XCTAssertEqual(channel.calls, callsBeforeCloseSubmission)
+      XCTAssertNil(table.beginEpoch(channel: &channel))
+
+      let retry = table.close(channel: &channel)
+      XCTAssertFalse(retry.newlyClosed)
+      XCTAssertEqual(retry.newlyRetiring, 0)
+      XCTAssertEqual(retry.retiring, 1)
+      XCTAssertEqual(retry.cancellation.live, 1)
+      XCTAssertEqual(channel.cancelKeys, [key, key])
+      XCTAssertEqual(table.count, 1)
+
+      let packet = terminalSuccessPacket(
+        key: key, transaction: transaction, response: buffers.response)
+      XCTAssertEqual(
+        table.complete(channel: &channel, completion: packet),
+        .completed(
+          key: key, outcome: .reply(version: 202610, flags: 0, bodyBytes: 8, handles: 0)))
+      XCTAssertEqual(
+        table.lifecycle,
+        ServiceAsyncClientLifecycleState(epoch: 2, live: 0, retiring: 0, accepting: false))
+      XCTAssertTrue(table.lifecycle.drained)
+
+      let emptyRetry = table.close(channel: &channel)
+      XCTAssertFalse(emptyRetry.newlyClosed)
+      XCTAssertEqual(
+        emptyRetry.cancellation,
+        ServiceAsyncClientCancellationSweep(
+          live: 0, requests: 0, acceptedOperations: 0, alreadyTerminal: 0, failed: 0))
+    }
+  }
 }

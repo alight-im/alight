@@ -160,6 +160,9 @@ public final class UsbSerialDriver {
     /// The latency-timer probe that tells an FT232B whose corrupted
     /// release number is 2.00 from the FT8U232AM that legitimately has it.
     case probeFTDI
+    /// The break-register read that tells a whole CH34x from the
+    /// limited-prescaler variant that has no such register.
+    case probeCH34x
     /// A bridge chip's bring-up, which leaves it with this coding.
     case bringUp(SerialLineCoding)
     case setCoding(SerialLineCoding, tag: UInt32)
@@ -315,6 +318,15 @@ public final class UsbSerialDriver {
       run(
         .probeFTDI,
         [UsbSerialControl(requestType: 0xc0, request: 0x0a, inputLength: 1)])
+    } else if case .ch34x(.unknown) = function.dialect {
+      // The CH34x identities do not say whether the chip has the break
+      // register. Reading that register is the evidence: the variant
+      // without it stalls the read, and that same variant requires the
+      // lower base clock below the fastest prescaler. The decision is
+      // made before version, serial mode or any baud-rate request.
+      run(
+        .probeCH34x,
+        [UsbSerialControl(requestType: 0xc0, request: 0x95, value: 0x0005, inputLength: 2)])
     } else if let requests = function.bringUp(UsbSerialFunction.initialCoding) {
       run(.bringUp(UsbSerialFunction.initialCoding), requests)
     } else {
@@ -604,6 +616,24 @@ public final class UsbSerialDriver {
         return fail(.hardware(0x0a, "the chip's resolved release has no bring-up"), &result)
       }
       run(.bringUp(UsbSerialFunction.initialCoding), requests)
+    case .probeCH34x:
+      let variant: CH34xVariant
+      if ok, completion.transferred == 2 {
+        variant = .full
+      } else if completion.status == .stalled {
+        variant = .limitedPrescaler
+      } else {
+        return fail(.hardware(0x95, "the chip does not answer its break-register probe"), &result)
+      }
+      function = UsbSerialFunction(
+        dialect: .ch34x(variant), controlInterface: function.controlInterface,
+        dataInterface: function.dataInterface, dataSetting: function.dataSetting,
+        notification: function.notification, bulkIn: function.bulkIn, bulkOut: function.bulkOut,
+        capabilities: function.capabilities)
+      guard let requests = function.bringUp(UsbSerialFunction.initialCoding) else {
+        return fail(.hardware(0x95, "the chip's resolved variant has no bring-up"), &result)
+      }
+      run(.bringUp(UsbSerialFunction.initialCoding), requests)
     case .bringUp(let coding):
       guard ok else {
         return fail(
@@ -839,14 +869,15 @@ public final class UsbSerialDriver {
     failures[endpoint.address] = nil
     let pl2303: Bool
     if case .pl2303 = function.dialect { pl2303 = true } else { pl2303 = false }
-    if function.dialect == .ch34x || pl2303 {
+    var ch34x = false
+    if case .ch34x(_) = function.dialect { ch34x = true }
+    if ch34x || pl2303 {
       // Every packet is the chip's status, whole.
       let packet =
         region.read(
           offset: UInt32(UsbSerialLayout.notification),
           count: min(Int(completion.transferred), UsbSerialLayout.notificationBytes)) ?? []
-      let report =
-        function.dialect == .ch34x ? function.ch34xStatus(packet) : function.pl2303Status(packet)
+      let report = ch34x ? function.ch34xStatus(packet) : function.pl2303Status(packet)
       if let report { told(report) }
       return submitIdle()
     }
@@ -1026,7 +1057,7 @@ public final class UsbSerialDriver {
       guard var requests = function.codingRequests(coding, breaking: ftdiBreak) else {
         return answered(tag, .unsupported)
       }
-      if breaking, !ftdiBreak, case .ch34x = function.dialect,
+      if breaking, !ftdiBreak, case .ch34x(_) = function.dialect,
         let hold = function.breakRequests(on: true, coding: coding)
       {
         requests += hold

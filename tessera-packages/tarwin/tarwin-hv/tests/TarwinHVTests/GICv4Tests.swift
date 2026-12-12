@@ -8,7 +8,7 @@ import Testing
   import Darwin
 #endif
 
-private let v41ITS: UInt64 = 1 << 1 | 1 << 40
+private let v41ITS: UInt64 = 1 << 1 | 1 << 19 | 1 << 40
 private let v41RD: UInt64 = 1 << 1 | 1 << 7
 
 private func field(_ c: ItsCommand, _ word: Int, _ high: Int, _ low: Int) -> UInt64 {
@@ -143,6 +143,9 @@ private struct PhysicalITSQueue: GICv4PhysicalCommandQueue {
 
 @Test func directInjectionIsOfferedOnlyOnGICv41() {
   #expect(GICv4Capabilities(itsTyper: v41ITS, redistributorTyper: v41RD, vpeBits: 16) != nil)
+  // A processor-number-target ITS cannot consume these physical-redistributor
+  // command encodings; without PTA the capability must fail closed.
+  #expect(GICv4Capabilities(itsTyper: v41ITS & ~(1 << 19), redistributorTyper: v41RD, vpeBits: 16) == nil)
   // GICv3 only, GICv4.0 (no VMAPP form / no RVPEID), and a mixed machine
   // whose redistributors do not all support it.
   #expect(GICv4Capabilities(itsTyper: 1, redistributorTyper: 0, vpeBits: 16) == nil)
@@ -196,8 +199,8 @@ private struct PhysicalITSQueue: GICv4PhysicalCommandQueue {
 
   let unmap = GICv4Command.unmapVpe(vpe: 7, last: true)
   #expect(field(unmap, 2, 63, 63) == 0 && field(unmap, 1, 47, 32) == 7)
-  #expect(field(unmap, 0, 8, 8) == 0)
-  #expect(field(GICv4Command.unmapVpe(vpe: 7, last: false), 0, 8, 8) == 1)
+  #expect(field(unmap, 0, 8, 8) == 1)
+  #expect(field(GICv4Command.unmapVpe(vpe: 7, last: false), 0, 8, 8) == 0)
 
   let route = try #require(
     GICv4Command.mapInterrupt(device: 0xabcd, event: 5, vpe: 9, intid: 8200))
@@ -205,10 +208,14 @@ private struct PhysicalITSQueue: GICv4PhysicalCommandQueue {
   #expect(field(route, 1, 31, 0) == 5 && field(route, 1, 47, 32) == 9)
   #expect(field(route, 2, 31, 0) == 8200 && field(route, 2, 63, 32) == 1023)
   #expect(GICv4Command.mapInterrupt(device: 1, event: 1, vpe: 1, intid: 100) == nil)
+  #expect(GICv4Command.mapInterrupt(device: 1, event: 1, vpe: 1, intid: 0x0100_0000) == nil)
 
   let move = GICv4Command.moveInterrupt(device: 3, event: 4, vpe: 2)
   #expect(field(move, 0, 7, 0) == 0x21 && field(move, 1, 47, 32) == 2)
-  #expect(field(move, 2, 0, 0) == 0)  // no per-vLPI doorbell
+  // The operand is the v4.1 no-doorbell selector, and bit zero marks that
+  // doorbell field present. Clearing the valid bit would encode a different
+  // command rather than "no doorbell".
+  #expect(field(move, 2, 0, 0) == 1 && field(move, 2, 63, 32) == 1023)
 
   let vmovp = try #require(
     GICv4Command.moveVpe(vpe: 6, redistributor: 0x30_0000, sequence: 3, itsList: 1, doorbell: 8500))
@@ -219,8 +226,10 @@ private struct PhysicalITSQueue: GICv4PhysicalCommandQueue {
 
   #expect(field(GICv4Command.sync(vpe: 5), 1, 47, 32) == 5)
   #expect(field(GICv4Command.invalidateAll(vpe: 5), 0, 7, 0) == 0x2d)
-  let inv = GICv4Command.invalidateRegister(vpe: 5, intid: 8300)
+  let inv = try #require(GICv4Command.invalidateRegister(vpe: 5, intid: 8300))
   #expect(inv >> 63 == 1 && (inv >> 32) & 0xffff == 5 && inv & 0xffff_ffff == 8300)
+  #expect(GICv4Command.invalidateRegister(vpe: 5, intid: 100) == nil)
+  #expect(GICv4Command.invalidateRegister(vpe: 5, intid: 0x0100_0000) == nil)
 }
 
 @Test func vpeIsResidentOnlyWhileItsVcpuRunsAndMovesWithItsThread() throws {

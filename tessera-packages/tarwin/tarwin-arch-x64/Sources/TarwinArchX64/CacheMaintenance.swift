@@ -252,6 +252,23 @@ public func x64ExecuteCacheMaintenance<M: X64CacheMaintenanceMachine>(
   @_extern(c, "tarwin_x64_cache_cldemote") private func cacheCLDemote(_ address: UInt64)
   @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_cache_sfence") private func cacheSFence()
+  @_semantics("tarwin.context.any")
+  @_extern(c, "tarwin_x64_cache_wbinvd") private func cacheWBINVD()
+
+  /// Execute WBINVD on the calling logical processor. This is exact machine
+  /// maintenance, not line maintenance: every dirty line associated with the
+  /// processor is written back and invalidated. It exists for destructive
+  /// architecture transitions such as TDX KeyID conversion and cache-control
+  /// reprogramming. The caller owns serialization, interruptibility and the
+  /// proof that no dirty data may remain in any other processor's cache;
+  /// executing this on one CPU never claims a machine-wide transition by
+  /// itself.
+  // Invariant: the assembly entry is exactly WBINVD. It names no memory
+  // operand, returns no value and touches only architectural cache state.
+  @_semantics("tarwin.context.any")
+  public func x64WriteBackInvalidateLocalCaches() {
+    cacheWBINVD()
+  }
 
   /// The executing CPU's cache-maintenance machine. It carries no state;
   /// translation, ownership and serialization are the caller's composition.

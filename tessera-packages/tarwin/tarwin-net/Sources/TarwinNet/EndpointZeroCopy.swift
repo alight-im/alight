@@ -77,5 +77,15 @@ extension EndpointCallContext {
       header: header, payloadAddress: span.address, payloadBytes: span.length)
   }
 
+  /// Hosted correctness fallback for the packet-view pin primitive (decision
+  /// NET-183). The copy is exactly the kernel-owned header handed to the
+  /// former array contract. Compositions with pinned transmit header memory
+  /// override it and copy the view straight into that memory instead.
+  public func pinTransmitPacket(
+    header: PacketBytes, spans: [(address: UInt64, length: Int)]
+  ) -> TransmitScatterPin? {
+    pinTransmit(header: packetCopy(header), spans: spans)
+  }
+
   public func releaseTransmit(pin: UInt64) {}
 }

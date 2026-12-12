@@ -24,10 +24,17 @@ public struct GICv4Capabilities: Equatable {
   /// identifier width (GICD_TYPER2.VID + 1, or 16 when GICD_TYPER2.VIL is 0).
   public init?(itsTyper: UInt64, redistributorTyper: UInt64, vpeBits: UInt8) {
     let itsVirtual = itsTyper & (1 << 1) != 0  // VLPIS
+    let itsPhysicalTargets = itsTyper & (1 << 19) != 0  // PTA
     let itsV41 = itsTyper & (1 << 40) != 0  // VMAPP
     let rdVirtual = redistributorTyper & (1 << 1) != 0  // VLPIS
     let rdV41 = redistributorTyper & (1 << 7) != 0  // RVPEID
-    guard itsVirtual && itsV41 && rdVirtual && rdV41, vpeBits >= 1 && vpeBits <= 16 else {
+    // This composition's command encoders carry redistributor base-address
+    // targets. A PTA=0 ITS instead expects processor numbers in a narrower
+    // field, so offering direct injection there would emit target bytes the
+    // silicon cannot interpret as the intended CPU.
+    guard itsVirtual && itsPhysicalTargets && itsV41 && rdVirtual && rdV41,
+      vpeBits >= 1 && vpeBits <= 16
+    else {
       return nil
     }
     self.vpeBits = vpeBits
@@ -82,6 +89,11 @@ public enum GICv4Command {
   /// "No doorbell": v4.1 uses the vPE's default doorbell, not one per vLPI.
   public static let noDoorbell: UInt32 = 1023
 
+  /// Architectural LPIs occupy the twenty-four-bit INTID space from 8192.
+  /// Higher UInt32 values are reserved INTID encodings, never doorbells or
+  /// vLPI numbers the physical ITS can be commanded to use.
+  private static func validLpi(_ id: UInt32) -> Bool { id >= 8192 && id <= 0x00ff_ffff }
+
   private static func command(_ opcode: UInt64) -> ItsCommand { [opcode, 0, 0, 0] }
 
   /// Map a vPE: its pending table, its configuration table, the
@@ -93,7 +105,7 @@ public enum GICv4Command {
   ) -> ItsCommand? {
     guard pendingTable & 0xffff == 0, configurationTable & 0xffff == 0,
       redistributor & 0xffff == 0, pendingTable >> 52 == 0, configurationTable >> 52 == 0,
-      redistributor >> 52 == 0, tableBits >= 14 && tableBits <= 32, doorbell >= 8192
+      redistributor >> 52 == 0, tableBits >= 14 && tableBits <= 32, validLpi(doorbell)
     else { return nil }
     var c = command(0x29)
     c[0] |= configurationTable | 1 << 8 | (pendingTableZeroed ? 1 << 9 : 0)
@@ -103,11 +115,12 @@ public enum GICv4Command {
     return c
   }
 
-  /// Unmap a vPE. `last` says no other ITS still maps it, so the
-  /// redistributor may drop its tables.
+  /// Unmap a vPE. `last` says no other ITS still maps it, so bit eight is
+  /// the architectural final-deallocation transition and the redistributor
+  /// may drop its tables. Unmapping only one sharing ITS leaves that bit clear.
   public static func unmapVpe(vpe: UInt16, last: Bool) -> ItsCommand {
     var c = command(0x29)
-    c[0] |= last ? 0 : 1 << 8
+    c[0] |= last ? 1 << 8 : 0
     c[1] = UInt64(vpe) << 32
     return c
   }
@@ -116,7 +129,7 @@ public enum GICv4Command {
   public static func mapInterrupt(device: UInt32, event: UInt32, vpe: UInt16, intid: UInt32)
     -> ItsCommand?
   {
-    guard intid >= 8192 else { return nil }
+    guard validLpi(intid) else { return nil }
     var c = command(0x2a)
     c[0] |= UInt64(device) << 32
     c[1] = UInt64(vpe) << 32 | UInt64(event)
@@ -129,7 +142,10 @@ public enum GICv4Command {
     var c = command(0x21)
     c[0] |= UInt64(device) << 32
     c[1] = UInt64(vpe) << 32 | UInt64(event)
-    c[2] = UInt64(noDoorbell) << 32
+    // Bit zero is the doorbell-field-valid bit. In the v4.1 form the field
+    // itself is the architectural no-doorbell selector, but it must still be
+    // marked present; a zero bit instead describes an absent doorbell operand.
+    c[2] = UInt64(noDoorbell) << 32 | 1
     return c
   }
 
@@ -145,7 +161,7 @@ public enum GICv4Command {
   public static func moveVpe(
     vpe: UInt16, redistributor: UInt64, sequence: UInt16, itsList: UInt16, doorbell: UInt32
   ) -> ItsCommand? {
-    guard redistributor & 0xffff == 0, redistributor >> 52 == 0, doorbell >= 8192 else {
+    guard redistributor & 0xffff == 0, redistributor >> 52 == 0, validLpi(doorbell) else {
       return nil
     }
     var c = command(0x22)
@@ -172,8 +188,9 @@ public enum GICv4Command {
 
   /// GICR_INVLPIR value reloading one vLPI's configuration after the guest
   /// changed its priority or enable in its own property table.
-  public static func invalidateRegister(vpe: UInt16, intid: UInt32) -> UInt64 {
-    1 << 63 | UInt64(vpe) << 32 | UInt64(intid)
+  public static func invalidateRegister(vpe: UInt16, intid: UInt32) -> UInt64? {
+    guard validLpi(intid) else { return nil }
+    return 1 << 63 | UInt64(vpe) << 32 | UInt64(intid)
   }
 }
 

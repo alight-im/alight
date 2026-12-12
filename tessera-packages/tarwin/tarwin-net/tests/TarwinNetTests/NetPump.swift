@@ -525,6 +525,32 @@ final class NetPumpUdpTests: XCTestCase {
     XCTAssertTrue(shortSink.packets.isEmpty)
   }
 
+  func testReferencedDatagramHeaderUsesFixedUdpScratch() {
+    let payload = [UInt8](repeating: 0x5a, count: 100)
+    let exact = NetPump(capacity: 4, udpSegmentationBytes: 28)
+    var header: [UInt8] = []
+    let written = exact.writeDatagramHeader(
+      route(), payloadBytes: payload.count,
+      payloadChecksum: sumBytes(payload, 0, payload.count, 0), checksumOffload: false
+    ) { header = packetCopy($0) }
+    XCTAssertEqual(written, .written)
+    XCTAssertEqual(header.count, 28)
+    XCTAssertEqual(word(header, 24), UInt32(8 + payload.count))
+    guard case .accepted(let decoded) = decodeUdp(header + payload) else {
+      return XCTFail("fixed-scratch referenced header does not decode with its payload")
+    }
+    XCTAssertEqual(decoded.length, payload.count)
+    XCTAssertEqual(decoded.destinationPort, 9)
+
+    let short = NetPump(capacity: 4, udpSegmentationBytes: 27)
+    var shortCalls = 0
+    let refused = short.writeDatagramHeader(
+      route(), payloadBytes: payload.count, payloadChecksum: 0, checksumOffload: false
+    ) { _ in shortCalls += 1 }
+    XCTAssertEqual(refused, .noRoom)
+    XCTAssertEqual(shortCalls, 0)
+  }
+
   func testDatagramRateSpacesDeparturesAcrossSends() {
     let pump = NetPump(capacity: 4)
     pump.setDatagramRate(
