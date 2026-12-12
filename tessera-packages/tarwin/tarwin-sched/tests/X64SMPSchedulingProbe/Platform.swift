@@ -14,6 +14,7 @@
 import KCore
 import TarwinArchX64
 import TarwinSched
+import TarwinSchedPorts
 import TarwinTime
 
 @_extern(c, "probe_unexpected") func reportUnexpected(_ vector: UInt64, _ rip: UInt64)
@@ -64,6 +65,375 @@ func platformSpinHint() { x64SpinPause() }
 /// the instruction before the HLT, which takes effect only after it, so an
 /// interrupt that is already pending ends the wait.
 func platformWaitForInterrupt() { idleWait() }
+
+// The whole-machine x64 idle composition used by the scheduler probe. Every
+// array is pinned in the arena before a secondary CPU starts. Each CPU
+// probes its own MONITOR/MWAIT CPUID evidence as it comes up; the boot CPU
+// finishes the parallel tables and publishes the composition once with a
+// release store. Before that publication, and on a machine whose processors
+// do not enumerate two distinct usable MWAIT states, the probe keeps its
+// interrupt-only HLT boundary rather than mistaking emulation limits for a
+// scheduler result.
+let x64KernelIdleRowCount = 3
+// Composition outcomes reported in `idle.x64.composition.state`: nothing
+// decided, published, no distinct MWAIT pair, malformed parallel machine
+// storage, heterogeneous timer retention, or a refused per-CPU table.
+let x64IdleCompositionUndecided: UInt64 = 0
+let x64IdleCompositionPublished: UInt64 = 1
+let x64IdleCompositionNoMonitorPair: UInt64 = 2
+let x64IdleCompositionMalformed: UInt64 = 3
+let x64IdleCompositionHeterogeneousRetention: UInt64 = 4
+let x64IdleCompositionTableRefused: UInt64 = 5
+nonisolated(unsafe) var x64IdleCapabilitiesAddress: UInt = 0
+nonisolated(unsafe) var x64IdleRetentionsAddress: UInt = 0
+nonisolated(unsafe) var x64IdleEntriesAddress: UInt = 0
+nonisolated(unsafe) var x64IdleOutputsAddress: UInt = 0
+nonisolated(unsafe) var x64IdleTablesAddress: UInt = 0
+nonisolated(unsafe) var x64IdleWordsAddress: UInt = 0
+nonisolated(unsafe) var x64IdleObservationsAddress: UInt = 0
+nonisolated(unsafe) var x64IdleCompositionAddress: UInt = 0
+nonisolated(unsafe) var x64IdlePublicationAddress: UInt = 0
+nonisolated(unsafe) var x64IdleCompositionState: UInt64 = x64IdleCompositionUndecided
+nonisolated(unsafe) var x64IdlePrepares = InlineArray<4, UInt64>(repeating: 0)
+nonisolated(unsafe) var x64IdlePublishCalls = InlineArray<4, UInt64>(repeating: 0)
+nonisolated(unsafe) var x64IdlePublishSignals = InlineArray<4, UInt64>(repeating: 0)
+nonisolated(unsafe) var x64IdleComposedEntries = InlineArray<4, UInt64>(repeating: 0)
+nonisolated(unsafe) var x64IdleMonitorWaits = InlineArray<4, UInt64>(repeating: 0)
+nonisolated(unsafe) var x64IdleMonitorSignalWakes = InlineArray<4, UInt64>(repeating: 0)
+nonisolated(unsafe) var x64IdleHaltWaits = InlineArray<4, UInt64>(repeating: 0)
+nonisolated(unsafe) var x64IdleFallbackWaits = InlineArray<4, UInt64>(repeating: 0)
+
+// Invariant: the addresses above name complete pinned arena arrays of
+// `cpuCount` elements after `platformInitializeKernelIdle`; no element is
+// read through these helpers before the owner initialized it.
+func x64IdleCapabilities() -> UnsafeMutableBufferPointer<X64MonitorWaitCapabilities> {
+  let base = unsafe UnsafeMutablePointer<X64MonitorWaitCapabilities>(
+    bitPattern: x64IdleCapabilitiesAddress)!
+  return unsafe UnsafeMutableBufferPointer(start: base, count: cpuCount)
+}
+
+func x64IdleRetentions() -> UnsafeMutableBufferPointer<X64IdleRetention> {
+  let base = unsafe UnsafeMutablePointer<X64IdleRetention>(bitPattern: x64IdleRetentionsAddress)!
+  return unsafe UnsafeMutableBufferPointer(start: base, count: cpuCount)
+}
+
+/// Probe the idle evidence of the CPU executing this call. CPUID is a
+/// per-CPU fact; storing the boot CPU's answer for another processor would
+/// silently borrow hardware evidence the composition explicitly rejects.
+// Invariant: `cpu` is bounded before the pinned parallel cells are written.
+func x64ProbeKernelIdleEvidence(on cpu: Int) {
+  guard cpu >= 0, cpu < cpuCount,
+    x64IdleCapabilitiesAddress != 0, x64IdleRetentionsAddress != 0
+  else { return }
+  let highestBasic = cpuid(0, 0, 0)
+  let powerLeaf = highestBasic >= 6 ? cpuid(6, 0, 0) : 0
+  let highestExtended = cpuid(0x8000_0000, 0, 0)
+  let invariantLeaf = highestExtended >= 0x8000_0007 ? cpuid(0x8000_0007, 0, 3) : 0
+  unsafe x64IdleCapabilities()[cpu] = x64ProbeMonitorWait()
+  unsafe x64IdleRetentions()[cpu] = X64IdleRetention(
+    cpuid6EAX: powerLeaf, cpuid80000007EDX: invariantLeaf)
+}
+
+/// Reserve and initialize the fixed storage of the composition. Nothing is
+/// published here because three processors have not yet probed their own
+/// evidence; readers use the atomic publication word, never these addresses
+/// directly.
+func platformInitializeKernelIdle() {
+  let capabilities = reserve(X64MonitorWaitCapabilities.self, cpuCount)
+  unsafe capabilities.initialize(
+    repeating: X64MonitorWaitCapabilities(
+      cpuid1ECX: 0, leaf5: (eax: 0, ebx: 0, ecx: 0, edx: 0)),
+    count: cpuCount)
+  x64IdleCapabilitiesAddress = UInt(bitPattern: capabilities)
+
+  let retentions = reserve(X64IdleRetention.self, cpuCount)
+  unsafe retentions.initialize(
+    repeating: X64IdleRetention(cpuid6EAX: 0, cpuid80000007EDX: 0), count: cpuCount)
+  x64IdleRetentionsAddress = UInt(bitPattern: retentions)
+
+  let entries = reserve(X64SchedulerIdleState.self, cpuCount * x64KernelIdleRowCount)
+  let states = probeIdleStates()
+  for index in 0..<(cpuCount * x64KernelIdleRowCount) {
+    unsafe (entries + index).initialize(
+      to: X64SchedulerIdleState(scheduler: states[0], kind: .halt))
+  }
+  x64IdleEntriesAddress = UInt(bitPattern: entries)
+
+  let outputs = reserve(IdleState.self, cpuCount * x64KernelIdleRowCount)
+  unsafe outputs.initialize(repeating: states[0], count: cpuCount * x64KernelIdleRowCount)
+  x64IdleOutputsAddress = UInt(bitPattern: outputs)
+
+  let tables = reserve(X64SchedulerIdleTable.self, cpuCount)
+  x64IdleTablesAddress = UInt(bitPattern: tables)
+
+  let words = reserve(X64IdleWakeWord?.self, cpuCount)
+  unsafe words.initialize(repeating: nil, count: cpuCount)
+  x64IdleWordsAddress = UInt(bitPattern: words)
+
+  let observations = reserve(X64SchedulerIdleObservation.self, cpuCount)
+  unsafe observations.initialize(repeating: X64SchedulerIdleObservation(), count: cpuCount)
+  x64IdleObservationsAddress = UInt(bitPattern: observations)
+
+  let composition = reserve(X64KernelIdleComposition.self, 1)
+  x64IdleCompositionAddress = UInt(bitPattern: composition)
+  let publication = reserve(KernelAtomicUInt64.self, 1)
+  unsafe publication.initialize(to: KernelAtomicUInt64(0))
+  x64IdlePublicationAddress = UInt(bitPattern: publication)
+
+  // CPU zero is already running when the arena storage appears; secondary
+  // CPUs probe themselves in `bringUp` before their arrival is published.
+  x64ProbeKernelIdleEvidence(on: platformCurrentCPU())
+}
+
+/// The two distinct MONITOR/MWAIT rows this CPU can enter, or nil when its
+/// enumeration has only C1 sub-state zero. The shallow row is always C1;
+/// the deep row is the deepest enumerated hint. Interrupts are held pending
+/// where the processor enumerates that extension, which lets the idle loop
+/// re-examine scheduler state before any handler runs.
+func x64KernelIdleMonitorPair(
+  _ capabilities: X64MonitorWaitCapabilities
+) -> (shallow: X64IdleHint, deep: X64IdleHint, delivery: X64IdleInterruptDelivery)? {
+  let delivery: X64IdleInterruptDelivery = capabilities.interruptBreak ? .heldPending : .taken
+  let shallow = X64IdleHint.c1
+  guard capabilities.admits(shallow, delivery: delivery) else { return nil }
+  var deepest: X64IdleHint? = nil
+  var cState = 1
+  while cState <= 7 {
+    let subStates = capabilities.subStateCount(cState: cState)
+    var subState = 0
+    while subState < subStates {
+      if let hint = X64IdleHint(cState: cState, subState: subState),
+        hint != shallow, capabilities.admits(hint, delivery: delivery)
+      {
+        deepest = hint
+      }
+      subState &+= 1
+    }
+    cState &+= 1
+  }
+  guard let deep = deepest else { return nil }
+  return (shallow: shallow, deep: deep, delivery: delivery)
+}
+
+/// Build and publish the fixed composition once every CPU has arrived. A
+/// machine without two distinct MWAIT rows keeps the legacy HLT boundary;
+/// that is hardware evidence, not a table silently filtered after boot.
+func platformFinishKernelIdle() {
+  guard x64IdleCapabilitiesAddress != 0, x64IdleRetentionsAddress != 0,
+    x64IdleEntriesAddress != 0, x64IdleOutputsAddress != 0,
+    x64IdleTablesAddress != 0, x64IdleWordsAddress != 0,
+    x64IdleObservationsAddress != 0, x64IdleCompositionAddress != 0,
+    x64IdlePublicationAddress != 0
+  else { return }
+
+  // Re-probe the boot CPU at the serialization point so every cell is
+  // written after the final CPU's arrival, in the same machine state.
+  x64ProbeKernelIdleEvidence(on: platformCurrentCPU())
+  let capabilities = unsafe x64IdleCapabilities()
+  let retentions = unsafe x64IdleRetentions()
+  let machineRetention = unsafe retentions[0]
+  for cpu in 1..<cpuCount {
+    guard unsafe retentions[cpu] == machineRetention else {
+      x64IdleCompositionState = x64IdleCompositionHeterogeneousRetention
+      return
+    }
+  }
+
+  let capabilityView = unsafe UnsafeBufferPointer(
+    start: capabilities.baseAddress, count: capabilities.count)
+  guard
+    let uniformBlock = unsafe x64KernelIdleUniformWakeBlockBytes(capabilityView),
+    let wakeBytes = unsafe x64KernelIdleWakeStorageBytes(capabilities: capabilityView)
+  else {
+    x64IdleCompositionState = x64IdleCompositionMalformed
+    return
+  }
+
+  let wakeStorage: UnsafeMutableRawBufferPointer
+  if uniformBlock == 0 {
+    wakeStorage = unsafe UnsafeMutableRawBufferPointer(start: nil, count: 0)
+  } else {
+    let storage = reserveAlignedBytes(wakeBytes, alignment: UInt64(uniformBlock))
+    wakeStorage = unsafe UnsafeMutableRawBufferPointer(start: storage, count: wakeBytes)
+  }
+  let wordBase = unsafe UnsafeMutablePointer<X64IdleWakeWord?>(bitPattern: x64IdleWordsAddress)!
+  let words = unsafe UnsafeMutableBufferPointer(start: wordBase, count: cpuCount)
+  guard unsafe x64BuildKernelIdleWakeWords(
+    capabilities: capabilityView, storage: wakeStorage, into: words)
+  else {
+    x64IdleCompositionState = x64IdleCompositionMalformed
+    return
+  }
+
+  let entriesBase = unsafe UnsafeMutablePointer<X64SchedulerIdleState>(
+    bitPattern: x64IdleEntriesAddress)!
+  let outputsBase = unsafe UnsafeMutablePointer<IdleState>(bitPattern: x64IdleOutputsAddress)!
+  let tablesBase = unsafe UnsafeMutablePointer<X64SchedulerIdleTable>(
+    bitPattern: x64IdleTablesAddress)!
+  let states = probeIdleStates()
+  for cpu in 0..<cpuCount {
+    let cpuCapabilities = unsafe capabilities[cpu]
+    guard let pair = x64KernelIdleMonitorPair(cpuCapabilities) else {
+      x64IdleCompositionState = x64IdleCompositionNoMonitorPair
+      return
+    }
+    let entries = unsafe entriesBase.advanced(by: cpu * x64KernelIdleRowCount)
+    unsafe entries.pointee = X64SchedulerIdleState(scheduler: states[0], kind: .halt)
+    unsafe entries.advanced(by: 1).pointee = X64SchedulerIdleState(
+      scheduler: states[1], kind: .monitor(pair.shallow, pair.delivery))
+    unsafe entries.advanced(by: 2).pointee = X64SchedulerIdleState(
+      scheduler: states[2], kind: .monitor(pair.deep, pair.delivery))
+    let entryBuffer = unsafe UnsafeBufferPointer(start: entries, count: x64KernelIdleRowCount)
+    let outputs = unsafe outputsBase.advanced(by: cpu * x64KernelIdleRowCount)
+    let outputBuffer = unsafe UnsafeMutableBufferPointer(
+      start: outputs, count: x64KernelIdleRowCount)
+    guard
+      let table = unsafe X64SchedulerIdleTable(
+        entries: entryBuffer, into: outputBuffer, capabilities: cpuCapabilities)
+    else {
+      x64IdleCompositionState = x64IdleCompositionTableRefused
+      return
+    }
+    unsafe tablesBase.advanced(by: cpu).initialize(to: table)
+  }
+
+  let tables = unsafe UnsafeBufferPointer(start: tablesBase, count: cpuCount)
+  let wakeWords = unsafe UnsafeBufferPointer(start: wordBase, count: cpuCount)
+  let observationBase = unsafe UnsafeMutablePointer<X64SchedulerIdleObservation>(
+    bitPattern: x64IdleObservationsAddress)!
+  let observations = unsafe UnsafeMutableBufferPointer(start: observationBase, count: cpuCount)
+  // The scheduler CPU descriptions of this probe mark sibling leakage as a
+  // machine property, so idle entry overwrites the CPU buffers as the
+  // architecture port defines for that evidence.
+  guard
+    let composition = unsafe X64KernelIdleComposition(
+      tables: tables, wakeWords: wakeWords, observations: observations,
+      capabilities: capabilityView, retention: machineRetention, clearBuffers: true)
+  else {
+    x64IdleCompositionState = x64IdleCompositionMalformed
+    return
+  }
+  let storage = unsafe UnsafeMutablePointer<X64KernelIdleComposition>(
+    bitPattern: x64IdleCompositionAddress)!
+  unsafe storage.initialize(to: composition)
+  let publication = unsafe UnsafeMutablePointer<KernelAtomicUInt64>(
+    bitPattern: x64IdlePublicationAddress)!
+  unsafe publication.pointee.storeRelease(UInt64(UInt(bitPattern: storage)))
+  x64IdleCompositionState = x64IdleCompositionPublished
+}
+
+/// The published composition, with acquire ordering matching the boot CPU's
+/// release publication. Nil before publication or when the machine cannot
+/// use MONITOR/MWAIT rows.
+func x64PublishedKernelIdleComposition() -> X64KernelIdleComposition? {
+  guard x64IdlePublicationAddress != 0 else { return nil }
+  let publication = unsafe UnsafeMutablePointer<KernelAtomicUInt64>(
+    bitPattern: x64IdlePublicationAddress)!
+  let address = unsafe publication.pointee.loadAcquire()
+  guard address != 0,
+    let composition = unsafe UnsafePointer<X64KernelIdleComposition>(bitPattern: UInt(address))
+  else { return nil }
+  return unsafe composition.pointee
+}
+
+func platformPrepareIdleWait(on cpu: Int) {
+  guard let composition = x64PublishedKernelIdleComposition() else { return }
+  if cpu >= 0, cpu < cpuCount { x64IdlePrepares[cpu] &+= 1 }
+  composition.prepareWait(on: cpu)
+}
+
+func platformPublishThreadWork(to cpu: Int) {
+  guard let composition = x64PublishedKernelIdleComposition() else { return }
+  let publisher = platformCurrentCPU()
+  if publisher >= 0, publisher < cpuCount {
+    x64IdlePublishCalls[publisher] &+= 1
+    if composition.signalWork(on: cpu) { x64IdlePublishSignals[publisher] &+= 1 }
+  } else {
+    _ = composition.signalWork(on: cpu)
+  }
+}
+
+func platformIdleStates(on cpu: Int) -> UnsafeBufferPointer<IdleState> {
+  guard let composition = x64PublishedKernelIdleComposition(),
+    let table = composition.table(on: cpu)
+  else { return probeIdleStates() }
+  return table.idleStates
+}
+
+/// Enter the governor-selected state through the composed per-CPU lane.
+/// The exact outcome is evidence only: every outcome already means the CPU
+/// ran again, whether the wait was MWAIT or the architectural HLT fallback.
+func platformEnterIdle(plan: IdleGovernorPlan) {
+  guard let composition = x64PublishedKernelIdleComposition() else {
+    platformWaitForInterrupt()
+    return
+  }
+  let cpu = platformCurrentCPU()
+  if cpu < 0 || cpu >= cpuCount {
+    platformWaitForInterrupt()
+    return
+  }
+  x64IdleComposedEntries[cpu] &+= 1
+  guard let outcome = composition.enter(plan: plan, on: cpu) else {
+    platformWaitForInterrupt()
+    return
+  }
+  switch outcome {
+  case .monitorWoke(_, let signalled):
+    x64IdleMonitorWaits[cpu] &+= 1
+    if signalled { x64IdleMonitorSignalWakes[cpu] &+= 1 }
+  case .haltWoke:
+    x64IdleHaltWaits[cpu] &+= 1
+  case .portWoke:
+    // The probe never makes a port row; keep this impossible outcome out of
+    // the MONITOR/MWAIT evidence.
+    x64IdleFallbackWaits[cpu] &+= 1
+  case .monitorRefusedFallback, .portRefusedFallback, .timerUnsafeFallback,
+    .missingStateFallback:
+    x64IdleFallbackWaits[cpu] &+= 1
+  }
+}
+
+func platformNoteKernelIdle() {
+  var prepares: UInt64 = 0
+  var calls: UInt64 = 0
+  var signals: UInt64 = 0
+  var entries: UInt64 = 0
+  var monitorWaits: UInt64 = 0
+  var signalWakes: UInt64 = 0
+  var haltWaits: UInt64 = 0
+  var fallbackWaits: UInt64 = 0
+  for cpu in 0..<cpuCount {
+    prepares &+= x64IdlePrepares[cpu]
+    calls &+= x64IdlePublishCalls[cpu]
+    signals &+= x64IdlePublishSignals[cpu]
+    entries &+= x64IdleComposedEntries[cpu]
+    monitorWaits &+= x64IdleMonitorWaits[cpu]
+    signalWakes &+= x64IdleMonitorSignalWakes[cpu]
+    haltWaits &+= x64IdleHaltWaits[cpu]
+    fallbackWaits &+= x64IdleFallbackWaits[cpu]
+  }
+  // A published composition is not decoration: the SMP scenarios must have
+  // prepared and entered it, at least one governed C1/deeper row must have
+  // used MWAIT, and cross-processor scheduler work must have advanced a
+  // monitored word. Otherwise the wiring compiled but was not exercised.
+  if x64IdleCompositionState == x64IdleCompositionPublished {
+    guard prepares != 0 else { fail(0xc8) }
+    guard entries != 0 else { fail(0xc9) }
+    guard monitorWaits != 0 else { fail(0xca) }
+    guard calls != 0 else { fail(0xcb) }
+    guard signals != 0 else { fail(0xcc) }
+  }
+  note("idle.x64.composition.state", x64IdleCompositionState)
+  note("idle.x64.prepares", prepares)
+  note("idle.x64.wake-word.calls", calls)
+  note("idle.x64.wake-word.signals", signals)
+  note("idle.x64.composed.entries", entries)
+  note("idle.x64.monitor.waits", monitorWaits)
+  note("idle.x64.monitor.signal-wakes", signalWakes)
+  note("idle.x64.halt.waits", haltWaits)
+  note("idle.x64.fallback.waits", fallbackWaits)
+}
 
 // Invariant: `bringUp` installs the CPU's block, 512 bytes reserved by
 // Boot.S, as its per-CPU base before anything asks, and stores the number
@@ -300,6 +670,7 @@ func bringUp(_ cpu: Int) -> UInt64 {
     cpuid(0x4000_0000, 0, 3) == 0x4d, cpuid(kvmFeatureLeaf, 0, 0) & kvmStealTimeFeature != 0
   else { return 0x0e }
   x64WriteMSR(kvmStealTimeMSR, stealPhysicalAddress(UInt64(cpu)) | 1)
+  x64ProbeKernelIdleEvidence(on: cpu)
   return 0
 }
 

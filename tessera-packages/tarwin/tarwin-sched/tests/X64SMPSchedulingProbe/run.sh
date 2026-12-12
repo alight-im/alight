@@ -7,6 +7,8 @@
 #
 # QEMU's emulated CPUs have no TSC-deadline timer, so the run needs hardware
 # virtualization; without it nothing is executed and the script exits 77.
+# `cpu-pm` lets KVM pass MONITOR/MWAIT through on a host that has it; where
+# it does not, the probe's exact idle evidence falls back to the HLT path.
 # Time is then the host's, not counted in instructions as in the aarch64 and
 # rv64 runs, and the four CPUs are four host threads the host may take off
 # its processors. The probe prints how long that was (`host.stolen.ns`).
@@ -32,7 +34,7 @@ boot() { # the -cpu argument; leaves QEMU's exit status in $status
   status=0
   : >"$out/uart"
   timeout 180s qemu-system-x86_64 \
-    -accel kvm -cpu "$1" -smp 4 -m 256 -display none -nodefaults \
+    -accel kvm -cpu "$1" -overcommit cpu-pm=on -smp 4 -m 256 -display none -nodefaults \
     -monitor none -no-reboot -machine q35 \
     -device isa-debug-exit,iobase=0xf4,iosize=0x04 \
     -serial "file:$out/uart" \
@@ -97,4 +99,8 @@ if [ "$status" -ne 33 ]; then
 fi
 grep -Fx 'X64-SMP-SCHEDULING' "$out/uart" >/dev/null
 
-echo "x64 multiprocessor scheduling: threads ran under the scheduler on four CPUs"
+if grep -Fx 'idle.x64.composition.state=1' "$out/uart" >/dev/null; then
+  echo "x64 multiprocessor scheduling: threads ran under the scheduler on four CPUs with composed MONITOR/MWAIT idle"
+else
+  echo "x64 multiprocessor scheduling: threads ran under the scheduler on four CPUs with interrupt-only idle"
+fi

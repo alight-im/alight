@@ -41,6 +41,17 @@ func platformEnableInterrupts() { armRestoreArchitectedExceptionMask(0) }
 func platformWaitForInterrupt() { armWaitForInterrupt() }
 func platformSpinHint() { armSpinPause() }
 
+// WFI ends on the reschedule interrupt itself, so this probe's aarch64
+// boundary needs no architecture-private wake word or whole-machine idle
+// composition. The shared scenario still runs the same hook sequence.
+func platformInitializeKernelIdle() {}
+func platformFinishKernelIdle() {}
+func platformNoteKernelIdle() {}
+func platformPrepareIdleWait(on cpu: Int) {}
+func platformPublishThreadWork(to cpu: Int) {}
+func platformIdleStates(on cpu: Int) -> UnsafeBufferPointer<IdleState> { probeIdleStates() }
+func platformEnterIdle(plan: IdleGovernorPlan) { platformWaitForInterrupt() }
+
 // Invariant: `bringUp` installs the processor's per-CPU block, 128 bytes
 // reserved by Boot.S, before anything asks, and stores the number at this
 // offset; the block is never moved.

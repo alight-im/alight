@@ -1,8 +1,9 @@
 #!/bin/sh
 # Build the multiprocessor scheduling probe image into the directory given:
 # kcore, the x64 architecture package, TarwinTime and its deep lane,
-# TarwinSched and TarwinSchedKernel compiled as kernel code is (Embedded
-# Swift, general-purpose registers only, no red zone, landing pads, no allocation),
+# TarwinSched, TarwinSchedPorts and TarwinSchedKernel compiled as kernel
+# code is (Embedded Swift, general-purpose registers only, no red zone,
+# landing pads, no allocation),
 # linked in the upper half with the architecture's entry assembly and
 # TarwinTime's counter and timer veneer.
 # `run.sh` executes the image on QEMU.
@@ -20,6 +21,8 @@ clang --target=x86_64-unknown-elf -ffreestanding -c \
   "$arch/Sources/TarwinArchX64Asm/Entry.S" -o "$out/Entry.o"
 clang --target=x86_64-unknown-elf -ffreestanding -c \
   "$arch/Sources/TarwinArchX64Asm/Memory.S" -o "$out/Memory.o"
+clang --target=x86_64-unknown-elf -ffreestanding -c \
+  "$root/ports/Sources/TarwinSchedPortsAsm/Status.S" -o "$out/SchedPortsStatus.o"
 swift "$time/tools/X64Timer.swift" kernel >"$out/X64Timer.ll"
 clang --target=x86_64-unknown-elf -Wno-override-module -Oz -mno-red-zone \
   -fcf-protection=full -c "$out/X64Timer.ll" -o "$out/X64Timer.o"
@@ -45,6 +48,9 @@ object TarwinTimeDeep -emit-module -emit-module-path "$out/TarwinTimeDeep.swiftm
   "$time"/deep/Sources/TarwinTimeDeep/*.swift
 object TarwinSched -emit-module -emit-module-path "$out/TarwinSched.swiftmodule" \
   "$root"/Sources/TarwinSched/*.swift
+object TarwinSchedPorts -strict-memory-safety -emit-module \
+  -emit-module-path "$out/TarwinSchedPorts.swiftmodule" \
+  "$root"/ports/Sources/TarwinSchedPorts/*.swift
 object TarwinSchedKernel -emit-module \
   -emit-module-path "$out/TarwinSchedKernel.swiftmodule" \
   "$root"/sched-kernel/Sources/TarwinSchedKernel/*.swift
@@ -73,9 +79,10 @@ LAYOUT
 
 # The probe boots by itself and its threads never return.
 ld.lld --gc-sections -T "$out/layout.ld" "$out/Boot.o" "$out/SMPSchedulingProbe.o" \
-  "$out/TarwinSchedKernel.o" "$out/TarwinSched.o" "$out/TarwinTimeDeep.o" "$out/TarwinTime.o" \
+  "$out/TarwinSchedKernel.o" "$out/TarwinSchedPorts.o" "$out/TarwinSched.o" \
+  "$out/TarwinTimeDeep.o" "$out/TarwinTime.o" \
   "$out/TarwinArchX64.o" "$out/KCore.o" \
-  "$out/Entry.o" "$out/Memory.o" "$out/X64Timer.o" \
+  "$out/Entry.o" "$out/Memory.o" "$out/X64Timer.o" "$out/SchedPortsStatus.o" \
   --defsym=tarwin_kernel_bootstrap=probe_fail \
   --defsym=tarwin_kernel_thread_exit=probe_fail \
   -o "$out/smp-scheduling-probe.elf"

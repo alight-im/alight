@@ -41,6 +41,17 @@ func platformWaitForInterrupt() { rv64WaitForInterrupt() }
 func platformSpinHint() { yieldEmulatorTurn() }
 func platformCurrentCPU() -> Int { Int(currentCPU()) }
 
+// WFI ends on the reschedule interrupt itself, so this probe's rv64
+// boundary needs no architecture-private wake word or whole-machine idle
+// composition. The shared scenario still runs the same hook sequence.
+func platformInitializeKernelIdle() {}
+func platformFinishKernelIdle() {}
+func platformNoteKernelIdle() {}
+func platformPrepareIdleWait(on cpu: Int) {}
+func platformPublishThreadWork(to cpu: Int) {}
+func platformIdleStates(on cpu: Int) -> UnsafeBufferPointer<IdleState> { probeIdleStates() }
+func platformEnterIdle(plan: IdleGovernorPlan) { platformWaitForInterrupt() }
+
 func platformSetDeadline(_ deadline: UInt64?) -> Bool {
   unsafe setRvSstcDeadline(deadline, clock: clocks.pointee, hartHz: hartHz)
 }

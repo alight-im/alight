@@ -576,9 +576,19 @@ enum ProbePlatform: KernelSchedulerPlatform {
   static func spinHint() { platformSpinHint() }
   static func waitForInterrupt() { platformWaitForInterrupt() }
 
+  /// Let the architecture arm whatever wake evidence must move before the
+  /// scheduler decides that no work remains. Architectures without such a
+  /// mechanism leave this hook empty.
+  static func prepareIdleWait(on cpu: Int) { platformPrepareIdleWait(on: cpu) }
+
+  /// Publish architecture-private work evidence before the reschedule
+  /// interrupt, exactly as `KernelScheduler.notify` orders the two. HLT, WFI
+  /// and the other interrupt-only waits need no publication.
+  static func publishThreadWork(to cpu: Int) { platformPublishThreadWork(to: cpu) }
+
   static func idleStates(on cpu: Int) -> UnsafeBufferPointer<IdleState> {
     guard cpu >= 0, cpu < cpuCount else { return unsafe UnsafeBufferPointer(start: nil, count: 0) }
-    return probeIdleStates()
+    return platformIdleStates(on: cpu)
   }
 
   static var idleLatencyPolicy: IdleLatencyPolicy {
@@ -589,8 +599,9 @@ enum ProbePlatform: KernelSchedulerPlatform {
   }
 
   /// Record the governor's exact decision, then use the architecture's
-  /// wait. The probe has no lower-power register to program; what is under
-  /// test here is which state the scheduler chose and why.
+  /// wait. x64 enters the state it can compose from MONITOR/MWAIT; the
+  /// interrupt-only architectures keep their architectural wait. What is
+  /// under test here is which state the scheduler chose and why.
   static func waitForInterrupt(plan: IdleGovernorPlan) {
     let cpu = platformCurrentCPU()
     if cpu >= 0, cpu < cpuCount {
@@ -603,7 +614,7 @@ enum ProbePlatform: KernelSchedulerPlatform {
       idleLastPredictionNS[cpu] = plan.predictedIdleNS
       idleLastToleranceNS[cpu] = plan.wakeLatencyToleranceNS
     }
-    platformWaitForInterrupt()
+    platformEnterIdle(plan: plan)
   }
 
   /// The scheduler switches registers only to the thread its run queue's
@@ -1910,6 +1921,7 @@ func controller() -> Never {
   note("vector.sve.saves", vectorSaves)
   note("vector.sve.restores", vectorRestores)
   note("vector.migration.restores-on-target", vectorRestoresAtTarget)
+  platformNoteKernelIdle()
   note("meter.processors", UInt64(cpuCount))
   note("meter.wake.interactive.samples", measuredTargets.interactiveWakeSamples)
   note("meter.wake.interactive.p99.ns", targetWake99)
@@ -1993,6 +2005,7 @@ func runProbe() -> UInt64 {
   unsafe (idleStates + 2).initialize(
     to: IdleState(power: 5, entryLatency: 10 * millisecond, exitLatency: 10 * millisecond, targetResidency: 30 * millisecond))
   idleStatesAddress = UInt(bitPattern: idleStates)
+  platformInitializeKernelIdle()
   let frequencyPoints = reserve(FrequencyPoint.self, 3)
   unsafe frequencyPoints.initialize(to: FrequencyPoint(hz: frequencyLowHz, capacity: 250_000_000, energy: 300))
   unsafe (frequencyPoints + 1).initialize(to: FrequencyPoint(hz: frequencyMidHz, capacity: 500_000_000, energy: 500))
@@ -2095,6 +2108,11 @@ func runProbe() -> UInt64 {
       platformSpinHint()
     }
   }
+
+  // Every CPU has published the architectural idle evidence it probed on
+  // itself; finish whatever whole-machine idle composition the architecture
+  // can make before the controller begins the governor scenarios.
+  platformFinishKernelIdle()
 
   // The controller. Waking it puts it on a processor: when that is this
   // one, the wake returns only once this processor has nothing to run.
