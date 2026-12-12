@@ -415,6 +415,49 @@ final class DeepTimerInterruptFormTests: XCTestCase {
     }
   }
 
+  /// The interrupt-safe UTC destination-owner form masks registration
+  /// validation, ownership transfer, both Boot republications and the
+  /// destination comparator program as one interval.
+  func testUTCDestinationMigrationInterruptFormCoversRepair() throws {
+    try withLane(identityBase: 11) { sourceLane in
+      try withLane(identityBase: 44) { destinationLane in
+        try withQueue(identity: 71) { sourceQueue in
+          try withQueue(identity: 72) { destinationQueue in
+            let recorder = InterruptRecorder()
+            var hardware = RecordingHardware(recorder: recorder)
+            let clock = try utcClock()
+            let sourceKey = try XCTUnwrap(
+              sourceLane.registerDeadlineSource(token: 71, domain: .boot))
+            let destinationKey = try XCTUnwrap(
+              destinationLane.registerDeadlineSource(token: 72, domain: .boot))
+            XCTAssertNotNil(sourceQueue.arm(
+              deadlineUTC: 10_100, clock: clock, counter: 0,
+              tolerance: .interactive, slack: 10, cookie: 43))
+            XCTAssertNotNil(sourceQueue.arm(
+              deadlineUTC: 10_300, clock: clock, counter: 0,
+              tolerance: .strict, cookie: 44))
+            let entries = UnsafeMutableBufferPointer<DeepUTCTimerMigrationEntry>.allocate(capacity: 1)
+            defer { entries.deallocate() }
+
+            let migrated = unsafe destinationQueue.migrateTimersAndReplanInterrupts(
+              from: &sourceQueue,
+              sourceLane: &sourceLane, sourceKey: sourceKey,
+              into: &destinationLane, key: destinationKey,
+              clock: clock, counter: 0, hardware: &hardware,
+              output: entries, mask: recorder.mask, restore: recorder.restore)
+
+            XCTAssertEqual(
+              migrated.mutation,
+              DeepUTCTimerMigrationBatch(moved: 1, remaining: 1, refused: false))
+            XCTAssertEqual(
+              migrated.comparator, .armed(counter: 110, changed: true, uncertain: false))
+            XCTAssertEqual(recorder.events, ["mask", "program(110)", "restore(77)"])
+          }
+        }
+      }
+    }
+  }
+
   func testUTCCompositionRefusesAWrongDomainKeyBeforeMutating() throws {
     try withLane { lane in
       try withQueue { queue in

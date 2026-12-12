@@ -730,6 +730,164 @@ final class DeepCPUTimerQueueTests: XCTestCase {
     }
   }
 
+  /// Destination-owner ProcessCpu migration moves exact ownership and
+  /// reprograms the destination CPU's comparator to the migrated earliest
+  /// window before returning.
+  func testProcessDestinationMigrationRepairsDestinationComparator() throws {
+    try withProcessMigrationComposition {
+      sourceLane, sourceQueue, sourceKey, destinationLane, destinationQueue, destinationKey in
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      let now = try XCTUnwrap(clock.read(counter: 0))
+      let sample = ProcessCPUAccountingSample(nanoseconds: 0, activeConsumers: 1)
+      let first = try XCTUnwrap(
+        sourceQueue.arm(
+          deadline: 200, sample: sample, at: now,
+          tolerance: .interactive, slack: 10, cookie: 31))
+      _ = try XCTUnwrap(
+        sourceQueue.arm(
+          deadline: 300, sample: sample, at: now, tolerance: .strict, cookie: 32))
+      let hardware = CPUTimerQueueHardware()
+      var hardwareReference = hardware
+      let entries = UnsafeMutableBufferPointer<DeepCPUTimerMigrationEntry>.allocate(capacity: 1)
+      defer { entries.deallocate() }
+
+      let migrated = destinationQueue.migrateTimersAndReplan(
+        from: &sourceQueue, sourceLane: &sourceLane, sourceKey: sourceKey,
+        into: &destinationLane, key: destinationKey,
+        sample: sample, at: now, clock: clock,
+        hardware: &hardwareReference, output: entries)
+
+      XCTAssertEqual(
+        migrated.mutation, DeepCPUTimerMigrationBatch(moved: 1, remaining: 1, refused: false))
+      XCTAssertEqual(
+        migrated.comparator,
+        .armed(counter: 210, changed: true, uncertain: false))
+      XCTAssertEqual(entries[0].source, first)
+      XCTAssertEqual(entries[0].cookie, 31)
+      XCTAssertEqual(hardware.programmed, 210)
+      XCTAssertEqual(sourceQueue.count, 1)
+      XCTAssertEqual(destinationQueue.count, 1)
+    }
+  }
+
+  /// The interrupt-safe ProcessCpu source-owner form keeps validation,
+  /// ownership transfer, republication, comparator repair and destination
+  /// kick evidence inside one masked interval.
+  func testProcessSourceMigrationInterruptFormCoversRepairAndKickEvidence() throws {
+    try withProcessMigrationComposition {
+      sourceLane, sourceQueue, sourceKey, destinationLane, destinationQueue, destinationKey in
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      let now = try XCTUnwrap(clock.read(counter: 0))
+      let sample = ProcessCPUAccountingSample(nanoseconds: 0, activeConsumers: 1)
+      _ = try XCTUnwrap(
+        sourceQueue.arm(
+          deadline: 180, sample: sample, at: now, tolerance: .strict, cookie: 33))
+      _ = try XCTUnwrap(
+        sourceQueue.arm(
+          deadline: 300, sample: sample, at: now, tolerance: .strict, cookie: 34))
+      let hardware = CPUTimerQueueHardware()
+      var hardwareReference = hardware
+      let entries = UnsafeMutableBufferPointer<DeepCPUTimerMigrationEntry>.allocate(capacity: 1)
+      defer { entries.deallocate() }
+
+      let migrated = destinationQueue.migrateTimersAndReplanSourceInterrupts(
+        from: &sourceQueue, sourceLane: &sourceLane, sourceKey: sourceKey,
+        into: &destinationLane, key: destinationKey,
+        sample: sample, at: now, clock: clock, counter: 0,
+        hardware: &hardwareReference, output: entries,
+        mask: {
+          hardware.events.append("mask")
+          return 77
+        },
+        restore: { ticket in
+          hardware.events.append("restore:\(ticket)")
+        })
+
+      XCTAssertEqual(migrated.batch.moved, 1)
+      XCTAssertEqual(
+        migrated.destinationNeed,
+        DeepRemoteComparatorNeed(action: .program(counter: 180), uncertain: false))
+      XCTAssertEqual(hardware.events, ["mask", "read", "program:300", "restore:77"])
+    }
+  }
+
+  /// The interrupt-safe ThreadCpu destination-owner form masks validation,
+  /// ownership transfer, both republications and the destination comparator
+  /// program as one interval.
+  func testThreadDestinationMigrationInterruptFormCoversRepair() throws {
+    try withThreadMigrationComposition {
+      sourceLane, sourceQueue, sourceKey, destinationLane, destinationQueue, destinationKey in
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      let now = try XCTUnwrap(clock.read(counter: 0))
+      _ = try XCTUnwrap(
+        sourceQueue.arm(
+          deadline: 180, consumedCPUTime: 0, at: now, tolerance: .strict, cookie: 41))
+      _ = try XCTUnwrap(
+        sourceQueue.arm(
+          deadline: 300, consumedCPUTime: 0, at: now, tolerance: .strict, cookie: 42))
+      let hardware = CPUTimerQueueHardware()
+      var hardwareReference = hardware
+      let entries = UnsafeMutableBufferPointer<DeepCPUTimerMigrationEntry>.allocate(capacity: 1)
+      defer { entries.deallocate() }
+
+      let migrated = destinationQueue.migrateTimersAndReplanInterrupts(
+        from: &sourceQueue, sourceLane: &sourceLane, sourceKey: sourceKey,
+        into: &destinationLane, key: destinationKey,
+        consumedCPUTime: 0, at: now, clock: clock,
+        hardware: &hardwareReference, output: entries,
+        mask: {
+          hardware.events.append("mask")
+          return 77
+        },
+        restore: { ticket in
+          hardware.events.append("restore:\(ticket)")
+        })
+
+      XCTAssertEqual(
+        migrated.mutation, DeepCPUTimerMigrationBatch(moved: 1, remaining: 1, refused: false))
+      XCTAssertEqual(hardware.events, ["mask", "read", "program:180", "restore:77"])
+    }
+  }
+
+  /// The interrupt-safe ProcessCpu destination-owner form masks validation,
+  /// ownership transfer, both republications and the destination comparator
+  /// program as one interval.
+  func testProcessDestinationMigrationInterruptFormCoversRepair() throws {
+    try withProcessMigrationComposition {
+      sourceLane, sourceQueue, sourceKey, destinationLane, destinationQueue, destinationKey in
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      let now = try XCTUnwrap(clock.read(counter: 0))
+      let sample = ProcessCPUAccountingSample(nanoseconds: 0, activeConsumers: 1)
+      _ = try XCTUnwrap(
+        sourceQueue.arm(
+          deadline: 180, sample: sample, at: now, tolerance: .strict, cookie: 43))
+      _ = try XCTUnwrap(
+        sourceQueue.arm(
+          deadline: 300, sample: sample, at: now, tolerance: .strict, cookie: 44))
+      let hardware = CPUTimerQueueHardware()
+      var hardwareReference = hardware
+      let entries = UnsafeMutableBufferPointer<DeepCPUTimerMigrationEntry>.allocate(capacity: 1)
+      defer { entries.deallocate() }
+
+      let migrated = destinationQueue.migrateTimersAndReplanInterrupts(
+        from: &sourceQueue, sourceLane: &sourceLane, sourceKey: sourceKey,
+        into: &destinationLane, key: destinationKey,
+        sample: sample, at: now, clock: clock,
+        hardware: &hardwareReference, output: entries,
+        mask: {
+          hardware.events.append("mask")
+          return 77
+        },
+        restore: { ticket in
+          hardware.events.append("restore:\(ticket)")
+        })
+
+      XCTAssertEqual(
+        migrated.mutation, DeepCPUTimerMigrationBatch(moved: 1, remaining: 1, refused: false))
+      XCTAssertEqual(hardware.events, ["mask", "read", "program:180", "restore:77"])
+    }
+  }
+
   func testInterruptSafeArmMasksMutationPublicationAndProgram() throws {
     try withLaneAndThreadQueue { lane, queue, source in
       let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))

@@ -80,8 +80,9 @@ on `PATH` (or named by `TARWIN_QEMU_AARCH64`).
 ## Not here
 
 - Other controllers (Intel and AMD pad controllers, I2C expanders other
-  than the PCA9555 of `drivers/pca9555`), pin multiplexing, pull
-  resistors, debounce and wake configuration.
+  than the PCA9555 of `drivers/pca9555` and the PCF857x of
+  `drivers/pcf857x`), pin multiplexing, pull resistors, debounce and wake
+  configuration.
 - A conformer of `PL061Environment` or `DesignWareGPIOEnvironment`, and the
   driver runtime that calls `drivers/platform`'s `PlatformGPIORegistry` while
   answering `connect`: that runtime does not exist yet.

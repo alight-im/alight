@@ -32,8 +32,8 @@ final class PciSriovCapabilitiesTests: XCTestCase {
     var words = validSpace()
     words[0x110] = 2 | 3 << 16  // NumVFs 2, dependency link function 3.
     words[0x120] = 0x10
-    words[0x124] = 0x8000_0004
-    words[0x128] = 0x0000_0040
+    words[0x124] = 0x8000_000c  // 64-bit prefetchable VF BAR 0.
+    words[0x128] = 0x0000_0043  // Upper base dword; its low bits are address bits.
 
     switch discover(words) {
     case .success(let facts):
@@ -52,8 +52,22 @@ final class PciSriovCapabilitiesTests: XCTestCase {
       XCTAssertEqual(capability.vfDeviceID, 0x1042)
       XCTAssertEqual(capability.supportedPageSizes, 0x11)
       XCTAssertEqual(capability.systemPageSize, 0x10)
-      XCTAssertEqual(capability.vfBars.bar0, 0x8000_0004)
-      XCTAssertEqual(capability.vfBars.bar1, 0x40)
+      XCTAssertEqual(capability.vfBars.bar0, 0x8000_000c)
+      XCTAssertEqual(capability.vfBars.bar1, 0x43)
+      guard let layout = capability.vfBars.layout else { return XCTFail("valid VF BAR layout rejected") }
+      XCTAssertEqual(layout.memoryMask, 0x3d)
+      XCTAssertEqual(layout.wideMask, 0x01)
+      XCTAssertEqual(layout.prefetchableMask, 0x01)
+      XCTAssertEqual(layout.highDwordMask, 0x02)
+      XCTAssertTrue(layout.memory(barIndex: 0))
+      XCTAssertTrue(layout.wide(barIndex: 0))
+      XCTAssertTrue(layout.prefetchable(barIndex: 0))
+      XCTAssertFalse(layout.memory(barIndex: 1))
+      XCTAssertTrue(layout.highDword(barIndex: 1))
+      XCTAssertTrue(layout.memory(barIndex: 2))
+      XCTAssertFalse(layout.wide(barIndex: 2))
+      XCTAssertFalse(layout.prefetchable(barIndex: 2))
+      XCTAssertFalse(layout.memory(barIndex: 6))
       XCTAssertEqual(facts.policyCapability?.totalVFs, 4)
     case .failure(let rejection):
       XCTFail("valid SR-IOV capability rejected: \(rejection)")
@@ -66,6 +80,32 @@ final class PciSriovCapabilitiesTests: XCTestCase {
     }) {
     case .success(let facts): XCTAssertNil(facts.capability)
     case .failure(let rejection): XCTFail("ACS-only chain rejected: \(rejection)")
+    }
+  }
+
+  func testMalformedVfBarShapeIsRejectedWithoutInterpretingHighDwords() {
+    for (offset, value) in [
+      (UInt32(0x124), UInt32(1)),  // VF BARs are memory-only.
+      (UInt32(0x124), UInt32(2)),  // Reserved memory type 01.
+      (UInt32(0x124), UInt32(6)),  // Reserved memory type 11.
+      (UInt32(0x138), UInt32(4)),  // A 64-bit BAR cannot start at BAR 5.
+    ] {
+      var words = validSpace()
+      words[offset] = value
+      switch discover(words) {
+      case .success: XCTFail("malformed VF BAR shape accepted")
+      case .failure(let rejection): XCTAssertEqual(rejection, .malformedSriovCapability)
+      }
+    }
+
+    var validHighDword = validSpace()
+    validHighDword[0x124] = 4
+    validHighDword[0x128] = 0x43
+    switch discover(validHighDword) {
+    case .success(let facts):
+      XCTAssertEqual(facts.capability?.vfBars.layout?.highDwordMask, 0x02)
+    case .failure(let rejection):
+      XCTFail("upper VF BAR dword interpreted as type evidence: \(rejection)")
     }
   }
 

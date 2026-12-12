@@ -210,6 +210,13 @@ private actor StatusWorkspaceApi: WorkspaceApi {
   var mainSequence: UInt64 = 1
   var historicalItems: [UInt64: [SnapshotFile]] = [:]
   var changedItems: [JSONValue] = []
+  /// How long `/changesets/<id>` hangs before answering, as a wedged
+  /// server's does.
+  var changesetDelayNanoseconds: UInt64 = 0
+  /// The changeset ids asked for, in order.
+  var changesetRequests: [UInt64] = []
+  /// What `/changesets/<id>` answers: parent and state by id.
+  var changesets: [UInt64: (parent: UInt64?, state: String)] = [:]
 
   init(files: [String: Data], executable: [String: Bool] = [:]) {
     blobs = Dictionary(
@@ -227,6 +234,23 @@ private actor StatusWorkspaceApi: WorkspaceApi {
     let at = query?.first(where: { $0.name == "at" })?.value
     let sequence = at.flatMap(UInt64.init) ?? mainSequence
     let snapshot = historicalItems[sequence] ?? items
+    if path.contains("/changesets/"),
+      let idText = path.components(separatedBy: "/changesets/").last?.split(separator: "/").first,
+      let id = UInt64(idText)
+    {
+      if changesetDelayNanoseconds > 0 {
+        try await Task.sleep(nanoseconds: changesetDelayNanoseconds)
+      }
+      changesetRequests.append(id)
+      let entry = changesets[id] ?? (parent: nil, state: "open")
+      return .object([
+        "changeset": .object([
+          "id": .number(Double(id)),
+          "parent": entry.parent.map { .number(Double($0)) } ?? .null,
+          "state": .string(entry.state),
+        ])
+      ])
+    }
     if path.contains("/files") {
       // `path` may be empty (the whole repository) and is followed by
       // `limit`: read it as a query item, not by splitting text.
@@ -306,6 +330,15 @@ private actor StatusWorkspaceApi: WorkspaceApi {
     return mainSequence
   }
   func delayMain(by nanoseconds: UInt64) { mainDelayNanoseconds = nanoseconds }
+  func delayChangesets(by nanoseconds: UInt64) { changesetDelayNanoseconds = nanoseconds }
+  func stackChangeset(_ id: UInt64, on parent: UInt64) {
+    changesets[id] = (parent: parent, state: "open")
+    if changesets[parent] == nil { changesets[parent] = (parent: nil, state: "open") }
+  }
+  func closeChangeset(_ id: UInt64) {
+    changesets[id] = (parent: changesets[id]?.parent, state: "landed")
+  }
+  func requestedChangesets() -> [UInt64] { changesetRequests }
   func moveMain(to sequence: UInt64, files: [String: Data], changes: [JSONValue]) {
     historicalItems[mainSequence] = items
     mainSequence = sequence
@@ -325,7 +358,8 @@ private actor StatusWorkspaceApi: WorkspaceApi {
 /// A workspace over `api`'s files; `fetched` is what `cairn fetch` downloaded
 /// (everything by default).
 private func makeStatusWorkspace(
-  scratch: URL, api: StatusWorkspaceApi, id: String = "status-workspace", fetched: Set<String> = [""]
+  scratch: URL, api: StatusWorkspaceApi, id: String = "status-workspace", fetched: Set<String> = [""],
+  changeset: UInt64? = nil
 ) throws -> (workspace: Workspace, store: LocalStore, root: URL) {
   let root = scratch.appendingPathComponent("root", isDirectory: true)
   let home = scratch.appendingPathComponent("home", isDirectory: true)
@@ -333,7 +367,7 @@ private func makeStatusWorkspace(
   let store = LocalStore(home: home)
   let state = WorkspaceState(
     id: id, repo: "repo", root: root.path(percentEncoded: false), base: 1,
-    populated: [""], fetched: fetched)
+    changeset: changeset, populated: [""], fetched: fetched)
   let workspace = Workspace(
     api: api,
     cache: BlobCache(directory: scratch.appendingPathComponent("blobs", isDirectory: true)),
@@ -569,6 +603,60 @@ func testInformationalMainProbeIsBounded() async throws {
   let (workspace, _, _) = try makeStatusWorkspace(scratch: scratch, api: api)
 
   #expect(await workspace.fetchMain("repo", boundedNanoseconds: 1_000_000) == nil)
+}
+
+/// The open parent is two server round-trips inside `cairn status`. A
+/// server that hangs them must not hang the local scan with them: the
+/// lookup answers within its grace budget and status reports no parent.
+/// Without the budget this test hangs for the full minute the fake
+/// endpoint sleeps — the way `cairn status` hung for minutes on every
+/// workspace with an open request whenever the server was slow.
+@Test
+func testInformationalParentProbeIsBounded() async throws {
+  let scratch = FileManager.default.temporaryDirectory
+    .appendingPathComponent("cairn-test-\(UUID().uuidString)", isDirectory: true)
+  defer { try? FileManager.default.removeItem(at: scratch) }
+  let api = StatusWorkspaceApi(files: [:])
+  await api.delayChangesets(by: 60_000_000_000)
+  let (workspace, _, _) = try makeStatusWorkspace(scratch: scratch, api: api, changeset: 5)
+
+  #expect(await workspace.fetchParent(repo: "repo", changeset: 5, boundedNanoseconds: 1_000_000) == nil)
+  let status = try await workspace.status()
+  #expect(status.parent == nil)
+}
+
+/// A repeated status answers the parent from the probe it already has
+/// rather than paying two server round-trips again: the parent is display
+/// detail, and a few seconds of staleness in it is invisible next to a
+/// scan.
+@Test
+func testParentProbeIsReusedBetweenStatuses() async throws {
+  let scratch = FileManager.default.temporaryDirectory
+    .appendingPathComponent("cairn-test-\(UUID().uuidString)", isDirectory: true)
+  defer { try? FileManager.default.removeItem(at: scratch) }
+  let api = StatusWorkspaceApi(files: [:])
+  await api.stackChangeset(5, on: 3)
+  let (workspace, _, _) = try makeStatusWorkspace(scratch: scratch, api: api, changeset: 5)
+
+  #expect(try await workspace.status().parent == 3)
+  let asked = await api.requestedChangesets()
+  #expect(try await workspace.status().parent == 3)
+  #expect(await api.requestedChangesets() == asked)
+}
+
+/// A parent that landed or was abandoned no longer holds the request up:
+/// status shows none, exactly as a push onto main does.
+@Test
+func testLandedParentIsNotReported() async throws {
+  let scratch = FileManager.default.temporaryDirectory
+    .appendingPathComponent("cairn-test-\(UUID().uuidString)", isDirectory: true)
+  defer { try? FileManager.default.removeItem(at: scratch) }
+  let api = StatusWorkspaceApi(files: [:])
+  await api.stackChangeset(5, on: 3)
+  await api.closeChangeset(3)
+  let (workspace, _, _) = try makeStatusWorkspace(scratch: scratch, api: api, changeset: 5)
+
+  #expect(try await workspace.status().parent == nil)
 }
 
 /// Plain-folder fetch hydrates placeholders in the daemon, but a file that

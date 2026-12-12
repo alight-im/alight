@@ -39,6 +39,76 @@ public struct PciSriovBarFacts: Equatable, Sendable {
     default: 0
     }
   }
+
+  /// Decode the architected memory BAR shape of the six raw dwords, or nil
+  /// when a low VF BAR claims I/O space, uses a reserved memory-type encoding,
+  /// or starts a 64-bit BAR in the final slot. The upper dword of a 64-bit BAR
+  /// carries address bits only and is reported in `highDwordMask`, never
+  /// interpreted as another BAR header. An all-zero dword is indistinguishable
+  /// from an unimplemented 32-bit memory BAR until sizing; `memoryMask` means
+  /// memory-decodable register shape, not proof that the BAR is implemented or
+  /// assigned.
+  public var layout: PciSriovBarLayout? {
+    PciSriovBarLayout(bars: self)
+  }
+}
+
+/// The fixed VF BAR memory-shape evidence of one SR-IOV capability. Masks use
+/// bit n for VF BAR n. `memoryMask` and `wideMask` mark only the low dword of
+/// each memory BAR; `highDwordMask` marks indices consumed as upper address
+/// dwords and therefore having no independent type or prefetchable bit.
+public struct PciSriovBarLayout: Equatable, Sendable {
+  public let memoryMask: UInt8
+  public let wideMask: UInt8
+  public let prefetchableMask: UInt8
+  public let highDwordMask: UInt8
+
+  public init?(bars: PciSriovBarFacts) {
+    var memory: UInt8 = 0
+    var wide: UInt8 = 0
+    var prefetchable: UInt8 = 0
+    var highDword: UInt8 = 0
+    var index = 0
+    while index < 6 {
+      let raw = bars[index]
+      // VF BARs are memory BARs. Type encodings 01 and 11 are reserved, as
+      // they are for ordinary memory BARs.
+      guard raw & 1 == 0 else { return nil }
+      let type = (raw >> 1) & 3
+      guard type != 1, type != 3 else { return nil }
+      let bit = UInt8(1) << UInt8(index)
+      memory |= bit
+      if raw & 8 != 0 { prefetchable |= bit }
+      if type == 2 {
+        guard index < 5 else { return nil }
+        wide |= bit
+        highDword |= UInt8(1) << UInt8(index + 1)
+        index += 2
+      } else {
+        index += 1
+      }
+    }
+    self.memoryMask = memory
+    self.wideMask = wide
+    self.prefetchableMask = prefetchable
+    self.highDwordMask = highDword
+  }
+
+  public func memory(barIndex: UInt8) -> Bool {
+    barIndex < 6 && memoryMask & (UInt8(1) << barIndex) != 0
+  }
+
+  public func wide(barIndex: UInt8) -> Bool {
+    barIndex < 6 && wideMask & (UInt8(1) << barIndex) != 0
+  }
+
+  public func prefetchable(barIndex: UInt8) -> Bool {
+    barIndex < 6 && prefetchableMask & (UInt8(1) << barIndex) != 0
+  }
+
+  public func highDword(barIndex: UInt8) -> Bool {
+    barIndex < 6 && highDwordMask & (UInt8(1) << barIndex) != 0
+  }
 }
 
 /// The complete fixed SR-IOV register evidence of one physical function.
@@ -168,9 +238,13 @@ public struct PciSriovCapabilityFacts: Equatable, Sendable {
     self.vfDeviceID = UInt16(truncatingIfNeeded: deviceIDRsvd >> 16)
     self.supportedPageSizes = supportedPages
     self.systemPageSize = systemPages
-    self.vfBars = PciSriovBarFacts(
+    let vfBars = PciSriovBarFacts(
       bar0: dwords[9], bar1: dwords[10], bar2: dwords[11],
       bar3: dwords[12], bar4: dwords[13], bar5: dwords[14])
+    // The BAR memory-type bits are architected shape, not mutable aperture
+    // bytes. A reserved encoding makes the whole capability untrustworthy.
+    guard vfBars.layout != nil else { return nil }
+    self.vfBars = vfBars
     self.migrationStateArray = migrationArray
   }
 }

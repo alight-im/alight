@@ -1,10 +1,10 @@
 import TarwinDevice
 
 // PCIe SR-IOV and resizable-BAR policy (DeviceKit.md section 10.1). Pure
-// decision logic: configuration writes, resource assignment, bus scanning and
-// the publication of child registry nodes remain serialized composition
-// obligations. These types decide whether the exact hardware geometry may be
-// used and which deterministic change the manager must make.
+// decision logic: configuration writes, upstream aperture selection, bus
+// scanning and the publication of child registry nodes remain serialized
+// composition obligations. These types decide whether the exact hardware
+// geometry may be used and which deterministic change the manager must make.
 
 /// One decoded SR-IOV capability sample. First VF Offset and VF Stride are
 /// deliberately not stored here: SR-IOV permits them to change with NumVFs,
@@ -17,10 +17,14 @@ public struct PciSriovCapability: Equatable, Sendable {
   public let vfDeviceID: UInt16
   /// Supported page-size bits. Bit n names a page of 2^(n + 12) bytes.
   public let supportedPageSizes: UInt32
+  /// The immutable memory shape of the six VF BAR registers. Aperture sizing
+  /// and assignment remain composition evidence; this layout only proves which
+  /// indices are low memory BAR dwords and which memory-type bits they carry.
+  public let vfBarLayout: PciSriovBarLayout
 
   public init?(
     migrationCapable: Bool, initialVFs: UInt16, totalVFs: UInt16,
-    vfDeviceID: UInt16, supportedPageSizes: UInt32
+    vfDeviceID: UInt16, supportedPageSizes: UInt32, vfBarLayout: PciSriovBarLayout
   ) {
     guard totalVFs != 0, initialVFs <= totalVFs else { return nil }
     // Without VF migration the initial set is exactly the total set;
@@ -35,6 +39,7 @@ public struct PciSriovCapability: Equatable, Sendable {
     self.totalVFs = totalVFs
     self.vfDeviceID = vfDeviceID
     self.supportedPageSizes = supportedPageSizes
+    self.vfBarLayout = vfBarLayout
   }
 
   /// The exact system-page-size word SR-IOV requires. Sizes smaller than the
@@ -51,16 +56,25 @@ public struct PciSriovCapability: Equatable, Sendable {
   }
 }
 
+/// Decode a one-hot SR-IOV System Page Size word to bytes. Bit n names
+/// 2^(n + 12) bytes; zero and multi-bit words are malformed rather than a
+/// locally chosen page size.
+public func pciSriovSystemPageBytes(systemPageSize: UInt32) -> UInt64? {
+  guard systemPageSize != 0, systemPageSize & (systemPageSize - 1) == 0 else { return nil }
+  return UInt64(1) << UInt64(systemPageSize.trailingZeroBitCount + 12)
+}
+
 extension PciSriovCapability {
   /// Re-validate trusted enumeration evidence as the admission input used by
   /// `pciSriovEnablement`. The enumeration decoder already applies these
   /// invariants; this conversion returns nil rather than assuming a caller
   /// supplied the two views consistently.
   public init?(facts: PciSriovCapabilityFacts) {
+    guard let layout = facts.vfBars.layout else { return nil }
     self.init(
       migrationCapable: facts.migrationCapable, initialVFs: facts.initialVFs,
       totalVFs: facts.totalVFs, vfDeviceID: facts.vfDeviceID,
-      supportedPageSizes: facts.supportedPageSizes)
+      supportedPageSizes: facts.supportedPageSizes, vfBarLayout: layout)
   }
 }
 
@@ -117,16 +131,27 @@ public struct PciSriovGeometry: Equatable, Sendable {
 }
 
 /// One VF BAR extent used to decide whether a requested VF count fits. The
-/// composition supplies the already assigned upstream aperture; untrusted
-/// device registers never size it here.
+/// composition supplies the exact BAR number and already assigned upstream
+/// aperture length; untrusted device registers never size it here. Keeping
+/// the BAR number in the capacity evidence prevents a valid aperture for one
+/// VF BAR from being reused as publication evidence for another. The exact
+/// prefetchable bit is retained because registry publication needs the same
+/// memory-type evidence ordinary PCI BAR publication uses.
 public struct PciSriovBar: Equatable, Sendable {
+  public let barIndex: UInt8
+  public let prefetchable: Bool
   public let perVirtualFunctionBytes: UInt64
   public let assignedApertureBytes: UInt64
 
-  public init?(perVirtualFunctionBytes: UInt64, assignedApertureBytes: UInt64) {
-    guard perVirtualFunctionBytes != 0, assignedApertureBytes != 0,
+  public init?(
+    barIndex: UInt8, prefetchable: Bool, perVirtualFunctionBytes: UInt64,
+    assignedApertureBytes: UInt64
+  ) {
+    guard barIndex < 6, perVirtualFunctionBytes != 0, assignedApertureBytes != 0,
       perVirtualFunctionBytes & 0xfff == 0, assignedApertureBytes & 0xfff == 0
     else { return nil }
+    self.barIndex = barIndex
+    self.prefetchable = prefetchable
     self.perVirtualFunctionBytes = perVirtualFunctionBytes
     self.assignedApertureBytes = assignedApertureBytes
   }
@@ -138,19 +163,209 @@ public struct PciSriovBar: Equatable, Sendable {
   }
 }
 
+/// Canonicalize and validate VF BAR capacity evidence for one exact count and
+/// system page granularity. This is module-internal shared validation so the
+/// enable decision and transition constructor cannot diverge before hardware
+/// mutation begins.
+func pciSriovValidatedBars(
+  _ bars: [PciSriovBar], count: UInt16, systemPageBytes: UInt64,
+  layout: PciSriovBarLayout
+) -> [PciSriovBar]? {
+  let orderedBars = bars.sorted { $0.barIndex < $1.barIndex }
+  guard orderedBars.count <= 6, systemPageBytes >= 4_096,
+    systemPageBytes <= UInt64(1) << 43,
+    systemPageBytes & (systemPageBytes - 1) == 0
+  else { return nil }
+  var seenBars = Set<UInt8>()
+  seenBars.reserveCapacity(orderedBars.count)
+  for bar in orderedBars {
+    guard layout.memory(barIndex: bar.barIndex),
+      layout.prefetchable(barIndex: bar.barIndex) == bar.prefetchable,
+      bar.fits(count: count), bar.perVirtualFunctionBytes % systemPageBytes == 0,
+      bar.assignedApertureBytes % systemPageBytes == 0,
+      seenBars.insert(bar.barIndex).inserted
+    else { return nil }
+  }
+  return orderedBars
+}
+
+/// One upstream memory aperture already assigned to one SR-IOV VF BAR. The
+/// base and length are trusted resource-composition evidence, never bytes a
+/// physical function or its driver supplied. `systemPageBytes` is the exact
+/// SR-IOV System Page Size selected for the physical function: both the
+/// aperture and every VF slice are architecturally aligned in that unit.
+/// Every enabled VF receives one consecutive `perVirtualFunctionBytes` slice
+/// of this aperture in VF order; any tail after the enabled count remains
+/// upstream resource, not a device aperture. `prefetchable` is the exact VF
+/// BAR memory-type bit carried through to registry aperture evidence.
+public struct PciSriovBarWindow: Equatable, Sendable {
+  public let barIndex: UInt8
+  public let prefetchable: Bool
+  public let aperture: DeviceRange
+  public let perVirtualFunctionBytes: UInt64
+  public let systemPageBytes: UInt64
+
+  public init?(
+    barIndex: UInt8, prefetchable: Bool, aperture: DeviceRange,
+    perVirtualFunctionBytes: UInt64, systemPageBytes: UInt64
+  ) {
+    guard systemPageBytes >= 4_096, systemPageBytes <= UInt64(1) << 43,
+      systemPageBytes & (systemPageBytes - 1) == 0,
+      barIndex < 6, aperture.valid(), deviceAligned(aperture.base, systemPageBytes),
+      aperture.length % systemPageBytes == 0, perVirtualFunctionBytes != 0,
+      perVirtualFunctionBytes % systemPageBytes == 0, perVirtualFunctionBytes <= aperture.length
+    else { return nil }
+    self.barIndex = barIndex
+    self.prefetchable = prefetchable
+    self.aperture = aperture
+    self.perVirtualFunctionBytes = perVirtualFunctionBytes
+    self.systemPageBytes = systemPageBytes
+  }
+
+  public func fits(count: UInt16) -> Bool {
+    let (required, overflow) = perVirtualFunctionBytes.multipliedReportingOverflow(
+      by: UInt64(count))
+    return !overflow && required <= aperture.length
+  }
+
+  /// The exact consecutive slice of one zero-based VF index, or nil when the
+  /// window cannot represent the complete enabled count. Multiplication cannot
+  /// overflow after `fits` has proved the whole count inside the aperture.
+  public func range(forVirtualFunction index: UInt16, count: UInt16) -> DeviceRange? {
+    guard count != 0, index < count, fits(count: count) else { return nil }
+    let offset = perVirtualFunctionBytes * UInt64(index)
+    return DeviceRange(base: aperture.base + offset, length: perVirtualFunctionBytes)
+  }
+}
+
+/// One memory aperture of one virtual function. The range and prefetchable
+/// memory type are exact MMIO resource evidence for registry publication; the
+/// range is not a CPU mapping.
+public struct PciVirtualFunctionBarAssignment: Equatable, Sendable {
+  public let barIndex: UInt8
+  public let prefetchable: Bool
+  public let range: DeviceRange
+
+  public init?(barIndex: UInt8, prefetchable: Bool, range: DeviceRange) {
+    guard barIndex < 6, range.valid() else { return nil }
+    self.barIndex = barIndex
+    self.prefetchable = prefetchable
+    self.range = range
+  }
+}
+
 /// The registry facts of one virtual function that passed validation. Stable
 /// identity, IOMMU grouping and slot construction remain kernel enumeration
-/// work; this plan carries exactly what the PCI family must publish.
+/// work; this plan carries exactly what the PCI family must publish. `bars`
+/// is empty until the serialized resource composition attaches exact upstream
+/// aperture slices with `pciSriovAssignVirtualFunctionBars`.
 public struct PciVirtualFunctionNodePlan: Equatable, Sendable {
   public let index: UInt16
   public let requester: UInt16
   public let deviceID: UInt16
+  public let bars: [PciVirtualFunctionBarAssignment]
 
-  public init(index: UInt16, requester: UInt16, deviceID: UInt16) {
+  public init(
+    index: UInt16, requester: UInt16, deviceID: UInt16,
+    bars: [PciVirtualFunctionBarAssignment] = []
+  ) {
     self.index = index
     self.requester = requester
     self.deviceID = deviceID
+    self.bars = bars
   }
+}
+
+/// Convert one validated VF publication plan into the fixed inline MMIO
+/// aperture list a hardware registry node carries. The conversion is itself
+/// fail-closed because registry records cannot represent a malformed or
+/// noncanonical plan: assignments must already be sorted by BAR number, have
+/// no duplicate BAR and occupy disjoint memory. `displayController` is trusted
+/// class evidence for the VF; following ordinary PCI aperture publication,
+/// only a prefetchable BAR of a display controller becomes write-combining
+/// framebuffer aperture evidence.
+public func pciSriovVirtualFunctionMmioApertures(
+  _ plan: PciVirtualFunctionNodePlan, displayController: Bool
+) -> MmioApertureList? {
+  guard plan.bars.count <= 6 else { return nil }
+  var apertures = MmioApertureList()
+  for position in plan.bars.indices {
+    let bar = plan.bars[position]
+    if position != plan.bars.startIndex {
+      guard plan.bars[position - 1].barIndex < bar.barIndex else { return nil }
+    }
+    for otherPosition in plan.bars.indices {
+      guard otherPosition > position else { continue }
+      if bar.range.overlaps(plan.bars[otherPosition].range) { return nil }
+    }
+    guard
+      apertures.append(
+        MmioAperture(range: bar.range, frameBuffer: displayController && bar.prefetchable))
+    else { return nil }
+  }
+  guard !apertures.overflowed else { return nil }
+  return apertures
+}
+
+/// Attach the exact VF BAR resource slices of one completed enablement to
+/// its ascending node plans. `windows` names every memory VF BAR the same
+/// validation admitted; unused or absent VF BARs remain absent rather than
+/// acquiring invented zero resources. The input order of windows is not
+/// publication order: each VF's assignments are sorted by BAR number so two
+/// compositions cannot publish different resource evidence from the same
+/// hardware shape. Nil means duplicate, overlapping, malformed or
+/// mixed-page-size windows, malformed or non-ascending VF plans, or a window
+/// that cannot represent every VF; no partial plan is produced.
+public func pciSriovAssignVirtualFunctionBars(
+  _ virtualFunctions: [PciVirtualFunctionNodePlan], windows: [PciSriovBarWindow]
+) -> [PciVirtualFunctionNodePlan]? {
+  guard !virtualFunctions.isEmpty, virtualFunctions.count <= Int(UInt16.max),
+    windows.count <= 6
+  else { return nil }
+  let count = UInt16(virtualFunctions.count)
+  var seenRequesters = Set<UInt16>()
+  seenRequesters.reserveCapacity(virtualFunctions.count)
+  let deviceID = virtualFunctions[0].deviceID
+  for (position, function) in virtualFunctions.enumerated() {
+    guard function.index == UInt16(position), function.deviceID == deviceID,
+      seenRequesters.insert(function.requester).inserted
+    else { return nil }
+  }
+  let orderedWindows = windows.sorted { $0.barIndex < $1.barIndex }
+  for position in orderedWindows.indices {
+    let window = orderedWindows[position]
+    guard window.fits(count: count) else { return nil }
+    if position != orderedWindows.startIndex {
+      let previous = orderedWindows[position - 1]
+      guard previous.barIndex != window.barIndex,
+        previous.systemPageBytes == window.systemPageBytes
+      else { return nil }
+    }
+    for otherPosition in orderedWindows.indices {
+      guard otherPosition > position else { continue }
+      if window.aperture.overlaps(orderedWindows[otherPosition].aperture) { return nil }
+    }
+  }
+  var assignedPlans: [PciVirtualFunctionNodePlan] = []
+  assignedPlans.reserveCapacity(virtualFunctions.count)
+  for function in virtualFunctions {
+    var assignments: [PciVirtualFunctionBarAssignment] = []
+    assignments.reserveCapacity(orderedWindows.count)
+    for window in orderedWindows {
+      guard let range = window.range(forVirtualFunction: function.index, count: count)
+      else { return nil }
+      guard
+        let assignment = PciVirtualFunctionBarAssignment(
+          barIndex: window.barIndex, prefetchable: window.prefetchable, range: range)
+      else { return nil }
+      assignments.append(assignment)
+    }
+    assignedPlans.append(
+      PciVirtualFunctionNodePlan(
+        index: function.index, requester: function.requester, deviceID: function.deviceID,
+        bars: assignments))
+  }
+  return assignedPlans
 }
 
 public enum PciSriovEnablement: Equatable, Sendable {
@@ -159,31 +374,43 @@ public enum PciSriovEnablement: Equatable, Sendable {
   /// The manager may run this exact serialized composition. The page word is
   /// one-hot, NumVFs is written before VF Enable/VF Memory Space Enable, the
   /// composition waits the architected 100 ms after setting both, and child
-  /// nodes are published only in ascending VF order.
-  case enable(systemPageSize: UInt32, count: UInt16, virtualFunctions: [PciVirtualFunctionNodePlan])
+  /// nodes are published only in ascending VF order. `bars` is the validated
+  /// BAR-numbered capacity evidence, sorted by BAR number, that a completed
+  /// transition must use when subdividing upstream apertures.
+  case enable(
+    systemPageSize: UInt32, count: UInt16, bars: [PciSriovBar],
+    virtualFunctions: [PciVirtualFunctionNodePlan])
 }
 
 /// Validate one complete SR-IOV enable request. `bars` contains only memory
 /// VF BARs that the PF driver requires; absent/unneeded BARs are not inputs.
-/// The composition must reread First VF Offset and VF Stride after writing
-/// NumVFs and pass those exact values here before changing VF Enable.
+/// Duplicate BAR numbers are malformed evidence because capacity for one VF
+/// BAR can never substitute for another. Per-VF slices and aperture lengths
+/// must be multiples of the exact system page selected above, never merely
+/// 4 KiB quantities. The composition must reread First VF Offset and VF
+/// Stride after writing NumVFs and pass those exact values here before
+/// changing VF Enable.
 public func pciSriovEnablement(
   capability: PciSriovCapability, physicalFunction: UInt16, count: UInt16,
   firstVFOffset: UInt16, vfStride: UInt16, hostPageBytes: UInt64,
   subordinateBus: UInt8, bars: [PciSriovBar]
 ) -> PciSriovEnablement {
   guard let page = capability.systemPageSizeWord(hostPageBytes: hostPageBytes),
+    let systemPageBytes = pciSriovSystemPageBytes(systemPageSize: page),
     let geometry = PciSriovGeometry(
       capability: capability, physicalFunction: physicalFunction, count: count,
       firstVFOffset: firstVFOffset, vfStride: vfStride),
-    geometry.fitsBusWindow(subordinateBus: subordinateBus),
-    bars.allSatisfy({ $0.fits(count: count) })
+    geometry.fitsBusWindow(subordinateBus: subordinateBus)
+  else { return .refuse }
+  guard let orderedBars = pciSriovValidatedBars(
+    bars, count: count, systemPageBytes: systemPageBytes, layout: capability.vfBarLayout)
   else { return .refuse }
   let virtualFunctions = geometry.requesters.enumerated().map { index, requester in
     PciVirtualFunctionNodePlan(
       index: UInt16(index), requester: requester, deviceID: capability.vfDeviceID)
   }
-  return .enable(systemPageSize: page, count: count, virtualFunctions: virtualFunctions)
+  return .enable(
+    systemPageSize: page, count: count, bars: orderedBars, virtualFunctions: virtualFunctions)
 }
 
 /// One resizable-BAR entry. In the PCIe encoding bit n of the supported-size

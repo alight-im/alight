@@ -7,9 +7,11 @@ final class DeviceKitPciExpressFeaturesTests: XCTestCase {
     migration: Bool = false, initial: UInt16 = 8, total: UInt16 = 8,
     pages: UInt32 = 0x1
   ) -> PciSriovCapability? {
-    PciSriovCapability(
+    let layout = PciSriovBarLayout(
+      bars: PciSriovBarFacts(bar0: 0, bar1: 0, bar2: 0, bar3: 0, bar4: 0, bar5: 0))!
+    return PciSriovCapability(
       migrationCapable: migration, initialVFs: initial, totalVFs: total,
-      vfDeviceID: 0xbeef, supportedPageSizes: pages)
+      vfDeviceID: 0xbeef, supportedPageSizes: pages, vfBarLayout: layout)
   }
 
   func testSriovCapabilityRejectsMalformedTotalsAndPageBits() {
@@ -81,20 +83,155 @@ final class DeviceKitPciExpressFeaturesTests: XCTestCase {
   }
 
   func testSriovBarsRequireAlignedExactCapacity() {
-    XCTAssertNil(PciSriovBar(perVirtualFunctionBytes: 0, assignedApertureBytes: 4_096))
-    XCTAssertNil(PciSriovBar(perVirtualFunctionBytes: 4_097, assignedApertureBytes: 8_192))
-    let bar = PciSriovBar(perVirtualFunctionBytes: 4_096, assignedApertureBytes: 12_288)!
+    XCTAssertNil(PciSriovBar(barIndex: 6, prefetchable: false, perVirtualFunctionBytes: 4_096, assignedApertureBytes: 4_096))
+    XCTAssertNil(PciSriovBar(barIndex: 0, prefetchable: false, perVirtualFunctionBytes: 0, assignedApertureBytes: 4_096))
+    XCTAssertNil(PciSriovBar(barIndex: 0, prefetchable: false, perVirtualFunctionBytes: 4_097, assignedApertureBytes: 8_192))
+    let bar = PciSriovBar(barIndex: 0, prefetchable: false, perVirtualFunctionBytes: 4_096, assignedApertureBytes: 12_288)!
     XCTAssertTrue(bar.fits(count: 3))
     XCTAssertFalse(bar.fits(count: 4))
     let huge = PciSriovBar(
-      perVirtualFunctionBytes: UInt64.max - 4_095, assignedApertureBytes: UInt64.max - 4_095)
+      barIndex: 0, prefetchable: false, perVirtualFunctionBytes: UInt64.max - 4_095,
+      assignedApertureBytes: UInt64.max - 4_095)
     XCTAssertNotNil(huge)
     XCTAssertFalse(huge!.fits(count: 2))
   }
 
+  func testSriovBarWindowsValidateAndSliceExactVirtualFunctionRanges() {
+    XCTAssertNil(
+      PciSriovBarWindow(
+        barIndex: 6, prefetchable: false, aperture: DeviceRange(base: 0x8000_0000, length: 4_096),
+        perVirtualFunctionBytes: 4_096, systemPageBytes: 4_096))
+    XCTAssertNil(
+      PciSriovBarWindow(
+        barIndex: 0, prefetchable: false, aperture: DeviceRange(base: 0x8000_0800, length: 4_096),
+        perVirtualFunctionBytes: 4_096, systemPageBytes: 4_096))
+    XCTAssertNil(
+      PciSriovBarWindow(
+        barIndex: 0, prefetchable: false, aperture: DeviceRange(base: 0x8000_0000, length: 4_097),
+        perVirtualFunctionBytes: 4_096, systemPageBytes: 4_096))
+    XCTAssertNil(
+      PciSriovBarWindow(
+        barIndex: 0, prefetchable: false, aperture: DeviceRange(base: 0x8000_0000, length: 4_096),
+        perVirtualFunctionBytes: 8_192, systemPageBytes: 4_096))
+    XCTAssertNil(
+      PciVirtualFunctionBarAssignment(
+        barIndex: 6, prefetchable: false, range: DeviceRange(base: 0x8000_0000, length: 4_096)))
+    XCTAssertNil(
+      PciVirtualFunctionBarAssignment(
+        barIndex: 0, prefetchable: false, range: DeviceRange(base: 0x8000_0000, length: 0)))
+
+    XCTAssertNil(
+      PciSriovBarWindow(
+        barIndex: 0, prefetchable: false, aperture: DeviceRange(base: 0x8000_0000, length: 8_192),
+        perVirtualFunctionBytes: 8_192, systemPageBytes: 16_384))
+
+    let window = PciSriovBarWindow(
+      barIndex: 2, prefetchable: false, aperture: DeviceRange(base: 0x8000_0000, length: 24_576),
+      perVirtualFunctionBytes: 8_192, systemPageBytes: 4_096)!
+    XCTAssertEqual(
+      window.range(forVirtualFunction: 0, count: 2),
+      DeviceRange(base: 0x8000_0000, length: 8_192))
+    XCTAssertEqual(
+      window.range(forVirtualFunction: 1, count: 2),
+      DeviceRange(base: 0x8000_2000, length: 8_192))
+    XCTAssertNil(window.range(forVirtualFunction: 2, count: 2))
+    XCTAssertNil(window.range(forVirtualFunction: 0, count: 4))
+  }
+
+  func testSriovVirtualFunctionBarAssignmentsAreExactAndDeterministic() {
+    let plans = [
+      PciVirtualFunctionNodePlan(index: 0, requester: 0x0318, deviceID: 0xbeef),
+      PciVirtualFunctionNodePlan(index: 1, requester: 0x0319, deviceID: 0xbeef),
+      PciVirtualFunctionNodePlan(index: 2, requester: 0x031a, deviceID: 0xbeef),
+    ]
+    let bar2 = PciSriovBarWindow(
+      barIndex: 2, prefetchable: false, aperture: DeviceRange(base: 0x8000_0000, length: 16_384),
+      perVirtualFunctionBytes: 4_096, systemPageBytes: 4_096)!
+    let bar0 = PciSriovBarWindow(
+      barIndex: 0, prefetchable: true, aperture: DeviceRange(base: 0x9000_0000, length: 24_576),
+      perVirtualFunctionBytes: 8_192, systemPageBytes: 4_096)!
+
+    guard let assigned = pciSriovAssignVirtualFunctionBars(plans, windows: [bar2, bar0])
+    else { return XCTFail("valid VF BAR windows rejected") }
+    XCTAssertEqual(assigned.count, 3)
+    for (position, function) in assigned.enumerated() {
+      XCTAssertEqual(function.index, UInt16(position))
+      XCTAssertEqual(function.requester, plans[position].requester)
+      XCTAssertEqual(function.deviceID, plans[position].deviceID)
+      XCTAssertEqual(
+        function.bars,
+        [
+          PciVirtualFunctionBarAssignment(
+            barIndex: 0, prefetchable: true,
+            range: DeviceRange(
+              base: 0x9000_0000 + UInt64(position) * 8_192, length: 8_192))!,
+          PciVirtualFunctionBarAssignment(
+            barIndex: 2, prefetchable: false,
+            range: DeviceRange(
+              base: 0x8000_0000 + UInt64(position) * 4_096, length: 4_096))!,
+        ])
+    }
+
+    let firstMmio = pciSriovVirtualFunctionMmioApertures(assigned[0], displayController: false)
+    XCTAssertEqual(firstMmio?.count, 2)
+    XCTAssertEqual(firstMmio?[0].range, DeviceRange(base: 0x9000_0000, length: 8_192))
+    XCTAssertEqual(firstMmio?[1].range, DeviceRange(base: 0x8000_0000, length: 4_096))
+    XCTAssertEqual(firstMmio?[0].frameBuffer, false)
+    XCTAssertEqual(firstMmio?[1].frameBuffer, false)
+    let displayMmio = pciSriovVirtualFunctionMmioApertures(assigned[0], displayController: true)
+    XCTAssertEqual(displayMmio?[0].frameBuffer, true)
+    XCTAssertEqual(displayMmio?[1].frameBuffer, false)
+    XCTAssertEqual(pciSriovVirtualFunctionMmioApertures(plans[0], displayController: false)?.count, 0)
+    var reorderedPlan = assigned[0]
+    reorderedPlan = PciVirtualFunctionNodePlan(
+      index: reorderedPlan.index, requester: reorderedPlan.requester,
+      deviceID: reorderedPlan.deviceID, bars: [reorderedPlan.bars[1], reorderedPlan.bars[0]])
+    XCTAssertNil(pciSriovVirtualFunctionMmioApertures(reorderedPlan, displayController: false))
+    let duplicatePlan = PciVirtualFunctionNodePlan(
+      index: 0, requester: assigned[0].requester, deviceID: assigned[0].deviceID,
+      bars: [assigned[0].bars[0], assigned[0].bars[0]])
+    XCTAssertNil(pciSriovVirtualFunctionMmioApertures(duplicatePlan, displayController: false))
+    let overlappingAssignment = PciVirtualFunctionBarAssignment(
+      barIndex: 1, prefetchable: false, range: DeviceRange(base: 0x9000_1000, length: 4_096))!
+    let overlappingPlan = PciVirtualFunctionNodePlan(
+      index: 0, requester: assigned[0].requester, deviceID: assigned[0].deviceID,
+      bars: [assigned[0].bars[0], overlappingAssignment])
+    XCTAssertNil(pciSriovVirtualFunctionMmioApertures(overlappingPlan, displayController: false))
+
+    XCTAssertEqual(
+      pciSriovAssignVirtualFunctionBars(plans, windows: [])?.map(\.bars), [[], [], []])
+    XCTAssertNil(pciSriovAssignVirtualFunctionBars([], windows: [bar0]))
+    XCTAssertNil(pciSriovAssignVirtualFunctionBars(plans, windows: [bar0, bar0]))
+
+    let shortWindow = PciSriovBarWindow(
+      barIndex: 1, prefetchable: false, aperture: DeviceRange(base: 0xa000_0000, length: 8_192),
+      perVirtualFunctionBytes: 4_096, systemPageBytes: 4_096)!
+    XCTAssertNil(pciSriovAssignVirtualFunctionBars(plans, windows: [shortWindow]))
+    let differentPageWindow = PciSriovBarWindow(
+      barIndex: 1, prefetchable: false, aperture: DeviceRange(base: 0xa000_0000, length: 49_152),
+      perVirtualFunctionBytes: 16_384, systemPageBytes: 16_384)!
+    XCTAssertNil(pciSriovAssignVirtualFunctionBars(plans, windows: [bar0, differentPageWindow]))
+    let overlappingWindow = PciSriovBarWindow(
+      barIndex: 1, prefetchable: false, aperture: DeviceRange(base: 0x9000_1000, length: 12_288),
+      perVirtualFunctionBytes: 4_096, systemPageBytes: 4_096)!
+    XCTAssertNil(pciSriovAssignVirtualFunctionBars(plans, windows: [bar0, overlappingWindow]))
+
+    var wrongOrder = plans
+    let first = wrongOrder[0]
+    wrongOrder[0] = wrongOrder[1]
+    wrongOrder[1] = first
+    XCTAssertNil(pciSriovAssignVirtualFunctionBars(wrongOrder, windows: [bar0]))
+    var duplicate = plans
+    duplicate[1] = PciVirtualFunctionNodePlan(index: 1, requester: 0x0318, deviceID: 0xbeef)
+    XCTAssertNil(pciSriovAssignVirtualFunctionBars(duplicate, windows: [bar0]))
+    var mixedIdentity = plans
+    mixedIdentity[2] = PciVirtualFunctionNodePlan(index: 2, requester: 0x031a, deviceID: 0xbee0)
+    XCTAssertNil(pciSriovAssignVirtualFunctionBars(mixedIdentity, windows: [bar0]))
+  }
+
   func testSriovEnablementReturnsExactOrderedEvidenceOrRefuses() {
     let c = capability()!
-    let bar = PciSriovBar(perVirtualFunctionBytes: 4_096, assignedApertureBytes: 16_384)!
+    let bar = PciSriovBar(barIndex: 0, prefetchable: false, perVirtualFunctionBytes: 4_096, assignedApertureBytes: 16_384)!
     let decision = pciSriovEnablement(
       capability: c, physicalFunction: 0x0308, count: 4,
       firstVFOffset: 0x10, vfStride: 1, hostPageBytes: 4_096,
@@ -102,7 +239,7 @@ final class DeviceKitPciExpressFeaturesTests: XCTestCase {
     XCTAssertEqual(
       decision,
       .enable(
-        systemPageSize: 1, count: 4,
+        systemPageSize: 1, count: 4, bars: [bar],
         virtualFunctions: [
           PciVirtualFunctionNodePlan(index: 0, requester: 0x0318, deviceID: 0xbeef),
           PciVirtualFunctionNodePlan(index: 1, requester: 0x0319, deviceID: 0xbeef),
@@ -122,6 +259,69 @@ final class DeviceKitPciExpressFeaturesTests: XCTestCase {
         firstVFOffset: 0x10, vfStride: 1, hostPageBytes: 4_096,
         subordinateBus: 4, bars: [bar]),
       .refuse)
+
+    let bar2 = PciSriovBar(barIndex: 2, prefetchable: false, perVirtualFunctionBytes: 4_096, assignedApertureBytes: 16_384)!
+    switch pciSriovEnablement(
+      capability: c, physicalFunction: 0x0308, count: 4,
+      firstVFOffset: 0x10, vfStride: 1, hostPageBytes: 4_096,
+      subordinateBus: 4, bars: [bar2, bar])
+    {
+    case .enable(systemPageSize: _, count: _, bars: let admittedBars, virtualFunctions: _):
+      XCTAssertEqual(admittedBars, [bar, bar2])
+    case .refuse:
+      XCTFail("distinct VF BAR evidence rejected")
+    }
+    XCTAssertEqual(
+      pciSriovEnablement(
+        capability: c, physicalFunction: 0x0308, count: 4,
+        firstVFOffset: 0x10, vfStride: 1, hostPageBytes: 4_096,
+        subordinateBus: 4, bars: [bar, bar]),
+      .refuse)
+    let wrongMemoryType = PciSriovBar(
+      barIndex: 0, prefetchable: true, perVirtualFunctionBytes: 4_096,
+      assignedApertureBytes: 16_384)!
+    XCTAssertEqual(
+      pciSriovEnablement(
+        capability: c, physicalFunction: 0x0308, count: 4,
+        firstVFOffset: 0x10, vfStride: 1, hostPageBytes: 4_096,
+        subordinateBus: 4, bars: [wrongMemoryType]),
+      .refuse)
+    let wideLayout = PciSriovBarLayout(
+      bars: PciSriovBarFacts(bar0: 4, bar1: 0x43, bar2: 0, bar3: 0, bar4: 0, bar5: 0))!
+    let wideCapability = PciSriovCapability(
+      migrationCapable: false, initialVFs: 8, totalVFs: 8,
+      vfDeviceID: 0xbeef, supportedPageSizes: 1, vfBarLayout: wideLayout)!
+    let highDwordBar = PciSriovBar(
+      barIndex: 1, prefetchable: false, perVirtualFunctionBytes: 4_096,
+      assignedApertureBytes: 16_384)!
+    XCTAssertEqual(
+      pciSriovEnablement(
+        capability: wideCapability, physicalFunction: 0x0308, count: 4,
+        firstVFOffset: 0x10, vfStride: 1, hostPageBytes: 4_096,
+        subordinateBus: 4, bars: [highDwordBar]),
+      .refuse)
+
+    let c16 = capability(pages: 1 << 2)!
+    XCTAssertEqual(
+      pciSriovEnablement(
+        capability: c16, physicalFunction: 0x0308, count: 4,
+        firstVFOffset: 0x10, vfStride: 1, hostPageBytes: 16_384,
+        subordinateBus: 4, bars: [bar]),
+      .refuse)
+    let aligned16 = PciSriovBar(
+      barIndex: 0, prefetchable: false, perVirtualFunctionBytes: 16_384, assignedApertureBytes: 65_536)!
+    switch pciSriovEnablement(
+      capability: c16, physicalFunction: 0x0308, count: 4,
+      firstVFOffset: 0x10, vfStride: 1, hostPageBytes: 16_384,
+      subordinateBus: 4, bars: [aligned16])
+    {
+    case .enable(
+      systemPageSize: let page, count: _, bars: let admittedBars, virtualFunctions: _):
+      XCTAssertEqual(page, 1 << 2)
+      XCTAssertEqual(admittedBars, [aligned16])
+    case .refuse:
+      XCTFail("system-page-aligned VF BAR evidence rejected")
+    }
   }
 
   func testResizableBarEncodingAndValidationAreExact() {

@@ -885,8 +885,8 @@ private final class ResumeOnce<Value: Sendable>: @unchecked Sendable {
 /// the caller does not depend on that: whatever a stuck worker still does
 /// finishes in the background and is dropped, so even a wait that cannot
 /// be cancelled never again wedges the kernel caller.
-func withinBoundedWait<T: Sendable>(
-  _ limit: Duration, timeout failure: FileSystemFailure,
+func withinBoundedWait<T: Sendable, Timeout: Error & Sendable>(
+  _ limit: Duration, timeout failure: Timeout,
   _ body: @escaping @Sendable () async throws -> T
 ) async throws -> T {
   let once = ResumeOnce<T>()

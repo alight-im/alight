@@ -9,15 +9,20 @@ import TarwinDevice
 // node plans, so the machine cannot scan or publish geometry that was not
 // the geometry validated after NumVFs was written.
 //
-// The adapter still does not scan buses, assign upstream apertures or publish
+// The adapter still does not scan buses, choose upstream apertures or publish
 // registry nodes. It returns the ordered publication plan; the manager shell
 // owns those effects after the completed 100 ms boundary.
 
 /// The answer of one serialized SR-IOV enable operation. `complete` carries
-/// the virtual-function node plans in ascending VF order, exactly as
-/// validated from the NumVFs-dependent reread geometry.
+/// the exact one-hot system-page word, BAR-numbered capacity evidence and
+/// virtual-function node plans in ascending VF order, exactly as validated
+/// from the NumVFs-dependent reread geometry. The page word and BAR evidence
+/// remain part of the completion authority because VF BAR publication is
+/// invalid under any other granularity, BAR number or aperture capacity.
 public enum PciSriovEnablementTransitionAnswer: Equatable, Sendable {
-  case complete([PciVirtualFunctionNodePlan])
+  case complete(
+    systemPageSize: UInt32, bars: [PciSriovBar],
+    virtualFunctions: [PciVirtualFunctionNodePlan])
   case uncertain
   case unsupported
   case fault
@@ -44,6 +49,9 @@ public struct PciSriovEnablementTransition<Access: PciSriovConfigAccess & ~Copya
   ) {
     guard let capability = facts.policyCapability,
       let page = capability.systemPageSizeWord(hostPageBytes: hostPageBytes),
+      let systemPageBytes = pciSriovSystemPageBytes(systemPageSize: page),
+      let orderedBars = pciSriovValidatedBars(
+        bars, count: count, systemPageBytes: systemPageBytes, layout: capability.vfBarLayout),
       let programmer = PciSriovFeatureProgrammer(
         access: access, facts: facts, count: count, systemPageSize: page)
     else { return nil }
@@ -53,7 +61,7 @@ public struct PciSriovEnablementTransition<Access: PciSriovConfigAccess & ~Copya
     self.count = count
     self.hostPageBytes = hostPageBytes
     self.subordinateBus = subordinateBus
-    self.bars = bars
+    self.bars = orderedBars
   }
 
   public var inProgress: Bool { programmer.inProgress }
@@ -89,7 +97,8 @@ public struct PciSriovEnablementTransition<Access: PciSriovConfigAccess & ~Copya
         firstVFOffset: geometry.firstVFOffset, vfStride: geometry.vfStride,
         hostPageBytes: hostPageBytes, subordinateBus: subordinateBus, bars: bars)
       {
-      case .enable(let admittedPage, let admittedCount, _):
+      case .enable(
+        systemPageSize: let admittedPage, count: let admittedCount, bars: _, virtualFunctions: _):
         return admittedPage == systemPageSize && admittedCount == count
       case .refuse:
         return false
@@ -99,9 +108,12 @@ public struct PciSriovEnablementTransition<Access: PciSriovConfigAccess & ~Copya
     case .complete:
       guard let geometry = programmer.rereadGeometry else { return .fault }
       switch decision(for: geometry) {
-      case .enable(let admittedPage, let admittedCount, let virtualFunctions):
+      case .enable(
+        systemPageSize: let admittedPage, count: let admittedCount, bars: let admittedBars,
+        virtualFunctions: let virtualFunctions):
         guard admittedPage == systemPageSize, admittedCount == count else { return .fault }
-        return .complete(virtualFunctions)
+        return .complete(
+          systemPageSize: admittedPage, bars: admittedBars, virtualFunctions: virtualFunctions)
       case .refuse:
         // The register machine completed only after this same decision
         // accepted the retained geometry. A refusal here means the adapter's
@@ -122,4 +134,31 @@ public struct PciSriovEnablementTransition<Access: PciSriovConfigAccess & ~Copya
   public mutating func disable() -> DeviceControlCompletion {
     programmer.disable()
   }
+}
+
+/// Produce the exact child-node resource publication plan for one completed
+/// enablement. `uncertain`, `unsupported`, `fault` and `busy` answers return
+/// nil because they carry no authority to scan or publish any VF. A complete
+/// answer still has no BAR resources by itself: trusted upstream windows are
+/// accepted only with the completed memory type, system page granularity,
+/// slice size, BAR number and aperture length, then validated and subdivided.
+/// Nil means no partial plan may be published.
+public func pciSriovPublicationPlans(
+  completing answer: PciSriovEnablementTransitionAnswer, windows: [PciSriovBarWindow]
+) -> [PciVirtualFunctionNodePlan]? {
+  guard case .complete(
+    systemPageSize: let systemPageSize, bars: let bars,
+    virtualFunctions: let virtualFunctions) = answer,
+    windows.count == bars.count,
+    let systemPageBytes = pciSriovSystemPageBytes(systemPageSize: systemPageSize)
+  else { return nil }
+  for bar in bars {
+    guard let window = windows.first(where: { $0.barIndex == bar.barIndex }),
+      window.prefetchable == bar.prefetchable,
+      window.perVirtualFunctionBytes == bar.perVirtualFunctionBytes,
+      window.aperture.length == bar.assignedApertureBytes,
+      window.systemPageBytes == systemPageBytes
+    else { return nil }
+  }
+  return pciSriovAssignVirtualFunctionBars(virtualFunctions, windows: windows)
 }

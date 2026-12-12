@@ -541,24 +541,20 @@ public func projectionErrorKind(of message: String) -> ProjectionErrorKind {
     var message: String
   }
 
-  /// `operation` raced against a deadline; throws `ProviderTimeout`
-  /// carrying `message` when the deadline wins.
+  /// `operation` with a hard upper bound on the wait; throws
+  /// `ProviderTimeout` carrying `message` when the deadline wins. The
+  /// manager's XPC calls do not answer cancellation, so this is not a task
+  /// group race — one of those waits for the loser before it can return,
+  /// which hangs the caller exactly when the manager never answers, the
+  /// one case the deadline exists for. `withinBoundedWait` drops the
+  /// loser instead.
   private func withProviderTimeout<T: Sendable>(
     _ message: String, seconds: TimeInterval,
     _ operation: @escaping @Sendable () async throws -> T
   ) async throws -> T {
-    try await withThrowingTaskGroup(of: T.self) { group in
-      group.addTask { try await operation() }
-      group.addTask {
-        try await Task.sleep(for: .seconds(seconds))
-        throw ProviderTimeout(message: message)
-      }
-      defer { group.cancelAll() }
-      guard let first = try await group.next() else {
-        throw ProviderTimeout(message: message)
-      }
-      return first
-    }
+    try await withinBoundedWait(
+      .nanoseconds(Int64((seconds * 1_000_000_000).rounded())),
+      timeout: ProviderTimeout(message: message), operation)
   }
 
   /// `Path::strip_prefix` for a `files_root` subtree.

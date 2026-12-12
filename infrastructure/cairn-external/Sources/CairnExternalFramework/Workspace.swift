@@ -732,6 +732,18 @@ public actor Workspace {
     var checkedAt: Date
   }
 
+  /// The last informational open-parent probe, keyed by the request it
+  /// answered for. Like main, the parent is only status output: the scan
+  /// never waits for it, and a slow or unreachable server must never put
+  /// a floor under a local status — an unbounded one was what made
+  /// `cairn status` hang for minutes on every workspace with an open
+  /// request whenever the server was slow (2026-12).
+  private struct ParentProbe: Sendable {
+    var changeset: UInt64
+    var parent: UInt64?
+    var checkedAt: Date
+  }
+
   /// The most a local status waits for informational main before answering
   /// without it.
   private static let statusMainProbeGraceNanoseconds: UInt64 = 2_000_000_000
@@ -744,6 +756,8 @@ public actor Workspace {
   private var scanObservation: ScanObservation?
   private var mainProbe: MainProbe?
   private var mainProbeInFlight = false
+  private var parentProbe: ParentProbe?
+  private var parentProbeInFlight = false
   #if os(Linux) || os(macOS)
     private var directoryWatch: WorkspaceDirectoryWatch?
     private var directoryWatchFailed = false
@@ -1209,26 +1223,83 @@ public actor Workspace {
 
   // -- local changes -------------------------------------------------------------
 
-  /// The open request this workspace's request is stacked on, if any.
-  /// `nil` rather than an error: status still answers offline.
-  nonisolated func openParent(_ state: WorkspaceState) async -> UInt64? {
-    guard let changesetId = state.changeset else { return nil }
-    let repo = percentEncode(state.repo)
-    let request: JSONValue
-    do {
-      request = try await api.get("/repos/\(repo)/changesets/\(changesetId)")
-    } catch {
-      return nil
+  /// The open request `changeset` is stacked on, if any. `nil` rather
+  /// than an error: status still answers offline. With `boundedNanoseconds`
+  /// the whole lookup — both round-trips — answers within that budget, so
+  /// a slow or unreachable server cannot put minutes under a local status.
+  nonisolated func fetchParent(
+    repo: String, changeset: UInt64, boundedNanoseconds: UInt64? = nil
+  ) async -> UInt64? {
+    func lookup() async -> UInt64? {
+      let escaped = percentEncode(repo)
+      let request: JSONValue
+      do {
+        request = try await api.get("/repos/\(escaped)/changesets/\(changeset)")
+      } catch {
+        return nil
+      }
+      guard let parent = request["changeset"]?["parent"]?.unsignedInteger else { return nil }
+      do {
+        let value = try await api.get("/repos/\(escaped)/changesets/\(parent)")
+        let state = value["changeset"]?["state"]?.string
+        if state == "landed" || state == "abandoned" { return nil }
+        return parent
+      } catch {
+        return nil
+      }
     }
-    guard let parent = request["changeset"]?["parent"]?.unsignedInteger else { return nil }
-    do {
-      let value = try await api.get("/repos/\(repo)/changesets/\(parent)")
-      let state = value["changeset"]?["state"]?.string
-      if state == "landed" || state == "abandoned" { return nil }
-      return parent
-    } catch {
-      return nil
+    guard let bound = boundedNanoseconds else {
+      return await lookup()
     }
+    return await withTaskGroup(of: UInt64?.self) { group in
+      group.addTask { await lookup() }
+      group.addTask {
+        do {
+          try await Task.sleep(nanoseconds: bound)
+        } catch {
+          return nil
+        }
+        return nil
+      }
+      let answer = await group.next() ?? nil
+      group.cancelAll()
+      return answer
+    }
+  }
+
+  /// Start or refresh the informational open-parent probe. Like main's,
+  /// a stale answer is used while the replacement is fetched: whether the
+  /// request is stacked is display detail, never worth a floor under the
+  /// local scan.
+  private func probeParent(_ st: WorkspaceState) {
+    if parentProbeInFlight { return }
+    guard let changeset = st.changeset else {
+      parentProbe = nil
+      return
+    }
+    if let probe = parentProbe, probe.changeset == changeset,
+      Date().timeIntervalSince(probe.checkedAt) < 5
+    {
+      return
+    }
+    parentProbeInFlight = true
+    let repo = st.repo
+    Task.detached { [self] in
+      let parent = await fetchParent(repo: repo, changeset: changeset)
+      await noteParentProbe(changeset: changeset, parent: parent)
+    }
+  }
+
+  private func noteParentProbe(changeset: UInt64, parent: UInt64?) {
+    // A probe sent before a push can answer after the workspace moved to
+    // a newer request. Request ids only grow, so the probe of the newer
+    // request always wins over the late answer for the older one.
+    if let known = parentProbe, known.changeset > changeset {
+      parentProbeInFlight = false
+      return
+    }
+    parentProbe = ParentProbe(changeset: changeset, parent: parent, checkedAt: Date())
+    parentProbeInFlight = false
   }
 
   /// `api.main(repo).ok()` — the sequence when the server answers.
@@ -1284,7 +1355,23 @@ public actor Workspace {
       probeMain(st.repo)
       initialMainTask = nil
     }
-    async let parentResult = openParent(st)
+    // The open parent is informational too, and probed the same way: it
+    // is two server round-trips, so an unbounded wait here is minutes of
+    // `cairn status` whenever the server is slow — exactly what the main
+    // probe's grace period exists to prevent.
+    let parentInitially = st.changeset != nil && parentProbe?.changeset != st.changeset
+      && !parentProbeInFlight
+    let initialParentTask: Task<UInt64?, Never>?
+    if parentInitially, let changeset = st.changeset {
+      initialParentTask = Task.detached { [self] in
+        await self.fetchParent(
+          repo: st.repo, changeset: changeset,
+          boundedNanoseconds: Self.statusMainProbeGraceNanoseconds)
+      }
+    } else {
+      probeParent(st)
+      initialParentTask = nil
+    }
     let (changes, ignored) = try await self.changes(st, only: only)
     let initialMain: UInt64?
     if let initialMainTask {
@@ -1303,6 +1390,15 @@ public actor Workspace {
       main = await fetchMain(st.repo, boundedNanoseconds: Self.statusMainProbeGraceNanoseconds)
       mainProbe = MainProbe(value: main, checkedAt: Date())
     }
+    let parent: UInt64?
+    if let initialParentTask, let changeset = st.changeset {
+      parent = await initialParentTask.value
+      parentProbe = ParentProbe(changeset: changeset, parent: parent, checkedAt: Date())
+    } else if let probe = parentProbe, probe.changeset == st.changeset {
+      parent = probe.parent
+    } else {
+      parent = nil
+    }
     return Status(
       repo: st.repo,
       root: st.root,
@@ -1310,7 +1406,7 @@ public actor Workspace {
       base: st.base,
       main: main,
       changeset: st.changeset,
-      parent: await parentResult,
+      parent: parent,
       task: st.task,
       populated: st.populated.count,
       full: st.full,
