@@ -13,9 +13,15 @@ import Testing
 private actor HangingBlobApi: WorkspaceApi {
   var contents: [String: Data] = [:]
   var serving = true
+  /// Blobs held back until the gate opens: a download in progress, the
+  /// shape of a large file coming down a slow link.
+  var gated: Set<String> = []
+  var gateOpen = false
 
   func hang() { serving = false }
   func recover() { serving = true }
+  func gate(_ id: String) { gated.insert(id) }
+  func openGate() { gateOpen = true }
 
   func put(_ bytes: Data) -> String {
     let id = blobId(of: bytes)
@@ -24,7 +30,7 @@ private actor HangingBlobApi: WorkspaceApi {
   }
 
   private func answer(_ id: String) async throws -> Data {
-    while !serving {
+    while !serving || (gated.contains(id) && !gateOpen) {
       try await Task.sleep(for: .milliseconds(50))
     }
     guard let bytes = contents[id] else { throw ClientError("no blob \(id)") }
@@ -172,5 +178,74 @@ struct BoundedWaitTests {
       42
     }
     #expect(answer == 42)
+  }
+
+  /// One file's download in progress never queues another file's hydrate
+  /// behind it, even when the two paths share a stripe lock. Before the
+  /// download moved out of the lock, the second hydrate waited in the
+  /// kernel for the whole first download — the shape of the `rm -rf`
+  /// wedge, one unlucky stripe collision at a time.
+  @Test func testADownloadNeverQueuesTheStripesOtherOperations() async throws {
+    let scratch = try makeScratch("stripe-queue")
+    defer { try? FileManager.default.removeItem(at: scratch) }
+    let api = HangingBlobApi()
+
+    // Two file names whose paths fold into one stripe.
+    var byStripe: [Int: String] = [:]
+    var pair: (slow: String, fast: String)?
+    for index in 0 ..< 300 {
+      let name = "f\(index).swift"
+      if let other = byStripe[backingStripe(name)] {
+        pair = (other, name)
+        break
+      }
+      byStripe[backingStripe(name)] = name
+    }
+    let (slowName, fastName) = try #require(pair, "300 names never share a stripe")
+
+    let files = scratch.appendingPathComponent("files", isDirectory: true)
+    try FileManager.default.createDirectory(at: files, withIntermediateDirectories: true)
+    let slowContents = Data("let slow = 1\n".utf8)
+    let fastContents = Data("let fast = 2\n".utf8)
+    let slowId = await api.put(slowContents)
+    let fastId = await api.put(fastContents)
+    try writePlaceholders(
+      in: files,
+      entries: [
+        ViewEntry(name: slowName, kind: "file", id: slowId, size: UInt64(slowContents.count)),
+        ViewEntry(name: fastName, kind: "file", id: fastId, size: UInt64(fastContents.count)),
+      ])
+    let store = LocalStore(home: scratch.appendingPathComponent("home", isDirectory: true))
+    let workspace = Workspace(
+      api: api, cache: BlobCache(directory: store.blobsDirectory),
+      state: WorkspaceState(
+        id: "00000000000000bb", repo: "tessera", root: files.path(percentEncoded: false), base: 1),
+      store: store)
+    // The bounds stay long: the slow download is in progress for the
+    // whole test rather than timing out of it.
+    let backing = Backing(
+      workspace: workspace, files: files, persistentInodes: false,
+      networkTimeouts: MountNetworkTimeouts(
+        listing: .seconds(30),
+        blobFloor: .seconds(30),
+        blobBytesPerSecond: 256 * 1024,
+        serverDownCooldown: .seconds(30)))
+
+    await api.gate(slowId)
+    let slowHydrate = Task { try? await backing.hydrate(slowName) }
+    // Let the slow hydrate reach its download before the fast one starts.
+    try await Task.sleep(for: .milliseconds(300))
+
+    let started = ContinuousClock.now
+    try await backing.hydrate(fastName)
+    let elapsed = ContinuousClock.now - started
+    #expect(elapsed < .seconds(5), "the fast hydrate queued behind the download: \(elapsed)")
+    #expect(
+      try Data(contentsOf: files.appendingPathComponent(fastName)) == fastContents)
+
+    await api.openGate()
+    _ = await slowHydrate.value
+    #expect(
+      try Data(contentsOf: files.appendingPathComponent(slowName)) == slowContents)
   }
 }

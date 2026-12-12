@@ -984,7 +984,9 @@ private actor MountServerState {
 private let backingStripes = 64
 
 /// `backing.rs`'s `stripe`: the FNV-1a of a path, folded into a stripe.
-private func backingStripe(_ path: String) -> Int {
+/// Internal rather than private so tests can find two paths that share
+/// a stripe.
+func backingStripe(_ path: String) -> Int {
   Int(fnvHash(path) % UInt64(backingStripes))
 }
 
@@ -1422,8 +1424,13 @@ private actor OpenBlobTable {
 }
 
 /// One serialization slot per stripe (`backing.rs`'s `locks`): `fill` and
-/// `hydrate` hold the stripe across their download so a file is fetched
-/// once at a time.
+/// `hydrate` serialize their on-disk mutation on it. The network operation
+/// that precedes the mutation is deliberately outside the lock: a download
+/// is bounded but can legitimately take minutes on a slow link, and a lock
+/// held across it queues every operation on paths sharing the stripe
+/// behind it in the kernel's uninterruptible sleep — the shape of the
+/// wedge a `rm -rf` of a build tree hit for half an hour. Local disk work
+/// cannot wedge that way, so the lock covers only it.
 private actor PathLocks {
   private var held = Set<Int>()
   private var waiters: [Int: [CheckedContinuation<Void, Never>]] = [:]
@@ -1444,6 +1451,32 @@ private actor PathLocks {
       waiters[stripe] = waiting.isEmpty ? nil : waiting
     } else {
       held.remove(stripe)
+    }
+  }
+}
+
+/// The listing fetch of a folder being filled, shared by every caller
+/// filling it at once: one request no matter how many operations arrive
+/// together, and a waiter leaving never cancels the fetch the others share
+/// — like the blob cache's own `inFlight`, one level up.
+private actor ListingFetches {
+  private var inFlight: [String: Task<[ViewEntry], any Error>] = [:]
+
+  func fetch(
+    _ dir: String, _ body: @escaping @Sendable () async throws -> [ViewEntry]
+  ) async throws -> [ViewEntry] {
+    if let running = inFlight[dir] {
+      return try await running.value
+    }
+    let task: Task<[ViewEntry], any Error> = Task { try await body() }
+    inFlight[dir] = task
+    do {
+      let entries = try await task.value
+      inFlight[dir] = nil
+      return entries
+    } catch {
+      inFlight[dir] = nil
+      throw error
     }
   }
 }
@@ -1541,6 +1574,8 @@ public struct Backing: Sendable {
   /// Path ↔ inode, journaled beside `files`.
   public let inodes: InodeJournal
   private let locks = PathLocks()
+  /// Folder listings being fetched, shared by concurrent fills.
+  private let listings = ListingFetches()
   /// Blobs held open for placeholders an `open` read from.
   private let openBlobs = OpenBlobTable()
   /// Every open a front end reported, for removed-while-open files.
@@ -1636,19 +1671,25 @@ public struct Backing: Sendable {
   }
 
   /// Puts a folder's entries on disk, if they are not yet —
-  /// `backing.rs`'s `fill`.
+  /// `backing.rs`'s `fill`. The listing is fetched before the stripe lock
+  /// is taken, one fetch shared by every caller filling the folder at
+  /// once: the lock then covers only the local write, so no operation on
+  /// the stripe ever queues behind a network wait in the kernel. A caller
+  /// that arrives once the folder is filled inside the lock does nothing.
   public func fill(_ dir: String) async throws {
     let full = fullPath(dir)
     guard hasXattr(full, BackingAttributes.unfilled) else { return }
-    try await underLock(dir) {
-      guard hasXattr(full, BackingAttributes.unfilled) else { return }
-      let entries = try await mountNetwork(
-        networkTimeouts.listing,
+    let entries = try await listings.fetch(dir) {
+      try await self.mountNetwork(
+        self.networkTimeouts.listing,
         timeout: FileSystemFailure(
           ETIMEDOUT, "list \(dir): the server did not answer in time")
       ) {
         try await self.workspace.listing(dir)
       }
+    }
+    try await underLock(dir) {
+      guard hasXattr(full, BackingAttributes.unfilled) else { return }
       try fillBackingDirectory(full, entries: entries)
       await workspace.markPopulated(dir)
     }
@@ -1663,19 +1704,26 @@ public struct Backing: Sendable {
 
   /// `hydrate` for the file at `full`, wherever it is (a path, or an
   /// orphan), serialized on `lockKey`. Attributes set on the placeholder
-  /// through the workspace come along.
+  /// through the workspace come along. The download finishes before the
+  /// stripe lock is taken — the blob cache already downloads one blob once
+  /// however many callers ask — so the lock covers only the local swap and
+  /// a large or slow download never queues the stripe's other operations
+  /// behind it. If the file stopped being this placeholder while the
+  /// download ran (a concurrent hydrate finished, or it was truncated),
+  /// the download is simply unused: the next operation hydrates afresh.
   private func hydrate(file full: URL, lockKey: String) async throws {
-    guard let found = try FileStat.lookupFollowing(full), isPlaceholder(full, found) else { return }
+    guard let found = try FileStat.lookupFollowing(full), isPlaceholder(full, found),
+      let wanted = getXattr(full, BackingAttributes.blob)
+      .flatMap({ String(data: $0, encoding: .utf8) })
+    else { return }
+    let openBlob = try await openBlobBounded(wanted, placeholder: full)
+    defer { openBlob.close() }
     try await underLock(lockKey) {
-      guard let current = try FileStat.lookupFollowing(full), isPlaceholder(full, current),
+      guard let metadata = try FileStat.lookupFollowing(full), isPlaceholder(full, metadata),
         let id = getXattr(full, BackingAttributes.blob)
-        .flatMap({ String(data: $0, encoding: .utf8) })
+        .flatMap({ String(data: $0, encoding: .utf8) }),
+        id == wanted
       else {
-        return
-      }
-      let openBlob = try await openBlobBounded(id, placeholder: full)
-      defer { openBlob.close() }
-      guard let metadata = try FileStat.lookupFollowing(full) else {
         return
       }
       // A clone of the store's file while its reader lock is held: a cache
