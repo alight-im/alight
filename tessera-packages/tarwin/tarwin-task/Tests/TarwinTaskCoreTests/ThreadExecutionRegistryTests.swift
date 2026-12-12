@@ -93,11 +93,15 @@ private func admit(
 
     let runtime = ThreadRuntimeState(
       isa: .aarch64, tcb: 0x40_0000, availableUnits: .architecturallyPossible(for: .aarch64))!
+    #expect(registry.token(forObjectID: 7) == nil)
     guard case .admitted(let token) = registry.admit(id: 7, contract: contract, runtime: runtime)
     else {
       Issue.record("valid admission refused")
       return
     }
+    #expect(registry.token(forObjectID: 7) == token)
+    #expect(registry.token(forObjectID: 0) == nil)
+    #expect(registry.token(forObjectID: 8) == nil)
     #expect(registry.snapshot(of: token)?.phase == .suspended)
     #expect(registry.admit(id: 7, contract: contract, runtime: runtime) == .duplicateIdentifier)
     #expect(registry.start(token, process: wrongISAProcess) == .badState)
@@ -117,6 +121,7 @@ private func admit(
     #expect(registry.snapshot(of: token)?.exitCode == -73)
     #expect(registry.threadExited(token, code: -73) == .alreadyEnded)
     #expect(registry.endedCount == 1)
+    #expect(registry.token(forObjectID: 7) == token)
 
     var tornDown: [UInt64] = []
     let drain = registry.drainEnded(maximum: 4) { ended in
@@ -128,11 +133,13 @@ private func admit(
     #expect(!drain.remaining)
     #expect(tornDown == [7])
     #expect(registry.snapshot(of: token) == nil)
+    #expect(registry.token(forObjectID: 7) == nil)
     #expect(registry.occupiedCount == 0)
 
     let replacement = admit(&registry, id: 7, tcb: 0x40_0000)
     #expect(replacement.id == token.id)
     #expect(replacement.generation != token.generation)
+    #expect(registry.token(forObjectID: 7) == replacement)
     #expect(registry.start(token, process: process) == .invalidToken)
   }
 }
@@ -437,6 +444,17 @@ private func admit(
       #expect(registry.admit(
         id: UInt64(threads + 1), contract: overflowContract, runtime: overflowRuntime
       ) == .capacityExhausted)
+
+      var random: UInt64 = 0x9E37_79B9_7F4A_7C15
+      var lookupFailures = 0
+      for _ in 0..<4_096 {
+        random ^= random << 13
+        random ^= random >> 7
+        random ^= random << 17
+        let id = 1 + random % UInt64(threads)
+        if registry.token(forObjectID: id)?.id != id { lookupFailures += 1 }
+      }
+      #expect(lookupFailures == 0)
 
       var visited = 0
       registry.forEachActive { _ in visited += 1 }

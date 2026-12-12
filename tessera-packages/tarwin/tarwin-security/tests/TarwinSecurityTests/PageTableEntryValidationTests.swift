@@ -466,13 +466,13 @@ final class PageTableEntryValidationTests: XCTestCase {
           lpa2: true, permissionIndirection: false,
           addressing: .architecturalMaximum)))
 
-    // Sv57 has one more level than Sv48. A naturally aligned leaf at depth 4
-    // is malformed in Sv48 and valid with exact Sv57 evidence.
-    let rv256TiB = rv(address: 0, r: true)
-    XCTAssertFalse(allowed(rv256TiB, .rv64, depth: 4, space: .kernel, role: .kernelData))
+    // Sv57 has one more level than Sv48. A table pointer at depth 4 is
+    // malformed in Sv48 and valid with exact Sv57 evidence.
+    let rv57RootPointer = rv(address: 0x4000_0000)
+    XCTAssertFalse(allowed(rv57RootPointer, .rv64, depth: 4, space: .kernel, role: .pageTable))
     XCTAssertTrue(
       allowed(
-        rv256TiB, .rv64, depth: 4, space: .kernel, role: .kernelData,
+        rv57RootPointer, .rv64, depth: 4, space: .kernel, role: .pageTable,
         format: .rv64(
           sv57: true, extendedSoftwareBits: false,
           addressing: .architecturalMaximum)))
@@ -596,15 +596,78 @@ final class PageTableEntryValidationTests: XCTestCase {
     let napotPastEnd = rv(address: 0x1_0000_8000, r: true, user: true) | (UInt64(1) << 63)
     XCTAssertFalse(allowed(napotPastEnd, .rv64, space: .user, role: .anonymous))
 
-    // Large-leaf byte count is part of the same boundary. A 512 GiB leaf at
-    // physical zero cannot fit a 32-bit machine even though its start is
-    // representable; the architectural maximum admits it as a shape.
-    let hugeLeaf = rv(address: 0, r: true)
+    // Large-leaf physical extent is part of the same boundary. A 1 GiB leaf
+    // starting at 4 GiB is outside the minimum width even though the same
+    // word is a valid shape with wider machine evidence.
+    let gibLeafPastEnd = rv(address: 0x1_0000_0000, r: true)
     XCTAssertFalse(
-      allowed(hugeLeaf, .rv64, depth: 3, space: .kernel, role: .kernelData))
+      allowed(gibLeafPastEnd, .rv64, depth: 2, space: .kernel, role: .kernelData))
     XCTAssertTrue(
       allowed(
-        hugeLeaf, .rv64, depth: 3, space: .kernel, role: .kernelData,
+        gibLeafPastEnd, .rv64, depth: 2, space: .kernel, role: .kernelData,
+        format: .rv64(
+          sv57: false, extendedSoftwareBits: false,
+          addressing: .architecturalMaximum)))
+  }
+
+  func testRv64LeavesNeverExceedTheOneGiBPublicationGrain() throws {
+    // Tarwin's rv64 host vocabulary ends at the 1 GiB grain: transparent
+    // user promotion has only the 2 MiB and 1 GiB kinds, and the kernel
+    // direct map publishes 1 GiB leaves at most. A leaf at depth three or
+    // four is foreign translation-grain state in both halves, in both
+    // translation modes, over every backing role and with complete machine
+    // evidence, even though the architecture can encode it.
+    let leaf512GiB = rv(address: 0, r: true)
+    for depth in [UInt8(3), UInt8(4)] {
+      for space in [PageTableSpace.user, .kernel] {
+        for role in [PageRole.anonymous, .kernelData, .signedImageCode, .guestRam] {
+          XCTAssertFalse(allowed(leaf512GiB, .rv64, depth: depth, space: space, role: role))
+          XCTAssertFalse(
+            allowed(
+              leaf512GiB, .rv64, depth: depth, space: space, role: role,
+              format: .rv64(
+                sv57: true, extendedSoftwareBits: true,
+                addressing: .architecturalMaximum)))
+        }
+      }
+    }
+    // The user variant of the same grain is no more admissible than the
+    // supervisor one, in either mode.
+    let userLeaf512GiB = rv(address: 0, r: true, user: true)
+    XCTAssertFalse(allowed(userLeaf512GiB, .rv64, depth: 3, space: .user, role: .anonymous))
+    XCTAssertFalse(
+      allowed(
+        userLeaf512GiB, .rv64, depth: 4, space: .user, role: .anonymous,
+        format: .rv64(
+          sv57: true, extendedSoftwareBits: false,
+          addressing: .architecturalMaximum)))
+    // The 1 GiB depth-two grain keeps its user and kernel forms in both
+    // modes exactly as before.
+    let gibLeaf = rv(address: 0x4000_0000, r: true)
+    XCTAssertTrue(allowed(gibLeaf, .rv64, depth: 2, space: .kernel, role: .kernelData))
+    XCTAssertTrue(
+      allowed(
+        gibLeaf, .rv64, depth: 2, space: .kernel, role: .kernelData,
+        format: .rv64(
+          sv57: true, extendedSoftwareBits: false,
+          addressing: .architecturalMaximum)))
+    let userGibLeaf = rv(address: 0x4000_0000, r: true, user: true)
+    XCTAssertTrue(allowed(userGibLeaf, .rv64, depth: 2, space: .user, role: .anonymous))
+    // Table pointers at the upper depths remain valid branch publication:
+    // they are how the walk reaches the lower levels at all.
+    let tablePointer = rv(address: 0x4000_0000)
+    XCTAssertTrue(allowed(tablePointer, .rv64, depth: 3, space: .kernel, role: .pageTable))
+    XCTAssertTrue(
+      allowed(
+        tablePointer, .rv64, depth: 4, space: .kernel, role: .pageTable,
+        format: .rv64(
+          sv57: true, extendedSoftwareBits: false,
+          addressing: .architecturalMaximum)))
+    // Spaceless inspection decodes no larger grain either: the refusal is a
+    // property of the publication vocabulary, not of the write's half.
+    XCTAssertNil(
+      decodePageTableEntry(
+        leaf512GiB, architecture: .rv64, depthFromLeaf: 3,
         format: .rv64(
           sv57: false, extendedSoftwareBits: false,
           addressing: .architecturalMaximum)))

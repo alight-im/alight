@@ -24,16 +24,24 @@ public final class TvmmX64Events {
 
   /// Event status bits.
   public static let processorEvent: UInt32 = 1
+  public static let pciEvent: UInt32 = 2
 
   /// Register offsets in `registers`, each a 32-bit word. The status word
   /// holds what happened until the guest writes the bits back. A
   /// processor's bit is bit `index % 32` of word `index / 32` of the
   /// present words and of the arrival words; an arrival bit is cleared by
-  /// writing it.
+  /// writing it. The 32 PCI slots have one word each after those arrays.
+  /// Their present word is the machine's, their arrival and withdrawal words
+  /// are write-one-to-clear, and a bit written to the eject-request word
+  /// asks the machine to remove that slot.
   public static let statusOffset: UInt64 = 0
   public static let presentOffset: UInt64 = 0x40
   public static let arrivedOffset: UInt64 = 0x80
   public static let processorWords = 8
+  public static let pciPresentOffset: UInt64 = 0xa0
+  public static let pciArrivedOffset: UInt64 = 0xa4
+  public static let pciWithdrawnOffset: UInt64 = 0xa8
+  public static let pciEjectRequestOffset: UInt64 = 0xac
 
   public let processorLimit: Int
   private let deliver: (UInt64, UInt32) -> Bool
@@ -49,11 +57,19 @@ public final class TvmmX64Events {
   private var status: UInt32 = 0
   private var present = [UInt32](repeating: 0, count: TvmmX64Events.processorWords)
   private var arrived = [UInt32](repeating: 0, count: TvmmX64Events.processorWords)
+  private var pciPresent: UInt32 = 0
+  private var pciArrived: UInt32 = 0
+  private var pciWithdrawn: UInt32 = 0
+  private var pciEjectRequests: UInt32 = 0
 
   /// `deliver` injects an interrupt message (address, data) into the
   /// machine; false when it could not, and the edge is kept.
+  /// `initialPciSlots` is the bit mask of functions the machine already
+  /// has. They are present without arrival events: they were there before
+  /// the guest started.
   public init?(
-    processorLimit: Int, bootProcessors: Int, deliver: @escaping (UInt64, UInt32) -> Bool
+    processorLimit: Int, bootProcessors: Int, initialPciSlots: UInt32 = 0,
+    deliver: @escaping (UInt64, UInt32) -> Bool
   ) {
     guard bootProcessors >= 1, bootProcessors <= processorLimit,
       processorLimit <= TvmmX64Events.processorWords * 32,
@@ -61,6 +77,7 @@ public final class TvmmX64Events {
     else { return nil }
     self.processorLimit = processorLimit
     self.deliver = deliver
+    pciPresent = initialPciSlots
     for index in 0..<bootProcessors { present[index >> 5] |= 1 << UInt32(index & 31) }
   }
 
@@ -69,6 +86,57 @@ public final class TvmmX64Events {
   }
 
   public var presentProcessors: Int { present.reduce(0) { $0 + $1.nonzeroBitCount } }
+
+  /// Bit masks of the machine's 32 PCI slots. The runtime uses the present
+  /// mask to prove that firmware visibility and bridge occupancy are the
+  /// same fact before any vCPU runs.
+  public var pciPresentMask: UInt32 { pciPresent }
+  public var pciEjectRequestMask: UInt32 { pciEjectRequests }
+
+  /// A function was installed in PCI slot `slot`. If its earlier withdrawal
+  /// is still an unacknowledged event, installation and withdrawal cancel in
+  /// the guest-visible log: the guest never saw the slot become empty.
+  /// Otherwise this is an arrival. False only for a slot already present.
+  public func addPci(slot: Int) -> Bool {
+    guard (0..<32).contains(slot) else { return false }
+    let bit = UInt32(1) << UInt32(slot)
+    guard pciPresent & bit == 0 else { return false }
+    pciPresent |= bit
+    if pciWithdrawn & bit != 0 {
+      pciWithdrawn &= ~bit
+    } else {
+      pciArrived |= bit
+    }
+    raise(TvmmX64Events.pciEvent)
+    return true
+  }
+
+  /// The function of PCI slot `slot` was hidden from the guest. If its
+  /// arrival is still unacknowledged the two transitions cancel; otherwise
+  /// this is a withdrawal. The eject request itself remains until cleanup
+  /// succeeds, so a quarantined removal can be retried. False only for a
+  /// slot already absent.
+  public func withdrawPci(slot: Int) -> Bool {
+    guard (0..<32).contains(slot) else { return false }
+    let bit = UInt32(1) << UInt32(slot)
+    guard pciPresent & bit != 0 else { return false }
+    pciPresent &= ~bit
+    if pciArrived & bit != 0 {
+      pciArrived &= ~bit
+    } else {
+      pciWithdrawn |= bit
+    }
+    raise(TvmmX64Events.pciEvent)
+    return true
+  }
+
+  /// Clear an eject request that cannot refer to a live removal any more
+  /// (the slot is already absent and not quarantined). Retained requests of
+  /// quarantined removals are what make a later retry possible.
+  public func clearPciEjectRequest(slot: Int) {
+    guard (0..<32).contains(slot) else { return }
+    pciEjectRequests &= ~(UInt32(1) << UInt32(slot))
+  }
 
   /// A processor was added: the guest finds it present and is told to look.
   /// False when the machine has no such processor to add.
@@ -162,6 +230,10 @@ public final class TvmmX64Events {
       return UInt64(present[word - presentWord])
     case arrivedWord..<arrivedWord + TvmmX64Events.processorWords:
       return UInt64(arrived[word - arrivedWord])
+    case Int(TvmmX64Events.pciPresentOffset / 4): return UInt64(pciPresent)
+    case Int(TvmmX64Events.pciArrivedOffset / 4): return UInt64(pciArrived)
+    case Int(TvmmX64Events.pciWithdrawnOffset / 4): return UInt64(pciWithdrawn)
+    case Int(TvmmX64Events.pciEjectRequestOffset / 4): return UInt64(pciEjectRequests)
     default: return 0
     }
   }
@@ -188,6 +260,12 @@ public final class TvmmX64Events {
       if status != 0 { edge(pin: TvmmX64Events.eventLine) }
     case arrivedWord..<arrivedWord + TvmmX64Events.processorWords:
       arrived[word - arrivedWord] &= ~value
+    case Int(TvmmX64Events.pciArrivedOffset / 4):
+      pciArrived &= ~value
+    case Int(TvmmX64Events.pciWithdrawnOffset / 4):
+      pciWithdrawn &= ~value
+    case Int(TvmmX64Events.pciEjectRequestOffset / 4):
+      pciEjectRequests |= value
     default: break
     }
   }
@@ -202,11 +280,11 @@ public final class TvmmX64Events {
 
   // MARK: Stopped state
 
-  private static let stateRevision: UInt8 = 1
+  private static let stateRevision: UInt8 = 2
 
   /// The state a snapshot holds: revision, selector, identifier, the
   /// processor limit, the latched edges, the status word, the redirection
-  /// table and the processor words.
+  /// table, the processor words and the four PCI slot words.
   public func stoppedState() -> [UInt8] {
     var out: [UInt8] = [TvmmX64Events.stateRevision, selector, identifier, 0]
     func put(_ value: UInt64, _ width: Int) {
@@ -218,6 +296,10 @@ public final class TvmmX64Events {
     for entry in redirection { put(entry, 8) }
     for word in present { put(UInt64(word), 4) }
     for word in arrived { put(UInt64(word), 4) }
+    put(UInt64(pciPresent), 4)
+    put(UInt64(pciArrived), 4)
+    put(UInt64(pciWithdrawn), 4)
+    put(UInt64(pciEjectRequests), 4)
     return out
   }
 
@@ -226,7 +308,7 @@ public final class TvmmX64Events {
   /// false, with nothing changed, otherwise.
   public func restoreStoppedState(_ state: [UInt8], processors: Int) -> Bool {
     let words = TvmmX64Events.processorWords
-    guard state.count == 16 + 8 * TvmmX64Events.pinCount + 8 * words,
+    guard state.count == 16 + 8 * TvmmX64Events.pinCount + 8 * words + 16,
       state[0] == TvmmX64Events.stateRevision, state[3] == 0
     else { return false }
     func word(_ at: Int, _ width: Int) -> UInt64 {
@@ -250,7 +332,15 @@ public final class TvmmX64Events {
       nowArrived.append(UInt32(word(at, 4)))
       at += 4
     }
-    guard processors >= 1, processors <= processorLimit else { return false }
+    let nowPciPresent = UInt32(word(at, 4))
+    let nowPciArrived = UInt32(word(at + 4, 4))
+    let nowPciWithdrawn = UInt32(word(at + 8, 4))
+    let nowPciEjects = UInt32(word(at + 12, 4))
+    guard processors >= 1, processors <= processorLimit,
+      nowPciArrived & ~nowPciPresent == 0,
+      nowPciArrived & nowPciWithdrawn == 0,
+      nowPciWithdrawn & nowPciPresent == 0
+    else { return false }
     for index in 0..<words * 32 {
       let bit = nowPresent[index >> 5] & (1 << UInt32(index & 31)) != 0
       guard bit == (index < processors) else { return false }
@@ -263,6 +353,10 @@ public final class TvmmX64Events {
     redirection = table
     present = nowPresent
     arrived = nowArrived
+    pciPresent = nowPciPresent
+    pciArrived = nowPciArrived
+    pciWithdrawn = nowPciWithdrawn
+    pciEjectRequests = nowPciEjects
     return true
   }
 }

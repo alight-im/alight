@@ -11,8 +11,8 @@
 /// transmitter. Bytes are erased only after the UART accepts them. The small
 /// bound keeps one polling turn bounded; later polls drain the rest.
 @discardableResult
-public func drainDebugSerialOutput<Registers: DebugSerialRegisters>(
-  line: PolledSerial16550<Registers>, output: inout DebugOutputBuffer,
+public func drainDebugSerialOutput<Line: DebugSerialLine>(
+  line: Line, output: inout DebugOutputBuffer,
   maximumBytes: UInt64 = 32
 ) -> UInt64 {
   var sent: UInt64 = 0
@@ -40,8 +40,8 @@ public func drainDebugSerialOutput<Registers: DebugSerialRegisters>(
 /// partial reply is erased. A serial line has no reset frame with which a
 /// half-written packet could be cancelled, so no truncated reply is emitted.
 @discardableResult
-public func pollDebugSerialTransport<Registers: DebugSerialRegisters>(
-  line: PolledSerial16550<Registers>,
+public func pollDebugSerialTransport<Line: DebugSerialLine>(
+  line: Line,
   transport: inout DebugTransport,
   output: inout DebugOutputBuffer,
   scratch: inout DebugPacketScratch,
@@ -156,10 +156,10 @@ public func pollDebugSerialTransport<Registers: DebugSerialRegisters>(
 /// are published then. Output overflow uses the same fail-closed session
 /// abandonment as input-driven output.
 @discardableResult
-public func machineStoppedDebugSerialTransport<Registers: DebugSerialRegisters>(
+public func machineStoppedDebugSerialTransport<Line: DebugSerialLine>(
   thread: UInt64,
   cause: DebugStopCause? = nil,
-  line: PolledSerial16550<Registers>,
+  line: Line,
   transport: inout DebugTransport,
   output: inout DebugOutputBuffer,
   threadCount: UInt64 = 1,
@@ -194,12 +194,12 @@ public func machineStoppedDebugSerialTransport<Registers: DebugSerialRegisters>(
 /// hardware debugging passes the same backend operations to this trap path,
 /// breakpoint insertion and disconnect closeout.
 @discardableResult
-public func machineTrapDebugSerialTransport<Registers: DebugSerialRegisters>(
+public func machineTrapDebugSerialTransport<Line: DebugSerialLine>(
   cpu: UInt32,
   programCounter: UInt64,
   singleStep: Bool,
   trapRegisters: (UInt32) -> UInt8,
-  line: PolledSerial16550<Registers>,
+  line: Line,
   transport: inout DebugTransport,
   control: inout DebugMachineControl,
   board: borrowing DebugStopBoard,
@@ -237,7 +237,7 @@ public func machineTrapDebugSerialTransport<Registers: DebugSerialRegisters>(
 /// evidence. The register accessors must denote exactly the captured set of
 /// `thread`; otherwise the composition uses the cause-only form above.
 @discardableResult
-public func machineStoppedDebugSerialTransport<Registers: DebugSerialRegisters>(
+public func machineStoppedDebugSerialTransport<Line: DebugSerialLine>(
   thread: UInt64,
   cause: DebugStopCause? = nil,
   targetArchitecture: DebugTargetArchitecture,
@@ -246,7 +246,7 @@ public func machineStoppedDebugSerialTransport<Registers: DebugSerialRegisters>(
   registerSpan: (UInt64) -> (offset: UInt64, bytes: UInt64)?,
   threadCount: UInt64 = 1,
   threadProgramCounter: ((UInt64) -> UInt64?)? = nil,
-  line: PolledSerial16550<Registers>,
+  line: Line,
   transport: inout DebugTransport,
   output: inout DebugOutputBuffer,
   resumeAll: () -> Void

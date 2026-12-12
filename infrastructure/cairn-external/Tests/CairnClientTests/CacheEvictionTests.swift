@@ -292,3 +292,98 @@ struct WorkspaceStateCleanupTests {
     #expect(FileManager.default.fileExists(atPath: running.path))
   }
 }
+
+/// Controls one deliberately unfinished snapshot fetch.
+private actor SnapshotFetchGate {
+  private(set) var invocations = 0
+  private(set) var started = false
+  private var released = false
+
+  func start() {
+    invocations += 1
+    started = true
+  }
+
+  func waitForRelease() async {
+    while !released {
+      try? await Task.sleep(nanoseconds: 1_000_000)
+    }
+  }
+
+  func release() {
+    released = true
+  }
+}
+
+@Suite("daemon-wide immutable snapshot fetches")
+struct SharedSnapshotFetchTests {
+  @Test func concurrentWorkspacesShareOneInFlightFetchEvenAfterACallerLeaves() async throws {
+    let scope = "shared-fetch-\(UUID().uuidString)"
+    let expected = [SnapshotFile(path: "dir/file.txt", blob: blobId(of: Data("contents".utf8)))]
+    let gate = SnapshotFetchGate()
+    let operation: @Sendable () async throws -> [SnapshotFile] = {
+      await gate.start()
+      await gate.waitForRelease()
+      return expected
+    }
+    let first = Task {
+      try await SharedSnapshotItems.shared.fetch(
+        scope: scope, repo: "repo", sequence: 1, path: "", operation: operation)
+    }
+    var started = false
+    for _ in 0..<1_000 {
+      if await gate.started {
+        started = true
+        break
+      }
+      try await Task.sleep(nanoseconds: 1_000_000)
+    }
+    #expect(started)
+
+    // The first caller going away (a timeout or command cancellation) is not
+    // a reason to abandon immutable work every other workspace is waiting for.
+    first.cancel()
+    let second = Task {
+      try await SharedSnapshotItems.shared.fetch(
+        scope: scope, repo: "repo", sequence: 1, path: "", operation: operation)
+    }
+    await gate.release()
+
+    #expect(try await second.value == expected)
+    #expect(await gate.invocations == 1)
+  }
+
+  @Test func concurrentWorkspacesShareOneSnapshotIndexConstruction() async throws {
+    let scope = "shared-index-\(UUID().uuidString)"
+    let items = [SnapshotFile(path: "dir/file.txt", blob: blobId(of: Data("contents".utf8)))]
+    let gate = SnapshotFetchGate()
+    let operation: @Sendable () async throws -> Snapshot = {
+      await gate.start()
+      await gate.waitForRelease()
+      return Snapshot(items: items)
+    }
+    let first = Task {
+      try await SharedSnapshotItems.shared.fetchSnapshot(
+        scope: scope, repo: "repo", sequence: 1, path: "", operation: operation)
+    }
+    var started = false
+    for _ in 0..<1_000 {
+      if await gate.started {
+        started = true
+        break
+      }
+      try await Task.sleep(nanoseconds: 1_000_000)
+    }
+    #expect(started)
+    let second = Task {
+      try await SharedSnapshotItems.shared.fetchSnapshot(
+        scope: scope, repo: "repo", sequence: 1, path: "", operation: operation)
+    }
+    await gate.release()
+
+    let firstSnapshot = try await first.value
+    let secondSnapshot = try await second.value
+    #expect(firstSnapshot.count == secondSnapshot.count)
+    #expect(await gate.invocations == 1)
+  }
+}

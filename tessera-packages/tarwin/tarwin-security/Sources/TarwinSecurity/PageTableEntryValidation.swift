@@ -999,7 +999,10 @@ private func decodeX64(
 }
 
 /// RISC-V Sv48/Sv57 entry with mandatory Svpbmt, Svnapot and Zicfiss. Depth
-/// 0 is the 4 KiB level. Sv57 alone has depth 4. Bits 58:54 are always
+/// 0 is the 4 KiB level. Sv57 alone has depth 4. Leaves exist only through
+/// depth 2: Tarwin's rv64 publication vocabulary ends at the 1 GiB grain, so
+/// the architecturally encodable root-level forms are foreign state rather
+/// than large mappings. Bits 58:54 are always
 /// reserved; bits 60:59 are nonzero-reserved without machine-wide
 /// Svrsw60t59b evidence and exact leaf-local software metadata with it.
 private func decodeRV64(
@@ -1035,6 +1038,18 @@ private func decodeRV64(
     else { return nil }
     return .table(physicalAddress: tableAddress)
   }
+  // Tarwin's rv64 host publication vocabulary ends at the 1 GiB grain.
+  // Transparent user and file-cache promotion has only the 2 MiB and 1 GiB
+  // kinds (`tarwin-mm`'s `LargePageKind` names no larger rv64 form), the
+  // kernel direct map publishes 1 GiB leaves at most even where alignment
+  // and extent would fill a larger grain, and no constructor, promotion
+  // path or protection edit publishes a leaf at depth three or four. The
+  // grains are architecturally encodable — a root-level leaf is valid in
+  // both translation modes — so this is not a claim that the encoding is
+  // malformed: it is foreign translation-grain state whatever its
+  // permission bits, in either half. Table pointers at those depths remain
+  // the branch publication of the walk above and are unaffected.
+  guard depth <= 2 else { return nil }
   if writable && !readable {
     // Zicfiss gives the W-without-R final-level encoding to shadow-stack
     // memory. The W+X-without-R encoding remains reserved, and the

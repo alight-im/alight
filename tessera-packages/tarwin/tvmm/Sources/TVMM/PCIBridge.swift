@@ -37,6 +37,13 @@ public final class VirtioPCIBridge {
     self.aperture = aperture
     self.window = window
   }
+  /// Slots currently visible to the guest, bit `slot` of the low word.
+  /// A quarantined removal is already absent even though its cleanup still
+  /// owns the slot.
+  public var presentSlotMask: UInt32 {
+    slots.keys.reduce(0) { $0 | (removing.contains($1) ? 0 : UInt32(1) << UInt32($1)) }
+  }
+
   public func install(_ function: VirtioPCIFunction, slot: Int) -> Bool {
     install(function, slot: slot) { _ in true }
   }
@@ -85,6 +92,15 @@ public final class VirtioPCIBridge {
   /// and governs when a new function may occupy the slot.
   public func isQuarantined(slot: Int) -> Bool {
     removing.contains(slot)
+  }
+
+  /// The function occupying `slot`, including one whose removal is still
+  /// quarantined: its backend cleanup owns host resources until it finishes,
+  /// so the object remains answerable for its stopped state. Callers walking
+  /// the guest-visible population use `presentSlotMask` to choose their
+  /// slots; this lookup alone does not prove visibility.
+  public func function(slot: Int) -> VirtioPCIFunction? {
+    slots[slot]
   }
 
   private func ecam(_ at: UInt64, _ width: Int) -> Bool {

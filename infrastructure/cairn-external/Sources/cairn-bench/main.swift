@@ -23,10 +23,15 @@ actor BenchApi: WorkspaceApi {
   let blobs: [String: Data]
   let changedFilesByDirectory: [String: [SnapshotFile]]
   let packLatencyNanoseconds: UInt64
-  /// How many `/files` rows were answered: the server work a sync costs.
+  /// How many `/files` requests and rows were answered: the server work a
+  /// scan or sync costs.
+  private(set) var filesRequestsServed = 0
   private(set) var filesRowsServed = 0
   /// How many blob pack requests a prefetch made.
   private(set) var packRequestsServed = 0
+  /// How many folder listings a scan or sync asked for. Status must scale
+  /// through immutable file snapshots, not one of these per directory.
+  private(set) var treeRequestsServed = 0
 
   init(
     items: [SnapshotFile], changes: [SnapshotFile] = [], newest: UInt64 = 1,
@@ -57,17 +62,24 @@ actor BenchApi: WorkspaceApi {
 
   func get(_ path: String) async throws -> JSONValue {
     if path.contains("/files") {
-      var page = items[...]
+      // As on the server, `path` walks a directory; naming a file itself
+      // answers empty and the client falls back to its parent.
+      let root = query(path, "path") ?? ""
+      let visible = root.isEmpty
+        ? items
+        : items.filter { $0.path.hasPrefix(root + "/") }
+      var page = visible[...]
       var next: JSONValue = .null
       if let limit = query(path, "limit").flatMap(Int.init) {
-        if let after = query(path, "after"), let index = items.firstIndex(where: { $0.path > after }) {
-          page = items[index...]
+        if let after = query(path, "after"), let index = visible.firstIndex(where: { $0.path > after }) {
+          page = visible[index...]
         } else if query(path, "after") != nil {
           page = []
         }
         page = page.prefix(limit)
-        if page.endIndex < items.endIndex, let last = page.last { next = .string(last.path) }
+        if page.endIndex < visible.endIndex, let last = page.last { next = .string(last.path) }
       }
+      filesRequestsServed += 1
       filesRowsServed += page.count
       return .object(["items": .array(page.map(row)), "next": next])
     }
@@ -83,6 +95,7 @@ actor BenchApi: WorkspaceApi {
       ])
     }
     if path.contains("/tree") {
+      treeRequestsServed += 1
       let directory = query(path, "path") ?? ""
       let files = query(path, "at") == String(newest) ? changedFilesByDirectory[directory] ?? [] : []
       return .object(["entries": .array(files.map { file in
@@ -204,6 +217,7 @@ func usage() -> Never {
     status-path           pathspec scan of one leaf directory
     diff-warm             clean diff after the metadata cache is hot
     sync-snapshot         the file list at a sequence 20 landings past the base
+    snapshot-concurrent   thirty-two workspaces fetching one uncached snapshot together
     sync-apply            apply and commit --files incoming files with the undo log enabled
     fetch-prefetch        packed cache prefetch of every file's blob
     output-size           iterative measurement of a generated-output tree
@@ -396,7 +410,7 @@ do {
   }
   let needsSeededTree = !options.cases.isDisjoint(with: [
     "snapshot-load", "status-cold", "status-warm", "status-warm-restart", "status-path",
-    "diff-warm", "sync-snapshot", "fetch-prefetch",
+    "diff-warm", "sync-snapshot", "snapshot-concurrent", "fetch-prefetch",
   ])
   if !options.useExisting, needsSeededTree {
     let written = try await writeTree(root: root, files: options.files, fileBytes: options.fileBytes)
@@ -486,6 +500,12 @@ do {
     try await restarted.status(only: [pathspec])
     }
   }
+  if !options.cases.isDisjoint(with: ["status-cold", "status-warm", "status-warm-restart", "status-path"]) {
+    let treeRequests = await api.treeRequestsServed
+    print(
+      "{\"label\":\"\(jsonEscape(options.label))\",\"case\":\"status-scan-tree-requests\",\"files\":\(options.files),\"treeRequestsServed\":\(treeRequests)}"
+    )
+  }
   if options.cases.contains("diff-warm") {
     _ = try await measure(
     label: options.label, caseName: "diff-warm", files: options.files,
@@ -530,6 +550,47 @@ do {
     let served = await syncApi.filesRowsServed
     print(
       "{\"label\":\"\(jsonEscape(options.label))\",\"case\":\"sync-snapshot-server-rows\",\"files\":\(options.files),\"rowsServed\":\(served / options.repeats)}"
+    )
+  }
+  if options.cases.contains("snapshot-concurrent") {
+    // Thirty-two workspaces is the small end of a fleet machine. They share
+    // one store but have independent View actors, exactly as daemon workspaces
+    // do; without fetch coalescing an uncached immutable snapshot costs one
+    // server round-trip per workspace.
+    let store = LocalStore(home: home)
+    guard let base = store.loadSnapshot(repo: "bench", sequence: 1, prefix: "")?.items,
+      !base.isEmpty
+    else { throw ClientError("snapshot-concurrent needs the seeded base snapshot") }
+    let workspaceCount = 32
+    let concurrentHome = options.root.appendingPathComponent("snapshot-concurrent-home", isDirectory: true)
+    let concurrentStore = LocalStore(home: concurrentHome)
+    let concurrentApi = BenchApi(items: base)
+    let views = (0..<workspaceCount).map { _ in
+      View(repo: "bench", prefix: "", store: concurrentStore)
+    }
+    _ = try await measure(
+      label: options.label, caseName: "snapshot-concurrent", files: options.files,
+      fileBytes: options.fileBytes, repeatIndex: 0,
+      changes: { completed in completed }
+    ) {
+      try await withThrowingTaskGroup(of: Snapshot.self) { group in
+        for view in views {
+          group.addTask {
+            try await view.snapshot(api: concurrentApi, at: 1)
+          }
+        }
+        var completed = 0
+        while let snapshot = try await group.next() {
+          _ = snapshot
+          completed += 1
+        }
+        return completed
+      }
+    }
+    let requests = await concurrentApi.filesRequestsServed
+    let rows = await concurrentApi.filesRowsServed
+    print(
+      "{\"label\":\"\(jsonEscape(options.label))\",\"case\":\"snapshot-concurrent-server\",\"files\":\(options.files),\"workspaces\":\(workspaceCount),\"filesRequestsServed\":\(requests),\"rowsServed\":\(rows)}"
     )
   }
   if options.cases.contains("fetch-prefetch") {

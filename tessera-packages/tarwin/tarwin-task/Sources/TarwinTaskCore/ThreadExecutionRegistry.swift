@@ -603,6 +603,20 @@ public struct ProcessThreadRegistry: ~Copyable {
     return .started(restore)
   }
 
+  /// Resolve the exact resident generation occupying one stable thread-object
+  /// identifier. The object owner supplies the identifier only after it has
+  /// pinned the corresponding object, so the answer is the generation that
+  /// object evidence names at this instant; it is never a capability minted
+  /// from a bare user scalar. Lookup uses the registry's intrusive mixed-id
+  /// treap and therefore does not scan unrelated resident threads. Nil means
+  /// the identifier has no resident execution generation in this process:
+  /// either it was never admitted or its ended generation has already been
+  /// retired after machine-resource teardown.
+  public func token(forObjectID id: UInt64) -> ThreadExecutionToken? {
+    guard let slot = index(of: id), slots[slot].live else { return nil }
+    return ThreadExecutionToken(id: slots[slot].id, generation: slots[slot].generation)
+  }
+
   public func snapshot(of token: ThreadExecutionToken) -> ThreadExecutionSnapshot? {
     guard let slot = exactIndex(of: token), let contract = slots[slot].contract else { return nil }
     let visibleState: ThreadExecutionVisibleState

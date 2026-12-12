@@ -933,6 +933,16 @@ public struct ProcessExecutionLifecycle: ~Copyable {
     threads.snapshot(of: token)
   }
 
+  /// Resolve the exact resident generation occupying one stable thread-object
+  /// identifier in this process. This is evidence projection for a machine
+  /// boundary that already pinned the object: it does not turn a bare user
+  /// scalar into a capability, and it does not scan unrelated resident
+  /// threads. Nil means no resident generation of this process carries the
+  /// object identifier.
+  public func threadToken(forObjectID id: UInt64) -> ThreadExecutionToken? {
+    threads.token(forObjectID: id)
+  }
+
   /// Whether a memory-owner guard fault names the guarded user-stack mapping
   /// of this exact thread generation. This is execution-geometry evidence,
   /// not a scan of user memory: the immutable creation contract stores the

@@ -300,18 +300,23 @@ public struct TvmmX64Acpi {
     return String((0..<digits).reversed().map { symbols[value >> (4 * $0) & 15] })
   }
 
+
+  /// An absolute ACPI name path through `\_SB` (`\_SB.PCI0.S00_` in ACPI
+  /// source notation), used where a generic event device notifies an object
+  /// inside the PCI host bridge's namespace.
+  private static func systemName(_ segments: [String]) -> [UInt8] {
+    [0x5c, 0x2f, UInt8(segments.count)] + segments.flatMap { Array($0.utf8) }
+  }
+
   /// What a machine with platform events has under `\_SB_` (VM-063): the
   /// event registers, a device for each processor (`processors` holds
   /// each one's interrupt controller structure) whose status is the
   /// processor's present bit, and the generic event device, whose method
   /// tells the guest which processors arrived.
-  private static func eventObjects(processors structures: [[UInt8]]) -> [UInt8] {
-    let processors = structures.count
-    let words = (processors + 31) / 32
-    let local0: [UInt8] = [0x60]
-    let local1: [UInt8] = [0x61]
-    func store(_ value: [UInt8], _ target: [UInt8]) -> [UInt8] { [0x70] + value + target }
-
+  /// The operation region and fields the event methods and slot devices
+  /// read. These objects are emitted before the PCI host bridge so a slot
+  /// method never depends on forward namespace resolution.
+  private static func eventRegisterObjects(processorWords words: Int) -> [UInt8] {
     var out: [UInt8] = [0x5b, 0x80] + Array("EVR_".utf8) + [0x00]
     out += integer(TvmmX64Events.registers.base)
     out += integer(TvmmX64Events.registers.length)
@@ -326,7 +331,33 @@ public struct TvmmX64Acpi {
       }
       at = Int(offset) * 8 + 32 * words
     }
+    // The gap up to the first slot word is empty for a machine of the full
+    // 256 processors, whose words end exactly there; a zero-length field
+    // element is not a field.
+    let gap = Int(TvmmX64Events.pciPresentOffset) * 8 - at
+    if gap != 0 { fields += [0x00] + fieldLength(gap) }
+    for (segment, offset) in [
+      ("PCIP", TvmmX64Events.pciPresentOffset), ("PCIA", TvmmX64Events.pciArrivedOffset),
+      ("PCIW", TvmmX64Events.pciWithdrawnOffset), ("EJRQ", TvmmX64Events.pciEjectRequestOffset),
+    ] {
+      let bit = Int(offset) * 8
+      if bit != at { fields += [0x00] + fieldLength(bit - at) }
+      fields += Array(segment.utf8) + fieldLength(32)
+      at = bit + 32
+    }
     out += package([0x5b, 0x81], fields)
+    return out
+  }
+
+  private static func eventObjects(processors structures: [[UInt8]]) -> [UInt8] {
+    let processors = structures.count
+    let words = (processors + 31) / 32
+    let local0: [UInt8] = [0x60]
+    let local1: [UInt8] = [0x61]
+    let local2: [UInt8] = [0x62]
+    func store(_ value: [UInt8], _ target: [UInt8]) -> [UInt8] { [0x70] + value + target }
+
+    var out: [UInt8] = []
 
     var told: [UInt8] = []
     for word in 0..<words {
@@ -354,6 +385,19 @@ public struct TvmmX64Acpi {
       told += ifNonZero(local1, store(local1, arrived) + each)
     }
 
+    var pciTold: [UInt8] = []
+    for (field, local) in [("PCIA", local1), ("PCIW", local2)] {
+      var each: [UInt8] = []
+      for slot in 0..<32 {
+        let mask = integer(UInt64(1) << UInt64(slot))
+        let target = systemName(["_SB_", "PCI0", "S" + hex(slot, digits: 2) + "_"])
+        each += ifNonZero(and(local, mask), [0x86] + target + integer(1))
+      }
+      let name = Array(field.utf8)
+      pciTold += store(name, local)
+      pciTold += ifNonZero(local, store(local, name) + each)
+    }
+
     // The interrupt: extended descriptor, consumer, edge, active high,
     // exclusive, one global interrupt.
     var interrupt: [UInt8] = [0x89, 0x06, 0x00, 0x03, 0x01]
@@ -367,6 +411,7 @@ public struct TvmmX64Acpi {
     // happens after is another event.
     var event = store(Array("EVST".utf8), local0) + store(local0, Array("EVST".utf8))
     event += ifNonZero(and(local0, integer(UInt64(TvmmX64Events.processorEvent))), told)
+    event += ifNonZero(and(local0, integer(UInt64(TvmmX64Events.pciEvent))), pciTold)
     device += method("_EVT", arguments: 1, event)
     out += package([0x5b, 0x82], device)
     return out
@@ -376,6 +421,7 @@ public struct TvmmX64Acpi {
     pciMemory: GuestAperture, pciWindow: GuestAperture?, tpm: GuestAperture?, processors: [[UInt8]]
   ) -> [UInt8] {
     let pnp: (UInt8, UInt8, UInt8) = (0x50, 0x4e, 0x50)  // "PNP"
+    func store(_ value: [UInt8], _ target: [UInt8]) -> [UInt8] { [0x70] + value + target }
     // Bus 0 only, then the 32-bit memory window, then the end tag.
     var resources: [UInt8] = [0x88, 0x0d, 0x00, 0x02, 0x0c, 0x00]
     resources += [0, 0, 0, 0, 0, 0, 0, 0, 1, 0]
@@ -406,8 +452,25 @@ public struct TvmmX64Acpi {
     bridge += name("_BBN", integer(0))
     bridge += name("_UID", integer(0))
     bridge += name("_CRS", template)
+    if !processors.isEmpty {
+      for slot in 0..<32 {
+        let bit = UInt64(1) << UInt64(slot)
+        var device = Array(("S" + hex(slot, digits: 2) + "_").utf8)
+        device += name("_SUN", integer(UInt64(slot)))
+        device += name("_ADR", integer(UInt64(slot) << 16))
+        device += method(
+          "_STA", arguments: 0,
+          ifNonZero(and(Array("PCIP".utf8), integer(bit)), [0xa4] + integer(0x0f))
+            + [0xa4] + integer(0))
+        device += method("_EJ0", arguments: 0, store(integer(bit), Array("EJRQ".utf8)))
+        bridge += package([0x5b, 0x82], device)
+      }
+    }
     var system: [UInt8] = [0x5c]
     system += Array("_SB_".utf8)
+    if !processors.isEmpty {
+      system += eventRegisterObjects(processorWords: (processors.count + 31) / 32)
+    }
     system += package([0x5b, 0x82], bridge)
     if let tpm {
       // The TPM: the identifier every TPM 2.0 has, present and working, and

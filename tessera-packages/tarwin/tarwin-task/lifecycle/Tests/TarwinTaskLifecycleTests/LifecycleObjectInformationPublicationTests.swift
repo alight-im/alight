@@ -1,3 +1,4 @@
+import TarwinObject
 import TarwinObjectCalls
 import TarwinTaskCore
 import XCTest
@@ -17,7 +18,7 @@ private func publicationKeys() -> ProcessKeySet {
 private func publicationLaunch() -> ProcessLaunchContract {
   ProcessLaunchContract(
     isa: .aarch64,
-    identity: ProcessIdentity(
+    identity: TarwinTaskCore.ProcessIdentity(
       application: 3, process: 44, team: 5, signingSource: .tessera, developerMode: false,
       isMain: true),
     entitlements: 0, entitlementCeiling: .max, keys: publicationKeys(),
@@ -101,6 +102,81 @@ private func withPublicationJobs<T>(_ body: (inout JobTable) throws -> T) rethro
       jobs.createJob(parent: 1, id: 2, policy: publicationPolicy())
     else { fatalError("job-table construction failed") }
     return try body(&jobs)
+  }
+}
+
+/// Construct object headers first and use their issued never-reused koids as
+/// the identities in the job table and process execution owner. That mirrors
+/// the production edge: the execution owner does not choose object identity,
+/// it records the identity the object owner minted.
+private func withPublicationObjectEvidence<T>(
+  _ body: (
+    inout ProcessExecutionLifecycle, inout JobTable,
+    UnsafePointer<ObjectHeader>, UnsafePointer<ObjectHeader>, UnsafePointer<ObjectHeader>,
+    UnsafePointer<ObjectHeader>
+  ) throws -> T
+) throws -> T {
+  let sourceStorage = UnsafeMutablePointer<KoidSource>.allocate(capacity: 1)
+  sourceStorage.initialize(to: KoidSource())
+  let objects = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 5)
+  var initializedObjects = 0
+  defer {
+    for index in 0..<initializedObjects { (objects + index).deinitialize(count: 1) }
+    objects.deallocate()
+    sourceStorage.deinitialize(count: 1)
+    sourceStorage.deallocate()
+  }
+
+  (objects + 0).initialize(to: ObjectHeader(
+    source: sourceStorage.pointee, ownerJob: 0, kind: TarwinKind.job,
+    maximumRights: TarwinObjectRights.jobCreated)!)
+  initializedObjects += 1
+  (objects + 1).initialize(to: ObjectHeader(
+    source: sourceStorage.pointee, ownerJob: objects[0].koid, kind: TarwinKind.process,
+    maximumRights: TarwinObjectRights.processObjectCeiling)!)
+  initializedObjects += 1
+  (objects + 2).initialize(to: ObjectHeader(
+    source: sourceStorage.pointee, ownerJob: objects[0].koid, kind: TarwinKind.thread,
+    maximumRights: TarwinObjectRights.threadCreated)!)
+  initializedObjects += 1
+  (objects + 3).initialize(to: ObjectHeader(
+    source: sourceStorage.pointee, ownerJob: objects[0].koid, kind: TarwinKind.job,
+    maximumRights: TarwinObjectRights.jobCreated)!)
+  initializedObjects += 1
+  (objects + 4).initialize(to: ObjectHeader(
+    source: sourceStorage.pointee, ownerJob: objects[0].koid, kind: TarwinKind.process,
+    maximumRights: TarwinObjectRights.processObjectCeiling)!)
+  initializedObjects += 1
+
+  let rootJob = objects[0].koid
+  let processKoid = objects[1].koid
+  let threadKoid = objects[2].koid
+  let childJob = objects[3].koid
+  var threadStorage = [ThreadExecutionSlot](repeating: ThreadExecutionSlot(), count: 4)
+  var jobStorage = [JobSlot](repeating: JobSlot(), count: 4)
+  return try threadStorage.withUnsafeMutableBufferPointer { threadBuffer in
+    try jobStorage.withUnsafeMutableBufferPointer { jobBuffer in
+      var jobs = JobTable(storage: jobBuffer)
+      guard jobs.createRoot(id: rootJob, policy: publicationPolicy()),
+        jobs.createJob(parent: rootJob, id: childJob, policy: publicationPolicy())
+      else { throw PublicationAdapterTestFailure.construction }
+      guard var lifecycle = ProcessExecutionLifecycle(
+        threadStorage: threadBuffer,
+        launch: publicationLaunch(),
+        job: childJob,
+        processObjectKoid: processKoid,
+        jobs: jobs,
+        startTime: 123_456,
+        initialResidentBytes: 128 * 1024,
+        initialMappedBytes: 256 * 1024,
+        mainThreadID: threadKoid,
+        mainThreadContract: publicationThread(id: threadKoid),
+        mainThreadRuntime: publicationRuntime(id: threadKoid))
+      else { throw PublicationAdapterTestFailure.construction }
+      return try body(
+        &lifecycle, &jobs, UnsafePointer(objects + 1), UnsafePointer(objects + 2),
+        UnsafePointer(objects + 3), UnsafePointer(objects + 4))
+    }
   }
 }
 
@@ -290,6 +366,168 @@ final class LifecycleObjectInformationPublicationTests: XCTestCase {
         XCTFail("expected fault outcome, got \(outcome)")
         return
       }
+    }
+  }
+
+  func testObjectPinnedPublicationUsesExactProcessThreadAndJobEvidence() throws {
+    try withPublicationObjectEvidence { lifecycle, jobs, processObject, threadObject, jobObject, _ in
+      guard let processRequest = publicationRequest(topic: .process, capacity: 96),
+        let threadRequest = publicationRequest(topic: .thread, capacity: 48),
+        let jobRequest = publicationRequest(topic: .job, capacity: 48)
+      else {
+        XCTFail("request construction failed")
+        return
+      }
+
+      var processOutput = [UInt8](repeating: 0, count: 96)
+      let processOutcome = LifecycleObjectInformationPublication.publishProcessObject(
+        lifecycle,
+        object: processObject,
+        request: processRequest,
+        copyToUser: { address, bytes in
+          captureCopy(into: &processOutput, base: 0x2000, address: address, bytes: bytes)
+          return true
+        })
+      guard case .written(let processBytes) = processOutcome else {
+        XCTFail("expected process write, got \(processOutcome)")
+        return
+      }
+      XCTAssertEqual(processBytes, 96)
+      var expectedProcess = [UInt8](repeating: 0, count: 96)
+      expectedProcess.withUnsafeMutableBytes { raw in
+        XCTAssertEqual(ProcessInformationWire.write(lifecycle.information, into: raw), .written)
+      }
+      XCTAssertEqual(processOutput, expectedProcess)
+
+      var threadOutput = [UInt8](repeating: 0, count: 48)
+      let threadOutcome = LifecycleObjectInformationPublication.publishThreadObject(
+        lifecycle,
+        object: threadObject,
+        request: threadRequest,
+        copyToUser: { address, bytes in
+          captureCopy(into: &threadOutput, base: 0x2000, address: address, bytes: bytes)
+          return true
+        })
+      guard case .written(let threadBytes) = threadOutcome,
+        let threadInformation = lifecycle.threadInformation(of: lifecycle.mainThread)
+      else {
+        XCTFail("expected thread write, got \(threadOutcome)")
+        return
+      }
+      XCTAssertEqual(threadBytes, 48)
+      var expectedThread = [UInt8](repeating: 0, count: 48)
+      expectedThread.withUnsafeMutableBytes { raw in
+        XCTAssertEqual(ThreadInformationWire.write(threadInformation, into: raw), .written)
+      }
+      XCTAssertEqual(threadOutput, expectedThread)
+
+      var jobOutput = [UInt8](repeating: 0, count: 48)
+      let jobOutcome = LifecycleObjectInformationPublication.publishJobObject(
+        jobs,
+        object: jobObject,
+        request: jobRequest,
+        copyToUser: { address, bytes in
+          captureCopy(into: &jobOutput, base: 0x2000, address: address, bytes: bytes)
+          return true
+        })
+      guard case .written(let jobBytes) = jobOutcome else {
+        XCTFail("expected job write, got \(jobOutcome)")
+        return
+      }
+      XCTAssertEqual(jobBytes, 48)
+      var expectedJob = [UInt8](repeating: 0, count: 48)
+      expectedJob.withUnsafeMutableBytes { raw in
+        XCTAssertEqual(jobs.writeInformation(of: jobObject.pointee.koid, into: raw), .written)
+      }
+      XCTAssertEqual(jobOutput, expectedJob)
+    }
+  }
+
+  func testObjectPinnedPublicationRejectsMismatchedObjectEvidenceBeforeCopy() throws {
+    try withPublicationObjectEvidence { lifecycle, jobs, processObject, threadObject, jobObject, foreignProcess in
+      guard let processRequest = publicationRequest(topic: .process, capacity: 96),
+        let threadRequest = publicationRequest(topic: .thread, capacity: 48),
+        let jobRequest = publicationRequest(topic: .job, capacity: 48)
+      else {
+        XCTFail("request construction failed")
+        return
+      }
+      var copyCalls = 0
+      let copy = { (_: UInt64, _: UnsafeRawBufferPointer) in
+        copyCalls += 1
+        return true
+      }
+
+      let foreignOutcome = LifecycleObjectInformationPublication.publishProcessObject(
+        lifecycle,
+        object: foreignProcess,
+        request: processRequest,
+        copyToUser: copy)
+      let wrongThreadKind = LifecycleObjectInformationPublication.publishThreadObject(
+        lifecycle,
+        object: processObject,
+        request: threadRequest,
+        copyToUser: copy)
+      let wrongJobKind = LifecycleObjectInformationPublication.publishJobObject(
+        jobs,
+        object: processObject,
+        request: jobRequest,
+        copyToUser: copy)
+      let wrongProcessKind = LifecycleObjectInformationPublication.publishProcessObject(
+        lifecycle,
+        object: threadObject,
+        request: processRequest,
+        copyToUser: copy)
+
+      guard case .unsupported = foreignOutcome,
+        case .unsupported = wrongThreadKind,
+        case .unsupported = wrongJobKind,
+        case .unsupported = wrongProcessKind
+      else {
+        XCTFail("mismatched object evidence was accepted")
+        return
+      }
+      XCTAssertEqual(copyCalls, 0)
+    }
+  }
+
+  func testObjectPinnedThreadPublicationStopsAfterGenerationRetirement() throws {
+    try withPublicationObjectEvidence { lifecycle, jobs, _, threadObject, jobObject, _ in
+      guard let request = publicationRequest(topic: .thread, capacity: 48),
+        let resources = ProcessResourceSummary(
+          handlesToClose: 1, memoryBytesToRelease: 128 * 1024,
+          observersToNotify: 0, job: jobObject.pointee.koid)
+      else {
+        XCTFail("evidence construction failed")
+        return
+      }
+      guard case .started = lifecycle.startThread(lifecycle.mainThread) else {
+        XCTFail("main thread start refused")
+        return
+      }
+      let end = lifecycle.threadExited(
+        lifecycle.mainThread, code: 0, resources: resources, jobs: &jobs)
+      guard case .ended = end else {
+        XCTFail("thread exit refused: \(end)")
+        return
+      }
+      let drain = lifecycle.drainEndedThreads(maximum: 1) { _ in true }
+      XCTAssertEqual(drain.retired, 1)
+
+      var copyCalls = 0
+      let outcome = LifecycleObjectInformationPublication.publishThreadObject(
+        lifecycle,
+        object: threadObject,
+        request: request,
+        copyToUser: { _, _ in
+          copyCalls += 1
+          return true
+        })
+      guard case .unsupported = outcome else {
+        XCTFail("retired generation produced an information answer")
+        return
+      }
+      XCTAssertEqual(copyCalls, 0)
     }
   }
 

@@ -1,8 +1,8 @@
 #!/bin/sh
 # Build the x64 debug network probe image into the directory given: the
-# wire and driver parts of the debug image compiled as kernel code is
-# (Embedded Swift, no allocation), linked with the entry assembly in the
-# upper half at the physical addresses QEMU's PVH entry loads them.
+# whole debug image compiled as kernel code is (Embedded Swift, no
+# allocation), linked with the entry assembly in the upper half at the
+# physical addresses QEMU's PVH entry loads them.
 #
 # EMBEDDED_SWIFTC names the swift.org toolchain compiler when the `swiftc`
 # on PATH cannot build freestanding Embedded Swift; its sibling clang and
@@ -61,18 +61,13 @@ object() { # module, extra swiftc arguments..., sources
     -module-name "$module" "$@" -c -o "$out/$module.o"
 }
 
-# The wire transport and its polled device driver are the part of the debug
-# image this probe exercises; the remote protocol above them is not part of
-# the module the probe compiles.
+# The whole debug image is the module this probe exercises: the wire
+# transport, its polled device driver and the transport-independent byte
+# pump with the remote protocol above them. Sections nothing references
+# are collected at the link.
 object TarwinDebugImage -emit-module \
   -emit-module-path "$out/TarwinDebugImage.swiftmodule" \
-  "$root/Sources/TarwinDebugImage/NetworkEndpoint.swift" \
-  "$root/Sources/TarwinDebugImage/NetworkWire.swift" \
-  "$root/Sources/TarwinDebugImage/OutputBuffer.swift" \
-  "$root/Sources/TarwinDebugImage/PolledNetwork.swift" \
-  "$root/Sources/TarwinDebugImage/PolledStorage.swift" \
-  "$root/Sources/TarwinDebugImage/PolledVirtioBlock.swift" \
-  "$root/Sources/TarwinDebugImage/PolledVirtioNet.swift"
+  "$root/Sources/TarwinDebugImage/"*.swift
 object NetworkProbe -I "$out" "$here/Probe.swift"
 
 # Linked in the upper half, loaded at physical addresses: the PVH note

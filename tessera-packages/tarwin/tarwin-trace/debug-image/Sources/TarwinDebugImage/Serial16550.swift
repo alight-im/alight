@@ -60,3 +60,17 @@ public struct PolledSerial16550<Registers: DebugSerialRegisters> {
     return true
   }
 }
+
+/// One polled serial line as the serial composition boundaries consume it.
+/// The 16550 family and the Arm PrimeCell PL011 are the two UARTs of the
+/// machines Tarwin's debugger runs on; the byte pump above them never knows
+/// which one carries it.
+public protocol DebugSerialLine {
+  /// The next received byte, or nil when the line has delivered none.
+  func receive() -> UInt8?
+  /// Sends one byte without waiting, or returns false when the transmitter
+  /// cannot take it now.
+  func sendNow(_ byte: UInt8) -> Bool
+}
+
+extension PolledSerial16550: DebugSerialLine {}

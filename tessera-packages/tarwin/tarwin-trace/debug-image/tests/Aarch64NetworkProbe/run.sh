@@ -1,9 +1,11 @@
 #!/bin/sh
 # Execute the debug network probe on QEMU's virt machine (Tarwin section
-# 28.5): the debug image's polled virtio-net driver and fixed TCP endpoint
-# carry a byte stream against the host peer through QEMU's user networking.
-# The host resolves the endpoint by ARP, completes the TCP handshake, has a
-# fixed 2,000-byte pattern echoed back exactly and closes.
+# 28.5): the debug image's polled virtio-net driver, fixed TCP endpoint
+# and production debugger byte pump carry a real remote-protocol session
+# against the host debugger through QEMU's user networking. The host
+# resolves the endpoint by ARP, completes the TCP handshake, reads and
+# writes exact registers and memory both ways, is refused exactly out of
+# range and detaches.
 #
 # AARCH64_QEMU names the emulator to use; EMBEDDED_SWIFTC names the
 # swift.org toolchain compiler when the `swiftc` on PATH cannot build
@@ -57,7 +59,7 @@ if ! python3 "$here/peer.py" "$port" >"$out/peer.log" 2>&1; then
   cat "$out/qemu.log" >&2 || true
   kill "$machine" 2>/dev/null || true
   wait "$machine" 2>/dev/null || true
-  echo "aarch64 debug network: the host peer did not see the exact echo" >&2
+  echo "aarch64 debug network: the host debugger did not see the exact session" >&2
   exit 1
 fi
 cat "$out/peer.log"
@@ -76,4 +78,4 @@ if ! grep -Fx 'AARCH64-DEBUG-NETWORK' "$out/qemu.log" >/dev/null; then
   exit 1
 fi
 
-echo "aarch64 debug network: ARP, the TCP handshake, an exact 2,000-byte echo both ways and teardown against the host peer through QEMU's user networking"
+echo "aarch64 debug network: ARP, the TCP handshake and an exact remote-protocol register and memory session with detach against the host debugger through QEMU's user networking"

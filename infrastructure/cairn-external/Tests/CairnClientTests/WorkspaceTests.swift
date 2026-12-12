@@ -1091,13 +1091,13 @@ func testPathspecSnapshotFetchesOnlyTheRequestedRoot() async throws {
 
   let limited = try await workspace.status(only: ["dir"])
   #expect(limited.changes.map(\.path) == ["dir/changed.txt"])
-  // Folders are listed one at a time (`/tree`), on the way to `dir` and
-  // inside it: never the whole monorepo's file list, never `outside`.
+  // The base comes from the requested root's immutable file rows, never the
+  // whole monorepo's list and never one folder-listing request per directory.
   let requests = await api.requestedFileSnapshots()
   #expect(!requests.contains(""), "a scoped scan must not read the whole monorepo snapshot: \(requests)")
   #expect(requests.allSatisfy { $0 == "dir" || $0.hasPrefix("dir/") }, "\(requests)")
   let listed = await api.requestedTrees()
-  #expect(Set(listed) == ["", "dir"], "only the way to `dir` and `dir` itself are listed: \(listed)")
+  #expect(listed.isEmpty, "a scoped scan must not list folders one at a time: \(listed)")
 }
 
 @Test
@@ -1114,13 +1114,51 @@ func testFilePathspecSnapshotFallsBackToItsParentDirectory() async throws {
 
   let limited = try await workspace.status(only: ["dir/changed.txt"])
   #expect(limited.changes.map(\.path) == ["dir/changed.txt"])
-  // The file's base row comes from its parent's listing; nothing wider is
-  // read, and the sibling is never looked at.
+  // The file's base row comes from its parent's immutable file rows; nothing
+  // wider is read, and the sibling is never looked at.
   let requests = await api.requestedFileSnapshots()
   #expect(!requests.contains(""), "a scoped scan must not read the whole monorepo snapshot: \(requests)")
   #expect(requests.allSatisfy { $0 == "dir" || $0.hasPrefix("dir/") }, "\(requests)")
   let listed = await api.requestedTrees()
-  #expect(Set(listed) == ["", "dir"], "the parent supplies the base row: \(listed)")
+  #expect(listed.isEmpty, "the parent supplies the base row without folder listings: \(listed)")
+}
+
+@Test
+func testColdPathspecSnapshotPreservesReplacedDirectoryDeletions() async throws {
+  let scratch = FileManager.default.temporaryDirectory
+    .appendingPathComponent("cairn-test-\(UUID().uuidString)", isDirectory: true)
+  defer { try? FileManager.default.removeItem(at: scratch) }
+  let api = StatusWorkspaceApi(files: [
+    "target/base.txt": Data("base".utf8),
+    "outside/base.txt": Data("outside".utf8),
+  ])
+  let (workspace, _, root) = try makeStatusWorkspace(scratch: scratch, api: api)
+  try writeFile(Data("replacement".utf8), at: root.appendingPathComponent("target"))
+
+  let limited = try await workspace.status(only: ["target"])
+  #expect(limited.changes.map(\.path) == ["target", "target/base.txt"])
+  #expect(await api.requestedFileSnapshots() == ["target"])
+  #expect(await api.requestedTrees().isEmpty)
+}
+
+@Test
+func testFullStatusScansTheBaseFromOneSnapshot() async throws {
+  let scratch = FileManager.default.temporaryDirectory
+    .appendingPathComponent("cairn-test-\(UUID().uuidString)", isDirectory: true)
+  defer { try? FileManager.default.removeItem(at: scratch) }
+  var files: [String: Data] = [:]
+  for index in 0..<24 {
+    files["deep/branch-\(index % 4)/file-\(index).txt"] = Data("contents \(index)".utf8)
+  }
+  let api = StatusWorkspaceApi(files: files)
+  let (workspace, _, root) = try makeStatusWorkspace(scratch: scratch, api: api)
+  for (path, bytes) in files {
+    try writeFile(bytes, at: root.appendingPathComponent(path))
+  }
+
+  #expect(try await workspace.status().changes.isEmpty)
+  #expect(await api.requestedFileSnapshots() == [""])
+  #expect(await api.requestedTrees().isEmpty, "a full scan must not list every folder one at a time")
 }
 
 @Test

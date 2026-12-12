@@ -285,7 +285,7 @@ where Base: MemoryPressureHost, Base.MemoryLock == Lock {
 
 extension LifecycleLaunchTerminationMachine: ProcessLaunchMachine where Base: ProcessLaunchMachine {
   public func prepareProcess(
-    executable: UnsafePointer<ObjectHeader>, identity: ProcessIdentity, stackSize: UInt64
+    executable: UnsafePointer<ObjectHeader>, identity: TarwinObjectCalls.ProcessIdentity, stackSize: UInt64
   ) -> ProcessPreparation {
     unsafe lifecycle.prepareProcess(executable: executable, identity: identity, stackSize: stackSize)
   }
@@ -362,20 +362,20 @@ extension LifecycleLaunchTerminationMachine: ThreadSpawnMachine where Base: Thre
 extension LifecycleLaunchTerminationMachine: ExceptionMachine where Base: ExceptionMachine {
   @_semantics("tarwin.context.any")
   public func offerException(
-    _ message: borrowing ExceptionMessage, exchange: UInt64, lane: ExceptionDestination,
+    _ message: borrowing TarwinObject.ExceptionMessage, exchange: UInt64, lane: ExceptionDestination,
     to handler: UnsafePointer<ObjectHeader>
   ) -> Bool {
     unsafe lifecycle.offerException(message, exchange: exchange, lane: lane, to: handler)
   }
 
   @_semantics("tarwin.context.any")
-  public func recordCrash(_ message: borrowing ExceptionMessage) {
+  public func recordCrash(_ message: borrowing TarwinObject.ExceptionMessage) {
     lifecycle.recordCrash(message)
   }
 
   @_semantics("tarwin.context.any")
   public func recordCrash(
-    _ message: borrowing ExceptionMessage,
+    _ message: borrowing TarwinObject.ExceptionMessage,
     of process: UnsafeMutablePointer<ProcessCallState>
   ) {
     unsafe lifecycle.recordCrash(message, of: process)
@@ -383,7 +383,7 @@ extension LifecycleLaunchTerminationMachine: ExceptionMachine where Base: Except
 
   @_semantics("tarwin.context.any")
   public func sendCrashReport(
-    _ message: borrowing ExceptionMessage, to reporter: UnsafePointer<ObjectHeader>
+    _ message: borrowing TarwinObject.ExceptionMessage, to reporter: UnsafePointer<ObjectHeader>
   ) -> Bool {
     unsafe lifecycle.sendCrashReport(message, to: reporter)
   }

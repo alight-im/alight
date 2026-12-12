@@ -1,3 +1,4 @@
+import TarwinObject
 import TarwinObjectCalls
 import TarwinTaskCore
 
@@ -83,6 +84,58 @@ public enum LifecycleObjectInformationPublication {
         scratch: scratch,
         copyToUser: copyToUser))
     }
+  }
+
+  /// Publish one process record for the exact object pinned by the object
+  /// owner. The header's kind and never-reused koid must both name the
+  /// execution lifecycle supplied by the machine. A mismatch is composition
+  /// corruption or missing semantic state, never a malformed caller scalar or
+  /// a handle-authority failure, because handle validity and object kind were
+  /// already decided before this machine edge.
+  public static func publishProcessObject(
+    _ lifecycle: borrowing ProcessExecutionLifecycle,
+    object: UnsafePointer<ObjectHeader>,
+    request: TaskObjectInformationRequest,
+    copyToUser: (UInt64, UnsafeRawBufferPointer) -> Bool
+  ) -> ObjectInfoOutcome {
+    guard unsafe object.pointee.kind == TarwinKind.process,
+      unsafe object.pointee.koid == lifecycle.processObjectKoid
+    else { return .unsupported }
+    return publishProcess(lifecycle, request: request, copyToUser: copyToUser)
+  }
+
+  /// Publish one thread record for the exact object pinned by the object
+  /// owner. The object's stable koid is resolved to the resident generation
+  /// inside the supplied process lifecycle rather than trusting a generation
+  /// scalar carried across the call boundary. A thread whose execution
+  /// generation has already retired has no lifecycle information answer even
+  /// while object-handle lifetime remains owned elsewhere.
+  public static func publishThreadObject(
+    _ lifecycle: borrowing ProcessExecutionLifecycle,
+    object: UnsafePointer<ObjectHeader>,
+    request: TaskObjectInformationRequest,
+    copyToUser: (UInt64, UnsafeRawBufferPointer) -> Bool
+  ) -> ObjectInfoOutcome {
+    let objectKoid = unsafe object.pointee.koid
+    guard unsafe object.pointee.kind == TarwinKind.thread,
+      let token = lifecycle.threadToken(forObjectID: objectKoid)
+    else { return .unsupported }
+    return publishThread(lifecycle, token: token, request: request, copyToUser: copyToUser)
+  }
+
+  /// Publish one job record for the exact object pinned by the object owner.
+  /// JobTable identifiers are the object owner's never-reused job koids, so
+  /// the pinned header itself is the lookup evidence. Unknown or retired job
+  /// state remains the publication edge's unsupported machine outcome.
+  public static func publishJobObject(
+    _ jobs: borrowing JobTable,
+    object: UnsafePointer<ObjectHeader>,
+    request: TaskObjectInformationRequest,
+    copyToUser: (UInt64, UnsafeRawBufferPointer) -> Bool
+  ) -> ObjectInfoOutcome {
+    let objectKoid = unsafe object.pointee.koid
+    guard unsafe object.pointee.kind == TarwinKind.job else { return .unsupported }
+    return publishJob(jobs, job: objectKoid, request: request, copyToUser: copyToUser)
   }
 
   /// The object machine has no distinct public answer for missing semantic

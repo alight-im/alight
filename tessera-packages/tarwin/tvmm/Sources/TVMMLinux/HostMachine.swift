@@ -356,10 +356,13 @@ public final class HostMachineControl: Sendable {
   /// change. The opaque creation bytes are evidence supplied by the embedder,
   /// not interpreted here.
   public func migrationMachinePlan() -> MigrationMachinePlan? {
-    attached.withLock { state in
-      guard state.migrationDirtyTracking else { return nil }
-      return state.migrationPlan?()
+    // The closure is read under the attachment lock but run outside it:
+    // it takes the machine lane for the population it names, and the lane
+    // is always entered before the attachment lock, never the reverse.
+    let plan = attached.withLock { state in
+      state.migrationDirtyTracking ? state.migrationPlan : nil
     }
+    return plan?()
   }
 
   /// Begin one migration attempt's machine-shape ownership and return its
@@ -401,20 +404,26 @@ public final class HostMachineControl: Sendable {
   private func migrationConnectionHasAdmittedShape(
     _ connection: MigrationNetworkSourceConnection
   ) -> Bool {
-    attached.withLock { state in
-      guard state.migrationDirtyTracking,
-        let epoch = state.migrationEpoch,
-        let makePlan = state.migrationPlan,
-        let plan = makePlan()
-      else { return false }
-      return connection.inspectEndpoint {
-        let transfer = $0.endpoint.session.transfer
-        return transfer.epoch == epoch
-          && transfer.memoryBytes == plan.memoryBytes
-          && transfer.pageShift == plan.pageShift
-          && transfer.cpuCount == plan.presentCpus
-          && transfer.requiredDevices == plan.requiredDevices
-      }
+    // The plan closure is read under the attachment lock but run outside
+    // it: it enters the machine lane, which is always taken before the
+    // attachment lock, never the reverse.
+    let held = attached.withLock { state
+      -> (epoch: UInt64, makePlan: () -> MigrationMachinePlan?)?
+    in
+      guard state.migrationDirtyTracking, let epoch = state.migrationEpoch,
+        let makePlan = state.migrationPlan
+      else { return nil }
+      return (epoch, makePlan)
+    }
+    guard let held, let plan = held.makePlan() else { return false }
+    let epoch = held.epoch
+    return connection.inspectEndpoint {
+      let transfer = $0.endpoint.session.transfer
+      return transfer.epoch == epoch
+        && transfer.memoryBytes == plan.memoryBytes
+        && transfer.pageShift == plan.pageShift
+        && transfer.cpuCount == plan.presentCpus
+        && transfer.requiredDevices == plan.requiredDevices
     }
   }
 
@@ -1425,14 +1434,22 @@ enum HostMachine {
     }
     // The processors it has are part of its shape: a snapshot taken after
     // processors were added is restored into a machine that starts with
-    // that many.
+    // that many. The visible PCI population is read where the shape is
+    // asked for, never frozen at creation: a function the guest ejected
+    // (or one hot-plugged after boot) is not in the static function list's
+    // population any more (or yet), and a snapshot or migration image must
+    // name exactly the population the machine had when it was captured.
+    // Restore and migration admission require exact shape equality, so an
+    // image whose population has holes or additions is refused by a machine
+    // built with the static configuration rather than resurrecting or
+    // dropping a device.
     let fixedDevices =
       UInt64(1) << UInt64(TvmmTpmWindow.snapshotDevice)
       | UInt64(1) << UInt64(TvmmX64Events.snapshotDevice)
     func shapeOf(cpus: Int) -> TvmmSnapshotShape? {
       TvmmSnapshotShape(
         memoryBytes: ramAperture.size, pageShift: 12, cpuCount: cpus,
-        requiredDevices: functions.reduce(fixedDevices) { $0 | UInt64(1) << UInt64($1.slot) },
+        requiredDevices: fixedDevices | UInt64(bridge.presentSlotMask),
         disks: captured, cpuFeatures: features.rawValue)
     }
     guard let shape = shapeOf(cpus: count) else { return .failure(.host) }
@@ -1442,6 +1459,7 @@ enum HostMachine {
     guard
       let events = TvmmX64Events(
         processorLimit: limit, bootProcessors: count,
+        initialPciSlots: functions.reduce(0) { $0 | UInt32(1) << UInt32($1.slot) },
         deliver: { address, data in
           let interrupt = TvmmInterrupt.message(first: address, second: UInt64(data), third: 0)
           if case .success = hypervisor.inject(machine: machineHandle, interrupt) { return true }
@@ -1501,7 +1519,7 @@ enum HostMachine {
         if slot == TvmmX64Events.snapshotDevice {
           return events.restoreStoppedState(state, processors: count)
         }
-        return functions.first { $0.slot == slot }?.function.restoreStoppedState(state) ?? false
+        return bridge.function(slot: slot)?.restoreStoppedState(state) ?? false
       }
     }
 
@@ -1788,15 +1806,18 @@ enum HostMachine {
           endAfter: { (captured: Bool) in captured }
         ) {
           let cpus = added.present
-          let admittedCpus = connection.inspectEndpoint {
-            $0.endpoint.session.transfer.cpuCount
+          let (admittedCpus, admittedDevices) = connection.inspectEndpoint {
+            ($0.endpoint.session.transfer.cpuCount, $0.endpoint.session.transfer.requiredDevices)
           }
-          // Present CPU population is part of the admitted migration shape.
-          // Hot-plug before this hold must not let terminal capture silently
-          // omit a processor the destination transfer never agreed to install;
-          // refusal resumes the source while ownership and positions remain exact.
+          // Present CPU and PCI populations are part of the admitted
+          // migration shape. Hot-plug before this hold must not let terminal
+          // capture silently omit a processor or function the destination
+          // transfer never agreed to install, nor one the guest ejected
+          // after admission; refusal resumes the source while ownership and
+          // positions remain exact.
           guard cpus == admittedCpus,
-            let shape = shapeOf(cpus: cpus), shape.pageCount == pageCount
+            let shape = shapeOf(cpus: cpus), shape.pageCount == pageCount,
+            shape.requiredDevices == admittedDevices
           else { return false }
 
           // The guest is stopped here. Sample the hypervisor's final
@@ -1839,7 +1860,7 @@ enum HostMachine {
             deviceState: { slot in
               if slot == TvmmTpmWindow.snapshotDevice { return tpm.stoppedState() }
               if slot == TvmmX64Events.snapshotDevice { return events.stoppedState() }
-              return functions.first { $0.slot == slot }?.function.stoppedState()
+              return bridge.function(slot: slot)?.stoppedState()
             },
             cancellation: cancellation)
         }
@@ -1849,14 +1870,21 @@ enum HostMachine {
       let migrationPlan: () -> MigrationMachinePlan? = {
         // This closure is used only while migration dirty/shape ownership is
         // held. That ownership was taken after quiescing hot-plug on the lane,
-        // and it refuses later additions, so `added.present` is stable here.
+        // and it refuses later processor additions. The populations it names
+        // are lane state, so they are read on the lane: the guest's own PCI
+        // eject requests run there and cannot be frozen, and a read anywhere
+        // else could tear a bridge mutation. An eject after the offer still
+        // makes terminal capture refuse the exact mismatch rather than
+        // migrate a machine that diverged from what was admitted.
         guard let migrationCreationConfiguration else { return nil }
-        return MigrationMachinePlan(
-          architecture: .x64, memoryBytes: ramAperture.size, pageShift: 12,
-          sockets: 1, coresPerSocket: limit, threadsPerCore: 1,
-          presentCpus: added.present, featureMask: features.rawValue,
-          requiredDevices: shape.requiredDevices,
-          configuration: migrationCreationConfiguration)
+        return lane.serialized {
+          MigrationMachinePlan(
+            architecture: .x64, memoryBytes: ramAperture.size, pageShift: 12,
+            sockets: 1, coresPerSocket: limit, threadsPerCore: 1,
+            presentCpus: added.present, featureMask: features.rawValue,
+            requiredDevices: fixedDevices | UInt64(bridge.presentSlotMask),
+            configuration: migrationCreationConfiguration)
+        }
       }
       control.attach(
         machine: machine, ram: ram, lane: lane, balloon: balloon, addCpu: addCpu,
@@ -1932,7 +1960,7 @@ enum HostMachine {
             deviceState: { slot in
               if slot == TvmmTpmWindow.snapshotDevice { return tpm.stoppedState() }
               if slot == TvmmX64Events.snapshotDevice { return events.stoppedState() }
-              return functions.first { $0.slot == slot }?.function.stoppedState()
+              return bridge.function(slot: slot)?.stoppedState()
             },
             captureDisk: { index, name in
               index < disks.count && disks[index].capture(into: volume, as: name)

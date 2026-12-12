@@ -295,7 +295,7 @@ extension LifecycleMachine: MemoryPressureHost where Base: MemoryPressureHost, B
 
 extension LifecycleMachine: ProcessLaunchMachine where Base: ProcessLaunchMachine {
   public func prepareProcess(
-    executable: UnsafePointer<ObjectHeader>, identity: ProcessIdentity, stackSize: UInt64
+    executable: UnsafePointer<ObjectHeader>, identity: TarwinObjectCalls.ProcessIdentity, stackSize: UInt64
   ) -> ProcessPreparation {
     unsafe base.prepareProcess(executable: executable, identity: identity, stackSize: stackSize)
   }
@@ -410,20 +410,20 @@ extension LifecycleMachine: ThreadSpawnMachine where Base: ThreadSpawnMachine {
 extension LifecycleMachine: ExceptionMachine where Base: ExceptionMachine {
   @_semantics("tarwin.context.any")
   public func offerException(
-    _ message: borrowing ExceptionMessage, exchange: UInt64, lane: ExceptionDestination,
+    _ message: borrowing TarwinObject.ExceptionMessage, exchange: UInt64, lane: ExceptionDestination,
     to handler: UnsafePointer<ObjectHeader>
   ) -> Bool {
     unsafe base.offerException(message, exchange: exchange, lane: lane, to: handler)
   }
 
   @_semantics("tarwin.context.any")
-  public func recordCrash(_ message: borrowing ExceptionMessage) {
+  public func recordCrash(_ message: borrowing TarwinObject.ExceptionMessage) {
     base.recordCrash(message)
   }
 
   @_semantics("tarwin.context.any")
   public func recordCrash(
-    _ message: borrowing ExceptionMessage,
+    _ message: borrowing TarwinObject.ExceptionMessage,
     of process: UnsafeMutablePointer<ProcessCallState>
   ) {
     unsafe base.recordCrash(message, of: process)
@@ -431,7 +431,7 @@ extension LifecycleMachine: ExceptionMachine where Base: ExceptionMachine {
 
   @_semantics("tarwin.context.any")
   public func sendCrashReport(
-    _ message: borrowing ExceptionMessage, to reporter: UnsafePointer<ObjectHeader>
+    _ message: borrowing TarwinObject.ExceptionMessage, to reporter: UnsafePointer<ObjectHeader>
   ) -> Bool {
     unsafe base.sendCrashReport(message, to: reporter)
   }

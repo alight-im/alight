@@ -206,7 +206,7 @@ public actor View {
   /// The namespace the daemon-wide memory caches mirror: one daemon's
   /// store home is one coherent cache universe, while separate scratch
   /// stores (tests) must never share fake immutable answers.
-  private var cacheScope: String { store.home.path(percentEncoded: false) }
+  private nonisolated var cacheScope: String { store.home.path(percentEncoded: false) }
   /// Listings are immutable per sequence. They are cached while the
   /// workspace stays near that sequence and dropped once it has moved on:
   /// "cached for good" multiplied by a monorepo scan per sync round is what
@@ -459,16 +459,20 @@ public actor View {
   /// Every folder this workspace shows at `sequence`, by path, from a
   /// single request for the file list: for looking at many folders at
   /// once (a status over thousands of filled folders). Entries carry
-  /// names, kinds and blob ids; folders have no tree id here and files
-  /// no size — Rust `View::snapshot`.
+  /// names, kinds, blob ids, executable bits and sizes; folders have no tree
+  /// id here — Rust `View::snapshot`.
   public func snapshot(api: any WorkspaceApi, at sequence: UInt64) async throws
     -> Snapshot
   {
     if let hit = snapshots[sequence] {
       return hit
     }
-    let items = try await snapshotItems(api: api, at: sequence, path: prefix)
-    let folders = Self.makeSnapshot(items)
+    let folders = try await SharedSnapshotItems.shared.fetchSnapshot(
+      scope: cacheScope, repo: repo, sequence: sequence, path: prefix
+    ) {
+      let items = try await self.snapshotItems(api: api, at: sequence, path: prefix)
+      return Self.makeSnapshot(items)
+    }
     snapshots[sequence] = folders
     noteSequence(sequence)
     return folders
@@ -496,48 +500,98 @@ public actor View {
     if let full = snapshots[sequence] {
       return full
     }
+    if let sharedFull = SharedSnapshotItems.shared.snapshot(
+      scope: cacheScope, repo: repo, sequence: sequence, path: prefix)
+    {
+      snapshots[sequence] = sharedFull
+      return sharedFull
+    }
     let key = PartialSnapshotKey(sequence: sequence, roots: roots)
     if let hit = partialSnapshots[key] {
       return hit
     }
     var items: [SnapshotFile] = []
     var seen: Set<String> = []
-    for root in roots {
-      var fetched: [SnapshotFile]
-      do {
-        fetched = try await snapshotItems(api: api, at: sequence, path: root)
-      } catch {
-        // A whole-prefix snapshot written before partial snapshots existed
-        // is the same immutable answer superset. Use it when the server is
-        // unreachable, then keep the filtered rows under the partial root so
-        // later restarts do not pay the whole-repository decode again.
-        guard let cached = store.loadSnapshot(repo: repo, sequence: sequence, prefix: prefix)
-        else { throw error }
-        fetched = cached.items.filter { item in
-          root.isEmpty || item.path == root || item.path.hasPrefix(root + "/")
-        }
-        do {
-          try store.saveSnapshot(
-            SnapshotDocument(sequence: sequence, items: fetched),
-            repo: repo, sequence: sequence, prefix: root)
-        } catch {
-          noteFailure("save partial snapshot \(root) of \(repo) at \(sequence)", error)
-        }
-      }
-      // `/files` walks directories. A pathspec can name one file; in that
-      // case fetch its parent and let the scan's pathspec filter siblings
-      // away. Empty directories take the same harmless fallback.
-      if fetched.isEmpty, !root.isEmpty {
-        fetched = try await snapshotItems(api: api, at: sequence, path: parentPath(root))
-      }
-      for item in fetched where seen.insert(item.path).inserted {
+    if roots.count == 1, let root = roots.first {
+      for item in try await snapshotItemsCovering(api: api, at: sequence, root: root)
+      where seen.insert(item.path).inserted {
         items.append(item)
+      }
+    } else {
+      // Dirty-path scans often name many sibling files. Their rows are
+      // independent immutable answers, so waiting for each root's round-trip
+      // one after another makes the scan cost grow with the event count even
+      // when the server is healthy. A small bounded group keeps that latency
+      // at the slowest root rather than the sum, without turning an overflow
+      // into hundreds of simultaneous requests.
+      let workerCount = min(4, roots.count)
+      let covered = try await withThrowingTaskGroup(
+        of: (index: Int, items: [SnapshotFile]).self
+      ) { group in
+        var answers: [(index: Int, items: [SnapshotFile])] = []
+        answers.reserveCapacity(roots.count)
+        var next = 0
+        var running = 0
+        while next < roots.count || running > 0 {
+          while running < workerCount && next < roots.count {
+            let index = next
+            let root = roots[index]
+            next += 1
+            running += 1
+            group.addTask {
+              (index, try await self.snapshotItemsCovering(api: api, at: sequence, root: root))
+            }
+          }
+          guard running > 0, let answer = try await group.next() else { break }
+          running -= 1
+          answers.append(answer)
+        }
+        return answers
+      }
+      for answer in covered.sorted(by: { $0.index < $1.index }) {
+        for item in answer.items where seen.insert(item.path).inserted {
+          items.append(item)
+        }
       }
     }
     let folders = Self.makeSnapshot(items)
     partialSnapshots[key] = folders
     noteSequence(sequence)
     return folders
+  }
+
+  /// The immutable rows a scan root needs. `/files` walks directories, so a
+  /// pathspec that names one file answers empty there and then reads its
+  /// parent; the scan's own pathspec filter keeps the parent's siblings out
+  /// of the answer. Empty directories take the same harmless fallback.
+  private nonisolated func snapshotItemsCovering(
+    api: any WorkspaceApi, at sequence: UInt64, root: String
+  ) async throws -> [SnapshotFile] {
+    var fetched: [SnapshotFile]
+    do {
+      fetched = try await snapshotItems(api: api, at: sequence, path: root)
+    } catch {
+      // A whole-prefix snapshot written before partial snapshots existed
+      // is the same immutable answer superset. Use it when the server is
+      // unreachable, then keep the filtered rows under the partial root so
+      // later restarts do not pay the whole-repository decode again.
+      guard let cached = store.loadSnapshot(repo: repo, sequence: sequence, prefix: prefix)
+      else { throw error }
+      fetched = cached.items.filter { item in
+        root.isEmpty || item.path == root || item.path.hasPrefix(root + "/")
+      }
+      do {
+        try store.saveSnapshot(
+          SnapshotDocument(sequence: sequence, items: fetched),
+          repo: repo, sequence: sequence, prefix: root)
+      } catch {
+        noteFailure("save partial snapshot \(root) of \(repo) at \(sequence)", error)
+      }
+    }
+    if fetched.isEmpty, !root.isEmpty {
+      fetched = try await snapshotItems(api: api, at: sequence, path: parentPath(root))
+    }
+    return fetched
   }
 
   /// The normalized, non-overlapping repository directories a scan limited
@@ -575,7 +629,7 @@ public actor View {
 
   /// One immutable `/files` answer, from disk when this daemon or an
   /// earlier one has already fetched it.
-  private func snapshotItems(
+  private nonisolated func snapshotItems(
     api: any WorkspaceApi, at sequence: UInt64, path: String
   ) async throws -> [SnapshotFile] {
     // Immutable rows are shared daemon-wide: the disk copy deduplicates
@@ -585,37 +639,40 @@ public actor View {
     {
       return shared
     }
-    if let cached = store.loadSnapshot(
-      repo: repo, sequence: sequence, prefix: path)
-    {
-      SharedSnapshotItems.shared.store(
-        cached.items, scope: cacheScope, repo: repo, sequence: sequence, path: path)
-      return cached.items
-    }
-    let fetched: [SnapshotFile]
-    if let older = store.newestSnapshot(repo: repo, before: sequence, prefix: path) {
-      // A sync moves the base a few landings ahead: what changed in between
-      // is small, the whole list is not.
-      fetched = try await carriedForward(older, to: sequence, path: path, api: api)
-    } else {
-      fetched = try await listedFiles(api: api, at: sequence, path: path)
-    }
-    do {
-      try store.saveSnapshot(
-        SnapshotDocument(sequence: sequence, items: fetched),
+    return try await SharedSnapshotItems.shared.fetch(
+      scope: cacheScope, repo: repo, sequence: sequence, path: path
+    ) {
+      // Disk is inside the coalesced operation too: after a daemon restart,
+      // fifty workspaces otherwise decode the same multi-hundred-thousand-row
+      // cache at once before any of them can store the shared memory copy.
+      if let cached = store.loadSnapshot(
         repo: repo, sequence: sequence, prefix: path)
-    } catch {
-      // The cache is a shortcut only; a failed write just means the
-      // next daemon asks the server again — Rust ignores the same
-      // write errors.
+      {
+        return cached.items
+      }
+      let fetched: [SnapshotFile]
+      if let older = store.newestSnapshot(repo: repo, before: sequence, prefix: path) {
+        // A sync moves the base a few landings ahead: what changed in between
+        // is small, the whole list is not.
+        fetched = try await carriedForward(older, to: sequence, path: path, api: api)
+      } else {
+        fetched = try await listedFiles(api: api, at: sequence, path: path)
+      }
+      do {
+        try store.saveSnapshot(
+          SnapshotDocument(sequence: sequence, items: fetched),
+          repo: repo, sequence: sequence, prefix: path)
+      } catch {
+        // The cache is a shortcut only; a failed write just means the
+        // next daemon asks the server again — Rust ignores the same
+        // write errors.
+      }
+      return fetched
     }
-    SharedSnapshotItems.shared.store(
-      fetched, scope: cacheScope, repo: repo, sequence: sequence, path: path)
-    return fetched
   }
 
   /// Every file under `path` at `sequence`, in pages of `/files`.
-  private func listedFiles(
+  private nonisolated func listedFiles(
     api: any WorkspaceApi, at sequence: UInt64, path: String
   ) async throws -> [SnapshotFile] {
     var fetched: [SnapshotFile] = []
@@ -646,7 +703,7 @@ public actor View {
   static let filesPageSize = 20_000
 
   /// `older`'s files moved to `sequence` by the `/changes` between them.
-  private func carriedForward(
+  private nonisolated func carriedForward(
     _ older: SnapshotDocument, to sequence: UInt64, path: String, api: any WorkspaceApi
   ) async throws -> [SnapshotFile] {
     let rows = try await changeRows(

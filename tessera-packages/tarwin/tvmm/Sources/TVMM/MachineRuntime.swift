@@ -233,6 +233,7 @@ public final class TvmmMachineRuntime {
           && (0..<topology.maximumCount).allSatisfy {
             events?.processorIsPresent($0) == ($0 < topology.bootCount)
           }
+          && events?.pciPresentMask == bridge.presentSlotMask
           && fixed.allSatisfy { window in
             !machineAperturesOverlap(ram, window) && !machineAperturesOverlap(ecam, window)
               && !machineAperturesOverlap(pciMemory, window)
@@ -334,6 +335,48 @@ public final class TvmmMachineRuntime {
     }
     rvSbi = control
     return true
+  }
+
+  /// Install a hot-plugged PCI function on the serialized machine lane.
+  /// Firmware publication is the x64 event registers' definite atomic half:
+  /// the function becomes visible only after the guest can observe its slot.
+  /// Other architectures do not yet have a firmware hot-plug control plane,
+  /// so they refuse rather than creating an invisible device. Dynamic PCI
+  /// devices are machine state: the machine embedder must include them in
+  /// snapshot shape/device coverage and migration admission exactly as it
+  /// does boot-time functions.
+  public func installPciFunction(_ function: VirtioPCIFunction, slot: Int) -> Bool {
+    guard topology.architecture == .x64, let events else { return false }
+    return bridge.install(function, slot: slot) { events.addPci(slot: $0) }
+  }
+
+  /// Remove a hot-plugged or boot-time PCI function. Publication and hiding
+  /// are atomic through the bridge; a backend cleanup failure leaves the slot
+  /// invisible and quarantined for a later retry, never visible again.
+  public func removePciFunction(slot: Int) -> Bool {
+    guard topology.architecture == .x64, let events else { return false }
+    let removed = bridge.remove(slot: slot) { events.withdrawPci(slot: $0) }
+    if removed { events.clearPciEjectRequest(slot: slot) }
+    return removed
+  }
+
+  /// Carry out every pending guest eject request. A request for a slot with
+  /// no live function is stale and clears; one whose first cleanup failed
+  /// remains requested, so writing it again (or the next event-register write)
+  /// retries the removal without publishing a duplicate withdrawal.
+  private func servicePciEjectRequests() {
+    guard let events else { return }
+    var requests = events.pciEjectRequestMask
+    while requests != 0 {
+      let slot = requests.trailingZeroBitCount
+      requests &= requests - 1
+      let bit = UInt32(1) << UInt32(slot)
+      if bridge.presentSlotMask & bit == 0, !bridge.isQuarantined(slot: slot) {
+        events.clearPciEjectRequest(slot: slot)
+        continue
+      }
+      _ = removePciFunction(slot: slot)
+    }
   }
 
   /// The processor power-control plane's canonical snapshot payload, paired
@@ -475,6 +518,7 @@ public final class TvmmMachineRuntime {
         let window = TvmmX64Events.window(address: exit.address, byteCount: byteCount)
       {
         events.write(window, offset: exit.address - window.base, width: width, value: exit.data)
+        if window.base == TvmmX64Events.registers.base { servicePciEjectRequests() }
         committed = true
       } else {
         return .fault(.unmappedMmio(address: exit.address, width: exit.width, write: true))

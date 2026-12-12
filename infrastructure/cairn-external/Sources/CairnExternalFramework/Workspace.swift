@@ -1915,28 +1915,6 @@ public actor Workspace {
     }
   }
 
-  /// Every file under `directory`, listed folder by folder. This costs the
-  /// affected subtree rather than forcing a whole-workspace snapshot; scans
-  /// only need it when a directory was deleted or replaced.
-  private nonisolated static func filesUnderLazily(
-    view: View, api: any WorkspaceApi, at sequence: UInt64, directory: String
-  ) async throws -> [(path: String, entry: ViewEntry)] {
-    var files: [(path: String, entry: ViewEntry)] = []
-    var stack = [directory.trimmingCharacters(in: CharacterSet(charactersIn: "/"))]
-    while let current = stack.popLast() {
-      for entry in try await view.list(api: api, at: sequence, directory: current) {
-        let path = join(current, entry.name)
-        if entry.isDirectory {
-          stack.append(path)
-        } else {
-          files.append((path, entry))
-        }
-      }
-    }
-    files.sort { $0.path < $1.path }
-    return files
-  }
-
   /// Whether a scan-queue path can no longer be reached as a real directory
   /// without crossing a symlink: itself or any ancestor replaced by a link
   /// or a file, or gone. `populated` is persisted, so entries outlive the
@@ -1960,8 +1938,8 @@ public actor Workspace {
   /// cache cannot answer, an xattr probe — so it runs off the workspace actor
   /// in a bounded group. It scales with metadata but not file size.
   private nonisolated static func scanDirectory(
-    filesRoot: URL, input: DirectoryScanInput, view: View, api: any WorkspaceApi,
-    at sequence: UInt64, platform: any WorkspacePlatform, only: Pathspecs,
+    filesRoot: URL, input: DirectoryScanInput, view: View,
+    snapshot: Snapshot, platform: any WorkspacePlatform, only: Pathspecs,
     hashCache: [String: CachedFileHash], skip: Gitignore, populated: Set<String>,
     full: Bool, deletable: DeletionScope
   ) async throws -> ScannedDirectory {
@@ -1975,7 +1953,9 @@ public actor Workspace {
       scanned.notDirectory = true
       return scanned
     }
-    let baseEntries = try await view.list(api: api, at: sequence, directory: input.directory)
+    // The scan's immutable base snapshot: one indexed file list for the
+    // coverage rather than one folder-listing request per directory.
+    let baseEntries = snapshot[input.directory] ?? []
     var baseByName: [String: ViewEntry] = [:]
     for entry in baseEntries where baseByName[entry.name] == nil {
       baseByName[entry.name] = entry
@@ -2061,7 +2041,8 @@ public actor Workspace {
         // A link's content is its target, read verbatim, never followed.
         let blob = blobId(of: try readLinkTarget(childFullPath))
         if let base, base.isDirectory {
-          for (file, _) in try await filesUnderLazily(view: view, api: api, at: sequence, directory: path) where only.within(file) {
+          for (file, _) in filesUnder(snapshot, directory: path)
+          where only.within(file) {
             scanned.changes[file] = .deleted(path: file)
           }
           scanned.changes[path] = .added(path: path, blob: blob)
@@ -2121,7 +2102,8 @@ public actor Workspace {
                 readPath: childFullPath))
           }
         } else {
-          for (file, _) in try await filesUnderLazily(view: view, api: api, at: sequence, directory: path) where only.within(file) {
+          for (file, _) in filesUnder(snapshot, directory: path)
+          where only.within(file) {
             scanned.changes[file] = .deleted(path: file)
           }
           if let blob = cachedBlob(in: hashCache, key: cacheKey, meta: meta) {
@@ -2157,7 +2139,7 @@ public actor Workspace {
         // merely real but never-filled directory does not: its base contents
         // were never entries of the workspace in the first place.
         let visibleDirectoryRemoved = deletable.removesContentsOfVisibleDirectory(path)
-        for (file, _) in try await filesUnderLazily(view: view, api: api, at: sequence, directory: path)
+        for (file, _) in filesUnder(snapshot, directory: path)
         where only.within(file) && (visibleDirectoryRemoved || deletable.counts(file)) {
           scanned.changes[file] = .deleted(path: file)
         }
@@ -2171,8 +2153,8 @@ public actor Workspace {
   /// Inspect a batch of directories in one child task. Batching keeps task
   /// scheduling small while still letting large or slow directories overlap.
   private nonisolated static func scanDirectories(
-    filesRoot: URL, inputs: [DirectoryScanInput], view: View, api: any WorkspaceApi,
-    at sequence: UInt64, platform: any WorkspacePlatform, only: Pathspecs,
+    filesRoot: URL, inputs: [DirectoryScanInput], view: View,
+    snapshot: Snapshot, platform: any WorkspacePlatform, only: Pathspecs,
     hashCache: [String: CachedFileHash], skip: Gitignore, populated: Set<String>,
     full: Bool, deletable: DeletionScope
   ) async throws -> [ScannedDirectory] {
@@ -2181,8 +2163,8 @@ public actor Workspace {
     for input in inputs {
       scanned.append(
         try await scanDirectory(
-          filesRoot: filesRoot, input: input, view: view, api: api, at: sequence,
-          platform: platform, only: only, hashCache: hashCache, skip: skip,
+          filesRoot: filesRoot, input: input, view: view,
+          snapshot: snapshot, platform: platform, only: only, hashCache: hashCache, skip: skip,
           populated: populated, full: full, deletable: deletable))
     }
     return scanned
@@ -2258,6 +2240,14 @@ public actor Workspace {
     // for the workers.
     let hashCache = fileHashes
     let pathspecs = Pathspecs(only)
+    // Every scan reads its base as immutable snapshot rows limited to the
+    // scan's own roots. Folder-by-folder listings cost a round-trip (or a disk
+    // decode) for every directory in every fleet workspace; the compact file
+    // list is one paged response for the same coverage, is shared across
+    // workspaces and is cached immutably on disk. A file pathspec falls back
+    // to its parent's rows inside `snapshot`, so narrow scans still read only
+    // the folder that can answer them.
+    let snapshot = try await view.snapshot(api: api, at: baseSequence, only: pathspecs.specs)
     let populated = st.populated
     let full = st.full
     let deletable = DeletionScope(st)
@@ -2294,8 +2284,8 @@ public actor Workspace {
           running += 1
           group.addTask {
             try await Self.scanDirectories(
-              filesRoot: filesRoot, inputs: inputs, view: view, api: api,
-              at: baseSequence, platform: platform, only: pathspecs,
+              filesRoot: filesRoot, inputs: inputs, view: view,
+              snapshot: snapshot, platform: platform, only: pathspecs,
               hashCache: hashCache, skip: skip, populated: populated, full: full,
               deletable: deletable)
           }

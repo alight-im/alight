@@ -170,7 +170,7 @@ private struct ForwardingBaseMachine: MemoryCallMachine, ProcessLaunchMachine, L
   }
 
   func offerException(
-    _ message: borrowing ExceptionMessage, exchange: UInt64, lane: ExceptionDestination,
+    _ message: borrowing TarwinObject.ExceptionMessage, exchange: UInt64, lane: ExceptionDestination,
     to handler: UnsafePointer<ObjectHeader>
   ) -> Bool {
     probe.offeredExceptions.append(
@@ -178,19 +178,19 @@ private struct ForwardingBaseMachine: MemoryCallMachine, ProcessLaunchMachine, L
     return probe.offerOutcome
   }
 
-  func recordCrash(_ message: borrowing ExceptionMessage) {
+  func recordCrash(_ message: borrowing TarwinObject.ExceptionMessage) {
     probe.crashRecords.append((message.cause, 0))
   }
 
   func recordCrash(
-    _ message: borrowing ExceptionMessage,
+    _ message: borrowing TarwinObject.ExceptionMessage,
     of process: UnsafeMutablePointer<ProcessCallState>
   ) {
     unsafe probe.crashRecords.append((message.cause, process.pointee.koid))
   }
 
   func sendCrashReport(
-    _ message: borrowing ExceptionMessage, to reporter: UnsafePointer<ObjectHeader>
+    _ message: borrowing TarwinObject.ExceptionMessage, to reporter: UnsafePointer<ObjectHeader>
   ) -> Bool {
     probe.crashReports.append((UInt64(UInt(bitPattern: reporter)), message.cause))
     return probe.crashReportOutcome
@@ -244,7 +244,7 @@ private struct ForwardingBaseMachine: MemoryCallMachine, ProcessLaunchMachine, L
   }
 
   func prepareProcess(
-    executable: UnsafePointer<ObjectHeader>, identity: ProcessIdentity, stackSize: UInt64
+    executable: UnsafePointer<ObjectHeader>, identity: TarwinObjectCalls.ProcessIdentity, stackSize: UInt64
   ) -> ProcessPreparation {
     probe.processPreparations.append(
       (UInt64(UInt(bitPattern: executable)), identity.appId, identity.team, stackSize))
@@ -424,7 +424,7 @@ private func reserveThroughWitness<M: ThreadSpawnMachine>(
 }
 
 private func offerThroughWitness<M: ExceptionMachine>(
-  _ machine: M, message: borrowing ExceptionMessage,
+  _ machine: M, message: borrowing TarwinObject.ExceptionMessage,
   handler: UnsafePointer<ObjectHeader>
 ) -> Bool {
   unsafe machine.offerException(
@@ -500,7 +500,7 @@ final class LifecycleMachineForwardingTests: XCTestCase {
       var backtraceWords: [UInt64] = [0x7100]
       registerWords.withUnsafeBufferPointer { registers in
         backtraceWords.withUnsafeBufferPointer { backtrace in
-          guard let message = ExceptionMessage(
+          guard let message = TarwinObject.ExceptionMessage(
             cause: .breakpoint, threadKoid: 55, processKoid: process.pointee.koid,
             faultingAddress: 0x8000, registers: registers, backtrace: backtrace)
           else {
@@ -584,7 +584,7 @@ final class LifecycleMachineForwardingTests: XCTestCase {
       XCTAssertEqual(probe.threadPointerWrites, [0x7200])
       XCTAssertEqual(machine.threadPointer, 0x7200)
 
-      let identity = ProcessIdentity(appId: 81, team: 82, signingSource: 3, isMain: true)
+      let identity = TarwinObjectCalls.ProcessIdentity(appId: 81, team: 82, signingSource: 3, isMain: true)
       switch unsafe machine.prepareProcess(executable: header, identity: identity, stackSize: 65_536) {
       case .notFound: break
       default: XCTFail("probe preparation outcome did not survive composition")
