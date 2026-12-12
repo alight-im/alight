@@ -689,6 +689,7 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
   @_semantics("tarwin.context.any")
   public func notify(_ cpu: Int, from here: Int) {
     guard cpu != here else { return }
+    Platform.publishThreadWork(to: cpu)
     guard Platform.sendReschedule(to: cpu) else { Platform.fault(.rescheduleRefused) }
     unsafe counterStorage.pointee.reschedulesSent &+= 1
   }

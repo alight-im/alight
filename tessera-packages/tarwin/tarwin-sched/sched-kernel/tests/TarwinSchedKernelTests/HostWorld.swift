@@ -76,6 +76,13 @@ final class HostProcessor: @unchecked Sendable {
   var deadlinesSet = 0
 }
 
+/// The two ordered halves of publishing scheduler work to an idle remote
+/// processor in the host platform.
+enum HostRescheduleEvent: Equatable, Sendable {
+  case workPublished
+  case interruptSent
+}
+
 final class HostWorld: @unchecked Sendable {
   typealias Scheduler = KernelScheduler<HostPlatform>
 
@@ -107,6 +114,7 @@ final class HostWorld: @unchecked Sendable {
   let targetMeters: [SchedulerTargetMeter]
   private var plans: [(cpu: Int, plan: IdleGovernorPlan)] = []
   private var idleEvents: [(cpu: Int, prepared: Bool)] = []
+  private var rescheduleEventLog: [(cpu: Int, event: HostRescheduleEvent)] = []
   private var requests: [(cluster: UInt32, hz: UInt64)] = []
   private var refusesFrequencyRequests = false
   private var frequencyLatency = UInt64(0)
@@ -298,6 +306,26 @@ final class HostWorld: @unchecked Sendable {
     idleEvents.append((cpu, false))
     power.unlock()
   }
+  /// Exact architecture-private publication and reschedule-interrupt edges,
+  /// in the order the platform performed them.
+  var rescheduleEvents: [(cpu: Int, event: HostRescheduleEvent)] {
+    power.lock()
+    defer { power.unlock() }
+    return rescheduleEventLog
+  }
+
+  func noteThreadWorkPublication(on cpu: Int) {
+    power.lock()
+    rescheduleEventLog.append((cpu, .workPublished))
+    power.unlock()
+  }
+
+  func noteRescheduleInterrupt(to cpu: Int) {
+    power.lock()
+    rescheduleEventLog.append((cpu, .interruptSent))
+    power.unlock()
+  }
+
   var frequencyRequests: [(cluster: UInt32, hz: UInt64)] {
     power.lock()
     defer { power.unlock() }
@@ -703,8 +731,14 @@ enum HostPlatform: KernelSchedulerPlatform {
     context.turn.wait()
   }
 
+  static func publishThreadWork(to cpu: Int) {
+    HostContext.current.world.noteThreadWorkPublication(on: cpu)
+  }
+
   static func sendReschedule(to cpu: Int) -> Bool {
-    let processor = HostContext.current.world.processors[cpu]
+    let world = HostContext.current.world
+    world.noteRescheduleInterrupt(to: cpu)
+    let processor = world.processors[cpu]
     processor.wake.lock()
     processor.reschedule = true
     processor.wake.signal()

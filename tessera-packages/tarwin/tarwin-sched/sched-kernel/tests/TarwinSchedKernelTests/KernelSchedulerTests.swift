@@ -106,6 +106,36 @@ final class KernelSchedulerTests: XCTestCase {
     XCTAssertTrue(spread.load(ordering: .relaxed))
   }
 
+  /// Architecture-private idle wake evidence is published before the
+  /// reschedule interrupt that remains the architectural fallback. x64 uses
+  /// that ordering for MONITOR/MWAIT: the wake word can end the wait early,
+  /// but a CPU in HLT or a firmware-less state still receives the interrupt.
+  func testRemoteWakePublishesThreadWorkBeforeRescheduleInterrupt() {
+    let world = HostWorld(cpus: 2)
+    let ran = Atomic<Bool>(false)
+    let events = Mutex<[(cpu: Int, event: HostRescheduleEvent)]>([])
+    world.boot { world in
+      XCTAssertTrue(world.spawnSuspended(2, qos: SchedClass.normal) { world in
+        ran.store(true, ordering: .relaxed)
+        world.done.signal()
+      })
+      let publishedBefore = world.rescheduleEvents.count
+      XCTAssertTrue(world.scheduler.wake(2))
+      let log = world.rescheduleEvents
+      events.withLock { $0 = Array(log.dropFirst(publishedBefore)) }
+    }
+    XCTAssertTrue(world.finish())
+    XCTAssertTrue(ran.load(ordering: .relaxed))
+    let suffix = events.withLock { $0 }
+    let publishedBeforeInterrupt = suffix.indices.contains { index in
+      guard suffix[index].event == .workPublished, index + 1 < suffix.count
+      else { return false }
+      return suffix[index + 1].cpu == suffix[index].cpu
+        && suffix[index + 1].event == .interruptSent
+    }
+    XCTAssertTrue(publishedBeforeInterrupt)
+  }
+
   /// Section 12.4 composed into the kernel's wake placement: an overdue
   /// interval member uses the interval's demand floor, so a wake chooses the
   /// faster high-power core even though the member's independent demand would

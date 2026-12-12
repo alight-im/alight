@@ -3,7 +3,7 @@ import XCTest
 
 private let laneRead = KMetalBufferAccess.deviceRead
 private let laneWrite = KMetalBufferAccess.deviceWrite
-private let laneCommands: UInt64 = 0xFFFF
+private let laneCommands: UInt64 = 0x3FFFF
 
 private func laneOperations(
   _ operations: [KMetalTimelineOperation],

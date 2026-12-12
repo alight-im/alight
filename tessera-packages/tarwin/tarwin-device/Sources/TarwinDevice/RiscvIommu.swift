@@ -53,6 +53,18 @@ struct RiscvIommuCommand {
     if let process { low |= UInt64(process) << 12 | 1 << 32 }
     return RiscvIommuCommand(low: low, high: payload)
   }
+  /// The exact ATS.PRGR command for one page-request group. The payload's
+  /// upper sixteen bits are architecturally zero in the command; the unit,
+  /// not software, forms the device-visible message body and routing.
+  static func pageResponse(_ id: UInt32, _ process: UInt32?, _ group: UInt16, _ status: UInt64)
+    -> RiscvIommuCommand
+  {
+    var low: UInt64 = 4 | 1 << 7 | UInt64(id & 0xffff) << 40 | UInt64(id >> 16) << 56
+    if id >> 16 != 0 { low |= 1 << 33 }
+    if let process { low |= UInt64(process) << 12 | 1 << 32 }
+    return RiscvIommuCommand(
+      low: low, high: UInt64(group) << 32 | (status & 0xf) << 44)
+  }
 }
 
 /// Why a device transaction was terminated. Only `outsideDomain` and
@@ -92,16 +104,19 @@ public struct RiscvIommuUnit {
   let extended: Bool, guests: Bool
   let processModes: UInt8
   let directory: UInt64, levels: UInt8
-  let commands: UInt64, faults: UInt64
-  private static let commandSlots: UInt32 = 256, faultSlots: UInt32 = 128
-  private enum Reg {
+  let commands: UInt64, faults: UInt64, pageRequests: UInt64
+  static let commandSlots: UInt32 = 256, faultSlots: UInt32 = 128
+  static let pageRequestSlots: UInt32 = 256
+  enum Reg {
     static let capabilities: UInt32 = 0x00, features: UInt32 = 0x08, directory: UInt32 = 0x10
     static let commandBase: UInt32 = 0x18, commandHead: UInt32 = 0x20, commandTail: UInt32 = 0x24
     static let faultBase: UInt32 = 0x28, faultHead: UInt32 = 0x30, faultTail: UInt32 = 0x34
-    static let commandControl: UInt32 = 0x48, faultControl: UInt32 = 0x4c
+    static let pageRequestBase: UInt32 = 0x38, pageRequestHead: UInt32 = 0x40
+    static let pageRequestTail: UInt32 = 0x44
+    static let commandControl: UInt32 = 0x48, faultControl: UInt32 = 0x4c, pageRequestControl: UInt32 = 0x50
     static let extent: UInt32 = 0x300
   }
-  private static let commandErrors: UInt32 = 1 << 8 | 1 << 9 | 1 << 10
+  static let commandErrors: UInt32 = 1 << 8 | 1 << 9 | 1 << 10
 
   /// deviceBits is the device-ID width the trusted platform routes (for
   /// example 16 for one PCI segment).
@@ -120,11 +135,21 @@ public struct RiscvIommuUnit {
     let leaf: UInt8 = extended ? 6 : 7
     let levels: UInt8 = deviceBits <= leaf ? 1 : deviceBits <= leaf + 9 ? 2 : 3
     let limit = (UInt64(1) << physical) - 1
+    let wantsPageRequests = cap & (1 << 25) != 0
     guard let directory = memory.allocatePage(), Self.page(directory, limit),
       let commands = memory.allocatePage(), Self.page(commands, limit),
       let faults = memory.allocatePage(), Self.page(faults, limit),
       directory != commands, directory != faults, commands != faults
     else { return nil }
+    let pageRequests: UInt64
+    if wantsPageRequests {
+      guard let allocated = memory.allocatePage(), Self.page(allocated, limit),
+        allocated != directory, allocated != commands, allocated != faults
+      else { return nil }
+      pageRequests = allocated
+    } else {
+      pageRequests = 0
+    }
     self.deviceBits = deviceBits
     let modes = UInt8((cap >> 38) & 7)
     processModes = modes
@@ -139,7 +164,13 @@ public struct RiscvIommuUnit {
     self.levels = levels
     self.commands = commands
     self.faults = faults
+    self.pageRequests = pageRequests
   }
+
+  /// Whether this unit owns an initialized architectural page-request
+  /// queue. ATS-capable units always do; a unit without ATS never exposes
+  /// the queue registers to service.
+  public var servicesPageRequests: Bool { pageRequests != 0 }
   static func page(_ p: UInt64, _ limit: UInt64) -> Bool {
     p != 0 && p & 4095 == 0 && p <= limit - 4095
   }
@@ -167,7 +198,8 @@ public struct RiscvIommuUnit {
   ) -> Bool {
     let pointer = r.read64(Reg.directory)
     guard allDevicesBlocked, pointer != .max, pointer & 31 == 0,
-      r.read32(Reg.commandControl) == 0, r.read32(Reg.faultControl) == 0
+      r.read32(Reg.commandControl) == 0, r.read32(Reg.faultControl) == 0,
+      !servicesPageRequests || r.read32(Reg.pageRequestControl) == 0
     else { return false }
     let commandBase = Self.number(commands) | 7
     r.write64(Reg.commandBase, commandBase)
@@ -183,6 +215,19 @@ public struct RiscvIommuUnit {
     guard r.read64(Reg.faultBase) == faultBase, r.read32(Reg.faultTail) == 0 else { return false }
     r.write32(Reg.faultControl, 1)
     guard running(Reg.faultControl, &r) else { return false }
+    if servicesPageRequests {
+      // 256 16-byte records occupy exactly one aligned page. Enabling the
+      // queue resets its tail and clears memory/overflow evidence; the
+      // software-owned head is made exact before the queue can produce.
+      let pageRequestBase = Self.number(pageRequests) | 7
+      r.write64(Reg.pageRequestBase, pageRequestBase)
+      r.write32(Reg.pageRequestHead, 0)
+      guard r.read64(Reg.pageRequestBase) == pageRequestBase else { return false }
+      r.write32(Reg.pageRequestControl, 1)
+      guard running(Reg.pageRequestControl, &r),
+        r.read32(Reg.pageRequestHead) == 0, r.read32(Reg.pageRequestTail) == 0
+      else { return false }
+    }
     let wanted = Self.number(directory) | UInt64(levels) + 1
     r.write64(Reg.directory, wanted)
     while true {
@@ -596,15 +641,27 @@ public struct RiscvIommuDomain: ~Copyable {
   /// Install on an isolated, blocked device. The device stays unusable
   /// until `activate` succeeds. ATS is offered to the device only when
   /// asked and implemented; otherwise translation requests are refused.
+  /// Page requests are offered only with ATS on a unit whose page-request
+  /// queue this kernel owns. `responsePasidRequired` is the device-context
+  /// PRPR policy for the unit's own generated answers: success and
+  /// invalid-request answers then retain the request PASID, while response
+  /// failure always does. Software-generated answers must separately follow
+  /// the same PCIe device capability through the page-request service.
   public func bind<M: RiscvIommuMemory & ~Copyable>(
-    device: UInt32, ats: Bool, unit: RiscvIommuUnit, memory: inout M
+    device: UInt32, ats: Bool, pageRequests: Bool = false,
+    responsePasidRequired: Bool = false, unit: RiscvIommuUnit, memory: inout M
   ) -> RiscvIommuBinding? {
-    guard !ats || unit.ats, let entry = unit.context(device, memory: &memory),
+    guard !ats || unit.ats, !pageRequests || (ats && unit.servicesPageRequests),
+      !responsePasidRequired || pageRequests,
+      let entry = unit.context(device, memory: &memory),
       memory.word(entry) == 0, memory.word(entry + 24) == 0
     else { return nil }
     // No second stage. With a process directory, requests without a
-    // process ID use process 0.
-    let control: UInt64 = 1 | (ats ? 2 : 0) | (depth != 0 ? 1 << 5 | 1 << 9 : 0)
+    // process ID use process 0. EN_PRI is architectural bit 2 and PRPR bit
+    // 6 of the translation-control word.
+    let control: UInt64 =
+      1 | (ats ? 2 : 0) | (pageRequests ? 1 << 2 : 0)
+      | (responsePasidRequired ? 1 << 6 : 0) | (depth != 0 ? 1 << 5 | 1 << 9 : 0)
     let stage: UInt64 =
       depth != 0 ? UInt64(depth) << 60 | processes >> 12 : 8 << 60 | root >> 12
     guard memory.publish(entry + 24, stage), memory.publish(entry + 16, UInt64(space) << 12),

@@ -269,7 +269,9 @@ public func acpiBatteryProfile(
     var total = tables.batteryCount + tables.stringByteCount
     if tables.batteryCount != 0 {
       let battery = batteries[0].node
+      var initialStatus: AcpiBatteryStatus?
       if case .success(let status) = acpiBatteryStatus(&acpi, battery: battery) {
+        initialStatus = status
         total += Int(truncatingIfNeeded: status.presentRate)
       }
       if case .success(let seconds) = acpiBatteryChargeTime(
@@ -279,7 +281,9 @@ public func acpiBatteryProfile(
       }
       _ = acpiBatterySetMeasurementAveraging(&acpi, battery: battery, intervalMilliseconds: 1)
       _ = acpiBatterySetMeasurementSampling(&acpi, battery: battery, samplingMilliseconds: 1)
+      var initialMaintenance: AcpiBatteryMaintenanceData?
       if case .success(let maintenance) = acpiBatteryMaintenanceData(&acpi, battery: battery) {
+        initialMaintenance = maintenance
         total += Int(truncatingIfNeeded: maintenance.statusBits)
       }
       _ = acpiBatteryMaintenanceControl(&acpi, battery: battery, controlBits: 0)
@@ -295,6 +299,45 @@ public func acpiBatteryProfile(
       _ = acpiBatterySetThrottleLimit(&acpi, battery: battery, percent: 100)
       _ = acpiBatteryTime(&acpi, battery: battery, dischargeRate: 0)
       _ = acpiBatterySetTripPoint(&acpi, battery: battery, capacity: 0)
+
+      let replacementRow = UnsafeMutableBufferPointer<AcpiBatteryInformation>.allocate(capacity: 1)
+      let replacementBytes = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: max(1, byteCount))
+      defer {
+        replacementRow.deallocate()
+        replacementBytes.deallocate()
+      }
+      if case .success(let replacement) = acpiEvaluateBatteryInformation(
+        &acpi, battery: battery, row: replacementRow, stringBytes: replacementBytes)
+      {
+        total += replacement.stringByteCount + (replacement.information == nil ? 0 : 1)
+      }
+
+      // Instantiate the fixed battery event table and its generic Notify path.
+      var slots = [AcpiBatteryEventSlot](repeating: AcpiBatteryEventSlot(), count: 1)
+      var nodeBuckets = [Int](repeating: -1, count: 1)
+      var batteryBuckets = [Int](repeating: -1, count: 1)
+      slots.withUnsafeMutableBufferPointer { slotBuffer in
+        nodeBuckets.withUnsafeMutableBufferPointer { nodeBuffer in
+          batteryBuckets.withUnsafeMutableBufferPointer { batteryBuffer in
+            if var events = AcpiBatteryEventTable(
+              slots: slotBuffer, nodeBuckets: nodeBuffer, batteryBuckets: batteryBuffer),
+              events.bind(
+                node: battery, battery: 0, status: initialStatus,
+                maintenance: initialMaintenance, informationValid: true)
+            {
+              switch events.notify(&acpi, node: battery, value: 0x80) {
+              case .statusUnchanged(_, let status), .statusChanged(_, let status):
+                total += Int(truncatingIfNeeded: status.remainingCapacity)
+              case .unboundNode, .unsupportedNotify, .statusInvalidated, .informationChanged,
+                .maintenanceUnchanged, .maintenanceChanged, .maintenanceInvalidated,
+                .powerThresholdCrossed:
+                total += 1
+              }
+              total += events.count
+            }
+          }
+        }
+      }
     }
     return total
   }

@@ -10,6 +10,8 @@ private final class Machine {
   var features: UInt32 = 0
   var r32: [UInt32: UInt32] = [:], r64: [UInt32: UInt64] = [:]
   var head: UInt32 = 0, commandControl: UInt32 = 0, faultControl: UInt32 = 0
+  var pageControl: UInt32 = 0
+  var pageResponses: [(UInt64, UInt64)] = []
   var deepest: UInt64 = 4
   var stuck = false, acknowledges = true, deviceAnswers = true, rejectNext = false
   var order: [String] = []
@@ -26,7 +28,10 @@ private final class Machine {
         commandControl |= 1 << 10
         return
       }
-      if op == 4 { pendingDevice = !deviceAnswers }
+      if op == 4, (low >> 7) & 7 == 0 { pendingDevice = !deviceAnswers }
+      if op == 4, (low >> 7) & 7 == 1 {
+        pageResponses.append((low, words[queue + UInt64(head) * 16 + 8, default: 0]))
+      }
       if op == 2, pendingDevice {
         pendingDevice = false
         commandControl |= 1 << 9
@@ -36,6 +41,39 @@ private final class Machine {
       head = (head + 1) % 256
     }
   }
+  /// Produce one raw page-request record as the IOMMU would after receiving
+  /// it from the device. A full ring drops the record and latches `pqof`;
+  /// tests use this to reproduce overflow exactly.
+  func produceRawPageRequest(_ low: UInt64, _ payload: UInt64) {
+    guard pageControl & 1 != 0, pageControl & (1 << 8) == 0 else { return }
+    let head = r32[0x40, default: 0]
+    let tail = r32[0x44, default: 0]
+    guard (tail + 1) % 256 != head else {
+      pageControl |= 1 << 9
+      return
+    }
+    let base = RiscvIommuWalk.physical(r64[0x38, default: 0])
+    words[base + UInt64(tail) * 16] = low
+    words[base + UInt64(tail) * 16 + 8] = payload
+    r32[0x44] = (tail + 1) % 256
+  }
+
+  /// Produce one architecturally encoded validly formed page request.
+  func producePageRequest(
+    device: UInt32, pasid: UInt32?, privileged: Bool = false, execute: Bool = false,
+    read: Bool = false, write: Bool = false, last: Bool = false, group: UInt16 = 0,
+    address: UInt64 = 0
+  ) {
+    var low = UInt64(device) << 40
+    if let pasid { low |= UInt64(pasid) << 12 | 1 << 32 }
+    if privileged { low |= 1 << 33 }
+    if execute { low |= 1 << 34 }
+    let payload =
+      (read ? 1 : 0) | (write ? 2 : 0) | (last ? 4 : 0) | UInt64(group) << 3
+      | (address & 0xffff_ffff_ffff_f000)
+    produceRawPageRequest(low, payload)
+  }
+
   /// What `device` reaches at `address`, if anything.
   func reach(_ device: UInt32, _ address: UInt64, write: Bool, process: UInt32? = nil) -> UInt64? {
     let pointer = r64[0x10, default: 0]
@@ -129,6 +167,7 @@ private struct Registers: RiscvIommuRegisters {
     case 0x20: return m.head
     case 0x48: return m.commandControl | (m.acknowledges && m.commandControl & 1 != 0 ? 1 << 16 : 0)
     case 0x4c: return m.faultControl | (m.acknowledges && m.faultControl & 1 != 0 ? 1 << 16 : 0)
+    case 0x50: return m.pageControl | (m.acknowledges && m.pageControl & 1 != 0 ? 1 << 16 : 0)
     default: return m.r32[o, default: 0]
     }
   }
@@ -141,6 +180,16 @@ private struct Registers: RiscvIommuRegisters {
     switch o {
     case 0x48: m.commandControl = (m.commandControl & 0x700 & ~v) | (v & 1)
     case 0x4c: m.faultControl = (m.faultControl & 0x300 & ~v) | (v & 1)
+    case 0x50:
+      let old = m.pageControl
+      var errors = old & 0x300 & ~v
+      let enable = v & 3
+      if old & 1 == 0, enable & 1 != 0 {
+        // Enabling resets the producer tail and clears latched queue errors.
+        m.r32[0x44] = 0
+        errors = 0
+      }
+      m.pageControl = enable | errors
     default: m.r32[o] = v
     }
     m.process()
@@ -176,6 +225,15 @@ final class RiscvIommuTests: XCTestCase {
     return (machine, unit, m, r)
   }
 
+  private func pageRequestDomain(processes: [UInt64]) -> SvaDomain {
+    guard var domain = SvaDomain(group: 9, capacity: 8) else { fatalError("domain construction") }
+    for process in processes {
+      guard case .success = domain.bind(process: process, attach: { _ in true })
+      else { fatalError("test binding was not admitted") }
+    }
+    return domain
+  }
+
   func testUnitRefusesUnsupportedHardware() {
     func probe(_ change: (Machine) -> Void, bytes: UInt32 = 0x1000, devices: UInt8 = 16) -> Bool {
       let machine = Machine()
@@ -208,6 +266,7 @@ final class RiscvIommuTests: XCTestCase {
       ("pass-through", { $0.r64[0x10] = 1 }), ("translating", { $0.r64[0x10] = 0x4000 | 3 }),
       ("directory busy", { $0.r64[0x10] = 16 }), ("command queue in use", { $0.commandControl = 1 }),
       ("fault queue in use", { $0.faultControl = 1 }),
+      ("page-request queue in use", { $0.pageControl = 1 }),
     ] {
       let (ok, machine) = attempt(change)
       XCTAssertFalse(ok, name)
@@ -407,6 +466,447 @@ final class RiscvIommuTests: XCTestCase {
     XCTAssertFalse(
       e.installContext(process: 1, tables: RiscvIommuProcessTables(table: 0x7000_0000, space: 2, mode: .sv39), unit: basic, memory: &m))
     XCTAssertTrue(binding.retire(deviceStoppedAndDrained: true, unit: basic, memory: &m, registers: &r))
+  }
+
+  func testStartProgramsPageRequestQueueAndBindingPolicy() {
+    var (machine, unit, m, r) = started()
+    XCTAssertTrue(unit.servicesPageRequests)
+    let base = machine.r64[0x38, default: 0]
+    XCTAssertEqual(base & 7, 7, "256 entries are encoded as LOG2SZ-1")
+    XCTAssertNotEqual(RiscvIommuWalk.physical(base), 0)
+    XCTAssertEqual(machine.pageControl & 1, 1)
+    XCTAssertEqual(machine.r32[0x40, default: 1], 0)
+    XCTAssertEqual(machine.r32[0x44, default: 1], 0)
+
+    let domain = RiscvIommuDomain(space: 3, processBits: 8, unit: unit, memory: &m)!
+    var binding = domain.bind(
+      device: 5, ats: true, pageRequests: true, responsePasidRequired: true,
+      unit: unit, memory: &m)!
+    // V, EN_ATS, EN_PRI, PDTV, PRPR and DPE are exact device-context policy.
+    XCTAssertTrue(machine.words.values.contains(1 | 2 | 4 | 32 | 64 | 512))
+    XCTAssertTrue(refused(domain.bind(device: 6, ats: false, pageRequests: true, unit: unit, memory: &m)))
+    XCTAssertTrue(
+      refused(domain.bind(device: 6, ats: true, responsePasidRequired: true, unit: unit, memory: &m)))
+    XCTAssertTrue(binding.retire(deviceStoppedAndDrained: true, unit: unit, memory: &m, registers: &r))
+
+    var (plainMachine, plain, plainMemory, plainRegisters) = started { $0.cap &= ~(1 << 25) }
+    XCTAssertFalse(plain.servicesPageRequests)
+    XCTAssertEqual(plainMachine.r64[0x38, default: 0], 0)
+    let plainDomain = RiscvIommuDomain(space: 4, processBits: 0, unit: plain, memory: &plainMemory)!
+    XCTAssertTrue(
+      refused(plainDomain.bind(device: 2, ats: false, pageRequests: true, unit: plain, memory: &plainMemory)))
+    XCTAssertFalse(plainMachine.order.isEmpty)
+    _ = plainRegisters
+  }
+
+  func testPageRequestsAreValidatedConsumedOnceAndLossIsReported() {
+    var (machine, unit, m, r) = started { machine in
+      machine.cap = machine.cap & ~(7 << 38) | 1 << 38  // only one-level/eight-bit process IDs
+    }
+    XCTAssertEqual(unit.nextPageRequest(page: 4096, registers: &r, memory: &m), .empty)
+    machine.producePageRequest(
+      device: 0x42, pasid: 0x33, read: true, last: true, group: 0x81, address: 0x21_0000)
+    guard case .request(let request, false) = unit.nextPageRequest(
+      page: 4096, registers: &r, memory: &m)
+    else { return XCTFail("a valid page-request record was not decoded") }
+    XCTAssertEqual(request.device, 0x42)
+    XCTAssertEqual(request.pasid, 0x33)
+    XCTAssertEqual(request.address, 0x21_0000)
+    XCTAssertEqual(request.access, .read)
+    XCTAssertTrue(request.last)
+    XCTAssertEqual(request.group, 0x81)
+    XCTAssertEqual(machine.r32[0x40], 1)
+    let queueBase = RiscvIommuWalk.physical(machine.r64[0x38]!)
+    XCTAssertEqual(machine.words[queueBase, default: 1], 0, "the consumed slot is cleared")
+    XCTAssertEqual(unit.nextPageRequest(page: 4096, registers: &r, memory: &m), .empty)
+
+    func validLow(
+      device: UInt32 = 0x42, pasid: UInt32 = 0x33, present: Bool = true,
+      privileged: Bool = false, execute: Bool = false
+    ) -> UInt64 {
+      UInt64(device) << 40 | UInt64(pasid) << 12 | (present ? 1 << 32 : 0)
+        | (privileged ? 1 << 33 : 0) | (execute ? 1 << 34 : 0)
+    }
+    func validPayload(
+      read: Bool = true, write: Bool = false, last: Bool = true,
+      group: UInt16 = 0x81, address: UInt64 = 0x21_0000
+    ) -> UInt64 {
+      (read ? 1 : 0) | (write ? 2 : 0) | (last ? 4 : 0) | UInt64(group) << 3
+        | (address & 0xffff_ffff_ffff_f000)
+    }
+    func nextDefect(
+      _ low: UInt64, _ payload: UInt64, page: UInt64 = 4096
+    ) -> RiscvIommuPageRequestDefect? {
+      machine.produceRawPageRequest(low, payload)
+      guard case .invalid(let invalid, false) = unit.nextPageRequest(
+        page: page, registers: &r, memory: &m)
+      else {
+        XCTFail("a malformed page-request record was not rejected")
+        return nil
+      }
+      return invalid.defect
+    }
+    XCTAssertEqual(nextDefect(validLow() | 1, validPayload()), .reservedFormat)
+    XCTAssertEqual(nextDefect(validLow() | 1 << 35, validPayload()), .reservedFormat)
+    XCTAssertEqual(nextDefect(validLow(pasid: 0, present: false), validPayload()), .missingPasid)
+    XCTAssertEqual(
+      nextDefect(validLow(pasid: 0, present: false) | UInt64(7) << 12, validPayload()), .missingPasid,
+      "PID is architecturally invalid rather than reserved when PV is clear")
+    XCTAssertEqual(nextDefect(validLow(pasid: 0), validPayload()), .pasidZero)
+    XCTAssertEqual(nextDefect(validLow(pasid: 0x100), validPayload()), .pasidTooWide)
+    XCTAssertEqual(nextDefect(validLow(device: 0x1_0000), validPayload()), .deviceTooWide)
+    XCTAssertEqual(
+      nextDefect(validLow(), validPayload(read: false, last: false)), .noAccess)
+    XCTAssertEqual(nextDefect(validLow(privileged: true), validPayload()), .privilegedRequest)
+    XCTAssertEqual(
+      nextDefect(validLow(), validPayload(address: 0x21_1000), page: 8192), .misalignedAddress)
+
+    machine.producePageRequest(
+      device: 0x42, pasid: 0x33, execute: true, last: true, group: 0x82)
+    XCTAssertEqual(
+      unit.nextPageRequest(page: 4096, registers: &r, memory: &m), .stopMarker(lost: false),
+      "R=W=0 with L=1 is the architectural stop marker even when EXEC is set")
+
+    // Failure of a malformed record names exactly the device, absent-PASID
+    // evidence and page-request group the record carried.
+    machine.producePageRequest(
+      device: 0x43, pasid: nil, read: true, last: true, group: 0x45, address: 0x3000)
+    guard case .invalid(let malformed, false) = unit.nextPageRequest(
+      page: 4096, registers: &r, memory: &m)
+    else { return XCTFail("the answer test record was not decoded as invalid") }
+    machine.pageResponses = []
+    XCTAssertTrue(unit.failPageRequest(malformed, registers: &r, memory: &m))
+    XCTAssertEqual(machine.pageResponses.last?.0, UInt64(4 | 1 << 7) | UInt64(0x43) << 40)
+    XCTAssertEqual(machine.pageResponses.last?.1, UInt64(0x45) << 32 | 15 << 44)
+  }
+
+  func testPageRequestOverflowIsReportedOnceAfterEveryPresentRecord() {
+    var (machine, unit, m, r) = started()
+    for index: UInt16 in 0..<255 {
+      machine.producePageRequest(
+        device: 0x42, pasid: 1, read: true, last: true, group: index & 0x1ff,
+        address: 0x4000 + UInt64(index) * 4096)
+    }
+    machine.producePageRequest(
+      device: 0x42, pasid: 1, read: true, last: true, group: 0x100, address: 0x100_0000)
+    XCTAssertNotEqual(machine.pageControl & (1 << 9), 0, "the 256th record overflows a 255-useful-slot ring")
+    for index in 0..<255 {
+      guard case .request(_, lost: true) = unit.nextPageRequest(
+        page: 4096, registers: &r, memory: &m)
+      else { return XCTFail("present record \(index) did not carry the loss evidence") }
+    }
+    XCTAssertEqual(unit.nextPageRequest(page: 4096, registers: &r, memory: &m), .lost)
+    XCTAssertEqual(unit.nextPageRequest(page: 4096, registers: &r, memory: &m), .empty)
+    XCTAssertEqual(machine.pageControl & (1 << 9), 0, "the drained overflow is acknowledged")
+
+    machine.pageControl |= 1 << 8
+    XCTAssertEqual(unit.nextPageRequest(page: 4096, registers: &r, memory: &m), .invalidQueue)
+    machine.pageControl &= ~(1 << 8)
+    machine.r32[0x44] = 300
+    XCTAssertEqual(unit.nextPageRequest(page: 4096, registers: &r, memory: &m), .invalidQueue)
+  }
+
+  func testPageResponseCommandCarriesExactIdentityAndValidatesInputs() {
+    var (machine, unit, m, r) = started { machine in
+      machine.cap = machine.cap & ~(7 << 38) | 1 << 38
+    }
+    machine.pageResponses = []
+    XCTAssertTrue(
+      unit.completePageRequest(
+        device: 0x42, pasid: 0x33, group: 0x101, status: .success,
+        registers: &r, memory: &m))
+    XCTAssertEqual(machine.pageResponses.count, 1)
+    let response = machine.pageResponses[0]
+    XCTAssertEqual(
+      response.0,
+      UInt64(4 | 1 << 7) | UInt64(0x33) << 12 | 1 << 32 | UInt64(0x42) << 40)
+    XCTAssertEqual(response.1, UInt64(0x101) << 32)
+    XCTAssertEqual(response.1 >> 48, 0, "the command payload's reserved upper bits stay zero")
+    for attempt in [
+      unit.completePageRequest(
+        device: 0x1_0000, pasid: 0x33, group: 0x101, status: .failure,
+        registers: &r, memory: &m),
+      unit.completePageRequest(
+        device: 0x42, pasid: 1 << 20, group: 0x101, status: .failure,
+        registers: &r, memory: &m),
+      unit.completePageRequest(
+        device: 0x42, pasid: 0x33, group: 0x200, status: .failure,
+        registers: &r, memory: &m),
+      unit.completePageRequest(
+        device: 0x42, pasid: 0, group: 0x101, status: .success,
+        registers: &r, memory: &m),
+      unit.completePageRequest(
+        device: 0x42, pasid: 0x33, pasidPresent: false, group: 0x101, status: .success,
+        registers: &r, memory: &m),
+      unit.completePageRequest(
+        device: 0x42, pasid: 0x100, group: 0x101, status: .success,
+        registers: &r, memory: &m),
+    ] {
+      XCTAssertFalse(attempt)
+    }
+    XCTAssertTrue(
+      unit.completePageRequest(
+        device: 0x42, pasid: 0, pasidPresent: false, group: 0x101, status: .failure,
+        registers: &r, memory: &m),
+      "failure can answer malformed no-PASID evidence")
+    XCTAssertEqual(machine.pageResponses.count, 2)
+  }
+
+  func testPageRequestServiceInterleavesGroupsInQueueOrderAndAnswersAtLast() {
+    var (machine, unit, m, r) = started()
+    let domain = pageRequestDomain(processes: [100, 200])
+    machine.producePageRequest(
+      device: 0x42, pasid: 1, read: true, last: false, group: 5, address: 0x4000)
+    machine.producePageRequest(
+      device: 0x42, pasid: 2, write: true, last: true, group: 7, address: 0x8000)
+    machine.producePageRequest(
+      device: 0x42, pasid: 1, read: true, last: true, group: 5, address: 0x5000)
+    var service = RiscvIommuPageRequestService()
+    var pages: [(UInt64, UInt64, SvaPagePermissions)] = []
+
+    let batch = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &r, memory: &m,
+      responsePasidRequired: { _ in true }
+    ) { process, address, access in
+      pages.append((process, address, access))
+      return true
+    }
+
+    XCTAssertEqual(batch.consumedRecords, 3)
+    XCTAssertEqual(batch.servicedPages, 3)
+    XCTAssertEqual(batch.answeredGroups, 2)
+    XCTAssertFalse(batch.responsesPending)
+    XCTAssertEqual(service.openGroupCount, 0)
+    XCTAssertEqual(pages.map { $0.0 }, [100, 200, 100])
+    XCTAssertEqual(pages.map { $0.1 }, [0x4000, 0x8000, 0x5000])
+    XCTAssertEqual(pages.map { $0.2 }, [.read, .write, .read])
+    XCTAssertEqual(machine.pageResponses.count, 2)
+    XCTAssertEqual(machine.pageResponses.map { UInt16(($0.1 >> 32) & 0x1ff) }, [7, 5])
+    XCTAssertEqual(machine.pageResponses.map { ($0.1 >> 44) & 0xf }, [0, 0])
+    XCTAssertEqual(machine.pageResponses.map { UInt32(($0.0 >> 12) & 0xfffff) }, [2, 1])
+    XCTAssertFalse(service.unresolvedRequests(device: 0x42, pasid: 1, pasidPresent: true))
+  }
+
+  func testPageRequestServiceOmitsPasidWhenDeviceDoesNotRequireIt() {
+    var (machine, unit, m, r) = started()
+    let domain = pageRequestDomain(processes: [100])
+    machine.producePageRequest(
+      device: 0x42, pasid: 1, read: true, last: true, group: 4, address: 0x4000)
+    var service = RiscvIommuPageRequestService()
+    var policyDevices: [UInt32] = []
+
+    let batch = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &r, memory: &m,
+      responsePasidRequired: { device in
+        policyDevices.append(device)
+        return false
+      }
+    ) { _, _, _ in true }
+
+    XCTAssertEqual(batch.answeredGroups, 1)
+    XCTAssertEqual(policyDevices, [0x42])
+    XCTAssertEqual(machine.pageResponses.count, 1)
+    let response = machine.pageResponses[0]
+    XCTAssertEqual(response.0, UInt64(4 | 1 << 7) | UInt64(0x42) << 40)
+    XCTAssertEqual(response.1, UInt64(4) << 32, "the response is still the exact successful group")
+  }
+
+  func testPageRequestServiceInvalidatesAnUnboundPasidWithoutFaultServicing() {
+    var (machine, unit, m, r) = started()
+    let domain = pageRequestDomain(processes: [100])
+    machine.producePageRequest(
+      device: 0x42, pasid: 6, read: true, last: false, group: 3, address: 0x4000)
+    machine.producePageRequest(
+      device: 0x42, pasid: 6, read: true, last: true, group: 3, address: 0x5000)
+    var service = RiscvIommuPageRequestService()
+    var serviceCalls = 0
+
+    let batch = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &r, memory: &m,
+      responsePasidRequired: { _ in true }
+    ) { _, _, _ in
+      serviceCalls += 1
+      return true
+    }
+
+    XCTAssertEqual(batch.consumedRecords, 2)
+    XCTAssertEqual(batch.servicedPages, 0)
+    XCTAssertEqual(batch.answeredGroups, 1)
+    XCTAssertEqual(serviceCalls, 0)
+    XCTAssertEqual(machine.pageResponses.count, 1)
+    XCTAssertEqual((machine.pageResponses[0].1 >> 32) & 0x1ff, 3)
+    XCTAssertEqual((machine.pageResponses[0].1 >> 44) & 0xf, 1, "unbound evidence is invalid")
+  }
+
+  func testPageRequestServiceMalformedRecordPoisonsItsExactGroup() {
+    var (machine, unit, m, r) = started()
+    let domain = pageRequestDomain(processes: [100])
+    machine.producePageRequest(
+      device: 0x42, pasid: 1, read: true, last: false, group: 12, address: 0x4000)
+    machine.producePageRequest(
+      device: 0x42, pasid: 1, last: false, group: 12, address: 0x5000)
+    machine.producePageRequest(
+      device: 0x42, pasid: 1, read: true, last: true, group: 12, address: 0x6000)
+    var service = RiscvIommuPageRequestService()
+    var serviced = 0
+
+    let batch = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &r, memory: &m,
+      responsePasidRequired: { _ in false }
+    ) { _, _, _ in
+      serviced += 1
+      return true
+    }
+
+    XCTAssertEqual(batch.consumedRecords, 3)
+    XCTAssertEqual(batch.malformedRecords, 1)
+    XCTAssertEqual(batch.answeredGroups, 1)
+    XCTAssertEqual(serviced, 1, "pages after malformed group evidence are not serviced")
+    XCTAssertEqual(machine.pageResponses.count, 1)
+    XCTAssertEqual((machine.pageResponses[0].1 >> 32) & 0x1ff, 12)
+    XCTAssertEqual((machine.pageResponses[0].1 >> 44) & 0xf, 15)
+    XCTAssertEqual(UInt32((machine.pageResponses[0].0 >> 12) & 0xfffff), 1,
+      "Response Failure retains the request PASID even when ordinary answers omit it")
+    XCTAssertNotEqual(machine.pageResponses[0].0 & (1 << 32), 0)
+  }
+
+  func testPageRequestServiceRetriesOnlyPreVisibleResponsesAndHoldsIdentity() {
+    var (machine, unit, m, r) = started()
+    let domain = pageRequestDomain(processes: [100])
+    machine.producePageRequest(
+      device: 0x42, pasid: 1, read: true, last: true, group: 9, address: 0x4000)
+    var service = RiscvIommuPageRequestService()
+    machine.commandControl |= 1 << 10
+
+    let first = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &r, memory: &m,
+      responsePasidRequired: { _ in true }
+    ) { _, _, _ in true }
+    XCTAssertTrue(first.responsesPending)
+    XCTAssertEqual(first.answeredGroups, 0)
+    XCTAssertEqual(service.openGroupCount, 1)
+    XCTAssertTrue(machine.pageResponses.isEmpty)
+    XCTAssertTrue(service.unresolvedRequests(device: 0x42, pasid: 1, pasidPresent: true))
+
+    machine.producePageRequest(
+      device: 0x42, pasid: 1, read: true, last: true, group: 9, address: 0x5000)
+    let conflict = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &r, memory: &m,
+      responsePasidRequired: { _ in true }
+    ) { _, _, _ in
+      XCTFail("an answering group must never service another page")
+      return true
+    }
+    XCTAssertEqual(conflict.conflictingRecords, 1)
+    XCTAssertTrue(conflict.responsesPending)
+    XCTAssertEqual(service.openGroupCount, 1)
+
+    machine.commandControl &= ~(1 << 10)
+    let second = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &r, memory: &m,
+      responsePasidRequired: { _ in true }
+    ) { _, _, _ in
+      XCTFail("an answered group must never service another page")
+      return true
+    }
+    XCTAssertEqual(second.answeredGroups, 1)
+    XCTAssertFalse(second.responsesPending)
+    XCTAssertEqual(service.openGroupCount, 0)
+    XCTAssertFalse(service.unresolvedRequests(device: 0x42, pasid: 1, pasidPresent: true))
+    XCTAssertEqual(machine.pageResponses.count, 1)
+    XCTAssertEqual((machine.pageResponses[0].1 >> 32) & 0x1ff, 9)
+    XCTAssertEqual(UInt32((machine.pageResponses[0].0 >> 12) & 0xfffff), 1)
+    XCTAssertEqual((machine.pageResponses[0].1 >> 44) & 0xf, 0)
+  }
+
+  func testPageRequestServiceOverflowDropsEveryStillCollectingGroup() {
+    var (machine, unit, m, r) = started()
+    let domain = pageRequestDomain(processes: [100])
+    machine.producePageRequest(
+      device: 0x42, pasid: 1, read: true, last: false, group: 10, address: 0x4000)
+    var service = RiscvIommuPageRequestService()
+    let first = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &r, memory: &m,
+      responsePasidRequired: { _ in true }
+    ) { _, _, _ in true }
+    XCTAssertEqual(first.consumedRecords, 1)
+    XCTAssertEqual(service.openGroupCount, 1)
+
+    machine.pageControl |= 1 << 9
+    let batch = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &r, memory: &m,
+      responsePasidRequired: { _ in true }
+    ) { _, _, _ in
+      XCTFail("lost requests never reach process faulting")
+      return true
+    }
+
+    XCTAssertTrue(batch.lostRequests)
+    XCTAssertEqual(batch.answeredGroups, 0)
+    XCTAssertEqual(service.openGroupCount, 0)
+    XCTAssertEqual(machine.pageResponses.count, 0,
+      "the IOMMU may already have answered the dropped last request; software must not duplicate it")
+    XCTAssertFalse(service.unresolvedRequests(device: 0x42, pasid: 1, pasidPresent: true))
+  }
+
+  func testPageRequestServiceIndexesTwoHundredFiftySixOpenGroups() {
+    var (machine, unit, m, r) = started()
+    let domain = pageRequestDomain(processes: [100, 200])
+    var service = RiscvIommuPageRequestService()
+    var serviced = 0
+
+    for round: UInt16 in 0..<16 {
+      for item: UInt16 in 0..<16 {
+        let group = round * 16 + item
+        machine.producePageRequest(
+          device: 0x42, pasid: UInt32(group % 2 + 1), read: true, last: false,
+          group: group, address: 0x4000 + UInt64(group) * 4096)
+      }
+      let batch = service.drain(
+        unit: unit, domain: domain, page: 4096, registers: &r, memory: &m,
+        responsePasidRequired: { _ in true }
+      ) { _, _, _ in
+        serviced += 1
+        return true
+      }
+      XCTAssertEqual(batch.consumedRecords, 16)
+      XCTAssertFalse(batch.capacityLimited)
+    }
+    XCTAssertEqual(service.openGroupCount, 256)
+    XCTAssertTrue(service.unresolvedRequests(device: 0x42, pasid: 1, pasidPresent: true))
+    XCTAssertTrue(service.unresolvedRequests(device: 0x42, pasid: 2, pasidPresent: true))
+
+    machine.producePageRequest(
+      device: 0x42, pasid: 1, read: true, last: true, group: 0, address: 0x5000)
+    let completing = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &r, memory: &m,
+      responsePasidRequired: { _ in true }
+    ) { _, _, _ in
+      serviced += 1
+      return true
+    }
+    XCTAssertFalse(completing.capacityLimited)
+    XCTAssertEqual(completing.conflictingRecords, 0)
+    XCTAssertEqual(completing.answeredGroups, 1)
+    XCTAssertEqual(service.openGroupCount, 255)
+    XCTAssertEqual(machine.pageResponses.count, 1)
+    XCTAssertEqual((machine.pageResponses[0].1 >> 32) & 0x1ff, 0)
+
+    machine.producePageRequest(
+      device: 0x42, pasid: 2, read: true, last: true, group: 256, address: 0x8000)
+    let replacement = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &r, memory: &m,
+      responsePasidRequired: { _ in true }
+    ) { process, _, _ in
+      serviced += 1
+      return process == 200
+    }
+    XCTAssertFalse(replacement.capacityLimited)
+    XCTAssertEqual(replacement.answeredGroups, 1)
+    XCTAssertEqual(service.openGroupCount, 255)
+    XCTAssertEqual((machine.pageResponses[1].1 >> 32) & 0x1ff, 256)
+    XCTAssertEqual((machine.pageResponses[1].1 >> 44) & 0xf, 0)
+    XCTAssertEqual(serviced, 258)
   }
 
   func testFaultsAreClassifiedConsumedOnceAndLossIsReported() {

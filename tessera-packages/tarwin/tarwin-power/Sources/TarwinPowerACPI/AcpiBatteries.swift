@@ -318,6 +318,48 @@ private func acpiStaticBattery<Host: AcpiHost>(
       strings: selected.strings))
 }
 
+/// Publish one validated static battery row and its four flat strings.
+/// `byteAt` is the row's first string byte and is advanced past the copy.
+private func initializeBatteryInformation(
+  _ battery: PendingBattery, at index: Int, byteAt: inout Int,
+  batteries: UnsafeMutableBufferPointer<AcpiBatteryInformation>,
+  stringBytes: UnsafeMutableBufferPointer<UInt8>
+) {
+  var starts: [Int] = []
+  var counts: [Int] = []
+  starts.reserveCapacity(4)
+  counts.reserveCapacity(4)
+  for text in battery.strings {
+    starts.append(byteAt)
+    counts.append(text.count)
+    for byte in text {
+      stringBytes.initializeElement(at: byteAt, to: byte)
+      byteAt += 1
+    }
+  }
+  let extended = battery.extendedNumbers
+  batteries.initializeElement(
+    at: index,
+    to: AcpiBatteryInformation(
+      node: battery.node, kind: battery.kind, revision: battery.revision,
+      powerUnit: battery.powerUnit, designCapacity: battery.numbers[0],
+      lastFullChargeCapacity: battery.numbers[1],
+      technology: battery.technology,
+      designVoltageMillivolts: battery.numbers[2], designCapacityWarning: battery.numbers[3],
+      designCapacityLow: battery.numbers[4], capacityGranularity1: battery.numbers[5],
+      capacityGranularity2: battery.numbers[6],
+      cycleCount: extended.isEmpty ? nil : extended[0],
+      measurementAccuracy: extended.isEmpty ? nil : extended[1],
+      maximumSamplingMilliseconds: extended.isEmpty ? nil : extended[2],
+      minimumSamplingMilliseconds: extended.isEmpty ? nil : extended[3],
+      maximumAveragingMilliseconds: extended.isEmpty ? nil : extended[4],
+      minimumAveragingMilliseconds: extended.isEmpty ? nil : extended[5],
+      swappingCapability: battery.swappingCapability,
+      modelStart: starts[0], modelCount: counts[0], serialStart: starts[1],
+      serialCount: counts[1], batteryTypeStart: starts[2], batteryTypeCount: counts[2],
+      oemStart: starts[3], oemCount: counts[3]))
+}
+
 /// Read every control-method battery's static information in namespace order.
 ///
 /// `_BIX` is preferred when both static objects exist. `_BIF` is still
@@ -356,42 +398,61 @@ public func acpiBatteryInformation<Host: AcpiHost>(
 
   var byteAt = 0
   for (index, battery) in pending.enumerated() {
-    var starts: [Int] = []
-    var counts: [Int] = []
-    starts.reserveCapacity(4)
-    counts.reserveCapacity(4)
-    for text in battery.strings {
-      starts.append(byteAt)
-      counts.append(text.count)
-      for byte in text {
-        stringBytes.initializeElement(at: byteAt, to: byte)
-        byteAt += 1
-      }
-    }
-    let extended = battery.extendedNumbers
-    batteries.initializeElement(
-      at: index,
-      to: AcpiBatteryInformation(
-        node: battery.node, kind: battery.kind, revision: battery.revision,
-        powerUnit: battery.powerUnit, designCapacity: battery.numbers[0],
-        lastFullChargeCapacity: battery.numbers[1],
-        technology: battery.technology,
-        designVoltageMillivolts: battery.numbers[2], designCapacityWarning: battery.numbers[3],
-        designCapacityLow: battery.numbers[4], capacityGranularity1: battery.numbers[5],
-        capacityGranularity2: battery.numbers[6],
-        cycleCount: extended.isEmpty ? nil : extended[0],
-        measurementAccuracy: extended.isEmpty ? nil : extended[1],
-        maximumSamplingMilliseconds: extended.isEmpty ? nil : extended[2],
-        minimumSamplingMilliseconds: extended.isEmpty ? nil : extended[3],
-        maximumAveragingMilliseconds: extended.isEmpty ? nil : extended[4],
-        minimumAveragingMilliseconds: extended.isEmpty ? nil : extended[5],
-        swappingCapability: battery.swappingCapability,
-        modelStart: starts[0], modelCount: counts[0], serialStart: starts[1],
-        serialCount: counts[1], batteryTypeStart: starts[2], batteryTypeCount: counts[2],
-        oemStart: starts[3], oemCount: counts[3]))
+    initializeBatteryInformation(
+      battery, at: index, byteAt: &byteAt, batteries: batteries, stringBytes: stringBytes)
   }
   return .success(
     AcpiBatteryInformationTables(batteryCount: pending.count, stringByteCount: stringCount))
+}
+
+/// The replacement static information of one battery after Notify 0x81.
+/// Nil information means the node is not currently a control-method battery;
+/// a battery bay can outlive insertion and removal of the battery itself.
+public struct AcpiBatteryInformationReplacement: Equatable, Sendable {
+  public let information: AcpiBatteryInformation?
+  public let stringByteCount: Int
+
+  public init(information: AcpiBatteryInformation?, stringByteCount: Int) {
+    self.information = information
+    self.stringByteCount = stringByteCount
+  }
+}
+
+/// Re-evaluate one battery device's static `_BIF`/`_BIX` evidence.
+///
+/// This is the serialized notifier-path counterpart of the cold scan. The
+/// same object selection, cross-object agreement and malformed-shape rules
+/// apply. `row` and `stringBytes` are uninitialized scratch storage: the row
+/// is written at element zero and the strings are packed from byte zero only
+/// after the complete replacement validates. Capacity failure and malformed
+/// firmware leave both buffers untouched. Success nil means the device carries
+/// no control-method battery objects, which is how a battery bay can stop
+/// being a battery without disappearing from the namespace.
+///
+/// Committing the replacement into the machine's battery table, including
+/// removal of a row and the lifetime of the old string bytes, is machine
+/// composition. This function neither compares with nor mutates that table.
+public func acpiEvaluateBatteryInformation<Host: AcpiHost>(
+  _ acpi: inout AcpiInterpreter<Host>, battery node: AcpiNodeID,
+  row: UnsafeMutableBufferPointer<AcpiBatteryInformation>,
+  stringBytes: UnsafeMutableBufferPointer<UInt8>
+) -> Result<AcpiBatteryInformationReplacement, AcpiBatteryFailure> {
+  guard acpi.kind(of: node) == .device else { return .failure(.absent) }
+  let battery: PendingBattery
+  switch acpiStaticBattery(&acpi, device: node) {
+  case .failure(let failure): return .failure(failure)
+  case .success(.none):
+    return .success(AcpiBatteryInformationReplacement(information: nil, stringByteCount: 0))
+  case .success(.some(let found)): battery = found
+  }
+  var byteCount = 0
+  for text in battery.strings { byteCount += text.count }
+  guard !row.isEmpty, byteCount <= stringBytes.count else { return .failure(.capacity) }
+  var byteAt = 0
+  initializeBatteryInformation(
+    battery, at: 0, byteAt: &byteAt, batteries: row, stringBytes: stringBytes)
+  return .success(
+    AcpiBatteryInformationReplacement(information: row[0], stringByteCount: byteAt))
 }
 
 /// One mutable `_BST` battery-status sample.

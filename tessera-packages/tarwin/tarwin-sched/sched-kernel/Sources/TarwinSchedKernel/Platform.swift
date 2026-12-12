@@ -187,6 +187,18 @@ public protocol KernelSchedulerPlatform {
   @_semantics("tarwin.context.any")
   static func switchThread(from: UInt64, to: UInt64, on cpu: Int)
 
+  /// Publish architecturally private idle-work evidence to another processor
+  /// before its reschedule interrupt is sent. This hook exists for mechanisms
+  /// such as x64 MONITOR/MWAIT whose monitored wake word must move before the
+  /// interrupt request: the word can end the wait early, while the interrupt
+  /// remains the architectural wake that every idle fallback relies on. It is
+  /// called under the scheduler lock only when scheduler-visible work or
+  /// ordering is being published to `cpu`; it must be one bounded machine
+  /// publication, never a scan, allocation or sleeping operation. The default
+  /// is no architecture-private evidence.
+  @_semantics("tarwin.context.any")
+  static func publishThreadWork(to cpu: Int)
+
   /// Send the reschedule interrupt to another processor, whose handler asks
   /// for `KernelScheduler.interruptThreadWork` on its way out.
   @_semantics("tarwin.context.any")
@@ -544,6 +556,9 @@ extension KernelSchedulerPlatform {
 
   @_semantics("tarwin.context.any")
   public static func prepareIdleWait(on cpu: Int) {}
+
+  @_semantics("tarwin.context.any")
+  public static func publishThreadWork(to cpu: Int) {}
 
   @_semantics("tarwin.context.any")
   public static func waitForInterrupt(plan: IdleGovernorPlan) { waitForInterrupt() }

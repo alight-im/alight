@@ -3,7 +3,7 @@ import XCTest
 
 private let executionRead = KMetalBufferAccess.deviceRead
 private let executionWrite = KMetalBufferAccess.deviceWrite
-private let executionCommands: UInt64 = 0xFFFF
+private let executionCommands: UInt64 = 0x3FFFF
 
 private func executionOperations(
   _ operations: [KMetalTimelineOperation],

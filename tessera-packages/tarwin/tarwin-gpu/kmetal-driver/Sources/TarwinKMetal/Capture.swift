@@ -60,6 +60,8 @@ public struct KMetalCaptureRecordSlot {
   internal var indexedDraw: KMetalRecordedIndexedDraw?
   internal var indirectDraw: KMetalRecordedIndirectDraw?
   internal var indirectIndexedDraw: KMetalRecordedIndirectIndexedDraw?
+  internal var meshDraw: KMetalRecordedMeshDraw?
+  internal var indirectMeshDraw: KMetalRecordedIndirectMeshDraw?
   internal var textureCopy: KMetalRecordedTextureCopy?
   internal var bufferTextureCopy: KMetalRecordedBufferTextureCopy?
   internal var mipmapGeneration: KMetalRecordedMipmapGeneration?
@@ -243,6 +245,8 @@ public struct KMetalCaptureTable: ~Copyable {
       records[index].indexedDraw = command.indexedDraw
       records[index].indirectDraw = command.indirectDraw
       records[index].indirectIndexedDraw = command.indirectIndexedDraw
+      records[index].meshDraw = command.meshDraw
+      records[index].indirectMeshDraw = command.indirectMeshDraw
       records[index].textureCopy = command.textureCopy
       records[index].bufferTextureCopy = command.bufferTextureCopy
       records[index].mipmapGeneration = command.mipmapGeneration
@@ -314,6 +318,7 @@ public struct KMetalCaptureTable: ~Copyable {
       value: entry.value, dispatch: entry.dispatch, indirectDispatch: entry.indirectDispatch,
       draw: entry.draw, indexedDraw: entry.indexedDraw,
       indirectDraw: entry.indirectDraw, indirectIndexedDraw: entry.indirectIndexedDraw,
+      meshDraw: entry.meshDraw, indirectMeshDraw: entry.indirectMeshDraw,
       textureCopy: entry.textureCopy, bufferTextureCopy: entry.bufferTextureCopy,
       mipmapGeneration: entry.mipmapGeneration, videoOperation: entry.videoOperation,
       barrier: entry.barrier, acceleratorInvocation: entry.acceleratorInvocation)

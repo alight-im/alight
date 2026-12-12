@@ -118,6 +118,52 @@ final class KMetalPipelineTests: XCTestCase {
     }
   }
 
+  func testAMeshPipelineBindsAtMostObjectMeshAndFragmentPrograms() {
+    withPipelines { pipelines, programs, buffers, space, context, adapter in
+      guard
+        let object = pipelineProgram(
+          &programs, &buffers, space: &space, context: context, adapter: adapter,
+          engine: 8, operation: KMetalOperation.render, digest: KMetalProgramDigest(3, 0, 0, 0)),
+        let mesh = pipelineProgram(
+          &programs, &buffers, space: &space, context: context, adapter: adapter,
+          engine: 8, operation: KMetalOperation.render, digest: KMetalProgramDigest(3, 1, 0, 0)),
+        let fragment = pipelineProgram(
+          &programs, &buffers, space: &space, context: context, adapter: adapter,
+          engine: 8, operation: KMetalOperation.render, digest: KMetalProgramDigest(3, 2, 0, 0)),
+        let extra = pipelineProgram(
+          &programs, &buffers, space: &space, context: context, adapter: adapter,
+          engine: 8, operation: KMetalOperation.render, digest: KMetalProgramDigest(3, 3, 0, 0))
+      else { return XCTFail() }
+
+      var meshList = KMetalPipelineProgramList()
+      XCTAssertTrue(meshList.append(object))
+      XCTAssertTrue(meshList.append(mesh))
+      XCTAssertTrue(meshList.append(fragment))
+      guard
+        let pipeline = pipelines.create(
+          context: context, programs: &programs, kind: .mesh, state: 10, list: meshList),
+        let resolved = pipelines.resolve(pipeline, context: context)
+      else { return XCTFail("valid mesh pipeline refused") }
+      XCTAssertEqual(resolved.kind, .mesh)
+      XCTAssertEqual(resolved.operation, KMetalOperation.render)
+      XCTAssertEqual(resolved.programCount, 3)
+      XCTAssertEqual(resolved.stages.0?.digest, KMetalProgramDigest(3, 0, 0, 0))
+      XCTAssertEqual(resolved.stages.1?.digest, KMetalProgramDigest(3, 1, 0, 0))
+      XCTAssertEqual(resolved.stages.2?.digest, KMetalProgramDigest(3, 2, 0, 0))
+      XCTAssertNil(resolved.stages.3)
+
+      var tooMany = meshList
+      XCTAssertTrue(tooMany.append(extra))
+      XCTAssertNil(
+        pipelines.create(
+          context: context, programs: &programs, kind: .mesh, state: 11, list: tooMany))
+      XCTAssertTrue(programs.inUse(object))
+      XCTAssertTrue(programs.inUse(mesh))
+      XCTAssertTrue(programs.inUse(fragment))
+      XCTAssertFalse(programs.inUse(extra), "the rejected fourth mesh program was held")
+    }
+  }
+
   func testMismatchedCompositionIsRefusedWithoutHoldingAProgram() {
     withPipelines { pipelines, programs, buffers, space, context, adapter in
       guard

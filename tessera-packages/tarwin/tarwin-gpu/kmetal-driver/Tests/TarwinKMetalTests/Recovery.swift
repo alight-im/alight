@@ -13,7 +13,7 @@ private func recoveryNanoseconds() -> UInt64 {
   return UInt64(ts.tv_sec) &* 1_000_000_000 &+ UInt64(ts.tv_nsec)
 }
 
-private let recoveryCommands: UInt64 = 0xFFFF
+private let recoveryCommands: UInt64 = 0x3FFFF
 
 /// Recording state the harness closures write and the test reads.
 private final class RecoveryRecord {

@@ -35,6 +35,12 @@ public enum KMetalCommandKind: UInt8 {
   case barrier = 14
   /// Invoke one verified accelerator program over explicit tensor memory.
   case acceleratorInvoke = 15
+  /// Run a mesh render pipeline over an explicit object/mesh thread space.
+  case meshDraw = 16
+  /// Run a mesh render pipeline whose threadgroup counts the device reads
+  /// from a validated indirect-arguments buffer when execution reaches the
+  /// command.
+  case indirectMeshDraw = 17
 }
 
 /// Why a command was not recorded or a buffer not committed.
@@ -264,6 +270,39 @@ public struct KMetalRecordedIndirectIndexedDraw: Equatable {
   public let index: KMetalIndexKind
   public let indices: KMetalBufferRange
   public let arguments: KMetalBufferRange
+  public let pipeline: KMetalRecordedPipeline
+}
+
+/// One direct mesh draw. `grid` is exact as the client expressed it: whole
+/// threadgroups for `.threadgroups`, or threads for `.threads`. When the
+/// grid is in threads, execution divides it by the object threadgroup size
+/// of a pipeline with object work and by the mesh threadgroup size of one
+/// without it; the generic admission deliberately does not interpret the
+/// family pipeline's stage roles, so the record preserves both exact group
+/// sizes rather than guessing that division. A zero grid axis is an empty
+/// mesh draw. Object payload layout, mesh output limits, render targets,
+/// resource bindings and hardware limits remain the family backend's
+/// validation: this record carries the pipeline, geometry and lifetime
+/// evidence every implementation needs.
+public struct KMetalRecordedMeshDraw: Equatable {
+  public let shape: KMetalDispatchShape
+  public let grid: KMetalDispatchSize
+  public let threadsPerObjectThreadgroup: KMetalDispatchSize
+  public let threadsPerMeshThreadgroup: KMetalDispatchSize
+  public let pipeline: KMetalRecordedPipeline
+}
+
+/// One indirect mesh draw. `arguments` is the validated 12-byte device-read
+/// range the device reads three unsigned 32-bit threadgroup counts from when
+/// execution reaches the command; those bytes are deliberately not copied or
+/// trusted at encode time. The object and mesh threadgroup sizes are fixed
+/// exact command facts. Object payload layout, mesh output limits, resource
+/// bindings, device-dependent indirect mesh support and hardware limits
+/// remain the family backend's validation.
+public struct KMetalRecordedIndirectMeshDraw: Equatable {
+  public let arguments: KMetalBufferRange
+  public let threadsPerObjectThreadgroup: KMetalDispatchSize
+  public let threadsPerMeshThreadgroup: KMetalDispatchSize
   public let pipeline: KMetalRecordedPipeline
 }
 
@@ -707,6 +746,10 @@ public struct KMetalRecordedCommand: Equatable {
   public let indirectDraw: KMetalRecordedIndirectDraw?
   /// The frozen indirect indexed draw; nil for every other command.
   public let indirectIndexedDraw: KMetalRecordedIndirectIndexedDraw?
+  /// The frozen direct mesh draw; nil for every other command.
+  public let meshDraw: KMetalRecordedMeshDraw?
+  /// The frozen indirect mesh draw; nil for every other command.
+  public let indirectMeshDraw: KMetalRecordedIndirectMeshDraw?
   /// The frozen texture copy; nil for every other command.
   public let textureCopy: KMetalRecordedTextureCopy?
   /// The frozen buffer/texture copy; nil for every other command.
@@ -735,6 +778,8 @@ public struct KMetalCommandSlot {
   internal var indexedDraw: KMetalRecordedIndexedDraw?
   internal var indirectDraw: KMetalRecordedIndirectDraw?
   internal var indirectIndexedDraw: KMetalRecordedIndirectIndexedDraw?
+  internal var meshDraw: KMetalRecordedMeshDraw?
+  internal var indirectMeshDraw: KMetalRecordedIndirectMeshDraw?
   internal var textureCopy: KMetalRecordedTextureCopy?
   internal var bufferTextureCopy: KMetalRecordedBufferTextureCopy?
   internal var mipmapGeneration: KMetalRecordedMipmapGeneration?
@@ -837,6 +882,7 @@ public struct KMetalCommandBuffer: ~Copyable {
       dispatch: slot.dispatch, indirectDispatch: slot.indirectDispatch,
       draw: slot.draw, indexedDraw: slot.indexedDraw,
       indirectDraw: slot.indirectDraw, indirectIndexedDraw: slot.indirectIndexedDraw,
+      meshDraw: slot.meshDraw, indirectMeshDraw: slot.indirectMeshDraw,
       textureCopy: slot.textureCopy, bufferTextureCopy: slot.bufferTextureCopy,
       mipmapGeneration: slot.mipmapGeneration, videoOperation: slot.videoOperation,
       barrier: slot.barrier, acceleratorInvocation: slot.acceleratorInvocation)
@@ -857,6 +903,8 @@ public struct KMetalCommandBuffer: ~Copyable {
     draw: KMetalRecordedDraw? = nil, indexedDraw: KMetalRecordedIndexedDraw? = nil,
     indirectDraw: KMetalRecordedIndirectDraw? = nil,
     indirectIndexedDraw: KMetalRecordedIndirectIndexedDraw? = nil,
+    meshDraw: KMetalRecordedMeshDraw? = nil,
+    indirectMeshDraw: KMetalRecordedIndirectMeshDraw? = nil,
     textureCopy: KMetalRecordedTextureCopy? = nil,
     bufferTextureCopy: KMetalRecordedBufferTextureCopy? = nil,
     mipmapGeneration: KMetalRecordedMipmapGeneration? = nil,
@@ -876,6 +924,8 @@ public struct KMetalCommandBuffer: ~Copyable {
     slots[count].indexedDraw = indexedDraw
     slots[count].indirectDraw = indirectDraw
     slots[count].indirectIndexedDraw = indirectIndexedDraw
+    slots[count].meshDraw = meshDraw
+    slots[count].indirectMeshDraw = indirectMeshDraw
     slots[count].textureCopy = textureCopy
     slots[count].bufferTextureCopy = bufferTextureCopy
     slots[count].mipmapGeneration = mipmapGeneration
@@ -1788,12 +1838,151 @@ public struct KMetalCommandBuffer: ~Copyable {
   private static func isPipelineWork(_ kind: KMetalCommandKind) -> Bool {
     switch kind {
     case .dispatch, .indirectDispatch, .draw, .indexedDraw, .indirectDraw, .indirectIndexedDraw,
-      .acceleratorInvoke:
+      .meshDraw, .indirectMeshDraw, .acceleratorInvoke:
       return true
     case .fill, .copy, .textureCopy, .bufferTextureCopy, .mipmapGeneration,
       .videoDecode, .videoEncode, .barrier:
       return false
     }
+  }
+
+  private static func positiveMeshThreadgroups(
+    _ object: KMetalDispatchSize, _ mesh: KMetalDispatchSize
+  ) -> Bool {
+    positive(object) && positive(mesh)
+  }
+
+  private mutating func recordMeshDraw(
+    pipeline: KMetalPipeline, shape: KMetalDispatchShape, grid: KMetalDispatchSize,
+    threadsPerObjectThreadgroup: KMetalDispatchSize,
+    threadsPerMeshThreadgroup: KMetalDispatchSize,
+    context: borrowing KMetalContext, pipelines: borrowing KMetalPipelineTable
+  ) -> KMetalCommandRefusal? {
+    if let refusal = admitsRenderWork(context) { return refusal }
+    guard let description = meshPipelineDescription(pipeline, context: context, pipelines: pipelines)
+    else { return .invalidPipeline }
+    guard Self.positiveMeshThreadgroups(threadsPerObjectThreadgroup, threadsPerMeshThreadgroup)
+    else { return .invalidDraw }
+    let draw = KMetalRecordedMeshDraw(
+      shape: shape, grid: grid,
+      threadsPerObjectThreadgroup: threadsPerObjectThreadgroup,
+      threadsPerMeshThreadgroup: threadsPerMeshThreadgroup,
+      pipeline: KMetalRecordedPipeline(ticket: pipeline, description: description))
+    return record(
+      kind: .meshDraw, destination: Self.emptyRange(), source: nil, value: 0, meshDraw: draw)
+  }
+
+  /// Record a mesh draw in whole threadgroups. A zero grid axis is an empty
+  /// mesh draw, recorded exactly. Both threadgroup sizes must be positive
+  /// on every axis. Encoding validates the live context, the render operation
+  /// class and the mesh render pipeline of the same context, and freezes the
+  /// pipeline facts; object payload layout, mesh output limits, resource
+  /// bindings, render targets and hardware limits remain the family backend's
+  /// validation.
+  public mutating func drawMeshThreadgroups(
+    pipeline: KMetalPipeline, threadgroupsPerGrid: KMetalDispatchSize,
+    threadsPerObjectThreadgroup: KMetalDispatchSize,
+    threadsPerMeshThreadgroup: KMetalDispatchSize,
+    context: borrowing KMetalContext, pipelines: borrowing KMetalPipelineTable
+  ) -> KMetalCommandRefusal? {
+    return recordMeshDraw(
+      pipeline: pipeline, shape: .threadgroups, grid: threadgroupsPerGrid,
+      threadsPerObjectThreadgroup: threadsPerObjectThreadgroup,
+      threadsPerMeshThreadgroup: threadsPerMeshThreadgroup,
+      context: context, pipelines: pipelines)
+  }
+
+  /// Record a mesh draw whose grid is expressed in threads. Execution
+  /// divides the exact grid into whole groups by the object threadgroup size
+  /// when the pipeline has object work and by the mesh threadgroup size when
+  /// it does not. The same validation and empty-draw rules as
+  /// `drawMeshThreadgroups` apply.
+  public mutating func drawMeshThreads(
+    pipeline: KMetalPipeline, threadsPerGrid: KMetalDispatchSize,
+    threadsPerObjectThreadgroup: KMetalDispatchSize,
+    threadsPerMeshThreadgroup: KMetalDispatchSize,
+    context: borrowing KMetalContext, pipelines: borrowing KMetalPipelineTable
+  ) -> KMetalCommandRefusal? {
+    return recordMeshDraw(
+      pipeline: pipeline, shape: .threads, grid: threadsPerGrid,
+      threadsPerObjectThreadgroup: threadsPerObjectThreadgroup,
+      threadsPerMeshThreadgroup: threadsPerMeshThreadgroup,
+      context: context, pipelines: pipelines)
+  }
+
+  private mutating func recordIndirectMeshDraw(
+    pipeline: KMetalPipeline, description: KMetalPipelineDescription,
+    threadsPerObjectThreadgroup: KMetalDispatchSize,
+    threadsPerMeshThreadgroup: KMetalDispatchSize,
+    arguments: KMetalBufferRange
+  ) -> KMetalCommandRefusal? {
+    guard arguments.address & 3 == 0 else { return .invalidDraw }
+    let draw = KMetalRecordedIndirectMeshDraw(
+      arguments: arguments,
+      threadsPerObjectThreadgroup: threadsPerObjectThreadgroup,
+      threadsPerMeshThreadgroup: threadsPerMeshThreadgroup,
+      pipeline: KMetalRecordedPipeline(ticket: pipeline, description: description))
+    return record(
+      kind: .indirectMeshDraw, destination: Self.emptyRange(), source: nil, value: 0,
+      indirectMeshDraw: draw)
+  }
+
+  /// Record an indirect mesh draw in whole threadgroups. When execution
+  /// reaches the command the device reads three unsigned 32-bit threadgroup
+  /// counts from `indirectOffset` of `indirectBuffer`; those bytes are
+  /// execution-time data and are neither copied nor trusted here. Encoding
+  /// validates the live context, render operation class, mesh render pipeline,
+  /// positive object and mesh threadgroup sizes, and a naturally aligned
+  /// 12-byte device-read range of one buffer of the same context.
+  public mutating func drawMeshThreadgroups(
+    pipeline: KMetalPipeline,
+    indirectBuffer: KMetalBuffer, indirectOffset: UInt64,
+    threadsPerObjectThreadgroup: KMetalDispatchSize,
+    threadsPerMeshThreadgroup: KMetalDispatchSize,
+    context: borrowing KMetalContext, buffers: borrowing KMetalBufferTable,
+    pipelines: borrowing KMetalPipelineTable
+  ) -> KMetalCommandRefusal? {
+    if let refusal = admitsRenderWork(context) { return refusal }
+    guard let description = meshPipelineDescription(pipeline, context: context, pipelines: pipelines)
+    else { return .invalidPipeline }
+    guard Self.positiveMeshThreadgroups(threadsPerObjectThreadgroup, threadsPerMeshThreadgroup)
+    else { return .invalidDraw }
+    guard
+      let range = buffers.range(
+        of: indirectBuffer, offset: indirectOffset, bytes: 12,
+        access: KMetalBufferAccess.deviceRead, context: context)
+    else { return .invalidRange }
+    return recordIndirectMeshDraw(
+      pipeline: pipeline, description: description,
+      threadsPerObjectThreadgroup: threadsPerObjectThreadgroup,
+      threadsPerMeshThreadgroup: threadsPerMeshThreadgroup, arguments: range)
+  }
+
+  /// Record an indirect mesh draw, naming its arguments by GPU address as
+  /// KMetal's encoder does. The whole 12-byte range must resolve inside one
+  /// device-read buffer of the asking context's address space, and its first
+  /// GPU address must be 4-byte aligned.
+  public mutating func drawMeshThreadgroups(
+    pipeline: KMetalPipeline, indirectAddress: UInt64,
+    threadsPerObjectThreadgroup: KMetalDispatchSize,
+    threadsPerMeshThreadgroup: KMetalDispatchSize,
+    context: borrowing KMetalContext, buffers: borrowing KMetalBufferTable,
+    space: borrowing KMetalAddressAllocator, pipelines: borrowing KMetalPipelineTable
+  ) -> KMetalCommandRefusal? {
+    if let refusal = admitsRenderWork(context) { return refusal }
+    guard let description = meshPipelineDescription(pipeline, context: context, pipelines: pipelines)
+    else { return .invalidPipeline }
+    guard Self.positiveMeshThreadgroups(threadsPerObjectThreadgroup, threadsPerMeshThreadgroup)
+    else { return .invalidDraw }
+    guard
+      let range = buffers.range(
+        at: indirectAddress, bytes: 12,
+        access: KMetalBufferAccess.deviceRead, context: context, space: space)
+    else { return .invalidRange }
+    return recordIndirectMeshDraw(
+      pipeline: pipeline, description: description,
+      threadsPerObjectThreadgroup: threadsPerObjectThreadgroup,
+      threadsPerMeshThreadgroup: threadsPerMeshThreadgroup, arguments: range)
   }
 
   private func renderPipelineDescription(
@@ -1803,6 +1992,17 @@ public struct KMetalCommandBuffer: ~Copyable {
     guard
       let description = pipelines.resolve(pipeline, context: context),
       description.kind == .render, description.operation == KMetalOperation.render
+    else { return nil }
+    return description
+  }
+
+  private func meshPipelineDescription(
+    _ pipeline: KMetalPipeline, context: borrowing KMetalContext,
+    pipelines: borrowing KMetalPipelineTable
+  ) -> KMetalPipelineDescription? {
+    guard
+      let description = pipelines.resolve(pipeline, context: context),
+      description.kind == .mesh, description.operation == KMetalOperation.render
     else { return nil }
     return description
   }
@@ -2053,7 +2253,11 @@ public struct KMetalCommandBuffer: ~Copyable {
       guard let copy = slot.bufferTextureCopy else { return false }
       return buffers.resolve(copy.buffer.buffer, context: context) != nil
     }
-    if slot.kind == .dispatch || slot.kind == .draw { return true }
+    if slot.kind == .dispatch || slot.kind == .draw || slot.kind == .meshDraw { return true }
+    if slot.kind == .indirectMeshDraw {
+      guard let draw = slot.indirectMeshDraw else { return false }
+      return buffers.resolve(draw.arguments.buffer, context: context) != nil
+    }
     if slot.kind == .indirectDispatch {
       guard let indirect = slot.indirectDispatch,
         buffers.resolve(indirect.arguments.buffer, context: context) != nil
@@ -2106,6 +2310,12 @@ public struct KMetalCommandBuffer: ~Copyable {
     case .indirectIndexedDraw:
       pipeline = slot.indirectIndexedDraw?.pipeline
       render = true
+    case .meshDraw:
+      pipeline = slot.meshDraw?.pipeline
+      render = true
+    case .indirectMeshDraw:
+      pipeline = slot.indirectMeshDraw?.pipeline
+      render = true
     case .acceleratorInvoke:
       pipeline = slot.acceleratorInvocation?.pipeline
       render = false
@@ -2118,7 +2328,9 @@ public struct KMetalCommandBuffer: ~Copyable {
       pipeline.matches(description)
     else { return false }
     if render {
-      guard description.kind == .render, description.operation == KMetalOperation.render
+      let mesh = slot.kind == .meshDraw || slot.kind == .indirectMeshDraw
+      guard description.kind == (mesh ? .mesh : .render),
+        description.operation == KMetalOperation.render
       else { return false }
     } else {
       guard description.kind == .compute, description.operation == KMetalOperation.compute
@@ -2197,7 +2409,11 @@ public struct KMetalCommandBuffer: ~Copyable {
       guard let copy = slot.bufferTextureCopy else { return false }
       return buffers.beginUse(copy.buffer.buffer, context: context)
     }
-    if slot.kind == .dispatch || slot.kind == .draw { return true }
+    if slot.kind == .dispatch || slot.kind == .draw || slot.kind == .meshDraw { return true }
+    if slot.kind == .indirectMeshDraw {
+      guard let draw = slot.indirectMeshDraw else { return false }
+      return buffers.beginUse(draw.arguments.buffer, context: context)
+    }
     if slot.kind == .indirectDispatch {
       guard let indirect = slot.indirectDispatch else { return false }
       return buffers.beginUse(indirect.arguments.buffer, context: context)
@@ -2247,7 +2463,11 @@ public struct KMetalCommandBuffer: ~Copyable {
       if let copy = slot.bufferTextureCopy { buffers.endUse(copy.buffer.buffer) }
       return
     }
-    if slot.kind == .dispatch || slot.kind == .draw { return }
+    if slot.kind == .dispatch || slot.kind == .draw || slot.kind == .meshDraw { return }
+    if slot.kind == .indirectMeshDraw {
+      if let draw = slot.indirectMeshDraw { buffers.endUse(draw.arguments.buffer) }
+      return
+    }
     if slot.kind == .indirectDispatch {
       if let indirect = slot.indirectDispatch { buffers.endUse(indirect.arguments.buffer) }
       return
@@ -2291,6 +2511,10 @@ public struct KMetalCommandBuffer: ~Copyable {
       ticket = slot.indirectDraw?.pipeline.ticket
     case .indirectIndexedDraw:
       ticket = slot.indirectIndexedDraw?.pipeline.ticket
+    case .meshDraw:
+      ticket = slot.meshDraw?.pipeline.ticket
+    case .indirectMeshDraw:
+      ticket = slot.indirectMeshDraw?.pipeline.ticket
     case .acceleratorInvoke:
       ticket = slot.acceleratorInvocation?.pipeline.ticket
     case .fill, .copy, .textureCopy, .bufferTextureCopy, .mipmapGeneration,
@@ -2315,6 +2539,10 @@ public struct KMetalCommandBuffer: ~Copyable {
     } else if slot.kind == .indirectDraw, let draw = slot.indirectDraw {
       pipelines.endUse(draw.pipeline.ticket)
     } else if slot.kind == .indirectIndexedDraw, let draw = slot.indirectIndexedDraw {
+      pipelines.endUse(draw.pipeline.ticket)
+    } else if slot.kind == .meshDraw, let draw = slot.meshDraw {
+      pipelines.endUse(draw.pipeline.ticket)
+    } else if slot.kind == .indirectMeshDraw, let draw = slot.indirectMeshDraw {
       pipelines.endUse(draw.pipeline.ticket)
     } else if slot.kind == .acceleratorInvoke, let invocation = slot.acceleratorInvocation {
       pipelines.endUse(invocation.pipeline.ticket)

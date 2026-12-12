@@ -183,6 +183,29 @@ indirect draw geometry, frozen pipeline evidence, object and GPU-address
 memory resolution, lifetime drain of pipeline, index and indirect-arguments
 memory, and every refusal. `KMetalCaptureTests` checks that an indirect
 draw's private copy is captured exactly as submitted.
+Mesh draws are recorded in KMetal's direct and indirect forms. A direct mesh
+draw preserves whether its grid was expressed in whole threadgroups or in
+threads, the exact three-dimensional grid, and both the object and mesh
+threadgroup sizes. Both threadgroup sizes are positive on every axis even
+when one family pipeline has no object work; a zero grid axis is valid empty
+work and is recorded exactly. A thread-expressed grid is not divided at
+encoding because execution divides it by the object threadgroup size when the
+pipeline has object work and by the mesh threadgroup size otherwise. An
+indirect mesh draw names three execution-time unsigned 32-bit threadgroup
+counts in a naturally aligned 12-byte device-read range, either as buffer
+plus offset or as a GPU address resolving inside one admitted buffer of the
+context's address space; those bytes are neither copied nor trusted at
+encoding. Encoding validates the live context, render operation class and
+mesh render pipeline of the same context and freezes pipeline facts. Commit
+revalidates the pipeline and indirect arguments memory and counts each, so
+neither can be reused while the device may still read the command. Object
+payload layout, mesh output limits, resource bindings, render targets,
+family state, device-dependent indirect mesh support and hardware-limit
+validation remain the family backend's command validation. Execution
+classifies both mesh command forms as render work, while capture
+reconstructs their private records exactly as submitted.
+`KMetalMeshDrawTests` checks exact grids, dimensions, memory resolution,
+refusals, capture fidelity, lifetime drain and execution classification.
 Texture-to-texture copies are recorded with texel-exact origins and extents.
 Encoding validates the live context and render operation class, resolves both
 textures of that same context, requires the explicit `blitSource` and
@@ -263,8 +286,9 @@ dispatch geometry, frozen pipeline evidence, GPU-address resolution,
 pipeline-aware lifetime drain of both pipeline and indirect arguments
 memory, and flat dispatch cost. `KMetalIndirectDrawScaleBenchmarkTests`
 holds indirect-draw encode, commit and finish cost flat over thousands of
-retired batches. Run
-`nice -n 10 swift test -j 2 --filter "KMetalCommandBuffer|KMetalTextureCopy|KMetalTextureBufferCopy|KMetalMipmapGeneration|KMetalAcceleratorInvocation|KMetalComputeDispatch|KMetalDraw|KMetalCapture"`.
+retired batches. `KMetalMeshDrawScaleBenchmarkTests` holds the same mesh
+command lifecycle cost flat over thousands of retired batches. Run
+`nice -n 10 swift test -j 2 --filter "KMetalCommandBuffer|KMetalTextureCopy|KMetalTextureBufferCopy|KMetalMipmapGeneration|KMetalAcceleratorInvocation|KMetalComputeDispatch|KMetalDraw|KMetalMesh|KMetalCapture"`.
 
 ## Execution ownership composition
 
@@ -430,9 +454,16 @@ validated programs of the same live context plus the nonzero family-private
 token of its validated immutable state; the driver holds no compiler, so
 construction, linking and fixed-function validation remain the loader and
 family backend's work. A compute pipeline binds exactly one admitted
-compute program; a render pipeline binds up to four admitted render
-programs. Every constituent program must carry the operation class of the
-pipeline's kind, which the context must hold, and every one must have been
+compute program; a mesh render pipeline binds up to three admitted render
+programs for its object, mesh and fragment stages; a classic render
+pipeline binds up to four admitted render programs. Mesh and classic render
+pipelines are different kinds even though both carry the render operation
+class, so primitive drawing cannot name a mesh pipeline and mesh drawing
+cannot name a classic render pipeline. The family backend still owns
+stage-role validation because the generic program evidence does not
+interpret shader-stage roles. Every constituent program must carry the
+operation class of the pipeline's kind, which the context must hold, and
+every one must have been
 admitted for the same single engine. Admission holds each program for the
 pipeline's whole life, so closing the client's program reference cannot
 release memory the pipeline still executes, and the stage facts the

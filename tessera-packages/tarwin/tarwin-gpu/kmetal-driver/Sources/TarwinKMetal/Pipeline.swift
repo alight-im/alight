@@ -1,16 +1,23 @@
 /// The kind of work one pipeline was validated for (Tarwin.md sections
-/// 22.5 and 22.6). A render pipeline executes admitted render programs;
-/// a compute pipeline executes exactly one admitted compute program.
+/// 22.5 and 22.6). A classic render pipeline executes admitted primitive
+/// render programs; a mesh render pipeline executes the admitted object,
+/// mesh and fragment programs of a mesh render pipeline; a compute pipeline
+/// executes exactly one admitted compute program. The family backend owns
+/// stage-role validation; this kind keeps primitive and mesh work distinct
+/// for every later command.
 public enum KMetalPipelineKind: UInt8 {
   case render = 1
   case compute
+  case mesh
 }
 
 /// The most programs one pipeline binds. A compute pipeline holds exactly
-/// one; a render pipeline holds its vertex, fragment and further stage
-/// programs, never more than four.
+/// one; a mesh pipeline holds object, mesh and fragment programs, never more
+/// than three; a classic render pipeline holds its vertex, fragment and
+/// further stage programs, never more than four.
 public enum KMetalPipelineLimits {
   public static let maximumPrograms = 4
+  public static let maximumMeshPrograms = 3
 }
 
 /// The programs a pipeline is built from, as a fixed caller-assembled list.
@@ -194,14 +201,20 @@ public struct KMetalPipelineTable: ~Copyable {
     kind: KMetalPipelineKind, state: UInt64, list: borrowing KMetalPipelineProgramList
   ) -> KMetalPipeline? {
     let operation: UInt64
+    let maximumPrograms: Int
     switch kind {
-    case .render: operation = KMetalOperation.render
-    case .compute: operation = KMetalOperation.compute
+    case .render:
+      operation = KMetalOperation.render
+      maximumPrograms = KMetalPipelineLimits.maximumPrograms
+    case .mesh:
+      operation = KMetalOperation.render
+      maximumPrograms = KMetalPipelineLimits.maximumMeshPrograms
+    case .compute:
+      operation = KMetalOperation.compute
+      maximumPrograms = 1
     }
-    let minimumPrograms = kind == .compute ? 1 : 1
-    let maximumPrograms = kind == .compute ? 1 : KMetalPipelineLimits.maximumPrograms
     guard context.acceptsWork, context.permits(operation), state != 0,
-      list.count >= minimumPrograms, list.count <= maximumPrograms, freeHead >= 0
+      list.count >= 1, list.count <= maximumPrograms, freeHead >= 0
     else { return nil }
 
     var descriptions: (
@@ -303,9 +316,14 @@ public struct KMetalPipelineTable: ~Copyable {
   ) -> KMetalPipelineDescription? {
     guard let index = open(pipeline.raw, context: context) else { return nil }
     let slot = slots[index]
+    let kind: KMetalPipelineKind
+    switch slot.kind {
+    case KMetalPipelineKind.compute.rawValue: kind = .compute
+    case KMetalPipelineKind.mesh.rawValue: kind = .mesh
+    default: kind = .render
+    }
     return KMetalPipelineDescription(
-      kind: slot.kind == KMetalPipelineKind.compute.rawValue ? .compute : .render,
-      operation: slot.operation, engine: slot.engine, state: slot.state,
+      kind: kind, operation: slot.operation, engine: slot.engine, state: slot.state,
       programCount: slot.programCount, stages: slot.stages)
   }
 

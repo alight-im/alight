@@ -481,7 +481,8 @@ public struct KMetalExecutionEngine: ~Copyable {
   private func operationMask(for command: KMetalRecordedCommand) -> UInt64 {
     switch command.kind {
     case .fill, .copy, .textureCopy, .bufferTextureCopy, .mipmapGeneration,
-      .draw, .indexedDraw, .indirectDraw, .indirectIndexedDraw:
+      .draw, .indexedDraw, .indirectDraw, .indirectIndexedDraw, .meshDraw,
+      .indirectMeshDraw:
       return KMetalOperation.render
     case .dispatch, .indirectDispatch, .acceleratorInvoke:
       return KMetalOperation.compute
@@ -510,6 +511,8 @@ public struct KMetalExecutionEngine: ~Copyable {
     if let draw = command.indexedDraw { return draw.pipeline }
     if let draw = command.indirectDraw { return draw.pipeline }
     if let draw = command.indirectIndexedDraw { return draw.pipeline }
+    if let draw = command.meshDraw { return draw.pipeline }
+    if let draw = command.indirectMeshDraw { return draw.pipeline }
     if let invocation = command.acceleratorInvocation { return invocation.pipeline }
     return nil
   }
