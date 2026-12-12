@@ -631,6 +631,43 @@ final class KernelProfileFormTests: XCTestCase {
     XCTAssertEqual(count, 0)
   }
 
+  func testGeneratedEchoPacketIsCompleteOrUnwritten() {
+    for path in [v4Path, v6Path] {
+      let ip = path.source.isV6 ? 40 : 20
+      let body = (0..<37).map { UInt8(truncatingIfNeeded: $0 &* 13 &+ 1) }
+      let (written, bytes, count) = writing(room: ip + 8 + body.count) { writer in
+        body.withPacketBytes {
+          IcmpGeneration.writeEchoPacket(
+            source: path.source, destination: path.destination, hops: 64, request: true,
+            identifier: 0x5457, sequence: 19, body: $0, to: &writer)
+        }
+      }
+      XCTAssertTrue(written)
+      XCTAssertEqual(count, ip + 8 + body.count)
+      XCTAssertEqual(Array(bytes[(ip + 8)..<count]), body)
+      let echo = bytes[ip..<count].withPacketBytes {
+        parseIcmpEcho($0, source: path.source, destination: path.destination)
+      }
+      XCTAssertEqual(echo?.request, true)
+      XCTAssertEqual(echo?.identifier, 0x5457)
+      XCTAssertEqual(echo?.sequence, 19)
+      if !path.source.isV6 {
+        XCTAssertEqual(sumBytes(Array(bytes[..<ip]), 0, ip, 0), 0xffff)
+      }
+
+      let (short, shortBytes, shortCount) = writing(room: count - 1) { writer in
+        body.withPacketBytes {
+          IcmpGeneration.writeEchoPacket(
+            source: path.source, destination: path.destination, hops: 64, request: true,
+            identifier: 0x5457, sequence: 19, body: $0, to: &writer)
+        }
+      }
+      XCTAssertFalse(short)
+      XCTAssertEqual(shortCount, 0)
+      XCTAssertEqual(shortBytes, [UInt8](repeating: 0xee, count: count - 1))
+    }
+  }
+
   func testGeneratedErrorIsAttributedToTheOffendingFlow() {
     for path in [v4Path, v6Path] {
       let ip = path.source.isV6 ? 40 : 20

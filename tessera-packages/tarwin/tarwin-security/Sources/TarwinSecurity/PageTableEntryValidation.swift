@@ -110,6 +110,60 @@ public struct X64PageTableAddressing: Equatable, Sendable {
   }
 }
 
+/// aarch64 physical-output geometry for stage-one page-table entries.
+///
+/// The 48-bit and 52-bit descriptor formats are containers for up to 48 or
+/// 52 output bits, but a machine may implement less physical-address space.
+/// Bits above the implemented width are reserved rather than spare address
+/// space. The width is composition-proved machine evidence: it is normally
+/// the narrowest implemented PARange width of the machine's cores, may be
+/// narrower as a deliberate fail-closed physical-memory profile, and must
+/// never be wider than the implementation. Tarwin's aarch64 machine profile
+/// admits exactly the PARange widths its translation-control constructor can
+/// program.
+public struct Aarch64PageTableAddressing: Equatable, Sendable {
+  /// Proved physical-output bits, machine-wide. The admitted values are the
+  /// PARange encodings Tarwin programs: 32, 36, 40, 42, 44, 48 and 52 bits.
+  public let physicalAddressBits: UInt8
+
+  private init(uncheckedPhysicalAddressBits physicalAddressBits: UInt8) {
+    self.physicalAddressBits = physicalAddressBits
+  }
+
+  /// The narrowest profile. With no machine width evidence this is the
+  /// fail-closed geometry: translations at or above 4 GiB are refused rather
+  /// than assumed representable.
+  public static let minimum = Self(uncheckedPhysicalAddressBits: 32)
+
+  /// The architectural maximum output width of the 52-bit descriptor format.
+  /// This constant only names a geometry; it is valid evidence only when the
+  /// machine really implements all 52 physical-output bits.
+  public static let architecturalMaximum = Self(uncheckedPhysicalAddressBits: 52)
+
+  /// Exact machine evidence for an admitted aarch64 physical-output width.
+  /// Nil unless the width is one of the PARange values Tarwin's EL2
+  /// translation-control construction can encode exactly.
+  public init?(physicalAddressBits: UInt8) {
+    switch physicalAddressBits {
+    case 32, 36, 40, 42, 44, 48, 52:
+      self.physicalAddressBits = physicalAddressBits
+    default:
+      return nil
+    }
+  }
+
+  /// Whether the whole physically contiguous extent is inside the evidenced
+  /// output space. A naturally aligned block may not cross the top of the
+  /// admitted width: missing upper output bits are reserved, and even
+  /// representable bits outside a deliberately narrower composition profile
+  /// are not memory the owner described.
+  func extentRepresentable(physicalAddress: UInt64, byteCount: UInt64) -> Bool {
+    let limit = UInt64(1) << UInt64(physicalAddressBits)
+    return byteCount != 0 && physicalAddress < limit
+      && byteCount <= limit - physicalAddress
+  }
+}
+
 /// rv64 physical-address geometry for page-table entries.
 ///
 /// Sv48 and Sv57 use the same architectural 44-bit PPN field, but a hart may
@@ -174,8 +228,9 @@ public struct Rv64PageTableAddressing: Equatable, Sendable {
 ///
 /// The constructors fix every fact for their architecture. Callers that do
 /// not pass a format receive the unconditional base profile: aarch64 48-bit
-/// descriptors with direct permissions, x64 four-level paging without 1 GiB
-/// leaves and with only 32-bit unencrypted physical addressing, and Sv48
+/// descriptors with direct permissions and only 32-bit physical output
+/// addressing, x64 four-level paging without 1 GiB leaves and with only
+/// 32-bit unencrypted physical addressing, and Sv48
 /// without extended software bits and with only 32-bit physical addressing.
 /// Omitting evidence therefore fails closed for a format or feature that has
 /// not been proved, never open.
@@ -188,6 +243,7 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
   let aarch64TableAccessFlag: Bool
   let aarch64TaggedMemory: Bool
   let aarch64ProtectedOverlayIndex: UInt8
+  let aarch64Addressing: Aarch64PageTableAddressing
   let x64LA57: Bool
   let x64Page1GiB: Bool
   let x64Addressing: X64PageTableAddressing
@@ -205,6 +261,7 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
     aarch64UserPermissionOverlay: Bool = false,
     aarch64TableAccessFlag: Bool = false, aarch64TaggedMemory: Bool = false,
     aarch64ProtectedOverlayIndex: UInt8 = 0,
+    aarch64Addressing: Aarch64PageTableAddressing = .minimum,
     x64LA57: Bool = false, x64Page1GiB: Bool = false,
     x64Addressing: X64PageTableAddressing = .minimumUnencrypted,
     x64UserProtectionKeys: Bool = false, x64SupervisorProtectionKeys: Bool = false,
@@ -220,6 +277,7 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
     self.aarch64TableAccessFlag = aarch64TableAccessFlag
     self.aarch64TaggedMemory = aarch64TaggedMemory
     self.aarch64ProtectedOverlayIndex = aarch64ProtectedOverlayIndex
+    self.aarch64Addressing = aarch64Addressing
     self.x64LA57 = x64LA57
     self.x64Page1GiB = x64Page1GiB
     self.x64Addressing = x64Addressing
@@ -250,10 +308,14 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
   /// records and page-table memory. Zero is ordinary memory's index, not a
   /// protected key; leaving it zero therefore gives no nonzero kernel index
   /// ownership evidence even when the overlay mechanism itself is enabled.
+  /// `addressing` is exact machine-wide evidence for the admitted physical
+  /// output width; its conservative default is the 32-bit minimum rather
+  /// than the descriptor format's full container width.
   public static func aarch64(
     lpa2: Bool, permissionIndirection: Bool, hardwareTableAccessFlag: Bool = false,
     kernelPermissionOverlay: Bool = false, userPermissionOverlay: Bool = false,
-    taggedMemory: Bool = false, protectedOverlayIndex: UInt8 = 0
+    taggedMemory: Bool = false, protectedOverlayIndex: UInt8 = 0,
+    addressing: Aarch64PageTableAddressing = .minimum
   ) -> Self {
     Self(
       architecture: .aarch64, aarch64LPA2: lpa2,
@@ -262,7 +324,8 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
       aarch64UserPermissionOverlay: userPermissionOverlay,
       aarch64TableAccessFlag: hardwareTableAccessFlag,
       aarch64TaggedMemory: taggedMemory,
-      aarch64ProtectedOverlayIndex: protectedOverlayIndex)
+      aarch64ProtectedOverlayIndex: protectedOverlayIndex,
+      aarch64Addressing: addressing)
   }
 
   /// x64 paging. `la57` is exact machine-wide evidence for the active
@@ -495,6 +558,9 @@ private func decodeAArch64(
     let accessFlag = bit(word, 10) ? UInt64(1) << 10 : 0
     let encodedOutput = aarch64EncodedOutputBits(output, lpa2: format.aarch64LPA2)
     guard (encodedOutput | 3 | accessFlag) == word else { return nil }
+    guard format.aarch64Addressing.extentRepresentable(
+      physicalAddress: output, byteCount: pageTableByteCount(.aarch64))
+    else { return nil }
     return .table(physicalAddress: output)
   }
   let byteCount: UInt64
@@ -677,6 +743,14 @@ private func decodeAArch64(
   // The rule is identical under direct and permission-indirect permissions:
   // bit 50 is outside the PIIndex in both layouts.
   guard bit(word, 50) == (userExecutable || kernelExecutable) else { return nil }
+  // The descriptor format is an architectural container, not proof of the
+  // machine's implemented output width. The complete leaf extent must lie
+  // inside the composition-proved width; otherwise publishing the word either
+  // carries reserved high output evidence on a narrower machine or names a
+  // tail outside the memory owner's physical vocabulary.
+  guard format.aarch64Addressing.extentRepresentable(
+    physicalAddress: output, byteCount: byteCount)
+  else { return nil }
   return .leaf(
     PageTableLeaf(
       physicalAddress: output, byteCount: byteCount,

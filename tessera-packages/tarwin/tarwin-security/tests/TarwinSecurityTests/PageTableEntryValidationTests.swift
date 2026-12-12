@@ -359,7 +359,9 @@ final class PageTableEntryValidationTests: XCTestCase {
     XCTAssertTrue(
       allowed(
         arm64GiB, .aarch64, depth: 2, space: .user, role: .anonymous,
-        format: .aarch64(lpa2: true, permissionIndirection: false)))
+        format: .aarch64(
+          lpa2: true, permissionIndirection: false,
+          addressing: .architecturalMaximum)))
 
     // Sv57 has one more level than Sv48. A naturally aligned leaf at depth 4
     // is malformed in Sv48 and valid with exact Sv57 evidence.
@@ -377,6 +379,72 @@ final class PageTableEntryValidationTests: XCTestCase {
       allowed(
         rv(address: 0x4000_0000, r: true), .rv64, space: .kernel, role: .kernelData,
         format: .aarch64(lpa2: false, permissionIndirection: false)))
+  }
+
+  func testAarch64PhysicalWidthAndExtentAreExact() throws {
+    // The width is one of the PARange values Tarwin's translation-control
+    // constructor programs, not an arbitrary integer or an assumption from
+    // the descriptor container.
+    XCTAssertNil(Aarch64PageTableAddressing(physicalAddressBits: 31))
+    XCTAssertNil(Aarch64PageTableAddressing(physicalAddressBits: 33))
+    XCTAssertNil(Aarch64PageTableAddressing(physicalAddressBits: 54))
+    let admittedWidths: [UInt8] = [32, 36, 40, 42, 44, 48, 52]
+    for width in admittedWidths {
+      XCTAssertNotNil(Aarch64PageTableAddressing(physicalAddressBits: width))
+    }
+
+    // Omission is the fail-closed 32-bit profile rather than an assumption
+    // that the 48-bit descriptor format is implemented in full.
+    let firstAbove32Bit = arm(address: 0x1_0000_0000, userAccess: true)
+    XCTAssertFalse(allowed(firstAbove32Bit, .aarch64, space: .user, role: .anonymous))
+    let width40 = try XCTUnwrap(Aarch64PageTableAddressing(physicalAddressBits: 40))
+    let format40 = ProtectedPageTableFormat.aarch64(
+      lpa2: false, permissionIndirection: false, addressing: width40)
+    XCTAssertTrue(
+      allowed(firstAbove32Bit, .aarch64, space: .user, role: .anonymous, format: format40))
+    XCTAssertFalse(
+      allowed(
+        arm(address: UInt64(1) << 40, userAccess: true), .aarch64,
+        space: .user, role: .anonymous, format: format40))
+
+    // The final 16 KiB frame below 4 GiB ends exactly at the minimum-width
+    // boundary and remains valid in that profile.
+    let last32BitFrame = arm(address: 0xffff_c000, userAccess: true)
+    XCTAssertTrue(allowed(last32BitFrame, .aarch64, space: .user, role: .anonymous))
+
+    // Branch pointers use the same output-width boundary because the walker
+    // must be able to read the child table they name.
+    let highBranch = arm(address: 0x1_0000_0000, table: true)
+    XCTAssertFalse(
+      allowed(highBranch, .aarch64, depth: 1, space: .user, role: .pageTable))
+    XCTAssertTrue(
+      allowed(
+        highBranch, .aarch64, depth: 1, space: .user, role: .pageTable,
+        format: format40))
+
+    // FEAT_LPA2 widens the descriptor container; it does not widen the
+    // machine's proved output width. The frame at 2^48 is representable in
+    // the 52-bit encoding but is admitted only with 52-bit output evidence.
+    let at48 = arm52(address: UInt64(1) << 48, userAccess: true)
+    let width48 = try XCTUnwrap(Aarch64PageTableAddressing(physicalAddressBits: 48))
+    let lpa2Width48 = ProtectedPageTableFormat.aarch64(
+      lpa2: true, permissionIndirection: false, addressing: width48)
+    let lpa2Width52 = ProtectedPageTableFormat.aarch64(
+      lpa2: true, permissionIndirection: false, addressing: .architecturalMaximum)
+    XCTAssertFalse(
+      allowed(at48, .aarch64, space: .user, role: .anonymous, format: lpa2Width48))
+    XCTAssertTrue(
+      allowed(at48, .aarch64, space: .user, role: .anonymous, format: lpa2Width52))
+
+    // Large-leaf byte count is part of the same boundary. A 64 GiB level-one
+    // block at physical zero starts inside every width but fits only the
+    // architectural maximum; a narrower proved width must not publish a tail
+    // outside the memory owner's physical vocabulary.
+    let hugeLeaf = arm52(address: 0, block: true, userAccess: true)
+    XCTAssertFalse(
+      allowed(hugeLeaf, .aarch64, depth: 2, space: .user, role: .anonymous, format: lpa2Width48))
+    XCTAssertTrue(
+      allowed(hugeLeaf, .aarch64, depth: 2, space: .user, role: .anonymous, format: lpa2Width52))
   }
 
   func testRv64PhysicalWidthAndExtentAreExact() throws {
@@ -660,7 +728,10 @@ final class PageTableEntryValidationTests: XCTestCase {
     XCTAssertTrue(
       allowed(
         arm52(address: UInt64(1) << 48, userAccess: true), .aarch64, space: .user,
-        role: .anonymous, format: .aarch64(lpa2: true, permissionIndirection: false)))
+        role: .anonymous,
+        format: .aarch64(
+          lpa2: true, permissionIndirection: false,
+          addressing: .architecturalMaximum)))
   }
 
   func testLpa2OutputAddressBitsAreDecodedInPlace() {
@@ -674,7 +745,10 @@ final class PageTableEntryValidationTests: XCTestCase {
     XCTAssertTrue(
       pageTableEntryWriteAllowed(
         word, architecture: .aarch64, depthFromLeaf: 0, space: .user,
-        targetRole: record, format: .aarch64(lpa2: true, permissionIndirection: false)))
+        targetRole: record,
+        format: .aarch64(
+          lpa2: true, permissionIndirection: false,
+          addressing: .architecturalMaximum)))
     XCTAssertEqual(seen.count, 1)
     XCTAssertEqual(seen.first?.0, address)
     XCTAssertEqual(seen.first?.1, 16_384)
@@ -871,13 +945,19 @@ final class PageTableEntryValidationTests: XCTestCase {
 
   func testAarch64TableDescriptorsAreExact() {
     let table = arm(address: 0x1_0000_0000, table: true)
-    XCTAssertTrue(allowed(table, .aarch64, depth: 1, space: .user, role: .pageTable))
+    let width = ProtectedPageTableFormat.aarch64(
+      lpa2: false, permissionIndirection: false, addressing: .architecturalMaximum)
+    XCTAssertTrue(
+      allowed(table, .aarch64, depth: 1, space: .user, role: .pageTable, format: width))
     // The FEAT_HAFT table access flag is aging evidence, not a permission,
     // and is reserved until the machine feature is proved.
     let haft = ProtectedPageTableFormat.aarch64(
-      lpa2: false, permissionIndirection: false, hardwareTableAccessFlag: true)
+      lpa2: false, permissionIndirection: false, hardwareTableAccessFlag: true,
+      addressing: .architecturalMaximum)
     XCTAssertFalse(
-      allowed(table | (UInt64(1) << 10), .aarch64, depth: 1, space: .user, role: .pageTable))
+      allowed(
+        table | (UInt64(1) << 10), .aarch64, depth: 1, space: .user, role: .pageTable,
+        format: width))
     XCTAssertTrue(
       allowed(
         table | (UInt64(1) << 10), .aarch64, depth: 1, space: .user, role: .pageTable,
@@ -893,7 +973,8 @@ final class PageTableEntryValidationTests: XCTestCase {
     // [9:8]. Reconstructing the table descriptor must use that in-place
     // encoding, not the extracted contiguous output address, or every high
     // LPA2 table is refused as malformed.
-    let lpa2 = ProtectedPageTableFormat.aarch64(lpa2: true, permissionIndirection: false)
+    let lpa2 = ProtectedPageTableFormat.aarch64(
+      lpa2: true, permissionIndirection: false, addressing: .architecturalMaximum)
     let highTable = arm52(address: UInt64(1) << 50, table: true)
     XCTAssertTrue(
       allowed(highTable, .aarch64, depth: 1, space: .user, role: .pageTable, format: lpa2))
@@ -1649,7 +1730,8 @@ final class PageTableEntryValidationTests: XCTestCase {
 
     // In LPA2 bits [9:8] are output-address bits rather than shareability,
     // while access-flag aging and contiguous-owner rules are unchanged.
-    let lpa2 = ProtectedPageTableFormat.aarch64(lpa2: true, permissionIndirection: false)
+    let lpa2 = ProtectedPageTableFormat.aarch64(
+      lpa2: true, permissionIndirection: false, addressing: .architecturalMaximum)
     let wideContiguous = arm52(address: UInt64(1) << 50, userAccess: true) | (UInt64(1) << 52)
     XCTAssertTrue(
       allowed(wideContiguous, .aarch64, space: .user, role: .anonymous, format: lpa2))

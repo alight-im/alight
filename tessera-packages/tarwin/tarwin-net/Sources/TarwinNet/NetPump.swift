@@ -219,6 +219,12 @@ public final class NetPump {
   /// through this memory rather than materializing a vector whose size
   /// peer-visible payload length chooses.
   private let udpSegmentationStore: UdpSegmentationScratchStore
+  /// Fixed current-packet scratch of ICMP generation (decision NET-182).
+  /// Echo requests and replies, port-unreachable and Parameter Problem
+  /// packets are written directly into this memory and copied synchronously
+  /// across the hosted egress boundary rather than first materializing as a
+  /// temporary array.
+  private let icmpGenerationStore: IcmpGenerationScratchStore
   /// IGMP/MLD host state per interface in fixed owner memory (decision
   /// NET-160). Tables are created lazily inside premeasured interface slots;
   /// reports and leaves emit paced like all egress, and an idle interface
@@ -554,6 +560,13 @@ public final class NetPump {
   /// `UdpSegmentation.packetByteLimit`. The default admits every segment
   /// train the non-jumbogram profile can encode; a smaller explicit
   /// composition bound honestly refuses what its scratch cannot encode.
+  ///
+  /// `icmpGenerationBytes` is the capacity of the fixed packet extent used
+  /// for ICMP echo and error generation (decision NET-182), at most
+  /// `IcmpGeneration.packetByteLimit`. The default admits every
+  /// non-jumbogram echo packet and every RFC-sized error the writers can
+  /// encode; a smaller explicit composition bound honestly refuses what its
+  /// scratch cannot encode.
   public init(
     capacity: Int, demuxKey: (UInt64, UInt64) = (0, 0),
     connectionReceiveBytes: Int = 1_048_576,
@@ -565,7 +578,8 @@ public final class NetPump {
     membershipInterfaceCapacity: Int = 8, membershipGroupCapacity: Int = 1024,
     membershipSourceCapacity: Int = 1024,
     udpFragmentationBytes: Int = UdpFragmentation.packetByteLimit,
-    udpSegmentationBytes: Int = UdpSegmentation.packetByteLimit
+    udpSegmentationBytes: Int = UdpSegmentation.packetByteLimit,
+    icmpGenerationBytes: Int = IcmpGeneration.packetByteLimit
   ) {
     self.sessionCapacity = sessionCapacity
     let multipathTokenCapacity: Int
@@ -610,6 +624,9 @@ public final class NetPump {
     guard let udpSegmentationStore = UdpSegmentationScratchStore(bytes: udpSegmentationBytes)
     else { preconditionFailure("pump UDP segmentation memory does not format") }
     self.udpSegmentationStore = udpSegmentationStore
+    guard let icmpGenerationStore = IcmpGenerationScratchStore(bytes: icmpGenerationBytes)
+    else { preconditionFailure("pump ICMP generation memory does not format") }
+    self.icmpGenerationStore = icmpGenerationStore
     let foldedEntropy = demuxKey.0 ^ (demuxKey.1 &* 0x9e37_79b9_7f4a_7c15)
     ipv6FragmentIdentification = UInt32(
       truncatingIfNeeded: foldedEntropy ^ (foldedEntropy >> 32))
@@ -2925,35 +2942,27 @@ public final class NetPump {
     let ipHeader = v6 ? 40 : 20
     let icmp = 8 + body.count
     let total = ipHeader + icmp
-    guard total <= 65535 else { return nil }
+    guard total <= 65535, total <= icmpGenerationStore.packet.count,
+      let sourceAddress = NetAddress(source), let destinationAddress = NetAddress(destination)
+    else { return nil }
     // Emit nothing when the fixed tracker cannot accept another outstanding
     // request. Sequence wrap is exact, not a capacity escape: reusing a
     // sequence already held replaces that request's tracking in place.
     let sequence = pings.nextSequence()
     guard pings.count < pings.capacity || pings.tracks(sequence) else { return nil }
-    var bytes = [UInt8](repeating: 0, count: total)
-    let a0 = v6 ? 8 : 12
-    if v6 {
-      bytes[0] = 0x60
-      putWord(&bytes, 4, UInt32(icmp))
-      bytes[6] = 58
-      bytes[7] = 64
-    } else {
-      bytes[0] = 0x45
-      putWord(&bytes, 2, UInt32(total))
-      bytes[6] = 0x40
-      bytes[8] = 64
-      bytes[9] = 1
+    var encoded: [UInt8]?
+    body.withPacketBytes { bodyBytes in
+      var writer = PacketWriter(icmpGenerationStore.packet)
+      if IcmpGeneration.writeEchoPacket(
+        source: sourceAddress, destination: destinationAddress, hops: 64, request: true,
+        identifier: NetPump.pingIdentifier, sequence: sequence, body: bodyBytes, to: &writer)
+      {
+        encoded = packetCopy(writer.written)
+      }
     }
-    for i in 0..<source.count {
-      bytes[a0 + i] = source[i]
-      bytes[a0 + source.count + i] = destination[i]
-    }
-    _ = icmpEchoEncode(
-      &bytes, at: ipHeader, v6: v6, request: true, identifier: NetPump.pingIdentifier,
-      sequence: sequence, body: body[...],
-      v6Source: v6 ? source : [], v6Destination: v6 ? destination : [])
-    if !v6 { putWord(&bytes, 10, 0xffff ^ sumBytes(bytes, 0, 20, 0)) }
+    // Scratch length and every wire bound were settled before consuming the
+    // sequence, so the generation above cannot fail.
+    guard let bytes = encoded else { preconditionFailure() }
     let flow = flowKey(
       family: v6 ? .v6 : .v4, source: source, destination: destination,
       sourcePort: 0, destinationPort: 0, transportProtocol: v6 ? 58 : 1)
@@ -3010,43 +3019,32 @@ public final class NetPump {
   ) -> [UInt8]? {
     let width = v6 ? 16 : 4
     let a0 = v6 ? 8 : 12
-    let destination = Array(packet[a0 + width..<a0 + width * 2])
+    let originalDestination = Array(packet[a0 + width..<a0 + width * 2])
     // No replies to multicast or the v4 limited broadcast.
     if v6 {
-      guard destination[0] != 0xff else { return nil }
+      guard originalDestination[0] != 0xff else { return nil }
     } else {
-      guard destination[0] & 0xf0 != 0xe0, destination != [255, 255, 255, 255] else { return nil }
+      guard originalDestination[0] & 0xf0 != 0xe0,
+        originalDestination != [255, 255, 255, 255]
+      else { return nil }
     }
-    let icmp = 8 + echo.body.count
-    let total = ipHeader + icmp
-    var bytes = [UInt8](repeating: 0, count: total)
-    if v6 {
-      bytes[0] = 0x60
-      putWord(&bytes, 4, UInt32(icmp))
-      bytes[6] = 58
-      bytes[7] = packet[7] == 255 ? 255 : 64
-    } else {
-      bytes[0] = 0x45
-      putWord(&bytes, 2, UInt32(total))
-      bytes[6] = 0x40
-      bytes[8] = 64
-      bytes[9] = 1
+    let originalSource = Array(packet[a0..<a0 + width])
+    guard let source = NetAddress(originalDestination), let destination = NetAddress(originalSource)
+    else { return nil }
+    let total = ipHeader + 8 + echo.body.count
+    guard total <= icmpGenerationStore.packet.count else { return nil }
+    var encoded: [UInt8]?
+    echo.body.withPacketBytes { body in
+      var writer = PacketWriter(icmpGenerationStore.packet)
+      if IcmpGeneration.writeEchoPacket(
+        source: source, destination: destination, hops: v6 && packet[7] == 255 ? 255 : 64,
+        request: false, identifier: echo.identifier, sequence: echo.sequence, body: body,
+        to: &writer)
+      {
+        encoded = packetCopy(writer.written)
+      }
     }
-    // reply source is the original destination, destination the source
-    for i in 0..<width {
-      bytes[a0 + i] = packet[a0 + width + i]
-      bytes[a0 + width + i] = packet[a0 + i]
-    }
-    var v6Source: [UInt8] = [], v6Destination: [UInt8] = []
-    if v6 {
-      v6Source = Array(bytes[a0..<a0 + width])
-      v6Destination = Array(bytes[a0 + width..<a0 + width * 2])
-    }
-    _ = icmpEchoEncode(
-      &bytes, at: ipHeader, v6: v6, request: false, identifier: echo.identifier,
-      sequence: echo.sequence, body: echo.body, v6Source: v6Source, v6Destination: v6Destination)
-    if !v6 { putWord(&bytes, 10, 0xffff ^ sumBytes(bytes, 0, 20, 0)) }
-    return bytes
+    return encoded
   }
 
   /// Spend one ICMP error-generation token. The bucket refills lazily so a
@@ -3082,11 +3080,23 @@ public final class NetPump {
       guard let selected = icmp6ErrorSource(replyDestination, originalDestination) else { return }
       source = selected
     }
-    guard pointer >= 0, pointer <= Int(UInt32.max),
-      let reply = icmp6ParameterProblemPacket(
-        offending: packet, code: code, pointer: UInt32(pointer), hops: 64, source: source),
-      spendIcmpToken(at: now)
-    else { return }
+    var substitute: NetAddress?
+    if let source {
+      guard let address = NetAddress(source), address.isV6 else { return }
+      substitute = address
+    }
+    guard pointer >= 0, pointer <= Int(UInt32.max) else { return }
+    var encoded: [UInt8]?
+    packet.withPacketBytes { offending in
+      var writer = PacketWriter(icmpGenerationStore.packet)
+      if writeIcmp6ParameterProblem(
+        offending: offending, code: code, pointer: UInt32(pointer), hops: 64,
+        source: substitute, to: &writer)
+      {
+        encoded = packetCopy(writer.written)
+      }
+    }
+    guard let reply = encoded, spendIcmpToken(at: now) else { return }
     let flow = flowKey(
       family: .v6,
       source: Array(reply[8..<24]), destination: Array(reply[24..<40]),
@@ -3152,10 +3162,22 @@ public final class NetPump {
       else { return nil }
       icmp6Source = selected
     }
-    guard
-      let reply = icmpErrorPacket(
-        offending: packet, kind: .portUnreachable, hops: 64, source: icmp6Source)
-    else { return nil }
+    var substitute: NetAddress?
+    if let icmp6Source {
+      guard let address = NetAddress(icmp6Source), address.isV6 else { return nil }
+      substitute = address
+    }
+    var encoded: [UInt8]?
+    packet.withPacketBytes { offending in
+      var writer = PacketWriter(icmpGenerationStore.packet)
+      if writeIcmpErrorPacket(
+        offending: offending, kind: .portUnreachable, hops: 64, source: substitute,
+        to: &writer)
+      {
+        encoded = packetCopy(writer.written)
+      }
+    }
+    guard let reply = encoded else { return nil }
     guard spendIcmpToken(at: now) else { return .undeliverable }
     let flow = flowKey(
       family: v6 ? .v6 : .v4,

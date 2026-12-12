@@ -22,6 +22,7 @@
     private let mask: Mask
     private let asidBits: UInt8
     private let format: ArmDescriptorFormat
+    private let physicalAddressBits: UInt8
 
     /// `asidBits` is the machine's ASID width, which the TLBI operand is
     /// checked against. `format` is machine evidence of the translation
@@ -31,21 +32,33 @@
     /// mapping: bits [9:8] are shareability in the 48-bit format but
     /// output-address bits [51:50] in the 52-bit format, so the wrong
     /// encoding either faults every protected store or places the frame at
-    /// an address the machine never backed. The permission layout is not
-    /// evidence here because the architecture's writable-data encoding is
-    /// deliberately identical under the direct and the guarded
-    /// permission-indirection layout. Nil means the reported ASID width is
-    /// not one of the architecture's 8- or 16-bit forms: that is malformed
-    /// machine evidence, and an alias port whose invalidations could never
-    /// be encoded must not exist.
+    /// an address the machine never backed. `physicalAddressBits` is the
+    /// width this composition has proved it may encode, never wider than the
+    /// narrowest implemented PARange width of the cores this port serves and
+    /// possibly narrower as a deliberate physical-memory profile. The
+    /// permission layout is not evidence here because the architecture's
+    /// writable-data encoding is deliberately identical under the direct and
+    /// the guarded permission-indirection layout. Nil means the ASID width is
+    /// not one of the architecture's 8- or 16-bit forms or the output width
+    /// is not one of the PARange values Tarwin's translation-control
+    /// constructor programs: either is malformed machine evidence, and an
+    /// alias port that cannot encode its frames exactly must not exist.
     public init?(
-      cpus: CPUs, mask: Mask, asidBits: UInt8, format: ArmDescriptorFormat
+      cpus: CPUs, mask: Mask, asidBits: UInt8, format: ArmDescriptorFormat,
+      physicalAddressBits: UInt8
     ) {
       guard armASIDWidthValid(asidBits) else { return nil }
+      switch physicalAddressBits {
+      case 32, 36, 40, 42, 44, 48, 52:
+        break
+      default:
+        return nil
+      }
       self.cpus = cpus
       self.mask = mask
       self.asidBits = asidBits
       self.format = format
+      self.physicalAddressBits = physicalAddressBits
     }
 
     public var cpuCount: Int { cpus.cpuCount }
@@ -61,9 +74,16 @@
     /// clipped into the shareability field, and frames between 2^48 and the
     /// 52-bit limit are encodable exactly when the machine's regime admits
     /// them. Zero — a leaf that translates nothing — when the frame is not
-    /// page-aligned or ends outside the format's output range.
+    /// page-aligned, ends outside the format's output range, or is not wholly
+    /// inside the composition's proved physical-output width. The width check
+    /// covers the complete 16 KiB frame rather than only its first byte:
+    /// upper output bits are reserved on a narrower machine, and bytes outside
+    /// a deliberately narrower composition profile are not memory the owner
+    /// named.
     public func writableLeaf(physical: UInt64) -> UInt64 {
-      armKernelPage(physical, access: .data, format: format)
+      let limit = UInt64(1) << UInt64(physicalAddressBits)
+      guard physical < limit, UInt64(16_384) <= limit - physical else { return 0 }
+      return armKernelPage(physical, access: .data, format: format)
     }
 
     public func aliasPublished(address: UInt) -> Bool {

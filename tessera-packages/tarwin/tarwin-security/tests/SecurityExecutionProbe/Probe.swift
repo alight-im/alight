@@ -948,11 +948,15 @@ func protectedData(_ report: inout Report) {
   let pageWords = Int(Machine.pageBytes) / 8
   #if arch(arm64)
   // The probe machine programs a 48-bit direct-permission translation
-  // regime, so those are its exact format facts; the 52-bit encoding is
-  // proven below as arithmetic rather than as this machine's tables.
+  // regime, and the probe composition deliberately uses the narrowest
+  // physical-output profile because every frame in its fixed low-memory
+  // layout is inside it. Those are its exact format facts; the 52-bit
+  // encoding is proven below as arithmetic rather than as this machine's
+  // tables.
   guard
     let hardware = Aarch64ProtectedAlias(
-      cpus: ProbeCPUs(), mask: ProbeInterruptMask(), asidBits: 16, format: .bits48)
+      cpus: ProbeCPUs(), mask: ProbeInterruptMask(), asidBits: 16, format: .bits48,
+      physicalAddressBits: 32)
   else {
     report.check(suite, "alias-port", "built", false)
     return
@@ -1155,7 +1159,8 @@ func protectedData(_ report: inout Report) {
   let leafPermissions = UInt64(0x400) | (UInt64(1) << 53) | (UInt64(1) << 54)
   guard
     let lpa2Hardware = Aarch64ProtectedAlias(
-      cpus: ProbeCPUs(), mask: ProbeInterruptMask(), asidBits: 16, format: .bits52)
+      cpus: ProbeCPUs(), mask: ProbeInterruptMask(), asidBits: 16, format: .bits52,
+      physicalAddressBits: 52)
   else {
     report.check(suite, "alias-format-port", "built", false)
     return
@@ -1194,6 +1199,33 @@ func protectedData(_ report: inout Report) {
     lpa2Hardware.writableLeaf(physical: 0x2000) == 0
       && lpa2Hardware.writableLeaf(physical: UInt64(1) << 52) == 0
       && hardware.writableLeaf(physical: 0x2000) == 0)
+  // Output-width evidence is exact rather than a descriptor-container
+  // assumption: the minimum-width port names the last 16 KiB frame below
+  // 4 GiB, refuses the first frame at 4 GiB even though the 48-bit
+  // descriptor format has bits for it, and rejects widths outside the
+  // PARange values Tarwin can program. A composition admitting forty output
+  // bits encodes that same frame.
+  let width40 = Aarch64ProtectedAlias(
+    cpus: ProbeCPUs(), mask: ProbeInterruptMask(), asidBits: 16, format: .bits48,
+    physicalAddressBits: 40)
+  let last32BitFrame = (UInt64(1) << 32) - 0x4000
+  let firstAbove32Bit = UInt64(1) << 32
+  report.check(
+    suite, "alias-aarch64-width", "exact",
+    hardware.writableLeaf(physical: last32BitFrame)
+      == last32BitFrame | (UInt64(3) << 8) | 3 | leafPermissions
+      && hardware.writableLeaf(physical: firstAbove32Bit) == 0
+      && width40?.writableLeaf(physical: firstAbove32Bit)
+        == firstAbove32Bit | (UInt64(3) << 8) | 3 | leafPermissions)
+  report.check(
+    suite, "alias-aarch64-width-evidence", "refused",
+    width40 != nil
+      && Aarch64ProtectedAlias(
+        cpus: ProbeCPUs(), mask: ProbeInterruptMask(), asidBits: 16, format: .bits48,
+        physicalAddressBits: 33) == nil
+      && Aarch64ProtectedAlias(
+        cpus: ProbeCPUs(), mask: ProbeInterruptMask(), asidBits: 16, format: .bits48,
+        physicalAddressBits: 54) == nil)
   // The alias invalidation uses the same format evidence. This high-half
   // address is canonical in the 52-bit input regime but not in the 48-bit
   // one, so an operand exists only with the former. The operation is the
@@ -1216,7 +1248,8 @@ func protectedData(_ report: inout Report) {
   report.check(
     suite, "alias-asid-evidence", "refused",
     Aarch64ProtectedAlias(
-      cpus: ProbeCPUs(), mask: ProbeInterruptMask(), asidBits: 12, format: .bits48) == nil)
+      cpus: ProbeCPUs(), mask: ProbeInterruptMask(), asidBits: 12, format: .bits48,
+      physicalAddressBits: 32) == nil)
   guard Machine.hasPermissionOverlay else {
     report.notRun(suite, "permission-overlay", "the CPU has no permission overlay")
     return

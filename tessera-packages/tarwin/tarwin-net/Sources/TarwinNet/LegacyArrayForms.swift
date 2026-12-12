@@ -972,6 +972,24 @@ final class UdpSegmentationScratchStore {
   deinit { segment.deallocate() }
 }
 
+/// Hosted memory owner of the pump's ICMP generation scratch (decision
+/// NET-182). Kernel composition measures the fixed packet extent beside the
+/// pump; this owner retains it while hosted composition uses the same
+/// bounded writers rather than first materializing an echo or error packet
+/// as a Swift array. `bytes` is the capacity of the one extent the
+/// generating writer uses; a smaller composition bound refuses packets it
+/// cannot encode.
+final class IcmpGenerationScratchStore {
+  let packet: UnsafeMutableRawBufferPointer
+
+  init?(bytes: Int) {
+    guard bytes > 0, bytes <= IcmpGeneration.packetByteLimit else { return nil }
+    packet = UnsafeMutableRawBufferPointer.allocate(byteCount: bytes, alignment: 8)
+  }
+
+  deinit { packet.deallocate() }
+}
+
 extension LoopbackFrame {
   /// Array rendering of one frame for the hosted input surface. The kernel
   /// mechanism lends `first` and `second` directly and never materializes

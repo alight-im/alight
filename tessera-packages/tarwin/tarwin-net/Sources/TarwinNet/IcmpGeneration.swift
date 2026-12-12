@@ -1,4 +1,47 @@
 import TarwinNetIPv6
+
+/// Fixed-memory ICMP generation (decision NET-182).
+public struct IcmpGeneration {
+  /// Largest error packet either error-generation primitive can write: an
+  /// IPv6 base header, an eight-byte ICMP header and the largest invoking-
+  /// packet quote that still fits the minimum IPv6 MTU. IPv4 errors are
+  /// smaller because their required quote is the header plus at most 64 bytes.
+  public static var errorPacketByteLimit: Int { 1280 }
+
+  /// Largest non-jumbogram echo packet the wire profile can encode: forty
+  /// IPv6 fixed-header bytes plus the largest ICMP echo message whose length
+  /// still fits the sixteen-bit IPv6 payload field. IPv4 echo packets are
+  /// smaller because their total-length field covers the header too.
+  public static var echoPacketByteLimit: Int { 40 + 8 + 65_527 }
+
+  /// Largest scratch extent shared ICMP generation can need.
+  public static var packetByteLimit: Int { echoPacketByteLimit }
+
+  /// Write one complete ICMP echo request or reply packet from `source` to
+  /// `destination`. The ICMP body echoes exactly what the caller supplies;
+  /// multicast, broadcast and host-policy admission decisions belong to the
+  /// caller. False, writing nothing, when the packet is outside the
+  /// non-jumbogram wire profile or does not fit the scratch.
+  public static func writeEchoPacket(
+    source: NetAddress, destination: NetAddress, hops: UInt8, request: Bool,
+    identifier: UInt16, sequence: UInt16, body: PacketBytes,
+    to writer: inout PacketWriter
+  ) -> Bool {
+    guard source.family == destination.family, hops != 0 else { return false }
+    let icmpBytes = 8 + body.count
+    let ipBytes = ipHeaderLength(source.family)
+    guard writer.remaining >= ipBytes + icmpBytes else { return false }
+    guard writeIpHeader(
+      source: source, destination: destination, transportProtocol: source.family == .v6 ? 58 : 1,
+      hops: hops, payloadBytes: icmpBytes, to: &writer),
+      writeIcmpEcho(
+        request: request, identifier: identifier, sequence: sequence, body: body,
+        source: source, destination: destination, to: &writer)
+    else { return false }
+    return true
+  }
+}
+
 /// ICMP error generation (RFC 1122 §3.2.2 / RFC 4443 §2.4): the originating
 /// half of the error machinery, complementing the consumption demux.
 

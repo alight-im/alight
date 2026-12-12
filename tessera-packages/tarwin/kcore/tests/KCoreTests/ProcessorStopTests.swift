@@ -44,7 +44,8 @@ private func allocateStopBoardStorage(
   }
   #expect(board.cpuCount == 2)
   #expect(board.payloadBytes == 3)
-  #expect(!board.stopActive())
+  let initiallyActive = board.stopActive()
+  #expect(!initiallyActive)
   #expect(board.activeControl() == nil)
   #expect(board.parkedProcessors() == 0)
   #expect(board.stoppingProcessor() == nil)
@@ -105,15 +106,18 @@ private func allocateStopBoardStorage(
   #expect(outcome.missingRemoteProcessors == 1)
   #expect(KernelCPUStopBoard.controlIsTerminal(outcome.control))
   #expect(forced == [2])
-  #expect(box.board.stopActive())
+  let terminalActive = box.board.stopActive()
+  #expect(terminalActive)
   #expect(box.board.parkedProcessors() == 1)
 
   #expect(box.board.loadPayloadByte(cpu: 0, offset: 0) == 0x10)
   #expect(box.board.loadPayloadByte(cpu: 1, offset: 3) == 0x27)
   #expect(box.board.loadPayloadByte(cpu: 2, offset: 0) == nil)
   #expect(box.board.loadPayloadByte(cpu: 1, offset: 4) == nil)
-  #expect(!box.board.storePayloadByte(cpu: 2, offset: 0, value: 1))
-  #expect(box.board.storePayloadByte(cpu: 1, offset: 0, value: 0xaa))
+  let storedOnUnheldCPU = box.board.storePayloadByte(cpu: 2, offset: 0, value: 1)
+  let storedOnHeldCPU = box.board.storePayloadByte(cpu: 1, offset: 0, value: 0xaa)
+  #expect(!storedOnUnheldCPU)
+  #expect(storedOnHeldCPU)
   #expect(box.board.loadPayloadByte(cpu: 1, offset: 0) == 0xaa)
 
   // A terminal stop is deliberately not withdrawn: a CPU that answers after
@@ -123,8 +127,10 @@ private func allocateStopBoardStorage(
   #expect(box.board.parkedProcessors() == 2)
   #expect(box.board.loadPayloadByte(cpu: 2, offset: 2) == 0x42)
   #expect(box.board.stoppingProcessor() == 0)
-  #expect(!box.board.releaseAll(from: 0, pause: {}))
-  #expect(box.board.stopActive())
+  let terminalRelease = box.board.releaseAll(from: 0, pause: {})
+  let terminalStillActive = box.board.stopActive()
+  #expect(!terminalRelease)
+  #expect(terminalStillActive)
 }
 
 @Test func resumableStopHoldsEditsReleasesAndRestoresEveryProcessor() {
@@ -213,8 +219,10 @@ private func allocateStopBoardStorage(
   #expect(!KernelCPUStopBoard.controlIsTerminal(outcome.control))
   #expect(box.board.stoppingProcessor() == 0)
   #expect(box.board.parkedProcessors() == 2)
-  #expect(box.board.holds(1))
-  #expect(box.board.holds(2))
+  let firstRemoteHeld = box.board.holds(1)
+  let secondRemoteHeld = box.board.holds(2)
+  #expect(firstRemoteHeld)
+  #expect(secondRemoteHeld)
 
   #expect(box.board.loadPayloadByte(cpu: 0, offset: 0) == 0x20)
   #expect(box.board.loadPayloadByte(cpu: 1, offset: 0) == 0x34)
@@ -223,11 +231,16 @@ private func allocateStopBoardStorage(
     from: 0, terminal: false, capture: { _ in 0 }, signal: { _ in },
     force: { _ in }, wait: { false }, forceWait: { false }) == nil)
 
-  #expect(box.board.storePayloadByte(cpu: 1, offset: 0, value: 0xee))
-  #expect(box.board.storePayloadByte(cpu: 2, offset: 1, value: 0xdd))
-  #expect(!box.board.storePayloadByte(cpu: 3, offset: 0, value: 1))
-  #expect(box.board.releaseAll(from: 0, pause: {}))
-  #expect(!box.board.stopActive())
+  let editedFirstRemote = box.board.storePayloadByte(cpu: 1, offset: 0, value: 0xee)
+  let editedSecondRemote = box.board.storePayloadByte(cpu: 2, offset: 1, value: 0xdd)
+  let editedOutsideBoard = box.board.storePayloadByte(cpu: 3, offset: 0, value: 1)
+  let releasedResumable = box.board.releaseAll(from: 0, pause: {})
+  let resumableActiveAfterRelease = box.board.stopActive()
+  #expect(editedFirstRemote)
+  #expect(editedSecondRemote)
+  #expect(!editedOutsideBoard)
+  #expect(releasedResumable)
+  #expect(!resumableActiveAfterRelease)
   #expect(box.board.parkedProcessors() == 0)
 
   group.wait()
@@ -301,7 +314,8 @@ private func allocateStopBoardStorage(
   #expect(!outcome.complete)
   #expect(outcome.heldRemoteProcessors == 1)
   #expect(outcome.missingRemoteProcessors == 1)
-  #expect(!box.board.stopActive())
+  let withdrawalActive = box.board.stopActive()
+  #expect(!withdrawalActive)
   #expect(box.board.activeControl() == nil)
   #expect(box.board.parkedProcessors() == 0)
   #expect(box.board.loadPayloadByte(cpu: 1, offset: 0) == nil)
@@ -344,7 +358,8 @@ private func allocateStopBoardStorage(
   #expect(first.missingRemoteProcessors == 0)
   #expect(box.board.stoppingProcessor() == 0)
   #expect(box.board.loadPayloadByte(cpu: 0, offset: 0) == 0x11)
-  #expect(box.board.releaseAll(from: 0, pause: {}))
+  let firstReleased = box.board.releaseAll(from: 0, pause: {})
+  #expect(firstReleased)
 
   guard let second = box.board.stopAll(
     from: 0,
@@ -361,6 +376,8 @@ private func allocateStopBoardStorage(
   #expect(second.complete)
   #expect(second.control != first.control)
   #expect(box.board.loadPayloadByte(cpu: 0, offset: 0) == 0x22)
-  #expect(box.board.releaseAll(from: 0, pause: {}))
-  #expect(!box.board.stopActive())
+  let secondReleased = box.board.releaseAll(from: 0, pause: {})
+  let finalActive = box.board.stopActive()
+  #expect(secondReleased)
+  #expect(!finalActive)
 }

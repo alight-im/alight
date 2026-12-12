@@ -642,6 +642,41 @@ final class NetPumpUdpTests: XCTestCase {
     guard case .datagram = skip else { return XCTFail("offload skip \(skip)") }
   }
 
+  func testPortUnreachableHonorsFixedGenerationScratch() {
+    let inbound = UdpRoute(
+      family: .v4, source: peer, destination: local, sourcePort: 0x1234, destinationPort: 9,
+      hops: 64, mtu: 1500)
+    guard case .packet(let ip) = udpOutput(inbound, Array(repeating: 7, count: 64))
+    else { return XCTFail("fixture datagram did not encode") }
+    // IPv4 generation quotes the invoking header and 64 payload bytes. The
+    // error is therefore 20 bytes of IPv4 header, 8 of ICMP header and 84
+    // of quote; exact fixed scratch admits it and one byte less publishes
+    // no partial or truncated error.
+    let needed = 20 + 8 + 84
+    let exact = NetPump(capacity: 4, icmpGenerationBytes: needed)
+    let exactSink = BoxSink()
+    let exactResult = exact.inputWire(
+      ip, interface: 5, epoch: 1, mtu: 1500, at: 30,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+      accept: { _, _ in }, datagramPermit: { _, _, _ in true },
+      publish: { e in exactSink.publish(e) })
+    XCTAssertEqual(exactResult, .undeliverable)
+    XCTAssertEqual(exactSink.packets.count, 1)
+    XCTAssertEqual(exactSink.packets.first?.bytes.count, needed)
+    XCTAssertEqual(exactSink.packets.first?.bytes[20], 3)
+    XCTAssertEqual(exactSink.packets.first?.bytes[21], 3)
+
+    let short = NetPump(capacity: 4, icmpGenerationBytes: needed - 1)
+    let shortSink = BoxSink()
+    let shortResult = short.inputWire(
+      ip, interface: 5, epoch: 1, mtu: 1500, at: 31,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+      accept: { _, _ in }, datagramPermit: { _, _, _ in true },
+      publish: { e in shortSink.publish(e) })
+    XCTAssertEqual(shortResult, .datagram(.ignored))
+    XCTAssertTrue(shortSink.packets.isEmpty)
+  }
+
   func testInputWireAdmitsValidUdpWithIpv4Options() {
     let pump = NetPump(capacity: 4)
     let box = mailbox()
@@ -705,6 +740,29 @@ final class NetPumpUdpTests: XCTestCase {
     XCTAssertEqual(
       pump.drainPingResults(), [.reply(sequence: sequence!, roundTrip: 2_500)])
     XCTAssertEqual(pump.drainPingResults(), [])
+  }
+
+  func testPingHonorsFixedGenerationScratch() {
+    let body = Array(repeating: UInt8(0x5a), count: 100)
+    let needed = 20 + 8 + body.count
+    let exact = NetPump(capacity: 4, icmpGenerationBytes: needed)
+    let exactSink = BoxSink()
+    let sequence = exact.ping(
+      source: [10, 0, 0, 1], destination: [10, 0, 0, 2], body: body, at: 1_000,
+      publish: { e in exactSink.publish(e) })
+    XCTAssertNotNil(sequence)
+    XCTAssertEqual(exactSink.packets.count, 1)
+    XCTAssertEqual(exactSink.packets.first?.bytes.count, needed)
+    XCTAssertEqual(exactSink.packets.first?.bytes[20], 8)
+    XCTAssertEqual(Array(exactSink.packets.first?.bytes.suffix(body.count) ?? []), body)
+
+    let short = NetPump(capacity: 4, icmpGenerationBytes: needed - 1)
+    let shortSink = BoxSink()
+    XCTAssertNil(
+      short.ping(
+        source: [10, 0, 0, 1], destination: [10, 0, 0, 2], body: body, at: 1_000,
+        publish: { e in shortSink.publish(e) }))
+    XCTAssertTrue(shortSink.packets.isEmpty)
   }
 
   func testPingTimeoutSweeps() {
@@ -1395,6 +1453,22 @@ final class NetPumpEchoTests: XCTestCase {
     XCTAssertEqual(Int(reply[24]) << 8 | Int(reply[25]), 7)
     XCTAssertEqual(Int(reply[26]) << 8 | Int(reply[27]), 3)
     XCTAssertEqual(Array(reply[28..<32]), [1, 2, 3, 4])
+  }
+
+  func testEchoReplyHonorsFixedGenerationScratch() {
+    let request = echoRequest()
+    let needed = 20 + 8 + 4
+    let exact = NetPump(capacity: 8, icmpGenerationBytes: needed)
+    var emitted: [[UInt8]] = []
+    feed(exact, request, emitted: &emitted)
+    XCTAssertEqual(emitted.count, 1)
+    XCTAssertEqual(emitted.first?.count, needed)
+    XCTAssertEqual(emitted.first?[20], 0)
+
+    let short = NetPump(capacity: 8, icmpGenerationBytes: needed - 1)
+    emitted = []
+    feed(short, request, emitted: &emitted)
+    XCTAssertTrue(emitted.isEmpty)
   }
 
   func testMulticastEchoNotAnswered() {

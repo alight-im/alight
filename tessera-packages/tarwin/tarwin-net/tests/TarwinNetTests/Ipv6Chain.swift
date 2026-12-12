@@ -61,9 +61,10 @@ final class Ipv6ChainTests: XCTestCase {
 
   private func pumpInput(
     _ packet: [UInt8], emitted: inout [[UInt8]],
-    icmp6ErrorSource: (([UInt8], [UInt8]) -> [UInt8]?)? = nil
+    icmp6ErrorSource: (([UInt8], [UInt8]) -> [UInt8]?)? = nil,
+    icmpGenerationBytes: Int = IcmpGeneration.packetByteLimit
   ) -> NetPump.WireInput {
-    NetPump(capacity: 4).inputWire(
+    NetPump(capacity: 4, icmpGenerationBytes: icmpGenerationBytes).inputWire(
       packet, interface: 1, epoch: 1, mtu: 1500, at: 10,
       permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
       accept: { _, _ in }, datagramPermit: { _, _, _ in true },
@@ -93,6 +94,26 @@ final class Ipv6ChainTests: XCTestCase {
       icmpChecksumValid(
         reply[40...], v6: true, source: Array(reply[8..<24]),
         destination: Array(reply[24..<40])))
+  }
+
+  func testParameterProblemHonorsFixedGenerationScratch() {
+    let packet = insertExtension(
+      wire(7, [], flags: 0x10, v6: true), type: 0,
+      options: [0x80, 0, 0, 0, 0, 0])
+    // The fixed error is the IPv6 and ICMP headers (48 bytes) plus the
+    // whole invoking packet. Exact scratch admits it; one byte less is an
+    // honest generation refusal before publication.
+    let needed = 48 + packet.count
+    var emitted: [[UInt8]] = []
+    XCTAssertEqual(
+      pumpInput(packet, emitted: &emitted, icmpGenerationBytes: needed), .unsupported)
+    XCTAssertEqual(emitted.count, 1)
+    XCTAssertEqual(emitted.first?.count, needed)
+
+    emitted = []
+    XCTAssertEqual(
+      pumpInput(packet, emitted: &emitted, icmpGenerationBytes: needed - 1), .unsupported)
+    XCTAssertTrue(emitted.isEmpty)
   }
 
   func testOptionDiscardActionsHonorIcmpAndMulticastRules() {
