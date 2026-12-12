@@ -1031,11 +1031,70 @@ public struct DeepUTCTimerQueue: ~Copyable {
 
   /// Fold this queue into system-sleep admission. UTC wake sources are one
   /// of the clocks whose deadlines can require the independent wake alarm.
+  ///
+  /// This raw fold is the owner-internal primitive. A sleep composition that
+  /// did not itself prove the projection registration must use the typed
+  /// `includeSleepTimers(in:registeredIn:key:clock:counter:)` form below, because
+  /// sleep admission cannot depend on a queue merely believed to be the
+  /// lane's registered UTC owner.
   @_semantics("tarwin.context.any")
   public func includeSleepTimers(
     in folded: inout SystemSleepTimers, clock: SystemClocks, counter: UInt64
   ) {
     folded.include(timers, clock: clock, counter: counter)
+  }
+
+  // MARK: Typed system-sleep evidence
+  //
+  // System sleep uses owner-authenticated wake marks, never the deadline
+  // center's awake projection: the projection deliberately does not say
+  // which UTC timer is a wake source. The same identity-carrying Boot
+  // registration that protects mutation therefore also protects the sleep
+  // fold. A mismatch is fail-closed unavailable wake evidence in the fold,
+  // so a caller that nevertheless continues admission reaches
+  // `wakeUnavailable` rather than silently dropping a wake obligation.
+
+  /// This queue's exact sleep admission when `key` positively names it as
+  /// the lane's registered UTC projection owner. Nil is ownership mismatch,
+  /// never admissible evidence.
+  @_semantics("tarwin.context.any")
+  public func systemSleepAdmission(
+    registeredIn lane: borrowing DeepTimerLane, key: DeepDeadlineKey
+  ) -> TimerSleepAdmission? {
+    guard ownsProjectionRegistration(key, in: lane) else { return nil }
+    return timers.systemSleepAdmission
+  }
+
+  /// The registered queue's earliest wake-source obligation while preparing
+  /// for system sleep. Nil is ownership mismatch; `.none` is positive
+  /// evidence that the exact queue has no wake-source obligation.
+  @_semantics("tarwin.context.any")
+  public func nextWakeForSystemSleep(
+    registeredIn lane: borrowing DeepTimerLane, key: DeepDeadlineKey,
+    clock: SystemClocks, counter: UInt64
+  ) -> TimerWakePlan? {
+    guard ownsProjectionRegistration(key, in: lane) else { return nil }
+    return timers.nextWake(clock: clock, counter: counter, preparingSleep: true)
+  }
+
+  /// Fold this queue's wake and admission evidence into the machine's
+  /// system-sleep obligations. The read is heap-root evidence, never a scan
+  /// of timer storage. False means the queue identity, registration token,
+  /// lane registration or projection clock meaning did not positively
+  /// agree; the fold then carries `.unavailable` wake evidence so ownership
+  /// damage cannot be mistaken for an absence of wake timers.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func includeSleepTimers(
+    in folded: inout SystemSleepTimers, registeredIn lane: borrowing DeepTimerLane,
+    key: DeepDeadlineKey, clock: SystemClocks, counter: UInt64
+  ) -> Bool {
+    guard ownsProjectionRegistration(key, in: lane) else {
+      folded.include(wakePlan: .unavailable, admission: .admissible)
+      return false
+    }
+    folded.include(timers, clock: clock, counter: counter)
+    return true
   }
 
   /// Drain due UTC expirations in deadline order, bounded exactly by caller

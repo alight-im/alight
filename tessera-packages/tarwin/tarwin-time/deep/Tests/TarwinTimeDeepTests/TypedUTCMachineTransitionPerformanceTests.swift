@@ -31,6 +31,35 @@ private final class TypedUTCRefreshBox {
   }
 }
 
+/// Reference-type box around the noncopyable UTC lane composition used by
+/// the sleep-fold benchmark. The box is a lifetime owner only; the measured
+/// operation still reads the real queue and lane.
+private final class TypedUTCSleepCompositionBox {
+  var lane: DeepTimerLane
+  var queue: DeepUTCTimerQueue
+  let key: DeepDeadlineKey
+
+  init?(
+    monotonicStorage: UnsafeMutableBufferPointer<TimerSlot>,
+    bootStorage: UnsafeMutableBufferPointer<TimerSlot>,
+    centerStorage: UnsafeMutableBufferPointer<DeepDeadlineSlot>,
+    queueStorage: UnsafeMutableBufferPointer<TimerSlot>,
+    laneIdentities: DeepTimerLaneIdentities,
+    queueIdentity: UInt64
+  ) {
+    guard var boundLane = unsafe DeepTimerLane(
+      monotonicStorage: monotonicStorage, bootStorage: bootStorage,
+      centerStorage: centerStorage, identities: laneIdentities, wakesSystem: true),
+      let key = boundLane.registerDeadlineSource(token: queueIdentity, domain: .boot),
+      let boundQueue = unsafe DeepUTCTimerQueue(
+        storage: queueStorage, identity: queueIdentity, wakesSystem: true)
+    else { return nil }
+    lane = consume boundLane
+    queue = consume boundQueue
+    self.key = key
+  }
+}
+
 final class TypedUTCMachineTransitionPerformanceTests: XCTestCase {
   /// A typed machine UTC transition republishes one coalesced UTC projection
   /// and repairs one comparator after the machine publication. At 1,024 live
@@ -127,6 +156,67 @@ final class TypedUTCMachineTransitionPerformanceTests: XCTestCase {
                     }
                   }
                   XCTAssertNotNil(hardware.programmed)
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /// A typed UTC sleep fold reads the wake heap root and the wake count,
+  /// never timer storage. At 1,023 ordinary UTC timers beside one wake
+  /// source, the measured operation still selects exactly the marked
+  /// timer's UTC-to-Boot window; arming is outside the measured block.
+  func testTypedUTCSleepFoldBenchmarkAtTimerScale() throws {
+    var monotonicSlots = Array(repeating: TimerSlot(), count: 8)
+    var bootSlots = Array(repeating: TimerSlot(), count: 8)
+    var centerSlots = Array(repeating: DeepDeadlineSlot(), count: 4)
+    var utcSlots = Array(repeating: TimerSlot(), count: 1_024)
+    try monotonicSlots.withUnsafeMutableBufferPointer { monotonicStorage in
+      try bootSlots.withUnsafeMutableBufferPointer { bootStorage in
+        try centerSlots.withUnsafeMutableBufferPointer { centerStorage in
+          try utcSlots.withUnsafeMutableBufferPointer { utcStorage in
+            guard let identities = DeepTimerLaneIdentities(
+              monotonicQueue: 111, bootQueue: 222, center: 333)
+            else { return XCTFail("lane identities refused valid values") }
+            let box = try XCTUnwrap(TypedUTCSleepCompositionBox(
+              monotonicStorage: monotonicStorage, bootStorage: bootStorage,
+              centerStorage: centerStorage, queueStorage: utcStorage,
+              laneIdentities: identities, queueIdentity: 444))
+            let clock = try XCTUnwrap(SystemClocks(
+              frequency: 1_000_000_000, counter: 0, utc: 10_000))
+
+            for index in 0..<1_023 {
+              XCTAssertNotNil(
+                box.queue.arm(
+                  deadlineUTC: 40_000 + UInt64(index) * 17,
+                  clock: clock, counter: 0, tolerance: .strict,
+                  cookie: UInt64(index + 1), wakeSource: false))
+            }
+            XCTAssertNotNil(
+              box.queue.arm(
+                deadlineUTC: 20_000, clock: clock, counter: 0,
+                tolerance: .strict, cookie: 2_000, wakeSource: true))
+            XCTAssertEqual(
+              box.queue.nextWakeForSystemSleep(
+                registeredIn: box.lane, key: box.key, clock: clock, counter: 0),
+              .atBoot(10_000))
+
+            measure {
+              for _ in 0..<16 {
+                var folded = SystemSleepTimers()
+                if !box.queue.includeSleepTimers(
+                  in: &folded, registeredIn: box.lane, key: box.key,
+                  clock: clock, counter: 0)
+                {
+                  XCTFail("typed UTC sleep fold rejected its exact owner")
+                  return
+                }
+                if folded.wake != .atBoot(10_000) {
+                  XCTFail("typed UTC sleep fold lost the exact wake root")
+                  return
                 }
               }
             }

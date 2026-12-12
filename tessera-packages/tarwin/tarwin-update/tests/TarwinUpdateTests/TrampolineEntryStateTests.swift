@@ -883,6 +883,12 @@ import Testing
     #expect(
       !SoftRebootTrampolineEntryControl.x64ExtendedStateFaultControlNeutral(
         xfd: 0xffff_ffff_ffff_ffff))
+    #expect(SoftRebootTrampolineEntryControl.x64ExtendedStateFaultEvidenceNeutral(xfdError: 0))
+    for residue in [UInt64(1), 1 << 17, 1 << 18, UInt64.max] {
+      #expect(
+        !SoftRebootTrampolineEntryControl.x64ExtendedStateFaultEvidenceNeutral(
+          xfdError: residue))
+    }
   }
 
   /// The x87/SSE reset controls are exact rather than generically zero, and

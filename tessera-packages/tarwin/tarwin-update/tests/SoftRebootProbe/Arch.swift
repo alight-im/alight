@@ -516,6 +516,11 @@ func busyWait(nanoseconds wait: UInt64) {
         xss: probe_evidence(58))
       && SoftRebootTrampolineEntryControl.x64ExtendedStateFaultControlNeutral(
         xfd: probe_evidence(59))
+      // XFD_ERR is the sticky answer left by a first-use fault the stopped
+      // thread already consumed. It is sampled independently because the
+      // control reset does not retract evidence of that fault.
+      && SoftRebootTrampolineEntryControl.x64ExtendedStateFaultEvidenceNeutral(
+        xfdError: probe_evidence(103))
       // x87/SSE reset controls are exact nonzero values, while every byte of
       // the physical x87/MMX storage file and the xmm/ymm/zmm/opmask lane
       // files is OR-reduced to zero. The old

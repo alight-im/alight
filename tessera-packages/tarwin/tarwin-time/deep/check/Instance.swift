@@ -539,6 +539,16 @@ public func checkDeepTimerLaneInterruptInstance(
     var utcCookies = 0
     queue.forEachActiveCookie { _ in utcCookies += 1 }
     if utcCookies == 1 { seen += 2_048 }
+    var sleep = SystemSleepTimers()
+    if queue.includeSleepTimers(
+      in: &sleep, registeredIn: lane, key: key, clock: clock, counter: 0)
+    {
+      seen += 4_096
+    }
+    if queue.systemSleepAdmission(registeredIn: lane, key: key) != nil { seen += 8_192 }
+    if queue.nextWakeForSystemSleep(registeredIn: lane, key: key, clock: clock, counter: 0) != nil {
+      seen += 16_384
+    }
     if let timer = utc.mutation {
       if queue.setWakeSourceAndReplanInterrupts(
         into: &lane, key: key, timer, true, clock: clock, counter: 0,

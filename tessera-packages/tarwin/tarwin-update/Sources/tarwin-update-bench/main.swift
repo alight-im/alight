@@ -696,6 +696,7 @@ for samples in [1_024, 16_384] {
         SoftRebootTrampolineEntryControl.x64ExtendedStateControlNeutral(xcr0: 1),
         SoftRebootTrampolineEntryControl.x64SupervisorExtendedStateControlNeutral(xss: 0),
         SoftRebootTrampolineEntryControl.x64ExtendedStateFaultControlNeutral(xfd: 0),
+        SoftRebootTrampolineEntryControl.x64ExtendedStateFaultEvidenceNeutral(xfdError: 0),
         SoftRebootTrampolineEntryControl.x64VectorStateNeutral(
           x87Control: 0x37f, x87Status: 0, x87Tag: 0xffff, mxcsr: 0x1f80,
           x87ExceptionOr: 0, x87DataOr: 0, xmmOr: 0, ymmOr: 0, zmmOr: 0, opmaskOr: 0),

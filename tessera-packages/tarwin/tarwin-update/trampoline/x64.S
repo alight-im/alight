@@ -39,8 +39,8 @@
  * user-trained predictor state cannot be zeroed; the replacement
  * root is written without PCID, cache-control or user pointer-mask mode
  * residue, XSAVE user/supervisor component selection and lazy-component
- * fault control are restored to their exact reset handoff, and the new kernel
- * enables its own composition.
+ * fault control/evidence are restored to their exact reset handoff, and the
+ * new kernel enables its own composition.
  *
  * The boot implementation hands every x64 kernel a four-level pager even on
  * a machine whose kernel later selects LA57.  CR4.LA57 cannot change while
@@ -1079,13 +1079,20 @@ tarwin_soft_reboot_trampoline_long:
      * family.  Whatever policy the stopped thread had cannot be the entered
      * kernel's initial machine state: tarboot's reset handoff has no fault
      * armed, and the entered kernel publishes the lazy AMX bit itself for
-     * each incoming user thread.  CPUID.0D.1:EAX bit 4 names the control;
-     * zero is again always a legal mask. */
+     * each incoming user thread.  IA32_XFD_ERR is the independent sticky
+     * answer naming the component whose first use already faulted; resetting
+     * the control mask does not erase that evidence, so both words return to
+     * zero here rather than making the entered kernel's first device-not-
+     * available dispatch consume a fault owned by the machine being replaced.
+     * CPUID.0D.1:EAX bit 4 names both registers; zero is again always a
+     * legal mask or evidence word. */
     test $0x10, %r12d               /* XFD */
     jz .Lextended_state_done
     xor %eax, %eax
     xor %edx, %edx
     mov $0x1c4, %ecx                /* IA32_XFD */
+    wrmsr
+    mov $0x1c5, %ecx                /* IA32_XFD_ERR */
     wrmsr
 .Lextended_state_done:
     mov %cr4, %rax

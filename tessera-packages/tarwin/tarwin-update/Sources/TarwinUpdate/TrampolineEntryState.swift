@@ -996,6 +996,23 @@ public enum SoftRebootTrampolineEntryControl {
     xfd == 0
   }
 
+  /// x64: whether inherited extended-component fault evidence is neutral.
+  ///
+  /// `xfdError` is the `IA32_XFD_ERR` sample at the entered kernel's first
+  /// instruction where the XFD mechanism is implemented, and zero where it
+  /// is not. It must be exactly zero. The register is sticky machine
+  /// evidence naming the component whose first use faulted for the stopped
+  /// thread; it is independent of the lazy-fault control mask and is not
+  /// erased by resetting that mask. A surviving component number would make
+  /// the entered kernel's first device-not-available dispatch attribute a
+  /// fault of the machine being replaced to its own lazy-vector operation.
+  /// Zero is tarboot's reset handoff. The entered kernel preserves and
+  /// clears the register itself when classifying a real first-use fault of
+  /// a thread it owns.
+  public static func x64ExtendedStateFaultEvidenceNeutral(xfdError: UInt64) -> Bool {
+    xfdError == 0
+  }
+
   /// x64: whether inherited ordinary and wide vector-register state is
   /// neutral.
   ///

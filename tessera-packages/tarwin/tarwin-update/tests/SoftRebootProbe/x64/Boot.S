@@ -1280,6 +1280,14 @@ _start:
     shl $32, %rdx
     or %rdx, %rax
     mov %rax, probe_evidence_words + 472(%rip)
+    /* IA32_XFD_ERR is the sticky component answer left by a fault the
+     * stopped thread already consumed.  It exists with the same XFD
+     * mechanism evidence and is independent of the control mask. */
+    mov $0x1c5, %ecx                /* IA32_XFD_ERR */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 824(%rip)  /* 103: XFD error */
 .Lprobe_xfd_done:
     /* Vector-register data is entry evidence independent of the component
      * controls above.  Capture the legacy x87 environment before touching
@@ -2030,10 +2038,12 @@ function probe_enter_trampoline
     mov $0xda0, %ecx                /* IA32_XSS */
     wrmsr
 .Lprobe_xss_poison_done:
-    /* Positive lazy-component residue where XFD exists: bit 18 is the
-     * XTILEDATA first-use fault of the stopped thread.  The trampoline must
-     * return the control to the reset handoff rather than carrying that
-     * thread policy across kernels. */
+    /* Positive lazy-component residue where XFD exists for XTILEDATA: bit
+     * 18 is the first-use fault of the stopped thread.  Component evidence
+     * is needed as well as the mechanism bit because both XFD MSRs are
+     * bitmaps whose writable bits are enumerated component by component.
+     * The trampoline must return the control to the reset handoff rather
+     * than carrying that thread policy across kernels. */
     xor %eax, %eax
     cpuid
     cmp $0xd, %eax
@@ -2043,9 +2053,19 @@ function probe_enter_trampoline
     cpuid
     test $0x10, %eax                /* XFD */
     jz .Lprobe_xfd_poison_done
+    mov $0xd, %eax
+    mov $18, %ecx
+    cpuid
+    test $4, %ecx                   /* XTILEDATA is XFD-controlled */
+    jz .Lprobe_xfd_poison_done
     mov $0x40000, %eax              /* XSAVE component 18: XTILEDATA */
     xor %edx, %edx
     mov $0x1c4, %ecx                /* IA32_XFD */
+    wrmsr
+    /* The sticky fault answer is positive residue as well as the control
+     * mask: a first use consumed by the stopped thread would leave exactly
+     * this component number for the next kernel to misattribute. */
+    mov $0x1c5, %ecx                /* IA32_XFD_ERR */
     wrmsr
 .Lprobe_xfd_poison_done:
     /* Refresh dormant supervisor-key residue immediately before the jump as

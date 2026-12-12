@@ -189,6 +189,84 @@ final class DeepUTCQueueTests: XCTestCase {
     }
   }
 
+  /// Typed UTC sleep evidence comes from owner-authenticated wake marks.
+  /// An earlier ordinary UTC timer does not set the alarm; the earliest
+  /// marked wake source does, with exact UTC-to-Boot window conversion, and
+  /// the folded evidence drives the independent-alarm plan.
+  func testTypedUTCSleepEvidenceUsesOnlyExactWakeMarks() throws {
+    try withQueue { queue in
+      try withLane { lane in
+        let clock = try XCTUnwrap(SystemClocks(
+          frequency: 1_000_000_000, counter: 0, utc: 10_000))
+        let source = try XCTUnwrap(lane.registerDeadlineSource(token: 77, domain: .boot))
+        _ = try XCTUnwrap(
+          queue.arm(deadlineUTC: 10_100, clock: clock, counter: 0,
+            tolerance: .strict, cookie: 41, wakeSource: false))
+        XCTAssertEqual(
+          queue.nextWakeForSystemSleep(registeredIn: lane, key: source, clock: clock, counter: 0),
+          TimerWakePlan.none)
+        _ = try XCTUnwrap(
+          queue.arm(deadlineUTC: 10_300, clock: clock, counter: 0,
+            tolerance: .strict, cookie: 42, wakeSource: true))
+
+        XCTAssertEqual(queue.systemSleepAdmission(registeredIn: lane, key: source), .admissible)
+        XCTAssertEqual(
+          queue.nextWakeForSystemSleep(registeredIn: lane, key: source, clock: clock, counter: 0),
+          .atBoot(300))
+
+        var folded = SystemSleepTimers()
+        XCTAssertTrue(
+          queue.includeSleepTimers(
+            in: &folded, registeredIn: lane, key: source, clock: clock, counter: 0))
+        XCTAssertEqual(folded.wake, .atBoot(300))
+        XCTAssertEqual(folded.admission, .admissible)
+        XCTAssertEqual(
+          deepSleepClockPlan(clock: clock, counter: 0, owed: folded),
+          .alarm(counter: 300, boot: 300))
+      }
+    }
+  }
+
+  /// A live registration is not sleep ownership evidence merely because it
+  /// has the same Boot projection domain. Token or clock-meaning mismatch is
+  /// nil evidence rather than an empty queue, and the typed fold is
+  /// fail-closed unavailable wake evidence even when the foreign queue
+  /// really contains a wake source.
+  func testTypedUTCSleepEvidenceOwnershipMismatchIsFailClosed() throws {
+    try withQueue { queue in
+      try withLane { lane in
+        let clock = try XCTUnwrap(SystemClocks(
+          frequency: 1_000_000_000, counter: 0, utc: 10_000))
+        let wrongToken = try XCTUnwrap(lane.registerDeadlineSource(token: 999, domain: .boot))
+        let wrongDomain = try XCTUnwrap(lane.registerDeadlineSource(token: 77, domain: .monotonic))
+        _ = try XCTUnwrap(
+          queue.arm(deadlineUTC: 10_200, clock: clock, counter: 0,
+            tolerance: .strict, cookie: 43, wakeSource: true))
+
+        XCTAssertNil(queue.systemSleepAdmission(registeredIn: lane, key: wrongToken))
+        XCTAssertNil(
+          queue.nextWakeForSystemSleep(registeredIn: lane, key: wrongToken, clock: clock, counter: 0))
+        XCTAssertNil(queue.systemSleepAdmission(registeredIn: lane, key: wrongDomain))
+
+        var folded = SystemSleepTimers()
+        XCTAssertFalse(
+          queue.includeSleepTimers(
+            in: &folded, registeredIn: lane, key: wrongToken, clock: clock, counter: 0))
+        XCTAssertEqual(folded.wake, .unavailable)
+        XCTAssertEqual(folded.admission, .admissible)
+        XCTAssertEqual(
+          deepSleepClockPlan(clock: clock, counter: 0, owed: folded),
+          .wakeUnavailable)
+
+        var domainFolded = SystemSleepTimers()
+        XCTAssertFalse(
+          queue.includeSleepTimers(
+            in: &domainFolded, registeredIn: lane, key: wrongDomain, clock: clock, counter: 0))
+        XCTAssertEqual(domainFolded.wake, .unavailable)
+      }
+    }
+  }
+
   /// UTC audit visits exactly the active wall-clock timer set. Cancellation
   /// removes the cookie and empty pinned backing capacity is never exposed.
   func testActiveCookieAuditVisitsExactlyTheLiveUTCTimers() throws {
