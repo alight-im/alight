@@ -680,6 +680,11 @@ final class HostedKernelPlatformTests: XCTestCase {
     let fixture = HostedKernelPlatformOwner.fixture
     let machine = fixture.machine
     var boundary = HostedTestPlatform.machine(on: 0)
+    // The owner fixture is shared by independent platform-boundary tests:
+    // process time is cumulative machine state, while this test's exact
+    // evidence is the delta caused by its one open-close accounting slice.
+    let processBefore = try XCTUnwrap(fixture.processClock.pointee.processNanoseconds(
+      sample: { _ in machine.counter() }))
 
     _ = try XCTUnwrap(machine.run(cpu: 0) {
       boundary.beginCPUAccounting(executing: 7, charging: 3)
@@ -696,8 +701,9 @@ final class HostedKernelPlatformTests: XCTestCase {
     XCTAssertEqual(
       fixture.processClock.pointee.threadNanoseconds(
         fixture.threadClocks[7], sample: { _ in machine.counter() }), 0)
-    XCTAssertEqual(
-      fixture.processClock.pointee.processNanoseconds(sample: { _ in machine.counter() }), 42)
+    let processAfter = try XCTUnwrap(fixture.processClock.pointee.processNanoseconds(
+      sample: { _ in machine.counter() }))
+    XCTAssertEqual(processAfter - processBefore, 42)
     XCTAssertEqual(fixture.machine.frameFaultCount, 0)
   }
 
@@ -1152,6 +1158,37 @@ final class HostedKernelPlatformTests: XCTestCase {
     XCTAssertEqual(remote.need?.action, DeepRemoteComparatorAction.none)
     XCTAssertEqual(deep.2.cpu, 0)
     XCTAssertEqual(fixture.timerLanes.schedulerBinding(on: 0), deep.2)
+  }
+
+  /// The hosted machine's frequency topology is fixed when the scheduler is
+  /// composed, so boot composition is the driver-arrival event. No external
+  /// `reviewFrequency` is needed: once a real processor has work, the first
+  /// timer-carried cluster pass runs and its hardware write is exact hosted
+  /// frequency evidence.
+  func testHostedBootCompositionStartsFrequencyGovernanceWithoutReview() throws {
+    typealias Composition = HostedKernelSchedulerComposition<HostedKernelPlatformOwner>
+    let fixture = HostedKernelPlatformOwner.fixture
+    let clocks = UnsafePointer(fixture.clockStorage)
+    let composition = try XCTUnwrap(Composition(
+      threadsPerCPU: 8, timerSlotsPerCPU: 8, evacuationThreadsPerPass: 1,
+      features: [.max, .max], efficiency: [false, false], clocks: clocks))
+
+    _ = try XCTUnwrap(fixture.machine.run(cpu: 0) {
+      XCTAssertTrue(composition.scheduler.create(thread: 2, qos: SchedClass.normal))
+      XCTAssertTrue(composition.scheduler.wake(2))
+      XCTAssertTrue(fixture.machine.advanceCounter(
+        by: composition.scheduler.policy.clusterPeriodNS + 1))
+      composition.scheduler.timerInterrupt()
+      composition.scheduler.interruptThreadWork()
+      // Once dispatch evidence exists this host control flow is acting as the
+      // selected thread. Park it before returning so its exact CPU-time run
+      // closes; the shared machine fixture must not carry that open lane into
+      // unrelated accounting-boundary tests.
+      defer { XCTAssertTrue(composition.scheduler.park()) }
+      let counts = try XCTUnwrap(composition.scheduler.clusterCounts(of: 0))
+      XCTAssertGreaterThan(counts.frequencyPasses, 0)
+      XCTAssertGreaterThan(counts.frequency.acceptedRequests, 0)
+    })
   }
 
   /// The hosted bridge does not merely convert numbers: it is the power

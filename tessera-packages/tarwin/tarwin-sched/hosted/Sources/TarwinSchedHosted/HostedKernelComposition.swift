@@ -179,6 +179,13 @@ public final class HostedKernelSchedulerComposition<Owner: HostedKernelScheduler
     let entryRunner = HostedKernelEntryRunner(blocks: perCPUBlocks, keys: entryKeys)
     let idleContext = HostedKernelIdleContext(scheduler: scheduler, storage: storage)
 
+    // The hosted machine's frequency topology is fixed boot evidence. There
+    // is no later driver-arrival event from which `reviewFrequency` could be
+    // called, so arm every governed compact cluster before the scheduler is
+    // published to any CPU. The scheduler itself bounds the scan by its
+    // composed clusters and leaves point-less domains dormant.
+    scheduler.activateFrequencyAtBoot(now: time.monotonic)
+
     // Declare the kernel entry firmware sends started CPUs to before any
     // start can be requested, exactly as the trampoline is in place before
     // the first `CPU_ON` on hardware. The entry's first kernel code installs

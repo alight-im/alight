@@ -1159,6 +1159,38 @@ final class KernelSchedulerTests: XCTestCase {
     XCTAssertGreaterThan(seen.moves, 0)
   }
 
+  /// Fixed-machine boot composition is itself the frequency driver's
+  /// arrival evidence. Activation before the scheduler is published arms the
+  /// first governed pass without any later `reviewFrequency` call, and the
+  /// first running processor carries it exactly like a driver-triggered
+  /// review would.
+  func testBootActivationArmsFrequencyWithoutDriverReview() {
+    let low: UInt64 = 1_000_000_000
+    let high: UInt64 = 2_000_000_000
+    let world = HostWorld(
+      cpus: 2,
+      frequencyPoints: [
+        FrequencyPoint(hz: low, capacity: 600, energy: 1),
+        FrequencyPoint(hz: high, capacity: 1_000, energy: 3),
+      ],
+      activateFrequencyAtBoot: true)
+    let result = Mutex<(passRan: Bool, requestedHigh: Bool)>((false, false))
+    world.boot { world in
+      let scheduler = world.scheduler!
+      let ran = world.spin {
+        (scheduler.clusterCounts(of: 0)?.frequencyPasses ?? 0) > 0
+      }
+      result.withLock {
+        $0 = (ran, world.frequencyRequests.contains { $0.cluster == 0 && $0.hz == high })
+      }
+      world.done.signal()
+    }
+    XCTAssertTrue(world.finish())
+    let seen = result.withLock { $0 }
+    XCTAssertTrue(seen.passRan)
+    XCTAssertTrue(seen.requestedHigh)
+  }
+
   /// Section 12.7 rule 1: the cluster's hardware is asked for the point
   /// its load needs, under the thermal ceiling, and a cluster whose
   /// processors each run one thread is then left alone.
@@ -1759,21 +1791,40 @@ final class KernelSchedulerTests: XCTestCase {
     let batch = 4
     let world = HostWorld(cpus: 1, policy: KernelSchedulerPolicy(timerBatch: batch))
     let woken = Atomic<Int>(0)
+    let started = Atomic<Int>(0)
+    let prepared = Atomic<Int>(0)
+    let sharedDeadline = Atomic<UInt64>(0)
     let result = Mutex<(all: Bool, interrupts: UInt64)>((false, 0))
     world.boot { [millisecond] world in
       let scheduler = world.scheduler!
-      let deadline = scheduler.monotonic() + 200 * millisecond
       for thread in 2...(sleepers + 1) {
         world.spawn(thread, qos: SchedClass.normal) { world in
+          started.add(1, ordering: .relaxed)
+          var deadline = sharedDeadline.load(ordering: .relaxed)
+          while deadline == 0 {
+            world.poll()
+            deadline = sharedDeadline.load(ordering: .relaxed)
+          }
+          prepared.add(1, ordering: .relaxed)
           let end = world.scheduler.sleep(until: deadline, tolerance: .strict)
           if end == .deadline, world.scheduler.monotonic() >= deadline {
             woken.add(1, ordering: .relaxed)
           }
         }
       }
-      // Every sleeper is asleep once this thread, of a class above theirs,
-      // has slept past their start; then it waits for them all.
-      _ = scheduler.sleep(until: scheduler.monotonic() + 50 * millisecond, tolerance: .strict)
+      // Do not name the common wake until every host thread exists: on a
+      // loaded host, thread creation itself can otherwise pass the deadline
+      // and count work the timer never carried. Then wait for positive
+      // programming evidence from every arm, not for a wall-clock grace
+      // period that host scheduling can always make too short.
+      precondition(world.spin { started.load(ordering: .relaxed) == Int(sleepers) })
+      let programsBefore = world.timerDeadlinePrograms
+      let deadline = scheduler.monotonic() + 300 * millisecond
+      sharedDeadline.store(deadline, ordering: .relaxed)
+      precondition(world.spin {
+        prepared.load(ordering: .relaxed) == Int(sleepers)
+          && world.timerDeadlinePrograms - programsBefore >= sleepers
+      })
       let before = world.timerInterrupts
       _ = scheduler.sleep(until: deadline + 100 * millisecond, tolerance: .strict)
       let all = world.spin { woken.load(ordering: .relaxed) == Int(sleepers) }

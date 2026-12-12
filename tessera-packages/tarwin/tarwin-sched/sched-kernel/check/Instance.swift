@@ -386,7 +386,8 @@ public func checkKernelEnergyOwnerPortalInstance(
 // under `KernelScheduler.compose`'s contract; they are passed on unchanged.
 public func checkSchedulerInstance(
   _ memory: UnsafeMutableRawPointer, _ bytes: Int,
-  _ cpus: UnsafePointer<KernelSchedulerCPU>, _ count: Int, _ clocks: UnsafePointer<SystemClocks>
+  _ cpus: UnsafePointer<KernelSchedulerCPU>, _ count: Int, _ clocks: UnsafePointer<SystemClocks>,
+  _ meterMemory: UnsafeMutableRawPointer, _ meterBytes: Int
 ) -> UInt64 {
   guard
     let scheduler = unsafe KernelScheduler<CheckPlatform>.compose(
@@ -394,7 +395,16 @@ public func checkSchedulerInstance(
       cpus: UnsafeBufferPointer(start: cpus, count: count), clocks: clocks,
       threadsPerCPU: 4_096, timerSlots: 256, now: 0, machine: { _ in CheckMachine() })
   else { return 0 }
+  let meterWordCount = meterBytes / MemoryLayout<UInt64>.stride
+  let meterStorage = unsafe UnsafeMutableBufferPointer(
+    start: unsafe meterMemory.assumingMemoryBound(to: UInt64.self), count: meterWordCount)
+  guard meterWordCount >= SchedulerTargetMeter.storageWords,
+    let aggregateMeter = unsafe SchedulerTargetMeter(storage: meterStorage)
+  else { return 0 }
   var seen: UInt64 = 0
+  // Fixed frequency topology is activated before the scheduler is shared;
+  // compiling this call is what keeps the boot scan itself allocation-free.
+  scheduler.activateFrequencyAtBoot(now: 0)
   if scheduler.create(thread: 1, qos: SchedClass.normal) { seen += 1 }
   if case .admitted = scheduler.createDeadline(
     thread: 2, budget: 1_000_000, period: 10_000_000, deadline: 10_000_000)
@@ -417,58 +427,88 @@ public func checkSchedulerInstance(
   {
     seen += 1
   }
+  if case .reclassified = scheduler.setPriorityAndSlice(1, priority: 0, slice: 1_000_000) {
+    seen += 1
+  }
   if scheduler.extendedVectorFirstUse(.sve, thread: 1) == .enabled { seen += 1 }
   seen += scheduler.serviceTime(1) ?? 0
   seen += UInt64(scheduler.resident(of: 1) ?? 0)
   if scheduler.setOnline(0, true) { seen += 1 }
   var scan: UInt64 = 0
-  unsafe withUnsafeMutablePointer(to: &scan) { start in
+  withUnsafeMutablePointer(to: &scan) { start in
     let threads = unsafe UnsafeMutableBufferPointer(start: start, count: 1)
     if scheduler.setOnline(0, false),
       let evacuation = unsafe scheduler.evacuateOffline(0, threads: threads)
     {
       seen += UInt64(evacuation.migratedThreads)
       seen += UInt64(evacuation.migratedTimers)
-      if let withdrawal = unsafe scheduler.withdrawEvacuatedOfflineDeepDeadline(
+      if let withdrawal = scheduler.withdrawEvacuatedOfflineDeepDeadline(
         0, evacuation: evacuation)
       {
         seen += withdrawal.mutation ? 2 : 1
       }
-      if unsafe scheduler.restoreOfflineDeepDeadline(0) != nil { seen += 1 }
+      if scheduler.restoreOfflineDeepDeadline(0) != nil { seen += 1 }
     }
     _ = scheduler.setOnline(0, true)
   }
   if scheduler.setThermalHeadroom(0, true) { seen += 1 }
   if scheduler.balance(cluster: 0) { seen += 1 }
   var member: UInt64 = 0
-  unsafe withUnsafeMutablePointer(to: &member) { start in
+  withUnsafeMutablePointer(to: &member) { start in
     let members = unsafe UnsafeMutableBufferPointer(start: start, count: 1)
     if var interval = unsafe WorkInterval(owner: 1, referenceCapacity: 1, members: members) {
       if interval.join(1, by: 1) { seen += 1 }
       let mask = scheduler.enter()
       if scheduler.applyWorkIntervalBoostsLocked(interval, now: 0) { seen += 1 }
+      if scheduler.wakeLocked(1, now: 0, from: 0, workInterval: interval) { seen += 1 }
       if scheduler.clearWorkIntervalBoostLocked(1, now: 0) { seen += 1 }
       scheduler.leave(mask)
       if scheduler.applyWorkIntervalBoosts(interval, now: 0) { seen += 1 }
+      if scheduler.wake(1, workInterval: interval) { seen += 1 }
       if scheduler.clearWorkIntervalBoost(1, now: 0) { seen += 1 }
     }
   }
   if case .removed = scheduler.remove(1) { seen += 1 }
   if scheduler.reviewFrequency(clusterOf: 0) { seen += 1 }
+  if scheduler.frequencyChanged() { seen += 1 }
+  if scheduler.settleEnergy() { seen += 1 }
+  if scheduler.processorEnvironment(0) != nil { seen += 1 }
+  let boundaryMask = scheduler.enter()
+  scheduler.drainFrequencyBoundariesLocked(on: 0)
+  if scheduler.frequencyChangedLocked() { seen += 1 }
+  if scheduler.settleEnergyLocked() { seen += 1 }
+  if scheduler.wakeLocked(1, now: 0, from: 0) { seen += 1 }
+  scheduler.notify(0, from: 0)
+  if scheduler.settle(0) { seen += 1 }
+  scheduler.leave(boundaryMask)
+  if scheduler.enforcePropagatedThermalDecision(
+    cluster: 0, throttle: nil, thermalHeadroom: true) != nil
+  {
+    seen += 1
+  }
+  let propagatedMask = scheduler.enter()
+  if scheduler.enforcePropagatedThermalDecisionLocked(
+    cluster: 0, throttle: nil, thermalHeadroom: true) != nil
+  {
+    seen += 1
+  }
+  scheduler.leave(propagatedMask)
   if scheduler.applyThermalReaction(
     cluster: 0, policy: ThermalThrottlePolicy(windowNS: 1_000_000, backgroundCapPpb: 0)) != nil
   {
     seen += 1
   }
-  let checkLadder = ThermalResponseLadder(
-    nominal: ThermalResponseStep(frequencyCeilingPpb: 1_000_000_000),
-    fair: ThermalResponseStep(frequencyCeilingPpb: 750_000_000),
-    serious: ThermalResponseStep(
-      frequencyCeilingPpb: 500_000_000, backgroundCapPpb: 100_000_000,
-      utilityCapPpb: 100_000_000),
-    critical: ThermalResponseStep(
-      frequencyCeilingPpb: 250_000_000, backgroundCapPpb: 100_000_000,
-      utilityCapPpb: 100_000_000, initiatedCapPpb: 500_000_000))
+  guard
+    let checkLadder = ThermalResponseLadder(
+      nominal: ThermalResponseStep(frequencyCeilingPpb: 1_000_000_000),
+      fair: ThermalResponseStep(frequencyCeilingPpb: 750_000_000),
+      serious: ThermalResponseStep(
+        frequencyCeilingPpb: 500_000_000, backgroundCapPpb: 100_000_000,
+        utilityCapPpb: 100_000_000),
+      critical: ThermalResponseStep(
+        frequencyCeilingPpb: 250_000_000, backgroundCapPpb: 100_000_000,
+        utilityCapPpb: 100_000_000, initiatedCapPpb: 500_000_000))
+  else { return 0 }
   if scheduler.applyThermalPressure(
     cluster: 0, pressure: .serious, ladder: checkLadder, throttleWindowNS: 1_000_000) != nil
   {
@@ -483,6 +523,12 @@ public func checkSchedulerInstance(
   scheduler.leave(thermalMask)
   seen += scheduler.clusterCounts(of: 0)?.passes ?? 0
   seen += UInt64(scheduler.clusterCount)
+  seen += UInt64(scheduler.collectTargetMeasures(into: aggregateMeter))
+  if scheduler.targetReport(on: 0) != nil { seen += 1 }
+  let measurementMask = scheduler.enter()
+  seen += UInt64(scheduler.collectTargetMeasuresLocked(into: aggregateMeter))
+  if scheduler.targetReportLocked(on: 0) != nil { seen += 1 }
+  scheduler.leave(measurementMask)
   seen += scheduler.counters.reschedulesSent
   seen += scheduler.processorCounts(0)?.pulls ?? 0
   seen += UInt64(scheduler.withRunQueue(0) { $0.capacity } ?? 0)
@@ -518,6 +564,7 @@ public func checkSchedulerInstance(
   scheduler.timerInterrupt()
   scheduler.rescheduleInterrupt()
   scheduler.interruptThreadWork()
+  scheduler.splitComparatorInterruptThreadWork()
   scheduler.threadStarted()
   if seen == .max { scheduler.idle() }
   return seen

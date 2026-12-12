@@ -42,8 +42,28 @@ struct HostMachine: SchedulerMachine {
 /// The target meter's clock in the host world. The world's scheduler threads
 /// are one to a process here: no two share an address space, which is the
 /// answer a composition with no multi-threaded process gives.
+/// The host clock's state, shared by every target meter so one can be read
+/// before any processor context exists.
+final class HostClockSource: @unchecked Sendable {
+  let origin = DispatchTime.now().uptimeNanoseconds
+  let lateness = Atomic<UInt64>(0)
+
+  func ticks() -> UInt64 {
+    DispatchTime.now().uptimeNanoseconds - origin + lateness.load(ordering: .relaxed)
+  }
+
+  func add(lateness lost: UInt64) {
+    if lost != 0 { lateness.add(lost, ordering: .relaxed) }
+  }
+}
+
 struct HostTargetClock: SchedulerTargetClock {
-  mutating func monotonicNow() -> UInt64 { HostContext.current.world.ticks() }
+  let source: HostClockSource
+
+  init() { source = HostClockSource() }
+  init(source: HostClockSource) { self.source = source }
+
+  mutating func monotonicNow() -> UInt64 { source.ticks() }
   mutating func sharesProcess(_ from: UInt64, _ to: UInt64) -> Bool { false }
 }
 
@@ -92,7 +112,7 @@ final class HostWorld: @unchecked Sendable {
   let jobs: [UInt64: UInt64]
   let jobParents: [UInt64: UInt64]
   let jobLimits: [UInt64: UInt64]
-  let origin = DispatchTime.now().uptimeNanoseconds
+  let clockSource: HostClockSource
   let processors: [HostProcessor]
   let records: UnsafeMutablePointer<KernelSchedulerThread>
   let clocks: UnsafeMutablePointer<SystemClocks>
@@ -473,8 +493,10 @@ final class HostWorld: @unchecked Sendable {
     capacities: [UInt32]? = nil, energies: [UInt32]? = nil,
     cores: [UInt32]? = nil, vulnerableToSiblingLeak: [Bool]? = nil,
     jobs: [UInt64: UInt64] = [:], jobParents: [UInt64: UInt64] = [:],
-    jobLimits: [UInt64: UInt64] = [:]
+    jobLimits: [UInt64: UInt64] = [:], activateFrequencyAtBoot: Bool = false
   ) {
+    let clockSource = HostClockSource()
+    self.clockSource = clockSource
     self.cpus = cpus
     cpuClusters = (0..<cpus).map { clusters?[$0] ?? 0 }
     self.threadLimit = threadLimit
@@ -517,14 +539,27 @@ final class HostWorld: @unchecked Sendable {
         threadsPerCPU: threadLimit, timerSlots: timerSlots, now: 0, policy: policy,
         machine: { cpu in
           SchedulerTargetMachine(
-            machine: HostMachine(), clock: HostTargetClock(), meter: meters[cpu])
+            machine: HostMachine(), clock: HostTargetClock(source: clockSource), meter: meters[cpu])
         })
     }!
     idle = (0..<cpus).map { HostContext(world: self, cpu: $0) }
+    if activateFrequencyAtBoot {
+      // Boot activation is platform work on the boot processor before the
+      // scheduler is published. Give it that processor's context, then leave
+      // the host test thread exactly as it was.
+      let previous = Thread.current.threadDictionary["context"] as? HostContext
+      idle[0].adopt()
+      scheduler.activateFrequencyAtBoot(now: 0)
+      if let previous {
+        previous.adopt()
+      } else {
+        Thread.current.threadDictionary.removeObject(forKey: "context")
+      }
+    }
   }
 
   func ticks() -> UInt64 {
-    DispatchTime.now().uptimeNanoseconds - origin + lateness.load(ordering: .relaxed)
+    clockSource.ticks()
   }
 
   /// Time the machine loses inside the scheduler: the next lookup of a
@@ -534,19 +569,18 @@ final class HostWorld: @unchecked Sendable {
   /// Time the next processor lookup takes. The scheduler's preemption window
   /// opens before this lookup, so the time belongs to the measured window.
   let cpuLookupStall = Atomic<UInt64>(0)
-  private let lateness = Atomic<UInt64>(0)
   func takeStall() {
     let lost = stall.exchange(0, ordering: .relaxed)
-    if lost != 0 { lateness.add(lost, ordering: .relaxed) }
+    clockSource.add(lateness: lost)
   }
   func takeCPULookupStall() {
     let lost = cpuLookupStall.exchange(0, ordering: .relaxed)
-    if lost != 0 { lateness.add(lost, ordering: .relaxed) }
+    clockSource.add(lateness: lost)
   }
   /// Make the machine lose time where the caller is, as a hypervisor or
   /// firmware stop would, without taking any scheduler lock first.
   func loseTime(_ lost: UInt64) {
-    if lost != 0 { lateness.add(lost, ordering: .relaxed) }
+    clockSource.add(lateness: lost)
   }
 
   /// The windows the scheduler reported as over the bound of section 12.9.
@@ -668,6 +702,20 @@ final class HostWorld: @unchecked Sendable {
 
   var timerInterrupts: UInt64 {
     (0..<cpus).reduce(0) { $0 + scheduler.processorCounts($1)!.timerInterrupts }
+  }
+
+  /// Comparator programming calls the platform has received. Each sleeping
+  /// thread's successful arm ends in one settlement and therefore one call,
+  /// which lets timing tests prove a timer really entered the queue rather
+  /// than inferring that from wall-clock progress on a loaded host.
+  var timerDeadlinePrograms: UInt64 {
+    var total: UInt64 = 0
+    for processor in processors {
+      processor.wake.lock()
+      total += UInt64(processor.deadlinesSet)
+      processor.wake.unlock()
+    }
+    return total
   }
 
   /// Wait for the test's threads, then stop the idle processors.

@@ -774,6 +774,62 @@ extension KernelScheduler {
       frequency: frequencyStep, throttle: throttleStep)
   }
 
+  /// Mark one cluster's frequency inputs changed and arm the pass that
+  /// chooses from them. The caller holds the scheduler lock, except at the
+  /// strictly pre-publication boot point documented on
+  /// `activateFrequencyAtBoot`.
+  // Invariant: as this file's header; `cluster` is the record of a valid
+  // processor's cluster.
+  @_semantics("tarwin.context.any")
+  private func markFrequencyForReview(
+    _ cluster: UnsafeMutablePointer<KernelSchedulerCluster>, now: UInt64,
+    domain: KernelFrequencyDomain?, from here: Int
+  ) {
+    unsafe cluster.pointee.governed = true
+    unsafe cluster.pointee.frequencyDue = true
+    let id = unsafe cluster.pointee.id
+    if let domain {
+      unsafe publishThermalHeadroom(
+        cluster, points: domain.points, now: now,
+        ceiling: effectiveThermalCeilingHz(
+          cluster, points: domain.points,
+          platformCeilingHz: Platform.thermalCeilingHz(cluster: id)))
+    } else {
+      unsafe publishThermalHeadroom(cluster, points: nil, now: now, ceiling: 0)
+    }
+    unsafe armClusterPass(cluster, now: now, from: here)
+  }
+
+  /// Activate frequency governance for every cluster whose fixed platform
+  /// table is already present, while the freshly composed scheduler is still
+  /// boot-private. Fixed-machine compositions know their operating points
+  /// before the first processor enters the scheduler; unlike a removable
+  /// target driver they receive no later driver-arrival event, so without
+  /// this boot activation their frequency passes would never be armed. The
+  /// value must not have been published to any CPU yet: this is why the
+  /// operation can write the same fields `reviewFrequency` writes without
+  /// entering the scheduler lock or settling a processor. `now` is the boot
+  /// composition's Monotonic instant, and the arming operation names no
+  /// processor because none runs the scheduler yet. A cluster with no
+  /// operating-point table is left dormant rather than paying a timer pass
+  /// only to rediscover that empty table; if its driver arrives later, the
+  /// ordinary `reviewFrequency` event remains its activation.
+  // Invariant: as this file's header. The caller owns the unique scheduler
+  // value and has not shared it or started any processor into it. The scan
+  // is bounded by the composed cluster count, never by the machine's
+  // architectural processor limit.
+  @_semantics("tarwin.context.any")
+  public func activateFrequencyAtBoot(now: UInt64) {
+    for index in 0..<clusterCount {
+      let cluster = unsafe clusters.advanced(by: index)
+      let id = unsafe cluster.pointee.id
+      guard let domain = Platform.frequencyDomain(cluster: id) else { continue }
+      let pointCount = unsafe domain.points.count
+      guard pointCount != 0 else { continue }
+      unsafe markFrequencyForReview(cluster, now: now, domain: domain, from: -1)
+    }
+  }
+
   /// The platform says that what the frequency of a processor's cluster
   /// depends on changed outside the scheduler: its operating points came
   /// or went with their driver, thermal policy moved its ceiling (section
@@ -787,21 +843,11 @@ extension KernelScheduler {
     guard cpu >= 0, cpu < cpuCount else { return false }
     let mask = enter()
     let here = Platform.currentCPU()
-    let cluster = unsafe clusterRecord(of: cpu)
-    unsafe cluster.pointee.governed = true
-    unsafe cluster.pointee.frequencyDue = true
     let now = monotonic()
+    let cluster = unsafe clusterRecord(of: cpu)
     let id = unsafe cluster.pointee.id
-    if let domain = Platform.frequencyDomain(cluster: id) {
-      unsafe publishThermalHeadroom(
-        cluster, points: domain.points, now: now,
-        ceiling: effectiveThermalCeilingHz(
-          cluster, points: domain.points,
-          platformCeilingHz: Platform.thermalCeilingHz(cluster: id)))
-    } else {
-      unsafe publishThermalHeadroom(cluster, points: nil, now: now, ceiling: 0)
-    }
-    unsafe armClusterPass(cluster, now: now, from: here)
+    let domain = Platform.frequencyDomain(cluster: id)
+    unsafe markFrequencyForReview(cluster, now: now, domain: domain, from: here)
     settle(here)
     leave(mask)
     return true
