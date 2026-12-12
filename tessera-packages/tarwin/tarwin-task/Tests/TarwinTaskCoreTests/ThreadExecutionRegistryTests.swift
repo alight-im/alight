@@ -494,3 +494,28 @@ private func admit(
     #expect(registry.isUserStackMappingBase(of: stale, mappingBase: geometry.base) == nil)
   }
 }
+
+@Test func creationTimeSchedulingContractIsExactFromTheAdmissionEdge() {
+  withThreadRegistry(capacity: 2) { registry in
+    let contract = registryThread(.aarch64, stackOrdinal: 1)
+    let runtime = ThreadRuntimeState(
+      isa: .aarch64, tcb: contract.tcb, availableUnits: .architecturallyPossible(for: .aarch64))!
+    guard let creation = ThreadSchedulingContract(relativePriority: -9, requestedSlice: 17_000_000)
+    else {
+      Issue.record("valid creation scheduling contract was refused")
+      return
+    }
+    guard case .admitted(let token) = registry.admit(
+      id: 1, contract: contract, runtime: runtime, scheduling: creation)
+    else {
+      Issue.record("scheduling-carrying admission failed")
+      return
+    }
+    #expect(registry.snapshot(of: token)?.scheduling == creation)
+
+    // Admission without explicit creation state is the section 12.2 default
+    // of priority zero with a 3 ms request, bit-for-bit.
+    let second = admit(&registry, id: 2)
+    #expect(registry.snapshot(of: second)?.scheduling == .default)
+  }
+}

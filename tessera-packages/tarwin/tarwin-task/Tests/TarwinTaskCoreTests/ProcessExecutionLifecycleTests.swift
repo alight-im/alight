@@ -2208,3 +2208,61 @@ private func ceilingPolicy(maxThreads: UInt32, ceiling: UInt8) -> JobPolicy {
     }
   }
 }
+
+@Test func creationTimeSchedulingSurvivesAdmissionSpawnAndRollbackExactly() throws {
+  try withLifecycle(capacity: 3) { lifecycle in
+    withJobs(maximumThreads: 3) { jobs in
+      // The main thread is kernel-created launch state: it carries the
+      // section 12.2 default rather than invented launch parameters.
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.scheduling == .default)
+
+      guard let creation = ThreadSchedulingContract(relativePriority: 12, requestedSlice: 9_000_000)
+      else {
+        Issue.record("valid creation scheduling contract was refused")
+        return
+      }
+      guard case .admitted(let admitted) = lifecycle.admitThread(
+        id: 2, contract: lifecycleThread(id: 2), runtime: lifecycleRuntime(id: 2),
+        jobs: &jobs, scheduling: creation)
+      else {
+        Issue.record("creation-scheduling admission failed")
+        return
+      }
+      #expect(lifecycle.threadSnapshot(of: admitted)?.scheduling == creation)
+
+      // The atomic spawn edge installs the same contract before the first
+      // start, so no scheduler observation can ever see default state for a
+      // thread created with explicit section 12.2 parameters.
+      guard let spawnContract = ThreadSchedulingContract(
+        relativePriority: -16, requestedSlice: 1_000_000)
+      else {
+        Issue.record("valid spawn scheduling contract was refused")
+        return
+      }
+      guard case .spawned(let spawned, _) = lifecycle.spawnThread(
+        id: 3, contract: lifecycleThread(id: 3), runtime: lifecycleRuntime(id: 3),
+        jobs: &jobs, scheduling: spawnContract)
+      else {
+        Issue.record("creation-scheduling spawn failed")
+        return
+      }
+      #expect(lifecycle.threadSnapshot(of: spawned)?.scheduling == spawnContract)
+
+      // Creation state is generationed execution truth, not a starting
+      // point the first mutation merely agrees with: the replacement
+      // transaction observes the exact creation contract as its old state.
+      var observedOld: ThreadSchedulingContract?
+      let outcome = lifecycle.transactThreadScheduling(
+        of: admitted, relativePriority: 0, requestedSlice: 3_000_000
+      ) { old, _ in
+        observedOld = old
+        return (result: true, commit: true)
+      }
+      guard case .committed = outcome else {
+        Issue.record("scheduling mutation after creation-state admission failed")
+        return
+      }
+      #expect(observedOld == creation)
+    }
+  }
+}

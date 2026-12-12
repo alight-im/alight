@@ -66,13 +66,17 @@ extension ProcessExecutionLifecycle {
     runtime: ThreadRuntimeState,
     jobs: inout JobTable,
     freeze: inout JobFreezeController,
-    qos: UInt8 = 2
+    qos: UInt8 = 2,
+    scheduling: ThreadSchedulingContract = .default
   ) -> FreezeExecutionAdmissionOutcome {
     guard id != 0 else { return .invalidThread }
     guard !freeze.containsThread(id) else { return .inconsistentFreezeState }
     guard freeze.hasFreeSlot else { return .freezeCapacityExhausted }
     guard freeze.addThread(id, to: job, in: jobs) else { return .inconsistentFreezeState }
-    switch admitThread(id: id, contract: contract, runtime: runtime, jobs: &jobs, qos: qos) {
+    switch admitThread(
+      id: id, contract: contract, runtime: runtime, jobs: &jobs, qos: qos,
+      scheduling: scheduling
+    ) {
     case .admitted(let token):
       return .admitted(token)
     case .processTerminated:
@@ -118,6 +122,7 @@ extension ProcessExecutionLifecycle {
     jobs: inout JobTable,
     freeze: inout JobFreezeController,
     qos: UInt8 = 2,
+    scheduling: ThreadSchedulingContract = .default,
     memoryOwnsGuardedUserStack: (UInt64, UInt64, UInt64) -> Bool,
     memoryOwnsWritableControlBlock: (UInt64) -> Bool
   ) -> FreezeExecutionAdmissionOutcome {
@@ -126,7 +131,8 @@ extension ProcessExecutionLifecycle {
       memoryOwnsWritableControlBlock(contract.tcb)
     else { return .unownedMemory }
     return admitThreadWithFreeze(
-      id: id, contract: contract, runtime: runtime, jobs: &jobs, freeze: &freeze, qos: qos)
+      id: id, contract: contract, runtime: runtime, jobs: &jobs, freeze: &freeze, qos: qos,
+      scheduling: scheduling)
   }
 
   /// Accept direct kill authority while treating a member committed to a

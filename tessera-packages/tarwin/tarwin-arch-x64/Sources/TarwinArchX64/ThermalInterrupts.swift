@@ -25,7 +25,11 @@ public protocol X64ThermalInterruptRegisters {
   mutating func writeMSR(_ number: UInt32, _ value: UInt64)
 }
 
-/// CPUID.06H:EAX evidence for thermal interrupt registers.
+/// CPUID.06H evidence for thermal interrupt and status registers. The same
+/// leaf also enumerates the architectural extensions whose evidence or
+/// notification state lives in those registers: HWP performance-excursion
+/// reasons, HFI package notification and directed package thermal interrupt
+/// acknowledgement.
 public struct X64ThermalInterruptFeatures: Equatable, Sendable {
   /// Bit zero: digital thermal sensor facilities, including the core control.
   public let digitalThermalSensor: Bool
@@ -33,6 +37,16 @@ public struct X64ThermalInterruptFeatures: Equatable, Sendable {
   public let powerLimitNotification: Bool
   /// Bit six: package thermal management, including the package control.
   public let packageThermalManagement: Bool
+  /// Bit seven: hardware-controlled performance states. When present,
+  /// IA32_THERM_STATUS bits 15...12 carry current/cross-domain excursion
+  /// evidence rather than being reserved.
+  public let hardwareControlledPerformance: Bool
+  /// Bit 19: hardware feedback interface, including the package interrupt
+  /// enable and the package status update indication.
+  public let hardwareFeedbackInterface: Bool
+  /// Bit 24: directed package thermal interrupt, including the core interrupt
+  /// enable and the package status acknowledgement.
+  public let directedPackageThermalInterrupt: Bool
   /// CPUID.06H:EBX[3:0]: how many architectural thermal thresholds exist.
   public let thermalThresholdCount: UInt8
 
@@ -41,11 +55,17 @@ public struct X64ThermalInterruptFeatures: Equatable, Sendable {
     digitalThermalSensor: Bool,
     packageThermalManagement: Bool,
     powerLimitNotification: Bool = false,
+    hardwareControlledPerformance: Bool = false,
+    hardwareFeedbackInterface: Bool = false,
+    directedPackageThermalInterrupt: Bool = false,
     thermalThresholdCount: UInt8 = 0
   ) {
     self.digitalThermalSensor = digitalThermalSensor
     self.powerLimitNotification = powerLimitNotification
     self.packageThermalManagement = packageThermalManagement
+    self.hardwareControlledPerformance = hardwareControlledPerformance
+    self.hardwareFeedbackInterface = hardwareFeedbackInterface
+    self.directedPackageThermalInterrupt = directedPackageThermalInterrupt
     self.thermalThresholdCount = thermalThresholdCount
   }
 
@@ -54,6 +74,9 @@ public struct X64ThermalInterruptFeatures: Equatable, Sendable {
     digitalThermalSensor = leaf6EAX & 1 != 0
     powerLimitNotification = leaf6EAX & (1 << 4) != 0
     packageThermalManagement = leaf6EAX & (1 << 6) != 0
+    hardwareControlledPerformance = leaf6EAX & (1 << 7) != 0
+    hardwareFeedbackInterface = leaf6EAX & (1 << 19) != 0
+    directedPackageThermalInterrupt = leaf6EAX & (1 << 24) != 0
     thermalThresholdCount = UInt8(leaf6EBX & 0xf)
   }
 
@@ -65,6 +88,11 @@ public struct X64ThermalInterruptFeatures: Equatable, Sendable {
       digitalThermalSensor: digitalThermalSensor && other.digitalThermalSensor,
       packageThermalManagement: packageThermalManagement && other.packageThermalManagement,
       powerLimitNotification: powerLimitNotification && other.powerLimitNotification,
+      hardwareControlledPerformance:
+        hardwareControlledPerformance && other.hardwareControlledPerformance,
+      hardwareFeedbackInterface: hardwareFeedbackInterface && other.hardwareFeedbackInterface,
+      directedPackageThermalInterrupt:
+        directedPackageThermalInterrupt && other.directedPackageThermalInterrupt,
       thermalThresholdCount: min(thermalThresholdCount, other.thermalThresholdCount))
   }
 }
@@ -240,6 +268,14 @@ public func x64WriteThermalInterruptControl<R: X64ThermalInterruptRegisters>(
   guard !control.forceprEvent || register == .core else { return .invalidForRegister }
   guard !control.powerLimitNotification || features.powerLimitNotification
   else { return .unavailable }
+  if control.mechanismNotification {
+    switch register {
+    case .core:
+      guard features.directedPackageThermalInterrupt else { return .unavailable }
+    case .package:
+      guard features.hardwareFeedbackInterface else { return .unavailable }
+    }
+  }
   guard !control.threshold0.enabled || features.thermalThresholdCount >= 1,
     !control.threshold1.enabled || features.thermalThresholdCount >= 2
   else { return .unavailable }

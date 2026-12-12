@@ -641,3 +641,226 @@ extension EdgeOracleBenchmarks {
     XCTAssertEqual(accepted, iterations * 5)
   }
 }
+
+extension EdgeOracleBenchmarks {
+  func testMemoryAddressSpaceMutableEdgeBenchmark() {
+    let iterations = 300_000
+    let fragments = [MemoryRangeFragmentEvidence(size: 4096)]
+    let protect = MemoryProtectMutableEvidence(fragments: fragments)
+    let queryMapping = MemoryQueryMappingEvidence(
+      base: 0x4000, size: 4096, protection: .readWrite, options: 0,
+      objectKoid: 11, objectOffset: 0, committedBytes: 4096)
+    var accepted = 0
+    reportOracleBest("memoryAddressSpaceMutableEdges", iterations: iterations) {
+      for index in 0..<iterations {
+        switch index % 4 {
+        case 0:
+          if assessMemoryProtectWire(length: 4096, target: .read, evidence: protect).outcome
+            == .changed(revocation: .write)
+          {
+            accepted += 1
+          }
+        case 1:
+          if assessMemoryUnmapWire(
+            revocation: .completed,
+            transform: .transformed(removedMappings: 1, reservationSplit: false)).outcome
+            == .unmapped(removedMappings: 1, reservationSplit: false)
+          {
+            accepted += 1
+          }
+        case 2:
+          if assessMemoryReserveWire(
+            hint: 0x4000, placement: .fit(base: 0x8000, source: .hint), insertion: .inserted)
+            .outcome == .reserved(base: 0x8000, placement: .hint)
+          {
+            accepted += 1
+          }
+        default:
+          if assessMemoryQueryWire(space: .mapping(queryMapping), copy: .written).outcome
+            == .answered(.mapping(queryMapping))
+          {
+            accepted += 1
+          }
+        }
+      }
+    }
+    XCTAssertEqual(accepted, iterations * 5)
+  }
+}
+
+extension EdgeOracleBenchmarks {
+  func testMemoryObjectMutableEdgeBenchmark() {
+    let iterations = 300_000
+    let live = MemoryObjectResolutionEvidence.present(objectAlive: true, rights: 0xffff_ffff)
+    let create = MemoryObjectCreateEvidence(mint: .minted(handle: 41))
+    let resize = MemoryObjectResizeEvidence(resolution: live)
+    let slice = MemoryObjectSliceEvidence(resolution: live, mint: .minted(handle: 42))
+    let copy = MemoryObjectCopyEvidence(
+      resolution: live,
+      chunks: [MemoryObjectCopyChunkEvidence()])
+    var accepted = 0
+    reportOracleBest("memoryObjectMutableEdges", iterations: iterations) {
+      for index in 0..<iterations {
+        switch index % 5 {
+        case 0:
+          if assessMemoryObjectCreateWire(
+            contiguous: false, discardable: false, evidence: create).outcome
+            == .created(handle: 41)
+          {
+            accepted += 1
+          }
+        case 1:
+          if assessMemoryObjectResizeWire(shrinks: false, evidence: resize).outcome == .resized {
+            accepted += 1
+          }
+        case 2:
+          if assessMemoryObjectSliceWire(copyOnWrite: true, evidence: slice).outcome
+            == .sliced(handle: 42, rights: 0x7df, inheritedOptions: 0)
+          {
+            accepted += 1
+          }
+        case 3:
+          if assessMemoryObjectCopyWire(direction: .write, length: 512, evidence: copy).outcome
+            == .copied(byteCount: 512)
+          {
+            accepted += 1
+          }
+        default:
+          if assessMemoryObjectCopyWire(direction: .read, length: 512, evidence: copy).outcome
+            == .copied(byteCount: 512)
+          {
+            accepted += 1
+          }
+        }
+      }
+    }
+    XCTAssertEqual(accepted, iterations * 5)
+  }
+}
+
+extension EdgeOracleBenchmarks {
+  func testMemoryMapMutableEdgeBenchmark() {
+    let iterations = 300_000
+    let sharedFacts = MemoryMapWireFacts(
+      protection: .readWrite, fixed: false, privateCopy: false,
+      guardBelow: false, guardAbove: false, hugePages: false,
+      requiresReadRight: true, requiresWriteRight: true, requiresExecuteRight: false)
+    let privateFacts = MemoryMapWireFacts(
+      protection: .readWrite, fixed: false, privateCopy: true,
+      guardBelow: false, guardAbove: false, hugePages: false,
+      requiresReadRight: true, requiresWriteRight: false, requiresExecuteRight: false)
+    let rights: UInt64 = 0xffff_ffff
+    let memory = MemoryMapMutableEvidence.memory(
+      objectAlive: true, rights: rights, behavior: MemoryMapMemoryObjectEvidence())
+    let file = MemoryMapMutableEvidence.file(
+      rights: rights, behavior: MemoryMapFileEvidence())
+    var accepted = 0
+    reportOracleBest("memoryMapMutableEdges", iterations: iterations) {
+      for index in 0..<iterations {
+        switch index % 3 {
+        case 0:
+          if assessMemoryMapMutableWire(
+            facts: sharedFacts, objectOffset: 0, length: 4096, hint: 0x4000,
+            machinePageSize: 4096, evidence: memory).outcome
+            == .mapped(base: 0x8000, readRight: true, writeRight: true, executeRight: true)
+          {
+            accepted += 1
+          }
+        case 1:
+          if assessMemoryMapMutableWire(
+            facts: privateFacts, objectOffset: 0, length: 4096, hint: 0x4000,
+            machinePageSize: 4096, evidence: memory).outcome
+            == .mapped(base: 0x8000, readRight: true, writeRight: true, executeRight: true)
+          {
+            accepted += 1
+          }
+        default:
+          if assessMemoryMapMutableWire(
+            facts: sharedFacts, objectOffset: 0, length: 4096, hint: 0x4000,
+            machinePageSize: 4096, evidence: file).outcome
+            == .mapped(base: 0x8000, readRight: true, writeRight: true, executeRight: true)
+          {
+            accepted += 1
+          }
+        }
+      }
+    }
+    XCTAssertEqual(accepted, iterations * 5)
+  }
+}
+
+extension EdgeOracleBenchmarks {
+  func testMemoryCachePolicyMutableEdgeBenchmark() {
+    let iterations = 300_000
+    let sharedViews = (0..<64).map { _ in MemoryCachePolicySharedViewEvidence() }
+    let success = MemoryCachePolicyEvidence(
+      currentPolicy: .writeCombining,
+      sharedViews: sharedViews,
+      separationScan: .completed(sharedCopiesRequired: 2),
+      freeOrdinaryPages: 2)
+    let unchanged = MemoryCachePolicyEvidence(
+      currentPolicy: .uncached,
+      ownerFileBacked: true,
+      sharedViews: sharedViews)
+    let partial = MemoryCachePolicyEvidence(
+      currentPolicy: .writeCombining,
+      sharedViews: sharedViews,
+      separationScan: .completed(sharedCopiesRequired: 2),
+      freeOrdinaryPages: 2,
+      copyAllocation: .allocationFailed(completedCopies: 1))
+    var accepted = 0
+    reportOracleBest("memoryCachePolicyMutableEdges", iterations: iterations) {
+      for index in 0..<iterations {
+        switch index % 3 {
+        case 0:
+          if assessMemoryCachePolicyWire(policy: .uncached, evidence: success).outcome
+            == .applied(policy: .uncached)
+          {
+            accepted += 1
+          }
+        case 1:
+          if assessMemoryCachePolicyWire(policy: .uncached, evidence: unchanged).outcome
+            == .applied(policy: .uncached)
+          {
+            accepted += 1
+          }
+        default:
+          if assessMemoryCachePolicyWire(policy: .uncached, evidence: partial).damage
+            == .separatedCopyOnWriteFrames(1)
+          {
+            accepted += 1
+          }
+        }
+      }
+    }
+    XCTAssertEqual(accepted, iterations * 5)
+  }
+}
+
+extension EdgeOracleBenchmarks {
+  func testMemoryPurgeMutableEdgeBenchmark() {
+    let iterations = 500_000
+    let backed = MemoryPurgeEvidence(
+      object: .purgeable(backingPresent: true, contentsLost: true))
+    let empty = MemoryPurgeEvidence(
+      object: .purgeable(backingPresent: false, contentsLost: false))
+    var accepted = 0
+    reportOracleBest("memoryPurgeMutableEdges", iterations: iterations) {
+      for index in 0..<iterations {
+        if index & 1 == 0 {
+          if assessMemoryPurgeWire(direction: .lock, evidence: backed).outcome
+            == .locked(contentsSurvived: false)
+          {
+            accepted += 1
+          }
+        } else {
+          let plan = assessMemoryPurgeWire(direction: .unlock, evidence: empty)
+          if plan.outcome == .unlocked && !plan.volatileReclaimListed {
+            accepted += 1
+          }
+        }
+      }
+    }
+    XCTAssertEqual(accepted, iterations * 5)
+  }
+}

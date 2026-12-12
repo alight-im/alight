@@ -34,14 +34,24 @@ private let noThermalFeatures = X64ThermalInterruptFeatures(
 private let coreThermalFeatures = X64ThermalInterruptFeatures(
   digitalThermalSensor: true, packageThermalManagement: false, thermalThresholdCount: 2)
 private let bothThermalFeatures = X64ThermalInterruptFeatures(
-  digitalThermalSensor: true, packageThermalManagement: true, powerLimitNotification: true,
+  digitalThermalSensor: true,
+  packageThermalManagement: true,
+  powerLimitNotification: true,
+  hardwareControlledPerformance: true,
+  hardwareFeedbackInterface: true,
+  directedPackageThermalInterrupt: true,
   thermalThresholdCount: 2)
 
 @Test func thermalInterruptFeaturesDecodeCpuidAndIntersectExactly() {
-  let decoded = X64ThermalInterruptFeatures(leaf6EAX: 1 | (1 << 4) | (1 << 6), leaf6EBX: 2 | 0xf0)
+  let decoded = X64ThermalInterruptFeatures(
+    leaf6EAX: 1 | (1 << 4) | (1 << 6) | (1 << 7) | (1 << 19) | (1 << 24),
+    leaf6EBX: 2 | 0xf0)
   #expect(decoded.digitalThermalSensor)
   #expect(decoded.powerLimitNotification)
   #expect(decoded.packageThermalManagement)
+  #expect(decoded.hardwareControlledPerformance)
+  #expect(decoded.hardwareFeedbackInterface)
+  #expect(decoded.directedPackageThermalInterrupt)
   #expect(decoded.thermalThresholdCount == 2)
   #expect(!X64ThermalInterruptFeatures(leaf6EAX: 1, leaf6EBX: 2).packageThermalManagement)
   #expect(!X64ThermalInterruptFeatures(leaf6EAX: 1 << 6, leaf6EBX: 2).digitalThermalSensor)
@@ -178,6 +188,19 @@ private let bothThermalFeatures = X64ThermalInterruptFeatures(
   #expect(X64ThermalInterruptControl(msr: UInt64(1) << 25) == packageHfiNotification)
 
   var machine = ThermalMachine()
+  let packageWithoutHFI = X64ThermalInterruptFeatures(
+    digitalThermalSensor: true,
+    packageThermalManagement: true,
+    powerLimitNotification: true,
+    directedPackageThermalInterrupt: true,
+    thermalThresholdCount: 2)
+  #expect(
+    x64WriteThermalInterruptControl(
+      packageHfiNotification,
+      to: .package,
+      features: packageWithoutHFI,
+      registers: &machine) == .unavailable)
+  #expect(machine.writes.isEmpty)
   #expect(
     x64WriteThermalInterruptControl(
       packageHfiNotification,
@@ -185,6 +208,26 @@ private let bothThermalFeatures = X64ThermalInterruptFeatures(
       features: bothThermalFeatures,
       registers: &machine) == .written)
   #expect(machine.values[0x1b2] == UInt64(1) << 25)
+
+  #expect(
+    x64WriteThermalInterruptControl(
+      packageHfiNotification,
+      to: .core,
+      features: packageWithoutHFI,
+      registers: &machine) == .written)
+  #expect(machine.values[0x19b] == UInt64(1) << 25)
+  let coreWithoutDPTI = X64ThermalInterruptFeatures(
+    digitalThermalSensor: true,
+    packageThermalManagement: false,
+    powerLimitNotification: true,
+    hardwareFeedbackInterface: true,
+    thermalThresholdCount: 2)
+  #expect(
+    x64WriteThermalInterruptControl(
+      packageHfiNotification,
+      to: .core,
+      features: coreWithoutDPTI,
+      registers: &machine) == .unavailable)
 
   machine.values[0x1b2] = UInt64(1) << 24 | 2
   let decoded = try #require(

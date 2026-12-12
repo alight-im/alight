@@ -188,6 +188,11 @@ public func assessObjectInfoWire(
 }
 
 public enum MemoryIOWireIssue: Equatable, Sendable {
+  /// The object byte interval cannot be represented in the machine Int
+  /// geometry the memory object implementation uses. Production classifies
+  /// this fixed interval failure as OutOfRange before object lookup; object
+  /// bounds proper remain owner evidence.
+  case objectExtentNotRepresentable
   case invalidUserSpan(UserSpanRefusal)
 }
 
@@ -197,12 +202,19 @@ public enum MemoryIOWireAssessment: Equatable, Sendable {
 }
 
 /// The user-memory half of Memory.read and Memory.write. Direction does not
-/// change the wire-span rule: the object offset and object bounds are memory
-/// owner evidence, while the entire byte-address operand must be a user span.
-/// A zero byte count performs no access and is valid at any address.
+/// change the wire-span rule. The object interval itself first has to be
+/// representable in the machine Int geometry the production object calls use;
+/// object bounds are still memory-owner evidence rather than wire shape. The
+/// entire byte-address operand must then be a user span. A zero byte count
+/// performs no user access and is valid at any address, but it does not make
+/// an unrepresentable object interval representable.
 public func assessMemoryIOWire(
-  address: UInt64, byteCount: UInt64, userRange: Range<UInt64>
+  objectOffset: UInt64, address: UInt64, byteCount: UInt64, userRange: Range<UInt64>
 ) -> MemoryIOWireAssessment {
+  let machineMax = UInt64(Int.max)
+  guard objectOffset <= machineMax, byteCount <= machineMax,
+    objectOffset <= machineMax - byteCount
+  else { return .refused(.objectExtentNotRepresentable) }
   switch assessUserByteSpan(address: address, byteCount: byteCount, userRange: userRange) {
   case .valid, .zeroLengthNoAccess:
     return .valid(byteCount: byteCount)
@@ -222,7 +234,7 @@ public enum MemoryObjectWireIssue: Equatable, Sendable {
   case zeroSize
   case zeroLength
   case notWholePages(MemoryObjectWireField)
-  case extentWraps
+  case notMachineRepresentable(MemoryObjectWireField)
   case unknownCreateOptions(UInt64)
   case unknownSliceOptions(UInt64)
 }
@@ -247,6 +259,9 @@ public func assessMemoryCreateWire(
   }
   guard size != 0 else { return .refused(.zeroSize) }
   guard size % machinePageSize == 0 else { return .refused(.notWholePages(.size)) }
+  guard size / machinePageSize <= UInt64(Int.max) else {
+    return .refused(.notMachineRepresentable(.size))
+  }
   let unknown = options & ~UInt64(0x1f)
   guard unknown == 0 else { return .refused(.unknownCreateOptions(unknown)) }
   return .valid
@@ -261,6 +276,9 @@ public func assessMemoryResizeWire(
     return .refused(.invalidMachinePageSize(machinePageSize))
   }
   guard size % machinePageSize == 0 else { return .refused(.notWholePages(.size)) }
+  guard size / machinePageSize <= UInt64(Int.max) else {
+    return .refused(.notMachineRepresentable(.size))
+  }
   return .valid
 }
 
@@ -277,7 +295,8 @@ public func assessMemorySliceWire(
   guard length != 0 else { return .refused(.zeroLength) }
   guard offset % machinePageSize == 0 else { return .refused(.notWholePages(.offset)) }
   guard length % machinePageSize == 0 else { return .refused(.notWholePages(.length)) }
-  guard offset <= UInt64.max - length else { return .refused(.extentWraps) }
+  guard offset <= UInt64(Int.max) else { return .refused(.notMachineRepresentable(.offset)) }
+  guard length <= UInt64(Int.max) else { return .refused(.notMachineRepresentable(.length)) }
   let unknown = options & ~UInt64(1)
   guard unknown == 0 else { return .refused(.unknownSliceOptions(unknown)) }
   return .valid

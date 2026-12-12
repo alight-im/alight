@@ -21,7 +21,14 @@ private struct FeedbackMachine: X64HardwareFeedbackRegisters {
 
   mutating func writeMSR(_ number: UInt32, _ value: UInt64) {
     writes.append((msr: number, value: value))
-    if !deaf.contains(number) { values[number] = value }
+    guard !deaf.contains(number) else { return }
+    if number == X64HardwareFeedbackMSR.packageThermalStatus {
+      let sticky = UInt64(0x0600_0aaa)
+      let before = values[number] ?? 0
+      values[number] = (before & ~sticky) | ((before & value) & sticky)
+    } else {
+      values[number] = value
+    }
   }
 }
 
@@ -33,6 +40,12 @@ private let threadDirectorFeatures = X64HardwareFeedbackFeatures(
   hardwareFeedbackInterface: false, threadDirector: true)
 private let hfiAndThreadDirectorFeatures = X64HardwareFeedbackFeatures(
   hardwareFeedbackInterface: true, threadDirector: true)
+private let hfiThermalFeatures = X64ThermalInterruptFeatures(
+  digitalThermalSensor: true,
+  packageThermalManagement: true,
+  powerLimitNotification: true,
+  hardwareFeedbackInterface: true,
+  thermalThresholdCount: 2)
 
 @Test func hardwareFeedbackFeaturesDecodeExactlyAndIntersectMachineWide() {
   let both = X64HardwareFeedbackFeatures(leaf6EAX: 1 << 19 | 1 << 23)
@@ -291,27 +304,56 @@ private let hfiAndThreadDirectorFeatures = X64HardwareFeedbackFeatures(
   #expect(x64ReadHardwareFeedbackUpdatePending(features: absentFeedbackFeatures, registers: &machine) == nil)
   #expect(machine.reads.isEmpty)
   #expect(
-    x64ClearHardwareFeedbackUpdatePending(features: absentFeedbackFeatures, registers: &machine)
+    x64ClearHardwareFeedbackUpdatePending(
+      features: absentFeedbackFeatures, thermalFeatures: hfiThermalFeatures, registers: &machine)
       == .unavailable)
   #expect(machine.writes.isEmpty)
 
   #expect(x64ReadHardwareFeedbackUpdatePending(features: hfiFeatures, registers: &machine) == true)
   #expect(
-    x64ClearHardwareFeedbackUpdatePending(features: hfiFeatures, registers: &machine) == .cleared)
+    x64ClearHardwareFeedbackUpdatePending(
+      features: hfiFeatures, thermalFeatures: hfiThermalFeatures, registers: &machine) == .cleared)
   #expect(machine.values[X64HardwareFeedbackMSR.packageThermalStatus] == 0x55)
   #expect(machine.writes.count == 1)
-  #expect(machine.writes[0].value == 0x55)
+  #expect(machine.writes[0].value == 0xaaa)
   #expect(x64ReadHardwareFeedbackUpdatePending(features: hfiFeatures, registers: &machine) == false)
   #expect(
-    x64ClearHardwareFeedbackUpdatePending(features: hfiFeatures, registers: &machine)
+    x64ClearHardwareFeedbackUpdatePending(
+      features: hfiFeatures, thermalFeatures: hfiThermalFeatures, registers: &machine)
       == .alreadyClear)
   #expect(machine.writes.count == 1)
+
+  let hfiOnlyThermalFeatures = X64ThermalInterruptFeatures(
+    digitalThermalSensor: false,
+    packageThermalManagement: false,
+    hardwareFeedbackInterface: true,
+    thermalThresholdCount: 0)
+  var hfiOnly = FeedbackMachine(reset: [
+    X64HardwareFeedbackMSR.packageThermalStatus: UInt64(1) << 26
+  ])
+  #expect(
+    x64ClearHardwareFeedbackUpdatePending(
+      features: hfiFeatures, thermalFeatures: hfiOnlyThermalFeatures, registers: &hfiOnly)
+      == .cleared)
+  #expect(hfiOnly.writes.last?.value == 0)
+  #expect(hfiOnly.values[X64HardwareFeedbackMSR.packageThermalStatus] == 0)
+
+  var unimplementedPackageEvidence = FeedbackMachine(reset: [
+    X64HardwareFeedbackMSR.packageThermalStatus: (UInt64(1) << 26) | 1
+  ])
+  #expect(
+    x64ClearHardwareFeedbackUpdatePending(
+      features: hfiFeatures,
+      thermalFeatures: hfiOnlyThermalFeatures,
+      registers: &unimplementedPackageEvidence) == .malformed)
+  #expect(unimplementedPackageEvidence.writes.isEmpty)
 
   var deaf = FeedbackMachine(
     reset: [X64HardwareFeedbackMSR.packageThermalStatus: UInt64(1) << 26],
     deaf: [X64HardwareFeedbackMSR.packageThermalStatus])
   #expect(
-    x64ClearHardwareFeedbackUpdatePending(features: hfiFeatures, registers: &deaf)
+    x64ClearHardwareFeedbackUpdatePending(
+      features: hfiFeatures, thermalFeatures: hfiThermalFeatures, registers: &deaf)
       == .publicationFailed)
 }
 

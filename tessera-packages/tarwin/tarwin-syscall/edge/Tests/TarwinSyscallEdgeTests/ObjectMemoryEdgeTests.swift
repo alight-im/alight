@@ -107,20 +107,39 @@ final class ObjectMemoryEdgeTests: XCTestCase {
 
   func testMemoryIOWireUsesWholeByteUserSpan() {
     XCTAssertEqual(
-      assessMemoryIOWire(address: 0x1f00, byteCount: 0x100, userRange: 0x1000..<0x2000),
+      assessMemoryIOWire(objectOffset: 0, address: 0x1f00, byteCount: 0x100, userRange: 0x1000..<0x2000),
       .valid(byteCount: 0x100))
     XCTAssertEqual(
-      assessMemoryIOWire(address: .max, byteCount: 0, userRange: 0x1000..<0x2000),
+      assessMemoryIOWire(objectOffset: 0, address: .max, byteCount: 0, userRange: 0x1000..<0x2000),
       .valid(byteCount: 0))
     XCTAssertEqual(
-      assessMemoryIOWire(address: 0xfff, byteCount: 1, userRange: 0x1000..<0x2000),
+      assessMemoryIOWire(objectOffset: 0, address: 0xfff, byteCount: 1, userRange: 0x1000..<0x2000),
       .refused(.invalidUserSpan(.belowUserRange)))
     XCTAssertEqual(
-      assessMemoryIOWire(address: 0x1fff, byteCount: 2, userRange: 0x1000..<0x2000),
+      assessMemoryIOWire(objectOffset: 0, address: 0x1fff, byteCount: 2, userRange: 0x1000..<0x2000),
       .refused(.invalidUserSpan(.extendsBeyondUserEnd)))
     XCTAssertEqual(
-      assessMemoryIOWire(address: .max, byteCount: 2, userRange: 0x1000..<0x2000),
+      assessMemoryIOWire(objectOffset: 0, address: .max, byteCount: 2, userRange: 0x1000..<0x2000),
       .refused(.invalidUserSpan(.startsAtOrAboveUserEnd)))
+  }
+
+  func testMemoryIOWireRejectsUnrepresentableObjectIntervalBeforeUserAccess() {
+    let machineEdge = UInt64(Int.max) + 1
+    XCTAssertEqual(
+      assessMemoryIOWire(
+        objectOffset: machineEdge, address: 0x1f00, byteCount: 0,
+        userRange: 0x1000..<0x2000),
+      .refused(.objectExtentNotRepresentable))
+    XCTAssertEqual(
+      assessMemoryIOWire(
+        objectOffset: UInt64(Int.max) - 7, address: 0x1f00, byteCount: 8,
+        userRange: 0x1000..<0x2000),
+      .refused(.objectExtentNotRepresentable))
+    XCTAssertEqual(
+      assessMemoryIOWire(
+        objectOffset: UInt64(Int.max) - 8, address: 0x1f00, byteCount: 8,
+        userRange: 0x1000..<0x2000),
+      .valid(byteCount: 8))
   }
 
   func testMemoryCreateWireIsExactWholePagesAndOptions() {
@@ -159,11 +178,23 @@ final class ObjectMemoryEdgeTests: XCTestCase {
       assessMemorySliceWire(offset: 0, length: 1, options: 0, machinePageSize: 4096),
       .refused(.notWholePages(.length)))
     XCTAssertEqual(
-      assessMemorySliceWire(
-        offset: UInt64.max - 4095, length: 4096, options: 0, machinePageSize: 4096),
-      .refused(.extentWraps))
-    XCTAssertEqual(
       assessMemorySliceWire(offset: 0, length: 4096, options: 2, machinePageSize: 4096),
       .refused(.unknownSliceOptions(2)))
+
+    let unrepresentableWholePages = UInt64(Int.max) + 1
+    XCTAssertEqual(
+      assessMemoryCreateWire(size: unrepresentableWholePages, options: 0, machinePageSize: 4096),
+      .refused(.notMachineRepresentable(.size)))
+    XCTAssertEqual(
+      assessMemoryResizeWire(size: unrepresentableWholePages, machinePageSize: 4096),
+      .refused(.notMachineRepresentable(.size)))
+    XCTAssertEqual(
+      assessMemorySliceWire(
+        offset: unrepresentableWholePages, length: 4096, options: 0, machinePageSize: 4096),
+      .refused(.notMachineRepresentable(.offset)))
+    XCTAssertEqual(
+      assessMemorySliceWire(
+        offset: 0, length: unrepresentableWholePages, options: 0, machinePageSize: 4096),
+      .refused(.notMachineRepresentable(.length)))
   }
 }

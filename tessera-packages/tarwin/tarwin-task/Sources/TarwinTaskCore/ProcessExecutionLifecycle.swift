@@ -697,7 +697,8 @@ public struct ProcessExecutionLifecycle: ~Copyable {
     contract: ThreadCreateContract,
     runtime: ThreadRuntimeState,
     jobs: inout JobTable,
-    qos: UInt8 = 2
+    qos: UInt8 = 2,
+    scheduling: ThreadSchedulingContract = .default
   ) -> ProcessExecutionAdmissionOutcome {
     guard termination.canCreateThread else { return .processTerminated }
     guard contract.isa == launch.isa, runtime.isa == launch.isa,
@@ -716,7 +717,9 @@ public struct ProcessExecutionLifecycle: ~Copyable {
       return .jobLimitExceeded
     }
     guard termination.threadCreated() else { return .processTerminated }
-    switch threads.admit(id: id, contract: contract, runtime: runtime, qos: qos) {
+    switch threads.admit(
+      id: id, contract: contract, runtime: runtime, qos: qos, scheduling: scheduling
+    ) {
     case .admitted(let token):
       return .admitted(token)
     case .invalidThread:
@@ -753,6 +756,7 @@ public struct ProcessExecutionLifecycle: ~Copyable {
     runtime: ThreadRuntimeState,
     jobs: inout JobTable,
     qos: UInt8 = 2,
+    scheduling: ThreadSchedulingContract = .default,
     memoryOwnsGuardedUserStack: (UInt64, UInt64, UInt64) -> Bool,
     memoryOwnsWritableControlBlock: (UInt64) -> Bool
   ) -> ProcessExecutionAdmissionOutcome {
@@ -761,7 +765,8 @@ public struct ProcessExecutionLifecycle: ~Copyable {
       memoryOwnsWritableControlBlock(contract.tcb)
     else { return .unownedMemory }
     return admitThread(
-      id: id, contract: contract, runtime: runtime, jobs: &jobs, qos: qos)
+      id: id, contract: contract, runtime: runtime, jobs: &jobs, qos: qos,
+      scheduling: scheduling)
   }
 
   /// Atomically admit and start one user-memory-backed thread after the same
@@ -775,6 +780,7 @@ public struct ProcessExecutionLifecycle: ~Copyable {
     runtime: ThreadRuntimeState,
     jobs: inout JobTable,
     qos: UInt8 = 2,
+    scheduling: ThreadSchedulingContract = .default,
     cpuIsaFeatures: UInt64 = 0,
     memoryOwnsGuardedUserStack: (UInt64, UInt64, UInt64) -> Bool,
     memoryOwnsWritableControlBlock: (UInt64) -> Bool,
@@ -787,7 +793,7 @@ public struct ProcessExecutionLifecycle: ~Copyable {
     else { return .unownedMemory }
     return spawnThread(
       id: id, contract: contract, runtime: runtime, jobs: &jobs, qos: qos,
-      cpuIsaFeatures: cpuIsaFeatures,
+      scheduling: scheduling, cpuIsaFeatures: cpuIsaFeatures,
       publishBeforeStart: publishBeforeStart,
       withdrawPublication: withdrawPublication)
   }
@@ -816,12 +822,16 @@ public struct ProcessExecutionLifecycle: ~Copyable {
     runtime: ThreadRuntimeState,
     jobs: inout JobTable,
     qos: UInt8 = 2,
+    scheduling: ThreadSchedulingContract = .default,
     cpuIsaFeatures: UInt64 = 0,
     publishBeforeStart: (ThreadExecutionToken) -> Bool = { _ in true },
     withdrawPublication: (ThreadExecutionToken) -> Void = { _ in }
   ) -> ProcessExecutionSpawnOutcome {
     let token: ThreadExecutionToken
-    switch admitThread(id: id, contract: contract, runtime: runtime, jobs: &jobs, qos: qos) {
+    switch admitThread(
+      id: id, contract: contract, runtime: runtime, jobs: &jobs, qos: qos,
+      scheduling: scheduling
+    ) {
     case .admitted(let admitted):
       token = admitted
     case .processTerminated: return .processTerminated
@@ -890,6 +900,10 @@ public struct ProcessExecutionLifecycle: ~Copyable {
       let runtime = ThreadRuntimeState(
         isa: options.isa, tcb: contract.tcb, availableUnits: availableUnits)
     else { return .invalidThread }
+    // The version-one wire options carry no priority or slice fields, so the
+    // fused fast path admits with the section 12.2 default scheduling
+    // contract; a creation-time replacement remains available through the
+    // explicit-contract spawn entry points.
     return spawnThread(
       id: id, contract: contract, runtime: runtime, jobs: &jobs,
       qos: options.qos, cpuIsaFeatures: cpuIsaFeatures,

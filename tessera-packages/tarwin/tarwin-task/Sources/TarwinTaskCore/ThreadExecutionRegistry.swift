@@ -556,9 +556,14 @@ public struct ProcessThreadRegistry: ~Copyable {
   /// the default LibTessera class when the create options inherit one. Job
   /// ceiling and realtime entitlement decisions happen before this edge in
   /// their owning layers, while the registry owns exact later observation.
+  /// `scheduling` is the section 12.2 rule 2 creation-time relative priority
+  /// and requested slice. Its type is validated by construction, so out-of
+  /// range scalar input is refused before this edge rather than inside it;
+  /// callers whose creation input does not name either value pass the default
+  /// of priority zero with a 3 ms request.
   public mutating func admit(
     id: UInt64, contract: ThreadCreateContract, runtime: ThreadRuntimeState,
-    qos: UInt8 = 2
+    qos: UInt8 = 2, scheduling: ThreadSchedulingContract = .default
   ) -> ThreadAdmissionOutcome {
     guard id != 0 else { return .invalidThread }
     guard qos <= 5 else { return .invalidQoS }
@@ -575,7 +580,7 @@ public struct ProcessThreadRegistry: ~Copyable {
     slots[slot].blocked = false
     slots[slot].requestedQoS = qos
     slots[slot].cpuTime = 0
-    slots[slot].scheduling = .default
+    slots[slot].scheduling = scheduling
     slots[slot].realtime = nil
     // Admission is the birth edge of a new execution generation. Even though
     // normal retirement zeroes the slot, lane identity must be initialized

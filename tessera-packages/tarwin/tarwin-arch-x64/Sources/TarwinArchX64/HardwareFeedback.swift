@@ -33,7 +33,7 @@ public enum X64HardwareFeedbackMSR {
 /// The live implementation is owned by kernel composition and is never exposed
 /// to a process; package operations must execute on a processor of the package
 /// whose HFI instance they control.
-public protocol X64HardwareFeedbackRegisters {
+public protocol X64HardwareFeedbackRegisters: X64ThermalStatusRegisters {
   @_semantics("tarwin.context.any")
   mutating func readMSR(_ number: UInt32) -> UInt64
   @_semantics("tarwin.context.any")
@@ -392,28 +392,42 @@ public enum X64HardwareFeedbackUpdateClearOutcome: Equatable, Sendable {
   case alreadyClear
   case cleared
   case unavailable
+  case malformed
   case publicationFailed
 }
 
 /// Clear IA32_PACKAGE_THERM_STATUS bit 26 without clearing any other sticky
 /// thermal status bit. The MSR uses write-zero-to-clear sticky semantics, so
-/// the operation reads the current image, changes only the HFI bit to zero
-/// and writes the otherwise unchanged image back. Once the bit is clear,
-/// hardware may publish another table update; consuming a notification is
-/// therefore an explicit composition step, not an automatic side effect of
-/// draining.
+/// copying a sampled image back would erase an unrelated indication latched
+/// after that sample. The operation therefore writes one to every enumerated
+/// unselected sticky position and zero to the HFI position. The caller supplies
+/// the machine's exact thermal CPUID shape because that shape decides which
+/// sticky positions may be written as one. HFI itself admits the package
+/// status MSR's update indication even when package thermal management is not
+/// enumerated, so this operation does not require that independent facility.
+/// Once the bit is clear, hardware may
+/// publish another table update; consuming a notification is therefore an
+/// explicit composition step, not an automatic side effect of draining.
 @_semantics("tarwin.context.any")
 public func x64ClearHardwareFeedbackUpdatePending<R: X64HardwareFeedbackRegisters>(
   features: X64HardwareFeedbackFeatures,
+  thermalFeatures: X64ThermalInterruptFeatures,
   registers: inout R
 ) -> X64HardwareFeedbackUpdateClearOutcome {
-  guard features.hardwareFeedbackInterface else { return .unavailable }
+  guard features.hardwareFeedbackInterface, thermalFeatures.hardwareFeedbackInterface
+  else { return .unavailable }
   let msr = X64HardwareFeedbackMSR.packageThermalStatus
   let before = registers.readMSR(msr)
+  guard let status = X64PackageThermalStatus(msr: before), status.validUnder(thermalFeatures)
+  else { return .malformed }
   let updateBit = UInt64(1) << 26
   guard before & updateBit != 0 else { return .alreadyClear }
-  registers.writeMSR(msr, before & ~updateBit)
-  return registers.readMSR(msr) & updateBit == 0 ? .cleared : .publicationFailed
+  let publication = x64PackageThermalStickyMask(features: thermalFeatures) & ~updateBit
+  let preserved = before & publication
+  registers.writeMSR(msr, publication)
+  let after = registers.readMSR(msr)
+  return after & updateBit == 0 && after & preserved == preserved
+    ? .cleared : .publicationFailed
 }
 
 /// How a bounded HFI update drain ended. The acknowledgement is
