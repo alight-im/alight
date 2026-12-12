@@ -513,6 +513,17 @@ public struct AddressQueue: ~Copyable {
     }
   }
 
+  /// Exact upfront validation of the key every physical-address wake and
+  /// object-signal publication performs. Wake keys are always validated at
+  /// the 32-bit width because `Sync.wake` takes only an address, so a
+  /// composition that must know whether publication can be refused before
+  /// committing unrelated work can ask exactly the question the publication
+  /// edge will ask, without entering a bucket gate or mutating queue state.
+  @_semantics("tarwin.context.any")
+  public func validWakeKey(_ key: WaitAddress) -> Bool {
+    key.valid(pageBytes, 4)
+  }
+
   @_semantics("tarwin.context.any")
   public func wake(
     pause: () -> Void = {},

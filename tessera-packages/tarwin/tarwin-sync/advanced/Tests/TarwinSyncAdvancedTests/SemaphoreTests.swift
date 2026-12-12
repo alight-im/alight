@@ -631,4 +631,127 @@ final class SemaphoreTests: XCTestCase {
     XCTAssertEqual(fixture.semaphore.permitCount(), 1)
     XCTAssertEqual(fixture.semaphore.queuedCount(), 0)
   }
+
+  /// A scoped permit publication pairs the body result with exact batch
+  /// evidence on normal return. The body runs before publication, direct
+  /// FIFO grants reach the scheduler machine inside the publication edge,
+  /// and only the unclaimed remainder becomes free storage.
+  func testScopedSignalReturnsEvidenceAndDirectFifoGrants() throws {
+    let fixture = try XCTUnwrap(SemaphoreFixture(capacity: 4, initial: 0, maximum: 4))
+    var machine = SemaphoreMachine()
+    for thread in UInt64(1)...UInt64(2) {
+      guard case .queued = fixture.semaphore.wait(thread: thread, context: 100 + thread) else {
+        return XCTFail("waiter \(thread) did not queue")
+      }
+    }
+
+    // The machine is a class: a second reference is the same object without
+    // overlapping the inout access the publication edge uses.
+    let machineRead = machine
+    let result: BlockingScopedSemaphoreSignalResult<Int> =
+      fixture.semaphore.withSignalBlocking(count: 3, machine: &machine) {
+        XCTAssertEqual(fixture.semaphore.permitCount(), 0)
+        XCTAssertTrue(machineRead.wakes.isEmpty)
+        return 17
+      }
+    guard case .signaled(let value, grants: let grants, freePermits: let freePermits) = consume result
+    else {
+      return XCTFail("scoped semaphore signal did not preserve publication evidence")
+    }
+    XCTAssertEqual(value, 17)
+    XCTAssertEqual(grants, 2)
+    XCTAssertEqual(freePermits, 1)
+    XCTAssertEqual(machine.wakes.map(\.thread), [1, 2])
+    XCTAssertEqual(machine.wakes.map(\.context), [101, 102])
+    XCTAssertEqual(fixture.semaphore.permitCount(), 1)
+    XCTAssertEqual(fixture.semaphore.queuedCount(), 0)
+  }
+
+  /// A throwing scoped producer still publishes its complete batch before
+  /// the error escapes; a later scope observes the published free permits
+  /// rather than any hidden compensation.
+  func testScopedSignalPublishesAcrossThrow() throws {
+    let fixture = try XCTUnwrap(SemaphoreFixture(capacity: 2, initial: 0, maximum: 4))
+    var machine = SemaphoreMachine()
+
+    var bodyRuns = 0
+    do {
+      let throwing: BlockingScopedSemaphoreSignalResult<Int> =
+        try fixture.semaphore.withSignalBlocking(count: 2, machine: &machine) { () -> Int in
+          bodyRuns += 1
+          throw ScopedPermitFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped semaphore signal returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedPermitFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(fixture.semaphore.permitCount(), 2)
+    XCTAssertTrue(machine.wakes.isEmpty)
+  }
+
+  /// Capacity refusal carries the body result because the work happened even
+  /// though the complete batch was refused without mutation; a zero count is
+  /// upfront invalid input that runs no body.
+  func testScopedSignalAtMaximumCarriesBodyAndZeroCountRunsNoBody() throws {
+    let fixture = try XCTUnwrap(SemaphoreFixture(capacity: 2, initial: 3, maximum: 4))
+    var machine = SemaphoreMachine()
+
+    let overflow: BlockingScopedSemaphoreSignalResult<Int> =
+      fixture.semaphore.withSignalBlocking(count: 2, machine: &machine) { 9 }
+    guard case .atMaximum(let value) = consume overflow else {
+      return XCTFail("over-capacity scoped signal did not carry its body result")
+    }
+    XCTAssertEqual(value, 9)
+    // Nothing was granted or published: the batch validation is atomic.
+    XCTAssertEqual(fixture.semaphore.permitCount(), 3)
+    XCTAssertTrue(machine.wakes.isEmpty)
+
+    var bodyRuns = 0
+    let invalid: BlockingScopedSemaphoreSignalResult<Int> =
+      fixture.semaphore.withSignalBlocking(count: 0, machine: &machine) {
+        bodyRuns += 1
+        return 1
+      }
+    guard case .invalid = consume invalid else {
+      return XCTFail("zero-count scoped signal was not refused")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertEqual(fixture.semaphore.permitCount(), 3)
+  }
+
+  /// The interrupt-safe scoped signal keeps the body outside the architecture
+  /// mask and uses one mask/restore pair for the complete state-gate
+  /// publication edge, including direct FIFO transfer forwarding.
+  func testScopedSignalInterruptsMasksStateGateOnly() throws {
+    let fixture = try XCTUnwrap(SemaphoreFixture(capacity: 2, initial: 0, maximum: 4))
+    var machine = SemaphoreMachine()
+    guard case .queued = fixture.semaphore.wait(thread: 1, context: 101) else {
+      return XCTFail("waiter did not queue")
+    }
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 41
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    let result: BlockingScopedSemaphoreSignalResult<Int> =
+      fixture.semaphore.withSignalBlockingInterrupts(
+        count: 1, machine: &machine, mask: mask, restore: restore
+      ) {
+        XCTAssertTrue(events.isEmpty)
+        return 6
+      }
+    guard case .signaled(let value, grants: 1, freePermits: 0) = consume result else {
+      return XCTFail("masked scoped semaphore signal did not preserve grant evidence")
+    }
+    XCTAssertEqual(value, 6)
+    XCTAssertEqual(events, ["mask", "restore:41"])
+    XCTAssertEqual(machine.wakes.map(\.thread), [1])
+    XCTAssertEqual(fixture.semaphore.queuedCount(), 0)
+  }
 }

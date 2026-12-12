@@ -4,6 +4,8 @@ import XCTest
 
 @testable import TarwinSyncAdvanced
 
+private struct ScopedUnparkFailure: Error {}
+
 private final class ParkerRig: @unchecked Sendable {
   let sleepers: UnsafeMutableBufferPointer<EdgeWaitSleeper>
   let head: UnsafeMutablePointer<Int>
@@ -560,5 +562,154 @@ final class ThreadParkerTests: XCTestCase {
     XCTAssertEqual(rig.parker.pointee.park(thread: 0, context: 1), .invalid)
     XCTAssertEqual(rig.parker.pointee.park(thread: 1, context: 0), .invalid)
     XCTAssertEqual(rig.parker.pointee.queuedCount(), 0)
+  }
+
+  /// A scoped unpark pairs the body result with exact publication evidence
+  /// on normal return. The body runs before publication, and a queued owner's
+  /// exact ticket evidence reaches the scheduler machine before the scoped
+  /// result escapes.
+  func testScopedUnparkReturnsOutcomeAndForwardsExactTicketWake() throws {
+    let rig = ParkerRig()
+    var machine = ThreadParkerMachine()
+    let ticket = try XCTUnwrap(queuedTicket(rig.parker.pointee.park(thread: 7, context: 8)))
+
+    let result: BlockingScopedUnparkResult<Int> =
+      rig.parker.pointee.withUnparkBlocking(machine: &machine) {
+        XCTAssertFalse(rig.parker.pointee.hasToken())
+        XCTAssertEqual(rig.parker.pointee.queuedCount(), 1)
+        return 41
+      }
+    guard case .unparked(let value, outcome: let outcome) = consume result else {
+      return XCTFail("scoped unpark did not preserve publication evidence")
+    }
+    XCTAssertEqual(value, 41)
+    XCTAssertFalse(outcome.tokenWasPresent)
+    XCTAssertEqual(outcome.woken, 1)
+    XCTAssertEqual(machine.wakes.map(\.ticket), [ticket])
+    XCTAssertEqual(machine.wakes.map(\.thread), [7])
+    XCTAssertEqual(machine.wakes.map(\.context), [8])
+    XCTAssertTrue(rig.parker.pointee.hasToken())
+    let consumption = rig.parker.pointee.consumeWake(ticket)
+    XCTAssertTrue(consumption.tokenConsumed)
+    XCTAssertFalse(rig.parker.pointee.hasToken())
+  }
+
+  /// A scoped unpark with no queued owner still publishes its token, which
+  /// the owner's next park consumes without sleeping. A second scoped unpark
+  /// before that park reports exact coalescing evidence rather than a second
+  /// token.
+  func testScopedUnparkPublishesTokenForNextParkAndCoalescingIsExact() throws {
+    let rig = ParkerRig()
+    var machine = ThreadParkerMachine()
+
+    let first: BlockingScopedUnparkResult<Int> =
+      rig.parker.pointee.withUnparkBlocking(machine: &machine) { 5 }
+    guard case .unparked(_, outcome: let firstOutcome) = consume first else {
+      return XCTFail("first scoped unpark lost its evidence")
+    }
+    XCTAssertFalse(firstOutcome.tokenWasPresent)
+    XCTAssertEqual(firstOutcome.woken, 0)
+    XCTAssertTrue(machine.wakes.isEmpty)
+
+    let second: BlockingScopedUnparkResult<Int> =
+      rig.parker.pointee.withUnparkBlocking(machine: &machine) { 6 }
+    guard case .unparked(let secondValue, outcome: let secondOutcome) = consume second else {
+      return XCTFail("second scoped unpark lost its evidence")
+    }
+    XCTAssertEqual(secondValue, 6)
+    XCTAssertTrue(secondOutcome.tokenWasPresent)
+    XCTAssertEqual(secondOutcome.woken, 0)
+
+    XCTAssertEqual(rig.parker.pointee.park(thread: 7, context: 8), .notified)
+    XCTAssertFalse(rig.parker.pointee.hasToken())
+    XCTAssertNotNil(queuedTicket(rig.parker.pointee.park(thread: 7, context: 8)))
+  }
+
+  /// A throwing scoped producer still publishes its unpark token before the
+  /// error escapes: the parked owner is woken through the scheduler machine
+  /// exactly as on the success path, and no result exists.
+  func testScopedUnparkPublishesAcrossThrow() throws {
+    let rig = ParkerRig()
+    var machine = ThreadParkerMachine()
+    let ticket = try XCTUnwrap(queuedTicket(rig.parker.pointee.park(thread: 7, context: 8)))
+
+    var bodyRuns = 0
+    do {
+      let throwing: BlockingScopedUnparkResult<Int> =
+        try rig.parker.pointee.withUnparkBlocking(machine: &machine) { () -> Int in
+          bodyRuns += 1
+          throw ScopedUnparkFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped unpark returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedUnparkFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(machine.wakes.map(\.ticket), [ticket])
+    XCTAssertTrue(rig.parker.pointee.hasToken())
+
+    // The deferred publication is a real unpark: owner-side consumption finds
+    // exactly one token, and the successor park queues normally.
+    let consumption = rig.parker.pointee.consumeWake(ticket)
+    XCTAssertTrue(consumption.tokenConsumed)
+    XCTAssertFalse(rig.parker.pointee.hasToken())
+    XCTAssertNotNil(queuedTicket(rig.parker.pointee.park(thread: 7, context: 8)))
+  }
+
+  /// The interrupt-safe scoped unpark keeps the body outside the architecture
+  /// mask and uses one mask/restore pair for the deferred publication's
+  /// queue-gated wake. The throwing path uses the same masked publication
+  /// edge before its error escapes.
+  func testScopedUnparkInterruptsMasksPublicationOnly() throws {
+    let rig = ParkerRig()
+    var machine = ThreadParkerMachine()
+    let ticket = try XCTUnwrap(queuedTicket(rig.parker.pointee.park(thread: 7, context: 8)))
+    var events: [String] = []
+    machine.onWake = { _, _ in events.append("machine") }
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 77
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    let result: BlockingScopedUnparkResult<Int> =
+      rig.parker.pointee.withUnparkBlockingInterrupts(
+        machine: &machine, mask: mask, restore: restore
+      ) {
+        XCTAssertTrue(events.isEmpty)
+        return 12
+      }
+    guard case .unparked(let value, outcome: let outcome) = consume result else {
+      return XCTFail("masked scoped unpark did not preserve publication evidence")
+    }
+    XCTAssertEqual(value, 12)
+    XCTAssertEqual(outcome.woken, 1)
+    XCTAssertEqual(events, ["mask", "machine", "restore:77"])
+    XCTAssertEqual(machine.wakes.map(\.ticket), [ticket])
+
+    events.removeAll()
+    machine.onWake = nil
+    _ = rig.parker.pointee.consumeWake(ticket)
+    do {
+      let throwing: BlockingScopedUnparkResult<Void> =
+        try rig.parker.pointee.withUnparkBlockingInterrupts(
+          machine: &machine, mask: mask, restore: restore
+        ) {
+          XCTAssertTrue(events.isEmpty)
+          throw ScopedUnparkFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing masked scoped unpark returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedUnparkFailure)
+    }
+    // No owner is queued now, but the deferred publication still enters the
+    // same masked queue-gated wake edge; only the scheduler forwarding is
+    // absent. The body itself remained unmasked.
+    XCTAssertEqual(events, ["mask", "restore:77"])
+    XCTAssertTrue(rig.parker.pointee.hasToken())
   }
 }

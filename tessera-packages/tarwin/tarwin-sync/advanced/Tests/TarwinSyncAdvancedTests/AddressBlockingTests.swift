@@ -3,6 +3,8 @@ import XCTest
 @testable import TarwinSync
 @testable import TarwinSyncAdvanced
 
+private struct ScopedAddressWakeFailure: Error {}
+
 private final class AddressBlockingFixture: @unchecked Sendable {
   let buckets: UnsafeMutableBufferPointer<AddressBucket>
   let sleepers: UnsafeMutableBufferPointer<AddressSleeper>
@@ -215,5 +217,180 @@ final class AddressBlockingTests: XCTestCase {
     XCTAssertEqual(from, source)
     XCTAssertEqual(to, target)
     XCTAssertEqual(ticket, machine.parks[0])
+  }
+  /// A scoped address wake pairs the body result with exact woken-count
+  /// evidence on normal return. The body runs before publication, and the
+  /// queued waiter's exact ready edge reaches the scheduler machine inside
+  /// the publication's bucket critical section before the scoped result
+  /// escapes.
+  func testScopedWakeReturnsEvidenceAndPublishesAfterBody() throws {
+    let fixture = try XCTUnwrap(AddressBlockingFixture())
+    var machine = AddressBlockingTestMachine()
+    let key = WaitAddress(frame: 81, offset: 0)
+
+    machine.onPark = { machine, _ in
+      var machine = machine
+      var bodySawQueuedWaiter = false
+      // The body must not touch the machine through the same variable the
+      // inout publication uses; the machine is a class, so a second reference
+      // is the same object without an overlapping access.
+      let machineRead = machine
+      let result: BlockingScopedAddressWakeResult<Int> =
+        fixture.queue.pointee.withWakeBlocking(key, count: 1, machine: &machine) {
+          bodySawQueuedWaiter = machineRead.readyCount(reason: .woken) == 0
+          return 42
+        }
+      if case .woken(let value, count: let woken) = consume result {
+        XCTAssertTrue(bodySawQueuedWaiter)
+        XCTAssertEqual(value, 42)
+        XCTAssertEqual(woken, 1)
+      } else {
+        XCTFail("scoped address wake did not preserve woken evidence")
+      }
+      XCTAssertEqual(machine.readyCount(reason: .woken), 1)
+      return .woken
+    }
+
+    XCTAssertEqual(
+      fixture.queue.pointee.waitBlocking(
+        slot: 0, key: key, width: 4, expected: 3, machine: &machine,
+        load: { 3 }, now: { 0 }),
+      .woken)
+  }
+
+  /// An invalid wake key is exact upfront refusal: no body runs and the
+  /// queue is never mutated, because key validity does not depend on the
+  /// body.
+  func testScopedWakeInvalidKeyRunsNoBody() throws {
+    let fixture = try XCTUnwrap(AddressBlockingFixture())
+    var machine = AddressBlockingTestMachine()
+    // Offset 2 is not naturally aligned for the 32-bit wake width.
+    let key = WaitAddress(frame: 82, offset: 2)
+    var bodyRuns = 0
+
+    let result: BlockingScopedAddressWakeResult<Int> =
+      fixture.queue.pointee.withWakeBlocking(key, count: 1, machine: &machine) {
+        bodyRuns += 1
+        return 1
+      }
+    guard case .invalid = consume result else {
+      return XCTFail("invalid scoped address wake was not refused")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertTrue(machine.changes.isEmpty)
+  }
+
+  /// A throwing scoped publisher still performs its address wake before the
+  /// error escapes: the queued waiter's ready edge is published exactly as
+  /// on the success path, and no result exists.
+  func testScopedWakePublishesAcrossThrow() throws {
+    let fixture = try XCTUnwrap(AddressBlockingFixture())
+    var machine = AddressBlockingTestMachine()
+    let key = WaitAddress(frame: 83, offset: 0)
+
+    machine.onPark = { machine, _ in
+      var machine = machine
+      var bodyRuns = 0
+      do {
+        let throwing: BlockingScopedAddressWakeResult<Int> =
+          try fixture.queue.pointee.withWakeBlocking(key, count: 1, machine: &machine) { () -> Int in
+            bodyRuns += 1
+            throw ScopedAddressWakeFailure()
+          }
+        _ = consume throwing
+        XCTFail("throwing scoped address wake returned normally")
+      } catch {
+        XCTAssertTrue(error is ScopedAddressWakeFailure)
+      }
+      XCTAssertEqual(bodyRuns, 1)
+      XCTAssertEqual(machine.readyCount(reason: .woken), 1)
+      return .woken
+    }
+
+    XCTAssertEqual(
+      fixture.queue.pointee.waitBlocking(
+        slot: 0, key: key, width: 4, expected: 3, machine: &machine,
+        load: { 3 }, now: { 0 }),
+      .woken)
+  }
+
+  /// A scoped object-signal publication pairs the body result with the exact
+  /// count of level-matched waiters; unrelated bits never release waiters,
+  /// so a zero count is exact evidence rather than lost publication.
+  func testScopedObjectSignalReturnsExactLevelMatchEvidence() throws {
+    let fixture = try XCTUnwrap(AddressBlockingFixture())
+    var machine = AddressBlockingTestMachine()
+    let key = WaitAddress(frame: 84, offset: 0)
+
+    machine.onPark = { machine, _ in
+      var machine = machine
+      // Bits outside the armed mask release nothing.
+      let unrelated: BlockingScopedObjectSignalResult<Int> =
+        fixture.queue.pointee.withObjectSignalBlocking(key, signals: 0x10, machine: &machine) { 7 }
+      if case .signaled(let firstValue, woken: let firstWoken) = consume unrelated {
+        XCTAssertEqual(firstValue, 7)
+        XCTAssertEqual(firstWoken, 0)
+      } else {
+        XCTFail("unrelated scoped object signal lost its evidence")
+      }
+      XCTAssertEqual(machine.readyCount(reason: .woken), 0)
+
+      let matching: BlockingScopedObjectSignalResult<Int> =
+        fixture.queue.pointee.withObjectSignalBlocking(key, signals: 0x4, machine: &machine) { 8 }
+      if case .signaled(let value, woken: let woken) = consume matching {
+        XCTAssertEqual(value, 8)
+        XCTAssertEqual(woken, 1)
+      } else {
+        XCTFail("matching scoped object signal lost its evidence")
+      }
+      XCTAssertEqual(machine.readyCount(reason: .woken), 1)
+      return .woken
+    }
+
+    XCTAssertEqual(
+      fixture.queue.pointee.objectWaitBlocking(
+        slot: 0, key: key, objectMask: 0x4, machine: &machine,
+        load: { 0 }, now: { 0 }),
+      .signaled(0x4))
+  }
+
+  /// The interrupt-safe scoped wake keeps the body outside the architecture
+  /// mask and uses one mask/restore pair for the publication's bucket
+  /// critical section, including its in-gate ready forwarding.
+  func testScopedWakeInterruptsMasksBucketSectionOnly() throws {
+    let fixture = try XCTUnwrap(AddressBlockingFixture())
+    var machine = AddressBlockingTestMachine()
+    let key = WaitAddress(frame: 85, offset: 0)
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 55
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    machine.onPark = { machine, _ in
+      var machine = machine
+      let result: BlockingScopedAddressWakeResult<Int> =
+        fixture.queue.pointee.withWakeBlockingInterrupts(
+          key, count: 1, machine: &machine, mask: mask, restore: restore
+        ) {
+          XCTAssertTrue(events.isEmpty)
+          return 3
+        }
+      if case .woken(_, count: 1) = consume result {
+        XCTAssertEqual(events, ["mask", "restore:55"])
+      } else {
+        XCTFail("masked scoped wake did not preserve woken evidence")
+      }
+      return .woken
+    }
+
+    XCTAssertEqual(
+      fixture.queue.pointee.waitBlocking(
+        slot: 0, key: key, width: 4, expected: 3, machine: &machine,
+        load: { 3 }, now: { 0 }),
+      .woken)
   }
 }

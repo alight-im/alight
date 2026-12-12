@@ -17,7 +17,9 @@ import PackageDescription
 // blocking word queues with atomic caller-sized transfer batches and scoped
 // single-word or serialized-batch publication/consumption sections whose
 // exact transfer edges surround throwing bodies correctly, scoped
-// semaphore permit and work-group activity sections — including exact
+// semaphore permit publication sections whose exact capacity-validated
+// batches surround throwing bodies correctly, scoped semaphore permit
+// acquisition and work-group activity sections — including exact
 // all-or-nothing activity batches — that republish or complete their exact
 // counted units across normal or throwing return,
 // scoped sleeping mutex, reader-writer and mutex/condition predicate critical
@@ -25,7 +27,11 @@ import PackageDescription
 // continuous ownership-transition sections whose hidden read-to-write
 // conversion or write-to-read downgrade still retires every intermediate
 // ownership across exact refusal evidence, exact scheduler-boundary
-// thread-park and address-wait composition, requeue
+// thread-park and address-wait composition including scoped unpark
+// publication sections whose terminating work still notifies the owner
+// across normal or throwing return, scoped physical-address wake and
+// object-signal publication sections whose exact upfront key refusal or
+// deferred FIFO release surrounds throwing bodies correctly, requeue
 // classification and lock-order depth/witness analysis.
 // The package belongs to layer 2 with tarwin-sync; lower layers must not
 // depend on it, and nothing in it depends on a higher layer.

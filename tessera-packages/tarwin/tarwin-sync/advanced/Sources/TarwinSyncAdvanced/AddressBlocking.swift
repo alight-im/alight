@@ -38,6 +38,34 @@ public enum BlockingObjectWaitEnd: Equatable, Sendable {
   case missingWakeEvidence
 }
 
+/// Result of a scoped physical-address wake publication section. The body is
+/// the work whose completion publishes one FIFO wake of up to `count`
+/// waiters on the exact key; it runs exactly once whenever the key is valid.
+/// On normal return the body result is paired with the exact count of
+/// woken waiters whose ready edges reached the scheduler machine before the
+/// result escaped. `.invalid` is upfront refusal: a key the publication edge
+/// itself would reject is known before the body starts, so no body runs and
+/// no queue state is mutated. When the body throws, the same publication
+/// still runs before the error escapes, but no result exists to carry its
+/// evidence.
+public enum BlockingScopedAddressWakeResult<R: ~Copyable>: ~Copyable {
+  case woken(R, count: UInt32)
+  case invalid
+}
+
+/// Result of a scoped synchronous-object signal publication section. The
+/// body is the work whose completion publishes the object's new signal word;
+/// it runs exactly once whenever the key is valid. On normal return the body
+/// result is paired with the exact count of level-matched waiters whose
+/// frozen publication words and ready edges reached the scheduler machine
+/// before the result escaped. `.invalid` is upfront key refusal that runs no
+/// body, exactly as in the address-wake form. When the body throws, the same
+/// signal publication still runs before the error escapes.
+public enum BlockingScopedObjectSignalResult<R: ~Copyable>: ~Copyable {
+  case signaled(R, woken: UInt32)
+  case invalid
+}
+
 /// Completion of a blocking private sleep admission.
 public enum BlockingSleepEnd: Equatable, Sendable {
   /// The timer removed the exact sleeper. This is the ordinary completion of
@@ -416,6 +444,151 @@ extension AddressQueue {
     ) { change in
       machine.publishAddressChange(change)
     }
+  }
+
+  /// Run `body` as the work whose completion publishes one physical-address
+  /// wake of up to `count` waiters on `key` and perform that publication
+  /// before returning, including when the body throws. The body runs outside
+  /// every bucket gate. A key the publication edge itself would reject is
+  /// exact upfront refusal: validity does not depend on the body, so no body
+  /// runs and no queue state is mutated. On normal return the body result is
+  /// paired with the exact woken count; every ready edge reaches the same
+  /// scheduler machine inside the publication's bucket critical section,
+  /// before the result escapes. A zero count is the primitive's complete
+  /// empty publication: the body still runs once and the result count is
+  /// zero.
+  @_semantics("tarwin.context.any")
+  public borrowing func withWakeBlocking<M: AddressBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    _ key: WaitAddress,
+    count: UInt32,
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedAddressWakeResult<R> {
+    guard validWakeKey(key) else { return .invalid }
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = wakeBlocking(pause: pause, key, count: count, machine: &machine)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    // Upfront validation is exact: the publication edge asks the same
+    // question of the same immutable queue geometry, so a nil answer here
+    // would contradict the admission proof.
+    guard let woken = wakeBlocking(pause: pause, key, count: count, machine: &machine)
+    else {
+      preconditionFailure("scoped address wake contradicted proven key validity")
+    }
+    return .woken(value, count: woken)
+  }
+
+  /// Interrupt-safe form of `withWakeBlocking`. The mask/restore pair wraps
+  /// only the publication's bucket critical section and its bounded in-gate
+  /// ready forwarding; the arbitrary caller body is never architecture-masked.
+  @_semantics("tarwin.context.any")
+  public borrowing func withWakeBlockingInterrupts<M: AddressBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    _ key: WaitAddress,
+    count: UInt32,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedAddressWakeResult<R> {
+    guard validWakeKey(key) else { return .invalid }
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = wakeBlockingInterrupts(
+          pause: pause, key, count: count, machine: &machine,
+          mask: mask, restore: restore)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    guard
+      let woken = wakeBlockingInterrupts(
+        pause: pause, key, count: count, machine: &machine,
+        mask: mask, restore: restore)
+    else {
+      preconditionFailure("scoped address wake contradicted proven key validity")
+    }
+    return .woken(value, count: woken)
+  }
+
+  /// Run `body` as the work whose completion publishes the object signal
+  /// word `signals` on `key` and perform that publication before returning,
+  /// including when the body throws. The body runs outside every bucket gate.
+  /// Key validation is exact upfront refusal, as in `withWakeBlocking`. On
+  /// normal return the body result is paired with the exact count of
+  /// level-matched waiters released; every released ticket's frozen
+  /// publication word is installed inside the same bucket critical section
+  /// whose ready edges reach the scheduler machine before the result
+  /// escapes. Unrelated signal bits never release level-triggered waiters,
+  /// so a zero woken count is exact evidence rather than lost publication.
+  @_semantics("tarwin.context.any")
+  public borrowing func withObjectSignalBlocking<M: AddressBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    _ key: WaitAddress,
+    signals: UInt32,
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedObjectSignalResult<R> {
+    guard validWakeKey(key) else { return .invalid }
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = wakeObjectBlocking(pause: pause, key, signals: signals, machine: &machine)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    guard let woken = wakeObjectBlocking(pause: pause, key, signals: signals, machine: &machine)
+    else {
+      preconditionFailure("scoped object signal contradicted proven key validity")
+    }
+    return .signaled(value, woken: woken)
+  }
+
+  /// Interrupt-safe form of `withObjectSignalBlocking`. The complete signal
+  /// word is frozen into each matching ticket inside the same masked bucket
+  /// critical section as the FIFO release; the arbitrary caller body is
+  /// never architecture-masked.
+  @_semantics("tarwin.context.any")
+  public borrowing func withObjectSignalBlockingInterrupts<M: AddressBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    _ key: WaitAddress,
+    signals: UInt32,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedObjectSignalResult<R> {
+    guard validWakeKey(key) else { return .invalid }
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = wakeObjectBlockingInterrupts(
+          pause: pause, key, signals: signals, machine: &machine,
+          mask: mask, restore: restore)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    guard
+      let woken = wakeObjectBlockingInterrupts(
+        pause: pause, key, signals: signals, machine: &machine,
+        mask: mask, restore: restore)
+    else {
+      preconditionFailure("scoped object signal contradicted proven key validity")
+    }
+    return .signaled(value, woken: woken)
   }
 
   /// Execute a requeue while forwarding every exact wake and move edge to the

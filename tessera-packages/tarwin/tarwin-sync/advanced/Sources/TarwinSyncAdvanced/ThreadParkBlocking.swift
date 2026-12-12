@@ -32,6 +32,26 @@ public struct ParkWake: Equatable, Sendable {
   }
 }
 
+/// Result of a scoped unpark publication section. The body is the work whose
+/// completion publishes one coalesced unpark token for the parker's owner; it
+/// runs exactly once in every case. On normal return the body result is
+/// paired with the exact deferred publication outcome: `tokenWasPresent` is
+/// the coalescing evidence of whether an earlier unconsumed token already
+/// existed, and `woken` is the exact count of queued owners whose FIFO wake
+/// evidence reached the scheduler machine before the result escaped. When
+/// the body throws, the same publication still runs before the error escapes,
+/// but no result exists to carry its evidence.
+///
+/// Unpark publication has no refusal cases: the token protocol coalesces
+/// rather than rejects repeated publication, so there is exactly one success
+/// case and the outcome is the complete evidence. This is completion
+/// assistance rather than admission — a composition whose failed body must
+/// not notify the owner needs a different explicit state publication instead
+/// of this scope.
+public enum BlockingScopedUnparkResult<R: ~Copyable>: ~Copyable {
+  case unparked(R, outcome: ParkUnparkOutcome)
+}
+
 /// Completion of one scheduler-composed thread park.
 public enum BlockingThreadParkEnd: Equatable, Sendable {
   /// An unpark token was present before admission or the exact parked ticket
@@ -296,5 +316,65 @@ extension ThreadParker {
     unparkInterrupts(
       pause: pause, mask: mask, restore: restore,
       ready: { wake in machine.wakeThreadParker(ParkWake(wake)) })
+  }
+
+  /// Run `body` as the work whose completion publishes one coalesced unpark
+  /// token and perform that publication before returning, including when the
+  /// body throws. The body runs outside every primitive gate. On normal
+  /// return its value is paired with the exact outcome of the deferred
+  /// publication; every woken owner's exact ticket evidence reaches the same
+  /// scheduler machine before the result escapes.
+  ///
+  /// This does not reserve a notification before the body: unpark is an
+  /// anonymous completion edge whose token protocol coalesces repeats rather
+  /// than refusing them. `tokenWasPresent` in the outcome is therefore exact
+  /// coalescing evidence rather than corruption. A composition whose failed
+  /// body must not wake the owner publishes a different explicit state
+  /// instead of using this scope.
+  @_semantics("tarwin.context.any")
+  public borrowing func withUnparkBlocking<M: ThreadParkerBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedUnparkResult<R> {
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = unparkBlocking(pause: pause, machine: &machine)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    return .unparked(value, outcome: unparkBlocking(pause: pause, machine: &machine))
+  }
+
+  /// Interrupt-safe form of `withUnparkBlocking`. Token publication is the
+  /// same atomic release operation as `unpark` and stays outside the mask;
+  /// the mask/restore pair wraps only the queue-gated FIFO wake and the
+  /// bounded in-gate scheduler forwarding. The arbitrary caller body is never
+  /// architecture-masked.
+  @_semantics("tarwin.context.any")
+  public borrowing func withUnparkBlockingInterrupts<M: ThreadParkerBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedUnparkResult<R> {
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = unparkBlockingInterrupts(
+          pause: pause, machine: &machine, mask: mask, restore: restore)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    return .unparked(
+      value,
+      outcome: unparkBlockingInterrupts(
+        pause: pause, machine: &machine, mask: mask, restore: restore))
   }
 }

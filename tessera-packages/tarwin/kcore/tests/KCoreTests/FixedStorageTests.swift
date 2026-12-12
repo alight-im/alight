@@ -330,6 +330,7 @@ import Testing
         }
         var reference = [Bool](repeating: false, count: leafCount * 64)
         var expected = 0
+        var expectedClear = leafCount * 64
         var state: UInt64 = UInt64(leafCount) &* 0x9e37_79b9_7f4a_7c15
         for step in 0..<2_000 {
           state = state &* 6364136223846793005 &+ 1442695040888963407
@@ -340,17 +341,23 @@ import Testing
           if reference[bit] != shouldSet {
             reference[bit] = shouldSet
             expected += shouldSet ? 1 : -1
+            expectedClear += shouldSet ? -1 : 1
           }
           #expect(bits.count() == expected)
+          #expect(bits.countSet() == expected)
+          #expect(bits.countClear() == expectedClear)
+          #expect(bits.count() + bits.countClear() == leafCount * 64)
           if step & 127 == 0 {
             // Repeating the same transition must not move the population.
             let repeated = shouldSet ? bits.set(bit) : bits.clear(bit)
             #expect(repeated)
             #expect(bits.count() == expected)
+            #expect(bits.countClear() == expectedClear)
           }
         }
         bits.clearAll()
         #expect(bits.count() == 0)
+        #expect(bits.countClear() == leafCount * 64)
       }
     }
   }
@@ -378,9 +385,9 @@ import Testing
         for _ in 0..<5 {
           var total = 0
           let elapsed = clock.measure {
-            for _ in 0..<probes { total += bits.count() }
+            for _ in 0..<probes { total += bits.count() + bits.countClear() }
           }
-          #expect(total == probes)
+          #expect(total == probes * leafCount * 64)
           best = best.map { min($0, elapsed) } ?? elapsed
         }
       }
@@ -416,6 +423,7 @@ import Testing
         let capacity = leafCount * 64
         var reference = [UInt64](repeating: 0, count: leafCount)
         var referencePopulation = 0
+        var referenceClearPopulation = capacity
         var state = UInt64(leafCount) &* 0x9e37_79b9_7f4a_7c15
         func advance() {
           state = state &* 6364136223846793005 &+ 1442695040888963407
@@ -446,12 +454,44 @@ import Testing
           }
           return nil
         }
+        func referenceClearRank(before bit: Int) -> Int {
+          var result = 0
+          let fullWords = bit / 64
+          for index in 0..<fullWords { result += (~reference[index]).nonzeroBitCount }
+          let inside = bit & 63
+          if inside != 0 {
+            result += ((~reference[fullWords]) & ((UInt64(1) << UInt64(inside)) - 1)).nonzeroBitCount
+          }
+          return result
+        }
+        func referenceClearSelect(_ rank: Int) -> Int? {
+          var remaining = rank
+          for wordIndex in reference.indices {
+            let word = ~reference[wordIndex]
+            let population = word.nonzeroBitCount
+            if remaining >= population {
+              remaining -= population
+              continue
+            }
+            for offset in 0..<64 where word & (UInt64(1) << UInt64(offset)) != 0 {
+              if remaining == 0 { return wordIndex * 64 + offset }
+              remaining -= 1
+            }
+          }
+          return nil
+        }
 
         exact = exact && bits.rank(before: 0) == 0
         exact = exact && bits.rank(before: capacity) == 0
         exact = exact && bits.rank(before: -1) == nil
         exact = exact && bits.rank(before: capacity + 1) == nil
         exact = exact && bits.select(0) == nil
+        exact = exact && bits.rankClear(before: 0) == 0
+        exact = exact && bits.rankClear(before: capacity) == capacity
+        exact = exact && bits.rankClear(before: -1) == nil
+        exact = exact && bits.rankClear(before: capacity + 1) == nil
+        exact = exact && bits.selectClear(0) == 0
+        exact = exact && bits.selectClear(capacity) == nil
 
         for step in 0..<1_200 {
           advance()
@@ -462,11 +502,17 @@ import Testing
           if (state & 0x4000) != 0 {
             exact = bits.set(bit) && exact
             reference[referenceWord] |= referenceMask
-            if !referenceWasSet { referencePopulation += 1 }
+            if !referenceWasSet {
+              referencePopulation += 1
+              referenceClearPopulation -= 1
+            }
           } else {
             exact = bits.clear(bit) && exact
             reference[referenceWord] &= ~referenceMask
-            if referenceWasSet { referencePopulation -= 1 }
+            if referenceWasSet {
+              referencePopulation -= 1
+              referenceClearPopulation += 1
+            }
           }
 
           advance()
@@ -475,12 +521,17 @@ import Testing
             : Int((state >> 32) % UInt64(capacity + 1))
           let expectedRank = referenceRank(before: query)
           exact = exact && bits.rank(before: query) == expectedRank
+          exact = exact && bits.rankSet(before: query) == expectedRank
+          let expectedClearRank = referenceClearRank(before: query)
+          exact = exact && bits.rankClear(before: query) == expectedClearRank
+          exact = exact && expectedRank + expectedClearRank == query
 
           let population = referencePopulation
           if population != 0 {
             advance()
             let rank = Int((state >> 35) % UInt64(population))
             exact = exact && bits.select(rank) == referenceSelect(rank)
+            exact = exact && bits.selectSet(rank) == referenceSelect(rank)
             if let selected = bits.select(rank) {
               exact = exact && bits.rank(before: selected) == rank
             } else {
@@ -488,6 +539,20 @@ import Testing
             }
           }
           exact = exact && bits.select(population) == nil
+
+          let clearPopulation = referenceClearPopulation
+          if clearPopulation != 0 {
+            advance()
+            let clearRank = Int((state >> 35) % UInt64(clearPopulation))
+            exact = exact && bits.selectClear(clearRank) == referenceClearSelect(clearRank)
+            if let selected = bits.selectClear(clearRank) {
+              exact = exact && bits.rankClear(before: selected) == clearRank
+            } else {
+              exact = false
+            }
+          }
+          exact = exact && bits.selectClear(clearPopulation) == nil
+          exact = exact && bits.countSet() + bits.countClear() == capacity
         }
       }
     }
@@ -520,7 +585,10 @@ import Testing
           var hits = 0
           let elapsed = clock.measure {
             for _ in 0..<probes {
-              if bits.rank(before: high) == 0, bits.select(0) == high { hits += 1 }
+              if bits.rank(before: high) == 0, bits.select(0) == high,
+                bits.rankClear(before: high) == high,
+                bits.selectClear(high - 1) == high - 1
+              { hits += 1 }
             }
           }
           exact = hits == probes && exact
@@ -609,6 +677,22 @@ import Testing
           }
           return nil
         }
+        func referenceClearSelect(_ rank: Int) -> Int? {
+          var remaining = rank
+          for wordIndex in reference.indices {
+            let word = ~reference[wordIndex]
+            let population = word.nonzeroBitCount
+            if remaining >= population {
+              remaining -= population
+              continue
+            }
+            for offset in 0..<64 where word & (UInt64(1) << UInt64(offset)) != 0 {
+              if remaining == 0 { return wordIndex * 64 + offset }
+              remaining -= 1
+            }
+          }
+          return nil
+        }
         func referenceFirst(set wanted: Bool) -> Int? {
           for wordIndex in reference.indices {
             let word = wanted ? reference[wordIndex] : ~reference[wordIndex]
@@ -619,15 +703,24 @@ import Testing
 
         exact = bits.validate() && exact
         exact = bits.count() == referencePopulation() && exact
+        exact = bits.countClear() == capacity - referencePopulation() && exact
         exact = bits.firstSet() == referenceFirst(set: true) && exact
         exact = bits.firstClear() == referenceFirst(set: false) && exact
         for query in [0, 1, 2, 63, 64, 65, capacity / 2, capacity - 1, capacity]
         where query <= capacity {
-          exact = bits.rank(before: query) == referenceRank(before: query) && exact
+          let setRank = referenceRank(before: query)
+          exact = bits.rank(before: query) == setRank && exact
+          exact = bits.rankSet(before: query) == setRank && exact
+          exact = bits.rankClear(before: query) == query - setRank && exact
         }
         let initialPopulation = referencePopulation()
         for rank in [0, initialPopulation / 2, initialPopulation - 1] where rank >= 0 {
           exact = bits.select(rank) == referenceSelect(rank) && exact
+          exact = bits.selectSet(rank) == referenceSelect(rank) && exact
+        }
+        let initialClearPopulation = capacity - initialPopulation
+        for rank in [0, initialClearPopulation / 2, initialClearPopulation - 1] where rank >= 0 {
+          exact = bits.selectClear(rank) == referenceClearSelect(rank) && exact
         }
 
         // Incremental mutation after formation must repair the same trees
@@ -648,10 +741,13 @@ import Testing
           }
           if step % 37 == 0 {
             let query = Int((state >> 41) % UInt64(capacity + 1))
-            exact = bits.rank(before: query) == referenceRank(before: query) && exact
+            let setRank = referenceRank(before: query)
+            exact = bits.rank(before: query) == setRank && exact
+            exact = bits.rankClear(before: query) == query - setRank && exact
           }
         }
         exact = bits.count() == referencePopulation() && exact
+        exact = bits.countClear() == capacity - referencePopulation() && exact
         exact = bits.firstSet() == referenceFirst(set: true) && exact
         exact = bits.firstClear() == referenceFirst(set: false) && exact
         exact = bits.validate() && exact
@@ -663,13 +759,23 @@ import Testing
         exact = !bits.validate() && exact
         bits.rebuildSummaryFromLeaves()
         exact = bits.validate() && exact
+        summaryBuffer[FixedSummaryBitset.summaryWords(forLeafWords: leafCount) - 1] ^= 1
+        exact = !bits.validate() && exact
+        bits.rebuildSummaryFromLeaves()
+        exact = bits.validate() && exact
         exact = bits.count() == referencePopulation() && exact
+        exact = bits.countClear() == capacity - referencePopulation() && exact
         exact = bits.firstSet() == referenceFirst(set: true) && exact
         exact = bits.firstClear() == referenceFirst(set: false) && exact
         let finalPopulation = referencePopulation()
         if finalPopulation != 0 {
           let rank = finalPopulation / 2
           exact = bits.select(rank) == referenceSelect(rank) && exact
+        }
+        let finalClearPopulation = capacity - finalPopulation
+        if finalClearPopulation != 0 {
+          let rank = finalClearPopulation / 2
+          exact = bits.selectClear(rank) == referenceClearSelect(rank) && exact
         }
       }
     }

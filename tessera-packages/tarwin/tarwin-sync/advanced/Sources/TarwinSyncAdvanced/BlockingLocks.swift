@@ -68,6 +68,31 @@ public enum BlockingScopedPermitResult<R: ~Copyable>: ~Copyable {
   case invalid
 }
 
+/// Result of a scoped semaphore permit publication section. The body is the
+/// work whose completion publishes `count` permits; it runs exactly once for
+/// every nonzero count. On normal return the body result is paired with the
+/// exact deferred publication evidence: `.signaled` preserves the direct
+/// FIFO grant count and the exact free count after transfer, while
+/// `.atMaximum` means the complete batch would have exceeded maximum
+/// capacity, so nothing was granted and the free count did not change — the
+/// work happened even though its publication was refused, exactly as a full
+/// bounded-queue publication carries its body result. `.invalid` is upfront
+/// refusal of a zero count that runs no body, because batch validity does
+/// not depend on the body. When the body throws, the same complete-batch
+/// publication attempt still runs before the error escapes, but no result
+/// exists to carry its evidence.
+///
+/// This is completion assistance rather than admission: semaphore signals
+/// are anonymous publication edges, and capacity refusal is exact evidence
+/// rather than hidden retry. A composition whose failed body must not
+/// release waiters publishes a different explicit state instead of using
+/// this scope.
+public enum BlockingScopedSemaphoreSignalResult<R: ~Copyable>: ~Copyable {
+  case signaled(R, grants: UInt32, freePermits: UInt64)
+  case atMaximum(R)
+  case invalid
+}
+
 /// Result of a scoped read-to-write ownership-transition critical section.
 /// `.completed` means shared acquisition won, conversion to exclusive
 /// ownership won, the body ran exactly once as writer and the write ownership
@@ -2568,6 +2593,85 @@ extension KernelSemaphore {
       return .full
     case .invalid:
       return .invalid
+    }
+  }
+
+  /// Run `body` as the work whose completion publishes `count` permits and
+  /// perform that complete-batch publication before returning, including
+  /// when the body throws. A zero count is invalid input known before the
+  /// body starts, so it is refused upfront and runs no body. Otherwise the
+  /// body runs outside the semaphore state gate, after which the scope
+  /// validates and publishes the exact batch through the blocking adapter.
+  /// Normal return pairs the body value with exact publication evidence;
+  /// every direct FIFO grant's frozen wake evidence reaches the same
+  /// scheduler machine inside the publication edge before the result
+  /// escapes. `.atMaximum` carries the body result because the work happened
+  /// even though the capacity-validated batch was refused without mutation;
+  /// the scope adds no sleeping retry that could reorder independent signals.
+  @_semantics("tarwin.context.any")
+  public borrowing func withSignalBlocking<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    count: UInt32,
+    pause: () -> Void = {},
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedSemaphoreSignalResult<R> {
+    guard count != 0 else { return .invalid }
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = signalBlocking(count: count, pause: pause, machine: &machine)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    switch signalBlocking(count: count, pause: pause, machine: &machine) {
+    case .signaled(let grants, let freePermits):
+      return .signaled(value, grants: grants, freePermits: freePermits)
+    case .atMaximum:
+      return .atMaximum(value)
+    case .invalid:
+      // The upfront nonzero proof is exact: signal invalidity is precisely
+      // the zero-count condition, which immutable entry input cannot acquire.
+      preconditionFailure("scoped semaphore signal contradicted proven batch validity")
+    }
+  }
+
+  /// Interrupt-safe form of `withSignalBlocking`. The mask/restore pair
+  /// wraps only the semaphore state-gate publication edge, including direct
+  /// FIFO transfer and the bounded in-gate wake forwarding. The arbitrary
+  /// caller body is never architecture-masked.
+  @_semantics("tarwin.context.any")
+  public borrowing func withSignalBlockingInterrupts<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    count: UInt32,
+    pause: () -> Void = {},
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedSemaphoreSignalResult<R> {
+    guard count != 0 else { return .invalid }
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = signalBlockingInterrupts(
+          count: count, pause: pause, machine: &machine,
+          mask: mask, restore: restore)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    switch signalBlockingInterrupts(
+      count: count, pause: pause, machine: &machine,
+      mask: mask, restore: restore)
+    {
+    case .signaled(let grants, let freePermits):
+      return .signaled(value, grants: grants, freePermits: freePermits)
+    case .atMaximum:
+      return .atMaximum(value)
+    case .invalid:
+      preconditionFailure("scoped semaphore signal contradicted proven batch validity")
     }
   }
 }

@@ -156,4 +156,26 @@ final class SleepTests: XCTestCase {
     }
     XCTAssertLessThan(costs[1], costs[0] * 4)
   }
+/// `validWakeKey` is exactly the question the wake publication edge asks:
+  /// alignment and in-page fit at the fixed 32-bit wake width, nothing else.
+  func testValidWakeKeyMatchesWakePublicationRefusal() {
+    let table = Table(buckets: 16, sleepers: 4)
+    // Naturally aligned in-page keys are valid, including the last word.
+    XCTAssertTrue(table.queue.pointee.validWakeKey(WaitAddress(frame: 1, offset: 0)))
+    XCTAssertTrue(table.queue.pointee.validWakeKey(WaitAddress(frame: 1, offset: 4092)))
+    // Misaligned, unaligned-width and out-of-page keys are refused exactly as
+    // the wake edge refuses them.
+    for bad in [UInt32(1), 2, 3, 4093, 4096] {
+      let key = WaitAddress(frame: 1, offset: bad)
+      XCTAssertFalse(table.queue.pointee.validWakeKey(key))
+      XCTAssertNil(table.queue.pointee.wake(key, count: 1) { _ in })
+      XCTAssertNil(table.queue.pointee.wakeObject(key, signals: 1) { _ in })
+    }
+    // A valid key publishes, finding no waiters.
+    XCTAssertEqual(
+      table.queue.pointee.wake(WaitAddress(frame: 1, offset: 4092), count: 1) { _ in }, 0)
+    XCTAssertEqual(
+      table.queue.pointee.wakeObject(WaitAddress(frame: 1, offset: 4092), signals: 1) { _ in }, 0)
+  }
 }
+
