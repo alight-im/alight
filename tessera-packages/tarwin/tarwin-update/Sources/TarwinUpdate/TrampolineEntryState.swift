@@ -1133,6 +1133,28 @@ public enum SoftRebootTrampolineEntryControl {
     pointer == 0 && configuration == 0
   }
 
+  /// x64: whether inherited logical-processor Thread Director control is
+  /// neutral.
+  ///
+  /// `control` is the `IA32_HW_FEEDBACK_THREAD_CONFIG` sample at the entered
+  /// kernel's first instruction where CPUID leaf six enumerates Intel Thread
+  /// Director, and zero padding where it does not. The low enable bit turns
+  /// on logical-processor execution-class tracking and makes the resulting
+  /// class feedback available to scheduling composition. That is scheduler
+  /// ownership rather than passive capability information: clearing the
+  /// control also clears the history accumulated for the logical processor.
+  /// A surviving nonzero control would let the replaced kernel's feedback
+  /// composition and its accumulated execution history continue across the
+  /// handoff. Zero is the architectural disabled reset handoff. The
+  /// read-only class-feedback MSR is evidence derived from that history, not
+  /// independently writable control, and the package feedback table is the
+  /// separate `x64HardwareFeedbackControlNeutral` surface. The other logical
+  /// processors are already wait-for-SIPI at the jump, whose architectural
+  /// processing resets their local enables.
+  public static func x64ThreadDirectorControlNeutral(control: UInt64) -> Bool {
+    control == 0
+  }
+
   /// x64: whether inherited user-interrupt control state is neutral.
   ///
   /// The samples are the six `IA32_UINTR` registers at the entered kernel's
@@ -1228,6 +1250,186 @@ public enum SoftRebootTrampolineEntryControl {
   /// disabled, preservation is not requested and no directory is named.
   public static func x64MPXSupervisorControlNeutral(boundsConfiguration: UInt64) -> Bool {
     boundsConfiguration == 0
+  }
+
+  /// x64: whether inherited MPX user bounds state is neutral.
+  ///
+  /// `boundRegistersOr` is the scalar OR reduction of the architectural
+  /// 64-byte BNDREGS XSAVE component at the entered kernel's first
+  /// instruction, covering BND0 through BND3. `boundsControlStatusOr` is the
+  /// same reduction of the 64-byte BNDCSR component, covering BNDCFGU and
+  /// BNDSTATUS. Both are zero-padded where the complete MPX instruction and
+  /// component-pair contract does not exist, and both must be exactly zero.
+  /// Zero is the architectural initial component state: no bound register
+  /// carries a stopped thread's interval, user bounds lookup is disabled and
+  /// no user bounds directory or status answer survives the machine being
+  /// replaced.
+  public static func x64MPXUserStateNeutral(
+    boundRegistersOr: UInt64, boundsControlStatusOr: UInt64
+  ) -> Bool {
+    boundRegistersOr == 0 && boundsControlStatusOr == 0
+  }
+
+  /// x64: whether inherited hardware duty-cycle control is neutral.
+  ///
+  /// `packageControl` is the `IA32_PKG_HDC_CTL` sample and `threadControl`
+  /// the `IA32_PM_CTL1` sample at the entered kernel's first instruction
+  /// where CPUID enumerates the HDC base-register contract; both are zero
+  /// padding where it does not. `hardwareDutyCycleSupport` is one exactly
+  /// when the architectural contract exists. The package bit is ownership
+  /// that can force logical processors into duty-cycled idle and must be
+  /// zero, the architectural disabled handoff. The per-thread bit has
+  /// architectural default value one, meaning this processor does not carry
+  /// a stopped kernel's participation block. Together zero and one are the
+  /// exact control-free handoff on a supporting machine: no replaced-kernel
+  /// force-idle ownership remains active and no new power policy is invented
+  /// for the entered kernel.
+  public static func x64HardwareDutyCycleControlNeutral(
+    packageControl: UInt64, threadControl: UInt64, hardwareDutyCycleSupport: UInt64
+  ) -> Bool {
+    hardwareDutyCycleSupport == 0
+      ? packageControl == 0 && threadControl == 0
+      : packageControl == 0 && threadControl == 1
+  }
+
+  /// x64: whether inherited hardware P-state request state is neutral.
+  ///
+  /// `request` is the `IA32_HWP_REQUEST` sample at the entered kernel's
+  /// first instruction on a machine with the complete exact-proof contract
+  /// (HWP base registers, the energy/performance-preference field and
+  /// supervisor XSAVE component 16), and zero padding elsewhere.
+  /// `hardwarePStateSupport` is nonzero exactly when that contract exists.
+  /// On a supporting machine the sample must be `0x8000ff01`, the
+  /// architectural initial component configuration: minimum performance one,
+  /// maximum performance 0xff, autonomous desired performance zero and the
+  /// balanced energy/performance preference 0x80. Anything else is a stopped
+  /// kernel's local performance, quality-of-service or energy policy. The
+  /// write-once HWP activation and fast-write mode, package request,
+  /// notification and status surfaces are distinct machine composition and
+  /// are deliberately outside this per-thread component predicate.
+  public static func x64HardwarePStateRequestNeutral(
+    request: UInt64, hardwarePStateSupport: UInt64
+  ) -> Bool {
+    hardwarePStateSupport == 0 ? request == 0 : request == 0x8000ff01
+  }
+
+  /// x64: whether hardware-P-state machine composition is neutral.
+  ///
+  /// The package request is shared cross-thread performance composition. On
+  /// a machine with `IA32_HWP_REQUEST_PKG` and visible energy/performance
+  /// preference semantics it must carry Tarwin's control-free autonomous handoff
+  /// (`minimum=1`, `maximum=0xff`, `desired=0`, `EPP=0x80`); without that exact
+  /// proof contract the unmeasured MSR must leave no sample residue. HWP
+  /// notification enables must always be zero. This is deliberately narrower
+  /// than power ownership as a whole: package-control polarity is the
+  /// separate `x64HardwarePStateControlNeutral` surface, while
+  /// `IA32_PM_ENABLE`, fast-write enable and RWC0 feedback status remain
+  /// architectural machine state rather than claims made by this predicate.
+  public static func x64HardwarePStateMachineControlNeutral(
+    packageRequest: UInt64, packageRequestSupport: UInt64, interruptEnable: UInt64
+  ) -> Bool {
+    let packageNeutral = packageRequestSupport == 0
+      ? packageRequest == 0
+      : packageRequest == 0x8000ff01
+    return packageNeutral && interruptEnable == 0
+  }
+
+  /// x64: whether inherited hardware-P-state package-control polarity is
+  /// neutral.
+  ///
+  /// `control` is the `IA32_HWP_CTL` sample at the entered kernel's first
+  /// instruction where CPUID leaf six enumerates the MSR and HWP is enabled,
+  /// and zero padding where either part of that access contract is absent.
+  /// The low bit reverses the meaning of `IA32_HWP_REQUEST`'s package-control
+  /// bit. Neutralising both request files does not erase that persistent
+  /// routing ownership: after the entered kernel publishes its own request,
+  /// a surviving polarity bit would still select the opposite thread/package
+  /// composition from the architectural reset meaning. Zero is the
+  /// architectural reset handoff. When HWP is disabled the MSR is
+  /// inaccessible, but its content is still the reset state: the write-once
+  /// HWP enable can never have been set since hardware reset in that case, so
+  /// no software access can have changed the control.
+  public static func x64HardwarePStateControlNeutral(control: UInt64) -> Bool {
+    control == 0
+  }
+
+  /// x64: whether inherited energy/performance-bias control is neutral.
+  ///
+  /// `bias` is the `IA32_ENERGY_PERF_BIAS` sample at the entered kernel's
+  /// first instruction where CPUID leaf six enumerates the architectural
+  /// energy-performance-bias mechanism, and zero padding where it does not.
+  /// The low policy bits are live per-logical-processor power and latency
+  /// composition rather than a performance measurement. Hardware P-state
+  /// request neutralisation does not cover this register: machines without
+  /// HWP use it as their energy/performance preference, while machines with
+  /// HWP can still carry the stopped kernel's dormant bias in the separate
+  /// MSR. Zero is the architectural reset handoff; the entered kernel
+  /// publishes a nonzero bias only after its own power composition exists.
+  public static func x64EnergyPerformanceBiasNeutral(bias: UInt64) -> Bool {
+    bias == 0
+  }
+
+  /// x64: whether inherited software clock-modulation control is neutral.
+  ///
+  /// `modulation` is the `IA32_CLOCK_MODULATION` sample at the entered kernel's
+  /// first instruction where CPUID leaf one enumerates the onboard
+  /// thermal-control and software clock-modulation MSR facility, and zero
+  /// padding where that architectural contract does not exist. The enable
+  /// and duty-cycle bits are live per-logical-processor
+  /// power and scheduling composition: a nonzero surviving word can throttle
+  /// the replacement machine before its power composition has run. Zero is
+  /// the architectural disabled handoff. Thermal status is machine evidence
+  /// rather than this ownership control, and interrupt enables live in the
+  /// separate device/power quiesce boundary.
+  public static func x64ClockModulationControlNeutral(modulation: UInt64) -> Bool {
+    modulation == 0
+  }
+
+  /// x64: whether inherited machine-check reporting control is neutral.
+  ///
+  /// `machineCheckSupport` is nonzero exactly when CPUID enumerates both the
+  /// machine-check exception and architecture and the implementation's bank
+  /// count is the valid one-through-thirty-two width Tarwin can name in the
+  /// legacy MSR layout. `bankCount` is that width. `globalControl` is
+  /// `IA32_MCG_CTL` where the capability says it exists, and zero padding
+  /// otherwise. `controlOr` is the bitwise OR of every implemented bank's
+  /// `IA32_MCi_CTL`; `correctedInterruptControlOr` is the OR of the
+  /// corrected-machine-check-interrupt enable bit in every implemented
+  /// `IA32_MCi_CTL2` when that control exists. The corrected-error threshold in
+  /// the same registers is firmware machine composition rather than old-kernel
+  /// delivery control and is deliberately excluded. `localMachineCheckControl`
+  /// is Intel's `IA32_MCG_EXT_CTL` where LMCE capability and the locked
+  /// firmware access contract both exist. `cr4Enable` is the entered CR4.MCE bit normalized to
+  /// zero or one. Every control sample must be exactly zero.
+  ///
+  /// Zero closes reporting ownership without consuming hardware evidence:
+  /// MCi_STATUS, MCi_ADDR and MCi_MISC are deliberately outside this predicate
+  /// because they describe errors the entered kernel must still read and
+  /// acknowledge. CTL/CTL2, global control, LMCE routing and CR4.MCE are
+  /// different: they decide which later errors interrupt execution and where.
+  /// Leaving them set would carry the replaced kernel's machine-check
+  /// composition into a kernel that has not yet installed its #MC and CMCI
+  /// ownership. Width is explicit because erasing or checking a fixed maximum
+  /// bank count would touch nonexistent MSRs on narrower implementations.
+  public static func x64MachineCheckControlNeutral(
+    machineCheckSupport: UInt64, bankCount: UInt64,
+    globalControl: UInt64, controlOr: UInt64,
+    correctedInterruptSupport: UInt64, correctedInterruptControlOr: UInt64,
+    localMachineCheckSupport: UInt64, localMachineCheckControl: UInt64,
+    cr4Enable: UInt64
+  ) -> Bool {
+    guard machineCheckSupport <= 1, correctedInterruptSupport <= 1,
+      localMachineCheckSupport <= 1, cr4Enable <= 1
+    else { return false }
+    if machineCheckSupport == 0 {
+      return bankCount == 0 && globalControl == 0 && controlOr == 0
+        && correctedInterruptSupport == 0 && correctedInterruptControlOr == 0
+        && localMachineCheckSupport == 0 && localMachineCheckControl == 0
+        && cr4Enable == 0
+    }
+    guard bankCount >= 1 && bankCount <= 32 else { return false }
+    return globalControl == 0 && controlOr == 0 && correctedInterruptControlOr == 0
+      && localMachineCheckControl == 0 && cr4Enable == 0
   }
 
   /// x64: whether inherited performance-monitor and statistical-profiling

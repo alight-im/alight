@@ -705,6 +705,7 @@ for samples in [1_024, 16_384] {
         SoftRebootTrampolineEntryControl.x64ProtectionKeyControlNeutral(pkrs: 0),
         SoftRebootTrampolineEntryControl.x64HardwareFeedbackControlNeutral(
           pointer: 0, configuration: 0),
+        SoftRebootTrampolineEntryControl.x64ThreadDirectorControlNeutral(control: 0),
         SoftRebootTrampolineEntryControl.x64UserInterruptControlNeutral(
           request: 0, handler: 0, stackAdjust: 0, misc: 0,
           postedInterrupt: 0, targetTable: 0, flag: 0),
@@ -715,6 +716,23 @@ for samples in [1_024, 16_384] {
           monitorMitigation: 0, monitorMitigationSupport: 1),
         SoftRebootTrampolineEntryControl.x64PASIDStateNeutral(pasid: 0),
         SoftRebootTrampolineEntryControl.x64MPXSupervisorControlNeutral(boundsConfiguration: 0),
+        SoftRebootTrampolineEntryControl.x64MPXUserStateNeutral(
+          boundRegistersOr: 0, boundsControlStatusOr: 0),
+        SoftRebootTrampolineEntryControl.x64HardwareDutyCycleControlNeutral(
+          packageControl: 0, threadControl: 1, hardwareDutyCycleSupport: 1),
+        SoftRebootTrampolineEntryControl.x64HardwarePStateRequestNeutral(
+          request: 0x8000ff01, hardwarePStateSupport: 1),
+        SoftRebootTrampolineEntryControl.x64HardwarePStateMachineControlNeutral(
+          packageRequest: 0x8000ff01, packageRequestSupport: 1, interruptEnable: 0),
+        SoftRebootTrampolineEntryControl.x64HardwarePStateControlNeutral(control: 0),
+        SoftRebootTrampolineEntryControl.x64EnergyPerformanceBiasNeutral(bias: 0),
+        SoftRebootTrampolineEntryControl.x64ClockModulationControlNeutral(modulation: 0),
+        SoftRebootTrampolineEntryControl.x64MachineCheckControlNeutral(
+          machineCheckSupport: 1, bankCount: 4,
+          globalControl: 0, controlOr: 0,
+          correctedInterruptSupport: 1, correctedInterruptControlOr: 0,
+          localMachineCheckSupport: 1, localMachineCheckControl: 0,
+          cr4Enable: 0),
         SoftRebootTrampolineEntryControl.rv64CounterAccessNeutral(scounteren: 0),
         SoftRebootTrampolineEntryControl.rv64Neutral(senvcfg: 0, sstatus: 0x6600),
         SoftRebootTrampolineEntryControl.rv64FloatingPointVectorStateNeutral(

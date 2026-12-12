@@ -120,7 +120,34 @@ public func runRVProbe(
     else { return 0 }
     byte.completeLoad(0xfedc_ba98, writeGPR: { bank[Int($0)] = $1 })
     bank[32] = byte.nextPC
+    #if RV64_PROBE_ZCB
+    // The same fault path carries Zcb's compressed byte and half forms:
+    // C.LBU and C.LH retire through supplied device data, then C.SH emits
+    // its exact low-half store datum before the guest reaches its ecall.
+    guard run(21, mmio: true), let compressedByte = access, !compressedByte.write,
+      compressedByte.width == 1, compressedByte.address == 0x400001,
+      compressedByte.nextPC - bank[32] == 2
+    else { return 0 }
+    compressedByte.completeLoad(0xffff_ff80, writeGPR: { bank[Int($0)] = $1 })
+    bank[32] = compressedByte.nextPC
+    guard run(21, mmio: true), let compressedHalf = access, !compressedHalf.write,
+      compressedHalf.width == 2, compressedHalf.address == 0x400002,
+      compressedHalf.nextPC - bank[32] == 2
+    else { return 0 }
+    compressedHalf.completeLoad(0x8001, writeGPR: { bank[Int($0)] = $1 })
+    bank[32] = compressedHalf.nextPC
+    guard run(23, mmio: true), let compressedStore = access, compressedStore.write,
+      compressedStore.width == 2, compressedStore.address == 0x400002,
+      compressedStore.nextPC - bank[32] == 2,
+      compressedStore.exit(readGPR: { bank[Int($0)] }, readFPR: { _ in 0 }).data == 0xc35a
+    else { return 0 }
+    bank[32] = compressedStore.nextPC
+    guard run(10), bank[9] == 0xffff_ff81_2345_6798,
+      bank[15] == 0x80, bank[14] == 0xffff_ffff_ffff_8001
+    else { return 0 }
+    #else
     guard run(10), bank[14] == 0xffff_ff81_2345_6798 else { return 0 }
+    #endif
     bank[32] += 4
     guard run(22), system?.reason == .wait else { return 0 }
     bank[32] += 4

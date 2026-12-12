@@ -1,5 +1,16 @@
 let irq = CommandLine.arguments.dropFirst().first == "irq"
 let kernel = CommandLine.arguments.dropFirst().first == "kernel"
+let zcb = CommandLine.arguments.dropFirst().contains("zcb")
+let zcbGuestText = zcb
+  ? "    mv s1,a4\n"
+    + "    .option push\n"
+    + "    .option arch,+c,+zcb\n"
+    + "    c.lbu a5,1(s0)\n"
+    + "    c.lh a4,2(s0)\n"
+    + "    li a3,0xc35a\n"
+    + "    c.sh a3,2(s0)\n"
+    + "    .option pop\n"
+  : ""
 // A dedicated QEMU hart enters VS-mode from OpenSBI's S-mode payload.
 // No production trap vector, interrupt path or untrusted guest is installed.
 print(
@@ -145,7 +156,7 @@ print(
     slli a4,a0,8
     lbu a5,3(s0)
     or a4,a4,a5
-    ecall
+  \(zcbGuestText)    ecall
     wfi
     csrr a6,satp
     ecall

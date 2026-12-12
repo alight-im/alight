@@ -565,6 +565,11 @@ func busyWait(nanoseconds wait: UInt64) {
       // may cross the jump.
       && SoftRebootTrampolineEntryControl.x64HardwareFeedbackControlNeutral(
         pointer: probe_evidence(104), configuration: probe_evidence(105))
+      // Thread Director's logical-processor enable is live scheduler
+      // classification ownership. Zero also clears the accumulated execution
+      // history; read-only class feedback is not independent control.
+      && SoftRebootTrampolineEntryControl.x64ThreadDirectorControlNeutral(
+        control: probe_evidence(134))
       // The user-interrupt MSR file is per-thread pending state, receiving
       // composition, posted-notification memory ownership and sender routing;
       // UIF is the independent delivery mask outside that MSR file. Clearing
@@ -594,6 +599,65 @@ func busyWait(nanoseconds wait: UInt64) {
       && SoftRebootTrampolineEntryControl.x64PASIDStateNeutral(pasid: probe_evidence(119))
       && SoftRebootTrampolineEntryControl.x64MPXSupervisorControlNeutral(
         boundsConfiguration: probe_evidence(120))
+      // The user MPX component pair is independent live XSAVE state: four
+      // bound registers plus BNDCFGU/BNDSTATUS. The old kernel loads nonzero
+      // bounds and an enabled user configuration before narrowing XCR0, so
+      // zero component reductions here are evidence of architectural
+      // initialization rather than component-mask closure.
+      && SoftRebootTrampolineEntryControl.x64MPXUserStateNeutral(
+        boundRegistersOr: probe_evidence(121), boundsControlStatusOr: probe_evidence(122))
+      // Hardware duty cycling can force-idle processors and block per-thread
+      // participation. Zero package ownership plus the architectural per-thread
+      // default of one is the control-free handoff, not a power policy chosen
+      // for the entered kernel.
+      && SoftRebootTrampolineEntryControl.x64HardwareDutyCycleControlNeutral(
+        packageControl: probe_evidence(123), threadControl: probe_evidence(124),
+        hardwareDutyCycleSupport: probe_evidence(125))
+      // IA32_HWP_REQUEST is live per-processor performance and energy policy
+      // as well as supervisor XSAVE component 16. The exact architectural
+      // initial constant is required on the complete machine contract.
+      && SoftRebootTrampolineEntryControl.x64HardwarePStateRequestNeutral(
+        request: probe_evidence(127), hardwarePStateSupport: probe_evidence(126))
+      // IA32_HWP_REQUEST_PKG is shared package policy with the same control-free
+      // autonomous request shape, while IA32_HWP_INTERRUPT owns a live thermal-vector
+      // interrupt source until both enables are zero. The package proof uses
+      // exact support because its architectural initial value is nonzero.
+      && SoftRebootTrampolineEntryControl.x64HardwarePStateMachineControlNeutral(
+        packageRequest: probe_evidence(129), packageRequestSupport: probe_evidence(128),
+        interruptEnable: probe_evidence(130))
+      // IA32_HWP_CTL bit zero reverses the package-control meaning of every
+      // later thread request. It is persistent routing ownership independent
+      // of the request values themselves; exact zero is the reset polarity.
+      && SoftRebootTrampolineEntryControl.x64HardwarePStateControlNeutral(
+        control: probe_evidence(133))
+      // IA32_ENERGY_PERF_BIAS is a separate per-logical-processor power and
+      // latency preference. HWP neutralisation does not erase this dormant or
+      // active bias, so exact zero is required wherever the mechanism exists;
+      // absent implementations retain zero padding.
+      && SoftRebootTrampolineEntryControl.x64EnergyPerformanceBiasNeutral(bias: probe_evidence(131))
+      // IA32_CLOCK_MODULATION's enable and duty-cycle bits are live software
+      // clock throttling of the replacement logical processor. Thermal status
+      // and interrupt delivery are outside this ownership sample; the control
+      // word itself must be exactly the disabled handoff.
+      && SoftRebootTrampolineEntryControl.x64ClockModulationControlNeutral(
+        modulation: probe_evidence(132))
+      // Machine-check CTL/CTL2 banks, global reporting, LMCE routing and the
+      // CR4 master enable decide which later errors interrupt execution and
+      // where. Width-exact zero control reductions close that reporting
+      // ownership without consuming the hardware error evidence held in the
+      // status, address and miscellaneous banks.
+      && SoftRebootTrampolineEntryControl.x64MachineCheckControlNeutral(
+        machineCheckSupport: probe_evidence(135), bankCount: probe_evidence(136),
+        globalControl: probe_evidence(137), controlOr: probe_evidence(138),
+        correctedInterruptSupport: probe_evidence(139),
+        correctedInterruptControlOr: probe_evidence(140),
+        localMachineCheckSupport: probe_evidence(141),
+        localMachineCheckControl: probe_evidence(142),
+        cr4Enable: probe_evidence(143))
+      // The same positive poison puts threshold bit zero in every CTL2 bank.
+      // Firmware threshold composition is not neutralized away with the CMCI
+      // enable: where CTL2 exists every poisoned bit must still be present.
+      && (probe_evidence(139) == 0 || probe_evidence(144) == 1)
       // Branch-trace generation shares the debug-store area proof above;
       // IA32_DEBUGCTL itself, architectural LBR control/depth, OR-reduced
       // implemented entries and the Last Event Record are explicit

@@ -29,14 +29,34 @@ rvMachine=virt
 # and the ratified extension as h from 7.0. Select the host emulator's spelling;
 # RV64_QEMU_CPU remains an explicit override for downstream or future QEMU builds.
 rvCpu=${RV64_QEMU_CPU:-}
+qemuVersion=$(qemu-system-riscv64 --version 2>/dev/null | sed -n 's/.*version \([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p')
+qemuMajor=${qemuVersion%% *}
+qemuMinor=${qemuVersion#* }
+if [ "$qemuMinor" = "$qemuVersion" ]; then qemuMinor=0; fi
 if [ -z "$rvCpu" ]; then
-  qemuVersion=$(qemu-system-riscv64 --version 2>/dev/null | sed -n 's/.*version \([0-9][0-9]*\)\.\([0-9][0-9]*\).*/\1 \2/p')
-  qemuMajor=${qemuVersion%% *}
   if [ -n "$qemuMajor" ] && [ "$qemuMajor" -lt 7 ]; then
     rvCpu='rv64,x-h=true'
   else
     rvCpu='rv64,h=true'
   fi
+fi
+# QEMU's TCG model first implements Zcb in 8.1. Include that exact MMIO
+# coverage on emulators that can execute it while preserving the older H
+# probe elsewhere; RV64_PROBE_ZCB overrides the version-derived choice.
+rvProbeZcb=${RV64_PROBE_ZCB:-}
+if [ -z "$rvProbeZcb" ]; then
+  rvProbeZcb=0
+  if [ -z "${RV64_QEMU_CPU:-}" ] && [ -n "$qemuMajor" ]; then
+    if [ "$qemuMajor" -gt 8 ] || { [ "$qemuMajor" -eq 8 ] && [ "$qemuMinor" -ge 1 ]; }; then
+      rvProbeZcb=1
+    fi
+  fi
+fi
+if [ "$rvProbeZcb" = 1 ]; then
+  case ",$rvCpu," in
+    *,zcb=true,*) ;;
+    *) rvCpu="$rvCpu,zcb=true" ;;
+  esac
 fi
 case "$isa" in
   arm)
@@ -76,7 +96,11 @@ elif [ "${mode:-}" = vmx-build ]; then
   "$tc/swift" "$here/Image.swift" vmx > "$out/entry.s"
   "$tc/swift" "$hv/tests/VMXStageTwoProbe/Instructions.swift" >> "$out/entry.s"
 else
-  "$tc/swift" "$here/Image.swift" > "$out/entry.s"
+  if [ "$isa" = rv64 ] && [ "$rvProbeZcb" = 1 ]; then
+    "$tc/swift" "$here/Image.swift" zcb > "$out/entry.s"
+  else
+    "$tc/swift" "$here/Image.swift" > "$out/entry.s"
+  fi
 fi
 "$tc/clang" -target "$arch" -march="$march" -c "$out/entry.s" -o "$out/entry.o"
 set -- "$@" -target "$arch" -wmo -O -no-allocations -parse-as-library -enable-experimental-feature Embedded -enable-builtin-module -Xfrontend -disable-stack-protector -Xfrontend -function-sections
@@ -88,6 +112,9 @@ if [ "$profile" = irq ]; then probe="$hv/tests/InterruptProbe/Monitor.swift"; fi
 if [ "$profile" = kernel ] || [ "$profile" = metal ] || [ "$profile" = storage ]; then probe="$hv/tests/DebugGuest/Monitor.swift"; fi
 if [ "$profile" = metal ]; then set -- "$@" -D METAL_GUEST; fi
 if [ "$profile" = storage ]; then set -- "$@" -D STORAGE_GUEST "$hv/../tvmm/Sources/TVMM/ReadOnlyBlockGrant.swift"; fi
+if [ "$isa" = rv64 ] && [ "$profile" = probe ] && [ "$rvProbeZcb" = 1 ]; then
+  set -- "$@" -D RV64_PROBE_ZCB
+fi
 if [ "${mode:-}" = vmx-build ]; then probe="$hv/tests/VMXStageTwoProbe/Probe.swift"; fi
 set -- "$@" "$hv/Sources/TarwinHV/"*.swift
 "$tc/swiftc" "$@" -module-name GuestStageTwoProbe -I "$out" -c "$support/Memory.swift" "$support/SVM.swift" "$support/WriteTracking.swift" "$support/IntegerCheck.swift" "$probe" -o "$out/probe.o"

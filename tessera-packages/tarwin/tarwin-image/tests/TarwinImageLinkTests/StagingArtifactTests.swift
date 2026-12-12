@@ -32,6 +32,17 @@ private func stagingX64KernelImage() throws -> [UInt8] {
   ).bytes
 }
 
+private func stagingRV64KernelImage() throws -> [UInt8] {
+  var link = StaticLink(architecture: .rv64)
+  link.relocatedSlots = 64
+  return try linkKernelImage(
+    link.bytes(), architecture: .rv64,
+    metadata: KernelImageMetadata.baseline(
+      .rv64, buildTrain: stagingTrain, tirVersion: stagingTrain,
+      expiryTrain: stagingTrain)!
+  ).bytes
+}
+
 private func stagingBootSet(kernel: [UInt8]) throws -> [UInt8] {
   let configuration =
     "{\"flags\":[],\"kernelOptions\":[],\"securityVersion\":3,\"slot\":\"A\"}"
@@ -726,6 +737,123 @@ private final class StagingBulkCountingBytes: BulkByteSource {
     #expect(
       info.rsdp == 0x1000 && info.uefiTable == 0x1040
         && backingCoversRSDP && backingCoversUEFI && backingIsNotUsable && admitted)
+  }
+
+  /// `--machine-entry` is an rv64 firmware-contract option, not a benign
+  /// architecture-local spelling the other staging modes may ignore.
+  @Test func stagingCommandRejectsMachineEntryOutsideRV64() throws {
+    for architecture in ["aarch64", "x64"] {
+      let result = try runImageToolProcess("tarwin-image-stage", arguments: [
+        architecture, "kernel.timg", "memory.image",
+        "--load", "0x100000", "--ram", "0x0:0x4000000", "--machine-entry",
+      ])
+      #expect(result.exitStatus != 0)
+      #expect(result.stderr.contains("--machine-entry is for rv64"))
+    }
+  }
+
+  /// The machine-mode stand-in assembles device addresses as complete rv64
+  /// constants. A CLINT or test finisher above the signed 32-bit LUI/ADDI
+  /// range remains exact firmware data rather than an assembler precondition.
+  @Test func machineEntryFirmwareCarriesFullWidthDeviceAddresses() throws {
+    func addiParts(_ word: UInt32) -> (rd: UInt32, rs: UInt32, imm: Int32)? {
+      guard word & 0x7f == 0x13, (word >> 12) & 7 == 0 else { return nil }
+      var imm = Int32(word >> 20)
+      if imm & 0x800 != 0 { imm |= ~0xfff }
+      return ((word >> 7) & 31, (word >> 15) & 31, imm)
+    }
+    func slliParts(_ word: UInt32) -> (rd: UInt32, rs: UInt32, shift: UInt32)? {
+      guard word & 0x7f == 0x13, (word >> 12) & 7 == 1, word >> 26 == 0 else { return nil }
+      return ((word >> 7) & 31, (word >> 15) & 31, (word >> 20) & 0x3f)
+    }
+    func constantInStream(_ words: [UInt32], at start: Int) -> (register: UInt32, value: UInt64)? {
+      guard let first = addiParts(words[start]), first.rs == 0, first.imm >= 0,
+        first.imm < 16
+      else { return nil }
+      var value = UInt64(first.imm)
+      var at = start + 1
+      for _ in 0..<5 {
+        guard at < words.count, let shift = slliParts(words[at]), shift.rd == first.rd,
+          shift.rs == first.rd, shift.shift == 12
+        else { return nil }
+        at += 1
+        value <<= 12
+        var chunk: UInt64 = 0
+        var pieces = 0
+        while pieces < 3, at < words.count, let add = addiParts(words[at]),
+          add.rd == first.rd, add.rs == first.rd, add.imm >= 0
+        {
+          chunk += UInt64(add.imm)
+          pieces += 1
+          at += 1
+        }
+        guard chunk < 4096 else { return nil }
+        value = value &+ chunk
+      }
+      return (first.rd, value)
+    }
+
+    let kernel = try stagingRV64KernelImage()
+    let directory = FileManager.default.temporaryDirectory
+      .appendingPathComponent("tarwin-image-stage-machine-" + UUID().uuidString)
+    try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let kernelURL = directory.appendingPathComponent("kernel.timg")
+    let outputURL = directory.appendingPathComponent("memory.image")
+    try Data(kernel).write(to: kernelURL)
+    let clint: UInt64 = 0x1_0000_0000
+    let reset: UInt64 = 0xffff_8000_0000_0000
+
+    _ = try runImageToolSuccessfully("tarwin-image-stage", arguments: [
+      "rv64", kernelURL.path, outputURL.path,
+      "--load", "0x100000", "--ram", "0x0:0x4000000",
+      "--seed", String(repeating: "ff", count: 64), "--machine-entry",
+      "--machine-clint", "0x" + String(clint, radix: 16),
+      "--machine-reset", "0x" + String(reset, radix: 16),
+    ])
+
+    let input = try FileHandle(forReadingFrom: outputURL)
+    defer { try? input.close() }
+    let entryBytes = try stagedFileBytes(input, at: 0, count: 3072)
+    var words: [UInt32] = []
+    for index in stride(from: 0, to: entryBytes.count, by: 4) {
+      var word: UInt32 = 0
+      for byte in 0..<4 { word |= UInt32(entryBytes[index + byte]) << UInt32(byte * 8) }
+      words.append(word)
+    }
+    var constants: [UInt32: [UInt64]] = [:]
+    for index in words.indices.dropLast(16) {
+      if let constant = constantInStream(words, at: index) {
+        constants[constant.register, default: []].append(constant.value)
+      }
+    }
+
+    // The firmware's architectural scratch choices are part of this exact
+    // stand-in: t1 carries the CLINT base and t0 the test-finisher base.
+    #expect(constants[6]?.contains(clint) == true && constants[5]?.contains(reset) == true)
+  }
+
+  /// End-of-RAM reservations are integer input validation, not arithmetic
+  /// that may wrap until the framebuffer appears to fit inside one page.
+  @Test func stagingCommandRejectsWrappedEndOfRamReservationArithmetic() throws {
+    let result = try runImageToolProcess("tarwin-image-stage", arguments: [
+      "x64", "kernel.timg", "memory.image",
+      "--load", "0x1000", "--ram", "0x0:0xfffffffffffff000",
+      "--panic-record", "0xffffffffffffe000", "--debug-console",
+    ])
+    #expect(result.exitStatus != 0)
+    #expect(result.stderr.contains("--debug-console and --panic-record do not fit inside --ram"))
+  }
+
+  /// The RAM option's contract is containment of the load address, not only
+  /// a lower bound somewhere before it.
+  @Test func stagingCommandRejectsRamThatDoesNotContainLoad() throws {
+    let result = try runImageToolProcess("tarwin-image-stage", arguments: [
+      "x64", "kernel.timg", "memory.image",
+      "--load", "0x2000", "--ram", "0x0:0x1000",
+    ])
+    #expect(result.exitStatus != 0)
+    #expect(result.stderr.contains("--ram needs <start>:<bytes> containing --load"))
   }
 
   /// Signed staging is the production artifact boundary rather than a debug

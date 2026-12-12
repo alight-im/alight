@@ -72,15 +72,33 @@ public struct X64GuestFeatures: OptionSet, Equatable, Sendable {
     let limit = cpuid(0, 0).eax
     let leaf1 = limit >= 1 ? cpuid(1, 0) : .zero
     let leaf7 = limit >= 7 ? cpuid(7, 0) : .zero
+    let extendedLimit = cpuid(0x8000_0000, 0).eax
+    let extended1 = extendedLimit >= 0x8000_0001 ? cpuid(0x8000_0001, 0) : .zero
     // XCR0 components exist only with XSAVE.
     let state = limit >= 0xd && leaf1.ecx >> 26 & 1 != 0 ? cpuid(0xd, 0).eax : 0
     func has(_ word: UInt32, _ bits: UInt32) -> Bool { word & bits == bits }
-    if has(leaf1.ecx, 1 << 0 | 1 << 9 | 1 << 13 | 1 << 19 | 1 << 20 | 1 << 23) {
+    // LAHF in long mode is part of the same scalar generation but is
+    // enumerated in the extended leaf; a host cannot satisfy the group from
+    // leaf one alone.
+    if has(leaf1.ecx, 1 << 0 | 1 << 9 | 1 << 13 | 1 << 19 | 1 << 20 | 1 << 23),
+      has(extended1.ecx, 1 << 0)
+    {
       features.insert(.sse4)
     }
     if has(leaf1.ecx, 1 << 1 | 1 << 25) { features.insert(.aes) }
-    if has(leaf1.ecx, 1 << 28), has(state, 1 << 2) { features.insert(.avx) }
-    if features.contains(.avx), has(leaf7.ebx, 1 << 3 | 1 << 5 | 1 << 8) {
+    // AVX's foundation bit does not imply the FMA or F16C members of the
+    // generation. They are separate CPUID bits but one machine feature
+    // group, as is their shared YMM register state.
+    if has(leaf1.ecx, 1 << 12 | 1 << 28 | 1 << 29), has(state, 1 << 2) {
+      features.insert(.avx)
+    }
+    // MOVBE and LZCNT are enumerated apart from AVX2/BMI1/BMI2. All five
+    // instructions are one group: omitting either side here would create a
+    // machine whose CPUID promises instructions the creation admission had
+    // not proved on every host processor.
+    if features.contains(.avx), has(leaf7.ebx, 1 << 3 | 1 << 5 | 1 << 8),
+      has(leaf1.ecx, 1 << 22), has(extended1.ecx, 1 << 5)
+    {
       features.insert(.avx2)
     }
     // Legacy AVX-512 and coherent AVX10 are alternative instruction

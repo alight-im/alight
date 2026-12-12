@@ -87,16 +87,40 @@ public struct RVMMIOAccess {
       // C.LW/LD/SW/SD and C.FLD/FSD (prime-register), plus their SP-relative
       // forms. On RV64 the compressed single-precision floating-point forms
       // are RV32-only; the accepted floating-point forms are all width 8.
+      // Quadrant-zero funct3 four is the Zcb byte/half memory row: its low
+      // operation field selects C.LBU, C.LHU/C.LH, C.SB and C.SH. Those
+      // forms are still one explicit scalar effect, so the same bounded exit
+      // contract carries them when hardware has already admitted Zcb in the
+      // guest. Other encodings in the row are reserved rather than MMIO.
       guard q == 0 || q == 2 else { return nil }
-      if write {
-        guard kind == 5 || kind == 6 || kind == 7 else { return nil }
-        floating = kind == 5
+      let zcb = q == 0 && kind == 4
+      if zcb {
+        let zcbOperation = (inst >> 10) & 7
+        if write {
+          guard zcbOperation == 2 || zcbOperation == 3 else { return nil }
+          // C.SH's encoding fixes bit six at zero; that bit belongs to the
+          // byte form's two-bit displacement only, not to a signed store.
+          guard zcbOperation == 2 || inst & 0x40 == 0 else { return nil }
+          width = zcbOperation == 2 ? 1 : 2
+        } else {
+          guard zcbOperation == 0 || zcbOperation == 1 else { return nil }
+          width = zcbOperation == 0 ? 1 : 2
+        }
+        floating = false
+        // In the load row bit six is the signed-halfword selector. Byte and
+        // unsigned-halfword loads zero-extend; only C.LH sign-extends.
+        signed = !write && zcbOperation == 1 && inst & 0x40 != 0
       } else {
-        guard kind == 1 || kind == 2 || kind == 3 else { return nil }
-        floating = kind == 1
+        if write {
+          guard kind == 5 || kind == 6 || kind == 7 else { return nil }
+          floating = kind == 5
+        } else {
+          guard kind == 1 || kind == 2 || kind == 3 else { return nil }
+          floating = kind == 1
+        }
+        width = kind & 1 == 0 ? 4 : 8
+        signed = !write && !floating
       }
-      width = kind & 1 == 0 ? 4 : 8
-      signed = !write && !floating
       let rawRegister = q == 0 ? 8 + ((inst >> 2) & 7) : (inst >> (write ? 2 : 7)) & 31
       // The x0-reserved compressed load encoding is reserved only in the
       // integer form. F0 is an ordinary valid destination of C.FLDSP.
@@ -105,8 +129,19 @@ public struct RVMMIOAccess {
       let base = q == 0 ? 8 + ((inst >> 7) & 7) : 2
       let displacement: UInt64
       if q == 0 {
-        let extra = width == 4 ? (inst >> 4) & 4 | (inst << 1) & 64 : (inst << 1) & 192
-        displacement = (inst >> 7) & 56 | extra
+        if zcb {
+          // Zcb's byte forms carry uimm[1] in encoding bit five and uimm[0]
+          // in bit six. The half forms carry only the even displacement's
+          // uimm[1] in bit five; bit six is operation evidence rather than a
+          // low displacement bit, matching the architecture's natural half
+          // alignment.
+          displacement = width == 1
+            ? (inst >> 4) & 2 | (inst >> 6) & 1
+            : (inst >> 4) & 2
+        } else {
+          let extra = width == 4 ? (inst >> 4) & 4 | (inst << 1) & 64 : (inst << 1) & 192
+          displacement = (inst >> 7) & 56 | extra
+        }
       } else if write {
         displacement =
           width == 4

@@ -1314,6 +1314,25 @@ _start:
     or %rdx, %rax
     mov %rax, probe_evidence_words + 840(%rip)  /* 105: HFI configuration */
 .Lprobe_hfi_done:
+    /* Logical-processor Thread Director control is independent scheduler
+     * classification ownership.  CPUID leaf six bit 23 enumerates the MSR;
+     * absent implementations keep zero padding. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $6, %eax
+    jb .Lprobe_thread_director_done
+    mov $6, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x800000, %eax            /* Intel Thread Director */
+    jz .Lprobe_thread_director_done
+    mov $0x17d4, %ecx               /* IA32_HW_FEEDBACK_THREAD_CONFIG */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 1072(%rip) /* 134: Thread Director control */
+.Lprobe_thread_director_done:
     /* The user-interrupt file and delivery mask are sampled before the
      * entered kernel can publish receiving, notification or sender
      * composition of its own.  The six MSRs and TESTUI share CPUID.7.0:EDX
@@ -1459,6 +1478,267 @@ _start:
     or %rdx, %rax
     mov %rax, probe_evidence_words + 960(%rip)  /* 120: MPX supervisor control */
 .Lprobe_user_wait_done:
+    /* Hardware duty-cycle controls are power and scheduling ownership rather
+     * than thread context.  Sample the package enable and this logical
+     * processor's participation control only when CPUID enumerates the HDC
+     * base-register contract; absent machines retain zero padding. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $6, %eax
+    jb .Lprobe_hdc_done
+    mov $6, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x2000, %eax              /* HDC base registers */
+    jz .Lprobe_hdc_done
+    mov $1, %rax
+    mov %rax, probe_evidence_words + 1000(%rip) /* 125: HDC support */
+    mov $0xdb0, %ecx                /* IA32_PKG_HDC_CTL */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 984(%rip)  /* 123: package HDC control */
+    mov $0xdb1, %ecx                /* IA32_PM_CTL1 */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 992(%rip)  /* 124: thread HDC control */
+.Lprobe_hdc_done:
+    /* IA32_HWP_REQUEST is live per-logical-processor power policy and the
+     * sole register of supervisor XSAVE component 16.  The exact proof uses
+     * the complete machine contract: HWP base plus the EPP field, because
+     * unsupported fields read as zero and therefore cannot prove the
+     * architectural initial constant, plus the component enumeration.  Other
+     * machines retain zero padding even though the trampoline still resets
+     * the direct MSR whenever the base register exists. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %eax, %r15d                 /* maximum basic leaf */
+    cmp $6, %r15d
+    jb .Lprobe_hwp_request_done
+    mov $6, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %eax, %r14d                 /* HWP evidence */
+    test $0x80, %r14d               /* HWP base registers */
+    jz .Lprobe_hwp_request_done
+    test $0x400, %r14d              /* HWP energy/performance preference */
+    jz .Lprobe_hwp_request_done
+    cmp $0xd, %r15d
+    jb .Lprobe_hwp_request_done
+    mov $0xd, %eax
+    mov $1, %ecx
+    cpuid
+    test $0x10000, %ecx             /* supervisor component 16: HWP */
+    jz .Lprobe_hwp_request_done
+    mov $1, %rax
+    mov %rax, probe_evidence_words + 1008(%rip) /* 126: HWP proof support */
+    mov $0x774, %ecx                /* IA32_HWP_REQUEST */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 1016(%rip) /* 127: HWP request */
+.Lprobe_hwp_request_done:
+    /* The package request and notification enables are direct machine
+     * composition independent of the thread component proof above.  The
+     * package proof requires the EPP field because unsupported fields read as
+     * zero and cannot distinguish the exact neutral package handoff. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $6, %eax
+    jb .Lprobe_hwp_machine_done
+    mov $6, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %eax, %r14d
+    /* IA32_HWP_CTL is the persistent package-control polarity.  It is
+     * accessible only after the write-once HWP enable is active; when that
+     * enable is clear no software can have opened the MSR since reset, so the
+     * architectural zero padding here is also the unreachable reset word. */
+    test $0x80, %r14d               /* HWP base registers */
+    jz .Lprobe_hwp_control_sampled
+    test $0x400000, %r14d           /* HWP_CTL */
+    jz .Lprobe_hwp_control_sampled
+    mov $0x770, %ecx                /* IA32_PM_ENABLE */
+    rdmsr
+    test $1, %eax                   /* HWP_ENABLE */
+    jz .Lprobe_hwp_control_sampled
+    mov $0x776, %ecx                /* IA32_HWP_CTL */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 1064(%rip) /* 133: HWP package polarity */
+.Lprobe_hwp_control_sampled:
+    test $0x800, %r14d              /* HWP_REQUEST_PKG */
+    jz .Lprobe_hwp_package_sampled
+    test $0x400, %r14d              /* HWP energy/performance preference */
+    jz .Lprobe_hwp_package_sampled
+    mov $1, %rax
+    mov %rax, probe_evidence_words + 1024(%rip) /* 128: package HWP support */
+    mov $0x772, %ecx                /* IA32_HWP_REQUEST_PKG */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 1032(%rip) /* 129: package HWP request */
+.Lprobe_hwp_package_sampled:
+    test $0x100, %r14d              /* HWP_INTERRUPT */
+    jz .Lprobe_hwp_machine_done
+    mov $0x773, %ecx                /* IA32_HWP_INTERRUPT */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 1040(%rip) /* 130: HWP notifications */
+.Lprobe_hwp_machine_done:
+    /* IA32_ENERGY_PERF_BIAS is separate power and latency policy rather than
+     * part of the HWP request component.  Sample it only where CPUID leaf six
+     * enumerates the architectural mechanism; other machines retain zero
+     * padding. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $6, %eax
+    jb .Lprobe_energy_performance_bias_done
+    mov $6, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $8, %ecx                   /* energy/performance bias */
+    jz .Lprobe_energy_performance_bias_done
+    mov $0x1b0, %ecx                /* IA32_ENERGY_PERF_BIAS */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 1048(%rip) /* 131: energy/performance bias */
+.Lprobe_energy_performance_bias_done:
+    /* IA32_CLOCK_MODULATION is live software clock-throttling control.  Sample
+     * it behind the same CPUID thermal-control and clock-modulation MSR
+     * enumeration the trampoline uses; other machines retain zero padding. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $1, %eax
+    jb .Lprobe_clock_modulation_done
+    mov $1, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x400000, %edx            /* thermal-control and clock-modulation MSRs */
+    jz .Lprobe_clock_modulation_done
+    mov $0x19a, %ecx                /* IA32_CLOCK_MODULATION */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 1056(%rip) /* 132: clock modulation */
+.Lprobe_clock_modulation_done:
+    /* Machine-check controls are sampled before the entered kernel can publish
+     * its own error ownership.  The OR reductions cover exactly the implemented
+     * bank width; status, address and miscellaneous registers are hardware
+     * error evidence and deliberately are not part of this control proof. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $1, %eax
+    jb .Lprobe_machine_check_sample_done
+    mov $1, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %edx, %r15d                 /* MCE/MCA feature evidence */
+    test $0x80, %r15d               /* MCE: CR4 master control exists */
+    jz .Lprobe_machine_check_sample_done
+    test $0x4000, %r15d             /* MCA: machine-check bank architecture */
+    jz .Lprobe_machine_check_cr4_sample
+    mov $0x179, %ecx                /* IA32_MCG_CAP */
+    rdmsr
+    mov %eax, %r14d                 /* capabilities */
+    and $0xff, %eax
+    test %eax, %eax
+    jz .Lprobe_machine_check_cr4_sample
+    cmp $32, %eax
+    ja .Lprobe_machine_check_cr4_sample
+    mov %eax, %r13d                 /* implemented bank count */
+    mov $1, %rax
+    mov %rax, probe_evidence_words + 1080(%rip) /* 135: machine-check support */
+    mov %r13, probe_evidence_words + 1088(%rip) /* 136: bank count */
+    test $0x100, %r14d              /* MCG_CTL exists */
+    jz .Lprobe_machine_check_global_sampled
+    mov $0x17b, %ecx                /* IA32_MCG_CTL */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 1096(%rip) /* 137: global control */
+.Lprobe_machine_check_global_sampled:
+    xor %r12d, %r12d                /* control OR reduction */
+    xor %r15d, %r15d                /* bank index */
+.Lprobe_machine_check_ctl_sample:
+    cmp %r13d, %r15d
+    jae .Lprobe_machine_check_ctl_sampled
+    mov %r15d, %ecx
+    shl $2, %ecx
+    add $0x400, %ecx                /* IA32_MCi_CTL */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    or %rax, %r12
+    inc %r15d
+    jmp .Lprobe_machine_check_ctl_sample
+.Lprobe_machine_check_ctl_sampled:
+    mov %r12, probe_evidence_words + 1104(%rip) /* 138: MCi_CTL OR */
+    test $0x400, %r14d              /* corrected machine-check interrupt */
+    jz .Lprobe_machine_check_ctl2_evidence_done
+    mov $1, %rax
+    mov %rax, probe_evidence_words + 1112(%rip) /* 139: CTL2 support */
+    xor %r12d, %r12d
+    mov $1, %ebx                    /* every poisoned first-error threshold survives */
+    xor %r15d, %r15d
+.Lprobe_machine_check_ctl2_sample:
+    cmp %r13d, %r15d
+    jae .Lprobe_machine_check_ctl2_sampled
+    mov %r15d, %ecx
+    add $0x280, %ecx                /* IA32_MCi_CTL2 */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, %r10
+    and $1, %r10d                   /* the poisoned firmware-threshold bit */
+    and %r10, %rbx
+    and $0x40000000, %rax           /* CMCI enable ownership, not firmware threshold */
+    or %rax, %r12
+    inc %r15d
+    jmp .Lprobe_machine_check_ctl2_sample
+.Lprobe_machine_check_ctl2_sampled:
+    mov %r12, probe_evidence_words + 1120(%rip) /* 140: MCi_CTL2 OR */
+    mov %rbx, probe_evidence_words + 1152(%rip) /* 144: every threshold bit preserved */
+.Lprobe_machine_check_ctl2_evidence_done:
+    test $0x8000000, %r14d          /* LMCE capability */
+    jz .Lprobe_machine_check_cr4_sample
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $0x756e6547, %ebx           /* Intel */
+    jne .Lprobe_machine_check_cr4_sample
+    cmp $0x49656e69, %edx
+    jne .Lprobe_machine_check_cr4_sample
+    cmp $0x6c65746e, %ecx
+    jne .Lprobe_machine_check_cr4_sample
+    mov $0x3a, %ecx                 /* IA32_FEATURE_CONTROL */
+    rdmsr
+    and $0x100001, %eax
+    cmp $0x100001, %eax
+    jne .Lprobe_machine_check_cr4_sample
+    mov $1, %rax
+    mov %rax, probe_evidence_words + 1128(%rip) /* 141: LMCE support */
+    mov $0x4d0, %ecx                /* IA32_MCG_EXT_CTL */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 1136(%rip) /* 142: LMCE control */
+.Lprobe_machine_check_cr4_sample:
+    mov %cr4, %rax
+    shr $6, %rax
+    and $1, %rax                    /* MCE */
+    mov %rax, probe_evidence_words + 1144(%rip) /* 143: CR4 machine-check enable */
+.Lprobe_machine_check_sample_done:
     /* Vector-register data is entry evidence independent of the component
      * controls above.  Capture the legacy x87 environment before touching
      * vector state.  FNSTENV also masks x87 exceptions after storing, but
@@ -1466,27 +1746,27 @@ _start:
      * protected-mode environment layout has control, status and full tag
      * words at byte offsets 0, 4 and 8; bytes 12...27 are the exception
      * instruction/data pointer, selector and opcode residue ORed below. */
-    fnstenv probe_evidence_words + 1024(%rip)
-    movzwl probe_evidence_words + 1024(%rip), %eax
+    fnstenv probe_evidence_words + 2048(%rip)
+    movzwl probe_evidence_words + 2048(%rip), %eax
     mov %rax, probe_evidence_words + 720(%rip)   /* 90: x87 control */
-    movzwl probe_evidence_words + 1028(%rip), %eax
+    movzwl probe_evidence_words + 2052(%rip), %eax
     mov %rax, probe_evidence_words + 728(%rip)   /* 91: x87 status */
-    movzwl probe_evidence_words + 1032(%rip), %eax
+    movzwl probe_evidence_words + 2056(%rip), %eax
     mov %rax, probe_evidence_words + 736(%rip)   /* 92: x87 tag */
-    mov probe_evidence_words + 1036(%rip), %r10  /* environment bytes 12...19 */
-    or probe_evidence_words + 1044(%rip), %r10   /* environment bytes 20...27 */
+    mov probe_evidence_words + 2060(%rip), %r10  /* environment bytes 12...19 */
+    or probe_evidence_words + 2068(%rip), %r10   /* environment bytes 20...27 */
     mov %r10, probe_evidence_words + 808(%rip)   /* 101: x87 exception OR */
-    stmxcsr probe_evidence_words + 1024(%rip)
-    mov probe_evidence_words + 1024(%rip), %eax
+    stmxcsr probe_evidence_words + 2048(%rip)
+    mov probe_evidence_words + 2048(%rip), %eax
     mov %rax, probe_evidence_words + 744(%rip)   /* 93: MXCSR */
     /* Store each architectural xmm register and scalar-OR both qwords of its
      * 128-bit lane.  The stores do not modify the lane file, so the complete
      * reduction is exact even when a wider measurement below is absent. */
     xor %r10d, %r10d
 .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-    movdqu %xmm\n, probe_evidence_words + 1024(%rip)
-    or probe_evidence_words + 1024(%rip), %r10
-    or probe_evidence_words + 1032(%rip), %r10
+    movdqu %xmm\n, probe_evidence_words + 2048(%rip)
+    or probe_evidence_words + 2048(%rip), %r10
+    or probe_evidence_words + 2056(%rip), %r10
 .endr
     mov %r10, probe_evidence_words + 752(%rip)   /* 94: xmm OR */
     /* Wider lanes are measurable only after opening the machine's valid user
@@ -1563,6 +1843,95 @@ _start:
     .byte 0xd5,0x4d,0x09,0xfa       /* or %r31,%r10 */
     mov %r10, probe_evidence_words + 904(%rip)  /* 113: APX extended-register OR */
 .Lprobe_apx_sampled:
+    /* MPX's BNDREGS and BNDCSR components are live user XSAVE state outside
+     * the ordinary vector lanes.  Measure both architectural 64-byte
+     * components through the standard-format component offsets CPUID itself
+     * publishes.  The scratch line is 6144 bytes here, so both offset plus
+     * size pairs are bounded before XSAVE is allowed to write it. */
+    xor %eax, %eax
+    cpuid
+    cmp $7, %eax
+    jb .Lprobe_mpx_user_sampled
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x4000, %ebx              /* MPX */
+    jz .Lprobe_mpx_user_sampled
+    mov %r13d, %eax
+    and $0x18, %eax                 /* BNDREGS and BNDCSR */
+    cmp $0x18, %eax
+    jne .Lprobe_mpx_user_sampled
+    mov $0xd, %eax
+    mov $3, %ecx                    /* BNDREGS */
+    cpuid
+    cmp $64, %eax
+    jb .Lprobe_mpx_user_sampled
+    mov %ebx, %r10d                  /* standard-format BNDREGS offset */
+    mov $0xd, %eax
+    mov $4, %ecx                    /* BNDCSR */
+    cpuid
+    cmp $64, %eax
+    jb .Lprobe_mpx_user_sampled
+    mov %ebx, %r9d                  /* standard-format BNDCSR offset */
+    lea 64(%r10), %rax
+    cmp $3072, %rax
+    ja .Lprobe_mpx_user_sampled
+    lea 64(%r9), %rax
+    cmp $3072, %rax
+    ja .Lprobe_mpx_user_sampled
+    /* XSAVE may use its init optimization for an already-neutral component,
+     * leaving payload bytes untouched and merely clearing its XSTATE_BV bit.
+     * Zero both exact payload destinations first: untouched bytes then mean
+     * the same architectural zero state rather than stale scratch residue. */
+    lea probe_evidence_words + 2048(%rip), %rdx
+    add %r10, %rdx
+    xor %eax, %eax
+    mov %rax, 0(%rdx)
+    mov %rax, 8(%rdx)
+    mov %rax, 16(%rdx)
+    mov %rax, 24(%rdx)
+    mov %rax, 32(%rdx)
+    mov %rax, 40(%rdx)
+    mov %rax, 48(%rdx)
+    mov %rax, 56(%rdx)
+    lea probe_evidence_words + 2048(%rip), %rdx
+    add %r9, %rdx
+    mov %rax, 0(%rdx)
+    mov %rax, 8(%rdx)
+    mov %rax, 16(%rdx)
+    mov %rax, 24(%rdx)
+    mov %rax, 32(%rdx)
+    mov %rax, 40(%rdx)
+    mov %rax, 48(%rdx)
+    mov %rax, 56(%rdx)
+    mov $0x18, %eax                 /* XCR0 components 3 and 4 only */
+    xor %edx, %edx
+    xsave64 probe_evidence_words + 2048(%rip)
+    lea probe_evidence_words + 2048(%rip), %rdx
+    add %r10, %rdx
+    xor %r10d, %r10d
+    or 0(%rdx), %r10
+    or 8(%rdx), %r10
+    or 16(%rdx), %r10
+    or 24(%rdx), %r10
+    or 32(%rdx), %r10
+    or 40(%rdx), %r10
+    or 48(%rdx), %r10
+    or 56(%rdx), %r10
+    mov %r10, probe_evidence_words + 968(%rip)   /* 121: BNDREGS OR */
+    lea probe_evidence_words + 2048(%rip), %rdx
+    add %r9, %rdx
+    xor %r10d, %r10d
+    or 0(%rdx), %r10
+    or 8(%rdx), %r10
+    or 16(%rdx), %r10
+    or 24(%rdx), %r10
+    or 32(%rdx), %r10
+    or 40(%rdx), %r10
+    or 48(%rdx), %r10
+    or 56(%rdx), %r10
+    mov %r10, probe_evidence_words + 976(%rip)   /* 122: BNDCSR OR */
+.Lprobe_mpx_user_sampled:
     /* XSAVE's fixed legacy region exposes the physical x87/MMX storage lane
      * even though FNINIT has tagged every register empty.  Request only
      * component zero so the frame is the fixed 576-byte legacy/header form;
@@ -1570,11 +1939,11 @@ _start:
      * low qword and high word exactly. */
     mov $1, %eax                    /* x87 component only */
     xor %edx, %edx
-    xsave64 probe_evidence_words + 1024(%rip)
+    xsave64 probe_evidence_words + 2048(%rip)
     xor %r10d, %r10d
 .irp n,0,1,2,3,4,5,6,7
-    or probe_evidence_words + 1056 + (16 * \n)(%rip), %r10
-    movzwl probe_evidence_words + 1064 + (16 * \n)(%rip), %eax
+    or probe_evidence_words + 2080 + (16 * \n)(%rip), %r10
+    movzwl probe_evidence_words + 2088 + (16 * \n)(%rip), %eax
     or %rax, %r10
 .endr
     mov %r10, probe_evidence_words + 800(%rip)   /* 100: x87 data OR */
@@ -1588,11 +1957,11 @@ _start:
     jz .Lprobe_ymm_sampled
     xor %r10d, %r10d
 .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-    vmovdqu %ymm\n, probe_evidence_words + 1024(%rip)
-    or probe_evidence_words + 1024(%rip), %r10
-    or probe_evidence_words + 1032(%rip), %r10
-    or probe_evidence_words + 1040(%rip), %r10
-    or probe_evidence_words + 1048(%rip), %r10
+    vmovdqu %ymm\n, probe_evidence_words + 2048(%rip)
+    or probe_evidence_words + 2048(%rip), %r10
+    or probe_evidence_words + 2056(%rip), %r10
+    or probe_evidence_words + 2064(%rip), %r10
+    or probe_evidence_words + 2072(%rip), %r10
 .endr
     mov %r10, probe_evidence_words + 760(%rip)   /* 95: ymm OR */
 .Lprobe_ymm_sampled:
@@ -1617,15 +1986,15 @@ _start:
     jz .Lprobe_zmm_sampled
     xor %r10d, %r10d
 .irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
-    vmovdqu64 %zmm\n, probe_evidence_words + 1024(%rip)
-    or probe_evidence_words + 1024(%rip), %r10
-    or probe_evidence_words + 1032(%rip), %r10
-    or probe_evidence_words + 1040(%rip), %r10
-    or probe_evidence_words + 1048(%rip), %r10
-    or probe_evidence_words + 1056(%rip), %r10
-    or probe_evidence_words + 1064(%rip), %r10
-    or probe_evidence_words + 1072(%rip), %r10
-    or probe_evidence_words + 1080(%rip), %r10
+    vmovdqu64 %zmm\n, probe_evidence_words + 2048(%rip)
+    or probe_evidence_words + 2048(%rip), %r10
+    or probe_evidence_words + 2056(%rip), %r10
+    or probe_evidence_words + 2064(%rip), %r10
+    or probe_evidence_words + 2072(%rip), %r10
+    or probe_evidence_words + 2080(%rip), %r10
+    or probe_evidence_words + 2088(%rip), %r10
+    or probe_evidence_words + 2096(%rip), %r10
+    or probe_evidence_words + 2104(%rip), %r10
 .endr
     mov %r10, probe_evidence_words + 768(%rip)   /* 96: zmm OR */
     /* Measure opmask state through its XSAVE component rather than through a
@@ -1645,8 +2014,8 @@ _start:
     ja .Lprobe_opmask_xsave_done
     mov $0x20, %eax                 /* XCR0 component 5 only */
     xor %edx, %edx
-    xsave64 probe_evidence_words + 1024(%rip)
-    lea probe_evidence_words + 1024(%rip), %rdx
+    xsave64 probe_evidence_words + 2048(%rip)
+    lea probe_evidence_words + 2048(%rip), %rdx
     add %r9, %rdx
     xor %r10d, %r10d
     or 0(%rdx), %r10
@@ -1684,16 +2053,16 @@ _start:
     and $0x60000, %eax
     cmp $0x60000, %eax
     jne .Lprobe_amx_sampled
-    sttilecfg probe_evidence_words + 1024(%rip)
+    sttilecfg probe_evidence_words + 2048(%rip)
     xor %r10d, %r10d
-    or probe_evidence_words + 1024(%rip), %r10
-    or probe_evidence_words + 1032(%rip), %r10
-    or probe_evidence_words + 1040(%rip), %r10
-    or probe_evidence_words + 1048(%rip), %r10
-    or probe_evidence_words + 1056(%rip), %r10
-    or probe_evidence_words + 1064(%rip), %r10
-    or probe_evidence_words + 1072(%rip), %r10
-    or probe_evidence_words + 1080(%rip), %r10
+    or probe_evidence_words + 2048(%rip), %r10
+    or probe_evidence_words + 2056(%rip), %r10
+    or probe_evidence_words + 2064(%rip), %r10
+    or probe_evidence_words + 2072(%rip), %r10
+    or probe_evidence_words + 2080(%rip), %r10
+    or probe_evidence_words + 2088(%rip), %r10
+    or probe_evidence_words + 2096(%rip), %r10
+    or probe_evidence_words + 2104(%rip), %r10
     mov %r10, probe_evidence_words + 792(%rip)   /* 99: tile-config OR */
 .Lprobe_amx_sampled:
 .Lprobe_measurement_close:
@@ -2138,6 +2507,25 @@ function probe_enter_trampoline
     mov $0x17d1, %ecx               /* IA32_HW_FEEDBACK_CONFIG */
     wrmsr
 .Lprobe_hfi_poison_done:
+    /* Positive logical-processor Thread Director residue.  The architecture
+     * permits this enable independent of the package feedback configuration;
+     * a zero first-instruction sample can therefore come only from the copied
+     * trampoline's reset where the mechanism exists. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $6, %eax
+    jb .Lprobe_thread_director_poison_done
+    mov $6, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x800000, %eax            /* Intel Thread Director */
+    jz .Lprobe_thread_director_poison_done
+    mov $1, %eax                    /* logical-processor feedback enabled */
+    xor %edx, %edx
+    mov $0x17d4, %ecx               /* IA32_HW_FEEDBACK_THREAD_CONFIG */
+    wrmsr
+.Lprobe_thread_director_poison_done:
     /* Positive user-wait and user-monitor policy residue immediately before
      * the jump.  UMWAIT receives the C0.2 disable plus a nonzero maximum-time
      * bit; where the monitor controls are enumerated, IGN_UMONITOR is cleared
@@ -2180,6 +2568,258 @@ function probe_enter_trampoline
 .Lprobe_umon_mitigation_poisoned:
     wrmsr
 .Lprobe_user_wait_poison_done:
+    /* Positive hardware duty-cycle residue.  Enabling the package control
+     * while blocking this logical processor is the exact inverse of the
+     * architectural handoff values: the package may force HDC idle, while
+     * this thread's participation is blocked.  Blocking the current thread
+     * keeps the poison itself from idling away the probe before the jump;
+     * other processors are already parked. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $6, %eax
+    jb .Lprobe_hdc_poison_done
+    mov $6, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x2000, %eax              /* HDC base registers */
+    jz .Lprobe_hdc_poison_done
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0xdb1, %ecx                /* IA32_PM_CTL1: participation blocked first */
+    wrmsr
+    mov $1, %eax
+    mov $0xdb0, %ecx                /* IA32_PKG_HDC_CTL: force-idle ownership */
+    wrmsr
+.Lprobe_hdc_poison_done:
+    /* Positive hardware P-state request residue.  The written minimum,
+     * maximum and desired fields are all valid nonzero local-processor hints
+     * with autonomous selection displaced; the high package-control and
+     * valid bits are zero.  Where fast posted writes are active, drain both
+     * sides of the poison so the residue is architectural before the jump
+     * and cannot still be in transit inside the processor. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %eax, %r15d                 /* maximum basic leaf */
+    cmp $6, %r15d
+    jb .Lprobe_hwp_request_poison_done
+    mov $6, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %eax, %r14d                 /* HWP evidence */
+    test $0x80, %r14d               /* HWP base registers */
+    jz .Lprobe_hwp_request_poison_done
+    test $0x400, %r14d              /* HWP energy/performance preference */
+    jz .Lprobe_hwp_request_poison_done
+    cmp $0xd, %r15d
+    jb .Lprobe_hwp_request_poison_done
+    mov $0xd, %eax
+    mov $1, %ecx
+    cpuid
+    test $0x10000, %ecx             /* supervisor component 16: HWP */
+    jz .Lprobe_hwp_request_poison_done
+    xor %r13d, %r13d                /* fast access is not active */
+    test $0x40000, %r14d            /* FAST_IA32_HWP_REQUEST support */
+    jz .Lprobe_hwp_request_poison_write
+    mov $0x657, %ecx                /* FAST_UNCORE_MSRS_CTL */
+    rdmsr
+    and $1, %eax                    /* write-once fast-access enable */
+    mov %eax, %r13d
+    test %eax, %eax
+    jz .Lprobe_hwp_request_poison_write
+    mov $0x65e, %ecx                /* FAST_UNCORE_MSRS_STATUS */
+.Lprobe_hwp_request_pre_poison_drain:
+    rdmsr
+    test $1, %eax
+    jnz .Lprobe_hwp_request_pre_poison_drain
+.Lprobe_hwp_request_poison_write:
+    mov $0x1ff01, %eax             /* min 1, max 0xff, desired 1, epp 0 */
+    xor %edx, %edx
+    mov $0x774, %ecx                /* IA32_HWP_REQUEST */
+    wrmsr
+    test %r13d, %r13d
+    jz .Lprobe_hwp_request_poison_done
+    mov $0x65e, %ecx                /* FAST_UNCORE_MSRS_STATUS */
+.Lprobe_hwp_request_poison_drain:
+    rdmsr
+    test $1, %eax
+    jnz .Lprobe_hwp_request_poison_drain
+.Lprobe_hwp_request_poison_done:
+    /* Positive package-request, package-polarity and notification residue.
+     * These MSRs are direct power/interrupt composition independent of
+     * whether the exact thread-component proof contract exists. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $6, %eax
+    jb .Lprobe_hwp_machine_poison_done
+    mov $6, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %eax, %r14d
+    /* IA32_HWP_CTL bit zero would be enough to reverse thread/package
+     * routing after entry.  It can be armed only when the write-once HWP
+     * enable is already active; otherwise it is architecturally inaccessible
+     * and still in its zero reset state. */
+    test $0x80, %r14d               /* HWP base registers */
+    jz .Lprobe_hwp_control_poisoned
+    test $0x400000, %r14d           /* HWP_CTL */
+    jz .Lprobe_hwp_control_poisoned
+    mov $0x770, %ecx                /* IA32_PM_ENABLE */
+    rdmsr
+    test $1, %eax                   /* HWP_ENABLE */
+    jz .Lprobe_hwp_control_poisoned
+    mov $1, %eax                    /* reversed package-control polarity */
+    xor %edx, %edx
+    mov $0x776, %ecx                /* IA32_HWP_CTL */
+    wrmsr
+.Lprobe_hwp_control_poisoned:
+    test $0x800, %r14d              /* HWP_REQUEST_PKG */
+    jz .Lprobe_hwp_package_poisoned
+    test $0x400, %r14d              /* HWP energy/performance preference */
+    jz .Lprobe_hwp_package_poisoned
+    mov $0x1ff01, %eax              /* nonzero package performance policy */
+    xor %edx, %edx
+    mov $0x772, %ecx                /* IA32_HWP_REQUEST_PKG */
+    wrmsr
+.Lprobe_hwp_package_poisoned:
+    test $0x100, %r14d              /* HWP_INTERRUPT */
+    jz .Lprobe_hwp_machine_poison_done
+    mov $3, %eax                    /* both base notification enables */
+    xor %edx, %edx
+    mov $0x773, %ecx                /* IA32_HWP_INTERRUPT */
+    wrmsr
+.Lprobe_hwp_machine_poison_done:
+    /* Positive energy/performance-bias residue.  The maximum energy-saving
+     * preference is a valid nonzero architectural bias and is independent of
+     * whether HWP is present, so a zero sample at entry can only come from
+     * the copied trampoline's reset of this separate MSR. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $6, %eax
+    jb .Lprobe_energy_performance_bias_poison_done
+    mov $6, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $8, %ecx                   /* energy/performance bias */
+    jz .Lprobe_energy_performance_bias_poison_done
+    mov $0xf, %eax                  /* maximum energy-saving preference */
+    xor %edx, %edx
+    mov $0x1b0, %ecx                /* IA32_ENERGY_PERF_BIAS */
+    wrmsr
+.Lprobe_energy_performance_bias_poison_done:
+    /* Positive software clock-modulation residue.  Duty-cycle seven with the
+     * enable bit set is a valid nonzero ownership word while remaining the
+     * least disruptive nonzero modulation for the few instructions before
+     * the jump.  The CPUID thermal-control and clock-modulation MSR
+     * enumeration is the same one the copied trampoline uses. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $1, %eax
+    jb .Lprobe_clock_modulation_poison_done
+    mov $1, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x400000, %edx            /* thermal-control and clock-modulation MSRs */
+    jz .Lprobe_clock_modulation_poison_done
+    mov $0x1e, %eax                 /* enabled, duty-cycle seven */
+    xor %edx, %edx
+    mov $0x19a, %ecx                /* IA32_CLOCK_MODULATION */
+    wrmsr
+.Lprobe_clock_modulation_poison_done:
+    /* Positive machine-check reporting residue.  Every implemented CTL bank
+     * receives the same all-sources reporting composition Tarwin publishes,
+     * corrected-interrupt banks receive a valid enable and first-error
+     * threshold where the mechanism exists, accessible LMCE routing is armed,
+     * and CR4.MCE is opened last exactly as machine-check enablement does.
+     * The few instructions before the jump do not depend on an error arriving;
+     * zero control reductions at entry can only come from the trampoline's
+     * ownership reset.  r8 through r11 still carry helper inputs, so the width
+     * loops use only r12 through r15 beside CPUID/MSR scratch. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $1, %eax
+    jb .Lprobe_machine_check_poison_done
+    mov $1, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %edx, %r15d                 /* MCE/MCA feature evidence */
+    test $0x80, %r15d               /* MCE: CR4 master control exists */
+    jz .Lprobe_machine_check_poison_done
+    test $0x4000, %r15d             /* MCA: machine-check bank architecture */
+    jz .Lprobe_machine_check_master_poison
+    mov $0x179, %ecx                /* IA32_MCG_CAP */
+    rdmsr
+    mov %eax, %r14d                 /* capabilities */
+    and $0xff, %eax
+    test %eax, %eax
+    jz .Lprobe_machine_check_master_poison
+    cmp $32, %eax
+    ja .Lprobe_machine_check_master_poison
+    mov %eax, %r13d                 /* implemented bank count */
+    test $0x100, %r14d              /* MCG_CTL exists */
+    jz .Lprobe_machine_check_global_poisoned
+    mov $0xffffffff, %eax
+    mov $0xffffffff, %edx
+    mov $0x17b, %ecx                /* IA32_MCG_CTL */
+    wrmsr
+.Lprobe_machine_check_global_poisoned:
+    xor %r12d, %r12d
+.Lprobe_machine_check_ctl_poison:
+    cmp %r13d, %r12d
+    jae .Lprobe_machine_check_ctl_poison_done
+    mov %r12d, %ecx
+    shl $2, %ecx
+    add $0x400, %ecx                /* IA32_MCi_CTL */
+    mov $0xffffffff, %eax
+    mov $0xffffffff, %edx
+    wrmsr
+    inc %r12d
+    jmp .Lprobe_machine_check_ctl_poison
+.Lprobe_machine_check_ctl_poison_done:
+    test $0x400, %r14d              /* corrected machine-check interrupt */
+    jz .Lprobe_machine_check_ctl2_poison_done
+    xor %r12d, %r12d
+.Lprobe_machine_check_ctl2_poison:
+    cmp %r13d, %r12d
+    jae .Lprobe_machine_check_ctl2_poison_done
+    mov %r12d, %ecx
+    add $0x280, %ecx                /* IA32_MCi_CTL2 */
+    mov $0x40000001, %eax           /* CMCI enable, first-error threshold */
+    xor %edx, %edx
+    wrmsr
+    inc %r12d
+    jmp .Lprobe_machine_check_ctl2_poison
+.Lprobe_machine_check_ctl2_poison_done:
+    test $0x8000000, %r14d          /* LMCE capability */
+    jz .Lprobe_machine_check_master_poison
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $0x756e6547, %ebx           /* Intel */
+    jne .Lprobe_machine_check_master_poison
+    cmp $0x49656e69, %edx
+    jne .Lprobe_machine_check_master_poison
+    cmp $0x6c65746e, %ecx
+    jne .Lprobe_machine_check_master_poison
+    mov $0x3a, %ecx                 /* IA32_FEATURE_CONTROL */
+    rdmsr
+    and $0x100001, %eax
+    cmp $0x100001, %eax
+    jne .Lprobe_machine_check_master_poison
+    mov $1, %eax                    /* local machine-check delivery */
+    xor %edx, %edx
+    mov $0x4d0, %ecx                /* IA32_MCG_EXT_CTL */
+    wrmsr
+.Lprobe_machine_check_master_poison:
+    mov %cr4, %rax
+    bts $6, %rax                    /* MCE: reporting master enable */
+    mov %rax, %cr4
+.Lprobe_machine_check_poison_done:
     /* Positive vector-state-control residue.  Tarwin's admitted machine has
      * XSAVE and AVX, so the data lane can be poisoned under XCR0=7 and every
      * valid optional component before the final narrowing below.  CR0.EM/TS
@@ -2257,6 +2897,48 @@ function probe_enter_trampoline
     xor %edx, %edx
     mov $0xd90, %ecx                /* IA32_BNDCFGS */
     wrmsr
+    /* Poison the user half of MPX as live XSAVE state as well.  Build a
+     * standard-format image whose XSTATE_BV selects BNDREGS and BNDCSR, give
+     * every bound register nonzero upper/lower words and make BNDCFGU a
+     * valid enabled configuration naming a canonical nonzero user directory.
+     * XRSTOR loads that exact component pair while every user component is
+     * open; narrowing XCR0 below then cannot erase it. */
+    lea probe_mpx_poison_image(%rip), %r8
+    movq $0x18, 512(%r8)            /* XSTATE_BV: BNDREGS and BNDCSR */
+    mov $0xd, %eax
+    mov $3, %ecx                    /* BNDREGS */
+    cpuid
+    cmp $64, %eax
+    jb .Lprobe_mpx_poison_done
+    mov %ebx, %r9d                  /* standard-format component offset */
+    lea 64(%rbx), %rax
+    cmp $2048, %rax
+    ja .Lprobe_mpx_poison_done
+    lea (%r8,%r9), %rdx
+    mov $-1, %rax
+    mov %rax, 0(%rdx)
+    mov %rax, 8(%rdx)
+    mov %rax, 16(%rdx)
+    mov %rax, 24(%rdx)
+    mov %rax, 32(%rdx)
+    mov %rax, 40(%rdx)
+    mov %rax, 48(%rdx)
+    mov %rax, 56(%rdx)
+    mov $0xd, %eax
+    mov $4, %ecx                    /* BNDCSR */
+    cpuid
+    cmp $64, %eax
+    jb .Lprobe_mpx_poison_done
+    mov %ebx, %r9d                  /* standard-format component offset */
+    lea 64(%rbx), %rax
+    cmp $2048, %rax
+    ja .Lprobe_mpx_poison_done
+    lea (%r8,%r9), %rdx
+    mov $0x1001, %eax               /* enabled, canonical nonzero directory */
+    mov %rax, 0(%rdx)               /* BNDCFGU; BNDSTATUS remains zero */
+    mov $0x18, %eax                 /* restore exactly BNDREGS and BNDCSR */
+    xor %edx, %edx
+    xrstor64 (%r8)
 .Lprobe_mpx_poison_done:
     test %r15d, %r15d               /* leaf-7 subleaf one exists */
     jz .Lprobe_vector_residue_poison_done
@@ -3049,10 +3731,16 @@ probe_ap_code_end:
 
 .section .data,"aw",@progbits
 .balign 64
-probe_evidence_words: .zero 4096
+probe_evidence_words: .zero 8192
 .balign 64
 probe_vector_poison:
     .quad -1, -1, -1, -1, -1, -1, -1, -1
+/* Two KiB is enough for the architectural standard-format MPX component
+ * offsets with their 64-byte payloads; CPUID's exact offset evidence is
+ * checked before every use.  The image starts zero, so BNDSTATUS and every
+ * byte not explicitly poisoned is the architectural zero initial state. */
+.balign 64
+probe_mpx_poison_image: .zero 2048
 .balign 4
 probe_x87_poison_control: .word 0x77f
 probe_mxcsr_poison: .long 0x3f

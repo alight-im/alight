@@ -18,9 +18,14 @@
  * process-context identifiers, global
  * translations, user performance-counter access, Key Locker and
  * user-interrupt instruction, per-thread control-file, memory-routing and
- * delivery-mask state, user-wait and user-monitor policy, ENQCMD
- * process-address-space identity, MPX supervisor bounds ownership and APX
- * extended integer lanes, system-call,
+ * delivery-mask state, user-wait and user-monitor policy, hardware-duty-cycle
+ * force-idle ownership, hardware P-state package, notification,
+ * package-control polarity and per-thread request control, energy/performance
+ * bias and software clock modulation, machine-check reporting/routing
+ * ownership, ENQCMD process-address-space identity,
+ * MPX supervisor bounds ownership and user
+ * bounds-register/configuration XSAVE state, and APX extended integer lanes,
+ * system-call,
  * vendor-exact
  * compatibility-entry/SYSENTER and segment-base control, AMD SVM host-state
  * ownership, and the descriptor tables belong to the old kernel and are
@@ -28,7 +33,9 @@
  * performance-monitor counting, sticky overflow state, dormant PEBS/IBS
  * statistical-profiling composition and Hardware Feedback Interface table
  * ownership are neutralized as well: they are active interrupt or
- * memory-writing machinery, not user-visible register contents.
+ * memory-writing machinery, not user-visible register contents.  Logical
+ * processor Thread Director feedback control and its accumulated execution
+ * history are disabled and erased as scheduler classification ownership.
  * Intel Processor Trace control, output, filtering, trigger and sticky
  * status state is neutralized behind its CPUID feature evidence for the same
  * asynchronous memory-writing ownership reason.  Branch-trace generation and
@@ -264,6 +271,31 @@ tarwin_soft_reboot_trampoline_long:
     mov $0x17d0, %ecx               /* IA32_HW_FEEDBACK_PTR */
     wrmsr
 .Lhfi_done:
+    /* Intel Thread Director's logical-processor enable is scheduler
+     * classification ownership independent of the package feedback table:
+     * while set, hardware accumulates execution history for this logical
+     * processor and exposes the resulting class feedback to scheduling
+     * composition.  CPUID.06H:EAX bit 23 enumerates the mechanism.  Zero is
+     * the architectural disabled reset handoff and clearing the control also
+     * clears that accumulated history; the read-only class-feedback MSR is
+     * evidence rather than independent control.  The other logical processors
+     * have already been returned to wait-for-SIPI, whose processing resets
+     * their local enable architecturally. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $6, %eax
+    jb .Lthread_director_reset_done
+    mov $6, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x800000, %eax            /* Intel Thread Director */
+    jz .Lthread_director_reset_done
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0x17d4, %ecx               /* IA32_HW_FEEDBACK_THREAD_CONFIG */
+    wrmsr
+.Lthread_director_reset_done:
     /* Branch tracing is execution/memory composition of the kernel being
      * replaced.  IA32_DEBUGCTL's LBR, BTF, TR, BTS and interrupt/CPL bits can
      * emit branch messages or write branch records through the debug-store
@@ -946,6 +978,266 @@ tarwin_soft_reboot_trampoline_long:
 .Lumon_mitigation_done:
     wrmsr
 .Luser_wait_control_reset_done:
+    /* Hardware duty cycling is replaced-kernel power and scheduling control,
+     * not thread context.  CPUID.06H:EAX bit 13 is the complete architectural
+     * test for its three MSRs.  The package control is ownership that can force
+     * logical processors into HDC idle, so zero restores the architecturally
+     * disabled handoff.  IA32_PM_CTL1 is the entering processor's participation
+     * control and has the architectural default value one; restoring that exact
+     * value erases a stopped kernel's per-processor block without inventing a
+     * new power policy. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $6, %eax
+    jb .Lhwp_request_reset_done
+    mov $6, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %eax, %r14d                 /* power-management feature evidence */
+    test $0x2000, %r14d             /* HDC base registers */
+    jz .Lhardware_duty_cycle_reset_done
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0xdb0, %ecx                /* IA32_PKG_HDC_CTL: disabled */
+    wrmsr
+    mov $1, %eax
+    mov $0xdb1, %ecx                /* IA32_PM_CTL1: HDC allowed */
+    wrmsr
+.Lhardware_duty_cycle_reset_done:
+    /* IA32_HWP_REQUEST is the logical processor's live hardware P-state
+     * policy and the sole register of supervisor XSAVE component 16.  CPUID
+     * leaf six bit seven is the architectural existence test for the direct
+     * MSR independent of whether the replaced kernel configured XSAVE to
+     * manage that component.  0x8000ff01 is the architecture's initial
+     * component value: minimum one, maximum 0xff, autonomous desired
+     * performance zero and balanced energy/performance preference 0x80.
+     * Unsupported optional fields ignore their corresponding writes, so this
+     * exact architectural value is safe on every HWP base machine.  Fast
+     * writes are posted and the fast enable itself is write-once until reset,
+     * so when the fast-access capability exists and its write-once enable is
+     * active the copied page first drains any replaced-kernel write already
+     * in transit, writes the initial request and drains its own posted write
+     * before entry. */
+    test $0x80, %r14d               /* HWP base registers */
+    jz .Lhwp_request_reset_done
+    /* IA32_HWP_CTL bit zero reverses the meaning of the thread request's
+     * package-control bit.  It is persistent routing ownership rather than
+     * part of either request file: neutral requests still compose differently
+     * under a surviving reversed polarity once the entered kernel publishes
+     * its own hints.  CPUID leaf six bit 22 enumerates the control.  The MSR
+     * faults while HWP is disabled, but in that case its content is already
+     * the reset state: IA32_PM_ENABLE.HWP_ENABLE is write-once until hardware
+     * reset, so software cannot previously have opened access to the control.
+     * Clear the live control before replacing either request file. */
+    test $0x400000, %r14d           /* HWP_CTL */
+    jz .Lhwp_control_reset_done
+    mov $0x770, %ecx                /* IA32_PM_ENABLE */
+    rdmsr
+    test $1, %eax                   /* HWP_ENABLE */
+    jz .Lhwp_control_reset_done
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0x776, %ecx                /* IA32_HWP_CTL: reset package polarity */
+    wrmsr
+.Lhwp_control_reset_done:
+    xor %r13d, %r13d                /* fast access is not active */
+    test $0x40000, %r14d            /* FAST_IA32_HWP_REQUEST support */
+    jz .Lhwp_request_write
+    mov $0x657, %ecx                /* FAST_UNCORE_MSRS_CTL */
+    rdmsr
+    and $1, %eax                    /* write-once fast-access enable */
+    mov %eax, %r13d
+    jz .Lhwp_request_write
+    mov $0x65e, %ecx                /* FAST_UNCORE_MSRS_STATUS */
+.Lhwp_request_inherited_write_drain:
+    rdmsr
+    test $1, %eax                   /* IA32_HWP_REQUEST write in transit */
+    jnz .Lhwp_request_inherited_write_drain
+.Lhwp_request_write:
+    /* Close notification ownership before replacing the request that can
+     * generate the underlying feedback events.  HWP notifications ride the
+     * thermal LVT, so even a masked interrupt is a live vector composition
+     * until both architectural enable bits are zero. */
+    test $0x100, %r14d              /* HWP_INTERRUPT */
+    jz .Lhwp_interrupt_reset_done
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0x773, %ecx                /* IA32_HWP_INTERRUPT */
+    wrmsr
+.Lhwp_interrupt_reset_done:
+    /* The package request is the shared half of the same hint composition.
+     * Its structure is the thread request's minus package-control
+     * and valid bits, so the same autonomous full-range request is
+     * Tarwin's control-free package handoff.  Replace it before the thread
+     * request: when IA32_HWP_CTL reverses package-control polarity, a clear
+     * thread control bit selects this package file. */
+    test $0x800, %r14d              /* HWP_REQUEST_PKG */
+    jz .Lhwp_package_request_reset_done
+    mov $0x8000ff01, %eax
+    xor %edx, %edx
+    mov $0x772, %ecx                /* IA32_HWP_REQUEST_PKG */
+    wrmsr
+.Lhwp_package_request_reset_done:
+    mov $0x8000ff01, %eax           /* architectural initial HWP request */
+    xor %edx, %edx
+    mov $0x774, %ecx                /* IA32_HWP_REQUEST */
+    wrmsr
+    test %r13d, %r13d
+    jz .Lhwp_request_reset_done
+    mov $0x65e, %ecx                /* FAST_UNCORE_MSRS_STATUS */
+.Lhwp_request_write_drain:
+    rdmsr
+    test $1, %eax
+    jnz .Lhwp_request_write_drain
+.Lhwp_request_reset_done:
+    /* IA32_ENERGY_PERF_BIAS is a separate per-logical-processor power and
+     * latency policy register.  HWP request neutralisation does not cover it:
+     * machines without HWP use it as their energy/performance preference, and
+     * machines with HWP can still carry the stopped kernel's dormant bias in
+     * the MSR.  CPUID.06H:ECX bit 3 enumerates the architectural mechanism.
+     * Zero is the architectural reset handoff rather than a newly chosen power
+     * policy; the entered kernel publishes a nonzero bias only from its own
+     * power composition. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $6, %eax
+    jb .Lenergy_performance_bias_reset_done
+    mov $6, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $8, %ecx                   /* energy/performance bias */
+    jz .Lenergy_performance_bias_reset_done
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0x1b0, %ecx                /* IA32_ENERGY_PERF_BIAS */
+    wrmsr
+.Lenergy_performance_bias_reset_done:
+    /* Software clock modulation is direct power and scheduling ownership of
+     * this logical processor: the enable and duty-cycle bits can keep the
+     * replacement machine throttled before its power composition has run.
+     * CPUID.1:EDX bit 22 is the architectural enumeration of the onboard
+     * thermal-control and software clock-modulation MSR facility.  Zero is
+     * the disabled handoff; thermal status is evidence rather than control
+     * and thermal interrupt policy belongs to the device/power quiesce
+     * boundary. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $1, %eax
+    jb .Lclock_modulation_reset_done
+    mov $1, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x400000, %edx            /* thermal-control and clock-modulation MSRs */
+    jz .Lclock_modulation_reset_done
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0x19a, %ecx                /* IA32_CLOCK_MODULATION: modulation disabled */
+    wrmsr
+.Lclock_modulation_reset_done:
+    /* Machine-check reporting is execution-control composition, not passive
+     * error evidence.  CR4.MCE is the master delivery control left live by
+     * the common CR4 reset below, IA32_MCG_CTL and the per-bank MCi_CTL words
+     * select which error sources report at all, MCi_CTL2 owns corrected-error
+     * interrupt delivery beside firmware threshold composition and
+     * IA32_MCG_EXT_CTL owns local-machine-check routing.
+     * Close the master control before erasing the bank policy.  The bank count
+     * is implementation width: Tarwin's x64 machine-check configuration admits
+     * only one through thirty-two banks because the legacy MSR layout can name
+     * exactly that many.  An impossible width stops the machine rather than
+     * entering after a partial sweep.  Status, address and miscellaneous banks
+     * are deliberately not erased: they are hardware error evidence the entered
+     * kernel must consume, while the control words below are the replaced
+     * kernel's reporting and interrupt composition.  Absent architectural
+     * mechanisms contribute zero padding. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $1, %eax
+    jb .Lmachine_check_reset_done
+    mov $1, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %edx, %r15d                 /* MCE/MCA feature evidence */
+    test $0x80, %r15d               /* MCE: CR4 master control exists */
+    jz .Lmachine_check_reset_done
+    mov %cr4, %rax
+    btr $6, %rax                    /* close delivery before erasing bank policy */
+    mov %rax, %cr4
+    test $0x4000, %r15d             /* MCA: machine-check bank architecture */
+    jz .Lmachine_check_reset_done
+    mov $0x179, %ecx                /* IA32_MCG_CAP */
+    rdmsr
+    mov %eax, %r14d                 /* machine-check capabilities */
+    and $0xff, %eax                 /* implementation bank count */
+    test %eax, %eax
+    jz tarwin_soft_reboot_trampoline_halt
+    cmp $32, %eax
+    ja tarwin_soft_reboot_trampoline_halt
+    mov %eax, %r13d                 /* implemented machine-check banks */
+    test $0x100, %r14d              /* MCG_CTL exists */
+    jz .Lmachine_check_global_reset_done
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0x17b, %ecx                /* IA32_MCG_CTL */
+    wrmsr
+.Lmachine_check_global_reset_done:
+    xor %r12d, %r12d
+.Lmachine_check_bank_control_reset:
+    cmp %r13d, %r12d
+    jae .Lmachine_check_bank_controls_reset_done
+    mov %r12d, %ecx
+    shl $2, %ecx
+    add $0x400, %ecx                /* IA32_MCi_CTL */
+    xor %eax, %eax
+    xor %edx, %edx
+    wrmsr
+    inc %r12d
+    jmp .Lmachine_check_bank_control_reset
+.Lmachine_check_bank_controls_reset_done:
+    test $0x400, %r14d              /* corrected machine-check interrupt */
+    jz .Lmachine_check_ctl2_reset_done
+    xor %r12d, %r12d
+.Lmachine_check_ctl2_reset:
+    cmp %r13d, %r12d
+    jae .Lmachine_check_ctl2_reset_done
+    mov %r12d, %ecx
+    add $0x280, %ecx                /* IA32_MCi_CTL2 */
+    rdmsr
+    and $0xbfffffff, %eax           /* CMCI enable clear; firmware threshold preserved */
+    wrmsr
+    inc %r12d
+    jmp .Lmachine_check_ctl2_reset
+.Lmachine_check_ctl2_reset_done:
+    /* Local machine-check routing is Intel's separate persistent enable.
+     * It can be touched only when the capability exists and firmware has
+     * both locked IA32_FEATURE_CONTROL and allowed LMCE.  If that access
+     * contract is absent the routing enable cannot have been published by
+     * Tarwin's machine-check composition, so skipping it is fail-closed
+     * rather than a hole in the proof. */
+    test $0x8000000, %r14d          /* LMCE capability */
+    jz .Lmachine_check_reset_done
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $0x756e6547, %ebx           /* "Genu" */
+    jne .Lmachine_check_reset_done
+    cmp $0x49656e69, %edx           /* "ineI" */
+    jne .Lmachine_check_reset_done
+    cmp $0x6c65746e, %ecx           /* "ntel" */
+    jne .Lmachine_check_reset_done
+    mov $0x3a, %ecx                 /* IA32_FEATURE_CONTROL */
+    rdmsr
+    and $0x100001, %eax             /* locked with LMCE allowed */
+    cmp $0x100001, %eax
+    jne .Lmachine_check_reset_done
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0x4d0, %ecx                /* IA32_MCG_EXT_CTL */
+    wrmsr
+.Lmachine_check_reset_done:
     mov %cr4, %rax
     /* FRED (32), LAM_SUP (28), LASS (27), UINTR (25), PKS (24), CET (23),
      * PKE (22), SMAP (21), SMEP (20), KL (19), PCIDE (17), FSGSBASE (16),
@@ -972,26 +1264,15 @@ tarwin_soft_reboot_trampoline_long:
      * architectural even where a machine lacks the feature, so clearing an
      * already clear unsupported bit is not a reserved-bit write. */
     btr $32, %rax                   /* FRED */
-    btr $28, %rax                   /* LAM_SUP */
-    btr $27, %rax                   /* LASS */
-    btr $25, %rax                   /* UINTR */
-    btr $24, %rax                   /* PKS */
-    btr $23, %rax                   /* CET */
-    btr $22, %rax                   /* PKE */
-    btr $21, %rax                   /* SMAP */
-    btr $20, %rax                   /* SMEP */
-    btr $19, %rax                   /* KL */
-    btr $17, %rax                   /* PCIDE */
-    btr $16, %rax                   /* FSGSBASE */
-    btr $14, %rax                   /* SMXE */
-    btr $13, %rax                   /* VMXE */
-    btr $11, %rax                   /* UMIP */
-    btr $8, %rax                    /* PCE: close user performance-counter reads */
-    btr $7, %rax                    /* PGE */
-    bts $2, %rax                    /* TSD: close user timestamp-counter access */
-    bts $9, %rax                    /* OSFXSR: architectural SSE boot baseline */
-    bts $10, %rax                   /* OSXMMEXCPT */
-    bts $18, %rax                   /* OSXSAVE: temporary permission for XSETBV */
+    /* The low-half mask below is negative as a 32-bit immediate, so its
+     * architectural sign extension preserves every CR4 bit above 32.  With
+     * FRED already clear it is exactly the seventeen individual control
+     * closures named above: bits 28, 27, 25, 24, 23, 22, 21, 20, 19, 17, 16,
+     * 14, 13, 11, 8 and 7 clear, and every other low bit preserved.  The
+     * following OR sets TSD (2), OSFXSR (9), OSXMMEXCPT (10) and OSXSAVE
+     * (18), exactly as the architectural boot baseline requires. */
+    and $0xffffffffe404967f, %rax
+    or $0x40604, %rax
     mov %rax, %cr4
     /* AMD SVM's VM_HSAVE_PA is host-state ownership separate from EFER.SVME.
      * Closing SVME makes VMRUN unavailable but leaves the physical page every
@@ -1072,11 +1353,11 @@ tarwin_soft_reboot_trampoline_long:
     pxor %xmm\n, %xmm\n
 .endr
     /* Temporarily open every user XSAVE component the machine itself
-     * enumerates.  Opening the mask makes the widest architectural lane
-     * writable without inventing model-specific component state; XSETBV
-     * does not initialize that state, so each implemented class is erased
-     * explicitly before XCR0 is narrowed again.  CPUID leaf 0d is the only
-     * architectural source of the valid user-component mask. */
+     * enumerates.  Opening the mask makes the complete architectural lane
+     * visible without inventing model-specific component state; XSETBV does
+     * not initialize that state, so the zero-image XRSTOR below initializes
+     * every implemented component before XCR0 is narrowed again.  CPUID leaf
+     * 0d is the only architectural source of the valid user-component mask. */
     xor %eax, %eax
     cpuid
     cmp $0xd, %eax
@@ -1090,9 +1371,9 @@ tarwin_soft_reboot_trampoline_long:
     mov $1, %ecx
     cpuid
     mov %eax, %r12d                 /* extended-state mechanism evidence */
-    /* IA32_XFD can make even TILERELEASE fault while the old thread's lazy
-     * AMX policy survives.  Clear it before touching tile state; the same
-     * zero write below remains the observable control reset. */
+    /* IA32_XFD can make even component initialization fault while the old
+     * thread's lazy AMX policy survives.  Clear it before touching component
+     * state; the same zero write below remains the observable control reset. */
     test $0x10, %r12d               /* XFD */
     jz .Lvector_xfd_open
     xor %eax, %eax
@@ -1104,6 +1385,22 @@ tarwin_soft_reboot_trampoline_long:
     mov %r10d, %edx
     xor %ecx, %ecx
     xsetbv
+    /* XRSTOR's initialization rule erases every open nonlegacy user component
+     * whose image bit is clear: with the zero header below, that is the whole
+     * architectural lane file outside x87/SSE.  Components zero and one are
+     * deliberately absent from the requested mask.  Their state was already
+     * erased exactly above, and standard-form XRSTOR still consumes MXCSR from
+     * the legacy image when SSE is requested even while a clear XSTATE_BV bit
+     * initializes the XMM registers.  No nonlegacy component payload is
+     * consumed, so the fixed 64-byte header is sufficient even though
+     * implementations give the remaining components different offsets and
+     * sizes. */
+    lea tarwin_soft_reboot_x64_xsave_header(%rip), %r8
+    sub $512, %r8                   /* aligned standard-format image base */
+    mov %r13d, %eax
+    and $0xfffffffc, %eax           /* x87/SSE are already exact baseline state */
+    mov %r10d, %edx
+    xrstor64 (%r8)
     /* ENQCMD's PASID is live per-thread process-address-space identity rather
      * than frame-layout control.  The supervisor XSAVE component decides how
      * context operations preserve it, while direct access to IA32_PASID is
@@ -1148,127 +1445,6 @@ tarwin_soft_reboot_trampoline_long:
     mov $0xd90, %ecx                /* IA32_BNDCFGS */
     wrmsr
 .Lmpx_supervisor_state_erased:
-    /* APX R16...R31 are additional general-purpose thread lanes, not vector
-     * state covered below and not ordinary integer registers erased at the
-     * final branch.  The complete machine contract is CPUID.7.1:EDX APX_F
-     * together with XSAVE component 19.  With every user component open,
-     * zero each extended register through its exact REX2 encoding; the
-     * encodings are bytes because the x64.v3 assembler mode does not name
-     * APX operands.  A 32-bit self-XOR zero-extends the complete architectural
-     * 64-bit destination.  Machines without the complete pair skip the
-     * instructions rather than decoding them. */
-    xor %eax, %eax
-    cpuid
-    cmp $7, %eax
-    jb .Lapx_state_erased
-    mov $7, %eax
-    xor %ecx, %ecx
-    cpuid
-    test %eax, %eax                 /* CPUID leaf 7 has subleaf one */
-    jz .Lapx_state_erased
-    mov $7, %eax
-    mov $1, %ecx
-    cpuid
-    test $0x200000, %edx            /* CPUID.7.1:EDX bit 21: APX_F */
-    jz .Lapx_state_erased
-    test $0x80000, %r13d            /* XCR0 component 19: R16...R31 */
-    jz .Lapx_state_erased
-    .byte 0xd5,0x50,0x31,0xc0       /* xor %r16d,%r16d */
-    .byte 0xd5,0x50,0x31,0xc9       /* xor %r17d,%r17d */
-    .byte 0xd5,0x50,0x31,0xd2       /* xor %r18d,%r18d */
-    .byte 0xd5,0x50,0x31,0xdb       /* xor %r19d,%r19d */
-    .byte 0xd5,0x50,0x31,0xe4       /* xor %r20d,%r20d */
-    .byte 0xd5,0x50,0x31,0xed       /* xor %r21d,%r21d */
-    .byte 0xd5,0x50,0x31,0xf6       /* xor %r22d,%r22d */
-    .byte 0xd5,0x50,0x31,0xff       /* xor %r23d,%r23d */
-    .byte 0xd5,0x55,0x31,0xc0       /* xor %r24d,%r24d */
-    .byte 0xd5,0x55,0x31,0xc9       /* xor %r25d,%r25d */
-    .byte 0xd5,0x55,0x31,0xd2       /* xor %r26d,%r26d */
-    .byte 0xd5,0x55,0x31,0xdb       /* xor %r27d,%r27d */
-    .byte 0xd5,0x55,0x31,0xe4       /* xor %r28d,%r28d */
-    .byte 0xd5,0x55,0x31,0xed       /* xor %r29d,%r29d */
-    .byte 0xd5,0x55,0x31,0xf6       /* xor %r30d,%r30d */
-    .byte 0xd5,0x55,0x31,0xff       /* xor %r31d,%r31d */
-.Lapx_state_erased:
-    /* AVX is part of Tarwin's admitted x64 machine floor, but retain the
-     * architectural CPUID/component gate: a malformed machine is never a
-     * reason for the quiesced jump to fault.  VXORPS with a 256-bit
-     * destination zeroes the full ymm lane, including the xmm lanes just
-     * erased again in their wider architectural form. */
-    mov $1, %eax
-    xor %ecx, %ecx
-    cpuid
-    test $0x10000000, %ecx          /* AVX */
-    jz .Lwide_vector_erased
-    test $4, %r13d                  /* XCR0 component 2 */
-    jz .Lwide_vector_erased
-.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
-    vxorps %ymm\n, %ymm\n, %ymm\n
-.endr
-.Lwide_vector_erased:
-    xor %eax, %eax
-    cpuid
-    cmp $7, %eax
-    jb .Lx64_tile_state_erased
-    mov $7, %eax
-    xor %ecx, %ecx
-    cpuid
-    mov %ebx, %r14d                 /* AVX-512 foundation evidence */
-    mov %ecx, %r15d                 /* protection-key evidence */
-    mov %edx, %r11d                 /* AMX evidence */
-    /* The wide-vector lane exists as one state component triple only when
-     * AVX512F and all three XCR0 component controls are present.  ZMM0-15
-     * overwrite the ymm state just erased; ZMM16-31 are the additional
-     * architectural file.  KMOVW zero-extends its destination mask register,
-     * so writing a zero word erases the complete architectural opmask
-     * register even though only the low sixteen bits are part of the
-     * foundation instruction encoding. */
-    mov %r13d, %eax
-    and $0xe0, %eax                 /* opmask, upper-zmm and zmm16-31 */
-    cmp $0xe0, %eax
-    jne .Lx64_opmask_erased
-    test $0x10000, %r14d            /* AVX512F */
-    jz .Lx64_opmask_erased
-.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
-    vpxord %zmm\n, %zmm\n, %zmm\n
-.endr
-    xor %eax, %eax
-.irp n,0,1,2,3,4,5,6,7
-    kmovw %eax, %k\n
-.endr
-.Lx64_opmask_erased:
-    /* PKRU is user machine state outside the fixed ordinary vector image.
-     * CR4.PKE is only temporary permission for WRPKRU here and is closed
-     * immediately after the write.  CPUID's PKU evidence and the XSAVE
-     * user-key component together are the machine contract under which the
-     * register can carry a stopped thread's page-access policy. */
-    test $8, %r15d                  /* PKU */
-    jz .Lx64_user_key_erased
-    test $0x200, %r13d              /* XCR0 component 9 */
-    jz .Lx64_user_key_erased
-    mov %cr4, %rax
-    bts $22, %rax                   /* PKE: temporary permission for WRPKRU */
-    mov %rax, %cr4
-    xor %eax, %eax
-    xor %ecx, %ecx
-    xor %edx, %edx
-    wrpkru
-    mov %cr4, %rax
-    btr $22, %rax                   /* PKE: permission ends with the write */
-    mov %rax, %cr4
-.Lx64_user_key_erased:
-    /* TILERELEASE is the architecture's complete tile-data erasure and
-     * tile-configuration reset.  It is valid only when AMX tile instructions
-     * and both XCR0 tile components exist; absence of either control means
-     * the replaced kernel could not have configured this machine lane. */
-    test $0x1000000, %r11d          /* AMX-TILE */
-    jz .Lx64_tile_state_erased
-    mov %r13d, %eax
-    and $0x60000, %eax              /* XTILECFG and XTILEDATA */
-    cmp $0x60000, %eax
-    jne .Lx64_tile_state_erased
-    tilerelease
-.Lx64_tile_state_erased:
     /* XCR0 is the component mask every XSAVE/XRESTORE layout depends on.
      * After the live lane itself has been erased, reset the mask to the
      * architectural handoff's x87-only state: the entered kernel's section
@@ -1614,8 +1790,22 @@ tarwin_soft_reboot_trampoline_halt:
 .balign 4
 .Lx64_mxcsr_reset_value:
     .long 0x1f80
+/* A zero XSAVE header used by the user-component XRSTOR above.  Its
+ * XSTATE_BV and XCOMP_BV words are both zero; the first makes every requested
+ * component initialize architecturally, and the second keeps the image in
+ * standard rather than compacted form.  The label is 64-byte aligned so
+ * subtracting the fixed 512-byte legacy region yields the required aligned
+ * image base. */
+.balign 64
+tarwin_soft_reboot_x64_xsave_header:
+    .zero 64
 .globl tarwin_soft_reboot_trampoline_end
 tarwin_soft_reboot_trampoline_end:
+/* The copy target is one architectural page.  This zero fill is outside the
+ * copied range but makes the assembler prove the contract: its count becomes
+ * negative and the build fails if the copied path ever exceeds the page whose
+ * successor holds the boot information block. */
+.space 4096 - (tarwin_soft_reboot_trampoline_end - tarwin_soft_reboot_trampoline), 0
 .size tarwin_soft_reboot_trampoline, . - tarwin_soft_reboot_trampoline
 
 /* void tarwin_soft_reboot_install(linear, physical): copy the trampoline to

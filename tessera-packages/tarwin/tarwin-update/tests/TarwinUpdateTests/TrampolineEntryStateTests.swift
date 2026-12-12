@@ -1022,6 +1022,16 @@ import Testing
     }
   }
 
+  /// Logical-processor Thread Director control is exact scheduler ownership.
+  /// Only zero is the disabled reset handoff; enable or reserved-bit residue
+  /// is not neutral.
+  @Test func x64ThreadDirectorControlNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.x64ThreadDirectorControlNeutral(control: 0))
+    for residue in [UInt64(1), 2, 3, 1 << 32, UInt64.max] {
+      #expect(!SoftRebootTrampolineEntryControl.x64ThreadDirectorControlNeutral(control: residue))
+    }
+  }
+
   /// User-interrupt pending state, receiving composition, memory descriptor
   /// ownership, sender routing and the independent UIF delivery mask are one
   /// exact per-thread control file.
@@ -1100,6 +1110,172 @@ import Testing
         !SoftRebootTrampolineEntryControl.x64MPXSupervisorControlNeutral(
           boundsConfiguration: residue))
     }
+  }
+
+  /// MPX user state is the architectural initial component pair: every
+  /// bound-register byte and every user configuration/status byte is zero.
+  @Test func x64MPXUserStateNeutralStateIsExact() {
+    #expect(
+      SoftRebootTrampolineEntryControl.x64MPXUserStateNeutral(
+        boundRegistersOr: 0, boundsControlStatusOr: 0))
+    for residue in [UInt64(1), 0x1000, 1 << 63, UInt64.max] {
+      #expect(
+        !SoftRebootTrampolineEntryControl.x64MPXUserStateNeutral(
+          boundRegistersOr: residue, boundsControlStatusOr: 0))
+      #expect(
+        !SoftRebootTrampolineEntryControl.x64MPXUserStateNeutral(
+          boundRegistersOr: 0, boundsControlStatusOr: residue))
+    }
+  }
+
+  /// Hardware duty cycling is neutral only when package force-idle ownership
+  /// is disabled and a supporting logical processor carries the architectural
+  /// participation default rather than a stopped kernel's block.
+  @Test func x64HardwareDutyCycleControlNeutralStateIsExact() {
+    #expect(
+      SoftRebootTrampolineEntryControl.x64HardwareDutyCycleControlNeutral(
+        packageControl: 0, threadControl: 0, hardwareDutyCycleSupport: 0))
+    #expect(
+      SoftRebootTrampolineEntryControl.x64HardwareDutyCycleControlNeutral(
+        packageControl: 0, threadControl: 1, hardwareDutyCycleSupport: 1))
+    for residue in [UInt64(1), 2, 1 << 32, UInt64.max] {
+      #expect(
+        !SoftRebootTrampolineEntryControl.x64HardwareDutyCycleControlNeutral(
+          packageControl: residue, threadControl: 1, hardwareDutyCycleSupport: 1))
+    }
+    for residue in [UInt64(2), 3, 1 << 32, UInt64.max] {
+      #expect(
+        !SoftRebootTrampolineEntryControl.x64HardwareDutyCycleControlNeutral(
+          packageControl: 0, threadControl: residue, hardwareDutyCycleSupport: 1))
+    }
+    #expect(
+      !SoftRebootTrampolineEntryControl.x64HardwareDutyCycleControlNeutral(
+        packageControl: 0, threadControl: 0, hardwareDutyCycleSupport: 1))
+  }
+
+  /// Hardware P-state request state is the exact architectural initial
+  /// component constant on a supporting machine, not merely an approximate
+  /// autonomous policy or a zeroed hint file.
+  @Test func x64HardwarePStateRequestNeutralStateIsExact() {
+    #expect(
+      SoftRebootTrampolineEntryControl.x64HardwarePStateRequestNeutral(
+        request: 0, hardwarePStateSupport: 0))
+    #expect(
+      SoftRebootTrampolineEntryControl.x64HardwarePStateRequestNeutral(
+        request: 0x8000ff01, hardwarePStateSupport: 1))
+    for residue in [UInt64(0), 1, 0x1ff01, 0x8000ff00, 0x8000ff02, UInt64.max] {
+      #expect(
+        !SoftRebootTrampolineEntryControl.x64HardwarePStateRequestNeutral(
+          request: residue, hardwarePStateSupport: 1))
+    }
+  }
+
+  /// Package HWP composition and notification ownership are exact handoff
+  /// state independent of the per-thread request component. Positive residue
+  /// proves both surfaces were live before entry.
+  @Test func x64HardwarePStateMachineControlNeutralStateIsExact() {
+    #expect(
+      SoftRebootTrampolineEntryControl.x64HardwarePStateMachineControlNeutral(
+        packageRequest: 0, packageRequestSupport: 0, interruptEnable: 0))
+    #expect(
+      SoftRebootTrampolineEntryControl.x64HardwarePStateMachineControlNeutral(
+        packageRequest: 0x8000ff01, packageRequestSupport: 1, interruptEnable: 0))
+    #expect(
+      !SoftRebootTrampolineEntryControl.x64HardwarePStateMachineControlNeutral(
+        packageRequest: 0, packageRequestSupport: 1, interruptEnable: 0))
+    for residue in [UInt64(1), 0x1ff01, 0x8000ff00, 0x8000ff02, UInt64.max] {
+      #expect(
+        !SoftRebootTrampolineEntryControl.x64HardwarePStateMachineControlNeutral(
+          packageRequest: residue, packageRequestSupport: 1, interruptEnable: 0))
+    }
+    for residue in [UInt64(1), 2, 3, UInt64(1) << 32, UInt64.max] {
+      #expect(
+        !SoftRebootTrampolineEntryControl.x64HardwarePStateMachineControlNeutral(
+          packageRequest: 0x8000ff01, packageRequestSupport: 1, interruptEnable: residue))
+      #expect(
+        !SoftRebootTrampolineEntryControl.x64HardwarePStateMachineControlNeutral(
+          packageRequest: 0, packageRequestSupport: 0, interruptEnable: residue))
+    }
+    for residue in [UInt64(1), 0x8000ff01] {
+      #expect(
+        !SoftRebootTrampolineEntryControl.x64HardwarePStateMachineControlNeutral(
+          packageRequest: residue, packageRequestSupport: 0, interruptEnable: 0))
+    }
+  }
+
+  /// HWP package-control polarity is persistent routing ownership rather
+  /// than a consequence of either request file. Only exact zero is the
+  /// architectural reset meaning; any residue, including reserved bits, is
+  /// non-neutral machine state.
+  @Test func x64HardwarePStateControlNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.x64HardwarePStateControlNeutral(control: 0))
+    for residue in [UInt64(1), 2, 3, 1 << 32, UInt64.max] {
+      #expect(!SoftRebootTrampolineEntryControl.x64HardwarePStateControlNeutral(control: residue))
+    }
+  }
+
+  /// Energy/performance bias is live power policy even when it is dormant
+  /// behind HWP on a newer machine. Only exact zero is the architectural
+  /// handoff; nonzero padding can never be residue-neutral either.
+  @Test func x64EnergyPerformanceBiasNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.x64EnergyPerformanceBiasNeutral(bias: 0))
+    for residue in [UInt64(1), 4, 8, 15, 1 << 4, 1 << 32, UInt64.max] {
+      #expect(!SoftRebootTrampolineEntryControl.x64EnergyPerformanceBiasNeutral(bias: residue))
+    }
+  }
+
+  /// Software clock modulation is live power and scheduling ownership. Only
+  /// exact zero is the disabled architectural handoff; any enable or duty-cycle
+  /// residue is the replaced kernel throttling the replacement machine.
+  @Test func x64ClockModulationControlNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.x64ClockModulationControlNeutral(modulation: 0))
+    for residue in [UInt64(1), 2, 0xe, 0x10, 0x1e, 1 << 32, UInt64.max] {
+      #expect(
+        !SoftRebootTrampolineEntryControl.x64ClockModulationControlNeutral(modulation: residue))
+    }
+  }
+
+  /// Machine-check CTL/CTL2, global, local-routing and CR4 master controls
+  /// are execution-control composition. Exact width evidence is required on a
+  /// supporting machine; hardware error status/address/miscellaneous records
+  /// remain evidence and are deliberately outside the neutral-control proof.
+  @Test func x64MachineCheckControlNeutralStateIsExact() {
+    func neutral(
+      support: UInt64 = 1, banks: UInt64 = 4,
+      global: UInt64 = 0, controls: UInt64 = 0,
+      correctedSupport: UInt64 = 0, correctedControls: UInt64 = 0,
+      localSupport: UInt64 = 0, localControl: UInt64 = 0,
+      cr4Enable: UInt64 = 0
+    ) -> Bool {
+      SoftRebootTrampolineEntryControl.x64MachineCheckControlNeutral(
+        machineCheckSupport: support, bankCount: banks,
+        globalControl: global, controlOr: controls,
+        correctedInterruptSupport: correctedSupport,
+        correctedInterruptControlOr: correctedControls,
+        localMachineCheckSupport: localSupport,
+        localMachineCheckControl: localControl,
+        cr4Enable: cr4Enable)
+    }
+    #expect(neutral(support: 0, banks: 0))
+    #expect(neutral())
+    #expect(neutral(banks: 1))
+    #expect(neutral(banks: 32, correctedSupport: 1, localSupport: 1))
+    #expect(!neutral(support: 2))
+    #expect(!neutral(support: 0, banks: 1))
+    #expect(!neutral(support: 0, correctedSupport: 1))
+    #expect(!neutral(banks: 0))
+    #expect(!neutral(banks: 33))
+    #expect(!neutral(global: 1))
+    #expect(!neutral(global: UInt64.max))
+    #expect(!neutral(controls: 1))
+    #expect(!neutral(controls: UInt64(1) << 63))
+    #expect(!neutral(correctedControls: 1))
+    #expect(!neutral(correctedControls: 1 << 30))
+    #expect(!neutral(localControl: 1))
+    #expect(!neutral(cr4Enable: 1))
+    #expect(!neutral(cr4Enable: 2))
+    #expect(!neutral(correctedSupport: 2))
+    #expect(!neutral(localSupport: 2))
   }
 
   /// Branch-trace generation, architectural LBR composition and explicit

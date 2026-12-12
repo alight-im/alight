@@ -145,6 +145,41 @@ private func answer(_ cpuid: X64GuestCpuid, _ leaf: UInt32, _ subleaf: UInt32 = 
   #expect(noSave == [.sse4, .aes, .sha])
   #expect(X64GuestFeatures.host { _, _ in .zero } == [])
 
+  // The scalar generation's LAHF bit, AVX's FMA/F16C members and AVX2's
+  // MOVBE/LZCNT members are independently enumerable instructions inside
+  // their groups. Dropping any one must drop exactly the group it belongs
+  // to; admission must never infer it from neighboring generation bits.
+  let noLahf = X64GuestFeatures.host { leaf, subleaf in
+    var r = fullHost(leaf, subleaf)
+    if leaf == 0x8000_0001 { r.ecx &= ~1 }
+    return r
+  }
+  #expect(noLahf == X64GuestFeatures.all.subtracting(.sse4))
+  let noMovbe = X64GuestFeatures.host { leaf, subleaf in
+    var r = fullHost(leaf, subleaf)
+    if leaf == 1 { r.ecx &= ~(1 << 22) }
+    return r
+  }
+  #expect(noMovbe == [.sse4, .aes, .avx, .sha])
+  let noLzcnt = X64GuestFeatures.host { leaf, subleaf in
+    var r = fullHost(leaf, subleaf)
+    if leaf == 0x8000_0001 { r.ecx &= ~(1 << 5) }
+    return r
+  }
+  #expect(noLzcnt == [.sse4, .aes, .avx, .sha])
+  for bit: UInt32 in [12, 29] {
+    let missingAvxMember = X64GuestFeatures.host { leaf, subleaf in
+      var r = fullHost(leaf, subleaf)
+      if leaf == 1 { r.ecx &= ~(1 << bit) }
+      return r
+    }
+    #expect(missingAvxMember == [.sse4, .aes, .sha])
+  }
+  let lowExtendedLimit = X64GuestFeatures.host { leaf, subleaf in
+    leaf == 0x8000_0000 ? X64CpuidResult(0x8000_0000, 0, 0, 0) : fullHost(leaf, subleaf)
+  }
+  #expect(lowExtendedLimit == [.aes, .avx, .sha])
+
   let host: X64GuestFeatures = [.sse4, .aes, .avx]
   #expect(try X64GuestFeatures.admit(word: 0b011, host: host).get() == [.sse4, .aes])
   #expect(throws: HvError.featureUnavailable) {

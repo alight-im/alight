@@ -56,6 +56,10 @@ struct RvCode {
     precondition(shift < 64)
     word(shift << 20 | rs << 15 | 1 << 12 | rd << 7 | 0x13)
   }
+  mutating func srli(_ rd: UInt32, _ rs: UInt32, _ shift: UInt32) {
+    precondition(shift < 64)
+    word(shift << 20 | rs << 15 | 5 << 12 | rd << 7 | 0x13)
+  }
   mutating func add(_ rd: UInt32, _ rs1: UInt32, _ rs2: UInt32) {
     word(rs2 << 20 | rs1 << 15 | rd << 7 | 0x33)
   }
@@ -76,6 +80,41 @@ struct RvCode {
     let low = Int32(truncatingIfNeeded: (value & 0xfff) ^ 0x800) - 0x800
     lui(rd, UInt32(truncatingIfNeeded: (value - Int64(low)) >> 12))
     if low != 0 { addi(rd, rd, low) }
+  }
+
+  /// Add one unsigned twelve-bit chunk using only positive 12-bit-signed
+  /// immediate pieces. Splitting at 2,047 keeps every encoded ADDI positive;
+  /// the additions are modulo 2^64, while a chunk never exceeds 4,095 and
+  /// therefore has no net carry into the constant's higher chunks.
+  private mutating func addChunk(_ rd: UInt32, _ chunk: UInt64) {
+    precondition(chunk < 4096)
+    var remaining = chunk
+    while remaining != 0 {
+      let amount = min(remaining, 2047)
+      addi(rd, rd, Int32(amount))
+      remaining -= amount
+    }
+  }
+
+  /// A complete 64-bit constant. Small sign-extended 32-bit values keep the
+  /// compact LUI/ADDI form above. Larger machine addresses are built as one
+  /// four-bit chunk and five twelve-bit chunks, shifting left between them;
+  /// the register need not be zero beforehand and no scratch register is
+  /// consumed. Physical machine addresses are input evidence, so truncating
+  /// or trapping past bit 31 would make valid staging input fail inside the
+  /// assembler rather than produce the exact firmware contract.
+  mutating func li64(_ rd: UInt32, _ value: UInt64) {
+    if value <= UInt64(Int32.max) || value >= UInt64(bitPattern: Int64(Int32.min)) {
+      li(rd, Int64(bitPattern: value))
+      return
+    }
+    addi(rd, Self.zero, Int32(value >> 60))
+    var position = 48
+    while position >= 0 {
+      slli(rd, rd, 12)
+      addChunk(rd, (value >> UInt64(position)) & 0xfff)
+      position -= 12
+    }
   }
 
   // Control and status registers: read-write, read-set, read-clear.
@@ -262,7 +301,7 @@ struct MachineFirmware {
       code.bne(R.t1, R.t0, "wait")
       code.csrr(R.t0, C.mhartid)
       code.slli(R.t0, R.t0, 2)
-      code.li(R.t1, Int64(clint))
+      code.li64(R.t1, clint)
       code.add(R.t0, R.t0, R.t1)
       code.sw(R.zero, 0, R.t0)
       code.csrw(C.mie, R.zero)
@@ -383,7 +422,7 @@ struct MachineFirmware {
       code.li(R.a3, State.startPending)
       code.sd(R.a3, Slot.state, R.t1)
       code.slli(R.a3, R.a0, 2)
-      code.li(R.t1, Int64(clint))
+      code.li64(R.t1, clint)
       code.add(R.a3, R.a3, R.t1)
       code.li(R.t1, 1)
       code.sw(R.t1, 0, R.a3)
@@ -400,9 +439,26 @@ struct MachineFirmware {
     }
 
     if let reset {
-      // Any reset is the finisher's: write its reset command and wait.
+      // SRST has exactly one function: system_reset is FID zero. Its type
+      // and reason do not change what this finisher can do, but an unknown
+      // SRST function remains unsupported rather than resetting the machine.
       code.label("reset")
-      code.li(R.t0, Int64(reset))
+      code.bnez(R.a6, "unsupported")
+      // Both system_reset parameters are architectural uint32 values: the
+      // upper halves of a0/a1 are calling-convention padding, never part of
+      // the reset type or reason. Their defined spaces stop at two and one
+      // respectively; platform-specific values are unimplemented here and
+      // therefore invalid, while every valid type collapses to the
+      // finisher's one reset command.
+      code.slli(R.a0, R.a0, 32)
+      code.srli(R.a0, R.a0, 32)
+      code.slli(R.a1, R.a1, 32)
+      code.srli(R.a1, R.a1, 32)
+      code.li(R.t1, 3)
+      code.bgeu(R.a0, R.t1, "invalid")
+      code.li(R.t1, 2)
+      code.bgeu(R.a1, R.t1, "invalid")
+      code.li64(R.t0, reset)
       code.li(R.a0, 0x7777)
       code.sw(R.a0, 0, R.t0)
       code.j("dead")

@@ -184,6 +184,9 @@ for key in options.keys where !["load", "ram", "seed", "firmware-table", "uefi-s
   .contains(key) {
   fail("unknown option --\(key)")
 }
+guard architecture == .rv64 || options["machine-entry"] == nil else {
+  fail("--machine-entry is for rv64")
+}
 guard driverNames.isEmpty || options["boot-set"] != nil else {
   fail("--driver needs --boot-set")
 }
@@ -199,7 +202,8 @@ guard let load = options["load"].flatMap(number), load % page == 0, load != 0 el
 }
 let ramParts = (options["ram"] ?? "").split(separator: ":").map(String.init)
 guard ramParts.count == 2, let ramStart = number(ramParts[0]), let ramBytes = number(ramParts[1]),
-  ramBytes != 0, ramStart <= load, ramStart <= UInt64.max - ramBytes
+  ramBytes != 0, ramStart <= load, load - ramStart < ramBytes,
+  ramStart <= UInt64.max - ramBytes
 else { fail("--ram needs <start>:<bytes> containing --load") }
 var panicBytes: UInt64 = 0
 if let text = options["panic-record"] {
@@ -218,7 +222,10 @@ let framebufferStride: UInt32 = 640
 let framebufferFormat: UInt32 = 0
 let framebufferPixels = UInt64(framebufferStride) * UInt64(framebufferHeight) * 4
 let framebufferBytes = debugConsole ? (framebufferPixels + page - 1) & ~(page - 1) : 0
-guard framebufferBytes + panicBytes < ramBytes else {
+// Compare in subtractive form: `--ram` and `--panic-record` are bounded
+// input integers, not memory sizes small enough to make addition overflow
+// impossible. A wrapped sum must never make an end-of-RAM reservation fit.
+guard framebufferBytes < ramBytes - panicBytes else {
   fail("--debug-console and --panic-record do not fit inside --ram")
 }
 guard !debugConsole || (ramStart + ramBytes) % page == 0 else {

@@ -197,3 +197,69 @@ private func op(
   let stackStore = try #require(wideCompressed(0xa42e, cause: 23))
   #expect(stackStore.register == rvMMIOFloatingRegisterBase + 11 && stackStore.address == 0x408)
 }
+
+@Test func rvMMIOAcceptsCompressedZcbByteAndHalfTransfers() throws {
+  // Zcb quadrant-zero forms use prime registers and small positive
+  // displacements. These encodings are C.LBU x9,3(x10), C.LHU x11,2(x12),
+  // C.LH x13,2(x14), C.SB x15,3(x9) and C.SH x10,2(x11).
+  func compressed(
+    _ code: UInt16, cause: UInt64, stval: UInt64 = 0x400,
+    readGPR: @escaping (UInt64) -> UInt64
+  ) -> RVMMIOAccess? {
+    RVMMIOAccess(
+      cause: cause, hstatus: 0xc0, stval: stval, htval: stval >> 2, htinst: 0,
+      pc: 0x8002, vsatp: 0, readGPR: readGPR, fetch: { _ in code },
+      registered: { $0 >= 0x400 && $0 < 0x410 && $1 <= 0x410 - $0 })
+  }
+
+  let byteLoad = try #require(
+    compressed(0x8164, cause: 21) { $0 == 10 ? 0x3fd : 0 })
+  #expect(byteLoad.width == 1 && byteLoad.register == 9 && byteLoad.nextPC == 0x8004)
+  var bank = [UInt64](repeating: 0, count: 32)
+  byteLoad.completeLoad(0xffff_ff80) { bank[Int($0)] = $1 }
+  #expect(bank[9] == 0x80)
+
+  let unsignedHalf = try #require(
+    compressed(0x862c, cause: 21) { $0 == 12 ? 0x3fe : 0 })
+  #expect(unsignedHalf.width == 2 && unsignedHalf.register == 11)
+  unsignedHalf.completeLoad(0xffff_8001) { bank[Int($0)] = $1 }
+  #expect(bank[11] == 0x8001)
+
+  let signedHalf = try #require(
+    compressed(0x8774, cause: 21) { $0 == 14 ? 0x3fe : 0 })
+  #expect(signedHalf.width == 2 && signedHalf.register == 13)
+  signedHalf.completeLoad(0x8001) { bank[Int($0)] = $1 }
+  #expect(bank[13] == 0xffff_ffff_ffff_8001)
+
+  let byteStore = try #require(
+    compressed(0x88fc, cause: 23) {
+      if $0 == 9 { return 0x3fd }
+      return $0 == 15 ? 0xdead_beef_ffff_ffa5 : 0
+    })
+  #expect(byteStore.width == 1 && byteStore.register == 15 && byteStore.write)
+  #expect(byteStore.exit(readGPR: { $0 == 15 ? 0xdead_beef_ffff_ffa5 : 0 }, readFPR: { _ in 0 }).data == 0xa5)
+
+  let halfStore = try #require(
+    compressed(0x8da8, cause: 23) {
+      if $0 == 11 { return 0x3fe }
+      return $0 == 10 ? 0xdead_beef_8123_4567 : 0
+    })
+  #expect(halfStore.width == 2 && halfStore.register == 10 && halfStore.write)
+  #expect(halfStore.exit(readGPR: { $0 == 10 ? 0xdead_beef_8123_4567 : 0 }, readFPR: { _ in 0 }).data == 0x4567)
+
+  // A transformed compressed Zcb memory instruction is hardware's expanded
+  // standard form with htinst bit one clear. This is LHU x9,0(x0) in that
+  // evidence encoding; it retires after the original sixteen-bit step.
+  let transformed = try #require(op(0x5481))
+  #expect(transformed.width == 2 && transformed.register == 9 && transformed.nextPC == 0x8002)
+
+  // Direction, reserved operation rows, C.SH's fixed bit-six evidence and
+  // natural half alignment remain exact: contradictory evidence never
+  // becomes a device effect.
+  #expect(compressed(0x88fc, cause: 21, readGPR: { _ in 0x3fd }) == nil)
+  #expect(compressed(0x8164, cause: 23, readGPR: { _ in 0x3fd }) == nil)
+  #expect(compressed(0x9000, cause: 21, readGPR: { _ in 0x400 }) == nil)
+  #expect(compressed(0x8c40, cause: 23, readGPR: { _ in 0x400 }) == nil)
+  #expect(
+    compressed(0x862c, cause: 21, stval: 0x401) { $0 == 12 ? 0x3ff : 0 } == nil)
+}
