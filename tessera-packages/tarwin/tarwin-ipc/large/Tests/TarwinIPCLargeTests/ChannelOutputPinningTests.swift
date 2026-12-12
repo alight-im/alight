@@ -188,6 +188,8 @@ struct HarnessOutputMemory: LargeChannelOutputMemory {
   ) -> R? {
     unsafe body(memory.pointee, addressSpace.pointee)
   }
+
+  func userCopyTagsValid(pointer: UInt64, length: Int, write: Bool) -> Bool { true }
 }
 
 private struct RefusingOutputMemory: LargeChannelOutputMemory {
@@ -195,6 +197,33 @@ private struct RefusingOutputMemory: LargeChannelOutputMemory {
     _ body: (borrowing MemoryComposition, borrowing UserAddressSpace) -> R
   ) -> R? {
     nil
+  }
+
+  func userCopyTagsValid(pointer: UInt64, length: Int, write: Bool) -> Bool { false }
+}
+
+private final class OutputTagValidationBox {
+  var pointers: [UInt64] = []
+  var lengths: [Int] = []
+  var writes: [Bool] = []
+  var allow = true
+}
+
+private struct TagRecordingOutputMemory: LargeChannelOutputMemory {
+  let base: HarnessOutputMemory
+  let box: OutputTagValidationBox
+
+  func withOutputMemory<R>(
+    _ body: (borrowing MemoryComposition, borrowing UserAddressSpace) -> R
+  ) -> R? {
+    base.withOutputMemory(body)
+  }
+
+  func userCopyTagsValid(pointer: UInt64, length: Int, write: Bool) -> Bool {
+    box.pointers.append(pointer)
+    box.lengths.append(length)
+    box.writes.append(write)
+    return box.allow
   }
 }
 
@@ -353,6 +382,71 @@ final class ChannelOutputPinningTests: XCTestCase {
     XCTAssertNil(pinning.pinWritable(
       span: 0..<UInt64(outputPinPageBytes), window: harness.window, frameNumbers: numbers))
     XCTAssertTrue(harness.events.isEmpty)
+  }
+
+  func testPinWritableValidatesWriteTagsAndCanonicalizesTheTaggedSpan() {
+    let harness = OutputPinningHarness()
+    let object = harness.makeObject()
+    let userBase: UInt64 = 0x1_6000_0000
+    harness.map(object, at: userBase, pages: 1)
+    let box = OutputTagValidationBox()
+    let memory = TagRecordingOutputMemory(
+      base: HarnessOutputMemory(
+        memory: UnsafePointer(harness.composition), addressSpace: UnsafePointer(harness.addressSpace)),
+      box: box)
+    let records = UnsafeMutableBufferPointer<LargeChannelOutputPinFrame>.allocate(capacity: 1)
+    for index in records.indices {
+      records.initializeElement(at: index, to: LargeChannelOutputPinFrame())
+    }
+    var pinning = LargeChannelOutputPinning(
+      memory: memory, frameBytes: UInt64(outputPinPageBytes),
+      frameBase: OutputPinningHarness.frameBase, frames: records, mapping: harness.mapping)!
+    let numbers = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 1)
+    numbers.initialize(repeating: 0)
+    let tagged = userBase | (UInt64(5) << 56)
+
+    let count = pinning.pinWritable(
+      span: tagged..<(tagged + 24), window: harness.window, frameNumbers: numbers)
+
+    XCTAssertEqual(count, 1)
+    XCTAssertEqual(box.pointers, [tagged])
+    XCTAssertEqual(box.lengths, [24])
+    XCTAssertEqual(box.writes, [true])
+    harness.window[3] = 0x63
+    XCTAssertEqual(harness.readByte(object, offset: 3), 0x63)
+    pinning.unpinWritable(
+      window: harness.window,
+      frameNumbers: UnsafeBufferPointer(start: numbers.baseAddress, count: 1))
+  }
+
+  func testPinWritableTagRefusalPublishesNothing() {
+    let harness = OutputPinningHarness()
+    let object = harness.makeObject()
+    let userBase: UInt64 = 0x1_7000_0000
+    harness.map(object, at: userBase, pages: 1)
+    let box = OutputTagValidationBox()
+    box.allow = false
+    let memory = TagRecordingOutputMemory(
+      base: HarnessOutputMemory(
+        memory: UnsafePointer(harness.composition), addressSpace: UnsafePointer(harness.addressSpace)),
+      box: box)
+    let records = UnsafeMutableBufferPointer<LargeChannelOutputPinFrame>.allocate(capacity: 1)
+    for index in records.indices {
+      records.initializeElement(at: index, to: LargeChannelOutputPinFrame())
+    }
+    var pinning = LargeChannelOutputPinning(
+      memory: memory, frameBytes: UInt64(outputPinPageBytes),
+      frameBase: OutputPinningHarness.frameBase, frames: records, mapping: harness.mapping)!
+    let numbers = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 1)
+    numbers.initialize(repeating: 0)
+
+    XCTAssertNil(pinning.pinWritable(
+      span: userBase..<(userBase + 24), window: harness.window, frameNumbers: numbers))
+    XCTAssertEqual(box.pointers, [userBase])
+    XCTAssertEqual(box.lengths, [24])
+    XCTAssertEqual(box.writes, [true])
+    XCTAssertTrue(harness.events.isEmpty)
+    XCTAssertEqual(harness.pagePinned(object, page: 0), false)
   }
 
   func testChannelPinningOutputUsesPrimitiveAliasesAndReleasesThem() {

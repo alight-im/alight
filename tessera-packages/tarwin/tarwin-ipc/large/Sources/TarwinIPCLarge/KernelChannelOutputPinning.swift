@@ -66,6 +66,18 @@ public protocol LargeChannelOutputMemory {
   func withOutputMemory<R>(
     _ body: (borrowing MemoryComposition, borrowing UserAddressSpace) -> R
   ) -> R?
+
+  /// Whether the exact user byte span may be read or written under the
+  /// architecture's logical allocation-tag discipline. Mapped input copies
+  /// have no architecture fault primitive to apply that discipline for them,
+  /// and output pinning publishes kernel aliases whose writes do not go
+  /// through the user translation's ordinary access path; the memory owner
+  /// therefore answers the complete-span question before the first byte is
+  /// read or any frame is pinned. An implementation whose memory composition
+  /// has no logical allocation tags answers true explicitly; no permissive
+  /// default exists for a boundary that merely has not implemented the
+  /// discipline.
+  func userCopyTagsValid(pointer: UInt64, length: Int, write: Bool) -> Bool
 }
 
 /// The production memory-owner boundary of one system-call activation.
@@ -109,6 +121,29 @@ public struct KernelLargeChannelOutputMemory<M: MemoryCallMachine>: LargeChannel
         body(unsafe memorySpace.pointee.memory, addressSpace)
       }
     })
+  }
+
+  /// Validate the complete logical allocation-tag span of a read or write
+  /// of this context's process. The method deliberately serializes through
+  /// the same memory space as mapping lookup. A caller invokes it inside
+  /// `withOutputMemory`; `serialized` is reentrant, so validation and backing
+  /// resolution remain inside the one outer memory-owner serialization rather
+  /// than becoming two observations that an unmap or page mutation can cross.
+  // Invariant: `pointer` is the tagged user pointer as supplied by the wire,
+  // not a canonicalized address. Length is nonnegative because the caller
+  // derives it from buffer counts. A process without a live slot cannot pass:
+  // its copy context has no valid complete user span.
+  @_semantics("tarwin.context.sleepable")
+  public func userCopyTagsValid(pointer: UInt64, length: Int, write: Bool) -> Bool {
+    let memorySpace = unsafe self.memorySpace
+    let context = self.context
+    guard unsafe context.calls.machine.userMemoryTaggingActive(for: context.calls.process)
+    else { return true }
+    guard let initialMap = unsafe context.calls.process.pointee.initialMap,
+      let slot = unsafe memorySpace.pointee.slot(ofAddressSpace: initialMap)
+    else { return false }
+    return unsafe memorySpace.pointee.userCopyTagsValid(
+      slot: slot, pointer: pointer, length: length, write: write)
   }
 }
 
@@ -489,8 +524,19 @@ public struct LargeChannelOutputPinning<Memory: LargeChannelOutputMemory>: Chann
   ) -> Int? {
     let memory = self.memory
     let answer: Int?? = memory.withOutputMemory { composition, addressSpace in
-      unsafe pinWritableSerialized(
-        span: span, window: window, frameNumbers: frameNumbers,
+      let length = span.count
+      guard memory.userCopyTagsValid(pointer: span.lowerBound, length: length, write: true)
+      else { return nil }
+      // Logical allocation tags validate the wire pointer but are not part
+      // of the architectural virtual address whose mapping is pinned. Keep
+      // the byte count of the wire span and canonicalize only its base, the
+      // same split the memory manager's copy path uses before machine access.
+      let accessLower = UInt64(HeapTags.untag(UInt(span.lowerBound)))
+      let (accessUpper, overflow) = accessLower.addingReportingOverflow(UInt64(length))
+      guard !overflow else { return nil }
+      let accessSpan = accessLower..<accessUpper
+      return unsafe pinWritableSerialized(
+        span: accessSpan, window: window, frameNumbers: frameNumbers,
         memory: composition, addressSpace: addressSpace)
     }
     guard let answer else { return nil }

@@ -611,13 +611,17 @@ public struct KernelRingChannelPoller<C: RingPollChannels>: RingPollMachine {
     return turn
   }
 
-  /// One pass: up to `budget` ring turns, round robin over the rings of the
-  /// process that holds this CPU, each followed by the work parked on its
-  /// port, then the port closes left pending. No lock is held between turns
-  /// or on return. Carrying out a channel operation pins the service's
-  /// memory, which may wait for a page.
+  /// Begin one dedicated polling pass: retire due asynchronous-call
+  /// deadlines, then take the process currently assigned to this CPU and
+  /// compose its channel context. False means no process holds the CPU; in
+  /// that case nothing is retained and the pass has the historic unassigned
+  /// result without running close settlement.
+  ///
+  /// This edge is separate from the turn loop so a serialization wrapper can
+  /// keep context construction outside the memory mutex while serializing
+  /// each individual port turn through its own `withPolledPort`.
   // Invariant: `polling` is the pinned space the initializer was promised.
-  public mutating func pass(budget: UInt32) -> RingPollPass {
+  public mutating func beginRingPollPass() -> Bool {
     // A continuously polling service may never enter `Port.wait` or
     // `Port.enter`, so every pass is also a bounded asynchronous-call timer
     // point. This is kernel-global work and does not depend on whether the
@@ -627,12 +631,32 @@ public struct KernelRingChannelPoller<C: RingPollChannels>: RingPollMachine {
       _ = expireKernelCalls(routing, machine: machine)
     }
     hold()
-    guard unsafe process != nil else { return .unassigned }
-    let result = ringPollPass(cpu: cpu, budget: budget, machine: &self)
+    return unsafe process != nil
+  }
+
+  /// Finish a pass begun by `beginRingPollPass`: drop the retained process
+  /// and carry out the bounded pending-port settlement of this polling
+  /// context. The caller must have finished every turn first; settlement then
+  /// runs with no port, channel or handle-table lock held.
+  // Invariant: as for `beginRingPollPass`; `process` is nil or the reference
+  // `hold` took for this pass.
+  public mutating func finishRingPollPass() {
     letGo()
     unsafe settlePorts(
       polling.pointee.ports, objects: polling.pointee.objects, machine: machine,
       limit: settleLimit, polling: polling)
+  }
+
+  /// One pass: up to `budget` ring turns, round robin over the rings of the
+  /// process that holds this CPU, each followed by the work parked on its
+  /// port, then the port closes left pending. No lock is held between turns
+  /// or on return. Carrying out a channel operation pins the service's
+  /// memory, which may wait for a page.
+  // Invariant: `polling` is the pinned space the initializer was promised.
+  public mutating func pass(budget: UInt32) -> RingPollPass {
+    guard beginRingPollPass() else { return .unassigned }
+    let result = ringPollPass(cpu: cpu, budget: budget, machine: &self)
+    finishRingPollPass()
     return result
   }
 }

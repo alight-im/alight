@@ -162,8 +162,13 @@ private struct ProbeRingPollMachine: RingPollMachine {
   typealias Work = ProbeRingWork
 
   let witness: SerializationWitness
+  let cpu: UInt32 = 3
   var polls = 0
   var sawSerialized = false
+  var begins = 0
+  var finishes = 0
+  var beginDepth = -1
+  var finishDepth = -1
 
   mutating func withDirectory<R>(_ body: (inout RingPollDirectory) -> R) -> R {
     fatalError("this probe never enters the polling directory")
@@ -177,7 +182,20 @@ private struct ProbeRingPollMachine: RingPollMachine {
     sawSerialized = witness.depth == 1
     return RingPollTurn(decision: .wouldSleep, consumed: 0)
   }
+
+  mutating func beginRingPollPass() -> Bool {
+    begins += 1
+    beginDepth = witness.depth
+    return true
+  }
+
+  mutating func finishRingPollPass() {
+    finishes += 1
+    finishDepth = witness.depth
+  }
 }
+
+extension ProbeRingPollMachine: KernelLargeRingPollPassMachine {}
 
 private struct ProbeChannelNamespace: ChannelNamespace {
   mutating func withPair(
@@ -424,6 +442,24 @@ final class SerializationAndPlanTests: XCTestCase {
 
     XCTAssertEqual(turn, RingPollTurn(decision: .error(90), consumed: 0))
     XCTAssertEqual(machine.machine.polls, 0)
+  }
+
+  func testSerializedRingPollingPassPairsTheLeafPassEdgesOutsideSerialization() {
+    let witness = SerializationWitness()
+    var machine = SerializedLargeRingPollMachine(
+      machine: ProbeRingPollMachine(witness: witness), serialization: witness)
+
+    // A zero budget never enters the polling directory, so this isolates the
+    // pass-edge composition the production wrapper adds around the generic
+    // ring loop.
+    let result = machine.pass(budget: 0)
+
+    XCTAssertEqual(result, .busy(consumed: 0))
+    XCTAssertEqual(machine.machine.begins, 1)
+    XCTAssertEqual(machine.machine.finishes, 1)
+    XCTAssertEqual(machine.machine.beginDepth, 0)
+    XCTAssertEqual(machine.machine.finishDepth, 0)
+    XCTAssertEqual(witness.entries, 0)
   }
 
   func testSerializedTransferOwnerPreparesThroughTheChannelHook() {
