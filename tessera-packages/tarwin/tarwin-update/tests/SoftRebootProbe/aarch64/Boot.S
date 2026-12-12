@@ -405,6 +405,12 @@ _start:
     str x11, [x9, #1728]
     mrs x11, s3_4_c5_c2_3           /* VSESR_EL2 */
     str x11, [x9, #1736]
+    /* DISR_EL1 is the physical deferred-error syndrome file, distinct from
+     * the virtual error-injection pair above.  It is sampled only inside
+     * the same RAS presence gate because the encoding does not exist where
+     * the feature is absent. */
+    mrs x11, disr_el1
+    str x11, [x9, #2232]
 13: /* VNCR_EL2 at the same first instruction.  FEAT_NV1 without NV2 has no
      * redirection-window base register, so its sample is zero padding too. */
     mrs x10, id_aa64mmfr2_el1
@@ -637,6 +643,21 @@ _start:
      * same host tuple. */
     mrs x10, amair_el2
     str x10, [x9, #1760]
+    /* The dormant non-host system-control and stage-one tuple at the same
+     * first instruction.  Its samples use EL12 aliases because VHE redirects
+     * the plain EL1 encodings to the live host bank. */
+    mrs x10, s3_5_c1_c0_0           /* SCTLR_EL12 */
+    str x10, [x9, #2088]
+    mrs x10, s3_5_c2_c0_0           /* TTBR0_EL12 */
+    str x10, [x9, #2016]
+    mrs x10, s3_5_c2_c0_1           /* TTBR1_EL12 */
+    str x10, [x9, #2024]
+    mrs x10, s3_5_c2_c0_2           /* TCR_EL12 */
+    str x10, [x9, #2032]
+    mrs x10, s3_5_c10_c2_0          /* MAIR_EL12 */
+    str x10, [x9, #2040]
+    mrs x10, s3_5_c10_c3_0          /* AMAIR_EL12 */
+    str x10, [x9, #2048]
     /* Optional extended translation composition at the same first
      * instruction.  Each register is read only when its own MMFR3 feature is
      * enumerated; absent mechanisms leave the zero padding already in the
@@ -647,6 +668,8 @@ _start:
     b.ne 23f
     mrs x11, s3_4_c2_c0_3           /* TCR2_EL2 */
     str x11, [x9, #1200]
+    mrs x11, s3_5_c2_c0_3           /* TCR2_EL12 */
+    str x11, [x9, #2056]
 23: ubfx x11, x10, #8, #4           /* S1PIE */
     cmp x11, #1
     b.ne 24f
@@ -654,12 +677,22 @@ _start:
     str x11, [x9, #1208]
     mrs x11, s3_4_c10_c2_2          /* PIRE0_EL2 */
     str x11, [x9, #1216]
+    mrs x11, s3_5_c10_c2_3          /* PIR_EL12 */
+    str x11, [x9, #2064]
+    mrs x11, s3_5_c10_c2_2          /* PIRE0_EL12 */
+    str x11, [x9, #2072]
 24: ubfx x11, x10, #12, #4          /* S2PIE */
     cmp x11, #1
     b.ne .Lprobe_s2pir_entry_done
     mrs x11, s3_4_c10_c2_5          /* S2PIR_EL2 */
     str x11, [x9, #1816]
 .Lprobe_s2pir_entry_done:
+    ubfx x11, x10, #20, #4          /* S2POE */
+    cmp x11, #1
+    b.ne .Lprobe_s2por_entry_done
+    mrs x11, s3_0_c10_c2_5          /* S2POR_EL1 */
+    str x11, [x9, #2128]
+.Lprobe_s2por_entry_done:
     ubfx x11, x10, #16, #4          /* S1POE */
     cmp x11, #1
     b.ne 25f
@@ -667,7 +700,24 @@ _start:
     str x11, [x9, #1224]
     mrs x11, s3_3_c10_c2_4          /* POR_EL0 */
     str x11, [x9, #1232]
-25: /* Statistical-profiling composition at the same first instruction.  The
+    mrs x11, s3_5_c10_c2_4          /* POR_EL12 */
+    str x11, [x9, #2080]
+25: /* Extended memory-attribute composition at the same first instruction,
+     * gated on the same MMFR3 word's AIE field independently of the
+     * permission-overlay gate above. */
+    ubfx x11, x10, #24, #4          /* AIE */
+    cmp x11, #1
+    b.ne .Lprobe_aie_entry_done
+    mrs x11, s3_4_c10_c1_1          /* MAIR2_EL2 */
+    str x11, [x9, #2096]
+    mrs x11, s3_4_c10_c3_1          /* AMAIR2_EL2 */
+    str x11, [x9, #2104]
+    mrs x11, s3_5_c10_c2_1          /* MAIR2_EL12 */
+    str x11, [x9, #2112]
+    mrs x11, s3_5_c10_c3_1          /* AMAIR2_EL12 */
+    str x11, [x9, #2120]
+.Lprobe_aie_entry_done:
+    /* Statistical-profiling composition at the same first instruction.  The
      * samples are conditional on PMSVer because the register encodings do not
      * exist at all without FEAT_SPE. */
     mrs x10, id_aa64dfr0_el1
@@ -1067,10 +1117,46 @@ _start:
     str x10, [x9, #1000]
     mrs x10, cntv_ctl_el0
     str x10, [x9, #1008]
-    /* The exception vector the entered kernel inherited.  It is recorded
-     * before this image installs any trap composition of its own. */
+    /* The exception vectors the entered kernel inherited.  They are
+     * recorded before this image installs any trap composition of its own;
+     * the second sample is the dormant non-host register through its EL12
+     * alias because VHE redirects the plain EL1 encoding. */
     mrs x10, vbar_el2
     str x10, [x9, #1016]
+    mrs x10, s3_5_c12_c0_0       /* VBAR_EL12 */
+    str x10, [x9, #2008]
+    /* Banked exception state at the same first instruction.  The branch
+     * handoff has no live frame, so every saved status, link, syndrome and
+     * fault-address word is residue rather than state the replacement kernel
+     * owns.  The dormant half is read through the EL12 aliases because VHE
+     * redirects the plain EL1 encodings to the live host bank. */
+    mrs x10, spsr_el2
+    str x10, [x9, #2136]
+    mrs x10, elr_el2
+    str x10, [x9, #2144]
+    mrs x10, esr_el2
+    str x10, [x9, #2152]
+    mrs x10, far_el2
+    str x10, [x9, #2160]
+    mrs x10, s3_5_c4_c0_0        /* SPSR_EL12 */
+    str x10, [x9, #2168]
+    mrs x10, s3_5_c4_c0_1        /* ELR_EL12 */
+    str x10, [x9, #2176]
+    mrs x10, s3_5_c5_c2_0        /* ESR_EL12 */
+    str x10, [x9, #2184]
+    mrs x10, s3_5_c6_c0_0        /* FAR_EL12 */
+    str x10, [x9, #2192]
+    /* Auxiliary fault status at the same first instruction.  Its contents
+     * are implementation-defined syndrome, but the live and dormant words
+     * are still exception-bank evidence rather than initial state. */
+    mrs x10, afsr0_el2
+    str x10, [x9, #2200]
+    mrs x10, afsr1_el2
+    str x10, [x9, #2208]
+    mrs x10, s3_5_c5_c1_0        /* AFSR0_EL12 */
+    str x10, [x9, #2216]
+    mrs x10, s3_5_c5_c1_1        /* AFSR1_EL12 */
+    str x10, [x9, #2224]
     /* Counter access/event-stream control inherited at the same first
      * instruction, before this kernel publishes a time or counter grant.
      * CNTHCTL_EL2 is the live control in the EL2&0 host regime; the
@@ -1080,6 +1166,115 @@ _start:
     str x10, [x9, #1024]
     mrs x10, s3_5_c14_c1_0      /* CNTKCTL_EL12 */
     str x10, [x9, #1032]
+    /* Memory partitioning and monitoring at the same first instruction.
+     * Index 297 is EL3 evidence for MPAMEN ownership, 298 the MPAM 2
+     * extension field, 299-304 the bandwidth-control file and 305-308 the
+     * MPAM 2 control/virtual-identifier file.  Legacy MPAMVPM evidence
+     * remains 286-296. */
+    mrs x10, id_aa64pfr0_el1
+    ubfx x12, x10, #12, #4          /* EL3 */
+    cmp x12, #0
+    cset x12, ne
+    str x12, [x9, #2376]
+    ubfx x10, x10, #40, #4          /* legacy MPAM major */
+    mrs x11, id_aa64pfr1_el1
+    ubfx x12, x11, #16, #4          /* legacy MPAM minor */
+    orr x10, x10, x12
+    mrs x14, id_aa64pfr2_el1
+    ubfx x14, x14, #28, #4          /* FEAT_MPAMv2 */
+    str x14, [x9, #2384]
+    orr x10, x10, x14
+    cbz x10, .Lprobe_mpam_entry_done
+    mov x12, #1
+    str x12, [x9, #2240]
+    mrs x13, s3_0_c10_c4_4          /* MPAMIDR_EL1 */
+    str x13, [x9, #2248]
+    mrs x12, s3_0_c10_c5_1          /* MPAM0_EL1 */
+    str x12, [x9, #2256]
+    mrs x12, s3_4_c10_c5_0          /* MPAM2_EL2 */
+    str x12, [x9, #2264]
+    mrs x12, s3_5_c10_c5_0          /* MPAM1_EL12 */
+    str x12, [x9, #2272]
+    ubfx x12, x11, #24, #4          /* SME */
+    cbz x12, .Lprobe_mpam_sm_entry_done
+    mrs x12, s3_0_c10_c5_3          /* MPAMSM_EL1 */
+    str x12, [x9, #2280]
+.Lprobe_mpam_sm_entry_done:
+    cbz x14, .Lprobe_mpam_ctl_entry_done
+    mrs x12, s3_4_c10_c5_2          /* MPAMCTL_EL2 */
+    str x12, [x9, #2440]
+    mrs x12, s3_5_c10_c5_2          /* MPAMCTL_EL12 */
+    str x12, [x9, #2448]
+.Lprobe_mpam_ctl_entry_done:
+    ubfx x12, x13, #17, #1          /* MPAMIDR.HAS_HCR */
+    cbz x12, .Lprobe_mpam_bandwidth_entry
+    mrs x12, s3_4_c10_c4_0          /* MPAMHCR_EL2 */
+    str x12, [x9, #2288]
+    cbz x14, .Lprobe_mpam_legacy_hcr_entry
+    mrs x12, s3_4_c10_c7_0          /* MPAMVIDCR_EL2 */
+    str x12, [x9, #2456]
+    mrs x12, s3_4_c10_c7_1          /* MPAMVIDSR_EL2 */
+    str x12, [x9, #2464]
+    b .Lprobe_mpam_bandwidth_entry
+.Lprobe_mpam_legacy_hcr_entry:
+    mrs x12, s3_4_c10_c4_1          /* MPAMVPMV_EL2 */
+    str x12, [x9, #2296]
+    ubfx x12, x13, #18, #3          /* MPAMIDR.VPMR_MAX */
+    add x12, x12, #1
+    str x12, [x9, #2304]
+    cmp x12, #1
+    b.lt .Lprobe_mpam_bandwidth_entry
+    mrs x10, s3_4_c10_c6_0
+    str x10, [x9, #2312]
+    cmp x12, #2
+    b.lt .Lprobe_mpam_bandwidth_entry
+    mrs x10, s3_4_c10_c6_1
+    str x10, [x9, #2320]
+    cmp x12, #3
+    b.lt .Lprobe_mpam_bandwidth_entry
+    mrs x10, s3_4_c10_c6_2
+    str x10, [x9, #2328]
+    cmp x12, #4
+    b.lt .Lprobe_mpam_bandwidth_entry
+    mrs x10, s3_4_c10_c6_3
+    str x10, [x9, #2336]
+    cmp x12, #5
+    b.lt .Lprobe_mpam_bandwidth_entry
+    mrs x10, s3_4_c10_c6_4
+    str x10, [x9, #2344]
+    cmp x12, #6
+    b.lt .Lprobe_mpam_bandwidth_entry
+    mrs x10, s3_4_c10_c6_5
+    str x10, [x9, #2352]
+    cmp x12, #7
+    b.lt .Lprobe_mpam_bandwidth_entry
+    mrs x10, s3_4_c10_c6_6
+    str x10, [x9, #2360]
+    cmp x12, #8
+    b.lt .Lprobe_mpam_bandwidth_entry
+    mrs x10, s3_4_c10_c6_7
+    str x10, [x9, #2368]
+.Lprobe_mpam_bandwidth_entry:
+    ubfx x12, x13, #56, #1          /* MPAMIDR.HAS_BW_CTRL */
+    cbz x12, .Lprobe_mpam_entry_done
+    mrs x12, s3_0_c10_c4_5          /* MPAMBWIDR_EL1 */
+    str x12, [x9, #2392]
+    mrs x12, s3_0_c10_c5_5          /* MPAMBW0_EL1 */
+    str x12, [x9, #2400]
+    mrs x12, s3_4_c10_c5_4          /* MPAMBW2_EL2 */
+    str x12, [x9, #2408]
+    mrs x12, s3_5_c10_c5_4          /* MPAMBW1_EL12 */
+    str x12, [x9, #2416]
+    ubfx x12, x11, #24, #4          /* SME */
+    cbz x12, .Lprobe_mpam_bwsm_entry_done
+    mrs x12, s3_0_c10_c5_7          /* MPAMBWSM_EL1 */
+    str x12, [x9, #2424]
+.Lprobe_mpam_bwsm_entry_done:
+    ubfx x12, x13, #17, #1          /* HAS_HCR gates MPAMBWCAP */
+    cbz x12, .Lprobe_mpam_entry_done
+    mrs x12, s3_4_c10_c5_6          /* MPAMBWCAP_EL2 */
+    str x12, [x9, #2432]
+.Lprobe_mpam_entry_done:
 90:
     msr daifset, #0xf
 #ifdef PROBE_OLD
@@ -1095,6 +1290,111 @@ _start:
     msr cptr_el2, x10
     msr cpacr_el1, x10
     isb
+    /* Poison the MPAM selection, control, virtualization and bandwidth
+     * surfaces.  Control-bit shapes differ between MPAM 0/1 and MPAM 2;
+     * writes to bits reserved in the other train are ignored, while the
+     * train-specific positive bits still prove the trampoline's erasure. */
+    mrs x10, id_aa64pfr0_el1
+    ubfx x10, x10, #40, #4
+    mrs x13, id_aa64pfr1_el1
+    ubfx x12, x13, #16, #4
+    orr x10, x10, x12
+    mrs x16, id_aa64pfr2_el1
+    ubfx x16, x16, #28, #4          /* FEAT_MPAMv2 */
+    orr x10, x10, x16
+    cbz x10, .Lprobe_old_mpam_done
+    mrs x11, s3_0_c10_c4_4          /* MPAMIDR_EL1 */
+    and x15, x11, #0xffff           /* PARTID_MAX */
+    cmp x15, #1
+    cset x15, hs
+    mov x14, xzr
+    cbz x15, .Lprobe_old_mpam_partid_done
+    orr x14, x14, #1
+.Lprobe_old_mpam_partid_done:
+    ubfx x12, x11, #32, #16         /* PMG maximum in either IDR layout */
+    cbz x12, .Lprobe_old_mpam_pmg_done
+    orr x14, x14, #(1 << 32)
+.Lprobe_old_mpam_pmg_done:
+    msr s3_0_c10_c5_1, x14          /* MPAM0_EL1 */
+    mov x12, x14
+    orr x12, x12, #(1 << 63)
+    orr x12, x12, #(3 << 48)
+    msr s3_4_c10_c5_0, x12          /* MPAM2_EL2 */
+    msr s3_5_c10_c5_0, x12          /* MPAM1_EL12 */
+    ubfx x12, x13, #24, #4          /* SME */
+    cbz x12, .Lprobe_old_mpam_sm_done
+    mov x10, x14
+    orr x10, x10, #(1 << 16)        /* legacy PARTID_D; ignored by MPAM 2 */
+    orr x10, x10, #(1 << 40)        /* legacy PMG_D; ignored by MPAM 2 */
+    msr s3_0_c10_c5_3, x10          /* MPAMSM_EL1 */
+.Lprobe_old_mpam_sm_done:
+    cbz x16, .Lprobe_old_mpam_legacy_control
+    mov x12, #(1 << 63)
+    orr x12, x12, #(1 << 58)        /* nTIDR */
+    orr x12, x12, #(15 << 48)       /* active-low MPAM trap grants */
+    msr s3_4_c10_c5_2, x12          /* MPAMCTL_EL2 */
+    msr s3_5_c10_c5_2, x12          /* MPAMCTL_EL12 */
+    ubfx x12, x11, #17, #1          /* HAS_HCR */
+    cbz x12, .Lprobe_old_mpam_bandwidth
+    mov x12, #(1 << 12)
+    msr s3_4_c10_c7_0, x12          /* MPAMVIDCR_EL2 */
+    mov x12, #0x82
+    msr s3_4_c10_c7_1, x12          /* MPAMVIDSR_EL2 */
+    mov x12, #0x30                  /* SMVMMEN | SMVPMEN */
+    orr x12, x12, #0xc              /* VMMEN | VPMEN */
+    msr s3_4_c10_c4_0, x12          /* MPAMHCR_EL2 */
+    b .Lprobe_old_mpam_bandwidth
+.Lprobe_old_mpam_legacy_control:
+    ubfx x12, x11, #17, #1          /* MPAMIDR.HAS_HCR */
+    cbz x12, .Lprobe_old_mpam_bandwidth
+    mov x14, #(1 << 31)             /* TRAP_MPAMIDR_EL1 */
+    orr x14, x14, #3                /* EL1_VPMEN | EL0_VPMEN */
+    msr s3_4_c10_c4_0, x14          /* MPAMHCR_EL2 */
+    mov x14, #1
+    msr s3_4_c10_c4_1, x14          /* MPAMVPMV_EL2 */
+    ubfx x12, x11, #18, #3
+    add x12, x12, #1
+    cmp x12, #1
+    b.lt .Lprobe_old_mpam_bandwidth
+    msr s3_4_c10_c6_0, x15
+    cmp x12, #2
+    b.lt .Lprobe_old_mpam_bandwidth
+    msr s3_4_c10_c6_1, x15
+    cmp x12, #3
+    b.lt .Lprobe_old_mpam_bandwidth
+    msr s3_4_c10_c6_2, x15
+    cmp x12, #4
+    b.lt .Lprobe_old_mpam_bandwidth
+    msr s3_4_c10_c6_3, x15
+    cmp x12, #5
+    b.lt .Lprobe_old_mpam_bandwidth
+    msr s3_4_c10_c6_4, x15
+    cmp x12, #6
+    b.lt .Lprobe_old_mpam_bandwidth
+    msr s3_4_c10_c6_5, x15
+    cmp x12, #7
+    b.lt .Lprobe_old_mpam_bandwidth
+    msr s3_4_c10_c6_6, x15
+    cmp x12, #8
+    b.lt .Lprobe_old_mpam_bandwidth
+    msr s3_4_c10_c6_7, x15
+.Lprobe_old_mpam_bandwidth:
+    ubfx x12, x11, #56, #1          /* HAS_BW_CTRL */
+    cbz x12, .Lprobe_old_mpam_done
+    mov x12, #1
+    movk x12, #0xe000, lsl #48      /* scaling/enable/hard-limit plus MAX one */
+    msr s3_0_c10_c5_5, x12          /* MPAMBW0_EL1 */
+    orr x10, x12, #(15 << 49)       /* active-low bandwidth trap grants */
+    msr s3_4_c10_c5_4, x10          /* MPAMBW2_EL2 */
+    msr s3_5_c10_c5_4, x12          /* MPAMBW1_EL12 */
+    ubfx x10, x13, #24, #4          /* SME */
+    cbz x10, .Lprobe_old_mpam_bwsm_done
+    msr s3_0_c10_c5_7, x12          /* MPAMBWSM_EL1 */
+.Lprobe_old_mpam_bwsm_done:
+    ubfx x10, x11, #17, #1          /* HAS_HCR gates MPAMBWCAP */
+    cbz x10, .Lprobe_old_mpam_done
+    msr s3_4_c10_c5_6, x12          /* MPAMBWCAP_EL2 */
+.Lprobe_old_mpam_done:
     /* Give the old kernel the section 6.7 state it owns so the probe proves
      * the reserved trampoline clears it before entry. */
     msr pan, #1
@@ -1625,6 +1925,11 @@ function probe_enter_trampoline
     mov x14, #0x5454
     msr s3_4_c12_c1_1, x14          /* VDISR_EL2 */
     msr s3_4_c5_c2_3, x14           /* VSESR_EL2 */
+    /* DISR_EL1 is the physical deferred-error syndrome file.  Writing a
+     * nonzero syndrome here does not create an error or lower-machine
+     * execution; it proves whether the trampoline erased the host evidence
+     * before entry. */
+    msr disr_el1, x14
 16: /* Positive nested-redirection memory-cursor residue where FEAT_NV2
      * exists.  The aligned value is nonzero after the architecture masks
      * VNCR's reserved low address bits. */
@@ -2000,34 +2305,76 @@ function probe_enter_trampoline
     isb
     /* Positive optional translation-policy residue.  These tables are inert:
      * stage-one permission indirection and overlays are never enabled in
-     * TCR2, and the stage-two machine remains closed in HCR_EL2, so poisoning
+     * live host TCR2, and the stage-two machine remains closed in HCR_EL2, so poisoning
      * the tables cannot redirect the few instructions before the jump.
-     * TCR2 itself is deliberately left zero here: any nonzero
+     * Live host TCR2 itself is deliberately left zero here: any nonzero
      * enable bit would rewrite live translation behavior, and breaking that
      * translation before calling the trampoline would erase the probe's
      * positive proof that the trampoline is what turns the MMU off.  Thus
-     * TCR2 is proven neutral at entry but the optional-register positive
-     * signal comes from the inert permission tables owned by these features. */
+     * host TCR2 is proven neutral at entry while its positive signal comes
+     * from the inert permission tables owned by these features.  The dormant
+     * non-host bank has no such live-mapping constraint and receives exact
+     * feature-enumerated positive controls below. */
     mrs x14, id_aa64mmfr3_el1
+    mov x13, xzr                  /* valid dormant TCR2 positive controls */
     ubfx x15, x14, #8, #4           /* S1PIE */
     cmp x15, #1
     b.ne 33f
     mov x15, #0x7777
     msr s3_4_c10_c2_3, x15          /* PIR_EL2 */
     msr s3_4_c10_c2_2, x15          /* PIRE0_EL2 */
+    msr s3_5_c10_c2_3, x15          /* PIR_EL12 */
+    msr s3_5_c10_c2_2, x15          /* PIRE0_EL12 */
+    orr x13, x13, #2                /* TCR2.PIE */
 33: ubfx x15, x14, #12, #4          /* S2PIE */
     cmp x15, #1
     b.ne .Lprobe_s2pir_poison_done
     mov x15, #0x7777
     msr s3_4_c10_c2_5, x15          /* S2PIR_EL2 */
 .Lprobe_s2pir_poison_done:
+    /* S2POR_EL1 is equally inert here: stage two is closed in HCR_EL2 for
+     * the whole interval, so nonzero overlay indices can never be consulted
+     * before the jump while still proving erasure at entry. */
+    ubfx x15, x14, #20, #4          /* S2POE */
+    cmp x15, #1
+    b.ne .Lprobe_s2por_poison_done
+    mov x15, #0x7777
+    msr s3_0_c10_c2_5, x15          /* S2POR_EL1 */
+.Lprobe_s2por_poison_done:
     ubfx x15, x14, #16, #4          /* S1POE */
     cmp x15, #1
     b.ne 34f
     mov x15, #0x7777
     msr s3_4_c10_c2_4, x15          /* POR_EL2 */
     msr s3_3_c10_c2_4, x15          /* POR_EL0 */
-34: isb
+    msr s3_5_c10_c2_4, x15          /* POR_EL12 */
+    orr x13, x13, #8                /* TCR2.POE */
+34: and x15, x14, #0xf              /* TCR2 */
+    cmp x15, #1
+    b.ne .Lprobe_dormant_tcr2_poison_done
+    cbz x13, .Lprobe_dormant_tcr2_poison_done
+    /* Unlike the live host word, the dormant non-host word can carry a
+     * positive enable bit without rewriting the probe's active mappings:
+     * no lower machine executes in this interval.  Only feature-enumerated
+     * PIE/POE controls are set; other TCR2 positions remain zero. */
+    msr s3_5_c2_c0_3, x13           /* TCR2_EL12 */
+.Lprobe_dormant_tcr2_poison_done:
+    /* Positive extended memory-attribute residue.  MAIR2/AMAIR2 are inert
+     * here for the same reason as the permission tables: no TCR2 control
+     * that could consult them is enabled in the live host, and no lower
+     * machine executes in this interval.  The nonzero attribute bytes prove
+     * erasure where FEAT_AIE exists; elsewhere the entry samples contribute
+     * architectural zero padding. */
+    ubfx x15, x14, #24, #4          /* AIE */
+    cmp x15, #1
+    b.ne .Lprobe_aie_poison_done
+    mov x15, #0x7777
+    msr s3_4_c10_c1_1, x15          /* MAIR2_EL2 */
+    msr s3_4_c10_c3_1, x15          /* AMAIR2_EL2 */
+    msr s3_5_c10_c2_1, x15          /* MAIR2_EL12 */
+    msr s3_5_c10_c3_1, x15          /* AMAIR2_EL12 */
+.Lprobe_aie_poison_done:
+    isb
     /* Positive statistical-profiling residue.  The interval and count are
      * armed before the host enable bits, so no sample can be due in the few
      * instructions before the trampoline; the buffer enable bit is left
@@ -2107,13 +2454,38 @@ function probe_enter_trampoline
     mov x15, #0x111
     msr s3_0_c9_c11_5, x15          /* TRBMPAM_EL1 */
 92: /* Positive exception-vector residue.  The table page is aligned enough
-     * for VBAR_EL2 and is never used as a vector because no exception is
-     * expected in the jump; the entered kernel's zero sample proves the
-     * trampoline removed control over that failure edge rather than finding
-     * reset state. */
+     * for both vector registers and is never used as a vector because no
+     * exception is expected in the jump; the entered kernel's zero samples
+     * prove the trampoline removed control over that failure edge in both
+     * host halves rather than finding reset state. */
     adrp x15, probe_table_page
     add x15, x15, :lo12:probe_table_page
     msr vbar_el2, x15
+    msr s3_5_c12_c0_0, x15       /* VBAR_EL12 */
+    /* Positive banked exception-state residue.  No exception is taken or
+     * returned from in the poisoning interval, so these writes cannot alter
+     * this execution lane; they prove whether the trampoline erased evidence
+     * that would otherwise cross the branch handoff.  SPSR uses its architecturally
+     * writeable condition bits, while the link, syndrome and fault-address words
+     * carry a nonzero low bit pattern.  The dormant half uses the EL12 aliases
+     * because VHE redirects the plain EL1 encodings. */
+    mov x14, #0xf0000000          /* SPSR condition bits */
+    msr spsr_el2, x14
+    msr s3_5_c4_c0_0, x14        /* SPSR_EL12 */
+    mov x14, #0x5151
+    msr elr_el2, x14
+    msr esr_el2, x14
+    msr far_el2, x14
+    msr s3_5_c4_c0_1, x14        /* ELR_EL12 */
+    msr s3_5_c5_c2_0, x14        /* ESR_EL12 */
+    msr s3_5_c6_c0_0, x14        /* FAR_EL12 */
+    /* Positive auxiliary-fault syndrome in the same live and dormant banks.
+     * The fields are implementation-defined, but nonzero write/read residue
+     * is exactly what the entered kernel must not inherit. */
+    msr afsr0_el2, x14
+    msr afsr1_el2, x14
+    msr s3_5_c5_c1_0, x14        /* AFSR0_EL12 */
+    msr s3_5_c5_c1_1, x14        /* AFSR1_EL12 */
     /* Positive auxiliary memory-attribute residue where the implementation
      * makes any AMAIR_EL2 bits writeable.  QEMU's implementation-defined
      * auxiliary-attribute choice is architectural constant zero, so this
@@ -2122,6 +2494,27 @@ function probe_enter_trampoline
      * mandatory host tuple rather than relying on reset state. */
     mov x14, #1
     msr amair_el2, x14
+    /* Positive dormant non-host translation residue.  None of these writes
+     * can reinterpret the executing host because this kernel is in the EL2&0
+     * regime with host translation already established; they are exact VM
+     * machine-state ownership of the old composition.  The table-page root
+     * makes both TTBR words positive, while the architectural walk-
+     * cacheability and memory-attribute bits are writable controls whose
+     * nonzero values prove erasure.  AMAIR_EL12 remains implementation-
+     * writeable in the same way as its host half. */
+    /* Arm SCTLR_EL12.M and C through read-modify-write so the positive
+     * sample preserves whatever RES1 and feature residue the implementation
+     * carries in the other positions. */
+    mrs x14, s3_5_c1_c0_0        /* SCTLR_EL12 */
+    orr x14, x14, #1             /* M */
+    orr x14, x14, #4             /* C */
+    msr s3_5_c1_c0_0, x14
+    mov x14, #0x100
+    msr s3_5_c2_c0_0, x15        /* TTBR0_EL12 */
+    msr s3_5_c2_c0_1, x15        /* TTBR1_EL12 */
+    msr s3_5_c2_c0_2, x14        /* TCR_EL12 */
+    msr s3_5_c10_c2_0, x14       /* MAIR_EL12 */
+    msr s3_5_c10_c3_0, x14       /* AMAIR_EL12 */
     isb
     mov x15, #0x5151
     mov x5, x15
@@ -2197,7 +2590,7 @@ probe_secondary:
 
 .section .data,"aw"
 .balign 8
-probe_evidence_words: .zero 2048
+probe_evidence_words: .zero 4096
 probe_exit_block:
     .quad 0x20026                 /* ADP_Stopped_ApplicationExit */
     .quad 0

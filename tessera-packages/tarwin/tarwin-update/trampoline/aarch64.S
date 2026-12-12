@@ -321,6 +321,108 @@ tarwin_soft_reboot_trampoline:
     msr s3_5_c14_c1_0, xzr     /* CNTKCTL_EL12: the dormant non-host register */
     isb
 
+    /* Memory partitioning and monitoring is resource-assignment control,
+     * not inert accounting state: a surviving partition or monitor-group
+     * selection can decide cache and bandwidth allocation for the entered
+     * kernel under ownership written by the machine being replaced.  MPAM
+     * presence is the union of the legacy major/minor train in ID_AA64PFR0
+     * and ID_AA64PFR1 with the MPAM 2 extension bit in ID_AA64PFR2.  Where
+     * either train exists, erase MPAM2_EL2 (the live host selection in
+     * Tarwin's VHE regime), MPAM1_EL12 (the dormant non-host half) and
+     * MPAM0_EL1 (the stopped lower-exception thread's selection).  MPAMSM_EL1
+     * is the streaming-SME half of the same selection.  MPAMEN is a
+     * machine-wide enable rather than an independent kernel selection: on
+     * MPAM 0/1 it lives in MPAM2 and MPAM1 and may be read-only MPAM3 state
+     * where EL3 exists, while MPAM 2 moves the same control into the
+     * MPAMCTL halves.  Writing zero is still correct in both cases; where
+     * the bit is read-only the write is architecturally ignored.
+     *
+     * MPAM 2 separates control from identifier selection, so erase the live
+     * MPAMCTL_EL2 and dormant MPAMCTL_EL12 control words as well.  HAS_HCR
+     * gates hypervisor virtualization control in either train.  In the
+     * legacy train that file includes MPAMVPMV_EL2 and the implementation-
+     * sized MPAMVPMn_EL2 bank; VPMR_MAX is the highest implemented register
+     * index, so its value plus one is the resource count.  In MPAM 2 the
+     * mappings are memory structures named by MPAMVIDCR_EL2 and fault state
+     * is MPAMVIDSR_EL2; zeroing the hypervisor enables, the structure
+     * pointer and the status word removes the old machine's mapping
+     * composition.  MPAMIDR_EL1.HAS_BW_CTRL independently gates the PE-side
+     * maximum-bandwidth file: erase the live, dormant, stopped-thread and
+     * streaming controls, and the EL2 cap where virtualization exists.
+     * Zero is architectural partition zero, monitor group zero and disabled
+     * bandwidth control, not a quota inherited from the replaced kernel. */
+    mrs x4, id_aa64pfr0_el1
+    ubfx x4, x4, #40, #4           /* legacy MPAM major */
+    mrs x5, id_aa64pfr1_el1
+    ubfx x6, x5, #16, #4           /* legacy MPAM minor */
+    orr x4, x4, x6
+    mrs x7, id_aa64pfr2_el1
+    ubfx x7, x7, #28, #4           /* FEAT_MPAMv2 */
+    orr x4, x4, x7
+    cbz x4, .Ltarwin_mpam_done
+    ubfx x8, x5, #24, #4           /* SME */
+    msr s3_4_c10_c5_0, xzr         /* MPAM2_EL2: live host selection */
+    msr s3_5_c10_c5_0, xzr         /* MPAM1_EL12: dormant non-host half */
+    msr s3_0_c10_c5_1, xzr         /* MPAM0_EL1: stopped lower-exception half */
+    cbz x8, .Ltarwin_mpam_sm_done
+    msr s3_0_c10_c5_3, xzr         /* MPAMSM_EL1 */
+.Ltarwin_mpam_sm_done:
+    cbz x7, .Ltarwin_mpam_control_done
+    msr s3_4_c10_c5_2, xzr         /* MPAMCTL_EL2: live MPAM 2 control */
+    msr s3_5_c10_c5_2, xzr         /* MPAMCTL_EL12: dormant MPAM 2 control */
+.Ltarwin_mpam_control_done:
+    mrs x5, s3_0_c10_c4_4          /* MPAMIDR_EL1 */
+    ubfx x6, x5, #17, #1           /* HAS_HCR */
+    cbz x6, .Ltarwin_mpam_hcr_done
+    msr s3_4_c10_c4_0, xzr         /* MPAMHCR_EL2 */
+    cbnz x7, .Ltarwin_mpam_vid
+    msr s3_4_c10_c4_1, xzr         /* MPAMVPMV_EL2 */
+    isb
+    ubfx x6, x5, #18, #3           /* legacy VPMR_MAX */
+    add x6, x6, #1                 /* implemented virtual-map registers */
+    cmp x6, #1
+    b.lt .Ltarwin_mpam_hcr_done
+    msr s3_4_c10_c6_0, xzr         /* MPAMVPM0_EL2 */
+    cmp x6, #2
+    b.lt .Ltarwin_mpam_hcr_done
+    msr s3_4_c10_c6_1, xzr         /* MPAMVPM1_EL2 */
+    cmp x6, #3
+    b.lt .Ltarwin_mpam_hcr_done
+    msr s3_4_c10_c6_2, xzr         /* MPAMVPM2_EL2 */
+    cmp x6, #4
+    b.lt .Ltarwin_mpam_hcr_done
+    msr s3_4_c10_c6_3, xzr         /* MPAMVPM3_EL2 */
+    cmp x6, #5
+    b.lt .Ltarwin_mpam_hcr_done
+    msr s3_4_c10_c6_4, xzr         /* MPAMVPM4_EL2 */
+    cmp x6, #6
+    b.lt .Ltarwin_mpam_hcr_done
+    msr s3_4_c10_c6_5, xzr         /* MPAMVPM5_EL2 */
+    cmp x6, #7
+    b.lt .Ltarwin_mpam_hcr_done
+    msr s3_4_c10_c6_6, xzr         /* MPAMVPM6_EL2 */
+    cmp x6, #8
+    b.lt .Ltarwin_mpam_hcr_done
+    msr s3_4_c10_c6_7, xzr         /* MPAMVPM7_EL2 */
+    b .Ltarwin_mpam_hcr_done
+.Ltarwin_mpam_vid:
+    msr s3_4_c10_c7_0, xzr         /* MPAMVIDCR_EL2 */
+    msr s3_4_c10_c7_1, xzr         /* MPAMVIDSR_EL2 */
+.Ltarwin_mpam_hcr_done:
+    ubfx x6, x5, #56, #1           /* HAS_BW_CTRL */
+    cbz x6, .Ltarwin_mpam_done
+    msr s3_4_c10_c5_4, xzr         /* MPAMBW2_EL2: live host limit/control */
+    msr s3_5_c10_c5_4, xzr         /* MPAMBW1_EL12: dormant non-host half */
+    msr s3_0_c10_c5_5, xzr         /* MPAMBW0_EL1: stopped lower-exception half */
+    cbz x8, .Ltarwin_mpam_bwsm_done
+    msr s3_0_c10_c5_7, xzr         /* MPAMBWSM_EL1 */
+.Ltarwin_mpam_bwsm_done:
+    ubfx x6, x5, #17, #1           /* HAS_HCR */
+    cbz x6, .Ltarwin_mpam_done
+    msr s3_4_c10_c5_6, xzr         /* MPAMBWCAP_EL2 */
+    isb
+.Ltarwin_mpam_done:
+
     /* Control-flow state belongs to the kernel being replaced.  BTI and
      * pointer authentication are SCTLR_EL2 controls and are cleared with the
      * old translation/caching state; a kernel entered by tarboot starts with
@@ -624,15 +726,40 @@ tarwin_soft_reboot_trampoline:
      * optional extension register even though its attributes are
      * implementation-defined. */
     msr amair_el2, xzr
+    /* The non-host stage-one tuple is the dormant half of the same replaced-
+     * kernel composition.  It is not initial machine state merely because no
+     * lower machine runs at this boundary: table roots, ASIDs, input geometry,
+     * walk policy and memory-attribute meanings become live again with a
+     * later lower-machine publication.  E2H is already set, so the plain EL1
+     * encodings would redirect to the host registers just written; the EL12
+     * aliases name the dormant architectural bank exactly.  Close dormant
+     * translation and data caching in SCTLR before rewriting the tuple: even
+     * though no lower machine executes here, M and C are the architectural
+     * shutdown edge for that regime and read-modify-write preserves the
+     * register's RES1 and unowned feature fields exactly.  Zero in the tuple
+     * itself is fail closed here for the same reason as in the host tuple,
+     * not a useful translation configuration. */
+    mrs x4, s3_5_c1_c0_0          /* SCTLR_EL12 */
+    bic x4, x4, #1                /* M: dormant stage-one translation off */
+    bic x4, x4, #4                /* C: dormant data caching off */
+    msr s3_5_c1_c0_0, x4          /* SCTLR_EL12 */
+    isb
+    msr s3_5_c2_c0_0, xzr         /* TTBR0_EL12 */
+    msr s3_5_c2_c0_1, xzr         /* TTBR1_EL12 */
+    msr s3_5_c2_c0_2, xzr         /* TCR_EL12 */
+    msr s3_5_c10_c2_0, xzr        /* MAIR_EL12 */
+    msr s3_5_c10_c3_0, xzr        /* AMAIR_EL12 */
     /* Optional translation extensions are residue for the same reason.  The
      * fields are ID_AA64MMFR3_EL1.TCR2, S1PIE, S2PIE and S1POE, each with
      * encoding one for implementation.  Access only the register whose own
      * feature is enumerated: an unconditional write to a nonexistent optional register
      * would turn the trampoline itself into the exception it is trying to
-     * make fail closed.  Zero TCR2 closes every extension control.  Zero
-     * PIR/PIRE0, S2PIR and POR policy is deliberately fail closed rather
-     * than the unrestricted index-zero value: the entered kernel publishes its own
-     * complete permission composition before enabling either mechanism.
+     * make fail closed.  Zero TCR2 closes every extension control in both the
+     * live host and dormant non-host banks.  Zero PIR/PIRE0, S2PIR and POR
+     * policy is deliberately fail closed rather than the unrestricted
+     * index-zero value: the entered kernel publishes its own complete
+     * permission composition before enabling either mechanism.  The EL12
+     * aliases are mandatory for the dormant stage-one bank while E2H is set.
      * POR_EL0 is included because the thread whose user-writable overlay it
      * carried did not survive the kernel replacement. */
     mrs x4, id_aa64mmfr3_el1
@@ -640,31 +767,65 @@ tarwin_soft_reboot_trampoline:
     cmp x5, #1
     b.ne 81f
     msr s3_4_c2_c0_3, xzr         /* TCR2_EL2 */
+    msr s3_5_c2_c0_3, xzr         /* TCR2_EL12: dormant non-host extension control */
 81: ubfx x5, x4, #8, #4           /* S1PIE */
     cmp x5, #1
     b.ne 82f
     msr s3_4_c10_c2_3, xzr        /* PIR_EL2 */
     msr s3_4_c10_c2_2, xzr        /* PIRE0_EL2 */
+    msr s3_5_c10_c2_3, xzr        /* PIR_EL12 */
+    msr s3_5_c10_c2_2, xzr        /* PIRE0_EL12 */
 82: ubfx x5, x4, #12, #4          /* S2PIE */
     cmp x5, #1
     b.ne .Ls2pir_done
     msr s3_4_c10_c2_5, xzr        /* S2PIR_EL2 */
 .Ls2pir_done:
+    /* S2POR_EL1 is the stage-two permission-overlay half of the stopped
+     * non-host machine where ID_AA64MMFR3_EL1.S2POE (bits [23:20], encoding
+     * one) enumerates FEAT_S2POE.  It has no EL2 counterpart, so VHE does
+     * not redirect the plain encoding: the host regime never consults it
+     * because EL2&0 translation has no stage two, while every later virtual
+     * machine's stage-two walks would inherit whatever overlay indices the
+     * replaced kernel left behind.  Zero is the same fail-closed policy as
+     * the stage-one overlay registers rather than a useful composition. */
+    ubfx x5, x4, #20, #4          /* S2POE */
+    cmp x5, #1
+    b.ne .Ls2por_done
+    msr s3_0_c10_c2_5, xzr        /* S2POR_EL1 */
+.Ls2por_done:
     ubfx x5, x4, #16, #4          /* S1POE */
     cmp x5, #1
     b.ne 83f
     msr s3_4_c10_c2_4, xzr        /* POR_EL2 */
     msr s3_3_c10_c2_4, xzr        /* POR_EL0 */
-83: isb
+    msr s3_5_c10_c2_4, xzr        /* POR_EL12: dormant non-host kernel overlay */
+83: /* MAIR2/AMAIR2 extend the memory-attribute composition where
+     * ID_AA64MMFR3_EL1.AIE (bits [27:24], encoding one) enumerates FEAT_AIE.
+     * Their meanings only become live through the TCR2 extension controls
+     * already erased above, but the words themselves are the replaced
+     * kernel's attribute policy rather than initial machine state: zero is
+     * the fail-closed all-device composition, not an unrestricted handoff.
+     * MAIR2_EL2's encoding uses CRm=1 where its EL1/EL12 halves use CRm=2;
+     * the asymmetry is architectural and verified against the implemented
+     * decoder rather than assumed from the primary MAIR pair.  AMAIR2 is
+     * implementation-writeable in the same way as AMAIR while remaining
+     * mandatory exactly-zero handoff state. */
+    ubfx x5, x4, #24, #4          /* AIE */
+    cmp x5, #1
+    b.ne 84f
+    msr s3_4_c10_c1_1, xzr        /* MAIR2_EL2 */
+    msr s3_4_c10_c3_1, xzr        /* AMAIR2_EL2 */
+    msr s3_5_c10_c2_1, xzr        /* MAIR2_EL12: dormant non-host extension attributes */
+    msr s3_5_c10_c3_1, xzr        /* AMAIR2_EL12 */
+84: isb
     /* The exact HCR value closes stage-two translation but does not erase
      * the dormant machine that would become live when the entered kernel
      * first publishes a virtual machine.  Invalidate the outgoing VM
      * context's guest translations before replacing its root/VMID, and
      * invalidate the zero VMID now installed.  Then write VTCR_EL2's architectural RES1
      * baseline and clear the root, system-register and auxiliary trap controls.  HSTR_EL2 and HACR_EL2
-     * are architectural in the admitted EL2/VHE profile.  Per-guest EL1
-     * register banks are not machine-wide control and ended with hypervisor
-     * quiesce, so they are outside this boundary. */
+     * are architectural in the admitted EL2/VHE profile.  These EL2 writes own
+     * hypervisor-machine control rather than restoring any lower machine. */
     tlbi vmalls12e1is              /* outgoing VM context */
     msr vttbr_el2, xzr
     tlbi vmalls12e1is              /* the zero VMID now installed */
@@ -698,6 +859,12 @@ tarwin_soft_reboot_trampoline:
     cbz x4, 94f
     msr s3_4_c12_c1_1, xzr        /* VDISR_EL2 */
     msr s3_4_c5_c2_3, xzr         /* VSESR_EL2 */
+    /* DISR_EL1 is the physical deferred-error syndrome file, not the
+     * virtual error-injection pair above: a nonzero residue is an error
+     * consumed or recorded by the replaced machine rather than initial
+     * state of the entered kernel.  It shares this RAS feature gate because
+     * the encoding does not exist without the architectural RAS train. */
+    msr disr_el1, xzr
 94: /* VNCR_EL2 is a memory cursor even while HCR_EL2.NV2 is closed: a later
      * nested-virtualization publication would translate redirected register
      * accesses through whatever base survived.  FEAT_NV2 is exactly the
@@ -1072,16 +1239,48 @@ tarwin_soft_reboot_trampoline:
     msr cptr_el2, x4
     msr cpacr_el1, x4
     isb
-    /* The exception vector is execution-control ownership of the same kind
-     * as the debug and timer state above.  Interrupts are masked, but a
-     * synchronous exception still transfers control through VBAR_EL2; a
+    /* The banked exception words are evidence residue of the machine being
+     * replaced even though the replacement kernel is entered by a branch:
+     * no exception is live across this boundary, so a surviving saved status,
+     * link, syndrome or fault address can only disclose where the old machine
+     * stopped or faulted and be consumed again by the first exception
+     * composition that uses the bank.  The EL12 aliases are mandatory for the
+     * dormant non-host half while E2H is set because the plain EL1 encodings
+     * redirect to host state.  Zero is not a fabricated meaningful frame; it
+     * is the exact no-inherited-exception boundary. */
+    msr spsr_el2, xzr
+    msr elr_el2, xzr
+    msr esr_el2, xzr
+    msr far_el2, xzr
+    msr s3_5_c4_c0_0, xzr         /* SPSR_EL12 */
+    msr s3_5_c4_c0_1, xzr         /* ELR_EL12 */
+    msr s3_5_c5_c2_0, xzr         /* ESR_EL12 */
+    msr s3_5_c6_c0_0, xzr         /* FAR_EL12 */
+    /* AFSR0/AFSR1 are implementation-defined auxiliary syndrome rather
+     * than control, but they are evidence associated with the same exception
+     * bank: implementations can record additional fault meaning there and a
+     * surviving word can be misattributed to the entered kernel.  As with
+     * the banked frame words, the EL12 aliases name the dormant non-host
+     * half exactly while VHE redirects plain EL1 access. */
+    msr afsr0_el2, xzr
+    msr afsr1_el2, xzr
+    msr s3_5_c5_c1_0, xzr         /* AFSR0_EL12 */
+    msr s3_5_c5_c1_1, xzr         /* AFSR1_EL12 */
+    isb
+    /* The exception vectors are execution-control ownership of the same
+     * kind as the debug and timer state above.  Interrupts are masked, but
+     * a synchronous exception still transfers control through VBAR_EL2; a
      * vector of the kernel being replaced would enter memory this handoff
-     * has already made reusable.  Zero is not a serviceable vector for the
-     * entered kernel.  It is the fail-closed boundary until that kernel
-     * publishes its own exception composition: an unexpected exception in
-     * the interval cannot meaningfully resume and must never enter the old
-     * kernel's handler. */
+     * has already made reusable.  VBAR_EL12 is the dormant non-host half of
+     * the same control composition in Tarwin's VHE regime: it is not made
+     * initial state merely because no lower machine currently runs, and the
+     * plain EL1 encoding redirects to live host state while E2H is set.
+     * Zero is not a serviceable vector for the entered kernel.  It is the
+     * fail-closed boundary until that kernel publishes its own exception
+     * composition: an unexpected exception in the interval cannot
+     * meaningfully resume and must never enter the old kernel's handler. */
     msr vbar_el2, xzr
+    msr s3_5_c12_c0_0, xzr        /* VBAR_EL12: dormant non-host vector */
     isb
     /* Predictions trained by the replaced system's user and kernel execution
      * are execution-control residue even though they are not architectural

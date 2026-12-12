@@ -1102,7 +1102,10 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   /// which the faulting thread may already hold (a user copy made inside a
   /// Memory call), and may wait for a pager or for swap. `preferredNode` is
   /// the faulting thread's first-touch memory node when the trap handler can
-  /// prove it; backing restoration falls back outward by firmware distance.
+  /// prove it directly; otherwise `firstTouchCPU` is the logical processor
+  /// the faulting thread is executing on and the memory owner derives the
+  /// node from immutable firmware topology inside this serialization.
+  /// Backing restoration falls back outward by firmware distance.
   // Invariant: `composition` is the pinned composition the initializer was
   // promised and its providers' storage is pinned with it; the memory lock
   // makes the accesses exclusive.
@@ -1110,6 +1113,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   public func pageFault<T: KernelAddressTranslations>(
     _ fault: PageFault, in map: UInt64, translations: T,
     fileReadAhead: FileReadAheadContext? = nil, preferredNode: Int? = nil,
+    firstTouchCPU: Int? = nil,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
   ) -> PageFaultDisposition {
     // Kernel memory is wired and kernel code reaches user memory through
@@ -1161,6 +1165,10 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
           return .tablesRefused
         }
       }
+      var attemptNode = preferredNode
+      if attemptNode == nil, let firstTouchCPU {
+        attemptNode = unsafe composition.pointee.objects.allocationNode(forCPU: firstTouchCPU)  // Invariant: composition is the pinned kernel memory composition, alive for the whole kernel lifetime, and this immutable topology lookup is under memory serialization.
+      }
       let outcome = unsafe spaces[slot].handlePageFault(
         fault, space: composition.pointee.objects, frameScratch: providers.frameScratch,
         compressedPool: &providers.compressedPool.pointee,
@@ -1168,7 +1176,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
         swapInput: providers.swapInput, compressedScratch: providers.compressedScratch,
         nonceScratch: providers.nonceScratch, pinFilePage: providers.pinFilePage,
         unpinFilePage: providers.unpinFilePage, upgradeFilePage: providers.upgradeFilePage,
-        fileReadAhead: fileReadAhead, preferredNode: preferredNode,
+        fileReadAhead: fileReadAhead, preferredNode: attemptNode,
         writableTranslationsTrackDirty: providers.writableTranslationsTrackDirty)
       // The fault path resolves through the address-space layer directly, so
       // republish the pool's constant-time absolute accounting here rather
@@ -1203,7 +1211,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
     device: SwapDeviceClass, coldThreshold: UInt8, translations: T,
     director: UnsafePointer<VirtFaultDirector>? = nil,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool,
-    pressure: UnsafePointer<KernelMemoryPressure<MemoryLock>>? = nil
+    pressure: UnsafePointer<KernelMemoryPressure<Lock>>? = nil
   ) -> ReclaimMechanism? {
     unsafe reclaimStep(
       device: device, compressionColdThreshold: coldThreshold, swapColdThreshold: coldThreshold,
@@ -1225,7 +1233,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
     translations: T,
     director: UnsafePointer<VirtFaultDirector>? = nil,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool,
-    pressure: UnsafePointer<KernelMemoryPressure<MemoryLock>>? = nil
+    pressure: UnsafePointer<KernelMemoryPressure<Lock>>? = nil
   ) -> ReclaimMechanism? {
     let step: ReclaimMechanism?? = serialized {
       unsafe composition.pointee.reclaimStep(
@@ -1274,7 +1282,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
     _ frame: Int, translations: T,
     director: UnsafePointer<VirtFaultDirector>? = nil,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool,
-    pressure: UnsafePointer<KernelMemoryPressure<MemoryLock>>? = nil
+    pressure: UnsafePointer<KernelMemoryPressure<Lock>>? = nil
   ) -> ResidentFrameEvacuation? {
     let result: ResidentFrameEvacuation?? = serialized {
       unsafe composition.pointee.objects.evacuateResidentFrameForRetirement(frame) {
@@ -1446,7 +1454,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
     _ object: MemoryObjectHandle, pageRange: Range<Int>, translations: T,
     director: UnsafePointer<VirtFaultDirector>? = nil,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool,
-    pressure: UnsafePointer<KernelMemoryPressure<MemoryLock>>? = nil
+    pressure: UnsafePointer<KernelMemoryPressure<Lock>>? = nil
   ) -> Bool {
     let pinned: Bool? = serialized {
       var page = pageRange.lowerBound
@@ -1505,7 +1513,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
     translations: T,
     director: UnsafePointer<VirtFaultDirector>? = nil,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool,
-    pressure: UnsafePointer<KernelMemoryPressure<MemoryLock>>? = nil
+    pressure: UnsafePointer<KernelMemoryPressure<Lock>>? = nil
   ) -> Bool {
     guard pageRange.lowerBound >= 0, pageRange.lowerBound < pageRange.upperBound,
       output.count == pageRange.upperBound - pageRange.lowerBound

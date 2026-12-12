@@ -259,6 +259,93 @@ final class DatagramEgressRingTests: XCTestCase {
     XCTAssertEqual(cork.length, 1)
   }
 
+  /// A multi-piece write is admitted as one datagram: the size, destination
+  /// and fixed-memory decision happen before the first byte copies, so a
+  /// refusal cannot leave a partial application message behind.
+  func testCorkMultiPieceWriteIsAtomicAtAdmission() {
+    var cork = DatagramCork()
+    var storage = [UInt8](repeating: 0, count: 8)
+    let peer = NetAddress(v4: 0x0a00_0002)
+    let other = NetAddress(v4: 0x0a00_0003)
+    var first: [UInt8] = [1, 2, 3]
+    var second: [UInt8] = [4, 5]
+    let written = storage.withUnsafeMutableBytes { room in
+      first.withPacketBytes { a in
+        second.withPacketBytes { b in
+          cork.append(payloadBytes: 5, destination: peer, port: 9, in: room) { writer in
+            _ = writer.append(a)
+            _ = writer.append(b)
+          }
+        }
+      }
+    }
+    XCTAssertEqual(written, .held)
+    XCTAssertEqual(cork.length, 5)
+    storage.withUnsafeBytes { room in
+      let held = cork.payload(in: room)
+      XCTAssertTrue([UInt8]([1, 2, 3, 4, 5]).withPacketBytes { held?.equals($0) == true })
+    }
+
+    var copied = false
+    var rejected: [UInt8] = [6, 7, 8, 9]
+    let outcome = storage.withUnsafeMutableBytes { room in
+      rejected.withPacketBytes { bytes in
+        cork.append(payloadBytes: 4, destination: peer, port: 9, in: room) { writer in
+          copied = true
+          _ = writer.append(bytes)
+        }
+      }
+    }
+    XCTAssertEqual(outcome, .noRoom)
+    XCTAssertFalse(copied)
+    XCTAssertEqual(cork.length, 5)
+
+    let mismatch = storage.withUnsafeMutableBytes { room in
+      cork.append(payloadBytes: 0, destination: other, port: 9, in: room) { _ in }
+    }
+    XCTAssertEqual(mismatch, .mismatch)
+    XCTAssertEqual(cork.destination, peer)
+    XCTAssertEqual(cork.length, 5)
+  }
+
+  /// A synchronous copy fault after admission writes no committed fragment:
+  /// the destination and length remain unchanged, and the next successful
+  /// fragment reuses the uncommitted storage from its first byte.
+  func testCorkWriteFailureDoesNotCommitAPrefix() {
+    var cork = DatagramCork()
+    var storage = [UInt8](repeating: 0, count: 8)
+    let peer = NetAddress(v4: 0x0a00_0004)
+    let failed = storage.withUnsafeMutableBytes { room in
+      cork.appendIfWritten(payloadBytes: 5, destination: peer, port: 10, in: room) { writer in
+        XCTAssertTrue(
+          writer.writeDirect(2) { target in
+            target[0] = 0xaa
+            target[1] = 0xbb
+            return true
+          })
+        return false
+      }
+    }
+    XCTAssertEqual(failed, .writeFailed)
+    XCTAssertFalse(cork.isHeld)
+    XCTAssertEqual(cork.length, 0)
+
+    var replacement: [UInt8] = [1, 2, 3]
+    let written = storage.withUnsafeMutableBytes { room in
+      replacement.withPacketBytes { bytes in
+        cork.appendIfWritten(payloadBytes: 3, destination: peer, port: 10, in: room) { writer in
+          writer.append(bytes)
+        }
+      }
+    }
+    XCTAssertEqual(written, .held)
+    XCTAssertEqual(cork.length, 3)
+    storage.withUnsafeBytes { room in
+      let held = cork.payload(in: room)
+      XCTAssertTrue([UInt8]([1, 2, 3]).withPacketBytes { held?.equals($0) == true })
+    }
+  }
+
   /// Holding and releasing a packet costs the same in a ring of a few
   /// slots and in one of thousands, nearly full: nothing walks what is held.
   func testHoldingAPacketDoesNotCostMoreInAFullLargeRing() {

@@ -16,12 +16,13 @@ final class DirectCommitTests: XCTestCase {
   private let secondBase: UInt64 = 0x800_0080_0000
 
   private func commit(
-    _ host: Host, _ client: Client, _ base: UInt64, pages: UInt64
+    _ host: Host, _ client: Client, _ base: UInt64, pages: UInt64,
+    cpu: Int = 0
   ) -> Bool? {
     guard let map = client.process.pointee.initialMap else { return nil }
     return KernelMemorySpace<HostLock>.commitRange(
       UnsafePointer(host.memory), base: base, size: pages * Host.pageSize,
-      in: map, machine: host.machine())
+      in: map, machine: host.machine(cpu: cpu))
   }
 
   private func decommit(
@@ -73,6 +74,25 @@ final class DirectCommitTests: XCTestCase {
       protection: protection, rights: rights, at: address, in: map,
       machine: host.machine())
     return placed ?? nil
+  }
+
+  /// Explicit commitment is first touch by the thread that requested the
+  /// backing. With firmware topology installed, the machine's current CPU
+  /// chooses the node before the allocator falls back by distance.
+  func testCommitAllocatesInTheCurrentProcessorsMemoryNode() {
+    let host = Host(pages: 32, twoMemoryNodes: true)
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
+
+    XCTAssertEqual(commit(host, client, base, pages: 1, cpu: 7), true)
+    XCTAssertEqual(host.fault(client.process, base, .write), .resume)
+
+    guard let leaf = host.translation(client.process, base) else {
+      return XCTFail("the committed page did not publish")
+    }
+    let frame = Int((leaf.physical - Host.frameBase) / Host.pageSize)
+    XCTAssertEqual(host.composition.pointee.objects.frameMemoryNode(frame), 1)
   }
 
   func testCommitMakesEveryPageOfTheRangeResident() {

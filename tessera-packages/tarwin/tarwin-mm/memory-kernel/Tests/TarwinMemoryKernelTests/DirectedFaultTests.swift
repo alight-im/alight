@@ -38,12 +38,12 @@ final class DirectedFaultTests: XCTestCase {
   private func directed(
     _ host: Host, _ client: Client, _ address: UInt64, _ access: PageFaultAccess,
     cause: PageFaultCause = .translation, preferredNode: Int? = nil,
-    director: borrowing VirtFaultDirector
+    firstTouchCPU: Int? = nil, director: borrowing VirtFaultDirector
   ) -> PageFaultDisposition {
     host.memory.pointee.directedPageFault(
       PageFault(address: address, access: access, origin: .user, cause: cause),
       in: client.process.pointee.initialMap ?? 0, translations: host.translations,
-      director: director, preferredNode: preferredNode
+      director: director, preferredNode: preferredNode, firstTouchCPU: firstTouchCPU
     ) { device, pasid, base, size in
       host.machine().invalidateDeviceTranslations(
         device: device, pasid: pasid, base: base, size: size)
@@ -76,6 +76,27 @@ final class DirectedFaultTests: XCTestCase {
     withDirectedFaultDirector { director in
       XCTAssertEqual(
         directed(host, client, base, .write, preferredNode: 1, director: director), .resume)
+    }
+
+    guard let leaf = host.translation(client.process, base) else {
+      return XCTFail("the directed fault did not publish the faulting page")
+    }
+    let frame = Int((leaf.physical - Host.frameBase) / Host.pageSize)
+    XCTAssertEqual(host.composition.pointee.objects.frameMemoryNode(frame), 1)
+  }
+
+  /// The directed production path derives the same first-touch node from
+  /// the logical processor when the trap entry supplies CPU evidence rather
+  /// than a precomputed memory node.
+  func testDirectedFaultDerivesMemoryNodeFromFirstTouchCPU() {
+    let host = Host(pages: 32, twoMemoryNodes: true)
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
+
+    withDirectedFaultDirector { director in
+      XCTAssertEqual(
+        directed(host, client, base, .write, firstTouchCPU: 7, director: director), .resume)
     }
 
     guard let leaf = host.translation(client.process, base) else {

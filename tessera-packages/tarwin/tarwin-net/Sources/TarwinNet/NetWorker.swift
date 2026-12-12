@@ -3083,6 +3083,28 @@ public final class NetWorker {
     _ koid: UInt64, destination: [UInt8], destinationPort: UInt16, payload: [UInt8],
     hops: UInt8, more: Bool, at now: UInt64, departure: UInt64 = 0
   ) -> EndpointError? {
+    payload.withUnsafeBytes { bytes in
+      sendDatagramMore(
+        koid, destination: destination, destinationPort: destinationPort,
+        payloadBytes: payload.count, hops: hops, more: more, at: now, departure: departure
+      ) { writer in
+        writer.append(PacketBytes(bytes))
+      }
+    }
+  }
+
+  /// Datagram send honoring SendFlags.More whose payload is written
+  /// synchronously into fixed cork memory. `write` runs only after endpoint,
+  /// destination, transmit-time, egress-budget and cork-capacity admission
+  /// has succeeded. If it reports a copy fault or writes a short fragment,
+  /// the cork commits nothing and the operation is invalid exactly like the
+  /// former copy failure path.
+  @discardableResult
+  public func sendDatagramMore(
+    _ koid: UInt64, destination: [UInt8], destinationPort: UInt16, payloadBytes: Int,
+    hops: UInt8, more: Bool, at now: UInt64, departure: UInt64 = 0,
+    write: (inout PacketWriter) -> Bool
+  ) -> EndpointError? {
     guard !applicationPolicy.refuses(koid) else { return .denied }
     // A corked fragment is not a packet, so it has no transmit time; the
     // fragment that emits the datagram carries the datagram's.
@@ -3101,20 +3123,21 @@ public final class NetWorker {
     }
     let pending = mailbox.cork.length
     let headerBytes = mailbox.binding.family == .v4 ? 28 : 48
-    guard pending + payload.count + headerBytes
-      <= mailbox.egress.byteLimit - mailbox.egress.bytes
+    guard payloadBytes >= 0,
+      pending + payloadBytes + headerBytes <= mailbox.egress.byteLimit - mailbox.egress.bytes
     else { return .invalidTuple }
-    let cork = mailbox.applyCork(
-      destination: destination, port: destinationPort, chunk: payload, more: more)
-    guard cork.error == 0 else { return .invalidTuple }
+    let cork = mailbox.applyCorkIfWritten(
+      destination: destination, port: destinationPort, payloadBytes: payloadBytes,
+      write: write, more: more)
+    guard cork.outcome == .held else { return .invalidTuple }
     guard let emit = cork.emit else {
-      mailbox.noteSent(bytes: payload.count)
+      mailbox.noteSent(bytes: payloadBytes)
       return nil
     }
     let result = sendDatagramTo(
       koid, destination: destination, destinationPort: destinationPort, payload: emit,
       hops: hops, at: now, countApplicationBytes: false, departure: departure)
-    if result == nil { mailbox.noteSent(bytes: payload.count) }
+    if result == nil { mailbox.noteSent(bytes: payloadBytes) }
     return result
   }
 

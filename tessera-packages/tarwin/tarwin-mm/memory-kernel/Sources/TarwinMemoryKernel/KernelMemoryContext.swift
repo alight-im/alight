@@ -380,10 +380,7 @@ public struct KernelMemoryCalls<M: MemoryCallMachine>: CallProvider {
       guard let context = unsafe KernelMemoryContext(calls: calls, space: space) else {
         return CallResult(status: syscallStatus(90, 1))
       }
-      var allocationNode: Int? = nil
-      if let cpu = machine.currentCPU() {
-        allocationNode = context.memory.objects.allocationNode(forCPU: cpu)
-      }
+      let allocationNode = firstTouchAllocationNode(of: machine, in: context.memory.objects)
       // Every ordinary backing allocation made by the synchronous call —
       // eager population, commit, object I/O restoration and private copy
       // materialization — is first touch by this caller. Keep the hint

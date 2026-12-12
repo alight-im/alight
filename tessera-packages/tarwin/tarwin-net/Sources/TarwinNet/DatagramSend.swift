@@ -35,12 +35,6 @@ private struct DatagramSource {
     bytes = n
     self.peer = peer
   }
-  func payloadBytes() -> [UInt8] {
-    var payload: [UInt8] = []
-    payload.reserveCapacity(bytes)
-    for span in spans { payload.append(contentsOf: span) }
-    return payload
-  }
 }
 /// Completion hands complete packets to the bounded egress queue. It
 /// does not imply on-wire delivery. A batch may return a nonempty prefix.
@@ -149,16 +143,16 @@ public struct DatagramSend: ~Copyable {
             if accepted == 0 { err = 64 }
             break
           }
-          let chunk = m.payloadBytes()
           let pending = box.cork.length
           let headerBytes = width == 4 ? 28 : 48
-          guard pending + chunk.count + headerBytes <= box.egress.byteLimit - box.egress.bytes
+          guard pending + m.bytes + headerBytes <= box.egress.byteLimit - box.egress.bytes
           else {
             if accepted == 0 { err = 6 }
             break
           }
           let applied = box.applyCork(
-            destination: peer.address, port: peer.port, chunk: chunk, more: true)
+            destination: peer.address, port: peer.port, chunks: m.spans, payloadBytes: m.bytes,
+            more: true)
           guard applied.error == 0 else {
             if accepted == 0 { err = 1 }
             break

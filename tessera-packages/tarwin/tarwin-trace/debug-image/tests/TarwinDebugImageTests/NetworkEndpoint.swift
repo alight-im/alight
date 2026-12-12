@@ -205,8 +205,10 @@ private final class EndpointHarness {
 
   init(
     initialSequence: UInt32 = 5000,
+    retransmitNanoseconds: UInt64 = 200,
     retransmitMinimumNanoseconds: UInt64 = 0,
     retransmitGranularityNanoseconds: UInt64 = 0,
+    retransmitMaximumNanoseconds: UInt64 = 60_000_000_000,
     challengeAckNanoseconds: UInt64 = 5_000_000_000,
     challengeAcknowledgementsPerInterval: UInt64 = 10
   ) {
@@ -214,9 +216,10 @@ private final class EndpointHarness {
     endpoint = DebugNetworkEndpoint(
       configuration: DebugNetworkConfiguration(
         localMAC: endpointLocalMAC, localIPv4: endpointLocalIP, port: endpointPort,
-        initialSequence: initialSequence, retransmitNanoseconds: 200,
+        initialSequence: initialSequence, retransmitNanoseconds: retransmitNanoseconds,
         retransmitMinimumNanoseconds: retransmitMinimumNanoseconds,
         retransmitGranularityNanoseconds: retransmitGranularityNanoseconds,
+        retransmitMaximumNanoseconds: retransmitMaximumNanoseconds,
         challengeAckNanoseconds: challengeAckNanoseconds,
         challengeAcknowledgementsPerInterval: challengeAcknowledgementsPerInterval))
   }
@@ -4364,5 +4367,184 @@ func networkEndpointAmbiguousFirstDataCompletionKeepsTheSynLossTimeout() {
   #expect(harness.emitted.count == 3)
   harness.poll(now: 7_000_000_000)
   #expect(harness.emitted.count == 4)
+  #expect(harness.emitted.last == original)
+}
+
+@Test
+func networkEndpointMeasuredRetransmissionTimeoutIsBoundedByMaximum() {
+  let harness = EndpointHarness(retransmitMaximumNanoseconds: 90_000_000_000)
+  // A twenty-second handshake sample seeds SRTT = 20 s and RTTVAR = 10 s,
+  // so rule 2.4's measured base timeout is exactly 60 seconds.
+  harness.handshake(synAt: 0, establishedAt: 20_000_000_000)
+  harness.emitted.removeAll()
+  harness.reply = { _ in [1, 2, 3, 4] }
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [65]), now: 21_000_000_000)
+  #expect(harness.emitted.count == 1)
+  let original = harness.emitted.last ?? []
+
+  // The unbacked-off measured timeout is exactly the least standard
+  // maximum. It expires 60 seconds after the data emission at 21 seconds.
+  harness.poll(now: 80_999_999_999)
+  #expect(harness.emitted.count == 1)
+  harness.poll(now: 81_000_000_000)
+  #expect(harness.emitted.count == 2)
+  #expect(harness.emitted.last == original)
+
+  // Backoff is inside the composition ceiling as well. Doubling the
+  // measured base would give 120 seconds, but the explicit 90-second
+  // maximum makes the next expiry exactly 90 seconds after retransmission.
+  harness.poll(now: 170_999_999_999)
+  #expect(harness.emitted.count == 2)
+  harness.poll(now: 171_000_000_000)
+  #expect(harness.emitted.count == 3)
+  #expect(harness.emitted.last == original)
+}
+
+@Test
+func networkEndpointZeroRetransmissionMaximumSelectsExplicitUnlimitedBackoff() {
+  let harness = EndpointHarness(retransmitMaximumNanoseconds: 0)
+  harness.handshake(synAt: 0, establishedAt: 20_000_000_000)
+  harness.emitted.removeAll()
+  harness.reply = { _ in [1, 2, 3, 4] }
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [65]), now: 21_000_000_000)
+  #expect(harness.emitted.count == 1)
+  let original = harness.emitted.last ?? []
+
+  // Zero is explicit composition policy, not a zero-length maximum. The
+  // measured 60-second timeout still expires exactly 60 seconds after the
+  // data emission at 21 seconds.
+  harness.poll(now: 80_999_999_999)
+  #expect(harness.emitted.count == 1)
+  harness.poll(now: 81_000_000_000)
+  #expect(harness.emitted.count == 2)
+  #expect(harness.emitted.last == original)
+
+  // Without a ceiling the first backoff generation doubles that measured
+  // base to exactly 120 seconds after the retransmission at 81 seconds.
+  harness.poll(now: 200_999_999_999)
+  #expect(harness.emitted.count == 2)
+  harness.poll(now: 201_000_000_000)
+  #expect(harness.emitted.count == 3)
+  #expect(harness.emitted.last == original)
+}
+
+@Test
+func networkEndpointDefaultRetransmissionMaximumIsSixtySecondsAfterBackoff() {
+  let harness = EndpointHarness()
+  // The same twenty-second measurement gives a 60-second base. One backoff
+  // generation would double that to 120 seconds; because the composition did
+  // not name another maximum, RFC 6298's least permissible 60-second maximum
+  // is the actual deadline.
+  harness.handshake(synAt: 0, establishedAt: 20_000_000_000)
+  harness.emitted.removeAll()
+  harness.reply = { _ in [1, 2, 3, 4] }
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [65]), now: 21_000_000_000)
+  #expect(harness.emitted.count == 1)
+  let original = harness.emitted.last ?? []
+
+  harness.poll(now: 81_000_000_000)
+  #expect(harness.emitted.count == 2)
+  harness.poll(now: 140_999_999_999)
+  #expect(harness.emitted.count == 2)
+  harness.poll(now: 141_000_000_000)
+  #expect(harness.emitted.count == 3)
+  #expect(harness.emitted.last == original)
+}
+
+@Test
+func networkEndpointRetransmissionMaximumBoundsTheSynLossReinitialization() {
+  let harness = EndpointHarness(retransmitMaximumNanoseconds: 70_000_000_000)
+  harness.receive(
+    peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn), now: 0)
+  harness.poll(now: 200)
+  harness.receive(
+    peerTCPFrame(sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.ack),
+    now: 250)
+  harness.emitted.removeAll()
+  harness.reply = { _ in [1, 2, 3, 4] }
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [65]), now: 300)
+  #expect(harness.emitted.count == 1)
+  let original = harness.emitted.last ?? []
+
+  // Rule 5.7's three-second reinitialized base still governs the first data
+  // timeout. The first five expiries use exact binary backoff from that
+  // base: +3, +6, +12, +24 and +48 seconds after each emission.
+  var expectedEmissions = 1
+  for deadline in [
+    UInt64(3_000_000_300), UInt64(9_000_000_300), UInt64(21_000_000_300),
+    UInt64(45_000_000_300), UInt64(93_000_000_300),
+  ] {
+    harness.poll(now: deadline - 1)
+    #expect(harness.emitted.count == expectedEmissions)
+    harness.poll(now: deadline)
+    expectedEmissions += 1
+    #expect(harness.emitted.count == expectedEmissions)
+  }
+  #expect(harness.emitted.count == 6)
+  #expect(harness.emitted.last == original)
+
+  // The sixth backoff generation would be 96 seconds. The composition's
+  // standard-conformant 70-second maximum bounds that actual interval, so
+  // expiry occurs 70 seconds after the emission at 93 seconds plus the
+  // original 300-nanosecond phase.
+  harness.poll(now: 162_999_999_299)
+  #expect(harness.emitted.count == 6)
+  harness.poll(now: 163_000_000_300)
+  #expect(harness.emitted.count == 7)
+  #expect(harness.emitted.last == original)
+}
+
+@Test
+func networkEndpointRetransmissionMaximumAlsoBoundsTheInitialInterval() {
+  let harness = EndpointHarness(
+    retransmitNanoseconds: 100_000_000_000, retransmitMaximumNanoseconds: 1)
+  harness.receive(
+    peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn), now: 0)
+  #expect(harness.emitted.count == 1)
+
+  // Rule 2.5 permits no maximum below 60 seconds, so the one-nanosecond
+  // composition value is normalized upward rather than becoming aggressive
+  // retransmission authority. Before measurement there is no rule-2.4
+  // floor: even the 100-second initial interval is therefore bounded at the
+  // standard minimum ceiling.
+  harness.poll(now: 59_999_999_999)
+  #expect(harness.emitted.count == 1)
+  harness.poll(now: 60_000_000_000)
+  #expect(harness.emitted.count == 2)
+  #expect(harness.emitted[1] == harness.emitted[0])
+}
+
+@Test
+func networkEndpointRetransmissionFloorWinsAnInconsistentLowerMaximum() {
+  let harness = EndpointHarness(retransmitMinimumNanoseconds: 70_000_000_000)
+  harness.handshake(synAt: 0, establishedAt: 100)
+  harness.emitted.removeAll()
+  harness.reply = { _ in [1, 2, 3, 4] }
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [65]), now: 200)
+  #expect(harness.emitted.count == 1)
+  let original = harness.emitted.last ?? []
+
+  // Rule 2.4 measures only 300 ns and the default ceiling is 60 seconds,
+  // but the explicit 70-second anti-spurious-retransmission floor is the
+  // conservative bound when a composition supplies contradictory limits.
+  harness.poll(now: 70_000_000_199)
+  #expect(harness.emitted.count == 1)
+  harness.poll(now: 70_000_000_200)
+  #expect(harness.emitted.count == 2)
   #expect(harness.emitted.last == original)
 }

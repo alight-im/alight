@@ -90,6 +90,18 @@ private final class MockContext: EndpointCallContext {
     return true
   }
 
+  var packetCopyIns = 0
+  func copyInPacket(address: UInt64, bytes: Int, into writer: inout PacketWriter) -> Bool {
+    packetCopyIns += 1
+    return writer.writeDirect(bytes) { target in
+      for index in 0..<bytes {
+        guard let byte = flatMemoryBox.bytes[address + UInt64(index)] else { return false }
+        target[index] = byte
+      }
+      return true
+    }
+  }
+
   var packetCopyOuts = 0
   func copyOutPacket(address: UInt64, bytes: PacketBytes) -> Bool {
     packetCopyOuts += 1
@@ -890,8 +902,11 @@ final class EndpointStreamIoTests: XCTestCase {
     // client sends "hello wire" split across two vector spans
     ctx.userMemory[0x7000] = Array(message.prefix(5))
     ctx.userMemory[0x7100] = Array(message.dropFirst(5))
-    ctx.userMemory[0x7200] = vector([(0x7000, 5), (0x7100, message.count - 5)])
-    let ssub = invoke(&provider, TarwinCall.endpointSend, [pair.client, 0x7200, 2, 0, 55, 202])
+    // The empty middle span is part of the vector geometry but contributes
+    // no stream bytes; the fixed send cursor must skip it while preserving
+    // the order of the two writable spans around it.
+    ctx.userMemory[0x7200] = vector([(0x7000, 5), (0x7050, 0), (0x7100, message.count - 5)])
+    let ssub = invoke(&provider, TarwinCall.endpointSend, [pair.client, 0x7200, 3, 0, 55, 202])
     XCTAssertEqual(ssub.status, 0)
 
     for tick: UInt64 in 20...40 {
@@ -1393,8 +1408,11 @@ final class EndpointDatagramProviderTests: XCTestCase {
     ctx.userMemory[0x5000] = [UInt8](repeating: 0, count: 64)
     ctx.userMemory[0x5040] = [UInt8](repeating: 0, count: 64)
     ctx.userMemory[0x5100] = [UInt8](repeating: 0, count: 32)
-    ctx.userMemory[0x6000] = vector([(0x5000, 5), (0x5040, 43)])
-    let rs = invoke(TarwinCall.endpointReceiveFrom, [receiver.first, 0x6000, 2, 0x5100, 0, 55, 701])
+    // A zero-length middle span is exact vector geometry: admission must
+    // retain it while every copy cursor skips it and still crosses from the
+    // first writable span into the third.
+    ctx.userMemory[0x6000] = vector([(0x5000, 5), (0x5100, 0), (0x5040, 43)])
+    let rs = invoke(TarwinCall.endpointReceiveFrom, [receiver.first, 0x6000, 3, 0x5100, 0, 55, 701])
     XCTAssertEqual(rs.status, 0)
     // sendTo the receiver
     let payload = Array("datagram proof".utf8)
@@ -2049,13 +2067,19 @@ final class EndpointManyProviderTests: XCTestCase {
     ctx.userMemory[0x1100] = netAddress(0, 9101, [127, 0, 0, 1])
     _ = invoke(TarwinCall.endpointBind, [sender.first, 0x1100])
 
-    // receiveMany with capacity for 3 records before anything is sent
+    // receiveMany with capacity for 3 records before anything is sent.
+    // The first message scatters across two writable spans with exact empty
+    // geometry between them; later messages keep one contiguous span.
     for i: UInt64 in 0..<3 {
       ctx.userMemory[0x5000 + i * 0x100] = [UInt8](repeating: 0, count: 64)
+    }
+    ctx.userMemory[0x5040] = [UInt8](repeating: 0, count: 64)
+    ctx.userMemory[0x5800] = vector([(0x5000, 4), (0x5060, 0), (0x5040, 44)])
+    for i: UInt64 in 1..<3 {
       ctx.userMemory[0x5800 + i * 0x100] = vector([(0x5000 + i * 0x100, 48)])
     }
     let receiveRecords =
-      record(0x5800, 1, [UInt8](repeating: 0, count: 32))
+      record(0x5800, 3, [UInt8](repeating: 0, count: 32))
       + record(0x5900, 1, [UInt8](repeating: 0, count: 32))
       + record(0x5a00, 1, [UInt8](repeating: 0, count: 32))
     ctx.userMemory[0x6000] = receiveRecords
@@ -2091,8 +2115,10 @@ final class EndpointManyProviderTests: XCTestCase {
     }
     XCTAssertEqual(receiveCompletion.error, 0)
     XCTAssertEqual(receiveCompletion.result0, 2)
-    // payloads landed in order, sources filled, transferred written back
-    XCTAssertEqual(Array(ctx.userMemory[0x5000]!.prefix(first.count)), first)
+    // payloads landed in order, sources filled, transferred written back;
+    // the first one crossed the empty vector entry into its second span.
+    XCTAssertEqual(Array(ctx.userMemory[0x5000]!.prefix(4)), Array(first.prefix(4)))
+    XCTAssertEqual(Array(ctx.userMemory[0x5040]!.prefix(first.count - 4)), Array(first.dropFirst(4)))
     XCTAssertEqual(Array(ctx.userMemory[0x5100]!.prefix(second.count)), second)
     let writtenReceive = ctx.userMemory[0x6000]!
     XCTAssertEqual(u64le(writtenReceive, 48), UInt64(first.count))
@@ -2973,17 +2999,31 @@ final class EndpointUdpConnectTests: XCTestCase {
       return XCTFail("no connect completion")
     }
     XCTAssertEqual(connectCompletion.error, 0)
+    // A fault in the second span of a corked send copies a prefix into
+    // uncommitted cork storage but must not commit it. The valid datagram
+    // below therefore starts at the cork base rather than concatenating
+    // bytes from this failed message.
+    ctx.userMemory[0x7000] = [88, 89]
+    ctx.userMemory[0x7300] = vector([(0x7000, 2), (0x7f00, 4)])
+    XCTAssertEqual(invoke(TarwinCall.endpointSend, [sender.first, 0x7300, 2, 2, 55, 904]).status, 0)
+    for tick: UInt64 in 6...8 { pass(tick) }
+    guard let faultCompletion = ctx.completions.first(where: { $0.key == 904 }) else {
+      return XCTFail("no faulted send completion")
+    }
+    XCTAssertNotEqual(faultCompletion.error, 0)
+    ctx.packetCopyIns = 0
     // plain endpointSend now flows to the fixed peer
     let payload = Array("udp connected".utf8)
-    ctx.userMemory[0x7000] = payload
-    ctx.userMemory[0x7200] = vector([(0x7000, payload.count)])
-    XCTAssertEqual(invoke(TarwinCall.endpointSend, [sender.first, 0x7200, 1, 0, 55, 902]).status, 0)
+    ctx.userMemory[0x7000] = Array(payload.prefix(5))
+    ctx.userMemory[0x7100] = Array(payload.dropFirst(5))
+    ctx.userMemory[0x7200] = vector([(0x7000, 5), (0x7050, 0), (0x7100, payload.count - 5)])
+    XCTAssertEqual(invoke(TarwinCall.endpointSend, [sender.first, 0x7200, 3, 0, 55, 902]).status, 0)
     // receive on the other end
     ctx.userMemory[0x5000] = [UInt8](repeating: 0, count: 64)
     ctx.userMemory[0x5100] = [UInt8](repeating: 0, count: 32)
     ctx.userMemory[0x6000] = vector([(0x5000, 48)])
     _ = invoke(TarwinCall.endpointReceiveFrom, [receiver.first, 0x6000, 1, 0x5100, 0, 55, 903])
-    for tick: UInt64 in 6...25 { pass(tick) }
+    for tick: UInt64 in 9...30 { pass(tick) }
     guard let sendCompletion = ctx.completions.first(where: { $0.key == 902 }) else {
       return XCTFail("no send completion")
     }
@@ -2993,6 +3033,10 @@ final class EndpointUdpConnectTests: XCTestCase {
     }
     XCTAssertEqual(receiveCompletion.result0, UInt64(payload.count))
     XCTAssertEqual(Array(ctx.userMemory[0x5000]!.prefix(payload.count)), payload)
+    // The connected datagram copied each nonempty span straight through
+    // the packet-writer primitive, skipping the empty vector entry rather
+    // than materializing one contiguous payload array first.
+    XCTAssertEqual(ctx.packetCopyIns, 2)
   }
 }
 

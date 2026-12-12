@@ -313,6 +313,48 @@ public enum SoftRebootTrampolineEntryControl {
     ttbr0EL2 == 0 && ttbr1EL2 == 0 && tcrEL2 == 0 && mairEL2 == 0 && amairEL2 == 0
   }
 
+  /// aarch64: whether inherited dormant non-host system-control translation
+  /// state is neutral.
+  ///
+  /// `sctlrEL12` is the non-host system-control register reached through its
+  /// EL12 alias at the entered kernel's first instruction. M (bit 0) and C
+  /// (bit 2) must both be clear. M is the lower machine's stage-one
+  /// translation enable and C its data-cache enable; neither is initial state
+  /// of the replacement kernel merely because no lower machine is running at
+  /// the handoff. Clearing them is also the architectural shutdown edge
+  /// before the trampoline rewrites the dormant TCR/TTBR/MAIR tuple. Other
+  /// fields are deliberately preserved by the trampoline rather than treated
+  /// as exact-zero state because SCTLR contains RES1, feature-dependent and
+  /// independent policy positions outside this narrow translation-shutdown
+  /// contract.
+  public static func aarch64DormantSystemControlNeutral(sctlrEL12: UInt64) -> Bool {
+    sctlrEL12 & ((1 << 0) | (1 << 2)) == 0
+  }
+
+  /// aarch64: whether inherited dormant non-host stage-one translation
+  /// composition is neutral.
+  ///
+  /// The five samples are the two translation-table base registers, the
+  /// translation-control register and the mandatory primary and auxiliary
+  /// memory-attribute indirection registers of the non-host regime, reached
+  /// through their EL12 aliases at the entered kernel's first instruction.
+  /// All five must be exactly zero. These registers are not made initial
+  /// machine state merely because no lower machine is running when the new
+  /// kernel enters: table roots, ASIDs, input geometry, walk policy and
+  /// memory-attribute meanings are composition of the kernel being replaced
+  /// and become live again with a later lower-machine publication. In
+  /// Tarwin's VHE host regime the plain EL1 encodings redirect to host state,
+  /// so the trampoline and the evidence path must use the architectural EL12
+  /// aliases. Zero is fail closed rather than a useful translation
+  /// configuration; the next lower machine's complete tuple is published
+  /// only by composition the entered kernel owns.
+  public static func aarch64DormantTranslationControlNeutral(
+    ttbr0EL12: UInt64, ttbr1EL12: UInt64, tcrEL12: UInt64, mairEL12: UInt64,
+    amairEL12: UInt64
+  ) -> Bool {
+    ttbr0EL12 == 0 && ttbr1EL12 == 0 && tcrEL12 == 0 && mairEL12 == 0 && amairEL12 == 0
+  }
+
   /// aarch64: whether inherited memory-tag fault status is neutral.
   ///
   /// `tfsrEL2` is the live host sticky asynchronous tag-fault status in
@@ -379,6 +421,65 @@ public enum SoftRebootTrampolineEntryControl {
     porEL2: UInt64, porEL0: UInt64
   ) -> Bool {
     tcr2EL2 == 0 && pirEL2 == 0 && pire0EL2 == 0 && s2pirEL2 == 0 && porEL2 == 0 && porEL0 == 0
+  }
+
+  /// aarch64: whether inherited stage-two permission-overlay composition is
+  /// neutral.
+  ///
+  /// `s2porEL1` is S2POR_EL1 sampled at the entered kernel's first
+  /// instruction where FEAT_S2POE is implemented. It must be exactly zero.
+  /// The register has no EL2 counterpart, so the host regime never consults
+  /// it while EL2&0 translation has no stage two; a surviving word is the
+  /// stopped non-host machine's overlay policy and becomes live again with a
+  /// later virtual machine's stage-two publication. Zero is the same
+  /// fail-closed policy as the stage-one overlay registers. A machine without
+  /// the feature supplies zero padding because the register cannot
+  /// architecturally exist there.
+  public static func aarch64Stage2OverlayNeutral(s2porEL1: UInt64) -> Bool {
+    s2porEL1 == 0
+  }
+
+  /// aarch64: whether inherited extended memory-attribute composition is
+  /// neutral.
+  ///
+  /// MAIR2/AMAIR2 exist where FEAT_AIE is implemented and extend the
+  /// attribute-index space of the primary MAIR/AMAIR pair in both the live
+  /// host (`mair2EL2`, `amair2EL2`) and dormant non-host (`mair2EL12`,
+  /// `amair2EL12`) banks. All four must be exactly zero. Zero is the
+  /// fail-closed all-device composition rather than a useful attribute table;
+  /// the entered kernel publishes its own extended attributes before enabling
+  /// any TCR2 control that can consult them. A machine without FEAT_AIE
+  /// supplies zero padding because the registers cannot architecturally
+  /// exist there. AMAIR2 remains implementation-writeable in the same way as
+  /// AMAIR while its exact-zero handoff stays mandatory.
+  public static func aarch64ExtendedMemoryAttributeNeutral(
+    mair2EL2: UInt64, amair2EL2: UInt64, mair2EL12: UInt64, amair2EL12: UInt64
+  ) -> Bool {
+    mair2EL2 == 0 && amair2EL2 == 0 && mair2EL12 == 0 && amair2EL12 == 0
+  }
+
+  /// aarch64: whether inherited dormant non-host extended stage-one
+  /// translation policy is neutral.
+  ///
+  /// The four samples are TCR2, the two permission-indirection registers and
+  /// the kernel permission-overlay register of the non-host regime, reached
+  /// through their EL12 aliases at the entered kernel's first instruction. A
+  /// sample is zero padding where the feature that makes its register
+  /// architectural is absent; where it exists it must be exactly zero. Zero
+  /// TCR2 closes permission indirection, overlays and later extension
+  /// controls together, while zero indirection and overlay policy is fail
+  /// closed rather than the unrestricted index-zero value. These words are
+  /// not initial machine state merely because no lower machine is running:
+  /// they are the replaced kernel's memory-permission composition and become
+  /// live again with a later lower-machine publication. POR_EL0 is covered
+  /// by the live/stopped-user extended translation predicate because the
+  /// thread that owned it did not survive kernel replacement; this predicate
+  /// owns the non-host kernel half. Stage-two overlay state remains separate
+  /// hypervisor composition rather than part of this stage-one tuple.
+  public static func aarch64DormantExtendedTranslationControlNeutral(
+    tcr2EL12: UInt64, pirEL12: UInt64, pire0EL12: UInt64, porEL12: UInt64
+  ) -> Bool {
+    tcr2EL12 == 0 && pirEL12 == 0 && pire0EL12 == 0 && porEL12 == 0
   }
 
   /// aarch64: whether inherited Statistical Profiling Extension composition
@@ -848,18 +949,186 @@ public enum SoftRebootTrampolineEntryControl {
     amuserenrEL0 == 0
   }
 
+  /// aarch64: whether inherited memory-partitioning control is neutral.
+  ///
+  /// MPAM presence is the union of the legacy major/minor train in
+  /// ID_AA64PFR0_EL1/ID_AA64PFR1_EL1 and the MPAM 2 extension field in
+  /// ID_AA64PFR2_EL1. `el3Evidence` determines whether MPAMEN is writable
+  /// kernel residue or a read-only reflection of EL3-owned machine state.
+  /// MPAM0_EL1 is the stopped lower-exception selection, MPAM2_EL2 the live
+  /// host selection and MPAM1_EL12 the dormant non-host half reached through
+  /// its EL12 alias. MPAMSM_EL1 is the streaming-SME selection. In the
+  /// legacy train MPAM2/MPAM1 also carry MPAMEN and trap/composition bits;
+  /// in MPAM 2 those controls move to MPAMCTL_EL2 and MPAMCTL_EL12 and the
+  /// selection words themselves are exact-zero identifier state.
+  ///
+  /// Legacy hypervisor virtualization uses MPAMHCR_EL2, MPAMVPMV_EL2 and an
+  /// implementation-sized MPAMVPMn_EL2 bank counted by VPMR_MAX plus one.
+  /// MPAM 2 instead uses memory-resident virtual-identifier structures named
+  /// by MPAMVIDCR_EL2 and reports their faults in MPAMVIDSR_EL2. All kernel-
+  /// owned control, pointer, status and implemented mapping words must be
+  /// exactly zero, except that MPAMEN may read as the EL3-owned machine-wide
+  /// enable. Absent trains and absent optional surfaces contribute zero
+  /// padding.
+  public static func aarch64MemoryPartitioningNeutral(
+    mpamEvidence: UInt64, el3Evidence: UInt64, mpamv2Evidence: UInt64,
+    mpamidrEL1: UInt64,
+    mpam0EL1: UInt64, mpam2EL2: UInt64, mpam1EL12: UInt64, mpamsmEL1: UInt64,
+    mpamhcrEL2: UInt64, mpamvpmvEL2: UInt64, vpmCount: Int,
+    mpamctl2EL2: UInt64, mpamctl1EL12: UInt64,
+    mpamvidcrEL2: UInt64, mpamvidsrEL2: UInt64,
+    virtualPartitionMaps: borrowing InlineArray<8, UInt64>
+  ) -> Bool {
+    guard mpamEvidence != 0 else {
+      guard mpamv2Evidence == 0 && mpamidrEL1 == 0 && mpam0EL1 == 0 && mpam2EL2 == 0
+        && mpam1EL12 == 0 && mpamsmEL1 == 0 && mpamhcrEL2 == 0 && mpamvpmvEL2 == 0
+        && vpmCount == 0 && mpamctl2EL2 == 0 && mpamctl1EL12 == 0
+        && mpamvidcrEL2 == 0 && mpamvidsrEL2 == 0
+      else { return false }
+      for index in 0..<8 {
+        if virtualPartitionMaps[index] != 0 { return false }
+      }
+      return true
+    }
+
+    let writableControlMask = ~(UInt64(1) << 63)
+    func controlNeutral(_ value: UInt64) -> Bool {
+      el3Evidence != 0 ? value & writableControlMask == 0 : value == 0
+    }
+
+    if mpamv2Evidence != 0 {
+      guard mpam0EL1 == 0 && mpam2EL2 == 0 && mpam1EL12 == 0 && mpamsmEL1 == 0
+      else { return false }
+      guard controlNeutral(mpamctl2EL2) && controlNeutral(mpamctl1EL12)
+      else { return false }
+      guard mpamhcrEL2 == 0 && mpamvidcrEL2 == 0 && mpamvidsrEL2 == 0
+      else { return false }
+      guard mpamvpmvEL2 == 0 && vpmCount == 0 else { return false }
+      for index in 0..<8 {
+        if virtualPartitionMaps[index] != 0 { return false }
+      }
+      return true
+    }
+
+    guard mpamctl2EL2 == 0 && mpamctl1EL12 == 0 && mpamvidcrEL2 == 0
+      && mpamvidsrEL2 == 0
+    else { return false }
+    guard mpam0EL1 == 0 && controlNeutral(mpam2EL2) && controlNeutral(mpam1EL12)
+      && mpamsmEL1 == 0
+    else { return false }
+    guard mpamhcrEL2 == 0 && mpamvpmvEL2 == 0 else { return false }
+    guard mpamidrEL1 & (UInt64(1) << 17) != 0 else { return vpmCount == 0 }
+    let implementedCount = Int((mpamidrEL1 >> 18) & 7) + 1
+    guard vpmCount == implementedCount else { return false }
+    for index in 0..<implementedCount {
+      if virtualPartitionMaps[index] != 0 { return false }
+    }
+    return true
+  }
+
+  /// aarch64: whether inherited MPAM PE-side bandwidth control is neutral.
+  ///
+  /// HARDLIM is RAO/WI machine behavior when MPAMBWIDR_EL1.MAX_LIM reports a
+  /// hard-limit-only implementation, so only that fixed bit is masked.  Every
+  /// writable enable, scaling, trap, limit-fraction and cap bit must be zero.
+  public static func aarch64MemoryBandwidthNeutral(
+    bandwidthEvidence: UInt64, mpamidrEL1: UInt64, mpambwidrEL1: UInt64,
+    mpambw0EL1: UInt64, mpambw2EL2: UInt64, mpambw1EL12: UInt64,
+    mpambwsmEL1: UInt64, mpambwcapEL2: UInt64
+  ) -> Bool {
+    guard bandwidthEvidence != 0 else {
+      return mpambwidrEL1 == 0 && mpambw0EL1 == 0 && mpambw2EL2 == 0
+        && mpambw1EL12 == 0 && mpambwsmEL1 == 0 && mpambwcapEL2 == 0
+    }
+    var mask = ~UInt64(0)
+    if (mpambwidrEL1 >> 30) & 3 == 2 {
+      mask &= ~(UInt64(1) << 61)
+    }
+    guard mpambw0EL1 & mask == 0 && mpambw2EL2 & mask == 0
+      && mpambw1EL12 & mask == 0 && mpambwsmEL1 & mask == 0
+    else { return false }
+    guard mpambwcapEL2 == 0 else { return false }
+    return mpamidrEL1 & (UInt64(1) << 56) != 0
+  }
+
+  /// aarch64: whether inherited banked exception state is neutral.
+  ///
+  /// The four live host samples are SPSR_EL2, ELR_EL2, ESR_EL2 and FAR_EL2;
+  /// the four dormant non-host samples are the same architectural bank
+  /// reached through their EL12 aliases at the entered kernel's first
+  /// instruction. All eight must be exactly zero. None is live execution
+  /// state because the trampoline enters the replacement kernel by a branch,
+  /// not by taking or returning from an exception. A surviving link,
+  /// saved-status, syndrome or fault-address word is therefore evidence of
+  /// the machine being replaced: it can disclose where that machine stopped
+  /// or faulted and can be consumed again by the first exception composition
+  /// that uses the bank. The dormant half is not initial machine state merely
+  /// because no lower machine is running; in Tarwin's VHE host regime the
+  /// plain EL1 encodings redirect to host state, so the trampoline and the
+  /// evidence path use the architectural EL12 aliases. Zero is the exact
+  /// no-inherited-exception boundary rather than a fabricated meaningful
+  /// exception frame.
+  public static func aarch64ExceptionStateNeutral(
+    spsrEL2: UInt64, elrEL2: UInt64, esrEL2: UInt64, farEL2: UInt64,
+    spsrEL12: UInt64, elrEL12: UInt64, esrEL12: UInt64, farEL12: UInt64
+  ) -> Bool {
+    spsrEL2 == 0 && elrEL2 == 0 && esrEL2 == 0 && farEL2 == 0
+      && spsrEL12 == 0 && elrEL12 == 0 && esrEL12 == 0 && farEL12 == 0
+  }
+
+  /// aarch64: whether inherited auxiliary fault status is neutral.
+  ///
+  /// The two live host samples are AFSR0_EL2 and AFSR1_EL2; the two dormant
+  /// non-host samples are the same architectural file reached through its
+  /// EL12 aliases at the entered kernel's first instruction. All four must be
+  /// exactly zero. The contents are implementation-defined auxiliary syndrome
+  /// rather than control, but they are still machine evidence associated with
+  /// the exception bank: implementations can record additional fault meaning
+  /// there, and a surviving word can disclose or be misattributed as the
+  /// replaced machine's fault composition. The dormant half is not initial
+  /// machine state merely because no lower machine is running. Zero is the
+  /// exact no-inherited-auxiliary-syndrome boundary; the entered kernel does
+  /// not need a fabricated meaningful auxiliary value before it publishes its
+  /// own exception composition.
+  public static func aarch64AuxiliaryFaultStatusNeutral(
+    afsr0EL2: UInt64, afsr1EL2: UInt64, afsr0EL12: UInt64, afsr1EL12: UInt64
+  ) -> Bool {
+    afsr0EL2 == 0 && afsr1EL2 == 0 && afsr0EL12 == 0 && afsr1EL12 == 0
+  }
+
+  /// aarch64: whether inherited RAS deferred-error syndrome is neutral.
+  ///
+  /// `disrEL1` is DISR_EL1 sampled at the entered kernel's first instruction
+  /// where ID_AA64PFR0_EL1.RAS enumerates an architectural RAS train, and
+  /// zero padding where the feature is absent. It must be exactly zero. The
+  /// register is the physical deferred-error syndrome file, not the virtual
+  /// error-injection pair erased with hypervisor composition: VDISR_EL2 is
+  /// what a hypervisor presents to a lower machine, while DISR_EL1 is the
+  /// host machine's own deferred error evidence. A nonzero word at this
+  /// boundary is an error consumed or recorded by the machine being replaced,
+  /// not initial state of the entered kernel. Zero is the exact no-pending
+  /// inherited deferred-error boundary.
+  public static func aarch64DeferredErrorStatusNeutral(disrEL1: UInt64) -> Bool {
+    disrEL1 == 0
+  }
+
   /// aarch64: whether inherited exception-vector control is neutral.
   ///
-  /// `vbarEL2` is the vector base at the first instruction of the entered
-  /// kernel. It must be zero: a nonzero vector is control over every later
+  /// `vbarEL2` is the live host vector base and `vbarEL12` the dormant
+  /// non-host vector base at the first instruction of the entered kernel.
+  /// Both must be zero: a nonzero live vector is control over every later
   /// synchronous exception chosen by the kernel being replaced, whose memory
-  /// the soft-reboot handoff has already made reusable. Zero is not a vector
-  /// the entered kernel uses; it is the fail-closed boundary before that
-  /// kernel publishes its own exception composition. An unexpected exception
-  /// in that interval cannot resume meaningful execution either way, and
-  /// must not enter code owned by the old kernel.
-  public static func aarch64TrapVectorNeutral(vbarEL2: UInt64) -> Bool {
-    vbarEL2 == 0
+  /// the soft-reboot handoff has already made reusable, while the dormant
+  /// word is the same exception-control composition waiting to become live
+  /// with a later lower-machine publication. In Tarwin's VHE host regime the
+  /// dormant register is written through its VBAR_EL12 alias because the
+  /// plain EL1 encoding redirects to host state. Zero is not a vector the
+  /// entered kernel uses; it is the fail-closed boundary before that kernel
+  /// publishes its own exception composition. An unexpected exception in
+  /// that interval cannot resume meaningful execution either way, and must
+  /// not enter code owned by the old kernel.
+  public static func aarch64TrapVectorNeutral(vbarEL2: UInt64, vbarEL12: UInt64) -> Bool {
+    vbarEL2 == 0 && vbarEL12 == 0
   }
 
   /// x64: whether the inherited control state is neutral.

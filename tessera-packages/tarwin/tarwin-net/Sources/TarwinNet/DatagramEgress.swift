@@ -395,6 +395,10 @@ public struct DatagramCork: Sendable {
     case tooLong
     /// The storage does not hold the fragment.
     case noRoom
+    /// The synchronous fragment writer could not supply the exact bytes.
+    /// Admission itself had room, but no fragment length or destination is
+    /// committed in this case either.
+    case writeFailed
   }
 
   /// The most payload one UDP datagram carries.
@@ -416,16 +420,57 @@ public struct DatagramCork: Sendable {
     _ fragment: PacketBytes, destination: NetAddress, port: UInt16,
     in storage: UnsafeMutableRawBufferPointer
   ) -> Append {
-    let outcome = admits(
-      fragment.count, destination: destination, port: port, capacity: storage.count)
+    append(
+      payloadBytes: fragment.count, destination: destination, port: port, in: storage
+    ) { writer in
+      _ = writer.append(fragment)
+    }
+  }
+
+  /// Add exactly `payloadBytes` after the fragments held, written by
+  /// `write` in one atomic admission decision. The decision is made before
+  /// any byte is copied, so a mismatch, overflow or full cork never leaves
+  /// a prefix behind. `write` must fill the whole writer it is given; the
+  /// fragments and their total are caller-owned exact evidence, and an
+  /// incomplete writer is an owner-invariant violation.
+  public mutating func append(
+    payloadBytes: Int, destination: NetAddress, port: UInt16,
+    in storage: UnsafeMutableRawBufferPointer,
+    write: (inout PacketWriter) -> Void
+  ) -> Append {
+    let outcome = admits(payloadBytes, destination: destination, port: port, capacity: storage.count)
     guard outcome == .held else { return outcome }
-    // Invariant: `length + fragment.count <= storage.count` (just checked).
+    // Invariant: `length + payloadBytes <= storage.count` (just checked).
     var writer = PacketWriter(
-      UnsafeMutableRawBufferPointer(rebasing: storage[length..<length + fragment.count]))
-    _ = writer.append(fragment)
+      UnsafeMutableRawBufferPointer(rebasing: storage[length..<length + payloadBytes]))
+    write(&writer)
+    precondition(writer.count == payloadBytes)
     self.destination = destination
     self.port = port
-    length += fragment.count
+    length += payloadBytes
+    return .held
+  }
+
+  /// Add exactly `payloadBytes` whose bytes are copied synchronously by
+  /// `write`, which returns false on a fault or short copy. Admission is
+  /// decided before the first byte copies; a false or short writer returns
+  /// `.writeFailed` without committing destination, port or length. The
+  /// uncommitted bytes may occupy storage after the held prefix, but they
+  /// are unreachable and will be overwritten by the next admitted fragment.
+  public mutating func appendIfWritten(
+    payloadBytes: Int, destination: NetAddress, port: UInt16,
+    in storage: UnsafeMutableRawBufferPointer,
+    write: (inout PacketWriter) -> Bool
+  ) -> Append {
+    let outcome = admits(payloadBytes, destination: destination, port: port, capacity: storage.count)
+    guard outcome == .held else { return outcome }
+    // Invariant: `length + payloadBytes <= storage.count` (just checked).
+    var writer = PacketWriter(
+      UnsafeMutableRawBufferPointer(rebasing: storage[length..<length + payloadBytes]))
+    guard write(&writer), writer.count == payloadBytes else { return .writeFailed }
+    self.destination = destination
+    self.port = port
+    length += payloadBytes
     return .held
   }
 

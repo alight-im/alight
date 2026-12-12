@@ -4,10 +4,36 @@ import TarwinIoCompletion
 import TarwinObject
 import TarwinSyscall
 
+/// Hosted memory owner of one operation's fixed scatter batch. The batch
+/// itself is kernel-profile mechanism; this reference only keeps the exact
+/// words alive for the hosted object graph. One owner replaces the former
+/// per-message allocation without changing vector admission geometry.
+private final class DatagramScatterBatchStore {
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let batch: DatagramScatterBatch
+
+  init?(messages: Int, vectors: Int) {
+    guard let needed = DatagramScatterBatch.storageWords(messages: messages, vectors: vectors)
+    else { return nil }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    guard let batch = DatagramScatterBatch(formatting: words, messages: messages, vectors: vectors)
+    else {
+      words.deallocate()
+      return nil
+    }
+    self.words = words
+    self.batch = batch
+  }
+
+  deinit { words.deallocate() }
+}
+
 private struct DatagramDestination {
-  let buffers: NetScatterStore, source: UnsafeMutableRawBufferPointer?
+  let batch: DatagramScatterBatch
+  let message: Int
+  let source: UnsafeMutableRawBufferPointer?
   func copy(_ message: UdpMessage, interface: UInt32) -> (bytes: UInt64, flags: UInt64) {
-    var dest = buffers.scatter
+    guard var dest = batch.scatter(at: self.message) else { preconditionFailure() }
     let n = min(dest.capacity, message.bytes.count)
     dest.copy(message.bytes.prefix(n))
     if let source {
@@ -15,6 +41,32 @@ private struct DatagramDestination {
     }
     return (UInt64(n), n < message.bytes.count ? 1 : 0)
   }
+}
+
+/// Snapshot `messages` of endpoint vectors into one fixed batch. The input
+/// arrays are only the hosted descriptor spelling; none is retained. Nil is
+/// exactly the former per-message scatter admission refusal: an empty vector
+/// list, a nonempty span without memory, too many vectors, or a total byte
+/// count that cannot be represented.
+private func snapshotDatagramScatterBatch(
+  _ messages: [[UnsafeMutableRawBufferPointer]], vectorLimit: Int
+) -> DatagramScatterBatchStore? {
+  guard !messages.isEmpty else { return nil }
+  var vectors = 0
+  for spans in messages {
+    guard !spans.isEmpty, spans.count <= vectorLimit - vectors else { return nil }
+    vectors += spans.count
+  }
+  guard let store = DatagramScatterBatchStore(messages: messages.count, vectors: vectors)
+  else { return nil }
+  for (index, spans) in messages.enumerated() {
+    guard store.batch.beginMessage(spans: spans.count) else { return nil }
+    for span in spans {
+      guard store.batch.add(span) else { return nil }
+    }
+    guard store.batch.complete(index) else { return nil }
+  }
+  return store
 }
 func storeNetScalar(
   _ value: UInt64, bytes: Int, at offset: Int, in record: UnsafeMutableRawBufferPointer
@@ -26,12 +78,17 @@ func storeNetScalar(
 public struct DatagramReceive: ~Copyable {
   private enum Targets {
     case one(DatagramDestination)
-    case many([DatagramDestination], UnsafeMutableRawBufferPointer)
+    case many(DatagramScatterBatch, UnsafeMutableRawBufferPointer)
   }
   private var grant: EndpointGrant<UdpMailbox>
+  private let scatterStore: DatagramScatterBatchStore
   private let targets: Targets, peek: Bool
-  private init(_ grant: consuming EndpointGrant<UdpMailbox>, _ targets: Targets, _ peek: Bool) {
+  private init(
+    _ grant: consuming EndpointGrant<UdpMailbox>, _ scatterStore: DatagramScatterBatchStore,
+    _ targets: Targets, _ peek: Bool
+  ) {
     self.grant = consume grant
+    self.scatterStore = scatterStore
     self.targets = targets
     self.peek = peek
   }
@@ -46,16 +103,18 @@ public struct DatagramReceive: ~Copyable {
       flags & ~3 == 0
     else { return .unsupported }
     guard caller.exit == nil, permitted else { return .denied }
-    guard let dest = NetScatterStore(buffers, limit: maxVectors),
-      call == TarwinCall.endpointReceiveFrom
-        ? (source?.count == 32 && source?.baseAddress != nil) : source == nil
+    guard call == TarwinCall.endpointReceiveFrom
+      ? (source?.count == 32 && source?.baseAddress != nil) : source == nil,
+      let store = snapshotDatagramScatterBatch([buffers], vectorLimit: maxVectors)
     else { return .invalid }
     return EndpointGrant.acquire(
       caller: caller, name: name, port: port, key: key, rights: 4, ports: &ports,
       resolve: resolve, supports: { _ in true }, retire: retire
     ) { (g: consuming EndpointGrant<UdpMailbox>) in
       DatagramReceive(
-        consume g, .one(DatagramDestination(buffers: dest, source: source)), flags & 1 != 0)
+        consume g, store,
+        .one(DatagramDestination(batch: store.batch, message: 0, source: source)),
+        flags & 1 != 0)
     }
   }
   /// The submitter snapshots all descriptors and pins all destinations first.
@@ -74,20 +133,13 @@ public struct DatagramReceive: ~Copyable {
     guard !buffers.isEmpty, buffers.count <= maxMessages, buffers.count <= Int.max / 56,
       records.count == buffers.count * 56, records.baseAddress != nil
     else { return .invalid }
-    var targets: [DatagramDestination] = []
-    var left = maxVectors
-    for (i, v) in buffers.enumerated() {
-      guard let dest = NetScatterStore(v, limit: left) else { return .invalid }
-      left -= v.count
-      targets.append(
-        DatagramDestination(
-          buffers: dest, source: .init(rebasing: records[(56 * i + 16)..<(56 * i + 48)])))
-    }
+    guard let store = snapshotDatagramScatterBatch(buffers, vectorLimit: maxVectors)
+    else { return .invalid }
     return EndpointGrant.acquire(
       caller: caller, name: name, port: port, key: key, rights: 4, ports: &ports,
       resolve: resolve, supports: { _ in true }, retire: retire
     ) { (g: consuming EndpointGrant<UdpMailbox>) in
-      DatagramReceive(consume g, .many(targets, records), flags & 1 != 0)
+      DatagramReceive(consume g, store, .many(store.batch, records), flags & 1 != 0)
     }
   }
   public func matches(port: UInt64, operation: PortOperation) -> Bool {
@@ -115,10 +167,14 @@ public struct DatagramReceive: ~Copyable {
         (packet.result0, packet.aux) = target.copy(message, interface: mailbox.interface)
         packet.result1 = mailbox.receiveTimestamps ? message.receivedAt : 0
         if !peek { mailbox.dequeue(deliveredBytes: Int(packet.result0)) }
-      case .many(let dest, let records):
-        let n = min(dest.count, mailbox.count)
+      case .many(let batch, let records):
+        let n = min(batch.count, mailbox.count)
         for i in 0..<n {
-          let result = dest[i].copy(mailbox.message(at: peek ? i : 0), interface: mailbox.interface)
+          let target = DatagramDestination(
+            batch: batch, message: i,
+            source: UnsafeMutableRawBufferPointer(
+              rebasing: records[(56 * i + 16)..<(56 * i + 48)]))
+          let result = target.copy(mailbox.message(at: peek ? i : 0), interface: mailbox.interface)
           storeNetScalar(result.bytes, bytes: 8, at: i * 56 + 48, in: records)
           storeNetScalar(result.flags, bytes: 4, at: i * 56 + 12, in: records)
           if !peek { mailbox.dequeue(deliveredBytes: Int(result.bytes)) }

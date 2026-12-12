@@ -349,6 +349,40 @@ public final class UdpMailbox: EndpointPayload {
     return more ? (nil, 0) : (takeCork(), 0)
   }
 
+  /// Append one multi-span datagram to the cork without materializing it.
+  /// The fixed core decides admission for the exact total before copying
+  /// any span, so a refused datagram leaves no partial fragment behind.
+  func applyCork(
+    destination: [UInt8], port: UInt16, chunks: [UnsafeRawBufferPointer], payloadBytes: Int,
+    more: Bool
+  ) -> (emit: [UInt8]?, error: UInt32) {
+    guard let address = NetAddress(destination) else { return (nil, 1) }
+    let appended = coreBox.core.appendCork(
+      destination: address, port: port, payloadBytes: payloadBytes
+    ) { writer in
+      for chunk in chunks {
+        _ = writer.append(PacketBytes(chunk))
+      }
+    }
+    guard appended else { return (nil, 1) }
+    return more ? (nil, 0) : (takeCork(), 0)
+  }
+
+  /// Append one datagram written synchronously into fixed cork memory. The
+  /// exact core outcome is preserved so a user-copy fault remains distinct
+  /// inside the worker even though endpoint status maps it to the same
+  /// public failure as other invalid traffic. Only `.held` commits bytes.
+  func applyCorkIfWritten(
+    destination: [UInt8], port: UInt16, payloadBytes: Int,
+    write: (inout PacketWriter) -> Bool, more: Bool
+  ) -> (emit: [UInt8]?, outcome: DatagramCork.Append) {
+    guard let address = NetAddress(destination) else { return (nil, .mismatch) }
+    let outcome = coreBox.core.appendCorkIfWritten(
+      destination: address, port: port, payloadBytes: payloadBytes, write: write)
+    guard outcome == .held else { return (nil, outcome) }
+    return more ? (nil, .held) : (takeCork(), .held)
+  }
+
   /// The fragments held, copied out for the hosted emission path, which are
   /// then forgotten; nil when none is held.
   func takeCork() -> [UInt8]? {
@@ -415,16 +449,29 @@ public final class UdpMailbox: EndpointPayload {
     _ ip: [UInt8], datagram wire: Datagram, interface: UInt32, epoch: UInt64, at now: UInt64,
     permit: (UInt64, UInt32, [UInt8]) -> Bool, looped: Bool = false
   ) -> DatagramAdmission {
-    synchronizeBinding()
-    return ip.withPacketBytes {
-      coreBox.core.inputAccepted(
+    ip.withPacketBytes {
+      inputAccepted(
         $0, datagram: wire, interface: interface, epoch: epoch, at: now,
         permit: { process, interface, _ in permit(process, interface, ip) },
-        looped: looped
-      ) { token, bytes in
-        guard let write = directWrites.remove(token) else { return false }
-        return write(bytes)
-      }
+        looped: looped)
+    }
+  }
+
+  /// The fixed-memory admission form used by the pump's synchronous wire
+  /// pipeline. `ip` and the packet views the core passes to `permit` are
+  /// valid only for this call; an array-facing composition renders at its
+  /// own boundary while the mailbox payload copy itself remains direct.
+  func inputAccepted(
+    _ ip: PacketBytes, datagram wire: Datagram, interface: UInt32, epoch: UInt64, at now: UInt64,
+    permit: (UInt64, UInt32, PacketBytes) -> Bool, looped: Bool = false
+  ) -> DatagramAdmission {
+    synchronizeBinding()
+    return coreBox.core.inputAccepted(
+      ip, datagram: wire, interface: interface, epoch: epoch, at: now,
+      permit: permit, looped: looped
+    ) { token, bytes in
+      guard let write = directWrites.remove(token) else { return false }
+      return write(bytes)
     }
   }
 

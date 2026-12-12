@@ -739,7 +739,7 @@ final class DirectPinTests: XCTestCase {
     var reread = [UInt8](repeating: 0, count: input.count)
     let readBack = reread.withUnsafeMutableBytes { output in
       KernelMemorySpace<HostLock>.readObject(
-        UnsafePointer(host.memory), object: object, offset: 0, into: output)
+        UnsafePointer(host.memory), object: object, offset: 0, into: output, machine: host.machine())
     }
     XCTAssertEqual(readBack, true)
     XCTAssertEqual(reread, input)
@@ -750,7 +750,7 @@ final class DirectPinTests: XCTestCase {
     reread = [UInt8](repeating: 0xaa, count: input.count)
     let afterPurge = reread.withUnsafeMutableBytes { output in
       KernelMemorySpace<HostLock>.readObject(
-        UnsafePointer(host.memory), object: object, offset: 0, into: output)
+        UnsafePointer(host.memory), object: object, offset: 0, into: output, machine: host.machine())
     }
     XCTAssertEqual(afterPurge, true)
     XCTAssertEqual(reread, zeroes)

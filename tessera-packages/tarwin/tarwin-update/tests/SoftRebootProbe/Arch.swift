@@ -88,11 +88,15 @@ func busyWait(nanoseconds wait: UInt64) {
     var breakpointValues = InlineArray<16, UInt64>(repeating: 0)
     var watchpointControls = InlineArray<16, UInt64>(repeating: 0)
     var watchpointValues = InlineArray<16, UInt64>(repeating: 0)
+    var virtualPartitionMaps = InlineArray<8, UInt64>(repeating: 0)
     for index in 0..<16 {
       breakpointControls[index] = probe_evidence(UInt64(54 + index))
       breakpointValues[index] = probe_evidence(UInt64(70 + index))
       watchpointControls[index] = probe_evidence(UInt64(86 + index))
       watchpointValues[index] = probe_evidence(UInt64(102 + index))
+    }
+    for index in 0..<8 {
+      virtualPartitionMaps[index] = probe_evidence(UInt64(289 + index))
     }
     return aarch64KernelEntryStateValid(
       evidence: AArch64KernelEntryEvidence(
@@ -162,6 +166,21 @@ func busyWait(nanoseconds wait: UInt64) {
         ttbr0EL2: probe_evidence(146), ttbr1EL2: probe_evidence(147),
         tcrEL2: probe_evidence(148), mairEL2: probe_evidence(149),
         amairEL2: probe_evidence(220))
+      // SCTLR_EL12.M and C are armed positive through read-modify-write
+      // before the jump, so the entered kernel's clear bits prove the
+      // trampoline closed dormant translation and caching rather than
+      // sampling implementation reset state.
+      && SoftRebootTrampolineEntryControl.aarch64DormantSystemControlNeutral(
+        sctlrEL12: probe_evidence(261))
+      // The non-host translation tuple is the dormant half of the same
+      // composition. The old kernel can write it without disturbing the live
+      // host mappings, so the TTBR, TCR and MAIR words are positive evidence
+      // of erasure rather than reset state; AMAIR is positive where the
+      // implementation makes its auxiliary attribute bits writeable.
+      && SoftRebootTrampolineEntryControl.aarch64DormantTranslationControlNeutral(
+        ttbr0EL12: probe_evidence(252), ttbr1EL12: probe_evidence(253),
+        tcrEL12: probe_evidence(254), mairEL12: probe_evidence(255),
+        amairEL12: probe_evidence(256))
       // Permission indirection and overlay tables are dormant policy even
       // while TCR2's enable bits are closed. The probe poisons only those
       // inert tables; a machine lacking a feature supplies zero padding
@@ -170,6 +189,24 @@ func busyWait(nanoseconds wait: UInt64) {
         tcr2EL2: probe_evidence(150), pirEL2: probe_evidence(151),
         pire0EL2: probe_evidence(152), s2pirEL2: probe_evidence(227),
         porEL2: probe_evidence(153), porEL0: probe_evidence(154))
+      // The dormant non-host half includes positive TCR2 controls where
+      // PIE/POE enumerate them, because no lower machine executes in the
+      // probe's poisoning interval. Feature absence leaves the same zero
+      // padding as the host optional registers.
+      && SoftRebootTrampolineEntryControl.aarch64DormantExtendedTranslationControlNeutral(
+        tcr2EL12: probe_evidence(257), pirEL12: probe_evidence(258),
+        pire0EL12: probe_evidence(259), porEL12: probe_evidence(260))
+      // MAIR2/AMAIR2 extend the attribute-index space of the mandatory tuple
+      // where FEAT_AIE exists. The probe poisons all four banks with nonzero
+      // attribute bytes; absent the feature the samples are zero padding.
+      && SoftRebootTrampolineEntryControl.aarch64ExtendedMemoryAttributeNeutral(
+        mair2EL2: probe_evidence(262), amair2EL2: probe_evidence(263),
+        mair2EL12: probe_evidence(264), amair2EL12: probe_evidence(265))
+      // S2POR_EL1 is the stopped non-host machine's stage-two overlay
+      // policy. It is inert while HCR closes stage two, so the probe poisons
+      // it positively where FEAT_S2POE exists and expects exact zero here.
+      && SoftRebootTrampolineEntryControl.aarch64Stage2OverlayNeutral(
+        s2porEL1: probe_evidence(266))
       // SPE is asynchronous memory-writing profiling machinery. The probe
       // arms nonzero host-enable, interval/filter and buffer composition with
       // the buffer itself disabled; absence leaves architectural zero padding.
@@ -302,6 +339,28 @@ func busyWait(nanoseconds wait: UInt64) {
       // itself is platform-owned and remains outside the sample.
       && SoftRebootTrampolineEntryControl.aarch64ActivityMonitorAccessNeutral(
         amuserenrEL0: probe_evidence(238))
+      // MPAM0/MPAM1/MPAM2 are resource-allocation composition rather than
+      // inert performance counters: surviving partition and monitor-group
+      // selection can decide cache and bandwidth ownership across the
+      // handoff. The probe poisons the live, dormant, stopped-thread and
+      // implemented virtual-mapping words where MPAM exists; absent or
+      // non-HCR surfaces supply architectural zero padding.
+      && SoftRebootTrampolineEntryControl.aarch64MemoryPartitioningNeutral(
+        mpamEvidence: probe_evidence(280), el3Evidence: probe_evidence(297),
+        mpamv2Evidence: probe_evidence(298), mpamidrEL1: probe_evidence(281),
+        mpam0EL1: probe_evidence(282), mpam2EL2: probe_evidence(283),
+        mpam1EL12: probe_evidence(284), mpamsmEL1: probe_evidence(285),
+        mpamhcrEL2: probe_evidence(286), mpamvpmvEL2: probe_evidence(287),
+        vpmCount: Int(probe_evidence(288)),
+        mpamctl2EL2: probe_evidence(305), mpamctl1EL12: probe_evidence(306),
+        mpamvidcrEL2: probe_evidence(307), mpamvidsrEL2: probe_evidence(308),
+        virtualPartitionMaps: virtualPartitionMaps)
+      && SoftRebootTrampolineEntryControl.aarch64MemoryBandwidthNeutral(
+        bandwidthEvidence: probe_evidence(299) == 0 ? 0 : 1,
+        mpamidrEL1: probe_evidence(281), mpambwidrEL1: probe_evidence(299),
+        mpambw0EL1: probe_evidence(300), mpambw2EL2: probe_evidence(301),
+        mpambw1EL12: probe_evidence(302), mpambwsmEL1: probe_evidence(303),
+        mpambwcapEL2: probe_evidence(304))
       && SoftRebootTrampolineEntryControl.aarch64PACKeyBankNeutral(
         apiaLow: probe_evidence(8), apiaHigh: probe_evidence(9),
         apibLow: probe_evidence(10), apibHigh: probe_evidence(11),
@@ -327,9 +386,32 @@ func busyWait(nanoseconds wait: UInt64) {
         cnthp: probe_evidence(123), cnthv: probe_evidence(124),
         cntp: probe_evidence(125), cntv: probe_evidence(126))
       // VBAR_EL2 chooses where even a synchronous exception continues when
-      // interrupts are masked. It must be the trampoline's fail-closed zero,
-      // not a vector of the kernel whose memory this handoff released.
-      && SoftRebootTrampolineEntryControl.aarch64TrapVectorNeutral(vbarEL2: probe_evidence(127))
+      // interrupts are masked; VBAR_EL12 is the dormant non-host half of the
+      // same exception-control composition. Both must be the trampoline's
+      // fail-closed zero, not vectors of the kernel whose memory this
+      // handoff released.
+      && SoftRebootTrampolineEntryControl.aarch64TrapVectorNeutral(
+        vbarEL2: probe_evidence(127), vbarEL12: probe_evidence(251))
+      // The branch handoff carries no live exception frame. The four live
+      // host bank words and their four dormant non-host EL12 halves are
+      // poisoned positive immediately before the jump and must be exact
+      // zero here rather than inherited evidence of the replaced machine.
+      && SoftRebootTrampolineEntryControl.aarch64ExceptionStateNeutral(
+        spsrEL2: probe_evidence(267), elrEL2: probe_evidence(268),
+        esrEL2: probe_evidence(269), farEL2: probe_evidence(270),
+        spsrEL12: probe_evidence(271), elrEL12: probe_evidence(272),
+        esrEL12: probe_evidence(273), farEL12: probe_evidence(274))
+      // Auxiliary fault status is implementation-defined syndrome but not
+      // machine-neutral residue: both live words and both dormant EL12
+      // halves are poisoned before the jump and must be exact zero here.
+      && SoftRebootTrampolineEntryControl.aarch64AuxiliaryFaultStatusNeutral(
+        afsr0EL2: probe_evidence(275), afsr1EL2: probe_evidence(276),
+        afsr0EL12: probe_evidence(277), afsr1EL12: probe_evidence(278))
+      // DISR_EL1 is the host machine's physical deferred-error syndrome,
+      // distinct from the virtual error-injection pair. RAS absence leaves
+      // architectural zero padding; presence poisons the word before jumping.
+      && SoftRebootTrampolineEntryControl.aarch64DeferredErrorStatusNeutral(
+        disrEL1: probe_evidence(279))
       // CNTHCTL_EL2 is the live EL0 counter/timer grant in the fixed EL2&0
       // host regime. CNTKCTL_EL1 is the dormant non-host half of the same
       // replaced-kernel policy. Both must be fail-closed zero.

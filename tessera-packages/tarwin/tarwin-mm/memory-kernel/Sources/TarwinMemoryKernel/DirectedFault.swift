@@ -126,13 +126,17 @@ extension KernelMemorySpace {
   /// Device PRI/ATS requests use `directedDeviceFault`, whose IOMMU-owned
   /// joint publication operation carries the device-specific proof. This
   /// entry remains the CPU consumer path named by `map`. `preferredNode` is
-  /// first-touch placement evidence for backing allocated while the fault is
-  /// restored; the hint is scoped only around that backing operation.
+  /// explicit first-touch placement evidence for backing allocated while the
+  /// fault is restored; otherwise `firstTouchCPU` is the logical processor
+  /// the faulting thread is executing on and immutable firmware topology
+  /// supplies the node inside this serialization. The hint is scoped only
+  /// around that backing operation.
   @_semantics("tarwin.context.sleepable")
   public func directedPageFault<Translations: KernelAddressTranslations>(
     _ fault: PageFault, in map: UInt64, translations: Translations,
     director: borrowing VirtFaultDirector,
     fileReadAhead: FileReadAheadContext? = nil, preferredNode: Int? = nil,
+    firstTouchCPU: Int? = nil,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
   ) -> PageFaultDisposition {
     if fault.origin == .kernel {
@@ -166,6 +170,10 @@ extension KernelMemorySpace {
       }
       let lookup = unsafe virtMemoryFaultLookup(  // Invariant: the lookup only reads live object and address-space state under the serialization this serialized block provides.
         at: fault.address, in: spaces[faultSlot], objects: composition.pointee.objects)
+      var attemptNode = preferredNode
+      if attemptNode == nil, let firstTouchCPU {
+        attemptNode = unsafe composition.pointee.objects.allocationNode(forCPU: firstTouchCPU)  // Invariant: composition is the pinned kernel memory composition, alive for the whole director lifetime, and this immutable topology lookup is under memory serialization.
+      }
       let request = VirtFaultRequest(
         consumer: .cpu(addressSpace: map), address: fault.address,
         access: virtAccess(fault.access), origin: virtOrigin(fault.origin),
@@ -282,9 +290,9 @@ extension KernelMemorySpace {
           // enclosing serialized Memory-call hint intact: a user copy fault
           // inside such a call is still first touch by that call's thread.
           let advance: VirtBackingAdvance?
-          if let preferredNode {
+          if let attemptNode {
             let previousAllocationNode = unsafe composition.pointee.objects.exchangeAllocationNode(  // Invariant: composition is the pinned kernel memory composition, alive for the whole director lifetime, and the access is of its own live state under memory serialization.
-              preferredNode)
+              attemptNode)
             if operation == .decompress || operation == .swapIn {
               advance = unsafe performVirtBackingRestoration(  // Invariant: the transaction is the live one this serialized scope owns, and every raw pointer passed names composition state alive for it.
                 director: director, transaction: transaction,

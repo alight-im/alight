@@ -24,6 +24,12 @@ public protocol EndpointCallContext: AnyObject {
   /// Copy bytes in from user memory; nil on fault. Implementations must
   /// use the platform's fault-recoverable unprivileged copy (§10.3).
   func copyIn(address: UInt64, bytes: Int) -> [UInt8]?
+  /// Copy bytes from user memory directly into the unwritten end of a
+  /// packet writer; false on fault or short copy. Compositions with a
+  /// user-memory primitive keyed by contiguous memory override this without
+  /// materializing a kernel array. The writer advances only after the whole
+  /// span arrives, so a failing copy cannot commit a partial fragment.
+  func copyInPacket(address: UInt64, bytes: Int, into writer: inout PacketWriter) -> Bool
   /// Copy bytes out to user memory; false on fault.
   func copyOut(address: UInt64, bytes: [UInt8]) -> Bool
   /// Copy bytes out directly from an existing wire slice; false on fault.
@@ -90,6 +96,14 @@ extension EndpointCallContext {
   /// A composition that does not report the caller's class creates no
   /// `Background` endpoint.
   public func callerIsBackground() -> Bool { false }
+  /// Correct copy-based fallback for compositions without a direct
+  /// user-memory primitive. The array is local to this synchronous copy and
+  /// never becomes operation state.
+  public func copyInPacket(address: UInt64, bytes: Int, into writer: inout PacketWriter) -> Bool {
+    guard bytes >= 0, let copied = copyIn(address: address, bytes: bytes), copied.count == bytes
+    else { return false }
+    return copied.withUnsafeBytes { writer.append(PacketBytes($0)) }
+  }
   public func copyOutSlice(address: UInt64, bytes: ArraySlice<UInt8>) -> Bool {
     copyOut(address: address, bytes: Array(bytes))
   }
@@ -564,10 +578,15 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     let count = words[2], flags = words[3]
     guard count >= 1, count <= 64, flags & ~7 == 0 else { return endpointCallError(1) }
     guard count <= UInt64(Int.max / bufferEntryBytes),
-      let vector = context.copyIn(address: words[1], bytes: Int(count) * bufferEntryBytes)
+      let vector = context.copyIn(address: words[1], bytes: Int(count) * bufferEntryBytes),
+      let vectorStore = EndpointVectorTableStore(capacity: Int(count))
     else { return endpointCallError(1) }
-    guard let allSpans = decodeBufferVector(vector, count: Int(count)) else { return endpointCallError(1) }
-    let total = UInt64(allSpans.reduce(0) { $0 + $1.length })
+    var decodedVector = false
+    vector.withUnsafeBytes { encoded in
+      decodedVector = vectorStore.table.decode(PacketBytes(encoded), count: Int(count))
+    }
+    guard decodedVector else { return endpointCallError(1) }
+    let total = vectorStore.table.bytes
     let ctx = context
     let worker = ctx.worker
     let port = words[4], key = words[5]
@@ -576,6 +595,9 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       // same buffer-vector contract, datagram delivery semantics.
       if case .datagram? = worker.binding(of: koid) {
         guard let peer = worker.datagramPeer(koid) else { return endpointCallError(23) }
+        var allSpans: [(address: UInt64, length: Int)] = []
+        var admittedEntries = vectorStore.table.cursor
+        while let entry = admittedEntries.next() { allSpans.append(entry) }
         guard allSpans.count <= 64,
           let timed = Self.takeTransmitTime(allSpans, flags: flags, context: ctx)
         else { return endpointCallError(1) }
@@ -588,38 +610,33 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
           worker.submit(operation)
           return CallResult()
         }
-        var payload: [UInt8] = []
-        // datagram send must copy at submission: the packet assembles in
-        // one pass, so just-in-time copying buys nothing here.
-        // Payload assembly reads memory in the first poll below.
+        let payloadBytes = spans.reduce(0) { $0 + $1.length }
+        // datagram send assembles in one pass; copy each span straight into
+        // the fixed cork writer. The cork commits only after every span's
+        // user copy succeeds, exactly matching the former materialize-first
+        // fault behavior without a contiguous payload array.
         worker.submit(NetWorker.Operation(endpoint: koid, port: port, key: key, cancel: {
           ctx.postCompletion(
             port: port, key: key, error: syscallStatus(26, 6), result0: 0, result1: 0, aux: 0)
         }, poll: { _ in
-          for span in spans where span.length > 0 {
-            guard let bytes = ctx.copyIn(address: span.address, bytes: span.length) else {
-              ctx.postCompletion(
-                port: port, key: key, error: syscallStatus(1, 6), result0: 0, result1: 0, aux: 0)
-              return true
-            }
-            payload.append(contentsOf: bytes)
-          }
-          guard payload.count <= 65527 else {
-            ctx.postCompletion(
-              port: port, key: key, error: syscallStatus(1, 6), result0: 0, result1: 0, aux: 0)
-            return true
-          }
           let failure = worker.sendDatagramMore(
             koid, destination: peer.peer, destinationPort: peer.port,
-            payload: payload, hops: worker.hopLimit(koid), more: flags & 2 != 0, at: worker.clock,
-            departure: departure)
+            payloadBytes: payloadBytes, hops: worker.hopLimit(koid), more: flags & 2 != 0,
+            at: worker.clock, departure: departure
+          ) { writer in
+            for span in spans where span.length > 0 {
+              guard ctx.copyInPacket(address: span.address, bytes: span.length, into: &writer)
+              else { return false }
+            }
+            return true
+          }
           if let failure {
             let code: UInt32 = failure == .denied ? 4 : 1
             ctx.postCompletion(
               port: port, key: key, error: syscallStatus(code, 6), result0: 0, result1: 0, aux: 0)
           } else {
             ctx.postCompletion(
-              port: port, key: key, error: 0, result0: UInt64(payload.count), result1: 0, aux: 0)
+              port: port, key: key, error: 0, result0: UInt64(payloadBytes), result1: 0, aux: 0)
           }
           return true
         }))
@@ -628,7 +645,6 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       guard case .stream? = worker.binding(of: koid) else { return endpointCallError(23) }
       // A stream's departure times are its congestion control's (§21.5).
       guard flags & Self.transmitTimeFlag == 0 else { return endpointCallError(10) }
-      let spans = allSpans
       if total == 0 {
         // an all-empty vector owns zero bytes trivially.
         ctx.postCompletion(port: port, key: key, error: 0, result0: 0, result1: 0, aux: 0)
@@ -639,7 +655,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       // contract (caller memory valid and unmodified until completion) is
       // exercised for real: a fault or tear mid-operation surfaces as an
       // error completion, exactly like a pin invalidation would.
-      let box = SendSpans(spans: spans)
+      let box = SendSpanCursor(vectorStore)
       // Sends of large buffers transmit from the caller's pages (§21.2): a
       // span at or above the threshold is handed to the stream as a range,
       // and the operation completes once the peer acknowledged every byte,
@@ -654,7 +670,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
           ctx.postCompletion(
             port: port, key: key, error: syscallStatus(26, 6), result0: 0, result1: 0, aux: 0)
         }, poll: { now in
-        while let span = box.spans.first {
+        while let span = box.first() {
           if canReference, span.length >= worker.streamReferenceThreshold {
             let base = span.address
             let slot = ReferencedStreamToken()
@@ -676,7 +692,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
             if let token {
               slot.token = token
               if !slot.finished { referenced.outstanding.insert(token) }
-              box.spans.removeFirst()
+              box.removeFirst()
               continue
             }
           }
@@ -688,14 +704,14 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
           let n = worker.writeStream(koid, bytes[...], at: now, drain: false)
           if n == 0 { break }
           if n == span.length {
-            box.spans.removeFirst()
+            box.removeFirst()
           } else {
-            box.spans[0] = (span.address + UInt64(n), span.length - n)
+            box.consume(n)
             break
           }
         }
         _ = worker.serviceStream(koid, at: now)
-        if box.spans.isEmpty, referenced.outstanding.isEmpty, !referenced.abandoned {
+        if box.finished(), referenced.outstanding.isEmpty, !referenced.abandoned {
           ctx.postCompletion(port: port, key: key, error: 0, result0: total, result1: 0, aux: 0)
           return true
         }
@@ -713,7 +729,7 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
             port: port, key: key, error: syscallStatus(code, 6), result0: 0, result1: 0, aux: 0)
           return true
         }
-        if box.spans.isEmpty { return false }
+        if box.finished() { return false }
         switch worker.streamState(koid) {
         case .reset, .timedOut:
           ctx.postCompletion(port: port, key: key, error: syscallStatus(61, 6), result0: 0, result1: 0, aux: 0)
@@ -744,24 +760,29 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     let count = words[2], flags = words[3]
     guard count >= 1, count <= 64, flags & ~3 == 0 else { return endpointCallError(1) }
     guard count <= UInt64(Int.max / bufferEntryBytes),
-      let vector = context.copyIn(address: words[1], bytes: Int(count) * bufferEntryBytes)
+      let vector = context.copyIn(address: words[1], bytes: Int(count) * bufferEntryBytes),
+      let vectorStore = EndpointVectorTableStore(capacity: Int(count))
     else { return endpointCallError(1) }
-    guard let spans = decodeBufferVector(vector, count: Int(count)) else { return endpointCallError(1) }
+    var decodedVector = false
+    vector.withUnsafeBytes { encoded in
+      decodedVector = vectorStore.table.decode(PacketBytes(encoded), count: Int(count))
+    }
+    guard decodedVector else { return endpointCallError(1) }
     let peek = flags & 1 != 0, waitAll = flags & 2 != 0
-    let capacity = spans.reduce(0) { $0 + $1.length }
+    let capacity = Int(vectorStore.table.bytes)
     let ctx = context
     let worker = ctx.worker
     let port = words[4], key = words[5]
     return withEndpoint(words[0], need: 4) { koid in
       if case .datagram? = worker.binding(of: koid) {
         Self.submitDatagramReceive(
-          context: ctx, worker: worker, koid: koid, spans: spans, sourceOut: nil,
+          context: ctx, worker: worker, koid: koid, vectorStore: vectorStore, sourceOut: nil,
           port: port, key: key, peek: peek)
         return CallResult()
       }
       if case .raw? = worker.binding(of: koid) {
         Self.submitRawReceive(
-          context: ctx, worker: worker, koid: koid, spans: spans, sourceOut: nil,
+          context: ctx, worker: worker, koid: koid, vectorStore: vectorStore, sourceOut: nil,
           port: port, key: key, peek: peek)
         return CallResult()
       }
@@ -799,7 +820,9 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
         // scatter into the vector in order, skipping zero-length spans.
         var offset = 0
         var copied = true
-        for span in spans where span.length > 0 && offset < bytes.count {
+        var entries = vectorStore.table.cursor
+        while offset < bytes.count, let span = entries.next() {
+          guard span.length > 0 else { continue }
           let n = min(span.length, bytes.count - offset)
           if !ctx.copyOut(address: span.address, bytes: Array(bytes[offset..<offset + n])) {
             copied = false
@@ -943,10 +966,10 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
   /// copies the oldest queued unit and reports truncation like a datagram.
   private static func submitRawReceive(
     context ctx: C, worker: NetWorker, koid: UInt64,
-    spans: [(address: UInt64, length: Int)], sourceOut: UInt64?, port: UInt64, key: UInt64,
+    vectorStore: EndpointVectorTableStore, sourceOut: UInt64?, port: UInt64, key: UInt64,
     peek: Bool
   ) {
-    let capacity = spans.reduce(0) { $0 + $1.length }
+    let capacity = Int(vectorStore.table.bytes)
     worker.submit(NetWorker.Operation(endpoint: koid, port: port, key: key, cancel: {
         ctx.postCompletion(
           port: port, key: key, error: syscallStatus(26, 6), result0: 0, result1: 0, aux: 0)
@@ -960,7 +983,9 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       else { return false }
       let transferred = min(capacity, message.bytes.count)
       var offset = 0
-      for span in spans where span.length > 0 && offset < transferred {
+      var entries = vectorStore.table.cursor
+      while offset < transferred, let span = entries.next() {
+        guard span.length > 0 else { continue }
         let n = min(span.length, transferred - offset)
         guard ctx.copyOutSlice(
           address: span.address, bytes: message.bytes[offset..<offset + n])
@@ -995,10 +1020,10 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
   /// queued datagrams keep the copy path so old input is never bypassed.
   private static func submitDatagramReceive(
     context ctx: C, worker: NetWorker, koid: UInt64,
-    spans: [(address: UInt64, length: Int)], sourceOut: UInt64?, port: UInt64, key: UInt64,
+    vectorStore: EndpointVectorTableStore, sourceOut: UInt64?, port: UInt64, key: UInt64,
     peek: Bool
   ) {
-    let capacity = spans.reduce(0) { $0 + $1.length }
+    let capacity = Int(vectorStore.table.bytes)
     func writeSource(_ bytes: [UInt8], port sourcePort: UInt16) {
       guard let sourceOut else { return }
       let surfaceBytes = worker.surfaceNetAddress(bytes, for: koid)
@@ -1011,7 +1036,9 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     }
     let writePayload: (PacketBytes) -> Bool = { payload in
       var offset = 0
-      for span in spans where span.length > 0 && offset < payload.count {
+      var entries = vectorStore.table.cursor
+      while offset < payload.count, let span = entries.next() {
+        guard span.length > 0 else { continue }
         let n = min(span.length, payload.count - offset)
         guard let part = payload.slice(offset, n),
           ctx.copyOutPacket(address: span.address, bytes: part)
@@ -1077,7 +1104,9 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       guard let message else { return false }
       let transferred = min(capacity, message.bytes.count)
       var offset = 0
-      for span in spans where span.length > 0 && offset < transferred {
+      var entries = vectorStore.table.cursor
+      while offset < transferred, let span = entries.next() {
+        guard span.length > 0 else { continue }
         let n = min(span.length, transferred - offset)
         guard ctx.copyOut(
           address: span.address, bytes: Array(message.bytes[offset..<offset + n]))
@@ -1107,8 +1136,13 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     guard count >= 1, count <= 64, flags & ~3 == 0 else { return endpointCallError(1) }
     guard count <= UInt64(Int.max / bufferEntryBytes),
       let vector = context.copyIn(address: words[1], bytes: Int(count) * bufferEntryBytes),
-      let spans = decodeBufferVector(vector, count: Int(count))
+      let vectorStore = EndpointVectorTableStore(capacity: Int(count))
     else { return endpointCallError(1) }
+    var decodedVector = false
+    vector.withUnsafeBytes { encoded in
+      decodedVector = vectorStore.table.decode(PacketBytes(encoded), count: Int(count))
+    }
+    guard decodedVector else { return endpointCallError(1) }
     let peek = flags & 1 != 0
     let ctx = context
     let worker = ctx.worker
@@ -1116,14 +1150,14 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     return withEndpoint(words[0], need: 4) { koid in
       if case .raw? = worker.binding(of: koid) {
         Self.submitRawReceive(
-          context: ctx, worker: worker, koid: koid, spans: spans, sourceOut: sourceOut,
-          port: port, key: key, peek: peek)
+          context: ctx, worker: worker, koid: koid, vectorStore: vectorStore,
+          sourceOut: sourceOut, port: port, key: key, peek: peek)
         return CallResult()
       }
       guard case .datagram? = worker.binding(of: koid) else { return endpointCallError(23) }
       Self.submitDatagramReceive(
-        context: ctx, worker: worker, koid: koid, spans: spans, sourceOut: sourceOut,
-        port: port, key: key, peek: peek)
+        context: ctx, worker: worker, koid: koid, vectorStore: vectorStore,
+        sourceOut: sourceOut, port: port, key: key, peek: peek)
       return CallResult()
     }
   }
@@ -1258,6 +1292,22 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
     guard count <= UInt64(Int.max / 56),
       let records = context.copyIn(address: words[1], bytes: Int(count) * 56)
     else { return endpointCallError(1) }
+    // First size one fixed table for every message vector, then admit each
+    // vector into its own contiguous entry range. Validation is per message
+    // exactly as the singular receive path: the table is a container, not
+    // an artificial concatenation subject to one datagram's byte limit.
+    var totalVectorEntries = 0
+    for i in 0..<Int(count) {
+      let base = i * 56
+      let vectorCount = UInt64(records[base + 8]) | UInt64(records[base + 9]) << 8
+        | UInt64(records[base + 10]) << 16 | UInt64(records[base + 11]) << 24
+      guard vectorCount >= 1, vectorCount <= 64,
+        vectorCount <= UInt64(EndpointVectorTable.capacityLimit - totalVectorEntries)
+      else { return endpointCallError(1) }
+      totalVectorEntries += Int(vectorCount)
+    }
+    guard let vectorStore = EndpointVectorTableStore(capacity: totalVectorEntries)
+    else { return endpointCallError(1) }
     var slots: [ManyInbox] = []
     for i in 0..<Int(count) {
       let base = i * 56
@@ -1266,12 +1316,28 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       let vectorCount = UInt64(records[base + 8]) | UInt64(records[base + 9]) << 8
         | UInt64(records[base + 10]) << 16 | UInt64(records[base + 11]) << 24
       guard vectorCount >= 1, vectorCount <= 64,
-        let vector = context.copyIn(address: buffersPtr, bytes: Int(vectorCount) * bufferEntryBytes),
-        let spans = decodeBufferVector(vector, count: Int(vectorCount))
+        let vector = context.copyIn(address: buffersPtr, bytes: Int(vectorCount) * bufferEntryBytes)
       else { return endpointCallError(1) }
+      let vectorStart = vectorStore.table.count
+      var appendedVector = false
+      vector.withUnsafeBytes { encoded in
+        appendedVector = vectorStore.table.appendEncoded(
+          PacketBytes(encoded), count: Int(vectorCount))
+      }
+      guard appendedVector else { return endpointCallError(1) }
+      var capacity = 0
+      var entryIndex = vectorStart
+      while entryIndex < vectorStore.table.count {
+        guard let entry = vectorStore.table.entry(at: entryIndex) else {
+          return endpointCallError(1)
+        }
+        capacity += entry.length
+        entryIndex += 1
+      }
       slots.append(
         ManyInbox(
-          spans: spans, capacity: spans.reduce(0) { $0 + $1.length }, recordOffset: base))
+          vectorStart: vectorStart, vectorCount: Int(vectorCount), capacity: capacity,
+          recordOffset: base))
     }
     let peek = flags & 1 != 0
     let ctx = context
@@ -1294,7 +1360,13 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
             else { break }
             let transferred = min(slot.capacity, message.bytes.count)
             var offset = 0
-            for span in slot.spans where span.length > 0 && offset < transferred {
+            var entryIndex = slot.vectorStart
+            let entryEnd = slot.vectorStart + slot.vectorCount
+            while offset < transferred, entryIndex < entryEnd,
+              let span = vectorStore.table.entry(at: entryIndex)
+            {
+              entryIndex += 1
+              guard span.length > 0 else { continue }
               let n = min(span.length, transferred - offset)
               guard ctx.copyOutSlice(
                 address: span.address, bytes: message.bytes[offset..<offset + n])
@@ -1346,7 +1418,13 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
           else { break }
           let transferred = min(slot.capacity, message.bytes.count)
           var offset = 0
-          for span in slot.spans where span.length > 0 && offset < transferred {
+          var entryIndex = slot.vectorStart
+          let entryEnd = slot.vectorStart + slot.vectorCount
+          while offset < transferred, entryIndex < entryEnd,
+            let span = vectorStore.table.entry(at: entryIndex)
+          {
+            entryIndex += 1
+            guard span.length > 0 else { continue }
             let n = min(span.length, transferred - offset)
             guard ctx.copyOut(
               address: span.address, bytes: Array(message.bytes[offset..<offset + n]))
@@ -1688,12 +1766,9 @@ private struct ManyOutgoing {
   let departure: UInt64
 }
 private struct ManyInbox {
-  let spans: [(address: UInt64, length: Int)], capacity: Int, recordOffset: Int
+  let vectorStart: Int, vectorCount: Int, capacity: Int, recordOffset: Int
 }
 
-/// In-flight send spans: the poll closure is escaping, so the unconsumed
-/// vector suffix lives in a box it can mutate across passes. The operation
-/// holds references, not bytes — the pin-path shape.
 /// Referenced ranges of one stream send that the stream still holds.
 final class ReferencedStreamSends {
   var outstanding: Set<UInt64> = []
@@ -1707,10 +1782,81 @@ final class ReferencedStreamToken {
   var finished = false
 }
 
-final class SendSpans {
-  var spans: [(address: UInt64, length: Int)]
-  init(spans: [(address: UInt64, length: Int)]) {
-    self.spans = spans.filter { $0.length > 0 }
+/// Hosted backing storage for one fixed endpoint vector table. Operation
+/// closures retain this object so the unowned table words remain valid for
+/// exactly as long as the operation can poll or cancel.
+private final class EndpointVectorTableStore {
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let table: EndpointVectorTable
+
+  init?(capacity: Int) {
+    guard let needed = EndpointVectorTable.storageWords(capacity: capacity) else { return nil }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    guard let table = EndpointVectorTable(formatting: words, capacity: capacity) else {
+      words.deallocate()
+      return nil
+    }
+    self.words = words
+    self.table = table
+  }
+
+  deinit { words.deallocate() }
+}
+
+/// In-flight position in one fixed stream-send vector. The escaping poll
+/// closure mutates this box across passes while the table itself remains
+/// immutable; empty spans collapse exactly as the former filtered array did,
+/// and partial writes advance a byte offset inside the first nonempty span.
+/// Retaining the store is part of the memory contract: the table words are
+/// unowned storage, not an owner.
+private final class SendSpanCursor {
+  private let vectorStore: EndpointVectorTableStore
+  private var index = 0
+  private var consumed = 0
+
+  init(_ vectorStore: EndpointVectorTableStore) { self.vectorStore = vectorStore }
+
+  /// Skip empty spans and positions made empty by a completed partial
+  /// write. `consumed` can equal the current span length only transiently
+  /// inside `consume`; every public inquiry normalizes that position first.
+  private func normalize() {
+    while let span = vectorStore.table.entry(at: index), consumed == span.length {
+      index += 1
+      consumed = 0
+    }
+  }
+
+  /// The first unwritten span with `consumed` already applied, or nil when
+  /// the operation owns no more bytes.
+  func first() -> (address: UInt64, length: Int)? {
+    normalize()
+    guard let span = vectorStore.table.entry(at: index) else { return nil }
+    return (span.address + UInt64(consumed), span.length - consumed)
+  }
+
+  /// Drop the first span after it was accepted completely.
+  func removeFirst() {
+    normalize()
+    guard vectorStore.table.entry(at: index) != nil else { return }
+    index += 1
+    consumed = 0
+    normalize()
+  }
+
+  /// Consume `bytes` of the first span after a partial stream write.
+  func consume(_ bytes: Int) {
+    normalize()
+    guard let span = vectorStore.table.entry(at: index),
+      bytes >= 0, bytes < span.length - consumed
+    else { preconditionFailure() }
+    consumed += bytes
+    normalize()
+  }
+
+  /// True when every nonempty vector byte has been consumed.
+  func finished() -> Bool {
+    normalize()
+    return vectorStore.table.entry(at: index) == nil
   }
 }
 

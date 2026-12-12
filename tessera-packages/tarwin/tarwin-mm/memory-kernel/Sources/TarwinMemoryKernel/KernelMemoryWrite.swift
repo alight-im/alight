@@ -35,6 +35,11 @@ extension KernelMemorySpace {
   /// unlike the chunked caller path, which can leave earlier chunks copied,
   /// the composition write is one pre-pass over the whole range followed by
   /// one object write, so revocation refusal never observes partial content.
+  /// Backing materialized or restored by the write is first touch by the
+  /// thread executing this composition operation: when firmware topology is
+  /// installed, the machine's current processor chooses its memory node for
+  /// exactly this serialized write, as it already does for the caller-backed
+  /// `Memory.write` path.
   ///
   /// The result is nil when the caller is not a thread that may sleep and
   /// false for every refusal — a range outside the object, a page that
@@ -80,9 +85,14 @@ extension KernelMemorySpace {
           page += 1
         }
       }
+      let allocationNode = unsafe firstTouchAllocationNode(  // Invariant: as for the function; topology is immutable composition state read under the memory lock.
+        of: machine, in: space.pointee.memory.objects)
       // Invariant: as for the function; the write is of the composition's
-      // own live state under the memory lock.
-      return unsafe space.pointee.memory.writeObject(object, offset: offset, from: input)
+      // own live state under the memory lock, and the first-touch node hint
+      // is installed only for this serialized backing mutation.
+      return unsafe space.pointee.memory.objects.withAllocationNode(allocationNode) {
+        unsafe space.pointee.memory.writeObject(object, offset: offset, from: input)  // Invariant: as above; the write is of live object state under the memory lock.
+      }
     }
     // Restoration or copy-on-write separation inside the composition write
     // is backing allocation even when the write itself later refuses. Sample

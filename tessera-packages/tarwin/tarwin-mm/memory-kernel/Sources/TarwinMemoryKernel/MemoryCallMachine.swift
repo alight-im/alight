@@ -156,6 +156,21 @@ extension MemoryCallMachine {
   public func memoryFootprintChanged(slot: Int, addressSpace: UInt64, bytes: UInt64) {}
 }
 
+/// The memory node in which backing first touched through `machine` should
+/// be placed, or nil when the machine cannot name the executing processor or
+/// firmware installed no topology for it. The caller supplies `objects`
+/// inside memory serialization. The topology lookup itself is of immutable
+/// validated firmware state; callers install the answer only for the one
+/// backing-mutation operation it describes, so migration afterwards is
+/// ordinary NUMA motion rather than a stale shared placement hint.
+@_semantics("tarwin.context.any")
+func firstTouchAllocationNode<M: MemoryCallMachine>(
+  of machine: M, in objects: borrowing MemoryObjectSpace
+) -> Int? {
+  guard let cpu = machine.currentCPU() else { return nil }
+  return objects.allocationNode(forCPU: cpu)
+}
+
 /// Sample the machine's wired pressure object after one composition-owned
 /// memory mutation edge. This helper keeps the direct loader/mapping paths on
 /// exactly the same serialized threshold baseline as Memory calls without

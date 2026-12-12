@@ -88,7 +88,7 @@ extension KernelMemorySpace {
     translations: T,
     director: UnsafePointer<VirtFaultDirector>? = nil,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool,
-    pressure: UnsafePointer<KernelMemoryPressure<MemoryLock>>? = nil
+    pressure: UnsafePointer<KernelMemoryPressure<Lock>>? = nil
   ) -> KernelMemoryDevicePinResult {
     guard pageRange.lowerBound >= 0, pageRange.lowerBound < pageRange.upperBound,
       output.count == pageRange.upperBound - pageRange.lowerBound

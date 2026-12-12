@@ -6,10 +6,10 @@
 // plus exact fast-retransmit loss evidence, exactly attributed ICMP error
 // evidence, RFC 1191 path-MTU resegmentation of the connection's output,
 // RFC 5961 challenge-acknowledgement hardening, RFC 6298 round-trip
-// measurement with Karn's retransmission exclusion, the RFC's SYN-loss
-// reinitialization rule and canonical refusal of wire forms the endpoint did
-// not negotiate. The network stack of the
-// stopped kernel is never touched.
+// measurement with Karn's retransmission exclusion, a bounded retransmission
+// timeout ceiling, the RFC's SYN-loss reinitialization rule and canonical
+// refusal of wire forms the endpoint did not negotiate. The network stack of
+// the stopped kernel is never touched.
 
 public struct DebugNetworkConfiguration: Sendable, Equatable {
   /// The endpoint's only station identity. It must be a nonzero unicast MAC
@@ -42,6 +42,17 @@ public struct DebugNetworkConfiguration: Sendable, Equatable {
   /// advances, so the composition supplies it; zero means the measured
   /// variance term alone guards against underestimation.
   public let retransmitGranularityNanoseconds: UInt64
+  /// Upper bound of every actual retransmission deadline interval after
+  /// round-trip measurement or rule 5.7 selection and after binary backoff.
+  /// RFC 6298 permits a maximum only when it is at least 60 seconds; the
+  /// default is exactly that least standard ceiling, and a nonzero smaller
+  /// composition value is raised to 60 seconds rather than making recovery
+  /// more aggressive than the standard allows. Zero is an explicit
+  /// composition opt-out meaning no maximum. The measured lower bound
+  /// remains safety evidence when the two compose inconsistently: a maximum
+  /// below that floor is raised to the floor rather than causing spurious
+  /// retransmission.
+  public let retransmitMaximumNanoseconds: UInt64
   /// Minimum interval between emitted ICMP destination-unreachable errors.
   /// The first validated error is emitted immediately; zero deliberately
   /// disables rate limiting. Echo replies are mandatory host service, not
@@ -65,6 +76,7 @@ public struct DebugNetworkConfiguration: Sendable, Equatable {
     initialSequence: UInt32, retransmitNanoseconds: UInt64 = 200_000_000,
     retransmitMinimumNanoseconds: UInt64 = 0,
     retransmitGranularityNanoseconds: UInt64 = 0,
+    retransmitMaximumNanoseconds: UInt64 = 60_000_000_000,
     icmpErrorNanoseconds: UInt64 = 1_000_000_000,
     fragmentReassemblyNanoseconds: UInt64 = 15_000_000_000,
     challengeAckNanoseconds: UInt64 = 5_000_000_000,
@@ -77,6 +89,7 @@ public struct DebugNetworkConfiguration: Sendable, Equatable {
     self.retransmitNanoseconds = retransmitNanoseconds
     self.retransmitMinimumNanoseconds = retransmitMinimumNanoseconds
     self.retransmitGranularityNanoseconds = retransmitGranularityNanoseconds
+    self.retransmitMaximumNanoseconds = retransmitMaximumNanoseconds
     self.icmpErrorNanoseconds = icmpErrorNanoseconds
     self.fragmentReassemblyNanoseconds = fragmentReassemblyNanoseconds
     self.challengeAckNanoseconds = challengeAckNanoseconds
@@ -301,6 +314,11 @@ public struct DebugNetworkEndpoint: ~Copyable {
   private static let maximumFrameBytes: UInt64 = 1514
   private static let tcpHeaderAndIPv4AndEthernetBytes: UInt64 = 14 + 20 + 20
   private static let maximumRetries: UInt64 = 8
+  /// RFC 6298 rule 2.5 permits an RTO maximum only when it is at least this
+  /// large. Zero configuration means no maximum; every nonzero maximum is
+  /// normalized upward to this floor before use.
+  private static let minimumRetransmissionMaximumNanoseconds: UInt64 =
+    60_000_000_000
   /// RFC 6298 rule 5.7's reinitialized timeout after loss of the handshake
   /// synchronizer when the pre-loss timeout was shorter than three seconds.
   private static let synLossRetransmissionNanoseconds: UInt64 = 3_000_000_000
@@ -2026,10 +2044,13 @@ public struct DebugNetworkEndpoint: ~Copyable {
   /// transmission as its reinitialization point, so the still-unacknowledged
   /// synchronizer itself continues backing off from the pre-loss base. Each
   /// timer-driven emission doubles the next interval, while the
-  /// eight-generation cap keeps the
-  /// exponent itself bounded. Saturating doubling makes even an
-  /// extreme composition value total rather than wrapping into immediate
-  /// retransmission.
+  /// eight-generation cap keeps the exponent itself bounded. Saturating
+  /// doubling makes even an extreme composition value total rather than
+  /// wrapping into immediate retransmission. The composition ceiling is the
+  /// last arithmetic step, so it bounds the backed-off interval rather than
+  /// merely the unexpired base; a nonzero ceiling below the measured floor is
+  /// raised to that floor because underestimating round-trip time is the
+  /// unsafe direction.
   private func retransmissionInterval() -> UInt64 {
     var interval: UInt64
     if rttMeasured {
@@ -2041,11 +2062,23 @@ public struct DebugNetworkEndpoint: ~Copyable {
     }
     var doublings = inFlightBackoff
     while doublings != 0 {
-      if interval > UInt64.max / 2 { return UInt64.max }
-      interval *= 2
-      doublings -= 1
+      if interval > UInt64.max / 2 {
+        interval = UInt64.max
+        doublings = 0
+      } else {
+        interval *= 2
+        doublings -= 1
+      }
     }
-    return interval
+    let configuredCeiling = configuration.retransmitMaximumNanoseconds
+    guard configuredCeiling != 0 else { return interval }
+    let ceiling = max(configuredCeiling, Self.minimumRetransmissionMaximumNanoseconds)
+    guard interval > ceiling else { return interval }
+    guard rttMeasured else { return ceiling }
+    let floor = configuration.retransmitMinimumNanoseconds == 0
+      ? configuration.retransmitNanoseconds
+      : configuration.retransmitMinimumNanoseconds
+    return max(floor, ceiling)
   }
 
   private mutating func emitStoredFrame(

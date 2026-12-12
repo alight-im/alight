@@ -319,6 +319,63 @@ final class PressureTests: XCTestCase {
     XCTAssertNotNil(host.translation(client.process, base + UInt64(7) * Host.pageSize))
   }
 
+  /// A waiting fault that carries no explicit node uses the machine's
+  /// current CPU as its first-touch evidence. This is what lets a trap entry
+  /// pass only the machine it already knows while memory placement still
+  /// follows the faulting processor's firmware node.
+  func testWaitingFaultDerivesFirstTouchNodeFromTheMachineCPU() {
+    let host = Host(pages: 32, twoMemoryNodes: true)
+    let pressure = Pressure(host)
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
+    guard let map = client.process.pointee.initialMap else { return XCTFail("client has no address space") }
+
+    let disposition = host.memory.pointee.pageFaultWaitingForMemory(
+      PageFault(address: base, access: .write, origin: .user, cause: .translation),
+      in: map, translations: host.translations,
+      pressure: pressure.pressurePointer, host: host.machine(cpu: 7)
+    ) { device, pasid, base, size in
+      host.machine().invalidateDeviceTranslations(device: device, pasid: pasid, base: base, size: size)
+    }
+
+    XCTAssertEqual(disposition, .resume)
+    guard let leaf = host.translation(client.process, base) else {
+      return XCTFail("the waiting fault did not publish the page")
+    }
+    let frame = Int((leaf.physical - Host.frameBase) / Host.pageSize)
+    XCTAssertEqual(host.composition.pointee.objects.frameMemoryNode(frame), 1)
+  }
+
+  /// The directed waiting entry passes the same per-retry machine-CPU
+  /// evidence into the production fault director rather than requiring the
+  /// trap caller to precompute a memory node.
+  func testDirectedWaitingFaultDerivesFirstTouchNodeFromTheMachineCPU() {
+    let host = Host(pages: 32, twoMemoryNodes: true)
+    let pressure = Pressure(host)
+    let fixture = DirectedFixture()
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
+    guard let map = client.process.pointee.initialMap else { return XCTFail("client has no address space") }
+
+    let disposition = host.memory.pointee.directedPageFaultWaitingForMemory(
+      PageFault(address: base, access: .write, origin: .user, cause: .translation),
+      in: map, translations: host.translations,
+      director: fixture.director.pointee,
+      pressure: pressure.pressurePointer, host: host.machine(cpu: 7)
+    ) { device, pasid, base, size in
+      host.machine().invalidateDeviceTranslations(device: device, pasid: pasid, base: base, size: size)
+    }
+
+    XCTAssertEqual(disposition, .resume)
+    guard let leaf = host.translation(client.process, base) else {
+      return XCTFail("the directed waiting fault did not publish the page")
+    }
+    let frame = Int((leaf.physical - Host.frameBase) / Host.pageSize)
+    XCTAssertEqual(host.composition.pointee.objects.frameMemoryNode(frame), 1)
+  }
+
   func testCompositionWriteObservationKicksExactlyWhenBackingAllocationCrossesAPressureBoundary() {
     let host = Host()
     let pressure = Pressure(host, warning: 24, critical: 8, relief: 0)

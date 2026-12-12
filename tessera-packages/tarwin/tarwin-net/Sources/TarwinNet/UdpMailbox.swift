@@ -265,6 +265,34 @@ public struct UdpMailboxCore: ~Copyable {
     cork.append(chunk, destination: destination, port: port, in: corkStorage) == .held
   }
 
+  /// Append exactly `payloadBytes` of one datagram as fragments written by
+  /// `write`. Admission is decided before the first byte copies, so a
+  /// destination change, UDP overflow or fixed-memory exhaustion cannot
+  /// leave a partial application message in the cork.
+  @discardableResult
+  public mutating func appendCork(
+    destination: NetAddress, port: UInt16, payloadBytes: Int,
+    write: (inout PacketWriter) -> Void
+  ) -> Bool {
+    cork.append(
+      payloadBytes: payloadBytes, destination: destination, port: port, in: corkStorage,
+      write: write) == .held
+  }
+
+  /// Append exactly `payloadBytes` copied synchronously by `write`,
+  /// preserving the exact failure outcome. `.writeFailed` means admission
+  /// had room but the copy did not supply the whole fragment; in every
+  /// outcome other than `.held` the cork's committed state is unchanged.
+  @discardableResult
+  public mutating func appendCorkIfWritten(
+    destination: NetAddress, port: UInt16, payloadBytes: Int,
+    write: (inout PacketWriter) -> Bool
+  ) -> DatagramCork.Append {
+    cork.appendIfWritten(
+      payloadBytes: payloadBytes, destination: destination, port: port, in: corkStorage,
+      write: write)
+  }
+
   /// The corked payload in the mailbox's fixed cork storage. The view
   /// stands until the next cork mutation.
   public func corkPayload() -> PacketBytes? {

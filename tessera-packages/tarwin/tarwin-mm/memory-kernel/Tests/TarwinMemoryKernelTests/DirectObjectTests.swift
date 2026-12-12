@@ -28,12 +28,14 @@ final class DirectObjectTests: XCTestCase {
   }
 
   private func read(
-    _ host: Host, _ object: MemoryObjectHandle, offset: Int = 0, count: Int
+    _ host: Host, _ object: MemoryObjectHandle, offset: Int = 0, count: Int,
+    cpu: Int = 0
   ) -> [UInt8]? {
     var output = [UInt8](repeating: 0, count: count)
     let done = output.withUnsafeMutableBytes { buffer in
       KernelMemorySpace<HostLock>.readObject(
-        UnsafePointer(host.memory), object: object, offset: offset, into: buffer)
+        UnsafePointer(host.memory), object: object, offset: offset, into: buffer,
+        machine: host.machine(cpu: cpu))
     }
     guard done == true else { return nil }
     return output
@@ -258,6 +260,32 @@ final class DirectObjectTests: XCTestCase {
     XCTAssertTrue(
       compressResidentObject(host, object), "reclamation exhausted before compressing the object")
     XCTAssertEqual(read(host, object, count: 128), input)
+  }
+
+  /// Restoration through a composition read is first touch by the processor
+  /// executing that read. The original allocation can belong to another node;
+  /// compression releases it, and the restoring read chooses the node its own
+  /// machine CPU maps to rather than resurrecting the old placement.
+  func testReadObjectRestoresCompressedBackingInTheCurrentProcessorsMemoryNode() {
+    let host = Host(
+      objects: 1, pages: 32, pagesPerObject: 1, compressedSlots: 4,
+      twoMemoryNodes: true)
+    guard let object = create(host, pages: 1) else {
+      return XCTFail("object creation refused")
+    }
+    let input = [UInt8](repeating: 0x63, count: 128)
+    XCTAssertEqual(write(host, object, bytes: input), true)
+    XCTAssertTrue(
+      compressResidentObject(host, object), "reclamation exhausted before compressing the object")
+
+    XCTAssertEqual(read(host, object, count: 128, cpu: 7), input)
+
+    guard case .frame(let frame)? = host.composition.pointee.objects.translationFrame(
+      object, page: 0)?.location
+    else {
+      return XCTFail("the composition read did not restore a frame")
+    }
+    XCTAssertEqual(host.composition.pointee.objects.frameMemoryNode(frame), 1)
   }
 
   /// Rollback destruction is backing-aware: compressed storage leaves with

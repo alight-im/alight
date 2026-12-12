@@ -135,37 +135,51 @@ extension KernelMemorySpace {
   /// authority they gate, and no user memory to copy through because the
   /// destination is already the kernel's. Compressed, swapped and unrestored
   /// file backing is brought back through the composition's backing
-  /// providers before the copy; demand-zero holes read as zero. A refusal
-  /// copies nothing, though backing restoration before it may already have
-  /// changed residency exactly as fault restoration can.
+  /// providers before the copy; demand-zero holes read as zero. Restoration
+  /// is first touch by the thread executing this composition operation: when
+  /// firmware topology is installed, the machine's current processor chooses
+  /// its memory node for exactly this serialized read. A refusal copies
+  /// nothing, though backing restoration before it may already have changed
+  /// residency exactly as fault restoration can.
   ///
-  /// When `pressure` is present, the completed serialized read attempt is
-  /// sampled for a free-memory threshold crossing before this function
-  /// returns, because restoration is backing allocation even when a later
-  /// refusal copies nothing.
+  /// When `pressure` is present, or the machine carries the composition's
+  /// pressure object, the completed serialized read attempt is sampled for a
+  /// free-memory threshold crossing before this function returns, because
+  /// restoration is backing allocation even when a later refusal copies
+  /// nothing.
   ///
   /// The result is nil when the caller is not a thread that may sleep and
   /// false when the range is outside the object or backing restoration
   /// refuses. True means exactly the output bytes were written.
   // Invariant: `space` is the pinned memory space, the caller's promise, as
   // for `settle`; `output` is the caller's storage, valid for its count for
-  // the duration of the call; a non-nil `pressure` is pinned for the kernel
-  // lifetime by the composition.
+  // the duration of the call; `machine` is composition-pinned for the kernel
+  // lifetime by its own contract; a non-nil `pressure` is pinned for the
+  // kernel lifetime by the composition.
   @_semantics("tarwin.context.sleepable")
-  public static func readObject(
-    _ space: UnsafePointer<KernelMemorySpace<Lock>>,
+  public static func readObject<M: MemoryCallMachine>(
+    _ space: UnsafePointer<KernelMemorySpace<M.MemoryLock>>,
     object: MemoryObjectHandle, offset: Int, into output: UnsafeMutableRawBufferPointer,
-    pressure: UnsafePointer<KernelMemoryPressure<Lock>>? = nil
+    machine: M, pressure: UnsafePointer<KernelMemoryPressure<M.MemoryLock>>? = nil
   ) -> Bool? {
     let read: Bool? = unsafe space.pointee.serialized {
+      let allocationNode = unsafe firstTouchAllocationNode(  // Invariant: as for the function; topology is immutable composition state read under the memory lock.
+        of: machine, in: space.pointee.memory.objects)
       // Invariant: as for the function; the read is of the composition's
-      // own live state under the memory lock.
-      unsafe space.pointee.memory.readObject(object, offset: offset, into: output)
+      // own live state under the memory lock, and the first-touch node hint
+      // is installed only for this serialized backing restoration.
+      return unsafe space.pointee.memory.objects.withAllocationNode(allocationNode) {
+        unsafe space.pointee.memory.readObject(object, offset: offset, into: output)
+      }
     }
     // Restoration allocates ordinary backing even when a later byte-range
     // refusal makes the read itself false.
-    if read != nil, let pressure {
-      _ = unsafe pressure.pointee.sampleFreeMemory()  // Invariant: as for `createObject`.
+    if read != nil {
+      if let pressure {
+        _ = unsafe pressure.pointee.sampleFreeMemory()  // Invariant: as for `createObject`.
+      } else {
+        sampleFreeMemoryPressure(machine)
+      }
     }
     return read
   }

@@ -292,6 +292,76 @@ import Testing
     #expect(!neutral(amair: UInt64.max))
   }
 
+  /// Dormant system-control neutrality is exact in M and C while tolerating
+  /// preserved RES1 and feature-dependent residue in every other position.
+  @Test func aarch64DormantSystemControlNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.aarch64DormantSystemControlNeutral(sctlrEL12: 0))
+    #expect(
+      SoftRebootTrampolineEntryControl.aarch64DormantSystemControlNeutral(
+        sctlrEL12: UInt64.max & ~UInt64(0b101)))
+    #expect(
+      !SoftRebootTrampolineEntryControl.aarch64DormantSystemControlNeutral(sctlrEL12: 1))
+    #expect(
+      !SoftRebootTrampolineEntryControl.aarch64DormantSystemControlNeutral(sctlrEL12: 4))
+    #expect(
+      !SoftRebootTrampolineEntryControl.aarch64DormantSystemControlNeutral(sctlrEL12: 5))
+    #expect(
+      !SoftRebootTrampolineEntryControl.aarch64DormantSystemControlNeutral(
+        sctlrEL12: UInt64.max))
+  }
+
+  /// The stage-two overlay word is exact: one surviving index is not
+  /// neutral even while stage two is closed.
+  @Test func aarch64Stage2OverlayNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.aarch64Stage2OverlayNeutral(s2porEL1: 0))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64Stage2OverlayNeutral(s2porEL1: 1))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64Stage2OverlayNeutral(s2porEL1: UInt64.max))
+  }
+
+  /// Every extended memory-attribute word is independently observable in
+  /// both banks: one surviving MAIR2 or AMAIR2 byte is not neutral.
+  @Test func aarch64ExtendedMemoryAttributeNeutralStateIsExact() {
+    func neutral(
+      mair2: UInt64 = 0, amair2: UInt64 = 0, mair2Dormant: UInt64 = 0, amair2Dormant: UInt64 = 0
+    ) -> Bool {
+      SoftRebootTrampolineEntryControl.aarch64ExtendedMemoryAttributeNeutral(
+        mair2EL2: mair2, amair2EL2: amair2, mair2EL12: mair2Dormant, amair2EL12: amair2Dormant)
+    }
+    #expect(neutral())
+    #expect(!neutral(mair2: 1))
+    #expect(!neutral(mair2: UInt64.max))
+    #expect(!neutral(amair2: 1))
+    #expect(!neutral(amair2: 1 << 63))
+    #expect(!neutral(mair2Dormant: 1))
+    #expect(!neutral(mair2Dormant: UInt64.max))
+    #expect(!neutral(amair2Dormant: 1))
+    #expect(!neutral(amair2Dormant: 1 << 63))
+  }
+
+  /// Every word of the dormant non-host aarch64 translation tuple is
+  /// independently observable as well: a surviving root, ASID, geometry,
+  /// walk policy or memory-attribute meaning is replaced-kernel composition
+  /// even while no lower machine currently runs.
+  @Test func aarch64DormantTranslationControlNeutralStateIsExact() {
+    func neutral(
+      ttbr0: UInt64 = 0, ttbr1: UInt64 = 0, tcr: UInt64 = 0, mair: UInt64 = 0, amair: UInt64 = 0
+    ) -> Bool {
+      SoftRebootTrampolineEntryControl.aarch64DormantTranslationControlNeutral(
+        ttbr0EL12: ttbr0, ttbr1EL12: ttbr1, tcrEL12: tcr, mairEL12: mair, amairEL12: amair)
+    }
+    #expect(neutral())
+    #expect(!neutral(ttbr0: 1))
+    #expect(!neutral(ttbr0: 1 << 48))
+    #expect(!neutral(ttbr1: 1))
+    #expect(!neutral(ttbr1: 1 << 48))
+    #expect(!neutral(tcr: 1))
+    #expect(!neutral(tcr: 1 << 39))
+    #expect(!neutral(mair: 1))
+    #expect(!neutral(mair: UInt64.max))
+    #expect(!neutral(amair: 1))
+    #expect(!neutral(amair: UInt64.max))
+  }
+
   /// Memory-tag fault neutrality is exact in the live host, dormant non-host
   /// and stopped-user halves: one surviving sticky asynchronous fault bit is
   /// not neutral.
@@ -350,6 +420,25 @@ import Testing
     #expect(!neutral(s2pir: 0x7777))
     #expect(!neutral(porEL2: 0x7777))
     #expect(!neutral(porEL0: 7))
+  }
+
+  /// Dormant non-host permission-indirection and overlay policy is exact in
+  /// every implemented optional word: zero is fail-closed absence of the
+  /// replaced kernel's memory-permission composition, not an unrestricted
+  /// lower-machine policy.
+  @Test func aarch64DormantExtendedTranslationControlNeutralStateIsExact() {
+    func neutral(
+      tcr2: UInt64 = 0, pir: UInt64 = 0, pire0: UInt64 = 0, por: UInt64 = 0
+    ) -> Bool {
+      SoftRebootTrampolineEntryControl.aarch64DormantExtendedTranslationControlNeutral(
+        tcr2EL12: tcr2, pirEL12: pir, pire0EL12: pire0, porEL12: por)
+    }
+    #expect(neutral())
+    #expect(!neutral(tcr2: 1 << 1))
+    #expect(!neutral(tcr2: 1 << 3))
+    #expect(!neutral(pir: 0x7777))
+    #expect(!neutral(pire0: 0x7777))
+    #expect(!neutral(por: 0x7777))
   }
 
   /// SPE composition must be erased exactly, while PMBSR's writable low
@@ -782,14 +871,192 @@ import Testing
         amuserenrEL0: 0xffff_ffff_ffff_ffff))
   }
 
-  /// A nonzero aarch64 vector base is control over every later synchronous
-  /// exception; only the trampoline's fail-closed zero is neutral.
+  /// Memory-partitioning neutrality covers live, dormant, stopped-thread and
+  /// virtual-mapping resource composition. The implemented mapping count is
+  /// machine evidence, while entries above it remain fixed-width padding.
+  @Test func aarch64MemoryPartitioningNeutralStateIsExact() {
+    var maps = InlineArray<8, UInt64>(repeating: 0)
+    let hcrWithFourMaps = (UInt64(1) << 17) | (UInt64(3) << 18)
+    func neutral(
+      evidence: UInt64 = 1, el3: UInt64 = 0, v2: UInt64 = 0,
+      idr: UInt64 = hcrWithFourMaps,
+      mpam0: UInt64 = 0, mpam2: UInt64 = 0, mpam1Dormant: UInt64 = 0,
+      mpamsm: UInt64 = 0, hcr: UInt64 = 0, vpmv: UInt64 = 0, count: Int = 4,
+      ctl2: UInt64 = 0, ctl1: UInt64 = 0, vidcr: UInt64 = 0, vidsr: UInt64 = 0
+    ) -> Bool {
+      SoftRebootTrampolineEntryControl.aarch64MemoryPartitioningNeutral(
+        mpamEvidence: evidence, el3Evidence: el3, mpamv2Evidence: v2,
+        mpamidrEL1: idr,
+        mpam0EL1: mpam0, mpam2EL2: mpam2, mpam1EL12: mpam1Dormant,
+        mpamsmEL1: mpamsm, mpamhcrEL2: hcr, mpamvpmvEL2: vpmv,
+        vpmCount: count, mpamctl2EL2: ctl2, mpamctl1EL12: ctl1,
+        mpamvidcrEL2: vidcr, mpamvidsrEL2: vidsr, virtualPartitionMaps: maps)
+    }
+    #expect(neutral())
+    #expect(neutral(idr: hcrWithFourMaps | 0xffff | (0xff << 32)))
+    #expect(neutral(idr: 0, count: 0))
+    #expect(neutral(evidence: 0, idr: 0, count: 0))
+    #expect(!neutral(evidence: 0, idr: 0, mpam0: 1, count: 0))
+    #expect(!neutral(mpam0: 1))
+    #expect(!neutral(mpam2: UInt64(1) << 63))
+    #expect(!neutral(mpam1Dormant: UInt64(1) << 63))
+    // With EL3, MPAMEN is the read-only MPAM3_EL3 machine enable rather
+    // than state either EL2 kernel can clear. Every writable selection and
+    // trap/space-control bit remains exact.
+    #expect(neutral(el3: 1, mpam2: UInt64(1) << 63))
+    #expect(neutral(el3: 1, mpam1Dormant: UInt64(1) << 63))
+    #expect(neutral(el3: 1, mpam2: UInt64(1) << 63, mpam1Dormant: UInt64(1) << 63))
+    #expect(!neutral(el3: 1, mpam2: (UInt64(1) << 63) | 1))
+    #expect(!neutral(el3: 1, mpam1Dormant: (UInt64(1) << 63) | 1))
+    #expect(!neutral(mpamsm: 1))
+    #expect(!neutral(hcr: UInt64(1) << 31))
+    #expect(!neutral(vpmv: 1))
+    #expect(!neutral(count: 0))
+    #expect(!neutral(count: 3))
+    #expect(!neutral(count: 5))
+    #expect(!neutral(idr: 0, count: 1))
+
+    #expect(neutral(v2: 1, idr: 1 << 17, count: 0))
+    #expect(neutral(v2: 1, el3: 1, idr: 1 << 17, ctl2: UInt64(1) << 63,
+      ctl1: UInt64(1) << 63, count: 0))
+    #expect(!neutral(v2: 1, idr: 1 << 17, ctl2: 1 << 58, count: 0))
+    #expect(!neutral(v2: 1, idr: 1 << 17, vidcr: 1 << 12, count: 0))
+    #expect(!neutral(v2: 1, idr: 1 << 17, vidsr: 0x82, count: 0))
+
+    maps[0] = 1
+    #expect(!neutral())
+    maps[0] = 0
+    maps[3] = 1
+    #expect(!neutral())
+    maps[3] = 0
+
+    // Entries at or above VPMR_MAX + 1 cannot be observed architecturally
+    // and are padding in the fixed-width sample; widening the machine count
+    // makes the same word implemented residue.
+    maps[4] = 1
+    #expect(neutral())
+    #expect(!neutral(idr: (UInt64(1) << 17) | (UInt64(4) << 18), count: 5))
+    maps[4] = 0
+
+    // Without an MPAM implementation every MPAM sample is architectural
+    // padding, including the fixed-width virtual-map file.
+    maps[7] = 1
+    #expect(!neutral(evidence: 0, idr: 0, count: 0))
+    maps[7] = 0
+  }
+
+  /// Every banked aarch64 exception-state word is independently observable:
+  /// a surviving saved status, link, syndrome or fault address is evidence of
+  /// the machine being replaced in either the live host or dormant non-host
+  /// half, even though the replacement kernel was entered by a branch.
+
+  @Test func aarch64MemoryBandwidthNeutralStateIsExact() {
+    let bothLimits: UInt64 = 1  // BWA_WD one, MAX_LIM zero (both behaviors)
+    let hardOnly = bothLimits | (UInt64(2) << 30)
+    let idr = UInt64(1) << 56
+    func neutral(
+      evidence: UInt64 = 1, bwidr: UInt64 = bothLimits,
+      bw0: UInt64 = 0, bw2: UInt64 = 0, bw1: UInt64 = 0,
+      bwsm: UInt64 = 0, cap: UInt64 = 0
+    ) -> Bool {
+      SoftRebootTrampolineEntryControl.aarch64MemoryBandwidthNeutral(
+        bandwidthEvidence: evidence, mpamidrEL1: idr, mpambwidrEL1: bwidr,
+        mpambw0EL1: bw0, mpambw2EL2: bw2, mpambw1EL12: bw1,
+        mpambwsmEL1: bwsm, mpambwcapEL2: cap)
+    }
+    #expect(neutral())
+    #expect(neutral(evidence: 0, bwidr: 0))
+    #expect(!neutral(evidence: 0, bwidr: 0, bw0: 1))
+    #expect(!neutral(bw0: 1))
+    #expect(!neutral(bw2: 1 << 62))
+    #expect(!neutral(bw1: 1 << 63))
+    #expect(!neutral(bwsm: 1 << 61))
+    #expect(!neutral(cap: 1))
+    #expect(neutral(bwidr: hardOnly, bw0: 1 << 61, bw2: 1 << 61,
+      bw1: 1 << 61, bwsm: 1 << 61))
+    #expect(!neutral(bwidr: hardOnly, bw0: (1 << 61) | 1))
+  }
+
+  @Test func aarch64ExceptionStateNeutralStateIsExact() {
+    func neutral(
+      spsr: UInt64 = 0, elr: UInt64 = 0, esr: UInt64 = 0, far: UInt64 = 0,
+      spsrDormant: UInt64 = 0, elrDormant: UInt64 = 0, esrDormant: UInt64 = 0,
+      farDormant: UInt64 = 0
+    ) -> Bool {
+      SoftRebootTrampolineEntryControl.aarch64ExceptionStateNeutral(
+        spsrEL2: spsr, elrEL2: elr, esrEL2: esr, farEL2: far,
+        spsrEL12: spsrDormant, elrEL12: elrDormant, esrEL12: esrDormant,
+        farEL12: farDormant)
+    }
+    #expect(neutral())
+    #expect(!neutral(spsr: 1))
+    #expect(!neutral(spsr: 0xf000_0000))
+    #expect(!neutral(elr: 1))
+    #expect(!neutral(elr: UInt64.max))
+    #expect(!neutral(esr: 1))
+    #expect(!neutral(esr: 1 << 63))
+    #expect(!neutral(far: 1))
+    #expect(!neutral(far: UInt64.max))
+    #expect(!neutral(spsrDormant: 1))
+    #expect(!neutral(spsrDormant: 0xf000_0000))
+    #expect(!neutral(elrDormant: 1))
+    #expect(!neutral(elrDormant: UInt64.max))
+    #expect(!neutral(esrDormant: 1))
+    #expect(!neutral(esrDormant: 1 << 63))
+    #expect(!neutral(farDormant: 1))
+    #expect(!neutral(farDormant: UInt64.max))
+  }
+
+  /// Auxiliary fault status is exact in both halves of the exception bank:
+  /// even implementation-defined syndrome is evidence residue rather than
+  /// neutral state when any bit survives.
+  @Test func aarch64AuxiliaryFaultStatusNeutralStateIsExact() {
+    func neutral(
+      afsr0: UInt64 = 0, afsr1: UInt64 = 0, afsr0Dormant: UInt64 = 0,
+      afsr1Dormant: UInt64 = 0
+    ) -> Bool {
+      SoftRebootTrampolineEntryControl.aarch64AuxiliaryFaultStatusNeutral(
+        afsr0EL2: afsr0, afsr1EL2: afsr1,
+        afsr0EL12: afsr0Dormant, afsr1EL12: afsr1Dormant)
+    }
+    #expect(neutral())
+    #expect(!neutral(afsr0: 1))
+    #expect(!neutral(afsr0: UInt64.max))
+    #expect(!neutral(afsr1: 1))
+    #expect(!neutral(afsr1: 1 << 63))
+    #expect(!neutral(afsr0Dormant: 1))
+    #expect(!neutral(afsr0Dormant: UInt64.max))
+    #expect(!neutral(afsr1Dormant: 1))
+    #expect(!neutral(afsr1Dormant: 1 << 63))
+  }
+
+  /// Deferred RAS error syndrome is exact: a nonzero physical host word is
+  /// inherited error evidence rather than a neutral first-instruction state.
+  @Test func aarch64DeferredErrorStatusNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.aarch64DeferredErrorStatusNeutral(disrEL1: 0))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64DeferredErrorStatusNeutral(disrEL1: 1))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64DeferredErrorStatusNeutral(disrEL1: 1 << 31))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64DeferredErrorStatusNeutral(disrEL1: UInt64.max))
+  }
+
+  /// A nonzero aarch64 vector base in either the live host or dormant
+  /// non-host half is control over a later exception edge; only the
+  /// trampoline's fail-closed zero pair is neutral.
   @Test func aarch64TrapVectorNeutralStateIsExact() {
-    var exact = SoftRebootTrampolineEntryControl.aarch64TrapVectorNeutral(vbarEL2: 0)
-    exact = exact && !SoftRebootTrampolineEntryControl.aarch64TrapVectorNeutral(vbarEL2: 1)
-    exact = exact && !SoftRebootTrampolineEntryControl.aarch64TrapVectorNeutral(vbarEL2: 0x4000_0000)
+    var exact = SoftRebootTrampolineEntryControl.aarch64TrapVectorNeutral(
+      vbarEL2: 0, vbarEL12: 0)
     exact = exact && !SoftRebootTrampolineEntryControl.aarch64TrapVectorNeutral(
-      vbarEL2: 0xffff_ffff_ffff_ffff)
+      vbarEL2: 1, vbarEL12: 0)
+    exact = exact && !SoftRebootTrampolineEntryControl.aarch64TrapVectorNeutral(
+      vbarEL2: 0x4000_0000, vbarEL12: 0)
+    exact = exact && !SoftRebootTrampolineEntryControl.aarch64TrapVectorNeutral(
+      vbarEL2: 0xffff_ffff_ffff_ffff, vbarEL12: 0)
+    exact = exact && !SoftRebootTrampolineEntryControl.aarch64TrapVectorNeutral(
+      vbarEL2: 0, vbarEL12: 1)
+    exact = exact && !SoftRebootTrampolineEntryControl.aarch64TrapVectorNeutral(
+      vbarEL2: 0, vbarEL12: 0x4000_0000)
+    exact = exact && !SoftRebootTrampolineEntryControl.aarch64TrapVectorNeutral(
+      vbarEL2: 0, vbarEL12: 0xffff_ffff_ffff_ffff)
     #expect(exact)
   }
 

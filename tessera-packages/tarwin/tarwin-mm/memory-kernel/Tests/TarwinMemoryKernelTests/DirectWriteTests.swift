@@ -26,12 +26,13 @@ final class DirectWriteTests: XCTestCase {
 
   /// The composition path itself.
   private func write(
-    _ host: Host, _ object: MemoryObjectHandle, offset: Int, bytes: [UInt8]
+    _ host: Host, _ object: MemoryObjectHandle, offset: Int, bytes: [UInt8],
+    cpu: Int = 0
   ) -> Bool? {
     bytes.withUnsafeBytes { input in
       KernelMemorySpace<HostLock>.writeObject(
         UnsafePointer(host.memory), object: object, offset: offset, from: input,
-        machine: host.machine())
+        machine: host.machine(cpu: cpu))
     }
   }
 
@@ -65,6 +66,26 @@ final class DirectWriteTests: XCTestCase {
       protection: Client.readWrite, rights: TarwinRights.read | TarwinRights.write,
       at: address, in: map, machine: host.machine())
     return placed ?? nil
+  }
+
+  /// Backing first materialized by a composition write is placed by the
+  /// processor executing that write. The fixture's CPUs 0 through 3 are in
+  /// node 0 and CPUs 4 through 7 in node 1; writing through CPU 7 must not
+  /// fall back to the numerically first node while node 1 has free memory.
+  func testWriteAllocatesInTheCurrentProcessorsMemoryNode() {
+    let host = Host(pages: 32, twoMemoryNodes: true)
+    guard let object = createObject(host, pages: 1) else {
+      return XCTFail("object creation refused")
+    }
+
+    XCTAssertEqual(write(host, object, offset: 0, bytes: [0xA5], cpu: 7), true)
+
+    guard case .frame(let frame)? = host.composition.pointee.objects.translationFrame(
+      object, page: 0)?.location
+    else {
+      return XCTFail("the composition write did not materialize a frame")
+    }
+    XCTAssertEqual(host.composition.pointee.objects.frameMemoryNode(frame), 1)
   }
 
   /// A write into an unmapped object populates exactly its bytes: the

@@ -13,9 +13,11 @@ extension KernelMemorySpace {
   /// `pressure` is the kernel's pinned pressure state and `host` the machine
   /// the wait uses. When reclamation is exhausted, or the thread is being
   /// terminated, the fault is unresolved and becomes the section 13.5
-  /// backing-failure exception (or a copy routine's fixup). `preferredNode`
-  /// is carried unchanged through every retry: it is evidence about the
-  /// faulting thread, not about one failed allocation attempt.
+  /// backing-failure exception (or a copy routine's fixup). An explicit
+  /// `preferredNode` is carried unchanged through every retry; without one,
+  /// each retry derives first-touch placement from the machine processor the
+  /// faulting thread is then executing on, so a migration while it slept does
+  /// not pin later backing allocation to the old processor's node.
   @_semantics("tarwin.context.sleepable")
   public func pageFaultWaitingForMemory<T: KernelAddressTranslations, Host: MemoryPressureHost>(
     _ fault: PageFault, in map: UInt64, translations: T,
@@ -28,7 +30,8 @@ extension KernelMemorySpace {
       let mark = waiting.reclamationMark()
       let result = pageFault(
         fault, in: map, translations: translations, fileReadAhead: fileReadAhead,
-        preferredNode: preferredNode, invalidateDevice: invalidateDevice)
+        preferredNode: preferredNode, firstTouchCPU: host.currentCPU(),
+        invalidateDevice: invalidateDevice)
       // Every fault attempt is a serialized memory-mutation edge: backing
       // allocation, restoration, copy-on-write separation and table-backed
       // publication may all have crossed a pressure boundary even when the
@@ -95,9 +98,10 @@ extension KernelMemorySpace {
   /// backing-failure exception as the legacy waiting fault entry. Fixed
   /// director-capacity exhaustion remains `.tablesRefused`: it is composition
   /// configuration evidence, not memory pressure, and sleeping cannot create
-  /// another transaction slot. `preferredNode` is the same first-touch
-  /// evidence on every retry, while backing identity and mapping state are
-  /// proven again after reclamation.
+  /// another transaction slot. An explicit `preferredNode` is the same
+  /// first-touch evidence on every retry; without one each retry uses the
+  /// machine processor the faulting thread is then executing on, while
+  /// backing identity and mapping state are proven again after reclamation.
   @_semantics("tarwin.context.sleepable")
   public func directedPageFaultWaitingForMemory<
     Translations: KernelAddressTranslations, Host: MemoryPressureHost
@@ -114,7 +118,7 @@ extension KernelMemorySpace {
       let result = directedPageFault(
         fault, in: map, translations: translations, director: director,
         fileReadAhead: fileReadAhead, preferredNode: preferredNode,
-        invalidateDevice: invalidateDevice)
+        firstTouchCPU: host.currentCPU(), invalidateDevice: invalidateDevice)
       _ = unsafe pressure.pointee.sampleFreeMemory()  // Invariant: pressure is composition-pinned for the kernel lifetime; the directed attempt's transaction is complete before the sample.
       guard result == .waitForMemory else { return result }
       let ticket = waiting.requestReclamation(since: mark)

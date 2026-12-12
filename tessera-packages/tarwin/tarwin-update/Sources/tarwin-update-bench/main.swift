@@ -391,20 +391,81 @@ for samples in [1_024, 16_384] {
   }
 }
 
-// Trap-vector and interrupt-enable neutrality is a fixed six-control-word
-// sample across the three reference ISAs: one aarch64 vector base, x64's
-// IDTR base and limit, and rv64's trap vector, supervisor scratch and
-// supervisor interrupt-enable file. The predicates run in the same
-// failure-edge class because a sample is useful only before the entered
-// kernel installs its own trap composition.
+// aarch64 memory-partitioning neutrality is a fixed twenty-three-control-word
+// sample: feature, EL3, MPAM 2 and implementation evidence, the stopped-thread,
+// live-host, dormant-host and streaming-SME selection words, the hypervisor
+// exposure/control words, virtual-identifier ownership and the eight-entry
+// fixed-width legacy virtual-map bank. The machine-side sampling cost is linear in the small
+// MPAMIDR-enumerated bank, while validation of the handoff boundary itself
+// does not grow with cache or memory-bandwidth history.
+var neutralVirtualPartitionMaps = InlineArray<8, UInt64>(repeating: 0)
 for samples in [1_024, 16_384] {
   measure(
-    "trampoline trap-control residue, \(samples) samples",
-    units: samples * 6, unit: "control word"
+    "aarch64 trampoline memory-partitioning residue, \(samples) samples",
+    units: samples * 23, unit: "control word"
   ) {
     var total: UInt64 = 0
     for _ in 0..<samples {
-      if SoftRebootTrampolineEntryControl.aarch64TrapVectorNeutral(vbarEL2: 0),
+      if SoftRebootTrampolineEntryControl.aarch64MemoryPartitioningNeutral(
+        mpamEvidence: 1, el3Evidence: 0, mpamv2Evidence: 0,
+        mpamidrEL1: (UInt64(1) << 17) | (UInt64(7) << 18),
+        mpam0EL1: 0, mpam2EL2: 0, mpam1EL12: 0, mpamsmEL1: 0,
+        mpamhcrEL2: 0, mpamvpmvEL2: 0, vpmCount: 8,
+        mpamctl2EL2: 0, mpamctl1EL12: 0, mpamvidcrEL2: 0, mpamvidsrEL2: 0,
+        virtualPartitionMaps: neutralVirtualPartitionMaps)
+      {
+        total &+= 1
+      }
+    }
+    return total
+  }
+}
+
+// MPAM bandwidth-control neutrality is a fixed eight-control-word sample:
+// feature/implementation evidence, the four exception-level or streaming
+// controls and the hypervisor cap.
+for samples in [1_024, 16_384] {
+  measure(
+    "aarch64 trampoline memory-bandwidth residue, \(samples) samples",
+    units: samples * 8, unit: "control word"
+  ) {
+    var total: UInt64 = 0
+    for _ in 0..<samples {
+      if SoftRebootTrampolineEntryControl.aarch64MemoryBandwidthNeutral(
+        bandwidthEvidence: 1, mpamidrEL1: UInt64(1) << 56, mpambwidrEL1: 1,
+        mpambw0EL1: 0, mpambw2EL2: 0, mpambw1EL12: 0,
+        mpambwsmEL1: 0, mpambwcapEL2: 0)
+      {
+        total &+= 1
+      }
+    }
+    return total
+  }
+}
+
+// Banked exception, auxiliary/deferred fault, trap-vector and
+// interrupt-enable neutrality is a fixed twenty-control-word sample across
+// the three reference ISAs: aarch64's four live and four dormant exception-
+// evidence words, four live/dormant auxiliary fault-status words, one
+// physical deferred-error syndrome word and its live and dormant vector
+// bases, x64's IDTR base and limit, and rv64's trap vector,
+// supervisor scratch and supervisor interrupt-enable file. The predicates
+// run in the same failure-edge class because a sample is useful only before
+// the entered kernel installs its own trap composition.
+for samples in [1_024, 16_384] {
+  measure(
+    "trampoline trap-control residue, \(samples) samples",
+    units: samples * 20, unit: "control word"
+  ) {
+    var total: UInt64 = 0
+    for _ in 0..<samples {
+      if SoftRebootTrampolineEntryControl.aarch64ExceptionStateNeutral(
+        spsrEL2: 0, elrEL2: 0, esrEL2: 0, farEL2: 0,
+        spsrEL12: 0, elrEL12: 0, esrEL12: 0, farEL12: 0),
+        SoftRebootTrampolineEntryControl.aarch64AuxiliaryFaultStatusNeutral(
+          afsr0EL2: 0, afsr1EL2: 0, afsr0EL12: 0, afsr1EL12: 0),
+        SoftRebootTrampolineEntryControl.aarch64DeferredErrorStatusNeutral(disrEL1: 0),
+        SoftRebootTrampolineEntryControl.aarch64TrapVectorNeutral(vbarEL2: 0, vbarEL12: 0),
         SoftRebootTrampolineEntryControl.x64InterruptVectorNeutral(idtBase: 0, idtLimit: 0),
         SoftRebootTrampolineEntryControl.rv64TrapControlNeutral(stvec: 0, sie: 0),
         SoftRebootTrampolineEntryControl.rv64SupervisorScratchNeutral(sscratch: 0)
@@ -643,7 +704,9 @@ for samples in [1_024, 16_384] {
 
 // Counter, translation and vector-control neutrality is another fixed
 // first-instruction sample: the live aarch64 host counter control and dormant
-// non-host control, the five host stage-one translation-composition words,
+// non-host control, the five host and five dormant non-host stage-one
+// translation-composition words, four dormant non-host extended
+// translation-policy words,
 // two aarch64 trace-filter controls, the three scalable-vector mode/length controls,
 // four ordinary floating-point/vector lane words, seven scalable-vector and
 // matrix lane reductions and four hypervisor
@@ -658,15 +721,23 @@ for samples in [1_024, 16_384] {
 for samples in [1_024, 16_384] {
   measure(
     "trampoline translation/counter/vector-control residue, \(samples) samples",
-    units: samples * 101, unit: "control word"
+    units: samples * 116, unit: "control word"
   ) {
     var total: UInt64 = 0
     for _ in 0..<samples {
       if SoftRebootTrampolineEntryControl.aarch64CounterAccessNeutral(cnthctlEL2: 0, cntkctlEL1: 0),
         SoftRebootTrampolineEntryControl.aarch64HostTranslationControlNeutral(
           ttbr0EL2: 0, ttbr1EL2: 0, tcrEL2: 0, mairEL2: 0, amairEL2: 0),
+        SoftRebootTrampolineEntryControl.aarch64DormantSystemControlNeutral(sctlrEL12: 0),
+        SoftRebootTrampolineEntryControl.aarch64DormantTranslationControlNeutral(
+          ttbr0EL12: 0, ttbr1EL12: 0, tcrEL12: 0, mairEL12: 0, amairEL12: 0),
         SoftRebootTrampolineEntryControl.aarch64ExtendedTranslationControlNeutral(
           tcr2EL2: 0, pirEL2: 0, pire0EL2: 0, s2pirEL2: 0, porEL2: 0, porEL0: 0),
+        SoftRebootTrampolineEntryControl.aarch64DormantExtendedTranslationControlNeutral(
+          tcr2EL12: 0, pirEL12: 0, pire0EL12: 0, porEL12: 0),
+        SoftRebootTrampolineEntryControl.aarch64ExtendedMemoryAttributeNeutral(
+          mair2EL2: 0, amair2EL2: 0, mair2EL12: 0, amair2EL12: 0),
+        SoftRebootTrampolineEntryControl.aarch64Stage2OverlayNeutral(s2porEL1: 0),
         SoftRebootTrampolineEntryControl.aarch64StatisticalProfilingNeutral(
           pmscrEL2: 0, pmsicrEL1: 0, pmsirrEL1: 0, pmsfcrEL1: 0,
           pmsevfrEL1: 0, pmslatfrEL1: 0, pmsnevfrEL1: 0, pmsdsfrEL1: 0,

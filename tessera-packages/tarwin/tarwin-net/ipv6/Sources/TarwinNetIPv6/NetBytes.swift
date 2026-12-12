@@ -114,6 +114,23 @@ public struct PacketWriter {
     return true
   }
 
+  /// Write `length` bytes directly into the unwritten suffix with a
+  /// synchronous primitive, advancing only when that primitive reports the
+  /// whole copy completed. The target never escapes this call. A false copy
+  /// may have written a prefix into memory the writer still considers
+  /// unwritten; the owner must discard or overwrite that unwritten region,
+  /// exactly as fixed cork admission does when it refuses the fragment.
+  public mutating func writeDirect(
+    _ length: Int, write: (UnsafeMutableRawBufferPointer) -> Bool
+  ) -> Bool {
+    guard length >= 0, length <= remaining else { return false }
+    // Invariant: `count + length <= base.count` was just checked.
+    let target = UnsafeMutableRawBufferPointer(rebasing: base[count..<count + length])
+    guard write(target) else { return false }
+    count += length
+    return true
+  }
+
   public mutating func append(zeros length: Int) -> Bool {
     guard length >= 0, length <= remaining else { return false }
     var left = length
