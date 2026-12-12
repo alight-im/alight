@@ -481,6 +481,8 @@ final class Host: @unchecked Sendable {
   var memoryAccessCollections = 0
   /// Optional pager wired into the composition's backing providers.
   let filePager: TestFilePager?
+  /// Every stable file backing acquisition the machine was asked to release.
+  private(set) var releasedFileBackings: [MemoryFileBacking] = []
   /// The fixture's process-wide answer to active user memory tagging. The
   /// copy primitive below ignores the logical tag bits just as tagged-memory
   /// hardware does for address translation, while the memory owner validates
@@ -978,7 +980,9 @@ final class Host: @unchecked Sendable {
     func placementEntropy() -> UInt64? { host.entropy() }
     func currentCPU() -> Int? { cpuSlot }
     func acquireFileBacking(_ header: UnsafePointer<ObjectHeader>) -> MemoryFileBacking? { nil }
-    func releaseFileBacking(_ backing: MemoryFileBacking) {}
+    func releaseFileBacking(_ backing: MemoryFileBacking) {
+      host.record { $0.releasedFileBackings.append(backing) }
+    }
     var translations: HostTranslations { host.translations }
     var virtFaultDirector: UnsafePointer<VirtFaultDirector>? { host.faultDirector }
     func memoryFootprintChanged(slot: Int, addressSpace: UInt64, bytes: UInt64) {

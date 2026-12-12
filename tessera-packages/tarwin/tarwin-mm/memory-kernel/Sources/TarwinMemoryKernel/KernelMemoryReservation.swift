@@ -1,4 +1,5 @@
 import TarwinMM
+import TarwinMMCalls
 
 // The memory space's own fixed-address reservations (decision MM-254).
 // `Memory.reserve` is a call a process makes when it wants the kernel to
@@ -63,6 +64,48 @@ extension KernelMemorySpace {
     return serialized {
       guard let slot = slot(ofAddressSpace: map) else { return false }
       return withAddressSpace(slot) { $0.unreserve(base: base) }
+    }
+  }
+
+  /// Reserve `size` whole pages of the live address space `map` names at an
+  /// address the kernel chooses (decision MM-260), for a kernel subsystem
+  /// that owns no Memory reserve call of its own. This is the dynamic half
+  /// of the composition reservation primitive: fixed image and layout work
+  /// uses `reserveRange`, while a loader or process operation that needs an
+  /// empty extent before it knows where the extent may live uses this path.
+  /// `alignment` is `Memory.reserve`'s exact power-of-two byte alignment and
+  /// `hint` its exact lowest acceptable byte; a zero hint uses the
+  /// entropy-backed ordinary-region draw of section 13.9 through `machine`.
+  ///
+  /// Placement and validation are the call layer's own rather than a second
+  /// search: the length is nonzero and whole pages, the alignment is a
+  /// nonzero power-of-two multiple of the architecture page size, a nonzero
+  /// hint is only a floor, the ordinary mapping region is the only region
+  /// considered, and the result is installed as one reservation record. The
+  /// reservation itself owns no object and publishes no translation; it
+  /// authorizes later fixed mappings and excludes dynamic placement exactly
+  /// as a caller-made reservation does.
+  ///
+  /// The outer result is nil when the caller is not a thread that may
+  /// sleep. The inner result is nil when `map` names no live address space,
+  /// entropy needed for a zero hint is unavailable, validation refuses the
+  /// extent, no gap satisfies it, or reservation storage is full. Nothing is
+  /// reserved then. A success is the exact base to pass to fixed mappings or
+  /// to `unreserveRange` while the reservation remains empty.
+  // Invariant: the memory lock makes the address-space slot, placement
+  // entropy request and reservation storage exclusive, as for every
+  // memory-space mutation.
+  @_semantics("tarwin.context.sleepable")
+  public static func reserveDynamicRange<M: MemoryCallMachine>(
+    _ space: UnsafePointer<KernelMemorySpace<M.MemoryLock>>,
+    size: UInt64, alignment: UInt64, hint: UInt64 = 0,
+    in map: UInt64, machine: M
+  ) -> UInt64?? {
+    return unsafe space.pointee.serialized {
+      guard let slot = unsafe space.pointee.slot(ofAddressSpace: map) else { return nil }
+      let calls = unsafe MemorySyncCalls(
+        LiveSpaceCallContext(space: space, slot: slot, machine: machine))
+      return calls.reserveDynamicallyInCaller(length: size, alignment: alignment, hint: hint)
     }
   }
 }

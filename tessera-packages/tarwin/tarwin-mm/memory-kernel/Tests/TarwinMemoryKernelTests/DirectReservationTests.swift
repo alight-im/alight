@@ -36,6 +36,18 @@ final class DirectReservationTests: XCTestCase {
     return placed ?? nil
   }
 
+  /// Reserve `size` dynamically through the composition-direct path.
+  private func reserveDynamic(
+    _ host: Host, _ client: Client, size: UInt64, alignment: UInt64 = Host.pageSize,
+    hint: UInt64 = 0
+  ) -> UInt64? {
+    guard let map = client.process.pointee.initialMap else { return nil }
+    let reserved: UInt64?? = KernelMemorySpace<HostLock>.reserveDynamicRange(
+      UnsafePointer(host.memory), size: size, alignment: alignment, hint: hint,
+      in: map, machine: host.machine())
+    return reserved ?? nil
+  }
+
   func testAFixedCompositionMappingNeedsTheCompositionReservation() {
     let host = Host()
     var client = Client(host)
@@ -96,6 +108,90 @@ final class DirectReservationTests: XCTestCase {
     let placedAfterRelease = client.map(second, pages: 1, at: base)
     XCTAssertEqual(placedAfterRelease.status, 0)
     XCTAssertEqual(placedAfterRelease.first, base)
+  }
+
+  func testDynamicReservationUsesEntropyBackedOrdinaryRegionAndAlignment() {
+    let host = Host()
+    let client = Client(host)
+    guard let map = client.process.pointee.initialMap else {
+      return XCTFail("the client has no address space")
+    }
+
+    let alignment = UInt64(2 * 1024 * 1024)
+    guard let reserved = reserveDynamic(
+      host, client, size: 2 * Host.pageSize, alignment: alignment)
+    else { return XCTFail("dynamic composition reservation refused") }
+    XCTAssertGreaterThanOrEqual(reserved, ordinaryMappingRegionBase)
+    XCTAssertLessThanOrEqual(reserved + 2 * Host.pageSize, ordinaryMappingRegionEnd)
+    XCTAssertEqual(reserved % alignment, 0)
+
+    guard case .reservation(let foundBase, let foundSize)? =
+      host.memory.pointee.queryRange(at: reserved + Host.pageSize, in: map) ?? nil
+    else { return XCTFail("dynamic reservation was not queryable as one interval") }
+    XCTAssertEqual(foundBase, reserved)
+    XCTAssertEqual(foundSize, 2 * Host.pageSize)
+    XCTAssertEqual(host.memory.pointee.unreserveRange(base: reserved, in: map), true)
+  }
+
+  func testDynamicReservationHintIsAFloorAndAuthorizesFixedMapping() {
+    let host = Host()
+    var client = Client(host)
+    guard let map = client.process.pointee.initialMap,
+      let object = createObject(host, pages: 1)
+    else { return XCTFail("fixture setup failed") }
+
+    let hint = ordinaryMappingRegionBase + 123
+    guard let reserved = reserveDynamic(
+      host, client, size: Host.pageSize, hint: hint)
+    else { return XCTFail("hinted dynamic reservation refused") }
+    XCTAssertGreaterThanOrEqual(reserved, ordinaryMappingRegionBase)
+    XCTAssertEqual(reserved % Host.pageSize, 0)
+
+    XCTAssertEqual(mapFixed(host, &client, object, at: reserved), reserved)
+    XCTAssertEqual(host.fault(client.process, reserved, .write), .resume)
+    XCTAssertEqual(
+      KernelMemorySpace<HostLock>.unmapRange(
+        UnsafePointer(host.memory), base: reserved, size: Host.pageSize,
+        in: map, machine: host.machine()),
+      true)
+  }
+
+  func testDynamicReservationValidationAndEntropyRefusalsChangeNothing() {
+    let host = Host()
+    let client = Client(host)
+    guard let map = client.process.pointee.initialMap else {
+      return XCTFail("the client has no address space")
+    }
+
+    XCTAssertEqual(reserveDynamic(host, client, size: 0), nil)
+    XCTAssertEqual(reserveDynamic(host, client, size: Host.pageSize + 1), nil)
+    XCTAssertEqual(reserveDynamic(host, client, size: Host.pageSize, alignment: 0), nil)
+    XCTAssertEqual(
+      reserveDynamic(host, client, size: Host.pageSize, alignment: 3 * Host.pageSize), nil)
+    XCTAssertEqual(
+      reserveDynamic(host, client, size: Host.pageSize, hint: UInt64.max), nil)
+
+    // A zero hint must fail closed without the machine's generator rather
+    // than silently choosing a predictable base. A nonzero hint needs no
+    // draw, so the same machine can still reserve there.
+    host.entropySeeded = false
+    XCTAssertEqual(reserveDynamic(host, client, size: Host.pageSize), nil)
+    guard let hinted = reserveDynamic(
+      host, client, size: Host.pageSize, hint: ordinaryMappingRegionBase)
+    else { return XCTFail("hinted placement incorrectly needed entropy") }
+    XCTAssertEqual(host.memory.pointee.unreserveRange(base: hinted, in: map), true)
+    host.entropySeeded = true
+  }
+
+  func testEndedProcessDynamicReservationsAreRefused() {
+    let host = Host()
+    let client = Client(host)
+    guard client.process.pointee.initialMap != nil else {
+      return XCTFail("the client has no address space")
+    }
+    client.exit()
+    host.tick()
+    XCTAssertEqual(reserveDynamic(host, client, size: Host.pageSize), nil)
   }
 
   func testValidationOverlapAndCapacityRefusals() {

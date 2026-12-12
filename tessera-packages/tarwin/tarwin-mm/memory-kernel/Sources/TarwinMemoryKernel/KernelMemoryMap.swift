@@ -70,4 +70,68 @@ extension KernelMemorySpace {
         guardBelow: guardBelow, guardAbove: guardAbove, noCommit: noCommit)
     }
   }
+
+  /// Map `size` whole pages of the already-acquired stable file backing
+  /// `backing` from byte `offset` into the live address space `map` names
+  /// (decision MM-261), for a kernel subsystem that owns no File handle or
+  /// Memory call of its own. The storage owner has already pinned the file's
+  /// stable pager snapshot; this operation turns that acquisition into the
+  /// size-rounded file memory object and mapping ownership `Memory.map`
+  /// creates, without inventing a user handle, a user pointer, or a second
+  /// storage reference.
+  ///
+  /// The contract is the file branch of `Memory.map`, executed by the call
+  /// layer over the live space: write and execute never combine, every range
+  /// is whole pages inside the file object's rounded extent, shared writable
+  /// mappings require write authority while a private copy does not, a
+  /// private mapping clones the whole file object so pager-hole offsets stay
+  /// object-relative, fixed placement still requires the composition
+  /// reservation, dynamic placement treats `hint` as only a lowest
+  /// acceptable byte and uses the entropy draw of section 13.9 when it is
+  /// zero (`hint` is meaningless once `address` makes placement fixed), and
+  /// rollback destroys or retains every unpublished object
+  /// through the same internal cleanup ownership as the caller operation.
+  /// `rights` is the TarwinRights authority the mapping record carries, not
+  /// a handle revalidation: read, write and execute are the maximum
+  /// authorities later protection changes may use. `queryKoid` is the File
+  /// koid `Memory.query` should report when the composition has one, or zero
+  /// when the backing is purely internal.
+  ///
+  /// Once the operation executes it consumes the backing acquisition on
+  /// every success or refusal, exactly as a File-backed `Memory.map` consumes
+  /// the acquisition it made: the caller must not release it afterwards. On
+  /// success the internal mapping-owned record carries it until the final
+  /// mapped byte is unmapped; on failure it is either released immediately or
+  /// retained only by a zero-byte cleanup record that later serialized
+  /// cleanup drains. If the outer result is nil because the caller may not
+  /// sleep, the operation never executed and the caller still owns the
+  /// acquisition. The inner nil is every refusal of the file-backed map:
+  /// a dead address-space name, invalid geometry or authority, unavailable
+  /// placement entropy, object or internal-record exhaustion, an occupied
+  /// fixed address, or a mapping ownership refusal.
+  // Invariant: as for `mapObject`; `backing` is one live acquisition the
+  // caller transfers to this operation when it executes.
+  @_semantics("tarwin.context.sleepable")
+  public static func mapFile<M: MemoryCallMachine>(
+    _ space: UnsafePointer<KernelMemorySpace<M.MemoryLock>>,
+    backing: MemoryFileBacking, offset: UInt64, size: UInt64,
+    protection: UInt64, rights: UInt64, privateMapping: Bool = false,
+    queryKoid: UInt64 = 0, guardBelow: UInt64 = 0, guardAbove: UInt64 = 0,
+    hugePages: Bool = false, hint: UInt64 = 0, at address: UInt64? = nil,
+    in map: UInt64, machine: M
+  ) -> UInt64?? {
+    return unsafe space.pointee.serialized {
+      guard let slot = unsafe space.pointee.slot(ofAddressSpace: map) else {
+        machine.releaseFileBacking(backing)
+        return nil
+      }
+      let calls = unsafe MemorySyncCalls(  // Invariant: `space` is the pinned memory space, alive for the kernel lifetime as for the function.
+        LiveSpaceCallContext(space: space, slot: slot, machine: machine))
+      return calls.mapFileBackingInCaller(
+        backing: backing, queryKoid: queryKoid,
+        objectOffset: offset, length: size, protectionBits: protection, rights: rights,
+        privateMapping: privateMapping, fixed: address, hint: address ?? hint,
+        guardBelow: guardBelow, guardAbove: guardAbove, hugePages: hugePages)
+    }
+  }
 }

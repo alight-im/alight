@@ -42,7 +42,9 @@ struct LiveSpaceCallContext<M: MemoryCallMachine>: MemoryCallContext {
   func mintMemory(rights: UInt64) -> (koid: UInt64, handle: UInt64)? { nil }
   func discardMintedMemory(_ handle: UInt64) -> Bool { false }
   func acquireFileBacking(_ header: UnsafePointer<ObjectHeader>) -> MemoryFileBacking? { nil }
-  func cloneMemoryObject(_ object: MemoryObjectHandle) -> MemoryObjectHandle? { nil }
+  func cloneMemoryObject(_ object: MemoryObjectHandle) -> MemoryObjectHandle? {
+    memory.cloneObject(object)
+  }
   func retire(_ object: UnsafePointer<ObjectHeader>) {}
   func destroyMemoryObject(_ object: MemoryObjectHandle) -> Bool { memory.destroyObject(object) }
 

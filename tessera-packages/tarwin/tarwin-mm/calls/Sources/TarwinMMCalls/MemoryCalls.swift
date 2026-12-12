@@ -726,6 +726,83 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     return CallResult(status: 0, first: base)
   }
 
+  /// Map an acquired file backing whose protection, option bits and basic
+  /// byte geometry have already been validated. This is the file branch of
+  /// `Memory.map` after source resolution: the acquisition is consumed on
+  /// every outcome, whether it is released directly, retained by rollback
+  /// cleanup, or transferred to the internal mapping record.
+  private func mapValidatedFileBacking(
+    backing: MemoryFileBacking, queryKoid: UInt64,
+    objectOffset: UInt64, length: UInt64, protection: MemoryProtection, rights: UInt64,
+    privateMapping: Bool, fixed: UInt64?, hint: UInt64,
+    guardBelow: UInt64, guardAbove: UInt64, options: UInt64
+  ) -> CallResult {
+    let pageSize = UInt64(context.memory.objects.pageSize)
+    let readRight = rights & TarwinRights.read != 0
+    let writeRight = privateMapping || rights & TarwinRights.write != 0
+    let executeRight = rights & TarwinRights.execute != 0
+    guard backing.size <= UInt64.max - (pageSize - 1) else {
+      context.releaseFileBacking(backing)
+      return memoryCallError(6)
+    }
+    let pages = backing.size / pageSize + (backing.size % pageSize == 0 ? 0 : 1)
+    guard pages <= UInt64(Int.max) else {
+      context.releaseFileBacking(backing)
+      return memoryCallError(6)
+    }
+    let objectBytes = pages * pageSize
+    guard objectOffset <= objectBytes, length <= objectBytes - objectOffset else {
+      context.releaseFileBacking(backing)
+      return memoryCallError(6)
+    }
+    guard let dynamicBase = dynamicMappingBase(
+      fixed: fixed, hint: hint, length: length, guardBelow: guardBelow, guardAbove: guardAbove)
+    else {
+      context.releaseFileBacking(backing)
+      return memoryCallError(30)
+    }
+    guard context.memory.hasInternalObjectSlots(privateMapping ? 2 : 1) else {
+      context.releaseFileBacking(backing)
+      return memoryCallError(30)
+    }
+    guard let fileObject = context.memory.objects.create(
+      kind: .file, pages: Int(pages), fileObject: backing.object, fileSize: backing.size)
+    else {
+      context.releaseFileBacking(backing)
+      return memoryCallError(30)
+    }
+    let mappedObject: MemoryObjectHandle
+    if privateMapping {
+      // File clone windows must cover the whole object because pager holes
+      // carry object-relative offsets and no file base. The syscall offset
+      // remains the mapping offset, so the clone is exact for any window.
+      guard let clone = context.cloneMemoryObject(fileObject) else {
+        discardNewMapObject(fileObject, backing: backing, queryKoid: queryKoid)
+        return memoryCallError(30)
+      }
+      guard context.destroyMemoryObject(fileObject) else {
+        // Both objects can still name the same file backing. Keep the
+        // acquisition with the parent until the clone is destroyed too.
+        guard context.memory.addInternalObject(
+          fileObject, backing: backing, queryKoid: queryKoid, mappedBytes: 0, cleanupAfter: clone),
+          context.memory.addInternalObject(
+            clone, backing: nil, queryKoid: queryKoid, mappedBytes: 0)
+        else { return memoryCallError(90) }
+        cleanupInternalObjects()
+        return memoryCallError(90)
+      }
+      mappedObject = clone
+    } else {
+      mappedObject = fileObject
+    }
+    return mapInternalObject(
+      mappedObject, backing: backing, queryKoid: queryKoid, objectOffset: objectOffset,
+      length: length,
+      protection: protection, readRight: readRight, writeRight: writeRight, executeRight: executeRight,
+      fixed: fixed,
+      dynamicBase: dynamicBase, guardBelow: guardBelow, guardAbove: guardAbove, options: UInt32(options))
+  }
+
   private func map(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
     let offset = words[1], length = words[2], protectionBits = words[3],
       options = words[4], hint = words[5]
@@ -808,70 +885,32 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
         guardBelow: guardBelow, guardAbove: guardAbove, options: UInt32(options),
         noCommit: context.memory.noCommit(koid))
     }, fileBody: { fileKoid, backing, rights in
-      let readRight = rights & TarwinRights.read != 0
-      let writeRight = isPrivate || rights & TarwinRights.write != 0
-      let executeRight = rights & TarwinRights.execute != 0
-      guard backing.size <= UInt64.max - (pageSize - 1) else {
-        context.releaseFileBacking(backing)
-        return memoryCallError(6)
-      }
-      let pages = backing.size / pageSize + (backing.size % pageSize == 0 ? 0 : 1)
-      guard pages <= UInt64(Int.max) else {
-        context.releaseFileBacking(backing)
-        return memoryCallError(6)
-      }
-      let objectBytes = pages * pageSize
-      guard offset <= objectBytes, length <= objectBytes - offset else {
-        context.releaseFileBacking(backing)
-        return memoryCallError(6)
-      }
-      guard let dynamicBase = dynamicMappingBase(
-        fixed: fixed, hint: hint, length: length, guardBelow: guardBelow, guardAbove: guardAbove)
-      else {
-        context.releaseFileBacking(backing)
-        return memoryCallError(30)
-      }
-      guard context.memory.hasInternalObjectSlots(isPrivate ? 2 : 1) else {
-        context.releaseFileBacking(backing)
-        return memoryCallError(30)
-      }
-      guard let fileObject = context.memory.objects.create(
-        kind: .file, pages: Int(pages), fileObject: backing.object, fileSize: backing.size)
-      else {
-        context.releaseFileBacking(backing)
-        return memoryCallError(30)
-      }
-      let mappedObject: MemoryObjectHandle
-      if isPrivate {
-        // File clone windows must cover the whole object because pager holes
-        // carry object-relative offsets and no file base. The syscall offset
-        // remains the mapping offset, so the clone is exact for any window.
-        guard let clone = context.cloneMemoryObject(fileObject) else {
-          discardNewMapObject(fileObject, backing: backing, queryKoid: fileKoid)
-          return memoryCallError(30)
-        }
-        guard context.destroyMemoryObject(fileObject) else {
-          // Both objects can still name the same file backing. Keep the
-          // acquisition with the parent until the clone is destroyed too.
-          guard context.memory.addInternalObject(
-            fileObject, backing: backing, queryKoid: fileKoid, mappedBytes: 0, cleanupAfter: clone),
-            context.memory.addInternalObject(
-              clone, backing: nil, queryKoid: fileKoid, mappedBytes: 0)
-          else { return memoryCallError(90) }
-          cleanupInternalObjects()
-          return memoryCallError(90)
-        }
-        mappedObject = clone
-      } else {
-        mappedObject = fileObject
-      }
-      return mapInternalObject(
-        mappedObject, backing: backing, queryKoid: fileKoid, objectOffset: offset,
-        length: length,
-        protection: protection, readRight: readRight, writeRight: writeRight, executeRight: executeRight,
-        fixed: fixed,
-        dynamicBase: dynamicBase, guardBelow: guardBelow, guardAbove: guardAbove, options: UInt32(options))
+      mapValidatedFileBacking(
+        backing: backing, queryKoid: fileKoid, objectOffset: offset,
+        length: length, protection: protection, rights: rights,
+        privateMapping: isPrivate, fixed: fixed, hint: hint,
+        guardBelow: guardBelow, guardAbove: guardAbove, options: options)
     })
+  }
+
+  /// Reserve `length` whole pages of the caller's address space at an
+  /// address the kernel chooses, exactly as `Memory.reserve` does for a
+  /// caller operation. `alignment` is the required power-of-two byte
+  /// alignment, itself a nonzero multiple of the architecture page size. A
+  /// nonzero `hint` is the lowest byte the operation accepts; a zero hint
+  /// uses the entropy-backed ordinary-region draw of §13.9. Nil is any
+  /// refusal `Memory.reserve` answers; the reservation storage is unchanged
+  /// then. On success the exact interval is reserved and the result is its
+  /// base.
+  public func reserveDynamicallyInCaller(length: UInt64, alignment: UInt64, hint: UInt64) -> UInt64? {
+    var words = InlineArray<3, UInt64>(repeating: 0)
+    words[0] = length
+    words[1] = alignment
+    words[2] = hint
+    let result = withUnsafeBytes(of: &words) {
+      reserve($0.assumingMemoryBound(to: UInt64.self))
+    }
+    return result.status == 0 ? result.first : nil
   }
 
   /// Unmap every mapping of the caller's address space inside
@@ -1008,6 +1047,72 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       return nil
     }
     return base
+  }
+
+  /// Map part of the already-acquired stable file backing `backing` into the
+  /// caller's address space for a kernel composition that owns no File
+  /// handle. `rights` is the TarwinRights authority the mapping record
+  /// carries, exactly as `Memory.map` derives it from the File handle: read,
+  /// write and execute are maximum authorities rather than a second handle
+  /// acquisition. `privateMapping` is `Memory.map`'s Private choice: a
+  /// private mapping clones the whole file object so pager-hole offsets stay
+  /// exact, while `objectOffset` still selects the window being mapped.
+  ///
+  /// This operation consumes the backing acquisition on every outcome, as a
+  /// File-backed `Memory.map` consumes the acquisition it made. Validation
+  /// and rollback are the file branch's own: write and execute never
+  /// combine, every range is whole pages inside the size-rounded file
+  /// object, shared writable mappings need write authority while private
+  /// writable copies do not, the file object and private clone are destroyed
+  /// or kept in internal zero-byte cleanup records when destruction is
+  /// refused, and successful ownership reaches the internal record that
+  /// unmapping drains. `queryKoid` is the process-visible identity query
+  /// reports for the backing's File object, or zero when the composition has
+  /// no such object to publish. Nil is any refusal; no base is returned then.
+  public func mapFileBackingInCaller(
+    backing: MemoryFileBacking, queryKoid: UInt64,
+    objectOffset: UInt64, length: UInt64, protectionBits: UInt64, rights: UInt64,
+    privateMapping: Bool, fixed: UInt64?, hint: UInt64,
+    guardBelow: UInt64, guardAbove: UInt64, hugePages: Bool = false
+  ) -> UInt64? {
+    if protectionBits & MemoryCallConstants.protectionWrite != 0
+      && protectionBits & MemoryCallConstants.protectionExecute != 0
+    {
+      context.releaseFileBacking(backing)
+      return nil
+    }
+    guard let protection = protection(protectionBits) else {
+      context.releaseFileBacking(backing)
+      return nil
+    }
+    let pageSize = UInt64(context.memory.objects.pageSize)
+    guard length != 0, length % pageSize == 0, objectOffset % pageSize == 0 else {
+      context.releaseFileBacking(backing)
+      return nil
+    }
+    cleanupInternalObjects()
+    if protection != .none && rights & TarwinRights.read == 0 {
+      context.releaseFileBacking(backing)
+      return nil
+    }
+    if protection == .readWrite && !privateMapping && rights & TarwinRights.write == 0 {
+      context.releaseFileBacking(backing)
+      return nil
+    }
+    if protection == .readExecute && rights & TarwinRights.execute == 0 {
+      context.releaseFileBacking(backing)
+      return nil
+    }
+    var options: UInt64 = privateMapping ? MemoryCallConstants.mapPrivate : 0
+    if guardBelow != 0 { options |= MemoryCallConstants.mapGuardBelow }
+    if guardAbove != 0 { options |= MemoryCallConstants.mapGuardAbove }
+    if hugePages { options |= MemoryCallConstants.mapHugePages }
+    let result = mapValidatedFileBacking(
+      backing: backing, queryKoid: queryKoid, objectOffset: objectOffset,
+      length: length, protection: protection, rights: rights,
+      privateMapping: privateMapping, fixed: fixed, hint: hint,
+      guardBelow: guardBelow, guardAbove: guardAbove, options: options)
+    return result.status == 0 ? result.first : nil
   }
 
   private func unmap(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
