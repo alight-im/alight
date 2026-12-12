@@ -679,6 +679,34 @@ struct Memory: ChannelUserInput, ChannelUserOutput {
   }
 }
 
+/// A memory owner whose counters live in the value rather than in the
+/// shared host. It makes dropped copies visible to composition tests.
+struct ValueAccountingMemory: ChannelUserInput, ChannelUserOutput {
+  var base: Memory
+  var captures = 0
+  var writables = 0
+
+  init(host: Host) { base = Memory(host: host) }
+
+  var userRange: Range<UInt64> { base.userRange }
+
+  mutating func withCaptured(
+    names: Range<UInt64>, bytes: Range<UInt64>?,
+    _ body: (UnsafeBufferPointer<UInt64>, UnsafeRawBufferPointer?) -> CallResult
+  ) -> CallResult? {
+    captures += 1
+    return base.withCaptured(names: names, bytes: bytes, body)
+  }
+
+  mutating func withWritable(
+    bytes: Range<UInt64>, names: Range<UInt64>,
+    _ body: (UnsafeMutableRawBufferPointer, UnsafeMutableBufferPointer<UInt64>) -> CallResult
+  ) -> CallResult? {
+    writables += 1
+    return base.withWritable(bytes: bytes, names: names, body)
+  }
+}
+
 typealias HostUserMemory = Memory
 
 extension CallProvider {
@@ -783,7 +811,7 @@ struct HostSnapshotTransfers: ChannelPageTransfers {
   mutating func readCopyOnWrite(
     _ token: UInt64, byteCount: Int, into output: UnsafeMutableRawBufferPointer
   ) -> Bool {
-    guard let snapshot = box.snapshots[token], snapshot.count == byteCount,
+    guard let snapshot = box.snapshots[token], snapshot.count >= byteCount,
       output.count >= byteCount
     else { return false }
     for index in 0..<byteCount { output[index] = snapshot[index] }
@@ -792,5 +820,71 @@ struct HostSnapshotTransfers: ChannelPageTransfers {
 
   mutating func releaseCopyOnWrite(_ token: UInt64) {
     box.snapshots.removeValue(forKey: token)
+  }
+}
+
+/// `HostSnapshotTransfers` with deliberately value-local accounting. The
+/// snapshots themselves remain in the host's shared box, exactly as the
+/// production owner keeps its capture storage in the memory manager; the
+/// counters do not. A test can therefore distinguish an operation that
+/// really ran in a copy of the owner from a context that preserved the one
+/// owner value across its routing and close settlement.
+struct ValueAccountingTransfers: ChannelPageTransfers {
+  var base: HostSnapshotTransfers
+  var prepares = 0
+  var finishes = 0
+  var captures = 0
+  var reads = 0
+  var serializedReads = 0
+  var settlementEntries = 0
+  var settlementDepth = 0
+  var settlementRefusals = 0
+  var refusesSettlement = false
+  var releases: [UInt64] = []
+
+  init(host: Host) {
+    base = HostSnapshotTransfers(host: host)
+  }
+
+  var pageSize: UInt64 { base.pageSize }
+
+  mutating func prepareChannelCapture(address: UInt64, byteCount: Int) {
+    prepares += 1
+    base.prepareChannelCapture(address: address, byteCount: byteCount)
+  }
+
+  mutating func finishChannelCapture() {
+    finishes += 1
+    base.finishChannelCapture()
+  }
+
+  mutating func captureCopyOnWrite(address: UInt64, byteCount: Int) -> ChannelCaptureResult {
+    captures += 1
+    return base.captureCopyOnWrite(address: address, byteCount: byteCount)
+  }
+
+  mutating func readCopyOnWrite(
+    _ token: UInt64, byteCount: Int, into output: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    reads += 1
+    if settlementDepth != 0 { serializedReads += 1 }
+    return base.readCopyOnWrite(token, byteCount: byteCount, into: output)
+  }
+
+  mutating func releaseCopyOnWrite(_ token: UInt64) {
+    releases.append(token)
+    base.releaseCopyOnWrite(token)
+  }
+
+  mutating func channelSettlementSerialized<R>(_ body: (inout Self) -> R) -> R? {
+    if refusesSettlement {
+      settlementRefusals += 1
+      return nil
+    }
+    settlementEntries += 1
+    settlementDepth += 1
+    let result = body(&self)
+    settlementDepth -= 1
+    return result
   }
 }

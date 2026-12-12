@@ -512,14 +512,17 @@ public struct KernelChannelSpace: ~Copyable, @unchecked Sendable {
   ) -> Int {
     unsafe settle(
       limit: limit, cpu: cpu, transfers: &transfers, retire: retire, notify: notify,
-      closed: { _, _ in })
+      closed: { _, _, _ in })
   }
 
   /// `settle` for a kernel with synchronous calls (Tarwin §16.4): `closed`
   /// is given each end right after it closed, with its pair, under the
   /// pair's lock, so the services bound to the pair are torn down
   /// (`KernelServiceSpace.endpointClosed`) before anything else sees the
-  /// closed channel.
+  /// closed channel. The same transfer owner is handed on inout: routing a
+  /// close can release or read copy-on-write captures itself, and those
+  /// mutations must remain in the owner's one value state rather than in a
+  /// copy made at the settlement boundary.
   // Invariant: As for `settle` above.
   @_semantics("tarwin.context.any")
   @discardableResult
@@ -527,7 +530,7 @@ public struct KernelChannelSpace: ~Copyable, @unchecked Sendable {
     limit: Int, cpu: Int, transfers: inout Transfers,
     retire: (UnsafePointer<ObjectHeader>) -> Void,
     notify: (UnsafePointer<ObjectHeader>) -> Void,
-    closed: (UnsafePointer<ObjectHeader>, inout ChannelPair) -> Void
+    closed: (UnsafePointer<ObjectHeader>, inout ChannelPair, inout Transfers) -> Void
   ) -> Int {
     var done = 0
     while done < limit, pending.load(ordering: .acquiring) != 0 {
@@ -562,7 +565,7 @@ public struct KernelChannelSpace: ~Copyable, @unchecked Sendable {
               else { return }
               unsafe notify(header)
             })
-          unsafe closed(headers.address(entry), &pairs[slot])
+          unsafe closed(headers.address(entry), &pairs[slot], &transfers)
         }
         slots[slot].lock.unlock()
         guard bits & workDead != 0 else { return true }

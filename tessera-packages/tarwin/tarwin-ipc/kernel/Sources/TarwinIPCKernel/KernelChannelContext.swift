@@ -127,17 +127,14 @@ public struct KernelChannelContext<M: CallMachine, Transfers: ChannelPageTransfe
       transfers = settlement
       return settled ?? 0
     }
-    // The transfer owner is a handle on the memory manager, as the copies
-    // the ring context makes of it are.
-    var routed = transfers
     let settled = settlement.channelSettlementSerialized({ owner in
       unsafe channels.pointee.settle(
         limit: settleLimit, cpu: machine.cpuSlot, transfers: &owner,
         retire: { unsafe lifecycle.retire($0) },
         notify: { unsafe publishChannelSignals(objects, machine, $0) },
-        closed: { _, pair in
+        closed: { _, pair, transfers in
           unsafe routing.route(
-            &pair, objects: objects, machine: machine, transfers: &routed,
+            &pair, objects: objects, machine: machine, transfers: &transfers,
             retire: { unsafe lifecycle.retire($0) },
             notify: { unsafe publishChannelSignals(objects, machine, $0) })
         })

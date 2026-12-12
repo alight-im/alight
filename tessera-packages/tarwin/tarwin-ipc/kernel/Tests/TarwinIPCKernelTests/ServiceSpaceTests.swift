@@ -162,7 +162,7 @@ final class ServiceMachine {
     now += 1
     host.channels.pointee.settle(
       limit: 64, cpu: cpu, transfers: &transfers, retire: { self.drop($0) }, notify: { _ in },
-      closed: { header, pair in
+      closed: { header, pair, _ in
         self.services.pointee.endpointClosed(
           header, pair: pair, cpu: &self.cpus[cpu], on: UInt32(cpu), now: self.now,
           retire: { self.drop($0) }, notify: { self.notified.append($0) })

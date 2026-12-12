@@ -440,7 +440,12 @@ public struct KernelRingPortContext<
     let routing = self.routing
     let objects = unsafe ports.calls.space
     let machine = ports.calls.machine
-    defer { self.transfers = transfers }
+    defer {
+      self.space = space
+      self.memory = memory
+      self.lifecycle = lifecycle
+      self.transfers = transfers
+    }
     if count > 64 {
       refusal = 6
     } else if count != 0 && handlesAddress & 7 != 0 {
@@ -591,7 +596,11 @@ public struct KernelRingPortContext<
     var space = self.space
     var memory = self.memory
     var transfers = self.transfers
-    defer { self.transfers = transfers }
+    defer {
+      self.space = space
+      self.memory = memory
+      self.transfers = transfers
+    }
     if nameCount == 0 || handlesAddress & 7 == 0,
       let bytes = userSpan(address, byteCount, within: memory.userRange),
       let names = userSpan(handlesAddress, nameCount * 8, within: memory.userRange),

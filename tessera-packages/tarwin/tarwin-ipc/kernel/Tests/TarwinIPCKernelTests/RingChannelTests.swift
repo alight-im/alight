@@ -17,6 +17,10 @@ typealias RingPorts = KernelRingPortContext<
 typealias SnapshotRingPorts = KernelRingPortContext<
   Host.Machine, Channels, Memory, KernelRetirement<Host.Machine>, HostSnapshotTransfers
 >
+typealias ValueRingPorts = KernelRingPortContext<
+  Host.Machine, Channels, ValueAccountingMemory, KernelRetirement<Host.Machine>,
+  ChannelWriteNoPageTransfers
+>
 
 func snapshotRingPorts(
   _ host: Host, _ process: UnsafeMutablePointer<ProcessCallState>, thread: Int,
@@ -42,6 +46,24 @@ func snapshotRingEnter(
 ) -> PortEnterCalls<SnapshotRingPorts> {
   PortEnterCalls(
     context: snapshotRingPorts(host, process, thread: thread, routing: routing))
+}
+
+func valueRingEnter(
+  _ host: Host, _ process: UnsafeMutablePointer<ProcessCallState>, thread: Int = 0,
+  routing: KernelCallRouting? = nil
+) -> PortEnterCalls<ValueRingPorts> {
+  var channels = Channels(
+    calls: host.context(process, thread: thread, objectWait: true),
+    channels: UnsafePointer(host.channels), transfers: ChannelWriteNoPageTransfers())
+  channels.routing = routing
+  var context = ValueRingPorts(
+    ports: Ports(
+      calls: host.context(process, thread: thread, objectWait: true),
+      ports: UnsafePointer(host.ports), polling: host.polling.map { UnsafePointer($0) }),
+    space: channels, memory: ValueAccountingMemory(host: host),
+    lifecycle: channels.retirement(), transfers: ChannelWriteNoPageTransfers())
+  if let routing { context.join(routing) }
+  return PortEnterCalls(context: context)
 }
 
 /// One completion as the process reads it from its completion ring.
@@ -222,6 +244,32 @@ final class RingChannelTests: XCTestCase {
     XCTAssertEqual(user.completions().map(\.error), [0])
     XCTAssertEqual(user.kernel.take(a).bytes, [1, 2])
     XCTAssertEqual(user.enter(), timedOut)
+  }
+
+  /// Ring writes and reads run on copies of the context's user-memory owner
+  /// because capture and pinning are operation scoped. Their mutations are
+  /// still value state of the canonical context: the write's capture count
+  /// and the read's output-pin count survive the drain and accumulate in one
+  /// owner rather than disappearing with either operation copy.
+  func testRingOperationsWriteBackValueMemoryState() {
+    let host = Host(channels: 2)
+    let process = host.process(handles: 16)
+    let user = ChannelRingUser(host, process)
+    let (a, b) = user.kernel.createPair()
+    var enterCalls = valueRingEnter(host, process)
+    user.store([7, 8, 9, 10, 11])
+    user.write(key: 1, a, count: 5)
+    user.read(key: 2, b, offset: 1536, capacity: 64)
+
+    let words: [UInt64] = [user.port, 0]
+    let entered = words.withUnsafeBufferPointer {
+      enterCalls.invoke(number: TarwinCall.portEnter, words: $0)
+    }
+
+    XCTAssertEqual(entered.status, 0)
+    XCTAssertEqual(user.completions().map(\.error), [0, 0])
+    XCTAssertEqual(enterCalls.context.memory.captures, 1)
+    XCTAssertEqual(enterCalls.context.memory.writables, 1)
   }
 
   /// §16.1: a copy-on-write ring write prepares its sleeping capture before

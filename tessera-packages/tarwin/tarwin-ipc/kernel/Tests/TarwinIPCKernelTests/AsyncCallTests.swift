@@ -2,11 +2,13 @@ import Foundation
 import Synchronization
 import TarwinABI
 import TarwinCallKernel
+import TarwinChannelCalls
 import TarwinIPC
 import TarwinIPCChannels
 import TarwinIPCKernel
 import TarwinIPCObservers
 import TarwinObject
+import TarwinObjectCalls
 import TarwinSyscall
 import XCTest
 
@@ -382,6 +384,120 @@ final class AsyncCallTests: XCTestCase {
     XCTAssertEqual(submitted.status, status(1))
     XCTAssertEqual(kernel.host.snapshotBox.events, ["prepare", "finish"])
     XCTAssertTrue(kernel.host.snapshotBox.snapshots.isEmpty)
+  }
+
+  /// Close settlement routes the pair with the same transfer-owner value it
+  /// later stores back in the context. This owner is deliberately value
+  /// state: if settlement made a second owner for routing, the copy-on-write
+  /// read needed to classify the queued large reply would disappear with
+  /// that copy and the assertion below would be zero.
+  func testCloseSettlementPreservesTransferOwnerValueState() {
+    let kernel = CallHost(
+      channels: 2, queueBytes: 65_536, userWords: 8192, channelTransfers: true)
+    let process = kernel.host.process(handles: 16)
+    let user = CallUser(kernel, process)
+    let (a, b) = user.ring.kernel.createPair()
+    let port = user.createPort()
+    XCTAssertEqual(user.call(a, transaction: 9, port: port, key: 31), 0)
+    XCTAssertEqual(user.call(a, transaction: 10, port: port, key: 32), 0)
+    XCTAssertEqual(user.ring.kernel.take(b).status, 0)
+
+    // A large reply to the first call. The write's own routing matches and
+    // parks that call but leaves the reply at the caller end for a thread of
+    // the caller to collect; the second call keeps the end bound.
+    let replyAt = 0xC000
+    let replyBytes = 16 * 1024
+    let reply = CallUser.message(9, reply: true)
+    for (index, byte) in reply.enumerated() {
+      user.memory.storeBytes(of: byte, toByteOffset: replyAt + index, as: UInt8.self)
+    }
+    var writeSpace = KernelChannelContext<Host.Machine, HostSnapshotTransfers>(
+      calls: kernel.host.context(process, thread: 0, objectWait: true),
+      channels: UnsafePointer(kernel.host.channels),
+      transfers: HostSnapshotTransfers(host: kernel.host))
+    writeSpace.routing = kernel.routing
+    var write = ChannelWriteCalls(
+      space: writeSpace, memory: Memory(host: kernel.host),
+      lifecycle: writeSpace.retirement(), transfers: HostSnapshotTransfers(host: kernel.host))
+    XCTAssertEqual(
+      write.call(
+        TarwinCall.channelWrite,
+        [b, Host.userBase + UInt64(replyAt), UInt64(replyBytes), 0, 0]
+      ).status, 0)
+    XCTAssertEqual(kernel.host.snapshotBox.snapshots.count, 1)
+
+    var closeSpace = KernelChannelContext<Host.Machine, ValueAccountingTransfers>(
+      calls: kernel.host.context(process, thread: 0, objectWait: true),
+      channels: UnsafePointer(kernel.host.channels),
+      transfers: ValueAccountingTransfers(host: kernel.host))
+    closeSpace.routing = kernel.routing
+    var closes = HandleCalls(context: closeSpace)
+
+    XCTAssertEqual(closes.call(TarwinCall.handleClose, [b]).status, 0)
+
+    XCTAssertEqual(closes.context.transfers.reads, 1)
+    XCTAssertEqual(closes.context.transfers.settlementEntries, 1)
+    XCTAssertEqual(closes.context.transfers.serializedReads, 1)
+    XCTAssertEqual(kernel.host.snapshotBox.snapshots.count, 1)
+  }
+
+  /// A refusal of the transfer owner's memory serialization does not drop
+  /// the close. The end stays pending with its queued capture untouched until
+  /// a later settlement edge can enter that serialization.
+  func testRefusedCloseSettlementLeavesCloseQueuedForLaterEdge() {
+    let kernel = CallHost(
+      channels: 2, queueBytes: 65_536, userWords: 8192, channelTransfers: true)
+    let process = kernel.host.process(handles: 16)
+    let user = CallUser(kernel, process)
+    let (a, b) = user.ring.kernel.createPair()
+    let port = user.createPort()
+    XCTAssertEqual(user.call(a, transaction: 9, port: port, key: 31), 0)
+    XCTAssertEqual(user.call(a, transaction: 10, port: port, key: 32), 0)
+    XCTAssertEqual(user.ring.kernel.take(b).status, 0)
+
+    let replyAt = 0xC000
+    let replyBytes = 16 * 1024
+    let reply = CallUser.message(9, reply: true)
+    for (index, byte) in reply.enumerated() {
+      user.memory.storeBytes(of: byte, toByteOffset: replyAt + index, as: UInt8.self)
+    }
+    var writeSpace = KernelChannelContext<Host.Machine, HostSnapshotTransfers>(
+      calls: kernel.host.context(process, thread: 0, objectWait: true),
+      channels: UnsafePointer(kernel.host.channels),
+      transfers: HostSnapshotTransfers(host: kernel.host))
+    writeSpace.routing = kernel.routing
+    var write = ChannelWriteCalls(
+      space: writeSpace, memory: Memory(host: kernel.host),
+      lifecycle: writeSpace.retirement(), transfers: HostSnapshotTransfers(host: kernel.host))
+    XCTAssertEqual(
+      write.call(
+        TarwinCall.channelWrite,
+        [b, Host.userBase + UInt64(replyAt), UInt64(replyBytes), 0, 0]
+      ).status, 0)
+    XCTAssertEqual(kernel.host.snapshotBox.snapshots.count, 1)
+
+    var closeSpace = KernelChannelContext<Host.Machine, ValueAccountingTransfers>(
+      calls: kernel.host.context(process, thread: 0, objectWait: true),
+      channels: UnsafePointer(kernel.host.channels),
+      transfers: ValueAccountingTransfers(host: kernel.host))
+    closeSpace.routing = kernel.routing
+    closeSpace.transfers.refusesSettlement = true
+    var closes = HandleCalls(context: closeSpace)
+
+    XCTAssertEqual(closes.call(TarwinCall.handleClose, [b]).status, 0)
+    XCTAssertEqual(closes.context.transfers.settlementRefusals, 1)
+    XCTAssertEqual(closes.context.transfers.settlementEntries, 0)
+    XCTAssertEqual(closes.context.transfers.reads, 0)
+    XCTAssertEqual(kernel.host.channels.pointee.pendingCount, 1)
+
+    closes.context.transfers.refusesSettlement = false
+    XCTAssertEqual(closes.context.settle(), 1)
+
+    XCTAssertEqual(kernel.host.channels.pointee.pendingCount, 0)
+    XCTAssertEqual(closes.context.transfers.settlementEntries, 1)
+    XCTAssertEqual(closes.context.transfers.reads, 1)
+    XCTAssertEqual(closes.context.transfers.serializedReads, 1)
+    XCTAssertEqual(kernel.host.snapshotBox.snapshots.count, 1)
   }
 
   /// Tarwin §16.4 rule 2: a call with a completion port returns at once;

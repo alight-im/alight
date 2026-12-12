@@ -237,6 +237,7 @@ extension KernelRingPortContext {
         }
       }
       self.transfers = transfers
+      self.lifecycle = lifecycle
     }
     cancelled(work.operation, port: koid)
   }
@@ -270,6 +271,11 @@ extension KernelRingPortContext {
     var calls = ports.calls
     var memory = self.memory
     var transfers = self.transfers
+    defer {
+      ports.calls = calls
+      self.memory = memory
+      self.transfers = transfers
+    }
     if let index = unsafe channels.pointee.end(koid: operation.source) {
       // Probe the head before touching response memory: the strict service
       // error shape is completion metadata, so neither response capacity nor
@@ -310,10 +316,7 @@ extension KernelRingPortContext {
             notify: { unsafe publishChannelSignals(objects, machine, $0) })
         }
       }
-      if completedError {
-        self.transfers = transfers
-        return
-      }
+      if completedError { return }
     }
     if nameCount == 0 || work.operands.1 & 7 == 0,
       let bytes = userSpan(work.operands.0, byteCount, within: memory.userRange),
@@ -387,7 +390,6 @@ extension KernelRingPortContext {
         return CallResult()
       }
     }
-    self.transfers = transfers
     // The buffers were unmapped since the call was made, or the end is gone.
     if !settled { finish(operation, port: koid) { callFailed(1) } }
   }
@@ -401,6 +403,7 @@ extension KernelRingPortContext {
     var block: (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) =
       (0, 0, 0, 0, 0, 0, 0, 0)
     var calls = ports.calls
+    defer { ports.calls = calls }
     let range = memory.userRange
     let parameters = unsafe withUnsafeMutableBytes(of: &block) { raw -> ChannelCallParameters? in
       let words = unsafe raw.bindMemory(to: UInt64.self)
@@ -456,7 +459,13 @@ extension KernelRingPortContext {
     var transfers = self.transfers
     var lifecycle = self.lifecycle
     var calls = ports.calls
-    defer { self.transfers = transfers }
+    defer {
+      ports.calls = calls
+      self.space = space
+      self.memory = memory
+      self.lifecycle = lifecycle
+      self.transfers = transfers
+    }
     let length = parameters.requestByteCount
     let count = parameters.requestHandleCount
     let address = parameters.requestAddress

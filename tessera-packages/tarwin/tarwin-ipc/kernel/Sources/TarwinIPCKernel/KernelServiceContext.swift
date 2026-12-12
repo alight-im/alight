@@ -173,7 +173,7 @@ public struct KernelServiceAreas: @unchecked Sendable {
     let byteBase = unsafe base.advanced(by: KernelServiceAreaLayout.messageBytesOffset)
     let nameAddress = unsafe base.advanced(by: KernelServiceAreaLayout.messageNamesOffset)
     let nameBase = unsafe UnsafeMutablePointer<UInt64>(OpaquePointer(nameAddress))
-    self.init(
+    unsafe self.init(
       threads: threads,
       bytes: unsafe UnsafeMutableRawBufferPointer(
         start: byteBase, count: pages.count - KernelServiceAreaLayout.messageBytesOffset),
@@ -358,13 +358,10 @@ public struct KernelServiceContext<
   @_semantics("tarwin.context.any")
   private static func route(
     _ routing: KernelCallRouting?, _ pair: inout ChannelPair,
-    _ objects: UnsafePointer<KernelObjectSpace>, _ machine: M, _ transfers: Transfers,
+    _ objects: UnsafePointer<KernelObjectSpace>, _ machine: M, _ transfers: inout Transfers,
     retire: (UnsafePointer<ObjectHeader>) -> Void
   ) {
     guard let routing else { return }
-    // The transfer owner is a handle on the memory manager; a copy acts on
-    // the same pages.
-    var transfers = transfers
     unsafe routing.route(
       &pair, objects: objects, machine: machine, transfers: &transfers, retire: retire,
       notify: { unsafe publishChannelSignals(objects, machine, $0) })
@@ -409,7 +406,6 @@ public struct KernelServiceContext<
     let machine = calls.machine
     let limit = settleLimit
     let routing = self.routing
-    let routed = self.transfers
     var transfers = self.transfers
     var lifecycle = calls.withWriter { _, lifecycle in lifecycle }
     let settled = machine.onCPU(deadline: .max) { cpu, index in
@@ -418,12 +414,13 @@ public struct KernelServiceContext<
           limit: limit, cpu: machine.cpuSlot, transfers: &owner,
           retire: { unsafe lifecycle.retire($0) },
           notify: { unsafe publishChannelSignals(objects, machine, $0) },
-          closed: { header, pair in
+          closed: { header, pair, transfers in
             unsafe services.pointee.endpointClosed(
               header, pair: pair, cpu: &cpu, on: index, now: machine.monotonic(),
               retire: { unsafe lifecycle.retire($0) }, notify: { machine.notifyService(cpu: $0) })
             unsafe Self.route(
-              routing, &pair, objects, machine, routed, retire: { unsafe lifecycle.retire($0) })
+              routing, &pair, objects, machine, &transfers,
+              retire: { unsafe lifecycle.retire($0) })
           })
       }
     }
@@ -514,9 +511,7 @@ extension KernelServiceContext: BlockingChannelCallCaller {
     var calls = self.calls
     let routing = self.routing
     let buffers = self.buffers
-    let routed = self.transfers
     var serviceTransfers = self.transfers
-    defer { self.transfers = serviceTransfers }
     var start = BlockingCallStart.failed(code: 1)
     var notify: UInt32? = nil
     let requestByteCount = parameters.requestByteCount <= UInt64(Int.max)
@@ -525,6 +520,7 @@ extension KernelServiceContext: BlockingChannelCallCaller {
       let byteSpan = userSpan(
         parameters.requestAddress, parameters.requestByteCount, within: memory.userRange)
     else {
+      self.calls = calls
       settle()
       return .failed(code: 1)
     }
@@ -544,6 +540,7 @@ extension KernelServiceContext: BlockingChannelCallCaller {
           from: parameters.requestAddress, into: raw.bindMemory(to: UInt64.self))
       }
       guard read else {
+        self.calls = calls
         settle()
         return .failed(code: 1)
       }
@@ -598,7 +595,8 @@ extension KernelServiceContext: BlockingChannelCallCaller {
                 retire: { unsafe lifecycle.retire($0) },
                 notify: { unsafe publishChannelSignals(objects, machine, $0) })
               unsafe Self.route(
-                routing, &pair, objects, machine, routed, retire: { unsafe lifecycle.retire($0) })
+                routing, &pair, objects, machine, &serviceTransfers,
+                retire: { unsafe lifecycle.retire($0) })
               return started
             }
             switch started {
@@ -623,6 +621,11 @@ extension KernelServiceContext: BlockingChannelCallCaller {
     }
     if copyOnWrite { serviceTransfers.finishChannelCapture() }
     if captured == nil { start = .failed(code: 1) }
+    // Publish the operation's call-machine and transfer-owner values before
+    // settlement: the close work below can read or release captures itself
+    // and must extend the same value state rather than overwrite either copy.
+    self.calls = calls
+    self.transfers = serviceTransfers
     settle()
     return start
   }
@@ -733,13 +736,15 @@ extension KernelServiceContext: BlockingChannelCallCaller {
           // A reply to an asynchronous call of the same end that stood
           // behind this call's reply is at the head now.
           unsafe Self.route(
-            routing, &pair, objects, machine, transfers, retire: { unsafe lifecycle.retire($0) })
+            routing, &pair, objects, machine, &transfers,
+            retire: { unsafe lifecycle.retire($0) })
           unsafe state.pointee.behind = result == .pending && pair.peek(at: end) != nil
         }
         if found == nil { result = .failed(code: 27, detail: 0) }
       }
       return done()
     }
+    self.calls = calls
     self.transfers = transfers
     return result
   }
@@ -821,9 +826,7 @@ extension KernelServiceContext: ServiceReceiveContext {
     var calls = self.calls
     let routing = self.routing
     let buffers = self.buffers
-    let routed = self.transfers
     var serviceTransfers = self.transfers
-    defer { self.transfers = serviceTransfers }
     var outcome: ServiceReceiveOutcome? = nil
     let written = unsafe memory.withWritable(
       bytes: request..<request + requestCapacity,
@@ -892,7 +895,7 @@ extension KernelServiceContext: ServiceReceiveContext {
               let replied = unsafe channels.pointee.withPair(header, writer: buffers) { pair in
                 defer {
                   unsafe Self.route(
-                    routing, &pair, objects, machine, routed,
+                    routing, &pair, objects, machine, &serviceTransfers,
                     retire: { unsafe lifecycle.retire($0) })
                 }
                 return unsafe services.pointee.reply(
@@ -954,7 +957,7 @@ extension KernelServiceContext: ServiceReceiveContext {
             let received = unsafe channels.pointee.withPair(header, writer: buffers) { pair in
               defer {
                 unsafe Self.route(
-                  routing, &pair, objects, machine, routed,
+                  routing, &pair, objects, machine, &serviceTransfers,
                   retire: { unsafe lifecycle.retire($0) })
               }
               let result = machine.withPropagation { graph, baseClass, apply in
@@ -1028,6 +1031,8 @@ extension KernelServiceContext: ServiceReceiveContext {
     }
     if unsafe !state.pointee.retained { unsafe state.pointee.size = ChannelSize() }
     self.calls = calls
+    // As in `startCall`, settlement below continues this owner's value state.
+    self.transfers = serviceTransfers
     settle()
     if let replyFailure { return .failed(replyFailure) }
     switch outcome {
@@ -1152,12 +1157,11 @@ extension KernelServiceContext: ServiceReplyContext {
     var calls = self.calls
     let routing = self.routing
     let buffers = self.buffers
-    let routed = self.transfers
     var serviceTransfers = self.transfers
-    defer { self.transfers = serviceTransfers }
     var outcome = ServiceReplyOutcome.failed(.invalidArgument)
     let responseByteCount = responseCount <= UInt64(Int.max) ? Int(responseCount) : 0
     guard let byteSpan = userSpan(response, responseCount, within: memory.userRange) else {
+      self.calls = calls
       settle()
       return .failed(.invalidArgument)
     }
@@ -1170,6 +1174,7 @@ extension KernelServiceContext: ServiceReplyContext {
         unsafe calls.readWords(from: response, into: raw.bindMemory(to: UInt64.self))
       }
       guard read else {
+        self.calls = calls
         settle()
         return .failed(.invalidArgument)
       }
@@ -1205,7 +1210,8 @@ extension KernelServiceContext: ServiceReplyContext {
             let replied = unsafe channels.pointee.withPair(header, writer: buffers) { pair in
               defer {
                 unsafe Self.route(
-                  routing, &pair, objects, machine, routed, retire: { unsafe lifecycle.retire($0) })
+                  routing, &pair, objects, machine, &serviceTransfers,
+                  retire: { unsafe lifecycle.retire($0) })
               }
               return unsafe services.pointee.reply(
                 endpoint: header, pair: &pair, transaction: transaction, message: message,
@@ -1231,6 +1237,8 @@ extension KernelServiceContext: ServiceReplyContext {
     if copyOnWrite { serviceTransfers.finishChannelCapture() }
     if captured == nil { outcome = .failed(.invalidArgument) }
     self.calls = calls
+    // As in `startCall`, settlement below continues this owner's value state.
+    self.transfers = serviceTransfers
     settle()
     return outcome
   }

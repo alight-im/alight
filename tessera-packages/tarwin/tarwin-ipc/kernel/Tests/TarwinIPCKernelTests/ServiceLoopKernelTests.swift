@@ -186,7 +186,7 @@ final class ServiceLoopKernelTests: XCTestCase {
   func testServiceEventWriterPublishesThroughTheKernelChannelContext() {
     let world = ServiceWorld()
     let channel = world.channel()
-    var writing = ServiceThread(world.rig, world.client, slot: client)
+    let writing = ServiceThread(world.rig, world.client, slot: client)
     var transport = KernelServiceEventChannel(thread: writing, channel: channel.a)
     var encoder = KernelEventBody()
     let message = UnsafeMutableRawBufferPointer.allocate(byteCount: 128, alignment: 8)
@@ -207,12 +207,13 @@ final class ServiceLoopKernelTests: XCTestCase {
     var reading = ServiceThread(world.rig, world.server, slot: server)
     let received = reading.take(channel.b)
     XCTAssertEqual(received.status, 0)
-    XCTAssertEqual(received.bytes.count, 26)
+    XCTAssertEqual(received.bytes.count, 32)
     XCTAssertTrue(received.names.isEmpty)
     XCTAssertEqual(Array(received.bytes[0..<8]), [UInt8](repeating: 0, count: 8))
     XCTAssertEqual(
       Array(received.bytes[8..<16]), [0x11, 0x00, 0xFF, 0xEE, 0xDD, 0xCC, 0xBB, 0xAA])
     XCTAssertEqual(Array(received.bytes[16..<20]), [4, 0, 0, 0])
     XCTAssertEqual(Array(received.bytes[24..<26]), [0x5A, 0xA5])
+    XCTAssertEqual(Array(received.bytes[26..<32]), [UInt8](repeating: 0, count: 6))
   }
 }

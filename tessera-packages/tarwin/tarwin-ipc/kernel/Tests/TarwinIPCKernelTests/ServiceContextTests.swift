@@ -13,7 +13,7 @@ import TarwinSched
 import TarwinSyscall
 import XCTest
 
-typealias Services = KernelServiceContext<Host.Machine, Memory, HostSnapshotTransfers>
+typealias Services = KernelServiceContext<Host.Machine, Memory, ValueAccountingTransfers>
 
 /// The synchronous calls of one kernel thread, composed over the kernel's
 /// service context the way a kernel composes them. Each thread slot has its
@@ -26,18 +26,24 @@ struct ServiceThread {
   var receives: ServiceReceiveCalls<Services>
   var replies: ServiceReplyCalls<Services>
   var handles: HandleCalls<Services>
+  var writes: ChannelWriteCalls<Services, Memory, KernelRetirement<Host.Machine>, ValueAccountingTransfers>
+  var byteReads: ChannelReceiveCalls<Services, Memory>
 
   init(_ rig: ServiceRig, _ process: UnsafeMutablePointer<ProcessCallState>, slot: Int) {
     host = rig.host
     self.slot = slot
-    let context = Services(
+    var context = Services(
       calls: rig.host.context(process, thread: slot, objectWait: true),
       services: UnsafePointer(rig.services), areas: rig.areas, memory: Memory(host: rig.host),
-      transfers: HostSnapshotTransfers(host: rig.host))
+      transfers: ValueAccountingTransfers(host: rig.host))
     calls = BlockingChannelCalls(context: context)
     receives = ServiceReceiveCalls(context: context)
     replies = ServiceReplyCalls(context: context)
     handles = HandleCalls(context: context)
+    writes = ChannelWriteCalls(
+      space: context, memory: Memory(host: rig.host), lifecycle: context.retirement(),
+      transfers: ValueAccountingTransfers(host: rig.host))
+    byteReads = ChannelReceiveCalls(space: context, memory: Memory(host: rig.host))
   }
 
   private var window: Int { slot * 4096 }
@@ -140,7 +146,7 @@ struct ServiceThread {
     _ channel: UInt64, _ bytes: [UInt8], handles names: [UInt64] = []
   ) -> UInt64 {
     put(bytes, names)
-    return calls.call(
+    return writes.call(
       TarwinCall.channelWrite,
       [channel, address, UInt64(bytes.count), address + 1024, UInt64(names.count)]
     ).status
@@ -150,7 +156,7 @@ struct ServiceThread {
   mutating func take(
     _ channel: UInt64, capacity: UInt64 = 1024, handleCapacity: UInt64 = 8
   ) -> Message {
-    let result = calls.call(
+    let result = byteReads.call(
       TarwinCall.channelRead,
       [channel, address + 2048, capacity, address + 3072, handleCapacity])
     guard result.status == 0 else { return Message(status: result.status) }
@@ -504,6 +510,94 @@ final class ServiceContextTests: XCTestCase {
     XCTAssertTrue(world.host.snapshotBox.snapshots.isEmpty)
     let response = UnsafeMutableRawPointer(world.host.words) + responseOffset
     XCTAssertEqual(response.load(fromByteOffset: 24, as: UInt8.self), 91)
+  }
+
+  /// A service operation and the close settlement it carries out use one
+  /// transfer-owner value state. The deferred close below leaves a routed
+  /// large reply for settlement to classify; the failing large reply then
+  /// prepares and finishes its own capture before that settlement. If the
+  /// operation's writeback overwrote settlement, or settlement routed a copy
+  /// of the owner, the value-local counters would lose one side of that
+  /// sequence even though the snapshots themselves live in shared storage.
+  func testServiceReplyPreservesTransferOwnerAcrossDeferredCloseSettlement() {
+    let kernel = CallHost(
+      channels: 2, queueBytes: 65_536, userWords: 12_288, channelTransfers: true)
+    let rig = ServiceRig(host: kernel.host, cpus: 1)
+    let process = kernel.host.process(handles: 16)
+    let user = CallUser(kernel, process)
+    let (a, b) = user.ring.kernel.createPair()
+    let port = user.createPort()
+    XCTAssertEqual(user.call(a, transaction: 51, port: port, key: 41), 0)
+    XCTAssertEqual(user.call(a, transaction: 52, port: port, key: 42), 0)
+    XCTAssertEqual(user.ring.kernel.take(b).status, 0)
+
+    func userAddress(_ offset: Int) -> UInt64 { Host.userBase + UInt64(offset) }
+    func writeMessage(_ bytes: [UInt8], at offset: Int) {
+      let base = UnsafeMutableRawPointer(kernel.host.words) + offset
+      for (index, byte) in bytes.enumerated() {
+        base.storeBytes(of: byte, toByteOffset: index, as: UInt8.self)
+      }
+    }
+    let queuedReplyAt = 0xC000
+    let largeBytes = 16 * 1024
+    writeMessage(CallUser.message(51, reply: true), at: queuedReplyAt)
+    var writeSpace = KernelChannelContext<Host.Machine, HostSnapshotTransfers>(
+      calls: kernel.host.context(process, thread: 0, objectWait: true),
+      channels: UnsafePointer(kernel.host.channels),
+      transfers: HostSnapshotTransfers(host: kernel.host))
+    writeSpace.routing = kernel.routing
+    var write = ChannelWriteCalls(
+      space: writeSpace, memory: Memory(host: kernel.host),
+      lifecycle: writeSpace.retirement(), transfers: HostSnapshotTransfers(host: kernel.host))
+    XCTAssertEqual(
+      write.call(
+        TarwinCall.channelWrite,
+        [b, userAddress(queuedReplyAt), UInt64(largeBytes), 0, 0]
+      ).status, 0)
+    XCTAssertEqual(kernel.host.snapshotBox.snapshots.count, 1)
+
+    let responseAt = 0x10000
+    writeMessage(serviceWire(77, response: true, byteCount: largeBytes, fill: 97), at: responseAt)
+
+    // Close the serving end without settling it, then make the service reply
+    // the operation whose exit settlement picks the close up. Both operations
+    // run on one registered kernel thread: settlement enters the machine's
+    // CPU boundary even when the operation itself never parks.
+    let running = rig.thread(server, on: 0, qos: SchedClass.interactive) {
+      () -> (UInt64, UInt64, ValueAccountingTransfers) in
+      let deferredService = Services(
+        calls: kernel.host.context(process, thread: self.server, objectWait: true),
+        services: UnsafePointer(rig.services), areas: rig.areas, memory: Memory(host: kernel.host),
+        transfers: ValueAccountingTransfers(host: kernel.host))
+      let deferred = KernelDeferredSettlementServiceContext(service: deferredService)
+      var closeHandles = HandleCalls(context: deferred)
+      let closed = closeHandles.call(TarwinCall.handleClose, [b]).status
+
+      var replyContext = Services(
+        calls: kernel.host.context(process, thread: self.server, objectWait: true),
+        services: UnsafePointer(rig.services), areas: rig.areas, memory: Memory(host: kernel.host),
+        transfers: ValueAccountingTransfers(host: kernel.host))
+      replyContext.routing = kernel.routing
+      var replies = ServiceReplyCalls(context: replyContext)
+      let replied = replies.call(
+        TarwinCall.serviceReply,
+        [a, 77, userAddress(responseAt), UInt64(largeBytes), 0, 0])
+      return (closed, replied.status, replies.context.transfers)
+    }
+    guard let outcome = running.result() else { return XCTFail("the service thread did not finish") }
+
+    XCTAssertEqual(outcome.0, 0)
+    XCTAssertEqual(outcome.1, status(20))
+    let transfers = outcome.2
+    XCTAssertEqual(transfers.prepares, 1)
+    XCTAssertEqual(transfers.finishes, 1)
+    // One read classifies the queued reply in the service operation's own
+    // routing pass; the second is the deferred close settlement's pass and
+    // therefore runs inside the owner's settlement serialization.
+    XCTAssertEqual(transfers.reads, 2)
+    XCTAssertEqual(transfers.settlementEntries, 1)
+    XCTAssertEqual(transfers.serializedReads, 1)
+    XCTAssertEqual(kernel.host.snapshotBox.snapshots.count, 1)
   }
 
   /// The waiting form is the same reply operation: its large response is
@@ -931,7 +1025,11 @@ final class ServiceContextTests: XCTestCase {
     XCTAssertEqual(served.1.resume, .resumed)
     XCTAssertFalse(served.1.completionOwnershipComposed)
     XCTAssertEqual(served.1.completionOperationsReleased, 0)
-    XCTAssertEqual(called.0, status(25))
+    // The request stayed retained because its handles never fitted the
+    // server's table, but the server thread was still the call's server.
+    // Its exit ends that donated call as Cancelled, exactly as a server
+    // leaving without replying must.
+    XCTAssertEqual(called.0, status(26))
     XCTAssertEqual(called.1, status(27))
   }
 
