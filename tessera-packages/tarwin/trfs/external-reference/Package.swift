@@ -13,6 +13,7 @@ let package = Package(
       dependencies: [
         .product(name: "TRFS", package: "trfs"),
         .product(name: "TarwinNetFS", package: "trfs"),
+        .product(name: "TarwinFsWire", package: "trfs"),
         .product(name: "TarwinReadOnlyFS", package: "trfs"),
         .product(name: "TarwinVirtioFS", package: "trfs"),
         "XrefCrypto",

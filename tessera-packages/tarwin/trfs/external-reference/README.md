@@ -130,9 +130,59 @@ identity, opaque symlink targets, exact xattr replacement, the truthful
 unsupported surface of base 9P2000 (including atomic append) and the
 Linux-dialect statfs/fsync operations. As with the format writer above,
 this is implementation diversity inside the repository for wire
-interoperability evidence, not interoperability with a third-party 9P
-server implementation such as QEMU's virtio-9p or the Linux v9fs client,
-which remains missing evidence.
+interoperability evidence.
+
+## Third-party 9P interoperability
+
+aio9p is a third-party asyncio implementation of the 9P protocol:
+
+| Reference | Version | Provenance |
+| --- | --- | --- |
+| aio9p | 0.3.3 | [PyPI](https://pypi.org/project/aio9p/), pinned in `run.sh` |
+
+Its provenance is independent of this repository, so byte-level agreement is
+external evidence rather than implementation diversity. aio9p is a
+work-in-progress implementation speaking base 9P2000 and 9P2000.u (never
+9P2000.L); its server side is complete enough for the positive operations
+below, while its client helpers for open, read and create carry incorrect
+message types, reply parsing or payload lengths in 0.3.3, so the client
+harness assembles those three fixed payload layouts from the package's own
+field codecs and documents each use. Its client receive loop retires a frame
+only when more than seven bytes are buffered, so a correct zero-payload
+reply (Rclunk, Rremove, Rwstat) is never reported to its caller when it is
+the tail of the byte stream; operations with empty replies are therefore
+fired without awaiting them and are proved through the non-empty reply of
+the next operation on the same ordered stream. Every other client operation
+uses the unmodified upstream helper.
+
+`Aio9pInteropTests` exercises both directions end to end:
+
+- `tools/aio9p_client.py` drives the production `NinePServer` as a real
+  subprocess over a socket pair: exact-version negotiation, attach, fid
+  cloning, create, positional writes through the unmodified upstream write
+  helper, exact reads, directory enumeration parsed by the package's own
+  stat record parser, a multi-component walk, removal, wstat truncation and
+  same-directory rename, dot and dot-dot walk resolution, and a failed walk
+  whose exact-shape base Rerror the package's own error parser accepts.
+  The backing volume is cross-checked in Swift afterwards: the bytes the
+  third-party client wrote are exactly the bytes the volume holds, and the
+  removed object is gone.
+- The production `NinePVolume` mounts `tools/aio9p_server.py` (aio9p's
+  in-memory example server) over a unix domain socket. Negotiation falls
+  back to base 9P2000 exactly once, root stat evidence and an empty
+  enumeration cross the wire, and one documented base-dialect deviation of
+  this third-party server is exercised exactly: it answers a failed walk
+  with the 9P2000.u errno word appended to a base-dialect Rerror. The
+  strict client refuses trailing bytes in a reply shape it validated, so
+  the volume reports I/O failure and fences the mount rather than treating
+  wire damage as absence. Because the server's own creation path probes
+  absence the same way, mutating volume operations cannot interoperate with
+  this server example; the positive surface above is the exact extent of
+  the interoperable contract.
+
+Interop with QEMU's virtio-9p server or the Linux v9fs client remains
+missing evidence; neither is installable evidence on the host platforms
+this package tests.
 
 ## FUSE virtio-fs protocol diversity
 
