@@ -11,10 +11,10 @@ private enum LifecycleJobControlOutcome {
 /// Job creation, replacement, kill, freeze and thaw for lifecycle
 /// composition. Object type, rights, handle-table installation, tree mutation
 /// and member kicks remain exactly where the object owner put them; this
-/// provider replaces only the wire half of the generic boundary. Fixed input
-/// is decoded and domain-checked by `JobPolicyWire`, and zero/default
-/// resolution uses `JobPolicyWireRequest` rather than a provider-private
-/// copy of those rules.
+/// provider replaces only the wire half of the generic boundary. Scalar shape
+/// is made canonical by `JobPolicyScalarContract`, fixed input is decoded and
+/// domain-checked by `JobPolicyWire`, and zero/default resolution uses
+/// `JobPolicyWireRequest` rather than a provider-private copy of those rules.
 ///
 /// The object job tree's `JobLimits` is the live owner representation. The
 /// canonical core policy is used as the normalization lattice at the edge and
@@ -84,12 +84,11 @@ public struct LifecycleJobControlCalls<C: JobControlContext>: CallProvider {
     unsafe Self.storeUInt64(words[7], into: output, at: 56)
   }
 
-  // Invariant: The user address is never made a pointer. Eight words are the
-  // complete fixed policy record and are copied before the canonical parse.
+  // Invariant: `address` has already been validated by
+  // `JobPolicyScalarContract`; this edge must not restate that geometry. The
+  // user address is never made a pointer. Eight words are the complete fixed
+  // policy record and are copied before the canonical parse.
   private mutating func decodeRequest(_ address: UInt64) -> JobPolicyWireRequest? {
-    guard address & 7 == 0, context.userRange.contains(address),
-      UInt64(JobPolicyWire.byteCount) <= context.userRange.upperBound - address
-    else { return nil }
     var wordStorage = InlineArray<8, UInt64>(repeating: 0)
     return withUnsafeMutableBytes(of: &wordStorage) { rawWords in
       let words = unsafe rawWords.bindMemory(to: UInt64.self)
@@ -170,8 +169,18 @@ public struct LifecycleJobControlCalls<C: JobControlContext>: CallProvider {
     guard let count = argumentCount(for: number) else { return Self.error(10) }
     guard words.count == Int(count) else { return Self.error(1) }
 
+    var jobWord = unsafe words[0]
+    var optionsAddress: UInt64 = 0
+    if number == TarwinCall.jobCreate || number == TarwinCall.jobSetPolicy {
+      guard case .valid(let scalar) = unsafe JobPolicyScalarContract.assess(
+        words: words, userRange: context.userRange)
+      else { return Self.error(1) }
+      jobWord = scalar.job
+      optionsAddress = scalar.optionsAddress
+    }
+
     var ownerJob: UInt64 = 0
-    switch unsafe context.withJobAndRealtimeSerialization(named: words[0], need: TarwinRights.manage, { key, _, _, _, _ in key.id }) {
+    switch unsafe context.withJobAndRealtimeSerialization(named: jobWord, need: TarwinRights.manage, { key, _, _, _, _ in key.id }) {
     case .invalidHandle: return Self.error(2)
     case .wrongType: return Self.error(3)
     case .accessDenied: return Self.error(4)
@@ -179,7 +188,7 @@ public struct LifecycleJobControlCalls<C: JobControlContext>: CallProvider {
     }
 
     if number == TarwinCall.jobKill || number == TarwinCall.jobFreeze || number == TarwinCall.jobThaw {
-      switch unsafe context.withJobAndRealtimeSerialization(named: words[0], need: TarwinRights.manage, { key, tree, _, kick, _ in
+      switch unsafe context.withJobAndRealtimeSerialization(named: jobWord, need: TarwinRights.manage, { key, tree, _, kick, _ in
         let transition: JobStateTransition
         switch number {
         case TarwinCall.jobKill:
@@ -200,9 +209,9 @@ public struct LifecycleJobControlCalls<C: JobControlContext>: CallProvider {
       }
     }
 
-    guard let request = unsafe decodeRequest(words[1]) else { return Self.error(1) }
+    guard let request = unsafe decodeRequest(optionsAddress) else { return Self.error(1) }
     if number == TarwinCall.jobSetPolicy {
-      switch unsafe context.withJobAndRealtimeSerialization(named: words[0], need: TarwinRights.manage, { key, tree, _, kick, realtimeSerialization in
+      switch unsafe context.withJobAndRealtimeSerialization(named: jobWord, need: TarwinRights.manage, { key, tree, _, kick, realtimeSerialization in
         guard let ceiling = tree.policy(key),
           let limits = Self.normalizedLimits(for: request, inheriting: ceiling, creating: false)
         else { return LifecycleJobControlOutcome.loose }
@@ -224,7 +233,7 @@ public struct LifecycleJobControlCalls<C: JobControlContext>: CallProvider {
 
     guard let header = unsafe context.mintJob(ownerJob: ownerJob) else { return Self.error(30) }
     let additionalOccupiedBytes = context.additionalOccupiedJobMemory
-    let outcome = unsafe context.withJobAndRealtimeSerialization(named: words[0], need: TarwinRights.manage) { key, tree, table, _, realtimeSerialization in
+    let outcome = unsafe context.withJobAndRealtimeSerialization(named: jobWord, need: TarwinRights.manage) { key, tree, table, _, realtimeSerialization in
       guard let ceiling = tree.policy(key),
         let limits = Self.normalizedLimits(for: request, inheriting: ceiling, creating: true)
       else { return LifecycleJobControlOutcome.loose }

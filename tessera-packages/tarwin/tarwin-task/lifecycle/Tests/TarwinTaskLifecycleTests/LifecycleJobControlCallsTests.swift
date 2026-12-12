@@ -222,6 +222,23 @@ final class LifecycleJobControlCallsTests: XCTestCase {
       residentBefore.map { $0 + registrationCharge })
   }
 
+  func testMalformedPolicyScalarGeometryIsRefusedBeforeObjectProofOrCopy() {
+    for offset in [UInt64(1), 8] {
+      let fixture = LifecycleJobFixture()!
+      var calls = LifecycleJobControlCalls(context: fixture)
+      fixture.policy()
+      let address = LifecycleJobFixture.policyAddress + offset
+
+      let result = fixture.invoke(&calls, TarwinCall.jobCreate, [fixture.rootName, address])
+
+      XCTAssertEqual(result.code, 1, "options offset \(offset) reached job creation")
+      XCTAssertEqual(fixture.serializedLookups, 0)
+      XCTAssertEqual(fixture.reads, 0)
+      XCTAssertEqual(fixture.mintUsed, 0)
+      XCTAssertEqual(fixture.unminted, 0)
+    }
+  }
+
   func testReservedWireBytesAreMalformedBeforeJobMutation() {
     let fixture = LifecycleJobFixture()!
     var calls = LifecycleJobControlCalls(context: fixture)

@@ -33,7 +33,7 @@ public struct LifecycleCalls<
   private var processCurrent: ProcessCurrentCalls<TaskContext>
   private var processExit: ProcessExitCalls<TaskContext>
   private var processControl: ProcessControlCalls<TaskContext>
-  private var processCreation: ProcessCreationCalls<LifecycleProcessCreationContext<TaskContext>>
+  private var processCreation: LifecycleProcessCreationCalls<TaskContext>
   private var processLaunch: LifecycleProcessLaunchCalls<LaunchContext>
   private var jobControl: LifecycleJobControlCalls<TaskContext>
   private var threadCurrent: ThreadCurrentCalls<TaskContext>
@@ -67,9 +67,8 @@ public struct LifecycleCalls<
     processCurrent = ProcessCurrentCalls(context: task)
     processExit = ProcessExitCalls(context: task)
     processControl = ProcessControlCalls(context: task)
-    processCreation = ProcessCreationCalls(
-      context: LifecycleProcessCreationContext(
-        base: task, defaultStackSize: processDefaultStackSize))
+    processCreation = LifecycleProcessCreationCalls(
+      context: task, defaultStackSize: processDefaultStackSize)
     processLaunch = LifecycleProcessLaunchCalls(
       context: launch, defaultStackSize: processDefaultStackSize)
     jobControl = LifecycleJobControlCalls(context: task)

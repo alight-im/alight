@@ -156,6 +156,106 @@ public enum ProcessLaunchInitialEntriesAssessment: Equatable, Sendable {
   case refused(ProcessLaunchInitialEntriesIssue)
 }
 
+/// One decoded fixed-size version-one `LaunchOptions` input record. This
+/// value preserves every user-memory address, count, handle word and zero
+/// selector exactly while proving the fixed-shape rules that need neither a
+/// copied name nor machine default evidence. It exists so a syscall provider
+/// can copy the variable extents the record names without privately
+/// restating the wire offsets or fixed validation.
+public struct ProcessLaunchOptionsWireRequest: Equatable, Sendable {
+  /// User address of the diagnostic-name bytes. Zero is valid only when
+  /// `nameCount` is zero; range and accessibility are syscall-owner proofs.
+  public let nameAddress: UInt64
+  /// Exact byte count of the diagnostic name, at most 64.
+  public let nameCount: UInt64
+  /// Raw handle of the optional LaunchInfo memory object. Zero means none;
+  /// type, rights and read access are object-owner proofs.
+  public let argumentsMemory: UInt64
+  /// User address of the startup-entry vector. A nonempty vector must be
+  /// nonzero and eight-byte aligned because every entry contains a handle.
+  public let initialEntriesAddress: UInt64
+  /// Number of startup entries, bounded by the canonical startup contract.
+  public let initialEntryCount: UInt32
+  /// Version-one launch flags; only suspension, QoS inheritance and
+  /// confinement bits are representable.
+  public let flags: UInt32
+  /// Raw handle of the requested job. Zero means the caller's job.
+  public let job: UInt64
+  /// Requested main-thread stack bytes, or zero for the system default.
+  public let stackSize: UInt64
+  /// Version-one reserved word, which must be zero.
+  public let reserved: UInt64
+
+  /// Validate every fixed-shape rule that needs neither copied variable
+  /// input nor machine default evidence. The semantic constructor repeats
+  /// this domain check so a malformed value cannot exist even if fixed parsing
+  /// and normalization drift apart.
+  public init?(
+    nameAddress: UInt64,
+    nameCount: UInt64,
+    argumentsMemory: UInt64,
+    initialEntriesAddress: UInt64,
+    initialEntryCount: UInt32,
+    flags: UInt32,
+    job: UInt64,
+    stackSize: UInt64,
+    reserved: UInt64
+  ) {
+    guard nameCount <= UInt64(ProcessDiagnosticName.maximumByteCount),
+      nameCount == 0 || nameAddress != 0,
+      initialEntryCount <= UInt32(StartupMessageContract.maximumLaunchParentEntryCount),
+      initialEntryCount == 0 || (initialEntriesAddress != 0 && initialEntriesAddress & 7 == 0),
+      flags & ~ProcessLaunchOptionsContract.validFlagsMask == 0,
+      reserved == 0
+    else { return nil }
+    self.nameAddress = nameAddress
+    self.nameCount = nameCount
+    self.argumentsMemory = argumentsMemory
+    self.initialEntriesAddress = initialEntriesAddress
+    self.initialEntryCount = initialEntryCount
+    self.flags = flags
+    self.job = job
+    self.stackSize = stackSize
+    self.reserved = reserved
+  }
+
+  /// Resolve this fixed request against the exact copied name byte range it
+  /// names and the system-information owner's default-stack evidence. A
+  /// count mismatch is authority substitution rather than malformed text:
+  /// the syscall owner copied a different extent than the fixed record asked
+  /// it to copy, so no normalized options may exist.
+  public func normalizedOptions(
+    copiedName: UnsafeRawBufferPointer,
+    defaultStackSize: UInt64
+  ) -> ProcessLaunchOptionsNormalizationAssessment {
+    guard copiedName.count == Int(nameCount) else {
+      return .refused(.copiedNameCountMismatch(expected: Int(nameCount), copied: copiedName.count))
+    }
+    guard DiagnosticUTF8.isValid(copiedName) else { return .refused(.malformedNameUTF8) }
+    guard let name = ProcessDiagnosticName(copiedName) else {
+      return .refused(.inconsistentOptions)
+    }
+    guard stackSize != 0 || defaultStackSize != 0 else { return .refused(.absentDefaultStack) }
+    guard let contract = ProcessLaunchOptionsContract(
+      name: name,
+      argumentsMemory: argumentsMemory,
+      initialEntriesAddress: initialEntriesAddress,
+      initialEntryCount: initialEntryCount,
+      flags: flags,
+      job: job,
+      stackSize: stackSize,
+      reserved: reserved,
+      defaultStackSize: defaultStackSize)
+    else {
+      // Fixed validation and the checks above cover the complete constructor
+      // domain. Reaching this branch means the two validations drifted apart;
+      // fail closed rather than guessing which rule is true.
+      return .refused(.inconsistentOptions)
+    }
+    return .valid(contract)
+  }
+}
+
 /// Fixed 64-byte version-one `LaunchOptions` input record. The syscall
 /// copies exactly these bytes before copying the variable-length name and
 /// startup-entry list. This codec validates all fixed-shape rules that do
@@ -164,16 +264,15 @@ public enum ProcessLaunchInitialEntriesAssessment: Equatable, Sendable {
 public enum ProcessLaunchOptionsWire {
   public static let byteCount = 64
 
-  /// Validate and normalize one fixed options record plus the exact copied
-  /// name byte range named inside it. `bytes` must be precisely the fixed
-  /// record: trailing bytes are not part of version-one input and accepting
-  /// them would make a copied syscall buffer's size ambiguous. Validation
-  /// order is total and allocation-free; no input is partially normalized.
-  public static func assess(
-    bytes: UnsafeRawBufferPointer,
-    copiedName: UnsafeRawBufferPointer,
-    defaultStackSize: UInt64
-  ) -> ProcessLaunchOptionsWireAssessment {
+  /// Parse exactly one fixed input record. Unlike object-information output
+  /// buffers, this is a copied syscall input shape: trailing bytes are not a
+  /// larger receiving buffer and accepting them would make the provider's
+  /// copy size part of the ABI. The returned request exposes the variable
+  /// name and startup-entry extents exactly so the caller can copy them
+  /// without restating offsets or fixed validation.
+  public static func parse(
+    _ bytes: UnsafeRawBufferPointer
+  ) -> ProcessLaunchOptionsWireParseAssessment {
     guard bytes.count == byteCount else {
       return .refused(.inexactByteCount(expected: byteCount, actual: bytes.count))
     }
@@ -183,13 +282,6 @@ public enum ProcessLaunchOptionsWire {
       return .refused(.nameTooLong(nameCount))
     }
     guard nameCount == 0 || nameAddress != 0 else { return .refused(.invalidNameAddress) }
-    guard copiedName.count == Int(nameCount) else {
-      return .refused(.copiedNameCountMismatch(expected: Int(nameCount), copied: copiedName.count))
-    }
-    guard DiagnosticUTF8.isValid(copiedName) else { return .refused(.malformedNameUTF8) }
-    guard let name = ProcessDiagnosticName(copiedName) else {
-      return .refused(.inconsistentOptions)
-    }
 
     let argumentsMemory = loadUInt64(bytes, at: 16)
     let initialEntriesAddress = loadUInt64(bytes, at: 24)
@@ -207,24 +299,46 @@ public enum ProcessLaunchOptionsWire {
     let unknownFlags = flags & ~ProcessLaunchOptionsContract.validFlagsMask
     guard unknownFlags == 0 else { return .refused(.unknownFlags(unknownFlags)) }
     guard reserved == 0 else { return .refused(.nonzeroReserved) }
-    guard stackSize != 0 || defaultStackSize != 0 else { return .refused(.absentDefaultStack) }
-    guard let contract = ProcessLaunchOptionsContract(
-      name: name,
+    guard let request = ProcessLaunchOptionsWireRequest(
+      nameAddress: nameAddress,
+      nameCount: nameCount,
       argumentsMemory: argumentsMemory,
       initialEntriesAddress: initialEntriesAddress,
       initialEntryCount: initialEntryCount,
       flags: flags,
       job: job,
       stackSize: stackSize,
-      reserved: reserved,
-      defaultStackSize: defaultStackSize)
+      reserved: reserved)
     else {
-      // The detailed validation above is the complete normalization rule.
-      // Reaching this branch means that rule and the constructor drifted;
-      // fail closed rather than guessing which input was malformed.
-      return .refused(.inconsistentOptions)
+      // The detailed validation above is the complete fixed-input rule.
+      // Reaching this branch means codec and request validation drifted;
+      // fail closed rather than choosing one interpretation.
+      return .refused(.inconsistentFixedInput)
     }
-    return .valid(contract)
+    return .valid(request)
+  }
+
+  /// Validate and normalize one fixed options record plus the exact copied
+  /// name byte range named inside it. Validation order is fixed parsing and
+  /// then copied-name/default normalization; no input is partially
+  /// normalized and no private field decoding is needed by the caller.
+  public static func assess(
+    bytes: UnsafeRawBufferPointer,
+    copiedName: UnsafeRawBufferPointer,
+    defaultStackSize: UInt64
+  ) -> ProcessLaunchOptionsWireAssessment {
+    switch parse(bytes) {
+    case .refused(let issue):
+      return .refused(ProcessLaunchOptionsWireIssue(fixed: issue))
+    case .valid(let request):
+      switch request.normalizedOptions(
+        copiedName: copiedName, defaultStackSize: defaultStackSize)
+      {
+      case .valid(let contract): return .valid(contract)
+      case .refused(let issue):
+        return .refused(ProcessLaunchOptionsWireIssue(normalization: issue))
+      }
+    }
   }
 
   private static func loadUInt32(_ bytes: UnsafeRawBufferPointer, at offset: Int) -> UInt32 {
@@ -240,6 +354,34 @@ public enum ProcessLaunchOptionsWire {
   }
 }
 
+public enum ProcessLaunchOptionsWireParseIssue: Equatable, Sendable {
+  case inexactByteCount(expected: Int, actual: Int)
+  case nameTooLong(UInt64)
+  case invalidNameAddress
+  case tooManyInitialEntries(UInt32)
+  case invalidInitialEntriesAddress
+  case unknownFlags(UInt32)
+  case nonzeroReserved
+  case inconsistentFixedInput
+}
+
+public enum ProcessLaunchOptionsWireParseAssessment: Equatable, Sendable {
+  case valid(ProcessLaunchOptionsWireRequest)
+  case refused(ProcessLaunchOptionsWireParseIssue)
+}
+
+public enum ProcessLaunchOptionsNormalizationIssue: Equatable, Sendable {
+  case copiedNameCountMismatch(expected: Int, copied: Int)
+  case malformedNameUTF8
+  case absentDefaultStack
+  case inconsistentOptions
+}
+
+public enum ProcessLaunchOptionsNormalizationAssessment: Equatable, Sendable {
+  case valid(ProcessLaunchOptionsContract)
+  case refused(ProcessLaunchOptionsNormalizationIssue)
+}
+
 public enum ProcessLaunchOptionsWireIssue: Equatable, Sendable {
   case inexactByteCount(expected: Int, actual: Int)
   case nameTooLong(UInt64)
@@ -252,6 +394,40 @@ public enum ProcessLaunchOptionsWireIssue: Equatable, Sendable {
   case nonzeroReserved
   case absentDefaultStack
   case inconsistentOptions
+
+  init(fixed issue: ProcessLaunchOptionsWireParseIssue) {
+    switch issue {
+    case .inexactByteCount(let expected, let actual):
+      self = .inexactByteCount(expected: expected, actual: actual)
+    case .nameTooLong(let count):
+      self = .nameTooLong(count)
+    case .invalidNameAddress:
+      self = .invalidNameAddress
+    case .tooManyInitialEntries(let count):
+      self = .tooManyInitialEntries(count)
+    case .invalidInitialEntriesAddress:
+      self = .invalidInitialEntriesAddress
+    case .unknownFlags(let flags):
+      self = .unknownFlags(flags)
+    case .nonzeroReserved:
+      self = .nonzeroReserved
+    case .inconsistentFixedInput:
+      self = .inconsistentOptions
+    }
+  }
+
+  init(normalization issue: ProcessLaunchOptionsNormalizationIssue) {
+    switch issue {
+    case .copiedNameCountMismatch(let expected, let copied):
+      self = .copiedNameCountMismatch(expected: expected, copied: copied)
+    case .malformedNameUTF8:
+      self = .malformedNameUTF8
+    case .absentDefaultStack:
+      self = .absentDefaultStack
+    case .inconsistentOptions:
+      self = .inconsistentOptions
+    }
+  }
 }
 
 public enum ProcessLaunchOptionsWireAssessment: Equatable, Sendable {

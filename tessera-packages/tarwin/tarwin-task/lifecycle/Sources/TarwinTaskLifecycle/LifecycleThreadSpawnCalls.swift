@@ -4,7 +4,8 @@ import TarwinSyscall
 import TarwinTaskCore
 
 /// `Thread.spawn` for lifecycle composition. The generic context remains the
-/// machine, memory, scheduler, object and job owner, but the scalar and text
+/// machine, memory, scheduler, object and job owner, but the scalar input is
+/// first made canonical by `ThreadSpawnScalarContract` and the fixed/text
 /// input it consumes is normalized only by `ThreadSpawnOptionsWire`. In
 /// particular zero stack and guard selectors never reach that owner as
 /// ambiguous numbers: the wire contract resolves them against explicit
@@ -74,15 +75,12 @@ public struct LifecycleThreadSpawnCalls<C: ThreadSpawnContext>: CallProvider {
   // the context's fault-recoverable `readBytes` edge.
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     guard number == TarwinCall.threadSpawn else { return Self.error(10) }
-    guard words.count == 3 else { return Self.error(1) }
-    let entry = unsafe words[0]
-    let argument = unsafe words[1]
-    let optionsAddress = unsafe words[2]
-    guard entry != 0,
-      userBufferInRange(
-        optionsAddress, UInt64(ThreadSpawnOptionsWire.byteCount),
-        context.userRange.lowerBound, context.userRange.upperBound)
+    guard case .valid(let scalar) = unsafe ThreadSpawnScalarContract.assess(
+      words: words, userRange: context.userRange)
     else { return Self.error(1) }
+    let entry = scalar.entry
+    let argument = scalar.argument
+    let optionsAddress = scalar.optionsAddress
 
     var fixedStorage = InlineArray<40, UInt8>(repeating: 0)
     let copiedFixed = withUnsafeMutableBytes(of: &fixedStorage) { raw in

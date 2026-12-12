@@ -13,23 +13,6 @@ import TarwinTaskCore
 // make the kernel scan or copy more by naming more processes, threads or
 // handles.
 
-private func lifecycleLoadUInt32(_ bytes: UnsafeRawBufferPointer, at offset: Int) -> UInt32 {
-  let byte0 = unsafe bytes[offset]
-  let byte1 = unsafe bytes[offset + 1]
-  let byte2 = unsafe bytes[offset + 2]
-  let byte3 = unsafe bytes[offset + 3]
-  return UInt32(byte0)
-    | UInt32(byte1) << 8
-    | UInt32(byte2) << 16
-    | UInt32(byte3) << 24
-}
-
-private func lifecycleLoadUInt64(_ bytes: UnsafeRawBufferPointer, at offset: Int) -> UInt64 {
-  let low = unsafe lifecycleLoadUInt32(bytes, at: offset)
-  let high = unsafe lifecycleLoadUInt32(bytes, at: offset + 4)
-  return UInt64(low) | UInt64(high) << 32
-}
-
 private func lifecycleStoreUInt32(
   _ value: UInt32, into output: UnsafeMutableRawBufferPointer, at offset: Int
 ) {
@@ -119,13 +102,60 @@ public struct LifecycleProcessCreationContext<C: ProcessCreationContext>: Proces
   }
 }
 
-/// `Process.launch` for lifecycle composition. Validation is sequenced around
-/// authority rather than convenience: executable and port preflight precede
-/// the fixed copy, the selected job is proved before variable-sized input is
-/// copied, and only after the canonical options and every parent startup entry
-/// pass validation does the launch implementation receive the exact copied
-/// bytes. Validation itself moves nothing, so malformed input cannot consume
-/// a startup handle before being refused.
+/// Lifecycle's `Process.create`/`Process.start` provider boundary. Scalar
+/// input to creation is assessed by `ProcessCreateScalarContract` before the
+/// object owner's preflight or any user-memory copy can be consumed. The
+/// fixed argument block itself is still copied once by the generic creation
+/// provider because its `ProcessCreateRequest` construction evidence is
+/// module-owned; `LifecycleProcessCreationContext` remains the canonical-wire
+/// validation adapter around that handoff. This composition therefore gives
+/// lifecycle one canonical scalar edge without copying user memory twice or
+/// reconstructing object-owner request evidence unsafely.
+public struct LifecycleProcessCreationCalls<C: ProcessCreationContext>: CallProvider {
+  private var base: ProcessCreationCalls<LifecycleProcessCreationContext<C>>
+
+  public init(context: C, defaultStackSize: UInt64) {
+    base = ProcessCreationCalls(
+      context: LifecycleProcessCreationContext(
+        base: context, defaultStackSize: defaultStackSize))
+  }
+
+  public func argumentCount(for number: UInt64) -> UInt32? {
+    base.argumentCount(for: number)
+  }
+
+  public func copyUserWords(
+    from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>
+  ) -> Bool {
+    base.copyUserWords(from: address, into: destination)
+  }
+
+  private static func error(_ code: UInt32) -> CallResult {
+    CallResult(status: syscallStatus(code, 1))
+  }
+
+  // Invariant: scalar assessment happens before delegation and performs no
+  // memory access. Valid input is forwarded unchanged, so the generic provider
+  // remains the single copier of the fixed argument block.
+  public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
+    if number == TarwinCall.processCreate {
+      guard case .valid = unsafe ProcessCreateScalarContract.assess(
+        words: words, userRange: base.context.userRange)
+      else { return Self.error(1) }
+    }
+    return base.invoke(number: number, words: words)
+  }
+}
+
+/// `Process.launch` for lifecycle composition. Scalar shape is canonicalized
+/// by `ProcessLaunchScalarContract`, while fixed bytes are decoded only by
+/// `ProcessLaunchOptionsWire`. Validation is sequenced around authority rather
+/// than convenience: executable and port preflight precede the fixed copy, the
+/// selected job is proved before variable-sized input is copied, and only
+/// after the canonical options and every parent startup entry pass validation
+/// does the launch implementation receive the exact copied bytes. Validation
+/// itself moves nothing, so malformed input cannot consume a startup handle
+/// before being refused.
 public struct LifecycleProcessLaunchCalls<C: ProcessLaunchContext>: CallProvider {
   public var context: C
   public let defaultStackSize: UInt64
@@ -185,15 +215,13 @@ public struct LifecycleProcessLaunchCalls<C: ProcessLaunchContext>: CallProvider
   // nothing into it.
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     guard number == TarwinCall.processLaunch else { return Self.error(10) }
-    guard words.count == 4 else { return Self.error(1) }
-    let executable = unsafe words[0]
-    let optionsAddress = unsafe words[1]
-    let port = unsafe words[2]
-    let key = unsafe words[3]
-    guard userBufferInRange(
-      optionsAddress, UInt64(ProcessLaunchOptionsWire.byteCount),
-      context.userRange.lowerBound, context.userRange.upperBound)
+    guard case .valid(let scalar) = unsafe ProcessLaunchScalarContract.assess(
+      words: words, userRange: context.userRange)
     else { return Self.error(1) }
+    let executable = scalar.executable
+    let optionsAddress = scalar.optionsAddress
+    let port = scalar.port
+    let key = scalar.key
     if let failure = unsafe context.preflight(executable: executable, job: 0, port: port) {
       return Self.preflightError(failure)
     }
@@ -204,38 +232,22 @@ public struct LifecycleProcessLaunchCalls<C: ProcessLaunchContext>: CallProvider
     }
     guard copiedFixed else { return Self.error(1) }
 
-    let fields = withUnsafeBytes(of: &fixedStorage) { raw in
-      unsafe (
-        nameAddress: lifecycleLoadUInt64(raw, at: 0),
-        nameCount: lifecycleLoadUInt64(raw, at: 8),
-        initialEntriesAddress: lifecycleLoadUInt64(raw, at: 24),
-        initialCount: lifecycleLoadUInt32(raw, at: 32),
-        flags: lifecycleLoadUInt32(raw, at: 36),
-        job: lifecycleLoadUInt64(raw, at: 40),
-        stackSize: lifecycleLoadUInt64(raw, at: 48),
-        reserved: lifecycleLoadUInt64(raw, at: 56)
-      )
+    let parse = withUnsafeBytes(of: &fixedStorage) { raw in
+      unsafe ProcessLaunchOptionsWire.parse(raw)
     }
-    guard fields.nameCount <= UInt64(ProcessDiagnosticName.maximumByteCount),
-      fields.nameCount == 0 || fields.nameAddress != 0,
-      fields.initialCount <= UInt32(StartupMessageContract.maximumLaunchParentEntryCount),
-      fields.initialCount == 0
-        || (fields.initialEntriesAddress != 0 && fields.initialEntriesAddress & 7 == 0),
-      fields.flags & ~ProcessLaunchOptionsContract.validFlagsMask == 0,
-      fields.reserved == 0
-    else { return Self.error(1) }
+    guard case .valid(let request) = parse else { return Self.error(1) }
 
-    let initialCount64 = UInt64(fields.initialCount)
+    let initialCount64 = UInt64(request.initialEntryCount)
     let initialByteCount = initialCount64 * 16
     guard userBufferInRange(
-      fields.nameAddress, fields.nameCount,
+      request.nameAddress, request.nameCount,
       context.userRange.lowerBound, context.userRange.upperBound),
       userBufferInRange(
-        fields.initialEntriesAddress, initialByteCount,
+        request.initialEntriesAddress, initialByteCount,
         context.userRange.lowerBound, context.userRange.upperBound)
     else { return Self.error(1) }
     if let failure = unsafe context.preflight(
-      executable: executable, job: fields.job, port: port)
+      executable: executable, job: request.job, port: port)
     {
       return Self.preflightError(failure)
     }
@@ -247,10 +259,15 @@ public struct LifecycleProcessLaunchCalls<C: ProcessLaunchContext>: CallProvider
         let entryBytes = unsafe UnsafeMutableRawBufferPointer(
           rebasing: entryRaw[..<Int(initialByteCount)])
         let nameBytes = unsafe UnsafeMutableRawBufferPointer(
-          rebasing: nameRaw[..<Int(fields.nameCount)])
-        guard unsafe context.readBytes(from: fields.initialEntriesAddress, into: entryBytes),
-          unsafe context.readBytes(from: fields.nameAddress, into: nameBytes)
-        else { return Self.error(1) }
+          rebasing: nameRaw[..<Int(request.nameCount)])
+        if initialByteCount != 0 {
+          guard unsafe context.readBytes(from: request.initialEntriesAddress, into: entryBytes)
+          else { return Self.error(1) }
+        }
+        if request.nameCount != 0 {
+          guard unsafe context.readBytes(from: request.nameAddress, into: nameBytes)
+          else { return Self.error(1) }
+        }
 
         let entryInput = unsafe UnsafeRawBufferPointer(entryBytes)
         switch unsafe StartupMessageContract.validateParentEntryWire(bytes: entryInput) {
@@ -261,10 +278,8 @@ public struct LifecycleProcessLaunchCalls<C: ProcessLaunchContext>: CallProvider
         }
 
         let nameInput = unsafe UnsafeRawBufferPointer(nameBytes)
-        let assessment = withUnsafeBytes(of: &fixedStorage) { raw in
-          unsafe ProcessLaunchOptionsWire.assess(
-            bytes: raw, copiedName: nameInput, defaultStackSize: defaultStackSize)
-        }
+        let assessment = unsafe request.normalizedOptions(
+          copiedName: nameInput, defaultStackSize: defaultStackSize)
         guard case .valid(let contract) = assessment else { return Self.error(1) }
         var launchFlags: UInt32 = 0
         if contract.startSuspended {

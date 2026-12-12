@@ -199,6 +199,63 @@ private func assessLaunchOptions(
   #expect(outcome == .refused(.entries(.reservedTag(entry: 0, tag: 1))))
 }
 
+@Test func launchOptionsFixedParseExposesCanonicalFieldsWithoutPrivateOffsetDecoding() {
+  let wire = launchOptionsWire(
+    nameAddress: 0x1111,
+    nameCount: 3,
+    argumentsMemory: 72,
+    initialEntriesAddress: 0x2220,
+    initialEntryCount: 7,
+    flags: ProcessLaunchOptionsContract.suspendedFlag | ProcessLaunchOptionsContract.confinedFlag,
+    job: 93,
+    stackSize: 48 * 1024)
+  let parsed = wire.withUnsafeBytes { bytes in
+    ProcessLaunchOptionsWire.parse(bytes)
+  }
+
+  guard case .valid(let request) = parsed else {
+    Issue.record("valid fixed launch input was refused: \(parsed)")
+    return
+  }
+  #expect(request.nameAddress == 0x1111)
+  #expect(request.nameCount == 3)
+  #expect(request.argumentsMemory == 72)
+  #expect(request.initialEntriesAddress == 0x2220)
+  #expect(request.initialEntryCount == 7)
+  #expect(
+    request.flags
+      == (ProcessLaunchOptionsContract.suspendedFlag | ProcessLaunchOptionsContract.confinedFlag))
+  #expect(request.job == 93)
+  #expect(request.stackSize == 48 * 1024)
+  #expect(request.reserved == 0)
+}
+
+@Test func launchOptionsFixedParseAndNormalizationAreSeparateTotalEdges() {
+  let malformed = launchOptionsWire(flags: 8, reserved: 1)
+  let parseRefusal = malformed.withUnsafeBytes { bytes in
+    ProcessLaunchOptionsWire.parse(bytes)
+  }
+  // Fixed parsing stops at the first malformed fixed fact, before any copied
+  // name or default-stack evidence can be interpreted.
+  #expect(parseRefusal == .refused(.unknownFlags(8)))
+
+  let parsed = launchOptionsWire().withUnsafeBytes { bytes in
+    ProcessLaunchOptionsWire.parse(bytes)
+  }
+  guard case .valid(let request) = parsed else {
+    Issue.record("valid fixed launch input was refused")
+    return
+  }
+  let wrongCopy = [UInt8](repeating: 0x61, count: 4).withUnsafeBytes { copied in
+    request.normalizedOptions(copiedName: copied, defaultStackSize: 128 * 1024)
+  }
+  #expect(wrongCopy == .refused(.copiedNameCountMismatch(expected: 5, copied: 4)))
+  let noDefault = [UInt8](repeating: 0x61, count: 5).withUnsafeBytes { copied in
+    request.normalizedOptions(copiedName: copied, defaultStackSize: 0)
+  }
+  #expect(noDefault == .refused(.absentDefaultStack))
+}
+
 @Test func launchOptionsValidationStaysBoundedAtMaximumEntryCapacity() {
   let wire = launchOptionsWire(initialEntryCount: 256)
   let entries = (0..<256).map { index in

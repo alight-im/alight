@@ -65,11 +65,10 @@ extension CreationBoundaryContext: ProcessCreationContext {
 private func makeCreationCalls(
   _ context: CreationBoundaryContext,
   defaultStackSize: UInt64
-) -> ProcessCreationCalls<LifecycleProcessCreationContext<CreationBoundaryContext>> {
-  ProcessCreationCalls(
-    context: LifecycleProcessCreationContext(
-      base: context,
-      defaultStackSize: defaultStackSize))
+) -> LifecycleProcessCreationCalls<CreationBoundaryContext> {
+  LifecycleProcessCreationCalls(
+    context: context,
+    defaultStackSize: defaultStackSize)
 }
 
 private struct CapturedLaunch {
@@ -192,6 +191,22 @@ private func invokeLaunch(
 }
 
 final class LifecycleLaunchBoundaryTests: XCTestCase {
+  func testProcessCreateMalformedScalarGeometryIsRefusedBeforePreflightOrCopy() {
+    for address in [129, 4096 - 56] {
+      let context = CreationBoundaryContext()
+      var calls = makeCreationCalls(context, defaultStackSize: 1024)
+      let words: [UInt64] = [7, 9, UInt64(address)]
+
+      let result = words.withUnsafeBufferPointer { buffer in
+        calls.invoke(number: TarwinCall.processCreate, words: buffer)
+      }
+
+      XCTAssertEqual(result.code, 1, "options address \(address) reached creation")
+      XCTAssertTrue(context.preflights.isEmpty)
+      XCTAssertTrue(context.createdRequests.isEmpty)
+    }
+  }
+
   func testProcessCreateAdmitsDefaultStackEvidenceAndForwardsCanonicalIdentity() {
     let context = CreationBoundaryContext()
     var memory = context.memory
@@ -432,6 +447,64 @@ final class LifecycleLaunchBoundaryTests: XCTestCase {
 
     XCTAssertEqual(result.code, 1)
     XCTAssertTrue(context.launches.isEmpty)
+  }
+
+  func testProcessLaunchByteGranularAndExactFinalOptionsExtentReachTheCopyEdge() {
+    for byteOffset in [1, 0] {
+      let context = LaunchBoundaryContext()
+      context.memory = validLaunchMemory()
+      let finalBase = byteOffset == 1 ? BoundaryLayout.options + 1 : context.memory.count - 64
+      let fixed = Array(context.memory[BoundaryLayout.options..<BoundaryLayout.options + 64])
+      for index in 0..<64 {
+        context.memory[finalBase + index] = fixed[index]
+      }
+      var calls = LifecycleProcessLaunchCalls(context: context, defaultStackSize: 1024)
+      let words: [UInt64] = [11, UInt64(finalBase), 22, 33]
+
+      let result = words.withUnsafeBufferPointer { buffer in
+        calls.invoke(number: TarwinCall.processLaunch, words: buffer)
+      }
+
+      XCTAssertEqual(result.status, 0, "options offset \(byteOffset) was refused")
+      XCTAssertEqual(context.launches.count, 1)
+    }
+  }
+
+  func testProcessLaunchOptionsOutsideUserMemoryIsRefusedBeforePreflightOrCopy() {
+    let context = LaunchBoundaryContext()
+    context.memory = validLaunchMemory()
+    var calls = LifecycleProcessLaunchCalls(context: context, defaultStackSize: 1024)
+    let words: [UInt64] = [11, UInt64(context.memory.count - 63), 22, 33]
+
+    let result = words.withUnsafeBufferPointer { buffer in
+      calls.invoke(number: TarwinCall.processLaunch, words: buffer)
+    }
+
+    XCTAssertEqual(result.code, 1)
+    XCTAssertTrue(context.preflights.isEmpty)
+    XCTAssertEqual(context.readCount, 0)
+    XCTAssertTrue(context.launches.isEmpty)
+  }
+
+  func testProcessLaunchEmptyVariableExtentsPerformNoUserAccessRegardlessOfAddress() {
+    let context = LaunchBoundaryContext()
+    context.memory = validLaunchMemory()
+    writeLaunchOptions(
+      into: &context.memory,
+      nameCount: 0,
+      entryCount: 0,
+      entryAddress: UInt64.max - 3,
+      nameAddress: UInt64.max - 7)
+    var calls = LifecycleProcessLaunchCalls(context: context, defaultStackSize: 1024)
+
+    let result = invokeLaunch(&calls)
+
+    XCTAssertEqual(result.status, 0)
+    XCTAssertEqual(context.readCount, 1, "only the fixed options record may be copied")
+    XCTAssertEqual(context.launches.count, 1)
+    XCTAssertEqual(context.launches[0].name, [])
+    XCTAssertEqual(context.launches[0].initialEntries, [])
+    XCTAssertEqual(context.launches[0].initialCount, 0)
   }
 
   func testProcessLaunchRefusesAbsentDefaultStack() {

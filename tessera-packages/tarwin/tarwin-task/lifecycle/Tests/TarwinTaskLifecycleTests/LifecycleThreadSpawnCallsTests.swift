@@ -298,6 +298,56 @@ final class LifecycleThreadSpawnCallsTests: XCTestCase {
     XCTAssertTrue(context.spawns.isEmpty)
   }
 
+  func testByteGranularOptionsAddressReachesTheCopyEdgeExactly() {
+    let context = ThreadSpawnBoundaryContext()
+    context.memory = validThreadSpawnMemory()
+    let fixed = Array(context.memory[SpawnBoundaryLayout.options..<SpawnBoundaryLayout.options + 40])
+    for index in 0..<40 {
+      context.memory[SpawnBoundaryLayout.options + 1 + index] = fixed[index]
+    }
+    var calls = LifecycleThreadSpawnCalls(
+      context: context, isa: .aarch64, defaultStackSize: 8192)
+
+    let result = invokeThreadSpawn(
+      &calls, optionsAddress: UInt64(SpawnBoundaryLayout.options + 1))
+
+    XCTAssertEqual(result.status, 0)
+    XCTAssertEqual(context.reads.first?.address, UInt64(SpawnBoundaryLayout.options + 1))
+    XCTAssertEqual(context.reads.first?.count, 40)
+    XCTAssertEqual(context.spawns.count, 1)
+  }
+
+  func testOptionsExtentOutsideUserMemoryIsRefusedBeforeCopyingOrSpawning() {
+    let context = ThreadSpawnBoundaryContext()
+    context.memory = validThreadSpawnMemory()
+    var calls = LifecycleThreadSpawnCalls(
+      context: context, isa: .aarch64, defaultStackSize: 8192)
+
+    let result = invokeThreadSpawn(&calls, optionsAddress: UInt64(context.memory.count - 39))
+
+    XCTAssertEqual(result.code, 1)
+    XCTAssertTrue(context.reads.isEmpty)
+    XCTAssertTrue(context.spawns.isEmpty)
+  }
+
+  func testExactFinalOptionsExtentReachesTheCopyEdge() {
+    let context = ThreadSpawnBoundaryContext()
+    context.memory = validThreadSpawnMemory()
+    let finalBase = context.memory.count - 40
+    let fixed = Array(context.memory[SpawnBoundaryLayout.options..<SpawnBoundaryLayout.options + 40])
+    for index in 0..<40 {
+      context.memory[finalBase + index] = fixed[index]
+    }
+    var calls = LifecycleThreadSpawnCalls(
+      context: context, isa: .aarch64, defaultStackSize: 8192)
+
+    let result = invokeThreadSpawn(&calls, optionsAddress: UInt64(finalBase))
+
+    XCTAssertEqual(result.status, 0)
+    XCTAssertEqual(context.reads.first?.address, UInt64(finalBase))
+    XCTAssertEqual(context.spawns.count, 1)
+  }
+
   func testSpawnOutcomeMappingIsPreserved() {
     let context = ThreadSpawnBoundaryContext()
     context.memory = validThreadSpawnMemory()
