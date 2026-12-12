@@ -91,7 +91,9 @@ public struct FixedBitset: ~Copyable {
 /// child word has the tracked state.
 @_semantics("tarwin.context.any")
 private func fixedSummaryWidth(children: Int) -> Int {
-  children <= 0 ? 0 : (children + 63) / 64
+  // The subtraction form is the same ceiling division for every positive
+  // input and cannot itself overflow at the top of Int's width.
+  children <= 0 ? 0 : (children - 1) / 64 + 1
 }
 
 /// A fixed bitmap with two 64-ary selection trees and one exact population

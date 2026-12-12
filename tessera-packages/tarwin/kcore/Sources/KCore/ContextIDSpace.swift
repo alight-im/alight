@@ -42,7 +42,8 @@ public struct ContextIDSpace: ~Copyable {
   /// Pin exact leaf storage and at least the required summary storage for the
   /// space's lifetime. Both are zero-formatted and the summary is built before
   /// the space can be published. Later mutation is only through this value.
-  /// The bitmap and summary buffers must not overlap.
+  /// The bitmap and summary buffers must not overlap. Zero, negative and
+  /// wider-than-16-bit logical capacities are geometry errors and are refused.
   ///
   /// Leaf storage is exact so foreign bits cannot become hidden identity
   /// state. Spare summary words are outside the logical format, exactly as in
@@ -58,7 +59,7 @@ public struct ContextIDSpace: ~Copyable {
     summary: UnsafeMutableBufferPointer<UInt64>,
     capacity: Int
   ) {
-    guard capacity != 0, capacity <= 65536 else { return nil }
+    guard capacity > 0, capacity <= 65536 else { return nil }
     let leafWords = Self.bitWordCount(forCapacity: capacity)
     guard bits.count == leafWords,
       summary.count >= Self.summaryWordCount(forCapacity: capacity),
@@ -87,7 +88,8 @@ public struct ContextIDSpace: ~Copyable {
   /// mutation for every bit merely to recreate the same ownership. Bits at or
   /// above `capacity` in the final leaf are padding rather than ownership and
   /// are forced allocated before publication exactly as in the zeroing form.
-  /// The same pinning, disjointness and exclusivity invariants apply.
+  /// The same pinning, disjointness, capacity-domain and exclusivity rules
+  /// apply as in the zeroing form.
   // Invariant: The caller of this `@unsafe` initializer vouches that both
   // buffers are disjoint, pinned for the space's lifetime and used by nothing
   // else. Their sizes are checked first; the bitset reads and writes only the
@@ -99,7 +101,7 @@ public struct ContextIDSpace: ~Copyable {
     summary: UnsafeMutableBufferPointer<UInt64>,
     capacity: Int
   ) {
-    guard capacity != 0, capacity <= 65536 else { return nil }
+    guard capacity > 0, capacity <= 65536 else { return nil }
     let leafWords = Self.bitWordCount(forCapacity: capacity)
     guard bits.count == leafWords,
       summary.count >= Self.summaryWordCount(forCapacity: capacity),

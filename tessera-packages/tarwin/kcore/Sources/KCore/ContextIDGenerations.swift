@@ -95,7 +95,8 @@ public struct ContextIDGenerations: ~Copyable {
     processors: UnsafeMutablePointer<ContextIDProcessorState>, processorCount: Int,
     capacity: Int, firstIdentifier: Int = 0
   ) {
-    guard capacity > 0, capacity <= 65536, firstIdentifier >= 0, processorCount > 0,
+    guard capacity > 0, capacity <= 65536, firstIdentifier >= 0,
+      firstIdentifier < capacity, processorCount > 0,
       capacity - firstIdentifier > processorCount,
       bits.count >= Self.bitmapWords(capacity: capacity)
     else { return nil }
@@ -108,9 +109,15 @@ public struct ContextIDGenerations: ~Copyable {
     self.cursor = KernelAtomicUInt64(UInt64(firstIdentifier))
   }
 
-  /// Words of bitmap storage an allocator of `capacity` identifiers needs.
+  /// Words of bitmap storage an allocator of `capacity` identifiers needs,
+  /// or zero when the capacity is outside the supported identity space. The
+  /// subtraction form keeps even `Int.max` input from trapping before the
+  /// geometry refusal can be applied.
   @_semantics("tarwin.context.any")
-  public static func bitmapWords(capacity: Int) -> Int { 2 * ((capacity + 63) / 64) }
+  public static func bitmapWords(capacity: Int) -> Int {
+    guard capacity > 0, capacity <= 65536 else { return 0 }
+    return 2 * ((capacity - 1) / 64 + 1)
+  }
 
   /// The generation identifiers are being handed out in. It only grows.
   @_semantics("tarwin.context.any")

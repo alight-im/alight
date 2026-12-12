@@ -483,7 +483,10 @@ x64_object_is_general_only() { # module
   # operand list. This is the same rule `check-image-general-registers.sh`
   # applies to a linked kernel.
   # (XCR0 and the XSS register are not that state: they hold no data of a
-  # thread.) A store below the stack pointer is the red zone.
+  # thread.) A store below the stack pointer is the red zone. Static checking
+  # cannot prove the index sign of an indexed effective address, so every
+  # negative-displacement memory operand based on rsp is fail-closed evidence,
+  # not only the unindexed `-0x8(%rsp)` spelling.
   llvm-objdump -d --no-show-raw-insn "$out/x64-$module.o" >"$out/x64-$module.dis" 2>"$out/x64-$module.objdump.log" \
     || { cat "$out/x64-$module.objdump.log" >&2; echo "cannot disassemble $module for x86-64" >&2; exit 1; }
   awk -F'\t' '
@@ -491,7 +494,7 @@ x64_object_is_general_only() { # module
       mnemonic = $2; gsub(/[ \t]+/, "", mnemonic)
       operands = $3; gsub(/<[^>]*>/, "", operands)
       if (operands ~ /%([xyz]mm[0-9]+|mm[0-7]|tmm[0-7]|st(\([0-7]\))?|k[0-7])([ ,)}]|$)/ \
-          || operands ~ /(^|[ ,])-0x[0-9a-f]+\(%rsp\)/ \
+          || operands ~ /(^|[ ,])-0x[0-9a-f]+\([^)]*%rsp/ \
           || mnemonic ~ /^(f[a-z0-9]+|xsave[a-z0-9]*|xrstor[a-z0-9]*|v?ldmxcsr|v?stmxcsr|emms|ldtilecfg|sttilecfg|tilerelease|vzeroall|vzeroupper)$/)
         print $2 "\t" operands
     }' "$out/x64-$module.dis" >"$out/x64-$module.fp"
@@ -564,13 +567,14 @@ fi
 # tile-configuration instructions name memory or nothing, the vzero
 # operations mutate vector state without naming a register, and a red-zone
 # store names only the stack pointer — including the unary read-modify-write
-# spelling in which that memory operand is first. Each assembled fixture must be
-# refused, and the refusal must be the instruction scan — the fixtures carry
-# no unwind tables, so an empty scan file would mean the refusal came from
-# the wrong half of the rule. The fixtures below cover every branch of the
-# scan: each register-view spelling, each mnemonic family in both its plain
-# and its VEX or extended forms, and the tile state whose only evidence is
-# a tmm operand.
+# spelling in which that memory operand is first and the indexed spelling
+# whose runtime index cannot prove the access stays inside a frame. Each
+# assembled fixture must be refused, and the refusal must be the instruction
+# scan — the fixtures carry no unwind tables, so an empty scan file would mean
+# the refusal came from the wrong half of the rule. The fixtures below cover
+# every branch of the scan: each register-view spelling, each mnemonic family
+# in both its plain and its VEX or extended forms, and the tile state whose
+# only evidence is a tmm operand.
 x64_scan_fixture() { # name, description, assembler flags..., assembly on standard input
   name=$1; description=$2; shift 2
   cat >"$out/$name.S"
@@ -585,6 +589,7 @@ x64_scan_fixture() { # name, description, assembler flags..., assembly on standa
 for body in 'fninit' 'fld %st(1)' 'ldmxcsr (%rdi)' 'stmxcsr (%rdi)' \
   'xsave64 (%rdi)' 'xrstor64 (%rsi)' 'emms' 'movq %mm3, %rax' \
   'kmovq %k1, %rax' 'movq %rax, -8(%rsp)' 'incq -8(%rsp)' \
+  'movq %rax, -8(%rsp,%rbx)' 'movq %rax, -8(%rsp,%rbx,8)' \
   'vmovdqa %ymm1, (%rdi)' 'vpxord %zmm2, %zmm2, %zmm2'; do
   x64_scan_fixture x64stranger "$body" <<ASM
 .text

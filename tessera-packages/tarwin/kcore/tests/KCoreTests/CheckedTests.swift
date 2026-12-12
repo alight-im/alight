@@ -130,6 +130,18 @@ private func allocateContextIDSpaceStorage(capacity: Int) -> (
   defer { shortSummary.deallocate() }
   let narrow = ContextIDSpace(bits: wideLeaf, summary: shortSummary, capacity: 65536)
   if case .some = narrow { Issue.record("undersized summary storage accepted") }
+
+  // Negative input is outside the identity-space domain, not merely another
+  // small capacity. Both formation paths must refuse before subtracting it
+  // from the word-rounded capacity or treating zero-sized storage as exact.
+  let emptyBits = UnsafeMutableBufferPointer<UInt64>(start: nil, count: 0)
+  let emptySummary = UnsafeMutableBufferPointer<UInt64>(start: nil, count: 0)
+  let negative = ContextIDSpace(
+    bits: emptyBits, summary: emptySummary, capacity: -1)
+  if case .some = negative { Issue.record("negative capacity accepted") }
+  let negativePreserving = ContextIDSpace(
+    preservingBits: emptyBits, summary: emptySummary, capacity: -1)
+  if case .some = negativePreserving { Issue.record("negative preserving capacity accepted") }
 }
 
 @Test func contextIDSpacePreservingFormationAndReservationAreExact() {

@@ -1,8 +1,10 @@
 /// Validate UTF-8 without Unicode or runtime allocation. Used for kernel
 /// diagnostic names and other bounded metadata crossing a trust boundary.
-// Invariant: `index < bytes.count` is the loop condition, and `index + length
-// <= bytes.count` is checked before the continuation bytes at `index + 1 ..<
-// index + length` are read.
+// Invariant: `index < bytes.count` is the loop condition, and `length <=
+// bytes.count - index` is checked before the continuation bytes at
+// `index + 1 ..< index + length` are read. The subtraction cannot wrap inside
+// that loop condition, so the bound is exact rather than overflow-checked after
+// the fact.
 @_semantics("tarwin.context.any")
 public func validUTF8(_ bytes: UnsafeRawBufferPointer) -> Bool {
   var index = 0
@@ -30,7 +32,10 @@ public func validUTF8(_ bytes: UnsafeRawBufferPointer) -> Bool {
     } else {
       return false
     }
-    guard index + length <= bytes.count else { return false }
+    // Subtract inside the loop's `index < bytes.count` proof instead of
+    // forming `index + length`: the comparison is the same, and no input or
+    // buffer geometry can make the extent check itself wrap.
+    guard length <= bytes.count - index else { return false }
     for continuation in 1..<length {
       let byte = unsafe bytes[index + continuation]
       guard byte & 0xc0 == 0x80 else { return false }

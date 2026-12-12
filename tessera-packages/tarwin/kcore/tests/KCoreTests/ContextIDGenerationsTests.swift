@@ -65,6 +65,8 @@ private struct ModelTLB {
   // As many CPUs as identifiers: a new generation could have none to give.
   #expect(Machine(cpus: 4, capacity: 4, contexts: 1) == nil)
   #expect(Machine(cpus: 4, capacity: 6, first: 2, contexts: 1) == nil)
+  #expect(Machine(cpus: 1, capacity: 5, first: 5, contexts: 1) == nil)
+  #expect(Machine(cpus: 1, capacity: 5, first: Int.max, contexts: 1) == nil)
   #expect(Machine(cpus: 0, capacity: 16, contexts: 1) == nil)
   #expect(Machine(cpus: 1, capacity: 65537, contexts: 1) == nil)
   #expect(Machine(cpus: 4, capacity: 5, contexts: 1) != nil)
@@ -76,6 +78,11 @@ private struct ModelTLB {
     state.deallocate()
   }
   #expect(ContextIDGenerations.bitmapWords(capacity: 65) == 4)
+  #expect(ContextIDGenerations.bitmapWords(capacity: 65536) == 2048)
+  #expect(ContextIDGenerations.bitmapWords(capacity: 0) == 0)
+  #expect(ContextIDGenerations.bitmapWords(capacity: -1) == 0)
+  #expect(ContextIDGenerations.bitmapWords(capacity: 65537) == 0)
+  #expect(ContextIDGenerations.bitmapWords(capacity: Int.max) == 0)
   // 65 identifiers need two bitmaps of two words.
   let short = ContextIDGenerations(
     bits: bits, processors: state, processorCount: 1, capacity: 65) == nil
