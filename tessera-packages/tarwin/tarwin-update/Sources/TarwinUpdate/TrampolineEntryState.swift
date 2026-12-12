@@ -506,10 +506,10 @@ public enum SoftRebootTrampolineEntryControl {
   /// FEAT_SME2 admission rather than trusting the replaced kernel. A machine
   /// with no SME2 has no ZT0 state to expose; a machine admitted for SME2
   /// must not lose that part of its documented vector composition because of
-  /// a soft reboot. The trampoline opens vector access only long enough to
-  /// write this control state on the executing lane, then returns CPTR_EL2
-  /// and CPACR_EL1 to the exact ordinary-floating-point baseline proven by
-  /// `aarch64HostControlNeutral`.
+  /// a soft reboot. The trampoline opens vector access on the executing
+  /// lane to erase the scalable data lanes and write this control state,
+  /// then returns CPTR_EL2 and CPACR_EL1 to the exact ordinary-floating-point
+  /// baseline proven by `aarch64HostControlNeutral`.
   public static func aarch64ScalableVectorControlNeutral(
     svcr: UInt64, zcrEL2: UInt64, smcrEL2: UInt64, sme2Evidence: UInt64
   ) -> Bool {
@@ -541,6 +541,37 @@ public enum SoftRebootTrampolineEntryControl {
     vectorOrLow: UInt64, vectorOrHigh: UInt64, fpcr: UInt64, fpsr: UInt64
   ) -> Bool {
     vectorOrLow == 0 && vectorOrHigh == 0 && fpcr == 0 && fpsr == 0
+  }
+
+  /// aarch64: whether inherited scalable-vector and matrix lane state is
+  /// neutral.
+  ///
+  /// Each word is an OR reduction of a complete architectural lane sampled
+  /// at the implementation's effective maximum vector length. `zOr` and
+  /// `predicateOr` cover non-streaming z0...z31 and p0...p15, `ffrOr` the
+  /// non-streaming First Fault Register, and `streamingZOr` with
+  /// `streamingPredicateOr` the streaming-mode z/p lane. `zaOr` covers every
+  /// implemented byte of the SME matrix and `zt0Or` the fixed 64-byte SME2
+  /// lookup table. Every represented word must be exactly zero: bitwise OR
+  /// cannot cancel a surviving bit, and the maximum-length sample means a
+  /// short handoff LEN cannot hide upper implemented bytes. Machines without
+  /// SVE, SME or SME2 supply zero padding for the corresponding reductions
+  /// because those architectural lanes do not exist.
+  ///
+  /// This is data erasure rather than the mode/length control proven by
+  /// `aarch64ScalableVectorControlNeutral`. Closing vector traps or restoring
+  /// a 128-bit length does not erase bytes which become architectural again
+  /// when the entered kernel publishes a wider vector composition. Matrix
+  /// and lookup-table bytes are likewise lane data whose ownership ended
+  /// with the replaced machine, independent of the mode controls that make
+  /// them reachable.
+  public static func aarch64ScalableVectorStateNeutral(
+    zOr: UInt64, predicateOr: UInt64, ffrOr: UInt64,
+    streamingZOr: UInt64, streamingPredicateOr: UInt64,
+    zaOr: UInt64, zt0Or: UInt64
+  ) -> Bool {
+    zOr == 0 && predicateOr == 0 && ffrOr == 0 && streamingZOr == 0
+      && streamingPredicateOr == 0 && zaOr == 0 && zt0Or == 0
   }
 
   /// aarch64: whether inherited hypervisor translation and auxiliary trap

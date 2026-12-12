@@ -74,7 +74,7 @@ extension KernelMemorySpace {
     guard identity.objectGeneration != 0,
       let object = MemoryObjectHandle(
         coordinationObject: identity.object, generation: identity.objectGeneration),
-      unsafe composition.pointee.objects.info(object) != nil
+      unsafe composition.pointee.objects.info(object) != nil  // Invariant: composition is the pinned kernel memory composition, alive for the whole kernel lifetime, and the access is of its own live state.
     else { return nil }
     return object
   }
@@ -144,7 +144,7 @@ extension KernelMemorySpace {
         let slot = slot(ofAddressSpace: consumer.addressSpace),
         let object = reacquireObject(forBacking: backing),
         backing.page >= 0,
-        let current = unsafe composition.pointee.objects.backingIdentity(
+        let current = unsafe composition.pointee.objects.backingIdentity(  // Invariant: composition is the pinned kernel memory composition, alive for the whole kernel lifetime, and the access is of its own live state.
           of: object, page: backing.page)
       {
         let currentIdentity = virtBackingIdentity(
@@ -153,7 +153,7 @@ extension KernelMemorySpace {
           currentIdentity.object == backing.object,
           currentIdentity.objectGeneration == backing.objectGeneration,
           currentIdentity.page == backing.page,
-          let objectInfo = unsafe composition.pointee.objects.info(object)
+          let objectInfo = unsafe composition.pointee.objects.info(object)  // Invariant: composition is the pinned kernel memory composition, alive for the whole kernel lifetime, and the access is of its own live state.
         {
           // Cache policy is object metadata at the publication instant, not
           // immutable fault-plan history. A policy mutation revokes every
@@ -174,7 +174,7 @@ extension KernelMemorySpace {
           // state fails closed to base pages.
           var largePage: LargePagePromotionProof? = nil
           if let info = spaces[slot].lookup(pageBase, write: writable, execute: executable) {
-            largePage = unsafe spaces[slot].largePageForFault(
+            largePage = unsafe spaces[slot].largePageForFault(  // Invariant: the slot was validated against the live space table, so the access is of a live address space.
               space: composition.pointee.objects, info: info, address: pageBase, probes: nil)
           }
           // A device write is not guaranteed to update the processor leaf's
@@ -189,14 +189,14 @@ extension KernelMemorySpace {
             var firstPage = backing.page
             var pageCount = 1
             if let large = largePage, pageBase >= large.base {
-              let pageBytes = UInt64(unsafe composition.pointee.objects.pageSize)
+              let pageBytes = UInt64(unsafe composition.pointee.objects.pageSize)  // Invariant: composition is the pinned kernel memory composition, alive for the whole kernel lifetime, and the access is of its own live state.
               firstPage -= Int((pageBase - large.base) / pageBytes)
               pageCount = Int(large.size / pageBytes)
             }
             var devicePage = firstPage
             let devicePageEnd = firstPage + pageCount
             while devicePage < devicePageEnd {
-              guard unsafe composition.pointee.objects.noteWrite(object, page: devicePage)
+              guard unsafe composition.pointee.objects.noteWrite(object, page: devicePage)  // Invariant: composition is the pinned kernel memory composition, alive for the whole kernel lifetime, and the access is of its own live state.
               else {
                 return director.finishPublication(
                   transaction, published: false, pageBase: pageBase,
@@ -205,7 +205,7 @@ extension KernelMemorySpace {
               devicePage += 1
             }
           }
-          let compositionPointer = unsafe composition
+          let compositionPointer = unsafe composition  // Invariant: composition is the pinned kernel memory composition, alive for the whole kernel lifetime, and the access is of its own live state.
           let publishSharedTable = {
             let outcome = PageFaultOutcome.publish(
               PageFaultPublication(
@@ -213,7 +213,7 @@ extension KernelMemorySpace {
                 writable: writable, executable: executable,
                 cachePolicy: liveCachePolicy, largePage: largePage))
             let settlement = translations.settleReporting(
-              slot: slot, outcome, objects: unsafe compositionPointer.pointee.objects)
+              slot: slot, outcome, objects: unsafe compositionPointer.pointee.objects)  // Invariant: composition is the pinned kernel memory composition, alive for the whole kernel lifetime, and the access is of its own live state.
             return settlement.disposition == .resume && settlement.publicationPresent
           }
           if consumer.kind == .cpu {

@@ -129,11 +129,11 @@ extension MemoryComposition {
   /// accounting edge this hook exists to close.
   private func noteCompressedPoolAccounting(_ providers: MemoryBackingProviders) {
     guard let accounting = providers.compressedPoolAccounting else { return }
-    let pool = unsafe providers.compressedPool
+    let pool = unsafe providers.compressedPool  // Invariant: the compressed pool is composition-owned storage pinned for the composition's life, so the pointer is valid whenever this runs.
     accounting(
-      unsafe pool.pointee.identity,
-      UInt64(unsafe pool.pointee.usedBytes),
-      UInt64(unsafe pool.pointee.liveBlockCount))
+      unsafe pool.pointee.identity,  // Invariant: the pool storage outlives the composition; reading its maintained counters races with mutation windows only as torn evidence the accounting contract permits.
+      UInt64(unsafe pool.pointee.usedBytes),  // Invariant: same pool lifetime; the read is of the composition's own pinned accounting words.
+      UInt64(unsafe pool.pointee.liveBlockCount))  // Invariant: same pool lifetime; the read is of the composition's own pinned accounting words.
   }
 
   /// Republish maintained compressed-pool totals for callers whose exact

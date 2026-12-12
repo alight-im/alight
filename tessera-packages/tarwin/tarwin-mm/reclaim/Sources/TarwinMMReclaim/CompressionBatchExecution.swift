@@ -189,15 +189,15 @@ public func executeCompressionBatch<H: MatchTable>(
 
     var compressed = false
     var compressedTagged = false
-    let untaggedScratch = unsafe UnsafeMutableBufferPointer(
+    let untaggedScratch = unsafe UnsafeMutableBufferPointer(  // Invariant: the rebased buffer is the same scratch allocation with the same count bound, so every write stays inside the pinned scratch.
       start: base, count: untaggedBytes)
-    compressed = unsafe space.compressPage(
+    compressed = unsafe space.compressPage(  // Invariant: space is the pinned object space for the batch lifetime; the scratch and pool passed are live storage borrowed for the call.
       candidate.handle, page: candidate.page, tagged: false,
       scratch: untaggedScratch, pool: &pool, table: &table)
     if !compressed && frameScratch.count >= taggedBytes {
-      let taggedScratch = unsafe UnsafeMutableBufferPointer(
+      let taggedScratch = unsafe UnsafeMutableBufferPointer(  // Invariant: the rebased buffer is the same scratch allocation with the same count bound, so every write stays inside the pinned scratch.
         start: base, count: taggedBytes)
-      compressed = unsafe space.compressPage(
+      compressed = unsafe space.compressPage(  // Invariant: space is the pinned object space for the batch lifetime; the scratch and pool passed are live storage borrowed for the call.
         candidate.handle, page: candidate.page, tagged: true,
         scratch: taggedScratch, pool: &pool, table: &table)
       compressedTagged = compressed

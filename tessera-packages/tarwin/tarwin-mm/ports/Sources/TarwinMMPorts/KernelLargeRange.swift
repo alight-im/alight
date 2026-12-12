@@ -18,22 +18,30 @@ import TarwinMM
 /// (`levels - 1`).
 public protocol KernelLeafFormat {
   /// log2 of the base page and of a table page.
+  @_semantics("tarwin.context.any")
   var pageShift: Int { get }
   /// log2 of the entries of one table below the root.
+  @_semantics("tarwin.context.any")
   var indexBits: Int { get }
   /// log2 of the root's entries that kernel addresses select.
+  @_semantics("tarwin.context.any")
   var rootIndexBits: Int { get }
+  @_semantics("tarwin.context.any")
   var levels: Int { get }
   /// The table the entry at `depth` (above 0) names, or nil for anything
   /// else: an absent entry, a large leaf, a reserved encoding.
+  @_semantics("tarwin.context.any")
   func tablePhysical(_ entry: UInt64, depth: Int) -> UInt64?
   /// Whether a depth-0 entry is a page the processor translates (true), a
   /// page withdrawn by `withdrawn` (false), or neither (nil).
+  @_semantics("tarwin.context.any")
   func pageReachable(_ entry: UInt64) -> Bool?
   /// The same page, translated. `entry` is a withdrawn page.
+  @_semantics("tarwin.context.any")
   func exposed(_ entry: UInt64) -> UInt64
   /// The same page, not translated, in a form `exposed` restores exactly.
   /// `entry` is a reachable page.
+  @_semantics("tarwin.context.any")
   func withdrawn(_ entry: UInt64) -> UInt64
 }
 
@@ -54,6 +62,9 @@ public struct KernelEntryStore {
   /// Table frames are writable in the direct map.
   public static var direct: KernelEntryStore { KernelEntryStore() }
 
+  // Invariant: both words are nil here and are only ever stored or read
+  // back, never dereferenced; a nil operation is what `store` reads as the
+  // direct-map store.
   private init() {
     unsafe context = nil
     unsafe operation = nil
@@ -70,6 +81,7 @@ public struct KernelEntryStore {
   // Invariant: The caller of this `@unsafe` function passes the direct-map
   // address of entry `index` of the live table at `table`, which it proved
   // lies inside the direct map.
+  @_semantics("tarwin.context.any.asserted")
   @unsafe func store(
     table: UInt64, index: Int, entry: UInt64, slot: UnsafeMutablePointer<UInt64>
   ) -> Bool {
@@ -151,6 +163,7 @@ public struct KernelLargeRangeTables<Format: KernelLeafFormat> {
   public var pageBytes: UInt64 { UInt64(1) << UInt64(format.pageShift) }
 
   /// Whether `[address, address + length)` is whole pages of the range.
+  @_semantics("tarwin.context.any")
   public func covers(address: UInt64, length: UInt64) -> Bool {
     let page = pageBytes
     return length != 0 && address >= base && address - base < self.length
@@ -161,6 +174,7 @@ public struct KernelLargeRangeTables<Format: KernelLeafFormat> {
   // Invariant: the address is formed only for an aligned frame inside the
   // direct-mapped physical range and an index inside the table, so it lies
   // in the direct map the creator vouched for; nothing is dereferenced.
+  @_semantics("tarwin.context.any")
   private func slot(table: UInt64, index: Int, bits: Int) -> UnsafeMutablePointer<UInt64>? {
     guard table & (pageBytes - 1) == 0, table >= physicalBase, table < physicalEnd, index >= 0,
       index < 1 << bits
@@ -169,6 +183,7 @@ public struct KernelLargeRangeTables<Format: KernelLeafFormat> {
     return unsafe UnsafeMutablePointer<UInt64>(bitPattern: address)
   }
 
+  @_semantics("tarwin.context.any")
   private func leafIndex(_ address: UInt64) -> Int {
     Int((address >> UInt64(format.pageShift)) & ((UInt64(1) << UInt64(format.indexBits)) - 1))
   }
@@ -177,6 +192,7 @@ public struct KernelLargeRangeTables<Format: KernelLeafFormat> {
   /// above it.
   // Invariant: `slot` answers only for an entry of a table frame inside the
   // direct map, which the creator keeps mapped and readable.
+  @_semantics("tarwin.context.any")
   private func leafTable(_ address: UInt64) -> UInt64? {
     var table = root
     var depth = format.levels - 1
@@ -196,6 +212,7 @@ public struct KernelLargeRangeTables<Format: KernelLeafFormat> {
   /// Whether the page at `address` is translated; nil outside the range or
   /// where the tables no longer hold its leaf.
   // Invariant: as for `leafTable`.
+  @_semantics("tarwin.context.any")
   public func isReachable(_ address: UInt64) -> Bool? {
     guard covers(address: address & ~(pageBytes - 1), length: pageBytes),
       let table = leafTable(address),
@@ -213,6 +230,7 @@ public struct KernelLargeRangeTables<Format: KernelLeafFormat> {
   // direct map, which the creator keeps mapped; the leaf tables are the
   // ones found under the root the creator vouched for, and the range was
   // checked against the one they were verified for.
+  @_semantics("tarwin.context.any")
   public mutating func change(address: UInt64, length: UInt64, reachable: Bool) -> Int {
     guard covers(address: address, length: length) else {
       refusedChanges &+= 1
@@ -265,6 +283,7 @@ public struct KernelRangePending: ~Copyable {
   public init() {}
 
   /// Add pages `first ..< end` of the range (`end` at most 2^32 - 1).
+  @_semantics("tarwin.context.any")
   public borrowing func note(first: UInt32, end: UInt32) {
     guard first < end else { return }
     var seen = word.loadRelaxed()
@@ -283,6 +302,7 @@ public struct KernelRangePending: ~Copyable {
   }
 
   /// The extent noted since the last call, which this call empties.
+  @_semantics("tarwin.context.any")
   public borrowing func take() -> (first: UInt32, end: UInt32)? {
     let seen = word.exchangeSeqCst(0)
     guard seen != 0 else { return nil }
@@ -316,6 +336,7 @@ public struct KernelRangeCarrier {
 
   // Invariant: as for the initializer; the addresses are passed as numbers
   // and not accessed.
+  @_semantics("tarwin.context.any.asserted")
   func run(start: UInt64, end: UInt64) -> Bool {
     unsafe operation(context, start, end)
   }

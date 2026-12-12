@@ -111,28 +111,28 @@ public struct SharedVirtualAddressingTable: ~Copyable {
     index: UnsafeMutablePointer<SharedVirtualAddressingIndex>
   ) {
     for i in bindings.indices {
-      let generation = unsafe bindings[i].generation
-      let pageTableEpoch = unsafe bindings[i].pageTableEpoch
-      unsafe bindings[i] = SharedVirtualBinding()
-      unsafe bindings[i].generation = generation
-      unsafe bindings[i].pageTableEpoch = pageTableEpoch
-      unsafe bindings[i].tupleBucketHead = -1
-      unsafe bindings[i].processBucketHead = -1
-      unsafe bindings[i].processWideBucketHead = -1
-      unsafe bindings[i].freeNext = i + 1 == bindings.count ? -1 : i + 1
+      let generation = unsafe bindings[i].generation  // Invariant: the bindings storage is the caller's, initialized for its whole count and pinned for the table's life; every index written is inside its count.
+      let pageTableEpoch = unsafe bindings[i].pageTableEpoch  // Invariant: same bindings storage contract; the read is inside the caller-owned count.
+      unsafe bindings[i] = SharedVirtualBinding()  // Invariant: same bindings storage contract; the write is inside the caller-owned count.
+      unsafe bindings[i].generation = generation  // Invariant: same bindings storage contract; the write is inside the caller-owned count.
+      unsafe bindings[i].pageTableEpoch = pageTableEpoch  // Invariant: same bindings storage contract; the write is inside the caller-owned count.
+      unsafe bindings[i].tupleBucketHead = -1  // Invariant: same bindings storage contract; the write is inside the caller-owned count.
+      unsafe bindings[i].processBucketHead = -1  // Invariant: same bindings storage contract; the write is inside the caller-owned count.
+      unsafe bindings[i].processWideBucketHead = -1  // Invariant: same bindings storage contract; the write is inside the caller-owned count.
+      unsafe bindings[i].freeNext = i + 1 == bindings.count ? -1 : i + 1  // Invariant: same bindings storage contract; the write is inside the caller-owned count.
     }
     // The epoch counter deliberately survives initialization once started:
     // the table veneer is valueless state over caller-pinned storage, and
     // resetting the counter could make a request of a retired binding valid
     // again. Zeroed storage has not started and begins at one here.
-    if unsafe index.pointee.pageTableEpochsStarted == false {
-      unsafe index.pointee.nextPageTableEpoch = 1
-      unsafe index.pointee.pageTableEpochsStarted = true
+    if unsafe index.pointee.pageTableEpochsStarted == false {  // Invariant: the index cell is the caller's pinned storage, initialized before use; the read is of its own word.
+      unsafe index.pointee.nextPageTableEpoch = 1  // Invariant: same index-cell contract; the write is of the caller-pinned cell.
+      unsafe index.pointee.pageTableEpochsStarted = true  // Invariant: same index-cell contract; the write is of the caller-pinned cell.
     }
-    unsafe index.pointee.freeHead = bindings.isEmpty ? -1 : 0
-    unsafe index.pointee.activeCount = 0
-    self.bindings = unsafe RecordTable(bindings)
-    self.index = unsafe RecordCell(index)
+    unsafe index.pointee.freeHead = bindings.isEmpty ? -1 : 0  // Invariant: same index-cell contract; the write is of the caller-pinned cell.
+    unsafe index.pointee.activeCount = 0  // Invariant: same index-cell contract; the write is of the caller-pinned cell.
+    self.bindings = unsafe RecordTable(bindings)  // Invariant: the bindings buffer is now exclusively the table's, kept allocated for its life, and nothing outside its count is reached.
+    self.index = unsafe RecordCell(index)  // Invariant: the index cell is now exclusively the table's, kept allocated for its life.
   }
 
   /// The table over storage a plain initializer already initialized, as it

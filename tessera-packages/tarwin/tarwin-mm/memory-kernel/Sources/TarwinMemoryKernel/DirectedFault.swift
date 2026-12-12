@@ -97,7 +97,7 @@ extension KernelMemorySpace {
     object: MemoryObjectHandle, page: Int, backing: VirtBackingIdentity,
     director: borrowing VirtFaultDirector
   ) {
-    guard let current = unsafe composition.pointee.objects.backingIdentity(of: object, page: page),
+    guard let current = unsafe composition.pointee.objects.backingIdentity(of: object, page: page),  // Invariant: composition is the pinned kernel memory composition, alive for the whole director lifetime, and the access is of its own live state.
       current.storage == .fileLease
     else { return }
     let lease = VirtPagerLease(
@@ -143,7 +143,7 @@ extension KernelMemorySpace {
       guard let faultSlot = slot(ofAddressSpace: map) else {
         return fault.origin == .user ? .exception(unmapped) : .copyFault(unmapped)
       }
-      guard unsafe composition.pointee.backingProviders != nil else {
+      guard unsafe composition.pointee.backingProviders != nil else {  // Invariant: composition is the pinned kernel memory composition, alive for the whole director lifetime, and the access is of its own live state.
         return fault.origin == .user ? .exception(failure) : .copyFault(failure)
       }
       // Access/dirty accounting is not a backing transaction: the leaf is
@@ -151,7 +151,7 @@ extension KernelMemorySpace {
       // director prevents a clean dirty-tracked encoding from being planned
       // and republished unchanged forever.
       switch translations.consumeAccessDirtyFault(
-        slot: faultSlot, fault: fault, objects: unsafe composition.pointee.objects,
+        slot: faultSlot, fault: fault, objects: unsafe composition.pointee.objects,  // Invariant: composition is the pinned kernel memory composition, alive for the whole director lifetime, and the access is of its own live state.
         addressSpace: spaces[faultSlot])
       {
       case .done:
@@ -162,13 +162,13 @@ extension KernelMemorySpace {
       case .noMemory, .invalid, .refused:
         return .tablesRefused
       }
-      let lookup = unsafe virtMemoryFaultLookup(
+      let lookup = unsafe virtMemoryFaultLookup(  // Invariant: the lookup only reads live object and address-space state under the serialization this serialized block provides.
         at: fault.address, in: spaces[faultSlot], objects: composition.pointee.objects)
       let request = VirtFaultRequest(
         consumer: .cpu(addressSpace: map), address: fault.address,
         access: virtAccess(fault.access), origin: virtOrigin(fault.origin),
         cause: virtCause(fault.cause), userBits: userBits,
-        pageSize: UInt64(unsafe composition.pointee.objects.pageSize),
+        pageSize: UInt64(unsafe composition.pointee.objects.pageSize),  // Invariant: composition is the pinned kernel memory composition, alive for the whole director lifetime, and the access is of its own live state.
         architecture: architecture)
       let transaction: VirtFaultTransactionHandle
       var step: VirtFaultStep
@@ -202,11 +202,11 @@ extension KernelMemorySpace {
               switch entry.consumer.kind {
               case .cpu:
                 guard let slot = slot(ofAddressSpace: entry.consumer.addressSpace) else { return false }
-                let size = UInt64(unsafe composition.pointee.objects.pageSize)
+                let size = UInt64(unsafe composition.pointee.objects.pageSize)  // Invariant: composition is the pinned kernel memory composition, alive for the whole director lifetime, and the access is of its own live state.
                 if scope != .executeConsumers,
                   !translations.consumeDirtyEvidence(
                     slot: slot, base: entry.virtualAddress, size: size,
-                    objects: unsafe composition.pointee.objects, addressSpace: spaces[slot])
+                    objects: unsafe composition.pointee.objects, addressSpace: spaces[slot])  // Invariant: composition is the pinned kernel memory composition, alive for the whole director lifetime, and the access is of its own live state.
                 {
                   syncTranslationTableMemory(slot: slot, translations: translations)
                   return false
@@ -236,7 +236,7 @@ extension KernelMemorySpace {
               case .devicePageRequest, .deviceTranslatedAccess:
                 return invalidateDevice(
                   entry.consumer.device, entry.consumer.pasid,
-                  entry.virtualAddress, UInt64(unsafe composition.pointee.objects.pageSize))
+                  entry.virtualAddress, UInt64(unsafe composition.pointee.objects.pageSize))  // Invariant: composition is the pinned kernel memory composition, alive for the whole director lifetime, and the access is of its own live state.
               }
             })
             else {
@@ -275,13 +275,13 @@ extension KernelMemorySpace {
           }
           let advance: VirtBackingAdvance?
           if operation == .decompress || operation == .swapIn {
-            advance = unsafe performVirtBackingRestoration(
+            advance = unsafe performVirtBackingRestoration(  // Invariant: the transaction is the live one this serialized scope owns, and every raw pointer passed names composition state alive for it.
               director: director, transaction: transaction,
               composition: composition.pointee, object: object, page: identity.page,
               expectedIdentity: identity, operation: operation,
               mappingEpoch: mappingEpoch, placement: placement)
           } else {
-            advance = unsafe performVirtBackingOperation(
+            advance = unsafe performVirtBackingOperation(  // Invariant: the transaction is the live one this serialized scope owns, and every raw pointer passed names composition state alive for it.
               director: director, transaction: transaction,
               composition: composition.pointee, object: object, page: identity.page,
               expectedIdentity: identity, operation: operation,
@@ -309,7 +309,7 @@ extension KernelMemorySpace {
           // it is epoch evidence only here; unpinning it again would drop one
           // pager reference twice.
           if let lease = advance.handoff?.lease, operation != .copyPrivateFile,
-            let unpin = unsafe composition.pointee.backingProviders?.unpinFilePage
+            let unpin = unsafe composition.pointee.backingProviders?.unpinFilePage  // Invariant: composition is the pinned kernel memory composition, alive for the whole director lifetime, and the access is of its own live state.
           {
             unpin(lease.token, lease.dirty)
           }
@@ -380,9 +380,9 @@ extension KernelMemorySpace {
     serialized {
       guard let access = deviceFaultAccess(request),
         let faultSlot = slot(ofAddressSpace: request.process),
-        unsafe composition.pointee.backingProviders != nil
+        unsafe composition.pointee.backingProviders != nil  // Invariant: composition is the pinned kernel memory composition, alive for the whole director lifetime, and the access is of its own live state.
       else { return DeviceFaultServiceAttempt(resolution: .exception, waitForMemory: false) }
-      let bindingTable = unsafe SharedVirtualAddressingTable(
+      let bindingTable = unsafe SharedVirtualAddressingTable(  // Invariant: the device binding storage and index are composition-pinned for the composition lifetime, so the continued veneer reads live state.
         continuing: deviceBindingStorage, index: deviceBindingIndex)
       guard request.pageTableEpoch != 0,
         bindingTable.pageTableEpoch(
@@ -395,12 +395,12 @@ extension KernelMemorySpace {
           device: request.device, pasid: request.pasid, addressSpace: request.process)
         : .deviceTranslatedAccess(
           device: request.device, pasid: request.pasid, addressSpace: request.process)
-      let lookup = unsafe virtMemoryFaultLookup(
+      let lookup = unsafe virtMemoryFaultLookup(  // Invariant: the lookup only reads live object and address-space state under the serialization this serialized block provides.
         at: request.address, in: spaces[faultSlot], objects: composition.pointee.objects)
       let virtRequest = VirtFaultRequest(
         consumer: consumer, address: request.address, access: access,
         origin: .device, cause: .translation, userBits: userBits,
-        pageSize: UInt64(unsafe composition.pointee.objects.pageSize),
+        pageSize: UInt64(unsafe composition.pointee.objects.pageSize),  // Invariant: composition is the pinned kernel memory composition, alive for the whole director lifetime, and the access is of its own live state.
         architecture: architecture,
         deviceBinding: VirtDeviceBindingSnapshot(
           consumer: consumer, pageTableEpoch: request.pageTableEpoch))
@@ -436,11 +436,11 @@ extension KernelMemorySpace {
               switch entry.consumer.kind {
               case .cpu:
                 guard let slot = slot(ofAddressSpace: entry.consumer.addressSpace) else { return false }
-                let size = UInt64(unsafe composition.pointee.objects.pageSize)
+                let size = UInt64(unsafe composition.pointee.objects.pageSize)  // Invariant: composition is the pinned kernel memory composition, alive for the whole director lifetime, and the access is of its own live state.
                 if scope != .executeConsumers,
                   !translations.consumeDirtyEvidence(
                     slot: slot, base: entry.virtualAddress, size: size,
-                    objects: unsafe composition.pointee.objects, addressSpace: spaces[slot])
+                    objects: unsafe composition.pointee.objects, addressSpace: spaces[slot])  // Invariant: composition is the pinned kernel memory composition, alive for the whole director lifetime, and the access is of its own live state.
                 {
                   syncTranslationTableMemory(slot: slot, translations: translations)
                   return false
@@ -463,7 +463,7 @@ extension KernelMemorySpace {
               case .devicePageRequest, .deviceTranslatedAccess:
                 return invalidateDevice(
                   entry.consumer.device, entry.consumer.pasid,
-                  entry.virtualAddress, UInt64(unsafe composition.pointee.objects.pageSize))
+                  entry.virtualAddress, UInt64(unsafe composition.pointee.objects.pageSize))  // Invariant: composition is the pinned kernel memory composition, alive for the whole director lifetime, and the access is of its own live state.
               }
             })
             else {
@@ -493,13 +493,13 @@ extension KernelMemorySpace {
           }
           let advance: VirtBackingAdvance?
           if operation == .decompress || operation == .swapIn {
-            advance = unsafe performVirtBackingRestoration(
+            advance = unsafe performVirtBackingRestoration(  // Invariant: the transaction is the live one this serialized scope owns, and every raw pointer passed names composition state alive for it.
               director: director, transaction: transaction,
               composition: composition.pointee, object: object, page: identity.page,
               expectedIdentity: identity, operation: operation,
               mappingEpoch: mappingEpoch, placement: placement)
           } else {
-            advance = unsafe performVirtBackingOperation(
+            advance = unsafe performVirtBackingOperation(  // Invariant: the transaction is the live one this serialized scope owns, and every raw pointer passed names composition state alive for it.
               director: director, transaction: transaction,
               composition: composition.pointee, object: object, page: identity.page,
               expectedIdentity: identity, operation: operation,
@@ -521,7 +521,7 @@ extension KernelMemorySpace {
           // object layer's privatize operation itself; the completed handoff
           // must not release that same pager reference a second time.
           if let lease = advance.handoff?.lease, operation != .copyPrivateFile,
-            let unpin = unsafe composition.pointee.backingProviders?.unpinFilePage
+            let unpin = unsafe composition.pointee.backingProviders?.unpinFilePage  // Invariant: composition is the pinned kernel memory composition, alive for the whole director lifetime, and the access is of its own live state.
           {
             unpin(lease.token, lease.dirty)
           }

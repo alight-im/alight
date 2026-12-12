@@ -2255,6 +2255,89 @@ private func recursionDiagnostics(in sil: String, module: String) -> [String] {
   #expect(check(sil).isEmpty)
 }
 
+/// Arithmetic and widening casts spelled by fixed-width integer builtins are
+/// exact integer evidence when the mathematical result is unambiguous. The folded sum
+/// selects only the good closure rather than unioning every selection
+/// alternative.
+@Test func exactBuiltinIntegerArithmeticChoosesOnlyTheProvenAlternative() {
+  let sil = closureMemoryModule(file: "bi.swift", callerBody: """
+    %0 = integer_literal $Builtin.Int32, 1, loc "bi.swift":12:7, scope 4
+    %10 = builtin "zextOrBitCast_Int32_Int64"(%0) : $Builtin.Int64, loc "bi.swift":12:10, scope 4
+    %1 = integer_literal $Builtin.Int64, 1, loc "bi.swift":12:11, scope 4
+    %2 = builtin "add_Int64"(%10, %1) : $Builtin.Int64, loc "bi.swift":12:14, scope 4
+    %3 = function_ref @$s1M11goodClosureyyF : $@convention(thin) () -> (), loc "bi.swift":12:24, scope 4
+    %4 = thin_to_thick_function %3 to $@noescape @callee_guaranteed () -> (), loc "bi.swift":12:24, scope 4
+    %5 = function_ref @$s1M6secondyyF : $@convention(thin) () -> (), loc "bi.swift":13:24, scope 4
+    %6 = thin_to_thick_function %5 to $@noescape @callee_guaranteed () -> (), loc "bi.swift":13:24, scope 4
+    %7 = select_value %2 : $Builtin.Int64, case 2: %4, default %6 : $@noescape @callee_guaranteed () -> (), loc "bi.swift":14:14, scope 4
+    %8 = function_ref @$s1M3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "bi.swift":15:3, scope 4
+    %9 = apply %8(%7) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "bi.swift":15:3, scope 4
+  """, extraDeclarations: """
+  // goodClosure(), loc "bi.swift":22:6, scope 8
+  sil [_semantics "tarwin.context.any"] [ossa] @$s1M11goodClosureyyF : $@convention(thin) () -> () {
+  bb0:
+    %0 = tuple (), loc "bi.swift":23:1, scope 8
+    return %0, loc "bi.swift":23:1, scope 8
+  } // end sil function '$s1M11goodClosureyyF'
+  """, secondIsAnyContext: false)
+  #expect(check(sil).isEmpty)
+}
+
+/// A comparison builtin is exact Boolean evidence in the same dataflow. Its
+/// one-bit result selects only the alternative proven by the comparison rather
+/// than every closure the selection could name.
+@Test func exactBuiltinComparisonChoosesOnlyTheProvenAlternative() {
+  let sil = closureMemoryModule(file: "bc.swift", callerBody: """
+    %0 = integer_literal $Builtin.Int64, 1, loc "bc.swift":12:7, scope 4
+    %1 = integer_literal $Builtin.Int64, 1, loc "bc.swift":12:11, scope 4
+    %2 = builtin "cmp_eq_Int64"(%0, %1) : $Builtin.Int1, loc "bc.swift":12:14, scope 4
+    %3 = function_ref @$s1M11goodClosureyyF : $@convention(thin) () -> (), loc "bc.swift":12:24, scope 4
+    %4 = thin_to_thick_function %3 to $@noescape @callee_guaranteed () -> (), loc "bc.swift":12:24, scope 4
+    %5 = function_ref @$s1M6secondyyF : $@convention(thin) () -> (), loc "bc.swift":13:24, scope 4
+    %6 = thin_to_thick_function %5 to $@noescape @callee_guaranteed () -> (), loc "bc.swift":13:24, scope 4
+    %7 = select_enum %2 : $Builtin.Int1, case 0: %6, case 1: %4 : $@noescape @callee_guaranteed () -> (), loc "bc.swift":14:14, scope 4
+    %8 = function_ref @$s1M3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "bc.swift":15:3, scope 4
+    %9 = apply %8(%7) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "bc.swift":15:3, scope 4
+  """, extraDeclarations: """
+  // goodClosure(), loc "bc.swift":22:6, scope 8
+  sil [_semantics "tarwin.context.any"] [ossa] @$s1M11goodClosureyyF : $@convention(thin) () -> () {
+  bb0:
+    %0 = tuple (), loc "bc.swift":23:1, scope 8
+    return %0, loc "bc.swift":23:1, scope 8
+  } // end sil function '$s1M11goodClosureyyF'
+  """, secondIsAnyContext: false)
+  #expect(check(sil).isEmpty)
+}
+
+/// Checked integer arithmetic returns a SIL tuple whose payload and overflow
+/// flag are separate facts. In the proven non-overflowing case extracting the
+/// payload preserves the folded mathematical integer rather than collapsing
+/// it to unknown scalar dataflow.
+@Test func exactBuiltinCheckedArithmeticPayloadChoosesOnlyTheProvenAlternative() {
+  let sil = closureMemoryModule(file: "bo.swift", callerBody: """
+    %0 = integer_literal $Builtin.Int64, 1, loc "bo.swift":12:7, scope 4
+    %1 = integer_literal $Builtin.Int64, 1, loc "bo.swift":12:11, scope 4
+    %11 = integer_literal $Builtin.Int1, -1, loc "bo.swift":12:13, scope 4
+    %2 = builtin "sadd_with_overflow_Int64"(%0, %1, %11) : $(Builtin.Int64, Builtin.Int1), loc "bo.swift":12:14, scope 4
+    %3 = tuple_extract %2 : $(Builtin.Int64, Builtin.Int1), 0, loc "bo.swift":12:18, scope 4
+    %4 = function_ref @$s1M11goodClosureyyF : $@convention(thin) () -> (), loc "bo.swift":12:24, scope 4
+    %5 = thin_to_thick_function %4 to $@noescape @callee_guaranteed () -> (), loc "bo.swift":12:24, scope 4
+    %6 = function_ref @$s1M6secondyyF : $@convention(thin) () -> (), loc "bo.swift":13:24, scope 4
+    %7 = thin_to_thick_function %6 to $@noescape @callee_guaranteed () -> (), loc "bo.swift":13:24, scope 4
+    %8 = select_value %3 : $Builtin.Int64, case 2: %5, default %7 : $@noescape @callee_guaranteed () -> (), loc "bo.swift":14:14, scope 4
+    %9 = function_ref @$s1M3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "bo.swift":15:3, scope 4
+    %10 = apply %9(%8) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "bo.swift":15:3, scope 4
+  """, extraDeclarations: """
+  // goodClosure(), loc "bo.swift":22:6, scope 8
+  sil [_semantics "tarwin.context.any"] [ossa] @$s1M11goodClosureyyF : $@convention(thin) () -> () {
+  bb0:
+    %0 = tuple (), loc "bo.swift":23:1, scope 8
+    return %0, loc "bo.swift":23:1, scope 8
+  } // end sil function '$s1M11goodClosureyyF'
+  """, secondIsAnyContext: false)
+  #expect(check(sil).isEmpty)
+}
+
 /// Exact scalar selection is layout evidence as well as value provenance:
 /// when `select_value` proves the same zero index on a store and load, the
 /// exact indexed slot keeps the good closure even though a different index in
@@ -4021,6 +4104,35 @@ private func closureMemoryModule(
   #expect(
     check(sil) == [
       "p.swift:8:3: error: TARWIN-K0001: 'second()' runs in @AnyContext but calls 'sleeps()', which is @Sleepable"
+    ])
+}
+
+/// A pack-slice index is exact when its static start and exact nested index
+/// sum to one component. The projection remains positional across the extra
+/// indexing instruction instead of becoming a dynamically opaque pack access.
+@Test func exactPackPackIndexPreservesStoredClosureProvenance() {
+  let closureType = "@noescape @callee_guaranteed () -> ()"
+  let packType = "Pack{\(closureType), \(closureType)}"
+  let sil = closureMemoryModule(file: "pp.swift", callerBody: """
+    %0 = alloc_pack $\(packType), loc "pp.swift":12:7, scope 4
+    %20 = scalar_pack_index 0 of $Pack{\(closureType)}, loc "pp.swift":12:8, scope 4
+    %1 = pack_pack_index 1, %20 of $\(packType), loc "pp.swift":12:9, scope 4
+    %2 = function_ref @$s1M6secondyyF : $@convention(thin) () -> (), loc "pp.swift":12:24, scope 4
+    %3 = thin_to_thick_function %2 to $@noescape @callee_guaranteed () -> (), loc "pp.swift":12:24, scope 4
+    %8 = alloc_stack $@noescape @callee_guaranteed () -> (), loc "pp.swift":12:8, scope 4
+    store %3 to %8 : $*@noescape @callee_guaranteed () -> (), loc "pp.swift":12:8, scope 4
+    pack_element_set %8 : $*@noescape @callee_guaranteed () -> () into %1 of %0 : $*\(packType), loc "pp.swift":12:7, scope 4
+    %21 = scalar_pack_index 1 of $\(packType), loc "pp.swift":13:8, scope 4
+    %4 = pack_element_get %21 of %0 : $*\(packType) as $*@noescape @callee_guaranteed () -> (), loc "pp.swift":13:14, scope 4
+    %5 = load %4 : $*@noescape @callee_guaranteed () -> (), loc "pp.swift":13:14, scope 4
+    %6 = function_ref @$s1M3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "pp.swift":13:3, scope 4
+    %7 = apply %6(%5) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "pp.swift":13:3, scope 4
+    dealloc_stack %8 : $*@noescape @callee_guaranteed () -> (), loc "pp.swift":15:1, scope 4
+    dealloc_pack %0 : $*\(packType), loc "pp.swift":15:1, scope 4
+  """)
+  #expect(
+    check(sil) == [
+      "pp.swift:8:3: error: TARWIN-K0001: 'second()' runs in @AnyContext but calls 'sleeps()', which is @Sleepable"
     ])
 }
 

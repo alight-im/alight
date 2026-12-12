@@ -338,7 +338,7 @@ public struct BootSwapKey: ~Copyable {
   // anything written to it here is at positions inside its own count.
   public init?(key: UnsafeMutableBufferPointer<UInt8>) {
     guard key.count == 32 else { return nil }
-    unsafe self.key = key
+    unsafe self.key = key  // Invariant: the count check above makes the key exactly the caller-owned 32-byte storage, kept allocated for the structure's life.
   }
 
   // Invariant: the unsafe values are the caller's pointers and buffers, valid

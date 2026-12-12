@@ -399,7 +399,7 @@ topic from the page the kernel's `PublishedSystemInfo` writes with no kernel
 entry, and draws from per-thread generators against a generation page a
 second thread replaces.
 
-    nice -n 10 swift test -j 2 --filter LibTesseraNativeTests
+    nice -n 10 swiftq run swift test -j 2 --filter LibTesseraNativeTests
 
 ## On a target
 
@@ -409,7 +409,13 @@ compiles every method of the surface to machine code for the gate a native
 image has (`NativeHardwareGate`), as Embedded Swift with `-no-allocations`.
 It also assembles the counter and thread-pointer routines for each target,
 requires exactly one counter instruction in the counter routine and links
-both with the library.
+both with the library. Every assembler, compiler, linker and object-tool
+invocation of the embedded compile and target probe is one machine-wide
+compile-queue admission; when the enclosing platform gate already holds that
+admission, the scripts use the real toolchain directly rather than nesting a
+queue wait. `Tests/CompileQueueProbe/run.sh` proves that boundary with fake
+tools, including harness toolchain identity, outer-admission behavior and
+missing-queue refusal.
 
     Tests/TargetProbe/run.sh [aarch64|x64|rv64 ...]
 

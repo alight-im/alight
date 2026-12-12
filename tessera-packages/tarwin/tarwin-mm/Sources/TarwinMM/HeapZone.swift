@@ -95,6 +95,7 @@ public struct MemoryTagPlatform {
   // Invariant: the callbacks and the context word are supplied together by
   // the composition, which keeps the context valid for as long as either
   // callback can run; they are only stored here.
+  @_semantics("tarwin.context.any")
   public init(context: UnsafeRawPointer? = nil, draw: Draw, store: Store) {
     unsafe self.context = context
     unsafe self.draw = draw

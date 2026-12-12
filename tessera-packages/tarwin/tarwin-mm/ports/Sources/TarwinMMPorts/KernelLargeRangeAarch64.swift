@@ -19,6 +19,7 @@
     /// The upper half is 48 bits, or 52 under FEAT_LPA2 (section 13.1).
     public var rootIndexBits: Int { format == .bits52 ? 5 : 1 }
 
+    @_semantics("tarwin.context.any")
     public func tablePhysical(_ entry: UInt64, depth: Int) -> UInt64? {
       guard depth >= 1, depth <= 3,
         armStageOneDescriptorKind(entry, level: UInt8(3 - depth), format: format) == .table
@@ -29,6 +30,7 @@
       }
     }
 
+    @_semantics("tarwin.context.any")
     public func pageReachable(_ entry: UInt64) -> Bool? {
       switch entry & 3 {
       case 3: return true
@@ -37,7 +39,9 @@
       }
     }
 
+    @_semantics("tarwin.context.any")
     public func exposed(_ entry: UInt64) -> UInt64 { entry | 1 }
+    @_semantics("tarwin.context.any")
     public func withdrawn(_ entry: UInt64) -> UInt64 { entry & ~1 }
   }
 #endif
@@ -64,6 +68,7 @@
       self.asidBits = asidBits
     }
 
+    @_semantics("tarwin.context.any")
     private mutating func invalidate(_ operation: ArmTlbiOp, _ address: UInt64) -> Bool {
       // Global translations match whatever ASID the instruction names. The
       // operand still depends on the regime's descriptor format: under
@@ -81,6 +86,7 @@
     /// primitive ends in the barriers that guarantee it (DSB, ISB), and the
     /// one instruction it issues removes nothing, since no processor caches
     /// an invalid descriptor.
+    @_semantics("tarwin.context.any")
     public mutating func expose(address: UInt64, length: UInt64) {
       guard tables.change(address: address, length: length, reachable: true) != 0 else { return }
       _ = invalidate(.vale1is, address)
@@ -89,6 +95,7 @@
     /// One last-level instruction per page, or every stage-one translation
     /// once that is more instructions than one edit may issue
     /// (`armLiveEditMaximumInvalidations`): more than was asked, never less.
+    @_semantics("tarwin.context.any")
     public mutating func withdraw(address: UInt64, length: UInt64) {
       guard tables.change(address: address, length: length, reachable: false) != 0 else { return }
       if length >> 14 <= armLiveEditMaximumInvalidations {

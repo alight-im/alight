@@ -75,7 +75,7 @@ public func executePoolCompressionRung<H: MatchTable>(
     let quantum = UInt64(compressionBatchExecutionLimit())
     let budget = UInt32(remaining < quantum ? remaining : quantum)
     if budget == 0 { break }
-    let batch = unsafe executePoolCompressionBatch(
+    let batch = unsafe executePoolCompressionBatch(  // Invariant: every raw pointer passed names rung state alive for the serialized batch, and the batch mutates only through them.
       space: space, directory: &directory, coldThreshold: coldThreshold,
       blocks: budget, frameScratch: frameScratch, table: &table,
       withPoolSegment: withPoolSegment, revokeTranslations: revokeTranslations,

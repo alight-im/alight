@@ -40,18 +40,18 @@ for arch in "$@"; do
     # the target to exactly one counter instruction, defines the symbol the
     # library leaves undefined, and the two link.
     # shellcheck disable=SC2086
-    nice -n 10 "$clang" -target "$target" $asmflags \
+    libtessera_compile "$clang" -target "$target" $asmflags \
         -c "$tarwin/libtessera/Sources/LibTesseraCounter/counter.S" -o "$dir/counter.o"
     case $arch in
         aarch64) instruction='mrs[[:space:]]+x0, CNTVCT_EL0' ;;
         x64) instruction='rdtsc' ;;
         rv64) instruction='rdtime[[:space:]]+a0' ;;
     esac
-    test "$("$objdump" -d "$dir/counter.o" | grep -Eic "[[:space:]]$instruction\$")" = 1
-    "$nm" -u "$dir/LibTesseraNative.o" | grep -Eq ' U libtessera_tarwin_counter$'
-    "$nm" -u "$dir/LibTesseraNative.o" | grep -Eq ' U libtessera_tarwin_thread_pointer$'
-    "$lld" -r "$dir/LibTesseraNative.o" "$dir/counter.o" -o "$dir/linked.o"
-    "$nm" "$dir/linked.o" | grep -Eq ' T libtessera_tarwin_counter$'
-    "$nm" "$dir/linked.o" | grep -Eq ' T libtessera_tarwin_thread_pointer$'
+    test "$(libtessera_compile "$objdump" -d "$dir/counter.o" | grep -Eic "[[:space:]]$instruction\$")" = 1
+    libtessera_compile "$nm" -u "$dir/LibTesseraNative.o" | grep -Eq ' U libtessera_tarwin_counter$'
+    libtessera_compile "$nm" -u "$dir/LibTesseraNative.o" | grep -Eq ' U libtessera_tarwin_thread_pointer$'
+    libtessera_compile "$lld" -r "$dir/LibTesseraNative.o" "$dir/counter.o" -o "$dir/linked.o"
+    libtessera_compile "$nm" "$dir/linked.o" | grep -Eq ' T libtessera_tarwin_counter$'
+    libtessera_compile "$nm" "$dir/linked.o" | grep -Eq ' T libtessera_tarwin_thread_pointer$'
     echo "LibTesseraNative: $target compiles as Embedded Swift without allocation"
 done

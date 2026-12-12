@@ -962,7 +962,7 @@ public struct MemoryObjectSpace: ~Copyable {
     _ compressed: CompressedPage
   ) -> (handle: MemoryObjectHandle, page: Int)? {
     var probes = 0
-    guard let owner = unsafe compressedOwner(compressed, probes: &probes),
+    guard let owner = unsafe compressedOwner(compressed, probes: &probes),  // Invariant: the scan only reads object storage owned by this object space, and `probes` is a local borrowed for the call.
       objects.indices.contains(owner.object)
     else { return nil }
     return (

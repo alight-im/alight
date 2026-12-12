@@ -46,7 +46,7 @@ tarwin-mm/Sources/TarwinMM
 tarwin-mm/calls/Sources/TarwinMMCalls
 "
 
-"${HOST_SWIFTC:-$swiftc}" -parse-as-library "$native/variants/GateVariants.swift" \
+libtessera_compile "${HOST_SWIFTC:-$swiftc}" -parse-as-library "$native/variants/GateVariants.swift" \
     "$native/CallNumbers.swift" -o "$work/gate-generator"
 
 for arch in "$@"; do
@@ -68,38 +68,38 @@ for arch in "$@"; do
     case $arch in x64) isa=x86_64 ;; rv64) isa=riscv64 ;; *) isa=$arch ;; esac
     "$work/gate-generator" "$isa" >"$dir/gate.ll"
     # shellcheck disable=SC2086
-    nice -n 10 "$clang" -target "$target" $asmflags -O2 -Wno-override-module \
+    libtessera_compile "$clang" -target "$target" $asmflags -O2 -Wno-override-module \
         -c "$dir/gate.ll" -o "$dir/gate.o"
     compile -module-name ProbeUser -c "$here/User.swift" "$here/Shared.swift" -o "$dir/User.o"
     # shellcheck disable=SC2086
-    nice -n 10 "$clang" -target "$target" $asmflags -c "$boot/$arch-user.S" -o "$dir/user-boot.o"
+    libtessera_compile "$clang" -target "$target" $asmflags -c "$boot/$arch-user.S" -o "$dir/user-boot.o"
     # The C helper takes the code model the Swift code of the image has.
     cflags=$(printf '%s' "$archflags" | sed 's/-Xcc //g')
     # shellcheck disable=SC2086
-    nice -n 10 "$clang" -target "$target" $asmflags $cflags -O2 -ffreestanding \
+    libtessera_compile "$clang" -target "$target" $asmflags $cflags -O2 -ffreestanding \
         -c "$here/inherited.c" -o "$dir/inherited.o"
     # The counter read of the time page: LibTessera's one instruction, which
     # the process and the kernel half both link.
     # shellcheck disable=SC2086
-    nice -n 10 "$clang" -target "$target" $asmflags \
+    libtessera_compile "$clang" -target "$target" $asmflags \
         -c "$tarwin/libtessera/Sources/LibTesseraCounter/counter.S" -o "$dir/counter.o"
-    "$lld" -T "$here/user-$arch.ld" --gc-sections -z max-page-size=4096 \
+    libtessera_compile "$lld" -T "$here/user-$arch.ld" --gc-sections -z max-page-size=4096 \
         -o "$dir/user.elf" "$dir/user-boot.o" "$dir/User.o" "$dir/inherited.o" "$dir/gate.o" \
         "$dir/counter.o"
-    "$objcopy" -O binary "$dir/user.elf" "$dir/user.bin"
+    libtessera_compile "$objcopy" -O binary "$dir/user.elf" "$dir/user.bin"
 
     # shellcheck disable=SC2086
     compile $kernelflags -module-name ProbeKernel -c "$here/Kernel.swift" "$here/Shared.swift" \
         -o "$dir/Kernel.o"
     # shellcheck disable=SC2086
-    nice -n 10 "$clang" -target "$target" $asmflags "-DUSER_IMAGE=\"$dir/user.bin\"" \
+    libtessera_compile "$clang" -target "$target" $asmflags "-DUSER_IMAGE=\"$dir/user.bin\"" \
         -c "$boot/$arch.S" -o "$dir/boot.o"
     # shellcheck disable=SC2086
-    nice -n 10 "$clang" -target "$target" $asmflags $entryflags \
+    libtessera_compile "$clang" -target "$target" $asmflags $entryflags \
         -c "$tarwin/tarwin-arch-$arch/Sources/${archmodule}Asm/Entry.S" -o "$dir/entry.o"
     # shellcheck disable=SC2086
-    nice -n 10 "$clang" -target "$target" $asmflags -c "$here/machine.S" -o "$dir/machine.o"
-    "$lld" -T "$boot/$arch.ld" --gc-sections -z max-page-size=4096 \
+    libtessera_compile "$clang" -target "$target" $asmflags -c "$here/machine.S" -o "$dir/machine.o"
+    libtessera_compile "$lld" -T "$boot/$arch.ld" --gc-sections -z max-page-size=4096 \
         -o "$dir/probe.elf" "$dir/boot.o" "$dir/Kernel.o" "$dir/entry.o" "$dir/machine.o" \
         "$dir/counter.o"
 

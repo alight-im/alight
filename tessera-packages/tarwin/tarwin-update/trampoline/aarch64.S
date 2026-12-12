@@ -21,9 +21,10 @@
 /* MTE and prediction-restriction encodings are conditional at execution time. */
 .arch_extension memtag
 .arch_extension predres2
-/* SVCR is conditional at execution time.  Its encoding is part of SME, but
- * the instruction stream executes it only after the machine's own feature
- * field says the architectural control exists. */
+/* SVE/SME encodings are conditional at execution time.  The instruction
+ * stream executes them only after the machine's own feature fields say the
+ * architectural state exists. */
+.arch_extension sve2
 .arch_extension sme2
 
 .section .text.tarwin_soft_reboot,"ax"
@@ -977,34 +978,81 @@ tarwin_soft_reboot_trampoline:
      * the vector lane itself, active ZA storage is the replaced kernel's
      * matrix composition, and the length fields decide what a later first
      * use means before the entered kernel has republished vector ownership.
-     * Where SVE exists clear ZCR_EL2.LEN to the 128-bit minimum while
-     * preserving implementation-defined upper state.  Where SME exists clear
-     * SVCR's SM/ZA mode bits and give SMCR_EL2 Tarwin's exact streaming
-     * baseline: minimum length, FA64 closed, and EZT0 present only for the
-     * SME2 profile whose ZT0 state Tarwin exposes.  ZCR_EL2 and SMCR_EL2 are
-     * encoded numerically because the baseline assembler target deliberately
-     * does not enable their optional instruction namespaces. */
+     * The lane bytes are live thread residue of the same class as q0...q31:
+     * shortening LEN only makes upper implemented bytes unreachable until a
+     * later composition widens the length again.  Erase every implemented
+     * z/p/FFR byte at the implementation's effective maximum length before
+     * restoring the 128-bit minimum, erase ZA and SME2's fixed ZT0 lookup
+     * table, and erase the streaming-mode z/p lane at its own effective
+     * maximum.  ZCR_EL2 and SMCR_EL2 are encoded numerically: the optional
+     * instruction namespaces are enabled only so conditional SVE/SME data
+     * instructions assemble, while these system-register spellings stay on
+     * the baseline target's explicit encoding path. */
+    mrs x4, id_aa64pfr1_el1
+    ubfx x4, x4, #24, #4          /* SME */
+    cbz x4, .Ltarwin_sme_matrix_erased
+    smstart za                    /* make dormant matrix storage reachable */
+    zero {za}
+    cmp x4, #2                    /* FEAT_SME2 and later */
+    b.lo .Ltarwin_zt0_erased
+    mrs x5, s3_4_c1_c2_6          /* SMCR_EL2 */
+    orr x5, x5, #(1 << 30)        /* expose ZT0 before erasing it */
+    msr s3_4_c1_c2_6, x5          /* SMCR_EL2 */
+    isb
+    zero {zt0}
+.Ltarwin_zt0_erased:
+    smstop za
+.Ltarwin_sme_matrix_erased:
     mrs x4, id_aa64pfr0_el1
     ubfx x4, x4, #32, #4          /* SVE */
-    cbz x4, 70f
+    cbz x4, .Ltarwin_sve_lane_erased
+    mrs x5, id_aa64pfr1_el1
+    ubfx x5, x5, #24, #4          /* SME */
+    cbz x5, .Ltarwin_nonstreaming_mode
+    smstop sm                     /* expose the non-streaming lane */
+.Ltarwin_nonstreaming_mode:
+    mrs x5, s3_4_c1_c2_0          /* ZCR_EL2 */
+    orr x5, x5, #0xf              /* effective implemented maximum length */
+    msr s3_4_c1_c2_0, x5          /* ZCR_EL2 */
+    isb
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    mov z\n\().d, #0
+.endr
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+    pfalse p\n\().b
+.endr
+    wrffr p0.b                    /* p0 is false: erase FFR exactly */
     mrs x5, s3_4_c1_c2_0          /* ZCR_EL2 */
     bic x5, x5, #0xf              /* LEN: 128 bits */
     msr s3_4_c1_c2_0, x5          /* ZCR_EL2 */
-70: mrs x4, id_aa64pfr1_el1
+.Ltarwin_sve_lane_erased:
+    mrs x4, id_aa64pfr1_el1
     ubfx x4, x4, #24, #4          /* SME */
-    cbz x4, 73f
-    mov x5, xzr
-    msr svcr, x5                  /* streaming mode and ZA both inactive */
+    cbz x4, .Ltarwin_scalable_lane_done
+    smstart sm                    /* expose the streaming lane */
+    mrs x5, s3_4_c1_c2_6          /* SMCR_EL2 */
+    orr x5, x5, #0xf              /* effective implemented maximum streaming length */
+    msr s3_4_c1_c2_6, x5          /* SMCR_EL2 */
+    isb
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    mov z\n\().d, #0
+.endr
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+    pfalse p\n\().b
+.endr
     mrs x5, s3_4_c1_c2_6          /* SMCR_EL2 */
     bic x5, x5, #0xf              /* LEN: 128 bits */
     bic x5, x5, #(1 << 31)        /* FA64 closed */
+    bic x5, x5, #(1 << 30)        /* EZT0 only for the admitted SME2 profile */
     cmp x4, #2                    /* FEAT_SME2 and later */
-    b.lo 71f
-    orr x5, x5, #(1 << 30)        /* EZT0: ZT0 is part of Tarwin's SME2 state */
-    b 72f
-71: bic x5, x5, #(1 << 30)        /* no admitted ZT0 composition */
-72: msr s3_4_c1_c2_6, x5          /* SMCR_EL2 */
-73: isb
+    b.lo .Ltarwin_smcr_ready
+    orr x5, x5, #(1 << 30)        /* ZT0 is part of Tarwin's SME2 state */
+.Ltarwin_smcr_ready:
+    msr s3_4_c1_c2_6, x5          /* SMCR_EL2 */
+    mov x5, xzr
+    msr svcr, x5                  /* streaming mode and ZA both inactive */
+.Ltarwin_scalable_lane_done:
+    isb
     /* The ordinary floating-point/vector lane is live thread-state residue
      * of the same ownership class as the integer registers erased below.
      * q0...q31 can still carry the stopped user thread's data across the

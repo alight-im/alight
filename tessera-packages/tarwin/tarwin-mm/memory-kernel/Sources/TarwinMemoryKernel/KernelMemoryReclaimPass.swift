@@ -79,15 +79,15 @@ public struct KernelMemoryReclaimOwnership {
     extendSwapFile: ((UInt64, UInt64) -> Bool)? = nil,
     swapPublisher: SwapSlotPublisher? = nil
   ) {
-    unsafe self.directory = directory
+    unsafe self.directory = directory  // Invariant: the storage passed in is the caller's: initialized for its whole count, kept allocated and reached through nothing else while this structure is used.
     self.poolSegment = poolSegment
     self.poolIdentity = poolIdentity
-    unsafe self.backingScratch = backingScratch
-    unsafe self.state = state
-    unsafe self.director = director
-    unsafe self.swapFileGovernor = swapFileGovernor
+    unsafe self.backingScratch = backingScratch  // Invariant: the storage passed in is the caller's: initialized for its whole count, kept allocated and reached through nothing else while this structure is used.
+    unsafe self.state = state  // Invariant: the storage passed in is the caller's: initialized for its whole count, kept allocated and reached through nothing else while this structure is used.
+    unsafe self.director = director  // Invariant: the storage passed in is the caller's: initialized for its whole count, kept allocated and reached through nothing else while this structure is used.
+    unsafe self.swapFileGovernor = swapFileGovernor  // Invariant: the storage passed in is the caller's: initialized for its whole count, kept allocated and reached through nothing else while this structure is used.
     self.extendSwapFile = extendSwapFile
-    unsafe self.swapPublisher = swapPublisher
+    unsafe self.swapPublisher = swapPublisher  // Invariant: the storage passed in is the caller's: initialized for its whole count, kept allocated and reached through nothing else while this structure is used.
   }
 }
 
@@ -209,22 +209,22 @@ extension KernelMemorySpace {
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
   ) -> VirtPressureMaintenanceReport? {
     let report: VirtPressureMaintenanceReport?? = serialized {
-      guard let providers = unsafe composition.pointee.backingProviders else { return nil }
+      guard let providers = unsafe composition.pointee.backingProviders else { return nil }  // Invariant: composition is the pinned kernel memory composition, alive for the whole kernel lifetime, and the access is of its own live state.
       let freePages = compositionFreeOrdinaryPages()
       if virtPressurePassOpensAgingEpoch(
-        clock: unsafe ownership.state.pointee.clock, freePages: freePages, watermarks: watermarks),
+        clock: unsafe ownership.state.pointee.clock, freePages: freePages, watermarks: watermarks),  // Invariant: ownership.state is the pinned ownership state of the live composition, alive for the pass.
         !collectAgingEvidence()
       {
         return nil
       }
-      let pageSize = UInt64(unsafe composition.pointee.objects.pageSize)
+      let pageSize = UInt64(unsafe composition.pointee.objects.pageSize)  // Invariant: composition is the pinned kernel memory composition, alive for the whole kernel lifetime, and the access is of its own live state.
       var cursor = VirtTranslationRevocationCursor()
-      let executed = unsafe executeVirtPressureMaintenancePass(
+      let executed = unsafe executeVirtPressureMaintenancePass(  // Invariant: every raw pointer passed names composition state alive for the serialized pass, and the pass mutates only through them.
         state: &ownership.state.pointee,
         freePages: freePages,
         watermarks: watermarks,
         swapEnabled: swapEnabled,
-        space: unsafe composition.pointee.objects,
+        space: unsafe composition.pointee.objects,  // Invariant: composition is the pinned kernel memory composition, alive for the whole kernel lifetime, and the access is of its own live state.
         directory: &ownership.directory.pointee,
         thresholds: thresholds,
         frameScratch: providers.frameScratch,
@@ -244,9 +244,9 @@ extension KernelMemorySpace {
           // construction, so admitting any other index here would alias
           // compressed storage the composition does not own.
           guard index == ownership.poolSegment,
-            unsafe providers.compressedPool.pointee.identity == ownership.poolIdentity
+            unsafe providers.compressedPool.pointee.identity == ownership.poolIdentity  // Invariant: the compressed pool is composition-pinned storage, alive for the kernel lifetime; the identity and body access its live words.
           else { return false }
-          unsafe body(&providers.compressedPool.pointee)
+          unsafe body(&providers.compressedPool.pointee)  // Invariant: the compressed pool is composition-pinned storage, alive for the kernel lifetime; the identity and body access its live words.
           return true
         },
         director: ownership.director.pointee,
@@ -261,7 +261,7 @@ extension KernelMemorySpace {
             // or evicted.
             guard translations.consumeDirtyEvidence(
               slot: slot, base: entry.virtualAddress, size: pageSize,
-              objects: unsafe composition.pointee.objects, addressSpace: spaces[slot])
+              objects: unsafe composition.pointee.objects, addressSpace: spaces[slot])  // Invariant: composition is the pinned kernel memory composition, alive for the whole kernel lifetime, and the access is of its own live state.
             else {
               syncTranslationTableMemory(slot: slot, translations: translations)
               return false
@@ -286,7 +286,7 @@ extension KernelMemorySpace {
       // methods whose deferred accounting hook would publish the result, so
       // publish the exact maintained totals before this same memory-owner
       // serialization ends.
-      unsafe composition.pointee.republishCompressedPoolAccounting()
+      unsafe composition.pointee.republishCompressedPoolAccounting()  // Invariant: composition is the pinned kernel memory composition, alive for the whole kernel lifetime, and the access is of its own live state.
       return executed
     }
     return report ?? nil

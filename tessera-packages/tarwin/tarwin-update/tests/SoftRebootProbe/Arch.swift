@@ -215,6 +215,16 @@ func busyWait(nanoseconds wait: UInt64) {
       && SoftRebootTrampolineEntryControl.aarch64OrdinaryVectorStateNeutral(
         vectorOrLow: probe_evidence(240), vectorOrHigh: probe_evidence(241),
         fpcr: probe_evidence(242), fpsr: probe_evidence(243))
+      // z0...z31, p0...p15, FFR, the streaming z/p lane, ZA and ZT0 are
+      // scalable data lanes rather than access or length control. The probe
+      // poisons them at each implementation's effective maximum length,
+      // opens access only after recording the entered control baseline and
+      // validates exact byte-wise OR reductions of the complete lanes.
+      && SoftRebootTrampolineEntryControl.aarch64ScalableVectorStateNeutral(
+        zOr: probe_evidence(244), predicateOr: probe_evidence(245),
+        ffrOr: probe_evidence(246), streamingZOr: probe_evidence(247),
+        streamingPredicateOr: probe_evidence(248), zaOr: probe_evidence(249),
+        zt0Or: probe_evidence(250))
       // Stage-two translation control and the baseline hypervisor trap
       // registers are dormant machine composition, not erased merely because
       // HCR_EL2.VM is clear in the exact host baseline.

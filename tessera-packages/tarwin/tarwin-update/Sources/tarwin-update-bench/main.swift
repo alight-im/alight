@@ -627,7 +627,8 @@ for samples in [1_024, 16_384] {
 // first-instruction sample: the live aarch64 host counter control and dormant
 // non-host control, the five host stage-one translation-composition words,
 // two aarch64 trace-filter controls, the three scalable-vector mode/length controls,
-// four ordinary floating-point/vector lane words and four hypervisor
+// four ordinary floating-point/vector lane words, seven scalable-vector and
+// matrix lane reductions and four hypervisor
 // translation/trap controls, five active PMU control words, one activity-monitor
 // user-access word and a virtual-count offset, x64's inverted TSD bit inside the wider CR4 proof,
 // exact x64 user/supervisor XSAVE component control, x64 vector-lane,
@@ -639,7 +640,7 @@ for samples in [1_024, 16_384] {
 for samples in [1_024, 16_384] {
   measure(
     "trampoline translation/counter/vector-control residue, \(samples) samples",
-    units: samples * 86, unit: "control word"
+    units: samples * 93, unit: "control word"
   ) {
     var total: UInt64 = 0
     for _ in 0..<samples {
@@ -663,6 +664,9 @@ for samples in [1_024, 16_384] {
           svcr: 0, zcrEL2: 0, smcrEL2: 1 << 30, sme2Evidence: 1),
         SoftRebootTrampolineEntryControl.aarch64OrdinaryVectorStateNeutral(
           vectorOrLow: 0, vectorOrHigh: 0, fpcr: 0, fpsr: 0),
+        SoftRebootTrampolineEntryControl.aarch64ScalableVectorStateNeutral(
+          zOr: 0, predicateOr: 0, ffrOr: 0, streamingZOr: 0,
+          streamingPredicateOr: 0, zaOr: 0, zt0Or: 0),
         SoftRebootTrampolineEntryControl.aarch64HypervisorControlNeutral(
           vtcrEL2: 1 << 31, vttbrEL2: 0, hstrEL2: 0, hacrEL2: 0,
           cntvoffEL2: 0),

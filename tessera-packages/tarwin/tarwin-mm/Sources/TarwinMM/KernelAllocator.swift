@@ -32,15 +32,15 @@ public struct KernelAllocatorBacking {
     chargeSlots: UnsafeMutableBufferPointer<JobChargeSlot>,
     weakTokenSlots: UnsafeMutableBufferPointer<KernelAllocatorWeakToken>
   ) {
-    unsafe self.smallStorage = smallStorage
-    unsafe self.smallMetadata = smallMetadata
-    unsafe self.cacheLines = cacheLines
-    unsafe self.cacheObjects = cacheObjects
-    unsafe self.largeMemory = largeMemory
-    unsafe self.largeSlots = largeSlots
-    unsafe self.objectSlots = objectSlots
-    unsafe self.chargeSlots = chargeSlots
-    unsafe self.weakTokenSlots = weakTokenSlots
+    unsafe self.smallStorage = smallStorage  // Invariant: the backing buffers are the caller's, initialized for their whole count, kept allocated and reached through nothing else while the allocator is used.
+    unsafe self.smallMetadata = smallMetadata  // Invariant: same backing contract: caller-owned storage, alive and exclusively owned for the allocator's lifetime.
+    unsafe self.cacheLines = cacheLines  // Invariant: same backing contract: caller-owned storage, alive and exclusively owned for the allocator's lifetime.
+    unsafe self.cacheObjects = cacheObjects  // Invariant: same backing contract: caller-owned storage, alive and exclusively owned for the allocator's lifetime.
+    unsafe self.largeMemory = largeMemory  // Invariant: same backing contract: caller-owned storage, alive and exclusively owned for the allocator's lifetime.
+    unsafe self.largeSlots = largeSlots  // Invariant: same backing contract: caller-owned storage, alive and exclusively owned for the allocator's lifetime.
+    unsafe self.objectSlots = objectSlots  // Invariant: same backing contract: caller-owned storage, alive and exclusively owned for the allocator's lifetime.
+    unsafe self.chargeSlots = chargeSlots  // Invariant: same backing contract: caller-owned storage, alive and exclusively owned for the allocator's lifetime.
+    unsafe self.weakTokenSlots = weakTokenSlots  // Invariant: same backing contract: caller-owned storage, alive and exclusively owned for the allocator's lifetime.
   }
 }
 
@@ -644,7 +644,7 @@ extension TarwinKernelAllocator {
     size: UInt64, alignment: UInt64, type: UInt64, flags: KernelAllocationContext,
     waitingOn machine: inout Machine
   ) -> UnsafeMutableRawPointer? {
-    unsafe TarwinMM.allocate(in: flags, machine: &machine) { _ in
+    unsafe TarwinMM.allocate(in: flags, machine: &machine) { _ in  // Invariant: the machine is borrowed only for this call, the closure is non-escaping, and an allocation the attempt returns is owned by the caller.
       unsafe allocate(size: size, alignment: alignment, type: type, flags: flags)
     }
   }
@@ -656,7 +656,7 @@ extension TarwinKernelAllocator {
     size: UInt64, alignment: UInt64, descriptor: UnsafeRawPointer, type: UInt64,
     flags: KernelAllocationContext, waitingOn machine: inout Machine
   ) -> UnsafeMutableRawPointer? {
-    unsafe TarwinMM.allocate(in: flags, machine: &machine) { _ in
+    unsafe TarwinMM.allocate(in: flags, machine: &machine) { _ in  // Invariant: the machine is borrowed only for this call, the closure is non-escaping, and an allocation the attempt returns is owned by the caller.
       unsafe allocateCounted(
         size: size, alignment: alignment, descriptor: descriptor, type: type, flags: flags)
     }
@@ -669,7 +669,7 @@ extension TarwinKernelAllocator {
     size: UInt64, alignment: UInt64, descriptor: UnsafeRawPointer, type: UInt64,
     flags: KernelAllocationContext, waitingOn machine: inout Machine
   ) -> UnsafeMutableRawPointer? {
-    unsafe TarwinMM.allocate(in: flags, machine: &machine) { _ in
+    unsafe TarwinMM.allocate(in: flags, machine: &machine) { _ in  // Invariant: the machine is borrowed only for this call, the closure is non-escaping, and an allocation the attempt returns is owned by the caller.
       unsafe allocateUnique(
         size: size, alignment: alignment, descriptor: descriptor, type: type, flags: flags)
     }
@@ -684,7 +684,7 @@ extension TarwinKernelAllocator {
     _ pointer: UnsafeMutableRawPointer, size: UInt64, alignment: UInt64,
     flags: KernelAllocationContext, waitingOn machine: inout Machine
   ) -> UnsafeMutableRawPointer? {
-    unsafe TarwinMM.allocate(in: flags, machine: &machine) { _ in
+    unsafe TarwinMM.allocate(in: flags, machine: &machine) { _ in  // Invariant: the machine is borrowed only for this call, the closure is non-escaping, and `pointer` remains owned by its original allocation unless the attempt succeeds.
       unsafe reallocate(pointer, size: size, alignment: alignment, flags: flags)
     }
   }
@@ -696,7 +696,7 @@ extension TarwinKernelAllocator {
   public mutating func allocate<Machine: ReclamationWaitMachine & ~Copyable>(
     _ request: KernelAllocationRequest, waitingOn machine: inout Machine
   ) -> UnsafeMutableRawPointer? {
-    unsafe TarwinMM.allocate(in: request.context, machine: &machine) { _ in
+    unsafe TarwinMM.allocate(in: request.context, machine: &machine) { _ in  // Invariant: the machine is borrowed only for this call, the closure is non-escaping, and an allocation the attempt returns is owned by the caller.
       unsafe allocate(request)
     }
   }
@@ -706,7 +706,7 @@ extension TarwinKernelAllocator {
     _ request: KernelAllocationRequest, descriptor: UnsafeRawPointer,
     waitingOn machine: inout Machine
   ) -> UnsafeMutableRawPointer? {
-    unsafe TarwinMM.allocate(in: request.context, machine: &machine) { _ in
+    unsafe TarwinMM.allocate(in: request.context, machine: &machine) { _ in  // Invariant: the machine is borrowed only for this call, the closure is non-escaping, and an allocation the attempt returns is owned by the caller.
       unsafe allocateCounted(request, descriptor: descriptor)
     }
   }
@@ -716,7 +716,7 @@ extension TarwinKernelAllocator {
     _ request: KernelAllocationRequest, descriptor: UnsafeRawPointer,
     waitingOn machine: inout Machine
   ) -> UnsafeMutableRawPointer? {
-    unsafe TarwinMM.allocate(in: request.context, machine: &machine) { _ in
+    unsafe TarwinMM.allocate(in: request.context, machine: &machine) { _ in  // Invariant: the machine is borrowed only for this call, the closure is non-escaping, and an allocation the attempt returns is owned by the caller.
       unsafe allocateUnique(request, descriptor: descriptor)
     }
   }

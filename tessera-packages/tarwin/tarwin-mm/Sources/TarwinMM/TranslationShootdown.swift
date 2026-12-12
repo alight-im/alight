@@ -65,7 +65,7 @@ public struct TranslationShootdownCpuReference: @unchecked Sendable {
   // structure is used (the initializer's contract). It is kept as given, and
   // anything written to it here is at positions inside its own count.
   public init(_ state: UnsafePointer<TranslationShootdownCpuState>) {
-    unsafe self.state = state
+    unsafe self.state = state  // Invariant: the per-CPU state is the caller's allocation whose lifetime covers the coordinator, per the reference contract.
   }
 }
 
@@ -120,9 +120,9 @@ public struct TranslationShootdown: ~Copyable, @unchecked Sendable {
     // different targets. The table is fixed at boot, so this exact quadratic
     // validation runs once and never allocates.
     for i in cpus.indices {
-      for j in (i + 1)..<cpus.count where unsafe cpus[i].state == cpus[j].state { return nil }
+      for j in (i + 1)..<cpus.count where unsafe cpus[i].state == cpus[j].state { return nil }  // Invariant: the cpus buffer is the caller's boot-fixed storage, alive for the coordinator; both indices are inside its count.
     }
-    unsafe self.cpus = cpus
+    unsafe self.cpus = cpus  // Invariant: the cpus buffer is the caller's, kept allocated and reached through nothing mutable while the coordinator is used.
   }
 
   private enum TicketReservation {

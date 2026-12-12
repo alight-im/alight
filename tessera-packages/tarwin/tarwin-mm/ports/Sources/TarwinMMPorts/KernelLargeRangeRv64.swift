@@ -16,6 +16,7 @@
     public var rootIndexBits: Int { 9 }
     public var levels: Int { sv57 ? 5 : 4 }
 
+    @_semantics("tarwin.context.any")
     public func tablePhysical(_ entry: UInt64, depth: Int) -> UInt64? {
       guard depth >= 1, depth < levels,
         rvEntryKind(entry, level: UInt8(depth), sv57: sv57) == .table
@@ -23,12 +24,15 @@
       return ((entry >> 10) & ((UInt64(1) << 44) - 1)) << 12
     }
 
+    @_semantics("tarwin.context.any")
     public func pageReachable(_ entry: UInt64) -> Bool? {
       guard rvEntryKind(entry | 1, level: 0, sv57: sv57) == .leaf else { return nil }
       return entry & 1 == 1
     }
 
+    @_semantics("tarwin.context.any")
     public func exposed(_ entry: UInt64) -> UInt64 { entry | 1 }
+    @_semantics("tarwin.context.any")
     public func withdrawn(_ entry: UInt64) -> UInt64 { entry & ~1 }
   }
 
@@ -90,6 +94,7 @@
     /// then stay reachable on another hart.
     public var intact: Bool { failed.loadRelaxed() == 0 }
 
+    @_semantics("tarwin.context.any")
     private func fenceLocally(address: UInt64, length: UInt64) {
       let sv57 = tables.format.sv57
       if length >> 12 <= rvKernelRangeMaximumFences {
@@ -112,12 +117,14 @@
       }
     }
 
+    @_semantics("tarwin.context.any")
     public mutating func expose(address: UInt64, length: UInt64) {
       guard tables.change(address: address, length: length, reachable: true) != 0, !svvptc
       else { return }
       fenceLocally(address: address, length: length)
     }
 
+    @_semantics("tarwin.context.any")
     public mutating func withdraw(address: UInt64, length: UInt64) {
       guard tables.change(address: address, length: length, reachable: false) != 0 else { return }
       fenceLocally(address: address, length: length)
@@ -129,6 +136,7 @@
       }
     }
 
+    @_semantics("tarwin.context.any")
     public borrowing func settle() {
       guard let carrier, let extent = pending.take() else { return }
       let start = tables.base + UInt64(extent.first) << 12
@@ -143,6 +151,7 @@
     /// translation of a page that is reachable. The memory is fenced on
     /// this hart and the access is to be retried. False is a real fault: a
     /// guard page, a freed payload, or an address outside the range.
+    @_semantics("tarwin.context.any")
     public borrowing func resolvesFault(at address: UInt64) -> Bool {
       guard tables.isReachable(address) == true else { return false }
       fenceLocally(address: address & ~4095, length: 4096)

@@ -506,6 +506,31 @@ import Testing
         vectorOrLow: 0, vectorOrHigh: 0, fpcr: 0, fpsr: 0x1f))
   }
 
+  /// Every scalable-vector reduction is independently observable: one
+  /// surviving bit in non-streaming z/p/FFR state, streaming z/p state, the
+  /// ZA matrix or SME2's ZT0 table makes the lane non-neutral.
+  @Test func aarch64ScalableVectorStateNeutralStateIsExact() {
+    func neutral(
+      z: UInt64 = 0, predicate: UInt64 = 0, ffr: UInt64 = 0,
+      streamingZ: UInt64 = 0, streamingPredicate: UInt64 = 0,
+      za: UInt64 = 0, zt0: UInt64 = 0
+    ) -> Bool {
+      SoftRebootTrampolineEntryControl.aarch64ScalableVectorStateNeutral(
+        zOr: z, predicateOr: predicate, ffrOr: ffr,
+        streamingZOr: streamingZ, streamingPredicateOr: streamingPredicate,
+        zaOr: za, zt0Or: zt0)
+    }
+    #expect(neutral())
+    #expect(!neutral(z: 1))
+    #expect(!neutral(predicate: 1 << 63))
+    #expect(!neutral(ffr: 0x100))
+    #expect(!neutral(streamingZ: 2))
+    #expect(!neutral(streamingPredicate: 4))
+    #expect(!neutral(za: 8))
+    #expect(!neutral(zt0: 16))
+    #expect(!neutral(z: 1, predicate: 2, ffr: 4, streamingZ: 8, streamingPredicate: 16, za: 32, zt0: 64))
+  }
+
   /// Every aarch64 hypervisor translation or auxiliary trap control word is
   /// independently observable: exact zero is the only neutral dormant-machine
   /// handoff once HCR_EL2's master enable has been closed.

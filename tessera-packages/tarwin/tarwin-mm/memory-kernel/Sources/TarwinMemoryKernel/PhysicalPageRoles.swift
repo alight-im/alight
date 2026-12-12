@@ -91,7 +91,7 @@ public struct MemoryObjectPageRoles: ProtectedPhysicalPageRoles {
     var physical = false
     var physicalUse: PhysicalMemoryUse?
     var inconsistent = false
-    let valid = unsafe objects.pointee.forEachResidentFrameOwner(frame) { kind, use in
+    let valid = unsafe objects.pointee.forEachResidentFrameOwner(frame) { kind, use in  // Invariant: objects is the pinned memory-object space, alive for the kernel lifetime; the access is of its live state.
       switch kind {
       case .anonymous, .clone, .file, .contiguous:
         data = true
@@ -121,7 +121,7 @@ public struct MemoryObjectPageRoles: ProtectedPhysicalPageRoles {
     var physical = false
     var physicalUse: PhysicalMemoryUse?
     var inconsistent = false
-    let valid = unsafe objects.pointee.forEachFileLeaseOwner(physicalAddress) { kind, use in
+    let valid = unsafe objects.pointee.forEachFileLeaseOwner(physicalAddress) { kind, use in  // Invariant: objects is the pinned memory-object space, alive for the kernel lifetime; the access is of its live state.
       switch kind {
       case .anonymous, .clone, .file, .contiguous:
         data = true
@@ -172,7 +172,7 @@ public struct MemoryObjectPageRoles: ProtectedPhysicalPageRoles {
       return .pageTable
     }
 
-    let pageSize = UInt64(unsafe objects.pointee.pageSize)
+    let pageSize = UInt64(unsafe objects.pointee.pageSize)  // Invariant: objects is the pinned memory-object space, alive for the kernel lifetime; the access is of its live state.
     if contains(physicalAddress, byteCount, regionBase: frameBase, regionBytes: frameBytes) {
       // A pager frame overlapping the object frame extent is inconsistent
       // ownership. It must fail closed here rather than being believed as a
@@ -207,7 +207,7 @@ public struct MemoryObjectPageRoles: ProtectedPhysicalPageRoles {
   /// scan of memory or objects.
   @_semantics("tarwin.context.any")
   public func memoryErrorUse(physicalAddress: UInt64) -> FrameUse {
-    let pageSize = UInt64(unsafe objects.pointee.pageSize)
+    let pageSize = UInt64(unsafe objects.pointee.pageSize)  // Invariant: objects is the pinned memory-object space, alive for the kernel lifetime; the access is of its live state.
     guard let role = pageRole(physicalAddress: physicalAddress, byteCount: pageSize)
     else { return .kernelOrUnknown }
     switch role {

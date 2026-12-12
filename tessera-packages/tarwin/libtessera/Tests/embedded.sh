@@ -3,7 +3,10 @@
 #
 # Expects: tests (this directory). Sets: tarwin, native, swiftc, clang, lld,
 # objcopy, objdump, nm. Tools are looked up on PATH; SWIFTC, CLANG, LLD,
-# OBJCOPY, OBJDUMP and NM override them.
+# OBJCOPY, OBJDUMP and NM override them. compile-queue.sh admits their uses to
+# the machine-wide compile queue, with the platform harness's explicit
+# toolchain winning over same-named queue shims.
+. "$tests/compile-queue.sh"
 tarwin=$(CDPATH= cd -- "$tests/../.." && pwd)
 native_root="$tarwin/../libtessera/app/Backend/Tarwin"
 # The word-transport backend is a sibling checkout, not a Tarwin package. Its
@@ -72,7 +75,7 @@ target_of() {
 # compile <swiftc arguments>: Embedded Swift, no allocation, modules in $dir.
 compile() {
     # shellcheck disable=SC2086
-    nice -n 10 "$swiftc" -target "$target" -wmo -parse-as-library -O -no-allocations \
+    libtessera_compile "$swiftc" -target "$target" -wmo -parse-as-library -O -no-allocations \
         -enable-experimental-feature Embedded -enable-experimental-feature Extern \
         -enable-experimental-feature RawLayout -enable-experimental-feature Volatile \
         -enable-builtin-module -Xfrontend -disable-stack-protector \

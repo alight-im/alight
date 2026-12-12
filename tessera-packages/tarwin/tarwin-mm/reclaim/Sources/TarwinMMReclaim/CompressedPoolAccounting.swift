@@ -34,7 +34,7 @@ public func compressedPoolDirectoryAccounting(
     guard segment == segmentIdentity,
       liveBytes <= UInt64(UInt32.max), liveBlocks <= UInt64(UInt32.max)
     else { return }
-    unsafe directory.pointee.noteStored(
+    unsafe directory.pointee.noteStored(  // Invariant: directory is the pinned compressed-pool directory, alive for the pool lifetime; noteStored writes its own accounting words.
       directorySegment, liveBytes: UInt32(liveBytes), pageCount: UInt32(liveBlocks))
   }
 }

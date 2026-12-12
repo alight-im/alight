@@ -587,8 +587,8 @@ public struct PerCPUBuddySet: ~Copyable {
     _ states: UnsafeMutableBufferPointer<MemoryErrorLeafState>
   ) -> Bool {
     guard states.count == arenas.count, memoryErrorStates == nil else { return false }
-    for index in states.indices { unsafe states[index] = MemoryErrorLeafState() }
-    memoryErrorStates = unsafe RecordTable(states)
+    for index in states.indices { unsafe states[index] = MemoryErrorLeafState() }  // Invariant: the count check above makes the write inside the caller-owned table storage.
+    memoryErrorStates = unsafe RecordTable(states)  // Invariant: the buffer is the caller's, kept allocated and exclusively owned for the table's life; nothing written outside its count.
     return true
   }
 
@@ -763,6 +763,7 @@ public struct LargeMappingPlatform {
   // Invariant: the callbacks and the context word are supplied together by
   // the composition, which keeps the context valid for as long as any
   // callback can run; they are only stored here.
+  @_semantics("tarwin.context.any")
   public init(
     context: UnsafeRawPointer? = nil, expose: Change, withdraw: Change, settle: Settle
   ) {

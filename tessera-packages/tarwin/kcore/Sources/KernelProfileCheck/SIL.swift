@@ -1459,6 +1459,235 @@ struct SILParser {
       return value
     }
 
+    /// The positive limit whose bit pattern means the same integer under the
+    /// signed and unsigned reading of a builtin machine integer of `width`
+    /// bits. Exactness deliberately stays inside this shared positive range:
+    /// SIL integer types are signless at the builtin layer, while selection
+    /// literals are written as mathematical integers, so admitting a value
+    /// with the sign bit set could make one correct unsigned fact an incorrect
+    /// signed fact elsewhere in the proof.
+    func unambiguousPositiveLimit(width: Int) -> Int? {
+      guard width > 0, width <= 64 else { return nil }
+      if width >= 64 { return Int.max }
+      return (1 << (width - 1)) - 1
+    }
+
+    /// The integer width suffix of a builtin named `<operation>_Int<N>`, or
+    /// nil when the spelling is not exactly that operation and nothing else.
+    func builtinWidth(_ name: String, operation: String) -> Int? {
+      let prefix = operation + "_Int"
+      guard name.hasPrefix(prefix) else { return nil }
+      let digits = name.dropFirst(prefix.count)
+      guard !digits.isEmpty, digits.allSatisfy(\.isNumber) else { return nil }
+      return Int(digits)
+    }
+
+    /// Interpret the fixed-width integer builtins whose exact result is
+    /// evidence for layout and selection. Unknown widths, overflow, division
+    /// by zero and sign-bit ambiguity all produce no fact rather than a value
+    /// that only one reading of the machine integer would justify.
+    func exactBuiltinIntegerValue() -> SILValue? {
+      guard opcode == "builtin" else { return nil }
+      var cursor = opcodeEnd
+      while cursor < commentStart, text.bytes[cursor] == 0x20 { cursor += 1 }
+      guard cursor < commentStart, text.bytes[cursor] == 0x22 else { return nil }
+      cursor += 1
+      let nameStart = cursor
+      while cursor < commentStart, text.bytes[cursor] != 0x22 { cursor += 1 }
+      guard cursor < commentStart else { return nil }
+      let name = text.string(nameStart..<cursor)
+
+      cursor += 1
+      while cursor < commentStart, text.bytes[cursor] == 0x20 { cursor += 1 }
+      // Integer arithmetic builtins are not generic. A substitution list can
+      // contain function-type parentheses, so treating its first parenthesis
+      // as the operand list could parse type structure as dataflow; leave all
+      // substituted builtins opaque instead.
+      guard cursor < commentStart, text.bytes[cursor] == 0x28 else { return nil }
+      var depth = 0
+      var close = cursor
+      while close < commentStart {
+        if text.bytes[close] == 0x28 { depth += 1 }
+        if text.bytes[close] == 0x29 {
+          depth -= 1
+          if depth == 0 { break }
+        }
+        close += 1
+      }
+      guard close < commentStart else { return nil }
+      let operandIDs = SILParser.valueIDs(in: text, from: cursor, to: close)
+      let operands = operandIDs.map { values[$0] ?? SILValue(origin: .unknown, noEscape: false) }
+
+      func exactSmall(_ value: Int, width: Int) -> Int? {
+        guard value >= 0, let limit = unambiguousPositiveLimit(width: width), value <= limit
+        else { return nil }
+        return value
+      }
+      func smallOperands(_ width: Int, count: Int) -> [Int]? {
+        guard operands.count == count else { return nil }
+        var result: [Int] = []
+        for operand in operands {
+          guard let integer = operand.integerValue, exactSmall(integer, width: width) != nil
+          else { return nil }
+          result.append(integer)
+        }
+        return result
+      }
+      func scalar(_ integer: Int) -> SILValue {
+        var value = SILValue(origin: .unknown, noEscape: false)
+        value.integerValue = integer
+        return value
+      }
+      func binaryResult(
+        operation: String, evaluate: (Int, Int, Int) -> Int?
+      ) -> SILValue? {
+        guard let width = builtinWidth(name, operation: operation),
+          let operands = smallOperands(width, count: 2)
+        else { return nil }
+        guard let result = evaluate(operands[0], operands[1], width),
+          let exact = exactSmall(result, width: width)
+        else { return nil }
+        return scalar(exact)
+      }
+
+      for arithmetic in ["add", "sub", "mul", "and", "or", "xor", "udiv", "urem", "sdiv", "srem", "shl", "lshr", "ashr"] {
+        guard name.hasPrefix(arithmetic + "_Int") else { continue }
+        return binaryResult(operation: arithmetic) { left, right, width in
+          switch arithmetic {
+          case "add":
+            let (value, overflow) = left.addingReportingOverflow(right)
+            return overflow ? nil : value
+          case "sub":
+            let (value, overflow) = left.subtractingReportingOverflow(right)
+            return overflow ? nil : value
+          case "mul":
+            let (value, overflow) = left.multipliedReportingOverflow(by: right)
+            return overflow ? nil : value
+          case "and": return left & right
+          case "or": return left | right
+          case "xor": return left ^ right
+          case "udiv", "sdiv": return right == 0 ? nil : left / right
+          case "urem", "srem": return right == 0 ? nil : left % right
+          case "shl":
+            guard right >= 0, right < width, right < 63 else { return nil }
+            let (value, overflow) = left.multipliedReportingOverflow(by: 1 << right)
+            return overflow ? nil : value
+          case "lshr", "ashr":
+            guard right >= 0, right < width, right < 64 else { return nil }
+            return right == 0 ? left : left >> right
+          default: return nil
+          }
+        }
+      }
+
+      for comparison in ["cmp_eq", "cmp_ne", "cmp_slt", "cmp_sle", "cmp_sgt", "cmp_sge"] {
+        guard let width = builtinWidth(name, operation: comparison) else { continue }
+        guard operands.count == 2, let left = operands[0].integerValue,
+          let right = operands[1].integerValue
+        else { return nil }
+        // Signed comparisons are exact for every value representable with the
+        // mathematical spelling the parser preserved: negative literals are
+        // already negative and positive literals must not use the sign bit.
+        guard let limit = unambiguousPositiveLimit(width: width),
+          left <= limit, right <= limit
+        else { return nil }
+        let signedMinimum = width == 64 ? Int.min : -(1 << (width - 1))
+        guard left >= signedMinimum, right >= signedMinimum else { return nil }
+        let answer: Bool
+        switch comparison {
+        case "cmp_eq": answer = left == right
+        case "cmp_ne": answer = left != right
+        case "cmp_slt": answer = left < right
+        case "cmp_sle": answer = left <= right
+        case "cmp_sgt": answer = left > right
+        case "cmp_sge": answer = left >= right
+        default: answer = false
+        }
+        return scalar(answer ? 1 : 0)
+      }
+      for comparison in ["cmp_ult", "cmp_ule", "cmp_ugt", "cmp_uge"] {
+        guard let width = builtinWidth(name, operation: comparison) else { continue }
+        guard width > 0, width <= 64, operands.count == 2, let left = operands[0].integerValue,
+          let right = operands[1].integerValue, left >= 0, right >= 0
+        else { return nil }
+        let unsignedLimit = width >= 63 ? Int.max : (1 << width) - 1
+        guard left <= unsignedLimit, right <= unsignedLimit else { return nil }
+        let answer: Bool
+        switch comparison {
+        case "cmp_ult": answer = left < right
+        case "cmp_ule": answer = left <= right
+        case "cmp_ugt": answer = left > right
+        case "cmp_uge": answer = left >= right
+        default: answer = false
+        }
+        return scalar(answer ? 1 : 0)
+      }
+
+      for overflowing in [
+        "sadd_with_overflow", "ssub_with_overflow", "smul_with_overflow",
+        "uadd_with_overflow", "usub_with_overflow", "umul_with_overflow",
+      ] {
+        guard let width = builtinWidth(name, operation: overflowing),
+          operands.count == 3, let leftOperand = operands[0].integerValue,
+          let rightOperand = operands[1].integerValue,
+          exactSmall(leftOperand, width: width) != nil,
+          exactSmall(rightOperand, width: width) != nil
+        else { continue }
+        // The third operand is the builtin's overflow-checking control, not
+        // another arithmetic input. The result tuple is a function of the
+        // first two machine integers alone.
+        let arithmeticOperands = [leftOperand, rightOperand]
+        let operation = String(overflowing.dropFirst().prefix(3))
+        let mathematical: Int?
+        switch operation {
+        case "add":
+          let (value, overflow) = arithmeticOperands[0].addingReportingOverflow(arithmeticOperands[1])
+          mathematical = overflow ? nil : value
+        case "sub":
+          let (value, overflow) = arithmeticOperands[0].subtractingReportingOverflow(arithmeticOperands[1])
+          mathematical = overflow ? nil : value
+        case "mul":
+          let (value, overflow) = arithmeticOperands[0].multipliedReportingOverflow(by: arithmeticOperands[1])
+          mathematical = overflow ? nil : value
+        default: mathematical = nil
+        }
+        // The shared positive range is deliberately narrower than the unsigned
+        // machine range. It is therefore proof of no overflow for either the
+        // signed or unsigned spelling; outside it the checker keeps no fact
+        // rather than reporting a width-dependent overflow bit incorrectly.
+        guard let mathematical, exactSmall(mathematical, width: width) != nil else { return nil }
+        var tuple = SILValue(origin: .unknown, noEscape: false)
+        tuple.elements = [scalar(mathematical), scalar(0)]
+        return tuple
+      }
+
+      for conversion in ["zext", "sext", "trunc", "zextOrBitCast", "sextOrBitCast", "truncOrBitCast"] {
+        guard name.hasPrefix(conversion + "_Int") else { continue }
+        let parts = name.split(separator: "_", omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[1].hasPrefix("Int"), parts[2].hasPrefix("Int"),
+          let sourceWidth = Int(parts[1].dropFirst(3)), let destinationWidth = Int(parts[2].dropFirst(3)),
+          operands.count == 1, let input = operands[0].integerValue,
+          exactSmall(input, width: sourceWidth) != nil
+        else { return nil }
+        guard destinationWidth > 0, destinationWidth <= 64 else { return nil }
+        var result = input
+        if conversion.hasPrefix("trunc") {
+          let mask = destinationWidth >= 63 ? Int.max : (1 << destinationWidth) - 1
+          result = input & mask
+        }
+        guard let exact = exactSmall(result, width: destinationWidth) else { return nil }
+        return scalar(exact)
+      }
+
+      if let width = builtinWidth(name, operation: "assumeNonNegative"),
+        operands.count == 1, let input = operands[0].integerValue,
+        exactSmall(input, width: width) != nil
+      {
+        return scalar(input)
+      }
+      return nil
+    }
+
     /// Whether the byte at `position` begins `word` inside this instruction.
     func spells(_ word: StaticString, at position: Int) -> Bool {
       word.withUTF8Buffer { buffer in
@@ -1921,6 +2150,13 @@ struct SILParser {
     }
 
     switch opcode {
+    case "builtin":
+      // Fixed-width integer builtins are the compiler's arithmetic spelling.
+      // Preserving only results that are unambiguous as mathematical integers
+      // lets exact layout indices and selection tags survive ordinary SIL
+      // without pretending to know which later use is signed or unsigned.
+      define(
+        exactBuiltinIntegerValue() ?? SILValue(origin: .unknown, noEscape: false))
     case "integer_literal":
       var value = SILValue(origin: .unknown, noEscape: false)
       if let comma = text.find(",", from: opcodeEnd) {
@@ -1942,6 +2178,28 @@ struct SILParser {
       var end = start
       while end < commentStart, text.bytes[end] != 0x20 { end += 1 }
       value.integerValue = integerLiteral(in: start..<end)
+      define(value)
+    case "pack_pack_index":
+      // The first integer is the start of the pack slice and its SSA operand
+      // is the index within that slice. When both are exact their sum is the
+      // one structural component the projection denotes; dynamic input stays
+      // opaque because unioning it with a static component would invent an
+      // address identity.
+      var value = SILValue(origin: .unknown, noEscape: false)
+      var start = opcodeEnd
+      while start < commentStart, text.bytes[start] == 0x20 { start += 1 }
+      var end = start
+      while end < commentStart, text.bytes[end] != 0x2C { end += 1 }
+      var literalEnd = end
+      while literalEnd > start, text.bytes[literalEnd - 1] == 0x20 { literalEnd -= 1 }
+      let ids = SILParser.valueIDs(in: text, from: end, to: commentStart)
+      if end < commentStart, let componentStart = integerLiteral(in: start..<literalEnd),
+        componentStart >= 0, let sliceID = ids.first,
+        let withinSlice = values[sliceID]?.integerValue, withinSlice >= 0
+      {
+        let (sum, overflow) = componentStart.addingReportingOverflow(withinSlice)
+        if !overflow { value.integerValue = sum }
+      }
       define(value)
     case "function_ref", "dynamic_function_ref", "prev_dynamic_function_ref":
       guard let at = text.find("@", from: opcodeEnd) else { return }

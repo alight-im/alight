@@ -89,7 +89,7 @@ public struct VirtTranslationReverseIndex<
   }
 
   private func consumer(for slot: Int) -> VirtConsumer {
-    guard let name = unsafe memory.pointee.addressSpaceName(slot: slot) else {
+    guard let name = unsafe memory.pointee.addressSpaceName(slot: slot) else {  // Invariant: memory is the pinned kernel memory space, alive for the kernel lifetime; the access is of its live state.
       return VirtConsumer.cpu(addressSpace: 0)
     }
     return .cpu(addressSpace: name)

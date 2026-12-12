@@ -21,7 +21,7 @@ extension KernelMemorySpace {
     fileReadAhead: FileReadAheadContext? = nil,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
   ) -> PageFaultDisposition where Host.MemoryLock == Lock {
-    var waiting = unsafe KernelReclamationWait(pressure: pressure, host: host)
+    var waiting = unsafe KernelReclamationWait(pressure: pressure, host: host)  // Invariant: the pressure and host storage is composition-pinned for the kernel lifetime, so the wait machine borrows live state.
     while true {
       let mark = waiting.reclamationMark()
       let result = pageFault(
@@ -54,7 +54,7 @@ extension KernelMemorySpace {
     fileReadAhead: FileReadAheadContext? = nil,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
   ) -> ObjectFaultResolution? where Host.MemoryLock == Lock {
-    var waiting = unsafe KernelReclamationWait(pressure: pressure, host: host)
+    var waiting = unsafe KernelReclamationWait(pressure: pressure, host: host)  // Invariant: the pressure and host storage is composition-pinned for the kernel lifetime, so the wait machine borrows live state.
     while true {
       let mark = waiting.reclamationMark()
       guard let attempt = serviceDeviceFaultAttempt(
@@ -97,7 +97,7 @@ extension KernelMemorySpace {
     fileReadAhead: FileReadAheadContext? = nil,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
   ) -> PageFaultDisposition where Host.MemoryLock == Lock {
-    var waiting = unsafe KernelReclamationWait(pressure: pressure, host: host)
+    var waiting = unsafe KernelReclamationWait(pressure: pressure, host: host)  // Invariant: the pressure and host storage is composition-pinned for the kernel lifetime, so the wait machine borrows live state.
     while true {
       let mark = waiting.reclamationMark()
       let result = directedPageFault(
@@ -142,7 +142,7 @@ extension KernelMemorySpace {
     fileReadAhead: FileReadAheadContext? = nil,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
   ) -> ObjectFaultResolution? where Host.MemoryLock == Lock {
-    var waiting = unsafe KernelReclamationWait(pressure: pressure, host: host)
+    var waiting = unsafe KernelReclamationWait(pressure: pressure, host: host)  // Invariant: the pressure and host storage is composition-pinned for the kernel lifetime, so the wait machine borrows live state.
     while true {
       let mark = waiting.reclamationMark()
       guard let attempt = directedDeviceFault(

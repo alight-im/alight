@@ -291,13 +291,13 @@ public func restoreSwappedFrame<D: ByteBuffer>(
   // cryptographic primitive intentionally authenticates exactly the
   // publication's compressed count. Form the exact prefix here rather than
   // forcing every fault path to re-slice its fixed scratch.
-  let cipherOut = unsafe UnsafeMutableBufferPointer(
+  let cipherOut = unsafe UnsafeMutableBufferPointer(  // Invariant: the rebased buffer is the same pinned scratch allocation with a count bounded by it, so every write stays inside the scratch.
     start: scratchBase, count: swapInput.count)
-  guard let read = unsafe swapReadFrame(
+  guard let read = unsafe swapReadFrame(  // Invariant: the ledger, key, scratch and nonce storage passed are the pinned swap transfer allocations, alive for the read.
     ledger: ledger, key: key, slot: slot, swapInput: swapInput,
     output: cipherOut, nonceScratch: nonceScratch)
   else { return .unreadableOrTampered }
-  let compressed = unsafe SwapScratchBytes(bytes: cipherOut)
+  let compressed = unsafe SwapScratchBytes(bytes: cipherOut)  // Invariant: the bytes wrap exactly the cipher output scratch just written, count-bounded by the same pinned allocation.
   let logical = UInt64(read.logicalBytes)
   let decoded: Bool
   switch read.codec {

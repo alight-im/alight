@@ -6,8 +6,9 @@
  * PL011 and semihosting are the harness's reporting path.
  */
 .arch armv8.5-a
-/* MTE and SME encodings are conditional at execution time. */
+/* MTE, SVE and SME encodings are conditional at execution time. */
 .arch_extension memtag
+.arch_extension sve2
 .arch_extension sme2
 
 .section .text.boot,"ax"
@@ -180,7 +181,128 @@ _start:
     str x11, [x9, #1048]
     mrs x11, s3_4_c1_c2_6           /* SMCR_EL2 */
     str x11, [x9, #1064]
-21: /* Live host and dormant non-host context identifiers at the same first
+21:
+#ifndef PROBE_OLD
+    /* Scalable-vector lane state at the same entry boundary.  The entered
+     * baseline correctly closes ZEN/SMEN, so this image first records those
+     * controls above and then opens them only to inspect the physical lane.
+     * Length controls are likewise widened after their entry samples: the
+     * write/read effective maximum is the only architectural way to reach
+     * bytes an implementation keeps above the 128-bit handoff length.  Every
+     * reduction is exact OR evidence over the whole implemented lane; absent
+     * mechanisms leave the evidence page's zero padding. */
+    mrs x10, cptr_el2
+    orr x10, x10, #(3 << 16)        /* ZEN */
+    orr x10, x10, #(3 << 20)        /* FPEN */
+    orr x10, x10, #(3 << 24)        /* SMEN */
+    msr cptr_el2, x10
+    isb
+    adr x14, probe_vector_scratch
+    mrs x10, id_aa64pfr0_el1
+    ubfx x10, x10, #32, #4          /* SVE */
+    cbz x10, .Lprobe_sve_lane_sampled
+    mrs x11, id_aa64pfr1_el1
+    ubfx x11, x11, #24, #4          /* SME */
+    cbz x11, .Lprobe_nonstreaming_ready
+    smstop sm
+.Lprobe_nonstreaming_ready:
+    mrs x12, s3_4_c1_c2_0           /* ZCR_EL2 */
+    orr x12, x12, #0xf              /* effective implemented maximum */
+    msr s3_4_c1_c2_0, x12           /* ZCR_EL2 */
+    isb
+    rdvl x13, #1                    /* z bytes at the effective length */
+    mov x17, xzr
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    str z\n, [x14]
+    mov x10, x13
+    mov x11, x14
+    bl probe_reduce_bytes
+    orr x17, x17, x0
+.endr
+    str x17, [x9, #1952]
+    lsr x13, x13, #3                /* predicate/FFR bytes at the same length */
+    mov x17, xzr
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+    str p\n, [x14]
+    mov x10, x13
+    mov x11, x14
+    bl probe_reduce_bytes
+    orr x17, x17, x0
+.endr
+    str x17, [x9, #1960]
+    rdffr p0.b
+    str p0, [x14]
+    mov x10, x13
+    mov x11, x14
+    bl probe_reduce_bytes
+    str x0, [x9, #1968]
+    mrs x12, s3_4_c1_c2_0           /* ZCR_EL2 */
+    bic x12, x12, #0xf              /* restore the sampled minimum length */
+    msr s3_4_c1_c2_0, x12           /* ZCR_EL2 */
+    isb
+.Lprobe_sve_lane_sampled:
+    mrs x15, id_aa64pfr1_el1
+    ubfx x15, x15, #24, #4          /* SME */
+    cbz x15, .Lprobe_scalable_samples_done
+    smstart sm
+    mrs x12, s3_4_c1_c2_6           /* SMCR_EL2 */
+    orr x12, x12, #0xf              /* effective implemented streaming maximum */
+    msr s3_4_c1_c2_6, x12           /* SMCR_EL2 */
+    isb
+    rdsvl x13, #1                   /* streaming z bytes */
+    mov x17, xzr
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    str z\n, [x14]
+    mov x10, x13
+    mov x11, x14
+    bl probe_reduce_bytes
+    orr x17, x17, x0
+.endr
+    str x17, [x9, #1976]
+    lsr x13, x13, #3                /* streaming predicate bytes */
+    mov x17, xzr
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+    str p\n, [x14]
+    mov x10, x13
+    mov x11, x14
+    bl probe_reduce_bytes
+    orr x17, x17, x0
+.endr
+    str x17, [x9, #1984]
+    rdsvl x13, #1                   /* maximum ZA row bytes and row count together */
+    smstart za
+    mov w12, wzr
+    mov x17, xzr
+.Lprobe_za_row_sample:
+    str za[w12, 0], [x14]
+    mov x10, x13
+    mov x11, x14
+    bl probe_reduce_bytes
+    orr x17, x17, x0
+    add w12, w12, #1
+    cmp x12, x13
+    b.ne .Lprobe_za_row_sample
+    str x17, [x9, #1992]
+    cmp x15, #2                     /* ZT0 exists with FEAT_SME2 */
+    b.lo .Lprobe_zt0_sampled
+    str zt0, [x14]
+    mov x10, #64
+    mov x11, x14
+    bl probe_reduce_bytes
+    str x0, [x9, #2000]
+.Lprobe_zt0_sampled:
+    mrs x12, s3_4_c1_c2_6           /* SMCR_EL2 */
+    bic x12, x12, #0xf              /* restore the sampled minimum length */
+    msr s3_4_c1_c2_6, x12           /* SMCR_EL2 */
+    isb
+    mov x12, xzr
+    msr svcr, x12                   /* return to the sampled inactive modes */
+.Lprobe_scalable_samples_done:
+    mov x10, #(3 << 20)             /* restore the sampled ordinary-only baseline */
+    msr cptr_el2, x10
+    isb
+#endif
+    /* Live host and dormant non-host context identifiers at the same first
      * instruction.  Both are architectural in the admitted VHE profile. */
     mrs x10, contextidr_el2
     str x10, [x9, #1784]
@@ -1274,6 +1396,21 @@ _start:
     bti c
 .endm
 
+/* x0 = OR reduction of the x10 bytes at x11.  This is probe evidence
+ * reduction only: it has no kernel allocation, stack or data dependency. */
+.balign 16
+probe_reduce_bytes:
+    bti c
+    mov x0, xzr
+    mov x1, xzr
+1:  cmp x1, x10
+    b.hs 2f
+    ldrb w2, [x11, x1]
+    orr x0, x0, x2
+    add x1, x1, #1
+    b 1b
+2:  ret
+
 function probe_putc
     mov x1, #0x09000000
     strb w0, [x1]
@@ -1754,6 +1891,76 @@ function probe_enter_trampoline
     mov x14, #0x1f                  /* sticky cumulative exception evidence */
     msr fpsr, x14
     isb
+    /* Positive scalable-vector lane residue.  The length is first widened
+     * to the implementation's effective maximum so upper lane bytes are
+     * architectural rather than merely dormant behind a short LEN.  Every
+     * implemented z byte carries a nonzero value in every doubleword lane,
+     * every predicate is true and the non-streaming FFR is full.  Length
+     * control is then returned to zero so the established nonzero-LEN
+     * poisoning below keeps its exact positive control signal. */
+    mrs x15, id_aa64pfr0_el1
+    ubfx x15, x15, #32, #4          /* SVE */
+    cbz x15, .Lprobe_sve_lane_poisoned
+    mrs x14, s3_4_c1_c2_0           /* ZCR_EL2 */
+    orr x14, x14, #0xf              /* effective implemented maximum */
+    msr s3_4_c1_c2_0, x14           /* ZCR_EL2 */
+    isb
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    mov z\n\().d, #1
+.endr
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+    ptrue p\n\().b
+.endr
+    setffr
+    mrs x14, s3_4_c1_c2_0           /* ZCR_EL2 */
+    bic x14, x14, #0xf
+    msr s3_4_c1_c2_0, x14           /* ZCR_EL2 */
+    isb
+.Lprobe_sve_lane_poisoned:
+    mrs x15, id_aa64pfr1_el1
+    ubfx x15, x15, #24, #4          /* SME */
+    cbz x15, .Lprobe_sme_lane_poisoned
+    mov x13, x15                    /* feature evidence across the scratch fill */
+    smstart sm
+    mrs x14, s3_4_c1_c2_6           /* SMCR_EL2 */
+    orr x14, x14, #0xf              /* effective implemented streaming maximum */
+    msr s3_4_c1_c2_6, x14           /* SMCR_EL2 */
+    isb
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    mov z\n\().d, #1
+.endr
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15
+    ptrue p\n\().b
+.endr
+    adr x14, probe_vector_scratch
+    mov x15, #0x5a
+    mov x16, xzr
+.Lprobe_vector_scratch_fill:
+    strb w15, [x14, x16]
+    add x16, x16, #1
+    cmp x16, #256
+    b.ne .Lprobe_vector_scratch_fill
+    smstart za
+    rdsvl x16, #1                   /* row bytes and implemented row count */
+    mov w12, wzr
+.Lprobe_za_row_poison:
+    ldr za[w12, 0], [x14]
+    add w12, w12, #1
+    cmp x12, x16
+    b.ne .Lprobe_za_row_poison
+    cmp x13, #2                     /* ZT0 exists with FEAT_SME2 */
+    b.lo .Lprobe_zt0_poisoned
+    mrs x15, s3_4_c1_c2_6           /* SMCR_EL2 */
+    orr x15, x15, #(1 << 30)        /* expose ZT0 before poisoning it */
+    msr s3_4_c1_c2_6, x15           /* SMCR_EL2 */
+    isb
+    ldr zt0, [x14]
+.Lprobe_zt0_poisoned:
+    mrs x14, s3_4_c1_c2_6           /* SMCR_EL2 */
+    bic x14, x14, #0xf
+    msr s3_4_c1_c2_6, x14           /* SMCR_EL2 */
+    isb
+.Lprobe_sme_lane_poisoned:
     mrs x15, id_aa64pfr0_el1
     ubfx x15, x15, #32, #4          /* SVE */
     cbz x15, 2f
@@ -1996,6 +2203,8 @@ probe_exit_block:
     .quad 0
 .balign 4096
 probe_table_page: .zero 4096
+.balign 256
+probe_vector_scratch: .zero 4096
 .balign 16
 probe_stack_bottom: .zero 262144
 probe_stack_top:

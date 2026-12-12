@@ -541,7 +541,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   public func setFrozen(_ frozen: Bool, ofAddressSpace map: UInt64) -> Int? {
     guard let slot = slot(ofAddressSpace: map) else { return nil }
     return serialized {
-      unsafe spaces[slot].setFrozen(frozen, objects: composition.pointee.objects)
+      unsafe spaces[slot].setFrozen(frozen, objects: composition.pointee.objects)  // Invariant: composition is the pinned kernel memory composition, alive for the whole kernel lifetime, and the access is of its own live state.
     }
   }
 
@@ -1005,7 +1005,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   ) -> Bool {
     if revocation != .execute,
       !translations.consumeDirtyEvidence(
-        slot: slot, base: base, size: size, objects: unsafe composition.pointee.objects,
+        slot: slot, base: base, size: size, objects: unsafe composition.pointee.objects,  // Invariant: composition is the pinned kernel memory composition, alive for the whole kernel lifetime, and the access is of its own live state.
         addressSpace: spaces[slot])
     {
       syncTranslationTableMemory(slot: slot, translations: translations)
@@ -1442,10 +1442,10 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   /// reject a request made stale by unbind and rebind in between.
   @_semantics("tarwin.context.sleepable")
   public func devicePageTableEpoch(device: UInt64, pasid: UInt32, process: UInt64) -> UInt64? {
-    let deviceBindingCount = unsafe deviceBindingStorage.count
+    let deviceBindingCount = unsafe deviceBindingStorage.count  // Invariant: the device binding storage is composition-pinned for the kernel lifetime; the count read is of live state.
     guard deviceBindingCount != 0 else { return nil }
     return serialized {
-      let table = unsafe SharedVirtualAddressingTable(
+      let table = unsafe SharedVirtualAddressingTable(  // Invariant: the device binding storage and index are composition-pinned for the kernel lifetime, so the continued veneer reads live state.
         continuing: deviceBindingStorage, index: deviceBindingIndex)
       return table.pageTableEpoch(device: device, pasid: pasid, process: process)
     } ?? nil
@@ -1486,10 +1486,10 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
     _ handle: SharedVirtualBindingHandle,
     invalidate: (UInt64, UInt32, UInt64) -> Bool
   ) -> Bool {
-    let deviceBindingCount = unsafe deviceBindingStorage.count
+    let deviceBindingCount = unsafe deviceBindingStorage.count  // Invariant: the device binding storage is composition-pinned for the kernel lifetime; the count read is of live state.
     guard deviceBindingCount != 0 else { return false }
     return serialized {
-      let table = unsafe SharedVirtualAddressingTable(
+      let table = unsafe SharedVirtualAddressingTable(  // Invariant: the device binding storage and index are composition-pinned for the kernel lifetime, so the continued veneer reads live state.
         continuing: deviceBindingStorage, index: deviceBindingIndex)
       return table.unbind(handle, invalidateDevice: invalidate)
     } ?? false

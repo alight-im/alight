@@ -115,7 +115,7 @@ extension KernelMemoryContext: MemoryCallContext {
   public func discardMintedMemory(_ handle: UInt64) -> Bool {
     var calls = calls
     return calls.withWriter { table, lifecycle in
-      unsafe table.close(handle, retire: { unsafe lifecycle.retire($0) })
+      unsafe table.close(handle, retire: { unsafe lifecycle.retire($0) })  // Invariant: table and lifecycle are the live object table and lifecycle the writer scope borrowed; the handles closed and retired are live entries of each.
     }
   }
 
@@ -182,14 +182,14 @@ extension KernelMemoryContext: MemoryCallContext {
     guard size != 0, base <= UInt64.max - size, base % page == 0, size % page == 0 else {
       return false
     }
-    let revoked = unsafe space.pointee.revokeRangeTranslations(
+    let revoked = unsafe space.pointee.revokeRangeTranslations(  // Invariant: space is the pinned kernel memory space, alive for the kernel lifetime; the access is of its live state.
       slot: map, base: base, size: size, revocation: revocation,
       translations: calls.machine.translations
     ) { device, pasid, base, size in
       calls.machine.invalidateDeviceTranslations(device: device, pasid: pasid, base: base, size: size)
     }
-    if revoked, let director = unsafe calls.machine.virtFaultDirector {
-      unsafe space.pointee.noteRangeTranslationsRevoked(
+    if revoked, let director = unsafe calls.machine.virtFaultDirector {  // Invariant: calls.machine is the pinned call machine state, alive for the kernel lifetime.
+      unsafe space.pointee.noteRangeTranslationsRevoked(  // Invariant: space is the pinned kernel memory space, alive for the kernel lifetime; the access is of its live state.
         slot: map, base: base, size: size, revocation: revocation,
         director: director.pointee)
     }

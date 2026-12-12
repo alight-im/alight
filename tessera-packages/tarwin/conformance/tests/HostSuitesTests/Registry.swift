@@ -27,12 +27,19 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
   case .script: kind = "script"
   }
   let package = root.appendingPathComponent(entry.packagePath).standardizedFileURL
-  let manifest = package.appendingPathComponent("Package.swift").path
+  let artifact: String
+  switch entry.execution {
+  case .swiftTest:
+    artifact = package.appendingPathComponent("Package.swift").path
+  case .script(let path):
+    artifact = root.appendingPathComponent(path).path
+  }
+  let missing = kind == "script" ? "missing-script" : "missing-package"
   return [
     id, kind, entry.suite, entry.packagePath, entry.filter,
     entry.relatedCases.joined(separator: ","), entry.additionalSuites.joined(separator: ","),
     entry.requirements.map(\.rawValue).joined(separator: ","),
-    hostExactCaseFileExists(atPath: manifest) ? "present" : "missing-package",
+    hostExactCaseFileExists(atPath: artifact) ? "present" : missing,
   ]
 }
 
@@ -605,7 +612,7 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
     "harness.acceptance", "harness.host-suites", "harness.guest-evidence",
     "harness.process-control", "harness.qemu-matrix", "harness.qemu-suite-adapter",
     "harness.spec-audit-foundation-verification", "harness.spec-audit-systems-verification",
-    "harness.validation-documentation-verification",
+    "harness.validation-documentation-verification", "harness.libtessera-compile-queue",
   ]
   #expect(ids.map { hostWiringProjection($0, root: root) } == [
     ["harness.acceptance", "swift-test", "harness", "conformance", "AcceptanceTests", "", "", "", "present"],
@@ -628,6 +635,10 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
       "harness.validation-documentation-verification", "swift-test", "harness",
       "documentation/validation/verification", "TarwinDocumentationIndexVerificationTests",
       "", "", "", "present",
+    ],
+    [
+      "harness.libtessera-compile-queue", "script", "harness",
+      "libtessera/Tests/CompileQueueProbe", "run.sh", "", "", "", "present",
     ],
   ])
   #expect(Set(hostSuiteEntries(suite: "harness").map(\.id)) == Set(ids))
@@ -879,6 +890,60 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
     expired: false, termination: .exit(2),
     output: "LibTessera native backend: NOT RUN (libtessera/app/Backend/Tarwin is not present)\n")
   #expect(outcome.status == .notVerified)
+}
+
+@Test func libtesseraCompileQueueIsCompleteHarnessEvidence() throws {
+  let root = tarwinRoot()
+  let helper = try String(
+    contentsOf: root.appendingPathComponent("libtessera/Tests/compile-queue.sh"), encoding: .utf8)
+  for needle in [
+    "libtessera_compile()", "TARWIN_SCRIPT_QUEUE", "SWIFTQ_HELD", "TARWIN_SWIFTQ",
+    "TARWIN_EMBEDDED_TOOLCHAIN_SWIFT", "TARWIN_EMBEDDED_TOOLCHAIN_SWIFTC",
+    "TARWIN_EMBEDDED_TOOLCHAIN_CLANG",
+    "TARWIN_EMBEDDED_TOOLCHAIN_LD_LLD", "TARWIN_EMBEDDED_TOOLCHAIN_LLVM_NM",
+    "TARWIN_EMBEDDED_TOOLCHAIN_LLVM_OBJCOPY", "TARWIN_EMBEDDED_TOOLCHAIN_LLVM_OBJDUMP",
+    "exit 2",
+  ] {
+    #expect(helper.contains(needle), Comment(rawValue: needle))
+  }
+
+  let embedded = try String(
+    contentsOf: root.appendingPathComponent("libtessera/Tests/embedded.sh"), encoding: .utf8)
+  #expect(embedded.contains(". \"$tests/compile-queue.sh\""))
+  #expect(embedded.components(separatedBy: "libtessera_compile ").count - 1 == 1)
+  #expect(embedded.contains("libtessera_compile \"$swiftc\" -target \"$target\""))
+
+  let embeddedCheck = try String(
+    contentsOf: root.appendingPathComponent("libtessera/Tests/check-embedded.sh"), encoding: .utf8)
+  #expect(embeddedCheck.components(separatedBy: "libtessera_compile ").count - 1 == 7)
+  #expect(!embeddedCheck.contains("nice -n 10 \"$clang\""))
+  #expect(!embeddedCheck.contains("\n    \"$lld\" "))
+  #expect(!embeddedCheck.contains("\n    \"$nm\" "))
+
+  let targetProbe = try String(
+    contentsOf: root.appendingPathComponent("libtessera/Tests/TargetProbe/run.sh"), encoding: .utf8)
+  #expect(targetProbe.components(separatedBy: "libtessera_compile ").count - 1 == 11)
+  #expect(targetProbe.contains("libtessera_compile \"${HOST_SWIFTC:-$swiftc}\" -parse-as-library"))
+  #expect(!targetProbe.contains("nice -n 10 \"$clang\""))
+  #expect(!targetProbe.contains("\n    \"$lld\" "))
+  #expect(!targetProbe.contains("\n    \"$objcopy\" "))
+
+  let entry = try #require(hostSuiteEntry(id: "harness.libtessera-compile-queue"))
+  #expect(
+    entry.suite == "harness" && entry.packagePath == "libtessera/Tests/CompileQueueProbe"
+      && entry.filter == "run.sh" && entry.relatedCases.isEmpty && entry.requirements.isEmpty)
+  let probe = try String(
+    contentsOf: root.appendingPathComponent("libtessera/Tests/CompileQueueProbe/run.sh"),
+    encoding: .utf8)
+  for needle in [
+    "compile-pipeline commands were not each admitted",
+    "harness tool rewrite produced the wrong admissions",
+    "TARWIN_SWIFTQ was not honoured",
+    "missing swiftq exited",
+    "missing-equipment refusal passed",
+  ] {
+    #expect(probe.contains(needle), Comment(rawValue: needle))
+  }
 }
 
 @Test func scriptEnvironmentIsWhatTheScriptRefusesToRunWithout() {

@@ -140,8 +140,8 @@ public struct KernelMemoryPressureState: ~Copyable {
     events: UnsafeMutableBufferPointer<JetsamEvent>
   ) {
     service = MemoryPressureService(thresholds: thresholds)
-    victims = unsafe PressureVictimIndex(slots: victimSlots)
-    self.events = unsafe JetsamEventLedger(entries: events)
+    victims = unsafe PressureVictimIndex(slots: victimSlots)  // Invariant: the victim slots are composition-pinned storage, alive for the kernel lifetime and exclusively owned here.
+    self.events = unsafe JetsamEventLedger(entries: events)  // Invariant: the event entries are composition-pinned storage, alive for the kernel lifetime and exclusively owned here.
   }
 }
 
@@ -1301,10 +1301,10 @@ where Host.MemoryLock == Lock {
 
   // Invariant (each method below): `pressure` is the pinned value whose
   // step made this machine and outlives it.
-  mutating func freeMemory() -> UInt64 { unsafe pressure.pointee.freeMemory() }
-  mutating func reclaim() -> ReclaimMechanism? { unsafe pressure.pointee.reclaim(host: host) }
+  mutating func freeMemory() -> UInt64 { unsafe pressure.pointee.freeMemory() }  // Invariant: pressure is the composition-pinned pressure object, alive for the kernel lifetime; the access is of its live state.
+  mutating func reclaim() -> ReclaimMechanism? { unsafe pressure.pointee.reclaim(host: host) }  // Invariant: pressure is the composition-pinned pressure object, alive for the kernel lifetime; the access is of its live state.
   mutating func reclaimProduced(_ mechanism: ReclaimMechanism) -> Bool {
-    unsafe pressure.pointee.reclaimProduced(mechanism)
+    unsafe pressure.pointee.reclaimProduced(mechanism)  // Invariant: pressure is the composition-pinned pressure object, alive for the kernel lifetime; the access is of its live state.
   }
   mutating func deliver(_ state: MemoryPressureState, to koid: UInt64) -> Bool {
     host.deliverMemoryPressure(state, toProcess: koid)
@@ -1312,9 +1312,9 @@ where Host.MemoryLock == Lock {
   mutating func terminate(_ victim: PressureCandidate) -> Bool {
     host.terminateForMemory(victim.koid, reason: .memoryPressure)
   }
-  mutating func reclamationRequests() -> UInt64 { unsafe pressure.pointee.reclamationRequests() }
+  mutating func reclamationRequests() -> UInt64 { unsafe pressure.pointee.reclamationRequests() }  // Invariant: pressure is the composition-pinned pressure object, alive for the kernel lifetime; the access is of its live state.
   mutating func answerReclamation(through: UInt64, freed: Bool) {
-    unsafe pressure.pointee.answerReclamation(through: through, freed: freed)
+    unsafe pressure.pointee.answerReclamation(through: through, freed: freed)  // Invariant: pressure is the composition-pinned pressure object, alive for the kernel lifetime; the access is of its live state.
   }
   /// The kernel's `run` parks; the service's own `run` is not used.
   mutating func park() {}
@@ -1341,11 +1341,11 @@ where Host.MemoryLock == Lock {
 
   // Invariant (each method below): `pressure` is pinned for the life of
   // the kernel by the initializer's contract.
-  public mutating func reclamationMark() -> UInt64 { unsafe pressure.pointee.reclamationMark() }
+  public mutating func reclamationMark() -> UInt64 { unsafe pressure.pointee.reclamationMark() }  // Invariant: pressure is the composition-pinned pressure object, alive for the kernel lifetime; the access is of its live state.
   public mutating func requestReclamation(since mark: UInt64) -> ReclamationTicket {
-    unsafe pressure.pointee.requestReclamation(since: mark)
+    unsafe pressure.pointee.requestReclamation(since: mark)  // Invariant: pressure is the composition-pinned pressure object, alive for the kernel lifetime; the access is of its live state.
   }
   public mutating func waitForReclamation(_ ticket: ReclamationTicket) -> ReclamationWaitOutcome {
-    unsafe pressure.pointee.waitForReclamation(ticket, host: host)
+    unsafe pressure.pointee.waitForReclamation(ticket, host: host)  // Invariant: pressure is the composition-pinned pressure object, alive for the kernel lifetime; the access is of its live state.
   }
 }

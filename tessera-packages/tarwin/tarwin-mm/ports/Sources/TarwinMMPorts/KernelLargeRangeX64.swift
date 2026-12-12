@@ -20,6 +20,7 @@
     public var rootIndexBits: Int { 9 }
     public var levels: Int { la57 ? 5 : 4 }
 
+    @_semantics("tarwin.context.any")
     public func tablePhysical(_ entry: UInt64, depth: Int) -> UInt64? {
       guard depth >= 1, depth < levels,
         x64EntryKind(entry, level: UInt8(depth), la57: la57) == .table
@@ -27,12 +28,15 @@
       return entry & addressBits
     }
 
+    @_semantics("tarwin.context.any")
     public func pageReachable(_ entry: UInt64) -> Bool? {
       if entry & 1 == 1 { return true }
       return entry == 0 ? nil : false
     }
 
+    @_semantics("tarwin.context.any")
     public func exposed(_ entry: UInt64) -> UInt64 { (entry ^ addressBits) | 1 }
+    @_semantics("tarwin.context.any")
     public func withdrawn(_ entry: UInt64) -> UInt64 { (entry ^ addressBits) & ~1 }
   }
 
@@ -83,12 +87,14 @@
     public var intact: Bool { failed.loadRelaxed() == 0 }
 
     /// No processor caches that a page was not present.
+    @_semantics("tarwin.context.any")
     public mutating func expose(address: UInt64, length: UInt64) {
       _ = tables.change(address: address, length: length, reachable: true)
     }
 
     /// Runs with interrupts masked (the heap's lock), as the local
     /// invalidation requires.
+    @_semantics("tarwin.context.any")
     public mutating func withdraw(address: UInt64, length: UInt64) {
       guard tables.change(address: address, length: length, reachable: false) != 0,
         let shootdown = x64KernelRangeShootdown(
@@ -103,6 +109,7 @@
       }
     }
 
+    @_semantics("tarwin.context.any")
     public borrowing func settle() {
       guard let carrier, let extent = pending.take() else { return }
       let start = tables.base + UInt64(extent.first) << 12

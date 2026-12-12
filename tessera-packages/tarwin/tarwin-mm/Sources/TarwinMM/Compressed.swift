@@ -30,7 +30,7 @@ public struct PageMatchTable: MatchTable {
   // anything written to it here is at positions inside its own count.
   public init?(_ entries: UnsafeMutableBufferPointer<UInt16>) {
     guard entries.count == 4096 else { return nil }
-    self.entries = unsafe RecordTable(entries)
+    self.entries = unsafe RecordTable(entries)  // Invariant: the count check above makes the storage exactly the caller-owned 4096-entry table, kept allocated for the structure's life.
   }
   public mutating func clear() { for i in entries.indices { entries[i] = 0 } }
   public func previous(_ bucket: UInt16) -> UInt16 { entries[Int(bucket)] }
