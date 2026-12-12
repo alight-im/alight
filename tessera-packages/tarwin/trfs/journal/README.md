@@ -36,8 +36,9 @@ Implemented pieces:
   publication, without weakening the rule that snapshot or metadata sectors
   below the committed high-water mark are never discarded;
 - deterministic power-cut injection before, during or after numbered writes,
-  flushes and durable writes, including torn sector prefixes and lost
-  completions after a device operation may have reached media.
+  flushes, durable writes and advisory discards, including torn sector
+  prefixes and lost completions after a device operation may have reached
+  media.
 
 The package uses caller-owned storage and performs no heap allocation in its
 library target. The library is compiled with strict memory safety: raw sector
@@ -58,7 +59,8 @@ boundary, torn anchors without relying on 4 KiB atomicity, uncertain durable
 writes, rewrite of uncommitted tail sectors, backward high-water rejection,
 reserved-extent bindings and scale behavior. `TRFSJournalScaleBenchmarkTests`
 shows recovery reads exactly two sectors independent of volume size/history,
-committed-sector and reservation admission cost does not scan history, and
-reserved-slot I/O cost does not grow with extent length or history.
+committed-sector, reservation, extent-opening and extent-discard admission
+cost does not scan history, and reserved-slot I/O cost does not grow with
+extent length or history.
 `check-embedded.sh` compiles the library as allocation-free Embedded Swift for
 aarch64, x64 and rv64 without linking or booting a kernel.

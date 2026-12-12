@@ -51,6 +51,32 @@ private func deallocateAtomicSummaryBitsetWords(
   allocation.summaryStorage.deallocate()
 }
 
+/// Independent quadratic reference for lowest-aligned contiguous first fit.
+/// It is intentionally simple: every aligned start is tested in index order
+/// and every bit of the candidate extent is compared with the authoritative
+/// model. The churn tests keep their dimensions small so this exhaustive
+/// reference remains cheap.
+private func referenceFirstClearRun(
+  model: [Bool], length: Int, alignment: Int
+) -> Int? {
+  guard length > 0, length <= model.count, alignment > 0,
+    alignment & (alignment - 1) == 0
+  else { return nil }
+  var start = 0
+  while start <= model.count - length {
+    if start % alignment == 0 {
+      var clear = true
+      for bit in start..<(start + length) where model[bit] {
+        clear = false
+        break
+      }
+      if clear { return start }
+    }
+    start += 1
+  }
+  return nil
+}
+
 @Test func atomicSummaryBitsetStorageFormationValidatesShapeAndCapacity() {
   let bitCount = 300_000
   let leafCount = KernelAtomicSummaryBitset.wordCount(forBitCount: bitCount)
@@ -395,6 +421,185 @@ private func deallocateAtomicSummaryBitsetWords(
   exact = exact && bits.firstSetSeqCst() == nil
   exact = exact && bits.firstClearSeqCst() == 0
   #expect(exact)
+}
+
+@Test func atomicSummaryBitsetFirstFitRunsChooseLowestAlignedExtentAcrossBoundaries() {
+  let bitCount = 150
+  guard let allocation = allocateAtomicSummaryBitsetWords(bitCount: bitCount),
+    let bits = KernelAtomicSummaryBitset(
+      words: allocation.leafWords, summary: allocation.summaryWords, bitCount: bitCount)
+  else {
+    Issue.record("atomic summary bitset was not initialized")
+    return
+  }
+  defer { deallocateAtomicSummaryBitsetWords(allocation) }
+
+  let zeroLengthClaim = bits.claimFirstClearRun(length: 0)
+  let oversizedClaim = bits.claimFirstClearRun(length: bitCount + 1)
+  let zeroAlignmentClaim = bits.claimFirstClearRun(length: 1, alignment: 0)
+  let negativeAlignmentClaim = bits.claimFirstClearRun(length: 1, alignment: -4)
+  let nonPowerAlignmentClaim = bits.claimFirstClearRun(length: 1, alignment: 3)
+  #expect(zeroLengthClaim == nil)
+  #expect(oversizedClaim == nil)
+  #expect(zeroAlignmentClaim == nil)
+  #expect(negativeAlignmentClaim == nil)
+  #expect(nonPowerAlignmentClaim == nil)
+
+  // Occupy bits 0...60. The first clear run therefore begins at 61, crosses
+  // leaf-word boundaries at 63/64 and 127/128, and ends in the partial final
+  // leaf. A length-60 four-bit-aligned extent cannot start at 61 or 62; 64 is
+  // the lowest aligned start that fits.
+  let lowReservation = bits.claimRun(start: 0, length: 61)
+  #expect(lowReservation)
+  let crossingAlignedClaim = bits.claimFirstClearRun(length: 60, alignment: 4)
+  #expect(crossingAlignedClaim == 64)
+  var crossingBitsExact = true
+  for bit in 64..<124 {
+    crossingBitsExact = bits.containsSeqCst(bit) && crossingBitsExact
+  }
+  #expect(crossingBitsExact)
+
+  // The holes before the aligned extent are still available to unaligned
+  // first-fit allocation, in lowest-first order.
+  let firstHoleClaim = bits.claimFirstClearRun(length: 1)
+  let secondHoleClaim = bits.claimFirstClearRun(length: 1)
+  #expect(firstHoleClaim == 61)
+  #expect(secondHoleClaim == 62)
+
+  // Bits 124...149 form the only remaining multiword run. Its first
+  // eight-bit-aligned start is 128, and the exact extent ends before the
+  // bitmap's partial final leaf padding.
+  let finalAlignedClaim = bits.claimFirstClearRun(length: 20, alignment: 8)
+  let absentRunClaim = bits.claimFirstClearRun(length: 5)
+  #expect(finalAlignedClaim == 128)
+  #expect(absentRunClaim == nil)
+
+  var exact = true
+  for bit in 0..<bitCount {
+    let expected = bit <= 62 || (bit >= 64 && bit < 124) || (bit >= 128 && bit < 148)
+    exact = exact && bits.containsSeqCst(bit) == expected
+  }
+  exact = exact && bits.validate()
+  exact = exact && bits.countSetSeqCst() == 143
+  exact = exact && bits.countClearSeqCst() == 7
+  #expect(exact)
+}
+
+@Test func atomicSummaryBitsetFirstFitRunChurnMatchesAReferenceBitmap() {
+  let bitCount = 1_536
+  guard let allocation = allocateAtomicSummaryBitsetWords(bitCount: bitCount),
+    let bits = KernelAtomicSummaryBitset(
+      words: allocation.leafWords, summary: allocation.summaryWords, bitCount: bitCount)
+  else {
+    Issue.record("atomic summary bitset was not initialized")
+    return
+  }
+  defer { deallocateAtomicSummaryBitsetWords(allocation) }
+
+  var model = [Bool](repeating: false, count: bitCount)
+  var activeRuns: [(start: Int, length: Int)] = []
+  let alignments = [1, 2, 4, 8, 16, 64]
+  var exact = true
+
+  // Seed external exact reservations so first fit must skip holes, aligned
+  // and unaligned occupied fragments, and several leaf-group boundaries.
+  let seeded = [(start: 3, length: 19), (start: 61, length: 130), (start: 511, length: 33)]
+  for reservation in seeded {
+    exact = exact && bits.claimRun(start: reservation.start, length: reservation.length)
+    for bit in reservation.start..<(reservation.start + reservation.length) {
+      model[bit] = true
+    }
+  }
+
+  for step in 0..<180 {
+    let length = 1 + (step * 29 + step / 4) % 97
+    let alignment = alignments[(step * 5 + step / 3) % alignments.count]
+    let expected = referenceFirstClearRun(model: model, length: length, alignment: alignment)
+    let actual = bits.claimFirstClearRun(length: length, alignment: alignment)
+    exact = exact && actual == expected
+    if let start = actual {
+      for bit in start..<(start + length) { model[bit] = true }
+      activeRuns.append((start, length))
+    }
+
+    if step % 5 == 4, !activeRuns.isEmpty {
+      let oldest = activeRuns.removeFirst()
+      exact = exact && bits.clearRunRelease(start: oldest.start, length: oldest.length)
+      for bit in oldest.start..<(oldest.start + oldest.length) { model[bit] = false }
+    }
+    if step % 23 == 0 {
+      let sample = (step * 41 + 7) % bitCount
+      exact = exact && bits.containsSeqCst(sample) == model[sample]
+      exact = exact && bits.validate()
+    }
+  }
+
+  // A nil answer is failure-atomic in the model: every bit remains exactly as
+  // the reference describes. Then releasing all live first-fit extents leaves
+  // only the externally seeded reservations.
+  _ = bits.claimFirstClearRun(length: bitCount, alignment: 1)
+  for bit in 0..<bitCount {
+    exact = exact && bits.containsSeqCst(bit) == model[bit]
+  }
+  for run in activeRuns {
+    exact = exact && bits.clearRunRelease(start: run.start, length: run.length)
+    for bit in run.start..<(run.start + run.length) { model[bit] = false }
+  }
+  exact = exact && bits.validate()
+  #expect(exact)
+}
+
+@Test func atomicSummaryBitsetFirstFitRunsExhaustExactlyAcrossContendingProcessors() {
+  let runLength = 64
+  let runCount = 128
+  let bitCount = runLength * runCount
+  let threadCount = 4
+  guard let allocation = allocateAtomicSummaryBitsetWords(bitCount: bitCount) else {
+    Issue.record("atomic summary bitset storage was not initialized")
+    return
+  }
+  defer { deallocateAtomicSummaryBitsetWords(allocation) }
+
+  let claimCounts = UnsafeMutablePointer<Int>.allocate(capacity: threadCount)
+  claimCounts.initialize(repeating: 0, count: threadCount)
+  defer { claimCounts.deallocate() }
+  nonisolated(unsafe) let leafWords = allocation.leafWords
+  nonisolated(unsafe) let summaryWords = allocation.summaryWords
+  nonisolated(unsafe) let counts = claimCounts
+  let group = DispatchGroup()
+
+  for thread in 0..<threadCount {
+    group.enter()
+    Thread.detachNewThread {
+      defer { group.leave() }
+      guard let bits = KernelAtomicSummaryBitset(
+        words: leafWords, summary: summaryWords, bitCount: bitCount)
+      else {
+        counts[thread] = -1
+        return
+      }
+      var claimed = 0
+      while bits.claimFirstClearRun(length: runLength, alignment: runLength) != nil {
+        claimed += 1
+      }
+      counts[thread] = claimed
+    }
+  }
+  group.wait()
+
+  var total = 0
+  for thread in 0..<threadCount { total += claimCounts[thread] }
+  var quiescentExact = false
+  if let bits = KernelAtomicSummaryBitset(
+    words: allocation.leafWords, summary: allocation.summaryWords, bitCount: bitCount)
+  {
+    quiescentExact = bits.firstClearSeqCst() == nil && bits.validate()
+  }
+  // The aligned length-64 extents exactly tile the bitmap. If a clear-to-set
+  // transition is duplicated or lost the serialized leaf ownership cannot
+  // yield exactly one full tiling; summary validation must agree after every
+  // claimant's rollback and repair path has returned.
+  #expect(total == runCount && quiescentExact)
 }
 
 @Test func atomicSummaryBitsetExactRunClaimAdmitsOneOwnerAcrossContendingProcessors() {
@@ -1046,5 +1251,51 @@ private func deallocateAtomicSummaryBitsetWords(
   let large = measure(bitCount: 1 << 22)
   print(
     "atomic summary bitset: \(probes) exact 130-bit claim/release pairs in \(small) at 4096 bits, \(large) at 4194304 bits")
+  #expect(large < small * 30 + .milliseconds(15))
+}
+
+/// Benchmark: first-fit contiguous selection consults the clear-population
+/// root before descending. Refusing a full bitmap therefore remains a bounded
+/// tree probe rather than an unconditional scan of leaf storage. This does
+/// not change the documented worst case of a maximally fragmented bitmap,
+/// where many clear-bearing subtrees must be validated.
+@Test func atomicSummaryBitsetFullFirstFitRefusalDoesNotGrowWithCapacity() {
+  let clock = ContinuousClock()
+  let probes = 20_000
+  func measure(bitCount: Int) -> Duration {
+    guard let allocation = allocateAtomicSummaryBitsetWords(bitCount: bitCount),
+      let bits = KernelAtomicSummaryBitset(
+        words: allocation.leafWords, summary: allocation.summaryWords, bitCount: bitCount)
+    else {
+      Issue.record("atomic summary bitset first-fit benchmark storage was refused")
+      return .zero
+    }
+    defer { deallocateAtomicSummaryBitsetWords(allocation) }
+    let filled = bits.claimRun(start: 0, length: bitCount)
+    #expect(filled)
+    var exact = true
+    let elapsed = clock.measure {
+      for _ in 0..<probes {
+        exact = bits.claimFirstClearRun(length: 2, alignment: 2) == nil && exact
+      }
+    }
+    #expect(exact)
+    return elapsed
+  }
+
+  // Interleave extents for the same reason as the mutation benchmark: host
+  // processor pressure must not be attributed only to the wide measurement.
+  var bestSmall: Duration?
+  var bestLarge: Duration?
+  for _ in 0..<5 {
+    let smallElapsed = measure(bitCount: 64)
+    let largeElapsed = measure(bitCount: 1 << 22)
+    bestSmall = bestSmall.map { min($0, smallElapsed) } ?? smallElapsed
+    bestLarge = bestLarge.map { min($0, largeElapsed) } ?? largeElapsed
+  }
+  let small = bestSmall ?? .zero
+  let large = bestLarge ?? .zero
+  print(
+    "atomic summary bitset: \(probes) full first-fit refusals in \(small) at 64 bits, \(large) at 4194304 bits")
   #expect(large < small * 30 + .milliseconds(15))
 }

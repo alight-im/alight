@@ -217,6 +217,61 @@ final class TRFSJournalReservationBoundaryTests: XCTestCase {
     }
   }
 
+  func testReservedExtentDiscardPowerCutAndLostCompletionDoNotChangeLogicalAdmission() {
+    for fault in 0..<3 {
+      withScratch { scratch in
+        let media = MemoryMedia(sectors: 8)
+        var format = unsafe TRFSJournalCommitter(media: media, scratch: scratch, mount: 1)!
+        XCTAssertTrue(unsafe format.formatBlank())
+        let power = unsafe TRFSJournalPowerCutMedia(base: media)
+        var committer = unsafe TRFSJournalCommitter(media: power, scratch: scratch, mount: 7)!
+        guard case .selected = unsafe committer.recover() else {
+          return XCTFail("formatted extent volume did not recover")
+        }
+        XCTAssertTrue(committer.beginTransaction())
+        let lease = committer.reserveExtent(sectors: 2)!
+        XCTAssertTrue(unsafe committer.commit(head: .empty))
+        media.discards.removeAll()
+
+        switch fault {
+        case 0: power.cutBeforeDiscard = 1
+        case 1: power.cutAfterDiscard = 1
+        default: power.failAfterDiscard = 1
+        }
+        let answered = committer.discardReservedExtent(lease)
+
+        switch fault {
+        case 0:
+          XCTAssertFalse(answered)
+          XCTAssertTrue(power.powerIsCut)
+          XCTAssertEqual(power.discardCount, 0)
+          XCTAssertEqual(media.discards.count, 0)
+        case 1:
+          // Power after the device operation does not rewrite its truthful
+          // completion. The advisory command was delivered exactly once.
+          XCTAssertTrue(answered)
+          XCTAssertTrue(power.powerIsCut)
+          XCTAssertEqual(power.discardCount, 1)
+          XCTAssertEqual(media.discards.count, 1)
+        default:
+          // A lost completion reports ignorance, not absence of the device
+          // command. Neither outcome changes the extent's committed-lease
+          // admission or fences publication state.
+          XCTAssertFalse(answered)
+          XCTAssertFalse(power.powerIsCut)
+          XCTAssertEqual(power.discardCount, 1)
+          XCTAssertEqual(media.discards.count, 1)
+        }
+        if fault != 0 {
+          XCTAssertEqual(media.discards[0].0, lease.first)
+          XCTAssertEqual(media.discards[0].1, lease.sectors)
+        }
+        XCTAssertFalse(committer.fenced)
+        XCTAssertTrue(committer.sectors.admitsReservedDiscard(lease, mount: 7))
+      }
+    }
+  }
+
   func testUncertainFlushCompletionFencesEvenThoughDataReachedStableStorage() {
     withScratch { scratch in
       let media = MemoryMedia(sectors: 8)

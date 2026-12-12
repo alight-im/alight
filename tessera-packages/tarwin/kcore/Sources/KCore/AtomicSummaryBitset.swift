@@ -5,11 +5,18 @@
 /// caller-pinned summary trees: one counts set bits and one counts valid
 /// clear bits in every fixed subtree. A nonzero lane therefore also means
 /// that the subtree contains the tracked state. A first-set, first-clear or
-/// claim scan descends one tree and then examines at most one fixed group of
-/// eight leaf words, so its cost is logarithmic in the bitmap width rather
-/// than linear. The same exact population lanes answer whole-bitmap counts,
-/// population-order rank queries and rank selection without scanning unrelated
-/// leaf storage.
+/// single-bit claim scan descends one tree and then examines at most one fixed
+/// group of eight leaf words, so its cost is logarithmic in the bitmap width
+/// rather than linear. The same exact population lanes answer whole-bitmap
+/// counts, population-order rank queries and rank selection without scanning
+/// unrelated leaf storage.
+///
+/// Contiguous first-fit claiming uses the clear-population tree as pruning
+/// evidence rather than as a maximum-run index: quiescent clear-empty subtrees
+/// are skipped in leaf order, while clear-bearing leaf groups are validated in
+/// the authoritative words. That scan's honest cost follows candidate position,
+/// fragmentation and extent width; the exact compare-exchange/rollback half of
+/// the operation is what makes ownership exact under concurrency.
 ///
 /// The leaf word is the authoritative atomic state. Summary lanes are
 /// repaired by the mutating operation before that operation returns; a scan
@@ -447,6 +454,56 @@ public struct KernelAtomicSummaryBitset: ~Copyable, @unchecked Sendable {
     }
   }
 
+  /// Claim the first contiguous run of `length` clear bits whose first bit
+  /// is a multiple of `alignment`. This is the alignment-one form of
+  /// `claimFirstClearRun(length:alignment:)`; ownership, rollback and the
+  /// publication boundary are exactly those documented there.
+  // Invariant: one is a valid power-of-two alignment, so the generalized
+  // operation performs the validated scan, atomic claims and exact rollback.
+  @_semantics("tarwin.context.any")
+  public borrowing func claimFirstClearRun(length: Int) -> Int? {
+    claimFirstClearRun(length: length, alignment: 1)
+  }
+
+  /// Claim the first contiguous run of `length` clear bits whose first bit
+  /// index is a multiple of `alignment`. The alignment is in bit-index units,
+  /// must be nonzero and must be a power of two; index zero is aligned for
+  /// every valid alignment. A successful claimant owns every bit of the
+  /// returned extent exactly once because every affected word-local part is
+  /// compare-exchanged while it is entirely clear. Contention after some
+  /// words have been claimed rolls exactly those words back before another
+  /// scan, so a retry never leaks partial ownership.
+  ///
+  /// Candidate selection uses the clear-population tree to skip quiescent
+  /// subtrees that contain no clear bit, then validates authoritative leaf
+  /// words with acquire ordering. It is not one multiword atomic snapshot:
+  /// concurrent mutation can make the scan miss a run that appears or is
+  /// being repaired while the scan is in flight. Once mutation is quiescent
+  /// the scan selects exactly the lowest aligned start. Selection cost follows
+  /// the position and fragmentation of clear runs plus the extent's leaf-word
+  /// count. In the worst fragmented failure case that cost can still follow
+  /// the bitmap width; the tree prevents every unsuccessful scan from being
+  /// an unconditional linear scan, while successful ownership remains exact
+  /// regardless of the scan's consistency. As with exact reservation, a run
+  /// is not one multiword atomic publication and observers can transiently
+  /// see partial claim or rollback states.
+  // Invariant: malformed lengths and alignments are refused before scanning.
+  // The scan only reads pinned words atomically; `claimValidatedRun` performs
+  // every mutation under an extent proof, and rollback preserves bits owned
+  // by other processors.
+  @_semantics("tarwin.context.any")
+  public borrowing func claimFirstClearRun(length: Int, alignment: Int) -> Int? {
+    guard length > 0, length <= bitCount, alignment > 0,
+      alignment & (alignment - 1) == 0
+    else { return nil }
+    while true {
+      guard let start = firstClearRunCandidate(length: length, alignment: alignment) else {
+        return nil
+      }
+      if claimValidatedRun(start: start, length: length) { return start }
+    }
+  }
+
   /// Exact number of set bits when no mutation overlaps the query. The count
   /// is read from the population tree root rather than by scanning leaf
   /// storage. Concurrent propagation is deliberately weakly consistent, as
@@ -518,6 +575,159 @@ public struct KernelAtomicSummaryBitset: ~Copyable, @unchecked Sendable {
     select(rank, set: false)
   }
 
+  /// Mutable evidence carried by one in-order contiguous-run scan. The scan
+  /// is private to one operation and never published; `candidate` is the
+  /// first aligned start proved inside the leaf-run fragment visited so far.
+  private struct ClearRunScan {
+    var consecutive = 0
+    var runStart = 0
+    var candidate: Int?
+  }
+
+  /// First aligned start inside one clear run, or nil when the run cannot
+  /// hold `length` bits at a multiple of `alignment`. `runEnd` is exclusive.
+  /// The bit index zero is aligned for every valid alignment, so an alignment
+  /// wider than the bitmap is exact rather than malformed in itself.
+  // Invariant: all inputs are nonnegative, `runEnd >= runStart`, and the
+  // power-of-two alignment was validated by the public entry. The rounding
+  // addition is explicitly refused before it can overflow Int.
+  @_semantics("tarwin.context.any")
+  private static func alignedRunCandidate(
+    runStart: Int, runEnd: Int, length: Int, alignment: Int
+  ) -> Int? {
+    guard runEnd - runStart >= length else { return nil }
+    let remainder = runStart & (alignment - 1)
+    var start = runStart
+    if remainder != 0 {
+      let advance = alignment - remainder
+      guard runStart <= Int.max - advance else { return nil }
+      start = runStart + advance
+    }
+    return start <= runEnd - length ? start : nil
+  }
+
+  /// Fold one authoritative leaf bit into the in-order run scan. A set bit
+  /// is a hard boundary for every contiguous extent; a clear bit extends the
+  /// current fragment. Once the fragment is long enough, alignment may still
+  /// move the candidate later inside the same fragment, so the aligned-start
+  /// calculation is repeated as the fragment grows.
+  // Invariant: `position` is a valid bit index supplied by leaf scanning;
+  // length and alignment were validated before the scan started.
+  @_semantics("tarwin.context.any")
+  private static func foldClearRunBit(
+    position: Int, clear: Bool, length: Int, alignment: Int, scan: inout ClearRunScan
+  ) {
+    guard clear else {
+      scan.consecutive = 0
+      return
+    }
+    if scan.consecutive == 0 { scan.runStart = position }
+    scan.consecutive += 1
+    guard scan.consecutive >= length, scan.candidate == nil else { return }
+    scan.candidate = alignedRunCandidate(
+      runStart: scan.runStart, runEnd: position + 1, length: length, alignment: alignment)
+  }
+
+  /// Scan one bottom leaf group for the next contiguous-run candidate. At
+  /// most eight authoritative atomic leaf words are inspected. Scan state is
+  /// deliberately carried across group and subtree boundaries because a run
+  /// can cross them; a later hard boundary resets it.
+  // Invariant: `group` is range-checked before pinned leaf words are formed.
+  // Every load is atomic and masked to valid bits, including a partial final
+  // leaf, and positions passed to the folder remain inside `bitCount`.
+  @_semantics("tarwin.context.any")
+  private borrowing func scanLeafGroupForClearRun(
+    group: Int, length: Int, alignment: Int, scan: inout ClearRunScan
+  ) -> Bool {
+    let firstWord = group * Self.leafWordsPerGroup
+    guard firstWord < leafWordCount, let base = unsafe words.baseAddress else { return false }
+    let end = min(firstWord + Self.leafWordsPerGroup, leafWordCount)
+    for wordIndex in firstWord..<end {
+      let valid = validMask(wordIndex: wordIndex)
+      let value = unsafe base.advanced(by: wordIndex).pointee.loadAcquire() & valid
+      let clear = (~value) & valid
+      let bitsInWord = min(64, bitCount - wordIndex * 64)
+      for offset in 0..<bitsInWord {
+        Self.foldClearRunBit(
+          position: wordIndex * 64 + offset,
+          clear: clear & (UInt64(1) << UInt64(offset)) != 0,
+          length: length, alignment: alignment, scan: &scan)
+        if scan.candidate != nil { return true }
+      }
+    }
+    return false
+  }
+
+  /// Descend the clear-population tree in leaf-index order until the first
+  /// aligned contiguous-run candidate is found. A quiescent zero-population
+  /// subtree is entirely set, so skipping it is also a hard boundary for the
+  /// scan's cross-subtree run state. A positive lane can be a transient false
+  /// positive under concurrent repair; validating its leaves simply costs a
+  /// bounded descent and never becomes ownership evidence.
+  ///
+  /// The recursion depth is bounded by the fixed eight-way tree. Even a
+  /// bitmap large enough to consume every `Int` bit needs fewer than twenty
+  /// levels; practical machine bitmaps need only a few.
+  // Invariant: `summaryWord` validates every level and lane index against
+  // the fixed layout before a pinned atomic word is dereferenced. Child lane
+  // order is leaf-index order, preserving lowest-first selection.
+  @_semantics("tarwin.context.any")
+  @_semantics("tarwin.recursion.bound.20")
+  private borrowing func scanClearRunLane(
+    level: Int, laneIndex: Int, nodeStart: Int, weight: Int,
+    length: Int, alignment: Int, scan: inout ClearRunScan
+  ) -> Bool {
+    guard weight > 0, laneIndex >= 0,
+      laneIndex < Self.levelWidth(forLeafWordCount: leafWordCount, level: level),
+      let lane = unsafe summaryWord(treeBase: treeWordCount, level: level, laneIndex: laneIndex)
+    else { return false }
+    if unsafe lane.pointee.loadSeqCst() == 0 {
+      scan.consecutive = 0
+      return false
+    }
+    if level == 0 {
+      guard nodeStart >= 0, nodeStart < leafGroupCount else { return false }
+      return scanLeafGroupForClearRun(
+        group: nodeStart, length: length, alignment: alignment, scan: &scan)
+    }
+
+    let childWeight = weight / 8
+    guard childWeight > 0 else { return false }
+    let firstChildLane = laneIndex * 8
+    let childWidth = Self.roundedUp(leafGroupCount, by: childWeight)
+    guard firstChildLane < childWidth else { return false }
+    let laneCount = min(8, childWidth - firstChildLane)
+    for slot in 0..<laneCount {
+      let childStart = nodeStart + slot * childWeight
+      if childStart >= leafGroupCount { break }
+      if scanClearRunLane(
+        level: level - 1, laneIndex: firstChildLane + slot, nodeStart: childStart,
+        weight: childWeight, length: length, alignment: alignment, scan: &scan)
+      {
+        return true
+      }
+    }
+    return false
+  }
+
+  /// Choose the lowest aligned contiguous-run candidate visible to one scan.
+  /// The scan reads independent atomic leaves rather than a multiword snapshot;
+  /// exact ownership is established only by the later compare-exchange claim.
+  /// At quiescence a zero clear-population subtree contains no valid clear
+  /// bit, so skipping it cannot pass over a candidate.
+  // Invariant: the highest level has exactly one lane. The scan state is
+  // local to this call, and every leaf or summary access is atomic inside
+  // caller-pinned storage.
+  @_semantics("tarwin.context.any")
+  private borrowing func firstClearRunCandidate(length: Int, alignment: Int) -> Int? {
+    var scan = ClearRunScan()
+    _ = scanClearRunLane(
+      level: levelCount - 1, laneIndex: 0, nodeStart: 0,
+      weight: leafGroupsPerLane(level: levelCount - 1),
+      length: length, alignment: alignment, scan: &scan)
+    return scan.candidate
+  }
+
   /// Bits of `wordIndex` belonging to the half-open run starting at `start`
   /// and lasting `length` bits. Bits beyond `bitCount` are never part of the
   /// mask even when the final word has spare lanes.
@@ -571,8 +781,8 @@ public struct KernelAtomicSummaryBitset: ~Copyable, @unchecked Sendable {
   /// trees before this operation returns.
   ///
   /// The run is not one multiword atomic publication and other processors can
-  /// transiently observe a partial claim or rollback. As with first-fit
-  /// claiming this is correct for allocation maps whose bits mean only
+  /// transiently observe a partial claim or rollback. As with single-bit
+  /// first-fit claiming this is correct for allocation maps whose bits mean only
   /// “unavailable”, not for multiword state publication.
   // Invariant: The public entry checks the closed extent against `bitCount`
   // before this helper runs. Every word-local mask is masked to valid bits,

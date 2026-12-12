@@ -3,8 +3,9 @@
 /// writes survive when power disappears) belong to the wrapped medium, exactly
 /// as they belong to a device model or hardware. This wrapper supplies the
 /// missing half of the experiment: power can disappear immediately before or
-/// immediately after a numbered write, flush or durable write, after which no
-/// further operation on this machine incarnation succeeds.
+/// immediately after a numbered write, flush, durable write or advisory
+/// discard, after which no further operation on this machine incarnation
+/// succeeds.
 ///
 /// Counts are one-based operation ordinals. A failure returned before the
 /// operation means the operation did not complete; a cut after it means the
@@ -16,6 +17,7 @@ public final class TRFSJournalPowerCutMedia<M: TRFSJournalMedia>: TRFSJournalMed
   public private(set) var writeCount: UInt64 = 0
   public private(set) var flushCount: UInt64 = 0
   public private(set) var durableWriteCount: UInt64 = 0
+  public private(set) var discardCount: UInt64 = 0
   public private(set) var readCount: UInt64 = 0
   public private(set) var powerIsCut = false
 
@@ -25,6 +27,8 @@ public final class TRFSJournalPowerCutMedia<M: TRFSJournalMedia>: TRFSJournalMed
   public var cutAfterFlush: UInt64?
   public var cutBeforeDurableWrite: UInt64?
   public var cutAfterDurableWrite: UInt64?
+  public var cutBeforeDiscard: UInt64?
+  public var cutAfterDiscard: UInt64?
   /// Torn-write ordinals. A torn write models power disappearing while the
   /// device is changing the sector: the first `tornBytes` bytes of the new
   /// sector are combined with the sector's prior bytes, the composite is
@@ -50,6 +54,10 @@ public final class TRFSJournalPowerCutMedia<M: TRFSJournalMedia>: TRFSJournalMed
   public var failAfterWrite: UInt64?
   public var failAfterFlush: UInt64?
   public var failAfterDurableWrite: UInt64?
+  /// A discard is advisory, but its answer can still be lost after the device
+  /// accepted it. The journal must therefore treat false as ignorance about
+  /// that device command, never as a logical change to the committed extent.
+  public var failAfterDiscard: UInt64?
   public var failReadsAfterCut = true
 
   // Invariant: a non-nil `tearScratch` addresses one private writable 4 KiB
@@ -170,7 +178,13 @@ public final class TRFSJournalPowerCutMedia<M: TRFSJournalMedia>: TRFSJournalMed
 
   @discardableResult
   public func discard(_ first: UInt64, count: UInt64) -> Bool {
+    let ordinal = discardCount + 1
+    if ordinal == cutBeforeDiscard { powerCut() }
     guard !unavailable() else { return false }
-    return base.discard(first, count: count)
+    discardCount = ordinal
+    var result = base.discard(first, count: count)
+    if ordinal == failAfterDiscard { result = false }
+    if ordinal == cutAfterDiscard { powerCut() }
+    return result
   }
 }
