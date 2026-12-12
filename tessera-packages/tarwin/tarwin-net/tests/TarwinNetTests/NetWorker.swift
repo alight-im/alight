@@ -954,6 +954,21 @@ final class NetWorkerStreamTests: XCTestCase {
     }
   }
 
+  /// Multipath peers must draw distinct keys. This worker follows the same
+  /// loopback shape as `makeWorker`, with varying entropy so the listener
+  /// and client do not accidentally offer the same key.
+  private func makeMultipathWorker() -> NetWorker {
+    var random: UInt32 = 70
+    let worker = NetWorker(capacity: 8, interface: 1, epoch: 1, entropy: {
+      random &+= 1
+      return (random, nil)
+    })
+    worker.updateInterfaceAddresses([
+      InterfaceAddress(family: .v4, bytes: [127, 0, 0, 1], prefixLength: 8)!
+    ])
+    return worker
+  }
+
   /// Establish a client endpoint through loopback against a listener,
   /// returning the client endpoint koid.
   private func establishedPair(_ worker: NetWorker) -> UInt64 {
@@ -1038,6 +1053,20 @@ final class NetWorkerStreamTests: XCTestCase {
     XCTAssertEqual(worker.readStream(12, upTo: 64, at: 32), payload)
   }
 
+  func testMultipathStreamEmissionOptionsReachEveryAttachedSubflow() {
+    let worker = makeMultipathWorker()
+    let client = establishedPair(worker)
+    guard let session = worker.streamSession(of: client) else { return XCTFail("no multipath session") }
+    worker.setHopLimit(client, 9)
+    worker.setDscp(client, 17)
+    let subflows = worker.pump.sessionConnections(session)
+    XCTAssertFalse(subflows.isEmpty)
+    for connection in subflows {
+      XCTAssertEqual(worker.pump.withConnectionAccess(connection) { $0.path.hops }, 9)
+      XCTAssertEqual(worker.pump.withConnectionAccess(connection) { $0.path.dscp }, 17)
+    }
+  }
+
   func testNonStreamEndpointsRejectStreamOperations() {
     let worker = makeWorker()
     _ = worker.createEndpoint(koid: 20)
@@ -1087,10 +1116,13 @@ final class NetWorkerStreamTests: XCTestCase {
   }
 
   func testPositiveLingerDeadlineAbortsOrphanedClose() {
-    let worker = makeWorker()
+    let worker = makeMultipathWorker()
     let client = establishedPair(worker)
     guard let connection = worker.streamConnection(of: client) else {
       return XCTFail("no stream binding")
+    }
+    guard let session = worker.streamSession(of: client) else {
+      return XCTFail("no multipath session")
     }
     XCTAssertTrue(worker.setLinger(client, seconds: 1))
     worker.destroyEndpoint(koid: client)
@@ -1100,6 +1132,7 @@ final class NetWorkerStreamTests: XCTestCase {
     worker.runPass(at: 1_000_000_019)
     XCTAssertTrue(worker.drainDriver().contains { $0.bytes.count > 33 && $0.bytes[33] & 4 != 0 })
     XCTAssertNil(worker.pump.state(of: connection))
+    XCTAssertNil(worker.pump.sessionInfo(session))
   }
 
   func testPositiveLingerStopsOnceFinIsAcknowledged() {

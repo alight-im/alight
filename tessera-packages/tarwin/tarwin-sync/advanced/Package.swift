@@ -7,8 +7,10 @@ import PackageDescription
 // semaphores, reusable fixed-party barriers, dynamically registered phase
 // barriers, countdown latches, dynamically counted work groups, resettable
 // events, exactly-once initialization, fixed lock-free word rings, bounded
-// blocking word queues with atomic caller-sized transfer batches, exact
-// scheduler-boundary thread-park and address-wait composition, requeue
+// blocking word queues with atomic caller-sized transfer batches, scoped
+// sleeping mutex and reader-writer critical sections that release exact
+// ownership across normal or throwing return, exact scheduler-boundary
+// thread-park and address-wait composition, requeue
 // classification and lock-order depth/witness analysis.
 // The package belongs to layer 2 with tarwin-sync; lower layers must not
 // depend on it, and nothing in it depends on a higher layer.

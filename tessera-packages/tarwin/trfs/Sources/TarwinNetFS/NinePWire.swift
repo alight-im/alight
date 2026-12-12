@@ -11,6 +11,7 @@ public enum NinePMessageType: UInt8, Equatable, Sendable {
   case tLOpen = 12, rLOpen = 13
   case tLCreate = 14, rLCreate = 15
   case tSymlink = 16, rSymlink = 17
+  case tMknod = 18, rMknod = 19
   case tRename = 20, rRename = 21
   case tReadlink = 22, rReadlink = 23
   case tGetattr = 24, rGetattr = 25
@@ -19,6 +20,8 @@ public enum NinePMessageType: UInt8, Equatable, Sendable {
   case tXattrCreate = 32, rXattrCreate = 33
   case tReaddir = 40, rReaddir = 41
   case tFsync = 50, rFsync = 51
+  case tLock = 52, rLock = 53
+  case tGetlock = 54, rGetlock = 55
   case tLink = 70, rLink = 71
   case tMkdir = 72, rMkdir = 73
   case tRenameat = 74, rRenameat = 75

@@ -740,9 +740,11 @@ rv64_object_is_general_only() { # module
   # scan, so an object-scan operand rule cannot require the ft/fs/fa prefix
   # without missing the plain f0..f31 names and cannot accept them without
   # mistaking control flow for floating point. The vector registers
-  # (v0..v31, never a hexadecimal token), the vector-length mnemonics and
-  # the thread-state CSRs are still read in the operands. (sstatus.FS and
-  # sstatus.VS are not thread data: they hold no data of a thread.)
+  # (v0..v31, never a hexadecimal token), the vector-length mutation
+  # mnemonics and the per-thread vector configuration, bookkeeping and
+  # status CSRs are still read in the operands. `vlenb` is an implementation
+  # constant rather than thread state. (sstatus.FS and sstatus.VS are not
+  # thread data either: they hold no data of a thread.)
   llvm-objdump -d --no-show-raw-insn "$out/rv64-$module.o" >"$out/rv64-$module.dis" 2>"$out/rv64-$module.objdump.log" \
     || { cat "$out/rv64-$module.objdump.log" >&2; echo "cannot disassemble $module for rv64" >&2; exit 1; }
   awk -F'\t' '
@@ -753,7 +755,7 @@ rv64_object_is_general_only() { # module
           || mnemonic ~ /^c\.f/ \
           || mnemonic ~ /^vset[a-z]*$/ \
           || operands ~ /(^|[ ,(])v[0-9]+([ ,).]|$)/ \
-          || operands ~ /(^|[ ,])(fcsr|frm|fflags|vstart|vxsat|vxrm|vcsr)([ ,]|$)/)
+          || operands ~ /(^|[ ,])(fcsr|frm|fflags|vl|vtype|vstart|vxsat|vxrm|vcsr)([ ,]|$)/)
         print $2 "\t" operands
     }' "$out/rv64-$module.dis" >"$out/rv64-$module.fp"
   if [ -s "$out/rv64-$module.fp" ]; then
@@ -862,9 +864,10 @@ ordinary: vsetvli a0, a1, e8, m1, ta, ma
  ret
 ASM
 # The vector half of the same scan: an arithmetic and a load instruction
-# whose only evidence is a v0..v31 operand, and the vector control and
-# status CSRs, whose access names no data register at all. Each is a branch
-# of the scan the f-register fixtures cannot reach.
+# whose only evidence is a v0..v31 operand, the per-thread vector length
+# and type CSRs, and the vector bookkeeping and status CSRs, whose access
+# names no vector data register at all. Each is a branch of the scan the
+# f-register fixtures cannot reach.
 for body in 'vadd.vv v1, v2, v3' 'vle8.v v0, (a0)'; do
   rv64_scan_fixture rv64vector rv64gcv "$body" <<ASM
 .text
@@ -874,7 +877,8 @@ ordinary: $body
  ret
 ASM
 done
-for body in 'csrr a0, vcsr' 'csrr a0, vstart' 'csrrw a1, vxrm, a2' 'csrrs zero, vxsat, a3'; do
+for body in 'csrr a0, vl' 'csrr a0, vtype' 'csrr a0, vcsr' 'csrr a0, vstart' \
+  'csrrw a1, vxrm, a2' 'csrrs zero, vxsat, a3'; do
   rv64_scan_fixture rv64vcsr rv64gcv "$body" <<ASM
 .text
 .globl ordinary

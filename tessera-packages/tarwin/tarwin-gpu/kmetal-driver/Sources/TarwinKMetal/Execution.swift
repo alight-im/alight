@@ -255,6 +255,7 @@ public struct KMetalExecutionOperationSlot {
   internal var value: UInt64 = 0
   internal var previousHigh: UInt64 = 0
   internal var insertedState = false
+  internal var usePinned = false
 
   public init() {}
 }
@@ -464,7 +465,13 @@ public struct KMetalExecutionEngine: ~Copyable {
     guard let start = timelineIndex(identity), timelines[start].uses == 0 else { return false }
     var hole = start
     var cursor = (hole + 1) % timelines.count
-    while timelines[cursor].occupied {
+    // Open-address deletion ordinarily stops at the first empty cell. A full
+    // table has no such cell before the probe returns to the deleted home, so
+    // bound the backward-shift scan by the table's exact occupancy. Counting
+    // the deleted home also makes a one-entry table terminate before it can
+    // treat that home as a movable successor.
+    var examined = 1
+    while examined < timelines.count, timelines[cursor].occupied {
       let movedIdentity = timelines[cursor].identity
       let home = Int((movedIdentity &* Self.hashMultiplier) % UInt64(timelines.count))
       if Self.probePasses(home: home, cursor: cursor, hole: hole) {
@@ -473,6 +480,7 @@ public struct KMetalExecutionEngine: ~Copyable {
         timelines[hole].occupied = false
       }
       cursor = (cursor + 1) % timelines.count
+      examined += 1
     }
     timelines[hole] = KMetalExecutionTimelineState()
     return true
@@ -522,7 +530,8 @@ public struct KMetalExecutionEngine: ~Copyable {
   }
 
   private mutating func rollbackTimelineAdmission(
-    submission index: Int, through count: Int
+    submission index: Int, through count: Int,
+    endTimelineUse: (UInt64) -> Void
   ) {
     guard count != 0 else { return }
     var position = count - 1
@@ -537,7 +546,9 @@ public struct KMetalExecutionEngine: ~Copyable {
           timelines[stateIndex].uses -= 1
         }
       }
+      let endTimeline = operation.live && operation.usePinned ? operation.timeline : nil
       operations[operationIndex] = KMetalExecutionOperationSlot()
+      if let endTimeline { endTimelineUse(endTimeline) }
       if position == 0 { break }
       position -= 1
     }
@@ -576,11 +587,14 @@ public struct KMetalExecutionEngine: ~Copyable {
   /// `serial` is the queue's publication order and must be nonzero and strictly
   /// increasing for that exact queue generation. Every wait and signal is
   /// resolved by `admitTimeline`, which must validate the live object and its
-  /// wait or signal right without mutating it. The executor itself validates
-  /// and reserves monotonic signal ordering in formation order. `validateCommand`
-  /// is the family opcode/range validator and receives only the frozen private
-  /// command copy. Nothing is published here; after admission the family calls
-  /// ``service(reached:publish:)`` and publishes exactly the returned ticket.
+  /// wait or signal right without mutating it. This overload is for timeline
+  /// objects whose owner keeps lifetime outside the executor; use the full
+  /// overload when admission itself must pin the object. The executor itself
+  /// validates and reserves monotonic signal ordering in formation order.
+  /// `validateCommand` is the family opcode/range validator and receives only
+  /// the frozen private command copy. Nothing is published here; after
+  /// admission the family calls ``service(reached:publish:)`` and publishes
+  /// exactly the returned ticket.
   ///
   /// A nonzero ticket means one queue use and one exact command-buffer
   /// execution lease are counted. The queue use ends when the execution reaches
@@ -588,6 +602,10 @@ public struct KMetalExecutionEngine: ~Copyable {
   /// ``releaseExecution(_:buffer:)`` after that terminal ownership. Until then
   /// neither the queue nor the objects named by the buffer can drain behind
   /// the device.
+  ///
+  /// This overload is only for a composition whose timeline identities are
+  /// not destructible objects. Shared-event objects must use the full
+  /// overload so admission, rollback and retirement pin them exactly.
   public mutating func submit(
     queue: KMetalCommandQueue,
     serial: UInt64,
@@ -599,6 +617,37 @@ public struct KMetalExecutionEngine: ~Copyable {
     realtimeAuthority: Bool,
     admitTimeline: (KMetalTimelinePoint, KMetalExecutionTimelineUse, KMetalCommandQueueDescription) -> Bool,
     validateCommand: (KMetalRecordedCommand, KMetalCommandQueueDescription) -> Bool
+  ) -> UInt64? {
+    submit(
+      queue: queue, serial: serial, buffer: &buffer, timelineOperations: operationsInput,
+      schedule: schedule, context: context, queues: &queues,
+      realtimeAuthority: realtimeAuthority, admitTimeline: admitTimeline,
+      validateCommand: validateCommand,
+      beginTimelineUse: { _ in true }, endTimelineUse: { _ in })
+  }
+
+  /// Validate and take ownership of one committed command buffer, pinning
+  /// every timeline object its operations name.
+  ///
+  /// `beginTimelineUse` runs only after `admitTimeline` has validated the
+  /// object and right. If any later admission check fails, every pin already
+  /// taken is rolled back through `endTimelineUse`; a successful admission
+  /// keeps each pin until retirement, never merely until publication or
+  /// terminal evidence. Pinning is per operation because operation storage is
+  /// what continues to name the identity.
+  public mutating func submit(
+    queue: KMetalCommandQueue,
+    serial: UInt64,
+    buffer: inout KMetalCommandBuffer,
+    timelineOperations operationsInput: UnsafeBufferPointer<KMetalTimelineOperation>,
+    schedule: KMetalExecutionSchedule?,
+    context: borrowing KMetalContext,
+    queues: inout KMetalCommandQueueTable,
+    realtimeAuthority: Bool,
+    admitTimeline: (KMetalTimelinePoint, KMetalExecutionTimelineUse, KMetalCommandQueueDescription) -> Bool,
+    validateCommand: (KMetalRecordedCommand, KMetalCommandQueueDescription) -> Bool,
+    beginTimelineUse: (UInt64) -> Bool,
+    endTimelineUse: (UInt64) -> Void
   ) -> UInt64? {
     guard power == .running, serial != 0, freeHead >= 0,
       buffer.committed, !buffer.finished, buffer.commandCount != 0,
@@ -665,17 +714,20 @@ public struct KMetalExecutionEngine: ~Copyable {
       guard point.timeline != 0, point.value != 0,
         admitTimeline(point, isSignal ? .signal : .wait, queueDescription)
       else {
-        rollbackTimelineAdmission(submission: index, through: admittedOperations)
+        rollbackTimelineAdmission(submission: index, through: admittedOperations, endTimelineUse: endTimelineUse)
         queues.endUse(queue)
         return nil
       }
-      guard let timelineIndex = timelineInsertIndex(point.timeline) else {
-        rollbackTimelineAdmission(submission: index, through: admittedOperations)
+      guard let timelineIndex = timelineInsertIndex(point.timeline),
+        beginTimelineUse(point.timeline)
+      else {
+        rollbackTimelineAdmission(submission: index, through: admittedOperations, endTimelineUse: endTimelineUse)
         queues.endUse(queue)
         return nil
       }
       let operationIndex = operationPosition(index, admittedOperations)
       operations[operationIndex].live = true
+      operations[operationIndex].usePinned = true
       operations[operationIndex].signal = isSignal
       operations[operationIndex].timeline = point.timeline
       operations[operationIndex].value = point.value
@@ -692,7 +744,7 @@ public struct KMetalExecutionEngine: ~Copyable {
       }
       if isSignal {
         guard point.value > timelines[timelineIndex].highSignal else {
-          rollbackTimelineAdmission(submission: index, through: admittedOperations + 1)
+          rollbackTimelineAdmission(submission: index, through: admittedOperations + 1, endTimelineUse: endTimelineUse)
           queues.endUse(queue)
           return nil
         }
@@ -702,7 +754,7 @@ public struct KMetalExecutionEngine: ~Copyable {
     }
 
     guard buffer.beginExecutionUse() else {
-      rollbackTimelineAdmission(submission: index, through: admittedOperations)
+      rollbackTimelineAdmission(submission: index, through: admittedOperations, endTimelineUse: endTimelineUse)
       queues.endUse(queue)
       return nil
     }
@@ -945,8 +997,21 @@ public struct KMetalExecutionEngine: ~Copyable {
   /// active or still leased work. Retirement releases the fixed command and
   /// timeline-operation storage and the generation ticket; it does not finish
   /// the command buffer or its objects because only the family knows which
-  /// finish overload applies.
+  /// finish overload applies. This overload is for timeline objects whose
+  /// owner keeps lifetime outside the executor; use the full overload when
+  /// admission pinned object identities through the executor.
   public mutating func retire(_ ticket: UInt64, referencesDrained: () -> Bool) -> Bool {
+    retire(ticket, referencesDrained: referencesDrained, endTimelineUse: { _ in })
+  }
+
+  /// Retire with the exact inverse of the admission pin callback.
+  /// `endTimelineUse` runs once for every operation still held by the slot,
+  /// after the operation storage can no longer publish or signal that
+  /// identity.
+  public mutating func retire(
+    _ ticket: UInt64, referencesDrained: () -> Bool,
+    endTimelineUse: (UInt64) -> Void
+  ) -> Bool {
     guard let index = index(of: ticket),
       slots[index].phase == .drained, slots[index].executionUseEnded,
       referencesDrained()
@@ -959,7 +1024,11 @@ public struct KMetalExecutionEngine: ~Copyable {
       {
         timelines[timelineIndex].uses -= 1
       }
+      let endTimeline =
+        operations[position].live && operations[position].usePinned
+        ? operations[position].timeline : nil
       operations[position] = KMetalExecutionOperationSlot()
+      if let endTimeline { endTimelineUse(endTimeline) }
     }
     for commandIndex in 0..<slots[index].commandCount {
       commands[commandPosition(index, commandIndex)] = KMetalExecutionCommandSlot()

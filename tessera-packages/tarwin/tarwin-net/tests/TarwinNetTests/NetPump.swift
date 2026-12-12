@@ -1478,7 +1478,8 @@ final class NetPumpLoopbackTests: XCTestCase {
 
   func testLoopbackDrainKeepsArrivalOrderAndEmptiesTheQueue() {
     let pump = NetPump(capacity: 4)
-    XCTAssertTrue(pump.publishLoopback([1]))
+    let first: [UInt8] = [1]
+    XCTAssertTrue(first.withUnsafeBytes { pump.publishLoopback(PacketBytes($0)) })
     XCTAssertTrue(pump.publishLoopback([2, 2]))
     XCTAssertTrue(pump.publishLoopback([3, 3, 3]))
     var seen: [[UInt8]] = []

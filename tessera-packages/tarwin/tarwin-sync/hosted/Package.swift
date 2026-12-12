@@ -28,7 +28,9 @@ import PackageDescription
 // reader-writer lock, exactly-once cell, condition variable, phase barrier,
 // work group, counting semaphore, countdown latch, event, fixed-party
 // barrier, wait queue, completion, edge wait queue, thread parker and
-// bounded word queue whose kernel-thread identity is the machine binding's.
+// bounded word queue whose kernel-thread identity is the machine binding's,
+// plus scoped bound critical sections of the sleeping mutex and reader-writer
+// lock whose hidden ownership is released across normal or throwing return.
 let package = Package(
   name: "TarwinSyncHosted",
   platforms: [.macOS(.v26)],

@@ -300,7 +300,13 @@ publication, terminal finish and retirement never scan retired history and
 never allocate. A family submits only through the lane: admission records the
 exact buffer pointer under the same slot the successful engine admission will
 use, while an admission refusal leaves the already committed buffer with the
-caller because ownership never began.
+caller because ownership never began. Timeline object lifetime is equally
+exact: admission may pin each resolved timeline through `beginTimelineUse`,
+a refusal rolls back every pin already taken, and retirement ends each pin
+through `endTimelineUse` only after terminal ownership, the execution lease
+and positive drain evidence. A pin therefore never leaks behind a rejected
+monotonic signal and never ends before the operation storage that names it
+is gone.
 
 Publication supplies both `KMetalExecutionPublication` and the exact pinned
 buffer admitted for that generation ticket, allowing the family encoder to
@@ -666,7 +672,9 @@ rule 3). Recording moves nothing: a frame presented while operations ordered
 before it have not executed is submitted to the queue exactly as a published
 one is — timeline point reserved, source retained — but the device never
 sees it; its serial is zero until publication because completion evidence
-can never match first. `service(now:textures:reached:signal:)` runs the ordering machine:
+can never match first. A backend acceptance or completion carrying serial
+zero is therefore not evidence at all: it is corrupt transport and loses the
+queue just as an explicit device fault does. `service(now:textures:reached:signal:)` runs the ordering machine:
 the driver answers each wait from its own resolution of the timeline (a
 coherent fence word or another event of the driver, never client bytes),
 each signal whose turn has come is delivered exactly once in submission
@@ -689,7 +697,30 @@ operation storage is fixed at sixteen slots per queue, bounded exactly like
 the ring geometry, and a full store refuses recording with nothing ordered.
 Queue loss discards the operations with the queue and fails the waiting
 frame's point, so no waiter on the queue's own timeline is left
-indeterminate (section 22.9 rule 3). Tests: `KMetalTimelineOperationTests`.
+indeterminate (section 22.9 rule 3). When those identities are destructible
+shared-event objects, recording pins each object exactly once; the pin ends
+when the operation passes or when queue loss drops it, never in both, and a
+pin refusal records nothing. Tests: `KMetalTimelineOperationTests`.
+
+`KMetalDriverEventTable` is the fixed-storage object table behind those
+timeline identities (Tarwin.md sections 22.2 and 22.9). A shared event starts
+at zero and is one monotonically advancing 64-bit value: CPU writes and
+device signals at or below the current value are successful no-ops, never
+backward motion. Waits compare `current >= target`. Notification registration
+is one-shot fixed storage, answers `alreadyReached` without consuming a slot
+when the comparison is already true, and is cancelable exactly once so a
+timed wait cannot leave a registration that fires after its timeout. Each
+event owns its live registrations in admission order, so publishing its
+signal visits only listeners of that event rather than unrelated fixed
+listener storage. Event and listener tickets are generation tagged; closing
+an event stops new queue uses and listeners at once while already admitted
+work drains, and reuse is impossible until uses, listeners and
+execution-owner references have all positively drained. The execution
+engine's and presentation queue's timeline pin callbacks are the
+composition boundary for that drain. Tests:
+`KMetalDriverEventTableTests`, the event-backed execution test in
+`KMetalExecutionTests` and the event-backed presentation tests in
+`KMetalTimelineOperationTests`.
 
 ## Protected presentation
 

@@ -284,6 +284,9 @@ final class NinePVolumeTests: XCTestCase {
     let destination = try volume.create(parent: volume.root, name: Array("destination".utf8), directory: true)
     let file = try volume.create(parent: source, name: Array("file".utf8), directory: false)
 
+    XCTAssertEqual(
+      transport.lcreateFlags.last,
+      UInt32(NineP.oReadWrite) | NinePL.openCreate | NinePL.openExclusive)
     XCTAssertEqual(try volume.write(file, offset: 0, bytes: Array("linux".utf8)), 5)
     XCTAssertEqual(try volume.write(file, offset: .max, bytes: Array("!".utf8)), 1)
     XCTAssertTrue(transport.appendOpenSeen)
@@ -663,14 +666,14 @@ final class NinePVolumeTests: XCTestCase {
   }
 
   /// A listxattr pseudo-value is malformed unless every name ends at its
-  /// NUL terminator. Treating a truncated final name as a shorter truthful
+  /// NUL terminator. Treating an unterminated final name as a shorter truthful
   /// list would turn wire damage into namespace metadata, so the mount is
   /// fenced instead.
-  func testLinuxTruncatedXattrListFencesMount() throws {
+  func testLinuxUnterminatedXattrListFencesMount() throws {
     let (volume, transport) = try volume(linux: true)
     let file = try volume.create(parent: volume.root, name: Array("file".utf8), directory: false)
     try volume.setXattr(file, name: Array("user.alpha".utf8), value: [1])
-    transport.truncateXattrList = true
+    transport.corruptXattrListTerminator = true
 
     XCTAssertThrowsError(try volume.listXattr(file)) {
       XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .io)
@@ -894,14 +897,20 @@ final class NinePRingIntegrationTests: XCTestCase {
     XCTAssertEqual(listed.0, .ok)
     XCTAssertEqual(shares.output[3], Array("user.ring".utf8) + [0])
 
-    // removeXattr has no 9P2000.L transaction: the ring answer is the
-    // truthful unsupported, never a silent success.
+    // Linux removal is the zero-length xattrcreate transaction, so the ring
+    // answer is a real success and a later read is honestly absent.
     request += 1
     shares.input[1] = Array("user.ring".utf8)
     let removed = serve(
       FsRecord(
         op: .removeXattr, id: request, node: file, other: 0, offset: 0, input: 1, output: 0,
         inputBytes: UInt32(Array("user.ring".utf8).count), outputBytes: 0))
-    XCTAssertEqual(removed.0, .unsupported)
+    XCTAssertEqual(removed.0, .ok)
+    request += 1
+    let missing = serve(
+      FsRecord(
+        op: .getXattr, id: request, node: file, other: 0, offset: 0, input: 1, output: 3,
+        inputBytes: UInt32(Array("user.ring".utf8).count), outputBytes: 256))
+    XCTAssertEqual(missing.0, .notFound)
   }
 }

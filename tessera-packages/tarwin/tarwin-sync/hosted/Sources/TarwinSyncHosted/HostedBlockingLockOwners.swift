@@ -1,6 +1,21 @@
 import TarwinSync
 import TarwinSyncAdvanced
 
+/// Result of a scoped current-thread sleeping-lock critical section.
+/// `.completed` means the bound identity acquired the primitive, the body ran
+/// once and that exact ownership was released before return. The admission
+/// cases preserve the primitive's evidence, while `.unbound` means the
+/// calling host thread owned no machine binding and neither primitive state
+/// nor the body was touched.
+public enum HostedBlockingScopedLockResult<R: ~Copyable>: ~Copyable {
+  case completed(R)
+  case timeout
+  case cancelled
+  case full
+  case invalid
+  case unbound
+}
+
 /// Current-thread blocking forms of the hosted sleeping mutex and
 /// reader-writer lock.
 ///
@@ -88,6 +103,64 @@ extension HostedMutex {
     return mutex.unlockBlockingInterrupts(
       thread: thread, pause: pause, machine: &boundary,
       mask: mask, restore: restore)
+  }
+
+  /// Run `body` inside one bound blocking mutex acquisition. The identity is
+  /// resolved once at entry, the primitive's hidden admission ticket never
+  /// escapes, and the matching bound release is deferred across normal or
+  /// throwing return. Refusals preserve exact acquisition evidence; `.unbound`
+  /// runs neither admission nor body.
+  public func withLockCurrentThreadBlocking<R: ~Copyable>(
+    pause: () -> Void = {},
+    context: UInt64,
+    precedence: UInt32,
+    ownerRunning: Bool,
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedLockResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try mutex.withLockBlocking(
+      thread: thread, context: context, precedence: precedence,
+      ownerRunning: ownerRunning, pause: pause, deadline: deadline,
+      machine: &boundary, body)
+    {
+    case .completed(let value): return .completed(value)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withLockCurrentThreadBlocking`. The exact
+  /// mask/restore pair remains scoped to primitive gate sections; neither
+  /// host parking nor the body is interrupt-masked.
+  public func withLockCurrentThreadBlockingInterrupts<R: ~Copyable>(
+    pause: () -> Void = {},
+    context: UInt64,
+    precedence: UInt32,
+    ownerRunning: Bool,
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedLockResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try mutex.withLockBlockingInterrupts(
+      thread: thread, context: context, precedence: precedence,
+      ownerRunning: ownerRunning, pause: pause, deadline: deadline,
+      machine: &boundary, mask: mask, restore: restore, body)
+    {
+    case .completed(let value): return .completed(value)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
   }
 }
 
@@ -265,5 +338,109 @@ extension HostedRwLock {
     return lock.downgradeWriteBlockingInterrupts(
       thread: thread, pause: pause, machine: &boundary,
       mask: mask, restore: restore)
+  }
+
+  /// Run `body` inside one bound blocking shared acquisition. The primitive
+  /// release is deferred across normal or throwing return and uses the same
+  /// bound identity snapshot as admission, so exact-ticket parking, wake
+  /// matching and ownership release cannot diverge.
+  public func withReadLockCurrentThreadBlocking<R: ~Copyable>(
+    pause: () -> Void = {},
+    context: UInt64,
+    precedence: UInt32,
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedLockResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try lock.withReadLockBlocking(
+      thread: thread, context: context, precedence: precedence,
+      pause: pause, deadline: deadline, machine: &boundary, body)
+    {
+    case .completed(let value): return .completed(value)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withReadLockCurrentThreadBlocking`.
+  public func withReadLockCurrentThreadBlockingInterrupts<R: ~Copyable>(
+    pause: () -> Void = {},
+    context: UInt64,
+    precedence: UInt32,
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedLockResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try lock.withReadLockBlockingInterrupts(
+      thread: thread, context: context, precedence: precedence,
+      pause: pause, deadline: deadline, machine: &boundary,
+      mask: mask, restore: restore, body)
+    {
+    case .completed(let value): return .completed(value)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Run `body` inside one bound blocking exclusive acquisition. The body
+  /// observes writer ownership exactly once, and the deferred release forwards
+  /// the primitive's writer-preferred handoff or reader batch evidence before
+  /// normal or throwing return.
+  public func withWriteLockCurrentThreadBlocking<R: ~Copyable>(
+    pause: () -> Void = {},
+    context: UInt64,
+    precedence: UInt32,
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedLockResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try lock.withWriteLockBlocking(
+      thread: thread, context: context, precedence: precedence,
+      pause: pause, deadline: deadline, machine: &boundary, body)
+    {
+    case .completed(let value): return .completed(value)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withWriteLockCurrentThreadBlocking`.
+  public func withWriteLockCurrentThreadBlockingInterrupts<R: ~Copyable>(
+    pause: () -> Void = {},
+    context: UInt64,
+    precedence: UInt32,
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedLockResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try lock.withWriteLockBlockingInterrupts(
+      thread: thread, context: context, precedence: precedence,
+      pause: pause, deadline: deadline, machine: &boundary,
+      mask: mask, restore: restore, body)
+    {
+    case .completed(let value): return .completed(value)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
   }
 }

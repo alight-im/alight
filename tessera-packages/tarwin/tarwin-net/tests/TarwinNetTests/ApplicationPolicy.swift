@@ -184,9 +184,14 @@ final class ApplicationPolicyTests: XCTestCase {
         early += 1_000
       }
       XCTAssertTrue(delivered)
+      guard let waiting = worker.promotions.first?.connection,
+        let waitingSession = worker.pump.sessionFor(connection: waiting)
+      else { return XCTFail("the unaccepted multipath stream has no session") }
 
       worker.setApplicationInterfaceAccess(application: 7, allowed: false, authority: authority)
       XCTAssertNil(worker.nextPromotion())
+      XCTAssertNil(worker.pump.state(of: waiting))
+      XCTAssertNil(worker.pump.sessionInfo(waitingSession))
       XCTAssertEqual(
         worker.sendDatagramTo(
           3, destination: host, destinationPort: 5353, payload: [9], hops: 64, at: 60_000),
@@ -231,12 +236,15 @@ final class ApplicationPolicyTests: XCTestCase {
       guard let serverConnection = worker.nextPromotion() else { return XCTFail("no promotion") }
       XCTAssertTrue(worker.createEndpoint(koid: 3))
       worker.rebindStream(3, connection: serverConnection, inheritingFrom: 1)
+      guard let closingSession = worker.pump.sessionFor(connection: client)
+      else { return XCTFail("the closing multipath stream has no session") }
       // The server never reads or closes, so the client's close cannot
       // finish: the orphan stays in the pump.
       worker.destroyEndpoint(koid: 2)
       XCTAssertNotNil(worker.pump.state(of: client))
       worker.setApplicationInterfaceAccess(application: 7, allowed: false, authority: authority)
       XCTAssertNil(worker.pump.state(of: client))
+      XCTAssertNil(worker.pump.sessionInfo(closingSession))
     }
   }
 

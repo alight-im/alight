@@ -80,8 +80,9 @@ final class TcpStateTableTests: XCTestCase {
     XCTAssertNil(TcpStateTable.storageWords(capacity: 0))
   }
 
-  func testHostedStateMapUsesExactConnectionCapacity() {
-    var map = TcpStateMap(capacity: 2)
+  func testHostedStateStoreUsesExactConnectionCapacity() {
+    let store = TcpStateTableStore(capacity: 2)!
+    let map = store.table
     map.upsert(1, .synSent)
     map.upsert(2, .established)
     XCTAssertEqual(map.state(of: 1), .synSent)

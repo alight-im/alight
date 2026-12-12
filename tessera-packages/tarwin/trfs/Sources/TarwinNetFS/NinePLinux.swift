@@ -54,19 +54,53 @@ public struct NinePLDirectoryEntry: Equatable, Sendable {
   public var name: [UInt8]
 }
 
+/// One 9P2000.L byte-range lock claim or answer. `clientID` is opaque wire
+/// bytes; the client neither interprets it as a host process nor exposes a
+/// host pointer through it.
+public struct NinePLock: Equatable, Sendable {
+  public var type: UInt8
+  public var start: UInt64
+  public var length: UInt64
+  public var processID: UInt32
+  public var clientID: [UInt8]
+
+  public init(type: UInt8, start: UInt64, length: UInt64, processID: UInt32, clientID: [UInt8]) {
+    self.type = type
+    self.start = start
+    self.length = length
+    self.processID = processID
+    self.clientID = clientID
+  }
+}
+
 public enum NinePL {
   /// Linux file type bits as they appear in `getattr` mode.
   public static let typeMask: UInt32 = 0o170000
   public static let typeRegular: UInt32 = 0o100000
   public static let typeDirectory: UInt32 = 0o040000
   public static let typeSymlink: UInt32 = 0o120000
+  public static let typeFIFO: UInt32 = 0o010000
+  public static let typeCharacterDevice: UInt32 = 0o020000
+  public static let typeBlockDevice: UInt32 = 0o060000
+  public static let typeSocket: UInt32 = 0o140000
   public static let qidSymlink: UInt8 = 0x02
   /// `setattr` valid bit for size.
   public static let setSize: UInt32 = 0x8
   /// Linux open flag bits as they appear in 9P2000.L `Tlopen`/`Tlcreate`.
   /// They are protocol constants, not values read from the hosting kernel.
+  public static let openCreate: UInt32 = 0o100
+  public static let openExclusive: UInt32 = 0o200
   public static let openTruncate: UInt32 = 0o1000
   public static let openAppend: UInt32 = 0o2000
+  public static let openDirectory: UInt32 = 0o200000
+  /// Linux 9P2000.L byte-range lock wire constants. QEMU answers lock
+  /// operations at the server boundary because the client VFS maintains the
+  /// lock state; these values are still exact protocol authority.
+  public static let lockTypeRead: UInt8 = 0
+  public static let lockTypeWrite: UInt8 = 1
+  public static let lockTypeUnlocked: UInt8 = 2
+  public static let lockSuccess: UInt8 = 0
+  public static let lockFlagBlock: UInt32 = 1
   /// Linux `AT_REMOVEDIR` as it appears in a 9P2000.L `Tunlinkat` flags
   /// word. Like the open bits this is a wire constant: it is not the host
   /// platform's incidental `AT_REMOVEDIR` value.
@@ -81,8 +115,10 @@ public enum NinePL {
   public static let eperm: UInt32 = 1
   public static let enoent: UInt32 = 2
   public static let eio: UInt32 = 5
+  public static let ebadf: UInt32 = 9
   public static let e2big: UInt32 = 7
   public static let enotdir: UInt32 = 20
+  public static let eisdir: UInt32 = 21
   public static let enospc: UInt32 = 28
   public static let eexist: UInt32 = 17
   public static let einval: UInt32 = 22
@@ -114,6 +150,21 @@ extension NinePClient {
     let payload = NinePWire.u32(fid) + (try NinePWire.string(name)) + NinePWire.u32(flags)
       + NinePWire.u32(mode) + NinePWire.u32(gid)
     return try opened(rpc(.tLCreate, payload: payload, expect: .rLCreate))
+  }
+
+  /// Issues Linux `Tmknod` exactly. The payload carries mode type bits,
+  /// major, minor and gid after the name; regular files are the only node
+  /// kind an A.5-backed server can represent, but this client does not hide
+  /// the wire shape for peers that host broader node types.
+  public func mknod(
+    fid: UInt32, name: [UInt8], mode: UInt32, major: UInt32 = 0, minor: UInt32 = 0,
+    gid: UInt32 = 0
+  ) throws -> NinePQid {
+    let payload = NinePWire.u32(fid) + (try NinePWire.string(name)) + NinePWire.u32(mode)
+      + NinePWire.u32(major) + NinePWire.u32(minor) + NinePWire.u32(gid)
+    let reply = try rpc(.tMknod, payload: payload, expect: .rMknod)
+    try exact(reply, 13)
+    return try NinePWire.readQid(reply, 0)
   }
 
   /// Creates a directory and answers its qid. Unlike `lcreate` the parent
@@ -247,6 +298,34 @@ extension NinePClient {
   public func fsync(_ fid: UInt32, datasync: Bool = false) throws {
     let payload = NinePWire.u32(fid) + NinePWire.u32(datasync ? 1 : 0)
     _ = try rpc(.tFsync, payload: payload, expect: .rFsync)
+  }
+
+  /// Issues one Linux byte-range lock operation and answers its wire status
+  /// byte. QEMU's server boundary reports success because the client VFS is
+  /// the lock authority for one mounted connection; preserving that reply is
+  /// interoperability, not a claim that A.5 gained lock objects.
+  public func lock(fid: UInt32, claim: NinePLock, flags: UInt32) throws -> UInt8 {
+    var payload = NinePWire.u32(fid) + [claim.type] + NinePWire.u32(flags)
+    payload += NinePWire.u64(claim.start) + NinePWire.u64(claim.length)
+    payload += NinePWire.u32(claim.processID) + (try NinePWire.string(claim.clientID))
+    let reply = try rpc(.tLock, payload: payload, expect: .rLock)
+    try exact(reply, 1)
+    return reply[0]
+  }
+
+  /// Queries one byte-range lock. The 9P2000.L answer carries the type and
+  /// echoes the exact range, process id and client-id bytes.
+  public func getlock(fid: UInt32, claim: NinePLock) throws -> NinePLock {
+    var payload = NinePWire.u32(fid) + [claim.type]
+    payload += NinePWire.u64(claim.start) + NinePWire.u64(claim.length)
+    payload += NinePWire.u32(claim.processID) + (try NinePWire.string(claim.clientID))
+    let reply = try rpc(.tGetlock, payload: payload, expect: .rGetlock)
+    guard reply.count >= 23 else { throw NinePClientError.malformed }
+    let length = Int(NinePWire.readU16(reply, 21))
+    guard reply.count == 23 + length else { throw NinePClientError.malformed }
+    return NinePLock(
+      type: reply[0], start: NinePWire.readU64(reply, 1), length: NinePWire.readU64(reply, 9),
+      processID: NinePWire.readU32(reply, 17), clientID: Array(reply[23...]))
   }
 
   /// Opens the extended-attribute namespace or one attribute for reading.

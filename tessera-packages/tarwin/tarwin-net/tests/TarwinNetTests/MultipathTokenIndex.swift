@@ -245,7 +245,7 @@ final class MultipathTokenIndexTests: XCTestCase {
       let start = Self.nanoseconds()
       var observed = 0
       for _ in 0..<iterations {
-        observed += pump.sessionIds(forJoinKeys: 0xdead_beef, peerKey: 0xbad_cafe).count
+        observed += pump.sessionIdCount(forJoinKeys: 0xdead_beef, peerKey: 0xbad_cafe)
       }
       XCTAssertEqual(observed, 0)
       return Self.nanoseconds() - start

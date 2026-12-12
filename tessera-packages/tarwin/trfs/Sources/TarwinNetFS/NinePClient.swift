@@ -194,6 +194,15 @@ public final class NinePClient {
     return qids
   }
 
+  /// Flushes an outstanding request tag. This client issues requests
+  /// synchronously, so ordinary volumes never have a second in-flight tag;
+  /// the operation is still exact wire surface for transports that interleave
+  /// frames externally. QEMU answers Rflush even when no active request has
+  /// the old tag, making this a success-only cancellation boundary.
+  public func flush(tag: UInt16) throws {
+    _ = try rpc(.tFlush, payload: NinePWire.u16(tag), expect: .rFlush)
+  }
+
   public func clunk(_ fid: UInt32) throws {
     _ = try rpc(.tClunk, payload: NinePWire.u32(fid), expect: .rClunk)
   }

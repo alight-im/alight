@@ -233,7 +233,7 @@ class Client:
             fail("nonempty renameat reply")
 
     def unlinkat(self, directory, name, directory_target=False):
-        payload = p32(directory) + pstr(name) + p32(1 if directory_target else 0)
+        payload = p32(directory) + pstr(name) + p32(0x200 if directory_target else 0)
         _, reply = self.rpc(T_UNLINKAT, payload, R_UNLINKAT)
         if reply:
             fail("nonempty unlinkat reply")
@@ -330,20 +330,24 @@ def linux_scenario(client):
     if len(hard) != 1 or qid_path(hard[0]) != qid_path(file_qid):
         fail("hard link did not preserve qid object identity")
 
-    client.xattrcreate(10, b"user.value", 3)
-    client.write(10, 0, b"a")
-    client.write(10, 1, b"bc")
+    # xattrcreate requires an unopened object fid; the staged writes and
+    # committing clunk happen on that separate fid, never on the open file.
     client.clunk(10)
+    client.walk(1, 11, [b"file"])
+    client.xattrcreate(11, b"user.value", 3)
+    client.write(11, 0, b"a")
+    client.write(11, 1, b"bc")
+    client.clunk(11)
     # The object remains nameable after the create fid is clunked. Acquire a
     # fresh unopened fid for xattr and rename operations.
-    client.walk(1, 11, [b"file"])
-    size = client.xattrwalk(11, 30, b"user.value")
+    client.walk(1, 12, [b"file"])
+    size = client.xattrwalk(12, 30, b"user.value")
     if size != 3 or client.read(30, 0, 3) != b"abc":
         fail("staged xattr bytes were not exact")
-    list_size = client.xattrwalk(11, 31, b"")
+    list_size = client.xattrwalk(12, 31, b"")
     listed = client.read(31, 0, list_size)
-    if pstr(b"user.value") not in listed:
-        fail("xattr list omitted the written attribute")
+    if listed != b"user.value\0":
+        fail("xattr list was not the Linux NUL-terminated-name format")
 
     client.walk(1, 50, [])
     client.lopen(50, 0)

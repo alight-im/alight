@@ -101,15 +101,36 @@ public final class NetWorker {
   /// Packets endpoint filters have dropped on this worker.
   var endpointFilterDropCount: UInt64 = 0
   /// Endpoint-independent closing streams in fixed owner memory (decision
-  /// NET-149): each orphan's Linger deadline and the application it is
-  /// attributed to, so a denial also silences drains that outlived their
-  /// endpoint object. The deadline value 0 means no abort deadline:
+  /// NET-149): each orphan's Linger deadline, the application it is
+  /// attributed to and the multipath session shape it had when orphaned, so
+  /// a denial also silences drains that outlived their endpoint object and
+  /// the last closed subflow can retire the ownerless session. The deadline
+  /// value 0 means no abort deadline:
   /// ordinary TCP retransmission/user-timeout machinery owns the rest. A
   /// nonzero value is the Linger deadline in monotonic nanoseconds. The
   /// table's capacity is exactly the connection-table capacity because one
   /// connection owns at most one orphan record (decision NET-156).
   private let closingStreamStore: ClosingStreamTableStore
   private let closingStreams: ClosingStreamTable
+  /// Fixed pass memory for a session's attached subflows while endpoint
+  /// lifecycle operations remove or rearm those subflows (decision
+  /// NET-175). One session can hold only the pipe's fixed subflow
+  /// population, so lifecycle memory is exact rather than a per-close
+  /// array allocation.
+  private let sessionConnectionSnapshotStore: PumpObjectListStore
+  private let sessionConnectionSnapshot: PumpObjectList
+  /// Whole-record pass memory for closing-stream service (decision
+  /// NET-175). Service may forget or rewrite the record it handles, so the
+  /// fixed circular snapshot preserves every pass-start record outside the
+  /// table being mutated.
+  private let closingSnapshotStore: ClosingStreamSnapshotStore
+  private let closingSnapshot: ClosingStreamSnapshot
+  /// Pass-start memory for the unaccepted streams of one listener being
+  /// destroyed or revoked (decision NET-175). The accept queue itself is
+  /// connection-table sized, so this lifecycle snapshot has the same exact
+  /// geometry rather than materializing a variable-length array.
+  private let acceptSnapshotStore: PumpObjectListStore
+  private let acceptSnapshot: PumpObjectList
   /// RSS-staged wire frames ingress hooks hand the loop. One queue count
   /// is the existing single-stream behavior; multi-queue compositions pass
   /// the interface's RssIngress at construction.
@@ -216,6 +237,18 @@ public final class NetWorker {
     else { preconditionFailure("closing-stream memory does not format") }
     self.closingStreamStore = closingStreamStore
     closingStreams = closingStreamStore.table
+    guard let sessionConnectionSnapshotStore = PumpObjectListStore(capacity: MpSubflowBindings.capacity)
+    else { preconditionFailure("session lifecycle memory does not format") }
+    self.sessionConnectionSnapshotStore = sessionConnectionSnapshotStore
+    sessionConnectionSnapshot = sessionConnectionSnapshotStore.list
+    guard let closingSnapshotStore = ClosingStreamSnapshotStore(capacity: capacity)
+    else { preconditionFailure("closing-stream service memory does not format") }
+    self.closingSnapshotStore = closingSnapshotStore
+    closingSnapshot = closingSnapshotStore.snapshot
+    guard let acceptSnapshotStore = PumpObjectListStore(capacity: capacity)
+    else { preconditionFailure("accept lifecycle memory does not format") }
+    self.acceptSnapshotStore = acceptSnapshotStore
+    acceptSnapshot = acceptSnapshotStore.list
     let endpointLimit = requestedEndpointLimit ?? max(1024, capacity * 4)
     precondition(endpointLimit > 0 && endpointLimit <= Int.max / 2)
     let applicationPolicyCapacity = requestedApplicationPolicyCapacity ?? endpointLimit
@@ -1187,8 +1220,8 @@ public final class NetWorker {
         if pump.finishSession(session) {
           _ = pump.serviceSession(session, at: clock, publish: { self.publishEgress($0) })
         }
-        for subflow in pump.sessionConnections(session) {
-          trackClosing(subflow, deadline: deadline, application: application)
+        withSessionConnectionSnapshot(session) { subflow in
+          trackClosing(subflow, deadline: deadline, application: application, session: session)
         }
       } else {
         _ = pump.closeGracefully(connection, at: clock, publish: { self.publishEgress($0) })
@@ -1255,20 +1288,22 @@ public final class NetWorker {
     }
   }
 
-  private func trackClosing(_ connection: UInt64, deadline: UInt64, application: UInt64) {
-    // Exact connection geometry makes refusal impossible: one live
-    // connection owns at most one orphan record, and retracking replaces it.
-    guard closingStreams.track(connection: connection, deadline: deadline, application: application)
-    else { preconditionFailure() }
+  /// Run `body` over a fixed snapshot of one session's subflow connections.
+  /// Lifecycle bodies may remove the connections they receive, so they must
+  /// not iterate the session binding list itself. The snapshot is drained
+  /// completely before the helper returns, keeping the scratch empty for the
+  /// next serialized operation.
+  private func withSessionConnectionSnapshot(_ session: UInt64, _ body: (UInt64) -> Void) {
+    precondition(sessionConnectionSnapshot.isEmpty)
+    guard pump.copySessionConnections(session, into: sessionConnectionSnapshot) else { return }
+    while let connection = sessionConnectionSnapshot.popFirst() { body(connection) }
   }
 
-  /// A pass copy of the fixed table. Servicing may forget the record it is
-  /// handling, while `ClosingStreamTable.forEach` forbids mutation during
-  /// the walk; the copy is bounded by connection-table capacity.
-  private func closingSnapshot() -> [(connection: UInt64, deadline: UInt64, application: UInt64)] {
-    var out: [(connection: UInt64, deadline: UInt64, application: UInt64)] = []
-    closingStreams.forEach { out.append(($0, $1, $2)) }
-    return out
+  private func trackClosing(_ connection: UInt64, deadline: UInt64, application: UInt64, session: UInt64 = 0) {
+    // Exact connection geometry makes refusal impossible: one live
+    // connection owns at most one orphan record, and retracking replaces it.
+    guard closingStreams.track(connection: connection, deadline: deadline, application: application, session: session)
+    else { preconditionFailure() }
   }
 
   private func forgetClosing(_ connection: UInt64) {
@@ -1278,7 +1313,7 @@ public final class NetWorker {
   /// Remove a stream's transport state without emitting anything.
   private func silence(connection: UInt64, session: UInt64?) {
     if let session {
-      for subflow in pump.sessionConnections(session) { pump.remove(subflow) }
+      withSessionConnectionSnapshot(session) { subflow in pump.remove(subflow) }
       pump.removeSession(session)
     }
     pump.remove(connection)
@@ -1296,8 +1331,12 @@ public final class NetWorker {
     case .listener(let listener)?:
       // Streams promoted but not yet accepted belong to the same
       // application: they go with the listener.
-      for connection in acceptQueue.takeAll(listener: listener) {
-        silence(connection: connection, session: nil)
+      withListenerAcceptSnapshot(listener) { connection in
+        // Automatic multipath adoption can precede accept. Silence the
+        // whole session shape, not merely the primary subflow the promotion
+        // names, or a denied application would leave joined transport state
+        // in the pump.
+        silence(connection: connection, session: pump.sessionFor(connection: connection))
       }
       pump.removeListener(listener)
       if let alternate = listenerAlternates[listener] {
@@ -1330,7 +1369,30 @@ public final class NetWorker {
   /// The reverse lookup is a bounded scan of the fixed tracking table
   /// rather than a second growing index; denial is never the hot path.
   func revokeClosingStreams(application: UInt64) {
-    for entry in closingSnapshot() where entry.application == application {
+    precondition(closingSnapshot.isEmpty)
+    closingStreams.forEach { connection, deadline, application, session in
+      guard closingSnapshot.append(
+        connection: connection, deadline: deadline, application: application, session: session)
+      else { preconditionFailure() }
+    }
+    while let entry = closingSnapshot.popFirst() {
+      guard entry.application == application else { continue }
+      let recordedSession: UInt64? = entry.session == 0 ? nil : entry.session
+      if let session = pump.sessionFor(connection: entry.connection) ?? recordedSession {
+        // A closing multipath orphan still owns session state, and a JOIN
+        // completed after its endpoint died can have added a subflow after
+        // the closing snapshot was taken. Denial silences the whole shape;
+        // records for subflows already in this pass are forgotten again
+        // harmlessly when their turn arrives.
+        withSessionConnectionSnapshot(session) { subflow in
+          pump.remove(subflow)
+          forgetClosing(subflow)
+        }
+        pump.removeSession(session)
+      }
+      // The session shape can already have been reclaimed when this orphan
+      // was its last detached subflow. Removal is idempotent, so the denial
+      // still retires the connection itself in that case.
       pump.remove(entry.connection)
       forgetClosing(entry.connection)
     }
@@ -1485,18 +1547,34 @@ public final class NetWorker {
       "a promoted stream fits the connection-table-sized accept queue")
   }
 
+  /// Move the listener's waiting promotions into fixed pass memory, then
+  /// run `body` for each in accept order. Removing the whole pass-start set
+  /// before transport teardown preserves the boundary exactly when reset
+  /// publication or multipath cleanup mutates pump state.
+  private func withListenerAcceptSnapshot(_ listener: UInt64, _ body: (UInt64) -> Void) {
+    precondition(acceptSnapshot.isEmpty)
+    while let connection = acceptQueue.take(listener: listener) {
+      guard acceptSnapshot.append(connection) else { preconditionFailure() }
+    }
+    while let connection = acceptSnapshot.popFirst() { body(connection) }
+  }
+
   /// A listener that goes away takes the streams nobody accepted with it:
   /// no accept can ever name them, so each is reset (one best-effort RST)
   /// and leaves the pump.
   private func abortUnaccepted(listener: UInt64) {
-    for connection in acceptQueue.takeAll(listener: listener) {
+    withListenerAcceptSnapshot(listener) { connection in
       // A multipath-capable stream already has its session; the session
       // and any joined subflow end with it.
       let session = pump.sessionFor(connection: connection)
-      let subflows = session.map { pump.sessionConnections($0) } ?? [connection]
-      for subflow in subflows {
-        _ = pump.reset(subflow, at: clock, publish: { self.publishEgress($0) })
-        pump.remove(subflow)
+      if let session {
+        withSessionConnectionSnapshot(session) { subflow in
+          _ = pump.reset(subflow, at: clock, publish: { self.publishEgress($0) })
+          pump.remove(subflow)
+        }
+      } else {
+        _ = pump.reset(connection, at: clock, publish: { self.publishEgress($0) })
+        pump.remove(connection)
       }
       if let session { pump.removeSession(session) }
       pump.remove(connection)
@@ -1992,8 +2070,8 @@ public final class NetWorker {
   /// This replaces endpoint-table scans: adoption is an event keyed by the
   /// connection, so unrelated listener/datagram/stream endpoints cost nothing.
   private func adoptPumpSessions() {
-    for connection in pump.drainMultipathAdoptions() {
-      guard let koid = streamEndpointByConnection[connection] else { continue }
+    pump.drainMultipathAdoptions { connection in
+      guard let koid = streamEndpointByConnection[connection] else { return }
       adoptSession(for: koid)
     }
   }
@@ -2085,12 +2163,15 @@ public final class NetWorker {
     if initial == .closeWait { return .established }
     switch initial {
     case .closed, .reset, .timedOut, .none:
-      for id in pump.sessionConnections(session) {
-        if pump.state(of: id) == .established || pump.state(of: id) == .closeWait {
-          return .established
+      var anyLiveSubflow = false
+      pump.forEachSessionConnection(session) { id in
+        if !anyLiveSubflow,
+          pump.state(of: id) == .established || pump.state(of: id) == .closeWait
+        {
+          anyLiveSubflow = true
         }
       }
-      return initial ?? .reset
+      return anyLiveSubflow ? .established : initial ?? .reset
     default:
       return initial
     }
@@ -3099,9 +3180,16 @@ public final class NetWorker {
     let options = endpointOptions(koid)
     let hops = options.hopLimit ?? 64
     let dscp = options.dscp ?? 0
-    let connections = session.map { pump.sessionConnections($0) } ?? [connection]
-    for id in connections {
-      _ = pump.withConnectionAccess(id) { connection in
+    if let session {
+      // `withConnectionAccess` re-arms and can detach a terminal subflow;
+      // copy the pass-start binding list before opening that mutation path.
+      withSessionConnectionSnapshot(session) { id in
+        _ = pump.withConnectionAccess(id) { connection in
+          connection.setPathEmission(hops: hops, dscp: dscp)
+        }
+      }
+    } else {
+      _ = pump.withConnectionAccess(connection) { connection in
         connection.setPathEmission(hops: hops, dscp: dscp)
       }
     }
@@ -3136,10 +3224,30 @@ public final class NetWorker {
     endpointOptions(koid).receiveTimestamps
   }
 
+  /// Retire one orphaned connection and, when it was the final attached
+  /// subflow of an endpoint-destroyed multipath stream, retire that session
+  /// shape as well. Endpoint-owned sessions intentionally survive the loss
+  /// of every subflow so break-before-make can rejoin them; an orphan has no
+  /// endpoint owner which can request that rejoin, so zero remaining
+  /// subflows is its reclamation point.
+  private func removeClosingConnection(_ connection: UInt64, session: UInt64) {
+    pump.remove(connection)
+    forgetClosing(connection)
+    if session != 0, pump.sessionInfo(session)?.subflows == 0 {
+      pump.removeSession(session)
+    }
+  }
+
   private func serviceClosingStreams(at now: UInt64) {
-    // The snapshot is the same pass copy the dictionary form iterated;
+    // The fixed snapshot is the same pass copy the dictionary form iterated;
     // servicing one orphan may remove it from the table being walked.
-    for (connection, deadline, _) in closingSnapshot() {
+    precondition(closingSnapshot.isEmpty)
+    closingStreams.forEach { connection, deadline, application, session in
+      guard closingSnapshot.append(
+        connection: connection, deadline: deadline, application: application, session: session)
+      else { preconditionFailure() }
+    }
+    while let (connection, deadline, _, session) = closingSnapshot.popFirst() {
       guard pump.state(of: connection) != nil else {
         forgetClosing(connection)
         continue
@@ -3147,7 +3255,9 @@ public final class NetWorker {
       // Orphans no longer have write/shutdown owners. Immediate output
       // drain and the write-shut FIN are event-driven inside TCP, so close
       // servicing is the event source until the connection reaches a
-      // terminal state or the Linger deadline aborts it.
+      // terminal state or the Linger deadline aborts it. The tracked session
+      // word survives terminal-service detachment, which is exactly why the
+      // closing record owns it.
       _ = pump.serviceConnection(connection, at: now, publish: { self.publishEgress($0) })
       guard let state = pump.state(of: connection) else {
         forgetClosing(connection)
@@ -3162,13 +3272,11 @@ public final class NetWorker {
       }
       if state != .finWait2, state != .timeWait, deadline != 0, now >= deadline {
         _ = pump.reset(connection, at: now, publish: { self.publishEgress($0) })
-        pump.remove(connection)
-        forgetClosing(connection)
+        removeClosingConnection(connection, session: session)
         continue
       }
       if state == .closed || state == .reset || state == .timedOut {
-        pump.remove(connection)
-        forgetClosing(connection)
+        removeClosingConnection(connection, session: session)
       }
     }
   }
@@ -3618,7 +3726,7 @@ public final class NetWorker {
           // callback. Reinjection copies it into the pump's fixed ring; a
           // full ring is transmit backpressure and leaves the bridge packet
           // queued for a later pass.
-          self.pump.publishLoopback(Array(bytes))
+          self.pump.publishLoopback(PacketBytes(bytes))
         }
       }
       guard pump.loopbackPending else { break }
@@ -3652,7 +3760,7 @@ public final class NetWorker {
     //    pass settles input before anyone observes it. Draining happens even
     //    with no sink installed: transition and invalidation queues are pump
     //    input evidence, not a per-renderer backlog.
-    for object in pump.drainSignalObjects() {
+    pump.drainSignalObjects { object in
       switch object {
       case .connection(let id):
         if let koid = streamEndpointByConnection[id] { markSignalDirty(koid) }
@@ -3664,10 +3772,10 @@ public final class NetWorker {
         markSignalDirty(koid)
       }
     }
-    for transition in pump.drainTransitions() {
-      if let koid = streamEndpointByConnection[transition.id] {
+    pump.drainTransitions { connection, _, _ in
+      if let koid = streamEndpointByConnection[connection] {
         markSignalDirty(koid)
-      } else if let session = pump.sessionFor(connection: transition.id),
+      } else if let session = pump.sessionFor(connection: connection),
         let koid = streamEndpointBySession[session]
       {
         markSignalDirty(koid)

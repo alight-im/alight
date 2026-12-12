@@ -35,9 +35,11 @@ import TarwinReadOnlyFS
 /// client read first. Hard links therefore share one A.5 node identity
 /// through the server qid, symbolic-link targets stay opaque bytes the
 /// volume never resolves, and an extended attribute is published only when
-/// its exact byte count arrived before the clunk. 9P2000.L has no
-/// remove-xattr operation, so removal stays unsupported rather than
-/// emulated by rewriting sibling attributes. Base 9P2000 remains a
+/// every declared byte position arrived before the clunk. Linux xattr semantics are
+/// preserved on the wire: list values are NUL-terminated names, a
+/// zero-length xattrcreate transaction is removal, and an empty stored
+/// value is therefore unrepresentable rather than silently conflated with
+/// removal. Base 9P2000 remains a
 /// truthful fallback: base has no statfs, volume-wide fsync, atomic append,
 /// link, symlink or xattr transaction, so those requests stay unsupported
 /// there. A base same-directory rename is issued as `wstat(name)`, the
@@ -587,7 +589,9 @@ public final class NinePVolume: WritableVolume {
             try client.clunk(createFid)
           } else {
             let opened = try client.lcreate(
-              fid: createFid, name: name, flags: UInt32(NineP.oReadWrite), mode: 0o644)
+              fid: createFid, name: name,
+              flags: UInt32(NineP.oReadWrite) | NinePL.openCreate | NinePL.openExclusive,
+              mode: 0o644)
             qid = opened.qid
             try client.clunk(createFid)
           }
@@ -874,6 +878,7 @@ public final class NinePVolume: WritableVolume {
       let xfid = try allocateFid()
       do {
         let size = try client.xattrwalk(from: source.fid, to: xfid, name: name)
+        guard size <= NinePL.xattrSizeMax else { throw NinePClientError.malformed }
         let value = try readXattrFid(xfid, size: size)
         try client.clunk(xfid)
         return value
@@ -912,12 +917,14 @@ public final class NinePVolume: WritableVolume {
           let count = min(room, value.count - done)
           let piece = Array(value[done..<(done + count)])
           let written = try client.write(fid: xfid, offset: UInt64(done), bytes: piece)
-          guard written != 0 else { throw FsFailure(.io) }
+          guard written != 0, written <= piece.count else { throw FsFailure(.io) }
+          // Staged xattr writes are positioned rather than append authority,
+          // so a short answer can be continued exactly at the next byte.
           done += written
-          if written < piece.count { throw FsFailure(.io) }
         }
         try client.clunk(xfid)
         wrote = true
+        dirtyFiles.insert(id)
       } catch {
         // Clunking an incomplete xattr stream discards it by protocol rule.
         try? client.clunk(xfid)
@@ -945,7 +952,7 @@ public final class NinePVolume: WritableVolume {
         var seen: Set<[UInt8]> = []
         var start = 0
         for index in packed.indices where packed[index] == 0 {
-          guard index > start else { throw NinePClientError.malformed }
+          guard index > start, index - start <= 255 else { throw NinePClientError.malformed }
           let name = Array(packed[start..<index])
           guard seen.insert(name).inserted else { throw NinePClientError.malformed }
           names.append(name)
@@ -975,6 +982,7 @@ public final class NinePVolume: WritableVolume {
         try client.xattrcreate(fid: xfid, name: name, size: 0)
         try client.clunk(xfid)
         wrote = true
+        dirtyFiles.insert(id)
       } catch {
         try? client.clunk(xfid)
         throw error

@@ -908,6 +908,40 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     }
   }
 
+  /// Commit every mapping of the caller's address space inside
+  /// `[base, base + length)`, which is whole pages: what the kernel does
+  /// when it guarantees backing for part of a live address space outside
+  /// the Memory calls. The accounting is `Memory.commit`'s own: the whole
+  /// range is validated before backing changes, holes and no-commit memory
+  /// refuse, and resource exhaustion can leave earlier fragments committed
+  /// exactly as the caller operation can. False on any refusal
+  /// `Memory.commit` answers.
+  public func commitRangeInCaller(base: UInt64, length: UInt64) -> Bool {
+    var words = InlineArray<2, UInt64>(repeating: 0)
+    words[0] = base
+    words[1] = length
+    return withUnsafeBytes(of: &words) {
+      commit($0.assumingMemoryBound(to: UInt64.self), commit: true).status == 0
+    }
+  }
+
+  /// Decommit every mapping of the caller's address space inside
+  /// `[base, base + length)`, which is whole pages: what the kernel does
+  /// when it releases backing of part of a live address space outside the
+  /// Memory calls. The accounting is `Memory.decommit`'s own: the range is
+  /// whole pages, holes and read-only mappings refuse, translations leave
+  /// before backing is released, and a successful operation makes a later
+  /// read fault produce zeroes rather than the released contents. False on
+  /// any refusal `Memory.decommit` answers.
+  public func decommitRangeInCaller(base: UInt64, length: UInt64) -> Bool {
+    var words = InlineArray<2, UInt64>(repeating: 0)
+    words[0] = base
+    words[1] = length
+    return withUnsafeBytes(of: &words) {
+      commit($0.assumingMemoryBound(to: UInt64.self), commit: false).status == 0
+    }
+  }
+
   /// Map `length` whole pages of the already-owned memory object `object`
   /// from byte `objectOffset` into the caller's address space, the kernel's
   /// own mapping of an object no user handle names — the loader placing an

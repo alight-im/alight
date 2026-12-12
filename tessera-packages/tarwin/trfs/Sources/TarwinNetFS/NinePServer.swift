@@ -330,12 +330,14 @@ public final class NinePServer<V: WritableVolume> {
     return Array(image.bytes[start..<end])
   }
 
-  private func open(_ number: UInt32, writeMode: UInt8, truncate: Bool, append: Bool = false) throws
-    -> (NinePQid, UInt32)
-  {
+  private func open(
+    _ number: UInt32, writeMode: UInt8, truncate: Bool, append: Bool = false,
+    requireDirectory: Bool = false
+  ) throws -> (NinePQid, UInt32) {
     var state = try fid(number, opened: false)
     let entry = try self.entry(state.node)
     guard entry.type != .symlink else { throw FsFailure(.invalid) }
+    if requireDirectory, entry.type != .directory { throw LinuxErrno(value: NinePL.enotdir) }
     if entry.type == .directory {
       guard writeMode == NineP.oRead, !truncate else { throw FsFailure(.invalid) }
     } else if truncate {
@@ -513,7 +515,8 @@ public final class NinePServer<V: WritableVolume> {
       guard access != 3 else { throw FsFailure(.invalid) }
       let (qid, unit) = try open(
         NinePWire.readU32(payload, 0), writeMode: access,
-        truncate: flags & 0x200 != 0, append: flags & 0x400 != 0)
+        truncate: flags & NinePL.openTruncate != 0, append: flags & NinePL.openAppend != 0,
+        requireDirectory: flags & NinePL.openDirectory != 0)
       return (.rLOpen, NinePWire.qid(qid) + NinePWire.u32(unit))
 
     case .tCreate:
@@ -537,12 +540,50 @@ public final class NinePServer<V: WritableVolume> {
       let number = NinePWire.readU32(payload, 0)
       let parent = try fid(number, opened: false)
       let (name, afterName) = try string(payload, at: 4)
-      guard payload.count == afterName + 12 else { throw FsFailure(.invalid) }
+      guard payload.count == afterName + 12, Self.validName(name) else { throw FsFailure(.invalid) }
       let flags = NinePWire.readU32(payload, afterName)
-      let (qid, unit) = try create(
-        number, parent: parent, name: name, directory: false,
-        openedMode: UInt8(truncatingIfNeeded: flags & 3), append: flags & 0x400 != 0)
-      return (.rLCreate, NinePWire.qid(qid) + NinePWire.u32(unit))
+      let access = UInt8(truncatingIfNeeded: flags & 3)
+      guard access != 3 else { throw FsFailure(.invalid) }
+
+      // Linux lcreate is open-or-create authority, not exclusively a create:
+      // QEMU forwards the wire flags to host open with O_CREAT. An existing
+      // regular file is opened unless O_EXCL was supplied; O_TRUNC then
+      // applies to that existing object. A created object remains behind even
+      // when O_DIRECTORY makes the open itself fail ENOTDIR, exactly as the
+      // host syscall does. Unknown extension bits carry no host meaning in
+      // QEMU's dotl mapping and are intentionally ignored here.
+      let node: UInt64
+      let created: Bool
+      do {
+        node = try volume.create(parent: parent.node, name: name, directory: false)
+        created = true
+        mutate(node)
+        mutate(parent.node)
+      } catch let failure as FsFailure {
+        guard failure.status == .exists else { throw failure }
+        guard flags & NinePL.openExclusive == 0 else { throw failure }
+        node = try volume.lookup(parent: parent.node, name: name)
+        created = false
+      }
+      let entry = try self.entry(node)
+      if entry.type == .directory { throw LinuxErrno(value: NinePL.eisdir) }
+      guard entry.type == .file else { throw FsFailure(.invalid) }
+      if flags & NinePL.openDirectory != 0 { throw LinuxErrno(value: NinePL.enotdir) }
+
+      let original = fids[number]
+      var links = parent.links
+      links.append(FidLink(node: node, parent: parent.node, name: name))
+      fids[number] = Fid(links: links)
+      do {
+        let (qid, unit) = try open(
+          number, writeMode: access,
+          truncate: !created && flags & NinePL.openTruncate != 0,
+          append: flags & NinePL.openAppend != 0)
+        return (.rLCreate, NinePWire.qid(qid) + NinePWire.u32(unit))
+      } catch {
+        if let original { fids[number] = original } else { fids.removeValue(forKey: number) }
+        throw error
+      }
 
     case .tMkdir:
       guard payload.count >= 10, dialect == .linux else { throw FsFailure(.invalid) }
@@ -567,6 +608,26 @@ public final class NinePServer<V: WritableVolume> {
       mutate(node)
       mutate(parent.node)
       return (.rSymlink, NinePWire.qid(qid(node, type: .symlink)))
+
+    case .tMknod:
+      guard payload.count >= 10, dialect == .linux else { throw FsFailure(.invalid) }
+      let parent = try fid(NinePWire.readU32(payload, 0), opened: false)
+      let (name, afterName) = try string(payload, at: 4)
+      guard payload.count == afterName + 16, Self.validName(name) else { throw FsFailure(.invalid) }
+      let mode = NinePWire.readU32(payload, afterName)
+      // A.5 has regular files, directories and symlinks but no device,
+      // socket or FIFO node representation. A regular-file mknod is exact;
+      // other host node types are unsupported rather than silently becoming
+      // files. Missing type bits are malformed input rather than a feature.
+      switch mode & NinePL.typeMask {
+      case NinePL.typeRegular: break
+      case 0: throw FsFailure(.invalid)
+      default: throw FsFailure(.unsupported)
+      }
+      let node = try volume.create(parent: parent.node, name: name, directory: false)
+      mutate(node)
+      mutate(parent.node)
+      return (.rMknod, NinePWire.qid(qid(node, type: .file)))
 
     case .tReadlink:
       guard payload.count == 4, dialect == .linux else { throw FsFailure(.invalid) }
@@ -631,24 +692,29 @@ public final class NinePServer<V: WritableVolume> {
       guard payload.count == 16 + count else { throw FsFailure(.invalid) }
       guard var state = fids[number] else { throw FsFailure(.io) }
       let bytes = Array(payload[16...])
+      let written: Int
       switch state.use {
       case .xattrWrite(let name, let size, let flags, var existing, var covered):
         // The staged fid is a bounded byte array, not an append-only pipe:
-        // ordinary positioned writes may arrive out of order and holes are
-        // zero bytes. Track exact byte coverage rather than a write count so
+        // ordinary positioned writes may arrive out of order; skipped holes
+        // are zero-filled in the staging buffer but are not supplied bytes.
+        // Writes inside the array but crossing its end are truncated exactly
+        // as QEMU's xattr write does; only an offset wholly beyond the end
+        // is ENOSPC. Track exact byte coverage rather than a write count so
         // overlapping writes cannot make unsent bytes look supplied.
-        guard offset <= size, UInt64(count) <= size - offset, offset <= UInt64(Int.max)
-        else { throw FsFailure(.invalid) }
+        guard offset <= size else { throw FsFailure(.noSpace) }
         let start = Int(offset)
-        let end = start + count
+        let accepted = min(count, Int(size - offset))
+        let end = start + accepted
         if existing.count < end {
           existing += [UInt8](repeating: 0, count: end - existing.count)
         }
-        existing.replaceSubrange(start..<end, with: bytes)
+        existing.replaceSubrange(start..<end, with: bytes[..<accepted])
         for index in start..<end { covered.insert(index) }
         state.use = .xattrWrite(
           name: name, size: size, flags: flags, bytes: existing, covered: covered)
         fids[number] = state
+        written = accepted
       case .xattrRead:
         throw FsFailure(.invalid)
       case .object:
@@ -660,8 +726,9 @@ public final class NinePServer<V: WritableVolume> {
           throw FsFailure(.noSpace)
         }
         mutate(state.node)
+        written = count
       }
-      return (.rWrite, NinePWire.u32(UInt32(count)))
+      return (.rWrite, NinePWire.u32(UInt32(written)))
 
     case .tClunk:
       guard payload.count == 4 else { throw FsFailure(.invalid) }
@@ -669,8 +736,8 @@ public final class NinePServer<V: WritableVolume> {
       guard let state = fids.removeValue(forKey: number) else { throw FsFailure(.io) }
       if case .xattrWrite(let name, let size, let flags, let bytes, let covered) = state.use {
         // Linux xattrcreate staging commits only when exactly the declared
-        // byte positions were covered before clunk. A short stream is invalid rather
-        // than a silently discarded transaction because the client uses the
+        // byte positions were covered before clunk. A short stream is invalid
+        // rather than a silently discarded transaction because the client uses the
         // clunk reply as the operation result. A declared length of zero is
         // removexattr: the wire has no value-present bit, so an empty-value
         // set cannot be represented through 9P2000.L.
@@ -847,6 +914,37 @@ public final class NinePServer<V: WritableVolume> {
       _ = try fid(NinePWire.readU32(payload, 0))
       try volume.sync()
       return (.rFsync, [])
+
+    case .tLock:
+      guard payload.count >= 31, dialect == .linux else { throw FsFailure(.invalid) }
+      let state = try fid(NinePWire.readU32(payload, 0))
+      let flags = NinePWire.readU32(payload, 5)
+      let (_, end) = try string(payload, at: 29)
+      guard end == payload.count, flags & ~NinePL.lockFlagBlock == 0 else {
+        throw FsFailure(.invalid)
+      }
+      // QEMU deliberately answers success here: the Linux client VFS owns
+      // lock conflict and merge state for its mount, while this synchronous
+      // server has exactly one client connection. The operation still requires
+      // a valid opened fid, preserving EBADF authority rather than accepting
+      // locks on bare object references.
+      guard state.opened else { throw LinuxErrno(value: NinePL.ebadf) }
+      _ = try self.entry(state.node)
+      return (.rLock, [NinePL.lockSuccess])
+
+    case .tGetlock:
+      guard payload.count >= 27, dialect == .linux else { throw FsFailure(.invalid) }
+      let state = try fid(NinePWire.readU32(payload, 0))
+      let start = NinePWire.readU64(payload, 5)
+      let length = NinePWire.readU64(payload, 13)
+      let processID = NinePWire.readU32(payload, 21)
+      let (clientID, end) = try string(payload, at: 25)
+      guard end == payload.count else { throw FsFailure(.invalid) }
+      guard state.opened else { throw LinuxErrno(value: NinePL.ebadf) }
+      _ = try self.entry(state.node)
+      var answer = [NinePL.lockTypeUnlocked] + NinePWire.u64(start) + NinePWire.u64(length)
+      answer += NinePWire.u32(processID) + (try NinePWire.string(clientID))
+      return (.rGetlock, answer)
 
     case .tXattrWalk:
       guard payload.count >= 10, dialect == .linux else { throw FsFailure(.invalid) }

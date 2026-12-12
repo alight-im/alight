@@ -185,7 +185,9 @@ public struct KMetalExecutionLane {
   /// The caller therefore commits first and keeps ownership of a refused
   /// committed buffer. A nonzero returned ticket means the engine and lane
   /// both took ownership. `serial`, timeline admission and command validation
-  /// have exactly the meanings of ``KMetalExecutionEngine/submit``.
+  /// have exactly the meanings of ``KMetalExecutionEngine/submit``. This
+  /// overload is for timeline objects whose owner keeps lifetime outside the
+  /// executor; use the full overload when admission itself must pin them.
   public func submit(
     queue: KMetalCommandQueue,
     serial: UInt64,
@@ -199,6 +201,32 @@ public struct KMetalExecutionLane {
     admitTimeline: (KMetalTimelinePoint, KMetalExecutionTimelineUse, KMetalCommandQueueDescription) -> Bool,
     validateCommand: (KMetalRecordedCommand, KMetalCommandQueueDescription) -> Bool
   ) -> UInt64? {
+    submit(
+      queue: queue, serial: serial, buffer: buffer, timelineOperations: operations,
+      schedule: schedule, context: context, engine: &engine, queues: &queues,
+      realtimeAuthority: realtimeAuthority, admitTimeline: admitTimeline,
+      validateCommand: validateCommand,
+      beginTimelineUse: { _ in true }, endTimelineUse: { _ in })
+  }
+
+  /// Admit through the lane and pin every timeline object operation storage
+  /// will continue to name. The callbacks have the exact rollback and
+  /// retirement contract of ``KMetalExecutionEngine/submit``.
+  public func submit(
+    queue: KMetalCommandQueue,
+    serial: UInt64,
+    buffer: UnsafeMutablePointer<KMetalCommandBuffer>,
+    timelineOperations operations: UnsafeBufferPointer<KMetalTimelineOperation>,
+    schedule: KMetalExecutionSchedule?,
+    context: borrowing KMetalContext,
+    engine: inout KMetalExecutionEngine,
+    queues: inout KMetalCommandQueueTable,
+    realtimeAuthority: Bool,
+    admitTimeline: (KMetalTimelinePoint, KMetalExecutionTimelineUse, KMetalCommandQueueDescription) -> Bool,
+    validateCommand: (KMetalRecordedCommand, KMetalCommandQueueDescription) -> Bool,
+    beginTimelineUse: (UInt64) -> Bool,
+    endTimelineUse: (UInt64) -> Void
+  ) -> UInt64? {
     guard slots.count == engine.laneSubmissionCapacity,
       signals.count == engine.laneTimelineOperationCapacity,
       let position = engine.laneNextSubmissionIndex,
@@ -209,7 +237,8 @@ public struct KMetalExecutionLane {
         queue: queue, serial: serial, buffer: &buffer.pointee,
         timelineOperations: operations, schedule: schedule, context: context,
         queues: &queues, realtimeAuthority: realtimeAuthority,
-        admitTimeline: admitTimeline, validateCommand: validateCommand)
+        admitTimeline: admitTimeline, validateCommand: validateCommand,
+        beginTimelineUse: beginTimelineUse, endTimelineUse: endTimelineUse)
     else { return nil }
     slots[position].live = true
     slots[position].ticket = ticket
@@ -456,17 +485,34 @@ public struct KMetalExecutionLane {
   /// its exact buffer finish has completed, so an engine slot cannot be reused
   /// while object memory is still drain-gated by the execution lease. The
   /// caller's proof is not polled for malformed, live or unfinished tickets.
+  /// This overload is for timeline objects whose owner keeps lifetime outside
+  /// the executor.
   public func retire(
     _ ticket: UInt64,
     engine: inout KMetalExecutionEngine,
     referencesDrained: () -> Bool
+  ) -> Bool {
+    retire(
+      ticket, engine: &engine, referencesDrained: referencesDrained,
+      endTimelineUse: { _ in })
+  }
+
+  /// Retire through the lane with the exact inverse of the admission pin.
+  /// `endTimelineUse` runs only after the engine's positive drain proof
+  /// succeeds.
+  public func retire(
+    _ ticket: UInt64,
+    engine: inout KMetalExecutionEngine,
+    referencesDrained: () -> Bool,
+    endTimelineUse: (UInt64) -> Void
   ) -> Bool {
     guard slots.count == engine.laneSubmissionCapacity,
       let index = engine.laneIndex(of: ticket),
       index >= 0, index < slots.count,
       slots[index].live, slots[index].ticket == ticket,
       slots[index].finished,
-      engine.retire(ticket, referencesDrained: referencesDrained)
+      engine.retire(
+        ticket, referencesDrained: referencesDrained, endTimelineUse: endTimelineUse)
     else { return false }
     slots[index] = KMetalExecutionLaneSlot()
     return true

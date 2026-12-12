@@ -43,8 +43,8 @@ final class DirectCachePolicyTests: XCTestCase {
     pages: UInt64, at address: UInt64
   ) -> UInt64? {
     guard let map = client.process.pointee.initialMap else { return nil }
-    _ = client.memory.call(
-      TarwinCall.memoryReserve, [pages * Host.pageSize, Host.pageSize, address])
+    _ = host.memory.pointee.reserveRange(
+      base: address, size: pages * Host.pageSize, in: map)
     let placed: UInt64?? = KernelMemorySpace<HostLock>.mapObject(
       UnsafePointer(host.memory),
       object: object, offset: 0, size: pages * Host.pageSize,

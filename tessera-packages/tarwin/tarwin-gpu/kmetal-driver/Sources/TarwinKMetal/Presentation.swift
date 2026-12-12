@@ -23,10 +23,14 @@ public enum KMetalBackendSubmission: Equatable {
 
 public enum KMetalBackendEvent: Equatable {
   case none
-  /// The GPU finished exactly this work.
+  /// The GPU finished exactly this work. Serials are the nonzero values
+  /// acceptance returned; zero is corrupt transport, never completion
+  /// evidence for the lane owner's never-submitted marker.
   case rendered(serial: UInt64)
-  /// The compositor finished with exactly this frame.
+  /// The compositor finished with exactly this frame, with the same nonzero
+  /// serial rule as GPU completion.
   case released(serial: UInt64)
+  /// Exactly this nonzero submitted serial failed.
   case failed(serial: UInt64)
   /// The completion path is corrupt; nothing more will arrive.
   case fault
@@ -242,6 +246,9 @@ public enum KMetalTimelineRefusal: Equatable {
   /// Every timeline operation slot of the queue is in use; nothing was
   /// recorded.
   case capacityFull
+  /// The timeline object could not be pinned for the operation; nothing was
+  /// recorded.
+  case unavailableTimeline
 }
 
 /// A serial presentation queue for one drawable (Tarwin.md sections 22.8 and 22.9). One frame is in flight at a time: it is the client's until
@@ -382,6 +389,18 @@ public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copy
       process: process, epoch: epoch, now: now, deadline: deadline, source: backendSource)
     {
     case .accepted(let serial):
+      // Serial zero is not completion evidence: it is the lane owner's
+      // never-submitted marker. A backend that nevertheless answers it is
+      // reporting corrupt transport, exactly as an explicit fault does.
+      guard serial != 0 else {
+        frame = KMetalFrame(serial: 0, signalValue: point, deadline: deadline)
+        source = texture
+        fail(point)
+        backend.revoke()
+        flight = .failed
+        lost = true
+        return .refused(.queueLost)
+      }
       let submitted = KMetalFrame(serial: serial, signalValue: point, deadline: deadline)
       frame = submitted
       source = texture
@@ -408,13 +427,20 @@ public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copy
   /// own objects before recording it; the queue orders exactly what it is
   /// given. Answers nil once recorded.
   private mutating func recordTimelineOperation(
-    _ operation: KMetalTimelineOperation, context: borrowing KMetalContext
+    _ operation: KMetalTimelineOperation, context: borrowing KMetalContext,
+    beginTimelineUse: (UInt64) -> Bool
   ) -> KMetalTimelineRefusal? {
     guard context.process == process, context.id == self.context, context.epoch == epoch
     else { return .wrongContext }
     guard context.acceptsWork else { return .contextLost }
     guard !lost else { return .queueLost }
     guard operationCount < Self.timelineOperationLimit else { return .capacityFull }
+    let timeline: UInt64
+    switch operation {
+    case .wait(let point): timeline = point.timeline
+    case .signal(let point): timeline = point.timeline
+    }
+    guard beginTimelineUse(timeline) else { return .unavailableTimeline }
     timelineOperations[operationCount] = operation
     operationCount += 1
     return nil
@@ -423,22 +449,53 @@ public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copy
   /// Order the queue to wait: work submitted after this operation executes
   /// only once `point`'s timeline has reached its value (Tarwin.md
   /// section 22.9 rule 1). Recording never moves any timeline.
+  ///
+  /// This overload is only for a composition whose timeline identities are
+  /// not destructible objects. Shared-event objects must use the full
+  /// overload so the operation pins its object exactly.
   public mutating func wait(
     on point: KMetalTimelinePoint, context: borrowing KMetalContext
   ) -> KMetalTimelineRefusal? {
-    recordTimelineOperation(.wait(point), context: context)
+    recordTimelineOperation(.wait(point), context: context, beginTimelineUse: { _ in true })
+  }
+
+  /// Order the queue to wait and pin the object its timeline names. The pin
+  /// ends exactly once when the operation passes in ``service`` or when the
+  /// queue loss path drops it; the matching service, poll and epoch
+  /// overloads must receive the same object's `endTimelineUse` operation.
+  public mutating func wait(
+    on point: KMetalTimelinePoint, context: borrowing KMetalContext,
+    beginTimelineUse: (UInt64) -> Bool
+  ) -> KMetalTimelineRefusal? {
+    recordTimelineOperation(.wait(point), context: context, beginTimelineUse: beginTimelineUse)
   }
 
   /// Order the queue to signal `point`'s timeline when every frame and
   /// operation submitted before it has completed. The signal itself is
   /// delivered through `service`; recording never moves any timeline.
+  ///
+  /// This overload is only for a composition whose timeline identities are
+  /// not destructible objects. Shared-event objects must use the full
+  /// overload so the operation pins its object exactly.
   public mutating func signal(
     _ point: KMetalTimelinePoint, context: borrowing KMetalContext
   ) -> KMetalTimelineRefusal? {
-    recordTimelineOperation(.signal(point), context: context)
+    recordTimelineOperation(.signal(point), context: context, beginTimelineUse: { _ in true })
   }
 
-  private mutating func popTimelineOperation() {
+  /// Order the queue to signal and pin the object its timeline names. The
+  /// pin ends exactly once when the operation is delivered in ``service`` or
+  /// when the queue loss path drops it; the matching service, poll and epoch
+  /// overloads must receive the same object's `endTimelineUse` operation.
+  public mutating func signal(
+    _ point: KMetalTimelinePoint, context: borrowing KMetalContext,
+    beginTimelineUse: (UInt64) -> Bool
+  ) -> KMetalTimelineRefusal? {
+    recordTimelineOperation(.signal(point), context: context, beginTimelineUse: beginTimelineUse)
+  }
+
+  private mutating func popTimelineOperation(endTimelineUse: (UInt64) -> Void) {
+    let operation = timelineOperations[0]
     var index = 0
     while index + 1 < operationCount {
       timelineOperations[index] = timelineOperations[index + 1]
@@ -447,6 +504,26 @@ public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copy
     operationCount -= 1
     timelineOperations[operationCount] = nil
     if preFrameOperations > 0 { preFrameOperations -= 1 }
+    switch operation {
+    case .wait(let point), .signal(let point): endTimelineUse(point.timeline)
+    case nil: break
+    }
+  }
+
+  /// Drop every unexecuted operation without delivering it. Queue loss is
+  /// the only such path. Each pin ends after the operation storage that
+  /// named it is gone, and no operation is ever delivered later.
+  private mutating func dropTimelineOperations(endTimelineUse: (UInt64) -> Void) {
+    while operationCount > 0 {
+      operationCount -= 1
+      let operation = timelineOperations[operationCount]
+      timelineOperations[operationCount] = nil
+      switch operation {
+      case .wait(let point), .signal(let point): endTimelineUse(point.timeline)
+      case nil: break
+      }
+    }
+    preFrameOperations = 0
   }
 
   /// Run the queue's ordered timeline operations and publish a frame their
@@ -469,6 +546,22 @@ public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copy
     textures: inout KMetalTextureTable,
     reached: (KMetalTimelinePoint) -> Bool,
     signal deliver: (KMetalTimelinePoint) -> Void
+  ) -> KMetalPresentationEvent {
+    service(
+      now: now, textures: &textures, reached: reached, signal: deliver,
+      endTimelineUse: { _ in })
+  }
+
+  /// Service ordered operations whose identities are destructible timeline
+  /// objects. `endTimelineUse` runs exactly once for every operation that
+  /// passes here; operations the queue later drops through loss end in the
+  /// matching loss path instead, never in both.
+  public mutating func service(
+    now: UInt64,
+    textures: inout KMetalTextureTable,
+    reached: (KMetalTimelinePoint) -> Bool,
+    signal deliver: (KMetalTimelinePoint) -> Void,
+    endTimelineUse: (UInt64) -> Void
   ) -> KMetalPresentationEvent {
     guard !lost else { return .none }
     if flight == .waiting, let current = frame, now >= current.deadline {
@@ -493,10 +586,10 @@ public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copy
       switch head {
       case .wait(let point):
         guard reached(point) else { break operationLoop }
-        popTimelineOperation()
+        popTimelineOperation(endTimelineUse: endTimelineUse)
       case .signal(let point):
         deliver(point)
-        popTimelineOperation()
+        popTimelineOperation(endTimelineUse: endTimelineUse)
       }
     }
     guard flight == .waiting, preFrameOperations == 0, let current = frame,
@@ -522,6 +615,17 @@ public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copy
       source: backendSource)
     {
     case .accepted(let serial):
+      // As at synchronous publication, zero is the never-submitted marker
+      // and can never become honest completion evidence.
+      guard serial != 0 else {
+        fail(current.signalValue)
+        backend.revoke()
+        dropTimelineOperations(endTimelineUse: endTimelineUse)
+        pendingProtectionLevel = nil
+        flight = .failed
+        lost = true
+        return .failed(current)
+      }
       let published = KMetalFrame(
         serial: serial, signalValue: current.signalValue, deadline: current.deadline)
       frame = published
@@ -536,6 +640,7 @@ public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copy
       return .none
     case .fault:
       fail(current.signalValue)
+      dropTimelineOperations(endTimelineUse: endTimelineUse)
       pendingProtectionLevel = nil
       flight = .failed
       lost = true
@@ -556,15 +661,16 @@ public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copy
     if event.fail(point) { backend.eventAdvanced(to: point) }
   }
 
-  private mutating func lose(_ textures: inout KMetalTextureTable) -> KMetalPresentationEvent {
+  private mutating func lose(
+    _ textures: inout KMetalTextureTable, endTimelineUse: (UInt64) -> Void
+  ) -> KMetalPresentationEvent {
     lost = true
     backend.revoke()
     // Ordered timeline operations die with the queue: no waiter on this
     // queue's own timeline is left indeterminate, because the frame's point
     // fails below, and a timeline the queue was going to signal simply
     // never advances from this queue, exactly as work that never completed.
-    operationCount = 0
-    preFrameOperations = 0
+    dropTimelineOperations(endTimelineUse: endTimelineUse)
     pendingSource = nil
     pendingProtectionLevel = nil
     guard let current = frame, flight == .onGpu || flight == .waiting else {
@@ -581,41 +687,61 @@ public struct KMetalPresentationQueue<Backend: KMetalPresentationBackend & ~Copy
   public mutating func poll(
     now: UInt64, textures: inout KMetalTextureTable
   ) -> KMetalPresentationEvent {
+    poll(now: now, textures: &textures, endTimelineUse: { _ in })
+  }
+
+  /// Take at most one completion for a queue whose timeline operations pin
+  /// destructible objects. If this completion loses the queue, every
+  /// unexecuted operation's pin ends exactly once here.
+  public mutating func poll(
+    now: UInt64, textures: inout KMetalTextureTable,
+    endTimelineUse: (UInt64) -> Void
+  ) -> KMetalPresentationEvent {
     guard !lost else { return .none }
     switch backend.poll() {
     case .none: return .none
     case .rendered(let serial):
-      guard let current = frame, flight == .onGpu, serial == current.serial,
+      guard let current = frame, flight == .onGpu, serial != 0, serial == current.serial,
         complete(current.signalValue)
-      else { return lose(&textures) }
+      else { return lose(&textures, endTimelineUse: endTimelineUse) }
       // The copy from the source finished on the GPU with this completion.
       if let texture = source { textures.release(texture) }
       source = nil
       flight = .withCompositor
       return .gpuCompleted(current, late: now > current.deadline)
     case .released(let serial):
-      guard let current = frame, flight == .withCompositor, serial == current.serial
-      else { return lose(&textures) }
+      guard let current = frame, flight == .withCompositor, serial != 0, serial == current.serial
+      else { return lose(&textures, endTimelineUse: endTimelineUse) }
       frame = nil
       flight = .idle
       return .released(current)
     case .failed(let serial):
-      guard let current = frame, flight != .idle, flight != .failed, serial == current.serial
-      else { return lose(&textures) }
+      guard let current = frame, flight != .idle, flight != .failed,
+        serial != 0, serial == current.serial
+      else { return lose(&textures, endTimelineUse: endTimelineUse) }
       lost = true
       backend.revoke()
-      if flight == .onGpu { fail(current.signalValue) }
+      dropTimelineOperations(endTimelineUse: endTimelineUse)
+      fail(current.signalValue)
       flight = .failed
       return .failed(current)
-    case .fault: return lose(&textures)
+    case .fault: return lose(&textures, endTimelineUse: endTimelineUse)
     }
   }
 
   /// The context's epoch ended. The frame in flight fails on its timeline
   /// and the queue is lost; nothing is reused until `retire`.
   public mutating func epochEnded(textures: inout KMetalTextureTable) -> KMetalPresentationEvent {
+    epochEnded(textures: &textures, endTimelineUse: { _ in })
+  }
+
+  /// End the epoch of a queue whose timeline operations pin destructible
+  /// objects. Every unexecuted operation's pin ends exactly once here.
+  public mutating func epochEnded(
+    textures: inout KMetalTextureTable, endTimelineUse: (UInt64) -> Void
+  ) -> KMetalPresentationEvent {
     guard !lost else { return .none }
-    return lose(&textures)
+    return lose(&textures, endTimelineUse: endTimelineUse)
   }
 
   /// Give up a lost queue's outstanding frame once GPU work, CPU mappings

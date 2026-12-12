@@ -89,6 +89,29 @@ public final class NetPump {
   /// plus listener capacity is the exact worst simultaneous arming count.
   private let timerStore: TimerHeapStore
   private let timers: TimerHeap
+  /// Timer-pass snapshot memory in the same exact object geometry as the
+  /// registry itself (decision NET-175). Servicing one initially due object
+  /// can arm its immediate retry; keeping the pass snapshot in fixed owner
+  /// memory makes that retry boundary exact without a pass allocation.
+  private let objectSnapshotStore: PumpObjectListStore
+  private let timerDueObjects: PumpObjectList
+  /// Egress-retry and subflow-service pass snapshots in fixed owner memory
+  /// (decision NET-175). Service mutates the indexed state being walked, so
+  /// each pass first snapshot exactly the live objects it may service. The
+  /// retry list is bounded by connection-table geometry and the subflow list
+  /// by the pipe's fixed subflow geometry.
+  private let egressRetryObjectStore: PumpObjectListStore
+  private let egressRetryObjects: PumpObjectList
+  private let subflowServiceObjectStore: PumpObjectListStore
+  private let subflowServiceObjects: PumpObjectList
+  /// Session-service pass snapshot in exact session-table geometry
+  /// (decision NET-175). Servicing one session re-arms its subflows after
+  /// the session borrow, and that re-arm can adopt a newly established
+  /// multipath connection — inserting another session object. The pass
+  /// therefore walks pass-start ids from fixed memory rather than visiting
+  /// the object table while service mutates it.
+  private let sessionServiceObjectStore: PumpObjectListStore
+  private let sessionServiceObjects: PumpObjectList
   /// Per-connection/listener departure pacing in the same exact object
   /// geometry as the timer registry (decision NET-155). UDP and ICMP flow
   /// keys are endpoint-addressed rather than object ids and remain separate.
@@ -97,7 +120,8 @@ public final class NetPump {
   /// Last-reported state per connection, for transition notification.
   /// Endpoint completions (§15 connect/accept) and waitAsync signals are
   /// composition's rendering of these transitions.
-  private var states: TcpStateMap
+  private let stateStore: TcpStateTableStore
+  private let states: TcpStateTable
   /// Ordered transition backlog in fixed owner memory (decision NET-147).
   /// Composition's drain still returns hosted arrays at the API boundary;
   /// the pump's own backlog can no longer grow with repeated input and timer
@@ -192,6 +216,12 @@ public final class NetPump {
   private let membershipStore: PumpMembershipStore
   private let membershipV4: GroupMembershipSet
   private let membershipV6: GroupMembershipSet
+  /// Interfaces found idle while membership service is walking one family
+  /// (decision NET-175). Releasing inside the walk would mutate the index
+  /// being visited; the fixed snapshot's capacity is exactly the measured
+  /// interface geometry of that family set.
+  private let membershipIdleStore: PumpObjectListStore
+  private let membershipIdleInterfaces: PumpObjectList
   /// Uniform value in [0, bound) for query-response delays (RFC 2236 §3,
   /// RFC 2710 §4). Composition installs its entropy source; the default
   /// spreads responses without one.
@@ -396,12 +426,27 @@ public final class NetPump {
   private let sessionKeyStore: PumpSessionKeyStore
   private let sessionKeyChains: PumpSessionKeys
 
-  /// Indexed candidates for one immutable MP_JOIN key pair. Internal so the
-  /// adoption path and its scale benchmark exercise the same lookup.
-  func sessionIds(forJoinKeys localKey: UInt64, peerKey: UInt64) -> [UInt64] {
-    var ids: [UInt64] = []
-    sessionKeyChains.forEach(localKey: localKey, peerKey: peerKey) { ids.append($0) }
-    return ids
+  /// Number of indexed candidates for one immutable MP_JOIN key pair.
+  /// Internal so the scale benchmark exercises the same lookup as adoption
+  /// without allocating a candidate array merely to count it.
+  func sessionIdCount(forJoinKeys localKey: UInt64, peerKey: UInt64) -> Int {
+    var count = 0
+    sessionKeyChains.forEach(localKey: localKey, peerKey: peerKey) { _ in count += 1 }
+    return count
+  }
+
+  /// First live session indexed for one immutable MP_JOIN key pair, or nil
+  /// when no such session exists. Key registration is session-table exact,
+  /// so missing objects cannot occur in a correct pump; checking them here
+  /// keeps this helper honest if owner memory is misused. The collision
+  /// chain is bounded by session geometry and remains the lookup itself —
+  /// adoption does not materialize it.
+  private func firstLiveSessionId(forJoinKeys localKey: UInt64, peerKey: UInt64) -> UInt64? {
+    var first: UInt64?
+    sessionKeyChains.forEach(localKey: localKey, peerKey: peerKey) { id in
+      if first == nil, withSession(id, { _ in true }) == true { first = id }
+    }
+    return first
   }
 
   /// Mutating or reading access to one fixed session slot, flattened so an
@@ -524,7 +569,10 @@ public final class NetPump {
     table = ConnectionTable(
       capacity: capacity, key: demuxKey, receiveBytes: connectionReceiveBytes,
       scratchBytes: connectionScratchBytes)
-    states = TcpStateMap(capacity: capacity)
+    guard let stateStore = TcpStateTableStore(capacity: capacity)
+    else { preconditionFailure("connection-state memory does not format") }
+    self.stateStore = stateStore
+    states = stateStore.table
     guard let transitionStore = TcpTransitionLogStore(connections: capacity)
     else { preconditionFailure("pump transition memory does not format") }
     self.transitionStore = transitionStore
@@ -541,6 +589,10 @@ public final class NetPump {
     self.membershipStore = membershipStore
     membershipV4 = membershipStore.set(for: .v4)
     membershipV6 = membershipStore.set(for: .v6)
+    guard let membershipIdleStore = PumpObjectListStore(capacity: membershipInterfaceCapacity)
+    else { preconditionFailure("pump multicast service memory does not format") }
+    self.membershipIdleStore = membershipIdleStore
+    membershipIdleInterfaces = membershipIdleStore.list
     guard let loopbackStore = LoopbackQueueStore(
       packets: loopbackPackets, byteCapacity: loopbackBytes)
     else { preconditionFailure("loopback reinjection memory does not format") }
@@ -579,10 +631,22 @@ public final class NetPump {
     rawMailboxObjects = rawMailboxObjectStore.table
     let (objectCapacity, objectCapacityOverflow) = capacity.addingReportingOverflow(listenerCapacity)
     guard !objectCapacityOverflow, let timerStore = TimerHeapStore(capacity: objectCapacity),
+      let objectSnapshotStore = PumpObjectListStore(capacity: objectCapacity),
+      let egressRetryObjectStore = PumpObjectListStore(capacity: capacity),
+      let subflowServiceObjectStore = PumpObjectListStore(capacity: MpSubflowBindings.capacity),
+      let sessionServiceObjectStore = PumpObjectListStore(capacity: sessionCapacity),
       let pacerStore = FlowPacerTableStore(capacity: objectCapacity)
     else { preconditionFailure("pump object-service memory does not format") }
     self.timerStore = timerStore
     timers = timerStore.heap
+    self.objectSnapshotStore = objectSnapshotStore
+    timerDueObjects = objectSnapshotStore.list
+    self.egressRetryObjectStore = egressRetryObjectStore
+    egressRetryObjects = egressRetryObjectStore.list
+    self.subflowServiceObjectStore = subflowServiceObjectStore
+    subflowServiceObjects = subflowServiceObjectStore.list
+    self.sessionServiceObjectStore = sessionServiceObjectStore
+    sessionServiceObjects = sessionServiceObjectStore.list
     self.pacerStore = pacerStore
     pacers = pacerStore.table
     guard let flowPacerStore = FlowPacerTableStore(capacity: pacingFlowCapacity)
@@ -639,7 +703,9 @@ public final class NetPump {
     guard let id = table.insert(consume connection) else { return nil }
     ensurePacer(id)
     if background { trafficMarks.insert(id) }
-    if let state = table.withConnection(id, { $0.state }) { states.upsert(id, state) }
+    if let state = table.withConnection(id, { $0.state }) {
+      precondition(states.upsert(id, state), "connection states fit the connection table they mirror")
+    }
     rearm(id)
     return id
   }
@@ -737,7 +803,7 @@ public final class NetPump {
       precondition(
         transitions.append(id: id, from: previous, to: current),
         "transition backlog exceeds the acyclic TCP state-machine bound")
-      states.upsert(id, current)
+      precondition(states.upsert(id, current), "connection states fit the connection table they mirror")
       if current == .established, automaticSessions { adoptMultipath(connectionId: id) }
     } else if state?.tcpState == .established, automaticSessions,
       table.withConnection(id, { !$0.multipathIsPassive && $0.multipathJoinSessionKeys != nil }) == true
@@ -789,9 +855,11 @@ public final class NetPump {
   @discardableResult
   public func serviceEgressRetry(at now: UInt64, publish: (NetEgress) -> Bool) -> Int {
     var serviced = 0
-    var retryIds: [UInt64] = []
-    connectionTables.egressRetries.forEach { retryIds.append($0) }
-    for id in retryIds {
+    precondition(egressRetryObjects.isEmpty)
+    connectionTables.egressRetries.forEach {
+      guard egressRetryObjects.append($0) else { preconditionFailure() }
+    }
+    while let id = egressRetryObjects.popFirst() {
       guard pump(id, at: now, publish: publish) || table.withConnection(id, { _ in true }) != nil else { continue }
       serviced += 1
     }
@@ -807,30 +875,56 @@ public final class NetPump {
     return min(transport, membership)
   }
 
+  /// Drain pending state transitions in order without materializing them.
+  /// The closure runs at the pass boundary and must not mutate the pump.
+  func drainTransitions(_ body: (UInt64, TcpState, TcpState) -> Void) {
+    while let transition = transitions.popFirst() {
+      body(transition.id, transition.from, transition.to)
+    }
+  }
+
   /// Drain pending state transitions in order. Composition renders these as
   /// endpoint completions: connect completing (.synSent → .established or
   /// .reset/.timedOut), peer close (.established → .closeWait) and so on.
+  /// The collection remains the hosted custody surface; worker service uses
+  /// the closure drain.
   public func drainTransitions() -> [(id: UInt64, from: TcpState, to: TcpState)] {
     var out: [(id: UInt64, from: TcpState, to: TcpState)] = []
-    while let transition = transitions.popFirst() { out.append(transition) }
+    drainTransitions { id, from, to in out.append((id: id, from: from, to: to)) }
     return out
+  }
+
+  /// Drain endpoint-readiness invalidations without materializing them.
+  /// Ordering is not semantic — the worker recomputes current bits after
+  /// the serialized pass. The closure must not mutate the pump's signals.
+  func drainSignalObjects(_ body: (PumpSignalObject) -> Void) {
+    signalObjects.drain(body)
   }
 
   /// Drain endpoint-readiness invalidations. Ordering is not semantic — the
   /// worker recomputes current bits after the serialized pass — so returning
-  /// the set directly avoids a second ordering structure.
+  /// the set directly avoids a second ordering structure. The collection
+  /// remains the hosted custody surface.
   public func drainSignalObjects() -> Set<PumpSignalObject> {
     signalObjects.drain()
+  }
+
+  /// Drain completed automatic multipath adoptions in order without
+  /// materializing them. The closure must not mutate the pump adoption
+  /// queue.
+  func drainMultipathAdoptions(_ body: (UInt64) -> Void) {
+    while let id = connectionTables.multipathAdoptions.popFirst() { body(id) }
   }
 
   /// Drain connections whose automatic multipath adoption completed, in
   /// adoption order. Unlike state transitions this queue is owned by the
   /// endpoint-binding composition: only adopted connections can change an
   /// endpoint from plain-stream to session-stream shape, so passes never
-  /// scan unrelated endpoints looking for adoption.
+  /// scan unrelated endpoints looking for adoption. The collection remains
+  /// the hosted custody surface.
   public func drainMultipathAdoptions() -> [UInt64] {
     var out: [UInt64] = []
-    while let id = connectionTables.multipathAdoptions.popFirst() { out.append(id) }
+    drainMultipathAdoptions { out.append($0) }
     return out
   }
 
@@ -1092,11 +1186,13 @@ public final class NetPump {
     // Snapshot the initially due ids before servicing any of them. Pumping
     // can rearm the same object at an immediate retry instant; those retries
     // belong to the next timer pass, not this one, especially while egress
-    // backpressure keeps refusing the packet. The hosted pass copy is bounded
-    // by the fixed object geometry even though the registry itself is fixed.
-    var due: [UInt64] = []
-    while let id = timers.popDue(now: now) { due.append(id) }
-    for id in due {
+    // backpressure keeps refusing the packet. The snapshot capacity is the
+    // timer registry's exact object capacity, so exhaustiveness here is the
+    // same owner invariant rather than peer-pressure growth.
+    while let id = timers.popDue(now: now) {
+      guard timerDueObjects.append(id) else { preconditionFailure() }
+    }
+    while let id = timerDueObjects.popFirst() {
       if NetPump.isListener(id) {
         signalObjects.insert(.listener(id))
         pumpListener(id, at: now, publish: publish)
@@ -1109,8 +1205,15 @@ public final class NetPump {
     // Sessions carry their own pending state: bytes written to the pipe
     // arm no connection timer, so a pure deadline scan would strand them
     // on an otherwise-idle subflow. Service is a cheap no-op when the
-    // scheduler holds nothing — correctness beats precision here.
-    sessionObjects.forEach { sessionId in
+    // scheduler holds nothing — correctness beats precision here. Snapshot
+    // the pass-start population first: subflow re-arming can adopt a fresh
+    // session, and additions belong to the next timer pass rather than the
+    // walk already in progress.
+    precondition(sessionServiceObjects.isEmpty)
+    sessionObjects.forEach {
+      guard sessionServiceObjects.append($0) else { preconditionFailure() }
+    }
+    while let sessionId = sessionServiceObjects.popFirst() {
       _ = serviceSession(sessionId, at: now, publish: publish)
     }
   }
@@ -1241,8 +1344,38 @@ public final class NetPump {
     signalObjects.remove(.session(session))
   }
 
-  /// Connection ids currently attached to a session. Endpoint close uses
-  /// this for deadline enforcement without owning scheduler internals.
+  /// Visit the connection ids currently attached to a session in attach
+  /// order. The closure runs while the fixed session object is open and
+  /// must not attach, detach or remove session state; callers that mutate
+  /// use `copySessionConnections` instead.
+  func forEachSessionConnection(_ session: UInt64, _ body: (UInt64) -> Void) {
+    _ = withSession(session) { box in
+      box.subflows.forEach { _, connection in body(connection) }
+      return true
+    }
+  }
+
+  /// Copy the session's attached connection ids into caller-owned fixed
+  /// pass memory. False means the session is absent or the supplied list is
+  /// smaller than the pipe's exact subflow geometry; a failed copy leaves
+  /// the list empty so the next pass cannot inherit stale objects. The
+  /// correct owner never observes the capacity failure.
+  func copySessionConnections(_ session: UInt64, into list: PumpObjectList) -> Bool {
+    precondition(list.isEmpty)
+    let copied = withSession(session) { box in
+      var complete = true
+      box.subflows.forEach { _, connection in
+        if complete && !list.append(connection) { complete = false }
+      }
+      return complete
+    } ?? false
+    if !copied { list.removeAll() }
+    return copied
+  }
+
+  /// Connection ids currently attached to a session. This hosted query
+  /// remains for callers outside the worker's service paths; hot lifecycle
+  /// mutation inside the worker uses the fixed copy/visit forms above.
   public func sessionConnections(_ session: UInt64) -> [UInt64] {
     withSession(session) { box in
       var connections: [UInt64] = []
@@ -1376,28 +1509,35 @@ public final class NetPump {
     } ?? false
   }
 
+  /// Rearm every connection a session pass serviced. The fixed scratch is
+  /// filled inside session-memory access and drained only after that access
+  /// ends because rearming itself may inspect or detach the same session.
+  private func drainServicedSubflows() {
+    while let connectionId = subflowServiceObjects.popFirst() { rearm(connectionId) }
+  }
+
   /// Ordered connection-level bytes for the endpoint. Space the read
   /// releases is immediately offered back to every subflow: inbound mappings
   /// that receive-memory admission held inside TCP windows retry in the same
   /// serialized operation rather than waiting for unrelated wire input.
   public func readSession(_ session: UInt64, upTo limit: Int) -> [UInt8] {
-    let outcome: (bytes: [UInt8], serviced: [UInt64]) = withSession(session) { box in
+    precondition(subflowServiceObjects.isEmpty)
+    let bytes: [UInt8] = withSession(session) { box in
       let out = box.pipe.read(upTo: limit)
       box.bytesReceived += UInt64(out.count)
-      var serviced: [UInt64] = []
       if !out.isEmpty {
         box.subflows.forEach { subflow, connectionId in
           _ = table.withConnection(connectionId) { connection in
             box.pipe.input(subflow: subflow, connection: &connection)
           }
-          serviced.append(connectionId)
+          guard subflowServiceObjects.append(connectionId) else { preconditionFailure() }
         }
         signalObjects.insert(.session(session))
       }
-      return (bytes: out, serviced: serviced)
-    } ?? (bytes: [], serviced: [])
-    for connectionId in outcome.serviced { rearm(connectionId) }
-    return outcome.bytes
+      return out
+    } ?? []
+    drainServicedSubflows()
+    return bytes
   }
 
   /// Ordered connection-level bytes without consuming them or counting
@@ -1445,9 +1585,9 @@ public final class NetPump {
   /// windows) and on timer cycles — it is cheap when nothing is pending.
   @discardableResult
   public func serviceSession(_ session: UInt64, at now: UInt64, publish: (NetEgress) -> Bool) -> Int {
-    let outcome: (moved: Int, serviced: [UInt64]) = withSession(session) { box in
+    precondition(subflowServiceObjects.isEmpty)
+    let moved = withSession(session) { box in
       var moved = 0
-      var serviced: [UInt64] = []
       box.subflows.forEach { subflow, connectionId in
         guard let ctx = egressContext(connectionId) else { return }
         // Drain per subflow until the pipe stalls: one service call moves
@@ -1462,12 +1602,12 @@ public final class NetPump {
           if n == 0 { break }
           moved += n
         }
-        serviced.append(connectionId)
+        guard subflowServiceObjects.append(connectionId) else { preconditionFailure() }
       }
-      return (moved: moved, serviced: serviced)
-    } ?? (moved: 0, serviced: [])
-    for connectionId in outcome.serviced { rearm(connectionId) }
-    return outcome.moved
+      return moved
+    } ?? 0
+    drainServicedSubflows()
+    return moved
   }
 
   /// Mint and connect a joined subflow for the session (initiator side):
@@ -1579,9 +1719,9 @@ public final class NetPump {
   private func emitSessionControl(
     _ session: UInt64, body: [UInt8], at now: UInt64, publish: (NetEgress) -> Bool
   ) -> Bool {
-    let outcome: (any: Bool, serviced: [UInt64]) = withSession(session) { box in
+    precondition(subflowServiceObjects.isEmpty)
+    let any = withSession(session) { box in
       var any = false
-      var serviced: [UInt64] = []
       box.subflows.forEach { _, connectionId in
         guard let ctx = egressContext(connectionId) else { return }
         let sent = table.withConnection(connectionId) { conn in
@@ -1592,12 +1732,12 @@ public final class NetPump {
           }
         } ?? false
         if sent { any = true }
-        serviced.append(connectionId)
+        guard subflowServiceObjects.append(connectionId) else { preconditionFailure() }
       }
-      return (any: any, serviced: serviced)
-    } ?? (any: false, serviced: [])
-    for connectionId in outcome.serviced { rearm(connectionId) }
-    return outcome.any
+      return any
+    } ?? false
+    drainServicedSubflows()
+    return any
   }
 
   /// Advertise one local address to the session peer (RFC 8684 §3.4.1):
@@ -1702,34 +1842,36 @@ public final class NetPump {
     guard let info else { return }
     if let joinKeys = info.joinKeys {
       // Joined subflow: correlate to the session with the same key pair.
-      for sessionId in sessionIds(forJoinKeys: joinKeys.localKey, peerKey: joinKeys.peerKey) {
-        guard let facts = withSession(sessionId, {
+      // The chain itself is already the exact indexed candidate set, so the
+      // adoption path probes it directly instead of copying it into an
+      // allocation for one loop.
+      guard let sessionId = firstLiveSessionId(forJoinKeys: joinKeys.localKey, peerKey: joinKeys.peerKey),
+        let facts = withSession(sessionId, {
           (
             localIdsn: $0.pipe.session.localIdsn, peerIdsn: $0.pipe.session.peerIdsn,
             checksum: $0.pipe.session.checksumRequired, maximumSubflow: $0.subflows.maximumSubflow)
-        }) else { continue }
-        let passive = info.passive
-        let armed = table.withConnection(connectionId) { conn in
-          let arm =
-            passive
-            ? conn.armJoinedPassive(localIdsn: facts.localIdsn, peerIdsn: facts.peerIdsn, checksum: facts.checksum)
-            : conn.armJoinedSubflow(localIdsn: facts.localIdsn, peerIdsn: facts.peerIdsn, checksum: facts.checksum)
-          return arm && conn.installScheduler()
-        } ?? false
-        guard armed else { return }
-        let nextSubflow = (facts.maximumSubflow ?? 0) + 1
-        if attachSubflow(
-          session: sessionId, connection: connectionId, subflow: nextSubflow,
-          mss: UInt64(max(1, info.mss)))
-        {
-          recordMultipathAdoption(connectionId)
-          // The backup bit is the JOINING host's request about data the
-          // OTHER side sends — it binds the receiver's scheduler only.
-          if passive, info.backup == true {
-            _ = withSession(sessionId) { $0.pipe.setBackup(nextSubflow, true) }
-          }
+        })
+      else { return }
+      let passive = info.passive
+      let armed = table.withConnection(connectionId) { conn in
+        let arm =
+          passive
+          ? conn.armJoinedPassive(localIdsn: facts.localIdsn, peerIdsn: facts.peerIdsn, checksum: facts.checksum)
+          : conn.armJoinedSubflow(localIdsn: facts.localIdsn, peerIdsn: facts.peerIdsn, checksum: facts.checksum)
+        return arm && conn.installScheduler()
+      } ?? false
+      guard armed else { return }
+      let nextSubflow = (facts.maximumSubflow ?? 0) + 1
+      if attachSubflow(
+        session: sessionId, connection: connectionId, subflow: nextSubflow,
+        mss: UInt64(max(1, info.mss)))
+      {
+        recordMultipathAdoption(connectionId)
+        // The backup bit is the JOINING host's request about data the
+        // OTHER side sends — it binds the receiver's scheduler only.
+        if passive, info.backup == true {
+          _ = withSession(sessionId) { $0.pipe.setBackup(nextSubflow, true) }
         }
-        return
       }
       return
     }
@@ -1958,7 +2100,9 @@ public final class NetPump {
           ensurePacer(connectionId)
           if trafficMarks.contains(id) { trafficMarks.insert(connectionId) }
           if let state = table.withConnection(connectionId, { $0.state }) {
-            states.upsert(connectionId, state)
+            precondition(
+              states.upsert(connectionId, state),
+              "connection states fit the connection table they mirror")
           }
           if automaticSessions { adoptMultipath(connectionId: connectionId) }
           let joined = table.withConnection(connectionId) {
@@ -2653,23 +2797,33 @@ public final class NetPump {
   public func serviceMemberships(
     at now: UInt64, publish: (NetEgress) -> Bool
   ) -> Int {
+    serviceMembershipSet(.v4, at: now, publish: publish)
+      + serviceMembershipSet(.v6, at: now, publish: publish)
+  }
+
+  /// Service one membership family's fixed interface set. Keeping the two
+  /// calls explicit avoids a pass-local family array; the idle-interface
+  /// snapshot is empty again before the other family uses it.
+  private func serviceMembershipSet(
+    _ family: IpFamily, at now: UInt64, publish: (NetEgress) -> Bool
+  ) -> Int {
     var emitted = 0
-    for family in [IpFamily.v4, .v6] {
-      let set = membershipSet(for: family)
-      var idle: [UInt64] = []
-      set.forEach { interface, table in
-        guard let due = table.nextDeadline, now >= due else { return }
-        table.timer(at: now, scratch: membershipStore.scratch) { _, group, packet in
-          if emitGroupPacket(
-            group, packet, interface: interface, family: family, at: now, publish: publish)
-          {
-            emitted += 1
-          }
+    let set = membershipSet(for: family)
+    precondition(membershipIdleInterfaces.isEmpty)
+    set.forEach { interface, table in
+      guard let due = table.nextDeadline, now >= due else { return }
+      table.timer(at: now, scratch: membershipStore.scratch) { _, group, packet in
+        if emitGroupPacket(
+          group, packet, interface: interface, family: family, at: now, publish: publish)
+        {
+          emitted += 1
         }
-        if table.isIdle(at: now) { idle.append(interface) }
       }
-      for interface in idle { _ = set.release(interface: interface) }
+      if table.isIdle(at: now) {
+        guard membershipIdleInterfaces.append(interface) else { preconditionFailure() }
+      }
     }
+    while let interface = membershipIdleInterfaces.popFirst() { _ = set.release(interface: interface) }
     return emitted
   }
   /// Copy one synchronously emitted control packet across the hosted egress
@@ -2964,6 +3118,13 @@ public final class NetPump {
   /// later serialized pass.
   public func publishLoopback(_ frame: [UInt8]) -> Bool {
     frame.withUnsafeBytes { loopbackQueue.append(PacketBytes($0)) }
+  }
+
+  /// Queue one frame already standing in owner memory. The transmit bridge
+  /// uses this form so loopback reinjection copies bytes once, into the
+  /// fixed ring, without a hosted array hop for every frame.
+  public func publishLoopback(_ frame: PacketBytes) -> Bool {
+    loopbackQueue.append(frame)
   }
 
   /// Drain looped frames back through the wire input chain. Returns the

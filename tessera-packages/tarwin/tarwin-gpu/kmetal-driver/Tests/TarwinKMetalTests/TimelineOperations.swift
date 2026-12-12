@@ -1,6 +1,21 @@
 import TarwinKMetal
 import XCTest
 
+private func withTimelineDriverEvents(
+  eventCapacity: Int = 4,
+  _ body: (inout KMetalDriverEventTable) -> Void
+) {
+  var eventSlots = [KMetalDriverEventSlot](repeating: KMetalDriverEventSlot(), count: eventCapacity)
+  var listenerSlots = [KMetalEventListenerSlot](repeating: KMetalEventListenerSlot(), count: 2)
+  eventSlots.withUnsafeMutableBufferPointer { eventSlots in
+    listenerSlots.withUnsafeMutableBufferPointer { listenerSlots in
+      guard var events = KMetalDriverEventTable(slots: eventSlots, listeners: listenerSlots)
+      else { return XCTFail("driver event table rejected pristine storage") }
+      body(&events)
+    }
+  }
+}
+
 /// Queue-ordered timeline waits and signals (Tarwin.md section 22.9 rule 1).
 final class KMetalTimelineOperationTests: XCTestCase {
   func testAFrameBehindAnUnsatisfiedWaitIsNotPublished() {
@@ -233,4 +248,214 @@ final class KMetalTimelineOperationTests: XCTestCase {
       XCTAssertTrue(queue.isLost)
     }
   }
+
+  func testAZeroAcceptedSerialIsTransportFaultAtSynchronousPublication() {
+    var backend = ScriptedBackend()
+    backend.submissions = [.accepted(serial: 0)]
+    scripted(backend) { queue, context, textures in
+      XCTAssertEqual(
+        queue.present(.clear(0), deadline: 9, now: 1, context: context, textures: &textures),
+        .refused(.queueLost))
+      XCTAssertTrue(queue.isLost)
+      XCTAssertEqual(queue.event.outcome(of: 1), .failed)
+      XCTAssertEqual(queue.outstanding?.serial, 0)
+      XCTAssertTrue(queue.withBackend { $0.revoked })
+      XCTAssertTrue(queue.retire(textures: &textures, drained: { true }))
+    }
+  }
+
+  func testAZeroAcceptedSerialIsTransportFaultAtDeferredPublication() {
+    var backend = ScriptedBackend()
+    backend.submissions = [.accepted(serial: 0)]
+    scripted(backend) { queue, context, textures in
+      XCTAssertNil(queue.wait(on: KMetalTimelinePoint(timeline: 4, value: 9), context: context))
+      guard
+        case .submitted(let frame) = queue.present(
+          .clear(0), deadline: 9, now: 1, context: context, textures: &textures)
+      else { return XCTFail() }
+      XCTAssertEqual(
+        queue.service(now: 2, textures: &textures, reached: { _ in true }, signal: { _ in }),
+        .failed(frame))
+      XCTAssertTrue(queue.isLost)
+      XCTAssertEqual(queue.event.outcome(of: frame.signalValue), .failed)
+      XCTAssertTrue(queue.withBackend { $0.revoked })
+      XCTAssertTrue(queue.retire(textures: &textures, drained: { true }))
+    }
+  }
+
+  func testAZeroCompletionSerialCannotCompleteAFrameNeverSubmitted() {
+    for event in [
+      KMetalBackendEvent.rendered(serial: 0), .released(serial: 0), .failed(serial: 0),
+    ] {
+      var backend = ScriptedBackend()
+      backend.events = [event]
+      scripted(backend) { queue, context, textures in
+        XCTAssertNil(queue.wait(on: KMetalTimelinePoint(timeline: 4, value: 9), context: context))
+        guard
+          case .submitted(let frame) = queue.present(
+            .clear(0), deadline: 9, now: 1, context: context, textures: &textures)
+        else { return XCTFail() }
+        XCTAssertEqual(frame.serial, 0)
+        XCTAssertEqual(queue.poll(now: 2, textures: &textures), .failed(frame))
+        XCTAssertTrue(queue.isLost)
+        XCTAssertEqual(queue.event.outcome(of: frame.signalValue), .failed)
+        XCTAssertEqual(queue.withBackend { $0.submitted.count }, 0)
+        XCTAssertTrue(queue.withBackend { $0.revoked })
+        XCTAssertTrue(queue.retire(textures: &textures, drained: { true }))
+      }
+    }
+  }
+
+  func testPresentationTimelinePinsEndExactlyWhenOperationsPass() {
+    withTimelineDriverEvents { events in
+      scripted { queue, context, textures in
+        guard let gate = events.create(), let outbound = events.create()
+        else { return XCTFail() }
+        let gatePoint = KMetalTimelinePoint(timeline: gate.timelineIdentity, value: 9)
+        let signalPoint = KMetalTimelinePoint(timeline: outbound.timelineIdentity, value: 33)
+        XCTAssertNil(
+          queue.wait(
+            on: gatePoint, context: context,
+            beginTimelineUse: { events.beginUse(timelineIdentity: $0) }))
+        XCTAssertNil(
+          queue.signal(
+            signalPoint, context: context,
+            beginTimelineUse: { events.beginUse(timelineIdentity: $0) }))
+        XCTAssertEqual(events.state(of: gate)?.uses, 1)
+        XCTAssertEqual(events.state(of: outbound)?.uses, 1)
+        var ended: [UInt64] = []
+        XCTAssertEqual(
+          queue.service(
+            now: 2, textures: &textures, reached: { _ in false }, signal: { _ in },
+            endTimelineUse: {
+              ended.append($0)
+              _ = events.endUse(timelineIdentity: $0)
+            }),
+          .none)
+        XCTAssertTrue(ended.isEmpty)
+        XCTAssertEqual(events.signal(gate, value: 9, fire: { _ in }), .advanced)
+        XCTAssertEqual(
+          queue.service(
+            now: 2, textures: &textures,
+            reached: { point in
+              guard let event = events.event(forTimelineIdentity: point.timeline)
+              else { return false }
+              return events.reached(event, value: point.value)
+            },
+            signal: { point in
+              guard let event = events.event(forTimelineIdentity: point.timeline)
+              else { return }
+              _ = events.signal(event, value: point.value, fire: { _ in })
+            },
+            endTimelineUse: {
+              ended.append($0)
+              _ = events.endUse(timelineIdentity: $0)
+            }),
+          .none)
+        XCTAssertEqual(ended, [gate.timelineIdentity, outbound.timelineIdentity])
+        XCTAssertEqual(events.state(of: gate)?.uses, 0)
+        XCTAssertEqual(events.state(of: outbound)?.uses, 0)
+        XCTAssertEqual(events.signaledValue(of: outbound), 33)
+        XCTAssertTrue(events.close(gate))
+        XCTAssertTrue(events.retire(gate, drained: { true }))
+        XCTAssertTrue(events.close(outbound))
+        XCTAssertTrue(events.retire(outbound, drained: { true }))
+      }
+    }
+  }
+
+  func testAFailedPresentationPinRecordsNoOperation() {
+    scripted { queue, context, textures in
+      let point = KMetalTimelinePoint(timeline: 71, value: 9)
+      XCTAssertEqual(
+        queue.wait(on: point, context: context, beginTimelineUse: { _ in false }),
+        .unavailableTimeline)
+      XCTAssertEqual(
+        queue.signal(point, context: context, beginTimelineUse: { _ in false }),
+        .unavailableTimeline)
+      var reached = false
+      XCTAssertEqual(
+        queue.service(
+          now: 2, textures: &textures, reached: { _ in
+            reached = true
+            return true
+          }, signal: { _ in }),
+        .none)
+      XCTAssertFalse(reached, "an unpinned operation was recorded")
+    }
+  }
+
+  func testEpochEndDropsPresentationTimelinePinsExactlyOnce() {
+    withTimelineDriverEvents { events in
+      scripted { queue, context, textures in
+        guard let gate = events.create() else { return XCTFail() }
+        let point = KMetalTimelinePoint(timeline: gate.timelineIdentity, value: 9)
+        XCTAssertNil(
+          queue.wait(
+            on: point, context: context,
+            beginTimelineUse: { events.beginUse(timelineIdentity: $0) }))
+        XCTAssertEqual(events.state(of: gate)?.uses, 1)
+        context.indicate(.reset)
+        var ended: [UInt64] = []
+        XCTAssertEqual(
+          queue.epochEnded(
+            textures: &textures,
+            endTimelineUse: {
+              ended.append($0)
+              _ = events.endUse(timelineIdentity: $0)
+            }),
+          .queueLost)
+        XCTAssertEqual(ended, [gate.timelineIdentity])
+        XCTAssertEqual(events.state(of: gate)?.uses, 0)
+        XCTAssertEqual(
+          queue.epochEnded(
+            textures: &textures,
+            endTimelineUse: {
+              ended.append($0)
+              _ = events.endUse(timelineIdentity: $0)
+            }),
+          .none)
+        XCTAssertEqual(ended.count, 1, "a repeated epoch notification repeated the pin release")
+        XCTAssertTrue(events.close(gate))
+        XCTAssertTrue(events.retire(gate, drained: { true }))
+      }
+    }
+  }
+
+  func testQueueLossDropsPresentationTimelinePinsExactlyOnce() {
+    var backend = ScriptedBackend()
+    backend.events = [.failed(serial: 1)]
+    withTimelineDriverEvents { events in
+      scripted(backend) { queue, context, textures in
+        guard let outbound = events.create() else { return XCTFail() }
+        guard
+          case .submitted(let frame) = queue.present(
+            .clear(0), deadline: 9, now: 1, context: context, textures: &textures)
+        else { return XCTFail() }
+        let point = KMetalTimelinePoint(timeline: outbound.timelineIdentity, value: 33)
+        XCTAssertNil(
+          queue.signal(
+            point, context: context,
+            beginTimelineUse: { events.beginUse(timelineIdentity: $0) }))
+        XCTAssertEqual(events.state(of: outbound)?.uses, 1)
+        var ended: [UInt64] = []
+        XCTAssertEqual(
+          queue.poll(
+            now: 2, textures: &textures,
+            endTimelineUse: {
+              ended.append($0)
+              _ = events.endUse(timelineIdentity: $0)
+            }),
+          .failed(frame))
+        XCTAssertEqual(ended, [outbound.timelineIdentity])
+        XCTAssertEqual(events.state(of: outbound)?.uses, 0)
+        XCTAssertEqual(events.signaledValue(of: outbound), 0, "a dropped signal was delivered")
+        XCTAssertTrue(queue.retire(textures: &textures, drained: { true }))
+        XCTAssertEqual(ended.count, 1, "retirement repeated the operation pin release")
+        XCTAssertTrue(events.close(outbound))
+        XCTAssertTrue(events.retire(outbound, drained: { true }))
+      }
+    }
+  }
 }
+

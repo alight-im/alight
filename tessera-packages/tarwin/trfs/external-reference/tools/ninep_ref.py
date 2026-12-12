@@ -21,6 +21,7 @@ T_STATFS, R_STATFS = 8, 9
 T_LOPEN, R_LOPEN = 12, 13
 T_LCREATE, R_LCREATE = 14, 15
 T_SYMLINK, R_SYMLINK = 16, 17
+T_MKNOD, R_MKNOD = 18, 19
 T_RENAME, R_RENAME = 20, 21
 T_READLINK, R_READLINK = 22, 23
 T_GETATTR, R_GETATTR = 24, 25
@@ -29,6 +30,8 @@ T_XATTRWALK, R_XATTRWALK = 30, 31
 T_XATTRCREATE, R_XATTRCREATE = 32, 33
 T_READDIR, R_READDIR = 40, 41
 T_FSYNC, R_FSYNC = 50, 51
+T_LOCK, R_LOCK = 52, 53
+T_GETLOCK, R_GETLOCK = 54, 55
 T_LINK, R_LINK = 70, 71
 T_MKDIR, R_MKDIR = 72, 73
 T_RENAMEAT, R_RENAMEAT = 74, 75
@@ -36,6 +39,7 @@ T_UNLINKAT, R_UNLINKAT = 76, 77
 T_VERSION, R_VERSION = 100, 101
 T_ATTACH, R_ATTACH = 104, 105
 R_ERROR = 107
+T_FLUSH, R_FLUSH = 108, 109
 T_WALK, R_WALK = 110, 111
 T_OPEN, R_OPEN = 112, 113
 T_CREATE, R_CREATE = 114, 115
@@ -57,22 +61,39 @@ S_IFMT = 0o170000
 S_IFDIR = 0o040000
 S_IFREG = 0o100000
 S_IFLNK = 0o120000
+O_EXCL = 0o200
+O_TRUNC = 0o1000
 O_APPEND = 0o2000
+O_DIRECTORY = 0o200000
 AT_REMOVEDIR = 0x200
 XATTR_CREATE = 1
 XATTR_REPLACE = 2
 EPERM = 1
 ENOENT = 2
 EIO = 5
+EBADF = 9
 EEXIST = 17
 EINVAL = 22
 ENOSPC = 28
 ENOTDIR = 20
+EISDIR = 21
 ENOTEMPTY = 39
 ENODATA = 61
 E2BIG = 7
 XATTR_SIZE_MAX = 65536
+LOCK_TYPE_UNLCK = 2
+LOCK_SUCCESS = 0
+LOCK_FLAGS_BLOCK = 1
 ENOTSUP = 95
+
+# 9P2000.L operation numbers have no meaning after a base 9P2000 version
+# negotiation. Keeping this boundary explicit prevents Linux-only frames
+# from acquiring accidental semantics on a base mount.
+DOTL_TYPES = {
+    T_STATFS, T_LOPEN, T_LCREATE, T_SYMLINK, T_MKNOD, T_RENAME, T_READLINK,
+    T_GETATTR, T_SETATTR, T_XATTRWALK, T_XATTRCREATE, T_READDIR, T_FSYNC,
+    T_LOCK, T_GETLOCK, T_LINK, T_MKDIR, T_RENAMEAT, T_UNLINKAT,
+}
 
 
 class NinePError(Exception):
@@ -238,6 +259,8 @@ class Server:
         self.link_child(dest_parent, new_name, child)
 
     def serve(self, type_byte, payload):
+        if not self.linux and type_byte in DOTL_TYPES:
+            raise NinePError(ENOTSUP, b"9P2000.L operation on base mount")
         if type_byte == T_VERSION:
             self.msize = min(u32(payload, 0), 64 * 1024)
             version, end = read_str(payload, 4)
@@ -251,6 +274,14 @@ class Server:
         if type_byte == T_ATTACH:
             self.fids[u32(payload, 0)] = self.root
             return R_ATTACH, self.qid(self.root)
+
+        if type_byte == T_FLUSH:
+            # oldtag[2]. Frames are served synchronously, so there is no
+            # active request left to cancel; as in QEMU this is successful
+            # even when the tag was never active.
+            if len(payload) != 2:
+                raise NinePError(EINVAL, b"bad flush")
+            return R_FLUSH, b""
 
         if type_byte == T_WALK:
             fid = u32(payload, 0)
@@ -285,9 +316,18 @@ class Server:
         if type_byte == T_LOPEN:
             fid = u32(payload, 0)
             node = self.fid(payload)
-            if fid in self.open_fids:
+            if len(payload) != 8 or fid in self.open_fids:
                 raise NinePError(EIO, b"bad fid")
             flags = u32(payload, 4)
+            if flags & 3 == 3:
+                raise NinePError(EINVAL, b"bad access mode")
+            if flags & O_DIRECTORY and not node.is_dir():
+                raise NinePError(ENOTDIR, b"not a directory")
+            if node.is_dir():
+                if flags & 3 or flags & O_TRUNC:
+                    raise NinePError(EINVAL, b"bad directory open")
+            elif flags & O_TRUNC:
+                node.data = b""
             self.open_fids.add(fid)
             if flags & O_APPEND:
                 self.append_fids.add(fid)
@@ -311,8 +351,34 @@ class Server:
             if not parent.is_dir() or fid in self.open_fids:
                 raise NinePError(EIO, b"bad fid")
             name, at = read_str(payload, 4)
+            if len(payload) != at + 12:
+                raise NinePError(EINVAL, b"bad lcreate")
             flags = u32(payload, at)
-            node = self.new_node(parent, name, "file")
+            if flags & 3 == 3:
+                raise NinePError(EINVAL, b"bad access mode")
+            # Linux lcreate is open-or-create. Without O_EXCL an existing
+            # regular file is opened and O_TRUNC applies to it; O_DIRECTORY
+            # creates a missing regular file but the open then fails ENOTDIR,
+            # matching the host syscall QEMU forwards these flags to.
+            existing = parent.children.get(name)
+            if existing is not None:
+                if flags & O_EXCL:
+                    raise NinePError(EEXIST, b"file exists")
+                if existing.is_dir():
+                    raise NinePError(EISDIR, b"is a directory")
+                if existing.kind != "file":
+                    raise NinePError(EINVAL, b"not a regular file")
+                if flags & O_DIRECTORY:
+                    raise NinePError(ENOTDIR, b"not a directory")
+                node = existing
+                created = False
+            else:
+                node = self.new_node(parent, name, "file")
+                created = True
+            if created and flags & O_DIRECTORY:
+                raise NinePError(ENOTDIR, b"not a directory")
+            if not created and flags & O_TRUNC:
+                node.data = b""
             self.fids[fid] = node
             self.open_fids.add(fid)
             if flags & O_APPEND:
@@ -336,6 +402,22 @@ class Server:
             node = self.new_node(parent, name, "symlink")
             node.target = target
             return R_SYMLINK, self.qid(node)
+
+        if type_byte == T_MKNOD:
+            parent = self.fid(payload)
+            fid = u32(payload, 0)
+            if not parent.is_dir() or fid in self.open_fids:
+                raise NinePError(EIO, b"bad fid")
+            name, at = read_str(payload, 4)
+            if len(payload) != at + 16:
+                raise NinePError(EINVAL, b"bad mknod")
+            mode = u32(payload, at)
+            if mode & S_IFMT == 0:
+                raise NinePError(EINVAL, b"missing node type")
+            if mode & S_IFMT != S_IFREG:
+                raise NinePError(ENOTSUP, b"unsupported node type")
+            node = self.new_node(parent, name, "file")
+            return R_MKNOD, self.qid(node)
 
         if type_byte == T_READLINK:
             fid = u32(payload, 0)
@@ -393,13 +475,16 @@ class Server:
             if len(payload) != 16 + count:
                 raise NinePError(EINVAL, b"bad count")
             if fid in self.xattr_write_fids:
-                node, name, size, flags, data = self.xattr_write_fids[fid]
-                if offset + count > size:
-                    raise NinePError(EINVAL, b"past end")
-                while len(data) < offset + count:
+                node, name, size, flags, data, covered = self.xattr_write_fids[fid]
+                if offset > size:
+                    raise NinePError(ENOSPC, b"past end")
+                accepted = min(count, size - offset)
+                end = offset + accepted
+                while len(data) < end:
                     data.append(0)
-                data[offset:offset + count] = payload[16:]
-                return R_WRITE, p32(count)
+                data[offset:end] = payload[16:16 + accepted]
+                covered.update(range(offset, end))
+                return R_WRITE, p32(accepted)
             node = self.fid(payload)
             if fid not in self.open_fids or node.kind != "file":
                 raise NinePError(EIO, b"bad fid")
@@ -412,28 +497,35 @@ class Server:
 
         if type_byte == T_CLUNK:
             fid = u32(payload, 0)
+            commit_failure = None
             if fid in self.xattr_write_fids:
-                node, name, size, flags, data = self.xattr_write_fids.pop(fid)
+                node, name, size, flags, data, covered = self.xattr_write_fids.pop(fid)
                 # The clunk carries the result of xattrcreate staging. A
                 # short stream is invalid rather than a silent no-op, and a
                 # declared length of zero is the dialect's remove operation.
-                if len(data) != size:
-                    raise NinePError(EINVAL, b"partial xattr write")
-                if size == 0:
+                if len(covered) != size:
+                    commit_failure = NinePError(EINVAL, b"partial xattr write")
+                elif size == 0:
                     if name not in node.xattrs:
-                        raise NinePError(ENODATA, b"xattr not found")
-                    del node.xattrs[name]
+                        commit_failure = NinePError(ENODATA, b"xattr not found")
+                    else:
+                        del node.xattrs[name]
                 else:
                     exists = name in node.xattrs
                     if flags & XATTR_CREATE and exists:
-                        raise NinePError(EEXIST, b"xattr exists")
-                    if flags & XATTR_REPLACE and not exists:
-                        raise NinePError(ENODATA, b"xattr not found")
-                    node.xattrs[name] = bytes(data)
+                        commit_failure = NinePError(EEXIST, b"xattr exists")
+                    elif flags & XATTR_REPLACE and not exists:
+                        commit_failure = NinePError(ENODATA, b"xattr not found")
+                    else:
+                        node.xattrs[name] = bytes(data)
+            # Even a failing xattr commit clunks its fid, as Tremove does
+            # for a failing object removal.
             self.xattr_read_fids.pop(fid, None)
             self.fids.pop(fid, None)
             self.open_fids.discard(fid)
             self.append_fids.discard(fid)
+            if commit_failure is not None:
+                raise commit_failure
             return R_CLUNK, b""
 
         if type_byte == T_REMOVE:
@@ -573,12 +665,44 @@ class Server:
             self.fid(payload)
             return R_FSYNC, b""
 
+        if type_byte == T_LOCK:
+            if len(payload) < 31:
+                raise NinePError(EINVAL, b"bad lock")
+            fid = u32(payload, 0)
+            self.fid(payload)
+            flags = u32(payload, 5)
+            client_id, end = read_str(payload, 29)
+            if end != len(payload) or flags & ~LOCK_FLAGS_BLOCK:
+                raise NinePError(EINVAL, b"bad lock flags")
+            if fid not in self.open_fids:
+                raise NinePError(EBADF, b"bad file handle")
+            return R_LOCK, bytes([LOCK_SUCCESS])
+
+        if type_byte == T_GETLOCK:
+            if len(payload) < 27:
+                raise NinePError(EINVAL, b"bad getlock")
+            fid = u32(payload, 0)
+            self.fid(payload)
+            start = u64(payload, 5)
+            length = u64(payload, 13)
+            proc_id = u32(payload, 21)
+            client_id, end = read_str(payload, 25)
+            if end != len(payload):
+                raise NinePError(EINVAL, b"trailing bytes")
+            if fid not in self.open_fids:
+                raise NinePError(EBADF, b"bad file handle")
+            return (R_GETLOCK, bytes([LOCK_TYPE_UNLCK]) + p64(start) + p64(length)
+                    + p32(proc_id) + pstr(client_id))
+
         if type_byte == T_XATTRWALK:
             node = self.fid(payload, 0)
             newfid = u32(payload, 4)
             name, end = read_str(payload, 8)
             if end != len(payload):
                 raise NinePError(EINVAL, b"trailing bytes")
+            if (newfid in self.fids or newfid in self.open_fids
+                    or newfid in self.xattr_read_fids or newfid in self.xattr_write_fids):
+                raise NinePError(EINVAL, b"fid in use")
             if name != b"" and not valid_xattr_name(name):
                 raise NinePError(EINVAL, b"bad xattr name")
             if name == b"":
@@ -610,7 +734,7 @@ class Server:
             flags = u32(payload, at + 8)
             if flags & ~(XATTR_CREATE | XATTR_REPLACE) or flags & (XATTR_CREATE | XATTR_REPLACE) == (XATTR_CREATE | XATTR_REPLACE):
                 raise NinePError(EINVAL, b"bad xattr flags")
-            self.xattr_write_fids[fid] = (node, name, size, flags, bytearray())
+            self.xattr_write_fids[fid] = (node, name, size, flags, bytearray(), set())
             return R_XATTRCREATE, b""
 
         raise NinePError(ENOTSUP, b"unsupported")

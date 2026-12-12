@@ -153,6 +153,8 @@ final class KMetalExecutionLaneTests: XCTestCase {
         XCTAssertTrue(batchPointer.pointee.commit(context: context, buffers: &buffers))
 
         var ticket: UInt64?
+        var begun: [UInt64] = []
+        var ended: [UInt64] = []
         laneOperations([
           .signal(KMetalTimelinePoint(timeline: 71, value: 9))
         ]) { operations in
@@ -162,9 +164,16 @@ final class KMetalExecutionLaneTests: XCTestCase {
             schedule: KMetalExecutionSchedule(deadline: 100, workInterval: 91),
             context: context, engine: &engine, queues: &queues,
             realtimeAuthority: false,
-            admitTimeline: { _, _, _ in true }, validateCommand: { _, _ in true })
+            admitTimeline: { _, _, _ in true }, validateCommand: { _, _ in true },
+            beginTimelineUse: {
+              begun.append($0)
+              return true
+            },
+            endTimelineUse: { ended.append($0) })
         }
         guard let ticket else { return XCTFail("lane submission refused") }
+        XCTAssertEqual(begun, [71])
+        XCTAssertTrue(ended.isEmpty)
         XCTAssertTrue(lane.buffer(for: ticket, engine: engine) == batchPointer)
 
         var publicationBuffers: [UnsafeMutablePointer<KMetalCommandBuffer>] = []
@@ -204,7 +213,12 @@ final class KMetalExecutionLaneTests: XCTestCase {
         XCTAssertFalse(queues.inUse(queue))
 
         XCTAssertFalse(lane.retire(ticket, engine: &engine, referencesDrained: { false }))
-        XCTAssertTrue(lane.retire(ticket, engine: &engine, referencesDrained: { true }))
+        XCTAssertTrue(ended.isEmpty)
+        XCTAssertTrue(
+          lane.retire(
+            ticket, engine: &engine, referencesDrained: { true },
+            endTimelineUse: { ended.append($0) }))
+        XCTAssertEqual(ended, [71])
         XCTAssertNil(engine.state(of: ticket))
         XCTAssertNil(lane.buffer(for: ticket, engine: engine))
       }

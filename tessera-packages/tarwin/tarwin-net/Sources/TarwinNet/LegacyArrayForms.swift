@@ -813,6 +813,30 @@ final class TimerHeapStore {
   deinit { words.deallocate() }
 }
 
+/// The hosted owner of one pump's timer-pass due snapshot (decision
+/// NET-175). Kernel composition measures the list beside the timer heap,
+/// whose object capacity is exactly its own; this owner lets hosted
+/// composition retain those measured words instead of copying due objects
+/// into a pass-local array.
+final class PumpObjectListStore {
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let list: PumpObjectList
+
+  init?(capacity: Int) {
+    guard let needed = PumpObjectList.storageWords(capacity: capacity)
+    else { return nil }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    guard let list = PumpObjectList(formatting: words, capacity: capacity) else {
+      words.deallocate()
+      return nil
+    }
+    self.words = words
+    self.list = list
+  }
+
+  deinit { words.deallocate() }
+}
+
 /// The hosted owner of one pump's connection/listener pacing table
 /// (decision NET-155). Kernel composition measures `FlowPacerTable` beside
 /// the object tables whose ids populate it; this owner lets the hosted pump
@@ -993,38 +1017,28 @@ struct FlowPacerMap {
   mutating func contains(_ key: UInt64) -> Bool { withTable { $0.contains(key) } }
 }
 
-/// The hosted owner of connection-state snapshot storage (decision
-/// NET-085). A pump's connection table has a fixed capacity, so this map is
-/// sized exactly once; overflow is a connection-accounting bug, never a
-/// growth event.
-struct TcpStateMap {
-  private var words: [UInt64]
+/// The hosted owner of one pump's connection-state snapshot table
+/// (decision NET-085). A pump's connection table has fixed capacity, so
+/// kernel composition measures these words beside it; this owner lets the
+/// hosted pump retain exactly that memory rather than backing the index
+/// with a Swift array.
+final class TcpStateTableStore {
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let table: TcpStateTable
 
-  init(capacity: Int) {
+  init?(capacity: Int) {
     guard let needed = TcpStateTable.storageWords(capacity: capacity)
-    else { preconditionFailure("connection-state capacity out of range") }
-    words = [UInt64](repeating: 0, count: needed)
-    words.withUnsafeMutableBufferPointer { _ = TcpStateTable(formatting: $0, capacity: capacity)! }
+    else { return nil }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    guard let table = TcpStateTable(formatting: words, capacity: capacity) else {
+      words.deallocate()
+      return nil
+    }
+    self.words = words
+    self.table = table
   }
 
-  private mutating func withTable<R>(_ body: (TcpStateTable) -> R) -> R {
-    words.withUnsafeMutableBufferPointer { body(TcpStateTable(attaching: $0)!) }
-  }
-
-  mutating func upsert(_ key: UInt64, _ state: TcpState) {
-    precondition(
-      withTable({ $0.upsert(key, state) }),
-      "connection states fit the connection table they mirror")
-  }
-
-  mutating func state(of key: UInt64) -> TcpState? {
-    withTable { $0.state(of: key) }
-  }
-
-  @discardableResult
-  mutating func remove(_ key: UInt64) -> Bool { withTable { $0.remove(key) } }
-
-  mutating func contains(_ key: UInt64) -> Bool { withTable { $0.contains(key) } }
+  deinit { words.deallocate() }
 }
 
 /// The hosted owner of one worker's closing-stream tracking table
@@ -1046,6 +1060,29 @@ final class ClosingStreamTableStore {
     }
     self.words = words
     self.table = table
+  }
+
+  deinit { words.deallocate() }
+}
+
+/// The hosted owner of one worker's closing-stream service snapshot
+/// (decision NET-175). Its capacity is the same exact connection geometry
+/// as the tracking table; the owner merely retains those measured words for
+/// hosted composition.
+final class ClosingStreamSnapshotStore {
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let snapshot: ClosingStreamSnapshot
+
+  init?(capacity: Int) {
+    guard let needed = ClosingStreamSnapshot.storageWords(capacity: capacity)
+    else { return nil }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    guard let snapshot = ClosingStreamSnapshot(formatting: words, capacity: capacity) else {
+      words.deallocate()
+      return nil
+    }
+    self.words = words
+    self.snapshot = snapshot
   }
 
   deinit { words.deallocate() }
@@ -1082,8 +1119,8 @@ struct ClosingStreamMap {
 
   /// Track one closing stream, growing the hosted storage first when full,
   /// exactly as the dictionary form never refused a new key.
-  mutating func track(connection: UInt64, deadline: UInt64, application: UInt64) {
-    while !withTable({ $0.track(connection: connection, deadline: deadline, application: application) }) {
+  mutating func track(connection: UInt64, deadline: UInt64, application: UInt64, session: UInt64 = 0) {
+    while !withTable({ $0.track(connection: connection, deadline: deadline, application: application, session: session) }) {
       grow()
     }
   }
@@ -1101,6 +1138,10 @@ struct ClosingStreamMap {
     withTable { $0.application(of: connection) }
   }
 
+  mutating func session(of connection: UInt64) -> UInt64? {
+    withTable { $0.session(of: connection) }
+  }
+
   @discardableResult
   mutating func forget(_ connection: UInt64) -> Bool { withTable { $0.forget(connection) } }
 
@@ -1112,10 +1153,10 @@ struct ClosingStreamMap {
   /// Snapshot every tracked stream in the table's probe order. The array
   /// is the hosted handoff the servicing pass already made of its
   /// dictionary; the kernel table exposes the same walk without one.
-  mutating func snapshot() -> [(connection: UInt64, deadline: UInt64, application: UInt64)] {
+  mutating func snapshot() -> [(connection: UInt64, deadline: UInt64, application: UInt64, session: UInt64)] {
     withTable { table in
-      var out: [(connection: UInt64, deadline: UInt64, application: UInt64)] = []
-      table.forEach { out.append(($0, $1, $2)) }
+      var out: [(connection: UInt64, deadline: UInt64, application: UInt64, session: UInt64)] = []
+      table.forEach { out.append(($0, $1, $2, $3)) }
       return out
     }
   }
@@ -1255,19 +1296,27 @@ struct FixedPumpSignalMarks {
     table.unmark(keyMask.id, mask: keyMask.mask)
   }
 
-  /// The set rendering of every mark, draining the table. Ordering is not
-  /// semantic — composition recomputes current bits after the serialized
-  /// pass — so the probe order the walk yields needs no sorting.
-  func drain() -> Set<PumpSignalObject> {
-    var out: Set<PumpSignalObject> = []
+  /// Visit every mark while draining the table, without materializing a
+  /// hosted collection. Ordering is not semantic — composition recomputes
+  /// current bits after the serialized pass — so probe order needs no
+  /// sorting. The closure must not mutate the pump's signal table.
+  func drain(_ body: (PumpSignalObject) -> Void) {
     table.forEach { id, mask in
-      if mask & PumpSignalTable.connectionMask != 0 { out.insert(.connection(id)) }
-      if mask & PumpSignalTable.listenerMask != 0 { out.insert(.listener(id)) }
-      if mask & PumpSignalTable.sessionMask != 0 { out.insert(.session(id)) }
-      if mask & PumpSignalTable.datagramMask != 0 { out.insert(.datagram(id)) }
-      if mask & PumpSignalTable.rawMask != 0 { out.insert(.raw(id)) }
+      if mask & PumpSignalTable.connectionMask != 0 { body(.connection(id)) }
+      if mask & PumpSignalTable.listenerMask != 0 { body(.listener(id)) }
+      if mask & PumpSignalTable.sessionMask != 0 { body(.session(id)) }
+      if mask & PumpSignalTable.datagramMask != 0 { body(.datagram(id)) }
+      if mask & PumpSignalTable.rawMask != 0 { body(.raw(id)) }
     }
     table.removeAll()
+  }
+
+  /// The set rendering of every mark, draining the table. This remains the
+  /// compatibility surface for hosted callers that need collection custody;
+  /// service paths use the closure drain above.
+  func drain() -> Set<PumpSignalObject> {
+    var out: Set<PumpSignalObject> = []
+    drain { out.insert($0) }
     return out
   }
 }

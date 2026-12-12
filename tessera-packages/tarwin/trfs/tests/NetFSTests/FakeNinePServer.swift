@@ -4,7 +4,10 @@ import TarwinNetFS
 /// peer in tests. It parses real wire frames on `writeAll` and queues real
 /// wire reply frames for `readAll`; nothing in the volume implementation is
 /// stubbed or bypassed.
-private enum FakeFailure: Error { case bad, badFid, notFound, noData, exists, notEmpty, unsupported }
+private enum FakeFailure: Error {
+  case bad, badFid, notFound, noData, exists, notEmpty, noSpace, tooBig, unsupported
+  case isDirectory, notDirectory, badHandle
+}
 
 final class FakeNinePServerTransport: NinePByteTransport {
   final class Node {
@@ -32,7 +35,7 @@ final class FakeNinePServerTransport: NinePByteTransport {
   private var xattrReadFids: [UInt32: (name: [UInt8], bytes: [UInt8])] = [:]
   /// An xattr write stream opened by Txattrcreate. The server applies the
   /// attribute at clunk only when exactly the declared bytes arrived.
-  private var xattrWriteFids: [UInt32: (node: Node, name: [UInt8], size: UInt64, flags: UInt32, data: [UInt8])] = [:]
+  private var xattrWriteFids: [UInt32: (node: Node, name: [UInt8], size: UInt64, flags: UInt32, data: [UInt8], covered: Set<Int>)] = [:]
 
   private var output: [UInt8] = []
   private var fids: [UInt32: Node] = [:]
@@ -63,6 +66,8 @@ final class FakeNinePServerTransport: NinePByteTransport {
   /// treat this word as a Boolean: directory removal is Linux AT_REMOVEDIR
   /// (0x200) and every other object removal is zero.
   private(set) var unlinkatFlags: [UInt32] = []
+  /// Exact Linux lcreate flags words received, in wire order.
+  private(set) var lcreateFlags: [UInt32] = []
   /// Exact listxattr pseudo-values this peer has put on the wire.
   private(set) var xattrListPayloads: [[UInt8]] = []
   /// Test-only wire damage: replace the final NUL of a nonempty xattr list,
@@ -88,7 +93,12 @@ final class FakeNinePServerTransport: NinePByteTransport {
         case .noData: message = Array("no data".utf8)
         case .exists: message = Array("file exists".utf8)
         case .notEmpty: message = Array("not empty".utf8)
+        case .noSpace: message = Array("no space".utf8)
+        case .tooBig: message = Array("too big".utf8)
         case .unsupported: message = Array("unsupported".utf8)
+        case .isDirectory: message = Array("is a directory".utf8)
+        case .notDirectory: message = Array("not a directory".utf8)
+        case .badHandle: message = Array("bad file handle".utf8)
         }
         if linux {
           replyType = .rLError
@@ -98,7 +108,12 @@ final class FakeNinePServerTransport: NinePByteTransport {
           case .noData: errno = NinePL.enodata
           case .exists: errno = NinePL.eexist
           case .notEmpty: errno = NinePL.enotempty
+          case .noSpace: errno = NinePL.enospc
+          case .tooBig: errno = NinePL.e2big
           case .unsupported: errno = NinePL.enotsup
+          case .isDirectory: errno = NinePL.eisdir
+          case .notDirectory: errno = NinePL.enotdir
+          case .badHandle: errno = NinePL.ebadf
           case .bad, .badFid: errno = NinePL.eio
           }
           replyPayload = NinePWire.u32(errno)
@@ -171,17 +186,43 @@ final class FakeNinePServerTransport: NinePByteTransport {
     }
     let (name, afterName) = try text(payload, 4)
     guard payload.count == afterName + (mkdir ? 8 : 12) else { throw FakeFailure.bad }
-    guard parent.children[name] == nil else { throw FakeFailure.exists }
-    let node = Node(path: nextPath, name: name, directory: directory, parent: parent)
-    nextPath += 1
-    parent.children[name] = node
-    parent.order.append(name)
     if mkdir {
+      guard parent.children[name] == nil else { throw FakeFailure.exists }
+      let node = Node(path: nextPath, name: name, directory: true, parent: parent)
+      nextPath += 1
+      parent.children[name] = node
+      parent.order.append(name)
       return NinePWire.qid(qid(node))
     }
+
+    // Linux lcreate is open-or-create. O_EXCL retains exclusive-create
+    // authority; without it an existing regular file is opened and O_TRUNC
+    // applies there. O_DIRECTORY creates a missing regular file but the open
+    // fails ENOTDIR, matching the host open syscall beneath QEMU.
+    let flags = u32(payload, afterName)
+    lcreateFlags.append(flags)
+    guard flags & 3 != 3 else { throw FakeFailure.bad }
+    let node: Node
+    let created: Bool
+    if let existing = parent.children[name] {
+      guard flags & NinePL.openExclusive == 0 else { throw FakeFailure.exists }
+      if existing.directory { throw FakeFailure.isDirectory }
+      guard !existing.symlink else { throw FakeFailure.bad }
+      if flags & NinePL.openDirectory != 0 { throw FakeFailure.notDirectory }
+      node = existing
+      created = false
+    } else {
+      node = Node(path: nextPath, name: name, directory: false, parent: parent)
+      nextPath += 1
+      parent.children[name] = node
+      parent.order.append(name)
+      created = true
+    }
+    if created, flags & NinePL.openDirectory != 0 { throw FakeFailure.notDirectory }
+    if !created, flags & NinePL.openTruncate != 0 { node.data = [] }
     fids[fid] = node
     openFids.insert(fid)
-    if !mkdir, u32(payload, afterName) & NinePL.openAppend != 0 {
+    if flags & NinePL.openAppend != 0 {
       appendFids.insert(fid)
       appendOpenSeen = true
     }
@@ -220,6 +261,16 @@ final class FakeNinePServerTransport: NinePByteTransport {
   private func serve(_ type: NinePMessageType, payload: [UInt8]) throws
     -> (NinePMessageType, [UInt8])
   {
+    if !linux {
+      switch type {
+      case .tStatfs, .tLOpen, .tLCreate, .tSymlink, .tMknod, .tRename,
+        .tReadlink, .tGetattr, .tSetattr, .tXattrWalk, .tXattrCreate,
+        .tReaddir, .tFsync, .tLock, .tGetlock, .tLink, .tMkdir, .tRenameat,
+        .tUnlinkat:
+        throw FakeFailure.unsupported
+      default: break
+      }
+    }
     switch type {
     case .tVersion:
       guard payload.count >= 6 else { throw FakeFailure.bad }
@@ -229,6 +280,13 @@ final class FakeNinePServerTransport: NinePByteTransport {
       guard payload.count >= 8 else { throw FakeFailure.bad }
       fids[u32(payload, 0)] = rootNode
       return (.rAttach, NinePWire.qid(qid(rootNode)))
+    case .tFlush:
+      // This synchronous independent peer has no second active frame to
+      // cancel. Exact QEMU behavior is a success reply for a well-formed
+      // oldtag, including a tag that was never active.
+      guard payload.count == 2 else { throw FakeFailure.bad }
+      return (.rFlush, [])
+
     case .tWalk:
       guard payload.count >= 10 else { throw FakeFailure.bad }
       let fid = u32(payload, 0), newfid = u32(payload, 4)
@@ -304,16 +362,18 @@ final class FakeNinePServerTransport: NinePByteTransport {
         // Writes land at their offset in the staged value; nothing is
         // visible on the node until the exact byte count is clunked.
         let offset64 = u64(payload, 4), count = Int(u32(payload, 12))
-        guard payload.count == 16 + count, offset64 <= Int.max,
-          offset64 + UInt64(count) <= stream.size
-        else { throw FakeFailure.bad }
+        guard payload.count == 16 + count, offset64 <= Int.max else { throw FakeFailure.bad }
+        guard offset64 <= stream.size else { throw FakeFailure.noSpace }
         let offset = Int(offset64)
-        if stream.data.count < offset + count {
-          stream.data += [UInt8](repeating: 0, count: offset + count - stream.data.count)
+        let accepted = min(count, Int(stream.size - offset64))
+        let end = offset + accepted
+        if stream.data.count < end {
+          stream.data += [UInt8](repeating: 0, count: end - stream.data.count)
         }
-        stream.data.replaceSubrange(offset..<(offset + count), with: payload[16...])
+        stream.data.replaceSubrange(offset..<end, with: payload[16..<(16 + accepted)])
+        for index in offset..<end { stream.covered.insert(index) }
         xattrWriteFids[writeFid] = stream
-        return (.rWrite, NinePWire.u32(UInt32(count)))
+        return (.rWrite, NinePWire.u32(UInt32(accepted)))
       }
       guard let node = fids[writeFid], openFids.contains(writeFid),
         !node.directory
@@ -335,6 +395,13 @@ final class FakeNinePServerTransport: NinePByteTransport {
       else { throw FakeFailure.badFid }
       let fid = u32(payload, 0)
       let flags = u32(payload, 4)
+      guard flags & 3 != 3 else { throw FakeFailure.bad }
+      if flags & NinePL.openDirectory != 0, !node.directory { throw FakeFailure.notDirectory }
+      if node.directory {
+        guard flags & 3 == 0, flags & NinePL.openTruncate == 0 else { throw FakeFailure.bad }
+      } else if flags & NinePL.openTruncate != 0 {
+        node.data = []
+      }
       openFids.insert(fid)
       if flags & NinePL.openAppend != 0 {
         appendFids.insert(fid)
@@ -382,6 +449,24 @@ final class FakeNinePServerTransport: NinePByteTransport {
       parent.children[name] = node
       parent.order.append(name)
       return (.rSymlink, NinePWire.qid(qid(node)))
+    case .tMknod:
+      guard payload.count >= 4, let parent = fids[u32(payload, 0)], parent.directory,
+        !openFids.contains(u32(payload, 0))
+      else { throw FakeFailure.badFid }
+      let (name, afterName) = try text(payload, 4)
+      guard payload.count == afterName + 16 else { throw FakeFailure.bad }
+      guard parent.children[name] == nil else { throw FakeFailure.exists }
+      let mode = u32(payload, afterName)
+      switch mode & NinePL.typeMask {
+      case NinePL.typeRegular: break
+      case 0: throw FakeFailure.bad
+      default: throw FakeFailure.unsupported
+      }
+      let node = Node(path: nextPath, name: name, directory: false, parent: parent)
+      nextPath += 1
+      parent.children[name] = node
+      parent.order.append(name)
+      return (.rMknod, NinePWire.qid(qid(node)))
     case .tReadlink:
       guard payload.count == 4, let node = fids[u32(payload, 0)], node.symlink,
         !openFids.contains(u32(payload, 0))
@@ -400,6 +485,31 @@ final class FakeNinePServerTransport: NinePByteTransport {
       parent.children[name] = target
       parent.order.append(name)
       return (.rLink, [])
+    case .tLock:
+      // fid[4] type[1] flags[4] start[8] length[8] procid[4] client[s].
+      // As in QEMU the one-client server answers success; flag validation
+      // and the opened-fid requirement are still exact wire authority.
+      guard payload.count >= 31 else { throw FakeFailure.bad }
+      let fid = u32(payload, 0)
+      guard fids[fid] != nil else { throw FakeFailure.badFid }
+      let (_, clientEnd) = try text(payload, 29)
+      guard clientEnd == payload.count, u32(payload, 5) & ~NinePL.lockFlagBlock == 0
+      else { throw FakeFailure.bad }
+      guard openFids.contains(fid) else { throw FakeFailure.badHandle }
+      return (.rLock, [NinePL.lockSuccess])
+    case .tGetlock:
+      // fid[4] type[1] start[8] length[8] procid[4] client[s]; an
+      // uncontended answer is UNLCK with the exact range and client bytes.
+      guard payload.count >= 27 else { throw FakeFailure.bad }
+      let fid = u32(payload, 0)
+      guard fids[fid] != nil else { throw FakeFailure.badFid }
+      let start = u64(payload, 5), length = u64(payload, 13), processID = u32(payload, 21)
+      let (clientID, clientEnd) = try text(payload, 25)
+      guard clientEnd == payload.count else { throw FakeFailure.bad }
+      guard openFids.contains(fid) else { throw FakeFailure.badHandle }
+      var answer = [NinePL.lockTypeUnlocked] + NinePWire.u64(start) + NinePWire.u64(length)
+      answer += NinePWire.u32(processID) + (try NinePWire.string(clientID))
+      return (.rGetlock, answer)
     case .tXattrWalk:
       // fid[4] newfid[4] name[s]; answers the exact byte size the new fid
       // will produce. An empty name is the attribute-list pseudo-value.
@@ -407,7 +517,9 @@ final class FakeNinePServerTransport: NinePByteTransport {
       let sourceFid = u32(payload, 0), newfid = u32(payload, 4)
       guard let node = fids[sourceFid] else { throw FakeFailure.badFid }
       let (name, end) = try text(payload, 8)
-      guard end == payload.count, name.isEmpty || validXattrName(name) else { throw FakeFailure.bad }
+      guard end == payload.count, name.isEmpty || validXattrName(name),
+        fids[newfid] == nil, xattrReadFids[newfid] == nil, xattrWriteFids[newfid] == nil
+      else { throw FakeFailure.bad }
       let value: [UInt8]
       if name.isEmpty {
         for xattrName in node.xattrs.keys where !validXattrName(xattrName) { throw FakeFailure.bad }
@@ -426,15 +538,15 @@ final class FakeNinePServerTransport: NinePByteTransport {
       guard let node = fids[fid] else { throw FakeFailure.badFid }
       let (name, afterName) = try text(payload, 4)
       guard payload.count == afterName + 12, validXattrName(name) else { throw FakeFailure.bad }
-      guard !openFids.contains(fid), xattrReadFids[fid] == nil, xattrWriteFids[fid] == nil,
-        u64(payload, afterName) <= NinePL.xattrSizeMax
+      guard !openFids.contains(fid), xattrReadFids[fid] == nil, xattrWriteFids[fid] == nil
       else { throw FakeFailure.bad }
+      guard u64(payload, afterName) <= NinePL.xattrSizeMax else { throw FakeFailure.tooBig }
       let flags = u32(payload, afterName + 8)
       guard flags & ~(NinePL.xattrCreateOnly | NinePL.xattrReplaceOnly) == 0,
         flags & (NinePL.xattrCreateOnly | NinePL.xattrReplaceOnly)
           != (NinePL.xattrCreateOnly | NinePL.xattrReplaceOnly)
       else { throw FakeFailure.bad }
-      xattrWriteFids[fid] = (node, name, u64(payload, afterName), flags, [])
+      xattrWriteFids[fid] = (node, name, u64(payload, afterName), flags, [], Set<Int>())
       return (.rXattrCreate, [])
     case .tReaddir:
       guard payload.count == 16, let node = fids[u32(payload, 0)], node.directory,
@@ -479,26 +591,34 @@ final class FakeNinePServerTransport: NinePByteTransport {
       guard payload.count == 4 else { throw FakeFailure.bad }
       clunksSeen += 1
       let fid = u32(payload, 0)
+      var commitFailure: FakeFailure?
       if let stream = xattrWriteFids.removeValue(forKey: fid) {
-        // Exactly the declared byte count commits the attribute. The clunk
-        // carries the operation result, so a partial stream is an error,
-        // not a silent no-op. A zero-length stream is the dialect's remove.
-        guard UInt64(stream.data.count) == stream.size else { throw FakeFailure.bad }
-        if stream.size == 0 {
-          guard stream.node.xattrs.removeValue(forKey: stream.name) != nil else {
-            throw FakeFailure.noData
+        // Exactly the declared byte positions commit the attribute. The
+        // clunk carries the operation result, so a partial stream is an
+        // error, not a silent no-op. A zero-length stream is the dialect's
+        // remove. Even a failing clunk still consumes the fid.
+        if UInt64(stream.covered.count) != stream.size {
+          commitFailure = .bad
+        } else if stream.size == 0 {
+          if stream.node.xattrs.removeValue(forKey: stream.name) == nil {
+            commitFailure = .noData
           }
         } else {
           let exists = stream.node.xattrs[stream.name] != nil
-          if stream.flags & NinePL.xattrCreateOnly != 0, exists { throw FakeFailure.exists }
-          if stream.flags & NinePL.xattrReplaceOnly != 0, !exists { throw FakeFailure.noData }
-          stream.node.xattrs[stream.name] = stream.data
+          if stream.flags & NinePL.xattrCreateOnly != 0, exists {
+            commitFailure = .exists
+          } else if stream.flags & NinePL.xattrReplaceOnly != 0, !exists {
+            commitFailure = .noData
+          } else {
+            stream.node.xattrs[stream.name] = stream.data
+          }
         }
       }
       xattrReadFids.removeValue(forKey: fid)
       fids.removeValue(forKey: fid)
       openFids.remove(fid)
       appendFids.remove(fid)
+      if let commitFailure { throw commitFailure }
       return (.rClunk, [])
     case .tRemove:
       guard payload.count == 4, let node = fids[u32(payload, 0)] else { throw FakeFailure.badFid }

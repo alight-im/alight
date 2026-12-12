@@ -365,6 +365,19 @@ final class NinePServerTests: XCTestCase {
     XCTAssertEqual(try client.write(fid: 1, offset: 0, bytes: [9, 8, 7]), 3)
     XCTAssertEqual(try client.read(fid: 1, offset: 0, count: 3), [9, 8, 7])
     XCTAssertEqual(try client.stat(1).length, 3)
+
+    // Linux operation numbers are not aliases of base operations. After a
+    // base version negotiation even a structurally valid Tstatfs remains
+    // operation-not-supported rather than accidentally entering dotl code.
+    let (reply, _) = try rpc(clientEnd, .tStatfs, tag: 90, payload: NinePWire.u32(1))
+    XCTAssertEqual(reply, .rError)
+
+    // Flush is common dialect-independent wire surface. With synchronous
+    // service there is no old request to cancel, so exact QEMU behavior is
+    // Rflush for a well-formed oldtag and an error for malformed length.
+    XCTAssertNoThrow(try client.flush(tag: 77))
+    let (badFlush, _) = try rpc(clientEnd, .tFlush, tag: 91, payload: [0])
+    XCTAssertEqual(badFlush, .rError)
     XCTAssertNil(clientEnd.failure)
   }
 
@@ -496,6 +509,176 @@ final class NinePServerTests: XCTestCase {
     childWalk += try NinePWire.string(Array("child".utf8))
     let (childType, _) = try rpc(endpoint, .tWalk, tag: 7, payload: childWalk)
     XCTAssertEqual(childType, .rLError)
+  }
+
+  /// Linux Tmknod carries exact mode type bits. A regular file is created
+  /// without consuming its parent fid; missing type bits are malformed and
+  /// host-only special node kinds answer unsupported rather than silently
+  /// becoming regular files in the A.5 backing volume.
+  func testLinuxMknodCreatesOnlyRepresentableRegularFiles() throws {
+    let (backing, endpoint) = rawMounted()
+    _ = try rawLinuxAttach(endpoint, fid: 10)
+
+    func errno(_ answer: (NinePMessageType, [UInt8])) -> UInt32? {
+      answer.0 == .rLError ? NinePWire.readU32(answer.1, 0) : nil
+    }
+    func mknod(_ name: String, mode: UInt32, tag: UInt16) throws -> (NinePMessageType, [UInt8]) {
+      var payload = NinePWire.u32(10) + (try NinePWire.string(Array(name.utf8)))
+      payload += NinePWire.u32(mode) + NinePWire.u32(0) + NinePWire.u32(0) + NinePWire.u32(0)
+      return try rpc(endpoint, .tMknod, tag: tag, payload: payload)
+    }
+
+    let (type, answer) = try mknod("made", mode: NinePL.typeRegular | 0o640, tag: 3)
+    XCTAssertEqual(type, .rMknod)
+    let node = try backing.lookup(parent: 1, name: Array("made".utf8))
+    XCTAssertEqual(try backing.attributes(node).type, .file)
+    XCTAssertEqual(try NinePWire.readQid(answer, 0).path, node)
+
+    XCTAssertEqual(errno(try mknod("made", mode: NinePL.typeRegular, tag: 4)), NinePL.eexist)
+    XCTAssertEqual(errno(try mknod("badtype", mode: 0o640, tag: 5)), NinePL.einval)
+    XCTAssertEqual(errno(try mknod("pipe", mode: NinePL.typeFIFO, tag: 6)), NinePL.enotsup)
+    XCTAssertThrowsError(try backing.lookup(parent: 1, name: Array("badtype".utf8)))
+    XCTAssertThrowsError(try backing.lookup(parent: 1, name: Array("pipe".utf8)))
+    XCTAssertNil(endpoint.failure)
+  }
+
+  /// Linux open flags are wire authority rather than Boolean hints. In
+  /// particular lcreate is open-or-create unless O_EXCL is present, O_TRUNC
+  /// acts on that preexisting object, and O_DIRECTORY carries ENOTDIR/EISDIR
+  /// exactly as the host open syscall QEMU forwards these flags to.
+  func testLinuxOpenAndCreateFlagsAreExact() throws {
+    let (backing, endpoint) = rawMounted()
+    let existing = try backing.create(parent: 1, name: Array("existing".utf8), directory: false)
+    _ = try backing.write(existing, offset: 0, bytes: [1, 2, 3])
+    _ = try backing.create(parent: 1, name: Array("directory".utf8), directory: true)
+    _ = try rawLinuxAttach(endpoint, fid: 10)
+
+    var walk = NinePWire.u32(10) + NinePWire.u32(11) + NinePWire.u16(1)
+    walk += try NinePWire.string(Array("existing".utf8))
+    XCTAssertEqual(try rpc(endpoint, .tWalk, tag: 3, payload: walk).0, .rWalk)
+
+    func clone(_ source: UInt32, _ newfid: UInt32, tag: UInt16) throws {
+      let empty = NinePWire.u32(source) + NinePWire.u32(newfid) + NinePWire.u16(0)
+      XCTAssertEqual(try rpc(endpoint, .tWalk, tag: tag, payload: empty).0, .rWalk)
+    }
+    func errno(_ answer: (NinePMessageType, [UInt8])) -> UInt32? {
+      answer.0 == .rLError ? NinePWire.readU32(answer.1, 0) : nil
+    }
+    func lopen(_ fid: UInt32, flags: UInt32, tag: UInt16) throws -> (NinePMessageType, [UInt8]) {
+      try rpc(endpoint, .tLOpen, tag: tag, payload: NinePWire.u32(fid) + NinePWire.u32(flags))
+    }
+    func lcreate(_ fid: UInt32, name: String, flags: UInt32, tag: UInt16)
+      throws -> (NinePMessageType, [UInt8])
+    {
+      var payload = NinePWire.u32(fid) + (try NinePWire.string(Array(name.utf8)))
+      payload += NinePWire.u32(flags) + NinePWire.u32(0) + NinePWire.u32(0)
+      return try rpc(endpoint, .tLCreate, tag: tag, payload: payload)
+    }
+
+    // O_DIRECTORY rejects a regular file without consuming or opening the
+    // fid; the same fid can then be opened normally. A directory satisfies it.
+    try clone(11, 20, tag: 4)
+    XCTAssertEqual(errno(try lopen(20, flags: NinePL.openDirectory, tag: 5)), NinePL.enotdir)
+    XCTAssertEqual(try lopen(20, flags: 0, tag: 6).0, .rLOpen)
+    try clone(10, 21, tag: 7)
+    XCTAssertEqual(try lopen(21, flags: NinePL.openDirectory, tag: 8).0, .rLOpen)
+    try clone(11, 22, tag: 9)
+    XCTAssertEqual(errno(try lopen(22, flags: 3, tag: 10)), NinePL.einval)
+
+    // Without O_EXCL, lcreate opens the preexisting regular file rather than
+    // failing EEXIST. O_TRUNC applies only because the object preexisted.
+    try clone(10, 23, tag: 11)
+    XCTAssertEqual(try lcreate(23, name: "existing", flags: 0, tag: 12).0, .rLCreate)
+    let read = NinePWire.u32(23) + NinePWire.u64(0) + NinePWire.u32(3)
+    let (readType, readAnswer) = try rpc(endpoint, .tRead, tag: 13, payload: read)
+    XCTAssertEqual(readType, .rRead)
+    XCTAssertEqual(Array(readAnswer[4...]), [1, 2, 3])
+    XCTAssertEqual(try rpc(endpoint, .tClunk, tag: 14, payload: NinePWire.u32(23)).0, .rClunk)
+
+    try clone(10, 24, tag: 15)
+    XCTAssertEqual(
+      try lcreate(24, name: "existing", flags: 2 | NinePL.openTruncate, tag: 16).0, .rLCreate)
+    XCTAssertEqual(try backing.read(existing, offset: 0, count: 8), [])
+
+    // O_EXCL is the exclusive-create bit. Its failure must leave the parent
+    // fid unopened and reusable, exactly as a failed host open does.
+    try clone(10, 25, tag: 17)
+    XCTAssertEqual(
+      errno(try lcreate(25, name: "existing", flags: NinePL.openExclusive, tag: 18)), NinePL.eexist)
+    XCTAssertEqual(try lcreate(25, name: "existing", flags: 0, tag: 19).0, .rLCreate)
+
+    // O_CREAT host semantics answer EISDIR for an existing directory even
+    // when O_DIRECTORY is absent, and access mode three is invalid.
+    try clone(10, 26, tag: 20)
+    XCTAssertEqual(errno(try lcreate(26, name: "directory", flags: 0, tag: 21)), NinePL.eisdir)
+    try clone(10, 27, tag: 22)
+    XCTAssertEqual(errno(try lcreate(27, name: "ghost", flags: 3, tag: 23)), NinePL.einval)
+
+    // The host syscall creates a missing regular file before O_DIRECTORY
+    // makes its open fail ENOTDIR. The error leaves the parent fid reusable;
+    // retrying without that bit now opens the object created by the failed
+    // operation rather than requiring another create.
+    try clone(10, 28, tag: 24)
+    XCTAssertEqual(
+      errno(try lcreate(28, name: "ghost", flags: 2 | NinePL.openDirectory, tag: 25)),
+      NinePL.enotdir)
+    XCTAssertNoThrow(try backing.lookup(parent: 1, name: Array("ghost".utf8)))
+    XCTAssertEqual(try lcreate(28, name: "ghost", flags: 2, tag: 26).0, .rLCreate)
+    XCTAssertNil(endpoint.failure)
+  }
+
+  /// Linux byte-range lock frames preserve QEMU's one-client server rule:
+  /// opened fids receive LOCK success and GETLOCK answers UNLCK with the
+  /// exact range/client bytes, while bare unopened object fids are EBADF and
+  /// unknown lock flags are invalid.
+  func testLinuxByteRangeLockWireSemantics() throws {
+    let (backing, endpoint) = rawMounted()
+    _ = try backing.create(parent: 1, name: Array("locked".utf8), directory: false)
+    _ = try rawLinuxAttach(endpoint, fid: 10)
+    var walk = NinePWire.u32(10) + NinePWire.u32(11) + NinePWire.u16(1)
+    walk += try NinePWire.string(Array("locked".utf8))
+    XCTAssertEqual(try rpc(endpoint, .tWalk, tag: 3, payload: walk).0, .rWalk)
+
+    func errno(_ answer: (NinePMessageType, [UInt8])) -> UInt32? {
+      answer.0 == .rLError ? NinePWire.readU32(answer.1, 0) : nil
+    }
+    func lockPayload(_ fid: UInt32, flags: UInt32) throws -> [UInt8] {
+      var payload = NinePWire.u32(fid) + [NinePL.lockTypeWrite] + NinePWire.u32(flags)
+      payload += NinePWire.u64(7) + NinePWire.u64(19) + NinePWire.u32(1234)
+      payload += try NinePWire.string(Array("client-a".utf8))
+      return payload
+    }
+
+    XCTAssertEqual(errno(try rpc(endpoint, .tLock, tag: 4, payload: lockPayload(11, flags: 0))), NinePL.ebadf)
+    let open = NinePWire.u32(11) + NinePWire.u32(2)
+    XCTAssertEqual(try rpc(endpoint, .tLOpen, tag: 5, payload: open).0, .rLOpen)
+
+    let (lockType, lockAnswer) = try rpc(endpoint, .tLock, tag: 6, payload: lockPayload(11, flags: 0))
+    XCTAssertEqual(lockType, .rLock)
+    XCTAssertEqual(lockAnswer, [NinePL.lockSuccess])
+    XCTAssertEqual(errno(try rpc(endpoint, .tLock, tag: 7, payload: lockPayload(11, flags: 2))), NinePL.einval)
+
+    var getlock = NinePWire.u32(11) + [NinePL.lockTypeWrite]
+    getlock += NinePWire.u64(7) + NinePWire.u64(19) + NinePWire.u32(1234)
+    getlock += try NinePWire.string(Array("client-a".utf8))
+    let (getType, getAnswer) = try rpc(endpoint, .tGetlock, tag: 8, payload: getlock)
+    XCTAssertEqual(getType, .rGetlock)
+    XCTAssertEqual(getAnswer[0], NinePL.lockTypeUnlocked)
+    XCTAssertEqual(NinePWire.readU64(getAnswer, 1), 7)
+    XCTAssertEqual(NinePWire.readU64(getAnswer, 9), 19)
+    XCTAssertEqual(NinePWire.readU32(getAnswer, 17), 1234)
+    XCTAssertEqual(Array(getAnswer[23...]), Array("client-a".utf8))
+
+    // The string field itself may be empty: without Tlock's flags word the
+    // minimum GETLOCK frame is 27 bytes, not 28. Exact frame validation must
+    // not invent a nonempty-client requirement.
+    var emptyGetlock = NinePWire.u32(11) + [NinePL.lockTypeWrite]
+    emptyGetlock += NinePWire.u64(1) + NinePWire.u64(2) + NinePWire.u32(3)
+    emptyGetlock += try NinePWire.string([])
+    let (emptyType, emptyAnswer) = try rpc(endpoint, .tGetlock, tag: 9, payload: emptyGetlock)
+    XCTAssertEqual(emptyType, .rGetlock)
+    XCTAssertEqual(emptyAnswer.count, 23)
+    XCTAssertNil(endpoint.failure)
   }
 
   /// An empty xattrwalk names Linux's listxattr pseudo-value. Its wire
@@ -637,6 +820,19 @@ final class NinePServerTests: XCTestCase {
     try write(22, offset: 0, bytes: [97, 98], tag: 38)
     XCTAssertEqual(try clunk(22, tag: 39).0, .rClunk)
     XCTAssertEqual(try backing.getXattr(file, name: Array("user.positioned".utf8)), [97, 98, 99])
+
+    // A write crossing the staged end is truncated and answers its accepted
+    // count; an offset wholly beyond the end is ENOSPC.
+    try clone(23, tag: 40)
+    XCTAssertEqual(try create(23, name: "user.truncated", size: 2, flags: 0, tag: 41).0, .rXattrCreate)
+    let crossing = NinePWire.u32(23) + NinePWire.u64(0) + NinePWire.u32(3) + [1, 2, 3]
+    let (crossType, crossAnswer) = try rpc(endpoint, .tWrite, tag: 42, payload: crossing)
+    XCTAssertEqual(crossType, .rWrite)
+    XCTAssertEqual(NinePWire.readU32(crossAnswer, 0), 2)
+    let beyond = NinePWire.u32(23) + NinePWire.u64(3) + NinePWire.u32(1) + [4]
+    XCTAssertEqual(errno(try rpc(endpoint, .tWrite, tag: 43, payload: beyond)), NinePL.enospc)
+    XCTAssertEqual(try clunk(23, tag: 44).0, .rClunk)
+    XCTAssertEqual(try backing.getXattr(file, name: Array("user.truncated".utf8)), [1, 2])
 
     // The Linux/QEMU value ceiling is E2BIG, embedded NUL is not a valid
     // xattr name, and a partial staged stream errors at its committing

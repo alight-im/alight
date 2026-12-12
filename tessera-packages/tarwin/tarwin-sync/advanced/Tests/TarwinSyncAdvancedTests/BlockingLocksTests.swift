@@ -6,6 +6,8 @@ import XCTest
 @testable import TarwinSync
 @testable import TarwinSyncAdvanced
 
+private struct BlockingScopedFailure: Error {}
+
 /// Fixed-storage fixtures put the noncopyable primitives inside reference
 /// objects. That is the same layout a scheduler uses in the kernel: primitive
 /// storage is pinned, while the machine may be reached across a dispatch edge.
@@ -594,6 +596,46 @@ final class BlockingLocksTests: XCTestCase {
     XCTAssertEqual(fixture.mutex.unlockBlocking(thread: 1, machine: &machine), .unlocked)
   }
 
+  /// Scoped paravirtual acquisition preserves the exact steal-time and
+  /// directed-yield admission policy. A timed-out scope is still only an
+  /// admission refusal: the probe and yield run, the body does not and the
+  /// hidden-release pairing is never entered.
+  func testScopedParavirtualYieldTimeoutPreservesEvidenceAndRunsNoBody() throws {
+    let fixture = try XCTUnwrap(MutexFixture())
+    var machine = BlockingMachine()
+    machine.mutexEnds = [.timeout]
+    XCTAssertEqual(
+      fixture.mutex.lockBlocking(
+        thread: 1, context: 101, precedence: 5, ownerRunning: false,
+        machine: &machine), .acquired)
+
+    var bodyRuns = 0
+    var yields: [UInt64] = []
+    let result: BlockingScopedLockResult<Int> = fixture.mutex.withLockBlockingParavirtualYield(
+      thread: 2, context: 202, precedence: 9, ownerRunning: true,
+      deadline: 99, machine: &machine,
+      paravirtualOwner: { _ in
+        MutexParavirtualOwnerEvidence(cpu: 7, preempted: true)
+      },
+      yieldToOwner: { cpu in yields.append(cpu) }
+    ) {
+      bodyRuns += 1
+      return 0
+    }
+    switch consume result {
+    case .completed:
+      XCTFail("timed-out scoped paravirtual acquisition ran its body")
+    case .timeout:
+      break
+    default:
+      XCTFail("machine timeout was reported as incorrect scoped evidence")
+    }
+    XCTAssertEqual(yields, [7])
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertEqual(machine.mutexParks.count, 1)
+    XCTAssertEqual(fixture.mutex.unlockBlocking(thread: 1, machine: &machine), .unlocked)
+  }
+
   /// This is the decisive ownership race: admission has queued thread 2, but
   /// the owner hands the mutex to it before the parking machine can answer
   /// timeout. Cancellation then must fail and the blocking result must be
@@ -633,6 +675,119 @@ final class BlockingLocksTests: XCTestCase {
     XCTAssertEqual(fixture.mutex.unlock(thread: 2), .unlocked)
   }
 
+  /// Scoped mutex acquisition keeps neither the admission ticket nor the
+  /// ownership-release pairing in caller code. The body result is returned
+  /// only after exact ownership has been retired, and a throwing body follows
+  /// the same deferred release path rather than stranding the mutex.
+  func testScopedMutexBlockingReturnsValueAndReleasesAcrossThrow() throws {
+    let fixture = try XCTUnwrap(MutexFixture())
+    var machine = BlockingMachine()
+
+    let result: BlockingScopedLockResult<Int> = fixture.mutex.withLockBlocking(
+      thread: 1, context: 101, precedence: 5, ownerRunning: false,
+      machine: &machine
+    ) {
+      XCTAssertEqual(fixture.mutex.currentOwner(), 1)
+      return 31
+    }
+    switch consume result {
+    case .completed(let value):
+      XCTAssertEqual(value, 31)
+    default:
+      XCTFail("uncontended scoped mutex acquisition did not complete")
+    }
+    XCTAssertTrue(machine.mutexParks.isEmpty)
+    XCTAssertEqual(fixture.mutex.currentOwner(), 0)
+
+    var bodyRuns = 0
+    do {
+      let throwing: BlockingScopedLockResult<Int> = try fixture.mutex.withLockBlocking(
+        thread: 1, context: 101, precedence: 5, ownerRunning: false,
+        machine: &machine
+      ) { () -> Int in
+        bodyRuns += 1
+        throw BlockingScopedFailure()
+      }
+      _ = consume throwing
+      XCTFail("throwing scoped mutex body returned normally")
+    } catch {
+      XCTAssertTrue(error is BlockingScopedFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(fixture.mutex.currentOwner(), 0)
+    XCTAssertEqual(
+      fixture.mutex.lock(thread: 2, context: 202, precedence: 4, ownerRunning: false),
+      .acquired)
+    XCTAssertEqual(fixture.mutex.unlock(thread: 2), .unlocked)
+  }
+
+  /// Scoped refusal is the primitive's exact blocking-admission evidence,
+  /// not a fabricated empty body result. A deadline winning before ownership
+  /// transfer removes the queued ticket and leaves no mutex ownership behind.
+  func testScopedMutexTimeoutRunsNoBodyAndRetractsAdmission() throws {
+    let fixture = try XCTUnwrap(MutexFixture())
+    var machine = BlockingMachine()
+    machine.mutexEnds = [.timeout]
+    XCTAssertEqual(
+      fixture.mutex.lock(thread: 1, context: 101, precedence: 5, ownerRunning: false),
+      .acquired)
+
+    var bodyRuns = 0
+    let result: BlockingScopedLockResult<Int> = fixture.mutex.withLockBlocking(
+      thread: 2, context: 202, precedence: 8, ownerRunning: false,
+      deadline: 44, machine: &machine
+    ) {
+      bodyRuns += 1
+      return 0
+    }
+    switch consume result {
+    case .completed:
+      XCTFail("timed-out scoped mutex acquisition ran its body")
+    case .timeout:
+      break
+    default:
+      XCTFail("machine timeout was reported as incorrect scoped evidence")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertEqual(machine.mutexParks.count, 1)
+    XCTAssertEqual(fixture.mutex.unlock(thread: 1), .unlocked)
+  }
+
+  /// Interrupt-safe mutex scoping does not turn the sleeping lock into an
+  /// interrupt-held spin lock: admission and release gates are masked as
+  /// independent primitive edges, while the caller body runs between those
+  /// exact token intervals.
+  func testScopedMutexInterruptFormMasksPrimitiveEdgesOnly() throws {
+    let fixture = try XCTUnwrap(MutexFixture())
+    var machine = BlockingMachine()
+    let events = EventLog()
+    var token: UInt64 = 0
+    let mask: () -> UInt64 = {
+      token += 1
+      events.append("mask:\(token)")
+      return token
+    }
+    let restore: (UInt64) -> Void = { events.append("restore:\($0)") }
+
+    let result: BlockingScopedLockResult<Int> = fixture.mutex.withLockBlockingInterrupts(
+      thread: 1, context: 101, precedence: 5, ownerRunning: false,
+      machine: &machine, mask: mask, restore: restore
+    ) {
+      events.append("body")
+      return 6
+    }
+    switch consume result {
+    case .completed(let value):
+      XCTAssertEqual(value, 6)
+    default:
+      XCTFail("uncontended interrupt-scoped mutex acquisition did not complete")
+    }
+    XCTAssertEqual(events.values, [
+      "mask:1", "restore:1", "body", "mask:2", "restore:2",
+    ])
+    XCTAssertEqual(fixture.mutex.currentOwner(), 0)
+  }
+
   func testRwReadTimeoutCancelsAndWriteUnlockForwardsExactWake() throws {
     let fixture = try XCTUnwrap(RwFixture())
     var machine = BlockingMachine()
@@ -662,6 +817,116 @@ final class BlockingLocksTests: XCTestCase {
         inheritedContext: 303, inheritedPrecedence: 6)
     ])
     XCTAssertEqual(fixture.lock.unlockReadBlocking(thread: 3, machine: &machine), .unlocked)
+  }
+
+  /// Scoped reader-writer acquisition returns the body's value only after
+  /// the matching ownership edge has run. A throwing shared scope releases
+  /// its active reader record, so later exclusive admission is not delayed
+  /// by ownership the caller never had a chance to release manually.
+  func testScopedRwBlockingReturnsValueAndReleasesAcrossThrow() throws {
+    let fixture = try XCTUnwrap(RwFixture())
+    var machine = BlockingMachine()
+
+    let written: BlockingScopedLockResult<Int> = fixture.lock.withWriteLockBlocking(
+      thread: 1, context: 101, precedence: 4, machine: &machine
+    ) {
+      return 19
+    }
+    switch consume written {
+    case .completed(let value):
+      XCTAssertEqual(value, 19)
+    default:
+      XCTFail("uncontended scoped writer acquisition did not complete")
+    }
+    XCTAssertEqual(
+      fixture.lock.writeLock(thread: 2, context: 202, precedence: 5),
+      .acquired)
+    XCTAssertEqual(fixture.lock.unlockWrite(thread: 2), .unlocked)
+
+    var bodyRuns = 0
+    do {
+      let throwing: BlockingScopedLockResult<Int> = try fixture.lock.withReadLockBlocking(
+        thread: 1, context: 101, precedence: 4, machine: &machine
+      ) { () -> Int in
+        bodyRuns += 1
+        throw BlockingScopedFailure()
+      }
+      _ = consume throwing
+      XCTFail("throwing scoped reader body returned normally")
+    } catch {
+      XCTAssertTrue(error is BlockingScopedFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(
+      fixture.lock.writeLock(thread: 2, context: 202, precedence: 5),
+      .acquired)
+    XCTAssertEqual(fixture.lock.unlockWrite(thread: 2), .unlocked)
+  }
+
+  /// A scoped reader blocked behind a writer preserves the exact timeout
+  /// outcome. No body runs, cancellation retracts the queued read ticket and
+  /// the original writer remains the only ownership to release.
+  func testScopedRwTimeoutRunsNoBodyAndRetractsAdmission() throws {
+    let fixture = try XCTUnwrap(RwFixture())
+    var machine = BlockingMachine()
+    machine.rwEnds = [.timeout]
+    XCTAssertEqual(
+      fixture.lock.writeLock(thread: 1, context: 101, precedence: 4),
+      .acquired)
+
+    var bodyRuns = 0
+    let result: BlockingScopedLockResult<Int> = fixture.lock.withReadLockBlocking(
+      thread: 2, context: 202, precedence: 7,
+      deadline: 33, machine: &machine
+    ) {
+      bodyRuns += 1
+      return 0
+    }
+    switch consume result {
+    case .completed:
+      XCTFail("timed-out scoped read acquisition ran its body")
+    case .timeout:
+      break
+    default:
+      XCTFail("machine timeout was reported as incorrect scoped evidence")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertEqual(machine.rwParks.map(\.1), [.read])
+    XCTAssertEqual(fixture.lock.unlockWrite(thread: 1), .unlocked)
+  }
+
+  /// Interrupt-safe reader-writer scoping masks admission and release as
+  /// independent short primitive edges. The body is deliberately outside both
+  /// exact token intervals because sleeping-lock ownership itself is not an
+  /// interrupt-masked section.
+  func testScopedRwInterruptFormMasksPrimitiveEdgesOnly() throws {
+    let fixture = try XCTUnwrap(RwFixture())
+    var machine = BlockingMachine()
+    let events = EventLog()
+    var token: UInt64 = 0
+    let mask: () -> UInt64 = {
+      token += 1
+      events.append("mask:\(token)")
+      return token
+    }
+    let restore: (UInt64) -> Void = { events.append("restore:\($0)") }
+
+    let result: BlockingScopedLockResult<Int> = fixture.lock.withWriteLockBlockingInterrupts(
+      thread: 1, context: 101, precedence: 4,
+      machine: &machine, mask: mask, restore: restore
+    ) {
+      events.append("body")
+      return 8
+    }
+    switch consume result {
+    case .completed(let value):
+      XCTAssertEqual(value, 8)
+    default:
+      XCTFail("uncontended interrupt-scoped writer acquisition did not complete")
+    }
+    XCTAssertEqual(events.values, [
+      "mask:1", "restore:1", "body", "mask:2", "restore:2",
+    ])
   }
 
   /// The blocking adapter passes the caller's architecture relaxation hint

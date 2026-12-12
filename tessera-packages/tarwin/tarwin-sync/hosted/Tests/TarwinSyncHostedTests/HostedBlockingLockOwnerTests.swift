@@ -5,6 +5,8 @@ import TarwinSyncAdvanced
 import TarwinSyncHosted
 import XCTest
 
+private struct HostedScopedLockFailure: Error {}
+
 private final class LockOwnerResultBox<Value>: @unchecked Sendable {
   private let lock = NSLock()
   private var stored: Value?
@@ -284,5 +286,189 @@ final class HostedBlockingLockOwnerTests: XCTestCase {
     XCTAssertEqual(finishLockOwner(writer), .acquired)
     XCTAssertEqual(finishLockOwner(reader), .acquired)
     XCTAssertEqual(machine.parkedThreadCount, 0)
+  }
+
+  /// Scoped forms make the same unbound refusal before touching primitive
+  /// state as the explicit current-thread operations. In particular, no body
+  /// can accidentally execute without the ownership discipline the machine
+  /// binding supplies.
+  func testUnboundScopedFormsDoNotRunOrMutate() throws {
+    let fixture = try XCTUnwrap(HostedMutex(capacity: 2))
+    let rw = try XCTUnwrap(HostedRwLock(capacity: 2))
+    let machine = HostedBlockingMachine()
+    var bodyRuns = 0
+
+    let mutexResult: HostedBlockingScopedLockResult<Int> = fixture.withLockCurrentThreadBlocking(
+      context: 1, precedence: 1, ownerRunning: false, machine: machine
+    ) {
+      bodyRuns += 1
+      return 0
+    }
+    switch consume mutexResult {
+    case .unbound:
+      break
+    default:
+      XCTFail("unbound scoped mutex acquisition did not answer unbound")
+    }
+
+    let readResult: HostedBlockingScopedLockResult<Int> = rw.withReadLockCurrentThreadBlocking(
+      context: 1, precedence: 1, machine: machine
+    ) {
+      bodyRuns += 1
+      return 0
+    }
+    switch consume readResult {
+    case .unbound:
+      break
+    default:
+      XCTFail("unbound scoped read acquisition did not answer unbound")
+    }
+
+    let writeResult: HostedBlockingScopedLockResult<Int> = rw.withWriteLockCurrentThreadBlocking(
+      context: 1, precedence: 1, machine: machine
+    ) {
+      bodyRuns += 1
+      return 0
+    }
+    switch consume writeResult {
+    case .unbound:
+      break
+    default:
+      XCTFail("unbound scoped write acquisition did not answer unbound")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertEqual(
+      fixture.mutex.lock(thread: 9, context: 9, precedence: 1, ownerRunning: false), .acquired)
+    XCTAssertEqual(fixture.mutex.unlock(thread: 9), .unlocked)
+    XCTAssertEqual(
+      rw.lock.writeLock(thread: 9, context: 9, precedence: 1, donate: { _ in }), .acquired)
+    XCTAssertEqual(rw.lock.unlockWrite(thread: 9), .unlocked)
+  }
+
+  /// A bound scoped mutex body returns ordinary values while its hidden
+  /// admission and ownership are retired by the composition. When the body
+  /// throws, the same deferred release still runs before the error escapes,
+  /// so a later explicit acquisition observes an unlocked mutex.
+  func testMutexScopedCurrentThreadReturnsValueAndReleasesAcrossThrow() throws {
+    let fixture = try XCTUnwrap(HostedMutex(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    let result: HostedBlockingScopedLockResult<Int> = fixture.withLockCurrentThreadBlocking(
+      context: 11, precedence: 4, ownerRunning: false, machine: machine
+    ) {
+      XCTAssertEqual(fixture.mutex.currentOwner(), 1)
+      return 44
+    }
+    switch consume result {
+    case .completed(let value):
+      XCTAssertEqual(value, 44)
+    default:
+      XCTFail("bound uncontended scoped mutex acquisition did not complete")
+    }
+    XCTAssertEqual(fixture.mutex.currentOwner(), 0)
+
+    var bodyRuns = 0
+    do {
+      let throwing: HostedBlockingScopedLockResult<Int> = try fixture.withLockCurrentThreadBlocking(
+        context: 11, precedence: 4, ownerRunning: false, machine: machine
+      ) { () -> Int in
+        bodyRuns += 1
+        throw HostedScopedLockFailure()
+      }
+      _ = consume throwing
+      XCTFail("throwing bound scoped mutex body returned normally")
+    } catch {
+      XCTAssertTrue(error is HostedScopedLockFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(fixture.mutex.currentOwner(), 0)
+    XCTAssertEqual(
+      fixture.mutex.lock(thread: 9, context: 9, precedence: 1, ownerRunning: false), .acquired)
+    XCTAssertEqual(fixture.mutex.unlock(thread: 9), .unlocked)
+  }
+
+  /// Interrupt-safe hosted scoping keeps the sleeping mutex's mask intervals
+  /// narrow: one pair around admission's gate edge and one around release's.
+  /// The hosted body remains outside those intervals, exactly as in the
+  /// primitive composition.
+  func testMutexScopedInterruptIntervalsRemainPrimitiveEdges() throws {
+    let fixture = try XCTUnwrap(HostedMutex(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    let events = LockOwnerResultBox<[String]>()
+    events.store([])
+    func mask() -> UInt64 {
+      var log = events.load() ?? []
+      log.append("mask")
+      events.store(log)
+      return 42
+    }
+    func restore(_ token: UInt64) {
+      var log = events.load() ?? []
+      log.append("restore:\(token)")
+      events.store(log)
+    }
+
+    let result: HostedBlockingScopedLockResult<Int> = fixture.withLockCurrentThreadBlockingInterrupts(
+      context: 11, precedence: 4, ownerRunning: false,
+      machine: machine, mask: mask, restore: restore
+    ) {
+      var log = events.load() ?? []
+      log.append("body")
+      events.store(log)
+      return 6
+    }
+    switch consume result {
+    case .completed(let value):
+      XCTAssertEqual(value, 6)
+    default:
+      XCTFail("bound interrupt-scoped mutex acquisition did not complete")
+    }
+    XCTAssertEqual(events.load(), ["mask", "restore:42", "body", "mask", "restore:42"])
+  }
+
+  /// Bound scoped reader-writer forms hide only the pairing, not primitive
+  /// behavior: an exclusive body observes write ownership, its deferred
+  /// release permits the next writer immediately, and a throwing shared body
+  /// retires its active reader record before the error escapes.
+  func testRwScopedCurrentThreadFormsReleaseExactOwnership() throws {
+    let fixture = try XCTUnwrap(HostedRwLock(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    let written: HostedBlockingScopedLockResult<Int> = fixture.withWriteLockCurrentThreadBlocking(
+      context: 11, precedence: 4, machine: machine
+    ) {
+      return 17
+    }
+    switch consume written {
+    case .completed(let value):
+      XCTAssertEqual(value, 17)
+    default:
+      XCTFail("bound uncontended scoped writer acquisition did not complete")
+    }
+    XCTAssertEqual(
+      fixture.lock.writeLock(thread: 9, context: 9, precedence: 1, donate: { _ in }), .acquired)
+    XCTAssertEqual(fixture.lock.unlockWrite(thread: 9), .unlocked)
+
+    do {
+      let throwing: HostedBlockingScopedLockResult<Int> = try fixture.withReadLockCurrentThreadBlocking(
+        context: 11, precedence: 4, machine: machine
+      ) { () -> Int in
+        throw HostedScopedLockFailure()
+      }
+      _ = consume throwing
+      XCTFail("throwing bound scoped reader body returned normally")
+    } catch {
+      XCTAssertTrue(error is HostedScopedLockFailure)
+    }
+    XCTAssertEqual(
+      fixture.lock.writeLock(thread: 9, context: 9, precedence: 1, donate: { _ in }), .acquired)
+    XCTAssertEqual(fixture.lock.unlockWrite(thread: 9), .unlocked)
   }
 }

@@ -488,6 +488,271 @@ final class KMetalExecutionTests: XCTestCase {
     }
   }
 
+  func testReleaseTimelineTerminatesWhenTheOpenAddressTableIsFull() {
+    withExecutionEngine(
+      submissionCapacity: 2, commandsPerSubmission: 1, operationsPerSubmission: 1,
+      timelineCapacity: 1
+    ) { engine, queues, buffers, space, context, queue, commandSlots in
+      guard
+        let writer = buffers.create(
+          context: context, space: &space, binding: 22, bytes: 0x1000, access: executionWrite)
+      else { return XCTFail() }
+
+      for round in 0..<2 {
+        let timeline = UInt64(71 + round)
+        guard
+          var batch = KMetalCommandBuffer(
+            context: context, slots: executionCommandSlice(commandSlots, index: round, count: 1))
+        else { return XCTFail() }
+        XCTAssertNil(batch.fill(
+          writer, offset: 0, bytes: 8, value: 1, context: context, buffers: buffers))
+        XCTAssertTrue(batch.commit(context: context, buffers: &buffers))
+        var ticket: UInt64?
+        executionOperations([.wait(KMetalTimelinePoint(timeline: timeline, value: 4))]) {
+          operations in
+          ticket = engine.submit(
+            queue: queue, serial: UInt64(round + 1), buffer: &batch,
+            timelineOperations: operations, schedule: nil, context: context,
+            queues: &queues, realtimeAuthority: false,
+            admitTimeline: { _, _, _ in true }, validateCommand: { _, _ in true })
+        }
+        guard let ticket else { return XCTFail("full-table execution refused") }
+        XCTAssertTrue(
+          engine.drainForReset(
+            ticket: ticket, queues: &queues, deliverSignal: { _, _ in },
+            publishEvent: { _ in }))
+        XCTAssertTrue(engine.releaseExecution(ticket, buffer: &batch))
+        XCTAssertTrue(batch.finish(buffers: &buffers))
+        XCTAssertTrue(engine.retire(ticket, referencesDrained: { true }))
+        // The only timeline state occupies the whole open-addressed table.
+        // Releasing it must not scan forever looking for an empty successor.
+        XCTAssertTrue(engine.releaseTimeline(timeline))
+      }
+      XCTAssertTrue(engine.retireQueue(queue))
+    }
+
+    // Fill a two-entry table with colliding identities. Deleting the first
+    // must backward-shift the second across the table boundary; otherwise
+    // the second's exact generation state becomes unreachable.
+    withExecutionEngine(
+      submissionCapacity: 2, commandsPerSubmission: 1, operationsPerSubmission: 1,
+      timelineCapacity: 2
+    ) { engine, queues, buffers, space, context, queue, commandSlots in
+      guard
+        let writer = buffers.create(
+          context: context, space: &space, binding: 22, bytes: 0x1000, access: executionWrite)
+      else { return XCTFail() }
+
+      for round in 0..<2 {
+        let timeline = UInt64(71 + 2 * round)
+        guard
+          var batch = KMetalCommandBuffer(
+            context: context, slots: executionCommandSlice(commandSlots, index: round, count: 1))
+        else { return XCTFail() }
+        XCTAssertNil(batch.fill(
+          writer, offset: 0, bytes: 8, value: 1, context: context, buffers: buffers))
+        XCTAssertTrue(batch.commit(context: context, buffers: &buffers))
+        var ticket: UInt64?
+        executionOperations([.wait(KMetalTimelinePoint(timeline: timeline, value: 4))]) {
+          operations in
+          ticket = engine.submit(
+            queue: queue, serial: UInt64(round + 1), buffer: &batch,
+            timelineOperations: operations, schedule: nil, context: context,
+            queues: &queues, realtimeAuthority: false,
+            admitTimeline: { _, _, _ in true }, validateCommand: { _, _ in true })
+        }
+        guard let ticket else { return XCTFail("colliding timeline execution refused") }
+        XCTAssertTrue(
+          engine.drainForReset(
+            ticket: ticket, queues: &queues, deliverSignal: { _, _ in },
+            publishEvent: { _ in }))
+        XCTAssertTrue(engine.releaseExecution(ticket, buffer: &batch))
+        XCTAssertTrue(batch.finish(buffers: &buffers))
+        XCTAssertTrue(engine.retire(ticket, referencesDrained: { true }))
+      }
+      XCTAssertTrue(engine.releaseTimeline(71))
+      XCTAssertTrue(engine.releaseTimeline(73), "collision successor was lost across the wrap")
+      XCTAssertTrue(engine.retireQueue(queue))
+    }
+  }
+
+  func testAFailedTimelinePinRollsBackEveryPinAlreadyTaken() {
+    withExecutionEngine { engine, queues, buffers, space, context, queue, commandSlots in
+      guard
+        let destination = buffers.create(
+          context: context, space: &space, binding: 22, bytes: 0x1000, access: executionWrite),
+        var batch = KMetalCommandBuffer(
+          context: context, slots: executionCommandSlice(commandSlots, index: 0, count: 4))
+      else { return XCTFail() }
+      XCTAssertNil(batch.fill(
+        destination, offset: 0, bytes: 8, value: 7, context: context, buffers: buffers))
+      XCTAssertTrue(batch.commit(context: context, buffers: &buffers))
+
+      var begun: [UInt64] = []
+      var ended: [UInt64] = []
+      executionOperations([
+        .wait(KMetalTimelinePoint(timeline: 71, value: 4)),
+        .signal(KMetalTimelinePoint(timeline: 72, value: 9)),
+      ]) { operations in
+        XCTAssertNil(
+          engine.submit(
+            queue: queue, serial: 1, buffer: &batch, timelineOperations: operations,
+            schedule: nil, context: context, queues: &queues, realtimeAuthority: false,
+            admitTimeline: { _, _, _ in true },
+            validateCommand: { _, _ in true },
+            beginTimelineUse: { timeline in
+              guard timeline != 72 else { return false }
+              begun.append(timeline)
+              return true
+            },
+            endTimelineUse: { ended.append($0) }))
+      }
+      XCTAssertEqual(begun, [71])
+      XCTAssertEqual(ended, [71], "the pin already taken was not rolled back")
+      XCTAssertEqual(engine.count, 0)
+      XCTAssertFalse(queues.inUse(queue))
+      XCTAssertFalse(engine.releaseTimeline(71), "rollback left monotonic state behind")
+      XCTAssertFalse(engine.releaseTimeline(72), "an unpinned timeline gained state")
+    }
+  }
+
+  func testExecutionTimelinePinsDriverEventsExactlyThroughRetirement() {
+    withExecutionEngine { engine, queues, buffers, space, context, queue, commandSlots in
+      var eventSlots = [KMetalDriverEventSlot](repeating: KMetalDriverEventSlot(), count: 2)
+      var listenerSlots = [KMetalEventListenerSlot](repeating: KMetalEventListenerSlot(), count: 2)
+      eventSlots.withUnsafeMutableBufferPointer { eventSlots in
+        listenerSlots.withUnsafeMutableBufferPointer { listenerSlots in
+          guard
+            var events = KMetalDriverEventTable(slots: eventSlots, listeners: listenerSlots),
+            let event = events.create(),
+            let writer = buffers.create(
+              context: context, space: &space, binding: 22, bytes: 0x1000,
+              access: executionWrite)
+          else { return XCTFail() }
+
+          guard
+            var batch = KMetalCommandBuffer(
+              context: context, slots: executionCommandSlice(commandSlots, index: 0, count: 4))
+          else { return XCTFail() }
+          XCTAssertNil(batch.fill(
+            writer, offset: 0, bytes: 8, value: 1, context: context, buffers: buffers))
+          XCTAssertTrue(batch.commit(context: context, buffers: &buffers))
+
+          var ticket: UInt64?
+          var ended: [UInt64] = []
+          executionOperations([
+            .wait(KMetalTimelinePoint(timeline: event.timelineIdentity, value: 4)),
+            .signal(KMetalTimelinePoint(timeline: event.timelineIdentity, value: 9)),
+          ]) { operations in
+            ticket = engine.submit(
+              queue: queue, serial: 1, buffer: &batch, timelineOperations: operations,
+              schedule: nil, context: context, queues: &queues, realtimeAuthority: false,
+              admitTimeline: { point, _, _ in
+                events.event(forTimelineIdentity: point.timeline) != nil
+              },
+              validateCommand: { _, _ in true },
+              beginTimelineUse: { events.beginUse(timelineIdentity: $0) },
+              endTimelineUse: {
+                ended.append($0)
+                _ = events.endUse(timelineIdentity: $0)
+              })
+          }
+          guard let ticket else { return XCTFail("event-backed execution refused") }
+          XCTAssertEqual(events.state(of: event)?.uses, 2)
+          XCTAssertEqual(
+            engine.service(
+              reached: { point in
+                guard let event = events.event(forTimelineIdentity: point.timeline)
+                else { return false }
+                return events.reached(event, value: point.value)
+              },
+              publish: { _ in }),
+            .waiting(ticket))
+          var notifications: [KMetalEventNotification] = []
+          XCTAssertEqual(
+            events.signal(event, value: 4, fire: { notifications.append($0) }), .advanced)
+          XCTAssertEqual(
+            engine.service(
+              reached: { point in
+                guard let event = events.event(forTimelineIdentity: point.timeline)
+                else { return false }
+                return events.reached(event, value: point.value)
+              },
+              publish: { _ in }),
+            .started(ticket))
+          XCTAssertEqual(
+            engine.complete(
+              ticket: ticket,
+              evidence: KMetalExecutionCommandEvidence(
+                queueSerial: 1, commandIndex: 0, terminal: .finished),
+              queues: &queues,
+              deliverSignal: { point, outcome in
+                XCTAssertEqual(outcome, .finished)
+                guard let event = events.event(forTimelineIdentity: point.timeline)
+                else { return XCTFail("signal named a stale event") }
+                XCTAssertEqual(
+                  events.signal(event, value: point.value, fire: { notifications.append($0) }),
+                  .advanced)
+              },
+              publishEvent: { _ in }),
+            .finished)
+          XCTAssertEqual(events.signaledValue(of: event), 9)
+          XCTAssertTrue(notifications.isEmpty)
+          XCTAssertTrue(engine.releaseExecution(ticket, buffer: &batch))
+          XCTAssertTrue(batch.finish(buffers: &buffers))
+          XCTAssertTrue(
+            engine.retire(
+              ticket, referencesDrained: { true },
+              endTimelineUse: {
+                ended.append($0)
+                _ = events.endUse(timelineIdentity: $0)
+              }))
+          XCTAssertEqual(ended, [event.timelineIdentity, event.timelineIdentity])
+          XCTAssertEqual(events.state(of: event)?.uses, 0)
+          XCTAssertTrue(events.close(event))
+          XCTAssertTrue(
+            events.retire(
+              event,
+              drained: { engine.releaseTimeline(event.timelineIdentity) }))
+          XCTAssertNil(events.state(of: event))
+
+          // A monotonic-order refusal rolls back every object use admitted
+          // before it; no part of the rejected submission pins the event.
+          guard
+            let rollbackEvent = events.create(),
+            var rejected = KMetalCommandBuffer(
+              context: context, slots: executionCommandSlice(commandSlots, index: 1, count: 4))
+          else { return XCTFail() }
+          XCTAssertNil(rejected.fill(
+            writer, offset: 0, bytes: 8, value: 1, context: context, buffers: buffers))
+          XCTAssertTrue(rejected.commit(context: context, buffers: &buffers))
+          executionOperations([
+            .signal(KMetalTimelinePoint(timeline: rollbackEvent.timelineIdentity, value: 9)),
+            .signal(KMetalTimelinePoint(timeline: rollbackEvent.timelineIdentity, value: 8)),
+          ]) { operations in
+            XCTAssertNil(
+              engine.submit(
+                queue: queue, serial: 2, buffer: &rejected, timelineOperations: operations,
+                schedule: nil, context: context, queues: &queues, realtimeAuthority: false,
+                admitTimeline: { point, _, _ in
+                  events.event(forTimelineIdentity: point.timeline) != nil
+                },
+                validateCommand: { _, _ in true },
+                beginTimelineUse: { events.beginUse(timelineIdentity: $0) },
+                endTimelineUse: { _ = events.endUse(timelineIdentity: $0) }))
+          }
+          XCTAssertEqual(events.state(of: rollbackEvent)?.uses, 0)
+          XCTAssertFalse(
+            engine.releaseTimeline(rollbackEvent.timelineIdentity),
+            "rollback left monotonic state behind")
+          XCTAssertTrue(rejected.finish(buffers: &buffers))
+          XCTAssertTrue(events.close(rollbackEvent))
+          XCTAssertTrue(events.retire(rollbackEvent, drained: { true }))
+        }
+      }
+    }
+  }
+
   func testExecutionSubmissionCompletionAndRetirementCostIsFlat() {
     withExecutionEngine(
       submissionCapacity: 8, commandsPerSubmission: 1, operationsPerSubmission: 1

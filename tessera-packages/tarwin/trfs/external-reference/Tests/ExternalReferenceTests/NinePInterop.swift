@@ -137,6 +137,103 @@ final class NinePInteropTests: XCTestCase {
     XCTAssertThrowsError(try mounted.lookup(parent: mounted.root, name: Array("dir".utf8)))
   }
 
+  /// The independent server also carries Linux's open-or-create lcreate
+  /// semantics rather than treating the operation as unconditional exclusive
+  /// creation. This direct client exchange covers O_TRUNC on a preexisting
+  /// object, O_EXCL failure fid reuse, EISDIR and O_DIRECTORY without relying
+  /// on any server code shared with the Swift implementation.
+  func testLinuxOpenCreateFlagsAgainstIndependentServer() throws {
+    let transport = try NinePProcessTransport(python: python(), script: script)
+    let client = NinePClient(transport: transport)
+    try client.version(maximumBytes: 8192, preferLinux: true)
+    _ = try client.attach(fid: 1, user: Array("tarwin".utf8), tree: [])
+
+    _ = try client.walk(fid: 1, newfid: 2, components: [])
+    _ = try client.lcreate(fid: 2, name: Array("created".utf8), flags: 2, mode: 0)
+    XCTAssertEqual(try client.write(fid: 2, offset: 0, bytes: [1, 2, 3]), 3)
+    try client.clunk(2)
+
+    // Without O_EXCL a second lcreate of the same regular file opens it;
+    // the independent server must not answer EEXIST or replace its bytes.
+    _ = try client.walk(fid: 1, newfid: 3, components: [])
+    _ = try client.lcreate(fid: 3, name: Array("created".utf8), flags: 0, mode: 0)
+    XCTAssertEqual(try client.read(fid: 3, offset: 0, count: 3), [1, 2, 3])
+    try client.clunk(3)
+
+    // O_TRUNC applies to that preexisting object, not to a newly created
+    // empty object (where it is already meaningless).
+    _ = try client.walk(fid: 1, newfid: 4, components: [])
+    _ = try client.lcreate(
+      fid: 4, name: Array("created".utf8), flags: 2 | NinePL.openTruncate, mode: 0)
+    XCTAssertEqual(try client.read(fid: 4, offset: 0, count: 3), [])
+    try client.clunk(4)
+
+    // EEXIST from O_EXCL leaves the parent fid reusable, matching the host
+    // open failure beneath QEMU rather than consuming the fid.
+    _ = try client.walk(fid: 1, newfid: 5, components: [])
+    XCTAssertThrowsError(
+      try client.lcreate(fid: 5, name: Array("created".utf8), flags: NinePL.openExclusive, mode: 0)
+    ) { XCTAssertEqual($0 as? NinePClientError, .remoteError(NinePL.eexist)) }
+    _ = try client.lcreate(fid: 5, name: Array("created".utf8), flags: 0, mode: 0)
+    try client.clunk(5)
+
+    _ = try client.walk(fid: 1, newfid: 6, components: [])
+    _ = try client.mkdir(fid: 6, name: Array("directory".utf8), mode: 0)
+    try client.clunk(6)
+    _ = try client.walk(fid: 1, newfid: 7, components: [])
+    XCTAssertThrowsError(try client.lcreate(fid: 7, name: Array("directory".utf8), flags: 0, mode: 0)) {
+      XCTAssertEqual($0 as? NinePClientError, .remoteError(NinePL.eisdir))
+    }
+
+    // The host syscall creates a missing regular file before O_DIRECTORY
+    // makes its open fail ENOTDIR; the same parent fid can then open that
+    // object by retrying without the directory-only bit.
+    _ = try client.walk(fid: 1, newfid: 8, components: [])
+    XCTAssertThrowsError(
+      try client.lcreate(
+        fid: 8, name: Array("ghost".utf8), flags: 2 | NinePL.openDirectory, mode: 0)
+    ) { XCTAssertEqual($0 as? NinePClientError, .remoteError(NinePL.enotdir)) }
+    _ = try client.lcreate(fid: 8, name: Array("ghost".utf8), flags: 2, mode: 0)
+    try client.clunk(8)
+
+    // Tmknod is independent of lcreate: the parent fid remains usable, a
+    // regular file is representable exactly, and a FIFO must not silently
+    // degrade into one.
+    _ = try client.walk(fid: 1, newfid: 9, components: [])
+    _ = try client.mknod(fid: 9, name: Array("node".utf8), mode: NinePL.typeRegular)
+    XCTAssertThrowsError(
+      try client.mknod(fid: 9, name: Array("node".utf8), mode: NinePL.typeRegular)
+    ) { XCTAssertEqual($0 as? NinePClientError, .remoteError(NinePL.eexist)) }
+    XCTAssertThrowsError(
+      try client.mknod(fid: 9, name: Array("pipe".utf8), mode: NinePL.typeFIFO)
+    ) { XCTAssertEqual($0 as? NinePClientError, .remoteError(NinePL.enotsup)) }
+    try client.clunk(9)
+
+    // Byte-range locks are server-boundary success because the client VFS is
+    // the lock authority, but they still require an opened fid. The GETLOCK
+    // answer is UNLCK with exact range and client bytes.
+    _ = try client.walk(fid: 1, newfid: 10, components: [Array("created".utf8)])
+    _ = try client.lopen(10, flags: 2)
+    let claim = NinePLock(
+      type: NinePL.lockTypeWrite, start: 7, length: 19, processID: 1234,
+      clientID: Array("client-a".utf8))
+    XCTAssertEqual(try client.lock(fid: 10, claim: claim, flags: 0), NinePL.lockSuccess)
+    XCTAssertEqual(
+      try client.getlock(fid: 10, claim: claim),
+      NinePLock(
+        type: NinePL.lockTypeUnlocked, start: 7, length: 19, processID: 1234,
+        clientID: Array("client-a".utf8)))
+    try client.clunk(10)
+    _ = try client.walk(fid: 1, newfid: 11, components: [Array("created".utf8)])
+    XCTAssertThrowsError(try client.lock(fid: 11, claim: claim, flags: 0)) {
+      XCTAssertEqual($0 as? NinePClientError, .remoteError(NinePL.ebadf))
+    }
+
+    // Flush is a success-only cancellation boundary in this synchronous
+    // independent server, including an old tag that was never active.
+    XCTAssertNoThrow(try client.flush(tag: 77))
+  }
+
   /// With the independent server answering `unknown` to 9P2000.L, the
   /// client falls back to base 9P2000 exactly once and the volume keeps its
   /// smaller truthful surface: create, positional I/O, stat-record
