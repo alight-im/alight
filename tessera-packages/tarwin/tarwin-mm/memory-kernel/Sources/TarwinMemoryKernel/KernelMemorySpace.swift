@@ -1061,7 +1061,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
             let done = revokeRangeTranslations(
               slot: slot, base: base, size: size, revocation: revocation,
               translations: translations, invalidateDevice: invalidateDevice)
-            if done, let director {
+            if done, let director = unsafe director {
               unsafe noteRangeTranslationsRevoked(
                 slot: slot, base: base, size: size, revocation: revocation,
                 director: director.pointee)
@@ -1154,9 +1154,9 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
         let size = UInt64(unsafe composition.pointee.objects.pageSize)
         let page = Int((fault.address - info.base + info.objectOffset) / size)
         if unsafe composition.pointee.objects.faultBacking(info.object, page: page) == .copyOnWrite,
-          !revokeTranslations(
+          !(unsafe revokeTranslations(
             .all, of: info.object, pageRange: page..<page + 1, translations: translations,
-            invalidateDevice: invalidateDevice)
+            invalidateDevice: invalidateDevice))
         {
           return .tablesRefused
         }
@@ -1201,7 +1201,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
     director: UnsafePointer<VirtFaultDirector>? = nil,
     invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
   ) -> ReclaimMechanism? {
-    reclaimStep(
+    unsafe reclaimStep(
       device: device, compressionColdThreshold: coldThreshold, swapColdThreshold: coldThreshold,
       translations: translations, director: director, invalidateDevice: invalidateDevice)
   }
@@ -1227,7 +1227,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
         swapColdThreshold: swapColdThreshold
       ) {
         object, pages in
-        revokeTranslations(
+        unsafe revokeTranslations(
           .all, of: object, pageRange: pages, translations: translations,
           director: director, invalidateDevice: invalidateDevice)
       }
@@ -1261,7 +1261,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
     let result: ResidentFrameEvacuation?? = serialized {
       unsafe composition.pointee.objects.evacuateResidentFrameForRetirement(frame) {
         object, pages in
-        revokeTranslations(
+        unsafe revokeTranslations(
           .all, of: object, pageRange: pages, translations: translations,
           director: director, invalidateDevice: invalidateDevice)
       }
@@ -1356,7 +1356,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
       return unsafe composition.pointee.objects.failResidentFrameForUncorrectableError(
         frame,
         revokeTranslations: { object, pages in
-          revokeTranslations(
+          unsafe revokeTranslations(
             .all, of: object, pageRange: pages, translations: translations,
             director: director, invalidateDevice: invalidateDevice)
         },
@@ -1422,9 +1422,9 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
       var page = pageRange.lowerBound
       while page < pageRange.upperBound {
         if unsafe composition.pointee.objects.faultBacking(object, page: page) == .copyOnWrite,
-          !revokeTranslations(
+          !(unsafe revokeTranslations(
             .all, of: object, pageRange: page..<page + 1, translations: translations,
-            director: director, invalidateDevice: invalidateDevice)
+            director: director, invalidateDevice: invalidateDevice))
         {
           return false
         }
@@ -1583,9 +1583,9 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
       // old frame. Refusal publishes nothing.
       if request.write, !request.execute, let object,
         unsafe composition.pointee.objects.faultBacking(object, page: page) == .copyOnWrite,
-        !revokeTranslations(
+        !(unsafe revokeTranslations(
           .all, of: object, pageRange: page..<page + 1, translations: translations,
-          invalidateDevice: invalidateDevice)
+          invalidateDevice: invalidateDevice))
       {
         return DeviceFaultServiceAttempt(resolution: .exception, waitForMemory: false)
       }
@@ -1757,7 +1757,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
       // publish into the tables and PASIDs being removed here. A dying
       // space fails `slot(ofAddressSpace:)`, so no new transaction of its
       // consumers can begin after this point either.
-      if let director {
+      if let director = unsafe director {
         _ = unsafe director.pointee.cancelFaults(consumer: .cpu(addressSpace: process))
         if deviceBindingCount != 0 {
           _ = table.forEachActiveBinding(process: process) { device, pasid in
@@ -1789,7 +1789,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
       // itself stays the device layer's.
       machine.translations.addressSpaceEnded(slot: slot)
       syncTranslationTableMemory(slot: slot, translations: machine.translations)
-      if let director {
+      if let director = unsafe director {
         // The CPU context's translations are all gone. The reverse index's
         // exact consumer relations go with them in the same serialization,
         // including the CPU companions device publications created.
@@ -1799,7 +1799,7 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
         _ = table.dropAll(process: process) { device, pasid, _ in
           let invalidated = machine.invalidateDeviceTranslations(
             device: device, pasid: pasid, base: 0, size: UInt64(1) << UInt64(userBits))
-          if let director {
+          if let director = unsafe director {
             // This binding's ATC/PRI lifetime ends here whether or not the
             // device context still answers: the frames are being reused
             // either way, so neither device consumer may keep reverse-index

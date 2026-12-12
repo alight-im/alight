@@ -22,11 +22,18 @@ extension KernelMemorySpace {
   ///
   /// `rights` is the TarwinRights authority the mapping record carries:
   /// the most a later protection change may ever raise the range to,
-  /// exactly as `Memory.map` derives it from the creator's handle. The
-  /// object is never consumed on failure — nil leaves ownership exactly
-  /// where the caller had it and no mapping metadata changed — so a
-  /// subsystem that fails to place a segment can destroy or reuse the
-  /// object by its own rules.
+  /// exactly as `Memory.map` derives it from the creator's handle.
+  /// `guardBelow` and `guardAbove` are the whole-page guard intervals of
+  /// the mapping extent, the form a thread stack or thread-control area
+  /// needs; fixed placement must reserve the guards as part of the exact
+  /// occupied extent, and dynamic placement excludes them from every later
+  /// allocation exactly as the call layer's guard flags do. `noCommit` is
+  /// recorded in the mapping-owned object record, so the backing
+  /// commitment path refuses the memory exactly as it refuses a Memory
+  /// object created NoCommit. The object is never consumed on failure —
+  /// nil leaves ownership exactly where the caller had it and no mapping
+  /// metadata changed — so a subsystem that fails to place a segment can
+  /// destroy or reuse the object by its own rules.
   ///
   /// This is the one path composition code may map through. Inserting into
   /// `UserAddressSpace` directly bypasses the object-ownership record, the
@@ -49,16 +56,18 @@ extension KernelMemorySpace {
     _ space: UnsafePointer<KernelMemorySpace<M.MemoryLock>>,
     object: MemoryObjectHandle, offset: UInt64, size: UInt64,
     protection: UInt64, rights: UInt64,
+    guardBelow: UInt64 = 0, guardAbove: UInt64 = 0, noCommit: Bool = false,
     at address: UInt64? = nil, in map: UInt64, machine: M
   ) -> UInt64?? {
     return unsafe space.pointee.serialized {
       guard let slot = unsafe space.pointee.slot(ofAddressSpace: map) else { return nil }
-      let calls = MemorySyncCalls(
+      let calls = unsafe MemorySyncCalls(  // Invariant: `space` is the pinned memory space, alive for the kernel lifetime as for the function.
         LiveSpaceCallContext(space: space, slot: slot, machine: machine))
       return calls.mapOwnedObjectInCaller(
         object, backing: nil, queryKoid: 0,
         objectOffset: offset, length: size, protectionBits: protection, rights: rights,
-        fixed: address, hint: address ?? 0, guardBelow: 0, guardAbove: 0, noCommit: false)
+        fixed: address, hint: address ?? 0,
+        guardBelow: guardBelow, guardAbove: guardAbove, noCommit: noCommit)
     }
   }
 }

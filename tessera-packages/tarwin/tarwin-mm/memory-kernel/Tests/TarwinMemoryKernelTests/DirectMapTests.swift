@@ -20,10 +20,8 @@ final class DirectMapTests: XCTestCase {
   /// Create a composition-owned anonymous object of `pages` pages, exactly
   /// as a kernel subsystem building an image does.
   private func createObject(_ host: Host, pages: Int) -> MemoryObjectHandle? {
-    let created: MemoryObjectHandle?? = host.memory.pointee.serialized {
-      host.composition.pointee.objects.create(kind: .anonymous, pages: pages)
-    }
-    return created ?? nil
+    KernelMemorySpace<HostLock>.createObject(
+      UnsafePointer(host.memory), kind: .anonymous, pages: pages) ?? nil
   }
 
   /// Reserve the fixed extent first when one is given: a fixed mapping is

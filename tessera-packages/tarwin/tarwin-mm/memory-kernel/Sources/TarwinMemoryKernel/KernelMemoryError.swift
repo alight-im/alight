@@ -94,7 +94,7 @@ extension KernelMemorySpace {
     case .kernelPanic:
       return .kernelPanicRequired
     case .evacuate:
-      guard let moved = evacuateResidentFrameForRetirement(
+      guard let moved = unsafe evacuateResidentFrameForRetirement(
         frame, translations: translations, director: director,
         invalidateDevice: invalidateDevice)
       else { return nil }

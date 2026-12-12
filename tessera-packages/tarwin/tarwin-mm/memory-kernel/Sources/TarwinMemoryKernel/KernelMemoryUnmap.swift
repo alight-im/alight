@@ -150,7 +150,7 @@ extension KernelMemorySpace {
   ) -> Bool? {
     return unsafe space.pointee.serialized {
       guard let slot = unsafe space.pointee.slot(ofAddressSpace: map) else { return false }
-      let unmap = MemorySyncCalls(
+      let unmap = unsafe MemorySyncCalls(  // Invariant: `space` is the pinned memory space, alive for the kernel lifetime as for the function.
         LiveSpaceCallContext(space: space, slot: slot, machine: machine))
       return unmap.unmapEverything(base: base, length: size)
     }
@@ -198,7 +198,7 @@ extension KernelMemorySpace {
   ) -> Bool? {
     return unsafe space.pointee.serialized {
       guard let slot = unsafe space.pointee.slot(ofAddressSpace: map) else { return false }
-      let protect = MemorySyncCalls(
+      let protect = unsafe MemorySyncCalls(  // Invariant: as for `unmapRange`.
         LiveSpaceCallContext(space: space, slot: slot, machine: machine))
       return protect.protectRangeInCaller(base: base, length: size, protection: protection)
     }

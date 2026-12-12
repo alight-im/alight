@@ -1,0 +1,272 @@
+import KCore
+import TarwinMM
+import TarwinMMVirt
+
+// The memory space's own composition-owned object lifecycle (decision
+// MM-255). `Memory.create`, `Memory.slice`, `Memory.read` and object sealing
+// are operations a process reaches through handles and rights; the kernel
+// subsystems that build a process before it runs — the loader creating an
+// image's data template, copy-on-write cloning that template for one process,
+// reading relocation or TLS bytes back, sealing verified code, and rolling
+// the objects away when a later load step refuses — own no such handle. They
+// may nevertheless never use the object space as though it were the owner of
+// process memory: clone and seal change write authority, so every cached
+// writable translation of the exact backing must leave first, and destruction
+// is valid only while no mapping or memory-space ownership record names the
+// object. This file is the one lifecycle path composition code may take.
+
+extension KernelMemorySpace {
+  /// Create a composition-owned memory object of `pages` pages (decision
+  /// MM-255), for a kernel subsystem that owns no Memory call of its own.
+  /// The object has no kernel handle, no binding and no mapping: it is the
+  /// caller's exact ownership until `mapObject` moves it into the memory
+  /// space's mapping-owned record or `destroyObject` rolls it back.
+  ///
+  /// Anonymous and code objects are demand-zero backing. A contiguous object
+  /// owns the reserve run the object space selects; a physical object names
+  /// exactly the aligned physical range and use the caller supplies. File,
+  /// clone, shared-window and empty objects are not created here: file
+  /// backing carries storage ownership this operation does not have, while
+  /// clone and shared-window objects exist only as derivatives of existing
+  /// backing.
+  ///
+  /// This is the one path composition code may create those objects through.
+  /// Creating them beside the memory space would leave no disciplined
+  /// rollback edge: destruction could run while the object was mapped, and
+  /// copy-on-write or sealing could later change write authority without the
+  /// translation withdrawal the memory space proves.
+  ///
+  /// The outer nil is a caller that may not sleep. The inner nil is every
+  /// creation refusal of the object space — an unsupported kind or physical
+  /// parameter shape, object storage exhaustion, or no contiguous reserve
+  /// run — with nothing created.
+  // Invariant: `space` is the pinned memory space, the caller's promise, as
+  // for `settle`; the returned object is the caller's until it is mapped or
+  // destroyed through this same memory space.
+  @_semantics("tarwin.context.sleepable")
+  public static func createObject(
+    _ space: UnsafePointer<KernelMemorySpace<Lock>>,
+    kind: MemoryObjectKind, pages: Int,
+    physicalBase: UInt64? = nil, physicalUse: PhysicalMemoryUse? = nil
+  ) -> MemoryObjectHandle?? {
+    return unsafe space.pointee.serialized {
+      switch kind {
+      case .anonymous, .code:
+        guard physicalBase == nil, physicalUse == nil else { return nil }
+      case .contiguous:
+        guard physicalBase == nil, physicalUse == nil else { return nil }
+      case .physical:
+        guard physicalBase != nil, physicalUse != nil else { return nil }
+      case .empty, .file, .clone, .shared:
+        return nil
+      }
+      // Invariant: as for the function; creation is of the composition's
+      // own live state under the memory lock.
+      return unsafe space.pointee.memory.objects.create(
+        kind: kind, pages: pages, physicalBase: physicalBase, physicalUse: physicalUse)
+    }
+  }
+
+  /// The composition's memory-object page quantum (decision MM-255), for
+  /// image and thread-area geometry computed before any object exists. This
+  /// is the same page size the address space validates mappings against;
+  /// composition code must never recover it by reaching into the object
+  /// space beside the memory owner's serialization.
+  ///
+  /// The result is nil when the caller is not a thread that may sleep.
+  // Invariant: `space` is the pinned memory space, the caller's promise, as
+  // for `settle`.
+  @_semantics("tarwin.context.sleepable")
+  public static func objectPageSize(
+    _ space: UnsafePointer<KernelMemorySpace<Lock>>
+  ) -> Int? {
+    return unsafe space.pointee.serialized {
+      // Invariant: as for the function; the quantum is read from the
+      // composition's own live state under the memory lock.
+      unsafe space.pointee.memory.objects.pageSize
+    }
+  }
+
+  /// Read `output.count` bytes of the composition-owned object `object` at
+  /// byte `offset` (decision MM-255). This is the backing-transparent kernel
+  /// read of `Memory.read` minus its caller mechanics: there is no handle to
+  /// resolve, no rights word to check because the composition is the
+  /// authority they gate, and no user memory to copy through because the
+  /// destination is already the kernel's. Compressed, swapped and unrestored
+  /// file backing is brought back through the composition's backing
+  /// providers before the copy; demand-zero holes read as zero. A refusal
+  /// copies nothing, though backing restoration before it may already have
+  /// changed residency exactly as fault restoration can.
+  ///
+  /// The result is nil when the caller is not a thread that may sleep and
+  /// false when the range is outside the object or backing restoration
+  /// refuses. True means exactly the output bytes were written.
+  // Invariant: `space` is the pinned memory space, the caller's promise, as
+  // for `settle`; `output` is the caller's storage, valid for its count for
+  // the duration of the call.
+  @_semantics("tarwin.context.sleepable")
+  public static func readObject(
+    _ space: UnsafePointer<KernelMemorySpace<Lock>>,
+    object: MemoryObjectHandle, offset: Int, into output: UnsafeMutableRawBufferPointer
+  ) -> Bool? {
+    return unsafe space.pointee.serialized {
+      // Invariant: as for the function; the read is of the composition's
+      // own live state under the memory lock.
+      unsafe space.pointee.memory.readObject(object, offset: offset, into: output)
+    }
+  }
+
+  /// Make the full-object copy-on-write snapshot of the composition-owned
+  /// object `object` (decision MM-255), for a kernel subsystem such as the
+  /// loader giving one process its private copy of an image data template.
+  /// The contract is the copy-on-write half of `Memory.slice`'s own:
+  /// before the snapshot shares a frame, every writable translation of the
+  /// parent's whole backing leaves every processor and every bound device
+  /// through every object that shares it, with directed reverse-index
+  /// consumers retired in the same serialization when the machine carries a
+  /// virt fault director. A cached writable translation would otherwise keep
+  /// changing storage the snapshot now shares without ever taking the
+  /// copy-on-write fault that separates it.
+  ///
+  /// A refused translation or device invalidation creates no snapshot.
+  /// Write authority already withdrawn stays withdrawn, which only costs
+  /// its owners a later fault; backing ownership is unchanged. Compressed
+  /// and swapped backing is retained through the composition's backing
+  /// providers exactly as the caller-backed clone path retains it.
+  ///
+  /// The outer nil is a caller that may not sleep. The inner nil is every
+  /// refusal above, object-storage exhaustion, pinned backing the clone
+  /// discipline cannot share, or a stale object handle. Success returns the
+  /// caller-owned clone; neither object has a kernel handle by virtue of
+  /// this operation.
+  // Invariant: `space` is the pinned memory space, the caller's promise, as
+  // for `settle`; `machine` is composition-pinned for the kernel lifetime
+  // by its own contract.
+  @_semantics("tarwin.context.sleepable")
+  public static func cloneObject<M: MemoryCallMachine>(
+    _ space: UnsafePointer<KernelMemorySpace<M.MemoryLock>>,
+    object: MemoryObjectHandle, machine: M
+  ) -> MemoryObjectHandle?? {
+    return unsafe space.pointee.serialized {
+      guard let info = unsafe space.pointee.memory.objects.info(object) else { return nil }  // Invariant: `space` is the pinned memory space, alive for the kernel lifetime; the access is of its live state under the memory lock.
+      if info.pages != 0 {
+        // Invariant: as for the function; the revocation is of the memory
+        // space's own live state under the memory lock.
+        guard
+          unsafe space.pointee.revokeTranslations(
+            .write, of: object, pageRange: 0..<info.pages,
+            translations: machine.translations,
+            director: machine.virtFaultDirector,
+            invalidateDevice: { device, pasid, base, size in
+              machine.invalidateDeviceTranslations(
+                device: device, pasid: pasid, base: base, size: size)
+            })
+        else { return nil }
+      }
+      // Invariant: as for the function; cloning is of the composition's
+      // own live state under the memory lock.
+      return unsafe space.pointee.memory.cloneObject(object)
+    }
+  }
+
+  /// Seal the contents and shape of the composition-owned object `object`
+  /// (decision MM-255), as the loader does when the last verified code page
+  /// has entered a code object. The object space's seal is the authority
+  /// change; the memory space's obligation is the write withdrawal that
+  /// change requires. Before the seal is set, every writable translation of
+  /// the object's whole backing leaves every processor and every bound
+  /// device through every object that shares it, with directed reverse-index
+  /// consumers retired in the same serialization when the machine carries a
+  /// virt fault director. Otherwise a translation published while the
+  /// object was writable would continue storing into memory the sealed
+  /// object no longer permits writing.
+  ///
+  /// A refused translation or device invalidation seals nothing. Write
+  /// authority already withdrawn stays withdrawn, which only costs its
+  /// owners a later fault. If the object space then refuses the seal — a
+  /// pinned resident page or file lease, or an unsatisfiable shared-window
+  /// write-seal reference — its contents and shape are unchanged. Sealing
+  /// never makes non-code memory executable; execute admission remains the
+  /// mapping validation's own kind-and-seal test.
+  ///
+  /// The result is nil when the caller is not a thread that may sleep,
+  /// false for a stale object or any refusal above, and true when the
+  /// object is sealed. Sealing an already sealed object is true exactly as
+  /// the object space's idempotent edge answers.
+  // Invariant: `space` is the pinned memory space, the caller's promise, as
+  // for `settle`; `machine` is composition-pinned for the kernel lifetime
+  // by its own contract.
+  @_semantics("tarwin.context.sleepable")
+  public static func sealObject<M: MemoryCallMachine>(
+    _ space: UnsafePointer<KernelMemorySpace<M.MemoryLock>>,
+    object: MemoryObjectHandle, machine: M
+  ) -> Bool? {
+    return unsafe space.pointee.serialized {
+      guard let info = unsafe space.pointee.memory.objects.info(object) else { return false }  // Invariant: as for `cloneObject`.
+      if info.pages != 0 {
+        // Invariant: as for `cloneObject`.
+        guard
+          unsafe space.pointee.revokeTranslations(
+            .write, of: object, pageRange: 0..<info.pages,
+            translations: machine.translations,
+            director: machine.virtFaultDirector,
+            invalidateDevice: { device, pasid, base, size in
+              machine.invalidateDeviceTranslations(
+                device: device, pasid: pasid, base: base, size: size)
+            })
+        else { return false }
+      }
+      // Invariant: as for the function; sealing is of the composition's
+      // own live state under the memory lock.
+      return unsafe space.pointee.memory.objects.seal(object)
+    }
+  }
+
+  /// Destroy an unmapped composition-owned object (decision MM-255), the
+  /// exact rollback edge of `createObject` and `cloneObject`. The operation
+  /// refuses before any backing mutation when the object is still mapped in
+  /// any address space the memory space knows, when a caller-visible Memory
+  /// binding names it, or when the mapping-owned internal record has already
+  /// taken its lifetime. Those are not resource failures: they mean the
+  /// caller does not hold the exclusive ownership this operation consumes.
+  /// Once `mapObject` succeeds, unmapping — never this operation — is the
+  /// edge that eventually destroys the object.
+  ///
+  /// Because exclusivity is proved first, no processor or device translation
+  /// of the object remains to revoke. The backing-aware destruction then
+  /// validates and drops compressed, swapped, file-lease, pinned and shared
+  /// ownership exactly as the object space requires; a refusal destroys
+  /// nothing and may be retried after the owner of the blocking reference
+  /// releases it.
+  ///
+  /// The result is nil when the caller is not a thread that may sleep and
+  /// false for a stale object, nonexclusive ownership or a backing-owned
+  /// refusal. True means the object handle names nothing afterwards.
+  // Invariant: `space` is the pinned memory space, the caller's promise, as
+  // for `settle`.
+  @_semantics("tarwin.context.sleepable")
+  public static func destroyObject(
+    _ space: UnsafePointer<KernelMemorySpace<Lock>>, object: MemoryObjectHandle
+  ) -> Bool? {
+    return unsafe space.pointee.serialized {
+      guard let info = unsafe space.pointee.memory.objects.info(object) else { return false }  // Invariant: as for `cloneObject`.
+      let pageSize = UInt64(unsafe space.pointee.memory.objects.pageSize)  // Invariant: as for `cloneObject`.
+      let (bytes, overflow) = UInt64(info.pages).multipliedReportingOverflow(by: pageSize)
+      guard !overflow else { return false }
+      // Invariant: as for the function; the mapping lookup and lifetime
+      // classification are of the memory space's own live state under the
+      // memory lock.
+      if unsafe space.pointee.objectRangeIsMapped(object, offset: 0, length: bytes),
+        bytes != 0
+      {
+        return false
+      }
+      let callerVisible = unsafe space.pointee.memory.koid(forObject: object) != nil
+      let internallyOwned = unsafe space.pointee.memory.isInternalObject(object)
+      if callerVisible || internallyOwned { return false }
+      // Invariant: as for the function; destruction is of the
+      // composition's own live state under the memory lock.
+      return unsafe space.pointee.memory.destroyObject(object)
+    }
+  }
+}
