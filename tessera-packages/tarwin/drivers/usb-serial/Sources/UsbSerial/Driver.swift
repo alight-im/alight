@@ -12,9 +12,14 @@ import UsbHostDriver
 // bulk OUT endpoint, bytes from the device go to the client in the order
 // they arrived, and line requests become the class's control requests.
 //
-// Nothing here waits. Every USB request is a record on the session's ring
-// and every step continues from its completion, so one loop serves the
-// device and the client: `service()` whenever either ring has news.
+// Byte flow does not wait. Every USB request is a record on the session's
+// ring and every step continues from its completion, so one loop serves the
+// device and the client: `service()` whenever either ring has news. The
+// timed parts are the CP210x input-line poll and the end of a bridge's
+// break hold, which have no completion of their own to be driven by: the
+// process is asked for `deadlinePassed()` through `UsbSerialService.wait`,
+// and the passing of one wait certifies at least its own milliseconds,
+// which is what a break's length is counted down from.
 
 public struct UsbSerialConfiguration: Equatable, Sendable {
   /// Bulk IN transfers kept on the bus.
@@ -25,6 +30,14 @@ public struct UsbSerialConfiguration: Equatable, Sendable {
   public var laneBytes = 4096
   /// Entries of the stream's rings.
   public var streamBacklog = 256
+  /// How often a CP210x is asked for its input lines. CP210x bridges have
+  /// no interrupt endpoint that reports them; their `GET_MDMSTS` answer is
+  /// the only evidence. The default keeps modem-line changes visible at a
+  /// telephony timescale without putting a control transfer on every USB
+  /// frame. The first read is part of bring-up and proves the bridge has
+  /// it. Zero disables the poll, and the port then does not claim to report
+  /// input signals.
+  public var statusPollMilliseconds: UInt32 = 100
   public init() {}
 
   /// How large the session's transfer region has to be.
@@ -63,6 +76,13 @@ public struct UsbSerialService: Sendable {
   /// Events were put on the stream, or requests taken from it, while the
   /// client had declared itself idle there.
   public var notifyClient = false
+  /// Call `deadlinePassed()` after this many milliseconds, not sooner. A
+  /// later wait replaces an earlier one exactly: the replaced call never
+  /// fires, so one fire always belongs to the wait last asked for. Only
+  /// the CP210x input-line poll and the end of a bridge's break hold ask
+  /// for time; byte flow and every other bridge's signal evidence are
+  /// completion-driven.
+  public var wait: UInt32?
 }
 
 public final class UsbSerialDriver {
@@ -145,15 +165,68 @@ public final class UsbSerialDriver {
     case setCoding(SerialLineCoding, tag: UInt32)
     case setLines(SerialControlLines, tag: UInt32)
     case sendBreak(tag: UInt32)
+    /// A bridge chip's break control, turning the hold on or off. The
+    /// tag is the client's when the request came from one; the end of a
+    /// timed hold has none. `milliseconds` is the hold's length when
+    /// turning on, 0xffff standing for the indefinite form.
+    case breakControl(on: Bool, milliseconds: UInt32, tag: UInt32?)
+    /// The first input-line sample of a CP210x, which proves the bridge
+    /// has `GET_MDMSTS` before the port claims signal evidence.
+    case probeStatus
+    /// One input-line sample of a CP210x, which reports nothing itself.
+    case pollStatus
   }
   /// What the control requests on the bus are for: one at a time, the
   /// next of `steps` when the one before completed.
   private var control: Purpose?
   private var steps: [UsbSerialControl] = []
   private var stepNext = 0
+  /// Whether the process has been asked for the next timed deadline.
+  /// The environment replaces an unfired wait with a later one exactly,
+  /// so one fire always belongs to the wait last asked for.
+  private var statusPollWaiting = false
+  /// Certified milliseconds until the CP210x input-line poll is due. The
+  /// poll's interval is certified exactly as a break hold's length is:
+  /// only the passing of a wait the driver asked for moves it, so a fire
+  /// belonging to a shorter wait — a break's, say — never polls early,
+  /// whatever the two clocks' interleaving.
+  private var pollCountdown: UInt32 = 0
+  /// The deadline passed while the control pipe was occupied or the
+  /// function was suspended; the next running turn starts the poll.
+  private var statusPollDue = false
+  /// A periodic `GET_MDMSTS` request is with the bridge.
+  private var statusPollInFlight = false
+  /// The bridge refused the proving read, so no input-line capability is
+  /// claimed or polled for. Bytes and the line requests still work.
+  private var statusPollRefused = false
   /// Whether the ring indicator was last seen up: a ring is reported when
   /// it rises.
   private var ringing = false
+  /// Whether a bridge chip is holding the line in the break state. ACM
+  /// times its breaks on the device and never enters this state.
+  private var breaking = false
+  /// Certified milliseconds of the hold still to pass before the driver
+  /// ends it; nil when the hold is the indefinite form of a break of
+  /// 0xffff, or no hold stands. Only the passing of a wait the driver
+  /// itself asked for is certified: a fired deadline proves at least the
+  /// wait's own milliseconds went by, so the hold never ends early,
+  /// whatever else the process's timers do.
+  private var breakCountdown: UInt32?
+  /// The hold's time has passed; the end waits for a free control-pipe
+  /// turn, behind the client's own requests as the poll does.
+  private var breakEndDue = false
+  /// The milliseconds of the wait the outstanding `deadlinePassed` will
+  /// certify. The environment replaces an unfired wait with a later one
+  /// exactly: the replaced call never fires, so the one fire that
+  /// arrives always belongs to the wait last asked for.
+  private var waitCertifies: UInt32 = 0
+  /// Counts every start or restart of a break hold's countdown. A wait
+  /// taken out before the countdown began certifies nothing toward it —
+  /// some of its milliseconds passed before the hold started — so the
+  /// wait is replaced with one the countdown owns outright.
+  private var breakEpoch = 0
+  /// The `breakEpoch` of the outstanding wait; meaningless when none is.
+  private var waitEpoch = -1
 
   // MARK: Bytes
 
@@ -265,6 +338,41 @@ public final class UsbSerialDriver {
       handle(completion, &result)
     }
     if state == .running || state == .suspended { pump(&result) }
+    serviceDeadlines(&result)
+    flush(&result)
+    return result
+  }
+
+  /// The CP210x input-line poll has no interrupt endpoint or transfer
+  /// completion of its own to be driven by. The driver runtime calls this
+  /// once when the wait last returned in `UsbSerialService.wait` has
+  /// passed; the next free control-pipe turn asks the bridge for its modem
+  /// status.
+  public func deadlinePassed() -> UsbSerialService {
+    var result = UsbSerialService()
+    guard state == .running || state == .suspended else { return result }
+    if statusPollWaiting {
+      statusPollWaiting = false
+      if pollsCP210xStatus, !statusPollDue, !statusPollInFlight {
+        pollCountdown = pollCountdown > waitCertifies ? pollCountdown - waitCertifies : 0
+      }
+      if pollCountdown == 0 { statusPollDue = true }
+      // The fired wait certifies its own milliseconds: the hold's
+      // countdown comes down by exactly that, and a hold whose time has
+      // certifiedly passed is ended at the next free control-pipe turn.
+      if breaking, let remaining = breakCountdown {
+        if remaining <= waitCertifies {
+          breakCountdown = 0
+          breakEndDue = true
+        } else {
+          breakCountdown = remaining - waitCertifies
+        }
+      }
+    }
+    // Take what the client asked before the deadline was noticed: a
+    // barrier already in its ring owns the control pipe ahead of the poll.
+    pump(&result)
+    serviceDeadlines(&result)
     flush(&result)
     return result
   }
@@ -289,6 +397,7 @@ public final class UsbSerialDriver {
     state = .running
     submitIdle()
     pump(&result)
+    serviceDeadlines(&result)
     flush(&result)
     return result
   }
@@ -501,7 +610,11 @@ public final class UsbSerialDriver {
           .hardware(UInt32(steps[stepNext - 1].request), "the chip refused its bring-up"), &result)
       }
       lineCoding = coding
-      ready(&result)
+      if pollsCP210xStatus {
+        run(.probeStatus, [function.cp210xStatusRequest()])
+      } else {
+        ready(&result)
+      }
     case .readCoding:
       guard ok || completion.status == .stalled else {
         return fail(.hardware(0x21, "the function does not answer"), &result)
@@ -524,7 +637,130 @@ public final class UsbSerialDriver {
       answered(tag, status)
     case .sendBreak(let tag):
       answered(tag, status)
+    case .breakControl(let on, let milliseconds, let tag):
+      if ok {
+        breaking = on
+        if on {
+          breakCountdown = milliseconds == 0xffff ? nil : UInt32(milliseconds)
+          breakEndDue = false
+          breakEpoch += 1
+        } else {
+          breakCountdown = nil
+          breakEndDue = false
+        }
+      } else if !on, tag == nil {
+        // The autonomous end of a hold was refused: whether the line is
+        // still held is not known, and every later byte may be more
+        // break rather than data. The function cannot be trusted.
+        return fail(.hardware(0x23, "the chip does not end its break"), &result)
+      }
+      if let tag { answered(tag, status) }
+    case .probeStatus:
+      // A bridge without the modem-status request still has a serial
+      // line; only the signal capability is absent. Anything but a clear
+      // refusal is the function not answering.
+      if completion.status == .stalled {
+        statusPollRefused = true
+        ready(&result)
+        return
+      }
+      guard ok, completion.transferred == 1,
+        let bytes = region.read(offset: UInt32(UsbSerialLayout.control), count: 1)
+      else {
+        return fail(.hardware(0x08, "the bridge does not answer its modem-status probe"), &result)
+      }
+      // This is the port's initial state, not a change the client missed.
+      let report = function.cp210xStatus(bytes[0])
+      signals = report.levels
+      ringing = report.ring
+      ready(&result)
+    case .pollStatus:
+      statusPollInFlight = false
+      guard ok, completion.transferred == 1,
+        let bytes = region.read(offset: UInt32(UsbSerialLayout.control), count: 1)
+      else {
+        return fail(.hardware(0x08, "the bridge does not answer its modem-status poll"), &result)
+      }
+      told(function.cp210xStatus(bytes[0]))
+      serviceDeadlines(&result)
     }
+  }
+
+  /// Whether this bridge's input lines are known only by polling. CP210x
+  /// answers `GET_MDMSTS` but has no endpoint that reports a change.
+  private var pollsCP210xStatus: Bool {
+    if case .cp210x = function.dialect {
+      return configuration.statusPollMilliseconds != 0 && !statusPollRefused
+    }
+    return false
+  }
+
+  /// Starts a due CP210x status poll when the control pipe is free, or
+  /// asks the process for the next deadline after one. Client requests own
+  /// the pipe first: a poll may delay behind them, never in front of them.
+  /// Runs due timed work when the control pipe is free — the CP210x
+  /// input-line poll and the end of a break hold, the client's own
+  /// requests ahead of either — and asks the process for the nearest
+  /// deadline nothing is already waited on for. One wait is outstanding
+  /// at a time; when the nearest obligation closes in behind a longer
+  /// wait, the wait is replaced, which the environment's contract makes
+  /// exact: the replaced timer never fires. A wait is never cut short
+  /// of its certified milliseconds, so a break lasts at least what the
+  /// client asked and a poll never comes early.
+  private func serviceDeadlines(_ result: inout UsbSerialService) {
+    if pollsCP210xStatus, state == .running, statusPollDue, !statusPollInFlight,
+      control == nil, barrier == nil
+    {
+      statusPollDue = false
+      statusPollInFlight = true
+      pollCountdown = configuration.statusPollMilliseconds
+      run(.pollStatus, [function.cp210xStatusRequest()])
+    }
+    if breakEndDue, state == .running, control == nil, barrier == nil,
+      let coding = lineCoding,
+      let requests = function.breakRequests(on: false, coding: coding)
+    {
+      breakEndDue = false
+      run(.breakControl(on: false, milliseconds: 0, tag: nil), requests)
+    }
+    // Nothing is timed for a suspended function: the poll does not run
+    // there, and a hold's end cannot reach the device; the countdown is
+    // resumed with the function, which can only make a break longer.
+    guard state == .running else { return }
+    // The nearest obligation in milliseconds, nothing of which is
+    // already due or on the pipe.
+    var nearest: UInt32?
+    if pollsCP210xStatus, !statusPollDue, !statusPollInFlight, pollCountdown > 0 {
+      nearest = pollCountdown
+    }
+    // The end of the hold is timed only while no control request is on
+    // the pipe; the countdown is nil until the break-on completes, so a
+    // hold whose start is still on the pipe owes nothing here yet.
+    if breaking, breakCountdown != nil, !breakEndDue, control == nil,
+      let remaining = breakCountdown, remaining > 0
+    {
+      nearest = min(nearest ?? remaining, remaining)
+    }
+    guard let nearest else { return }
+    if statusPollWaiting {
+      if waitEpoch != breakEpoch {
+        // The outstanding wait predates the countdown it would be
+        // certifying toward: only a wait taken out since the hold began
+        // proves the hold's time, so the old one is replaced whatever
+        // the lengths. The poll's share of the replaced wait was never
+        // certified either, which can only make it late, never early.
+      } else {
+        // A shorter obligation than the one waited on: the later,
+        // shorter wait replaces it exactly. Never replace it with a
+        // longer one; the outstanding fire recomputes everything when
+        // it arrives.
+        guard nearest < waitCertifies else { return }
+      }
+    }
+    statusPollWaiting = true
+    waitCertifies = nearest
+    waitEpoch = breakEpoch
+    result.wait = nearest
   }
 
   private func answered(_ tag: UInt32, _ status: SerialStatus) {
@@ -548,11 +784,14 @@ public final class UsbSerialDriver {
 
   private func ready(_ result: inout UsbSerialService) {
     state = .running
+    pollCountdown = configuration.statusPollMilliseconds
     let registration = UsbSerialRegistration(
-      sendsBreak: function.sendsBreak, reportsSignals: function.reportsSignals)
+      sendsBreak: function.sendsBreak,
+      reportsSignals: function.reportsSignals || pollsCP210xStatus)
     self.registration = registration
     result.events.append(.ready(registration))
     submitIdle()
+    serviceDeadlines(&result)
   }
 
   /// Puts every idle receive lane and the notification transfer on the bus.
@@ -772,21 +1011,71 @@ public final class UsbSerialDriver {
       guard coding.isValid else { return answered(tag, .invalid) }
       // A line the chip cannot be set to: a rate it has no divisor for,
       // a framing it does not have.
-      guard let requests = function.codingRequests(coding) else {
+      // The hold in force outlives the change, its countdown
+      // undisturbed. An FTDI chip's break bit stands in the very word
+      // the framing is written with, so the write carries it; a CH34x
+      // holds in its break register, which the framing write does not
+      // touch but whose hold is put back behind it to keep the
+      // transmitter out of the line; CP210x and PL2303 breaks are
+      // latches of their own the coding never disturbs.
+      let ftdiBreak: Bool
+      switch function.dialect {
+      case .ftdi, .ftdi8u232am: ftdiBreak = breaking
+      default: ftdiBreak = false
+      }
+      guard var requests = function.codingRequests(coding, breaking: ftdiBreak) else {
         return answered(tag, .unsupported)
+      }
+      if breaking, !ftdiBreak, case .ch34x = function.dialect,
+        let hold = function.breakRequests(on: true, coding: coding)
+      {
+        requests += hold
       }
       run(.setCoding(coding, tag: tag), requests)
     case .setControlLines(let lines, let tag):
       run(.setLines(lines, tag: tag), function.lineRequests(lines))
     case .sendBreak(let milliseconds, let tag):
       guard function.sendsBreak else { return answered(tag, .unsupported) }
-      run(
-        .sendBreak(tag: tag),
-        [
-          UsbSerialControl(
-            requestType: 0x21, request: 0x23, value: milliseconds,
-            index: UInt16(function.controlInterface))
-        ])
+      if function.dialect == .acm {
+        // The device times the break itself, 0xffff holding it until a
+        // break of zero.
+        run(
+          .sendBreak(tag: tag),
+          [
+            UsbSerialControl(
+              requestType: 0x21, request: 0x23, value: milliseconds,
+              index: UInt16(function.controlInterface))
+          ])
+        return
+      }
+      // A bridge holds the break until told to end it; the driver is
+      // the timer. Zero ends a hold, 0xffff holds until that zero, any
+      // other length is certified against the waits of the process's
+      // own deadline call, so the line is held at least the milliseconds
+      // asked for and the end is never early, however the other timed
+      // work interleaves.
+      guard let coding = lineCoding else { return answered(tag, .failed) }
+      if milliseconds == 0 {
+        // Ending what does not stand is already done. The hold's state
+        // is the completion's to move: a refused end leaves it in place,
+        // still timed, so the autonomous end comes for it as before.
+        guard breaking else { return answered(tag, .done) }
+        guard let end = function.breakRequests(on: false, coding: coding)
+        else { return answered(tag, .failed) }
+        run(.breakControl(on: false, milliseconds: 0, tag: tag), end)
+        return
+      }
+      if breaking {
+        // The line is already held: the hold goes on without a glitch,
+        // its length the new request's from here.
+        breakCountdown = milliseconds == 0xffff ? nil : UInt32(milliseconds)
+        breakEndDue = false
+        breakEpoch += 1
+        return answered(tag, .done)
+      }
+      guard let hold = function.breakRequests(on: true, coding: coding)
+      else { return answered(tag, .failed) }
+      run(.breakControl(on: true, milliseconds: UInt32(milliseconds), tag: tag), hold)
     }
   }
 

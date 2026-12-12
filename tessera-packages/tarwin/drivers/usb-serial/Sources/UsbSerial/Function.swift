@@ -24,12 +24,30 @@ public struct UsbSerialFunction: Equatable, Sendable {
   /// The interfaces a session for this function has to hold.
   public var interfaces: Set<UInt8> { [controlInterface, dataInterface] }
 
-  /// The function has SEND_BREAK (PSTN 1.2, table 4). A bridge chip holds
-  /// a break until told to end it, which nothing here times.
-  public var sendsBreak: Bool { dialect == .acm && capabilities & 1 << 2 != 0 }
+  /// The function has SEND_BREAK (PSTN 1.2, table 4), or is a bridge
+  /// chip with a break control. A bridge holds the break until told to
+  /// end it, so the driver times the hold itself; the second port of a
+  /// CP2105, which answers no break request, does not claim the
+  /// capability.
+  public var sendsBreak: Bool {
+    switch dialect {
+    case .acm: return capabilities & 1 << 2 != 0
+    case .cp210x: return !breaklessPort
+    case .ftdi8u232amOrB: return false
+    case .ftdi, .ftdi8u232am, .ch34x, .pl2303: return true
+    }
+  }
 
-  /// Whether the function says what its input lines do: on its interrupt
-  /// endpoint, or, an FTDI chip, with every packet.
+  /// The port is the second of a CP2105, whose interface has no break
+  /// control. Set from the bridge's product identity when the function
+  /// is made; every other port leaves it clear.
+  var breaklessPort = false
+
+  /// Whether the function itself says what its input lines do: on its
+  /// interrupt endpoint, or, an FTDI chip, with every packet. CP210x
+  /// evidence is instead polled with `GET_MDMSTS` by the driver, so this
+  /// descriptor-derived property remains false for it; the registered
+  /// port's capability is `UsbSerialRegistration.reportsSignals`.
   public var reportsSignals: Bool {
     switch dialect {
     case .acm, .ch34x, .pl2303: return notification != nil

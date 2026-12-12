@@ -134,7 +134,12 @@ public enum SerialRequest: Equatable, Sendable {
   case setLineCoding(SerialLineCoding, tag: UInt32)
   case setControlLines(SerialControlLines, tag: UInt32)
   /// Holds the line in the break state for so many milliseconds; 0xffff
-  /// holds it until a break of zero.
+  /// holds it until a break of zero. Where the device times the break
+  /// itself the length is its own; where the driver times it, the hold
+  /// is at least the milliseconds asked for and never less, since only
+  /// the certified passing of the driver's own waits moves its clock.
+  /// A client that needs the line back at a moment of its own choosing
+  /// uses the indefinite form and ends it with a break of zero.
   case sendBreak(milliseconds: UInt16, tag: UInt32)
   /// Replied to once every byte sent before it has left for the device.
   case drain(tag: UInt32)

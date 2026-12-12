@@ -30,7 +30,10 @@ final class BridgeRig<Chip: SimulatedSerialBridge> {
   let client: StreamClient
   var events: [UsbSerialEvent] = []
 
-  init(_ chip: Chip, interface: UInt8 = 0) throws {
+  init(
+    _ chip: Chip, interface: UInt8 = 0,
+    configuration: UsbSerialConfiguration = UsbSerialConfiguration()
+  ) throws {
     self.chip = chip
     model.attach(chip, port: 1)
     controller = try XHCIController(registers: model, memory: model, delay: model)
@@ -51,7 +54,6 @@ final class BridgeRig<Chip: SimulatedSerialBridge> {
     else { throw NoFunction() }
     self.function = function
     host = UsbDeviceRingHost(controller: controller)
-    let configuration = UsbSerialConfiguration()
     regionBytes = .allocate(byteCount: configuration.regionBytes, alignment: 4096)
     regionBytes.initializeMemory(as: UInt8.self, repeating: 0)
     let region = UsbTransferRegion(regionBytes)
@@ -140,7 +142,7 @@ final class BridgeTests: XCTestCase {
     let registration = try XCTUnwrap(try rig.start())
     XCTAssertEqual(rig.driver.state, .running)
     XCTAssertEqual(rig.events, [.ready(registration)])
-    XCTAssertFalse(registration.sendsBreak)
+    XCTAssertEqual(registration.sendsBreak, rig.function.sendsBreak)
     let first = try XCTUnwrap(rig.driver.lineCoding)
     assertLine(rig.chip, is: first)
     XCTAssertFalse(rig.chip.line.dataTerminalReady)
@@ -191,10 +193,18 @@ final class BridgeTests: XCTestCase {
       Set(rig.chip.lineChangedAfter[changes...]), [before + 500],
       "the line moved where the client asked")
 
-    // A break is not something these chips are asked for.
+    // A break holds the line until the driver's certified deadline ends
+    // it; the timing and interleaving are BreakTests' subject.
     rig.client.request(.sendBreak(milliseconds: 10, tag: 1000))
     XCTAssertTrue(try rig.run { rig.client.replies[1000] != nil })
-    XCTAssertEqual(rig.client.replies[1000], .unsupported)
+    if rig.function.sendsBreak {
+      XCTAssertEqual(rig.client.replies[1000], .done)
+      XCTAssertTrue(rig.chip.line.breaking)
+      rig.collect(rig.driver.deadlinePassed())
+      XCTAssertTrue(try rig.run { !rig.chip.line.breaking })
+    } else {
+      XCTAssertEqual(rig.client.replies[1000], .unsupported)
+    }
     XCTAssertEqual(rig.driver.state, .running)
     rig.assertClean()
   }
@@ -217,6 +227,158 @@ final class BridgeTests: XCTestCase {
     XCTAssertEqual(try rig.set(coding(50), tag: 2000), .unsupported)
     XCTAssertEqual(rig.driver.lineCoding?.bitsPerSecond, 19_200)
     XCTAssertEqual(rig.driver.state, .running)
+    rig.assertClean()
+  }
+
+  /// CP210x input lines have no interrupt endpoint: they appear only
+  /// after the poll deadline, move with `GET_MDMSTS`, and do not repeat
+  /// without another deadline.
+  func testCP210xInputLinesArePolled() throws {
+    let rig = try BridgeRig(SimulatedCP210x())
+    let registration = try XCTUnwrap(try rig.start())
+    XCTAssertTrue(registration.reportsSignals)
+
+    rig.chip.setInputs(.init(dataSetReady: true, ring: true, carrier: true))
+    for _ in 0..<100 { try rig.turn() }
+    XCTAssertEqual(rig.client.signals, [])
+
+    rig.collect(rig.driver.deadlinePassed())
+    XCTAssertTrue(try rig.run { !rig.client.signals.isEmpty })
+    XCTAssertEqual(rig.client.signals.last, [.dataSetReady, .carrierDetect, .ringIndicator])
+    XCTAssertEqual(rig.driver.signals, [.dataSetReady, .carrierDetect])
+
+    // The completed poll rearms the timer but does not itself poll again:
+    // unchanged input is not noise on the port's stream.
+    for _ in 0..<100 { try rig.turn() }
+    XCTAssertEqual(rig.client.signals.count, 1)
+
+    rig.chip.setInputs(.init(dataSetReady: true, ring: true, carrier: false))
+    rig.collect(rig.driver.deadlinePassed())
+    XCTAssertTrue(try rig.run { rig.client.signals.count >= 2 })
+    XCTAssertEqual(rig.client.signals.last, [.dataSetReady])
+    XCTAssertEqual(rig.driver.signals, [.dataSetReady])
+
+    rig.chip.setInputs(.init(dataSetReady: false, ring: false, carrier: true))
+    rig.collect(rig.driver.deadlinePassed())
+    XCTAssertTrue(try rig.run { rig.client.signals.count >= 3 })
+    XCTAssertEqual(rig.client.signals.last, [.carrierDetect])
+    XCTAssertEqual(rig.driver.signals, [.carrierDetect])
+    rig.assertClean()
+  }
+
+  /// The first `GET_MDMSTS` answer proves the capability and establishes
+  /// the port's initial levels; it is not itself a change event.
+  func testCP210xInitialInputStateIsProbed() throws {
+    let rig = try BridgeRig(SimulatedCP210x())
+    rig.chip.setInputs(.init(dataSetReady: true, ring: false, carrier: false))
+    let registration = try XCTUnwrap(try rig.start())
+    XCTAssertTrue(registration.reportsSignals)
+    XCTAssertEqual(rig.driver.signals, [.dataSetReady])
+    XCTAssertEqual(rig.client.signals, [])
+
+    rig.chip.setInputs(.init(dataSetReady: false, ring: true, carrier: false))
+    rig.collect(rig.driver.deadlinePassed())
+    XCTAssertTrue(try rig.run { !rig.client.signals.isEmpty })
+    XCTAssertEqual(rig.client.signals.last, [.ringIndicator])
+    XCTAssertEqual(rig.driver.signals, [])
+    rig.assertClean()
+  }
+
+  /// A bridge that clearly declines `GET_MDMSTS` remains a serial port;
+  /// it only does not claim signal evidence it cannot have.
+  func testCP210xWithoutModemStatusDoesNotClaimSignals() throws {
+    let chip = SimulatedCP210x()
+    chip.supportsModemStatus = false
+    let rig = try BridgeRig(chip)
+    let registration = try XCTUnwrap(try rig.start())
+    XCTAssertFalse(registration.reportsSignals)
+    XCTAssertEqual(rig.driver.state, .running)
+    XCTAssertEqual(try rig.set(coding(115_200), tag: 30), .done)
+    rig.chip.setInputs(.init(dataSetReady: true, ring: true, carrier: true))
+    rig.collect(rig.driver.deadlinePassed())
+    for _ in 0..<100 { try rig.turn() }
+    XCTAssertEqual(rig.client.signals, [])
+    XCTAssertEqual(rig.driver.state, .running)
+    rig.assertClean()
+  }
+
+  /// A deadline that fires while the device is suspended is not forgotten:
+  /// no control request is made asleep, and the poll is the first timed
+  /// work after resume.
+  func testCP210xPollDeadlineSurvivesSuspendAndResume() throws {
+    let rig = try BridgeRig(SimulatedCP210x())
+    try rig.start()
+    rig.collect(rig.driver.suspend())
+    XCTAssertEqual(rig.driver.state, .suspended)
+    rig.chip.setInputs(.init(dataSetReady: true, ring: false, carrier: true))
+    rig.collect(rig.driver.deadlinePassed())
+    for _ in 0..<100 { try rig.turn() }
+    XCTAssertEqual(rig.client.signals, [])
+    XCTAssertEqual(rig.driver.state, .suspended)
+
+    rig.collect(rig.driver.resume())
+    XCTAssertTrue(try rig.run { !rig.client.signals.isEmpty })
+    XCTAssertEqual(rig.client.signals.last, [.dataSetReady, .carrierDetect])
+    XCTAssertEqual(rig.driver.state, .running)
+    rig.assertClean()
+  }
+
+  /// A control request already in the port's stream owns the control
+  /// pipe ahead of a poll whose deadline has passed.
+  func testCP210xPollYieldsToAClientControlRequest() throws {
+    let rig = try BridgeRig(SimulatedCP210x())
+    try rig.start()
+    rig.client.request(.setLineCoding(coding(115_200), tag: 10))
+    rig.collect(rig.driver.deadlinePassed())
+    rig.chip.setInputs(.init(dataSetReady: true, ring: false, carrier: true))
+    XCTAssertTrue(
+      try rig.run { rig.client.replies[10] != nil && !rig.client.signals.isEmpty })
+    XCTAssertEqual(rig.client.replies[10], .done)
+    XCTAssertEqual(rig.driver.lineCoding, coding(115_200))
+    let reply = try XCTUnwrap(
+      rig.client.events.firstIndex {
+        if case .reply(10, _) = $0 { return true }
+        return false
+      })
+    let signal = try XCTUnwrap(
+      rig.client.events.firstIndex {
+        if case .signals = $0 { return true }
+        return false
+      })
+    XCTAssertLessThan(reply, signal)
+    rig.assertClean()
+  }
+
+  /// A CP2105's second port is polled through its own interface index.
+  func testSecondCP210xPortInputLinesArePolled() throws {
+    let rig = try BridgeRig(SimulatedCP210x(ports: 2), interface: 1)
+    let registration = try XCTUnwrap(try rig.start())
+    XCTAssertTrue(registration.reportsSignals)
+    rig.chip.setInputsOnSecond(.init(dataSetReady: true, ring: false, carrier: true))
+    rig.collect(rig.driver.deadlinePassed())
+    XCTAssertTrue(try rig.run { !rig.client.signals.isEmpty })
+    XCTAssertEqual(rig.client.signals.last, [.dataSetReady, .carrierDetect])
+    // The first port's inputs are evidence of no port here.
+    rig.chip.setInputs(.init(dataSetReady: false, ring: true, carrier: false))
+    rig.chip.setInputsOnSecond(.init(dataSetReady: false, ring: false, carrier: true))
+    rig.collect(rig.driver.deadlinePassed())
+    XCTAssertTrue(try rig.run { rig.client.signals.count >= 2 })
+    XCTAssertEqual(rig.client.signals.last, [.carrierDetect])
+    rig.assertClean()
+  }
+
+  /// The polling policy can be disabled; the port then does not claim
+  /// signal evidence it cannot have.
+  func testCP210xInputPollingCanBeDisabled() throws {
+    var configuration = UsbSerialConfiguration()
+    configuration.statusPollMilliseconds = 0
+    let rig = try BridgeRig(SimulatedCP210x(), configuration: configuration)
+    let registration = try XCTUnwrap(try rig.start())
+    XCTAssertFalse(registration.reportsSignals)
+    rig.chip.setInputs(.init(dataSetReady: true, ring: true, carrier: true))
+    rig.collect(rig.driver.deadlinePassed())
+    for _ in 0..<100 { try rig.turn() }
+    XCTAssertEqual(rig.client.signals, [])
     rig.assertClean()
   }
 
@@ -647,8 +809,10 @@ final class BridgeTests: XCTestCase {
       guard case .success = result else { return XCTFail("\(name): \(result)") }
       let endpoint = try XCTUnwrap(bench.endpoint)
       XCTAssertEqual(bench.manager.registered?.family, SerialFamily.familyName)
-      XCTAssertFalse(endpoint.description.sendsBreak)
-      XCTAssertEqual(endpoint.description.reportsSignals, bench.function.reportsSignals)
+      XCTAssertEqual(endpoint.description.sendsBreak, bench.function.sendsBreak, name)
+      XCTAssertEqual(
+        endpoint.description.reportsSignals,
+        bench.function.reportsSignals || bench.function.dialect == .cp210x)
       XCTAssertNotNil(try endpoint.state().get().lineCoding)
 
       let chip = bench.bus.device as! SimulatedSerialBridge

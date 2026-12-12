@@ -271,6 +271,9 @@ extension UsbSerialFunction {
         default: return nil
         }
       }(), bulkIn: input, bulkOut: output, capabilities: 0)
+    // A CP2105's second port answers no break request (AN571 gives the
+    // control only to the first); every other CP210x port has it.
+    breaklessPort = bridge.product == 0xea70 && setting.number == 1
   }
 
   // MARK: Requests
@@ -347,7 +350,12 @@ extension UsbSerialFunction {
   }
 
   /// The requests that set `coding`; nil when the chip has no such line.
-  func codingRequests(_ coding: SerialLineCoding) -> [UsbSerialControl]? {
+  /// `breaking` says the line is held in the break state: an FTDI chip
+  /// keeps the hold in the same data-characteristics word the framing is
+  /// written with, so the write carries the bit rather than ending the
+  /// hold for the span of a second request. The other chips' break
+  /// control is its own register or request and needs nothing here.
+  func codingRequests(_ coding: SerialLineCoding, breaking: Bool = false) -> [UsbSerialControl]? {
     guard coding.isValid else { return nil }
     let rate = coding.bitsPerSecond
     func ftdiRequests(_ divisor: UInt32, channelled: Bool) -> [UsbSerialControl] {
@@ -364,7 +372,7 @@ extension UsbSerialFunction {
         UsbSerialControl(
           requestType: 0x40, request: 4,
           value: UInt16(coding.dataBits) | UInt16(coding.parity.rawValue) << 8
-            | UInt16(coding.stopBits.rawValue) << 11, index: channel),
+            | UInt16(coding.stopBits.rawValue) << 11 | (breaking ? 0x4000 : 0), index: channel),
       ]
     }
     switch dialect {
@@ -457,6 +465,71 @@ extension UsbSerialFunction {
       let levels: UInt16 = (lines.contains(.dataTerminalReady) ? 0x20 : 0)
         | (lines.contains(.requestToSend) ? 0x40 : 0)
       return [UsbSerialControl(requestType: 0x40, request: 0xa4, value: ~levels)]
+    }
+  }
+
+  /// The requests that hold the line in the break state, or end such a
+  /// hold, with the line coding `coding` in force. A bridge chip holds a
+  /// break until told to end it (the timing is the driver's); these are
+  /// only the two control states. Nil for ACM, whose SEND_BREAK carries
+  /// the duration to the device, and for a chip that has no break
+  /// control: the second port of a CP2105 answers no break request, and
+  /// the unresolved FT8U232AM-or-B release is never spoken to at all.
+  ///
+  /// FTDI's break is bit 14 of the data-characteristics value, set or
+  /// cleared over the framing in force (the D2XX request set's SET_DATA:
+  /// the bit is TX ON, the line held while it stands). CP210x takes
+  /// SET_BREAK with the state as the whole value (AN571, 5.5); a CH34x
+  /// keeps its break bit in register 0x05, low to hold the line, with
+  /// the transmitter taken out of the line control register beside it
+  /// so no byte the host is still sending can end the hold early; a
+  /// PL2303 family chip takes the class-shaped BREAK request PSTN
+  /// reserves for it, 0xffff holding and zero ending.
+  func breakRequests(on: Bool, coding: SerialLineCoding) -> [UsbSerialControl]? {
+    switch dialect {
+    case .acm:
+      return nil
+    case .cp210x:
+      guard !breaklessPort else { return nil }
+      return [
+        UsbSerialControl(requestType: 0x41, request: 0x05, value: on ? 1 : 0, index: port)
+      ]
+    case .ftdi, .ftdi8u232am:
+      let framing =
+        UInt16(coding.dataBits) | UInt16(coding.parity.rawValue) << 8
+        | UInt16(coding.stopBits.rawValue) << 11
+      return [
+        UsbSerialControl(
+          requestType: 0x40, request: 4, value: framing | (on ? 0x4000 : 0),
+          index: ftdiChannel ?? 0)
+      ]
+    case .ftdi8u232amOrB:
+      return nil
+    case .ch34x:
+      // The line control register as the coding has it, then the break
+      // register below it: bit 0 low holds the line. While the hold
+      // stands the transmitter is taken out of the line control
+      // register; ending the hold puts the coding's own value back.
+      var control: UInt16 = 0xc0 | UInt16(coding.dataBits - 5)
+      if coding.stopBits == .two { control |= 0x04 }
+      switch coding.parity {
+      case .none: break
+      case .odd: control |= 0x08
+      case .even: control |= 0x18
+      case .mark: control |= 0x28
+      case .space: control |= 0x38
+      }
+      let lcr = on ? control & ~0x40 : control
+      let breakRegister: UInt16 = on ? 0 : 1
+      return [
+        UsbSerialControl(
+          requestType: 0x40, request: 0x9a, value: 0x1805,
+          index: breakRegister | lcr << 8)
+      ]
+    case .pl2303:
+      return [
+        UsbSerialControl(requestType: 0x21, request: 0x23, value: on ? 0xffff : 0, index: port)
+      ]
     }
   }
 
@@ -614,6 +687,12 @@ extension UsbSerialFunction {
 
   // MARK: What the chip tells
 
+  /// The CP210x `GET_MDMSTS` request for this function's port (AN571).
+  /// The answer has the modem input lines but no UART error evidence.
+  func cp210xStatusRequest() -> UsbSerialControl {
+    UsbSerialControl(requestType: 0xc1, request: 0x08, index: port, inputLength: 1)
+  }
+
   /// What a chip said of its input lines.
   struct LineReport: Equatable {
     var levels: SerialSignals = []
@@ -649,6 +728,17 @@ extension UsbSerialFunction {
       at = end
     }
     return (bytes, report)
+  }
+
+  /// What one CP210x `GET_MDMSTS` byte says: bit 5 DSR, bit 6 RI and
+  /// bit 7 the carrier. CTS, which the byte also carries, has no
+  /// serial-port signal here and is left out.
+  func cp210xStatus(_ byte: UInt8) -> LineReport {
+    var report = LineReport()
+    if byte & 0x20 != 0 { report.levels.insert(.dataSetReady) }
+    if byte & 0x80 != 0 { report.levels.insert(.carrierDetect) }
+    report.ring = byte & 0x40 != 0
+    return report
   }
 
   /// What a packet of a PL2303's interrupt endpoint says in its ninth

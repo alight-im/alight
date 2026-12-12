@@ -26,6 +26,7 @@ private final class ScriptedAsyncChannel: ServiceAsyncClientChannel {
   private(set) var deadlines: [UInt64] = []
   private(set) var cancelKeys: [UInt64] = []
   var cancelOutcome: ServiceAsyncClientCancelOutcome = .operations(1)
+  var cancelOutcomes: [UInt64: ServiceAsyncClientCancelOutcome] = [:]
 
   func submitCall(
     request: UnsafeMutableRawBufferPointer,
@@ -50,7 +51,7 @@ private final class ScriptedAsyncChannel: ServiceAsyncClientChannel {
 
   func cancelCall(key: UInt64) -> ServiceAsyncClientCancelOutcome {
     cancelKeys.append(key)
-    return cancelOutcome
+    return cancelOutcomes[key] ?? cancelOutcome
   }
 
   func closeUndispatchedResponseHandles(
@@ -593,6 +594,166 @@ final class ServiceAsyncClientTests: XCTestCase {
       XCTAssertEqual(table.count, 0)
       XCTAssertEqual(table.cancel(channel: &channel, key: key), .unknownKey)
       XCTAssertEqual(channel.cancelKeys, [key])
+    }
+  }
+
+  private func submitTwoTableOperations(
+    table: inout ServiceAsyncClientCallTable,
+    channel: inout ScriptedAsyncChannel,
+    first: AsyncBufferSet,
+    second: AsyncBufferSet
+  ) -> (firstKey: UInt64, firstTransaction: UInt64, secondKey: UInt64, secondTransaction: UInt64)? {
+    var firstEncoder = AsyncOneByteRequest()
+    var secondEncoder = AsyncOneByteRequest()
+    let one = table.submit(
+      channel: &channel, ordinal: ordinal(), version: 1, encoder: &firstEncoder,
+      request: first.request, requestHandles: first.requestHandles,
+      response: first.response, responseHandles: first.responseHandles,
+      deadline: 100)
+    let two = table.submit(
+      channel: &channel, ordinal: ordinal(), version: 1, encoder: &secondEncoder,
+      request: second.request, requestHandles: second.requestHandles,
+      response: second.response, responseHandles: second.responseHandles,
+      deadline: 200)
+    guard case .submitted(let firstKey, let firstTransaction) = one,
+      case .submitted(let secondKey, let secondTransaction) = two
+    else { return nil }
+    return (firstKey, firstTransaction, secondKey, secondTransaction)
+  }
+
+  func testBatchCompletionConsumesPacketsInOrderAndPreservesUnknownKeys() {
+    withTable(capacity: 2) { table in
+      var channel = ScriptedAsyncChannel()
+      let first = AsyncBufferSet()
+      let second = AsyncBufferSet()
+      guard let submitted = submitTwoTableOperations(
+        table: &table, channel: &channel, first: first, second: second)
+      else { return XCTFail("the submissions did not enter the table") }
+
+      let firstBytes = writeAsyncResponse(
+        into: first.response, transaction: submitted.firstTransaction, ordinal: ordinal())
+      let secondBytes = writeAsyncResponse(
+        into: second.response, transaction: submitted.secondTransaction, ordinal: ordinal())
+      var firstPacket = asyncPacket(bytes: firstBytes)
+      firstPacket.key = submitted.firstKey
+      var unknownPacket = asyncPacket(bytes: 32)
+      unknownPacket.key = submitted.secondKey + 100
+      var secondPacket = asyncPacket(bytes: secondBytes)
+      secondPacket.key = submitted.secondKey
+      let packets = [firstPacket, unknownPacket, secondPacket]
+      let outcomeStorage = UnsafeMutableBufferPointer<ServiceAsyncClientTableCompletion>.allocate(
+        capacity: packets.count)
+      outcomeStorage.initialize(repeating: .unknownKey)
+      defer { outcomeStorage.deallocate() }
+
+      let report = packets.withUnsafeBufferPointer { packetBuffer in
+        table.completeBatch(
+          channel: &channel, completions: packetBuffer, outcomes: outcomeStorage)
+      }
+      XCTAssertEqual(report, ServiceAsyncClientBatchCompletionReport(completed: 2, unknownKeys: 1))
+      XCTAssertEqual(
+        outcomeStorage[0],
+        .completed(
+          key: submitted.firstKey,
+          outcome: .reply(version: 202610, flags: 0, bodyBytes: 8, handles: 0)))
+      XCTAssertEqual(outcomeStorage[1], .unknownKey)
+      XCTAssertEqual(
+        outcomeStorage[2],
+        .completed(
+          key: submitted.secondKey,
+          outcome: .reply(version: 202610, flags: 0, bodyBytes: 8, handles: 0)))
+      XCTAssertEqual(table.count, 0)
+    }
+  }
+
+  func testBatchCompletionRefusesShortOutcomeStorageBeforeConsumingAnything() {
+    withTable(capacity: 2) { table in
+      var channel = ScriptedAsyncChannel()
+      let first = AsyncBufferSet()
+      let second = AsyncBufferSet()
+      guard let submitted = submitTwoTableOperations(
+        table: &table, channel: &channel, first: first, second: second)
+      else { return XCTFail("the submissions did not enter the table") }
+      var firstPacket = asyncPacket(bytes: 32)
+      firstPacket.key = submitted.firstKey
+      var secondPacket = asyncPacket(bytes: 32)
+      secondPacket.key = submitted.secondKey
+      let packets = [firstPacket, secondPacket]
+      let outcomeStorage = UnsafeMutableBufferPointer<ServiceAsyncClientTableCompletion>.allocate(
+        capacity: 1)
+      outcomeStorage.initialize(repeating: .unknownKey)
+      defer { outcomeStorage.deallocate() }
+
+      let report = packets.withUnsafeBufferPointer { packetBuffer in
+        table.completeBatch(
+          channel: &channel, completions: packetBuffer, outcomes: outcomeStorage)
+      }
+      XCTAssertNil(report)
+      XCTAssertEqual(table.count, 2)
+      XCTAssertEqual(channel.closedHandles, [])
+    }
+  }
+
+  func testCancellationSweepRequestsEveryLiveKeyButReleasesNone() {
+    withTable(capacity: 3) { table in
+      var channel = ScriptedAsyncChannel()
+      let first = AsyncBufferSet()
+      let second = AsyncBufferSet()
+      guard let submitted = submitTwoTableOperations(
+        table: &table, channel: &channel, first: first, second: second)
+      else { return XCTFail("the submissions did not enter the table") }
+      channel.cancelOutcomes[submitted.firstKey] = .operations(1)
+      channel.cancelOutcomes[submitted.secondKey] = .operations(0)
+
+      var audited: [(UInt64, ServiceAsyncClientCancellation)] = []
+      let sweep = table.cancelAll(channel: &channel) { key, outcome in
+        audited.append((key, outcome))
+      }
+      XCTAssertEqual(
+        sweep,
+        ServiceAsyncClientCancellationSweep(
+          live: 2, requests: 2, acceptedOperations: 1, alreadyTerminal: 1, failed: 0))
+      XCTAssertEqual(channel.cancelKeys, [submitted.firstKey, submitted.secondKey])
+      XCTAssertEqual(
+        audited.map { $0.0 }, [submitted.firstKey, submitted.secondKey])
+      XCTAssertEqual(audited.map { $0.1 }, [.operations(1), .operations(0)])
+      XCTAssertEqual(table.count, 2)
+
+      let emptySweep = withTable(capacity: 2) { empty in
+        empty.cancelAll(channel: &channel)
+      }
+      XCTAssertEqual(
+        emptySweep,
+        ServiceAsyncClientCancellationSweep(
+          live: 0, requests: 0, acceptedOperations: 0, alreadyTerminal: 0, failed: 0))
+    }
+  }
+
+  func testTableCancellationTreatsAnImpossibleMultiOperationKeyAsMalformed() {
+    withTable(capacity: 2) { table in
+      var channel = ScriptedAsyncChannel()
+      let first = AsyncBufferSet()
+      let second = AsyncBufferSet()
+      guard let submitted = submitTwoTableOperations(
+        table: &table, channel: &channel, first: first, second: second)
+      else { return XCTFail("the submissions did not enter the table") }
+      channel.cancelOutcomes[submitted.firstKey] = .operations(2)
+      let exactFailure = ServiceWireError(code: 4, subsystem: 1, flags: 0, detail: 0)
+      channel.cancelOutcomes[submitted.secondKey] = .failure(exactFailure)
+
+      XCTAssertEqual(
+        table.cancel(channel: &channel, key: submitted.firstKey),
+        .requested(key: submitted.firstKey, outcome: .failed(.malformedTransport)))
+      var audited: [ServiceAsyncClientCancellation] = []
+      let sweep = table.cancelAll(channel: &channel) { _, outcome in
+        audited.append(outcome)
+      }
+      XCTAssertEqual(
+        sweep,
+        ServiceAsyncClientCancellationSweep(
+          live: 2, requests: 2, acceptedOperations: 0, alreadyTerminal: 0, failed: 2))
+      XCTAssertEqual(audited, [.failed(.malformedTransport), .failed(.transport(exactFailure))])
+      XCTAssertEqual(table.count, 2)
     }
   }
 }

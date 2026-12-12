@@ -41,6 +41,13 @@ public protocol UsbSerialEnvironment: Sendable {
   /// has completions, or until `milliseconds` pass. Used only while the
   /// function is brought up.
   func awaitSession(milliseconds: UInt32) -> Bool
+  /// Call `deadlinePassed()` on the driver once, `milliseconds` from now,
+  /// not sooner. A later `setDeadline` replaces one that has not fired:
+  /// the replaced call never happens, so the one `deadlinePassed` that
+  /// arrives always belongs to the most recent deadline. A CP210x
+  /// input-line poll and the end of a bridge's break hold are the only
+  /// timed work.
+  func setDeadline(milliseconds: UInt32)
   /// The port's client sleeps on the stream: wake it.
   func signalClient()
   /// The port went away: its client asks the endpoint anew.
@@ -49,6 +56,105 @@ public protocol UsbSerialEnvironment: Sendable {
   /// again. Called once for the whole driver, however many sessions a
   /// multi-port chip took.
   func released()
+}
+
+/// The one environment deadline of the driver, shared out to the ports'
+/// cores first come first served. A core's fire is delivered only to the
+/// core whose wait it answers: a wait of one port never certifies toward
+/// another's, so no break hold ends early and no poll runs early however
+/// the ports' timed work interleaves, and every queued wait is asked of
+/// the environment in the order it came once the waits ahead of it have
+/// fired. One core may hold the line's timing at the cost of the others'
+/// lateness, never of their exactness. The runtime's calls are the
+/// driver's own serialized turns; the lock is for the asynchronous stop
+/// crossing them.
+final class UsbSerialDeadlineMux: @unchecked Sendable {
+  private struct State {
+    /// The cores with an outstanding logical wait, in the order they
+    /// first asked; the head is the one the environment waits on.
+    var order: [UInt8] = []
+    /// Each waiting core's latest ask; a core that asks again before its
+    /// wait fires replaces its own entry, never another's.
+    var milliseconds: [UInt8: UInt32] = [:]
+    /// The core the environment's outstanding wait belongs to.
+    var firing: UInt8?
+  }
+  private let state = Mutex(State())
+  private let environment: any UsbSerialEnvironment
+
+  init(environment: any UsbSerialEnvironment) { self.environment = environment }
+
+  /// The core asks for its wait. One the environment already holds for
+  /// it is replaced there exactly, so the core's fire still belongs to
+  /// the wait it last asked for; any other core's waits keep their order.
+  func set(core: UInt8, milliseconds: UInt32) {
+    var askEnvironment: UInt32?
+    state.withLock { state in
+      state.milliseconds[core] = milliseconds
+      if state.firing == core {
+        askEnvironment = milliseconds
+      } else {
+        if !state.order.contains(core) { state.order.append(core) }
+        if state.firing == nil, let head = state.order.first {
+          state.firing = head
+          askEnvironment = state.milliseconds[head]
+        }
+      }
+    }
+    if let askEnvironment { environment.setDeadline(milliseconds: askEnvironment) }
+  }
+
+  /// Takes the fired wait out and names the core the fire belongs to;
+  /// nil when no wait was outstanding, a fire the driver never asked
+  /// for, which certifies nothing and is delivered to no one.
+  func consumeFire() -> UInt8? {
+    state.withLock { state in
+      guard let owner = state.firing else { return nil }
+      state.firing = nil
+      state.milliseconds[owner] = nil
+      if let at = state.order.firstIndex(of: owner) { state.order.remove(at: at) }
+      return owner
+    }
+  }
+
+  /// Asks the environment for the next core's wait once none is
+  /// outstanding; called after the fire's delivery, when the cores have
+  /// re-asked what they still owe.
+  func pump() {
+    var askEnvironment: UInt32?
+    state.withLock { state in
+      if state.firing == nil, let head = state.order.first {
+        state.firing = head
+        askEnvironment = state.milliseconds[head]
+      }
+    }
+    if let askEnvironment { environment.setDeadline(milliseconds: askEnvironment) }
+  }
+}
+
+/// The environment as one port's core sees it: everything the driver's
+/// own except the deadline, which the multiplexer shares out between the
+/// ports. Every other call is the shared environment's own.
+final class UsbSerialCoreEnvironment: UsbSerialEnvironment, @unchecked Sendable {
+  private let core: UInt8
+  private let shared: any UsbSerialEnvironment
+  private let deadlines: UsbSerialDeadlineMux
+
+  init(core: UInt8, shared: any UsbSerialEnvironment, deadlines: UsbSerialDeadlineMux) {
+    self.core = core
+    self.shared = shared
+    self.deadlines = deadlines
+  }
+
+  func sessionMemory(regionBytes: Int) -> Result<UsbSerialSessionMemory, DriverError> {
+    shared.sessionMemory(regionBytes: regionBytes)
+  }
+  func stream(backlog: Int) -> Result<UsbSerialStream, DriverError> { shared.stream(backlog: backlog) }
+  func awaitSession(milliseconds: UInt32) -> Bool { shared.awaitSession(milliseconds: milliseconds) }
+  func setDeadline(milliseconds: UInt32) { deadlines.set(core: core, milliseconds: milliseconds) }
+  func signalClient() { shared.signalClient() }
+  func portChanged() { shared.portChanged() }
+  func released() { shared.released() }
 }
 
 /// The driver's state, under one lock: `UsbSerialDriver` is one loop's.
@@ -86,6 +192,7 @@ final class UsbSerialCore: Sendable {
       var host = false
       var client = false
       var changed = false
+      var wait: UInt32?
       var phase = Phase.stopped
       var messages: [(DeviceKitLogLevel, String)] = []
     }
@@ -99,6 +206,7 @@ final class UsbSerialCore: Sendable {
       let result = step(state.driver)
       owed.host = result.notifyHost
       owed.client = result.notifyClient
+      owed.wait = result.wait
       for event in result.events {
         switch event {
         case .ready:
@@ -127,6 +235,7 @@ final class UsbSerialCore: Sendable {
     {
       log.write(level: .error, category: "usb", message: "host not signalled: \(error)")
     }
+    if let wait = owed.wait { environment.setDeadline(milliseconds: wait) }
     if owed.client { environment.signalClient() }
     if owed.changed { environment.portChanged() }
     return owed.phase
@@ -237,6 +346,7 @@ public final class UsbSerialNodeDriver: Driver {
   private struct Running {
     var cores: [UInt8: UsbSerialCore]
     var children: [NodeHandle]
+    let deadlines: UsbSerialDeadlineMux
     let context: DriverContext
   }
   private let running = Mutex<Running?>(nil)
@@ -303,7 +413,7 @@ public final class UsbSerialNodeDriver: Driver {
   /// environment's memory is the caller's to release.
   private func openPort(
     _ function: UsbSerialFunction, memory: UsbSerialSessionMemory, usb: any UsbDeviceEndpoint,
-    log: any DriverLog
+    environment: any UsbSerialEnvironment, log: any DriverLog
   ) -> Result<UsbSerialCore, DriverError> {
     guard memory.region.count >= configuration.regionBytes,
       let client = UsbDeviceRingClient(ring: memory.ring.words)
@@ -411,6 +521,7 @@ public final class UsbSerialNodeDriver: Driver {
     }
 
     let log = context.log()
+    let deadlines = UsbSerialDeadlineMux(environment: environment)
     var cores: [UInt8: UsbSerialCore] = [:]
     var granted = false
     // Every error from here on closes what was opened and releases the
@@ -429,7 +540,12 @@ public final class UsbSerialNodeDriver: Driver {
       }
       granted = true
       let core: UsbSerialCore
-      switch openPort(function, memory: memory, usb: usb, log: log) {
+      switch openPort(
+        function, memory: memory, usb: usb,
+        environment: UsbSerialCoreEnvironment(
+          core: function.controlInterface, shared: environment, deadlines: deadlines),
+        log: log)
+      {
       case .failure(let error):
         closeDown()
         return .failure(error)
@@ -541,7 +657,9 @@ public final class UsbSerialNodeDriver: Driver {
     if usb.device.configuration.remoteWakeup {
       context.setProperty(key: "power.wakeCapable", value: .bool(true))
     }
-    running.withLock { $0 = Running(cores: cores, children: children, context: context) }
+    running.withLock {
+      $0 = Running(cores: cores, children: children, deadlines: deadlines, context: context)
+    }
     log.write(
       level: .info, category: "lifecycle",
       message: "started: " + cores.values.sorted { $0.session < $1.session }.map { $0.summary() }
@@ -553,6 +671,18 @@ public final class UsbSerialNodeDriver: Driver {
   public func sessionSignalled() {
     guard let state = running.withLock({ $0 }) else { return }
     for core in state.cores.values { core.turn { $0.service() } }
+  }
+
+  /// A wait a function returned through the environment has passed. The
+  /// fire belongs to the core whose wait the environment held, and only
+  /// that core is told: another port's wait never certifies toward this
+  /// one's, so no hold ends early however the ports interleave.
+  public func deadlinePassed() {
+    guard let state = running.withLock({ $0 }) else { return }
+    if let owner = state.deadlines.consumeFire(), let core = state.cores[owner] {
+      core.turn { $0.deadlinePassed() }
+    }
+    state.deadlines.pump()
   }
 
   public func stop(reason: StopReason) async -> Result<Void, DriverError> {

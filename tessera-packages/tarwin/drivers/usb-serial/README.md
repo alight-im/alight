@@ -34,7 +34,11 @@ PD-114 to PD-117 record what the specifications leave open.
   is answered `unsupported` and the line stays. An FTDI chip's two status
   bytes at the head of every packet are taken out of the bytes and turned
   into modem signals and line errors; a CH34x tells its input lines on its
-  interrupt endpoint.
+  interrupt endpoint. A CP210x does not tell them: the driver proves
+  `GET_MDMSTS` as the port comes up, then asks for the modem status after
+  each status-poll deadline and does not invent a change the samples do not
+  show. A bridge that declines the request keeps its byte port without the
+  signal capability.
   Prolific's multi-port PL256x chips keep the PL2303's class-shaped line
   coding and control-line requests, address every request to one port's
   interface, reset that port through their vendor UART-reset request as it
@@ -52,14 +56,40 @@ PD-114 to PD-117 record what the specifications leave open.
   serial-number string, so such a chip is first asked for its latency
   timer: only the FT232B answers, and no baud-rate request is made before
   the probe has chosen the encoding.
-- `UsbSerialDriver` is the driver of one function. It holds the client end
+- `UsbSerialDriver` is the driver of one function. A break on an ACM
+  function is the class's SEND_BREAK, which the device times itself. A
+  bridge chip instead holds the break until told to end it, so the
+  driver is the timer: the hold begins when the chip takes the break-on
+  control of its dialect (bit 14 of FTDI's data characteristics, CP210x
+  SET_BREAK, the CH34x break register with the transmitter held out of
+  the line control so no byte in flight can end the hold early, the
+  PL2303 family's class-shaped BREAK), a break of 0xffff stands until a
+  break of zero, and any other length is certified against the driver's
+  own deadline waits, so the line is held at least the milliseconds
+  asked for and never less, however the CP210x status poll interleaves
+  with the timing. A break asked while the line is already held goes on
+  without a glitch, its length the new request's; a line-coding change
+  rewrites the register the break bit stands in, so a hold in force is
+  put back over the new framing and outlives the change. A chip that
+  declines the break-on control answers the client with the refusal and
+  holds nothing; one that declines a break of zero leaves the hold in
+  place, still timed, so the autonomous end comes for it as before; and
+  one that declines that autonomous end cannot be trusted — whether the
+  line is still held is not known and every later byte may be more break
+  rather than data — so the function ends. The second
+  port of a CP2105 answers no break request and does not claim the
+  capability. It holds the client end
   of a `UsbDevice` ring session (`drivers/usb`, `UsbDeviceRing`) scoped to
   the function's interfaces and serves the driver end of the port's ring
   pair. `start()` brings the function up (lines lowered, line coding read,
   data setting selected); `service()` is one turn of its loop, to be called
-  when either ring has news; it never waits. Bytes are held back, never
-  dropped: a client that does not read keeps the receive transfers off the
-  bus, and a device that does not take bytes keeps the client's requests in
+  when either ring has news; byte flow never waits. A CP210x poll is the
+  one timed part: `UsbSerialService.wait` asks the process for
+  `deadlinePassed()` after `UsbSerialConfiguration.statusPollMilliseconds`,
+  and zero disables the poll and the port's claim to report signals. Bytes
+  are held back, never dropped: a client that does not read keeps the
+  receive transfers off the bus, and a device that does not take bytes keeps
+  the client's requests in
   its ring. A line request takes effect after every byte written before it
   has reached the device; one the device never answers is answered
   `failed` when the USB host's time limit takes it back, and the port goes
@@ -82,7 +112,13 @@ PD-114 to PD-117 record what the specifications leave open.
   device and an interface's session may not send them, and is registered
   on a child node the driver publishes for it. The chip's ports come up
   together inside the one bring-up budget, suspend and resume as one
-  device, and a port is never answered from another port's line.
+  device, and a port is never answered from another port's line. The
+  chip has the one environment deadline, so the node driver shares it
+  out to the ports first come first served: a fire answers the one wait
+  it was asked for and is delivered only to the port whose wait it was,
+  never certifying toward another port's poll or break hold, so no port's
+  hold ends early however the ports' timed work interleaves — one port's
+  timing may cost the others lateness, never exactness.
   `SimulatedFTDIMulti` is the two-port FT2232C and FT2232H and the
   four-port FT4232H for the tests, checking every request's channel
   against the port it names.
@@ -111,10 +147,13 @@ after millions of bytes and thousands of requests as at the start.
 
 ## Not written
 
+- The CH34x variant with the limited prescaler and no break register is
+  not told apart at bring-up: its break write is answered unsupported
+  when the chip declines it, which is exact but later than the capability
+  claim. Lowering the baud rate to imitate a break, which corrupts input
+  while it stands, is not a break and is never done.
+
 - Bridges sold under another vendor and product than the chip maker's, and
   the other PSTN models.
-- Break on a bridge chip (it is a level the driver would have to time, and
-  the port has no timer), and a CP210x's input lines (it has to be asked;
-  it does not tell).
 - RS-485 direction control and hardware flow control settings, which ACM
   has no request for.

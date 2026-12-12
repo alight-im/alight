@@ -22,6 +22,9 @@ open class SimulatedSerialBridge: SimulatedUsbDevice {
     public var stopHalves: UInt8 = 0
     public var dataTerminalReady = false
     public var requestToSend = false
+    /// The line is held in the break state: the chips hold a break until
+    /// told to end it, so this stands from the on request to the off.
+    public var breaking = false
     public init() {}
   }
 
@@ -47,6 +50,11 @@ open class SimulatedSerialBridge: SimulatedUsbDevice {
   public internal(set) var inputs = Inputs()
   /// Answer the next transfer on this endpoint with a stall.
   public var stallNext: Set<UInt8> = []
+  /// Stall this many of the next class or vendor requests, however the
+  /// chip would have answered them: a request the chip declines though
+  /// it has it, as a chip in a bad state or one whose firmware does not
+  /// take the request on this port would.
+  public var stallControlNext = 0
   /// The chip's buffer is full: it takes nothing from the host.
   public var holdsOutput = false
 
@@ -91,6 +99,10 @@ public final class SimulatedCP210x: SimulatedSerialBridge {
   /// The second port of a CP2105, when there is one.
   public private(set) var second: (line: Line, enabled: Bool, sent: [UInt8])?
   private var secondIncoming: [UInt8] = []
+  private var secondInputs = Inputs()
+  /// Whether the chip has `GET_MDMSTS`; some adapters and clones decline
+  /// it while their serial line still works.
+  public var supportsModemStatus = true
 
   public init(ports: Int = 1) {
     var interfaces: [SimulatedInterface] = []
@@ -112,12 +124,18 @@ public final class SimulatedCP210x: SimulatedSerialBridge {
   /// Bytes arrive on the second port's line.
   public func receiveOnSecond(_ bytes: [UInt8]) { secondIncoming += bytes }
 
+  /// The far end moves the second port's lines. A CP210x does not report
+  /// the move itself; the next `GET_MDMSTS` answer carries it.
+  public func setInputsOnSecond(_ inputs: Inputs) { secondInputs = inputs }
+
   public override func reset() {
     super.reset()
     if second != nil { second = (Line(), false, []) }
+    secondInputs = Inputs()
   }
 
   public override func classRequest(_ setup: SimulatedSetup, _ data: [UInt8]) -> SimulatedResponse? {
+    if stallControlNext > 0 { stallControlNext -= 1; return .stall }
     // Vendor requests to an interface (AN571, section 5).
     guard setup.requestType & 0x7f == 0x41 else {
       noteProtocolError("a request that is not a vendor request to an interface")
@@ -181,12 +199,21 @@ public final class SimulatedCP210x: SimulatedSerialBridge {
       if setup.value & 0x0100 != 0 { port.dataTerminalReady = setup.value & 1 != 0 }
       if setup.value & 0x0200 != 0 { port.requestToSend = setup.value & 2 != 0 }
       return .ack
-    case 0x08 where input:  // GET_MDMSTS
-      var status: UInt8 = (port.dataTerminalReady ? 1 : 0) | (port.requestToSend ? 2 : 0)
-      if setup.index == 0 {
-        status |= (inputs.dataSetReady ? 0x20 : 0) | (inputs.ring ? 0x40 : 0)
-          | (inputs.carrier ? 0x80 : 0)
+    case 0x05 where !input:  // SET_BREAK
+      guard setup.value <= 1 else {
+        noteProtocolError("a break control that is not 0 or 1")
+        return .stall
       }
+      // A CP2105's second port has no break control (AN571).
+      guard setup.index == 0 || second == nil else { return .stall }
+      port.breaking = setup.value == 1
+      return .ack
+    case 0x08 where input:  // GET_MDMSTS
+      guard supportsModemStatus else { return .stall }
+      var status: UInt8 = (port.dataTerminalReady ? 1 : 0) | (port.requestToSend ? 2 : 0)
+      let inputs = setup.index == 0 ? self.inputs : secondInputs
+      status |= (inputs.dataSetReady ? 0x20 : 0) | (inputs.ring ? 0x40 : 0)
+        | (inputs.carrier ? 0x80 : 0)
       return .data([status])
     default:
       noteProtocolError("request \(setup.request), which this model of the chip does not have")
@@ -293,6 +320,7 @@ public final class SimulatedFTDI: SimulatedSerialBridge {
   override func inputsChanged() { statusOwed = true }
 
   public override func classRequest(_ setup: SimulatedSetup, _ data: [UInt8]) -> SimulatedResponse? {
+    if stallControlNext > 0 { stallControlNext -= 1; return .stall }
     // Vendor requests to the device. The FT232H is of the channelled
     // generation: its one channel, 1, is the low byte of every request's
     // index. The chips before channels are asked at index 0, except the
@@ -388,6 +416,9 @@ public final class SimulatedFTDI: SimulatedSerialBridge {
       line.dataBits = UInt8(bits)
       line.parity = UInt8(parity)
       line.stopHalves = UInt8(stop) + 2
+      // Bit 14 is TX ON: the line is held in the break state while it
+      // stands, until a data-characteristics request without it.
+      line.breaking = setup.value & 0x4000 != 0
       return .ack
     case 9 where !input:  // Set latency timer
       return .ack
@@ -462,6 +493,7 @@ public final class SimulatedCH340: SimulatedSerialBridge {
   }
 
   public override func classRequest(_ setup: SimulatedSetup, _ data: [UInt8]) -> SimulatedResponse? {
+    if stallControlNext > 0 { stallControlNext -= 1; return .stall }
     guard setup.requestType & 0x7f == 0x40 else {
       noteProtocolError("a request that is not a vendor request to the device")
       return .stall
@@ -507,6 +539,28 @@ public final class SimulatedCH340: SimulatedSerialBridge {
         line.dataBits = 5 + UInt8(control & 3)
         line.stopHalves = control & 0x04 != 0 ? 4 : 2
         line.parity = control & 0x08 == 0 ? 0 : [1, 2, 3, 4][Int(control >> 4 & 3)]
+      case 0x1805:
+        // The break register below the line control register. Bit 0 of
+        // the break register is NBREAK: low, the line is held in the
+        // break state until the bit is put back. The transmitter's bit
+        // of the line control register may be clear only while the hold
+        // stands, which is how the host keeps a byte it is still sending
+        // from ending the hold early; the receiver is never off.
+        let breakRegister = setup.index & 0xff
+        let control = setup.index >> 8
+        guard breakRegister & ~1 == 0, control & 0x80 != 0 else {
+          noteProtocolError("a break or line control the chip does not have")
+          return .stall
+        }
+        let holding = breakRegister & 1 == 0
+        guard holding || control & 0x40 != 0 else {
+          noteProtocolError("the transmitter left off outside a break")
+          return .stall
+        }
+        line.dataBits = 5 + UInt8(control & 3)
+        line.stopHalves = control & 0x04 != 0 ? 4 : 2
+        line.parity = control & 0x08 == 0 ? 0 : [1, 2, 3, 4][Int(control >> 4 & 3)]
+        line.breaking = holding
       default:
         noteProtocolError("registers this model of the chip does not have")
         return .stall
@@ -677,6 +731,7 @@ public final class SimulatedPL2303: SimulatedSerialBridge {
   }
 
   public override func classRequest(_ setup: SimulatedSetup, _ data: [UInt8]) -> SimulatedResponse? {
+    if stallControlNext > 0 { stallControlNext -= 1; return .stall }
     let before = line
     defer { if line != before { lineChanged() } }
     switch (setup.requestType, setup.request) {
@@ -706,6 +761,13 @@ public final class SimulatedPL2303: SimulatedSerialBridge {
       }
       line.dataTerminalReady = setup.value & 1 != 0
       line.requestToSend = setup.value & 2 != 0
+      return .ack
+    case (0x21, 0x23):  // BREAK: 0xffff holds the line, zero ends it
+      guard setup.index == interfaceNumber, setup.value == 0xffff || setup.value == 0 else {
+        noteProtocolError("a break control the chip does not have")
+        return .stall
+      }
+      line.breaking = setup.value == 0xffff
       return .ack
     case (0x40, 1), (0x40, 0x80):  // Vendor write
       guard (releaseKind != .hxn && releaseKind != .gt) || setup.request == 0x80 else {
@@ -860,6 +922,7 @@ public final class SimulatedPL256X: SimulatedSerialBridge {
   }
 
   public override func classRequest(_ setup: SimulatedSetup, _ data: [UInt8]) -> SimulatedResponse? {
+    if stallControlNext > 0 { stallControlNext -= 1; return .stall }
     guard setup.index < UInt16(ports.count) else {
       noteProtocolError("a request to a port the chip does not have")
       return .stall
@@ -898,6 +961,13 @@ public final class SimulatedPL256X: SimulatedSerialBridge {
       }
       port.line.dataTerminalReady = setup.value & 1 != 0
       port.line.requestToSend = setup.value & 2 != 0
+      return .ack
+    case (0x21, 0x23):  // BREAK: 0xffff holds the line, zero ends it
+      guard setup.value == 0xffff || setup.value == 0 else {
+        noteProtocolError("a break control the chip does not have")
+        return .stall
+      }
+      port.line.breaking = setup.value == 0xffff
       return .ack
     case (0x40, 0x96):  // UART reset of this interface
       guard setup.value == 0 else {
@@ -1076,6 +1146,7 @@ public final class SimulatedFTDIMulti: SimulatedSerialBridge {
   }
 
   public override func classRequest(_ setup: SimulatedSetup, _ data: [UInt8]) -> SimulatedResponse? {
+    if stallControlNext > 0 { stallControlNext -= 1; return .stall }
     // Vendor requests to the device, every one naming its port in the
     // index's low byte.
     guard setup.requestType == 0x40 else {
@@ -1142,6 +1213,9 @@ public final class SimulatedFTDIMulti: SimulatedSerialBridge {
       port.line.dataBits = UInt8(bits)
       port.line.parity = UInt8(parity)
       port.line.stopHalves = UInt8(stop) + 2
+      // Bit 14 is TX ON: the line is held in the break state while it
+      // stands, until a data-characteristics request without it.
+      port.line.breaking = setup.value & 0x4000 != 0
       return .ack
     case 9:  // Latency timer
       return .ack

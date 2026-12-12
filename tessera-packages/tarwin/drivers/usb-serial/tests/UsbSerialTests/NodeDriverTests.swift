@@ -128,6 +128,7 @@ final class NodeDriverTests: XCTestCase {
     var clientSignals = 0
     var changes = 0
     var releases = 0
+    var deadlines: [UInt32] = []
     var refuseStream = false
 
     init(bus: Bus) { self.bus = bus }
@@ -158,6 +159,7 @@ final class NodeDriverTests: XCTestCase {
       bus.turn()
       return true
     }
+    func setDeadline(milliseconds: UInt32) { deadlines.append(milliseconds) }
     func signalClient() { clientSignals += 1 }
     func portChanged() { changes += 1 }
     func released() { releases += 1 }
@@ -374,6 +376,29 @@ final class NodeDriverTests: XCTestCase {
     // Both peers were woken, not polled.
     XCTAssertGreaterThan(bench.bus.signals, 0)
     XCTAssertGreaterThan(bench.environment.clientSignals, 0)
+    bench.assertClean()
+  }
+
+  /// A CP210x has no signal endpoint, so the node driver carries the
+  /// function's deadline to its environment and the answer back to the
+  /// registered port.
+  func testCP210xDeadlinePollsThroughTheNodeDriver() async throws {
+    let chip = SimulatedCP210x()
+    let bench = try Bench(chip: chip, interface: 0)
+    guard case .success = await bench.start() else { return XCTFail("did not start") }
+    let endpoint = try XCTUnwrap(bench.endpoint)
+    XCTAssertTrue(endpoint.description.reportsSignals)
+    XCTAssertEqual(bench.environment.deadlines, [100])
+
+    chip.setInputs(.init(dataSetReady: true, ring: true, carrier: true))
+    for _ in 0..<50 { bench.turn() }
+    XCTAssertEqual(bench.client.signals, [])
+    bench.driver.deadlinePassed()
+    XCTAssertTrue(bench.run { !bench.client.signals.isEmpty })
+    XCTAssertEqual(bench.client.signals.last, [.dataSetReady, .carrierDetect, .ringIndicator])
+    let state = try endpoint.state().get()
+    XCTAssertEqual(state.signals, [.dataSetReady, .carrierDetect])
+    XCTAssertEqual(bench.environment.deadlines.last, 100)
     bench.assertClean()
   }
 
@@ -666,6 +691,37 @@ final class NodeDriverTests: XCTestCase {
     XCTAssertEqual(clientB.replies[6], .done)
     XCTAssertEqual(chip.ports[1].line.bitsPerSecond, 24_000_000)
     XCTAssertEqual(chip.ports[0].line.bitsPerSecond, 9600)
+    bench.assertClean()
+  }
+
+  /// Two ports' timed work is certified apart: the chip has the one
+  /// environment deadline, so a fire answers the one wait it was asked
+  /// for and never certifies toward another port's. Two equal holds
+  /// begun together end one fire at a time, in the order they were
+  /// asked, the second never early for the first's fire.
+  func testMultiPortBreaksAreTimedApart() async throws {
+    let bench = try Bench(chip: SimulatedFTDIMulti(ports: 2, highSpeed: true))
+    guard case .success = await bench.start() else { return XCTFail("did not start") }
+    let chip = try XCTUnwrap(bench.bus.device as? SimulatedFTDIMulti)
+    let clientA = try XCTUnwrap(bench.environment.clients.first)
+    let clientB = try XCTUnwrap(bench.environment.clients.dropFirst().first)
+
+    clientA.request(.sendBreak(milliseconds: 250, tag: 100))
+    XCTAssertTrue(bench.run { clientA.replies[100] != nil })
+    XCTAssertEqual(clientA.replies[100], .done)
+    XCTAssertTrue(chip.ports[0].line.breaking)
+    clientB.request(.sendBreak(milliseconds: 250, tag: 100))
+    XCTAssertTrue(bench.run { clientB.replies[100] != nil })
+    XCTAssertEqual(clientB.replies[100], .done)
+    XCTAssertTrue(chip.ports[1].line.breaking)
+
+    // One fire is one wait's: the first hold asked first ends, the
+    // second is held until a fire of its own.
+    bench.driver.deadlinePassed()
+    XCTAssertTrue(bench.run { !chip.ports[0].line.breaking })
+    XCTAssertTrue(chip.ports[1].line.breaking)
+    bench.driver.deadlinePassed()
+    XCTAssertTrue(bench.run { !chip.ports[1].line.breaking })
     bench.assertClean()
   }
 
