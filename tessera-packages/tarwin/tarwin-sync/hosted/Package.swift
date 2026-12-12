@@ -23,8 +23,8 @@ import PackageDescription
 // execution-context node binding with exact live-ticket recycling rules and
 // host-thread-lifetime singular ring-role binding for SPSC producer/consumer
 // and MPSC consumer position-writing authority, including scoped
-// current-thread batch publication/consumption sections whose use-depth
-// prevents body-time role retirement and whose unbound evidence runs
+// current-thread batch and single-word publication/consumption sections whose
+// use-depth prevents body-time role retirement and whose unbound evidence runs
 // neither the body nor ring state, plus host-thread-lifetime
 // address-queue sleeper-slot binding and exact current-thread blocking waits,
 // and current-thread blocking forms of the hosted sleeping mutex,
@@ -37,7 +37,8 @@ import PackageDescription
 // plus scoped bound critical sections of the sleeping mutex, reader-writer
 // lock, counting semaphore and mutex/condition predicate ownership whose
 // hidden ownership or exact permit is released across normal or throwing
-// return,
+// return, and bound scoped semaphore permit-consumption sections whose
+// acquired units are observed exactly once without compensation publication,
 // including bound continuous conversion and downgrade scopes whose refused
 // transitions still release their intermediate ownership before the exact
 // evidence returns, plus bound scoped wait-queue observation sections whose

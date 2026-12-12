@@ -879,12 +879,12 @@ final class VtdPageRequestServiceTests: XCTestCase {
     offer(machine, pasid: 2, tag: 7, last: true, address: 0x8000)
     offer(machine, pasid: 1, tag: 5, last: true, address: 0x5000)
     var service = VtdPageRequestService()
-    var pages: [(UInt64, UInt64, SvaPagePermissions)] = []
+    var faults: [SvaFaultServiceRequest] = []
 
     let batch = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { process, address, access in
-      pages.append((process, address, access))
+    ) { fault in
+      faults.append(fault)
       return true
     }
 
@@ -893,11 +893,44 @@ final class VtdPageRequestServiceTests: XCTestCase {
     XCTAssertEqual(batch.answeredGroups, 2)
     XCTAssertFalse(batch.responsesPending)
     XCTAssertEqual(service.openGroupCount, 0)
-    XCTAssertEqual(pages.map { $0.0 }, [100, 200, 100])
-    XCTAssertEqual(pages.map { $0.1 }, [0x4000, 0x8000, 0x5000])
+    XCTAssertEqual(faults.map(\.process), [100, 200, 100])
+    XCTAssertEqual(faults.map(\.address), [0x4000, 0x8000, 0x5000])
+    // The evidence carries the binding's stable device-node identity rather
+    // than the hardware requester, and the exact PASID that faulted.
+    XCTAssertEqual(faults.map(\.device), [1, 1, 1])
+    XCTAssertEqual(faults.map(\.requester), [UInt32(device), UInt32(device), UInt32(device)])
+    XCTAssertEqual(faults.map(\.pasid), [1, 2, 1])
     XCTAssertEqual(machine.pageResponses.map { UInt16(($0.high >> 3) & 0x1ff) }, [7, 5])
     XCTAssertEqual(machine.pageResponses.map { ($0.low >> 12) & 0xf }, [0, 0])
     XCTAssertEqual(machine.pageResponses.map { ($0.low >> 16) & 0xffff }, [UInt64(device), UInt64(device)])
+  }
+
+  func testForeignRequesterFaultCarriesTheBindingsStableDeviceIdentity() {
+    // Two functions share the isolation group's PASID namespace: a fault
+    // raised by another function's requester still belongs to the binding
+    // the PASID names. The evidence carries the lease's stable device node
+    // for memory authentication and the exact hardware requester for
+    // diagnostics.
+    var (machine, unit, memory, registers) = started()
+    let domain = domain(processes: [100])
+    offer(machine, pasid: 1, tag: 5, last: true, address: 0x4000, device: 0x2301)
+    var service = VtdPageRequestService()
+    var faults: [SvaFaultServiceRequest] = []
+
+    let batch = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
+    ) { fault in
+      faults.append(fault)
+      return true
+    }
+
+    XCTAssertEqual(batch.servicedPages, 1)
+    XCTAssertEqual(faults.count, 1)
+    XCTAssertEqual(faults.first?.device, 1)
+    XCTAssertEqual(faults.first?.requester, 0x2301)
+    XCTAssertEqual(faults.first?.pasid, 1)
+    XCTAssertEqual(faults.first?.process, 100)
+    XCTAssertEqual(machine.pageResponses.count, 1)
   }
 
   func testUnboundPasidIsNeverFaultServicedAndTheCompleteGroupIsInvalid() {
@@ -910,7 +943,7 @@ final class VtdPageRequestServiceTests: XCTestCase {
 
     let batch = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { _, _, _ in
+    ) { _ in
       serviceCalls += 1
       return true
     }
@@ -935,7 +968,7 @@ final class VtdPageRequestServiceTests: XCTestCase {
 
     let batch = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { _, _, _ in
+    ) { _ in
       serviceCalls += 1
       return false
     }
@@ -956,7 +989,7 @@ final class VtdPageRequestServiceTests: XCTestCase {
 
     let batch = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { _, _, _ in true }
+    ) { _ in true }
 
     XCTAssertEqual(batch.answeredGroups, 3)
     XCTAssertEqual(machine.pageResponses.count, 3)
@@ -1004,7 +1037,7 @@ final class VtdPageRequestServiceTests: XCTestCase {
 
     let first = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { _, _, _ in true }
+    ) { _ in true }
     XCTAssertTrue(first.responsesPending)
     XCTAssertEqual(first.answeredGroups, 0)
     XCTAssertEqual(service.openGroupCount, 1)
@@ -1018,7 +1051,7 @@ final class VtdPageRequestServiceTests: XCTestCase {
     offer(machine, pasid: 1, tag: 3, last: true, address: 0x5000)
     let second = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { _, _, _ in true }
+    ) { _ in true }
     XCTAssertEqual(second.answeredGroups, 2)
     XCTAssertFalse(second.responsesPending)
     XCTAssertEqual(machine.pageResponses.count, 2)
@@ -1037,7 +1070,7 @@ final class VtdPageRequestServiceTests: XCTestCase {
 
     let first = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { _, _, _ in
+    ) { _ in
       serviceCalls += 1
       return true
     }
@@ -1050,7 +1083,7 @@ final class VtdPageRequestServiceTests: XCTestCase {
     machine.stuck = false
     let second = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { _, _, _ in
+    ) { _ in
       serviceCalls += 1
       return true
     }
@@ -1069,13 +1102,13 @@ final class VtdPageRequestServiceTests: XCTestCase {
     var service = VtdPageRequestService()
     _ = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { _, _, _ in true }
+    ) { _ in true }
     XCTAssertEqual(service.openGroupCount, 1)
     machine.r32[0xdc, default: 0] |= 2
 
     let loss = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { _, _, _ in true }
+    ) { _ in true }
     XCTAssertTrue(loss.lostRequests)
     XCTAssertEqual(machine.pageResponses.count, 1)
     XCTAssertEqual((machine.pageResponses[0].low >> 12) & 0xf, 15)
@@ -1099,7 +1132,7 @@ final class VtdPageRequestServiceTests: XCTestCase {
 
     let opened = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { _, _, _ in true }
+    ) { _ in true }
     XCTAssertEqual(opened.consumedRecords, 127)
     XCTAssertEqual(opened.servicedPages, 127)
     XCTAssertEqual(opened.answeredGroups, 0)
@@ -1112,7 +1145,7 @@ final class VtdPageRequestServiceTests: XCTestCase {
     }
     let closed = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { _, _, _ in true }
+    ) { _ in true }
     XCTAssertEqual(closed.consumedRecords, 127)
     XCTAssertEqual(closed.servicedPages, 127)
     XCTAssertEqual(closed.answeredGroups, 127)
@@ -1142,7 +1175,7 @@ final class VtdPageRequestServiceTests: XCTestCase {
       var service = VtdPageRequestService()
       _ = service.drain(
         unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-      ) { _, _, _ in true }
+      ) { _ in true }
       guard service.openGroupCount == groups else {
         XCTFail("service did not retain the requested population")
         return .max

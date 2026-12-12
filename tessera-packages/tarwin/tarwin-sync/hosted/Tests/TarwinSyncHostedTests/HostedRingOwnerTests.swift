@@ -607,4 +607,134 @@ final class HostedRingOwnerTests: XCTestCase {
     XCTAssertTrue(owner.unbindCurrentThreadAsConsumer())
   }
 
+  /// Scoped SPSC single-word sections use the same machine-checked singular
+  /// roles as the batch surface. An unbound thread runs neither body nor ring
+  /// edge; after binding, exact zero-word transfer and body-time unbind
+  /// refusal prove the hosted forwarding layer preserves both role custody
+  /// and the advanced exactly-once edge.
+  func testHostedSpscScopedSinglesRequireRolesAndPreserveExactEvidence() throws {
+    let owner = try XCTUnwrap(HostedSpscWordRing(capacity: 4))
+    var publicationBodies = 0
+    var consumptionBodies = 0
+    var producerUnbindInBody: Bool?
+    var consumerUnbindInBody: Bool?
+
+    let unboundPublication: HostedRingScopedPublicationResult<Int> =
+      owner.withPublicationCurrentThread(0) {
+        publicationBodies += 1
+        return 1
+      }
+    guard case .unbound = consume unboundPublication else {
+      return XCTFail("unbound scoped single publication touched the ring")
+    }
+    let unboundConsumption: HostedRingScopedConsumptionResult<Int> =
+      owner.withConsumptionCurrentThread { word in
+        consumptionBodies += 1
+        return Int(word)
+      }
+    guard case .unbound = consume unboundConsumption else {
+      return XCTFail("unbound scoped single consumption touched the ring")
+    }
+    XCTAssertEqual(publicationBodies, 0)
+    XCTAssertEqual(consumptionBodies, 0)
+    XCTAssertEqual(owner.ring.positions().outstanding, 0)
+
+    XCTAssertTrue(owner.bindCurrentThreadAsProducer())
+    XCTAssertTrue(owner.bindCurrentThreadAsConsumer())
+    let publication: HostedRingScopedPublicationResult<Int> =
+      owner.withPublicationCurrentThread(0) {
+        publicationBodies += 1
+        producerUnbindInBody = owner.unbindCurrentThreadAsProducer()
+        return 11
+      }
+    guard case .enqueued(let publicationValue) = consume publication else {
+      return XCTFail("bound scoped single publication was not enqueued")
+    }
+    XCTAssertEqual(publicationValue, 11)
+
+    let consumption: HostedRingScopedConsumptionResult<Int> =
+      owner.withConsumptionCurrentThread { word in
+        consumptionBodies += 1
+        consumerUnbindInBody = owner.unbindCurrentThreadAsConsumer()
+        XCTAssertEqual(word, 0)
+        return 12
+      }
+    guard case .value(let consumptionValue, word: let consumedWord) = consume consumption else {
+      return XCTFail("bound scoped single consumption lost its word")
+    }
+    XCTAssertEqual(consumptionValue, 12)
+    XCTAssertEqual(consumedWord, 0)
+    XCTAssertEqual(publicationBodies, 1)
+    XCTAssertEqual(consumptionBodies, 1)
+    XCTAssertEqual(producerUnbindInBody, false)
+    XCTAssertEqual(consumerUnbindInBody, false)
+    XCTAssertEqual(owner.ring.dequeue(), .empty)
+    XCTAssertTrue(owner.unbindCurrentThreadAsProducer())
+    XCTAssertTrue(owner.unbindCurrentThreadAsConsumer())
+  }
+
+  /// A throwing hosted scoped single-word body cannot strand producer
+  /// use-depth: the advanced edge still publishes before the error escapes,
+  /// and the hosted role can retire normally after the scope.
+  func testHostedSpscThrowingScopedSinglePublicationReleasesRoleUseAfterEdge() throws {
+    let owner = try XCTUnwrap(HostedSpscWordRing(capacity: 4))
+    XCTAssertTrue(owner.bindCurrentThreadAsProducer())
+
+    do {
+      let result: HostedRingScopedPublicationResult<Int> =
+        try owner.withPublicationCurrentThread(91) { () -> Int in
+          throw HostedScopedRingFailure()
+        }
+      _ = consume result
+      XCTFail("throwing hosted scoped single publication returned normally")
+    } catch {
+      XCTAssertTrue(error is HostedScopedRingFailure)
+    }
+
+    XCTAssertEqual(owner.ring.dequeue(), .value(91))
+    XCTAssertEqual(owner.ring.dequeue(), .empty)
+    XCTAssertTrue(owner.unbindCurrentThreadAsProducer())
+  }
+
+  /// Scoped MPSC single-word consumption machine-checks only the singular
+  /// consumer role. An unbound consumer runs no body and removes nothing,
+  /// while the bound consumer receives the exact word and remains incapable
+  /// of unbinding until the consumption body has ended.
+  func testHostedMpscScopedSingleConsumptionRequiresConsumerRoleAndPreservesEvidence() throws {
+    let owner = try XCTUnwrap(HostedMpscWordRing(capacity: 4))
+    var bodies = 0
+    var unbindInBody: Bool?
+
+    let unbound: HostedRingScopedConsumptionResult<Int> =
+      owner.withConsumptionCurrentThread { word in
+        bodies += 1
+        return Int(word)
+      }
+    guard case .unbound = consume unbound else {
+      return XCTFail("unbound scoped MPSC single consumption touched the ring")
+    }
+    XCTAssertEqual(bodies, 0)
+    XCTAssertEqual(owner.ring.dequeue(), .empty)
+
+    XCTAssertEqual(owner.ring.enqueue(81), .enqueued)
+    XCTAssertTrue(owner.bindCurrentThreadAsConsumer())
+    let consumption: HostedRingScopedConsumptionResult<Int> =
+      owner.withConsumptionCurrentThread { word in
+        bodies += 1
+        unbindInBody = owner.unbindCurrentThreadAsConsumer()
+        XCTAssertEqual(word, 81)
+        return 9
+      }
+    guard case .value(let value, word: let consumedWord) = consume consumption else {
+      return XCTFail("bound scoped MPSC single consumption lost its word")
+    }
+
+    XCTAssertEqual(value, 9)
+    XCTAssertEqual(consumedWord, 81)
+    XCTAssertEqual(bodies, 1)
+    XCTAssertEqual(unbindInBody, false)
+    XCTAssertEqual(owner.ring.dequeue(), .empty)
+    XCTAssertTrue(owner.unbindCurrentThreadAsConsumer())
+  }
+
 }

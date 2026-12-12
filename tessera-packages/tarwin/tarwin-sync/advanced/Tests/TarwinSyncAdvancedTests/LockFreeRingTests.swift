@@ -1123,6 +1123,225 @@ final class LockFreeRingTests: XCTestCase {
     XCTAssertTrue(pauses.isEmpty)
   }
 
+  /// Scoped single-word publication is completion assistance around the
+  /// ring's exact atomic edge: the producing body observes the word still
+  /// unpublished, zero remains an ordinary payload, and capacity refusal
+  /// carries the completed body result rather than mutating the ring.
+  func testSpscScopedSinglePublicationRunsBodyBeforeEdgeAndCarriesFullEvidence() throws {
+    let fixture = try XCTUnwrap(SpscRingFixture(capacity: 2))
+    var bodySawOutstanding = UInt64.max
+
+    let published: KernelRingScopedPublicationResult<Int> =
+      fixture.ring.withPublication(0) {
+        bodySawOutstanding = fixture.ring.positions().outstanding
+        return 5
+      }
+    guard case .enqueued(let publicationValue) = consume published else {
+      return XCTFail("scoped single publication did not enqueue its word")
+    }
+    XCTAssertEqual(publicationValue, 5)
+    XCTAssertEqual(bodySawOutstanding, 0)
+    XCTAssertEqual(fixture.ring.enqueue(1), .enqueued)
+
+    let full: KernelRingScopedPublicationResult<Int> =
+      fixture.ring.withPublication(.max) { 9 }
+    guard case .full(let fullValue) = consume full else {
+      return XCTFail("scoped single publication did not preserve full evidence")
+    }
+    XCTAssertEqual(fullValue, 9)
+    XCTAssertEqual(fixture.ring.positions().outstanding, 2)
+    XCTAssertEqual(fixture.ring.dequeue(), .value(0))
+    XCTAssertEqual(fixture.ring.dequeue(), .value(1))
+    XCTAssertEqual(fixture.ring.dequeue(), .empty)
+  }
+
+  /// A throwing single-word producer composition still publishes the word
+  /// whose work ended before the error escapes. The deferred edge is exactly
+  /// one publication, not a replay or a hidden retry loop.
+  func testSpscScopedSinglePublicationPublishesAcrossThrow() throws {
+    let fixture = try XCTUnwrap(SpscRingFixture(capacity: 2))
+    var bodyRuns = 0
+
+    do {
+      let result: KernelRingScopedPublicationResult<Int> =
+        try fixture.ring.withPublication(17) { () -> Int in
+          bodyRuns += 1
+          throw ScopedRingFailure()
+        }
+      _ = consume result
+      XCTFail("throwing scoped single publication returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedRingFailure)
+    }
+
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(fixture.ring.dequeue(), .value(17))
+    XCTAssertEqual(fixture.ring.dequeue(), .empty)
+  }
+
+  /// Scoped single-word consumption runs its body only after exactly-once
+  /// removal wins. Empty evidence runs no body, and a throwing consumer body
+  /// cannot reinsert or duplicate the transferred word.
+  func testSpscScopedSingleConsumptionRunsOnlyAfterExactRemoval() throws {
+    let fixture = try XCTUnwrap(SpscRingFixture(capacity: 2))
+    var emptyBodies = 0
+    let empty: KernelRingScopedConsumptionResult<Int> =
+      fixture.ring.withConsumption { word in
+        emptyBodies += 1
+        return Int(word)
+      }
+    guard case .empty = consume empty else {
+      return XCTFail("empty scoped single consumption ran as a value edge")
+    }
+    XCTAssertEqual(emptyBodies, 0)
+
+    XCTAssertEqual(fixture.ring.enqueue(42), .enqueued)
+    let consumed: KernelRingScopedConsumptionResult<Int> =
+      fixture.ring.withConsumption { word in
+        XCTAssertEqual(word, 42)
+        return 6
+      }
+    guard case .value(let value, word: let word) = consume consumed else {
+      return XCTFail("scoped single consumption lost its exact word")
+    }
+    XCTAssertEqual(value, 6)
+    XCTAssertEqual(word, 42)
+    XCTAssertEqual(fixture.ring.dequeue(), .empty)
+
+    XCTAssertEqual(fixture.ring.enqueue(43), .enqueued)
+    do {
+      let result: KernelRingScopedConsumptionResult<Int> =
+        try fixture.ring.withConsumption { _ -> Int in
+          throw ScopedRingFailure()
+        }
+      _ = consume result
+      XCTFail("throwing scoped single consumption returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedRingFailure)
+    }
+    XCTAssertEqual(fixture.ring.dequeue(), .empty)
+  }
+
+  /// The multi-producer single-word scope forwards the relaxation shape and
+  /// keeps terminal full evidence non-destructive. The body result is carried
+  /// on both outcomes because the producing work completed before admission.
+  func testMpscScopedSinglePublicationCarriesExactAdmissionEvidence() throws {
+    let fixture = try XCTUnwrap(MpscRingFixture(capacity: 2))
+    var pauses: [UInt32] = []
+    XCTAssertEqual(fixture.ring.enqueue(70), .enqueued)
+
+    let published: KernelRingScopedPublicationResult<Int> =
+      fixture.ring.withPublication(71, pause: { pauses.append($0) }) { 4 }
+    guard case .enqueued(let publicationValue) = consume published else {
+      return XCTFail("multi-producer scoped single publication did not enqueue")
+    }
+    XCTAssertEqual(publicationValue, 4)
+
+    let full: KernelRingScopedPublicationResult<Int> =
+      fixture.ring.withPublication(72, pause: { pauses.append($0) }) { 8 }
+    guard case .full(let fullValue) = consume full else {
+      return XCTFail("multi-producer scoped single publication lost full evidence")
+    }
+    XCTAssertEqual(fullValue, 8)
+    XCTAssertTrue(pauses.isEmpty)
+    XCTAssertEqual(fixture.ring.dequeue(), .value(70))
+    XCTAssertEqual(fixture.ring.dequeue(), .value(71))
+    XCTAssertEqual(fixture.ring.dequeue(), .empty)
+  }
+
+  /// General-ring single-word scopes preserve the arbitrary-word contract
+  /// and exact removal ordering while forwarding the caller's relaxation
+  /// shape only to lock-free position-claim retries.
+  func testMpmcScopedSingleWordTransferPreservesExactEvidence() throws {
+    let fixture = try XCTUnwrap(MpmcRingFixture(capacity: 2))
+    var publicationPauses: [UInt32] = []
+    var consumptionPauses: [UInt32] = []
+    var emptyBodies = 0
+
+    let empty: KernelRingScopedConsumptionResult<Int> =
+      fixture.ring.withConsumption(pause: { consumptionPauses.append($0) }) { word in
+        emptyBodies += 1
+        return Int(word)
+      }
+    guard case .empty = consume empty else {
+      return XCTFail("general-ring empty scoped consumption ran a body")
+    }
+    XCTAssertEqual(emptyBodies, 0)
+
+    let published: KernelRingScopedPublicationResult<Int> =
+      fixture.ring.withPublication(0, pause: { publicationPauses.append($0) }) { 3 }
+    guard case .enqueued(let publicationValue) = consume published else {
+      return XCTFail("general-ring scoped publication did not enqueue zero")
+    }
+    XCTAssertEqual(publicationValue, 3)
+
+    let consumed: KernelRingScopedConsumptionResult<Int> =
+      fixture.ring.withConsumption(pause: { consumptionPauses.append($0) }) { word in
+        XCTAssertEqual(word, 0)
+        return 10
+      }
+    guard case .value(let consumptionValue, word: let consumedWord) = consume consumed else {
+      return XCTFail("general-ring scoped consumption lost zero")
+    }
+    XCTAssertEqual(consumptionValue, 10)
+    XCTAssertEqual(consumedWord, 0)
+    XCTAssertTrue(publicationPauses.isEmpty)
+    XCTAssertTrue(consumptionPauses.isEmpty)
+    XCTAssertEqual(fixture.ring.dequeue(), .empty)
+  }
+
+  /// Scoped single-word composition must not become a batch or hidden retry
+  /// loop. This fixed turnover measures one body/publication/consumption
+  /// triple per word for each ownership shape at fixed power-of-two capacity.
+  func testScopedRingSingleTurnoverBenchmarkAtFixedScale() throws {
+    let spsc = try XCTUnwrap(SpscRingFixture(capacity: 64))
+    let mpsc = try XCTUnwrap(MpscRingFixture(capacity: 64))
+    let mpmc = try XCTUnwrap(MpmcRingFixture(capacity: 64))
+
+    measure {
+      for value in UInt64(0)..<UInt64(2_000) {
+        let sp: KernelRingScopedPublicationResult<Int> =
+          spsc.ring.withPublication(value) { 0 }
+        guard case .enqueued = consume sp else {
+          XCTFail("SPSC scoped single publication became full at fixed scale")
+          return
+        }
+        let sc: KernelRingScopedConsumptionResult<Int> =
+          spsc.ring.withConsumption { _ in 0 }
+        guard case .value = consume sc else {
+          XCTFail("SPSC scoped single consumption lost a word")
+          return
+        }
+
+        let mp: KernelRingScopedPublicationResult<Int> =
+          mpsc.ring.withPublication(value) { 0 }
+        guard case .enqueued = consume mp else {
+          XCTFail("MPSC scoped single publication became full at fixed scale")
+          return
+        }
+        let mc: KernelRingScopedConsumptionResult<Int> =
+          mpsc.ring.withConsumption { _ in 0 }
+        guard case .value = consume mc else {
+          XCTFail("MPSC scoped single consumption lost a word")
+          return
+        }
+
+        let gp: KernelRingScopedPublicationResult<Int> =
+          mpmc.ring.withPublication(value) { 0 }
+        guard case .enqueued = consume gp else {
+          XCTFail("MPMC scoped single publication became full at fixed scale")
+          return
+        }
+        let gc: KernelRingScopedConsumptionResult<Int> =
+          mpmc.ring.withConsumption { _ in 0 }
+        guard case .value = consume gc else {
+          XCTFail("MPMC scoped single consumption lost a word")
+          return
+        }
+      }
+    }
+  }
+
   /// Scoped publication is completion assistance around the ring's exact
   /// batch edge: the producing body observes the batch still unpublished, and
   /// the normal result carries both its value and the exact accepted-prefix

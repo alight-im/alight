@@ -104,6 +104,25 @@ public struct KernelRingDequeueBatchReport: Equatable, Sendable {
   }
 }
 
+/// Result of a scoped fixed-ring single-word publication section. The body
+/// runs before the one publication edge, so even capacity refusal carries the
+/// body result: the work happened even though its word remains unpublished
+/// caller-owned evidence. `.enqueued` means exactly that word was published
+/// by this scope's edge.
+public enum KernelRingScopedPublicationResult<R: ~Copyable>: ~Copyable {
+  case enqueued(R)
+  case full(R)
+}
+
+/// Result of a scoped fixed-ring single-word consumption section. `.value`
+/// means exactly one word was removed exactly once and the body ran exactly
+/// once with that word as its input. `.empty` means no word existed at the
+/// consumption edge, so the body did not run and no result exists.
+public enum KernelRingScopedConsumptionResult<R: ~Copyable>: ~Copyable {
+  case value(R, word: UInt64)
+  case empty
+}
+
 /// Result of a scoped fixed-ring batch publication section. The body result
 /// is paired with the exact report of the one publication edge performed
 /// after the body ended: positions before `accepted` were published in input
@@ -936,6 +955,54 @@ public struct KernelMpmcWordRing: ~Copyable, Sendable {
 }
 
 extension KernelSpscWordRing {
+  /// Run `body` once as the producer-side work whose end publishes `word`,
+  /// then perform exactly that one publication before the result or error
+  /// escapes, including when the body throws. The body runs outside every
+  /// ring atomic section. Capacity depends on live ring state, so the body
+  /// always runs exactly once; `.full` carries its result because the work
+  /// happened even though the word remains unpublished caller-owned evidence.
+  /// A throwing body does not suppress publication: the scoped contract is
+  /// for compositions whose producer-side work ending — successfully or not —
+  /// is the edge that makes the prepared word visible.
+  @_semantics("tarwin.context.any")
+  public borrowing func withPublication<R: ~Copyable>(
+    _ word: UInt64,
+    _ body: () throws -> R
+  ) rethrows -> KernelRingScopedPublicationResult<R> {
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = enqueue(word)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+    switch enqueue(word) {
+    case .enqueued:
+      return .enqueued(value)
+    case .full:
+      return .full(value)
+    }
+  }
+
+  /// Consume one word and run `body` once with it as input. The removal edge
+  /// completes before the body because the word is the work's input. `.empty`
+  /// is exact consumption evidence and runs no body. When the body throws,
+  /// the error escapes without compensation publication: the word was already
+  /// removed exactly once, and re-inserting it would reorder the stream or
+  /// duplicate a later producer's use of the reclaimed position.
+  @_semantics("tarwin.context.any")
+  public borrowing func withConsumption<R: ~Copyable>(
+    _ body: (UInt64) throws -> R
+  ) rethrows -> KernelRingScopedConsumptionResult<R> {
+    switch dequeue() {
+    case .value(let word):
+      return .value(try body(word), word: word)
+    case .empty:
+      return .empty
+    }
+  }
+
   /// Run `body` once as the producer-side work whose end publishes `input`,
   /// then perform exactly that one batch publication before the result or
   /// error escapes, including when the body throws. The body runs outside
@@ -1002,6 +1069,52 @@ extension KernelSpscWordRing {
 }
 
 extension KernelMpscWordRing {
+  /// Multi-producer form of the scoped ring single-word publication section.
+  /// The caller's relaxation hint shapes only position-claim retries of the
+  /// deferred publication edge, never the arbitrary body. The body runs
+  /// exactly once, exactly one publication edge follows normal or throwing
+  /// exit, and the result distinguishes exact publication from non-destructive
+  /// capacity refusal while carrying the body value in both cases.
+  @_semantics("tarwin.context.any")
+  public borrowing func withPublication<R: ~Copyable>(
+    _ word: UInt64,
+    pause: (UInt32) -> Void = { _ in },
+    _ body: () throws -> R
+  ) rethrows -> KernelRingScopedPublicationResult<R> {
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = enqueue(word, pause: pause)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+    switch enqueue(word, pause: pause) {
+    case .enqueued:
+      return .enqueued(value)
+    case .full:
+      return .full(value)
+    }
+  }
+
+  /// Single-consumer form of the scoped ring single-word consumption
+  /// section. The exact occupied cell generation is copied and released
+  /// before the body runs; a publication still pending at that position
+  /// remains exact `.empty` evidence rather than being skipped. Throwing
+  /// consumption performs no compensation because the word was already
+  /// removed exactly once.
+  @_semantics("tarwin.context.any")
+  public borrowing func withConsumption<R: ~Copyable>(
+    _ body: (UInt64) throws -> R
+  ) rethrows -> KernelRingScopedConsumptionResult<R> {
+    switch dequeue() {
+    case .value(let word):
+      return .value(try body(word), word: word)
+    case .empty:
+      return .empty
+    }
+  }
+
   /// Multi-producer form of the scoped ring batch publication section. The
   /// caller's relaxation hint shapes only position-claim retries of the
   /// deferred publication edge, never the arbitrary body. Every other rule is
@@ -1047,6 +1160,52 @@ extension KernelMpscWordRing {
 }
 
 extension KernelMpmcWordRing {
+  /// General-ring scoped single-word publication section. Position admission
+  /// remains lock-free contention rather than FIFO service; `pause` shapes
+  /// only retries of the deferred claim and never runs around the body. The
+  /// scope adds exactly one publication edge after normal or throwing body
+  /// exit and preserves exact `.enqueued` or non-destructive `.full` evidence
+  /// while carrying the body value in both cases.
+  @_semantics("tarwin.context.any")
+  public borrowing func withPublication<R: ~Copyable>(
+    _ word: UInt64,
+    pause: (UInt32) -> Void = { _ in },
+    _ body: () throws -> R
+  ) rethrows -> KernelRingScopedPublicationResult<R> {
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = enqueue(word, pause: pause)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+    switch enqueue(word, pause: pause) {
+    case .enqueued:
+      return .enqueued(value)
+    case .full:
+      return .full(value)
+    }
+  }
+
+  /// General-ring scoped single-word consumption section. The exact occupied
+  /// position is claimed, copied and released before the body runs; `pause`
+  /// shapes only consumer-position claim retries, never the arbitrary
+  /// consumption work. `.empty` runs no body, and a throwing body escapes
+  /// without reinserting or republishing the consumed word.
+  @_semantics("tarwin.context.any")
+  public borrowing func withConsumption<R: ~Copyable>(
+    pause: (UInt32) -> Void = { _ in },
+    _ body: (UInt64) throws -> R
+  ) rethrows -> KernelRingScopedConsumptionResult<R> {
+    switch dequeue(pause: pause) {
+    case .value(let word):
+      return .value(try body(word), word: word)
+    case .empty:
+      return .empty
+    }
+  }
+
   /// General-ring scoped batch publication section. Position admission
   /// remains lock-free contention rather than FIFO service; `pause` shapes
   /// only retries of the deferred claim and never runs around the body. The

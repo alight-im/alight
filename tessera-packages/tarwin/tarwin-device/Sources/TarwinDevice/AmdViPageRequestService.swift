@@ -397,7 +397,7 @@ public struct AmdViPageRequestService: ~Copyable {
     _ request: AmdViPageRequest, unit: AmdViUnit, domain: borrowing SvaDomain,
     page: UInt64, batch: inout AmdViPageRequestServiceBatch,
     registers r: inout R, memory: inout M,
-    servicePage: (UInt64, UInt64, SvaPagePermissions) -> Bool
+    servicePage: (SvaFaultServiceRequest) -> Bool
   ) -> Bool {
     let hash = keyHash(device: request.device, pasid: request.pasid, tag: request.tag)
     let slot: Int
@@ -419,9 +419,12 @@ public struct AmdViPageRequestService: ~Copyable {
     if group.response == UInt8(AmdViPageResponseStatus.success.rawValue) {
       if let serviceRequest = request.serviceRequest(page: page) {
         switch domain.verdict(for: serviceRequest) {
-        case .service(let process, let address, let access):
+        case .service(let device, let process, let address, let access):
           batch.servicedPages += 1
-          if !servicePage(process, address, access) {
+          let fault = SvaFaultServiceRequest(
+            device: device, requester: UInt32(request.device), pasid: request.pasid,
+            process: process, address: address, access: access)
+          if !servicePage(fault) {
             group.response = worseResponse(group.response, .failure)
           }
         case .noBinding:
@@ -480,7 +483,7 @@ public struct AmdViPageRequestService: ~Copyable {
     _ record: PendingRecord, unit: AmdViUnit, domain: borrowing SvaDomain, page: UInt64,
     batch: inout AmdViPageRequestServiceBatch,
     registers r: inout R, memory: inout M,
-    servicePage: (UInt64, UInt64, SvaPagePermissions) -> Bool
+    servicePage: (SvaFaultServiceRequest) -> Bool
   ) -> Bool {
     switch record {
     case .valid(let request, _):
@@ -528,7 +531,7 @@ public struct AmdViPageRequestService: ~Copyable {
   public mutating func drain<R: AmdViRegisters & ~Copyable, M: AmdViMemory & ~Copyable>(
     unit: AmdViUnit, domain: borrowing SvaDomain, page: UInt64,
     registers r: inout R, memory: inout M,
-    servicePage: (UInt64, UInt64, SvaPagePermissions) -> Bool
+    servicePage: (SvaFaultServiceRequest) -> Bool
   ) -> AmdViPageRequestServiceBatch {
     var batch = AmdViPageRequestServiceBatch()
     retryResponses(unit: unit, batch: &batch, registers: &r, memory: &memory)

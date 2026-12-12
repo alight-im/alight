@@ -739,12 +739,12 @@ final class Smmuv3Tests: XCTestCase {
     offerPri(machine, priRecord(pasid: 2, group: 7, last: true, address: 0x8000, access: 1 << 61))
     offerPri(machine, priRecord(pasid: 1, group: 5, last: true, address: 0x5000))
     var service = Smmuv3PageRequestService()
-    var pages: [(UInt64, UInt64, SvaPagePermissions)] = []
+    var faults: [SvaFaultServiceRequest] = []
 
     let batch = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &r, memory: &m
-    ) { process, address, access in
-      pages.append((process, address, access))
+    ) { fault in
+      faults.append(fault)
       return true
     }
 
@@ -753,14 +753,46 @@ final class Smmuv3Tests: XCTestCase {
     XCTAssertEqual(batch.answeredGroups, 2)
     XCTAssertFalse(batch.responsesPending)
     XCTAssertEqual(service.openGroupCount, 0)
-    XCTAssertEqual(pages.map { $0.0 }, [100, 200, 100])
-    XCTAssertEqual(pages.map { $0.1 }, [0x4000, 0x8000, 0x5000])
-    XCTAssertEqual(pages.map { $0.2 }, [.read, .write, .read])
+    XCTAssertEqual(faults.map(\.process), [100, 200, 100])
+    XCTAssertEqual(faults.map(\.address), [0x4000, 0x8000, 0x5000])
+    XCTAssertEqual(faults.map(\.access), [.read, .write, .read])
+    // The evidence carries the binding's stable device-node identity rather
+    // than the hardware stream, and the exact PASID that faulted.
+    XCTAssertEqual(faults.map(\.device), [1, 1, 1])
+    XCTAssertEqual(faults.map(\.requester), [0x42, 0x42, 0x42])
+    XCTAssertEqual(faults.map(\.pasid), [1, 2, 1])
     XCTAssertEqual(machine.responseCommands.count, 2)
     XCTAssertEqual(machine.responseCommands.map { UInt16($0.high & 0x1ff) }, [7, 5])
     XCTAssertEqual(machine.responseCommands.map { ($0.high >> 12) & 3 }, [2, 2])
     XCTAssertEqual(machine.responseCommands.map { UInt32(($0.low >> 12) & 0xfffff) }, [2, 1])
     XCTAssertFalse(service.unresolvedRequests(stream: 0x42, pasid: 1, pasidPresent: true))
+  }
+
+  func testPageRequestServiceForeignStreamCarriesTheBindingsStableDeviceIdentity() {
+    // Two functions share the isolation group's PASID namespace: a fault
+    // raised through another stream still belongs to the binding the PASID
+    // names. The evidence carries the lease's stable device node for memory
+    // authentication and the exact hardware stream for diagnostics.
+    var (machine, unit, m, r) = priStarted()
+    let domain = priDomain(processes: [100])
+    offerPri(machine, priRecord(stream: 0x43, pasid: 1, group: 5, last: true, address: 0x4000))
+    var service = Smmuv3PageRequestService()
+    var faults: [SvaFaultServiceRequest] = []
+
+    let batch = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &r, memory: &m
+    ) { fault in
+      faults.append(fault)
+      return true
+    }
+
+    XCTAssertEqual(batch.servicedPages, 1)
+    XCTAssertEqual(faults.count, 1)
+    XCTAssertEqual(faults.first?.device, 1)
+    XCTAssertEqual(faults.first?.requester, 0x43)
+    XCTAssertEqual(faults.first?.pasid, 1)
+    XCTAssertEqual(faults.first?.process, 100)
+    XCTAssertEqual(machine.responseCommands.count, 1)
   }
 
   func testPageRequestServiceDeniesAnUnboundPasidWithoutFaultServicing() {
@@ -773,7 +805,7 @@ final class Smmuv3Tests: XCTestCase {
 
     let batch = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &r, memory: &m
-    ) { _, _, _ in
+    ) { _ in
       serviceCalls += 1
       return true
     }
@@ -800,7 +832,7 @@ final class Smmuv3Tests: XCTestCase {
 
     let batch = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &r, memory: &m
-    ) { _, _, _ in
+    ) { _ in
       serviced += 1
       return true
     }
@@ -827,7 +859,7 @@ final class Smmuv3Tests: XCTestCase {
 
     let first = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &r, memory: &m
-    ) { _, _, _ in true }
+    ) { _ in true }
     XCTAssertTrue(first.responsesPending)
     XCTAssertEqual(first.answeredGroups, 0)
     XCTAssertEqual(service.openGroupCount, 1)
@@ -837,7 +869,7 @@ final class Smmuv3Tests: XCTestCase {
     offerPri(machine, priRecord(pasid: 1, group: 9, last: true, address: 0x5000))
     let conflict = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &r, memory: &m
-    ) { _, _, _ in
+    ) { _ in
       XCTFail("an answering group must never service another page")
       return true
     }
@@ -848,7 +880,7 @@ final class Smmuv3Tests: XCTestCase {
     machine.r32[0x60] = 0
     let second = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &r, memory: &m
-    ) { _, _, _ in
+    ) { _ in
       XCTFail("an answered group must never service another page")
       return true
     }
@@ -869,7 +901,7 @@ final class Smmuv3Tests: XCTestCase {
     var service = Smmuv3PageRequestService()
     let first = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &r, memory: &m
-    ) { _, _, _ in true }
+    ) { _ in true }
     XCTAssertEqual(first.consumedRecords, 1)
     XCTAssertEqual(service.openGroupCount, 1)
 
@@ -881,7 +913,7 @@ final class Smmuv3Tests: XCTestCase {
     machine.r32[0x100c8] = (consumer & 31) | ((consumer & (1 << 31)) ^ (1 << 31))
     let batch = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &r, memory: &m
-    ) { _, _, _ in
+    ) { _ in
       XCTFail("lost requests never reach process faulting")
       return true
     }
@@ -911,7 +943,7 @@ final class Smmuv3Tests: XCTestCase {
       }
       let batch = service.drain(
         unit: unit, domain: domain, page: 4096, registers: &r, memory: &m
-      ) { _, _, _ in
+      ) { _ in
         serviced += 1
         return true
       }
@@ -927,7 +959,7 @@ final class Smmuv3Tests: XCTestCase {
     offerPri(machine, priRecord(pasid: 1, group: 0, last: true, address: 0x5000))
     let completing = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &r, memory: &m
-    ) { _, _, _ in
+    ) { _ in
       serviced += 1
       return true
     }
@@ -943,9 +975,9 @@ final class Smmuv3Tests: XCTestCase {
     offerPri(machine, priRecord(pasid: 2, group: 256, last: true, address: 0x8000))
     let replacement = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &r, memory: &m
-    ) { process, _, _ in
+    ) { fault in
       serviced += 1
-      return process == 200
+      return fault.process == 200
     }
     XCTAssertFalse(replacement.capacityLimited)
     XCTAssertEqual(replacement.answeredGroups, 1)

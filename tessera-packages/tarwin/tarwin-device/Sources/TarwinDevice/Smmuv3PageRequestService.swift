@@ -415,7 +415,7 @@ public struct Smmuv3PageRequestService: ~Copyable {
     _ request: Smmuv3PageRequest, unit: Smmuv3Unit, domain: borrowing SvaDomain,
     page: UInt64, batch: inout Smmuv3PageRequestServiceBatch,
     registers r: inout R, memory: inout M,
-    servicePage: (UInt64, UInt64, SvaPagePermissions) -> Bool
+    servicePage: (SvaFaultServiceRequest) -> Bool
   ) -> Bool {
     let hash = keyHash(
       stream: request.stream, pasid: request.pasid, pasidPresent: true, group: request.group)
@@ -440,9 +440,12 @@ public struct Smmuv3PageRequestService: ~Copyable {
     if group.response == UInt8(Smmuv3PageResponseStatus.success.rawValue) {
       if let serviceRequest = request.serviceRequest(page: page) {
         switch domain.verdict(for: serviceRequest) {
-        case .service(let process, let address, let access):
+        case .service(let device, let process, let address, let access):
           batch.servicedPages += 1
-          if !servicePage(process, address, access) {
+          let fault = SvaFaultServiceRequest(
+            device: device, requester: request.stream, pasid: request.pasid,
+            process: process, address: address, access: access)
+          if !servicePage(fault) {
             group.response = worseResponse(group.response, .failure)
           }
         case .noBinding:
@@ -509,7 +512,7 @@ public struct Smmuv3PageRequestService: ~Copyable {
     _ record: PendingRecord, unit: Smmuv3Unit, domain: borrowing SvaDomain, page: UInt64,
     batch: inout Smmuv3PageRequestServiceBatch,
     registers r: inout R, memory: inout M,
-    servicePage: (UInt64, UInt64, SvaPagePermissions) -> Bool
+    servicePage: (SvaFaultServiceRequest) -> Bool
   ) -> Bool {
     switch record {
     case .valid(let request, _):
@@ -569,7 +572,7 @@ public struct Smmuv3PageRequestService: ~Copyable {
   public mutating func drain<R: Smmuv3Registers & ~Copyable, M: Smmuv3Memory & ~Copyable>(
     unit: Smmuv3Unit, domain: borrowing SvaDomain, page: UInt64,
     registers r: inout R, memory: inout M,
-    servicePage: (UInt64, UInt64, SvaPagePermissions) -> Bool
+    servicePage: (SvaFaultServiceRequest) -> Bool
   ) -> Smmuv3PageRequestServiceBatch {
     var batch = Smmuv3PageRequestServiceBatch()
     retryResponses(unit: unit, batch: &batch, registers: &r, memory: &memory)

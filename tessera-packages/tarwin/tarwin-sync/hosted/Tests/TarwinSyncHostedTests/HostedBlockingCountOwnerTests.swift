@@ -427,6 +427,115 @@ final class HostedBlockingCountOwnerTests: XCTestCase {
     XCTAssertEqual(semaphore.semaphore.queuedCount(), 0)
   }
 
+  /// An unbound scoped permit-consumption form answers `.unbound` before
+  /// touching primitive state and never runs the body. The initial permit
+  /// remains published rather than being silently consumed.
+  func testScopedSemaphoreWaitUnboundRunsNoBodyAndDoesNotMutate() throws {
+    let machine = HostedBlockingMachine()
+    let semaphore = try XCTUnwrap(
+      HostedSemaphore(capacity: 2, initialPermits: 1, maximumPermits: 2))
+    var bodyRuns = 0
+
+    let result: HostedBlockingScopedSemaphoreWaitResult<Int> =
+      semaphore.withWaitCurrentThreadBlocking(context: 1, machine: machine) {
+        bodyRuns += 1
+        return 1
+      }
+    guard case .unbound = consume result else {
+      return XCTFail("unbound scoped semaphore consumption was not refused")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertEqual(semaphore.semaphore.permitCount(), 1)
+    XCTAssertEqual(semaphore.semaphore.queuedCount(), 0)
+  }
+
+  /// A bound scoped consumption uses the current-thread identity once and
+  /// consumes the exact permit without republishing it. A throwing body
+  /// cannot manufacture compensation supply; a later acquisition sees the
+  /// count still empty.
+  func testScopedSemaphoreWaitBoundConsumesAcrossThrow() throws {
+    let semaphore = try XCTUnwrap(
+      HostedSemaphore(capacity: 2, initialPermits: 1, maximumPermits: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    let result: HostedBlockingScopedSemaphoreWaitResult<Int> =
+      semaphore.withWaitCurrentThreadBlocking(context: 11, machine: machine) {
+        XCTAssertEqual(semaphore.semaphore.permitCount(), 0)
+        return 41
+      }
+    guard case .acquired(let value) = consume result else {
+      return XCTFail("bound scoped semaphore consumption did not acquire")
+    }
+    XCTAssertEqual(value, 41)
+    XCTAssertEqual(semaphore.semaphore.permitCount(), 0)
+
+    var boundary = machine
+    XCTAssertEqual(
+      semaphore.semaphore.signalBlocking(machine: &boundary),
+      .signaled(grants: 0, freePermits: 1))
+    var bodyRuns = 0
+    do {
+      let throwing: HostedBlockingScopedSemaphoreWaitResult<Int> =
+        try semaphore.withWaitCurrentThreadBlocking(context: 11, machine: machine) { () -> Int in
+          bodyRuns += 1
+          throw CountOwnerScopedFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped semaphore consumption returned normally")
+    } catch {
+      XCTAssertTrue(error is CountOwnerScopedFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(semaphore.semaphore.permitCount(), 0)
+
+    let timedOut: HostedBlockingScopedSemaphoreWaitResult<Void> =
+      semaphore.withWaitCurrentThreadBlocking(
+        context: 11,
+        deadline: HostedBlockingMachine.monotonicNow() + 10_000_000,
+        machine: machine
+      ) {}
+    guard case .timeout = consume timedOut else {
+      return XCTFail("consumed permit was republished or duplicated")
+    }
+  }
+
+  /// The hosted interrupt-safe consumption form forwards the caller's mask
+  /// pair exactly to the primitive admission edge. The body sees interrupts
+  /// restored and, because consumption has no republish edge, no second pair
+  /// appears after it.
+  func testScopedSemaphoreWaitBoundInterruptMaskBalance() throws {
+    let semaphore = try XCTUnwrap(
+      HostedSemaphore(capacity: 2, initialPermits: 1, maximumPermits: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 61
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    let result: HostedBlockingScopedSemaphoreWaitResult<Int> =
+      semaphore.withWaitCurrentThreadBlockingInterrupts(
+        context: 11, machine: machine,
+        mask: mask, restore: restore
+      ) {
+        XCTAssertEqual(events, ["mask", "restore:61"])
+        return 9
+      }
+    guard case .acquired(let value) = consume result else {
+      return XCTFail("bound interrupt-safe scoped semaphore consumption did not acquire")
+    }
+    XCTAssertEqual(value, 9)
+    XCTAssertEqual(events, ["mask", "restore:61"])
+    XCTAssertEqual(semaphore.semaphore.permitCount(), 0)
+  }
+
   /// Concurrent scoped permit sections over a one-permit semaphore are
   /// mutual exclusion with exact conservation: because every section
   /// republishes its permit before returning, the protected non-atomic

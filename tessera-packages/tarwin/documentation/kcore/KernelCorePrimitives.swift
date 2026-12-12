@@ -134,6 +134,10 @@ enum KernelCorePrimitives {
         KernelRemoteCallQueue is the per-processor remote-function-call transport. A request is caller-owned and pinned, posting claims it by compare-exchange, and the empty-to-non-empty transition tells the sender exactly when an inter-processor interrupt is needed. The receiver detaches the queue atomically and drains oldest first. Routine and argument are opaque words because a closed composition dispatch table is checkable kernel code while an arbitrary stored function value is not.
         """#)
 
+        DocText(#"""
+        KernelRemoteCallFanout is the multi-target operation over those queues: one CPU asks an exact set of processors to each run one routine once and learns exactly when every one of them has. The fanout owns one pinned request slot per processor, so no unrelated remote-call user can occupy its slots, and one control word admits exactly one operation at a time. Target validation is exact before any mutation — the bitmap is the machine's width in words, names no processor beyond it and names at least one — and a refused operation posts nothing. The evidence bitmaps distinguish a post the target's queue accepted from one that also needs the inter-processor signal because the queue was empty; completion is exact because a slot goes idle only after its routine returns. The fanout never sends signals and never spins: doorbells are the architecture's, and a waiting initiator must keep answering calls made to its own processor, which only the composition can arrange.
+        """#)
+
         DocText("Intrusive multi-producer queues").docHeading(1).tocID("intrusive-mpsc")
 
         DocText(#"""

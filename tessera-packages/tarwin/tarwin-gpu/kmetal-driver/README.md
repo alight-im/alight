@@ -27,8 +27,9 @@ KMetal's API and `MTL4Driver` protocols are stated in `kios/KMetal`.
   drain-gated retirement (section 22.7), explicit video session admission
   (sections 22.6 and 22.11), accelerator firmware batching with exact
   ownership isolation and power draining (section 22.11), performance
-  counters as device resources, ordered logging control, frame capture
-  and program-scoped shader debugging (section 22.10).
+  counters as device resources, ordered logging control, exact-once recovery
+  composition, frame capture and program-scoped shader debugging
+  (section 22.10).
   API-visible state is validated before anything is encoded (section 22.5).
   The target has no dependencies, allocates nothing after setup and compiles
   for Embedded Swift. It also holds the driver's allocator of a GPU address
@@ -96,6 +97,30 @@ behind those uses and positive caller evidence. Create, resolve, indication,
 close and use counting are direct-index generation operations whose cost is
 independent of unrelated contexts. Tests: `KMetalContextTableTests`; scale
 evidence: `KMetalContextTableScaleBenchmarkTests`.
+
+## Recovery composition
+
+`KMetalRecoveryCoordinator` composes the family-independent recovery order:
+quarantine, exact-once execution failure, GPU/CPU/scanout drains, indication
+and rebind. It enrolls live executions by ticket and chains them by family
+context and engine indices, so failure costs in proportion to affected live
+work and never scans retired history. `KMetalAdapterRecoveryComposition`
+joins engine and device recovery to the adapter epoch owner: admission into
+the old epoch ends before recovery evidence can be published, reset is
+widened to loss as a fresh indication generation, and rebind installs only a
+strictly newer epoch after every indication and drain obligation is gone.
+
+`KMetalContextRecoveryComposition` is the corresponding hardware-context
+recovery. It quarantines exactly the affected driver context in
+`KMetalContextTable` while the adapter epoch remains live for every other
+client; that slot never resolves for fresh work again, even after recovery
+finishes, because replacement hardware context state is represented by a
+fresh driver context. The still-open client receives exactly one reset
+indication before rebind, while closing the reference first withdraws the
+obligation. If containment cannot hold one context, escalation ends the
+adapter epoch in the same serialized composition and every open client is
+owed the wider reset or loss truth. Tests: `KMetalRecoveryTests`; scale
+evidence: `KMetalRecoveryScaleBenchmarkTests`.
 
 ## Command buffers
 

@@ -632,6 +632,160 @@ final class SemaphoreTests: XCTestCase {
     XCTAssertEqual(fixture.semaphore.queuedCount(), 0)
   }
 
+  /// Scoped permit consumption is the semaphore's producer/consumer shape:
+  /// exact acquisition runs the body once and is not republished. A throwing
+  /// consumer cannot inflate the producer's count with compensation.
+  func testScopedSemaphoreWaitConsumesPermitAndNeverRepublishesOnThrow() throws {
+    let fixture = try XCTUnwrap(SemaphoreFixture(initial: 1, maximum: 2))
+    var machine = SemaphoreMachine()
+
+    let result: BlockingScopedSemaphoreWaitResult<Int> =
+      fixture.semaphore.withWaitBlocking(thread: 1, context: 101, machine: &machine) {
+        XCTAssertEqual(fixture.semaphore.permitCount(), 0)
+        return 41
+      }
+    guard case .acquired(let value) = consume result else {
+      return XCTFail("uncontended scoped semaphore consumption did not acquire")
+    }
+    XCTAssertEqual(value, 41)
+    XCTAssertTrue(machine.waitParks.isEmpty)
+    XCTAssertEqual(fixture.semaphore.permitCount(), 0)
+
+    XCTAssertEqual(fixture.semaphore.signal(), .signaled(grants: 0, freePermits: 1))
+    var bodyRuns = 0
+    do {
+      let throwing: BlockingScopedSemaphoreWaitResult<Int> =
+        try fixture.semaphore.withWaitBlocking(thread: 1, context: 101, machine: &machine) { () -> Int in
+          bodyRuns += 1
+          throw ScopedPermitFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped semaphore consumption returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedPermitFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(fixture.semaphore.permitCount(), 0)
+    XCTAssertFalse(fixture.semaphore.tryWait())
+  }
+
+  /// Consumption refusal is exact admission evidence and runs no body:
+  /// timeout retracts the queued ticket without consuming a permit, while
+  /// invalid input never reaches the count gate.
+  func testScopedSemaphoreWaitRefusalsRunNoBodyAndConsumeNothing() throws {
+    let fixture = try XCTUnwrap(SemaphoreFixture(capacity: 1, initial: 0, maximum: 2))
+    var machine = SemaphoreMachine()
+    machine.waitEnds = [.timeout]
+    var bodyRuns = 0
+
+    let timedOut: BlockingScopedSemaphoreWaitResult<Int> =
+      fixture.semaphore.withWaitBlocking(
+        thread: 1, context: 10, deadline: 12, machine: &machine
+      ) {
+        bodyRuns += 1
+        return 1
+      }
+    guard case .timeout = consume timedOut else {
+      return XCTFail("scoped semaphore consumption did not preserve timeout evidence")
+    }
+
+    let invalid: BlockingScopedSemaphoreWaitResult<Int> =
+      fixture.semaphore.withWaitBlocking(thread: 0, context: 10, machine: &machine) {
+        bodyRuns += 1
+        return 1
+      }
+    guard case .invalid = consume invalid else {
+      return XCTFail("thread zero was not refused")
+    }
+    XCTAssertEqual(machine.waitParks.count, 1)
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertEqual(fixture.semaphore.queuedCount(), 0)
+    XCTAssertEqual(fixture.semaphore.permitCount(), 0)
+  }
+
+  /// Grant-before-timeout linearization is positive consumption evidence:
+  /// the body runs once, but the grant remains consumed because reinserting
+  /// it would manufacture supply the producer never published.
+  func testScopedSemaphoreWaitGrantBeforeTimeoutConsumesExactlyOnce() throws {
+    let fixture = try XCTUnwrap(SemaphoreFixture(capacity: 2, initial: 0, maximum: 2))
+    var machine = SemaphoreMachine()
+    machine.onParkWait = { machine, _ in
+      XCTAssertEqual(
+        fixture.semaphore.signal { wake in machine.wakeWait(wake) },
+        .signaled(grants: 1, freePermits: 0))
+      return .timeout
+    }
+
+    var bodyRuns = 0
+    let result: BlockingScopedSemaphoreWaitResult<Int> =
+      fixture.semaphore.withWaitBlocking(
+        thread: 1, context: 10, deadline: 12, machine: &machine
+      ) {
+        bodyRuns += 1
+        return 7
+      }
+    guard case .acquired(let value) = consume result else {
+      return XCTFail("grant-before-timeout consumption did not acquire")
+    }
+    XCTAssertEqual(value, 7)
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(machine.wakes.count, 1)
+    XCTAssertEqual(machine.wakes[0].thread, 1)
+    XCTAssertEqual(fixture.semaphore.permitCount(), 0)
+    XCTAssertEqual(fixture.semaphore.queuedCount(), 0)
+  }
+
+  /// The interrupt-safe consumption form masks only the primitive admission
+  /// or cancellation gate. There is no second masked publication edge because
+  /// consumption deliberately does not republish the acquired unit.
+  func testScopedSemaphoreWaitInterruptFormMasksPrimitiveEdgesOnly() throws {
+    let fixture = try XCTUnwrap(SemaphoreFixture(initial: 1, maximum: 2))
+    var machine = SemaphoreMachine()
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 73
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    let result: BlockingScopedSemaphoreWaitResult<Int> =
+      fixture.semaphore.withWaitBlockingInterrupts(
+        thread: 1, context: 10, machine: &machine,
+        mask: mask, restore: restore
+      ) {
+        XCTAssertEqual(events, ["mask", "restore:73"])
+        return 8
+      }
+    guard case .acquired(let value) = consume result else {
+      return XCTFail("interrupt-safe scoped semaphore consumption did not acquire")
+    }
+    XCTAssertEqual(value, 8)
+    XCTAssertEqual(events, ["mask", "restore:73"])
+    XCTAssertEqual(fixture.semaphore.permitCount(), 0)
+  }
+
+  /// Consumption composition is one exact wait plus the caller body, never a
+  /// hidden retry or compensate-publish loop. This fixed turnover measures
+  /// publication followed by scoped consumption at fixed storage scale.
+  func testScopedSemaphoreWaitTurnoverBenchmarkAtFixedScale() throws {
+    let fixture = try XCTUnwrap(SemaphoreFixture(capacity: 64, initial: 0, maximum: 64))
+    var machine = SemaphoreMachine()
+
+    measure {
+      for _ in 0..<4_000 {
+        XCTAssertEqual(fixture.semaphore.signal(), .signaled(grants: 0, freePermits: 1))
+        let result: BlockingScopedSemaphoreWaitResult<Int> =
+          fixture.semaphore.withWaitBlocking(thread: 1, context: 10, machine: &machine) { 0 }
+        guard case .acquired = consume result else {
+          XCTFail("scoped semaphore consumption turnover did not acquire")
+          return
+        }
+      }
+    }
+  }
+
   /// A scoped permit publication pairs the body result with exact batch
   /// evidence on normal return. The body runs before publication, direct
   /// FIFO grants reach the scheduler machine inside the publication edge,

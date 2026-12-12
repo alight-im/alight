@@ -309,12 +309,12 @@ final class AmdViPageRequestServiceTests: XCTestCase {
     machine.offer(record(pasid: 2, tag: 7, last: true, address: 0x8000))
     machine.offer(record(pasid: 1, tag: 5, last: true, address: 0x5000))
     var service = AmdViPageRequestService()
-    var pages: [(UInt64, UInt64, SvaPagePermissions)] = []
+    var faults: [SvaFaultServiceRequest] = []
 
     let batch = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { process, address, access in
-      pages.append((process, address, access))
+    ) { fault in
+      faults.append(fault)
       return true
     }
 
@@ -323,10 +323,43 @@ final class AmdViPageRequestServiceTests: XCTestCase {
     XCTAssertEqual(batch.answeredGroups, 2)
     XCTAssertFalse(batch.responsesPending)
     XCTAssertEqual(service.openGroupCount, 0)
-    XCTAssertEqual(pages.map { $0.0 }, [100, 200, 100])
-    XCTAssertEqual(pages.map { $0.1 }, [0x4000, 0x8000, 0x5000])
+    XCTAssertEqual(faults.map(\.process), [100, 200, 100])
+    XCTAssertEqual(faults.map(\.address), [0x4000, 0x8000, 0x5000])
+    // The evidence carries the binding's stable device-node identity rather
+    // than the hardware requester, and the exact PASID that faulted.
+    XCTAssertEqual(faults.map(\.device), [1, 1, 1])
+    XCTAssertEqual(faults.map(\.requester), [UInt32(device), UInt32(device), UInt32(device)])
+    XCTAssertEqual(faults.map(\.pasid), [1, 2, 1])
     XCTAssertEqual(machine.completions.map(\.tag), [7, 5])
     XCTAssertEqual(machine.completions.map(\.status), [0, 0])
+  }
+
+  func testForeignRequesterFaultCarriesTheBindingsStableDeviceIdentity() {
+    // Two functions share the isolation group's PASID namespace: a fault
+    // raised by another function's requester still belongs to the binding
+    // the PASID names. The evidence must carry the lease's stable device
+    // node for memory authentication and the exact hardware requester for
+    // diagnostics, never one in place of the other.
+    var (machine, unit, memory, registers) = started()
+    let domain = domain(processes: [100])
+    machine.offer(record(pasid: 1, tag: 5, last: true, address: 0x4000, device: 0x2301))
+    var service = AmdViPageRequestService()
+    var faults: [SvaFaultServiceRequest] = []
+
+    let batch = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
+    ) { fault in
+      faults.append(fault)
+      return true
+    }
+
+    XCTAssertEqual(batch.servicedPages, 1)
+    XCTAssertEqual(faults.count, 1)
+    XCTAssertEqual(faults.first?.device, 1)
+    XCTAssertEqual(faults.first?.requester, 0x2301)
+    XCTAssertEqual(faults.first?.pasid, 1)
+    XCTAssertEqual(faults.first?.process, 100)
+    XCTAssertEqual(machine.completions.map(\.status), [0])
   }
 
   func testUnboundPasidIsNeverFaultServicedAndTheCompleteGroupIsInvalid() {
@@ -339,7 +372,7 @@ final class AmdViPageRequestServiceTests: XCTestCase {
 
     let batch = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { _, _, _ in
+    ) { _ in
       serviceCalls += 1
       return true
     }
@@ -364,7 +397,7 @@ final class AmdViPageRequestServiceTests: XCTestCase {
 
     let batch = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { _, _, _ in
+    ) { _ in
       serviceCalls += 1
       return false
     }
@@ -387,8 +420,8 @@ final class AmdViPageRequestServiceTests: XCTestCase {
 
     let batch = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { process, address, _ in
-      pages.append((process, address))
+    ) { fault in
+      pages.append((fault.process, fault.address))
       return true
     }
 
@@ -411,7 +444,7 @@ final class AmdViPageRequestServiceTests: XCTestCase {
 
     let opened = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { _, _, _ in true }
+    ) { _ in true }
     XCTAssertEqual(opened.consumedRecords, 2)
     XCTAssertEqual(service.openGroupCount, 2)
     XCTAssertTrue(service.unresolvedRequests(device: device, pasid: 1))
@@ -422,7 +455,7 @@ final class AmdViPageRequestServiceTests: XCTestCase {
     machine.offer(record(pasid: 1, tag: 4, last: true, address: 0x5000))
     let completed = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { _, _, _ in true }
+    ) { _ in true }
     XCTAssertEqual(completed.answeredGroups, 1)
     XCTAssertFalse(service.unresolvedRequests(device: device, pasid: 1))
     XCTAssertTrue(service.unresolvedRequests(device: device, pasid: 2))
@@ -430,7 +463,7 @@ final class AmdViPageRequestServiceTests: XCTestCase {
     machine.offer(record(pasid: 2, tag: 4, last: true, address: 0x9000))
     let finished = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { _, _, _ in true }
+    ) { _ in true }
     XCTAssertEqual(finished.answeredGroups, 1)
     XCTAssertEqual(service.openGroupCount, 0)
     XCTAssertFalse(service.unresolvedRequests(device: device, pasid: 1))
@@ -447,7 +480,7 @@ final class AmdViPageRequestServiceTests: XCTestCase {
     }
     let first = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { _, _, _ in
+    ) { _ in
       serviced += 1
       return true
     }
@@ -457,7 +490,7 @@ final class AmdViPageRequestServiceTests: XCTestCase {
     machine.offer(record(pasid: 1, tag: 511, last: false, address: 0x4000))
     let second = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { _, _, _ in
+    ) { _ in
       serviced += 1
       return true
     }
@@ -467,7 +500,7 @@ final class AmdViPageRequestServiceTests: XCTestCase {
     machine.offer(record(pasid: 1, tag: 0, last: true, address: 0x5000))
     let completing = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { _, _, _ in
+    ) { _ in
       serviced += 1
       return true
     }
@@ -480,9 +513,9 @@ final class AmdViPageRequestServiceTests: XCTestCase {
     machine.offer(record(pasid: 2, tag: 0, last: true, address: 0x8000))
     let replacement = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { process, _, _ in
+    ) { fault in
       serviced += 1
-      return process == 200
+      return fault.process == 200
     }
     XCTAssertFalse(replacement.capacityLimited)
     XCTAssertEqual(replacement.conflictingRecords, 0)
@@ -507,7 +540,7 @@ final class AmdViPageRequestServiceTests: XCTestCase {
 
     let batch = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { _, _, _ in
+    ) { _ in
       serviced += 1
       return true
     }
@@ -529,7 +562,7 @@ final class AmdViPageRequestServiceTests: XCTestCase {
 
     let batch = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { _, _, _ in
+    ) { _ in
       XCTFail("a malformed record never reaches process faulting")
       return true
     }
@@ -554,7 +587,7 @@ final class AmdViPageRequestServiceTests: XCTestCase {
     var service = AmdViPageRequestService()
     let first = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { _, _, _ in true }
+    ) { _ in true }
     XCTAssertTrue(first.responsesPending)
     XCTAssertEqual(first.answeredGroups, 0)
     XCTAssertEqual(service.openGroupCount, 1)
@@ -563,7 +596,7 @@ final class AmdViPageRequestServiceTests: XCTestCase {
     machine.stuck = false
     let second = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { _, _, _ in
+    ) { _ in
       XCTFail("the group was already serviced")
       return true
     }
@@ -585,7 +618,7 @@ final class AmdViPageRequestServiceTests: XCTestCase {
 
     let first = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { _, _, _ in true }
+    ) { _ in true }
     XCTAssertTrue(first.responsesPending)
     XCTAssertEqual(first.answeredGroups, 0)
     XCTAssertEqual(service.openGroupCount, 1)
@@ -594,7 +627,7 @@ final class AmdViPageRequestServiceTests: XCTestCase {
     machine.offer(record(pasid: 1, tag: 9, last: true, address: 0x5000))
     let conflict = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { _, _, _ in
+    ) { _ in
       XCTFail("an answering group must never service another page")
       return true
     }
@@ -605,7 +638,7 @@ final class AmdViPageRequestServiceTests: XCTestCase {
     machine.stuck = false
     let second = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { _, _, _ in
+    ) { _ in
       XCTFail("an answered group must never service another page")
       return true
     }
@@ -627,7 +660,7 @@ final class AmdViPageRequestServiceTests: XCTestCase {
 
     let first = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { _, _, _ in true }
+    ) { _ in true }
     XCTAssertTrue(first.responsesPending)
     XCTAssertEqual(service.openGroupCount, 1)
 
@@ -638,7 +671,7 @@ final class AmdViPageRequestServiceTests: XCTestCase {
       "the invalidation cannot pass the still-visible response until that response completes")
     let second = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { _, _, _ in
+    ) { _ in
       XCTFail("the group was already serviced")
       return true
     }
@@ -659,7 +692,7 @@ final class AmdViPageRequestServiceTests: XCTestCase {
 
     let first = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { _, _, _ in true }
+    ) { _ in true }
     XCTAssertTrue(first.responsesPending)
     XCTAssertEqual(service.openGroupCount, 1)
     XCTAssertTrue(machine.completions.isEmpty)
@@ -675,7 +708,7 @@ final class AmdViPageRequestServiceTests: XCTestCase {
     machine.stuck = false
     let recovered = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { _, _, _ in
+    ) { _ in
       XCTFail("an uncertain visible response must never be serviced again")
       return true
     }
@@ -689,7 +722,7 @@ final class AmdViPageRequestServiceTests: XCTestCase {
 
     let afterRecovery = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { _, _, _ in
+    ) { _ in
       XCTFail("an uncertain visible response must never be serviced again")
       return true
     }
@@ -713,7 +746,7 @@ final class AmdViPageRequestServiceTests: XCTestCase {
 
     let batch = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { _, _, _ in true }
+    ) { _ in true }
 
     XCTAssertTrue(batch.lostRequests)
     XCTAssertEqual(batch.consumedRecords, 511)
@@ -740,7 +773,7 @@ final class AmdViPageRequestServiceTests: XCTestCase {
       }
       _ = service.drain(
         unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-      ) { _, _, _ in true }
+      ) { _ in true }
       XCTAssertEqual(service.openGroupCount, 64)
       for id in devices {
         XCTAssertTrue(service.unresolvedRequests(device: id, pasid: 1))
@@ -752,7 +785,7 @@ final class AmdViPageRequestServiceTests: XCTestCase {
       }
       _ = service.drain(
         unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-      ) { _, _, _ in true }
+      ) { _ in true }
       for id in devices {
         XCTAssertEqual(
           service.unresolvedRequests(device: id, pasid: 1), id & 1 != 0,
@@ -765,7 +798,7 @@ final class AmdViPageRequestServiceTests: XCTestCase {
       }
       _ = service.drain(
         unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-      ) { _, _, _ in true }
+      ) { _ in true }
       XCTAssertEqual(service.openGroupCount, 0)
       for id in devices {
         XCTAssertFalse(service.unresolvedRequests(device: id, pasid: 1))
@@ -792,7 +825,7 @@ final class AmdViPageRequestServiceTests: XCTestCase {
         }
         _ = service.drain(
           unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-        ) { _, _, _ in true }
+        ) { _ in true }
         offered += batchCount
       }
       guard service.openGroupCount == groups else {

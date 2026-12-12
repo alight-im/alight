@@ -32,10 +32,14 @@ public struct ChannelCreateCalls<C: ChannelCreateContext>: CallProvider {
       case .installed(let first):
         switch unsafe table.install(b, rights: b.pointee.maximumRights) {
         case .installed(let second): return CallResult(first: first, second: second)
+        case .limit:
+          _ = unsafe table.close(first) { _ in }
+          return CallResult(status: syscallStatus(33, 1))
         default:
           _ = unsafe table.close(first) { _ in }
           return CallResult(status: syscallStatus(23, 1))
         }
+      case .limit: return CallResult(status: syscallStatus(33, 1))
       default: return CallResult(status: syscallStatus(23, 1))
       }
     }

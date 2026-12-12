@@ -171,13 +171,13 @@ final class SvaTests: XCTestCase {
     else { return XCTFail("bind") }
     XCTAssertEqual(
       domain.verdict(for: request),
-      .service(process: 100, address: 0x4000, access: .deviceRead))
+      .service(device: 1, process: 100, address: 0x4000, access: .deviceRead))
     guard let executable = SvaPageRequest(
       pasid: 1, address: 0x5000, access: [.read, .execute], last: true, page: 4096)
     else { return XCTFail("execute-capable request refused") }
     XCTAssertEqual(
       domain.verdict(for: executable),
-      .service(process: 100, address: 0x5000, access: [.read, .execute]),
+      .service(device: 1, process: 100, address: 0x5000, access: [.read, .execute]),
       "execute permission is exact rather than widened into device-write access")
     // A request of a PASID under retirement is never serviced.
     let uncertain: (UInt64, UInt32) -> SvaCompletion = { _, _ in .uncertain }

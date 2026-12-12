@@ -14,16 +14,20 @@ import PackageDescription
 // normal or throwing return, exactly-once initialization including scoped
 // scheduler-boundary execution whose throwing attempts are abandoned before
 // their error escapes, fixed lock-free word rings with scoped exact batch
-// publication/consumption sections whose transfer edges surround throwing
-// bodies correctly, bounded blocking word queues with atomic caller-sized
-// transfer batches and scoped single-word or serialized-batch
-// publication/consumption sections whose exact transfer edges surround
-// throwing bodies correctly, scoped
+// and single-word publication/consumption sections whose transfer edges
+// surround throwing bodies correctly, bounded blocking word queues with
+// atomic caller-sized transfer batches and scoped single-word or
+// serialized-batch publication/consumption sections whose exact transfer
+// edges surround throwing bodies correctly, scoped
 // semaphore permit publication sections whose exact capacity-validated
 // batches surround throwing bodies correctly, scoped semaphore permit
 // acquisition and work-group activity sections — including exact
 // all-or-nothing activity batches — that republish or complete their exact
-// counted units across normal or throwing return,
+// counted units across normal or throwing return, scoped semaphore
+// permit-consumption sections whose exactly-once acquisition has no
+// compensation publication, scoped worker-side work-group completion sections
+// whose pre-counted units still publish done evidence across normal or
+// throwing return,
 // scoped sleeping mutex, reader-writer and mutex/condition predicate critical
 // sections that release exact ownership across normal or throwing return,
 // continuous ownership-transition sections whose hidden read-to-write

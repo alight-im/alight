@@ -690,6 +690,152 @@ public struct KMetalRecoveryCoordinator: ~Copyable {
   }
 }
 
+/// The context-table half of hardware-context recovery.
+///
+/// A recovery isolated to one hardware context is deliberately not an
+/// adapter-epoch recovery: unaffected contexts continue in the live device
+/// epoch, while the affected context must stop admitting work immediately,
+/// receive its explicit indication, drain its references and be replaced by
+/// a fresh driver context. This enum is the narrow serialized composition
+/// that makes those facts one decision rather than relying on every family
+/// admission path to remember to consult ``KMetalRecoveryCoordinator``.
+///
+/// The coordinator remains the authority for the recovery stages. The table
+/// remains the authority for context identity, resolution and close
+/// lifetime. `begin` first proves both halves can accept the same decision,
+/// then quarantines exactly that slot: subsequent `resolve`, `description`
+/// and `beginUse` calls fail for the affected context even though the
+/// adapter epoch itself remains live. Context replacement is always a reset
+/// indication, never device loss; if isolation widens to an engine or the
+/// device, ``escalate`` ends the adapter epoch in the same serialized pass
+/// so every open client receives the wider truth through the adapter
+/// composition.
+public enum KMetalContextRecoveryComposition {
+  /// Begin recovery of exactly `context`. `engineIndex` names the engine on
+  /// which the faulting hardware context was isolated. The report must name
+  /// the same adapter and local context identity: recovery never uses the
+  /// privacy-preserving report as a hint and then guesses which context it
+  /// meant. The report's honest scope must permit context isolation; a
+  /// family that knows only an engine or device boundary must begin the
+  /// wider adapter recovery instead of pretending this context was isolated.
+  ///
+  /// The adapter must be live and the context must be a live unrecovered
+  /// member of its current epoch. No entitlement or operation mask is part
+  /// of this decision: recovery is removal of a faulted hardware context,
+  /// never work admission, and losing authority cannot be allowed to keep
+  /// the old context executable.
+  @discardableResult
+  public static func begin(
+    coordinator: inout KMetalRecoveryCoordinator,
+    contexts: inout KMetalContextTable,
+    adapter: borrowing KMetalAdapterEpoch,
+    context: KMetalDriverContext,
+    report: KMetalFaultReport,
+    engineIndex: Int,
+    reconstructible: Bool
+  ) -> Bool {
+    guard adapter.state == .live, report.adapter == adapter.adapter,
+      report.context == context.raw,
+      let contextIndex = contexts.liveRecoveryIndex(context, adapter: adapter),
+      coordinator.canBegin(
+        scope: .context, report: report,
+        contextIndex: contextIndex, engineIndex: engineIndex)
+    else { return false }
+    // `begin` performs no fallible work after the same `canBegin` predicate
+    // above on this serialized owner. Quarantine the table after it so a
+    // refused coordinator transition never stops a healthy context.
+    guard coordinator.begin(
+      scope: .context, report: report,
+      contextIndex: contextIndex, engineIndex: engineIndex,
+      reconstructible: reconstructible)
+    else { return false }
+    contexts.beginRecovery(at: contextIndex)
+    return true
+  }
+
+  /// Deliver the affected client's context-recovery indication exactly
+  /// once, and only when the coordinator has reached the indication stage:
+  /// the notification is part of the ordered recovery, never evidence that
+  /// can run ahead of failure and drain. The returned indication is what the
+  /// driver sends over the client connection; a second call, a closed
+  /// reference and a context outside the recovery all produce nil. Delivery
+  /// is recorded in the table so reconciliation cannot depend on the
+  /// family's say-so alone.
+  public static func indicate(
+    coordinator: borrowing KMetalRecoveryCoordinator,
+    contexts: inout KMetalContextTable,
+    context: KMetalDriverContext
+  ) -> KMetalEpochIndication? {
+    guard coordinator.scope == .context,
+      coordinator.indicationState() == .indicating
+    else { return nil }
+    return contexts.indicateRecovery(context)
+  }
+
+  /// Reconcile the indication stage for a context recovery. The obligation
+  /// is settled either by exact delivery through ``indicate`` or by the
+  /// client reference closing first. Passing another live context is not
+  /// evidence: only the recovery-stopped context can settle this stage.
+  @discardableResult
+  public static func reconcileIndications(
+    coordinator: inout KMetalRecoveryCoordinator,
+    contexts: borrowing KMetalContextTable,
+    context: KMetalDriverContext
+  ) -> Bool {
+    guard coordinator.scope == .context,
+      coordinator.indicationState() == .indicating,
+      contexts.recoveryIndicationSettled(context)
+    else { return false }
+    return coordinator.reconcileIndications()
+  }
+
+  /// Widen a context recovery that containment could not hold. The device
+  /// epoch was live until this point, so this composition must close it now;
+  /// otherwise unaffected clients could continue submitting old-epoch work
+  /// while the wider recovery drains underneath them. The adapter indication
+  /// is reset only with positive exact reconstruction evidence and loss
+  /// otherwise. Every open context, including one already told the narrower
+  /// context reset, becomes owed this wider indication generation.
+  @discardableResult
+  public static func escalate(
+    coordinator: inout KMetalRecoveryCoordinator,
+    adapter: inout KMetalAdapterEpoch,
+    to wider: KMetalRecoveryScope,
+    engineIndex: Int = -1,
+    reconstructible: Bool
+  ) -> Bool {
+    guard coordinator.scope == .context, wider == .engine || wider == .device,
+      adapter.state == .live,
+      coordinator.canEscalate(to: wider, engineIndex: engineIndex)
+    else { return false }
+    let indication: KMetalEpochIndication = reconstructible ? .reset : .deviceLost
+    // Both transitions were fully prevalidated on this serialized owner.
+    // Closing admission happens before publishing the wider recovery stage,
+    // so no old-epoch work can enter through the still-live adapter.
+    guard adapter.endEpoch(indication) else { return false }
+    return coordinator.escalate(
+      to: wider, engineIndex: engineIndex, reconstructible: reconstructible)
+  }
+
+  /// Finish a hardware-context recovery after its rebind stage. The device
+  /// epoch is required to be the same live epoch throughout; `finish` passes
+  /// it as the coordinator's replacement evidence because context recovery
+  /// replaces the hardware context, never the adapter/device epoch. The old
+  /// driver context remains permanently non-admitting and closes through the
+  /// ordinary drain-gated reference lifetime. Its replacement is a fresh
+  /// `KMetalContextTable.create` after this point.
+  @discardableResult
+  public static func finish(
+    coordinator: inout KMetalRecoveryCoordinator,
+    adapter: borrowing KMetalAdapterEpoch
+  ) -> Bool {
+    guard coordinator.scope == .context, coordinator.currentStage == .rebind,
+      coordinator.outstandingDrains == 0, adapter.state == .live
+    else { return false }
+    return coordinator.finish(freshEpoch: adapter.epoch)
+  }
+}
+
 /// The adapter-epoch half of engine and whole-device recovery.
 ///
 /// `KMetalRecoveryCoordinator` deliberately cannot end or rebind a
@@ -704,7 +850,9 @@ public struct KMetalRecoveryCoordinator: ~Copyable {
 /// hardware context does not end the device epoch.
 public enum KMetalAdapterRecoveryComposition {
   /// Begin an engine or device recovery and close admission into the
-  /// adapter epoch as one serialized decision. false performs neither
+  /// adapter epoch as one serialized decision. The report must name this
+  /// adapter; a fault of another adapter is never recovery evidence here.
+  /// false performs neither
   /// transition. The indication is reset only with positive exact
   /// reconstruction evidence; otherwise clients are told the truth that
   /// their device state is lost.
@@ -718,7 +866,7 @@ public enum KMetalAdapterRecoveryComposition {
     reconstructible: Bool
   ) -> Bool {
     guard scope == .engine || scope == .device,
-      adapter.state == .live,
+      adapter.state == .live, report.adapter == adapter.adapter,
       coordinator.canBegin(
         scope: scope, report: report, engineIndex: engineIndex)
     else { return false }
@@ -775,6 +923,24 @@ public enum KMetalAdapterRecoveryComposition {
   ) {
     adapter.remove()
     coordinator.removeDevice()
+  }
+
+  /// Deliver the current adapter-epoch indication to one open client. The
+  /// coordinator must already have reached the indication stage, so the
+  /// notification cannot overtake exact failure and drain evidence. The
+  /// returned indication is what the driver sends on that client's
+  /// connection; exact-once accounting remains in the context table and
+  /// adapter epoch owner.
+  public static func indicate(
+    coordinator: borrowing KMetalRecoveryCoordinator,
+    contexts: inout KMetalContextTable,
+    adapter: inout KMetalAdapterEpoch,
+    context: KMetalDriverContext
+  ) -> KMetalEpochIndication? {
+    guard coordinator.scope == .engine || coordinator.scope == .device,
+      coordinator.indicationState() == .indicating
+    else { return nil }
+    return contexts.indicate(context, adapter: &adapter)
   }
 
   /// Reconcile indication delivery only after the adapter epoch owner

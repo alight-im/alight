@@ -756,13 +756,13 @@ final class RiscvIommuTests: XCTestCase {
     machine.producePageRequest(
       device: 0x42, pasid: 1, read: true, last: true, group: 5, address: 0x5000)
     var service = RiscvIommuPageRequestService()
-    var pages: [(UInt64, UInt64, SvaPagePermissions)] = []
+    var faults: [SvaFaultServiceRequest] = []
 
     let batch = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &r, memory: &m,
       responsePasidRequired: { _ in true }
-    ) { process, address, access in
-      pages.append((process, address, access))
+    ) { fault in
+      faults.append(fault)
       return true
     }
 
@@ -771,14 +771,49 @@ final class RiscvIommuTests: XCTestCase {
     XCTAssertEqual(batch.answeredGroups, 2)
     XCTAssertFalse(batch.responsesPending)
     XCTAssertEqual(service.openGroupCount, 0)
-    XCTAssertEqual(pages.map { $0.0 }, [100, 200, 100])
-    XCTAssertEqual(pages.map { $0.1 }, [0x4000, 0x8000, 0x5000])
-    XCTAssertEqual(pages.map { $0.2 }, [.read, .write, .read])
+    XCTAssertEqual(faults.map(\.process), [100, 200, 100])
+    XCTAssertEqual(faults.map(\.address), [0x4000, 0x8000, 0x5000])
+    XCTAssertEqual(faults.map(\.access), [.read, .write, .read])
+    // The evidence carries the binding's stable device-node identity rather
+    // than the hardware requester, and the exact PASID that faulted.
+    XCTAssertEqual(faults.map(\.device), [1, 1, 1])
+    XCTAssertEqual(faults.map(\.requester), [0x42, 0x42, 0x42])
+    XCTAssertEqual(faults.map(\.pasid), [1, 2, 1])
     XCTAssertEqual(machine.pageResponses.count, 2)
     XCTAssertEqual(machine.pageResponses.map { UInt16(($0.1 >> 32) & 0x1ff) }, [7, 5])
     XCTAssertEqual(machine.pageResponses.map { ($0.1 >> 44) & 0xf }, [0, 0])
     XCTAssertEqual(machine.pageResponses.map { UInt32(($0.0 >> 12) & 0xfffff) }, [2, 1])
     XCTAssertFalse(service.unresolvedRequests(device: 0x42, pasid: 1, pasidPresent: true))
+  }
+
+  func testPageRequestServiceForeignDeviceCarriesTheBindingsStableDeviceIdentity() {
+    // Two functions share the isolation group's PASID namespace: a fault
+    // raised by another device's requester still belongs to the binding the
+    // PASID names. The evidence carries the lease's stable device node for
+    // memory authentication and the exact hardware requester for
+    // diagnostics.
+    var (machine, unit, m, r) = started()
+    let domain = pageRequestDomain(processes: [100])
+    machine.producePageRequest(
+      device: 0x43, pasid: 1, read: true, last: true, group: 5, address: 0x4000)
+    var service = RiscvIommuPageRequestService()
+    var faults: [SvaFaultServiceRequest] = []
+
+    let batch = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &r, memory: &m,
+      responsePasidRequired: { _ in true }
+    ) { fault in
+      faults.append(fault)
+      return true
+    }
+
+    XCTAssertEqual(batch.servicedPages, 1)
+    XCTAssertEqual(faults.count, 1)
+    XCTAssertEqual(faults.first?.device, 1)
+    XCTAssertEqual(faults.first?.requester, 0x43)
+    XCTAssertEqual(faults.first?.pasid, 1)
+    XCTAssertEqual(faults.first?.process, 100)
+    XCTAssertEqual(machine.pageResponses.count, 1)
   }
 
   func testPageRequestServiceOmitsPasidWhenDeviceDoesNotRequireIt() {
@@ -795,7 +830,7 @@ final class RiscvIommuTests: XCTestCase {
         policyDevices.append(device)
         return false
       }
-    ) { _, _, _ in true }
+    ) { _ in true }
 
     XCTAssertEqual(batch.answeredGroups, 1)
     XCTAssertEqual(policyDevices, [0x42])
@@ -818,7 +853,7 @@ final class RiscvIommuTests: XCTestCase {
     let batch = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &r, memory: &m,
       responsePasidRequired: { _ in true }
-    ) { _, _, _ in
+    ) { _ in
       serviceCalls += 1
       return true
     }
@@ -847,7 +882,7 @@ final class RiscvIommuTests: XCTestCase {
     let batch = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &r, memory: &m,
       responsePasidRequired: { _ in false }
-    ) { _, _, _ in
+    ) { _ in
       serviced += 1
       return true
     }
@@ -875,7 +910,7 @@ final class RiscvIommuTests: XCTestCase {
     let first = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &r, memory: &m,
       responsePasidRequired: { _ in true }
-    ) { _, _, _ in true }
+    ) { _ in true }
     XCTAssertTrue(first.responsesPending)
     XCTAssertEqual(first.answeredGroups, 0)
     XCTAssertEqual(service.openGroupCount, 1)
@@ -887,7 +922,7 @@ final class RiscvIommuTests: XCTestCase {
     let conflict = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &r, memory: &m,
       responsePasidRequired: { _ in true }
-    ) { _, _, _ in
+    ) { _ in
       XCTFail("an answering group must never service another page")
       return true
     }
@@ -899,7 +934,7 @@ final class RiscvIommuTests: XCTestCase {
     let second = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &r, memory: &m,
       responsePasidRequired: { _ in true }
-    ) { _, _, _ in
+    ) { _ in
       XCTFail("an answered group must never service another page")
       return true
     }
@@ -922,7 +957,7 @@ final class RiscvIommuTests: XCTestCase {
     let first = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &r, memory: &m,
       responsePasidRequired: { _ in true }
-    ) { _, _, _ in true }
+    ) { _ in true }
     XCTAssertEqual(first.consumedRecords, 1)
     XCTAssertEqual(service.openGroupCount, 1)
 
@@ -930,7 +965,7 @@ final class RiscvIommuTests: XCTestCase {
     let batch = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &r, memory: &m,
       responsePasidRequired: { _ in true }
-    ) { _, _, _ in
+    ) { _ in
       XCTFail("lost requests never reach process faulting")
       return true
     }
@@ -959,7 +994,7 @@ final class RiscvIommuTests: XCTestCase {
       let batch = service.drain(
         unit: unit, domain: domain, page: 4096, registers: &r, memory: &m,
         responsePasidRequired: { _ in true }
-      ) { _, _, _ in
+      ) { _ in
         serviced += 1
         return true
       }
@@ -975,7 +1010,7 @@ final class RiscvIommuTests: XCTestCase {
     let completing = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &r, memory: &m,
       responsePasidRequired: { _ in true }
-    ) { _, _, _ in
+    ) { _ in
       serviced += 1
       return true
     }
@@ -991,9 +1026,9 @@ final class RiscvIommuTests: XCTestCase {
     let replacement = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &r, memory: &m,
       responsePasidRequired: { _ in true }
-    ) { process, _, _ in
+    ) { fault in
       serviced += 1
-      return process == 200
+      return fault.process == 200
     }
     XCTAssertFalse(replacement.capacityLimited)
     XCTAssertEqual(replacement.answeredGroups, 1)

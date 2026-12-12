@@ -795,6 +795,144 @@ final class WorkGroupTests: XCTestCase {
     }
   }
 
+  /// Worker-side scoped completion runs before its publication edge and does
+  /// not admit new work: the producer's active count remains intact inside
+  /// the body, then exactly the selected pre-counted batch is consumed and
+  /// its exact remaining count is returned with the body result.
+  func testScopedDoneRunsBodyBeforeExactCompletion() throws {
+    let fixture = try XCTUnwrap(WorkGroupFixture(initialActive: 2, maximumActive: 4))
+    var machine = WorkGroupMachine()
+
+    let result: BlockingScopedWorkDoneResult<Int> =
+      fixture.group.withDoneBlocking(count: 1, machine: &machine) {
+        XCTAssertEqual(fixture.group.snapshot().active, 2)
+        return 51
+      }
+    guard case .active(let value, remaining: let remaining) = consume result else {
+      return XCTFail("scoped worker completion did not preserve active evidence")
+    }
+    XCTAssertEqual(value, 51)
+    XCTAssertEqual(remaining, 1)
+    XCTAssertEqual(fixture.group.snapshot().active, 1)
+    XCTAssertTrue(machine.wakes.isEmpty)
+  }
+
+  /// A throwing worker still publishes completion before its error escapes.
+  /// If that completion drains the epoch, the exact waiter wake is forwarded
+  /// inside the same deferred edge rather than being stranded behind the
+  /// worker failure.
+  func testScopedDoneCompletesAndReleasesWaiterAcrossThrow() throws {
+    let fixture = try XCTUnwrap(WorkGroupFixture(capacity: 2, initialActive: 1, maximumActive: 2))
+    var machine = WorkGroupMachine()
+    guard case .queued = fixture.group.wait(thread: 9, context: 90) else {
+      return XCTFail("fixture waiter did not queue")
+    }
+
+    var bodyRuns = 0
+    do {
+      let throwing: BlockingScopedWorkDoneResult<Int> =
+        try fixture.group.withDoneBlocking(machine: &machine) { () -> Int in
+          bodyRuns += 1
+          throw ScopedWorkFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped worker completion returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedWorkFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(machine.wakes.count, 1)
+    XCTAssertEqual(machine.wakes[0].thread, 9)
+    XCTAssertEqual(machine.wakes[0].context, 90)
+    XCTAssertEqual(fixture.group.snapshot().active, 0)
+    XCTAssertEqual(fixture.group.snapshot().queued, 0)
+  }
+
+  /// Zero-count completion is statically invalid and runs no body. Underflow
+  /// is live completion evidence instead: the work ran, its result is
+  /// preserved, and the too-large batch consumes nothing rather than being
+  /// clamped into a partial completion.
+  func testScopedDoneInvalidAndUnderflowEvidenceAreExact() throws {
+    let fixture = try XCTUnwrap(WorkGroupFixture(initialActive: 1, maximumActive: 4))
+    var machine = WorkGroupMachine()
+    var bodyRuns = 0
+
+    let invalid: BlockingScopedWorkDoneResult<Int> =
+      fixture.group.withDoneBlocking(count: 0, machine: &machine) {
+        bodyRuns += 1
+        return 1
+      }
+    guard case .invalid = consume invalid else {
+      return XCTFail("zero-count worker completion was not refused upfront")
+    }
+
+    let underflow: BlockingScopedWorkDoneResult<Int> =
+      fixture.group.withDoneBlocking(count: 2, machine: &machine) {
+        bodyRuns += 1
+        return 7
+      }
+    guard case .underflow(let value) = consume underflow else {
+      return XCTFail("worker completion underflow did not carry the body result")
+    }
+    XCTAssertEqual(value, 7)
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(fixture.group.snapshot().active, 1)
+    XCTAssertTrue(machine.wakes.isEmpty)
+  }
+
+  /// The interrupt-safe worker completion scope masks only the deferred
+  /// completion edge. The body itself runs before any mask because there is
+  /// no admission edge in this pre-counted form.
+  func testScopedDoneInterruptFormMasksCompletionButNotBody() throws {
+    let fixture = try XCTUnwrap(WorkGroupFixture(initialActive: 1, maximumActive: 2))
+    var machine = WorkGroupMachine()
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 91
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    let result: BlockingScopedWorkDoneResult<Int> =
+      fixture.group.withDoneBlockingInterrupts(
+        machine: &machine, mask: mask, restore: restore
+      ) {
+        XCTAssertTrue(events.isEmpty)
+        return 6
+      }
+    guard case .inactive(let value, releases: let releases) = consume result else {
+      return XCTFail("interrupt-safe scoped worker completion did not drain")
+    }
+    XCTAssertEqual(value, 6)
+    XCTAssertEqual(releases, 0)
+    XCTAssertEqual(events, ["mask", "restore:91"])
+    XCTAssertEqual(fixture.group.snapshot().active, 0)
+  }
+
+  /// Worker-side completion composition adds no hidden retry or extra count
+  /// mutation around the body. This fixed turnover measures pre-counted work
+  /// admission outside the measured scope followed by scoped completion.
+  func testScopedDoneTurnoverBenchmarkAtFixedScale() throws {
+    let fixture = try XCTUnwrap(WorkGroupFixture(initialActive: 0, maximumActive: 1))
+    var machine = WorkGroupMachine()
+
+    measure {
+      for _ in 0..<4_000 {
+        XCTAssertEqual(fixture.group.add(), .added(active: 1))
+        let result: BlockingScopedWorkDoneResult<Int> =
+          fixture.group.withDoneBlocking(machine: &machine) { 0 }
+        guard case .inactive(let value, releases: let releases) = consume result else {
+          XCTFail("scoped worker completion turnover did not drain")
+          return
+        }
+        XCTAssertEqual(value, 0)
+        XCTAssertEqual(releases, 0)
+      }
+    }
+  }
+
   /// A scoped work item runs its body exactly once while the item is active
   /// and completes exactly that item across normal or throwing return. The
   /// active count the admission raised is therefore exactly restored before

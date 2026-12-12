@@ -397,12 +397,46 @@ public struct SvaPageRequest: Equatable {
 
 public enum SvaPageVerdict: Equatable {
   /// The request is well-formed and names a live binding; the fault service
-  /// may service it with the process's own permissions.
-  case service(process: UInt64, address: UInt64, access: SvaPagePermissions)
+  /// may service it with the process's own permissions. `device` is the
+  /// stable device-node identity of the exact lease the consent names: a
+  /// requester number is hardware topology, not the memory binding's device
+  /// identity, and a PASID of another function in the same isolation group
+  /// never silently becomes this binding's owner.
+  case service(device: UInt64, process: UInt64, address: UInt64, access: SvaPagePermissions)
   /// The PASID has no live binding in this domain.
   case noBinding
   /// The request is malformed; it is failed back to the device.
   case malformed
+}
+
+/// The exact evidence one page-request service gives the process fault
+/// service. `device` and `process` are the memory binding's stable kernel
+/// identities from the verdict, while `requester` is the hardware requester
+/// whose record raised the fault. Keeping both is deliberate: memory
+/// authentication must use the stable binding identity, while diagnostics
+/// and device-cache ownership still need the exact hardware source. The
+/// memory composition stamps the binding's page-table epoch only after
+/// authenticating `(device, pasid, process)`; the raw requester input never
+/// carries that epoch.
+public struct SvaFaultServiceRequest: Equatable, Sendable {
+  public let device: UInt64
+  public let requester: UInt32
+  public let pasid: UInt32
+  public let process: UInt64
+  public let address: UInt64
+  public let access: SvaPagePermissions
+
+  public init(
+    device: UInt64, requester: UInt32, pasid: UInt32, process: UInt64,
+    address: UInt64, access: SvaPagePermissions
+  ) {
+    self.device = device
+    self.requester = requester
+    self.pasid = pasid
+    self.process = process
+    self.address = address
+    self.access = access
+  }
 }
 
 extension SvaDomain {
@@ -412,6 +446,8 @@ extension SvaDomain {
   public func verdict(for request: SvaPageRequest) -> SvaPageVerdict {
     guard let binding = binding(forPasid: request.pasid) else { return .noBinding }
     guard case .bound = binding.phase else { return .noBinding }
-    return .service(process: binding.process, address: request.address, access: request.access)
+    return .service(
+      device: binding.consent.lease.node, process: binding.process,
+      address: request.address, access: request.access)
   }
 }

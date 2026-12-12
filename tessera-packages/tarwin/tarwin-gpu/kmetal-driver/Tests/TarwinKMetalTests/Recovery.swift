@@ -534,6 +534,258 @@ final class KMetalRecoveryTests: XCTestCase {
     }
   }
 
+  func testContextRecoveryCompositionQuarantinesOnlyTheFaultedContext() {
+    withAdapterRecoveryComposition { coordinator, adapter, contexts in
+      let operations = KMetalOperation.render
+      guard
+        let target = contexts.create(
+          process: 5, adapter: &adapter, operations: operations,
+          entitledOperations: operations),
+        let survivor = contexts.create(
+          process: 6, adapter: &adapter, operations: operations,
+          entitledOperations: operations)
+      else { return XCTFail("context creation refused") }
+      guard
+        let targetIdentity = contexts.description(
+          of: target, adapter: adapter, process: 5, requiredOperations: operations,
+          entitledOperations: operations)
+      else { return XCTFail("target description refused") }
+      let targetReport = recoveryReport(scope: .context, context: targetIdentity.context)
+
+      XCTAssertFalse(
+        KMetalContextRecoveryComposition.begin(
+          coordinator: &coordinator, contexts: &contexts, adapter: adapter,
+          context: target, report: recoveryReport(scope: .device),
+          engineIndex: 0, reconstructible: true),
+        "a device-scope fault was narrowed to one context")
+      XCTAssertFalse(
+        KMetalContextRecoveryComposition.begin(
+          coordinator: &coordinator, contexts: &contexts, adapter: adapter,
+          context: target, report: recoveryReport(scope: .context, context: 44),
+          engineIndex: 0, reconstructible: true),
+        "a report naming different context identity recovered this context")
+      XCTAssertFalse(
+        KMetalContextRecoveryComposition.begin(
+          coordinator: &coordinator, contexts: &contexts, adapter: adapter,
+          context: target,
+          report: KMetalFaultReport(
+            scope: .context, adapter: 32, context: targetIdentity.context, kind: .hang,
+            addressClass: .none, recoveryPossible: true)!,
+          engineIndex: 0, reconstructible: true),
+        "a report of another adapter recovered this adapter's context")
+      XCTAssertFalse(
+        KMetalContextRecoveryComposition.begin(
+          coordinator: &coordinator, contexts: &contexts, adapter: adapter,
+          context: target, report: targetReport,
+          engineIndex: 2, reconstructible: true),
+        "an engine outside the recovery composition started the recovery")
+      XCTAssertTrue(
+        KMetalContextRecoveryComposition.begin(
+          coordinator: &coordinator, contexts: &contexts, adapter: adapter,
+          context: target, report: targetReport,
+          engineIndex: 0, reconstructible: true))
+      XCTAssertEqual(adapter.state, .live)
+      XCTAssertTrue(coordinator.isRecovering)
+      XCTAssertEqual(coordinator.scope, .context)
+
+      XCTAssertNil(
+        contexts.resolve(
+          target, adapter: adapter, process: 5, requiredOperations: operations,
+          entitledOperations: operations),
+        "the recovered hardware context continued to admit fresh work")
+      XCTAssertNil(
+        contexts.beginUse(
+          target, adapter: adapter, process: 5, requiredOperations: operations,
+          entitledOperations: operations),
+        "a recovered context began another exact use")
+      XCTAssertNotNil(
+        contexts.resolve(
+          survivor, adapter: adapter, process: 6, requiredOperations: operations,
+          entitledOperations: operations),
+        "an unaffected context of the same live device epoch was quarantined")
+      XCTAssertNotNil(
+        contexts.create(
+          process: 7, adapter: &adapter, operations: operations,
+          entitledOperations: operations),
+        "the live device epoch stopped admitting unaffected replacement contexts")
+
+      XCTAssertNil(
+        KMetalContextRecoveryComposition.indicate(
+          coordinator: coordinator, contexts: &contexts, context: target),
+        "the indication overtook failure and drain evidence")
+      XCTAssertEqual(
+        coordinator.advance(
+          failExecution: { _, _, _ in .terminal }, drainComplete: { _ in true }),
+        .indicate)
+      XCTAssertFalse(
+        KMetalContextRecoveryComposition.reconcileIndications(
+          coordinator: &coordinator, contexts: contexts, context: target),
+        "rebind evidence overtook the explicit context indication")
+      XCTAssertNil(
+        KMetalContextRecoveryComposition.indicate(
+          coordinator: coordinator, contexts: &contexts, context: survivor),
+        "the recovery indication was delivered to an unaffected context")
+      XCTAssertEqual(
+        KMetalContextRecoveryComposition.indicate(
+          coordinator: coordinator, contexts: &contexts, context: target),
+        .reset)
+      XCTAssertNil(
+        KMetalContextRecoveryComposition.indicate(
+          coordinator: coordinator, contexts: &contexts, context: target),
+        "the same context reset indication was delivered twice")
+      XCTAssertTrue(
+        KMetalContextRecoveryComposition.reconcileIndications(
+          coordinator: &coordinator, contexts: contexts, context: target))
+      XCTAssertEqual(
+        coordinator.advance(
+          failExecution: { _, _, _ in .terminal }, drainComplete: { _ in true }),
+        .rebind)
+      XCTAssertTrue(
+        KMetalContextRecoveryComposition.finish(
+          coordinator: &coordinator, adapter: adapter))
+      XCTAssertFalse(coordinator.isRecovering)
+      XCTAssertEqual(adapter.state, .live)
+      XCTAssertEqual(adapter.epoch, 7)
+      XCTAssertNil(
+        contexts.resolve(
+          target, adapter: adapter, process: 5, requiredOperations: operations,
+          entitledOperations: operations),
+        "finishing the recovery resurrected the replaced hardware context")
+      XCTAssertNotNil(
+        contexts.resolve(
+          survivor, adapter: adapter, process: 6, requiredOperations: operations,
+          entitledOperations: operations))
+    }
+  }
+
+  func testContextRecoveryCloseBeforeIndicationSettlesTheObligation() {
+    withAdapterRecoveryComposition { coordinator, adapter, contexts in
+      let operations = KMetalOperation.render
+      guard
+        let target = contexts.create(
+          process: 5, adapter: &adapter, operations: operations,
+          entitledOperations: operations)
+      else { return XCTFail() }
+      guard
+        let targetIdentity = contexts.description(
+          of: target, adapter: adapter, process: 5, requiredOperations: operations,
+          entitledOperations: operations)
+      else { return XCTFail("target description refused") }
+      XCTAssertTrue(
+        KMetalContextRecoveryComposition.begin(
+          coordinator: &coordinator, contexts: &contexts, adapter: adapter,
+          context: target,
+          report: recoveryReport(scope: .context, context: targetIdentity.context),
+          engineIndex: 0, reconstructible: true))
+      XCTAssertEqual(
+        coordinator.advance(
+          failExecution: { _, _, _ in .terminal }, drainComplete: { _ in true }),
+        .indicate)
+      XCTAssertEqual(
+        contexts.close(target, adapter: &adapter, referencesDrained: { true }),
+        .released)
+      XCTAssertNil(
+        KMetalContextRecoveryComposition.indicate(
+          coordinator: coordinator, contexts: &contexts, context: target),
+        "a closed client was sent an indication it could not receive")
+      XCTAssertTrue(
+        KMetalContextRecoveryComposition.reconcileIndications(
+          coordinator: &coordinator, contexts: contexts, context: target),
+        "closing the client reference did not withdraw its indication obligation")
+      XCTAssertEqual(
+        coordinator.advance(
+          failExecution: { _, _, _ in .terminal }, drainComplete: { _ in true }),
+        .rebind)
+      XCTAssertTrue(
+        KMetalContextRecoveryComposition.finish(
+          coordinator: &coordinator, adapter: adapter))
+    }
+  }
+
+  func testContextRecoveryEscalationEndsTheAdapterEpochAndWidensTheTruth() {
+    withAdapterRecoveryComposition { coordinator, adapter, contexts in
+      let operations = KMetalOperation.render
+      guard
+        let target = contexts.create(
+          process: 5, adapter: &adapter, operations: operations,
+          entitledOperations: operations),
+        let survivor = contexts.create(
+          process: 6, adapter: &adapter, operations: operations,
+          entitledOperations: operations)
+      else { return XCTFail() }
+      guard
+        let targetIdentity = contexts.description(
+          of: target, adapter: adapter, process: 5, requiredOperations: operations,
+          entitledOperations: operations)
+      else { return XCTFail("target description refused") }
+      XCTAssertTrue(
+        KMetalContextRecoveryComposition.begin(
+          coordinator: &coordinator, contexts: &contexts, adapter: adapter,
+          context: target,
+          report: recoveryReport(scope: .context, context: targetIdentity.context),
+          engineIndex: 0, reconstructible: true))
+      XCTAssertEqual(
+        coordinator.advance(
+          failExecution: { _, _, _ in .terminal }, drainComplete: { _ in true }),
+        .indicate)
+      XCTAssertEqual(
+        KMetalContextRecoveryComposition.indicate(
+          coordinator: coordinator, contexts: &contexts, context: target),
+        .reset,
+        "the narrow truth was not delivered before containment failed")
+
+      XCTAssertFalse(
+        KMetalContextRecoveryComposition.escalate(
+          coordinator: &coordinator, adapter: &adapter, to: .context,
+          engineIndex: 0, reconstructible: true),
+        "escalation narrowed or repeated the same scope")
+      XCTAssertTrue(
+        KMetalContextRecoveryComposition.escalate(
+          coordinator: &coordinator, adapter: &adapter, to: .engine,
+          engineIndex: 0, reconstructible: false),
+        "containment failure could not widen the context recovery")
+      XCTAssertEqual(coordinator.scope, .engine)
+      XCTAssertEqual(coordinator.indication, .deviceLost)
+      XCTAssertEqual(adapter.state, .ending)
+      XCTAssertEqual(adapter.currentIndication, .deviceLost)
+      XCTAssertEqual(adapter.pendingIndications, 2)
+      XCTAssertNil(
+        contexts.resolve(
+          survivor, adapter: adapter, process: 6, requiredOperations: operations,
+          entitledOperations: operations),
+        "unaffected old-epoch work continued after containment widened")
+
+      XCTAssertEqual(
+        coordinator.advance(
+          failExecution: { _, _, _ in .terminal }, drainComplete: { _ in true }),
+        .indicate)
+      XCTAssertEqual(
+        KMetalAdapterRecoveryComposition.indicate(
+          coordinator: coordinator, contexts: &contexts, adapter: &adapter,
+          context: target),
+        .deviceLost,
+        "the client already told the narrow reset was not told the wider loss")
+      XCTAssertEqual(
+        KMetalAdapterRecoveryComposition.indicate(
+          coordinator: coordinator, contexts: &contexts, adapter: &adapter,
+          context: survivor),
+        .deviceLost)
+      XCTAssertTrue(
+        KMetalAdapterRecoveryComposition.reconcileIndications(
+          coordinator: &coordinator, adapter: adapter))
+      XCTAssertEqual(
+        coordinator.advance(
+          failExecution: { _, _, _ in .terminal }, drainComplete: { _ in true }),
+        .rebind)
+      guard let replacement = adapterRecoveryFacts(epoch: 8) else { return XCTFail() }
+      XCTAssertTrue(
+        KMetalAdapterRecoveryComposition.finish(
+          coordinator: &coordinator, adapter: &adapter, replacement: replacement))
+      XCTAssertEqual(adapter.state, .live)
+      XCTAssertEqual(adapter.epoch, 8)
+    }
+  }
+
   func testAdapterRecoveryCompositionOrdersEpochEndIndicationAndRebind() {
     withAdapterRecoveryComposition { coordinator, adapter, contexts in
       let operations = KMetalOperation.render
@@ -561,6 +813,16 @@ final class KMetalRecoveryTests: XCTestCase {
         "a scope narrower than the fault report ended the epoch")
       XCTAssertEqual(adapter.state, .live)
 
+      XCTAssertFalse(
+        KMetalAdapterRecoveryComposition.begin(
+          coordinator: &coordinator, adapter: &adapter, scope: .device,
+          report: KMetalFaultReport(
+            scope: .device, adapter: 32, kind: .hang, addressClass: .none,
+            recoveryPossible: true)!,
+          reconstructible: true),
+        "a report of another adapter ended this adapter's epoch")
+      XCTAssertEqual(adapter.state, .live)
+
       XCTAssertTrue(
         KMetalAdapterRecoveryComposition.begin(
           coordinator: &coordinator, adapter: &adapter, scope: .device,
@@ -574,6 +836,11 @@ final class KMetalRecoveryTests: XCTestCase {
           process: 7, adapter: &adapter, operations: operations,
           entitledOperations: operations),
         "the closing epoch admitted replacement work before recovery")
+      XCTAssertNil(
+        KMetalAdapterRecoveryComposition.indicate(
+          coordinator: coordinator, contexts: &contexts, adapter: &adapter,
+          context: first),
+        "an adapter indication overtook failure and drain evidence")
 
       XCTAssertEqual(
         coordinator.advance(
@@ -583,12 +850,20 @@ final class KMetalRecoveryTests: XCTestCase {
         KMetalAdapterRecoveryComposition.reconcileIndications(
           coordinator: &coordinator, adapter: adapter),
         "rebind evidence overtook clients still owed reset indication")
-      XCTAssertEqual(contexts.indicate(first, adapter: &adapter), .reset)
+      XCTAssertEqual(
+        KMetalAdapterRecoveryComposition.indicate(
+          coordinator: coordinator, contexts: &contexts, adapter: &adapter,
+          context: first),
+        .reset)
       XCTAssertEqual(adapter.pendingIndications, 1)
       XCTAssertFalse(
         KMetalAdapterRecoveryComposition.reconcileIndications(
           coordinator: &coordinator, adapter: adapter))
-      XCTAssertEqual(contexts.indicate(second, adapter: &adapter), .reset)
+      XCTAssertEqual(
+        KMetalAdapterRecoveryComposition.indicate(
+          coordinator: coordinator, contexts: &contexts, adapter: &adapter,
+          context: second),
+        .reset)
       XCTAssertEqual(adapter.pendingIndications, 0)
       XCTAssertTrue(
         KMetalAdapterRecoveryComposition.reconcileIndications(
@@ -650,11 +925,21 @@ final class KMetalRecoveryTests: XCTestCase {
         coordinator.advance(
           failExecution: { _, _, _ in .failed }, drainComplete: { _ in true }),
         .indicate)
-      XCTAssertEqual(contexts.indicate(first, adapter: &adapter), .deviceLost)
+      XCTAssertEqual(
+        KMetalAdapterRecoveryComposition.indicate(
+          coordinator: coordinator, contexts: &contexts, adapter: &adapter,
+          context: first),
+        .deviceLost)
       XCTAssertNil(
-        contexts.indicate(first, adapter: &adapter),
+        KMetalAdapterRecoveryComposition.indicate(
+          coordinator: coordinator, contexts: &contexts, adapter: &adapter,
+          context: first),
         "the same loss indication generation was delivered twice")
-      XCTAssertEqual(contexts.indicate(second, adapter: &adapter), .deviceLost)
+      XCTAssertEqual(
+        KMetalAdapterRecoveryComposition.indicate(
+          coordinator: coordinator, contexts: &contexts, adapter: &adapter,
+          context: second),
+        .deviceLost)
       XCTAssertTrue(
         KMetalAdapterRecoveryComposition.reconcileIndications(
           coordinator: &coordinator, adapter: adapter))
@@ -693,7 +978,11 @@ final class KMetalRecoveryTests: XCTestCase {
         coordinator.advance(
           failExecution: { _, _, _ in .failed }, drainComplete: { _ in true }),
         .indicate)
-      XCTAssertEqual(contexts.indicate(context, adapter: &adapter), .deviceLost)
+      XCTAssertEqual(
+        KMetalAdapterRecoveryComposition.indicate(
+          coordinator: coordinator, contexts: &contexts, adapter: &adapter,
+          context: context),
+        .deviceLost)
       XCTAssertTrue(
         KMetalAdapterRecoveryComposition.reconcileIndications(
           coordinator: &coordinator, adapter: adapter))
@@ -809,6 +1098,89 @@ final class KMetalRecoveryScaleBenchmarkTests: XCTestCase {
               "kmetal adapter recovery composition: \(Double(second) / Double(batch)) ns; batches \(times)")
             XCTAssertLessThanOrEqual(
               second, first * 3, "adapter recovery composition grew from \(first) to \(second) ns")
+          }
+        }
+      }
+    }
+  }
+
+  func testContextRecoveryCompositionCostDoesNotGrowWithHistory() {
+    var recoverySlots = [KMetalRecoveryExecutionSlot](
+      repeating: KMetalRecoveryExecutionSlot(), count: 8)
+    var hashHeads = [Int32](repeating: -1, count: 8)
+    var contextHeads = [Int32](repeating: -1, count: 128)
+    var engineHeads = [Int32](repeating: -1, count: 1)
+    var contextSlots = [KMetalContextSlot](repeating: KMetalContextSlot(), count: 128)
+    recoverySlots.withUnsafeMutableBufferPointer { recoverySlots in
+      hashHeads.withUnsafeMutableBufferPointer { hashHeads in
+        contextHeads.withUnsafeMutableBufferPointer { contextHeads in
+          engineHeads.withUnsafeMutableBufferPointer { engineHeads in
+            contextSlots.withUnsafeMutableBufferPointer { contextSlots in
+              guard
+                let facts = adapterRecoveryFacts(epoch: 7),
+                var coordinator = KMetalRecoveryCoordinator(
+                  slots: recoverySlots, hashHeads: hashHeads,
+                  contextHeads: contextHeads, engineHeads: engineHeads),
+                var adapter = KMetalAdapterEpoch(facts: facts),
+                var contexts = KMetalContextTable(slots: contextSlots)
+              else { return XCTFail() }
+              let operations = KMetalOperation.render
+              var times: [UInt64] = []
+              let iterations = 4_000, batch = 400
+              var start = recoveryNanoseconds()
+              for iteration in 0..<iterations {
+                let process = UInt64(5 + iteration % 8)
+                guard
+                  let context = contexts.create(
+                    process: process, adapter: &adapter,
+                    operations: operations, entitledOperations: operations),
+                  let identity = contexts.description(
+                    of: context, adapter: adapter, process: process,
+                    requiredOperations: operations, entitledOperations: operations),
+                  KMetalContextRecoveryComposition.begin(
+                    coordinator: &coordinator, contexts: &contexts, adapter: adapter,
+                    context: context,
+                    report: KMetalFaultReport(
+                      scope: .context, adapter: 31, context: identity.context, kind: .hang,
+                      addressClass: .none, recoveryPossible: true)!,
+                    engineIndex: 0, reconstructible: true)
+                else { XCTFail("begin"); return }
+                var guard_ = 0
+                while true {
+                  guard_ += 1
+                  if guard_ > 20 { XCTFail("context recovery did not converge"); return }
+                  let stage = coordinator.advance(
+                    failExecution: { _, _, _ in .terminal }, drainComplete: { _ in true })
+                  if stage == .indicate {
+                    guard
+                      KMetalContextRecoveryComposition.indicate(
+                        coordinator: coordinator, contexts: &contexts, context: context) != nil,
+                      KMetalContextRecoveryComposition.reconcileIndications(
+                        coordinator: &coordinator, contexts: contexts, context: context)
+                    else { XCTFail("indicate"); return }
+                  }
+                  if stage == .rebind { break }
+                }
+                guard
+                  KMetalContextRecoveryComposition.finish(
+                    coordinator: &coordinator, adapter: adapter),
+                  contexts.close(context, adapter: &adapter, referencesDrained: { true }) == .released
+                else { XCTFail("finish"); return }
+                if (iteration + 1) % batch == 0 {
+                  let end = recoveryNanoseconds()
+                  times.append(end - start)
+                  start = end
+                }
+              }
+              let half = times.count / 2
+              guard let first = times[1..<half].min(), let second = times[half...].min() else {
+                return XCTFail()
+              }
+              print(
+                "kmetal context recovery composition: \(Double(second) / Double(batch)) ns; batches \(times)")
+              XCTAssertLessThanOrEqual(
+                second, first * 3, "context recovery composition grew from \(first) to \(second) ns")
+            }
           }
         }
       }

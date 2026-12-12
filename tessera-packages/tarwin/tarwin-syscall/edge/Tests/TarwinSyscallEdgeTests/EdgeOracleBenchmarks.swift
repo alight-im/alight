@@ -437,3 +437,119 @@ extension EdgeOracleBenchmarks {
     XCTAssertEqual(accepted, iterations * 20)
   }
 }
+
+extension EdgeOracleBenchmarks {
+  func testChannelPortMutableEdgeBenchmark() {
+    let iterations = 300_000
+    let chain = (0..<16).map { index in
+      PortCancelOperationWireEvidence(
+        key: UInt64(index & 1), sourceObject: UInt64(100 + index),
+        operationIndex: index, serial: UInt64(200 + index),
+        attachment: UInt64(300 + index), kind: UInt32(index % 4))
+    }
+    var accepted = 0
+    reportOracleBest("channelPortMutableEdges", iterations: iterations) {
+      for index in 0..<iterations {
+        switch index % 3 {
+        case 0:
+          if assessChannelCreateWire(
+            objectSupply: .available, freeSlots: 2, secondInstallFails: false).outcome == .created
+          {
+            accepted += 1
+          }
+        case 1:
+          if case .message = assessChannelPeekWire(
+            resolution: .present, kind: .channel, readRightHeld: true,
+            queue: .message(bytes: 24, handles: 1)).outcome
+          {
+            accepted += 1
+          }
+        default:
+          if case .cancellationScheduled = assessPortCancelWire(
+            resolution: .present, kind: .port, portKoid: 70, key: 1, bucketChain: chain).outcome
+          {
+            accepted += 1
+          }
+        }
+      }
+    }
+    XCTAssertEqual(accepted, iterations * 5)
+  }
+
+  func testChannelDataPlaneMutableEdgeBenchmark() {
+    let iterations = 300_000
+    let batch: [ChannelTransferHandleEvidence] = [
+      .transferable, .transferable, .transferable, .transferable,
+    ]
+    var accepted = 0
+    reportOracleBest("channelDataPlaneMutableEdges", iterations: iterations) {
+      for index in 0..<iterations {
+        switch index % 2 {
+        case 0:
+          if assessChannelWriteDataWire(
+            preflight: .present, capture: .captured, locked: .present,
+            batch: batch, queue: .writable).outcome == .enqueued
+          {
+            accepted += 1
+          }
+        default:
+          if case .dequeued = assessChannelReadDataWire(
+            preflight: .present, output: .pinned, locked: .present,
+            queue: .message(bytes: 128, handles: 4),
+            byteCapacity: 65_536, handleCapacity: 64, freeSlots: 8).outcome
+          {
+            accepted += 1
+          }
+        }
+      }
+    }
+    XCTAssertEqual(accepted, iterations * 5)
+  }
+
+  func testPortWaitPostMutableEdgeBenchmark() {
+    let iterations = 300_000
+    var accepted = 0
+    reportOracleBest("portWaitPostMutableEdges", iterations: iterations) {
+      for index in 0..<iterations {
+        switch index % 2 {
+        case 0:
+          if case .dequeued = assessPortWaitEdgeWire(
+            preflight: .present, output: .pinned, locked: .present,
+            pinMatch: .samePort, ring: .ringless, available: 2,
+            deadline: .open, enrollment: .enrolled).outcome
+          {
+            accepted += 1
+          }
+        default:
+          if assessPortPostEdgeWire(
+            preflight: .present, capture: .captured, locked: .present,
+            capacity: .room).outcome == .posted
+          {
+            accepted += 1
+          }
+        }
+      }
+    }
+    XCTAssertEqual(accepted, iterations * 5)
+  }
+
+  func testChannelCallSubmissionEdgeBenchmark() {
+    let iterations = 300_000
+    var accepted = 0
+    reportOracleBest("channelCallSubmissionEdges", iterations: iterations) {
+      for index in 0..<iterations {
+        if assessChannelCallSubmissionWire(
+          channelPreflight: .present, portPreflight: .present,
+          wireValid: true, portLocked: .present, channelLocked: .present,
+          header: .valid(transaction: UInt64(index & 0xffff) + 1),
+          storage: .reserved, deadline: .open, transaction: .fresh,
+          endCapacity: .reserved, completionPair: .paired,
+          write: .accepted).outcome == .taken
+        {
+          accepted += 1
+        }
+      }
+    }
+    XCTAssertEqual(accepted, iterations * 5)
+  }
+}

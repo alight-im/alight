@@ -207,6 +207,17 @@ public struct KMetalContextSlot {
   internal var requiredFeatures: UInt64 = 0
   internal var enrollment: UInt64 = 0
   internal var indicatedNotice: UInt64 = 0
+  /// A context-scope recovery has permanently stopped admission into this
+  /// hardware context while the device epoch continues. The client reference
+  /// may remain open for its explicit indication and exact drains, but no
+  /// fresh resolution may treat the replaced hardware context as live.
+  internal var recoveryAdmissionStopped = false
+  /// The indication the open client is owed for that context-scope recovery.
+  /// Context replacement is `.reset`: the device epoch and other contexts
+  /// survive even when this hardware context's state could not be rebuilt.
+  internal var recoveryIndication: KMetalEpochIndication?
+  /// Whether the open client was told the current context-scope recovery.
+  internal var recoveryIndicationDelivered = false
   /// Driver objects, translations, execution references and other exact
   /// uses that must drain before this slot can be reused.
   internal var uses: UInt32 = 0
@@ -316,6 +327,9 @@ public struct KMetalContextTable: ~Copyable {
     slots[index].requiredFeatures = requiredFeatures
     slots[index].enrollment = enrollment.enrollment
     slots[index].indicatedNotice = enrollment.notice
+    slots[index].recoveryAdmissionStopped = false
+    slots[index].recoveryIndication = nil
+    slots[index].recoveryIndicationDelivered = false
     slots[index].uses = 0
     count += 1
     return KMetalDriverContext(
@@ -334,7 +348,7 @@ public struct KMetalContextTable: ~Copyable {
       let index = unpack(context)
     else { return nil }
     let slot = slots[index]
-    guard !slot.closed, slot.enrolled,
+    guard !slot.closed, slot.enrolled, !slot.recoveryAdmissionStopped,
       adapter.admits(enrollment: slot.enrollment, epoch: slot.epoch),
       slot.adapter == adapter.adapter, slot.device == adapter.device,
       slot.process == process,
@@ -426,6 +440,59 @@ public struct KMetalContextTable: ~Copyable {
   public func inUse(_ context: KMetalDriverContext) -> Bool {
     guard let index = unpack(context) else { return false }
     return slots[index].uses != 0
+  }
+
+  /// The table index of `context` when it is a live, unrecovered context of
+  /// `adapter`'s current epoch. Recovery admission uses identity rather than
+  /// operation authority: stopping a faulted hardware context must never
+  /// depend on the client still holding the entitlement needed to create it.
+  internal func liveRecoveryIndex(
+    _ context: KMetalDriverContext, adapter: borrowing KMetalAdapterEpoch
+  ) -> Int? {
+    guard let index = unpack(context) else { return nil }
+    let slot = slots[index]
+    guard slot.enrolled, !slot.closed, !slot.recoveryAdmissionStopped,
+      slot.adapter == adapter.adapter, slot.device == adapter.device,
+      adapter.admits(enrollment: slot.enrollment, epoch: slot.epoch)
+    else { return nil }
+    return index
+  }
+
+  /// Permanently stop fresh work resolution for a context being recovered.
+  /// The slot remains open for indication, close and drain accounting. This
+  /// is deliberately not close: closing is the client's reference lifetime,
+  /// while recovery is the hardware context's terminal admission state.
+  internal mutating func beginRecovery(at index: Int) {
+    slots[index].recoveryAdmissionStopped = true
+    slots[index].recoveryIndication = .reset
+    slots[index].recoveryIndicationDelivered = false
+  }
+
+  /// Deliver the context-scope recovery indication to the still-open client,
+  /// exactly once for this context generation. Unlike adapter-loss delivery
+  /// this does not use the adapter epoch's indication count, because the
+  /// device epoch remains live for every unaffected context.
+  internal mutating func indicateRecovery(
+    _ context: KMetalDriverContext
+  ) -> KMetalEpochIndication? {
+    guard let index = unpack(context), slots[index].recoveryAdmissionStopped,
+      !slots[index].closed, !slots[index].recoveryIndicationDelivered,
+      let indication = slots[index].recoveryIndication
+    else { return nil }
+    slots[index].recoveryIndicationDelivered = true
+    return indication
+  }
+
+  /// Whether the indication obligation of the recovered context named by
+  /// `context` is settled. A live unrecovered context is not evidence either
+  /// way and answers false; a recovered open context is settled by delivery
+  /// or by its client reference closing first, while a fully released slot
+  /// can no longer receive anything and is settled. The caller supplies the
+  /// same serialized ticket it admitted to the recovery.
+  internal func recoveryIndicationSettled(_ context: KMetalDriverContext) -> Bool {
+    guard let index = unpack(context) else { return true }
+    guard slots[index].recoveryAdmissionStopped else { return false }
+    return slots[index].closed || slots[index].recoveryIndicationDelivered
   }
 
   /// Deliver the epoch's current reset or loss indication to one still-open

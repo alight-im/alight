@@ -17,6 +17,21 @@ public enum HostedBlockingScopedPermitResult<R: ~Copyable>: ~Copyable {
   case unbound
 }
 
+/// Result of a scoped current-thread semaphore-permit consumption section.
+/// `.acquired` means the bound identity consumed exactly one permit and the
+/// body ran once without that unit being published back. The admission cases
+/// preserve the primitive's evidence, while `.unbound` means the calling
+/// host thread owned no machine binding and neither primitive state nor the
+/// body was touched.
+public enum HostedBlockingScopedSemaphoreWaitResult<R: ~Copyable>: ~Copyable {
+  case acquired(R)
+  case timeout
+  case cancelled
+  case full
+  case invalid
+  case unbound
+}
+
 /// Result of a scoped current-thread reusable-barrier arrival section.
 /// `.released`, `.timeout`, `.cancelled` and `.full` preserve the advanced
 /// composition's exact evidence together with the body result. `.invalid`
@@ -156,6 +171,61 @@ extension HostedSemaphore {
       mask: mask, restore: restore, body)
     {
     case .completed(let value): return .completed(value)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Complete one blocking permit-consumption wait through the calling
+  /// thread's machine binding and run `body` once only after exact
+  /// acquisition. The identity is resolved once at entry; timeout,
+  /// cancellation, capacity and invalid evidence run no body, while
+  /// `.unbound` touches neither the semaphore nor the body. The acquired unit
+  /// is deliberately not published back: this is the consumption form for
+  /// producer-supplied work or resource units.
+  public func withWaitCurrentThreadBlocking<R: ~Copyable>(
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedSemaphoreWaitResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try semaphore.withWaitBlocking(
+      thread: thread, context: context, pause: pause,
+      deadline: deadline, machine: &boundary, body)
+    {
+    case .acquired(let value): return .acquired(value)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withWaitCurrentThreadBlocking`. The exact
+  /// mask/restore pair remains scoped to primitive count-gate sections;
+  /// neither host parking nor the body is interrupt-masked.
+  public func withWaitCurrentThreadBlockingInterrupts<R: ~Copyable>(
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedSemaphoreWaitResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try semaphore.withWaitBlockingInterrupts(
+      thread: thread, context: context, pause: pause,
+      deadline: deadline, machine: &boundary,
+      mask: mask, restore: restore, body)
+    {
+    case .acquired(let value): return .acquired(value)
     case .timeout: return .timeout
     case .cancelled: return .cancelled
     case .full: return .full

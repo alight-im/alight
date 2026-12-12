@@ -22,6 +22,153 @@ private func portRingDescriptor(
 }
 
 final class ChannelPortEdgeTests: XCTestCase {
+  func testChannelCreateObjectExhaustionPrecedesHandleCapacity() {
+    let plan = assessChannelCreateWire(
+      objectSupply: .exhausted, freeSlots: 0, secondInstallFails: false)
+    XCTAssertEqual(plan.outcome, .refused(.outOfMemory))
+    XCTAssertEqual(plan.steps, [.createEndpointPair])
+    XCTAssertEqual(plan.ownership, .noPersistentOwnership)
+  }
+
+  func testChannelCreateCapacityIsExactlyTwoEndpoints() {
+    let short = assessChannelCreateWire(
+      objectSupply: .available, freeSlots: 1, secondInstallFails: false)
+    XCTAssertEqual(short.outcome, .refused(.tooManyHandles))
+    XCTAssertEqual(short.steps, [.createEndpointPair, .measureTableCapacity])
+    XCTAssertEqual(short.ownership, .unpublishedPairRetired)
+
+    let exact = assessChannelCreateWire(
+      objectSupply: .available, freeSlots: 2, secondInstallFails: false)
+    XCTAssertEqual(exact.outcome, .created)
+    XCTAssertEqual(
+      exact.steps, [.createEndpointPair, .measureTableCapacity, .publishEndpoints])
+    XCTAssertEqual(exact.ownership, .publishedAtomically)
+  }
+
+  func testChannelCreateSecondInstallFailureRollsBackWholePair() {
+    let plan = assessChannelCreateWire(
+      objectSupply: .available, freeSlots: 2, secondInstallFails: true)
+    XCTAssertEqual(plan.outcome, .refused(.tooManyHandles))
+    XCTAssertEqual(plan.ownership, .rolledBackTotally)
+    XCTAssertEqual(
+      plan.steps, [.createEndpointPair, .measureTableCapacity, .publishEndpoints])
+  }
+
+  func testChannelPeekHandleTypeAndRightOrdering() {
+    let queue = ChannelPeekQueueEvidence.message(bytes: 24, handles: 1)
+    let missing = assessChannelPeekWire(
+      resolution: .missing, kind: .otherKind, readRightHeld: false, queue: queue)
+    XCTAssertEqual(missing.outcome, .refused(.invalidHandle))
+    XCTAssertEqual(missing.steps, [.resolveHandle])
+
+    let wrongKind = assessChannelPeekWire(
+      resolution: .present, kind: .otherKind, readRightHeld: false, queue: queue)
+    XCTAssertEqual(wrongKind.outcome, .refused(.wrongType))
+    XCTAssertEqual(wrongKind.steps, [.resolveHandle, .checkObjectKind])
+
+    let denied = assessChannelPeekWire(
+      resolution: .present, kind: .channel, readRightHeld: false, queue: queue)
+    XCTAssertEqual(denied.outcome, .refused(.accessDenied))
+    XCTAssertEqual(denied.steps, [.resolveHandle, .checkObjectKind, .checkReadRight])
+  }
+
+  func testChannelPeekReportsHeadDimensionsWithoutDequeuing() {
+    let plan = assessChannelPeekWire(
+      resolution: .present, kind: .channel, readRightHeld: true,
+      queue: .message(bytes: 65_536, handles: 64))
+    XCTAssertEqual(plan.outcome, .message(bytes: 65_536, handles: 64))
+    XCTAssertEqual(
+      plan.steps,
+      [.resolveHandle, .checkObjectKind, .checkReadRight, .inspectHeadWithoutDequeuing])
+  }
+
+  func testChannelPeekDistinguishesEmptyOpenFromEmptyClosed() {
+    let open = assessChannelPeekWire(
+      resolution: .present, kind: .channel, readRightHeld: true, queue: .emptyOpen)
+    XCTAssertEqual(open.outcome, .refused(.shouldWait))
+    let closed = assessChannelPeekWire(
+      resolution: .present, kind: .channel, readRightHeld: true, queue: .emptyClosed)
+    XCTAssertEqual(closed.outcome, .refused(.peerClosed))
+  }
+
+  func testPortCancelResolutionPrecedesBucketInspection() {
+    let chain = [
+      PortCancelOperationWireEvidence(
+        key: 7, sourceObject: 40, operationIndex: 5, serial: 90,
+        attachment: 400, kind: 1)
+    ]
+    let missing = assessPortCancelWire(
+      resolution: .missing, kind: .otherKind, portKoid: 70, key: 7, bucketChain: chain)
+    XCTAssertEqual(missing.outcome, .refused(.invalidHandle))
+    XCTAssertEqual(missing.steps, [.resolveHandle])
+    XCTAssertEqual(missing.scheduled, [])
+
+    let wrongKind = assessPortCancelWire(
+      resolution: .present, kind: .otherKind, portKoid: 70, key: 7, bucketChain: chain)
+    XCTAssertEqual(wrongKind.outcome, .refused(.wrongType))
+    XCTAssertEqual(wrongKind.steps, [.resolveHandle, .checkObjectKind])
+    XCTAssertEqual(wrongKind.scheduled, [])
+  }
+
+  func testPortCancelClaimsExactKeyMatchesInChainOrder() {
+    let chain = [
+      PortCancelOperationWireEvidence(
+        key: 7, sourceObject: 40, operationIndex: 5, serial: 90,
+        attachment: 400, kind: 1),
+      PortCancelOperationWireEvidence(
+        key: 8, sourceObject: 41, operationIndex: 6, serial: 91,
+        attachment: 401, kind: 2),
+      PortCancelOperationWireEvidence(
+        key: 8, sourceObject: 42, operationIndex: 7, serial: 92,
+        attachment: 402, kind: 3),
+      PortCancelOperationWireEvidence(
+        key: 9, sourceObject: 43, operationIndex: 8, serial: 93,
+        attachment: 403, kind: 4),
+      PortCancelOperationWireEvidence(
+        key: 7, sourceObject: 44, operationIndex: 9, serial: 94,
+        attachment: 404, kind: 5),
+    ]
+    let plan = assessPortCancelWire(
+      resolution: .present, kind: .port, portKoid: 70, key: 7, bucketChain: chain)
+    XCTAssertEqual(plan.outcome, .cancellationScheduled(count: 2))
+    XCTAssertEqual(
+      plan.steps,
+      [
+        .resolveHandle, .checkObjectKind, .selectKeyBucket,
+        .withdrawMatchingPendingOperations, .scheduleBackendCancellations,
+      ])
+    XCTAssertEqual(
+      plan.scheduled,
+      [
+        PortCancelSchedulingEvidence(
+          chainIndex: 0, portKoid: 70, sourceObject: 40, operationIndex: 5, serial: 90,
+          attachment: 400, kind: 1),
+        PortCancelSchedulingEvidence(
+          chainIndex: 4, portKoid: 70, sourceObject: 44, operationIndex: 9, serial: 94,
+          attachment: 404, kind: 5),
+      ])
+  }
+
+  func testPortCancelZeroKeyIsValidAndRepeatedClaimSchedulesNothing() {
+    let collidingOnly = [
+      PortCancelOperationWireEvidence(
+        key: 1, sourceObject: 41, operationIndex: 6, serial: 91,
+        attachment: 401, kind: 2)
+    ]
+    let zero = assessPortCancelWire(
+      resolution: .present, kind: .port, portKoid: 70, key: 0, bucketChain: collidingOnly)
+    XCTAssertEqual(zero.outcome, .cancellationScheduled(count: 0))
+    XCTAssertEqual(zero.scheduled, [])
+
+    // A first claim unlinks its entries as it marks them cancelling, so the
+    // bucket chain a repeated cancellation consumes no longer contains them.
+    let repeated = assessPortCancelWire(
+      resolution: .present, kind: .port, portKoid: 70, key: 7, bucketChain: [])
+    XCTAssertEqual(repeated.outcome, .cancellationScheduled(count: 0))
+    XCTAssertEqual(repeated.scheduled, [])
+    XCTAssertEqual(repeated.steps.last, .scheduleBackendCancellations)
+  }
+
   func testChannelWriteWireDimensionsAndSpans() {
     let user: Range<UInt64> = 0x1000..<0x20000
     XCTAssertEqual(

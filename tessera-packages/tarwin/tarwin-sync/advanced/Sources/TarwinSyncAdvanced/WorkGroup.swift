@@ -149,6 +149,21 @@ public enum BlockingScopedWorkBatchResult<R: ~Copyable>: ~Copyable {
   case invalid
 }
 
+/// Result of a scoped completion publication for work already counted by a
+/// producer. The body runs before the completion edge, so even exact
+/// underflow refusal carries the body result: the work happened even though
+/// the active count no longer contained the units it was required to finish.
+/// `.active` and `.inactive` preserve the primitive's exact remaining-count
+/// or FIFO-release evidence beside that result. `.invalid` is upfront refusal
+/// of a zero count and runs no body because batch validity does not depend
+/// on the body.
+public enum BlockingScopedWorkDoneResult<R: ~Copyable>: ~Copyable {
+  case active(R, remaining: UInt64)
+  case inactive(R, releases: UInt32)
+  case underflow(R)
+  case invalid
+}
+
 /// Fixed-storage dynamically counted work-completion group.
 ///
 /// A work group is the reusable fan-in edge neither a countdown latch nor a
@@ -573,6 +588,88 @@ public struct KernelWorkGroup: ~Copyable {
       count: count,
       mask: mask, restore: restore,
       release: { machine.wakeWait($0) })
+  }
+
+  /// Run `body` as the execution of `count` work items already counted by a
+  /// producer, then publish exactly that batch of completions before the
+  /// result or error escapes, including when the body throws. A zero count is
+  /// invalid input known before the body starts, so it is refused upfront and
+  /// runs no body. Active-count underflow cannot be exact upfront because the
+  /// count is live shared state; when the completion edge reports it, the
+  /// body result is preserved as work-performed refusal evidence and no
+  /// partial completion occurs. An invalid answer after the nonzero upfront
+  /// proof is primitive corruption rather than body evidence and traps.
+  ///
+  /// This is intentionally different from `withActiveWorkBlocking`: no item
+  /// is admitted here. It is the worker-side completion scope for units whose
+  /// producer already increased the active count before queueing or otherwise
+  /// transferring the work. When the deferred completion drains the group,
+  /// every exact FIFO waiter release reaches the scheduler machine inside the
+  /// completion edge.
+  @_semantics("tarwin.context.any")
+  public borrowing func withDoneBlocking<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    count: UInt32 = 1,
+    pause: () -> Void = {},
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedWorkDoneResult<R> {
+    guard count != 0 else { return .invalid }
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = doneBlocking(count: count, pause: pause, machine: &machine)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+    switch doneBlocking(count: count, pause: pause, machine: &machine) {
+    case .active(let remaining):
+      return .active(value, remaining: remaining)
+    case .inactive(let releases):
+      return .inactive(value, releases: releases)
+    case .underflow:
+      return .underflow(value)
+    case .invalid:
+      preconditionFailure("scoped work completion invalidated a nonzero count")
+    }
+  }
+
+  /// Interrupt-safe form of `withDoneBlocking`. One mask/restore pair covers
+  /// the deferred activity-gate completion and its bounded FIFO release
+  /// forwarding; the arbitrary worker body is never architecture-masked.
+  @_semantics("tarwin.context.any")
+  public borrowing func withDoneBlockingInterrupts<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    count: UInt32 = 1,
+    pause: () -> Void = {},
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedWorkDoneResult<R> {
+    guard count != 0 else { return .invalid }
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = doneBlockingInterrupts(
+          count: count, pause: pause, machine: &machine,
+          mask: mask, restore: restore)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+    switch doneBlockingInterrupts(
+      count: count, pause: pause, machine: &machine,
+      mask: mask, restore: restore)
+    {
+    case .active(let remaining):
+      return .active(value, remaining: remaining)
+    case .inactive(let releases):
+      return .inactive(value, releases: releases)
+    case .underflow:
+      return .underflow(value)
+    case .invalid:
+      preconditionFailure("scoped work completion invalidated a nonzero count")
+    }
   }
 
   /// Run `body` as exactly one active work item and complete that item

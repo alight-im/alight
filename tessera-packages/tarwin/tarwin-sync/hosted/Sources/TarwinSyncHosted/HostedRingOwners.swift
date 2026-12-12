@@ -39,6 +39,29 @@ public enum HostedRingCurrentDequeueBatchResult: Equatable, Sendable {
   case unbound
 }
 
+/// Result of a scoped producer single-word section through the calling host
+/// thread's bound singular role. `.enqueued` and `.full` preserve the
+/// advanced composition's exact body/outcome pairing; `.unbound` means the
+/// thread does not own the role and neither the body nor ring state was
+/// touched.
+public enum HostedRingScopedPublicationResult<R: ~Copyable>: ~Copyable {
+  case enqueued(R)
+  case full(R)
+  case unbound
+}
+
+/// Result of a scoped consumer single-word section through the calling host
+/// thread's bound singular role. `.value` preserves the advanced
+/// composition's exact body/word pairing after the removal edge; `.empty`
+/// is the primitive's exact empty edge and runs no body; `.unbound` means
+/// the thread does not own the role and neither the body nor ring state was
+/// touched.
+public enum HostedRingScopedConsumptionResult<R: ~Copyable>: ~Copyable {
+  case value(R, word: UInt64)
+  case empty
+  case unbound
+}
+
 /// Result of a scoped producer batch through the calling host thread's
 /// bound singular role. `.published` preserves the advanced composition's
 /// exact body/report pairing; `.unbound` means the thread does not own the
@@ -379,6 +402,47 @@ public final class HostedSpscWordRing: @unchecked Sendable {
     return .report(ring.dequeueBatch(into: output))
   }
 
+  /// Run `body` as the producer-side work whose end publishes `word`,
+  /// through the calling thread's bound singular producer role. Role proof
+  /// happens once at entry, then scoped use-depth keeps that role bound until
+  /// the body and deferred publication edge have completed; an unbind
+  /// attempted inside the body fails instead of opening a second-producer
+  /// window. `.unbound` runs neither body nor publication. Normal or throwing
+  /// body exit performs the advanced scope's unchanged exactly-one edge.
+  public func withPublicationCurrentThread<R: ~Copyable>(
+    _ word: UInt64,
+    _ body: () throws -> R
+  ) rethrows -> HostedRingScopedPublicationResult<R> {
+    let host = hostedRingCurrentHostThreadKey()
+    guard beginScopedProducerUse(host: host) else { return .unbound }
+    defer { endScopedProducerUse(host: host) }
+    switch try ring.withPublication(word, body) {
+    case .enqueued(let value):
+      return .enqueued(value)
+    case .full(let value):
+      return .full(value)
+    }
+  }
+
+  /// Consume one word through the calling thread's bound singular consumer
+  /// role and run `body` once with it as input. Scoped use-depth keeps the
+  /// role bound through removal and body; an unbind attempted inside the
+  /// body fails. `.unbound` runs neither removal nor body, while `.empty` is
+  /// the advanced scope's exact empty edge and also runs no body.
+  public func withConsumptionCurrentThread<R: ~Copyable>(
+    _ body: (UInt64) throws -> R
+  ) rethrows -> HostedRingScopedConsumptionResult<R> {
+    let host = hostedRingCurrentHostThreadKey()
+    guard beginScopedConsumerUse(host: host) else { return .unbound }
+    defer { endScopedConsumerUse(host: host) }
+    switch try ring.withConsumption(body) {
+    case .value(let value, word: let word):
+      return .value(value, word: word)
+    case .empty:
+      return .empty
+    }
+  }
+
   /// Run `body` as the producer-side work whose end publishes `input`,
   /// through the calling thread's bound singular producer role. Role proof
   /// happens once at entry, then a scoped use-depth keeps that role bound
@@ -554,6 +618,27 @@ public final class HostedMpscWordRing: @unchecked Sendable {
   ) -> HostedRingCurrentDequeueBatchResult {
     guard currentThreadIsConsumer() else { return .unbound }
     return .report(ring.dequeueBatch(into: output))
+  }
+
+  /// Consume one word through the calling thread's bound singular consumer
+  /// role and run `body` once with it as input. Scoped use-depth keeps the
+  /// role bound through removal and body; an unbind attempted inside the body
+  /// fails. `.unbound` runs neither removal nor body, while `.empty` is the
+  /// advanced scope's exact empty edge and also runs no body. Publication
+  /// remains deliberately unbound because the MPSC protocol admits any number
+  /// of producers; only the position-writing consumer role is machine-checked.
+  public func withConsumptionCurrentThread<R: ~Copyable>(
+    _ body: (UInt64) throws -> R
+  ) rethrows -> HostedRingScopedConsumptionResult<R> {
+    let host = hostedRingCurrentHostThreadKey()
+    guard beginScopedConsumerUse(host: host) else { return .unbound }
+    defer { endScopedConsumerUse(host: host) }
+    switch try ring.withConsumption(body) {
+    case .value(let value, word: let word):
+      return .value(value, word: word)
+    case .empty:
+      return .empty
+    }
   }
 
   /// Consume one batch through the calling thread's bound singular consumer

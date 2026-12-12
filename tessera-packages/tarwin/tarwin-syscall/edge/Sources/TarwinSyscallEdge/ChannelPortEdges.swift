@@ -1,10 +1,13 @@
 import TarwinSyscallExact
 
-/// Exact wire edges of the channel, service and completion-port calls. These
-/// validators describe only operands carried by the trap: message dimensions,
-/// array alignment, copied fixed records and user-memory extents. Handle
-/// existence, type, rights, queue occupancy, ring ownership, cancellation
-/// state and backend object bounds remain production-kernel evidence.
+/// Exact wire edges of the channel, service and completion-port calls. The
+/// fixed-shape validators describe operands carried by the trap: message
+/// dimensions, array alignment, copied fixed records and user-memory extents.
+/// The creation, peek and cancellation plans independently compose that wire
+/// with mutable object evidence: handle existence, type and rights, queue
+/// occupancy, fixed-pool capacity, publication rollback, cancellation state
+/// and backend cancellation ownership. The internals that produce those facts
+/// remain production-kernel evidence.
 
 private enum WireSpan {
   case valid(Range<UInt64>)
@@ -36,6 +39,200 @@ private func ipcWireUInt64(_ bytes: UnsafeRawBufferPointer, at offset: Int) -> U
     unsafe value |= UInt64(bytes[offset + index]) << UInt64(index * 8)
   }
   return value
+}
+
+// MARK: - Channel.create
+
+/// Whether the fixed channel-object owner can construct a complete pair for
+/// this call after its bounded reclamation rule. This is kernel capacity
+/// evidence, not user input: the call itself is nullary and cannot influence
+/// the fixed pool or koid supply. How retired slots pass their read epoch is
+/// object-space implementation evidence; the syscall edge consumes only
+/// whether a complete pair is available at its creation edge.
+public enum ChannelCreateObjectSupply: Equatable, Sendable {
+  case available
+  case exhausted
+}
+
+/// The externally visible outcome of `Channel.create`.
+public enum ChannelCreateWireOutcome: Equatable, Sendable {
+  /// Two distinct nonzero endpoint handles were installed atomically. The
+  /// oracle does not invent handle names; generation is handle-table
+  /// implementation evidence.
+  case created
+  case refused(SyscallErrorCode)
+}
+
+/// The ordered edges of one nullary channel-pair creation.
+public enum ChannelCreateWireStep: Equatable, Sendable {
+  /// Construct two distinct Channel-kind object ends in one owner job, with their
+  /// fixed object and queue storage claimed before either koid can be
+  /// published. Exhaustion is OutOfMemory and precedes handle-table evidence.
+  case createEndpointPair
+  /// The caller's table must prove that two unused slots exist before any
+  /// endpoint installation. This is TooManyHandles, not a charge against one
+  /// endpoint followed by discovery of the other half's failure.
+  case measureTableCapacity
+  /// Both endpoint publications occur under one table serialization. If
+  /// the second installation cannot complete, the first is withdrawn inside
+  /// the same edge as unpublished reservation state, never as a visible
+  /// user close, and neither endpoint survives merely because creation had
+  /// minted a koid.
+  case publishEndpoints
+}
+
+/// The ownership edge reached by channel-pair creation.
+public enum ChannelCreateOwnershipEdge: Equatable, Sendable {
+  /// No endpoint object or handle publication came into existence.
+  case noPersistentOwnership
+  /// Object construction succeeded but no handle was installed; both
+  /// creator references and their fixed registration were retired without a
+  /// user-visible endpoint.
+  case unpublishedPairRetired
+  /// The second installation failed after the first; the first name was
+  /// withdrawn and both endpoints were retired in the same total rollback.
+  case rolledBackTotally
+  /// Both handles exist and the creator references have been released
+  /// exactly once, leaving the installed capabilities as the endpoints'
+  /// user ownership.
+  case publishedAtomically
+}
+
+public struct ChannelCreateWirePlan: Equatable, Sendable {
+  public var outcome: ChannelCreateWireOutcome
+  public var steps: [ChannelCreateWireStep]
+  public var ownership: ChannelCreateOwnershipEdge
+
+  public init(
+    outcome: ChannelCreateWireOutcome, steps: [ChannelCreateWireStep],
+    ownership: ChannelCreateOwnershipEdge
+  ) {
+    self.outcome = outcome
+    self.steps = steps
+    self.ownership = ownership
+  }
+}
+
+/// Evaluate `Channel.create`'s object and publication edges. The generated
+/// ABI gives the call zero argument words, so unused trap registers are not
+/// input and there is no scalar malformed-wire case. `secondInstallFails`
+/// models the capacity proof being defeated inside publication; it is kept
+/// distinct from the preflight because exact rollback is the contract even
+/// for an impossible-in-normal-operation table failure.
+public func assessChannelCreateWire(
+  objectSupply: ChannelCreateObjectSupply,
+  freeSlots: UInt64,
+  secondInstallFails: Bool
+) -> ChannelCreateWirePlan {
+  var steps: [ChannelCreateWireStep] = [.createEndpointPair]
+  guard objectSupply == .available else {
+    return ChannelCreateWirePlan(
+      outcome: .refused(.outOfMemory), steps: steps, ownership: .noPersistentOwnership)
+  }
+
+  steps.append(.measureTableCapacity)
+  guard freeSlots >= 2 else {
+    return ChannelCreateWirePlan(
+      outcome: .refused(.tooManyHandles), steps: steps, ownership: .unpublishedPairRetired)
+  }
+
+  steps.append(.publishEndpoints)
+  if secondInstallFails {
+    return ChannelCreateWirePlan(
+      outcome: .refused(.tooManyHandles), steps: steps, ownership: .rolledBackTotally)
+  }
+  return ChannelCreateWirePlan(
+    outcome: .created, steps: steps, ownership: .publishedAtomically)
+}
+
+// MARK: - Channel.peek
+
+/// What the caller-visible publication of a `Channel.peek` handle proved.
+public enum ChannelPeekHandleEvidence: Equatable, Sendable {
+  case missing
+  case present
+}
+
+/// What the pinned object's kind proved. Channel operations are typed
+/// before their rights, so a foreign object is WrongType even when the
+/// handle also lacks Read.
+public enum ChannelPeekKindEvidence: Equatable, Sendable {
+  case channel
+  case otherKind
+}
+
+/// The incoming-queue state of the exact endpoint after capability
+/// resolution. Dimensions are implementation evidence already admitted by
+/// Channel.write; they are not revalidated as trap input.
+public enum ChannelPeekQueueEvidence: Equatable, Sendable {
+  case message(bytes: UInt64, handles: UInt64)
+  case emptyOpen
+  case emptyClosed
+}
+
+/// The externally visible outcome of `Channel.peek`.
+public enum ChannelPeekWireOutcome: Equatable, Sendable {
+  /// The head message's exact byte and handle dimensions. The message
+  /// remains queued: a peek has no dequeue, handle-installation or payload
+  /// copy edge regardless of its result.
+  case message(bytes: UInt64, handles: UInt64)
+  case refused(SyscallErrorCode)
+}
+
+/// The ordered evidence edges of one `Channel.peek` call.
+public enum ChannelPeekWireStep: Equatable, Sendable {
+  /// The exact handle publication must exist.
+  case resolveHandle
+  /// The object must be a channel end before its rights are examined.
+  case checkObjectKind
+  /// Peek is the read side of the channel transport and requires Read.
+  case checkReadRight
+  /// Inspect only the endpoint's incoming head. Empty open and empty closed
+  /// queues are distinct ShouldWait and PeerClosed outcomes.
+  case inspectHeadWithoutDequeuing
+}
+
+public struct ChannelPeekWirePlan: Equatable, Sendable {
+  public var outcome: ChannelPeekWireOutcome
+  public var steps: [ChannelPeekWireStep]
+
+  public init(outcome: ChannelPeekWireOutcome, steps: [ChannelPeekWireStep]) {
+    self.outcome = outcome
+    self.steps = steps
+  }
+}
+
+/// Evaluate `Channel.peek`. There is one scalar argument, the handle name;
+/// it contains no user-memory span or count to validate. Handle existence,
+/// object type and Read authority are consumed in section 9.3.2's order
+/// before queue state is inspected.
+public func assessChannelPeekWire(
+  resolution: ChannelPeekHandleEvidence,
+  kind: ChannelPeekKindEvidence,
+  readRightHeld: Bool,
+  queue: ChannelPeekQueueEvidence
+) -> ChannelPeekWirePlan {
+  var steps: [ChannelPeekWireStep] = [.resolveHandle]
+  guard resolution == .present else {
+    return ChannelPeekWirePlan(outcome: .refused(.invalidHandle), steps: steps)
+  }
+  steps.append(.checkObjectKind)
+  guard kind == .channel else {
+    return ChannelPeekWirePlan(outcome: .refused(.wrongType), steps: steps)
+  }
+  steps.append(.checkReadRight)
+  guard readRightHeld else {
+    return ChannelPeekWirePlan(outcome: .refused(.accessDenied), steps: steps)
+  }
+  steps.append(.inspectHeadWithoutDequeuing)
+  switch queue {
+  case .message(let bytes, let handles):
+    return ChannelPeekWirePlan(outcome: .message(bytes: bytes, handles: handles), steps: steps)
+  case .emptyOpen:
+    return ChannelPeekWirePlan(outcome: .refused(.shouldWait), steps: steps)
+  case .emptyClosed:
+    return ChannelPeekWirePlan(outcome: .refused(.peerClosed), steps: steps)
+  }
 }
 
 public enum ChannelWriteWireIssue: Equatable, Sendable {
@@ -340,6 +537,169 @@ public func assessPortPostWire(
       result0: unsafe ipcWireUInt64(copied, at: 32),
       result1: unsafe ipcWireUInt64(copied, at: 40),
       aux: unsafe ipcWireUInt64(copied, at: 48)))
+}
+
+// MARK: - Port.cancel
+
+/// What the caller-visible publication of a `Port.cancel` handle proved.
+public enum PortCancelHandleEvidence: Equatable, Sendable {
+  case missing
+  case present
+}
+
+/// What the pinned object's kind proved. `Port.cancel` requires no Write or
+/// Wait capability: cancellation authority is possession of the exact port
+/// capability itself, so after type admission there is no separate rights
+/// gate for this call.
+public enum PortCancelKindEvidence: Equatable, Sendable {
+  case port
+  case otherKind
+}
+
+/// One live operation entry in the cancellation-bucket chain the port
+/// inspects. The chain invariant admits only pending operations: claiming an
+/// operation unlinks it in the same serialized edge that marks it cancelling,
+/// and ordinary completion unlinks it before its slot can finish or recycle.
+/// `serial` is the generationed operation identity handed to the backend;
+/// the oracle does not treat chain position as an operation identity because
+/// slots can be recycled after publication.
+public struct PortCancelOperationWireEvidence: Equatable, Sendable {
+  public var key: UInt64
+  public var sourceObject: UInt64
+  public var operationIndex: Int
+  public var serial: UInt64
+  public var attachment: UInt64
+  public var kind: UInt32
+
+  public init(
+    key: UInt64, sourceObject: UInt64, operationIndex: Int, serial: UInt64,
+    attachment: UInt64, kind: UInt32
+  ) {
+    self.key = key
+    self.sourceObject = sourceObject
+    self.operationIndex = operationIndex
+    self.serial = serial
+    self.attachment = attachment
+    self.kind = kind
+  }
+}
+
+/// One backend cancellation scheduled by the syscall. It carries the exact
+/// port koid, source object, slot index, generation serial, attachment and
+/// operation kind the backend needs to stop precisely that use of caller
+/// buffers, in the bucket-chain order the port consumed. `chainIndex` is
+/// only oracle order evidence; port koid plus `operationIndex` and serial is
+/// the operation's identity because serials are unique only within one port.
+/// Completion publication is deliberately absent: the backend owns stopping
+/// its use of caller buffers and only its later acknowledgement may publish
+/// the Cancelled completion.
+public struct PortCancelSchedulingEvidence: Equatable, Sendable {
+  public var chainIndex: Int
+  public var portKoid: UInt64
+  public var sourceObject: UInt64
+  public var operationIndex: Int
+  public var serial: UInt64
+  public var attachment: UInt64
+  public var kind: UInt32
+
+  public init(
+    chainIndex: Int, portKoid: UInt64, sourceObject: UInt64, operationIndex: Int,
+    serial: UInt64, attachment: UInt64, kind: UInt32
+  ) {
+    self.chainIndex = chainIndex
+    self.portKoid = portKoid
+    self.sourceObject = sourceObject
+    self.operationIndex = operationIndex
+    self.serial = serial
+    self.attachment = attachment
+    self.kind = kind
+  }
+}
+
+/// The externally visible outcome of `Port.cancel`.
+public enum PortCancelWireOutcome: Equatable, Sendable {
+  /// Exactly this many pending operations were claimed by this call. The
+  /// count is returned synchronously; their completions are not.
+  case cancellationScheduled(count: UInt64)
+  case refused(SyscallErrorCode)
+}
+
+/// The ordered evidence edges of one `Port.cancel` call.
+public enum PortCancelWireStep: Equatable, Sendable {
+  /// The exact handle publication must exist.
+  case resolveHandle
+  /// The object must be a completion port. No user-memory span or scalar
+  /// vocabulary exists beyond the opaque cancellation key.
+  case checkObjectKind
+  /// Select the cancellation-index bucket for the key rather than scanning
+  /// unrelated key populations.
+  case selectKeyBucket
+  /// Walk that bucket chain once, claiming exactly the entries whose stored
+  /// key equals the operand. Hash-collision entries stay linked and pending;
+  /// entries claimed by an earlier cancellation or finished by their backend
+  /// are already absent from the chain and cannot be counted or rescheduled.
+  case withdrawMatchingPendingOperations
+  /// Hand each claimed operation to its backend under the same port
+  /// serialization, with completion publication deferred until backend
+  /// acknowledgement.
+  case scheduleBackendCancellations
+}
+
+public struct PortCancelWirePlan: Equatable, Sendable {
+  public var outcome: PortCancelWireOutcome
+  public var steps: [PortCancelWireStep]
+  public var scheduled: [PortCancelSchedulingEvidence]
+
+  public init(
+    outcome: PortCancelWireOutcome, steps: [PortCancelWireStep],
+    scheduled: [PortCancelSchedulingEvidence]
+  ) {
+    self.outcome = outcome
+    self.steps = steps
+    self.scheduled = scheduled
+  }
+}
+
+/// Evaluate `Port.cancel`. `bucketChain` is the port cancellation index's
+/// chain for the key's bucket in the order the port would consume it. Every
+/// entry is pending by the chain invariant; it may carry a hash-collision
+/// key, which is evidence that selection must test the stored key rather than
+/// treat bucket membership as equality. A zero key is valid: the key is
+/// opaque caller-chosen cancellation identity, not a handle or nullable token.
+/// `portKoid` is the nonzero koid of the exact resolved port; it travels
+/// with every backend cancellation because a serial is not unique across
+/// ports.
+public func assessPortCancelWire(
+  resolution: PortCancelHandleEvidence,
+  kind: PortCancelKindEvidence,
+  portKoid: UInt64,
+  key: UInt64,
+  bucketChain: [PortCancelOperationWireEvidence]
+) -> PortCancelWirePlan {
+  var steps: [PortCancelWireStep] = [.resolveHandle]
+  guard resolution == .present else {
+    return PortCancelWirePlan(outcome: .refused(.invalidHandle), steps: steps, scheduled: [])
+  }
+  steps.append(.checkObjectKind)
+  guard kind == .port else {
+    return PortCancelWirePlan(outcome: .refused(.wrongType), steps: steps, scheduled: [])
+  }
+  steps.append(.selectKeyBucket)
+  steps.append(.withdrawMatchingPendingOperations)
+  var scheduled: [PortCancelSchedulingEvidence] = []
+  for (index, operation) in bucketChain.enumerated()
+  where operation.key == key {
+    scheduled.append(
+      PortCancelSchedulingEvidence(
+        chainIndex: index, portKoid: portKoid, sourceObject: operation.sourceObject,
+        operationIndex: operation.operationIndex, serial: operation.serial,
+        attachment: operation.attachment, kind: operation.kind))
+  }
+  steps.append(.scheduleBackendCancellations)
+  return PortCancelWirePlan(
+    outcome: .cancellationScheduled(count: UInt64(scheduled.count)),
+    steps: steps,
+    scheduled: scheduled)
 }
 
 public enum ServiceReceiveWireIssue: Equatable, Sendable {

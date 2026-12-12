@@ -68,6 +68,20 @@ public enum BlockingScopedPermitResult<R: ~Copyable>: ~Copyable {
   case invalid
 }
 
+/// Result of a scoped semaphore-permit consumption section. `.acquired`
+/// means exactly one permit was acquired exactly once and the body ran once
+/// as the consumer of that unit. Every other case is exact blocking-admission
+/// evidence and runs no body. Unlike the permit critical section, this form
+/// deliberately does not publish the unit back: it is for compositions in
+/// which the semaphore count itself is the consumed work or resource supply.
+public enum BlockingScopedSemaphoreWaitResult<R: ~Copyable>: ~Copyable {
+  case acquired(R)
+  case timeout
+  case cancelled
+  case full
+  case invalid
+}
+
 /// Result of a scoped semaphore permit publication section. The body is the
 /// work whose completion publishes `count` permits; it runs exactly once for
 /// every nonzero count. On normal return the body result is paired with the
@@ -3184,6 +3198,71 @@ extension KernelSemaphore {
         }
       }
       return .completed(try body())
+    case .timeout:
+      return .timeout
+    case .cancelled:
+      return .cancelled
+    case .full:
+      return .full
+    case .invalid:
+      return .invalid
+    }
+  }
+
+  /// Complete one blocking permit wait and run `body` once only when exact
+  /// acquisition wins, without publishing that unit back. This is the
+  /// consumption form of a counting semaphore: producer-published units are
+  /// work or supply evidence rather than temporary exclusion capacity.
+  /// Timeout, cancellation, fixed-storage exhaustion and invalid admission
+  /// run no body. A throwing body escapes without compensation publication
+  /// because the permit transfer already won exactly once and manufacturing
+  /// a replacement unit would inflate the producer's count.
+  @_semantics("tarwin.context.any")
+  public borrowing func withWaitBlocking<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    thread: UInt64,
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedSemaphoreWaitResult<R> {
+    switch waitBlocking(
+      thread: thread, context: context, pause: pause,
+      deadline: deadline, machine: &machine)
+    {
+    case .acquired:
+      return .acquired(try body())
+    case .timeout:
+      return .timeout
+    case .cancelled:
+      return .cancelled
+    case .full:
+      return .full
+    case .invalid:
+      return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withWaitBlocking`. Admission and cancellation
+  /// retain the primitive's masked count-gate edges; the scheduler park and
+  /// arbitrary consumption body are never architecture-masked.
+  @_semantics("tarwin.context.any")
+  public borrowing func withWaitBlockingInterrupts<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    thread: UInt64,
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedSemaphoreWaitResult<R> {
+    switch waitBlockingInterrupts(
+      thread: thread, context: context, pause: pause,
+      deadline: deadline, machine: &machine, mask: mask, restore: restore)
+    {
+    case .acquired:
+      return .acquired(try body())
     case .timeout:
       return .timeout
     case .cancelled:
