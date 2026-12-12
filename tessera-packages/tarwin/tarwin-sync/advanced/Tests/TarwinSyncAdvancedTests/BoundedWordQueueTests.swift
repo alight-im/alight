@@ -225,6 +225,8 @@ private final class BoundedWordRecorder: @unchecked Sendable {
   }
 }
 
+private struct ScopedWordFailure: Error {}
+
 final class BoundedWordQueueTests: XCTestCase {
   private func enqueuedTicket(
     _ result: BoundedWordEnqueueResult
@@ -1475,5 +1477,299 @@ final class BoundedWordQueueTests: XCTestCase {
         }
       }
     }
+  }
+
+  /// A scoped publication runs its body before the publication edge and
+  /// pairs a normal result with exact enqueued evidence. The body observes
+  /// the queue before its word exists; after return the exact word is
+  /// drainable in circular FIFO order.
+  func testScopedPublicationPublishesExactWordAfterBody() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 2))
+    var machine = BoundedQueueMachine()
+
+    let result: BlockingScopedWordPublicationResult<Int> =
+      fixture.queue.withPublicationBlocking(
+        word: 91, thread: 1, context: 101, machine: &machine
+      ) {
+        XCTAssertEqual(fixture.queue.snapshot().occupancy, 0)
+        return 42
+      }
+    guard case .enqueued(let value) = consume result else {
+      return XCTFail("scoped publication was not enqueued")
+    }
+    XCTAssertEqual(value, 42)
+    XCTAssertTrue(machine.parks.isEmpty)
+    XCTAssertEqual(fixture.queue.snapshot().occupancy, 1)
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(91))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .empty)
+  }
+
+  /// Timeout evidence is paired with the body result because the body had
+  /// already run when its publication was admitted. Retraction is exact:
+  /// the timed-out word never enters circular storage and no producer slot
+  /// remains occupied.
+  func testScopedPublicationTimeoutCarriesBodyResultAndPublishesNothing() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 1))
+    XCTAssertEqual(fixture.queue.tryEnqueue(50), .stored)
+    var machine = BoundedQueueMachine()
+    machine.parkEnds = [.timeout]
+
+    let result: BlockingScopedWordPublicationResult<Int> =
+      fixture.queue.withPublicationBlocking(
+        word: 92, thread: 1, context: 101, deadline: 44, machine: &machine
+      ) {
+        return 7
+      }
+    guard case .timeout(let value) = consume result else {
+      return XCTFail("scoped publication did not preserve timeout evidence")
+    }
+    XCTAssertEqual(value, 7)
+    XCTAssertEqual(machine.parks.count, 1)
+    XCTAssertEqual(fixture.queue.snapshot().occupancy, 1)
+    XCTAssertEqual(fixture.queue.snapshot().queuedProducers, 0)
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(50))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .empty)
+
+    var invalidBodyRuns = 0
+    let invalid: BlockingScopedWordPublicationResult<Int> =
+      fixture.queue.withPublicationBlocking(
+        word: 93, thread: 0, context: 1, machine: &machine
+      ) {
+        invalidBodyRuns += 1
+        return 1
+      }
+    guard case .invalid = consume invalid else {
+      return XCTFail("zero-thread scoped publication was not invalid")
+    }
+    XCTAssertEqual(invalidBodyRuns, 0)
+    // The pre-stored word was drained above and invalid input published
+    // nothing, so circular storage is exactly empty.
+    XCTAssertEqual(fixture.queue.snapshot().occupancy, 0)
+  }
+
+  /// A throwing producer still publishes its exact word before the error
+  /// escapes, so a consumer the composition represented as the work's
+  /// continuation cannot be stranded by producer failure.
+  func testScopedPublicationPublishesAcrossThrow() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 2))
+    var machine = BoundedQueueMachine()
+    var bodyRuns = 0
+
+    do {
+      let throwing: BlockingScopedWordPublicationResult<Int> =
+        try fixture.queue.withPublicationBlocking(
+          word: 94, thread: 1, context: 101, machine: &machine
+        ) { () -> Int in
+          bodyRuns += 1
+          throw ScopedWordFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped publication body returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedWordFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertTrue(machine.parks.isEmpty)
+    XCTAssertEqual(fixture.queue.snapshot().occupancy, 1)
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(94))
+  }
+
+  /// Close winning before the scoped publication is exact terminal evidence
+  /// carrying the body result; the word stays caller-owned and circular
+  /// storage is not mutated.
+  func testScopedPublicationClosedCarriesBodyResult() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 1))
+    var machine = BoundedQueueMachine()
+    guard case .closed = fixture.queue.close() else {
+      return XCTFail("close edge did not complete")
+    }
+
+    let result: BlockingScopedWordPublicationResult<Int> =
+      fixture.queue.withPublicationBlocking(
+        word: 95, thread: 1, context: 101, machine: &machine
+      ) {
+        return 5
+      }
+    guard case .closed(let value) = consume result else {
+      return XCTFail("scoped publication after close was not closed evidence")
+    }
+    XCTAssertEqual(value, 5)
+    XCTAssertTrue(machine.parks.isEmpty)
+    XCTAssertEqual(fixture.queue.snapshot().occupancy, 0)
+  }
+
+  /// The interrupt-safe scoped publication keeps the arbitrary body outside
+  /// the architecture mask while the publication edge itself is masked.
+  func testScopedPublicationInterruptsMasksOnlyPublicationEdges() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 2))
+    var machine = BoundedQueueMachine()
+    var maskDepth = 0
+    var maxDepth = 0
+    var bodySawMasked = false
+    let mask: () -> UInt64 = {
+      maskDepth += 1
+      maxDepth = max(maxDepth, maskDepth)
+      return UInt64(maskDepth)
+    }
+    let restore: (UInt64) -> Void = { _ in maskDepth -= 1 }
+
+    let result: BlockingScopedWordPublicationResult<Int> =
+      fixture.queue.withPublicationBlockingInterrupts(
+        word: 96, thread: 1, context: 101, machine: &machine,
+        mask: mask, restore: restore
+      ) {
+        bodySawMasked = maskDepth != 0
+        return 3
+      }
+    guard case .enqueued(let value) = consume result else {
+      return XCTFail("interrupt scoped publication was not enqueued")
+    }
+    XCTAssertEqual(value, 3)
+    XCTAssertFalse(bodySawMasked)
+    XCTAssertEqual(maxDepth, 1)
+    XCTAssertEqual(maskDepth, 0)
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(96))
+  }
+
+  /// A scoped consumption delivers exactly the oldest word to its body and
+  /// pairs the body result with that exact word. Consumption is complete
+  /// before the body runs.
+  func testScopedConsumptionDeliversExactWordToBody() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 2))
+    XCTAssertEqual(fixture.queue.tryEnqueue(81), .stored)
+    XCTAssertEqual(fixture.queue.tryEnqueue(82), .stored)
+    var machine = BoundedQueueMachine()
+
+    let result: BlockingScopedWordConsumptionResult<Int> =
+      fixture.queue.withConsumptionBlocking(thread: 1, context: 101, machine: &machine) { word in
+        XCTAssertEqual(fixture.queue.snapshot().occupancy, 1)
+        return Int(word) + 1
+      }
+    guard case .value(let value, let word) = consume result else {
+      return XCTFail("scoped consumption did not deliver a word")
+    }
+    XCTAssertEqual(word, 81)
+    XCTAssertEqual(value, 82)
+    XCTAssertTrue(machine.parks.isEmpty)
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(82))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .empty)
+  }
+
+  /// A consuming body that throws still consumes exactly once: no
+  /// compensating publication re-enters the stream and the remaining words
+  /// keep their circular order.
+  func testScopedConsumptionThrowingBodyConsumesExactlyOnce() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 2))
+    XCTAssertEqual(fixture.queue.tryEnqueue(83), .stored)
+    XCTAssertEqual(fixture.queue.tryEnqueue(84), .stored)
+    var machine = BoundedQueueMachine()
+    var bodyRuns = 0
+
+    do {
+      let throwing: BlockingScopedWordConsumptionResult<Int> =
+        try fixture.queue.withConsumptionBlocking(
+          thread: 1, context: 101, machine: &machine
+        ) { word -> Int in
+          bodyRuns += 1
+          XCTAssertEqual(word, 83)
+          throw ScopedWordFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped consumption body returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedWordFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(fixture.queue.snapshot().occupancy, 1)
+    XCTAssertEqual(fixture.queue.tryDequeue(), .value(84))
+    XCTAssertEqual(fixture.queue.tryDequeue(), .empty)
+  }
+
+  /// Timeout, close and invalid input run no consuming body because no word
+  /// ever exists for the scope.
+  func testScopedConsumptionRefusalsRunNoBody() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 1))
+    var machine = BoundedQueueMachine()
+    machine.parkEnds = [.timeout]
+    var bodyRuns = 0
+
+    let timedOut: BlockingScopedWordConsumptionResult<Int> =
+      fixture.queue.withConsumptionBlocking(
+        thread: 1, context: 101, deadline: 9, machine: &machine
+      ) { word in
+        bodyRuns += 1
+        return Int(word)
+      }
+    guard case .timeout = consume timedOut else {
+      return XCTFail("empty scoped consumption did not time out")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+
+    let invalid: BlockingScopedWordConsumptionResult<Int> =
+      fixture.queue.withConsumptionBlocking(thread: 0, context: 1, machine: &machine) { word in
+        bodyRuns += 1
+        return Int(word)
+      }
+    guard case .invalid = consume invalid else {
+      return XCTFail("zero-thread scoped consumption was not invalid")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+
+    guard case .closed = fixture.queue.close() else {
+      return XCTFail("close edge did not complete")
+    }
+    let closed: BlockingScopedWordConsumptionResult<Int> =
+      fixture.queue.withConsumptionBlocking(thread: 1, context: 101, machine: &machine) { word in
+        bodyRuns += 1
+        return Int(word)
+      }
+    guard case .closed = consume closed else {
+      return XCTFail("closed empty scoped consumption was not closed evidence")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+  }
+
+  /// The interrupt-safe scoped consumption keeps the arbitrary body outside
+  /// the architecture mask while consumption edges are masked, and a queued
+  /// consumer whose producer grants the word mid-park still delivers the
+  /// frozen transfer word to its body.
+  func testScopedConsumptionInterruptsAndQueuedGrantDelivery() throws {
+    let fixture = try XCTUnwrap(BoundedWordQueueFixture(capacity: 1))
+    var machine = BoundedQueueMachine()
+    var maskDepth = 0
+    var maxDepth = 0
+    var bodySawMasked = false
+    let mask: () -> UInt64 = {
+      maskDepth += 1
+      maxDepth = max(maxDepth, maskDepth)
+      return UInt64(maskDepth)
+    }
+    let restore: (UInt64) -> Void = { _ in maskDepth -= 1 }
+
+    machine.onPark = { machineInstance, ticket in
+      // The producer edge runs while the consumer is parked: direct transfer
+      // grants this exact ticket before the scheduler wake exists.
+      XCTAssertEqual(fixture.queue.tryEnqueue(97), .transferred)
+      return .woken
+    }
+
+    let result: BlockingScopedWordConsumptionResult<Int> =
+      fixture.queue.withConsumptionBlockingInterrupts(
+        thread: 1, context: 101, machine: &machine,
+        mask: mask, restore: restore
+      ) { word in
+        bodySawMasked = maskDepth != 0
+        return Int(word) + 1
+      }
+    guard case .value(let value, let word) = consume result else {
+      return XCTFail("queued scoped consumption did not deliver its grant")
+    }
+    XCTAssertEqual(word, 97)
+    XCTAssertEqual(value, 98)
+    XCTAssertFalse(bodySawMasked)
+    XCTAssertEqual(machine.parks.count, 1)
+    XCTAssertGreaterThanOrEqual(maxDepth, 1)
+    XCTAssertEqual(maskDepth, 0)
+    XCTAssertEqual(fixture.queue.snapshot().occupancy, 0)
   }
 }

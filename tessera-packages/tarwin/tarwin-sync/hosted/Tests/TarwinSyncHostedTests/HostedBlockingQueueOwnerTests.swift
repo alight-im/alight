@@ -5,6 +5,8 @@ import TarwinSyncAdvanced
 import TarwinSyncHosted
 import XCTest
 
+private struct QueueOwnerScopedFailure: Error {}
+
 private final class QueueOwnerResultBox<Value>: @unchecked Sendable {
   private let lock = NSLock()
   private var stored: Value?
@@ -286,4 +288,147 @@ final class HostedBlockingQueueOwnerTests: XCTestCase {
     XCTAssertEqual(masks, restores)
     XCTAssertGreaterThan(masks, 0)
   }
+  /// Unbound scoped publication and consumption run no body and do not
+  /// touch primitive state.
+  func testScopedWordFormsUnboundRunNoBody() throws {
+    let machine = HostedBlockingMachine()
+    let wordQueue = try XCTUnwrap(HostedBoundedWordQueue(capacity: 2))
+    var bodyRuns = 0
+
+    let publication: HostedBlockingScopedWordPublicationResult<Int> =
+      wordQueue.withPublicationCurrentThreadBlocking(word: 1, context: 1, machine: machine) {
+        bodyRuns += 1
+        return 1
+      }
+    guard case .unbound = consume publication else {
+      return XCTFail("unbound scoped publication was not refused")
+    }
+    let consumption: HostedBlockingScopedWordConsumptionResult<Int> =
+      wordQueue.withConsumptionCurrentThreadBlocking(context: 1, machine: machine) { word in
+        bodyRuns += 1
+        return Int(word)
+      }
+    guard case .unbound = consume consumption else {
+      return XCTFail("unbound scoped consumption was not refused")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertEqual(wordQueue.queue.snapshot().occupancy, 0)
+  }
+
+  /// A bound scoped publication runs its body before the publication edge,
+  /// pairs the normal result with exact enqueued evidence and leaves the
+  /// exact word drainable in circular order.
+  func testScopedWordPublicationBoundPublishesExactWord() throws {
+    let wordQueue = try XCTUnwrap(HostedBoundedWordQueue(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    let result: HostedBlockingScopedWordPublicationResult<Int> =
+      wordQueue.withPublicationCurrentThreadBlocking(word: 42, context: 11, machine: machine) {
+        XCTAssertEqual(wordQueue.queue.snapshot().occupancy, 0)
+        return 7
+      }
+    guard case .enqueued(let value) = consume result else {
+      return XCTFail("bound scoped publication was not enqueued")
+    }
+    XCTAssertEqual(value, 7)
+    XCTAssertEqual(wordQueue.queue.snapshot().occupancy, 1)
+    XCTAssertEqual(wordQueue.queue.tryDequeue(), .value(42))
+  }
+
+  /// A throwing bound producer still publishes its exact word before the
+  /// error escapes, so a consumer waiting on the work's continuation cannot
+  /// be stranded by producer failure.
+  func testScopedWordPublicationBoundPublishesAcrossThrow() throws {
+    let wordQueue = try XCTUnwrap(HostedBoundedWordQueue(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+    var bodyRuns = 0
+
+    do {
+      let throwing: HostedBlockingScopedWordPublicationResult<Int> =
+        try wordQueue.withPublicationCurrentThreadBlocking(
+          word: 43, context: 11, machine: machine
+        ) { () -> Int in
+          bodyRuns += 1
+          throw QueueOwnerScopedFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped publication body returned normally")
+    } catch {
+      XCTAssertTrue(error is QueueOwnerScopedFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(wordQueue.queue.tryDequeue(), .value(43))
+  }
+
+  /// A bound scoped consumption parking in another host thread receives the
+  /// exact published word in its body and pairs the body result with that
+  /// word; the consuming thread's identity is its own binding.
+  func testScopedWordConsumptionBoundReceivesExactWordAcrossThreads() throws {
+    let wordQueue = try XCTUnwrap(HostedBoundedWordQueue(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    // The scoped result is noncopyable composition evidence, so the
+    // consuming thread extracts its exact payload before answering.
+    let consumer = runQueueOwnerAsync { () -> (Int, UInt64)? in
+      XCTAssertTrue(machine.bindCurrentThread(2))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      let outcome: HostedBlockingScopedWordConsumptionResult<Int> =
+        wordQueue.withConsumptionCurrentThreadBlocking(context: 21, machine: machine) { word in
+          Int(word) + 1
+        }
+      guard case .value(let value, let word) = consume outcome else { return nil }
+      return (value, word)
+    }
+
+    XCTAssertTrue(waitForQueueOwner { machine.isParked(thread: 2) })
+    let publication: HostedBlockingScopedWordPublicationResult<Int> =
+      wordQueue.withPublicationCurrentThreadBlocking(word: 61, context: 11, machine: machine) {
+        return 5
+      }
+    guard case .enqueued = consume publication else {
+      return XCTFail("scoped publication did not enqueue")
+    }
+
+    guard let end = finishQueueOwner(consumer), let (value, word) = end else {
+      return XCTFail("scoped consumption did not deliver the published word")
+    }
+    XCTAssertEqual(word, 61)
+    XCTAssertEqual(value, 62)
+    XCTAssertEqual(wordQueue.queue.snapshot().occupancy, 0)
+  }
+
+  /// A throwing consuming body still consumes exactly once: the word leaves
+  /// the stream with no compensating publication.
+  func testScopedWordConsumptionBoundThrowingConsumesExactlyOnce() throws {
+    let wordQueue = try XCTUnwrap(HostedBoundedWordQueue(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+    XCTAssertEqual(wordQueue.queue.tryEnqueue(71), .stored)
+    XCTAssertEqual(wordQueue.queue.tryEnqueue(72), .stored)
+    var bodyRuns = 0
+
+    do {
+      let throwing: HostedBlockingScopedWordConsumptionResult<Int> =
+        try wordQueue.withConsumptionCurrentThreadBlocking(context: 11, machine: machine) { word -> Int in
+          bodyRuns += 1
+          XCTAssertEqual(word, 71)
+          throw QueueOwnerScopedFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped consumption body returned normally")
+    } catch {
+      XCTAssertTrue(error is QueueOwnerScopedFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(wordQueue.queue.tryDequeue(), .value(72))
+    XCTAssertEqual(wordQueue.queue.tryDequeue(), .empty)
+  }
+
 }

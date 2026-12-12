@@ -355,3 +355,149 @@ extension HostedBoundedWordQueue {
       mask: mask, restore: restore)
   }
 }
+
+/// Result of a scoped current-thread bounded-word-queue publication
+/// section. `.enqueued`, `.timeout`, `.cancelled`, `.full` and `.closed`
+/// preserve the advanced composition's exact evidence together with the
+/// body result. `.invalid` is upfront zero-thread evidence from the
+/// primitive composition and runs no body; `.unbound` means the calling
+/// host thread owned no machine binding and neither primitive state nor
+/// the body was touched.
+public enum HostedBlockingScopedWordPublicationResult<R: ~Copyable>: ~Copyable {
+  case enqueued(R)
+  case timeout(R)
+  case cancelled(R)
+  case full(R)
+  case closed(R)
+  case invalid
+  case unbound
+}
+
+/// Result of a scoped current-thread bounded-word-queue consumption
+/// section. `.value` pairs the body result with the exact consumed word;
+/// the admission cases preserve the advanced composition's evidence and run
+/// no body. `.unbound` means the calling host thread owned no machine
+/// binding and neither primitive state nor the body was touched.
+public enum HostedBlockingScopedWordConsumptionResult<R: ~Copyable>: ~Copyable {
+  case value(R, word: UInt64)
+  case timeout
+  case cancelled
+  case full
+  case closed
+  case invalid
+  case unbound
+}
+
+extension HostedBoundedWordQueue {
+  /// Run `body` as the work whose completion publishes `word` through the
+  /// calling thread's machine binding. The identity is resolved once at
+  /// entry; publication, parking, direct transfer and timeout/cancellation
+  /// resolution are the advanced scoped composition's unchanged. `.unbound`
+  /// runs neither body nor publication.
+  public func withPublicationCurrentThreadBlocking<R: ~Copyable>(
+    word: UInt64,
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedWordPublicationResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try queue.withPublicationBlocking(
+      word: word, thread: thread, context: context, pause: pause,
+      deadline: deadline, machine: &boundary, body)
+    {
+    case .enqueued(let value): return .enqueued(value)
+    case .timeout(let value): return .timeout(value)
+    case .cancelled(let value): return .cancelled(value)
+    case .full(let value): return .full(value)
+    case .closed(let value): return .closed(value)
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withPublicationCurrentThreadBlocking`. The
+  /// mask/restore pair remains scoped to primitive accounting-gate
+  /// sections; neither the scheduler park nor the caller body is masked.
+  public func withPublicationCurrentThreadBlockingInterrupts<R: ~Copyable>(
+    word: UInt64,
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedWordPublicationResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try queue.withPublicationBlockingInterrupts(
+      word: word, thread: thread, context: context, pause: pause,
+      deadline: deadline, machine: &boundary,
+      mask: mask, restore: restore, body)
+    {
+    case .enqueued(let value): return .enqueued(value)
+    case .timeout(let value): return .timeout(value)
+    case .cancelled(let value): return .cancelled(value)
+    case .full(let value): return .full(value)
+    case .closed(let value): return .closed(value)
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Consume exactly one word through the calling thread's machine binding
+  /// and run `body` once with it. The identity is resolved once at entry;
+  /// exactly-once consumption, frozen wake evidence and timeout/cancellation
+  /// resolution are the advanced scoped composition's unchanged. `.unbound`
+  /// runs neither consumption nor body.
+  public func withConsumptionCurrentThreadBlocking<R: ~Copyable>(
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    _ body: (UInt64) throws -> R
+  ) rethrows -> HostedBlockingScopedWordConsumptionResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try queue.withConsumptionBlocking(
+      thread: thread, context: context, pause: pause,
+      deadline: deadline, machine: &boundary, body)
+    {
+    case .value(let value, let word): return .value(value, word: word)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .closed: return .closed
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withConsumptionCurrentThreadBlocking`. The
+  /// mask/restore pair remains scoped to primitive accounting-gate
+  /// sections; neither the scheduler park nor the caller body is masked.
+  public func withConsumptionCurrentThreadBlockingInterrupts<R: ~Copyable>(
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: (UInt64) throws -> R
+  ) rethrows -> HostedBlockingScopedWordConsumptionResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try queue.withConsumptionBlockingInterrupts(
+      thread: thread, context: context, pause: pause,
+      deadline: deadline, machine: &boundary,
+      mask: mask, restore: restore, body)
+    {
+    case .value(let value, let word): return .value(value, word: word)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .closed: return .closed
+    case .invalid: return .invalid
+    }
+  }
+}

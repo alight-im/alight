@@ -1435,6 +1435,84 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
     return pinned ?? false
   }
 
+  /// Pin `pageRange` of `object` for a device and publish the exact frames
+  /// the pin made stable in one serialized memory-owner operation (sections
+  /// 13.3 and 13.5). The pin contract is `pinObject`'s own: writable backing
+  /// is required, compressed, swapped and file backing is restored or
+  /// upgraded first, and every copy-on-write page loses its old translations
+  /// through every processor and bound device before it is separated. What
+  /// this operation adds is the device owner's frame evidence without a
+  /// second memory-owner transition: `output` must have exactly one element
+  /// for each page, and success writes every element exactly once with the
+  /// resident frame or cache lease the same pin holds. A `.frame` location
+  /// is an object-space frame index whose physical base belongs to the
+  /// platform owner; a `.lease` location is already the lease's physical
+  /// byte address.
+  ///
+  /// False writes no element and leaves no pin behind: the object or range
+  /// is stale or malformed, the output count is not the exact page count,
+  /// writing the backing is not permitted, a translation or device
+  /// invalidation refuses the copy-on-write withdrawal, backing cannot be
+  /// restored or pinned, or a page the pin succeeded for has no publishable
+  /// frame. The last case rolls the whole pin back before answering rather
+  /// than letting a device program partial ownership. The caller still
+  /// releases a successful pin through `unpinObject` exactly once after its
+  /// device translations and writes are drained.
+  // Invariant: `composition` is the pinned composition the initializer was
+  // promised, under the memory lock. `output` is caller-pinned storage valid
+  // for its whole count and not aliased with the object bytes being pinned.
+  @_semantics("tarwin.context.sleepable")
+  public func pinObject<T: KernelAddressTranslations>(
+    _ object: MemoryObjectHandle, pageRange: Range<Int>,
+    into output: UnsafeMutableBufferPointer<TranslationFrame>,
+    translations: T,
+    director: UnsafePointer<VirtFaultDirector>? = nil,
+    invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
+  ) -> Bool {
+    guard pageRange.lowerBound >= 0, pageRange.lowerBound < pageRange.upperBound,
+      output.count == pageRange.upperBound - pageRange.lowerBound
+    else { return false }
+    let pinned: Bool? = serialized {
+      guard let info = unsafe composition.pointee.objects.info(object),  // Invariant: composition is the pinned kernel memory composition, alive for the kernel lifetime, and the access is of its own live state.
+        pageRange.upperBound <= info.pages
+      else { return false }
+      var page = pageRange.lowerBound
+      while page < pageRange.upperBound {
+        if unsafe composition.pointee.objects.faultBacking(object, page: page) == .copyOnWrite,
+          !(unsafe revokeTranslations(
+            .all, of: object, pageRange: page..<page + 1, translations: translations,
+            director: director, invalidateDevice: invalidateDevice))
+        {
+          return false
+        }
+        page += 1
+      }
+      guard unsafe composition.pointee.pinObject(object, pageRange: pageRange)  // Invariant: as above; the pin is of live object state under the memory lock.
+      else { return false }
+      // Validate the complete frame set before writing one caller element.
+      // Once the pin exists its frames cannot leave under this serialization,
+      // so the second pass cannot observe a page the first proved resident.
+      page = pageRange.lowerBound
+      while page < pageRange.upperBound {
+        guard unsafe composition.pointee.objects.translationFrame(object, page: page) != nil  // Invariant: as above.
+        else {
+          _ = unsafe composition.pointee.objects.unpin(object, pageRange: pageRange)  // Invariant: as above; rollback is exactly the pin acquired above.
+          return false
+        }
+        page += 1
+      }
+      page = pageRange.lowerBound
+      while page < pageRange.upperBound {
+        if let frame = unsafe composition.pointee.objects.translationFrame(object, page: page) {  // Invariant: as above.
+          unsafe output[page - pageRange.lowerBound] = frame  // Invariant: the output count was validated as exactly the page count, so this index is inside the caller-pinned buffer.
+        }
+        page += 1
+      }
+      return true
+    }
+    return pinned ?? false
+  }
+
   /// The frame a translation of `page` of `object` would publish now
   /// (section 13.5), as one serialized memory-owner snapshot. A `.frame`
   /// location is an object-space frame index whose physical base belongs to
@@ -1523,6 +1601,70 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
       )
     }
     return info ?? nil
+  }
+
+  /// The exact device-pin admission shape of `pageRange` of `object` in one
+  /// serialized memory-owner snapshot (sections 13.3 and 19.4). A DMA owner
+  /// must not pair an object size read before a resize, write authority read
+  /// before a seal, or backing-kind read before a shared window appears:
+  /// those are different instants and can admit memory whose ownership has
+  /// already changed. This answer joins the object's page count, whether the
+  /// requested page range lies inside it, whether the exact range permits
+  /// writing, whether its ultimate backing is device MMIO, the direct
+  /// physical-use classification when the object itself is physical, and the
+  /// physical-use classification of the backing object a shared window
+  /// ultimately names.
+  ///
+  /// `rangeInObject` is false for an empty, negative-in-origin or truncated
+  /// range; `writable` is false then as well, and is also false for sealed
+  /// or read-only shared backing because a device may write the pinned
+  /// bytes. `deviceMemory` follows aliases to their backing owner and is
+  /// true only for MMIO; `physicalUse` is the object's own physical
+  /// classification and nil for anonymous, contiguous, file, clone and
+  /// shared objects; and `backingPhysicalUse` follows the cache-policy
+  /// backing owner, so a shared window of firmware memory still carries the
+  /// firmware classification DMA admission must refuse even though it is not
+  /// device MMIO. Nil means the object is stale or the caller is
+  /// not a thread that may sleep; no admission bit is guessed then. The
+  /// answer is evidence only and neither pins nor materializes backing.
+  // Invariant: `composition` is the pinned composition the initializer was
+  // promised, under the memory lock.
+  @_semantics("tarwin.context.sleepable")
+  public func objectDevicePinShape(
+    _ object: MemoryObjectHandle, pageRange: Range<Int>
+  ) -> (
+    pages: Int, rangeInObject: Bool, writable: Bool, deviceMemory: Bool,
+    physicalUse: PhysicalMemoryUse?, backingPhysicalUse: PhysicalMemoryUse?
+  )? {
+    typealias Shape = (
+      pages: Int, rangeInObject: Bool, writable: Bool, deviceMemory: Bool,
+      physicalUse: PhysicalMemoryUse?, backingPhysicalUse: PhysicalMemoryUse?
+    )
+    let shape: Shape?? = serialized {
+      guard let info = unsafe composition.pointee.objects.info(object)  // Invariant: composition is the pinned kernel memory composition, alive for the kernel lifetime, and the access is of its own live state.
+      else { return nil }
+      let inObject = pageRange.lowerBound >= 0 && pageRange.lowerBound < pageRange.upperBound
+        && pageRange.upperBound <= info.pages
+      let backingPhysicalUse: PhysicalMemoryUse?
+      if let domain = unsafe composition.pointee.objects.cachePolicyDomain(object) {  // Invariant: as above.
+        backingPhysicalUse = unsafe composition.pointee.objects.physicalUse(domain.object)  // Invariant: as above.
+      } else {
+        backingPhysicalUse = nil
+      }
+      var writable = false
+      if inObject {
+        writable = unsafe composition.pointee.objects.permitsWriting(object, pageRange: pageRange)  // Invariant: as above; the range shape was validated in the same serialization.
+      }
+      return (
+        pages: info.pages,
+        rangeInObject: inObject,
+        writable: writable,
+        deviceMemory: unsafe composition.pointee.objects.isDeviceMemory(object),  // Invariant: as above.
+        physicalUse: unsafe composition.pointee.objects.physicalUse(object),  // Invariant: as above.
+        backingPhysicalUse: backingPhysicalUse
+      )
+    }
+    return shape ?? nil
   }
 
   /// Release the device-access pins of exactly `pageRange` of `object`

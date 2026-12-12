@@ -1624,3 +1624,212 @@ extension KernelBoundedWordQueue {
       mask: mask, restore: restore)
   }
 }
+
+/// Result of a scoped bounded-word-queue publication section. The body is
+/// the work whose completion publishes the exact word the caller supplied
+/// at entry; except for upfront invalid-thread refusal it runs exactly once
+/// before the publication edge. `.enqueued` means the word was stored,
+/// directly transferred, or its queued grant won even if a timeout or
+/// cancellation answer raced that grant. `.timeout` and `.cancelled` mean
+/// the exact producer ticket was retracted after the body, so the body
+/// result exists but the word was never published. `.full` means fixed
+/// producer-wait storage had no slot and `.closed` means close won before
+/// the word was stored or transferred; both carry the body result because
+/// the work happened even though its publication did not. `.invalid` is
+/// zero-thread input refused before the body runs and therefore carries no
+/// result.
+///
+/// This is completion assistance rather than circular-storage admission:
+/// a throwing body still attempts exactly the same publication before the
+/// error escapes, so a failed producer cannot silently strand a consumer
+/// the composition had already represented as the work's continuation.
+public enum BlockingScopedWordPublicationResult<R: ~Copyable>: ~Copyable {
+  case enqueued(R)
+  case timeout(R)
+  case cancelled(R)
+  case full(R)
+  case closed(R)
+  case invalid
+}
+
+/// Result of a scoped bounded-word-queue consumption section. `.value`
+/// means exactly one word was consumed exactly once and the body ran exactly
+/// once with that word as its input. Every other case is the exact
+/// blocking-consumption evidence and means no word existed for this scope,
+/// so the body did not run and no result exists. Consumption is complete
+/// before the body: even when the body throws, no compensation publication
+/// is possible because the exactly-once transfer edge already removed the
+/// word from the queue, and manufacturing a replacement word would corrupt
+/// the producer's ownership evidence.
+public enum BlockingScopedWordConsumptionResult<R: ~Copyable>: ~Copyable {
+  case value(R, word: UInt64)
+  case timeout
+  case cancelled
+  case full
+  case closed
+  case invalid
+}
+
+extension KernelBoundedWordQueue {
+  /// Run `body` as the work whose completion publishes `word` and perform
+  /// exactly that publication through the blocking adapter before returning,
+  /// including when the body throws. A zero thread identifier is invalid
+  /// input and is refused before the body runs because it can never
+  /// constitute a producer. Otherwise the body runs outside every primitive
+  /// gate, after which the scope publishes, parks as needed and resolves
+  /// timeout or cancellation exactly as `enqueueBlocking` does.
+  ///
+  /// Normal return pairs the body value with the exact publication
+  /// evidence. Timeout, cancellation, storage exhaustion and close therefore
+  /// still carry that value: the work happened, but its word was never
+  /// stored or transferred and remains caller-owned evidence. On throwing
+  /// return the same publication and resolution happen before the error
+  /// escapes.
+  @_semantics("tarwin.context.any")
+  public borrowing func withPublicationBlocking<M: EdgeWaitBlockingMachine, R: ~Copyable>(
+    word: UInt64,
+    thread: UInt64,
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedWordPublicationResult<R> {
+    guard thread != 0 else { return .invalid }
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = enqueueBlocking(
+          pause: pause, word, thread: thread, context: context,
+          deadline: deadline, machine: &machine)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    switch enqueueBlocking(
+      pause: pause, word, thread: thread, context: context,
+      deadline: deadline, machine: &machine)
+    {
+    case .enqueued: return .enqueued(value)
+    case .timeout: return .timeout(value)
+    case .cancelled: return .cancelled(value)
+    case .full: return .full(value)
+    case .closed: return .closed(value)
+    case .invalid:
+      // Upfront validation admitted this exact thread; a contradiction here
+      // is primitive or machine corruption rather than body evidence.
+      preconditionFailure("scoped word publication contradicted validated admission input")
+    }
+  }
+
+  /// Interrupt-safe form of `withPublicationBlocking`. The mask/restore
+  /// pair wraps only the accounting-gate sections in publication, wake
+  /// consumption and timeout or cancellation resolution. Neither scheduler
+  /// parking nor the caller body is part of that architecture-masked
+  /// interval.
+  @_semantics("tarwin.context.any")
+  public borrowing func withPublicationBlockingInterrupts<M: EdgeWaitBlockingMachine, R: ~Copyable>(
+    word: UInt64,
+    thread: UInt64,
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedWordPublicationResult<R> {
+    guard thread != 0 else { return .invalid }
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = enqueueBlockingInterrupts(
+          pause: pause, word, thread: thread, context: context,
+          deadline: deadline, machine: &machine, mask: mask, restore: restore)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    switch enqueueBlockingInterrupts(
+      pause: pause, word, thread: thread, context: context,
+      deadline: deadline, machine: &machine, mask: mask, restore: restore)
+    {
+    case .enqueued: return .enqueued(value)
+    case .timeout: return .timeout(value)
+    case .cancelled: return .cancelled(value)
+    case .full: return .full(value)
+    case .closed: return .closed(value)
+    case .invalid:
+      preconditionFailure("scoped word publication contradicted validated admission input")
+    }
+  }
+
+  /// Consume exactly one word through the blocking adapter and run `body`
+  /// once with that word. The scope performs consumption before the body
+  /// because the word is the work's input; a timeout, cancellation, full
+  /// consumer-wait storage, close or invalid input means no word exists for
+  /// this scope and the body does not run. On normal return the body value
+  /// is paired with the exact consumed word.
+  ///
+  /// When the body throws, the error escapes without any compensating
+  /// publication: the exactly-once consumption edge already transferred
+  /// ownership of the word to this scope, and re-inserting it would reorder
+  /// the circular stream and duplicate what a later consumer may already
+  /// have been granted. Compositions that need exact retry or dead-letter
+  /// handling perform it above this scope with the word they can still
+  /// observe through the throwing body's own evidence.
+  @_semantics("tarwin.context.any")
+  public borrowing func withConsumptionBlocking<M: EdgeWaitBlockingMachine, R: ~Copyable>(
+    thread: UInt64,
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: inout M,
+    _ body: (UInt64) throws -> R
+  ) rethrows -> BlockingScopedWordConsumptionResult<R> {
+    switch dequeueBlocking(
+      pause: pause, thread: thread, context: context,
+      deadline: deadline, machine: &machine)
+    {
+    case .value(let word):
+      return .value(try body(word), word: word)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .closed: return .closed
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withConsumptionBlocking`. The mask/restore
+  /// pair wraps only the accounting-gate sections in consumption, wake
+  /// consumption and timeout or cancellation resolution. Neither scheduler
+  /// parking nor the caller body is part of that architecture-masked
+  /// interval.
+  @_semantics("tarwin.context.any")
+  public borrowing func withConsumptionBlockingInterrupts<M: EdgeWaitBlockingMachine, R: ~Copyable>(
+    thread: UInt64,
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: (UInt64) throws -> R
+  ) rethrows -> BlockingScopedWordConsumptionResult<R> {
+    switch dequeueBlockingInterrupts(
+      pause: pause, thread: thread, context: context,
+      deadline: deadline, machine: &machine, mask: mask, restore: restore)
+    {
+    case .value(let word):
+      return .value(try body(word), word: word)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .closed: return .closed
+    case .invalid: return .invalid
+    }
+  }
+}

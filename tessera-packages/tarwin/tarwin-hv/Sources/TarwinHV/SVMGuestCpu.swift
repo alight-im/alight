@@ -63,6 +63,11 @@ public protocol SVMProcessor {
   /// as an AVIC backing page. Nil where the address is not a pinned machine
   /// record the processor owner can read exactly.
   func readMachine(physical: UInt64, width: Int) -> UInt64?
+  /// A complete little-endian store of machine memory pinned for the
+  /// hypervisor. False means no part of the architectural store is known to
+  /// have reached the record; the caller must not enter the guest on partial
+  /// backing-page evidence.
+  func writeMachine(physical: UInt64, width: Int, value: UInt64) -> Bool
   /// The kernel's pinned mapping of a guest record that does not cross a
   /// page, for the paravirtual records the kernel writes.
   func guestRecord(physical: UInt64, length: Int) -> UnsafeMutableRawPointer?
@@ -72,6 +77,12 @@ public protocol SVMProcessor {
   /// A nested fault on mapped memory the kernel can satisfy itself (a
   /// write-tracked page). True when the access may simply be retried.
   mutating func resolve(violation physical: UInt64, write: Bool) -> Bool
+}
+
+extension SVMProcessor {
+  /// Owners that do not expose pinned backing memory fail publication closed;
+  /// AVIC entry is never attempted with bytes the kernel cannot establish.
+  public func writeMachine(physical: UInt64, width: Int, value: UInt64) -> Bool { false }
 }
 
 public struct SVMGuestConfiguration: Sendable {
@@ -187,6 +198,11 @@ public struct SVMGuestCpu {
   private var tscOffset: UInt64
   private var lastTimer: UInt64 = 0
   private var timerStarted = false
+  /// True once this vCPU's exact software APIC state has established its
+  /// AVIC backing page. Before then backing bytes are not hardware evidence;
+  /// after then an entry can commit posted IRR bits and accelerated writes
+  /// that the next boundary must import before publication overwrites them.
+  private var avicPublished = false
   private var access: X64MMIOAccess?
   /// A device memory-source arithmetic read whose result is a register
   /// write, RFLAGS or both.
@@ -712,6 +728,105 @@ public struct SVMGuestCpu {
       bus.send(message, from: configuration.index) { effect(.ipi($0)) }
       return true
     }
+  }
+
+  /// Import fixed edge-triggered IRR bits hardware committed in this vCPU's
+  /// AVIC backing page. Software remains the delivery authority: these bits
+  /// are added to the software pending state exactly as hardware evidence,
+  /// while acknowledgement, in-service state and EOI effects stay with the
+  /// in-kernel APIC rather than being inferred from backing bytes.
+  private mutating func importAvicRequests<P: SVMProcessor>(
+    _ p: inout P, bus: inout X64ApicBus, backing: X64AvicBackingMap
+  ) -> Bool {
+    let cpu = configuration.index
+    guard configuration.avicBacking != 0,
+      let page = backing.page(cpu), page == configuration.avicBacking,
+      let requested = X64AvicBacking.interruptRequests(
+        page: page, { p.readMachine(physical: $0, width: $1) })
+    else { return false }
+    return bus.access(cpu: cpu) { $0.acceptBackedEdgeInterrupts(requested) }
+  }
+
+  /// Publish this vCPU's software APIC state into the pinned AVIC backing
+  /// page immediately before an entry. The machine-wide backing map is the
+  /// ownership proof that the VMCB names the page belonging to this CPU;
+  /// without it entry would let hardware consume memory this composition
+  /// cannot prove is private, pinned and non-overlapping.
+  private mutating func publishAvic<P: SVMProcessor>(
+    _ p: inout P, bus: inout X64ApicBus, backing: X64AvicBackingMap?
+  ) -> Bool {
+    guard configuration.avicBacking != 0 else { return true }
+    let cpu = configuration.index
+    guard let backing, backing.page(cpu) == configuration.avicBacking
+    else { return false }
+    // Once this software state has established the page, hardware may have
+    // posted fixed edges since the last boundary. Import them before the
+    // publication bitmaps are overwritten; before the first publication an
+    // empty or stale page is not evidence at all.
+    if avicPublished, !importAvicRequests(&p, bus: &bus, backing: backing) {
+      return false
+    }
+    let state = bus.access(cpu: cpu) { $0.capture() }
+    let published = X64AvicBacking.publish(
+      state: state, page: configuration.avicBacking,
+      apicIdentifier: bus.apics[cpu].identifier
+    ) { physical, width, value in
+      p.writeMachine(physical: physical, width: width, value: value)
+    }
+    if published { avicPublished = true }
+    return published
+  }
+
+  /// Import exactly what hardware changed in the backing page during an
+  /// entry: posted fixed-edge IRR bits first, then the register bytes an
+  /// accelerated value-only write can have completed without an exit. EOI
+  /// and interrupt-command side effects are not synthesized here; their trap
+  /// and incomplete-IPI exits are handled below exactly once. The command's
+  /// read-only delivery-status bit is hardware progress evidence rather than
+  /// software register state, so it is masked before the capture/restore
+  /// validator judges the register image.
+  private mutating func synchronizeAvic<P: SVMProcessor>(
+    _ p: inout P, bus: inout X64ApicBus, backing: X64AvicBackingMap?
+  ) -> Bool {
+    guard configuration.avicBacking != 0 else { return true }
+    let cpu = configuration.index
+    guard let backing, backing.page(cpu) == configuration.avicBacking,
+      importAvicRequests(&p, bus: &bus, backing: backing)
+    else { return false }
+
+    var state = bus.access(cpu: cpu) { $0.capture() }
+    func backingRegister(_ offset: UInt32) -> UInt32? {
+      X64AvicBacking.read32(page: configuration.avicBacking, offset: offset) {
+        p.readMachine(physical: $0, width: $1)
+      }
+    }
+    guard let priority = backingRegister(0x80), let logical = backingRegister(0xd0),
+      let format = backingRegister(0xe0), let spurious = backingRegister(0xf0),
+      let error = backingRegister(0x280), let commandLow = backingRegister(0x300),
+      let commandHigh = backingRegister(0x310), let timerLvt = backingRegister(0x320),
+      let cmci = backingRegister(0x2f0), let thermal = backingRegister(0x330),
+      let performance = backingRegister(0x340), let lint0 = backingRegister(0x350),
+      let lint1 = backingRegister(0x360), let lvtError = backingRegister(0x370),
+      let divide = backingRegister(0x3e0), let initial = backingRegister(0x380),
+      let current = backingRegister(0x390)
+    else { return false }
+    state.words[1] = UInt64(priority)
+    state.words[2] = UInt64(logical)
+    state.words[3] = UInt64(format)
+    state.words[4] = UInt64(spurious)
+    state.words[5] = UInt64(error)
+    state.words[7] = UInt64(commandHigh) << 32 | UInt64(commandLow & ~(1 << 12))
+    state.words[8] = UInt64(timerLvt)
+    state.words[9] = UInt64(cmci)
+    state.words[10] = UInt64(thermal)
+    state.words[11] = UInt64(performance)
+    state.words[12] = UInt64(lint0)
+    state.words[13] = UInt64(lint1)
+    state.words[14] = UInt64(lvtError)
+    state.words[15] = UInt64(divide)
+    state.words[16] = UInt64(initial)
+    state.words[17] = UInt64(current)
+    return bus.access(cpu: cpu) { $0.restore(state) }
   }
 
   // MARK: Model-specific registers
@@ -1602,7 +1717,15 @@ public struct SVMGuestCpu {
       advanceTimer(now, &bus)
       deliver(&bus)
       put(VMCB.rax, registers[0])
+      guard publishAvic(&p, bus: &bus, backing: avicBacking) else {
+        failed = true
+        return .failed
+      }
       guard p.enter(spills: registers + 1, state: &volatile, tscRatio: entryTscRatio) else {
+        failed = true
+        return .failed
+      }
+      guard synchronizeAvic(&p, bus: &bus, backing: avicBacking) else {
         failed = true
         return .failed
       }

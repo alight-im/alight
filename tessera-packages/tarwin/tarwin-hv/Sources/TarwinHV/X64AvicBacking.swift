@@ -41,7 +41,7 @@ public struct X64AvicBackingMap: @unchecked Sendable {
   }
 }
 
-/// Architecture encodings and fixed-shape imports of an AVIC backing page.
+/// Architecture encodings and fixed-cost transfers of an AVIC backing page.
 /// `read` is the processor/memory-owner boundary for a little-endian load
 /// of exactly `width` bytes at a machine physical address; it is a closure
 /// rather than a pointer because the backing page is pinned machine memory,
@@ -65,6 +65,47 @@ public enum X64AvicBacking {
       let value = read(page + UInt64(offset), 4), value >> 32 == 0
     else { return nil }
     return UInt32(value)
+  }
+
+  /// Write one aligned 32-bit APIC register in a backing page. A partial
+  /// store is machine-memory corruption, never publication of the register.
+  public static func write32(
+    page: UInt64, offset: UInt32, value: UInt32,
+    _ write: (UInt64, Int, UInt64) -> Bool
+  ) -> Bool {
+    guard page != 0, page & 4095 == 0, offset < 0x400, offset & 0xf == 0
+    else { return false }
+    return write(page + UInt64(offset), 4, UInt64(value))
+  }
+
+  /// Publish one architectural interrupt bitmap in the sixteen-byte-strided
+  /// local-APIC layout. Every word is written or the bitmap is not considered
+  /// published; the caller treats false as machine-memory corruption and does
+  /// not enter the guest.
+  public static func publishBitmap(
+    page: UInt64, base: UInt32, vectors: VectorSet,
+    _ write: (UInt64, Int, UInt64) -> Bool
+  ) -> Bool {
+    var pair = 0
+    while pair < 4 {
+      let lanes: UInt64
+      switch pair {
+      case 0: lanes = vectors.a
+      case 1: lanes = vectors.b
+      case 2: lanes = vectors.c
+      default: lanes = vectors.d
+      }
+      var half = 0
+      while half < 2 {
+        let index = UInt32(pair * 2 + half)
+        let value = UInt32(truncatingIfNeeded: lanes >> UInt64(half * 32))
+        guard write32(page: page, offset: base + index * 16, value: value, write)
+        else { return false }
+        half += 1
+      }
+      pair += 1
+    }
+    return true
   }
 
   /// Import the IRR bitmap hardware committed in the backing page. The APIC
@@ -125,5 +166,51 @@ public enum X64AvicBacking {
     // used by the routing model carries it in bits 32...63.
     let destination = wide ? UInt64(high) << 32 : UInt64(high & 0xff00_0000) << 32
     return destination | UInt64(low)
+  }
+
+  /// Publish the software APIC state hardware may consume during one entry.
+  /// The in-kernel APIC remains routing, arbitration, startup and timer
+  /// authority; these bytes are the register image hardware reads and the
+  /// image accelerated value-only writes start from. EOI is write-only and
+  /// the read-only priority registers are hardware derived, so neither is
+  /// published here. Timer counts are synchronization bytes only: the timer
+  /// model's arithmetic is not replaced by the backing page.
+  public static func publish(
+    state: X64ApicState, page: UInt64, apicIdentifier: UInt32,
+    _ write: (UInt64, Int, UInt64) -> Bool
+  ) -> Bool {
+    func word(_ index: Int, at offset: UInt32) -> Bool {
+      guard state.words[index] >> 32 == 0 else { return false }
+      return write32(
+        page: page, offset: offset, value: UInt32(state.words[index]), write)
+    }
+
+    guard write32(
+      page: page, offset: 0x20, value: (apicIdentifier & 0xff) << 24, write),
+      write32(page: page, offset: 0x30, value: 0x14 | 6 << 16, write),
+      word(1, at: 0x80), word(2, at: 0xd0), word(3, at: 0xe0),
+      word(4, at: 0xf0), word(5, at: 0x280),
+      write32(
+        page: page, offset: interruptCommandLowOffset,
+        value: UInt32(truncatingIfNeeded: state.words[7]), write),
+      write32(
+        page: page, offset: interruptCommandHighOffset,
+        value: UInt32(truncatingIfNeeded: state.words[7] >> 32), write),
+      word(8, at: 0x320), word(9, at: 0x2f0), word(10, at: 0x330),
+      word(11, at: 0x340), word(12, at: 0x350), word(13, at: 0x360),
+      word(14, at: 0x370), word(15, at: 0x3e0), word(16, at: 0x380),
+      word(17, at: 0x390)
+    else { return false }
+
+    func bitmap(_ firstWord: Int, base: UInt32) -> Bool {
+      var vectors = VectorSet()
+      vectors.a = state.words[firstWord]
+      vectors.b = state.words[firstWord + 1]
+      vectors.c = state.words[firstWord + 2]
+      vectors.d = state.words[firstWord + 3]
+      return publishBitmap(page: page, base: base, vectors: vectors, write)
+    }
+    return bitmap(20, base: interruptRequestBase) && bitmap(24, base: 0x100)
+      && bitmap(28, base: 0x180)
   }
 }

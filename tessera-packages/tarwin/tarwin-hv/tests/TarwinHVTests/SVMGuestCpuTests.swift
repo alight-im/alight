@@ -20,6 +20,7 @@ private final class Replay {
   /// every VMRUN. Zero records the no-facility case rather than a ratio.
   var tscRatios: [UInt64] = []
   var failEntry = false
+  var failMachineWrites = false
 
   init() {
     vmcb.initializeMemory(as: UInt8.self, repeating: 0, count: 4096)
@@ -88,6 +89,15 @@ private struct Processor: SVMProcessor {
   }
   func readMachine(physical: UInt64, width: Int) -> UInt64? {
     readGuest(physical: physical, width: width)
+  }
+  func writeMachine(physical: UInt64, width: Int, value: UInt64) -> Bool {
+    guard !replay.failMachineWrites,
+      physical + UInt64(width) <= UInt64(replay.memory.count)
+    else { return false }
+    for i in 0..<width {
+      replay.memory[Int(physical) + i] = UInt8(truncatingIfNeeded: value >> UInt64(8 * i))
+    }
+    return true
   }
   func guestRecord(physical: UInt64, length: Int) -> UnsafeMutableRawPointer? { nil }
   func isDevice(physical: UInt64, width: UInt64) -> Bool { physical >= 0xd000_0000 }
@@ -217,13 +227,30 @@ private final class Guest {
       replay.memory[Int(physical) + byte] = UInt8(truncatingIfNeeded: value >> UInt32(8 * byte))
     }
   }
+  /// One aligned 32-bit value in machine memory.
+  func machineLoad32(_ physical: UInt64) -> UInt32 {
+    var value: UInt32 = 0
+    for byte in 0..<4 {
+      value |= UInt32(replay.memory[Int(physical) + byte]) << UInt32(8 * byte)
+    }
+    return value
+  }
   /// AVIC reported an access to its backing page. Trap writes are already
   /// instruction-complete, so this script advances RIP as hardware does.
+  /// `backingWrites` happen inside the entry, after the run path's
+  /// pre-entry publication exactly as a hardware write does.
   func avicUnaccelerated(
     offset: UInt64, write: Bool, vector: UInt64 = 0, trap: Bool = true,
-    instructionLength: UInt64 = 3
+    instructionLength: UInt64 = 3, backingWrites: [(UInt64, UInt32)] = []
   ) {
+    let backing = backingStorage[0]
     replay.script.append { replay, _ in
+      for (backingOffset, value) in backingWrites {
+        for byte in 0..<4 {
+          replay.memory[Int(backing + backingOffset) + byte] =
+            UInt8(truncatingIfNeeded: value >> UInt32(8 * byte))
+        }
+      }
       if trap { replay.write(VMCB.rip, replay.read(VMCB.rip) &+ instructionLength) }
       replay.stop(
         SVMExitCode.avicUnaccelerated,
@@ -791,6 +818,159 @@ private final class Guest {
   #expect(record.reason == .hypercall && record.hypercall?.kind == .vmmcall)
 }
 
+@Test func svmAvicBackingPublicationWritesTheSoftwareApicImage() throws {
+  let guest = try Guest()
+  guest.bus.access(cpu: 0) { apic in
+    _ = apic.writePage(offset: 0x80, value: 0x40)
+    _ = apic.writePage(offset: 0xf0, value: 0x1ff)
+    let accepted = apic.accept(vector: 0x51, levelTriggered: false)
+    #expect(accepted)
+  }
+  guard case .preempted = guest.run() else {
+    Issue.record("the first AVIC entry did not complete")
+    return
+  }
+  let backing = guest.cpus[0].configuration.avicBacking
+  #expect(guest.machineLoad32(backing + 0x80) == 0x40)
+  #expect(guest.machineLoad32(backing + 0xf0) == 0x1ff)
+  #expect(guest.machineLoad32(backing + 0x30) == (0x14 | 6 << 16))
+  #expect(guest.machineLoad32(backing + 0x320) == 1 << 16)
+  // Vector 0x51 is bit 17 of IRR word two at 0x220.
+  #expect(guest.machineLoad32(backing + 0x220) == 1 << 17)
+}
+
+@Test func svmAvicBackingImportsAnAcceleratedValueOnlyWrite() throws {
+  let guest = try Guest()
+  let backing = guest.cpus[0].configuration.avicBacking
+  // Hardware completes a TPR write without an exit. The boundary imports the
+  // completed value before any later software APIC decision uses it.
+  guest.replay.script.append { replay, _ in
+    let value: UInt32 = 0x60
+    for byte in 0..<4 {
+      replay.memory[Int(backing + 0x80) + byte] =
+        UInt8(truncatingIfNeeded: value >> UInt32(8 * byte))
+    }
+    replay.stop(SVMExitCode.intr)
+  }
+  guard case .preempted = guest.run() else {
+    Issue.record("the accelerated-write entry did not complete")
+    return
+  }
+  #expect(guest.bus.apics[0].taskPriority == 0x60)
+}
+
+@Test func svmAvicBackingImportsPostedIrrBeforeSoftwarePublication() throws {
+  let guest = try Guest()
+  guest.bus.access(cpu: 0) { _ = $0.writePage(offset: 0xf0, value: 0x1ff) }
+  let backing = guest.cpus[0].configuration.avicBacking
+  // During this entry another processor's posted-interrupt doorbell leaves
+  // fixed vector 0x20 in bit zero of IRR word one. Publication before the
+  // next entry must not erase it before software delivery state accepts it.
+  guest.replay.script.append { replay, _ in
+    for byte in 0..<4 {
+      replay.memory[Int(backing + 0x210) + byte] =
+        UInt8(truncatingIfNeeded: UInt32(1) >> UInt32(8 * byte))
+    }
+    replay.stop(SVMExitCode.intr)
+  }
+  guard case .preempted = guest.run() else {
+    Issue.record("the posted-interrupt entry did not complete")
+    return
+  }
+  #expect(guest.bus.apics[0].deliverable == 0x20)
+}
+
+@Test func svmAvicBackingImportsCommandWithoutItsBusyBit() throws {
+  let guest = try Guest()
+  let backing = guest.cpus[0].configuration.avicBacking
+  // Hardware progress evidence may leave read-only delivery status set in
+  // the backing command. The imported register state carries the command's
+  // writable value, not the transient progress bit.
+  guest.replay.script.append { replay, _ in
+    let value: UInt32 = 1 << 12 | 0x51
+    for byte in 0..<4 {
+      replay.memory[Int(backing + 0x300) + byte] =
+        UInt8(truncatingIfNeeded: value >> UInt32(8 * byte))
+    }
+    replay.stop(SVMExitCode.intr)
+  }
+  guard case .preempted = guest.run() else {
+    Issue.record("the busy-command entry did not complete")
+    return
+  }
+  #expect(guest.bus.access(cpu: 0) { $0.readPage(offset: 0x300) } == 0x51)
+}
+
+@Test func svmAvicBackingPublicationRoundTripsX2ApicState() throws {
+  let guest = try Guest()
+  guest.wrmsr(
+    0x1b, X64LocalApicRegisters.defaultBase | 1 << 8 | 1 << 10 | 1 << 11)
+  guest.wrmsr(0x80f, 0x1ff)
+  guest.wrmsr(0x808, 0x60)
+  guard case .preempted = guest.run() else {
+    Issue.record("the x2APIC AVIC entries did not complete")
+    return
+  }
+  let backing = guest.cpus[0].configuration.avicBacking
+  #expect(guest.machineLoad32(backing + 0x80) == 0x60)
+  #expect(guest.machineLoad32(backing + 0xd0) == 1)
+  #expect(guest.machineLoad32(backing + 0xe0) == 0xffff_ffff)
+  #expect(guest.bus.apics[0].taskPriority == 0x60)
+}
+
+@Test func svmAvicUnpublishedBackingIsNotHardwareEvidence() throws {
+  let guest = try Guest()
+  guest.bus.access(cpu: 0) { _ = $0.writePage(offset: 0xf0, value: 0x1ff) }
+  let backing = guest.cpus[0].configuration.avicBacking
+  // Before software has ever established this page its bytes are stale memory,
+  // not posted-interrupt evidence. First publication replaces them.
+  guest.machineStore32(backing + 0x200, 1 << 16)
+  guard case .preempted = guest.run() else {
+    Issue.record("the first AVIC publication did not complete")
+    return
+  }
+  #expect(guest.bus.apics[0].deliverable == nil)
+  #expect(guest.machineLoad32(backing + 0x200) == 0)
+}
+
+@Test func svmAvicInvalidBackedRegisterFailsClosed() throws {
+  let guest = try Guest()
+  let backing = guest.cpus[0].configuration.avicBacking
+  // Task priority is architecturally eight bits. A backing byte outside that
+  // shape is machine-memory corruption, not a guest register import.
+  guest.replay.script.append { replay, _ in
+    replay.memory[Int(backing + 0x80)] = 0
+    replay.memory[Int(backing + 0x81)] = 1
+    replay.stop(SVMExitCode.intr)
+  }
+  guard case .failed = guest.run() else {
+    Issue.record("an invalid AVIC register image did not fail the vCPU")
+    return
+  }
+}
+
+@Test func svmAvicMissingBackingMapRefusesEntry() throws {
+  let guest = try Guest()
+  let outcome = guest.cpus[0].run(
+    &guest.processor, bus: &guest.bus, slice: 1_000_000, avicBacking: nil
+  ) { _ in }
+  guard case .failed = outcome else {
+    Issue.record("AVIC entered without its machine-wide backing ownership proof")
+    return
+  }
+  #expect(guest.replay.entries.isEmpty)
+}
+
+@Test func svmAvicPublicationFailureRefusesEntry() throws {
+  let guest = try Guest()
+  guest.replay.failMachineWrites = true
+  guard case .failed = guest.run() else {
+    Issue.record("an unpublished AVIC backing page did not fail the vCPU")
+    return
+  }
+  #expect(guest.replay.entries.isEmpty)
+}
+
 @Test func svmAvicIncompleteFixedIpiReachesATarget() throws {
   let guest = try Guest(cpuCount: 2)
   // CPU1 is an xAPIC target with the spurious vector enabled.
@@ -867,8 +1047,7 @@ private final class Guest {
   }
   // EOI is a completed backing-page write whose value is architecturally
   // zero; the side effect is performed once by the software APIC.
-  guest.machineStore32(guest.backingStorage[0] + 0xb0, 0)
-  guest.avicUnaccelerated(offset: 0xb0, write: true)
+  guest.avicUnaccelerated(offset: 0xb0, write: true, backingWrites: [(0xb0, 0)])
   guard case .preempted = guest.run() else {
     Issue.record("an AVIC EOI trap was not consumed in the kernel")
     return
@@ -881,9 +1060,8 @@ private final class Guest {
   guest.bus.access(cpu: 1) { _ = $0.writePage(offset: 0xf0, value: 0x1ff) }
   // The low ICR write is complete before the trap. The high half carries
   // xAPIC destination 1 in bits 24...31 and the low half fixed vector 0x51.
-  guest.machineStore32(guest.backingStorage[0] + 0x300, 0x51)
-  guest.machineStore32(guest.backingStorage[0] + 0x310, 1 << 24)
-  guest.avicUnaccelerated(offset: 0x300, write: true)
+  guest.avicUnaccelerated(
+    offset: 0x300, write: true, backingWrites: [(0x300, 0x51), (0x310, 1 << 24)])
   guard case .preempted = guest.run() else {
     Issue.record("an AVIC ICR trap was not consumed in the kernel")
     return
