@@ -68,10 +68,17 @@ final class UdpMailboxCoreTests: XCTestCase {
     guard let smaller = worker.pumpMailbox(31) else { return XCTFail("smaller mailbox missing") }
     XCTAssertEqual(input(smaller, [1, 2, 3], destination: [192, 0, 2, 3], port: 9001), .full)
     XCTAssertEqual(input(smaller, [1, 2], destination: [192, 0, 2, 3], port: 9001), .queued)
-    XCTAssertFalse(worker.setDatagramBuffer(31, receive: true, bytes: 3))
-    XCTAssertEqual(worker.datagramBuffer(31, receive: true), 2)
-    XCTAssertFalse(worker.setDatagramBuffer(31, receive: false, bytes: 3))
-    XCTAssertEqual(worker.datagramBuffer(31, receive: false), 2)
+    // Binding sizes the fixed memory to the larger of the bind size and the
+    // pre-bind budget, so a post-bind budget moves freely inside that memory
+    // — here max(4, 2) — while any budget beyond it is refused unchanged.
+    XCTAssertTrue(worker.setDatagramBuffer(31, receive: true, bytes: 3))
+    XCTAssertEqual(worker.datagramBuffer(31, receive: true), 3)
+    XCTAssertTrue(worker.setDatagramBuffer(31, receive: false, bytes: 3))
+    XCTAssertEqual(worker.datagramBuffer(31, receive: false), 3)
+    XCTAssertFalse(worker.setDatagramBuffer(31, receive: true, bytes: 5))
+    XCTAssertEqual(worker.datagramBuffer(31, receive: true), 3)
+    XCTAssertFalse(worker.setDatagramBuffer(31, receive: false, bytes: 5))
+    XCTAssertEqual(worker.datagramBuffer(31, receive: false), 3)
   }
 
   func testCoreCorkUsesFixedMemoryAndEgressPublishesInOrder() {

@@ -420,7 +420,12 @@ final class EndpointFilterBenchmarkTests: XCTestCase {
   }
 
   func testDeliveryCostDoesNotGrowWithOtherEndpointsFilters() {
-    let worker = NetWorker(capacity: 16, interface: 7, epoch: 1, entropy: { (0x1234_5678, nil) })
+    // Fixed-memory geometry is explicit: the dense measurement below
+    // admits endpoints up to koid 4097, so the worker is composed with
+    // exactly that simultaneous-endpoint inventory.
+    let worker = NetWorker(
+      capacity: 16, interface: 7, epoch: 1, entropy: { (0x1234_5678, nil) },
+      endpointLimit: 4097)
     func bind(_ koid: UInt64, port: UInt16) {
       XCTAssertTrue(worker.createEndpoint(koid: koid))
       XCTAssertNil(

@@ -54,8 +54,10 @@ final class ReferencedTransmitTableTests: XCTestCase {
       words.deallocate()
       objects.deallocate()
     }
-    let six = (0..<6).map { NetDmaVector(address: UInt64(0x1000 + $0 * 16), bytes: 7) }
-    let three = (0..<3).map { NetDmaVector(address: UInt64(0x2000 + $0 * 16), bytes: 9) }
+    // The first DMA vector covers the contiguous header exactly, so its
+    // byte count is the one-byte packet these registrations carry.
+    let six = (0..<6).map { NetDmaVector(address: UInt64(0x1000 + $0 * 16), bytes: $0 == 0 ? 1 : 7) }
+    let three = (0..<3).map { NetDmaVector(address: UInt64(0x2000 + $0 * 16), bytes: $0 == 0 ? 1 : 9) }
     XCTAssertTrue(table.insert(pin: 11, record: ReferencedTransmit(vectors: six, packet: [0x45])))
     // The default geometry has only eight shared vector slots for two pins:
     // the second pin has a record slot but not enough shared logical vector
@@ -75,8 +77,10 @@ final class ReferencedTransmitTableTests: XCTestCase {
       words.deallocate()
       objects.deallocate()
     }
+    // First-vector byte counts cover the one-byte headers exactly; the
+    // payload fragments behind them carry the scatter shape being tested.
     func vectors(_ base: UInt64, _ count: Int) -> [NetDmaVector] {
-      (0..<count).map { NetDmaVector(address: base + UInt64($0 * 16), bytes: 5) }
+      (0..<count).map { NetDmaVector(address: base + UInt64($0 * 16), bytes: $0 == 0 ? 1 : 5) }
     }
     XCTAssertTrue(table.insert(pin: 41, record: ReferencedTransmit(vectors: vectors(0x1000, 2), packet: [0x45])))
     XCTAssertTrue(table.insert(pin: 42, record: ReferencedTransmit(vectors: vectors(0x2000, 2), packet: [0x45])))
@@ -195,5 +199,97 @@ final class ReferencedTransmitTableTests: XCTestCase {
     XCTAssertTrue(
       worker.registerReferencedTransmit(
         pin: 2, vectors: [NetDmaVector(address: 2, bytes: 1)], packet: [0x45]))
+  }
+
+  func testZeroPinAndEmptyShapesAreRefusedWithoutConsumingFixedStorage() {
+    let (table, objects, words) = makeTable()
+    defer {
+      table.removeAll()
+      words.deallocate()
+      objects.deallocate()
+    }
+    // Pin zero is never a valid registration: it is the empty-list encoding
+    // of the fixed storage itself.
+    XCTAssertFalse(table.insert(pin: 0, record: record(0x45)))
+    // A transmit without vectors carries no DMA shape the driver can
+    // publish, and one without header bytes carries no wire evidence.
+    XCTAssertFalse(
+      table.insert(pin: 51, record: ReferencedTransmit(vectors: [], packet: [0x45])))
+    XCTAssertFalse(
+      table.insert(
+        pin: 51, record: ReferencedTransmit(
+          vectors: [NetDmaVector(address: 0x1000, bytes: 1)], packet: [])))
+    XCTAssertEqual(table.count, 0)
+    XCTAssertFalse(table.contains(0))
+    XCTAssertFalse(table.contains(51))
+    // None of the refusals consumed pin or vector slots.
+    XCTAssertTrue(table.insert(pin: 51, record: record(0x45)))
+    XCTAssertTrue(table.insert(pin: 52, record: record(0x46)))
+    XCTAssertEqual(table.count, 2)
+  }
+
+  func testScopedViewsFollowRegistrationOrderAndAbsentPins() {
+    let (table, objects, words) = makeTable()
+    defer {
+      table.removeAll()
+      words.deallocate()
+      objects.deallocate()
+    }
+    let chain = [
+      NetDmaVector(address: 0x1000, bytes: 2),
+      NetDmaVector(address: 0x2000, bytes: 3),
+      NetDmaVector(address: 0x3000, bytes: 4),
+    ]
+    XCTAssertTrue(table.insert(pin: 61, record: ReferencedTransmit(
+      vectors: [
+        NetDmaVector(address: 0x1000, bytes: 1),
+        chain[1], chain[2],
+      ], packet: [0x60])))
+    XCTAssertEqual(table.vectorCount(61), 3)
+    XCTAssertNil(table.vectorCount(62))
+    var visited: [NetDmaVector] = []
+    XCTAssertTrue(table.forEachVector(61) { visited.append($0) })
+    XCTAssertEqual(visited, [NetDmaVector(address: 0x1000, bytes: 1), chain[1], chain[2]])
+    XCTAssertFalse(table.forEachVector(62) { _ in })
+    XCTAssertEqual(table.withPacketBytes(61) { $0.count }, 1)
+    XCTAssertEqual(table.withPacketBytes(61) { $0[0] }, 0x60)
+    XCTAssertNil(table.withPacketBytes(62) { $0.count })
+    // Removal of one pin is exact: the absent-pin answers appear without
+    // disturbing any other registration's scoped views.
+    XCTAssertFalse(table.remove(62))
+    XCTAssertTrue(table.insert(pin: 62, record: record(0x61)))
+    XCTAssertTrue(table.remove(61))
+    XCTAssertNil(table.vectorCount(61))
+    XCTAssertFalse(table.forEachVector(61) { _ in })
+    XCTAssertEqual(table.vectorCount(62), 1)
+    var remaining: [NetDmaVector] = []
+    XCTAssertTrue(table.forEachVector(62) { remaining.append($0) })
+    XCTAssertEqual(remaining, [NetDmaVector(address: 0x1000, bytes: 1)])
+  }
+
+  func testRemoveAllReturnsEveryPinAndVectorSlotToTheFixedPools() {
+    let (table, objects, words) = makeTable()
+    defer {
+      table.removeAll()
+      words.deallocate()
+      objects.deallocate()
+    }
+    let wide = (0..<4).map { NetDmaVector(address: UInt64(0x4000 + $0 * 16), bytes: 2) }
+    XCTAssertTrue(table.insert(pin: 71, record: ReferencedTransmit(
+      vectors: [NetDmaVector(address: 0x4000, bytes: 1), wide[1], wide[2], wide[3]],
+      packet: [0x45])))
+    XCTAssertTrue(table.insert(pin: 72, record: record(0x46)))
+    table.removeAll()
+    XCTAssertEqual(table.count, 0)
+    XCTAssertNil(table.record(71))
+    // The full default geometry is available again: two pins of four
+    // vectors each fit exactly as they did before the first registration.
+    XCTAssertTrue(table.insert(pin: 73, record: ReferencedTransmit(
+      vectors: [NetDmaVector(address: 0x5000, bytes: 1), wide[1], wide[2], wide[3]],
+      packet: [0x47])))
+    XCTAssertTrue(table.insert(pin: 74, record: ReferencedTransmit(
+      vectors: [NetDmaVector(address: 0x6000, bytes: 1), wide[1], wide[2], wide[3]],
+      packet: [0x48])))
+    XCTAssertEqual(table.count, 2)
   }
 }
