@@ -149,6 +149,77 @@ struct BuildFileOperationsTests {
     #expect(fixture.orphanFiles().isEmpty)
   }
 
+  /// FUSE's kernel lookup references are independent of opens: forgetting
+  /// the last reference does not remove the orphan while an open remains,
+  /// and the final open release does.
+  @Test func testARemovedFileSurvivesForgetWhileOpen() async throws {
+    let fixture = try BackingFixture()
+    defer { fixture.remove() }
+    let inode = try await fixture.makeFile("used.txt", "still here")
+    await fixture.backing.retainInode(inode)
+    try await fixture.backing.open(inode)
+    try await fixture.backing.unlink(Backing.rootInode, name: "used.txt", keeping: .keepWhileUsed)
+
+    await fixture.backing.releaseInode(inode, lookups: 1)
+    let afterForget = fixture.orphanFiles()
+    await fixture.backing.release(inode)
+
+    #expect(afterForget == ["\(inode)"] && fixture.orphanFiles().isEmpty)
+  }
+
+  /// The same race in the other order: the final close does not remove a
+  /// file the kernel still references; its later forget does.
+  @Test func testARemovedFileSurvivesCloseWhileReferenced() async throws {
+    let fixture = try BackingFixture()
+    defer { fixture.remove() }
+    let inode = try await fixture.makeFile("referenced.txt", "still here")
+    await fixture.backing.retainInode(inode)
+    try await fixture.backing.open(inode)
+    try await fixture.backing.unlink(
+      Backing.rootInode, name: "referenced.txt", keeping: .keepWhileUsed)
+
+    await fixture.backing.release(inode)
+    let afterClose = fixture.orphanFiles()
+    await fixture.backing.releaseInode(inode, lookups: 1)
+
+    #expect(afterClose == ["\(inode)"] && fixture.orphanFiles().isEmpty)
+  }
+
+  /// Lookup references balance by count: forgetting one of two does not
+  /// finish the inode, forgetting the second does.
+  @Test func testForgetReleasesOnlyTheLastLookupReference() async throws {
+    let fixture = try BackingFixture()
+    defer { fixture.remove() }
+    let inode = try await fixture.makeFile("counted.txt", "still here")
+    await fixture.backing.retainInode(inode)
+    await fixture.backing.retainInode(inode)
+    try await fixture.backing.unlink(Backing.rootInode, name: "counted.txt", keeping: .keepWhileUsed)
+
+    await fixture.backing.releaseInode(inode, lookups: 1)
+    let afterFirstForget = fixture.orphanFiles()
+    await fixture.backing.releaseInode(inode, lookups: 1)
+
+    #expect(afterFirstForget == ["\(inode)"] && fixture.orphanFiles().isEmpty)
+  }
+
+  /// The kernel's batch forget finishes every inode it holds, as one batch.
+  @Test func testABatchForgetReleasesEveryFinishedOrphan() async throws {
+    let fixture = try BackingFixture()
+    defer { fixture.remove() }
+    var batch: [(inode: UInt64, lookups: UInt64)] = []
+    for index in 0..<8 {
+      let name = "batch-\(index).o"
+      let inode = try await fixture.makeFile(name, "still here")
+      await fixture.backing.retainInode(inode)
+      try await fixture.backing.unlink(Backing.rootInode, name: name, keeping: .keepWhileUsed)
+      batch.append((inode: inode, lookups: 1))
+    }
+
+    await fixture.backing.releaseInodes(batch)
+
+    #expect(fixture.orphanFiles().isEmpty)
+  }
+
   /// An atomic save (`rename` over a file someone has open) leaves the
   /// reader on the old contents and the name on the new; the replacement
   /// is still a single `rename`.

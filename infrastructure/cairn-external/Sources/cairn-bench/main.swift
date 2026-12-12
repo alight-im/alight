@@ -342,6 +342,9 @@ func usage() -> Never {
     output-remove         iterative removal of a generated-output tree
     inode-renames         2,000 build-output renames with --files paths already
                           numbered (the file system's path ↔ inode map)
+    mount-unlink-forget   --files create/unlink/forget lifecycles through the
+                          file-system backing (removed contents die with the
+                          last kernel reference)
     transport-recovery    --files concurrent reads recovering together;
                           `changes` is the number of shared health probes
     credential-maintenance  --files daemon maintenance checks against an unchanged,
@@ -902,6 +905,47 @@ do {
       for index in 0..<2_000 {
         await journal.rename(from: ".build/out/object-\(index).o.tmp", to: ".build/out/object-\(index).o")
       }
+    }
+  }
+  if options.cases.contains("mount-unlink-forget") {
+    // A build tree being removed through FUSE: every file was looked up,
+    // then unlinked, then forgotten. The lifecycle must stay flat in the
+    // number of files, and no orphan may survive the last reference.
+    let lifecycleRoot = options.root.appendingPathComponent("mount-lifecycle.files", isDirectory: true)
+    try FileManager.default.createDirectory(at: lifecycleRoot, withIntermediateDirectories: true)
+    let lifecycleStore = LocalStore(home: home)
+    let lifecycleWorkspace = Workspace(
+      api: api,
+      cache: BlobCache(directory: lifecycleStore.blobsDirectory),
+      state: WorkspaceState(
+        id: "mountlifecycle", repo: "bench",
+        root: lifecycleRoot.path(percentEncoded: false), base: 1, populated: [""]),
+      store: lifecycleStore)
+    let backing = Backing(
+      workspace: lifecycleWorkspace, files: lifecycleRoot, persistentInodes: false)
+    let removed = try await measure(
+      label: options.label, caseName: "mount-unlink-forget", files: options.files,
+      fileBytes: options.fileBytes, repeatIndex: 0, changes: { $0 }
+    ) {
+      var removed = 0
+      var forgotten: [(inode: UInt64, lookups: UInt64)] = []
+      for index in 0..<options.files {
+        let name = "object-\(index).o"
+        let path = try await backing.create(
+          Backing.rootInode, name: name, mode: 0o644, exclusive: true, truncate: false)
+        let inode = await backing.inode(for: path)
+        await backing.retainInode(inode)
+        try await backing.unlink(Backing.rootInode, name: name, keeping: .keepWhileUsed)
+        forgotten.append((inode: inode, lookups: 1))
+        removed += 1
+      }
+      await backing.releaseInodes(forgotten)
+      return removed
+    }
+    let orphans = (try? FileManager.default.contentsOfDirectory(
+      at: backing.orphanFolder, includingPropertiesForKeys: nil)) ?? []
+    if removed != options.files || !orphans.isEmpty {
+      throw ClientError("mount unlink/forget lifecycle left orphans behind")
     }
   }
   if !options.keep {

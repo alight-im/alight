@@ -1533,10 +1533,12 @@ public actor Daemon {
     states.sort { $0.root < $1.root }
     var present: [WorkspaceState] = []
     for state in states {
-      // A mount left by a daemon that stopped answers nothing, so the
-      // folder looks gone; its files are what count.
-      if !FileManager.default.fileExists(atPath: state.root)
-        && !FileManager.default.fileExists(atPath: state.filesRootURL.path(percentEncoded: false))
+      // A mount left by a daemon that stopped answers nothing, so entering
+      // the user-facing folder can hang forever. Its backing is what counts,
+      // and the backing answers without touching that mount; only when it is
+      // gone does the user-facing path matter.
+      if !FileManager.default.fileExists(atPath: state.filesRootURL.path(percentEncoded: false))
+        && !FileManager.default.fileExists(atPath: state.root)
       {
         // Its hash cache describes files that are gone: freed now. The
         // record stays (the folder may be on a volume not mounted yet).
@@ -1547,6 +1549,19 @@ public actor Daemon {
       } else {
         present.append(state)
       }
+      #if os(Linux)
+        if let files = state.filesURL {
+          // Restore runs only in the daemon that holds the machine's daemon
+          // lock, so no previous FUSE server can still be using what it
+          // orphaned. A crash does not run the unmount teardown that clears
+          // those files; without this startup pass they collect forever.
+          do {
+            try Backing.clearOrphans(forFiles: files)
+          } catch {
+            noteFailure("clear orphans before restoring \(state.root)", error)
+          }
+        }
+      #endif
     }
 
     // Registration and projection setup are independent per workspace. A
@@ -1800,8 +1815,10 @@ public actor Daemon {
         return wanted == norm || wanted.hasPrefix(norm + "\\")
       }) else { return false }
       if state.pruned != nil { return true }
-      return !FileManager.default.fileExists(atPath: state.root)
-        && !FileManager.default.fileExists(atPath: state.filesRootURL.path(percentEncoded: false))
+      // As at restore, the backing decides first: looking through a wedged
+      // user-facing mount can hang this command before it ever answers.
+      return !FileManager.default.fileExists(atPath: state.filesRootURL.path(percentEncoded: false))
+        && !FileManager.default.fileExists(atPath: state.root)
     }
   }
 

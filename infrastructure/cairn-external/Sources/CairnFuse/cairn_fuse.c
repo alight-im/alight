@@ -184,6 +184,21 @@ static void cairn_ll_release(fuse_req_t req, fuse_ino_t ino, struct fuse_file_in
   session->ops.release(session->context, (cairn_fuse_request_t)req, ino);
 }
 
+static void cairn_ll_forget(fuse_req_t req, fuse_ino_t ino, uint64_t nlookup) {
+  struct cairn_fuse_session *session = cairn_session_of(req);
+  /* A forget has no reply: it only balances the lookup references taken
+   * by successful entry replies. */
+  session->ops.forget(session->context, ino, nlookup);
+}
+
+static void cairn_ll_forget_multi(fuse_req_t req, size_t count,
+                                  struct fuse_forget_data *forgets) {
+  struct cairn_fuse_session *session = cairn_session_of(req);
+  /* Same shape in the same order (`ino`, then `nlookup`), handed across as
+   * one batch so a large removal does not fan out into a task per inode. */
+  session->ops.forget_multi(session->context, count, (const cairn_fuse_forget_t *)forgets);
+}
+
 static void cairn_ll_fsync(fuse_req_t req, fuse_ino_t ino, int datasync,
                            struct fuse_file_info *info) {
   (void)info;
@@ -405,6 +420,8 @@ cairn_fuse_session_t cairn_fuse_mount(const cairn_fuse_ops *ops, void *context,
   lowlevel.readdir = cairn_ll_readdir;
   lowlevel.create = cairn_ll_create;
   lowlevel.release = cairn_ll_release;
+  lowlevel.forget = cairn_ll_forget;
+  lowlevel.forget_multi = cairn_ll_forget_multi;
 
   session->session =
       fuse_session_new(&session->args, &lowlevel, sizeof(lowlevel), session);

@@ -7,7 +7,8 @@
  * callback received; replies may be made on any thread, after the
  * callback returns — teardown is `cairn_fuse_shutdown` (no callback is in
  * flight after it), then `cairn_fuse_destroy` once every dispatched
- * request has been answered.
+ * request has been answered. `forget` is the one callback without a
+ * request: it balances the lookup reference a successful entry reply took.
  */
 #ifndef CAIRN_FUSE_H
 #define CAIRN_FUSE_H
@@ -25,6 +26,12 @@ typedef struct cairn_fuse_request *cairn_fuse_request_t;
 
 /* A mounted session (`fuse_session_t` plus its worker threads). */
 typedef struct cairn_fuse_session *cairn_fuse_session_t;
+
+/* One inode and lookup count in a batch forget. */
+typedef struct {
+  uint64_t ino;
+  uint64_t nlookup;
+} cairn_fuse_forget_t;
 
 /* A flat `struct stat`: `mode` is `S_IFMT | permissions`, times are
  * sec/nsec pairs — `to_attr` in fuse.rs. */
@@ -86,6 +93,12 @@ typedef struct {
   /* The last close of one `open`/`create`: a file removed while open keeps
    * its contents until then. */
   void (*release)(void *context, cairn_fuse_request_t req, uint64_t ino);
+  /* The kernel dropped `nlookup` lookup references to `ino`. There is no
+   * reply; when they were the removed file's last use, its contents go. */
+  void (*forget)(void *context, uint64_t ino, uint64_t nlookup);
+  /* The same references forgotten in one kernel batch (`rm -rf` of a
+   * large tree is thousands): one callback, not one task per inode. */
+  void (*forget_multi)(void *context, size_t count, const cairn_fuse_forget_t *forgets);
 } cairn_fuse_ops;
 
 /* Replies — each forwards to the `fuse_reply_*` of the same shape;

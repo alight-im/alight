@@ -1508,29 +1508,69 @@ func cloneBlob(_ source: URL, to destination: URL) throws {
 
 // MARK: - Backing
 
-/// Open counts by inode, for front ends that say when a file is opened and
-/// let go (FUSE): a file removed while open keeps its contents until the
-/// last open ends.
-private actor OpenFileTable {
+/// Open and kernel-reference counts by inode. A file system front end can
+/// keep a removed file alive in two independent ways: an open file handle
+/// still reading it, and a lookup reference the kernel has not forgotten
+/// yet. The counts live together so the last release of either kind is
+/// recognised exactly once, however the two races interleave.
+private actor InodeUseTable {
   private var opens: [UInt64: Int] = [:]
+  private var references: [UInt64: UInt64] = [:]
 
-  func retain(_ inode: UInt64) {
+  func retainOpen(_ inode: UInt64) {
     opens[inode, default: 0] += 1
   }
 
-  /// Ends one open; true when it was the last.
-  func release(_ inode: UInt64) -> Bool {
+  /// Ends one open; true only when that was the last use of either kind.
+  func releaseOpen(_ inode: UInt64) -> Bool {
     guard let count = opens[inode] else { return false }
     if count > 1 {
       opens[inode] = count - 1
-      return false
+    } else {
+      opens[inode] = nil
     }
-    opens[inode] = nil
-    return true
+    return opens[inode] == nil && references[inode] == nil
   }
 
   func isOpen(_ inode: UInt64) -> Bool {
     opens[inode] != nil
+  }
+
+  /// One lookup reference the kernel took. FUSE counts every successful
+  /// entry reply; the kernel gives the references back in `forget`.
+  func retainReference(_ inode: UInt64) {
+    references[inode, default: 0] += 1
+  }
+
+  /// Ends `lookups` lookup references; true only when they were the last
+  /// use of either kind. Forgetting more than the table holds is clamped:
+  /// the kernel's count is authoritative once it reaches zero.
+  func releaseReference(_ inode: UInt64, lookups: UInt64) -> Bool {
+    guard let count = references[inode] else { return false }
+    if count > lookups {
+      references[inode] = count - lookups
+    } else {
+      references[inode] = nil
+    }
+    return opens[inode] == nil && references[inode] == nil
+  }
+
+  /// Ends one kernel batch, returning every inode it finished. Keeping the
+  /// batch inside one actor turn costs the references it holds, not a round
+  /// trip per inode when a large tree is forgotten at once.
+  func releaseReferences(_ batch: [(inode: UInt64, lookups: UInt64)]) -> [UInt64] {
+    var finished: [UInt64] = []
+    for item in batch {
+      if releaseReference(item.inode, lookups: item.lookups) {
+        finished.append(item.inode)
+      }
+    }
+    return finished
+  }
+
+  /// Whether either kind of use keeps the inode alive.
+  func isUsed(_ inode: UInt64) -> Bool {
+    opens[inode] != nil || references[inode] != nil
   }
 }
 
@@ -1540,8 +1580,13 @@ public enum RemovedContents: Sendable {
   /// They go at once.
   case discard
   /// They stay while a front end holds the file open (`open` to the last
-  /// `release`): FUSE, which says when files open and close.
+  /// `release`).
   case keepWhileOpen
+  /// They stay while the front end has any use of the inode: an open file,
+  /// or a kernel lookup reference it has not forgotten. FUSE uses this;
+  /// the end of the last use releases the orphan without waiting on an
+  /// unmount or a daemon restart.
+  case keepWhileUsed
   /// They stay until the front end lets the item go (`releaseOrphan`):
   /// FSKit, whose kernel holds an item until it is reclaimed.
   case keepUntilReleased
@@ -1578,8 +1623,9 @@ public struct Backing: Sendable {
   private let listings = ListingFetches()
   /// Blobs held open for placeholders an `open` read from.
   private let openBlobs = OpenBlobTable()
-  /// Every open a front end reported, for removed-while-open files.
-  private let openFiles = OpenFileTable()
+  /// Every open and kernel reference a front end reported, for
+  /// removed-while-used files.
+  private let inodeUses = InodeUseTable()
   /// Spots bulk reads under a folder and downloads the rest of it.
   private let prefetcher = ReadPatternPrefetcher()
   /// Whether the server answers, shared by the operations the mount serves.
@@ -1606,8 +1652,13 @@ public struct Backing: Sendable {
   /// Where removed-but-still-used files wait (`<id>.orphans`): beside the
   /// backing folder, on its volume, so moving a file there is a `rename`,
   /// and outside it, so status and push never see one.
-  public var orphanFolder: URL {
+  public static func orphanFolder(forFiles files: URL) -> URL {
     siblingURL(files, extension: "orphans")
+  }
+
+  /// Where this backing's removed-but-still-used files wait.
+  public var orphanFolder: URL {
+    Self.orphanFolder(forFiles: files)
   }
 
   /// The path of inode `ino` — `backing.rs`'s `path`.
@@ -1846,7 +1897,7 @@ public struct Backing: Sendable {
         try await self.openBlobBounded(blob, placeholder: location.full)
       }
     }
-    await openFiles.retain(inode)
+    await inodeUses.retainOpen(inode)
   }
 
   /// A network operation the mount serves: bounded by `withinBoundedWait`,
@@ -1913,12 +1964,38 @@ public struct Backing: Sendable {
     }
   }
 
+  /// One kernel lookup reference on `inode` (FUSE counts every successful
+  /// entry reply). The reference is taken before the reply is written: a
+  /// `forget` may arrive as soon as the kernel reads it, and must never
+  /// race ahead of the count it balances.
+  public func retainInode(_ inode: UInt64) async {
+    await inodeUses.retainReference(inode)
+  }
+
+  /// Ends `lookups` kernel references (`forget`). When they were the last
+  /// use — no open file either — a removed file's orphan contents go now
+  /// rather than waiting for unmount or a restart.
+  public func releaseInode(_ inode: UInt64, lookups: UInt64) async {
+    if await inodeUses.releaseReference(inode, lookups: lookups) {
+      await releaseOrphan(inode)
+    }
+  }
+
+  /// Ends one kernel batch of references. A large removal's forgets arrive
+  /// together; their counting is one actor turn before the orphans they
+  /// finish are released.
+  public func releaseInodes(_ batch: [(inode: UInt64, lookups: UInt64)]) async {
+    for inode in await inodeUses.releaseReferences(batch) {
+      await releaseOrphan(inode)
+    }
+  }
+
   /// Ends one `open` (FUSE's `release`): the blob is let go when the last
   /// open of the file ends, and so are the contents of a file removed while
-  /// it was open.
+  /// it was open unless the kernel still holds a lookup reference.
   public func release(_ inode: UInt64) async {
     await openBlobs.release(inode)
-    if await openFiles.release(inode) {
+    if await inodeUses.releaseOpen(inode) {
       await releaseOrphan(inode)
     }
   }
@@ -1934,15 +2011,22 @@ public struct Backing: Sendable {
     }
   }
 
+  /// Removes what a previous run left beside `files`: once its volume is
+  /// mounted afresh, nothing can still use those removed files.
+  public static func clearOrphans(forFiles files: URL) throws {
+    let folder = orphanFolder(forFiles: files)
+    guard try FileStat.lookup(folder) != nil else { return }
+    do {
+      try FileManager.default.removeItem(at: folder)
+    } catch {
+      throw ClientError("clear \(folder.path(percentEncoded: false))", underlying: error)
+    }
+  }
+
   /// Removes what a previous run left in the orphan folder: nothing can
   /// still use it once the volume is mounted afresh.
   public func clearOrphans() throws {
-    guard try FileStat.lookup(orphanFolder) != nil else { return }
-    do {
-      try FileManager.default.removeItem(at: orphanFolder)
-    } catch {
-      throw ClientError("clear \(orphanFolder.path(percentEncoded: false))", underlying: error)
-    }
+    try Self.clearOrphans(forFiles: files)
   }
 
   /// `backing.rs`'s `read`: `size` bytes from `offset`. A placeholder is
@@ -2190,6 +2274,7 @@ public struct Backing: Sendable {
         throw FileSystemFailure.current("remove", path: full)
       }
       await inodes.orphan(path, as: orphanName)
+      await releaseOrphanIfContentsAreNotKept(number, keeping)
       return
     }
     if posixUnlink(full) != 0 {
@@ -2202,8 +2287,22 @@ public struct Backing: Sendable {
   private func keepsContents(of number: UInt64, _ keeping: RemovedContents) async -> Bool {
     switch keeping {
     case .discard: return false
-    case .keepWhileOpen: return await openFiles.isOpen(number)
+    case .keepWhileOpen: return await inodeUses.isOpen(number)
+    case .keepWhileUsed: return await inodeUses.isUsed(number)
     case .keepUntilReleased: return true
+    }
+  }
+
+  /// Finishes an orphan whose last use ended between the keep check that
+  /// created it and the inode map recording it as an orphan. That release
+  /// could not remove it yet — it was not an orphan — so without this second
+  /// check its contents would wait for a restart although nothing uses them.
+  private func releaseOrphanIfContentsAreNotKept(
+    _ number: UInt64, _ keeping: RemovedContents
+  ) async {
+    let kept = await keepsContents(of: number, keeping)
+    if !kept {
+      await releaseOrphan(number)
     }
   }
 
@@ -2253,6 +2352,7 @@ public struct Backing: Sendable {
     try await materialize(from)
     let toFull = fullPath(to).path(percentEncoded: false)
     var orphanName: String?
+    var orphanNumber: UInt64?
     if let stat = try FileStat.lookup(fullPath(to)) {
       if stat.isDirectory {
         // Replacing a folder takes a filled, empty one.
@@ -2273,6 +2373,7 @@ public struct Backing: Sendable {
           throw FileSystemFailure.current("keep the replaced file", path: toFull)
         }
         orphanName = orphanFile
+        orphanNumber = number
       }
     }
     if posixRename(fullPath(from).path(percentEncoded: false), toFull) != 0 {
@@ -2288,6 +2389,9 @@ public struct Backing: Sendable {
     if from == to { return }
     if let orphanName {
       await inodes.orphan(to, as: orphanName)
+      if let orphanNumber {
+        await releaseOrphanIfContentsAreNotKept(orphanNumber, keeping)
+      }
     } else {
       await inodes.forget(to)
     }

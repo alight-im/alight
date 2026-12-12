@@ -176,7 +176,14 @@ import Foundation
     ) async {
       do {
         var attr = try await body()
-        cairn_fuse_reply_entry(request.pointer, &attr, fuseAttributeTimeout)
+        // A successful entry reply is one kernel lookup reference. Count it
+        // before writing the reply: the kernel may send its balancing
+        // `forget` as soon as the answer lands. A reply that never lands
+        // (an interrupted request) gives the reference straight back.
+        await backing.retainInode(attr.ino)
+        if cairn_fuse_reply_entry(request.pointer, &attr, fuseAttributeTimeout) != 0 {
+          await backing.releaseInode(attr.ino, lookups: 1)
+        }
       } catch {
         cairn_fuse_reply_err(request.pointer, posixErrorCode(of: error))
       }
@@ -253,7 +260,9 @@ import Foundation
     }
 
     func unlink(_ request: FuseRequest, parent: UInt64, name: String) async {
-      await replyEmpty(request) { try await self.backing.unlink(parent, name: name) }
+      await replyEmpty(request) {
+        try await self.backing.unlink(parent, name: name, keeping: .keepWhileUsed)
+      }
     }
 
     func rmdir(_ request: FuseRequest, parent: UInt64, name: String) async {
@@ -271,7 +280,8 @@ import Foundation
       newParent: UInt64, newName: String
     ) async {
       await replyEmpty(request) {
-        try await self.backing.rename(parent, name: name, toParent: newParent, name: newName)
+        try await self.backing.rename(
+          parent, name: name, toParent: newParent, name: newName, keeping: .keepWhileUsed)
       }
     }
 
@@ -280,9 +290,12 @@ import Foundation
         if flags & O_TRUNC != 0 {
           try await backing.set(inode, size: 0, mode: nil, accessed: nil, modified: nil)
         }
-        // Counted until `release`, truncated or not.
+        // Counted until `release`, truncated or not. If the answer never
+        // reaches the kernel there is no release coming to balance it.
         try await backing.open(inode)
-        cairn_fuse_reply_open(request.pointer, 0)
+        if cairn_fuse_reply_open(request.pointer, 0) != 0 {
+          await backing.release(inode)
+        }
       } catch {
         cairn_fuse_reply_err(request.pointer, posixErrorCode(of: error))
       }
@@ -314,6 +327,19 @@ import Foundation
     func release(_ request: FuseRequest, inode: UInt64) async {
       await backing.release(inode)
       cairn_fuse_reply_err(request.pointer, 0)
+    }
+
+    /// `forget`: the kernel dropped `lookups` lookup references. There is
+    /// no reply to a forget; when this was the last use of a removed file,
+    /// its orphan contents go now rather than at unmount.
+    func forget(inode: UInt64, lookups: UInt64) async {
+      await backing.releaseInode(inode, lookups: lookups)
+    }
+
+    /// A kernel batch of forgets, counted together: a large removal does
+    /// not become one scheduling round trip per inode.
+    func forget(batch: [(inode: UInt64, lookups: UInt64)]) async {
+      await backing.releaseInodes(batch)
     }
 
     /// `flush`: `reply.ok()` — writes land eagerly; nothing is buffered.
@@ -375,9 +401,20 @@ import Foundation
           parent, name: name, mode: fuseMaskedMode(mode, umask: umask), exclusive: flags & O_EXCL != 0,
           truncate: flags & O_TRUNC != 0)
         var attr = try await self.stat(path: path)
-        // A created file is open until its `release`.
-        try await backing.open(attr.ino)
-        cairn_fuse_reply_create(request.pointer, &attr, fuseAttributeTimeout, 0)
+        // A successful create is one kernel lookup reference, and the file
+        // is open until its `release`. Both roll back when the answer never
+        // reaches the kernel (an interrupted request).
+        await backing.retainInode(attr.ino)
+        do {
+          try await backing.open(attr.ino)
+        } catch {
+          await backing.releaseInode(attr.ino, lookups: 1)
+          throw error
+        }
+        if cairn_fuse_reply_create(request.pointer, &attr, fuseAttributeTimeout, 0) != 0 {
+          await backing.release(attr.ino)
+          await backing.releaseInode(attr.ino, lookups: 1)
+        }
       } catch {
         cairn_fuse_reply_err(request.pointer, posixErrorCode(of: error))
       }
@@ -583,6 +620,28 @@ import Foundation
     dispatchFuseOperation(driver) { await driver.release(fuseRequest, inode: inode) }
   }
 
+  private func cairnFuseForget(
+    _ context: UnsafeMutableRawPointer?, _ inode: UInt64, _ lookups: UInt64
+  ) {
+    guard let driver = cairnFuseDriver(context) else { return }
+    // A forget has no request to answer, but it is still counted while its
+    // bookkeeping runs: teardown then does not drop the driver beneath it.
+    dispatchFuseOperation(driver) { await driver.forget(inode: inode, lookups: lookups) }
+  }
+
+  private func cairnFuseForgetMulti(
+    _ context: UnsafeMutableRawPointer?, _ count: Int,
+    _ forgets: UnsafePointer<cairn_fuse_forget_t>?
+  ) {
+    guard let driver = cairnFuseDriver(context), let forgets else { return }
+    // The batch memory belongs to the request and ends with the callback;
+    // copy it before the bookkeeping leaves this thread.
+    let batch = UnsafeBufferPointer(start: forgets, count: count).map {
+      (inode: $0.ino, lookups: $0.nlookup)
+    }
+    dispatchFuseOperation(driver) { await driver.forget(batch: batch) }
+  }
+
   private func cairnFuseFlush(
     _ context: UnsafeMutableRawPointer?, _ request: OpaquePointer?, _ inode: UInt64
   ) {
@@ -761,6 +820,8 @@ import Foundation
       operations.readdir = cairnFuseReaddir
       operations.create = cairnFuseCreate
       operations.release = cairnFuseRelease
+      operations.forget = cairnFuseForget
+      operations.forget_multi = cairnFuseForgetMulti
       let context = Unmanaged.passRetained(driver).toOpaque()
       let path = mountpoint.path(percentEncoded: false)
       guard
@@ -798,8 +859,19 @@ import Foundation
         // one of their replies — a reply through a destroyed session
         // writes through freed memory.
         cairn_fuse_shutdown(session)
-        driver.takeUnretainedValue().inFlight.waitUntilEmpty()
+        let fuseDriver = driver.takeUnretainedValue()
+        fuseDriver.inFlight.waitUntilEmpty()
         cairn_fuse_destroy(session)
+        // Unmount drops every lookup the kernel never sent a forget for.
+        // Only here, after the session and every lazy-unmounted use are
+        // over, may those orphaned contents go; clearing them when a new
+        // mount appears could take them from a lazy-unmounted client still
+        // reading through the old one.
+        do {
+          try fuseDriver.backing.clearOrphans()
+        } catch {
+          noteFailure("clear orphans after unmounting the volume", error)
+        }
         driver.release()
       }
     }
