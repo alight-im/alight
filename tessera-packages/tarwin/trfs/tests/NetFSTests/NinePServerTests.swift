@@ -65,7 +65,14 @@ final class MemoryWritableVolume: WritableVolume {
     guard index < UInt64(parentObject.order.count) else { return nil }
     let name = parentObject.order[Int(index)]
     guard let child = parentObject.children[name] else { throw FsFailure(.io) }
-    return try attributes(child.id)
+    // Enumeration answers exact directory entries: a hard-linked object
+    // appears under this link's name, not whichever name it was first
+    // created with, so the single object record cannot supply it.
+    guard let entry = FsEntry(
+      id: child.id, size: child.type == .directory ? 0 : UInt64(child.data.count),
+      type: child.type, name: name)
+    else { throw FsFailure(.io) }
+    return entry
   }
 
   func read(_ id: UInt64, offset: UInt64, count: Int) throws -> [UInt8] {
@@ -396,7 +403,6 @@ final class NinePServerTests: XCTestCase {
     XCTAssertTrue(endpoint.writeAll(try NinePWire.frame(
       .tWalk, tag: 4,
       payload: NinePWire.u32(clone) + NinePWire.u32(33) + NinePWire.u16(0))))
-    _ = endpoint.readAll(4)
     guard let errorHead = endpoint.readAll(4), let errorRest = endpoint.readAll(Int(NinePWire.readU32(errorHead, 0)) - 4)
     else { return XCTFail("missing bad-fid error") }
     XCTAssertEqual(try NinePWire.frameTypeTagPayload(errorHead + errorRest).0, .rLError)

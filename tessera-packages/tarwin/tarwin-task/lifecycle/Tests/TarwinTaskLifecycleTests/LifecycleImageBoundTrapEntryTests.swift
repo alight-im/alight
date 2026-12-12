@@ -3,6 +3,7 @@ import TarwinArchRv64
 import TarwinArchX64
 import TarwinCallKernel
 import TarwinMM
+import TarwinSched
 import TarwinSync
 import TarwinTaskCore
 import XCTest
@@ -275,6 +276,206 @@ final class LifecycleImageBoundTrapEntryTests: XCTestCase {
     return (admitted.token, admitted.koid, base, backing, image.file)
   }
 
+  func testAarch64VectorFirstUseIsConsumedInsideTheTrapEntry() throws {
+    let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 2)
+    try fixture.withRegistry { registry in
+      guard let admitted = admitEntryProcess(fixture, registry: &registry) else { return }
+      try withEntryLifecycle(isa: .aarch64) { lifecycle, jobs in
+        guard case .started = lifecycle.startThread(lifecycle.mainThread) else {
+          XCTFail("main thread did not start")
+          return
+        }
+        let syndrome = ArmExceptionSyndrome(
+          rawValue: UInt64(ArmExceptionClass.sveAccess.rawValue) << 26)
+        withEntryTrapFrame(byteCount: ArmTrapLayout.allocationSize) { frame in
+          storeEntryTrapWord(
+            frame, byteOffset: ArmTrapLayout.vectorSlotKind,
+            value: UInt64(ArmExceptionVectorSlot.lowerA64Sync.rawValue))
+          storeEntryTrapWord(frame, byteOffset: ArmTrapLayout.faultAddress, value: 0)
+          storeEntryTrapWord(frame, byteOffset: ArmTrapLayout.esr, value: syndrome.rawValue)
+          storeEntryTrapWord(frame, byteOffset: ArmTrapLayout.elr, value: 0x1100)
+          var registers = [UInt64](repeating: 0xa5, count: 1)
+          var backtrace = [UInt64](repeating: 0, count: 1)
+          var schedulerCalls: [(TarwinSched.ExtendedVectorUnit, UInt64)] = []
+          var deliveryEntered = false
+          let outcome = registers.withUnsafeMutableBufferPointer { registerStorage in
+            backtrace.withUnsafeMutableBufferPointer { backtraceStorage in
+              registry.deliverAarch64Trap(
+                slot: .lowerA64Sync,
+                syndrome: syndrome,
+                faultAddress: 0,
+                exceptionLink: 0x1100,
+                copyFaults: .empty,
+                translationControl: 0,
+                directFaultingAddress: 0x1100,
+                lifecycle: &lifecycle,
+                faulting: lifecycle.mainThread,
+                frame: UnsafeRawBufferPointer(frame),
+                registerStorage: registerStorage,
+                backtraceStorage: backtraceStorage,
+                jobs: &jobs,
+                systemCrashHandler: nil,
+                threadKoid: 1,
+                processKoid: admitted.koid,
+                resources: entryTrapResources(),
+                readWord: { _ in nil },
+                handlePageFault: { _ in .waitForMemory },
+                deliver: { _, _, _ in
+                  deliveryEntered = true
+                  return .resumeThread
+                },
+                recordExceptionCrashReport: { _ in false },
+                extendedVectorScheduler: { unit, thread in
+                  schedulerCalls.append((unit, thread))
+                  return .enabled
+                },
+                recordBackingCrashReport: { _ in false })
+            }
+          }
+          XCTAssertEqual(outcome, .extendedVectorFirstUse(.enabled(.trapOnceAndEnable)))
+          XCTAssertEqual(schedulerCalls.count, 1)
+          XCTAssertEqual(schedulerCalls.first?.0, .sve)
+          XCTAssertEqual(schedulerCalls.first?.1, 1)
+          XCTAssertEqual(lifecycle.usesExtendedVector(.sve, of: lifecycle.mainThread), true)
+          XCTAssertFalse(deliveryEntered)
+          XCTAssertEqual(registers, [0xa5])
+        }
+      }
+    }
+  }
+
+  func testX64VectorFirstUseIsConsumedInsideTheTrapEntry() throws {
+    let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 2)
+    try fixture.withRegistry { registry in
+      guard let admitted = admitEntryProcess(fixture, registry: &registry) else { return }
+      try withEntryLifecycle(isa: .x64) { lifecycle, jobs in
+        guard case .started = lifecycle.startThread(lifecycle.mainThread) else {
+          XCTFail("main thread did not start")
+          return
+        }
+        let vector = UInt64(X64ExceptionVector.deviceNotAvailable.rawValue)
+        withEntryTrapFrame(
+          byteCount: X64TrapLayout.allocationSize, alignment: X64TrapLayout.alignment
+        ) { frame in
+          storeEntryTrapWord(frame, byteOffset: X64TrapLayout.vector, value: vector)
+          storeEntryTrapWord(frame, byteOffset: X64TrapLayout.error, value: 0)
+          storeEntryTrapWord(frame, byteOffset: X64TrapLayout.cr2, value: 0)
+          storeEntryTrapWord(frame, byteOffset: X64TrapLayout.rip, value: 0x1100)
+          storeEntryTrapWord(frame, byteOffset: X64TrapLayout.fromUser, value: 1)
+          storeEntryTrapWord(
+            frame, byteOffset: X64TrapLayout.xfdError, value: x64XFDAMXDataComponentMask)
+          var registers = [UInt64](repeating: 0xa5, count: 1)
+          var backtrace = [UInt64](repeating: 0, count: 1)
+          var schedulerCalls: [(TarwinSched.ExtendedVectorUnit, UInt64)] = []
+          var deliveryEntered = false
+          let outcome = registers.withUnsafeMutableBufferPointer { registerStorage in
+            backtrace.withUnsafeMutableBufferPointer { backtraceStorage in
+              registry.deliverX64Trap(
+                vector: vector,
+                errorCode: 0,
+                faultAddress: 0,
+                instructionPointer: 0x1100,
+                fromUser: true,
+                xfdError: x64XFDAMXDataComponentMask,
+                copyFaults: .empty,
+                directFaultingAddress: 0x1100,
+                lifecycle: &lifecycle,
+                faulting: lifecycle.mainThread,
+                frame: UnsafeRawBufferPointer(frame),
+                x64FSBase: entryThread(isa: .x64).tcb,
+                registerStorage: registerStorage,
+                backtraceStorage: backtraceStorage,
+                jobs: &jobs,
+                systemCrashHandler: nil,
+                threadKoid: 1,
+                processKoid: admitted.koid,
+                resources: entryTrapResources(),
+                readWord: { _ in nil },
+                handlePageFault: { _ in .waitForMemory },
+                deliver: { _, _, _ in
+                  deliveryEntered = true
+                  return .resumeThread
+                },
+                recordExceptionCrashReport: { _ in false },
+                extendedVectorScheduler: { unit, thread in
+                  schedulerCalls.append((unit, thread))
+                  return .enabled
+                },
+                recordBackingCrashReport: { _ in false })
+            }
+          }
+          XCTAssertEqual(outcome, .extendedVectorFirstUse(.enabled(.trapOnceAndEnableXFD)))
+          XCTAssertEqual(schedulerCalls.count, 1)
+          XCTAssertEqual(schedulerCalls.first?.0, .amx)
+          XCTAssertEqual(schedulerCalls.first?.1, 1)
+          XCTAssertEqual(lifecycle.usesExtendedVector(.amx, of: lifecycle.mainThread), true)
+          XCTAssertFalse(deliveryEntered)
+          XCTAssertEqual(registers, [0xa5])
+        }
+      }
+    }
+  }
+
+  func testVectorTrapWithWrongSchedulerIdentityNeverEntersTheSchedulerEdge() throws {
+    let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 2)
+    try fixture.withRegistry { registry in
+      guard let admitted = admitEntryProcess(fixture, registry: &registry) else { return }
+      try withEntryLifecycle(isa: .aarch64) { lifecycle, jobs in
+        guard case .started = lifecycle.startThread(lifecycle.mainThread) else {
+          XCTFail("main thread did not start")
+          return
+        }
+        let syndrome = ArmExceptionSyndrome(
+          rawValue: UInt64(ArmExceptionClass.sveAccess.rawValue) << 26)
+        withEntryTrapFrame(byteCount: ArmTrapLayout.allocationSize) { frame in
+          storeEntryTrapWord(
+            frame, byteOffset: ArmTrapLayout.vectorSlotKind,
+            value: UInt64(ArmExceptionVectorSlot.lowerA64Sync.rawValue))
+          storeEntryTrapWord(frame, byteOffset: ArmTrapLayout.faultAddress, value: 0)
+          storeEntryTrapWord(frame, byteOffset: ArmTrapLayout.esr, value: syndrome.rawValue)
+          storeEntryTrapWord(frame, byteOffset: ArmTrapLayout.elr, value: 0x1100)
+          var registers = [UInt64](repeating: 0, count: 1)
+          var backtrace = [UInt64](repeating: 0, count: 1)
+          var schedulerEntered = false
+          let outcome = registers.withUnsafeMutableBufferPointer { registerStorage in
+            backtrace.withUnsafeMutableBufferPointer { backtraceStorage in
+              registry.deliverAarch64Trap(
+                slot: .lowerA64Sync,
+                syndrome: syndrome,
+                faultAddress: 0,
+                exceptionLink: 0x1100,
+                copyFaults: .empty,
+                translationControl: 0,
+                directFaultingAddress: 0x1100,
+                lifecycle: &lifecycle,
+                faulting: lifecycle.mainThread,
+                frame: UnsafeRawBufferPointer(frame),
+                registerStorage: registerStorage,
+                backtraceStorage: backtraceStorage,
+                jobs: &jobs,
+                systemCrashHandler: nil,
+                threadKoid: 42,
+                processKoid: admitted.koid,
+                resources: entryTrapResources(),
+                readWord: { _ in nil },
+                handlePageFault: { _ in .waitForMemory },
+                deliver: { _, _, _ in .resumeThread },
+                recordExceptionCrashReport: { _ in false },
+                extendedVectorScheduler: { _, _ in
+                  schedulerEntered = true
+                  return .enabled
+                },
+                recordBackingCrashReport: { _ in false })
+            }
+          }
+          XCTAssertEqual(outcome, .extendedVectorFirstUse(.invalidExecutionEvidence))
+          XCTAssertFalse(schedulerEntered)
+          XCTAssertEqual(lifecycle.usesExtendedVector(.sve, of: lifecycle.mainThread), false)
+        }
+      }
+    }
+  }
+
   func testAarch64TrapSiteRoutesTIRThroughLiveImageAssociation() throws {
     let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 2)
     try fixture.withRegistry { registry in
@@ -328,6 +529,7 @@ final class LifecycleImageBoundTrapEntryTests: XCTestCase {
                   return .resumeThread
                 },
                 recordExceptionCrashReport: { _ in false },
+                extendedVectorScheduler: { _, _ in .refused },
                 recordBackingCrashReport: { _ in false })
             }
           }
@@ -396,6 +598,7 @@ final class LifecycleImageBoundTrapEntryTests: XCTestCase {
                   return .resumeThread
                 },
                 recordExceptionCrashReport: { _ in false },
+                extendedVectorScheduler: { _, _ in .refused },
                 recordBackingCrashReport: { _ in false })
             }
           }
@@ -457,6 +660,7 @@ final class LifecycleImageBoundTrapEntryTests: XCTestCase {
                 handlePageFault: { _ in .waitForMemory },
                 deliver: { _, _, _ in .resumeThread },
                 recordExceptionCrashReport: { _ in false },
+                extendedVectorScheduler: { _, _ in .refused },
                 recordBackingCrashReport: { _ in false })
             }
           }
@@ -485,6 +689,7 @@ final class LifecycleImageBoundTrapEntryTests: XCTestCase {
           storeEntryTrapWord(frame, byteOffset: ArmTrapLayout.elr, value: 0x1100)
           var registers = [UInt64](repeating: 0xa5, count: ExceptionRegisterSnapshotShape.wordCount(for: .aarch64))
           var backtrace = [UInt64](repeating: 0, count: 2)
+          var schedulerEntered = false
           let outcome = registers.withUnsafeMutableBufferPointer { registerStorage in
             backtrace.withUnsafeMutableBufferPointer { backtraceStorage in
               registry.deliverAarch64Trap(
@@ -509,13 +714,19 @@ final class LifecycleImageBoundTrapEntryTests: XCTestCase {
                 handlePageFault: { _ in .waitForMemory },
                 deliver: { _, _, _ in .resumeThread },
                 recordExceptionCrashReport: { _ in false },
+                extendedVectorScheduler: { _, _ in
+                  schedulerEntered = true
+                  return .refused
+                },
                 recordBackingCrashReport: { _ in false })
             }
           }
           // The process has no bound association at all. A system-call entry
           // must still pass through untouched: TIR evidence is consumed only
-          // by the user-fault projection of an eligible instruction trap.
+          // by the user-fault projection of an eligible instruction trap, and
+          // lazy-vector ownership is entered only for proved vector traps.
           XCTAssertEqual(outcome, .entered(.systemCall))
+          XCTAssertFalse(schedulerEntered)
           XCTAssertTrue(registers.allSatisfy { $0 == 0xa5 })
         }
       }
@@ -561,6 +772,7 @@ final class LifecycleImageBoundTrapEntryTests: XCTestCase {
                 handlePageFault: { _ in .waitForMemory },
                 deliver: { _, _, _ in .resumeThread },
                 recordExceptionCrashReport: { _ in false },
+                extendedVectorScheduler: { _, _ in .refused },
                 recordBackingCrashReport: { _ in false })
             }
           }
@@ -683,6 +895,7 @@ final class LifecycleImageBoundTrapEntryTests: XCTestCase {
                   return .resumeThread
                 },
                 recordExceptionCrashReport: { _ in false },
+                extendedVectorScheduler: { _, _ in .refused },
                 recordBackingCrashReport: { _ in false })
             }
           }
@@ -745,6 +958,7 @@ final class LifecycleImageBoundTrapEntryTests: XCTestCase {
                 handlePageFault: { _ in .waitForMemory },
                 deliver: { _, _, _ in .resumeThread },
                 recordExceptionCrashReport: { _ in false },
+                extendedVectorScheduler: { _, _ in .refused },
                 recordBackingCrashReport: { _ in false })
             }
           }
@@ -870,6 +1084,7 @@ final class LifecycleImageBoundTrapEntryTests: XCTestCase {
                   return .resumeThread
                 },
                 recordExceptionCrashReport: { _ in false },
+                extendedVectorScheduler: { _, _ in .refused },
                 recordBackingCrashReport: { _ in false })
             }
           }
@@ -1072,6 +1287,7 @@ final class LifecycleImageBoundTrapEntryTests: XCTestCase {
                 handlePageFault: { _ in .waitForMemory },
                 deliver: { _, _, _ in .resumeThread },
                 recordExceptionCrashReport: { _ in false },
+                extendedVectorScheduler: { _, _ in .refused },
                 recordBackingCrashReport: { _ in false })
             }
           }
@@ -1134,6 +1350,7 @@ final class LifecycleImageBoundTrapEntryTests: XCTestCase {
                 handlePageFault: { _ in .waitForMemory },
                 deliver: { _, _, _ in .resumeThread },
                 recordExceptionCrashReport: { _ in false },
+                extendedVectorScheduler: { _, _ in .refused },
                 recordBackingCrashReport: { _ in false })
             }
           }

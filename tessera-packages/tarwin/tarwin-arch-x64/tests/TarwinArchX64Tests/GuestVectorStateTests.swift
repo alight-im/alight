@@ -32,9 +32,14 @@ private func savedArea(byteCount: Int = 1024, fill: UInt8 = 0) -> UnsafeMutableR
   #expect(X64GuestVectorCapabilities(components: 0xe5, areaBytes: 2688, mxcsrMask: 0xffff) == nil)
 
   // The CPUID area must cover the architectural components and remain inside
-  // the fixed transfer image.
+  // the fixed transfer image. Component offsets are machine evidence rather
+  // than fixed constants, so the floor is the densest 64-byte-aligned
+  // packing the standard format permits: 576 bytes without AVX, 832 with it
+  // and 2432 for the complete AVX-512 closure.
   #expect(X64GuestVectorCapabilities(components: 7, areaBytes: 831, mxcsrMask: 0xffff) == nil)
-  #expect(X64GuestVectorCapabilities(components: 0xe7, areaBytes: 2687, mxcsrMask: 0xffff) == nil)
+  #expect(X64GuestVectorCapabilities(components: 0xe7, areaBytes: 2431, mxcsrMask: 0xffff) == nil)
+  #expect(X64GuestVectorCapabilities(components: 0xe7, areaBytes: 2432, mxcsrMask: 0xffff) != nil)
+  #expect(X64GuestVectorCapabilities(components: 0xe7, areaBytes: 2687, mxcsrMask: 0xffff) != nil)
   #expect(X64GuestVectorCapabilities(components: 0xe7, areaBytes: 4097, mxcsrMask: 0xffff) == nil)
 }
 

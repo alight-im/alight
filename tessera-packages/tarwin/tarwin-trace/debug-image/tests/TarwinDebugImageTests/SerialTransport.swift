@@ -204,7 +204,7 @@ private final class SerialTransportRig {
   let rig = try #require(SerialTransportRig())
   _ = rig.feed(serialRSPPacket("qSupported"))
   rig.pollIdle(64)
-  #expect(unpackSerialReply(rig.model.sent) == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;QListThreadsInStopReply+;vContSupported+;qXfer:threads:read+;jThreadsInfo+")
+  #expect(unpackSerialReply(rig.model.sent) == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;jMultiBreakpoint+;QListThreadsInStopReply+;vContSupported+;qXfer:threads:read+;jThreadsInfo+")
 
   let beforeNegotiation = rig.model.sent.count
   _ = rig.feed(serialRSPPacket("QStartNoAckMode"))
@@ -229,6 +229,16 @@ private final class SerialTransportRig {
   rig.pollIdle(64)
   #expect(rig.connected())
   #expect(unpackSerialReply(rig.model.sent) == "2,1;AB}]")
+}
+
+@Test func serialTransportCarriesMultiBreakpointAsOneEscapedReply() throws {
+  let rig = try #require(SerialTransportRig())
+  _ = rig.feed(serialRSPPacket("jMultiBreakpoint:{\"breakpoint_requests\":[\"Z0,10,4\"]}"))
+  rig.pollIdle(64)
+  #expect(rig.connected())
+  // The rig supplies no breakpoint backend, so the independent operation is
+  // E01; the final JSON brace still crosses as one protocol escape pair.
+  #expect(unpackSerialReply(rig.model.sent) == "{\"results\":[\"E01\"]}]")
 }
 
 @Test func serialTransportDropsTheFirstByteWhenTheImageOrStopCannotConnect() throws {

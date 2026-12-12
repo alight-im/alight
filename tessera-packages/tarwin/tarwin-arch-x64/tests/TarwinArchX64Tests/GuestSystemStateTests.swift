@@ -23,9 +23,10 @@ private typealias L = X64GuestSystemStateLayout
   #expect(
     X64GuestSystemCapabilities(
       guestPhysicalBits: 32, cr4Allowed: 0, extendedStateComponents: 1, rdtscp: false) != nil)
+  // Every implementable low CR4 bit except kernel-owned VMXE and SMXE.
   #expect(
     X64GuestSystemCapabilities(
-      guestPhysicalBits: 52, cr4Allowed: 0x3fff_ffff, extendedStateComponents: 0xe7,
+      guestPhysicalBits: 52, cr4Allowed: 0x3fff_9fff, extendedStateComponents: 0xe7,
       rdtscp: true) != nil)
   // Outside the width range, kernel-owned virtualization bits offered to a
   // guest, and CR4 bits that cannot exist are not machine evidence.

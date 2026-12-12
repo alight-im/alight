@@ -1014,7 +1014,7 @@ func networkTransportOffersNoAcknowledgeModeOverReliableTcp() {
     return
   }
   let reply = String(decoding: payload[2..<(payload.count - 3)], as: UTF8.self)
-  #expect(reply == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;QListThreadsInStopReply+;vContSupported+;QStartNoAckMode+;qXfer:threads:read+;jThreadsInfo+")
+  #expect(reply == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;jMultiBreakpoint+;QListThreadsInStopReply+;vContSupported+;QStartNoAckMode+;qXfer:threads:read+;jThreadsInfo+")
 }
 
 @Test
@@ -1043,6 +1043,33 @@ func networkTransportCarriesMultiMemoryReadAsOneEscapedReply() {
     return
   }
   #expect(String(decoding: payload[2..<(payload.count - 3)], as: UTF8.self) == "2,1;AB}]")
+}
+
+@Test
+func networkTransportCarriesMultiBreakpointAsOneEscapedReply() {
+  let rig = NetworkTransportRig()
+  rig.handshake()
+  rig.emitted.removeAll()
+
+  rig.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: endpointRSPPacket("jMultiBreakpoint:{\"breakpoint_requests\":[\"Z0,10,4\"]}")))
+  #expect(rig.emitted.count == 1)
+  guard let parsed = parseEndpointFrame(rig.emitted[0]) else {
+    Issue.record("jMultiBreakpoint reply did not parse")
+    return
+  }
+  let payload = endpointPayload(rig.emitted[0], parsed)
+  guard payload.count > 4, payload[0] == 43, payload[1] == 36,
+    payload[payload.count - 3] == 35
+  else {
+    Issue.record("jMultiBreakpoint reply was not an acknowledged RSP packet")
+    return
+  }
+  // The rig supplies no breakpoint backend, so the independent operation is
+  // E01; the final JSON brace still crosses as one protocol escape pair.
+  #expect(String(decoding: payload[2..<(payload.count - 3)], as: UTF8.self) == "{\"results\":[\"E01\"]}]")
 }
 
 @Test

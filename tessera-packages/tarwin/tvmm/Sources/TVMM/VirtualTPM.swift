@@ -3,16 +3,18 @@
 // SHA-256 hashing, the hash/event sequence object family with exact
 // completion tickets and a bounded transient inventory, TPM-controlled
 // entropy, exact fractional monotonic clock evidence with provision-authorized
-// clock setting and rate control, capability discovery, self-test
+// clock setting and rate control, permanent-hierarchy authorization rotation,
+// capability discovery, self-test
 // evidence, machine-provisioned persistent attestation keys with exact
-// TPM2_ReadPublic and TPM2_Quote evidence, and the
+// TPM2_ReadPublic, TPM2_Certify, TPM2_GetTime, TPM2_Quote and TPM2_NV_Certify
+// evidence, and the
 // ordinary/counter/bits/extend NV commands used by
 // Tarwin's boot chain, including authorized read/write locking and exact
 // reset-boundary NV behavior. Unsupported TPM commands
 // receive the architectural TPM_RC_COMMAND_CODE rather than being
-// approximated. Host entropy, monotonic time, attestation-key custody and
-// platform/NV authorization values are machine inputs; the device never
-// synthesizes any of them.
+// approximated. Host entropy, monotonic time, attestation-key custody,
+// initial platform authorization and NV authorization values are machine
+// inputs; the device never synthesizes any of them.
 
 public protocol VirtualTPMEntropySource: AnyObject {
   /// Return exactly count fresh bytes, or nil when the VM-scoped entropy
@@ -49,6 +51,16 @@ public struct VirtualTPMSignatureScheme: Equatable, Sendable {
   }
 }
 
+/// The hierarchy in which a provisioned attestation key resides. Hierarchy
+/// placement is not encoded in TPMT_PUBLIC, yet it is observable in Quote:
+/// owner-hierarchy keys receive privacy obfuscation of firmware and counter
+/// evidence while endorsement and platform hierarchy keys do not.
+public enum VirtualTPMAttestationKeyHierarchy: UInt8, Sendable {
+  case owner = 0x01
+  case endorsement = 0x0b
+  case platform = 0x0c
+}
+
 /// One persistent attestation key provisioned with the VM image. The device
 /// never mints or extracts key material: the machine owner composes key
 /// custody behind this object, exactly as it composes entropy, clock and
@@ -56,11 +68,14 @@ public struct VirtualTPMSignatureScheme: Equatable, Sendable {
 /// without its outer TPM2B length. Its name algorithm must be SHA-256, the
 /// one object-name hash in this machine profile. `qualifiedName` is the
 /// complete TPM2B_NAME byte string (including its outer length) that the key
-/// has in its provisioning hierarchy. The signer receives the complete
-/// marshalled TPMS_ATTEST and returns the complete marshalled TPMT_SIGNATURE;
-/// nil is a signing-service failure, never a partial signature.
+/// has in `hierarchy`. The signer receives the complete marshalled
+/// TPMS_ATTEST and returns the complete marshalled TPMT_SIGNATURE; nil is a
+/// signing-service failure, never a partial signature. The qualifying data
+/// is already inside that attestation, so normal RSASSA/RSAPSS/ECDSA signing
+/// treats the marshalled attestation as the message input.
 public protocol VirtualTPMAttestationKey: AnyObject {
   var handle: UInt32 { get }
+  var hierarchy: VirtualTPMAttestationKeyHierarchy { get }
   var authorization: [UInt8] { get }
   var publicArea: [UInt8] { get }
   var qualifiedName: [UInt8] { get }
@@ -79,6 +94,7 @@ public protocol VirtualTPMAttestationKey: AnyObject {
 /// mutable keyring state it uses must carry its own synchronization.
 public final class VirtualTPMAttestationKeyProvider: VirtualTPMAttestationKey, Sendable {
   public let handle: UInt32
+  public let hierarchy: VirtualTPMAttestationKeyHierarchy
   public let authorization: [UInt8]
   public let publicArea: [UInt8]
   public let qualifiedName: [UInt8]
@@ -87,11 +103,13 @@ public final class VirtualTPMAttestationKeyProvider: VirtualTPMAttestationKey, S
   private let signer: @Sendable ([UInt8], VirtualTPMSignatureScheme) -> [UInt8]?
 
   public init(
-    handle: UInt32, authorization: [UInt8], publicArea: [UInt8], qualifiedName: [UInt8],
+    handle: UInt32, hierarchy: VirtualTPMAttestationKeyHierarchy, authorization: [UInt8],
+    publicArea: [UInt8], qualifiedName: [UInt8],
     defaultScheme: VirtualTPMSignatureScheme?, supportedSchemes: [VirtualTPMSignatureScheme],
     signer: @escaping @Sendable ([UInt8], VirtualTPMSignatureScheme) -> [UInt8]?
   ) {
     self.handle = handle
+    self.hierarchy = hierarchy
     self.authorization = authorization
     self.publicArea = publicArea
     self.qualifiedName = qualifiedName
@@ -159,6 +177,8 @@ public struct VirtualTPMNVIndex {
   /// The index may be write-locked until its storage is undefined. Runtime
   /// undefine remains outside this machine profile, so this is a persistent lock.
   public static let writeDefine: UInt32 = 0x0000_2000
+  /// TPM2_NV_GlobalWriteLock write-locks every index with this bit.
+  public static let globalLock: UInt32 = 0x0000_8000
   /// The index may be write-locked until the next TPM reset boundary.
   public static let writeUntilRestart: UInt32 = 0x0000_4000
   /// The contents and written bit are discarded at the next TPM reset boundary.
@@ -167,8 +187,10 @@ public struct VirtualTPMNVIndex {
   public static let readUntilRestart: UInt32 = 0x8000_0000
   public static let noDA: UInt32 = 0x0200_0000
   public static let ppWrite: UInt32 = 0x0000_0001
+  public static let ownerWrite: UInt32 = 0x0000_0002
   public static let authWrite: UInt32 = 0x0000_0004
   public static let ppRead: UInt32 = 0x0001_0000
+  public static let ownerRead: UInt32 = 0x0002_0000
   public static let authRead: UInt32 = 0x0004_0000
 
   public let index: UInt32
@@ -377,6 +399,7 @@ private struct VirtualTPMSequence {
 /// migration while still letting the signer hold private-key state.
 private struct VirtualTPMProvisionedAttestationKey {
   let handle: UInt32
+  let hierarchy: VirtualTPMAttestationKeyHierarchy
   let authorization: [UInt8]
   let publicArea: [UInt8]
   let name: [UInt8]
@@ -392,6 +415,11 @@ private enum VirtualTPMSessionParse {
 
 private enum VirtualTPMProvisionedParse {
   case success(Int)
+  case failure(UInt32)
+}
+
+private enum VirtualTPMSchemeParse {
+  case success(VirtualTPMSignatureScheme)
   case failure(UInt32)
 }
 
@@ -435,7 +463,15 @@ public struct VirtualTPM {
 
   private let entropy: any VirtualTPMEntropySource
   private let clock: any VirtualTPMClockSource
-  private let platformAuthorization: [UInt8]
+  /// Current permanent-entity credentials. Owner, endorsement and lockout
+  /// start empty by the TPM provisioning rules; platform starts as the
+  /// machine input. TPM2_HierarchyChangeAuth rotates these values, and they
+  /// persist across Startup and Shutdown exactly as other nonvolatile
+  /// hierarchy state does.
+  private var ownerAuthorization: [UInt8] = []
+  private var endorsementAuthorization: [UInt8] = []
+  private var lockoutAuthorization: [UInt8] = []
+  private var platformAuthorization: [UInt8]
   /// Host monotonic time at the last snapshot/restore or construction anchor,
   /// plus the guest-visible logical clock value at that anchor. Keeping the
   /// logical value separate is what lets migration move the host epoch while
@@ -523,6 +559,16 @@ public struct VirtualTPM {
         publicArea[0] == 0, publicArea[1] == 0x01 || publicArea[1] == 0x23,
         publicArea[2] == 0, publicArea[3] == 0x0b,
         objectAttributes & 0x0004_0040 == 0x0004_0040,
+        // TPMA_OBJECT reserved bits are architectural zero bits. A
+        // provisioned object is evidence, not a template leniency case, so
+        // nonzero padding is not a benign machine-input variation.
+        objectAttributes & 0xfff0_f309 == 0,
+        // A restricted key that both decrypts and signs is invalid, and an
+        // unrestricted key with both usages must carry scheme NULL. A
+        // restricted signing key must instead name one concrete signing
+        // scheme; otherwise Quote has no unrestricted external-digest rule
+        // from which a caller-selected scheme could be chosen.
+        objectAttributes & 0x0003_0000 != 0x0003_0000,
         Self.validAttestationPublicAreaStructure(publicArea),
         // The qualified signer is a complete TPM2B_NAME: outer length 34,
         // SHA-256 algorithm selector and one digest. Its cryptographic
@@ -541,15 +587,17 @@ public struct VirtualTPM {
       // custody interface's evidence of that same fact; disagreement would
       // make TPM2_Quote choose evidence the public object does not describe.
       let objectScheme = Self.attestationPublicAreaScheme(publicArea)
+      if objectAttributes & 0x0002_0000 != 0, objectScheme != nil { return nil }
+      if objectAttributes & 0x0001_0000 != 0, objectScheme == nil { return nil }
       guard key.defaultScheme == objectScheme else { return nil }
       if let scheme = key.defaultScheme {
         guard Self.signatureScheme(scheme, matchesObjectType: publicArea[1]), key.supports(scheme)
         else { return nil }
       }
       keyMap[key.handle] = VirtualTPMProvisionedAttestationKey(
-        handle: key.handle, authorization: key.authorization, publicArea: publicArea,
-        name: name, qualifiedName: qualifiedName, defaultScheme: key.defaultScheme,
-        signer: key)
+        handle: key.handle, hierarchy: key.hierarchy, authorization: key.authorization,
+        publicArea: publicArea, name: name, qualifiedName: qualifiedName,
+        defaultScheme: key.defaultScheme, signer: key)
     }
     self.entropy = entropy
     self.clock = clock
@@ -715,6 +763,9 @@ public struct VirtualTPM {
       let authorizationBit = write ? VirtualTPMNVIndex.authWrite : VirtualTPMNVIndex.authRead
       return index.attributes & authorizationBit != 0 && index.authorizationMatches(password)
     }
+    if authHandle == 0x4000_0001 {
+      return tpmEqualSecret(password, ownerAuthorization)
+    }
     if authHandle == UInt64(Self.platformHandle) {
       return tpmEqualSecret(password, platformAuthorization)
     }
@@ -729,16 +780,16 @@ public struct VirtualTPM {
   /// device does not implement lockout timing, but it must not confuse a
   /// credential mismatch with valid-but-insufficient NV authorization.
   private func nvCredentialFailure(
-    _ index: VirtualTPMNVIndex, authHandle: UInt64, write: Bool
+    _ index: VirtualTPMNVIndex, authHandle: UInt64, write: Bool, session number: UInt32 = 1
   ) -> UInt32 {
     if authHandle == UInt64(index.index) {
       let authorizationBit = write ? VirtualTPMNVIndex.authWrite : VirtualTPMNVIndex.authRead
       guard index.attributes & authorizationBit != 0 else { return Self.rcAuthUnavailable }
       guard index.attributes & VirtualTPMNVIndex.noDA != 0 else {
-        return Self.sessionError(Self.rcAuthFail, 1)
+        return Self.sessionError(Self.rcAuthFail, number)
       }
     }
-    return Self.sessionError(Self.rcBadAuth, 1)
+    return Self.sessionError(Self.rcBadAuth, number)
   }
 
   /// The authorization-policy half of the NV access checks. Index
@@ -749,6 +800,10 @@ public struct VirtualTPM {
     _ index: VirtualTPMNVIndex, authHandle: UInt64, write: Bool
   ) -> Bool {
     if authHandle == UInt64(index.index) { return true }
+    if authHandle == 0x4000_0001 {
+      let ownerBit = write ? VirtualTPMNVIndex.ownerWrite : VirtualTPMNVIndex.ownerRead
+      return index.attributes & ownerBit != 0
+    }
     if authHandle == UInt64(Self.platformHandle) {
       let platformBit = write ? VirtualTPMNVIndex.ppWrite : VirtualTPMNVIndex.ppRead
       return index.attributes & platformBit != 0
@@ -901,6 +956,46 @@ public struct VirtualTPM {
     return bytes.count == 4 && bytes == prefix
   }
 
+  /// Fetch or lazily mint one hierarchy's VM-scoped proof secret. Proof
+  /// secrecy is what makes tickets and owner-hierarchy attestation
+  /// obfuscation unforgeable; once minted, the secret is TPM state and is
+  /// carried exactly through snapshot and migration.
+  private mutating func hierarchyProof(_ hierarchy: UInt32) -> [UInt8]? {
+    if let existing = hierarchyProofs[hierarchy] { return existing }
+    guard let fresh = entropy.randomBytes(32) else { return nil }
+    hierarchyProofs[hierarchy] = fresh
+    return fresh
+  }
+
+  /// The 128-bit owner-hierarchy attestation obfuscation stream for one
+  /// qualified signer. This is KDFa(SHA-256, shProof, "OBFUSCATE", QN,
+  /// empty, 128). The reference TPM interprets the stream in host
+  /// little-endian order: the first eight bytes adjust firmwareVersion, the
+  /// high and low halves of the next eight adjust resetCount and
+  /// restartCount. Those values are privacy masks rather than independently
+  /// meaningful numbers, but the split must remain stable for every
+  /// attestation made by the same key.
+  private static func attestationObfuscation(proof: [UInt8], qualifiedName: [UInt8])
+    -> (firmware: UInt64, reset: UInt32, restart: UInt32)
+  {
+    var input: [UInt8] = []
+    tpmAppendBE(&input, 1, 4)
+    input.append(contentsOf: [UInt8]("OBFUSCATE".utf8))
+    input.append(0)
+    input.append(contentsOf: qualifiedName.dropFirst(2))
+    tpmAppendBE(&input, 128, 4)
+    let stream = tvmmHmacSHA256(key: proof, chunks: [input])
+    var firmware: UInt64 = 0
+    var counters: UInt64 = 0
+    for index in 0..<8 {
+      firmware |= UInt64(stream[index]) << UInt64(index * 8)
+      counters |= UInt64(stream[index + 8]) << UInt64(index * 8)
+    }
+    return (
+      firmware, UInt32(truncatingIfNeeded: counters >> 32),
+      UInt32(truncatingIfNeeded: counters))
+  }
+
   /// The TPMT_TK_HASHCHECK bytes of a one-shot hash or a completed sequence.
   /// NULL hierarchies and generated-prefix input produce the architectural
   /// empty ticket; owner, endorsement and platform hierarchy tickets use the
@@ -920,14 +1015,7 @@ public struct VirtualTPM {
       tpmAppendBE(&body, 0, 2)
       return body
     }
-    let proof: [UInt8]
-    if let existing = hierarchyProofs[hierarchy] {
-      proof = existing
-    } else {
-      guard let fresh = entropy.randomBytes(32) else { return nil }
-      hierarchyProofs[hierarchy] = fresh
-      proof = fresh
-    }
+    guard let proof = hierarchyProof(hierarchy) else { return nil }
     var ticketInput: [UInt8] = []
     tpmAppendBE(&ticketInput, 0x8024, 2)
     tpmAppendBE(&ticketInput, 0x000b, 2)
@@ -1275,17 +1363,65 @@ public struct VirtualTPM {
     return Self.success(tag: 0x8001, body: body, sessions: false)
   }
 
+  /// The current credential of one permanent hierarchy entity, or nil when
+  /// the handle is not one of the architectural hierarchy/lockout entities.
+  private func hierarchyCredential(_ authHandle: UInt64) -> [UInt8]? {
+    switch authHandle {
+    case 0x4000_0001: return ownerAuthorization
+    case 0x4000_000a: return lockoutAuthorization
+    case 0x4000_000b: return endorsementAuthorization
+    case 0x4000_000c: return platformAuthorization
+    default: return nil
+    }
+  }
+
   /// Whether a password proves the owner or platform provisioning
-  /// credential. Owner authorization is the empty initial hierarchy authValue:
-  /// this profile has no TPM2_HierarchyChangeAuth with which a guest could
-  /// replace it. Platform authorization remains a machine input because the
-  /// host control plane owns it. No other handle is a provisioning handle.
+  /// credential admitted by the machine-time commands. The values are the
+  /// current hierarchy credentials: TPM2_HierarchyChangeAuth replacement is
+  /// immediate, and no machine-input copy remains usable afterward.
   private func provisionCredentialValid(authHandle: UInt64, password: [UInt8]) -> Bool? {
-    if authHandle == 0x4000_0001 { return tpmEqualSecret(password, []) }
+    if authHandle == 0x4000_0001 { return tpmEqualSecret(password, ownerAuthorization) }
     if authHandle == UInt64(Self.platformHandle) {
       return tpmEqualSecret(password, platformAuthorization)
     }
     return nil
+  }
+
+  /// TPM2_HierarchyChangeAuth for the owner, endorsement, platform and
+  /// lockout permanent entities. The command's one handle is both the entity
+  /// being changed and the entity whose current authValue authorizes the
+  /// change. The replacement is atomic and bounded to the TPM2B_AUTH size;
+  /// malformed size or a wrong current credential leaves all four credentials
+  /// untouched.
+  private mutating func hierarchyChangeAuth(_ command: [UInt8]) -> [UInt8] {
+    guard command.count >= 23, let authHandle = tpmBE(command, 10, 4) else {
+      return Self.failure(Self.rcInsufficient)
+    }
+    let session: VirtualTPMPasswordSession
+    switch Self.passwordSession(command, sizeAt: 14) {
+    case .failure(let code): return Self.failure(code)
+    case .success(let value): session = value
+    }
+    guard session.end + 2 <= command.count else { return Self.failure(Self.rcInsufficient) }
+    let newSize = Int(tpmBE(command, session.end, 2) ?? UInt64(Int.max))
+    guard newSize <= 64, session.end + 2 + newSize == command.count else {
+      return Self.failure(Self.parameterError(Self.rcSize, 1))
+    }
+    guard let current = hierarchyCredential(authHandle) else {
+      return Self.failure(Self.handleError(Self.rcHandle, 1))
+    }
+    guard tpmEqualSecret(session.password, current) else {
+      return Self.failure(Self.sessionError(Self.rcBadAuth, 1))
+    }
+    let replacement = Array(command[(session.end + 2)..<command.count])
+    switch authHandle {
+    case 0x4000_0001: ownerAuthorization = replacement
+    case 0x4000_000a: lockoutAuthorization = replacement
+    case 0x4000_000b: endorsementAuthorization = replacement
+    case 0x4000_000c: platformAuthorization = replacement
+    default: break
+    }
+    return Self.success(tag: 0x8002, body: [], sessions: true)
   }
 
   /// Parse the authorization and parameter tail shared by ClockSet and
@@ -1435,6 +1571,25 @@ public struct VirtualTPM {
     return VirtualTPMSignatureScheme(algorithm: UInt16(algorithm64), hash: UInt16(hash64))
   }
 
+  /// The byte width of one scalar or coordinate on an admitted ECC curve.
+  /// TPM ECC parameters are fixed-width big-endian values, with P-521 and
+  /// BN_P638 rounded up to whole bytes.
+  private static func attestationECCCurveBytes(_ curve: UInt64) -> Int? {
+    switch curve {
+    case 0x0001: return 24
+    case 0x0002: return 28
+    case 0x0003: return 32
+    case 0x0004: return 48
+    case 0x0005: return 66
+    case 0x0010: return 32
+    case 0x0011: return 80
+    case 0x0020, 0x0030: return 32
+    case 0x0031: return 48
+    case 0x0032: return 64
+    default: return nil
+    }
+  }
+
   /// Whether `publicArea` is one complete marshalled RSA or ECC TPMT_PUBLIC.
   /// Provisioning is a machine-input boundary: the device does not need to
   /// validate curve arithmetic or modulus strength, but it must not compose
@@ -1498,35 +1653,173 @@ public struct VirtualTPM {
       position += 2
     }
     guard position <= bytes.count - 4, let curve = tpmBE(bytes, position, 2),
-      [UInt64(0x0001), 0x0002, 0x0003, 0x0004, 0x0005, 0x0010, 0x0011, 0x0020, 0x0030, 0x0031, 0x0032]
-        .contains(curve),
+      let curveBytes = attestationECCCurveBytes(curve),
       tpmBE(bytes, position + 2, 2) == 0x0010
     else { return false }
     position += 4
-    guard let xEnd = countedFieldEnd(bytes, at: position, maximum: 66), xEnd - position - 2 != 0
+    guard let xEnd = countedFieldEnd(bytes, at: position, maximum: curveBytes),
+      xEnd - position - 2 == curveBytes
     else { return false }
-    guard let yEnd = countedFieldEnd(bytes, at: xEnd, maximum: 66), yEnd - xEnd - 2 != 0
+    guard let yEnd = countedFieldEnd(bytes, at: xEnd, maximum: curveBytes),
+      yEnd - xEnd - 2 == curveBytes
     else { return false }
     return yEnd == bytes.count
   }
 
   /// Whether bytes are exactly the marshalled TPMT_SIGNATURE of `scheme`:
-  /// the same algorithm and hash selector, then one nonempty RSA signature
-  /// TPM2B or the two nonempty ECDSA scalar TPM2Bs, with no trailing byte.
-  /// Cryptographic correctness is the provisioned key's contract; structural
+  /// the same algorithm and hash selector, then one RSA signature TPM2B or
+  /// the two nonempty ECDSA scalar TPM2Bs, with no trailing byte. An RSA
+  /// signature primitive over a modulus of `rsaKeyBits` has exactly the
+  /// modulus byte length; accepting a shorter host blob would put bytes in
+  /// evidence that no correct key operation can produce. Cryptographic
+  /// correctness remains the provisioned key's contract; structural
   /// completeness is the device boundary because the bytes are guest-visible
   /// TPM evidence.
-  private static func validSignature(_ bytes: [UInt8], scheme: VirtualTPMSignatureScheme) -> Bool {
+  private static func validSignature(
+    _ bytes: [UInt8], scheme: VirtualTPMSignatureScheme, rsaKeyBits: Int?, eccCurveBytes: Int?
+  ) -> Bool {
     guard bytes.count >= 4, tpmBE(bytes, 0, 2) == UInt64(scheme.algorithm),
       tpmBE(bytes, 2, 2) == UInt64(scheme.hash)
     else { return false }
     switch scheme.algorithm {
     case 0x0014, 0x0016:
-      return tpm2bEnd(bytes, at: 4, end: bytes.count) == bytes.count
+      guard let rsaKeyBits, tpmBE(bytes, 4, 2) == UInt64(rsaKeyBits / 8) else { return false }
+      return bytes.count == 6 + rsaKeyBits / 8
     default:
-      guard let rEnd = tpm2bEnd(bytes, at: 4, end: bytes.count) else { return false }
-      return tpm2bEnd(bytes, at: rEnd, end: bytes.count) == bytes.count
+      guard let eccCurveBytes, tpmBE(bytes, 4, 2) == UInt64(eccCurveBytes),
+        bytes.count == 8 + 2 * eccCurveBytes,
+        tpmBE(bytes, 6 + eccCurveBytes, 2) == UInt64(eccCurveBytes)
+      else { return false }
+      return true
     }
+  }
+
+  /// The RSA key-bit count in an already structurally validated public area.
+  private static func attestationRSAKeyBits(_ bytes: [UInt8]) -> Int? {
+    guard bytes.count >= 2, bytes[1] == 0x01,
+      let policyEnd = countedFieldEnd(bytes, at: 8, maximum: 32),
+      let position = symmetricParametersEnd(bytes, at: policyEnd), position <= bytes.count - 2
+    else { return nil }
+    let schemeEnd = position + (tpmBE(bytes, position, 2) == 0x0010 ? 2 : 4)
+    guard schemeEnd <= bytes.count - 2, let keyBits = tpmBE(bytes, schemeEnd, 2) else { return nil }
+    return Int(keyBits)
+  }
+
+  /// The coordinate/scalar byte width of an already validated ECC public
+  /// area's curve.
+  private static func attestationPublicAreaECCCurveBytes(_ bytes: [UInt8]) -> Int? {
+    guard bytes.count >= 2, bytes[1] == 0x23,
+      let policyEnd = countedFieldEnd(bytes, at: 8, maximum: 32),
+      let position = symmetricParametersEnd(bytes, at: policyEnd), position <= bytes.count - 2
+    else { return nil }
+    let schemeEnd = position + (tpmBE(bytes, position, 2) == 0x0010 ? 2 : 4)
+    guard schemeEnd <= bytes.count - 2, let curve = tpmBE(bytes, schemeEnd, 2) else { return nil }
+    return attestationECCCurveBytes(curve)
+  }
+
+  /// Select the effective signing scheme of an attestation command. `position`
+  /// is at the TPMT_SIG_SCHEME selector and advances beyond the wire form only
+  /// for a structurally complete scheme. A provisioned key constrains the
+  /// request by object family, provider support and the object's non-NULL
+  /// default exactly as CryptSelectSignScheme does. TPM_RH_NULL has no object
+  /// scheme, but the explicit input scheme itself still has to be one of the
+  /// signing schemes implemented by this TPM profile; TPM_ALG_NULL cannot
+  /// produce attestation evidence and is rejected.
+  private static func selectAttestationScheme(
+    _ command: [UInt8], position: inout Int,
+    signer: VirtualTPMProvisionedAttestationKey?
+  ) -> VirtualTPMSchemeParse {
+    guard position <= command.count - 2, let rawScheme = tpmBE(command, position, 2)
+    else { return .failure(Self.parameterError(Self.rcSize, 2)) }
+    position += 2
+    let scheme: VirtualTPMSignatureScheme
+    if rawScheme == 0x0010 {
+      guard let defaultScheme = signer?.defaultScheme else {
+        return .failure(Self.parameterError(Self.rcScheme, 2))
+      }
+      scheme = defaultScheme
+    } else {
+      guard position <= command.count - 2, let rawHash = tpmBE(command, position, 2),
+        let requested = VirtualTPMSignatureScheme(
+          algorithm: UInt16(rawScheme), hash: UInt16(rawHash))
+      else { return .failure(Self.parameterError(Self.rcScheme, 2)) }
+      position += 2
+      if let signer {
+        guard Self.signatureScheme(requested, matchesObjectType: signer.publicArea[1]),
+          signer.signer.supports(requested)
+        else {
+          return .failure(Self.parameterError(Self.rcScheme, 2))
+        }
+      }
+      scheme = requested
+    }
+    // CryptSelectSignScheme's compatibility rule: when the object names a
+    // non-NULL default, an explicit input scheme must be exactly that scheme.
+    // A scheme-NULL object leaves the explicitly requested scheme in force.
+    if let objectScheme = signer?.defaultScheme, objectScheme != scheme {
+      return .failure(Self.parameterError(Self.rcScheme, 2))
+    }
+    return .success(scheme)
+  }
+
+  /// Complete one attestation command after all handle, authorization and
+  /// parameter validation has succeeded. The caller has already integrated
+  /// the clock and supplies exactly the type-specific attested union bytes.
+  /// TPM_RH_NULL produces the architecture's NULL signature and the permanent
+  /// null handle's four-octet Name as qualifiedSigner; like an owner-hierarchy
+  /// key it receives privacy-masked
+  /// common counter and firmware evidence. A provisioned signer instead signs
+  /// in its own custody, and only a structurally exact TPMT_SIGNATURE for the
+  /// effective scheme may leave the device.
+  private mutating func attestationReply(
+    type: UInt16, signer: VirtualTPMProvisionedAttestationKey?, qualifying: [UInt8],
+    scheme: VirtualTPMSignatureScheme, typeSpecific: [UInt8], sessionCount: Int
+  ) -> [UInt8] {
+    let qualifiedSigner = signer?.qualifiedName ?? [0, 4, 0x40, 0, 0, 7]
+    var attestation: [UInt8] = []
+    tpmAppendBE(&attestation, 0xff54_4347, 4)
+    tpmAppendBE(&attestation, UInt64(type), 2)
+    attestation.append(contentsOf: qualifiedSigner)
+    tpmAppendBE(&attestation, UInt64(qualifying.count), 2)
+    attestation.append(contentsOf: qualifying)
+    var attestedResetCount = resetCount
+    var attestedRestartCount = restartCount
+    var attestedFirmwareVersion = firmwareVersion
+    let privacyMasked = signer.map { $0.hierarchy == .owner } ?? true
+    if privacyMasked {
+      guard let proof = hierarchyProof(0x4000_0001) else { return Self.failure(Self.rcFailure) }
+      let obfuscation = Self.attestationObfuscation(
+        proof: proof, qualifiedName: qualifiedSigner)
+      attestedFirmwareVersion &+= obfuscation.firmware
+      attestedResetCount &+= obfuscation.reset
+      attestedRestartCount &+= obfuscation.restart
+    }
+    tpmAppendBE(&attestation, clockLogicalMilliseconds, 8)
+    tpmAppendBE(&attestation, UInt64(attestedResetCount), 4)
+    tpmAppendBE(&attestation, UInt64(attestedRestartCount), 4)
+    attestation.append(clockSafe ? 1 : 0)
+    tpmAppendBE(&attestation, attestedFirmwareVersion, 8)
+    attestation.append(contentsOf: typeSpecific)
+
+    let signature: [UInt8]
+    if let signer {
+      guard let signed = signer.signer.signAttestation(attestation, scheme: scheme),
+        Self.validSignature(
+          signed, scheme: scheme,
+          rsaKeyBits: signer.publicArea[1] == 0x01 ? Self.attestationRSAKeyBits(signer.publicArea) : nil,
+          eccCurveBytes: signer.publicArea[1] == 0x23
+            ? Self.attestationPublicAreaECCCurveBytes(signer.publicArea) : nil)
+      else { return Self.failure(Self.rcFailure) }
+      signature = signed
+    } else {
+      // TPMT_SIGNATURE for TPM_ALG_NULL has no hash or union arm.
+      signature = [0, 0x10]
+    }
+    var body: [UInt8] = []
+    tpmAppendBE(&body, UInt64(attestation.count), 2)
+    body.append(contentsOf: attestation)
+    body.append(contentsOf: signature)
+    return Self.success(tag: 0x8002, body: body, sessions: true, sessionCount: sessionCount)
   }
 
   /// TPM2_ReadPublic for a machine-provisioned persistent attestation key.
@@ -1547,27 +1840,172 @@ public struct VirtualTPM {
     return Self.success(tag: 0x8001, body: body, sessions: false)
   }
 
+  /// TPM2_Certify. Both object handles authorize in handle order through
+  /// password sessions; the signing key then signs TPM-generated evidence of
+  /// the certified object's exact Name and qualified Name. TPM_RH_NULL is an
+  /// architectural signing handle too: it returns the same attestation with
+  /// an empty qualified signer and a NULL signature. Anonymous signing
+  /// schemes are outside this profile, so a real signer's certified qualified
+  /// Name is never suppressed.
+  private mutating func certify(_ command: [UInt8]) -> [UInt8] {
+    guard command.count >= 22, let rawObject = tpmBE(command, 10, 4),
+      let rawSigner = tpmBE(command, 14, 4),
+      rawObject <= UInt64(UInt32.max), rawSigner <= UInt64(UInt32.max)
+    else { return Self.failure(Self.rcInsufficient) }
+    guard let object = attestationKeys[UInt32(rawObject)] else {
+      return Self.failure(Self.handleError(Self.rcHandle, 1))
+    }
+    let signer: VirtualTPMProvisionedAttestationKey?
+    if rawSigner == UInt64(Self.nullHierarchyHandle) {
+      signer = nil
+    } else {
+      guard let resolved = attestationKeys[UInt32(rawSigner)] else {
+        return Self.failure(Self.handleError(Self.rcHandle, 2))
+      }
+      signer = resolved
+    }
+    let sessions: VirtualTPMTwoPasswordSessions
+    switch Self.twoPasswordSessions(command, sizeAt: 18) {
+    case .failure(let code): return Self.failure(code)
+    case .success(let value): sessions = value
+    }
+    guard tpmEqualSecret(sessions.first.password, object.authorization) else {
+      return Self.failure(Self.sessionError(Self.rcBadAuth, 1))
+    }
+    guard tpmEqualSecret(sessions.second.password, signer?.authorization ?? []) else {
+      return Self.failure(Self.sessionError(Self.rcBadAuth, 2))
+    }
+
+    var position = sessions.end
+    guard position <= command.count - 2,
+      let qualifyingSize64 = tpmBE(command, position, 2), qualifyingSize64 <= 64
+    else { return Self.failure(Self.parameterError(Self.rcSize, 1)) }
+    let qualifyingSize = Int(qualifyingSize64)
+    position += 2
+    guard qualifyingSize <= command.count - position else {
+      return Self.failure(Self.parameterError(Self.rcSize, 1))
+    }
+    let qualifying = Array(command[position..<(position + qualifyingSize)])
+    position += qualifyingSize
+
+    let scheme: VirtualTPMSignatureScheme
+    switch Self.selectAttestationScheme(command, position: &position, signer: signer) {
+    case .failure(let code): return Self.failure(code)
+    case .success(let selected): scheme = selected
+    }
+    guard position == command.count else {
+      return Self.failure(Self.parameterError(Self.rcSize, 2))
+    }
+
+    integrateClocks(now: clock.monotonicNanoseconds())
+    var certified: [UInt8] = []
+    certified.append(contentsOf: object.name)
+    certified.append(contentsOf: object.qualifiedName)
+    return attestationReply(
+      type: 0x8017, signer: signer, qualifying: qualifying, scheme: scheme,
+      typeSpecific: certified, sessionCount: 2)
+  }
+
+  /// TPM2_GetTime. The endorsement hierarchy authorizes the privacy
+  /// administrator role first and the signing object authorizes second. The
+  /// attestation carries the common clock evidence and then the time-specific
+  /// TPMS_TIME_INFO and plaintext firmware version required by TPM_ST_ATTEST_TIME;
+  /// owner-hierarchy signers and TPM_RH_NULL still have the common reset,
+  /// restart and firmware evidence additively masked exactly as the
+  /// architecture's privacy rule requires.
+  private mutating func getTime(_ command: [UInt8]) -> [UInt8] {
+    guard command.count >= 22, let privacyHandle = tpmBE(command, 10, 4),
+      let rawSigner = tpmBE(command, 14, 4), rawSigner <= UInt64(UInt32.max)
+    else { return Self.failure(Self.rcInsufficient) }
+    guard privacyHandle == 0x4000_000b else {
+      return Self.failure(Self.handleError(Self.rcHandle, 1))
+    }
+    let signer: VirtualTPMProvisionedAttestationKey?
+    if rawSigner == UInt64(Self.nullHierarchyHandle) {
+      signer = nil
+    } else {
+      guard let resolved = attestationKeys[UInt32(rawSigner)] else {
+        return Self.failure(Self.handleError(Self.rcHandle, 2))
+      }
+      signer = resolved
+    }
+    let sessions: VirtualTPMTwoPasswordSessions
+    switch Self.twoPasswordSessions(command, sizeAt: 18) {
+    case .failure(let code): return Self.failure(code)
+    case .success(let value): sessions = value
+    }
+    guard tpmEqualSecret(sessions.first.password, endorsementAuthorization) else {
+      return Self.failure(Self.sessionError(Self.rcBadAuth, 1))
+    }
+    guard tpmEqualSecret(sessions.second.password, signer?.authorization ?? []) else {
+      return Self.failure(Self.sessionError(Self.rcBadAuth, 2))
+    }
+
+    var position = sessions.end
+    guard position <= command.count - 2,
+      let qualifyingSize64 = tpmBE(command, position, 2), qualifyingSize64 <= 64
+    else { return Self.failure(Self.parameterError(Self.rcSize, 1)) }
+    let qualifyingSize = Int(qualifyingSize64)
+    position += 2
+    guard qualifyingSize <= command.count - position else {
+      return Self.failure(Self.parameterError(Self.rcSize, 1))
+    }
+    let qualifying = Array(command[position..<(position + qualifyingSize)])
+    position += qualifyingSize
+
+    let scheme: VirtualTPMSignatureScheme
+    switch Self.selectAttestationScheme(command, position: &position, signer: signer) {
+    case .failure(let code): return Self.failure(code)
+    case .success(let selected): scheme = selected
+    }
+    guard position == command.count else {
+      return Self.failure(Self.parameterError(Self.rcSize, 2))
+    }
+
+    integrateClocks(now: clock.monotonicNanoseconds())
+    var timeEvidence: [UInt8] = []
+    tpmAppendBE(&timeEvidence, timeLogicalMilliseconds, 8)
+    tpmAppendBE(&timeEvidence, clockLogicalMilliseconds, 8)
+    tpmAppendBE(&timeEvidence, UInt64(resetCount), 4)
+    tpmAppendBE(&timeEvidence, UInt64(restartCount), 4)
+    timeEvidence.append(clockSafe ? 1 : 0)
+    // The union copy of the firmware version is plaintext even when privacy
+    // masking changed the common TPMS_ATTEST copy.
+    tpmAppendBE(&timeEvidence, firmwareVersion, 8)
+    return attestationReply(
+      type: 0x8019, signer: signer, qualifying: qualifying, scheme: scheme,
+      typeSpecific: timeEvidence, sessionCount: 2)
+  }
+
   /// TPM2_Quote. The command signs TPM-generated evidence rather than caller
-  /// bytes: magic, quote type, the key's qualified signer, exact qualifying
-  /// data, the integrated clock evidence, firmware version, selected PCR set
-  /// and the digest of the concatenated selected PCR contents. Authorization
-  /// is the key's authValue through the one password session. The private-key
-  /// operation is delegated to the provisioned key object; the device accepts
-  /// only a complete TPMT_SIGNATURE whose selectors exactly name the effective
-  /// scheme, so malformed host evidence cannot become a successful TPM reply.
+  /// bytes: magic, quote type, the key's qualified signer (empty for
+  /// TPM_RH_NULL), exact qualifying data, the integrated clock evidence,
+  /// firmware version, selected PCR set and the digest of the concatenated
+  /// selected PCR contents. Authorization is the key's authValue through the
+  /// one password session, or the architectural empty TPM_RH_NULL authValue.
+  /// A provisioned private-key operation is delegated to the key object; the
+  /// device accepts only a complete TPMT_SIGNATURE whose selectors exactly
+  /// name the effective scheme, so malformed host evidence cannot become a
+  /// successful TPM reply.
   private mutating func quote(_ command: [UInt8]) -> [UInt8] {
     guard command.count >= 23, let rawHandle = tpmBE(command, 10, 4),
       rawHandle <= UInt64(UInt32.max)
     else { return Self.failure(Self.rcInsufficient) }
-    guard let key = attestationKeys[UInt32(rawHandle)] else {
-      return Self.failure(Self.handleError(Self.rcHandle, 1))
+    let key: VirtualTPMProvisionedAttestationKey?
+    if rawHandle == UInt64(Self.nullHierarchyHandle) {
+      key = nil
+    } else {
+      guard let resolved = attestationKeys[UInt32(rawHandle)] else {
+        return Self.failure(Self.handleError(Self.rcHandle, 1))
+      }
+      key = resolved
     }
     let session: VirtualTPMPasswordSession
     switch Self.passwordSession(command, sizeAt: 14) {
     case .failure(let code): return Self.failure(code)
     case .success(let value): session = value
     }
-    guard tpmEqualSecret(session.password, key.authorization) else {
+    guard tpmEqualSecret(session.password, key?.authorization ?? []) else {
       return Self.failure(Self.sessionError(Self.rcBadAuth, 1))
     }
 
@@ -1583,46 +2021,22 @@ public struct VirtualTPM {
     let qualifying = Array(command[position..<(position + qualifyingSize)])
     position += qualifyingSize
 
-    guard position <= command.count - 2, let rawScheme = tpmBE(command, position, 2)
-    else { return Self.failure(Self.parameterError(Self.rcSize, 2)) }
-    position += 2
     let scheme: VirtualTPMSignatureScheme
-    if rawScheme == 0x0010 {
-      // TPMT_SIG_SCHEME's NULL form carries no hash arm. It selects the
-      // object's default scheme; an object provisioned without one cannot
-      // quote through this form.
-      guard let defaultScheme = key.defaultScheme else {
-        return Self.failure(Self.parameterError(Self.rcScheme, 2))
-      }
-      scheme = defaultScheme
-    } else {
-      guard position <= command.count - 2, let rawHash = tpmBE(command, position, 2),
-        let requested = VirtualTPMSignatureScheme(
-          algorithm: UInt16(rawScheme), hash: UInt16(rawHash))
-      else { return Self.failure(Self.parameterError(Self.rcScheme, 2)) }
-      position += 2
-      guard Self.signatureScheme(requested, matchesObjectType: key.publicArea[1]),
-        key.signer.supports(requested)
-      else {
-        return Self.failure(Self.parameterError(Self.rcScheme, 2))
-      }
-      scheme = requested
-    }
-    // CryptSelectSignScheme's compatibility rule: when the object names a
-    // non-NULL default, an explicit input scheme must be exactly that scheme.
-    // A scheme-NULL object leaves the explicitly requested scheme in force.
-    if let objectScheme = key.defaultScheme, objectScheme != scheme {
-      return Self.failure(Self.parameterError(Self.rcScheme, 2))
+    switch Self.selectAttestationScheme(command, position: &position, signer: key) {
+    case .failure(let code): return Self.failure(code)
+    case .success(let selected): scheme = selected
     }
 
     guard position <= command.count - 4, let selectionCount64 = tpmBE(command, position, 4),
-      selectionCount64 <= 1
+      selectionCount64 <= 3
     else { return Self.failure(Self.parameterError(Self.rcValue, 3)) }
-    let selectionStart = position
     position += 4
+    var marshalledSelection: [UInt8] = []
+    tpmAppendBE(&marshalledSelection, selectionCount64, 4)
     var selectedPcrs: [Int] = []
-    if selectionCount64 == 1 {
-      guard position <= command.count - 3, tpmBE(command, position, 2) == 0x000b
+    for _ in 0..<Int(selectionCount64) {
+      guard position <= command.count - 3, let selectionHash = tpmBE(command, position, 2),
+        selectionHash == 0x000b || selectionHash == 0x000c || selectionHash == 0x000d
       else { return Self.failure(Self.parameterError(Self.rcHash, 3)) }
       position += 2
       // PCRs 8...12 fit in two bytes, and Tarwin's canonical quote command
@@ -1638,17 +2052,28 @@ public struct VirtualTPM {
       guard size <= command.count - position else {
         return Self.failure(Self.parameterError(Self.rcSize, 3))
       }
-      let bitmap = Array(command[position..<(position + size)])
+      var bitmap = Array(command[position..<(position + size)])
       position += size
-      for pcr in 0..<(size * 8)
-      where bitmap[pcr / 8] & UInt8(1 << (pcr % 8)) != 0 {
-        selectedPcrs.append(pcr)
+      if selectionHash == 0x000b {
+        for pcr in 0..<(size * 8)
+        where bitmap[pcr / 8] & UInt8(1 << (pcr % 8)) != 0 {
+          selectedPcrs.append(pcr)
+        }
+      } else {
+        // TPMI_ALG_HASH accepts every hash algorithm implemented by the TPM,
+        // but only the SHA-256 PCR bank exists. As in the reference PCR
+        // filter, a selection for another implemented hash remains in the
+        // attested TPML_PCR_SELECTION with every bit clear and contributes
+        // no bytes to the concatenated PCR input.
+        bitmap = [UInt8](repeating: 0, count: size)
       }
+      tpmAppendBE(&marshalledSelection, selectionHash, 2)
+      marshalledSelection.append(UInt8(size))
+      marshalledSelection.append(contentsOf: bitmap)
     }
     guard position == command.count else {
       return Self.failure(Self.parameterError(Self.rcSize, 3))
     }
-    let marshalledSelection = Array(command[selectionStart..<position])
 
     var concatenatedPcrs: [UInt8] = []
     for pcr in selectedPcrs { concatenatedPcrs.append(contentsOf: pcrs[pcr]) }
@@ -1663,29 +2088,13 @@ public struct VirtualTPM {
     }
 
     integrateClocks(now: clock.monotonicNanoseconds())
-    var attestation: [UInt8] = []
-    tpmAppendBE(&attestation, 0xff54_4347, 4)
-    tpmAppendBE(&attestation, 0x8018, 2)
-    attestation.append(contentsOf: key.qualifiedName)
-    tpmAppendBE(&attestation, UInt64(qualifying.count), 2)
-    attestation.append(contentsOf: qualifying)
-    tpmAppendBE(&attestation, clockLogicalMilliseconds, 8)
-    tpmAppendBE(&attestation, UInt64(resetCount), 4)
-    tpmAppendBE(&attestation, UInt64(restartCount), 4)
-    attestation.append(clockSafe ? 1 : 0)
-    tpmAppendBE(&attestation, firmwareVersion, 8)
-    attestation.append(contentsOf: marshalledSelection)
-    tpmAppendBE(&attestation, UInt64(pcrDigest.count), 2)
-    attestation.append(contentsOf: pcrDigest)
-
-    guard let signature = key.signer.signAttestation(attestation, scheme: scheme),
-      Self.validSignature(signature, scheme: scheme)
-    else { return Self.failure(Self.rcFailure) }
-    var body: [UInt8] = []
-    tpmAppendBE(&body, UInt64(attestation.count), 2)
-    body.append(contentsOf: attestation)
-    body.append(contentsOf: signature)
-    return Self.success(tag: 0x8002, body: body, sessions: true)
+    var quoteEvidence: [UInt8] = []
+    quoteEvidence.append(contentsOf: marshalledSelection)
+    tpmAppendBE(&quoteEvidence, UInt64(pcrDigest.count), 2)
+    quoteEvidence.append(contentsOf: pcrDigest)
+    return attestationReply(
+      type: 0x8018, signer: key, qualifying: qualifying, scheme: scheme,
+      typeSpecific: quoteEvidence, sessionCount: 1)
   }
 
   private func capabilityEntry(property: UInt32, value: UInt32) -> [UInt8] {
@@ -1778,15 +2187,18 @@ public struct VirtualTPM {
       return finishList(entries)
     case 2:  // TPM_CAP_COMMANDS
       let commands: [(UInt32, UInt32)] = [
-        (0x128, 0x0040_0000 | (1 << 25)), (0x130, 1 << 25),
+        (0x128, 0x0040_0000 | (1 << 25)),
+        (0x129, 0x0040_0000 | (1 << 25)), (0x130, 1 << 25),
+        (0x132, 0x0040_0000 | (1 << 25)),
         (0x134, 0x0040_0000 | (2 << 25)), (0x135, 0x0040_0000 | (2 << 25)),
         (0x136, 0x0040_0000 | (2 << 25)), (0x137, 0x0040_0000 | (2 << 25)),
         (0x138, 0x0040_0000 | (2 << 25)), (0x13c, 1 << 25), (0x13d, 1 << 25),
-        (0x13e, 1 << 25), (0x143, 0), (0x144, 0), (0x145, 0), (0x14e, 2 << 25),
+        (0x13e, 1 << 25), (0x143, 0), (0x144, 0), (0x145, 0), (0x148, 2 << 25),
+        (0x14c, 2 << 25), (0x14e, 2 << 25),
         (0x14f, 0x0040_0000 | (2 << 25)), (0x158, 1 << 25), (0x15c, 1 << 25),
         (0x165, 0), (0x169, 1 << 25), (0x173, 1 << 25),
         (0x17a, 0), (0x17b, 0), (0x17c, 0), (0x17d, 0), (0x17e, 0), (0x181, 0),
-        (0x182, 1 << 25), (0x185, 2 << 25), (0x186, 0),
+        (0x182, 1 << 25), (0x184, 3 << 25), (0x185, 2 << 25), (0x186, 0),
       ]
       let entries = commands.filter { $0.0 >= property }.map { code, attributes -> [UInt8] in
         var out: [UInt8] = []
@@ -1854,11 +2266,17 @@ public struct VirtualTPM {
       return finishList(entries)
     case 6:  // TPM_CAP_TPM_PROPERTIES, fixed group.
       let fixed: UInt32 = 0x100
+      // The fixed capability is the architectural publication of the same
+      // vendor firmware evidence that attestation carries in
+      // TPMS_ATTEST.firmwareVersion: the capability pair is not a separate
+      // compile-time version with its own identity.
+      let firmwareVersion1 = UInt32(truncatingIfNeeded: firmwareVersion >> 32)
+      let firmwareVersion2 = UInt32(truncatingIfNeeded: firmwareVersion)
       let values: [(UInt32, UInt32)] = [
         (fixed, 0x322e_3000), (fixed + 1, 0), (fixed + 2, 159),
         (fixed + 3, 312), (fixed + 4, 2019), (fixed + 5, 0x5456_4d4d),
         (fixed + 6, 0x5456_4d4d), (fixed + 7, 0), (fixed + 8, 0), (fixed + 9, 0),
-        (fixed + 10, 1), (fixed + 11, 1), (fixed + 12, 0),
+        (fixed + 10, 1), (fixed + 11, firmwareVersion1), (fixed + 12, firmwareVersion2),
         (fixed + 13, UInt32(Self.nvBufferLimit)),
         (fixed + 14, UInt32(VirtualTPMSequence.slotCount)), (fixed + 15, 0),
         (fixed + 16, 0), (fixed + 17, 0), (fixed + 18, UInt32(Self.pcrCount)),
@@ -1874,7 +2292,7 @@ public struct VirtualTPM {
         (fixed + 30, UInt32(Self.commandLimit)), (fixed + 31, UInt32(Self.commandLimit)),
         (fixed + 32, 32), (fixed + 33, 0), (fixed + 34, 0),
         (fixed + 35, 0), (fixed + 36, 0), (fixed + 37, 0), (fixed + 38, 0),
-        (fixed + 39, 0), (fixed + 40, 0), (fixed + 41, 27), (fixed + 42, 27),
+        (fixed + 39, 0), (fixed + 40, 0), (fixed + 41, 34), (fixed + 42, 34),
         (fixed + 43, 0), (fixed + 44, UInt32(Self.nvBufferLimit)), (fixed + 45, 0),
         (fixed + 46, 1024),
       ]
@@ -1885,6 +2303,106 @@ public struct VirtualTPM {
     default:
       return Self.failure(Self.parameterError(Self.rcValue, 1))
     }
+  }
+
+  /// TPM2_NV_Certify. The signing object is the first authorization and the
+  /// NV read authority the second, exactly in handle order; nvIndex itself is
+  /// not an authorization handle. A nonzero size or offset certifies that
+  /// exact byte range in TPM_ST_ATTEST_NV. The architectural zero/zero form
+  /// instead certifies a digest of the whole written index in
+  /// TPM_ST_ATTEST_NV_DIGEST, using the hash arm of the effective signing
+  /// scheme. TPM_RH_NULL signing follows the common unsigned-attestation
+  /// rule.
+  private mutating func nvCertify(_ command: [UInt8]) -> [UInt8] {
+    guard command.count >= 26, let rawSigner = tpmBE(command, 10, 4),
+      let authHandle = tpmBE(command, 14, 4), let rawIndex = tpmBE(command, 18, 4),
+      rawSigner <= UInt64(UInt32.max)
+    else { return Self.failure(Self.rcInsufficient) }
+    let signer: VirtualTPMProvisionedAttestationKey?
+    if rawSigner == UInt64(Self.nullHierarchyHandle) {
+      signer = nil
+    } else {
+      guard let resolved = attestationKeys[UInt32(rawSigner)] else {
+        return Self.failure(Self.handleError(Self.rcHandle, 1))
+      }
+      signer = resolved
+    }
+    guard let index = nvIndex(rawIndex) else {
+      return Self.failure(Self.handleError(Self.rcHandle, 3))
+    }
+    let sessions: VirtualTPMTwoPasswordSessions
+    switch Self.twoPasswordSessions(command, sizeAt: 22) {
+    case .failure(let code): return Self.failure(code)
+    case .success(let value): sessions = value
+    }
+    guard tpmEqualSecret(sessions.first.password, signer?.authorization ?? []) else {
+      return Self.failure(Self.sessionError(Self.rcBadAuth, 1))
+    }
+    guard nvCredentialValid(index, authHandle: authHandle, password: sessions.second.password, write: false)
+    else {
+      return Self.failure(nvCredentialFailure(index, authHandle: authHandle, write: false, session: 2))
+    }
+
+    var position = sessions.end
+    guard position <= command.count - 2,
+      let qualifyingSize64 = tpmBE(command, position, 2), qualifyingSize64 <= 64
+    else { return Self.failure(Self.parameterError(Self.rcSize, 1)) }
+    let qualifyingSize = Int(qualifyingSize64)
+    position += 2
+    guard qualifyingSize <= command.count - position else {
+      return Self.failure(Self.parameterError(Self.rcSize, 1))
+    }
+    let qualifying = Array(command[position..<(position + qualifyingSize)])
+    position += qualifyingSize
+
+    let scheme: VirtualTPMSignatureScheme
+    switch Self.selectAttestationScheme(command, position: &position, signer: signer) {
+    case .failure(let code): return Self.failure(code)
+    case .success(let selected): scheme = selected
+    }
+    guard position <= command.count - 4, let size = tpmBE(command, position, 2),
+      let offset = tpmBE(command, position + 2, 2)
+    else { return Self.failure(Self.parameterError(Self.rcSize, 3)) }
+    position += 4
+    guard position == command.count else {
+      return Self.failure(Self.parameterError(Self.rcSize, 4))
+    }
+
+    if index.attributes & VirtualTPMNVIndex.readLocked != 0 { return Self.failure(Self.rcNVLocked) }
+    guard nvAccessPermitted(index, authHandle: authHandle, write: false)
+    else { return Self.failure(Self.rcNVAuthorization) }
+    if index.attributes & VirtualTPMNVIndex.written == 0 {
+      return Self.failure(Self.rcNVUninitialized)
+    }
+    guard size + offset <= UInt64(index.data.count) else { return Self.failure(Self.rcNVRange) }
+    guard size <= UInt64(Self.nvBufferLimit) else {
+      return Self.failure(Self.parameterError(Self.rcValue, 3))
+    }
+
+    var nvEvidence: [UInt8] = []
+    nvEvidence.append(contentsOf: index.name())
+    let type: UInt16
+    if size != 0 || offset != 0 {
+      type = 0x8014
+      tpmAppendBE(&nvEvidence, offset, 2)
+      tpmAppendBE(&nvEvidence, size, 2)
+      nvEvidence.append(contentsOf: index.data[Int(offset)..<Int(offset + size)])
+    } else {
+      type = 0x801c
+      let digest: [UInt8]
+      switch scheme.hash {
+      case 0x000c: digest = TPM2SHA512Family.hash384(index.data)
+      case 0x000d: digest = TPM2SHA512Family.hash512(index.data)
+      default: digest = TPM2SHA256.hash(index.data)
+      }
+      tpmAppendBE(&nvEvidence, UInt64(digest.count), 2)
+      nvEvidence.append(contentsOf: digest)
+    }
+
+    integrateClocks(now: clock.monotonicNanoseconds())
+    return attestationReply(
+      type: type, signer: signer, qualifying: qualifying, scheme: scheme,
+      typeSpecific: nvEvidence, sessionCount: 2)
   }
 
   private func nvPublic(_ command: [UInt8]) -> [UInt8] {
@@ -2061,6 +2579,36 @@ public struct VirtualTPM {
     return Self.success(tag: 0x8002, body: [], sessions: true)
   }
 
+  /// TPM2_NV_GlobalWriteLock. Owner or platform provisioning authorization
+  /// is the only authority; the command then write-locks exactly those
+  /// preprovisioned indexes whose TPMA_NV_GLOBALLOCK bit is set. Indexes
+  /// without the bit are untouched, and the per-index reset rules decide
+  /// whether the lock is restart-visible or permanently stranded.
+  private mutating func nvGlobalWriteLock(_ command: [UInt8]) -> [UInt8] {
+    guard command.count >= 18, let authHandle = tpmBE(command, 10, 4)
+    else { return Self.failure(Self.rcInsufficient) }
+    let credential: [UInt8]
+    switch authHandle {
+    case 0x4000_0001: credential = ownerAuthorization
+    case UInt64(Self.platformHandle): credential = platformAuthorization
+    default: return Self.failure(Self.handleError(Self.rcHandle, 1))
+    }
+    let session: VirtualTPMPasswordSession
+    switch Self.passwordSession(command, sizeAt: 14) {
+    case .failure(let code): return Self.failure(code)
+    case .success(let value): session = value
+    }
+    guard session.end == command.count, tpmEqualSecret(session.password, credential)
+    else { return Self.failure(Self.sessionError(Self.rcBadAuth, 1)) }
+    for handle in nv.keys.sorted() {
+      guard var index = nv[handle], index.attributes & VirtualTPMNVIndex.globalLock != 0
+      else { continue }
+      index.lock(write: true)
+      nv[handle] = index
+    }
+    return Self.success(tag: 0x8002, body: [], sessions: true)
+  }
+
   /// TPM2_NV_WriteLock and TPM2_NV_ReadLock. Locking is deliberately exact
   /// authorization work rather than a host-side convenience toggle: the
   /// first handle must independently have write or read authority over the
@@ -2104,9 +2652,10 @@ public struct VirtualTPM {
   /// Shutdown(STATE) saved, the NV indexes' attributes and contents, generated
   /// hierarchy proof secrets, the loaded sequence objects whole — a paused
   /// measurement is guest-observable and no power boundary excuses its loss —
-  /// and whether the TPM has had its post-reset Startup. The inventory of
-  /// indexes and platform authorization are machine configuration and are not
-  /// in it.
+  /// and whether the TPM has had its post-reset Startup. The current
+  /// permanent-entity credentials are guest-mutable nonvolatile state and are
+  /// in it. The inventory of indexes and the machine image's initial
+  /// provisioning values remain machine configuration rather than state.
   func encodeState(into out: inout StateWriter) {
     out.put(initialized)
     out.put(tested)
@@ -2166,11 +2715,23 @@ public struct VirtualTPM {
         out.put(UInt64(handle), 4)
         out.put(counted: key.publicArea)
         out.put(counted: key.qualifiedName)
+        out.put(UInt64(key.hierarchy.rawValue), 1)
         out.put(UInt64(key.defaultScheme?.algorithm ?? 0), 2)
         out.put(UInt64(key.defaultScheme?.hash ?? 0), 2)
       }
       out.put(firmwareVersion, 8)
     }
+    // Hierarchy credentials are persistent guest-mutable state. The TVA1
+    // discriminator keeps a record written before this state existed from
+    // being reinterpreted as authorization bytes. The four current
+    // TPM2B_AUTH values then have one canonical order; because each is
+    // length-counted the embedded TPM record remains self-delimiting even
+    // when the surrounding FIFO state follows it in the same byte string.
+    out.bytes += [0x54, 0x56, 0x41, 0x31]
+    out.put(counted: ownerAuthorization)
+    out.put(counted: endorsementAuthorization)
+    out.put(counted: platformAuthorization)
+    out.put(counted: lockoutAuthorization)
   }
 
   /// Take a recorded state whole, or leave the TPM as it was: false for a
@@ -2252,11 +2813,12 @@ public struct VirtualTPM {
         let handle = UInt32(reader.take(4))
         let publicArea = reader.counted()
         let qualifiedName = reader.counted()
+        let hierarchy = reader.take(1)
         let schemeAlgorithm = UInt16(reader.take(2))
         let schemeHash = UInt16(reader.take(2))
         guard !reader.failed, seenKeys.insert(handle).inserted,
           let key = attestationKeys[handle], key.publicArea == publicArea,
-          key.qualifiedName == qualifiedName
+          key.qualifiedName == qualifiedName, key.hierarchy.rawValue == hierarchy
         else { return false }
         let recordedScheme: VirtualTPMSignatureScheme? = schemeAlgorithm == 0 && schemeHash == 0
           ? nil
@@ -2265,6 +2827,15 @@ public struct VirtualTPM {
       }
       guard !reader.failed, reader.take(8) == firmwareVersion else { return false }
     }
+    guard reader.take(4) == 0x3141_5654 else { return false }
+    let recordedOwnerAuthorization = reader.counted()
+    let recordedEndorsementAuthorization = reader.counted()
+    let recordedPlatformAuthorization = reader.counted()
+    let recordedLockoutAuthorization = reader.counted()
+    guard !reader.failed,
+      recordedOwnerAuthorization.count <= 64, recordedEndorsementAuthorization.count <= 64,
+      recordedPlatformAuthorization.count <= 64, recordedLockoutAuthorization.count <= 64
+    else { return false }
     guard !reader.failed else { return false }
     initialized = wasInitialized
     tested = wasTested
@@ -2285,6 +2856,10 @@ public struct VirtualTPM {
     resetCount = recordedResetCount
     restartCount = recordedRestartCount
     rateAdjustmentPpm = recordedRate
+    ownerAuthorization = recordedOwnerAuthorization
+    endorsementAuthorization = recordedEndorsementAuthorization
+    platformAuthorization = recordedPlatformAuthorization
+    lockoutAuthorization = recordedLockoutAuthorization
     return true
   }
 
@@ -2396,9 +2971,15 @@ public struct VirtualTPM {
     case 0x128:  // TPM2_ClockSet
       guard sessions else { return Self.failure(Self.rcAuthMissing) }
       return clockSet(command)
+    case 0x129:  // TPM2_HierarchyChangeAuth
+      guard sessions else { return Self.failure(Self.rcAuthMissing) }
+      return hierarchyChangeAuth(command)
     case 0x130:  // TPM2_ClockRateAdjust
       guard sessions else { return Self.failure(Self.rcAuthMissing) }
       return clockRateAdjust(command)
+    case 0x132:  // TPM2_NV_GlobalWriteLock
+      guard sessions else { return Self.failure(Self.rcAuthMissing) }
+      return nvGlobalWriteLock(command)
     case 0x181:  // TPM2_ReadClock
       guard !sessions else { return Self.failure(Self.rcAuthContext) }
       return clockRead(command)
@@ -2420,6 +3001,12 @@ public struct VirtualTPM {
     case 0x138:
       guard sessions else { return Self.failure(Self.rcAuthMissing) }
       return nvLock(command, write: true)
+    case 0x148:  // TPM2_Certify
+      guard sessions else { return Self.failure(Self.rcAuthMissing) }
+      return certify(command)
+    case 0x14c:  // TPM2_GetTime
+      guard sessions else { return Self.failure(Self.rcAuthMissing) }
+      return getTime(command)
     case 0x14e:
       guard sessions else { return Self.failure(Self.rcAuthMissing) }
       return nvRead(command)
@@ -2447,6 +3034,9 @@ public struct VirtualTPM {
     case 0x13e:  // TPM2_SequenceComplete
       guard sessions else { return Self.failure(Self.rcAuthMissing) }
       return sequenceComplete(command)
+    case 0x184:  // TPM2_NV_Certify
+      guard sessions else { return Self.failure(Self.rcAuthMissing) }
+      return nvCertify(command)
     case 0x185:  // TPM2_EventSequenceComplete
       guard sessions else { return Self.failure(Self.rcAuthMissing) }
       return eventSequenceComplete(command)

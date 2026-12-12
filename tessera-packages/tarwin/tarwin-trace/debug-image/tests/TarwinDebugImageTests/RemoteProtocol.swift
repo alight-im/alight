@@ -140,9 +140,9 @@ func remoteProtocolAnswersLldbDiscoveryAndRegisterPackets() {
   var machine = Machine(registers: [0xab, 0xcd], memory: .init(repeating: 0, count: 256))
   let session = stoppedSession()
   var result = run("qSupported", &machine, session: session)
-  #expect(result.0 == .replied && unpack(result.1) == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;QListThreadsInStopReply+;vContSupported+;qXfer:threads:read+;jThreadsInfo+")
+  #expect(result.0 == .replied && unpack(result.1) == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;jMultiBreakpoint+;QListThreadsInStopReply+;vContSupported+;qXfer:threads:read+;jThreadsInfo+")
   result = run("qSupported:xmlRegisters=aarch64;multiprocess+", &machine, session: session)
-  #expect(result.0 == .replied && unpack(result.1) == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;QListThreadsInStopReply+;vContSupported+;qXfer:threads:read+;jThreadsInfo+")
+  #expect(result.0 == .replied && unpack(result.1) == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;jMultiBreakpoint+;QListThreadsInStopReply+;vContSupported+;qXfer:threads:read+;jThreadsInfo+")
   result = run("qSupportedX", &machine, session: session)
   #expect(result.0 == .replied && unpack(result.1) == "")
   result = run("qfThreadInfo", &machine, session: session)
@@ -428,7 +428,7 @@ func noAcknowledgeModeIsOfferedAndAcceptedOnlyOnAReliableTransport() {
     packetBytes("qSupported"), &machine, session: session, reliableTransport: true)
   #expect(
     result.0 == .replied
-      && unpack(result.1) == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;QListThreadsInStopReply+;vContSupported+;QStartNoAckMode+;qXfer:threads:read+;jThreadsInfo+")
+      && unpack(result.1) == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;jMultiBreakpoint+;QListThreadsInStopReply+;vContSupported+;QStartNoAckMode+;qXfer:threads:read+;jThreadsInfo+")
 
   result = runBytes(packetBytes("QStartNoAckMode"), &machine, session: session)
   #expect(result.0 == .replied && unpack(result.1) == "")
@@ -447,7 +447,7 @@ func remoteProtocolAdvertisesAndTransfersTheComposedTargetDescriptionInChunks() 
   let xml = packetBytes(xmlText)
   let session = stoppedSession()
   var result = run("qSupported:xmlRegisters=aarch64", &machine, xml: xml, session: session)
-  #expect(unpack(result.1) == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;QListThreadsInStopReply+;qXfer:features:read+;vContSupported+;qXfer:threads:read+;jThreadsInfo+")
+  #expect(unpack(result.1) == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;jMultiBreakpoint+;QListThreadsInStopReply+;qXfer:features:read+;vContSupported+;qXfer:threads:read+;jThreadsInfo+")
   result = run("qXfer:features:read:target.xml:0,8", &machine, xml: xml, session: session)
   #expect(result.0 == .replied && unpack(result.1) == "m" + String(xmlText.prefix(8)))
   result = run("qXfer:features:read:target.xml:8,100", &machine, xml: xml, session: session)
@@ -472,7 +472,7 @@ func remoteProtocolAdvertisesAndTransfersTheCanonicalThreadListXml() {
   #expect(
     result.0 == .replied
       && unpack(result.1)
-        == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;QListThreadsInStopReply+;vContSupported+;qXfer:threads:read+;jThreadsInfo+")
+        == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;MultiMemRead+;jMultiBreakpoint+;QListThreadsInStopReply+;vContSupported+;qXfer:threads:read+;jThreadsInfo+")
 
   result = run("qfThreadInfo", &machine, session: session, threadCount: 3)
   #expect(unpack(result.1) == "m1,2,3")
@@ -958,6 +958,97 @@ func remoteProtocolInstallsAndRemovesOnlyWellFormedBreakpointsWhileStopped() {
   let running = RemoteStop()
   result = run("Z0,1000,4", &machine, session: running)
   #expect(result.0 == .ignored && result.1.isEmpty && machine.breakpointOperations.count == 3)
+}
+
+@Test
+func multiBreakpointExecutesTheProvenSequenceInOrderWithIndependentResults() {
+  var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 256))
+  let session = stoppedSession()
+
+  var result = run(
+    "jMultiBreakpoint:{\"breakpoint_requests\":[\"Z0,1000,4\",\"z0,1000,4\",\"Z2,2000,8\"]}",
+    &machine, session: session)
+  #expect(result.0 == .replied)
+  #expect(unescapeRSP(unpack(result.1) ?? "") == "{\"results\":[\"OK\",\"OK\",\"OK\"]}")
+  #expect(machine.breakpointOperations == [90, 122, 90])
+  #expect(machine.breakpointTypes == [0, 0, 2])
+  #expect(machine.breakpointAddresses == [0x1000, 0x1000, 0x2000])
+  #expect(machine.breakpointKinds == [4, 4, 8])
+
+  // A malformed or unsupported request contributes its own E01 and does not
+  // stop later requests in the non-atomic sequence.
+  machine.breakpointOperations.removeAll()
+  machine.breakpointTypes.removeAll()
+  machine.breakpointAddresses.removeAll()
+  machine.breakpointKinds.removeAll()
+  result = run(
+    "jMultiBreakpoint:{\"breakpoint_requests\":[\"Z5,1000,4\",\"z0,1000\",\"Z1,3000,4\"]}",
+    &machine, session: session)
+  #expect(unescapeRSP(unpack(result.1) ?? "") == "{\"results\":[\"E01\",\"E01\",\"OK\"]}")
+  #expect(machine.breakpointOperations == [90])
+  #expect(machine.breakpointTypes == [1])
+  #expect(machine.breakpointAddresses == [0x3000] && machine.breakpointKinds == [4])
+
+  // A refused machine operation is also only that element's result.
+  machine.breakpointResult = false
+  result = run(
+    "jMultiBreakpoint:{\"breakpoint_requests\":[\"Z0,1000,4\"]}",
+    &machine, session: session)
+  #expect(unescapeRSP(unpack(result.1) ?? "") == "{\"results\":[\"E01\"]}")
+}
+
+@Test
+func multiBreakpointValidatesTheWholeJsonEnvelopeBeforeAnyMachineMutation() {
+  var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 256))
+  let session = stoppedSession()
+
+  // JSON whitespace is insignificant at the object and array grammar
+  // positions; an empty sequence is exact and valid.
+  var result = run(
+    "jMultiBreakpoint:{ \"breakpoint_requests\" : [ ] }",
+    &machine, session: session)
+  #expect(result.0 == .replied)
+  #expect(unescapeRSP(unpack(result.1) ?? "") == "{\"results\":[]}")
+  #expect(machine.breakpointOperations.isEmpty)
+
+  // Key escapes decode before member-name comparison as well.
+  result = run(
+    "jMultiBreakpoint:{\"breakpoint\\u005frequests\":[]}",
+    &machine, session: session)
+  #expect(unescapeRSP(unpack(result.1) ?? "") == "{\"results\":[]}")
+
+  // JSON string escapes are decoded before the operation grammar is read.
+  // An escaped quote is valid JSON but not a z/Z separator and fails
+  // independently; an escaped comma is exactly the grammar's comma.
+  result = run(
+    "jMultiBreakpoint:{\"breakpoint_requests\":[\"Z0\\\"1000,4\",\"Z0,1000,4\"]}",
+    &machine, session: session)
+  #expect(unescapeRSP(unpack(result.1) ?? "") == "{\"results\":[\"E01\",\"OK\"]}")
+  #expect(machine.breakpointOperations == [90])
+  machine.breakpointOperations.removeAll()
+  result = run(
+    "jMultiBreakpoint:{\"breakpoint_requests\":[\"Z0\\u002c1000,4\"]}",
+    &machine, session: session)
+  #expect(unescapeRSP(unpack(result.1) ?? "") == "{\"results\":[\"OK\"]}")
+  #expect(machine.breakpointOperations == [90])
+  machine.breakpointOperations.removeAll()
+
+  // Trailing object members, a missing array close, non-string elements and
+  // trailing bytes are malformed packets. No prefix request executes before
+  // that malformed evidence is answered.
+  for malformed in [
+    "jMultiBreakpoint:{\"breakpoint_requests\":[\"Z0,1000,4\"],\"extra\":[]}",
+    "jMultiBreakpoint:{\"breakpoint_requests\":[\"Z0,1000,4\"]",
+    "jMultiBreakpoint:{\"breakpoint_requests\":[\"Z0,1000,4\",0]}",
+    "jMultiBreakpoint:{\"breakpoint_requests\":[]}x",
+  ] {
+    result = run(malformed, &machine, session: session)
+    #expect(result.0 == .replied && unpack(result.1) == "E01")
+  }
+  #expect(machine.breakpointOperations.isEmpty)
+
+  result = run("qSupported", &machine, session: session)
+  #expect(unpack(result.1)?.contains("jMultiBreakpoint+") == true)
 }
 
 // MARK: - Processors as threads

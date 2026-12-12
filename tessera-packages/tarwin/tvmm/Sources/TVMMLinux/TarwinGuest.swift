@@ -34,6 +34,8 @@ public struct TarwinGuestConfiguration: Sendable {
   /// Their private-key operations cross into the machine owner's key custody;
   /// they therefore must be safe to use from the machine's concurrency domain.
   public var tpmAttestationKeys: [any VirtualTPMAttestationKey & Sendable] = []
+  /// The initial platform-hierarchy credential provisioned into the virtual TPM.
+  public var tpmPlatformAuthorization: [UInt8] = []
   /// The vendor firmware-version evidence TPM2_Quote places in TPMS_ATTEST.
   public var tpmFirmwareVersion: UInt64 = 0
   public var consoleOutput: Int32 = 1
@@ -97,6 +99,7 @@ public enum TarwinGuest {
     machine.network = configuration.network
     machine.sockets = configuration.sockets
     machine.tpmAttestationKeys = configuration.tpmAttestationKeys
+    machine.tpmPlatformAuthorization = configuration.tpmPlatformAuthorization
     machine.tpmFirmwareVersion = configuration.tpmFirmwareVersion
     machine.consoleOutput = configuration.consoleOutput
     machine.consoleInput = configuration.consoleInput

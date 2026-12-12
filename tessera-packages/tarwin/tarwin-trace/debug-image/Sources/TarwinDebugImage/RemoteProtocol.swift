@@ -170,7 +170,7 @@ func replyPacketSize(
   // exact breakpoint causes are part of the stop-reply vocabulary, while
   // binary and multi-range memory reads are implemented by the generic stub
   // with the same validation and snapshot rules as hexadecimal `m`.
-  replyAscii(&out, ";swbreak+;hwbreak+;binary-upload+;MultiMemRead+", send)
+  replyAscii(&out, ";swbreak+;hwbreak+;binary-upload+;MultiMemRead+;jMultiBreakpoint+", send)
   if memoryTagging { replyAscii(&out, ";memory-tagging+", send) }
   if threadSuffix { replyAscii(&out, ";QThreadSuffixSupported+", send) }
   if listThreads { replyAscii(&out, ";QListThreadsInStopReply+", send) }
@@ -518,6 +518,312 @@ func packetStartsWith(_ n: UInt64, _ get: (UInt64) -> UInt8, _ text: StaticStrin
     index += 1
   }
   return true
+}
+
+/// Whether one hexadecimal digit inside a JSON `\u` escape is valid. The
+/// breakpoint batch parser must prove the JSON string boundary exactly
+/// before decoding: an escaped quote cannot end a request early, and a
+/// short Unicode escape cannot hide later packet bytes inside the wrong
+/// request.
+func debugJSONUnicodeEscapeValid(_ n: UInt64, _ get: (UInt64) -> UInt8, _ start: UInt64) -> Bool {
+  guard start + 4 <= n else { return false }
+  var index: UInt64 = 0
+  while index < 4 {
+    if nibble(get(start + index)) > 15 { return false }
+    index += 1
+  }
+  return true
+}
+
+/// Scan one JSON string beginning at `start`, whose byte is the opening
+/// quote. The result is the closing quote's index and whether the string
+/// used any escape. Escape contents are validated enough here to prove the
+/// JSON boundary; the request operation path then decodes them before the
+/// z/Z grammar, because JSON escaping is string encoding rather than
+/// separate breakpoint authority.
+func debugJSONStringEnd(
+  _ n: UInt64, _ get: (UInt64) -> UInt8, _ start: UInt64
+) -> (end: UInt64, escaped: Bool)? {
+  guard start < n, get(start) == 34 else { return nil }  // "
+  var cursor = start + 1
+  var escaped = false
+  while cursor < n {
+    let byte = get(cursor)
+    if byte == 34 { return (cursor, escaped) }  // "
+    if byte < 0x20 { return nil }
+    if byte == 92 {  // backslash
+      escaped = true
+      let escape = cursor + 1
+      guard escape < n else { return nil }
+      let kind = get(escape)
+      if kind == 117 {  // uXXXX
+        guard debugJSONUnicodeEscapeValid(n, get, escape + 1) else { return nil }
+        cursor = escape + 5
+      } else {
+        // JSON's one-character escapes: quote, reverse solidus, solidus,
+        // backspace, formfeed, linefeed, carriage return and tab.
+        guard kind == 34 || kind == 92 || kind == 47 || kind == 98 || kind == 102
+          || kind == 110 || kind == 114 || kind == 116
+        else { return nil }
+        cursor = escape + 1
+      }
+    } else {
+      cursor += 1
+    }
+  }
+  return nil
+}
+
+func debugJSONSkipWhitespace(_ n: UInt64, _ get: (UInt64) -> UInt8, _ cursor: inout UInt64) {
+  while cursor < n {
+    let byte = get(cursor)
+    if byte != 32 && byte != 9 && byte != 10 && byte != 13 { return }
+    cursor += 1
+  }
+}
+
+
+/// Compare one already boundary-validated JSON string with an ASCII key.
+/// Escapes are decoded before comparison because JSON string equality is
+/// semantic rather than a property of one spelling: `\u0065` is ASCII `e`.
+func debugJSONStringEquals(
+  _ get: (UInt64) -> UInt8, _ start: UInt64, _ end: UInt64, _ text: StaticString
+) -> Bool {
+  let decoded = decodeDebugMultiBreakpointRequest(get, start, end)
+  guard decoded.exact, decoded.count == UInt64(text.utf8CodeUnitCount) else { return false }
+  var index = 0
+  while index < text.utf8CodeUnitCount {
+    if decoded.bytes[index] != text.utf8Start[index] { return false }
+    index += 1
+  }
+  return true
+}
+
+/// Walk the exact object/array shape of `jMultiBreakpoint`. JSON whitespace
+/// is insignificant and accepted at the grammar positions; duplicate keys,
+/// additional members, non-string elements and trailing input are malformed
+/// rather than silently ignored. The callback runs as each request string's
+/// exact content range is proved. Callers first walk with an inert callback
+/// so a malformed suffix cannot appear after machine mutation, then walk the
+/// same bytes again to execute the now-proven sequence in order.
+func walkDebugMultiBreakpointRequests(
+  _ n: UInt64, _ get: (UInt64) -> UInt8, start: UInt64,
+  request: (UInt64, UInt64, Bool) -> Void
+) -> Bool {
+  var cursor = start
+  debugJSONSkipWhitespace(n, get, &cursor)
+  guard cursor < n, get(cursor) == 123 else { return false }  // {
+  cursor += 1
+  debugJSONSkipWhitespace(n, get, &cursor)
+  guard let key = debugJSONStringEnd(n, get, cursor),
+    debugJSONStringEquals(get, cursor + 1, key.end, "breakpoint_requests")
+  else { return false }
+  cursor = key.end + 1
+  debugJSONSkipWhitespace(n, get, &cursor)
+  guard cursor < n, get(cursor) == 58 else { return false }  // :
+  cursor += 1
+  debugJSONSkipWhitespace(n, get, &cursor)
+  guard cursor < n, get(cursor) == 91 else { return false }  // [
+  cursor += 1
+  debugJSONSkipWhitespace(n, get, &cursor)
+  if cursor < n, get(cursor) == 93 {  // ]
+    cursor += 1
+  } else {
+    while true {
+      debugJSONSkipWhitespace(n, get, &cursor)
+      guard let string = debugJSONStringEnd(n, get, cursor) else { return false }
+      request(cursor + 1, string.end, string.escaped)
+      cursor = string.end + 1
+      debugJSONSkipWhitespace(n, get, &cursor)
+      guard cursor < n else { return false }
+      if get(cursor) == 44 {  // ,
+        cursor += 1
+        continue
+      }
+      guard get(cursor) == 93 else { return false }  // ]
+      cursor += 1
+      break
+    }
+  }
+  debugJSONSkipWhitespace(n, get, &cursor)
+  guard cursor < n, get(cursor) == 125 else { return false }  // }
+  cursor += 1
+  debugJSONSkipWhitespace(n, get, &cursor)
+  return cursor == n
+}
+
+/// One decoded JSON request string, capped above the longest z/Z operation
+/// this stub can ever accept. The cap is not a wire limit: longer strings
+/// still occupy their one result element, but are operation failures because
+/// the exact unconditional grammar is at most 36 characters and conditional
+/// or command suffixes are outside the stopped-machine breakpoint contract.
+struct DebugMultiBreakpointRequestText {
+  var bytes = InlineArray<64, UInt8>(repeating: 0)
+  var count: UInt64 = 0
+  var exact = true
+}
+
+func debugJSONSimpleEscape(_ byte: UInt8) -> UInt8? {
+  switch byte {
+  case 34: return 34  // "
+  case 92: return 92  // backslash
+  case 47: return 47  // /
+  case 98: return 8   // backspace
+  case 102: return 12 // formfeed
+  case 110: return 10 // linefeed
+  case 114: return 13 // carriage return
+  case 116: return 9  // tab
+  default: return nil
+  }
+}
+
+/// Decode one already validated JSON string into fixed ASCII operation
+/// storage. JSON escaping is string encoding, not separate breakpoint
+/// authority: `\u002c` is the comma the operation grammar sees. Every
+/// operation character is ASCII, so a Unicode scalar outside that range (or
+/// raw non-ASCII UTF-8 input) makes the request text inexact and therefore
+/// an operation failure without inventing a byte approximation.
+func decodeDebugMultiBreakpointRequest(
+  _ get: (UInt64) -> UInt8, _ start: UInt64, _ end: UInt64
+) -> DebugMultiBreakpointRequestText {
+  var text = DebugMultiBreakpointRequestText()
+  var cursor = start
+  while cursor < end {
+    var byte = get(cursor)
+    if byte == 92 {  // backslash; string validation has proven the escape
+      let kind = get(cursor + 1)
+      if kind == 117 {  // uXXXX
+        var scalar: UInt64 = 0
+        var index: UInt64 = 0
+        while index < 4 {
+          scalar = scalar * 16 + nibble(get(cursor + 2 + index))
+          index += 1
+        }
+        if scalar > 0x7f {
+          text.exact = false
+          byte = 0
+        } else {
+          byte = UInt8(scalar)
+        }
+        cursor += 6
+      } else {
+        byte = debugJSONSimpleEscape(kind) ?? 0
+        cursor += 2
+      }
+    } else {
+      if byte > 0x7f { text.exact = false }
+      cursor += 1
+    }
+    if text.count < 64 {
+      text.bytes[Int(text.count)] = byte
+    } else {
+      text.exact = false
+    }
+    text.count += 1
+  }
+  return text
+}
+
+/// Parse one decoded z/Z request string in the exact grammar of the
+/// corresponding individual packet. Conditional and command suffixes are
+/// not implemented by the stopped-machine breakpoint contract, so they are
+/// operation failures here rather than authority silently discarded.
+func scanDebugMultiBreakpointRequest(
+  _ text: DebugMultiBreakpointRequestText
+) -> (insert: Bool, type: DebugBreakpointType, address: UInt64, kind: UInt64)? {
+  guard text.exact, text.count >= 6 else { return nil }
+  let byte = { (index: UInt64) -> UInt8 in
+    text.bytes[Int(index)]
+  }
+  let end = text.count
+  let command = byte(0)
+  guard command == 90 || command == 122 else { return nil }  // Z/z
+  let digit = byte(1)
+  guard digit >= 48 && digit <= 52, byte(2) == 44,  // 0...4, comma
+    let type = DebugBreakpointType(rawValue: digit - 48)
+  else { return nil }
+  let address = scanHex(end, byte, 3)
+  guard address.valid, address.next < end, byte(address.next) == 44 else { return nil }
+  let kind = scanHex(end, byte, address.next + 1)
+  guard kind.valid, kind.next == end, kind.value != 0 else { return nil }
+  return (command == 90, type, address.value, kind.value)
+}
+
+/// Apply one breakpoint insertion or removal through the same machine and
+/// memory-map authority as the individual z/Z packets. The composition is
+/// already all-stopped; batching changes only wire round trips, never the
+/// atomicity or ownership of one machine operation.
+func performDebugBreakpointOperation(
+  insert: Bool, type: DebugBreakpointType, address: UInt64, kind: UInt64,
+  targetArchitecture: DebugTargetArchitecture?,
+  memoryMapRegionCount: UInt64,
+  memoryMapRegion: (UInt64) -> (start: UInt64, length: UInt64, type: DebugMemoryType)?,
+  setBreakpoint: (DebugBreakpointType, UInt64, UInt64) -> Bool,
+  clearBreakpoint: (DebugBreakpointType, UInt64, UInt64) -> Bool
+) -> Bool {
+  if insert, type == .software, let targetArchitecture,
+    let instruction = targetArchitecture.breakInstruction(kind: kind, address: address),
+    debugMemoryMapForbidsPatch(
+      regionCount: memoryMapRegionCount, region: memoryMapRegion,
+      address: address, length: instruction.length)
+  {
+    return false
+  }
+  return insert
+    ? setBreakpoint(type, address, kind)
+    : clearBreakpoint(type, address, kind)
+}
+
+func replyEscapedAscii(_ out: inout Reply, _ text: StaticString, _ send: (UInt8) -> Void) {
+  var index = 0
+  while index < text.utf8CodeUnitCount {
+    replyEscapedByte(&out, text.utf8Start[index], send)
+    index += 1
+  }
+}
+
+/// Execute and answer LLDB's batched breakpoint mutation. The JSON shape is
+/// proved completely before the first machine access; then the requests run
+/// in wire order and each contributes one independent `OK` or `E01` string,
+/// exactly as the extension's non-atomic sequence semantics require. The
+/// compact response's metacharacters are RSP-escaped like every JSON reply.
+func replyMultiBreakpoint(
+  _ n: UInt64, _ get: (UInt64) -> UInt8, start: UInt64,
+  targetArchitecture: DebugTargetArchitecture?,
+  memoryMapRegionCount: UInt64,
+  memoryMapRegion: (UInt64) -> (start: UInt64, length: UInt64, type: DebugMemoryType)?,
+  setBreakpoint: (DebugBreakpointType, UInt64, UInt64) -> Bool,
+  clearBreakpoint: (DebugBreakpointType, UInt64, UInt64) -> Bool,
+  send: (UInt8) -> Void
+) {
+  guard walkDebugMultiBreakpointRequests(n, get, start: start, request: { _, _, _ in })
+  else {
+    finishSimpleReply(2, send)
+    return
+  }
+  var out = Reply()
+  send(36)
+  replyEscapedAscii(&out, "{\"results\":[", send)
+  var first = true
+  _ = walkDebugMultiBreakpointRequests(n, get, start: start) { start, end, _ in
+    if !first { replyEscapedByte(&out, 44, send) }  // ,
+    first = false
+    var succeeded = false
+    if let operation = scanDebugMultiBreakpointRequest(
+      decodeDebugMultiBreakpointRequest(get, start, end))
+    {
+      succeeded = performDebugBreakpointOperation(
+        insert: operation.insert, type: operation.type,
+        address: operation.address, kind: operation.kind,
+        targetArchitecture: targetArchitecture,
+        memoryMapRegionCount: memoryMapRegionCount,
+        memoryMapRegion: memoryMapRegion,
+        setBreakpoint: setBreakpoint, clearBreakpoint: clearBreakpoint)
+    }
+    replyEscapedAscii(&out, succeeded ? "\"OK\"" : "\"E01\"", send)
+  }
+  replyEscapedAscii(&out, "]}", send)
+  out.finish(send)
 }
 
 enum DebugMemorySearchResult: Equatable, Sendable {
@@ -2074,6 +2380,20 @@ public func handleDebugPacket(
       errorStrings: session.errorStringsEnabled)
     return .replied
   }
+  if n > 17 && packetStartsWith(n, get, "jMultiBreakpoint:") {
+    // LLDB's batched breakpoint mutation. The whole JSON envelope is proved
+    // before the first register or memory operation; after that proof each
+    // request remains independent, so one failed request neither stops nor
+    // rolls back the sequence the debugger asked for.
+    replyMultiBreakpoint(
+      n, get, start: 17,
+      targetArchitecture: targetArchitecture,
+      memoryMapRegionCount: memoryMapRegionCount,
+      memoryMapRegion: memoryMapRegion,
+      setBreakpoint: setBreakpoint, clearBreakpoint: clearBreakpoint,
+      send: send)
+    return .replied
+  }
   if command == 90 || command == 122 {  // Z or z
     // z<type>,<address>,<kind>. The type digit is decimal by protocol, while
     // address and kind follow the RSP hexadecimal-number convention. The
@@ -2098,26 +2418,12 @@ public func handleDebugPacket(
       finishSimpleReply(2, send)
       return .replied
     }
-    if command == 90, type == .software, let targetArchitecture,
-      let instruction = targetArchitecture.breakInstruction(kind: kind.value, address: address.value),
-      debugMemoryMapForbidsPatch(
-        regionCount: memoryMapRegionCount, region: memoryMapRegion,
-        address: address.value, length: instruction.length)
-    {
-      // A software breakpoint is the architecture's break instruction
-      // patched over memory. Where the composition's memory-map evidence
-      // already proves those bytes cannot be patched — a hole, rom or
-      // flash — the insertion is refused before the composition's
-      // accessors are asked, exactly as the memory-write commands are.
-      // Clearing is never gated: bytes already planted must always be able
-      // to go back.
-      finishSimpleReply(2, send)
-      return .replied
-    }
-    let changed =
-      command == 90
-      ? setBreakpoint(type, address.value, kind.value)
-      : clearBreakpoint(type, address.value, kind.value)
+    let changed = performDebugBreakpointOperation(
+      insert: command == 90, type: type, address: address.value, kind: kind.value,
+      targetArchitecture: targetArchitecture,
+      memoryMapRegionCount: memoryMapRegionCount,
+      memoryMapRegion: memoryMapRegion,
+      setBreakpoint: setBreakpoint, clearBreakpoint: clearBreakpoint)
     finishSimpleReply(
       changed ? 1 : 2, send, errorDetail: "breakpoint operation failed",
       errorStrings: session.errorStringsEnabled)

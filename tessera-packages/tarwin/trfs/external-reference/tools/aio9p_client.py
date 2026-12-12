@@ -26,6 +26,12 @@ operation: clunking is unnecessary session hygiene here, while truncation,
 rename and removal are mutations whose effects the following walk, read or
 enumeration either observes or fails the harness.
 
+A third upstream defect is compensated in main(): the client never clears a
+tag's completion event, so a recycled tag would answer its next operation
+with the previous one's completion state. The harness performs each
+operation through the same upstream wire steps with that one missing state
+transition restored, documented at the substitution point.
+
 Exit status zero means every operation and every assertion below completed;
 any failure raises and exits nonzero with the mismatch on standard error.
 Standard output is the protocol socket and must never carry a log byte.
@@ -357,6 +363,36 @@ async def main():
         return error
 
     client._connection._errparser = error_parser
+
+    # aio9p 0.3.3 never clears a tag's completion event, so once a tag is
+    # recycled — the pool is only 255 entries, and the fired mutations'
+    # empty replies do retire whenever later traffic fills the receive
+    # buffer — the next operation on that tag returns from wait()
+    # immediately and pops a stale or missing result instead of its own
+    # reply. The harness performs the same upstream wire operation with the
+    # one missing state-machine step restored: the tag's event is cleared
+    # before its frame is written, so completion exactly tracks the reply
+    # of the operation the tag currently carries. Nothing else about the
+    # exchange changes: same tag allocation, same frame bytes, same error
+    # decoding.
+    connection = client._connection
+
+    async def message(msg):
+        msgtype, msglen, fields = msg
+        async with connection._semaphore:
+            tag = connection._tags.pop()
+            connection._event[tag].clear()
+            connection._result.pop(tag, None)
+            connection._transport.writelines(
+                (mkfield(msglen + 7, 4), mkfield(msgtype, 1), tag) + fields)
+            await connection._event[tag].wait()
+            msgtype, msgbody = connection._result.pop(tag)
+            connection._tags.add(tag)
+            if msgtype == c.RERROR:
+                raise connection._errparser(msgtype, fields, msgbody)
+            return msgtype, msgbody
+
+    client.message = message
     await client.connect({"sock": transport_socket})
     try:
         await scenario(client)

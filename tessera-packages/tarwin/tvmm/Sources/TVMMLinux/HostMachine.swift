@@ -66,6 +66,11 @@ public struct HostMachineConfiguration {
   /// authorization values for the machine. Empty: the TPM implements the
   /// Quote command but has no object that can answer it.
   public var tpmAttestationKeys: [any VirtualTPMAttestationKey] = []
+  /// The initial platform-hierarchy credential provisioned into the TPM.
+  /// The control plane may rotate it with TPM2_HierarchyChangeAuth; after
+  /// that only the rotated current credential is valid. Empty: the
+  /// architectural empty initial authValue.
+  public var tpmPlatformAuthorization: [UInt8] = []
   /// The vendor firmware-version evidence TPM2_Quote places in TPMS_ATTEST.
   public var tpmFirmwareVersion: UInt64 = 0
   /// Where the guest's console writes, and where it reads (nil: no input).
@@ -603,6 +608,9 @@ enum HostMachine {
     }
     guard configuration.cpus >= 1, configuration.cpus <= 254 else {
       return .failure(.configuration("1 to 254 vCPUs"))
+    }
+    guard configuration.tpmPlatformAuthorization.count <= 64 else {
+      return .failure(.configuration("TPM platform authorization is at most 64 bytes"))
     }
     let kinds = configuration.input?.devices ?? []
     guard Set(kinds).count == kinds.count else {
@@ -1206,7 +1214,8 @@ enum HostMachine {
     // machine inputs, never synthesized host facts. Nothing reaches the TPM
     // but through the runtime and the snapshot paths, all on the lane.
     guard let model = VirtualTPM(
-      entropy: TpmEntropy(), clock: TpmClock(), platformAuthorization: [], indexes: [],
+      entropy: TpmEntropy(), clock: TpmClock(),
+      platformAuthorization: configuration.tpmPlatformAuthorization, indexes: [],
       attestationKeys: configuration.tpmAttestationKeys,
       firmwareVersion: configuration.tpmFirmwareVersion)
     else { return .failure(.host) }

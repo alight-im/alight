@@ -52,13 +52,21 @@ private func rsaAttestationPublicArea(nullScheme: Bool = false) -> [UInt8] {
 
 private func eccAttestationPublicArea() -> [UInt8] {
   // ECC, SHA-256 Name, sign|userWithAuth, empty policy, NULL symmetric
-  // protection, ECDSA/SHA-256, NIST P-256, NULL KDF and two one-byte point
-  // coordinates for structural fixture purposes.
-  [0, 0x23, 0, 0x0b, 0, 4, 0, 0x40, 0, 0, 0, 0x10, 0, 0x18, 0, 0x0b, 0, 3, 0, 0x10, 0, 1, 7, 0, 1, 8]
+  // protection, ECDSA/SHA-256, NIST P-256, NULL KDF and two fixed-width
+  // 32-byte point coordinates for structural fixture purposes.
+  [0, 0x23, 0, 0x0b, 0, 4, 0, 0x40, 0, 0, 0, 0x10, 0, 0x18, 0, 0x0b, 0, 3, 0, 0x10]
+    + [0, 32] + [UInt8](repeating: 7, count: 32)
+    + [0, 32] + [UInt8](repeating: 8, count: 32)
+}
+
+private func rsaAttestationSignature(algorithm: UInt16 = 0x0014, hash: UInt16 = 0x000b) -> [UInt8] {
+  be(UInt64(algorithm), 2) + be(UInt64(hash), 2) + be(256, 2)
+    + (0..<256).map { UInt8(truncatingIfNeeded: 0xa0 + $0) }
 }
 
 private final class TPMAttestationKey: VirtualTPMAttestationKey {
   let handle: UInt32
+  let hierarchy: VirtualTPMAttestationKeyHierarchy
   let authorization: [UInt8]
   let publicArea: [UInt8]
   let qualifiedName: [UInt8]
@@ -68,19 +76,21 @@ private final class TPMAttestationKey: VirtualTPMAttestationKey {
   var signed: [(scheme: VirtualTPMSignatureScheme, attestation: [UInt8])] = []
 
   init(
-    handle: UInt32 = 0x8100_0001, authorization: [UInt8] = [5, 6],
+    handle: UInt32 = 0x8100_0001,
+    hierarchy: VirtualTPMAttestationKeyHierarchy = .endorsement, authorization: [UInt8] = [5, 6],
     publicArea: [UInt8]? = nil, qualifiedName: [UInt8]? = nil,
     scheme: VirtualTPMSignatureScheme? = VirtualTPMSignatureScheme(algorithm: 0x0014, hash: 0x000b),
     signature: [UInt8]? = nil
   ) {
     self.handle = handle
+    self.hierarchy = hierarchy
     self.authorization = authorization
     self.publicArea = publicArea ?? rsaAttestationPublicArea()
     self.qualifiedName = qualifiedName
       ?? [0, 34, 0, 0x0b] + (0..<32).map { UInt8(0x40 + $0) }
     defaultScheme = scheme
     supported = scheme.map { [$0] } ?? []
-    self.signature = signature ?? [0, 0x14, 0, 0x0b, 0, 3, 0xaa, 0xbb, 0xcc]
+    self.signature = signature ?? rsaAttestationSignature()
   }
 
   func supports(_ scheme: VirtualTPMSignatureScheme) -> Bool {
@@ -131,6 +141,14 @@ private func extendPcrCommand(_ index: UInt8, digest: [UInt8]) -> [UInt8] {
     let bytes = (0..<count).map { UInt8($0 % 251) }
     #expect(TPM2SHA256.hash(bytes).map { String(format: "%02x", $0) }.joined() == expected)
   }
+}
+
+@Test func tpmSHA384AndSHA512MatchStandardVectors() {
+  let hex: ([UInt8]) -> String = { $0.map { String(format: "%02x", $0) }.joined() }
+  #expect(hex(TPM2SHA512Family.hash384([])) == "38b060a751ac96384cd9327eb1b1e36a21fdb71114be07434c0cc7bf63f6e1da274edebfe76f65fbd51ad2f14898b95b")
+  #expect(hex(TPM2SHA512Family.hash384(Array("abc".utf8))) == "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7")
+  #expect(hex(TPM2SHA512Family.hash512([])) == "cf83e1357eefb8bdf1542850d66d8007d620e4050b5715dc83f4a921d36ce9ce47d0d13c5d85f2b0ff8318d2877eec2f63b931bd47417a81a538327af927da3e")
+  #expect(hex(TPM2SHA512Family.hash512(Array("abc".utf8))) == "ddaf35a193617abacc417349ae20413112e6fa4e89a97ea20a9eeee64b55d39a2192992a274fc1a836ba3c23a3feebbd454d4423643ce80e2a9ac94fa54ca49f")
 }
 
 @Test func tpmStartupPCRExtendAndReadUseExactSHA256Bank() throws {
@@ -195,6 +213,61 @@ private func quoteCommand(
   provisionedCommand(
     0x158, authHandle: handle, password: password,
     parameters: be(UInt64(qualifying.count), 2) + qualifying + scheme + selection)
+}
+
+
+private func certifyCommand(
+  object: UInt32 = 0x8100_0002, signer: UInt32 = 0x8100_0001,
+  objectPassword: [UInt8] = [1], signerPassword: [UInt8] = [5, 6],
+  qualifying: [UInt8] = [1, 2, 3, 4], scheme: [UInt8] = [0, 0x10]
+) -> [UInt8] {
+  func session(_ password: [UInt8]) -> [UInt8] {
+    [64, 0, 0, 9, 0, 0, 0] + be(UInt64(password.count), 2) + password
+  }
+  let objectSession = session(objectPassword)
+  let signerSession = session(signerPassword)
+  return command(
+    0x8002, 0x148,
+    be(UInt64(object), 4) + be(UInt64(signer), 4)
+      + be(UInt64(objectSession.count + signerSession.count), 4) + objectSession + signerSession
+      + be(UInt64(qualifying.count), 2) + qualifying + scheme)
+}
+
+
+private func getTimeCommand(
+  privacyHandle: UInt32 = 0x4000_000b, signer: UInt32 = 0x8100_0001,
+  privacyPassword: [UInt8] = [], signerPassword: [UInt8] = [5, 6],
+  qualifying: [UInt8] = [1, 2, 3, 4], scheme: [UInt8] = [0, 0x10]
+) -> [UInt8] {
+  func session(_ password: [UInt8]) -> [UInt8] {
+    [64, 0, 0, 9, 0, 0, 0] + be(UInt64(password.count), 2) + password
+  }
+  let privacySession = session(privacyPassword)
+  let signerSession = session(signerPassword)
+  return command(
+    0x8002, 0x14c,
+    be(UInt64(privacyHandle), 4) + be(UInt64(signer), 4)
+      + be(UInt64(privacySession.count + signerSession.count), 4) + privacySession + signerSession
+      + be(UInt64(qualifying.count), 2) + qualifying + scheme)
+}
+
+
+private func nvCertifyCommand(
+  signer: UInt32 = 0x8100_0001, authHandle: UInt32 = 0x0100_0041,
+  index: UInt32 = 0x0100_0041, signerPassword: [UInt8] = [5, 6],
+  nvPassword: [UInt8] = [3], qualifying: [UInt8] = [1, 2, 3, 4],
+  scheme: [UInt8] = [0, 0x10], size: UInt64 = 2, offset: UInt64 = 1
+) -> [UInt8] {
+  func session(_ password: [UInt8]) -> [UInt8] {
+    [64, 0, 0, 9, 0, 0, 0] + be(UInt64(password.count), 2) + password
+  }
+  let signerSession = session(signerPassword)
+  let nvSession = session(nvPassword)
+  return command(
+    0x8002, 0x184,
+    be(UInt64(signer), 4) + be(UInt64(authHandle), 4) + be(UInt64(index), 4)
+      + be(UInt64(signerSession.count + nvSession.count), 4) + signerSession + nvSession
+      + be(UInt64(qualifying.count), 2) + qualifying + scheme + be(size, 2) + be(offset, 2))
 }
 
 @Test func tpmNVCounterPublicReadAndIncrementMatchBootWire() throws {
@@ -505,7 +578,8 @@ private struct TPMFIFOAdapter: TPMFIFORegisters {
   let freshEntropy = TPMEntropy((64..<128).map(UInt8.init))
   var restored = try #require(tpmFixture(entropy: freshEntropy))
   var reader = StateReader(writer.bytes)
-  #expect(restored.restoreState(from: &reader) && reader.finished)
+  let restoredState = restored.restoreState(from: &reader)
+  #expect(restoredState && reader.finished)
   let restoredResponse = restored.execute(command(
     0x8001, 0x17d,
     be(UInt64(data.count), 2) + data + be(0x000b, 2) + be(0x4000_000c, 4)))
@@ -637,6 +711,137 @@ private struct TPMFIFOAdapter: TPMFIFORegisters {
   #expect(word(restoredReading, 10, 8) == 1_000)
   #expect(word(restoredReading, 18, 8) == 1_000)
   #expect(restoredReading[34] == 0)
+}
+
+/// TPM2_HierarchyChangeAuth rotates each permanent entity only after its
+/// current authValue is proven. Owner rotation is immediately visible to the
+/// owner-authorized clock command, platform rotation replaces the machine
+/// input rather than adding a second valid credential, and malformed or
+/// wrongly authorized changes are write-nothing.
+@Test func tpmHierarchyChangeAuthRotatesPermanentCredentialsExactly() throws {
+  var tpm = try #require(tpmFixture())
+  _ = tpm.execute(startupClear())
+  func change(_ handle: UInt32, password: [UInt8], replacement: [UInt8]) -> [UInt8] {
+    tpm.execute(provisionedCommand(
+      0x129, authHandle: handle, password: password,
+      parameters: be(UInt64(replacement.count), 2) + replacement))
+  }
+  func setClock(_ handle: UInt32, _ password: [UInt8], _ value: UInt64) -> UInt64 {
+    word(tpm.execute(provisionedCommand(
+      0x128, authHandle: handle, password: password, parameters: be(value, 8))), 6, 4)
+  }
+
+  #expect(setClock(0x4000_0001, [], 2_000) == 0)
+  #expect(word(change(0x4000_0001, password: [], replacement: [1, 2, 3]), 6, 4) == 0)
+  #expect(setClock(0x4000_0001, [], 3_000) == 0x9a2)
+  #expect(setClock(0x4000_0001, [1, 2, 3], 3_000) == 0)
+
+  #expect(word(change(0x4000_000c, password: [9, 8, 7], replacement: [4, 5]), 6, 4) == 0)
+  #expect(word(change(0x4000_000c, password: [9, 8, 7], replacement: [9]), 6, 4) == 0x9a2)
+  #expect(setClock(0x4000_000c, [9, 8, 7], 4_000) == 0x9a2)
+  #expect(setClock(0x4000_000c, [4, 5], 4_000) == 0)
+
+  #expect(word(change(0x4000_000b, password: [], replacement: [6]), 6, 4) == 0)
+  #expect(word(change(0x4000_000b, password: [], replacement: [7]), 6, 4) == 0x9a2)
+  #expect(word(change(0x4000_000b, password: [6], replacement: []), 6, 4) == 0)
+  #expect(word(change(0x4000_000a, password: [], replacement: [8]), 6, 4) == 0)
+
+  #expect(word(change(0x4000_0007, password: [], replacement: []), 6, 4) == 0x18b)
+  #expect(word(change(0x4000_0001, password: [1, 2, 3], replacement: [UInt8](repeating: 0, count: 65)), 6, 4) == 0x1d5)
+  #expect(setClock(0x4000_0001, [1, 2, 3], 5_000) == 0)
+
+  // Hierarchy authValues are nonvolatile: the machine owner's TPM reset
+  // boundary does not restore either the empty owner value or the machine
+  // image's initial platform value.
+  tpm.machineReset()
+  _ = tpm.execute(startupClear())
+  #expect(setClock(0x4000_0001, [], 6_000) == 0x9a2)
+  #expect(setClock(0x4000_0001, [1, 2, 3], 6_000) == 0)
+  #expect(setClock(0x4000_000c, [9, 8, 7], 7_000) == 0x9a2)
+  #expect(setClock(0x4000_000c, [4, 5], 7_000) == 0)
+}
+
+/// Platform-hierarchy rotation is not limited to the clock commands: NV
+/// authorization uses the same current credential immediately, with the
+/// superseded machine-input value refused before any write occurs.
+@Test func tpmHierarchyChangeAuthRotatesPlatformNvAuthorization() throws {
+  let index = try #require(
+    VirtualTPMNVIndex(
+      index: 0x0100_0040,
+      attributes: VirtualTPMNVIndex.ppWrite | VirtualTPMNVIndex.ppRead,
+      data: [0, 0, 0, 0], authorization: []))
+  var tpm = try #require(tpmFixture(indexes: [index]))
+  _ = tpm.execute(startupClear())
+  func write(_ password: [UInt8], byte: UInt8, offset: UInt16) -> UInt64 {
+    word(tpm.execute(command(
+      0x8002, 0x137,
+      be(0x4000_000c, 4) + be(0x0100_0040, 4) + passwordArea(password)
+        + be(1, 2) + [byte] + be(UInt64(offset), 2))), 6, 4)
+  }
+  func read(_ password: [UInt8]) -> [UInt8] {
+    tpm.execute(command(
+      0x8002, 0x14e,
+      be(0x4000_000c, 4) + be(0x0100_0040, 4) + passwordArea(password) + be(4, 2) + be(0, 2)))
+  }
+
+  #expect(write([9, 8, 7], byte: 1, offset: 0) == 0)
+  #expect(word(tpm.execute(provisionedCommand(
+    0x129, authHandle: 0x4000_000c, password: [9, 8, 7],
+    parameters: be(2, 2) + [4, 5])), 6, 4) == 0)
+  #expect(write([9, 8, 7], byte: 2, offset: 1) == 0x9a2)
+  #expect(write([4, 5], byte: 3, offset: 1) == 0)
+  let reply = read([4, 5])
+  #expect(word(reply, 6, 4) == 0)
+  #expect(Array(reply[16..<20]) == [1, 3, 0, 0])
+}
+
+/// Rotated hierarchy credentials are persistent machine state rather than
+/// machine-shape input. A snapshot carries the complete credential inventory,
+/// restore installs it atomically, and truncation is foreign state. Bytes
+/// behind the self-delimiting TPM record remain the enclosing FIFO record's.
+@Test func tpmHierarchyCredentialsSurviveStoppedStateExactly() throws {
+  var source = try #require(tpmFixture())
+  _ = source.execute(startupClear())
+  func change(_ tpm: inout VirtualTPM, _ handle: UInt32, password: [UInt8], replacement: [UInt8]) -> UInt64 {
+    word(tpm.execute(provisionedCommand(
+      0x129, authHandle: handle, password: password,
+      parameters: be(UInt64(replacement.count), 2) + replacement)), 6, 4)
+  }
+  func clockCode(_ tpm: inout VirtualTPM, _ handle: UInt32, _ password: [UInt8]) -> UInt64 {
+    word(tpm.execute(provisionedCommand(
+      0x128, authHandle: handle, password: password, parameters: be(2_000, 8))), 6, 4)
+  }
+
+  #expect(change(&source, 0x4000_0001, password: [], replacement: [1, 2, 3]) == 0)
+  #expect(change(&source, 0x4000_000c, password: [9, 8, 7], replacement: []) == 0)
+  #expect(change(&source, 0x4000_000a, password: [], replacement: [8]) == 0)
+  var writer = StateWriter()
+  source.encodeState(into: &writer)
+
+  var restored = try #require(tpmFixture())
+  var reader = StateReader(writer.bytes)
+  #expect(restored.restoreState(from: &reader) && reader.finished)
+  _ = restored.execute(startupClear())
+  #expect(clockCode(&restored, 0x4000_0001, []) == 0x9a2)
+  #expect(clockCode(&restored, 0x4000_0001, [1, 2, 3]) == 0)
+  #expect(clockCode(&restored, 0x4000_000c, [9, 8, 7]) == 0x9a2)
+  #expect(clockCode(&restored, 0x4000_000c, []) == 0)
+
+  var truncatedBytes = writer.bytes
+  truncatedBytes.removeLast()
+  var truncatedTarget = try #require(tpmFixture())
+  var truncated = StateReader(truncatedBytes)
+  let truncatedState = truncatedTarget.restoreState(from: &truncated)
+  #expect(!truncatedState)
+  // VirtualTPM's state is an embedded self-delimiting record: bytes after
+  // it belong to the enclosing FIFO state and are not for this layer to
+  // consume or reject.
+  var embeddedBytes = writer.bytes + [1, 0, 0, 0, 0]
+  var embeddedTarget = try #require(tpmFixture())
+  var embedded = StateReader(embeddedBytes)
+  let embeddedState = embeddedTarget.restoreState(from: &embedded)
+  #expect(embeddedState)
+  #expect(!embedded.finished)
 }
 
 /// TPM2_ClockSet advances only the powered Clock under owner or platform
@@ -787,7 +992,7 @@ private struct TPMFIFOAdapter: TPMFIFORegisters {
 }
 
 @Test func tpmCapabilitiesExposeExactlyTheImplementedProfile() throws {
-  var tpm = try #require(tpmFixture())
+  var tpm = try #require(tpmFixture(firmwareVersion: 0x0102_0304_0506_0708))
   _ = tpm.execute(startupClear())
   func capability(_ cap: UInt32, _ property: UInt32, _ count: UInt32) -> [UInt8] {
     tpm.execute(command(0x8001, 0x17a, be(UInt64(cap), 4) + be(UInt64(property), 4) + be(UInt64(count), 4)))
@@ -811,6 +1016,8 @@ private struct TPMFIFOAdapter: TPMFIFORegisters {
     fixed[word(fixedReply, 19 + i * 8, 4)] = word(fixedReply, 23 + i * 8, 4)
   }
   #expect(fixed[0x100] == 0x322e_3000)
+  #expect(fixed[0x10b] == 0x0102_0304)
+  #expect(fixed[0x10c] == 0x0506_0708)
   #expect(fixed[0x10d] == UInt64(VirtualTPM.nvBufferLimit))
   #expect(fixed[0x10e] == 4)
   #expect(fixed[0x110] == 0)
@@ -824,8 +1031,8 @@ private struct TPMFIFOAdapter: TPMFIFORegisters {
   #expect(fixed[0x11e] == UInt64(VirtualTPM.commandLimit))
   #expect(fixed[0x11f] == UInt64(VirtualTPM.commandLimit))
   #expect(fixed[0x120] == 32)
-  #expect(fixed[0x129] == 27)
-  #expect(fixed[0x12a] == 27)
+  #expect(fixed[0x129] == 34)
+  #expect(fixed[0x12a] == 34)
   #expect(fixed[0x12b] == 0)
   #expect(fixed[0x12c] == UInt64(VirtualTPM.nvBufferLimit))
 
@@ -836,13 +1043,14 @@ private struct TPMFIFOAdapter: TPMFIFORegisters {
   #expect(unpaginatedPcrReply[10] == 0 && word(unpaginatedPcrReply, 15, 4) == 1)
   #expect(word(capability(5, 1, 1), 6, 4) == 0x2c4)
 
-  let commandReply = capability(2, 0, 32)
+  let commandReply = capability(2, 0, 34)
   let commandCount = Int(word(commandReply, 15, 4))
-  #expect(commandCount == 29)
+  #expect(commandCount == 34)
   #expect(word(commandReply, 19, 4) == 0x0240_0128)
-  #expect(word(commandReply, 23, 4) == 0x0200_0130)
+  #expect(word(commandReply, 23, 4) == 0x0240_0129)
+  #expect(word(commandReply, 27, 4) == 0x0200_0130)
   let commands = Set((0..<commandCount).map { word(commandReply, 19 + $0 * 4, 4) & 0xffff })
-  #expect(commands == [0x128, 0x130, 0x134, 0x135, 0x136, 0x137, 0x138, 0x13c, 0x13d, 0x13e, 0x143, 0x144, 0x145, 0x14e, 0x14f, 0x158, 0x15c, 0x165, 0x169, 0x173, 0x17a, 0x17b, 0x17c, 0x17d, 0x17e, 0x181, 0x182, 0x185, 0x186])
+  #expect(commands == [0x128, 0x129, 0x130, 0x132, 0x134, 0x135, 0x136, 0x137, 0x138, 0x13c, 0x13d, 0x13e, 0x143, 0x144, 0x145, 0x148, 0x14c, 0x14e, 0x14f, 0x158, 0x15c, 0x165, 0x169, 0x173, 0x17a, 0x17b, 0x17c, 0x17d, 0x17e, 0x181, 0x182, 0x184, 0x185, 0x186])
 }
 
 /// TPM_CAP_HANDLES enumerates exactly the VM image's preprovisioned NV
@@ -1059,12 +1267,23 @@ private func nvLockCommand(_ code: UInt32, index: UInt32, password: [UInt8] = []
 }
 
 private func nvWriteCommand(
-  index: UInt32, bytes: [UInt8], offset: UInt16 = 0, password: [UInt8] = []
+  index: UInt32, bytes: [UInt8], offset: UInt16 = 0, password: [UInt8] = [],
+  authHandle: UInt32? = nil
+) -> [UInt8] {
+  let authorizing = authHandle ?? index
+  return command(
+    0x8002, 0x137,
+    be(UInt64(authorizing), 4) + be(UInt64(index), 4) + passwordArea(password)
+      + be(UInt64(bytes.count), 2) + bytes + be(UInt64(offset), 2))
+}
+
+private func nvReadAuthorizedCommand(
+  _ authHandle: UInt32, index: UInt32, password: [UInt8], size: UInt16, offset: UInt16 = 0
 ) -> [UInt8] {
   command(
-    0x8002, 0x137,
-    be(UInt64(index), 4) + be(UInt64(index), 4) + passwordArea(password)
-      + be(UInt64(bytes.count), 2) + bytes + be(UInt64(offset), 2))
+    0x8002, 0x14e,
+    be(UInt64(authHandle), 4) + be(UInt64(index), 4) + passwordArea(password)
+      + be(UInt64(size), 2) + be(UInt64(offset), 2))
 }
 
 /// TPM2_NV_Write merges zero or more octets. Even the empty merge is a
@@ -1722,15 +1941,403 @@ private func eventSequenceCompleteCommand(
   var truncatedPublicArea = rsaAttestationPublicArea()
   truncatedPublicArea.removeLast()
   #expect(tpmFixture(attestationKeys: [TPMAttestationKey(publicArea: truncatedPublicArea)]) == nil)
+
+  var reservedAttribute = rsaAttestationPublicArea()
+  reservedAttribute[7] |= 1
+  #expect(tpmFixture(attestationKeys: [TPMAttestationKey(publicArea: reservedAttribute)]) == nil)
+  var x509Signer = rsaAttestationPublicArea()
+  x509Signer[5] |= 8
+  #expect(tpmFixture(attestationKeys: [TPMAttestationKey(publicArea: x509Signer)]) != nil)
+  var restrictedNull = rsaAttestationPublicArea(nullScheme: true)
+  restrictedNull[5] |= 1
+  #expect(
+    tpmFixture(attestationKeys: [
+      TPMAttestationKey(publicArea: restrictedNull, scheme: nil)
+    ]) == nil)
+  var restrictedConcrete = rsaAttestationPublicArea()
+  restrictedConcrete[5] |= 1
+  #expect(tpmFixture(attestationKeys: [TPMAttestationKey(publicArea: restrictedConcrete)]) != nil)
+  var decryptingSigner = rsaAttestationPublicArea()
+  decryptingSigner[5] |= 2
+  #expect(tpmFixture(attestationKeys: [TPMAttestationKey(publicArea: decryptingSigner)]) == nil)
+  var decryptingRestrictedSigner = rsaAttestationPublicArea(nullScheme: true)
+  decryptingRestrictedSigner[5] |= 3
+  #expect(
+    tpmFixture(attestationKeys: [
+      TPMAttestationKey(publicArea: decryptingRestrictedSigner, scheme: nil)
+    ]) == nil)
+}
+
+/// TPM2_Certify signs the certified object's exact Name and qualified Name
+/// in the canonical TPMS_ATTEST envelope. Both object authorizations are
+/// independent password sessions in handle order, and both response session
+/// triplets follow the evidence exactly.
+@Test func tpmCertifyProducesCanonicalObjectAttestation() throws {
+  let signerName: [UInt8] = [0, 34, 0, 0x0b] + (0..<32).map { UInt8(0x40 + $0) }
+  let objectName: [UInt8] = [0, 34, 0, 0x0b] + (0..<32).map { UInt8(0x80 + $0) }
+  let signer = TPMAttestationKey(qualifiedName: signerName)
+  let object = TPMAttestationKey(
+    handle: 0x8100_0002, authorization: [1], qualifiedName: objectName)
+  let clock = TPMClock()
+  var tpm = try #require(
+    tpmFixture(clock: clock, attestationKeys: [signer, object], firmwareVersion: 0x0102_0304))
+  _ = tpm.execute(startupClear())
+  clock.advance(nanoseconds: 3_000_000)
+
+  let reply = tpm.execute(certifyCommand())
+  #expect(word(reply, 6, 4) == 0)
+  #expect(reply.count == 433)
+  #expect(word(reply, 10, 4) == 409)
+  #expect(word(reply, 14, 2) == 145)
+  let attest = Array(reply[16..<161])
+  #expect(word(attest, 0, 4) == 0xff54_4347)
+  #expect(word(attest, 4, 2) == 0x8017)
+  #expect(Array(attest[6..<42]) == signer.qualifiedName)
+  #expect(word(attest, 42, 2) == 4)
+  #expect(Array(attest[44..<48]) == [1, 2, 3, 4])
+  #expect(word(attest, 48, 8) == 3)
+  #expect(word(attest, 56, 4) == 1)
+  #expect(word(attest, 60, 4) == 0)
+  #expect(attest[64] == 1)
+  #expect(word(attest, 65, 8) == 0x0102_0304)
+  let expectedName = be(34, 2) + be(0x000b, 2) + TPM2SHA256.hash(object.publicArea)
+  #expect(Array(attest[73..<109]) == expectedName)
+  #expect(Array(attest[109..<145]) == object.qualifiedName)
+  #expect(Array(reply[161..<423]) == signer.signature)
+  #expect(Array(reply[423...]) == [0, 0, 1, 0, 0, 0, 0, 1, 0, 0])
+  #expect(signer.signed.count == 1)
+  #expect(signer.signed[0].attestation == attest)
+  #expect(object.signed.isEmpty)
+}
+
+/// TPM_RH_NULL is a valid signing handle for the unsigned forms of Quote,
+/// Certify and GetTime: the attestation remains complete, qualifiedSigner is
+/// the four-octet Name of TPM_RH_NULL and TPMT_SIGNATURE is exactly
+/// TPM_ALG_NULL. The null
+/// handle's authValue is empty, its input scheme must be explicit, and its
+/// common counter/firmware evidence receives the same owner-hierarchy privacy
+/// mask the architecture specifies for unsigned evidence.
+@Test func tpmNullSignerProducesUnsignedAttestationEvidence() throws {
+  let object = TPMAttestationKey(
+    handle: 0x8100_0002, authorization: [1],
+    qualifiedName: [0, 34, 0, 0x0b] + [UInt8](repeating: 0x80, count: 32))
+  var tpm = try #require(
+    tpmFixture(
+      entropy: TPMEntropy(Array(0..<64)), attestationKeys: [object], firmwareVersion: 0x0102_0304))
+  _ = tpm.execute(startupClear())
+
+  let quote = tpm.execute(
+    quoteCommand(
+      handle: 0x4000_0007, password: [], scheme: [0, 0x14, 0, 0x0b]))
+  #expect(word(quote, 6, 4) == 0)
+  #expect(quote.count == 137)
+  #expect(word(quote, 14, 2) == 114)
+  let quoteAttest = Array(quote[16..<130])
+  #expect(Array(quoteAttest[6..<12]) == [0, 4, 0x40, 0, 0, 7])
+  #expect(Array(quote[130..<132]) == [0, 0x10])
+  #expect(word(tpm.execute(quoteCommand(handle: 0x4000_0007, password: [1])), 6, 4) == 0x9a2)
+  #expect(word(tpm.execute(quoteCommand(handle: 0x4000_0007, password: [], scheme: [0, 0x10])), 6, 4) == 0x2d2)
+
+  let certified = tpm.execute(
+    certifyCommand(signer: 0x4000_0007, signerPassword: [], scheme: [0, 0x14, 0, 0x0b]))
+  #expect(word(certified, 6, 4) == 0)
+  #expect(certified.count == 143)
+  #expect(word(certified, 14, 2) == 115)
+  #expect(Array(certified[131..<133]) == [0, 0x10])
+  #expect(object.signed.isEmpty)
+
+  let time = tpm.execute(
+    getTimeCommand(signer: 0x4000_0007, signerPassword: [], scheme: [0, 0x14, 0, 0x0b]))
+  #expect(word(time, 6, 4) == 0)
+  #expect(time.count == 104)
+  #expect(word(time, 14, 2) == 76)
+  let attest = Array(time[16..<92])
+  #expect(Array(attest[6..<12]) == [0, 4, 0x40, 0, 0, 7])
+  // The first entropy fixture bytes mint shProof. For the null handle Name
+  // the first little-endian obfuscation words mask firmwareVersion,
+  // resetCount and restartCount exactly; the time-specific copies remain
+  // plaintext architectural evidence.
+  #expect(word(attest, 26, 4) == 4_033_678_699)
+  #expect(word(attest, 30, 4) == 2_061_383_869)
+  #expect(word(attest, 35, 8) == 0x1165_366f_eb81_a8dd)
+  #expect(word(attest, 59, 4) == 1)
+  #expect(word(attest, 63, 4) == 0)
+  #expect(word(attest, 68, 8) == 0x0102_0304)
+  #expect(Array(time[92..<94]) == [0, 0x10])
+}
+
+/// TPM2_NV_GlobalWriteLock locks exactly the indexes marked TPMA_NV_GLOBALLOCK
+/// under owner or platform provisioning authorization. The lock is visible to
+/// the ordinary write path immediately, leaves other indexes writable and
+/// follows the per-index restart persistence rules.
+@Test func tpmNvGlobalWriteLockLocksOnlyMarkedIndexes() throws {
+  let locked = try #require(
+    VirtualTPMNVIndex(
+      index: 0x0100_0044,
+      attributes: VirtualTPMNVIndex.authWrite | VirtualTPMNVIndex.globalLock,
+      data: [0, 0, 0, 0], authorization: []))
+  let plain = try #require(
+    VirtualTPMNVIndex(
+      index: 0x0100_0045, attributes: VirtualTPMNVIndex.authWrite,
+      data: [0, 0, 0, 0], authorization: []))
+  var tpm = try #require(tpmFixture(indexes: [locked, plain]))
+  _ = tpm.execute(startupClear())
+
+  #expect(word(tpm.execute(nvWriteCommand(index: 0x0100_0044, bytes: [1])), 6, 4) == 0)
+  let lock = provisionedCommand(
+    0x132, authHandle: 0x4000_000c, password: [9, 8, 7], parameters: [])
+  #expect(word(tpm.execute(lock), 6, 4) == 0)
+  #expect(word(tpm.execute(nvWriteCommand(index: 0x0100_0044, bytes: [2])), 6, 4) == 0x148)
+  #expect(
+    word(
+      tpm.execute(
+        provisionedCommand(0x132, authHandle: 0x4000_0001, password: [], parameters: [])), 6, 4)
+      == 0)
+  #expect(
+    word(
+      tpm.execute(
+        provisionedCommand(0x132, authHandle: 0x4000_0001, password: [1], parameters: [])), 6, 4)
+      == 0x9a2)
+  #expect(word(tpm.execute(nvWriteCommand(index: 0x0100_0045, bytes: [3])), 6, 4) == 0)
+  #expect(
+    word(
+      tpm.execute(
+        provisionedCommand(0x132, authHandle: 0x0100_0044, password: [], parameters: [])), 6, 4)
+      == 0x18b)
+  #expect(
+    word(
+      tpm.execute(
+        provisionedCommand(0x132, authHandle: 0x4000_000c, password: [], parameters: [])), 6, 4)
+      == 0x9a2)
+
+  // Without WRITEDEFINE the lock is restart-visible rather than permanent:
+  // Startup(CLEAR) reopens the index even though its written data remains.
+  tpm.machineReset()
+  _ = tpm.execute(startupClear())
+  #expect(word(tpm.execute(nvWriteCommand(index: 0x0100_0044, bytes: [4])), 6, 4) == 0)
+}
+
+/// Owner authorization is a first-class TPMI_RH_NV_AUTH source when the
+/// index publishes ownerRead/ownerWrite. It uses the current rotated owner
+/// credential exactly like platform authorization uses the platform one.
+@Test func tpmNvOwnerAuthorizationUsesCurrentOwnerCredential() throws {
+  let index = try #require(
+    VirtualTPMNVIndex(
+      index: 0x0100_0043,
+      attributes: VirtualTPMNVIndex.ownerWrite | VirtualTPMNVIndex.ownerRead | VirtualTPMNVIndex.noDA,
+      data: [0, 0, 0, 0], authorization: [9]))
+  var tpm = try #require(tpmFixture(indexes: [index]))
+  _ = tpm.execute(startupClear())
+
+  #expect(
+    word(tpm.execute(nvWriteCommand(index: 0x0100_0043, bytes: [1, 2], authHandle: 0x4000_0001)), 6, 4)
+      == 0)
+  let rotate = provisionedCommand(
+    0x129, authHandle: 0x4000_0001, password: [], parameters: be(1, 2) + [7])
+  #expect(word(tpm.execute(rotate), 6, 4) == 0)
+  #expect(
+    word(tpm.execute(nvWriteCommand(index: 0x0100_0043, bytes: [3], authHandle: 0x4000_0001)), 6, 4)
+      == 0x9a2)
+  #expect(
+    word(
+      tpm.execute(
+        nvWriteCommand(index: 0x0100_0043, bytes: [3], password: [7], authHandle: 0x4000_0001)),
+      6, 4) == 0)
+  let read = tpm.execute(
+    nvReadAuthorizedCommand(0x4000_0001, index: 0x0100_0043, password: [7], size: 4))
+  #expect(word(read, 6, 4) == 0)
+  #expect(word(read, 14, 2) == 4)
+  #expect(Array(read[16..<20]) == [3, 2, 0, 0])
+}
+
+/// TPM2_NV_Certify attests the exact selected byte range with the NV index
+/// Name, offset and counted contents in TPM_ST_ATTEST_NV. Its two independent
+/// password sessions remain in handle order even though nvIndex itself has
+/// no authorization slot.
+@Test func tpmNVCertifyProducesCanonicalRangeAttestation() throws {
+  let index = try #require(
+    VirtualTPMNVIndex(
+      index: 0x0100_0041,
+      attributes: VirtualTPMNVIndex.authRead | VirtualTPMNVIndex.written | VirtualTPMNVIndex.noDA,
+      data: [1, 2, 3, 4], authorization: [3]))
+  let key = TPMAttestationKey()
+  let clock = TPMClock()
+  var tpm = try #require(
+    tpmFixture(clock: clock, indexes: [index], attestationKeys: [key], firmwareVersion: 0x0102_0304))
+  _ = tpm.execute(startupClear())
+  clock.advance(nanoseconds: 3_000_000)
+
+  let reply = tpm.execute(nvCertifyCommand())
+  #expect(word(reply, 6, 4) == 0)
+  #expect(reply.count == 403)
+  #expect(word(reply, 10, 4) == 379)
+  #expect(word(reply, 14, 2) == 115)
+  let attest = Array(reply[16..<131])
+  #expect(word(attest, 0, 4) == 0xff54_4347)
+  #expect(word(attest, 4, 2) == 0x8014)
+  #expect(Array(attest[6..<42]) == key.qualifiedName)
+  #expect(word(attest, 42, 2) == 4)
+  #expect(Array(attest[44..<48]) == [1, 2, 3, 4])
+  #expect(word(attest, 48, 8) == 3)
+  #expect(word(attest, 56, 4) == 1)
+  #expect(word(attest, 60, 4) == 0)
+  #expect(attest[64] == 1)
+  #expect(word(attest, 65, 8) == 0x0102_0304)
+  let expectedName = be(34, 2) + be(0x000b, 2) + TPM2SHA256.hash(index.publicArea())
+  #expect(Array(attest[73..<109]) == expectedName)
+  #expect(word(attest, 109, 2) == 1)
+  #expect(word(attest, 111, 2) == 2)
+  #expect(Array(attest[113..<115]) == [2, 3])
+  #expect(Array(reply[131..<393]) == key.signature)
+  #expect(Array(reply[393...]) == [0, 0, 1, 0, 0, 0, 0, 1, 0, 0])
+  #expect(key.signed.count == 1)
+  #expect(key.signed[0].attestation == attest)
+}
+
+/// The zero-size/zero-offset form is not an empty range: it is the separate
+/// TPM_ST_ATTEST_NV_DIGEST evidence over the whole index, hashed with the
+/// effective signing scheme's hash arm. Range, initialization and credential
+/// failures are write-nothing and sign-nothing.
+@Test func tpmNVCertifyDigestFormAndValidationAreExact() throws {
+  let index = try #require(
+    VirtualTPMNVIndex(
+      index: 0x0100_0041,
+      attributes: VirtualTPMNVIndex.authRead | VirtualTPMNVIndex.written | VirtualTPMNVIndex.noDA,
+      data: [1, 2, 3, 4], authorization: [3]))
+  let key = TPMAttestationKey()
+  var tpm = try #require(tpmFixture(indexes: [index], attestationKeys: [key]))
+  _ = tpm.execute(startupClear())
+
+  let reply = tpm.execute(nvCertifyCommand(size: 0, offset: 0))
+  #expect(word(reply, 6, 4) == 0)
+  #expect(reply.count == 431)
+  #expect(word(reply, 14, 2) == 143)
+  let attest = Array(reply[16..<159])
+  #expect(word(attest, 4, 2) == 0x801c)
+  #expect(word(attest, 109, 2) == 32)
+  #expect(Array(attest[111..<143]) == TPM2SHA256.hash([1, 2, 3, 4]))
+  #expect(key.signed.count == 1)
+
+  #expect(word(tpm.execute(nvCertifyCommand(size: 3, offset: 3)), 6, 4) == 0x146)
+  #expect(word(tpm.execute(nvCertifyCommand(index: 0x0100_0042)), 6, 4) == 0x38b)
+  #expect(word(tpm.execute(nvCertifyCommand(signer: 0x8100_0002)), 6, 4) == 0x18b)
+  #expect(word(tpm.execute(nvCertifyCommand(signerPassword: [])), 6, 4) == 0x9a2)
+  #expect(word(tpm.execute(nvCertifyCommand(nvPassword: [])), 6, 4) == 0xaa2)
+  #expect(key.signed.count == 1)
+
+  let unwritten = try #require(
+    VirtualTPMNVIndex(
+      index: 0x0100_0042, attributes: VirtualTPMNVIndex.authRead | VirtualTPMNVIndex.noDA,
+      data: [0], authorization: []))
+  var unwrittenTpm = try #require(tpmFixture(indexes: [unwritten], attestationKeys: [key]))
+  _ = unwrittenTpm.execute(startupClear())
+  #expect(
+    word(
+      unwrittenTpm.execute(
+        nvCertifyCommand(authHandle: 0x0100_0042, index: 0x0100_0042, nvPassword: [])), 6, 4)
+      == 0x14a)
+}
+
+/// TPM2_GetTime produces the TPM_ST_ATTEST_TIME form exactly: the common
+/// attestation clock evidence first, then uptime and a second plaintext
+/// TPMS_CLOCK_INFO in TPMS_TIME_INFO, then plaintext firmwareVersion. Both
+/// password sessions and both response triplets remain in handle order.
+@Test func tpmGetTimeProducesCanonicalTimeAttestation() throws {
+  let key = TPMAttestationKey()
+  let clock = TPMClock()
+  var tpm = try #require(
+    tpmFixture(clock: clock, attestationKeys: [key], firmwareVersion: 0x0102_0304))
+  _ = tpm.execute(startupClear())
+  clock.advance(nanoseconds: 3_000_000)
+
+  let reply = tpm.execute(getTimeCommand())
+  #expect(word(reply, 6, 4) == 0)
+  #expect(reply.count == 394)
+  #expect(word(reply, 10, 4) == 370)
+  #expect(word(reply, 14, 2) == 106)
+  let attest = Array(reply[16..<122])
+  #expect(word(attest, 0, 4) == 0xff54_4347)
+  #expect(word(attest, 4, 2) == 0x8019)
+  #expect(Array(attest[6..<42]) == key.qualifiedName)
+  #expect(word(attest, 42, 2) == 4)
+  #expect(Array(attest[44..<48]) == [1, 2, 3, 4])
+  #expect(word(attest, 48, 8) == 3)
+  #expect(word(attest, 56, 4) == 1)
+  #expect(word(attest, 60, 4) == 0)
+  #expect(attest[64] == 1)
+  #expect(word(attest, 65, 8) == 0x0102_0304)
+  #expect(word(attest, 73, 8) == 3)
+  #expect(word(attest, 81, 8) == 3)
+  #expect(word(attest, 89, 4) == 1)
+  #expect(word(attest, 93, 4) == 0)
+  #expect(attest[97] == 1)
+  #expect(word(attest, 98, 8) == 0x0102_0304)
+  #expect(Array(reply[122..<384]) == key.signature)
+  #expect(Array(reply[384...]) == [0, 0, 1, 0, 0, 0, 0, 1, 0, 0])
+  #expect(key.signed.count == 1)
+  #expect(key.signed[0].attestation == attest)
+}
+
+/// GetTime's endorsement-hierarchy privacy authorization uses the current
+/// rotated permanent credential, not its initial empty value. Handle and
+/// signer validation still happen before any signing operation.
+@Test func tpmGetTimeUsesCurrentEndorsementAuthorizationBeforeSigning() throws {
+  let key = TPMAttestationKey()
+  var tpm = try #require(tpmFixture(attestationKeys: [key]))
+  _ = tpm.execute(startupClear())
+
+  #expect(word(tpm.execute(getTimeCommand()), 6, 4) == 0)
+  #expect(key.signed.count == 1)
+  let rotate = provisionedCommand(
+    0x129, authHandle: 0x4000_000b, password: [], parameters: be(1, 2) + [7])
+  #expect(word(tpm.execute(rotate), 6, 4) == 0)
+  #expect(word(tpm.execute(getTimeCommand()), 6, 4) == 0x9a2)
+  #expect(word(tpm.execute(getTimeCommand(privacyPassword: [7])), 6, 4) == 0)
+  #expect(key.signed.count == 2)
+
+  #expect(word(tpm.execute(getTimeCommand(privacyHandle: 0x4000_0001, privacyPassword: [7])), 6, 4) == 0x18b)
+  #expect(word(tpm.execute(getTimeCommand(signer: 0x8100_0002, privacyPassword: [7])), 6, 4) == 0x28b)
+  #expect(word(tpm.execute(getTimeCommand(privacyPassword: [7], signerPassword: [])), 6, 4) == 0xaa2)
+  #expect(word(tpm.execute(getTimeCommand(privacyPassword: [7], scheme: [0, 0x14, 0, 0x0c])), 6, 4) == 0x2d2)
+  #expect(key.signed.count == 2)
+}
+
+/// Certify refuses before signing when either object credential is wrong,
+/// either handle is unknown or the requested evidence scheme is inadmissible.
+/// Session numbering remains architectural: the signing object's bad
+/// authorization is session two, distinct from the certified object's.
+@Test func tpmCertifyAuthorizationAndValidationHappenBeforeSigning() throws {
+  let signer = TPMAttestationKey()
+  let object = TPMAttestationKey(
+    handle: 0x8100_0002, authorization: [1],
+    qualifiedName: [0, 34, 0, 0x0b] + [UInt8](repeating: 0x80, count: 32))
+  var tpm = try #require(tpmFixture(attestationKeys: [signer, object]))
+  _ = tpm.execute(startupClear())
+
+  #expect(word(tpm.execute(certifyCommand()), 6, 4) == 0)
+  #expect(signer.signed.count == 1)
+  #expect(word(tpm.execute(certifyCommand(objectPassword: [])), 6, 4) == 0x9a2)
+  #expect(word(tpm.execute(certifyCommand(signerPassword: [])), 6, 4) == 0xaa2)
+  #expect(word(tpm.execute(certifyCommand(object: 0x8100_0003)), 6, 4) == 0x18b)
+  #expect(word(tpm.execute(certifyCommand(signer: 0x8100_0003)), 6, 4) == 0x28b)
+  #expect(word(tpm.execute(certifyCommand(scheme: [0, 0x14, 0, 0x0c])), 6, 4) == 0x2d2)
+  #expect(signer.signed.count == 1)
+
+  let malformed = TPMAttestationKey(signature: [0, 0x14, 0, 0x0b, 0, 2, 1])
+  var malformedTpm = try #require(tpmFixture(attestationKeys: [malformed, object]))
+  _ = malformedTpm.execute(startupClear())
+  #expect(word(malformedTpm.execute(certifyCommand()), 6, 4) == 0x101)
+  #expect(malformed.signed.count == 1)
 }
 
 /// The production key-provider adapter keeps provisioning facts immutable and
 /// delegates only the private-key operation to its Sendable signing closure.
 @Test func tpmAttestationKeyProviderAdaptsTheMachineOwnersSigner() throws {
   let scheme = try #require(VirtualTPMSignatureScheme(algorithm: 0x0014, hash: 0x000b))
-  let signature: [UInt8] = [0, 0x14, 0, 0x0b, 0, 1, 9]
+  let signature = rsaAttestationSignature()
   let provider = VirtualTPMAttestationKeyProvider(
-    handle: 0x8100_0001, authorization: [], publicArea: rsaAttestationPublicArea(),
+    handle: 0x8100_0001, hierarchy: .endorsement, authorization: [],
+    publicArea: rsaAttestationPublicArea(),
     qualifiedName: [0, 34, 0, 0x0b] + [UInt8](repeating: 5, count: 32),
     defaultScheme: scheme, supportedSchemes: [scheme]
   ) { _, requested in
@@ -1764,8 +2371,8 @@ private func eventSequenceCompleteCommand(
   #expect(canonical.count == 74)
   let reply = tpm.execute(canonical)
   #expect(word(reply, 6, 4) == 0)
-  #expect(reply.count == 174)
-  #expect(word(reply, 10, 4) == 155)
+  #expect(reply.count == 427)
+  #expect(word(reply, 10, 4) == 408)
   #expect(Array(reply[(reply.count - 5)...]) == [0, 0, 1, 0, 0])
   #expect(word(reply, 14, 2) == 144)
   let attest = Array(reply[16..<160])
@@ -1785,9 +2392,95 @@ private func eventSequenceCompleteCommand(
   let expectedPcrDigest = TPM2SHA256.hash(
     pcr8 + [UInt8](repeating: 0, count: 32 * 4))
   #expect(Array(attest[112..<144]) == expectedPcrDigest)
-  #expect(Array(reply[160..<169]) == key.signature)
+  #expect(Array(reply[160..<422]) == key.signature)
   #expect(key.signed.count == 1)
   #expect(key.signed[0].attestation == attest)
+}
+
+/// Owner-hierarchy attestation keys do not expose plaintext reset,
+/// restart or firmware evidence: those fields are additively masked with
+/// KDFa(SHA-256, shProof, "OBFUSCATE", qualifiedName, empty, 128). The
+/// deterministic entropy fixture makes the first owner proof bytes 0...31,
+/// yielding the exact masks asserted here for the fixture qualified name.
+/// Endorsement and platform keys are identity hierarchies and keep plaintext
+/// evidence without consuming entropy.
+@Test func tpmQuoteObfuscatesOnlyOwnerHierarchyCounterEvidence() throws {
+  let entropy = TPMEntropy(Array(0..<64))
+  let ownerKey = TPMAttestationKey(hierarchy: .owner, authorization: [])
+  var ownerTpm = try #require(
+    tpmFixture(
+      entropy: entropy, attestationKeys: [ownerKey], firmwareVersion: 0x0102_0304_0506_0708))
+  _ = ownerTpm.execute(startupClear())
+  let reply = ownerTpm.execute(quoteCommand(password: []))
+  #expect(word(reply, 6, 4) == 0)
+  let attest = Array(reply[16..<160])
+  #expect(word(attest, 84, 4) == 0x9e3e_0c69)
+  #expect(word(attest, 88, 4) == 0xdfab_22e5)
+  #expect(word(attest, 93, 8) == 0x15d6_efde_c337_a625)
+  #expect(entropy.calls == [32])
+
+  for hierarchy in [VirtualTPMAttestationKeyHierarchy.endorsement, .platform] {
+    let identityEntropy = TPMEntropy(Array(0..<64))
+    let key = TPMAttestationKey(hierarchy: hierarchy, authorization: [])
+    var tpm = try #require(
+      tpmFixture(
+        entropy: identityEntropy, attestationKeys: [key], firmwareVersion: 0x0102_0304_0506_0708))
+    _ = tpm.execute(startupClear())
+    let identityReply = tpm.execute(quoteCommand(password: []))
+    #expect(word(identityReply, 6, 4) == 0)
+    let identityAttest = Array(identityReply[16..<160])
+    #expect(word(identityAttest, 84, 4) == 1)
+    #expect(word(identityAttest, 88, 4) == 0)
+    #expect(word(identityAttest, 93, 8) == 0x0102_0304_0506_0708)
+    #expect(identityEntropy.calls.isEmpty)
+  }
+
+  let failingEntropy = TPMEntropy([])
+  let failingKey = TPMAttestationKey(hierarchy: .owner, authorization: [])
+  var failingTpm = try #require(
+    tpmFixture(entropy: failingEntropy, attestationKeys: [failingKey]))
+  _ = failingTpm.execute(startupClear())
+  #expect(word(failingTpm.execute(quoteCommand(password: [])), 6, 4) == 0x101)
+  #expect(failingKey.signed.isEmpty)
+}
+
+/// TPML_PCR_SELECTION is a list, not a single canonical entry. Entries are
+/// digested in input order; duplicate SHA-256 bank entries therefore duplicate
+/// their PCR bytes in the quote digest. An implemented hash with no allocated
+/// PCR bank is architectural input too: its selection is attested with all
+/// bits filtered clear and contributes nothing.
+@Test func tpmQuoteFiltersAndOrdersMultiplePcrSelections() throws {
+  let key = TPMAttestationKey(authorization: [])
+  var tpm = try #require(tpmFixture(attestationKeys: [key]))
+  _ = tpm.execute(startupClear())
+
+  let mixedSelection = be(2, 4) + [0, 0x0b, 2, 0, 0x1f] + [0, 0x0c, 3, 0xff, 0xff, 0xff]
+  let mixedReply = tpm.execute(quoteCommand(password: [], selection: mixedSelection))
+  #expect(word(mixedReply, 6, 4) == 0)
+  #expect(word(mixedReply, 14, 2) == 150)
+  let mixedAttest = Array(mixedReply[16..<166])
+  #expect(
+    Array(mixedAttest[101..<116]) == be(2, 4) + [0, 0x0b, 2, 0, 0x1f]
+      + [0, 0x0c, 3, 0, 0, 0])
+  #expect(word(mixedAttest, 116, 2) == 32)
+  #expect(
+    Array(mixedAttest[118..<150]) == TPM2SHA256.hash([UInt8](repeating: 0, count: 32 * 5)))
+
+  let duplicateSelection = be(2, 4) + [0, 0x0b, 2, 0, 0x1f] + [0, 0x0b, 2, 0, 0x1f]
+  let duplicateReply = tpm.execute(quoteCommand(password: [], selection: duplicateSelection))
+  #expect(word(duplicateReply, 6, 4) == 0)
+  #expect(word(duplicateReply, 14, 2) == 149)
+  let duplicateAttest = Array(duplicateReply[16..<165])
+  #expect(Array(duplicateAttest[101..<115]) == duplicateSelection)
+  #expect(word(duplicateAttest, 115, 2) == 32)
+  #expect(
+    Array(duplicateAttest[117..<149]) == TPM2SHA256.hash([UInt8](repeating: 0, count: 32 * 10)))
+
+  let tooMany = be(4, 4)
+    + [0, 0x0b, 2, 0, 0x1f] + [0, 0x0b, 2, 0, 0x1f]
+    + [0, 0x0b, 2, 0, 0x1f] + [0, 0x0b, 2, 0, 0x1f]
+  #expect(word(tpm.execute(quoteCommand(password: [], selection: tooMany)), 6, 4) == 0x3c4)
+  #expect(word(tpm.execute(quoteCommand(password: [], selection: be(1, 4) + [0, 4, 2, 0, 0x1f])), 6, 4) == 0x3c3)
 }
 
 /// Quote authorization and validation reject before signing: the exact
@@ -1810,13 +2503,21 @@ private func eventSequenceCompleteCommand(
   // non-NULL public-area scheme names a different exact default.
   #expect(word(tpm.execute(quoteCommand(scheme: [0, 0x14, 0, 0x0c])), 6, 4) == 0x2d2)
   #expect(word(tpm.execute(quoteCommand(scheme: [0, 0x18, 0, 0x0b])), 6, 4) == 0x2d2)
-  #expect(word(tpm.execute(quoteCommand(selection: [0, 0, 0, 1, 0, 4, 2, 0, 0x1f])), 6, 4) == 0x283)
+  #expect(word(tpm.execute(quoteCommand(selection: [0, 0, 0, 1, 0, 4, 2, 0, 0x1f])), 6, 4) == 0x3c3)
   #expect(key.signed.count == 1)
 
   let malformed = TPMAttestationKey(signature: [0, 0x14, 0, 0x0b, 0, 4, 1])
   var malformedTpm = try #require(tpmFixture(attestationKeys: [malformed]))
   _ = malformedTpm.execute(startupClear())
   #expect(word(malformedTpm.execute(quoteCommand()), 6, 4) == 0x101)
+
+  var wrongModulusSize = rsaAttestationSignature()
+  wrongModulusSize[5] = 0xff
+  wrongModulusSize.removeLast()
+  let wrongSize = TPMAttestationKey(signature: wrongModulusSize)
+  var wrongSizeTpm = try #require(tpmFixture(attestationKeys: [wrongSize]))
+  _ = wrongSizeTpm.execute(startupClear())
+  #expect(word(wrongSizeTpm.execute(quoteCommand()), 6, 4) == 0x101)
 }
 
 /// A NULL signature scheme selects the provisioned object's default scheme
@@ -1830,7 +2531,7 @@ private func eventSequenceCompleteCommand(
   #expect(word(reply, 6, 4) == 0)
   #expect(key.signed.count == 1)
   #expect(key.signed[0].scheme == VirtualTPMSignatureScheme(algorithm: 0x0014, hash: 0x000b))
-  #expect(Array(reply[160..<169]) == key.signature)
+  #expect(Array(reply[160..<422]) == key.signature)
 }
 
 /// The PCR digest in a quote uses the hash arm of the effective signing
@@ -1841,7 +2542,7 @@ private func eventSequenceCompleteCommand(
     let scheme = try #require(VirtualTPMSignatureScheme(algorithm: 0x0014, hash: hashSelector))
     let key = TPMAttestationKey(
       publicArea: rsaAttestationPublicArea(nullScheme: true),
-      scheme: nil, signature: [0, 0x14, UInt8(hashSelector >> 8), UInt8(hashSelector), 0, 3, 1, 2, 3])
+      scheme: nil, signature: rsaAttestationSignature(hash: hashSelector))
     key.supported = [scheme]
     var tpm = try #require(tpmFixture(attestationKeys: [key]))
     _ = tpm.execute(startupClear())
@@ -1861,12 +2562,31 @@ private func eventSequenceCompleteCommand(
   }
 }
 
+/// RSA-PSS is a distinct admitted evidence scheme rather than an alias for
+/// RSASSA: Quote carries its exact selector and hash arm through scheme
+/// selection, signer custody and modulus-sized signature validation.
+@Test func tpmQuoteRsaPssUsesItsExactSignatureScheme() throws {
+  let scheme = try #require(VirtualTPMSignatureScheme(algorithm: 0x0016, hash: 0x000b))
+  let key = TPMAttestationKey(
+    publicArea: rsaAttestationPublicArea(nullScheme: true), scheme: nil,
+    signature: rsaAttestationSignature(algorithm: 0x0016))
+  key.supported = [scheme]
+  var tpm = try #require(tpmFixture(attestationKeys: [key]))
+  _ = tpm.execute(startupClear())
+  let reply = tpm.execute(quoteCommand(scheme: [0, 0x16, 0, 0x0b]))
+  #expect(word(reply, 6, 4) == 0)
+  try #require(key.signed.count == 1)
+  #expect(key.signed[0].scheme == scheme)
+  #expect(Array(reply[(reply.count - 5 - key.signature.count)..<(reply.count - 5)]) == key.signature)
+}
+
 /// ECC keys quote with ECDSA evidence: the complete signature has the two
 /// nonempty scalar TPM2B fields of TPMT_SIGNATURE, and the object family is
 /// enforced rather than inferred from whatever bytes the provider returns.
 @Test func tpmQuoteEccKeyUsesCompleteEcdsaSignature() throws {
   let scheme = try #require(VirtualTPMSignatureScheme(algorithm: 0x0018, hash: 0x000b))
-  let signature: [UInt8] = [0, 0x18, 0, 0x0b, 0, 1, 7, 0, 1, 8]
+  let signature = [0, 0x18, 0, 0x0b] + be(32, 2) + [UInt8](repeating: 7, count: 32)
+    + be(32, 2) + [UInt8](repeating: 8, count: 32)
   let key = TPMAttestationKey(
     publicArea: eccAttestationPublicArea(), scheme: scheme, signature: signature)
   var tpm = try #require(tpmFixture(attestationKeys: [key]))
@@ -1875,7 +2595,7 @@ private func eventSequenceCompleteCommand(
   #expect(word(reply, 6, 4) == 0)
   #expect(key.signed.count == 1)
   #expect(key.signed[0].scheme == scheme)
-  #expect(Array(reply[(reply.count - 15)..<(reply.count - 5)]) == signature)
+  #expect(Array(reply[(reply.count - 5 - signature.count)..<(reply.count - 5)]) == signature)
 }
 
 
@@ -1899,6 +2619,13 @@ private func eventSequenceCompleteCommand(
   var foreignReader = StateReader(writer.bytes)
   let foreignOutcome = foreign.restoreState(from: &foreignReader)
   #expect(!foreignOutcome)
+
+  let ownerCopy = TPMAttestationKey(hierarchy: .owner, authorization: [])
+  var wrongHierarchy = try #require(
+    tpmFixture(attestationKeys: [ownerCopy], firmwareVersion: 0x0102_0304))
+  var hierarchyReader = StateReader(writer.bytes)
+  let hierarchyOutcome = wrongHierarchy.restoreState(from: &hierarchyReader)
+  #expect(!hierarchyOutcome)
 
   var wrongFirmware = try #require(tpmFixture(attestationKeys: [key], firmwareVersion: 0x0102_0305))
   var firmwareReader = StateReader(writer.bytes)

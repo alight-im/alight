@@ -2,21 +2,28 @@ import TarwinArchAarch64
 import TarwinArchRv64
 import TarwinArchX64
 import TarwinMM
+import TarwinSched
 import TarwinTaskCore
 
 /// Result of one image-bound aarch64 trap entry. `entered` is the exact
-/// architecture composition outcome; `imageAssociationUnavailable` means the
+/// architecture composition outcome for non-vector evidence;
+/// `extendedVectorFirstUse` is the consumed task/scheduler ownership outcome
+/// of an SVE or SME first-use trap; `imageAssociationUnavailable` means the
 /// trap-site evidence the projection needed could not be resolved to a live
 /// lifecycle generation and the entry must not be trusted as an ordinary
 /// fault result.
 public enum LifecycleImageBoundAarch64TrapOutcome: Equatable, Sendable {
   case entered(LifecycleArchitectureTrapComposition.Aarch64Outcome)
+  case extendedVectorFirstUse(LifecycleExtendedVectorFirstUseOutcome)
   case imageAssociationUnavailable
 }
 
-/// Result of one image-bound x64 trap entry.
+/// Result of one image-bound x64 trap entry. As on aarch64, AMX/XFD
+/// first-use evidence is consumed before this result exists rather than left
+/// for a second trap-dispatch stage.
 public enum LifecycleImageBoundX64TrapOutcome: Equatable, Sendable {
   case entered(LifecycleArchitectureTrapComposition.X64Outcome)
+  case extendedVectorFirstUse(LifecycleExtendedVectorFirstUseOutcome)
   case imageAssociationUnavailable
 }
 
@@ -45,12 +52,18 @@ extension TaskLifecycleRegistry {
   /// generation has ended or whose composition is corrupt; for a dead
   /// generation the death claimant's teardown ordering is unaffected, and
   /// for a live but unbound process the fail-closed report is the only
-  /// honest evidence the entry can produce. Every other parameter, pinning
-  /// contract and callback contract is exactly that of
-  /// `LifecycleArchitectureTrapComposition.deliverAarch64`.
+  /// honest evidence the entry can produce. `extendedVectorScheduler` is the
+  /// current CPU's serialized lazy-unit first-use edge, normally
+  /// `KernelScheduler.extendedVectorFirstUse`; it is consumed inside this
+  /// entry when the architecture composition proves SVE or SME first-use
+  /// evidence, so callers never republish that evidence a second time. Every
+  /// other parameter, pinning contract and callback contract is exactly that
+  /// of `LifecycleArchitectureTrapComposition.deliverAarch64`.
   // Invariant: the architecture composition is entered at most once and the
   // lookup closure is invoked only inside its projection, before capture,
-  // memory-owner or delivery work of the non-memory path.
+  // memory-owner or delivery work of the non-memory path. The scheduler edge
+  // is entered at most once and only after the frame-evidence proof and
+  // memory-fault precedence of the architecture composition.
   @_semantics("tarwin.context.any")
   @unsafe public func deliverAarch64Trap(
     slot: ArmExceptionVectorSlot,
@@ -77,6 +90,7 @@ extension TaskLifecycleRegistry {
     deliver: (UInt64, ExceptionOfferLane, ExceptionMessage) -> ExceptionHandlerResult,
     recordExceptionCrashReport: (ExceptionMessage) -> Bool,
     sendBackingCrashReport: (BackingFailureEvidence) -> Void = { _ in },
+    extendedVectorScheduler: (TarwinSched.ExtendedVectorUnit, UInt64) -> SchedulerExtendedVectorTrap,
     recordBackingCrashReport: (BackingFailureEvidence) -> Bool,
     alreadyAtSafePoint: (ThreadExecutionToken) -> Bool = { _ in false }
   ) -> LifecycleImageBoundAarch64TrapOutcome {
@@ -118,6 +132,12 @@ extension TaskLifecycleRegistry {
       recordBackingCrashReport: recordBackingCrashReport,
       alreadyAtSafePoint: alreadyAtSafePoint)
     if unavailable { return .imageAssociationUnavailable }
+    if case .enableExtendedVector(let trap) = outcome {
+      return .extendedVectorFirstUse(
+        lifecycle.aarch64ExtendedVectorFirstUse(
+          trap, of: token, threadKoid: threadKoid,
+          scheduler: extendedVectorScheduler))
+    }
     return .entered(outcome)
   }
 
@@ -125,9 +145,12 @@ extension TaskLifecycleRegistry {
   /// exact live lifecycle generation of the faulting process. The laziness,
   /// unavailability and pinning contracts are those of
   /// `deliverAarch64Trap`; every other parameter is exactly that of
-  /// `LifecycleArchitectureTrapComposition.deliverX64`.
+  /// `LifecycleArchitectureTrapComposition.deliverX64`. The x64 scheduler
+  /// edge is consumed inside this entry only for proved AMX/XFD evidence.
   // Invariant: the architecture composition is entered at most once and the
-  // lookup closure is invoked only inside its projection.
+  // lookup closure is invoked only inside its projection. The scheduler edge
+  // is entered at most once and only after frame-evidence proof and
+  // memory-fault precedence.
   @_semantics("tarwin.context.any")
   @unsafe public func deliverX64Trap(
     vector: UInt64,
@@ -157,6 +180,7 @@ extension TaskLifecycleRegistry {
     deliver: (UInt64, ExceptionOfferLane, ExceptionMessage) -> ExceptionHandlerResult,
     recordExceptionCrashReport: (ExceptionMessage) -> Bool,
     sendBackingCrashReport: (BackingFailureEvidence) -> Void = { _ in },
+    extendedVectorScheduler: (TarwinSched.ExtendedVectorUnit, UInt64) -> SchedulerExtendedVectorTrap,
     recordBackingCrashReport: (BackingFailureEvidence) -> Bool,
     alreadyAtSafePoint: (ThreadExecutionToken) -> Bool = { _ in false }
   ) -> LifecycleImageBoundX64TrapOutcome {
@@ -201,6 +225,12 @@ extension TaskLifecycleRegistry {
       recordBackingCrashReport: recordBackingCrashReport,
       alreadyAtSafePoint: alreadyAtSafePoint)
     if unavailable { return .imageAssociationUnavailable }
+    if case .enableExtendedVector(let trap) = outcome {
+      return .extendedVectorFirstUse(
+        lifecycle.x64ExtendedVectorFirstUse(
+          trap, of: token, threadKoid: threadKoid,
+          scheduler: extendedVectorScheduler))
+    }
     return .entered(outcome)
   }
 
