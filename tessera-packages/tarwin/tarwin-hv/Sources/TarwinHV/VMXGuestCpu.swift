@@ -354,6 +354,8 @@ public struct VMXGuestCpu {
   /// A device memory-destination arithmetic instruction split into its
   /// ordered read and write exits.
   private var modifyOperation: X64MMIOMemoryModifyOperation?
+  /// One device-memory iteration of a STOS, LODS or SCAS string instruction.
+  private var stringOperation: X64MMIOStringOperation?
   /// True only after this exact software APIC state has been written to the
   /// backing page. Before then an empty or stale backing page is not evidence
   /// that hardware consumed pending bits or ended interrupts in service.
@@ -679,6 +681,7 @@ public struct VMXGuestCpu {
     access = nil
     readOperation = nil
     modifyOperation = nil
+    stringOperation = nil
     event = 0
     kicked = false
     halted = false
@@ -792,6 +795,7 @@ public struct VMXGuestCpu {
     access = nil
     readOperation = nil
     modifyOperation = nil
+    stringOperation = nil
   }
 
   /// True when `words` is a set 4 this vCPU can load.
@@ -1344,7 +1348,16 @@ public struct VMXGuestCpu {
       operation = nil
       modify = nil
     }
-    guard decoded != nil || operation != nil || modify != nil else { return .exit(fault, length: 0) }
+    let string: X64MMIOStringOperation? =
+      decoded == nil && operation == nil && modify == nil
+      ? X64MMIOStringOperation(
+        qualification: accessQualification, guestPhysicalAddress: address,
+        instructionLength: accessLength, longMode: long,
+        defaultOperand16: operand16, flags: p.read(Field.rflags),
+        readGPR: readRegister, fetch: fetchByte, registered: registeredAccess)
+      : nil
+    guard decoded != nil || operation != nil || modify != nil || string != nil
+    else { return .exit(fault, length: 0) }
 
     let record: ExitRecord
     let instructionLength: UInt64
@@ -1357,6 +1370,11 @@ public struct VMXGuestCpu {
       // architectural target register.
       record = operation.exit()
       instructionLength = operation.instructionLength
+    } else if let string {
+      // One string-instruction iteration is one memory effect: the store of
+      // STOS or the read of LODS and SCAS.
+      record = string.write ? string.writeExit() : string.readExit()
+      instructionLength = string.instructionLength
     } else {
       // A memory-destination ALU instruction first owes exactly its read
       // half. The completion path emits the computed write as a second exit.
@@ -1369,11 +1387,16 @@ public struct VMXGuestCpu {
         access = decoded
       } else if operation != nil {
         self.readOperation = operation
+      } else if let string {
+        stringOperation = string
       } else {
         self.modifyOperation = modify
       }
       return .exit(record, length: UInt8(instructionLength))
     }
+    // The in-kernel APIC emulation answers only plain scalar accesses: a
+    // string iteration against its page keeps the architectural escape path.
+    guard string == nil else { return .exit(fault, length: 0) }
     // The in-kernel APIC answers its own page (HV-024). Its registers are
     // 32 bits wide whatever the access width. A vector-memory move has no
     // scalar data word to answer it with, so it keeps the architectural
@@ -1413,7 +1436,13 @@ public struct VMXGuestCpu {
         $0.writePage(offset: offset, value: UInt32(truncatingIfNeeded: write.data))
       }
       if let result { _ = apply(result, &bus, effect) }
-      guard let completedFlags = modify.finish() else { return .failed }
+      var newStack: UInt64?
+      guard
+        let completedFlags = modify.finish(writeGPR: { index, word in
+          if index & 15 == 4 { newStack = word } else { registers[Self.slot(index)] = word }
+        })
+      else { return .failed }
+      if let newStack { p.write(Field.rsp, newStack) }
       flags = completedFlags
       p.write(Field.rflags, flags | 2)
     }
@@ -1606,7 +1635,13 @@ public struct VMXGuestCpu {
         $0.writePage(offset: write.address & 0xfff, value: UInt32(truncatingIfNeeded: write.data))
       }
       guard let result, apply(result, &bus, effect) else { return .exit(fault, length: 0) }
-      guard let completedFlags = modify.finish() else { return .failed }
+      var newStack: UInt64?
+      guard
+        let completedFlags = modify.finish(writeGPR: { index, word in
+          if index & 15 == 4 { newStack = word } else { registers[Self.slot(index)] = word }
+        })
+      else { return .failed }
+      if let newStack { p.write(Field.rsp, newStack) }
       flags = completedFlags
       p.write(Field.rflags, flags | 2)
       advance(&p, by: modify.instructionLength)
@@ -1820,17 +1855,40 @@ public struct VMXGuestCpu {
     case .incomplete: return .incomplete
     case .enter: break
     case .advance(let length):
+      var step = UInt64(length)
       if var modify = modifyOperation {
         // The write half has been accepted. Only now may the stopped state
         // expose the instruction's RFLAGS result and step off its bytes.
-        guard let completedFlags = modify.finish() else {
+        var newStack: UInt64?
+        let registers = self.registers
+        guard
+          let completedFlags = modify.finish(writeGPR: { index, word in
+            if index & 15 == 4 { newStack = word } else { registers[Self.slot(index)] = word }
+          })
+        else {
           failed = true
           return .failed
         }
+        if let newStack { p.write(Field.rsp, newStack) }
         flags = completedFlags
         p.write(Field.rflags, flags | 2)
       }
-      advance(&p, by: UInt64(length))
+      if let string = stringOperation {
+        // A STOS iteration retires when its store is accepted. The index
+        // and count publish now; a continuing repetition keeps the program
+        // counter on the instruction so the next entry re-executes it. A
+        // read form reaching the write completion is contradictory kernel
+        // composition evidence rather than a retirement.
+        guard string.kind == .stos else {
+          failed = true
+          return .failed
+        }
+        let registers = self.registers
+        step = string.completeWrite { index, word in
+          registers[Self.slot(index)] = word
+        }
+      }
+      advance(&p, by: step)
     case .load(let value, let length):
       if var modify = modifyOperation {
         modify.completeRead(value, flags: flags)
@@ -1845,6 +1903,7 @@ public struct VMXGuestCpu {
         completion.exited(record, instructionLength: length)
         return .exit(record)
       }
+      var step = UInt64(length)
       if let access {
         let registers = self.registers
         var stack: UInt64?
@@ -1860,6 +1919,25 @@ public struct VMXGuestCpu {
         }
         if let stack { p.write(Field.rsp, stack) }
         p.write(Field.rflags, flags | 2)
+      } else if let string = stringOperation {
+        let registers = self.registers
+        switch string.kind {
+        case .lods:
+          step = string.completeLoad(value) { index, word in
+            registers[Self.slot(index)] = word
+          }
+        case .scas:
+          let completion = string.completeCompare(value, flags: flags) { index, word in
+            registers[Self.slot(index)] = word
+          }
+          step = completion.step
+          flags = completion.flags
+          p.write(Field.rflags, flags | 2)
+        case .stos:
+          // A store iteration never returns through the load completion.
+          failed = true
+          return .failed
+        }
       } else {
         // IN: AL and AX keep the rest of RAX, EAX clears the upper half.
         switch portWidth {
@@ -1868,11 +1946,12 @@ public struct VMXGuestCpu {
         default: rax = value & 0xffff_ffff
         }
       }
-      advance(&p, by: UInt64(length))
+      advance(&p, by: step)
     }
     access = nil
     readOperation = nil
     modifyOperation = nil
+    stringOperation = nil
     publishSteal(&p)
     if halted {
       // Whatever ended the halt, a kick that arrived during it is spent.

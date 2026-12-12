@@ -194,6 +194,8 @@ public struct SVMGuestCpu {
   /// A device memory-destination arithmetic instruction split into its
   /// ordered read and write exits.
   private var modifyOperation: X64MMIOMemoryModifyOperation?
+  /// One device-memory iteration of a STOS, LODS or SCAS string instruction.
+  private var stringOperation: X64MMIOStringOperation?
   private var portWidth: UInt8 = 0
   /// A pending event in the VMX interruption-information packing of set 4;
   /// the SVM injection encoding is one shift away.
@@ -422,6 +424,7 @@ public struct SVMGuestCpu {
     access = nil
     readOperation = nil
     modifyOperation = nil
+    stringOperation = nil
     event = 0
     kicked = false
     halted = false
@@ -518,6 +521,7 @@ public struct SVMGuestCpu {
     access = nil
     readOperation = nil
     modifyOperation = nil
+    stringOperation = nil
   }
 
   /// Resume the steal-time account from a restored guest record. Called by
@@ -926,7 +930,18 @@ public struct SVMGuestCpu {
       operation = nil
       modify = nil
     }
-    guard decoded != nil || operation != nil || modify != nil else { return .exit(fault, length: 0) }
+    let string: X64MMIOStringOperation? =
+      decoded == nil && operation == nil && modify == nil
+      ? X64MMIOStringOperation(
+        qualification: qualification, guestPhysicalAddress: address,
+        instructionLength: nil, longMode: long64,
+        defaultOperand16: operand16, flags: qword(VMCB.rflags),
+        readGPR: { registers[Self.slot($0)] },
+        fetch: { svmFetchedByte(vmcbPointer, $0) },
+        registered: { local || p.isDevice(physical: $0, width: $1) })
+      : nil
+    guard decoded != nil || operation != nil || modify != nil || string != nil
+    else { return .exit(fault, length: 0) }
 
     let record: ExitRecord
     let instructionLength: UInt64
@@ -936,6 +951,9 @@ public struct SVMGuestCpu {
     } else if let operation {
       record = operation.exit()
       instructionLength = operation.instructionLength
+    } else if let string {
+      record = string.write ? string.writeExit() : string.readExit()
+      instructionLength = string.instructionLength
     } else {
       guard let modify else { return .failed }
       record = modify.readExit()
@@ -946,6 +964,8 @@ public struct SVMGuestCpu {
         access = decoded
       } else if operation != nil {
         self.readOperation = operation
+      } else if let string {
+        stringOperation = string
       } else {
         self.modifyOperation = modify
       }
@@ -954,7 +974,9 @@ public struct SVMGuestCpu {
     // The in-kernel APIC answers its own page (HV-024). Its registers are
     // 32 bits wide whatever the access width. A vector-memory move has no
     // scalar data word to answer it with, so it keeps the architectural
-    // escape path rather than writing an invented zero.
+    // escape path rather than writing an invented zero. A string iteration
+    // against the page escapes the same way rather than advancing silently.
+    guard string == nil else { return .exit(fault, length: 0) }
     if let decoded {
       if decoded.vector { return .exit(fault, length: 0) }
       let offset = address & 0xfff
@@ -984,7 +1006,11 @@ public struct SVMGuestCpu {
         $0.writePage(offset: offset, value: UInt32(truncatingIfNeeded: write.data))
       }
       if let result { _ = apply(result, &bus, effect) }
-      guard let completedFlags = modify.finish() else { return .failed }
+      guard
+        let completedFlags = modify.finish(writeGPR: { index, word in
+          registers[Self.slot(index)] = word
+        })
+      else { return .failed }
       flags = completedFlags
       put(VMCB.rflags, flags | 2)
     }
@@ -1107,7 +1133,11 @@ public struct SVMGuestCpu {
         $0.writePage(offset: UInt64(offset), value: UInt32(truncatingIfNeeded: computed.data))
       }
       if let result, !apply(result, &bus, effect) { return .failed }
-      guard let completedFlags = modify.finish() else { return .failed }
+      guard
+        let completedFlags = modify.finish(writeGPR: { index, word in
+          registers[Self.slot(index)] = word
+        })
+      else { return .failed }
       flags = completedFlags
       put(VMCB.rflags, flags | 2)
     }
@@ -1381,14 +1411,34 @@ public struct SVMGuestCpu {
     case .enter: break
     case .advance:
       if var modify = modifyOperation {
-        guard let completedFlags = modify.finish() else {
+        guard
+          let completedFlags = modify.finish(writeGPR: { index, word in
+            registers[Self.slot(index)] = word
+          })
+        else {
           failed = true
           return .failed
         }
         flags = completedFlags
         put(VMCB.rflags, flags | 2)
       }
-      advance()
+      var stepAhead = true
+      if let string = stringOperation {
+        // A STOS iteration retires when its store is accepted. A continuing
+        // repetition keeps the program counter on the instruction: hardware
+        // re-executes it with the updated index and count, exactly the
+        // interruptible repetition model. A read form reaching the write
+        // completion is contradictory composition evidence, not a retirement.
+        guard string.kind == .stos else {
+          failed = true
+          return .failed
+        }
+        let registers = self.registers
+        stepAhead = string.completeWrite(writeGPR: { index, word in
+          registers[Self.slot(index)] = word
+        }) != 0
+      }
+      if stepAhead { advance() }
     case .load(let value, let length):
       if var modify = modifyOperation {
         modify.completeRead(value, flags: flags)
@@ -1400,6 +1450,7 @@ public struct SVMGuestCpu {
         completion.exited(record, instructionLength: length)
         return .exit(record)
       }
+      var stepAhead = true
       if let access {
         let registers = self.registers
         access.completeLoad(value) { index, word in
@@ -1411,6 +1462,25 @@ public struct SVMGuestCpu {
           registers[Self.slot(index)] = word
         }
         put(VMCB.rflags, flags | 2)
+      } else if let string = stringOperation {
+        let registers = self.registers
+        switch string.kind {
+        case .lods:
+          stepAhead = string.completeLoad(value) { index, word in
+            registers[Self.slot(index)] = word
+          } != 0
+        case .scas:
+          let completion = string.completeCompare(value, flags: flags) { index, word in
+            registers[Self.slot(index)] = word
+          }
+          stepAhead = completion.step != 0
+          flags = completion.flags
+          put(VMCB.rflags, flags | 2)
+        case .stos:
+          // A store iteration never returns through the load completion.
+          failed = true
+          return .failed
+        }
       } else {
         // IN: AL and AX keep the rest of RAX, EAX clears the upper half.
         switch portWidth {
@@ -1419,11 +1489,12 @@ public struct SVMGuestCpu {
         default: rax = value & 0xffff_ffff
         }
       }
-      advance()
+      if stepAhead { advance() }
     }
     access = nil
     readOperation = nil
     modifyOperation = nil
+    stringOperation = nil
     publishSteal(&p)
     if halted {
       // Whatever ended the halt, a kick that arrived during it is spent.

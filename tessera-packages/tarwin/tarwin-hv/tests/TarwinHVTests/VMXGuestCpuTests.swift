@@ -665,6 +665,103 @@ private final class Guest {
   #expect(guest.cpus[1].pc == 0x1006 && guest.registers(1)[0] == 5)
 }
 
+@Test func vmxDeviceRepeatStoreIteratesOncePerExitUntilTheCountEnds() throws {
+  let guest = try Guest(cpuCount: 2)
+  let system = guest.registers(1) + 16
+  system[0] = 1 | 1 << 4
+  system[8] = 8 | 0xc9b << 16 | 0xffff_ffff << 32
+  system[9] = 0
+  guest.cpus[1].systemDirty = true
+  guest.cpus[1].pc = 0x1000
+  guest.cpus[1].flags = 2
+  guest.registers(1)[0] = 0xdead_beef
+  guest.registers(1)[2] = 2
+  guest.registers(1)[5] = 0x100
+  // rep stos dword [edi], eax. Each iteration is one store exit; the
+  // repetition keeps the program counter on the instruction until the
+  // count ends.
+  guest.replay.memory[0x1000] = 0xf3
+  guest.replay.memory[0x1001] = 0xab
+  for _ in 0..<2 {
+    guest.replay.script.append { replay, _ in
+      replay.fields[0x2400] = 0xd000_0010
+      replay.stop(48, qualification: 2 | 1 << 7, length: 2)
+    }
+  }
+
+  let first = try guest.exit(1)
+  #expect(first.reason == .mmio && first.write && first.width == 4)
+  #expect(first.data == 0xdead_beef && first.registerIndex == x64MMIONoTargetRegister)
+  #expect(guest.cpus[1].pc == 0x1000)
+
+  // The completing run retires the first iteration — EDI advances four,
+  // ECX decrements to one and the continuing repetition steps nowhere —
+  // and re-executing the instruction produces the second iteration's
+  // store exit in the same run.
+  guard case .exit(let second) = guest.run(1) else {
+    Issue.record("the completing run did not produce the next iteration's exit")
+    return
+  }
+  #expect(guest.registers(1)[5] == 0x104 && guest.registers(1)[2] == 1)
+  #expect(guest.cpus[1].pc == 0x1000)
+  #expect(second.write && second.data == 0xdead_beef)
+
+  // The count ending retires the instruction: the program counter steps
+  // off both bytes.
+  _ = guest.run(1)
+  #expect(guest.registers(1)[5] == 0x108 && guest.registers(1)[2] == 0)
+  #expect(guest.cpus[1].pc == 0x1002)
+}
+
+@Test func vmxDeviceRepeatComparePublishesFlagsAndEqualityTermination() throws {
+  let guest = try Guest(cpuCount: 2)
+  let system = guest.registers(1) + 16
+  system[0] = 1 | 1 << 4
+  system[8] = 8 | 0xc9b << 16 | 0xffff_ffff << 32
+  system[9] = 0
+  guest.cpus[1].systemDirty = true
+  guest.cpus[1].pc = 0x1000
+  guest.cpus[1].flags = 2
+  guest.registers(1)[0] = 5
+  guest.registers(1)[2] = 3
+  guest.registers(1)[5] = 0x200
+  // repne scas byte [edi], al: unequal iterations continue, the first equal
+  // comparison ends the repetition.
+  guest.replay.memory[0x1000] = 0xf2
+  guest.replay.memory[0x1001] = 0xae
+  guest.replay.script.append { replay, _ in
+    replay.fields[0x2400] = 0xd000_0010
+    replay.stop(48, qualification: 1 | 1 << 7, length: 2)
+  }
+
+  let read = try guest.exit(1)
+  #expect(read.reason == .mmio && !read.write && read.width == 1)
+
+  // An unequal byte continues the repetition: the flags publish the
+  // comparison, EDI and ECX advance, and the program counter stays.
+  let supplied4 = guest.cpus[1].completion.supply(4)
+  #expect(supplied4)
+  _ = guest.run(1)
+  #expect(guest.cpus[1].flags & 0x40 == 0)
+  #expect(guest.registers(1)[5] == 0x201 && guest.registers(1)[2] == 2)
+  #expect(guest.cpus[1].pc == 0x1000)
+
+  // The next iteration compares equal: REPNE ends and the instruction
+  // retires with ZF set.
+  guest.replay.script.append { replay, _ in
+    replay.fields[0x2400] = 0xd000_0011
+    replay.stop(48, qualification: 1 | 1 << 7, length: 2)
+  }
+  let second = try guest.exit(1)
+  #expect(second.reason == .mmio && !second.write)
+  let supplied5 = guest.cpus[1].completion.supply(5)
+  #expect(supplied5)
+  _ = guest.run(1)
+  #expect(guest.cpus[1].flags & 0x40 != 0)
+  #expect(guest.registers(1)[5] == 0x202 && guest.registers(1)[2] == 1)
+  #expect(guest.cpus[1].pc == 0x1002)
+}
+
 @Test func vmxUnknownRegisterFaultsAndFailuresEndTheCpu() throws {
   let guest = try Guest()
   guest.replay.script.append { replay, r in

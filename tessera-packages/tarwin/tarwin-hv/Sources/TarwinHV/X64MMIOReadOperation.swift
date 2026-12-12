@@ -27,6 +27,7 @@ public enum X64MMIOArithmeticKind {
   case inc, dec, not, neg
   case bts, btr, btc
   case imul
+  case xadd
   case rol, ror, rcl, rcr, shl, shr, sar
 }
 
@@ -580,7 +581,7 @@ public struct X64MMIOReadOperation {
     }
 
     switch kind {
-    case .add, .adc:
+    case .add, .adc, .xadd:
       let carryIn: UInt64 = kind == .adc ? inputFlags & 1 : 0
       if width == 8 {
         result = left &+ right &+ carryIn
@@ -660,7 +661,7 @@ public struct X64MMIOReadOperation {
     default:
       next = flags & ~statusMask
       switch kind {
-      case .add, .adc, .cmp, .sub, .sbb, .inc, .dec, .neg:
+      case .add, .adc, .cmp, .sub, .sbb, .inc, .dec, .neg, .xadd:
         if carryOut { next |= 1 }
         if auxiliary != 0 { next |= UInt64(1) << 4 }
         if overflow { next |= UInt64(1) << 11 }
@@ -712,8 +713,11 @@ public struct X64MMIOReadOperation {
 ///
 /// The decoder covers ADD/OR/ADC/SBB/AND/SUB/XOR memory,register forms,
 /// their group-one immediate forms, the unary INC/DEC/NOT/NEG groups, the
-/// BTS/BTR/BTC memory bit-string forms and the group-two ROL/ROR/RCL/RCR/
-/// SHL/SHR/SAR shift and rotate forms. LOCK is deliberately refused:
+/// BTS/BTR/BTC memory bit-string forms, the group-two ROL/ROR/RCL/RCR/
+/// SHL/SHR/SAR shift and rotate forms and XADD memory,register. CMPXCHG is
+/// not represented: whether its write half exists at all depends on the
+/// device bytes themselves, which an unconditional ordered pair cannot
+/// express. LOCK is deliberately refused:
 /// two exits preserve effect order but cannot
 /// provide the atomicity the prefix requires against another processor
 /// accessing the same device. A locked instruction remains on the
@@ -731,8 +735,17 @@ public struct X64MMIOMemoryModifyOperation {
   /// cannot become a second operand fetch of the same pending instruction.
   private let operand: UInt64
   private let inputFlags: UInt64
+  /// XADD's architectural register target in ModRM order, or
+  /// `x64MMIONoTargetRegister` for every other operation, whose register
+  /// operand is a pure input.
+  private let writebackRegister: UInt64
+  private let originalRegister: UInt64
+  private let byteLane: UInt64
   private var writeData: UInt64?
   private var completedFlags: UInt64?
+  /// The memory bytes the machine owner supplied, retained for XADD's
+  /// register writeback until the write half retires.
+  private var memoryInput: UInt64?
 
   /// Decode one EPT/NPT data violation caused by a memory-destination ALU
   /// instruction. Hardware access bits differ in whether a read-modify-write
@@ -852,6 +865,11 @@ public struct X64MMIOMemoryModifyOperation {
       case 0xab: operation = .bts
       case 0xb3: operation = .btr
       case 0xbb: operation = .btc
+      case 0xc0, 0xc1:
+        // XADD memory,register: the register operand is the addend, and the
+        // original memory value is the register's architectural result. Its
+        // arithmetic is exactly addition without a carry input.
+        operation = .xadd
       case 0xba:
         usesRegisterOperand = false
         immediateGroup = true
@@ -890,7 +908,7 @@ public struct X64MMIOMemoryModifyOperation {
 
     let accessWidth: UInt64
     if opcodeEscape {
-      accessWidth = operandWidth
+      accessWidth = opcode == 0xc0 ? 1 : operandWidth
     } else {
       switch opcode {
       case 0x80, 0xfe, 0xf6:
@@ -1045,9 +1063,9 @@ public struct X64MMIOMemoryModifyOperation {
     // Register authority is consulted only after malformed bytes can no
     // longer observe it through the callback.
     let operand: UInt64
+    let rawRegister = usesRegisterOperand ? readGPR(registerIndex) : 0
     if usesRegisterOperand {
-      let raw = readGPR(registerIndex)
-      operand = accessWidth == 1 && byteLane != 0 ? (raw >> 8) & 0xff : raw & X64MMIOReadOperation.mask(accessWidth)
+      operand = accessWidth == 1 && byteLane != 0 ? (rawRegister >> 8) & 0xff : rawRegister & X64MMIOReadOperation.mask(accessWidth)
     } else if immediateGroup || shiftImmediate {
       operand = immediateOperand
     } else if shiftGroup {
@@ -1065,6 +1083,15 @@ public struct X64MMIOMemoryModifyOperation {
     self.operand = operand
     inputFlags = flags
     kind = operation
+    if operation == .xadd {
+      writebackRegister = registerIndex
+      originalRegister = rawRegister
+      self.byteLane = byteLane
+    } else {
+      writebackRegister = x64MMIONoTargetRegister
+      originalRegister = 0
+      self.byteLane = 0
+    }
   }
 
   /// The first ordered device effect.
@@ -1085,6 +1112,7 @@ public struct X64MMIOMemoryModifyOperation {
       inputFlags: inputFlags, flags: flags)
     writeData = arithmetic.result
     completedFlags = arithmetic.flags
+    memoryInput = memory
   }
 
   /// The second ordered device effect, nil if the read half has not been
@@ -1099,12 +1127,39 @@ public struct X64MMIOMemoryModifyOperation {
   }
 
   /// Retire the operation after the machine owner has accepted the write.
-  /// The returned image is the complete architectural RFLAGS value. Nil is
-  /// state-composition evidence that the read half was never completed.
-  public mutating func finish() -> UInt64? {
+  /// XADD's register target receives the original memory bytes through
+  /// `writeGPR` with the width's exact lane semantics: a four-byte exchange
+  /// zeroes the upper half of the register, narrower forms merge their lane
+  /// of the stopped image. The returned image is the complete architectural
+  /// RFLAGS value. Nil is state-composition evidence that the read half was
+  /// never completed.
+  public mutating func finish(writeGPR: (UInt64, UInt64) -> Void) -> UInt64? {
     let flags = completedFlags
+    if writebackRegister != x64MMIONoTargetRegister, let memory = memoryInput {
+      let writeback: UInt64
+      if width == 8 {
+        writeback = memory
+      } else if width == 4 {
+        writeback = memory & 0xffff_ffff
+      } else if width == 2 {
+        writeback = (originalRegister & ~UInt64(0xffff)) | (memory & 0xffff)
+      } else {
+        let shift = byteLane * 8
+        let laneMask = UInt64(0xff) << shift
+        writeback = (originalRegister & ~laneMask) | ((memory & 0xff) << shift)
+      }
+      writeGPR(writebackRegister, writeback)
+    }
     writeData = nil
     completedFlags = nil
+    memoryInput = nil
     return flags
+  }
+
+  /// The no-writeback retirement of every operation except XADD. XADD
+  /// retired through this form silently drops its architectural register
+  /// result, so compositions that can decode XADD must use the closure form.
+  public mutating func finish() -> UInt64? {
+    finish { _, _ in }
   }
 }

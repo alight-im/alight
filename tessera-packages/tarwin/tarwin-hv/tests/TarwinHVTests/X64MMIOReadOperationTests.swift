@@ -700,3 +700,194 @@ private func x64MemoryModify(
   #expect(wide.writeExit()?.data == 0x8000_0000_0000_0000)
   #expect(wide.finish() == 0x886)
 }
+
+@Test func x64MemoryDestinationXaddExchangesMemoryIntoTheRegister() throws {
+  // xadd [rbx], eax (0f c1 /r). Memory gains the sum; the register receives
+  // the original memory bytes.
+  var exchange = try #require(
+    x64MemoryModify([0x0f, 0xc1, 0x03], registers: [0: 5]))
+  #expect(exchange.kind == .xadd && exchange.width == 4)
+  #expect(exchange.instructionLength == 3)
+  #expect(!exchange.readExit().write)
+  exchange.completeRead(7, flags: 2)
+  // Seven plus five is twelve, committed by the ordered write half.
+  #expect(exchange.writeExit()?.data == 12)
+  var written: UInt64 = 0
+  let flags = exchange.finish { index, word in
+    #expect(index == 0)
+    written = word
+  }
+  #expect(written == 7)
+  // Twelve has even low-byte parity; CF, AF, SF, ZF and OF are clear.
+  #expect(flags == 2 | 4)
+  #expect(exchange.finish() == nil)
+
+  // The sixty-four-bit form with REX.W exchanges full width, and its
+  // addition overflow publishes OF exactly.
+  var wide = try #require(
+    x64MemoryModify([0x48, 0x0f, 0xc1, 0x03], registers: [0: 1]))
+  #expect(wide.kind == .xadd && wide.width == 8)
+  wide.completeRead(0x7fff_ffff_ffff_ffff, flags: 2)
+  #expect(wide.writeExit()?.data == 0x8000_0000_0000_0000)
+  var wideWritten: UInt64 = 0
+  let wideFlags = wide.finish { _, word in wideWritten = word }
+  #expect(wideWritten == 0x7fff_ffff_ffff_ffff)
+  #expect(wideFlags == 2 | 4 | 0x10 | 0x80 | 0x800)
+}
+
+@Test func x64MemoryDestinationXaddDecodesByteLanesExactly() throws {
+  // xadd [rbx], al (0f c0 /r) is the byte form.
+  var byte = try #require(
+    x64MemoryModify([0x0f, 0xc0, 0x03], registers: [0: 0xff00]))
+  #expect(byte.kind == .xadd && byte.width == 1)
+  byte.completeRead(1, flags: 2)
+  #expect(byte.writeExit()?.data == 1)
+  // The original memory byte merges into the low lane of RAX while the
+  // register's other bytes are preserved.
+  var written: UInt64 = 0
+  _ = byte.finish { _, word in written = word }
+  #expect(written == 0xff01)
+
+  // Without a REX byte register digit four is AH: the byte lane one of RAX.
+  var highByte = try #require(
+    x64MemoryModify([0x0f, 0xc0, 0x23], registers: [0: 0x1200]))
+  #expect(highByte.kind == .xadd && highByte.width == 1)
+  highByte.completeRead(0x30, flags: 2)
+  // The addend was lane one's 0x12: 0x30 + 0x12 is 0x42.
+  #expect(highByte.writeExit()?.data == 0x42)
+  var highWritten: UInt64 = 0
+  _ = highByte.finish { _, word in highWritten = word }
+  #expect(highWritten == 0x3000)
+
+  // CMPXCHG's write half is conditional on the device bytes, so it stays on
+  // the architectural escape path rather than decoding here.
+  #expect(x64MemoryModify([0x0f, 0xb1, 0x03], registers: [0: 1]) == nil)
+  #expect(x64MemoryModify([0x0f, 0xb0, 0x03], registers: [0: 1]) == nil)
+}
+
+private func x64String(
+  _ bytes: [UInt8], qualification: UInt64 = 0x42, length: UInt64? = nil,
+  address: UInt64 = 0xfeed_0000, longMode: Bool = true, defaultOperand16: Bool = false,
+  flags: UInt64 = 2, registers: [UInt64: UInt64] = [:], admitted: Bool = true
+) -> X64MMIOStringOperation? {
+  X64MMIOStringOperation(
+    qualification: qualification,
+    guestPhysicalAddress: address,
+    instructionLength: length ?? UInt64(bytes.count),
+    longMode: longMode,
+    defaultOperand16: defaultOperand16,
+    flags: flags,
+    readGPR: { registers[$0] ?? 0 },
+    fetch: { offset in
+      let index = Int(offset)
+      return index < bytes.count ? bytes[index] : nil
+    },
+    registered: { _, _ in admitted })
+}
+
+@Test func x64StringStosDecodesStoreIterationAndRepeatsExactly() throws {
+  // stos dword [rdi], eax without a repeat: one store exit carrying the
+  // accumulator's low four bytes.
+  let plain = try #require(x64String([0xab], registers: [0: 0xdead_beef, 7: 0x1000]))
+  #expect(plain.kind == .stos && plain.width == 4 && plain.write)
+  #expect(plain.instructionLength == 1)
+  let record = plain.writeExit()
+  #expect(record.write && record.data == 0xdead_beef)
+  #expect(record.registerIndex == x64MMIONoTargetRegister)
+  // Completing the store advances RDI by four and steps off the one-byte
+  // instruction. RCX is untouched without a repeat prefix.
+  var writes: [UInt64: UInt64] = [:]
+  let step = plain.completeWrite { index, word in writes[index] = word }
+  #expect(step == 1)
+  #expect(writes[7] == 0x1004 && writes[1] == nil)
+
+  // rep stos byte [rdi], al descending: DF is bit ten. The count decrements
+  // and the index walks backward; a nonzero remaining count keeps the
+  // program counter on the instruction.
+  let repeated = try #require(
+    x64String([0xf3, 0xaa], flags: 2 | 1 << 10, registers: [0: 0x41, 1: 3, 7: 0x2000]))
+  #expect(repeated.kind == .stos && repeated.width == 1)
+  #expect(repeated.instructionLength == 2)
+  var repeatWrites: [UInt64: UInt64] = [:]
+  let continueStep = repeated.completeWrite { index, word in repeatWrites[index] = word }
+  #expect(continueStep == 0)
+  #expect(repeatWrites[7] == 0x1fff && repeatWrites[1] == 2)
+
+  // The final iteration's count reaches zero and the repetition ends.
+  let final = try #require(
+    x64String([0xf3, 0xaa], registers: [0: 0x41, 1: 1, 7: 0x2000]))
+  #expect(final.completeWrite { _, _ in } == 2)
+}
+
+@Test func x64StringLodsComposesLoadWritebackAndIndexAdvance() throws {
+  // lods eax, [rsi] reads four bytes into EAX, zeroing the upper half of
+  // RAX, and advances RSI.
+  let load = try #require(
+    x64String([0xad], qualification: 0x41, registers: [0: 0xffff_ffff_0000_0000, 6: 0x3000]))
+  #expect(load.kind == .lods && load.width == 4 && !load.write)
+  #expect(!load.readExit().write)
+  var writes: [UInt64: UInt64] = [:]
+  let step = load.completeLoad(0x1234_5678, writeGPR: { index, word in writes[index] = word })
+  #expect(step == 1)
+  #expect(writes[0] == 0x1234_5678 && writes[6] == 0x3004)
+
+  // The byte form merges only the low lane; the word form the low sixteen
+  // bits through the operand-size prefix.
+  let byte = try #require(
+    x64String([0xac], qualification: 0x41, registers: [0: 0xff00, 6: 0x3000]))
+  #expect(byte.width == 1)
+  var byteWrites: [UInt64: UInt64] = [:]
+  _ = byte.completeLoad(0x42, writeGPR: { index, word in byteWrites[index] = word })
+  #expect(byteWrites[0] == 0xff42)
+
+  let word = try #require(
+    x64String([0x66, 0xad], qualification: 0x41, registers: [0: 0xffff_0000, 6: 0x3000]))
+  #expect(word.width == 2 && word.instructionLength == 2)
+  var wordWrites: [UInt64: UInt64] = [:]
+  _ = word.completeLoad(0x1234, writeGPR: { index, word in wordWrites[index] = word })
+  #expect(wordWrites[0] == 0xffff_1234)
+}
+
+@Test func x64StringScasPublishesComparisonFlagsAndRepeatTermination() throws {
+  // repe scas byte [rdi], al: memory equal to the accumulator sets ZF, so
+  // the equality repeat continues while the count remains.
+  let equal = try #require(
+    x64String([0xf3, 0xae], qualification: 0x41, registers: [0: 0x42, 1: 4, 7: 0x4000]))
+  #expect(equal.kind == .scas && equal.width == 1)
+  var writes: [UInt64: UInt64] = [:]
+  let completion = equal.completeCompare(0x42, flags: 2) { index, word in writes[index] = word }
+  // The zero flag is set and the repetition continues: the step is zero.
+  #expect(completion.flags & 0x40 != 0)
+  #expect(completion.step == 0)
+  #expect(writes[7] == 0x4001 && writes[1] == 3)
+
+  // repne scas with an equal comparison ends the repetition immediately.
+  let repne = try #require(
+    x64String([0xf2, 0xae], qualification: 0x41, registers: [0: 0x42, 1: 4, 7: 0x4000]))
+  let ended = repne.completeCompare(0x42, flags: 2) { _, _ in }
+  #expect(ended.step == 2)
+
+  // repne scas with an unequal comparison continues while the count lasts.
+  let unequal = repne.completeCompare(0x43, flags: 2) { _, _ in }
+  #expect(unequal.step == 0)
+}
+
+@Test func x64StringDecodingRefusesContradictoryEvidenceExactly() throws {
+  // LOCK with the plain string forms is architecturally undefined.
+  #expect(x64String([0xf0, 0xab]) == nil)
+  // REPNE has no meaning for STOS or LODS.
+  #expect(x64String([0xf2, 0xab]) == nil)
+  #expect(x64String([0xf2, 0xad], qualification: 0x41) == nil)
+  // Direction evidence is exact: STOS is a write, LODS and SCAS reads.
+  #expect(x64String([0xab], qualification: 0x41) == nil)
+  #expect(x64String([0xac], qualification: 0x42) == nil)
+  // MOV and CMPS are not string forms this representation covers.
+  #expect(x64String([0xa5]) == nil)
+  #expect(x64String([0xa7], qualification: 0x41) == nil)
+  // A zero repeat count contradicts the fault: no access would happen.
+  #expect(x64String([0xf3, 0xab], registers: [1: 0, 7: 0x1000]) == nil)
+  #expect(x64String([0xab], admitted: false) == nil)
+  // Exact length validation: trailing or missing bytes cannot decode.
+  #expect(x64String([0xab], length: 2) == nil)
+  #expect(x64String([0xf3], length: 1) == nil)
+}
