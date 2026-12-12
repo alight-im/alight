@@ -300,4 +300,163 @@ if (object_has_landing_pads VectorZero) 2>/dev/null; then
 fi
 object VectorZero "$here/KernelProfileFixture/VectorZero.swift"
 object KCore "$root"/Sources/KCore/*.swift
+
+# The same machine-code rules on the other two kernel targets. kcore is the
+# standard-library layer of every kernel image, so its objects are held to
+# each architecture's register discipline rather than to aarch64's alone: on
+# x86-64 no x87, MMX, SSE, AVX or mask register and nothing stored below the
+# stack pointer (a red zone would be overwritten by the frame the processor
+# pushes on an interrupt taken on the same stack), on rv64 no F, D or V
+# extension state under the integer calling convention. Both sections refuse
+# unwind tables exactly as the aarch64 section does.
+x64_object() { # module, extra swiftc arguments..., sources
+  module=$1; shift
+  nice -n 10 swiftc -wmo -parse-as-library -target x86_64-unknown-none-elf \
+    -enable-experimental-feature Embedded -enable-experimental-feature Extern \
+    -enable-experimental-feature RawLayout -enable-builtin-module \
+    -strict-memory-safety -strict-concurrency=complete \
+    -Osize -no-allocations -Xcc -mno-sse -Xcc -mno-sse2 -Xcc -mno-mmx -Xcc -mno-red-zone \
+    -Xcc -fcf-protection=full \
+    -Xfrontend -disable-stack-protector \
+    -module-name "$module" "$@" -c -o "$out/x64-$module.o" 2>"$out/x64-$module.object.log" \
+    || { cat "$out/x64-$module.object.log" >&2; exit 1; }
+  x64_object_is_general_only "$module"
+  x64_object_has_landing_pads "$module"
+}
+x64_object_is_general_only() { # module
+  module=$1
+  llvm-objdump -d --no-show-raw-insn "$out/x64-$module.o" \
+    | awk -F'\t' 'NF >= 3 { print $2 "\t" $3 }' | sed 's/<[^>]*>//g' \
+    | grep -E '%([xyz]mm[0-9]+|mm[0-7]|st(\([0-7]\))?|k[0-7])([ ,)}]|$)|[ ,]-0x[0-9a-f]+\(%rsp\)' \
+      >"$out/x64-$module.fp" || true
+  if [ -s "$out/x64-$module.fp" ]; then
+    head -n 20 "$out/x64-$module.fp" >&2
+    echo "$module uses floating-point or vector registers, or a red zone, for x86-64" >&2
+    exit 1
+  fi
+  if llvm-objdump -h "$out/x64-$module.o" | grep -E '\.eh_frame|\.gcc_except_table' >/dev/null; then
+    echo "$module was built with unwind tables for x86-64" >&2
+    exit 1
+  fi
+}
+# Section 25.2 (forward-edge integrity) on x86-64: with CET indirect-branch
+# tracking on in supervisor mode, a function reached by an indirect call or
+# jump faults unless its first instruction is `endbr64`.
+x64_object_has_landing_pads() { # module
+  module=$1
+  llvm-nm --defined-only --extern-only "$out/x64-$module.o" \
+    | awk '$2 == "T" || $2 == "W" { print $3 }' >"$out/x64-$module.global"
+  llvm-objdump -d --no-show-raw-insn "$out/x64-$module.o" | awk -F'\t' '
+    FILENAME != "-" { global[$0] = 1; next }
+    /^[0-9a-f]+ <.*>:$/ {
+      name = $0; sub(/^[0-9a-f]+ </, "", name); sub(/>:$/, "", name)
+      first = (name in global); next
+    }
+    first && NF >= 2 {
+      first = 0
+      instruction = $2 " " $3; gsub(/[ ]+/, " ", instruction); sub(/ $/, "", instruction)
+      if (instruction != "endbr64")
+        print name " " instruction
+    }' "$out/x64-$module.global" - >"$out/x64-$module.pads"
+  if [ ! -s "$out/x64-$module.global" ] || [ -s "$out/x64-$module.pads" ]; then
+    head -n 20 "$out/x64-$module.pads" >&2
+    echo "$module has functions without an indirect-branch landing pad for x86-64" >&2
+    exit 1
+  fi
+}
+# The x86-64 scans see what the restrictions prevent: scalar floating-point
+# arithmetic compiled without them names SSE registers, and a compile without
+# branch protection carries no landing pad.
+nice -n 10 swiftc -wmo -parse-as-library -target x86_64-unknown-none-elf \
+  -enable-experimental-feature Embedded -O -module-name X64FloatScale \
+  "$here/KernelProfileFixture/FloatScale.swift" -c -o "$out/x64-X64FloatScale.o" 2>"$out/x64-unrestricted.log" \
+  || { cat "$out/x64-unrestricted.log" >&2; exit 1; }
+if (x64_object_is_general_only X64FloatScale) 2>/dev/null; then
+  echo "vector registers in an unrestricted x86-64 object were not found" >&2
+  exit 1
+fi
+nice -n 10 swiftc -wmo -parse-as-library -target x86_64-unknown-none-elf \
+  -enable-experimental-feature Embedded -O -module-name X64VectorZero \
+  "$here/KernelProfileFixture/VectorZero.swift" -c -o "$out/x64-X64VectorZero.o" 2>>"$out/x64-unrestricted.log" \
+  || { cat "$out/x64-unrestricted.log" >&2; exit 1; }
+if (x64_object_has_landing_pads X64VectorZero) 2>/dev/null; then
+  echo "missing landing pads in an unprotected x86-64 object were not found" >&2
+  exit 1
+fi
+x64_object X64VectorZero "$here/KernelProfileFixture/VectorZero.swift"
+x64_object KCore "$root"/Sources/KCore/*.swift
+
+rv64_object() { # module, extra swiftc arguments..., sources
+  module=$1; shift
+  nice -n 10 swiftc -wmo -parse-as-library -target riscv64-none-none-eabi \
+    -enable-experimental-feature Embedded -enable-experimental-feature Extern \
+    -enable-experimental-feature RawLayout -enable-builtin-module \
+    -strict-memory-safety -strict-concurrency=complete \
+    -Osize -no-allocations -Xcc -march=rv64imac_zicsr_zicfilp1p0 -Xcc -mabi=lp64 \
+    -Xcc -menable-experimental-extensions -Xcc -fcf-protection=branch \
+    -Xcc -mcf-branch-label-scheme=unlabeled \
+    -Xllvm -enable-machine-outliner=never \
+    -Xfrontend -disable-stack-protector \
+    -module-name "$module" "$@" -c -o "$out/rv64-$module.o" 2>"$out/rv64-$module.object.log" \
+    || { cat "$out/rv64-$module.object.log" >&2; exit 1; }
+  rv64_object_is_general_only "$module"
+  rv64_object_has_landing_pads "$module"
+}
+rv64_object_is_general_only() { # module
+  module=$1
+  llvm-objdump -d --no-show-raw-insn "$out/rv64-$module.o" \
+    | awk -F'\t' 'NF >= 3 { print $2 "\t" $3 }' | sed 's/<[^>]*>//g' \
+    | grep -E '(^|[[:space:],(])(f[tsa][0-9]+|v[0-9]+)([ ,)]|$)|^(f[rs](csr|rm|flags)|vset[a-z]*)[[:space:]]' \
+      >"$out/rv64-$module.fp" || true
+  if [ -s "$out/rv64-$module.fp" ]; then
+    head -n 20 "$out/rv64-$module.fp" >&2
+    echo "$module uses floating-point or vector registers for rv64" >&2
+    exit 1
+  fi
+  if llvm-objdump -h "$out/rv64-$module.o" | grep -E '\.eh_frame|\.gcc_except_table' >/dev/null; then
+    echo "$module was built with unwind tables for rv64" >&2
+    exit 1
+  fi
+}
+# Section 25.2 (forward-edge integrity) on rv64: with Zicfilp landing-pad
+# enforcement on in S-mode, a function reached by an indirect call or jump
+# faults unless its first instruction is `lpad`. The machine outliner is off:
+# at -Osize it moves a whole small function, landing pad included, into an
+# outlined body and leaves the entry as a plain jump, which an indirect
+# caller cannot land on.
+rv64_object_has_landing_pads() { # module
+  module=$1
+  llvm-nm --defined-only --extern-only "$out/rv64-$module.o" \
+    | awk '$2 == "T" || $2 == "W" { print $3 }' >"$out/rv64-$module.global"
+  llvm-objdump -d --no-show-raw-insn "$out/rv64-$module.o" | awk -F'\t' '
+    FILENAME != "-" { global[$0] = 1; next }
+    /^[0-9a-f]+ <.*>:$/ {
+      name = $0; sub(/^[0-9a-f]+ </, "", name); sub(/>:$/, "", name)
+      first = (name in global); next
+    }
+    first && NF >= 2 {
+      first = 0
+      instruction = $2 " " $3; gsub(/[ ]+/, " ", instruction); sub(/ $/, "", instruction)
+      if (instruction !~ /^lpad /)
+        print name " " instruction
+    }' "$out/rv64-$module.global" - >"$out/rv64-$module.pads"
+  if [ ! -s "$out/rv64-$module.global" ] || [ -s "$out/rv64-$module.pads" ]; then
+    head -n 20 "$out/rv64-$module.pads" >&2
+    echo "$module has functions without an indirect-branch landing pad for rv64" >&2
+    exit 1
+  fi
+}
+# The rv64 landing-pad scan sees what the restriction prevents: the same
+# source compiled without branch protection carries no `lpad`.
+nice -n 10 swiftc -wmo -parse-as-library -target riscv64-none-none-eabi \
+  -enable-experimental-feature Embedded -O -module-name Rv64VectorZero \
+  -Xcc -march=rv64imac_zicsr -Xcc -mabi=lp64 \
+  "$here/KernelProfileFixture/VectorZero.swift" -c -o "$out/rv64-Rv64VectorZero.o" 2>"$out/rv64-unrestricted.log" \
+  || { cat "$out/rv64-unrestricted.log" >&2; exit 1; }
+if (rv64_object_has_landing_pads Rv64VectorZero) 2>/dev/null; then
+  echo "missing landing pads in an unprotected rv64 object were not found" >&2
+  exit 1
+fi
+rv64_object Rv64VectorZero "$here/KernelProfileFixture/VectorZero.swift"
+rv64_object KCore "$root"/Sources/KCore/*.swift
 echo "kernel profile holds"

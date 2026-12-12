@@ -20,31 +20,10 @@ public final class NetWorker {
   /// remains usable independently of the unconverted worker class.
   public typealias Binding = EndpointBinding
 
-  /// One outstanding asynchronous operation. `poll` returns true once the
-  /// operation completed — the worker drops it then. Completion posting is
-  /// inside the closure: the port ring types stay at the submission seam.
-  public struct Operation {
-    public var poll: (UInt64) -> Bool
-    /// Endpoint koid the operation belongs to — close cancellation keys
-    /// off it. nil for worker-internal operations.
-    public var endpoint: UInt64?
-    /// Completion target, when the operation serves a syscall — §2.4
-    /// Port.cancel(port, key) cancellation keys off these.
-    public var port: UInt64?, key: UInt64?
-    /// Invoked once when the endpoint object closes mid-flight: posts the
-    /// Cancelled completion §2.4 mandates. nil for uncancellable work.
-    public var cancel: (() -> Void)?
-    public init(
-      endpoint: UInt64? = nil, port: UInt64? = nil, key: UInt64? = nil,
-      cancel: (() -> Void)? = nil, poll: @escaping (UInt64) -> Bool
-    ) {
-      self.poll = poll
-      self.endpoint = endpoint
-      self.port = port
-      self.key = key
-      self.cancel = cancel
-    }
-  }
+  /// One outstanding asynchronous operation. The operation record lives in
+  /// the fixed table implementation; this alias keeps the established
+  /// worker-facing name at the submission seam.
+  public typealias Operation = WorkerOperation
 
   public let pump: NetPump
   /// nil until composition attaches one — loopback-only workers need none.
@@ -95,14 +74,32 @@ public final class NetWorker {
   /// shadows. Primary surface tuple claims remain in boundTuples.
   private let shadowPortClaimStore: EndpointShadowPortClaimStore
   private let shadowPortClaims: EndpointShadowPortClaimTable
-  /// Outstanding operations in submission order. FIFO polling is fair
-  /// across connections because every operation polls once per pass.
-  private var operations: [Operation] = []
-  /// §21.3 rule 2 state: which applications the network service barred from
-  /// this interface, and which endpoint objects each application owns.
-  var applicationPolicy = ApplicationPolicyState()
-  /// §27.3 endpoint-filter attachments, keyed by endpoint object.
-  var endpointFilters = EndpointFilterState()
+  /// Outstanding operations in submission order, in fixed owner memory
+  /// (decision NET-174). FIFO polling is fair across connections because
+  /// every operation polls once per pass. The hosted store may replace its
+  /// backing memory at a submission boundary; passes and cancellation walks
+  /// never allocate.
+  private let operationStore: OperationTableStore
+  /// §21.3 rule 2 state in fixed owner memory (decision NET-168): which
+  /// applications the network service barred from this interface, and which
+  /// endpoint objects each application owns. Endpoint geometry is exactly
+  /// endpoint admission; application geometry is explicit because denied
+  /// applications can remain recorded while holding no endpoint. The hosted
+  /// store only retains the measured words.
+  private let applicationPolicyStore: ApplicationPolicyStore
+  let applicationPolicy: ApplicationPolicyTable
+  /// Fixed simultaneous denied-or-endpoint-owning application geometry.
+  public let applicationPolicyCapacity: Int
+  /// §27.3 endpoint-filter attachments in fixed owner memory (decision
+  /// NET-170). Exact hook-token lookup never scans unrelated attachments;
+  /// per-endpoint chains remain in attachment order inside the measured
+  /// slots. The hosted store only retains that memory.
+  private let endpointFilterAttachmentStore: EndpointFilterAttachmentStore
+  let endpointFilterAttachments: EndpointFilterAttachmentTable
+  /// Fixed simultaneous endpoint-filter attachment geometry.
+  public let endpointFilterCapacity: Int
+  /// Packets endpoint filters have dropped on this worker.
+  var endpointFilterDropCount: UInt64 = 0
   /// Endpoint-independent closing streams in fixed owner memory (decision
   /// NET-149): each orphan's Linger deadline and the application it is
   /// attributed to, so a denial also silences drains that outlived their
@@ -133,21 +130,26 @@ public final class NetWorker {
   /// Worker-local one-shot direct datagram registration tokens. Wrapped
   /// zero is skipped; per-mailbox duplicate validation remains authoritative.
   private var nextDirectDatagramToken: UInt64 = 1
-  private var initialSequenceSecret: [UInt8]?
+  private var initialSequenceSecret = InitialSequenceSecret()
   /// Composition-owned Fast Open server key rotation. The authority reads
   /// this closure on every issue/validation so rotation never requires
   /// listener reconstruction. nil disables passive Fast Open even when an
   /// endpoint enables the option.
   private let fastOpenKeys: (() -> TcpFastOpenCookieAuthority.Keys)?
   private let fastOpenCookieLifetime: UInt64
-  /// Active tunnel endpoint objects in fixed owner memory and the
-  /// longest-prefix table selecting traffic into them (decision NET-167).
-  /// Routes are worker-generation state: a driver epoch change discards
-  /// them with every other binding of the old interface. The hosted store
-  /// only retains the fixed object memory.
+  /// Active tunnel endpoint objects in fixed owner memory (decision
+  /// NET-167) and the longest-prefix table selecting traffic into them in
+  /// fixed owner memory beside them (decision NET-169). Routes are
+  /// worker-generation state: a driver epoch change discards them with
+  /// every other binding of the old interface. The hosted stores only
+  /// retain the measured words.
   private let tunnelObjectStore: TunnelObjectStore
   private let tunnelObjects: TunnelObjectTable
-  var tunnelRoutes = NetworkTunnelTable()
+  private let tunnelRouteStore: TunnelRouteStore
+  let tunnelRoutes: TunnelRouteTable
+  /// Fixed simultaneous tunnel-route and per-tunnel route geometry.
+  public let tunnelRouteCapacity: Int
+  public let tunnelRouteLimitPerTunnel: Int
   /// Valid addresses composition has assigned to this interface generation.
   /// They are the only source inventory a wildcard or unbound endpoint may
   /// use; the network service updates them whenever address policy changes.
@@ -156,21 +158,17 @@ public final class NetWorker {
   private let interfaceAddressStore: InterfaceAddressStore
   private let interfaceAddresses: InterfaceAddressList
 
-  /// One attached packet filter. The handler is the probe dispatcher or a
-  /// composition test double; this layer never executes unverified native
-  /// code itself. Order is attachment order, which is the network service's
-  /// rule ordering for this interface generation.
-  private struct PacketFilterAttachment {
-    let token: UInt64
-    let direction: PacketFilterDirection
-    let handler: (PacketFilterContext) -> PacketFilterVerdict
-  }
+  /// §27.3 packet-filter attachments in fixed owner memory (decision
+  /// NET-171). Exact hook-token lookup never scans unrelated attachments;
+  /// evaluation remains in attachment order inside the measured slots. The
+  /// hosted store only retains that memory.
+  private let packetFilterAttachmentStore: PacketFilterAttachmentStore
+  let packetFilterAttachments: PacketFilterAttachmentTable
   /// Owner-fixed bound on simultaneous attachments per worker generation.
   /// The bound keeps hook-chain memory and worst-case chain iteration fixed
   /// kernel facts; the signed probe's own instruction budget is enforced by
   /// tarwin-probe before the handler ever runs here.
   public static let packetFilterLimit = 64
-  private var packetFilters: [PacketFilterAttachment] = []
   private var ingressPacketFilterCount = 0
   var egressPacketFilterCount = 0
   /// Composition consumer for mark metadata. The worker invokes it once for
@@ -201,7 +199,15 @@ public final class NetWorker {
     interfaceAddressLimit: Int = InterfaceAddressList.limitBound,
     endpointLimit requestedEndpointLimit: Int? = nil,
     pingCapacity: Int = 64, pacingFlowCapacity: Int = 1024,
-    membershipGroupCapacity: Int = 1024, membershipSourceCapacity: Int = 1024
+    membershipGroupCapacity: Int = 1024, membershipSourceCapacity: Int = 1024,
+    applicationPolicyCapacity requestedApplicationPolicyCapacity: Int? = nil,
+    endpointFilterCapacity requestedEndpointFilterCapacity: Int? = nil,
+    driverQueueCapacity requestedDriverQueueCapacity: Int? = nil,
+    streamSourceCapacity requestedStreamSourceCapacity: Int? = nil,
+    referencedTransmitCapacity requestedReferencedTransmitCapacity: Int? = nil,
+    tunnelRouteCapacity requestedTunnelRouteCapacity: Int? = nil,
+    tunnelRouteLimitPerTunnel requestedTunnelRouteLimitPerTunnel: Int? = nil,
+    tunnelRouteMemoSlots: Int = 1024
   ) {
     // Invariant: the fixed composition capacities below are positive and far
     // under their tables' arithmetic bounds, so their measured storage formats.
@@ -211,9 +217,38 @@ public final class NetWorker {
     self.closingStreamStore = closingStreamStore
     closingStreams = closingStreamStore.table
     let endpointLimit = requestedEndpointLimit ?? max(1024, capacity * 4)
+    precondition(endpointLimit > 0 && endpointLimit <= Int.max / 2)
+    let applicationPolicyCapacity = requestedApplicationPolicyCapacity ?? endpointLimit
+    self.applicationPolicyCapacity = applicationPolicyCapacity
+    guard let applicationPolicyStore = ApplicationPolicyStore(
+      endpoints: endpointLimit, applications: applicationPolicyCapacity)
+    else { preconditionFailure("application-policy memory does not format") }
+    self.applicationPolicyStore = applicationPolicyStore
+    applicationPolicy = applicationPolicyStore.table
+    let tunnelRouteCapacity = requestedTunnelRouteCapacity ?? endpointLimit
+    self.tunnelRouteCapacity = tunnelRouteCapacity
+    // Omission chooses the ordinary 64-route policy where global memory can
+    // hold it and otherwise the largest policy that memory can represent.
+    // An explicit limit outside global memory is a composition error rather
+    // than a geometry the table can never satisfy.
+    let tunnelRouteLimitPerTunnel =
+      requestedTunnelRouteLimitPerTunnel ?? min(64, tunnelRouteCapacity)
+    precondition(
+      tunnelRouteLimitPerTunnel >= 1 && tunnelRouteLimitPerTunnel <= tunnelRouteCapacity,
+      "per-tunnel route limit does not fit route memory")
+    self.tunnelRouteLimitPerTunnel = tunnelRouteLimitPerTunnel
+    // The empty selection has no keyed work. Its first tunnel activation
+    // draws the live key exactly where the growing form constructed its
+    // first table, preserving entropy ordering for every other consumer.
+    guard let tunnelRouteStore = TunnelRouteStore(
+      routes: tunnelRouteCapacity, tunnels: endpointLimit,
+      routeLimitPerTunnel: tunnelRouteLimitPerTunnel, memoSlots: tunnelRouteMemoSlots,
+      key: (0, 0))
+    else { preconditionFailure("tunnel-route memory does not format") }
+    self.tunnelRouteStore = tunnelRouteStore
+    tunnelRoutes = tunnelRouteStore.table
     // One dual-stack listening endpoint owns both its primary listener and
     // its IPv4 shadow, so pump listener geometry is twice endpoint admission.
-    precondition(endpointLimit > 0 && endpointLimit <= Int.max / 2)
     let listenerCapacity = endpointLimit * 2
     let (sessionCapacity, sessionCapacityOverflow) = endpointLimit.addingReportingOverflow(capacity)
     precondition(!sessionCapacityOverflow)
@@ -222,6 +257,56 @@ public final class NetWorker {
     self.endpointBindingStore = endpointBindingStore
     endpoints = endpointBindingStore.table
     self.endpointLimit = endpointLimit
+    // The hosted operation owner starts at the same small generation the
+    // other growing array-form tables use. It doubles at a submission
+    // boundary when peer pressure exceeds that generation; the operation
+    // mechanism itself remains fixed-memory for kernel composition.
+    guard let operationStore = OperationTableStore(capacity: 16)
+    else { preconditionFailure("operation memory does not format") }
+    self.operationStore = operationStore
+    let endpointFilterCapacity = requestedEndpointFilterCapacity ?? endpointLimit
+    precondition(endpointFilterCapacity > 0)
+    self.endpointFilterCapacity = endpointFilterCapacity
+    guard let endpointFilterAttachmentStore = EndpointFilterAttachmentStore(
+      attachments: endpointFilterCapacity, endpoints: endpointLimit)
+    else { preconditionFailure("endpoint-filter memory does not format") }
+    self.endpointFilterAttachmentStore = endpointFilterAttachmentStore
+    endpointFilterAttachments = endpointFilterAttachmentStore.table
+    let defaultDriverQueueDepth = capacity.multipliedReportingOverflow(by: 4)
+    precondition(!defaultDriverQueueDepth.overflow)
+    let driverQueueCapacity =
+      requestedDriverQueueCapacity ?? max(1024, defaultDriverQueueDepth.partialValue)
+    precondition(driverQueueCapacity > 0)
+    self.driverQueueCapacity = driverQueueCapacity
+    guard let driverQueueStore = NetEgressQueueStore(capacity: driverQueueCapacity)
+    else { preconditionFailure("driver-queue memory does not format") }
+    self.driverQueueStore = driverQueueStore
+    driverQueue = driverQueueStore.queue
+    let defaultStreamSourceCapacity = capacity.multipliedReportingOverflow(by: 4)
+    precondition(!defaultStreamSourceCapacity.overflow)
+    let streamSourceCapacity =
+      requestedStreamSourceCapacity ?? max(1024, defaultStreamSourceCapacity.partialValue)
+    precondition(streamSourceCapacity > 0)
+    self.streamSourceCapacity = streamSourceCapacity
+    guard let streamSourceStore = StreamSourceStore(capacity: streamSourceCapacity)
+    else { preconditionFailure("stream-source memory does not format") }
+    self.streamSourceStore = streamSourceStore
+    streamSources = streamSourceStore.table
+    let defaultReferencedTransmitCapacity = capacity.multipliedReportingOverflow(by: 4)
+    precondition(!defaultReferencedTransmitCapacity.overflow)
+    let referencedTransmitCapacity =
+      requestedReferencedTransmitCapacity ?? max(1024, defaultReferencedTransmitCapacity.partialValue)
+    precondition(referencedTransmitCapacity > 0)
+    self.referencedTransmitCapacity = referencedTransmitCapacity
+    guard let referencedTransmitStore = ReferencedTransmitStore(capacity: referencedTransmitCapacity)
+    else { preconditionFailure("referenced-transmit memory does not format") }
+    self.referencedTransmitStore = referencedTransmitStore
+    referencedTransmitTable = referencedTransmitStore.table
+    guard let packetFilterAttachmentStore = PacketFilterAttachmentStore(
+      attachments: Self.packetFilterLimit)
+    else { preconditionFailure("packet-filter memory does not format") }
+    self.packetFilterAttachmentStore = packetFilterAttachmentStore
+    packetFilterAttachments = packetFilterAttachmentStore.table
     guard let endpointReverseStore = EndpointReverseStore(endpointLimit: endpointLimit)
     else { preconditionFailure("endpoint reverse memory does not format") }
     self.endpointReverseStore = endpointReverseStore
@@ -346,7 +431,11 @@ public final class NetWorker {
     bridge: NetTxBridge? = nil, entropy: @escaping () -> (UInt32, UInt32?),
     fastOpenKeys: (() -> TcpFastOpenCookieAuthority.Keys)? = nil,
     fastOpenCookieLifetime: UInt64 = 900_000_000_000,
-    endpointLimit: Int? = nil
+    endpointLimit: Int? = nil, applicationPolicyCapacity: Int? = nil,
+    endpointFilterCapacity: Int? = nil, driverQueueCapacity: Int? = nil,
+    streamSourceCapacity: Int? = nil, referencedTransmitCapacity: Int? = nil,
+    tunnelRouteCapacity: Int? = nil, tunnelRouteLimitPerTunnel: Int? = nil,
+    tunnelRouteMemoSlots: Int = 1024
   ) {
     // IPv4 total length and the non-jumbogram IPv6 wire format used by this
     // stack both cap packets at 65535 bytes; a larger link MTU is not a
@@ -363,7 +452,15 @@ public final class NetWorker {
       fastOpenKeys: fastOpenKeys, fastOpenCookieLifetime: fastOpenCookieLifetime,
       rssIngress: steering, loopback: registration.kind == .loopback,
       linkMtu: linkMtu, interfaceOffloads: registration.offloads,
-      interfaceAddressLimit: registration.addressLimit, endpointLimit: endpointLimit)
+      interfaceAddressLimit: registration.addressLimit, endpointLimit: endpointLimit,
+      applicationPolicyCapacity: applicationPolicyCapacity,
+      endpointFilterCapacity: endpointFilterCapacity,
+      driverQueueCapacity: driverQueueCapacity,
+      streamSourceCapacity: streamSourceCapacity,
+      referencedTransmitCapacity: referencedTransmitCapacity,
+      tunnelRouteCapacity: tunnelRouteCapacity,
+      tunnelRouteLimitPerTunnel: tunnelRouteLimitPerTunnel,
+      tunnelRouteMemoSlots: tunnelRouteMemoSlots)
     // A NetInterface's own fixed list enforces the same limit as it is
     // mutated, so this initial replacement cannot fail.
     _ = updateInterfaceAddresses(registration.addresses)
@@ -393,7 +490,7 @@ public final class NetWorker {
   /// Attach one packet filter to this worker generation. `hookToken` is the
   /// exact nonzero hook-point identity the probe attachment machinery signs
   /// and resolves; tokens are unique across both directions so a detached
-  /// hook cannot be confused with another attachment. Array order is
+  /// hook cannot be confused with another attachment. Attachment order is
   /// evaluation order. False refuses a zero/duplicate token or the fixed
   /// attachment bound without changing the chain.
   @discardableResult
@@ -401,11 +498,9 @@ public final class NetWorker {
     hookToken: UInt64, direction: PacketFilterDirection,
     handler: @escaping (PacketFilterContext) -> PacketFilterVerdict
   ) -> Bool {
-    guard hookToken != 0, packetFilters.count < Self.packetFilterLimit,
-      !packetFilters.contains(where: { $0.token == hookToken })
+    guard packetFilterAttachments.insert(
+      token: hookToken, direction: direction, handler: handler)
     else { return false }
-    packetFilters.append(PacketFilterAttachment(
-      token: hookToken, direction: direction, handler: handler))
     switch direction {
     case .ingress: ingressPacketFilterCount += 1
     case .egress: egressPacketFilterCount += 1
@@ -418,9 +513,8 @@ public final class NetWorker {
   /// itself performs detach, no handler can be executing concurrently here.
   @discardableResult
   public func detachPacketFilter(hookToken: UInt64) -> Bool {
-    guard let index = packetFilters.firstIndex(where: { $0.token == hookToken })
+    guard let attachment = packetFilterAttachments.remove(token: hookToken)
     else { return false }
-    let attachment = packetFilters.remove(at: index)
     switch attachment.direction {
     case .ingress: ingressPacketFilterCount -= 1
     case .egress: egressPacketFilterCount -= 1
@@ -460,20 +554,25 @@ public final class NetWorker {
       let context = PacketFilterContext(
         interface: interface, direction: direction, bytes: view,
         transportProtocol: facts.transportProtocol, flow: flow ?? facts.flow)
-      for attachment in packetFilters where attachment.direction == direction {
+      var outcome = PacketFilterOutcome.pass(mark: 0)
+      packetFilterAttachments.forEach { attachment in
+        guard attachment.direction == direction else { return true }
         switch attachment.handler(context) {
         case .pass:
-          continue
+          return true
         case .drop:
-          return .drop
+          outcome = .drop
+          return false
         case .redirect(let endpoint):
-          return .redirect(endpoint)
+          outcome = .redirect(endpoint)
+          return false
         case .mark(let mark):
           packetMarkSink?(context, mark)
-          return .pass(mark: mark)
+          outcome = .pass(mark: mark)
+          return false
         }
       }
-      return .pass(mark: 0)
+      return outcome
     }
   }
 
@@ -515,7 +614,7 @@ public final class NetWorker {
     guard tunnelObjects.withTunnel(koid, { $0.canEnqueueAll(batch) }) == true else { return .backpressure }
     // Room is settled first, so a retried publication never runs the
     // endpoint's filters twice over the same packet.
-    let filtered = endpointFilters.chains[koid] != nil
+    let filtered = endpointFilterAttachments.count(for: koid) != 0
     for packet in batch {
       if filtered, !endpointFilterAdmits(koid, packet.bytes, flow: packet.flow) { continue }
       let segmentedExpansion = batch.count > 1
@@ -831,7 +930,10 @@ public final class NetWorker {
     guard endpoints[koid] == nil, endpoints.canInsert(koid),
       endpoints.set(.unbound, for: koid)
     else { return false }
-    applicationPolicy.attribute(koid, to: application)
+    guard applicationPolicy.attribute(koid, to: application) else {
+      endpoints[koid] = nil
+      return false
+    }
     if background { mutateEndpointLocalState(koid) { $0.background = true } }
     endpointMetadata[koid] = EndpointMetadata(
       family: family, proto: proto, dualStack: family == 1 && proto <= 1 && dualStack)
@@ -931,9 +1033,10 @@ public final class NetWorker {
       return .invalidTuple
     }
     if tunnelObjects.isEmpty {
-      // No tunnel, so no route: key the selection index afresh.
+      // No tunnel, so no route: key the selection index afresh without
+      // replacing its fixed memory.
       func word() -> UInt64 { UInt64(entropy().0) << 32 | UInt64(entropy().0) }
-      tunnelRoutes = NetworkTunnelTable(key: (word(), word()))
+      precondition(tunnelRoutes.rekey(key: (word(), word())))
     }
     endpoints[koid] = .tunnel
     guard tunnelObjects.insert(koid, tunnel) else {
@@ -945,8 +1048,10 @@ public final class NetWorker {
   }
 
   /// Atomically replace the destination-prefix set this tunnel captures.
-  /// False is typed as invalidTuple because no route mutation is partial:
-  /// either the complete policy generation installed or the old one stayed.
+  /// No route mutation is partial: either the complete policy generation
+  /// installed or the old one stayed. invalidTuple is malformed policy
+  /// (including more routes than one tunnel may hold or a conflicting
+  /// prefix); tableFull is fixed worker route-memory exhaustion.
   @discardableResult
   public func configureTunnel(
     koid: UInt64, routes: [NetworkTunnelRoute], entitlements: UInt64
@@ -954,7 +1059,12 @@ public final class NetWorker {
     guard !applicationPolicy.refuses(koid) else { return .denied }
     guard entitlements & Self.networkVpn != 0 else { return .denied }
     guard case .tunnel? = endpoints[koid], tunnelObjects.contains(koid) else { return .wrongState }
-    return tunnelRoutes.replace(tunnel: koid, routes: routes) ? nil : .invalidTuple
+    let plain = routes.map(\.route)
+    switch plain.withUnsafeBufferPointer({ tunnelRoutes.replace(tunnel: koid, routes: $0) }) {
+    case .replaced: return nil
+    case .refused: return .invalidTuple
+    case .full: return .tableFull
+    }
   }
 
   /// Withdraw all of a tunnel's routes without destroying its queued
@@ -1132,29 +1242,17 @@ public final class NetWorker {
 
   /// Complete every in-flight operation of one endpoint object Cancelled.
   private func cancelOperations(endpoint koid: UInt64) {
-    var remaining: [Operation] = []
-    for operation in operations {
-      if operation.endpoint == koid {
-        operation.cancel?()
-      } else {
-        remaining.append(operation)
-      }
-    }
-    operations = remaining
+    operationStore.table.cancel { $0.endpoint == koid }
   }
 
-  /// Complete the in-flight operations of a set of endpoint objects
-  /// Cancelled in one pass over the operation list.
-  func cancelOperations(endpoints owned: Set<UInt64>) {
-    var remaining: [Operation] = []
-    for operation in operations {
-      if let endpoint = operation.endpoint, owned.contains(endpoint) {
-        operation.cancel?()
-      } else {
-        remaining.append(operation)
-      }
+  /// Complete the in-flight operations of every endpoint attributed to one
+  /// application Cancelled in one pass over the operation list. Attribution
+  /// lookup is exact, so denial cost does not grow with unrelated endpoints.
+  func cancelOperations(application: UInt64) {
+    operationStore.table.cancel { operation in
+      guard let endpoint = operation.endpoint else { return false }
+      return applicationPolicy.application(of: endpoint) == application
     }
-    operations = remaining
   }
 
   private func trackClosing(_ connection: UInt64, deadline: UInt64, application: UInt64) {
@@ -1244,18 +1342,7 @@ public final class NetWorker {
   /// matching is exact on both fields.
   @discardableResult
   public func cancelOperations(port: UInt64, key: UInt64) -> Int {
-    var remaining: [Operation] = []
-    var cancelled = 0
-    for operation in operations {
-      if operation.port == port, operation.key == key {
-        cancelled += 1
-        operation.cancel?()
-      } else {
-        remaining.append(operation)
-      }
-    }
-    operations = remaining
-    return cancelled
+    operationStore.table.cancel { $0.port == port && $0.key == key }
   }
 
   /// Current binding of one endpoint object.
@@ -1294,8 +1381,7 @@ public final class NetWorker {
     if let listener {
       // An accepted stream belongs to the application that listened.
       if let application = applicationPolicy.application(of: listener) {
-        applicationPolicy.forget(koid)
-        applicationPolicy.attribute(koid, to: application)
+        _ = applicationPolicy.attribute(koid, to: application)
       }
       // It was established, and has been sending, under the listener's
       // QoS (§21.5); the accepted object continues it (decision NET-044).
@@ -1317,7 +1403,7 @@ public final class NetWorker {
   /// Submit one asynchronous operation. Polled once per pass in FIFO
   /// order until its closure reports completion.
   public func submit(_ operation: Operation) {
-    operations.append(operation)
+    operationStore.submit(operation)
   }
 
   /// Queue one ingress wire frame — RX-ring delivery or loopback
@@ -1417,17 +1503,21 @@ public final class NetWorker {
     }
   }
 
-  /// Frames the most recent pass published for the driver. Composition
-  /// drains these onto TX rings after the pass; tests inspect them.
-  /// NetEgress keeps pacing attribution so a real bridge drain honors
-  /// departure times — when a bridge is attached, publish goes through it
-  /// instead and this stays empty.
-  private(set) var driverQueue: [NetEgress] = []
+  /// Frames published for the driver in fixed owner memory (decision
+  /// NET-173). Composition drains these onto TX rings after the pass;
+  /// tests inspect them. NetEgress keeps pacing attribution so a real
+  /// bridge drain honors departure times — when a bridge is attached,
+  /// publish goes through it instead and this stays empty.
+  private let driverQueueStore: NetEgressQueueStore
+  private let driverQueue: NetEgressQueue
+  /// Fixed simultaneous driver-publication geometry when no TX bridge is
+  /// attached. A full queue is transmit backpressure.
+  public let driverQueueCapacity: Int
 
   /// Take the driver-bound frames published since the last drain.
   public func drainDriver() -> [NetEgress] {
-    let out = driverQueue
-    driverQueue = []
+    var out: [NetEgress] = []
+    while let egress = driverQueue.dequeue() { out.append(egress) }
     return out
   }
 
@@ -1474,41 +1564,42 @@ public final class NetWorker {
   }
 
   /// Logical scatter lists for referenced transmits outstanding in the
-  /// bridge. Keys are grouped transmit pin tokens, never queue pins. The
-  /// independent class box is intentional: bridge completion closures may
+  /// bridge, keyed by grouped transmit pin tokens in fixed owner memory.
+  /// The independent store is intentional: bridge completion closures may
   /// retain it without retaining the worker that owns the bridge.
-  private struct ReferencedTransmit {
-    let vectors: [NetDmaVector]
-    /// The contiguous transport-plus-IP header: the only part of a
-    /// zero-copy packet the worker itself materialized. Link resolution
-    /// reads its addresses from here while the DMA vectors carry the wire.
-    let packet: [UInt8]
-  }
-  private final class ReferencedTransmitVectors {
-    var lists: [UInt64: ReferencedTransmit] = [:]
-  }
-  private let referencedTransmitVectorLists = ReferencedTransmitVectors()
+  private let referencedTransmitStore: ReferencedTransmitStore
+  private let referencedTransmitTable: ReferencedTransmitTable
+  /// Fixed simultaneous referenced-transmit metadata geometry.
+  public let referencedTransmitCapacity: Int
 
   public func referencedTransmitVectors(pin: UInt64) -> [NetDmaVector]? {
-    referencedTransmitVectorLists.lists[pin]?.vectors
+    referencedTransmitTable.record(pin)?.vectors
   }
   public func referencedTransmitPacket(pin: UInt64) -> [UInt8]? {
-    referencedTransmitVectorLists.lists[pin]?.packet
+    referencedTransmitTable.record(pin)?.packet
   }
-  func registerReferencedTransmit(pin: UInt64, vectors: [NetDmaVector], packet: [UInt8]) {
-    referencedTransmitVectorLists.lists[pin] = ReferencedTransmit(
-      vectors: vectors, packet: packet)
+  /// Register one pin's metadata. False means fixed registry memory is full
+  /// or the pin is invalid/duplicate; ownership of the pin stays with the
+  /// caller exactly as a publication refusal does.
+  func registerReferencedTransmit(pin: UInt64, vectors: [NetDmaVector], packet: [UInt8]) -> Bool {
+    referencedTransmitTable.insert(
+      pin: pin, record: ReferencedTransmit(vectors: vectors, packet: packet))
   }
   /// Removes one registered list without retaining the worker.
   func referencedTransmitForgetter() -> (UInt64) -> Void {
-    let lists = referencedTransmitVectorLists
-    return { lists.lists[$0] = nil }
+    let store = referencedTransmitStore
+    return { _ = store.table.remove($0) }
   }
 
-  /// Pinned sources of stream sends in progress, by token (§21.2), and the
-  /// sink their connections report finished sources to.
-  var streamSources: [UInt64: StreamSendSource] = [:]
-  var streamSourceConnections: [UInt64: UInt64] = [:]
+  /// Pinned sources of stream sends in progress, by token (§21.2), in
+  /// fixed owner memory. A full registry is one reason referenced sending
+  /// is unavailable and the caller uses the copying path; it is never an
+  /// error for the stream. The sink is where connections report finished
+  /// sources.
+  private let streamSourceStore: StreamSourceStore
+  let streamSources: StreamSourceTable
+  /// Fixed simultaneous pinned-source geometry.
+  public let streamSourceCapacity: Int
   let streamReferenceSink = TcpReferenceSink()
   var nextStreamSource: UInt64 = 0
   /// Smallest span a stream send transmits by reference. Below it the copy
@@ -1760,30 +1851,7 @@ public final class NetWorker {
   /// RFC 9293 section 3.4.1: a four-microsecond clock plus a keyed PRF
   /// of the connection tuple. The secret is private to this worker.
   private func initialSequence(for path: TcpPath, at now: UInt64) -> UInt32 {
-    let secret: [UInt8]
-    if let existing = initialSequenceSecret {
-      secret = existing
-    } else {
-      var generated: [UInt8] = []
-      for _ in 0..<4 {
-        let draw = entropy().0
-        generated += [
-          UInt8(truncatingIfNeeded: draw >> 24), UInt8(truncatingIfNeeded: draw >> 16),
-          UInt8(truncatingIfNeeded: draw >> 8), UInt8(truncatingIfNeeded: draw),
-        ]
-      }
-      initialSequenceSecret = generated
-      secret = generated
-    }
-    let tuple = path.local + [
-      UInt8(truncatingIfNeeded: path.localPort >> 8), UInt8(truncatingIfNeeded: path.localPort),
-    ] + path.remote + [
-      UInt8(truncatingIfNeeded: path.remotePort >> 8), UInt8(truncatingIfNeeded: path.remotePort),
-    ]
-    let digest = hmacSha256(key: secret, message: tuple)
-    let offset = UInt32(digest[0]) << 24 | UInt32(digest[1]) << 16
-      | UInt32(digest[2]) << 8 | UInt32(digest[3])
-    return UInt32(truncatingIfNeeded: now / 4_000) &+ offset
+    computeInitialSequence(secret: &initialSequenceSecret, for: path, at: now, entropy: entropy)
   }
 
   /// endpointConnect initiation: create the outbound connection and start
@@ -2653,7 +2721,9 @@ public final class NetWorker {
     // A referenced scatter train cannot be handed to the tunnel ring as one
     // inner packet without copying, so the endpoint call must fall back to
     // the ordinary contiguous send path, which then captures it fail-closed.
-    if tunnelRoutes.tunnel(family: route.family, destination: destination) != nil {
+    if let tunnelDestination = NetAddress(destination), tunnelDestination.family == route.family,
+      tunnelRoutes.tunnel(for: tunnelDestination) != nil
+    {
       return .unavailable
     }
     let payloadSum: UInt32?
@@ -2698,16 +2768,20 @@ public final class NetWorker {
       offset: scatter.listOffset, bytes: UInt32(frameBytes), notBefore: schedule.notBefore,
       background: endpointLocalState(koid).background, offloads: pump.udpChecksumOffload ? 1 : 0, segmentSize: 0,
       scatterVectors: UInt32(scatter.vectors.count))
-    registerReferencedTransmit(pin: scatter.token, vectors: scatter.vectors, packet: header)
-    let vectorLists = referencedTransmitVectorLists
+    guard registerReferencedTransmit(pin: scatter.token, vectors: scatter.vectors, packet: header)
+    else {
+      releasePin(scatter.token)
+      return .unavailable
+    }
+    let forget = referencedTransmitForgetter()
     let published = bridge.publishReferenced(packet, pin: scatter.token) { token, disposition in
-      vectorLists.lists[token] = nil
+      forget(token)
       releasePin(token)
       completion(disposition)
     }
     mailbox.noteSent(bytes: payloadBytes)
     guard published else {
-      referencedTransmitVectorLists.lists[scatter.token] = nil
+      forget(scatter.token)
       releasePin(scatter.token)
       return .dropped
     }
@@ -3524,17 +3598,12 @@ public final class NetWorker {
     drainStreamReleases()
     serviceClosingStreams(at: now)
 
-    // 3. operations: poll each once; drop the completed.
-    var remaining: [Operation] = []
-    for operation in operations {
-      // Receives consume readable bytes, accepts consume promotions and
-      // connect completion observes a state transition. Even when this poll
-      // remains pending, recomputing that one endpoint is cheaper than
-      // proving which operation kind could not have changed readiness.
-      if let endpoint = operation.endpoint { markSignalDirty(endpoint) }
-      if !operation.poll(now) { remaining.append(operation) }
-    }
-    operations = remaining
+    // 3. operations: poll each once; drop the completed. Receives consume
+    // readable bytes, accepts consume promotions and connect completion
+    // observes a state transition. Even when a poll remains pending,
+    // recomputing that one endpoint is cheaper than proving which operation
+    // kind could not have changed readiness.
+    operationStore.table.service(at: now) { markSignalDirty($0) }
 
     // 4. loopback: first retire every due frame from the interface's fair
     //    transmit queue into reinjection, then reinject inside the same
@@ -3637,7 +3706,7 @@ public final class NetWorker {
     if let range = original.payloadReference {
       // A segment naming a source the stream already gave up has nowhere to
       // read from. It is consumed: the connection is past needing it.
-      guard let source = streamSources[range.source] else { return true }
+      guard let source = streamSources.source(range.source) else { return true }
       if let outcome = publishReferencedStream(original, range, source) { return outcome }
       // Unreadable memory is refused like a full queue; the connection's
       // retransmission limit then ends it.
@@ -3665,7 +3734,7 @@ public final class NetWorker {
     // path, including loopback reinjection. A selected packet never leaks
     // onto the interface because the tunnel queue is full or the endpoint
     // is mid-teardown: publication failure is transport backpressure/loss.
-    if let koid = tunnelRoutes.tunnel(forPacket: egress.bytes) {
+    if let koid = egress.bytes.withPacketBytes({ tunnelRoutes.tunnel(forPacket: $0) }) {
       return captureInTunnel(egress, koid: koid, checksumSeed: checksumSeed) == .captured
     }
     // Checksum-offload marking uses the same egress-path provenance as
@@ -3708,7 +3777,6 @@ public final class NetWorker {
       return bridge.publish(egress, offloads: offloads, segmentSize: segmentSize)
     }
     if let bridge { return bridge.publish(egress, offloads: offloads, segmentSize: segmentSize) }
-    driverQueue.append(egress)
-    return true
+    return driverQueue.enqueue(egress)
   }
 }

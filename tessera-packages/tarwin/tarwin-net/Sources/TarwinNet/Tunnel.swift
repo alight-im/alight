@@ -167,6 +167,25 @@ public struct TunnelRouteTable {
     self.memoAt = memoAt
   }
 
+  /// Key an empty table afresh, invalidating every selection memo with it.
+  /// False when any tunnel owner or route remains. Rekeying is fixed-memory
+  /// renewal of the same table: because it is empty, formatting the route
+  /// index region again cannot drop a live route.
+  @discardableResult
+  public func rekey(key: (UInt64, UInt64)) -> Bool {
+    guard owners.count == 0, flows.count == 0 else { return false }
+    let slots = routeCapacity + routeLimitPerTunnel
+    guard let flowWords = FlowTable.storageWords(capacity: slots),
+      entriesAt - Self.flowsAt >= flowWords,
+      FlowTable(
+        formatting: UnsafeMutableBufferPointer(rebasing: words[Self.flowsAt..<entriesAt]),
+        capacity: slots, key: key) != nil
+    else { return false }
+    words[5] += 1
+    words[6] = key.0 ^ (key.1 << 1 | key.1 >> 63)
+    return true
+  }
+
   /// Use `storage` a table was formatted in. Nil when its header does not
   /// describe a table that fits the storage.
   public init?(attaching storage: UnsafeMutableBufferPointer<UInt64>) {

@@ -8,20 +8,35 @@ extension NetWorker {
   /// endpoints on this interface lose their transport state without one
   /// more packet leaving (no FIN, no RST, no leave report), their in-flight
   /// operations complete Cancelled, and later calls on them are refused.
-  /// Allowing the application again admits new endpoints only.
+  /// Allowing the application again admits new endpoints only. False means
+  /// the fixed policy memory has no record for a newly denied application
+  /// and nothing changed (decision NET-168).
+  @discardableResult
   public func setApplicationInterfaceAccess(
     application: UInt64, allowed: Bool, authority: NetworkAuthority
-  ) {
+  ) -> Bool {
     if allowed {
       applicationPolicy.allow(application)
-      return
+      return true
     }
-    guard applicationPolicy.deny(application) else { return }
+    switch applicationPolicy.deny(application) {
+    case .full:
+      return false
+    case .unchanged:
+      return true
+    case .denied:
+      break
+    }
     revokeClosingStreams(application: application)
-    let owned = applicationPolicy.endpoints(of: application)
-    guard !owned.isEmpty else { return }
-    for koid in owned { revokeEndpoint(koid) }
-    cancelOperations(endpoints: owned)
+    // Revocation marks each member but does not unlink or forget it, so the
+    // policy table's own endpoint chain remains the exact iteration memory.
+    var endpoint = applicationPolicy.firstEndpoint(of: application)
+    while let koid = endpoint {
+      endpoint = applicationPolicy.endpoint(after: koid)
+      revokeEndpoint(koid)
+    }
+    cancelOperations(application: application)
+    return true
   }
 
   /// Whether `application` may currently use this interface.

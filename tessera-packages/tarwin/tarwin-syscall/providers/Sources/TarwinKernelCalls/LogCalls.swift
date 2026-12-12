@@ -50,6 +50,7 @@ public struct LogCalls<C: LogCallContext>: CallProvider {
     guard words.count == 7, let level = unsafe UInt32(exactly: words[0]), level <= 6 else {
       return Self.error(1)
     }
+    guard unsafe words[2] <= 64, unsafe words[4] <= 64 else { return Self.error(8) }
     // Fixed kernel scratch: 64 bytes for the subsystem, 64 for the category
     // and up to 4 KiB for the message, laid end to end. Log.write is a kernel
     // hot path, so it must not allocate or depend on the host runtime heap.

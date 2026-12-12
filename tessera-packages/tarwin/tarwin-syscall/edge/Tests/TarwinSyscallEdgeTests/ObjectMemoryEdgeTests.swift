@@ -1,0 +1,115 @@
+import TarwinSyscallEdge
+import TarwinSyscallExact
+import XCTest
+
+final class ObjectMemoryEdgeTests: XCTestCase {
+  private func assessName(
+    _ bytes: [UInt8], address: UInt64 = 0x1000, declaredCount: UInt64? = nil,
+    userRange: Range<UInt64> = 0x1000..<0x2000
+  ) -> ObjectNameWireAssessment {
+    bytes.withUnsafeBytes { raw in
+      assessObjectNameWire(
+        address: address, byteCount: declaredCount ?? UInt64(bytes.count), copied: raw,
+        userRange: userRange)
+    }
+  }
+
+  func testUTF8WireAcceptsExactScalarsAndRejectsMalformedSequences() {
+    for bytes in [
+      Array("plain-é-😀".utf8), [UInt8](), [0xc2, 0x80], [0xe0, 0xa0, 0x80],
+      [0xed, 0x9f, 0xbf], [0xf0, 0x90, 0x80, 0x80], [0xf4, 0x8f, 0xbf, 0xbf],
+    ] {
+      XCTAssertTrue(bytes.withUnsafeBytes { utf8WireValid($0) })
+    }
+    for bytes in [
+      [UInt8(0x80)], [0xc0, 0x80], [0xc2], [0xe0, 0x9f, 0x80],
+      [0xed, 0xa0, 0x80], [0xf0, 0x8f, 0x80, 0x80], [0xf4, 0x90, 0x80, 0x80],
+      [0xf5, 0x80, 0x80, 0x80],
+    ] {
+      XCTAssertFalse(bytes.withUnsafeBytes { utf8WireValid($0) })
+    }
+  }
+
+  func testObjectNameWireSeparatesLengthSpanCopyAndEncoding() {
+    XCTAssertEqual(assessName(Array("worker".utf8)), .valid)
+    XCTAssertEqual(assessName([UInt8](repeating: 65, count: 64)), .valid)
+    XCTAssertEqual(
+      assessName([UInt8](repeating: 65, count: 65), declaredCount: 65),
+      .refused(.nameTooLong))
+    XCTAssertEqual(
+      assessName([65], address: 0x1fff, declaredCount: 2),
+      .refused(.invalidSpan(.extendsBeyondUserEnd)))
+    XCTAssertEqual(assessName([0xc0, 0x80], declaredCount: 2), .refused(.malformedUTF8))
+    let missingCopy = assessObjectNameWire(
+      address: 0x1000, byteCount: 1, copied: nil, userRange: 0x1000..<0x2000)
+    XCTAssertEqual(missingCopy, .refused(.copyFailed))
+    XCTAssertEqual(assessName([], address: 0xffff_ffff, declaredCount: 0), .valid)
+  }
+
+  func testHandleRightsWireForms() {
+    XCTAssertEqual(assessHandleRightsWire(.max, operation: .duplicate), .valid)
+    XCTAssertEqual(
+      assessHandleRightsWire(.max, operation: .replace), .refused(.sameNotPermitted))
+    XCTAssertEqual(assessHandleRightsWire(0xffff_ffff, operation: .replace), .valid)
+    XCTAssertEqual(
+      assessHandleRightsWire(0x1_0000_0000, operation: .duplicate),
+      .refused(.reservedBits(0x1_0000_0000)))
+  }
+
+  func testObjectWaitWireWidthMaskAndOptions() {
+    XCTAssertEqual(assessObjectWaitWire(1), .valid(mask: 1))
+    XCTAssertEqual(assessObjectWaitWire(0), .refused(.emptyMask))
+    XCTAssertEqual(assessObjectWaitWire(0x1_0000_0000), .refused(.maskNotUInt32))
+    for option in [UInt64(0), 1, 2] {
+      XCTAssertEqual(assessObjectWaitAsyncWire(maskWord: 8, optionWord: option), .valid(mask: 8))
+    }
+    XCTAssertEqual(
+      assessObjectWaitAsyncWire(maskWord: 8, optionWord: 3), .refused(.unknownOption(3)))
+    XCTAssertEqual(
+      assessObjectWaitAsyncWire(maskWord: 0, optionWord: 9), .refused(.emptyMask))
+  }
+
+  func testMemoryCreateWireIsExactWholePagesAndOptions() {
+    XCTAssertEqual(
+      assessMemoryCreateWire(size: 4096, options: 0x1f, machinePageSize: 4096), .valid)
+    XCTAssertEqual(
+      assessMemoryCreateWire(size: 16 * 1024, options: 0, machinePageSize: 16 * 1024), .valid)
+    XCTAssertEqual(
+      assessMemoryCreateWire(size: 0, options: 0, machinePageSize: 4096), .refused(.zeroSize))
+    XCTAssertEqual(
+      assessMemoryCreateWire(size: 8192, options: 0, machinePageSize: 16 * 1024),
+      .refused(.notWholePages(.size)))
+    XCTAssertEqual(
+      assessMemoryCreateWire(size: 4096, options: 0x20, machinePageSize: 4096),
+      .refused(.unknownCreateOptions(0x20)))
+    XCTAssertEqual(
+      assessMemoryCreateWire(size: 4096, options: 0, machinePageSize: 3000),
+      .refused(.invalidMachinePageSize(3000)))
+  }
+
+  func testMemoryResizeAndSliceWireBoundaries() {
+    XCTAssertEqual(assessMemoryResizeWire(size: 0, machinePageSize: 4096), .valid)
+    XCTAssertEqual(
+      assessMemoryResizeWire(size: 4097, machinePageSize: 4096),
+      .refused(.notWholePages(.size)))
+    XCTAssertEqual(
+      assessMemorySliceWire(offset: 4096, length: 8192, options: 1, machinePageSize: 4096),
+      .valid)
+    XCTAssertEqual(
+      assessMemorySliceWire(offset: 0, length: 0, options: 0, machinePageSize: 4096),
+      .refused(.zeroLength))
+    XCTAssertEqual(
+      assessMemorySliceWire(offset: 1, length: 4096, options: 0, machinePageSize: 4096),
+      .refused(.notWholePages(.offset)))
+    XCTAssertEqual(
+      assessMemorySliceWire(offset: 0, length: 1, options: 0, machinePageSize: 4096),
+      .refused(.notWholePages(.length)))
+    XCTAssertEqual(
+      assessMemorySliceWire(
+        offset: UInt64.max - 4095, length: 4096, options: 0, machinePageSize: 4096),
+      .refused(.extentWraps))
+    XCTAssertEqual(
+      assessMemorySliceWire(offset: 0, length: 4096, options: 2, machinePageSize: 4096),
+      .refused(.unknownSliceOptions(2)))
+  }
+}

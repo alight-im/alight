@@ -74,14 +74,15 @@ public struct ThreadSpawnCalls<C: ThreadSpawnContext>: CallProvider {
     guard qos <= 5, flags & ~1 == 0 else { return Self.error(1) }
     let nameAddress = fields.nameAddress
     let nameCount = fields.nameCount
-    guard nameCount <= 64, nameCount == 0 || nameAddress != 0,
+    guard nameCount <= 64 else { return Self.error(8) }
+    guard nameCount == 0 || nameAddress != 0,
       userBufferInRange(nameAddress, nameCount, context.userRange.lowerBound, context.userRange.upperBound)
     else { return Self.error(1) }
     var nameStorage = InlineArray<64, UInt8>(repeating: 0)
     return withUnsafeMutableBytes(of: &nameStorage) { raw in
       let scratch = unsafe UnsafeMutableRawBufferPointer(rebasing: raw[..<Int(nameCount)])
       guard unsafe context.readBytes(from: nameAddress, into: scratch),
-        unsafe validUTF8(UnsafeRawBufferPointer(scratch))
+        unsafe validCopiedUTF8(UnsafeRawBufferPointer(scratch))
       else { return Self.error(1) }
       switch unsafe context.spawn(
         entry: words[0], argument: words[1], stackSize: fields.stackSize, guardSize: fields.guardSize,

@@ -3190,85 +3190,206 @@ public struct NetInterface: Equatable, Sendable {
   }
 }
 
-// MARK: - Application policy (growing form of ApplicationPolicyTable.swift)
+/// Hosted memory owner of one worker's fixed driver-egress queue
+/// (decision NET-173). Kernel composition measures the queue beside the
+/// interface; this owner only retains the memory while hosted composition
+/// uses the same publication geometry.
+final class NetEgressQueueStore {
+  let objects: UnsafeMutableRawBufferPointer
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let queue: NetEgressQueue
 
-/// The policy state of a worker while it still allocates: an
-/// `ApplicationPolicyTable` in words this owns, moved into storage twice
-/// the size when an endpoint or an application does not fit.
-struct ApplicationPolicyState {
-  private var words: [UInt64]
-
-  init() {
-    words = Self.formatted(endpoints: 16, applications: 16)
+  init?(capacity: Int) {
+    guard let objectBytes = NetEgressQueue.objectBytes(capacity: capacity),
+      let wordCount = NetEgressQueue.storageWords(capacity: capacity)
+    else { return nil }
+    let objects = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: objectBytes, alignment: MemoryLayout<NetEgress>.alignment)
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: wordCount)
+    guard let queue = NetEgressQueue(formatting: objects, words: words, capacity: capacity)
+    else {
+      words.deallocate()
+      objects.deallocate()
+      return nil
+    }
+    self.objects = objects
+    self.words = words
+    self.queue = queue
   }
 
-  private static func formatted(endpoints: Int, applications: Int) -> [UInt64] {
+  deinit {
+    queue.removeAll()
+    words.deallocate()
+    objects.deallocate()
+  }
+}
+
+/// Hosted memory owner of one worker's fixed stream-source registry.
+/// Kernel composition measures the registry beside the connection tables;
+/// this owner only retains the memory while hosted composition uses the
+/// same zero-copy source geometry.
+final class StreamSourceStore {
+  let objects: UnsafeMutableRawBufferPointer
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let table: StreamSourceTable
+
+  init?(capacity: Int) {
+    guard let objectBytes = StreamSourceTable.objectBytes(capacity: capacity),
+      let wordCount = StreamSourceTable.storageWords(capacity: capacity)
+    else { return nil }
+    let objects = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: objectBytes, alignment: MemoryLayout<StreamSendSource>.alignment)
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: wordCount)
+    guard let table = StreamSourceTable(formatting: objects, words: words, capacity: capacity)
+    else {
+      words.deallocate()
+      objects.deallocate()
+      return nil
+    }
+    self.objects = objects
+    self.words = words
+    self.table = table
+  }
+
+  deinit {
+    table.removeAll()
+    words.deallocate()
+    objects.deallocate()
+  }
+}
+
+/// Hosted memory owner of one worker's fixed referenced-transmit metadata
+/// registry. The owner is independently retainable because bridge release
+/// closures must not retain the worker; the fixed table memory still has
+/// exactly the composition's simultaneous-pin geometry.
+final class ReferencedTransmitStore {
+  let objects: UnsafeMutableRawBufferPointer
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let table: ReferencedTransmitTable
+
+  init?(capacity: Int) {
+    guard let objectBytes = ReferencedTransmitTable.objectBytes(capacity: capacity),
+      let wordCount = ReferencedTransmitTable.storageWords(capacity: capacity)
+    else { return nil }
+    let objects = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: objectBytes, alignment: MemoryLayout<ReferencedTransmit>.alignment)
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: wordCount)
+    guard let table = ReferencedTransmitTable(formatting: objects, words: words, capacity: capacity)
+    else {
+      words.deallocate()
+      objects.deallocate()
+      return nil
+    }
+    self.objects = objects
+    self.words = words
+    self.table = table
+  }
+
+  deinit {
+    table.removeAll()
+    words.deallocate()
+    objects.deallocate()
+  }
+}
+
+// MARK: - Application policy hosted storage
+
+/// Hosted memory owner of one worker's fixed application-policy table
+/// (decision NET-168). Kernel composition measures
+/// `ApplicationPolicyTable` inside its fixed worker image; this owner lets
+/// hosted composition use the same exact endpoint/application geometry
+/// rather than doubling storage behind the composition owner.
+final class ApplicationPolicyStore {
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let table: ApplicationPolicyTable
+
+  init?(endpoints: Int, applications: Int) {
     guard let needed = ApplicationPolicyTable.storageWords(
       endpoints: endpoints, applications: applications)
-    else { preconditionFailure("application policy capacity out of range") }
-    var fresh = [UInt64](repeating: 0, count: needed)
-    fresh.withUnsafeMutableBufferPointer {
-      _ = ApplicationPolicyTable(formatting: $0, endpoints: endpoints, applications: applications)!
+    else { return nil }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    guard let table = ApplicationPolicyTable(
+      formatting: words, endpoints: endpoints, applications: applications)
+    else {
+      words.deallocate()
+      return nil
     }
-    return fresh
+    self.words = words
+    self.table = table
   }
 
-  private mutating func withTable<R>(_ body: (ApplicationPolicyTable) -> R) -> R {
-    words.withUnsafeMutableBufferPointer { body(ApplicationPolicyTable(attaching: $0)!) }
+  deinit { words.deallocate() }
+}
+
+/// Hosted memory owner of one worker generation's fixed packet-filter
+/// attachment table (decision NET-171). Kernel composition measures the
+/// attachment slots and exact token index as interface-generation memory;
+/// this owner only retains that memory while the generation lives.
+final class PacketFilterAttachmentStore {
+  let objects: UnsafeMutableRawBufferPointer
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let table: PacketFilterAttachmentTable
+
+  init?(attachments: Int) {
+    guard let objectBytes = PacketFilterAttachmentTable.objectBytes(attachments: attachments),
+      let wordCount = PacketFilterAttachmentTable.storageWords(attachments: attachments)
+    else { return nil }
+    let objects = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: objectBytes, alignment: MemoryLayout<PacketFilterAttachment>.alignment)
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: wordCount)
+    guard let table = PacketFilterAttachmentTable(
+      formatting: objects, words: words, attachments: attachments)
+    else {
+      words.deallocate()
+      objects.deallocate()
+      return nil
+    }
+    self.objects = objects
+    self.words = words
+    self.table = table
   }
 
-  /// Double whichever side is full.
-  private mutating func grow() {
-    let (endpoints, applications) = withTable { table in
-      (
-        table.endpointCount == table.endpointCapacity
-          ? table.endpointCapacity * 2 : table.endpointCapacity,
-        table.applicationCount == table.applicationCapacity
-          ? table.applicationCapacity * 2 : table.applicationCapacity
-      )
+  deinit {
+    table.removeAll()
+    words.deallocate()
+    objects.deallocate()
+  }
+}
+
+/// Hosted memory owner of one worker's fixed endpoint-filter attachment
+/// table (decision NET-170). The probe dispatcher owns what a handler
+/// captures; the worker-owned attachment records and chain links occupy
+/// exact measured slots rather than dictionary and array storage that grows
+/// behind kernel composition.
+final class EndpointFilterAttachmentStore {
+  let objects: UnsafeMutableRawBufferPointer
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let table: EndpointFilterAttachmentTable
+
+  init?(attachments: Int, endpoints: Int) {
+    guard let objectBytes = EndpointFilterAttachmentTable.objectBytes(attachments: attachments),
+      let wordCount = EndpointFilterAttachmentTable.storageWords(
+        attachments: attachments, endpoints: endpoints)
+    else { return nil }
+    let objects = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: objectBytes, alignment: MemoryLayout<EndpointFilterAttachment>.alignment)
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: wordCount)
+    guard let table = EndpointFilterAttachmentTable(
+      formatting: objects, words: words, attachments: attachments, endpoints: endpoints)
+    else {
+      words.deallocate()
+      objects.deallocate()
+      return nil
     }
-    var larger = Self.formatted(endpoints: endpoints, applications: applications)
-    let moved = withTable { table in
-      larger.withUnsafeMutableBufferPointer { table.move(into: ApplicationPolicyTable(attaching: $0)!) }
-    }
-    precondition(moved, "application policy did not fit its larger storage")
-    words = larger
+    self.objects = objects
+    self.words = words
+    self.table = table
   }
 
-  mutating func attribute(_ koid: UInt64, to application: UInt64) {
-    while !withTable({ $0.attribute(koid, to: application) }) { grow() }
-  }
-
-  mutating func forget(_ koid: UInt64) { withTable { $0.forget(koid) } }
-  mutating func refuses(_ koid: UInt64) -> Bool { withTable { $0.refuses(koid) } }
-  mutating func application(of koid: UInt64) -> UInt64? { withTable { $0.application(of: koid) } }
-  mutating func isDenied(_ application: UInt64) -> Bool { withTable { $0.isDenied(application) } }
-  mutating func allow(_ application: UInt64) { withTable { $0.allow(application) } }
-  mutating func revoke(_ koid: UInt64) { withTable { _ = $0.revoke(koid) } }
-  mutating func isRevoked(_ koid: UInt64) -> Bool { withTable { $0.isRevoked(koid) } }
-
-  /// True when the application was allowed until now.
-  mutating func deny(_ application: UInt64) -> Bool {
-    while true {
-      switch withTable({ $0.deny(application) }) {
-      case .denied: return true
-      case .unchanged: return false
-      case .full: grow()
-      }
-    }
-  }
-
-  /// The endpoint objects of `application`.
-  mutating func endpoints(of application: UInt64) -> Set<UInt64> {
-    withTable { table in
-      var owned: Set<UInt64> = []
-      var next = table.firstEndpoint(of: application)
-      while let koid = next {
-        owned.insert(koid)
-        next = table.endpoint(after: koid)
-      }
-      return owned
-    }
+  deinit {
+    table.removeAll()
+    words.deallocate()
+    objects.deallocate()
   }
 }
 
@@ -4897,6 +5018,38 @@ public struct NetworkTunnelTable: Sendable {
   }
 }
 
+/// Hosted memory owner of one worker's fixed tunnel-selection table
+/// (decision NET-169). Kernel composition measures `TunnelRouteTable`
+/// inside its fixed worker image; this owner lets hosted composition retain
+/// exactly those words instead of doubling the selection behind the
+/// composition owner.
+final class TunnelRouteStore {
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let table: TunnelRouteTable
+
+  init?(
+    routes: Int, tunnels: Int, routeLimitPerTunnel: Int, memoSlots: Int,
+    key: (UInt64, UInt64)
+  ) {
+    guard let needed = TunnelRouteTable.storageWords(
+      routes: routes, tunnels: tunnels, routeLimitPerTunnel: routeLimitPerTunnel,
+      memoSlots: memoSlots)
+    else { return nil }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    guard let table = TunnelRouteTable(
+      formatting: words, routes: routes, tunnels: tunnels,
+      routeLimitPerTunnel: routeLimitPerTunnel, memoSlots: memoSlots, key: key)
+    else {
+      words.deallocate()
+      return nil
+    }
+    self.words = words
+    self.table = table
+  }
+
+  deinit { words.deallocate() }
+}
+
 /// Fixed tunnel-object storage of one worker (decision NET-167). Each live
 /// tunnel endpoint occupies one inline object slot and exact koid lookup
 /// probes owner memory; no endpoint-keyed dictionary grows behind kernel
@@ -5986,5 +6139,74 @@ extension TcpConnection {
     var dropped: [UInt64] = []
     removeMultipathSubflowAcked { dropped.append($0) }
     return dropped
+  }
+}
+
+/// Hosted memory owner of one worker's fixed outstanding-operation FIFO
+/// (decision NET-174). Kernel composition measures the table beside the
+/// endpoint objects once; this owner follows the ring table's growth rule
+/// of decision NET-079 instead — an append that does not fit moves every
+/// live operation, in submission order, into storage twice the size at
+/// that admission boundary, so the hosted worker's submission never fails
+/// while no pass or cancellation walk ever allocates.
+final class OperationTableStore {
+  private var objects: UnsafeMutableRawBufferPointer
+  private var words: UnsafeMutableBufferPointer<UInt64>
+  private(set) var table: OperationTable
+
+  init?(capacity: Int) {
+    guard let objectBytes = OperationTable.objectBytes(capacity: capacity),
+      let wordCount = OperationTable.storageWords(capacity: capacity)
+    else { return nil }
+    let objects = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: objectBytes, alignment: MemoryLayout<WorkerOperation>.alignment)
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: wordCount)
+    guard let table = OperationTable(formatting: objects, words: words, capacity: capacity)
+    else {
+      words.deallocate()
+      objects.deallocate()
+      return nil
+    }
+    self.objects = objects
+    self.words = words
+    self.table = table
+  }
+
+  /// Append `operation` after every live operation, growing the fixed
+  /// storage twofold first when every slot is occupied.
+  func submit(_ operation: WorkerOperation) {
+    if !table.append(operation) {
+      grow()
+      precondition(table.append(operation))
+    }
+  }
+
+  private func grow() {
+    let capacity = table.capacity
+    guard capacity <= Int.max / 2,
+      let objectBytes = OperationTable.objectBytes(capacity: capacity * 2),
+      let wordCount = OperationTable.storageWords(capacity: capacity * 2)
+    else { preconditionFailure() }
+    let objects = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: objectBytes, alignment: MemoryLayout<WorkerOperation>.alignment)
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: wordCount)
+    guard let larger = OperationTable(formatting: objects, words: words, capacity: capacity * 2),
+      table.moveContents(into: larger)
+    else {
+      words.deallocate()
+      objects.deallocate()
+      preconditionFailure()
+    }
+    self.words.deallocate()
+    self.objects.deallocate()
+    self.objects = objects
+    self.words = words
+    table = larger
+  }
+
+  deinit {
+    table.removeAll()
+    words.deallocate()
+    objects.deallocate()
   }
 }

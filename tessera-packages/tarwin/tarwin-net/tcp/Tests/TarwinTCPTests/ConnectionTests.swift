@@ -87,6 +87,21 @@ private func withView<T>(_ bytes: [UInt8], _ body: (TcpSegmentView) -> T) -> T {
   }
 }
 
+private func establishActiveOpen(_ harness: ConnectionHarness, window: UInt16 = 4_000) {
+  _ = harness.capture { emit in
+    XCTAssertTrue(harness.core.openActive(now: 0, emit: emit))
+  }
+  let synAckBytes = wireSegment(
+    sequence: 5_000, acknowledgment: 1_001, flags: [.syn, .ack], window: window)
+  _ = withView(synAckBytes) { view in
+    harness.capture { emit in
+      let events = harness.core.input(view, ipMark: nil, now: 1, emit: emit)
+      XCTAssertTrue(events.becameEstablished)
+    }
+  }
+  XCTAssertEqual(harness.core.state, .established)
+}
+
 final class TcpConnectionLifecycleTests: XCTestCase {
   func testActiveOpenDataAndOrderlyCloseLifecycle() {
     let harness = ConnectionHarness(iss: 1_000)
@@ -349,6 +364,155 @@ final class TcpConnectionLifecycleTests: XCTestCase {
     let events = harness.core.userTimeoutExpired(now: deadline)
     XCTAssertTrue(events.timedOut)
     XCTAssertEqual(harness.core.state, .closed)
+  }
+
+  func testExactReceiveEdgeResetClosesWithoutAnswer() {
+    let harness = ConnectionHarness(iss: 1_000)
+    establishActiveOpen(harness)
+
+    let resetBytes = wireSegment(sequence: 5_001, acknowledgment: 1_001, flags: [.rst, .ack])
+    let emissions = withView(resetBytes) { view in
+      harness.capture { emit in
+        let events = harness.core.input(view, ipMark: nil, now: 2, emit: emit)
+        XCTAssertTrue(events.resetReceived)
+      }
+    }
+    XCTAssertEqual(harness.core.state, .closed)
+    XCTAssertTrue(emissions.isEmpty)
+  }
+
+  func testInWindowNonEdgeResetReceivesChallengeAckAndConnectionSurvives() {
+    let harness = ConnectionHarness(iss: 1_000)
+    establishActiveOpen(harness)
+
+    // One sequence number ahead is inside the receive window but is not
+    // RCV.NXT. RFC 5961 makes it a resynchronization challenge, never
+    // teardown evidence.
+    let resetBytes = wireSegment(sequence: 5_002, acknowledgment: 1_001, flags: [.rst, .ack])
+    let emissions = withView(resetBytes) { view in
+      harness.capture { emit in
+        let events = harness.core.input(view, ipMark: nil, now: 2, emit: emit)
+        XCTAssertFalse(events.resetReceived)
+      }
+    }
+    XCTAssertEqual(harness.core.state, .established)
+    XCTAssertEqual(emissions.count, 1)
+    XCTAssertEqual(emissions[0].transmit.cause, .acknowledgment)
+    XCTAssertEqual(emissions[0].transmit.sequence, TcpSequenceNumber(1_001))
+    XCTAssertEqual(emissions[0].transmit.acknowledgment, TcpSequenceNumber(5_001))
+    XCTAssertEqual(emissions[0].transmit.flags, [.ack])
+    XCTAssertEqual(emissions[0].payload.count, 0)
+
+    // The challenge does not consume or accept sequence space: the exact
+    // in-order data segment following it is still the next input.
+    let payload: [UInt8] = [1, 2, 3, 4]
+    let dataBytes = wireSegment(
+      sequence: 5_001, acknowledgment: 1_001, flags: [.ack], payload: payload)
+    _ = withView(dataBytes) { view in
+      harness.capture { emit in
+        let events = harness.core.input(view, ipMark: nil, now: 3, emit: emit)
+        XCTAssertTrue(events.dataAvailable)
+      }
+    }
+    var output = [UInt8](repeating: 0, count: 4)
+    XCTAssertEqual(output.withUnsafeMutableBufferPointer { harness.core.receive(into: $0) }, 4)
+    XCTAssertEqual(output, payload)
+  }
+
+  func testSynchronizedSynReceivesChallengeAckAndConnectionSurvives() {
+    let harness = ConnectionHarness(iss: 1_000)
+    establishActiveOpen(harness)
+
+    let synBytes = wireSegment(sequence: 5_001, acknowledgment: 0, flags: [.syn])
+    let emissions = withView(synBytes) { view in
+      harness.capture { emit in
+        let events = harness.core.input(view, ipMark: nil, now: 2, emit: emit)
+        XCTAssertFalse(events.resetReceived)
+        XCTAssertFalse(events.becameClosed)
+      }
+    }
+    XCTAssertEqual(harness.core.state, .established)
+    XCTAssertEqual(emissions.count, 1)
+    XCTAssertEqual(emissions[0].transmit.cause, .acknowledgment)
+    XCTAssertEqual(emissions[0].transmit.sequence, TcpSequenceNumber(1_001))
+    XCTAssertEqual(emissions[0].transmit.acknowledgment, TcpSequenceNumber(5_001))
+    XCTAssertEqual(emissions[0].transmit.flags, [.ack])
+  }
+
+  func testOutOfWindowResetIsSilent() {
+    let harness = ConnectionHarness(iss: 1_000)
+    establishActiveOpen(harness)
+
+    let resetBytes = wireSegment(sequence: 7_000, acknowledgment: 1_001, flags: [.rst, .ack])
+    let emissions = withView(resetBytes) { view in
+      harness.capture { emit in
+        let events = harness.core.input(view, ipMark: nil, now: 2, emit: emit)
+        XCTAssertFalse(events.resetReceived)
+      }
+    }
+    XCTAssertEqual(harness.core.state, .established)
+    XCTAssertTrue(emissions.isEmpty)
+  }
+
+  func testChallengeAcksAreRateLimitedAndWindowOpensAgain() {
+    let harness = ConnectionHarness(iss: 1_000) { configuration in
+      configuration.challengeAckLimit = 2
+      configuration.challengeAckInterval = 100
+    }
+    establishActiveOpen(harness)
+
+    func challenge(at now: UInt64) -> [CapturedTransmit] {
+      let resetBytes = wireSegment(sequence: 5_002, acknowledgment: 1_001, flags: [.rst, .ack])
+      return withView(resetBytes) { view in
+        harness.capture { emit in
+          _ = harness.core.input(view, ipMark: nil, now: now, emit: emit)
+        }
+      }
+    }
+
+    XCTAssertEqual(challenge(at: 2).count, 1)
+    XCTAssertEqual(challenge(at: 3).count, 1)
+    XCTAssertTrue(challenge(at: 4).isEmpty)
+    XCTAssertEqual(harness.core.state, .established)
+    // The first challenge opened the window at time 2. Exactly one
+    // configured interval later the budget is fresh rather than merely
+    // shifting with each attack packet.
+    XCTAssertEqual(challenge(at: 102).count, 1)
+  }
+
+  func testAcknowledgmentScopeRejectsTooOldBlindData() {
+    let harness = ConnectionHarness(iss: 1_000)
+    establishActiveOpen(harness, window: 4)
+
+    // SND.UNA and SND.NXT are 1001 immediately after the handshake, while
+    // MAX.SND.WND is the peer's four-byte window. ACK 996 is older than
+    // 1001 - 4, so even an exactly in-window payload is discarded wholesale.
+    let blindBytes = wireSegment(
+      sequence: 5_001, acknowledgment: 996, flags: [.ack], payload: [9])
+    let rejected = withView(blindBytes) { view in
+      harness.capture { emit in
+        let events = harness.core.input(view, ipMark: nil, now: 2, emit: emit)
+        XCTAssertFalse(events.dataAvailable)
+      }
+    }
+    XCTAssertEqual(rejected.count, 1)
+    XCTAssertEqual(rejected[0].transmit.cause, .acknowledgment)
+    XCTAssertEqual(rejected[0].transmit.sequence, TcpSequenceNumber(1_001))
+    XCTAssertEqual(rejected[0].transmit.acknowledgment, TcpSequenceNumber(5_001))
+
+    // The lower edge itself remains acceptable because the scoped duplicate
+    // ACK may still be genuine reordered feedback.
+    let boundaryBytes = wireSegment(
+      sequence: 5_001, acknowledgment: 997, flags: [.ack], payload: [9])
+    _ = withView(boundaryBytes) { view in
+      harness.capture { emit in
+        let events = harness.core.input(view, ipMark: nil, now: 3, emit: emit)
+        XCTAssertTrue(events.dataAvailable)
+      }
+    }
+    var output = [UInt8](repeating: 0, count: 1)
+    XCTAssertEqual(output.withUnsafeMutableBufferPointer { harness.core.receive(into: $0) }, 1)
+    XCTAssertEqual(output, [9])
   }
 
   func testKeepaliveProbesConsumeNoSequenceSpaceAndEventuallyTimeOut() {

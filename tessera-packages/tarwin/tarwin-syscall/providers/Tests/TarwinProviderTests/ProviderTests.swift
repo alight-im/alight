@@ -630,6 +630,10 @@ final class ProviderTests: XCTestCase {
       calls.invoke(number: TarwinCall.objectSetName, words: $0)
     }
     XCTAssertEqual(invalid.code, 1)
+    let tooLong = [UInt64(7), 0x1000, 65].withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.objectSetName, words: $0)
+    }
+    XCTAssertEqual(tooLong.code, 8)
     c.rights &= ~TarwinRights.setProperty
     let denied = [UInt64(7), 0x1000, 0].withUnsafeBufferPointer {
       calls.invoke(number: TarwinCall.objectSetName, words: $0)
@@ -1060,8 +1064,8 @@ final class ProviderTests: XCTestCase {
     // Arity, level range, size caps and user-range are rejected before any copy.
     XCTAssertEqual(invoke([3]).code, 1)
     XCTAssertEqual(invoke([7, 0x1000, 3, 0x1100, 2, 0x1200, 5]).code, 1)
-    XCTAssertEqual(invoke([3, 0x1000, 65, 0x1100, 2, 0x1200, 5]).code, 1)
-    XCTAssertEqual(invoke([3, 0x1000, 3, 0x1100, 65, 0x1200, 5]).code, 1)
+    XCTAssertEqual(invoke([3, 0x1000, 65, 0x1100, 2, 0x1200, 5]).code, 8)
+    XCTAssertEqual(invoke([3, 0x1000, 3, 0x1100, 65, 0x1200, 5]).code, 8)
     XCTAssertEqual(invoke([3, 0x1000, 3, 0x1100, 2, 0x1200, 4097]).code, 1)
     XCTAssertEqual(invoke([3, 0x800, 3, 0x1100, 2, 0x1200, 5]).code, 1)
     XCTAssertEqual(invoke([3, 0x1FFF0, 64, 0x1100, 2, 0x1200, 5]).code, 1)
@@ -1371,7 +1375,7 @@ final class ProviderTests: XCTestCase {
 
     // wakeLockAcquire: kind range, reason cap and range, fault handling.
     XCTAssertEqual(invoke(TarwinCall.wakeLockAcquire, [4, 0x1000, 2, 0, 9, 5]).code, 1)
-    XCTAssertEqual(invoke(TarwinCall.wakeLockAcquire, [0, 0x1000, 65, 0, 9, 5]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.wakeLockAcquire, [0, 0x1000, 65, 0, 9, 5]).code, 8)
     XCTAssertEqual(invoke(TarwinCall.wakeLockAcquire, [0, 0x800, 2, 0, 9, 5]).code, 1)
     XCTAssertEqual(invoke(TarwinCall.wakeLockAcquire, [0, 0x1000]).code, 1)
     calls.context.memory.replaceSubrange(0..<2, with: [82, 76])
@@ -1538,7 +1542,7 @@ final class ProviderTests: XCTestCase {
     calls.context.writeOptions(flags: 2)
     XCTAssertEqual(invoke([0x4000, 9, 0x1000]).code, 1)
     calls.context.writeOptions(nameCount: 65)
-    XCTAssertEqual(invoke([0x4000, 9, 0x1000]).code, 1)
+    XCTAssertEqual(invoke([0x4000, 9, 0x1000]).code, 8)
     calls.context.writeOptions(nameAddress: 0xFFF8, nameCount: 9)
     XCTAssertEqual(invoke([0x4000, 9, 0x1000]).code, 1)
     XCTAssertTrue(calls.context.calls.isEmpty)
@@ -1673,7 +1677,7 @@ final class ProviderTests: XCTestCase {
 
     // Options validation: name cap/range, entry cap/range, flags, reserved.
     calls.context.writeOptions(nameCount: 65)
-    XCTAssertEqual(invoke([11, 0x1000, 22, 33]).code, 1)
+    XCTAssertEqual(invoke([11, 0x1000, 22, 33]).code, 8)
     calls.context.writeOptions(nameAddress: 0xFFF8, nameCount: 9)
     XCTAssertEqual(invoke([11, 0x1000, 22, 33]).code, 1)
     calls.context.writeOptions(initialCount: 257)
@@ -1689,6 +1693,17 @@ final class ProviderTests: XCTestCase {
     XCTAssertEqual(invoke([11, 0x1000, 22, 33]).code, 1)
     calls.context.faultReads = false
     XCTAssertTrue(calls.context.launches.isEmpty)
+
+    // The copied process name is UTF-8 wire input too. Validation happens
+    // after handle preflight but before the launch boundary can move one of
+    // the startup handles.
+    calls.context.writeOptions(nameCount: 2)
+    let launchNameOffset = Int(UInt64(0x2000) - calls.context.userRange.lowerBound)
+    calls.context.memory[launchNameOffset] = 0xc0
+    calls.context.memory[launchNameOffset + 1] = 0x80
+    XCTAssertEqual(invoke([11, 0x1000, 22, 33]).code, 1)
+    XCTAssertTrue(calls.context.launches.isEmpty)
+    calls.context.writeOptions()
 
     // Startup entries that name Launcher-minted authorities are not the
     // parent's to supply: System/Presence, containers, bundle, entitlements,

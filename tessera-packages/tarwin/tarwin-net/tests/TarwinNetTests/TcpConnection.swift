@@ -155,6 +155,109 @@ final class TcpConnectionTests: XCTestCase {
     XCTAssertFalse(c.pump(at: 120_000_000_100) { _ in false })
     XCTAssertEqual(c.state, .closed)
   }
+  func testExactEdgeResetAbortsButInWindowResetOnlyChallenges() {
+    func opened() -> TcpConnection {
+      let syn = tcpSegment(wire(70, [], flags: 18, ack: 1_001, window: 60_000))!
+      let path = TcpPath(
+        local: syn.destination, remote: syn.source, localPort: syn.destinationPort,
+        remotePort: syn.sourcePort, mtu: 1500)!
+      var connection = TcpConnection(
+        path: path, initialSequence: 1_000, receiveBytes: 4_096, retries: 3, control: .cubic)!
+      XCTAssertTrue(connection.connect(at: 0) { _ in true })
+      XCTAssertTrue(connection.input(syn, at: 1) { _ in true })
+      XCTAssertTrue(connection.pump(at: 1) { _ in true })
+      return connection
+    }
+    func input(_ connection: inout TcpConnection, _ sequence: UInt32, _ flags: UInt8, at now: UInt64) {
+      XCTAssertTrue(
+        connection.input(
+          tcpSegment(wire(sequence, [], flags: flags, ack: 1_001, window: 60_000))!,
+          at: now) { _ in true })
+    }
+
+    var exact = opened()
+    input(&exact, 71, 20, at: 2)
+    XCTAssertEqual(exact.state, .reset)
+    XCTAssertFalse(
+      exact.pump(at: 3) { _ in
+        XCTFail("an exact-edge reset was answered")
+        return false
+      })
+
+    var challenged = opened()
+    input(&challenged, 72, 20, at: 2)
+    XCTAssertEqual(challenged.state, .established)
+    var acknowledgments: [TcpSegment] = []
+    XCTAssertTrue(
+      challenged.pump(at: 2) { bytes in
+        if let segment = tcpSegment(bytes) { acknowledgments.append(segment) }
+        return true
+      })
+    XCTAssertEqual(acknowledgments.count, 1)
+    XCTAssertEqual(acknowledgments[0].sequence, 1_001)
+    XCTAssertEqual(acknowledgments[0].ack, 71)
+    XCTAssertEqual(acknowledgments[0].flags, 16)
+  }
+
+  func testChallengeAckRateLimitSuppressesFloodsUntilNextWindow() {
+    let syn = tcpSegment(wire(70, [], flags: 18, ack: 1_001, window: 60_000))!
+    let path = TcpPath(
+      local: syn.destination, remote: syn.source, localPort: syn.destinationPort,
+      remotePort: syn.sourcePort, mtu: 1500)!
+    var connection = TcpConnection(
+      path: path, initialSequence: 1_000, receiveBytes: 4_096, retries: 3, control: .cubic)!
+    connection.challengeAckLimit = 2
+    connection.challengeAckInterval = 100
+    XCTAssertTrue(connection.connect(at: 0) { _ in true })
+    XCTAssertTrue(connection.input(syn, at: 1) { _ in true })
+    XCTAssertTrue(connection.pump(at: 1) { _ in true })
+
+    func challenge(at now: UInt64) -> Int {
+      XCTAssertTrue(
+        connection.input(
+          tcpSegment(wire(72, [], flags: 20, ack: 1_001, window: 60_000))!, at: now) { _ in true })
+      var count = 0
+      _ = connection.pump(at: now) { _ in
+        count += 1
+        return true
+      }
+      return count
+    }
+
+    XCTAssertEqual(challenge(at: 2), 1)
+    XCTAssertEqual(challenge(at: 3), 1)
+    XCTAssertEqual(challenge(at: 4), 0)
+    XCTAssertEqual(connection.state, .established)
+    XCTAssertEqual(challenge(at: 102), 1)
+  }
+
+  func testSynchronizedSynChallengesWithoutResetting() {
+    let syn = tcpSegment(wire(70, [], flags: 18, ack: 1_001, window: 60_000))!
+    let path = TcpPath(
+      local: syn.destination, remote: syn.source, localPort: syn.destinationPort,
+      remotePort: syn.sourcePort, mtu: 1500)!
+    var connection = TcpConnection(
+      path: path, initialSequence: 1_000, receiveBytes: 4_096, retries: 3, control: .cubic)!
+    XCTAssertTrue(connection.connect(at: 0) { _ in true })
+    XCTAssertTrue(connection.input(syn, at: 1) { _ in true })
+    XCTAssertTrue(connection.pump(at: 1) { _ in true })
+
+    XCTAssertTrue(
+      connection.input(
+        tcpSegment(wire(71, [], flags: 2, ack: 0, window: 60_000))!, at: 2) { _ in true })
+    XCTAssertEqual(connection.state, .established)
+    var acknowledgments: [TcpSegment] = []
+    XCTAssertTrue(
+      connection.pump(at: 2) { bytes in
+        if let segment = tcpSegment(bytes) { acknowledgments.append(segment) }
+        return true
+      })
+    XCTAssertEqual(acknowledgments.count, 1)
+    XCTAssertEqual(acknowledgments[0].sequence, 1_001)
+    XCTAssertEqual(acknowledgments[0].ack, 71)
+    XCTAssertEqual(acknowledgments[0].flags, 16)
+  }
+
   func testTcpSegmentationPublishesOneSuperframeWithMssGranularAcknowledgement() {
     let syn = tcpSegment(
       wire(

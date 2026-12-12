@@ -75,10 +75,10 @@ extension KernelEarlyBootProcessDirectory {
     directory: borrowing ResourceDirectory,
     evidence scratch: UnsafeMutableBufferPointer<KernelEarlyBootHandleEvidence>
   ) -> Bool {
-    guard KernelEarlyBootResourceEvidence.write(
+    guard unsafe KernelEarlyBootResourceEvidence.write(
       objects: objects, names: names, directory: directory, into: scratch)
     else { return false }
-    return bind(
+    return unsafe bind(
       process: process, state: state,
       preinstalled: UnsafeBufferPointer(start: scratch.baseAddress, count: scratch.count))
   }

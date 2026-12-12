@@ -132,8 +132,12 @@ final class HandleCallsTests: XCTestCase {
     let wider = reduced | TarwinRights.write
     XCTAssertEqual(invoke(TarwinCall.handleReplace, [replaced.first, wider]).code, 4)
     XCTAssertEqual(invoke(TarwinCall.handleDuplicate, [replaced.first, wider]).code, 4)
-    // "The same rights as the source" is valid only when duplicating.
-    XCTAssertNotEqual(invoke(TarwinCall.handleReplace, [replaced.first, UInt64.max]).status, 0)
+    // "The same rights as the source" is valid only when duplicating, and
+    // bits outside the object model are malformed wire input. Neither shape
+    // reaches the table or perturbs the live handle.
+    XCTAssertEqual(invoke(TarwinCall.handleReplace, [replaced.first, UInt64.max]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.handleDuplicate, [replaced.first, UInt64(1) << 32]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.handleReplace, [replaced.first, UInt64(1) << 32]).code, 1)
     XCTAssertEqual(fixture.lifecycle.invalidated, [original])
     let same = invoke(TarwinCall.handleReplace, [replaced.first, reduced])
     XCTAssertEqual(same.status, 0)

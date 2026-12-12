@@ -78,8 +78,8 @@ public struct ObjectPropertyCalls<C: ObjectPropertyContext>: CallProvider {
     let name = unsafe words[0]
     let address = unsafe words[1]
     let count = unsafe words[2]
-    guard count <= 64,
-      userBufferInRange(address, count, context.userRange.lowerBound, context.userRange.upperBound)
+    guard count <= 64 else { return Self.error(8) }
+    guard userBufferInRange(address, count, context.userRange.lowerBound, context.userRange.upperBound)
     else { return Self.error(1) }
     var storage: (UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64, UInt64) =
       (0, 0, 0, 0, 0, 0, 0, 0)

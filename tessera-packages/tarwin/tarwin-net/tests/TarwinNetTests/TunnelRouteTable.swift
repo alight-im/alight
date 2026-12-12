@@ -67,6 +67,20 @@ final class TunnelRouteTableTests: XCTestCase {
     XCTAssertEqual(again.tunnelCapacity, 2)
   }
 
+  func testRekeyRenewsOnlyAnEmptyTable() {
+    withTable(routes: 4, tunnels: 2, limit: 2) { table in
+      XCTAssertTrue(table.rekey(key: (9, 10)))
+      XCTAssertEqual(replace(table, 7, [v4(0xc000_0200, 24)]), .replaced)
+      XCTAssertFalse(table.rekey(key: (11, 12)))
+      XCTAssertEqual(table.tunnel(for: NetAddress(v4: 0xc000_0209)), 7)
+      table.remove(tunnel: 7)
+      XCTAssertNil(table.tunnel(for: NetAddress(v4: 0xc000_0209)))
+      XCTAssertTrue(table.rekey(key: (11, 12)))
+      XCTAssertEqual(replace(table, 8, [v4(0xc000_0200, 24)]), .replaced)
+      XCTAssertEqual(table.tunnel(for: NetAddress(v4: 0xc000_0209)), 8)
+    }
+  }
+
   func testHostBitsAreNotIdentityAndTheLongestPrefixWins() {
     XCTAssertNil(TunnelRoute(prefix: NetAddress(v4: 0), prefixLength: 33))
     XCTAssertNil(TunnelRoute(prefix: NetAddress(v6High: 0, low: 0), prefixLength: 129))

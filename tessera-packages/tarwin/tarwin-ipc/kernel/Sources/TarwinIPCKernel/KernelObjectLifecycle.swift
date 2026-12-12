@@ -94,8 +94,10 @@ public struct KernelObjectLifecycle {
     bootServices: UnsafeMutablePointer<BootServiceTable>? = nil,
     bootServicesLock: UnsafePointer<KernelSpinLock>? = nil
   ) {
+    let noBootServices = unsafe bootServices == nil
+    let hasBootServicesLock = unsafe bootServicesLock != nil
     precondition(
-      bootServices == nil || bootServicesLock != nil,
+      noBootServices || hasBootServicesLock,
       "a boot service registry without its mutation lock cannot be terminated into")
     unsafe self.channels = channels
     unsafe self.ports = ports
@@ -137,11 +139,11 @@ public struct KernelObjectLifecycle {
     if channelOwned, let registry = unsafe bootServices, let lock = unsafe bootServicesLock {
       unsafe lock.pointee.lock()
       if let report = unsafe report {
-        attribution = BootServiceDeath.endpointClosed(
+        attribution = unsafe BootServiceDeath.endpointClosed(
           unsafe header.pointee.koid, registry: &registry.pointee, report: report)
       } else {
-        let empty = UnsafeMutableBufferPointer<UInt8>(start: nil, count: 0)
-        attribution = BootServiceDeath.endpointClosed(
+        let empty = unsafe UnsafeMutableBufferPointer<UInt8>(start: nil, count: 0)
+        attribution = unsafe BootServiceDeath.endpointClosed(
           unsafe header.pointee.koid, registry: &registry.pointee, report: empty)
       }
       unsafe lock.pointee.unlock()
@@ -246,11 +248,11 @@ public struct KernelObjectLifecycle {
     if let registry = unsafe bootServices, let lock = unsafe bootServicesLock {
       unsafe lock.pointee.lock()
       if let report = unsafe report {
-        attribution = BootServiceDeath.processDied(
+        attribution = unsafe BootServiceDeath.processDied(
           process, registry: &registry.pointee, report: report)
       } else {
-        let empty = UnsafeMutableBufferPointer<UInt8>(start: nil, count: 0)
-        attribution = BootServiceDeath.processDied(
+        let empty = unsafe UnsafeMutableBufferPointer<UInt8>(start: nil, count: 0)
+        attribution = unsafe BootServiceDeath.processDied(
           process, registry: &registry.pointee, report: empty)
       }
       unsafe lock.pointee.unlock()

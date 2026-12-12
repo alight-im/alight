@@ -90,9 +90,9 @@ public struct PowerCalls<C: PowerCallContext>: CallProvider {
     case TarwinCall.wakeLockAcquire:
       guard let kind = unsafe UInt32(exactly: words[0]), kind <= 3 else { return Self.error(1) }
       // The audit reason is bounded like a log subsystem field: 64 bytes.
-      guard unsafe words[2] <= 64,
-        unsafe userBufferInRange(
-          words[1], words[2], context.userRange.lowerBound, context.userRange.upperBound)
+      guard unsafe words[2] <= 64 else { return Self.error(8) }
+      guard unsafe userBufferInRange(
+        words[1], words[2], context.userRange.lowerBound, context.userRange.upperBound)
       else { return Self.error(1) }
       return unsafe Self.map(
         context.acquireWakeLock(

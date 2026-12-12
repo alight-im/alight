@@ -111,8 +111,8 @@ public struct ProcessLaunchCalls<C: ProcessLaunchContext>: CallProvider {
     let nameCount = fields.nameCount
     let initialCount64 = UInt64(fields.initialCount)
     let flags = fields.flags
-    guard nameCount <= 64,
-      userBufferInRange(fields.nameAddress, nameCount, context.userRange.lowerBound, context.userRange.upperBound),
+    guard nameCount <= 64 else { return Self.error(8) }
+    guard userBufferInRange(fields.nameAddress, nameCount, context.userRange.lowerBound, context.userRange.upperBound),
       initialCount64 <= Self.maximumStartupEntries,
       userBufferInRange(
         fields.initialHandles, initialCount64 &* 16, context.userRange.lowerBound, context.userRange.upperBound),
@@ -139,7 +139,9 @@ public struct ProcessLaunchCalls<C: ProcessLaunchContext>: CallProvider {
       var nameStorage = InlineArray<64, UInt8>(repeating: 0)
       return withUnsafeMutableBytes(of: &nameStorage) { raw in
         let scratch = unsafe UnsafeMutableRawBufferPointer(rebasing: raw[..<Int(nameCount)])
-        guard unsafe context.readBytes(from: fields.nameAddress, into: scratch) else { return Self.error(1) }
+        guard unsafe context.readBytes(from: fields.nameAddress, into: scratch),
+          unsafe validCopiedUTF8(UnsafeRawBufferPointer(scratch))
+        else { return Self.error(1) }
         switch unsafe context.launch(
           executable: words[0], name: UnsafeRawBufferPointer(scratch), arguments: fields.arguments,
           initialEntries: UnsafeRawBufferPointer(entries), initialCount: fields.initialCount, flags: flags,

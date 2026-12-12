@@ -60,6 +60,40 @@ final class UdpMailboxCoreBox {
   }
 }
 
+/// Hosted memory owner of direct-receive destination writes. Kernel
+/// composition measures the closure table beside the mailbox's direct
+/// metadata ring; this owner only retains the memory for the object-graph
+/// facade.
+private final class DirectWriteStore {
+  let objects: UnsafeMutableRawBufferPointer
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let table: DirectWriteTable
+
+  init?(capacity: Int) {
+    guard let objectBytes = DirectWriteTable.objectBytes(capacity: capacity),
+      let wordCount = DirectWriteTable.storageWords(capacity: capacity)
+    else { return nil }
+    let objects = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: objectBytes, alignment: MemoryLayout<DirectWriteTable.Write>.alignment)
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: wordCount)
+    guard let table = DirectWriteTable(formatting: objects, words: words, capacity: capacity)
+    else {
+      words.deallocate()
+      objects.deallocate()
+      return nil
+    }
+    self.objects = objects
+    self.words = words
+    self.table = table
+  }
+
+  deinit {
+    table.removeAll()
+    words.deallocate()
+    objects.deallocate()
+  }
+}
+
 /// The hosted array adapter over the core egress ring. It intentionally
 /// keeps the old surface: callers measure and plan against byte budget,
 /// occupancy and room exactly as before, while storage never grows.
@@ -149,10 +183,12 @@ public final class UdpMailbox: EndpointPayload {
     coreBox.core.icmpError
   }
 
-  /// The write of each direct destination, by token. The fixed metadata
-  /// ring is in the core; this hosted closure table is object-graph glue
-  /// and is never consulted after close.
-  private var directWrites: [UInt64: (ArraySlice<UInt8>) -> Bool] = [:]
+  /// The write of each direct destination, by token, in fixed owner memory.
+  /// The core metadata ring and this closure table have exactly the same
+  /// packet geometry; this hosted table is object-graph glue and is never
+  /// consulted after close.
+  private let directWriteStore: DirectWriteStore
+  private let directWrites: DirectWriteTable
 
   public init?(
     koid: UInt64, binding: UdpEndpoint, interface: UInt32, epoch: UInt64, packets: Int, bytes: Int,
@@ -178,6 +214,7 @@ public final class UdpMailbox: EndpointPayload {
         corkMemoryBytes: corkMemory)
     else { return nil }
 
+    guard let directWriteStore = DirectWriteStore(capacity: packets) else { return nil }
     let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: wordCount)
     let byteStorage = UnsafeMutableRawBufferPointer.allocate(
       byteCount: max(byteCount, 1), alignment: 8)
@@ -204,6 +241,8 @@ public final class UdpMailbox: EndpointPayload {
       }
     }
 
+    self.directWriteStore = directWriteStore
+    directWrites = directWriteStore.table
     self.koid = koid
     self.binding = binding
     self.interface = interface
@@ -241,7 +280,12 @@ public final class UdpMailbox: EndpointPayload {
     token: UInt64, capacity: Int, write: @escaping (ArraySlice<UInt8>) -> Bool
   ) -> Bool {
     guard coreBox.core.postDirectReceive(token: token, capacity: capacity) else { return false }
-    directWrites[token] = write
+    guard directWrites.insert(token, write: write) else {
+      // The tables share one geometry, so this is unreachable owner-memory
+      // damage. Keep the core and closure table atomic even then.
+      _ = coreBox.core.withdrawDirectReceive(token: token)
+      return false
+    }
     return true
   }
 
@@ -250,7 +294,7 @@ public final class UdpMailbox: EndpointPayload {
   @discardableResult
   func withdrawDirectReceive(token: UInt64) -> Bool {
     guard coreBox.core.withdrawDirectReceive(token: token) else { return false }
-    directWrites[token] = nil
+    _ = directWrites.remove(token)
     return true
   }
 
@@ -363,7 +407,7 @@ public final class UdpMailbox: EndpointPayload {
         permit: { process, interface, _ in permit(process, interface, ip) },
         looped: looped
       ) { token, bytes in
-        guard let write = directWrites.removeValue(forKey: token) else { return false }
+        guard let write = directWrites.remove(token) else { return false }
         return write(ip[wire.payload..<wire.payload + bytes.count])
       }
     }

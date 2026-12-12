@@ -108,6 +108,26 @@ final class EndpointFilterTests: XCTestCase {
     XCTAssertFalse(worker.attachEndpointFilter(hookToken: 10_002, endpoint: 21) { _ in .pass })
   }
 
+  func testFixedEndpointFilterMemoryRefusesGrowthHonestly() {
+    let worker = NetWorker(
+      capacity: 8, interface: 7, epoch: 1, entropy: { (0x1234_5678, nil) },
+      endpointLimit: 3, endpointFilterCapacity: 2)
+    XCTAssertEqual(worker.endpointFilterCapacity, 2)
+    bindDatagram(worker, koid: 21, port: 5000)
+    bindDatagram(worker, koid: 22, port: 5001)
+    XCTAssertTrue(worker.attachEndpointFilter(hookToken: 1, endpoint: 21) { _ in .pass })
+    XCTAssertTrue(worker.attachEndpointFilter(hookToken: 2, endpoint: 22) { _ in .pass })
+
+    // Neither chain is at its per-endpoint limit; the refusal is the
+    // composition's simultaneous attachment memory and changes nothing.
+    XCTAssertFalse(worker.attachEndpointFilter(hookToken: 3, endpoint: 21) { _ in .pass })
+    XCTAssertEqual(worker.endpointFilterCount(21), 1)
+    XCTAssertEqual(worker.endpointFilterCount(22), 1)
+    XCTAssertTrue(worker.detachEndpointFilter(hookToken: 1))
+    XCTAssertTrue(worker.attachEndpointFilter(hookToken: 3, endpoint: 21) { _ in .pass })
+    XCTAssertEqual(worker.endpointFilterCount(21), 1)
+  }
+
   func testFiltersEndWithTheirEndpointObject() {
     let worker = makeWorker()
     bindDatagram(worker, koid: 21, port: 5000)

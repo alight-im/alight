@@ -11,6 +11,39 @@ import TarwinNetWire
 ///
 /// Serialized with the owning NetPump: composition calls publish from the
 /// pump's emit path and drain on timers/writable notifications.
+/// Hosted memory owner of the fixed pin-release callback table. Kernel
+/// composition measures the table beside the transmit queue; this owner
+/// merely retains the memory while the hosted bridge lives.
+private final class TxPinReleaseStore {
+  let objects: UnsafeMutableRawBufferPointer
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let table: TxPinReleaseTable
+
+  init?(capacity: Int) {
+    guard let objectBytes = TxPinReleaseTable.objectBytes(capacity: capacity),
+      let wordCount = TxPinReleaseTable.storageWords(capacity: capacity)
+    else { return nil }
+    let objects = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: objectBytes, alignment: MemoryLayout<TxPinReleaseTable.Release>.alignment)
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: wordCount)
+    guard let table = TxPinReleaseTable(formatting: objects, words: words, capacity: capacity)
+    else {
+      words.deallocate()
+      objects.deallocate()
+      return nil
+    }
+    self.objects = objects
+    self.words = words
+    self.table = table
+  }
+
+  deinit {
+    table.removeAll()
+    words.deallocate()
+    objects.deallocate()
+  }
+}
+
 public final class NetTxBridge {
   private var bridge: TxBridge
   private let packets: UnsafeMutableBufferPointer<TxSlot>
@@ -20,10 +53,13 @@ public final class NetTxBridge {
   private let pool: UnsafeMutableRawBufferPointer
   private let freeSlots: UnsafeMutableBufferPointer<UInt32>
   private let pinStorage: UnsafeMutableBufferPointer<UInt64>
-  /// Release callbacks of referenced pins, keyed by the caller's pin. Pin
-  /// identity, ordering and offload metadata are the bridge's `TxPinTable`;
-  /// this hosted adaptation retains only the closure it cannot store.
-  private var releases: [UInt64: (UInt64, TxDisposition) -> Void] = [:]
+  /// Release callbacks of referenced pins in fixed owner memory (decision
+  /// NET-172), keyed by the caller's pin. Pin identity, ordering and
+  /// offload metadata are the bridge's `TxPinTable`; this hosted adaptation
+  /// retains only the closures it cannot store, in exactly the outstanding
+  /// queue-pin geometry.
+  private let releaseStore: TxPinReleaseStore
+  private let releaseTable: TxPinReleaseTable
   /// QoS/policy attribution for enqueued packets: composition maps the pump
   /// connection id (zero for datagrams) to the owning process koid.
   private let attribute: (UInt64) -> UInt64
@@ -37,6 +73,7 @@ public final class NetTxBridge {
       let pinWordCount = TxPinTable.storageWords(capacity: queuePackets)
     else { return nil }
 
+    guard let releaseStore = TxPinReleaseStore(capacity: queuePackets) else { return nil }
     let pool = UnsafeMutableRawBufferPointer.allocate(byteCount: slots * slotBytes, alignment: 4096)
     let freeSlots = UnsafeMutableBufferPointer<UInt32>.allocate(capacity: slots)
     freeSlots.initialize(repeating: 0)
@@ -70,11 +107,13 @@ public final class NetTxBridge {
     self.pool = pool
     self.freeSlots = freeSlots
     self.pinStorage = pinStorage
+    self.releaseStore = releaseStore
+    releaseTable = releaseStore.table
     self.attribute = attribute
   }
 
   private func completeReferenced(_ pin: UInt64, disposition: TxDisposition) {
-    guard let release = releases.removeValue(forKey: pin) else { return }
+    guard let release = releaseTable.remove(pin) else { return }
     release(pin, disposition)
   }
 
@@ -88,8 +127,8 @@ public final class NetTxBridge {
     // Recovery is atomic in the queue. This second pass is only the hosted
     // teardown guarantee if composition ever violated that invariant; under
     // the bridge contract every queue-held pin was already removed above.
-    for (pin, release) in releases { release(pin, .deviceRemoved) }
-    releases.removeAll()
+    releaseTable.forEach { pin, release in release(pin, .deviceRemoved) }
+    releaseTable.removeAll()
     packets.deinitialize()
     packets.deallocate()
     flows.deinitialize()
@@ -147,9 +186,11 @@ public final class NetTxBridge {
     _ packet: TxPacket, pin: UInt64,
     released: @escaping (UInt64, TxDisposition) -> Void
   ) -> Bool {
-    guard pin != 0, releases[pin] == nil, bridge.publishReferenced(packet, pin: pin)
+    guard pin != 0, !releaseTable.contains(pin), bridge.publishReferenced(packet, pin: pin)
     else { return false }
-    releases[pin] = released
+    // Queue geometry is exactly the release-table geometry, so a successful
+    // queue insertion leaves exactly one callback slot for this new pin.
+    precondition(releaseTable.insert(pin, release: released))
     return true
   }
 

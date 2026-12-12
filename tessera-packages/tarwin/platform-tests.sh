@@ -1353,7 +1353,7 @@ if [ -s "$coverage_unwired_scripts" ] || [ -s "$coverage_unwired_suites" ]; then
 fi
 fi
 
-run_embedded_script "$root/kcore/tests/check-kernel-profile.sh" aarch64-none-none-elf
+run_embedded_script "$root/kcore/tests/check-kernel-profile.sh" aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi
 run_embedded_script "$root/tarwin-arch-aarch64/tests/check-kernel-profile.sh" aarch64-none-none-elf
 run_embedded_script "$root/tarwin-arch-x64/tests/check-kernel-profile.sh" x86_64-unknown-none-elf
 run_embedded_script "$root/tarwin-arch-rv64/tests/check-kernel-profile.sh" riscv64-none-none-eabi

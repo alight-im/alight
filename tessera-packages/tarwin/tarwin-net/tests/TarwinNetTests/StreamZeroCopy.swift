@@ -61,10 +61,12 @@ final class StreamZeroCopyTests: XCTestCase {
   }
 
   /// A worker with one stream established to a peer the test plays.
-  private func established(bridge: NetTxBridge?, offloads: InterfaceOffloads? = nil) -> NetWorker {
+  private func established(
+    bridge: NetTxBridge?, offloads: InterfaceOffloads? = nil, streamSourceCapacity: Int? = nil
+  ) -> NetWorker {
     let worker = NetWorker(
       capacity: 8, interface: 1, epoch: 1, bridge: bridge, entropy: { (77, nil) },
-      interfaceOffloads: offloads)
+      interfaceOffloads: offloads, streamSourceCapacity: streamSourceCapacity)
     worker.updateInterfaceAddresses([
       InterfaceAddress(family: .v4, bytes: [192, 0, 2, 2], prefixLength: 24)!
     ])
@@ -180,6 +182,18 @@ final class StreamZeroCopyTests: XCTestCase {
     XCTAssertEqual(worker.streamSourceCount, accepted)
     let copied = pattern(1000, seed: 9)
     XCTAssertEqual(worker.writeStream(endpoint, copied[...], at: 101, drain: false), copied.count)
+  }
+
+  func testFullFixedSourceRegistrySelectsTheCopyFallback() {
+    let worker = established(bridge: nil, streamSourceCapacity: 1)
+    XCTAssertEqual(worker.streamSourceCapacity, 1)
+    let first = SenderMemory(pattern(100))
+    XCTAssertNotNil(worker.sendStreamReferenced(endpoint, bytes: 100, at: 2, source: first.source))
+    XCTAssertEqual(worker.streamSourceCount, 1)
+    let second = SenderMemory(pattern(100))
+    XCTAssertNil(worker.sendStreamReferenced(endpoint, bytes: 100, at: 3, source: second.source))
+    XCTAssertTrue(second.outcomes.isEmpty)
+    XCTAssertEqual(worker.streamSourceCount, 1)
   }
 
   func testLargeSendTransmitsFromSenderMemoryAndCompletesWhenAcknowledged() {

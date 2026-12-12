@@ -668,6 +668,10 @@ public struct TcpConnection: ~Copyable {
   private let flights: TcpFlightSlab
   /// A previously attempted ACK was rejected by the egress queue.
   private var ackRetryPending = false
+  /// RFC 5961 challenge-ACK throttle window. A zero count means no window
+  /// is open; the first admitted challenge opens and charges the window.
+  private var challengeAckWindowStart: UInt64 = 0
+  private var challengeAckWindowCount = 0
   /// RFC 1122 delayed-acknowledgement state. `delayedAcknowledgementDelay`
   /// is composition policy in nanoseconds: zero is the mechanism's immediate-
   /// ACK compatibility mode, while the worker composition installs a positive
@@ -761,6 +765,14 @@ public struct TcpConnection: ~Copyable {
   /// unacknowledged. Nil (the default) means no ceiling: the retry budget
   /// alone bounds the connection, as before.
   public var userTimeout: UInt64?
+  /// RFC 5961 ACK throttling policy for challenge acknowledgments owed to
+  /// unacceptable synchronized-state RST or SYN evidence. At most
+  /// `challengeAckLimit` challenges are published inside each interval;
+  /// composition owns the exact tuning because the RFC leaves it to system
+  /// administrators. Zero in either value suppresses challenges, never the
+  /// ordinary ACKs TCP itself owes.
+  public var challengeAckLimit = 10
+  public var challengeAckInterval: UInt64 = 5_000_000_000
   /// Endpoint SendBuffer at mechanism level: the largest amount of
   /// application payload this stream may hold unacknowledged or not yet
   /// committed to sequence space. A live shrink never discards old bytes;
@@ -1250,6 +1262,32 @@ public struct TcpConnection: ~Copyable {
   private mutating func acknowledgeImmediately() {
     ackPending = true
     clearDelayedAck()
+  }
+
+  /// Admit one RFC 5961 challenge ACK under the connection's fixed-rate
+  /// window. Throttling only controls whether the acknowledgment is owed;
+  /// the unacceptable segment itself is always dropped and never changes
+  /// receive or lifecycle state.
+  private mutating func admitChallengeAck(at now: UInt64) -> Bool {
+    guard challengeAckLimit > 0, challengeAckInterval != 0 else { return false }
+    if challengeAckWindowCount != 0,
+      now &- challengeAckWindowStart >= challengeAckInterval
+    {
+      challengeAckWindowCount = 0
+    }
+    guard challengeAckWindowCount < challengeAckLimit else { return false }
+    if challengeAckWindowCount == 0 { challengeAckWindowStart = now }
+    challengeAckWindowCount += 1
+    return true
+  }
+
+  /// Mark the exact current acknowledgement RFC 5961 challenges with when
+  /// its rate policy admits one. Since stream acknowledgements are stateless
+  /// cumulative facts, the pump publication path already carries the exact
+  /// sequence and acknowledgement numbers when this becomes visible.
+  private mutating func acknowledgeChallenge(at now: UInt64) {
+    guard admitChallengeAck(at: now) else { return }
+    acknowledgeImmediately()
   }
 
   /// One contiguous payload segment under RFC 1122's delayed-ACK rule. The
@@ -3127,7 +3165,11 @@ public struct TcpConnection: ~Copyable {
       ? offset == 0 || (offset > 0 && offset < Int(rc.window))
       : rc.window > 0 && offset < Int(rc.window) && offset + len > 0
     if !acceptable {
-      if p.flags & 4 == 0 { acknowledgeImmediately() }
+      if p.flags & 4 == 0 {
+        // RFC 5961's SYN challenge applies irrespective of sequence number;
+        // an out-of-window RST is silent instead of becoming a presence oracle.
+        if p.flags & 2 != 0 { acknowledgeChallenge(at: now) } else { acknowledgeImmediately() }
+      }
       return true
     }
     if p.flags & 4 != 0 {
@@ -3149,12 +3191,12 @@ public struct TcpConnection: ~Copyable {
         }
         abort()
       } else {
-        acknowledgeImmediately()
+        acknowledgeChallenge(at: now)
       }
       return true
     }
     if p.flags & 2 != 0 {
-      acknowledgeImmediately()
+      acknowledgeChallenge(at: now)
       return true
     }
     // URG is not masked: in-stream composition semantics (RFC 9293 urgent

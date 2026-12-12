@@ -132,6 +132,15 @@ public struct TcpConnectionConfiguration: Equatable, Sendable {
   /// the connection is abandoned. Zero means the retransmission timer is
   /// unbounded; nonzero is the kernel's retry budget.
   public var maximumRetransmissionAttempts = 12
+  /// RFC 5961 ACK throttling policy for challenge acknowledgments emitted
+  /// in response to unacceptable synchronized-state RST or SYN evidence.
+  /// At most `challengeAckLimit` such acknowledgments are sent inside each
+  /// `challengeAckInterval`; both values are composition policy because the
+  /// RFC leaves their exact tuning to the system administrator. Zero in
+  /// either value disables challenge acknowledgments, never ordinary ACKs
+  /// owed by the base TCP state machine.
+  public var challengeAckLimit = 10
+  public var challengeAckInterval: UInt64 = 5_000_000_000
   public init() {}
 }
 
@@ -184,6 +193,9 @@ public struct TcpConnectionCore {
   public private(set) var sendUnacknowledged: TcpSequenceNumber
   public private(set) var sendNext: TcpSequenceNumber
   public private(set) var sendWindow = 0
+  /// RFC 5961 MAX.SND.WND: the largest scaled window this peer has ever
+  /// advertised. It bounds how far behind SND.UNA an ACK may credibly be.
+  public private(set) var maximumPeerWindow = 0
   public private(set) var sendWindowUpdateSequence = TcpSequenceNumber(0)
   public private(set) var sendWindowUpdateAcknowledgment = TcpSequenceNumber(0)
   public private(set) var peerWindowScale: UInt8 = 0
@@ -246,6 +258,10 @@ public struct TcpConnectionCore {
   private var recentTimestampTime: UInt64 = 0
   private var latestTimestampEcho: UInt32?
   private var lastAcknowledgmentSent = TcpSequenceNumber(0)
+  /// RFC 5961 challenge-ACK throttle window. A count of zero means no
+  /// window is open; the first admitted challenge both opens and charges it.
+  private var challengeAckWindowStart: UInt64 = 0
+  private var challengeAckWindowCount = 0
   private var retransmissionAttempts = 0
   private var lastInputAt: UInt64 = 0
   private var keepaliveUnanswered = 0
@@ -687,6 +703,7 @@ public struct TcpConnectionCore {
     let options = TcpInputOptionSummary(segment: segment)
     if options.malformed { events.malformed = true }
 
+    var consumedHandshakeSyn = false
     switch state {
     case .closed, .listen:
       if !segment.flags.contains(.rst) {
@@ -696,9 +713,11 @@ public struct TcpConnectionCore {
     case .synSent:
       inputSynSent(segment, options: options, ipMark: ipMark, now: now, events: &events, handler: handler)
       if state != .established, state != .synReceived { return events }
+      consumedHandshakeSyn = segment.flags.contains(.syn)
     case .synReceived:
       inputSynReceived(segment, options: options, ipMark: ipMark, now: now, events: &events, handler: handler)
       if state != .established, !state.synchronized { return events }
+      consumedHandshakeSyn = segment.flags.contains(.syn)
     default:
       break
     }
@@ -706,7 +725,7 @@ public struct TcpConnectionCore {
     if state.synchronized {
       inputSynchronized(
         segment, options: options, ipMark: ipMark, now: now,
-        events: &events, handler: handler)
+        handshakeSynConsumed: consumedHandshakeSyn, events: &events, handler: handler)
     }
     return events
   }
@@ -891,6 +910,7 @@ public struct TcpConnectionCore {
     // would remain behind the zero initial window even though the peer has
     // advertised space.
     sendWindow = scaledPeerWindow(window)
+    maximumPeerWindow = max(maximumPeerWindow, sendWindow)
     sendWindowUpdateSequence = segmentSequence
     sendWindowUpdateAcknowledgment = acknowledgment
     state = .established
@@ -930,10 +950,43 @@ public struct TcpConnectionCore {
     Int32(bitPattern: left &- right) < 0
   }
 
+  /// Admit one RFC 5961 challenge ACK under the configuration's fixed-rate
+  /// window. Wrapping subtraction is deliberate: monotonic-time ordering is
+  /// the composition's contract, and a wrapped clock difference cannot make
+  /// an old window look fresh forever.
+  private mutating func admitChallengeAck(now: UInt64) -> Bool {
+    guard configuration.challengeAckLimit > 0, configuration.challengeAckInterval != 0
+    else { return false }
+    if challengeAckWindowCount != 0,
+      now &- challengeAckWindowStart >= configuration.challengeAckInterval
+    {
+      challengeAckWindowCount = 0
+    }
+    guard challengeAckWindowCount < configuration.challengeAckLimit else { return false }
+    if challengeAckWindowCount == 0 { challengeAckWindowStart = now }
+    challengeAckWindowCount += 1
+    return true
+  }
+
+  /// Emit the exact challenge shape RFC 5961 requires when throttling
+  /// admits it. A throttled challenge is silently dropped with the segment
+  /// that caused it; the connection state does not change either way.
+  private mutating func emitChallengeAck(
+    now: UInt64, timestampEcho: UInt32?, handler: TcpEmitHandler
+  ) {
+    guard admitChallengeAck(now: now) else { return }
+    emit(
+      sequence: sendNext, flags: [.ack], payloadBytes: 0,
+      cause: .acknowledgment, now: now, timestampEcho: timestampEcho,
+      handler: handler)
+  }
+
   private mutating func inputSynchronized(
     _ segment: TcpSegmentView, options: TcpInputOptionSummary, ipMark: TcpIpEcn?,
-    now: UInt64, events: inout TcpConnectionEvents, handler: TcpEmitHandler
+    now: UInt64, handshakeSynConsumed: Bool = false,
+    events: inout TcpConnectionEvents, handler: TcpEmitHandler
   ) {
+    let consumedHandshakeSyn = handshakeSynConsumed && segment.sequence == initialReceiveSequence
     // A retransmission of the peer's FIN in TIME-WAIT restarts the full
     // two-MSL wait. Such a segment is behind RCV.NXT by construction, so it
     // must be recognized before the ordinary synchronized-state window test.
@@ -968,29 +1021,68 @@ public struct TcpConnectionCore {
     }
 
     guard sequenceAcceptable(segment) else {
-      emit(
-        sequence: sendNext, flags: [.ack], payloadBytes: 0, cause: .acknowledgment,
-        now: now, timestampEcho: options.timestamp?.value, handler: handler)
+      if segment.flags.contains(.syn) {
+        // RFC 5961's SYN challenge applies irrespective of sequence number.
+        if !consumedHandshakeSyn {
+          emitChallengeAck(now: now, timestampEcho: options.timestamp?.value, handler: handler)
+        }
+      } else if !segment.flags.contains(.rst) {
+        // RFC 9293's out-of-window ACK does not apply to RST: RFC 5961
+        // makes an out-of-window reset silent so reset probes cannot use
+        // the reply as a connection-presence oracle.
+        emit(
+          sequence: sendNext, flags: [.ack], payloadBytes: 0, cause: .acknowledgment,
+          now: now, timestampEcho: options.timestamp?.value, handler: handler)
+      }
       return
     }
 
     if segment.flags.contains(.rst) {
-      // RFC 9293 reset validation: in synchronized states a reset must lie
-      // in the receive window; exact-edge and window probes are accepted by
-      // the sequenceAcceptable rule above.
+      // RFC 5961 reset validation: sequenceAcceptable has already proved
+      // that the reset lies in the receive window, but only the exact
+      // receive edge is teardown evidence. Every other in-window sequence
+      // number is answered once with a current ACK so a genuine peer can
+      // resynchronize while blind in-window noise cannot close the flow.
+      guard segment.sequence == receiveWindow.receiveNext else {
+        emitChallengeAck(now: now, timestampEcho: options.timestamp?.value, handler: handler)
+        return
+      }
       events.resetReceived = true
       transitionClosed(events: &events)
       return
     }
 
-    if segment.flags.contains(.syn) {
-      // A SYN inside synchronized states is a protocol error unless it is
-      // the exact handshake retransmission handled before this point.
-      emitReset(for: segment, now: now, handler: handler)
-      transitionClosed(events: &events)
+    if segment.flags.contains(.syn), !consumedHandshakeSyn {
+      // RFC 5961 blind-SYN mitigation: once synchronized, a SYN inside the
+      // receive window is never teardown evidence. Answer with the current
+      // acknowledgment so a genuine peer can resynchronize, then discard the
+      // segment with the connection intact. The handshake-completing SYN
+      // itself is excluded only because this state machine deliberately
+      // continues that same segment into synchronized processing for any
+      // data or FIN it carries; a later SYN at even the same sequence
+      // number is a challenge like any other.
+      emitChallengeAck(now: now, timestampEcho: options.timestamp?.value, handler: handler)
       return
     }
     guard segment.flags.contains(.ack) else { return }
+
+    // RFC 5961 data-injection mitigation: an ACK is credible only in the
+    // range SND.UNA - MAX.SND.WND through SND.NXT. A sequence number can
+    // otherwise carry payload or FIN/FIN-close evidence into the connection
+    // merely because an attacker guessed it inside the receive window. The
+    // answer is the ordinary current ACK and the rest of the segment is
+    // discarded; this is not one of the RST/SYN challenge classes and is
+    // therefore outside the challenge-ACK throttle.
+    let oldestAcceptableAck = sendUnacknowledged - UInt32(maximumPeerWindow)
+    if segment.acknowledgment.isBefore(oldestAcceptableAck)
+      || segment.acknowledgment.isAfter(sendNext)
+    {
+      emit(
+        sequence: sendNext, flags: [.ack], payloadBytes: 0,
+        cause: .acknowledgment, now: now, timestampEcho: options.timestamp?.value,
+        handler: handler)
+      return
+    }
 
     if let stamp = options.timestamp,
       segment.sequence.isAtOrBefore(lastAcknowledgmentSent)
@@ -1079,6 +1171,7 @@ public struct TcpConnectionCore {
         && sendWindowUpdateAcknowledgment.isAtOrBefore(segment.acknowledgment))
     {
       sendWindow = scaledPeerWindow(segment.window)
+      maximumPeerWindow = max(maximumPeerWindow, sendWindow)
       sendWindowUpdateSequence = segment.sequence
       sendWindowUpdateAcknowledgment = segment.acknowledgment
     }

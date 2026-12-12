@@ -176,7 +176,7 @@ public struct KernelEarlyBootProcessDirectory {
   public mutating func bind(
     process: UInt64, state: UnsafeMutablePointer<ProcessCallState>
   ) -> Bool {
-    bind(
+    unsafe bind(
       process: process, state: state,
       preinstalled: UnsafeBufferPointer<KernelEarlyBootHandleEvidence>(start: nil, count: 0))
   }

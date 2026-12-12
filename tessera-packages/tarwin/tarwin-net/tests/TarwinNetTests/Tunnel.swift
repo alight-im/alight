@@ -97,6 +97,66 @@ final class TunnelTests: XCTestCase {
     XCTAssertEqual(store.table.withTunnel(22) { $0.queuedPackets }, 0)
   }
 
+  func testTunnelSelectionKeyDrawsRemainAtActivation() {
+    var draws = 0
+    let worker = NetWorker(
+      capacity: 8, interface: 1, epoch: 1,
+      entropy: {
+        draws += 1
+        return (UInt32(draws), nil)
+      })
+    let constructed = draws
+    XCTAssertTrue(makeTunnel(worker, koid: 9))
+    XCTAssertEqual(draws - constructed, 4, "the first empty selection is keyed at activation")
+    worker.destroyEndpoint(koid: 9)
+    XCTAssertTrue(makeTunnel(worker, koid: 10))
+    XCTAssertEqual(draws - constructed, 8, "an emptied selection is keyed afresh")
+  }
+
+  func testFixedTunnelRouteMemoryRefusesGrowthHonestly() {
+    let worker = NetWorker(
+      capacity: 8, interface: 1, epoch: 1, entropy: { (0x1234_5678, nil) },
+      endpointLimit: 2, tunnelRouteCapacity: 1, tunnelRouteLimitPerTunnel: 1)
+    XCTAssertEqual(worker.tunnelRouteCapacity, 1)
+    XCTAssertTrue(makeTunnel(worker, koid: 9))
+    XCTAssertTrue(worker.createEndpoint(koid: 10))
+    XCTAssertNil(
+      worker.activateTunnelEndpoint(koid: 10, entitlements: NetWorker.networkVpn))
+    let captureAll = NetworkTunnelRoute(family: .v4, prefix: [0, 0, 0, 0], prefixLength: 0)!
+    let host = NetworkTunnelRoute(family: .v4, prefix: [192, 0, 2, 9], prefixLength: 32)!
+    XCTAssertNil(worker.configureTunnel(koid: 9, routes: [captureAll], entitlements: NetWorker.networkVpn))
+
+    // The second tunnel's nonconflicting route would need a second fixed
+    // route slot. Nothing half-installs and the first tunnel's selection
+    // remains intact.
+    XCTAssertEqual(
+      worker.configureTunnel(koid: 10, routes: [host], entitlements: NetWorker.networkVpn),
+      .tableFull)
+    XCTAssertEqual(worker.tunnelSnapshot(9)?.routes, 1)
+    XCTAssertEqual(worker.tunnelSnapshot(10)?.routes, 0)
+
+    // Withdrawing the first selection reuses fixed memory; it is not growth
+    // deferred until a later configuration.
+    XCTAssertNil(worker.clearTunnelRoutes(koid: 9, entitlements: NetWorker.networkVpn))
+    XCTAssertNil(worker.configureTunnel(koid: 10, routes: [host], entitlements: NetWorker.networkVpn))
+    XCTAssertEqual(worker.tunnelSnapshot(10)?.routes, 1)
+  }
+
+  func testTunnelRouteLimitIsAtomicPolicyRefusal() {
+    let worker = NetWorker(
+      capacity: 8, interface: 1, epoch: 1, entropy: { (0x1234_5678, nil) },
+      endpointLimit: 1, tunnelRouteCapacity: 2, tunnelRouteLimitPerTunnel: 1)
+    XCTAssertTrue(makeTunnel(worker, koid: 9))
+    let first = NetworkTunnelRoute(family: .v4, prefix: [192, 0, 2, 0], prefixLength: 24)!
+    let second = NetworkTunnelRoute(family: .v4, prefix: [198, 51, 100, 0], prefixLength: 24)!
+    XCTAssertEqual(
+      worker.configureTunnel(koid: 9, routes: [first, second], entitlements: NetWorker.networkVpn),
+      .invalidTuple)
+    XCTAssertEqual(worker.tunnelSnapshot(9)?.routes, 0)
+    XCTAssertNil(worker.configureTunnel(koid: 9, routes: [first], entitlements: NetWorker.networkVpn))
+    XCTAssertEqual(worker.tunnelSnapshot(9)?.routes, 1)
+  }
+
   func testTunnelRequiresVpnEntitlementAndCapturesSelectedEgress() {
     let worker = makeWorker()
     XCTAssertTrue(worker.createEndpoint(koid: 9))

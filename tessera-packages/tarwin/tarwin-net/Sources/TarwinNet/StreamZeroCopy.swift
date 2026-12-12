@@ -54,18 +54,18 @@ extension NetWorker {
     guard bytes > 0, !applicationPolicy.refuses(koid),
       case .stream(let connection, nil)? = endpoints[koid], nextStreamSource < .max
     else { return nil }
-    nextStreamSource += 1
-    let token = nextStreamSource
+    let token = nextStreamSource + 1
     // Registered first: the write below may already publish segments that
-    // name the token.
-    streamSources[token] = source
-    streamSourceConnections[token] = connection
+    // name the token. Fixed-memory refusal simply selects the caller's
+    // copying path, like every other unavailable referenced-send resource.
+    guard streamSources.insert(token: token, connection: connection, source: source)
+    else { return nil }
+    nextStreamSource = token
     let accepted = pump.writeReferenced(
       connection, TcpReference(source: token, offset: 0, count: bytes), sink: streamReferenceSink,
       at: now, publish: { self.publishEgress($0) })
     guard accepted else {
-      streamSources[token] = nil
-      streamSourceConnections[token] = nil
+      _ = streamSources.remove(token)
       return nil
     }
     markSignalDirty(koid)
@@ -81,8 +81,7 @@ extension NetWorker {
   public func drainStreamReleases() {
     guard !streamReferenceSink.isEmpty else { return }
     for entry in streamReferenceSink.drain() {
-      streamSourceConnections[entry.source] = nil
-      streamSources.removeValue(forKey: entry.source)?.released(entry.delivered)
+      streamSources.remove(entry.source)?.source.released(entry.delivered)
     }
   }
 
@@ -91,9 +90,9 @@ extension NetWorker {
   /// bytes it accepted are still delivered; if the memory cannot be read the
   /// connection is reset. The source's `released` is not called.
   public func withdrawStreamSource(_ token: UInt64, endpoint koid: UInt64) {
-    guard let source = streamSources.removeValue(forKey: token),
-      let connection = streamSourceConnections.removeValue(forKey: token)
-    else { return }
+    guard let removed = streamSources.remove(token) else { return }
+    let source = removed.source
+    let connection = removed.connection
     let kept = pump.adoptReferences(connection, source: token, read: source.read)
     if !kept {
       _ = pump.reset(connection, at: clock) { self.publishEgress($0) }
@@ -111,7 +110,7 @@ extension NetWorker {
   ) -> Bool? {
     // Filters, tunnels and loopback need the packet's bytes in one piece.
     guard let bridge, !loopback, egressPacketFilterCount == 0,
-      tunnelRoutes.tunnel(forPacket: egress.bytes) == nil
+      egress.bytes.withPacketBytes({ tunnelRoutes.tunnel(forPacket: $0) }) == nil
     else { return nil }
     var header = egress.bytes
     var offloads: UInt32 = 0
@@ -151,7 +150,13 @@ extension NetWorker {
       segmentSize: segmentSize,
       costBytes: UInt32(min(wireCost ?? frameBytes, Int(UInt32.max))),
       scatterVectors: UInt32(scatter.vectors.count))
-    registerReferencedTransmit(pin: scatter.token, vectors: scatter.vectors, packet: header)
+    guard registerReferencedTransmit(pin: scatter.token, vectors: scatter.vectors, packet: header)
+    else {
+      source.releasePin(scatter.token)
+      // Metadata memory is composition-full. Copying is still exact and is
+      // the same fallback used when the reference path does not apply.
+      return nil
+    }
     let forget = referencedTransmitForgetter()
     let releasePin = source.releasePin
     let published = bridge.publishReferenced(packet, pin: scatter.token) { token, _ in
@@ -171,7 +176,7 @@ extension NetWorker {
   /// A stream segment with a referenced payload as one contiguous packet
   /// with a complete checksum, for the paths that cannot carry references.
   func materializeReferencedStream(_ egress: NetEgress, _ range: TcpReference) -> NetEgress? {
-    guard let source = streamSources[range.source],
+    guard let source = streamSources.source(range.source),
       let payload = source.read(range.offset, range.count), payload.count == range.count
     else { return nil }
     var bytes = egress.bytes

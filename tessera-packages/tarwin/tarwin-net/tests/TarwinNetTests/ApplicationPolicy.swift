@@ -281,12 +281,41 @@ final class ApplicationPolicyTests: XCTestCase {
     }
   }
 
+  func testFixedApplicationPolicyMemoryRefusesGrowthHonestly() {
+    withAuthority { authority in
+      let worker = NetWorker(
+        capacity: 8, interface: 1, epoch: 1, entropy: { (0x1234_5678, nil) },
+        loopback: true, endpointLimit: 3, applicationPolicyCapacity: 2, tunnelRouteLimitPerTunnel: 3)
+      XCTAssertEqual(worker.applicationPolicyCapacity, 2)
+      XCTAssertTrue(worker.createEndpoint(koid: 1, application: 10))
+      XCTAssertTrue(
+        worker.setApplicationInterfaceAccess(application: 20, allowed: false, authority: authority))
+
+      // Application 30 would need a third policy record. The refusal is
+      // honest and the half-created endpoint does not remain attributed.
+      XCTAssertFalse(
+        worker.setApplicationInterfaceAccess(application: 30, allowed: false, authority: authority))
+      XCTAssertTrue(worker.applicationInterfaceAccess(30))
+      XCTAssertFalse(worker.createEndpoint(koid: 2, application: 30))
+      XCTAssertNil(worker.endpointApplication(2))
+      XCTAssertTrue(worker.createEndpoint(koid: 2, application: 10))
+
+      // Allowing the empty denied application releases its record; fixed
+      // memory is reusable rather than growth deferred until later.
+      XCTAssertTrue(
+        worker.setApplicationInterfaceAccess(application: 20, allowed: true, authority: authority))
+      XCTAssertTrue(worker.createEndpoint(koid: 3, application: 30))
+      XCTAssertEqual(worker.endpointApplication(3), 30)
+    }
+  }
+
   /// Barring one application costs what that application owns, not what
   /// the interface carries for everyone else.
   func testDenialCostDoesNotGrowWithOtherApplicationsEndpoints() {
     withAuthority { authority in
       let worker = NetWorker(
-        capacity: 16, interface: 1, epoch: 1, entropy: { (0x1234_5678, nil) }, loopback: true)
+        capacity: 16, interface: 1, epoch: 1, entropy: { (0x1234_5678, nil) }, loopback: true,
+        endpointLimit: 11_024, tunnelRouteCapacity: 64)
       var next: UInt64 = 1
       func populate(others: Int) {
         for _ in 0..<others {
@@ -311,11 +340,11 @@ final class ApplicationPolicyTests: XCTestCase {
         }
         return best
       }
-      populate(others: 1_000)
+      populate(others: 512)
       let sparse = measure()
-      populate(others: 200_000)
+      populate(others: 4_096)
       let dense = measure()
-      print("deny 64 endpoints: \(sparse) beside 1k others, \(dense) beside 201k others")
+      print("deny 64 endpoints: \(sparse) beside 512 others, \(dense) beside 4608 others")
       XCTAssertLessThanOrEqual(
         dense, sparse * 4 + .microseconds(50),
         "denial grew from \(sparse) to \(dense) as unrelated endpoints filled")

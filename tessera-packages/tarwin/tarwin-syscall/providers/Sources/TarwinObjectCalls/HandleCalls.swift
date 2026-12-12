@@ -125,11 +125,21 @@ public struct HandleCalls<C: HandleCallContext>: CallProvider {
         return valid ? CallResult() : Self.error(2)
       }
     case TarwinCall.handleDuplicate, TarwinCall.handleReplace:
+      let duplicate = number == TarwinCall.handleDuplicate
+      let rights = unsafe words[1]
+      // The all-ones same-rights sentinel exists only for duplication. Every
+      // other request is a rights mask, so bits outside the object model are
+      // malformed wire input rather than capability evidence. Reduction and
+      // duplication authority remain the table's AccessDenied decision below.
+      if rights == UInt64.max {
+        guard duplicate else { return Self.error(1) }
+      } else {
+        guard rights & ~TarwinRights.validMask == 0 else { return Self.error(1) }
+      }
       return context.withWriter { table, lifecycle in
-        let duplicate = number == TarwinCall.handleDuplicate
         var publication: HandleReplacementPublication?
         switch unsafe table.derive(
-          name, rights: words[1], duplicate: duplicate,
+          name, rights: rights, duplicate: duplicate,
           replacementPublished: { publication = $0 })
         {
         case .invalidHandle: return Self.error(2)
