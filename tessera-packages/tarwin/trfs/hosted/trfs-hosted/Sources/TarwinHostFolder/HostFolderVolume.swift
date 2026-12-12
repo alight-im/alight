@@ -27,6 +27,11 @@ private func linuxRenameat2(
 ) -> Int32
 @_silgen_name("fallocate")
 private func linuxFallocate(_ fd: Int32, _ mode: Int32, _ offset: Int, _ length: Int) -> Int32
+// syncfs(2), glibc 2.14: the host operation whose durability scope is the
+// whole filesystem beneath one descriptor, rather than only that descriptor's
+// directory entry or inode.
+@_silgen_name("syncfs")
+private func linuxSyncfs(_ fd: Int32) -> Int32
 #endif
 #if os(macOS)
 // renameatx_np with RENAME_EXCL (4) or RENAME_SWAP (2): the exchange and
@@ -102,6 +107,24 @@ public final class HostFolderVolume: @unchecked Sendable {
     case untried, unavailable, watching(HostFolderWatcher)
   }
   private let watchState = Mutex(WatchState.untried)
+  #if os(macOS)
+  /// Open descriptors for the objects this server changed since the last
+  /// successful volume sync. Darwin has no syncfs operation, while fsync is
+  /// object-scoped; retaining a descriptor is what keeps the exact object
+  /// available across rename and unlink until its mutations are forced out.
+  /// A descriptor duplication failure is not ignored: the mutation is synced
+  /// immediately where possible, and otherwise the volume records that it can
+  /// no longer prove a later sync rather than falsely answering success.
+  private struct DirtyState {
+    var fds: [UInt64: Int32] = [:]
+    var lost = false
+  }
+  private let dirty = Mutex(DirtyState())
+  /// Scale/proof instrumentation for host tests: how many exact object
+  /// descriptors volume sync currently retains. Not part of the served
+  /// contract, just as the host directory scan counters are not.
+  var syncProofDescriptors: Int { dirty.withLock { $0.fds.count } }
+  #endif
 
   public convenience init?(path: String, readOnly: Bool = false) {
     let fd = open(path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
@@ -121,7 +144,101 @@ public final class HostFolderVolume: @unchecked Sendable {
     rootFD = fd
     self.readOnly = readOnly
   }
-  deinit { close(rootFD) }
+  deinit {
+    #if os(macOS)
+    dirty.withLock { state in
+      for (_, fd) in state.fds { close(fd) }
+      state.fds.removeAll()
+    }
+    #endif
+    close(rootFD)
+  }
+
+  // MARK: durability
+
+  /// Force one object to stable storage with the strongest operation the
+  /// host exposes. This is the existing per-object flush rule; volume sync
+  /// applies it to every object the server changed, never only to the grant
+  /// directory.
+  private static func synchronizeFD(_ fd: Int32) -> Bool {
+    while true {
+      #if os(macOS)
+      // fsync without F_FULLFSYNC can leave the drive's own volatile cache
+      // unflushed, so it is not evidence of the stable-storage answer. A
+      // backing filesystem without the full operation must fail sync rather
+      // than silently receive a weaker meaning.
+      if fcntl(fd, F_FULLFSYNC) == 0 { return true }
+      #else
+      if fsync(fd) == 0 { return true }
+      #endif
+      if errno != EINTR { return false }
+    }
+  }
+
+  /// Whether two open descriptors name the same host inode. A path can be
+  /// replaced while the volume retains durability proof for the inode that
+  /// used to occupy it, so path equality is never evidence for dropping that
+  /// proof.
+  private static func sameObject(_ a: Int32, _ b: Int32) -> Bool {
+    var sa = stat(), sb = stat()
+    guard fstat(a, &sa) == 0, fstat(b, &sb) == 0 else { return false }
+    return sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino
+  }
+
+  #if os(macOS)
+  /// Remember that `node` changed, using a duplicate of the operation's open
+  /// descriptor. The duplicate means the later sync names the same inode even
+  /// when every path to it has since moved or disappeared. If duplication
+  /// fails, syncing the operation descriptor before it closes still covers
+  /// all mutations of that inode to date; only a failure of that immediate
+  /// sync makes durability unprovable.
+  private func trackDirty(_ node: UInt64, fd: Int32) {
+    let copy = fcntl(fd, F_DUPFD_CLOEXEC, Int32(0))
+    guard copy >= 0 else {
+      if Self.synchronizeFD(fd) {
+        dirty.withLock { state in
+          if let old = state.fds[node] {
+            close(old)
+            state.fds[node] = nil
+          }
+        }
+      } else {
+        dirty.withLock { $0.lost = true }
+      }
+      return
+    }
+    dirty.withLock { state in
+      if let old = state.fds[node] { close(old) }
+      state.fds[node] = copy
+    }
+  }
+
+  /// Sync every object changed since the last successful volume sync. The
+  /// dirty lock is the sync serial section as well as the table's lock: a
+  /// mutation completing while synchronization runs joins the next generation
+  /// rather than having its untested descriptor closed by this one, and two
+  /// concurrent volume syncs can neither close the same descriptor twice nor
+  /// both report one object's evidence. Descriptors stay open on failure so a
+  /// later sync retries exactly the same object set; they are closed only
+  /// after every object has accepted the durability operation. `lost` is
+  /// terminal proof damage: the volume cannot invent a success answer for
+  /// mutations it failed to keep.
+  private func synchronizeDirty() -> Bool {
+    dirty.withLock { state in
+      guard !state.lost else { return false }
+      for fd in Set(state.fds.values) {
+        guard Self.synchronizeFD(fd) else { return false }
+      }
+      for (_, fd) in state.fds { close(fd) }
+      state.fds.removeAll()
+      return true
+    }
+  }
+  #else
+  /// Linux uses syncfs for volume durability, so retaining per-object dirty
+  /// descriptors is unnecessary there.
+  private func trackDirty(_ node: UInt64, fd: Int32) {}
+  #endif
 
   // MARK: node table
 
@@ -628,6 +745,7 @@ public final class HostFolderVolume: @unchecked Sendable {
         }
       } while n < 0 && errno == EINTR
       guard n >= 0 else { return (Self.status(errno), 0) }
+      if n > 0 { trackDirty(r.node, fd: fd) }
       return (.ok, UInt32(n))
 
     case .allocate:
@@ -635,7 +753,9 @@ public final class HostFolderVolume: @unchecked Sendable {
       // (the values of LibTessera's AllocateOptions; never both hole and
       // zero). On Linux all three are the fallocate modes of the same
       // meaning. On macOS zeroing is an ordinary write of zeros, which is
-      // exactly its semantics, and the other two are unsupported.
+      // exactly its semantics; hole punching and end-of-file preallocation
+      // use Darwin's exact operations where their narrower backing contract
+      // covers the request.
       guard r.output == 0, r.inputBytes == 12, r.offset <= UInt64(Int64.max),
         let payload = shares.load(request: r.id, share: r.input, length: 12), payload.count == 12
       else { return (.invalid, 0) }
@@ -673,14 +793,14 @@ public final class HostFolderVolume: @unchecked Sendable {
         var info = stat()
         guard fstat(fd, &info) == 0 else { return (Self.status(errno), 0) }
         guard info.st_size > off_t(r.offset) else { return (.ok, 0) }
-        let end = min(UInt64(info.st_size), r.offset + length)
+        let inside = min(length, UInt64(info.st_size) - r.offset)
         let block = UInt64(max(info.st_blksize, 1))
-        guard r.offset % block == 0, (end - r.offset) % block == 0 else {
+        guard r.offset % block == 0, inside % block == 0 else {
           return (.unsupported, 0)
         }
         var hole = fpunchhole_t(
           fp_flags: 0, reserved: 0, fp_offset: off_t(r.offset),
-          fp_length: off_t(end - r.offset))
+          fp_length: off_t(inside))
         guard fcntl(fd, F_PUNCHHOLE, &hole) == 0 else {
           // EINVAL here is the filesystem rejecting this hole's alignment:
           // the request itself was already range-checked. That is a
@@ -688,14 +808,44 @@ public final class HostFolderVolume: @unchecked Sendable {
           if errno == ENOTSUP || errno == ENOSYS || errno == EINVAL { return (.unsupported, 0) }
           return (Self.status(errno), 0)
         }
+        trackDirty(r.node, fd: fd)
         return (.ok, 0)
       }
-      if !zero { return (.unsupported, 0) }
+      if !zero {
+        // Darwin preallocates only newly allocated bytes at the end of a
+        // file. That is exactly the A.5 preallocation of a range which
+        // starts at EOF: F_ALLOCATEALL either reserves the whole length or
+        // nothing, F_ALLOCATEPERSIST keeps it after this descriptor closes,
+        // and the logical file size does not move. Darwin has no equivalent
+        // for a range inside or only crossing EOF, so those ranges remain
+        // unsupported rather than being approximated.
+        var info = stat()
+        guard fstat(fd, &info) == 0 else { return (Self.status(errno), 0) }
+        guard info.st_size >= 0, UInt64(info.st_size) == r.offset,
+          length <= UInt64(Int64.max)
+        else { return (.unsupported, 0) }
+        var store = fstore_t()
+        store.fst_flags = UInt32(F_ALLOCATEALL | F_ALLOCATEPERSIST)
+        store.fst_posmode = F_PEOFPOSMODE
+        store.fst_offset = 0
+        store.fst_length = off_t(length)
+        store.fst_bytesalloc = 0
+        guard fcntl(fd, F_PREALLOCATE, &store) == 0 else {
+          if errno == ENOTSUP || errno == ENOSYS || errno == EINVAL || errno == EOPNOTSUPP {
+            return (.unsupported, 0)
+          }
+          return (Self.status(errno), 0)
+        }
+        guard store.fst_bytesalloc >= off_t(length) else { return (.io, 0) }
+        trackDirty(r.node, fd: fd)
+        return (.ok, 0)
+      }
       // Zeroing is an ordinary write of zeros, but only inside the file:
       // like the Linux keep-size modes and TRFS itself, the range beyond
       // EOF has no bytes to change and the length never grows.
       var info = stat()
-      guard fstat(fd, &info) == 0, info.st_size > off_t(r.offset) else { return (.ok, 0) }
+      guard fstat(fd, &info) == 0 else { return (Self.status(errno), 0) }
+      guard info.st_size > off_t(r.offset) else { return (.ok, 0) }
       let inside = min(length, UInt64(info.st_size) - r.offset)
       var zeros = [UInt8](repeating: 0, count: 1 << 16)
       var at: UInt64 = 0
@@ -704,11 +854,23 @@ public final class HostFolderVolume: @unchecked Sendable {
         let n = zeros.withUnsafeBytes {
           pwrite(fd, $0.baseAddress!, Int(piece), off_t(r.offset) + off_t(at))
         }
-        if n < 0, errno == EINTR { continue }
-        guard n > 0 else { return (Self.status(errno), 0) }
+        if n < 0 {
+          let writeError = errno
+          if writeError == EINTR { continue }
+          // Earlier pieces of this zero range have already mutated the
+          // file even though the operation as a whole failed. Volume sync
+          // must still carry those bytes to stable storage.
+          if at > 0 { trackDirty(r.node, fd: fd) }
+          return (Self.status(writeError), 0)
+        }
+        guard n > 0 else {
+          if at > 0 { trackDirty(r.node, fd: fd) }
+          return (.io, 0)
+        }
         at += UInt64(n)
       }
       zeros.removeAll()
+      trackDirty(r.node, fd: fd)
       return (.ok, 0)
       #endif
 
@@ -717,7 +879,9 @@ public final class HostFolderVolume: @unchecked Sendable {
       let fd = openFile(path, O_WRONLY)
       guard fd >= 0 else { return (Self.status(errno), 0) }
       defer { close(fd) }
-      return ftruncate(fd, off_t(r.offset)) == 0 ? (.ok, 0) : (Self.status(errno), 0)
+      guard ftruncate(fd, off_t(r.offset)) == 0 else { return (Self.status(errno), 0) }
+      trackDirty(r.node, fd: fd)
+      return (.ok, 0)
 
     case .create:
       guard r.offset == 1 || r.offset == 2, r.outputBytes >= 8 else { return (.invalid, 0) }
@@ -733,6 +897,7 @@ public final class HostFolderVolume: @unchecked Sendable {
         return f >= 0
       }
       guard ok else { return (Self.status(errno), 0) }
+      trackDirty(r.node, fd: d)
       invalidateListings(r.node)
       return reply(le(id(for: path + [n])))
 
@@ -764,6 +929,7 @@ public final class HostFolderVolume: @unchecked Sendable {
         }
         return (Self.status(errno), 0)
       }
+      trackDirty(r.node, fd: destination)
       return (.ok, 0)
       #else
       return (.unsupported, 0)
@@ -799,6 +965,7 @@ public final class HostFolderVolume: @unchecked Sendable {
         }
       }
       guard rc == 0 else { return (Self.status(errno), 0) }
+      trackDirty(r.other, fd: destinationDirectory)
       invalidateListings(r.other)
       _ = id(for: destination + [n])
       return (.ok, 0)
@@ -826,6 +993,7 @@ public final class HostFolderVolume: @unchecked Sendable {
         }
       }
       guard created == 0 else { return (Self.status(errno), 0) }
+      trackDirty(r.node, fd: d)
       invalidateListings(r.node)
       return reply(le(id(for: path + [linkName])))
 
@@ -839,6 +1007,7 @@ public final class HostFolderVolume: @unchecked Sendable {
       let rc = Self.cstr(n) { unlinkat(d, $0, Self.kind(st).dir ? AT_REMOVEDIR : 0) }
       // Symbolic links themselves are removed here; their target is never opened.
       guard rc == 0 else { return (Self.status(errno), 0) }
+      trackDirty(r.node, fd: d)
       invalidateListings(r.node)
       forget(path + [n])
       return (.ok, 0)
@@ -893,6 +1062,8 @@ public final class HostFolderVolume: @unchecked Sendable {
         if let status = Self.renameModeStatus(errno) { return (status, 0) }
         return (Self.status(errno), 0)
       }
+      trackDirty(r.node, fd: a)
+      trackDirty(r.other, fd: b)
       invalidateListings(r.node, r.other)
       if mode == .exchange { exchangePaths(from, dest) } else { move(from, dest) }
       return (.ok, 0)
@@ -900,13 +1071,61 @@ public final class HostFolderVolume: @unchecked Sendable {
     case .flush, .sync:
       guard r.input == 0, r.output == 0, r.offset == 0 else { return (.invalid, 0) }
       if readOnly { return (.ok, 0) }
-      let fd = r.op == .sync || path.isEmpty ? dup(rootFD) : openFile(path, O_RDONLY)
+      #if os(macOS)
+      if r.op == .sync {
+        // Darwin fsync is object-scoped and has no syncfs. The volume answer
+        // is built from exact per-object evidence instead: mutations retain
+        // their object's descriptor across rename and unlink until every
+        // retained object accepts F_FULLFSYNC.
+        return synchronizeDirty() ? (.ok, 0) : (.io, 0)
+      }
+      #endif
+      let fd: Int32
+      if r.op == .sync || path.isEmpty {
+        fd = dup(rootFD)
+      } else {
+        // fsync names an inode, not the access direction of one descriptor.
+        // A write-only host file must still answer File.flush; trying the
+        // write form first keeps that exact object available without denying
+        // the read-only files and directories the same operation already
+        // served. The read form is also the only one a directory accepts.
+        let writable = openFile(path, O_WRONLY)
+        fd = writable >= 0 ? writable : openFile(path, O_RDONLY)
+      }
       guard fd >= 0 else { return (Self.status(errno), 0) }
       defer { close(fd) }
-      #if os(macOS)
-      if fcntl(fd, F_FULLFSYNC) == 0 { return (.ok, 0) }
+      #if os(Linux)
+      if r.op == .sync {
+        // The volume operation is not directory-entry durability. syncfs
+        // names the backing filesystem beneath the grant root and completes
+        // only after its dirty data and metadata are on stable storage. As
+        // with the per-object operation, interruption before that terminal
+        // answer is not evidence of failure.
+        while true {
+          if linuxSyncfs(fd) == 0 { return (.ok, 0) }
+          if errno != EINTR { break }
+        }
+        return errno == ENOSYS ? (.unsupported, 0) : (Self.status(errno), 0)
+      }
       #endif
-      return fsync(fd) == 0 ? (.ok, 0) : (.io, 0)
+      let synchronized = Self.synchronizeFD(fd)
+      #if os(macOS)
+      if synchronized, r.op == .flush {
+        // This descriptor was opened after the server's serialized mutation,
+        // so its full sync covers every earlier mutation of the same object
+        // too. Volume sync need not retain redundant proof for that node —
+        // but only when the path still names that object. If outside mutation
+        // replaced it, this flush concerned the replacement and the retained
+        // inode remains exactly the proof volume sync must keep.
+        dirty.withLock { state in
+          if let old = state.fds[r.node], Self.sameObject(fd, old) {
+            close(old)
+            state.fds[r.node] = nil
+          }
+        }
+      }
+      #endif
+      return synchronized ? (.ok, 0) : (.io, 0)
 
     case .readLink:
       // Read the link object itself with readlinkat. Opening the target is
@@ -963,7 +1182,9 @@ public final class HostFolderVolume: @unchecked Sendable {
       let fd = openXattrNode(path)
       guard fd >= 0 else { return (Self.status(errno), 0) }
       defer { close(fd) }
-      return xattrSet(fd, n, value: value) == 0 ? (.ok, 0) : (Self.status(errno), 0)
+      guard xattrSet(fd, n, value: value) == 0 else { return (Self.status(errno), 0) }
+      trackDirty(r.node, fd: fd)
+      return (.ok, 0)
 
     case .listXattr:
       // Output is every attribute name, each terminated by zero, sorted for a
@@ -996,7 +1217,9 @@ public final class HostFolderVolume: @unchecked Sendable {
       let fd = openXattrNode(path)
       guard fd >= 0 else { return (Self.status(errno), 0) }
       defer { close(fd) }
-      return xattrRemove(fd, n) == 0 ? (.ok, 0) : (Self.status(errno), 0)
+      guard xattrRemove(fd, n) == 0 else { return (Self.status(errno), 0) }
+      trackDirty(r.node, fd: fd)
+      return (.ok, 0)
 
     case .statFileSystem:
       guard r.input == 0, r.offset == 0, r.outputBytes >= 64 else { return (.invalid, 0) }

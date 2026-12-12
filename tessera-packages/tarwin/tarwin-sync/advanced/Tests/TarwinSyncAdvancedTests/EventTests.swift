@@ -6,6 +6,8 @@ import XCTest
 @testable import TarwinSync
 @testable import TarwinSyncAdvanced
 
+private struct ScopedEventFailure: Error {}
+
 /// Fixed pinned storage for one kernel event. The reference object is only
 /// the host test's pinning box; the primitive remains noncopyable and performs
 /// no allocation after initialization.
@@ -514,6 +516,130 @@ final class EventTests: XCTestCase {
     XCTAssertEqual(
       fixture.event.snapshot(),
       KernelEventSnapshot(signaled: true, manualReset: true, queued: 0))
+  }
+
+  /// A scoped signal pairs the body result with exact publication evidence
+  /// on normal return. The body runs before publication, and a manual event's
+  /// complete FIFO release batch is forwarded through the scheduler machine
+  /// before the scoped result escapes.
+  func testScopedSignalReturnsEvidenceAndForwardsManualReleaseBatch() throws {
+    let fixture = try XCTUnwrap(EventFixture(capacity: 2, mode: .manualReset))
+    for thread in UInt64(1)...UInt64(2) {
+      guard case .queued = fixture.event.wait(thread: thread, context: 700 + thread) else {
+        return XCTFail("waiter \(thread) did not queue")
+      }
+    }
+    var machine = EventMachine()
+
+    let result: BlockingScopedEventSignalResult<Int> =
+      fixture.event.withSignalBlocking(machine: &machine) {
+        XCTAssertFalse(fixture.event.isSignaled())
+        XCTAssertEqual(fixture.event.queuedCount(), 2)
+        return 31
+      }
+    guard case .set(
+      let value, grants: let grants, latched: let latched) = consume result
+    else {
+      return XCTFail("scoped event signal did not preserve set evidence")
+    }
+    XCTAssertEqual(value, 31)
+    XCTAssertEqual(grants, 2)
+    XCTAssertTrue(latched)
+    XCTAssertEqual(machine.wakes.map(\.thread), [1, 2])
+    XCTAssertEqual(machine.wakes.map(\.context), [701, 702])
+    XCTAssertEqual(machine.events, ["wake1", "wake2"])
+    XCTAssertEqual(
+      fixture.event.snapshot(),
+      KernelEventSnapshot(signaled: true, manualReset: true, queued: 0))
+  }
+
+  /// A throwing scoped producer still publishes its signal before the error
+  /// escapes. A later normal scope on the visible signal preserves exact
+  /// already-signaled evidence rather than manufacturing another token.
+  func testScopedSignalPublishesAcrossThrowAndPreservesAlreadySignaled() throws {
+    let fixture = try XCTUnwrap(EventFixture(capacity: 1, mode: .autoReset))
+    var machine = EventMachine()
+
+    var bodyRuns = 0
+    do {
+      let throwing: BlockingScopedEventSignalResult<Int> =
+        try fixture.event.withSignalBlocking(machine: &machine) { () -> Int in
+          bodyRuns += 1
+          throw ScopedEventFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped event signal returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedEventFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertTrue(fixture.event.isSignaled())
+    XCTAssertTrue(machine.wakes.isEmpty)
+
+    let result: BlockingScopedEventSignalResult<Int> =
+      fixture.event.withSignalBlocking(machine: &machine) {
+        XCTAssertTrue(fixture.event.isSignaled())
+        return 9
+      }
+    guard case .alreadySignaled(let value) = consume result else {
+      return XCTFail("scoped republication did not preserve already-signaled evidence")
+    }
+    XCTAssertEqual(value, 9)
+    XCTAssertTrue(fixture.event.isSignaled())
+    XCTAssertEqual(fixture.event.queuedCount(), 0)
+  }
+
+  /// The interrupt-safe scoped signal keeps the body outside the architecture
+  /// mask and uses one token pair for the deferred publication. The throwing
+  /// path uses the same masked publication edge before its error escapes.
+  func testScopedSignalInterruptsMaskPublicationOnly() throws {
+    let fixture = try XCTUnwrap(EventFixture(capacity: 1, mode: .manualReset))
+    var machine = EventMachine()
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 63
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    let result: BlockingScopedEventSignalResult<Int> =
+      fixture.event.withSignalBlockingInterrupts(
+        machine: &machine, mask: mask, restore: restore
+      ) {
+        XCTAssertTrue(events.isEmpty)
+        return 12
+      }
+    guard case .set(
+      let value, grants: let grants, latched: let latched) = consume result
+    else {
+      return XCTFail("masked scoped signal did not preserve set evidence")
+    }
+    XCTAssertEqual(value, 12)
+    XCTAssertEqual(grants, 0)
+    XCTAssertTrue(latched)
+    XCTAssertEqual(events, ["mask", "restore:63"])
+
+    XCTAssertTrue(fixture.event.reset())
+    do {
+      let throwing: BlockingScopedEventSignalResult<Void> =
+        try fixture.event.withSignalBlockingInterrupts(
+          machine: &machine, mask: mask, restore: restore
+        ) {
+          XCTAssertEqual(events, ["mask", "restore:63"])
+          throw ScopedEventFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing masked scoped signal returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedEventFailure)
+    }
+    XCTAssertEqual(events, [
+      "mask", "restore:63",
+      "mask", "restore:63",
+    ])
+    XCTAssertTrue(fixture.event.isSignaled())
   }
 
 }

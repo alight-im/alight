@@ -154,6 +154,32 @@ final class AcpiGPEEventTests: XCTestCase {
       rows[1])
     XCTAssertNil(acpiGPEWakeMethod(in: lookup, count: rows.count, event: 0x01, space: .fixed))
 
+    XCTAssertEqual(
+      acpiGPEWakeMethodForSystemWakeSource(
+        in: lookup, count: rows.count,
+        source: AcpiSystemWakeSource(domain: .gpe, index: 0x2a)),
+      rows[0])
+    XCTAssertEqual(
+      acpiGPEWakeMethodForSystemWakeSource(
+        in: lookup, count: rows.count,
+        source: AcpiSystemWakeSource(domain: .gpeBlockDevice, index: 0x01),
+        blockDevice: blockDevice),
+      rows[1])
+    for source in [
+      AcpiSystemWakeSource(domain: .gpe, index: nil),
+      AcpiSystemWakeSource(domain: .gpe, index: 0x100),
+      AcpiSystemWakeSource(domain: .gpeBlockDevice, index: 0x2a),
+      AcpiSystemWakeSource(domain: .pm1Status, index: 0x01),
+    ] {
+      XCTAssertNil(
+        acpiGPEWakeMethodForSystemWakeSource(
+          in: lookup, count: rows.count, source: source, blockDevice: blockDevice))
+    }
+    XCTAssertNil(
+      acpiGPEWakeMethodForSystemWakeSource(
+        in: lookup, count: rows.count,
+        source: AcpiSystemWakeSource(domain: .gpeBlockDevice, index: 0x01)))
+
     try acpiInvokeGPEWakeMethod(&acpi, method: rows[0]).get()
     XCTAssertEqual(acpiInteger(&acpi, path: ["GPEV"]), 0x2a)
     try acpiInvokeGPEWakeMethod(&acpi, method: rows[1]).get()

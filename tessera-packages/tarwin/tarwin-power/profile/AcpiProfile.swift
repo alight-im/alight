@@ -790,3 +790,33 @@ public func acpiGPEEventProfile(
   }
   return total
 }
+
+// Instantiates Generic Event Device resource decoding, exact handler selection
+// and invocation in the embedded object profile. Interrupt-controller claiming
+// and deferred execution remain machine composition.
+public func acpiGenericEventDeviceProfile(
+  _ host: ProfileHost, _ table: UnsafeRawPointer, _ length: Int,
+  _ devices: UnsafeMutablePointer<AcpiGenericEventDevice>, _ deviceCount: Int,
+  _ events: UnsafeMutablePointer<AcpiGenericEvent>, _ eventCount: Int
+) -> Int {
+  var acpi = AcpiInterpreter(host: host)
+  guard acpi.load(PinnedTable(bytes: UnsafeRawBufferPointer(start: table, count: length))) == nil
+  else { return 0 }
+  let deviceBuffer = UnsafeMutableBufferPointer(start: devices, count: deviceCount)
+  let eventBuffer = UnsafeMutableBufferPointer(start: events, count: eventCount)
+  guard case .success(let counts) = acpiGenericEventDevices(
+    &acpi, devices: deviceBuffer, events: eventBuffer),
+    counts.eventCount != 0
+  else { return 0 }
+  var total = counts.deviceCount + counts.eventCount
+  let rows = UnsafeBufferPointer(eventBuffer)
+  if let first = rows.first,
+    let row = acpiGenericEventForInterrupt(
+      in: rows, count: counts.eventCount,
+      device: first.device, number: first.interrupt.number)
+  {
+    total += Int(row.index)
+    if case .success = acpiInvokeGenericEvent(&acpi, event: row) { total += 1 }
+  }
+  return total
+}

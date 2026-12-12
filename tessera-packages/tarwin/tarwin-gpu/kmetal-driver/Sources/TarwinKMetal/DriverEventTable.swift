@@ -197,7 +197,7 @@ public struct KMetalDriverEventTable: ~Copyable {
     freeListenerHead = 0
   }
 
-  private func eventIndex(of raw: UInt64) -> Int? {
+  func eventIndex(of raw: UInt64) -> Int? {
     let unpacked = kMetalDriverEventUnpack(raw)
     guard unpacked.index < slots.count, slots[unpacked.index].live,
       slots[unpacked.index].generation == unpacked.generation
@@ -212,6 +212,10 @@ public struct KMetalDriverEventTable: ~Copyable {
     else { return nil }
     return unpacked.index
   }
+
+  /// Events in one table generation occupy direct fixed slots. Export tables
+  /// parallel this storage so binding lookup is direct rather than a scan.
+  var capacity: Int { slots.count }
 
   private func ticket(forEvent index: Int) -> KMetalDriverEvent {
     KMetalDriverEvent(raw: kMetalDriverEventTicket(index: index, generation: slots[index].generation))
@@ -347,10 +351,27 @@ public struct KMetalDriverEventTable: ~Copyable {
     _ event: KMetalDriverEvent, value: UInt64,
     fire: (KMetalEventNotification) -> Void
   ) -> KMetalEventSignal {
+    signal(event, value: value, beforeListeners: { _ in }, fire: fire)
+  }
+
+  /// Publish a signal whose composition has one export edge to make visible
+  /// before listener delivery. The event value itself is the first mutation;
+  /// `beforeListeners` then runs exactly once, before the first registration
+  /// of that value is consumed. This gives a composition whose exported form
+  /// of the same timeline has its own release/wake ordering — a Tarwin fence
+  /// in particular — one place to publish that form before an event listener
+  /// can run. The hook is part of the same serialized operation and, like
+  /// `fire`, must not mutate this table.
+  mutating func signal(
+    _ event: KMetalDriverEvent, value: UInt64,
+    beforeListeners: (UInt64) -> Void,
+    fire: (KMetalEventNotification) -> Void
+  ) -> KMetalEventSignal {
     guard let index = eventIndex(of: event.raw) else { return .unknownEvent }
     guard value > slots[index].value else { return .alreadyReached }
     slots[index].value = value
     let eventTicket = ticket(forEvent: index)
+    beforeListeners(value)
 
     // Consume matching registrations first, following only this event's
     // intrusive list. Unrelated listeners therefore cannot make a signal

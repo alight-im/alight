@@ -7,10 +7,14 @@ public API.
 - `TRFSHosted`: `HostedTrfsDisk.openData` mounts the data volume from
   `<Disks>/<name>.trfs`. A missing image is created sparse and formatted
   with `formatBlank()` at a private staging name in the same directory,
-  then published with an atomic no-replace rename and a directory sync;
-  a loser of a first-start race joins the winner's volume, and a stale
-  staging image is reclaimed only while its creator's lock is provably
-  gone, so an interrupted creation never leaves a partial final image.
+  then published with an atomic no-replace rename and a full directory sync
+  while its creator still holds the image lock. Creation transactions are
+  serialized by a flock on the containing directory across the close/reopen
+  handoff to the final image, so an opener cannot steal that lock in between;
+  a loser rechecks the final name inside the critical section, synchronizes
+  that directory itself, and answers on the image lock. A stale staging image
+  is reclaimed only while its creator's lock is provably gone, so an
+  interrupted creation never leaves a partial final image.
   An existing image is only mounted and never reformatted, so a damaged
   disk fails instead of losing data.
   Volume names admitted by `imagePath` are exact file-name components under
@@ -167,10 +171,18 @@ backing filesystem has them and an unsupported answer where it does not;
 `symbolicLink` takes `name 0x00 target` (a target of at most 4,096
 bytes) and returns the new node; `readLink` returns exact link contents and
 `.noSpace` without a prefix when the output share is too small;
-`setAttributes` sets the size to `offset`; `statFileSystem` returns the fixed
-64-byte `FsVolumeStatistics` payload in host allocation units. Allocation
-zeroing keeps the size on both hosts; Linux uses `fallocate` for
-preallocation, exact hole punching and zeroing, while macOS uses `F_PUNCHHOLE`
-for a hole exactly aligned to the host filesystem's blocks and answers
-unsupported for preallocation or an unaligned punch rather than changing bytes
-outside the request. Run only filtered tests here.
+`setAttributes` sets the size to `offset`; `flush` synchronizes the inode
+itself, including through a write-only descriptor when the host file admits
+writes but not reads; `statFileSystem` returns the fixed 64-byte
+`FsVolumeStatistics` payload in host allocation units. Linux answers volume
+`sync` with `syncfs`, whose durability scope is the backing filesystem rather
+than only the grant directory. Darwin has no `syncfs`; the volume retains an
+open descriptor for every object it mutates, across rename and unlink, and
+volume `sync` full-synchronizes each retained object, closing the descriptors
+only after every one succeeds. Allocation zeroing keeps the size on both
+hosts; Linux uses `fallocate` for preallocation, exact hole punching and
+zeroing. macOS uses `F_PREALLOCATE` for backing bytes beginning exactly at
+EOF with the logical size unchanged, and `F_PUNCHHOLE` for a hole exactly
+aligned to the host filesystem's blocks; it answers unsupported for interior
+preallocation or an unaligned punch rather than changing bytes outside the
+request. Run only filtered tests here.

@@ -81,6 +81,18 @@ final class HostedBlockingCountOwnerTests: XCTestCase {
     let barrier = try XCTUnwrap(HostedBarrier(parties: 2))
     XCTAssertNil(barrier.arriveCurrentThreadBlocking(context: 1, machine: machine))
     XCTAssertEqual(barrier.barrier.snapshot().arrived, 0)
+
+    var scopedBodyRuns = 0
+    let scoped: HostedBlockingScopedBarrierArrivalResult<Int> =
+      barrier.withArrivalCurrentThreadBlocking(context: 1, machine: machine) {
+        scopedBodyRuns += 1
+        return 1
+      }
+    guard case .unbound = consume scoped else {
+      return XCTFail("unbound scoped barrier arrival was not refused")
+    }
+    XCTAssertEqual(scopedBodyRuns, 0)
+    XCTAssertEqual(barrier.barrier.snapshot().arrived, 0)
   }
 
   /// A semaphore wait through the bound form parks on the exact bound
@@ -384,5 +396,75 @@ final class HostedBlockingCountOwnerTests: XCTestCase {
     XCTAssertEqual(counter.load(), threads * iterations)
     XCTAssertEqual(semaphore.semaphore.permitCount(), 1)
     XCTAssertEqual(semaphore.semaphore.queuedCount(), 0)
+  }
+
+  /// A bound scoped barrier arrival runs its body before the party edge and
+  /// publishes that arrival across normal or throwing return. In a one-party
+  /// barrier both edges complete immediately, proving that the hosted wrapper
+  /// supplied the live bound identity without introducing a second one.
+  func testScopedBarrierBoundSectionArrivesAcrossThrow() throws {
+    let barrier = try XCTUnwrap(HostedBarrier(parties: 1))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    let result: HostedBlockingScopedBarrierArrivalResult<Int> =
+      barrier.withArrivalCurrentThreadBlocking(context: 11, machine: machine) {
+        XCTAssertEqual(barrier.barrier.snapshot().generation, 0)
+        return 21
+      }
+    guard case .released(let value) = consume result else {
+      return XCTFail("bound scoped barrier arrival did not complete")
+    }
+    XCTAssertEqual(value, 21)
+    XCTAssertEqual(barrier.barrier.snapshot().generation, 1)
+
+    var bodyRuns = 0
+    do {
+      let throwing: HostedBlockingScopedBarrierArrivalResult<Int> =
+        try barrier.withArrivalCurrentThreadBlocking(context: 12, machine: machine) { () -> Int in
+          bodyRuns += 1
+          throw CountOwnerScopedFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped barrier body returned normally")
+    } catch {
+      XCTAssertTrue(error is CountOwnerScopedFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(barrier.barrier.snapshot().generation, 2)
+  }
+
+  /// The hosted interrupt-safe scoped barrier form preserves exact mask
+  /// balance. The body is outside the mask, while the one-party completion
+  /// edge performs one mask/restore pair and never parks.
+  func testScopedBarrierBoundInterruptMaskBalance() throws {
+    let barrier = try XCTUnwrap(HostedBarrier(parties: 1))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 44
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    let result: HostedBlockingScopedBarrierArrivalResult<Int> =
+      barrier.withArrivalCurrentThreadBlockingInterrupts(
+        context: 11, machine: machine,
+        mask: mask, restore: restore
+      ) {
+        XCTAssertTrue(events.isEmpty)
+        return 6
+      }
+    guard case .released(let value) = consume result else {
+      return XCTFail("bound masked scoped barrier arrival did not complete")
+    }
+    XCTAssertEqual(value, 6)
+    XCTAssertEqual(events, ["mask", "restore:44"])
+    XCTAssertEqual(barrier.barrier.snapshot().generation, 1)
   }
 }

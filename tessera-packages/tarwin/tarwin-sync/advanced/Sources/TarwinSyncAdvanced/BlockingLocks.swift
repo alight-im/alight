@@ -203,6 +203,25 @@ public enum BlockingEventEnd: Equatable, Sendable {
   case invalid
 }
 
+/// Result of a scoped kernel-event signal publication section. The body is
+/// the work whose completion publishes one event signal; it runs exactly
+/// once in every case. On normal return the exact deferred publication
+/// evidence is paired with the body result: `.set` preserves the number of
+/// FIFO waiters released and whether unclaimed signal state remained
+/// latched, while `.alreadySignaled` means a visible signal already existed
+/// and this scope manufactured no second auto-reset token. When the body
+/// throws, the same publication still runs before the error escapes, but no
+/// result exists to carry its evidence.
+///
+/// This is a completion scope, not an admission scope: event signals are
+/// anonymous publication edges rather than owned units. Compositions that
+/// need exact producer admission or backpressure use a semaphore, work
+/// group or countdown latch instead.
+public enum BlockingScopedEventSignalResult<R: ~Copyable>: ~Copyable {
+  case set(R, grants: UInt32, latched: Bool)
+  case alreadySignaled(R)
+}
+
 /// Completion of a blocking reusable-barrier arrival.
 public enum BlockingBarrierEnd: Equatable, Sendable {
   /// The caller's generation completed. This includes the final arrival,
@@ -220,6 +239,30 @@ public enum BlockingBarrierEnd: Equatable, Sendable {
   /// was not counted.
   case full
   /// The thread identifier was not valid for admission.
+  case invalid
+}
+
+/// Result of a scoped reusable-barrier arrival section. The body is the work
+/// whose completion constitutes one party's arrival; except for upfront
+/// invalid-thread refusal it runs exactly once before the arrival edge. On
+/// normal return the body value is paired with the exact blocking-arrival
+/// evidence. `.released` means the generation completed and every required
+/// scheduler release was forwarded. `.timeout` and `.cancelled` mean the
+/// exact arrival was retracted after the body, so the body result exists but
+/// no party remains counted. `.full` is defensive corruption evidence for
+/// the same impossible-storage case as the primitive adapter. `.invalid` is
+/// zero-thread input refused before the body runs and therefore carries no
+/// result.
+///
+/// This is completion assistance rather than party admission: a reusable
+/// barrier has no per-party capability, and a throwing body still arrives
+/// and resolves its wait before the error escapes so a failed participant
+/// cannot silently strand the generation.
+public enum BlockingScopedBarrierArrivalResult<R: ~Copyable>: ~Copyable {
+  case released(R)
+  case timeout(R)
+  case cancelled(R)
+  case full(R)
   case invalid
 }
 
@@ -2513,6 +2556,105 @@ extension KernelBarrier {
       result, deadline: deadline, machine: &machine, pause: pause,
       mask: mask, restore: restore)
   }
+
+  /// Run `body` as the work represented by one barrier party and arrive
+  /// through the ordinary blocking adapter before returning, including when
+  /// the body throws. A zero thread identifier is invalid input and is
+  /// refused before the body runs because it can never constitute a party.
+  /// Otherwise the body runs outside every primitive gate, after which the
+  /// scope arrives, parks as needed and resolves timeout or cancellation
+  /// exactly as `arriveBlocking` does.
+  ///
+  /// Normal return pairs the body value with the exact arrival evidence.
+  /// Timeout or cancellation therefore still carries that value: the work
+  /// happened, but its arrival was retracted and does not count toward the
+  /// generation. On throwing return the same arrival and resolution happen
+  /// before the error escapes, so participant failure cannot silently leave
+  /// the other parties waiting for an arrival the composition had already
+  /// represented as complete.
+  @_semantics("tarwin.context.any")
+  public borrowing func withArrivalBlocking<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    thread: UInt64,
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedBarrierArrivalResult<R> {
+    guard thread != 0 else { return .invalid }
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = arriveBlocking(
+          thread: thread, context: context, pause: pause,
+          deadline: deadline, machine: &machine)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    switch arriveBlocking(
+      thread: thread, context: context, pause: pause,
+      deadline: deadline, machine: &machine)
+    {
+    case .released:
+      return .released(value)
+    case .timeout:
+      return .timeout(value)
+    case .cancelled:
+      return .cancelled(value)
+    case .full:
+      return .full(value)
+    case .invalid:
+      preconditionFailure("scoped barrier arrival validity changed after admission")
+    }
+  }
+
+  /// Interrupt-safe form of `withArrivalBlocking`. Primitive admission,
+  /// generation completion and timeout/cancellation retraction use the exact
+  /// mask/restore pairs of the underlying interrupt forms. The caller body
+  /// and the host scheduler park are never architecture-masked.
+  @_semantics("tarwin.context.any")
+  public borrowing func withArrivalBlockingInterrupts<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    thread: UInt64,
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedBarrierArrivalResult<R> {
+    guard thread != 0 else { return .invalid }
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = arriveBlockingInterrupts(
+          thread: thread, context: context, pause: pause,
+          deadline: deadline, machine: &machine,
+          mask: mask, restore: restore)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    switch arriveBlockingInterrupts(
+      thread: thread, context: context, pause: pause,
+      deadline: deadline, machine: &machine,
+      mask: mask, restore: restore)
+    {
+    case .released:
+      return .released(value)
+    case .timeout:
+      return .timeout(value)
+    case .cancelled:
+      return .cancelled(value)
+    case .full:
+      return .full(value)
+    case .invalid:
+      preconditionFailure("scoped barrier arrival validity changed after admission")
+    }
+  }
 }
 
 extension KernelLatch {
@@ -2939,5 +3081,71 @@ extension KernelEvent {
       pause: pause,
       wake: { wake in machine.wakeWait(wake) },
       mask: mask, restore: restore)
+  }
+
+  /// Run `body` as the work whose completion publishes one event signal and
+  /// perform that publication before returning, including when the body
+  /// throws. The body runs outside every primitive gate. On normal return
+  /// its value is paired with the exact evidence of the deferred signal;
+  /// every released waiter's frozen evidence reaches the same scheduler
+  /// machine before the result escapes.
+  ///
+  /// This does not reserve a signal before the body: event publication is an
+  /// anonymous completion edge. `.alreadySignaled` is therefore exact
+  /// evidence rather than corruption, and on an auto-reset event it does not
+  /// manufacture an additional token.
+  @_semantics("tarwin.context.any")
+  public borrowing func withSignalBlocking<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedEventSignalResult<R> {
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = setBlocking(pause: pause, machine: &machine)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    switch setBlocking(pause: pause, machine: &machine) {
+    case .set(let grants, let latched):
+      return .set(value, grants: grants, latched: latched)
+    case .alreadySignaled:
+      return .alreadySignaled(value)
+    }
+  }
+
+  /// Interrupt-safe form of `withSignalBlocking`. The mask/restore pair
+  /// wraps only the event state-gate publication edge, including direct
+  /// transfer or latch publication and the bounded in-gate wake forwarding.
+  /// The arbitrary caller body is never architecture-masked.
+  @_semantics("tarwin.context.any")
+  public borrowing func withSignalBlockingInterrupts<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedEventSignalResult<R> {
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = setBlockingInterrupts(
+          pause: pause, machine: &machine, mask: mask, restore: restore)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    switch setBlockingInterrupts(
+      pause: pause, machine: &machine, mask: mask, restore: restore)
+    {
+    case .set(let grants, let latched):
+      return .set(value, grants: grants, latched: latched)
+    case .alreadySignaled:
+      return .alreadySignaled(value)
+    }
   }
 }

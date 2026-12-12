@@ -6,6 +6,8 @@ import XCTest
 @testable import TarwinSync
 @testable import TarwinSyncAdvanced
 
+private struct ScopedBarrierFailure: Error {}
+
 /// Fixed pinned storage for one reusable barrier. The reference object is
 /// only the host test's pinning box; the primitive remains noncopyable and
 /// performs no allocation after initialization.
@@ -519,5 +521,148 @@ final class BarrierTests: XCTestCase {
         KernelBarrierSnapshot(
           generation: generation + 1, parties: UInt64(parties), arrived: 0, queued: 0))
     }
+  }
+
+  /// A scoped arrival runs its body before the party edge and pairs a normal
+  /// result with exact release evidence. The completing arrival never parks;
+  /// the older queued party is released through the machine before the scoped
+  /// result escapes.
+  func testScopedArrivalCompletesGenerationAndForwardsRelease() throws {
+    let fixture = try XCTUnwrap(BarrierFixture(capacity: 1, parties: 2))
+    guard case .queued = fixture.barrier.arrive(thread: 1, context: 101) else {
+      return XCTFail("first arrival did not queue")
+    }
+    var machine = BarrierMachine()
+
+    let result: BlockingScopedBarrierArrivalResult<Int> =
+      fixture.barrier.withArrivalBlocking(thread: 2, context: 102, machine: &machine) {
+        XCTAssertEqual(fixture.barrier.snapshot().arrived, 1)
+        return 42
+      }
+    guard case .released(let value) = consume result else {
+      return XCTFail("scoped completing arrival was not released")
+    }
+    XCTAssertEqual(value, 42)
+    XCTAssertTrue(machine.waitParks.isEmpty)
+    XCTAssertEqual(machine.wakes.count, 1)
+    XCTAssertEqual(machine.wakes[0].thread, 1)
+    XCTAssertEqual(machine.wakes[0].context, 101)
+    XCTAssertEqual(
+      fixture.barrier.snapshot(),
+      KernelBarrierSnapshot(generation: 1, parties: 2, arrived: 0, queued: 0))
+  }
+
+  /// Timeout evidence is paired with the body result because the body had
+  /// already run when its arrival was admitted. Retraction is exact: the
+  /// timed-out party does not remain counted toward the generation.
+  func testScopedArrivalTimeoutCarriesBodyResultAndRetractsParty() throws {
+    let fixture = try XCTUnwrap(BarrierFixture(capacity: 1, parties: 2))
+    var machine = BarrierMachine()
+    machine.waitEnds = [.timeout]
+
+    let result: BlockingScopedBarrierArrivalResult<Int> =
+      fixture.barrier.withArrivalBlocking(
+        thread: 1, context: 101, deadline: 44, machine: &machine
+      ) {
+        XCTAssertEqual(fixture.barrier.snapshot().arrived, 0)
+        return 7
+      }
+    guard case .timeout(let value) = consume result else {
+      return XCTFail("scoped arrival did not preserve timeout evidence")
+    }
+    XCTAssertEqual(value, 7)
+    XCTAssertEqual(machine.waitParks.count, 1)
+    XCTAssertEqual(
+      fixture.barrier.snapshot(),
+      KernelBarrierSnapshot(generation: 0, parties: 2, arrived: 0, queued: 0))
+
+    var invalidBodyRuns = 0
+    let invalid: BlockingScopedBarrierArrivalResult<Int> =
+      fixture.barrier.withArrivalBlocking(thread: 0, context: 1, machine: &machine) {
+        invalidBodyRuns += 1
+        return 1
+      }
+    guard case .invalid = consume invalid else {
+      return XCTFail("zero-thread scoped arrival was not invalid")
+    }
+    XCTAssertEqual(invalidBodyRuns, 0)
+    XCTAssertEqual(fixture.barrier.snapshot().arrived, 0)
+  }
+
+  /// A throwing participant still arrives before its error escapes. In a
+  /// one-party barrier that deferred arrival is the completing edge, so the
+  /// generation cannot be stranded by producer failure.
+  func testScopedArrivalPublishesAcrossThrow() throws {
+    let fixture = try XCTUnwrap(BarrierFixture(capacity: 1, parties: 1))
+    var machine = BarrierMachine()
+    var bodyRuns = 0
+
+    do {
+      let throwing: BlockingScopedBarrierArrivalResult<Int> =
+        try fixture.barrier.withArrivalBlocking(thread: 1, context: 101, machine: &machine) { () -> Int in
+          bodyRuns += 1
+          throw ScopedBarrierFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped barrier body returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedBarrierFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertTrue(machine.waitParks.isEmpty)
+    XCTAssertEqual(
+      fixture.barrier.snapshot(),
+      KernelBarrierSnapshot(generation: 1, parties: 1, arrived: 0, queued: 0))
+  }
+
+  /// The interrupt-safe scoped form keeps the arbitrary body outside the
+  /// architecture mask. Both normal and throwing one-party completion use
+  /// exactly one mask pair for the primitive arrival edge and never park.
+  func testScopedArrivalInterruptsMaskPrimitiveEdgesOnly() throws {
+    let fixture = try XCTUnwrap(BarrierFixture(capacity: 1, parties: 1))
+    var machine = BarrierMachine()
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 91
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    let result: BlockingScopedBarrierArrivalResult<Int> =
+      fixture.barrier.withArrivalBlockingInterrupts(
+        thread: 1, context: 101, machine: &machine,
+        mask: mask, restore: restore
+      ) {
+        XCTAssertTrue(events.isEmpty)
+        return 13
+      }
+    guard case .released(let value) = consume result else {
+      return XCTFail("masked scoped arrival did not complete")
+    }
+    XCTAssertEqual(value, 13)
+    XCTAssertEqual(events, ["mask", "restore:91"])
+
+    do {
+      let throwing: BlockingScopedBarrierArrivalResult<Void> =
+        try fixture.barrier.withArrivalBlockingInterrupts(
+          thread: 1, context: 102, machine: &machine,
+          mask: mask, restore: restore
+        ) {
+          XCTAssertEqual(events, ["mask", "restore:91"])
+          throw ScopedBarrierFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing masked scoped arrival returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedBarrierFailure)
+    }
+    XCTAssertEqual(events, [
+      "mask", "restore:91",
+      "mask", "restore:91",
+    ])
+    XCTAssertTrue(machine.waitParks.isEmpty)
+    XCTAssertEqual(fixture.barrier.snapshot().generation, 2)
   }
 }

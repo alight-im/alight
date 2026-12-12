@@ -327,6 +327,35 @@ public func acpiGPEWakeMethod(
   return nil
 }
 
+/// Resolve one `_SWS` answer to the scanned `_Wxx` row in its exact number
+/// space.
+///
+/// `_SWS` preserves only the integer and its domain; the GPE-block caller
+/// still knows which ACPI0006 scope it evaluated and passes that node as
+/// `blockDevice`. A fixed answer uses the root fixed space, a PM1-status
+/// answer has no `_Wxx` method in this namespace and an unknown or above-255
+/// index cannot name one of the two-digit methods. No range or domain is
+/// silently reinterpreted.
+@_semantics("tarwin.context.any")
+public func acpiGPEWakeMethodForSystemWakeSource(
+  in rows: UnsafeBufferPointer<AcpiGPEWakeMethod>, count: Int,
+  source: AcpiSystemWakeSource, blockDevice: AcpiNodeID? = nil
+) -> AcpiGPEWakeMethod? {
+  guard let index = source.index, index <= UInt64(UInt8.max) else { return nil }
+  let space: AcpiGPEEventSpace
+  switch source.domain {
+  case .gpe:
+    space = .fixed
+  case .gpeBlockDevice:
+    guard let blockDevice else { return nil }
+    space = .blockDevice(blockDevice)
+  case .pm1Status:
+    return nil
+  }
+  return acpiGPEWakeMethod(
+    in: rows, count: count, event: UInt8(index), space: space)
+}
+
 /// Invoke one scanned `_Wxx` wake-source method with no arguments. The
 /// method's defined effect is its wake Notify; the interface supplies no
 /// input value and consumes no result.

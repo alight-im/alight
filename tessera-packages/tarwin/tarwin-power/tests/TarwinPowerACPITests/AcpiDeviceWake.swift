@@ -120,7 +120,8 @@ private func validWakeTable() -> [UInt8] {
     wakePackage([gpe0, wakeInteger(7)]), wakeInteger(4), power1,
   ])
   let objects =
-    wakePowerResource("PWR0") + wakePowerResource("PWR1") + wakeDevice("GPE0", [])
+    wakePowerResource("PWR0") + wakePowerResource("PWR1")
+    + wakeDevice("GPE0", wakeName("_HID", wakeString("ACPI0006")))
     + wakeDevice("EPD0", fixed) + wakeDevice("EPD1", block)
     + wakeDevice("EPD2", wakeName("_S0W", wakeInteger(3)))
   return wakeDefinitionBlock(objects)
@@ -128,8 +129,40 @@ private func validWakeTable() -> [UInt8] {
 
 private func wakeTable(deviceBody: [UInt8], extraObjects: [UInt8] = []) -> [UInt8] {
   wakeDefinitionBlock(
-    wakePowerResource("PWR0") + wakeDevice("GPE0", []) + extraObjects
+    wakePowerResource("PWR0")
+      + wakeDevice("GPE0", wakeName("_HID", wakeString("ACPI0006"))) + extraObjects
       + wakeDevice("EPD0", deviceBody))
+}
+
+// One GPIO Interrupt Connection descriptor for the `\_SB.GPI0` test
+// controller. The fixed-field, pin-table, resource-source and vendor offsets
+// are the resource-descriptor byte offsets ACPI defines, so the wake decoder
+// tests the same bytes a compiled `GpioInt` macro emits.
+private func wakeGPIOInterrupt(pin: UInt16, flags: UInt8 = 0x01) -> [UInt8] {
+  let source = Array("\\_SB.GPI0".utf8) + [0]
+  let pinTableOffset = 23
+  let sourceOffset = pinTableOffset + 2
+  let vendorOffset = sourceOffset + source.count
+  let length = vendorOffset - 3
+  precondition(length < 256)
+  return [
+    0x8c, UInt8(length), 0,
+    1, 0, 1, 0, flags, 0, 0, 0, 0, 0, 0,
+    UInt8(pinTableOffset), 0,
+    0,
+    UInt8(sourceOffset), 0,
+    UInt8(vendorOffset), 0,
+    0, 0,
+    UInt8(pin & 0xff), UInt8(pin >> 8),
+  ] + source
+}
+
+private func wakeGPIOEvents(_ descriptors: [[UInt8]]) -> [UInt8] {
+  var bytes: [UInt8] = []
+  for descriptor in descriptors { bytes.append(contentsOf: descriptor) }
+  bytes.append(contentsOf: [0x79, 0x00])
+  return wakeName(
+    "_AEI", [0x11] + wakePackageLength(wakeInteger(UInt32(bytes.count)) + bytes))
 }
 
 final class AcpiDeviceWakeTests: XCTestCase {
@@ -161,6 +194,79 @@ final class AcpiDeviceWakeTests: XCTestCase {
     XCTAssertEqual(
       decoded.resources.map { String(decoding: acpi.path(of: $0) ?? [], as: UTF8.self) },
       ["\\_SB_.PWR0", "\\_SB_.PWR1", "\\_SB_.PWR1"])
+  }
+
+  func testPackageWakeReferencesKeepGPEGPIOAndGenericEventSpacesApart() throws {
+    let ged0 = wakeRootReference(["_SB_", "GED0"])
+    let gpi0 = wakeRootReference(["_SB_", "GPI0"])
+    let power0 = wakeRootReference(["_SB_", "PWR0"])
+    let body =
+      powerWake([wakePackage([ged0, wakeInteger(2)]), wakeInteger(3), power0])
+      + wakeName("_S0W", wakeInteger(3))
+    let extra =
+      wakeDevice(
+        "GED0",
+        wakeName("_HID", wakeString("ACPI0013")))
+      + wakeDevice(
+        "GPI0",
+        wakeGPIOEvents([
+          wakeGPIOInterrupt(pin: 14),
+          wakeGPIOInterrupt(pin: 36, flags: 0x13),
+        ]) + wakeMethod("_EVT", argumentCount: 1, body: []))
+    var acpi = loaded(wakeTable(deviceBody: body, extraObjects: extra))
+    let decoded = try decodeDeviceWake(&acpi).get()
+    let gedNode = try XCTUnwrap(acpiNode(acpi, path: ["_SB_", "GED0"]))
+    XCTAssertEqual(decoded.devices.map(\.gpe), [.genericEvent(device: gedNode, index: 2)])
+
+    let gpioBody = powerWake([wakePackage([gpi0, wakeInteger(1)]), wakeInteger(3), power0])
+    var gpioACPI = loaded(wakeTable(deviceBody: gpioBody, extraObjects: extra))
+    let gpioDecoded = try decodeDeviceWake(&gpioACPI).get()
+    let gpioNode = try XCTUnwrap(acpiNode(gpioACPI, path: ["_SB_", "GPI0"]))
+    XCTAssertEqual(gpioDecoded.devices.map(\.gpe), [.gpioEvent(controller: gpioNode, index: 1)])
+
+    let outOfRange = powerWake([wakePackage([gpi0, wakeInteger(2)]), wakeInteger(3), power0])
+    var outOfRangeACPI = loaded(wakeTable(deviceBody: outOfRange, extraObjects: extra))
+    XCTAssertEqual(decodeDeviceWake(&outOfRangeACPI).failure, .malformedWake)
+
+    let missingEvent = wakeDevice(
+      "GPI0",
+      wakeGPIOEvents([wakeGPIOInterrupt(pin: 14)]))
+    var missingEventACPI = loaded(
+      wakeTable(
+        deviceBody: powerWake([wakePackage([gpi0, wakeInteger(0)]), wakeInteger(3), power0]),
+        extraObjects: wakeDevice("GED0", wakeName("_HID", wakeString("ACPI0013")))
+          + missingEvent))
+    XCTAssertEqual(decodeDeviceWake(&missingEventACPI).failure, .malformedWake)
+
+    let emptyEvents = wakeDevice(
+      "GPI0",
+      wakeName(
+        "_AEI", [0x11] + wakePackageLength(wakeInteger(2) + [0x79, 0x00]))
+        + wakeMethod("_EVT", argumentCount: 1, body: []))
+    let emptyBody = powerWake([wakePackage([gpi0, wakeInteger(0)]), wakeInteger(3), power0])
+    var emptyACPI = loaded(
+      wakeTable(
+        deviceBody: emptyBody,
+        extraObjects: wakeDevice("GED0", wakeName("_HID", wakeString("ACPI0013")))
+          + emptyEvents))
+    XCTAssertEqual(decodeDeviceWake(&emptyACPI).failure, .malformedWake)
+  }
+
+  func testPackageWakeReferenceToOrdinaryDeviceIsMalformed() throws {
+    let gpe0 = wakeRootReference(["_SB_", "GPE0"])
+    let power0 = wakeRootReference(["_SB_", "PWR0"])
+    let ordinary = wakeRootReference(["_SB_", "ORD0"])
+    let body = powerWake([wakePackage([ordinary, wakeInteger(2)]), wakeInteger(3), power0])
+    var acpi = loaded(
+      wakeTable(deviceBody: body, extraObjects: wakeDevice("ORD0", [])))
+    XCTAssertEqual(decodeDeviceWake(&acpi).failure, .malformedWake)
+
+    let unnamedBlock = powerWake([wakePackage([gpe0, wakeInteger(7)]), wakeInteger(3), power0])
+    var withoutHID = loaded(
+      wakeDefinitionBlock(
+        wakePowerResource("PWR0") + wakeDevice("GPE0", [])
+          + wakeDevice("EPD0", unnamedBlock)))
+    XCTAssertEqual(decodeDeviceWake(&withoutHID).failure, .malformedWake)
   }
 
   func testS0WakeWithoutPowerWakeDoesNotManufactureARow() throws {

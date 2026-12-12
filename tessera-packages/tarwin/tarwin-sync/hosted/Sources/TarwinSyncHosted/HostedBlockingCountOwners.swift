@@ -17,6 +17,21 @@ public enum HostedBlockingScopedPermitResult<R: ~Copyable>: ~Copyable {
   case unbound
 }
 
+/// Result of a scoped current-thread reusable-barrier arrival section.
+/// `.released`, `.timeout`, `.cancelled` and `.full` preserve the advanced
+/// composition's exact evidence together with the body result. `.invalid`
+/// is upfront zero-thread evidence from the primitive composition and runs
+/// no body; `.unbound` means the calling host thread owned no machine
+/// binding and neither primitive state nor the body was touched.
+public enum HostedBlockingScopedBarrierArrivalResult<R: ~Copyable>: ~Copyable {
+  case released(R)
+  case timeout(R)
+  case cancelled(R)
+  case full(R)
+  case invalid
+  case unbound
+}
+
 /// Current-thread blocking forms of the hosted counting semaphore, countdown
 /// latch, event and fixed-party barrier.
 ///
@@ -228,5 +243,59 @@ extension HostedBarrier {
       thread: thread, context: context, pause: pause,
       deadline: deadline, machine: &boundary,
       mask: mask, restore: restore)
+  }
+
+  /// Run `body` as the work represented by the calling thread's barrier
+  /// party, then arrive and resolve the generation wait through the advanced
+  /// scoped composition. The bound identity is resolved once at entry;
+  /// `.unbound` performs no state access and runs no body. Normal completion
+  /// preserves whether the party was released or its arrival was retracted
+  /// by timeout or cancellation, paired with the body result.
+  public func withArrivalCurrentThreadBlocking<R: ~Copyable>(
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedBarrierArrivalResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try barrier.withArrivalBlocking(
+      thread: thread, context: context, pause: pause,
+      deadline: deadline, machine: &boundary, body)
+    {
+    case .released(let value): return .released(value)
+    case .timeout(let value): return .timeout(value)
+    case .cancelled(let value): return .cancelled(value)
+    case .full(let value): return .full(value)
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withArrivalCurrentThreadBlocking`. Primitive
+  /// arrival and retraction edges keep their exact mask/restore pairing;
+  /// host parking and the body remain outside the architecture mask.
+  public func withArrivalCurrentThreadBlockingInterrupts<R: ~Copyable>(
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedBarrierArrivalResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try barrier.withArrivalBlockingInterrupts(
+      thread: thread, context: context, pause: pause,
+      deadline: deadline, machine: &boundary,
+      mask: mask, restore: restore, body)
+    {
+    case .released(let value): return .released(value)
+    case .timeout(let value): return .timeout(value)
+    case .cancelled(let value): return .cancelled(value)
+    case .full(let value): return .full(value)
+    case .invalid: return .invalid
+    }
   }
 }

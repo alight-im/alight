@@ -22,8 +22,9 @@ private func linuxRenameat2(
 #endif
 
 /// TRFS media over a hosted disk image: 4096-byte TRFS blocks map 1:1 to
-/// image blocks, flush is F_FULLFSYNC, and the format's advisory discards
-/// reach the image's hole-punching/zeroing block discard.
+/// image blocks, flush is the hosted block device's full stable-storage sync,
+/// and the format's advisory discards reach the image's hole-punching/zeroing
+/// block discard.
 public struct HostedTrfsMedia: TrfsMedia {
   public let device: HostedBlockDevice
   public init(device: HostedBlockDevice) { self.device = device }
@@ -192,17 +193,53 @@ public final class HostedTrfsDisk: @unchecked Sendable {
     let fd = directory.withCString { open($0, O_RDONLY | O_CLOEXEC) }
     guard fd >= 0 else { return errno }
     defer { close(fd) }
-    #if os(macOS)
-    if fcntl(fd, F_FULLFSYNC) == 0 { return nil }
-    #endif
-    return fsync(fd) == 0 ? nil : errno
+    while true {
+      #if os(macOS)
+      // A directory fsync that does not flush the drive's volatile cache is
+      // not publication durability. Darwin's full operation is the only sync
+      // answer this image transaction may accept as success.
+      if fcntl(fd, F_FULLFSYNC) == 0 { return nil }
+      #else
+      if fsync(fd) == 0 { return nil }
+      #endif
+      if errno != EINTR { return errno }
+    }
+  }
+
+  /// Open an image whose publication this creation transaction observed.
+  /// The winner may still be between its atomic rename and its own directory
+  /// synchronization. A joining creator synchronizes the same directory
+  /// itself rather than reporting a volume whose namespace lifetime still
+  /// depends on another process surviving.
+  private static func openPublishedData(path: String) throws -> HostedTrfsDisk {
+    if let error = syncParentDirectory(of: path) {
+      throw HostedTrfsError.disk(.io(error))
+    }
+    return try openMountedData(path: path)
+  }
+
+  /// Serialize creation transactions in the image's parent directory. The
+  /// lock is held across the close/reopen handoff from staging inode to final
+  /// image, so another opener cannot acquire the published inode in between
+  /// and turn the creator's own open into an availability race. Directory
+  /// flock state is process-lifetime evidence: a crashed creator releases it
+  /// without leaving a lock file behind to clean up.
+  private static func withCreationLock<R>(of path: String, _ body: () throws -> R) throws -> R {
+    let directory = parentDirectory(of: path)
+    let fd = directory.withCString { open($0, O_RDONLY | O_CLOEXEC) }
+    guard fd >= 0 else { throw HostedTrfsError.disk(.io(errno)) }
+    defer { close(fd) }
+    while flock(fd, LOCK_EX) != 0 {
+      guard errno == EINTR else { throw HostedTrfsError.disk(.io(errno)) }
+    }
+    return try body()
   }
 
   /// Create, format and publish a missing data image as one host-storage
   /// transaction. A crash before publication leaves only the private staging
   /// name; a later opener reclaims it when its creator's lock is gone. A crash
   /// after publication has already produced a complete formatted image.
-  private static func createDataAtomically(path: String, blocks: UInt64) throws -> HostedTrfsDisk {
+  private static func createDataAtomicallyLocked(path: String, blocks: UInt64) throws -> HostedTrfsDisk {
     let temporary = temporaryImagePath(for: path)
     for _ in 0..<240 {
       var device: HostedBlockDevice?
@@ -214,7 +251,7 @@ public final class HostedTrfsDisk: @unchecked Sendable {
           // If the staging name vanished because another creator published,
           // join that volume rather than formatting a losing image first.
           do {
-            return try openMountedData(path: path)
+            return try openPublishedData(path: path)
           } catch let error as HostedTrfsError {
             guard error == .disk(.notFound) else { throw error }
           }
@@ -226,7 +263,7 @@ public final class HostedTrfsDisk: @unchecked Sendable {
           // name is already there, this starter joins it; otherwise wait for
           // the live creator or for a crash to release the staging lock.
           do {
-            return try openMountedData(path: path)
+            return try openPublishedData(path: path)
           } catch let error as HostedTrfsError {
             guard error == .disk(.notFound) else { throw error }
           }
@@ -260,7 +297,7 @@ public final class HostedTrfsDisk: @unchecked Sendable {
           journalPublished = true
         case .exists:
           do {
-            let winner = try openMountedData(path: path)
+            let winner = try openPublishedData(path: path)
             removeTemporaryPair(temporary)
             candidate = nil
             return winner
@@ -293,10 +330,16 @@ public final class HostedTrfsDisk: @unchecked Sendable {
 
       switch publishImageNoReplace(from: temporary, to: path) {
       case .published:
-        candidate = nil
+        // Keep the image lock across publication durability. Until the
+        // directory sync returns the rename is not yet creation evidence;
+        // after it returns every later open begins from durable namespace
+        // evidence. The containing-directory creation lock keeps callers of
+        // openData out of the close/reopen handoff that follows.
         if let error = syncParentDirectory(of: path) {
+          candidate = nil
           throw HostedTrfsError.disk(.io(error))
         }
+        candidate = nil
         return try openMountedData(path: path)
       case .exists:
         // The clean journal already at the final sidecar name is valid for
@@ -304,7 +347,7 @@ public final class HostedTrfsDisk: @unchecked Sendable {
         // image after formatting completed and cleared it.
         removeTemporaryPair(temporary)
         candidate = nil
-        return try openMountedData(path: path)
+        return try openPublishedData(path: path)
       case .failed(let error):
         // The image was not published, so the sidecar cannot have users.
         _ = finalJournal.withCString { unlink($0) }
@@ -316,13 +359,32 @@ public final class HostedTrfsDisk: @unchecked Sendable {
     throw HostedTrfsError.disk(.locked)
   }
 
+  /// Enter the parent-directory creation critical section. An opener that
+  /// loses the race waits rather than formatting a second candidate; after it
+  /// enters, the final image is either present and answered on its own lock,
+  /// or still absent and this opener becomes the creator.
+  private static func createDataAtomically(path: String, blocks: UInt64) throws -> HostedTrfsDisk {
+    try withCreationLock(of: path) {
+      do {
+        return try openPublishedData(path: path)
+      } catch let error as HostedTrfsError {
+        guard error == .disk(.notFound) else { throw error }
+        return try createDataAtomicallyLocked(path: path, blocks: blocks)
+      }
+    }
+  }
+
   /// The writable data volume. A missing image is created sparse and
   /// formatted behind an atomic no-replace publication; an existing image is
   /// only mounted and never reformatted, so a damaged disk fails instead of
   /// losing data.
   public static func openData(path: String, blocks: UInt64) throws -> HostedTrfsDisk {
     do {
-      return try openMountedData(path: path)
+      // The creation lock is uncontended whenever no creation transaction is
+      // running, so an ordinary open pays only one directory flock. Taking it
+      // is what keeps that ordinary open out of the winner's close/reopen
+      // publication handoff.
+      return try withCreationLock(of: path) { try openMountedData(path: path) }
     } catch let error as HostedTrfsError {
       guard error == .disk(.notFound) else { throw error }
       return try createDataAtomically(path: path, blocks: blocks)

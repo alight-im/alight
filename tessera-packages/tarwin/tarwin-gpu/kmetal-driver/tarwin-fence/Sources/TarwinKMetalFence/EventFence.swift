@@ -11,7 +11,10 @@ import LibTesseraTarwin
 public struct KMetalTarwinFence<G: NativeGate>: KMetalEventFence {
   public var tessera: LibTessera<G>
   /// The driver's handle, with every right the kernel gave the creator.
-  public let handle: Handle
+  /// It becomes `.invalid` only after the kernel positively answers
+  /// ``close()``. Client duplicates remain kernel references of the same
+  /// timeline; closing this handle ends only the driver's signaling reference.
+  public private(set) var handle: Handle
   /// The value the fence was made with: where its event starts.
   public let initialValue: UInt64
 
@@ -44,6 +47,16 @@ public struct KMetalTarwinFence<G: NativeGate>: KMetalEventFence {
   /// driver's handle lacks.
   public mutating func export(rights: Rights) throws(TesseraError) -> Handle {
     try tessera.handleDuplicate(handle, rights: rights)
+  }
+
+  /// Close the driver-owned handle. The exact kernel object can outlive it
+  /// through exported duplicates; what ends here is this driver's ability to
+  /// signal or duplicate it again. The handle is invalidated only after the
+  /// kernel's positive close, so a failed close remains retryable and a
+  /// successful close cannot be consumed twice.
+  public mutating func close() throws(TesseraError) {
+    try tessera.handleClose(handle)
+    handle = .invalid
   }
 
   /// Wait in the calling thread until the event reaches `value`; the wait

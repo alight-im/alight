@@ -717,8 +717,24 @@ an event stops new queue uses and listeners at once while already admitted
 work drains, and reuse is impossible until uses, listeners and
 execution-owner references have all positively drained. The execution
 engine's and presentation queue's timeline pin callbacks are the
-composition boundary for that drain. Tests:
-`KMetalDriverEventTableTests`, the event-backed execution test in
+composition boundary for that drain.
+
+`KMetalDriverEventFenceTable` is the fixed parallel export binding that
+makes such an event the Tarwin fence of section 22.2. Its slots are parallel
+to the event table's, so binding and publication are direct generation-checked
+operations. One event generation has at most one fence: additional client
+handles are rights-reduced duplicates of that kernel object, never independent
+timelines. Binding pins the event before invoking the composition's factory,
+which constructs the driver-owned fence at the event's exact current value;
+factory refusal rolls back the pin with no publication. Publication is only
+of a value the event has already reached, duplicate or backward publication
+is the same successful no-op as the event's monotonic rule, and a fence
+refusal is terminal for the binding. Unbinding is positive drain evidence,
+not client teardown convenience: the object must be closed, every use except
+the export pin must be gone, and the fence must hold the final value or be
+lost. Only then may the driver's signaling handle close and the event pin
+end. Tests: `KMetalDriverEventTableTests` and
+`KMetalDriverEventFenceTableTests`, the event-backed execution test in
 `KMetalExecutionTests` and the event-backed presentation tests in
 `KMetalTimelineOperationTests`.
 
@@ -754,7 +770,7 @@ Tests: `KMetalPresentationQueueTests` and `KMetalExportedEventTests`.
 
 A queue's shared event can be exported as a Tarwin fence (Tarwin.md section 22.9, decision GP-061). Wrap the family backend in `KMetalExportedPresentation(base:fence:value:)` and make the queue with `KMetalPresentationQueue(context:exporting:)`: the event starts at the value the fence holds, and each time it advances, for the completion or the failure of exactly the work that was given that point, the queue calls the backend's `eventAdvanced(to:)` and the wrapper signals the fence. Submitting, a full ring, an empty poll and the compositor's release do not. A fence that refuses a signal is not signaled again (`fenceLost`).
 
-`tarwin-fence/` is the package `TarwinKMetalFence`: `KMetalTarwinFence` makes the fence with `Fence.create` over a word of memory the driver shares with its device, signals it with `Fence.signal`, and exports it with reduced rights through `Handle.duplicate`. Run `nice -n 10 swift test -j 2 --filter KMetalExportedEventTests` here, `--filter KMetalTarwinFenceTests` in `tarwin-fence/`, and `--filter ExportedEventTests` in `tarwin/tarwin-gpu/gpu-kernel/` for the same queue against the kernel's fence space.
+`tarwin-fence/` is the package `TarwinKMetalFence`: `KMetalTarwinFence` makes the fence with `Fence.create` over a word of memory the driver shares with its device, signals it with `Fence.signal`, exports it with reduced rights through `Handle.duplicate`, and closes only the driver-owned handle with `Handle.close`. The close is invalidated exactly after a positive answer: a failed close remains retryable, while exported duplicates can keep the kernel fence object alive without keeping the driver's signaling reference. `KMetalDriverEventExportTableTests` composes the driver event table's export binding with these real fences through the kernel's own fence-call providers: the binding's factory makes the fence at the event's exact current value, one combined signal operation advances the event and publishes the same advancement to the kernel fence, a refused close leaves the binding retryable, and the positive close consumes only the driver's reference while a rights-reduced duplicate keeps the kernel timeline serving waits. Run `nice -n 10 swift test -j 2 --filter KMetalExportedEventTests` here, `--filter 'KMetalTarwinFenceTests|KMetalDriverEventExportTableTests'` in `tarwin-fence/`, and `--filter ExportedEventTests` in `tarwin/tarwin-gpu/gpu-kernel/` for the same queue against the kernel's fence space.
 
 ## GPU address spaces and buffers
 

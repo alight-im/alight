@@ -7,12 +7,17 @@ import TarwinFirmware
 // resources must be on for wake, and the separate `_S0W` deepest device state
 // for wake from S0. It does not infer a bus interrupt or arm anything.
 
-/// How `_PRW` names the general-purpose event a device wakes through.
+/// How `_PRW` names the event a device wakes through.
 public enum AcpiWakeGPE: Equatable, Sendable {
   /// A bit number in the fixed GPE blocks.
   case fixed(UInt32)
-  /// A bit number in the named GPE block device.
+  /// A bit number in the named ACPI0006 GPE block device.
   case block(device: AcpiNodeID, bit: UInt32)
+  /// A zero-based `_AEI` index of the named GPIO controller device.
+  case gpioEvent(controller: AcpiNodeID, index: UInt32)
+  /// A zero-based `_CRS` interrupt-descriptor index of the named ACPI0013
+  /// Generic Event Device.
+  case genericEvent(device: AcpiNodeID, index: UInt32)
 }
 
 /// One wake-capable ACPI device and the power resources its `_PRW` names.
@@ -70,8 +75,10 @@ public enum AcpiDeviceWakeFailure: UInt8, Equatable, Sendable, Error {
   /// `_PRW` or `_S0W` exists but could not be evaluated.
   case evaluation = 1
   /// `_PRW` or `_S0W` is not the shape ACPI defines, a state number is
-  /// outside 0...4, a GPE block is not a device reference or a wake power
-  /// reference is not a power-resource node.
+  /// outside 0...4, a package-form event reference is not an ACPI0006 GPE
+  /// block, an ACPI0013 Generic Event Device or a GPIO controller whose
+  /// validated `_AEI` descriptors contain the referenced index, or a wake
+  /// power reference is not a power-resource node.
   case malformedWake = 2
   /// The caller's device or power-reference output is too small.
   case capacity = 3
@@ -101,6 +108,87 @@ private func acpiWakeUInt32<Host: AcpiHost>(
   return acpiUInt32(plain)
 }
 
+private func acpiWakeLittle16(_ bytes: [UInt8], _ at: Int) -> Int {
+  Int(bytes[at]) | Int(bytes[at + 1]) << 8
+}
+
+/// The number of GPIO Interrupt Connection descriptors in a controller's
+/// `_AEI`, or nil when the object is not exactly the resource-template Buffer
+/// ACPI defines. Every descriptor is checked structurally here because a
+/// package-form `_PRW` index counts those descriptors: accepting a truncated
+/// or non-GPIO template would make the index meaningless. The controller's
+/// own textual resource-source name must also resolve back to the controller;
+/// `_AEI` is defined as evidence for that controller's pins, not for pins of
+/// some other device.
+private func acpiGPIOEventDescriptorCount<Host: AcpiHost>(
+  _ acpi: inout AcpiInterpreter<Host>, controller: AcpiNodeID
+) -> Int? {
+  // ACPI requires one one-argument `_EVT` in the GPIO controller scope even
+  // when some pins also have numbered methods; without it the `_AEI` rows do
+  // not form the specified event interface at all.
+  guard let eventMethod = acpi.ownObject(controller, acpiName("_EVT")),
+    case .method(let eventArguments) = acpi.kind(of: eventMethod), eventArguments == 1
+  else { return nil }
+  let bytes: [UInt8]
+  switch acpi.ownValue(controller, acpiName("_AEI")) {
+  case .value(.buffer(let buffer)):
+    bytes = buffer.bytes
+  case .absent, .failed, .value:
+    return nil
+  }
+
+  var count = 0
+  var at = 0
+  while at < bytes.count {
+    if bytes[at] == 0x79 {
+      guard at + 1 < bytes.count, bytes[at + 1] == 0, at + 2 == bytes.count else {
+        return nil
+      }
+      return count
+    }
+    guard bytes[at] == 0x8c, bytes.count - at >= 3 else { return nil }
+    let length = Int(bytes[at + 1]) | Int(bytes[at + 2]) << 8
+    guard length >= 22, bytes.count - at - 3 >= length else { return nil }
+    let end = at + 3 + length
+
+    // Fixed descriptor fields. Offsets in the resource template format are
+    // relative to the descriptor tag byte, not to the body.
+    guard bytes[at + 3] == 1, bytes[at + 4] == 0 else { return nil }
+    let generalLow = bytes[at + 5]
+    guard bytes[at + 6] == 0, generalLow & 0xfe == 0, generalLow & 1 != 0 else {
+      return nil
+    }
+    let interruptLow = bytes[at + 7]
+    guard bytes[at + 8] == 0, interruptLow & 0xe0 == 0 else { return nil }
+    let polarity = (interruptLow >> 1) & 0x03
+    guard polarity != 0x03, polarity != 0x02 || interruptLow & 1 != 0 else {
+      return nil
+    }
+    let pinConfiguration = bytes[at + 9]
+    guard pinConfiguration <= 0x03 || pinConfiguration >= 0x80 else { return nil }
+    guard bytes[at + 16] == 0 else { return nil }
+
+    let pinTableOffset = acpiWakeLittle16(bytes, at + 14)
+    let sourceOffset = acpiWakeLittle16(bytes, at + 17)
+    let vendorOffset = acpiWakeLittle16(bytes, at + 19)
+    let vendorLength = acpiWakeLittle16(bytes, at + 21)
+    guard pinTableOffset >= 23, sourceOffset >= pinTableOffset,
+      vendorOffset >= sourceOffset, vendorOffset + vendorLength == end - at,
+      (sourceOffset - pinTableOffset) & 1 == 0, sourceOffset - pinTableOffset >= 2
+    else { return nil }
+
+    var source = Array(bytes[(at + sourceOffset)..<(at + vendorOffset)])
+    if source.last == 0 { source.removeLast() }
+    guard !source.isEmpty, !source.contains(0),
+      acpi.lookup(source, from: controller) == controller
+    else { return nil }
+
+    count += 1
+    at = end
+  }
+  return nil
+}
+
 private func acpiWakeGPE<Host: AcpiHost>(
   _ acpi: inout AcpiInterpreter<Host>, _ value: AcpiValue
 ) -> AcpiWakeGPE? {
@@ -111,7 +199,23 @@ private func acpiWakeGPE<Host: AcpiHost>(
     acpi.kind(of: device) == .device,
     let bit = acpiWakeUInt32(&acpi, package.elements[1])
   else { return nil }
-  return .block(device: device, bit: bit)
+  if acpi.hardwareIdentifier(of: device, is: acpiName("ACPI0006")) {
+    return .block(device: device, bit: bit)
+  }
+  if acpi.hardwareIdentifier(of: device, is: acpiName("ACPI0013")) {
+    return .genericEvent(device: device, index: bit)
+  }
+  // A GPIO controller is not identified by one fixed HID. `_AEI` is the
+  // exact namespace evidence that its controller-relative interrupt indexes
+  // are ACPI events. Its descriptors are counted and validated so the `_PRW`
+  // index is known to exist; a device without that exact resource-template
+  // evidence is not package-form wake evidence at all.
+  if let eventCount = acpiGPIOEventDescriptorCount(&acpi, controller: device),
+    bit < UInt32(eventCount)
+  {
+    return .gpioEvent(controller: device, index: bit)
+  }
+  return nil
 }
 
 private func acpiWakeDState<Host: AcpiHost>(
@@ -160,8 +264,10 @@ private func acpiPowerWake<Host: AcpiHost>(
 /// On success `devices` receives one row for each device carrying `_PRW` and
 /// `powerResources` receives the flat `_PRW` power-resource references those
 /// rows point into. `_PRW` requires at least the GPE and deepest system sleep
-/// elements. A fixed integer GPE and the package form naming a GPE block
-/// device are both preserved exactly. Every additional element must resolve
+/// elements. A fixed integer GPE is preserved exactly, and the package form
+/// keeps whether firmware named an ACPI0006 GPE block, an ACPI0013 Generic
+/// Event Device or a GPIO controller's `_AEI` index rather than treating the
+/// three distinct event hardware spaces as one. Every additional element must resolve
 /// to a namespace `PowerResource` object; a device reference, integer or
 /// unresolved name is malformed rather than silently dropped. `_S0W` is
 /// validated wherever it exists and carried on a `_PRW` row as supplementary

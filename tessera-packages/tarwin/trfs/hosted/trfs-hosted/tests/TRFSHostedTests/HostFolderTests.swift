@@ -186,6 +186,93 @@ final class HostFolderTests: XCTestCase {
     XCTAssertFalse(listed)
   }
 
+  /// Volume sync is more than a directory flush: dirty objects remain pinned
+  /// until their object synchronization succeeds, and successful sync returns
+  /// every proof descriptor. The count is the volume's test instrumentation;
+  /// Darwin needs the per-object evidence because it has no syncfs.
+  func testSyncRetainsThenReleasesExactDirtyObjects() throws {
+    let f = id(call(.create, 1, offset: 1, input: Array("synced".utf8), out: 8).1)
+    shares.input = Array("payload".utf8)
+    let record = FsRecord(
+      op: .write, id: nextID, node: f, other: 0, offset: 0, input: 1, output: 0,
+      inputBytes: 7, outputBytes: 0)
+    nextID += 1
+    XCTAssertEqual(v.handle(record, shares: &shares).0, .ok)
+    #if os(macOS)
+    XCTAssertEqual(v.syncProofDescriptors, 2)
+    #endif
+    XCTAssertEqual(call(.flush, f).0, .ok)
+    #if os(macOS)
+    XCTAssertEqual(v.syncProofDescriptors, 1)
+    #endif
+    XCTAssertEqual(call(.sync, 1).0, .ok)
+    #if os(macOS)
+    XCTAssertEqual(v.syncProofDescriptors, 0)
+    #endif
+    // Rename and unlink do not strand the proof descriptor of a later dirty
+    // object either: the next successful sync releases it as well.
+    shares.input = Array("after".utf8)
+    let append = FsRecord(
+      op: .write, id: nextID, node: f, other: 0, offset: UInt64.max, input: 1, output: 0,
+      inputBytes: 5, outputBytes: 0)
+    nextID += 1
+    XCTAssertEqual(v.handle(append, shares: &shares).0, .ok)
+    XCTAssertEqual(
+      call(
+        .rename, 1, other: 1, offset: 2,
+        input: Array("synced".utf8) + [0] + Array("moved".utf8)).0,
+      .ok)
+    XCTAssertEqual(call(.remove, 1, input: Array("moved".utf8)).0, .ok)
+    #if os(macOS)
+    XCTAssertEqual(v.syncProofDescriptors, 2)
+    #endif
+    XCTAssertEqual(call(.sync, 1).0, .ok)
+    #if os(macOS)
+    XCTAssertEqual(v.syncProofDescriptors, 0)
+    #endif
+  }
+
+  /// Flush is evidence about an inode, not read access to it. A host file
+  /// whose mode admits only writes still accepts the operation through a
+  /// writable descriptor; a read-only file remains flushable as before.
+  func testFlushDoesNotRequireReadAccess() throws {
+    let f = id(call(.create, 1, offset: 1, input: Array("writeonly".utf8), out: 8).1)
+    shares.input = Array("data".utf8)
+    let record = FsRecord(
+      op: .write, id: nextID, node: f, other: 0, offset: 0, input: 1, output: 0,
+      inputBytes: 4, outputBytes: 0)
+    nextID += 1
+    XCTAssertEqual(v.handle(record, shares: &shares).0, .ok)
+    XCTAssertEqual(chmod(dir + "/writeonly", 0o200), 0)
+    XCTAssertEqual(call(.flush, f).0, .ok)
+    XCTAssertEqual(chmod(dir + "/writeonly", 0o400), 0)
+    XCTAssertEqual(call(.flush, f).0, .ok)
+  }
+
+  /// If an outside writer replaces the path before File.flush, that flush
+  /// can only be evidence about the replacement inode. It must not discard
+  /// the retained proof for the inode the server originally dirtied; volume
+  /// sync still has to carry that exact object.
+  func testFlushOfReplacedPathKeepsOriginalDirtyProof() throws {
+    let f = id(call(.create, 1, offset: 1, input: Array("replaced".utf8), out: 8).1)
+    shares.input = Array("data".utf8)
+    let record = FsRecord(
+      op: .write, id: nextID, node: f, other: 0, offset: 0, input: 1, output: 0,
+      inputBytes: 4, outputBytes: 0)
+    nextID += 1
+    XCTAssertEqual(v.handle(record, shares: &shares).0, .ok)
+    XCTAssertEqual(unlink(dir + "/replaced"), 0)
+    writeFile(dir + "/replaced", "replacement")
+    XCTAssertEqual(call(.flush, f).0, .ok)
+    #if os(macOS)
+    XCTAssertEqual(v.syncProofDescriptors, 2)
+    #endif
+    XCTAssertEqual(call(.sync, 1).0, .ok)
+    #if os(macOS)
+    XCTAssertEqual(v.syncProofDescriptors, 0)
+    #endif
+  }
+
   func testCreateWriteRenameRemove() throws {
     let (s, b) = call(.create, 1, offset: 2, input: Array("new".utf8), out: 8)
     XCTAssertEqual(s, .ok)
@@ -328,7 +415,20 @@ final class HostFolderTests: XCTestCase {
       XCTAssertEqual(punch, .unsupported)
     }
     XCTAssertEqual(allocate(10, 2, 1), .unsupported)
+    // Darwin can preallocate only bytes beginning exactly at EOF. That
+    // backing-space operation must not move the logical length; an interior
+    // range has no honest Darwin equivalent and remains unsupported.
+    let sizeBefore = readFile(dir + "/data")?.count
+    var backingBefore = stat()
+    XCTAssertEqual(lstat(dir + "/data", &backingBefore), 0)
+    let preallocate = allocate(8192, 65536, 0)
+    XCTAssertEqual(preallocate, .ok)
+    XCTAssertEqual(readFile(dir + "/data")?.count, sizeBefore)
+    var backingAfter = stat()
+    XCTAssertEqual(lstat(dir + "/data", &backingAfter), 0)
+    XCTAssertGreaterThan(backingAfter.st_blocks, backingBefore.st_blocks)
     XCTAssertEqual(allocate(0, 65536, 0), .unsupported)
+    XCTAssertEqual(allocate(4096, 65536, 0), .unsupported)
     #endif
     // Both options at once, a zero length and a bad input size are invalid.
     XCTAssertEqual(allocate(0, 4, 3), .invalid)

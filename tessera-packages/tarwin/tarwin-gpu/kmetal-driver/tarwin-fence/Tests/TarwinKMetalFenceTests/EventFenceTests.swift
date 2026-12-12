@@ -35,8 +35,10 @@ private final class Timeline: FenceCallContext, FenceDriverCallContext, CallProv
   var value: UInt64 = 0
   var made: [[UInt64]] = []
   var rights: [UInt64: UInt64] = [:]
+  var nextDuplicate: UInt64 = 0x50
   var waits: [UInt64] = []
   var lost = false
+  var refuseClose = false
 
   func createFence(slot: UInt64, memory: UInt64, offset: UInt64, initial: UInt64) -> CallResult {
     made.append([slot, memory, offset, initial])
@@ -58,17 +60,26 @@ private final class Timeline: FenceCallContext, FenceDriverCallContext, CallProv
     return CallResult()
   }
 
-  // `Handle.duplicate`, as far as rights go.
+  // `Handle.duplicate` and `Handle.close`, as far as rights go.
   func argumentCount(for number: UInt64) -> UInt32? {
-    number == TarwinSyscall.TarwinCall.handleDuplicate ? 2 : nil
+    if number == TarwinSyscall.TarwinCall.handleDuplicate { return 2 }
+    if number == TarwinSyscall.TarwinCall.handleClose { return 1 }
+    return nil
   }
   func copyUserWords(from address: UInt64, into words: UnsafeMutableBufferPointer<UInt64>)
     -> Bool
   { false }
   func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
     guard let held = rights[words[0]] else { return devices(2) }
+    if number == TarwinSyscall.TarwinCall.handleClose {
+      if refuseClose { return devices(70) }
+      rights.removeValue(forKey: words[0])
+      return CallResult()
+    }
+    guard number == TarwinSyscall.TarwinCall.handleDuplicate else { return devices(2) }
     guard held & Self.duplicate != 0, words[1] & ~held == 0 else { return devices(4) }
-    let name = 0x50 + UInt64(rights.count)
+    let name = nextDuplicate
+    nextDuplicate += 1
     rights[name] = words[1]
     return CallResult(first: name)
   }
@@ -156,4 +167,34 @@ final class KMetalTarwinFenceTests: XCTestCase {
       }
     }
   }
+  func testClosingTheDriverFenceIsPositiveAndExactlyOnce() throws {
+    for isa in [CallISA.aarch64, .x64, .rv64] {
+      let timeline = Timeline()
+      var tessera = tessera(timeline, isa)
+      var fence = try KMetalTarwinFence(
+        tessera: tessera, slot: Handle(raw: 0x31), memory: Handle(raw: 0x32),
+        offset: 24, initialValue: 900)
+      let driverHandle = fence.handle
+      let client = try fence.export(rights: .wait)
+      XCTAssertTrue(timeline.rights[driverHandle.raw] != nil)
+      XCTAssertTrue(timeline.rights[client.raw] != nil)
+
+      timeline.refuseClose = true
+      XCTAssertThrowsError(try fence.close())
+      XCTAssertEqual(fence.handle, driverHandle, "a refused close consumed the retryable handle")
+      XCTAssertTrue(timeline.rights[driverHandle.raw] != nil)
+      timeline.refuseClose = false
+
+      try fence.close()
+      XCTAssertEqual(fence.handle, .invalid)
+      XCTAssertNil(timeline.rights[driverHandle.raw], "the driver reference remained open")
+      XCTAssertTrue(timeline.rights[client.raw] != nil, "an exported duplicate was closed with it")
+      try tessera.fenceWait(client, value: 900)
+      XCTAssertFalse(fence.signal(901), "a closed driver reference signaled again")
+      XCTAssertThrowsError(try fence.close(), "close was consumable twice")
+      XCTAssertThrowsError(try tessera.handleDuplicate(client, rights: [.wait, .signal]),
+        "the wait-only duplicate outliving the driver reference did not gain rights")
+    }
+  }
+
 }

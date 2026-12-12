@@ -355,8 +355,9 @@ extension KernelFileContext {
 
   /// `File.read`/`File.write` with a list of user buffers on a server
   /// volume; nil when the handle names none.
-  // Invariant: The caller's list is read entry by entry inside the user
-  // range, as `io` does.
+  // Invariant: a write's bounded caller list is copied once into pinned
+  // mount storage before use; a read's destination list is still read entry
+  // by entry inside the user range, as `io` does.
   mutating func serverIo(
     _ found: FileOperand, offset: UInt64, buffers: UInt64, bufferCount: UInt32, write: Bool
   ) -> FileAnswer? {
