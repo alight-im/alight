@@ -153,6 +153,21 @@ public enum BlockingWaitEnd: Equatable, Sendable {
   case invalid
 }
 
+/// Result of a scoped wait-queue observation section. `.woken` means the
+/// exact wake edge won before timeout or cancellation and the body ran once
+/// after that wait completed. Every other case is the exact blocking
+/// admission evidence and means no body ran. A throwing body escapes without
+/// compensating queue mutation: the wait was already completed exactly once,
+/// and reinserting a synthetic waiter would reorder unrelated FIFO demand.
+public enum BlockingScopedWaitResult<R: ~Copyable>: ~Copyable {
+  case woken(R)
+  case excluded
+  case timeout
+  case cancelled
+  case full
+  case invalid
+}
+
 /// Completion of a blocking permanent-completion wait.
 public enum BlockingCompletionEnd: Equatable, Sendable {
   /// Completion had already happened or won the exactly-once wake race.
@@ -1869,6 +1884,121 @@ extension KernelWaitQueue {
       mask: mask, restore: restore)
   }
 
+  /// Complete one blocking wait without an exclusion predicate and run
+  /// `body` once only when the exact wake edge won. The wait completes
+  /// before the body because the wake is the work's admission evidence;
+  /// timeout, cancellation, fixed-storage exhaustion and invalid admission
+  /// run no body. A throwing body escapes without reinserting a synthetic
+  /// waiter: the wait was already consumed exactly once, and compensation
+  /// would reorder unrelated FIFO demand.
+  @_semantics("tarwin.context.any")
+  public borrowing func withWaitBlocking<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    thread: UInt64,
+    context: UInt64,
+    deadline: UInt64 = .max,
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedWaitResult<R> {
+    switch prepareBlocking(
+      pause: pause, thread: thread, context: context,
+      deadline: deadline, machine: &machine)
+    {
+    case .woken: return .woken(try body())
+    case .excluded: return .excluded
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withWaitBlocking`. Admission and cancellation
+  /// are masked primitive edges; neither the scheduler park nor the caller
+  /// body is part of the architecture-masked interval.
+  @_semantics("tarwin.context.any")
+  public borrowing func withWaitBlockingInterrupts<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    thread: UInt64,
+    context: UInt64,
+    deadline: UInt64 = .max,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedWaitResult<R> {
+    switch prepareBlockingInterrupts(
+      pause: pause, thread: thread, context: context,
+      deadline: deadline, machine: &machine, mask: mask, restore: restore)
+    {
+    case .woken: return .woken(try body())
+    case .excluded: return .excluded
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Complete one blocking wait whose exclusion predicate is sampled
+  /// atomically with queue insertion, then run `body` once only when the
+  /// exact wake edge won. `.excluded` means the condition was already
+  /// satisfied while the queue gate was held, so no waiter, park or body
+  /// exists. Every other refusal is the exact blocking evidence and also
+  /// runs no body. A throwing body escapes without compensating mutation for
+  /// the same exactly-once FIFO reason as `withWaitBlocking`.
+  @_semantics("tarwin.context.any")
+  public borrowing func withWaitUnlessBlocking<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    thread: UInt64,
+    context: UInt64,
+    deadline: UInt64 = .max,
+    machine: inout M,
+    exclude: () -> Bool,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedWaitResult<R> {
+    switch prepareUnlessBlocking(
+      pause: pause, thread: thread, context: context,
+      deadline: deadline, machine: &machine, exclude: exclude)
+    {
+    case .woken: return .woken(try body())
+    case .excluded: return .excluded
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withWaitUnlessBlocking`. The predicate remains
+  /// inside the primitive's masked insertion edge exactly as in the
+  /// non-scoped adapter; the scheduler park and caller body are unmasked.
+  @_semantics("tarwin.context.any")
+  public borrowing func withWaitUnlessBlockingInterrupts<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    thread: UInt64,
+    context: UInt64,
+    deadline: UInt64 = .max,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    exclude: () -> Bool,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedWaitResult<R> {
+    switch prepareUnlessBlockingInterrupts(
+      pause: pause, thread: thread, context: context,
+      deadline: deadline, machine: &machine,
+      mask: mask, restore: restore, exclude: exclude)
+    {
+    case .woken: return .woken(try body())
+    case .excluded: return .excluded
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
   /// Wake waiters and forward every exact ready edge to the scheduler.
   @_semantics("tarwin.context.any")
   public borrowing func wakeBlocking<M: WaitQueueBlockingMachine>(
@@ -2158,6 +2288,22 @@ public enum BlockingEdgeWaitEnd: Equatable, Sendable {
   case invalid
 }
 
+/// Result of a scoped edge-wait observation section. `.satisfied` means the
+/// edge wait completed, owner-side consumption already freed its fixed slot,
+/// and the body ran once with the frozen publication snapshot it returns
+/// beside the body value. Every other case is the exact blocking admission
+/// or machine-contract evidence and means no body ran. A throwing body
+/// escapes without compensating queue mutation: exactly-once consumption
+/// already transferred the snapshot to this scope, and synthetic
+/// republication would duplicate it for unrelated waiters.
+public enum BlockingScopedEdgeWaitResult<R: ~Copyable>: ~Copyable {
+  case satisfied(R, snapshot: UInt64)
+  case timeout
+  case cancelled
+  case full
+  case invalid
+}
+
 /// Scheduler boundary for `KernelEdgeWaitQueue` blocking composition.
 ///
 /// `parkEdgeWait` follows the same exact-ticket contract as the sleeping-lock
@@ -2421,6 +2567,132 @@ extension KernelEdgeWaitQueue {
     return finishBlockingTimedEdgeAdmissionInterrupts(
       result, deadline: deadline, machine: &machine, pause: pause,
       mask: mask, restore: restore)
+  }
+
+  /// Complete one two-phase edge wait and run `body` once with the frozen
+  /// publication snapshot only when satisfaction is exact. Owner-side
+  /// consumption is already part of the blocking adapter's return edge, so
+  /// the fixed slot is reusable before the body starts. Timeout,
+  /// cancellation, fixed-storage exhaustion and invalid input or machine
+  /// evidence run no body. A throwing body escapes without synthetic
+  /// republication: consumption transferred the snapshot exactly once to
+  /// this scope, and republishing it would duplicate the edge for unrelated
+  /// waiters.
+  @_semantics("tarwin.context.any")
+  public borrowing func withWaitBlocking<M: EdgeWaitBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    thread: UInt64,
+    context: UInt64,
+    selector: UInt64 = 0,
+    deadline: UInt64 = .max,
+    machine: inout M,
+    sample: () -> UInt64?,
+    _ body: (UInt64) throws -> R
+  ) rethrows -> BlockingScopedEdgeWaitResult<R> {
+    switch prepareBlocking(
+      pause: pause, thread: thread, context: context, selector: selector,
+      deadline: deadline, machine: &machine, sample: sample)
+    {
+    case .satisfied(let snapshot):
+      return .satisfied(try body(snapshot), snapshot: snapshot)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withWaitBlocking`. Admission, owner-side wake
+  /// consumption and cancellation resolution are masked primitive edges;
+  /// neither the scheduler park nor the caller body is architecture-masked.
+  @_semantics("tarwin.context.any")
+  public borrowing func withWaitBlockingInterrupts<M: EdgeWaitBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    thread: UInt64,
+    context: UInt64,
+    selector: UInt64 = 0,
+    deadline: UInt64 = .max,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    sample: () -> UInt64?,
+    _ body: (UInt64) throws -> R
+  ) rethrows -> BlockingScopedEdgeWaitResult<R> {
+    switch prepareBlockingInterrupts(
+      pause: pause, thread: thread, context: context, selector: selector,
+      deadline: deadline, machine: &machine,
+      mask: mask, restore: restore, sample: sample)
+    {
+    case .satisfied(let snapshot):
+      return .satisfied(try body(snapshot), snapshot: snapshot)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Complete one timed two-phase edge wait and run `body` once with its
+  /// frozen snapshot only when satisfaction is exact. The primitive retains
+  /// the pre-commit clock edge and the machine retains the post-commit
+  /// monotonic deadline exactly as in `prepareTimedBlocking`; every refusal
+  /// runs no body, while a throwing satisfied body performs no compensating
+  /// republication of its exactly-once consumed edge.
+  @_semantics("tarwin.context.any")
+  public borrowing func withTimedWaitBlocking<M: EdgeWaitBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    thread: UInt64,
+    context: UInt64,
+    selector: UInt64 = 0,
+    deadline: UInt64,
+    machine: inout M,
+    now: () -> UInt64,
+    sample: () -> UInt64?,
+    _ body: (UInt64) throws -> R
+  ) rethrows -> BlockingScopedEdgeWaitResult<R> {
+    switch prepareTimedBlocking(
+      pause: pause, thread: thread, context: context, selector: selector,
+      deadline: deadline, machine: &machine, now: now, sample: sample)
+    {
+    case .satisfied(let snapshot):
+      return .satisfied(try body(snapshot), snapshot: snapshot)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withTimedWaitBlocking`. Timed admission,
+  /// owner-side wake consumption and cancellation resolution remain inside
+  /// the primitive's masked edges; the post-commit scheduler park and the
+  /// caller body remain outside the architecture mask.
+  @_semantics("tarwin.context.any")
+  public borrowing func withTimedWaitBlockingInterrupts<M: EdgeWaitBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    thread: UInt64,
+    context: UInt64,
+    selector: UInt64 = 0,
+    deadline: UInt64,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    now: () -> UInt64,
+    sample: () -> UInt64?,
+    _ body: (UInt64) throws -> R
+  ) rethrows -> BlockingScopedEdgeWaitResult<R> {
+    switch prepareTimedBlockingInterrupts(
+      pause: pause, thread: thread, context: context, selector: selector,
+      deadline: deadline, machine: &machine,
+      mask: mask, restore: restore, now: now, sample: sample)
+    {
+    case .satisfied(let snapshot):
+      return .satisfied(try body(snapshot), snapshot: snapshot)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
   }
 
   /// Publish a FIFO wake and forward every exact ready edge to the scheduler.

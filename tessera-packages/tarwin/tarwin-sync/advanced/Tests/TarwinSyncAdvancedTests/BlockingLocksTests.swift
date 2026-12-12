@@ -233,12 +233,14 @@ private final class BlockingMachine:
 
   var gateMutexPark = false
   var mutexParkAction: (() -> Void)?
+  var waitParkAction: (() -> Void)?
   let mutexParked = DispatchSemaphore(value: 0)
   let mutexResume = DispatchSemaphore(value: 0)
   var gateRwPark = false
   let rwParked = DispatchSemaphore(value: 0)
   let rwResume = DispatchSemaphore(value: 0)
   var gateEdgePark = false
+  var edgeParkAction: (() -> Void)?
   let edgeParked = DispatchSemaphore(value: 0)
   let edgeResume = DispatchSemaphore(value: 0)
 
@@ -291,6 +293,7 @@ private final class BlockingMachine:
 
   func parkWait(_ ticket: WaitTicket, deadline: UInt64) -> BlockingParkEnd {
     waitParks.append(ticket)
+    waitParkAction?()
     return nextEnd(&waitEnds)
   }
 
@@ -299,6 +302,7 @@ private final class BlockingMachine:
   func parkEdgeWait(_ ticket: EdgeWaitTicket, deadline: UInt64) -> BlockingParkEnd {
     edgeParks.append(ticket)
     edgeParked.signal()
+    edgeParkAction?()
     if gateEdgePark { edgeResume.wait() }
     return nextEnd(&edgeEnds)
   }
@@ -1693,6 +1697,269 @@ final class BlockingLocksTests: XCTestCase {
     XCTAssertEqual(fixture.queue.wakeBlocking(count: 1, machine: &machine), 1)
     XCTAssertEqual(machine.waitWakes.map(\.thread), [3])
     XCTAssertEqual(machine.waitWakes.map(\.context), [30])
+  }
+
+  /// A scoped wait observation runs its body only after the exact wake edge
+  /// wins. Exclusion, timeout and invalid admission are precise refusal
+  /// evidence and never manufacture a body execution.
+  func testScopedWaitRunsBodyOnlyAfterExactWake() throws {
+    let fixture = try XCTUnwrap(WaitFixture())
+    var machine = BlockingMachine()
+    var bodyRuns = 0
+    var wakeOnPark = true
+    machine.waitParkAction = {
+      guard wakeOnPark else { return }
+      wakeOnPark = false
+      var wakes: [WaitWake] = []
+      XCTAssertEqual(fixture.queue.wake(count: 1) { wakes.append($0) }, 1)
+      XCTAssertEqual(wakes.count, 1)
+    }
+
+    let result: BlockingScopedWaitResult<Int> = fixture.queue.withWaitBlocking(
+      thread: 1, context: 101, machine: &machine
+    ) {
+      bodyRuns += 1
+      return 42
+    }
+    guard case .woken(let value) = consume result else {
+      return XCTFail("scoped wait did not preserve woken evidence")
+    }
+    XCTAssertEqual(value, 42)
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(machine.waitParks.count, 1)
+
+    let excluded: BlockingScopedWaitResult<Int> = fixture.queue.withWaitUnlessBlocking(
+      thread: 2, context: 102, machine: &machine, exclude: { true }
+    ) {
+      bodyRuns += 1
+      return 0
+    }
+    guard case .excluded = consume excluded else {
+      return XCTFail("satisfied exclusion did not refuse the scoped body")
+    }
+    XCTAssertEqual(machine.waitParks.count, 1)
+
+    machine.waitEnds = [.timeout]
+    let timedOut: BlockingScopedWaitResult<Int> = fixture.queue.withWaitUnlessBlocking(
+      thread: 3, context: 103, deadline: 9, machine: &machine, exclude: { false }
+    ) {
+      bodyRuns += 1
+      return 0
+    }
+    guard case .timeout = consume timedOut else {
+      return XCTFail("timeout did not preserve exact scoped refusal evidence")
+    }
+
+    let invalid: BlockingScopedWaitResult<Int> = fixture.queue.withWaitBlocking(
+      thread: 0, context: 104, machine: &machine
+    ) {
+      bodyRuns += 1
+      return 0
+    }
+    guard case .invalid = consume invalid else {
+      return XCTFail("zero-thread scoped wait was not invalid")
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(fixture.queue.queuedCount(), 0)
+  }
+
+  /// A throwing observation body escapes after exactly-once wait completion;
+  /// the scope synthesizes no replacement waiter that could reorder unrelated
+  /// FIFO demand.
+  func testScopedWaitThrowingBodyPerformsNoCompensatingRequeue() throws {
+    let fixture = try XCTUnwrap(WaitFixture())
+    var machine = BlockingMachine()
+    machine.waitParkAction = {
+      _ = fixture.queue.wake(count: 1) { _ in }
+    }
+    var bodyRuns = 0
+
+    do {
+      let throwing: BlockingScopedWaitResult<Int> = try fixture.queue.withWaitBlocking(
+        thread: 1, context: 101, machine: &machine
+      ) { () -> Int in
+        bodyRuns += 1
+        throw BlockingScopedFailure()
+      }
+      _ = consume throwing
+      XCTFail("throwing scoped wait body returned normally")
+    } catch {
+      XCTAssertTrue(error is BlockingScopedFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(machine.waitParks.count, 1)
+    XCTAssertEqual(fixture.queue.queuedCount(), 0)
+  }
+
+  /// Interrupt-safe scoped waiting masks queue admission but neither the
+  /// scheduler park nor the arbitrary body. The exact token is restored
+  /// before body execution.
+  func testScopedWaitInterruptsMaskAdmissionButNotBody() throws {
+    let fixture = try XCTUnwrap(WaitFixture())
+    var machine = BlockingMachine()
+    machine.waitParkAction = {
+      _ = fixture.queue.wake(count: 1) { _ in }
+    }
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 19
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    let result: BlockingScopedWaitResult<Int> = fixture.queue.withWaitBlockingInterrupts(
+      thread: 1, context: 101, machine: &machine, mask: mask, restore: restore
+    ) {
+      events.append("body")
+      return 8
+    }
+    guard case .woken(let value) = consume result else {
+      return XCTFail("masked scoped wait did not complete")
+    }
+    XCTAssertEqual(value, 8)
+    XCTAssertEqual(events, ["mask", "restore:19", "body"])
+    XCTAssertEqual(machine.waitParks.count, 1)
+  }
+
+  /// A satisfying edge sample never parks; the scoped body receives the
+  /// frozen sample after exact satisfaction. Timed pre-commit timeout and
+  /// invalid input run no body.
+  func testScopedEdgeWaitSampleBodyAndRefusals() throws {
+    let fixture = try XCTUnwrap(EdgeFixture())
+    var machine = BlockingMachine()
+    var bodyRuns = 0
+
+    let result: BlockingScopedEdgeWaitResult<Int> = fixture.queue.pointee.withWaitBlocking(
+      thread: 1, context: 101, machine: &machine, sample: { 0x66 }
+    ) { snapshot in
+      bodyRuns += 1
+      XCTAssertEqual(snapshot, 0x66)
+      return Int(snapshot) + 1
+    }
+    guard case .satisfied(let value, snapshot: let snapshot) = consume result else {
+      return XCTFail("scoped edge sample did not satisfy")
+    }
+    XCTAssertEqual(snapshot, 0x66)
+    XCTAssertEqual(value, 0x67)
+    XCTAssertTrue(machine.edgeParks.isEmpty)
+
+    let timedOut: BlockingScopedEdgeWaitResult<Int> =
+      fixture.queue.pointee.withTimedWaitBlocking(
+        thread: 2, context: 102, deadline: 10, machine: &machine,
+        now: { 20 }, sample: { nil }
+      ) { snapshot in
+        bodyRuns += 1
+        return Int(snapshot)
+      }
+    guard case .timeout = consume timedOut else {
+      return XCTFail("timed scoped edge wait did not preserve timeout evidence")
+    }
+
+    let invalid: BlockingScopedEdgeWaitResult<Int> = fixture.queue.pointee.withWaitBlocking(
+      thread: 0, context: 103, machine: &machine, sample: { nil }
+    ) { snapshot in
+      bodyRuns += 1
+      return Int(snapshot)
+    }
+    guard case .invalid = consume invalid else {
+      return XCTFail("zero-thread scoped edge wait was not invalid")
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(fixture.queue.pointee.queuedCount(), 0)
+  }
+
+  /// A queued scoped edge wait consumes its winning wake before the body
+  /// starts. The body receives the frozen publication snapshot and the fixed
+  /// slot is already reusable.
+  func testScopedEdgeWaitConsumesWinningWakeBeforeBody() throws {
+    let fixture = try XCTUnwrap(EdgeFixture())
+    var machine = BlockingMachine()
+    var published: UInt32 = 0
+    machine.edgeParkAction = {
+      var wakes: [EdgeWake] = []
+      published = fixture.queue.pointee.wake(count: 1, snapshot: 0x5A) { wakes.append($0) }
+      XCTAssertEqual(wakes.count, 1)
+    }
+
+    let result: BlockingScopedEdgeWaitResult<Int> = fixture.queue.pointee.withWaitBlocking(
+      thread: 1, context: 101, machine: &machine, sample: { nil }
+    ) { snapshot in
+      XCTAssertEqual(snapshot, 0x5A)
+      XCTAssertEqual(fixture.queue.pointee.queuedCount(), 0)
+      return Int(snapshot) + 1
+    }
+    guard case .satisfied(let value, snapshot: let snapshot) = consume result else {
+      return XCTFail("scoped queued edge wait did not satisfy")
+    }
+    XCTAssertEqual(published, 1)
+    XCTAssertEqual(snapshot, 0x5A)
+    XCTAssertEqual(value, 0x5B)
+    XCTAssertEqual(machine.edgeParks.count, 1)
+    XCTAssertNil(fixture.queue.pointee.wakeSnapshot(machine.edgeParks[0]))
+  }
+
+  /// A throwing edge-observation body still owns the exactly-once consumed
+  /// snapshot; the scope performs no synthetic republication that could
+  /// duplicate the edge for unrelated waiters.
+  func testScopedEdgeWaitThrowingBodyDoesNotRepublish() throws {
+    let fixture = try XCTUnwrap(EdgeFixture())
+    var machine = BlockingMachine()
+    machine.edgeParkAction = {
+      _ = fixture.queue.pointee.wake(count: 1, snapshot: 0x71) { _ in }
+    }
+    var bodyRuns = 0
+
+    do {
+      let throwing: BlockingScopedEdgeWaitResult<Int> =
+        try fixture.queue.pointee.withWaitBlocking(
+          thread: 1, context: 101, machine: &machine, sample: { nil }
+        ) { snapshot -> Int in
+          bodyRuns += 1
+          XCTAssertEqual(snapshot, 0x71)
+          throw BlockingScopedFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped edge wait body returned normally")
+    } catch {
+      XCTAssertTrue(error is BlockingScopedFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(fixture.queue.pointee.queuedCount(), 0)
+    XCTAssertEqual(machine.edgeParks.count, 1)
+    XCTAssertNil(fixture.queue.pointee.wakeSnapshot(machine.edgeParks[0]))
+  }
+
+  /// Interrupt-safe scoped edge observation keeps the sample and consumption
+  /// inside primitive masked edges but restores the exact token before the
+  /// arbitrary body runs.
+  func testScopedEdgeWaitInterruptsRestoreBeforeBody() throws {
+    let fixture = try XCTUnwrap(EdgeFixture())
+    var machine = BlockingMachine()
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 27
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    let result: BlockingScopedEdgeWaitResult<Int> =
+      fixture.queue.pointee.withWaitBlockingInterrupts(
+        thread: 1, context: 101, machine: &machine,
+        mask: mask, restore: restore, sample: { 0x33 }
+      ) { snapshot in
+        events.append("body")
+        return Int(snapshot)
+      }
+    guard case .satisfied(let value, snapshot: 0x33) = consume result else {
+      return XCTFail("masked scoped edge wait did not satisfy")
+    }
+    XCTAssertEqual(value, 0x33)
+    XCTAssertEqual(events, ["mask", "restore:27", "body"])
+    XCTAssertTrue(machine.edgeParks.isEmpty)
   }
 
   func testCompletionTimeoutAndPermanentWakeEdges() throws {

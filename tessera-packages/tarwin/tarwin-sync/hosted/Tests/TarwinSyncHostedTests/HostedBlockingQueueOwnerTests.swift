@@ -29,6 +29,11 @@ private final class QueueOwnerAsync<Value>: @unchecked Sendable {
   let done = DispatchSemaphore(value: 0)
 }
 
+private struct QueueOwnerScopedEdgeEvidence: Equatable, Sendable {
+  let value: Int
+  let snapshot: UInt64
+}
+
 private func runQueueOwnerAsync<Value: Sendable>(
   _ body: @escaping @Sendable () -> Value
 ) -> QueueOwnerAsync<Value> {
@@ -69,6 +74,18 @@ final class HostedBlockingQueueOwnerTests: XCTestCase {
     XCTAssertNil(
       waitQueue.prepareUnlessCurrentThreadBlocking(
         context: 1, machine: machine, exclude: { false }))
+    var unboundWaitBodyRuns = 0
+    let unboundWait: HostedBlockingScopedWaitResult<Int> =
+      waitQueue.withWaitUnlessCurrentThreadBlocking(
+        context: 1, machine: machine, exclude: { false }
+      ) {
+        unboundWaitBodyRuns += 1
+        return 1
+      }
+    guard case .unbound = consume unboundWait else {
+      return XCTFail("unbound scoped wait did not answer unbound")
+    }
+    XCTAssertEqual(unboundWaitBodyRuns, 0)
     XCTAssertEqual(waitQueue.queue.queuedCount(), 0)
 
     let completion = try XCTUnwrap(HostedCompletion(capacity: 2))
@@ -77,6 +94,18 @@ final class HostedBlockingQueueOwnerTests: XCTestCase {
     let edgeQueue = try XCTUnwrap(HostedEdgeWaitQueue(capacity: 2))
     XCTAssertNil(
       edgeQueue.prepareCurrentThreadBlocking(context: 1, machine: machine, sample: { nil }))
+    var unboundEdgeBodyRuns = 0
+    let unboundEdge: HostedBlockingScopedEdgeWaitResult<Int> =
+      edgeQueue.withWaitCurrentThreadBlocking(
+        context: 1, machine: machine, sample: { nil }
+      ) { snapshot in
+        unboundEdgeBodyRuns += 1
+        return Int(snapshot)
+      }
+    guard case .unbound = consume unboundEdge else {
+      return XCTFail("unbound scoped edge wait did not answer unbound")
+    }
+    XCTAssertEqual(unboundEdgeBodyRuns, 0)
     XCTAssertEqual(edgeQueue.queue.queuedCount(), 0)
 
     let parker = try XCTUnwrap(HostedThreadParker(capacity: 2))
@@ -144,6 +173,32 @@ final class HostedBlockingQueueOwnerTests: XCTestCase {
     XCTAssertEqual(finishQueueOwner(waiter), .woken)
   }
 
+  /// The bound scoped wait form resolves the waiter identity once, parks on
+  /// that exact identity and runs its body only after the real queue wake
+  /// edge completes the wait.
+  func testWaitQueueBoundScopedObservationRunsAfterWake() throws {
+    let waitQueue = try XCTUnwrap(HostedWaitQueue(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    let waiter = runQueueOwnerAsync {
+      XCTAssertTrue(machine.bindCurrentThread(2))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      let result: HostedBlockingScopedWaitResult<Int> =
+        waitQueue.withWaitUnlessCurrentThreadBlocking(
+          context: 21, machine: machine, exclude: { false }
+        ) { 91 }
+      guard case .woken(let value) = consume result else { return -1 }
+      return value
+    }
+
+    XCTAssertTrue(waitForQueueOwner { machine.isParked(thread: 2) })
+    var boundary = machine
+    XCTAssertEqual(waitQueue.queue.wakeBlocking(count: 1, machine: &boundary), 1)
+    XCTAssertEqual(finishQueueOwner(waiter), 91)
+  }
+
   /// A satisfying edge sample never parks; an unsatisfied admission parks
   /// and its winning wake is consumed before return, carrying the frozen
   /// publication snapshot.
@@ -172,6 +227,40 @@ final class HostedBlockingQueueOwnerTests: XCTestCase {
       return XCTFail("bound edge wait did not complete satisfied")
     }
     XCTAssertEqual(snapshot, 55)
+  }
+
+  /// The bound scoped edge-wait form consumes the real winning wake before
+  /// invoking its body, then returns the body's value beside the frozen
+  /// publication snapshot.
+  func testEdgeQueueBoundScopedObservationConsumesBeforeBody() throws {
+    let edgeQueue = try XCTUnwrap(HostedEdgeWaitQueue(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    let waiter = runQueueOwnerAsync {
+      XCTAssertTrue(machine.bindCurrentThread(2))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      let result: HostedBlockingScopedEdgeWaitResult<Int> =
+        edgeQueue.withWaitCurrentThreadBlocking(
+          context: 21, machine: machine, sample: { nil }
+        ) { snapshot in
+          XCTAssertEqual(snapshot, 63)
+          XCTAssertEqual(edgeQueue.queue.queuedCount(), 0)
+          return Int(snapshot) + 1
+        }
+      guard case .satisfied(let value, snapshot: let snapshot) = consume result else {
+        return QueueOwnerScopedEdgeEvidence(value: -1, snapshot: 0)
+      }
+      return QueueOwnerScopedEdgeEvidence(value: value, snapshot: snapshot)
+    }
+
+    XCTAssertTrue(waitForQueueOwner { machine.isParked(thread: 2) })
+    var boundary = machine
+    XCTAssertEqual(edgeQueue.queue.wakeBlocking(count: 1, snapshot: 63, machine: &boundary), 1)
+    XCTAssertEqual(
+      finishQueueOwner(waiter),
+      QueueOwnerScopedEdgeEvidence(value: 64, snapshot: 63))
   }
 
   /// Parking through the bound form blocks until an unpark publication

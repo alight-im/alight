@@ -43,7 +43,7 @@ final class HandleLifecycleWireEdgeTests: XCTestCase {
     XCTAssertEqual(tooMany.outcome, .refused(.invalidArgument))
     XCTAssertEqual(tooMany.steps, [.validateCount])
 
-    for address: UInt64 in [0x1001, 0x0fff, 0x1ff8] {
+    for address: UInt64 in [0x1001, 0x0fff, 0x2000] {
       let plan = assessHandleCloseManyWire(
         address: address, count: 1, userRange: 0x1000..<0x2000,
         wordEvidence: [.closeable(identity: object, lastHandle: true)])

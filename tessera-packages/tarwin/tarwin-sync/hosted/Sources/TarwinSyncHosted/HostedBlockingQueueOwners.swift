@@ -501,3 +501,269 @@ extension HostedBoundedWordQueue {
     }
   }
 }
+
+/// Result of a scoped current-thread wait-queue observation section.
+/// `.woken` pairs the body result with the exact completed wake; the other
+/// advanced cases preserve admission evidence and run no body. `.unbound`
+/// means the calling host thread owned no machine binding and neither
+/// primitive state nor the body was touched.
+public enum HostedBlockingScopedWaitResult<R: ~Copyable>: ~Copyable {
+  case woken(R)
+  case excluded
+  case timeout
+  case cancelled
+  case full
+  case invalid
+  case unbound
+}
+
+/// Result of a scoped current-thread edge-wait observation section.
+/// `.satisfied` pairs the body result with the frozen publication snapshot
+/// whose exactly-once owner consumption completed before the body ran. The
+/// other advanced cases preserve admission or machine-contract evidence and
+/// run no body. `.unbound` means the calling host thread owned no machine
+/// binding and neither primitive state nor the body was touched.
+public enum HostedBlockingScopedEdgeWaitResult<R: ~Copyable>: ~Copyable {
+  case satisfied(R, snapshot: UInt64)
+  case timeout
+  case cancelled
+  case full
+  case invalid
+  case unbound
+}
+
+extension HostedWaitQueue {
+  /// Complete one blocking wait through the calling thread's machine
+  /// binding and run `body` once only after the exact wake edge wins. The
+  /// identity is resolved once at entry; timeout, cancellation, capacity
+  /// and invalid evidence run no body, while `.unbound` touches neither the
+  /// queue nor the body.
+  public func withWaitCurrentThreadBlocking<R: ~Copyable>(
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedWaitResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try queue.withWaitBlocking(
+      pause: pause, thread: thread, context: context,
+      deadline: deadline, machine: &boundary, body)
+    {
+    case .woken(let value): return .woken(value)
+    case .excluded: return .excluded
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withWaitCurrentThreadBlocking`. Primitive
+  /// admission and cancellation remain masked; the host park and caller
+  /// body remain outside the architecture mask.
+  public func withWaitCurrentThreadBlockingInterrupts<R: ~Copyable>(
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedWaitResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try queue.withWaitBlockingInterrupts(
+      pause: pause, thread: thread, context: context,
+      deadline: deadline, machine: &boundary,
+      mask: mask, restore: restore, body)
+    {
+    case .woken(let value): return .woken(value)
+    case .excluded: return .excluded
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Complete one blocking wait through the calling thread's machine
+  /// binding with the exclusion predicate sampled atomically beside queue
+  /// insertion, then run `body` once only after the exact wake edge wins.
+  /// `.excluded`, timeout, cancellation, capacity and invalid evidence run
+  /// no body; `.unbound` touches neither the queue nor the body.
+  public func withWaitUnlessCurrentThreadBlocking<R: ~Copyable>(
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    exclude: () -> Bool,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedWaitResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try queue.withWaitUnlessBlocking(
+      pause: pause, thread: thread, context: context,
+      deadline: deadline, machine: &boundary, exclude: exclude, body)
+    {
+    case .woken(let value): return .woken(value)
+    case .excluded: return .excluded
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withWaitUnlessCurrentThreadBlocking`. The
+  /// predicate remains inside the primitive's masked insertion edge, while
+  /// the host park and caller body remain outside the architecture mask.
+  public func withWaitUnlessCurrentThreadBlockingInterrupts<R: ~Copyable>(
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    exclude: () -> Bool,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedWaitResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try queue.withWaitUnlessBlockingInterrupts(
+      pause: pause, thread: thread, context: context,
+      deadline: deadline, machine: &boundary,
+      mask: mask, restore: restore, exclude: exclude, body)
+    {
+    case .woken(let value): return .woken(value)
+    case .excluded: return .excluded
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+}
+
+extension HostedEdgeWaitQueue {
+  /// Complete one edge wait through the calling thread's machine binding
+  /// and run `body` once with the frozen snapshot only after exact
+  /// satisfaction and owner-side consumption. `.unbound` touches neither
+  /// the queue nor the body; every advanced refusal runs no body.
+  public func withWaitCurrentThreadBlocking<R: ~Copyable>(
+    context: UInt64,
+    selector: UInt64 = 0,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    sample: () -> UInt64?,
+    _ body: (UInt64) throws -> R
+  ) rethrows -> HostedBlockingScopedEdgeWaitResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try queue.withWaitBlocking(
+      pause: pause, thread: thread, context: context, selector: selector,
+      deadline: deadline, machine: &boundary, sample: sample, body)
+    {
+    case .satisfied(let value, let snapshot):
+      return .satisfied(value, snapshot: snapshot)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withWaitCurrentThreadBlocking`. Primitive
+  /// admission, wake consumption and cancellation remain masked; the host
+  /// park and caller body remain outside the architecture mask.
+  public func withWaitCurrentThreadBlockingInterrupts<R: ~Copyable>(
+    context: UInt64,
+    selector: UInt64 = 0,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    sample: () -> UInt64?,
+    _ body: (UInt64) throws -> R
+  ) rethrows -> HostedBlockingScopedEdgeWaitResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try queue.withWaitBlockingInterrupts(
+      pause: pause, thread: thread, context: context, selector: selector,
+      deadline: deadline, machine: &boundary,
+      mask: mask, restore: restore, sample: sample, body)
+    {
+    case .satisfied(let value, let snapshot):
+      return .satisfied(value, snapshot: snapshot)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Complete one timed edge wait through the calling thread's machine
+  /// binding and run `body` once with the frozen snapshot only after exact
+  /// satisfaction and owner-side consumption. The primitive retains the
+  /// pre-commit clock edge and the machine retains the post-commit deadline;
+  /// `.unbound` touches neither the queue nor the body.
+  public func withTimedWaitCurrentThreadBlocking<R: ~Copyable>(
+    context: UInt64,
+    selector: UInt64 = 0,
+    pause: () -> Void = {},
+    deadline: UInt64,
+    machine: HostedBlockingMachine,
+    now: () -> UInt64,
+    sample: () -> UInt64?,
+    _ body: (UInt64) throws -> R
+  ) rethrows -> HostedBlockingScopedEdgeWaitResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try queue.withTimedWaitBlocking(
+      pause: pause, thread: thread, context: context, selector: selector,
+      deadline: deadline, machine: &boundary,
+      now: now, sample: sample, body)
+    {
+    case .satisfied(let value, let snapshot):
+      return .satisfied(value, snapshot: snapshot)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withTimedWaitCurrentThreadBlocking`. Timed
+  /// admission, owner-side consumption and cancellation remain inside the
+  /// primitive's masked edges; the host park and caller body are unmasked.
+  public func withTimedWaitCurrentThreadBlockingInterrupts<R: ~Copyable>(
+    context: UInt64,
+    selector: UInt64 = 0,
+    pause: () -> Void = {},
+    deadline: UInt64,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    now: () -> UInt64,
+    sample: () -> UInt64?,
+    _ body: (UInt64) throws -> R
+  ) rethrows -> HostedBlockingScopedEdgeWaitResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try queue.withTimedWaitBlockingInterrupts(
+      pause: pause, thread: thread, context: context, selector: selector,
+      deadline: deadline, machine: &boundary,
+      mask: mask, restore: restore, now: now, sample: sample, body)
+    {
+    case .satisfied(let value, let snapshot):
+      return .satisfied(value, snapshot: snapshot)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+}

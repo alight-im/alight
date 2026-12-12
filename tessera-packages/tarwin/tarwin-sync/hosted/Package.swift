@@ -37,7 +37,9 @@ import PackageDescription
 // return,
 // including bound continuous conversion and downgrade scopes whose refused
 // transitions still release their intermediate ownership before the exact
-// evidence returns.
+// evidence returns, plus bound scoped wait-queue observation sections whose
+// consumer bodies run only after exact wake evidence and edge owner-side
+// snapshot consumption.
 let package = Package(
   name: "TarwinSyncHosted",
   platforms: [.macOS(.v26)],

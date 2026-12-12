@@ -31,8 +31,11 @@ import PackageDescription
 // publication sections whose terminating work still notifies the owner
 // across normal or throwing return, scoped physical-address wake and
 // object-signal publication sections whose exact upfront key refusal or
-// deferred FIFO release surrounds throwing bodies correctly, requeue
-// classification and lock-order depth/witness analysis.
+// deferred FIFO release surrounds throwing bodies correctly, and scoped
+// wait-queue observation sections that run consumer work only after exact
+// wake evidence, including edge snapshots whose owner-side consumption is
+// already complete, requeue classification and lock-order depth/witness
+// analysis.
 // The package belongs to layer 2 with tarwin-sync; lower layers must not
 // depend on it, and nothing in it depends on a higher layer.
 let package = Package(
