@@ -471,4 +471,245 @@ final class HostedBlockingLockOwnerTests: XCTestCase {
       fixture.lock.writeLock(thread: 9, context: 9, precedence: 1, donate: { _ in }), .acquired)
     XCTAssertEqual(fixture.lock.unlockWrite(thread: 9), .unlocked)
   }
+
+  /// Scoped ownership-transition forms make the same unbound refusal before
+  /// touching primitive state as the other hosted scopes: no admission, no
+  /// conversion and no body without a live machine binding.
+  func testUnboundTransitionScopedFormsDoNotRunOrMutate() throws {
+    let rw = try XCTUnwrap(HostedRwLock(capacity: 2))
+    let machine = HostedBlockingMachine()
+    var bodyRuns = 0
+
+    let upgradeResult: HostedBlockingScopedUpgradeResult<Int> = rw.withUpgradedWriteLockCurrentThreadBlocking(
+      context: 1, precedence: 1, machine: machine
+    ) {
+      bodyRuns += 1
+      return 0
+    }
+    switch consume upgradeResult {
+    case .unbound:
+      break
+    default:
+      XCTFail("unbound scoped upgrade did not answer unbound")
+    }
+
+    let downgradeResult: HostedBlockingScopedLockResult<Int> = rw.withDowngradedReadLockCurrentThreadBlocking(
+      context: 1, precedence: 1, machine: machine
+    ) {
+      bodyRuns += 1
+      return 0
+    }
+    switch consume downgradeResult {
+    case .unbound:
+      break
+    default:
+      XCTFail("unbound scoped downgrade did not answer unbound")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertEqual(
+      rw.lock.writeLock(thread: 9, context: 9, precedence: 1, donate: { _ in }), .acquired)
+    XCTAssertEqual(rw.lock.unlockWrite(thread: 9), .unlocked)
+  }
+
+  /// A bound scoped upgrade runs its body with continuous ownership the
+  /// composition converted behind the hidden tickets. The deferred exclusive
+  /// release runs before the value or error escapes, so later explicit
+  /// admission observes an unlocked lock even when the body throws.
+  func testRwScopedUpgradeCurrentThreadReturnsValueAndReleasesAcrossThrow() throws {
+    let fixture = try XCTUnwrap(HostedRwLock(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    let result: HostedBlockingScopedUpgradeResult<Int> = fixture.withUpgradedWriteLockCurrentThreadBlocking(
+      context: 11, precedence: 4, machine: machine
+    ) {
+      // The body owns the writer side: a peer nonblocking exclusive
+      // admission meets contention rather than winning while the scope is
+      // live.
+      XCTAssertEqual(
+        fixture.lock.tryWriteLock(thread: 9, context: 9, precedence: 1),
+        .contended)
+      return 51
+    }
+    switch consume result {
+    case .completed(let value):
+      XCTAssertEqual(value, 51)
+    default:
+      XCTFail("bound uncontended scoped upgrade did not complete")
+    }
+    XCTAssertEqual(
+      fixture.lock.writeLock(thread: 9, context: 9, precedence: 1, donate: { _ in }), .acquired)
+    XCTAssertEqual(fixture.lock.unlockWrite(thread: 9), .unlocked)
+
+    var bodyRuns = 0
+    do {
+      let throwing: HostedBlockingScopedUpgradeResult<Int> = try fixture.withUpgradedWriteLockCurrentThreadBlocking(
+        context: 11, precedence: 4, machine: machine
+      ) { () -> Int in
+        bodyRuns += 1
+        throw HostedScopedLockFailure()
+      }
+      _ = consume throwing
+      XCTFail("throwing bound scoped upgrade body returned normally")
+    } catch {
+      XCTAssertTrue(error is HostedScopedLockFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(
+      fixture.lock.writeLock(thread: 9, context: 9, precedence: 1, donate: { _ in }), .acquired)
+    XCTAssertEqual(fixture.lock.unlockWrite(thread: 9), .unlocked)
+  }
+
+  /// A bound scoped upgrade whose conversion cannot win reports exact
+  /// conversion evidence, runs no body and leaves no ownership behind: the
+  /// intermediate shared ownership the scope acquired is released before the
+  /// refusal returns.
+  func testRwScopedUpgradeCurrentThreadTimeoutLeavesNoOwnership() throws {
+    let fixture = try XCTUnwrap(HostedRwLock(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    // A peer reader holding shared ownership forces the conversion to queue;
+    // the zero deadline makes the blocking edge resolve as a timeout.
+    var peerBoundary = machine
+    XCTAssertEqual(
+      fixture.lock.readLockBlocking(
+        thread: 8, context: 88, precedence: 2, machine: &peerBoundary), .acquired)
+
+    var bodyRuns = 0
+    let result: HostedBlockingScopedUpgradeResult<Int> = fixture.withUpgradedWriteLockCurrentThreadBlocking(
+      context: 11, precedence: 4, deadline: 0, machine: machine
+    ) {
+      bodyRuns += 1
+      return 0
+    }
+    switch consume result {
+    case .completed:
+      XCTFail("timed-out bound scoped conversion ran its body")
+    case .upgradeTimeout:
+      break
+    default:
+      XCTFail("conversion timeout was reported as incorrect bound scoped evidence")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+
+    var boundary = machine
+    XCTAssertEqual(fixture.lock.unlockReadBlocking(thread: 8, machine: &boundary), .unlocked)
+    // No ownership survives the scope: exclusive admission wins immediately.
+    XCTAssertEqual(
+      fixture.lock.writeLock(thread: 9, context: 9, precedence: 1, donate: { _ in }), .acquired)
+    XCTAssertEqual(fixture.lock.unlockWrite(thread: 9), .unlocked)
+  }
+
+  /// Interrupt-safe bound transition scopes keep every mask interval narrow:
+  /// shared admission, conversion admission, conversion edge and both
+  /// release edges are independent exact token pairs, and the hosted body is
+  /// outside all of them.
+  func testRwScopedTransitionInterruptIntervalsRemainPrimitiveEdges() throws {
+    let fixture = try XCTUnwrap(HostedRwLock(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    let events = LockOwnerResultBox<[String]>()
+    events.store([])
+    func mask() -> UInt64 {
+      var log = events.load() ?? []
+      log.append("mask")
+      events.store(log)
+      return 42
+    }
+    func restore(_ token: UInt64) {
+      var log = events.load() ?? []
+      log.append("restore:\(token)")
+      events.store(log)
+    }
+
+    let upgrade: HostedBlockingScopedUpgradeResult<Int> = fixture.withUpgradedWriteLockCurrentThreadBlockingInterrupts(
+      context: 11, precedence: 4,
+      machine: machine, mask: mask, restore: restore
+    ) {
+      var log = events.load() ?? []
+      log.append("upgradeBody")
+      events.store(log)
+      return 3
+    }
+    switch consume upgrade {
+    case .completed(let value):
+      XCTAssertEqual(value, 3)
+    default:
+      XCTFail("bound interrupt-scoped upgrade did not complete")
+    }
+    XCTAssertEqual(events.load(), [
+      "mask", "restore:42", "mask", "restore:42", "upgradeBody", "mask", "restore:42",
+    ])
+
+    events.store([])
+    let downgrade: HostedBlockingScopedLockResult<Int> = fixture.withDowngradedReadLockCurrentThreadBlockingInterrupts(
+      context: 11, precedence: 4,
+      machine: machine, mask: mask, restore: restore
+    ) {
+      var log = events.load() ?? []
+      log.append("downgradeBody")
+      events.store(log)
+      return 4
+    }
+    switch consume downgrade {
+    case .completed(let value):
+      XCTAssertEqual(value, 4)
+    default:
+      XCTFail("bound interrupt-scoped downgrade did not complete")
+    }
+    XCTAssertEqual(events.load(), [
+      "mask", "restore:42", "mask", "restore:42", "downgradeBody", "mask", "restore:42",
+    ])
+  }
+
+  /// A bound scoped downgrade observes shared ownership inside its body: a
+  /// peer reader admitted there wins immediately because the conversion edge
+  /// already traded exclusive for shared ownership. The deferred shared
+  /// release retires exactly the scope's ownership across normal or throwing
+  /// return.
+  func testRwScopedDowngradeCurrentThreadBodyObservesSharedOwnership() throws {
+    let fixture = try XCTUnwrap(HostedRwLock(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    let result: HostedBlockingScopedLockResult<Int> = fixture.withDowngradedReadLockCurrentThreadBlocking(
+      context: 11, precedence: 4, machine: machine
+    ) {
+      XCTAssertEqual(
+        fixture.lock.readLock(thread: 9, context: 9, precedence: 1),
+        .acquired)
+      return 61
+    }
+    switch consume result {
+    case .completed(let value):
+      XCTAssertEqual(value, 61)
+    default:
+      XCTFail("bound uncontended scoped downgrade did not complete")
+    }
+    XCTAssertEqual(fixture.lock.unlockRead(thread: 9), .unlocked)
+    XCTAssertEqual(
+      fixture.lock.writeLock(thread: 9, context: 9, precedence: 1, donate: { _ in }), .acquired)
+    XCTAssertEqual(fixture.lock.unlockWrite(thread: 9), .unlocked)
+
+    do {
+      let throwing: HostedBlockingScopedLockResult<Int> = try fixture.withDowngradedReadLockCurrentThreadBlocking(
+        context: 11, precedence: 4, machine: machine
+      ) { () -> Int in
+        throw HostedScopedLockFailure()
+      }
+      _ = consume throwing
+      XCTFail("throwing bound scoped downgrade body returned normally")
+    } catch {
+      XCTAssertTrue(error is HostedScopedLockFailure)
+    }
+    XCTAssertEqual(
+      fixture.lock.writeLock(thread: 9, context: 9, precedence: 1, donate: { _ in }), .acquired)
+    XCTAssertEqual(fixture.lock.unlockWrite(thread: 9), .unlocked)
+  }
 }

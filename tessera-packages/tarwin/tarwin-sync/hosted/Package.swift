@@ -30,7 +30,10 @@ import PackageDescription
 // barrier, wait queue, completion, edge wait queue, thread parker and
 // bounded word queue whose kernel-thread identity is the machine binding's,
 // plus scoped bound critical sections of the sleeping mutex and reader-writer
-// lock whose hidden ownership is released across normal or throwing return.
+// lock whose hidden ownership is released across normal or throwing return,
+// including bound continuous conversion and downgrade scopes whose refused
+// transitions still release their intermediate ownership before the exact
+// evidence returns.
 let package = Package(
   name: "TarwinSyncHosted",
   platforms: [.macOS(.v26)],

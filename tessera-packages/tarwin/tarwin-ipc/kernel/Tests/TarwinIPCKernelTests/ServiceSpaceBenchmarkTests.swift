@@ -139,16 +139,33 @@ final class ServiceSpaceBenchmarkTests: XCTestCase {
     for index in 0..<population {
       guard case .started(.blocked, _, _) = machine.call(
         machine.channel(), other, on: 0, caller: UInt64(1_000 + index))
-      else { return .infinity }
+      else {
+        XCTFail("bystander \(index) of \(population) was not queued")
+        return .infinity
+      }
     }
     var exits: [(ServiceMachine.Channel, UInt64)] = []
     for index in 0..<rounds {
       let thread = UInt64(10_000 + index)
       machine.base[thread] = SchedClass.interactive
       XCTAssertTrue(machine.cpus[0].create(id: thread, qos: SchedClass.interactive))
-      XCTAssertTrue(machine.cpus[0].wake(thread, now: 0))
+      machine.now += 1
+      XCTAssertTrue(machine.cpus[0].wake(thread, now: machine.now))
+      // Service.receive parks the thread the CPU runs, so the round's
+      // receiver must be dispatched before it can wait: yield the CPU until
+      // the scheduler picks it out of the harness threads beside it.
+      var spins = 0
+      while machine.pick(0) != thread {
+        spins += 1
+        XCTAssertLessThan(spins, 64)
+        if spins >= 64 { return .infinity }
+      }
       let channel = machine.channel()
-      guard machine.receive(channel, on: 0, server: thread) == .parked else { return .infinity }
+      let outcome = machine.receive(channel, on: 0, server: thread)
+      guard outcome == .parked else {
+        XCTFail("receiver \(index) parked as \(outcome)")
+        return .infinity
+      }
       exits.append((channel, thread))
     }
     let start = Self.nanoseconds()

@@ -9,7 +9,10 @@ import PackageDescription
 // events, exactly-once initialization, fixed lock-free word rings, bounded
 // blocking word queues with atomic caller-sized transfer batches, scoped
 // sleeping mutex and reader-writer critical sections that release exact
-// ownership across normal or throwing return, exact scheduler-boundary
+// ownership across normal or throwing return, including scoped continuous
+// ownership-transition sections whose hidden read-to-write conversion or
+// write-to-read downgrade still retires every intermediate ownership across
+// exact refusal evidence, exact scheduler-boundary
 // thread-park and address-wait composition, requeue
 // classification and lock-order depth/witness analysis.
 // The package belongs to layer 2 with tarwin-sync; lower layers must not

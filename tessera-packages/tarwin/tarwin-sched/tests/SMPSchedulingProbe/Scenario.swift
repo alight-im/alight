@@ -33,8 +33,9 @@
 //   same-processor preemption rather than mere machine-wide progress
 //   (sections 12.2, 12.6 rule 3 and 12.8);
 // - a synchronous-IPC server runs on its caller's interactive scheduling
-//   context while the machine-accounting boundary keeps the service charged
-//   to that caller, and priority inheritance raises a Background owner
+//   context while the machine-accounting boundary and the process-energy run
+//   book keep the donated service charged to that caller, not to the server's
+//   own account, and priority inheritance raises a Background owner
 //   through a full machine of Default work until the wait ends (sections
 //   12.2 rule 3, 12.5 and 16.4);
 // - a UserInteractive thread runs at once on every wake-up while Default
@@ -72,8 +73,12 @@
 //   operating point the saturated demand selects, an active work interval's
 //   completion history reaches the pass as an independent demand floor, a
 //   thermal ceiling moves the request to the fastest point it keeps or to
-//   the slowest one with the cap unmet, and a refused request is retried by
-//   the re-armed periodic pass (sections 12.4, 12.7 rule 1 and 26.4 rule 1);
+//   the slowest one with the cap unmet, a refused request is retried by the
+//   re-armed periodic pass, every accepted write is drained as an exact
+//   per-CPU process-energy boundary, the committed epochs on either side
+//   carry exactly the certified power of the frequency being left, and the
+//   controlled process account retires only once no CPU is bound to it
+//   (sections 12.4, 12.7 rule 1, 26.4 rule 1 and 26.5);
 // - a thermal-pressure report drives the platform's response ladder in
 //   section 26.4 rule 1's protection order: frequency first, the class caps
 //   of the enforced rung second. A report whose frequency step the hardware
@@ -218,6 +223,31 @@ nonisolated(unsafe) var frequencyRefusals: UInt64 = 0
 nonisolated(unsafe) var frequencyLastHz: UInt64 = 0
 nonisolated(unsafe) var frequencyRefuseNext: UInt64 = 0
 nonisolated(unsafe) var frequencyWorkIntervalPpb: UInt64 = 0
+
+// Process-energy accounting evidence (section 26.5). The synthetic machine
+// starts at its fastest certified point. Accepted cluster writes are exact
+// per-CPU boundaries: the requester records one pending boundary for every
+// CPU, and each CPU drains its own ordered queue inside the scheduler-lock
+// serialization before any thread can resume there. Thirty-two slots a CPU are
+// far beyond the bounded number of scenario writes; overflow is malformed
+// probe composition, not a dropped accounting boundary.
+nonisolated(unsafe) var frequencyCurrentHz: UInt64 = frequencyHighHz
+let frequencyPendingSlotsPerCPU = 32
+nonisolated(unsafe) var frequencyPending = InlineArray<128, UInt64>(repeating: 0)
+nonisolated(unsafe) var frequencyPendingHeads = InlineArray<4, UInt64>(repeating: 0)
+nonisolated(unsafe) var frequencyPendingTails = InlineArray<4, UInt64>(repeating: 0)
+nonisolated(unsafe) var frequencyBoundariesEnqueued: UInt64 = 0
+nonisolated(unsafe) var frequencyBoundariesDrained: UInt64 = 0
+nonisolated(unsafe) var energyRunBookAddress: UInt = 0
+nonisolated(unsafe) var energyModelAddress: UInt = 0
+nonisolated(unsafe) var energyCallerAccount: SchedulerEnergyAccount? = nil
+nonisolated(unsafe) var energyServerAccount: SchedulerEnergyAccount? = nil
+nonisolated(unsafe) var energyFrequencyAccount: SchedulerEnergyAccount? = nil
+nonisolated(unsafe) var energyFrequencyProbeEnabled: UInt64 = 0
+let energyFrequencyThread: UInt64 = 15
+let energyLowPowerMicrowatts: UInt64 = 100_000
+let energyMidPowerMicrowatts: UInt64 = 180_000
+let energyHighPowerMicrowatts: UInt64 = 300_000
 
 // One pinned periodic work group for the boost scenario. Its member storage
 // holds the boosted thread; the object itself is initialized in place in the
@@ -564,10 +594,157 @@ func probeWorkInterval() -> UnsafeMutablePointer<WorkInterval> {
   return unsafe UnsafeMutablePointer<WorkInterval>(bitPattern: workIntervalAddress)!
 }
 
+// Invariant: `runProbe` reserves, validates and initializes the run book and
+// model before composing the scheduler, and nothing frees or moves them.
+func probeEnergyRunBook() -> SchedulerEnergyRunBook? {
+  guard energyRunBookAddress != 0 else { return nil }
+  return unsafe UnsafeMutablePointer<SchedulerEnergyRunBook>(bitPattern: energyRunBookAddress)!
+    .pointee
+}
+
+// Invariant: as `probeEnergyRunBook`; the model's point and range tables are
+// arena storage reserved beside it.
+func probeEnergyModel() -> SchedulerCPUEnergyAccountingModel? {
+  guard energyModelAddress != 0 else { return nil }
+  return unsafe UnsafeMutablePointer<SchedulerCPUEnergyAccountingModel>(
+    bitPattern: energyModelAddress)!.pointee
+}
+
+/// Record one accepted cluster frequency write as a pending exact boundary
+/// of every CPU. The scheduler lock serializes the writer and every drain;
+/// the fixed per-CPU order is therefore the hardware order. A full queue is
+/// impossible in this bounded scenario and is refused as probe corruption
+/// rather than silently losing an accounting epoch.
+func probeRecordFrequencyBoundary(_ hz: UInt64) {
+  for cpu in 0..<cpuCount {
+    let tail = frequencyPendingTails[cpu]
+    let next = (tail &+ 1) % UInt64(frequencyPendingSlotsPerCPU)
+    guard next != frequencyPendingHeads[cpu] else { fail(0xe5) }
+    frequencyPending[cpu * frequencyPendingSlotsPerCPU + Int(tail)] = hz
+    frequencyPendingTails[cpu] = next
+    frequencyBoundariesEnqueued &+= 1
+  }
+}
+
+/// Take the oldest accepted-write boundary one CPU has not yet applied. Nil
+/// means none is pending. The caller is that CPU under the scheduler lock.
+func probeTakeFrequencyBoundary(on cpu: Int) -> UInt64? {
+  guard cpu >= 0, cpu < cpuCount else { return nil }
+  let head = frequencyPendingHeads[cpu]
+  guard head != frequencyPendingTails[cpu] else { return nil }
+  let hz = frequencyPending[cpu * frequencyPendingSlotsPerCPU + Int(head)]
+  frequencyPendingHeads[cpu] = (head &+ 1) % UInt64(frequencyPendingSlotsPerCPU)
+  frequencyBoundariesDrained &+= 1
+  return hz
+}
+
+/// Drain the calling CPU's accepted-frequency queue by taking the scheduler
+/// lock, then drain one energy account before releasing it. `enter` itself
+/// applies every pending boundary of its owning CPU before any run-queue or
+/// thread work can be reached. The controlled frequency scenario uses this
+/// form because its accounted thread is confined to this one CPU and is never
+/// running while the controller measures.
+func probeDrainOwnFrequencyBoundaries(account slot: Int) -> SchedulerEnergyAccountDelta? {
+  guard let energyRuns = probeEnergyRunBook() else { return nil }
+  let mask = scheduler.enter()
+  let energy = energyRuns.drainAccount(slot: slot)
+  scheduler.leave(mask)
+  return energy
+}
+
+/// Give every processor the scheduler-lock entry through which it drains its
+/// own accepted-frequency queue, wait until none is pending, and drain one
+/// energy account inside that same serialization. Holding the machine-wide
+/// scheduler lock through the drain prevents another dispatch boundary from
+/// interleaving after the empty-queue observation; the scenario using the
+/// returned epoch separately confines the account so no new-rate run can
+/// already have committed.
+/// `notify` is used rather than the architecture's raw interrupt so the
+/// probe's final sent/interrupt accounting remains exact. The wait is
+/// bounded: a missing catch-up is failed frequency evidence, not a reason to
+/// hang the probe.
+func probeDrainFrequencyBoundaries(account slot: Int) -> SchedulerEnergyAccountDelta? {
+  guard let energyRuns = probeEnergyRunBook() else { return nil }
+  let notifyMask = scheduler.enter()
+  let here = platformCurrentCPU()
+  for cpu in 0..<cpuCount where cpu != here {
+    scheduler.notify(cpu, from: here)
+  }
+  scheduler.leave(notifyMask)
+
+  let end = monotonic() &+ 50 * millisecond
+  while true {
+    let mask = scheduler.enter()
+    var pending: UInt64 = 0
+    for cpu in 0..<cpuCount {
+      if frequencyPendingHeads[cpu] != frequencyPendingTails[cpu] { pending &+= 1 }
+    }
+    if pending == 0 {
+      let energy = energyRuns.drainAccount(slot: slot)
+      scheduler.leave(mask)
+      return energy
+    }
+    scheduler.leave(mask)
+    guard monotonic() < end else { fail(0xec) }
+    platformSpinHint()
+  }
+}
+
+/// Exact arithmetic evidence of one committed energy epoch. The synthetic
+/// machine's frequency table is complete, so every nanosecond committed in
+/// the epoch must be modelled and its microjoule/femtojoule pair must equal
+/// runtime times the one certified rate. `leastNS` is only a progress bound:
+/// the exact equality, not a tolerance, is the energy evidence.
+func probeCheckEnergyRate(
+  _ energy: SchedulerEnergyAccountDelta, powerMicrowatts: UInt64, leastNS: UInt64,
+  failure: UInt64
+) {
+  let femtojoules = energy.microjoules * 1_000_000_000 &+ energy.femtojoules
+  guard energy.runtimeNs >= leastNS, energy.unmodelledNs == 0,
+    femtojoules == energy.runtimeNs &* powerMicrowatts
+  else { fail(failure) }
+}
+
+/// The process-account view of the donation scenario. Thread identity is
+/// deliberately the charged subject, not the machine frame: while the
+/// donation probe is installed the caller and receiver have separate live
+/// accounts, so a server running on the caller's donated context must add
+/// energy to the caller's account and none to its own.
+struct ProbeEnergyBinding: SchedulerEnergyDispatchBinding {
+  @_semantics("tarwin.context.any")
+  mutating func monotonicNow() -> UInt64 {
+    guard let time = unsafe clocks.pointee.read(counter: platformCounterTicks())
+    else { fail(0xe6) }
+    return time.monotonic
+  }
+
+  @_semantics("tarwin.context.any")
+  mutating func energyAccount(thread: UInt64) -> SchedulerEnergyAccount? {
+    if donationProbeEnabled != 0 {
+      if thread == donationCallerThread { return energyCallerAccount }
+      if thread == donationServerThread { return energyServerAccount }
+    }
+    if energyFrequencyProbeEnabled != 0, thread == energyFrequencyThread {
+      return energyFrequencyAccount
+    }
+    return nil
+  }
+
+  @_semantics("tarwin.context.any")
+  mutating func frequencyHz(cpu: Int) -> UInt64 {
+    guard cpu >= 0, cpu < cpuCount else { return 0 }
+    return frequencyCurrentHz
+  }
+}
+
 /// What `KernelScheduler` stands on in this probe: the architecture's
 /// `platform…` functions and one record a thread.
 enum ProbePlatform: KernelSchedulerPlatform {
-  typealias Machine = SchedulerTargetMachine<ProbeMachine, ProbeTargetClock>
+  // Exact process-energy accounting sits inside the target meter for the
+  // same reason as in the hosted composition: the meter's switch endpoint is
+  // complete only once the incoming thread's accounting run has opened.
+  typealias EnergyMachine = SchedulerEnergyAccountingMachine<ProbeMachine, ProbeEnergyBinding>
+  typealias Machine = SchedulerTargetMachine<EnergyMachine, ProbeTargetClock>
 
   static func counterTicks() -> UInt64 { platformCounterTicks() }
   static func maskInterrupts() -> UInt64 { platformMaskInterrupts() }
@@ -640,7 +817,7 @@ enum ProbePlatform: KernelSchedulerPlatform {
   /// The scheduler switches registers only to the thread its run queue's
   /// machine boundary was last told to restore.
   static func switchThread(from: UInt64, to: UInt64, on cpu: Int) {
-    guard scheduler.withRunQueue(cpu, { $0.machine.machine.live == to }) == true else { fail(0x1c) }
+    guard scheduler.withRunQueue(cpu, { $0.machine.machine.machine.live == to }) == true else { fail(0x1c) }
     platformSwitch(from: from, to: to, on: cpu)
   }
 
@@ -697,6 +874,14 @@ enum ProbePlatform: KernelSchedulerPlatform {
     frequencyCeilingHz == 0 ? .max : frequencyCeilingHz
   }
 
+  /// Drain this CPU's exact accepted frequency writes in hardware order.
+  /// The requester cannot charge another CPU's run-book slot, so the shared
+  /// request is first published as one pending boundary per CPU and each CPU
+  /// applies its own queue inside its next serialized scheduler entry.
+  static func applyPendingFrequency(on cpu: Int, report: (UInt64) -> Void) {
+    while let hz = probeTakeFrequencyBoundary(on: cpu) { report(hz) }
+  }
+
   /// The probe's one interval object as the work-interval frequency input
   /// of its one cluster. This hook runs under the scheduler lock from the
   /// frequency pass itself, so it reads residency through the coordinator
@@ -723,6 +908,8 @@ enum ProbePlatform: KernelSchedulerPlatform {
     }
     frequencyRequests &+= 1
     frequencyLastHz = hz
+    frequencyCurrentHz = hz
+    probeRecordFrequencyBoundary(hz)
     return now
   }
 
@@ -1237,14 +1424,45 @@ func controller() -> Never {
 
     let callerBefore = service(donationCallerThread)
     let serverBefore = service(donationServerThread)
+    guard let energyRuns = probeEnergyRunBook(),
+      let callerEnergyZero = energyRuns.drainAccount(slot: 0),
+      let serverEnergyZero = energyRuns.drainAccount(slot: 1),
+      callerEnergyZero.runtimeNs == 0, callerEnergyZero.unmodelledNs == 0,
+      callerEnergyZero.microjoules == 0, callerEnergyZero.femtojoules == 0,
+      serverEnergyZero.runtimeNs == 0, serverEnergyZero.unmodelledNs == 0,
+      serverEnergyZero.microjoules == 0, serverEnergyZero.femtojoules == 0
+    else { fail(0xf2) }
     donationProbeEnabled = 1
     let called = scheduler.direct { queue -> Bool in
       guard let receiver = donationReceiver else { return false }
       donationLoan = queue.call(donationService, waiting: receiver, now: 0) { true }
       return donationLoan != nil
     }
+    // Settle while the caller's current accounting interval is still the one
+    // that resumed after the donated run, then drain both live accounts. The
+    // split executing/charging pair must therefore appear in the caller's
+    // process-energy account even though the machine frame was the server's.
+    // The server may legitimately owe its own account a few post-reply
+    // instructions, but never the multi-millisecond donated service.
+    guard scheduler.settleEnergy(),
+      let callerEnergy = energyRuns.drainAccount(slot: 0),
+      let serverEnergy = energyRuns.drainAccount(slot: 1)
+    else { fail(0xf3) }
     donationProbeEnabled = 0
     guard called?.0 == true, called?.1 == .resumed, donationLoan != nil else { fail(0xb6) }
+
+    let energyFemtojoules = callerEnergy.microjoules * 1_000_000_000 &+ callerEnergy.femtojoules
+    let modelledFemtojoules = callerEnergy.runtimeNs &* energyHighPowerMicrowatts
+    let serverEnergyFemtojoules = serverEnergy.microjoules * 1_000_000_000 &+ serverEnergy.femtojoules
+    let serverModelledFemtojoules = serverEnergy.runtimeNs &* energyHighPowerMicrowatts
+    guard callerEnergy.runtimeNs >= 4 * millisecond, callerEnergy.unmodelledNs == 0,
+      energyFemtojoules == modelledFemtojoules,
+      serverEnergy.runtimeNs < millisecond, serverEnergy.unmodelledNs == 0,
+      serverEnergyFemtojoules == serverModelledFemtojoules
+    else { fail(0xf3) }
+    note("donation.energy.caller.runtime.ns", callerEnergy.runtimeNs)
+    note("donation.energy.caller.microjoules", callerEnergy.microjoules)
+    note("donation.energy.server.runtime.ns", serverEnergy.runtimeNs)
 
     let donated = service(donationCallerThread) &- callerBefore
     let serverCharged = service(donationServerThread) &- serverBefore
@@ -1971,6 +2189,93 @@ func controller() -> Never {
     note("frequency.refusals", frequencyRefusals)
   }
 
+  // Process energy across exact frequency boundaries (section 26.5). One
+  // dedicated interactive spinner is the whole synthetic process account and
+  // only the controller's processor is left in placement, so the account can
+  // run nowhere else. That isolation is what makes the epochs exact: every
+  // frequency decision below is made by the controller while it is running,
+  // hence while the accounted spinner is not; the spinner's old-rate interval
+  // has already closed at the dispatch that resumed the controller, and no
+  // new-rate interval can open before the drained measurement completes. The
+  // two spinning deadline threads are only blocked while this scenario runs,
+  // since deadline work would otherwise take the one remaining processor.
+  do {
+    stop(13)
+    stop(14)
+    let energyMask = platformMaskInterrupts()
+    let energyCPU = platformCurrentCPU()
+    for cpu in 0..<cpuCount { setOnline(cpu, cpu == energyCPU) }
+    platformRestoreInterrupts(energyMask)
+    energyFrequencyProbeEnabled = 1
+    clearWords(energyFrequencyThread)
+    start(energyFrequencyThread, qos: SchedClass.interactive, mode: Mode.spin)
+    guard resident(energyFrequencyThread) == energyCPU else { fail(0xf0) }
+
+    // The cluster must begin at its fastest certified point. Whether this
+    // pass holds that point or asks for it again after the setup's load
+    // changes is immaterial; either is positive high-frequency evidence.
+    frequencyCeilingHz = 0
+    guard let energyFrequencyReset = scheduler.applyThermalReaction(cluster: 0, policy: nil),
+      let resetStep = energyFrequencyReset.frequency, resetStep.point == 2,
+      frequencyLastHz == frequencyHighHz
+    else { fail(0xf0) }
+    _ = probeDrainOwnFrequencyBoundaries(account: 0)
+    guard let energyRuns = probeEnergyRunBook() else { fail(0xed) }
+    let initialEnergyMask = scheduler.enter()
+    let discardedFrequencyEnergy = energyRuns.drainAccount(slot: 2)
+    scheduler.leave(initialEnergyMask)
+    guard discardedFrequencyEnergy != nil else { fail(0xed) }
+
+    rest(20 * millisecond)
+    frequencyCeilingHz = frequencyMidHz
+    guard let energyToMid = scheduler.applyThermalReaction(cluster: 0, policy: nil),
+      let midStep = energyToMid.frequency,
+      case .requested = midStep.outcome, frequencyLastHz == frequencyMidHz
+    else { fail(0xed) }
+    guard let highEnergy = probeDrainOwnFrequencyBoundaries(account: 2) else { fail(0xed) }
+    probeCheckEnergyRate(
+      highEnergy, powerMicrowatts: energyHighPowerMicrowatts, leastNS: 2 * millisecond,
+      failure: 0xed)
+    note("energy.frequency.high.runtime.ns", highEnergy.runtimeNs)
+    note("energy.frequency.high.microjoules", highEnergy.microjoules)
+
+    rest(20 * millisecond)
+    frequencyCeilingHz = frequencyLowHz - 1
+    guard let energyToLow = scheduler.applyThermalReaction(cluster: 0, policy: nil),
+      let lowStep = energyToLow.frequency,
+      case .requested = lowStep.outcome, frequencyLastHz == frequencyLowHz
+    else { fail(0xee) }
+    guard let midEnergy = probeDrainOwnFrequencyBoundaries(account: 2) else { fail(0xee) }
+    probeCheckEnergyRate(
+      midEnergy, powerMicrowatts: energyMidPowerMicrowatts, leastNS: 2 * millisecond,
+      failure: 0xee)
+    note("energy.frequency.mid.runtime.ns", midEnergy.runtimeNs)
+    note("energy.frequency.mid.microjoules", midEnergy.microjoules)
+
+    rest(20 * millisecond)
+    frequencyCeilingHz = 0
+    guard let energyToHigh = scheduler.applyThermalReaction(cluster: 0, policy: nil),
+      let highStep = energyToHigh.frequency,
+      case .requested = highStep.outcome, frequencyLastHz == frequencyHighHz
+    else { fail(0xef) }
+    guard let lowEnergy = probeDrainOwnFrequencyBoundaries(account: 2) else { fail(0xef) }
+    probeCheckEnergyRate(
+      lowEnergy, powerMicrowatts: energyLowPowerMicrowatts, leastNS: 2 * millisecond,
+      failure: 0xef)
+    note("energy.frequency.low.runtime.ns", lowEnergy.runtimeNs)
+    note("energy.frequency.low.microjoules", lowEnergy.microjoules)
+
+    stop(energyFrequencyThread)
+    guard case .removed = scheduler.remove(energyFrequencyThread),
+      energyRuns.runningCPUs(slot: 2) == 0, energyRuns.retireAccount(slot: 2)
+    else { fail(0xf4) }
+    clearWords(energyFrequencyThread)
+    energyFrequencyProbeEnabled = 0
+    for cpu in 0..<cpuCount { setOnline(cpu, true) }
+    resume(13)
+    resume(14)
+  }
+
   // The pressure-driven thermal ladder (section 26.4 rule 1). The platform's
   // ladder caps the cluster's frequency to a fraction of its strongest
   // point — three quarters at Fair, under a half at Serious, a quarter at
@@ -2076,6 +2381,11 @@ func controller() -> Never {
     else { fail(0xd8) }
   }
 
+  // No accepted frequency write may remain merely queued once every CPU has
+  // been given its serialized catch-up. The drained account is already
+  // closed; this final drain is the machine-wide boundary-completion proof.
+  _ = probeDrainFrequencyBoundaries(account: 0)
+
   // What the run recorded about itself.
   var consistent = true
   var switches: UInt64 = 0
@@ -2088,13 +2398,14 @@ func controller() -> Never {
   var vectorRestores: UInt64 = 0
   var vectorSavesAtHome: UInt64 = 0
   var vectorRestoresAtTarget: UInt64 = 0
+  var energyAccountingFailed = false
   let mask = scheduler.enter()
   for cpu in 0..<cpuCount {
     guard let machine = scheduler.withRunQueue(cpu, {
-      let inner = $0.machine.machine
+      let inner = $0.machine.machine.machine
       return (
         inner.consistent, inner.switches, inner.vectorEnables, inner.vectorSaves,
-        inner.vectorRestores
+        inner.vectorRestores, $0.machine.machine.energyAccountingFailed
       )
     }),
       let counts = scheduler.processorCounts(cpu)
@@ -2104,6 +2415,7 @@ func controller() -> Never {
     vectorEnables &+= machine.2
     vectorSaves &+= machine.3
     vectorRestores &+= machine.4
+    if machine.5 { energyAccountingFailed = true }
     if cpu == vectorHome { vectorSavesAtHome = machine.3 }
     if cpu == vectorTarget { vectorRestoresAtTarget = machine.4 }
     reschedules &+= counts.rescheduleInterrupts
@@ -2126,6 +2438,14 @@ func controller() -> Never {
   scheduler.leave(mask)
   guard consistent else { fail(0xe2) }
   guard coreOverlapViolations == 0 else { fail(0xe3) }
+  // Every accepted frequency write had to enter the per-CPU boundary queues,
+  // the final catch-up had to drain exactly all of them in order, and no CPU
+  // may have refused a malformed accounting epoch.
+  guard frequencyBoundariesEnqueued != 0, frequencyBoundariesDrained != 0,
+    frequencyBoundariesDrained == frequencyBoundariesEnqueued, !energyAccountingFailed
+  else { fail(0xeb) }
+  note("energy.frequency-boundaries.enqueued", frequencyBoundariesEnqueued)
+  note("energy.frequency-boundaries.drained", frequencyBoundariesDrained)
   note("isolated.cross-job.overlaps", coreOverlapViolations)
   // Every reschedule interrupt sent was taken, bar those still on their way.
   guard reschedules != 0, reschedules <= sent, sent &- reschedules <= UInt64(cpuCount) else {
@@ -2237,6 +2557,56 @@ func runProbe() -> UInt64 {
   unsafe (frequencyPoints + 2).initialize(to: FrequencyPoint(hz: frequencyHighHz, capacity: 1_000_000_000, energy: 800))
   frequencyPointsAddress = UInt(bitPattern: frequencyPoints)
 
+  // The certified CPU-energy model of the same synthetic operating points.
+  // The machine is homogeneous, so every CPU's range honestly names the same
+  // immutable table; time at any absent frequency would be explicit
+  // unmodelled evidence rather than an interpolation. Three live account
+  // slots are enough for the synchronous-IPC caller and server and the
+  // controlled frequency spinner used below.
+  guard
+    let energyLow = SchedulerCPUEnergyPoint(
+      frequencyHz: frequencyLowHz, powerMicrowatts: UInt32(energyLowPowerMicrowatts)),
+    let energyMid = SchedulerCPUEnergyPoint(
+      frequencyHz: frequencyMidHz, powerMicrowatts: UInt32(energyMidPowerMicrowatts)),
+    let energyHigh = SchedulerCPUEnergyPoint(
+      frequencyHz: frequencyHighHz, powerMicrowatts: UInt32(energyHighPowerMicrowatts))
+  else { return 0xe7 }
+  let energyPoints = reserve(SchedulerCPUEnergyPoint.self, 3)
+  unsafe energyPoints.initialize(to: energyLow)
+  unsafe (energyPoints + 1).initialize(to: energyMid)
+  unsafe (energyPoints + 2).initialize(to: energyHigh)
+  let energyRanges = reserve(SchedulerCPUEnergyRange.self, cpuCount)
+  for cpu in 0..<cpuCount {
+    unsafe (energyRanges + cpu).initialize(to: SchedulerCPUEnergyRange(offset: 0, count: 3))
+  }
+  guard
+    let energyModel = unsafe SchedulerCPUEnergyAccountingModel(
+      points: UnsafeBufferPointer(start: energyPoints, count: 3),
+      ranges: UnsafeBufferPointer(start: energyRanges, count: cpuCount))
+  else { return 0xe8 }
+  let energyModelStorage = reserve(SchedulerCPUEnergyAccountingModel.self, 1)
+  unsafe energyModelStorage.initialize(to: energyModel)
+  energyModelAddress = UInt(bitPattern: energyModelStorage)
+  guard let energyBookBytes = SchedulerEnergyRunBook.byteCount(accountCount: 3, cpuCount: cpuCount)
+  else { return 0xe9 }
+  let energyBookMemory = reserveAlignedBytes(energyBookBytes, alignment: 64)
+  guard
+    let energyRuns = SchedulerEnergyRunBook(
+      id: 1, memory: unsafe UnsafeMutableRawBufferPointer(start: energyBookMemory, count: energyBookBytes),
+      accountCount: 3, cpuCount: cpuCount)
+  else { return 0xe9 }
+  let energyRunBookStorage = reserve(SchedulerEnergyRunBook.self, 1)
+  unsafe energyRunBookStorage.initialize(to: energyRuns)
+  energyRunBookAddress = UInt(bitPattern: energyRunBookStorage)
+  guard
+    let callerAccount = energyRuns.openAccount(slot: 0, generation: 1),
+    let serverAccount = energyRuns.openAccount(slot: 1, generation: 1),
+    let frequencyAccount = energyRuns.openAccount(slot: 2, generation: 1)
+  else { return 0xe9 }
+  energyCallerAccount = callerAccount
+  energyServerAccount = serverAccount
+  energyFrequencyAccount = frequencyAccount
+
   // The work interval the controller uses below. One member word is enough:
   // the scenario measures the boost of one Background member under a full
   // machine of Normal work.
@@ -2314,8 +2684,13 @@ func runProbe() -> UInt64 {
       clocks: UnsafePointer(clockStorage), threadsPerCPU: Int(recordLimit),
       timerSlots: timerSlots, now: 0,
       machine: { cpu in
-        SchedulerTargetMachine(
-          machine: ProbeMachine(), clock: ProbeTargetClock(),
+        guard let energyRuns = probeEnergyRunBook(), let energyModel = probeEnergyModel()
+        else { fail(0xf1) }
+        let energyMachine = ProbePlatform.EnergyMachine(
+          machine: ProbeMachine(), binding: ProbeEnergyBinding(), runs: energyRuns,
+          model: energyModel, cpu: cpu)
+        return SchedulerTargetMachine(
+          machine: energyMachine, clock: ProbeTargetClock(),
           meter: composedTargetComposition.meter(on: cpu))
       })
   else { return 0x0b }

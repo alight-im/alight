@@ -564,6 +564,50 @@ final class ServiceSpaceTests: XCTestCase {
     else { return XCTFail("the call found a withdrawn receiver") }
   }
 
+  func testAPoolOfReceiversServesTheMostRecentlyParkedFirst() {
+    let machine = M()
+    machine.threads(server: 0, client: 0)
+    let channel = machine.channel()
+    parkServer(machine, channel, server: 0, client: 0)
+    // Park a second receiver thread on the same service: the newer wait
+    // leads the pool while the harness server stays parked behind it.
+    let peer: UInt64 = 10_000
+    machine.base[peer] = SchedClass.interactive
+    XCTAssertTrue(machine.cpus[0].create(id: peer, qos: SchedClass.interactive))
+    machine.now += 1
+    XCTAssertTrue(machine.cpus[0].wake(peer, now: machine.now))
+    var spins = 0
+    while machine.pick(0) != peer {
+      spins += 1
+      XCTAssertLessThan(spins, 64)
+      if spins >= 64 { return XCTFail("the second receiver never ran") }
+    }
+    XCTAssertEqual(machine.receive(channel, on: 0, server: peer), .parked)
+    XCTAssertEqual(machine.parked(channel, on: 0), 2)
+
+    XCTAssertEqual(machine.pick(0), M.client)
+    guard case .started(.switched(transaction: 21), let service, notify: nil) =
+      machine.call(channel, serviceWire(21, response: false), on: 0)
+    else { return XCTFail("the call did not switch") }
+    // The most recently parked receiver serves first, on the caller's
+    // scheduling context; its peer stays parked for the next call.
+    XCTAssertEqual(machine.cpus[0].running, peer)
+    XCTAssertEqual(machine.cpus[0].charging, M.client)
+    XCTAssertEqual(machine.parked(channel, on: 0), 1)
+    XCTAssertEqual(
+      machine.reply(channel, serviceWire(21, response: true), transaction: 21, on: 0), .switched)
+    machine.endCall(service: service, transaction: 21)
+
+    guard case .started(.switched(transaction: 22), let next, notify: nil) =
+      machine.call(channel, serviceWire(22, response: false), on: 0)
+    else { return XCTFail("the second call did not switch") }
+    XCTAssertEqual(machine.cpus[0].running, M.server)
+    XCTAssertEqual(machine.parked(channel, on: 0), 0)
+    XCTAssertEqual(
+      machine.reply(channel, serviceWire(22, response: true), transaction: 22, on: 0), .switched)
+    machine.endCall(service: next, transaction: 22)
+  }
+
   func testAFullBindingTableRefusesANewServiceAndNothingElse() {
     let machine = M(channels: 4, bindings: 1)
     machine.threads(server: 0, client: 0)

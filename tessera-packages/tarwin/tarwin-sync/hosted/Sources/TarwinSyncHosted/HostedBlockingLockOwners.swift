@@ -16,6 +16,28 @@ public enum HostedBlockingScopedLockResult<R: ~Copyable>: ~Copyable {
   case unbound
 }
 
+/// Result of a scoped current-thread read-to-write ownership-transition
+/// critical section. `.completed` means the bound identity acquired shared
+/// ownership, converted it to exclusive ownership, ran the body once as
+/// writer and released the write ownership before return. The `read` cases
+/// are exact shared-admission evidence with no ownership ever existing; the
+/// `upgrade` cases are exact conversion evidence with the intermediate read
+/// ownership already released before return. `.unbound` means the calling
+/// host thread owned no machine binding and neither primitive state nor the
+/// body was touched.
+public enum HostedBlockingScopedUpgradeResult<R: ~Copyable>: ~Copyable {
+  case completed(R)
+  case readTimeout
+  case readCancelled
+  case readFull
+  case invalid
+  case upgradeTimeout
+  case upgradeCancelled
+  case upgradeFull
+  case upgradeContended
+  case unbound
+}
+
 /// Current-thread blocking forms of the hosted sleeping mutex and
 /// reader-writer lock.
 ///
@@ -432,6 +454,127 @@ extension HostedRwLock {
     guard let thread = machine.currentBoundThread() else { return .unbound }
     var boundary = machine
     switch try lock.withWriteLockBlockingInterrupts(
+      thread: thread, context: context, precedence: precedence,
+      pause: pause, deadline: deadline, machine: &boundary,
+      mask: mask, restore: restore, body)
+    {
+    case .completed(let value): return .completed(value)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Run `body` as writer inside one bound continuous ownership scope that
+  /// begins as a blocking shared acquisition and converts to exclusive
+  /// ownership before the body starts. The bound identity snapshot is taken
+  /// once at entry and shared by admission, conversion, parking, wake
+  /// matching and every release, so no ownership edge can diverge from the
+  /// calling thread's binding. Refused conversion releases the intermediate
+  /// read ownership before the exact evidence returns; `.unbound` touches
+  /// neither primitive state nor the body.
+  public func withUpgradedWriteLockCurrentThreadBlocking<R: ~Copyable>(
+    pause: () -> Void = {},
+    context: UInt64,
+    precedence: UInt32,
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedUpgradeResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try lock.withUpgradedWriteLockBlocking(
+      thread: thread, context: context, precedence: precedence,
+      pause: pause, deadline: deadline, machine: &boundary, body)
+    {
+    case .completed(let value): return .completed(value)
+    case .readTimeout: return .readTimeout
+    case .readCancelled: return .readCancelled
+    case .readFull: return .readFull
+    case .invalid: return .invalid
+    case .upgradeTimeout: return .upgradeTimeout
+    case .upgradeCancelled: return .upgradeCancelled
+    case .upgradeFull: return .upgradeFull
+    case .upgradeContended: return .upgradeContended
+    }
+  }
+
+  /// Interrupt-safe form of `withUpgradedWriteLockCurrentThreadBlocking`.
+  /// The exact mask/restore pair remains scoped to primitive gate sections;
+  /// neither host parking nor the body is interrupt-masked.
+  public func withUpgradedWriteLockCurrentThreadBlockingInterrupts<R: ~Copyable>(
+    pause: () -> Void = {},
+    context: UInt64,
+    precedence: UInt32,
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedUpgradeResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try lock.withUpgradedWriteLockBlockingInterrupts(
+      thread: thread, context: context, precedence: precedence,
+      pause: pause, deadline: deadline, machine: &boundary,
+      mask: mask, restore: restore, body)
+    {
+    case .completed(let value): return .completed(value)
+    case .readTimeout: return .readTimeout
+    case .readCancelled: return .readCancelled
+    case .readFull: return .readFull
+    case .invalid: return .invalid
+    case .upgradeTimeout: return .upgradeTimeout
+    case .upgradeCancelled: return .upgradeCancelled
+    case .upgradeFull: return .upgradeFull
+    case .upgradeContended: return .upgradeContended
+    }
+  }
+
+  /// Run `body` as reader inside one bound continuous ownership scope that
+  /// begins as a blocking exclusive acquisition and atomically downgrades to
+  /// shared ownership before the body starts. The conversion never loses the
+  /// bound identity's ownership, and the deferred shared release runs across
+  /// normal or throwing return with the same identity snapshot. Refusals are
+  /// the exact exclusive-admission evidence; `.unbound` touches neither
+  /// primitive state nor the body.
+  public func withDowngradedReadLockCurrentThreadBlocking<R: ~Copyable>(
+    pause: () -> Void = {},
+    context: UInt64,
+    precedence: UInt32,
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedLockResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try lock.withDowngradedReadLockBlocking(
+      thread: thread, context: context, precedence: precedence,
+      pause: pause, deadline: deadline, machine: &boundary, body)
+    {
+    case .completed(let value): return .completed(value)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withDowngradedReadLockCurrentThreadBlocking`.
+  public func withDowngradedReadLockCurrentThreadBlockingInterrupts<R: ~Copyable>(
+    pause: () -> Void = {},
+    context: UInt64,
+    precedence: UInt32,
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedLockResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try lock.withDowngradedReadLockBlockingInterrupts(
       thread: thread, context: context, precedence: precedence,
       pause: pause, deadline: deadline, machine: &boundary,
       mask: mask, restore: restore, body)

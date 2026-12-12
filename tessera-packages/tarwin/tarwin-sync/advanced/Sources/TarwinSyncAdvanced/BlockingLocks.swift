@@ -51,6 +51,31 @@ public enum BlockingScopedLockResult<R: ~Copyable>: ~Copyable {
   case invalid
 }
 
+/// Result of a scoped read-to-write ownership-transition critical section.
+/// `.completed` means shared acquisition won, conversion to exclusive
+/// ownership won, the body ran exactly once as writer and the write ownership
+/// was released before the result returned, including when the body threw.
+/// The `read` cases are the exact shared-admission evidence and mean no
+/// ownership ever existed. The `upgrade` cases are the exact conversion
+/// evidence and mean the body did not run and the intermediate read ownership
+/// was released before the result returned: conversion timeout or
+/// cancellation retracts only the conversion ticket in the primitive, so the
+/// scoped form still owes the caller's read ownership a matching release.
+/// `.invalid` is shared-admission evidence only. A conversion contradiction
+/// after proven read ownership is primitive ownership corruption rather than
+/// body evidence and traps, exactly like a release contradiction.
+public enum BlockingScopedUpgradeResult<R: ~Copyable>: ~Copyable {
+  case completed(R)
+  case readTimeout
+  case readCancelled
+  case readFull
+  case invalid
+  case upgradeTimeout
+  case upgradeCancelled
+  case upgradeFull
+  case upgradeContended
+}
+
 /// Completion of a blocking read-to-write conversion.
 ///
 /// Unlike an acquisition timeout, conversion timeout or cancellation is not
@@ -1252,6 +1277,286 @@ extension KernelRwLock {
       return .full
     case .invalid:
       return .invalid
+    }
+  }
+
+  /// Run `body` as writer inside one continuous ownership scope that begins
+  /// as a blocking shared acquisition and converts to exclusive ownership
+  /// before the body starts. Neither the admission ticket nor the conversion
+  /// ticket escapes the composition. When conversion is refused — timeout,
+  /// cancellation, fixed-storage exhaustion or a competing conversion — the
+  /// intermediate read ownership is released through the same
+  /// scheduler-forwarding unlock before the exact conversion evidence
+  /// returns, and the body does not run. When conversion wins, the deferred
+  /// exclusive release runs across normal or throwing return, and its wake
+  /// evidence is forwarded before the result or error escapes. Release or
+  /// conversion contradictions after proven ownership are primitive ownership
+  /// corruption rather than body evidence and trap.
+  @_semantics("tarwin.context.any")
+  public borrowing func withUpgradedWriteLockBlocking<M: RwLockBlockingMachine, R: ~Copyable>(
+    thread: UInt64,
+    context: UInt64,
+    precedence: UInt32,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedUpgradeResult<R> {
+    switch readLockBlocking(
+      thread: thread, context: context, precedence: precedence,
+      pause: pause, deadline: deadline, machine: &machine)
+    {
+    case .acquired:
+      break
+    case .timeout:
+      return .readTimeout
+    case .cancelled:
+      return .readCancelled
+    case .full:
+      return .readFull
+    case .invalid:
+      return .invalid
+    }
+    switch upgradeReadBlocking(
+      thread: thread, pause: pause, deadline: deadline, machine: &machine)
+    {
+    case .acquired:
+      defer {
+        switch unlockWriteBlocking(thread: thread, pause: pause, machine: &machine) {
+        case .unlocked, .handedOff:
+          break
+        case .invalid:
+          preconditionFailure("scoped writer ownership changed inside its critical section")
+        }
+      }
+      return .completed(try body())
+    case .timeout:
+      releaseScopedIntermediateRead(thread: thread, pause: pause, machine: &machine)
+      return .upgradeTimeout
+    case .cancelled:
+      releaseScopedIntermediateRead(thread: thread, pause: pause, machine: &machine)
+      return .upgradeCancelled
+    case .full:
+      releaseScopedIntermediateRead(thread: thread, pause: pause, machine: &machine)
+      return .upgradeFull
+    case .upgradeContended:
+      releaseScopedIntermediateRead(thread: thread, pause: pause, machine: &machine)
+      return .upgradeContended
+    case .invalid:
+      preconditionFailure("scoped conversion contradicted proven reader ownership")
+    }
+  }
+
+  /// Interrupt-safe form of `withUpgradedWriteLockBlocking`. The architecture
+  /// mask covers exactly the primitive state-gate sections of shared
+  /// admission, conversion admission, post-park resolution and every release;
+  /// neither the scheduler park nor the body is interrupt-masked because
+  /// sleeping-lock ownership is not an interrupt-held section.
+  @_semantics("tarwin.context.any")
+  public borrowing func withUpgradedWriteLockBlockingInterrupts<M: RwLockBlockingMachine, R: ~Copyable>(
+    thread: UInt64,
+    context: UInt64,
+    precedence: UInt32,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedUpgradeResult<R> {
+    switch readLockBlockingInterrupts(
+      thread: thread, context: context, precedence: precedence,
+      pause: pause, deadline: deadline, machine: &machine,
+      mask: mask, restore: restore)
+    {
+    case .acquired:
+      break
+    case .timeout:
+      return .readTimeout
+    case .cancelled:
+      return .readCancelled
+    case .full:
+      return .readFull
+    case .invalid:
+      return .invalid
+    }
+    switch upgradeReadBlockingInterrupts(
+      thread: thread, pause: pause, deadline: deadline, machine: &machine,
+      mask: mask, restore: restore)
+    {
+    case .acquired:
+      defer {
+        switch unlockWriteBlockingInterrupts(
+          thread: thread, pause: pause, machine: &machine,
+          mask: mask, restore: restore)
+        {
+        case .unlocked, .handedOff:
+          break
+        case .invalid:
+          preconditionFailure("scoped writer ownership changed inside its critical section")
+        }
+      }
+      return .completed(try body())
+    case .timeout:
+      releaseScopedIntermediateReadInterrupts(
+        thread: thread, pause: pause, machine: &machine, mask: mask, restore: restore)
+      return .upgradeTimeout
+    case .cancelled:
+      releaseScopedIntermediateReadInterrupts(
+        thread: thread, pause: pause, machine: &machine, mask: mask, restore: restore)
+      return .upgradeCancelled
+    case .full:
+      releaseScopedIntermediateReadInterrupts(
+        thread: thread, pause: pause, machine: &machine, mask: mask, restore: restore)
+      return .upgradeFull
+    case .upgradeContended:
+      releaseScopedIntermediateReadInterrupts(
+        thread: thread, pause: pause, machine: &machine, mask: mask, restore: restore)
+      return .upgradeContended
+    case .invalid:
+      preconditionFailure("scoped conversion contradicted proven reader ownership")
+    }
+  }
+
+  /// Run `body` as reader inside one continuous ownership scope that begins
+  /// as a blocking exclusive acquisition and atomically downgrades to shared
+  /// ownership before the body starts. The downgrade cannot lose ownership:
+  /// a successful exclusive admission is already the continuous ownership the
+  /// conversion requires, and already queued readers activated by the
+  /// downgrade edge join the scope's ownership rather than racing it. The
+  /// deferred shared release runs across normal or throwing return, so the
+  /// body's read-mostly section never owes its caller a manual conversion or
+  /// release pairing. Refusal cases are the exact exclusive-admission
+  /// evidence; no ownership exists and the body does not run.
+  @_semantics("tarwin.context.any")
+  public borrowing func withDowngradedReadLockBlocking<M: RwLockBlockingMachine, R: ~Copyable>(
+    thread: UInt64,
+    context: UInt64,
+    precedence: UInt32,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedLockResult<R> {
+    switch writeLockBlocking(
+      thread: thread, context: context, precedence: precedence,
+      pause: pause, deadline: deadline, machine: &machine)
+    {
+    case .acquired:
+      break
+    case .timeout:
+      return .timeout
+    case .cancelled:
+      return .cancelled
+    case .full:
+      return .full
+    case .invalid:
+      return .invalid
+    }
+    switch downgradeWriteBlocking(thread: thread, pause: pause, machine: &machine) {
+    case .downgraded, .downgradedWithGrants:
+      break
+    case .invalid:
+      preconditionFailure("scoped downgrade contradicted proven writer ownership")
+    }
+    defer {
+      switch unlockReadBlocking(thread: thread, pause: pause, machine: &machine) {
+      case .unlocked, .handedOff:
+        break
+      case .invalid:
+        preconditionFailure("scoped reader ownership changed inside its critical section")
+      }
+    }
+    return .completed(try body())
+  }
+
+  /// Interrupt-safe form of `withDowngradedReadLockBlocking`. Masking covers
+  /// exactly the primitive state-gate sections of exclusive admission, the
+  /// atomic conversion edge and the deferred shared release; the scheduler
+  /// park and the body remain outside the mask.
+  @_semantics("tarwin.context.any")
+  public borrowing func withDowngradedReadLockBlockingInterrupts<M: RwLockBlockingMachine, R: ~Copyable>(
+    thread: UInt64,
+    context: UInt64,
+    precedence: UInt32,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedLockResult<R> {
+    switch writeLockBlockingInterrupts(
+      thread: thread, context: context, precedence: precedence,
+      pause: pause, deadline: deadline, machine: &machine,
+      mask: mask, restore: restore)
+    {
+    case .acquired:
+      break
+    case .timeout:
+      return .timeout
+    case .cancelled:
+      return .cancelled
+    case .full:
+      return .full
+    case .invalid:
+      return .invalid
+    }
+    switch downgradeWriteBlockingInterrupts(
+      thread: thread, pause: pause, machine: &machine, mask: mask, restore: restore)
+    {
+    case .downgraded, .downgradedWithGrants:
+      break
+    case .invalid:
+      preconditionFailure("scoped downgrade contradicted proven writer ownership")
+    }
+    defer {
+      switch unlockReadBlockingInterrupts(
+        thread: thread, pause: pause, machine: &machine, mask: mask, restore: restore)
+      {
+      case .unlocked, .handedOff:
+        break
+      case .invalid:
+        preconditionFailure("scoped reader ownership changed inside its critical section")
+      }
+    }
+    return .completed(try body())
+  }
+
+  /// Release the intermediate shared ownership of a refused scoped
+  /// conversion. The read ownership was proven by admission and no body or
+  /// caller code has run since, so a contradiction is primitive ownership
+  /// corruption rather than evidence and traps.
+  @_semantics("tarwin.context.any")
+  private borrowing func releaseScopedIntermediateRead<M: RwLockBlockingMachine>(
+    thread: UInt64,
+    pause: () -> Void,
+    machine: inout M
+  ) {
+    switch unlockReadBlocking(thread: thread, pause: pause, machine: &machine) {
+    case .unlocked, .handedOff:
+      break
+    case .invalid:
+      preconditionFailure("scoped conversion refusal contradicted proven reader ownership")
+    }
+  }
+
+  /// Interrupt-safe form of `releaseScopedIntermediateRead`.
+  @_semantics("tarwin.context.any")
+  private borrowing func releaseScopedIntermediateReadInterrupts<M: RwLockBlockingMachine>(
+    thread: UInt64,
+    pause: () -> Void,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) {
+    switch unlockReadBlockingInterrupts(
+      thread: thread, pause: pause, machine: &machine, mask: mask, restore: restore)
+    {
+    case .unlocked, .handedOff:
+      break
+    case .invalid:
+      preconditionFailure("scoped conversion refusal contradicted proven reader ownership")
     }
   }
 }
