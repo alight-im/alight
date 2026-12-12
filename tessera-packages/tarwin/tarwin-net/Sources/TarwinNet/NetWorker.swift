@@ -228,6 +228,7 @@ public final class NetWorker {
     driverQueueCapacity requestedDriverQueueCapacity: Int? = nil,
     streamSourceCapacity requestedStreamSourceCapacity: Int? = nil,
     referencedTransmitCapacity requestedReferencedTransmitCapacity: Int? = nil,
+    referencedTransmitVectorCapacity requestedReferencedTransmitVectorCapacity: Int? = nil,
     tunnelRouteCapacity requestedTunnelRouteCapacity: Int? = nil,
     tunnelRouteLimitPerTunnel requestedTunnelRouteLimitPerTunnel: Int? = nil,
     tunnelRouteMemoSlots: Int = 1024
@@ -333,7 +334,14 @@ public final class NetWorker {
       requestedReferencedTransmitCapacity ?? max(1024, defaultReferencedTransmitCapacity.partialValue)
     precondition(referencedTransmitCapacity > 0)
     self.referencedTransmitCapacity = referencedTransmitCapacity
-    guard let referencedTransmitStore = ReferencedTransmitStore(capacity: referencedTransmitCapacity)
+    let referencedTransmitVectorCapacity =
+      requestedReferencedTransmitVectorCapacity
+      ?? ReferencedTransmitTable.defaultVectorCapacity(capacity: referencedTransmitCapacity)
+      ?? 0
+    precondition(referencedTransmitVectorCapacity > 0)
+    self.referencedTransmitVectorCapacity = referencedTransmitVectorCapacity
+    guard let referencedTransmitStore = ReferencedTransmitStore(
+      capacity: referencedTransmitCapacity, vectorCapacity: referencedTransmitVectorCapacity)
     else { preconditionFailure("referenced-transmit memory does not format") }
     self.referencedTransmitStore = referencedTransmitStore
     referencedTransmitTable = referencedTransmitStore.table
@@ -480,6 +488,7 @@ public final class NetWorker {
     driverQueueCapacity requestedDriverQueueCapacity: Int? = nil,
     streamSourceCapacity requestedStreamSourceCapacity: Int? = nil,
     referencedTransmitCapacity requestedReferencedTransmitCapacity: Int? = nil,
+    referencedTransmitVectorCapacity requestedReferencedTransmitVectorCapacity: Int? = nil,
     tunnelRouteCapacity requestedTunnelRouteCapacity: Int? = nil,
     tunnelRouteLimitPerTunnel requestedTunnelRouteLimitPerTunnel: Int? = nil,
     tunnelRouteMemoSlots: Int = 1024
@@ -499,6 +508,7 @@ public final class NetWorker {
       driverQueueCapacity: requestedDriverQueueCapacity,
       streamSourceCapacity: requestedStreamSourceCapacity,
       referencedTransmitCapacity: requestedReferencedTransmitCapacity,
+      referencedTransmitVectorCapacity: requestedReferencedTransmitVectorCapacity,
       tunnelRouteCapacity: requestedTunnelRouteCapacity,
       tunnelRouteLimitPerTunnel: requestedTunnelRouteLimitPerTunnel,
       tunnelRouteMemoSlots: tunnelRouteMemoSlots)
@@ -516,6 +526,7 @@ public final class NetWorker {
     endpointLimit: Int? = nil, applicationPolicyCapacity: Int? = nil,
     endpointFilterCapacity: Int? = nil, driverQueueCapacity: Int? = nil,
     streamSourceCapacity: Int? = nil, referencedTransmitCapacity: Int? = nil,
+    referencedTransmitVectorCapacity: Int? = nil,
     tunnelRouteCapacity: Int? = nil, tunnelRouteLimitPerTunnel: Int? = nil,
     tunnelRouteMemoSlots: Int = 1024
   ) {
@@ -540,6 +551,7 @@ public final class NetWorker {
       driverQueueCapacity: driverQueueCapacity,
       streamSourceCapacity: streamSourceCapacity,
       referencedTransmitCapacity: referencedTransmitCapacity,
+      referencedTransmitVectorCapacity: referencedTransmitVectorCapacity,
       tunnelRouteCapacity: tunnelRouteCapacity,
       tunnelRouteLimitPerTunnel: tunnelRouteLimitPerTunnel,
       tunnelRouteMemoSlots: tunnelRouteMemoSlots)
@@ -1729,8 +1741,27 @@ public final class NetWorker {
   /// retain it without retaining the worker that owns the bridge.
   private let referencedTransmitStore: ReferencedTransmitStore
   private let referencedTransmitTable: ReferencedTransmitTable
-  /// Fixed simultaneous referenced-transmit metadata geometry.
+  /// Fixed simultaneous referenced-transmit metadata geometry, and the
+  /// shared DMA-vector slots held across those registrations.
   public let referencedTransmitCapacity: Int
+  public let referencedTransmitVectorCapacity: Int
+
+  /// Scoped fixed-memory views of one registration. Driver composition can
+  /// copy exactly what its ring needs without materializing hosted arrays;
+  /// the views borrow worker memory only for their calls. False/nil means
+  /// the pin is absent.
+  @discardableResult
+  public func forEachReferencedTransmitVector(
+    pin: UInt64, body: (NetDmaVector) -> Void
+  ) -> Bool {
+    referencedTransmitTable.forEachVector(pin, body)
+  }
+
+  public func withReferencedTransmitPacket<R>(
+    pin: UInt64, body: (PacketBytes) -> R
+  ) -> R? {
+    referencedTransmitTable.withPacketBytes(pin, body: body)
+  }
 
   public func referencedTransmitVectors(pin: UInt64) -> [NetDmaVector]? {
     referencedTransmitTable.record(pin)?.vectors

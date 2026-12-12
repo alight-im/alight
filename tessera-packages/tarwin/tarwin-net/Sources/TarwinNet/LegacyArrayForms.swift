@@ -1,4 +1,5 @@
 import TarwinNetIPv6
+import TarwinNetWire
 /// Array forms of the kernel-profile operations (decision NET-036), for the
 /// parts of this package that still hold packets and addresses in Swift
 /// arrays, and for hosted tests. Each one only views the array's bytes and
@@ -48,6 +49,48 @@ public final class NetScatterStore {
   }
 
   deinit { words.deallocate() }
+}
+
+/// Logical scatter list and contiguous header snapshot of one referenced
+/// transmit. This is the hosted array rendering of `ReferencedTransmitTable`'s
+/// fixed slots; kernel composition reads the table through its vector and
+/// packet-view operations instead.
+struct ReferencedTransmit {
+  let vectors: [NetDmaVector]
+  /// The contiguous transport-plus-IP header: the only part of a zero-copy
+  /// packet the worker itself materialized. Link resolution reads its
+  /// addresses from here while the DMA vectors carry the wire.
+  let packet: [UInt8]
+}
+
+extension ReferencedTransmitTable {
+  /// Array-input adapter over the fixed registration operation.
+  @discardableResult
+  func insert(pin: UInt64, record: ReferencedTransmit) -> Bool {
+    var inserted = false
+    record.packet.withPacketBytes { packet in
+      record.vectors.withUnsafeBufferPointer { vectors in
+        inserted = insert(pin: pin, vectors: vectors, packet: packet)
+      }
+    }
+    return inserted
+  }
+
+  /// Copy one registration out as hosted arrays. The fixed table remains the
+  /// authority; this snapshot exists for hosted workers, tests and driver
+  /// bridges whose APIs still consume arrays.
+  func record(_ pin: UInt64) -> ReferencedTransmit? {
+    var vectors: [NetDmaVector] = []
+    guard forEachVector(pin, { vectors.append($0) }) else { return nil }
+    var packet: [UInt8]?
+    _ = withPacketBytes(pin) { bytes in
+      var copied: [UInt8] = []
+      for index in 0..<bytes.count { copied.append(bytes[index]) }
+      packet = copied
+    }
+    guard let packet else { return nil }
+    return ReferencedTransmit(vectors: vectors, packet: packet)
+  }
 }
 
 /// The hosted owner of one worker's Fast Open client-cookie cache storage
@@ -3325,14 +3368,17 @@ final class ReferencedTransmitStore {
   let words: UnsafeMutableBufferPointer<UInt64>
   let table: ReferencedTransmitTable
 
-  init?(capacity: Int) {
-    guard let objectBytes = ReferencedTransmitTable.objectBytes(capacity: capacity),
-      let wordCount = ReferencedTransmitTable.storageWords(capacity: capacity)
+  init?(capacity: Int, vectorCapacity: Int? = nil) {
+    guard let objectBytes = ReferencedTransmitTable.objectBytes(
+      capacity: capacity, vectorCapacity: vectorCapacity),
+      let wordCount = ReferencedTransmitTable.storageWords(
+        capacity: capacity, vectorCapacity: vectorCapacity)
     else { return nil }
     let objects = UnsafeMutableRawBufferPointer.allocate(
-      byteCount: objectBytes, alignment: MemoryLayout<ReferencedTransmit>.alignment)
+      byteCount: objectBytes, alignment: MemoryLayout<NetDmaVector>.alignment)
     let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: wordCount)
-    guard let table = ReferencedTransmitTable(formatting: objects, words: words, capacity: capacity)
+    guard let table = ReferencedTransmitTable(
+      formatting: objects, words: words, capacity: capacity, vectorCapacity: vectorCapacity)
     else {
       words.deallocate()
       objects.deallocate()
