@@ -359,14 +359,48 @@ public struct DeepSystemClockMigrationPlan: Equatable, Sendable {
       && destinationLane.deadlineSourceToken(destinationKey) == destinationQueueIdentity
   }
 
+  /// Validate the binding, move one bounded batch and republish both lane
+  /// projections when ownership changed. This private half is shared by the
+  /// foreign-CPU evidence form and the destination-owner comparator form so
+  /// both describe exactly the same post-migration center state.
+  // Invariant: writes at most `output.count` entries. The caller vouches the
+  // output is writable and both queues/lanes are distinct, pinned and
+  // serialized together.
+  @_semantics("tarwin.context.any")
+  @unsafe private func migrateAndPublishBatch(
+    sourceQueue: inout OneShotTimers,
+    destinationQueue: inout OneShotTimers,
+    sourceLane: inout DeepTimerLane,
+    destinationLane: inout DeepTimerLane,
+    clock: SystemClocks, counter: UInt64,
+    output: UnsafeMutableBufferPointer<DeepTimerMigrationEntry>
+  ) -> DeepTimerMigrationBatch {
+    guard validate(
+      sourceQueue: sourceQueue, destinationQueue: destinationQueue,
+      sourceLane: sourceLane, destinationLane: destinationLane)
+    else {
+      return DeepTimerMigrationBatch(moved: 0, remaining: sourceQueue.count, refused: true)
+    }
+    let batch = unsafe deepMigrateSystemClockQueueTimers(
+      from: &sourceQueue, into: &destinationQueue, domain: domain, output: output)
+    guard batch.moved != 0 else { return batch }
+    _ = sourceLane.publishDeadlineSource(
+      sourceKey,
+      publication: deepSystemClockQueuePublication(
+        queue: sourceQueue, domain: domain, clock: clock, counter: counter))
+    _ = destinationLane.publishDeadlineSource(
+      destinationKey,
+      publication: deepSystemClockQueuePublication(
+        queue: destinationQueue, domain: domain, clock: clock, counter: counter))
+    return batch
+  }
+
   /// Move up to `output.count` exact timers from a CPU other than either
   /// lane owner, republish both projections and return independent comparator
   /// evidence for both owners. Validation happens before destructive export;
   /// `refused` with zero movement is wrong registration, queue-identity or
   /// clock-meaning evidence. No owner comparator is written here.
-  // Invariant: writes at most `output.count` entries. The caller vouches the
-  // output is writable and both queues/lanes are distinct, pinned and
-  // serialized together.
+  // Invariant: as `migrateAndPublishBatch`.
   @_semantics("tarwin.context.any")
   @unsafe public func migrateAndRemoteNeed(
     sourceQueue: inout OneShotTimers,
@@ -376,33 +410,76 @@ public struct DeepSystemClockMigrationPlan: Equatable, Sendable {
     clock: SystemClocks, counter: UInt64,
     output: UnsafeMutableBufferPointer<DeepTimerMigrationEntry>
   ) -> DeepSystemClockMigrationRemote {
-    guard validate(
-      sourceQueue: sourceQueue, destinationQueue: destinationQueue,
-      sourceLane: sourceLane, destinationLane: destinationLane)
-    else {
-      return DeepSystemClockMigrationRemote(
-        batch: DeepTimerMigrationBatch(
-          moved: 0, remaining: sourceQueue.count, refused: true),
-        sourceNeed: nil, destinationNeed: nil)
-    }
-    let batch = unsafe deepMigrateSystemClockQueueTimers(
-      from: &sourceQueue, into: &destinationQueue, domain: domain, output: output)
+    let batch = unsafe migrateAndPublishBatch(
+      sourceQueue: &sourceQueue, destinationQueue: &destinationQueue,
+      sourceLane: &sourceLane, destinationLane: &destinationLane,
+      clock: clock, counter: counter, output: output)
     guard batch.moved != 0 else {
       return DeepSystemClockMigrationRemote(
         batch: batch, sourceNeed: nil, destinationNeed: nil)
     }
-    _ = sourceLane.publishDeadlineSource(
-      sourceKey,
-      publication: deepSystemClockQueuePublication(
-        queue: sourceQueue, domain: domain, clock: clock, counter: counter))
-    _ = destinationLane.publishDeadlineSource(
-      destinationKey,
-      publication: deepSystemClockQueuePublication(
-        queue: destinationQueue, domain: domain, clock: clock, counter: counter))
     return DeepSystemClockMigrationRemote(
       batch: batch,
       sourceNeed: deepRemoteComparatorNeed(clock: clock, lane: sourceLane, counter: counter),
       destinationNeed: deepRemoteComparatorNeed(
         clock: clock, lane: destinationLane, counter: counter))
+  }
+
+  /// Move one bounded batch, republish both lanes and reprogram the
+  /// destination CPU's comparator before returning. This is the
+  /// destination-owner form of scheduler migration: migration, projection
+  /// publication and hardware repair are one serialized operation, so a
+  /// migrated earlier window cannot wait for a separate comparator call and
+  /// a comparator interrupt cannot observe the queue move without its center
+  /// projection. Only destination hardware is touched. A live source CPU
+  /// remains responsible for its own comparator transition; an offline
+  /// source is disarmed by the offline transition.
+  ///
+  /// Validation failure is nondestructive batch evidence. The destination
+  /// lane's comparator is still repaired from its unchanged center because
+  /// the invocation is serialized with that lane and may itself be the first
+  /// evidence that earlier comparator state was lost; no queue or center
+  /// mutation is invented to do so.
+  // Invariant: as `migrateAndPublishBatch`; hardware is destination hardware.
+  @_semantics("tarwin.context.any")
+  @unsafe public func migrateAndReplan<Hardware: DeepDeadlineTimerHardware>(
+    sourceQueue: inout OneShotTimers,
+    destinationQueue: inout OneShotTimers,
+    sourceLane: inout DeepTimerLane,
+    destinationLane: inout DeepTimerLane,
+    clock: SystemClocks, counter: UInt64, hardware: inout Hardware,
+    output: UnsafeMutableBufferPointer<DeepTimerMigrationEntry>
+  ) -> DeepTimerReplanResult<DeepTimerMigrationBatch> {
+    let batch = unsafe migrateAndPublishBatch(
+      sourceQueue: &sourceQueue, destinationQueue: &destinationQueue,
+      sourceLane: &sourceLane, destinationLane: &destinationLane,
+      clock: clock, counter: counter, output: output)
+    let update = destinationLane.replanComparator(clock: clock, hardware: &hardware)
+    return DeepTimerReplanResult(mutation: batch, comparator: update)
+  }
+
+  /// Interrupt-safe form of `migrateAndReplan`. The mask covers validation,
+  /// destructive ownership transfer, both center publications and the
+  /// destination comparator program; the exact caller token is restored once
+  /// after every outcome. This is same-CPU exclusion for the destination
+  /// lane only: foreign-owner migration still uses `migrateAndRemoteNeed`
+  /// because one CPU's mask never owns another CPU's comparator.
+  // Invariant: as `migrateAndReplan`.
+  @_semantics("tarwin.context.any")
+  @unsafe public func migrateAndReplanInterrupts<Hardware: DeepDeadlineTimerHardware>(
+    sourceQueue: inout OneShotTimers,
+    destinationQueue: inout OneShotTimers,
+    sourceLane: inout DeepTimerLane,
+    destinationLane: inout DeepTimerLane,
+    clock: SystemClocks, counter: UInt64, hardware: inout Hardware,
+    output: UnsafeMutableBufferPointer<DeepTimerMigrationEntry>,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> DeepTimerReplanResult<DeepTimerMigrationBatch> {
+    let ticket = mask()
+    defer { restore(ticket) }
+    return unsafe migrateAndReplan(
+      sourceQueue: &sourceQueue, destinationQueue: &destinationQueue,
+      sourceLane: &sourceLane, destinationLane: &destinationLane,
+      clock: clock, counter: counter, hardware: &hardware, output: output)
   }
 }

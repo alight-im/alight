@@ -1373,6 +1373,16 @@ public func checkCPUOfflineExternalAdapterInstance(
   {
     seen &+= 256
   }
+  var systemMigrationHardware = DeepCheckHardware()
+  let systemMigration = unsafe systemMigrationPlan.migrateAndReplanInterrupts(
+    sourceQueue: &systemSource, destinationQueue: &systemDestination,
+    sourceLane: &sourceLane, destinationLane: &destinationLane,
+    clock: clocks, counter: 0, hardware: &systemMigrationHardware,
+    output: laneEntries,
+    mask: { 1 }, restore: { _ in })
+  if systemMigration.mutation.moved == 1 && systemMigration.comparator != nil {
+    seen &+= 512
+  }
   guard let threadPlan = DeepThreadCPUOfflineEvacuationPlan(
     sourceKey: threadSourceKey, destinationKey: threadDestinationKey,
     sourceQueueIdentity: 301, destinationQueueIdentity: 302)
