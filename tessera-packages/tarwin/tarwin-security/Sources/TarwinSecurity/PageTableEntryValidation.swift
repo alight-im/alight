@@ -29,19 +29,20 @@ public enum X64MemoryEncryptionEncodingKind: Equatable, Sendable {
   case intel
 }
 
-/// The exact encryption domain whose alias the protected-memory port uses
-/// for its writable leaf. This is composition ownership evidence, not a
-/// preference: on an encrypted machine the unencrypted alias and an encrypted
-/// alias are different memory contexts, and on Intel every nonzero KeyID is a
-/// different context. User memory objects and guests can have independent
-/// domains; this evidence belongs only to the protected kernel-memory alias.
+/// The exact encryption domain of protected kernel memory, exposed by the
+/// protected-memory port's writable alias. This is composition ownership
+/// evidence, not a preference: on an encrypted machine the unencrypted alias
+/// and an encrypted alias are different memory contexts, and on Intel every
+/// nonzero KeyID is a different context. User memory objects and guests can
+/// have independent domains; this evidence belongs only to protected kernel
+/// memory and therefore to every leaf or branch that names it.
 public enum X64ProtectedMemoryEncryptionEvidence: Equatable, Sendable {
-  /// The protected writable alias uses the architectural unencrypted alias.
+  /// Protected memory uses the architectural unencrypted alias.
   case unencrypted
-  /// The protected writable alias uses AMD's encrypted memory alias (C-bit
-  /// set) under the exact geometry carried by the format's addressing evidence.
+  /// Protected memory uses AMD's encrypted memory alias (C-bit set) under
+  /// the exact geometry carried by the format's addressing evidence.
   case amdEncrypted
-  /// The protected writable alias uses exactly this Intel KeyID under the
+  /// Protected memory uses exactly this Intel KeyID under the
   /// activated KeyID geometry carried by the format's addressing evidence.
   /// KeyID zero is the architectural unencrypted alias and remains useful as
   /// exact evidence on a machine whose KeyID reduction still narrows the data
@@ -380,11 +381,12 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
   /// protected records and page-table memory. Key zero is ordinary kernel
   /// memory's unrestricted key, never protected ownership evidence.
   /// `protectedMemoryEncryption` is exact composition evidence for the
-  /// encryption domain of the protected-memory port's writable alias. It is
-  /// deliberately scoped to that alias: user objects, guests and device-shared
-  /// memory have independent encryption ownership. Its conservative default is
-  /// the unencrypted alias, so an encrypted protected alias fails closed until
-  /// its exact AMD or Intel ownership evidence is supplied.
+  /// encryption domain of protected records and page-table memory, exposed by
+  /// the protected-memory port's writable alias. It is deliberately scoped to
+  /// that protected memory: user objects, guests and device-shared memory have
+  /// independent encryption ownership. Its conservative default is the
+  /// unencrypted context, so encrypted protected memory fails closed until its
+  /// exact AMD or Intel ownership evidence is supplied.
   public static func x64(
     la57: Bool, page1GiB: Bool,
     addressing: X64PageTableAddressing = .minimumUnencrypted,
@@ -837,11 +839,11 @@ private func decodeAArch64(
       branchTargetGuarded: bit(word, 50), controlFlowWritable: controlFlowWritable))
 }
 
-/// Whether one keyed protected-memory leaf carries exactly the encryption
-/// metadata of the composition's protected writable alias. The reduced data
-/// frame number remains the role lookup key; the metadata is the encryption
-/// context. A mismatch is never a weaker spelling of the same memory: it is a
-/// plaintext/ciphertext confusion or another key's memory.
+/// Whether one protected-storage leaf or branch carries exactly the
+/// encryption metadata of the composition's protected-memory context. The
+/// reduced data frame number remains the role lookup key; the metadata is the
+/// encryption context. A mismatch is never a weaker spelling of the same
+/// memory: it is a plaintext/ciphertext confusion or another key's memory.
 @_semantics("tarwin.context.any")
 private func x64ProtectedMemoryEncryptionMatches(
   _ word: UInt64, format: ProtectedPageTableFormat
@@ -1220,7 +1222,10 @@ public func decodePageTableEntry(
 /// backing ownership: user translations carry the tagged-memory contract of
 /// ordinary anonymous backing, while kernel translations carry it for kernel
 /// data only. Supervisor device memory on x64 and rv64 is also bound to the
-/// constructors' non-global hot-plug lifetime.
+/// constructors' non-global hot-plug lifetime. Every x64 leaf or branch that
+/// names protected record or translation-table memory carries the exact
+/// memory-encryption context of that protected memory; the metadata is part
+/// of the memory's identity, not an optional access attribute.
 public func pageTableEntryWriteAllowed(
   _ word: UInt64, architecture: CpuArchitecture, depthFromLeaf: UInt8,
   space: PageTableSpace,
@@ -1232,11 +1237,23 @@ public func pageTableEntryWriteAllowed(
       word, architecture: architecture, depthFromLeaf: depthFromLeaf,
       space: space, format: format)
   else { return false }
+  let activeFormat = format ?? .base(for: architecture)
   switch decoded {
   case .notPresent:
     return true
   case .table(let physicalAddress):
-    return targetRole(physicalAddress, pageTableByteCount(architecture)) == .pageTable
+    guard targetRole(physicalAddress, pageTableByteCount(architecture)) == .pageTable
+    else { return false }
+    // A page-table branch names protected translation-table memory in the
+    // same encryption context as every other access to that memory. On x64
+    // the branch's C-bit or KeyID selects the context hardware uses for the
+    // child table walk itself; without an exact match the walker reads
+    // plaintext as ciphertext, ciphertext as plaintext or another key's
+    // memory even though the reduced frame number is correct.
+    if architecture == .x64 {
+      return x64ProtectedMemoryEncryptionMatches(word, format: activeFormat)
+    }
+    return true
   case .leaf(let leaf):
     let user = leaf.userAccessible || leaf.userExecutable
     guard user == (space == .user) else { return false }
@@ -1256,7 +1273,6 @@ public func pageTableEntryWriteAllowed(
     }
     guard !(leaf.writable && (leaf.userExecutable || leaf.kernelExecutable)) else { return false }
     guard let role = targetRole(leaf.physicalAddress, leaf.byteCount) else { return false }
-    let activeFormat = format ?? .base(for: architecture)
     // Control-flow memory has exact backing ownership as well as exact bits.
     // A user control stack is private ordinary anonymous memory; a kernel
     // control stack is kernel data. Guest RAM, immutable code, device memory
@@ -1278,6 +1294,16 @@ public func pageTableEntryWriteAllowed(
     // harmless protection hint. User-half PKU/POIndex values are deliberately
     // outside this rule: those indices are user architectural state.
     let protectedStorageRole = role == .pageTable || role == .protectedRecord
+    // Every access to protected storage, not only the keyed writable
+    // publication, must name the same encryption context. A read-only
+    // inspection leaf with the wrong C-bit or KeyID does not inspect the
+    // protected bytes: it interprets another encryption context at the same
+    // reduced data frame. The keyed checks below therefore no longer carry a
+    // separate encryption special case.
+    if architecture == .x64 && protectedStorageRole {
+      guard x64ProtectedMemoryEncryptionMatches(word, format: activeFormat)
+      else { return false }
+    }
     var keyedProtectedStorage = false
     if architecture == .aarch64 && !user {
       let overlayIndex = UInt8((word >> 60) & 7)
@@ -1307,8 +1333,7 @@ public func pageTableEntryWriteAllowed(
         // ordinary writable mapping the keyed port publishes.
         guard protectionKey == activeFormat.x64ProtectedSupervisorKey,
           protectedStorageRole, bit(word, 1), !leaf.kernelExecutable,
-          leaf.memoryAttribute == 0,
-          x64ProtectedMemoryEncryptionMatches(word, format: activeFormat)
+          leaf.memoryAttribute == 0
         else { return false }
         keyedProtectedStorage = true
       }

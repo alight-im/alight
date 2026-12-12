@@ -968,6 +968,134 @@ final class PageTableEntryValidationTests: XCTestCase {
         role: .protectedRecord, format: outOfRangeKeyFormat))
   }
 
+  func testX64ProtectedStorageEncryptionDomainAppliesToLeavesAndBranches() throws {
+    let amdAddressing = try XCTUnwrap(
+      X64PageTableAddressing(
+        hostAddressBits: 48, amdEncryptedDataAddressBits: 43,
+        amdEncryptionBitPosition: 46))
+    let amdFormat = ProtectedPageTableFormat.x64(
+      la57: false, page1GiB: false, addressing: amdAddressing,
+      protectedMemoryEncryption: .amdEncrypted,
+      supervisorProtectionKeys: true, protectedSupervisorKey: 1)
+    let amdUnencryptedFormat = ProtectedPageTableFormat.x64(
+      la57: false, page1GiB: false, addressing: amdAddressing,
+      protectedMemoryEncryption: .unencrypted,
+      supervisorProtectionKeys: true, protectedSupervisorKey: 1)
+    let amdBit = UInt64(1) << 46
+
+    // Encryption-domain exactness is not limited to the keyed writable
+    // publication. A read-only inspection leaf with the wrong metadata reads
+    // another memory context rather than the protected bytes.
+    let readOnlyProtected = x64(address: 0x4000_0000)
+    XCTAssertFalse(
+      allowed(
+        readOnlyProtected, .x64, space: .kernel, role: .protectedRecord,
+        format: amdFormat))
+    XCTAssertTrue(
+      allowed(
+        readOnlyProtected | amdBit, .x64, space: .kernel, role: .protectedRecord,
+        format: amdFormat))
+    XCTAssertTrue(
+      allowed(
+        readOnlyProtected | amdBit, .x64, space: .kernel, role: .pageTable,
+        format: amdFormat))
+    XCTAssertTrue(
+      allowed(
+        readOnlyProtected, .x64, space: .kernel, role: .protectedRecord,
+        format: amdUnencryptedFormat))
+    XCTAssertFalse(
+      allowed(
+        readOnlyProtected | amdBit, .x64, space: .kernel, role: .protectedRecord,
+        format: amdUnencryptedFormat))
+
+    // The rule is independent of leaf grain: the protected run may be
+    // published in a keyed large leaf, and a read-only large inspection
+    // mapping names the same protected memory context. A 2 MiB leaf moves
+    // the high PAT selector to bit 12 without changing the encryption bits.
+    let readOnlyLargeProtected = x64(address: 0x4000_0000, large: true)
+    XCTAssertFalse(
+      allowed(
+        readOnlyLargeProtected, .x64, depth: 1, space: .kernel,
+        role: .protectedRecord, format: amdFormat))
+    XCTAssertTrue(
+      allowed(
+        readOnlyLargeProtected | amdBit, .x64, depth: 1, space: .kernel,
+        role: .protectedRecord, format: amdFormat))
+    let keyedLargeProtected = x64(address: 0x4000_0000, writable: true, large: true)
+      | (UInt64(1) << 59) | amdBit
+    XCTAssertTrue(
+      allowed(
+        keyedLargeProtected, .x64, depth: 1, space: .kernel,
+        role: .protectedRecord, format: amdFormat))
+
+    // Intermediate-table entries carry the same encryption-control encoding
+    // because the walker uses it to read the child protected table. A correct
+    // reduced frame number with the wrong memory context is still the wrong
+    // table memory.
+    let userBranch = x64(
+      address: 0x4000_0000, writable: true, user: true, noExecute: false)
+    XCTAssertFalse(
+      allowed(
+        userBranch, .x64, depth: 1, space: .user, role: .pageTable,
+        format: amdFormat))
+    XCTAssertTrue(
+      allowed(
+        userBranch | amdBit, .x64, depth: 1, space: .user, role: .pageTable,
+        format: amdFormat))
+    XCTAssertFalse(
+      allowed(
+        userBranch | amdBit, .x64, depth: 1, space: .user, role: .pageTable,
+        format: amdUnencryptedFormat))
+    let kernelBranch = x64(address: 0x4000_0000, writable: true, noExecute: false)
+    XCTAssertTrue(
+      allowed(
+        kernelBranch | amdBit, .x64, depth: 1, space: .kernel, role: .pageTable,
+        format: amdFormat))
+
+    // Intel KeyIDs are numeric contexts for branches exactly as for leaves:
+    // the owned key matches, another nonzero key does not, and key zero is
+    // the unencrypted context even where KeyID reduction narrows data
+    // addressing.
+    let intelAddressing = try XCTUnwrap(
+      X64PageTableAddressing(hostAddressBits: 48, intelKeyIDBits: 4))
+    let intelKeyFiveFormat = ProtectedPageTableFormat.x64(
+      la57: false, page1GiB: false, addressing: intelAddressing,
+      protectedMemoryEncryption: .intelKeyID(5),
+      supervisorProtectionKeys: true, protectedSupervisorKey: 1)
+    let intelKeyZeroFormat = ProtectedPageTableFormat.x64(
+      la57: false, page1GiB: false, addressing: intelAddressing,
+      protectedMemoryEncryption: .intelKeyID(0),
+      supervisorProtectionKeys: true, protectedSupervisorKey: 1)
+    XCTAssertTrue(
+      allowed(
+        readOnlyProtected | (UInt64(5) << 44), .x64, space: .kernel,
+        role: .protectedRecord, format: intelKeyFiveFormat))
+    XCTAssertFalse(
+      allowed(
+        readOnlyProtected | (UInt64(6) << 44), .x64, space: .kernel,
+        role: .protectedRecord, format: intelKeyFiveFormat))
+    XCTAssertFalse(
+      allowed(
+        readOnlyProtected, .x64, space: .kernel, role: .protectedRecord,
+        format: intelKeyFiveFormat))
+    XCTAssertTrue(
+      allowed(
+        userBranch | (UInt64(5) << 44), .x64, depth: 1, space: .user,
+        role: .pageTable, format: intelKeyFiveFormat))
+    XCTAssertFalse(
+      allowed(
+        userBranch | (UInt64(6) << 44), .x64, depth: 1, space: .user,
+        role: .pageTable, format: intelKeyFiveFormat))
+    XCTAssertTrue(
+      allowed(
+        readOnlyProtected, .x64, space: .kernel, role: .protectedRecord,
+        format: intelKeyZeroFormat))
+    XCTAssertFalse(
+      allowed(
+        readOnlyProtected | (UInt64(5) << 44), .x64, space: .kernel,
+        role: .protectedRecord, format: intelKeyZeroFormat))
+  }
+
   func testAarch64OutputAddressIsNotTruncatedToAnotherFrame() {
     let aligned = arm(address: 0x4000_0000, userAccess: true)
     // Bits [13:12] are not spare bits in the mandatory 16 KiB-granule
@@ -2648,10 +2776,20 @@ final class PageTableEntryValidationTests: XCTestCase {
     }
   }
 
-  func testValidationCostDoesNotGrowWithTheNumberOfEntriesWritten() {
+  func testValidationCostDoesNotGrowWithTheNumberOfEntriesWritten() throws {
     // Repository performance rule: one store's validation is a fixed decode
-    // and one role lookup. Compare the per-entry cost of a small and a large
-    // batch; a per-entry cost that grew with history would show here.
+    // and one role lookup, including a branch's exact protected-memory
+    // encryption comparison. Compare the per-entry cost of a small and a
+    // large mixed leaf/branch batch; a per-entry cost that grew with history
+    // would show here.
+    let addressing = try XCTUnwrap(
+      X64PageTableAddressing(
+        hostAddressBits: 48, amdEncryptedDataAddressBits: 43,
+        amdEncryptionBitPosition: 46))
+    let format = ProtectedPageTableFormat.x64(
+      la57: false, page1GiB: false, addressing: addressing,
+      protectedMemoryEncryption: .amdEncrypted)
+    let encryptionBit = UInt64(1) << 46
     func perEntry(_ count: Int) -> Double {
       var best = UInt64.max
       for _ in 0..<5 {
@@ -2659,10 +2797,19 @@ final class PageTableEntryValidationTests: XCTestCase {
         let start = DispatchTime.now().uptimeNanoseconds
         for index in 0..<count {
           let address = UInt64(index) << 12
+          let branch = index & 15 == 0
+          var word = x64(address: address, writable: true, user: true) | 0x60
+          if branch {
+            word = x64(address: address, writable: true, user: true, noExecute: false)
+              | encryptionBit
+          }
           if pageTableEntryWriteAllowed(
-            x64(address: address, writable: true, user: true) | 0x60,
-            architecture: .x64,
-            depthFromLeaf: 0, space: .user, targetRole: { _, _ in .anonymous })
+            word, architecture: .x64,
+            depthFromLeaf: branch ? 1 : 0, space: .user,
+            targetRole: { physical, _ in
+              ((physical >> 12) & 15) == 0 ? .pageTable : .anonymous
+            },
+            format: format)
           {
             admitted += 1
           }

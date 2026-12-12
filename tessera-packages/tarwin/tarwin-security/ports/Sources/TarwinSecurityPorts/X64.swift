@@ -55,9 +55,10 @@
     }
 
     /// The same ownership in the form protected translation-entry validation
-    /// requires for a keyed protected-memory leaf. Keeping the conversion
-    /// beside the port evidence prevents a composition from pairing one
-    /// encryption domain with the alias and another with the gated writer.
+    /// requires for every protected-storage leaf or branch. Keeping the
+    /// conversion beside the port evidence prevents a composition from
+    /// pairing one encryption domain with the alias and another with the
+    /// gated writer.
     public var validationEvidence: X64ProtectedMemoryEncryptionEvidence {
       switch form {
       case .amd:
