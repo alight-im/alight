@@ -103,7 +103,21 @@ final class ProcessCreationTests: XCTestCase {
     XCTAssertEqual(made.status, 0)
     let child = fixture.child(made.first)
     XCTAssertEqual(made.second, child.pointee.koid)
-    XCTAssertEqual(host.object(made.first, of: fixture.launcher).pointee.kind, TarwinKind.process)
+    let processObject = host.object(made.first, of: fixture.launcher)
+    XCTAssertEqual(processObject.pointee.kind, TarwinKind.process)
+    XCTAssertEqual(processObject.pointee.maximumRights, TarwinObjectRights.processObjectCeiling)
+    let launcherRights = fixture.launcher.pointee.withTable(
+      space: UnsafePointer(host.space), machine: host.machine(0)
+    ) { table, lifecycle -> UInt64? in
+      switch table.reader.pinWithinEpoch(made.first, kind: TarwinKind.process, need: 0) {
+      case .found(let grant):
+        let rights = grant.rights
+        _ = grant.drop { lifecycle.retire($0) }
+        return rights
+      default: return nil
+      }
+    }
+    XCTAssertEqual(launcherRights, TarwinObjectRights.processCreated)
     XCTAssertEqual(
       child.pointee.identity,
       ProcessIdentity(appId: 0xA11, team: 0x7EA, signingSource: 3, developerMode: false, isMain: true))

@@ -33,9 +33,7 @@ final class LaunchTests: XCTestCase {
     /// of the private channel.
     mutating func child() -> (process: UInt64, channel: UInt64, koid: UInt64) {
       let process = launcher.object(
-        TarwinKind.process,
-        rights: TarwinRights.wait | TarwinRights.inspect | TarwinRights.manage
-          | TarwinRights.duplicate | TarwinRights.transfer)
+        TarwinKind.process, rights: TarwinObjectRights.processCreated)
       let channel = launcher.object(TarwinKind.channel)
       return (process.name, channel.name, process.koid)
     }
@@ -102,9 +100,7 @@ final class LaunchTests: XCTestCase {
     XCTAssertEqual(completion.aux, child.koid)
     let process = world.parent.held(completion.result0, TarwinKind.process)!
     XCTAssertEqual(process.koid, child.koid)
-    XCTAssertEqual(
-      process.rights,
-      TarwinRights.wait | TarwinRights.inspect | TarwinRights.manage | TarwinRights.duplicate)
+    XCTAssertEqual(process.rights, TarwinObjectRights.processLaunched)
     XCTAssertNotNil(world.parent.held(completion.result1, TarwinKind.channel))
     // The request is over: its id names nothing.
     XCTAssertEqual(world.launcher.complete(world.resource, request.id, status: 90).code, 20)
