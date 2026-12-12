@@ -32,8 +32,9 @@ import PackageDescription
 // barrier, wait queue, completion, edge wait queue, thread parker and
 // bounded word queue whose kernel-thread identity is the machine binding's,
 // plus scoped bound critical sections of the sleeping mutex, reader-writer
-// lock and counting semaphore whose hidden ownership or exact permit is
-// released across normal or throwing return,
+// lock, counting semaphore and mutex/condition predicate ownership whose
+// hidden ownership or exact permit is released across normal or throwing
+// return,
 // including bound continuous conversion and downgrade scopes whose refused
 // transitions still release their intermediate ownership before the exact
 // evidence returns.

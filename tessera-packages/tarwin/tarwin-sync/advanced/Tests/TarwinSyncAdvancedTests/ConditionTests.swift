@@ -5,6 +5,8 @@ import XCTest
 @testable import TarwinSync
 @testable import TarwinSyncAdvanced
 
+private struct ScopedConditionFailure: Error {}
+
 /// Fixed pinned storage for one mutex/condition pair. The reference object is
 /// only the test's pinning box; the primitives themselves remain noncopyable
 /// fixed-storage values exactly as they are in a kernel composition.
@@ -864,6 +866,596 @@ final class ConditionTests: XCTestCase {
     }
     XCTAssertLessThan(restore, park)
     XCTAssertTrue(fixture.mutex.unlock(thread: 1) == .unlocked)
+  }
+
+  func testScopedConditionAlreadySatisfiedRunsBodyAndReleases() throws {
+    let fixture = try fixture()
+    var machine = ConditionMachine()
+    var predicateSamples = 0
+    var bodyRuns = 0
+
+    let result = fixture.condition.withMutexBlockingUntil(
+      mutex: fixture.mutex,
+      thread: 1,
+      context: 101,
+      precedence: 10,
+      ownerRunning: false,
+      machine: &machine,
+      until: {
+        predicateSamples += 1
+        return true
+      },
+      { () -> Int in
+        bodyRuns += 1
+        XCTAssertEqual(fixture.mutex.currentOwner(), 1)
+        return 42
+      })
+
+    switch result {
+    case .completed(let value, satisfaction: let satisfaction):
+      XCTAssertEqual(value, 42)
+      XCTAssertEqual(satisfaction, .alreadySatisfied)
+    default:
+      XCTFail("scoped condition did not complete")
+    }
+    XCTAssertEqual(predicateSamples, 1)
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(machine.waitParks.count, 0)
+    XCTAssertEqual(fixture.mutex.currentOwner(), 0)
+    XCTAssertEqual(fixture.condition.queuedCount(), 0)
+  }
+
+  func testScopedConditionSignalledSatisfactionRunsBodyAndReleases() throws {
+    final class ReadyState: @unchecked Sendable { var ready = false }
+    let state = ReadyState()
+    let fixture = try fixture()
+    var machine = ConditionMachine()
+    var bodyRuns = 0
+
+    machine.onParkWait = { scheduler, _ in
+      var schedulerCopy = scheduler
+      XCTAssertTrue(fixture.acquire(thread: 2, context: 202, precedence: 20))
+      state.ready = true
+      XCTAssertEqual(
+        fixture.condition.signalBlocking(
+          mutex: fixture.mutex, thread: 2, machine: &schedulerCopy),
+        .woken(1))
+      XCTAssertEqual(fixture.mutex.unlockBlocking(thread: 2, machine: &schedulerCopy), .unlocked)
+      return .woken
+    }
+
+    let result = fixture.condition.withMutexBlockingUntil(
+      mutex: fixture.mutex,
+      thread: 1,
+      context: 101,
+      precedence: 10,
+      ownerRunning: false,
+      machine: &machine,
+      until: { state.ready },
+      { () -> Int in
+        bodyRuns += 1
+        XCTAssertEqual(fixture.mutex.currentOwner(), 1)
+        return 7
+      })
+
+    switch result {
+    case .completed(let value, satisfaction: let satisfaction):
+      XCTAssertEqual(value, 7)
+      XCTAssertEqual(satisfaction, .signalled)
+    default:
+      XCTFail("scoped signalled condition did not complete")
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(machine.waitParks.count, 1)
+    XCTAssertEqual(machine.wakes.count, 1)
+    XCTAssertEqual(fixture.mutex.currentOwner(), 0)
+    XCTAssertEqual(fixture.condition.queuedCount(), 0)
+  }
+
+  func testScopedConditionThrowingBodyStillReleasesMutex() throws {
+    let fixture = try fixture()
+    var machine = ConditionMachine()
+    var bodyRuns = 0
+
+    do {
+      let result = try fixture.condition.withMutexBlockingUntil(
+        mutex: fixture.mutex,
+        thread: 1,
+        context: 101,
+        precedence: 10,
+        ownerRunning: false,
+        machine: &machine,
+        until: { true },
+        { () throws -> Int in
+          bodyRuns += 1
+          XCTAssertEqual(fixture.mutex.currentOwner(), 1)
+          throw ScopedConditionFailure()
+        })
+      _ = consume result
+      XCTFail("throwing scoped condition body returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedConditionFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(fixture.mutex.currentOwner(), 0)
+  }
+
+  func testScopedConditionInitialAcquireTimeoutRunsNeitherPredicateNorBody() throws {
+    let fixture = try fixture()
+    var machine = ConditionMachine()
+    machine.mutexEnds = [.timeout]
+    XCTAssertTrue(fixture.acquire(thread: 2, context: 202, precedence: 20))
+    var predicateSamples = 0
+    var bodyRuns = 0
+
+    let result = fixture.condition.withMutexBlockingUntil(
+      mutex: fixture.mutex,
+      thread: 1,
+      context: 101,
+      precedence: 10,
+      ownerRunning: false,
+      acquireDeadline: 30,
+      machine: &machine,
+      until: {
+        predicateSamples += 1
+        return true
+      },
+      {
+        bodyRuns += 1
+        return 1
+      })
+
+    switch result {
+    case .acquireTimeout:
+      break
+    default:
+      XCTFail("scoped condition did not preserve initial acquisition timeout")
+    }
+    XCTAssertEqual(predicateSamples, 0)
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertEqual(machine.mutexParks.count, 1)
+    XCTAssertEqual(fixture.mutex.currentOwner(), 2)
+    XCTAssertEqual(fixture.mutex.unlock(thread: 2), .unlocked)
+  }
+
+  func testScopedConditionTimeoutReleasesReacquiredMutexWithoutBody() throws {
+    let fixture = try fixture()
+    var machine = ConditionMachine()
+    machine.waitEnds = [.timeout]
+    var bodyRuns = 0
+
+    let result = fixture.condition.withMutexBlockingUntil(
+      mutex: fixture.mutex,
+      thread: 1,
+      context: 101,
+      precedence: 10,
+      ownerRunning: false,
+      deadline: 25,
+      machine: &machine,
+      until: { false },
+      {
+        bodyRuns += 1
+        return 1
+      })
+
+    switch result {
+    case .conditionTimeout:
+      break
+    default:
+      XCTFail("scoped condition did not preserve condition timeout")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertEqual(machine.waitParks.count, 1)
+    XCTAssertEqual(fixture.condition.queuedCount(), 0)
+    XCTAssertEqual(fixture.mutex.currentOwner(), 0)
+  }
+
+  func testScopedConditionCancellationReleasesReacquiredMutexWithoutBody() throws {
+    let fixture = try fixture()
+    var machine = ConditionMachine()
+    machine.waitEnds = [.cancelled]
+    var bodyRuns = 0
+
+    let result = fixture.condition.withMutexBlockingUntil(
+      mutex: fixture.mutex,
+      thread: 1,
+      context: 101,
+      precedence: 10,
+      ownerRunning: false,
+      machine: &machine,
+      until: { false },
+      {
+        bodyRuns += 1
+        return 1
+      })
+
+    switch result {
+    case .conditionCancelled:
+      break
+    default:
+      XCTFail("scoped condition did not preserve condition cancellation")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertEqual(fixture.condition.queuedCount(), 0)
+    XCTAssertEqual(fixture.mutex.currentOwner(), 0)
+  }
+
+  func testScopedConditionFullAdmissionReleasesInitialOwnership() throws {
+    let fixture = try fixture(capacity: 1)
+    var machine = ConditionMachine()
+    acquireFixtureMutex(fixture)
+    guard case .queued(let first) = fixture.condition.prepareForWait(
+      mutex: fixture.mutex, thread: 1, context: 1001)
+    else {
+      return XCTFail("first admission did not queue")
+    }
+    XCTAssertEqual(fixture.mutex.unlock(thread: 1), .unlocked)
+    var bodyRuns = 0
+
+    let result = fixture.condition.withMutexBlockingUntil(
+      mutex: fixture.mutex,
+      thread: 1,
+      context: 101,
+      precedence: 10,
+      ownerRunning: false,
+      machine: &machine,
+      until: { false },
+      {
+        bodyRuns += 1
+        return 1
+      })
+
+    switch result {
+    case .conditionFull:
+      break
+    default:
+      XCTFail("scoped condition did not preserve full admission evidence")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertEqual(machine.waitParks.count, 0)
+    XCTAssertEqual(fixture.mutex.currentOwner(), 0)
+    XCTAssertTrue(fixture.condition.cancel(first))
+    XCTAssertEqual(fixture.condition.queuedCount(), 0)
+  }
+
+  func testScopedConditionReacquireFailurePreservesEvidenceAndRunsNoBody() throws {
+    let fixture = try fixture()
+    var machine = ConditionMachine()
+    machine.mutexEnds = [.timeout]
+    var bodyRuns = 0
+
+    machine.onParkWait = { scheduler, _ in
+      var schedulerCopy = scheduler
+      XCTAssertTrue(fixture.acquire(thread: 2, context: 202, precedence: 20))
+      XCTAssertEqual(
+        fixture.condition.signalBlocking(
+          mutex: fixture.mutex, thread: 2, machine: &schedulerCopy),
+        .woken(1))
+      return .woken
+    }
+
+    let result = fixture.condition.withMutexBlockingUntil(
+      mutex: fixture.mutex,
+      thread: 1,
+      context: 101,
+      precedence: 10,
+      ownerRunning: false,
+      machine: &machine,
+      until: { false },
+      {
+        bodyRuns += 1
+        return 1
+      })
+
+    switch result {
+    case .reacquireFailed(let outcome, let acquisition):
+      XCTAssertEqual(outcome, .signalled)
+      XCTAssertEqual(acquisition, .timeout)
+    default:
+      XCTFail("scoped condition did not preserve reacquisition failure")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertEqual(machine.mutexParks.count, 1)
+    XCTAssertEqual(fixture.mutex.currentOwner(), 2)
+    XCTAssertEqual(fixture.mutex.unlock(thread: 2), .unlocked)
+  }
+
+  func testScopedConditionInterruptMasksExcludePredicateAndBody() throws {
+    let fixture = try fixture()
+    var machine = ConditionMachine()
+    var maskSerial = 0
+    var predicateSamples = 0
+
+    let result = fixture.condition.withMutexBlockingUntilInterrupts(
+      mutex: fixture.mutex,
+      thread: 1,
+      context: 101,
+      precedence: 10,
+      ownerRunning: false,
+      machine: &machine,
+      mask: {
+        maskSerial += 1
+        machine.events.append("mask\(maskSerial)")
+        return UInt64(maskSerial)
+      },
+      restore: { token in machine.events.append("restore\(token)") },
+      until: {
+        predicateSamples += 1
+        machine.events.append("predicate")
+        return true
+      },
+      { () -> Int in
+        machine.events.append("body")
+        XCTAssertEqual(fixture.mutex.currentOwner(), 1)
+        return 5
+      })
+
+    switch result {
+    case .completed(let value, satisfaction: let satisfaction):
+      XCTAssertEqual(value, 5)
+      XCTAssertEqual(satisfaction, .alreadySatisfied)
+    default:
+      XCTFail("interrupt scoped condition did not complete")
+    }
+    XCTAssertEqual(predicateSamples, 1)
+    XCTAssertEqual(
+      machine.events,
+      ["mask1", "restore1", "predicate", "body", "mask2", "restore2"])
+    XCTAssertEqual(fixture.mutex.currentOwner(), 0)
+  }
+
+  /// Initial acquisition cancellation and invalid identity are acquisition
+  /// evidence, not condition evidence. Neither case enters the predicate loop
+  /// or creates hidden ownership that the scoped release must repair.
+  func testScopedConditionInitialAcquireCancelledAndInvalidRunNothing() throws {
+    let fixture = try fixture()
+    var machine = ConditionMachine()
+    machine.mutexEnds = [.cancelled]
+    XCTAssertTrue(fixture.acquire(thread: 2, context: 202, precedence: 20))
+    var predicateSamples = 0
+    var bodyRuns = 0
+
+    let cancelled = fixture.condition.withMutexBlockingUntil(
+      mutex: fixture.mutex,
+      thread: 1,
+      context: 101,
+      precedence: 10,
+      ownerRunning: false,
+      machine: &machine,
+      until: {
+        predicateSamples += 1
+        return true
+      },
+      {
+        bodyRuns += 1
+        return 1
+      })
+    guard case .acquireCancelled = cancelled else {
+      return XCTFail("scoped condition did not preserve acquisition cancellation")
+    }
+
+    let invalid = fixture.condition.withMutexBlockingUntil(
+      mutex: fixture.mutex,
+      thread: 0,
+      context: 101,
+      precedence: 10,
+      ownerRunning: false,
+      machine: &machine,
+      until: {
+        predicateSamples += 1
+        return true
+      },
+      {
+        bodyRuns += 1
+        return 1
+      })
+    guard case .invalid = invalid else {
+      return XCTFail("scoped condition did not preserve invalid acquisition")
+    }
+    XCTAssertEqual(predicateSamples, 0)
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertEqual(fixture.mutex.currentOwner(), 2)
+    XCTAssertEqual(fixture.mutex.unlock(thread: 2), .unlocked)
+  }
+
+  /// Fixed mutex waiter storage can refuse the scope before its hidden
+  /// admission ticket exists. That refusal is acquisition evidence: no
+  /// condition queue slot, predicate sample, body or ownership is created.
+  func testScopedConditionInitialAcquireFullRunsNothing() throws {
+    let fixture = try fixture(capacity: 1)
+    var machine = ConditionMachine()
+    XCTAssertTrue(fixture.acquire(thread: 2, context: 202, precedence: 20))
+    guard case .queued = fixture.mutex.lock(
+      thread: 3, context: 303, precedence: 30, ownerRunning: false)
+    else {
+      return XCTFail("saturating mutex acquisition did not queue")
+    }
+    var predicateSamples = 0
+    var bodyRuns = 0
+
+    let result = fixture.condition.withMutexBlockingUntil(
+      mutex: fixture.mutex,
+      thread: 1,
+      context: 101,
+      precedence: 10,
+      ownerRunning: false,
+      machine: &machine,
+      until: {
+        predicateSamples += 1
+        return true
+      },
+      {
+        bodyRuns += 1
+        return 1
+      })
+
+    guard case .acquireFull = result else {
+      return XCTFail("scoped condition did not preserve acquisition storage refusal")
+    }
+    XCTAssertEqual(predicateSamples, 0)
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertEqual(machine.mutexParks.count, 0)
+    XCTAssertEqual(fixture.condition.queuedCount(), 0)
+    XCTAssertEqual(fixture.mutex.currentOwner(), 2)
+    guard case .handedOff = fixture.mutex.unlock(thread: 2) else {
+      return XCTFail("mutex cleanup did not hand ownership to the saturated waiter")
+    }
+    XCTAssertEqual(fixture.mutex.unlock(thread: 3), .unlocked)
+  }
+
+  /// A full interrupt-safe signalled round keeps every primitive state edge
+  /// masked but drops the mask for scheduler parking, predicate samples and
+  /// the body. The scoped release restores exact balance even though admission,
+  /// queue-before-release, reacquisition and final unlock each use gates.
+  func testScopedConditionInterruptSignalledRoundKeepsMaskOutsideBody() throws {
+    let fixture = try fixture()
+    var machine = ConditionMachine()
+    var maskDepth = 0
+    var maskHighWatermark = 0
+    var ready = false
+
+    machine.onParkWait = { scheduler, _ in
+      XCTAssertEqual(maskDepth, 0)
+      var schedulerCopy = scheduler
+      XCTAssertTrue(fixture.acquire(thread: 2, context: 202, precedence: 20))
+      ready = true
+      XCTAssertEqual(
+        fixture.condition.signalBlocking(
+          mutex: fixture.mutex, thread: 2, machine: &schedulerCopy),
+        .woken(1))
+      XCTAssertEqual(fixture.mutex.unlock(thread: 2), .unlocked)
+      return .woken
+    }
+
+    let result = fixture.condition.withMutexBlockingUntilInterrupts(
+      mutex: fixture.mutex,
+      thread: 1,
+      context: 101,
+      precedence: 10,
+      ownerRunning: false,
+      machine: &machine,
+      mask: {
+        maskDepth += 1
+        maskHighWatermark = max(maskHighWatermark, maskDepth)
+        return UInt64(maskDepth)
+      },
+      restore: { token in
+        XCTAssertEqual(token, UInt64(maskDepth))
+        maskDepth -= 1
+      },
+      until: {
+        XCTAssertEqual(maskDepth, 0)
+        return ready
+      },
+      { () -> Int in
+        XCTAssertEqual(maskDepth, 0)
+        XCTAssertEqual(fixture.mutex.currentOwner(), 1)
+        return 21
+      })
+
+    guard case .completed(let value, satisfaction: let satisfaction) = result else {
+      return XCTFail("signalled interrupt scoped condition did not complete")
+    }
+    XCTAssertEqual(value, 21)
+    XCTAssertEqual(satisfaction, .signalled)
+    XCTAssertEqual(machine.waitParks.count, 1)
+    XCTAssertGreaterThanOrEqual(maskHighWatermark, 1)
+    XCTAssertEqual(maskDepth, 0)
+    XCTAssertEqual(fixture.mutex.currentOwner(), 0)
+    XCTAssertEqual(fixture.condition.queuedCount(), 0)
+  }
+
+  func testScopedConditionParavirtualFormsCompleteAndRelease() throws {
+    let fixture = try fixture()
+    var machine = ConditionMachine()
+    let probe: MutexParavirtualOwnerProbe = { owner in
+      MutexParavirtualOwnerEvidence(cpu: owner, preempted: false)
+    }
+    let yield: MutexParavirtualYield = { _ in }
+
+    let architecturalProbeResult = fixture.condition.withMutexBlockingUntilParavirtual(
+      mutex: fixture.mutex,
+      thread: 1,
+      context: 101,
+      precedence: 10,
+      ownerRunning: false,
+      machine: &machine,
+      paravirtualOwner: probe,
+      until: { true },
+      { 11 })
+    switch architecturalProbeResult {
+    case .completed(let value, satisfaction: let satisfaction):
+      XCTAssertEqual(value, 11)
+      XCTAssertEqual(satisfaction, .alreadySatisfied)
+    default:
+      XCTFail("paravirtual scoped condition did not complete")
+    }
+    XCTAssertEqual(fixture.mutex.currentOwner(), 0)
+
+    let architecturalProbeInterruptResult = fixture.condition
+      .withMutexBlockingUntilParavirtualInterrupts(
+        mutex: fixture.mutex,
+        thread: 1,
+        context: 101,
+        precedence: 10,
+        ownerRunning: false,
+        machine: &machine,
+        mask: { 9 },
+        restore: { token in XCTAssertEqual(token, 9) },
+        paravirtualOwner: probe,
+        until: { true },
+        { 12 })
+    switch architecturalProbeInterruptResult {
+    case .completed(let value, satisfaction: let satisfaction):
+      XCTAssertEqual(value, 12)
+      XCTAssertEqual(satisfaction, .alreadySatisfied)
+    default:
+      XCTFail("interrupt paravirtual scoped condition did not complete")
+    }
+    XCTAssertEqual(fixture.mutex.currentOwner(), 0)
+
+    let yieldResult = fixture.condition.withMutexBlockingUntilParavirtualYield(
+      mutex: fixture.mutex,
+      thread: 1,
+      context: 101,
+      precedence: 10,
+      ownerRunning: false,
+      machine: &machine,
+      paravirtualOwner: probe,
+      yieldToOwner: yield,
+      until: { true },
+      { 13 })
+    switch yieldResult {
+    case .completed(let value, satisfaction: let satisfaction):
+      XCTAssertEqual(value, 13)
+      XCTAssertEqual(satisfaction, .alreadySatisfied)
+    default:
+      XCTFail("yield scoped condition did not complete")
+    }
+    XCTAssertEqual(fixture.mutex.currentOwner(), 0)
+
+    let yieldInterruptResult = fixture.condition
+      .withMutexBlockingUntilParavirtualYieldInterrupts(
+        mutex: fixture.mutex,
+        thread: 1,
+        context: 101,
+        precedence: 10,
+        ownerRunning: false,
+        machine: &machine,
+        mask: { 10 },
+        restore: { token in XCTAssertEqual(token, 10) },
+        paravirtualOwner: probe,
+        yieldToOwner: yield,
+        until: { true },
+        { 14 })
+    switch yieldInterruptResult {
+    case .completed(let value, satisfaction: let satisfaction):
+      XCTAssertEqual(value, 14)
+      XCTAssertEqual(satisfaction, .alreadySatisfied)
+    default:
+      XCTFail("interrupt yield scoped condition did not complete")
+    }
+    XCTAssertEqual(fixture.mutex.currentOwner(), 0)
   }
 
   /// The paravirtual convenience composition adds only bounded per-wait work:

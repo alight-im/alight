@@ -42,6 +42,40 @@ public enum ConditionSignalResult: Equatable, Sendable {
   case invalid
 }
 
+/// How a scoped condition critical section established its predicate.
+/// `.alreadySatisfied` means the first owned sample was true and no condition
+/// wait was committed; `.signalled` means at least one queue-before-release
+/// wait completed and the predicate became true after reacquisition.
+public enum BlockingScopedConditionSatisfaction: Equatable, Sendable {
+  case alreadySatisfied
+  case signalled
+}
+
+/// Result of a scoped mutex/condition predicate critical section.
+/// `.completed` means initial mutex acquisition won, the predicate was
+/// established while owned, the body ran exactly once while still owning the
+/// mutex and that exact ownership was released before the result or error
+/// escaped. Initial acquisition cases run neither predicate nor body. A
+/// decisive condition timeout or cancellation reacquires and then
+/// releases the mutex without running the body, because it is not predicate
+/// satisfaction. `.conditionFull` is admission refusal before the condition
+/// wait releases the mutex; the scope releases the initial ownership before
+/// returning it. `.reacquireFailed` means the condition wait was resolved
+/// exactly once but ownership did not exist afterward, so neither a body nor
+/// a deferred unlock is possible and the nested acquisition evidence is
+/// preserved exactly.
+public enum BlockingScopedConditionResult<R: ~Copyable>: ~Copyable {
+  case completed(R, satisfaction: BlockingScopedConditionSatisfaction)
+  case acquireTimeout
+  case acquireCancelled
+  case acquireFull
+  case invalid
+  case conditionTimeout
+  case conditionCancelled
+  case conditionFull
+  case reacquireFailed(ConditionWaitOutcome, BlockingAcquireEnd)
+}
+
 /// Scheduler boundary for a blocking condition variable. It is the union of
 /// the mutex and wait-queue machine contracts rather than a third scheduler
 /// primitive: mutex ownership handoff, wait readiness, parking and priority
@@ -202,6 +236,165 @@ public struct KernelCondition: ~Copyable {
     restore: (UInt64) -> Void
   ) -> Int {
     queue.queuedCountInterrupts(mask: mask, restore: restore)
+  }
+
+  // Release ownership that a scoped condition composition knows it holds.
+  // A contradiction is impossible without the body or another composition
+  // violating the scope's ownership contract, so it is corruption rather than
+  // evidence the caller can handle as an ordinary result.
+  @_semantics("tarwin.context.any")
+  private borrowing func releaseScopedConditionOwnership<M: ConditionBlockingMachine>(
+    mutex: borrowing KernelMutex,
+    thread: UInt64,
+    pause: () -> Void,
+    machine: inout M
+  ) {
+    switch mutex.unlockBlocking(thread: thread, pause: pause, machine: &machine) {
+    case .unlocked, .handedOff:
+      break
+    case .invalid:
+      preconditionFailure("scoped condition mutex ownership changed inside its critical section")
+    }
+  }
+
+  @_semantics("tarwin.context.any")
+  private borrowing func releaseScopedConditionOwnershipInterrupts<M: ConditionBlockingMachine>(
+    mutex: borrowing KernelMutex,
+    thread: UInt64,
+    pause: () -> Void,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) {
+    switch mutex.unlockBlockingInterrupts(
+      thread: thread, pause: pause, machine: &machine, mask: mask, restore: restore)
+    {
+    case .unlocked, .handedOff:
+      break
+    case .invalid:
+      preconditionFailure("scoped condition mutex ownership changed inside its critical section")
+    }
+  }
+
+  // Run the scoped body while ownership is continuous and release that exact
+  // ownership before either the value or the body's error escapes.
+  @_semantics("tarwin.context.any")
+  private borrowing func finishScopedConditionBody<M: ConditionBlockingMachine, R: ~Copyable>(
+    mutex: borrowing KernelMutex,
+    thread: UInt64,
+    satisfaction: BlockingScopedConditionSatisfaction,
+    pause: () -> Void,
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedConditionResult<R> {
+    defer {
+      releaseScopedConditionOwnership(
+        mutex: mutex, thread: thread, pause: pause, machine: &machine)
+    }
+    return .completed(try body(), satisfaction: satisfaction)
+  }
+
+  @_semantics("tarwin.context.any")
+  private borrowing func finishScopedConditionBodyInterrupts<M: ConditionBlockingMachine, R: ~Copyable>(
+    mutex: borrowing KernelMutex,
+    thread: UInt64,
+    satisfaction: BlockingScopedConditionSatisfaction,
+    pause: () -> Void,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedConditionResult<R> {
+    defer {
+      releaseScopedConditionOwnershipInterrupts(
+        mutex: mutex, thread: thread, pause: pause, machine: &machine,
+        mask: mask, restore: restore)
+    }
+    return .completed(try body(), satisfaction: satisfaction)
+  }
+
+  // Resolve the post-wait ownership state of one scoped predicate section.
+  // Timeout/cancellation completion and admission-full refusal still own the
+  // mutex at this point, so the scope performs the matching release before
+  // returning evidence. Reacquisition failure means no ownership exists and
+  // therefore no hidden release edge is possible.
+  @_semantics("tarwin.context.any")
+  private borrowing func finishScopedConditionWait<M: ConditionBlockingMachine, R: ~Copyable>(
+    _ end: ConditionWaitEnd,
+    mutex: borrowing KernelMutex,
+    thread: UInt64,
+    pause: () -> Void,
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedConditionResult<R> {
+    switch end {
+    case .complete(.alreadySatisfied):
+      return try finishScopedConditionBody(
+        mutex: mutex, thread: thread, satisfaction: .alreadySatisfied,
+        pause: pause, machine: &machine, body)
+    case .complete(.signalled):
+      return try finishScopedConditionBody(
+        mutex: mutex, thread: thread, satisfaction: .signalled,
+        pause: pause, machine: &machine, body)
+    case .complete(.timeout):
+      releaseScopedConditionOwnership(
+        mutex: mutex, thread: thread, pause: pause, machine: &machine)
+      return .conditionTimeout
+    case .complete(.cancelled):
+      releaseScopedConditionOwnership(
+        mutex: mutex, thread: thread, pause: pause, machine: &machine)
+      return .conditionCancelled
+    case .reacquireFailed(let outcome, let acquisition):
+      return .reacquireFailed(outcome, acquisition)
+    case .full:
+      releaseScopedConditionOwnership(
+        mutex: mutex, thread: thread, pause: pause, machine: &machine)
+      return .conditionFull
+    case .invalid:
+      preconditionFailure("scoped condition wait contradicted proven mutex ownership")
+    }
+  }
+
+  @_semantics("tarwin.context.any")
+  private borrowing func finishScopedConditionWaitInterrupts<M: ConditionBlockingMachine, R: ~Copyable>(
+    _ end: ConditionWaitEnd,
+    mutex: borrowing KernelMutex,
+    thread: UInt64,
+    pause: () -> Void,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedConditionResult<R> {
+    switch end {
+    case .complete(.alreadySatisfied):
+      return try finishScopedConditionBodyInterrupts(
+        mutex: mutex, thread: thread, satisfaction: .alreadySatisfied,
+        pause: pause, machine: &machine, mask: mask, restore: restore, body)
+    case .complete(.signalled):
+      return try finishScopedConditionBodyInterrupts(
+        mutex: mutex, thread: thread, satisfaction: .signalled,
+        pause: pause, machine: &machine, mask: mask, restore: restore, body)
+    case .complete(.timeout):
+      releaseScopedConditionOwnershipInterrupts(
+        mutex: mutex, thread: thread, pause: pause, machine: &machine,
+        mask: mask, restore: restore)
+      return .conditionTimeout
+    case .complete(.cancelled):
+      releaseScopedConditionOwnershipInterrupts(
+        mutex: mutex, thread: thread, pause: pause, machine: &machine,
+        mask: mask, restore: restore)
+      return .conditionCancelled
+    case .reacquireFailed(let outcome, let acquisition):
+      return .reacquireFailed(outcome, acquisition)
+    case .full:
+      releaseScopedConditionOwnershipInterrupts(
+        mutex: mutex, thread: thread, pause: pause, machine: &machine,
+        mask: mask, restore: restore)
+      return .conditionFull
+    case .invalid:
+      preconditionFailure("scoped condition wait contradicted proven mutex ownership")
+    }
   }
 
   @_semantics("tarwin.context.any")
@@ -797,6 +990,327 @@ public struct KernelCondition: ~Copyable {
       guard case .complete(.signalled) = step else { return step }
       if predicate() { return .complete(.signalled) }
     }
+  }
+
+  /// Acquire `mutex`, block until `predicate` is true while that ownership is
+  /// held, run `body` inside the same owned critical section and release the
+  /// mutex before the result or error escapes. The composition owns every
+  /// hidden admission ticket: initial-acquisition refusal runs neither the
+  /// predicate nor the body; a decisive condition timeout or cancellation is
+  /// not predicate satisfaction and therefore runs no body even though the
+  /// mutex is reacquired and released; a reacquisition failure preserves the
+  /// exact nested evidence because no ownership remains to release.
+  ///
+  /// The predicate and body are thread-context work serialized by the mutex.
+  /// Neither runs inside a primitive gate or interrupt mask. The body must not
+  /// unlock, reacquire or otherwise mutate this mutex ownership independently:
+  /// contradiction of the proven ownership at the deferred release is primitive
+  /// ownership corruption and traps. A throwing body still releases that exact
+  /// ownership before its error escapes.
+  @_semantics("tarwin.context.any")
+  public borrowing func withMutexBlockingUntil<M: ConditionBlockingMachine, R: ~Copyable>(
+    mutex: borrowing KernelMutex,
+    thread: UInt64,
+    context: UInt64,
+    precedence: UInt32,
+    ownerRunning: Bool,
+    pause: () -> Void = {},
+    queuePause: () -> Void = {},
+    acquireDeadline: UInt64 = .max,
+    deadline: UInt64 = .max,
+    reacquireDeadline: UInt64 = .max,
+    machine: inout M,
+    until predicate: () -> Bool,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedConditionResult<R> {
+    switch mutex.lockBlocking(
+      thread: thread, context: context, precedence: precedence,
+      ownerRunning: ownerRunning, pause: pause, deadline: acquireDeadline,
+      machine: &machine)
+    {
+    case .acquired:
+      break
+    case .timeout:
+      return .acquireTimeout
+    case .cancelled:
+      return .acquireCancelled
+    case .full:
+      return .acquireFull
+    case .invalid:
+      return .invalid
+    }
+
+    let end = waitBlockingUntil(
+      mutex: mutex, thread: thread, context: context,
+      precedence: precedence, ownerRunning: ownerRunning,
+      pause: pause, queuePause: queuePause,
+      deadline: deadline, reacquireDeadline: reacquireDeadline,
+      machine: &machine, until: predicate)
+    return try finishScopedConditionWait(
+      end, mutex: mutex, thread: thread,
+      pause: pause, machine: &machine, body)
+  }
+
+  /// Interrupt-safe form of `withMutexBlockingUntil`. Primitive mutex and
+  /// condition-queue state edges use exactly the underlying interrupt forms;
+  /// scheduler parking, adaptive spinning, predicate evaluation and the body
+  /// remain outside every architecture mask.
+  @_semantics("tarwin.context.any")
+  public borrowing func withMutexBlockingUntilInterrupts<M: ConditionBlockingMachine, R: ~Copyable>(
+    mutex: borrowing KernelMutex,
+    thread: UInt64,
+    context: UInt64,
+    precedence: UInt32,
+    ownerRunning: Bool,
+    pause: () -> Void = {},
+    queuePause: () -> Void = {},
+    acquireDeadline: UInt64 = .max,
+    deadline: UInt64 = .max,
+    reacquireDeadline: UInt64 = .max,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    until predicate: () -> Bool,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedConditionResult<R> {
+    switch mutex.lockBlockingInterrupts(
+      thread: thread, context: context, precedence: precedence,
+      ownerRunning: ownerRunning, pause: pause, deadline: acquireDeadline,
+      machine: &machine, mask: mask, restore: restore)
+    {
+    case .acquired:
+      break
+    case .timeout:
+      return .acquireTimeout
+    case .cancelled:
+      return .acquireCancelled
+    case .full:
+      return .acquireFull
+    case .invalid:
+      return .invalid
+    }
+
+    let end = waitBlockingUntilInterrupts(
+      mutex: mutex, thread: thread, context: context,
+      precedence: precedence, ownerRunning: ownerRunning,
+      pause: pause, queuePause: queuePause,
+      deadline: deadline, reacquireDeadline: reacquireDeadline,
+      machine: &machine, mask: mask, restore: restore,
+      until: predicate)
+    return try finishScopedConditionWaitInterrupts(
+      end, mutex: mutex, thread: thread,
+      pause: pause, machine: &machine, mask: mask, restore: restore, body)
+  }
+
+  /// Scoped condition section whose initial acquisition and every internal
+  /// reacquisition use paravirtual owner steal-time evidence. The probe shapes
+  /// only mutex acquisition exactly as in the underlying composition; once the
+  /// predicate is established the body and deferred release have the ordinary
+  /// scoped ownership pairing.
+  @_semantics("tarwin.context.any")
+  public borrowing func withMutexBlockingUntilParavirtual<M: ConditionBlockingMachine, R: ~Copyable>(
+    mutex: borrowing KernelMutex,
+    thread: UInt64,
+    context: UInt64,
+    precedence: UInt32,
+    ownerRunning: Bool,
+    pause: () -> Void = {},
+    queuePause: () -> Void = {},
+    acquireDeadline: UInt64 = .max,
+    deadline: UInt64 = .max,
+    reacquireDeadline: UInt64 = .max,
+    machine: inout M,
+    paravirtualOwner: MutexParavirtualOwnerProbe,
+    until predicate: () -> Bool,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedConditionResult<R> {
+    switch mutex.lockBlockingParavirtual(
+      thread: thread, context: context, precedence: precedence,
+      ownerRunning: ownerRunning, pause: pause, deadline: acquireDeadline,
+      machine: &machine, paravirtualOwner: paravirtualOwner)
+    {
+    case .acquired:
+      break
+    case .timeout:
+      return .acquireTimeout
+    case .cancelled:
+      return .acquireCancelled
+    case .full:
+      return .acquireFull
+    case .invalid:
+      return .invalid
+    }
+
+    let end = waitBlockingUntilParavirtual(
+      mutex: mutex, thread: thread, context: context,
+      precedence: precedence, ownerRunning: ownerRunning,
+      pause: pause, queuePause: queuePause,
+      deadline: deadline, reacquireDeadline: reacquireDeadline,
+      machine: &machine, paravirtualOwner: paravirtualOwner,
+      until: predicate)
+    return try finishScopedConditionWait(
+      end, mutex: mutex, thread: thread,
+      pause: pause, machine: &machine, body)
+  }
+
+  /// Interrupt-safe form of `withMutexBlockingUntilParavirtual`. Owner
+  /// evidence sampling, adaptive spinning, parking, predicate evaluation and
+  /// the body stay outside the mask; only primitive state edges use the exact
+  /// caller token pair.
+  @_semantics("tarwin.context.any")
+  public borrowing func withMutexBlockingUntilParavirtualInterrupts<M: ConditionBlockingMachine, R: ~Copyable>(
+    mutex: borrowing KernelMutex,
+    thread: UInt64,
+    context: UInt64,
+    precedence: UInt32,
+    ownerRunning: Bool,
+    pause: () -> Void = {},
+    queuePause: () -> Void = {},
+    acquireDeadline: UInt64 = .max,
+    deadline: UInt64 = .max,
+    reacquireDeadline: UInt64 = .max,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    paravirtualOwner: MutexParavirtualOwnerProbe,
+    until predicate: () -> Bool,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedConditionResult<R> {
+    switch mutex.lockBlockingParavirtualInterrupts(
+      thread: thread, context: context, precedence: precedence,
+      ownerRunning: ownerRunning, pause: pause, deadline: acquireDeadline,
+      machine: &machine, mask: mask, restore: restore,
+      paravirtualOwner: paravirtualOwner)
+    {
+    case .acquired:
+      break
+    case .timeout:
+      return .acquireTimeout
+    case .cancelled:
+      return .acquireCancelled
+    case .full:
+      return .acquireFull
+    case .invalid:
+      return .invalid
+    }
+
+    let end = waitBlockingUntilParavirtualInterrupts(
+      mutex: mutex, thread: thread, context: context,
+      precedence: precedence, ownerRunning: ownerRunning,
+      pause: pause, queuePause: queuePause,
+      deadline: deadline, reacquireDeadline: reacquireDeadline,
+      machine: &machine, mask: mask, restore: restore,
+      paravirtualOwner: paravirtualOwner, until: predicate)
+    return try finishScopedConditionWaitInterrupts(
+      end, mutex: mutex, thread: thread,
+      pause: pause, machine: &machine, mask: mask, restore: restore, body)
+  }
+
+  /// Scoped condition section whose mutex acquisitions use directed-yield
+  /// paravirtual evidence. At most one bounded hypercall is issued for each
+  /// contended acquisition exactly as in the underlying composition; the
+  /// condition wait itself remains exact scheduler parking rather than a
+  /// yield loop.
+  @_semantics("tarwin.context.any")
+  public borrowing func withMutexBlockingUntilParavirtualYield<M: ConditionBlockingMachine, R: ~Copyable>(
+    mutex: borrowing KernelMutex,
+    thread: UInt64,
+    context: UInt64,
+    precedence: UInt32,
+    ownerRunning: Bool,
+    pause: () -> Void = {},
+    queuePause: () -> Void = {},
+    acquireDeadline: UInt64 = .max,
+    deadline: UInt64 = .max,
+    reacquireDeadline: UInt64 = .max,
+    machine: inout M,
+    paravirtualOwner: MutexParavirtualOwnerProbe,
+    yieldToOwner: MutexParavirtualYield,
+    until predicate: () -> Bool,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedConditionResult<R> {
+    switch mutex.lockBlockingParavirtualYield(
+      thread: thread, context: context, precedence: precedence,
+      ownerRunning: ownerRunning, pause: pause, deadline: acquireDeadline,
+      machine: &machine, paravirtualOwner: paravirtualOwner,
+      yieldToOwner: yieldToOwner)
+    {
+    case .acquired:
+      break
+    case .timeout:
+      return .acquireTimeout
+    case .cancelled:
+      return .acquireCancelled
+    case .full:
+      return .acquireFull
+    case .invalid:
+      return .invalid
+    }
+
+    let end = waitBlockingUntilParavirtualYield(
+      mutex: mutex, thread: thread, context: context,
+      precedence: precedence, ownerRunning: ownerRunning,
+      pause: pause, queuePause: queuePause,
+      deadline: deadline, reacquireDeadline: reacquireDeadline,
+      machine: &machine, paravirtualOwner: paravirtualOwner,
+      yieldToOwner: yieldToOwner, until: predicate)
+    return try finishScopedConditionWait(
+      end, mutex: mutex, thread: thread,
+      pause: pause, machine: &machine, body)
+  }
+
+  /// Interrupt-safe form of `withMutexBlockingUntilParavirtualYield`. Directed
+  /// yield and relaxation remain before their acquisition gate masks, while
+  /// predicate evaluation, parking and the arbitrary body are never masked.
+  @_semantics("tarwin.context.any")
+  public borrowing func withMutexBlockingUntilParavirtualYieldInterrupts<M: ConditionBlockingMachine, R: ~Copyable>(
+    mutex: borrowing KernelMutex,
+    thread: UInt64,
+    context: UInt64,
+    precedence: UInt32,
+    ownerRunning: Bool,
+    pause: () -> Void = {},
+    queuePause: () -> Void = {},
+    acquireDeadline: UInt64 = .max,
+    deadline: UInt64 = .max,
+    reacquireDeadline: UInt64 = .max,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    paravirtualOwner: MutexParavirtualOwnerProbe,
+    yieldToOwner: MutexParavirtualYield,
+    until predicate: () -> Bool,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedConditionResult<R> {
+    switch mutex.lockBlockingParavirtualYieldInterrupts(
+      thread: thread, context: context, precedence: precedence,
+      ownerRunning: ownerRunning, pause: pause, deadline: acquireDeadline,
+      machine: &machine, mask: mask, restore: restore,
+      paravirtualOwner: paravirtualOwner, yieldToOwner: yieldToOwner)
+    {
+    case .acquired:
+      break
+    case .timeout:
+      return .acquireTimeout
+    case .cancelled:
+      return .acquireCancelled
+    case .full:
+      return .acquireFull
+    case .invalid:
+      return .invalid
+    }
+
+    let end = waitBlockingUntilParavirtualYieldInterrupts(
+      mutex: mutex, thread: thread, context: context,
+      precedence: precedence, ownerRunning: ownerRunning,
+      pause: pause, queuePause: queuePause,
+      deadline: deadline, reacquireDeadline: reacquireDeadline,
+      machine: &machine, mask: mask, restore: restore,
+      paravirtualOwner: paravirtualOwner, yieldToOwner: yieldToOwner,
+      until: predicate)
+    return try finishScopedConditionWaitInterrupts(
+      end, mutex: mutex, thread: thread,
+      pause: pause, machine: &machine, mask: mask, restore: restore, body)
   }
 
   /// Validate that `thread` owns `mutex` and wake the oldest waiter, if one

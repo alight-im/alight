@@ -5,6 +5,8 @@ import TarwinSyncAdvanced
 import TarwinSyncHosted
 import XCTest
 
+private struct GroupOwnerScopedFailure: Error {}
+
 private final class GroupOwnerResultBox<Value>: @unchecked Sendable {
   private let lock = NSLock()
   private var stored: Value?
@@ -291,6 +293,181 @@ final class HostedBlockingGroupOwnerTests: XCTestCase {
     guard case .complete(.signalled)? = finishGroupOwner(waiter) else {
       return XCTFail("bound predicate wait did not complete signalled")
     }
+  }
+
+  /// An unbound scoped condition section refuses before touching either the
+  /// mutex or condition and runs neither predicate nor body.
+  func testScopedConditionUnboundRunsNothingAndDoesNotMutate() throws {
+    let condition = try XCTUnwrap(HostedCondition(capacity: 2))
+    let mutex = try XCTUnwrap(HostedMutex(capacity: 2))
+    let machine = HostedBlockingMachine()
+    var predicateSamples = 0
+    var bodyRuns = 0
+
+    let result: HostedBlockingScopedConditionResult<Int> = condition
+      .withMutexCurrentThreadBlockingUntil(
+        mutex: mutex, context: 1, precedence: 1, ownerRunning: false,
+        machine: machine,
+        until: {
+          predicateSamples += 1
+          return true
+        },
+        {
+          bodyRuns += 1
+          return 1
+        })
+    guard case .unbound = consume result else {
+      return XCTFail("unbound scoped condition was not refused")
+    }
+    XCTAssertEqual(predicateSamples, 0)
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertEqual(condition.condition.queuedCount(), 0)
+    XCTAssertEqual(mutex.mutex.currentOwner(), 0)
+  }
+
+  /// A bound already-satisfied scoped condition keeps the body inside mutex
+  /// ownership and releases exactly that ownership before returning.
+  func testScopedConditionBoundAlreadySatisfiedCompletesAndReleases() throws {
+    let condition = try XCTUnwrap(HostedCondition(capacity: 2))
+    let mutex = try XCTUnwrap(HostedMutex(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+    var bodyRuns = 0
+
+    let result: HostedBlockingScopedConditionResult<Int> = condition
+      .withMutexCurrentThreadBlockingUntil(
+        mutex: mutex, context: 11, precedence: 1, ownerRunning: false,
+        machine: machine,
+        until: { true },
+        { () -> Int in
+          bodyRuns += 1
+          XCTAssertEqual(mutex.mutex.currentOwner(), 1)
+          return 19
+        })
+    guard case .completed(let value, satisfaction: let satisfaction) = consume result else {
+      return XCTFail("bound scoped condition did not complete")
+    }
+    XCTAssertEqual(value, 19)
+    XCTAssertEqual(satisfaction, .alreadySatisfied)
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(mutex.mutex.currentOwner(), 0)
+    XCTAssertEqual(condition.condition.queuedCount(), 0)
+  }
+
+  /// A throwing hosted scoped body cannot strand the hidden mutex ownership:
+  /// the same deferred primitive release runs before the error escapes.
+  func testScopedConditionBoundThrowingBodyReleasesMutex() throws {
+    let condition = try XCTUnwrap(HostedCondition(capacity: 2))
+    let mutex = try XCTUnwrap(HostedMutex(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+    var bodyRuns = 0
+
+    do {
+      let result: HostedBlockingScopedConditionResult<Int> = try condition
+        .withMutexCurrentThreadBlockingUntil(
+          mutex: mutex, context: 11, precedence: 1, ownerRunning: false,
+          machine: machine,
+          until: { true },
+          { () throws -> Int in
+            bodyRuns += 1
+            throw GroupOwnerScopedFailure()
+          })
+      _ = consume result
+      XCTFail("throwing scoped condition body returned normally")
+    } catch {
+      XCTAssertTrue(error is GroupOwnerScopedFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(mutex.mutex.currentOwner(), 0)
+  }
+
+  /// The hosted scoped form uses the bound identity for the whole blocking
+  /// composition: the waiter parks, the bound signaler establishes the
+  /// predicate under the same mutex, and the waiter resumes into its body
+  /// with ownership reacquired before the scoped release.
+  func testScopedConditionBoundSignalCompletesParkedWaiter() throws {
+    let condition = try XCTUnwrap(HostedCondition(capacity: 2))
+    let mutex = try XCTUnwrap(HostedMutex(capacity: 2))
+    let machine = HostedBlockingMachine()
+    let ready = GroupOwnerResultBox<Bool>()
+    ready.store(false)
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    let waiter = runGroupOwnerAsync { () -> Int in
+      XCTAssertTrue(machine.bindCurrentThread(2))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      let result: HostedBlockingScopedConditionResult<Int> = condition
+        .withMutexCurrentThreadBlockingUntil(
+          mutex: mutex, context: 21, precedence: 1, ownerRunning: true,
+          machine: machine,
+          until: { ready.load() == true },
+          { 33 })
+      guard case .completed(let value, satisfaction: let satisfaction) = consume result else {
+        return -1
+      }
+      return satisfaction == .signalled ? value : -2
+    }
+
+    XCTAssertTrue(waitForGroupOwner { machine.isParked(thread: 2) })
+    XCTAssertEqual(
+      mutex.lockCurrentThreadBlocking(
+        context: 11, precedence: 1, ownerRunning: false, machine: machine),
+      .acquired)
+    ready.store(true)
+    XCTAssertEqual(
+      condition.signalCurrentThreadBlocking(mutex: mutex, machine: machine),
+      .woken(1))
+    guard let unlock = mutex.unlockCurrentThreadBlocking(machine: machine) else {
+      return XCTFail("unbound unlock")
+    }
+    switch unlock {
+    case .unlocked, .handedOff: break
+    default: XCTFail("unexpected unlock evidence \(unlock)")
+    }
+
+    XCTAssertEqual(finishGroupOwner(waiter), 33)
+    XCTAssertEqual(mutex.mutex.currentOwner(), 0)
+    XCTAssertEqual(condition.condition.queuedCount(), 0)
+  }
+
+  /// Interrupt-safe hosted scoped forms retain exact mask/restore balance
+  /// across initial acquisition and the deferred release while the predicate
+  /// and body execute outside the architecture mask.
+  func testScopedConditionBoundInterruptFormBalancesMasks() throws {
+    let condition = try XCTUnwrap(HostedCondition(capacity: 2))
+    let mutex = try XCTUnwrap(HostedMutex(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+    var masks = 0
+    var restores = 0
+
+    let result: HostedBlockingScopedConditionResult<Int> = condition
+      .withMutexCurrentThreadBlockingUntilInterrupts(
+        mutex: mutex, context: 11, precedence: 1, ownerRunning: false,
+        machine: machine,
+        mask: {
+          masks += 1
+          return UInt64(masks)
+        },
+        restore: { token in
+          XCTAssertEqual(token, UInt64(masks))
+          restores += 1
+        },
+        until: { true },
+        { 24 })
+    guard case .completed(let value, satisfaction: let satisfaction) = consume result else {
+      return XCTFail("interrupt scoped condition did not complete")
+    }
+    XCTAssertEqual(value, 24)
+    XCTAssertEqual(satisfaction, .alreadySatisfied)
+    XCTAssertEqual(masks, restores)
+    XCTAssertGreaterThanOrEqual(masks, 2)
+    XCTAssertEqual(mutex.mutex.currentOwner(), 0)
   }
 
   /// A phaser arrival through the bound form parks on the exact bound

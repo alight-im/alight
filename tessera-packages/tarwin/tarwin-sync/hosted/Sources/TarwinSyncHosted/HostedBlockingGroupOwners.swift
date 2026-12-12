@@ -1,6 +1,27 @@
 import TarwinSync
 import TarwinSyncAdvanced
 
+/// Result of a scoped current-thread mutex/condition predicate section.
+/// `.completed` means the bound identity acquired the mutex, established the
+/// predicate while owned, ran the body once while still owned and released
+/// the exact ownership before the result or error escaped. The acquisition,
+/// condition and reacquisition cases preserve the primitive
+/// composition's exact evidence; `.unbound` means the calling host thread
+/// owned no machine binding and neither primitive state, predicate nor body
+/// was touched.
+public enum HostedBlockingScopedConditionResult<R: ~Copyable>: ~Copyable {
+  case completed(R, satisfaction: BlockingScopedConditionSatisfaction)
+  case acquireTimeout
+  case acquireCancelled
+  case acquireFull
+  case invalid
+  case conditionTimeout
+  case conditionCancelled
+  case conditionFull
+  case reacquireFailed(ConditionWaitOutcome, BlockingAcquireEnd)
+  case unbound
+}
+
 /// Current-thread blocking forms of the hosted exactly-once cell, condition
 /// variable, phase barrier and work group.
 ///
@@ -262,6 +283,110 @@ extension HostedCondition {
       pause: pause, queuePause: queuePause,
       deadline: deadline, reacquireDeadline: reacquireDeadline,
       machine: &boundary, mask: mask, restore: restore, until: predicate)
+  }
+
+  /// Acquire the associated mutex as the calling thread's bound identity,
+  /// wait until `predicate` holds, run `body` inside that ownership and
+  /// release it across normal or throwing return. The primitive composition's
+  /// hidden initial acquisition, queue-before-release wait, reacquisition and
+  /// deferred release are unchanged; the binding supplies only the exact
+  /// thread identity. `.unbound` runs neither primitive state access,
+  /// predicate nor body.
+  public func withMutexCurrentThreadBlockingUntil<R: ~Copyable>(
+    mutex: HostedMutex,
+    context: UInt64,
+    precedence: UInt32,
+    ownerRunning: Bool,
+    pause: () -> Void = {},
+    queuePause: () -> Void = {},
+    acquireDeadline: UInt64 = .max,
+    deadline: UInt64 = .max,
+    reacquireDeadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    until predicate: () -> Bool,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedConditionResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try condition.withMutexBlockingUntil(
+      mutex: mutex.mutex, thread: thread, context: context,
+      precedence: precedence, ownerRunning: ownerRunning,
+      pause: pause, queuePause: queuePause,
+      acquireDeadline: acquireDeadline, deadline: deadline,
+      reacquireDeadline: reacquireDeadline,
+      machine: &boundary, until: predicate, body)
+    {
+    case .completed(let value, satisfaction: let satisfaction):
+      return .completed(value, satisfaction: satisfaction)
+    case .acquireTimeout:
+      return .acquireTimeout
+    case .acquireCancelled:
+      return .acquireCancelled
+    case .acquireFull:
+      return .acquireFull
+    case .invalid:
+      return .invalid
+    case .conditionTimeout:
+      return .conditionTimeout
+    case .conditionCancelled:
+      return .conditionCancelled
+    case .conditionFull:
+      return .conditionFull
+    case .reacquireFailed(let outcome, let acquisition):
+      return .reacquireFailed(outcome, acquisition)
+    }
+  }
+
+  /// Interrupt-safe form of `withMutexCurrentThreadBlockingUntil`. Primitive
+  /// state edges keep the exact mask/restore pairing of the advanced scoped
+  /// composition; host parking, predicate evaluation and the body are outside
+  /// every architecture mask.
+  public func withMutexCurrentThreadBlockingUntilInterrupts<R: ~Copyable>(
+    mutex: HostedMutex,
+    context: UInt64,
+    precedence: UInt32,
+    ownerRunning: Bool,
+    pause: () -> Void = {},
+    queuePause: () -> Void = {},
+    acquireDeadline: UInt64 = .max,
+    deadline: UInt64 = .max,
+    reacquireDeadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    until predicate: () -> Bool,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedConditionResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try condition.withMutexBlockingUntilInterrupts(
+      mutex: mutex.mutex, thread: thread, context: context,
+      precedence: precedence, ownerRunning: ownerRunning,
+      pause: pause, queuePause: queuePause,
+      acquireDeadline: acquireDeadline, deadline: deadline,
+      reacquireDeadline: reacquireDeadline,
+      machine: &boundary, mask: mask, restore: restore,
+      until: predicate, body)
+    {
+    case .completed(let value, satisfaction: let satisfaction):
+      return .completed(value, satisfaction: satisfaction)
+    case .acquireTimeout:
+      return .acquireTimeout
+    case .acquireCancelled:
+      return .acquireCancelled
+    case .acquireFull:
+      return .acquireFull
+    case .invalid:
+      return .invalid
+    case .conditionTimeout:
+      return .conditionTimeout
+    case .conditionCancelled:
+      return .conditionCancelled
+    case .conditionFull:
+      return .conditionFull
+    case .reacquireFailed(let outcome, let acquisition):
+      return .reacquireFailed(outcome, acquisition)
+    }
   }
 
   /// Mutex-validated signal through the calling thread's machine binding.
