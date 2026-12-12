@@ -31,6 +31,12 @@ private final class LifecycleJobFixture: JobControlContext {
   var memory = [UInt64](repeating: 0, count: 8)
   var fault = false
   var reads = 0
+  var serializedLookups = 0
+  var serializationEvents: [String] = []
+  var serializationDepth = 0
+  /// Fixed stand-in for the parallel job slot and node-to-slot directory entry
+  /// a production task space charges beside the object tree's own registration.
+  var additionalOccupiedJobMemory: UInt64 = 96
   let userRange: Range<UInt64> = 0x4000..<0x4040
 
   init?(denials: UInt32 = 0, limits: JobLimits = lifecycleJobCeiling, memberCapacity: Int = 8) {
@@ -97,7 +103,7 @@ private final class LifecycleJobFixture: JobControlContext {
     return true
   }
 
-  func withJob<R>(
+  private func lookupJob<R>(
     named: UInt64, need: UInt64,
     _ body: (JobKey, inout JobTree, inout HandleTable, (ProcessKey) -> Void) -> R
   ) -> ObjectLookup<R> {
@@ -114,6 +120,41 @@ private final class LifecycleJobFixture: JobControlContext {
       grant.drop { _ in }
       return .value(value)
     }
+  }
+
+  func withJob<R>(
+    named: UInt64, need: UInt64,
+    _ body: (JobKey, inout JobTree, inout HandleTable, (ProcessKey) -> Void) -> R
+  ) -> ObjectLookup<R> {
+    lookupJob(named: named, need: need, body)
+  }
+
+  func withJobAndRealtimeSerialization<R>(
+    named: UInt64, need: UInt64,
+    _ body: (
+      JobKey, inout JobTree, inout HandleTable, (ProcessKey) -> Void,
+      (lock: () -> Void, unlock: () -> Void)
+    ) -> R
+  ) -> ObjectLookup<R> {
+    serializedLookups += 1
+    return lookupJob(named: named, need: need) { key, tree, table, kick in
+      withoutActuallyEscaping(kick) { forwardingKick in
+        body(key, &tree, &table, forwardingKick, (
+          lock: {
+            self.serializationDepth += 1
+            self.serializationEvents.append("lock")
+          },
+          unlock: {
+            self.serializationDepth -= 1
+            self.serializationEvents.append("unlock")
+          }))
+      }
+    }
+  }
+
+  func rootResidentBytes() -> UInt64? {
+    guard let key = tree.key(ofKoid: extra.pointee.koid) else { return nil }
+    return tree.infoValues(key, cpuTime: 0)?.residentBytes
   }
 
   /// Write the 64-byte JobPolicy wire image for the next call.
@@ -151,6 +192,7 @@ final class LifecycleJobControlCallsTests: XCTestCase {
     let fixture = LifecycleJobFixture()!
     var calls = LifecycleJobControlCalls(context: fixture)
     fixture.policy(processes: 2, threads: 4, handles: 16, memory: 0, cpu: 0, qos: 2, flags: 1)
+    let residentBefore = fixture.rootResidentBytes()
 
     let created = fixture.invoke(&calls, TarwinCall.jobCreate, [fixture.rootName, LifecycleJobFixture.policyAddress])
 
@@ -170,6 +212,14 @@ final class LifecycleJobControlCallsTests: XCTestCase {
     XCTAssertEqual(policy.ioRank, lifecycleJobCeiling.ioRank)
     XCTAssertEqual(policy.denials, 1)
     XCTAssertEqual(fixture.reads, 1)
+    XCTAssertEqual(fixture.serializedLookups, 2)
+    XCTAssertEqual(fixture.serializationEvents, ["lock", "unlock"])
+    XCTAssertEqual(fixture.serializationDepth, 0)
+    let objectRegistration = UInt64(MemoryLayout<JobNode>.stride + MemoryLayout<ObjectHeader>.stride)
+    let registrationCharge = objectRegistration + fixture.additionalOccupiedJobMemory
+    XCTAssertEqual(
+      fixture.rootResidentBytes(),
+      residentBefore.map { $0 + registrationCharge })
   }
 
   func testReservedWireBytesAreMalformedBeforeJobMutation() {
@@ -222,6 +272,9 @@ final class LifecycleJobControlCallsTests: XCTestCase {
     guard let key = fixture.childKey(of: created.first) else { return XCTFail() }
 
     fixture.policy(processes: 1, threads: 2, handles: 8, memory: 1 << 20, cpu: 40, qos: 1, flags: 3)
+    fixture.serializationEvents.removeAll()
+    fixture.serializationDepth = 0
+    fixture.serializedLookups = 0
     let replaced = fixture.invoke(&calls, TarwinCall.jobSetPolicy, [created.first, LifecycleJobFixture.policyAddress])
 
     XCTAssertEqual(replaced.status, 0)
@@ -230,6 +283,9 @@ final class LifecycleJobControlCallsTests: XCTestCase {
     XCTAssertEqual(fixture.tree.policy(key)?.cpuShare, 40)
     XCTAssertEqual(fixture.tree.policy(key)?.maxQos, 1)
     XCTAssertEqual(fixture.tree.policy(key)?.denials, 3)
+    XCTAssertEqual(fixture.serializedLookups, 2)
+    XCTAssertEqual(fixture.serializationEvents, ["lock", "unlock"])
+    XCTAssertEqual(fixture.serializationDepth, 0)
   }
 
   func testZeroMaximumProcessesIsAValidStrictCeiling() {
@@ -291,6 +347,49 @@ final class LifecycleJobControlCallsTests: XCTestCase {
     XCTAssertEqual(result.code, 4)
     XCTAssertEqual(fixture.unminted, 1)
     XCTAssertNil(fixture.tree.key(ofKoid: fixture.lastUnmintedKoid))
+  }
+
+  func testParallelJobRegistrationBytesCountAgainstTheOwnerMemoryCeiling() {
+    let objectRegistration = UInt64(MemoryLayout<JobNode>.stride + MemoryLayout<ObjectHeader>.stride)
+    var limits = lifecycleJobCeiling
+    limits.footprint = objectRegistration + 95
+    let fixture = LifecycleJobFixture(limits: limits)!
+    var calls = LifecycleJobControlCalls(context: fixture)
+    fixture.policy(processes: 1, threads: 2, handles: 8)
+    let residentBefore = fixture.rootResidentBytes()
+
+    let refused = fixture.invoke(&calls, TarwinCall.jobCreate, [fixture.rootName, LifecycleJobFixture.policyAddress])
+
+    XCTAssertEqual(refused.code, 33)
+    XCTAssertEqual(fixture.unminted, 1)
+    XCTAssertEqual(fixture.rootResidentBytes(), residentBefore)
+    XCTAssertEqual(fixture.serializationEvents, ["lock", "unlock"])
+    XCTAssertEqual(fixture.serializationDepth, 0)
+  }
+
+  func testHandleInstallationRollbackReleasesParallelJobRegistrationCharge() {
+    let fixture = LifecycleJobFixture()!
+    var calls = LifecycleJobControlCalls(context: fixture)
+    fixture.policy(processes: 1, threads: 2, handles: 8)
+
+    var installed: [UInt64] = []
+    for _ in 0..<3 {
+      let created = fixture.invoke(&calls, TarwinCall.jobCreate, [fixture.rootName, LifecycleJobFixture.policyAddress])
+      XCTAssertEqual(created.status, 0)
+      installed.append(created.first)
+    }
+    XCTAssertEqual(installed.count, 3)
+    let residentBeforeFailure = fixture.rootResidentBytes()
+    fixture.serializationEvents.removeAll()
+    fixture.serializationDepth = 0
+
+    let failed = fixture.invoke(&calls, TarwinCall.jobCreate, [fixture.rootName, LifecycleJobFixture.policyAddress])
+
+    XCTAssertEqual(failed.code, 33)
+    XCTAssertEqual(fixture.unminted, 1)
+    XCTAssertEqual(fixture.rootResidentBytes(), residentBeforeFailure)
+    XCTAssertEqual(fixture.serializationEvents, ["lock", "unlock", "lock", "unlock"])
+    XCTAssertEqual(fixture.serializationDepth, 0)
   }
 
   func testReplacementPreservesExplicitOwnerOnlyRealtimeEvidence() {

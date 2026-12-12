@@ -23,6 +23,14 @@ private enum LifecycleJobControlOutcome {
 /// have no representation in this object tree and therefore no value to
 /// mutate. That translation is deliberately explicit rather than a second
 /// scalar interpretation of the wire.
+///
+/// Job registration and policy storage share the object tree's realtime
+/// accounting rows. Every bounded registration, removal or policy store is
+/// therefore bracketed by the context's realtime serialization rather than
+/// treated as an unsynchronized tree-private write. Creation also passes the
+/// context's exact parallel-registration memory width into the tree so fixed
+/// job-control storage is charged to the owner job once, at the same atomic
+/// admission edge as the object header and job node.
 public struct LifecycleJobControlCalls<C: JobControlContext>: CallProvider {
   public var context: C
 
@@ -163,7 +171,7 @@ public struct LifecycleJobControlCalls<C: JobControlContext>: CallProvider {
     guard words.count == Int(count) else { return Self.error(1) }
 
     var ownerJob: UInt64 = 0
-    switch unsafe context.withJob(named: words[0], need: TarwinRights.manage, { key, _, _, _ in key.id }) {
+    switch unsafe context.withJobAndRealtimeSerialization(named: words[0], need: TarwinRights.manage, { key, _, _, _, _ in key.id }) {
     case .invalidHandle: return Self.error(2)
     case .wrongType: return Self.error(3)
     case .accessDenied: return Self.error(4)
@@ -171,7 +179,7 @@ public struct LifecycleJobControlCalls<C: JobControlContext>: CallProvider {
     }
 
     if number == TarwinCall.jobKill || number == TarwinCall.jobFreeze || number == TarwinCall.jobThaw {
-      switch unsafe context.withJob(named: words[0], need: TarwinRights.manage, { key, tree, _, kick in
+      switch unsafe context.withJobAndRealtimeSerialization(named: words[0], need: TarwinRights.manage, { key, tree, _, kick, _ in
         let transition: JobStateTransition
         switch number {
         case TarwinCall.jobKill:
@@ -194,11 +202,14 @@ public struct LifecycleJobControlCalls<C: JobControlContext>: CallProvider {
 
     guard let request = unsafe decodeRequest(words[1]) else { return Self.error(1) }
     if number == TarwinCall.jobSetPolicy {
-      switch unsafe context.withJob(named: words[0], need: TarwinRights.manage, { key, tree, _, kick in
+      switch unsafe context.withJobAndRealtimeSerialization(named: words[0], need: TarwinRights.manage, { key, tree, _, kick, realtimeSerialization in
         guard let ceiling = tree.policy(key),
           let limits = Self.normalizedLimits(for: request, inheriting: ceiling, creating: false)
         else { return LifecycleJobControlOutcome.loose }
-        guard tree.tighten(key, to: limits) else { return .failed }
+        realtimeSerialization.lock()
+        let tightened = tree.tighten(key, to: limits)
+        realtimeSerialization.unlock()
+        guard tightened else { return .failed }
         if limits != ceiling { tree.visitMembers(of: key) { kick($0) } }
         return .ok
       }) {
@@ -212,16 +223,23 @@ public struct LifecycleJobControlCalls<C: JobControlContext>: CallProvider {
     }
 
     guard let header = unsafe context.mintJob(ownerJob: ownerJob) else { return Self.error(30) }
-    let outcome = unsafe context.withJob(named: words[0], need: TarwinRights.manage) { key, tree, table, _ in
+    let additionalOccupiedBytes = context.additionalOccupiedJobMemory
+    let outcome = unsafe context.withJobAndRealtimeSerialization(named: words[0], need: TarwinRights.manage) { key, tree, table, _, realtimeSerialization in
       guard let ceiling = tree.policy(key),
         let limits = Self.normalizedLimits(for: request, inheriting: ceiling, creating: true)
       else { return LifecycleJobControlOutcome.loose }
-      guard let child = unsafe tree.create(header.pointee, under: key, policy: limits)
-      else { return .noSlots }
+      realtimeSerialization.lock()
+      let createdKey = unsafe tree.create(
+        header.pointee, under: key, policy: limits,
+        additionalOccupiedBytes: additionalOccupiedBytes)
+      realtimeSerialization.unlock()
+      guard let child = createdKey else { return .noSlots }
       switch unsafe table.install(header, rights: TarwinRights.defaultCreated) {
       case .installed(let name): return .installed(name)
       default:
+        realtimeSerialization.lock()
         _ = tree.remove(child)
+        realtimeSerialization.unlock()
         return .noSlots
       }
     }
