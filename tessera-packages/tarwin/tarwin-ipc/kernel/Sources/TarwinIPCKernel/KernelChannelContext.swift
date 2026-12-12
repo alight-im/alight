@@ -159,6 +159,15 @@ func publishChannelSignals<M: CallMachine>(
 }
 
 extension KernelChannelContext: ChannelCreateContext {
+  /// Channel.create at its default queue depth.
+  // Invariant: as the depth-taking form.
+  public mutating func withNewChannel(
+    _ body: (UnsafePointer<ObjectHeader>, UnsafePointer<ObjectHeader>, inout HandleTable) ->
+      CallResult
+  ) -> CallResult {
+    unsafe withNewChannel(depth: .standard, body)
+  }
+
   /// Channel.create: a pooled pair charged to the caller's job. The table
   /// lock is held across `body`, which installs both ends; the creator's
   /// references end after it, so the handles then keep the ends alive and an
@@ -167,11 +176,15 @@ extension KernelChannelContext: ChannelCreateContext {
   // initializers were promised; a fresh slot is the caller's alone until
   // its ends are installed.
   public mutating func withNewChannel(
+    depth: KernelChannelQueueDepth,
     _ body: (UnsafePointer<ObjectHeader>, UnsafePointer<ObjectHeader>, inout HandleTable) ->
       CallResult
   ) -> CallResult {
     let channels = unsafe self.channels
-    guard let slot = unsafe channels.pointee.create(ownerJob: calls.process.pointee.job) else {
+    guard
+      let slot = unsafe channels.pointee.create(
+        ownerJob: calls.process.pointee.job, depth: depth)
+    else {
       return failure(30)
     }
     let ends = unsafe channels.pointee.ends(of: slot)

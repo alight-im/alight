@@ -84,6 +84,14 @@ public struct GICv4VpeIDs {
     return nil
   }
 
+  /// Whether `id` is currently allocated. Registry-style owners use this as
+  /// a preflight so a multi-resource release either starts from coherent
+  /// state or refuses before any bit is cleared.
+  public func isAllocated(_ id: UInt16) -> Bool {
+    guard UInt32(id) < limit else { return false }
+    return (words[Int(id / 64)] & (UInt64(1) << UInt64(id & 63))) != 0
+  }
+
   public mutating func release(_ id: UInt16) -> Bool {
     let bit = UInt64(1) << UInt64(id & 63)
     guard UInt32(id) < limit, words[Int(id / 64)] & bit != 0 else { return false }

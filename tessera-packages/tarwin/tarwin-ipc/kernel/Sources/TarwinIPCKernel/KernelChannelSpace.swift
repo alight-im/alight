@@ -5,6 +5,18 @@ import TarwinIPCChannels
 import TarwinObject
 import TarwinSync
 
+/// The creator-selected depth of a channel queue (Tarwin §32). Storage is
+/// always laid out for the space's maximum depth; a standard channel uses
+/// only its fixed standard prefix, so selection itself is constant-time and
+/// no queue memory is moved or compacted.
+public enum KernelChannelQueueDepth: Equatable, Sendable {
+  /// The default depth: 1,024 messages in a specification-sized space.
+  case standard
+  /// The maximum depth the space was built for: 65,536 messages in a
+  /// specification-sized space.
+  case extended
+}
+
 /// The space's bookkeeping for one channel. The pair and its two object
 /// headers live in the space's parallel slabs at the same index, and the
 /// pair's two queues in fixed regions of the queue slabs.
@@ -71,9 +83,12 @@ public struct KernelChannelSpace: ~Copyable, @unchecked Sendable {
   /// The kernel's object space: handle lookups run in its read epoch.
   public let objects: UnsafePointer<KernelObjectSpace>
   private let koids: UnsafePointer<KoidSource>
-  /// Messages and bytes each direction of a channel can hold.
+  /// The most messages and bytes each direction of a channel can hold.
   public let messages: Int
   public let queueBytes: Int
+  /// Messages each direction of a standard channel can hold. In a
+  /// specification-sized space this is `ChannelQueue.defaultMessages`.
+  public let standardMessages: Int
 
   private let slots: ChannelSlab<ChannelSlot>
   private let headers: ChannelSlab<ObjectHeader>
@@ -119,8 +134,17 @@ public struct KernelChannelSpace: ~Copyable, @unchecked Sendable {
   /// With `accounts` and `queueOwners` (`messages` entries for each queue,
   /// uninitialized), the bytes a process has queued are charged to its
   /// buffer account (Tarwin §13.13); the two are given together.
-  /// Queue storage is touched only for channels in use, so it may be backed
-  /// on demand. The koid source and the object space outlive this space.
+  /// `messages` is the maximum queue depth the storage can form. A standard
+  /// channel uses `standardMessages` of those entries, exactly
+  /// `ChannelQueue.defaultMessages` in a specification-sized composition;
+  /// an extended channel uses all `messages`, exactly
+  /// `ChannelQueue.maxMessages` in one. When the parameter is nil the
+  /// specification default is bounded by the storage, so a smaller fixed
+  /// test or compatibility geometry keeps every channel at `messages`.
+  /// Queue storage is touched only for channels in use and, within one,
+  /// only for the entries its depth exposes, so the unexposed tail may be
+  /// backed on demand. The koid source and the object space outlive this
+  /// space.
   // Invariant: The caller's promise above, taken once. Every slab index
   // written below is inside the count just checked.
   @_semantics("tarwin.context.any")
@@ -130,7 +154,7 @@ public struct KernelChannelSpace: ~Copyable, @unchecked Sendable {
     channelHeaders: UnsafeMutableBufferPointer<ObjectHeader>,
     channelPairs: UnsafeMutableBufferPointer<ChannelPair>,
     channelIndex: UnsafeMutableBufferPointer<Int>,
-    messages: Int, queueBytes: Int,
+    messages: Int, queueBytes: Int, standardMessages: Int? = nil,
     queueLengths: UnsafeMutableBufferPointer<ChannelSize>,
     queueStorage: UnsafeMutableRawBufferPointer,
     queueGrants: UnsafeMutableBufferPointer<ObjectGrant>,
@@ -138,6 +162,9 @@ public struct KernelChannelSpace: ~Copyable, @unchecked Sendable {
     queueOwners: UnsafeMutableBufferPointer<UInt64>? = nil,
     accounts: ChannelBufferAccounts? = nil
   ) {
+    let standardDepth =
+      standardMessages
+      ?? min(ChannelQueue.defaultMessages, messages)
     guard let slots = unsafe ChannelSlab(channelSlots),
       let headers = unsafe ChannelSlab(channelHeaders),
       let pairs = unsafe ChannelSlab(channelPairs), let index = unsafe ChannelSlab(channelIndex),
@@ -145,6 +172,7 @@ public struct KernelChannelSpace: ~Copyable, @unchecked Sendable {
       let bytes = queueStorage.baseAddress,
       (1...ChannelQueue.maxMessages).contains(messages),
       (1...ChannelQueue.maxBytes).contains(queueBytes),
+      (1...messages).contains(standardDepth),
       slots.count <= Int.max / (2 * 64 * messages), slots.count <= Int.max / (2 * queueBytes),
       headers.count == slots.count * 2, pairs.count == slots.count,
       index.count & (index.count - 1) == 0,
@@ -175,6 +203,7 @@ public struct KernelChannelSpace: ~Copyable, @unchecked Sendable {
     unsafe self.koids = koids
     self.messages = messages
     self.queueBytes = queueBytes
+    self.standardMessages = standardDepth
     self.slots = slots
     self.headers = headers
     self.pairs = pairs
@@ -301,24 +330,30 @@ public struct KernelChannelSpace: ~Copyable, @unchecked Sendable {
 
   // Invariant: The regions are the fixed, disjoint parts of the queue slabs
   // that belong to queue `q` (two per slot), inside the counts `init` checked.
+  // Only the first `depth` entries of the maximum-sized length, grant,
+  // transfer and owner regions form this channel's queue. The byte region is
+  // not scaled: the byte quota is a separate dimension of every channel.
   @_semantics("tarwin.context.any")
-  private func queue(_ q: Int) -> ChannelQueue? {
+  private func queue(_ q: Int, depth: Int) -> ChannelQueue? {
     unsafe ChannelQueue(
-      lengths: lengths.region(q * messages, messages),
+      lengths: lengths.region(q * messages, depth),
       bytes: UnsafeMutableRawBufferPointer(start: bytes + q * queueBytes, count: queueBytes),
-      grants: grants.region(q * messages * 64, messages * 64),
-      transfers: transfers?.region(q * messages, messages),
-      owners: owners?.region(q * messages, messages), accounts: accounts)
+      grants: grants.region(q * messages * 64, depth * 64),
+      transfers: transfers?.region(q * messages, depth),
+      owners: owners?.region(q * messages, depth), accounts: accounts)
   }
 
-  /// Take a slot and build its two headers and its pair, or nil when the
-  /// pool is exhausted or koids ran out. The creator owns one reference to
-  /// each header, released by `publish`.
+  /// Take a slot and build its two headers and its pair at the depth its
+  /// creator selected, or nil when the pool is exhausted or koids ran out.
+  /// The creator owns one reference to each header, released by `publish`.
+  /// Depth selection never reshapes storage: the pair's queues are exactly
+  /// the selected prefix (`standardMessages`) or the whole maximum extent
+  /// (`messages`) of the slot's fixed regions.
   // Invariant: The slot was taken from the free chain, so its header, pair
   // and queue storage is this caller's alone until the slot is indexed, and
   // the header addresses given to the pair stay inside the slab.
   @_semantics("tarwin.context.any")
-  public func create(ownerJob: UInt64) -> Int? {
+  public func create(ownerJob: UInt64, depth: KernelChannelQueueDepth = .standard) -> Int? {
     var slot = takeFree()
     if slot == -1 {
       // The pool may only be waiting for readers to leave: one call starts
@@ -341,7 +376,9 @@ public struct KernelChannelSpace: ~Copyable, @unchecked Sendable {
     }
     headers.initialize(slot * 2, to: a)
     headers.initialize(slot * 2 + 1, to: b)
-    guard let toA = queue(slot * 2), let toB = queue(slot * 2 + 1),
+    let queueDepth = depth == .standard ? standardMessages : messages
+    guard let toA = queue(slot * 2, depth: queueDepth),
+      let toB = queue(slot * 2 + 1, depth: queueDepth),
       let pair = unsafe ChannelPair(
         a: UnsafePointer(headers.address(slot * 2)),
         b: UnsafePointer(headers.address(slot * 2 + 1)), toA: toA, toB: toB)

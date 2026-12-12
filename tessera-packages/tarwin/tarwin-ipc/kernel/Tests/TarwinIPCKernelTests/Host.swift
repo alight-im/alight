@@ -105,7 +105,8 @@ final class Host: @unchecked Sendable {
     threads: Int = 8, cpus: Int = 8, userWords: Int = 512, jobs: Int = 4, processes: Int = 8,
     ports portPool: Int = 4, portCapacity: Int = 8, observed: Int = 4,
     timers timerPool: Int = 4, timerShards: Int = 2, timersPerShard: Int? = nil,
-    portOwners: Bool = true, pollCPUs: Int = 0, channelTransfers: Bool = false
+    portOwners: Bool = true, pollCPUs: Int = 0, channelTransfers: Bool = false,
+    channelStandardMessages: Int? = nil
   ) {
     threadCount = threads
     ends = Array(repeating: nil, count: threads)
@@ -169,7 +170,9 @@ final class Host: @unchecked Sendable {
         objects: UnsafePointer(space), koids: UnsafePointer(koids),
         channelSlots: slab(ChannelSlot.self, pool), channelHeaders: slab(ObjectHeader.self, pool * 2),
         channelPairs: slab(ChannelPair.self, pool), channelIndex: slab(Int.self, buckets),
-        messages: messages, queueBytes: queueBytes, queueLengths: lengths, queueStorage: bytes,
+        messages: messages, queueBytes: queueBytes,
+        standardMessages: channelStandardMessages, queueLengths: lengths,
+        queueStorage: bytes,
         queueGrants: slab(ObjectGrant.self, pool * 2 * messages * 64),
         queueTransfers: channelTransfers ? slab(UInt64.self, pool * 2 * messages) : nil,
         queueOwners: slab(UInt64.self, pool * 2 * messages),

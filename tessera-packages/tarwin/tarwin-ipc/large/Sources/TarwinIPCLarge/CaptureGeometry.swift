@@ -3,6 +3,9 @@
 /// one copy-on-write capture at once, so a table sized for the whole channel
 /// space never turns an otherwise writable queue slot into memory-manager
 /// exhaustion merely because smaller captures are still queued elsewhere.
+/// In a depth-selecting space `messagesPerChannel` is the maximum depth
+/// (`KernelChannelSpace.messages`), never the smaller standard prefix:
+/// every channel slot may be created at the extended depth.
 ///
 /// This is arithmetic over the composition's fixed sizing only. It does not
 /// allocate and its cost does not grow with the number of channels.

@@ -144,7 +144,7 @@ public enum LifecycleObjectInformationPublication {
   /// unsupported rather than confusing them with malformed scalar input, an
   /// invalid handle or a user-memory fault; the exact distinctions remain in
   /// the core publication outcome for the owner that observes them.
-  private static func machineOutcome(
+  static func machineOutcome(
     _ outcome: TaskObjectInformationCopyOutcome
   ) -> ObjectInfoOutcome {
     switch outcome {
@@ -156,6 +156,21 @@ public enum LifecycleObjectInformationPublication {
       return .fault
     case .unknownObject, .scratchTooSmall(_, _), .topicMismatch(_, _), .invalidProcessSnapshot,
       .invalidThreadQoS(_), .inconsistentWireRefusal:
+      return .unsupported
+    }
+  }
+
+  /// Project a staging refusal before any user copy exists. `.staged` is not
+  /// a machine outcome by itself; resolution must copy the staged prefix and
+  /// then use the copy-outcome projection above.
+  static func machineOutcome(
+    _ outcome: TaskObjectInformationStageOutcome
+  ) -> ObjectInfoOutcome {
+    switch outcome {
+    case .outputTooSmall(let required):
+      return .bufferTooSmall(required)
+    case .unknownObject, .scratchTooSmall(_, _), .topicMismatch(_, _), .invalidProcessSnapshot,
+      .invalidThreadQoS(_), .inconsistentWireRefusal, .staged(_):
       return .unsupported
     }
   }

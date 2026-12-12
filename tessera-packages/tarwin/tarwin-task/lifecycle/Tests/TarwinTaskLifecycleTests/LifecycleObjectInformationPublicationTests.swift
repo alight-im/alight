@@ -1,5 +1,6 @@
 import TarwinObject
 import TarwinObjectCalls
+import TarwinSyscall
 import TarwinTaskCore
 import XCTest
 
@@ -195,6 +196,93 @@ private func publicationRequest(
   else { return nil }
   guard case .valid(let request) = scalar.taskRequest() else { return nil }
   return request
+}
+
+/// Test backing that models the production ownership boundary without
+/// involving a scheduler or handle table. The active counters are semantic
+/// instrumentation: a user copy must never observe process or job owner
+/// serialization still held, even though this single-threaded test does not
+/// use a real lock object.
+private final class ResolutionBacking: LifecycleTaskExecutionBacking {
+  let lifecyclePointer: UnsafeMutablePointer<ProcessExecutionLifecycle>
+  let jobsPointer: UnsafeMutablePointer<JobTable>
+  var processEntries = 0
+  var processExits = 0
+  var jobEntries = 0
+  var jobExits = 0
+  var activeProcessLookups = 0
+  var activeJobLookups = 0
+
+  init(
+    lifecycle: UnsafeMutablePointer<ProcessExecutionLifecycle>,
+    jobs: UnsafeMutablePointer<JobTable>
+  ) {
+    lifecyclePointer = lifecycle
+    jobsPointer = jobs
+  }
+
+  var activeOwnerCriticalSections: Int { activeProcessLookups + activeJobLookups }
+
+  func withProcessLifecycle<R>(
+    owner: UInt32,
+    _ body: (borrowing ProcessExecutionLifecycle) -> R
+  ) -> R? {
+    guard owner == 7 || owner == 8 else { return nil }
+    processEntries += 1
+    activeProcessLookups += 1
+    defer {
+      activeProcessLookups -= 1
+      processExits += 1
+    }
+    return body(lifecyclePointer.pointee)
+  }
+
+  func withJobTable<R>(
+    _ body: (borrowing JobTable) -> R
+  ) -> R {
+    jobEntries += 1
+    activeJobLookups += 1
+    defer {
+      activeJobLookups -= 1
+      jobExits += 1
+    }
+    return body(jobsPointer.pointee)
+  }
+}
+
+/// User-copy test primitive backed by ordinary host memory at the same fake
+/// user range as the canonical request. It records whether a copy overlapped
+/// owner serialization; the architectural unprivileged-access behavior being
+/// modeled is only the complete fault-recoverable byte copy.
+private final class ResolutionCopyPrimitive: UserCopyPrimitive {
+  let base: UInt64
+  var memory: [UInt8]
+  let backing: ResolutionBacking
+  var failStores = false
+  var storeCalls = 0
+  var copiedWhileOwnerActive = false
+
+  init(base: UInt64, byteCount: Int, backing: ResolutionBacking) {
+    self.base = base
+    memory = [UInt8](repeating: 0, count: byteCount)
+    self.backing = backing
+  }
+
+  func loadUserByte(from address: UInt64) -> UInt8? { nil }
+  func storeUserByte(_ value: UInt8, to address: UInt64) -> Bool { false }
+  func loadUserBytes(from address: UInt64, into destination: UnsafeMutableRawBufferPointer) -> Bool {
+    false
+  }
+
+  func storeUserBytes(_ source: UnsafeRawBufferPointer, to address: UInt64) -> Bool {
+    storeCalls += 1
+    if backing.activeOwnerCriticalSections != 0 { copiedWhileOwnerActive = true }
+    guard !failStores, address >= base else { return false }
+    let start = Int(address - base)
+    guard start <= memory.count, source.count <= memory.count - start else { return false }
+    for (offset, byte) in source.enumerated() { memory[start + offset] = byte }
+    return true
+  }
 }
 
 final class LifecycleObjectInformationPublicationTests: XCTestCase {
@@ -564,6 +652,178 @@ final class LifecycleObjectInformationPublicationTests: XCTestCase {
       guard case .unsupported = outcome else {
         XCTFail("expected unsupported outcome, got \(outcome)")
         return
+      }
+    }
+  }
+
+  func testResolutionCopiesCanonicalRecordsAfterOwnerSerializationIsReleased() throws {
+    try withPublicationObjectEvidence { lifecycle, jobs, processObject, threadObject, jobObject, foreignProcess in
+      guard let processRequest = publicationRequest(topic: .process, capacity: 96),
+        let shortProcessRequest = publicationRequest(topic: .process, capacity: 95),
+        let threadRequest = publicationRequest(topic: .thread, capacity: 48),
+        let jobRequest = publicationRequest(topic: .job, capacity: 48)
+      else {
+        XCTFail("request construction failed")
+        return
+      }
+
+      var associationStorage = [TaskExecutionObjectAssociationSlot](
+        repeating: TaskExecutionObjectAssociationSlot(), count: 4)
+      associationStorage.withUnsafeMutableBufferPointer { associationBuffer in
+        var directory = TaskExecutionObjectDirectory(storage: associationBuffer)
+        XCTAssertEqual(
+          directory.associateProcess(objectKoid: processObject.pointee.koid, owner: 7),
+          .associated)
+        XCTAssertEqual(
+          directory.associateThread(
+            objectKoid: threadObject.pointee.koid,
+            ownerProcessKoid: processObject.pointee.koid),
+          .associated)
+
+        withUnsafeMutablePointer(to: &lifecycle) { lifecyclePointer in
+          withUnsafeMutablePointer(to: &jobs) { jobsPointer in
+            let backing = ResolutionBacking(lifecycle: lifecyclePointer, jobs: jobsPointer)
+            let primitive = ResolutionCopyPrimitive(
+              base: 0x2000, byteCount: 256, backing: backing)
+            let userRange: Range<UInt64> = 0x1000..<0x3000
+
+            let shortOutcome = LifecycleTaskObjectInformationResolution.objectInfo(
+              directory: directory,
+              backing: backing,
+              copy: primitive,
+              userRange: userRange,
+              object: processObject,
+              request: shortProcessRequest)
+            guard case .bufferTooSmall(let shortRequired) = shortOutcome else {
+              XCTFail("short output did not produce the sizing answer")
+              return
+            }
+            XCTAssertEqual(shortRequired, 96)
+            XCTAssertEqual(backing.processEntries, 0)
+            XCTAssertEqual(primitive.storeCalls, 0)
+
+            let foreignOutcome = LifecycleTaskObjectInformationResolution.objectInfo(
+              directory: directory,
+              backing: backing,
+              copy: primitive,
+              userRange: userRange,
+              object: foreignProcess,
+              request: processRequest)
+            guard case .unsupported = foreignOutcome else {
+              XCTFail("unassociated process object resolved")
+              return
+            }
+            XCTAssertEqual(backing.processEntries, 0)
+            XCTAssertEqual(primitive.storeCalls, 0)
+
+            XCTAssertEqual(
+              directory.associateProcess(objectKoid: foreignProcess.pointee.koid, owner: 8),
+              .associated)
+
+            let processOutcome = LifecycleTaskObjectInformationResolution.objectInfo(
+              directory: directory,
+              backing: backing,
+              copy: primitive,
+              userRange: userRange,
+              object: processObject,
+              request: processRequest)
+            guard case .written(let processBytes) = processOutcome else {
+              XCTFail("expected process write, got \(processOutcome)")
+              return
+            }
+            XCTAssertEqual(processBytes, 96)
+            var expectedProcess = [UInt8](repeating: 0, count: 96)
+            expectedProcess.withUnsafeMutableBytes { raw in
+              XCTAssertEqual(ProcessInformationWire.write(lifecycle.information, into: raw), .written)
+            }
+            XCTAssertEqual(Array(primitive.memory[..<96]), expectedProcess)
+
+            let threadOutcome = LifecycleTaskObjectInformationResolution.objectInfo(
+              directory: directory,
+              backing: backing,
+              copy: primitive,
+              userRange: userRange,
+              object: threadObject,
+              request: threadRequest)
+            guard case .written(let threadBytes) = threadOutcome,
+              let threadInformation = lifecycle.threadInformation(of: lifecycle.mainThread)
+            else {
+              XCTFail("expected thread write, got \(threadOutcome)")
+              return
+            }
+            XCTAssertEqual(threadBytes, 48)
+            var expectedThread = [UInt8](repeating: 0, count: 48)
+            expectedThread.withUnsafeMutableBytes { raw in
+              XCTAssertEqual(ThreadInformationWire.write(threadInformation, into: raw), .written)
+            }
+            XCTAssertEqual(Array(primitive.memory[..<48]), expectedThread)
+
+            let jobOutcome = LifecycleTaskObjectInformationResolution.objectInfo(
+              directory: directory,
+              backing: backing,
+              copy: primitive,
+              userRange: userRange,
+              object: jobObject,
+              request: jobRequest)
+            guard case .written(let jobBytes) = jobOutcome else {
+              XCTFail("expected job write, got \(jobOutcome)")
+              return
+            }
+            XCTAssertEqual(jobBytes, 48)
+            var expectedJob = [UInt8](repeating: 0, count: 48)
+            expectedJob.withUnsafeMutableBytes { raw in
+              XCTAssertEqual(jobs.writeInformation(of: jobObject.pointee.koid, into: raw), .written)
+            }
+            XCTAssertEqual(Array(primitive.memory[..<48]), expectedJob)
+
+            XCTAssertEqual(backing.processEntries, 2)
+            XCTAssertEqual(backing.processExits, 2)
+            XCTAssertEqual(backing.jobEntries, 1)
+            XCTAssertEqual(backing.jobExits, 1)
+            XCTAssertEqual(primitive.storeCalls, 3)
+            XCTAssertFalse(primitive.copiedWhileOwnerActive)
+
+            XCTAssertEqual(
+              directory.dissociateThread(
+                objectKoid: threadObject.pointee.koid,
+                ownerProcessKoid: processObject.pointee.koid),
+              .removed)
+            XCTAssertEqual(
+              directory.associateThread(
+                objectKoid: threadObject.pointee.koid,
+                ownerProcessKoid: foreignProcess.pointee.koid),
+              .associated)
+            let mismatchedThreadOutcome = LifecycleTaskObjectInformationResolution.objectInfo(
+              directory: directory,
+              backing: backing,
+              copy: primitive,
+              userRange: userRange,
+              object: threadObject,
+              request: threadRequest)
+            guard case .unsupported = mismatchedThreadOutcome else {
+              XCTFail("thread resolved through the wrong process lifecycle")
+              return
+            }
+            XCTAssertEqual(backing.processEntries, 3)
+            XCTAssertEqual(backing.processExits, 3)
+            XCTAssertEqual(primitive.storeCalls, 3)
+
+            primitive.failStores = true
+            let faultOutcome = LifecycleTaskObjectInformationResolution.objectInfo(
+              directory: directory,
+              backing: backing,
+              copy: primitive,
+              userRange: userRange,
+              object: processObject,
+              request: processRequest)
+            guard case .fault = faultOutcome else {
+              XCTFail("expected user-copy fault, got \(faultOutcome)")
+              return
+            }
+            XCTAssertEqual(backing.processEntries, backing.processExits)
+            XCTAssertFalse(primitive.copiedWhileOwnerActive)
+          }
+        }
       }
     }
   }

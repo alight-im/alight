@@ -34,7 +34,11 @@ pools whose storage the composition pins at boot: `KernelChannelSpace`,
 (`KernelChannelContext`, `KernelPortContext`, `KernelServiceContext`). A close
 that releases other objects is carried out in bounded steps outside the
 releasing locks, and a destroyed object's storage is reused only after the
-object space's read epoch. `KernelRingPortContext` and
+object space's read epoch. `KernelChannelSpace` forms a standard channel over
+the fixed 1,024-entry prefix of its maximum-depth queue storage and an
+extended channel over the whole 65,536-entry depth a specification-sized
+composition pins, so creator-selected depth is an exact creation-time
+property rather than a resize or a scan. `KernelRingPortContext` and
 `KernelRingChannelWork` run channel write/read records of a submission ring
 to completion in the completion ring, `KernelRingPolling` composes the
 dedicated-CPU polling grants of section 10.5 with exact revocation, and

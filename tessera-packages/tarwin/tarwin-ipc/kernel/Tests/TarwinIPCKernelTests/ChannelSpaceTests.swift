@@ -67,6 +67,29 @@ struct Kernel {
     return (made.first, made.second)
   }
 
+  /// A pair whose creator explicitly chose its queue depth. This uses the
+  /// kernel context's depth-taking creation edge directly; the system-call
+  /// provider's zero-argument form above is the standard-depth edge.
+  mutating func createPair(
+    depth: KernelChannelQueueDepth, file: StaticString = #filePath, line: UInt = #line
+  ) -> (UInt64, UInt64) {
+    let made = channels.withNewChannel(depth: depth) { a, b, table in
+      guard table.freeCount >= 2 else { return CallResult(status: syscallStatus(33, 1)) }
+      switch table.install(a, rights: a.pointee.maximumRights) {
+      case .installed(let first):
+        switch table.install(b, rights: b.pointee.maximumRights) {
+        case .installed(let second): return CallResult(first: first, second: second)
+        default:
+          _ = table.close(first) { _ in }
+          return CallResult(status: syscallStatus(23, 1))
+        }
+      default: return CallResult(status: syscallStatus(23, 1))
+      }
+    }
+    XCTAssertEqual(made.status, 0, file: file, line: line)
+    return (made.first, made.second)
+  }
+
   mutating func send(_ channel: UInt64, _ bytes: [UInt8], handles names: [UInt64] = []) -> CallResult {
     let memory = UnsafeMutableRawPointer(host.words)
     for (index, byte) in bytes.enumerated() {
@@ -157,6 +180,64 @@ final class ChannelSpaceTests: XCTestCase {
     XCTAssertEqual(kernel.send(a, [3]).status, 0)
     XCTAssertEqual(kernel.take(b).bytes, [2])
     XCTAssertEqual(kernel.take(b).bytes, [3])
+  }
+
+  /// Tarwin §32: a channel creator selects the standard or extended queue
+  /// depth. Selection uses a fixed prefix of the slot's maximum-depth queue
+  /// storage, so a slot reused after either form carries exactly the depth its
+  /// new creator selected.
+  func testCreatorSelectedQueueDepths() {
+    let host = Host(
+      channels: 2, messages: 4, queueBytes: 64, channelStandardMessages: 2)
+    var kernel = Kernel(host, host.process(handles: 16))
+
+    let (standardA, standardB) = kernel.createPair()
+    XCTAssertEqual(kernel.send(standardA, [1]).status, 0)
+    XCTAssertEqual(kernel.send(standardA, [2]).status, 0)
+    XCTAssertEqual(kernel.send(standardA, [3]).status, status(24))
+    XCTAssertEqual(kernel.take(standardB).bytes, [1])
+    XCTAssertEqual(kernel.take(standardB).bytes, [2])
+    kernel.close(standardA)
+    kernel.close(standardB)
+    kernel.reclaimAll()
+
+    let (extendedA, extendedB) = kernel.createPair(depth: .extended)
+    for byte in 1...4 {
+      XCTAssertEqual(kernel.send(extendedA, [UInt8(byte)]).status, 0)
+    }
+    XCTAssertEqual(kernel.send(extendedA, [5]).status, status(24))
+    for byte in 1...4 {
+      XCTAssertEqual(kernel.take(extendedB).bytes, [UInt8(byte)])
+    }
+    kernel.close(extendedA)
+    kernel.close(extendedB)
+    kernel.reclaimAll()
+
+    let (reusedA, reusedB) = kernel.createPair()
+    XCTAssertEqual(kernel.send(reusedA, [1]).status, 0)
+    XCTAssertEqual(kernel.send(reusedA, [2]).status, 0)
+    XCTAssertEqual(kernel.send(reusedA, [3]).status, status(24))
+    kernel.close(reusedA)
+    kernel.close(reusedB)
+    kernel.reclaimAll()
+  }
+
+  /// In a specification-sized space the zero-argument creation form is the
+  /// section 32 default without the composition passing test geometry: the
+  /// queue admits exactly 1,024 messages before backpressure. The extended
+  /// depth remains the creator-selected form covered above.
+  func testSpecificationSizedCreationDefaultsTo1024Messages() {
+    let host = Host(
+      channels: 1, messages: ChannelQueue.maxMessages, queueBytes: 4096)
+    var kernel = Kernel(host, host.process(handles: 16))
+    let (a, b) = kernel.createPair()
+    for byte in 0..<1024 {
+      XCTAssertEqual(kernel.send(a, [UInt8(truncatingIfNeeded: byte)]).status, 0)
+    }
+    XCTAssertEqual(kernel.send(a, [0]).status, status(24))
+    kernel.close(a)
+    kernel.close(b)
+    kernel.reclaimAll()
   }
 
   /// Tarwin §9.6: closing the last handle to one end asserts `PEER_CLOSED`

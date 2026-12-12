@@ -1016,8 +1016,8 @@ final class VtdPageRequestServiceTests: XCTestCase {
 
     let batch = service.drain(
       unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
-    ) { _, address, _ in
-      pages.append(address)
+    ) { request in
+      pages.append(request.address)
       return true
     }
 

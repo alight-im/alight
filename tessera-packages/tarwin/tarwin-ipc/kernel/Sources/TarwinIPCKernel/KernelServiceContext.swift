@@ -1310,10 +1310,21 @@ extension KernelServiceContext: ChannelCreateContext {
     _ body: (UnsafePointer<ObjectHeader>, UnsafePointer<ObjectHeader>, inout HandleTable) ->
       CallResult
   ) -> CallResult {
+    unsafe withNewChannel(depth: .standard, body)
+  }
+
+  /// Channel.create through the service composition at the creator-selected
+  /// queue depth, with the service context's exact close settlement.
+  // Invariant: as `KernelChannelContext.withNewChannel(depth:_:)`.
+  public mutating func withNewChannel(
+    depth: KernelChannelQueueDepth,
+    _ body: (UnsafePointer<ObjectHeader>, UnsafePointer<ObjectHeader>, inout HandleTable) ->
+      CallResult
+  ) -> CallResult {
     var plain = self.plain
     // Invariant: `plain` is this context's own copy of the channel
     // machinery, exclusively held here.
-    let result = unsafe plain.withNewChannel(body)
+    let result = unsafe plain.withNewChannel(depth: depth, body)
     writeBackPlain(plain)
     settle()
     return result
@@ -1379,8 +1390,19 @@ extension KernelServiceContext {
     _ body: (UnsafePointer<ObjectHeader>, UnsafePointer<ObjectHeader>, inout HandleTable) ->
       CallResult
   ) -> CallResult {
+    unsafe withNewChannelDeferringSettlement(depth: .standard, body)
+  }
+
+  /// `withNewChannel(depth:_:)`, leaving pending close settlement to the
+  /// caller.
+  // Invariant: exactly that operation except that close work is deferred.
+  mutating func withNewChannelDeferringSettlement(
+    depth: KernelChannelQueueDepth,
+    _ body: (UnsafePointer<ObjectHeader>, UnsafePointer<ObjectHeader>, inout HandleTable) ->
+      CallResult
+  ) -> CallResult {
     var plain = self.plain
-    let result = unsafe plain.withNewChannel(body)
+    let result = unsafe plain.withNewChannel(depth: depth, body)
     writeBackPlain(plain)
     return result
   }
@@ -1453,7 +1475,18 @@ extension KernelDeferredSettlementServiceContext: ChannelCreateContext {
     _ body: (UnsafePointer<ObjectHeader>, UnsafePointer<ObjectHeader>, inout HandleTable) ->
       CallResult
   ) -> CallResult {
-    unsafe service.withNewChannelDeferringSettlement(body)
+    unsafe service.withNewChannelDeferringSettlement(depth: .standard, body)
+  }
+
+  /// Channel.create at the creator-selected queue depth, with close
+  /// settlement still deferred to this wrapper's explicit settlement edge.
+  // Invariant: as `withNewChannelDeferringSettlement(depth:_:)`.
+  public mutating func withNewChannel(
+    depth: KernelChannelQueueDepth,
+    _ body: (UnsafePointer<ObjectHeader>, UnsafePointer<ObjectHeader>, inout HandleTable) ->
+      CallResult
+  ) -> CallResult {
+    unsafe service.withNewChannelDeferringSettlement(depth: depth, body)
   }
 }
 

@@ -184,11 +184,12 @@ final class ServiceWorld {
 
   init(
     cpus: Int = 1, channels: Int = 8, bindings: Int = 8, queued: Int = 8,
-    userWords: Int = 8 * 512, queueBytes: Int = 1024, channelTransfers: Bool = false
+    userWords: Int = 8 * 512, queueBytes: Int = 1024, channelTransfers: Bool = false,
+    channelStandardMessages: Int? = nil
   ) {
     host = Host(
       channels: channels, messages: 4, queueBytes: queueBytes, userWords: userWords,
-      channelTransfers: channelTransfers)
+      channelTransfers: channelTransfers, channelStandardMessages: channelStandardMessages)
     rig = ServiceRig(host: host, cpus: cpus, bindings: bindings, queued: queued)
     client = host.process(handles: 16)
     server = host.process(handles: 16)
@@ -265,6 +266,54 @@ final class ServiceContextTests: XCTestCase {
   private let server = 0
   private let client = 1
   private let other = 2
+
+  /// Channel creation through the complete service context carries the
+  /// creator-selected depth into the same channel objects the byte-call
+  /// providers then use, including the context's exact settlement edge.
+  func testCreatorSelectedQueueDepthThroughServiceContext() {
+    let world = ServiceWorld(channels: 2, channelStandardMessages: 2)
+    var context = Services(
+      calls: world.host.context(world.client, thread: 7),
+      services: UnsafePointer(world.rig.services), areas: world.rig.areas,
+      memory: Memory(host: world.host),
+      transfers: ValueAccountingTransfers(host: world.host))
+
+    func installBoth(
+      _ a: UnsafePointer<ObjectHeader>, _ b: UnsafePointer<ObjectHeader>,
+      _ table: inout HandleTable
+    ) -> CallResult {
+      guard table.freeCount >= 2 else { return CallResult(status: syscallStatus(33, 1)) }
+      switch table.install(a, rights: a.pointee.maximumRights) {
+      case .installed(let first):
+        switch table.install(b, rights: b.pointee.maximumRights) {
+        case .installed(let second): return CallResult(first: first, second: second)
+        default:
+          _ = table.close(first) { _ in }
+          return CallResult(status: syscallStatus(23, 1))
+        }
+      default: return CallResult(status: syscallStatus(23, 1))
+      }
+    }
+
+    let standard = context.withNewChannel(installBoth)
+    XCTAssertEqual(standard.status, 0)
+    var thread = ServiceThread(world.rig, world.client, slot: client)
+    XCTAssertEqual(thread.write(standard.first, [1]), 0)
+    XCTAssertEqual(thread.write(standard.first, [2]), 0)
+    XCTAssertEqual(thread.write(standard.first, [3]), status(24))
+
+    var deferred = KernelDeferredSettlementServiceContext(service: context)
+    let extended = deferred.withNewChannel(depth: .extended, installBoth)
+    XCTAssertEqual(extended.status, 0)
+    XCTAssertEqual(deferred.settleDeferredChannelCloses(), 0)
+    for byte in 1...4 {
+      XCTAssertEqual(thread.write(extended.first, [UInt8(byte)]), 0)
+    }
+    XCTAssertEqual(thread.write(extended.first, [5]), status(24))
+    for byte in 1...4 {
+      XCTAssertEqual(thread.take(extended.second).bytes, [UInt8(byte)])
+    }
+  }
 
   func testACallRunsAParkedReceiverOnTheCallersContextAndTheReplySwitchesBack() {
     let world = ServiceWorld()

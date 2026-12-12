@@ -236,6 +236,8 @@ let package = Package(
       path: "tests/ObjectFuzzTests"),
     .testTarget(name: "PackagingFuzzTests", dependencies: ["FuzzCore", "PackagingFuzz"],
       path: "tests/PackagingFuzzTests"),
+    .testTarget(name: "PackagingPlanningFuzzTests", dependencies: ["FuzzCore", "PackagingFuzz"],
+      path: "tests/PackagingPlanningFuzzTests"),
     .testTarget(name: "IpcFuzzTests", dependencies: ["FuzzCore", "IpcFuzz"],
       path: "tests/IpcFuzzTests"),
     .testTarget(name: "SyncFuzzTests", dependencies: ["FuzzCore", "SyncFuzz"],
