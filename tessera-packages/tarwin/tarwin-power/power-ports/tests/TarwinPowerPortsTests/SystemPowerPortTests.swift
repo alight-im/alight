@@ -976,6 +976,45 @@ final class SystemPowerPortTests: XCTestCase {
     XCTAssertEqual(preparation.gpeEnableBytesWritten, 2)
   }
 
+  func testWakeCauseReadbackCombinesPM1DecodeAndGPEScan() throws {
+    let pm1 = try XCTUnwrap(
+      X64ACPIPM1EventBlocks(pm1aPort: 0x1004, pm1bPort: 0x1008, byteLength: 4))
+    let gpe0 = try XCTUnwrap(
+      X64ACPICPEBlock(access: .port(0xafe0, accessBytes: 1), byteLength: 4))
+    let gpes = try XCTUnwrap(X64ACPICPEBlocks(gpe0: gpe0, gpe1: nil, gpe1Base: 0))
+    // PM1a carries the RTC bit, PM1b the wake bit; the logical answer is
+    // their OR. GPE byte zero has event 1 pending and enabled.
+    let readPM1: (X64ACPILegacyControlAccess, UInt8) -> UInt16? = { access, offset in
+      guard case .port(let port, _) = access, offset == 0 else { return nil }
+      return port == 0x1004 ? x64acpiPM1RTCStatusBit : x64acpiPM1WakeStatusBit
+    }
+    let readGPE: (X64ACPILegacyControlAccess, UInt8) -> UInt8? = { _, offset in
+      switch offset {
+      case 0: return 0x02
+      case 2: return 0x02
+      case 1: return 0x00
+      case 3: return 0xff
+      default: return nil
+      }
+    }
+    var events: [UInt16] = []
+    let readback = x64ReadACPIWakeCauses(
+      pm1: pm1, gpes: gpes, readPM1: readPM1, readGPE: readGPE
+    ) { events.append($0) }
+    let cause = try XCTUnwrap(readback.pm1Cause)
+    XCTAssertTrue(cause.wake)
+    XCTAssertTrue(cause.rtcAlarm)
+    XCTAssertFalse(cause.powerButton)
+    XCTAssertEqual(readback.gpeScanGaps, 0)
+    XCTAssertEqual(events, [1])
+    // An unreadable PM1 partition is no cause at all, never zero evidence.
+    let unreadable = x64ReadACPIWakeCauses(
+      pm1: pm1, gpes: nil, readPM1: { _, _ in nil }, readGPE: readGPE
+    ) { events.append($0) }
+    XCTAssertNil(unreadable.pm1Cause)
+    XCTAssertEqual(unreadable.gpeScanGaps, 0)
+  }
+
   func testSleepWakePreparationWithoutGPEBlocksTouchesOnlyPM1() throws {
     let pm1 = try XCTUnwrap(
       X64ACPIPM1EventBlocks(pm1aPort: 0x1004, pm1bPort: nil, byteLength: 4))
@@ -999,5 +1038,114 @@ final class SystemPowerPortTests: XCTestCase {
     XCTAssertEqual(preparation.pm1EnableWritten, 0)
     XCTAssertEqual(preparation.gpeStatusBytesCleared, 0)
     XCTAssertEqual(preparation.gpeEnableBytesWritten, 0)
+  }
+
+  func testLegacySleepEntryWriteUsesTheExactTerminalSequence() throws {
+    let entry = try XCTUnwrap(
+      X64ACPILegacySleepEntry(
+        pm1aPort: 0x1004, pm1bPort: 0x1008, controlLength: 4,
+        sleepTypeA: 3, sleepTypeB: 4))
+    var writes: [(UInt16, UInt16)] = []
+    let written = x64WriteACPILegacySleepEntry(
+      entry,
+      read: { access in
+        guard case .port(let port, _) = access else { return nil }
+        // PM1a carries an implemented unrelated bit; PM1b carries another.
+        return port == 0x1004 ? 0x0001 : 0x0010
+      },
+      write: { access, value in
+        guard case .port(let port, _) = access else { return }
+        writes.append((port, value))
+      })
+    XCTAssertTrue(written)
+    XCTAssertEqual(writes.count, 2)
+    // PM1a is written first with its own sleep type, PM1b second with its
+    // own; both preserve the ORed unrelated implemented bits and set
+    // SLP_EN with the type at bit ten.
+    XCTAssertEqual(writes[0].0, 0x1004)
+    XCTAssertEqual(writes[0].1, 0x0011 | (3 << 10) | 0x2000)
+    XCTAssertEqual(writes[1].0, 0x1008)
+    XCTAssertEqual(writes[1].1, 0x0011 | (4 << 10) | 0x2000)
+  }
+
+  func testLegacySleepEntryRefusesBeforeEffectWhenTheReadFails() throws {
+    let entry = try XCTUnwrap(
+      X64ACPILegacySleepEntry(
+        pm1aPort: 0x1004, pm1bPort: 0x1008, controlLength: 4,
+        sleepTypeA: 3, sleepTypeB: 3))
+    var writes = 0
+    // PM1a reads but the described PM1b partition does not: no write may
+    // reach either block.
+    let written = x64WriteACPILegacySleepEntry(
+      entry,
+      read: { access in
+        guard case .port(let port, _) = access else { return nil }
+        return port == 0x1004 ? 0 : nil
+      },
+      write: { _, _ in writes += 1 })
+    XCTAssertFalse(written)
+    XCTAssertEqual(writes, 0)
+    // A failed PM1a read refuses before effect as well.
+    let unreadable = x64WriteACPILegacySleepEntry(
+      entry, read: { _ in nil }, write: { _, _ in writes += 1 })
+    XCTAssertFalse(unreadable)
+    XCTAssertEqual(writes, 0)
+  }
+
+  func testHardwareReducedSleepEntryValidation() throws {
+    let control = try XCTUnwrap(
+      X64ACPISleepControlRegister(space: 1, bitWidth: 8, bitOffset: 0, address: 0x2000))
+    let status = try XCTUnwrap(
+      X64ACPISleepControlRegister(space: 1, bitWidth: 8, bitOffset: 0, address: 0x2001))
+    let pair = try XCTUnwrap(
+      X64ACPIHardwareReducedSleepRegisters(control: control, status: status))
+    XCTAssertNotNil(X64ACPIHardwareReducedSleepEntry(registers: pair, sleepType: 0))
+    XCTAssertNotNil(X64ACPIHardwareReducedSleepEntry(registers: pair, sleepType: 7))
+    // A type above the three-bit field is malformed and refused at
+    // construction, never at the point of no return.
+    XCTAssertNil(X64ACPIHardwareReducedSleepEntry(registers: pair, sleepType: 8))
+    XCTAssertNil(X64ACPIHardwareReducedSleepEntry(registers: pair, sleepType: .max))
+  }
+
+  func testHardwareReducedSleepEntryWritesTheExactControlByte() throws {
+    let control = try XCTUnwrap(
+      X64ACPISleepControlRegister(space: 1, bitWidth: 8, bitOffset: 0, address: 0x2000))
+    let status = try XCTUnwrap(
+      X64ACPISleepControlRegister(space: 1, bitWidth: 8, bitOffset: 0, address: 0x2001))
+    let pair = try XCTUnwrap(
+      X64ACPIHardwareReducedSleepRegisters(control: control, status: status))
+    let entry = try XCTUnwrap(X64ACPIHardwareReducedSleepEntry(registers: pair, sleepType: 5))
+    var writes: [(X64ACPISleepControlAddressSpace, UInt64, UInt8)] = []
+    let byte = x64WriteACPIHardwareReducedSleepEntry(entry) { space, address, value in
+      writes.append((space, address, value))
+    }
+    XCTAssertEqual(writes.count, 1)
+    XCTAssertEqual(writes[0].0, .systemIO)
+    XCTAssertEqual(writes[0].1, 0x2000)
+    XCTAssertEqual(writes[0].2, 5 << 2 | 0x20)
+    XCTAssertEqual(byte, writes[0].2)
+    // The write goes to the control half exactly, never the status half.
+    XCTAssertNotEqual(writes[0].1, 0x2001)
+  }
+
+  func testSleepOutcomeClassificationIsExactPerBit() {
+    // Legacy: only the wake bit answers the question; every cause bit is
+    // evidence of which event, never whether the machine slept.
+    XCTAssertEqual(x64ACPILegacySleepOutcome(status: nil), .noEvidence)
+    XCTAssertEqual(x64ACPILegacySleepOutcome(status: x64acpiPM1WakeStatusBit), .slept)
+    XCTAssertEqual(
+      x64ACPILegacySleepOutcome(
+        status: x64acpiPM1WakeStatusBit | x64acpiPM1RTCStatusBit), .slept)
+    XCTAssertEqual(x64ACPILegacySleepOutcome(status: 0), .notSlept)
+    XCTAssertEqual(
+      x64ACPILegacySleepOutcome(
+        status: x64acpiPM1RTCStatusBit | x64acpiPM1PowerButtonStatusBit
+          | x64acpiPM1PCIExpressWakeStatusBit), .notSlept)
+    // Hardware-reduced: bit seven of the status byte is the whole fixed
+    // vocabulary; reserved bits never answer either way.
+    XCTAssertEqual(x64ACPIHardwareReducedSleepOutcome(status: nil), .noEvidence)
+    XCTAssertEqual(x64ACPIHardwareReducedSleepOutcome(status: 0x80), .slept)
+    XCTAssertEqual(x64ACPIHardwareReducedSleepOutcome(status: 0x00), .notSlept)
+    XCTAssertEqual(x64ACPIHardwareReducedSleepOutcome(status: 0x7f), .notSlept)
   }
 }

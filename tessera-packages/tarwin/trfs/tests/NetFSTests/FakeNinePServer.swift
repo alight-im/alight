@@ -4,7 +4,7 @@ import TarwinNetFS
 /// peer in tests. It parses real wire frames on `writeAll` and queues real
 /// wire reply frames for `readAll`; nothing in the volume implementation is
 /// stubbed or bypassed.
-private enum FakeFailure: Error { case bad, badFid, notFound, exists, notEmpty, unsupported }
+private enum FakeFailure: Error { case bad, badFid, notFound, noData, exists, notEmpty, unsupported }
 
 final class FakeNinePServerTransport: NinePByteTransport {
   final class Node {
@@ -27,12 +27,12 @@ final class FakeNinePServerTransport: NinePByteTransport {
     }
   }
 
-  /// An xattr fid produced by Txattrwalk: `name` empty is the list
-  /// pseudo-attribute, anything else one named attribute value.
-  private var xattrReadFids: [UInt32: (node: Node, name: [UInt8])] = [:]
+  /// An xattr fid produced by Txattrwalk, holding the exact value snapshot
+  /// materialized when the walk answered its size.
+  private var xattrReadFids: [UInt32: (name: [UInt8], bytes: [UInt8])] = [:]
   /// An xattr write stream opened by Txattrcreate. The server applies the
   /// attribute at clunk only when exactly the declared bytes arrived.
-  private var xattrWriteFids: [UInt32: (node: Node, name: [UInt8], size: UInt64, data: [UInt8])] = [:]
+  private var xattrWriteFids: [UInt32: (node: Node, name: [UInt8], size: UInt64, flags: UInt32, data: [UInt8])] = [:]
 
   private var output: [UInt8] = []
   private var fids: [UInt32: Node] = [:]
@@ -59,6 +59,15 @@ final class FakeNinePServerTransport: NinePByteTransport {
   var failingWalkNames: Set<[UInt8]> = []
   private(set) var wstatSeen = 0
   private(set) var renameatSeen = 0
+  /// The exact flags word of every Tunlinkat received. Real peers do not
+  /// treat this word as a Boolean: directory removal is Linux AT_REMOVEDIR
+  /// (0x200) and every other object removal is zero.
+  private(set) var unlinkatFlags: [UInt32] = []
+  /// Exact listxattr pseudo-values this peer has put on the wire.
+  private(set) var xattrListPayloads: [[UInt8]] = []
+  /// Test-only wire damage: replace the final NUL of a nonempty xattr list,
+  /// preserving length while making its last name unterminated.
+  var corruptXattrListTerminator = false
   var fidCount: Int { fids.count }
 
   func writeAll(_ bytes: [UInt8]) -> Bool {
@@ -76,6 +85,7 @@ final class FakeNinePServerTransport: NinePByteTransport {
         case .bad: message = Array("bad".utf8)
         case .badFid: message = Array("bad fid".utf8)
         case .notFound: message = Array("not found".utf8)
+        case .noData: message = Array("no data".utf8)
         case .exists: message = Array("file exists".utf8)
         case .notEmpty: message = Array("not empty".utf8)
         case .unsupported: message = Array("unsupported".utf8)
@@ -85,6 +95,7 @@ final class FakeNinePServerTransport: NinePByteTransport {
           let errno: UInt32
           switch failure {
           case .notFound: errno = NinePL.enoent
+          case .noData: errno = NinePL.enodata
           case .exists: errno = NinePL.eexist
           case .notEmpty: errno = NinePL.enotempty
           case .unsupported: errno = NinePL.enotsup
@@ -108,6 +119,10 @@ final class FakeNinePServerTransport: NinePByteTransport {
     let result = Array(output.prefix(count))
     output.removeFirst(count)
     return result
+  }
+
+  private func validXattrName(_ name: [UInt8]) -> Bool {
+    !name.isEmpty && name.count <= 255 && !name.contains(0)
   }
 
   private func u16(_ bytes: [UInt8], _ at: Int) -> UInt16 { NinePWire.readU16(bytes, at) }
@@ -260,15 +275,12 @@ final class FakeNinePServerTransport: NinePByteTransport {
       let offset = u64(payload, 4)
       let count = Int(u32(payload, 12))
       if let xattr = xattrReadFids[readFid] {
-        // Xattr fids are read without being opened. An empty name is the
-        // list pseudo-attribute: packed 9P strings of every name.
-        let value: [UInt8]
+        // Xattr fids are read without being opened and carry the snapshot
+        // materialized by xattrwalk, never a live second lookup.
+        var value = xattr.bytes
         if xattr.name.isEmpty {
-          value = xattr.node.xattrs.keys.sorted { $0.lexicographicallyPrecedes($1) }
-            .flatMap { NinePWire.u16(UInt16($0.count)) + $0 }
-        } else {
-          guard let stored = xattr.node.xattrs[xattr.name] else { throw FakeFailure.notFound }
-          value = stored
+          if corruptXattrListTerminator, !value.isEmpty { value[value.count - 1] = 1 }
+          xattrListPayloads.append(value)
         }
         let bytes = offset <= UInt64(value.count)
           ? Array(value.dropFirst(Int(offset)).prefix(count)) : []
@@ -395,16 +407,17 @@ final class FakeNinePServerTransport: NinePByteTransport {
       let sourceFid = u32(payload, 0), newfid = u32(payload, 4)
       guard let node = fids[sourceFid] else { throw FakeFailure.badFid }
       let (name, end) = try text(payload, 8)
-      guard end == payload.count else { throw FakeFailure.bad }
-      let size: UInt64
+      guard end == payload.count, name.isEmpty || validXattrName(name) else { throw FakeFailure.bad }
+      let value: [UInt8]
       if name.isEmpty {
-        size = UInt64(node.xattrs.keys.reduce(0) { $0 + $1.count + 2 })
+        for xattrName in node.xattrs.keys where !validXattrName(xattrName) { throw FakeFailure.bad }
+        value = node.xattrs.keys.sorted { $0.lexicographicallyPrecedes($1) }.flatMap { $0 + [0] }
       } else {
-        guard let value = node.xattrs[name] else { throw FakeFailure.notFound }
-        size = UInt64(value.count)
+        guard let stored = node.xattrs[name] else { throw FakeFailure.noData }
+        value = stored
       }
-      xattrReadFids[newfid] = (node, name)
-      return (.rXattrWalk, NinePWire.u64(size))
+      xattrReadFids[newfid] = (name, value)
+      return (.rXattrWalk, NinePWire.u64(UInt64(value.count)))
     case .tXattrCreate:
       // fid[4] name[s] size[8] flags[4]: the fid becomes a staged write
       // stream applied at clunk only when exactly size bytes arrived.
@@ -412,8 +425,16 @@ final class FakeNinePServerTransport: NinePByteTransport {
       let fid = u32(payload, 0)
       guard let node = fids[fid] else { throw FakeFailure.badFid }
       let (name, afterName) = try text(payload, 4)
-      guard payload.count == afterName + 12 else { throw FakeFailure.bad }
-      xattrWriteFids[fid] = (node, name, u64(payload, afterName), [])
+      guard payload.count == afterName + 12, validXattrName(name) else { throw FakeFailure.bad }
+      guard !openFids.contains(fid), xattrReadFids[fid] == nil, xattrWriteFids[fid] == nil,
+        u64(payload, afterName) <= NinePL.xattrSizeMax
+      else { throw FakeFailure.bad }
+      let flags = u32(payload, afterName + 8)
+      guard flags & ~(NinePL.xattrCreateOnly | NinePL.xattrReplaceOnly) == 0,
+        flags & (NinePL.xattrCreateOnly | NinePL.xattrReplaceOnly)
+          != (NinePL.xattrCreateOnly | NinePL.xattrReplaceOnly)
+      else { throw FakeFailure.bad }
+      xattrWriteFids[fid] = (node, name, u64(payload, afterName), flags, [])
       return (.rXattrCreate, [])
     case .tReaddir:
       guard payload.count == 16, let node = fids[u32(payload, 0)], node.directory,
@@ -445,6 +466,11 @@ final class FakeNinePServerTransport: NinePByteTransport {
       let (name, end) = try text(payload, 4)
       guard end + 4 == payload.count, let parent = fids[parentFid], let child = parent.children[name]
       else { throw FakeFailure.badFid }
+      let flags = u32(payload, end)
+      unlinkatFlags.append(flags)
+      guard flags & ~NinePL.unlinkAtDirectory == 0,
+        (flags == NinePL.unlinkAtDirectory) == child.directory
+      else { throw FakeFailure.bad }
       if !child.children.isEmpty { throw FakeFailure.notEmpty }
       parent.children.removeValue(forKey: name)
       if let index = parent.order.firstIndex(of: name) { parent.order.remove(at: index) }
@@ -454,9 +480,18 @@ final class FakeNinePServerTransport: NinePByteTransport {
       clunksSeen += 1
       let fid = u32(payload, 0)
       if let stream = xattrWriteFids.removeValue(forKey: fid) {
-        // Exactly the declared byte count commits the attribute; a short or
-        // abandoned stream discards it, so a partial value is never visible.
-        if UInt64(stream.data.count) == stream.size {
+        // Exactly the declared byte count commits the attribute. The clunk
+        // carries the operation result, so a partial stream is an error,
+        // not a silent no-op. A zero-length stream is the dialect's remove.
+        guard UInt64(stream.data.count) == stream.size else { throw FakeFailure.bad }
+        if stream.size == 0 {
+          guard stream.node.xattrs.removeValue(forKey: stream.name) != nil else {
+            throw FakeFailure.noData
+          }
+        } else {
+          let exists = stream.node.xattrs[stream.name] != nil
+          if stream.flags & NinePL.xattrCreateOnly != 0, exists { throw FakeFailure.exists }
+          if stream.flags & NinePL.xattrReplaceOnly != 0, !exists { throw FakeFailure.noData }
           stream.node.xattrs[stream.name] = stream.data
         }
       }

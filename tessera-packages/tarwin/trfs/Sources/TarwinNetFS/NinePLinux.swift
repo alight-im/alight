@@ -67,11 +67,21 @@ public enum NinePL {
   /// They are protocol constants, not values read from the hosting kernel.
   public static let openTruncate: UInt32 = 0o1000
   public static let openAppend: UInt32 = 0o2000
+  /// Linux `AT_REMOVEDIR` as it appears in a 9P2000.L `Tunlinkat` flags
+  /// word. Like the open bits this is a wire constant: it is not the host
+  /// platform's incidental `AT_REMOVEDIR` value.
+  public static let unlinkAtDirectory: UInt32 = 0x200
+  /// Linux xattrcreate authority bits as they appear on the wire.
+  public static let xattrCreateOnly: UInt32 = 1
+  public static let xattrReplaceOnly: UInt32 = 2
+  /// QEMU/Linux's xattr value ceiling in bytes on the 9P2000.L wire.
+  public static let xattrSizeMax: UInt64 = 65_536
   /// Linux errno values needed to preserve truthful A.5 statuses. These are
   /// protocol constants of 9P2000.L, not host platform errno values.
   public static let eperm: UInt32 = 1
   public static let enoent: UInt32 = 2
   public static let eio: UInt32 = 5
+  public static let e2big: UInt32 = 7
   public static let enotdir: UInt32 = 20
   public static let enospc: UInt32 = 28
   public static let eexist: UInt32 = 17
@@ -159,12 +169,12 @@ extension NinePClient {
     _ = try rpc(.tRenameat, payload: payload, expect: .rRenameat)
   }
 
-  /// Removes `name` beneath `directory`; nonzero flags are the server's
-  /// directory-removal flag, so this client passes zero for files and links
-  /// and one for directories.
+  /// Removes `name` beneath `directory`. The flags word is Linux's exact
+  /// unlinkat authority: zero for a file or link and `AT_REMOVEDIR` for a
+  /// directory, never a boolean approximation.
   public func unlinkat(from directory: UInt32, name: [UInt8], directoryTarget: Bool) throws {
     let payload = NinePWire.u32(directory) + (try NinePWire.string(name))
-      + NinePWire.u32(directoryTarget ? 1 : 0)
+      + NinePWire.u32(directoryTarget ? NinePL.unlinkAtDirectory : 0)
     _ = try rpc(.tUnlinkat, payload: payload, expect: .rUnlinkat)
   }
 

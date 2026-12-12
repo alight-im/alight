@@ -164,6 +164,7 @@ private func admitMachineSecurityBoot(
   protectionKeyControl: UnsafeMutablePointer<KernelAtomicUInt64>? = nil,
   revocationPages: Int = 0,
   trustRoots: Int = 0,
+  pageTableFormat: ProtectedPageTableFormat? = nil,
   bootRevocations: UnsafeRawBufferPointer? = nil,
   bootResources: UnsafeBufferPointer<ProtectedBootResource>? = nil,
   bootTrustRoots: UnsafeBufferPointer<ProtectedBootTrustRoot>? = nil
@@ -202,6 +203,7 @@ private func admitMachineSecurityBoot(
         writers: writerStorage,
         revocationPageCount: revocationPages,
         trustRootCapacity: trustRoots,
+        pageTableFormat: pageTableFormat,
         protectionKeyBitmap: activationBitmap,
         protectionKeyControl: activationControl,
         bootRevocations: bootRevocations,
@@ -313,6 +315,36 @@ final class MachineSecurityBootTests: XCTestCase {
     let bootRefused = machineBootWasRefused(consume boot)
     XCTAssertFalse(bootRefused)
     backing.deinitializeControlMemory()
+  }
+
+  /// Translation-format evidence is immutable boot evidence and must belong
+  /// to the architecture being admitted; another architecture's optional
+  /// encoding rules are never installed on this machine.
+  func testPageTableFormatEvidenceMustMatchBootArchitecture() throws {
+    do {
+      let format = ProtectedPageTableFormat.aarch64(lpa2: true, permissionIndirection: false)
+      let backing = MachineSecurityBootBacking()
+      let port = machineBootPort()
+      guard
+        let boot = admitMachineSecurityBoot(
+          backing: backing, port: port, pageTableFormat: format)
+      else { return XCTFail("matching machine format evidence was refused") }
+      XCTAssertEqual(boot.protectedData.pageTableFormat, format)
+      let bootRefused = machineBootWasRefused(consume boot)
+      XCTAssertFalse(bootRefused)
+      backing.deinitializeControlMemory()
+    }
+
+    do {
+      let backing = MachineSecurityBootBacking()
+      let port = machineBootPort()
+      XCTAssertTrue(
+        machineBootWasRefused(
+          admitMachineSecurityBoot(
+            backing: backing, port: port,
+            pageTableFormat: .x64(la57: true, page1GiB: true))))
+      XCTAssertTrue(backing.untouched)
+    }
   }
 
   /// A keyed machine's exact-once activation evidence is constructed in the

@@ -319,6 +319,11 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
 
   public let resources: ProtectedResourceDirectory
 
+  /// The machine translation-format evidence installed by the boot
+  /// composition for validating protected translation-table writes. Nil
+  /// means only the architecture's unconditional base profile is admitted.
+  public let pageTableFormat: ProtectedPageTableFormat?
+
   /// Validate exactly the storage-shape and control-memory-disjointness
   /// facts the failable constructor proves before its first initialization
   /// write. Machine-wide boot composition uses this preflight so overlap or
@@ -386,15 +391,19 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
   /// corrupt another proof. Nil, with the memory still the caller's, when a
   /// capacity is zero, the directory does not fit in one page, the run is
   /// shorter than `ProtectedDataLayout.wordCount`, `writers` is not one per
-  /// CPU or any two control regions overlap. Validation completes before the
-  /// first initialization write.
+  /// CPU or any two control regions overlap. `pageTableFormat` is immutable
+  /// machine translation-format evidence used by every later protected
+  /// translation-table write through this value; nil admits only the
+  /// architecture's unconditional base profile. Validation completes before
+  /// the first initialization write.
   public init?(
     port: Port, resources directoryLayout: ResourceRightsDirectoryLayout,
     state: UnsafeMutablePointer<ProtectedDataState>,
     imageLinks: UnsafeMutableBufferPointer<UInt32>,
     processLinks: UnsafeMutableBufferPointer<UInt32>,
     writers: UnsafeMutableBufferPointer<GatedWriter>, pageTablePageCount: Int,
-    revocationPageCount: Int = 0, trustRootCapacity: Int = 0
+    revocationPageCount: Int = 0, trustRootCapacity: Int = 0,
+    pageTableFormat: ProtectedPageTableFormat? = nil
   ) {
     guard
       Self.storageShapeValid(
@@ -422,6 +431,7 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
     self.imageLinks = imageLinks
     self.processLinks = processLinks
     resources = directory
+    self.pageTableFormat = pageTableFormat
     codeSigningPages = KernelProtectedRecordPages(
       port: port, state: state, firstWord: 0, wordCount: imageWords)
     entitlementPages = KernelProtectedRecordPages(
@@ -658,19 +668,38 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
   /// judged by `writePageTableEntry`; a malformed encoding, an invariant
   /// violation or an unknown target role writes nothing.
   ///
-  /// `targetRole` is the memory manager's exact physical-role lookup. It is
-  /// called with interrupts masked and the writable alias open, so it must be
-  /// allocation-free, nonblocking and independent of this protected-data lock.
-  /// The write itself takes no table-allocation lock: independent entries on
-  /// different CPUs may change at once, as memory management requires at
-  /// scale. The per-CPU writer still makes a nested protected write on the
-  /// same CPU `busy`, and the memory manager remains responsible for
-  /// serializing ownership of each translation table and for withdrawing
-  /// translations before it changes a target page's role.
+  /// The machine-format form used by the memory-management gate protocol. It
+  /// is kept as a distinct exact-signature entry point because protocol
+  /// witnesses cannot rely on a defaulted extra parameter. It uses the
+  /// translation-format evidence installed at construction; when no such
+  /// evidence was installed it admits only the base profile.
   public func writeProtectedPageTableEntry(
     _ word: Int, value: UInt64, architecture: CpuArchitecture, depthFromLeaf: UInt8,
     space: PageTableSpace,
     targetRole: (_ physicalAddress: UInt64, _ byteCount: UInt64) -> PageRole?
+  ) -> GatedWriteOutcome {
+    writeProtectedPageTableEntry(
+      word, value: value, architecture: architecture, depthFromLeaf: depthFromLeaf,
+      space: space, targetRole: targetRole, format: pageTableFormat)
+  }
+
+  /// `targetRole` is the memory manager's exact physical-role lookup. It is
+  /// called with interrupts masked and the writable alias open, so it must be
+  /// allocation-free, nonblocking and independent of this protected-data lock.
+  /// `format` is explicit machine translation-format evidence under which the
+  /// hardware word is decoded. Passing nil uses the evidence installed at
+  /// construction, and when neither exists admits only the architecture's
+  /// unconditional base profile. The write itself takes no table-allocation
+  /// lock: independent entries on different CPUs may change at once, as
+  /// memory management requires at scale. The per-CPU writer still makes a
+  /// nested protected write on the same CPU `busy`, and the memory manager
+  /// remains responsible for serializing ownership of each translation table
+  /// and for withdrawing translations before it changes a target page's role.
+  public func writeProtectedPageTableEntry(
+    _ word: Int, value: UInt64, architecture: CpuArchitecture, depthFromLeaf: UInt8,
+    space: PageTableSpace,
+    targetRole: (_ physicalAddress: UInt64, _ byteCount: UInt64) -> PageRole?,
+    format: ProtectedPageTableFormat?
   ) -> GatedWriteOutcome {
     guard word >= 0, word < layout.pageTableWordCount else { return .invalid }
     let safeWord = speculationSafeIndex(word, bound: layout.pageTableWordCount)
@@ -683,9 +712,11 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
       port.restoreInterrupts(interrupts)
       return .aliasCloseFailed
     }
+    let activeFormat = format ?? pageTableFormat
     let outcome = writers[cpu].writePageTableEntry(
       value, architecture: architecture, depthFromLeaf: depthFromLeaf, space: space,
       targetRole: targetRole,
+      format: activeFormat,
       maskInterrupts: { pageTablePages.maskInterrupts() },
       openAlias: { pageTablePages.openAlias(forWord: safeWord) },
       store: { pageTablePages.store(safeWord, $0) },

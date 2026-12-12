@@ -303,6 +303,11 @@ public struct KernelSecurityMachineBoot<Port: ProtectedMemoryPort>: ~Copyable {
   /// is empty, so the only remaining failure is a creation or seal gate
   /// failure, which is fatal machine evidence rather than a degraded
   /// machine that runs user code with unrecorded boot authority.
+  ///
+  /// `pageTableFormat` is the immutable machine translation-format evidence
+  /// protected translation-table validation uses for the life of the kernel.
+  /// It must describe this boot's exact `architecture`; omitting it admits
+  /// only that architecture's unconditional base profile.
   public init?(
     securityByte: UInt8,
     architecture: CpuArchitecture,
@@ -324,6 +329,7 @@ public struct KernelSecurityMachineBoot<Port: ProtectedMemoryPort>: ~Copyable {
     pageTablePageCount: Int = 0,
     revocationPageCount: Int = 0,
     trustRootCapacity: Int = 0,
+    pageTableFormat: ProtectedPageTableFormat? = nil,
     protectionKeyBitmap: UnsafeMutableBufferPointer<KernelAtomicUInt64>? = nil,
     protectionKeyControl: UnsafeMutablePointer<KernelAtomicUInt64>? = nil,
     bootRevocations: UnsafeRawBufferPointer? = nil,
@@ -337,6 +343,7 @@ public struct KernelSecurityMachineBoot<Port: ProtectedMemoryPort>: ~Copyable {
     guard port.cpuCount == hardeningCpus.count,
       hardeningCpus.count == speculationCpus.count
     else { return nil }
+    if let pageTableFormat, pageTableFormat.architecture != architecture { return nil }
 
     var activationBitmap: UnsafeMutableBufferPointer<KernelAtomicUInt64>? = nil
     var activationControl: UnsafeMutablePointer<KernelAtomicUInt64>? = nil
@@ -546,7 +553,8 @@ public struct KernelSecurityMachineBoot<Port: ProtectedMemoryPort>: ~Copyable {
         writers: writers,
         pageTablePageCount: pageTablePageCount,
         revocationPageCount: revocationPageCount,
-        trustRootCapacity: trustRootCapacity)
+        trustRootCapacity: trustRootCapacity,
+        pageTableFormat: pageTableFormat)
     else { return nil }
 
     var keyAdmission: ProtectionKeyAdmission? = nil

@@ -397,6 +397,24 @@ final class NinePVolumeTests: XCTestCase {
     }
   }
 
+  /// 9P2000.L's unlinkat flags are the Linux wire constant, not a Boolean.
+  /// Files and links carry zero; directory removal carries exactly
+  /// AT_REMOVEDIR (0x200), the value QEMU and the Linux client exchange.
+  func testLinuxUnlinkatUsesExactRemoveDirWireFlag() throws {
+    let (volume, transport) = try volume(linux: true)
+    let directory = try volume.create(parent: volume.root, name: Array("empty".utf8), directory: true)
+    let file = try volume.create(parent: volume.root, name: Array("file".utf8), directory: false)
+
+    try volume.remove(parent: volume.root, name: Array("file".utf8))
+    try volume.remove(parent: volume.root, name: Array("empty".utf8))
+
+    XCTAssertEqual(transport.unlinkatFlags, [0, NinePL.unlinkAtDirectory])
+    XCTAssertEqual(NinePL.unlinkAtDirectory, 0x200)
+    XCTAssertThrowsError(try volume.lookup(parent: volume.root, name: Array("file".utf8)))
+    XCTAssertThrowsError(try volume.lookup(parent: volume.root, name: Array("empty".utf8)))
+    XCTAssertEqual(try volume.attributes(directory).type, .directory)
+  }
+
   /// Hard links share one object but remain distinct directory entries.
   /// Removal and rename must name the exact link requested. Using the fid
   /// through which the object was first discovered would rename or unlink
@@ -596,10 +614,10 @@ final class NinePVolumeTests: XCTestCase {
 
   /// Extended attributes cross the wire as xattrwalk reads and staged
   /// xattrcreate write streams. Replacement is exact, a missing attribute is
-  /// notFound rather than an empty value, and removal is honestly
-  /// unsupported because 9P2000.L has no such transaction.
+  /// notFound rather than an empty value, zero-length xattrcreate removal is
+  /// implemented, and an unrepresentable empty value is honestly unsupported.
   func testLinuxXattrsRoundTripExactly() throws {
-    let (volume, _) = try volume(maximumMessageBytes: 192, linux: true)
+    let (volume, transport) = try volume(maximumMessageBytes: 192, linux: true)
     let file = try volume.create(parent: volume.root, name: Array("file".utf8), directory: false)
 
     XCTAssertEqual(try volume.listXattr(file), [])
@@ -619,14 +637,45 @@ final class NinePVolumeTests: XCTestCase {
     XCTAssertEqual(names.count, 2)
     XCTAssertTrue(names.contains(Array("user.alpha".utf8)))
     XCTAssertTrue(names.contains(Array("user.beta".utf8)))
+    XCTAssertEqual(
+      transport.xattrListPayloads.last,
+      Array("user.alpha".utf8) + [0] + Array("user.beta".utf8) + [0])
 
     // Replacement is exact, not a merge or append.
     try volume.setXattr(file, name: Array("user.beta".utf8), value: Array("x".utf8))
     XCTAssertEqual(try volume.getXattr(file, name: Array("user.beta".utf8)), Array("x".utf8))
 
+    // 9P2000.L's zero-length xattrcreate is removal. The volume can remove
+    // attributes exactly, but it cannot create an empty value because the
+    // wire has no bit distinguishing that from removal.
+    try volume.removeXattr(file, name: Array("user.alpha".utf8))
+    XCTAssertThrowsError(try volume.getXattr(file, name: Array("user.alpha".utf8))) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .notFound)
+    }
+    XCTAssertEqual(try volume.listXattr(file), [Array("user.beta".utf8)])
     XCTAssertThrowsError(try volume.removeXattr(file, name: Array("user.alpha".utf8))) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .notFound)
+    }
+    XCTAssertThrowsError(try volume.setXattr(file, name: Array("user.empty".utf8), value: [])) {
       XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .unsupported)
     }
+    XCTAssertFalse(try volume.listXattr(file).contains(Array("user.empty".utf8)))
+  }
+
+  /// A listxattr pseudo-value is malformed unless every name ends at its
+  /// NUL terminator. Treating a truncated final name as a shorter truthful
+  /// list would turn wire damage into namespace metadata, so the mount is
+  /// fenced instead.
+  func testLinuxTruncatedXattrListFencesMount() throws {
+    let (volume, transport) = try volume(linux: true)
+    let file = try volume.create(parent: volume.root, name: Array("file".utf8), directory: false)
+    try volume.setXattr(file, name: Array("user.alpha".utf8), value: [1])
+    transport.truncateXattrList = true
+
+    XCTAssertThrowsError(try volume.listXattr(file)) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .io)
+    }
+    XCTAssertTrue(volume.broken)
   }
 
   /// Base 9P2000 has no link, symlink, readlink or xattr transaction at

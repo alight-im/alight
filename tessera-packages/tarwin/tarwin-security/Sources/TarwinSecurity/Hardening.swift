@@ -1,4 +1,4 @@
-public enum CpuArchitecture: Equatable {
+public enum CpuArchitecture: Equatable, Sendable {
   case aarch64
   case x64
   case rv64

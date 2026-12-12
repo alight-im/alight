@@ -205,6 +205,76 @@ final class KernelProtectedPageTableTests: XCTestCase {
     XCTAssertEqual(port.refusedStores, 0)
   }
 
+  func testFormatEvidenceReachesProtectedDataValidation() throws {
+    let fixture = try XCTUnwrap(Fixture(pageTablePages: 1))
+    let (port, data) = (fixture.port, fixture.data)
+    port.run(cpu: 0) {
+      let tablePointer = x64Entry(address: 0x1_0000_0000, writable: true, user: true, executable: true)
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          0, value: tablePointer, architecture: .x64, depthFromLeaf: 4, space: .user,
+          targetRole: { _, _ in .pageTable }),
+        .invalid)
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          0, value: tablePointer, architecture: .x64, depthFromLeaf: 4, space: .user,
+          targetRole: { _, _ in .pageTable },
+          format: .x64(
+            la57: true, page1GiB: false,
+            addressing: .architecturalMaximumUnencrypted)),
+        .written)
+      XCTAssertEqual(data.readPageTableEntry(0), tablePointer)
+
+      let oneGiB = x64Entry(address: 0x4000_0000, user: true) | (UInt64(1) << 7)
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          1, value: oneGiB, architecture: .x64, depthFromLeaf: 2, space: .user,
+          targetRole: { _, _ in .anonymous },
+          format: .x64(la57: false, page1GiB: false)),
+        .invalid)
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          1, value: oneGiB, architecture: .x64, depthFromLeaf: 2, space: .user,
+          targetRole: { _, _ in .anonymous },
+          format: .x64(la57: false, page1GiB: true)),
+        .written)
+      XCTAssertEqual(data.readPageTableEntry(1), oneGiB)
+      XCTAssertFalse(port.interruptsMasked)
+      XCTAssertFalse(port.aliasOpen)
+    }
+  }
+
+  func testConstructionFormatEvidenceReachesTheProtocolEntryPoint() throws {
+    let format = ProtectedPageTableFormat.x64(
+      la57: true, page1GiB: true, addressing: .architecturalMaximumUnencrypted)
+    let fixture = try XCTUnwrap(Fixture(pageTablePages: 1, pageTableFormat: format))
+    let (port, data) = (fixture.port, fixture.data)
+    XCTAssertEqual(data.pageTableFormat, format)
+    port.run(cpu: 0) {
+      let tablePointer = x64Entry(address: 0x1_0000_0000, writable: true, user: true, executable: true)
+      // This is the exact no-extra-argument witness shape used by the memory
+      // manager's gate protocol; it now receives the machine evidence the
+      // protected-data value was constructed with rather than silently
+      // reverting to the base profile.
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          0, value: tablePointer, architecture: .x64, depthFromLeaf: 4, space: .user,
+          targetRole: { _, _ in .pageTable }),
+        .written)
+      XCTAssertEqual(data.readPageTableEntry(0), tablePointer)
+
+      let oneGiB = x64Entry(address: 0x4000_0000, user: true) | (UInt64(1) << 7)
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          1, value: oneGiB, architecture: .x64, depthFromLeaf: 2, space: .user,
+          targetRole: { _, _ in .anonymous }),
+        .written)
+      XCTAssertEqual(data.readPageTableEntry(1), oneGiB)
+      XCTAssertFalse(port.interruptsMasked)
+      XCTAssertFalse(port.aliasOpen)
+    }
+  }
+
   func testANestedProtectedStoreFromTheRoleLookupIsRefusedBusy() throws {
     let fixture = try XCTUnwrap(Fixture(pageTablePages: 1))
     let (port, data) = (fixture.port, fixture.data)

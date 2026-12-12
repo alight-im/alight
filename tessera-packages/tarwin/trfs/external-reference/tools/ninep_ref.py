@@ -58,6 +58,9 @@ S_IFDIR = 0o040000
 S_IFREG = 0o100000
 S_IFLNK = 0o120000
 O_APPEND = 0o2000
+AT_REMOVEDIR = 0x200
+XATTR_CREATE = 1
+XATTR_REPLACE = 2
 EPERM = 1
 ENOENT = 2
 EIO = 5
@@ -67,6 +70,8 @@ ENOSPC = 28
 ENOTDIR = 20
 ENOTEMPTY = 39
 ENODATA = 61
+E2BIG = 7
+XATTR_SIZE_MAX = 65536
 ENOTSUP = 95
 
 
@@ -138,6 +143,10 @@ class Node:
         if self.kind == "symlink":
             return len(self.target)
         return len(self.data)
+
+
+def valid_xattr_name(name):
+    return 0 < len(name) <= 255 and b"\0" not in name
 
 
 class Server:
@@ -355,13 +364,7 @@ class Server:
             offset = u64(payload, 4)
             count = u32(payload, 12)
             if fid in self.xattr_read_fids:
-                node, name = self.xattr_read_fids[fid]
-                if name == b"":
-                    value = b"".join(pstr(n) for n in sorted(node.xattrs))
-                elif name in node.xattrs:
-                    value = node.xattrs[name]
-                else:
-                    raise NinePError(ENODATA, b"no data")
+                name, value = self.xattr_read_fids[fid]
                 piece = bytes(value[offset:offset + count]) if offset <= len(value) else b""
                 return R_READ, p32(len(piece)) + piece
             node = self.fid(payload)
@@ -390,7 +393,7 @@ class Server:
             if len(payload) != 16 + count:
                 raise NinePError(EINVAL, b"bad count")
             if fid in self.xattr_write_fids:
-                node, name, size, data = self.xattr_write_fids[fid]
+                node, name, size, flags, data = self.xattr_write_fids[fid]
                 if offset + count > size:
                     raise NinePError(EINVAL, b"past end")
                 while len(data) < offset + count:
@@ -410,10 +413,22 @@ class Server:
         if type_byte == T_CLUNK:
             fid = u32(payload, 0)
             if fid in self.xattr_write_fids:
-                node, name, size, data = self.xattr_write_fids.pop(fid)
-                # The attribute is applied only when exactly the declared
-                # byte count arrived; a short stream is discarded whole.
-                if len(data) == size:
+                node, name, size, flags, data = self.xattr_write_fids.pop(fid)
+                # The clunk carries the result of xattrcreate staging. A
+                # short stream is invalid rather than a silent no-op, and a
+                # declared length of zero is the dialect's remove operation.
+                if len(data) != size:
+                    raise NinePError(EINVAL, b"partial xattr write")
+                if size == 0:
+                    if name not in node.xattrs:
+                        raise NinePError(ENODATA, b"xattr not found")
+                    del node.xattrs[name]
+                else:
+                    exists = name in node.xattrs
+                    if flags & XATTR_CREATE and exists:
+                        raise NinePError(EEXIST, b"xattr exists")
+                    if flags & XATTR_REPLACE and not exists:
+                        raise NinePError(ENODATA, b"xattr not found")
                     node.xattrs[name] = bytes(data)
             self.xattr_read_fids.pop(fid, None)
             self.fids.pop(fid, None)
@@ -530,10 +545,17 @@ class Server:
 
         if type_byte == T_UNLINKAT:
             parent = self.fid(payload, 0)
-            name, end = read_str(payload, 4)
+            name, at = read_str(payload, 4)
+            if at + 4 != len(payload):
+                raise NinePError(EINVAL, b"bad unlinkat")
+            flags = u32(payload, at)
+            if flags & ~AT_REMOVEDIR:
+                raise NinePError(EINVAL, b"unknown unlinkat flags")
             child = parent.children.get(name)
             if child is None:
                 raise NinePError(ENOENT, b"not found")
+            if (flags == AT_REMOVEDIR) != (child.kind == "dir"):
+                raise NinePError(EINVAL, b"unlinkat kind mismatch")
             if child.kind == "dir" and child.children:
                 raise NinePError(ENOTEMPTY, b"not empty")
             del parent.children[name]
@@ -557,14 +579,18 @@ class Server:
             name, end = read_str(payload, 8)
             if end != len(payload):
                 raise NinePError(EINVAL, b"trailing bytes")
+            if name != b"" and not valid_xattr_name(name):
+                raise NinePError(EINVAL, b"bad xattr name")
             if name == b"":
-                size = sum(len(n) + 2 for n in node.xattrs)
+                if any(not valid_xattr_name(n) for n in node.xattrs):
+                    raise NinePError(EIO, b"unrepresentable xattr name")
+                value = b"".join(n + b"\0" for n in sorted(node.xattrs))
             elif name in node.xattrs:
-                size = len(node.xattrs[name])
+                value = node.xattrs[name]
             else:
                 raise NinePError(ENODATA, b"no data")
-            self.xattr_read_fids[newfid] = (node, name)
-            return R_XATTRWALK, p64(size)
+            self.xattr_read_fids[newfid] = (name, value)
+            return R_XATTRWALK, p64(len(value))
 
         if type_byte == T_XATTRCREATE:
             fid = u32(payload, 0)
@@ -574,8 +600,17 @@ class Server:
             name, at = read_str(payload, 4)
             if len(payload) != at + 12:
                 raise NinePError(EINVAL, b"bad xattrcreate")
+            if not valid_xattr_name(name):
+                raise NinePError(EINVAL, b"bad xattr name")
             size = u64(payload, at)
-            self.xattr_write_fids[fid] = (node, name, size, bytearray())
+            if fid in self.open_fids or fid in self.xattr_read_fids or fid in self.xattr_write_fids:
+                raise NinePError(EINVAL, b"busy xattrcreate fid")
+            if size > XATTR_SIZE_MAX:
+                raise NinePError(E2BIG, b"xattr too large")
+            flags = u32(payload, at + 8)
+            if flags & ~(XATTR_CREATE | XATTR_REPLACE) or flags & (XATTR_CREATE | XATTR_REPLACE) == (XATTR_CREATE | XATTR_REPLACE):
+                raise NinePError(EINVAL, b"bad xattr flags")
+            self.xattr_write_fids[fid] = (node, name, size, flags, bytearray())
             return R_XATTRCREATE, b""
 
         raise NinePError(ENOTSUP, b"unsupported")

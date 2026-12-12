@@ -477,10 +477,11 @@ x64_object() { # module, extra swiftc arguments..., sources
 x64_object_is_general_only() { # module
   module=$1
   # xmm, ymm, zmm: SSE and AVX; mm, st: MMX and x87; k: AVX-512 masks; tmm:
-  # AMX tiles. The x87, MXCSR, XSAVE and tile-configuration instructions
-  # touch the same thread state without naming a register — `fninit` has no
-  # operands at all — so the mnemonic is read beside the operand list, the
-  # same rule `check-image-general-registers.sh` applies to a linked kernel.
+  # AMX tiles. The x87, MXCSR, XSAVE, tile-configuration and AVX vzero
+  # instructions touch the same thread state without naming a register —
+  # `fninit` has no operands at all — so the mnemonic is read beside the
+  # operand list. This is the same rule `check-image-general-registers.sh`
+  # applies to a linked kernel.
   # (XCR0 and the XSS register are not that state: they hold no data of a
   # thread.) A store below the stack pointer is the red zone.
   llvm-objdump -d --no-show-raw-insn "$out/x64-$module.o" >"$out/x64-$module.dis" 2>"$out/x64-$module.objdump.log" \
@@ -490,8 +491,8 @@ x64_object_is_general_only() { # module
       mnemonic = $2; gsub(/[ \t]+/, "", mnemonic)
       operands = $3; gsub(/<[^>]*>/, "", operands)
       if (operands ~ /%([xyz]mm[0-9]+|mm[0-7]|tmm[0-7]|st(\([0-7]\))?|k[0-7])([ ,)}]|$)/ \
-          || operands ~ /[ ,]-0x[0-9a-f]+\(%rsp\)/ \
-          || mnemonic ~ /^(f[a-z0-9]+|xsave[a-z0-9]*|xrstor[a-z0-9]*|v?ldmxcsr|v?stmxcsr|emms|ldtilecfg|sttilecfg|tilerelease)$/)
+          || operands ~ /(^|[ ,])-0x[0-9a-f]+\(%rsp\)/ \
+          || mnemonic ~ /^(f[a-z0-9]+|xsave[a-z0-9]*|xrstor[a-z0-9]*|v?ldmxcsr|v?stmxcsr|emms|ldtilecfg|sttilecfg|tilerelease|vzeroall|vzeroupper)$/)
         print $2 "\t" operands
     }' "$out/x64-$module.dis" >"$out/x64-$module.fp"
   if [ -s "$out/x64-$module.fp" ]; then
@@ -560,8 +561,10 @@ fi
 # The scan also sees what the restrictions prevent in machine code of the
 # families a register scan alone cannot reach: an x87 operation names no
 # operand register at all (`fninit`), the MXCSR and XSAVE families and the
-# tile-configuration instructions name memory or nothing, and a red-zone
-# store names only the stack pointer. Each assembled fixture must be
+# tile-configuration instructions name memory or nothing, the vzero
+# operations mutate vector state without naming a register, and a red-zone
+# store names only the stack pointer — including the unary read-modify-write
+# spelling in which that memory operand is first. Each assembled fixture must be
 # refused, and the refusal must be the instruction scan — the fixtures carry
 # no unwind tables, so an empty scan file would mean the refusal came from
 # the wrong half of the rule. The fixtures below cover every branch of the
@@ -581,8 +584,8 @@ x64_scan_fixture() { # name, description, assembler flags..., assembly on standa
 }
 for body in 'fninit' 'fld %st(1)' 'ldmxcsr (%rdi)' 'stmxcsr (%rdi)' \
   'xsave64 (%rdi)' 'xrstor64 (%rsi)' 'emms' 'movq %mm3, %rax' \
-  'kmovq %k1, %rax' 'movq %rax, -8(%rsp)' 'vmovdqa %ymm1, (%rdi)' \
-  'vpxord %zmm2, %zmm2, %zmm2'; do
+  'kmovq %k1, %rax' 'movq %rax, -8(%rsp)' 'incq -8(%rsp)' \
+  'vmovdqa %ymm1, (%rdi)' 'vpxord %zmm2, %zmm2, %zmm2'; do
   x64_scan_fixture x64stranger "$body" <<ASM
 .text
 .globl ordinary
@@ -596,8 +599,18 @@ done
 # compiled fixtures reach only through the compiler's own register choices,
 # the VEX spellings of the MXCSR access instructions, the compacted,
 # optimized and supervisor XSAVE forms, and the AMX tile state — the
-# tile-configuration instructions, which name memory or nothing, and a
-# tile-data instruction whose only evidence is the tmm operand itself.
+# tile-configuration instructions, which name memory or nothing, a tile-data
+# instruction whose only evidence is the tmm operand itself, and both AVX
+# registerless vector-state clearing operations.
+for body in 'vzeroupper' 'vzeroall'; do
+  x64_scan_fixture x64vzero "$body" -mavx <<ASM
+.text
+.globl ordinary
+.type ordinary, @function
+ordinary: $body
+ ret
+ASM
+done
 for body in 'movaps %xmm1, %xmm0' 'movups %xmm7, (%rdi)'; do
   x64_scan_fixture x64sse "$body" <<ASM
 .text

@@ -37,14 +37,21 @@ public final class NinePServer<V: WritableVolume> {
     case malformed
   }
 
+  /// A Linux-dialect errno that has no distinct representation in the
+  /// backing volume's A.5 status set. 9P2000.L xattr operations use this
+  /// for ENODATA rather than flattening it to ENOENT on the wire.
+  private struct LinuxErrno: Error {
+    var value: UInt32
+  }
+
   private enum Dialect {
     case base, linux
   }
 
   private enum FidUse {
     case object
-    case xattrRead(name: [UInt8])
-    case xattrWrite(name: [UInt8], size: UInt64, bytes: [UInt8])
+    case xattrRead(name: [UInt8], bytes: [UInt8])
+    case xattrWrite(name: [UInt8], size: UInt64, flags: UInt32, bytes: [UInt8], covered: Set<Int>)
   }
 
   /// One component of the export-local path by which a fid reached its
@@ -142,6 +149,12 @@ public final class NinePServer<V: WritableVolume> {
     let replyPayload: [UInt8]
     do {
       (replyType, replyPayload) = try operation(type, payload: payload)
+    } catch let failure as LinuxErrno {
+      if dialect == .linux {
+        (replyType, replyPayload) = (.rLError, NinePWire.u32(failure.value))
+      } else {
+        (replyType, replyPayload) = errorReply(.notFound)
+      }
     } catch let failure as FsFailure {
       (replyType, replyPayload) = errorReply(failure.status)
     } catch {
@@ -195,6 +208,13 @@ public final class NinePServer<V: WritableVolume> {
 
   private static func validName(_ name: [UInt8]) -> Bool {
     syntacticName(name) && name != [46] && name != [46, 46]
+  }
+
+  /// Linux xattr names are nonempty NUL-free names bounded by the host
+  /// protocol ceiling. The A.5 backing may store arbitrary bytes, but this
+  /// server must not invent a wire meaning for names Linux cannot name.
+  private static func validXattrName(_ name: [UInt8]) -> Bool {
+    !name.isEmpty && name.count <= 255 && !name.contains(0)
   }
 
   /// Walk components use the protocol's dot and dot-dot names. They remain
@@ -574,14 +594,7 @@ public final class NinePServer<V: WritableVolume> {
       guard let state = fids[number] else { throw FsFailure(.io) }
       let bytes: [UInt8]
       switch state.use {
-      case .xattrRead(let name):
-        let value: [UInt8]
-        if name.isEmpty {
-          value = try volume.listXattr(state.node).sorted { $0.lexicographicallyPrecedes($1) }
-            .flatMap { NinePWire.u16(UInt16($0.count)) + $0 }
-        } else {
-          value = try volume.getXattr(state.node, name: name)
-        }
+      case .xattrRead(_, let value):
         bytes = offset <= UInt64(value.count) ? Array(value.dropFirst(Int(offset)).prefix(count)) : []
       case .xattrWrite:
         throw FsFailure(.invalid)
@@ -619,12 +632,22 @@ public final class NinePServer<V: WritableVolume> {
       guard var state = fids[number] else { throw FsFailure(.io) }
       let bytes = Array(payload[16...])
       switch state.use {
-      case .xattrWrite(let name, let size, var existing):
-        guard offset == UInt64(existing.count), offset <= size,
-          UInt64(count) <= size - offset
+      case .xattrWrite(let name, let size, let flags, var existing, var covered):
+        // The staged fid is a bounded byte array, not an append-only pipe:
+        // ordinary positioned writes may arrive out of order and holes are
+        // zero bytes. Track exact byte coverage rather than a write count so
+        // overlapping writes cannot make unsent bytes look supplied.
+        guard offset <= size, UInt64(count) <= size - offset, offset <= UInt64(Int.max)
         else { throw FsFailure(.invalid) }
-        existing += bytes
-        state.use = .xattrWrite(name: name, size: size, bytes: existing)
+        let start = Int(offset)
+        let end = start + count
+        if existing.count < end {
+          existing += [UInt8](repeating: 0, count: end - existing.count)
+        }
+        existing.replaceSubrange(start..<end, with: bytes)
+        for index in start..<end { covered.insert(index) }
+        state.use = .xattrWrite(
+          name: name, size: size, flags: flags, bytes: existing, covered: covered)
         fids[number] = state
       case .xattrRead:
         throw FsFailure(.invalid)
@@ -644,8 +667,39 @@ public final class NinePServer<V: WritableVolume> {
       guard payload.count == 4 else { throw FsFailure(.invalid) }
       let number = NinePWire.readU32(payload, 0)
       guard let state = fids.removeValue(forKey: number) else { throw FsFailure(.io) }
-      if case .xattrWrite(let name, let size, let bytes) = state.use, UInt64(bytes.count) == size {
-        try volume.setXattr(state.node, name: name, value: bytes)
+      if case .xattrWrite(let name, let size, let flags, let bytes, let covered) = state.use {
+        // Linux xattrcreate staging commits only when exactly the declared
+        // byte positions were covered before clunk. A short stream is invalid rather
+        // than a silently discarded transaction because the client uses the
+        // clunk reply as the operation result. A declared length of zero is
+        // removexattr: the wire has no value-present bit, so an empty-value
+        // set cannot be represented through 9P2000.L.
+        guard UInt64(covered.count) == size else { throw FsFailure(.invalid) }
+        if size == 0 {
+          do {
+            try volume.removeXattr(state.node, name: name)
+          } catch let failure as FsFailure {
+            if failure.status == .notFound { throw LinuxErrno(value: NinePL.enodata) }
+            throw failure
+          }
+        } else {
+          // XATTR_CREATE/XATTR_REPLACE are exact existence authority. The
+          // server is synchronous and owns the backing volume exclusively,
+          // so this proof cannot race another network operation.
+          let exists: Bool
+          do {
+            _ = try volume.getXattr(state.node, name: name)
+            exists = true
+          } catch let failure as FsFailure {
+            guard failure.status == .notFound else { throw failure }
+            exists = false
+          }
+          if flags & NinePL.xattrCreateOnly != 0, exists { throw FsFailure(.exists) }
+          if flags & NinePL.xattrReplaceOnly != 0, !exists {
+            throw LinuxErrno(value: NinePL.enodata)
+          }
+          try volume.setXattr(state.node, name: name, value: bytes)
+        }
         mutate(state.node)
       }
       return (.rClunk, [])
@@ -662,10 +716,15 @@ public final class NinePServer<V: WritableVolume> {
       let parent = try fid(NinePWire.readU32(payload, 0))
       let (name, afterName) = try string(payload, at: 4)
       guard payload.count == afterName + 4, Self.validName(name) else { throw FsFailure(.invalid) }
+      let flags = NinePWire.readU32(payload, afterName)
+      // 9P2000.L carries Linux unlinkat flags. Only zero and exactly
+      // AT_REMOVEDIR are defined; a boolean one or any other nonzero bit is
+      // malformed wire authority, not a weaker form of the same request.
+      guard flags & ~NinePL.unlinkAtDirectory == 0 else { throw FsFailure(.invalid) }
       let node = try volume.lookup(parent: parent.node, name: name)
       let child = try self.entry(node)
-      let directoryTarget = NinePWire.readU32(payload, afterName) != 0
-      guard directoryTarget == (child.type == .directory) else { throw FsFailure(.invalid) }
+      guard (flags == NinePL.unlinkAtDirectory) == (child.type == .directory)
+      else { throw FsFailure(.invalid) }
       try volume.remove(parent: parent.node, name: name)
       mutate(parent.node)
       mutate(node)
@@ -794,28 +853,50 @@ public final class NinePServer<V: WritableVolume> {
       let state = try fid(NinePWire.readU32(payload, 0))
       let newNumber = NinePWire.readU32(payload, 4)
       let (name, end) = try string(payload, at: 8)
-      guard end == payload.count, fids[newNumber] == nil, fids.count < 4096 else {
+      guard end == payload.count, fids[newNumber] == nil, fids.count < 4096,
+        name.isEmpty || Self.validXattrName(name)
+      else {
         throw FsFailure(.invalid)
       }
-      let size: UInt64
+      // QEMU/Linux materializes the value or list at xattrwalk time. The
+      // fid carries that snapshot, so a later replacing xattrcreate cannot
+      // change bytes already advertised to this reader.
+      let value: [UInt8]
       if name.isEmpty {
-        size = UInt64(try volume.listXattr(state.node).reduce(0) { $0 + $1.count + 2 })
+        let names = try volume.listXattr(state.node)
+        for name in names where !Self.validXattrName(name) { throw FsFailure(.io) }
+        value = names.sorted { $0.lexicographicallyPrecedes($1) }.flatMap { $0 + [0] }
       } else {
-        size = UInt64(try volume.getXattr(state.node, name: name).count)
+        do {
+          value = try volume.getXattr(state.node, name: name)
+        } catch let failure as FsFailure {
+          if failure.status == .notFound { throw LinuxErrno(value: NinePL.enodata) }
+          throw failure
+        }
       }
-      fids[newNumber] = Fid(links: state.links, use: .xattrRead(name: name))
-      return (.rXattrWalk, NinePWire.u64(size))
+      fids[newNumber] = Fid(links: state.links, use: .xattrRead(name: name, bytes: value))
+      return (.rXattrWalk, NinePWire.u64(UInt64(value.count)))
 
     case .tXattrCreate:
       guard payload.count >= 18, dialect == .linux else { throw FsFailure(.invalid) }
       let number = NinePWire.readU32(payload, 0)
       var state = try fid(number)
       let (name, afterName) = try string(payload, at: 4)
-      guard payload.count == afterName + 12, !name.isEmpty,
-        NinePWire.readU32(payload, afterName + 8) == 0
+      guard payload.count == afterName + 12, Self.validXattrName(name) else { throw FsFailure(.invalid) }
+      // QEMU/Linux accepts xattrcreate only on an unopened object fid and
+      // caps the staged value at the host xattr ceiling. Repurposing an
+      // already opened file fid or staging an unbounded byte array would
+      // violate both wire authority and the server's memory bound.
+      guard !state.opened else { throw FsFailure(.invalid) }
+      guard case .object = state.use else { throw FsFailure(.invalid) }
+      let size = NinePWire.readU64(payload, afterName)
+      guard size <= NinePL.xattrSizeMax else { throw LinuxErrno(value: NinePL.e2big) }
+      let flags = NinePWire.readU32(payload, afterName + 8)
+      guard flags & ~(NinePL.xattrCreateOnly | NinePL.xattrReplaceOnly) == 0,
+        flags & (NinePL.xattrCreateOnly | NinePL.xattrReplaceOnly)
+          != (NinePL.xattrCreateOnly | NinePL.xattrReplaceOnly)
       else { throw FsFailure(.invalid) }
-      state.use = .xattrWrite(
-        name: name, size: NinePWire.readU64(payload, afterName), bytes: [])
+      state.use = .xattrWrite(name: name, size: size, flags: flags, bytes: [], covered: [])
       fids[number] = state
       return (.rXattrCreate, [])
 

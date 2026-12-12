@@ -417,12 +417,14 @@ func platformNoteKernelIdle() {
   // prepared and entered it, at least one governed C1/deeper row must have
   // used MWAIT, and cross-processor scheduler work must have advanced a
   // monitored word. Otherwise the wiring compiled but was not exercised.
+  // The failure numbers stay disjoint from the thermal ladder's 0xc8...0xcc
+  // range so the probe's exit word names the evidence that was missing.
   if x64IdleCompositionState == x64IdleCompositionPublished {
-    guard prepares != 0 else { fail(0xc8) }
-    guard entries != 0 else { fail(0xc9) }
-    guard monitorWaits != 0 else { fail(0xca) }
-    guard calls != 0 else { fail(0xcb) }
-    guard signals != 0 else { fail(0xcc) }
+    guard prepares != 0 else { fail(0xd9) }
+    guard entries != 0 else { fail(0xda) }
+    guard monitorWaits != 0 else { fail(0xdb) }
+    guard calls != 0 else { fail(0xdc) }
+    guard signals != 0 else { fail(0xdd) }
   }
   note("idle.x64.composition.state", x64IdleCompositionState)
   note("idle.x64.prepares", prepares)

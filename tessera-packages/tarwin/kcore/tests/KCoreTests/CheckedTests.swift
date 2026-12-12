@@ -20,8 +20,11 @@ private func allocateContextIDSpaceStorage(capacity: Int) -> (
   #expect(alignedUp(UInt64(0x1001), alignment: 0x1000) == 0x2000)
   #expect(alignedUp(UInt64.max, alignment: 0x1000) == nil)
   #expect(alignedUp(UInt64(8), alignment: 3) == nil)
+  #expect(alignedUp(Int(-1), alignment: Int(0x1000)) == nil)
   #expect(alignedDown(UInt64(0x1fff), alignment: 0x1000) == 0x1000)
+  #expect(alignedDown(Int(-1), alignment: Int(0x1000)) == nil)
   #expect(quotientRoundedUp(UInt64(65), divisor: 64) == 2)
+  #expect(quotientRoundedUp(Int(-1), divisor: Int(64)) == nil)
   #expect(quotientRoundedUp(UInt64.max, divisor: 1) == UInt64.max)
   #expect(quotientRoundedUp(UInt64.max, divisor: 2) == nil)
 }

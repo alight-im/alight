@@ -888,6 +888,14 @@ public final class NinePVolume: WritableVolume {
     try convert {
       guard client.dialect == .linux else { throw FsFailure(.unsupported) }
       guard Self.validXattrName(name) else { throw FsFailure(.invalid) }
+      // In 9P2000.L a zero-length xattrcreate is removal, not an empty
+      // value: Linux's removexattr and an empty-value setxattr both carry
+      // only the same size word. Sending one for the other would silently
+      // change meaning. Values beyond QEMU/Linux's 64 KiB xattr ceiling are
+      // likewise unrepresentable; both cases are honestly unsupported here.
+      guard !value.isEmpty, UInt64(value.count) <= NinePL.xattrSizeMax else {
+        throw FsFailure(.unsupported)
+      }
       let source = try node(id)
       // Txattrcreate repurposes the fid itself, so it must act on a clone:
       // the volume's unopened node fid stays valid whatever happens next.
@@ -924,23 +932,49 @@ public final class NinePVolume: WritableVolume {
       let source = try node(id)
       let xfid = try allocateFid()
       do {
-        // An empty walk name selects the attribute-list pseudo-value: a
-        // byte stream of 9P strings, one per name.
+        // An empty walk name selects the attribute-list pseudo-value in
+        // Linux listxattr format: exact name bytes, each terminated by NUL.
+        // It is not a sequence of 9P length-prefixed strings. A truncated
+        // final name, an empty name or a duplicate cannot represent one
+        // exact attribute set and is wire damage rather than an empty or
+        // approximate list.
         let size = try client.xattrwalk(from: source.fid, to: xfid, name: [])
         let packed = try readXattrFid(xfid, size: size)
         try client.clunk(xfid)
         var names: [[UInt8]] = []
-        var at = 0
-        while at < packed.count {
-          guard packed.count - at >= 2 else { throw NinePClientError.malformed }
-          let count = Int(NinePWire.readU16(packed, at))
-          guard count != 0, packed.count - at - 2 >= count else {
-            throw NinePClientError.malformed
-          }
-          names.append(Array(packed[(at + 2)..<(at + 2 + count)]))
-          at += 2 + count
+        var seen: Set<[UInt8]> = []
+        var start = 0
+        for index in packed.indices where packed[index] == 0 {
+          guard index > start else { throw NinePClientError.malformed }
+          let name = Array(packed[start..<index])
+          guard seen.insert(name).inserted else { throw NinePClientError.malformed }
+          names.append(name)
+          start = index + 1
         }
+        guard start == packed.count else { throw NinePClientError.malformed }
         return names
+      } catch {
+        try? client.clunk(xfid)
+        throw error
+      }
+    }
+  }
+
+  /// Removes one attribute using 9P2000.L's zero-length Txattrcreate
+  /// removal idiom. As with a write stream the fid must be a disposable
+  /// clone because xattrcreate repurposes it in place; the clunk is the
+  /// server metadata transaction, so a failed clone publishes nothing.
+  public func removeXattr(_ id: UInt64, name: [UInt8]) throws {
+    try convert {
+      guard client.dialect == .linux else { throw FsFailure(.unsupported) }
+      guard Self.validXattrName(name) else { throw FsFailure(.invalid) }
+      let source = try node(id)
+      let xfid = try allocateFid()
+      do {
+        _ = try client.walk(fid: source.fid, newfid: xfid, components: [])
+        try client.xattrcreate(fid: xfid, name: name, size: 0)
+        try client.clunk(xfid)
+        wrote = true
       } catch {
         try? client.clunk(xfid)
         throw error

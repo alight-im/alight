@@ -95,8 +95,15 @@ final class NinePInteropTests: XCTestCase {
     XCTAssertEqual(try mounted.lookup(parent: mounted.root, name: Array("hard-renamed".utf8)), file)
 
     try mounted.setXattr(file, name: Array("user.interop".utf8), value: [9, 0, 7])
+    try mounted.setXattr(file, name: Array("user.second".utf8), value: [4])
     XCTAssertEqual(try mounted.getXattr(file, name: Array("user.interop".utf8)), [9, 0, 7])
+    XCTAssertEqual(
+      try mounted.listXattr(file), [Array("user.interop".utf8), Array("user.second".utf8)])
+    try mounted.removeXattr(file, name: Array("user.second".utf8))
     XCTAssertEqual(try mounted.listXattr(file), [Array("user.interop".utf8)])
+    XCTAssertThrowsError(try mounted.setXattr(file, name: Array("user.empty".utf8), value: [])) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .unsupported)
+    }
 
     try mounted.resize(file, to: 4)
     XCTAssertEqual(try mounted.read(file, offset: 0, count: 32), Array("inte".utf8))
@@ -122,6 +129,12 @@ final class NinePInteropTests: XCTestCase {
     XCTAssertEqual(try mounted.read(file, offset: 0, count: 16), Array("inte".utf8))
     XCTAssertEqual(try mounted.write(file, offset: 4, bytes: Array("!".utf8)), 1)
     XCTAssertEqual(try mounted.read(file, offset: 0, count: 16), Array("inte!".utf8))
+
+    // Removing the now-empty directory crosses Tunlinkat with Linux's exact
+    // AT_REMOVEDIR wire value. The independent server validates that word
+    // rather than treating any nonzero value as a Boolean.
+    try mounted.remove(parent: mounted.root, name: Array("dir".utf8))
+    XCTAssertThrowsError(try mounted.lookup(parent: mounted.root, name: Array("dir".utf8)))
   }
 
   /// With the independent server answering `unknown` to 9P2000.L, the

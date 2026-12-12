@@ -178,7 +178,8 @@ final class Fixture: @unchecked Sendable {
 
   init?(
     cpus: Int = 1, images: Int = 4, processes: Int = 4, pageWordCount: Int = 512,
-    pageTablePages: Int = 0, revocationPages: Int = 0, trustRoots: Int = 0
+    pageTablePages: Int = 0, revocationPages: Int = 0, trustRoots: Int = 0,
+    pageTableFormat: ProtectedPageTableFormat? = nil
   ) {
     guard
       let layout = ProtectedDataLayout(
@@ -196,7 +197,8 @@ final class Fixture: @unchecked Sendable {
       let data = KernelProtectedData(
         port: port, resources: resourceLayout, state: state, imageLinks: imageLinks,
         processLinks: processLinks, writers: writers, pageTablePageCount: pageTablePages,
-        revocationPageCount: revocationPages, trustRootCapacity: trustRoots)
+        revocationPageCount: revocationPages, trustRootCapacity: trustRoots,
+        pageTableFormat: pageTableFormat)
     else {
       state.deallocate()
       imageLinks.deallocate()

@@ -498,6 +498,208 @@ final class NinePServerTests: XCTestCase {
     XCTAssertEqual(childType, .rLError)
   }
 
+  /// An empty xattrwalk names Linux's listxattr pseudo-value. Its wire
+  /// bytes are NUL-terminated names exactly as the Linux client copies them
+  /// to its caller, never 9P length-prefixed strings. The same raw exchange
+  /// proves the zero-length create form is removal.
+  func testXattrListWireValueIsLinuxNulSeparatedFormat() throws {
+    let (backing, endpoint) = rawMounted()
+    let file = try backing.create(parent: 1, name: Array("file".utf8), directory: false)
+    try backing.setXattr(file, name: Array("user.beta".utf8), value: [2])
+    try backing.setXattr(file, name: Array("user.alpha".utf8), value: [1])
+    _ = try rawLinuxAttach(endpoint, fid: 10)
+
+    var walk = NinePWire.u32(10) + NinePWire.u32(11) + NinePWire.u16(1)
+    walk += try NinePWire.string(Array("file".utf8))
+    XCTAssertEqual(try rpc(endpoint, .tWalk, tag: 3, payload: walk).0, .rWalk)
+
+    var xwalk = NinePWire.u32(11) + NinePWire.u32(12)
+    xwalk += try NinePWire.string([])
+    let (xwalkType, xwalkAnswer) = try rpc(endpoint, .tXattrWalk, tag: 4, payload: xwalk)
+    XCTAssertEqual(xwalkType, .rXattrWalk)
+    let expected = Array("user.alpha".utf8) + [0] + Array("user.beta".utf8) + [0]
+    XCTAssertEqual(NinePWire.readU64(xwalkAnswer, 0), UInt64(expected.count))
+
+    let read = NinePWire.u32(12) + NinePWire.u64(0) + NinePWire.u32(UInt32(expected.count))
+    let (readType, readAnswer) = try rpc(endpoint, .tRead, tag: 5, payload: read)
+    XCTAssertEqual(readType, .rRead)
+    XCTAssertEqual(NinePWire.readU32(readAnswer, 0), UInt32(expected.count))
+    XCTAssertEqual(Array(readAnswer[4...]), expected)
+
+    // Xattrwalk materializes a snapshot. Replacing the attribute after the
+    // size is advertised must not change bytes read through the older fid.
+    var namedWalk = NinePWire.u32(11) + NinePWire.u32(13)
+    namedWalk += try NinePWire.string(Array("user.beta".utf8))
+    XCTAssertEqual(try rpc(endpoint, .tXattrWalk, tag: 6, payload: namedWalk).0, .rXattrWalk)
+    let clone = NinePWire.u32(11) + NinePWire.u32(14) + NinePWire.u16(0)
+    XCTAssertEqual(try rpc(endpoint, .tWalk, tag: 7, payload: clone).0, .rWalk)
+    var replace = NinePWire.u32(14) + (try NinePWire.string(Array("user.beta".utf8)))
+    replace += NinePWire.u64(1) + NinePWire.u32(0)
+    XCTAssertEqual(try rpc(endpoint, .tXattrCreate, tag: 8, payload: replace).0, .rXattrCreate)
+    let replacementWrite = NinePWire.u32(14) + NinePWire.u64(0) + NinePWire.u32(1) + [9]
+    XCTAssertEqual(try rpc(endpoint, .tWrite, tag: 9, payload: replacementWrite).0, .rWrite)
+    XCTAssertEqual(try rpc(endpoint, .tClunk, tag: 10, payload: NinePWire.u32(14)).0, .rClunk)
+    let snapshotRead = NinePWire.u32(13) + NinePWire.u64(0) + NinePWire.u32(1)
+    let (snapshotType, snapshotAnswer) = try rpc(endpoint, .tRead, tag: 11, payload: snapshotRead)
+    XCTAssertEqual(snapshotType, .rRead)
+    XCTAssertEqual(Array(snapshotAnswer[4...]), [2])
+
+    // A zero-length xattrcreate is the dialect's removal operation, not an
+    // empty value. The object fid used here is sacrificial because the
+    // transaction repurposes it in place.
+    var create = NinePWire.u32(11)
+    create += try NinePWire.string(Array("user.alpha".utf8))
+    create += NinePWire.u64(0) + NinePWire.u32(0)
+    XCTAssertEqual(try rpc(endpoint, .tXattrCreate, tag: 12, payload: create).0, .rXattrCreate)
+    XCTAssertEqual(
+      try rpc(endpoint, .tClunk, tag: 13, payload: NinePWire.u32(11)).0, .rClunk)
+    XCTAssertThrowsError(try backing.getXattr(file, name: Array("user.alpha".utf8)))
+    XCTAssertEqual(try backing.getXattr(file, name: Array("user.beta".utf8)), [9])
+    XCTAssertNil(endpoint.failure)
+  }
+
+  /// XATTR_CREATE and XATTR_REPLACE are exact existence authority carried
+  /// to the committing clunk, not bits rejected at xattrcreate. Missing
+  /// attributes use Linux ENODATA on the wire rather than ENOENT.
+  func testXattrCreateFlagsAndNoDataErrnoAreExact() throws {
+    let (backing, endpoint) = rawMounted()
+    let file = try backing.create(parent: 1, name: Array("file".utf8), directory: false)
+    _ = try rawLinuxAttach(endpoint, fid: 10)
+    var walk = NinePWire.u32(10) + NinePWire.u32(11) + NinePWire.u16(1)
+    walk += try NinePWire.string(Array("file".utf8))
+    XCTAssertEqual(try rpc(endpoint, .tWalk, tag: 3, payload: walk).0, .rWalk)
+
+    func clone(_ newfid: UInt32, tag: UInt16) throws {
+      let emptyWalk = NinePWire.u32(11) + NinePWire.u32(newfid) + NinePWire.u16(0)
+      XCTAssertEqual(try rpc(endpoint, .tWalk, tag: tag, payload: emptyWalk).0, .rWalk)
+    }
+    func create(_ fid: UInt32, name: String, size: UInt64, flags: UInt32, tag: UInt16)
+      throws -> (NinePMessageType, [UInt8])
+    {
+      var payload = NinePWire.u32(fid) + (try NinePWire.string(Array(name.utf8)))
+      payload += NinePWire.u64(size) + NinePWire.u32(flags)
+      return try rpc(endpoint, .tXattrCreate, tag: tag, payload: payload)
+    }
+    func write(_ fid: UInt32, offset: UInt64, bytes: [UInt8], tag: UInt16) throws {
+      var payload = NinePWire.u32(fid) + NinePWire.u64(offset) + NinePWire.u32(UInt32(bytes.count))
+      payload += bytes
+      XCTAssertEqual(try rpc(endpoint, .tWrite, tag: tag, payload: payload).0, .rWrite)
+    }
+    func writeOne(_ fid: UInt32, tag: UInt16) throws {
+      try write(fid, offset: 0, bytes: [7], tag: tag)
+    }
+    func clunk(_ fid: UInt32, tag: UInt16) throws -> (NinePMessageType, [UInt8]) {
+      try rpc(endpoint, .tClunk, tag: tag, payload: NinePWire.u32(fid))
+    }
+    func errno(_ answer: (NinePMessageType, [UInt8])) -> UInt32? {
+      answer.0 == .rLError ? NinePWire.readU32(answer.1, 0) : nil
+    }
+
+    // Replace-only is admitted at create time and fails with ENODATA only
+    // when the exact byte count is committed at clunk.
+    try clone(12, tag: 4)
+    XCTAssertEqual(try create(12, name: "user.x", size: 1, flags: NinePL.xattrReplaceOnly, tag: 5).0, .rXattrCreate)
+    try writeOne(12, tag: 6)
+    XCTAssertEqual(errno(try clunk(12, tag: 7)), NinePL.enodata)
+
+    // An unconditional create installs the value; create-only then fails
+    // EEXIST, while replace-only succeeds.
+    try clone(13, tag: 8)
+    XCTAssertEqual(try create(13, name: "user.x", size: 1, flags: 0, tag: 9).0, .rXattrCreate)
+    try writeOne(13, tag: 10)
+    XCTAssertEqual(try clunk(13, tag: 11).0, .rClunk)
+    XCTAssertEqual(try backing.getXattr(file, name: Array("user.x".utf8)), [7])
+
+    try clone(14, tag: 12)
+    XCTAssertEqual(try create(14, name: "user.x", size: 1, flags: NinePL.xattrCreateOnly, tag: 13).0, .rXattrCreate)
+    try writeOne(14, tag: 14)
+    XCTAssertEqual(errno(try clunk(14, tag: 15)), NinePL.eexist)
+
+    try clone(15, tag: 16)
+    XCTAssertEqual(try create(15, name: "user.x", size: 1, flags: NinePL.xattrReplaceOnly, tag: 17).0, .rXattrCreate)
+    try writeOne(15, tag: 18)
+    XCTAssertEqual(try clunk(15, tag: 19).0, .rClunk)
+
+    // Both bits together and unknown bits are malformed at xattrcreate.
+    try clone(16, tag: 20)
+    XCTAssertEqual(
+      errno(try create(
+        16, name: "user.x", size: 1,
+        flags: NinePL.xattrCreateOnly | NinePL.xattrReplaceOnly, tag: 21)), NinePL.einval)
+    try clone(17, tag: 22)
+    XCTAssertEqual(errno(try create(17, name: "user.x", size: 1, flags: 4, tag: 23)), NinePL.einval)
+
+    // Positioned fragments may complete the staged value out of order;
+    // coverage, not arrival order, is the commit condition.
+    try clone(22, tag: 35)
+    XCTAssertEqual(try create(22, name: "user.positioned", size: 3, flags: 0, tag: 36).0, .rXattrCreate)
+    try write(22, offset: 2, bytes: [99], tag: 37)
+    try write(22, offset: 0, bytes: [97, 98], tag: 38)
+    XCTAssertEqual(try clunk(22, tag: 39).0, .rClunk)
+    XCTAssertEqual(try backing.getXattr(file, name: Array("user.positioned".utf8)), [97, 98, 99])
+
+    // The Linux/QEMU value ceiling is E2BIG, embedded NUL is not a valid
+    // xattr name, and a partial staged stream errors at its committing
+    // clunk rather than becoming a silent no-op.
+    try clone(18, tag: 24)
+    XCTAssertEqual(
+      errno(try create(18, name: "user.x", size: NinePL.xattrSizeMax + 1, flags: 0, tag: 25)),
+      NinePL.e2big)
+    try clone(19, tag: 26)
+    XCTAssertEqual(
+      errno(try create(19, name: "user.bad\u{0}name", size: 1, flags: 0, tag: 27)), NinePL.einval)
+    try clone(20, tag: 28)
+    XCTAssertEqual(try create(20, name: "user.partial", size: 2, flags: 0, tag: 29).0, .rXattrCreate)
+    try writeOne(20, tag: 30)
+    XCTAssertEqual(errno(try clunk(20, tag: 31)), NinePL.einval)
+    XCTAssertThrowsError(try backing.getXattr(file, name: Array("user.partial".utf8)))
+
+    // Zero length is removal; removing a missing attribute is ENODATA.
+    try clone(21, tag: 32)
+    XCTAssertEqual(try create(21, name: "user.missing", size: 0, flags: 0, tag: 33).0, .rXattrCreate)
+    XCTAssertEqual(errno(try clunk(21, tag: 34)), NinePL.enodata)
+    XCTAssertNil(endpoint.failure)
+  }
+
+  /// Tunlinkat's flags word is Linux unlinkat authority on the wire. The
+  /// production server accepts zero for files and exactly AT_REMOVEDIR for
+  /// directories; it rejects the former boolean-one approximation, kind
+  /// mismatches and unknown bits without removing the entry.
+  func testUnlinkatRequiresExactLinuxRemoveDirFlags() throws {
+    let (backing, endpoint) = rawMounted()
+    _ = try backing.create(parent: 1, name: Array("file".utf8), directory: false)
+    _ = try backing.create(parent: 1, name: Array("badfile".utf8), directory: false)
+    _ = try backing.create(parent: 1, name: Array("directory".utf8), directory: true)
+    _ = try backing.create(parent: 1, name: Array("baddir".utf8), directory: true)
+    _ = try rawLinuxAttach(endpoint, fid: 10)
+
+    func unlink(_ name: String, flags: UInt32, tag: UInt16) throws -> NinePMessageType {
+      var payload = NinePWire.u32(10) + (try NinePWire.string(Array(name.utf8)))
+      payload += NinePWire.u32(flags)
+      return try rpc(endpoint, .tUnlinkat, tag: tag, payload: payload).0
+    }
+    func present(_ name: String, tag: UInt16) throws -> Bool {
+      var payload = NinePWire.u32(10) + NinePWire.u32(UInt32(100) + UInt32(tag)) + NinePWire.u16(1)
+      payload += try NinePWire.string(Array(name.utf8))
+      return try rpc(endpoint, .tWalk, tag: tag, payload: payload).0 == .rWalk
+    }
+
+    XCTAssertEqual(try unlink("file", flags: 0, tag: 3), .rUnlinkat)
+    XCTAssertFalse(try present("file", tag: 4))
+    XCTAssertEqual(try unlink("directory", flags: NinePL.unlinkAtDirectory, tag: 5), .rUnlinkat)
+    XCTAssertFalse(try present("directory", tag: 6))
+
+    XCTAssertEqual(try unlink("badfile", flags: 1, tag: 7), .rLError)
+    XCTAssertTrue(try present("badfile", tag: 8))
+    XCTAssertEqual(try unlink("badfile", flags: NinePL.unlinkAtDirectory, tag: 9), .rLError)
+    XCTAssertTrue(try present("badfile", tag: 10))
+    XCTAssertEqual(try unlink("baddir", flags: 0, tag: 11), .rLError)
+    XCTAssertTrue(try present("baddir", tag: 12))
+    XCTAssertEqual(try unlink("baddir", flags: NinePL.unlinkAtDirectory | 1, tag: 13), .rLError)
+    XCTAssertTrue(try present("baddir", tag: 14))
+    XCTAssertNil(endpoint.failure)
+  }
+
   /// A fid is object authority, not authority over whatever replacement
   /// later occupies the same name. Base `Tremove` still clunks the fid when
   /// the exact entry is stale, but it must not remove the replacement.
