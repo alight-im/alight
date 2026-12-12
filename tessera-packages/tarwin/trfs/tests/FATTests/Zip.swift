@@ -148,7 +148,6 @@ private func makeCanonicalZip64(entries: [(name: String, data: [UInt8])]) -> [UI
     append16(0, to: &central)
     append16(0, to: &central)
     append16(0, to: &central)
-    append16(0, to: &central)
     append32(0, to: &central)
     append32(0xffff_ffff, to: &central)
     central += name
@@ -241,7 +240,6 @@ private func makeDescriptorZip64(
   append32(0xffff_ffff, to: &central)
   append16(UInt32(nameBytes.count), to: &central)
   append16(28, to: &central)
-  append16(0, to: &central)
   append16(0, to: &central)
   append16(0, to: &central)
   append16(0, to: &central)
@@ -677,7 +675,7 @@ final class ZipTests: XCTestCase {
     let compressedData = repeated((0...255).map { UInt8($0) }, times: 9)
       + repeated(Array("streaming".utf8), times: 211)
     let storedData = (0..<1431).map { UInt8(($0 * 23 + 5) % 256) }
-    let zip64Data = repeated((0...251).map { UInt8($0) }, times: 8)
+    let zip64Data = repeated((0...250).map { UInt8($0) }, times: 8)
       + Array("zip64-descriptor".utf8)
     let compressed = try volume.lookup(parent: volume.root, name: Array("compressed".utf8))
     let stored = try volume.lookup(parent: volume.root, name: Array("stored".utf8))

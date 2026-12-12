@@ -33,35 +33,39 @@ public struct SmartBatteryDecimalScale: Equatable, Sendable {
 }
 
 /// The static Smart Battery command set: capacity and alarm configuration,
-/// mode, design evidence, specification scaling, serial number and identity
-/// blocks. Strings remain bytes because termination, padding and printable
+/// mode, design evidence, manufacture date, specification scaling, serial
+/// number and identity blocks. Strings remain bytes because termination, padding and printable
 /// presentation belong to the consumer rather than the command transport.
 public struct SmartBatteryIdentitySample: Equatable, Sendable {
   public let remainingCapacityAlarm: UInt16
+  public let remainingTimeAlarm: UInt16
   public let mode: SmartBatteryMode
   public let fullChargeCapacity: UInt16
   public let cycleCount: UInt16
   public let designCapacity: UInt16
   public let designVoltage: UInt16
   public let specification: SmartBatterySpecificationInfo
+  public let manufactureDate: SmartBatteryManufactureDate
   public let serialNumber: UInt16
   public let manufacturerName: [UInt8]
   public let deviceName: [UInt8]
   public let deviceChemistry: [UInt8]
 
   public init(
-    remainingCapacityAlarm: UInt16, mode: SmartBatteryMode, fullChargeCapacity: UInt16,
-    cycleCount: UInt16, designCapacity: UInt16, designVoltage: UInt16,
-    specification: SmartBatterySpecificationInfo, serialNumber: UInt16,
-    manufacturerName: [UInt8], deviceName: [UInt8], deviceChemistry: [UInt8]
+    remainingCapacityAlarm: UInt16, remainingTimeAlarm: UInt16, mode: SmartBatteryMode,
+    fullChargeCapacity: UInt16, cycleCount: UInt16, designCapacity: UInt16, designVoltage: UInt16,
+    specification: SmartBatterySpecificationInfo, manufactureDate: SmartBatteryManufactureDate,
+    serialNumber: UInt16, manufacturerName: [UInt8], deviceName: [UInt8], deviceChemistry: [UInt8]
   ) {
     self.remainingCapacityAlarm = remainingCapacityAlarm
+    self.remainingTimeAlarm = remainingTimeAlarm
     self.mode = mode
     self.fullChargeCapacity = fullChargeCapacity
     self.cycleCount = cycleCount
     self.designCapacity = designCapacity
     self.designVoltage = designVoltage
     self.specification = specification
+    self.manufactureDate = manufactureDate
     self.serialNumber = serialNumber
     self.manufacturerName = manufacturerName
     self.deviceName = deviceName
@@ -183,6 +187,9 @@ public struct SmartBatteryProbe: Sendable {
     let alarm = try value(SmartBatteryCommand.remainingCapacityAlarm) {
       client.remainingCapacityAlarm()
     }
+    let timeAlarm = try value(SmartBatteryCommand.remainingTimeAlarm) {
+      client.remainingTimeAlarm()
+    }
     let mode = try value(SmartBatteryCommand.batteryMode) { client.batteryMode() }
     let full = try value(SmartBatteryCommand.fullChargeCapacity) {
       client.fullChargeCapacity()
@@ -193,6 +200,9 @@ public struct SmartBatteryProbe: Sendable {
     let specification = try value(SmartBatteryCommand.specificationInfo) {
       client.specificationInfo()
     }
+    let manufactureDate = try value(SmartBatteryCommand.manufactureDate) {
+      client.manufactureDate()
+    }
     let serial = try value(SmartBatteryCommand.serialNumber) { client.serialNumber() }
     let manufacturer = try value(SmartBatteryCommand.manufacturerName) {
       client.manufacturerNameBytes()
@@ -202,9 +212,10 @@ public struct SmartBatteryProbe: Sendable {
       client.deviceChemistryBytes()
     }
     return SmartBatteryIdentitySample(
-      remainingCapacityAlarm: alarm, mode: mode, fullChargeCapacity: full,
-      cycleCount: cycles, designCapacity: design, designVoltage: voltage,
-      specification: specification, serialNumber: serial,
+      remainingCapacityAlarm: alarm, remainingTimeAlarm: timeAlarm, mode: mode,
+      fullChargeCapacity: full, cycleCount: cycles, designCapacity: design,
+      designVoltage: voltage, specification: specification, manufactureDate: manufactureDate,
+      serialNumber: serial,
       manufacturerName: manufacturer, deviceName: name, deviceChemistry: chemistry)
   }
 

@@ -501,15 +501,19 @@ final class SMBusTests: XCTestCase {
     XCTAssertEqual(
       try runtime.attributes(slot).get(), try XCTUnwrap(ECSMBusAttributes(value: 0x2031)))
 
+    XCTAssertNil(runtime.smbusEndpoint(hostPath: path))
     let manager = SMBusChildManager(parent: try bench.endpoint)
     let driver = EmbeddedControllerSMBusDriver(environment: runtime)
     try await driver.start(context: DriverContext(backend: manager), restart: nil).get()
+    let attached = try XCTUnwrap(runtime.smbusEndpoint(hostPath: path))
+    XCTAssertEqual(attached.query, 0x31)
     guard case .success(.buffer(let running)) = platform.namespace.evaluate(
       "\\_SB_.EC0_.SMB0.RBYT")
     else { return XCTFail("the running SMBus host did not serve its operation region") }
     XCTAssertEqual(Array(running[0..<4]), [0, 0, 0x42, 0])
 
     try await driver.stop(reason: .shutdown).get()
+    XCTAssertNil(runtime.smbusEndpoint(hostPath: path))
     if case .success = platform.namespace.evaluate("\\_SB_.EC0_.SMB0.RBYT") {
       XCTFail("a stopped SMBus host still served its operation region")
     }

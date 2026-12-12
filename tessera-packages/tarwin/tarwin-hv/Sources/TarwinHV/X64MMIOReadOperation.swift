@@ -20,7 +20,8 @@
 /// digit four, the truncated signed multiply forms IMUL register,memory
 /// (0x0f af) and IMUL register,memory,immediate (0x69 and 0x6b), the
 /// one-operand unsigned and signed multiplication forms MUL/IMUL of
-/// 0xf6/0xf7 digits four and five, and CRC32
+/// 0xf6/0xf7 digits four and five, the unsigned and signed division forms
+/// DIV/IDIV of digits six and seven, and the CRC32
 /// memory,accumulator forms 0xf2 0x0f 0x38 0xf0/0xf1, the ADX memory-source
 /// ADCX/ADOX forms 0x66/0xf3 0x0f 0x38 0xf6, the memory-source POPCNT
 /// form 0xf3 0x0f 0xb8, the CMOVcc register,memory forms 0x0f 0x40
@@ -42,20 +43,31 @@
 /// read-only shape. The one-operand MUL and IMUL forms write their
 /// double-width AX or DX:AX register pair through the same completion
 /// callback, so both architectural destination halves are exact fault-time
-/// state. DIV and IDIV are not represented: they can raise a fault that
-/// depends on the device bytes themselves, which a load completion cannot
-/// become.
+/// state. A DIV or IDIV whose supplied divisor or quotient shape raises #DE
+/// never retires as an invented register write: `completeDivisionLoad`
+/// reports that exact device-data-dependent fault instead, so the run path
+/// can raise it at the stopped instruction with architectural ordering.
 public enum X64MMIOArithmeticKind {
   case add, or, adc, sbb, and, sub, xor, cmp
   case test, bt
   case inc, dec, not, neg
   case bts, btr, btc
-  case imul, mul, imulOne, crc32, adcx, adox, popcnt
+  case imul, mul, imulOne, div, idiv, crc32, adcx, adox, popcnt
   case cmov, bsf, bsr, tzcnt, lzcnt
   case andn, blsi, blsmsk, blsr, bextr, bzhi
   case pdep, pext, rorx, sarx, shlx, shrx, mulx
   case xadd, cmpxchg, cmpxchg8b
   case rol, ror, rcl, rcr, shl, shr, sar
+}
+
+/// The architectural outcome of completing a memory-source DIV or IDIV.
+/// A faulting division performs no register write and does not step past the
+/// instruction; the successful form's status flags are architecturally
+/// undefined, so this composition deterministically preserves the completion
+/// image exactly as it does for the other multiply-family undefined bits.
+public enum X64MMIODivisionCompletion: Equatable {
+  case completed(flags: UInt64)
+  case divideError
 }
 
 public struct X64MMIOReadOperation {
@@ -65,10 +77,10 @@ public struct X64MMIOReadOperation {
   public let instructionLength: UInt64
   /// Architectural ModRM order for a register target, or
   /// `x64MMIONoTargetRegister` for CMP and the other flag-only forms. A
-  /// one-operand multiplication names RAX here because the fixed record has
-  /// one register word; completion writes the architectural AX or DX:AX pair.
-  /// MULX names its high-half ModRM destination here; completion writes its
-  /// low-half VEX.vvvv destination as well.
+  /// one-operand multiplication or division names RAX here because the
+  /// fixed record has one register word; completion writes the architectural
+  /// AX or DX:AX pair. MULX names its high-half ModRM destination here;
+  /// completion writes its low-half VEX.vvvv destination as well.
   public let register: UInt64
   public let kind: X64MMIOArithmeticKind
 
@@ -78,9 +90,10 @@ public struct X64MMIOReadOperation {
   private let memoryIsLeft: Bool
   /// The non-memory operand, captured at fault time. Most forms mask it to
   /// the access width; CRC32 instead captures the destination's low
-  /// doubleword accumulator regardless of the memory source width. A pending
-  /// instruction cannot observe a later machine-owner register rewrite as a
-  /// second operand fetch.
+  /// doubleword accumulator regardless of the memory source width, and byte
+  /// division captures the whole sixteen-bit AX dividend rather than AL
+  /// alone. A pending instruction cannot observe a later machine-owner
+  /// register rewrite as a second operand fetch.
   private let operand: UInt64
   /// The destination register's complete image at fault time, used only to
   /// preserve the architectural bits a byte or word writeback does not own.
@@ -99,9 +112,11 @@ public struct X64MMIOReadOperation {
   /// through 0x0f 0x4f. Zero for every other operation, which has no
   /// predicate to evaluate.
   private let cmovCondition: UInt8
-  /// RDX at fault time for a word-or-wider one-operand multiply. Only the
-  /// sixteen-bit form needs those stopped upper bits when it merges DX;
-  /// wider forms replace the whole architectural output width.
+  /// RDX at fault time for a word-or-wider one-operand multiply or divide.
+  /// Multiplication needs the stopped upper bits only when a sixteen-bit
+  /// writeback merges DX, while division also consumes the width-sized low
+  /// half as the high dividend input; wider multiplication forms replace the
+  /// whole architectural output width.
   private let originalPairedRegister: UInt64
   /// The independent low-half destination of MULX, or the no-target value
   /// for every operation with at most one variable register destination.
@@ -515,9 +530,17 @@ public struct X64MMIOReadOperation {
         operation = .imulOne
         memoryIsLeft = false
         writesRegister = true
+      case 6:
+        operation = .div
+        memoryIsLeft = false
+        writesRegister = true
+      case 7:
+        operation = .idiv
+        memoryIsLeft = false
+        writesRegister = true
       default:
-        // NOT and NEG are memory read-modify-write operations, while DIV and
-        // IDIV can raise a device-data-dependent fault. None is this shape.
+        // NOT and NEG are memory read-modify-write operations owned by the
+        // ordered-pair decoder, never this read-only shape.
         return nil
       }
     } else if let requiredDigit {
@@ -576,7 +599,9 @@ public struct X64MMIOReadOperation {
     if operation == .rorx {
       guard let count = nextByte() else { return nil }
       immediateOperand = UInt64(count)
-    } else if !usesRegisterOperand && operation != .mul && operation != .imulOne {
+    } else if !usesRegisterOperand && operation != .mul && operation != .imulOne
+      && operation != .div && operation != .idiv
+    {
       let immediateBytes: UInt64
       switch opcode {
       case 0x80, 0x83, 0xf6, 0xba, 0x6b:
@@ -635,16 +660,21 @@ public struct X64MMIOReadOperation {
       } else {
         operand = accessWidth == 1 && byteLane != 0 ? (raw >> 8) & 0xff : raw & Self.mask(accessWidth)
       }
-    } else if operation == .mul || operation == .imulOne {
-      // The multiplicand is the implicit accumulator, never an immediate or
-      // the ModRM digit. Capture both output registers before the memory
-      // exit so a machine-owner rewrite cannot become part of the same
-      // instruction's operand or writeback image. A byte product writes only
-      // AX, so it has no paired DX image to preserve.
+    } else if operation == .mul || operation == .imulOne
+      || operation == .div || operation == .idiv
+    {
+      // The multiplicand or low dividend is the implicit accumulator, never
+      // an immediate or the ModRM digit. Capture both output registers before
+      // the memory exit so a machine-owner rewrite cannot become part of the
+      // same instruction's operand or writeback image. A byte product writes
+      // only AX and has no paired DX input, while a byte division's dividend
+      // is exactly the whole AX lane rather than AL alone.
       let raw = readGPR(0)
       originalRegister = raw
       originalPairedRegister = accessWidth == 1 ? 0 : readGPR(2)
-      operand = raw & Self.mask(accessWidth)
+      operand =
+        accessWidth == 1 && (operation == .div || operation == .idiv)
+        ? raw & 0xffff : raw & Self.mask(accessWidth)
     } else {
       originalRegister = 0
       originalPairedRegister = 0
@@ -1279,7 +1309,7 @@ public struct X64MMIOReadOperation {
       default: result = left
       }
       carryOut = selected
-    case .imul, .mul, .imulOne, .crc32, .adcx, .adox, .popcnt, .cmov, .bsf, .bsr, .tzcnt, .lzcnt, .andn, .blsi, .blsmsk, .blsr, .bextr, .bzhi, .pdep, .pext, .rorx, .sarx, .shlx, .shrx, .mulx, .rol, .ror, .rcl, .rcr, .shl, .shr, .sar, .cmpxchg8b:
+    case .imul, .mul, .imulOne, .div, .idiv, .crc32, .adcx, .adox, .popcnt, .cmov, .bsf, .bsr, .tzcnt, .lzcnt, .andn, .blsi, .blsmsk, .blsr, .bextr, .bzhi, .pdep, .pext, .rorx, .sarx, .shlx, .shrx, .mulx, .rol, .ror, .rcl, .rcr, .shl, .shr, .sar, .cmpxchg8b:
       // These operations evaluate and publish in their own exact clauses
       // above and never reach the shared integer publication. CMPXCHG8B is
       // decoded only by the memory-destination state machine, whose compare
@@ -1350,14 +1380,178 @@ public struct X64MMIOReadOperation {
     }
   }
 
+  /// Divide one double-width unsigned dividend by the width-sized divisor.
+  /// The nil answer is exactly quotient overflow or division by zero. For
+  /// the sixty-four-bit form Swift's full-width division supplies the same
+  /// truncating 128-by-64 quotient/remainder pair once its representability
+  /// precondition has been proven architecturally.
+  private static func unsignedDivisionParts(
+    dividendHigh: UInt64, dividendLow: UInt64, divisor: UInt64, width: UInt64
+  ) -> (quotient: UInt64, remainder: UInt64)? {
+    let mask = Self.mask(width)
+    let divisor = divisor & mask
+    guard divisor != 0 else { return nil }
+    if width == 8 {
+      // If the high half is not below the divisor the quotient is at least
+      // 2^64 and therefore outside the architectural qword destination.
+      guard dividendHigh < divisor else { return nil }
+      let divided = divisor.dividingFullWidth((high: dividendHigh, low: dividendLow))
+      return (divided.quotient, divided.remainder)
+    }
+    let bits = width * 8
+    let dividend = width == 1 ? dividendLow : (dividendHigh << bits) | dividendLow
+    let quotient = dividend / divisor
+    guard quotient <= mask else { return nil }
+    return (quotient, dividend % divisor)
+  }
+
+  /// The magnitude of a two's-complement width-sized value, together with
+  /// its sign. Magnitude arithmetic stays in wrapped unsigned words so the
+  /// minimum negative encoding has an exact positive magnitude even at the
+  /// sixty-four-bit boundary.
+  private static func signedMagnitude(_ value: UInt64, bits: UInt64) -> (negative: Bool, magnitude: UInt64) {
+    let mask = bits == 64 ? UInt64.max : (UInt64(1) << bits) - 1
+    let sign = UInt64(1) << (bits - 1)
+    let negative = value & sign != 0
+    return (negative, negative ? ((~value &+ 1) & mask) : value & mask)
+  }
+
+  /// Divide one signed double-width dividend by the signed width-sized
+  /// divisor using truncation toward zero. The sign/magnitude form is exact
+  /// at every width and avoids the native signed-division overflow trap:
+  /// magnitudes divide unsigned, then the architectural signs are reapplied
+  /// to quotient and remainder. The remainder carries the dividend's sign.
+  private static func signedDivisionParts(
+    dividendHigh: UInt64, dividendLow: UInt64, divisor: UInt64, width: UInt64
+  ) -> (quotient: UInt64, remainder: UInt64)? {
+    let mask = Self.mask(width)
+    let bits = width * 8
+    let divisorSign = signedMagnitude(divisor & mask, bits: bits)
+    guard divisorSign.magnitude != 0 else { return nil }
+
+    let dividendNegative: Bool
+    let magnitudeHigh: UInt64
+    let magnitudeLow: UInt64
+    if width == 8 {
+      // DX:AX forms wider than a byte are a 2n-bit two's-complement pair.
+      // At qword width that pair is exactly 128 bits, so its negation may
+      // carry out of the low word into the high word.
+      dividendNegative = dividendHigh & (UInt64(1) << 63) != 0
+      if dividendNegative {
+        magnitudeLow = ~dividendLow &+ 1
+        magnitudeHigh = ~dividendHigh &+ (magnitudeLow == 0 ? 1 : 0)
+      } else {
+        magnitudeLow = dividendLow
+        magnitudeHigh = dividendHigh
+      }
+    } else {
+      let totalBits = width * 16
+      let totalMask = totalBits == 64 ? UInt64.max : (UInt64(1) << totalBits) - 1
+      let combined = width == 1 ? dividendLow : (dividendHigh << bits) | dividendLow
+      let totalSign = UInt64(1) << (totalBits - 1)
+      dividendNegative = combined & totalSign != 0
+      magnitudeLow = dividendNegative ? ((~combined &+ 1) & totalMask) : combined
+      magnitudeHigh = 0
+    }
+
+    let divided: (quotient: UInt64, remainder: UInt64)
+    if magnitudeHigh == 0 {
+      divided = (
+        magnitudeLow / divisorSign.magnitude,
+        magnitudeLow % divisorSign.magnitude
+      )
+    } else {
+      // A quotient whose high dividend half reaches the divisor is at least
+      // 2^64 before sign is considered and cannot fit any signed qword form.
+      guard magnitudeHigh < divisorSign.magnitude else { return nil }
+      divided = divisorSign.magnitude.dividingFullWidth(
+        (high: magnitudeHigh, low: magnitudeLow))
+    }
+
+    let negativeQuotient = dividendNegative != divisorSign.negative
+    let positiveLimit = UInt64(1) << (bits - 1)
+    // Magnitude 2^(n-1) is representable only as the negative quotient
+    // INT_MIN. A larger magnitude, or that magnitude with a positive sign,
+    // is the architectural quotient-overflow #DE.
+    guard divided.quotient < positiveLimit
+      || divided.quotient == positiveLimit && negativeQuotient
+    else { return nil }
+    let quotient = negativeQuotient ? (0 &- divided.quotient) & mask : divided.quotient & mask
+    let remainder = dividendNegative ? (0 &- divided.remainder) & mask : divided.remainder & mask
+    return (quotient, remainder)
+  }
+
+  /// Write quotient and remainder of a successful one-operand division. The
+  /// byte form replaces the whole AX lane with quotient in AL and remainder
+  /// in AH; wider forms write accumulator and DX lanes with the same merge
+  /// and zero-extension rules as their multiplication counterparts.
+  private func writeDivisionResult(
+    quotient: UInt64, remainder: UInt64, writeGPR: (UInt64, UInt64) -> Void
+  ) {
+    if width == 1 {
+      let ax = (quotient & 0xff) | ((remainder & 0xff) << 8)
+      writeGPR(0, (originalRegister & ~UInt64(0xffff)) | ax)
+      return
+    }
+    let quotientWrite: UInt64
+    let remainderWrite: UInt64
+    if width == 8 {
+      quotientWrite = quotient
+      remainderWrite = remainder
+    } else if width == 4 {
+      quotientWrite = quotient & 0xffff_ffff
+      remainderWrite = remainder & 0xffff_ffff
+    } else {
+      quotientWrite = (originalRegister & ~UInt64(0xffff)) | (quotient & 0xffff)
+      remainderWrite = (originalPairedRegister & ~UInt64(0xffff)) | (remainder & 0xffff)
+    }
+    writeGPR(0, quotientWrite)
+    writeGPR(2, remainderWrite)
+  }
+
+  /// Complete one memory-source DIV or IDIV exactly. The machine owner's
+  /// read has already happened architecturally; whether the instruction then
+  /// raises #DE depends on those supplied bytes. On `.divideError` no register
+  /// write is made and the run path must raise vector zero at the unchanged
+  /// program counter rather than stepping. On success the writes are one
+  /// retirement and the otherwise undefined status flags preserve the input
+  /// completion image deterministically.
+  public func completeDivisionLoad(
+    _ value: UInt64, flags: UInt64, writeGPR: (UInt64, UInt64) -> Void
+  ) -> X64MMIODivisionCompletion? {
+    guard kind == .div || kind == .idiv else { return nil }
+    let mask = Self.mask(width)
+    let divisor = value & mask
+    let high = width == 1 ? 0 : originalPairedRegister & mask
+    let divided =
+      kind == .div
+      ? Self.unsignedDivisionParts(
+        dividendHigh: high, dividendLow: operand, divisor: divisor, width: width)
+      : Self.signedDivisionParts(
+        dividendHigh: high, dividendLow: operand, divisor: divisor, width: width)
+    guard let divided else { return .divideError }
+    writeDivisionResult(
+      quotient: divided.quotient, remainder: divided.remainder, writeGPR: writeGPR)
+    return .completed(flags: flags)
+  }
+
   /// Apply the supplied memory bytes and invoke `writeGPR` for the register
   ///-destination forms. The returned value is the complete stopped RFLAGS
-  /// image after the instruction.
+  /// image after the instruction. DIV and IDIV are intentionally inert in
+  /// this older shape because only `completeDivisionLoad` can represent
+  /// their device-data-dependent #DE outcome.
   public func completeLoad(
     _ value: UInt64, flags: UInt64, writeGPR: (UInt64, UInt64) -> Void
   ) -> UInt64 {
     let mask = Self.mask(width)
     let memory = value & mask
+    if kind == .div || kind == .idiv {
+      // Division completion is distinguished by its possible #DE outcome and
+      // must use `completeDivisionLoad`. This older flags-only shape cannot
+      // carry that evidence; treating the divisor as an ALU result would be
+      // an invented retirement, so it writes nothing here.
+      return flags
+    }
     if kind == .mul || kind == .imulOne {
       // Memory is the multiplier and the accumulator captured at fault time
       // is the multiplicand. The pair writes are one instruction retirement:

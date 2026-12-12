@@ -2231,6 +2231,12 @@ final class ProviderTests: XCTestCase {
     XCTAssertEqual(invoke(TarwinCall.nodeLookup, [11, 0x2000, 4097, 0, 22, 33]).code, 1)
     XCTAssertEqual(invoke(TarwinCall.nodeLookup, [11, 0xFFF8, 16, 0, 22, 33]).code, 1)
     XCTAssertEqual(invoke(TarwinCall.nodeLookup, [11, 0, 0, 0, 22, 33]).status, 0)
+    XCTAssertEqual(invoke(TarwinCall.nodeLookup, [11, 0x2000, 5, UInt64.max, 22, 33]).status, 0)
+    XCTAssertEqual(invoke(TarwinCall.nodeLookup, [11, 0x2000, 5, UInt64(1) << 32, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.nodeLookup, [11, 0x2000, 5, UInt64.max - 1, 22, 33]).code, 1)
+    calls.context.preflightOutcome = .accessDenied
+    XCTAssertEqual(invoke(TarwinCall.nodeLookup, [11, 0x2000, 5, UInt64(1) << 32, 22, 33]).code, 1)
+    calls.context.preflightOutcome = nil
 
     // List/create/delete rights.
     XCTAssertEqual(invoke(TarwinCall.nodeList, [11, 0, 0x2000, 256, 22, 33]).status, 0)
@@ -2240,6 +2246,10 @@ final class ProviderTests: XCTestCase {
     XCTAssertEqual(invoke(TarwinCall.nodeCreate, [11, 0x2000, 3, 2, 0, 0, 22, 33]).code, 1)
     XCTAssertEqual(invoke(TarwinCall.nodeCreate, [11, 0x2000, 3, 0, 4, 0, 22, 33]).code, 1)
     XCTAssertEqual(invoke(TarwinCall.nodeCreate, [11, 0x2000, 3, 0, 3, 0, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.nodeCreate, [11, 0x2000, 3, 0, 0, UInt64.max, 22, 33]).code, 1)
+    XCTAssertEqual(
+      invoke(TarwinCall.nodeCreate, [11, 0x2000, 3, 0, 0, UInt64(1) << 32, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.nodeCreate, [11, 0x2000, 3, 0, 0, 0xffff_ffff, 22, 33]).status, 0)
     XCTAssertEqual(invoke(TarwinCall.nodeCreate, [11, 0x2000, 256, 0, 0, 0, 22, 33]).code, 1)
     XCTAssertEqual(invoke(TarwinCall.nodeDelete, [11, 0x2000, 3, 0, 22, 33]).status, 0)
     XCTAssertEqual(calls.context.preflights.last?.2, 8192)
@@ -2289,6 +2299,12 @@ final class ProviderTests: XCTestCase {
     XCTAssertEqual(calls.context.preflights.last?.1, 0)
     XCTAssertEqual(calls.context.preflights.last?.3, 22)
     XCTAssertEqual(invoke(TarwinCall.sharedContainerOpen, [0x2000, 4097, 0, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.sharedContainerOpen, [0x2000, 0, 0, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.sharedContainerOpen, [0x2000, 9, UInt64.max, 22, 33]).code, 1)
+    XCTAssertEqual(
+      invoke(TarwinCall.sharedContainerOpen, [0x2000, 9, UInt64(1) << 32, 22, 33]).code, 1)
+    XCTAssertEqual(
+      invoke(TarwinCall.sharedContainerOpen, [0x2000, 9, 0xffff_ffff, 22, 33]).status, 0)
 
     // File.open requires one data-access bit and derives its preflight
     // rights from the mode bits.

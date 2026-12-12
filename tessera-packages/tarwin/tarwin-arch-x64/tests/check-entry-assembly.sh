@@ -97,6 +97,8 @@ for symbol in \
   tarwin_x64_invlpg \
   tarwin_x64_invpcid \
   tarwin_x64_invpcid_all \
+  tarwin_x64_invept \
+  tarwin_x64_invvpid \
   tarwin_x64_invlpgb \
   tarwin_x64_tlbsync \
   tarwin_local_irq_masked \
@@ -366,6 +368,8 @@ for required in ('cmp $TARWIN_X64_XSAVE_EAGER_AVX512_MASK, %r8', 'cmp $TARWIN_X6
 if not (body.index('xsave64 (%r9)') < body.index('mov TARWIN_X64_CONTEXT_RSP(%rsi), %rsp') < body.index('xrstor64 (%r10)') < body.index('rstorssp (%rcx)')):
     raise SystemExit('extended context switch orders XSAVE around the machine transition incorrectly')
 PY
+grep -q invept "$out/disassembly"
+grep -q invvpid "$out/disassembly"
 grep -q invlpgb "$out/disassembly"
 grep -q tlbsync "$out/disassembly"
 python3 - "$out/disassembly" <<'PY'

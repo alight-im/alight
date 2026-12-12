@@ -303,11 +303,12 @@ func main() -> UInt64 {
     msr & (UInt64(1) << (32 + bit)) != 0
   }
   let svmEDX = haveExtendedA ? word(31) : 0
+  let svmASIDCount = haveExtendedA ? UInt32(truncatingIfNeeded: word(29)) : 0
   let hypervisor = X64HypervisorEvidence(
     vmxCPUID: mVMX,
     pinBasedControls: vmxMSRValues[0], primaryControls: vmxMSRValues[1],
     secondaryControls: vmxMSRValues[2], eptVpidCapability: vmxMSRValues[3],
-    svmCPUID: mSVM, svmFeaturesEDX: svmEDX)
+    svmCPUID: mSVM, svmFeaturesEDX: svmEDX, svmASIDCount: svmASIDCount)
   let mVMXMandatory = mVMX
     && allowedOne(vmxMSRValues[0], 7)
     && allowedOne(vmxMSRValues[1], 31)
@@ -316,6 +317,7 @@ func main() -> UInt64 {
     && vmxMSRValues[3] & (UInt64(1) << 6) != 0
     && vmxMSRValues[3] & (UInt64(1) << 14) != 0
   let mSVMMandatory = mSVM
+    && svmASIDCount >= 2
     && svmEDX & 1 != 0
     && svmEDX & (UInt64(1) << 13) != 0
   if hypervisor.vmxMandatory != mVMXMandatory { fail(0x24) }
@@ -379,7 +381,8 @@ func main() -> UInt64 {
   // virtualization evidence.
   let emptyHypervisor = X64HypervisorEvidence(
     vmxCPUID: true, pinBasedControls: 0, primaryControls: 0,
-    secondaryControls: 0, eptVpidCapability: 0, svmCPUID: false, svmFeaturesEDX: 0)
+    secondaryControls: 0, eptVpidCapability: 0, svmCPUID: false, svmFeaturesEDX: 0,
+    svmASIDCount: 0)
   if emptyHypervisor.mandatoryComplete { fail(0x38) }
 
   // The live identity through the production reader, against an independent

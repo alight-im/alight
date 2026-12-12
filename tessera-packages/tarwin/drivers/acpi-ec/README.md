@@ -61,8 +61,10 @@ thermal devices firmware describes answer nothing.
     `EmbeddedControllerACPIRuntime` is the platform-process composition:
     it binds a published host node's slot to its namespace path, evaluates
     `_EC` for the driver, attaches the endpoint to `ECRegionHost` for
-    exactly the driver's lifetime, and routes each alarm taken while events
-    are served to the consumer registered for its exact host and address.
+    exactly the driver's lifetime, exposes that currently attached endpoint
+    by host path for serialized machine-composition inventory, and routes
+    each alarm taken while events are served to the consumer registered for
+    its exact host and address.
     `SmartBatteryAlarmEvidence` decodes alarms from the reserved Smart
     Battery charger, manager or selector, and battery addresses into the
     source-specific ChargerStatus, BatterySystemState or SelectorState, and
@@ -85,20 +87,42 @@ thermal devices firmware describes answer nothing.
     0x04 into their different scale/revision fields. Selection operations
     write the exact one-hot or composite manager SMB nibble, or the
     selector's all-ones do-not-modify nibbles when changing only
-    communication, power or charging connections.
-    `SmartBatteryProbe` reads the slow identity command set and
-    the seven-measurement present-state command set as separate all-or-nothing
-    samples, reads the charger, common manager/selector, manager-specific
-    and selector-specific command sets the same way, carries
-    SpecificationInfo's decimal voltage/current scaling beside
-    the raw words and names the exact command whose failure discards a
-    sample. `SmartBatteryInventoryProbe` probes the three reserved subsystem
+    communication, power or charging connections. The same communication,
+    power and charging connection operations are available through a
+    combined charger/selector's command 0x21 register.
+    `SmartBatteryProbe` reads the slow identity command set — both
+    RemainingCapacityAlarm and RemainingTimeAlarm thresholds, mode, capacity
+    and cycle evidence, ManufactureDate, SpecificationInfo scaling, serial
+    number and identity blocks — and the seven-measurement present-state
+    command set as separate all-or-nothing samples, reads the charger,
+    common manager/selector, manager-specific and selector-specific command
+    sets the same way, carries SpecificationInfo's decimal voltage/current
+    scaling beside the raw words and names the exact command whose failure
+    discards a sample. `SmartBatteryInventoryProbe` probes the three reserved subsystem
     addresses independently: a complete charger or manager/selector sample,
     the identity of the battery presently selected behind the shared battery
     address, address-not-acknowledged as that exact SMBus evidence, and any
     other partial or failed sample with the exact command failure. The
     inventory never treats an unreadable endpoint as absent and never claims
     that the shared battery address enumerates unselected slots.
+    `SmartBatterySlotInventoryProbe` performs that slot enumeration only
+    after command 0x04's revision evidence identifies a system manager or a
+    selector at the manager/selector address, or after ChargerSpecInfo's
+    selector-support bit admits a combined charger/selector and command
+    0x24 carries selector revision 1.0. It selects each supported slot whose
+    presence bit is set for host communication only, reads the complete
+    battery identity presented at the shared battery address, and restores
+    the selection found before probing. Manager restoration preserves even
+    the composite all-ones SMB nibble exactly. Selector operations use the
+    all-ones do-not-modify nibbles for presence, charging and power
+    connections, whether the register is command 0x01 at the selector
+    address or command 0x21 of a combined charger/selector; a selector
+    whose original SMB nibble is neither zero nor one-hot cannot be restored
+    through that defined interface, so its slots are not touched. Empty and
+    unsupported slots produce no battery-address traffic, a charger whose
+    selector-support bit is clear is never probed as a selector, a failed
+    selection is kept distinct from a failed identity sample, and a restore
+    failure is reported rather than leaving the selection state ambiguous.
     `serveEmbeddedControllerEvents` serves the host query's two independent
     halves: it takes a pending host alarm and runs firmware's `_Qxx` method
     when one exists, while completion-only queries are consumed without
@@ -159,8 +183,9 @@ read its events.
   operation-region buffer translation, bus errors as status answers rather
   than endpoint failures, bounded waiting when a host never completes,
   alarm taking and clearing, query-event alarm service, exact alarm routing,
-  runtime `_EC` evaluation and region attachment, and the DeviceKit child
-  driver's provider connection and lifecycle.
+  runtime `_EC` evaluation, host-path endpoint lookup and region attachment
+  for exactly the driver lifetime, and the DeviceKit child driver's provider
+  connection and lifecycle.
 - `SmartBatteryCommandTests` runs the typed Smart Battery, charger and
   manager/selector command channel through the same host model: exact
   command numbers and word byte order, bit-field decoding, block commands,
@@ -169,7 +194,16 @@ read its events.
   SMBus statuses. `SmartBatteryInventoryTests` checks the fixed-address
   inventory's independent endpoint evidence, especially the distinction
   between address-not-acknowledged and a present endpoint whose sample is
-  unreadable.
+  unreadable. `SmartBatterySlotInventoryTests` drives a multiplexed
+  command-boundary model through manager and selector slot enumeration:
+  exact one-hot and do-not-modify selection words, no traffic for empty or
+  unsupported slots, partial identity evidence remaining unreadable rather
+  than absent, reserved control revisions causing no selection writes,
+  exact missing-versus-unreadable control evidence, a failed selection kept
+  distinct from both identity failure and absence without preventing later
+  slots or restoration, combined charger/selector command numbers and
+  support-bit admission, and restoration of zero and one-hot selector
+  selections and raw manager selection nibbles.
 - Benchmarks (`testByteCostStaysFlat`, `testEventCostStaysFlat`,
   `testInterruptCostStaysFlat`,
   `testServingAnEventCostsTheSameHoweverManyCameBefore`) hold the port
@@ -184,13 +218,16 @@ the interface.
 
 ## Not implemented
 
-- Smart-battery devices behind the SMBus host are not yet enumerated slot by
-  slot or driven as power devices. Their commands can be transmitted, their
-  fixed subsystem endpoints inventoried, their manager or selector selection
-  words written and their alarm words decoded here, and
-  `drivers/acpi-power` can translate and route the alarms to control-method
-  power devices, but no selector-slot selection or boot/platform runtime
-  yet composes a machine's smart batteries end to end.
+- Smart-battery devices behind the SMBus host are not yet driven as power
+  devices end to end. Their commands can be transmitted, their fixed
+  subsystem endpoints inventoried, supported and present manager or selector
+  slots enumerated by identity, their selection words written and their
+  alarm words decoded here, and `drivers/acpi-power` can translate and route
+  the alarms to control-method power devices. `SmartBatteryPowerComposition`
+  combines those inventories and routes for one attached host and
+  `SmartBatteryMachineComposition` keys those compositions by host for a
+  machine, but no system boot or driver runtime invokes either composition
+  yet.
 - Using the controller before its driver starts still requires the boot
   process to map the ECDT registers and construct `ECBootController`;
   `EmbeddedControllerBootRuntime` performs the ownership handoff after

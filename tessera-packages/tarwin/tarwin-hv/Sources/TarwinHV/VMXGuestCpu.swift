@@ -1420,8 +1420,32 @@ public struct VMXGuestCpu {
     } else if let operation {
       let value = bus.access(cpu: cpu) { $0.readPage(offset: address & 0xfff) } ?? 0
       var newStack: UInt64?
-      flags = operation.completeLoad(UInt64(value), flags: p.read(Field.rflags)) { index, word in
-        if index & 15 == 4 { newStack = word } else { registers[Self.slot(index)] = word }
+      if operation.kind == .div || operation.kind == .idiv {
+        let divisionOutcome = operation.completeDivisionLoad(
+          UInt64(value), flags: p.read(Field.rflags)
+        ) { index, word in
+          if index & 15 == 4 { newStack = word } else { registers[Self.slot(index)] = word }
+        }
+        guard let division = divisionOutcome else { return .failed }
+        switch division {
+        case .divideError:
+          if configuration.exceptions & 1 != 0 {
+            return .exit(
+              ExitRecord(
+                reason: .exception, address: 0, width: 0, write: false, data: 0,
+                registerIndex: 0),
+              length: 0)
+          }
+          raise(0, error: nil, &p)
+          if let newStack { p.write(Field.rsp, newStack) }
+          return .resume
+        case .completed(let divisionFlags):
+          flags = divisionFlags
+        }
+      } else {
+        flags = operation.completeLoad(UInt64(value), flags: p.read(Field.rflags)) { index, word in
+          if index & 15 == 4 { newStack = word } else { registers[Self.slot(index)] = word }
+        }
       }
       if let newStack { p.write(Field.rsp, newStack) }
       p.write(Field.rflags, flags | 2)
@@ -1620,8 +1644,31 @@ public struct VMXGuestCpu {
       guard operation.width == 4, operation.address & 0xf == 0 else { return .exit(fault, length: 0) }
       let value = bus.access(cpu: cpu) { $0.readPage(offset: operation.address & 0xfff) } ?? 0
       var newStack: UInt64?
-      flags = operation.completeLoad(UInt64(value), flags: p.read(Field.rflags)) { index, word in
-        if index & 15 == 4 { newStack = word } else { registers[Self.slot(index)] = word }
+      if operation.kind == .div || operation.kind == .idiv {
+        let divisionOutcome = operation.completeDivisionLoad(
+          UInt64(value), flags: p.read(Field.rflags)
+        ) { index, word in
+          if index & 15 == 4 { newStack = word } else { registers[Self.slot(index)] = word }
+        }
+        guard let division = divisionOutcome else { return .failed }
+        switch division {
+        case .divideError:
+          if configuration.exceptions & 1 != 0 {
+            return .exit(
+              ExitRecord(
+                reason: .exception, address: 0, width: 0, write: false, data: 0,
+                registerIndex: 0),
+              length: 0)
+          }
+          raise(0, error: nil, &p)
+          return .resume
+        case .completed(let divisionFlags):
+          flags = divisionFlags
+        }
+      } else {
+        flags = operation.completeLoad(UInt64(value), flags: p.read(Field.rflags)) { index, word in
+          if index & 15 == 4 { newStack = word } else { registers[Self.slot(index)] = word }
+        }
       }
       if let newStack { p.write(Field.rsp, newStack) }
       p.write(Field.rflags, flags | 2)
@@ -1851,6 +1898,7 @@ public struct VMXGuestCpu {
     p.write(Field.rsp, registers[15])
     p.write(Field.rip, pc)
     p.write(Field.rflags, flags | 2)
+    var interceptedException: ExitRecord?
     switch completion.resume() {
     case .incomplete: return .incomplete
     case .enter: break
@@ -1904,6 +1952,7 @@ public struct VMXGuestCpu {
         return .exit(record)
       }
       var step = UInt64(length)
+      var completesInstruction = true
       if let access {
         let registers = self.registers
         var stack: UInt64?
@@ -1914,11 +1963,35 @@ public struct VMXGuestCpu {
       } else if let readOperation {
         let registers = self.registers
         var stack: UInt64?
-        flags = readOperation.completeLoad(value, flags: flags) { index, word in
-          if index & 15 == 4 { stack = word } else { registers[Self.slot(index)] = word }
+        if readOperation.kind == .div || readOperation.kind == .idiv {
+          let divisionOutcome = readOperation.completeDivisionLoad(value, flags: flags) { index, word in
+            if index & 15 == 4 { stack = word } else { registers[Self.slot(index)] = word }
+          }
+          guard let division = divisionOutcome else { return .failed }
+          switch division {
+          case .divideError:
+            // The device read completed. If the monitor intercepts #DE, the
+            // fault it asked to see is a new architectural exit; otherwise
+            // the exception is delivered by the next guest entry. Either way
+            // the unstepped division has not retired.
+            if configuration.exceptions & 1 != 0 {
+              interceptedException = ExitRecord(
+                reason: .exception, address: 0, width: 0, write: false, data: 0,
+                registerIndex: 0)
+            } else {
+              raise(0, error: nil, &p)
+            }
+            completesInstruction = false
+          case .completed(let divisionFlags):
+            flags = divisionFlags
+          }
+        } else {
+          flags = readOperation.completeLoad(value, flags: flags) { index, word in
+            if index & 15 == 4 { stack = word } else { registers[Self.slot(index)] = word }
+          }
         }
         if let stack { p.write(Field.rsp, stack) }
-        p.write(Field.rflags, flags | 2)
+        if completesInstruction { p.write(Field.rflags, flags | 2) }
       } else if let string = stringOperation {
         let registers = self.registers
         switch string.kind {
@@ -1946,13 +2019,17 @@ public struct VMXGuestCpu {
         default: rax = value & 0xffff_ffff
         }
       }
-      advance(&p, by: step)
+      if completesInstruction { advance(&p, by: step) }
     }
     access = nil
     readOperation = nil
     modifyOperation = nil
     stringOperation = nil
     publishSteal(&p)
+    if let interceptedException {
+      completion.exited(interceptedException, instructionLength: 0)
+      return .exit(interceptedException)
+    }
     if halted {
       // Whatever ended the halt, a kick that arrived during it is spent.
       halted = false

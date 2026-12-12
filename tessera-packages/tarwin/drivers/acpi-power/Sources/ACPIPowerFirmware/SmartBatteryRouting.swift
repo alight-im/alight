@@ -182,3 +182,90 @@ public final class SmartBatteryAlarmService: Sendable {
 
   deinit { detach() }
 }
+
+/// What a smart-battery power composition needs in order to reach the
+/// serialized SMBus host endpoint already attached for one firmware node.
+/// The production table is `EmbeddedControllerACPIRuntime`; the protocol
+/// keeps the composition testable without publishing a parallel host
+/// interface or weakening the endpoint's transaction ownership.
+public protocol SmartBatterySMBusEndpointTable: Sendable {
+  func smbusEndpoint(hostPath: String) -> (any EmbeddedControllerSMBusEndpoint)?
+}
+
+extension EmbeddedControllerACPIRuntime: SmartBatterySMBusEndpointTable {}
+
+/// The two pieces of platform-process composition one smart-battery power
+/// service uses: the live SMBus endpoint for inventory probes and the exact
+/// alarm routes for the same host.
+public protocol SmartBatteryPowerRuntime: SmartBatteryAlarmRouteTable,
+  SmartBatterySMBusEndpointTable
+{}
+
+extension EmbeddedControllerACPIRuntime: SmartBatteryPowerRuntime {}
+
+/// Why a smart-battery power composition could not be constructed.
+public enum SmartBatteryPowerCompositionError: Error, Equatable, Sendable {
+  /// The named firmware node has no currently attached SMBus host endpoint.
+  /// This is composition state, not evidence that the hardware is absent.
+  case endpointUnavailable(String)
+}
+
+/// The inventoried and alarm-routed smart-battery subsystem behind one
+/// EC SMBus host.
+///
+/// Construction uses the host endpoint already attached for firmware's
+/// operation regions. It first enumerates supported and present slots
+/// through the selected manager, selector or combined charger/selector
+/// control interpretation, then probes the three fixed subsystem addresses
+/// and only then routes alarms with that fixed inventory as the bridge's
+/// seed. Probing the fixed endpoints after slot enumeration keeps the seed
+/// closest to the start of alarm routing: when restoration succeeds the
+/// selection is the one originally found, and when restoration fails the
+/// later manager sample either reports the actual state left behind or is
+/// itself unreadable rather than seeding the bridge with stale selection
+/// evidence. The selected-battery identity remains inventory evidence rather
+/// than alarm seed state. A restoration failure stays exact in
+/// `slotInventory` instead of being hidden by the alarm service.
+///
+/// The machine composition still supplies `SmartBatteryPowerTargets`: SMBus
+/// slot numbers never name namespace devices by themselves. Probing must be
+/// serialized with other users of selection-dependent battery commands on
+/// the host, exactly as `SmartBatterySlotInventoryProbe` requires; this type
+/// does not invent a second serialization domain around firmware's AML
+/// evaluation.
+public final class SmartBatteryPowerComposition: Sendable {
+  public let hostPath: String
+  public let fixedInventory: SmartBatterySubsystemInventory
+  public let slotInventory: SmartBatterySlotInventory
+  private let service: SmartBatteryAlarmService
+
+  public init(
+    runtime: any SmartBatteryPowerRuntime, hostPath: String,
+    targets: SmartBatteryPowerTargets,
+    usesPacketErrorChecking: Bool = false,
+    controlLocation: SmartBatterySlotControlLocation = .systemManagerOrSelector
+  ) throws(SmartBatteryPowerCompositionError) {
+    guard let endpoint = runtime.smbusEndpoint(hostPath: hostPath) else {
+      throw .endpointUnavailable(hostPath)
+    }
+
+    let slots = SmartBatterySlotInventoryProbe(
+      bus: endpoint, usesPacketErrorChecking: usesPacketErrorChecking,
+      controlLocation: controlLocation
+    ).inventory()
+    let fixed = SmartBatteryInventoryProbe(
+      bus: endpoint, usesPacketErrorChecking: usesPacketErrorChecking
+    ).inventory()
+
+    self.hostPath = hostPath
+    fixedInventory = fixed
+    slotInventory = slots
+    service = SmartBatteryAlarmService(
+      routes: runtime, hostPath: hostPath, targets: targets, inventory: fixed)
+  }
+
+  /// Ends alarm routing. The inventories remain exactly what construction
+  /// probed; detaching does not turn later hardware change into either
+  /// absence or stale presence evidence.
+  public func detach() { service.detach() }
+}

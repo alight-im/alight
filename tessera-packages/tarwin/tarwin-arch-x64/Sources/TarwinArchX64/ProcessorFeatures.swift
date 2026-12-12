@@ -116,6 +116,17 @@ public enum X64ProcessorAddressWidthEvidence: Equatable, Sendable {
 public struct X64HypervisorEvidence: Sendable {
   public let vmxMandatory: Bool
   public let svmMandatory: Bool
+  /// INVEPT extent evidence decoded from the same MSR used for admission.
+  public let eptInvalidation: X64EPTInvalidationCapabilities
+  /// INVVPID extent evidence decoded from the same MSR used for admission.
+  public let vpidInvalidation: X64VPIDInvalidationCapabilities
+  /// SVM TLB_CONTROL selective-flush evidence decoded from the same CPUID
+  /// feature word used for admission.
+  public let svmTLBFlush: X64SVMTLBFlushCapabilities
+  /// CPUID.8000000A:EBX, the count of implemented guest ASIDs. Zero is
+  /// reserved by Tarwin's identifier pools, so at least two implemented IDs
+  /// are required before the SVM interface is usable for guests.
+  public let svmASIDCount: UInt32
   @_semantics("tarwin.context.any")
   public var mandatoryComplete: Bool { vmxMandatory || svmMandatory }
 
@@ -127,12 +138,17 @@ public struct X64HypervisorEvidence: Sendable {
     secondaryControls: UInt64,
     eptVpidCapability: UInt64,
     svmCPUID: Bool,
-    svmFeaturesEDX: UInt64
+    svmFeaturesEDX: UInt64,
+    svmASIDCount: UInt32
   ) {
     @_semantics("tarwin.context.any")
     func allowedOne(_ msr: UInt64, _ bit: UInt64) -> Bool {
       msr & (UInt64(1) << (32 + bit)) != 0
     }
+    eptInvalidation = X64EPTInvalidationCapabilities(rawValue: eptVpidCapability)
+    vpidInvalidation = X64VPIDInvalidationCapabilities(rawValue: eptVpidCapability)
+    svmTLBFlush = X64SVMTLBFlushCapabilities(featuresEDX: svmFeaturesEDX)
+    self.svmASIDCount = svmCPUID ? svmASIDCount : 0
     vmxMandatory = vmxCPUID
       && allowedOne(pinBasedControls, 7)  // posted interrupts
       && allowedOne(primaryControls, 31)  // secondary controls activate
@@ -141,6 +157,7 @@ public struct X64HypervisorEvidence: Sendable {
       && eptVpidCapability & (UInt64(1) << 6) != 0  // four-level EPT walk
       && eptVpidCapability & (UInt64(1) << 14) != 0  // write-back EPT memory type
     svmMandatory = svmCPUID
+      && self.svmASIDCount >= 2
       && svmFeaturesEDX & 1 != 0  // nested paging
       && svmFeaturesEDX & (UInt64(1) << 13) != 0  // AVIC
   }
@@ -446,6 +463,18 @@ public struct X64ProcessorSetFeatures: Sendable {
   public private(set) var minimumLinearAddressBits: UInt8 = 0
   /// Whether every inserted CPU carried validated address-width evidence.
   public private(set) var addressWidthsOnEveryCPU = true
+  /// IA32_VMX_EPT_VPID_CAP bits present on every inserted CPU. As with the
+  /// VMX interface bit, publication is closed unless VMX itself is usable on
+  /// every CPU; intersecting zero evidence from an SVM-only CPU never makes
+  /// that machine look like a VMX machine.
+  private var intersectedVMXInvalidationCapability: UInt64 = 0
+  /// CPUID.8000000A:EDX bits relevant to SVM selective TLB flushes,
+  /// intersected across inserted CPUs and published only for a machine-wide
+  /// SVM interface.
+  private var intersectedSVMTLBFlushFeatures: UInt64 = 0
+  /// Smallest implemented guest-ASID count across inserted CPUs. Publication
+  /// remains closed unless the SVM interface itself is usable machine-wide.
+  private var minimumSVMASIDCount: UInt32 = 0
   // Exact stateful optional-feature evidence intersected across insertions.
   // It is private because raw intersection without the support closure is an
   // implementation detail; callers consume the fail-closed publication below.
@@ -492,6 +521,9 @@ public struct X64ProcessorSetFeatures: Sendable {
     if first {
       commonOptionalFeatures = cpu.target.optionalFeatures
       commonCacheLineMaintenance = cpu.target.cacheLineMaintenance
+      intersectedVMXInvalidationCapability = cpu.hypervisor.eptInvalidation.rawValue
+      intersectedSVMTLBFlushFeatures = cpu.hypervisor.svmTLBFlush.featuresEDX
+      minimumSVMASIDCount = cpu.hypervisor.svmASIDCount
       intersectedOptionalMachineFeatures = cpu.target.optionalMachineFeatures
     } else {
       commonOptionalFeatures.formIntersection(cpu.target.optionalFeatures)
@@ -500,6 +532,9 @@ public struct X64ProcessorSetFeatures: Sendable {
       } else {
         commonCacheLineMaintenance = nil
       }
+      intersectedVMXInvalidationCapability &= cpu.hypervisor.eptInvalidation.rawValue
+      intersectedSVMTLBFlushFeatures &= cpu.hypervisor.svmTLBFlush.featuresEDX
+      minimumSVMASIDCount = min(minimumSVMASIDCount, cpu.hypervisor.svmASIDCount)
       if let current = intersectedOptionalMachineFeatures {
         intersectedOptionalMachineFeatures = current.intersected(with: cpu.target.optionalMachineFeatures)
       }
@@ -543,6 +578,44 @@ public struct X64ProcessorSetFeatures: Sendable {
   @_semantics("tarwin.context.any")
   public var machineWideHypervisorInterface: Bool {
     supportsTarwin && (vmxMandatoryOnEveryCPU || svmMandatoryOnEveryCPU)
+  }
+
+  /// INVEPT extent evidence usable on every CPU of a machine-wide VMX
+  /// interface. Nil for no uniform VMX interface; the returned value may still
+  /// report no INVEPT forms, in which case retirement through this mechanism
+  /// is impossible and composition must fail closed.
+  @_semantics("tarwin.context.any")
+  public var machineWideEPTInvalidationCapabilities: X64EPTInvalidationCapabilities? {
+    guard supportsTarwin, vmxMandatoryOnEveryCPU else { return nil }
+    return X64EPTInvalidationCapabilities(rawValue: intersectedVMXInvalidationCapability)
+  }
+
+  /// INVVPID extent evidence usable on every CPU of a machine-wide VMX
+  /// interface, with the same publication rule as INVEPT.
+  @_semantics("tarwin.context.any")
+  public var machineWideVPIDInvalidationCapabilities: X64VPIDInvalidationCapabilities? {
+    guard supportsTarwin, vmxMandatoryOnEveryCPU else { return nil }
+    return X64VPIDInvalidationCapabilities(rawValue: intersectedVMXInvalidationCapability)
+  }
+
+  /// SVM selective TLB flush evidence usable on every CPU of a machine-wide
+  /// SVM interface. The all-ASIDs TLB_CONTROL operation remains available as
+  /// the architectural broad baseline even when this reports no selective
+  /// flush support.
+  @_semantics("tarwin.context.any")
+  public var machineWideSVMTLBFlushCapabilities: X64SVMTLBFlushCapabilities? {
+    guard supportsTarwin, svmMandatoryOnEveryCPU else { return nil }
+    return X64SVMTLBFlushCapabilities(featuresEDX: intersectedSVMTLBFlushFeatures)
+  }
+
+  /// The machine-wide implemented guest-ASID count for a uniform SVM
+  /// interface. Identifier pools use this as their exclusive upper bound; nil
+  /// means no machine-wide SVM interface and therefore no machine-wide pool
+  /// capacity answer.
+  @_semantics("tarwin.context.any")
+  public var machineWideSVMASIDCount: UInt32? {
+    guard supportsTarwin, svmMandatoryOnEveryCPU else { return nil }
+    return minimumSVMASIDCount
   }
 
   /// Exact optional stateful-machine-feature evidence usable on every inserted
@@ -736,7 +809,9 @@ public let x64RuntimeFeatureSnapshotWordCount = 52
       secondaryControls: secondaryControls,
       eptVpidCapability: eptVpidCapability,
       svmCPUID: target.svm,
-      svmFeaturesEDX: extendedMaximum >= 0x8000_000a ? svmFeatureRow : 0)
+      svmFeaturesEDX: extendedMaximum >= 0x8000_000a ? svmFeatureRow : 0,
+      svmASIDCount: extendedMaximum >= 0x8000_000a
+        ? UInt32(truncatingIfNeeded: unsafe snapshot[29]) : 0)
     return X64CPUFeatureEvidence(target: target, hypervisor: hypervisor)
   }
 

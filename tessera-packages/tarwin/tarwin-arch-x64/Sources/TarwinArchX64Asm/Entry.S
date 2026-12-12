@@ -2863,6 +2863,34 @@ tarwin_x64_invpcid_all:
     invpcid (%rsp), %rax
     add $16, %rsp
     ret
+/* One INVEPT for a caller-built 128-bit descriptor. INVEPT reports both
+ * VMfailInvalid (CF) and VMfailValid (ZF) through flags; reduce either flag
+ * to boolean failure rather than guessing at a VM-instruction error the
+ * caller cannot inspect without a current VMCS. */
+.balign 16
+.globl tarwin_x64_invept
+.type tarwin_x64_invept, @function
+tarwin_x64_invept:
+    xor %eax, %eax
+    invept (%rsi), %rdi
+    setc %al
+    setz %cl
+    or %cl, %al
+    xor $1, %al
+    ret
+/* One INVVPID for a caller-built 128-bit descriptor, with the same boolean
+ * reduction of VMfailInvalid/VMfailValid as INVEPT. */
+.balign 16
+.globl tarwin_x64_invvpid
+.type tarwin_x64_invvpid, @function
+tarwin_x64_invvpid:
+    xor %eax, %eax
+    invvpid (%rsi), %rdi
+    setc %al
+    setz %cl
+    or %cl, %al
+    xor $1, %al
+    ret
 .balign 16
 .globl tarwin_x64_invlpgb
 .type tarwin_x64_invlpgb, @function

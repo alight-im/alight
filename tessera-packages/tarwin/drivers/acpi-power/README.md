@@ -69,6 +69,20 @@ changed.
   - `PowerSupplySummary` is the arithmetic from every battery's and
     adapter's reading to the machine's figures: one percentage weighted by
     capacity, one state, external power, time left and draw.
+  - `BatteryReading(smartBatteryIdentity:state:)` translates Smart Battery
+    identity and present-state samples into the same family units. Charge
+    capacities become energy at design voltage, measured voltage turns
+    current magnitude into power, full and terminate-discharge status bits
+    preserve their exact state evidence, health divides the unscaled full
+    and design capacity words because their common scale cancels, and times
+    divide raw capacity and rate counts after the same cancellation; power
+    mode applies measured voltage at full rational precision before the one
+    integer conversion to seconds. A relative state of charge above the
+    specification's 0-to-100 range and arithmetic that cannot fit the
+    family's integers are unknown rather than clamped.
+    `ChargerReading(smartBatteryChargerStatus:)`
+    carries the smart charger's exact AC-presence bit without turning its
+    charging-operation or regulation bits into power-source facts.
   - `SmartBatteryAlarmBridge` translates SMBus alarms from the reserved
     Smart Battery charger, system manager or selector, and battery
     addresses into the notifications control-method power devices already
@@ -108,6 +122,25 @@ changed.
     bridge it routes; given a `SmartBatterySubsystemInventory`, it seeds
     exactly the complete charger and manager or selector samples and does
     not invent words for endpoints that were missing or unreadable.
+    `SmartBatteryPowerComposition` is the next composition step for one
+    attached host: it enumerates the supported and present slots through
+    the manager, selector or combined charger/selector control evidence,
+    probes the fixed subsystem inventory, and only then starts alarm routing
+    seeded with that later fixed inventory. It refuses a host whose endpoint
+    is not attached; absent, unreadable and reserved subsystem evidence remains
+    exact in the two inventories rather than becoming an empty machine or
+    an inference about namespace topology.
+    `SmartBatteryMachineComposition` is the machine-level half: the
+    topology decision of which EC SMBus hosts carry smart-battery power
+    devices at all, how each host's slots map to namespace devices, and
+    where its slot control registers live, and one composition per host
+    keyed exactly by host path. Hosts the topology does not map attach as
+    no composition rather than an error; re-attaching a host retires its
+    previous composition before the replacement routes so the retired
+    service never removes the replacement's routes, and a re-attach whose
+    endpoint is unavailable leaves the live routing untouched. Detaching
+    an unattached host is a no-op, and `detachAll` retires every
+    composition in path order when the machine is torn down.
 
 A reading is held by the driver and changes only when firmware notifies,
 when the device resumes, or when a client asks (`refresh`). A reading that
@@ -128,6 +161,21 @@ decodes alarm word order and source-specific status fields and checks the
 exact conservative notification transitions of the alarm bridge, precise
 first-alarm transitions from seeded inventory words, plus the service
 composition's exact host routing, notification delivery into the machine's
-slot mapping and exactly-once detach.
+slot mapping and exactly-once detach. `SmartBatteryPowerCompositionTests`
+checks refusal before endpoint attachment, fixed and slot inventory probing
+in command order, packet-error-checking propagation, absence-driven
+avoidance of selection traffic, seeded first-alarm precision and
+exactly-once composition detach.
+`SmartBatteryMachineCompositionTests` checks the machine-level keying:
+unmapped hosts attaching as no composition, endpoint refusal before any
+routing is touched, exact replacement order on re-attach, live routing
+surviving a failed re-attach, exactly-once and no-op detachment,
+independence of two hosts, path-ordered `detachAll` retirement, and
+per-host packet-error-checking propagation.
+`SmartBatteryReadingTests` checks charge-mode and power-mode unit
+conversion, health rounding, raw-ratio and exact-rational time conversion
+including a denominator wider than UInt64, full and critical status
+evidence, out-of-range percentages, zero-voltage power evidence, failed
+energy conversion and exact smart-charger AC presence.
 
     nice -n 10 swift test -j 2 --filter ACPIPowerDevicesTests

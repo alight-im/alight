@@ -128,6 +128,10 @@ public struct NamespaceCalls<C: NamespaceContext>: CallProvider {
     return Self.map(failure)
   }
 
+  private static func namespaceRightsValid(_ rights: UInt64, allowsSame: Bool) -> Bool {
+    rights & ~UInt64(0xffff_ffff) == 0 || (allowsSame && rights == UInt64.max)
+  }
+
   private mutating func pathChecked(
     _ pointer: UInt64, _ length: UInt64, singleComponent: Bool
   ) -> CallResult? {
@@ -149,6 +153,10 @@ public struct NamespaceCalls<C: NamespaceContext>: CallProvider {
       // Traverse cannot be preflighted statically: whether the path descends
       // is content. The boundary enforces it per component; the handle's
       // type and the port are still proved before any user memory is read.
+      let requestedRights = unsafe words[3]
+      guard Self.namespaceRightsValid(requestedRights, allowsSame: true) else {
+        return Self.error(1)
+      }
       if let failure = unsafe preflightResult(words[0], Self.nodeKind, 0, words[4]) { return failure }
       if let failure = unsafe pathChecked(words[1], words[2], singleComponent: false) { return failure }
       return unsafe Self.map(context.forward(number: number, words: words))
@@ -158,23 +166,26 @@ public struct NamespaceCalls<C: NamespaceContext>: CallProvider {
       else { return Self.error(1) }
       return unsafe Self.map(context.forward(number: number, words: words))
     case TarwinCall.nodeCreate:
-      if let failure = unsafe preflightResult(words[0], Self.nodeKind, 4096, words[6]) { return failure }
-      guard unsafe words[3] <= 1, unsafe words[4] & ~3 == 0, unsafe words[4] != 3 else {
+      let requestedRights = unsafe words[5]
+      guard unsafe words[3] <= 1, unsafe words[4] & ~3 == 0, unsafe words[4] != 3,
+        Self.namespaceRightsValid(requestedRights, allowsSame: false)
+      else {
         return Self.error(1)
       }
+      if let failure = unsafe preflightResult(words[0], Self.nodeKind, 4096, words[6]) { return failure }
       if let failure = unsafe pathChecked(words[1], words[2], singleComponent: true) { return failure }
       return unsafe Self.map(context.forward(number: number, words: words))
     case TarwinCall.nodeDelete:
-      if let failure = unsafe preflightResult(words[0], Self.nodeKind, 8192, words[4]) { return failure }
       guard unsafe words[3] & ~3 == 0 else { return Self.error(1) }
+      if let failure = unsafe preflightResult(words[0], Self.nodeKind, 8192, words[4]) { return failure }
       if let failure = unsafe pathChecked(words[1], words[2], singleComponent: true) { return failure }
       return unsafe Self.map(context.forward(number: number, words: words))
     case TarwinCall.nodeRename:
       // Both directories are proved before user memory: Delete on the
       // source, Create on the destination.
+      guard unsafe words[6] & ~3 == 0, unsafe words[6] != 3 else { return Self.error(1) }
       if let failure = unsafe preflightResult(words[0], Self.nodeKind, 8192, words[7]) { return failure }
       if let failure = unsafe preflightResult(words[3], Self.nodeKind, 4096, words[7]) { return failure }
-      guard unsafe words[6] & ~3 == 0, unsafe words[6] != 3 else { return Self.error(1) }
       if let failure = unsafe pathChecked(words[1], words[2], singleComponent: true) { return failure }
       if let failure = unsafe pathChecked(words[4], words[5], singleComponent: true) { return failure }
       return unsafe Self.map(context.forward(number: number, words: words))
@@ -194,8 +205,13 @@ public struct NamespaceCalls<C: NamespaceContext>: CallProvider {
       // The id buffer names the container; the entitlement check is the
       // boundary's because it depends on the caller's entitlement set. A zero
       // handle with a zero kind preflights the completion port only.
+      let requestedRights = unsafe words[2]
+      guard Self.namespaceRightsValid(requestedRights, allowsSame: false) else {
+        return Self.error(1)
+      }
       if let failure = unsafe preflightResult(0, 0, 0, words[3]) { return failure }
-      guard unsafe words[1] <= 4096, unsafe words[1] == 0 || context.spanInRange(words[0], words[1])
+      guard unsafe words[1] != 0, unsafe words[1] <= 4096,
+        unsafe context.spanInRange(words[0], words[1])
       else { return Self.error(1) }
       return unsafe Self.map(context.forward(number: number, words: words))
     case TarwinCall.fileOpen:

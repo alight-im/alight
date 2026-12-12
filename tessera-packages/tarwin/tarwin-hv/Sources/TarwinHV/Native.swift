@@ -19,9 +19,10 @@ public struct ExitRecord {
   public let hypercall: HypercallInfo?
   /// True for an x64 vector-memory move: `registerIndex` names an
   /// XMM/YMM register of the vector-state image rather than a GPR, and the
-  /// access bytes never travel in `data` — a store's bytes are the register's
-  /// lanes of the stopped vCPU's vector-state register set, a load is merged
-  /// there by the VMM and the kernel only steps past the instruction.
+  /// access bytes never travel in `data` — a store's source is the register's
+  /// lanes of the stopped vCPU's vector-state register set, transformed only
+  /// as the decoded instruction requires, a load is merged there by the VMM
+  /// and the kernel only steps past the instruction.
   public let vector: Bool
 
   public init(

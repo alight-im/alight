@@ -392,15 +392,222 @@ private func x64Compare(
   #expect(overflowingFlags == 0x8d7)
 }
 
-@Test func x64MemorySourceMultiplyRefusesDivisionAndMalformedEvidenceExactly() {
-  // DIV and IDIV can fault as a function of the device bytes, so they stay
-  // on the architectural escape path; NOT and NEG are memory-destination
-  // read-modify-write operations owned by the ordered-pair decoder.
-  #expect(x64Compare([0xf6, 0x33]) == nil)  // div byte [rbx]
-  #expect(x64Compare([0xf6, 0x3b]) == nil)  // idiv byte [rbx]
+@Test func x64MemorySourceDivisionByteWritesAXAndFaultsWithoutWrites() throws {
+  // div byte [rbx] (f6 /6): AX is the sixteen-bit dividend. 4660 / 52 is
+  // quotient 89 and remainder 32, committed together as AH:AL = 20:59 in
+  // AX while the unaffected upper accumulator bits stay exactly stopped.
+  let byte = try #require(
+    x64Compare([0xf6, 0x33], registers: [0: 0xaaaa_0000_bbbb_1234, 2: UInt64.max]))
+  #expect(byte.kind == .div && byte.width == 1 && byte.instructionLength == 2)
+  #expect(byte.register == 0 && byte.exit().registerIndex == 0)
+  var writes: [UInt64: UInt64] = [:]
+  let division = byte.completeDivisionLoad(0x34, flags: 0x8d7) { index, word in
+    writes[index] = word
+  }
+  #expect(division == .completed(flags: 0x8d7))
+  #expect(writes == [0: 0xaaaa_0000_bbbb_2059])
+
+  // The same dividend divided by 0x12 has quotient 258, outside AL. That is
+  // the device-data-dependent #DE outcome: no partial AX or DX write exists.
+  var forbiddenWrites: [UInt64: UInt64] = [:]
+  let overflowing = byte.completeDivisionLoad(0x12, flags: 0x8d7) { index, word in
+    forbiddenWrites[index] = word
+  }
+  #expect(overflowing == .divideError)
+  #expect(forbiddenWrites.isEmpty)
+
+  // Division by zero is the same architectural fault outcome.
+  #expect(byte.completeDivisionLoad(0, flags: 0x8d7) { _, _ in } == .divideError)
+
+  // The older flags-only completion shape cannot represent this fault. It is
+  // deliberately fail-closed rather than turning the divisor into a result.
+  var legacyWrites = 0
+  #expect(byte.completeLoad(0x34, flags: 0x8d7) { _, _ in legacyWrites += 1 } == 0x8d7)
+  #expect(legacyWrites == 0)
+}
+
+@Test func x64MemorySourceDivisionWritesExactDividendPairsAcrossWidths() throws {
+  // div word [rbx]: DX:AX = 1:0 is 65536; divided by two the quotient is
+  // 0x8000 and remainder zero. Each sixteen-bit destination lane merges
+  // independently into its stopped register image.
+  let word = try #require(
+    x64Compare(
+      [0x66, 0xf7, 0x33],
+      registers: [0: 0xaaaa_0000_bbbb_0000, 2: 0x5555_0000_dddd_0001]))
+  #expect(word.kind == .div && word.width == 2)
+  var wordWrites: [UInt64: UInt64] = [:]
+  #expect(
+    word.completeDivisionLoad(2, flags: 0x202) { index, value in
+      wordWrites[index] = value
+    } == .completed(flags: 0x202))
+  #expect(wordWrites == [0: 0xaaaa_0000_bbbb_8000, 2: 0x5555_0000_dddd_0000])
+
+  // div dword [rbx]: EDX:EAX = 3:0 is 3*2^32. Dividing by seven gives
+  // quotient 0x6db6db6d and remainder five, with both thirty-two-bit
+  // writes zero-extending into sixty-four-bit register images.
+  let dword = try #require(
+    x64Compare([0xf7, 0x33], registers: [0: 0, 2: 3]))
+  #expect(dword.kind == .div && dword.width == 4)
+  var dwordWrites: [UInt64: UInt64] = [:]
+  #expect(
+    dword.completeDivisionLoad(7, flags: 0x202) { index, value in
+      dwordWrites[index] = value
+    } == .completed(flags: 0x202))
+  #expect(dwordWrites == [0: 0x6db6_db6d, 2: 5])
+
+  // RDX:RAX = 1:0 divided by one has quotient 2^64, outside RAX. Even though
+  // the low dividend is zero this is quotient overflow, not a zero result.
+  let qwordOverflow = try #require(
+    x64Compare([0x48, 0xf7, 0x33], registers: [0: 0, 2: 1]))
+  #expect(qwordOverflow.kind == .div && qwordOverflow.width == 8)
+  var overflowWrites = 0
+  #expect(
+    qwordOverflow.completeDivisionLoad(1, flags: 0x202) { _, _ in overflowWrites += 1 }
+      == .divideError)
+  #expect(overflowWrites == 0)
+}
+
+@Test func x64MemorySourceSignedDivisionTruncatesTowardZeroExactly() throws {
+  // idiv word [rbx]: DX:AX = ffff:fffa is -6. Dividing by three truncates
+  // toward zero to quotient -2 and remainder zero.
+  let word = try #require(
+    x64Compare(
+      [0x66, 0xf7, 0x3b],
+      registers: [0: 0xaaaa_0000_bbbb_fffa, 2: 0x5555_0000_dddd_ffff]))
+  #expect(word.kind == .idiv && word.width == 2)
+  var wordWrites: [UInt64: UInt64] = [:]
+  #expect(
+    word.completeDivisionLoad(3, flags: 0x202) { index, value in
+      wordWrites[index] = value
+    } == .completed(flags: 0x202))
+  #expect(wordWrites == [0: 0xaaaa_0000_bbbb_fffe, 2: 0x5555_0000_dddd_0000])
+
+  // EDX:EAX = 7 divided by -3 is quotient -2 remainder +1: truncation is
+  // toward zero and the remainder carries the dividend's sign.
+  let mixedSigns = try #require(
+    x64Compare([0xf7, 0x3b], registers: [0: 7, 2: 0]))
+  var mixedWrites: [UInt64: UInt64] = [:]
+  #expect(
+    mixedSigns.completeDivisionLoad(0xffff_fffd, flags: 0x202) { index, value in
+      mixedWrites[index] = value
+    } == .completed(flags: 0x202))
+  #expect(mixedWrites == [0: 0xffff_fffe, 2: 1])
+
+  // RDX:RAX is the sign-extended qword dividend -6. The signed form writes
+  // full qword quotient -2 and remainder zero.
+  let qword = try #require(
+    x64Compare(
+      [0x48, 0xf7, 0x3b], registers: [0: 0xffff_ffff_ffff_fffa, 2: UInt64.max]))
+  var qwordWrites: [UInt64: UInt64] = [:]
+  #expect(
+    qword.completeDivisionLoad(3, flags: 0x202) { index, value in
+      qwordWrites[index] = value
+    } == .completed(flags: 0x202))
+  #expect(qwordWrites == [0: 0xffff_ffff_ffff_fffe, 2: 0])
+
+  // INT64_MIN / -1 and positive 2^63 / 1 are both signed quotient-overflow
+  // #DE forms. No register write is invented for either one.
+  let minimum = try #require(
+    x64Compare(
+      [0x48, 0xf7, 0x3b], registers: [0: 0x8000_0000_0000_0000, 2: UInt64.max]))
+  #expect(minimum.completeDivisionLoad(UInt64.max, flags: 0x202) { _, _ in } == .divideError)
+  let positiveOverflow = try #require(
+    x64Compare(
+      [0x48, 0xf7, 0x3b], registers: [0: 0x8000_0000_0000_0000, 2: 0]))
+  #expect(positiveOverflow.completeDivisionLoad(1, flags: 0x202) { _, _ in } == .divideError)
+}
+
+@Test func x64MemorySourceDivisionBoundaryAndRemainderSignsAreExact() throws {
+  // idiv byte [rbx]: AX = fffb is -5. Dividing by two truncates toward
+  // zero, producing quotient -2 in AL and remainder -1 in AH. The rest of
+  // the stopped accumulator image is not part of the byte writeback.
+  let byte = try #require(
+    x64Compare([0xf6, 0x3b], registers: [0: 0xaaaa_0000_bbbb_fffb]))
+  var byteWrites: [UInt64: UInt64] = [:]
+  #expect(
+    byte.completeDivisionLoad(2, flags: 0x202) { index, value in
+      byteWrites[index] = value
+    } == .completed(flags: 0x202))
+  #expect(byteWrites == [0: 0xaaaa_0000_bbbb_fffe])
+
+  // The signed byte dividend INT16_MIN divided by -1 produces +32768,
+  // outside AL's signed range. Dividend -128 divided by one is instead
+  // exactly the negative quotient boundary INT8_MIN, with zero remainder.
+  let minimum = try #require(
+    x64Compare([0xf6, 0x3b], registers: [0: 0x8000]))
+  #expect(minimum.completeDivisionLoad(0xff, flags: 0x202) { _, _ in } == .divideError)
+  let negativeBoundary = try #require(
+    x64Compare([0xf6, 0x3b], registers: [0: 0xff80]))
+  var minimumWrites: [UInt64: UInt64] = [:]
+  #expect(
+    negativeBoundary.completeDivisionLoad(1, flags: 0x202) { index, value in
+      minimumWrites[index] = value
+    } == .completed(flags: 0x202))
+  #expect(minimumWrites == [0: 0x0080])
+
+  // Unsigned word division overflows when DX reaches the divisor: 1:0 / 1
+  // has quotient 2^16 rather than a representable word quotient.
+  let wordOverflow = try #require(
+    x64Compare([0x66, 0xf7, 0x33], registers: [0: 0, 2: 1]))
+  #expect(wordOverflow.completeDivisionLoad(1, flags: 0x202) { _, _ in } == .divideError)
+
+  // idiv dword [rbx]: EDX:EAX is the sign-extended dividend -7. Dividing
+  // by three gives quotient -2 and remainder -1; both dword writes then
+  // zero-extend in the architectural register images.
+  let negative = try #require(
+    x64Compare(
+      [0xf7, 0x3b],
+      registers: [0: 0xffff_ffff_ffff_fff9, 2: 0xffff_ffff_ffff_ffff]))
+  var negativeWrites: [UInt64: UInt64] = [:]
+  #expect(
+    negative.completeDivisionLoad(3, flags: 0x202) { index, value in
+      negativeWrites[index] = value
+    } == .completed(flags: 0x202))
+  #expect(negativeWrites == [0: 0xffff_fffe, 2: 0xffff_ffff])
+
+  // INT32_MIN / -1 overflows in dword form, while / 1 is exactly
+  // representable as the negative quotient boundary.
+  let dwordMinimum = try #require(
+    x64Compare([0xf7, 0x3b], registers: [0: 0x8000_0000, 2: 0xffff_ffff]))
+  #expect(dwordMinimum.completeDivisionLoad(0xffff_ffff, flags: 0x202) { _, _ in } == .divideError)
+  var boundaryWrites: [UInt64: UInt64] = [:]
+  #expect(
+    dwordMinimum.completeDivisionLoad(1, flags: 0x202) { index, value in
+      boundaryWrites[index] = value
+    } == .completed(flags: 0x202))
+  #expect(boundaryWrites == [0: 0x8000_0000, 2: 0])
+}
+
+@Test func x64MemorySourceDivisionCapturesExactlyAXAndDXBeforeExit() throws {
+  let reads = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+  reads.initialize(to: 0)
+  defer { reads.deallocate() }
+  let word = try #require(
+    x64Compare(
+      [0x66, 0xf7, 0x33], registers: [0: 0xaaaa_0000_bbbb_0001, 2: 0x5555_0000_dddd_0002],
+      registerReads: reads))
+  // The dividend pair is read once at decode time: AX and DX exactly.
+  #expect(reads.pointee == 2)
+  #expect(word.kind == .div && word.width == 2)
+  _ = word.completeDivisionLoad(3, flags: 0x202) { _, _ in }
+  #expect(reads.pointee == 2)
+
+  let byteReads = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+  byteReads.initialize(to: 0)
+  defer { byteReads.deallocate() }
+  _ = try #require(
+    x64Compare([0xf6, 0x33], registers: [0: 0x1234], registerReads: byteReads))
+  // A byte division's whole dividend is AX, so DX is neither an input nor
+  // an output register and is not even observed.
+  #expect(byteReads.pointee == 1)
+}
+
+@Test func x64MemorySourceMultiplyAndDivisionRefuseMalformedEvidenceExactly() {
+  // NOT and NEG are memory-destination read-modify-write operations owned by
+  // the ordered-pair decoder.
   #expect(x64Compare([0xf6, 0x13]) == nil)  // not byte [rbx]
   #expect(x64Compare([0xf7, 0x1b]) == nil)  // neg dword [rbx]
-  // MUL and IMUL never write memory, have no register-direct memory form
+  // MUL, IMUL, DIV and IDIV never write memory, have no register-direct memory form
   // and carry no immediate after ModRM. Exact length evidence is decisive.
   #expect(x64Compare([0xf6, 0x23], qualification: 0x42) == nil)
   #expect(x64Compare([0xf6, 0xe3]) == nil)

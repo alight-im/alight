@@ -63,7 +63,7 @@ import TarwinArchX64
     X64HypervisorEvidence(
       vmxCPUID: true, pinBasedControls: pin, primaryControls: primary,
       secondaryControls: secondary, eptVpidCapability: eptCap,
-      svmCPUID: false, svmFeaturesEDX: 0
+      svmCPUID: false, svmFeaturesEDX: 0, svmASIDCount: 0
     )
   }
   let pin = controlMSR([7]), primary = controlMSR([31]), secondary = controlMSR([1, 7])
@@ -78,6 +78,20 @@ import TarwinArchX64
   #expect(features.mandatoryComplete(hypervisor: vmxEvidence(
     pin: pin, primary: primary, secondary: secondary, eptCap: eptCap)))
 
+  let invalidationCap = eptCap
+    | X64EPTInvalidationCapabilities.instructionBit
+    | X64EPTInvalidationCapabilities.singleContextBit
+    | X64VPIDInvalidationCapabilities.instructionBit
+    | X64VPIDInvalidationCapabilities.allContextsBit
+  let invalidationEvidence = vmxEvidence(
+    pin: pin, primary: primary, secondary: secondary, eptCap: invalidationCap)
+  #expect(invalidationEvidence.eptInvalidation.instruction)
+  #expect(invalidationEvidence.eptInvalidation.singleContext)
+  #expect(!invalidationEvidence.eptInvalidation.allContexts)
+  #expect(invalidationEvidence.vpidInvalidation.instruction)
+  #expect(invalidationEvidence.vpidInvalidation.supports(.allContexts))
+  #expect(!invalidationEvidence.vpidInvalidation.supports(.individualAddress))
+
   let vmxDrops: [(UInt64, UInt64, UInt64, UInt64)] = [
     (0, primary, secondary, eptCap), (pin, 0, secondary, eptCap),
     (pin, primary, controlMSR([7]), eptCap), (pin, primary, controlMSR([1]), eptCap),
@@ -87,16 +101,22 @@ import TarwinArchX64
     #expect(!vmxEvidence(pin: drop.0, primary: drop.1, secondary: drop.2, eptCap: drop.3).vmxMandatory)
   }
 
-  let svmEDX = UInt64(1) | (UInt64(1) << 13)
+  let svmEDX = UInt64(1) | (UInt64(1) << 13) | (UInt64(1) << 6)
   let svm = X64HypervisorEvidence(
     vmxCPUID: false, pinBasedControls: 0, primaryControls: 0, secondaryControls: 0,
-    eptVpidCapability: 0, svmCPUID: true, svmFeaturesEDX: svmEDX
+    eptVpidCapability: 0, svmCPUID: true, svmFeaturesEDX: svmEDX, svmASIDCount: 16
   )
   #expect(svm.svmMandatory && features.mandatoryComplete(hypervisor: svm))
+  #expect(svm.svmASIDCount == 16 && svm.svmTLBFlush.flushByASID)
+  let oneASID = X64HypervisorEvidence(
+    vmxCPUID: false, pinBasedControls: 0, primaryControls: 0, secondaryControls: 0,
+    eptVpidCapability: 0, svmCPUID: true, svmFeaturesEDX: svmEDX, svmASIDCount: 1)
+  #expect(!oneASID.mandatoryComplete)
   for bit in [0, 13] {
     let lacking = X64HypervisorEvidence(
       vmxCPUID: false, pinBasedControls: 0, primaryControls: 0, secondaryControls: 0,
-      eptVpidCapability: 0, svmCPUID: true, svmFeaturesEDX: svmEDX ^ (UInt64(1) << UInt64(bit))
+      eptVpidCapability: 0, svmCPUID: true, svmFeaturesEDX: svmEDX ^ (UInt64(1) << UInt64(bit)),
+      svmASIDCount: 16
     )
     #expect(!lacking.mandatoryComplete)
   }
@@ -160,7 +180,7 @@ import TarwinArchX64
   #expect(tileOnly.usableLazyAMX && !tileOnly.bf16 && !tileOnly.int8)
 }
 
-@Test func machineWideAdmissionIntersectsOptionalFactsAndVirtualizationEvidence() {
+@Test func machineWideAdmissionIntersectsOptionalFactsAndVirtualizationEvidence() throws {
   func controlMSR(_ allowedOnes: [Int]) -> UInt64 {
     var result: UInt64 = 0
     for bit in allowedOnes { result |= UInt64(1) << UInt64(32 + bit) }
@@ -168,20 +188,24 @@ import TarwinArchX64
   }
   let pin = controlMSR([7]), primary = controlMSR([31]), secondary = controlMSR([1, 7])
   let eptCap = (UInt64(1) << 6) | (UInt64(1) << 14)
-  func vmx(_ complete: Bool = true) -> X64HypervisorEvidence {
+  func vmx(_ complete: Bool = true, invalidation: UInt64 = 0) -> X64HypervisorEvidence {
     X64HypervisorEvidence(
       vmxCPUID: true,
       pinBasedControls: complete ? pin : 0,
       primaryControls: complete ? primary : 0,
       secondaryControls: complete ? secondary : 0,
-      eptVpidCapability: complete ? eptCap : 0,
-      svmCPUID: false, svmFeaturesEDX: 0)
+      eptVpidCapability: complete ? eptCap | invalidation : 0,
+      svmCPUID: false, svmFeaturesEDX: 0, svmASIDCount: 0)
   }
-  func svm(_ complete: Bool = true) -> X64HypervisorEvidence {
+  func svm(
+    _ complete: Bool = true, flushByASID: Bool = false, asidCount: UInt32 = 16
+  ) -> X64HypervisorEvidence {
     X64HypervisorEvidence(
       vmxCPUID: false, pinBasedControls: 0, primaryControls: 0, secondaryControls: 0,
       eptVpidCapability: 0, svmCPUID: true,
-      svmFeaturesEDX: complete ? UInt64(1) | (UInt64(1) << 13) : 0)
+      svmFeaturesEDX: complete
+        ? UInt64(1) | (UInt64(1) << 13) | (flushByASID ? UInt64(1) << 6 : 0) : 0,
+      svmASIDCount: complete ? asidCount : 0)
   }
   func target(
     pks: Bool, la57: Bool, ibpb: Bool, dropX2APIC: Bool = false,
@@ -207,8 +231,20 @@ import TarwinArchX64
     return snapshot.withUnsafeBufferPointer { X64TargetFeatures($0)! }
   }
 
-  let first = X64CPUFeatureEvidence(target: target(pks: true, la57: true, ibpb: true), hypervisor: vmx())
-  let second = X64CPUFeatureEvidence(target: target(pks: false, la57: true, ibpb: true), hypervisor: vmx())
+  let firstInvalidation = X64EPTInvalidationCapabilities.instructionBit
+    | X64EPTInvalidationCapabilities.singleContextBit
+    | X64VPIDInvalidationCapabilities.instructionBit
+    | X64VPIDInvalidationCapabilities.singleContextBit
+  let secondInvalidation = X64EPTInvalidationCapabilities.instructionBit
+    | X64EPTInvalidationCapabilities.allContextsBit
+    | X64VPIDInvalidationCapabilities.instructionBit
+    | X64VPIDInvalidationCapabilities.allContextsBit
+  let first = X64CPUFeatureEvidence(
+    target: target(pks: true, la57: true, ibpb: true),
+    hypervisor: vmx(invalidation: firstInvalidation))
+  let second = X64CPUFeatureEvidence(
+    target: target(pks: false, la57: true, ibpb: true),
+    hypervisor: vmx(invalidation: secondInvalidation))
   var machine = X64ProcessorSetFeatures()
   machine.insert(first)
   #expect(machine.featureIsMachineWide(.supervisorProtectionKeys))
@@ -217,6 +253,33 @@ import TarwinArchX64
   #expect(machine.cpuCount == 2)
   #expect(machine.supportsTarwin)
   #expect(machine.machineWideHypervisorInterface)
+  let machineEPT = try #require(machine.machineWideEPTInvalidationCapabilities)
+  #expect(machineEPT.instruction)
+  #expect(!machineEPT.singleContext)
+  #expect(!machineEPT.allContexts)
+  let machineVPID = try #require(machine.machineWideVPIDInvalidationCapabilities)
+  #expect(machineVPID.instruction)
+  #expect(!machineVPID.supports(.singleContext))
+  #expect(!machineVPID.supports(.allContexts))
+  let eptp = UInt64(0x1_0000_0000) | 0x1e
+  #expect(x64EPTShootdown(.context(eptp: eptp), machine: machine) == nil)
+  #expect(x64VPIDShootdown(.context(vpid: 7), machine: machine, la57: true) == nil)
+
+  var uniformVMX = X64ProcessorSetFeatures()
+  uniformVMX.insert(first)
+  uniformVMX.insert(first)
+  let admittedEPT = try #require(x64EPTShootdown(.context(eptp: eptp), machine: uniformVMX))
+  #expect(admittedEPT.invalidation == .context(eptp: eptp))
+  #expect(admittedEPT.physicalBits == 46)
+  let admittedVPID = try #require(
+    x64VPIDShootdown(.context(vpid: 7), machine: uniformVMX, la57: true))
+  #expect(admittedVPID.invalidation == .context(vpid: 7))
+  let broadenedVPID = try #require(
+    x64VPIDShootdown(.address(vpid: 7, va: 0x12345), machine: uniformVMX, la57: true))
+  #expect(broadenedVPID.invalidation == .fallbackSingleContext(vpid: 7))
+  #expect(
+    x64VPIDShootdown(
+      .address(vpid: 7, va: UInt64(1) << 47), machine: uniformVMX, la57: false) == nil)
   #expect(machine.minimumPhysicalAddressBits == 46)
   #expect(machine.minimumLinearAddressBits == 57)
   #expect(machine.machineWideAddressWidths
@@ -232,12 +295,46 @@ import TarwinArchX64
   mixed.insert(X64CPUFeatureEvidence(target: target(pks: true, la57: true, ibpb: true), hypervisor: svm()))
   #expect(mixed.supportsTarwin)
   #expect(!mixed.machineWideHypervisorInterface)
+  #expect(mixed.machineWideEPTInvalidationCapabilities == nil)
+  #expect(mixed.machineWideVPIDInvalidationCapabilities == nil)
+  #expect(mixed.machineWideSVMTLBFlushCapabilities == nil)
+  #expect(mixed.machineWideSVMASIDCount == nil)
+
+  var svmMachine = X64ProcessorSetFeatures()
+  svmMachine.insert(X64CPUFeatureEvidence(
+    target: target(pks: true, la57: true, ibpb: true), hypervisor: svm(flushByASID: true)))
+  svmMachine.insert(X64CPUFeatureEvidence(
+    target: target(pks: true, la57: true, ibpb: true), hypervisor: svm(asidCount: 8)))
+  #expect(svmMachine.machineWideHypervisorInterface)
+  #expect(svmMachine.machineWideSVMASIDCount == 8)
+  #expect(X64SVMASIDPool(machine: svmMachine, processor: 0)?.count == 8)
+  #expect(X64SVMASIDPool(machine: mixed, processor: 0) == nil)
+  let svmFlush = try #require(svmMachine.machineWideSVMTLBFlushCapabilities)
+  #expect(!svmFlush.flushByASID)
+  #expect(x64SVMTLBFlush(.currentASID, machine: svmMachine) == .fallbackAllASIDs)
+  #expect(x64SVMTLBFlush(.currentASID, machine: mixed) == nil)
+
+  var selectiveSVMMachine = X64ProcessorSetFeatures()
+  selectiveSVMMachine.insert(X64CPUFeatureEvidence(
+    target: target(pks: true, la57: true, ibpb: true), hypervisor: svm(flushByASID: true)))
+  selectiveSVMMachine.insert(X64CPUFeatureEvidence(
+    target: target(pks: true, la57: true, ibpb: true), hypervisor: svm(flushByASID: true)))
+  #expect(selectiveSVMMachine.machineWideSVMTLBFlushCapabilities?.flushByASID == true)
+  #expect(x64SVMTLBFlush(.currentASID, machine: selectiveSVMMachine) == .currentASID)
+  #expect(
+    x64SVMTLBFlush(.currentASIDNonGlobal, machine: selectiveSVMMachine)
+      == .currentASIDNonGlobal)
 
   var deficient = X64ProcessorSetFeatures()
   deficient.insert(first)
   deficient.insert(X64CPUFeatureEvidence(
     target: target(pks: true, la57: true, ibpb: true, dropX2APIC: true), hypervisor: vmx()))
   #expect(!deficient.supportsTarwin)
+
+  var insufficientASIDs = X64ProcessorSetFeatures()
+  insufficientASIDs.insert(X64CPUFeatureEvidence(
+    target: target(pks: true, la57: true, ibpb: true), hypervisor: svm(asidCount: 1)))
+  #expect(!insufficientASIDs.supportsTarwin)
 
   var noVirtualization = X64ProcessorSetFeatures()
   noVirtualization.insert(X64CPUFeatureEvidence(
@@ -261,7 +358,7 @@ import TarwinArchX64
   }
   let noHypervisor = X64HypervisorEvidence(
     vmxCPUID: false, pinBasedControls: 0, primaryControls: 0, secondaryControls: 0,
-    eptVpidCapability: 0, svmCPUID: false, svmFeaturesEDX: 0)
+    eptVpidCapability: 0, svmCPUID: false, svmFeaturesEDX: 0, svmASIDCount: 0)
 
   let narrow = target(lineUnits: 8, clflushopt: true, clwb: true)
   #expect(narrow.cacheLineMaintenance != nil)
@@ -323,7 +420,7 @@ import TarwinArchX64
     vmxCPUID: true,
     pinBasedControls: controlMSR([7]), primaryControls: controlMSR([31]),
     secondaryControls: controlMSR([1, 7]), eptVpidCapability: (1 << 6) | (1 << 14),
-    svmCPUID: false, svmFeaturesEDX: 0)
+    svmCPUID: false, svmFeaturesEDX: 0, svmASIDCount: 0)
 
   func target(physical: UInt8, linear: UInt8, la57: Bool, includeWidths: Bool = true) -> X64TargetFeatures {
     var words = [UInt64](repeating: 0, count: includeWidths ? 40 : 32)
@@ -377,7 +474,7 @@ import TarwinArchX64
     vmxCPUID: true,
     pinBasedControls: controlMSR([7]), primaryControls: controlMSR([31]),
     secondaryControls: controlMSR([1, 7]), eptVpidCapability: (1 << 6) | (1 << 14),
-    svmCPUID: false, svmFeaturesEDX: 0)
+    svmCPUID: false, svmFeaturesEDX: 0, svmASIDCount: 0)
   var words = [UInt64](repeating: 0, count: x64RuntimeFeatureSnapshotWordCount)
   words[0] = 13
   words[4] = 0x80000008
@@ -481,7 +578,7 @@ import TarwinArchX64
     vmxCPUID: true,
     pinBasedControls: controlMSR([7]), primaryControls: controlMSR([31]),
     secondaryControls: controlMSR([1, 7]), eptVpidCapability: (1 << 6) | (1 << 14),
-    svmCPUID: false, svmFeaturesEDX: 0)
+    svmCPUID: false, svmFeaturesEDX: 0, svmASIDCount: 0)
 
   func target(apxState: Bool, avx10Version: UInt64, fred: Bool, lam: Bool = true) -> X64TargetFeatures {
     var words = [UInt64](repeating: 0, count: x64RuntimeFeatureSnapshotWordCount)
@@ -582,7 +679,7 @@ import TarwinArchX64
     vmxCPUID: true,
     pinBasedControls: controlMSR([7]), primaryControls: controlMSR([31]),
     secondaryControls: controlMSR([1, 7]), eptVpidCapability: (1 << 6) | (1 << 14),
-    svmCPUID: false, svmFeaturesEDX: 0)
+    svmCPUID: false, svmFeaturesEDX: 0, svmASIDCount: 0)
   let withTME = target(tme: true)
   #expect(withTME.totalMemoryEncryption)
   #expect(withTME.optionalFeatures.contains(.totalMemoryEncryption))

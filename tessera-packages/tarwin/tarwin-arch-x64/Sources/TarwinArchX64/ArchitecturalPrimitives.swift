@@ -37,6 +37,10 @@
   @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_invpcid") private func invpcid(_ type: UInt64, _ descriptor: UInt64)
   @_semantics("tarwin.context.any")
+  @_extern(c, "tarwin_x64_invept") private func invept(_ type: UInt64, _ descriptor: UInt64) -> UInt64
+  @_semantics("tarwin.context.any")
+  @_extern(c, "tarwin_x64_invvpid") private func invvpid(_ type: UInt64, _ descriptor: UInt64) -> UInt64
+  @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_invlpgb") private func invlpgb(_ rax: UInt64, _ rcx: UInt64, _ rdx: UInt64)
   @_semantics("tarwin.context.any")
   @_extern(c, "tarwin_x64_tlbsync") private func tlbsync()
@@ -316,6 +320,51 @@
     unsafe base.storeBytes(of: high, toByteOffset: 8, as: UInt64.self)
     invpcid(UInt64(type.rawValue), UInt64(UInt(bitPattern: base)))
     return true
+  }
+
+  /// Execute one validated INVEPT form. `storage` must name a pinned 16-byte
+  /// kernel descriptor that remains private for the instruction's duration;
+  /// false means either the descriptor was not one Tarwin can construct or
+  /// hardware reported VMfailInvalid/VMfailValid. The composition must prove
+  /// IA32_VMX_EPT_VPID_CAP evidence for the selected form before reaching
+  /// this primitive: executing INVEPT without INVEPT support faults rather
+  /// than returning false.
+  // Invariant: The guard proved `storage` holds at least 16 bytes at a non-
+  // nil 8-byte-aligned base, so both descriptor words are stored in bounds
+  // and aligned; the caller of this `@unsafe` function vouches the storage
+  // is pinned kernel memory it alone holds while INVEPT reads it.
+  @_semantics("tarwin.context.any")
+  @unsafe public func x64InvalidateEPT(
+    _ type: X64InveptType, eptp: UInt64, physicalBits: UInt8,
+    storage: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    guard let (low, high) = x64InveptDescriptor(type, eptp: eptp, physicalBits: physicalBits),
+      storage.count >= 16, let base = storage.baseAddress, UInt(bitPattern: base) & 7 == 0
+    else { return false }
+    unsafe base.storeBytes(of: low, toByteOffset: 0, as: UInt64.self)
+    unsafe base.storeBytes(of: high, toByteOffset: 8, as: UInt64.self)
+    return invept(type.rawValue, UInt64(UInt(bitPattern: base))) != 0
+  }
+
+  /// Execute one validated INVVPID form. `storage` must name a pinned
+  /// 16-byte kernel descriptor private for the instruction's duration; false
+  /// means the descriptor was not one Tarwin can construct or hardware
+  /// reported VMfailInvalid/VMfailValid. The composition must prove the
+  /// selected extent in IA32_VMX_EPT_VPID_CAP before reaching this primitive;
+  /// executing INVVPID without instruction support faults rather than
+  /// returning false.
+  // Invariant: As for `x64InvalidateEPT`.
+  @_semantics("tarwin.context.any")
+  @unsafe public func x64InvalidateVPID(
+    _ type: X64InvvpidType, vpid: UInt16, va: UInt64, la57: Bool,
+    storage: UnsafeMutableRawBufferPointer
+  ) -> Bool {
+    guard let (low, high) = x64InvvpidDescriptor(type, vpid: vpid, va: va, la57: la57),
+      storage.count >= 16, let base = storage.baseAddress, UInt(bitPattern: base) & 7 == 0
+    else { return false }
+    unsafe base.storeBytes(of: low, toByteOffset: 0, as: UInt64.self)
+    unsafe base.storeBytes(of: high, toByteOffset: 8, as: UInt64.self)
+    return invvpid(type.rawValue, UInt64(UInt(bitPattern: base))) != 0
   }
 
   /// Execute one caller-serialized INVLPGB broadcast. The composition must

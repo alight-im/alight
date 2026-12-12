@@ -105,7 +105,10 @@ private final class Guest {
   let backingStorage: UnsafeMutablePointer<UInt64>
   let backingMap: X64AvicBackingMap
 
-  init(cpuCount: Int = 1, hostTscHz: UInt64? = nil, tscScaling: Bool = true, dynamicASID: Bool = false) throws {
+  init(
+    cpuCount: Int = 1, hostTscHz: UInt64? = nil, tscScaling: Bool = true,
+    dynamicASID: Bool = false, exceptions: UInt32 = 0
+  ) throws {
     processor = Processor(replay: replay)
     bus = try #require(
       X64ApicBus(
@@ -150,7 +153,7 @@ private final class Guest {
           controls: controls, configuration: configuration, apicIdentifier: UInt32(index),
           vmcb: vmcb, registers: storage + 40 * index, system: system,
           ioMap: maps + 6 * 4096 * index + 4096, msrMap: maps + 6 * 4096 * index + 4 * 4096))
-      let installed = cpu.install()
+      let installed = cpu.install(exceptions: exceptions)
       #expect(installed)
       cpus.append(cpu)
     }
@@ -430,6 +433,94 @@ private final class Guest {
   _ = guest.run()
   #expect(guest.registers()[0] == 0)
   #expect(guest.cpus[0].flags == 0x57 && guest.cpus[0].pc == 0x1002)
+}
+
+@Test func svmDeviceMemorySourceDivisionRetiresTheExactPair() throws {
+  let guest = try Guest()
+  let system = guest.registers() + 16
+  system[0] = 1 | 1 << 4
+  system[8] = 8 | 0xc9b << 16 | 0xffff_ffff << 32
+  system[9] = 0
+  guest.cpus[0].systemDirty = true
+  guest.cpus[0].pc = 0x1000
+  guest.cpus[0].flags = 2
+  guest.replay.script.append { replay, r in
+    // div dword [rbx]. r[0] is RBX and r[2] is RDX in the VMRUN spill
+    // script; RAX is imported from the VMCB.
+    r[0] = 0xd000_0010
+    r[2] = 3
+    replay.write(VMCB.rax, 0)
+    replay.fetched([0xf7, 0x33])
+    replay.stop(SVMExitCode.nestedPageFault, info1: 0, info2: 0xd000_0010, step: 2)
+  }
+
+  let record = try guest.exit()
+  #expect(record.reason == .mmio && !record.write && record.width == 4)
+  #expect(record.registerIndex == 0 && guest.cpus[0].pc == 0x1000)
+  let supplied = guest.cpus[0].completion.supply(7)
+  #expect(supplied)
+  _ = guest.run()
+  #expect(guest.registers()[0] == 0x6db6_db6d)
+  #expect(guest.registers()[3] == 5)
+  #expect(guest.cpus[0].pc == 0x1002)
+}
+
+@Test func svmDeviceMemorySourceDivisionFaultRaisesDEWithoutRetiring() throws {
+  let guest = try Guest()
+  let system = guest.registers() + 16
+  system[0] = 1 | 1 << 4
+  system[8] = 8 | 0xc9b << 16 | 0xffff_ffff << 32
+  system[9] = 0
+  guest.cpus[0].systemDirty = true
+  guest.cpus[0].pc = 0x1000
+  guest.cpus[0].flags = 2
+  guest.replay.script.append { replay, r in
+    r[0] = 0xd000_0010
+    r[2] = 0
+    replay.write(VMCB.rax, 7)
+    replay.fetched([0xf7, 0x33])
+    replay.stop(SVMExitCode.nestedPageFault, info1: 0, info2: 0xd000_0010, step: 2)
+  }
+
+  let record = try guest.exit()
+  #expect(record.reason == .mmio && !record.write && record.width == 4)
+  let suppliedFault = guest.cpus[0].completion.supply(0)
+  #expect(suppliedFault)
+  _ = guest.run()
+  #expect(guest.replay.entries.last == 1 << 31 | 3 << 8)
+  #expect(guest.cpus[0].pc == 0x1000)
+  #expect(guest.registers()[0] == 7 && guest.registers()[3] == 0)
+}
+
+@Test func svmDeviceMemorySourceDivisionInterceptedDEExitsWithoutRetiring() throws {
+  let guest = try Guest(exceptions: 1)
+  let system = guest.registers() + 16
+  system[0] = 1 | 1 << 4
+  system[8] = 8 | 0xc9b << 16 | 0xffff_ffff << 32
+  system[9] = 0
+  guest.cpus[0].systemDirty = true
+  guest.cpus[0].pc = 0x1000
+  guest.cpus[0].flags = 2
+  guest.replay.script.append { replay, r in
+    r[0] = 0xd000_0010
+    r[2] = 0
+    replay.write(VMCB.rax, 7)
+    replay.fetched([0xf7, 0x33])
+    replay.stop(SVMExitCode.nestedPageFault, info1: 0, info2: 0xd000_0010, step: 2)
+  }
+
+  let record = try guest.exit()
+  #expect(record.reason == .mmio && !record.write && record.width == 4)
+  let supplied = guest.cpus[0].completion.supply(0)
+  #expect(supplied)
+  let outcome = guest.run()
+  guard case .exit(let exception) = outcome else {
+    Issue.record("an intercepted #DE did not become a new exit")
+    return
+  }
+  #expect(exception.reason == .exception && exception.address == 0 && exception.data == 0)
+  #expect(guest.cpus[0].pc == 0x1000)
+  #expect(guest.registers()[0] == 7 && guest.registers()[3] == 0)
 }
 
 @Test func svmDeviceMemoryDestinationAddExitsReadThenWriteBeforeRetiring() throws {

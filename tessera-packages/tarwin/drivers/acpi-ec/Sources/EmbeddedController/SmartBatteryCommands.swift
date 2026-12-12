@@ -676,6 +676,15 @@ extension SmartBatterySMBusClient {
       SmartBatterySystemState(rawValue: bit << 12 | bit << 8 | 0x00ff))
   }
 
+  /// Selects AC as the system power source through a selector. POWER_BY is
+  /// zero, the selector encoding for AC power. SMB and CHARGE are masked
+  /// with all ones so host communication and charging connections do not
+  /// change; unlike battery power selection, AC power does not require SMB
+  /// to name the power source.
+  public func selectSelectorACPower() -> Result<Void, SmartBatteryCommandError> {
+    writeManagerState(SmartBatterySystemState(rawValue: 0xf0ff))
+  }
+
   /// Selects the battery connected to the charger, or zero for no battery.
   /// POWER_BY and SMB are masked with all ones so this operation does not
   /// change which battery powers the system or is on the host SMBus.
@@ -683,5 +692,71 @@ extension SmartBatterySMBusClient {
     if let slot { precondition((1...4).contains(slot)) }
     let bit = slot.map { UInt16(1) << UInt16($0 - 1) } ?? 0
     return writeManagerState(SmartBatterySystemState(rawValue: 0xff00 | bit << 4 | 0x000f))
+  }
+
+  /// Deselects every battery from host SMBus communication through a Smart
+  /// Battery Selector while leaving power and charging connections untouched.
+  /// SelectorState's POWER_BY, CHARGE and present-state nibbles are written
+  /// with their all-ones do-not-modify masks; the SMB nibble is zero, the
+  /// encoding for no selected battery.
+  public func deselectSelectorBatteryForCommunication() -> Result<Void, SmartBatteryCommandError> {
+    writeManagerState(SmartBatterySystemState(rawValue: 0x0fff))
+  }
+
+  // MARK: Combined Smart Battery Charger and Selector
+
+  /// Selects one battery slot for host SMBus communication through a
+  /// combined charger/selector's optional SelectorState register (command
+  /// 0x21), using the same all-ones do-not-modify masks as the selector's
+  /// own command 0x01.
+  public func selectChargerSelectorBatteryForCommunication(slot: UInt8)
+    -> Result<Void, SmartBatteryCommandError>
+  {
+    precondition((1...4).contains(slot))
+    let bit = UInt16(1) << UInt16(slot - 1)
+    return writeChargerSelectorState(
+      SmartBatterySystemState(rawValue: bit << 12 | 0x0fff))
+  }
+
+  /// Deselects every battery from host SMBus communication through a
+  /// combined charger/selector's optional SelectorState register without
+  /// modifying power or charging connections.
+  public func deselectChargerSelectorBatteryForCommunication()
+    -> Result<Void, SmartBatteryCommandError>
+  {
+    writeChargerSelectorState(SmartBatterySystemState(rawValue: 0x0fff))
+  }
+
+  /// Selects the battery that powers the system through a combined
+  /// charger/selector. SelectorState requires POWER_BY and SMB to name the
+  /// same battery; CHARGE is masked with all ones so the operation does not
+  /// change the charging connection.
+  public func selectChargerSelectorBatteryForPower(slot: UInt8)
+    -> Result<Void, SmartBatteryCommandError>
+  {
+    precondition((1...4).contains(slot))
+    let bit = UInt16(1) << UInt16(slot - 1)
+    return writeChargerSelectorState(
+      SmartBatterySystemState(rawValue: bit << 12 | bit << 8 | 0x00ff))
+  }
+
+  /// Selects AC as the system power source through a combined
+  /// charger/selector. POWER_BY is zero while SMB and CHARGE carry their
+  /// all-ones do-not-modify masks.
+  public func selectChargerSelectorACPower() -> Result<Void, SmartBatteryCommandError> {
+    writeChargerSelectorState(SmartBatterySystemState(rawValue: 0xf0ff))
+  }
+
+  /// Selects the battery connected to the charger through a combined
+  /// charger/selector, or zero for no battery. POWER_BY and SMB are masked
+  /// with all ones so the operation changes neither system power nor host
+  /// SMBus communication.
+  public func selectChargerSelectorChargingBattery(slot: UInt8?)
+    -> Result<Void, SmartBatteryCommandError>
+  {
+    if let slot { precondition((1...4).contains(slot)) }
+    let bit = slot.map { UInt16(1) << UInt16($0 - 1) } ?? 0
+    return writeChargerSelectorState(
+      SmartBatterySystemState(rawValue: 0xff00 | bit << 4 | 0x000f))
   }
 }

@@ -625,6 +625,103 @@ private final class Guest {
   #expect(guest.cpus[1].flags == 0x57 && guest.cpus[1].pc == 0x1006)
 }
 
+@Test func vmxDeviceMemorySourceDivisionRetiresTheExactPair() throws {
+  let guest = try Guest(cpuCount: 2)
+  let system = guest.registers(1) + 16
+  system[0] = 1 | 1 << 4
+  system[8] = 8 | 0xc9b << 16 | 0xffff_ffff << 32
+  system[9] = 0
+  guest.cpus[1].systemDirty = true
+  guest.cpus[1].pc = 0x1000
+  guest.cpus[1].flags = 2
+  // EDX:EAX is 3:0. Architectural RDX is word three in the VMX spill order.
+  guest.registers(1)[0] = 0
+  guest.registers(1)[3] = 3
+  // div dword [0xd0000010].
+  let bytes: [UInt8] = [0xf7, 0x35, 0x10, 0x00, 0x00, 0xd0]
+  for (index, byte) in bytes.enumerated() { guest.replay.memory[0x1000 + index] = byte }
+  guest.replay.script.append { replay, _ in
+    replay.fields[0x2400] = 0xd000_0010
+    replay.stop(48, qualification: 1 | 1 << 7, length: 6)
+  }
+
+  let record = try guest.exit(1)
+  #expect(record.reason == .mmio && !record.write && record.width == 4)
+  #expect(record.registerIndex == 0 && guest.cpus[1].pc == 0x1000)
+  let supplied = guest.cpus[1].completion.supply(7)
+  #expect(supplied)
+  _ = guest.run(1)
+  // 3*2^32 / 7 is quotient 0x6db6db6d remainder five. Both dword writes
+  // zero-extend, and division retires at the supplied instruction length.
+  #expect(guest.registers(1)[0] == 0x6db6_db6d)
+  #expect(guest.registers(1)[3] == 5)
+  #expect(guest.cpus[1].pc == 0x1006)
+}
+
+@Test func vmxDeviceMemorySourceDivisionFaultRaisesDEWithoutRetiring() throws {
+  let guest = try Guest(cpuCount: 2)
+  let system = guest.registers(1) + 16
+  system[0] = 1 | 1 << 4
+  system[8] = 8 | 0xc9b << 16 | 0xffff_ffff << 32
+  system[9] = 0
+  guest.cpus[1].systemDirty = true
+  guest.cpus[1].pc = 0x1000
+  guest.cpus[1].flags = 2
+  guest.registers(1)[0] = 7
+  guest.registers(1)[3] = 0
+  // div dword [0xd0000010] with a zero divisor supplied by the machine owner.
+  let bytes: [UInt8] = [0xf7, 0x35, 0x10, 0x00, 0x00, 0xd0]
+  for (index, byte) in bytes.enumerated() { guest.replay.memory[0x1000 + index] = byte }
+  guest.replay.script.append { replay, _ in
+    replay.fields[0x2400] = 0xd000_0010
+    replay.stop(48, qualification: 1 | 1 << 7, length: 6)
+  }
+
+  let record = try guest.exit(1)
+  #expect(record.reason == .mmio && !record.write && record.width == 4)
+  let suppliedFault = guest.cpus[1].completion.supply(0)
+  #expect(suppliedFault)
+  _ = guest.run(1)
+  // #DE is vector zero, a hardware exception with no error-code word. The
+  // faulting division does not retire: RIP and both output registers are
+  // exactly those captured before the device bytes arrived.
+  #expect(guest.replay.entries.last?.event == 1 << 31 | 3 << 8)
+  #expect(guest.cpus[1].pc == 0x1000)
+  #expect(guest.registers(1)[0] == 7 && guest.registers(1)[3] == 0)
+}
+
+@Test func vmxDeviceMemorySourceDivisionInterceptedDEExitsWithoutRetiring() throws {
+  let guest = try Guest(cpuCount: 2, exceptions: 1)
+  let system = guest.registers(1) + 16
+  system[0] = 1 | 1 << 4
+  system[8] = 8 | 0xc9b << 16 | 0xffff_ffff << 32
+  system[9] = 0
+  guest.cpus[1].systemDirty = true
+  guest.cpus[1].pc = 0x1000
+  guest.cpus[1].flags = 2
+  guest.registers(1)[0] = 7
+  guest.registers(1)[3] = 0
+  let bytes: [UInt8] = [0xf7, 0x35, 0x10, 0x00, 0x00, 0xd0]
+  for (index, byte) in bytes.enumerated() { guest.replay.memory[0x1000 + index] = byte }
+  guest.replay.script.append { replay, _ in
+    replay.fields[0x2400] = 0xd000_0010
+    replay.stop(48, qualification: 1 | 1 << 7, length: 6)
+  }
+
+  let record = try guest.exit(1)
+  #expect(record.reason == .mmio && !record.write && record.width == 4)
+  let supplied = guest.cpus[1].completion.supply(0)
+  #expect(supplied)
+  let outcome = guest.run(1)
+  guard case .exit(let exception) = outcome else {
+    Issue.record("an intercepted #DE did not become a new exit")
+    return
+  }
+  #expect(exception.reason == .exception && exception.address == 0 && exception.data == 0)
+  #expect(guest.cpus[1].pc == 0x1000)
+  #expect(guest.registers(1)[0] == 7 && guest.registers(1)[3] == 0)
+}
+
 @Test func vmxDeviceMemoryDestinationAddExitsReadThenWriteBeforeRetiring() throws {
   let guest = try Guest(cpuCount: 2)
   let system = guest.registers(1) + 16

@@ -993,10 +993,34 @@ public struct SVMGuestCpu {
       }
     } else if let operation {
       let value = bus.access(cpu: cpu) { $0.readPage(offset: address & 0xfff) } ?? 0
-      flags = operation.completeLoad(UInt64(value), flags: qword(VMCB.rflags)) { index, word in
-        registers[Self.slot(index)] = word
+      if operation.kind == .div || operation.kind == .idiv {
+        let divisionOutcome = operation.completeDivisionLoad(
+          UInt64(value), flags: qword(VMCB.rflags)
+        ) { index, word in
+          registers[Self.slot(index)] = word
+        }
+        guard let division = divisionOutcome else { return .failed }
+        switch division {
+        case .divideError:
+          if word(VMCB.interceptExceptions, as: UInt32.self) & 1 != 0 {
+            return .exit(
+              ExitRecord(
+                reason: .exception, address: 0, width: 0, write: false, data: 0,
+                registerIndex: 0),
+              length: 0)
+          }
+          raise(0, error: nil)
+          return .resume
+        case .completed(let divisionFlags):
+          flags = divisionFlags
+          put(VMCB.rflags, flags | 2)
+        }
+      } else {
+        flags = operation.completeLoad(UInt64(value), flags: qword(VMCB.rflags)) { index, word in
+          registers[Self.slot(index)] = word
+        }
+        put(VMCB.rflags, flags | 2)
       }
-      put(VMCB.rflags, flags | 2)
     } else if var modify {
       let offset = address & 0xfff
       let value = bus.access(cpu: cpu) { $0.readPage(offset: offset) } ?? 0
@@ -1118,10 +1142,34 @@ public struct SVMGuestCpu {
         operation.address + operation.width <= page + X64AvicBacking.pageBytes
       else { return .failed }
       let value = bus.access(cpu: cpu) { $0.readPage(offset: UInt64(offset)) } ?? 0
-      flags = operation.completeLoad(UInt64(value), flags: qword(VMCB.rflags)) { index, word in
-        registers[Self.slot(index)] = word
+      if operation.kind == .div || operation.kind == .idiv {
+        let divisionOutcome = operation.completeDivisionLoad(
+          UInt64(value), flags: qword(VMCB.rflags)
+        ) { index, word in
+          registers[Self.slot(index)] = word
+        }
+        guard let division = divisionOutcome else { return .failed }
+        switch division {
+        case .divideError:
+          if word(VMCB.interceptExceptions, as: UInt32.self) & 1 != 0 {
+            return .exit(
+              ExitRecord(
+                reason: .exception, address: 0, width: 0, write: false, data: 0,
+                registerIndex: 0),
+              length: 0)
+          }
+          raise(0, error: nil)
+          return .resume
+        case .completed(let divisionFlags):
+          flags = divisionFlags
+          put(VMCB.rflags, flags | 2)
+        }
+      } else {
+        flags = operation.completeLoad(UInt64(value), flags: qword(VMCB.rflags)) { index, word in
+          registers[Self.slot(index)] = word
+        }
+        put(VMCB.rflags, flags | 2)
       }
-      put(VMCB.rflags, flags | 2)
     } else if var modify {
       guard modify.address >= page,
         modify.address + modify.width <= page + X64AvicBacking.pageBytes
@@ -1406,6 +1454,7 @@ public struct SVMGuestCpu {
     put(VMCB.rip, pc)
     put(VMCB.rflags, flags | 2)
     put(VMCB.rax, registers[0])
+    var interceptedException: ExitRecord?
     switch completion.resume() {
     case .incomplete: return .incomplete
     case .enter: break
@@ -1458,10 +1507,35 @@ public struct SVMGuestCpu {
         }
       } else if let readOperation {
         let registers = self.registers
-        flags = readOperation.completeLoad(value, flags: flags) { index, word in
-          registers[Self.slot(index)] = word
+        if readOperation.kind == .div || readOperation.kind == .idiv {
+          let divisionOutcome = readOperation.completeDivisionLoad(value, flags: flags) { index, word in
+            registers[Self.slot(index)] = word
+          }
+          guard let division = divisionOutcome else { return .failed }
+          switch division {
+          case .divideError:
+            // The memory effect completed. If the monitor intercepts #DE,
+            // that fault is a new architectural exit; otherwise it is raised
+            // for the next entry. Either way the unstepped division has not
+            // retired or consumed its next-RIP step.
+            if word(VMCB.interceptExceptions, as: UInt32.self) & 1 != 0 {
+              interceptedException = ExitRecord(
+                reason: .exception, address: 0, width: 0, write: false, data: 0,
+                registerIndex: 0)
+            } else {
+              raise(0, error: nil)
+            }
+            stepAhead = false
+          case .completed(let divisionFlags):
+            flags = divisionFlags
+            put(VMCB.rflags, flags | 2)
+          }
+        } else {
+          flags = readOperation.completeLoad(value, flags: flags) { index, word in
+            registers[Self.slot(index)] = word
+          }
+          put(VMCB.rflags, flags | 2)
         }
-        put(VMCB.rflags, flags | 2)
       } else if let string = stringOperation {
         let registers = self.registers
         switch string.kind {
@@ -1496,6 +1570,10 @@ public struct SVMGuestCpu {
     modifyOperation = nil
     stringOperation = nil
     publishSteal(&p)
+    if let interceptedException {
+      completion.exited(interceptedException, instructionLength: 0)
+      return .exit(interceptedException)
+    }
     if halted {
       // Whatever ended the halt, a kick that arrived during it is spent.
       halted = false

@@ -382,6 +382,19 @@ public func armStage2VTTBRDecode(
   @_semantics("tarwin.context.any")
   public func armReadStage2RootRaw() -> UInt64 { readVTTBR() }
 
+  // Internal raw writes are used only by the guest-shootdown implementation
+  // for a quiesced CPU's save/install/restore sequence. They are not public
+  // publication machinery: foreign or transitional values are exactly the
+  // states that sequence may have to restore.
+  @_semantics("tarwin.context.any")
+  func armWriteStage2TranslationControlRawForContextSwitch(_ value: UInt64) {
+    writeVTCR(value)
+  }
+  @_semantics("tarwin.context.any")
+  func armWriteStage2RootRawForContextSwitch(_ value: UInt64) {
+    writeVTTBR(value)
+  }
+
   /// Publish validated stage-two control, root and VMID on this CPU. All
   /// software validation completes before the first register write. VTCR_EL2
   /// is written before VTTBR_EL2 because both take effect only when the

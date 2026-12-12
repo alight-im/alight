@@ -35,7 +35,7 @@ final class SmartBatteryCommandTests: XCTestCase {
     device.words[SmartBatteryCommand.current] = 0xff38
     device.words[SmartBatteryCommand.specificationInfo] = 0x2131
     device.words[SmartBatteryCommand.manufactureDate] = 0x4aad
-    device.words[SmartBatteryCommand.batteryStatus] = 0x88e7
+    device.words[SmartBatteryCommand.batteryStatus] = 0x88f7
     device.words[SmartBatteryCommand.remainingCapacity] = 2345
     install(device, address: .battery, machine: machine)
     let battery = SmartBatterySMBusClient(bus: machine.bus, address: .battery)
@@ -144,6 +144,23 @@ final class SmartBatteryCommandTests: XCTestCase {
     XCTAssertEqual(written?.words[SmartBatteryChargerCommand.chargingVoltage], 13_050)
     XCTAssertEqual(written?.words[SmartBatteryChargerCommand.alarmWarning], 800)
     XCTAssertEqual(written?.words[SmartBatteryChargerCommand.selectorPresets], 0x020f)
+
+    func writtenSelectorState() -> UInt16? {
+      machine.bench.model.smbusDevice(address: 0x09, host: 0x20)?.words[
+        SmartBatteryChargerCommand.selectorState]
+    }
+    try charger.selectChargerSelectorBatteryForCommunication(slot: 1).get()
+    XCTAssertEqual(writtenSelectorState(), 0x1fff)
+    try charger.deselectChargerSelectorBatteryForCommunication().get()
+    XCTAssertEqual(writtenSelectorState(), 0x0fff)
+    try charger.selectChargerSelectorBatteryForPower(slot: 3).get()
+    XCTAssertEqual(writtenSelectorState(), 0x44ff)
+    try charger.selectChargerSelectorACPower().get()
+    XCTAssertEqual(writtenSelectorState(), 0xf0ff)
+    try charger.selectChargerSelectorChargingBattery(slot: 4).get()
+    XCTAssertEqual(writtenSelectorState(), 0xff8f)
+    try charger.selectChargerSelectorChargingBattery(slot: nil).get()
+    XCTAssertEqual(writtenSelectorState(), 0xff0f)
     XCTAssertEqual(machine.bench.model.findings, [])
   }
 
@@ -206,9 +223,11 @@ final class SmartBatteryCommandTests: XCTestCase {
     try manager.selectSelectorBatteryForCommunication(slot: 2).get()
     XCTAssertEqual(writtenState(), 0x2fff)
     try manager.selectSelectorBatteryForPower(slot: 3).get()
-    XCTAssertEqual(writtenState(), 0x33ff)
+    XCTAssertEqual(writtenState(), 0x44ff)
+    try manager.selectSelectorACPower().get()
+    XCTAssertEqual(writtenState(), 0xf0ff)
     try manager.selectSelectorChargingBattery(slot: 4).get()
-    XCTAssertEqual(writtenState(), 0xff4f)
+    XCTAssertEqual(writtenState(), 0xff8f)
     try manager.selectSelectorChargingBattery(slot: nil).get()
     XCTAssertEqual(writtenState(), 0xff0f)
     XCTAssertEqual(machine.bench.model.findings, [])
@@ -243,12 +262,14 @@ final class SmartBatteryCommandTests: XCTestCase {
   private func probingBattery(machine: Machine) -> SimulatedSMBusDevice {
     var device = SimulatedSMBusDevice()
     device.words[SmartBatteryCommand.remainingCapacityAlarm] = 500
+    device.words[SmartBatteryCommand.remainingTimeAlarm] = 20
     device.words[SmartBatteryCommand.batteryMode] = 0x8000
     device.words[SmartBatteryCommand.fullChargeCapacity] = 4_200
     device.words[SmartBatteryCommand.cycleCount] = 91
     device.words[SmartBatteryCommand.designCapacity] = 4_800
     device.words[SmartBatteryCommand.designVoltage] = 11_100
     device.words[SmartBatteryCommand.specificationInfo] = 0x2131
+    device.words[SmartBatteryCommand.manufactureDate] = 0x4aad
     device.words[SmartBatteryCommand.serialNumber] = 0x1234
     device.blocks[SmartBatteryCommand.manufacturerName] = Array("maker".utf8)
     device.blocks[SmartBatteryCommand.deviceName] = Array("pack".utf8)
@@ -271,12 +292,14 @@ final class SmartBatteryCommandTests: XCTestCase {
 
     let identity = try probe.identity()
     XCTAssertEqual(identity.remainingCapacityAlarm, 500)
+    XCTAssertEqual(identity.remainingTimeAlarm, 20)
     XCTAssertTrue(identity.mode.capacityInPowerUnits)
     XCTAssertEqual(identity.fullChargeCapacity, 4_200)
     XCTAssertEqual(identity.cycleCount, 91)
     XCTAssertEqual(identity.designCapacity, 4_800)
     XCTAssertEqual(identity.designVoltage, 11_100)
     XCTAssertEqual(identity.specification.version, 3)
+    XCTAssertEqual(identity.manufactureDate, SmartBatteryManufactureDate(rawValue: 0x4aad))
     XCTAssertEqual(identity.serialNumber, 0x1234)
     XCTAssertEqual(identity.manufacturerName, Array("maker".utf8))
     XCTAssertEqual(identity.deviceName, Array("pack".utf8))

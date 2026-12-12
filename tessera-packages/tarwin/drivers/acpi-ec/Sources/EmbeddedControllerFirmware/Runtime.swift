@@ -28,6 +28,7 @@ public final class EmbeddedControllerACPIRuntime: ECSMBusDriverEnvironment,
   private struct State: Sendable {
     var smbusPaths: [DeviceSlotHandle: String] = [:]
     var attachedSMBuses: [DeviceSlotHandle: String] = [:]
+    var attachedEndpoints: [DeviceSlotHandle: any EmbeddedControllerSMBusEndpoint] = [:]
     var alarmHandlers: [String: [UInt8: SMBusAlarmHandler]] = [:]
   }
 
@@ -64,6 +65,7 @@ public final class EmbeddedControllerACPIRuntime: ECSMBusDriverEnvironment,
       let old = state.smbusPaths[slot]
       state.smbusPaths[slot] = path
       guard old != path else { return .success(nil) }
+      state.attachedEndpoints.removeValue(forKey: slot)
       return .success(state.attachedSMBuses.removeValue(forKey: slot) ?? old)
     }
     switch outcome {
@@ -80,7 +82,10 @@ public final class EmbeddedControllerACPIRuntime: ECSMBusDriverEnvironment,
   @discardableResult
   public func unbindSMBus(_ slot: DeviceSlotHandle) -> String? {
     let paths = state.withLock { state -> (bound: String?, attached: String?) in
-      (state.smbusPaths.removeValue(forKey: slot), state.attachedSMBuses.removeValue(forKey: slot))
+      state.attachedEndpoints.removeValue(forKey: slot)
+      return (
+        state.smbusPaths.removeValue(forKey: slot),
+        state.attachedSMBuses.removeValue(forKey: slot))
     }
     let path = paths.attached ?? paths.bound
     if let path { regionHost.detachSMBus(path) }
@@ -121,15 +126,35 @@ public final class EmbeddedControllerACPIRuntime: ECSMBusDriverEnvironment,
       return .failure(.invalidRequest("SMBus endpoint query does not match _EC"))
     }
     regionHost.attachSMBus(path, endpoint)
-    state.withLock { $0.attachedSMBuses[slot] = path }
+    state.withLock {
+      $0.attachedSMBuses[slot] = path
+      $0.attachedEndpoints[slot] = endpoint
+    }
     return .success(())
   }
 
   public func detachSMBus(_ slot: DeviceSlotHandle) {
     guard let path = state.withLock({ state -> String? in
-      state.attachedSMBuses.removeValue(forKey: slot)
+      state.attachedEndpoints.removeValue(forKey: slot)
+      return state.attachedSMBuses.removeValue(forKey: slot)
     }) else { return }
     regionHost.detachSMBus(path)
+  }
+
+  /// The endpoint currently attached for the host-controller firmware node
+  /// at `path`, nil before its driver attaches or after detachment begins.
+  /// The endpoint itself remains the serialized owner of its register block;
+  /// this lookup is composition evidence, not a second copy of the block.
+  /// Machine compositions use it to inventory devices behind the same host
+  /// firmware operation regions already use, rather than opening a parallel
+  /// host interface.
+  public func smbusEndpoint(hostPath path: String) -> (any EmbeddedControllerSMBusEndpoint)? {
+    state.withLock { state in
+      for (slot, attachedPath) in state.attachedSMBuses where attachedPath == path {
+        return state.attachedEndpoints[slot]
+      }
+      return nil
+    }
   }
 
   /// Registers the consumer of alarms from one device address on one host

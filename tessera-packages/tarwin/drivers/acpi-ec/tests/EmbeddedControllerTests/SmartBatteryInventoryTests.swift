@@ -34,12 +34,14 @@ final class SmartBatteryInventoryTests: XCTestCase {
   private func batteryDevice() -> SimulatedSMBusDevice {
     var device = SimulatedSMBusDevice()
     device.words[SmartBatteryCommand.remainingCapacityAlarm] = 500
+    device.words[SmartBatteryCommand.remainingTimeAlarm] = 20
     device.words[SmartBatteryCommand.batteryMode] = 0x8000
     device.words[SmartBatteryCommand.fullChargeCapacity] = 4_200
     device.words[SmartBatteryCommand.cycleCount] = 91
     device.words[SmartBatteryCommand.designCapacity] = 4_800
     device.words[SmartBatteryCommand.designVoltage] = 11_100
     device.words[SmartBatteryCommand.specificationInfo] = 0x2131
+    device.words[SmartBatteryCommand.manufactureDate] = 0x4aad
     device.words[SmartBatteryCommand.serialNumber] = 0x1234
     device.blocks[SmartBatteryCommand.manufacturerName] = Array("maker".utf8)
     device.blocks[SmartBatteryCommand.deviceName] = Array("pack".utf8)
