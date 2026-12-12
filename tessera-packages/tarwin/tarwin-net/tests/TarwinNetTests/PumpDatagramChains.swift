@@ -158,6 +158,26 @@ final class PumpDatagramChainTests: XCTestCase {
     }
   }
 
+  func testFixedEndpointReferenceTableCapacityReplacementAndReuse() {
+    final class Probe {}
+
+    let store = PumpObjectReferenceStore<Probe>(capacity: 2)!
+    let first = Probe(), replacement = Probe(), second = Probe(), third = Probe()
+    XCTAssertTrue(store.table.insert(11, first))
+    XCTAssertTrue(store.table.insert(22, second))
+    XCTAssertFalse(store.table.insert(33, third), "a new id beyond fixed geometry is refused")
+    XCTAssertTrue(store.table.replace(11, replacement))
+    XCTAssertTrue(store.table.object(for: 11) === replacement)
+    XCTAssertTrue(store.table.remove(22) === second)
+    XCTAssertNil(store.table.object(for: 22))
+    XCTAssertTrue(store.table.insert(33, third), "removal makes its reference slot reusable")
+    XCTAssertEqual(store.table.count, 2)
+
+    var seen: [UInt64] = []
+    store.table.forEach { id, _ in seen.append(id) }
+    XCTAssertEqual(Set(seen), [11, 33])
+  }
+
   func testPumpHonestlyRefusesBeyondFixedDatagramGeometry() {
     func mailbox(koid: UInt64, port: UInt16) -> UdpMailbox {
       var binding = UdpEndpoint(process: koid + 100, family: .v4, port: port, limit: 1)

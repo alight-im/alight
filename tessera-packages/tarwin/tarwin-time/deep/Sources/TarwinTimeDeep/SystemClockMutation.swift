@@ -312,6 +312,58 @@ extension DeepSystemClockRefreshBinding {
     return drained
   }
 
+  // MARK: System-sleep evidence
+  //
+  // System sleep uses owner-authenticated wake marks, never the deadline
+  // center's awake projection: the projection deliberately does not say which
+  // timer is a wake source. The same key/queue proof that protects mutation
+  // therefore also protects the sleep fold. A mismatch is fail-closed
+  // unavailable wake evidence in the fold, so a caller that nevertheless
+  // continues admission reaches `wakeUnavailable` rather than silently
+  // dropping a wake obligation.
+
+  /// This queue's exact sleep admission when it is the bound projection
+  /// owner. Nil is ownership mismatch rather than admissible evidence.
+  @_semantics("tarwin.context.any")
+  public func systemSleepAdmission(
+    queue: borrowing OneShotTimers, in lane: borrowing DeepTimerLane
+  ) -> TimerSleepAdmission? {
+    guard ownsProjectionMutation(queue: queue, in: lane) else { return nil }
+    return queue.systemSleepAdmission
+  }
+
+  /// The bound queue's earliest wake-source obligation while preparing for
+  /// system sleep. Nil is ownership mismatch; `.none` is positive evidence
+  /// that the exact queue has no wake-source obligation.
+  @_semantics("tarwin.context.any")
+  public func nextWakeForSystemSleep(
+    queue: borrowing OneShotTimers, in lane: borrowing DeepTimerLane,
+    clock: SystemClocks, counter: UInt64
+  ) -> TimerWakePlan? {
+    guard ownsProjectionMutation(queue: queue, in: lane) else { return nil }
+    return queue.nextWake(clock: clock, counter: counter, preparingSleep: true)
+  }
+
+  /// Fold this queue's wake and admission evidence into the machine's system
+  /// sleep obligations. The read is heap-root evidence, never a scan of timer
+  /// storage. False means the queue, registration token, lane registration or
+  /// clock meaning did not positively agree; the fold then carries
+  /// `.unavailable` wake evidence so ownership damage cannot be mistaken for
+  /// an absence of wake timers.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func includeSleepTimers(
+    queue: borrowing OneShotTimers, in lane: borrowing DeepTimerLane,
+    into folded: inout SystemSleepTimers, clock: SystemClocks, counter: UInt64
+  ) -> Bool {
+    guard ownsProjectionMutation(queue: queue, in: lane) else {
+      folded.include(wakePlan: .unavailable, admission: .admissible)
+      return false
+    }
+    folded.include(queue, clock: clock, counter: counter)
+    return true
+  }
+
   // MARK: Interrupt-safe forms
   //
   // Masking interrupts is the complete same-CPU exclusion for a per-CPU lane

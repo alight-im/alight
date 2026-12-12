@@ -502,6 +502,266 @@ final class TcpListenerObjectStore {
   }
 }
 
+/// Fixed object-reference storage for one hosted endpoint-object population
+/// (decision NET-166). Endpoint objects remain references because they
+/// belong to the hosted object system, but the pump's reverse lookup no
+/// longer uses a Swift dictionary whose storage grows behind composition:
+/// each live object occupies one fixed reference slot and exact ids probe
+/// a `WordMap` in owner memory.
+struct PumpObjectReferenceTable<Object: AnyObject> {
+  private let objects: UnsafeMutableRawBufferPointer
+  private let words: UnsafeMutableBufferPointer<UInt64>
+  private let ids: WordMap
+
+  private static var header: Int { 2 }
+
+  static var objectStride: Int {
+    let stride = MemoryLayout<Object?>.stride
+    let alignment = MemoryLayout<Object?>.alignment
+    return (stride + alignment - 1) / alignment * alignment
+  }
+
+  static func objectBytes(capacity: Int) -> Int? {
+    guard capacity > 0, capacity <= WordMap.capacityLimit,
+      capacity <= Int.max / objectStride
+    else { return nil }
+    return capacity * objectStride
+  }
+
+  private static func indexWords(capacity: Int) -> Int? {
+    WordMap.storageWords(capacity: capacity, valueWords: 1)
+  }
+
+  static func storageWords(capacity: Int) -> Int? {
+    guard capacity > 0, capacity <= WordMap.capacityLimit,
+      let ids = indexWords(capacity: capacity), capacity <= (Int.max - header) / 2
+    else { return nil }
+    let fixed = header + capacity * 2
+    guard ids <= Int.max - fixed else { return nil }
+    return fixed + ids
+  }
+
+  private static func freeIndex(_ index: Int) -> Int { header + index }
+  private static func ownerIndex(capacity: Int, slot: Int) -> Int { header + capacity + slot }
+  private static func idStorageOffset(capacity: Int) -> Int { header + capacity * 2 }
+
+  private static func idStorage(
+    _ words: UnsafeMutableBufferPointer<UInt64>, capacity: Int
+  ) -> UnsafeMutableBufferPointer<UInt64>? {
+    guard let indexCount = indexWords(capacity: capacity), let base = words.baseAddress,
+      words.count >= idStorageOffset(capacity: capacity) + indexCount
+    else { return nil }
+    return UnsafeMutableBufferPointer(
+      start: base.advanced(by: idStorageOffset(capacity: capacity)), count: indexCount)
+  }
+
+  init?(
+    formatting objects: UnsafeMutableRawBufferPointer,
+    words: UnsafeMutableBufferPointer<UInt64>, capacity: Int
+  ) {
+    guard capacity > 0, capacity <= WordMap.capacityLimit,
+      let neededObjects = Self.objectBytes(capacity: capacity),
+      let neededWords = Self.storageWords(capacity: capacity),
+      objects.count >= neededObjects, words.count >= neededWords,
+      let objectBase = objects.baseAddress,
+      UInt(UInt(bitPattern: objectBase)) % UInt(MemoryLayout<Object?>.alignment) == 0,
+      let idStorage = Self.idStorage(words, capacity: capacity),
+      let ids = WordMap(formatting: idStorage, capacity: capacity, valueWords: 1)
+    else { return nil }
+    self.objects = objects
+    self.words = words
+    self.ids = ids
+    words[0] = UInt64(capacity)
+    words[1] = UInt64(capacity)
+    for slot in 0..<capacity {
+      words[Self.freeIndex(slot)] = UInt64(slot)
+      words[Self.ownerIndex(capacity: capacity, slot: slot)] = 0
+    }
+  }
+
+  var capacity: Int { ids.capacity }
+  var count: Int { ids.count }
+  private var freeCount: Int { Int(words[1]) }
+
+  private func object(_ slot: Int) -> UnsafeMutablePointer<Object?> {
+    precondition(slot >= 0 && slot < capacity)
+    return objects.baseAddress!.advanced(by: slot * Self.objectStride)
+      .assumingMemoryBound(to: Object?.self)
+  }
+
+  private func popFreeSlot() -> Int? {
+    guard freeCount > 0 else { return nil }
+    words[1] -= 1
+    return Int(words[Self.freeIndex(freeCount)])
+  }
+
+  private func pushFreeSlot(_ slot: Int) {
+    precondition(slot >= 0 && slot < capacity && freeCount < capacity)
+    words[Self.freeIndex(freeCount)] = UInt64(slot)
+    words[1] += 1
+  }
+
+  private func slot(of id: UInt64) -> Int? {
+    guard let position = ids.position(of: id) else { return nil }
+    let held = ids[position, 0]
+    guard held > 0 else { return nil }
+    return Int(held - 1)
+  }
+
+  private func setOwner(_ id: UInt64, ofSlot slot: Int) {
+    precondition(slot >= 0 && slot < capacity)
+    words[Self.ownerIndex(capacity: capacity, slot: slot)] = id
+  }
+
+  func contains(_ id: UInt64) -> Bool { ids.contains(id) }
+
+  func object(for id: UInt64) -> Object? {
+    guard let slot = slot(of: id) else { return nil }
+    return object(slot).pointee
+  }
+
+  @discardableResult
+  func insert(_ id: UInt64, _ value: Object) -> Bool {
+    guard id != 0, !ids.contains(id), let slot = popFreeSlot() else { return false }
+    guard let position = ids.insert(id) else {
+      pushFreeSlot(slot)
+      return false
+    }
+    ids[position, 0] = UInt64(slot + 1)
+    setOwner(id, ofSlot: slot)
+    object(slot).initialize(to: value as Object?)
+    return true
+  }
+
+  /// Replace the reference already keyed by `id` without disturbing its
+  /// slot or registration index. False means the id is not live.
+  @discardableResult
+  func replace(_ id: UInt64, _ value: Object) -> Bool {
+    guard let slot = slot(of: id) else { return false }
+    object(slot).pointee = value
+    return true
+  }
+
+  @discardableResult
+  func remove(_ id: UInt64) -> Object? {
+    guard let slot = slot(of: id) else { return nil }
+    guard ids.remove(id) else { preconditionFailure() }
+    setOwner(0, ofSlot: slot)
+    pushFreeSlot(slot)
+    return object(slot).move()
+  }
+
+  func forEach(_ body: (UInt64, Object) -> Void) {
+    for slot in 0..<capacity {
+      let owner = words[Self.ownerIndex(capacity: capacity, slot: slot)]
+      guard owner != 0, let value = object(slot).pointee else { continue }
+      body(owner, value)
+    }
+  }
+
+  func removeAll() {
+    for slot in 0..<capacity {
+      let owner = words[Self.ownerIndex(capacity: capacity, slot: slot)]
+      if owner != 0 { _ = remove(owner) }
+    }
+  }
+}
+
+/// Hosted memory owner of one fixed endpoint-object reference table.
+final class PumpObjectReferenceStore<Object: AnyObject> {
+  let objects: UnsafeMutableRawBufferPointer
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let table: PumpObjectReferenceTable<Object>
+
+  init?(capacity: Int) {
+    guard let objectBytes = PumpObjectReferenceTable<Object>.objectBytes(capacity: capacity),
+      let wordCount = PumpObjectReferenceTable<Object>.storageWords(capacity: capacity)
+    else { return nil }
+    let objects = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: objectBytes, alignment: MemoryLayout<Object?>.alignment)
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: wordCount)
+    guard let table = PumpObjectReferenceTable<Object>(
+      formatting: objects, words: words, capacity: capacity)
+    else {
+      words.deallocate()
+      objects.deallocate()
+      return nil
+    }
+    self.objects = objects
+    self.words = words
+    self.table = table
+  }
+
+  deinit {
+    table.removeAll()
+    words.deallocate()
+    objects.deallocate()
+  }
+}
+
+/// The hosted owner of one pump's fixed multipath-session object table
+/// (decision NET-164). Kernel composition measures the object bytes and
+/// index words inside its fixed pump image; this owner lets the hosted
+/// pump place every session in owner slots rather than in one reference
+/// box per session. Live objects end before either allocation is released
+/// because session destruction releases the pipe memory owner the value
+/// carries in hosted composition.
+final class PumpSessionObjectStore {
+  let objects: UnsafeMutableRawBufferPointer
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let table: PumpSessionObjectTable
+
+  init?(capacity: Int) {
+    guard let objectBytes = PumpSessionObjectTable.objectBytes(capacity: capacity),
+      let wordCount = PumpSessionObjectTable.storageWords(capacity: capacity)
+    else { return nil }
+    let objects = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: objectBytes, alignment: MemoryLayout<PumpSessionObject>.alignment)
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: wordCount)
+    guard let table = PumpSessionObjectTable(
+      formatting: objects, words: words, capacity: capacity)
+    else {
+      words.deallocate()
+      objects.deallocate()
+      return nil
+    }
+    self.objects = objects
+    self.words = words
+    self.table = table
+  }
+
+  deinit {
+    table.removeAll()
+    words.deallocate()
+    objects.deallocate()
+  }
+}
+
+/// The hosted owner of one pump's multipath receiver-token multiset
+/// (decision NET-165). Kernel composition measures distinct half-open,
+/// connection and session token state once; this owner lets the hosted
+/// pump retain exactly that fixed memory instead of lazily doubling a
+/// registry behind the composition owner.
+final class PumpMultipathTokenStore {
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let counts: MultipathTokenCounts
+
+  init?(capacity: Int) {
+    guard let needed = MultipathTokenCounts.storageWords(capacity: capacity) else { return nil }
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: needed)
+    guard let counts = MultipathTokenCounts(formatting: words, capacity: capacity) else {
+      words.deallocate()
+      return nil
+    }
+    self.words = words
+    self.counts = counts
+  }
+
+  deinit {
+    words.deallocate()
+  }
+}
+
 /// The hosted owner of one pump's Background-traffic membership (decision
 /// NET-145). Kernel composition measures the exact-key image beside the
 /// connection and listener object tables; this owner lets the hosted pump
@@ -1897,41 +2157,6 @@ public func udpSegmentedOutput(
     packets.append(packet)
   }
   return .packets(packets)
-}
-
-/// The token registry of a pump while it still allocates: it owns and
-/// grows its storage. Every operation is `MultipathTokenCounts`'s.
-final class MultipathTokenRegistry {
-  private var words: [UInt64]
-
-  init() {
-    words = [UInt64](repeating: 0, count: MultipathTokenCounts.storageWords(capacity: 16)!)
-    words.withUnsafeMutableBufferPointer {
-      _ = MultipathTokenCounts(formatting: $0, capacity: 16)!
-    }
-  }
-
-  private func withCounts<R>(_ body: (MultipathTokenCounts) -> R) -> R {
-    words.withUnsafeMutableBufferPointer { body(MultipathTokenCounts(attaching: $0)!) }
-  }
-
-  func reserve(_ token: UInt32) {
-    if withCounts({ $0.reserve(token) }) { return }
-    let capacity = withCounts { $0.capacity } * 2
-    var larger = [UInt64](
-      repeating: 0, count: MultipathTokenCounts.storageWords(capacity: capacity)!)
-    larger.withUnsafeMutableBufferPointer { storage in
-      let counts = MultipathTokenCounts(formatting: storage, capacity: capacity)!
-      let moved = withCounts { $0.move(into: counts) }
-      let reserved = counts.reserve(token)
-      precondition(moved && reserved, "a doubled registry holds every token plus one")
-    }
-    words = larger
-  }
-
-  func release(_ token: UInt32) { withCounts { $0.release(token) } }
-
-  func contains(_ token: UInt32) -> Bool { withCounts { $0.contains(token) } }
 }
 
 /// The accept queue of a worker while it still allocates: it owns its
@@ -4671,9 +4896,190 @@ public struct NetworkTunnelTable: Sendable {
   }
 }
 
-/// The handoff queue of one tunnel endpoint while its owner still
-/// allocates: it owns the queue's storage and grows the bytes, up to the
-/// byte limit, when a packet needs them. Every decision is `TunnelRing`'s.
+/// Fixed tunnel-object storage of one worker (decision NET-167). Each live
+/// tunnel endpoint occupies one inline object slot and exact koid lookup
+/// probes owner memory; no endpoint-keyed dictionary grows behind kernel
+/// composition. Mutation happens in the slot so ring state is never copied
+/// out merely to enqueue or drain packets.
+struct TunnelObjectTable {
+  private let objects: UnsafeMutableRawBufferPointer
+  private let words: UnsafeMutableBufferPointer<UInt64>
+  private let ids: WordMap
+
+  private static let header = 2
+
+  private static var objectStride: Int {
+    let stride = MemoryLayout<NetworkTunnel>.stride
+    let alignment = MemoryLayout<NetworkTunnel>.alignment
+    return (stride + alignment - 1) / alignment * alignment
+  }
+
+  static func objectBytes(capacity: Int) -> Int? {
+    guard capacity > 0, capacity <= WordMap.capacityLimit,
+      capacity <= Int.max / objectStride
+    else { return nil }
+    return capacity * objectStride
+  }
+
+  private static func indexWords(capacity: Int) -> Int? {
+    WordMap.storageWords(capacity: capacity, valueWords: 1)
+  }
+
+  static func storageWords(capacity: Int) -> Int? {
+    guard capacity > 0, capacity <= WordMap.capacityLimit,
+      let ids = indexWords(capacity: capacity), capacity <= (Int.max - header) / 2
+    else { return nil }
+    let fixed = header + capacity * 2
+    guard ids <= Int.max - fixed else { return nil }
+    return fixed + ids
+  }
+
+  private static func freeIndex(_ index: Int) -> Int { header + index }
+  private static func ownerIndex(capacity: Int, slot: Int) -> Int { header + capacity + slot }
+  private static func idStorageOffset(capacity: Int) -> Int { header + capacity * 2 }
+
+  private static func idStorage(
+    _ words: UnsafeMutableBufferPointer<UInt64>, capacity: Int
+  ) -> UnsafeMutableBufferPointer<UInt64>? {
+    guard let indexCount = indexWords(capacity: capacity), let base = words.baseAddress,
+      words.count >= idStorageOffset(capacity: capacity) + indexCount
+    else { return nil }
+    return UnsafeMutableBufferPointer(
+      start: base.advanced(by: idStorageOffset(capacity: capacity)), count: indexCount)
+  }
+
+  init?(
+    formatting objects: UnsafeMutableRawBufferPointer,
+    words: UnsafeMutableBufferPointer<UInt64>, capacity: Int
+  ) {
+    guard capacity > 0, capacity <= WordMap.capacityLimit,
+      let neededObjects = Self.objectBytes(capacity: capacity),
+      let neededWords = Self.storageWords(capacity: capacity),
+      objects.count >= neededObjects, words.count >= neededWords,
+      let objectBase = objects.baseAddress,
+      UInt(UInt(bitPattern: objectBase)) % UInt(MemoryLayout<NetworkTunnel>.alignment) == 0,
+      let idStorage = Self.idStorage(words, capacity: capacity),
+      let ids = WordMap(formatting: idStorage, capacity: capacity, valueWords: 1)
+    else { return nil }
+    self.objects = objects
+    self.words = words
+    self.ids = ids
+    words[0] = UInt64(capacity)
+    words[1] = UInt64(capacity)
+    for slot in 0..<capacity {
+      words[Self.freeIndex(slot)] = UInt64(slot)
+      words[Self.ownerIndex(capacity: capacity, slot: slot)] = 0
+    }
+  }
+
+  var capacity: Int { ids.capacity }
+  var count: Int { ids.count }
+  var isEmpty: Bool { count == 0 }
+  private var freeCount: Int { Int(words[1]) }
+
+  private func object(_ slot: Int) -> UnsafeMutablePointer<NetworkTunnel> {
+    precondition(slot >= 0 && slot < capacity)
+    return objects.baseAddress!.advanced(by: slot * Self.objectStride)
+      .assumingMemoryBound(to: NetworkTunnel.self)
+  }
+
+  private func popFreeSlot() -> Int? {
+    guard freeCount > 0 else { return nil }
+    words[1] -= 1
+    return Int(words[Self.freeIndex(freeCount)])
+  }
+
+  private func pushFreeSlot(_ slot: Int) {
+    precondition(slot >= 0 && slot < capacity && freeCount < capacity)
+    words[Self.freeIndex(freeCount)] = UInt64(slot)
+    words[1] += 1
+  }
+
+  private func slot(of id: UInt64) -> Int? {
+    guard let position = ids.position(of: id) else { return nil }
+    let held = ids[position, 0]
+    guard held > 0 else { return nil }
+    return Int(held - 1)
+  }
+
+  private func setOwner(_ id: UInt64, ofSlot slot: Int) {
+    precondition(slot >= 0 && slot < capacity)
+    words[Self.ownerIndex(capacity: capacity, slot: slot)] = id
+  }
+
+  func contains(_ id: UInt64) -> Bool { ids.contains(id) }
+
+  @discardableResult
+  func insert(_ id: UInt64, _ value: consuming NetworkTunnel) -> Bool {
+    guard id != 0, !ids.contains(id), let slot = popFreeSlot() else { return false }
+    guard let position = ids.insert(id) else {
+      pushFreeSlot(slot)
+      return false
+    }
+    ids[position, 0] = UInt64(slot + 1)
+    setOwner(id, ofSlot: slot)
+    object(slot).initialize(to: consume value)
+    return true
+  }
+
+  @discardableResult
+  func remove(_ id: UInt64) -> NetworkTunnel? {
+    guard let slot = slot(of: id) else { return nil }
+    guard ids.remove(id) else { preconditionFailure() }
+    setOwner(0, ofSlot: slot)
+    pushFreeSlot(slot)
+    return object(slot).move()
+  }
+
+  @discardableResult
+  func withTunnel<T>(_ id: UInt64, _ body: (inout NetworkTunnel) -> T) -> T? {
+    guard let slot = slot(of: id) else { return nil }
+    return body(&object(slot).pointee)
+  }
+
+  func removeAll() {
+    for slot in 0..<capacity {
+      let owner = words[Self.ownerIndex(capacity: capacity, slot: slot)]
+      if owner != 0 { _ = remove(owner) }
+    }
+  }
+}
+
+/// Hosted memory owner of one fixed tunnel-object table.
+final class TunnelObjectStore {
+  let objects: UnsafeMutableRawBufferPointer
+  let words: UnsafeMutableBufferPointer<UInt64>
+  let table: TunnelObjectTable
+
+  init?(capacity: Int) {
+    guard let objectBytes = TunnelObjectTable.objectBytes(capacity: capacity),
+      let wordCount = TunnelObjectTable.storageWords(capacity: capacity)
+    else { return nil }
+    let objects = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: objectBytes, alignment: MemoryLayout<NetworkTunnel>.alignment)
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: wordCount)
+    guard let table = TunnelObjectTable(formatting: objects, words: words, capacity: capacity)
+    else {
+      words.deallocate()
+      objects.deallocate()
+      return nil
+    }
+    self.objects = objects
+    self.words = words
+    self.table = table
+  }
+
+  deinit {
+    table.removeAll()
+    words.deallocate()
+    objects.deallocate()
+  }
+}
+
+/// The handoff queue of one tunnel endpoint. Its byte storage is fixed at
+/// creation to the explicit byte limit (decision NET-167): admission moves
+/// ring occupancy inside that memory but never grows it behind kernel
+/// composition. Every decision is `TunnelRing`'s.
 public struct NetworkTunnel {
   public static let maximumPackets = TunnelRing.packetBound
   public static let maximumBytes = TunnelRing.byteBound
@@ -4681,20 +5087,23 @@ public struct NetworkTunnel {
   public let packetLimit: Int
   public let byteLimit: Int
   private var words: [UInt64]
-  private var storage: [UInt8] = []
+  private var storage: [UInt8]
 
   public init?(packetLimit: Int, byteLimit: Int) {
     guard let needed = TunnelRing.storageWords(packets: packetLimit), byteLimit > 0,
       byteLimit <= TunnelRing.byteBound
     else { return nil }
+    var words = [UInt64](repeating: 0, count: needed)
+    var storage = [UInt8](repeating: 0, count: byteLimit)
+    words.withUnsafeMutableBufferPointer { ring in
+      storage.withUnsafeMutableBytes { bytes in
+        _ = TunnelRing(formatting: ring, bytes: bytes, packets: packetLimit, byteLimit: byteLimit)
+      }
+    }
     self.packetLimit = packetLimit
     self.byteLimit = byteLimit
-    words = [UInt64](repeating: 0, count: needed)
-    words.withUnsafeMutableBufferPointer {
-      _ = TunnelRing(
-        formatting: $0, bytes: UnsafeMutableRawBufferPointer(start: nil, count: 0),
-        packets: packetLimit, byteLimit: byteLimit)
-    }
+    self.words = words
+    self.storage = storage
   }
 
   private mutating func withRing<R>(_ body: (TunnelRing) -> R) -> R {
@@ -4727,40 +5136,12 @@ public struct NetworkTunnel {
       && bytes <= byteLimit - queuedBytes - injectedBytesInFlight
   }
 
-  /// Make room for `length` more packet bytes when the ring's bytes are
-  /// the only thing in the way.
-  private mutating func reserve(_ length: Int) {
-    let needed = queuedBytes + length
-    guard needed > storage.count else { return }
-    var larger = [UInt8](
-      repeating: 0, count: min(max(needed, 2 * storage.count, 2048), byteLimit))
-    var largerWords = [UInt64](repeating: 0, count: words.count)
-    let packets = packetLimit
-    let limit = byteLimit
-    let moved = largerWords.withUnsafeMutableBufferPointer { ring in
-      larger.withUnsafeMutableBytes { room in
-        guard let ring = TunnelRing(formatting: ring, bytes: room, packets: packets, byteLimit: limit)
-        else { return false }
-        return withRing { $0.move(into: ring) }
-      }
-    }
-    precondition(moved, "a larger tunnel ring holds every packet")
-    words = largerWords
-    storage = larger
-  }
-
   @discardableResult
   public mutating func enqueue(
     _ packet: NetEgress, finishTcpChecksum: Bool = false, finishUdpChecksum: Bool = false
   ) -> Bool {
     // A tunnel takes whole packets; a referenced payload is not in `bytes`.
     guard packet.payloadReference == nil else { return false }
-    let length = packet.bytes.count
-    if queuedPackets + injectedPacketsInFlight < packetLimit,
-      length <= byteLimit - queuedBytes - injectedBytesInFlight
-    {
-      reserve(length)
-    }
     let facts = TunnelPacketFacts(
       connection: packet.connection, notBefore: packet.notBefore, flow: packet.flow,
       background: packet.background, tcpSegmentSize: packet.tcpSegmentSize,

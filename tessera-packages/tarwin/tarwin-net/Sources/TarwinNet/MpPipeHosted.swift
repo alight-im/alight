@@ -1,8 +1,9 @@
 /// Hosted allocation of one multipath pipe's owner memory image
 /// (decision NET-130). Kernel composition formats or reuses owner memory
 /// itself and calls the layout-taking `MpPipe` initializer directly; this
-/// class exists for hosted owner graphs such as `NetPump.SessionBox` and
-/// for the long-standing hosted constructor; the pipe's data memory
+/// class exists for hosted owner graphs such as the pump's fixed session
+/// object slots and for the long-standing hosted constructor; the pipe's
+/// data memory
 /// remains one measured layout rather than per-mechanism allocations.
 final class MpPipeMemoryOwner {
   let layout: MpPipeLayout

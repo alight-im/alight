@@ -90,6 +90,70 @@ final class SystemClockRefreshPerformanceTests: XCTestCase {
       }
     }
   }
+
+  /// A typed system-clock sleep fold reads the wake heap root and the wake
+  /// count, never timer storage. At 1,023 ordinary timers beside one wake
+  /// source, the measured operation still selects exactly the marked timer's
+  /// window; arming is outside the measured block.
+  func testTypedSystemClockSleepFoldBenchmarkAtTimerScale() throws {
+    var monotonicSlots = Array(repeating: TimerSlot(), count: 8)
+    var bootSlots = Array(repeating: TimerSlot(), count: 8)
+    var centerSlots = Array(repeating: DeepDeadlineSlot(), count: 4)
+    var queueSlots = Array(repeating: TimerSlot(), count: 1_024)
+    try monotonicSlots.withUnsafeMutableBufferPointer { monotonicStorage in
+      try bootSlots.withUnsafeMutableBufferPointer { bootStorage in
+        try centerSlots.withUnsafeMutableBufferPointer { centerStorage in
+          try queueSlots.withUnsafeMutableBufferPointer { queueStorage in
+            guard let identities = DeepTimerLaneIdentities(
+              monotonicQueue: 111, bootQueue: 222, center: 333),
+              var lane = DeepTimerLane(
+                monotonicStorage: monotonicStorage, bootStorage: bootStorage,
+                centerStorage: centerStorage, identities: identities, wakesSystem: true),
+              let key = lane.registerDeadlineSource(token: 444, domain: .boot),
+              let binding = DeepSystemClockRefreshBinding(
+                domain: .boot, key: key, queueIdentity: 444)
+            else { return XCTFail("system-clock sleep composition refused fixed storage") }
+            let queueBox = try XCTUnwrap(SystemClockRefreshBenchmarkQueueBox(
+              storage: queueStorage, identity: 444, domain: .boot))
+            let clocks = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+            let now = try XCTUnwrap(clocks.read(counter: 0))
+
+            for index in 0..<1_023 {
+              XCTAssertNotNil(
+                queueBox.queue.arm(
+                  deadline: 40_000 + UInt64(index) * 17,
+                  at: now, tolerance: .strict, cookie: UInt64(index + 1),
+                  wakeSource: false))
+            }
+            XCTAssertNotNil(
+              queueBox.queue.arm(
+                deadline: 20_000, at: now, tolerance: .strict, cookie: 2_000,
+                wakeSource: true))
+            XCTAssertEqual(queueBox.queue.count, 1_024)
+
+            withUnsafeMutablePointer(to: &lane) { lanePointer in
+              measure {
+                for _ in 0..<16 {
+                  var folded = SystemSleepTimers()
+                  if !binding.includeSleepTimers(
+                    queue: queueBox.queue, in: lanePointer.pointee,
+                    into: &folded, clock: clocks, counter: 0)
+                  {
+                    XCTFail("typed system-clock sleep fold rejected its exact owner")
+                    return
+                  }
+                  if folded.wake != .atBoot(20_000) || folded.admission != .admissible {
+                    XCTFail("typed system-clock sleep fold lost the exact wake evidence")
+                    return
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
 }
 
 private struct SystemClockRefreshBenchmarkHardware: DeepDeadlineTimerHardware {

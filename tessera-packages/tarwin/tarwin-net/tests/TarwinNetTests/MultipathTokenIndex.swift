@@ -37,17 +37,25 @@ final class MultipathTokenIndexTests: XCTestCase {
     return wirePath.encode(100, 0, 2, 4096, options, [])
   }
 
+  @discardableResult
   private func admitCapableSyn(
     _ pump: NetPump, remotePort: UInt16 = 5000, at now: UInt64 = 0
-  ) {
+  ) -> [UInt8]? {
     guard let segment = tcpSegment(capableSynFrame(remotePort: remotePort)) else {
-      return XCTFail("MP_CAPABLE SYN fixture did not decode")
+      XCTFail("MP_CAPABLE SYN fixture did not decode")
+      return nil
     }
+    var reply: [UInt8]?
     XCTAssertTrue(
       pump.inputListening(
         segment, path: path(remotePort: remotePort), interface: 1, epoch: 1, at: now,
         permit: { _ in true }, initial: { (1000, nil) }, canPromote: { false },
-        accept: { _, _ in }, publish: { _ in true }))
+        accept: { _, _ in },
+        publish: { egress in
+          reply = egress.bytes
+          return true
+        }))
+    return reply
   }
 
   func testHalfOpenTokenReservationExpiresWithTheListenerEntry() {
@@ -78,6 +86,50 @@ final class MultipathTokenIndexTests: XCTestCase {
 
     pump.removeListener(listenerId)
     XCTAssertFalse(pump.multipathTokenInUse(token), "listener removal leaked its half-open token")
+  }
+
+  func testHalfOpenTokenAllowanceFallsBackAndReusesReleasedSlots() {
+    // Mandatory geometry is one connection token plus one session token;
+    // the third slot is exactly one half-open allowance.
+    let pump = NetPump(capacity: 1, sessionCapacity: 1, multipathTokenCapacity: 3)
+    var key: UInt64 = 0x2468_ace0_1357_9bdf
+    let listenerId = pump.addListener(
+      TcpListener(
+        serverEntitled: true, local: server, port: 80, interface: 1, epoch: 1,
+        backlog: 4, receiveBytes: 4096,
+        multipathKeys: {
+          defer { key &+= 0x9e37_79b9 }
+          return key
+        })!)
+
+    guard let firstReply = admitCapableSyn(pump, remotePort: 5000),
+      let firstAnswer = tcpSegment(firstReply)
+    else { return XCTFail("first MP_CAPABLE admission emitted no decodable answer") }
+    XCTAssertTrue(
+      firstAnswer.options.multipath.contains { $0.0 == 0 },
+      "the first half-open negotiation fits the token allowance")
+
+    guard let secondReply = admitCapableSyn(pump, remotePort: 5001),
+      let secondAnswer = tcpSegment(secondReply)
+    else { return XCTFail("second MP_CAPABLE admission emitted no decodable answer") }
+    XCTAssertFalse(
+      secondAnswer.options.multipath.contains { $0.0 == 0 },
+      "half-open pressure beyond fixed token memory must fall back to plain TCP, not grow the index")
+
+    var drawn: UInt64 = 0x1000
+    XCTAssertNotNil(
+      pump.freshMultipathKey {
+        drawn &+= 0x9e37_79b9
+        return drawn
+      }, "half-open pressure must not consume mandatory live-connection token headroom")
+
+    _ = pump.pumpListener(listenerId, at: 61_000_000_000) { _ in true }
+    guard let thirdReply = admitCapableSyn(pump, remotePort: 5002, at: 61_000_000_001),
+      let thirdAnswer = tcpSegment(thirdReply)
+    else { return XCTFail("post-expiry MP_CAPABLE admission emitted no decodable answer") }
+    XCTAssertTrue(
+      thirdAnswer.options.multipath.contains { $0.0 == 0 },
+      "expiring the half-open reservation must release its fixed token slot")
   }
 
   func testConnectionAndSessionTokenReservationLifecycles() {

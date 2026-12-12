@@ -380,6 +380,105 @@ final class DeepSystemClockMutationTests: XCTestCase {
     }
   }
 
+  /// System-sleep evidence comes from owner-authenticated wake marks rather
+  /// than the awake projection. An earlier ordinary Boot timer does not set
+  /// the alarm; the earliest marked wake source does, with exact window-end
+  /// coalescing, and the folded evidence drives the independent-alarm plan.
+  func testBootSleepEvidenceUsesOnlyExactWakeMarks() throws {
+    try withSystemClockMutationTarget(domain: .boot) { box in
+      let clock = try self.clock()
+      var hardware = SystemClockMutationHardware()
+      let ordinary = box.binding.armAndReplan(
+        queue: &box.queue, into: &box.lane, deadline: 200,
+        clock: clock, counter: 0, hardware: &hardware,
+        tolerance: .strict, cookie: 81, wakeSource: false)
+      XCTAssertNotNil(ordinary.mutation)
+      let wake = box.binding.armAndReplan(
+        queue: &box.queue, into: &box.lane, deadline: 400,
+        clock: clock, counter: 0, hardware: &hardware,
+        tolerance: .strict, cookie: 82, wakeSource: true)
+      XCTAssertNotNil(wake.mutation)
+
+      XCTAssertEqual(
+        box.binding.systemSleepAdmission(queue: box.queue, in: box.lane),
+        .admissible)
+      XCTAssertEqual(
+        box.binding.nextWakeForSystemSleep(
+          queue: box.queue, in: box.lane, clock: clock, counter: 0),
+        .atBoot(400))
+
+      var folded = SystemSleepTimers()
+      XCTAssertTrue(
+        box.binding.includeSleepTimers(
+          queue: box.queue, in: box.lane, into: &folded, clock: clock, counter: 0))
+      XCTAssertEqual(folded.wake, .atBoot(400))
+      XCTAssertEqual(folded.admission, .admissible)
+      XCTAssertEqual(
+        deepSleepClockPlan(clock: clock, counter: 0, owed: folded),
+        .alarm(counter: 400, boot: 400))
+    }
+  }
+
+  /// Monotonic wake-source admission is exact positive evidence rather than
+  /// an invented alarm: the timer has no sleep wake plan because its clock
+  /// stops, and its presence refuses sleep admission.
+  func testMonotonicSleepEvidenceRefusesWakeSourceAdmission() throws {
+    try withSystemClockMutationTarget(domain: .monotonic) { box in
+      let clock = try self.clock()
+      var hardware = SystemClockMutationHardware()
+      let armed = box.binding.armAndReplan(
+        queue: &box.queue, into: &box.lane, deadline: 300,
+        clock: clock, counter: 0, hardware: &hardware,
+        tolerance: .strict, cookie: 83, wakeSource: true)
+      XCTAssertNotNil(armed.mutation)
+
+      XCTAssertEqual(
+        box.binding.systemSleepAdmission(queue: box.queue, in: box.lane),
+        .refuseMonotonicWakeSource)
+      XCTAssertEqual(
+        box.binding.nextWakeForSystemSleep(
+          queue: box.queue, in: box.lane, clock: clock, counter: 0),
+        TimerWakePlan.none)
+
+      var folded = SystemSleepTimers()
+      XCTAssertTrue(
+        box.binding.includeSleepTimers(
+          queue: box.queue, in: box.lane, into: &folded, clock: clock, counter: 0))
+      XCTAssertEqual(
+        deepSleepClockPlan(clock: clock, counter: 0, owed: folded),
+        .refuseMonotonicWakeSource)
+    }
+  }
+
+  /// Ownership mismatch cannot be read as an empty queue. Even when the
+  /// foreign queue really contains a wake source, the typed fold refuses and
+  /// carries unavailable wake evidence, so continuing to the sleep plan is
+  /// fail-closed rather than loss of the obligation.
+  func testSleepEvidenceOwnershipMismatchIsFailClosed() throws {
+    try withSystemClockMutationTarget(domain: .boot, token: 999) { box in
+      let clock = try self.clock()
+      let now = try XCTUnwrap(clock.read(counter: 0))
+      XCTAssertNotNil(
+        box.queue.arm(
+          deadline: 250, at: now, tolerance: .strict, cookie: 84, wakeSource: true))
+
+      XCTAssertNil(box.binding.systemSleepAdmission(queue: box.queue, in: box.lane))
+      XCTAssertNil(
+        box.binding.nextWakeForSystemSleep(
+          queue: box.queue, in: box.lane, clock: clock, counter: 0))
+
+      var folded = SystemSleepTimers()
+      XCTAssertFalse(
+        box.binding.includeSleepTimers(
+          queue: box.queue, in: box.lane, into: &folded, clock: clock, counter: 0))
+      XCTAssertEqual(folded.wake, .unavailable)
+      XCTAssertEqual(folded.admission, .admissible)
+      XCTAssertEqual(
+        deepSleepClockPlan(clock: clock, counter: 0, owed: folded),
+        .wakeUnavailable)
+    }
+  }
+
   /// Every mutation remains constant-storage at machine-scale occupancy. A
   /// full queue refuses the next arm before touching projection or hardware,
   /// while cancellation of the earliest arming still repairs to the exact

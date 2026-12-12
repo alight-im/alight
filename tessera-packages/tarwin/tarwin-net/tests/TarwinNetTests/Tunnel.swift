@@ -78,6 +78,24 @@ final class TunnelTests: XCTestCase {
     return worker.binding(of: koid) != nil
   }
 
+  func testFixedTunnelObjectTableCapacityMutationAndReuse() {
+    let store = TunnelObjectStore(capacity: 1)!
+    XCTAssertTrue(store.table.insert(11, NetworkTunnel(packetLimit: 2, byteLimit: 64)!))
+    XCTAssertFalse(
+      store.table.insert(22, NetworkTunnel(packetLimit: 2, byteLimit: 64)!),
+      "fixed tunnel-object geometry is full")
+    let egress = NetEgress(connection: 1, bytes: [1, 2, 3], notBefore: 0, flow: 7, background: false)
+    XCTAssertEqual(store.table.withTunnel(11) { $0.enqueue(egress) }, true)
+    XCTAssertEqual(store.table.withTunnel(11) { $0.queuedPackets }, 1)
+
+    guard let removed = store.table.remove(11) else {
+      return XCTFail("live tunnel object did not move out")
+    }
+    XCTAssertEqual(removed.queuedPackets, 1)
+    XCTAssertTrue(store.table.insert(22, NetworkTunnel(packetLimit: 2, byteLimit: 64)!))
+    XCTAssertEqual(store.table.withTunnel(22) { $0.queuedPackets }, 0)
+  }
+
   func testTunnelRequiresVpnEntitlementAndCapturesSelectedEgress() {
     let worker = makeWorker()
     XCTAssertTrue(worker.createEndpoint(koid: 9))

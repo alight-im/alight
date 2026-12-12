@@ -192,7 +192,7 @@ public struct TcpListener: ~Copyable {
       remove(i, tokenChange)
     }
     while let i = joinResets.oldest, let reset = joinResets.entry(i), reset.expires <= now {
-      joinResets.remove(i)
+      _ = joinResets.remove(i)
     }
     return true
   }
@@ -230,8 +230,8 @@ public struct TcpListener: ~Copyable {
   }
   /// Draw a unique token for this host. The listener checks its own
   /// half-open keys directly; composition answers from the pump-wide token
-  /// index, an independent class-boxed object that cannot re-enter the
-  /// listener currently being mutated.
+  /// index, independent fixed memory that cannot re-enter the listener
+  /// currently being mutated.
   private func drawMultipathResponder(tokenInUse: (UInt32) -> Bool) -> MpResponder? {
     guard let draw = multipathKeys else { return nil }
     for _ in 0..<16 {

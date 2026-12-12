@@ -139,10 +139,13 @@ public final class NetWorker {
   /// endpoint enables the option.
   private let fastOpenKeys: (() -> TcpFastOpenCookieAuthority.Keys)?
   private let fastOpenCookieLifetime: UInt64
-  /// Active tunnel endpoint state and the longest-prefix table selecting
-  /// traffic into it. Routes are worker-generation state: a driver epoch
-  /// change discards them with every other binding of the old interface.
-  private var tunnels: [UInt64: NetworkTunnel] = [:]
+  /// Active tunnel endpoint objects in fixed owner memory and the
+  /// longest-prefix table selecting traffic into them (decision NET-167).
+  /// Routes are worker-generation state: a driver epoch change discards
+  /// them with every other binding of the old interface. The hosted store
+  /// only retains the fixed object memory.
+  private let tunnelObjectStore: TunnelObjectStore
+  private let tunnelObjects: TunnelObjectTable
   var tunnelRoutes = NetworkTunnelTable()
   /// Valid addresses composition has assigned to this interface generation.
   /// They are the only source inventory a wildcard or unbound endpoint may
@@ -250,6 +253,10 @@ public final class NetWorker {
     else { preconditionFailure("endpoint local-state memory does not format") }
     self.endpointLocalStateStore = endpointLocalStateStore
     endpointLocalStates = endpointLocalStateStore.table
+    guard let tunnelObjectStore = TunnelObjectStore(capacity: endpointLimit)
+    else { preconditionFailure("tunnel object memory does not format") }
+    self.tunnelObjectStore = tunnelObjectStore
+    tunnelObjects = tunnelObjectStore.table
     guard let endpointSignalDirtyStore = EndpointSignalDirtyStore(capacity: endpointLimit)
     else { preconditionFailure("endpoint readiness-invalidation memory does not format") }
     self.endpointSignalDirtyStore = endpointSignalDirtyStore
@@ -426,7 +433,7 @@ public final class NetWorker {
   /// is already an IP packet; a stream or datagram endpoint cannot honestly
   /// consume an arbitrary redirected interface packet as transport state.
   public func packetFilterRedirectEndpointValid(_ endpoint: UInt64) -> Bool {
-    guard endpoint != 0, case .tunnel? = endpoints[endpoint], tunnels[endpoint] != nil
+    guard endpoint != 0, case .tunnel? = endpoints[endpoint], tunnelObjects.contains(endpoint)
     else { return false }
     return true
   }
@@ -487,7 +494,7 @@ public final class NetWorker {
   private func captureInTunnel(
     _ egress: NetEgress, koid: UInt64, checksumSeed: Bool
   ) -> TunnelCaptureResult {
-    guard tunnels[koid] != nil else { return .unavailable }
+    guard tunnelObjects.contains(koid) else { return .unavailable }
     var batch = [egress]
     if egress.tcpSegmentSize > 0 {
       // Tunnel endpoints consume real inner IP packets, not a link-layer
@@ -504,7 +511,7 @@ public final class NetWorker {
           udpChecksumPartial: egress.udpChecksumPartial)
       }
     }
-    guard tunnels[koid]?.canEnqueueAll(batch) == true else { return .backpressure }
+    guard tunnelObjects.withTunnel(koid, { $0.canEnqueueAll(batch) }) == true else { return .backpressure }
     // Room is settled first, so a retried publication never runs the
     // endpoint's filters twice over the same packet.
     let filtered = endpointFilters.chains[koid] != nil
@@ -513,10 +520,12 @@ public final class NetWorker {
       let segmentedExpansion = batch.count > 1
       // Held where it is: room for the whole batch was settled above.
       guard
-        tunnels[koid]?.enqueue(
-          packet,
-          finishTcpChecksum: checksumSeed && !segmentedExpansion && pump.tcpChecksumOffload,
-          finishUdpChecksum: checksumSeed && pump.udpChecksumOffload && packet.udpChecksumPartial) == true
+        tunnelObjects.withTunnel(koid, {
+          $0.enqueue(
+            packet,
+            finishTcpChecksum: checksumSeed && !segmentedExpansion && pump.tcpChecksumOffload,
+            finishUdpChecksum: checksumSeed && pump.udpChecksumOffload && packet.udpChecksumPartial)
+        }) == true
       else { return .backpressure }
     }
     markSignalDirty(koid)
@@ -920,13 +929,16 @@ public final class NetWorker {
     guard let tunnel = NetworkTunnel(packetLimit: packetLimit, byteLimit: byteLimit) else {
       return .invalidTuple
     }
-    if tunnels.isEmpty {
+    if tunnelObjects.isEmpty {
       // No tunnel, so no route: key the selection index afresh.
       func word() -> UInt64 { UInt64(entropy().0) << 32 | UInt64(entropy().0) }
       tunnelRoutes = NetworkTunnelTable(key: (word(), word()))
     }
     endpoints[koid] = .tunnel
-    tunnels[koid] = tunnel
+    guard tunnelObjects.insert(koid, tunnel) else {
+      endpoints[koid] = .unbound
+      return .tableFull
+    }
     markSignalDirty(koid)
     return nil
   }
@@ -940,7 +952,7 @@ public final class NetWorker {
   ) -> EndpointError? {
     guard !applicationPolicy.refuses(koid) else { return .denied }
     guard entitlements & Self.networkVpn != 0 else { return .denied }
-    guard case .tunnel? = endpoints[koid], tunnels[koid] != nil else { return .wrongState }
+    guard case .tunnel? = endpoints[koid], tunnelObjects.contains(koid) else { return .wrongState }
     return tunnelRoutes.replace(tunnel: koid, routes: routes) ? nil : .invalidTuple
   }
 
@@ -961,7 +973,7 @@ public final class NetWorker {
   /// ring serialization must not discard that scheduling metadata.
   public func drainTunnel(koid: UInt64, maxPackets: Int) -> [NetEgress]? {
     guard case .tunnel? = endpoints[koid],
-      let out = tunnels[koid]?.drain(maxPackets: maxPackets)
+      let out = tunnelObjects.withTunnel(koid, { $0.drain(maxPackets: maxPackets) })
     else { return nil }
     markSignalDirty(koid)
     return out
@@ -975,12 +987,12 @@ public final class NetWorker {
   @discardableResult
   public func injectTunnel(koid: UInt64, frame: [UInt8]) -> Bool {
     guard case .tunnel? = endpoints[koid],
-      tunnels[koid]?.reserveInjection(bytes: frame.count) == true
+      tunnelObjects.withTunnel(koid, { $0.reserveInjection(bytes: frame.count) }) == true
     else { return false }
     // Queue zero is always inside the registered shape: tunnel injection is
     // software input, and RSS reclassification chooses the logical lane.
     guard deliver(frame, queue: 0, tunnelSource: koid) else {
-      tunnels[koid]?.cancelInjection(bytes: frame.count)
+      _ = tunnelObjects.withTunnel(koid) { $0.cancelInjection(bytes: frame.count) }
       return false
     }
     markSignalDirty(koid)
@@ -990,11 +1002,11 @@ public final class NetWorker {
   public func tunnelSnapshot(_ koid: UInt64)
     -> (queuedPackets: Int, queuedBytes: Int, routes: Int, sentBytes: UInt64, receivedBytes: UInt64)?
   {
-    guard case .tunnel? = endpoints[koid], let tunnel = tunnels[koid] else { return nil }
-    return (
-      tunnel.queuedPackets, tunnel.queuedBytes, tunnelRoutes.routeCount(for: koid),
-      tunnel.sentBytes, tunnel.receivedBytes
-    )
+    guard case .tunnel? = endpoints[koid] else { return nil }
+    return tunnelObjects.withTunnel(koid) { tunnel in
+      (tunnel.queuedPackets, tunnel.queuedBytes, tunnelRoutes.routeCount(for: koid),
+        tunnel.sentBytes, tunnel.receivedBytes)
+    }
   }
 
   /// Whether the endpoint's read side is shut. Read shutdown is purely
@@ -1089,7 +1101,7 @@ public final class NetWorker {
       pump.rawMailbox(koid)?.close()
       pump.removeRawMailbox(koid)
     case .tunnel?:
-      tunnels.removeValue(forKey: koid)
+      _ = tunnelObjects.remove(koid)
       tunnelRoutes.remove(tunnel: koid)
     case .unbound?, .none:
       break
@@ -1203,7 +1215,7 @@ public final class NetWorker {
       pump.rawMailbox(koid)?.close()
       pump.removeRawMailbox(koid)
     case .tunnel?:
-      tunnels.removeValue(forKey: koid)
+      _ = tunnelObjects.remove(koid)
       tunnelRoutes.remove(tunnel: koid)
     case .unbound?:
       break
@@ -2054,7 +2066,7 @@ public final class NetWorker {
       return bits
     case .tunnel:
       var bits: UInt32 = 0
-      if let tunnel = tunnels[koid] {
+      _ = tunnelObjects.withTunnel(koid) { tunnel in
         if tunnel.queuedPackets > 0 { bits |= readable }
         if tunnel.writable { bits |= writable }
       }
@@ -2141,7 +2153,7 @@ public final class NetWorker {
       }
     case .tunnel:
       state = 1
-      if let tunnel = tunnels[koid] {
+      _ = tunnelObjects.withTunnel(koid) { tunnel in
         sent = tunnel.sentBytes
         received = tunnel.receivedBytes
       }
@@ -3333,10 +3345,10 @@ public final class NetWorker {
         state: .bound, bytesSent: mailbox?.bytesSent ?? 0,
         bytesReceived: mailbox?.bytesReceived ?? 0, subflows: 0)
     case .tunnel:
-      let tunnel = tunnels[koid]
+      let counters = tunnelObjects.withTunnel(koid) { (sent: $0.sentBytes, received: $0.receivedBytes) }
       return EndpointInfoSnapshot(
-        state: .bound, bytesSent: tunnel?.sentBytes ?? 0,
-        bytesReceived: tunnel?.receivedBytes ?? 0, subflows: 0)
+        state: .bound, bytesSent: counters?.sent ?? 0,
+        bytesReceived: counters?.received ?? 0, subflows: 0)
     case .stream(let connection, let session):
       let (sent, received) = pump.withConnectionAccess(connection, { c in
         (c.bytesSent, c.bytesReceived)
@@ -3433,8 +3445,8 @@ public final class NetWorker {
       // Leaving RSS staging ends the kernel-memory reservation a tunnel
       // injection made at submission. The frame is now a pass-local copy
       // whose lifetime is bounded by this serialized iteration.
-      if let source = input.tunnel, tunnels[source] != nil {
-        tunnels[source]?.completeInjection(bytes: frame.count)
+      if let source = input.tunnel, tunnelObjects.contains(source) {
+        _ = tunnelObjects.withTunnel(source) { $0.completeInjection(bytes: frame.count) }
         markSignalDirty(source)
       }
       // Packet-filter probes are the first network consumer of an ingress

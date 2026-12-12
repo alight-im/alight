@@ -124,8 +124,12 @@ public final class NetPump {
   /// family+destination port in fixed owner memory (decision NET-151): a
   /// packet never scans unrelated endpoints, while each exact key's
   /// registration-order chain preserves overlapping-bind and multicast
-  /// replication order exactly. The hosted store only retains that memory.
-  private var mailboxes: [UInt64: UdpMailbox] = [:]
+  /// replication order exactly. Reverse koid lookup is a fixed reference
+  /// table beside it (decision NET-166), so no dictionary grows behind the
+  /// composition owner even though endpoint objects themselves belong to
+  /// the hosted object system.
+  private let mailboxObjectStore: PumpObjectReferenceStore<UdpMailbox>
+  private let mailboxObjects: PumpObjectReferenceTable<UdpMailbox>
   private let datagramChainStore: PumpDatagramChainStore
   private let datagramChains: PumpDatagramChains
   /// Registered raw/ICMP endpoint mailboxes. These are independent taps:
@@ -134,8 +138,10 @@ public final class NetPump {
   /// interface generation, transport protocol and bound local in fixed
   /// owner memory (decision NET-152); registration ordinals merge the
   /// exact/wildcard buckets in the original binding order without scanning
-  /// unrelated taps. The hosted store only retains that memory.
-  private var rawMailboxes: [UInt64: RawMailbox] = [:]
+  /// unrelated taps. Reverse koid lookup uses the same fixed reference-table
+  /// form as UDP endpoints (decision NET-166).
+  private let rawMailboxObjectStore: PumpObjectReferenceStore<RawMailbox>
+  private let rawMailboxObjects: PumpObjectReferenceTable<RawMailbox>
   private let rawChainStore: PumpRawChainStore
   private let rawChains: PumpRawChains
   private var nextRawMailboxOrdinal: UInt64 = 0
@@ -269,46 +275,42 @@ public final class NetPump {
   /// MPTCP session state: the pipe owns scheduling/reassembly, the pump
   /// owns the subflow↔connection binding. Session ids are their own
   /// namespace — composition addresses sessions through the session
-  /// surface, never through connection ids.
-  private final class SessionBox {
-    var pipe: MpPipe
-    /// The pump-hosted owner of the pipe layout memory. Retaining it here,
-    /// rather than inside the pipe mechanism value, is the ownership seam
-    /// kernel composition follows: the pipe only attaches memory its owner
-    /// supplies, while this hosted graph remains responsible for allocation
-    /// lifetime.
-    let memoryOwner: MpPipeMemoryOwner
-    /// (subflowId, connectionId) pairs in attach order, inline at the
-    /// pipe's fixed subflow geometry (decision NET-163).
-    var subflows = MpSubflowBindings()
-    /// EndpointInfo application-payload counters at the session surface.
-    /// Subflow TCP counters measure pipe movement, not endpoint traffic.
-    var bytesSent: UInt64 = 0, bytesReceived: UInt64 = 0
-    init(_ pipe: MpPipe, memoryOwner: MpPipeMemoryOwner) {
-      self.pipe = pipe
-      self.memoryOwner = memoryOwner
-    }
-  }
+  /// surface, never through connection ids. Session objects live inline in
+  /// fixed owner slots (decision NET-164); no dictionary or per-session
+  /// reference box grows behind kernel composition.
 
   /// Shared MP_JOIN resolution state handed to listeners. Token correlation
   /// itself is fixed owner memory (decision NET-162): a lookup walks exactly
   /// the live session ids of the token in registration order, never unrelated
-  /// session population. Session objects remain the hosted pump's ownership
-  /// seam; the lookup closure reaches them weakly so a listener retaining this
-  /// directory cannot retain the pump through it. The worker's serialized pass
-  /// is the only mutation context, so no locking belongs here.
+  /// session population. The lookup closures reach the pump weakly so a
+  /// listener retaining this directory cannot retain the pump through it.
+  /// The worker's serialized pass is the only mutation context, so no
+  /// locking belongs here.
   private final class JoinDirectory {
     private let tokenStore: PumpJoinTokenStore
     private let tokens: PumpJoinTokens
-    private var boxLookup: ((UInt64) -> SessionBox?)?
+    private var factsLookup: ((UInt64) -> (
+      fastClosed: Bool, hasSubflows: Bool, localKey: UInt64, peerKey: UInt64
+    )?)?
+    private var joinLookup: ((UInt64, [UInt8]) -> (nonce: UInt32, addressId: UInt8)?)?
 
     init(tokenStore: PumpJoinTokenStore) {
       self.tokenStore = tokenStore
       tokens = tokenStore.chains
     }
 
-    func setBoxLookup(_ lookup: @escaping (UInt64) -> SessionBox?) {
-      boxLookup = lookup
+    func setFactsLookup(
+      _ lookup: @escaping (UInt64) -> (
+        fastClosed: Bool, hasSubflows: Bool, localKey: UInt64, peerKey: UInt64
+      )?
+    ) {
+      factsLookup = lookup
+    }
+
+    func setJoinLookup(
+      _ lookup: @escaping (UInt64, [UInt8]) -> (nonce: UInt32, addressId: UInt8)?
+    ) {
+      joinLookup = lookup
     }
 
     @discardableResult
@@ -320,31 +322,33 @@ public final class NetPump {
       _ = tokens.remove(id)
     }
 
-    private func uniqueLiveBox(forToken token: UInt32) -> SessionBox? {
-      var match: SessionBox?
+    private func uniqueLiveSession(forToken token: UInt32) -> (
+      id: UInt64, localKey: UInt64, peerKey: UInt64
+    )? {
+      var match: (id: UInt64, localKey: UInt64, peerKey: UInt64)?
       var ambiguous = false
       tokens.forEach(token: token) { id in
-        guard let lookup = boxLookup, let box = lookup(id),
-          !box.pipe.fastClosed && !box.subflows.isEmpty
+        guard let facts = factsLookup?(id), !facts.fastClosed && facts.hasSubflows
         else { return }
         if match != nil {
           ambiguous = true
         } else {
-          match = box
+          match = (id: id, localKey: facts.localKey, peerKey: facts.peerKey)
         }
       }
       return ambiguous ? nil : match
     }
 
     func sessionKeys(forToken token: UInt32) -> (localKey: UInt64, peerKey: UInt64)? {
-      guard let box = uniqueLiveBox(forToken: token) else { return nil }
-      return (box.pipe.session.localKey, box.pipe.session.peerKey)
+      guard let session = uniqueLiveSession(forToken: token) else { return nil }
+      return (localKey: session.localKey, peerKey: session.peerKey)
     }
 
     func joinParameters(forToken token: UInt32, localAddress: [UInt8])
       -> (nonce: UInt32, addressId: UInt8)?
     {
-      uniqueLiveBox(forToken: token)?.pipe.joinParameters(localAddress: localAddress)
+      guard let session = uniqueLiveSession(forToken: token) else { return nil }
+      return joinLookup?(session.id, localAddress)
     }
   }
   private let joinTokenStore: PumpJoinTokenStore
@@ -354,7 +358,10 @@ public final class NetPump {
   /// an endpoint-owned session can outlive every subflow and later accept a
   /// newly joined path.
   private let sessionCapacity: Int
-  private var sessions: [UInt64: SessionBox] = [:]
+  /// Session objects in fixed owner memory (decision NET-164). Exact ids
+  /// probe one object slot; the hosted store only retains that memory.
+  private let sessionObjectStore: PumpSessionObjectStore
+  private let sessionObjects: PumpSessionObjectTable
   /// Fixed connection-local indexes (decision NET-141): session bindings,
   /// pending joins, token attribution, egress-retry membership and adoption
   /// notifications live in one owner-measured image bounded by the connection
@@ -368,9 +375,18 @@ public final class NetPump {
   private static var listenerBit: UInt64 { 0x8000_0000_0000_0000 }
 
   /// Exact multiset of receiver tokens reserved by live connections,
-  /// half-open listener negotiations and sessions. Key uniqueness checks
-  /// read only this index; they never scan unrelated transport state.
-  private let multipathTokens = MultipathTokenRegistry()
+  /// half-open listener negotiations and sessions in fixed owner memory
+  /// (decision NET-165). Key uniqueness checks read only this index; they
+  /// never scan unrelated transport state, and the index can no longer grow
+  /// lazily behind kernel composition. The hosted store only retains it.
+  private let multipathTokenStore: PumpMultipathTokenStore
+  private let multipathTokens: MultipathTokenCounts
+  /// Half-open negotiations may use only token slots beyond the exact
+  /// worst-case mandatory population of one token per connection slot and
+  /// one per session slot. That separation keeps promotion/adoption memory
+  /// exact no matter how much peer pressure the half-open surface absorbs.
+  private let halfOpenMultipathTokenCapacity: Int
+  private var halfOpenMultipathTokenCount = 0
   /// Session ids by immutable key pair in fixed owner memory (decision
   /// NET-161). MP_JOIN adoption correlates through this index rather than
   /// scanning unrelated sessions for every join; the registration-order
@@ -385,6 +401,13 @@ public final class NetPump {
     var ids: [UInt64] = []
     sessionKeyChains.forEach(localKey: localKey, peerKey: peerKey) { ids.append($0) }
     return ids
+  }
+
+  /// Mutating or reading access to one fixed session slot, flattened so an
+  /// optional mechanism answer stays one optional at the pump surface.
+  private func withSession<T>(_ session: UInt64, _ body: (inout PumpSessionObject) -> T?) -> T? {
+    guard let value = sessionObjects.withSession(session, body) else { return nil }
+    return value
   }
 
   /// `demuxKey` keys the connection table's tuple hash. Composition draws
@@ -407,13 +430,15 @@ public final class NetPump {
   /// listener geometry beside connection capacity (decision NET-145).
   ///
   /// `datagramCapacity` is the fixed simultaneous-mailbox geometry of UDP
-  /// demultiplexing (decision NET-151). Worker composition passes endpoint
+  /// demultiplexing and reverse object lookup (decisions NET-151 and
+  /// NET-166). Worker composition passes endpoint
   /// admission exactly, so endpoint geometry makes registration failure
   /// impossible; direct hosted composition must pass its measured mailbox
   /// population and observe `addMailbox`'s refusal.
   ///
   /// `rawCapacity` is the fixed simultaneous-tap geometry of raw/ICMP
-  /// demultiplexing (decision NET-152), under the same worker geometry as
+  /// demultiplexing and reverse object lookup (decisions NET-152 and
+  /// NET-166), under the same worker geometry as
   /// the datagram chains: direct hosted composition must pass its measured
   /// tap population and observe `addRawMailbox`'s refusal.
   ///
@@ -433,9 +458,22 @@ public final class NetPump {
   /// endpoint-owned sessions can outlive every subflow while the connection
   /// table additionally holds unaccepted or joined sessions. The same
   /// geometry measures the MP_JOIN key-pair and receiver-token correlation
-  /// chains (decisions NET-161 and NET-162): one session carries exactly one
-  /// immutable key pair and receiver token, so neither index needs a node or
-  /// chain beyond it.
+  /// chains (decisions NET-161 and NET-162) and the session object table
+  /// (decision NET-164): one session carries exactly one immutable key pair
+  /// and receiver token and occupies exactly one object slot, so neither
+  /// index nor object storage needs a node, chain or slot beyond it.
+  ///
+  /// `multipathTokenCapacity` is the fixed distinct-receiver-token geometry
+  /// of live connections, half-open listener negotiations and sessions
+  /// (decision NET-165). One token per connection slot and one per session
+  /// slot are mandatory worst-case geometry; every slot beyond that sum is
+  /// available to half-open listener negotiations. The default therefore
+  /// measures two token-owning generations per connection slot plus one per
+  /// session slot. A composition with a deliberately larger half-open
+  /// multipath population passes that measured larger bound explicitly.
+  /// Saturation never mutates existing state: fresh key drawing simply has
+  /// no unique owner memory and the protocol answer falls back to ordinary
+  /// TCP until a reservation is released.
   ///
   /// `membershipInterfaceCapacity`, `membershipGroupCapacity` and
   /// `membershipSourceCapacity` are the fixed wire-side multicast-control
@@ -453,10 +491,35 @@ public final class NetPump {
     loopbackPackets: Int = 64, loopbackBytes: Int = 64 * 2048,
     listenerCapacity: Int = 1024, datagramCapacity: Int = 1024, rawCapacity: Int = 1024,
     pingCapacity: Int = 64, pacingFlowCapacity: Int = 1024, sessionCapacity: Int = 1024,
+    multipathTokenCapacity requestedMultipathTokenCapacity: Int? = nil,
     membershipInterfaceCapacity: Int = 8, membershipGroupCapacity: Int = 1024,
     membershipSourceCapacity: Int = 1024
   ) {
     self.sessionCapacity = sessionCapacity
+    let multipathTokenCapacity: Int
+    if let requestedMultipathTokenCapacity {
+      multipathTokenCapacity = requestedMultipathTokenCapacity
+    } else {
+      // Hosted compatibility geometry: every connection-table slot can be
+      // live while another half-open multipath negotiation is in flight,
+      // beside every endpoint-owned session. A composition that deliberately
+      // admits a larger half-open multipath population passes its measured
+      // capacity explicitly; when this index is full a new key draw falls
+      // back to plain TCP rather than growing memory.
+      let (liveAndHalfOpen, liveOverflow) = capacity.addingReportingOverflow(capacity)
+      let (derived, sessionOverflow) = liveAndHalfOpen.addingReportingOverflow(sessionCapacity)
+      guard !liveOverflow && !sessionOverflow else { preconditionFailure() }
+      multipathTokenCapacity = derived
+    }
+    let (mandatoryTokenCapacity, mandatoryTokenOverflow) =
+      capacity.addingReportingOverflow(sessionCapacity)
+    guard !mandatoryTokenOverflow, multipathTokenCapacity >= mandatoryTokenCapacity
+    else { preconditionFailure("pump multipath-token capacity is below connection and session geometry") }
+    halfOpenMultipathTokenCapacity = multipathTokenCapacity - mandatoryTokenCapacity
+    guard let multipathTokenStore = PumpMultipathTokenStore(capacity: multipathTokenCapacity)
+    else { preconditionFailure("pump multipath-token memory does not format") }
+    self.multipathTokenStore = multipathTokenStore
+    multipathTokens = multipathTokenStore.counts
     table = ConnectionTable(
       capacity: capacity, key: demuxKey, receiveBytes: connectionReceiveBytes,
       scratchBytes: connectionScratchBytes)
@@ -499,14 +562,20 @@ public final class NetPump {
     else { preconditionFailure("pump traffic-mark memory does not format") }
     self.trafficMarkStore = trafficMarkStore
     trafficMarks = trafficMarkStore.marks
-    guard let datagramChainStore = PumpDatagramChainStore(capacity: datagramCapacity)
-    else { preconditionFailure("pump datagram-chain memory does not format") }
+    guard let datagramChainStore = PumpDatagramChainStore(capacity: datagramCapacity),
+      let mailboxObjectStore = PumpObjectReferenceStore<UdpMailbox>(capacity: datagramCapacity)
+    else { preconditionFailure("pump datagram memory does not format") }
     self.datagramChainStore = datagramChainStore
     datagramChains = datagramChainStore.chains
-    guard let rawChainStore = PumpRawChainStore(capacity: rawCapacity, key: demuxKey)
-    else { preconditionFailure("pump raw-chain memory does not format") }
+    self.mailboxObjectStore = mailboxObjectStore
+    mailboxObjects = mailboxObjectStore.table
+    guard let rawChainStore = PumpRawChainStore(capacity: rawCapacity, key: demuxKey),
+      let rawMailboxObjectStore = PumpObjectReferenceStore<RawMailbox>(capacity: rawCapacity)
+    else { preconditionFailure("pump raw memory does not format") }
     self.rawChainStore = rawChainStore
     rawChains = rawChainStore.chains
+    self.rawMailboxObjectStore = rawMailboxObjectStore
+    rawMailboxObjects = rawMailboxObjectStore.table
     let (objectCapacity, objectCapacityOverflow) = capacity.addingReportingOverflow(listenerCapacity)
     guard !objectCapacityOverflow, let timerStore = TimerHeapStore(capacity: objectCapacity),
       let pacerStore = FlowPacerTableStore(capacity: objectCapacity)
@@ -530,6 +599,10 @@ public final class NetPump {
     guard let joinTokenStore = PumpJoinTokenStore(capacity: sessionCapacity)
     else { preconditionFailure("pump join-token memory does not format") }
     self.joinTokenStore = joinTokenStore
+    guard let sessionObjectStore = PumpSessionObjectStore(capacity: sessionCapacity)
+    else { preconditionFailure("pump session-object memory does not format") }
+    self.sessionObjectStore = sessionObjectStore
+    sessionObjects = sessionObjectStore.table
     let (withDatagrams, datagramSumOverflow) = objectCapacity.addingReportingOverflow(datagramCapacity)
     let (withRaw, rawSumOverflow) = withDatagrams.addingReportingOverflow(rawCapacity)
     let (signalCapacity, sessionSumOverflow) = withRaw.addingReportingOverflow(sessionCapacity)
@@ -539,7 +612,24 @@ public final class NetPump {
     self.signalObjects = signalObjects
     let joinDirectory = JoinDirectory(tokenStore: joinTokenStore)
     self.joinDirectory = joinDirectory
-    joinDirectory.setBoxLookup { [weak self] id in self?.sessions[id] }
+    joinDirectory.setFactsLookup { [weak self] id in
+      guard let pump = self else { return nil }
+      var facts: (fastClosed: Bool, hasSubflows: Bool, localKey: UInt64, peerKey: UInt64)?
+      _ = pump.sessionObjects.withSession(id) { box in
+        facts = (
+          fastClosed: box.pipe.fastClosed, hasSubflows: !box.subflows.isEmpty,
+          localKey: box.pipe.session.localKey, peerKey: box.pipe.session.peerKey)
+      }
+      return facts
+    }
+    joinDirectory.setJoinLookup { [weak self] id, localAddress in
+      guard let pump = self else { return nil }
+      var parameters: (nonce: UInt32, addressId: UInt8)?
+      _ = pump.sessionObjects.withSession(id) { box in
+        parameters = box.pipe.joinParameters(localAddress: localAddress)
+      }
+      return parameters
+    }
   }
 
   /// Insert a connection and arm its first timer. `background` is the QoS
@@ -609,7 +699,9 @@ public final class NetPump {
     guard old != token else { return }
     if let old { multipathTokens.release(old) }
     if let token {
-      multipathTokens.reserve(token)
+      // Correct composition geometry covers every live connection's token;
+      // refusal means the owner under-measured memory, not wire pressure.
+      guard multipathTokens.reserve(token) else { preconditionFailure() }
       connectionTables.multipathTokens[id] = token
     } else {
       _ = connectionTables.multipathTokens.remove(id)
@@ -651,28 +743,33 @@ public final class NetPump {
     {
       adoptMultipath(connectionId: id)
     }
-    if let binding = connectionTables.subflows[id], let box = sessions[binding.session] {
-      let terminal = state.map {
-        $0.tcpState == .closed || $0.tcpState == .reset || $0.tcpState == .timedOut
+    if let binding = connectionTables.subflows[id] {
+      let shouldDetach = withSession(binding.session) { box in
+        let terminal = state.map {
+          $0.tcpState == .closed || $0.tcpState == .reset || $0.tcpState == .timedOut
+        } ?? true
+        return terminal || !box.pipe.hasSubflow(binding.subflow)
       } ?? true
-      if terminal || !box.pipe.hasSubflow(binding.subflow) {
+      if shouldDetach {
         _ = detachSubflow(session: binding.session, connection: id)
       }
     }
     var deadline = state?.deadline
-    if let binding = connectionTables.subflows[id], let box = sessions[binding.session],
-      let probe = box.pipe.removalProbeDeadline(binding.subflow)
+    if let binding = connectionTables.subflows[id],
+      let probe = withSession(binding.session, { $0.pipe.removalProbeDeadline(binding.subflow) })
     {
       deadline = deadline.map { min($0, probe) } ?? probe
     }
-    if let binding = connectionTables.subflows[id], let box = sessions[binding.session],
-      let failAck = box.pipe.failAckDeadline(binding.subflow)
+    if let binding = connectionTables.subflows[id],
+      let failAck = withSession(binding.session, { $0.pipe.failAckDeadline(binding.subflow) })
     {
       deadline = deadline.map { min($0, failAck) } ?? failAck
     }
-    if let binding = connectionTables.subflows[id], let box = sessions[binding.session],
+    if let binding = connectionTables.subflows[id],
       let retry = table.withConnection(id, { ($0.serviceClock, $0.writableBytes, $0.canQueuePersistByte) }),
-      box.pipe.hasPendingService(binding.subflow, writableBytes: retry.1, canPersist: retry.2)
+      withSession(binding.session, {
+        $0.pipe.hasPendingService(binding.subflow, writableBytes: retry.1, canPersist: retry.2)
+      }) == true
     {
       deadline = deadline.map { min($0, retry.0) } ?? retry.0
     }
@@ -834,16 +931,19 @@ public final class NetPump {
   @discardableResult
   public func pump(_ id: UInt64, at now: UInt64, publish: (NetEgress) -> Bool) -> Bool {
     guard let ctx = egressContext(id) else { return false }
-    if let binding = connectionTables.subflows[id], let box = sessions[binding.session],
-      box.pipe.hasPendingControl(binding.subflow)
+    if let binding = connectionTables.subflows[id],
+      withSession(binding.session, { $0.pipe.hasPendingControl(binding.subflow) }) == true
     {
-      _ = table.withConnection(id) { conn in
-        box.pipe.service(subflow: binding.subflow, connection: &conn, at: now, limit: 0) { (segment: TcpEmission) in
-          self.emitPacket(id, now, ctx.flow, ctx.background, segment, publish)
+      let drained = withSession(binding.session) { box in
+        _ = table.withConnection(id) { conn in
+          box.pipe.service(subflow: binding.subflow, connection: &conn, at: now, limit: 0) { (segment: TcpEmission) in
+            self.emitPacket(id, now, ctx.flow, ctx.background, segment, publish)
+          }
         }
-      }
+        return !box.pipe.hasPendingControl(binding.subflow)
+      } ?? false
       rearm(id)
-      return !box.pipe.hasPendingControl(binding.subflow)
+      return drained
     }
     let progressed = table.withConnection(id) { conn in
       conn.pump(at: now) { (segment: TcpEmission) in
@@ -871,11 +971,13 @@ public final class NetPump {
   ) -> Bool {
     guard let ctx = egressContext(id) else { return false }
     if let session = connectionTables.pendingJoins[id] {
-      guard let box = sessions[session], !box.pipe.fastClosed,
-        table.withConnection(id, {
+      let joinPermitted = withSession(session) { box in
+        guard !box.pipe.fastClosed else { return false }
+        return table.withConnection(id, {
           box.pipe.session.permitsPeerJoin(address: $0.path.remoteAddress, port: $0.path.remotePort)
         }) == true
-      else { return false }
+      } ?? false
+      guard joinPermitted else { return false }
     }
     defer { rearm(id) }
     let connected = table.withConnection(id) { conn in
@@ -1007,7 +1109,7 @@ public final class NetPump {
     // arm no connection timer, so a pure deadline scan would strand them
     // on an otherwise-idle subflow. Service is a cheap no-op when the
     // scheduler holds nothing — correctness beats precision here.
-    for sessionId in sessions.keys {
+    sessionObjects.forEach { sessionId in
       _ = serviceSession(sessionId, at: now, publish: publish)
     }
   }
@@ -1064,8 +1166,10 @@ public final class NetPump {
       // back down — the ordering contract MpPipe.input defines. From here
       // the connection's receive window belongs to the pipe; endpoints
       // read the session, never the connection.
-      if accepted, let binding = connectionTables.subflows[id], let box = sessions[binding.session] {
-        box.pipe.input(subflow: binding.subflow, connection: &conn)
+      if accepted, let binding = connectionTables.subflows[id] {
+        _ = withSession(binding.session) { box in
+          box.pipe.input(subflow: binding.subflow, connection: &conn)
+        }
       }
       return accepted
     } ?? false
@@ -1083,13 +1187,15 @@ public final class NetPump {
   /// automatic adoption then leaves the connection ordinary TCP rather than
   /// growing memory behind kernel composition.
   public func tryAddSession(_ session: MpSession) -> UInt64? {
-    guard sessions.count < sessionCapacity else { return nil }
-    nextSessionOrdinal &+= 1
     let token = session.receiverToken
+    guard sessionObjects.count < sessionCapacity,
+      multipathTokens.contains(token) || multipathTokens.count < multipathTokens.capacity
+    else { return nil }
+    nextSessionOrdinal &+= 1
     // The hosted pump is the composition owner of session pipe memory. It
-    // uses the same default geometry as the compatibility constructor, but
-    // binds lifetime to SessionBox explicitly rather than asking the pipe
-    // mechanism value to carry a hosted allocation owner.
+    // uses the same default geometry as the compatibility constructor, while
+    // the fixed session object binds that lifetime beside the pipe rather
+    // than asking the pipe mechanism value to carry a hosted allocation owner.
     let receiveBytes = 1 << 20
     guard let layout = MpPipeLayout(receiveBytes: receiveBytes) else { preconditionFailure() }
     let owner = MpPipeMemoryOwner(layout: layout)
@@ -1097,9 +1203,12 @@ public final class NetPump {
       session: session, receiveBufferLimit: receiveBytes, layout: layout,
       words: owner.words, bytes: owner.bytes, paths: owner.paths)
     else { preconditionFailure() }
-    let box = SessionBox(pipe, memoryOwner: owner)
+    let object = PumpSessionObject(pipe: pipe, memoryOwner: owner)
     guard joinDirectory.add(nextSessionOrdinal, token: token) else { return nil }
-    sessions[nextSessionOrdinal] = box
+    guard sessionObjects.insert(nextSessionOrdinal, object) else {
+      joinDirectory.remove(nextSessionOrdinal)
+      return nil
+    }
     // The admission guard above proves the session geometry, so the exact
     // key-pair index always accepts one more registration.
     if !sessionKeyChains.insert(
@@ -1107,7 +1216,9 @@ public final class NetPump {
     {
       preconditionFailure()
     }
-    multipathTokens.reserve(token)
+    // The admission guard above proves the token multiset accepts this
+    // reservation, whether as a new key or as a reference-counted duplicate.
+    guard multipathTokens.reserve(token) else { preconditionFailure() }
     return nextSessionOrdinal
   }
 
@@ -1120,12 +1231,11 @@ public final class NetPump {
   }
 
   public func removeSession(_ session: UInt64) {
-    guard let box = sessions[session] else { return }
-    let token = box.pipe.session.receiverToken
+    guard let token = withSession(session, { $0.pipe.session.receiverToken }) else { return }
     joinDirectory.remove(session)
     _ = sessionKeyChains.remove(session)
     multipathTokens.release(token)
-    sessions.removeValue(forKey: session)
+    guard let box = sessionObjects.remove(session) else { preconditionFailure() }
     box.subflows.forEach { _, connection in connectionTables.subflows[connection] = nil }
     signalObjects.remove(.session(session))
   }
@@ -1133,22 +1243,23 @@ public final class NetPump {
   /// Connection ids currently attached to a session. Endpoint close uses
   /// this for deadline enforcement without owning scheduler internals.
   public func sessionConnections(_ session: UInt64) -> [UInt64] {
-    guard let box = sessions[session] else { return [] }
-    var connections: [UInt64] = []
-    box.subflows.forEach { _, connection in connections.append(connection) }
-    return connections
+    withSession(session) { box in
+      var connections: [UInt64] = []
+      box.subflows.forEach { _, connection in connections.append(connection) }
+      return connections
+    } ?? []
   }
   /// Address identities and tuples of the session's attached subflows.
   public func sessionSubflows(_ session: UInt64) -> [MpSession.Subflow] {
-    sessions[session]?.pipe.session.subflows ?? []
+    withSession(session, { $0.pipe.session.subflows }) ?? []
   }
   /// Source addresses observed on the wire for a peer address ID.
   public func sessionPeerAddresses(_ session: UInt64, id: UInt8) -> [[UInt8]] {
-    sessions[session]?.pipe.session.observedPeerAddresses(for: id) ?? []
+    withSession(session, { $0.pipe.session.observedPeerAddresses(for: id) }) ?? []
   }
   /// Authenticated peer advertisements retained for one address ID.
   public func sessionPeerAdvertisements(_ session: UInt64, id: UInt8) -> [MpSession.PeerAdvertisement] {
-    sessions[session]?.pipe.session.advertisedPeerAddresses(for: id) ?? []
+    withSession(session, { $0.pipe.session.advertisedPeerAddresses(for: id) }) ?? []
   }
 
   /// Bind one established, scheduler-armed connection as a session
@@ -1157,59 +1268,64 @@ public final class NetPump {
   /// contract, it does not create it.
   @discardableResult
   public func attachSubflow(session: UInt64, connection id: UInt64, subflow: UInt64, mss: UInt64) -> Bool {
-    guard let box = sessions[session], table.withConnection(id, { _ in true }) == true,
-      !box.pipe.fastClosed, !box.pipe.fellBackToTcp, connectionTables.subflows[id] == nil,
-      !box.subflows.contains(subflow: subflow)
-    else { return false }
-    guard let identity = table.withConnection(id, { conn in
-      let ids = conn.multipathJoinAddressIds
-      return MpSubflowTuple(
-        local: conn.path.localAddress, remote: conn.path.remoteAddress,
-        localPort: conn.path.localPort, remotePort: conn.path.remotePort,
-        localAddressId: subflow == 1 ? 0 : ids?.local,
-        remoteAddressId: subflow == 1 ? 0 : ids?.remote,
-        active: !conn.multipathIsPassive)
-    }) else { return false }
-    // Duplicate detection consumes the pipe session's fixed tuple table
-    // directly; rendering it to arrays just to compare would be hosted
-    // adaptation inside mechanism composition.
-    var duplicate = false
-    box.pipe.session.forEachSubflow {
-      if $0.local == identity.local && $0.remote == identity.remote
-        && $0.localPort == identity.localPort && $0.remotePort == identity.remotePort
-      {
-        duplicate = true
-      }
-    }
-    guard !duplicate else { return false }
-    // A registration the pipe's fixed subflow table cannot hold refuses
-    // the join here, before anything binds: the peer's handshake simply
-    // never completes, exactly as a full connection table refuses.
-    guard box.pipe.addSubflow(subflow, mss: mss, first: subflow == 1) else { return false }
-    guard box.subflows.insert(subflow: subflow, connection: id) else {
-      box.pipe.removeSubflow(subflow)
-      return false
-    }
-    connectionTables.subflows[id] = (session: session, subflow: subflow)
-    // A listener may have accepted MP_CAPABLE and first data together,
-    // before the session existed. Transfer that pending mapping now.
-    let adopted = table.withConnection(id) { conn in
-      if subflow == 1 {
-        box.pipe.adoptReceiveBufferLimit(conn.receiveBufferBytes)
-        guard box.pipe.setInitialLocalAddress(conn.path.localAddress) else { return false }
-        if conn.multipathPeerProhibitsSourceJoins {
-          box.pipe.restrictPeerSourceJoins(address: conn.path.remoteAddress, port: conn.path.remotePort)
+    let outcome = withSession(session) { box in
+      guard table.withConnection(id, { _ in true }) == true,
+        !box.pipe.fastClosed, !box.pipe.fellBackToTcp, connectionTables.subflows[id] == nil,
+        !box.subflows.contains(subflow: subflow)
+      else { return (attached: false, adopted: false) }
+      guard let identity = table.withConnection(id, { conn in
+        let ids = conn.multipathJoinAddressIds
+        return MpSubflowTuple(
+          local: conn.path.localAddress, remote: conn.path.remoteAddress,
+          localPort: conn.path.localPort, remotePort: conn.path.remotePort,
+          localAddressId: subflow == 1 ? 0 : ids?.local,
+          remoteAddressId: subflow == 1 ? 0 : ids?.remote,
+          active: !conn.multipathIsPassive)
+      }) else { return (attached: false, adopted: false) }
+      // Duplicate detection consumes the pipe session's fixed tuple table
+      // directly; rendering it to arrays just to compare would be hosted
+      // adaptation inside mechanism composition.
+      var duplicate = false
+      box.pipe.session.forEachSubflow {
+        if $0.local == identity.local && $0.remote == identity.remote
+          && $0.localPort == identity.localPort && $0.remotePort == identity.remotePort
+        {
+          duplicate = true
         }
-        let sent = conn.bytesSent, received = conn.bytesReceived
-        guard box.pipe.adoptFastOpen(subflow: subflow, connection: &conn) else { return false }
-        box.bytesSent += sent
-        box.bytesReceived += received
       }
-      guard box.pipe.attachSessionSubflow(identity, id: subflow) else { return false }
-      box.pipe.input(subflow: subflow, connection: &conn)
-      return true
-    } ?? false
-    if !adopted {
+      guard !duplicate else { return (attached: false, adopted: false) }
+      // A registration the pipe's fixed subflow table cannot hold refuses
+      // the join here, before anything binds: the peer's handshake simply
+      // never completes, exactly as a full connection table refuses.
+      guard box.pipe.addSubflow(subflow, mss: mss, first: subflow == 1)
+      else { return (attached: false, adopted: false) }
+      guard box.subflows.insert(subflow: subflow, connection: id) else {
+        box.pipe.removeSubflow(subflow)
+        return (attached: false, adopted: false)
+      }
+      connectionTables.subflows[id] = (session: session, subflow: subflow)
+      // A listener may have accepted MP_CAPABLE and first data together,
+      // before the session existed. Transfer that pending mapping now.
+      let adopted = table.withConnection(id) { conn in
+        if subflow == 1 {
+          box.pipe.adoptReceiveBufferLimit(conn.receiveBufferBytes)
+          guard box.pipe.setInitialLocalAddress(conn.path.localAddress) else { return false }
+          if conn.multipathPeerProhibitsSourceJoins {
+            box.pipe.restrictPeerSourceJoins(address: conn.path.remoteAddress, port: conn.path.remotePort)
+          }
+          let sent = conn.bytesSent, received = conn.bytesReceived
+          guard box.pipe.adoptFastOpen(subflow: subflow, connection: &conn) else { return false }
+          box.bytesSent += sent
+          box.bytesReceived += received
+        }
+        guard box.pipe.attachSessionSubflow(identity, id: subflow) else { return false }
+        box.pipe.input(subflow: subflow, connection: &conn)
+        return true
+      } ?? false
+      return (attached: true, adopted: adopted)
+    } ?? (attached: false, adopted: false)
+    guard outcome.attached else { return false }
+    guard outcome.adopted else {
       _ = detachSubflow(session: session, connection: id)
       return false
     }
@@ -1220,12 +1336,15 @@ public final class NetPump {
   /// it (same semantics as the pipe's MP_TCPRST handling).
   @discardableResult
   public func detachSubflow(session: UInt64, connection id: UInt64) -> Bool {
-    guard let box = sessions[session], let binding = connectionTables.subflows[id],
-      binding.session == session
+    guard let binding = connectionTables.subflows[id], binding.session == session,
+      sessionObjects.contains(session)
     else { return false }
-    _ = table.withConnection(id) { box.pipe.detachSessionSubflow(path: $0.path) }
-    box.pipe.removeSubflow(binding.subflow)
-    _ = box.subflows.remove(connection: id)
+    _ = withSession(session) { box in
+      _ = table.withConnection(id) { box.pipe.detachSessionSubflow(path: $0.path) }
+      box.pipe.removeSubflow(binding.subflow)
+      _ = box.subflows.remove(connection: id)
+      return true
+    }
     connectionTables.subflows[id] = nil
     return true
   }
@@ -1234,15 +1353,14 @@ public final class NetPump {
   /// backpressure facts; the pipe enforces them against unfreed connection-
   /// level payload, never against retransmitted subflow bytes.
   public func sessionSendBufferRemaining(_ session: UInt64) -> Int? {
-    sessions[session]?.pipe.sendBufferRemaining
+    withSession(session, { $0.pipe.sendBufferRemaining })
   }
   public func sessionSendBufferLimit(_ session: UInt64) -> Int? {
-    sessions[session]?.pipe.sendBufferLimit
+    withSession(session, { $0.pipe.sendBufferLimit })
   }
   @discardableResult
   public func setSessionSendBufferLimit(_ session: UInt64, bytes: Int) -> Bool {
-    guard let box = sessions[session] else { return false }
-    return box.pipe.setSendBufferLimit(bytes)
+    withSession(session, { $0.pipe.setSendBufferLimit(bytes) }) ?? false
   }
 
   /// Endpoint surface: append connection-level bytes to the session's
@@ -1250,9 +1368,11 @@ public final class NetPump {
   /// not fit the endpoint budget; composition sizes partial writes.
   @discardableResult
   public func writeSession(_ session: UInt64, _ bytes: ArraySlice<UInt8>) -> Bool {
-    guard let box = sessions[session], box.pipe.write(bytes) else { return false }
-    box.bytesSent += UInt64(bytes.count)
-    return true
+    withSession(session) { box in
+      guard box.pipe.write(bytes) else { return false }
+      box.bytesSent += UInt64(bytes.count)
+      return true
+    } ?? false
   }
 
   /// Ordered connection-level bytes for the endpoint. Space the read
@@ -1260,26 +1380,30 @@ public final class NetPump {
   /// that receive-memory admission held inside TCP windows retry in the same
   /// serialized operation rather than waiting for unrelated wire input.
   public func readSession(_ session: UInt64, upTo limit: Int) -> [UInt8] {
-    guard let box = sessions[session] else { return [] }
-    let out = box.pipe.read(upTo: limit)
-    box.bytesReceived += UInt64(out.count)
-    if !out.isEmpty {
-      box.subflows.forEach { subflow, connectionId in
-        _ = table.withConnection(connectionId) { connection in
-          box.pipe.input(subflow: subflow, connection: &connection)
+    let outcome: (bytes: [UInt8], serviced: [UInt64]) = withSession(session) { box in
+      let out = box.pipe.read(upTo: limit)
+      box.bytesReceived += UInt64(out.count)
+      var serviced: [UInt64] = []
+      if !out.isEmpty {
+        box.subflows.forEach { subflow, connectionId in
+          _ = table.withConnection(connectionId) { connection in
+            box.pipe.input(subflow: subflow, connection: &connection)
+          }
+          serviced.append(connectionId)
         }
-        rearm(connectionId)
+        signalObjects.insert(.session(session))
       }
-      signalObjects.insert(.session(session))
-    }
-    return out
+      return (bytes: out, serviced: serviced)
+    } ?? (bytes: [], serviced: [])
+    for connectionId in outcome.serviced { rearm(connectionId) }
+    return outcome.bytes
   }
 
   /// Ordered connection-level bytes without consuming them or counting
   /// application delivery. EndpointInfo counts bytes the stream read
   /// consumed; repeated peeks of one byte must never inflate that total.
   public func peekSession(_ session: UInt64, upTo limit: Int) -> [UInt8] {
-    sessions[session]?.pipe.peek(upTo: limit) ?? []
+    withSession(session, { $0.pipe.peek(upTo: limit) }) ?? []
   }
 
   /// EndpointInfo counters and subflow cardinality for one session. These
@@ -1287,31 +1411,30 @@ public final class NetPump {
   /// retransmission, redundancy and pipe-internal reads must not appear as
   /// application traffic.
   public func sessionInfo(_ session: UInt64) -> (bytesSent: UInt64, bytesReceived: UInt64, subflows: Int)? {
-    guard let box = sessions[session] else { return nil }
-    return (box.bytesSent, box.bytesReceived, box.subflows.count)
+    withSession(session) { (bytesSent: $0.bytesSent, bytesReceived: $0.bytesReceived, subflows: $0.subflows.count) }
   }
   public func sessionReadable(_ session: UInt64) -> Int {
-    sessions[session]?.pipe.readableBytes ?? 0
+    withSession(session, { $0.pipe.readableBytes }) ?? 0
   }
   /// The endpoint receive-memory capacity adopted from the session's first
   /// subflow. This is surface geometry, never a sum over joined paths.
   public func sessionReceiveBufferLimit(_ session: UInt64) -> Int? {
-    sessions[session]?.pipe.receiveBufferLimit
+    withSession(session, { $0.pipe.receiveBufferLimit })
   }
   /// Peer finished the connection-level stream (DATA_FIN fully
   /// reassembled). Endpoint close semantics build on this.
   public func sessionFinished(_ session: UInt64) -> Bool {
-    sessions[session]?.pipe.finished ?? false
+    withSession(session, { $0.pipe.finished }) ?? false
   }
   /// Whether the session was abruptly closed by MP_FASTCLOSE.
   public func sessionFastClosed(_ session: UInt64) -> Bool {
-    sessions[session]?.pipe.fastClosed ?? false
+    withSession(session, { $0.pipe.fastClosed }) ?? false
   }
   /// Close the sending side of the session: the fin rides the scheduler
   /// as a DATA_FIN mapping like ordinary data.
   @discardableResult
   public func finishSession(_ session: UInt64) -> Bool {
-    sessions[session]?.pipe.writeFin() ?? false
+    withSession(session, { $0.pipe.writeFin() }) ?? false
   }
 
   /// Drive session data onto every subflow: each grant moves through the
@@ -1321,25 +1444,29 @@ public final class NetPump {
   /// windows) and on timer cycles — it is cheap when nothing is pending.
   @discardableResult
   public func serviceSession(_ session: UInt64, at now: UInt64, publish: (NetEgress) -> Bool) -> Int {
-    guard let box = sessions[session] else { return 0 }
-    var moved = 0
-    box.subflows.forEach { subflow, connectionId in
-      guard let ctx = egressContext(connectionId) else { return }
-      // Drain per subflow until the pipe stalls: one service call moves
-      // one chunk (cork semantics), so a multi-chunk backlog needs the
-      // loop. Zero means corked or finished — never spin.
-      while true {
-        let n = table.withConnection(connectionId) { conn in
-          box.pipe.service(subflow: subflow, connection: &conn, at: now, limit: 1 << 20) { (segment: TcpEmission) in
-            self.emitPacket(connectionId, now, ctx.flow, ctx.background, segment, publish)
-          }
-        } ?? 0
-        if n == 0 { break }
-        moved += n
+    let outcome: (moved: Int, serviced: [UInt64]) = withSession(session) { box in
+      var moved = 0
+      var serviced: [UInt64] = []
+      box.subflows.forEach { subflow, connectionId in
+        guard let ctx = egressContext(connectionId) else { return }
+        // Drain per subflow until the pipe stalls: one service call moves
+        // one chunk (cork semantics), so a multi-chunk backlog needs the
+        // loop. Zero means corked or finished — never spin.
+        while true {
+          let n = table.withConnection(connectionId) { conn in
+            box.pipe.service(subflow: subflow, connection: &conn, at: now, limit: 1 << 20) { (segment: TcpEmission) in
+              self.emitPacket(connectionId, now, ctx.flow, ctx.background, segment, publish)
+            }
+          } ?? 0
+          if n == 0 { break }
+          moved += n
+        }
+        serviced.append(connectionId)
       }
-      rearm(connectionId)
-    }
-    return moved
+      return (moved: moved, serviced: serviced)
+    } ?? (moved: 0, serviced: [])
+    for connectionId in outcome.serviced { rearm(connectionId) }
+    return outcome.moved
   }
 
   /// Mint and connect a joined subflow for the session (initiator side):
@@ -1353,23 +1480,25 @@ public final class NetPump {
     session: UInt64, path: TcpPath, initialSequence: UInt32, receiveBytes: Int,
     backup: Bool = false
   ) -> UInt64? {
-    guard let box = sessions[session], !box.pipe.fastClosed, !box.pipe.fellBackToTcp,
-      box.pipe.dssPathValidated,
-      box.pipe.session.permitsPeerJoin(address: path.remoteAddress, port: path.remotePort)
-    else { return nil }
     var stampedPath = path
     stampedPath.checksumOffload = tcpChecksumOffload
     stampedPath.tcpSegmentationFrameBytes = tcpSegmentationFrameBytes
-    guard let machine = box.pipe.mintJoin(localAddress: path.localAddress, backup: backup),
-      var conn = table.makeConnection(
+    guard let preparation = withSession(session, { box -> (machine: MpJoinHandshake, marked: Bool)? in
+      guard !box.pipe.fastClosed, !box.pipe.fellBackToTcp,
+        box.pipe.dssPathValidated,
+        box.pipe.session.permitsPeerJoin(address: path.remoteAddress, port: path.remotePort),
+        let machine = box.pipe.mintJoin(localAddress: path.localAddress, backup: backup)
+      else { return nil }
+      // A subflow carries its session's endpoint traffic, so it carries the
+      // endpoint's QoS mark (§21.5); every subflow of a session has the same.
+      let marked = box.subflows.first.map { trafficMarks.contains($0.connection) } ?? false
+      return (machine: machine, marked: marked)
+    }), var conn = table.makeConnection(
       path: stampedPath, initialSequence: initialSequence, receiveBytes: receiveBytes, retries: 5,
-      multipathJoin: machine)
+      multipathJoin: preparation.machine)
     else { return nil }
     conn.delayedAcknowledgementDelay = delayedAcknowledgementDelay
-    // A subflow carries its session's endpoint traffic, so it carries the
-    // endpoint's QoS mark (§21.5); every subflow of a session has the same.
-    let marked = box.subflows.first.map { trafficMarks.contains($0.connection) } ?? false
-    guard let id = add(consume conn, background: marked) else { return nil }
+    guard let id = add(consume conn, background: preparation.marked) else { return nil }
     connectionTables.pendingJoins[id] = session
     return id
   }
@@ -1377,7 +1506,7 @@ public final class NetPump {
   /// Typed session control events (fast-close, resets, address
   /// advertisements) in wire order across all subflows.
   public func drainSessionControl(_ session: UInt64) -> [MpPipe.ControlEvent] {
-    sessions[session]?.pipe.drainControl() ?? []
+    withSession(session, { $0.pipe.drainControl() }) ?? []
   }
 
   /// The session a connection is bound to, nil for plain connections.
@@ -1426,6 +1555,10 @@ public final class NetPump {
   /// a broken entropy source from suspending input processing; nil is the
   /// RFC 8684 no-alternative case and composition answers with plain TCP.
   func freshMultipathKey(draw: () -> UInt64) -> UInt64? {
+    // Fixed token memory turns excess fresh multipath state into the
+    // protocol's ordinary no-multipath answer. Existing reservations still
+    // match exactly; only new key ownership is refused.
+    guard multipathTokens.count < multipathTokens.capacity else { return nil }
     for _ in 0..<16 {
       let key = draw()
       if !multipathTokenInUse(mptcpToken(key, sha256: sha256)) { return key }
@@ -1445,21 +1578,25 @@ public final class NetPump {
   private func emitSessionControl(
     _ session: UInt64, body: [UInt8], at now: UInt64, publish: (NetEgress) -> Bool
   ) -> Bool {
-    guard let box = sessions[session] else { return false }
-    var any = false
-    box.subflows.forEach { _, connectionId in
-      guard let ctx = egressContext(connectionId) else { return }
-      let sent = table.withConnection(connectionId) { conn in
-        body.withPacketBytes { held in
-          conn.sendMultipathControl(body: held, at: now) { (segment: TcpEmission) in
-            self.emitPacket(connectionId, now, ctx.flow, ctx.background, segment, publish)
+    let outcome: (any: Bool, serviced: [UInt64]) = withSession(session) { box in
+      var any = false
+      var serviced: [UInt64] = []
+      box.subflows.forEach { _, connectionId in
+        guard let ctx = egressContext(connectionId) else { return }
+        let sent = table.withConnection(connectionId) { conn in
+          body.withPacketBytes { held in
+            conn.sendMultipathControl(body: held, at: now) { (segment: TcpEmission) in
+              self.emitPacket(connectionId, now, ctx.flow, ctx.background, segment, publish)
+            }
           }
-        }
-      } ?? false
-      if sent { any = true }
-      rearm(connectionId)
-    }
-    return any
+        } ?? false
+        if sent { any = true }
+        serviced.append(connectionId)
+      }
+      return (any: any, serviced: serviced)
+    } ?? (any: false, serviced: [])
+    for connectionId in outcome.serviced { rearm(connectionId) }
+    return outcome.any
   }
 
   /// Advertise one local address to the session peer (RFC 8684 §3.4.1):
@@ -1471,11 +1608,14 @@ public final class NetPump {
     session: UInt64, id: UInt8, address: [UInt8], port: UInt16?, at now: UInt64,
     publish: (NetEgress) -> Bool
   ) -> Bool {
-    guard let box = sessions[session], let advertised = address.withPacketBytes({ NetAddress($0) }),
-      box.pipe.reserveLocalAddress(advertised, id: id)
+    guard let advertised = address.withPacketBytes({ NetAddress($0) }),
+      let keys = withSession(session, { box -> (localKey: UInt64, peerKey: UInt64)? in
+        guard box.pipe.reserveLocalAddress(advertised, id: id) else { return nil }
+        return (localKey: box.pipe.session.localKey, peerKey: box.pipe.session.peerKey)
+      })
     else { return false }
     let hmac = mpAddAddrHmac(
-      ownKey: box.pipe.session.localKey, peerKey: box.pipe.session.peerKey, addressId: id,
+      ownKey: keys.localKey, peerKey: keys.peerKey, addressId: id,
       address: advertised, port: port)
     let body = MpAddAddr(
       echoing: false, addressId: id, address: advertised, port: port, mac: hmac
@@ -1491,8 +1631,7 @@ public final class NetPump {
     session: UInt64, subflow: UInt64, backup: Bool, at now: UInt64,
     publish: (NetEgress) -> Bool
   ) -> Bool {
-    guard let box = sessions[session],
-      let connectionId = box.subflows.connection(forSubflow: subflow),
+    guard let connectionId = withSession(session, { $0.subflows.connection(forSubflow: subflow) }),
       let ctx = egressContext(connectionId)
     else { return false }
     let body = MpPrio(backup: backup).encode()
@@ -1518,7 +1657,8 @@ public final class NetPump {
     // More identifiers than one option holds are refused whole.
     guard !ids.isEmpty, let option = MpRemoveAddr(addressIds: ids) else { return false }
     let sent = emitSessionControl(session, body: option.encode(), at: now, publish: publish)
-    if let box = sessions[session], !box.pipe.withdrawLocalAddresses(option).isEmpty {
+    let withdrew = withSession(session, { !$0.pipe.withdrawLocalAddresses(option).isEmpty }) ?? false
+    if withdrew {
       _ = serviceSession(session, at: now, publish: publish)
     }
     return sent
@@ -1529,7 +1669,7 @@ public final class NetPump {
   /// remain queued for later service cycles.
   @discardableResult
   public func fastcloseSession(_ session: UInt64, at now: UInt64, publish: (NetEgress) -> Bool) -> Bool {
-    guard let box = sessions[session], box.pipe.beginFastClose() else { return false }
+    guard withSession(session, { $0.pipe.beginFastClose() }) == true else { return false }
     _ = serviceSession(session, at: now, publish: publish)
     return true
   }
@@ -1562,20 +1702,21 @@ public final class NetPump {
     if let joinKeys = info.joinKeys {
       // Joined subflow: correlate to the session with the same key pair.
       for sessionId in sessionIds(forJoinKeys: joinKeys.localKey, peerKey: joinKeys.peerKey) {
-        guard let box = sessions[sessionId] else { continue }
-        let localIdsn = box.pipe.session.localIdsn
-        let peerIdsn = box.pipe.session.peerIdsn
-        let checksum = box.pipe.session.checksumRequired
+        guard let facts = withSession(sessionId, {
+          (
+            localIdsn: $0.pipe.session.localIdsn, peerIdsn: $0.pipe.session.peerIdsn,
+            checksum: $0.pipe.session.checksumRequired, maximumSubflow: $0.subflows.maximumSubflow)
+        }) else { continue }
         let passive = info.passive
         let armed = table.withConnection(connectionId) { conn in
           let arm =
             passive
-            ? conn.armJoinedPassive(localIdsn: localIdsn, peerIdsn: peerIdsn, checksum: checksum)
-            : conn.armJoinedSubflow(localIdsn: localIdsn, peerIdsn: peerIdsn, checksum: checksum)
+            ? conn.armJoinedPassive(localIdsn: facts.localIdsn, peerIdsn: facts.peerIdsn, checksum: facts.checksum)
+            : conn.armJoinedSubflow(localIdsn: facts.localIdsn, peerIdsn: facts.peerIdsn, checksum: facts.checksum)
           return arm && conn.installScheduler()
         } ?? false
         guard armed else { return }
-        let nextSubflow = (box.subflows.maximumSubflow ?? 0) + 1
+        let nextSubflow = (facts.maximumSubflow ?? 0) + 1
         if attachSubflow(
           session: sessionId, connection: connectionId, subflow: nextSubflow,
           mss: UInt64(max(1, info.mss)))
@@ -1584,7 +1725,7 @@ public final class NetPump {
           // The backup bit is the JOINING host's request about data the
           // OTHER side sends — it binds the receiver's scheduler only.
           if passive, info.backup == true {
-            sessions[sessionId]?.pipe.setBackup(nextSubflow, true)
+            _ = withSession(sessionId) { $0.pipe.setBackup(nextSubflow, true) }
           }
         }
         return
@@ -1620,8 +1761,17 @@ public final class NetPump {
   /// reserving it (-1). The registry is an object of its own, so this is
   /// safe to call while the listener is being changed.
   private func applyMultipathTokenChange(_ token: UInt32, _ delta: Int) {
-    if delta > 0 { multipathTokens.reserve(token) } else if delta < 0 {
+    if delta > 0 {
+      // Admission refuses fresh key material once the half-open allowance
+      // is full, so a reservation made after admission must fit. Refusal
+      // here is an owner-accounting defect, never ordinary peer pressure.
+      guard halfOpenMultipathTokenCount < halfOpenMultipathTokenCapacity,
+        multipathTokens.reserve(token)
+      else { preconditionFailure() }
+      halfOpenMultipathTokenCount += 1
+    } else if delta < 0 {
       multipathTokens.release(token)
+      halfOpenMultipathTokenCount -= 1
     }
   }
 
@@ -1733,8 +1883,11 @@ public final class NetPump {
     accept: (UInt64, UInt64) -> Void, publish: (NetEgress) -> Bool,
     listenerFilter: ((UInt64) -> Bool)? = nil
   ) -> Bool {
-    // Token uniqueness queries hit the independently class-boxed multiset:
-    // no snapshot, no scan, and no re-entry into the listener being mutated.
+    // Token uniqueness queries hit the independent fixed multiset: no
+    // snapshot, no scan, and no re-entry into the listener being mutated.
+    // Reporting every fresh token as occupied once the half-open allowance
+    // is full makes key drawing run out honestly, so the listener answers
+    // plain TCP while mandatory connection/session headroom remains exact.
     let multipathTokens = self.multipathTokens
     var listenerCursor = listenerChains.head(forPort: path.localPort)
     while let id = listenerCursor {
@@ -1766,7 +1919,8 @@ public final class NetPump {
                 id, now, self.flow(of: p), self.trafficMarks.contains(id), packetCopy(bytes), publish)
             },
             multipathTokenInUse: { token in
-              multipathTokens.contains(token)
+              self.halfOpenMultipathTokenCount >= self.halfOpenMultipathTokenCapacity
+                || multipathTokens.contains(token)
             }, multipathTokenChange: applyMultipathTokenChange,
             makeConnection: {
               path, localNext, peer, payload, capacity, timestampOffset, now, control,
@@ -1872,7 +2026,7 @@ public final class NetPump {
       else { return .noTuple }
       var matched = false, filtered = false
       datagramChains.forEach(family: error.originalFamily, port: sourcePort) { koid in
-        guard let mailbox = mailboxes[koid], !mailbox.closed else { return true }
+        guard let mailbox = mailboxObjects.object(for: koid), !mailbox.closed else { return true }
         let binding = mailbox.binding
         // The quoted packet is one this endpoint sent: its source is the
         // mailbox's local, its destination the peer. A fixed peer must
@@ -1944,7 +2098,7 @@ public final class NetPump {
   /// Consume a mailbox's pending ICMP error (take semantics) for the
   /// endpoint operation surface.
   public func mailboxError(_ koid: UInt64) -> IcmpErrorKind? {
-    mailboxes[koid]?.takeIcmpError()
+    mailboxObjects.object(for: koid)?.takeIcmpError()
   }
 
   /// Fixed chains carry registration-order candidates of one exact family
@@ -1975,30 +2129,33 @@ public final class NetPump {
   @discardableResult
   public func addMailbox(_ mailbox: UdpMailbox) -> Bool {
     let mask = udpDemuxMask(mailbox.binding)
-    if let existing = mailboxes[mailbox.koid] {
+    if let existing = mailboxObjects.object(for: mailbox.koid) {
       if udpDemuxMask(existing.binding) == mask && existing.binding.port == mailbox.binding.port {
         // Same koid and same demux keys: replacing the object does not disturb
         // its existing registration-order position.
-        mailboxes[mailbox.koid] = mailbox
+        guard mailboxObjects.replace(mailbox.koid, mailbox) else { preconditionFailure() }
         return true
       }
       _ = datagramChains.remove(existing.koid)
       guard insertMailboxIntoDemux(mailbox) else { preconditionFailure() }
-      mailboxes[mailbox.koid] = mailbox
+      guard mailboxObjects.replace(mailbox.koid, mailbox) else { preconditionFailure() }
       return true
     }
     guard insertMailboxIntoDemux(mailbox) else { return false }
-    mailboxes[mailbox.koid] = mailbox
+    guard mailboxObjects.insert(mailbox.koid, mailbox) else {
+      _ = datagramChains.remove(mailbox.koid)
+      return false
+    }
     return true
   }
 
   /// Live lookup for composition seams resolving endpoint objects to
   /// their mailboxes.
-  public func mailbox(_ koid: UInt64) -> UdpMailbox? { mailboxes[koid] }
+  public func mailbox(_ koid: UInt64) -> UdpMailbox? { mailboxObjects.object(for: koid) }
 
   public func removeMailbox(_ koid: UInt64) {
-    if mailboxes[koid] != nil { _ = datagramChains.remove(koid) }
-    mailboxes[koid] = nil
+    if mailboxObjects.contains(koid) { _ = datagramChains.remove(koid) }
+    _ = mailboxObjects.remove(koid)
     signalObjects.remove(.datagram(koid))
   }
 
@@ -2027,7 +2184,7 @@ public final class NetPump {
     var best: DatagramAdmission = .ignored
     var immediate: DatagramAdmission?
     datagramChains.forEach(family: datagram.family, port: datagram.destinationPort) { koid in
-      guard let mailbox = mailboxes[koid] else { return true }
+      guard let mailbox = mailboxObjects.object(for: koid) else { return true }
       let result: DatagramAdmission
       if let endpointFilter {
         // The mailbox asks only for a datagram its binding matched; a
@@ -2356,7 +2513,7 @@ public final class NetPump {
     _ koid: UInt64, _ group: [UInt8], source: [UInt8], interface: UInt64, at now: UInt64,
     random: (UInt64) -> UInt64, publish: (NetEgress) -> Bool
   ) -> Bool {
-    guard let mailbox = mailboxes[koid] else { return false }
+    guard let mailbox = mailboxObjects.object(for: koid) else { return false }
     let held = mailbox.binding.groups.contains(group)
     guard mailbox.joinGroup(group) else { return false }
     guard !held else { return true }
@@ -2396,7 +2553,7 @@ public final class NetPump {
     _ koid: UInt64, _ group: [UInt8], interface: UInt64, at now: UInt64,
     publish: ((NetEgress) -> Bool)?
   ) -> Bool {
-    guard let mailbox = mailboxes[koid] else { return false }
+    guard let mailbox = mailboxObjects.object(for: koid) else { return false }
     let held = mailbox.binding.groups.contains(group)
     guard mailbox.leaveGroup(group) else { return false }
     guard held else { return true }
@@ -2407,7 +2564,7 @@ public final class NetPump {
   public func leaveAllGroups(
     _ koid: UInt64, interface: UInt64, at now: UInt64, publish: ((NetEgress) -> Bool)?
   ) {
-    guard let mailbox = mailboxes[koid] else { return }
+    guard let mailbox = mailboxObjects.object(for: koid) else { return }
     for group in mailbox.binding.groups {
       _ = mailbox.leaveGroup(group)
       releaseGroup(group, interface: interface, at: now, publish: publish)
@@ -2444,9 +2601,10 @@ public final class NetPump {
   /// never the datagram hot path.
   public func groupHolderCount(_ group: [UInt8], interface: UInt64) -> Int {
     var count = 0
-    for mailbox in mailboxes.values
-    where UInt64(mailbox.interface) == interface && mailbox.binding.holdsGroup(group) {
-      count += 1
+    mailboxObjects.forEach { _, mailbox in
+      if UInt64(mailbox.interface) == interface && mailbox.binding.holdsGroup(group) {
+        count += 1
+      }
     }
     return count
   }
@@ -2875,12 +3033,15 @@ public final class NetPump {
   public func addRawMailbox(_ mailbox: RawMailbox) -> Bool {
     guard let local = rawLocal(for: mailbox) else { return false }
     let order: UInt64
+    let replacing: Bool
     if let existing = rawChains.order(of: mailbox.koid) {
       order = existing
+      replacing = true
       _ = rawChains.remove(mailbox.koid)
     } else {
       nextRawMailboxOrdinal &+= 1
       order = nextRawMailboxOrdinal
+      replacing = false
     }
     guard
       rawChains.insert(
@@ -2888,15 +3049,24 @@ public final class NetPump {
         protocolNumber: rawDemuxProtocol(for: mailbox), interface: mailbox.interface,
         epoch: mailbox.epoch, local: local, order: order)
     else { return false }
-    rawMailboxes[mailbox.koid] = mailbox
+    if replacing {
+      // Chain and object registrations are maintained as one pair, so the
+      // existing id's object slot must still be live here.
+      guard rawMailboxObjects.replace(mailbox.koid, mailbox) else { preconditionFailure() }
+    } else {
+      guard rawMailboxObjects.insert(mailbox.koid, mailbox) else {
+        _ = rawChains.remove(mailbox.koid)
+        return false
+      }
+    }
     return true
   }
 
   public func removeRawMailbox(_ koid: UInt64) {
-    guard let mailbox = rawMailboxes[koid] else { return }
+    guard let mailbox = rawMailboxObjects.object(for: koid) else { return }
     _ = rawChains.remove(koid)
     mailbox.close()
-    rawMailboxes[koid] = nil
+    _ = rawMailboxObjects.remove(koid)
     signalObjects.remove(.raw(koid))
   }
 
@@ -2918,7 +3088,7 @@ public final class NetPump {
   }
 
   public func rawMailbox(_ koid: UInt64) -> RawMailbox? {
-    rawMailboxes[koid]
+    rawMailboxObjects.object(for: koid)
   }
 
   /// Pace one non-UDP packet with the same per-flow token state datagram
@@ -2955,7 +3125,7 @@ public final class NetPump {
         family: view.family, protocolNumber: view.transportProtocol,
         interface: interface, epoch: epoch, destination: view.destination.bytes
       ) { koid in
-        guard let mailbox = rawMailboxes[koid], !mailbox.closed,
+        guard let mailbox = rawMailboxObjects.object(for: koid), !mailbox.closed,
           mailbox.interface == interface, mailbox.epoch == epoch, mailbox.family == view.family
         else { return }
         let protocolMatches: Bool
