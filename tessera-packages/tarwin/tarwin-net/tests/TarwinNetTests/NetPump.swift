@@ -504,6 +504,27 @@ final class NetPumpUdpTests: XCTestCase {
     XCTAssertEqual(e.notBefore, 100)  // unpaced by default
   }
 
+  func testDatagramHonorsFixedUdpScratch() {
+    let payload = [UInt8](repeating: 0x5a, count: 100)
+    let needed = 20 + 8 + payload.count
+    let exact = NetPump(capacity: 4, udpSegmentationBytes: needed)
+    let exactSink = BoxSink()
+    guard
+      case .packet(let packet) = exact.sendDatagram(
+        route(), payload, at: 100, publish: { e in exactSink.publish(e) })
+    else { return XCTFail("exact fixed UDP scratch refused a packet it fits") }
+    XCTAssertEqual(packet.count, needed)
+    XCTAssertEqual(exactSink.packets.count, 1)
+    XCTAssertEqual(Array(packet.suffix(payload.count)), payload)
+
+    let short = NetPump(capacity: 4, udpSegmentationBytes: needed - 1)
+    let shortSink = BoxSink()
+    XCTAssertEqual(
+      short.sendDatagram(route(), payload, at: 100, publish: { e in shortSink.publish(e) }),
+      .tooLarge)
+    XCTAssertTrue(shortSink.packets.isEmpty)
+  }
+
   func testDatagramRateSpacesDeparturesAcrossSends() {
     let pump = NetPump(capacity: 4)
     pump.setDatagramRate(
@@ -904,6 +925,32 @@ final class NetPumpUdpTests: XCTestCase {
     }
   }
 
+  func testTrainEgressHonorsFixedSegmentationScratch() {
+    let payload = [UInt8](repeating: 5, count: 300)
+    let needed = 20 + 8 + 100
+    let exact = NetPump(capacity: 4, udpSegmentationBytes: needed)
+    let exactSink = BoxSink()
+    guard
+      case .packet(let finalSegment) = exact.sendDatagramTrain(
+        route(), payload, segmentSize: 100, at: 50, publish: { e in exactSink.publish(e) })
+    else { return XCTFail("exact fixed segmentation scratch refused a train it fits") }
+    XCTAssertEqual(finalSegment, exactSink.packets.last?.bytes)
+    XCTAssertEqual(exactSink.packets.count, 3)
+    for egress in exactSink.packets {
+      guard case .accepted = decodeUdp(egress.bytes) else {
+        return XCTFail("fixed-scratch segment does not decode")
+      }
+    }
+
+    let short = NetPump(capacity: 4, udpSegmentationBytes: needed - 1)
+    let shortSink = BoxSink()
+    XCTAssertEqual(
+      short.sendDatagramTrain(
+        route(), payload, segmentSize: 100, at: 50, publish: { e in shortSink.publish(e) }),
+      .tooLarge)
+    XCTAssertTrue(shortSink.packets.isEmpty)
+  }
+
   func testTrainPacingIsContiguousPerFlow() {
     let pump = NetPump(capacity: 4)
     pump.setDatagramRate(
@@ -979,6 +1026,31 @@ final class NetPumpUdpTests: XCTestCase {
     XCTAssertEqual(box.count, 4)
     // And the datagrams carry their correct individual sizes: 4,4,4,2.
     XCTAssertEqual(box.bytesQueued, 14)
+  }
+
+  func testTrainHonorsFixedSegmentationScratch() {
+    let frame = trainFrame(payload: [UInt8](repeating: 7, count: 14))
+    let needed = 20 + 8 + 4
+    let exact = NetPump(capacity: 4, udpSegmentationBytes: needed)
+    var binding = UdpEndpoint(process: 7, family: .v4, port: 9, limit: 1)
+    binding.local = local
+    let exactBox = UdpMailbox(
+      koid: 99, binding: binding, interface: 5, epoch: 9, packets: 8, bytes: 4096)!
+    exact.addMailbox(exactBox)
+    XCTAssertEqual(
+      exact.inputDatagramTrain(frame, segmentSize: 4, interface: 5, epoch: 9, at: 30) { _, _, _ in true },
+      .split(4))
+    XCTAssertEqual(exactBox.count, 4)
+    XCTAssertEqual(exactBox.bytesQueued, 14)
+
+    let short = NetPump(capacity: 4, udpSegmentationBytes: needed - 1)
+    let shortBox = UdpMailbox(
+      koid: 100, binding: binding, interface: 5, epoch: 9, packets: 8, bytes: 4096)!
+    short.addMailbox(shortBox)
+    XCTAssertEqual(
+      short.inputDatagramTrain(frame, segmentSize: 4, interface: 5, epoch: 9, at: 30) { _, _, _ in true },
+      .tooLarge)
+    XCTAssertEqual(shortBox.count, 0)
   }
 
   func testShortInteriorSliceInvalidatesTrain() {

@@ -142,6 +142,43 @@ private func driveDataPlane(
   #expect(source.transfer.checkpoint.phase == .retired)
 }
 
+@Test func sessionPositionsRewindCapturedTransferBeforeAcceptingControl() throws {
+  var rig = SessionRig()
+  var (source, destination) = try makeSessions()
+  #expect(driveDataPlane(rig: &rig, source: &source, destination: &destination))
+  #expect(source.transfer.checkpoint.phase == .captured)
+
+  // No control input has been consumed yet, so sequence zero can carry a
+  // reconnect frontier. The state stream is complete but the memory finish
+  // (the source's memory sequence one) is uncertain. Control acceptance only
+  // records the evidence; the explicit replacement-connection reconciliation
+  // rewinds the capture into the stopped machine whose memory must be
+  // conservatively repaired.
+  let positions = MigrationControlRecord(
+    epoch: 9, sequence: 0, kind: .positions,
+    memoryNextSequence: 1, stateNextSequence: 4, stateObjectCount: 4)
+  #expect(accepted(source.acceptControl(positions)))
+  #expect(source.reconcilePositions())
+  #expect(source.transfer.memoryRepairPending)
+  #expect(!source.transfer.memoryFinished)
+  #expect(source.transfer.checkpoint.phase == .stopped)
+  #expect(source.transfer.memorySequence == 1)
+  #expect(source.transfer.stateSequence == 4)
+  #expect(source.control.expectedIncomingSequence == 1)
+
+  // A frontier ahead of everything this source emitted is valid control
+  // input but impossible recovery evidence: explicit reconciliation refuses
+  // it without moving the data positions. Control acceptance itself remains
+  // sequence-exact because positions are evidence records, not data effects.
+  let ahead = MigrationControlRecord(
+    epoch: 9, sequence: 1, kind: .positions,
+    memoryNextSequence: 3, stateNextSequence: 4, stateObjectCount: 4)
+  #expect(accepted(source.acceptControl(ahead)))
+  #expect(!source.reconcilePositions())
+  #expect(source.transfer.memorySequence == 1)
+  #expect(source.control.expectedIncomingSequence == 2)
+}
+
 @Test func sessionAbortsInLockstepBeforeCommit() throws {
   var rig = SessionRig()
   var (source, destination) = try makeSessions()

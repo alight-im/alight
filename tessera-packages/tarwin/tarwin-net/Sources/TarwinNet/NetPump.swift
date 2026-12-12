@@ -214,10 +214,10 @@ public final class NetPump {
   /// fragment at a time through this memory rather than materializing a
   /// vector whose size peer-visible payload length chooses.
   private let udpFragmentationStore: UdpFragmentationScratchStore
-  /// Fixed current-segment scratch of software UDP segmentation (decision
-  /// NET-181). Segmentation output streams one re-headed segment at a time
-  /// through this memory rather than materializing a vector whose size
-  /// peer-visible payload length chooses.
+  /// Fixed current-packet scratch of UDP output (decision NET-181).
+  /// Singleton datagrams, software-segmentation output and receive-train
+  /// re-heading stream one packet at a time through this memory rather than
+  /// materializing a vector whose size peer-visible payload length chooses.
   private let udpSegmentationStore: UdpSegmentationScratchStore
   /// Fixed current-packet scratch of ICMP generation (decision NET-182).
   /// Echo requests and replies, port-unreachable and Parameter Problem
@@ -556,9 +556,10 @@ public final class NetPump {
   /// honestly refuses what its scratch cannot encode.
   ///
   /// `udpSegmentationBytes` is the capacity of the fixed packet extent used
-  /// for software UDP segmentation (decision NET-181), at most
-  /// `UdpSegmentation.packetByteLimit`. The default admits every segment
-  /// train the non-jumbogram profile can encode; a smaller explicit
+  /// for singleton UDP output, software UDP segmentation and receive-train
+  /// re-heading (decision NET-181), at most
+  /// `UdpSegmentation.packetByteLimit`. The default admits every datagram or
+  /// segment train the non-jumbogram profile can encode; a smaller explicit
   /// composition bound honestly refuses what its scratch cannot encode.
   ///
   /// `icmpGenerationBytes` is the capacity of the fixed packet extent used
@@ -2367,6 +2368,26 @@ public final class NetPump {
     checksumValidated: Bool = false,
     endpointFilter: ((EndpointDelivery, [UInt8]) -> Bool)? = nil
   ) -> DatagramAdmission {
+    ip.withPacketBytes {
+      inputDatagramBytes(
+        $0, interface: interface, epoch: epoch, at: now, permit: permit, looped: looped,
+        checksumValidated: checksumValidated, endpointFilter: endpointFilter, render: { ip })
+    }
+  }
+
+  /// Fixed-memory inbound UDP demux. The packet view is synchronous: decode,
+  /// binding selection, permission and the mailbox payload copy all finish
+  /// before the caller reuses its storage. Array policy hooks are rendered
+  /// once, lazily, at the hosted boundary; endpoints whose bindings or
+  /// process admission never ask for the policy bytes do not cause that
+  /// rendering.
+  private func inputDatagramBytes(
+    _ ip: PacketBytes, interface: UInt32, epoch: UInt64, at now: UInt64,
+    permit: (UInt64, UInt32, [UInt8]) -> Bool, looped: Bool,
+    checksumValidated: Bool,
+    endpointFilter: ((EndpointDelivery, [UInt8]) -> Bool)?,
+    render: () -> [UInt8]
+  ) -> DatagramAdmission {
     // Multicast/broadcast destinations replicate: every matching mailbox
     // gets its own copy (one receive queue per endpoint, never shared
     // storage). Unicast keeps first-match-wins — reuse-shared unicast
@@ -2378,6 +2399,13 @@ public final class NetPump {
     else { return .ignored }
     let replicating =
       v4 ? (ip[16] & 0xf0 == 224 || ip[16] == 255) : ip[24] == 0xff
+    var rendered: [UInt8]?
+    func packetArray() -> [UInt8] {
+      if let rendered { return rendered }
+      let copy = render()
+      rendered = copy
+      return copy
+    }
     var best: DatagramAdmission = .ignored
     var immediate: DatagramAdmission?
     datagramChains.forEach(family: datagram.family, port: datagram.destinationPort) { koid in
@@ -2389,13 +2417,15 @@ public final class NetPump {
         // port-unreachable and without reaching another mailbox's queue.
         result = mailbox.inputAccepted(
           ip, datagram: datagram, interface: interface, epoch: epoch, at: now,
-          permit: { process, interface, bytes in
-            permit(process, interface, bytes) && endpointFilter(.datagram(koid), bytes)
+          permit: { process, interface, _ in
+            let bytes = packetArray()
+            return permit(process, interface, bytes) && endpointFilter(.datagram(koid), bytes)
           }, looped: looped)
       } else {
         result = mailbox.inputAccepted(
           ip, datagram: datagram, interface: interface, epoch: epoch, at: now,
-          permit: permit, looped: looped)
+          permit: { process, interface, _ in permit(process, interface, packetArray()) },
+          looped: looped)
       }
       if result != .ignored {
         signalObjects.insert(.datagram(koid))
@@ -2411,10 +2441,13 @@ public final class NetPump {
     return immediate ?? best
   }
 
-  /// Paced UDP egress: encode and publish through the same departure-time
-  /// machinery as TCP. The flow key carries pacing state across datagrams
-  /// of the same 5-tuple even though no connection object exists.
-  /// `NetEgress.connection` is zero: no owning connection.
+  /// Paced UDP egress: encode one datagram in the pump's fixed packet
+  /// scratch, copy it synchronously across the hosted publication boundary,
+  /// and publish through the same departure-time machinery as TCP. The flow
+  /// key carries pacing state across datagrams of the same 5-tuple even
+  /// though no connection object exists. `NetEgress.connection` is zero: no
+  /// owning connection. Scratch exhaustion is `.tooLarge` before anything
+  /// publishes; it is a composition-memory refusal, not wire loss.
   ///
   /// `departure` is the sender's per-packet transmit time (§21.5, decision
   /// NET-047), on the clock `now` is read from; zero or a time already past
@@ -2439,8 +2472,31 @@ public final class NetPump {
       return publishFragmentedDatagrams(
         route, payload, at: now, background: background, publish: publish)
     }
-    let result = udpOutput(route, payload, checksumOffload: udpChecksumOffload)
-    guard case .packet(let bytes) = result else { return result }
+    guard let source = NetAddress(route.source), let destination = NetAddress(route.destination),
+      source.family == route.family, destination.family == route.family
+    else { return .invalid }
+    let path = IpPath(
+      source: source, destination: destination, hops: route.hops, mtu: route.mtu,
+      dscp: route.dscp)
+    var outcome = PacketWrite.invalid
+    var encoded: [UInt8]?
+    payload.withPacketBytes { payloadView in
+      var writer = PacketWriter(udpSegmentationStore.packet)
+      outcome = writeUdpPacket(
+        path, sourcePort: route.sourcePort, destinationPort: route.destinationPort,
+        payload: payloadView, checksumOffload: udpChecksumOffload, to: &writer)
+      if outcome == .written { encoded = packetCopy(writer.written) }
+    }
+    guard let bytes = encoded else {
+      switch outcome {
+      case .invalid:
+        return .invalid
+      case .tooLarge, .noRoom:
+        return .tooLarge
+      case .written:
+        preconditionFailure()
+      }
+    }
     publishDatagram(
       route, bytes, at: now, background: background, checksumPartial: udpChecksumOffload,
       publish: publish)
@@ -2559,7 +2615,7 @@ public final class NetPump {
       UdpSegmentation.write(
         path: path, sourcePort: route.sourcePort, destinationPort: route.destinationPort,
         payload: payloadView, segmentSize: segmentSize,
-        storage: udpSegmentationStore.segment
+        storage: udpSegmentationStore.packet
       ) { segment in
         let bytes = packetCopy(segment)
         let notBefore = scheduleFlowPacer(flow, bytes: UInt32(bytes.count), now: now)
@@ -2588,6 +2644,9 @@ public final class NetPump {
   public enum TrainInput: Equatable {
     /// Not a parseable train frame.
     case invalid
+    /// The fixed re-heading scratch cannot hold one wire segment. Nothing
+    /// from the train was offered to a mailbox.
+    case tooLarge
     /// Split into per-endpoint datagrams; the count is datagrams offered to
     /// mailboxes. Individual admissions vary (queued, full, ignored) and
     /// loss is ordinary UDP semantics.
@@ -2597,8 +2656,9 @@ public final class NetPump {
   /// Ingress GRO split: a driver with receive offload delivers one frame
   /// whose UDP payload is a train of datagrams — interior slices exactly
   /// `segmentSize`, only the last short. Each slice is re-headed as an
-  /// independent wire packet (fresh length and checksum, same tuple) and
-  /// admitted through the ordinary mailbox demux. Composition calls this
+  /// independent wire packet (fresh length and checksum, same tuple) in the
+  /// fixed segmentation scratch and admitted synchronously through ordinary
+  /// mailbox demux before that scratch is reused. Composition calls this
   /// only when the driver reported a coalesced frame; singleton traffic
   /// uses inputDatagram directly.
   @discardableResult
@@ -2622,25 +2682,35 @@ public final class NetPump {
     let total = packet.count - payloadStart
     guard total > 0, dport != 0 else { return .invalid }
     let hops = v4 ? packet[8] : packet[7]
-    let route = UdpRoute(
-      family: v4 ? .v4 : .v6, source: source, destination: destination,
-      sourcePort: sport, destinationPort: dport, hops: hops, mtu: 65535)
-    var offset = 0
+    guard let sourceAddress = NetAddress(source), let destinationAddress = NetAddress(destination),
+      sourceAddress.family == (v4 ? .v4 : .v6), destinationAddress.family == sourceAddress.family
+    else { return .invalid }
+    let path = IpPath(
+      source: sourceAddress, destination: destinationAddress, hops: hops, mtu: 65535)
     var count = 0
-    while offset < total {
-      let remaining = total - offset
-      let n = min(segmentSize, remaining)
-      // A short interior slice is never valid in a train.
-      guard n == segmentSize || offset + n == total else { return .invalid }
-      let slice = Array(packet[payloadStart + offset..<payloadStart + offset + n])
-      guard case .packet(let datagram) = udpOutput(route, slice) else { return .invalid }
-      _ = inputDatagram(
-        datagram, interface: interface, epoch: epoch, at: now, permit: permit,
-        endpointFilter: endpointFilter)
-      count += 1
-      offset += n
+    let outcome: UdpSegmentationWrite = packet.withPacketBytes { wire in
+      guard let payload = wire.slice(payloadStart, total) else {
+        return UdpSegmentationWrite.invalid
+      }
+      return UdpSegmentation.write(
+        path: path, sourcePort: sport, destinationPort: dport, payload: payload,
+        segmentSize: segmentSize, storage: udpSegmentationStore.packet
+      ) { segment in
+        _ = inputDatagramBytes(
+          segment, interface: interface, epoch: epoch, at: now, permit: permit, looped: false,
+          checksumValidated: false, endpointFilter: endpointFilter,
+          render: { packetCopy(segment) })
+        count += 1
+      }
     }
-    return .split(count)
+    switch outcome {
+    case .written:
+      return .split(count)
+    case .noRoom:
+      return .tooLarge
+    case .invalid:
+      return .invalid
+    }
   }
 
   /// Shape a UDP flow's departure spacing (bytes per second). Zero — the

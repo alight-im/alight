@@ -51,10 +51,12 @@ public struct UdpSegmentation {
     guard let count = udpSegmentCount(path, payloadBytes: payload.count, segmentSize: segmentSize)
     else { return .invalid }
     // Interior segments carry exactly segmentSize of payload and the final
-    // segment no more, so the worst wire extent is header plus one full
-    // segment regardless of train length.
+    // segment no more, so the worst wire extent is header plus the largest
+    // slice this payload can produce. A train whose whole payload is shorter
+    // than one interior segment has only that short final slice, and memory
+    // for a never-generated full interior segment is not part of its exact bound.
     let overhead = ipHeaderLength(path.source.family) + 8
-    guard storage.count >= overhead + segmentSize else { return .noRoom }
+    guard storage.count >= overhead + min(segmentSize, payload.count) else { return .noRoom }
     var finalBytes = 0
     var index = 0
     while index < count {

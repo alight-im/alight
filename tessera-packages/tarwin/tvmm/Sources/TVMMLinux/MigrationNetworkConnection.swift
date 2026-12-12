@@ -585,6 +585,7 @@ public final class MigrationNetworkSourceConnection: @unchecked Sendable {
   private let state: MigrationNetworkSourceState
   private let reader: MigrationNetworkThread?
   private let writer: MigrationNetworkThread?
+  private let closeLock = MigrationNetworkMutex()
 
   public init?(
     endpoint: MigrationConfidentialSourceEndpoint,
@@ -878,10 +879,12 @@ public final class MigrationNetworkSourceConnection: @unchecked Sendable {
   /// uncertain close belongs to replacement confidential connections and the
   /// migration positions protocol, never to reuse of this stream.
   public func close() {
-    state.output.close()
-    reader?.join()
-    writer?.join()
-    state.markClosed()
+    closeLock.withLock {
+      state.output.close()
+      reader?.join()
+      writer?.join()
+      state.markClosed()
+    }
   }
 }
 
@@ -896,6 +899,7 @@ public final class MigrationNetworkDestinationConnection: @unchecked Sendable {
   private let state: MigrationNetworkDestinationState
   private let reader: MigrationNetworkThread?
   private let writer: MigrationNetworkThread?
+  private let closeLock = MigrationNetworkMutex()
 
   public init?(
     endpoint: MigrationConfidentialDestinationEndpoint,
@@ -1050,9 +1054,49 @@ public final class MigrationNetworkDestinationConnection: @unchecked Sendable {
   }
 
   public func close() {
-    state.output.close()
-    reader?.join()
-    writer?.join()
-    state.markClosed()
+    closeLock.withLock {
+      state.output.close()
+      reader?.join()
+      writer?.join()
+      state.markClosed()
+    }
+  }
+}
+
+extension MigrationDestinationMachine {
+  /// Compose a network destination connection that installs directly into
+  /// this not-yet-running machine. Memory frames go to the machine's exact
+  /// contiguous RAM image, CPU records are retained until vCPU creation,
+  /// device records are installed in their quiescent models, and storage
+  /// frames are dispatched only to backing objects whose whole identity is
+  /// in the admitted plan. Composition is refused unless the endpoint's
+  /// admitted memory shape, CPU count, required-device mask and storage plan
+  /// are exactly this machine's. The migration endpoint remains the sole owner of
+  /// stream ordering, positions and commit; this composition supplies only
+  /// the machine effects those ordered frames name.
+  public func makeConnection(
+    endpoint: MigrationConfidentialDestinationEndpoint,
+    stream: MigrationNetworkStream,
+    outputCapacity: Int = migrationNetworkDefaultOutputCapacity
+  ) -> MigrationNetworkDestinationConnection? {
+    let transfer = endpoint.endpoint.session.transfer
+    guard transfer.memoryBytes == shape.memoryBytes,
+      transfer.pageShift == shape.pageShift,
+      transfer.cpuCount == shape.cpuCount,
+      transfer.requiredDevices == shape.requiredDevices,
+      (transfer.storage?.plan ?? .empty) == storagePlan
+    else { return nil }
+    return MigrationNetworkDestinationConnection(
+      endpoint: endpoint,
+      stream: stream,
+      writeMemory: { [self] offset, bytes in writeMemory(offset, bytes) },
+      applyState: { [self] content in applyState(content) },
+      writeStorage: { [self] object, offset, bytes in
+        writeStorage(object: object, offset: offset, bytes: bytes)
+      },
+      zeroStorage: { [self] object, offset, length in
+        zeroStorage(object: object, offset: offset, length: length)
+      },
+      outputCapacity: outputCapacity)
   }
 }

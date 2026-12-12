@@ -1047,7 +1047,9 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
     "mixed preflight and compile failures exited",
     "the mixed run did not report the implementation row",
     "LibTessera Embedded Swift preflight FAILED for:",
-    "target:module rows, independent targets and preflight classification passed",
+    "missing counter-ordering barrier exited",
+    "x86_64-unknown-none-elf:LibTesseraCounter",
+    "target:module rows, independent targets, preflight classification and counter ordering passed",
   ] {
     #expect(probe.contains(needle), Comment(rawValue: needle))
   }

@@ -29,7 +29,7 @@ the A.3 argument block), enters once, and decodes the result.
 | `ThreadCreation.swift` | Thread creation composed here (section 11.3): guarded stack, static TLS layout, control block, reclaiming exited threads; the trace-aware spawn also creates and initializes each thread's separate ring Memory object and returns its service association |
 | `Time.swift` | Clocks, the time page (`Time.read` of its three clocks never enters the kernel, LT-049), timers |
 | `ClockService.swift` | The time service's train-private `Clock.step`, `Clock.slew` and `Clock.leap` (sections 9.4 and 17.1, LT-041): UTC set, corrected and smeared through the `Clock` resource |
-| `Counter.swift`, `Sources/LibTesseraCounter` | The machine's counter under the time page (section 17.1, LT-032) and the calling thread's opaque control-block token for user-trace ownership: one ordered instruction or register read in assembly, per instruction set |
+| `Counter.swift`, `Sources/LibTesseraCounter` | The machine's counter under the time page (section 17.1, LT-032) and the calling thread's opaque control-block token for user-trace ownership: the one counter read inside its instruction set's ordering sequence in assembly |
 | `WireFormat.swift`, `Channels.swift` | Channel wire format v1, channel calls in both forms (completion on a port, or blocking with the direct switch of section 16.4), the request-reply transport, serving synchronous calls (`serviceReceive`, `serviceReply`, and `serviceReplyAndReceive`, the reply that waits for the next call in the same kernel entry, LT-043) |
 | `Processes.swift`, `Startup.swift`, `RuntimeStartup.swift` | Processes, jobs, the startup message and its readback from the bootstrap channel, the allocation-free `runtimeStartup` composition and strict direct `StartupTable`, `processArguments` and entitlement-set readback through startup or replacement Memory objects, `launchInfoCreate` and typed-URL `launchInfoCreateURL`, the strict zero-copy `LaunchInfo` reader, and strict entitlement pages (LT-063 through LT-066, LT-068) |
 | `Launcher.swift` | The Launcher's train-private `Process.create` and `Process.start` (section 11.2, LT-029), and its `Launch.next`/`Launch.complete` service calls with the strict zero-copy `LaunchRequest` view (section 11.3, LT-058) |
@@ -426,8 +426,9 @@ rather than nesting a queue wait.
 boundary with fake tools, including harness toolchain identity,
 outer-admission behavior and missing-queue refusal.
 `Tests/EmbeddedMatrixProbe/run.sh` uses fake toolchains to prove the compile
-gate's row reporting, independent target matrices and preflight
-classification without depending on the host's Embedded Swift equipment.
+gate's row reporting, independent target matrices, preflight classification
+and refusal of a counter object missing its ordering sequence without
+depending on the host's Embedded Swift equipment.
 
     Tests/TargetProbe/run.sh [aarch64|x64|rv64 ...]
 

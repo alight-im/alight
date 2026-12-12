@@ -53,11 +53,24 @@ public struct MigrationConfidentialControlEnvelope: Equatable, Sendable {
 /// plaintext TVMA envelopes. Each migration envelope remains one complete
 /// confidential plaintext record; this preserves the migration layer's exact
 /// envelope boundaries while making reassembly independent of network packet
-/// boundaries.
+/// boundaries. On a replacement connection the data-plane methods refuse
+/// emission until that connection's initial positions record has been
+/// accepted and reconciled; without it the source has no exact evidence for
+/// which old queued frames reached the destination.
 public struct MigrationConfidentialSourceEndpoint: Sendable {
   public private(set) var endpoint: MigrationSourceEndpoint
   public private(set) var transport: MigrationConfidentialPeer
   private var endpointInputFailed = false
+  /// The confidential connection on which the newest positions record was
+  /// accepted. Data emission on a replacement connection is meaningful only
+  /// after that connection's initial frontier has arrived: before then the
+  /// source does not know which queued memory or state frames the old
+  /// connection actually delivered.
+  private var positionsConnection: UInt64?
+
+  private var dataEmissionHasCurrentFrontier: Bool {
+    transport.connection == 1 || positionsConnection == transport.connection
+  }
 
   /// Compose an already constructed migration endpoint and transport peer.
   /// The peer must be the source role for the same epoch as the migration
@@ -126,6 +139,7 @@ public struct MigrationConfidentialSourceEndpoint: Sendable {
     cancellation: () -> Bool = { false },
     emit: (MigrationFrame, [UInt8]) -> Bool
   ) -> Bool {
+    guard dataEmissionHasCurrentFrontier else { return false }
     var transport = self.transport
     let completed = endpoint.beginPrecopy(read: read, cancellation: cancellation) { frame, plaintext in
       switch transport.protectWhenAccepted(plaintext, accept: { emit(frame, $0) }) {
@@ -145,6 +159,7 @@ public struct MigrationConfidentialSourceEndpoint: Sendable {
     cancellation: () -> Bool = { false },
     emit: (MigrationFrame, [UInt8]) -> Bool
   ) -> Bool {
+    guard dataEmissionHasCurrentFrontier else { return false }
     var transport = self.transport
     let completed = endpoint.precopyPass(
       words: words, read: read, cancellation: cancellation
@@ -177,6 +192,7 @@ public struct MigrationConfidentialSourceEndpoint: Sendable {
     emitMemory: (MigrationFrame, [UInt8]) -> Bool,
     emitState: (MigrationStateFrame, [UInt8]) -> Bool
   ) -> Bool {
+    guard dataEmissionHasCurrentFrontier else { return false }
     var transport = self.transport
     let completed = endpoint.stopAndCapture(
       cpusExited: cpusExited, dmaDrained: dmaDrained, inputsFrozen: inputsFrozen,
@@ -209,6 +225,7 @@ public struct MigrationConfidentialSourceEndpoint: Sendable {
     cancellation: () -> Bool = { false },
     emit: (MigrationStorageFrame, [UInt8]) -> Bool
   ) -> Bool {
+    guard dataEmissionHasCurrentFrontier else { return false }
     var transport = self.transport
     let completed = endpoint.emitStorage(
       extents: extents, read: read, cancellation: cancellation
@@ -243,11 +260,35 @@ public struct MigrationConfidentialSourceEndpoint: Sendable {
       // A TVMS plaintext record is exactly one migration envelope. The
       // endpoint's record-boundary input validates that shape before any of
       // it can become migration evidence.
+      let positionsBefore = endpoint.session.control.lastPositions?.sequence
       switch endpoint.acceptDestinationEnvelope(message.plaintext) {
       case .failure(let error):
         endpointInputFailed = true
         return .failure(.endpoint(error))
-      case .success: accepted += 1
+      case .success:
+        accepted += 1
+        // Only a replacement connection may interpret positions as loss
+        // evidence. On the first connection the record can legitimately have
+        // been generated before concurrent source data emission; rewinding
+        // then would duplicate sequences on one still ordered stream. Here
+        // replacement construction retired the old stream's authority, the
+        // frontier is exact, and recovery must reconcile before any new data
+        // emission on this replacement stream. Later positions on the same
+        // ordered connection are evidence for control retransmission only,
+        // not proof that data emitted after the connect frontier was lost.
+        if let positions = endpoint.session.control.lastPositions,
+          positions.sequence != positionsBefore
+        {
+          if transport.connection != 1,
+            positionsConnection != transport.connection
+          {
+            guard endpoint.reconcilePositions() else {
+              endpointInputFailed = true
+              return .failure(.endpoint(.control(.phaseRejects)))
+            }
+          }
+          positionsConnection = transport.connection
+        }
       }
     }
     return .success(accepted)

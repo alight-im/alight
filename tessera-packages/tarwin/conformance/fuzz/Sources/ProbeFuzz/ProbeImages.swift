@@ -234,9 +234,20 @@ extension ProbeFuzz {
     }
   }
 
+  /// The entry alignment of the target's code model: x64's variable-length
+  /// entry needs none, AArch64's fixed-width instructions need a word, and
+  /// RV64's compressed-instruction model needs only an even byte (PR-056).
+  static func entryAlignmentValid(_ architecture: ProbeArchitecture, _ offset: Int) -> Bool {
+    switch architecture {
+    case .x64: return true
+    case .aarch64: return offset % 4 == 0
+    case .rv64: return offset % 2 == 0
+    }
+  }
+
   static func landsOnPad(_ image: [UInt8], at offset: Int, _ architecture: ProbeArchitecture) -> Bool {
     guard offset >= 0, offset + 4 <= image.count else { return false }
-    if architecture != .x64 && offset % 4 != 0 { return false }
+    if !entryAlignmentValid(architecture, offset) { return false }
     return landingPads(architecture).contains(Array(image[offset..<(offset + 4)]))
   }
 
@@ -319,7 +330,7 @@ extension ProbeFuzz {
       switch padSelector % 5 {
       case 0, 1, 2:
         text.replaceSubrange(entryOffset..<(entryOffset + 4), with: pads[Int(padSelector % 5) % pads.count])
-        padded = architecture == .x64 || entryOffset % 4 == 0
+        padded = entryAlignmentValid(architecture, entryOffset)
       case 3: break
       default:
         let other = architectures[(Int(architecture.rawValue)) % 3]
@@ -462,7 +473,8 @@ extension ProbeFuzz {
       out.append([1, index, 7, 2, 1, 8, 0x9b, 9, 0, 0, 0])  // entry at word 2
       out.append([1, index, 3, 0, 3, 0, 40, 9, 0, 0, 0])  // no landing pad
       out.append([1, index, 3, 0, 4, 0, 40, 9, 0, 0, 0])  // another target's pad
-      out.append([1, index, 3, 0x82, 0, 0, 40, 9, 0, 0, 0])  // entry inside a word
+      out.append([1, index, 3, 0x82, 0, 0, 40, 9, 0, 0, 0])  // even byte inside a word
+      out.append([1, index, 3, 0x83, 0, 0, 40, 9, 0, 0, 0])  // odd byte inside a word
       out.append([1, index, 3, 0xff, 0, 0, 40, 9, 0, 0, 0])  // entry past the text
       out.append([1, index, 3, 0, 0, 0, 40, 9, 0, 1, 68, 0, 2, 0])  // load made writable
       out.append([1, index, 3, 0, 0, 0, 40, 9, 0, 1, 0x80, 0, 1, 0])  // padding byte set

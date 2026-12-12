@@ -195,6 +195,24 @@ private func feedStorageDestination(
 
   #expect(feedStorageDestination(
     frames[0], chunk: 11, destination: &destination, rig: rig, backing: backing))
+
+  // A positions record on the still ordered connection may have been made
+  // before the second frame arrives. It is control evidence only there: it
+  // must not rewind the storage source to sequence one and thereby duplicate
+  // sequence one on that same connection.
+  let sameConnectionPositions = try #require(destination.makePositions())
+  #expect(sameConnectionPositions.record.storageNextSequence == 1)
+  #expect(confidentialSuccess(feedConfidentialSource(
+    sameConnectionPositions.ciphertext, chunk: 5, source: &source)))
+  #expect(source.endpoint.storage?.position.sequence == 2)
+
+  // The uncertain second frame consumed a confidential sequence on the old
+  // connection. Exactly as in production retransmission, the resume uses a
+  // replacement connection with fresh directional keys; its connect positions
+  // are then the first evidence allowed to rewind the storage frontier.
+  let reconnectKeys = try confidentialEndpointKeys(epoch: 137)
+  source = try #require(source.replacementConnection(transport: reconnectKeys.transport))
+  destination = try #require(destination.replacementConnection(transport: reconnectKeys.transport))
   let madePositions = destination.makePositions()
   let positions = try #require(madePositions)
   #expect(positions.record.storageNextSequence == 1)
@@ -203,14 +221,6 @@ private func feedStorageDestination(
     positions.ciphertext, chunk: 5, source: &source)))
   #expect(source.endpoint.storage?.position.sequence == 1)
   #expect(source.endpoint.storage?.position.objectOffset == object.byteCount)
-
-  // The uncertain second frame consumed a confidential sequence on the old
-  // connection. Exactly as in production retransmission, the resume uses a
-  // replacement connection with fresh directional keys while migration
-  // positions survive unchanged.
-  let reconnectKeys = try confidentialEndpointKeys(epoch: 137)
-  source = try #require(source.replacementConnection(transport: reconnectKeys.transport))
-  destination = try #require(destination.replacementConnection(transport: reconnectKeys.transport))
 
   var resumedStream: [UInt8] = []
   let completed = source.emitStorage(

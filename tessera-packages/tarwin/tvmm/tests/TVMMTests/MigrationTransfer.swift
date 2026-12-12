@@ -223,6 +223,114 @@ private func transferNanoseconds() -> UInt64 {
   #expect(memoryEmissions.count == memoryAfterPrecopy + 1)
 }
 
+@Test func migrationSourcePositionsRewindRepairsMemoryAndExactStateSuffix() throws {
+  var source: [UInt8] = []
+  for page in 0..<UInt64(4) { source.append(contentsOf: sourceTransferPage(page)) }
+  var destination = [UInt8](repeating: 0, count: source.count)
+  var memoryReceiver = try #require(
+    MigrationMemoryReceiver(epoch: 29, memoryBytes: UInt64(source.count), pageShift: 12))
+  var stateReceiver = try #require(
+    MigrationStateReceiver(epoch: 29, cpuCount: 2, requiredDevices: 0b10))
+
+  func readMemory(_ page: UInt64) -> [UInt8]? {
+    guard page < 4 else { return nil }
+    let first = Int(page) * 4096
+    return Array(source[first..<(first + 4096)])
+  }
+  func writeMemory(_ offset: UInt64, _ bytes: [UInt8]) -> Bool {
+    guard offset <= UInt64(destination.count), bytes.count <= destination.count - Int(offset)
+    else { return false }
+    destination.replaceSubrange(Int(offset)..<(Int(offset) + bytes.count), with: bytes)
+    return true
+  }
+
+  var transfer = try #require(
+    MigrationSourceTransfer(
+      epoch: 29, memoryBytes: UInt64(source.count), pageShift: 12, cpuCount: 2,
+      requiredDevices: 0b10))
+  #expect(transfer.beginPrecopy(read: readMemory) { frame, _ in
+    memoryReceiver.accept(frame, write: writeMemory)
+  })
+
+  // Queue acceptance and destination acceptance are deliberately different in
+  // this simulation: the memory finish, device record and state finish are
+  // the uncertain tail lost with the old connection. The receivers therefore
+  // hold exactly the prefix the destination's positions record will carry.
+  var lostMemory: [MigrationFrame] = []
+  var lostState: [MigrationStateFrame] = []
+  #expect(
+    transfer.stopAndCapture(
+      cpusExited: true,
+      dmaDrained: true,
+      inputsFrozen: true,
+      dirtyWords: [0],
+      irqTimerSaved: true,
+      destinationMemoryDurable: true,
+      readMemory: readMemory,
+      cpuState: { index in [0xc0, UInt8(index)] },
+      deviceState: { index in [0xd0, UInt8(index)] },
+      emitMemory: { frame, _ in
+        if frame.sequence == 0 { return memoryReceiver.accept(frame, write: writeMemory) }
+        lostMemory.append(frame)
+        return true
+      },
+      emitState: { frame, _ in
+        if frame.sequence < 2 {
+          return stateReceiver.accept(frame) { _ in true }
+        }
+        lostState.append(frame)
+        return true
+      }))
+  #expect(transfer.checkpoint.phase == .captured)
+  #expect(lostMemory.map(\.sequence) == [1])
+  #expect(lostState.map(\.sequence) == [2, 3])
+
+  #expect(
+    transfer.reconcilePositions(
+      memoryNextSequence: memoryReceiver.nextSequence,
+      stateNextSequence: stateReceiver.nextSequence,
+      stateObjectCount: UInt64(stateReceiver.acceptedObjectCount)))
+  #expect(transfer.memoryRepairPending)
+  #expect(!transfer.memoryFinished)
+  #expect(transfer.checkpoint.phase == .stopped)
+  #expect(transfer.stateSequence == 2 && transfer.stateObjectCount == 2)
+  #expect(transfer.checkpoint.nextCpu == 2 && transfer.checkpoint.savedDevices == 0)
+
+  var repairedMemory: [MigrationFrame] = []
+  var repairedState: [MigrationStateFrame] = []
+  #expect(
+    transfer.stopAndCapture(
+      cpusExited: true,
+      dmaDrained: true,
+      inputsFrozen: true,
+      dirtyWords: [0],
+      irqTimerSaved: true,
+      destinationMemoryDurable: true,
+      readMemory: readMemory,
+      cpuState: { index in [0xc0, UInt8(index)] },
+      deviceState: { index in [0xd0, UInt8(index)] },
+      emitMemory: { frame, _ in
+        repairedMemory.append(frame)
+        return memoryReceiver.accept(frame, write: writeMemory)
+      },
+      emitState: { frame, _ in
+        repairedState.append(frame)
+        return stateReceiver.accept(frame) { _ in true }
+      }))
+
+  #expect(transfer.checkpoint.phase == .captured)
+  #expect(!transfer.memoryRepairPending)
+  #expect(memoryReceiver.finished && stateReceiver.finished)
+  #expect(destination == source)
+  #expect(repairedMemory.map(\.sequence) == [1, 2])
+  #expect(repairedMemory.last?.content == .finish)
+  #expect(repairedState.map(\.sequence) == [2, 3])
+  #expect(
+    repairedState.map(\.content) == [
+      .device(index: 1, payload: [0xd0, 1]), .finish,
+    ])
+}
+
 @Test func migrationSourceCancellationBeforeStartEmitsNothingAndAborts() throws {
   var transfer = try #require(
     MigrationSourceTransfer(

@@ -87,6 +87,48 @@ private func probeHitIs(_ actual: ProbeHitResult, _ expected: ProbeHitResult) ->
   #expect(!effectAllowed(.audit, .pass))
 }
 
+@Test func probeEntryLandingPadAlignmentMatchesTargetCodeModel() {
+  // PR-056: x64 variable-length text places ENDBR64 at any byte; AArch64's
+  // fixed-width entry is word-aligned; RV64's compressed-instruction code
+  // model places LPAD at any even byte, not only at a word boundary.
+  func admits(
+    _ architecture: ProbeArchitecture, pad: [UInt8], at offset: Int, codeBytes: Int = 16
+  ) -> Bool {
+    probeEntryLandingPadValid(
+      architecture: architecture, codeBytes: UInt64(codeBytes), entryOffset: UInt64(offset)
+    ) { index in
+      guard index <= UInt64(Int.max) else { return 0 }
+      let byte = Int(index) - offset
+      return byte >= 0 && byte < 4 ? pad[byte] : 0
+    }
+  }
+  let endbr: [UInt8] = [0xf3, 0x0f, 0x1e, 0xfa]
+  let bti: [UInt8] = [0x5f, 0x24, 0x03, 0xd5]
+  let paciasp: [UInt8] = [0x3f, 0x23, 0x03, 0xd5]
+  let pacibsp: [UInt8] = [0x7f, 0x23, 0x03, 0xd5]
+  let lpad: [UInt8] = [0x17, 0, 0, 0]
+  let nonzeroLabel: [UInt8] = [0x17, 0, 0, 1]
+  let endbr32: [UInt8] = [0xf3, 0x0f, 0x1e, 0xfb]
+  let none: [UInt8] = [0, 0, 0, 0]
+
+  #expect(admits(.x64, pad: endbr, at: 3))
+  #expect(!admits(.x64, pad: endbr32, at: 3))
+  #expect(!admits(.x64, pad: none, at: 3))
+  #expect(admits(.aarch64, pad: bti, at: 4))
+  #expect(admits(.aarch64, pad: paciasp, at: 4))
+  #expect(admits(.aarch64, pad: pacibsp, at: 4))
+  #expect(!admits(.aarch64, pad: bti, at: 2))
+  #expect(admits(.rv64, pad: lpad, at: 2))
+  #expect(admits(.rv64, pad: lpad, at: 4))
+  #expect(!admits(.rv64, pad: nonzeroLabel, at: 2))
+  #expect(!admits(.rv64, pad: lpad, at: 3))
+
+  // Four bytes of the pad must be inside the signed text: the final complete
+  // instruction is admissible and one byte later is not.
+  #expect(admits(.x64, pad: endbr, at: 12))
+  #expect(!admits(.x64, pad: endbr, at: 13))
+}
+
 @Test func probeVerdictDisciplineMatchesHookSemantics() {
   // A filter hook must answer: silence is not a verdict for packet or
   // endpoint, because an unanswered filter is a control-flow hole.
@@ -530,6 +572,52 @@ private func probeHitIs(_ actual: ProbeHitResult, _ expected: ProbeHitResult) ->
       read: { _ in 0x77 })
     #expect(observingStore)
     #expect(memory[17] == 0x77 && memory[20] == 0x77)
+  }
+}
+
+@Test func filterProbesReadTheirOwnPerCpuArrayCopyExactlyButCannotStore() {
+  // PR-053 names per-CPU arrays among the lookup maps a filter may read.
+  // The helper's CPU selects the copy: identical element and byte offsets
+  // read different owner-filled bytes on different CPUs, while the same
+  // mutating helper remains forbidden before its first input callback.
+  var backing = [UInt8](repeating: 0, count: 2 * 4 * 8)
+  backing.withUnsafeMutableBytes { memory in
+    let shape = ProbeMapShape(kind: .perCpu, capacity: 4, elementSize: 8)
+    guard var map = ProbeElementMap(shape: shape, cpus: 2, byteQuota: 64, slots: memory) else {
+      Issue.record("valid per-CPU map backing was refused")
+      return
+    }
+    for index in 0..<8 {
+      memory[16 + index] = UInt8(0x20 + index)
+      memory[48 + index] = UInt8(0xa0 + index)
+    }
+
+    for hook in [ProbeHook.packet, .endpoint] {
+      var cpu0: [UInt8] = []
+      var cpu1: [UInt8] = []
+      let cpu0Loaded = map.load(
+        hook: hook, cpu: 0, index: 2, elementOffset: 0, width: 8,
+        write: { _, byte in cpu0.append(byte) })
+      let cpu1Loaded = map.load(
+        hook: hook, cpu: 1, index: 2, elementOffset: 0, width: 8,
+        write: { _, byte in cpu1.append(byte) })
+      #expect(cpu0Loaded && cpu1Loaded)
+      #expect(cpu0 == Array(memory[16..<24]))
+      #expect(cpu1 == Array(memory[48..<56]))
+      #expect(cpu0 != cpu1)
+
+      let before = Array(memory)
+      var callbacks = 0
+      let stored = map.store(
+        hook: hook, cpu: 1, index: 2, elementOffset: 0, width: 8,
+        read: { _ in
+          callbacks += 1
+          return 0xff
+        })
+      #expect(!stored)
+      #expect(callbacks == 0)
+      #expect(Array(memory) == before)
+    }
   }
 }
 

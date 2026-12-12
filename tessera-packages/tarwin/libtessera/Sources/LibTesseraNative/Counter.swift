@@ -6,9 +6,10 @@ private func readArchitecturalCounter() -> UInt64
 
 /// The counter of the machine the process runs on: `CNTVCT_EL0`, the
 /// invariant TSC or `time`, read in user mode by the one instruction in
-/// `LibTesseraCounter` and ordered after the loads before it. This is the
-/// `CounterSource` of a process; the kernel calibrates the time page against
-/// the same counter on every CPU.
+/// `LibTesseraCounter` inside the architecture's ordering sequence. Earlier
+/// time-page loads complete before the sample and the closing sequence load
+/// cannot issue before it. This is the `CounterSource` of a process; the
+/// kernel calibrates the time page against the same counter on every CPU.
 public struct ArchitecturalCounter: CounterSource, Sendable {
   public init() {}
   @inline(__always)

@@ -193,6 +193,70 @@ public struct AcpiGPIOEventPinLookup {
   }
 }
 
+/// An immutable binary-search index over copied GPIO event descriptor rows.
+///
+/// Package-form wake evidence and deferred runtime intake both name the
+/// descriptor, while the pin rows used for interrupt dispatch deliberately
+/// omit descriptor trigger, polarity and configuration repetition. This index
+/// is the inverse controller/descriptor-index key into those rows; it shares
+/// the pin lookup's pinned-memory and rebuild contract.
+public struct AcpiGPIOEventDescriptorLookup {
+  /// Number of leading rows and order entries the index covers.
+  public let count: Int
+  private let rows: UnsafeBufferPointer<AcpiGPIOEventDescriptor>
+  private let order: UnsafeBufferPointer<Int32>
+
+  private init(
+    rows: UnsafeBufferPointer<AcpiGPIOEventDescriptor>, count: Int,
+    order: UnsafeBufferPointer<Int32>
+  ) {
+    self.rows = rows
+    self.count = count
+    self.order = order
+  }
+
+  private static func key(controller: AcpiNodeID, index: UInt32) -> AcpiEventLookupKey {
+    AcpiEventLookupKey(
+      high: acpiEventLookupNodeKey(controller, block: false), low: UInt64(index))
+  }
+
+  private static func key(of row: AcpiGPIOEventDescriptor) -> AcpiEventLookupKey {
+    key(controller: row.controller, index: row.index)
+  }
+
+  /// Build the immutable descriptor index. Construction is cold boot or
+  /// transition work because its radix-ordering scratch may allocate; every
+  /// lookup afterwards uses only the pinned rows and order words.
+  public static func make(
+    rows: UnsafeBufferPointer<AcpiGPIOEventDescriptor>, count: Int,
+    order: UnsafeMutableBufferPointer<Int32>
+  ) -> Result<Self, AcpiEventLookupFailure> {
+    guard count >= 0, count <= rows.count else { return .failure(.malformedInput) }
+    guard count <= Int(Int32.max), order.count >= count else { return .failure(.capacity) }
+    for index in 0..<count where rows[index].controller.index < 0 {
+      return .failure(.malformedInput)
+    }
+    guard acpiBuildEventLookupOrder(count: count, key: { key(of: rows[$0]) }, order: order)
+    else { return .failure(.duplicateKey) }
+    return .success(
+      Self(
+        rows: rows, count: count,
+        order: UnsafeBufferPointer(start: order.baseAddress, count: count)))
+  }
+
+  /// Find one descriptor by the exact controller generation and zero-based
+  /// `_AEI` descriptor index package-form `_PRW` evidence names.
+  @_semantics("tarwin.context.any")
+  public func descriptor(controller: AcpiNodeID, index: UInt32) -> AcpiGPIOEventDescriptor? {
+    guard controller.index >= 0 else { return nil }
+    let target = Self.key(controller: controller, index: index)
+    guard let rowIndex = acpiFindEventLookupRow(
+      count: count, target: target, key: { Self.key(of: rows[$0]) }, order: order)
+    else { return nil }
+    return rows[rowIndex]
+  }
+}
+
 /// An immutable binary-search index over copied Generic Event Device rows.
 ///
 /// The rows and order storage have the same pinned-memory lifetime contract

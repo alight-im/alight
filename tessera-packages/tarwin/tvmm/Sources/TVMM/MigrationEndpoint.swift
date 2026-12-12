@@ -56,6 +56,12 @@ public struct MigrationSourceEndpoint: Sendable {
   /// captured checkpoint because only then are those backing bytes immutable.
   public private(set) var storage: MigrationStorageSource?
   private var controlInput: MigrationAuthenticatedEnvelopeAssembler
+  /// Whether the next accepted positions record is the connect frontier of
+  /// a replacement stream and therefore loss evidence for data emission.
+  /// Positions on the stream already carrying data are control evidence only:
+  /// they may have been generated before in-flight data arrived and cannot
+  /// validly rewind stream positions on that same ordered stream.
+  private var reconcilePositionsAtNextFrontier = false
 
   public init(session: MigrationSourceSession, key: MigrationAuthenticationKey) {
     self.session = session
@@ -94,12 +100,17 @@ public struct MigrationSourceEndpoint: Sendable {
   /// positions are deliberately not reset: incomplete bytes of the old
   /// connection were never a complete envelope and therefore had no effect,
   /// while the control plane's exact sequences and the last positions record
-  /// remain the retransmission evidence. The caller uses this only after the
-  /// old stream is known to be closed; it is not a way to forgive malformed
-  /// input within a live stream.
+  /// remain the retransmission evidence. The caller uses this when the
+  /// replacement stream becomes the attempt's authoritative stream, normally
+  /// closing the old one immediately after its positions have been copied;
+  /// it is not a way to forgive malformed input within a stream that remains
+  /// authoritative. Data emission then refuses to start until the replacement
+  /// stream's first positions record has reconciled exactly which old queued
+  /// frames reached the destination.
   public mutating func reconnectInput() {
     controlInput = MigrationAuthenticatedEnvelopeAssembler(
       stream: .control, direction: .destinationToSource)
+    reconcilePositionsAtNextFrontier = true
   }
 
   /// End the current incoming control stream. A clean end means no partial
@@ -143,13 +154,27 @@ public struct MigrationSourceEndpoint: Sendable {
     {
     case .failure(let error): return .failure(.controlAuthentication(error))
     case .success(let record):
-      // Positions are the authority for storage retransmission as well as
-      // control retransmission. Validate and stage the storage resume before
-      // control acceptance, then install it only when the record itself is
-      // accepted; a rejected control record must move no migration position.
+      // Positions are the authority for data retransmission only at the
+      // connect frontier of a replacement stream. Validate the complete
+      // control/session/data transition on copies first: a rejected record or
+      // a contradictory frontier moves neither control nor data positions.
+      // Later positions on one already ordered stream may predate in-flight
+      // data and therefore remain control evidence only.
+      let reconcileData = record.kind == .positions && reconcilePositionsAtNextFrontier
+      var nextSession = session
+      switch nextSession.acceptControl(record) {
+      case .failure(let error): return .failure(.control(error))
+      case .success: break
+      }
+      if reconcileData {
+        guard nextSession.reconcilePositions() else {
+          return .failure(.control(.phaseRejects))
+        }
+      }
+
       var resumedStorage: MigrationStorageSource?
       var clearStorage = false
-      if record.kind == .positions {
+      if reconcileData {
         if let current = storage {
           if current.cancelled {
             // Cancellation is terminal for emission. Positions may still be
@@ -169,13 +194,12 @@ public struct MigrationSourceEndpoint: Sendable {
           clearStorage = true
         }
       }
-      switch session.acceptControl(record) {
-      case .failure(let error): return .failure(.control(error))
-      case .success:
-        if let resumedStorage { storage = resumedStorage }
-        else if clearStorage { storage = nil }
-        return .success(())
-      }
+
+      session = nextSession
+      if let resumedStorage { storage = resumedStorage }
+      else if clearStorage { storage = nil }
+      if reconcileData { reconcilePositionsAtNextFrontier = false }
+      return .success(())
     }
   }
 
@@ -201,6 +225,7 @@ public struct MigrationSourceEndpoint: Sendable {
     cancellation: () -> Bool = { false },
     emit: (MigrationFrame, [UInt8]) -> Bool
   ) -> Bool {
+    guard !reconcilePositionsAtNextFrontier else { return false }
     let key = self.key
     return session.beginPrecopy(read: read, cancellation: cancellation) { frame, _ in
       guard let envelope = sealAuthenticatedMigrationMemoryFrame(key: key, frame: frame)
@@ -215,6 +240,7 @@ public struct MigrationSourceEndpoint: Sendable {
     cancellation: () -> Bool = { false },
     emit: (MigrationFrame, [UInt8]) -> Bool
   ) -> Bool {
+    guard !reconcilePositionsAtNextFrontier else { return false }
     let key = self.key
     return session.precopyPass(words: words, read: read, cancellation: cancellation) { frame, _ in
       guard let envelope = sealAuthenticatedMigrationMemoryFrame(key: key, frame: frame)
@@ -237,6 +263,7 @@ public struct MigrationSourceEndpoint: Sendable {
     emitMemory: (MigrationFrame, [UInt8]) -> Bool,
     emitState: (MigrationStateFrame, [UInt8]) -> Bool
   ) -> Bool {
+    guard !reconcilePositionsAtNextFrontier else { return false }
     let key = self.key
     return session.stopAndCapture(
       cpusExited: cpusExited, dmaDrained: dmaDrained, inputsFrozen: inputsFrozen,
@@ -267,7 +294,8 @@ public struct MigrationSourceEndpoint: Sendable {
     cancellation: () -> Bool = { false },
     emit: (MigrationStorageFrame, [UInt8]) -> Bool
   ) -> Bool {
-    guard var storage, session.transfer.checkpoint.phase == .captured
+    guard !reconcilePositionsAtNextFrontier,
+      var storage, session.transfer.checkpoint.phase == .captured
     else { return false }
     let key = self.key
     let completed = storage.emit(
@@ -311,6 +339,16 @@ public struct MigrationSourceEndpoint: Sendable {
       let record = session.retransmission(positions: positions)
     else { return nil }
     return migrationEndpointSealControl(key: key, record: record)
+  }
+
+  /// Reconcile memory and stopped-state emission with the newest accepted
+  /// positions record. The same replacement-connection discipline as
+  /// `MigrationSourceSession.reconcilePositions` applies: this is recovery
+  /// after replacement has become the attempt's authoritative data stream,
+  /// never interpretation of a positions snapshot as loss evidence while the same
+  /// ordered connection continues.
+  public mutating func reconcilePositions() -> Bool {
+    session.reconcilePositions()
   }
 
   /// Retire source ownership exactly when the session's control evidence

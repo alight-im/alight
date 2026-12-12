@@ -229,6 +229,15 @@ extension ProbeFuzz {
     out.append([3, 0, 0, 3, 15, 9, 0, 1, 0x30, 0, 0])  // CPU without a frame slot
     out.append([3, 8, 0, 3, 15, 0, 0, 2, 0x31, 2, 0] + [1, 2, 3, 4, 5, 6, 7, 8] + [0x30, 2, 0])  // packet filter
     out.append([3, 9, 0, 3, 15, 0, 0, 2, 0x31, 2, 0] + [1, 2, 3, 4, 5, 6, 7, 8] + [0x30, 2, 0])  // endpoint filter
+    // Both filters on both CPUs of a two-CPU array: the read is served from
+    // the hit CPU's copy and the otherwise identical store is the forbidden
+    // mutation. Needing both copies exact refuses first-copy and last-copy
+    // implementations alike.
+    let perCpuFilterLoadStore: [UInt8] = [0x30, 2, 0, 0x31, 2, 0] + [1, 2, 3, 4, 5, 6, 7, 8]
+    out.append([3, 8, 1, 3, 7, 1, 0, 0, 2] + perCpuFilterLoadStore)
+    out.append([3, 8, 1, 3, 7, 1, 1, 0, 2] + perCpuFilterLoadStore)
+    out.append([3, 9, 1, 3, 7, 1, 0, 0, 2] + perCpuFilterLoadStore)
+    out.append([3, 9, 1, 3, 7, 1, 1, 0, 2] + perCpuFilterLoadStore)
     return out
   }
 

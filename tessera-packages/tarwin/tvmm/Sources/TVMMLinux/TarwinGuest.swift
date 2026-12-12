@@ -132,9 +132,10 @@ public enum TarwinGuest {
       case .installed(let installed):
         configuration.placed?(boot.kernel.physicalBase, boot.kernel.virtualBase)
         return .success(
-          HostMachineEntry(
-            entry: installed.kernelEntry, state: installed.entryState, system: installed.system,
-            measurements: boot.measurements))
+          .boot(
+            HostMachineEntry(
+              entry: installed.kernelEntry, state: installed.entryState, system: installed.system,
+              measurements: boot.measurements)))
       }
     }
   }

@@ -694,6 +694,18 @@ private func decodeAArch64(
   if !format.aarch64PermissionIndirection && bit(word, 51) {
     guard userAccessible, memoryAttribute != 1 else { return nil }
   }
+  // Kernel device registers are mapped one final-level page at a time. The
+  // kernel device constructor has no block form and no executable form:
+  // registers are mapped exactly the frames a device owns, so a block would
+  // span frames outside that exact ownership. A privileged device-memory
+  // leaf at a block depth is therefore foreign state rather than a
+  // constructor product, in either permission layout. User device-object
+  // memory is ordinary memory-object cache-policy vocabulary and keeps its
+  // page and 32 MiB block forms; the user/kernel backing split and the exact
+  // device memory type are enforced as backing evidence below.
+  if memoryAttribute == 1 && !userAccessible {
+    guard depth == 0 else { return nil }
+  }
   if controlFlowWritable {
     // Tarwin's user and kernel GCS constructors publish control-flow memory
     // only as one final-level 16 KiB normal-write-back leaf. Neither has a

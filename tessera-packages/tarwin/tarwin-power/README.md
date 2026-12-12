@@ -1,6 +1,6 @@
 # tarwin-power
 
-Power dependency ordering and rollback for suspend, power-off and restart, architecture terminal-power ports for PSCI, ACPI and SBI system power, explicit secondary-CPU/memory-self-refresh/boot-CPU idle sequencing, finite attributed wake locks with indexed expiry, device-scope lookup and constant-time system admission, fixed-size wake filters with explicit suspend arming lifecycle, process-surviving scheduled wakes and periodic connected-standby maintenance wakeups, provenanced thermal-zone registration/freshness evaluation, bounded firmware thermal polling, thermal bands and scheduler throttling policy, per-CPU idle states from firmware tables for the idle governor and for suspend with per-state residency, validated devicetree clock, fixed/factor-clock-rate decoding, GPIO-controlled clock evidence and exact basic-clock-chain resolution, reset, power-domain, regulator, thermal-cooling, operating-point dependency, hardware-variant operating-point filtering, energy-model projection and frequency-actuator formation and power-domain idle-state links plus operating constraints, exact ACPI idle-dependency (`_CSD`) and thermal-basis (`_RTV`/`_NTT`) evidence, exact devicetree/ACPI wake-capability, console-button/fixed-PM1-event, fixed general-purpose-event block, exact fixed-event sleep-wake preparation, entry, outcome classification, wake-cause readback, per-assertion runtime dispatch, embedded legacy and hardware-reduced sleep-cycle access ports and syscon power-off/restart and GPIO power-off firmware evidence, exact ACPI device power-resource, state-constraint, enumeration/reset-resource, fixed ACPI Smart Battery threshold evidence, control-method battery, Smart Battery subsystem/host-controller and power-source firmware evidence, control-method battery operating-system capability negotiation, battery event routing and static-information re-evaluation, power-source event routing and information re-evaluation, power-meter event routing and capability re-evaluation, validated runtime ACPI device/power-resource control and system-power transition surfaces, exact ACPI general-purpose-event and wake-method binding, exact package-form wake-event spaces, interrupt-signaled Generic Event Device evidence and handler invocation, GPIO-signaled event descriptor/pin evidence and handler invocation, complete ACPI collaborative-performance-control evidence and exact feedback/autonomous-control arithmetic, fixed PCC shared-memory/register transaction arithmetic, serialized channel ownership and exact batched CPPC read/write ordering, runtime `_CPC` re-evaluation, validated exact-frequency CPU energy models, and energy accounting. Scale benchmarks cover wake-lock acquisition/release and capacity-independent expiry, device-scope queries, snapshots and final close, wake-source activation, capacity-independent sleep programming and owner teardown, wake-alarm scheduling, periodic rearming and audit, thermal-zone operations, owner teardown and capacity-independent evaluation, firmware wake decoding, syscon/GPIO system-power decoding, terminal-handler chain formation, basic-clock decoding/resolution, GPIO-controlled-clock decoding and operating-point dependency decoding, energy, exact-frequency CPU-model lookup and boot normalization, thermal-reservation, power-page, battery-usage scan and suspend-transaction hot paths. No physical suspend/resume endurance result.
+Power dependency ordering and rollback for suspend, power-off and restart, architecture terminal-power ports for PSCI, ACPI and SBI system power, explicit secondary-CPU/memory-self-refresh/boot-CPU idle sequencing, finite attributed wake locks with indexed expiry, device-scope lookup and constant-time system admission, fixed-size wake filters with explicit suspend arming lifecycle, process-surviving scheduled wakes and periodic connected-standby maintenance wakeups, provenanced thermal-zone registration/freshness evaluation, bounded firmware thermal polling, thermal bands and scheduler throttling policy, per-CPU idle states from firmware tables for the idle governor and for suspend with per-state residency, validated devicetree clock, fixed/factor-clock-rate decoding, GPIO-controlled clock evidence and exact basic-clock-chain resolution, reset, power-domain, regulator, thermal-cooling, operating-point dependency, hardware-variant operating-point filtering, energy-model projection and frequency-actuator formation and power-domain idle-state links plus operating constraints, exact ACPI idle-dependency (`_CSD`) and thermal-basis (`_RTV`/`_NTT`) evidence, exact devicetree/ACPI wake-capability, console-button/fixed-PM1-event, fixed general-purpose-event block, exact fixed-event sleep-wake preparation, entry, outcome classification, wake-cause readback, per-assertion runtime dispatch, embedded legacy and hardware-reduced sleep-cycle access ports and syscon power-off/restart and GPIO power-off firmware evidence, exact ACPI device power-resource, state-constraint, enumeration/reset-resource, fixed ACPI Smart Battery threshold evidence, control-method battery, Smart Battery subsystem/host-controller and power-source firmware evidence, control-method battery operating-system capability negotiation, battery event routing and static-information re-evaluation, power-source event routing and information re-evaluation, power-meter event routing and capability re-evaluation, validated runtime ACPI device/power-resource control and system-power transition surfaces, exact ACPI general-purpose-event and wake-method binding, exact package-form wake-event spaces, interrupt-signaled Generic Event Device evidence and handler invocation, GPIO-signaled event descriptor/pin evidence and handler invocation, fixed-capacity deferred runtime ACPI event intake and invocation plus descriptor-indexed GPIO trigger resolution, complete ACPI collaborative-performance-control evidence and exact feedback/autonomous-control arithmetic, fixed PCC shared-memory/register transaction arithmetic, serialized channel ownership and exact batched CPPC read/write ordering, runtime `_CPC` re-evaluation, validated exact-frequency CPU energy models, and energy accounting. Scale benchmarks cover wake-lock acquisition/release and capacity-independent expiry, device-scope queries, snapshots and final close, wake-source activation, capacity-independent sleep programming and owner teardown, wake-alarm scheduling, periodic rearming and audit, thermal-zone operations, owner teardown and capacity-independent evaluation, firmware wake decoding, syscon/GPIO system-power decoding, terminal-handler chain formation, basic-clock decoding/resolution, GPIO-controlled-clock decoding and operating-point dependency decoding, energy, exact-frequency CPU-model lookup and boot normalization, thermal-reservation, power-page, battery-usage scan and suspend-transaction hot paths. No physical suspend/resume endurance result.
 
 Run `swiftq run swift test --filter TarwinPowerTests` on macOS. For object-only checks, run `SWIFTC=swiftc sh check-energy-profile.sh` (the complete package and its scheduler boundary as non-allocating Embedded Swift, plus focused energy/wake profiles on three ISAs) or `../tarwin-device/check-profile.sh "$PWD"` for the shared dependency-light profile. The package's profile and Embedded-object checks source `swiftq.sh` and submit every compiler invocation through `swiftq` (`TARWIN_SWIFTQ` names the queue command when it is not on `PATH`). Host tests and cross-compiled objects do not demonstrate a booted Tarwin kernel.
 
@@ -268,20 +268,40 @@ a return value. GPIO-controller claiming, pin configuration, masking,
 acknowledgement, deferred execution and Notify routing remain machine composition.
 
 `AcpiGPEEventMethodLookup`, `AcpiGPEWakeMethodLookup`,
-`AcpiGenericEventInterruptLookup` and `AcpiGPIOEventPinLookup` are the
-dispatch-side indexes over those copied rows (PW-271). Construction validates
+`AcpiGenericEventInterruptLookup`, `AcpiGPIOEventPinLookup` and
+`AcpiGPIOEventDescriptorLookup` are the dispatch-side indexes over those
+copied rows (PW-271 and PW-272). Construction validates
 every complete key, radix-orders row indices into caller-pinned order storage
 without reordering the firmware evidence, and rejects duplicate keys before
 publication. Runtime lookup binary-searches the immutable order instead of
 scanning unrelated rows or depending on hash collisions. The linear scan
 helpers remain small-composition convenience interfaces; a large interrupt
 or deferred-dispatch path uses the exact index for its fixed/block GPE space,
-device/GSIV key or controller/pin key. The wake-method index applies the same
-`_SWS` domain and exact-block-node rules as the scan resolver.
+device/GSIV key, controller/pin key or controller/descriptor-index key. The
+wake-method index applies the same `_SWS` domain and exact-block-node rules as
+the scan resolver.
+
+`AcpiRuntimeEventQueue` is the fixed-capacity deferred half of the ACPI
+runtime-event model (PW-273). Interrupt-side intake resolves a fixed or
+block-relative GPE number, a GPIO controller/pin assertion or a Generic Event
+Device interrupt through the exact dispatch index and appends the validated
+method row in arrival order. GPIO intake uses the descriptor index rather than
+scanning unrelated `_AEI` rows for the trigger. The row preserves the trigger
+evidence machine composition needs for ACPI's ordering: an edge source is
+cleared before queueing and may be enabled again, while a level source stays
+disabled until method completion and is cleared before re-enabling. A full
+queue refuses the intake explicitly, leaving the event pending or masked in
+machine state rather than dropping or overwriting it. `acpiDrainRuntimeEvent`
+removes the oldest row, invokes its exact `_Lxx`/`_Exx` or `_EVT` interface
+and returns precise completion-or-failure evidence for that trigger-dependent
+completion.
 
 `AcpiEventLookupTests` covers exact generations, non-adjacent duplicate keys,
 malformed rows, capacity failure, fixed/block separation, index construction
-and lookup cost on 256 and 4,096 rows.
+and lookup cost on 256 and 4,096 rows. `AcpiRuntimeEventTests` covers exact
+fixed-GPE, GPIO and Generic Event Device intake, ring order, capacity refusal,
+method-vocabulary boundaries, descriptor consistency and exact invocation
+failure evidence.
 
 The hardware-reduced machine's sleep cycle is the same contract in one
 register pair (PW-260). `x64PrepareACPIHardwareReducedSleep` is the pair's

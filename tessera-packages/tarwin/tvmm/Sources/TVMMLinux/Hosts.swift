@@ -204,6 +204,24 @@ final class GuestRam: @unchecked Sendable {
     return base + Int(offset)
   }
 
+  /// Put `bytes` exactly at `offset` of the contiguous memory image. Unlike
+  /// snapshot fill this writes zero pages too: live migration may copy one
+  /// page again after the running guest changed it back to zero, and the
+  /// destination must replace the earlier nonzero bytes rather than treating
+  /// zero as an optimization hint.
+  func writeImage(offset: UInt64, _ bytes: [UInt8]) -> Bool {
+    guard bytes.count % 4096 == 0, offset % 4096 == 0, offset <= aperture.size,
+      UInt64(bytes.count) <= aperture.size - offset
+    else { return false }
+    let target = base + Int(offset)
+    bytes.withUnsafeBytes { source in
+      if let from = source.baseAddress, !bytes.isEmpty {
+        target.copyMemory(from: from, byteCount: bytes.count)
+      }
+    }
+    return true
+  }
+
   /// `count` bytes of the memory at `offset`, for a snapshot's image;
   /// empty unless all are in it.
   func image(offset: UInt64, count: Int) -> [UInt8] {

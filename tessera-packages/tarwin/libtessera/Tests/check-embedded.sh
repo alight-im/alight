@@ -98,7 +98,39 @@ check_architecture() {
             x64) instruction='rdtsc' ;;
             rv64) instruction='rdtime[[:space:]]+a0' ;;
         esac
-        if ! test "$(libtessera_compile "$objdump" -d "$dir/counter.o" | grep -Eic "[[:space:]]$instruction\$")" = 1; then
+        disassembly=$(libtessera_compile "$objdump" -d "$dir/counter.o")
+        # One counter instruction is necessary but not sufficient: the time
+        # page's sequence check depends on the target's ordering sequence on
+        # both sides of it. Match the mnemonic states in order inside the
+        # counter function rather than accepting an unrelated barrier.
+        if ! test "$(printf '%s\n' "$disassembly" | grep -Eic "[[:space:]]$instruction\$")" = 1 ||
+            ! printf '%s\n' "$disassembly" | awk -v architecture="$arch" '
+                /<libtessera_tarwin_counter>:/ { in_counter = 1; next }
+                /<libtessera_tarwin_thread_pointer>:/ { in_counter = 0 }
+                !in_counter { next }
+                {
+                    instruction = tolower($0)
+                    if (architecture == "aarch64") {
+                        if (step == 0 && instruction ~ /[[:space:]]dsb[[:space:]]+ishld$/) step = 1
+                        else if (step == 1 && instruction ~ /[[:space:]]isb$/) step = 2
+                        else if (step == 2 && instruction ~ /[[:space:]]mrs[[:space:]]+x0,[[:space:]]*cntvct_el0$/) step = 3
+                        else if (step == 3 && instruction ~ /[[:space:]]isb$/) step = 4
+                    } else if (architecture == "x64") {
+                        if (step == 0 && instruction ~ /[[:space:]]lfence$/) step = 1
+                        else if (step == 1 && instruction ~ /[[:space:]]rdtsc$/) step = 2
+                        else if (step == 2 && instruction ~ /[[:space:]]lfence$/) step = 3
+                    } else {
+                        if (step == 0 && instruction ~ /[[:space:]]fence[[:space:]]+iorw,[[:space:]]*iorw$/) step = 1
+                        else if (step == 1 && instruction ~ /[[:space:]]rdtime[[:space:]]+a0$/) step = 2
+                        else if (step == 2 && instruction ~ /[[:space:]]fence[[:space:]]+iorw,[[:space:]]*iorw$/) step = 3
+                    }
+                }
+                END {
+                    expected = architecture == "aarch64" ? 4 : 3
+                    if (step == expected) exit 0
+                    exit 1
+                }
+            '; then
             add_failure "$target:LibTesseraCounter"
             counter_ok=0
         fi

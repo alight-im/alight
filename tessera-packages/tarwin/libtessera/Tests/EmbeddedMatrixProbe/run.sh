@@ -97,7 +97,27 @@ EOF
 
 cat >"$fakebin/llvm-objdump" <<'EOF'
 #!/bin/sh
-printf '%s\n' '  mrs x0, CNTVCT_EL0' '  rdtsc' '  rdtime a0'
+if [ "${FAKE_COUNTER_ORDER:-yes}" = no ]; then
+    printf '%s\n' \
+        '0000000000000000 <libtessera_tarwin_counter>:' \
+        '  lfence' \
+        '  rdtsc' \
+        '0000000000000040 <libtessera_tarwin_thread_pointer>:'
+else
+    printf '%s\n' \
+        '0000000000000000 <libtessera_tarwin_counter>:' \
+        '  dsb ishld' \
+        '  isb' \
+        '  mrs x0, CNTVCT_EL0' \
+        '  isb' \
+        '  lfence' \
+        '  rdtsc' \
+        '  lfence' \
+        '  fence iorw, iorw' \
+        '  rdtime a0' \
+        '  fence iorw, iorw' \
+        '0000000000000040 <libtessera_tarwin_thread_pointer>:'
+fi
 EOF
 
 cat >"$fakebin/llvm-nm" <<'EOF'
@@ -120,6 +140,7 @@ run_check() {
     set +e
     SWIFTQ_HELD=yes PATH="$fakebin:/usr/bin:/bin" \
         FAKE_COMPILE_LOG="$compile_log" FAIL_COMPILE_ROWS="$FAIL_COMPILE_ROWS" \
+        FAKE_COUNTER_ORDER="${FAKE_COUNTER_ORDER:-yes}" \
         sh "$tests/check-embedded.sh" "$@" >"$out/check.out" 2>"$out/check.err"
     status=$?
     set -e
@@ -203,4 +224,19 @@ grep -F 'x86_64-unknown-none-elf:embedded-preflight' "$out/check.err" >/dev/null
 grep -F 'riscv64-none-none-eabi:TarwinIPC' "$out/check.err" >/dev/null ||
     fail_probe 'the mixed run did not report the implementation row'
 
-echo "LibTessera embedded matrix: target:module rows, independent targets and preflight classification passed"
+# A counter object can contain exactly one counter instruction and still be
+# wrong when the trailing ordering barrier is missing. The gate must reject
+# that object as the target's exact LibTesseraCounter row, not accept it as
+# embedded evidence or confuse it with a Swift compile row.
+: >"$compile_log"
+FAIL_COMPILE_ROWS=
+FAKE_COUNTER_ORDER=no run_check x64
+FAKE_COUNTER_ORDER=yes
+[ "$status" -eq 1 ] || fail_probe "a missing counter-ordering barrier exited $status, not 1"
+grep -F 'x86_64-unknown-none-elf:LibTesseraCounter' "$out/check.err" >/dev/null ||
+    fail_probe 'the missing counter-ordering barrier was not reported as LibTesseraCounter'
+if grep -F 'LibTesseraNative: x86_64-unknown-none-elf compiles' "$out/check.out" >/dev/null; then
+    fail_probe 'x64 reported success beside a missing counter-ordering barrier'
+fi
+
+echo "LibTessera embedded matrix: target:module rows, independent targets, preflight classification and counter ordering passed"

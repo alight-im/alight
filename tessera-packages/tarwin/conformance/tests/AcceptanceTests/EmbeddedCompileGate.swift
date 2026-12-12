@@ -143,6 +143,35 @@ import Testing
   #expect(
     probesNative.contains("completed instruction-meter evidence admits only the exact CPU population"))
 
+  // PR-053's filter lookup evidence is exact on target as well as at the
+  // object boundary: each compiled filter declares its shared lookup map and
+  // a per-CPU array in manifest order, the probe sources read the hit CPU's
+  // copy, and the native cases rewrite every fixed kernel CPU's copy in turn
+  // rather than proving only that CPU zero differs from CPU one.
+  #expect(
+    guestScript.contains(
+      #"probe_image guard packet "$here/probes/guard.swift" --map array:4:8 --map percpu:4:8"#))
+  #expect(
+    guestScript.contains(
+      #"probe_image deliver endpoint "$here/probes/deliver.swift" --map hash:8:24 --map percpu:4:8"#))
+  let packetProbe = try String(
+    contentsOf: scriptURL.deletingLastPathComponent()
+      .appendingPathComponent("guest/probes/guard.swift"), encoding: .utf8)
+  let endpointProbe = try String(
+    contentsOf: scriptURL.deletingLastPathComponent()
+      .appendingPathComponent("guest/probes/deliver.swift"), encoding: .utf8)
+  #expect(packetProbe.contains("let localPolicy = ProbeArrayMap(1)"))
+  #expect(
+    packetProbe.contains("if localPolicy.load(1) != 0 && proto == filteredProtocol { return .drop }"))
+  #expect(endpointProbe.contains("let localPolicy = ProbeArrayMap(1)"))
+  #expect(endpointProbe.contains("if localPolicy.load(1) == 0 { return .drop }"))
+  #expect(
+    probesNative.contains("the compiled filter reads the per-CPU lookup copy of the CPU it runs on"))
+  #expect(probesNative.contains("everyCpuCopyExact"))
+  #expect(probesNative.contains("policy.setLocalPolicy(0, cpu: selected)"))
+  #expect(probesNative.contains("verdict(proto: 17, port: 80, cpu: selected) != pass"))
+  #expect(probesNative.contains("initialLocalPolicyDistinct && cpu0Withheld && cpu1Delivered"))
+
   // The target measurement behind probe.trivial-ns is the statistic sealed
   // into the physical performance definitions: seven interleaved repetitions
   // of 4,096 hits, with rounds, repetitions and the resulting hit-overhead

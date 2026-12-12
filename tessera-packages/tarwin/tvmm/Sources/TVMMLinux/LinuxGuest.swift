@@ -73,6 +73,9 @@ public enum LinuxGuestError: Error, Equatable, Sendable {
   case host
   /// The snapshot the machine was to start from could not be restored.
   case snapshot(TvmmSnapshotError)
+  /// The live-migration destination machine image was incomplete or its
+  /// retained state could not be installed before the first vCPU ran.
+  case migration
 }
 
 public enum LinuxGuest {
@@ -168,9 +171,10 @@ public enum LinuxGuest {
       }
       // The Linux 64-bit entry takes the boot parameters in RSI.
       return .success(
-        HostMachineEntry(
-          entry: boot.entry, state: .x64(rdi: 0), system: boot.system,
-          registers: [(6, boot.bootParameters)], measurements: measurements))
+        .boot(
+          HostMachineEntry(
+            entry: boot.entry, state: .x64(rdi: 0), system: boot.system,
+            registers: [(6, boot.bootParameters)], measurements: measurements)))
     }
   }
 }

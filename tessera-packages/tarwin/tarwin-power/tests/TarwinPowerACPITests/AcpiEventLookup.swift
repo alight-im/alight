@@ -20,6 +20,15 @@ final class AcpiEventLookupTests: XCTestCase {
       handler: .event(controller))
   }
 
+  private func gpioDescriptor(
+    controller: AcpiNodeID, index: UInt32, trigger: AcpiGPEEventTrigger = .level
+  ) -> AcpiGPIOEventDescriptor {
+    AcpiGPIOEventDescriptor(
+      controller: controller, index: index, pinStart: 0, pinCount: 1,
+      trigger: trigger, polarity: .activeHigh, shared: false, wakeCapable: false,
+      pinConfiguration: 0, debounceTimeout: 0)
+  }
+
   private func genericEvent(
     device: AcpiNodeID, number: UInt32, index: UInt32 = 0
   ) -> AcpiGenericEvent {
@@ -166,6 +175,35 @@ final class AcpiEventLookupTests: XCTestCase {
     }
   }
 
+  func testGPIODescriptorLookupResolvesExactControllerGenerationAndIndex() throws {
+    let first = node(5, 8)
+    let second = node(6, 1)
+    let rows = [
+      gpioDescriptor(controller: first, index: 3, trigger: .edge),
+      gpioDescriptor(controller: first, index: 0),
+      gpioDescriptor(controller: second, index: 0, trigger: .edge),
+      gpioDescriptor(controller: first, index: 0xffff_fffe),
+    ]
+    rows.withUnsafeBufferPointer { rowBuffer in
+      orderBuffer(rows.count) { order in
+        do {
+          let lookup = try AcpiGPIOEventDescriptorLookup.make(
+            rows: rowBuffer, count: rows.count, order: order).get()
+          XCTAssertEqual(lookup.count, rows.count)
+          XCTAssertEqual(lookup.descriptor(controller: first, index: 0)?.trigger, .level)
+          XCTAssertEqual(lookup.descriptor(controller: first, index: 3)?.trigger, .edge)
+          XCTAssertEqual(lookup.descriptor(controller: second, index: 0)?.trigger, .edge)
+          XCTAssertNotNil(lookup.descriptor(controller: first, index: 0xffff_fffe))
+          XCTAssertNil(lookup.descriptor(controller: first, index: 1))
+          XCTAssertNil(lookup.descriptor(controller: node(5, 7), index: 0))
+          XCTAssertNil(lookup.descriptor(controller: node(-1), index: 0))
+        } catch {
+          XCTFail("GPIO descriptor lookup construction failed: \(error)")
+        }
+      }
+    }
+  }
+
   func testLookupConstructionRejectsDuplicatesMalformedInputAndShortStorage() throws {
     let controller = node(3)
     let gpioRows = [
@@ -188,6 +226,34 @@ final class AcpiEventLookupTests: XCTestCase {
         XCTAssertEqual(
           AcpiGPIOEventPinLookup.make(rows: rowBuffer, count: gpioRows.count + 1, order: order).failure,
           .malformedInput)
+      }
+    }
+
+    let descriptorRows = [
+      gpioDescriptor(controller: controller, index: 2),
+      gpioDescriptor(controller: controller, index: 0),
+      gpioDescriptor(controller: controller, index: 2),
+    ]
+    descriptorRows.withUnsafeBufferPointer { rowBuffer in
+      orderBuffer(descriptorRows.count) { order in
+        XCTAssertEqual(
+          AcpiGPIOEventDescriptorLookup.make(
+            rows: rowBuffer, count: descriptorRows.count, order: order).failure,
+          .duplicateKey)
+      }
+    }
+
+    let malformedDescriptorRows = [gpioDescriptor(controller: node(-1), index: 0)]
+    malformedDescriptorRows.withUnsafeBufferPointer { rowBuffer in
+      orderBuffer(1) { order in
+        XCTAssertEqual(
+          AcpiGPIOEventDescriptorLookup.make(rows: rowBuffer, count: 1, order: order).failure,
+          .malformedInput)
+      }
+      orderBuffer(0) { order in
+        XCTAssertEqual(
+          AcpiGPIOEventDescriptorLookup.make(rows: rowBuffer, count: 1, order: order).failure,
+          .capacity)
       }
     }
 
@@ -256,6 +322,55 @@ final class AcpiEventLookupTests: XCTestCase {
           try AcpiGPEEventMethodLookup.make(rows: rowBuffer, count: distinctGPE.count, order: order).get())
       }
     }
+  }
+
+  /// Package and runtime descriptor lookup must not scan unrelated `_AEI`
+  /// rows. It uses the same immutable order as pin dispatch, so the large
+  /// controller case remains close to logarithmic rather than linear.
+  func testGPIODescriptorLookupCostDoesNotScanRows() throws {
+    func nanoseconds() -> UInt64 {
+      var time = timespec()
+      clock_gettime(CLOCK_MONOTONIC, &time)
+      return UInt64(time.tv_sec) * 1_000_000_000 + UInt64(time.tv_nsec)
+    }
+    func measure(_ count: Int) throws -> (build: Double, lookup: Double) {
+      let controller = node(3)
+      let rows = (0..<count).map { index in
+        gpioDescriptor(controller: controller, index: UInt32(index))
+      }
+      return try rows.withUnsafeBufferPointer { rowBuffer in
+        let order = UnsafeMutableBufferPointer<Int32>.allocate(capacity: count)
+        defer { order.deallocate() }
+        let buildStart = nanoseconds()
+        let lookup = try AcpiGPIOEventDescriptorLookup.make(
+          rows: rowBuffer, count: count, order: order).get()
+        let build = Double(nanoseconds() - buildStart) / Double(count)
+        for row in rows {
+          XCTAssertNotNil(lookup.descriptor(controller: controller, index: row.index))
+        }
+        let target = rows[count - 1].index
+        var best = Double.infinity
+        var sum: UInt64 = 0
+        for _ in 0..<7 {
+          let start = nanoseconds()
+          for _ in 0..<5_000 {
+            if let row = lookup.descriptor(controller: controller, index: target) {
+              sum += UInt64(row.index)
+            }
+          }
+          best = min(best, Double(nanoseconds() - start) / 5_000)
+        }
+        XCTAssertGreaterThan(sum, 0)
+        return (build: build, lookup: best)
+      }
+    }
+    let small = try measure(256)
+    let large = try measure(4_096)
+    print(
+      "ACPI GPIO descriptor index: build \(small.build) ns/row at 256, \(large.build) at 4,096;",
+      "lookup \(small.lookup) ns at 256 rows, \(large.lookup) at 4,096")
+    XCTAssertLessThan(large.build, max(small.build, 50) * 4)
+    XCTAssertLessThan(large.lookup, max(small.lookup, 20) * 2)
   }
 
   /// Dispatch lookup must not scan the published rows. The sorted index's

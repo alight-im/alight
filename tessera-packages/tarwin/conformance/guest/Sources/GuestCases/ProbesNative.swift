@@ -219,36 +219,59 @@ private struct TallyMaps {
 }
 
 private let filterPolicyShape = ProbeMapShape(kind: .arrayMap, capacity: 4, elementSize: 8)
+private let filterLocalShape = ProbeMapShape(kind: .perCpu, capacity: 4, elementSize: 8)
 
-/// The lookup array `probes/guard.swift` declares. Element 1 belongs to the
-/// attaching network service rather than to the probe: the case rewrites it
-/// between hits and the compiled filter must decide from the bytes it reads.
+/// The lookup arrays `probes/guard.swift` declares. Element 1 of each map
+/// belongs to the attaching network service rather than to the probe: the
+/// case rewrites the shared protocol and each CPU's enable between hits and
+/// the compiled filter must decide from the bytes of the CPU it runs on.
 private struct FilterPolicyMaps {
   let policyBytes: UnsafeMutableRawBufferPointer
+  let localBytes: UnsafeMutableRawBufferPointer
   let bindings: UnsafeMutablePointer<ProbeMapBinding>
 
   init?(_ blocks: inout Blocks) {
-    guard let plan = ProbeMapBackingPlan(shape: filterPolicyShape, cpus: kernelCpus, byteQuota: 1 << 20)
+    guard let plan = ProbeMapBackingPlan(shape: filterPolicyShape, cpus: kernelCpus, byteQuota: 1 << 20),
+      let localPlan = ProbeMapBackingPlan(
+        shape: filterLocalShape, cpus: kernelCpus, byteQuota: 1 << 20)
     else { return nil }
     policyBytes = blocks.guarded(Int(plan.bytes))
+    localBytes = blocks.guarded(Int(localPlan.bytes))
     guard
       let policyMap = ProbeElementMap(
-        shape: filterPolicyShape, cpus: kernelCpus, byteQuota: plan.bytes, slots: policyBytes)
+        shape: filterPolicyShape, cpus: kernelCpus, byteQuota: plan.bytes, slots: policyBytes),
+      let localMap = ProbeElementMap(
+        shape: filterLocalShape, cpus: kernelCpus, byteQuota: localPlan.bytes, slots: localBytes)
     else { return nil }
     let elements = blocks.place(policyMap)
-    let lock = blocks.place(ProbeMapLock())
+    let localElements = blocks.place(localMap)
+    let locks = blocks.take(
+      2 &* MemoryLayout<ProbeMapLock>.stride, alignment: MemoryLayout<ProbeMapLock>.alignment
+    ).baseAddress!.bindMemory(to: ProbeMapLock.self, capacity: 2)
+    locks.initialize(to: ProbeMapLock())
+    (locks + 1).initialize(to: ProbeMapLock())
     bindings = blocks.take(
-      MemoryLayout<ProbeMapBinding>.stride, alignment: MemoryLayout<ProbeMapBinding>.alignment
-    ).baseAddress!.bindMemory(to: ProbeMapBinding.self, capacity: 1)
-    bindings.initialize(to: ProbeMapBinding(map: .elements(elements), lock: UnsafePointer(lock)))
+      2 &* MemoryLayout<ProbeMapBinding>.stride, alignment: MemoryLayout<ProbeMapBinding>.alignment
+    ).baseAddress!.bindMemory(to: ProbeMapBinding.self, capacity: 2)
+    bindings.initialize(to: ProbeMapBinding(map: .elements(elements), lock: UnsafePointer(locks)))
+    (bindings + 1).initialize(
+      to: ProbeMapBinding(map: .elements(localElements), lock: UnsafePointer(locks + 1)))
     setPolicy(17)
+    var cpu: UInt64 = 0
+    while cpu < kernelCpus {
+      setLocalPolicy(1, cpu: cpu)
+      cpu &+= 1
+    }
+    // CPU zero and CPU one start with different bytes so a hit can prove that
+    // the helper selected its own copy rather than any shared or first copy.
+    setLocalPolicy(0, cpu: 0)
   }
 
   var bound: UnsafeBufferPointer<ProbeMapBinding> {
-    UnsafeBufferPointer(start: bindings, count: 1)
+    UnsafeBufferPointer(start: bindings, count: 2)
   }
 
-  var guardsIntact: Bool { guardIntact(policyBytes) }
+  var guardsIntact: Bool { guardIntact(policyBytes) && guardIntact(localBytes) }
 
   func policy() -> UInt64 {
     policyBytes.loadUnaligned(fromByteOffset: 8, as: UInt64.self)
@@ -256,6 +279,19 @@ private struct FilterPolicyMaps {
 
   func setPolicy(_ value: UInt64) {
     policyBytes.baseAddress?.storeBytes(of: value, toByteOffset: 8, as: UInt64.self)
+  }
+
+  private func localElementOffset(cpu: UInt64) -> Int {
+    Int((cpu &* filterLocalShape.capacity &+ 1) &* filterLocalShape.elementSize)
+  }
+
+  func localPolicy(cpu: UInt64) -> UInt64 {
+    localBytes.loadUnaligned(fromByteOffset: localElementOffset(cpu: cpu), as: UInt64.self)
+  }
+
+  func setLocalPolicy(_ value: UInt64, cpu: UInt64) {
+    localBytes.baseAddress?.storeBytes(
+      of: value, toByteOffset: localElementOffset(cpu: cpu), as: UInt64.self)
   }
 }
 
@@ -265,39 +301,59 @@ private let endpointPolicyKey: UInt64 = 77
 private let endpointPolicyHashKey0: UInt64 = 0x703d_2f1e_4b5a_6978
 private let endpointPolicyHashKey1: UInt64 = 0x8796_a5b4_c3d2_e1f0
 
-/// The hash lookup table `probes/deliver.swift` declares. The endpoint
-/// service owns key 77; the probe reads it, and only owner-side operations
-/// outside a hit change it.
+private let endpointLocalShape = ProbeMapShape(kind: .perCpu, capacity: 4, elementSize: 8)
+
+/// The lookup table and per-CPU array `probes/deliver.swift` declares. The
+/// endpoint service owns hash key 77 and each CPU's delivery byte; the probe
+/// reads them, and only owner-side operations outside a hit change them.
 private struct EndpointPolicyMaps {
   let policyBytes: UnsafeMutableRawBufferPointer
+  let localBytes: UnsafeMutableRawBufferPointer
   let table: UnsafeMutablePointer<ProbeHashMap>
   let bindings: UnsafeMutablePointer<ProbeMapBinding>
 
   init?(_ blocks: inout Blocks) {
-    guard let plan = ProbeMapBackingPlan(shape: endpointPolicyShape, cpus: 1, byteQuota: 1 << 20)
+    guard let plan = ProbeMapBackingPlan(shape: endpointPolicyShape, cpus: 1, byteQuota: 1 << 20),
+      let localPlan = ProbeMapBackingPlan(
+        shape: endpointLocalShape, cpus: kernelCpus, byteQuota: 1 << 20)
     else { return nil }
     policyBytes = blocks.guarded(Int(plan.bytes))
+    localBytes = blocks.guarded(Int(localPlan.bytes))
     guard
       let policyTable = ProbeHashMap(
-        capacity: endpointPolicyShape.capacity, byteQuota: plan.bytes, slots: policyBytes)
+        capacity: endpointPolicyShape.capacity, byteQuota: plan.bytes, slots: policyBytes),
+      let localMap = ProbeElementMap(
+        shape: endpointLocalShape, cpus: kernelCpus, byteQuota: localPlan.bytes, slots: localBytes)
     else { return nil }
     table = blocks.place(policyTable)
-    let lock = blocks.place(ProbeMapLock())
+    let localElements = blocks.place(localMap)
+    let locks = blocks.take(
+      2 &* MemoryLayout<ProbeMapLock>.stride, alignment: MemoryLayout<ProbeMapLock>.alignment
+    ).baseAddress!.bindMemory(to: ProbeMapLock.self, capacity: 2)
+    locks.initialize(to: ProbeMapLock())
+    (locks + 1).initialize(to: ProbeMapLock())
     bindings = blocks.take(
-      MemoryLayout<ProbeMapBinding>.stride, alignment: MemoryLayout<ProbeMapBinding>.alignment
-    ).baseAddress!.bindMemory(to: ProbeMapBinding.self, capacity: 1)
+      2 &* MemoryLayout<ProbeMapBinding>.stride, alignment: MemoryLayout<ProbeMapBinding>.alignment
+    ).baseAddress!.bindMemory(to: ProbeMapBinding.self, capacity: 2)
     bindings.initialize(
       to: ProbeMapBinding(
         map: .hash(table, key: (endpointPolicyHashKey0, endpointPolicyHashKey1)),
-        lock: UnsafePointer(lock)))
+        lock: UnsafePointer(locks)))
+    (bindings + 1).initialize(
+      to: ProbeMapBinding(map: .elements(localElements), lock: UnsafePointer(locks + 1)))
+    var cpu: UInt64 = 0
+    while cpu < kernelCpus {
+      setLocalPolicy(1, cpu: cpu)
+      cpu &+= 1
+    }
     guard setBlocked(false) else { return nil }
   }
 
   var bound: UnsafeBufferPointer<ProbeMapBinding> {
-    UnsafeBufferPointer(start: bindings, count: 1)
+    UnsafeBufferPointer(start: bindings, count: 2)
   }
 
-  var guardsIntact: Bool { guardIntact(policyBytes) }
+  var guardsIntact: Bool { guardIntact(policyBytes) && guardIntact(localBytes) }
 
   func setBlocked(_ blocked: Bool) -> Bool {
     let reply = table.pointee.operate(
@@ -313,6 +369,19 @@ private struct EndpointPolicyMaps {
       hash: probeKeyedHash(endpointPolicyKey, key: (endpointPolicyHashKey0, endpointPolicyHashKey1)),
       operation: .lookup
     ).value
+  }
+
+  private func localElementOffset(cpu: UInt64) -> Int {
+    Int((cpu &* endpointLocalShape.capacity &+ 1) &* endpointLocalShape.elementSize)
+  }
+
+  func localPolicy(cpu: UInt64) -> UInt64 {
+    localBytes.loadUnaligned(fromByteOffset: localElementOffset(cpu: cpu), as: UInt64.self)
+  }
+
+  func setLocalPolicy(_ value: UInt64, cpu: UInt64) {
+    localBytes.baseAddress?.storeBytes(
+      of: value, toByteOffset: localElementOffset(cpu: cpu), as: UInt64.self)
   }
 }
 
@@ -1081,7 +1150,7 @@ private func helperIsolation(_ checks: inout Observations) {
   func verdict(
     direction: ProbePacketDirection = .ingress, version: UInt8 = 4, proto: UInt8 = 6,
     port: UInt16 = 443, length: UInt64 = 40, flow: UInt64 = 0x12_3456, owned: Bool = false,
-    image: UInt64? = nil
+    cpu: UInt64 = 1, image: UInt64? = nil
   ) -> UInt64 {
     packet.pointee.bytes = .init(repeating: 0)
     packet.pointee.bytes[0] = version << 4 | 5
@@ -1094,12 +1163,12 @@ private func helperIsolation(_ checks: inout Observations) {
       flow: flow)
     if owned {
       return hit(
-        image ?? filtering, cpu: 1, context,
+        image ?? filtering, cpu: cpu, context,
         packet: ProbePacket(owner: UnsafeRawPointer(packet), reader: readOwnedPacket))
     }
     return withUnsafeBytes(of: &packet.pointee.bytes) { bytes in
       hit(
-        image ?? filtering, cpu: 1, context,
+        image ?? filtering, cpu: cpu, context,
         packet: ProbePacket(bytes: UnsafeRawBufferPointer(rebasing: bytes[0..<Int(length)])))
     }
   }
@@ -1113,6 +1182,47 @@ private func helperIsolation(_ checks: inout Observations) {
     verdict(direction: .egress, proto: 17) == pass && verdict(flow: 0xabcd_0007)
       == ProbeNativeVerdict.encode(.mark(7)),
     "the compiled filter's verdict follows its hook's context lanes")
+  // The filter's second declared array is per CPU. CPU zero and one differ
+  // before the first hit, so identical packets can only answer differently
+  // when the helper selects the copy of the CPU the hit runs on.
+  checks.expect(
+    policy.localPolicy(cpu: 0) == 0 && policy.localPolicy(cpu: 1) == 1
+      && verdict(proto: 17, port: 80, cpu: 1) == drop
+      && verdict(proto: 17, port: 80, cpu: 0) == pass,
+    "the compiled filter reads the per-CPU lookup copy of the CPU it runs on")
+  // Rewriting the owner state then makes every kernel CPU the disabled one in
+  // turn. A hit on that CPU passes the otherwise dropped packet while a hit
+  // on an enabled CPU still drops it, so no shared, first or truncated copy
+  // can satisfy the check.
+  var everyCpuCopyExact = true
+  var selected: UInt64 = 0
+  var cpu: UInt64 = 0
+  while selected < kernelCpus {
+    cpu = 0
+    while cpu < kernelCpus {
+      policy.setLocalPolicy(1, cpu: cpu)
+      cpu &+= 1
+    }
+    policy.setLocalPolicy(0, cpu: selected)
+    let other: UInt64 = selected == 0 ? 1 : 0
+    if policy.localPolicy(cpu: selected) != 0 || policy.localPolicy(cpu: other) != 1
+      || verdict(proto: 17, port: 80, cpu: selected) != pass
+      || verdict(proto: 17, port: 80, cpu: other) != drop
+    {
+      everyCpuCopyExact = false
+    }
+    selected &+= 1
+  }
+  cpu = 0
+  while cpu < kernelCpus {
+    policy.setLocalPolicy(1, cpu: cpu)
+    cpu &+= 1
+  }
+  policy.setLocalPolicy(0, cpu: 0)
+  checks.expect(
+    everyCpuCopyExact && verdict(proto: 17, port: 80, cpu: 1) == drop
+      && verdict(proto: 17, port: 80, cpu: 0) == pass,
+    "the compiled filter reads current bytes of each hit CPU's own lookup copy")
   // The filter's declared array is live owner-filled lookup state. Rewriting
   // its filtered protocol changes later native hits exactly, with no probe
   // store or mutation helper involved.
@@ -1812,6 +1922,49 @@ private func endpointHook(_ checks: inout Observations) {
   checks.expect(
     point.pointee.failureCount == 0,
     "a lookup-driven endpoint drop is a verdict, not a probe failure")
+
+  // The endpoint filter's second lookup map is per CPU. After the matrix,
+  // which ran with delivery enabled everywhere, identical packets distinguish
+  // CPU zero from CPU one only through the copy the hit's own CPU reads.
+  policy.setLocalPolicy(0, cpu: 0)
+  let initialLocalPolicyDistinct = policy.localPolicy(cpu: 0) == 0
+    && policy.localPolicy(cpu: 1) == 1
+  let cpu0Withheld = !delivers(point, endpoint: 7, bytes: 60, proto: 6, flow: 0, cpu: 0)
+  let cpu1Delivered = delivers(point, endpoint: 7, bytes: 60, proto: 6, flow: 0, cpu: 1)
+  // Rewriting the owner state then makes every kernel CPU the disabled one in
+  // turn. The packet is withheld exactly on that CPU and delivered on an
+  // enabled CPU, so no shared, first or truncated copy can satisfy the check.
+  var everyCpuCopyExact = true
+  var selected: UInt64 = 0
+  var cpu: UInt64 = 0
+  while selected < kernelCpus {
+    cpu = 0
+    while cpu < kernelCpus {
+      policy.setLocalPolicy(1, cpu: cpu)
+      cpu &+= 1
+    }
+    policy.setLocalPolicy(0, cpu: selected)
+    let other: UInt64 = selected == 0 ? 1 : 0
+    if policy.localPolicy(cpu: selected) != 0 || policy.localPolicy(cpu: other) != 1
+      || delivers(point, endpoint: 7, bytes: 60, proto: 6, flow: 0, cpu: selected)
+      || !delivers(point, endpoint: 7, bytes: 60, proto: 6, flow: 0, cpu: other)
+    {
+      everyCpuCopyExact = false
+    }
+    selected &+= 1
+  }
+  cpu = 0
+  while cpu < kernelCpus {
+    policy.setLocalPolicy(1, cpu: cpu)
+    cpu &+= 1
+  }
+  checks.expect(
+    initialLocalPolicyDistinct && cpu0Withheld && cpu1Delivered && everyCpuCopyExact
+      && delivers(point, endpoint: 7, bytes: 60, proto: 6, flow: 0, cpu: 1),
+    "the compiled endpoint filter reads current bytes of each hit CPU's own lookup copy")
+  checks.expect(
+    point.pointee.failureCount == 0,
+    "a per-CPU lookup-driven endpoint drop is a verdict, not a probe failure")
 
   // A hit that fails does not deliver.
   checks.expect(

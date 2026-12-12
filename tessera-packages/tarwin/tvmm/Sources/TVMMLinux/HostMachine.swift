@@ -638,6 +638,26 @@ struct HostMachineParts {
   let pciWindow: GuestAperture?
   let topology: MachineCpuTopology
   let power: TvmmX64PowerControl
+  /// Installation access for a live-migration destination. The devices and
+  /// RAM exist before the installer runs, but no vCPU does; the target
+  /// therefore accepts memory and device state immediately and retains CPU
+  /// records until machine startup validates and installs them. Nil means
+  /// the machine's migration backing view could not be constructed; ordinary
+  /// boot does not depend on that view, while migration installation is
+  /// impossible rather than merely degraded.
+  let migrationTarget: MigrationDestinationMachine?
+}
+
+/// How the machine starts after its installer returns.
+enum HostMachineStart {
+  /// An ordinary boot-image entry convention.
+  case boot(HostMachineEntry)
+  /// The installer accepted a complete live-migration machine image through
+  /// `HostMachineParts.migrationTarget` and observed its authenticated
+  /// ownership commit, normally by `waitForMachineStart`; vCPU state is
+  /// already in that target and is installed by the machine itself before
+  /// any vCPU runs.
+  case migrated
 }
 
 /// How the first vCPU enters the guest.
@@ -695,11 +715,12 @@ enum HostMachine {
   /// asks again.
   static let entropyQuota: UInt64 = 4096
 
-  /// Build the machine, have `install` put the boot image in its memory,
-  /// and run it on the calling thread until the machine ends.
+  /// Build the machine, have `install` either put a boot image in its memory
+  /// or accept a complete migration destination image, and run it on the
+  /// calling thread until the machine ends.
   static func run<Gate: TvmmHostGate>(
     _ configuration: HostMachineConfiguration, gate: Gate,
-    install: (HostMachineParts) -> Result<HostMachineEntry, LinuxGuestError>
+    install: (HostMachineParts) -> Result<HostMachineStart, LinuxGuestError>
   ) -> Result<TvmmMachineEnd, LinuxGuestError> {
     // RAM starts at zero and passes over the device window. Every vCPU has
     // an xAPIC identifier, which bounds their number.
@@ -1326,8 +1347,61 @@ enum HostMachine {
     }
     let tpm = TvmmTpmWindow(tpm: model)
 
-    // The boot image, unless the machine starts from a snapshot.
-    var boot: HostMachineEntry?
+    // The mutable backing objects whose bytes are part of this machine's
+    // migration image. They exist before the installer runs so a migration
+    // destination can accept storage while the machine is still stopped;
+    // when this machine later runs and becomes a migration source, exactly
+    // the same object set is also its source-side backing view.
+    var migrationStorageObjects: [any MigrationStorageBacking] = []
+    var migrationStorageFailure: LinuxGuestError?
+    for (index, disk) in disks.enumerated() where !disk.features.readOnly {
+      if let object = disk.migrationStorageObject(index: index) {
+        migrationStorageObjects.append(object)
+      } else {
+        migrationStorageFailure = .host
+        break
+      }
+    }
+    if migrationStorageFailure == nil, let persistent {
+      if let object = persistent.migrationStorageObject() {
+        migrationStorageObjects.append(object)
+      } else {
+        migrationStorageFailure = .persistentMemory
+      }
+    }
+    var migrationStorage: HostMigrationStorageSet?
+    if migrationStorageFailure == nil {
+      migrationStorage = HostMigrationStorageSet(objects: migrationStorageObjects)
+      if migrationStorage == nil { migrationStorageFailure = .host }
+    }
+
+    // One device-record installation path is shared by snapshot restore and
+    // live migration. The lane serializes access to the quiescent device
+    // models; migration additionally serializes its own endpoint input.
+    func installDeviceState(_ slot: Int, _ state: [UInt8]) -> Bool {
+      lane.serialized {
+        if slot == TvmmTpmWindow.snapshotDevice { return tpm.restoreStoppedState(state) }
+        if slot == TvmmX64Events.snapshotDevice {
+          return events.restoreStoppedState(state, processors: count)
+        }
+        return functions.first { $0.slot == slot }?.function.restoreStoppedState(state) ?? false
+      }
+    }
+
+    // Migration installation access for the installer. The closure offset is
+    // the contiguous RAM-image offset used by the migration wire, not the
+    // guest physical address after the device-window gap is inserted.
+    let migrationTarget = migrationStorage.flatMap { storage in
+      MigrationDestinationMachine(
+        shape: shape,
+        storage: storage,
+        writeMemory: { offset, bytes in ram.writeImage(offset: offset, bytes) },
+        installDevice: installDeviceState)
+    }
+
+    // The boot image, unless the machine starts from a snapshot or the
+    // installer accepts a complete live-migration destination image.
+    var start: HostMachineStart?
     var restored: [[UInt8]?] = [[UInt8]?](repeating: nil, count: count)
     if let restore = configuration.restore {
       let target = TvmmSnapshotTarget(
@@ -1337,15 +1411,7 @@ enum HostMachine {
           restored[index] = state
           return true
         },
-        applyDevice: { slot, state in
-          lane.serialized {
-            if slot == TvmmTpmWindow.snapshotDevice { return tpm.restoreStoppedState(state) }
-            if slot == TvmmX64Events.snapshotDevice {
-              return events.restoreStoppedState(state, processors: count)
-            }
-            return functions.first { $0.slot == slot }?.function.restoreStoppedState(state) ?? false
-          }
-        },
+        applyDevice: installDeviceState,
         applyDisk: { index, name in
           index < disks.count && disks[index].revert(from: restore.volume, name: name)
         },
@@ -1360,9 +1426,37 @@ enum HostMachine {
       }
     } else {
       switch install(HostMachineParts(
-        ram: ram, pciWindow: bridge.window, topology: topology, power: power)) {
+        ram: ram, pciWindow: bridge.window, topology: topology, power: power,
+        migrationTarget: migrationTarget)) {
       case .failure(let error): return .failure(error)
-      case .success(let entry): boot = entry
+      case .success(let machineStart): start = machineStart
+      }
+    }
+
+    var boot: HostMachineEntry?
+    var migratedStart = false
+    if let start {
+      switch start {
+      case .boot(let entry):
+        boot = entry
+      case .migrated:
+        migratedStart = true
+        // The installer may choose the migration spelling only after the exact
+        // machine image is complete. In particular, prepared/commit ownership
+        // evidence is control-plane evidence, not permission to omit one vCPU
+        // or required device record. Memory coverage itself is proved by the
+        // migration memory receiver before the installer returns this start.
+        // Most importantly, preparation alone is not execution ownership:
+        // the target must have observed the authenticated commit transition.
+        guard let migrationTarget, migrationTarget.installationComplete,
+          migrationTarget.ownershipIsCommitted
+        else {
+          return .failure(.migration)
+        }
+        for index in 0..<count {
+          guard let state = migrationTarget.cpuState(index) else { return .failure(.migration) }
+          restored[index] = state
+        }
       }
     }
 
@@ -1437,7 +1531,7 @@ enum HostMachine {
       guard prepared else { return .failure(.host) }
     } else {
       guard let state = restored[0], lane.serialized({ cpu.restoreStoppedState(state) }) else {
-        return .failure(.snapshot(.machine))
+        return .failure(migratedStart ? .migration : .snapshot(.machine))
       }
     }
     guard machine.attach(runtime) else { return .failure(.host) }
@@ -1452,7 +1546,7 @@ enum HostMachine {
       lane.wakeAll()
       return others.refused
     }
-    guard !refused else { return .failure(.snapshot(.machine)) }
+    guard !refused else { return .failure(migratedStart ? .migration : .snapshot(.machine)) }
     // The connections a restored guest had were to streams of the machine
     // the snapshot was taken of: it is told they are gone, now that its
     // processors have the state the interrupt is delivered into.
@@ -1474,6 +1568,12 @@ enum HostMachine {
       for handle in added.handles.reversed() { gate.close(handle: handle) }
     }
     if let control = configuration.control {
+      // A control object exposes migration source operations as part of its
+      // contract. Unlike an ordinary boot installer, it therefore cannot be
+      // attached without the exact backing-object view those operations use.
+      guard let migrationStorage else {
+        return .failure(migrationStorageFailure ?? .host)
+      }
       let hold = Shared(machine)
       // The snapshot the machine's dirty state is relative to.
       var last: UInt64 = 0
@@ -1612,24 +1712,6 @@ enum HostMachine {
         }
         return result ?? false
       }
-      // The mutable backing objects whose bytes are part of this stopped
-      // machine. Duplicated descriptors let migration I/O outlive the device
-      // objects' teardown ordering without changing their ownership.
-      var migrationStorageObjects: [any MigrationStorageBacking] = []
-      for (index, disk) in disks.enumerated() where !disk.features.readOnly {
-        guard let object = disk.migrationStorageObject(index: index) else {
-          return .failure(.host)
-        }
-        migrationStorageObjects.append(object)
-      }
-      if let persistent {
-        guard let object = persistent.migrationStorageObject() else {
-          return .failure(.persistentMemory)
-        }
-        migrationStorageObjects.append(object)
-      }
-      guard let migrationStorage = HostMigrationStorageSet(objects: migrationStorageObjects)
-      else { return .failure(.host) }
       control.attach(
         machine: machine, ram: ram, lane: lane, balloon: balloon, addCpu: addCpu,
         announceNetwork: announceNetwork, dirtySample: dirtySample,

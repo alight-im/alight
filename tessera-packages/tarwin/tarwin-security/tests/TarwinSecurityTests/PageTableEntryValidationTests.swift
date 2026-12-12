@@ -1824,6 +1824,59 @@ final class PageTableEntryValidationTests: XCTestCase {
         space: .kernel, role: .deviceMemory))
   }
 
+  func testAarch64SupervisorDeviceMemoryIsNeverABlock() throws {
+    let page: UInt64 = 0x4000_0000
+
+    // The exact small kernel register page remains valid: outer-shareable
+    // Device-nGnRE, privileged, never executable, one final-level page.
+    let kernelDevice = arm(address: page, shareability: 2) | (UInt64(1) << 2)
+    XCTAssertTrue(allowed(kernelDevice, .aarch64, space: .kernel, role: .deviceMemory))
+
+    // The kernel device constructor has no block form: registers are mapped
+    // exactly the frames a device owns, and a block would span frames
+    // outside that exact ownership. A privileged device-memory leaf at a
+    // block depth is foreign state even with the exact memory type and
+    // shareability, in both permission layouts.
+    let deviceBlock32MiB = arm(address: page, block: true, shareability: 2) | (UInt64(1) << 2)
+    XCTAssertFalse(
+      allowed(deviceBlock32MiB, .aarch64, depth: 1, space: .kernel, role: .deviceMemory))
+    let guarded = ProtectedPageTableFormat.aarch64(lpa2: false, permissionIndirection: true)
+    // The guarded-layout kernel read-write index is 12: UXN, PXN set with
+    // DBM and AP[1] clear, and no read-only marker in AP[2].
+    let piDevicePage = page | 3 | (UInt64(1) << 10) | (UInt64(2) << 8) | (UInt64(1) << 2)
+      | (UInt64(1) << 54) | (UInt64(1) << 53)
+    XCTAssertTrue(
+      allowed(piDevicePage, .aarch64, space: .kernel, role: .deviceMemory, format: guarded))
+    let piDeviceBlock = (piDevicePage & ~UInt64(2))
+    XCTAssertFalse(
+      allowed(piDeviceBlock, .aarch64, depth: 1, space: .kernel, role: .deviceMemory, format: guarded))
+
+    // The 64 GiB level-one block of the LPA2 format has the same rule.
+    let lpa2 = ProtectedPageTableFormat.aarch64(
+      lpa2: true, permissionIndirection: false, addressing: .architecturalMaximum)
+    let deviceBlock64GiB = arm52(address: UInt64(1) << 36, block: true) | (UInt64(1) << 2)
+    XCTAssertFalse(
+      allowed(
+        deviceBlock64GiB, .aarch64, depth: 2, space: .kernel, role: .deviceMemory,
+        format: lpa2))
+
+    // The refusal is specific to privileged device memory. Ordinary kernel
+    // data keeps its direct-map block forms at both depths, and user
+    // device-object memory keeps the block form of its memory-object cache
+    // policy vocabulary.
+    XCTAssertTrue(
+      allowed(
+        arm(address: page, block: true), .aarch64, depth: 1, space: .kernel, role: .kernelData))
+    XCTAssertTrue(
+      allowed(
+        arm52(address: UInt64(1) << 36, block: true), .aarch64, depth: 2, space: .kernel,
+        role: .kernelData, format: lpa2))
+    XCTAssertTrue(
+      allowed(
+        arm(address: page, block: true, userAccess: true) | (UInt64(1) << 2),
+        .aarch64, depth: 1, space: .user, role: .deviceMemory))
+  }
+
   func testAarch64TaggedMemoryBackingIsExactTagOwnership() {
     let page: UInt64 = 0x4000_0000
     func tagged(_ leaf: UInt64) -> UInt64 {

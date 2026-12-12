@@ -340,7 +340,7 @@ public enum ProbeVerifierFuzz: FuzzTarget {
     if entryOffset + 4 <= text.count && padSelector % 4 != 3 {
       let pads = Core.landingPads(architecture)
       text.replaceSubrange(entryOffset..<(entryOffset + 4), with: pads[Int(padSelector % 4) % pads.count])
-      padded = architecture == .x64 || entryOffset % 4 == 0
+      padded = Core.entryAlignmentValid(architecture, entryOffset)
     }
     let maps = (0..<Int(manifestMode % 3)).map { _ in MapDeclaration(kind: 1, capacity: 8, elementSize: 8) }
     var manifest = Core.soundManifest(architecture, hook: .sysEnter, maps: maps)
@@ -470,7 +470,8 @@ public enum ProbeVerifierFuzz: FuzzTarget {
       out.append([2, architecture, 3, 0, 0, 0, 2, 0])
       out.append([2, architecture, 5, 2, 1, 0, 0, 0])
       out.append([2, architecture, 3, 0, 3, 0, 0, 0])  // no landing pad
-      out.append([2, architecture, 3, 0x82, 0, 0, 0, 0])  // entry inside a word
+      out.append([2, architecture, 3, 0x82, 0, 0, 0, 0])  // even byte inside a word
+      out.append([2, architecture, 3, 0x83, 0, 0, 0, 0])  // odd byte inside a word
       out.append([2, architecture, 3, 0xff, 0, 0, 0, 0])  // entry past the text
       out.append([2, architecture, 0, 0, 0, 0, 0, 0])  // no text
       out.append([2, architecture, 3, 0, 0, 0xc0, 5, 0, 0])  // processor flags

@@ -89,6 +89,22 @@ final class UdpSegmentationTests: XCTestCase {
     }
   }
 
+  func testSingleShortTrainNeedsOnlyItsOwnWireExtent() throws {
+    // A payload smaller than one interior segment never instantiates the
+    // full-segment worst case. Exact memory is header plus that payload.
+    let payload = segmentationPayload(600)
+    let (outcome, segments, finalScratch) = writeSegmented(
+      payload: payload, path: segmentationPathV4(), segmentSize: 1000, scratchBytes: 628)
+    XCTAssertEqual(outcome, .written(segments: 1, finalBytes: 628))
+    XCTAssertEqual(segments.map(\.count), [628])
+    XCTAssertEqual(finalScratch, segments.last ?? [])
+    guard case .accepted(let udp) = decodeUdp(segments[0]) else {
+      return XCTFail("single short segment does not decode")
+    }
+    XCTAssertEqual(udp.length, payload.count)
+    XCTAssertEqual(Array(segments[0][udp.payload..<udp.payload + udp.length]), payload)
+  }
+
   func testShortScratchPublishesNoPartialTrain() {
     // One byte under the worst wire extent is an encoder refusal before
     // publication, never a partial train.

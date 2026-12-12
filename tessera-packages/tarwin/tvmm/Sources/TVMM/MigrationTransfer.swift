@@ -32,6 +32,14 @@ public struct MigrationSourceTransfer: Sendable {
   /// Contiguous initial-image pages whose memory frames were accepted.
   public private(set) var initialMemoryCopiedPages: UInt64 = 0
   public private(set) var memoryFinished = false
+  /// Whether an authenticated destination frontier proved that memory frames
+  /// this source had queued were not accepted before a connection ended.
+  /// Memory positions carry only a sequence frontier, not the page coverage of
+  /// the missing frames. The exact conservative repair is therefore one full
+  /// memory-image pass, emitted with contiguous sequences at the destination's
+  /// frontier before any newer dirty or terminal frame. Duplicated pages are
+  /// valid independent copies; omitting one uncertain page would not be.
+  public private(set) var memoryRepairPending = false
   public private(set) var precopyPasses: UInt64 = 0
   /// Cancellation is terminal for this transfer, not a pause: once it is
   /// observed no further migration frame may be emitted, because a caller
@@ -62,6 +70,114 @@ public struct MigrationSourceTransfer: Sendable {
       epoch: epoch, requiredDevices: requiredDevices, requiredCpus: UInt64(cpuCount))
   }
 
+  /// Reconcile local emission positions with the authenticated destination
+  /// frontier carried by a connect/reconnect positions record. State positions
+  /// are exact object ordinals, so their suffix can resume precisely. Memory
+  /// positions are only sequence ordinals: a rewind therefore queues the
+  /// conservative full-image repair described by `memoryRepairPending` rather
+  /// than guessing which pages occupied the missing sequences. The checkpoint
+  /// is rewound from captured to stopped only when that data evidence proves
+  /// its capture was never complete at the destination. Prepared or committed
+  /// ownership cannot validly coexist with such a rewind, because prepared is
+  /// itself proof that both data streams finished.
+  mutating func reconcilePositions(
+    memoryNextSequence: UInt64,
+    stateNextSequence: UInt64,
+    stateObjectCount: UInt64
+  ) -> Bool {
+    guard memoryNextSequence <= memorySequence,
+      stateNextSequence <= stateSequence,
+      stateNextSequence == stateObjectCount,
+      stateObjectCount <= UInt64(Int.max)
+    else { return false }
+    let objectCount = Int(stateObjectCount)
+    let deviceFrames = requiredDevices.nonzeroBitCount
+    let objectFrames = cpuCount + deviceFrames + 1
+    guard objectCount <= objectFrames, objectCount <= self.stateObjectCount
+    else { return false }
+
+    // Positions may still arrive while cancellation or abort is being
+    // resolved. Those terminal facts make data repair impossible, but they do
+    // not make the control record itself invalid.
+    if cancelled || checkpoint.phase == .aborted { return true }
+
+    let memoryRewound = memoryNextSequence < memorySequence
+    let stateRewound = stateNextSequence < stateSequence || objectCount < self.stateObjectCount
+    if memoryRewound || stateRewound {
+      switch checkpoint.phase {
+      case .prepared, .committed, .retired:
+        return false
+      case .running, .precopy, .stopped, .captured, .aborted:
+        break
+      }
+    }
+
+    if memoryRewound {
+      memorySequence = memoryNextSequence
+      memoryRepairPending = true
+      memoryFinished = false
+    }
+    if stateRewound {
+      stateSequence = stateNextSequence
+      self.stateObjectCount = objectCount
+      checkpoint.nextCpu = UInt64(min(objectCount, cpuCount))
+      var remainingDevices = requiredDevices
+      var acceptedDevices: UInt64 = 0
+      if objectCount > cpuCount {
+        for _ in 0..<min(objectCount - cpuCount, deviceFrames) {
+          let bit = remainingDevices.trailingZeroBitCount
+          acceptedDevices |= UInt64(1) << UInt64(bit)
+          remainingDevices &= remainingDevices - 1
+        }
+      }
+      checkpoint.savedDevices = acceptedDevices
+    }
+    if (memoryRewound || stateRewound), checkpoint.phase == .captured {
+      checkpoint.phase = .stopped
+    }
+    return true
+  }
+
+  /// Emit the conservative memory repair required after a positions rewind.
+  /// A partial repair is restarted from page zero on retry with the next
+  /// contiguous sequence. That duplicates frames already queued on the same
+  /// ordered connection, which memory receivers explicitly permit; restarting
+  /// is what avoids unbounded per-frame coverage history while preserving the
+  /// rule that no uncertain page is omitted.
+  private mutating func emitMemoryRepair(
+    read: (UInt64) -> [UInt8]?,
+    cancellation: () -> Bool,
+    emit: (MigrationFrame, [UInt8]) -> Bool
+  ) -> Bool {
+    guard memoryRepairPending else { return true }
+    guard !cancellation() else {
+      cancelled = true
+      return false
+    }
+    var cancelHit = false
+    defer { if cancelHit { cancelled = true } }
+    var accepted: UInt64 = 0
+    let emitted = emitMigrationMemoryFrames(
+      epoch: epoch,
+      firstSequence: memorySequence,
+      firstPage: 0,
+      pageCount: pageCount,
+      pageShift: pageShift,
+      read: read
+    ) { frame, wire in
+      if !cancelHit, cancellation() { cancelHit = true }
+      guard !cancelHit, emit(frame, wire) else { return false }
+      accepted += 1
+      return true
+    }
+    memorySequence += accepted
+    guard emitted else { return false }
+    memoryRepairPending = false
+    initialMemoryCopied = true
+    initialMemoryCopiedPages = pageCount
+    return true
+  }
+
   /// Start the transfer and emit the complete initial memory image. The guest
   /// is still running; this is not the terminal memory image and no finish
   /// frame is emitted. If emission is interrupted, already accepted frames
@@ -77,6 +193,10 @@ public struct MigrationSourceTransfer: Sendable {
     emit: (MigrationFrame, [UInt8]) -> Bool
   ) -> Bool {
     guard !cancelled else { return false }
+    if memoryRepairPending {
+      guard checkpoint.phase == .precopy || checkpoint.phase == .stopped else { return false }
+      return emitMemoryRepair(read: read, cancellation: cancellation, emit: emit)
+    }
     let phaseCanBegin = checkpoint.phase == .running
       || (checkpoint.phase == .precopy && !initialMemoryCopied)
     let remainingPages = pageCount - initialMemoryCopiedPages
@@ -133,6 +253,8 @@ public struct MigrationSourceTransfer: Sendable {
       cancelled = true
       return false
     }
+    guard emitMemoryRepair(read: read, cancellation: cancellation, emit: emit)
+    else { return false }
     var cancelHit = false
     defer { if cancelHit { cancelled = true } }
     var accepted: UInt64 = 0
@@ -207,23 +329,31 @@ public struct MigrationSourceTransfer: Sendable {
     }
 
     if !memoryFinished {
-      var acceptedMemory: UInt64 = 0
-      let dirtyEmitted = emitMigrationDirtyFrames(
-        epoch: epoch,
-        firstSequence: memorySequence,
-        words: dirtyWords,
-        firstPage: 0,
-        pageCount: pageCount,
-        pageShift: pageShift,
-        read: readMemory
-      ) { frame, wire in
-        if !memoryCancelHit, cancellation() { memoryCancelHit = true }
-        guard !memoryCancelHit, emitMemory(frame, wire) else { return false }
-        acceptedMemory += 1
-        return true
+      let repairWasPending = memoryRepairPending
+      if repairWasPending {
+        guard emitMemoryRepair(
+          read: readMemory, cancellation: cancellation, emit: emitMemory)
+        else { return false }
       }
-      memorySequence += acceptedMemory
-      guard dirtyEmitted else { return false }
+      if !repairWasPending {
+        var acceptedMemory: UInt64 = 0
+        let dirtyEmitted = emitMigrationDirtyFrames(
+          epoch: epoch,
+          firstSequence: memorySequence,
+          words: dirtyWords,
+          firstPage: 0,
+          pageCount: pageCount,
+          pageShift: pageShift,
+          read: readMemory
+        ) { frame, wire in
+          if !memoryCancelHit, cancellation() { memoryCancelHit = true }
+          guard !memoryCancelHit, emitMemory(frame, wire) else { return false }
+          acceptedMemory += 1
+          return true
+        }
+        memorySequence += acceptedMemory
+        guard dirtyEmitted else { return false }
+      }
       if !memoryCancelHit, cancellation() { memoryCancelHit = true }
       guard !memoryCancelHit else { return false }
       let finish = MigrationFrame(

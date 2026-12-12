@@ -783,6 +783,17 @@ public func acpiGPEEventProfile(
     let indexed = lookup.method(event: event.event, space: event.space)
   {
     total += Int(indexed.event)
+    let queueSlots = UnsafeMutableBufferPointer<AcpiRuntimeEventSlot>.allocate(capacity: 1)
+    defer { queueSlots.deallocate() }
+    queueSlots.initializeElement(at: 0, to: AcpiRuntimeEventSlot())
+    var queue = AcpiRuntimeEventQueue(slots: queueSlots)!
+    if case .queued(let consumption) = queue.enqueueGPE(
+      UInt16(indexed.event), space: indexed.space, methods: lookup),
+      let drained = acpiDrainRuntimeEvent(&acpi, queue: &queue)
+    {
+      total += consumption.trigger == .edge ? 1 : 2
+      total += drained.failure == nil ? 1 : 0
+    }
   }
 
   let wakeStorage = UnsafeMutableBufferPointer<AcpiGPEWakeMethod>.allocate(capacity: 8)
@@ -887,6 +898,28 @@ public func acpiGPIOEventDeviceProfile(
       let indexed = lookup.pin(controller: row.controller, pin: row.pin)
     {
       total += Int(indexed.pin)
+      let descriptorOrder = UnsafeMutableBufferPointer<Int32>.allocate(
+        capacity: counts.descriptorCount)
+      defer { descriptorOrder.deallocate() }
+      if case .success(let descriptorLookup) = AcpiGPIOEventDescriptorLookup.make(
+        rows: descriptorRows, count: counts.descriptorCount, order: descriptorOrder),
+        let descriptor = descriptorLookup.descriptor(
+          controller: indexed.controller, index: indexed.descriptorIndex)
+      {
+        total += Int(descriptor.index)
+        let queueSlots = UnsafeMutableBufferPointer<AcpiRuntimeEventSlot>.allocate(capacity: 1)
+        defer { queueSlots.deallocate() }
+        queueSlots.initializeElement(at: 0, to: AcpiRuntimeEventSlot())
+        var queue = AcpiRuntimeEventQueue(slots: queueSlots)!
+        if case .queued(let consumption) = queue.enqueueGPIOEvent(
+          controller: indexed.controller, pin: indexed.pin,
+          pins: lookup, descriptors: descriptorLookup),
+          let drained = acpiDrainRuntimeEvent(&acpi, queue: &queue)
+        {
+          total += consumption.trigger == .edge ? 1 : 2
+          total += drained.failure == nil ? 1 : 0
+        }
+      }
     }
   }
   return total
