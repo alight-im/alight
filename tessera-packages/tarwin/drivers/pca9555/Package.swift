@@ -22,6 +22,7 @@ let package = Package(
     .target(
       name: "PCA9555Simulation",
       dependencies: [
+        "PCA9555GPIO",
         .product(name: "I2CBus", package: "i2c-hid"),
         .product(name: "TarwinDeviceKit", package: "tarwin-device"),
       ]),

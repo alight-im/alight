@@ -1,11 +1,21 @@
 # PCA9555 GPIO expander
 
-The driver of the NXP PCA9555: sixteen general-purpose lines in two ports
-of eight behind one I2C device address, the simplest of the I2C GPIO
-expanders that `drivers/gpio` leaves out of the direct-memory controllers.
-Firmware describes it as a child of its I2C controller with compatible
-`nxp,pca9555`; the manager scopes the bus endpoint to the expander's own
-address, so the driver never names one. It provides the `GPIO` family
+The driver of the NXP PCA9555 and its register-compatible family: sixteen
+general-purpose lines in two ports of eight behind one I2C device address,
+the simplest of the I2C GPIO expanders that `drivers/gpio` leaves out of
+the direct-memory controllers. `PCA9555Variant` is the family's register
+geometry as far as the driver serves it: the sixteen-line chips
+(`nxp,pca9555`, `nxp,pca9535`) carry their two ports in register pairs —
+input at 0/1, output at 2/3, polarity inversion at 4/5 and configuration
+at 6/7 — and the eight-line chips (`nxp,pca9554`, `nxp,pca9534`,
+`nxp,pca9538`) carry one port in the same order at registers 0 through 3.
+The geometries share the pin semantics, the power-on state and the
+change-only interrupt output; what differs is which command bytes exist,
+so a sample is one bus transaction on an eight-line chip and two on
+sixteen, and a line past the width does not exist. Firmware describes the
+chip as a child of its I2C controller with one of those compatibles; the
+manager scopes the bus endpoint to the expander's own address, so the
+driver never names one. It provides the `GPIO` family
 (DeviceKit.md 10.3): a device wired to one of its lines — a card-detect
 switch, a power key, a slow control line — uses it exactly as a line of a
 memory-mapped controller.
@@ -56,12 +66,16 @@ directions and levels, the write-before-direction ordering, edge and
 level triggers, masking, latching while masked, completion re-firing,
 stray and unclaimed interrupt accounting, INT clearing on service and on
 the pin's return, power loss and resume catch-up, removal, and
-constant-cost operation over a hundred interrupt rounds.
+constant-cost operation over a hundred interrupt rounds. `VariantTests`
+holds the eight-line geometry to the same model: the register map, the
+absent second port and its command bytes, one-transaction samples, exact
+startup and restore transaction counts, the interrupt machine unchanged,
+and which compatible strings match which geometry.
 
 ## Not here
 
-- The wider expander families (the PCA953x/PCAL variants with more or
-  fewer ports, drive strength and latch registers), whose registers
-  differ.
+- The wider expander families with more ports or further registers (the
+  PCAL variants' drive strength, pull and latch registers, the four-line
+  and interrupt-masked derivatives), whose registers differ.
 - A conformer of `PCA9555Environment`: the driver runtime that would
   supply it does not exist yet, as with the other GPIO controllers.

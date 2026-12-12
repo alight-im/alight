@@ -1158,3 +1158,198 @@ import Testing
     }
   }
 }
+
+@Test func fixedBitsetExactRunClaimsAndReleasesAcrossWords() {
+  var raw = [UInt64](repeating: 0, count: 4)
+  raw.withUnsafeMutableBufferPointer { words in
+    var bits = FixedBitset(words: words)
+    let capacity = bits.capacity
+    var exact = capacity == 256
+    exact = bits.countSet() == 0 && bits.countClear() == capacity && exact
+    exact = bits.firstClearRun(length: capacity) == 0 && exact
+    exact = bits.firstClearRun(length: capacity, alignment: 64) == 0 && exact
+    exact = bits.firstClearRun(length: capacity + 1) == nil && exact
+    exact = bits.firstClearRun(length: 0) == nil && exact
+    exact = bits.firstClearRun(length: 1, alignment: 0) == nil && exact
+    exact = bits.firstClearRun(length: 1, alignment: 3) == nil && exact
+
+    exact = !bits.claimRun(start: -1, length: 1) && exact
+    exact = !bits.claimRun(start: 0, length: 0) && exact
+    exact = !bits.claimRun(start: capacity - 1, length: 2) && exact
+    exact = !bits.clearRun(start: capacity, length: 1) && exact
+    exact = !bits.clearRun(start: 0, length: 0) && exact
+
+    // Bits three through 127 cross three leaf-word boundaries while ending
+    // exactly at the end of leaf one. The exact mask must not touch bit two
+    // or bit 128.
+    exact = bits.claimRun(start: 3, length: 125) && exact
+    exact = bits.countSet() == 125 && exact
+    exact = bits.contains(3) && bits.contains(64) && bits.contains(127) && exact
+    exact = !bits.contains(2) && !bits.contains(128) && exact
+    exact = bits.firstClearRun(length: 2) == 0 && exact
+
+    // A blocked exact claim is failure-atomic in this serialized bitmap:
+    // even its disjoint prefix must remain clear after refusal.
+    exact = !bits.claimRun(start: 2, length: 4) && exact
+    exact = !bits.contains(2) && exact
+    exact = bits.countSet() == 125 && exact
+
+    exact = bits.clearRun(start: 3, length: 125) && exact
+    exact = bits.countSet() == 0 && bits.countClear() == capacity && exact
+    exact = bits.firstClearRun(length: capacity) == 0 && exact
+
+    // A run ending at capacity is valid, including its exact full final
+    // leaf. Releasing the same geometry restores the tail exactly.
+    exact = bits.claimRun(start: 128, length: 128) && exact
+    exact = bits.countSet() == 128 && exact
+    exact = bits.firstClear() == 0 && exact
+    exact = bits.firstClearRun(length: 129) == nil && exact
+    exact = bits.clearRun(start: 128, length: 128) && exact
+    exact = bits.countSet() == 0 && exact
+    #expect(exact)
+  }
+}
+
+@Test func fixedBitsetAlignedFirstFitIsLowestFirst() {
+  var raw = [UInt64](repeating: 0, count: 5)
+  raw.withUnsafeMutableBufferPointer { words in
+    var bits = FixedBitset(words: words)
+    var exact = true
+    exact = bits.firstClearRun(length: 1, alignment: 512) == 0 && exact
+
+    // Leave clear fragments at bit 16 (length eight), bit 32 (length 31)
+    // and bit 64 onward. For length 32 and alignment 32 the middle fragment
+    // is too short after alignment, so the first valid candidate is 64.
+    exact = bits.claimRun(start: 0, length: 16) && exact
+    exact = bits.claimRun(start: 24, length: 8) && exact
+    exact = bits.claimRun(start: 63, length: 1) && exact
+    exact = bits.firstClearRun(length: 32, alignment: 32) == 64 && exact
+    exact = bits.firstClearRun(length: 8, alignment: 16) == 16 && exact
+    exact = bits.firstClearRun(length: 31, alignment: 32) == 32 && exact
+
+    exact = bits.claimFirstClearRun(length: 32, alignment: 32) == 64 && exact
+    exact = bits.contains(64) && bits.contains(95) && !bits.contains(96) && exact
+    exact = bits.firstClearRun(length: 32, alignment: 32) == 96 && exact
+
+    // Bit index zero remains aligned for a valid alignment wider than the
+    // bitmap; once that bit is occupied no second aligned position exists
+    // inside this capacity. Malformed power-of-two geometry is not valid.
+    exact = bits.firstClearRun(length: 1, alignment: 512) == nil && exact
+    exact = bits.firstClearRun(length: 1, alignment: 6) == nil && exact
+
+    // Claiming the first fragment moves the next scan to the middle
+    // fragment's aligned start; releasing the first fragment reopens exactly
+    // that position for the lowest-first scan.
+    exact = bits.claimFirstClearRun(length: 8, alignment: 16) == 16 && exact
+    exact = bits.firstClearRun(length: 8, alignment: 16) == 32 && exact
+    exact = bits.clearRun(start: 16, length: 8) && exact
+    exact = bits.firstClearRun(length: 8, alignment: 16) == 16 && exact
+    #expect(exact)
+  }
+}
+
+@Test func fixedBitsetRunOperationsMatchReferenceUnderChurn() {
+  let leafCount = 10
+  let capacity = leafCount * 64
+  var reference = [UInt64](repeating: 0, count: leafCount)
+  var raw = [UInt64](repeating: 0, count: leafCount)
+
+  func referenceContains(_ bit: Int) -> Bool {
+    reference[bit / 64] & (UInt64(1) << UInt64(bit & 63)) != 0
+  }
+  func referenceSet(_ bit: Int) {
+    reference[bit / 64] |= UInt64(1) << UInt64(bit & 63)
+  }
+  func referenceClear(_ bit: Int) {
+    reference[bit / 64] &= ~(UInt64(1) << UInt64(bit & 63))
+  }
+  func referenceClaim(start: Int, length: Int) -> Bool {
+    guard start >= 0, length > 0, length <= capacity - start else { return false }
+    for bit in start..<(start + length) where referenceContains(bit) { return false }
+    for bit in start..<(start + length) { referenceSet(bit) }
+    return true
+  }
+  func referenceClearRun(start: Int, length: Int) -> Bool {
+    guard start >= 0, length > 0, length <= capacity - start else { return false }
+    for bit in start..<(start + length) { referenceClear(bit) }
+    return true
+  }
+  func referenceFirst(length: Int, alignment: Int) -> Int? {
+    guard length > 0, length <= capacity, alignment > 0,
+      alignment & (alignment - 1) == 0
+    else { return nil }
+    var start = 0
+    while start <= capacity - length {
+      if start % alignment == 0 {
+        var clear = true
+        for bit in start..<(start + length) where referenceContains(bit) {
+          clear = false
+          break
+        }
+        if clear { return start }
+      }
+      start += 1
+    }
+    return nil
+  }
+  func referencePopulation() -> Int {
+    var total = 0
+    for word in reference { total += word.nonzeroBitCount }
+    return total
+  }
+
+  raw.withUnsafeMutableBufferPointer { words in
+    var bits = FixedBitset(words: words)
+    var exact = true
+    var state: UInt64 = 0x243f_6a88_85a3_08d3
+    func draw() -> UInt64 {
+      state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+      return state >> 11
+    }
+    for _ in 0..<2_000 {
+      let alignment = 1 << Int(draw() % 5)
+      switch draw() % 3 {
+      case 0:
+        let length = 1 + Int(draw() % 90)
+        let start = referenceFirst(length: length, alignment: alignment)
+        exact = bits.firstClearRun(length: length, alignment: alignment) == start && exact
+        if let start {
+          exact = bits.claimFirstClearRun(length: length, alignment: alignment) == start && exact
+          for bit in start..<(start + length) { referenceSet(bit) }
+        } else {
+          exact = bits.claimFirstClearRun(length: length, alignment: alignment) == nil && exact
+        }
+      case 1:
+        let start = Int(draw() % UInt64(capacity))
+        let length = 1 + Int(draw() % 70)
+        exact = bits.claimRun(start: start, length: length) == referenceClaim(start: start, length: length) && exact
+      default:
+        let start = Int(draw() % UInt64(capacity))
+        let length = 1 + Int(draw() % 70)
+        exact = bits.clearRun(start: start, length: length) == referenceClearRun(start: start, length: length) && exact
+      }
+      exact = bits.countSet() == referencePopulation() && exact
+      exact = bits.countClear() == capacity - referencePopulation() && exact
+      for bit in 0..<capacity {
+        exact = bits.contains(bit) == referenceContains(bit) && exact
+      }
+    }
+    #expect(exact)
+  }
+}
+
+@Test func fixedBitsetClearAllRestoresExactEmptiness() {
+  var raw = [UInt64](repeating: 0, count: 3)
+  raw.withUnsafeMutableBufferPointer { words in
+    var bits = FixedBitset(words: words)
+    var exact = bits.claimRun(start: 5, length: 120)
+    exact = bits.claimRun(start: 180, length: 12) && exact
+    exact = bits.countSet() == 132 && exact
+    bits.clearAll()
+    exact = bits.countSet() == 0 && exact
+    exact = bits.countClear() == bits.capacity && exact
+    exact = bits.firstSet() == nil && exact
+    exact = bits.firstClearRun(length: bits.capacity) == 0 && exact
+    #expect(exact)
+  }
+}

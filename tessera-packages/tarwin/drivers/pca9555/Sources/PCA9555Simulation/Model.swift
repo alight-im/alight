@@ -7,11 +7,15 @@
 // fails whole.
 
 import I2CBus
+import PCA9555GPIO
 import Synchronization
 import TarwinDeviceKit
 
 /// The simulated chip. Pins are numbered zero through fifteen as the
-/// driver numbers them; port zero is lines zero through seven.
+/// driver numbers them; port zero is lines zero through seven. An
+/// eight-line chip (the PCA9554/9534/9538 geometry) has only the first
+/// port: its command bytes stop at register 3, its input answer is one
+/// port and pins eight and up do not exist.
 public final class SimulatedPCA9555: I2CDeviceEndpoint, @unchecked Sendable {
   private struct State: Sendable {
     /// What drives each pin from the board's side. An input pin reads
@@ -35,17 +39,21 @@ public final class SimulatedPCA9555: I2CDeviceEndpoint, @unchecked Sendable {
     var transactions: UInt64 = 0
   }
   private let state = Mutex(State())
+  /// The chip geometry being simulated.
+  public let variant: PCA9555Variant
 
-  public init() {}
+  public init(variant: PCA9555Variant = .sixteen) {
+    self.variant = variant
+  }
 
   // MARK: The test's side
 
   public var findings: [String] { state.withLock { $0.findings } }
   public var transactions: UInt64 { state.withLock { $0.transactions } }
 
-  private static func inputLevels(_ state: State) -> UInt16 {
+  private static func inputLevels(_ state: State, lines: Int) -> UInt16 {
     var levels: UInt16 = 0
-    for line in 0..<16 {
+    for line in 0..<lines {
       let bit = UInt16(1) << UInt16(line)
       let port = line / 8
       let pin = UInt8(1) << UInt8(line % 8)
@@ -77,7 +85,7 @@ public final class SimulatedPCA9555: I2CDeviceEndpoint, @unchecked Sendable {
   public var interruptAsserted: Bool {
     state.withLock { state in
       guard state.powered, !state.removed else { return false }
-      let levels = Self.inputLevels(state)
+      let levels = Self.inputLevels(state, lines: variant.lineCount)
       let inputs = UInt16(state.configuration.0) | UInt16(state.configuration.1) << 8
       return (levels ^ state.reference) & inputs != 0
     }
@@ -114,7 +122,7 @@ public final class SimulatedPCA9555: I2CDeviceEndpoint, @unchecked Sendable {
       state.polarity = (0, 0)
       state.configuration = (0xff, 0xff)
       state.pendingCommand = nil
-      state.reference = Self.inputLevels(state)
+      state.reference = Self.inputLevels(state, lines: variant.lineCount)
     }
   }
 
@@ -125,6 +133,38 @@ public final class SimulatedPCA9555: I2CDeviceEndpoint, @unchecked Sendable {
   /// The chip is gone: transactions fail as the bus reports a device
   /// that does not answer.
   public func remove() { state.withLock { $0.removed = true } }
+
+  /// Which kind of register a command byte names on this chip. The
+  /// geometry decides: on an eight-line chip register 1 is the output
+  /// port, where a sixteen-line chip answers its second input port there.
+  private enum RegisterKind { case input, output, polarity, configuration }
+
+  private func registerKind(_ register: UInt8) -> RegisterKind {
+    if variant.inputRegister(0) == register
+      || (variant.portCount > 1 && variant.inputRegister(1) == register)
+    {
+      return .input
+    }
+    if variant.outputRegister(0) == register
+      || (variant.portCount > 1 && variant.outputRegister(1) == register)
+    {
+      return .output
+    }
+    if variant.polarityRegister(0) == register
+      || (variant.portCount > 1 && variant.polarityRegister(1) == register)
+    {
+      return .polarity
+    }
+    return .configuration
+  }
+
+  /// The port a command byte serves: on the sixteen-line geometry the
+  /// odd registers are port one; the eight-line geometry has only port
+  /// zero.
+  private func registerPort(_ register: UInt8) -> Int {
+    guard variant.portCount > 1 else { return 0 }
+    return register % 2
+  }
 
   // MARK: The driver's side
 
@@ -137,7 +177,8 @@ public final class SimulatedPCA9555: I2CDeviceEndpoint, @unchecked Sendable {
         state.findings.append("a transaction with no command byte")
         return .failure(.deviceNotResponding)
       }
-      guard write[0] <= 7 else {
+      let highest: UInt8 = variant.portCount > 1 ? 7 : 3
+      guard write[0] <= highest else {
         state.findings.append("command byte \(write[0]) names no register")
         return .failure(.deviceNotResponding)
       }
@@ -153,15 +194,15 @@ public final class SimulatedPCA9555: I2CDeviceEndpoint, @unchecked Sendable {
           state.findings.append("a write transaction that also reads")
         }
         let value = write[1]
-        let port = register % 2 == 0 ? 0 : 1
-        switch register {
-        case 0, 1:
+        let port = registerPort(register)
+        switch registerKind(register) {
+        case .input:
           state.findings.append("the input register is read-only and was written")
-        case 2, 3:
+        case .output:
           if port == 0 { state.output.0 = value } else { state.output.1 = value }
-        case 4, 5:
+        case .polarity:
           if port == 0 { state.polarity.0 = value } else { state.polarity.1 = value }
-        default:
+        case .configuration:
           if port == 0 { state.configuration.0 = value } else { state.configuration.1 = value }
         }
         return .success([])
@@ -170,24 +211,23 @@ public final class SimulatedPCA9555: I2CDeviceEndpoint, @unchecked Sendable {
         state.findings.append("read of \(readLength) bytes; a register is one")
         return .failure(.deviceNotResponding)
       }
-      let levels = Self.inputLevels(state)
+      let levels = Self.inputLevels(state, lines: variant.lineCount)
+      let port = registerPort(register)
       let byte: UInt8
-      switch register {
-      case 0:
-        byte = UInt8(truncatingIfNeeded: levels)
-      case 1:
-        byte = UInt8(truncatingIfNeeded: levels >> 8)
-      case 2: byte = state.output.0
-      case 3: byte = state.output.1
-      case 4: byte = state.polarity.0
-      case 5: byte = state.polarity.1
-      case 6: byte = state.configuration.0
-      default: byte = state.configuration.1
+      switch registerKind(register) {
+      case .input:
+        byte = UInt8(truncatingIfNeeded: levels >> UInt16(port * 8))
+      case .output:
+        byte = port == 0 ? state.output.0 : state.output.1
+      case .polarity:
+        byte = port == 0 ? state.polarity.0 : state.polarity.1
+      case .configuration:
+        byte = port == 0 ? state.configuration.0 : state.configuration.1
       }
       // Reading an input port is what clears its interrupt evidence.
-      if register <= 1 {
-        let current = Self.inputLevels(state)
-        if register == 0 {
+      if registerKind(register) == .input {
+        let current = Self.inputLevels(state, lines: variant.lineCount)
+        if port == 0 {
           state.reference = state.reference & 0xff00 | current & 0x00ff
         } else {
           state.reference = state.reference & 0x00ff | current & 0xff00

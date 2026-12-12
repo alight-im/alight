@@ -1,7 +1,10 @@
-// The NXP PCA9555: sixteen general-purpose lines in two ports of eight,
-// behind one I2C device address. The chip is the simplest of the I2C
-// expanders: eight byte registers and one open-drain interrupt output.
-// The input port registers are read-only answers, the output port
+// The NXP PCA9555 and its register-compatible family: general-purpose
+// lines in ports of eight behind one I2C device address. The chips are
+// the simplest of the I2C expanders: byte registers in the one order —
+// input, output, polarity inversion, configuration — and one open-drain
+// interrupt output. The sixteen-line PCA9555 and PCA9535 carry two ports
+// in register pairs; the eight-line PCA9554, PCA9534 and PCA9538 carry
+// one. The input port registers are read-only answers, the output port
 // registers drive the pins configured as outputs, the polarity-inversion
 // registers flip what an input reads as, and the configuration registers
 // choose input or output per pin. There is no per-pin interrupt enable
@@ -23,15 +26,76 @@ import GPIOBus
 import I2CBus
 import TarwinDeviceKit
 
-enum PCA9555Register {
-  static let input0: UInt8 = 0
-  static let input1: UInt8 = 1
-  static let output0: UInt8 = 2
-  static let output1: UInt8 = 3
-  static let polarity0: UInt8 = 4
-  static let polarity1: UInt8 = 5
-  static let configuration0: UInt8 = 6
-  static let configuration1: UInt8 = 7
+/// The register geometries of the PCA953x/PCA955x expander family as far
+/// as this driver serves them. The sixteen-line chips (PCA9555, PCA9535)
+/// carry two ports of eight in register pairs: input at 0/1, output at
+/// 2/3, polarity inversion at 4/5 and configuration at 6/7. The
+/// eight-line chips (PCA9554, PCA9534, PCA9538) carry one port of eight
+/// in the same order at registers 0 through 3. Both geometries have the
+/// same pin semantics, the same power-on state (all pins inputs, output
+/// latches high, no inversion) and the same change-only interrupt output
+/// with no per-pin enable and no edge selection; what differs is only
+/// which command bytes exist, so a transaction naming a register the
+/// chip does not have is never a guess the driver may make.
+public enum PCA9555Variant: Equatable, Sendable {
+  /// Sixteen lines in two ports: PCA9555 and PCA9535.
+  case sixteen
+  /// Eight lines in one port: PCA9554, PCA9534 and PCA9538.
+  case eight
+
+  public var lineCount: Int {
+    switch self {
+    case .sixteen: return 16
+    case .eight: return 8
+    }
+  }
+
+  public var portCount: Int {
+    switch self {
+    case .sixteen: return 2
+    case .eight: return 1
+    }
+  }
+
+  /// The command byte of `port`'s input register.
+  public func inputRegister(_ port: Int) -> UInt8 {
+    switch self {
+    case .sixteen: return UInt8(port)
+    case .eight: return 0
+    }
+  }
+
+  /// The command byte of `port`'s output register.
+  public func outputRegister(_ port: Int) -> UInt8 {
+    switch self {
+    case .sixteen: return UInt8(2 + port)
+    case .eight: return 1
+    }
+  }
+
+  /// The command byte of `port`'s polarity-inversion register.
+  public func polarityRegister(_ port: Int) -> UInt8 {
+    switch self {
+    case .sixteen: return UInt8(4 + port)
+    case .eight: return 2
+    }
+  }
+
+  /// The command byte of `port`'s configuration register.
+  public func configurationRegister(_ port: Int) -> UInt8 {
+    switch self {
+    case .sixteen: return UInt8(6 + port)
+    case .eight: return 3
+    }
+  }
+
+  /// The compatible strings firmware describes each chip with.
+  public var compatibleNames: [String] {
+    switch self {
+    case .sixteen: return ["nxp,pca9555", "nxp,pca9535"]
+    case .eight: return ["nxp,pca9554", "nxp,pca9534", "nxp,pca9538"]
+    }
+  }
 }
 
 /// A notification owed to the driver of a device on a line.
@@ -42,7 +106,8 @@ public struct PCA9555Notification: Equatable, Sendable {
 }
 
 public struct PCA9555Counters: Equatable, Sendable {
-  /// Input-port samples taken. Every sample is two bus transactions.
+  /// Input-port samples taken. A sample is one bus transaction per port
+  /// the chip has.
   public var samples: UInt64 = 0
   /// Notifications owed to lines' drivers.
   public var notifications: UInt64 = 0
@@ -55,7 +120,12 @@ public struct PCA9555Counters: Equatable, Sendable {
 }
 
 public struct PCA9555Lines: Sendable {
-  public static let lineCount = 16
+  /// The chip's register geometry: which command bytes exist and how
+  /// many lines the family implementation publishes.
+  public let variant: PCA9555Variant
+  /// The lines this chip has. Bit positions above this count never
+  /// exist in a sample, a direction or an output image.
+  public var lineCount: Int { variant.lineCount }
 
   struct Claim: Equatable, Sendable {
     let generation: UInt64
@@ -85,7 +155,7 @@ public struct PCA9555Lines: Sendable {
   private var directions: (UInt8, UInt8) = (0xff, 0xff)
   /// The last input sample, one bit per line, bit 0 line 0.
   private var snapshot: UInt16 = 0
-  private var claims = [Claim?](repeating: nil, count: PCA9555Lines.lineCount)
+  private var claims: [Claim?]
   private var generation: UInt64 = 0
   /// Notifications taken out of samples but not yet delivered by the bus.
   private var outbox: [PCA9555Notification] = []
@@ -95,14 +165,27 @@ public struct PCA9555Lines: Sendable {
   /// levels and inversion are taken as found: a line firmware drives may
   /// be holding something up, and inversion is the board's evidence, not
   /// the driver's. Nothing is written here.
-  public init(device: any I2CDeviceEndpoint, interrupts: Bool) throws(DriverError) {
+  public init(
+    device: any I2CDeviceEndpoint, interrupts: Bool, variant: PCA9555Variant = .sixteen
+  ) throws(DriverError) {
     self.device = device
     self.interrupts = interrupts
-    polarity = (try readRegister(PCA9555Register.polarity0), try readRegister(PCA9555Register.polarity1))
-    outputs = (try readRegister(PCA9555Register.output0), try readRegister(PCA9555Register.output1))
-    directions = (
-      try readRegister(PCA9555Register.configuration0),
-      try readRegister(PCA9555Register.configuration1))
+    self.variant = variant
+    claims = [Claim?](repeating: nil, count: variant.lineCount)
+    polarity = (try readRegister(variant.polarityRegister(0)), 0)
+    outputs = (try readRegister(variant.outputRegister(0)), 0)
+    directions = (try readRegister(variant.configurationRegister(0)), 0)
+    if variant.portCount > 1 {
+      polarity.1 = try readRegister(variant.polarityRegister(1))
+      outputs.1 = try readRegister(variant.outputRegister(1))
+      directions.1 = try readRegister(variant.configurationRegister(1))
+    } else {
+      // The absent port stays all-input with the power-on output latch,
+      // so the images' meaning is uniform whatever the geometry.
+      polarity.1 = 0
+      outputs.1 = 0xff
+      directions.1 = 0xff
+    }
     let sampled = try sample()
     snapshot = sampled
   }
@@ -133,7 +216,7 @@ public struct PCA9555Lines: Sendable {
   }
 
   private func bit(_ line: Int) throws(DriverError) -> (port: Int, pin: UInt8) {
-    guard line >= 0, line < Self.lineCount else {
+    guard line >= 0, line < lineCount else {
       throw .invalidRequest("controller has no line \(line)")
     }
     return (line / 8, 1 << UInt8(line % 8))
@@ -144,12 +227,15 @@ public struct PCA9555Lines: Sendable {
 
   // MARK: Sampling
 
-  /// Reads both input ports. This is the only input read anywhere in the
-  /// driver, so interrupt evidence is never cleared outside the diffing.
+  /// Reads the input ports the chip has — one transaction for an
+  /// eight-line chip, two for sixteen. This is the only input read
+  /// anywhere in the driver, so interrupt evidence is never cleared
+  /// outside the diffing.
   private mutating func sample() throws(DriverError) -> UInt16 {
     counters.samples &+= 1
-    let low = try readRegister(PCA9555Register.input0)
-    let high = try readRegister(PCA9555Register.input1)
+    let low = try readRegister(variant.inputRegister(0))
+    guard variant.portCount > 1 else { return UInt16(low) }
+    let high = try readRegister(variant.inputRegister(1))
     return UInt16(low) | UInt16(high) << 8
   }
 
@@ -171,7 +257,7 @@ public struct PCA9555Lines: Sendable {
     let changed = snapshot ^ fresh
     snapshot = fresh
     var anyClaimed = false
-    for line in 0..<Self.lineCount {
+    for line in 0..<lineCount {
       guard var claim = claims[line] else { continue }
       let bit = UInt16(1) << UInt16(line)
       let rose = changed & bit != 0 && fresh & bit != 0
@@ -216,8 +302,7 @@ public struct PCA9555Lines: Sendable {
     case .input:
       guard config & pin == 0 else { return }
       config |= pin
-      try writeRegister(
-        port == 0 ? PCA9555Register.configuration0 : PCA9555Register.configuration1, config)
+      try writeRegister(variant.configurationRegister(port), config)
     case .output(let high):
       guard claims[line] == nil else {
         throw .invalidRequest("line \(line) has an interrupt and stays an input")
@@ -226,13 +311,11 @@ public struct PCA9555Lines: Sendable {
       // the opposite level for the time between two transactions.
       var levels = output(port)
       levels = high ? levels | pin : levels & ~pin
-      try writeRegister(
-        port == 0 ? PCA9555Register.output0 : PCA9555Register.output1, levels)
+      try writeRegister(variant.outputRegister(port), levels)
       if port == 0 { outputs.0 = levels } else { outputs.1 = levels }
       guard config & pin != 0 else { return }
       config &= ~pin
-      try writeRegister(
-        port == 0 ? PCA9555Register.configuration0 : PCA9555Register.configuration1, config)
+      try writeRegister(variant.configurationRegister(port), config)
     }
     if port == 0 { directions.0 = config } else { directions.1 = config }
   }
@@ -251,7 +334,7 @@ public struct PCA9555Lines: Sendable {
     guard direction(port) & pin == 0 else { throw .invalidRequest("line \(line) is an input") }
     var levels = output(port)
     levels = high ? levels | pin : levels & ~pin
-    try writeRegister(port == 0 ? PCA9555Register.output0 : PCA9555Register.output1, levels)
+    try writeRegister(variant.outputRegister(port), levels)
     if port == 0 { outputs.0 = levels } else { outputs.1 = levels }
   }
 
@@ -273,7 +356,7 @@ public struct PCA9555Lines: Sendable {
   }
 
   private func claimed(_ line: Int, _ token: UInt64) throws(DriverError) -> Claim {
-    guard line >= 0, line < Self.lineCount, let claim = claims[line],
+    guard line >= 0, line < lineCount, let claim = claims[line],
       claim.generation == token
     else {
       throw .invalidRequest("line \(line)'s interrupt was released")
@@ -317,7 +400,7 @@ public struct PCA9555Lines: Sendable {
   }
 
   public mutating func release(line: Int) throws(DriverError) {
-    guard line >= 0, line < Self.lineCount else { return }
+    guard line >= 0, line < lineCount else { return }
     claims[line] = nil
   }
 
@@ -344,12 +427,14 @@ public struct PCA9555Lines: Sendable {
   /// then samples and diffs: lines whose evidence changed while the
   /// driver was away surface exactly as if the change had just happened.
   public mutating func restore() throws(DriverError) {
-    try writeRegister(PCA9555Register.polarity0, polarity.0)
-    try writeRegister(PCA9555Register.polarity1, polarity.1)
-    try writeRegister(PCA9555Register.output0, outputs.0)
-    try writeRegister(PCA9555Register.output1, outputs.1)
-    try writeRegister(PCA9555Register.configuration0, directions.0)
-    try writeRegister(PCA9555Register.configuration1, directions.1)
+    try writeRegister(variant.polarityRegister(0), polarity.0)
+    try writeRegister(variant.outputRegister(0), outputs.0)
+    try writeRegister(variant.configurationRegister(0), directions.0)
+    if variant.portCount > 1 {
+      try writeRegister(variant.polarityRegister(1), polarity.1)
+      try writeRegister(variant.outputRegister(1), outputs.1)
+      try writeRegister(variant.configurationRegister(1), directions.1)
+    }
     try serviceSample()
   }
 

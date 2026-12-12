@@ -41,7 +41,7 @@ public final class PCA9555Bus: GPIOController {
     self.environment = environment
   }
 
-  public var lineCount: Int { PCA9555Lines.lineCount }
+  public var lineCount: Int { state.withLock { $0.lines.lineCount } }
   public var counters: PCA9555Counters { state.withLock { $0.lines.counters } }
 
   /// Runs `body` on the controller when the chip may be transacted with,
@@ -172,9 +172,11 @@ public final class PCA9555Bus: GPIOController {
 }
 
 /// The driver of one expander's node. Firmware describes the chip as a
-/// child of its I2C controller (`compatible "nxp,pca9555"`, the address in
-/// `reg`); the manager scopes the bus endpoint to that address, and the
-/// driver takes its INT line from the GPIO controller firmware names.
+/// child of its I2C controller (one of the family's compatibles, the
+/// address in `reg`); the manager scopes the bus endpoint to that
+/// address, and the driver takes its INT line from the GPIO controller
+/// firmware names. The compatible names the chip's geometry exactly, so
+/// the lines serve only the registers the chip has.
 public final class PCA9555Driver: Driver {
   private struct Running: Sendable {
     let bus: PCA9555Bus
@@ -195,26 +197,46 @@ public final class PCA9555Driver: Driver {
 
   public static let deviceTreeCompatible = "nxp,pca9555"
 
+  /// The compatible strings of every chip geometry the driver serves:
+  /// the sixteen-line PCA9555 and PCA9535 and the eight-line PCA9554,
+  /// PCA9534 and PCA9538.
+  public static let compatibles: [String] =
+    PCA9555Variant.sixteen.compatibleNames + PCA9555Variant.eight.compatibleNames
+
   public static let manifestEntry = DriverManifestEntry(
     name: "PCA9555GPIO", executable: "PCA9555GPIO.Main",
-    matchDictionaries: [
-      MatchDictionary(
-        forms: [("dt.compatible", .scalar(.string(deviceTreeCompatible)))], score: 500)!
-    ],
+    matchDictionaries: compatibles.map {
+      MatchDictionary(forms: [("dt.compatible", .scalar(.string($0)))], score: 500)!
+    },
     familiesOffered: [GPIOFamily.familyName],
     familiesUsed: [I2CFamily.familyName, GPIOFamily.familyName],
     power: DriverPowerCapabilities(runtimeIdleMilliseconds: 0, wakeEvents: []))
 
-  static func matches(_ properties: [String: PropertyValue]) -> Bool {
+  /// The chip geometry firmware's compatible evidence names, or nil when
+  /// the node is none of the family's chips.
+  static func matchedVariant(_ properties: [String: PropertyValue]) -> PCA9555Variant? {
+    let names: [String]
     switch properties["dt.compatible"] {
-    case .string(let name)?: return name == deviceTreeCompatible
-    case .array(let values)?: return values.contains(.string(deviceTreeCompatible))
-    default: return false
+    case .string(let name)?: names = [name]
+    case .array(let values)?:
+      names = values.compactMap { value in
+        if case .string(let name) = value { return name }
+        return nil
+      }
+    default: return nil
     }
+    for variant in [PCA9555Variant.sixteen, .eight] {
+      if names.contains(where: { variant.compatibleNames.contains($0) }) { return variant }
+    }
+    return nil
+  }
+
+  static func matches(_ properties: [String: PropertyValue]) -> Bool {
+    matchedVariant(properties) != nil
   }
 
   public func probe(node: NodeInfo) async -> ProbeResult {
-    Self.matches(node.properties) ? .accept(0) : .decline("node is not a pca9555")
+    Self.matches(node.properties) ? .accept(0) : .decline("node is not a pca953x/955x expander")
   }
 
   public func start(
@@ -224,8 +246,8 @@ public final class PCA9555Driver: Driver {
       return .failure(.invalidRequest("driver is already started"))
     }
     let node = context.node()
-    guard Self.matches(node.properties) else {
-      return .failure(.unsupported("node is not a pca9555"))
+    guard let variant = Self.matchedVariant(node.properties) else {
+      return .failure(.unsupported("node is not a pca953x/955x expander"))
     }
     guard let slot = context.slot(), let own = NodeHandle(rawValue: node.id) else {
       return .failure(.invalidRequest("expander node has no device slot"))
@@ -275,7 +297,7 @@ public final class PCA9555Driver: Driver {
     }
     let lines: PCA9555Lines
     do throws(DriverError) {
-      lines = try PCA9555Lines(device: device, interrupts: source != nil)
+      lines = try PCA9555Lines(device: device, interrupts: source != nil, variant: variant)
     } catch {
       if let line { _ = line.releaseInterrupt() }
       return .failure(error)

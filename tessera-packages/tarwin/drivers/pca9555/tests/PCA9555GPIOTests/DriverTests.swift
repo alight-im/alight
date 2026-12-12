@@ -131,13 +131,17 @@ final class DriverTests: XCTestCase {
   }
 
   private struct Bench {
-    let chip = SimulatedPCA9555()
+    let chip: SimulatedPCA9555
     let parentLine = ParentLine()
     let environment = Environment()
     let manager: Manager
     let driver: PCA9555Driver
 
-    init(properties: [String: PropertyValue] = ["dt.compatible": .string("nxp,pca9555")]) {
+    init(
+      properties: [String: PropertyValue] = ["dt.compatible": .string("nxp,pca9555")],
+      chip: SimulatedPCA9555 = SimulatedPCA9555()
+    ) {
+      self.chip = chip
       driver = PCA9555Driver(environment: environment, port: 5, key: 6)
       manager = Manager(chip: chip, parentLine: parentLine, properties: properties)
     }
@@ -228,5 +232,41 @@ final class DriverTests: XCTestCase {
     // One release takes the line over before claiming, one gives it back
     // when registration fails.
     XCTAssertEqual(bench.parentLine.released, 2)
+  }
+}
+
+// MARK: - Eight-line geometry through the driver
+
+extension DriverTests {
+  /// A PCA9554 node starts exactly as the PCA9555's does, publishing
+  /// eight lines rather than sixteen.
+  func testEightLineStartPublishesEightLines() async {
+    let bench = Bench(
+      properties: ["dt.compatible": .string("nxp,pca9554")],
+      chip: SimulatedPCA9555(variant: .eight))
+    guard case .success = await bench.start() else { return XCTFail("did not start") }
+    XCTAssertEqual(bench.manager.registered?.family, GPIOFamily.familyName)
+    XCTAssertEqual(bench.manager.properties["gpio.lines"], .u64(8))
+    guard let bus = bench.manager.registered?.bus else { return XCTFail("no bus") }
+    XCTAssertEqual(bus.lineCount, 8)
+    // Line seven is served; line eight is not there.
+    switch bus.read(line: 7) {
+    case .success: break
+    case .failure(let error): XCTFail("\(error)")
+    }
+    switch bus.read(line: 8) {
+    case .failure(.invalidRequest): break
+    case let other: XCTFail("line 8: \(other)")
+    }
+    XCTAssertTrue(bench.chip.findings.isEmpty)
+  }
+
+  func testProbeAcceptsEveryCompatible() async {
+    for name in PCA9555Driver.compatibles {
+      let bench = Bench(properties: ["dt.compatible": .string(name)])
+      guard case .accept = await bench.driver.probe(node: bench.manager.node()) else {
+        return XCTFail("refused \(name)")
+      }
+    }
   }
 }
