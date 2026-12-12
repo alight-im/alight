@@ -1,12 +1,31 @@
 /// virtio-gpu device model (virtio 1.3 section 5.7), device ID 16. This is
-/// the exact 2D control/cursor queue profile: no virgl, context, blob,
-/// UUID, EDID or shared-memory feature is offered, so capsets are absent.
-/// Display-service backpressure is exact: a `.wait` answer commits nothing,
-/// and the chain head is retained inside the device with its immutable
-/// command snapshot until the identical retry commits, so no command ever
-/// half-commits and no younger chain on the queue passes it. Cursor commands
-/// use ordinary controller-owned 64×64 image resources and the same
-/// response/fence rules as control commands.
+/// the exact 2D control/cursor queue profile with optional per-scanout EDID
+/// display data: no virgl, context, blob, UUID or shared-memory feature is
+/// offered, so capsets are absent. Display-service backpressure is exact: a
+/// `.wait` answer commits nothing, and the chain head is retained inside the
+/// device with its immutable command snapshot until the identical retry
+/// commits, so no command ever half-commits and no younger chain on the
+/// queue passes it. Cursor commands use ordinary controller-owned 64×64
+/// image resources and the same response/fence rules as control commands.
+public enum VirtioGpuFeature {
+  /// VIRTIO_GPU_F_EDID: the device answers VIRTIO_GPU_CMD_GET_EDID with the
+  /// EDID blob of the scanout the request names.
+  public static let edid: UInt64 = 1 << 1
+}
+
+/// The wire commands and responses of the 2D control profile whose numeric
+/// values the model emits or recognizes. Only the commands this model
+/// implements are named; anything else is an unsupported operation.
+public enum VirtioGpuWire {
+  public static let commandGetEdid: UInt32 = 0x010a
+  public static let responseEdid: UInt32 = 0x1104
+  /// The fixed byte count of struct virtio_gpu_resp_edid: the 24-byte
+  /// response header, the size and padding words and the 1024-byte EDID
+  /// field. virtio defines the response as this whole structure, so the
+  /// device always publishes exactly this many bytes for an EDID answer.
+  public static let edidResponseBytes: UInt64 = 24 + 8 + 1024
+}
+
 public struct VirtioGpuRect: Equatable, Sendable {
   public var x: UInt32
   public var y: UInt32
@@ -26,11 +45,19 @@ public struct VirtioGpuScanout: Equatable, Sendable {
   public var height: UInt32
   /// The host display-service surface. It is never exposed on the virtio wire.
   public var surface: UInt64
+  /// The VESA EDID blob this scanout's display reports, empty when the
+  /// display carries no EDID data. virtio's response field holds at most
+  /// 1024 bytes. The scanout configuration of this model is fixed at
+  /// construction, so the blob is fixed with it; a composition whose host
+  /// display changes rebuilds the device generation exactly as it must for
+  /// a changed resolution.
+  public var edid: [UInt8]
 
-  public init(width: UInt32, height: UInt32, surface: UInt64) {
+  public init(width: UInt32, height: UInt32, surface: UInt64, edid: [UInt8] = []) {
     self.width = width
     self.height = height
     self.surface = surface
+    self.edid = edid
   }
 }
 
@@ -219,9 +246,12 @@ public struct VirtioGpuController: Equatable, Sendable {
   /// Execute one controlq command. Nil means the descriptor chain cannot
   /// even carry the fixed request/response headers and is a queue-shape
   /// violation. Otherwise malformed commands receive VIRTIO_GPU_RESP_ERR_*;
-  /// a fence is echoed only when its flag is exactly present.
+  /// a fence is echoed only when its flag is exactly present. GET_EDID is a
+  /// supported operation only when VIRTIO_GPU_F_EDID was negotiated; without
+  /// the feature it is an unrecognized command like any other.
   public mutating func control(
-    _ command: [UInt8], writableCapacity: UInt64, backend: any VirtioGpuBackend
+    _ command: [UInt8], writableCapacity: UInt64, backend: any VirtioGpuBackend,
+    edidNegotiated: Bool = false
   ) -> VirtioGpuControlOutcome? {
     if command.count < 24 || writableCapacity < 24 { return nil }
     if gpuWord32(command, 4) > 1 || gpuWord32(command, 16) != 0 {
@@ -245,6 +275,35 @@ public struct VirtioGpuController: Equatable, Sendable {
           output += bytesLE64(0)
         }
       }
+      return .reply(output)
+    }
+    if operation == VirtioGpuWire.commandGetEdid {
+      // GET_EDID is an architecturally assigned command number. A device
+      // that did not negotiate the feature does not implement it, so the
+      // answer is the same unrecognized-command error as any other
+      // unsupported operation rather than a resource error an accidental
+      // scanout-as-resource-id collision would invent.
+      if !edidNegotiated { return .reply(gpuReply(0x1200, command)) }
+      // struct virtio_gpu_get_edid is the header, a scanout number and a
+      // zero reserved word; struct virtio_gpu_resp_edid is fixed-width, so
+      // a chain whose writable side cannot hold the whole structure is a
+      // malformed request exactly as a short display-info answer is.
+      if command.count != 32 || gpuWord32(command, 28) != 0
+        || writableCapacity < VirtioGpuWire.edidResponseBytes
+      {
+        return .reply(gpuReply(0x1205, command))
+      }
+      let scanout = gpuWord32(command, 24)
+      if scanout >= UInt32(scanouts.count) { return .reply(gpuReply(0x1202, command)) }
+      // The device initializer refuses an oversized blob; a controller
+      // composed by hand cannot produce a wire-invalid response through one
+      // either, so the answer carries at most the structure's 1024 bytes.
+      let edid = Array(scanouts[Int(scanout)].edid.prefix(1024))
+      var output = gpuReply(VirtioGpuWire.responseEdid, command)
+      output += bytesLE32(UInt32(edid.count))
+      output += bytesLE32(0)
+      output += edid
+      output += [UInt8](repeating: 0, count: 1024 - edid.count)
       return .reply(output)
     }
     if command.count < 32 { return .reply(gpuReply(0x1205, command)) }
@@ -527,8 +586,12 @@ public struct VirtioGpuDevice: Equatable, Sendable {
   private var retainedControl: RetainedGpuCommand?
   private var retainedCursor: RetainedGpuCommand?
 
+  /// `edid: true` offers VIRTIO_GPU_F_EDID: the device answers GET_EDID
+  /// with each scanout's fixed blob. A scanout whose display carries no EDID
+  /// data answers an empty blob rather than an error, because virtio defines
+  /// no error for a display without EDID information.
   public init?(
-    memoryLimit: UInt64, maxImages: Int, scanouts: [VirtioGpuScanout],
+    memoryLimit: UInt64, maxImages: Int, scanouts: [VirtioGpuScanout], edid: Bool = false,
     commonFeatures: UInt64 = VirtioFeature.ringIndirectDescriptor | VirtioFeature.ringEventIndex
   ) {
     guard (1...16).contains(scanouts.count), (1...8192).contains(maxImages), memoryLimit != 0
@@ -536,11 +599,12 @@ public struct VirtioGpuDevice: Equatable, Sendable {
     var surfaces = Set<UInt64>()
     for scanout in scanouts {
       guard scanout.surface != 0, scanout.width != 0, scanout.height != 0,
-        scanout.width <= 16_384, scanout.height <= 16_384,
+        scanout.width <= 16_384, scanout.height <= 16_384, scanout.edid.count <= 1024,
         surfaces.insert(scanout.surface).inserted
       else { return nil }
     }
-    state = VirtioDeviceState(offeredFeatures: commonFeatures)
+    state = VirtioDeviceState(
+      offeredFeatures: commonFeatures | (edid ? VirtioGpuFeature.edid : 0))
     controlQueue = SplitVirtqueue()
     cursorQueue = SplitVirtqueue()
     packedControlQueue = PackedVirtqueue()
@@ -655,7 +719,8 @@ public struct VirtioGpuDevice: Equatable, Sendable {
         chain: chain, command: try gatherReadableBytes(chain, memory: memory))
     }
     guard let outcome = controller.control(
-      operation.command, writableCapacity: operation.writableBytes, backend: backend)
+      operation.command, writableCapacity: operation.writableBytes, backend: backend,
+      edidNegotiated: state.acceptedFeatures & VirtioGpuFeature.edid != 0)
     else { throw VirtioGpuError.controlShapeInvalid }
     switch outcome {
     case .wait:
@@ -749,7 +814,8 @@ public struct VirtioGpuDevice: Equatable, Sendable {
         chain: chain, command: try gatherReadableBytes(chain, memory: memory))
     }
     guard let outcome = controller.control(
-      operation.command, writableCapacity: operation.writableBytes, backend: backend)
+      operation.command, writableCapacity: operation.writableBytes, backend: backend,
+      edidNegotiated: state.acceptedFeatures & VirtioGpuFeature.edid != 0)
     else { throw VirtioGpuError.controlShapeInvalid }
     switch outcome {
     case .wait:

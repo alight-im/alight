@@ -207,12 +207,12 @@ and benchmarked flat beside a 4,096-page unrelated balloon population.
 
 Free-page hinting ownership (VIRTIO_BALLOON_F_FREE_PAGE_HINT, DV-074) is also
 in the ledger. A non-reserved `free_page_hint_cmd_id` starts exactly one
-round; the first committed page batch carries the four-byte little-endian
-command output, continuation batches carry input pages only because the
-active command already heads the stream, and completion emits a separate
-four-byte STOP output. Pages are validated before publication; while hinted
-they are withheld from guest reuse and from balloon/report overlap. Ownership
-and command-publication state roll back together if atomic queue publication
+round; the round-start command is its own four-byte little-endian output
+chain, every page batch is a separate writable-only chain because the two
+hint wire forms never mix, and completion emits STOP as another separate
+four-byte output chain. Pages are validated before publication; while hinted
+they are withheld from guest reuse and from balloon/report overlap. Command
+publication and page ownership roll back exactly if atomic queue publication
 fails. STOP invalidates the round without releasing memory; DONE releases all
 remaining hinted pages, in submission order, as uninitialized free memory. A
 memory manager under pressure may release one hinted page before DONE, but only
@@ -238,10 +238,24 @@ subset in stable order, ten-byte little-endian tag/value entries, atomic
 publication rollback, and mandatory replacement after the used buffer.
 
 Submissions translate into exact split-ring descriptor shapes in the same
-file: one device-readable PFN-array segment for inflate/deflate and
-statistics, output-command segments strictly before device-writable page
-segments for hinting, and one device-writable segment per pinned report or
-hint page. DMA pinning and queue ownership, the poison memory writes
-themselves and the memory manager's page selection remain integration
-obligations; no QTest or reset-interaction evidence is claimed for this
-ledger yet.
+file: device-readable segments forming a PFN byte array for inflate/deflate
+or a ten-byte-entry statistics stream, standalone four-byte output chains
+for hint commands, and page-granular writable-only chains for report and
+hint pages. `VirtioBalloonQueueOwner` carries queue ownership and DMA-pin
+retirement. Owners exist only for feature-negotiated queues, enforce those
+segment shapes, keep every publication under a unique nonzero pin-group
+cookie, match out-of-order completions exactly, poison the queue on unknown
+or repeated completion evidence, and release a pin group only after reset,
+IOTLB and ATC invalidation have drained. Publication helpers encode PFN
+arrays, statistics and hint commands inside the ledger's atomic boundary:
+inflate, deflate, reporting, hinting, hint completion and the statistics
+replacement stream all roll back without consuming ownership when ring
+publication refuses the batch.
+
+The memory manager's page selection, creation of the device-domain pins and
+the poison memory writes themselves remain integration obligations; no
+QTest evidence is claimed for this ledger yet. Device-reset reconciliation
+of unacknowledged ledger operations is also composition policy: the owner
+retains and retires the transport pins exactly, while the composition must
+decide from the device's reset contract whether those operations are
+replayed, acknowledged or discarded.

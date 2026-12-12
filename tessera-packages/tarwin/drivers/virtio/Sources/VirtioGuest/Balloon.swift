@@ -288,11 +288,11 @@ public struct VirtioBalloonPageReportSubmission: Equatable {
   }
 }
 
-/// One atomic free-page-hinting publication. Every command in
-/// `outputCommands` is a separate four-byte output buffer on the free-page
-/// queue, in array order and before every input page of this publication; the
-/// command identifier itself appears at most once in a round. The pages are
-/// individual scatter-gather input elements, as in page reporting.
+/// One atomic free-page-hinting publication. A command publication is one
+/// four-byte device-readable chain carrying exactly one command. A page
+/// publication is a separate writable-only chain whose pages are individual
+/// scatter-gather input elements, as in page reporting. The two wire forms
+/// never mix in one chain; queue order carries the command-then-pages stream.
 public struct VirtioBalloonHintSubmission: Equatable {
   public static let stopCommand = UInt32(0)
   public static let doneCommand = UInt32(1)
@@ -345,29 +345,19 @@ public extension VirtioBalloonHintSubmission {
     physicalAddresses.map { Segment(iova: $0, length: 4096, deviceWrites: true) }
   }
 
-  /// The exact descriptor order of one hint publication: every four-byte
-  /// command output first, then every hinted input page. `commandIOVAs` is
-  /// indexed exactly like `outputCommands`; each address names a pinned
-  /// four-byte output buffer the caller has filled with
-  /// `encodeCommand`. Command storage must not overlap another command or a
-  /// hinted page. Pages are already known aligned, distinct and non-overflowing
-  /// because only the ledger can construct this submission.
+  /// The exact descriptor shape of one hint publication. A command chain is
+  /// exactly one pinned four-byte output buffer encoded with
+  /// `encodeCommand`; a page chain is writable-only. Mixed or multi-command
+  /// chains are not the free-page queue's wire format.
   func segments(commandIOVAs: [UInt64]) -> [Segment]? {
-    guard commandIOVAs.count == outputCommands.count else { return nil }
-    var parts: [Segment] = []
-    parts.reserveCapacity(commandIOVAs.count + physicalAddresses.count)
-    for (index, iova) in commandIOVAs.enumerated() {
-      guard validArea(iova, 4, 1) else { return nil }
-      for earlier in commandIOVAs[..<index] {
-        guard distinctAreas(earlier, 4, iova, 4) else { return nil }
-      }
-      for page in physicalAddresses {
-        guard distinctAreas(iova, 4, page, 4096) else { return nil }
-      }
-      parts.append(Segment(iova: iova, length: 4, deviceWrites: false))
+    if outputCommands.isEmpty {
+      guard commandIOVAs.isEmpty, !physicalAddresses.isEmpty else { return nil }
+      return pageSegments()
     }
-    parts.append(contentsOf: pageSegments())
-    return parts
+    guard outputCommands.count == 1, physicalAddresses.isEmpty, commandIOVAs.count == 1,
+      let iova = commandIOVAs.first, validArea(iova, 4, 1)
+    else { return nil }
+    return [Segment(iova: iova, length: 4, deviceWrites: false)]
   }
 }
 
@@ -378,6 +368,380 @@ public extension VirtioBalloonStatisticsReporter {
   func outputSegment(iova: UInt64) -> Segment? {
     guard validArea(iova, UInt64(byteCount), 1), byteCount <= Int(UInt32.max) else { return nil }
     return Segment(iova: iova, length: UInt32(byteCount), deviceWrites: false)
+  }
+}
+
+/// One completion observed by a balloon queue owner. `cookie` is the exact
+/// caller-owned pin-group identity supplied at publication; `written` is the
+/// used-ring byte count after the split ring's writable-length validation.
+public struct VirtioBalloonQueueCompletion: Equatable, Sendable {
+  public let cookie: UInt64
+  public let written: UInt32
+
+  public init(cookie: UInt64, written: UInt32) {
+    self.cookie = cookie
+    self.written = written
+  }
+}
+
+/// Queue ownership and DMA-pin retirement for one traditional balloon
+/// virtqueue. The owner does not allocate or translate memory: the memory
+/// manager supplies already pinned device-domain storage and represents each
+/// publication's pin or pin group by one nonzero cookie. What this type owns
+/// is the part the memory manager cannot know — descriptor shape, live-cookie
+/// uniqueness, exact completion matching, reset retention and the rule that a
+/// pin is retired only after the device's translation evidence has drained.
+///
+/// Inflate and deflate queues carry device-readable byte streams whose total
+/// length is a whole number of PFN entries. Statistics carries the same
+/// direction in whole ten-byte entries. Reporting carries only page-aligned,
+/// page-multiple device-writable extents. Hinting has exactly two chain
+/// forms: a device-readable command chain totaling exactly four bytes or a
+/// writable-only page batch; they never mix. These are wire-shape rules, not
+/// trust in the device. Malformed completions poison the queue rather than
+/// releasing unrelated pins.
+public struct VirtioBalloonQueueOwner: ~Copyable {
+  private struct Outstanding: Equatable {
+    var cookie: UInt64
+    var result: UInt32?
+  }
+
+  public let queue: VirtioBalloonQueue
+  private var ring = SplitQueue()
+  private var outstanding: [Outstanding] = []
+  private var stopped = false
+  public private(set) var broken = false
+  public var consumed: UInt16 { ring.consumed }
+  public var livePinGroupCount: Int { outstanding.count }
+
+  /// Initialize the owner only when the negotiated feature word makes this
+  /// queue exist. A composition must not be able to publish memory ownership
+  /// on a queue the device never offered through negotiation.
+  public init?(queue: VirtioBalloonQueue, features: UInt64, count: Int) {
+    self.queue = queue
+    guard queue.exists(features: features), ring.initialize(count) else { return nil }
+  }
+
+  /// Whether segments have the exact wire shape of this queue. This validates
+  /// direction, element size, ordering and page-extent overlap. It does not
+  /// validate that the pins themselves exist: translation is the isolated DMA
+  /// domain's evidence, not virtio's.
+  public static func accepts(queue: VirtioBalloonQueue, segments: [Segment]) -> Bool {
+    switch queue {
+    case .inflate, .deflate:
+      guard !segments.isEmpty, segments.allSatisfy({ !$0.deviceWrites }) else { return false }
+      let bytes = segments.reduce(UInt64(0)) { $0 + UInt64($1.length) }
+      return bytes != 0 && bytes % 4 == 0
+    case .statistics:
+      guard !segments.isEmpty, segments.allSatisfy({ !$0.deviceWrites }) else { return false }
+      let bytes = segments.reduce(UInt64(0)) { $0 + UInt64($1.length) }
+      return bytes != 0 && bytes % 10 == 0
+    case .freePageReporting:
+      guard !segments.isEmpty else { return false }
+      return pageExtentsAreValid(segments) && pageExtentsDoNotOverlap(segments)
+    case .freePageHinting:
+      guard !segments.isEmpty else { return false }
+      if segments.allSatisfy({ !$0.deviceWrites }) {
+        return segments.reduce(UInt64(0)) { $0 + UInt64($1.length) } == 4
+      }
+      return pageExtentsAreValid(segments) && pageExtentsDoNotOverlap(segments)
+    }
+  }
+
+  /// Writable report and hint extents are page-aligned, nonzero multiples of
+  /// virtio's 4 KiB page and cannot overflow their IOVA domain.
+  private static func pageExtentsAreValid(_ segments: [Segment]) -> Bool {
+    segments.allSatisfy {
+      $0.deviceWrites && $0.length != 0 && $0.length % 4096 == 0
+        && validArea($0.iova, UInt64($0.length), 4096)
+    }
+  }
+
+  /// Page extents furthermore do not overlap. Because every extent is page
+  /// aligned and page granular, overlap necessarily names at least one page
+  /// twice in the same ownership transfer; such a chain cannot be a set of
+  /// distinct free pages however the device chooses to treat it.
+  private static func pageExtentsDoNotOverlap(_ segments: [Segment]) -> Bool {
+    let ordered = segments.sorted { $0.iova < $1.iova }
+    for index in 1..<ordered.count {
+      let before = ordered[index - 1]
+      if before.iova + UInt64(before.length) > ordered[index].iova { return false }
+    }
+    return true
+  }
+
+  /// Publish already pinned memory under one nonzero caller-owned cookie.
+  /// The same cookie names the whole pin group until `release`; reuse while
+  /// live is refused because completion evidence would no longer identify a
+  /// unique DMA grant. A ring refusal publishes nothing and leaves the
+  /// caller's pin ownership exactly where it was.
+  public mutating func submit(
+    cookie: UInt64, segments: [Segment],
+    descriptor: (Int, UInt64, UInt32, UInt16, UInt16) -> Void,
+    available: (Int, UInt16) -> Void, publish: (UInt16) -> Void
+  ) -> Bool {
+    guard !stopped, !broken, cookie != 0, outstanding.count < ring.size,
+      !outstanding.contains(where: { $0.cookie == cookie }),
+      Self.accepts(queue: queue, segments: segments),
+      ring.submit(cookie, segments, descriptor, available, publish)
+    else { return false }
+    outstanding.append(Outstanding(cookie: cookie, result: nil))
+    return true
+  }
+
+  private mutating func fail() {
+    broken = true
+    stopped = true
+    // Device misbehavior never makes a pin disappear. Uncompleted groups are
+    // made retireable through the same drain-first path as reset, while their
+    // exact cookies remain necessary for release.
+    for index in outstanding.indices where outstanding[index].result == nil {
+      outstanding[index].result = 0
+    }
+  }
+
+  /// Consume one used-ring entry. Entries complete live pin groups in any
+  /// order. An unknown or repeated cookie is malicious device evidence and
+  /// poisons the queue; even then every pin group remains explicitly
+  /// accounted for. Call repeatedly until nil to drain currently available
+  /// completions.
+  @discardableResult
+  public mutating func poll(
+    acquire: () -> UInt16, head: (Int) -> UInt32, written: (Int) -> UInt32
+  ) -> VirtioBalloonQueueCompletion? {
+    guard !stopped, !broken else { return nil }
+    switch ring.consume(acquire, head, written) {
+    case .empty:
+      return nil
+    case .broken:
+      fail()
+      return nil
+    case .completed(let buffer):
+      guard let index = outstanding.firstIndex(where: {
+        $0.cookie == buffer.cookie && $0.result == nil
+      }) else {
+        fail()
+        return nil
+      }
+      outstanding[index].result = buffer.written
+      return VirtioBalloonQueueCompletion(cookie: buffer.cookie, written: buffer.written)
+    }
+  }
+
+  /// Forget device queue ownership after reset. Recorded completions keep
+  /// their byte counts and uncompleted pin groups become releasable as
+  /// zero-length completions. This transport boundary deliberately does not
+  /// mutate the balloon ledger: whether the memory ownership operation must
+  /// be replayed, acknowledged or discarded is device-reset policy evidence
+  /// owned by the driver composition.
+  public mutating func stop() {
+    stopped = true
+    for index in outstanding.indices where outstanding[index].result == nil {
+      outstanding[index].result = 0
+    }
+  }
+
+  /// Retire one exact pin group after reset, IOTLB and ATC invalidation have
+  /// drained. A failed drain leaves the cookie live so retry cannot duplicate
+  /// the underlying pin; success returns the completion byte count and removes
+  /// only this group. The caller must not reuse or unpin the memory before
+  /// this method succeeds.
+  public mutating func release(cookie: UInt64, drain: () -> Bool) -> UInt32? {
+    guard let index = outstanding.firstIndex(where: { $0.cookie == cookie }),
+      let done = outstanding[index].result, drain()
+    else { return nil }
+    outstanding.remove(at: index)
+    return done
+  }
+}
+
+/// Validate, encode and atomically publish one inflate batch on its owner.
+/// `outputIOVA` names caller-pinned storage of at least four bytes per page.
+/// The ledger rolls back exactly when descriptor publication fails, so an
+/// unavailable ring never consumes memory ownership or the output pin.
+public func publishBalloonInflate(
+  ledger: inout VirtioBalloonLedger, queue: inout VirtioBalloonQueueOwner,
+  physicalAddresses: [UInt64], outputIOVA: UInt64,
+  writeByte: (Int, UInt8) -> Void,
+  descriptor: (Int, UInt64, UInt32, UInt16, UInt16) -> Void,
+  available: (Int, UInt16) -> Void, publish: (UInt16) -> Void
+) -> VirtioBalloonOperation? {
+  guard queue.queue == .inflate else { return nil }
+  return ledger.submitInflate(physicalAddresses: physicalAddresses) { submission in
+    guard let segment = submission.outputSegment(iova: outputIOVA),
+      VirtioBalloonLedger.encodePageFrames(
+        physicalAddresses: physicalAddresses, writeByte: writeByte) != nil
+    else { return false }
+    return queue.submit(
+      cookie: submission.operation.rawValue, segments: [segment],
+      descriptor: descriptor, available: available, publish: publish)
+  }
+}
+
+/// Validate, encode and atomically publish one deflate batch on its owner.
+public func publishBalloonDeflate(
+  ledger: inout VirtioBalloonLedger, queue: inout VirtioBalloonQueueOwner,
+  physicalAddresses: [UInt64], outputIOVA: UInt64,
+  writeByte: (Int, UInt8) -> Void,
+  descriptor: (Int, UInt64, UInt32, UInt16, UInt16) -> Void,
+  available: (Int, UInt16) -> Void, publish: (UInt16) -> Void
+) -> VirtioBalloonOperation? {
+  guard queue.queue == .deflate else { return nil }
+  return ledger.submitDeflate(physicalAddresses: physicalAddresses) { submission in
+    guard let segment = submission.outputSegment(iova: outputIOVA),
+      VirtioBalloonLedger.encodePageFrames(
+        physicalAddresses: physicalAddresses, writeByte: writeByte) != nil
+    else { return false }
+    return queue.submit(
+      cookie: submission.operation.rawValue, segments: [segment],
+      descriptor: descriptor, available: available, publish: publish)
+  }
+}
+
+/// Publish one free-page report on its owner. Page preparation runs inside
+/// the ledger's atomic boundary before queue submission; every page remains
+/// one pinned device-writable descriptor element and the operation cookie
+/// names the whole reporting pin group for drain-first retirement.
+public func publishBalloonPageReport(
+  ledger: inout VirtioBalloonLedger, queue: inout VirtioBalloonQueueOwner,
+  physicalAddresses: [UInt64], prepareForReport: ((UInt64) -> Bool)? = nil,
+  descriptor: (Int, UInt64, UInt32, UInt16, UInt16) -> Void,
+  available: (Int, UInt16) -> Void, publish: (UInt16) -> Void
+) -> VirtioBalloonOperation? {
+  guard queue.queue == .freePageReporting else { return nil }
+  return ledger.submitPageReport(
+    physicalAddresses: physicalAddresses, prepareForReport: prepareForReport
+  ) { submission in
+    queue.submit(
+      cookie: submission.operation.rawValue, segments: submission.pageSegments(),
+      descriptor: descriptor, available: available, publish: publish)
+  }
+}
+
+/// Encode and publish the active free-page-hinting command marker as its own
+/// chain. `commandIOVA` names pinned four-byte output storage and `cookie`
+/// names that pin for later drain-first retirement.
+public func beginBalloonFreePageHinting(
+  ledger: inout VirtioBalloonLedger, queue: inout VirtioBalloonQueueOwner,
+  commandIOVA: UInt64, cookie: UInt64,
+  writeByte: (Int, UInt8) -> Void,
+  descriptor: (Int, UInt64, UInt32, UInt16, UInt16) -> Void,
+  available: (Int, UInt16) -> Void, publish: (UInt16) -> Void
+) -> VirtioBalloonHintSubmission? {
+  guard queue.queue == .freePageHinting else { return nil }
+  return ledger.beginFreePageHinting { submission in
+    guard let command = submission.outputCommands.first, submission.outputCommands.count == 1,
+      let segments = submission.segments(commandIOVAs: [commandIOVA])
+    else { return false }
+    VirtioBalloonHintSubmission.encodeCommand(command, writeByte: writeByte)
+    return queue.submit(
+      cookie: cookie, segments: segments,
+      descriptor: descriptor, available: available, publish: publish)
+  }
+}
+
+/// Publish one writable-only batch of free-page hints. `cookie` names this
+/// batch's page pin group for later drain-first retirement; no command bytes
+/// ride with the pages because the queue's wire format keeps the two chain
+/// forms separate.
+public func publishBalloonFreePageHints(
+  ledger: inout VirtioBalloonLedger, queue: inout VirtioBalloonQueueOwner,
+  physicalAddresses: [UInt64], cookie: UInt64,
+  descriptor: (Int, UInt64, UInt32, UInt16, UInt16) -> Void,
+  available: (Int, UInt16) -> Void, publish: (UInt16) -> Void
+) -> VirtioBalloonHintSubmission? {
+  guard queue.queue == .freePageHinting else { return nil }
+  return ledger.submitFreePageHints(physicalAddresses: physicalAddresses) { submission in
+    queue.submit(
+      cookie: cookie, segments: submission.pageSegments(),
+      descriptor: descriptor, available: available, publish: publish)
+  }
+}
+
+/// Finish the active free-page-hinting round, encoding STOP as its own chain
+/// under the same pin-retirement discipline as the round-start marker.
+public func finishBalloonFreePageHinting(
+  ledger: inout VirtioBalloonLedger, queue: inout VirtioBalloonQueueOwner,
+  commandIOVA: UInt64, cookie: UInt64,
+  writeByte: (Int, UInt8) -> Void,
+  descriptor: (Int, UInt64, UInt32, UInt16, UInt16) -> Void,
+  available: (Int, UInt16) -> Void, publish: (UInt16) -> Void
+) -> VirtioBalloonHintSubmission? {
+  guard queue.queue == .freePageHinting else { return nil }
+  return ledger.finishFreePageHinting { submission in
+    guard let command = submission.outputCommands.first, submission.outputCommands.count == 1,
+      let segments = submission.segments(commandIOVAs: [commandIOVA])
+    else { return false }
+    VirtioBalloonHintSubmission.encodeCommand(command, writeByte: writeByte)
+    return queue.submit(
+      cookie: cookie, segments: segments,
+      descriptor: descriptor, available: available, publish: publish)
+  }
+}
+
+/// Publish the statistics reporter's one outstanding output buffer. `cookie`
+/// names that buffer's pin until its drain-first release; because the stream
+/// is serialized, a later replacement must use a distinct live cookie.
+public func publishBalloonStatistics(
+  reporter: inout VirtioBalloonStatisticsReporter, queue: inout VirtioBalloonQueueOwner,
+  outputIOVA: UInt64, cookie: UInt64,
+  writeByte: (Int, UInt8) -> Void,
+  descriptor: (Int, UInt64, UInt32, UInt16, UInt16) -> Void,
+  available: (Int, UInt16) -> Void, publish: (UInt16) -> Void
+) -> Bool {
+  guard queue.queue == .statistics else { return false }
+  return reporter.publish(writeByte: writeByte) { byteCount in
+    guard byteCount <= Int(UInt32.max), validArea(outputIOVA, UInt64(byteCount), 1)
+    else { return false }
+    return queue.submit(
+      cookie: cookie,
+      segments: [Segment(iova: outputIOVA, length: UInt32(byteCount), deviceWrites: false)],
+      descriptor: descriptor, available: available, publish: publish)
+  }
+}
+
+/// Acknowledge the consumed statistics buffer inside the reporter and
+/// atomically publish its replacement. The caller supplies replacement pin
+/// storage and must retire the consumed buffer through the queue owner's
+/// drain-first `release` independently; conflating those two pin lifetimes
+/// would either leak the old grant or reuse it before invalidation.
+public func republishBalloonStatistics(
+  reporter: inout VirtioBalloonStatisticsReporter, queue: inout VirtioBalloonQueueOwner,
+  outputIOVA: UInt64, cookie: UInt64,
+  writeByte: (Int, UInt8) -> Void,
+  descriptor: (Int, UInt64, UInt32, UInt16, UInt16) -> Void,
+  available: (Int, UInt16) -> Void, publish: (UInt16) -> Void
+) -> Bool {
+  guard queue.queue == .statistics else { return false }
+  return reporter.acknowledgeAndRepublish(writeByte: writeByte) { byteCount in
+    guard byteCount <= Int(UInt32.max), validArea(outputIOVA, UInt64(byteCount), 1)
+    else { return false }
+    return queue.submit(
+      cookie: cookie,
+      segments: [Segment(iova: outputIOVA, length: UInt32(byteCount), deviceWrites: false)],
+      descriptor: descriptor, available: available, publish: publish)
+  }
+}
+
+/// Apply a completed inflate, deflate or reporting operation to the ledger.
+/// The cookie is the operation token published by the corresponding helper.
+/// Statistics and hinting completions carry no ledger acknowledgement: their
+/// ownership changed atomically at publication, while their pins remain live
+/// until queue-owner release.
+@discardableResult
+public func acknowledgeBalloonOperation(
+  ledger: inout VirtioBalloonLedger, queue: VirtioBalloonQueue, cookie: UInt64
+) -> Bool {
+  let operation = VirtioBalloonOperation(rawValue: cookie)
+  switch queue {
+  case .inflate:
+    return ledger.acknowledgeInflate(operation)
+  case .deflate:
+    return ledger.acknowledgeDeflate(operation)
+  case .freePageReporting:
+    return ledger.acknowledgePageReport(operation)
+  case .statistics, .freePageHinting:
+    return false
   }
 }
 
@@ -736,18 +1100,34 @@ public struct VirtioBalloonLedger {
     return .start(commandID)
   }
 
-  /// Publish one non-empty batch of pages for the active hint command. Pages
-  /// are validated before any state changes, withheld from guest use as soon as
-  /// publication commits, and never overlap balloon, reporting or other hinted
-  /// pages. The command identifier is emitted as a four-byte output buffer on
-  /// exactly the first committed batch of a round; following batches are input
-  /// only, matching the free-page queue's command-then-pages stream. If atomic
-  /// queue publication fails, ownership and the command-publication bit roll
-  /// back together.
+  /// Publish the active command identifier as its own four-byte output chain.
+  /// The free-page queue's wire format separates this command marker from
+  /// every writable-only page chain; queue order is what makes it precede the
+  /// round's pages. A failed atomic publication leaves the marker unpublished
+  /// and can be retried exactly.
+  public mutating func beginFreePageHinting(
+    publish: (VirtioBalloonHintSubmission) -> Bool
+  ) -> VirtioBalloonHintSubmission? {
+    guard freePageHinting, let command = activeHintCommand, !activeHintCommandPublished,
+      !activeHintRoundCompleted
+    else { return nil }
+    let submission = VirtioBalloonHintSubmission(outputCommands: [command], physicalAddresses: [])
+    guard publish(submission) else { return nil }
+    activeHintCommandPublished = true
+    return submission
+  }
+
+  /// Publish one non-empty writable-only batch of pages for the active hint
+  /// command. Pages are validated before any state changes, withheld from
+  /// guest use as soon as publication commits, and never overlap balloon,
+  /// reporting or other hinted pages. The command marker must already have
+  /// been published as its own chain; page chains carry no command bytes. If
+  /// atomic queue publication fails, ownership rolls back exactly.
   public mutating func submitFreePageHints(
     physicalAddresses: [UInt64], publish: (VirtioBalloonHintSubmission) -> Bool
   ) -> VirtioBalloonHintSubmission? {
-    guard freePageHinting, let command = activeHintCommand, !activeHintRoundCompleted,
+    guard freePageHinting, let command = activeHintCommand, activeHintCommandPublished,
+      !activeHintRoundCompleted,
       !physicalAddresses.isEmpty, UInt64(physicalAddresses.count) <= UInt64.max / 4096
     else { return nil }
     var seen = Set<UInt64>()
@@ -758,23 +1138,19 @@ public struct VirtioBalloonLedger {
       else { return nil }
     }
 
-    let outputCommands = activeHintCommandPublished ? [] : [command]
     let submission = VirtioBalloonHintSubmission(
-      outputCommands: outputCommands, physicalAddresses: physicalAddresses)
+      outputCommands: [], physicalAddresses: physicalAddresses)
     let pfns = physicalAddresses.map { $0 >> 12 }
     for pfn in pfns {
       pages[pfn] = .hinting(command)
       appendHintedPage(pfn)
     }
-    let commandWasPublished = activeHintCommandPublished
-    activeHintCommandPublished = true
 
     guard publish(submission) else {
       for pfn in pfns.reversed() {
         unlinkHintedPage(pfn)
         pages.removeValue(forKey: pfn)
       }
-      activeHintCommandPublished = commandWasPublished
       return nil
     }
     return submission
@@ -805,20 +1181,17 @@ public struct VirtioBalloonLedger {
   }
 
   /// Finish the active hint round because the memory manager has no more pages
-  /// to supply. Every output command is a separate four-byte buffer. If this
-  /// round never committed a page batch, its initial command identifier and
-  /// STOP are emitted together (still as separate output buffers); otherwise
-  /// only STOP is emitted. No page ownership changes here: STOP is completion
-  /// of supply, not reuse authority.
+  /// to supply. STOP is its own four-byte output chain, separate from the
+  /// round-start marker and from every hinted-page chain. No page ownership
+  /// changes here: STOP is completion of supply, not reuse authority.
   public mutating func finishFreePageHinting(
     publish: (VirtioBalloonHintSubmission) -> Bool
   ) -> VirtioBalloonHintSubmission? {
-    guard freePageHinting, let command = activeHintCommand, !activeHintRoundCompleted
+    guard freePageHinting, activeHintCommand != nil, activeHintCommandPublished,
+      !activeHintRoundCompleted
     else { return nil }
-    var outputCommands: [UInt32] = []
-    if !activeHintCommandPublished { outputCommands.append(command) }
-    outputCommands.append(VirtioBalloonHintSubmission.stopCommand)
-    let submission = VirtioBalloonHintSubmission(outputCommands: outputCommands, physicalAddresses: [])
+    let submission = VirtioBalloonHintSubmission(
+      outputCommands: [VirtioBalloonHintSubmission.stopCommand], physicalAddresses: [])
     guard publish(submission) else { return nil }
     activeHintRoundCompleted = true
     return submission

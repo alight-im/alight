@@ -2,6 +2,31 @@ import VirtioGuest
 import XCTest
 
 final class BalloonTests: XCTestCase {
+  private func makeOwner(
+    queue: VirtioBalloonQueue, features: UInt64, count: Int
+  ) -> VirtioBalloonQueueOwner {
+    VirtioBalloonQueueOwner(queue: queue, features: features, count: count)!
+  }
+
+  private func ownerExists(
+    queue: VirtioBalloonQueue, features: UInt64, count: Int
+  ) -> Bool {
+    if case .some = VirtioBalloonQueueOwner(queue: queue, features: features, count: count) {
+      return true
+    }
+    return false
+  }
+
+  private func postPFN(
+    owner: inout VirtioBalloonQueueOwner, cookie: UInt64, heads: inout [UInt64: UInt16]
+  ) -> Bool {
+    owner.submit(
+      cookie: cookie,
+      segments: [Segment(iova: 0x80_0000, length: 4, deviceWrites: false)],
+      descriptor: { _, _, _, _, _ in },
+      available: { _, head in heads[cookie] = head }, publish: { _ in })
+  }
+
   func testInflateDeflateOwnershipActualAndWireEncoding() {
     var ledger = VirtioBalloonLedger(mustTellHost: true)
     var bytes = [UInt8](repeating: 0, count: 8)
@@ -299,6 +324,17 @@ final class BalloonTests: XCTestCase {
     let high = UInt64(1) << 39
     XCTAssertEqual(ledger.updateFreePageHintCommand(2), .start(2))
     XCTAssertEqual(ledger.updateFreePageHintCommand(2), .some(.none))
+    XCTAssertNil(ledger.submitFreePageHints(physicalAddresses: [0x12_0000], publish: { _ in true }))
+    guard
+      let begin = ledger.beginFreePageHinting(publish: { submission in
+        XCTAssertEqual(submission.outputCommands, [2])
+        XCTAssertEqual(submission.outputByteCount, 4)
+        XCTAssertEqual(submission.inputByteCount, 0)
+        return true
+      })
+    else { return XCTFail("free-page hint command marker was rejected") }
+    XCTAssertEqual(begin.physicalAddresses, [])
+    XCTAssertNil(ledger.beginFreePageHinting(publish: { _ in true }))
 
     var encoded = [UInt8](repeating: 0, count: 4)
     VirtioBalloonHintSubmission.encodeCommand(0x0102_0304) { encoded[$0] = $1 }
@@ -308,8 +344,8 @@ final class BalloonTests: XCTestCase {
       let first = ledger.submitFreePageHints(
         physicalAddresses: [0x12_0000, high],
         publish: { submission in
-          XCTAssertEqual(submission.outputCommands, [2])
-          XCTAssertEqual(submission.outputByteCount, 4)
+          XCTAssertEqual(submission.outputCommands, [])
+          XCTAssertEqual(submission.outputByteCount, 0)
           XCTAssertEqual(submission.inputByteCount, 8192)
           return true
         })
@@ -342,6 +378,7 @@ final class BalloonTests: XCTestCase {
     XCTAssertEqual(ledger.updateFreePageHintCommand(2), .some(.none))
 
     XCTAssertEqual(ledger.updateFreePageHintCommand(3), .start(3))
+    XCTAssertNotNil(ledger.beginFreePageHinting(publish: { _ in true }))
     XCTAssertNotNil(ledger.submitFreePageHints(physicalAddresses: [0x14_0000], publish: { _ in true }))
     XCTAssertNotNil(ledger.finishFreePageHinting(publish: { _ in true }))
     XCTAssertEqual(ledger.updateFreePageHintCommand(0), .stop)
@@ -363,6 +400,9 @@ final class BalloonTests: XCTestCase {
       ledger.acknowledgeInflate(inflate)
     else { return XCTFail("inflate setup failed") }
     XCTAssertEqual(ledger.updateFreePageHintCommand(4), .start(4))
+    XCTAssertNil(ledger.beginFreePageHinting(publish: { _ in false }))
+    XCTAssertNil(ledger.submitFreePageHints(physicalAddresses: [0x16_0000], publish: { _ in true }))
+    XCTAssertNotNil(ledger.beginFreePageHinting(publish: { _ in true }))
 
     for addresses in [
       [UInt64](),
@@ -382,14 +422,14 @@ final class BalloonTests: XCTestCase {
     XCTAssertNil(ledger.updateFreePageHintCommand(5))
     XCTAssertNil(
       ledger.submitFreePageHints(physicalAddresses: [0x16_0000], publish: { submission in
-        XCTAssertEqual(submission.outputCommands, [4])
+        XCTAssertEqual(submission.outputCommands, [])
         return false
       }))
     XCTAssertTrue(ledger.mayUse(physicalAddress: 0x16_0000))
 
     guard
       let retry = ledger.submitFreePageHints(physicalAddresses: [0x16_0000], publish: { submission in
-        XCTAssertEqual(submission.outputCommands, [4], "a failed first publication must not consume the command output")
+        XCTAssertEqual(submission.outputCommands, [], "page chains never carry command bytes")
         return true
       })
     else { return XCTFail("rolled-back hint batch could not be retried") }
@@ -408,6 +448,7 @@ final class BalloonTests: XCTestCase {
   func testDeviceStopInvalidatesActiveHintRoundWithoutReleasingPages() {
     var ledger = VirtioBalloonLedger(mustTellHost: true, freePageHinting: true)
     XCTAssertEqual(ledger.updateFreePageHintCommand(9), .start(9))
+    XCTAssertNotNil(ledger.beginFreePageHinting(publish: { _ in true }))
     XCTAssertNotNil(ledger.submitFreePageHints(physicalAddresses: [0x17_0000], publish: { _ in true }))
 
     XCTAssertEqual(ledger.updateFreePageHintCommand(0), .stop)
@@ -429,6 +470,7 @@ final class BalloonTests: XCTestCase {
 
     var ledger = VirtioBalloonLedger(mustTellHost: true, freePageHinting: true)
     XCTAssertEqual(ledger.updateFreePageHintCommand(10), .start(10))
+    XCTAssertNotNil(ledger.beginFreePageHinting(publish: { _ in true }))
     XCTAssertNotNil(
       ledger.submitFreePageHints(
         physicalAddresses: [0x19_0000, 0x1a_0000, 0x1c_0000, 0x1d_0000], publish: { _ in true }))
@@ -492,6 +534,7 @@ final class BalloonTests: XCTestCase {
       let hinted = (0..<hintedCount).map { UInt64(0x3000_0000 + $0 * 0x1000) }
       guard
         ledger.updateFreePageHintCommand(11) == .start(11),
+        ledger.beginFreePageHinting(publish: { _ in true }) != nil,
         ledger.submitFreePageHints(physicalAddresses: hinted, publish: { _ in true }) != nil
       else {
         XCTFail("benchmark hint population was rejected")
@@ -524,10 +567,19 @@ final class BalloonTests: XCTestCase {
   func testEmptyFreePageHintRoundPublishesCommandAndStopAsSeparateOutputs() {
     var ledger = VirtioBalloonLedger(mustTellHost: true, freePageHinting: true)
     XCTAssertEqual(ledger.updateFreePageHintCommand(7), .start(7))
+    XCTAssertNil(ledger.finishFreePageHinting(publish: { _ in true }))
+    guard
+      let begin = ledger.beginFreePageHinting(publish: { submission in
+        XCTAssertEqual(submission.outputCommands, [7])
+        XCTAssertEqual(submission.outputByteCount, 4)
+        return true
+      })
+    else { return XCTFail("empty round command marker was rejected") }
+    XCTAssertEqual(begin.physicalAddresses, [])
     guard
       let finish = ledger.finishFreePageHinting(publish: { submission in
-        XCTAssertEqual(submission.outputCommands, [7, VirtioBalloonHintSubmission.stopCommand])
-        XCTAssertEqual(submission.outputByteCount, 8)
+        XCTAssertEqual(submission.outputCommands, [VirtioBalloonHintSubmission.stopCommand])
+        XCTAssertEqual(submission.outputByteCount, 4)
         return true
       })
     else { return XCTFail("empty hint round was rejected") }
@@ -561,6 +613,7 @@ final class BalloonTests: XCTestCase {
         let hinted = UInt64(0x2000_0000 + iteration * 0x1000)
         guard
           ledger.updateFreePageHintCommand(UInt32(2 + iteration)) == .start(UInt32(2 + iteration)),
+          ledger.beginFreePageHinting(publish: { _ in true }) != nil,
           ledger.submitFreePageHints(physicalAddresses: [hinted], publish: { _ in true }) != nil,
           ledger.finishFreePageHinting(publish: { _ in true }) != nil,
           case .done = ledger.updateFreePageHintCommand(1)
@@ -843,22 +896,32 @@ final class BalloonTests: XCTestCase {
       ])
 
     XCTAssertEqual(ledger.updateFreePageHintCommand(7), .start(7))
+    var beginSubmission: VirtioBalloonHintSubmission?
+    _ = ledger.beginFreePageHinting(publish: { submission in
+      beginSubmission = submission
+      return true
+    })
+    let begin = try XCTUnwrap(beginSubmission)
+    XCTAssertEqual(begin.outputCommands, [7])
+    XCTAssertEqual(
+      begin.segments(commandIOVAs: [0x90_0000]),
+      [Segment(iova: 0x90_0000, length: 4, deviceWrites: false)])
+    XCTAssertNil(begin.segments(commandIOVAs: []))
+
     var hintSubmission: VirtioBalloonHintSubmission?
     _ = ledger.submitFreePageHints(physicalAddresses: [0x40_0000, 0x41_0000], publish: { submission in
       hintSubmission = submission
       return true
     })
     let hint = try XCTUnwrap(hintSubmission)
-    XCTAssertEqual(hint.outputCommands, [7])
+    XCTAssertEqual(hint.outputCommands, [])
     XCTAssertEqual(
-      hint.segments(commandIOVAs: [0x90_0000]),
+      hint.segments(commandIOVAs: []),
       [
-        Segment(iova: 0x90_0000, length: 4, deviceWrites: false),
         Segment(iova: 0x40_0000, length: 4096, deviceWrites: true),
         Segment(iova: 0x41_0000, length: 4096, deviceWrites: true),
       ])
-    XCTAssertNil(hint.segments(commandIOVAs: []))
-    XCTAssertNil(hint.segments(commandIOVAs: [0x40_0001]), "command storage overlaps a hinted page")
+    XCTAssertNil(hint.segments(commandIOVAs: [0x90_0000]), "page chains carry no command storage")
 
     var finishSubmission: VirtioBalloonHintSubmission?
     _ = ledger.finishFreePageHinting(publish: { submission in
@@ -879,6 +942,424 @@ final class BalloonTests: XCTestCase {
       reporter.outputSegment(iova: 0xa0_0000),
       Segment(iova: 0xa0_0000, length: 10, deviceWrites: false))
     reporter.reset()
+  }
+
+  func testBalloonQueueOwnerIsFeatureGatedAndShapeChecked() throws {
+    let features = VirtioBalloonFeature.mustTellHost | VirtioBalloonFeature.statisticsQueue
+      | VirtioBalloonFeature.freePageHinting | VirtioBalloonFeature.pageReporting
+    XCTAssertTrue(ownerExists(queue: .inflate, features: features, count: 8))
+    XCTAssertTrue(ownerExists(queue: .statistics, features: features, count: 8))
+    XCTAssertFalse(
+      ownerExists(queue: .statistics, features: VirtioBalloonFeature.mustTellHost, count: 8))
+    XCTAssertFalse(ownerExists(queue: .inflate, features: features, count: 3))
+
+    XCTAssertTrue(
+      VirtioBalloonQueueOwner.accepts(
+        queue: .inflate,
+        segments: [Segment(iova: 0x10_0000, length: 8, deviceWrites: false)]))
+    XCTAssertFalse(
+      VirtioBalloonQueueOwner.accepts(
+        queue: .inflate,
+        segments: [Segment(iova: 0x10_0000, length: 6, deviceWrites: false)]))
+    XCTAssertTrue(
+      VirtioBalloonQueueOwner.accepts(
+        queue: .statistics,
+        segments: [Segment(iova: 0x10_0000, length: 20, deviceWrites: false)]))
+    XCTAssertFalse(
+      VirtioBalloonQueueOwner.accepts(
+        queue: .statistics,
+        segments: [Segment(iova: 0x10_0000, length: 10, deviceWrites: true)]))
+    XCTAssertTrue(
+      VirtioBalloonQueueOwner.accepts(
+        queue: .freePageReporting,
+        segments: [Segment(iova: 0x20_0000, length: 4096, deviceWrites: true)]))
+    XCTAssertFalse(
+      VirtioBalloonQueueOwner.accepts(
+        queue: .freePageReporting,
+        segments: [Segment(iova: 0x20_0000, length: 2048, deviceWrites: true)]))
+    XCTAssertTrue(
+      VirtioBalloonQueueOwner.accepts(
+        queue: .freePageHinting,
+        segments: [Segment(iova: 0x30_0000, length: 4, deviceWrites: false)]))
+    XCTAssertTrue(
+      VirtioBalloonQueueOwner.accepts(
+        queue: .freePageHinting,
+        segments: [
+          Segment(iova: 0x30_0000, length: 1, deviceWrites: false),
+          Segment(iova: 0x30_0001, length: 3, deviceWrites: false),
+        ]))
+    XCTAssertFalse(
+      VirtioBalloonQueueOwner.accepts(
+        queue: .freePageHinting,
+        segments: [
+          Segment(iova: 0x30_0000, length: 1, deviceWrites: false),
+          Segment(iova: 0x30_0001, length: 2, deviceWrites: false),
+        ]))
+    XCTAssertTrue(
+      VirtioBalloonQueueOwner.accepts(
+        queue: .freePageHinting,
+        segments: [Segment(iova: 0x40_0000, length: 8192, deviceWrites: true)]))
+    XCTAssertFalse(
+      VirtioBalloonQueueOwner.accepts(
+        queue: .freePageHinting,
+        segments: [
+          Segment(iova: 0x30_0000, length: 4, deviceWrites: false),
+          Segment(iova: 0x40_0000, length: 4096, deviceWrites: true),
+        ]))
+    XCTAssertFalse(
+      VirtioBalloonQueueOwner.accepts(
+        queue: .freePageHinting,
+        segments: [Segment(iova: 0x40_0001, length: 4096, deviceWrites: true)]))
+    XCTAssertTrue(
+      VirtioBalloonQueueOwner.accepts(
+        queue: .freePageHinting,
+        segments: [
+          Segment(iova: 0x40_0000, length: 4096, deviceWrites: true),
+          Segment(iova: 0x40_1000, length: 4096, deviceWrites: true),
+        ]))
+    XCTAssertFalse(
+      VirtioBalloonQueueOwner.accepts(
+        queue: .freePageHinting,
+        segments: [
+          Segment(iova: 0x40_0000, length: 8192, deviceWrites: true),
+          Segment(iova: 0x40_1000, length: 4096, deviceWrites: true),
+        ]))
+    XCTAssertFalse(
+      VirtioBalloonQueueOwner.accepts(
+        queue: .freePageReporting,
+        segments: [
+          Segment(iova: 0x40_0000, length: 8192, deviceWrites: true),
+          Segment(iova: 0x40_1000, length: 4096, deviceWrites: true),
+        ]))
+    XCTAssertTrue(
+      VirtioBalloonQueueOwner.accepts(
+        queue: .inflate,
+        segments: [
+          Segment(iova: 0x10_0000, length: 2, deviceWrites: false),
+          Segment(iova: 0x10_0002, length: 2, deviceWrites: false),
+        ]))
+    XCTAssertTrue(
+      VirtioBalloonQueueOwner.accepts(
+        queue: .statistics,
+        segments: [
+          Segment(iova: 0x10_0000, length: 4, deviceWrites: false),
+          Segment(iova: 0x10_0004, length: 6, deviceWrites: false),
+        ]))
+  }
+
+  func testInflatePublicationCompletionAcknowledgementAndPinRelease() throws {
+    var ledger = VirtioBalloonLedger(mustTellHost: true)
+    var owner = makeOwner(
+      queue: .inflate, features: VirtioBalloonFeature.mustTellHost, count: 8)
+    var output = [UInt8](repeating: 0, count: 8)
+    var descriptors: [Segment] = []
+    var descriptorFlags: [UInt16] = []
+    var heads: [UInt16] = []
+    var publishedIndex: UInt16 = 0
+
+    let operation = try XCTUnwrap(
+      publishBalloonInflate(
+        ledger: &ledger, queue: &owner,
+        physicalAddresses: [0x1_0000, 0x2_4000], outputIOVA: 0x80_0000,
+        writeByte: { output[$0] = $1 },
+        descriptor: { _, iova, length, flags, _ in
+          descriptors.append(Segment(iova: iova, length: length, deviceWrites: flags & 2 != 0))
+          descriptorFlags.append(flags)
+        },
+        available: { _, head in heads.append(head) },
+        publish: { publishedIndex = $0 }))
+
+    XCTAssertEqual(output, [0x10, 0, 0, 0, 0x24, 0, 0, 0])
+    XCTAssertEqual(
+      descriptors, [Segment(iova: 0x80_0000, length: 8, deviceWrites: false)])
+    XCTAssertEqual(descriptorFlags, [0])
+    XCTAssertEqual(publishedIndex, 1)
+    XCTAssertEqual(owner.livePinGroupCount, 1)
+
+    XCTAssertNil(owner.release(cookie: operation.rawValue) { true })
+    let head = try XCTUnwrap(heads.first)
+    XCTAssertEqual(
+      owner.poll(
+        acquire: { publishedIndex }, head: { _ in UInt32(head) }, written: { _ in 0 }),
+      VirtioBalloonQueueCompletion(cookie: operation.rawValue, written: 0))
+    XCTAssertTrue(
+      acknowledgeBalloonOperation(
+        ledger: &ledger, queue: .inflate, cookie: operation.rawValue))
+    XCTAssertEqual(ledger.actual, 2)
+    XCTAssertNil(owner.release(cookie: operation.rawValue) { false })
+    XCTAssertEqual(owner.release(cookie: operation.rawValue) { true }, 0)
+    XCTAssertEqual(owner.livePinGroupCount, 0)
+  }
+
+  func testDeflatePublicationUsesDeflateQueueAndExactOperation() throws {
+    var ledger = VirtioBalloonLedger(mustTellHost: true)
+    var inflateOwner = makeOwner(
+      queue: .inflate, features: VirtioBalloonFeature.mustTellHost, count: 8)
+    var deflateOwner = makeOwner(
+      queue: .deflate, features: VirtioBalloonFeature.mustTellHost, count: 8)
+    var bytes = [UInt8](repeating: 0, count: 4)
+    let inflate = try XCTUnwrap(
+      publishBalloonInflate(
+        ledger: &ledger, queue: &inflateOwner, physicalAddresses: [0x30_0000],
+        outputIOVA: 0x80_0000, writeByte: { bytes[$0] = $1 },
+        descriptor: { _, _, _, _, _ in }, available: { _, _ in }, publish: { _ in }))
+    XCTAssertTrue(ledger.acknowledgeInflate(inflate))
+
+    var deflateHead: UInt16?
+    var deflateIndex: UInt16 = 0
+    var length: UInt32?
+    let deflate = try XCTUnwrap(
+      publishBalloonDeflate(
+        ledger: &ledger, queue: &deflateOwner, physicalAddresses: [0x30_0000],
+        outputIOVA: 0x81_0000, writeByte: { bytes[$0] = $1 },
+        descriptor: { _, iova, bytes, flags, _ in
+          XCTAssertEqual(iova, 0x81_0000)
+          XCTAssertEqual(flags, 0)
+          length = bytes
+        },
+        available: { _, head in deflateHead = head }, publish: { deflateIndex = $0 }))
+    XCTAssertEqual(length, 4)
+    XCTAssertEqual(bytes, [0, 3, 0, 0])
+    XCTAssertFalse(ledger.mayUse(physicalAddress: 0x30_0000))
+
+    let head = try XCTUnwrap(deflateHead)
+    XCTAssertEqual(
+      deflateOwner.poll(
+        acquire: { deflateIndex }, head: { _ in UInt32(head) }, written: { _ in 0 }),
+      VirtioBalloonQueueCompletion(cookie: deflate.rawValue, written: 0))
+    XCTAssertFalse(
+      acknowledgeBalloonOperation(
+        ledger: &ledger, queue: .inflate, cookie: deflate.rawValue))
+    XCTAssertTrue(
+      acknowledgeBalloonOperation(
+        ledger: &ledger, queue: .deflate, cookie: deflate.rawValue))
+    XCTAssertEqual(ledger.actual, 0)
+    XCTAssertTrue(ledger.mayUse(physicalAddress: 0x30_0000))
+    XCTAssertEqual(deflateOwner.release(cookie: deflate.rawValue) { true }, 0)
+  }
+
+  func testFailedQueuePublicationRollsInflateBackWithoutCookie() throws {
+    var ledger = VirtioBalloonLedger(mustTellHost: true)
+    var owner = makeOwner(
+      queue: .inflate, features: VirtioBalloonFeature.mustTellHost, count: 1)
+    XCTAssertNotNil(
+      publishBalloonInflate(
+        ledger: &ledger, queue: &owner, physicalAddresses: [0x40_0000],
+        outputIOVA: 0x80_0000, writeByte: { _, _ in },
+        descriptor: { _, _, _, _, _ in }, available: { _, _ in }, publish: { _ in }))
+    XCTAssertEqual(owner.livePinGroupCount, 1)
+
+    XCTAssertNil(
+      publishBalloonInflate(
+        ledger: &ledger, queue: &owner, physicalAddresses: [0x41_0000],
+        outputIOVA: 0x81_0000, writeByte: { _, _ in },
+        descriptor: { _, _, _, _, _ in }, available: { _, _ in }, publish: { _ in }))
+    XCTAssertTrue(ledger.mayUse(physicalAddress: 0x41_0000))
+    XCTAssertEqual(ledger.adjustmentTowardTarget(2), .inflate(1))
+    XCTAssertEqual(owner.livePinGroupCount, 1)
+  }
+
+  func testReportPublicationRetiresWholePagePinGroupAfterDrain() throws {
+    var ledger = VirtioBalloonLedger(mustTellHost: true, pageReporting: true)
+    var owner = makeOwner(
+      queue: .freePageReporting,
+      features: VirtioBalloonFeature.mustTellHost | VirtioBalloonFeature.pageReporting,
+      count: 8)
+    var descriptorShapes: [(length: UInt32, flags: UInt16)] = []
+    var heads: [UInt16] = []
+    var usedIndex: UInt16 = 0
+
+    let report = try XCTUnwrap(
+      publishBalloonPageReport(
+        ledger: &ledger, queue: &owner,
+        physicalAddresses: [0x50_0000, 0x51_0000],
+        descriptor: { _, _, length, flags, _ in descriptorShapes.append((length, flags)) },
+        available: { _, head in heads.append(head) },
+        publish: { usedIndex = $0 }))
+    XCTAssertEqual(descriptorShapes.map { "\($0.length):\($0.flags)" }, ["4096:3", "4096:2"])
+    XCTAssertEqual(owner.livePinGroupCount, 1)
+
+    let head = try XCTUnwrap(heads.first)
+    XCTAssertEqual(
+      owner.poll(
+        acquire: { usedIndex }, head: { _ in UInt32(head) }, written: { _ in 8192 }),
+      VirtioBalloonQueueCompletion(cookie: report.rawValue, written: 8192))
+    XCTAssertTrue(
+      acknowledgeBalloonOperation(
+        ledger: &ledger, queue: .freePageReporting, cookie: report.rawValue))
+    XCTAssertNil(owner.release(cookie: report.rawValue) { false })
+    XCTAssertEqual(owner.release(cookie: report.rawValue) { true }, 8192)
+    XCTAssertTrue(ledger.mayUse(physicalAddress: 0x50_0000))
+    XCTAssertTrue(ledger.mayUse(physicalAddress: 0x51_0000))
+  }
+
+  func testHintPublicationSeparatesCommandsAndPagesAndStopsDrainFirst() throws {
+    var ledger = VirtioBalloonLedger(mustTellHost: true, freePageHinting: true)
+    var owner = makeOwner(
+      queue: .freePageHinting,
+      features: VirtioBalloonFeature.mustTellHost | VirtioBalloonFeature.freePageHinting,
+      count: 8)
+    XCTAssertEqual(ledger.updateFreePageHintCommand(7), .start(7))
+    var commandBytes = [UInt8](repeating: 0xff, count: 8)
+    var shapes: [(length: UInt32, flags: UInt16)] = []
+    var submissions = 0
+
+    XCTAssertNil(
+      publishBalloonFreePageHints(
+        ledger: &ledger, queue: &owner,
+        physicalAddresses: [0x60_0000], cookie: 44,
+        descriptor: { _, _, _, _, _ in }, available: { _, _ in }, publish: { _ in }),
+      "a page chain before the round marker is not part of the hint stream")
+
+    let begin = try XCTUnwrap(
+      beginBalloonFreePageHinting(
+        ledger: &ledger, queue: &owner,
+        commandIOVA: 0x90_0000, cookie: 43,
+        writeByte: { commandBytes[$0] = $1 },
+        descriptor: { _, _, length, flags, _ in shapes.append((length, flags)) },
+        available: { _, _ in }, publish: { _ in submissions += 1 }))
+    XCTAssertEqual(begin.outputCommands, [7])
+    XCTAssertEqual(Array(commandBytes.prefix(4)), [7, 0, 0, 0])
+    XCTAssertEqual(shapes.map { "\($0.length):\($0.flags)" }, ["4:0"])
+    XCTAssertEqual(submissions, 1)
+
+    shapes.removeAll()
+    let batch = try XCTUnwrap(
+      publishBalloonFreePageHints(
+        ledger: &ledger, queue: &owner,
+        physicalAddresses: [0x60_0000, 0x61_0000], cookie: 44,
+        descriptor: { _, _, length, flags, _ in shapes.append((length, flags)) },
+        available: { _, _ in }, publish: { _ in submissions += 1 }))
+    XCTAssertEqual(batch.outputCommands, [])
+    XCTAssertEqual(shapes.map { "\($0.length):\($0.flags)" }, ["4096:3", "4096:2"])
+    XCTAssertEqual(submissions, 2)
+
+    shapes.removeAll()
+    let finish = try XCTUnwrap(
+      finishBalloonFreePageHinting(
+        ledger: &ledger, queue: &owner, commandIOVA: 0x90_1000, cookie: 45,
+        writeByte: { commandBytes[4 + $0] = $1 },
+        descriptor: { _, _, length, flags, _ in shapes.append((length, flags)) },
+        available: { _, _ in }, publish: { _ in submissions += 1 }))
+    XCTAssertEqual(finish.outputCommands, [VirtioBalloonHintSubmission.stopCommand])
+    XCTAssertEqual(Array(commandBytes[4..<8]), [0, 0, 0, 0])
+    XCTAssertEqual(shapes.map { "\($0.length):\($0.flags)" }, ["4:0"])
+    XCTAssertEqual(submissions, 3)
+    XCTAssertEqual(owner.livePinGroupCount, 3)
+    XCTAssertFalse(
+      acknowledgeBalloonOperation(ledger: &ledger, queue: .freePageHinting, cookie: 44))
+
+    owner.stop()
+    XCTAssertNil(owner.release(cookie: 44) { false })
+    XCTAssertEqual(owner.release(cookie: 43) { true }, 0)
+    XCTAssertEqual(owner.release(cookie: 44) { true }, 0)
+    XCTAssertEqual(owner.release(cookie: 45) { true }, 0)
+    XCTAssertEqual(owner.livePinGroupCount, 0)
+  }
+
+  func testStatisticsPublicationAndReplacementUseDistinctPinCookies() throws {
+    var reporter = try XCTUnwrap(
+      VirtioBalloonStatisticsReporter([
+        VirtioBalloonStatistic(tag: VirtioBalloonStatisticTag.freeMemory, value: 123)
+      ]))
+    var owner = makeOwner(
+      queue: .statistics,
+      features: VirtioBalloonFeature.mustTellHost | VirtioBalloonFeature.statisticsQueue,
+      count: 8)
+    var ledger = VirtioBalloonLedger(mustTellHost: true)
+    var output = [UInt8](repeating: 0, count: 10)
+    var shapes: [(length: UInt32, flags: UInt16)] = []
+    var heads: [UInt16] = []
+    var usedIndex: UInt16 = 0
+
+    XCTAssertTrue(
+      publishBalloonStatistics(
+        reporter: &reporter, queue: &owner, outputIOVA: 0xa0_0000, cookie: 91,
+        writeByte: { output[$0] = $1 },
+        descriptor: { _, _, length, flags, _ in shapes.append((length, flags)) },
+        available: { _, head in heads.append(head) }, publish: { usedIndex = $0 }))
+    XCTAssertEqual(shapes.map { "\($0.length):\($0.flags)" }, ["10:0"])
+    XCTAssertEqual(output[0], UInt8(VirtioBalloonStatisticTag.freeMemory & 0xff))
+    XCTAssertEqual(output[2], 123)
+
+    let head = try XCTUnwrap(heads.first)
+    XCTAssertEqual(
+      owner.poll(acquire: { usedIndex }, head: { _ in UInt32(head) }, written: { _ in 0 }),
+      VirtioBalloonQueueCompletion(cookie: 91, written: 0))
+    XCTAssertTrue(
+      republishBalloonStatistics(
+        reporter: &reporter, queue: &owner, outputIOVA: 0xa1_0000, cookie: 92,
+        writeByte: { output[$0] = $1 },
+        descriptor: { _, iova, length, flags, _ in
+          XCTAssertEqual(iova, 0xa1_0000)
+          shapes.append((length, flags))
+        },
+        available: { _, _ in }, publish: { _ in }))
+    XCTAssertEqual(shapes.map { "\($0.length):\($0.flags)" }, ["10:0", "10:0"])
+    XCTAssertFalse(
+      acknowledgeBalloonOperation(ledger: &ledger, queue: .statistics, cookie: 91))
+    XCTAssertEqual(owner.release(cookie: 91) { true }, 0)
+    owner.stop()
+    XCTAssertEqual(owner.release(cookie: 92) { true }, 0)
+  }
+
+  func testBalloonCompletionsMayRetirePinsOutOfOrder() throws {
+    var owner = makeOwner(
+      queue: .inflate, features: VirtioBalloonFeature.mustTellHost, count: 8)
+    var heads: [UInt64: UInt16] = [:]
+    XCTAssertFalse(postPFN(owner: &owner, cookie: 0, heads: &heads), "zero is not a pin-group identity")
+    XCTAssertTrue(postPFN(owner: &owner, cookie: 1, heads: &heads))
+    XCTAssertTrue(postPFN(owner: &owner, cookie: 2, heads: &heads))
+    XCTAssertFalse(
+      postPFN(owner: &owner, cookie: 2, heads: &heads),
+      "a live pin-group cookie cannot identify two grants")
+    let first = try XCTUnwrap(heads[1])
+    let second = try XCTUnwrap(heads[2])
+    var usedHeads = [UInt32](repeating: 0, count: 8)
+    var usedIndex: UInt16 = 0
+
+    usedHeads[0] = UInt32(second)
+    usedIndex = 1
+    XCTAssertEqual(
+      owner.poll(acquire: { usedIndex }, head: { usedHeads[$0] }, written: { _ in 0 }),
+      VirtioBalloonQueueCompletion(cookie: 2, written: 0))
+    XCTAssertNil(owner.release(cookie: 1) { true })
+    XCTAssertEqual(owner.release(cookie: 2) { true }, 0)
+
+    usedHeads[1] = UInt32(first)
+    usedIndex = 2
+    XCTAssertEqual(
+      owner.poll(acquire: { usedIndex }, head: { usedHeads[$0] }, written: { _ in 0 }),
+      VirtioBalloonQueueCompletion(cookie: 1, written: 0))
+    XCTAssertEqual(owner.release(cookie: 1) { true }, 0)
+    XCTAssertEqual(owner.livePinGroupCount, 0)
+    XCTAssertTrue(
+      postPFN(owner: &owner, cookie: 2, heads: &heads),
+      "a drained and retired cookie may name a later distinct pin group")
+    owner.stop()
+    XCTAssertEqual(owner.release(cookie: 2) { true }, 0)
+  }
+
+  func testUnknownBalloonCompletionPoisonsQueueButRetainsPins() throws {
+    var owner = makeOwner(
+      queue: .inflate, features: VirtioBalloonFeature.mustTellHost, count: 8)
+    var heads: [UInt64: UInt16] = [:]
+    XCTAssertTrue(postPFN(owner: &owner, cookie: 1, heads: &heads))
+    XCTAssertTrue(postPFN(owner: &owner, cookie: 2, heads: &heads))
+    let first = try XCTUnwrap(heads[1])
+    var usedIndex: UInt16 = 1
+    XCTAssertEqual(
+      owner.poll(acquire: { usedIndex }, head: { _ in UInt32(first) }, written: { _ in 0 }),
+      VirtioBalloonQueueCompletion(cookie: 1, written: 0))
+    XCTAssertEqual(owner.release(cookie: 1) { true }, 0)
+
+    usedIndex &+= 1
+    XCTAssertNil(
+      owner.poll(acquire: { usedIndex }, head: { _ in UInt32(first) }, written: { _ in 0 }))
+    XCTAssertTrue(owner.broken)
+    XCTAssertNil(owner.release(cookie: 2) { false })
+    XCTAssertEqual(owner.release(cookie: 2) { true }, 0)
+    XCTAssertEqual(owner.livePinGroupCount, 0)
   }
 
   private static func nanoseconds() -> UInt64 {

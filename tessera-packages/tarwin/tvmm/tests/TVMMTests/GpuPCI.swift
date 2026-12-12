@@ -511,3 +511,122 @@ private func runGpuCommand(
   #expect(vword(host.bytes, 1024, 4) == 0x1100)
   #expect(controller.hostDisplayStateCommitted)
 }
+
+@Test func virtioGpuEdidFeatureIsOfferedOnlyByEdidDevices() throws {
+  let host = GpuPort()
+  let output = Scanout(width: 8, height: 8, surface: 3, edid: [0, 0xff, 0xff, 0xff])
+  let plain = try #require(
+    VirtioGPU(
+      queueSize: 4, vectors: 3, memoryLimit: 4096, maxImages: 2, outputs: [output], host: host))
+  let offering = try #require(
+    VirtioGPU(
+      queueSize: 4, vectors: 3, memoryLimit: 4096, maxImages: 2, outputs: [output], edid: true,
+      host: host))
+  #expect(plain.function.common.read(offset: 4, width: 4) == 0)
+  #expect(offering.function.common.read(offset: 4, width: 4) == 2)
+
+  // An EDID field beyond virtio's fixed 1024 bytes cannot be represented on
+  // the wire, so the construction is invalid rather than truncated.
+  let oversized = Scanout(
+    width: 8, height: 8, surface: 3, edid: [UInt8](repeating: 0, count: 1025))
+  #expect(
+    VirtioGPU(
+      queueSize: 4, vectors: 3, memoryLimit: 4096, maxImages: 2, outputs: [oversized], edid: true,
+      host: host) == nil)
+}
+
+@Test func virtioGpuGetEdidPublishesTheScanoutBlobInTheFixedWidthStructure() {
+  let host = GpuPort()
+  var blob = [UInt8](repeating: 0, count: 128)
+  blob[0] = 0
+  blob[1] = 0xff
+  blob[18] = 1
+  blob[19] = 4
+  var controller = DisplayController(
+    limit: 4096, maxImages: 2,
+    outputs: [
+      Scanout(width: 8, height: 8, surface: 3, edid: blob),
+      Scanout(width: 8, height: 8, surface: 4),
+    ])
+  let command = gpuCommand(0x010a, 32)
+  copyCommand(host, command, at: 512)
+  let spans = [
+    Segment(address: 512, length: UInt64(command.count), writable: false),
+    Segment(address: 1024, length: 1056, writable: true),
+  ]
+  #expect(
+    VirtioGPU.transfer(
+      queue: 0, segments: spans, controller: &controller, ram: host.ram,
+      edidNegotiated: true, host: host) == .complete(1056))
+  #expect(vword(host.bytes, 1024, 4) == 0x1104)
+  #expect(host.bytes[1028] == 1 && host.bytes[1032] == 91)
+  #expect(vword(host.bytes, 1048, 4) == 128)
+  #expect(host.bytes[1057] == 0xff)
+  #expect(host.bytes[1056 + 18] == 1 && host.bytes[1056 + 19] == 4)
+  #expect(host.bytes[1056 + 1024 - 1] == 0)
+
+  // A scanout whose display carries no EDID data answers an empty blob
+  // rather than an error.
+  var empty = command
+  empty[24] = 1
+  copyCommand(host, empty, at: 512)
+  #expect(
+    VirtioGPU.transfer(
+      queue: 0, segments: spans, controller: &controller, ram: host.ram,
+      edidNegotiated: true, host: host) == .complete(1056))
+  #expect(vword(host.bytes, 1024, 4) == 0x1104)
+  #expect(vword(host.bytes, 1048, 4) == 0)
+  #expect(host.bytes[1056...].allSatisfy { $0 == 0 })
+}
+
+@Test func virtioGpuGetEdidRefusesInvalidInputAndUnnegotiatedUse() {
+  let host = GpuPort()
+  var controller = DisplayController(
+    limit: 4096, maxImages: 2,
+    outputs: [Scanout(width: 8, height: 8, surface: 3, edid: [0xff])])
+  let command = gpuCommand(0x010a, 32)
+  let spans = [
+    Segment(address: 512, length: UInt64(command.count), writable: false),
+    Segment(address: 1024, length: 1056, writable: true),
+  ]
+
+  // Without VIRTIO_GPU_F_EDID negotiated the command is unrecognized.
+  copyCommand(host, command, at: 512)
+  #expect(
+    VirtioGPU.transfer(
+      queue: 0, segments: spans, controller: &controller, ram: host.ram, host: host)
+      == .complete(24))
+  #expect(vword(host.bytes, 1024, 4) == 0x1200)
+
+  // A scanout beyond the configuration is the invalid-scanout error.
+  var badScanout = command
+  badScanout[24] = 1
+  copyCommand(host, badScanout, at: 512)
+  #expect(
+    VirtioGPU.transfer(
+      queue: 0, segments: spans, controller: &controller, ram: host.ram,
+      edidNegotiated: true, host: host) == .complete(24))
+  #expect(vword(host.bytes, 1024, 4) == 0x1202)
+
+  // Reserved bytes and a writable side too short for the fixed-width
+  // structure are malformed requests.
+  var reserved = command
+  reserved[28] = 1
+  copyCommand(host, reserved, at: 512)
+  #expect(
+    VirtioGPU.transfer(
+      queue: 0, segments: spans, controller: &controller, ram: host.ram,
+      edidNegotiated: true, host: host) == .complete(24))
+  #expect(vword(host.bytes, 1024, 4) == 0x1205)
+
+  let shortSpans = [
+    Segment(address: 512, length: UInt64(command.count), writable: false),
+    Segment(address: 1024, length: 1055, writable: true),
+  ]
+  copyCommand(host, command, at: 512)
+  #expect(
+    VirtioGPU.transfer(
+      queue: 0, segments: shortSpans, controller: &controller, ram: host.ram,
+      edidNegotiated: true, host: host) == .complete(24))
+  #expect(vword(host.bytes, 1024, 4) == 0x1205)
+}

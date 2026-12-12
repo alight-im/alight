@@ -15,11 +15,18 @@ public struct Scanout {
   public let width: UInt64
   public let height: UInt64
   public let surface: UInt64
+  /// The VESA EDID blob this scanout's display reports, empty when the
+  /// display carries no EDID data. virtio's response field holds at most
+  /// 1024 bytes. The scanout configuration is fixed at construction, so the
+  /// blob is fixed with it; a host display change is a new device generation
+  /// exactly as a changed resolution is.
+  public let edid: [UInt8]
 
-  public init(width: UInt64, height: UInt64, surface: UInt64) {
+  public init(width: UInt64, height: UInt64, surface: UInt64, edid: [UInt8] = []) {
     self.width = width
     self.height = height
     self.surface = surface
+    self.edid = edid
   }
 }
 public struct ImageResource {
@@ -95,12 +102,14 @@ public struct DisplayController {
     return images[index]
   }
 
+  /// `edidNegotiated` is the transport's VIRTIO_GPU_F_EDID answer: without
+  /// the feature GET_EDID is an unrecognized command like any other.
   public mutating func control(
     _ cmd: [UInt8], _ space: UInt64, _ ram: GuestAperture,
     _ allocate: (UInt64, UInt64, UInt64) -> UInt64, _ destroy: (UInt64) -> Bool,
     _ pin: ([Segment]) -> UInt64, _ unpin: (UInt64) -> Void,
     _ transfer: (UInt64, UInt64, UInt64, PixelRect) -> Bool, _ flush: (UInt64, PixelRect) -> Bool,
-    _ scanout: (UInt64, UInt64, PixelRect) -> Bool
+    _ scanout: (UInt64, UInt64, PixelRect) -> Bool, edidNegotiated: Bool = false
   ) -> [UInt8]? {
     if cmd.count < 24 || space < 24 { return .none }
     if vword(cmd, 4, 4) > 1 || vword(cmd, 16, 4) != 0 { return .some(gpuReply(0x1205, cmd)) }
@@ -122,6 +131,37 @@ public struct DisplayController {
           little(&out, 0, 8)
         }
       }
+      return .some(out)
+    }
+    if op == 0x010a {
+      // VIRTIO_GPU_CMD_GET_EDID is an architecturally assigned command
+      // number. A device that did not negotiate the feature does not
+      // implement it, so the answer is the same unrecognized-command error
+      // as any other unsupported operation rather than a resource error an
+      // accidental scanout-as-resource-id collision would invent.
+      if !edidNegotiated { return .some(gpuReply(0x1200, cmd)) }
+      // struct virtio_gpu_get_edid is the header,
+      // a scanout number and a zero reserved word. struct
+      // virtio_gpu_resp_edid is fixed-width — 24 header bytes, the size and
+      // padding words and the 1024-byte EDID field — so a writable side
+      // that cannot hold the whole structure is a malformed request exactly
+      // as a short display-info answer is. A scanout whose display carries
+      // no EDID data answers an empty blob rather than an error, because
+      // virtio defines no error for a display without EDID information.
+      if cmd.count != 32 || vword(cmd, 28, 4) != 0 || space < 1056 {
+        return .some(gpuReply(0x1205, cmd))
+      }
+      let slot = vword(cmd, 24, 4)
+      if slot >= UInt64(outputs.count) { return .some(gpuReply(0x1202, cmd)) }
+      // The device initializer refuses an oversized blob; a controller
+      // composed by hand cannot produce a wire-invalid response through one
+      // either, so the answer carries at most the structure's 1024 bytes.
+      let blob = Array(outputs[Int(slot)].edid.prefix(1024))
+      var out = gpuReply(0x1104, cmd)
+      little(&out, UInt64(blob.count), 4)
+      little(&out, 0, 4)
+      out += blob
+      out += [UInt8](repeating: 0, count: 1024 - blob.count)
       return .some(out)
     }
     if cmd.count < 32 { return .some(gpuReply(0x1205, cmd)) }

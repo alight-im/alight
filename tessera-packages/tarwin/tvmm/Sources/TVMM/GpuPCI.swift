@@ -1,22 +1,25 @@
 // Virtio 1.3 §5.7 GPU over the modern PCI transport. This profile is the
-// exact 2D control/cursor queue transport: no virgl, context, blob, UUID or
-// EDID feature is offered, and capsets are therefore absent. Cursor commands
-// use ordinary controller-owned 64×64 image resources and the same exact
-// response/fence rules as control commands.
+// exact 2D control/cursor queue transport with optional per-scanout EDID
+// display data: no virgl, context, blob or UUID feature is offered, and
+// capsets are therefore absent. Cursor commands use ordinary
+// controller-owned 64×64 image resources and the same exact response/fence
+// rules as control commands.
 public struct VirtioGPU {
   public let function: VirtioPCIFunction
   private let backend: GpuBackend
 
+  /// `edid: true` offers VIRTIO_GPU_F_EDID: the device answers GET_EDID with
+  /// each scanout's fixed blob, empty for a display without EDID data.
   public init?(
     queueSize: UInt16, vectors: UInt16, memoryLimit: UInt64, maxImages: Int,
-    outputs: [Scanout], host: any VirtioGPUHost
+    outputs: [Scanout], edid: Bool = false, host: any VirtioGPUHost
   ) {
     guard (1...16).contains(outputs.count), (1...8192).contains(maxImages), memoryLimit != 0
     else { return nil }
     var surfaces = Set<UInt64>()
     for output in outputs {
       guard output.surface != 0, output.width != 0, output.height != 0,
-        output.width <= 16384, output.height <= 16384,
+        output.width <= 16384, output.height <= 16384, output.edid.count <= 1024,
         surfaces.insert(output.surface).inserted
       else { return nil }
     }
@@ -25,7 +28,7 @@ public struct VirtioGPU {
         limit: memoryLimit, maxImages: maxImages, outputs: outputs))
     guard
       let function = VirtioPCIFunction(
-        device: 16, classCode: 0x038000, features: 1 << 32,
+        device: 16, classCode: 0x038000, features: (1 << 32) | (edid ? 1 << 1 : 0),
         queues: [queueSize, queueSize], vectors: vectors, configLength: 16,
         backend: backend)
     else { return nil }
@@ -52,7 +55,7 @@ public struct VirtioGPU {
 
   static func transfer(
     queue: Int, segments: [Segment], controller: inout DisplayController,
-    ram: GuestAperture, host: any VirtioGPUHost
+    ram: GuestAperture, edidNegotiated: Bool = false, host: any VirtioGPUHost
   ) -> QueueTransfer {
     guard queue == 0 || queue == 1 else { return .invalid }
     var commandBytes: UInt64 = 0
@@ -96,7 +99,8 @@ public struct VirtioGPU {
               host.transferToImage(image, backing: backing, offset: offset, rect: rect)
             },
             { image, rect in host.flushImage(image, rect: rect) },
-            { surface, image, rect in host.setScanout(surface, image: image, rect: rect) })
+            { surface, image, rect in host.setScanout(surface, image: image, rect: rect) },
+            edidNegotiated: edidNegotiated)
         else { return .invalid }
         reply = controlReply
       }
@@ -223,7 +227,8 @@ private final class GpuBackend: VirtioPCIBackend {
       layout, in: ram, eventIndex: false, memory: host,
       attempt: {
         VirtioGPU.transfer(
-          queue: queue, segments: $0, controller: &controller, ram: ram, host: host)
+          queue: queue, segments: $0, controller: &controller, ram: ram,
+          edidNegotiated: function.common.transport.accepted & (1 << 1) != 0, host: host)
       },
       interrupt: { delivered = function.queueInterrupt(queue) })
     pumps[queue] = pump

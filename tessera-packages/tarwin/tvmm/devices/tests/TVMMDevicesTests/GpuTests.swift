@@ -78,10 +78,12 @@ extension VirtioGpuController {
   /// Tests of definite outcomes never wait; the retention tests below use
   /// the wait-capable entry point directly.
   mutating func controlReply(
-    _ command: [UInt8], writableCapacity: UInt64, backend: any VirtioGpuBackend
+    _ command: [UInt8], writableCapacity: UInt64, backend: any VirtioGpuBackend,
+    edidNegotiated: Bool = false
   ) -> [UInt8]? {
     guard case .reply(let bytes) = control(
-      command, writableCapacity: writableCapacity, backend: backend)
+      command, writableCapacity: writableCapacity, backend: backend,
+      edidNegotiated: edidNegotiated)
     else { return nil }
     return bytes
   }
@@ -738,5 +740,170 @@ final class GpuTests: XCTestCase {
     ) { error in
       XCTAssertEqual(error as? VirtioGpuError, .ringModeNotNegotiated)
     }
+  }
+
+  // MARK: EDID (virtio 1.3 section 5.7, VIRTIO_GPU_F_EDID)
+
+  private func edidBlob() -> [UInt8] {
+    // The fixed 128-byte base block of a VESA EDID: header, vendor and
+    // timing data are opaque to the device, which transports exact bytes.
+    var blob = [UInt8](repeating: 0, count: 128)
+    blob[0] = 0x00
+    blob[1] = 0xff
+    blob[7] = 0x00
+    blob[18] = 1
+    blob[19] = 4
+    return blob
+  }
+
+  private func edidController() -> VirtioGpuController {
+    VirtioGpuController(
+      memoryLimit: 65_536, maxImages: 2,
+      scanouts: [
+        VirtioGpuScanout(width: 64, height: 64, surface: 3, edid: edidBlob()),
+        VirtioGpuScanout(width: 32, height: 32, surface: 4),
+      ])
+  }
+
+  private func edidCommand(scanout: UInt32, padding: UInt32 = 0) -> [UInt8] {
+    gpuHeader(0x010a) + bytesLE32(scanout) + bytesLE32(padding)
+  }
+
+  func testEdidFeatureIsOfferedOnlyByEdidDevices() throws {
+    let scanout = VirtioGpuScanout(width: 64, height: 64, surface: 3, edid: edidBlob())
+    guard let plain = VirtioGpuDevice(memoryLimit: 4096, maxImages: 1, scanouts: [scanout]),
+      var offering = VirtioGpuDevice(
+        memoryLimit: 4096, maxImages: 1, scanouts: [scanout], edid: true)
+    else { return XCTFail("valid GPU profiles") }
+    XCTAssertEqual(plain.state.offeredFeatures & VirtioGpuFeature.edid, 0)
+    XCTAssertNotEqual(offering.state.offeredFeatures & VirtioGpuFeature.edid, 0)
+
+    var plainSelection = plain
+    XCTAssertThrowsError(
+      try plainSelection.selectFeatures(VirtioFeature.version1 | VirtioGpuFeature.edid)
+    ) { error in
+      XCTAssertEqual(error as? VirtioDeviceStateError, .unofferedFeature)
+    }
+    XCTAssertNoThrow(
+      try offering.selectFeatures(VirtioFeature.version1 | VirtioGpuFeature.edid))
+
+    // An EDID field beyond virtio's fixed 1024 bytes cannot be represented
+    // on the wire, so the construction is invalid rather than truncated.
+    let oversized = VirtioGpuScanout(
+      width: 64, height: 64, surface: 3, edid: [UInt8](repeating: 0, count: 1025))
+    XCTAssertNil(VirtioGpuDevice(memoryLimit: 4096, maxImages: 1, scanouts: [oversized]))
+  }
+
+  func testGetEdidReturnsTheScanoutBlobInTheFixedWidthResponse() throws {
+    var controller = edidController()
+    let backend = RecordingGpuBackend()
+    let reply = try XCTUnwrap(
+      controller.controlReply(
+        edidCommand(scanout: 0), writableCapacity: VirtioGpuWire.edidResponseBytes,
+        backend: backend, edidNegotiated: true))
+    XCTAssertEqual(reply.count, 1056)
+    XCTAssertEqual(gpuResponseType(reply), 0x1104)
+    XCTAssertEqual(le32(reply[4..<8]), 1)
+    XCTAssertEqual(le64(reply[8..<16]), 91)
+    XCTAssertEqual(le32(reply[24..<28]), 128)
+    XCTAssertEqual(le32(reply[28..<32]), 0)
+    XCTAssertEqual(Array(reply[32..<160]), edidBlob())
+    XCTAssertTrue(reply[160...].allSatisfy { $0 == 0 })
+  }
+
+  func testGetEdidWithoutDisplayDataAnswersAnEmptyBlob() throws {
+    var controller = edidController()
+    let backend = RecordingGpuBackend()
+    let reply = try XCTUnwrap(
+      controller.controlReply(
+        edidCommand(scanout: 1), writableCapacity: VirtioGpuWire.edidResponseBytes,
+        backend: backend, edidNegotiated: true))
+    XCTAssertEqual(reply.count, 1056)
+    XCTAssertEqual(gpuResponseType(reply), 0x1104)
+    XCTAssertEqual(le32(reply[24..<28]), 0)
+    XCTAssertTrue(reply[28...].allSatisfy { $0 == 0 })
+  }
+
+  func testGetEdidRejectsInvalidScanoutReservedBytesAndShortCapacity() throws {
+    var controller = edidController()
+    let backend = RecordingGpuBackend()
+
+    let badScanout = try XCTUnwrap(
+      controller.controlReply(
+        edidCommand(scanout: 2), writableCapacity: VirtioGpuWire.edidResponseBytes,
+        backend: backend, edidNegotiated: true))
+    XCTAssertEqual(gpuResponseType(badScanout), 0x1202)
+
+    let reserved = try XCTUnwrap(
+      controller.controlReply(
+        edidCommand(scanout: 0, padding: 1), writableCapacity: VirtioGpuWire.edidResponseBytes,
+        backend: backend, edidNegotiated: true))
+    XCTAssertEqual(gpuResponseType(reserved), 0x1205)
+
+    let truncated = try XCTUnwrap(
+      controller.controlReply(
+        Array(edidCommand(scanout: 0).dropLast(4)),
+        writableCapacity: VirtioGpuWire.edidResponseBytes, backend: backend,
+        edidNegotiated: true))
+    XCTAssertEqual(gpuResponseType(truncated), 0x1205)
+
+    let shortWritable = try XCTUnwrap(
+      controller.controlReply(
+        edidCommand(scanout: 0), writableCapacity: VirtioGpuWire.edidResponseBytes - 1,
+        backend: backend, edidNegotiated: true))
+    XCTAssertEqual(gpuResponseType(shortWritable), 0x1205)
+    XCTAssertEqual(shortWritable.count, 24)
+  }
+
+  func testGetEdidWithoutTheNegotiatedFeatureIsUnsupported() throws {
+    var controller = edidController()
+    let backend = RecordingGpuBackend()
+    let reply = try XCTUnwrap(
+      controller.controlReply(
+        edidCommand(scanout: 0), writableCapacity: VirtioGpuWire.edidResponseBytes,
+        backend: backend))
+    XCTAssertEqual(reply.count, 24)
+    XCTAssertEqual(gpuResponseType(reply), 0x1200)
+  }
+
+  func testGetEdidThroughTheControlQueuePublishesTheWholeStructure() throws {
+    guard var device = VirtioGpuDevice(
+      memoryLimit: 65_536, maxImages: 2,
+      scanouts: [VirtioGpuScanout(width: 64, height: 64, surface: 3, edid: edidBlob())],
+      edid: true)
+    else { return XCTFail("valid GPU profile") }
+    let backend = RecordingGpuBackend()
+    try device.writeStatus(VirtioDeviceStatus.acknowledge.rawValue, backend: backend)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue,
+      backend: backend)
+    try device.selectFeatures(
+      VirtioFeature.version1 | VirtioFeature.ringIndirectDescriptor | VirtioGpuFeature.edid)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
+        | VirtioDeviceStatus.featuresOK.rawValue,
+      backend: backend)
+    try device.writeStatus(
+      VirtioDeviceStatus.acknowledge.rawValue | VirtioDeviceStatus.driver.rawValue
+        | VirtioDeviceStatus.featuresOK.rawValue | VirtioDeviceStatus.driverOK.rawValue,
+      backend: backend)
+
+    let memory = ByteMemory(size: 0x8000)
+    let layout = layout()
+    let command = edidCommand(scanout: 0)
+    try memory.writeBytes(at: 0x4000, bytes: command)
+    try descriptor(memory, index: 0, address: 0x4000, length: UInt32(command.count), flags: 1, next: 1)
+    try descriptor(memory, index: 1, address: 0x5000, length: 1056, flags: 2)
+    try publish(memory, layout: layout, head: 0)
+
+    XCTAssertEqual(
+      try device.processControl(layout: layout, memory: memory, backend: backend),
+      .completed(interrupt: true))
+    XCTAssertEqual(try memory.readUInt32(at: 0x5000), 0x1104)
+    XCTAssertEqual(try memory.readUInt32(at: 0x5000 + 24), 128)
+    XCTAssertEqual(try memory.readUInt8(at: 0x5000 + 32 + 1), 0xff)
+    XCTAssertEqual(try memory.readUInt8(at: 0x5000 + 1056 - 1), 0)
+    XCTAssertEqual(try memory.readUInt32(at: layout.usedRingAddress(0) + 4), 1056)
+    XCTAssertEqual(try memory.readUInt16(at: layout.usedIndexAddress), 1)
   }
 }
