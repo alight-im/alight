@@ -34,6 +34,14 @@ struct PerformanceHealth: Equatable {
   let independent: Bool
   let isolated: Bool
   let rawComplete: Bool
+  /// Whether the raw workload bytes prove the sealed seven-repetition probe
+  /// experiment. Every budget other than `probe.trivial-ns` carries true:
+  /// the flag is part of that one budget's method, not a general raw-text
+  /// requirement for workloads whose output may be binary.
+  let probeRawEvidenceComplete: Bool
+  /// The best-round nanosecond difference whose exact quotient by 4,096 is
+  /// cross-bound to the scored measurement row.
+  let probeOverheadDifferenceNanoseconds: UInt64?
 
   /// Whether the capture satisfies the method rules that one row can prove
   /// by itself. Cross-row consistency is checked over the complete series.
@@ -55,6 +63,7 @@ struct PerformanceHealth: Equatable {
       && statistic == performanceStatistic(key) && compilerPairConsistent
       && (!performanceCompilerBound(key) || compilerBound)
       && (requiredWorkload == nil || workload == requiredWorkload)
+      && (key != "probe.trivial-ns" || probeRawEvidenceComplete)
   }
 }
 
@@ -87,9 +96,33 @@ func performanceStatistic(_ key: String) -> String {
 let probeTrivialOverheadStatistic =
   "exact-per-hit-difference-of-best-armed-and-unarmed-7x4096-hit-rounds"
 let probeTrivialOverheadMinimumSamples: UInt64 = 7
+/// Hit population of one control or armed round in the sealed trivial-probe
+/// statistic. The raw target evidence carries this shape explicitly.
+let probeTrivialOverheadRounds: UInt64 = 4096
+/// Definitions vocabulary binding the probe budget to machine-checkable raw
+/// repetition totals rather than an adapter's unsupported sample-count claim.
+let probeTrivialRawRepetitionTotalsRequired = "probe-raw-repetition-totals-required"
 /// Hook-hit overhead is a per-CPU measurement: normalizing or averaging it
 /// over a wider processor population measures a different experiment.
 let probeTrivialOverheadMeasurementCores: UInt64 = 1
+
+/// Exact positional decimal for a nanosecond difference divided by the sealed
+/// 4,096-hit round population. The denominator is 2^12, so every quotient
+/// terminates within twelve fractional decimal digits; emitting those digits
+/// avoids the soundness loss of either binary floating point or a floored
+/// integer nanosecond measurement.
+func probeTrivialExactMeasurement(differenceNanoseconds: UInt64) -> String {
+  let whole = differenceNanoseconds / probeTrivialOverheadRounds
+  var remainder = differenceNanoseconds % probeTrivialOverheadRounds
+  guard remainder != 0 else { return String(whole) }
+  var fraction = ""
+  while remainder != 0 {
+    remainder *= 10
+    fraction += String(remainder / probeTrivialOverheadRounds)
+    remainder %= probeTrivialOverheadRounds
+  }
+  return String(whole) + "." + fraction
+}
 
 /// Budgets whose measurement width is part of the experiment rather than an
 /// adapter choice. The value is exact, unlike the one-flow network target's
@@ -151,7 +184,9 @@ func performanceCompilerBound(_ key: String) -> Bool {
 /// geometric-mean scoring rule, while the one-flow network target additionally
 /// binds its flow population, link rate and four-core
 /// measurement ceiling so a faster aggregate experiment cannot masquerade as
-/// the §21.6 single-flow target.
+/// the §21.6 single-flow target. The trivial-probe row additionally binds
+/// machine-checked raw repetition totals so the seven-sample health field
+/// cannot be an unsupported adapter claim.
 func performanceEvidenceRow(_ budget: Budget) -> String {
   var fields = [
     "performance-evidence", budget.name, "tarwin-performance-health", "v4",
@@ -173,6 +208,9 @@ func performanceEvidenceRow(_ budget: Budget) -> String {
   if let exactCores = performanceExactMeasurementCores(budget.name) {
     fields += ["exact-measurement-cores-" + String(exactCores)]
   }
+  if budget.name == "probe.trivial-ns" {
+    fields += [probeTrivialRawRepetitionTotalsRequired]
+  }
   return fields.joined(separator: "\t")
 }
 
@@ -188,6 +226,81 @@ private func performanceDecimal(_ text: String) -> UInt64? {
     value = added.partialValue
   }
   return value
+}
+
+/// The internally consistent trivial-probe figure set decoded from raw
+/// workload output. The integer overhead row is validated as the floor
+/// diagnostic the target emits, while the untruncated best-round difference
+/// is kept separately for exact cross-binding with the positional decimal
+/// measurement row.
+struct ProbeTrivialRawEvidence {
+  let overheadNanoseconds: UInt64
+  let overheadDifferenceNanoseconds: UInt64
+}
+
+/// Decodes and validates the raw figure rows of the sealed trivial-probe
+/// experiment. The target case emits figures as `name SPACE decimal LF`; raw
+/// output may carry other prose or nested capture rows, but every occurrence
+/// of one of these exact figure names must be well formed and unique. The
+/// best rows must be the minima of the seven interleaved repetitions and the
+/// integer per-hit rows must be the exact floors those totals imply. Scoring
+/// derives the untruncated quotient from the best totals themselves.
+func probeTrivialRawEvidence(rawText: String) -> ProbeTrivialRawEvidence? {
+  var relevant: Set<String> = [
+    "rounds", "repetitions", "verified-worst-case-instructions",
+    "unarmed-total-nanoseconds", "unarmed-hit-nanoseconds",
+    "armed-total-nanoseconds", "armed-hit-nanoseconds",
+    "hit-overhead-nanoseconds",
+  ]
+  for repetition in 1...probeTrivialOverheadMinimumSamples {
+    relevant.insert("unarmed-repetition-\(repetition)-total-nanoseconds")
+    relevant.insert("armed-repetition-\(repetition)-total-nanoseconds")
+  }
+
+  var values: [String: [UInt64]] = [:]
+  for line in rawText.components(separatedBy: "\n") {
+    guard let space = line.firstIndex(of: " ") else { continue }
+    let name = String(line[..<space])
+    guard relevant.contains(name) else { continue }
+    let valueText = String(line[line.index(after: space)...])
+    guard valueText.firstIndex(of: " ") == nil,
+      let value = performanceDecimal(valueText)
+    else { return nil }
+    values[name, default: []].append(value)
+  }
+
+  func single(_ name: String) -> UInt64? {
+    guard let row = values[name], row.count == 1 else { return nil }
+    return row[0]
+  }
+  guard single("rounds") == probeTrivialOverheadRounds,
+    single("repetitions") == probeTrivialOverheadMinimumSamples,
+    let verifiedCost = single("verified-worst-case-instructions"), verifiedCost != 0,
+    let unarmedBest = single("unarmed-total-nanoseconds"),
+    let unarmedHit = single("unarmed-hit-nanoseconds"),
+    let armedBest = single("armed-total-nanoseconds"),
+    let armedHit = single("armed-hit-nanoseconds"),
+    let overhead = single("hit-overhead-nanoseconds")
+  else { return nil }
+
+  var unarmedTotals: [UInt64] = []
+  var armedTotals: [UInt64] = []
+  for repetition in 1...probeTrivialOverheadMinimumSamples {
+    guard let unarmed = single("unarmed-repetition-\(repetition)-total-nanoseconds"),
+      let armed = single("armed-repetition-\(repetition)-total-nanoseconds"),
+      unarmed != 0, armed != 0
+    else { return nil }
+    unarmedTotals.append(unarmed)
+    armedTotals.append(armed)
+  }
+  guard unarmedTotals.min() == unarmedBest, armedTotals.min() == armedBest,
+    unarmedHit == unarmedBest / probeTrivialOverheadRounds,
+    armedHit == armedBest / probeTrivialOverheadRounds
+  else { return nil }
+  let difference = armedBest > unarmedBest ? armedBest - unarmedBest : 0
+  guard overhead == difference / probeTrivialOverheadRounds else { return nil }
+  return ProbeTrivialRawEvidence(
+    overheadNanoseconds: overhead, overheadDifferenceNanoseconds: difference)
 }
 
 private func lowerHexDigest(_ text: String) -> Bool {
@@ -208,13 +321,18 @@ func performanceHealth(
   let url = URL(fileURLWithPath: root).standardizedFileURL.resolvingSymlinksInPath()
     .appendingPathComponent(ref.serial).appendingPathComponent(key)
     .appendingPathComponent("\(system)-\(trial).log")
-  guard let text = strictCapturePrefixText(
+  guard let capture = strictCapturePrefixAndRawText(
     captureURL: url, marker: "end\ttarwin-performance-health",
     maximumBytes: 64 * 1024, requiresRawSuffix: true)
   else { return nil }
+  let probeEvidence =
+    key == "probe.trivial-ns"
+    ? capture.raw.flatMap(probeTrivialRawEvidence(rawText:)) : nil
   return performanceHealth(
-    text: text, ref: ref, key: key, system: system, trial: trial, unit: unit,
-    collection: collection)
+    text: capture.prefix, ref: ref, key: key, system: system, trial: trial, unit: unit,
+    collection: collection,
+    probeRawEvidenceComplete: key != "probe.trivial-ns" || probeEvidence != nil,
+    probeOverheadDifferenceNanoseconds: probeEvidence?.overheadDifferenceNanoseconds)
 }
 
 /// Parses exactly one canonical performance-health prefix after raw workload
@@ -223,7 +341,8 @@ func performanceHealth(
 /// the same contract rather than merely similar text.
 func performanceHealth(
   text: String, ref: Reference, key: String, system: String, trial: Int,
-  unit: String, collection: UUID
+  unit: String, collection: UUID,
+  probeRawEvidenceComplete: Bool = true, probeOverheadDifferenceNanoseconds: UInt64? = nil
 ) -> PerformanceHealth? {
   var lines = text.components(separatedBy: .newlines).makeIterator()
   guard lines.next() == "tarwin-performance-health\tv4\t26.11.1" else { return nil }
@@ -308,7 +427,9 @@ func performanceHealth(
     compiler: compiler, compilerOptions: compilerOptions, statistic: statistic,
     execution: execution, samples: samples, independent: independentText == "yes",
     isolated: interference == "isolated",
-    rawComplete: raw == "complete")
+    rawComplete: raw == "complete",
+    probeRawEvidenceComplete: probeRawEvidenceComplete,
+    probeOverheadDifferenceNanoseconds: probeOverheadDifferenceNanoseconds)
 }
 
 /// A budget comparison is meaningful only when every system and trial used

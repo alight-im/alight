@@ -249,7 +249,8 @@ extension KernelScheduler {
     }
     var expired = false
     if let deadline, let record = unsafe record {
-      var now = time(at: Platform.counterTicks())
+      var counter = Platform.counterTicks()
+      var now = time(at: counter)
       if deadline <= now.monotonic {
         expired = true
       } else {
@@ -269,7 +270,8 @@ extension KernelScheduler {
           unsafe record.pointee.sleepTimer = nil
           unsafe record.pointee.sleepDeadline = .max
           cpu = Platform.currentCPU()
-          now = time(at: Platform.counterTicks())
+          counter = Platform.counterTicks()
+          now = time(at: counter)
         }
         if deadline <= now.monotonic {
           expired = true
@@ -280,9 +282,10 @@ extension KernelScheduler {
           {
             slack = timerTolerance(forSchedulingClass: qos)
           }
-          guard sleepTimerQueueMutationOwned(on: cpu),
-            let key = unsafe timers(cpu).pointee.arm(
-              deadline: deadline, at: now, tolerance: slack ?? .strict, cookie: thread)
+          guard let key = Platform.armSleepTimerAndRepair(
+            on: cpu, queue: &timers(cpu).pointee,
+            deadline: deadline, tolerance: slack ?? .strict, slack: nil, cookie: thread,
+            clock: clocks.pointee, counter: counter)
           else {
             leave(mask)
             return nil

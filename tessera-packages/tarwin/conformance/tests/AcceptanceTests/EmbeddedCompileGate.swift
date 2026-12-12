@@ -186,6 +186,27 @@ import Testing
   #expect(probesNative.contains(#"figures.note("unarmed-total-nanoseconds", result.unarmedBest)"#))
   #expect(probesNative.contains(#"figures.note("armed-total-nanoseconds", result.armedBest)"#))
   #expect(probesNative.contains("hit-overhead-nanoseconds"))
+  // The statistic's seven samples are repetitions, so the raw capture must
+  // retain both round totals of every repetition rather than only the best
+  // derived pair. These rows are audit evidence for the population the
+  // physical performance prefix claims.
+  #expect(probesNative.contains("var repetitionsMeasured: UInt64 = 0"))
+  #expect(probesNative.contains("var positiveRoundTotals = true"))
+  #expect(probesNative.contains("var unarmedTotals = InlineArray<7, UInt64>(repeating: 0)"))
+  #expect(probesNative.contains("var armedTotals = InlineArray<7, UInt64>(repeating: 0)"))
+  #expect(probesNative.contains("result.unarmedTotals[slot] = unarmed"))
+  #expect(probesNative.contains("result.armedTotals[slot] = armed"))
+  #expect(probesNative.contains("result.repetitionsMeasured == overheadRepetitions"))
+  for repetition in 1...7 {
+    #expect(
+      probesNative.contains(
+        "unarmed-repetition-\(repetition)-total-nanoseconds"),
+      Comment(rawValue: "missing unarmed repetition \(repetition)"))
+    #expect(
+      probesNative.contains(
+        "armed-repetition-\(repetition)-total-nanoseconds"),
+      Comment(rawValue: "missing armed repetition \(repetition)"))
+  }
 
   // The guest frame registry must expose the generic Hypervisor mechanism
   // cases whose behavior vocabulary the controller already seals. Otherwise a

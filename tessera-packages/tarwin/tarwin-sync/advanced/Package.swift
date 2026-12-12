@@ -33,13 +33,15 @@ import PackageDescription
 // whose consumer work runs only after exactly-once token and owner-side edge
 // consumption, scoped physical-address wake and
 // object-signal publication sections whose exact upfront key refusal or
-// deferred FIFO release surrounds throwing bodies correctly, and scoped
-// wait-queue observation sections that run consumer work only after exact
-// wake evidence, including edge snapshots whose owner-side consumption is
-// already complete, scoped permanent-completion, countdown-latch, event and
-// work-group observation sections whose consumer work runs only after exact
-// completion, open, signal or drain evidence, requeue classification and
-// lock-order depth/witness analysis.
+// deferred FIFO release surrounds throwing bodies correctly, scoped
+// physical-address requeue publication sections whose deferred exact FIFO
+// wake/move transfer preserves live-selection width refusal as atomic
+// evidence, and scoped wait-queue observation sections that run consumer
+// work only after exact wake evidence, including edge snapshots whose
+// owner-side consumption is already complete, scoped permanent-completion,
+// countdown-latch, event and work-group observation sections whose consumer
+// work runs only after exact completion, open, signal or drain evidence,
+// requeue classification and lock-order depth/witness analysis.
 // The package belongs to layer 2 with tarwin-sync; lower layers must not
 // depend on it, and nothing in it depends on a higher layer.
 let package = Package(

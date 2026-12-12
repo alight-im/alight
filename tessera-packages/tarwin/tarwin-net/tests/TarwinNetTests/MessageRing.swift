@@ -103,6 +103,22 @@ final class MessageRingTests: XCTestCase {
     }
   }
 
+  func testIcmpChecksumZeroingCrossesTheByteWrap() {
+    withRing(packets: 4, bytes: 8) { ring in
+      let filler = [UInt8](repeating: 9, count: 5)
+      XCTAssertTrue(filler.withPacketBytes { ring.append($0, origin: origin(1)) })
+      XCTAssertTrue([UInt8]([8]).withPacketBytes { ring.append($0, origin: origin(2)) })
+      ring.removeFirst()
+      let payload: [UInt8] = [1, 2, 0xaa, 0xbb, 5, 6, 7]
+      XCTAssertTrue(
+        payload.withPacketBytes { ring.appendZeroingIcmpChecksum($0, origin: origin(3)) })
+      let held = ring.message(at: 1)
+      XCTAssertGreaterThan(held.second.count, 0)
+      XCTAssertEqual(contents(held), [1, 2, 0, 0, 5, 6, 7])
+      XCTAssertEqual(held.origin, origin(3))
+    }
+  }
+
   func testMovingKeepsEveryMessageAndRefusesARingTooSmall() {
     withRing(packets: 8, bytes: 64) { ring in
       var model: [[UInt8]] = []

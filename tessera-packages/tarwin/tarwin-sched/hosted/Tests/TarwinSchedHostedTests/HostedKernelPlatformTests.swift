@@ -494,14 +494,14 @@ final class HostedKernelPlatformTests: XCTestCase {
   /// lane queues and scheduler source, and valid lanes are per-CPU objects.
   func testHostedTimerLanesValidateTheirFixedGeometry() throws {
     XCTAssertNil(HostedKernelTimerLanes(
-      cpuCount: 0, timerSlotsPerCPU: 1, centerSlotsPerCPU: 3, wakesSystem: true))
+      cpuCount: 0, timerSlotsPerCPU: 1, centerSlotsPerCPU: 4, wakesSystem: true))
     XCTAssertNil(HostedKernelTimerLanes(
-      cpuCount: 1, timerSlotsPerCPU: 0, centerSlotsPerCPU: 3, wakesSystem: true))
+      cpuCount: 1, timerSlotsPerCPU: 0, centerSlotsPerCPU: 4, wakesSystem: true))
     XCTAssertNil(HostedKernelTimerLanes(
-      cpuCount: 1, timerSlotsPerCPU: 1, centerSlotsPerCPU: 2, wakesSystem: true))
+      cpuCount: 1, timerSlotsPerCPU: 1, centerSlotsPerCPU: 3, wakesSystem: true))
 
     let lanes = try XCTUnwrap(HostedKernelTimerLanes(
-      cpuCount: 2, timerSlotsPerCPU: 1, centerSlotsPerCPU: 3, wakesSystem: true))
+      cpuCount: 2, timerSlotsPerCPU: 1, centerSlotsPerCPU: 4, wakesSystem: true))
     XCTAssertNotNil(lanes.lane(on: 0))
     XCTAssertNotNil(lanes.lane(on: 1))
     XCTAssertNil(lanes.lane(on: 2))
@@ -520,13 +520,149 @@ final class HostedKernelPlatformTests: XCTestCase {
     XCTAssertEqual(lanes.schedulerBinding(on: 0)?.token, HostedKernelTimerLanes.schedulerToken(on: 0))
     XCTAssertEqual(lanes.schedulerBinding(on: 1)?.cpu, 1)
     XCTAssertNil(lanes.schedulerBinding(on: 2))
+    XCTAssertEqual(lanes.sleepTimerBinding(on: 0)?.queueIdentity, 1)
+    XCTAssertEqual(lanes.sleepTimerBinding(on: 1)?.queueIdentity, 2)
+    XCTAssertNotNil(lanes.schedulerSources(on: 0))
+    XCTAssertNotNil(lanes.schedulerSources(on: 1))
+    XCTAssertNil(lanes.schedulerSources(on: 2))
 
     let machine = try XCTUnwrap(HostedMachine(cpuCount: 2, counter: .manual(start: 0)))
     let machineLanes = try XCTUnwrap(HostedKernelTimerLanes.pin(
-      machine: machine, timerSlotsPerCPU: 1, centerSlotsPerCPU: 3, wakesSystem: true))
+      machine: machine, timerSlotsPerCPU: 1, centerSlotsPerCPU: 4, wakesSystem: true))
     XCTAssertEqual(machineLanes.cpuCount, machine.cpuCount)
     XCTAssertNotNil(machineLanes.lane(on: machine.cpuCount - 1))
     XCTAssertNil(machineLanes.lane(on: machine.cpuCount))
+  }
+
+  /// Scheduler sleep arm, foreign cancellation and split draining use the
+  /// exact typed system-clock mutation boundary. Owner mutation repairs the
+  /// hosted comparator with its projection; foreign cancellation carries
+  /// center evidence rather than writing the other processor's compare.
+  func testHostedSleepTimerMutationUsesTypedSystemClockComposition() throws {
+    let fixture = HostedKernelPlatformOwner.fixture
+    let machine = fixture.machine
+    let clock = fixture.clockStorage.pointee
+    var slots = Array(repeating: TimerSlot(), count: 2)
+    try slots.withUnsafeMutableBufferPointer { storage in
+      guard var queue = unsafe OneShotTimers(
+        storage: storage, identity: 1, domain: .monotonic, wakesSystem: false)
+      else {
+        XCTFail("exact scheduler queue construction refused")
+        return
+      }
+      let armedAt = machine.counter()
+      let now = try XCTUnwrap(clock.read(counter: armedAt))
+      var armed: TimerKey?
+      try XCTUnwrap(machine.run(cpu: 0) {
+        armed = HostedTestPlatform.armSleepTimerAndRepair(
+          on: 0, queue: &queue, deadline: now.monotonic + 100,
+          tolerance: .strict, slack: nil, cookie: 66,
+          clock: clock, counter: armedAt)
+      })
+      XCTAssertNotNil(armed)
+      XCTAssertEqual(queue.count, 1)
+      let lane = try XCTUnwrap(fixture.timerLanes.lane(on: 0))
+      let sleepKey = try XCTUnwrap(fixture.timerLanes.sleepTimerBinding(on: 0)?.key)
+      let sample = try XCTUnwrap(clock.read(counter: machine.counter()))
+      XCTAssertEqual(lane.pointee.nextDeadline(at: sample)?.source, sleepKey)
+
+      var foreign: DeepTimerRemoteResult<Bool>?
+      let armedKey = try XCTUnwrap(armed)
+      try XCTUnwrap(machine.run(cpu: 1) {
+        foreign = HostedTestPlatform.cancelSleepTimerAndRemoteNeed(
+          on: 0, queue: &queue, armedKey,
+          clock: clock, counter: machine.counter())
+      })
+      let foreignResult = try XCTUnwrap(foreign)
+      XCTAssertEqual(foreignResult.mutation, true)
+      _ = try XCTUnwrap(foreignResult.need)
+      XCTAssertEqual(queue.count, 0)
+
+      let rearmedAt = machine.counter()
+      let rearmedNow = try XCTUnwrap(clock.read(counter: rearmedAt))
+      try XCTUnwrap(machine.run(cpu: 0) {
+        armed = HostedTestPlatform.armSleepTimerAndRepair(
+          on: 0, queue: &queue, deadline: rearmedNow.monotonic + 40,
+          tolerance: .strict, slack: nil, cookie: 67,
+          clock: clock, counter: rearmedAt)
+        XCTAssertTrue(machine.advanceCounter(by: 1_000))
+      })
+      var expiration = TimerExpiration(cookie: 0, expirations: 0, firedAt: 0, more: false)
+      var drained: Int?
+      try XCTUnwrap(machine.run(cpu: 0) {
+        drained = withUnsafeMutablePointer(to: &expiration) { pointer in
+          let output = UnsafeMutableBufferPointer(start: pointer, count: 1)
+          return HostedTestPlatform.drainSleepTimerExpirationsAndPublish(
+            on: 0, queue: &queue, clock: clock, counter: machine.counter(), output: output)
+        }
+        _ = HostedTestPlatform.finishDeepTimerInterrupt(on: 0)
+      })
+      XCTAssertEqual(drained, 1)
+      XCTAssertEqual(expiration.cookie, 67)
+      XCTAssertEqual(queue.count, 0)
+    }
+  }
+
+  /// Scheduler sleep migration uses the typed system-clock adapter in a
+  /// hosted deep composition. Exact key/queue ownership is validated before
+  /// export, the moved timer receives its destination key, both queue
+  /// projections are center state before return and the destination owner's
+  /// comparator need is the evidence sampled after publication.
+  func testHostedSleepTimerMigrationUsesTypedSystemClockOwnership() throws {
+    let fixture = HostedKernelPlatformOwner.fixture
+    let machine = fixture.machine
+    let clock = fixture.clockStorage.pointee
+    var sourceSlots = Array(repeating: TimerSlot(), count: 2)
+    var destinationSlots = Array(repeating: TimerSlot(), count: 2)
+    try sourceSlots.withUnsafeMutableBufferPointer { sourceStorage in
+      try destinationSlots.withUnsafeMutableBufferPointer { destinationStorage in
+        guard var source = unsafe OneShotTimers(
+          storage: sourceStorage, identity: 1, domain: .monotonic, wakesSystem: false),
+          var destination = unsafe OneShotTimers(
+            storage: destinationStorage, identity: 2, domain: .monotonic, wakesSystem: false)
+        else {
+          XCTFail("exact scheduler queue construction refused")
+          return
+        }
+        let now = try XCTUnwrap(clock.read(counter: machine.counter()))
+        let key = try XCTUnwrap(source.arm(
+          deadline: now.monotonic + 100, at: now, tolerance: .strict, cookie: 77))
+        let entries = UnsafeMutableBufferPointer<DeepTimerMigrationEntry>.allocate(capacity: 1)
+        let uninitializedKey = DeepTimerKey(domain: .monotonic, timer: key)
+        entries.initialize(repeating: DeepTimerMigrationEntry(
+          domain: .monotonic, cookie: 0,
+          source: uninitializedKey, destination: uninitializedKey))
+        defer {
+          entries.deinitialize()
+          entries.deallocate()
+        }
+
+        let remote = HostedTestPlatform.migrateSleepTimerQueueBatch(
+          from: 0, to: 1, sourceQueue: &source, destinationQueue: &destination,
+          clock: clock, counter: machine.counter(), output: entries)
+
+        XCTAssertEqual(remote.batch, DeepTimerMigrationBatch(moved: 1, remaining: 0, refused: false))
+        XCTAssertEqual(source.count, 0)
+        XCTAssertEqual(destination.count, 1)
+        XCTAssertEqual(entries[0].cookie, 77)
+        XCTAssertEqual(entries[0].source.timer, key)
+        XCTAssertNotEqual(entries[0].destination.timer, key)
+        XCTAssertNotNil(remote.destinationNeed)
+        let destinationLane = try XCTUnwrap(fixture.timerLanes.lane(on: 1))
+        let sleepKey = try XCTUnwrap(fixture.timerLanes.sleepTimerBinding(on: 1)?.key)
+        let sample = try XCTUnwrap(clock.read(counter: machine.counter()))
+        XCTAssertEqual(destinationLane.pointee.nextDeadline(at: sample)?.source, sleepKey)
+
+        let migratedKey = entries[0].destination.timer
+        try XCTUnwrap(machine.run(cpu: 1) {
+          let cleanup = HostedTestPlatform.cancelSleepTimerAndRemoteNeed(
+            on: 1, queue: &destination, migratedKey,
+            clock: clock, counter: machine.counter())
+          XCTAssertEqual(cleanup?.mutation, true)
+        })
+        XCTAssertEqual(destination.count, 0)
+      }
+    }
   }
 
   /// Evacuated scheduler withdrawal is gated on exact empty-processor
@@ -534,7 +670,7 @@ final class HostedKernelPlatformTests: XCTestCase {
   /// restores a fresh identity-valid registration when the CPU returns.
   func testHostedTimerLanesWithdrawAndRestoreEvacuatedSchedulerSources() throws {
     let lanes = try XCTUnwrap(HostedKernelTimerLanes(
-      cpuCount: 2, timerSlotsPerCPU: 1, centerSlotsPerCPU: 3, wakesSystem: true))
+      cpuCount: 2, timerSlotsPerCPU: 1, centerSlotsPerCPU: 4, wakesSystem: true))
     let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
     var hardware0 = HostedLaneTestHardware()
     var hardware1 = HostedLaneTestHardware()
@@ -849,7 +985,8 @@ final class HostedKernelPlatformTests: XCTestCase {
     var withdrawn: KernelSchedulerWakeResult?
     try XCTUnwrap(machine.run(cpu: 0) {
       programmed = HostedTestPlatform.programWake(
-        on: 0, schedulerWake: .atMonotonic(schedulerDeadline), at: armedTime)
+        on: 0, schedulerWake: KernelSchedulerWakeSources(
+          execution: .atMonotonic(schedulerDeadline), sleepTimers: .none), at: armedTime)
       HostedTestPlatform.restoreInterrupts(0)
 
       XCTAssertTrue(machine.advanceCounter(by: 79))
@@ -862,7 +999,7 @@ final class HostedKernelPlatformTests: XCTestCase {
         HostedTestPlatform.beginDeepTimerInterrupt(on: 0, into: buffer)
       }
       end = HostedTestPlatform.finishDeepTimerInterrupt(on: 0)
-      withdrawn = HostedTestPlatform.programWake(on: 0, schedulerWake: .none, at: armedTime)
+      withdrawn = HostedTestPlatform.programWake(on: 0, schedulerWake: KernelSchedulerWakeSources(execution: .none, sleepTimers: .none), at: armedTime)
     })
 
     XCTAssertEqual(programmed, .programmed(objectDeadline))

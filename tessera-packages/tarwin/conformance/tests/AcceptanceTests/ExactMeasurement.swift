@@ -28,6 +28,27 @@ private func exactFixture(key: String) throws -> (URL, Reference, Budget, UUID) 
   }
 }
 
+@Test func exactMeasurementsCompareWithTargetIntegerFiguresWithoutFloatingPoint() throws {
+  func value(_ text: String) throws -> ExactDecimalMeasurement {
+    try #require(exactPositiveMeasurement(text))
+  }
+  #expect(exactDecimalMeasurementEqualsUInt64(try value("40"), 40))
+  #expect(exactDecimalMeasurementEqualsUInt64(try value("40.0"), 40))
+  #expect(exactDecimalMeasurementEqualsUInt64(try value("0040.00"), 40))
+  #expect(!exactDecimalMeasurementEqualsUInt64(try value("40.0001"), 40))
+  #expect(!exactDecimalMeasurementEqualsUInt64(try value("39.9999"), 40))
+  #expect(!exactDecimalMeasurementEqualsUInt64(try value("41"), 40))
+  #expect(
+    exactDecimalMeasurementEqualsUInt64Quotient(
+      try value("40.000244140625"), numerator: 40 * 4096 + 1, denominator: 4096))
+  #expect(
+    !exactDecimalMeasurementEqualsUInt64Quotient(
+      try value("40"), numerator: 40 * 4096 + 1, denominator: 4096))
+  #expect(
+    !exactDecimalMeasurementEqualsUInt64Quotient(
+      try value("40.000244140626"), numerator: 40 * 4096 + 1, denominator: 4096))
+}
+
 @Test func fileSystemComparatorSelectionUsesTheStrongerExactMeanForTheGateDirection() throws {
   func series(_ text: String) throws -> [ExactDecimalMeasurement] {
     Array(repeating: try #require(exactPositiveMeasurement(text)), count: 10)

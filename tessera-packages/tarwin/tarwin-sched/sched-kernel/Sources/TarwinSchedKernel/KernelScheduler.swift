@@ -666,7 +666,7 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
     if let pass = clusterPassDeadline(cpu, busy: to != 0, switched: from != to, now: now.monotonic) {
       event = event.map { min($0, pass) } ?? pass
     }
-    let schedulerWake = unsafe combinedWakeProgramming(
+    let schedulerWake = unsafe KernelSchedulerWakeSources(
       schedulerSliceEnd: event,
       timerWake: timers(cpu).pointee.nextWake(
         clock: clocks.pointee, counter: counter, preparingSleep: false),
@@ -836,13 +836,20 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
     let cpu = Platform.currentCPU()
     var now = time(at: Platform.counterTicks())
     var woken = 0
-    // Expiration draining is queue mutation too: without positive ownership
-    // evidence the bounded interrupt leaves every timer in place rather than
-    // draining one owner's deadlines through another registration.
-    let sleepQueueOwned = sleepTimerQueueMutationOwned(on: cpu)
-    while sleepQueueOwned, woken < policy.timerBatch,
-      let due = unsafe timers(cpu).pointee.takeExpiration(at: now)
-    {
+    // Expiration draining is queue mutation too. The platform hook validates
+    // the exact owner, drains one bounded packet in deadline order and, in a
+    // deep composition, republishes that post-mutation projection before the
+    // scheduler can temporarily release its lock for direct-wait delivery.
+    while woken < policy.timerBatch {
+      var expirationStorage = TimerExpiration(cookie: 0, expirations: 0, firedAt: 0, more: false)
+      let drained = unsafe withUnsafeMutablePointer(to: &expirationStorage) { expirationPointer in
+        let output = UnsafeMutableBufferPointer(start: expirationPointer, count: 1)
+        return Platform.drainSleepTimerExpirationsAndPublish(
+          on: cpu, queue: &timers(cpu).pointee,
+          clock: clocks.pointee, counter: Platform.counterTicks(), output: output)
+      }
+      guard let drained, drained == 1 else { break }
+      let due = expirationStorage
       woken += 1
       // The timer is gone from the queue: the thread has none to take back.
       guard let record = unsafe Platform.record(of: due.cookie) else { continue }

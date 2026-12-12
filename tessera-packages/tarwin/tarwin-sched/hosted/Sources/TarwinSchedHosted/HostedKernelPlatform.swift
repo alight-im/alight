@@ -566,6 +566,10 @@ public protocol HostedKernelSchedulerOwner {
   /// the platform proves that key/token identity before publishing, programming
   /// or routing an interrupt through it.
   static func deepTimerSchedulerSource(on cpu: Int) -> DeepDeadlineKey?
+  /// The exact sleep-queue projection registration in the same lane. Its
+  /// live registration must be Monotonic and carry the processor sleep
+  /// queue's nonzero construction identity as its token.
+  static func deepTimerSleepTimerSource(on cpu: Int) -> DeepDeadlineKey?
   /// The kernel clock object of the same counter epoch as the hosted machine.
   static func deepTimerClocks() -> UnsafePointer<SystemClocks>?
   /// Withdraw an evacuated processor's scheduler registration on that
@@ -631,6 +635,7 @@ extension HostedKernelSchedulerOwner {
   /// programming of `KernelSchedulerPlatform`.
   public static func deepTimerLane(on cpu: Int) -> UnsafeMutablePointer<DeepTimerLane>? { nil }
   public static func deepTimerSchedulerSource(on cpu: Int) -> DeepDeadlineKey? { nil }
+  public static func deepTimerSleepTimerSource(on cpu: Int) -> DeepDeadlineKey? { nil }
   public static func deepTimerClocks() -> UnsafePointer<SystemClocks>? { nil }
   public static func withdrawEvacuatedDeepTimerSchedulerOnOwner(
     _ cpu: Int, evacuation: KernelSchedulerEvacuation, clock: SystemClocks
@@ -1136,27 +1141,30 @@ public enum HostedKernelSchedulerPlatform<Owner: HostedKernelSchedulerOwner>: Ke
   /// architectural compare. Without a lane this preserves the legacy direct
   /// comparator composition exactly.
   public static func programWake(
-    on cpu: Int, schedulerWake: SchedulerWakeProgramming, at now: SystemTime
+    on cpu: Int, schedulerWake: KernelSchedulerWakeSources, at now: SystemTime
   ) -> KernelSchedulerWakeResult {
     if let lane = Owner.deepTimerLane(on: cpu),
-      let source = Owner.deepTimerSchedulerSource(on: cpu),
       let clocks = Owner.deepTimerClocks()
     {
-      guard let binding = KernelSchedulerDeepDeadlineBinding(
-        cpu: cpu, key: source, lane: lane.pointee)
+      guard let executionKey = Owner.deepTimerSchedulerSource(on: cpu),
+        let sleepKey = Owner.deepTimerSleepTimerSource(on: cpu),
+        let sources = KernelSchedulerDeepDeadlineSources(
+          cpu: cpu, executionKey: executionKey, sleepTimerKey: sleepKey,
+          lane: lane.pointee)
       else { return .refused }
       var hardware = HostedKernelDeadlineHardware<Owner>(machine: machine)
-      return programKernelSchedulerWake(
-        lane: &lane.pointee, binding: binding, schedulerWake: schedulerWake,
+      return programKernelSchedulerWakeSources(
+        lane: &lane.pointee, sources: sources, schedulerWake: schedulerWake,
         clock: clocks.pointee, hardware: &hardware)
     }
 
     let objectWake = monotonicWakeProgramming(timerObjectsWake(on: cpu, at: now), at: now)
+    let combinedWake = schedulerWake.combined
     var schedulerDeadline: UInt64?
     var objectDeadline: UInt64?
-    if case .atMonotonic(let deadline) = schedulerWake { schedulerDeadline = deadline }
+    if case .atMonotonic(let deadline) = combinedWake { schedulerDeadline = deadline }
     if case .atMonotonic(let deadline) = objectWake { objectDeadline = deadline }
-    if schedulerWake == .unavailable || objectWake == .unavailable { return .unavailable }
+    if combinedWake == .unavailable || objectWake == .unavailable { return .unavailable }
     let programmed: UInt64?
     switch (schedulerDeadline, objectDeadline) {
     case (nil, nil): programmed = nil
@@ -1176,17 +1184,19 @@ public enum HostedKernelSchedulerPlatform<Owner: HostedKernelSchedulerOwner>: Ke
   /// composition without a lane has no split pass and keeps the direct
   /// programming behavior.
   public static func publishWake(
-    on cpu: Int, schedulerWake: SchedulerWakeProgramming, at now: SystemTime
+    on cpu: Int, schedulerWake: KernelSchedulerWakeSources, at now: SystemTime
   ) -> KernelSchedulerWakeResult {
     if let lane = Owner.deepTimerLane(on: cpu),
-      let source = Owner.deepTimerSchedulerSource(on: cpu),
       let clocks = Owner.deepTimerClocks()
     {
-      guard let binding = KernelSchedulerDeepDeadlineBinding(
-        cpu: cpu, key: source, lane: lane.pointee)
+      guard let executionKey = Owner.deepTimerSchedulerSource(on: cpu),
+        let sleepKey = Owner.deepTimerSleepTimerSource(on: cpu),
+        let sources = KernelSchedulerDeepDeadlineSources(
+          cpu: cpu, executionKey: executionKey, sleepTimerKey: sleepKey,
+          lane: lane.pointee)
       else { return .refused }
-      return publishKernelSchedulerWakeResult(
-        lane: &lane.pointee, binding: binding, schedulerWake: schedulerWake,
+      return publishKernelSchedulerWakeSourcesResult(
+        lane: &lane.pointee, sources: sources, schedulerWake: schedulerWake,
         clock: clocks.pointee, counter: counterTicks()) ?? .refused
     }
     return programWake(on: cpu, schedulerWake: schedulerWake, at: now)
@@ -1200,13 +1210,16 @@ public enum HostedKernelSchedulerPlatform<Owner: HostedKernelSchedulerOwner>: Ke
     on cpu: Int, into output: UnsafeMutableBufferPointer<DeepTimerExpiration>
   ) -> KernelSchedulerComparatorInterruptBegin? {
     guard let lane = Owner.deepTimerLane(on: cpu),
-      let source = Owner.deepTimerSchedulerSource(on: cpu),
+      let executionKey = Owner.deepTimerSchedulerSource(on: cpu),
+      let sleepKey = Owner.deepTimerSleepTimerSource(on: cpu),
       let clocks = Owner.deepTimerClocks(),
-      let binding = KernelSchedulerDeepDeadlineBinding(cpu: cpu, key: source, lane: lane.pointee)
+      let sources = KernelSchedulerDeepDeadlineSources(
+        cpu: cpu, executionKey: executionKey, sleepTimerKey: sleepKey,
+        lane: lane.pointee)
     else { return nil }
     var hardware = HostedKernelDeadlineHardware<Owner>(machine: machine)
     return beginKernelSchedulerComparatorInterrupt(
-      lane: &lane.pointee, binding: binding, clock: clocks.pointee,
+      lane: &lane.pointee, sources: sources, clock: clocks.pointee,
       hardware: &hardware, into: output)
   }
 
@@ -1234,16 +1247,182 @@ public enum HostedKernelSchedulerPlatform<Owner: HostedKernelSchedulerOwner>: Ke
     on cpu: Int, queue: borrowing OneShotTimers
   ) -> Bool {
     guard let lane = Owner.deepTimerLane(on: cpu),
-      let source = Owner.deepTimerSchedulerSource(on: cpu)
+      let executionKey = Owner.deepTimerSchedulerSource(on: cpu),
+      let sleepKey = Owner.deepTimerSleepTimerSource(on: cpu)
     else {
       guard let identity = kernelSchedulerSleepQueueIdentity(on: cpu) else { return false }
       return queue.queueIdentity == identity && queue.timerDomain == .monotonic
         && !queue.acceptsWakeSources
     }
-    guard let binding = KernelSchedulerDeepDeadlineBinding(
-      cpu: cpu, key: source, lane: lane.pointee)
+    guard let sources = KernelSchedulerDeepDeadlineSources(
+      cpu: cpu, executionKey: executionKey, sleepTimerKey: sleepKey,
+      lane: lane.pointee)
     else { return false }
-    return binding.ownsSleepQueue(queue, in: lane.pointee)
+    return sources.ownsSleepQueue(queue, in: lane.pointee)
+  }
+
+  /// Arm through the exact system-clock mutation boundary when the lane is
+  /// composed. Queue mutation, center projection and the owning CPU's
+  /// comparator repair are one serialized operation; the scheduler's later
+  /// settle then folds this already exact queue evidence with execution
+  /// evidence without needing a second queue mutation.
+  public static func armSleepTimerAndRepair(
+    on cpu: Int, queue: inout OneShotTimers,
+    deadline: UInt64, tolerance: TimerTolerance, slack: UInt64?, cookie: UInt64,
+    clock: SystemClocks, counter: UInt64
+  ) -> TimerKey? {
+    guard let lane = Owner.deepTimerLane(on: cpu),
+      let key = Owner.deepTimerSleepTimerSource(on: cpu),
+      let binding = kernelSchedulerSleepTimerDeadlineBinding(
+        cpu: cpu, key: key, lane: lane.pointee),
+      machine.currentCPU == cpu,
+      queue.queueIdentity == binding.queueIdentity,
+      queue.timerDomain == .monotonic
+    else {
+      guard Owner.deepTimerLane(on: cpu) == nil else { return nil }
+      guard let identity = kernelSchedulerSleepQueueIdentity(on: cpu),
+        queue.queueIdentity == identity,
+        queue.timerDomain == .monotonic,
+        !queue.acceptsWakeSources,
+        let now = clock.read(counter: counter)
+      else { return nil }
+      return queue.arm(
+        deadline: deadline, at: now, tolerance: tolerance, slack: slack, cookie: cookie)
+    }
+    var hardware = HostedKernelDeadlineHardware<Owner>(machine: machine)
+    let armed = binding.armAndReplan(
+      queue: &queue, into: &lane.pointee,
+      deadline: deadline, clock: clock, counter: counter, hardware: &hardware,
+      tolerance: tolerance, slack: slack, cookie: cookie)
+    return armed.mutation
+  }
+
+  /// Cancel through the owner-local or foreign system-clock mutation
+  /// boundary. Owner-local cancellation repairs the hosted comparator in the
+  /// same operation; foreign cancellation returns the exact center kick
+  /// evidence and never writes another processor's compare register.
+  public static func cancelSleepTimerAndRemoteNeed(
+    on cpu: Int, queue: inout OneShotTimers, _ key: TimerKey,
+    clock: SystemClocks, counter: UInt64
+  ) -> DeepTimerRemoteResult<Bool>? {
+    guard let lane = Owner.deepTimerLane(on: cpu),
+      let source = Owner.deepTimerSleepTimerSource(on: cpu),
+      let binding = kernelSchedulerSleepTimerDeadlineBinding(
+        cpu: cpu, key: source, lane: lane.pointee),
+      queue.queueIdentity == binding.queueIdentity,
+      queue.timerDomain == .monotonic
+    else {
+      guard Owner.deepTimerLane(on: cpu) == nil else { return nil }
+      guard let identity = kernelSchedulerSleepQueueIdentity(on: cpu),
+        queue.queueIdentity == identity,
+        queue.timerDomain == .monotonic,
+        !queue.acceptsWakeSources
+      else { return nil }
+      return DeepTimerRemoteResult(mutation: queue.cancel(key), need: nil)
+    }
+    if machine.currentCPU == cpu {
+      var hardware = HostedKernelDeadlineHardware<Owner>(machine: machine)
+      let cancelled = binding.cancelAndReplan(
+        queue: &queue, into: &lane.pointee, key,
+        clock: clock, counter: counter, hardware: &hardware)
+      return DeepTimerRemoteResult(mutation: cancelled.mutation, need: nil)
+    }
+    return binding.cancelAndRemoteNeed(
+      queue: &queue, into: &lane.pointee, key, clock: clock, counter: counter)
+  }
+
+  /// Drain exact expirations through the split system-clock boundary. The
+  /// operation republishes after a nonzero drain but deliberately does not
+  /// write the comparator: split service uses the lane finish pass, and
+  /// unsplit service reaches the scheduler's normal settle.
+  public static func drainSleepTimerExpirationsAndPublish(
+    on cpu: Int, queue: inout OneShotTimers,
+    clock: SystemClocks, counter: UInt64,
+    output: UnsafeMutableBufferPointer<TimerExpiration>
+  ) -> Int? {
+    guard let lane = Owner.deepTimerLane(on: cpu),
+      let key = Owner.deepTimerSleepTimerSource(on: cpu),
+      let binding = kernelSchedulerSleepTimerDeadlineBinding(
+        cpu: cpu, key: key, lane: lane.pointee),
+      machine.currentCPU == cpu,
+      queue.queueIdentity == binding.queueIdentity,
+      queue.timerDomain == .monotonic
+    else {
+      guard Owner.deepTimerLane(on: cpu) == nil else { return nil }
+      guard let identity = kernelSchedulerSleepQueueIdentity(on: cpu),
+        queue.queueIdentity == identity,
+        queue.timerDomain == .monotonic,
+        !queue.acceptsWakeSources
+      else { return nil }
+      guard let now = clock.read(counter: counter) else { return 0 }
+      return unsafe queue.takeExpirationBatch(at: now, into: output)
+    }
+    return unsafe binding.takeExpirationBatchAndPublish(
+      queue: &queue, into: &lane.pointee,
+      clock: clock, counter: counter, output: output)
+  }
+
+  /// Migrate exact sleep-timer ownership through the typed system-clock
+  /// adapter when both processors have deadline-center lanes. The adapter
+  /// validates both live key/queue identity pairs before export and publishes
+  /// both exact queue projections before returning owner-kick evidence. The
+  /// scheduler's own execution sources are deliberately not part of the plan:
+  /// they carry no sleep evidence in the split composition. Without lanes the
+  /// direct-comparator transfer remains exactly the same queue operation.
+  public static func migrateSleepTimerQueueBatch(
+    from sourceCPU: Int, to destinationCPU: Int,
+    sourceQueue: inout OneShotTimers, destinationQueue: inout OneShotTimers,
+    clock: SystemClocks, counter: UInt64,
+    output: UnsafeMutableBufferPointer<DeepTimerMigrationEntry>
+  ) -> DeepSystemClockMigrationRemote {
+    let maybeSourceLane = Owner.deepTimerLane(on: sourceCPU)
+    let maybeDestinationLane = Owner.deepTimerLane(on: destinationCPU)
+    if maybeSourceLane == nil && maybeDestinationLane == nil {
+      return migrateKernelSchedulerSleepTimerQueueBatchDirect(
+        from: sourceCPU, to: destinationCPU,
+        sourceQueue: &sourceQueue, destinationQueue: &destinationQueue,
+        output: output)
+    }
+    guard let sourceLane = maybeSourceLane,
+      let destinationLane = maybeDestinationLane
+    else {
+      return DeepSystemClockMigrationRemote(
+        batch: DeepTimerMigrationBatch(
+          moved: 0, remaining: sourceQueue.count, refused: true),
+        sourceNeed: nil, destinationNeed: nil)
+    }
+
+    // On the destination owner migration, projection publication and the
+    // architectural comparator repair are one serialized operation. The
+    // repair happens even when validation refuses destructive export,
+    // exactly as the destination-owner system-clock migration form requires;
+    // foreign destinations instead consume the remote need below.
+    guard let sourceKey = Owner.deepTimerSleepTimerSource(on: sourceCPU),
+      let destinationKey = Owner.deepTimerSleepTimerSource(on: destinationCPU),
+      let sourceIdentity = kernelSchedulerSleepQueueIdentity(on: sourceCPU),
+      let destinationIdentity = kernelSchedulerSleepQueueIdentity(on: destinationCPU),
+      let plan = DeepSystemClockMigrationPlan(
+        domain: .monotonic, sourceKey: sourceKey, destinationKey: destinationKey,
+        sourceQueueIdentity: sourceIdentity, destinationQueueIdentity: destinationIdentity)
+    else {
+      if machine.currentCPU == destinationCPU {
+        var hardware = HostedKernelDeadlineHardware<Owner>(machine: machine)
+        _ = unsafe destinationLane.pointee.replanComparator(clock: clock, hardware: &hardware)
+      }
+      return DeepSystemClockMigrationRemote(
+        batch: DeepTimerMigrationBatch(
+          moved: 0, remaining: sourceQueue.count, refused: true),
+        sourceNeed: nil, destinationNeed: nil)
+    }
+    let remote = unsafe plan.migrateAndRemoteNeed(
+      sourceQueue: &sourceQueue, destinationQueue: &destinationQueue,
+      sourceLane: &sourceLane.pointee, destinationLane: &destinationLane.pointee,
+      clock: clock, counter: counter, output: output)
+    if machine.currentCPU == destinationCPU {
+      var hardware = HostedKernelDeadlineHardware<Owner>(machine: machine)
+      _ = unsafe destinationLane.pointee.replanComparator(clock: clock, hardware: &hardware)
+    }
+    return remote
   }
 
   /// The hosted owner carries the pinned lanes and stable scheduler keys; the

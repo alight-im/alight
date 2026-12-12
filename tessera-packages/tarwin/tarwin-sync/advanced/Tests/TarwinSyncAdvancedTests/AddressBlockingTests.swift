@@ -393,4 +393,209 @@ final class AddressBlockingTests: XCTestCase {
         load: { 3 }, now: { 0 }),
       .woken)
   }
+
+  /// A scoped requeue pairs its body result with exact wake/move evidence.
+  /// The arbitrary body completes before publication, while the target owner
+  /// sample remains a publication-edge decision rather than a pre-body sample.
+  func testScopedRequeueReturnsEvidenceAndPublishesAfterBody() throws {
+    let fixture = try XCTUnwrap(AddressBlockingFixture(bucketCount: 4, sleeperCount: 4))
+    var machine = AddressBlockingTestMachine()
+    let source = WaitAddress(frame: 90, offset: 8)
+    let target = WaitAddress(frame: 91, offset: 16)
+    var tickets: [SleepTicket] = []
+    for slot in 0..<3 {
+      guard
+        case .blocked(let ticket) = fixture.queue.pointee.arm(
+          slot: slot, key: source, width: 4, expected: 0, deadline: .max,
+          load: { 0 }, now: { 0 }, change: { machine.publishAddressChange($0) })
+      else { return XCTFail("source waiter \(slot) was not admitted") }
+      tickets.append(ticket)
+    }
+    machine.changes.removeAll()
+    var ownerSamples = 0
+    var bodySawNoPublication = false
+
+    let result: BlockingScopedAddressRequeueResult<Int> =
+      fixture.queue.pointee.withRequeueBlocking(
+        from: source, wake: 1, to: target, move: 1, machine: &machine,
+        newOwner: {
+          ownerSamples += 1
+          return 91
+        }
+      ) {
+        bodySawNoPublication = machine.changes.isEmpty && ownerSamples == 0
+        return 42
+      }
+
+    guard case .requeued(let value, woken: let woken, moved: let moved) = consume result
+    else { return XCTFail("scoped requeue did not preserve exact evidence") }
+    XCTAssertEqual(value, 42)
+    XCTAssertEqual(woken, 1)
+    XCTAssertEqual(moved, 1)
+    XCTAssertTrue(bodySawNoPublication)
+    XCTAssertEqual(ownerSamples, 1)
+
+    guard machine.changes.count == 2 else {
+      return XCTFail("scoped requeue published \(machine.changes.count) edges, not ready+move")
+    }
+    if case .ready(let ticket, from: let from, owner: _, reason: let reason) = machine.changes[0] {
+      XCTAssertEqual(ticket, tickets[0])
+      XCTAssertTrue(from.same(source))
+      XCTAssertEqual(reason, .woken)
+    } else {
+      XCTFail("first scoped requeue edge was not exact ready evidence")
+    }
+    if case .move(
+      let ticket, from: let from, to: let to, oldOwner: 0, newOwner: 91) = machine.changes[1]
+    {
+      XCTAssertEqual(ticket, tickets[1])
+      XCTAssertTrue(from.same(source))
+      XCTAssertTrue(to.same(target))
+    } else {
+      XCTFail("second scoped requeue edge was not exact move evidence")
+    }
+
+    // The waiter beyond both counts remains asleep on the source key.
+    machine.changes.removeAll()
+    XCTAssertTrue(
+      fixture.queue.pointee.finish(tickets[2], reason: .timeout) {
+        machine.publishAddressChange($0)
+      })
+  }
+
+  /// A statically invalid requeue key shape is exact upfront refusal: no body
+  /// runs and the queue publishes nothing. Distinctness is part of the static
+  /// shape because the operation itself always rejects source == target.
+  func testScopedRequeueInvalidKeysRunNoBody() throws {
+    let fixture = try XCTUnwrap(AddressBlockingFixture())
+    var machine = AddressBlockingTestMachine()
+    let key = WaitAddress(frame: 92, offset: 0)
+    var bodyRuns = 0
+
+    let result: BlockingScopedAddressRequeueResult<Int> =
+      fixture.queue.pointee.withRequeueBlocking(
+        from: key, wake: 1, to: key, move: 1, machine: &machine
+      ) {
+        bodyRuns += 1
+        return 1
+      }
+    guard case .invalid = consume result else {
+      return XCTFail("same-key scoped requeue was not refused upfront")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertTrue(machine.changes.isEmpty)
+  }
+
+  /// Width incompatibility is live-selection evidence, not static key
+  /// invalidity. The body result is preserved, no waiter is woken or moved,
+  /// and the exact wide waiter remains asleep at the source for a later wake.
+  func testScopedRequeueIncompatibleWideTargetIsAtomicEvidence() throws {
+    let fixture = try XCTUnwrap(AddressBlockingFixture(bucketCount: 4, sleeperCount: 2))
+    var machine = AddressBlockingTestMachine()
+    let source = WaitAddress(frame: 93, offset: 8)
+    let target32Only = WaitAddress(frame: 94, offset: 20)
+    guard
+      case .blocked(let ticket) = fixture.queue.pointee.arm(
+        slot: 0, key: source, width: 8, expected: 0, deadline: .max,
+        load: { 0 }, now: { 0 }, change: { machine.publishAddressChange($0) })
+    else { return XCTFail("wide source waiter was not admitted") }
+    machine.changes.removeAll()
+
+    let result: BlockingScopedAddressRequeueResult<Int> =
+      fixture.queue.pointee.withRequeueBlocking(
+        from: source, wake: 0, to: target32Only, move: 1, machine: &machine
+      ) { 17 }
+    guard case .incompatibleTarget(let value) = consume result else {
+      return XCTFail("wide scoped requeue did not report exact refusal evidence")
+    }
+    XCTAssertEqual(value, 17)
+    XCTAssertTrue(machine.changes.isEmpty)
+    XCTAssertTrue(
+      fixture.queue.pointee.finish(ticket, reason: .timeout) {
+        machine.publishAddressChange($0)
+      })
+  }
+
+  /// A throwing scoped requeue body does not strand the publication: the
+  /// deferred requeue still wakes and moves its exact FIFO selection before
+  /// the error escapes.
+  func testScopedRequeuePublishesAcrossThrow() throws {
+    let fixture = try XCTUnwrap(AddressBlockingFixture(bucketCount: 4, sleeperCount: 4))
+    var machine = AddressBlockingTestMachine()
+    let source = WaitAddress(frame: 95, offset: 0)
+    let target = WaitAddress(frame: 96, offset: 0)
+    for slot in 0..<2 {
+      guard
+        case .blocked = fixture.queue.pointee.arm(
+          slot: slot, key: source, width: 4, expected: 0, deadline: .max,
+          load: { 0 }, now: { 0 }, change: { machine.publishAddressChange($0) })
+      else { return XCTFail("source waiter \(slot) was not admitted") }
+    }
+    machine.changes.removeAll()
+    var bodyRuns = 0
+
+    do {
+      let throwing: BlockingScopedAddressRequeueResult<Int> =
+        try fixture.queue.pointee.withRequeueBlocking(
+          from: source, wake: 1, to: target, move: 1, machine: &machine
+        ) { () -> Int in
+          bodyRuns += 1
+          throw ScopedAddressWakeFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped requeue returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedAddressWakeFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(machine.readyCount(reason: .woken), 1)
+    XCTAssertTrue(machine.changes.contains { change in
+      if case .move = change { return true }
+      return false
+    })
+  }
+
+  /// The interrupt-safe scoped requeue keeps the body outside the mask and
+  /// uses one mask/restore pair across the complete ordered two-bucket
+  /// publication edge, including width validation and scheduler forwarding.
+  func testScopedRequeueInterruptsMasksOrderedBucketSectionOnly() throws {
+    let fixture = try XCTUnwrap(AddressBlockingFixture(bucketCount: 4, sleeperCount: 2))
+    var machine = AddressBlockingTestMachine()
+    let source = WaitAddress(frame: 97, offset: 0)
+    let target = WaitAddress(frame: 98, offset: 0)
+    guard
+      case .blocked = fixture.queue.pointee.arm(
+        slot: 0, key: source, width: 4, expected: 0, deadline: .max,
+        load: { 0 }, now: { 0 }, change: { machine.publishAddressChange($0) })
+    else { return XCTFail("source waiter was not admitted") }
+    machine.changes.removeAll()
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 66
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    let result: BlockingScopedAddressRequeueResult<Int> =
+      fixture.queue.pointee.withRequeueBlockingInterrupts(
+        from: source, wake: 0, to: target, move: 1, machine: &machine,
+        mask: mask, restore: restore
+      ) {
+        XCTAssertTrue(events.isEmpty)
+        return 5
+      }
+    guard case .requeued(_, woken: 0, moved: 1) = consume result else {
+      return XCTFail("masked scoped requeue did not preserve move evidence")
+    }
+    XCTAssertEqual(events, ["mask", "restore:66"])
+    XCTAssertTrue(machine.changes.contains { change in
+      if case .move(_, from: let from, to: let to, oldOwner: _, newOwner: _) = change {
+        return from.same(source) && to.same(target)
+      }
+      return false
+    })
+  }
+
 }

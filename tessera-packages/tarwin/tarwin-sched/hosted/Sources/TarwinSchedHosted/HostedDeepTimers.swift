@@ -30,17 +30,17 @@ public struct HostedKernelDeadlineHardware<Owner: HostedKernelSchedulerOwner>:
 /// Fixed per-CPU deep-timer lanes for a hosted kernel composition.
 ///
 /// Every CPU has the Monotonic and Boot queues timer objects use, a deadline
-/// center with room for the scheduler source the platform publishes and any
-/// further accounting or subsystem sources the kernel registers, and a stable
-/// scheduler registration of that center. The storage is pinned for the
-/// machine's lifetime. Mutating a lane remains serialized exactly as
+/// center with room for the scheduler execution and exact sleep-queue
+/// sources the platform publishes and any further accounting or subsystem
+/// sources the kernel registers, plus stable registrations of both. The storage
+/// is pinned for the machine's lifetime. Mutating a lane remains serialized exactly as
 /// `DeepTimerLane` requires; these accessors expose the pinned objects and do
 /// not add a second synchronization domain.
 public final class HostedKernelTimerLanes: @unchecked Sendable {
-  /// Stable center token of one processor's coalesced scheduler wake source.
+  /// Stable center token of one processor's scheduler execution wake source.
   /// The high-bit scheduler namespace keeps this positive identity distinct
-  /// from the lane-owned queue registrations and from timer-object or
-  /// CPU-accounting queue identities.
+  /// from exact queue registrations and from timer-object or CPU-accounting
+  /// queue identities.
   public static func schedulerToken(on cpu: Int) -> UInt64? {
     kernelSchedulerDeepDeadlineToken(on: cpu)
   }
@@ -56,6 +56,10 @@ public final class HostedKernelTimerLanes: @unchecked Sendable {
   /// even when they name different processors. Each element is still mutated
   /// only under the hotplug serialization that owns that processor transition.
   private let schedulerSourceStorage: UnsafeMutableBufferPointer<DeepDeadlineKey?>
+  /// One independently stored exact sleep-queue registration key per CPU.
+  /// It is separate from the execution key so hotplug restoration and remote
+  /// withdrawal never have to infer one center source from the other.
+  private let sleepTimerSourceStorage: UnsafeMutableBufferPointer<DeepDeadlineKey?>
   private var initializedLanes = 0
   private var monotonicStorage: [UnsafeMutableBufferPointer<TimerSlot>] = []
   private var bootStorage: [UnsafeMutableBufferPointer<TimerSlot>] = []
@@ -77,16 +81,16 @@ public final class HostedKernelTimerLanes: @unchecked Sendable {
   }
 
   /// Construct lanes for every CPU. Nil when a count is invalid, center
-  /// storage cannot hold the two lane publications plus the scheduler, or a
-  /// lane rejects its fixed storage. On failure every partial allocation is
-  /// released before the initializer returns. Machine compositions normally
+  /// storage cannot hold the two lane publications plus both scheduler
+  /// sources, or a lane rejects its fixed storage. On failure every partial
+  /// allocation is released before the initializer returns. Machine compositions normally
   /// use `pin(machine:timerSlotsPerCPU:centerSlotsPerCPU:wakesSystem:)`; this
   /// count form is the validated primitive beneath it.
   public init?(cpuCount: Int, timerSlotsPerCPU: Int, centerSlotsPerCPU: Int, wakesSystem: Bool) {
     guard cpuCount > 0, cpuCount <= SchedulerPlacementBoard.maximumCPUs,
       timerSlotsPerCPU > 0,
       timerSlotsPerCPU <= OneShotTimers.maximumSlots,
-      centerSlotsPerCPU >= 3, centerSlotsPerCPU <= DeepDeadlineCenter.maximumSlots
+      centerSlotsPerCPU >= 4, centerSlotsPerCPU <= DeepDeadlineCenter.maximumSlots
     else { return nil }
     self.cpuCount = cpuCount
     self.timerSlotsPerCPU = timerSlotsPerCPU
@@ -94,6 +98,8 @@ public final class HostedKernelTimerLanes: @unchecked Sendable {
     lanes = UnsafeMutablePointer<DeepTimerLane>.allocate(capacity: cpuCount)
     schedulerSourceStorage = .allocate(capacity: cpuCount)
     schedulerSourceStorage.initialize(repeating: nil)
+    sleepTimerSourceStorage = .allocate(capacity: cpuCount)
+    sleepTimerSourceStorage.initialize(repeating: nil)
 
     var complete = false
     defer {
@@ -119,9 +125,12 @@ public final class HostedKernelTimerLanes: @unchecked Sendable {
           monotonicStorage: monotonic, bootStorage: boot, centerStorage: center,
           identities: identities, wakesSystem: wakesSystem),
         let scheduler = registerKernelSchedulerDeadlineSource(
+          lane: &lane, cpu: cpu),
+        let sleepTimer = registerKernelSchedulerSleepTimerDeadlineSource(
           lane: &lane, cpu: cpu)
       else { return nil }
       schedulerSourceStorage[cpu] = scheduler.key
+      sleepTimerSourceStorage[cpu] = sleepTimer.key
       lanes.advanced(by: cpu).initialize(to: consume lane)
       initializedLanes += 1
     }
@@ -137,6 +146,8 @@ public final class HostedKernelTimerLanes: @unchecked Sendable {
     lanes.deallocate()
     schedulerSourceStorage.deinitialize()
     schedulerSourceStorage.deallocate()
+    sleepTimerSourceStorage.deinitialize()
+    sleepTimerSourceStorage.deallocate()
     for buffer in monotonicStorage {
       buffer.deinitialize()
       buffer.deallocate()
@@ -173,9 +184,34 @@ public final class HostedKernelTimerLanes: @unchecked Sendable {
       cpu: cpu, key: key, lane: lane.pointee)
   }
 
-  /// The scheduler's center registration in one CPU's lane.
+  /// The scheduler's execution-source registration in one CPU's lane.
   public func schedulerSource(on cpu: Int) -> DeepDeadlineKey? {
     schedulerBinding(on: cpu)?.key
+  }
+
+  /// The exact sleep-queue registration binding in one CPU's lane. Its
+  /// center token is the processor sleep queue's nonzero construction
+  /// identity, as typed system-clock migration and mutation require.
+  public func sleepTimerBinding(on cpu: Int) -> DeepSystemClockRefreshBinding? {
+    guard cpu >= 0, cpu < sleepTimerSourceStorage.count,
+      let key = sleepTimerSourceStorage[cpu],
+      let lane = lane(on: cpu)
+    else { return nil }
+    return kernelSchedulerSleepTimerDeadlineBinding(
+      cpu: cpu, key: key, lane: lane.pointee)
+  }
+
+  /// Both identity-validated scheduler registrations in one CPU's lane.
+  public func schedulerSources(on cpu: Int) -> KernelSchedulerDeepDeadlineSources? {
+    guard cpu >= 0, cpu < schedulerSourceStorage.count,
+      cpu < sleepTimerSourceStorage.count,
+      let executionKey = schedulerSourceStorage[cpu],
+      let sleepKey = sleepTimerSourceStorage[cpu],
+      let lane = lane(on: cpu)
+    else { return nil }
+    return KernelSchedulerDeepDeadlineSources(
+      cpu: cpu, executionKey: executionKey, sleepTimerKey: sleepKey,
+      lane: lane.pointee)
   }
 
   /// Withdraw the scheduler registration of an evacuated CPU on that CPU and
@@ -189,10 +225,10 @@ public final class HostedKernelTimerLanes: @unchecked Sendable {
     on cpu: Int, evacuation: KernelSchedulerEvacuation,
     clock: SystemClocks, hardware: inout Hardware
   ) -> DeepTimerReplanResult<Bool>? {
-    guard let binding = schedulerBinding(on: cpu), let lane = lane(on: cpu)
+    guard let sources = schedulerSources(on: cpu), let lane = lane(on: cpu)
     else { return nil }
-    return withdrawEvacuatedKernelSchedulerDeadlineSourceAndReplan(
-      lane: &lane.pointee, binding: binding, evacuation: evacuation,
+    return withdrawEvacuatedKernelSchedulerDeadlineSourcesAndReplan(
+      lane: &lane.pointee, sources: sources, evacuation: evacuation,
       clock: clock, hardware: &hardware)
   }
 
@@ -204,10 +240,10 @@ public final class HostedKernelTimerLanes: @unchecked Sendable {
     on cpu: Int, evacuation: KernelSchedulerEvacuation,
     clock: SystemClocks, counter: UInt64
   ) -> DeepTimerRemoteResult<Bool>? {
-    guard let binding = schedulerBinding(on: cpu), let lane = lane(on: cpu)
+    guard let sources = schedulerSources(on: cpu), let lane = lane(on: cpu)
     else { return nil }
-    return withdrawEvacuatedKernelSchedulerDeadlineSourceAndRemoteNeed(
-      lane: &lane.pointee, binding: binding, evacuation: evacuation,
+    return withdrawEvacuatedKernelSchedulerDeadlineSourcesAndRemoteNeed(
+      lane: &lane.pointee, sources: sources, evacuation: evacuation,
       clock: clock, counter: counter)
   }
 
@@ -226,12 +262,18 @@ public final class HostedKernelTimerLanes: @unchecked Sendable {
   public func restoreScheduler(on cpu: Int) -> KernelSchedulerDeepDeadlineBinding? {
     guard cpu >= 0, cpu < schedulerSourceStorage.count, let lane = lane(on: cpu)
     else { return nil }
-    if let live = schedulerBinding(on: cpu) { return live }
-    guard let replacement = restoreKernelSchedulerDeadlineSourceAfterHardwareLoss(
+    if let live = schedulerSources(on: cpu) { return live.execution }
+    // Restoration is a pair transaction. A half-live composition is
+    // conflicting center evidence, never authorization to register a second
+    // execution or sleep projection beside the surviving one.
+    guard schedulerBinding(on: cpu) == nil, sleepTimerBinding(on: cpu) == nil
+    else { return nil }
+    guard let replacement = restoreKernelSchedulerDeadlineSourcesAfterHardwareLoss(
       lane: &lane.pointee, cpu: cpu)
     else { return nil }
-    schedulerSourceStorage[cpu] = replacement.key
-    return replacement
+    schedulerSourceStorage[cpu] = replacement.execution.key
+    sleepTimerSourceStorage[cpu] = replacement.sleepTimer.key
+    return replacement.execution
   }
 }
 
@@ -261,6 +303,11 @@ extension HostedKernelDeepTimerOwner {
   @_semantics("tarwin.context.any")
   public static func deepTimerSchedulerSource(on cpu: Int) -> DeepDeadlineKey? {
     timerLanes.schedulerSource(on: cpu)
+  }
+
+  @_semantics("tarwin.context.any")
+  public static func deepTimerSleepTimerSource(on cpu: Int) -> DeepDeadlineKey? {
+    timerLanes.sleepTimerBinding(on: cpu)?.key
   }
 
   @_semantics("tarwin.context.any")

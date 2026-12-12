@@ -66,6 +66,22 @@ public enum BlockingScopedObjectSignalResult<R: ~Copyable>: ~Copyable {
   case invalid
 }
 
+/// Result of a scoped physical-address requeue publication section. The body
+/// is the work whose completion republishes sleepers from one exact address
+/// key to another; it runs exactly once whenever the static source/target key
+/// shape is valid. `.requeued` pairs the body result with the exact FIFO wake
+/// and move counts whose ready and move edges reached the scheduler machine
+/// before the result escaped. `.incompatibleTarget` also carries the body
+/// result because the body already ran, but records atomic refusal: the exact
+/// FIFO move selection contained a 64-bit waiter and the target was not valid
+/// for a 64-bit wait, so no waiter was woken or moved. `.invalid` is upfront
+/// refusal of the static key shape and runs no body.
+public enum BlockingScopedAddressRequeueResult<R: ~Copyable>: ~Copyable {
+  case requeued(R, woken: UInt32, moved: UInt32)
+  case incompatibleTarget(R)
+  case invalid
+}
+
 /// Completion of a blocking private sleep admission.
 public enum BlockingSleepEnd: Equatable, Sendable {
   /// The timer removed the exact sleeper. This is the ordinary completion of
@@ -631,5 +647,97 @@ extension AddressQueue {
     ) { change in
       machine.publishAddressChange(change)
     }
+  }
+
+  /// Run `body` as the work whose completion executes one requeue publication
+  /// and perform that requeue before returning, including when the body
+  /// throws. The body runs outside every bucket gate. Static key validity —
+  /// both keys valid at the width `Sync.requeue` itself carries and the keys
+  /// distinct — is exact upfront refusal, so `.invalid` runs no body and
+  /// mutates no queue state.
+  ///
+  /// Width compatibility is deliberately resolved at the publication edge,
+  /// not speculatively before the body: it depends on the exact live FIFO
+  /// selection, which unrelated queue admission may change while the body
+  /// runs. When that edge proves the selection incompatible it is atomic,
+  /// because the primitive validates it while both bucket gates are held
+  /// before the first wake. `.incompatibleTarget` therefore carries the body
+  /// result as accurate work-performed/refusal evidence rather than treating
+  /// a race-dependent publication refusal as a scoped-contract violation. On
+  /// success every ready and move edge reaches the same scheduler machine
+  /// inside the ordered bucket critical section before the result escapes;
+  /// moved sleepers keep their exact tickets and target-owner transfer
+  /// evidence.
+  @_semantics("tarwin.context.any")
+  public borrowing func withRequeueBlocking<M: AddressBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    from: WaitAddress,
+    wake: UInt32,
+    to: WaitAddress,
+    move: UInt32,
+    machine: inout M,
+    newOwner: () -> UInt64 = { 0 },
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedAddressRequeueResult<R> {
+    guard validRequeueKeys(from: from, to: to) else { return .invalid }
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = requeueBlocking(
+          pause: pause, from: from, wake: wake, to: to, move: move,
+          machine: &machine, newOwner: newOwner)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    guard
+      let counts = requeueBlocking(
+        pause: pause, from: from, wake: wake, to: to, move: move,
+        machine: &machine, newOwner: newOwner)
+    else {
+      return .incompatibleTarget(value)
+    }
+    return .requeued(value, woken: counts.woken, moved: counts.moved)
+  }
+
+  /// Interrupt-safe form of `withRequeueBlocking`. One mask/restore pair
+  /// covers ordered acquisition of the source and target bucket gates, the
+  /// exact FIFO width validation, every wake/move publication and bounded
+  /// in-gate scheduler forwarding. The arbitrary caller body is never
+  /// architecture-masked.
+  @_semantics("tarwin.context.any")
+  public borrowing func withRequeueBlockingInterrupts<M: AddressBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    from: WaitAddress,
+    wake: UInt32,
+    to: WaitAddress,
+    move: UInt32,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    newOwner: () -> UInt64 = { 0 },
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedAddressRequeueResult<R> {
+    guard validRequeueKeys(from: from, to: to) else { return .invalid }
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = requeueBlockingInterrupts(
+          pause: pause, from: from, wake: wake, to: to, move: move,
+          machine: &machine, mask: mask, restore: restore, newOwner: newOwner)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    guard
+      let counts = requeueBlockingInterrupts(
+        pause: pause, from: from, wake: wake, to: to, move: move,
+        machine: &machine, mask: mask, restore: restore, newOwner: newOwner)
+    else {
+      return .incompatibleTarget(value)
+    }
+    return .requeued(value, woken: counts.woken, moved: counts.moved)
   }
 }

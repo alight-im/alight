@@ -13,10 +13,10 @@ struct CoverageHealth: Equatable {
 /// terminator require at least one such byte; no evidence family may use a
 /// header-only capture as an executed observation merely because the bytes
 /// happen to decode.
-func strictCapturePrefixText(
+func strictCapturePrefixAndRawText(
   captureURL url: URL, marker: String,
   maximumBytes: Int, requiresRawSuffix: Bool
-) -> String? {
+) -> (prefix: String, raw: String?)? {
   guard captureExists(url), let handle = try? FileHandle(forReadingFrom: url) else { return nil }
   defer { try? handle.close() }
   guard let data = try? handle.read(upToCount: maximumBytes), !data.isEmpty else { return nil }
@@ -31,11 +31,20 @@ func strictCapturePrefixText(
       guard !requiresRawSuffix || rawStart < data.endIndex,
         let text = String(data: data[..<rawStart], encoding: .utf8)
       else { return nil }
-      return text
+      return (text, String(data: data[rawStart...], encoding: .utf8))
     }
     lineStart = data.index(after: lineEnd)
   }
   return nil
+}
+
+func strictCapturePrefixText(
+  captureURL url: URL, marker: String,
+  maximumBytes: Int, requiresRawSuffix: Bool
+) -> String? {
+  strictCapturePrefixAndRawText(
+    captureURL: url, marker: marker,
+    maximumBytes: maximumBytes, requiresRawSuffix: requiresRawSuffix)?.prefix
 }
 
 func strictCapturePrefixText(

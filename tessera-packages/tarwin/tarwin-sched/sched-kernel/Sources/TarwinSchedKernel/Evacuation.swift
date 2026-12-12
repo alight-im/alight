@@ -278,34 +278,51 @@ extension KernelScheduler {
         if result.firstTimerFailure == 0 { result.firstTimerFailure = pending.cookie }
         break
       }
-      // Under the scheduler lock a successful preflight makes the export
-      // and the import exact; `exported` is the record just peeked. Both
-      // ends must first prove that the queues being changed are the exact
-      // owners their deadline-center registrations name: migration is queue
-      // mutation on both processors, never merely memory movement.
-      let destinationAccepts = unsafe timers(resident).pointee.canAcceptMigration(
-        pending, from: timers(cpu).pointee)
-      let acceptable = sleepTimerQueueMutationOwned(on: cpu)
-        && sleepTimerQueueMutationOwned(on: resident)
-        && destinationAccepts
-      guard acceptable,
-        let exported = unsafe timers(cpu).pointee.takeEarliestForMigration(),
-        exported == pending
+      // Under the scheduler lock the migration adapter's successful
+      // preflight makes the export and the import exact. Deep compositions
+      // use the typed system-clock plan: both queue construction identities
+      // must equal their live projection registration tokens before the
+      // destructive export, and both exact queue projections are republished
+      // before the operation returns its owner-kick evidence. Direct
+      // compositions perform the same queue transfer with construction-
+      // identity validation and no center state. Migration is queue mutation
+      // on both processors, never merely memory movement.
+      let sourceKey = DeepTimerKey(domain: .monotonic, timer: pending.key)
+      var migrationEntry = DeepTimerMigrationEntry(
+        domain: .monotonic, cookie: pending.cookie,
+        source: sourceKey, destination: sourceKey)
+      let migration = unsafe withUnsafeMutablePointer(to: &migrationEntry) { entryPointer in
+        let output = UnsafeMutableBufferPointer(start: entryPointer, count: 1)
+        return Platform.migrateSleepTimerQueueBatch(
+          from: cpu, to: resident,
+          sourceQueue: &timers(cpu).pointee,
+          destinationQueue: &timers(resident).pointee,
+          clock: clocks.pointee, counter: Platform.counterTicks(),
+          output: output)
+      }
+      // Batch refusal after movement is evidence about a later timer in
+      // the bounded transfer, not corruption of the exact timer already
+      // moved. The output entry is authoritative for the moved timer.
+      guard migration.batch.moved == 1,
+        migrationEntry.cookie == pending.cookie,
+        migrationEntry.source.timer == pending.key
       else {
         if result.firstTimerFailure == 0 { result.firstTimerFailure = pending.cookie }
         break
       }
-      let key = unsafe timers(resident).pointee.armMigrated(
-        exported, from: timers(cpu).pointee)
-      guard let key else {
-        if result.firstTimerFailure == 0 { result.firstTimerFailure = pending.cookie }
-        break
-      }
+      let key = migrationEntry.destination.timer
       unsafe record.pointee.sleepTimer = key
       unsafe record.pointee.sleepCPU = resident
       result.migratedTimers += 1
       timerBudget -= 1
-      notify(resident, from: here)
+      // A deep migration carries exact owner-kick evidence: a later existing
+      // compare is deliberately quiet because it already wakes the owner too
+      // early rather than too late. Direct compositions have no center state
+      // from which to compute that evidence, so they keep the unconditional
+      // scheduler interrupt that makes the destination settle its comparator.
+      if migration.destinationNeed?.requiresKick ?? true {
+        notify(resident, from: here)
+      }
     }
     // The queue already accounts its occupied slots exactly; counting them
     // by audit would make a bounded pass cost every timer left behind.

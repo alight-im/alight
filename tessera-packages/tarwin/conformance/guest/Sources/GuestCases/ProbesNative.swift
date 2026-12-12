@@ -2026,6 +2026,10 @@ private struct TrivialOverhead {
   var armedEntries: UInt64 = 0
   var failures: UInt64 = 0
   var owned = true
+  var repetitionsMeasured: UInt64 = 0
+  var positiveRoundTotals = true
+  var unarmedTotals = InlineArray<7, UInt64>(repeating: 0)
+  var armedTotals = InlineArray<7, UInt64>(repeating: 0)
 }
 
 private func trivialOverheadRepetition(
@@ -2080,6 +2084,11 @@ private func measureTrivialOverhead() -> TrivialOverhead {
     let armed = trivialOverheadRepetition(
       point, dispatcher: dispatcher, entries: &result.armedEntries)
     if !point.pointee.unpublishAndDrain(image: image) { result.drainFailed = true }
+    let slot = Int(repetition)
+    result.unarmedTotals[slot] = unarmed
+    result.armedTotals[slot] = armed
+    if unarmed == 0 || armed == 0 { result.positiveRoundTotals = false }
+    result.repetitionsMeasured &+= 1
     if unarmed < result.unarmedBest { result.unarmedBest = unarmed }
     if armed < result.armedBest { result.armedBest = armed }
     repetition &+= 1
@@ -2110,12 +2119,37 @@ private func overhead(_ checks: inout Observations, figures: inout Figures) {
       result.armedBest > result.unarmedBest
         ? (result.armedBest &- result.unarmedBest) / overheadRounds : 0)
   }
+  // The sealed performance statistic is made from seven repetition
+  // observations. Keep each complete interleaved round total in the raw
+  // capture rather than only its derived best pair, so the archived evidence
+  // shows the population the statistic claims instead of asking the adapter
+  // to vouch for repetitions that left no trace.
+  if result.repetitionsMeasured == overheadRepetitions {
+    figures.note("unarmed-repetition-1-total-nanoseconds", result.unarmedTotals[0])
+    figures.note("armed-repetition-1-total-nanoseconds", result.armedTotals[0])
+    figures.note("unarmed-repetition-2-total-nanoseconds", result.unarmedTotals[1])
+    figures.note("armed-repetition-2-total-nanoseconds", result.armedTotals[1])
+    figures.note("unarmed-repetition-3-total-nanoseconds", result.unarmedTotals[2])
+    figures.note("armed-repetition-3-total-nanoseconds", result.armedTotals[2])
+    figures.note("unarmed-repetition-4-total-nanoseconds", result.unarmedTotals[3])
+    figures.note("armed-repetition-4-total-nanoseconds", result.armedTotals[3])
+    figures.note("unarmed-repetition-5-total-nanoseconds", result.unarmedTotals[4])
+    figures.note("armed-repetition-5-total-nanoseconds", result.armedTotals[4])
+    figures.note("unarmed-repetition-6-total-nanoseconds", result.unarmedTotals[5])
+    figures.note("armed-repetition-6-total-nanoseconds", result.armedTotals[5])
+    figures.note("unarmed-repetition-7-total-nanoseconds", result.unarmedTotals[6])
+    figures.note("armed-repetition-7-total-nanoseconds", result.armedTotals[6])
+  }
   checks.expect(result.clock, "the machine has a boot clock")
   checks.expect(result.built, "the compiled trivial probe is loaded at a tracepoint")
   checks.expect(
     result.cost != 0 && result.cost <= ProbeLimit.instructions,
     "the trivial probe carries a verified cost inside the instruction bound")
   checks.expect(result.completed, "every repetition arms, measures and drains the probe")
+  checks.expect(
+    result.repetitionsMeasured == overheadRepetitions,
+    "all seven interleaved repetition totals remain in the capture")
+  checks.expect(result.positiveRoundTotals, "the clock resolves every 4,096-hit round")
   checks.expect(!result.armFailed, "the trivial probe is armed by its owning image")
   checks.expect(!result.drainFailed && !result.owned, "every repetition's probe drains exactly once")
   checks.expect(result.unarmedEntries == 0, "an unarmed hit never enters a probe")

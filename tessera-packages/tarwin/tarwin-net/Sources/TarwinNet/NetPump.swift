@@ -2208,24 +2208,57 @@ public final class NetPump {
   }
 
 
-  private func udpWireMatch(_ bound: [UInt8], wire: [UInt8], dualStack: Bool) -> Bool {
+  /// Whether every byte of an array-spelled endpoint binding equals the
+  /// same-width inline wire address. The comparison is explicit so ICMP
+  /// error demux does not render the wire evidence back into hosted arrays.
+  private func udpWireBytesMatch(_ bound: [UInt8], wire: NetAddress) -> Bool {
+    guard bound.count == wire.count else { return false }
+    var index = 0
+    while index < bound.count {
+      if bound[index] != wire[index] { return false }
+      index += 1
+    }
+    return true
+  }
+
+  /// The IPv4-mapped form of a 16-byte endpoint binding, compared inline.
+  private func udpMappedBindingMatchesV4(_ bound: [UInt8], wire: NetAddress) -> Bool {
+    guard bound.count == 16, !wire.isV6 else { return false }
+    var index = 0
+    while index < 10 {
+      if bound[index] != 0 { return false }
+      index += 1
+    }
+    guard bound[10] == 0xff, bound[11] == 0xff else { return false }
+    while index < 14 {
+      if bound[index + 2] != wire[index - 10] { return false }
+      index += 1
+    }
+    return true
+  }
+
+  private func udpWireMatch(_ bound: [UInt8], wire: NetAddress, dualStack: Bool) -> Bool {
     if bound.isEmpty || bound.allSatisfy({ $0 == 0 }) { return true }
-    if bound.count == wire.count { return bound == wire }
-    guard dualStack, bound.count == 16, wire.count == 4,
-      let mapped = ipv4MappedBytes(bound)
-    else { return false }
-    return mapped == wire
+    if udpWireBytesMatch(bound, wire: wire) { return true }
+    return dualStack && udpMappedBindingMatchesV4(bound, wire: wire)
+  }
+
+  private func udpWireMatch(_ bound: [UInt8], wire: [UInt8], dualStack: Bool) -> Bool {
+    guard let wire = NetAddress(wire) else { return false }
+    return udpWireMatch(bound, wire: wire, dualStack: dualStack)
   }
 
   /// ICMP error demux: the quoted datagram is one this stack sent, so its
   /// source/destination ARE the connection's local/remote — no reversal.
+  /// This fixed form consumes the parser's inline addresses directly; the
+  /// array-shaped compatibility overload below remains the hosted surface.
   @discardableResult
-  public func inputIcmpError(_ error: IcmpError, at now: UInt64) -> IcmpErrorDisposition {
+  public func inputIcmpError(_ error: IcmpWireError, at now: UInt64) -> IcmpErrorDisposition {
     if error.originalProtocol == 17 {
       guard let sourcePort = error.sourcePort, let destinationPort = error.destinationPort
       else { return .noTuple }
       var matched = false, filtered = false
-      datagramChains.forEach(family: error.originalFamily, port: sourcePort) { koid in
+      datagramChains.forEach(family: error.family, port: sourcePort) { koid in
         guard let mailbox = mailboxObjects.object(for: koid), !mailbox.closed else { return true }
         let binding = mailbox.binding
         // The quoted packet is one this endpoint sent: its source is the
@@ -2265,10 +2298,9 @@ public final class NetPump {
     guard error.originalProtocol == 6 else { return .notTcp }
     guard let sourcePort = error.sourcePort, let destinationPort = error.destinationPort
     else { return .noTuple }
-    guard let flow = flow(
+    let flow = TcpFlow(
       local: error.originalSource, remote: error.originalDestination,
       localPort: sourcePort, remotePort: destinationPort)
-    else { return .noTuple }
     guard let id = table.find(flow) else { return .noConnection }
     signalObjects.insert(.connection(id))
     if let binding = connectionTables.subflows[id] { signalObjects.insert(.session(binding.session)) }
@@ -2292,6 +2324,22 @@ public final class NetPump {
     } ?? .noConnection
     rearm(id)
     return disposition
+  }
+
+  /// Hosted array-shaped form of ICMP error demux. It converts the old
+  /// public evidence spelling once at the compatibility boundary and then
+  /// shares exactly the fixed demux path above.
+  @discardableResult
+  public func inputIcmpError(_ error: IcmpError, at now: UInt64) -> IcmpErrorDisposition {
+    guard let source = NetAddress(error.originalSource),
+      let destination = NetAddress(error.originalDestination)
+    else { return .noTuple }
+    return inputIcmpError(
+      IcmpWireError(
+        family: error.family, kind: error.kind, originalProtocol: error.originalProtocol,
+        originalSource: source, originalDestination: destination,
+        sourcePort: error.sourcePort, destinationPort: error.destinationPort, embedded: 0),
+      at: now)
   }
   // MARK: - UDP integration
 
@@ -3014,9 +3062,13 @@ public final class NetPump {
     publish: (NetEgress) -> Bool
   ) -> Bool {
     let bytes = (0..<packet.count).map { packet[$0] }
-    let flow = flowKey(
-      family: family, source: [], destination: group.bytes, sourcePort: 0, destinationPort: 0,
-      transportProtocol: family == .v4 ? 2 : 58)
+    // Control traffic has no endpoint source tuple in this pacing namespace:
+    // exactly the group address bytes followed by the zero ports, without
+    // rendering the inline group back into an array merely to hash it.
+    var mixer = FlowKeyMixer(family: family)
+    for index in 0..<group.count { mixer.absorb(group[index]) }
+    let flow = mixer.finish(
+      sourcePort: 0, destinationPort: 0, transportProtocol: family == .v4 ? 2 : 58)
     let notBefore = scheduleFlowPacer(flow, bytes: UInt32(bytes.count), now: now)
     return publish(
       NetEgress(connection: 0, bytes: bytes, notBefore: notBefore, flow: flow, background: false))
@@ -3114,36 +3166,37 @@ public final class NetPump {
   /// identifier/sequence/body echo exactly. nil for multicast/broadcast
   /// destinations and malformed lengths — the smurf rule.
   private func echoReply(
-    _ packet: [UInt8],
-    echo: (request: Bool, identifier: UInt16, sequence: UInt16, body: ArraySlice<UInt8>),
-    ipHeader: Int, v6: Bool
+    _ packet: PacketBytes,
+    echo: IcmpEcho, body: PacketBytes,
+    v6: Bool
   ) -> [UInt8]? {
     let width = v6 ? 16 : 4
     let a0 = v6 ? 8 : 12
-    let originalDestination = Array(packet[a0 + width..<a0 + width * 2])
+    let family: IpFamily = v6 ? .v6 : .v4
+    guard let source = NetAddress(packet, at: a0 + width, family: family),
+      let destination = NetAddress(packet, at: a0, family: family)
+    else { return nil }
     // No replies to multicast or the v4 limited broadcast.
     if v6 {
-      guard originalDestination[0] != 0xff else { return nil }
+      guard source[0] != 0xff else { return nil }
     } else {
-      guard originalDestination[0] & 0xf0 != 0xe0,
-        originalDestination != [255, 255, 255, 255]
-      else { return nil }
+      guard source[0] & 0xf0 != 0xe0 else { return nil }
+      var limitedBroadcast = true
+      for index in 0..<4 where source[index] != 255 { limitedBroadcast = false }
+      guard !limitedBroadcast else { return nil }
     }
-    let originalSource = Array(packet[a0..<a0 + width])
-    guard let source = NetAddress(originalDestination), let destination = NetAddress(originalSource)
-    else { return nil }
-    let total = ipHeader + 8 + echo.body.count
+    // The reply carries a fresh base IP header, never the request's
+    // extension chain, even when the input transport began after one.
+    let total = (v6 ? 40 : 20) + 8 + body.count
     guard total <= icmpGenerationStore.packet.count else { return nil }
     var encoded: [UInt8]?
-    echo.body.withPacketBytes { body in
-      var writer = PacketWriter(icmpGenerationStore.packet)
-      if IcmpGeneration.writeEchoPacket(
-        source: source, destination: destination, hops: v6 && packet[7] == 255 ? 255 : 64,
-        request: false, identifier: echo.identifier, sequence: echo.sequence, body: body,
-        to: &writer)
-      {
-        encoded = packetCopy(writer.written)
-      }
+    var writer = PacketWriter(icmpGenerationStore.packet)
+    if IcmpGeneration.writeEchoPacket(
+      source: source, destination: destination, hops: v6 && packet[7] == 255 ? 255 : 64,
+      request: false, identifier: echo.identifier, sequence: echo.sequence, body: body,
+      to: &writer)
+    {
+      encoded = packetCopy(writer.written)
     }
     return encoded
   }
@@ -3423,13 +3476,12 @@ public final class NetPump {
   /// linear only in endpoints that can actually receive this packet.
   private func forEachRawCandidate(
     family: IpFamily, protocolNumber: UInt8, interface: UInt32, epoch: UInt64,
-    destination: [UInt8], body: (UInt64) -> Void
+    destination: NetAddress, body: (UInt64) -> Void
   ) {
-    guard let destinationAddress = NetAddress(destination), destinationAddress.family == family
-    else { return }
+    guard destination.family == family else { return }
     rawChains.forEachCandidate(
       v6: family == .v6, protocolNumber: protocolNumber, interface: interface, epoch: epoch,
-      destination: destinationAddress, body)
+      destination: destination, body)
   }
 
   public func rawMailbox(_ koid: UInt64) -> RawMailbox? {
@@ -3468,7 +3520,7 @@ public final class NetPump {
       guard let view = rawPacketView(wire), let payloadView = view.payload(in: wire) else { return }
       forEachRawCandidate(
         family: view.family, protocolNumber: view.transportProtocol,
-        interface: interface, epoch: epoch, destination: view.destination.bytes
+        interface: interface, epoch: epoch, destination: view.destination
       ) { koid in
         guard let mailbox = rawMailboxObjects.object(for: koid), !mailbox.closed,
           mailbox.interface == interface, mailbox.epoch == epoch, mailbox.family == view.family
@@ -3489,13 +3541,8 @@ public final class NetPump {
             payloadView, source: view.source, destination: view.destination)
           else { return }
         }
-        var payload = packetCopy(payloadView)
-        if mailbox.kind == .icmp {
-          payload[2] = 0
-          payload[3] = 0
-        }
         if mailbox.enqueue(
-          payload, source: view.source.bytes,
+          payloadView, source: view.source,
           sourcePort: mailbox.kind == .raw ? UInt16(view.transportProtocol) : 0, at: now)
         {
           signalObjects.insert(.raw(koid))
@@ -3657,47 +3704,48 @@ public final class NetPump {
         inputGroupProtocol(packet, interface: UInt64(interface), at: now, random: { self.membershipDelay($0) }, publish: publish)
         return .undeliverable
       }
-      var source: [UInt8] = [], destination: [UInt8] = []
-      if v6 {
-        guard packet.count >= 40 else { return .malformed }
-        source = Array(packet[8..<24])
-        destination = Array(packet[24..<40])
+      let width = v6 ? 16 : 4
+      let a0 = v6 ? 8 : 12
+      let family: IpFamily = v6 ? .v6 : .v4
+      if v6 { guard packet.count >= 40 else { return .malformed } }
+      // Decode the ICMP message in place. The old array forms copied the
+      // message once for echo recognition and again for error recognition;
+      // the fixed parser validates both interpretations over the same view.
+      // Every use stays inside the array's byte-view lifetime.
+      return packet.withPacketBytes { wire -> WireInput in
+        guard let sourceAddress = NetAddress(wire, at: a0, family: family),
+          let destinationAddress = NetAddress(wire, at: a0 + width, family: family),
+          let message = wire.suffix(from: ipHeader)
+        else { return .malformed }
+        let echo = parseIcmpEcho(message, source: sourceAddress, destination: destinationAddress)
+        // Echo requests are answered one-for-one, paced — never to a
+        // multicast or broadcast destination (RFC 1122 §3.2.2.6 smurf rule),
+        // which here means: only when the enclosing packet was not a reply
+        // and the reply can be built. Everything else falls to error demux.
+        if let echo, !echo.request {
+          // Echo replies terminate at the ping client registry — they carry
+          // no error semantics and must not fall through to the error parser.
+          _ = inputEchoReply(identifier: echo.identifier, sequence: echo.sequence, at: now)
+          return .undeliverable
+        }
+        if let echo, echo.request, echoAnswers,
+          let echoBody = message.slice(echo.body.offset, echo.body.count),
+          let reply = echoReply(
+            wire, echo: echo, body: echoBody, v6: v6)
+        {
+          let flow = flowKey(
+            source: destinationAddress, destination: sourceAddress,
+            sourcePort: 0, destinationPort: 0, transportProtocol: proto)
+          let notBefore = scheduleFlowPacer(flow, bytes: UInt32(reply.count), now: now)
+          _ = publish(
+            NetEgress(connection: 0, bytes: reply, notBefore: notBefore, flow: flow, background: false))
+          return .undeliverable
+        }
+        guard let error = parseIcmpError(
+          message, source: sourceAddress, destination: destinationAddress)
+        else { return .malformed }
+        return .icmpError(inputIcmpError(error, at: now))
       }
-      // Echo requests are answered one-for-one, paced — never to a
-      // multicast or broadcast destination (RFC 1122 §3.2.2.6 smurf rule),
-      // which here means: only when the enclosing packet was not a reply
-      // and the reply can be built. Everything else falls to error demux.
-      if let echo = icmpEcho(
-        Array(packet[ipHeader...]), v6: v6, v6Source: source, v6Destination: destination),
-        !echo.request
-      {
-        // Echo replies terminate at the ping client registry — they carry
-        // no error semantics and must not fall through to the error parser.
-        _ = inputEchoReply(identifier: echo.identifier, sequence: echo.sequence, at: now)
-        return .undeliverable
-      }
-      if let echo = icmpEcho(
-        Array(packet[ipHeader...]), v6: v6, v6Source: source, v6Destination: destination),
-        echo.request, echoAnswers,
-        let reply = echoReply(packet, echo: echo, ipHeader: ipHeader, v6: v6)
-      {
-        let width = v6 ? 16 : 4
-        let a0 = v6 ? 8 : 12
-        let flow = flowKey(
-          family: v6 ? .v6 : .v4,
-          source: Array(packet[a0 + width..<a0 + width * 2]),
-          destination: Array(packet[a0..<a0 + width]),
-          sourcePort: 0, destinationPort: 0, transportProtocol: proto)
-        let notBefore = scheduleFlowPacer(flow, bytes: UInt32(reply.count), now: now)
-        _ = publish(
-          NetEgress(connection: 0, bytes: reply, notBefore: notBefore, flow: flow, background: false))
-        return .undeliverable
-      }
-      guard
-        let (error, _) = icmpError(
-          Array(packet[ipHeader...]), v6: v6, v6Source: source, v6Destination: destination)
-      else { return .malformed }
-      return .icmpError(inputIcmpError(error, at: now))
     default:
       return .undeliverable
     }

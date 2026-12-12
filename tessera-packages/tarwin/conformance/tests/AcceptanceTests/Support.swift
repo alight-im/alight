@@ -131,6 +131,34 @@ func writeReferenceEvidence(root: URL, ref: Reference, collection: UUID) throws 
   }
 }
 
+/// Valid raw target figures for one trivial-probe trial whose best-round
+/// difference is `overhead * 4096 + differenceAdjustment` nanoseconds.
+/// Repetitions after the first are deliberately a little slower so the best
+/// rows are a nontrivial function of the seven raw round totals rather than
+/// copies of one repeated observation.
+func probeTrivialRawEvidenceLines(overhead: UInt64, differenceAdjustment: UInt64 = 0) -> [String] {
+  let rounds = probeTrivialOverheadRounds
+  let unarmedBest = rounds * 1000
+  let difference = overhead * rounds + differenceAdjustment
+  let armedBest = unarmedBest + difference
+  var lines = [
+    "rounds \(rounds)",
+    "repetitions \(probeTrivialOverheadMinimumSamples)",
+    "verified-worst-case-instructions 12",
+    "unarmed-total-nanoseconds \(unarmedBest)",
+    "unarmed-hit-nanoseconds \(unarmedBest / rounds)",
+    "armed-total-nanoseconds \(armedBest)",
+    "armed-hit-nanoseconds \(armedBest / rounds)",
+    "hit-overhead-nanoseconds \(difference / rounds)",
+  ]
+  for repetition in 1...probeTrivialOverheadMinimumSamples {
+    let disturbance = (repetition - 1) * rounds
+    lines.append("unarmed-repetition-\(repetition)-total-nanoseconds \(unarmedBest + disturbance)")
+    lines.append("armed-repetition-\(repetition)-total-nanoseconds \(armedBest + disturbance)")
+  }
+  return lines
+}
+
 /// Writes one strictly bound performance measurement. Tests can override one
 /// health field at a time while keeping the rest of the series well formed.
 func writePerformanceCapture(
@@ -141,7 +169,8 @@ func writePerformanceCapture(
   interference: String = "isolated", raw: String = "complete", samples: UInt64 = 128,
   execution: String? = nil, machineProcessors: UInt64 = 8,
   measurementCores: UInt64? = nil, networkFlows: UInt64? = nil,
-  networkLinkBitsPerSecond: UInt64? = nil, networkFields: Bool = true
+  networkLinkBitsPerSecond: UInt64? = nil, networkFields: Bool = true,
+  probeDifferenceAdjustment: UInt64 = 0
 ) throws {
   let compilerBound = performanceCompilerBound(budget.name)
   let compilerName = compiler ?? (compilerBound ? "reference-compiler" : "-")
@@ -194,8 +223,16 @@ func writePerformanceCapture(
     "interference\t" + interference,
     "raw-evidence\t" + raw,
     "end\ttarwin-performance-health",
-    "raw workload observations follow",
   ]
+  if budget.name == "probe.trivial-ns" {
+    let valueText = String(describing: value)
+    let wholeText = valueText.split(separator: ".", omittingEmptySubsequences: false).first.map(String.init)
+    let overhead = wholeText.flatMap { UInt64($0) } ?? 1
+    lines += probeTrivialRawEvidenceLines(
+      overhead: overhead, differenceAdjustment: probeDifferenceAdjustment)
+  } else {
+    lines.append("raw workload observations follow")
+  }
   try Data(lines.joined(separator: "\n").utf8).write(to: stem.appendingPathExtension("log"))
   let row = [
     "26.11.1", ref.target.rawValue, ref.arch, ref.serial, budget.name, system,

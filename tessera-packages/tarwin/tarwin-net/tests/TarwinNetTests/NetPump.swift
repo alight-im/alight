@@ -1528,6 +1528,35 @@ final class NetPumpEchoTests: XCTestCase {
     b[10] = UInt8(ipCheck >> 8); b[11] = UInt8(ipCheck & 0xff)
     return b
   }
+  private func echoRequest6(
+    identifier: UInt16 = 7, sequence: UInt16 = 3, body: [UInt8] = [1, 2, 3, 4]
+  ) -> [UInt8] {
+    var source = [UInt8](repeating: 0, count: 16)
+    source[0] = 0xfd
+    source[15] = 2
+    var destination = [UInt8](repeating: 0, count: 16)
+    destination[0] = 0xfd
+    destination[15] = 1
+    var message = [UInt8](repeating: 0, count: 8 + body.count)
+    XCTAssertEqual(
+      icmpEchoEncode(
+        &message, at: 0, v6: true, request: true, identifier: identifier,
+        sequence: sequence, body: body[...], v6Source: source, v6Destination: destination),
+      message.count)
+    var packet = [UInt8](repeating: 0, count: 40 + message.count)
+    packet[0] = 0x60
+    packet[4] = UInt8(message.count >> 8)
+    packet[5] = UInt8(message.count & 0xff)
+    packet[6] = 58
+    packet[7] = 64
+    for index in 0..<16 {
+      packet[8 + index] = source[index]
+      packet[24 + index] = destination[index]
+    }
+    for index in 0..<message.count { packet[40 + index] = message[index] }
+    return packet
+  }
+
   private func feed(_ pump: NetPump, _ packet: [UInt8], emitted: inout [[UInt8]]) {
     _ = pump.inputWire(
       packet, interface: 1, epoch: 1, mtu: 1500, at: 1000,
@@ -1551,6 +1580,31 @@ final class NetPumpEchoTests: XCTestCase {
     XCTAssertEqual(Int(reply[24]) << 8 | Int(reply[25]), 7)
     XCTAssertEqual(Int(reply[26]) << 8 | Int(reply[27]), 3)
     XCTAssertEqual(Array(reply[28..<32]), [1, 2, 3, 4])
+  }
+
+  func testIpv6EchoBehindDestinationOptionsGetsReply() {
+    var packet = echoRequest6()
+    // Eight bytes of Destination Options containing only Pad1 bytes. They
+    // are outside the ICMP upper-layer payload, so the message checksum is
+    // unchanged while the enclosing IPv6 payload length grows by eight.
+    packet[6] = 60
+    let payload = (Int(packet[4]) << 8 | Int(packet[5])) + 8
+    packet[4] = UInt8(payload >> 8)
+    packet[5] = UInt8(payload & 0xff)
+    packet.insert(contentsOf: [58, 0, 0, 0, 0, 0, 0, 0], at: 40)
+
+    // The reply itself is exactly a base-header echo packet even though the
+    // input transport began eight bytes later behind the extension header.
+    let pump = NetPump(capacity: 8, icmpGenerationBytes: 40 + 8 + 4)
+    var emitted: [[UInt8]] = []
+    feed(pump, packet, emitted: &emitted)
+    XCTAssertEqual(emitted.count, 1)
+    guard let reply = emitted.first else { return }
+    XCTAssertEqual(reply[6], 58)
+    XCTAssertEqual(reply[40], 129)  // ICMPv6 echo reply
+    XCTAssertEqual(Array(reply[8..<24]), Array(packet[24..<40]))
+    XCTAssertEqual(Array(reply[24..<40]), Array(packet[8..<24]))
+    XCTAssertEqual(Array(reply[48..<52]), [1, 2, 3, 4])
   }
 
   func testEchoReplyHonorsFixedGenerationScratch() {

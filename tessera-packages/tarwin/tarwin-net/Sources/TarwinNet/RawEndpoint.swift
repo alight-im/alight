@@ -125,13 +125,19 @@ public struct RawMailboxCore: ~Copyable {
 
   /// Admit one already validated input unit read where it lies. A zero-
   /// length payload still costs a packet slot; byte admission follows the
-  /// datagram budget rule.
+  /// datagram budget rule. ICMP checksum bytes are kernel-owned evidence:
+  /// they are zeroed while the fixed ring copies the message, so the input
+  /// packet itself is never mutated or first materialized as a hosted array.
   @discardableResult
   public mutating func enqueue(
     _ payload: PacketBytes, source: NetAddress, sourcePort: UInt16, at now: UInt64
   ) -> Bool {
     guard !closed else { return false }
     let origin = MessageOrigin(source: source, sourcePort: sourcePort, receivedAt: now)
+    if kind == .icmp {
+      guard payload.count <= byteLimit - ring.bytesQueued else { return false }
+      return ring.appendZeroingIcmpChecksum(payload, origin: origin)
+    }
     return admitMessage(payload, origin: origin, budget: byteLimit, ring: ring, direct: nil) {
       _, _ in false
     } == .queued

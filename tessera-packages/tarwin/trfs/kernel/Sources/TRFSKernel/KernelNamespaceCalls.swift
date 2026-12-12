@@ -460,6 +460,17 @@ extension KernelFileContext: NamespaceContext {
   // Invariant: `files` is the pinned storage the initializer was promised;
   // a taken queue is this call's until a Watch object owns it.
   public mutating func watch(node: UInt64, mask: UInt64) -> (NamespaceOutcome?, UInt64) {
+    // The mask is a closed wire space at this boundary too, exactly as the
+    // operation number and mode words of `forward` and `control` are: event
+    // classes in bits 0-4 plus Recursive at bit 8, with at least one event
+    // class. The provider rejects wider words synchronously; here the same
+    // space stays closed so a malformed direct watch cannot arm a shape the
+    // wire does not have, and a word with bits above bit 31 is refused
+    // rather than trapping the conversion into the mask the volumes check.
+    guard mask & ~UInt64(TrfsWatchMask.validBits) == 0,
+      mask & UInt64(TrfsWatchMask.eventBits) != 0
+    else { return (.invalidArgument, 0) }
+    let mask32 = UInt32(truncatingIfNeeded: mask)
     let files = unsafe self.files
     let base: FileOperand
     switch operand(node, kind: TarwinKind.node, need: 0) {
@@ -479,7 +490,7 @@ extension KernelFileContext: NamespaceContext {
       volume: view.volume, mount: view.mount
     ) { mount -> TrfsNamespaceError? in
       switch unsafe mount.namespace.watch(
-        in: mount.volume, node: base.node, mask: UInt32(mask), storage: storage)
+        in: mount.volume, node: base.node, mask: mask32, storage: storage)
       {
       case .failure(let error): return error
       case .success(let made):
@@ -488,7 +499,7 @@ extension KernelFileContext: NamespaceContext {
       }
     }
     if armed == nil {
-      unsafe armed = serverWatch(base, mask: UInt32(mask), queue: queue, storage: storage)
+      unsafe armed = serverWatch(base, mask: mask32, queue: queue, storage: storage)
     }
     let refused: NamespaceOutcome?
     switch armed {
@@ -509,7 +520,7 @@ extension KernelFileContext: NamespaceContext {
     }
     switch install(
       kind: TarwinKind.watch, volume: view.volume, mount: view.mount, object: view.object,
-      rights: KernelFileSpace.watchRights, mask: UInt32(mask), queue: queue)
+      rights: KernelFileSpace.watchRights, mask: mask32, queue: queue)
     {
     case .success(let name): return (nil, name)
     case .failure(let code):

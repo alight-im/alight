@@ -134,6 +134,32 @@ public struct MessageRing {
   /// Hold `payload` as the newest message. False, changing nothing, when
   /// every slot is taken or the payload does not fit the bytes left.
   public func append(_ payload: PacketBytes, origin: MessageOrigin) -> Bool {
+    appendImpl(payload, origin: origin, zeroIcmpChecksum: false)
+  }
+
+  /// Hold one ICMP message as the newest message with its checksum field
+  /// zeroed as it enters endpoint memory. Raw packet bytes remain immutable;
+  /// the checksum is kernel-owned evidence rather than endpoint payload.
+  /// False, changing nothing, under exactly the admission rule of `append`.
+  public func appendZeroingIcmpChecksum(_ payload: PacketBytes, origin: MessageOrigin) -> Bool {
+    appendImpl(payload, origin: origin, zeroIcmpChecksum: true)
+  }
+
+  private static func zeroByte(
+    _ first: UnsafeMutableRawBufferPointer, _ second: UnsafeMutableRawBufferPointer, at: Int
+  ) {
+    if at < first.count {
+      // Invariant: `at` was just checked inside the first piece.
+      first.storeBytes(of: 0, toByteOffset: at, as: UInt8.self)
+    } else if at - first.count < second.count {
+      // Invariant: the rebased index was just checked inside the second piece.
+      second.storeBytes(of: 0, toByteOffset: at - first.count, as: UInt8.self)
+    }
+  }
+
+  private func appendImpl(
+    _ payload: PacketBytes, origin: MessageOrigin, zeroIcmpChecksum: Bool
+  ) -> Bool {
     guard count < packets, payload.count <= byteCapacity - bytesQueued else { return false }
     var start = 0
     if payload.count > 0 {
@@ -146,6 +172,10 @@ public struct MessageRing {
       if let a = payload.slice(0, room.first.count), let b = payload.suffix(from: room.first.count) {
         _ = first.append(a)
         _ = second.append(b)
+      }
+      if zeroIcmpChecksum {
+        Self.zeroByte(room.first, room.second, at: 2)
+        Self.zeroByte(room.first, room.second, at: 3)
       }
     }
     let s = slot(count)

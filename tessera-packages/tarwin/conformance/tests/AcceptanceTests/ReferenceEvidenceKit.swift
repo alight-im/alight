@@ -702,6 +702,63 @@ private func kitMethodInputs(battery: Bool = false) -> [PerformanceMethodInput] 
       key: key) == .methodFailure)
 }
 
+@Test func probeTrivialRawArtifactDerivesAndRoundTripsTheSealedRepetitionEvidence() throws {
+  let unarmed = (0..<7).map { UInt64(4_096_000 + $0 * 4096) }
+  let armed = unarmed.map { $0 + 40 * probeTrivialOverheadRounds }
+  let artifact = try #require(
+    ReferenceEvidenceKit.probeTrivialRawArtifact(
+      input: ProbeTrivialRawInput(
+        verifiedWorstCaseInstructions: 12,
+        unarmedRoundTotalsNanoseconds: unarmed,
+        armedRoundTotalsNanoseconds: armed)))
+  #expect(artifact.overheadMeasurement == "40")
+  #expect(probeTrivialRawEvidence(rawText: artifact.text)?.overheadNanoseconds == 40)
+  #expect(
+    probeTrivialRawEvidence(rawText: artifact.text)?.overheadDifferenceNanoseconds
+      == 40 * probeTrivialOverheadRounds)
+  #expect(artifact.text.contains("unarmed-repetition-7-total-nanoseconds"))
+  #expect(artifact.text.contains("armed-repetition-7-total-nanoseconds"))
+
+  let fractionalArmed = unarmed.map { $0 + 40 * probeTrivialOverheadRounds + 1 }
+  let fractional = try #require(
+    ReferenceEvidenceKit.probeTrivialRawArtifact(
+      input: ProbeTrivialRawInput(
+        verifiedWorstCaseInstructions: 12,
+        unarmedRoundTotalsNanoseconds: unarmed,
+        armedRoundTotalsNanoseconds: fractionalArmed)))
+  #expect(fractional.overheadMeasurement == "40.000244140625")
+  #expect(probeTrivialRawEvidence(rawText: fractional.text)?.overheadNanoseconds == 40)
+
+  let subnanosecondArmed = unarmed.map { $0 + 1 }
+  let subnanosecond = try #require(
+    ReferenceEvidenceKit.probeTrivialRawArtifact(
+      input: ProbeTrivialRawInput(
+        verifiedWorstCaseInstructions: 12,
+        unarmedRoundTotalsNanoseconds: unarmed,
+        armedRoundTotalsNanoseconds: subnanosecondArmed)))
+  #expect(subnanosecond.overheadMeasurement == "0.000244140625")
+  #expect(probeTrivialRawEvidence(rawText: subnanosecond.text)?.overheadNanoseconds == 0)
+
+  #expect(
+    ReferenceEvidenceKit.probeTrivialRawArtifact(
+      input: ProbeTrivialRawInput(
+        verifiedWorstCaseInstructions: 12,
+        unarmedRoundTotalsNanoseconds: Array(unarmed.dropLast()),
+        armedRoundTotalsNanoseconds: armed)) == nil)
+  #expect(
+    ReferenceEvidenceKit.probeTrivialRawArtifact(
+      input: ProbeTrivialRawInput(
+        verifiedWorstCaseInstructions: 0,
+        unarmedRoundTotalsNanoseconds: unarmed,
+        armedRoundTotalsNanoseconds: armed)) == nil)
+  #expect(
+    ReferenceEvidenceKit.probeTrivialRawArtifact(
+      input: ProbeTrivialRawInput(
+        verifiedWorstCaseInstructions: 12,
+        unarmedRoundTotalsNanoseconds: unarmed,
+        armedRoundTotalsNanoseconds: unarmed)) == nil)
+}
+
 @Test func performanceCapturePairPreflightRequiresAnExactDecimalMeasurementAndRawSuffix() throws {
   let rootURL = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   let ref = try kitReference()

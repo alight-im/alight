@@ -311,14 +311,18 @@ final class DeepTimerCompositionTests: XCTestCase {
     }
   }
 
-  /// Sleep-queue ownership is positive key/queue evidence even though the
-  /// scheduler registration token is intentionally composite. Only the exact
-  /// nonzero Monotonic construction identity in the token's low bits, with
-  /// system-wake ownership absent as scheduler construction requires, may be
-  /// mutated or drained through that registration.
-  func testSleepQueueOwnershipRequiresExactCompositeIdentityEvidence() throws {
+  /// Sleep-queue ownership is the generic typed system-clock evidence: the
+  /// exact queue projection registration is live, its token is the nonzero
+  /// construction identity and the queue has the same Monotonic meaning and
+  /// no system-wake capability. The namespaced execution source is not part
+  /// of that key/queue equality proof.
+  func testSleepQueueOwnershipRequiresExactTypedIdentityEvidence() throws {
     try withLane { lane in
-      let binding = try XCTUnwrap(registerKernelSchedulerDeadlineSource(lane: &lane, cpu: 0))
+      let execution = try XCTUnwrap(registerKernelSchedulerDeadlineSource(lane: &lane, cpu: 0))
+      let sleepTimer = try XCTUnwrap(
+        registerKernelSchedulerSleepTimerDeadlineSource(lane: &lane, cpu: 0))
+      let sources = KernelSchedulerDeepDeadlineSources(
+        execution: execution, sleepTimer: sleepTimer)
       var exactSlots = Array(repeating: TimerSlot(), count: 2)
       exactSlots.withUnsafeMutableBufferPointer { storage in
         guard let exact = unsafe OneShotTimers(
@@ -327,7 +331,7 @@ final class DeepTimerCompositionTests: XCTestCase {
           XCTFail("exact queue construction refused")
           return
         }
-        XCTAssertTrue(binding.ownsSleepQueue(exact, in: lane))
+        XCTAssertTrue(sources.ownsSleepQueue(exact, in: lane))
       }
 
       var wrongIdentitySlots = Array(repeating: TimerSlot(), count: 2)
@@ -338,7 +342,7 @@ final class DeepTimerCompositionTests: XCTestCase {
           XCTFail("wrong-identity queue construction refused")
           return
         }
-        XCTAssertFalse(binding.ownsSleepQueue(wrongIdentity, in: lane))
+        XCTAssertFalse(sources.ownsSleepQueue(wrongIdentity, in: lane))
       }
 
       var wrongClockSlots = Array(repeating: TimerSlot(), count: 2)
@@ -349,7 +353,7 @@ final class DeepTimerCompositionTests: XCTestCase {
           XCTFail("wrong-clock queue construction refused")
           return
         }
-        XCTAssertFalse(binding.ownsSleepQueue(wrongClock, in: lane))
+        XCTAssertFalse(sources.ownsSleepQueue(wrongClock, in: lane))
       }
 
       var wakeCapableSlots = Array(repeating: TimerSlot(), count: 2)
@@ -360,7 +364,7 @@ final class DeepTimerCompositionTests: XCTestCase {
           XCTFail("wake-capable queue construction refused")
           return
         }
-        XCTAssertFalse(binding.ownsSleepQueue(wakeCapable, in: lane))
+        XCTAssertFalse(sources.ownsSleepQueue(wakeCapable, in: lane))
       }
 
       var exactSlotsAfterWithdrawal = Array(repeating: TimerSlot(), count: 2)
@@ -371,9 +375,96 @@ final class DeepTimerCompositionTests: XCTestCase {
           XCTFail("post-withdrawal queue construction refused")
           return
         }
-        XCTAssertTrue(withdrawKernelSchedulerDeadlineSource(lane: &lane, binding: binding))
-        XCTAssertFalse(binding.ownsSleepQueue(exact, in: lane))
+        XCTAssertTrue(lane.unregisterDeadlineSource(sleepTimer.key))
+        XCTAssertFalse(sources.ownsSleepQueue(exact, in: lane))
       }
+    }
+  }
+
+  /// The production deep composition publishes execution and sleep evidence
+  /// under independent registrations. The sleep registration is the exact
+  /// typed system-clock source whose token is the queue construction
+  /// identity; the execution registration remains the namespaced scheduler
+  /// identity. One comparator program still represents their earliest root.
+  func testSplitSourcesPublishExactExecutionAndSleepProjections() throws {
+    try withLane { lane in
+      let execution = try XCTUnwrap(registerKernelSchedulerDeadlineSource(lane: &lane, cpu: 0))
+      let sleepTimer = try XCTUnwrap(
+        registerKernelSchedulerSleepTimerDeadlineSource(lane: &lane, cpu: 0))
+      let sources = KernelSchedulerDeepDeadlineSources(
+        execution: execution, sleepTimer: sleepTimer)
+      XCTAssertTrue(sources.isValid(in: lane))
+      XCTAssertEqual(
+        lane.deadlineSourceToken(sleepTimer.key), kernelSchedulerSleepQueueIdentity(on: 0))
+      XCTAssertEqual(execution.token, (UInt64(1) << 63) | 1)
+
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      var hardware = CompositionHardware()
+      let wake = KernelSchedulerWakeSources(
+        execution: .atMonotonic(150), sleepTimers: .atMonotonic(100))
+      XCTAssertEqual(wake.combined, .atMonotonic(100))
+      XCTAssertEqual(
+        programKernelSchedulerWakeSources(
+          lane: &lane, sources: sources, schedulerWake: wake,
+          clock: clock, hardware: &hardware),
+        .programmed(100))
+      XCTAssertEqual(hardware.programmed, 100)
+      var now = try XCTUnwrap(clock.read(counter: 0))
+      XCTAssertEqual(lane.nextDeadline(at: now)?.source, sleepTimer.key)
+
+      XCTAssertEqual(
+        programKernelSchedulerWakeSources(
+          lane: &lane, sources: sources,
+          schedulerWake: KernelSchedulerWakeSources(
+            execution: .atMonotonic(150), sleepTimers: .none),
+          clock: clock, hardware: &hardware),
+        .programmed(150))
+      now = try XCTUnwrap(clock.read(counter: 0))
+      XCTAssertEqual(lane.nextDeadline(at: now)?.source, execution.key)
+
+      var exactSlots = Array(repeating: TimerSlot(), count: 2)
+      exactSlots.withUnsafeMutableBufferPointer { storage in
+        guard let exact = unsafe OneShotTimers(
+          storage: storage, identity: 1, domain: .monotonic, wakesSystem: false)
+        else {
+          XCTFail("exact queue construction refused")
+          return
+        }
+        XCTAssertTrue(sources.ownsSleepQueue(exact, in: lane))
+      }
+    }
+  }
+
+  /// A due exact sleep-queue projection is scheduler-routed work even though
+  /// it is no longer hidden inside the namespaced execution projection.
+  func testSplitInterruptRoutesTheDueSleepTimerRoot() throws {
+    try withLane { lane in
+      let execution = try XCTUnwrap(registerKernelSchedulerDeadlineSource(lane: &lane, cpu: 0))
+      let sleepTimer = try XCTUnwrap(
+        registerKernelSchedulerSleepTimerDeadlineSource(lane: &lane, cpu: 0))
+      let sources = KernelSchedulerDeepDeadlineSources(
+        execution: execution, sleepTimer: sleepTimer)
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      var hardware = CompositionHardware(counter: 120)
+      XCTAssertTrue(
+        publishKernelSchedulerWakeSources(
+          lane: &lane, sources: sources,
+          schedulerWake: KernelSchedulerWakeSources(
+            execution: .none, sleepTimers: .atMonotonic(100))))
+      var output = Array(
+        repeating: DeepTimerExpiration(
+          domain: .monotonic,
+          expiration: TimerExpiration(cookie: 0, expirations: 0, firedAt: 0, more: false)),
+        count: 1)
+
+      let begin = try XCTUnwrap(output.withUnsafeMutableBufferPointer { buffer in
+        beginKernelSchedulerComparatorInterrupt(
+          lane: &lane, sources: sources, clock: clock,
+          hardware: &hardware, into: buffer)
+      })
+
+      XCTAssertTrue(begin.schedulerWorkDue)
+      XCTAssertEqual(begin.batch.deadline?.source, sleepTimer.key)
     }
   }
 

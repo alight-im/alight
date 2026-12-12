@@ -294,6 +294,105 @@ public func checkDeepSchedulerIdentityBindingInstance(
   return seen
 }
 
+// Instantiate the production two-source scheduler deep composition. The
+// execution and exact sleep-queue registrations must remain separate in
+// freestanding code so typed system-clock ownership is not erased by the
+// direct-comparator convenience path.
+public func checkDeepSchedulerSplitSourcesInstance(
+  _ lane: UnsafeMutablePointer<DeepTimerLane>, _ cpu: Int,
+  _ clocks: UnsafePointer<SystemClocks>, _ queue: UnsafeMutablePointer<OneShotTimers>,
+  _ output: UnsafeMutablePointer<DeepTimerExpiration>,
+  _ outputCount: Int
+) -> UInt64 {
+  guard let execution = unsafe registerKernelSchedulerDeadlineSource(lane: &lane.pointee, cpu: cpu),
+    let sleepTimer = unsafe registerKernelSchedulerSleepTimerDeadlineSource(
+      lane: &lane.pointee, cpu: cpu)
+  else { return 0 }
+  let sources = KernelSchedulerDeepDeadlineSources(
+    execution: execution, sleepTimer: sleepTimer)
+  var seen = execution.token &+ sleepTimer.queueIdentity
+  if unsafe sources.isValid(in: lane.pointee) { seen &+= 1 }
+  let wake = KernelSchedulerWakeSources(
+    execution: .atMonotonic(80), sleepTimers: .atMonotonic(120))
+  if wake.combined == .atMonotonic(80) { seen &+= 2 }
+  var hardware = CheckDeepHardware()
+  switch unsafe programKernelSchedulerWakeSources(
+    lane: &lane.pointee, sources: sources, schedulerWake: wake,
+    clock: clocks.pointee, hardware: &hardware)
+  {
+  case .programmed(let deadline): seen &+= deadline ?? 4
+  case .unavailable: seen &+= 8
+  case .refused: seen &+= 16
+  }
+  let expirations = unsafe UnsafeMutableBufferPointer(start: output, count: outputCount)
+  if let begin = unsafe beginKernelSchedulerComparatorInterrupt(
+    lane: &lane.pointee, sources: sources, clock: clocks.pointee,
+    hardware: &hardware, into: expirations)
+  {
+    seen &+= UInt64(begin.batch.drained)
+    if begin.schedulerWorkDue { seen &+= 32 }
+  }
+  if unsafe publishKernelSchedulerWakeSources(
+    lane: &lane.pointee, sources: sources,
+    schedulerWake: KernelSchedulerWakeSources(execution: .none, sleepTimers: .none))
+  {
+    seen &+= 64
+  }
+  let end = unsafe finishKernelSchedulerComparatorInterrupt(
+    lane: &lane.pointee, clock: clocks.pointee, hardware: &hardware)
+  switch end.wake {
+  case .programmed(let deadline): seen &+= deadline ?? 128
+  case .unavailable: seen &+= 256
+  case .refused: seen &+= 512
+  }
+
+  let armed = unsafe sleepTimer.armAndReplan(
+    queue: &queue.pointee, into: &lane.pointee,
+    deadline: 100, clock: clocks.pointee, counter: 0, hardware: &hardware,
+    tolerance: .strict, cookie: 1)
+  if let timer = armed.mutation {
+    seen &+= 1_024
+    let cancelled = unsafe sleepTimer.cancelAndRemoteNeed(
+      queue: &queue.pointee, into: &lane.pointee,
+      timer, clock: clocks.pointee, counter: 0)
+    if cancelled.mutation { seen &+= 2_048 }
+    if cancelled.need?.requiresKick ?? false { seen &+= 4_096 }
+  }
+  var timerExpiration = TimerExpiration(cookie: 0, expirations: 0, firedAt: 0, more: false)
+  let drained = unsafe withUnsafeMutablePointer(to: &timerExpiration) { expirationPointer in
+    let expirations = UnsafeMutableBufferPointer(start: expirationPointer, count: 1)
+    return unsafe sleepTimer.takeExpirationBatchAndPublish(
+      queue: &queue.pointee, into: &lane.pointee,
+      clock: clocks.pointee, counter: 0, output: expirations)
+  }
+  if drained != nil { seen &+= 8_192 }
+  return seen
+}
+
+// Instantiate bounded exact sleep-queue ownership transfer and its fixed
+// key-remap evidence. Hotplug uses the same storage shape whether the
+// platform composes direct comparators or typed deep system-clock migration.
+public func checkSleepTimerMigrationInstance(
+  _ sourceQueue: UnsafeMutablePointer<OneShotTimers>,
+  _ destinationQueue: UnsafeMutablePointer<OneShotTimers>,
+  _ output: UnsafeMutablePointer<DeepTimerMigrationEntry>, _ outputCount: Int
+) -> UInt64 {
+  let entries = unsafe UnsafeMutableBufferPointer(start: output, count: outputCount)
+  let migration = unsafe migrateKernelSchedulerSleepTimerQueueBatchDirect(
+    from: 0, to: 1, sourceQueue: &sourceQueue.pointee,
+    destinationQueue: &destinationQueue.pointee, output: entries)
+  var seen = UInt64(migration.batch.moved)
+  seen &+= UInt64(migration.batch.remaining) &<< 8
+  if migration.batch.refused { seen &+= 1 << 16 }
+  if migration.sourceNeed == nil { seen &+= 1 << 17 }
+  if migration.destinationNeed == nil { seen &+= 1 << 18 }
+  if outputCount != 0 {
+    seen &+= unsafe output.pointee.cookie
+    if unsafe output.pointee.domain == .monotonic { seen &+= 1 << 19 }
+  }
+  return seen
+}
+
 // Instantiate the pinned energy-boot composition and every accessor a kernel
 // boot uses. All storage is caller supplied exactly as in the kernel; the
 // function is compiled, never run, so nil and zero are only a control-flow

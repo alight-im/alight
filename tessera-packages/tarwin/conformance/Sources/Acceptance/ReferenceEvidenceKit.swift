@@ -246,6 +246,40 @@ public struct PerformanceCaptureInput: Equatable, Sendable {
   }
 }
 
+/// Measured target facts behind one trivial-probe overhead trial. The two
+/// arrays are indexed by repetition: element zero is the first interleaved
+/// unarmed-control/armed pair and every element is the total nanoseconds of
+/// one complete 4,096-hit round. These are measured facts, not derived best
+/// rows; the canonical serializer computes the derivation so an adapter does
+/// not transcribe it by hand.
+public struct ProbeTrivialRawInput: Equatable, Sendable {
+  public let verifiedWorstCaseInstructions: UInt64
+  public let unarmedRoundTotalsNanoseconds: [UInt64]
+  public let armedRoundTotalsNanoseconds: [UInt64]
+
+  public init(
+    verifiedWorstCaseInstructions: UInt64,
+    unarmedRoundTotalsNanoseconds: [UInt64],
+    armedRoundTotalsNanoseconds: [UInt64]
+  ) {
+    self.verifiedWorstCaseInstructions = verifiedWorstCaseInstructions
+    self.unarmedRoundTotalsNanoseconds = unarmedRoundTotalsNanoseconds
+    self.armedRoundTotalsNanoseconds = armedRoundTotalsNanoseconds
+  }
+}
+
+/// Canonical raw trivial-probe figure evidence and the exact positional
+/// decimal measurement its scored row must carry.
+public struct ProbeTrivialRawArtifact: Equatable, Sendable {
+  public let text: String
+  public let overheadMeasurement: String
+
+  public init(text: String, overheadMeasurement: String) {
+    self.text = text
+    self.overheadMeasurement = overheadMeasurement
+  }
+}
+
 /// Preflight outcome for the cross-row method evidence of one performance
 /// budget series. `.valid` means every planned measurement is present, exactly
 /// represented and methodologically consistent; it does not mean the measured
@@ -789,6 +823,57 @@ public enum ReferenceEvidenceKit {
     guard limitHealth(text: text, ref: ref, key: input.key, collection: collection) != nil
     else { return nil }
     return text
+  }
+
+  /// Serializes measured trivial-probe round totals into the exact raw figure
+  /// evidence the performance contract machine-checks. The adapter supplies
+  /// only measured totals and the probe's verified cost; this operation derives
+  /// best rows, integer per-hit quotient diagnostics and the exact decimal
+  /// overhead measurement, rejects incomplete or clock-inconclusive input,
+  /// and round-trips its output through the controller parser before exposing
+  /// it. Zero round totals or a zero best-round difference mean the clock did
+  /// not resolve the sealed experiment, so they are not serializable passing
+  /// evidence.
+  public static func probeTrivialRawArtifact(
+    input: ProbeTrivialRawInput
+  ) -> ProbeTrivialRawArtifact? {
+    let repetitions = Int(probeTrivialOverheadMinimumSamples)
+    guard input.verifiedWorstCaseInstructions != 0,
+      input.unarmedRoundTotalsNanoseconds.count == repetitions,
+      input.armedRoundTotalsNanoseconds.count == repetitions,
+      input.unarmedRoundTotalsNanoseconds.allSatisfy({ $0 != 0 }),
+      input.armedRoundTotalsNanoseconds.allSatisfy({ $0 != 0 }),
+      let unarmedBest = input.unarmedRoundTotalsNanoseconds.min(),
+      let armedBest = input.armedRoundTotalsNanoseconds.min()
+    else { return nil }
+    let difference = armedBest > unarmedBest ? armedBest - unarmedBest : 0
+    let overhead = difference / probeTrivialOverheadRounds
+    guard difference != 0 else { return nil }
+    let measurement = probeTrivialExactMeasurement(differenceNanoseconds: difference)
+
+    var rows = [
+      "rounds \(probeTrivialOverheadRounds)",
+      "repetitions \(probeTrivialOverheadMinimumSamples)",
+      "verified-worst-case-instructions \(input.verifiedWorstCaseInstructions)",
+      "unarmed-total-nanoseconds \(unarmedBest)",
+      "unarmed-hit-nanoseconds \(unarmedBest / probeTrivialOverheadRounds)",
+      "armed-total-nanoseconds \(armedBest)",
+      "armed-hit-nanoseconds \(armedBest / probeTrivialOverheadRounds)",
+      "hit-overhead-nanoseconds \(overhead)",
+    ]
+    for repetition in 0..<repetitions {
+      let row = repetition + 1
+      rows.append(
+        "unarmed-repetition-\(row)-total-nanoseconds \(input.unarmedRoundTotalsNanoseconds[repetition])")
+      rows.append(
+        "armed-repetition-\(row)-total-nanoseconds \(input.armedRoundTotalsNanoseconds[repetition])")
+    }
+    let text = rows.joined(separator: "\n") + "\n"
+    guard let roundTrip = probeTrivialRawEvidence(rawText: text),
+      roundTrip.overheadNanoseconds == overhead,
+      roundTrip.overheadDifferenceNanoseconds == difference
+    else { return nil }
+    return ProbeTrivialRawArtifact(text: text, overheadMeasurement: measurement)
   }
 
   /// Serializes the canonical strict prefix of one performance capture. The

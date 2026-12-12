@@ -240,6 +240,44 @@ struct ExactDecimalMeasurement: Equatable {
   }
 }
 
+/// Whether an exact positional measurement is mathematically one small
+/// integer. Normalization removes every trailing decimal zero from the
+/// significand, so a negative exponent remaining here means the value has a
+/// fractional part and cannot equal a nanosecond figure emitted by a target
+/// capture. The comparison itself remains exact; it does not convert either
+/// side through host floating point or a fixed-width integer representation
+/// of the measurement.
+func exactDecimalMeasurementEqualsUInt64(
+  _ measurement: ExactDecimalMeasurement, _ value: UInt64
+) -> Bool {
+  exactDecimalMeasurementEqualsUInt64Quotient(measurement, numerator: value, denominator: 1)
+}
+
+private func exactUnsignedInteger(_ value: UInt64) -> ExactUnsignedInteger {
+  ExactUnsignedInteger(decimalDigits: String(value).utf8.map { $0 - 48 })
+}
+
+/// Whether an exact positional measurement is mathematically the quotient of
+/// two target integers. The comparison cross-multiplies the decimal's exact
+/// significand by the denominator and scales the side with the nonnegative
+/// decimal exponent, so a fractional nanosecond measurement neither rounds
+/// through floating point nor widens into a lossy fixed-width host type.
+func exactDecimalMeasurementEqualsUInt64Quotient(
+  _ measurement: ExactDecimalMeasurement, numerator: UInt64, denominator: UInt64
+) -> Bool {
+  guard denominator != 0 else { return false }
+  let numeratorInteger = exactUnsignedInteger(numerator)
+  let denominatorInteger = exactUnsignedInteger(denominator)
+  let scaledSignificand = measurement.significand * denominatorInteger
+  if measurement.exponent >= 0 {
+    return ExactUnsignedInteger.compare(
+      scaledSignificand.multiplyingByPowerOfTen(measurement.exponent), numeratorInteger) == .equal
+  }
+  return ExactUnsignedInteger.compare(
+    scaledSignificand,
+    numeratorInteger.multiplyingByPowerOfTen(-measurement.exponent)) == .equal
+}
+
 /// Parses the exact positive positional decimal accepted in a measurement
 /// row. Exponents, signs, whitespace, grouping characters, zero, NaN and
 /// infinities are not evidence values. Rejecting exponent notation is a wire

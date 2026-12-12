@@ -419,6 +419,41 @@ final class ServerVolumeCallTests: XCTestCase {
       event.indices.first { event[$0...].starts(with: Array("seen".utf8)) }, "the event names it")
   }
 
+  func testMalformedWatchMasksCannotArmDirectlyOnAServerVolume() throws {
+    let host = CallHost()
+    host.serve()
+    var c = Caller(host)
+    let root = c.serverRoot()
+
+    // The watch mask's closed wire space is the object boundary's own fact,
+    // before any mount is tried: a malformed direct mask on a server volume
+    // is the same synchronous refusal as on a TRFS volume, the server is
+    // never asked, and a word with bits above bit 31 cannot trap the
+    // narrowing conversion the mount paths make.
+    func refused(_ mask: UInt64, line: UInt = #line) {
+      let (outcome, handle) = c.namespace.context.watch(node: root, mask: mask)
+      XCTAssertEqual(outcome, .invalidArgument, line: line)
+      XCTAssertEqual(handle, 0, line: line)
+    }
+    refused(0)
+    refused(UInt64(TrfsWatchMask.recursive))
+    refused(0x200)
+    refused(1 << 32)
+    refused(UInt64(TrfsWatchMask.created) | 1 << 32)
+    refused(.max)
+
+    // The exact direct space still arms over the wire and hears the change.
+    let (outcome, watch) = c.namespace.context.watch(
+      node: root, mask: UInt64(TrfsWatchMask.created))
+    XCTAssertNil(outcome)
+    XCTAssertNotEqual(watch, 0)
+    XCTAssertEqual(create(&c, root, "direct-seen").error, 0)
+    let read = c.call(TarwinCall.watchRead, [watch, c.address(8192), 512])
+    XCTAssertEqual(read.status, 0)
+    XCTAssertGreaterThan(read.first, 0)
+    XCTAssertTrue(c.close(watch))
+  }
+
   func testServerExchangeRenameWatchFactsAndSameNameNoop() throws {
     let host = CallHost()
     let server = host.serve()

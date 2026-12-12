@@ -28,14 +28,13 @@ public func registerKernelSchedulerDeadlineSource(
   lane.registerDeadlineSource(token: token, domain: .monotonic)
 }
 
-/// The scheduler-source identity token of one processor's deep lane. The
-/// high bit reserves the kernel-scheduler namespace from the small queue
-/// identities used by timer lanes, while the low bits are the same nonzero
-/// processor identity `KernelScheduler.compose` gives the processor's run
-/// queue and sleep-timer queue. A scheduler source is not merely that sleep
-/// queue — it also carries slice and cluster-pass wake evidence — so its
-/// token is this distinct stable identity rather than the queue identity
-/// itself.
+/// The scheduler execution-source identity token of one processor's deep
+/// lane. The high bit reserves the kernel-scheduler namespace from the small
+/// queue identities used by timer lanes, while the low bits are the same
+/// nonzero processor identity `KernelScheduler.compose` gives the processor's
+/// run queue and sleep-timer queue. This source carries only slice and
+/// cluster-pass wake evidence; the sleep queue has its own exact typed
+/// system-clock registration whose token is the queue identity itself.
 @_semantics("tarwin.context.any")
 public func kernelSchedulerDeepDeadlineToken(on cpu: Int) -> UInt64? {
   guard let identity = kernelSchedulerSleepQueueIdentity(on: cpu) else { return nil }
@@ -75,27 +74,6 @@ public struct KernelSchedulerDeepDeadlineBinding: Equatable, Sendable {
     lane.deadlineSourceDomain(key) == .monotonic && lane.deadlineSourceToken(key) == token
   }
 
-  /// Whether `queue` is the exact Monotonic sleep-timer queue whose wake
-  /// evidence this processor's coalesced scheduler source carries. The
-  /// scheduler token deliberately is not the queue identity — the source
-  /// also carries slice and cluster-pass evidence — so positive ownership is
-  /// the defined high-bit composition of that queue's nonzero construction
-  /// identity, not the generic system-clock equality rule. Validation is
-  /// constant-time and happens before queue mutation or draining: a wrong
-  /// queue, wrong clock meaning, system-wake-capable queue, dead registration
-  /// or unrelated same-domain scheduler token is never allowed to move timers
-  /// and then be published as though it were the registered owner.
-  @_semantics("tarwin.context.any")
-  public func ownsSleepQueue(
-    _ queue: borrowing OneShotTimers, in lane: borrowing DeepTimerLane
-  ) -> Bool {
-    guard let identity = kernelSchedulerSleepQueueIdentity(on: cpu) else { return false }
-    return queue.queueIdentity == identity
-      && queue.timerDomain == .monotonic
-      && !queue.acceptsWakeSources
-      && token == (UInt64(1) << 63) | identity
-      && isValid(in: lane)
-  }
 }
 
 /// Register the scheduler source with its exact processor identity. This is
@@ -112,6 +90,104 @@ public func registerKernelSchedulerDeadlineSource(
     let key = lane.registerDeadlineSource(token: token, domain: .monotonic)
   else { return nil }
   return KernelSchedulerDeepDeadlineBinding(cpu: cpu, key: key, lane: lane)
+}
+
+/// Register the exact projection of one processor's scheduler sleep queue.
+/// Unlike the namespaced execution source, this registration is the typed
+/// external system-clock projection TS-256 describes: its center token is
+/// exactly the queue's nonzero construction identity, so migration and queue
+/// mutation can prove key/queue agreement before destructive export.
+@_semantics("tarwin.context.any")
+public func registerKernelSchedulerSleepTimerDeadlineSource(
+  lane: inout DeepTimerLane, cpu: Int
+) -> DeepSystemClockRefreshBinding? {
+  guard let identity = kernelSchedulerSleepQueueIdentity(on: cpu),
+    let key = lane.registerDeadlineSource(token: identity, domain: .monotonic)
+  else { return nil }
+  return DeepSystemClockRefreshBinding(domain: .monotonic, key: key, queueIdentity: identity)
+}
+
+/// Identity-validated form of the exact sleep-queue registration. The key's
+/// owner and generation are checked in the live center, while token equality
+/// and the nonzero CPU construction identity prove that it names this exact
+/// queue rather than another Monotonic projection.
+@_semantics("tarwin.context.any")
+public func kernelSchedulerSleepTimerDeadlineBinding(
+  cpu: Int, key: DeepDeadlineKey, lane: borrowing DeepTimerLane
+) -> DeepSystemClockRefreshBinding? {
+  guard let identity = kernelSchedulerSleepQueueIdentity(on: cpu),
+    lane.deadlineSourceDomain(key) == .monotonic,
+    lane.deadlineSourceToken(key) == identity
+  else { return nil }
+  return DeepSystemClockRefreshBinding(domain: .monotonic, key: key, queueIdentity: identity)
+}
+
+/// The two scheduler-owned registrations in one deep lane. `execution`
+/// carries only run-queue slice and cluster-pass evidence; `sleepTimer`
+/// carries the exact projection of the processor's sleep queue. Keeping the
+/// sources separate lets typed system-clock migration republish queue
+/// ownership without erasing or inventing scheduling-event evidence, while
+/// the lane still resolves both through the one architectural comparator.
+public struct KernelSchedulerDeepDeadlineSources: Equatable, Sendable {
+  public let execution: KernelSchedulerDeepDeadlineBinding
+  public let sleepTimer: DeepSystemClockRefreshBinding
+
+  @_semantics("tarwin.context.any")
+  public init(
+    execution: KernelSchedulerDeepDeadlineBinding,
+    sleepTimer: DeepSystemClockRefreshBinding
+  ) {
+    self.execution = execution
+    self.sleepTimer = sleepTimer
+  }
+
+  @_semantics("tarwin.context.any")
+  public init?(
+    cpu: Int, executionKey: DeepDeadlineKey, sleepTimerKey: DeepDeadlineKey,
+    lane: borrowing DeepTimerLane
+  ) {
+    guard let execution = KernelSchedulerDeepDeadlineBinding(
+      cpu: cpu, key: executionKey, lane: lane),
+      let sleepTimer = kernelSchedulerSleepTimerDeadlineBinding(
+        cpu: cpu, key: sleepTimerKey, lane: lane)
+    else { return nil }
+    self.init(execution: execution, sleepTimer: sleepTimer)
+  }
+
+  /// Whether both registrations are live with their exact tokens in `lane`.
+  @_semantics("tarwin.context.any")
+  public func isValid(in lane: borrowing DeepTimerLane) -> Bool {
+    guard let identity = kernelSchedulerSleepQueueIdentity(on: execution.cpu)
+    else { return false }
+    return execution.isValid(in: lane)
+      && sleepTimer.queueIdentity == identity
+      && lane.deadlineSourceDomain(sleepTimer.key) == .monotonic
+      && lane.deadlineSourceToken(sleepTimer.key) == sleepTimer.queueIdentity
+  }
+
+  /// Positive ownership evidence for mutating or draining the exact sleep
+  /// queue behind `sleepTimer`. This is the generic typed system-clock rule:
+  /// live Monotonic registration, token equal to the nonzero queue
+  /// construction identity, same clock meaning and no system-wake capability.
+  @_semantics("tarwin.context.any")
+  public func ownsSleepQueue(
+    _ queue: borrowing OneShotTimers, in lane: borrowing DeepTimerLane
+  ) -> Bool {
+    guard let identity = kernelSchedulerSleepQueueIdentity(on: execution.cpu)
+    else { return false }
+    return queue.queueIdentity == identity
+      && sleepTimer.queueIdentity == identity
+      && queue.timerDomain == .monotonic
+      && !queue.acceptsWakeSources
+      && lane.deadlineSourceDomain(sleepTimer.key) == .monotonic
+      && lane.deadlineSourceToken(sleepTimer.key) == identity
+  }
+
+  /// Whether a center root key routes work to either scheduler-owned source.
+  @_semantics("tarwin.context.any")
+  public func owns(root source: DeepDeadlineKey) -> Bool {
+    source == execution.key || source == sleepTimer.key
+  }
 }
 
 /// Withdraw the scheduler source after its processor's scheduler evacuation
@@ -313,6 +389,91 @@ public func finishKernelSchedulerComparatorInterrupt<Hardware: DeepDeadlineTimer
   let update = lane.finishComparatorInterrupt(clock: clock, hardware: &hardware)
   return KernelSchedulerComparatorInterruptEnd(
     update: update, wake: wakeResult(update: update, lane: lane, clock: clock, hardware: &hardware))
+}
+
+/// Publish the scheduler's execution and exact sleep-queue projections into
+/// one deep lane without touching the architectural comparator. Both live
+/// registrations are validated before either center write; under the lane
+/// serialization that validation makes publication failure unreachable, and
+/// a composition error is false evidence rather than a partial owner update.
+// Invariant: the lane is serialized with every owner publication. Both keys
+// were registered for their respective sources before this operation.
+@_semantics("tarwin.context.any")
+@discardableResult
+public func publishKernelSchedulerWakeSources(
+  lane: inout DeepTimerLane, sources: KernelSchedulerDeepDeadlineSources,
+  schedulerWake: KernelSchedulerWakeSources
+) -> Bool {
+  guard sources.isValid(in: lane) else { return false }
+  let execution = lane.publishDeadlineSource(
+    sources.execution.key,
+    publication: kernelSchedulerDeepDeadlinePublication(schedulerWake.execution))
+  let sleep = lane.publishDeadlineSource(
+    sources.sleepTimer.key,
+    publication: kernelSchedulerDeepDeadlinePublication(schedulerWake.sleepTimers))
+  return execution && sleep
+}
+
+/// Publication-only split-interrupt form for the two-source scheduler
+/// composition. The result is idle evidence of the final center root; the
+/// one hardware write remains reserved for the interrupt finish operation.
+// Invariant: as `publishKernelSchedulerWakeSources`; `counter` is sampled
+// in the clock's epoch under the same serialization.
+@_semantics("tarwin.context.any")
+public func publishKernelSchedulerWakeSourcesResult(
+  lane: inout DeepTimerLane, sources: KernelSchedulerDeepDeadlineSources,
+  schedulerWake: KernelSchedulerWakeSources, clock: SystemClocks, counter: UInt64
+) -> KernelSchedulerWakeResult? {
+  guard publishKernelSchedulerWakeSources(
+    lane: &lane, sources: sources, schedulerWake: schedulerWake)
+  else { return nil }
+  guard let deadline = monotonicDeadline(in: lane, clock: clock, counter: counter)
+  else { return .unavailable }
+  return .programmed(deadline)
+}
+
+/// Publish both scheduler-owned projections and reprogram the owning CPU's
+/// comparator once. This is the deep `KernelSchedulerPlatform.programWake`
+/// composition: ordinary scheduler mutation, center publication and the
+/// architectural compare are one serialized operation, while timer-object
+/// and accounting registrations continue to participate independently in
+/// the same center root. Refusal occurs before either publication when the
+/// exact source identities no longer validate.
+// Invariant: as `publishKernelSchedulerWakeSources`; hardware is the lane's
+// owning-CPU comparator.
+@_semantics("tarwin.context.any")
+public func programKernelSchedulerWakeSources<Hardware: DeepDeadlineTimerHardware>(
+  lane: inout DeepTimerLane, sources: KernelSchedulerDeepDeadlineSources,
+  schedulerWake: KernelSchedulerWakeSources, clock: SystemClocks,
+  hardware: inout Hardware
+) -> KernelSchedulerWakeResult {
+  guard publishKernelSchedulerWakeSources(
+    lane: &lane, sources: sources, schedulerWake: schedulerWake)
+  else { return .refused }
+  let update = lane.replanComparator(clock: clock, hardware: &hardware)
+  return wakeResult(update: update, lane: lane, clock: clock, hardware: &hardware)
+}
+
+/// Begin a split deep comparator interrupt for the two-source scheduler
+/// composition. Scheduler thread work is routed when the due pre-drain root
+/// is either the execution projection or the exact sleep-queue projection;
+/// both are scheduler-owned work even though they remain distinct center
+/// registrations for migration ownership.
+// Invariant: as the single-source interrupt form.
+@_semantics("tarwin.context.any")
+@unsafe public func beginKernelSchedulerComparatorInterrupt<Hardware: DeepDeadlineTimerHardware>(
+  lane: inout DeepTimerLane, sources: KernelSchedulerDeepDeadlineSources,
+  clock: SystemClocks, hardware: inout Hardware,
+  into output: UnsafeMutableBufferPointer<DeepTimerExpiration>
+) -> KernelSchedulerComparatorInterruptBegin? {
+  guard sources.isValid(in: lane) else { return nil }
+  let batch = unsafe lane.beginComparatorInterrupt(clock: clock, hardware: &hardware, into: output)
+  var schedulerWorkDue = false
+  if let deadline = batch.deadline {
+    schedulerWorkDue = sources.owns(root: deadline.source) && deadline.due
+  }
+  return KernelSchedulerComparatorInterruptBegin(
+    batch: batch, schedulerWorkDue: schedulerWorkDue)
 }
 
 /// Publish the scheduler's coalesced wake source into one deep per-CPU lane
@@ -561,4 +722,121 @@ public func withdrawEvacuatedKernelSchedulerDeadlineSourceAndRemoteNeed(
   }
   return withdrawKernelSchedulerDeadlineSourceAndRemoteNeed(
     lane: &lane, binding: binding, clock: clock, counter: counter)
+}
+
+/// Restore both scheduler registrations after CPU-offline comparator loss.
+/// The execution and exact sleep-queue sources are independent keys but one
+/// restoration transaction: failure to create the sleep registration removes
+/// the just-created execution registration rather than leaving hotplug with
+/// half of the scheduler composition. Comparator belief is discarded before
+/// either registration because hardware power loss may have dropped the
+/// compare while no owner could repair the lane.
+// Invariant: as `restoreKernelSchedulerDeadlineSourceAfterHardwareLoss`.
+@_semantics("tarwin.context.any")
+public func restoreKernelSchedulerDeadlineSourcesAfterHardwareLoss(
+  lane: inout DeepTimerLane, cpu: Int
+) -> KernelSchedulerDeepDeadlineSources? {
+  guard kernelSchedulerDeepDeadlineToken(on: cpu) != nil,
+    kernelSchedulerSleepQueueIdentity(on: cpu) != nil
+  else { return nil }
+  lane.noteComparatorHardwareLost()
+  guard let execution = registerKernelSchedulerDeadlineSource(lane: &lane, cpu: cpu)
+  else { return nil }
+  guard let sleepTimer = registerKernelSchedulerSleepTimerDeadlineSource(lane: &lane, cpu: cpu)
+  else {
+    _ = lane.unregisterDeadlineSource(execution.key)
+    return nil
+  }
+  return KernelSchedulerDeepDeadlineSources(execution: execution, sleepTimer: sleepTimer)
+}
+
+/// Withdraw both scheduler sources on their owning CPU and repair that CPU's
+/// comparator once. Both live registrations are validated before either is
+/// removed. The sleep source is removed first and the execution source's
+/// removal carries the single comparator repair, so no intermediate repair
+/// can treat queue evidence as though it were scheduling-event evidence.
+// Invariant: both registrations are serialized with the lane; hardware is
+// the owning CPU's comparator.
+@_semantics("tarwin.context.any")
+public func withdrawKernelSchedulerDeadlineSourcesAndReplan<Hardware: DeepDeadlineTimerHardware>(
+  lane: inout DeepTimerLane, sources: KernelSchedulerDeepDeadlineSources,
+  clock: SystemClocks, hardware: inout Hardware
+) -> DeepTimerReplanResult<Bool> {
+  guard sources.isValid(in: lane) else {
+    return DeepTimerReplanResult(mutation: false, comparator: nil)
+  }
+  guard lane.unregisterDeadlineSource(sources.sleepTimer.key) else {
+    return DeepTimerReplanResult(mutation: false, comparator: nil)
+  }
+  return lane.unregisterDeadlineSourceAndReplan(
+    sources.execution.key, clock: clock, hardware: &hardware)
+}
+
+/// Interrupt-safe owning-CPU form of two-source withdrawal. The exact ticket
+/// covers validation, both removals and the one comparator repair and is
+/// restored once on every outcome.
+// Invariant: as the unmasked form.
+@_semantics("tarwin.context.any")
+public func withdrawKernelSchedulerDeadlineSourcesAndReplanInterrupts<Hardware: DeepDeadlineTimerHardware>(
+  lane: inout DeepTimerLane, sources: KernelSchedulerDeepDeadlineSources,
+  clock: SystemClocks, hardware: inout Hardware,
+  mask: () -> UInt64, restore: (UInt64) -> Void
+) -> DeepTimerReplanResult<Bool> {
+  let ticket = mask()
+  defer { restore(ticket) }
+  return withdrawKernelSchedulerDeadlineSourcesAndReplan(
+    lane: &lane, sources: sources, clock: clock, hardware: &hardware)
+}
+
+/// Foreign-CPU form of two-source withdrawal. Both registrations are
+/// validated before either removal, and exact post-removal center evidence is
+/// sampled once after the execution source is gone. Only the lane owner may
+/// consume that evidence by writing its architectural comparator.
+// Invariant: as `DeepTimerLane.unregisterDeadlineSourceAndRemoteNeed`.
+@_semantics("tarwin.context.any")
+public func withdrawKernelSchedulerDeadlineSourcesAndRemoteNeed(
+  lane: inout DeepTimerLane, sources: KernelSchedulerDeepDeadlineSources,
+  clock: SystemClocks, counter: UInt64
+) -> DeepTimerRemoteResult<Bool> {
+  guard sources.isValid(in: lane) else {
+    return DeepTimerRemoteResult(mutation: false, need: nil)
+  }
+  guard lane.unregisterDeadlineSource(sources.sleepTimer.key) else {
+    return DeepTimerRemoteResult(mutation: false, need: nil)
+  }
+  return lane.unregisterDeadlineSourceAndRemoteNeed(
+    sources.execution.key, clock: clock, counter: counter)
+}
+
+/// Evacuation-gated owning-CPU withdrawal of both scheduler sources. Exact
+/// empty-processor evidence is required before either registration can be
+/// removed; a partial scan or remaining timer keeps both publications alive.
+// Invariant: as `withdrawKernelSchedulerDeadlineSourcesAndReplan`.
+@_semantics("tarwin.context.any")
+public func withdrawEvacuatedKernelSchedulerDeadlineSourcesAndReplan<Hardware: DeepDeadlineTimerHardware>(
+  lane: inout DeepTimerLane, sources: KernelSchedulerDeepDeadlineSources,
+  evacuation: KernelSchedulerEvacuation, clock: SystemClocks,
+  hardware: inout Hardware
+) -> DeepTimerReplanResult<Bool> {
+  guard kernelSchedulerEvacuationEmptiedProcessor(evacuation) else {
+    return DeepTimerReplanResult(mutation: false, comparator: nil)
+  }
+  return withdrawKernelSchedulerDeadlineSourcesAndReplan(
+    lane: &lane, sources: sources, clock: clock, hardware: &hardware)
+}
+
+/// Evacuation-gated foreign-CPU withdrawal of both scheduler sources. The
+/// outgoing processor's queue must be empty and its resident scan complete
+/// before hotplug disconnects either projection from the lane.
+// Invariant: as `withdrawKernelSchedulerDeadlineSourcesAndRemoteNeed`.
+@_semantics("tarwin.context.any")
+public func withdrawEvacuatedKernelSchedulerDeadlineSourcesAndRemoteNeed(
+  lane: inout DeepTimerLane, sources: KernelSchedulerDeepDeadlineSources,
+  evacuation: KernelSchedulerEvacuation, clock: SystemClocks, counter: UInt64
+) -> DeepTimerRemoteResult<Bool> {
+  guard kernelSchedulerEvacuationEmptiedProcessor(evacuation) else {
+    return DeepTimerRemoteResult(mutation: false, need: nil)
+  }
+  return withdrawKernelSchedulerDeadlineSourcesAndRemoteNeed(
+    lane: &lane, sources: sources, clock: clock, counter: counter)
 }

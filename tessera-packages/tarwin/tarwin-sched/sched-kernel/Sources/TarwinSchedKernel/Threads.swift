@@ -206,7 +206,8 @@ extension KernelScheduler {
   @_semantics("tarwin.context.any")
   func sleepLocked(until deadline: UInt64, tolerance: TimerTolerance) -> KernelSleepEnd {
     var cpu = Platform.currentCPU()
-    var now = time(at: Platform.counterTicks())
+    var counter = Platform.counterTicks()
+    var now = time(at: counter)
     let thread = unsafe heart(cpu).pointee.running
     guard thread != 0, let record = unsafe Platform.record(of: thread) else { return .refused }
     if deadline <= now.monotonic { return .deadline }
@@ -224,15 +225,19 @@ extension KernelScheduler {
       unsafe record.pointee.sleepTimer = nil
       unsafe record.pointee.sleepDeadline = .max
       cpu = Platform.currentCPU()
-      now = time(at: Platform.counterTicks())
+      counter = Platform.counterTicks()
+      now = time(at: counter)
       if deadline <= now.monotonic { return .deadline }
     }
-    guard sleepTimerQueueMutationOwned(on: cpu),
-      let key = unsafe timers(cpu).pointee.arm(
-        deadline: deadline, at: now, tolerance: tolerance, cookie: thread)
+    guard let key = Platform.armSleepTimerAndRepair(
+      on: cpu, queue: &timers(cpu).pointee,
+      deadline: deadline, tolerance: tolerance, slack: nil, cookie: thread,
+      clock: clocks.pointee, counter: counter)
     else { return .refused }
     guard unsafe heart(cpu).pointee.blockRunning(now: now.monotonic) != nil else {
-      _ = unsafe timers(cpu).pointee.cancel(key)
+      _ = Platform.cancelSleepTimerAndRemoteNeed(
+        on: cpu, queue: &timers(cpu).pointee, key,
+        clock: clocks.pointee, counter: Platform.counterTicks())
       return .refused
     }
     unsafe record.pointee.sleepTimer = key
@@ -253,8 +258,11 @@ extension KernelScheduler {
 
   /// Cancel an armed sleep or direct-wait timer and make the processor
   /// whose queue held it replan its tickless comparator. A cancellation on
-  /// the caller's processor is settled here; one on another processor sends
-  /// that processor the scheduler interrupt. Without the interrupt the old
+  /// the caller's processor is settled here; a foreign deep cancellation
+  /// carries exact center evidence and interrupts that processor only when
+  /// its comparator need says the owner must consume the change, while the
+  /// direct composition keeps the conservative interrupt. Without needed
+  /// owner repair the old
   /// deadline would remain in the comparator and wake an idle processor for
   /// a timer that no longer exists, breaking the tickless idle rule of
   /// section 12.7 rule 2. `absent` means the timer was already gone or
@@ -265,13 +273,17 @@ extension KernelScheduler {
   // Invariant: as this file's header states; the scheduler lock is held.
   @_semantics("tarwin.context.any")
   func cancelArmedSleepTimer(_ key: TimerKey, on cpu: Int, from here: Int) -> SleepTimerCancellation {
-    guard cpu >= 0, cpu < cpuCount, sleepTimerQueueMutationOwned(on: cpu) else {
+    guard cpu >= 0, cpu < cpuCount,
+      let cancellation = Platform.cancelSleepTimerAndRemoteNeed(
+        on: cpu, queue: &timers(cpu).pointee, key,
+        clock: clocks.pointee, counter: Platform.counterTicks())
+    else {
       return .ownershipRefused
     }
-    guard unsafe timers(cpu).pointee.cancel(key) else { return .absent }
+    guard cancellation.mutation else { return .absent }
     if cpu == here {
       settle(cpu)
-    } else {
+    } else if cancellation.need?.requiresKick ?? true {
       notify(cpu, from: here)
     }
     return .cancelled

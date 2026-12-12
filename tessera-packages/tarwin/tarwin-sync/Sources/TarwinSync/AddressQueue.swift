@@ -524,6 +524,18 @@ public struct AddressQueue: ~Copyable {
     key.valid(pageBytes, 4)
   }
 
+  /// Exact validation of the static key shape every requeue publication
+  /// performs. `Sync.requeue` itself has only 32-bit key validity: both
+  /// addresses must be naturally aligned for that width and distinct. Whether
+  /// a live exact FIFO move selection also satisfies the target's 64-bit
+  /// width constraint is intentionally not part of this predicate; answering
+  /// that requires the ordered bucket gates and the queue state at the
+  /// publication edge.
+  @_semantics("tarwin.context.any")
+  public func validRequeueKeys(from: WaitAddress, to: WaitAddress) -> Bool {
+    from.valid(pageBytes, 4) && to.valid(pageBytes, 4) && !from.same(to)
+  }
+
   @_semantics("tarwin.context.any")
   public func wake(
     pause: () -> Void = {},
@@ -715,7 +727,7 @@ public struct AddressQueue: ~Copyable {
     from: WaitAddress, wake: UInt32, to: WaitAddress, move: UInt32,
     newOwner: () -> UInt64 = { 0 }, change: (AddressChange) -> Void
   ) -> (woken: UInt32, moved: UInt32)? {
-    guard from.valid(pageBytes, 4), to.valid(pageBytes, 4), !from.same(to) else { return nil }
+    guard validRequeueKeys(from: from, to: to) else { return nil }
     let a = bucket(from)
     let b = bucket(to)
     let lo = min(a, b)
@@ -744,7 +756,7 @@ public struct AddressQueue: ~Copyable {
     mask: () -> UInt64, restore: (UInt64) -> Void,
     newOwner: () -> UInt64 = { 0 }, change: (AddressChange) -> Void
   ) -> (woken: UInt32, moved: UInt32)? {
-    guard from.valid(pageBytes, 4), to.valid(pageBytes, 4), !from.same(to) else { return nil }
+    guard validRequeueKeys(from: from, to: to) else { return nil }
     let a = bucket(from)
     let b = bucket(to)
     let lo = min(a, b)

@@ -131,6 +131,91 @@ private func writeSeries(
     collection: collection, samples: probeTrivialOverheadMinimumSamples,
     measurementCores: probeTrivialOverheadMeasurementCores + 1)
   #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+
+  // The sample-count field is not the evidence: the raw capture itself must
+  // carry both round totals of every one of the seven repetitions. Restore a
+  // valid capture, remove one raw repetition row, and the same numeric
+  // result becomes a method failure.
+  try writePerformanceCapture(
+    root: root, ref: ref, budget: budget, system: "tarwin", trial: 4, value: 40,
+    collection: collection, samples: probeTrivialOverheadMinimumSamples,
+    measurementCores: probeTrivialOverheadMeasurementCores)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
+
+  // The scored measurement is the exact quotient of the raw nanosecond
+  // difference, not its floored integer diagnostic: one additional nanosecond
+  // spread over 4,096 hits has a finite positional decimal form and passes
+  // the same ceiling without being rounded down to 40.
+  try writePerformanceCapture(
+    root: root, ref: ref, budget: budget, system: "tarwin", trial: 4,
+    value: "40.000244140625", collection: collection,
+    samples: probeTrivialOverheadMinimumSamples,
+    measurementCores: probeTrivialOverheadMeasurementCores,
+    probeDifferenceAdjustment: 1)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
+
+  // The floored 40 ns diagnostic beside that same raw difference is not the
+  // measurement: rounding it down would let a value above 40 masquerade as
+  // exactly 40, so the row is method failure.
+  try writePerformanceCapture(
+    root: root, ref: ref, budget: budget, system: "tarwin", trial: 4, value: 40,
+    collection: collection, samples: probeTrivialOverheadMinimumSamples,
+    measurementCores: probeTrivialOverheadMeasurementCores,
+    probeDifferenceAdjustment: 1)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+
+  try writePerformanceCapture(
+    root: root, ref: ref, budget: budget, system: "tarwin", trial: 4, value: 40,
+    collection: collection, samples: probeTrivialOverheadMinimumSamples,
+    measurementCores: probeTrivialOverheadMeasurementCores)
+  let log = root.appendingPathComponent("board/probe.trivial-ns/tarwin-4.log")
+  var captureLines = try String(contentsOf: log, encoding: .utf8).components(separatedBy: "\n")
+  captureLines.removeAll { $0.hasPrefix("armed-repetition-7-total-nanoseconds ") }
+  try Data(captureLines.joined(separator: "\n").utf8).write(to: log)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+
+  // A zero round total is clock-inconclusive rather than a valid measurement
+  // of a 4,096-hit round.
+  try writePerformanceCapture(
+    root: root, ref: ref, budget: budget, system: "tarwin", trial: 4, value: 40,
+    collection: collection, samples: probeTrivialOverheadMinimumSamples,
+    measurementCores: probeTrivialOverheadMeasurementCores)
+  captureLines = try String(contentsOf: log, encoding: .utf8).components(separatedBy: "\n")
+  if let first = captureLines.firstIndex(where: {
+    $0.hasPrefix("unarmed-repetition-1-total-nanoseconds ")
+  }) {
+    captureLines[first] = "unarmed-repetition-1-total-nanoseconds 0"
+  }
+  try Data(captureLines.joined(separator: "\n").utf8).write(to: log)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+
+  // A copied or inconsistent best row likewise cannot stand for the seven
+  // repetitions: the reported best totals are machine-checked as the minima
+  // of the raw repetition population.
+  try writePerformanceCapture(
+    root: root, ref: ref, budget: budget, system: "tarwin", trial: 4, value: 40,
+    collection: collection, samples: probeTrivialOverheadMinimumSamples,
+    measurementCores: probeTrivialOverheadMeasurementCores)
+  captureLines = try String(contentsOf: log, encoding: .utf8).components(separatedBy: "\n")
+  if let best = captureLines.firstIndex(where: { $0.hasPrefix("armed-total-nanoseconds ") }) {
+    captureLines[best] = "armed-total-nanoseconds 1"
+  }
+  try Data(captureLines.joined(separator: "\n").utf8).write(to: log)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+
+  // Finally the scored positional decimal row is cross-bound to the raw
+  // target figure. A lower scored number beside authentic 40 ns target
+  // evidence is a method failure rather than a passing substitution.
+  try writePerformanceCapture(
+    root: root, ref: ref, budget: budget, system: "tarwin", trial: 4, value: 40,
+    collection: collection, samples: probeTrivialOverheadMinimumSamples,
+    measurementCores: probeTrivialOverheadMeasurementCores)
+  let measurement = root.appendingPathComponent("board/probe.trivial-ns/tarwin-4.tsv")
+  let row = try String(contentsOf: measurement, encoding: .utf8)
+  try Data(
+    row.replacingOccurrences(of: "\t40\tnanoseconds", with: "\t39\tnanoseconds").utf8
+  ).write(to: measurement)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
 }
 
 @Test func compilerBoundPerformanceEvidenceRequiresOneToolchainAcrossSystems() throws {
@@ -495,6 +580,7 @@ private func writeSeries(
   #expect(
     probe.contains(
       "exact-measurement-cores-" + String(probeTrivialOverheadMeasurementCores)))
+  #expect(probe.contains(probeTrivialRawRepetitionTotalsRequired))
   let spec = try #require(rows.first { $0.contains("spec2017.rate") })
   #expect(spec.contains("compiler-bound"))
   #expect(spec.contains("spec-cpu-2017"))

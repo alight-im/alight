@@ -100,6 +100,16 @@ public final class RawMailbox: EndpointPayload {
     core.dequeue(deliveredBytes: deliveredBytes)
   }
 
+  /// Admit one already validated input unit read where it lies. The fixed
+  /// ring copies it synchronously before the packet view expires; this is the
+  /// wire-input form and does not first render payload or source into arrays.
+  @discardableResult
+  func enqueue(_ payload: PacketBytes, source: NetAddress, sourcePort: UInt16, at now: UInt64)
+    -> Bool
+  {
+    core.enqueue(payload, source: source, sourcePort: sourcePort, at: now)
+  }
+
   /// Admit one already validated input unit. A zero-length payload still
   /// costs a packet slot; byte admission follows the datagram budget rule.
   @discardableResult

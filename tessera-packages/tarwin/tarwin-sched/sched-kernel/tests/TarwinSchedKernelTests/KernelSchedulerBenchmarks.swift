@@ -72,17 +72,17 @@ enum FlatPlatform: KernelSchedulerPlatform {
   }
 
   static func programWake(
-    on cpu: Int, schedulerWake: SchedulerWakeProgramming, at now: SystemTime
+    on cpu: Int, schedulerWake: KernelSchedulerWakeSources, at now: SystemTime
   ) -> KernelSchedulerWakeResult {
     state.programWakes += 1
-    return directWakeResult(schedulerWake)
+    return directWakeResult(schedulerWake.combined)
   }
 
   static func publishWake(
-    on cpu: Int, schedulerWake: SchedulerWakeProgramming, at now: SystemTime
+    on cpu: Int, schedulerWake: KernelSchedulerWakeSources, at now: SystemTime
   ) -> KernelSchedulerWakeResult {
     state.publishWakes += 1
-    return directWakeResult(schedulerWake)
+    return directWakeResult(schedulerWake.combined)
   }
 
   static func switchThread(from: UInt64, to: UInt64, on cpu: Int) {}

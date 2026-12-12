@@ -252,8 +252,14 @@ func inspectPerformanceSeries(
         missing = true
         continue
       }
+      let probeMeasurementMatches =
+        budget.name != "probe.trivial-ns"
+        || (health.probeOverheadDifferenceNanoseconds.map {
+          exactDecimalMeasurementEqualsUInt64Quotient(
+            value, numerator: $0, denominator: probeTrivialOverheadRounds)
+        } ?? false)
       if !health.healthy(key: budget.name) || !method.matches(health)
-        || health.machineProcessors != machineProcessors
+        || health.machineProcessors != machineProcessors || !probeMeasurementMatches
       { methodFailed = true }
       healths.append(health)
       measurements.append(value)

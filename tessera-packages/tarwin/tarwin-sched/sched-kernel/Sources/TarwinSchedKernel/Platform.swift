@@ -82,6 +82,110 @@ public enum KernelSchedulerWakeResult: Equatable, Sendable {
   case refused
 }
 
+/// The scheduler's wake evidence before it is folded for a direct
+/// comparator. `execution` is the run-queue slice end and cluster-pass
+/// evidence; `sleepTimers` is the exact projection of the processor's
+/// Monotonic thread-sleep queue. Deep deadline-center compositions publish
+/// these as independent registrations so the sleep queue satisfies the
+/// system-clock key/queue identity rule and migration can update its exact
+/// projection without moving scheduling-event evidence. `combined` preserves
+/// the direct-comparator composition, which has one architectural deadline
+/// and no per-source center state.
+public struct KernelSchedulerWakeSources: Equatable, Sendable {
+  public let execution: SchedulerWakeProgramming
+  public let sleepTimers: SchedulerWakeProgramming
+  public let combined: SchedulerWakeProgramming
+
+  @_semantics("tarwin.context.any")
+  public init(
+    execution: SchedulerWakeProgramming, sleepTimers: SchedulerWakeProgramming
+  ) {
+    self.execution = execution
+    self.sleepTimers = sleepTimers
+    switch (execution, sleepTimers) {
+    case (.unavailable, _), (_, .unavailable):
+      combined = .unavailable
+    case (.none, .none):
+      combined = .none
+    case (.none, .atMonotonic(let timer)), (.atMonotonic(let timer), .none):
+      combined = .atMonotonic(timer)
+    case (.atMonotonic(let event), .atMonotonic(let timer)):
+      combined = .atMonotonic(min(event, timer))
+    }
+  }
+
+  @_semantics("tarwin.context.any")
+  public init(
+    schedulerSliceEnd: UInt64?, timerWake: TimerWakePlan, at now: SystemTime
+  ) {
+    let execution: SchedulerWakeProgramming
+    if let schedulerSliceEnd {
+      execution = .atMonotonic(schedulerSliceEnd)
+    } else {
+      execution = .none
+    }
+    self.init(
+      execution: execution,
+      sleepTimers: monotonicWakeProgramming(timerWake, at: now))
+  }
+}
+
+/// Move a bounded batch between two scheduler sleep queues in a
+/// direct-comparator composition. This is the same exact earliest-first
+/// ownership transfer the deep system-clock migration adapter performs,
+/// without center publications or remote comparator evidence because the
+/// direct composition has neither. Validation still proves both exact
+/// nonzero processor queue construction identities before destructive export.
+// Invariant: writes at most `output.count` entries. The caller vouches the
+// output is writable and serializes both distinct queues together.
+@_semantics("tarwin.context.any")
+public func migrateKernelSchedulerSleepTimerQueueBatchDirect(
+  from sourceCPU: Int, to destinationCPU: Int,
+  sourceQueue: inout OneShotTimers, destinationQueue: inout OneShotTimers,
+  output: UnsafeMutableBufferPointer<DeepTimerMigrationEntry>
+) -> DeepSystemClockMigrationRemote {
+  guard let sourceIdentity = kernelSchedulerSleepQueueIdentity(on: sourceCPU),
+    let destinationIdentity = kernelSchedulerSleepQueueIdentity(on: destinationCPU),
+    sourceCPU != destinationCPU,
+    sourceQueue.queueIdentity == sourceIdentity,
+    destinationQueue.queueIdentity == destinationIdentity,
+    sourceQueue.timerDomain == .monotonic,
+    destinationQueue.timerDomain == .monotonic,
+    !sourceQueue.acceptsWakeSources,
+    !destinationQueue.acceptsWakeSources
+  else {
+    return DeepSystemClockMigrationRemote(
+      batch: DeepTimerMigrationBatch(
+        moved: 0, remaining: sourceQueue.count, refused: true),
+      sourceNeed: nil, destinationNeed: nil)
+  }
+
+  var written = 0
+  var refused = false
+  migration: while written < output.count {
+    guard let preview = sourceQueue.peekEarliestForMigration() else { break migration }
+    guard destinationQueue.canAcceptMigration(preview, from: sourceQueue) else {
+      refused = true
+      break migration
+    }
+    guard let record = sourceQueue.takeEarliestForMigration(),
+      let migrated = destinationQueue.armMigrated(record, from: sourceQueue)
+    else {
+      refused = true
+      break migration
+    }
+    unsafe output[written] = DeepTimerMigrationEntry(
+      domain: .monotonic, cookie: record.cookie,
+      source: DeepTimerKey(domain: .monotonic, timer: record.key),
+      destination: DeepTimerKey(domain: .monotonic, timer: migrated))
+    written += 1
+  }
+  return DeepSystemClockMigrationRemote(
+    batch: DeepTimerMigrationBatch(
+      moved: written, remaining: sourceQueue.count, refused: refused),
+    sourceNeed: nil, destinationNeed: nil)
+}
+
 /// The scheduler mutation inside one job-reservation transaction, and
 /// whether that mutation committed. The platform commits the job-side
 /// replacement only for `commit`; a refused scheduler mutation publishes no
@@ -128,22 +232,22 @@ public protocol KernelSchedulerPlatform {
 
   /// Program this processor's one-shot timer for a Monotonic time, or turn
   /// it off. False when the timer cannot do it. A composition that programs
-  /// through `programWake` still supplies this for the default legacy
+  /// through `programWake` still supplies this for the default direct
   /// implementation.
   @_semantics("tarwin.context.any")
   static func setDeadline(_ monotonic: UInt64?) -> Bool
 
   /// Publish or program this processor's wake after the scheduler-owned
-  /// windows changed. `schedulerWake` already contains the run queue's next
-  /// slice end, any cluster pass this processor carries and this processor's
-  /// thread-sleep queue. Timer objects are deliberately outside that value:
-  /// a deep timekeeping composition keeps them as their own deadline source,
-  /// while the default implementation queries them itself and preserves the
-  /// direct-comparator composition by folding the two together and calling
+  /// windows changed. `schedulerWake` separates run-queue slice and
+  /// cluster-pass evidence from the exact thread-sleep queue projection.
+  /// Timer objects are deliberately outside both values: a deep timekeeping
+  /// composition keeps them as their own deadline source, while the default
+  /// implementation queries them itself and preserves the direct-comparator
+  /// composition by folding them with `schedulerWake.combined` and calling
   /// `setDeadline`.
   @_semantics("tarwin.context.any")
   static func programWake(
-    on cpu: Int, schedulerWake: SchedulerWakeProgramming, at now: SystemTime
+    on cpu: Int, schedulerWake: KernelSchedulerWakeSources, at now: SystemTime
   ) -> KernelSchedulerWakeResult
 
   /// Publish this processor's wake during a split deep-comparator interrupt.
@@ -153,7 +257,7 @@ public protocol KernelSchedulerPlatform {
   /// no split interrupt use the normal programming path.
   @_semantics("tarwin.context.any")
   static func publishWake(
-    on cpu: Int, schedulerWake: SchedulerWakeProgramming, at now: SystemTime
+    on cpu: Int, schedulerWake: KernelSchedulerWakeSources, at now: SystemTime
   ) -> KernelSchedulerWakeResult
 
   /// Positive ownership evidence for mutating or draining the sleep-timer
@@ -167,6 +271,73 @@ public protocol KernelSchedulerPlatform {
   static func sleepTimerQueueMutationOwned(
     on cpu: Int, queue: borrowing OneShotTimers
   ) -> Bool
+
+  /// Arm one exact sleep timer and, in a deep composition, republish its
+  /// queue projection and repair the owning processor's comparator in the
+  /// same serialized mutation. `clock` and `counter` are one sample pair:
+  /// the queue's arm instant and the center projection never come from two
+  /// different counter reads. Nil is ownership or arming refusal; the exact
+  /// capacity/generation reason remains the queue's bounded evidence. The
+  /// direct-comparator default performs the same queue mutation after exact
+  /// construction-identity validation and leaves programming to the
+  /// scheduler's following settle, which is the one direct comparator edge.
+  // Invariant: the queue and its lane are serialized together. The scheduler
+  // holds its lock and interrupt mask across this call.
+  @_semantics("tarwin.context.any")
+  static func armSleepTimerAndRepair(
+    on cpu: Int, queue: inout OneShotTimers,
+    deadline: UInt64, tolerance: TimerTolerance, slack: UInt64?, cookie: UInt64,
+    clock: SystemClocks, counter: UInt64
+  ) -> TimerKey?
+
+  /// Cancel one exact sleep timer. A deep owner-local mutation republishes
+  /// and repairs its comparator before returning; a deep foreign mutation
+  /// republishes and carries exact owner-kick evidence in `need`. A nil outer
+  /// result is ownership/composition refusal before mutation. A non-nil false
+  /// mutation means the key was already absent. Direct compositions carry no
+  /// center evidence, so `need` is nil and foreign callers keep the
+  /// conservative scheduler interrupt.
+  // Invariant: as `armSleepTimerAndRepair`.
+  @_semantics("tarwin.context.any")
+  static func cancelSleepTimerAndRemoteNeed(
+    on cpu: Int, queue: inout OneShotTimers, _ key: TimerKey,
+    clock: SystemClocks, counter: UInt64
+  ) -> DeepTimerRemoteResult<Bool>?
+
+  /// Drain due sleep-timer expirations in deadline order into caller storage
+  /// and republish the exact post-drain projection when at least one timer is
+  /// drained. This hook never writes the architectural comparator itself:
+  /// split service leaves that to the lane finish pass, while unsplit service
+  /// reaches the scheduler's normal settle after the bounded batch. Nil is
+  /// ownership/composition refusal before draining; zero is valid evidence
+  /// that no expiration is due or the clock sample cannot be represented.
+  // Invariant: writes at most `output.count` entries. The caller vouches the
+  // output is writable and serializes queue and lane together.
+  @_semantics("tarwin.context.any")
+  static func drainSleepTimerExpirationsAndPublish(
+    on cpu: Int, queue: inout OneShotTimers,
+    clock: SystemClocks, counter: UInt64,
+    output: UnsafeMutableBufferPointer<TimerExpiration>
+  ) -> Int?
+
+  /// Move one bounded batch of exact sleep-timer ownership from one
+  /// processor's queue to another's. Deep deadline-center compositions use
+  /// the typed system-clock migration adapter: both key/queue identities are
+  /// validated before destructive export, both exact queue projections are
+  /// republished inside the same serialized operation and remote comparator
+  /// evidence is returned for the owners. Direct compositions use the same
+  /// earliest-first queue transfer without center evidence. The scheduler
+  /// holds its lock and interrupt mask across this operation, so batch
+  /// publication and any owner kick it sends cannot be reordered.
+  // Invariant: writes at most `output.count` entries. The caller vouches the
+  // output is writable and that the two queue objects are distinct.
+  @_semantics("tarwin.context.any")
+  static func migrateSleepTimerQueueBatch(
+    from sourceCPU: Int, to destinationCPU: Int,
+    sourceQueue: inout OneShotTimers, destinationQueue: inout OneShotTimers,
+    clock: SystemClocks, counter: UInt64,
+    output: UnsafeMutableBufferPointer<DeepTimerMigrationEntry>
+  ) -> DeepSystemClockMigrationRemote
 
   /// Withdraw an evacuated processor's scheduler registration on that
   /// processor and repair its comparator in the same serialized deep-lane
@@ -470,14 +641,15 @@ public protocol KernelSchedulerPlatform {
 extension KernelSchedulerPlatform {
   @_semantics("tarwin.context.any")
   public static func programWake(
-    on cpu: Int, schedulerWake: SchedulerWakeProgramming, at now: SystemTime
+    on cpu: Int, schedulerWake: KernelSchedulerWakeSources, at now: SystemTime
   ) -> KernelSchedulerWakeResult {
     let objectWake = monotonicWakeProgramming(timerObjectsWake(on: cpu, at: now), at: now)
+    let combinedWake = schedulerWake.combined
     var schedulerDeadline: UInt64?
     var objectDeadline: UInt64?
-    if case .atMonotonic(let deadline) = schedulerWake { schedulerDeadline = deadline }
+    if case .atMonotonic(let deadline) = combinedWake { schedulerDeadline = deadline }
     if case .atMonotonic(let deadline) = objectWake { objectDeadline = deadline }
-    if schedulerWake == .unavailable || objectWake == .unavailable { return .unavailable }
+    if combinedWake == .unavailable || objectWake == .unavailable { return .unavailable }
     let programmed: UInt64?
     switch (schedulerDeadline, objectDeadline) {
     case (nil, nil): programmed = nil
@@ -493,7 +665,7 @@ extension KernelSchedulerPlatform {
   /// its publication-only form is exactly its normal program.
   @_semantics("tarwin.context.any")
   public static func publishWake(
-    on cpu: Int, schedulerWake: SchedulerWakeProgramming, at now: SystemTime
+    on cpu: Int, schedulerWake: KernelSchedulerWakeSources, at now: SystemTime
   ) -> KernelSchedulerWakeResult {
     programWake(on: cpu, schedulerWake: schedulerWake, at: now)
   }
@@ -510,6 +682,73 @@ extension KernelSchedulerPlatform {
     guard let identity = kernelSchedulerSleepQueueIdentity(on: cpu) else { return false }
     return queue.queueIdentity == identity && queue.timerDomain == .monotonic
       && !queue.acceptsWakeSources
+  }
+
+  /// Direct-comparator sleep-timer arm. Exact ownership validation happens
+  /// before mutation; the scheduler's following settle programs the one
+  /// architectural comparator from the post-mutation queue.
+  @_semantics("tarwin.context.any")
+  public static func armSleepTimerAndRepair(
+    on cpu: Int, queue: inout OneShotTimers,
+    deadline: UInt64, tolerance: TimerTolerance, slack: UInt64?, cookie: UInt64,
+    clock: SystemClocks, counter: UInt64
+  ) -> TimerKey? {
+    guard Self.sleepTimerQueueMutationOwned(on: cpu, queue: queue),
+      let now = clock.read(counter: counter)
+    else { return nil }
+    return queue.arm(
+      deadline: deadline, at: now, tolerance: tolerance, slack: slack, cookie: cookie)
+  }
+
+  /// Direct-comparator cancellation has no center projection or remote need.
+  /// The nil-need result is deliberately conservative for a foreign owner:
+  /// the scheduler still sends its ordinary interrupt, while owner-local
+  /// cancellation reaches the same comparator through the following settle.
+  @_semantics("tarwin.context.any")
+  public static func cancelSleepTimerAndRemoteNeed(
+    on cpu: Int, queue: inout OneShotTimers, _ key: TimerKey,
+    clock: SystemClocks, counter: UInt64
+  ) -> DeepTimerRemoteResult<Bool>? {
+    guard Self.sleepTimerQueueMutationOwned(on: cpu, queue: queue) else { return nil }
+    return DeepTimerRemoteResult(mutation: queue.cancel(key), need: nil)
+  }
+
+  /// Direct-comparator expiration draining is exact queue mutation after the
+  /// same ownership proof. There is no projection to publish; the scheduler's
+  /// post-batch settle performs the one comparator repair.
+  @_semantics("tarwin.context.any")
+  public static func drainSleepTimerExpirationsAndPublish(
+    on cpu: Int, queue: inout OneShotTimers,
+    clock: SystemClocks, counter: UInt64,
+    output: UnsafeMutableBufferPointer<TimerExpiration>
+  ) -> Int? {
+    guard Self.sleepTimerQueueMutationOwned(on: cpu, queue: queue) else { return nil }
+    guard let now = clock.read(counter: counter) else { return 0 }
+    return unsafe queue.takeExpirationBatch(at: now, into: output)
+  }
+
+  /// Direct-comparator migration uses exact construction-identity validation
+  /// and earliest-first queue transfer. It has no lane projections or remote
+  /// comparator needs to publish.
+  @_semantics("tarwin.context.any")
+  public static func migrateSleepTimerQueueBatch(
+    from sourceCPU: Int, to destinationCPU: Int,
+    sourceQueue: inout OneShotTimers, destinationQueue: inout OneShotTimers,
+    clock: SystemClocks, counter: UInt64,
+    output: UnsafeMutableBufferPointer<DeepTimerMigrationEntry>
+  ) -> DeepSystemClockMigrationRemote {
+    guard Self.sleepTimerQueueMutationOwned(on: sourceCPU, queue: sourceQueue),
+      Self.sleepTimerQueueMutationOwned(on: destinationCPU, queue: destinationQueue)
+    else {
+      return DeepSystemClockMigrationRemote(
+        batch: DeepTimerMigrationBatch(
+          moved: 0, remaining: sourceQueue.count, refused: true),
+        sourceNeed: nil, destinationNeed: nil)
+    }
+    return migrateKernelSchedulerSleepTimerQueueBatchDirect(
+      from: sourceCPU, to: destinationCPU,
+      sourceQueue: &sourceQueue, destinationQueue: &destinationQueue,
+      output: output)
   }
 
   /// A direct-comparator composition has no deadline-center registration

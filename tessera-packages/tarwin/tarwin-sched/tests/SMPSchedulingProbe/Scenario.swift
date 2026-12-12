@@ -504,11 +504,12 @@ nonisolated(unsafe) var readyAddress: UInt = 0
 nonisolated(unsafe) var targetMeterCompositionAddress: UInt = 0
 nonisolated(unsafe) var deepLanesAddress: UInt = 0
 nonisolated(unsafe) var deepSchedulerSourcesAddress: UInt = 0
+nonisolated(unsafe) var deepSleepTimerSourcesAddress: UInt = 0
 nonisolated(unsafe) var deepRemoteCallsAddress: UInt = 0
 
 /// Fixed lane geometry of the probe's deep deadline centers. Four timer
-/// slots a queue and four center sources are enough for the lane's two own
-/// queues, the scheduler source and one external owner.
+/// slots a queue and four center sources are exactly the lane's two own
+/// queues plus the scheduler execution and sleep-queue projections.
 let deepLaneTimerSlots = 4
 let deepLaneCenterSlots = 4
 
@@ -583,6 +584,21 @@ func probeDeepLane(on cpu: Int) -> UnsafeMutablePointer<DeepTimerLane>? {
 func probeDeepSchedulerSource(on cpu: Int) -> DeepDeadlineKey? {
   guard cpu >= 0, cpu < cpuCount, deepSchedulerSourcesAddress != 0 else { return nil }
   return unsafe (UnsafeMutablePointer<DeepDeadlineKey>(bitPattern: deepSchedulerSourcesAddress)! + cpu).pointee
+}
+
+// Invariant: as `probeDeepSchedulerSource`; the exact queue-projection keys
+// were initialized beside the execution keys.
+func probeDeepSleepTimerSource(on cpu: Int) -> DeepDeadlineKey? {
+  guard cpu >= 0, cpu < cpuCount, deepSleepTimerSourcesAddress != 0 else { return nil }
+  return unsafe (UnsafeMutablePointer<DeepDeadlineKey>(bitPattern: deepSleepTimerSourcesAddress)! + cpu).pointee
+}
+
+/// Replace one processor's exact sleep-queue key after hotplug restoration.
+// Invariant: as `probeSetDeepSchedulerSource`.
+func probeSetDeepSleepTimerSource(on cpu: Int, _ source: DeepDeadlineKey) -> Bool {
+  guard cpu >= 0, cpu < cpuCount, deepSleepTimerSourcesAddress != 0 else { return false }
+  unsafe (UnsafeMutablePointer<DeepDeadlineKey>(bitPattern: deepSleepTimerSourcesAddress)! + cpu).pointee = source
+  return true
 }
 
 /// Replace one processor's scheduler-source key after hotplug restoration.
@@ -843,14 +859,18 @@ enum ProbePlatform: KernelSchedulerPlatform {
   /// production kernels use, rather than folding every wake into one source
   /// behind the scheduler's back.
   static func programWake(
-    on cpu: Int, schedulerWake: SchedulerWakeProgramming, at now: SystemTime
+    on cpu: Int, schedulerWake: KernelSchedulerWakeSources, at now: SystemTime
   ) -> KernelSchedulerWakeResult {
-    guard let lane = probeDeepLane(on: cpu), let source = probeDeepSchedulerSource(on: cpu),
-      let binding = KernelSchedulerDeepDeadlineBinding(cpu: cpu, key: source, lane: lane.pointee)
+    guard let lane = probeDeepLane(on: cpu),
+      let executionKey = probeDeepSchedulerSource(on: cpu),
+      let sleepKey = probeDeepSleepTimerSource(on: cpu),
+      let sources = KernelSchedulerDeepDeadlineSources(
+        cpu: cpu, executionKey: executionKey, sleepTimerKey: sleepKey,
+        lane: lane.pointee)
     else { fault(.machineCompositionInvalid) }
     var hardware = ProbeDeepHardware()
-    return unsafe programKernelSchedulerWake(
-      lane: &lane.pointee, binding: binding, schedulerWake: schedulerWake,
+    return unsafe programKernelSchedulerWakeSources(
+      lane: &lane.pointee, sources: sources, schedulerWake: schedulerWake,
       clock: clocks.pointee, hardware: &hardware)
   }
 
@@ -859,28 +879,148 @@ enum ProbePlatform: KernelSchedulerPlatform {
   /// program, so this path computes the same idle evidence from center state
   /// without touching hardware.
   static func publishWake(
-    on cpu: Int, schedulerWake: SchedulerWakeProgramming, at now: SystemTime
+    on cpu: Int, schedulerWake: KernelSchedulerWakeSources, at now: SystemTime
   ) -> KernelSchedulerWakeResult {
-    guard let lane = probeDeepLane(on: cpu), let source = probeDeepSchedulerSource(on: cpu),
-      let binding = KernelSchedulerDeepDeadlineBinding(cpu: cpu, key: source, lane: lane.pointee)
+    guard let lane = probeDeepLane(on: cpu),
+      let executionKey = probeDeepSchedulerSource(on: cpu),
+      let sleepKey = probeDeepSleepTimerSource(on: cpu),
+      let sources = KernelSchedulerDeepDeadlineSources(
+        cpu: cpu, executionKey: executionKey, sleepTimerKey: sleepKey,
+        lane: lane.pointee)
     else { fault(.machineCompositionInvalid) }
     var hardware = ProbeDeepHardware()
-    return unsafe publishKernelSchedulerWakeResult(
-      lane: &lane.pointee, binding: binding, schedulerWake: schedulerWake,
+    return unsafe publishKernelSchedulerWakeSourcesResult(
+      lane: &lane.pointee, sources: sources, schedulerWake: schedulerWake,
       clock: clocks.pointee, counter: hardware.readCounter()) ?? .refused
   }
 
   /// Validate the exact queue/registration ownership pair before any sleep
-  /// timer mutation. The probe's scheduler source is composite, so ownership
-  /// is the scheduler-specific high-bit token relation rather than the
-  /// generic external system-clock token equality rule.
+  /// timer mutation. The sleep projection uses the generic system-clock
+  /// equality rule; the separately routed execution projection keeps the
+  /// scheduler-specific high-bit token relation.
   static func sleepTimerQueueMutationOwned(
     on cpu: Int, queue: borrowing OneShotTimers
   ) -> Bool {
-    guard let lane = probeDeepLane(on: cpu), let source = probeDeepSchedulerSource(on: cpu),
-      let binding = KernelSchedulerDeepDeadlineBinding(cpu: cpu, key: source, lane: lane.pointee)
+    guard let lane = probeDeepLane(on: cpu),
+      let executionKey = probeDeepSchedulerSource(on: cpu),
+      let sleepKey = probeDeepSleepTimerSource(on: cpu),
+      let sources = KernelSchedulerDeepDeadlineSources(
+        cpu: cpu, executionKey: executionKey, sleepTimerKey: sleepKey,
+        lane: lane.pointee)
     else { return false }
-    return binding.ownsSleepQueue(queue, in: lane.pointee)
+    return sources.ownsSleepQueue(queue, in: lane.pointee)
+  }
+
+  /// Arm through the probe lane's exact system-clock mutation boundary.
+  static func armSleepTimerAndRepair(
+    on cpu: Int, queue: inout OneShotTimers,
+    deadline: UInt64, tolerance: TimerTolerance, slack: UInt64?, cookie: UInt64,
+    clock: SystemClocks, counter: UInt64
+  ) -> TimerKey? {
+    guard let lane = probeDeepLane(on: cpu),
+      let key = probeDeepSleepTimerSource(on: cpu),
+      let binding = kernelSchedulerSleepTimerDeadlineBinding(
+        cpu: cpu, key: key, lane: lane.pointee),
+      platformCurrentCPU() == cpu,
+      queue.queueIdentity == binding.queueIdentity,
+      queue.timerDomain == .monotonic
+    else { return nil }
+    var hardware = ProbeDeepHardware()
+    let armed = binding.armAndReplan(
+      queue: &queue, into: &lane.pointee,
+      deadline: deadline, clock: clock, counter: counter, hardware: &hardware,
+      tolerance: tolerance, slack: slack, cookie: cookie)
+    return armed.mutation
+  }
+
+  /// Cancel through the probe lane, using exact remote evidence when the
+  /// queue owner is another processor.
+  static func cancelSleepTimerAndRemoteNeed(
+    on cpu: Int, queue: inout OneShotTimers, _ key: TimerKey,
+    clock: SystemClocks, counter: UInt64
+  ) -> DeepTimerRemoteResult<Bool>? {
+    guard let lane = probeDeepLane(on: cpu),
+      let source = probeDeepSleepTimerSource(on: cpu),
+      let binding = kernelSchedulerSleepTimerDeadlineBinding(
+        cpu: cpu, key: source, lane: lane.pointee),
+      queue.queueIdentity == binding.queueIdentity,
+      queue.timerDomain == .monotonic
+    else { return nil }
+    if platformCurrentCPU() == cpu {
+      var hardware = ProbeDeepHardware()
+      let cancelled = binding.cancelAndReplan(
+        queue: &queue, into: &lane.pointee, key,
+        clock: clock, counter: counter, hardware: &hardware)
+      return DeepTimerRemoteResult(mutation: cancelled.mutation, need: nil)
+    }
+    return binding.cancelAndRemoteNeed(
+      queue: &queue, into: &lane.pointee, key, clock: clock, counter: counter)
+  }
+
+  /// Drain exact expirations and republish the probe lane projection without
+  /// writing the comparator reserved for the finish pass.
+  static func drainSleepTimerExpirationsAndPublish(
+    on cpu: Int, queue: inout OneShotTimers,
+    clock: SystemClocks, counter: UInt64,
+    output: UnsafeMutableBufferPointer<TimerExpiration>
+  ) -> Int? {
+    guard let lane = probeDeepLane(on: cpu),
+      let key = probeDeepSleepTimerSource(on: cpu),
+      let binding = kernelSchedulerSleepTimerDeadlineBinding(
+        cpu: cpu, key: key, lane: lane.pointee),
+      platformCurrentCPU() == cpu,
+      queue.queueIdentity == binding.queueIdentity,
+      queue.timerDomain == .monotonic
+    else { return nil }
+    return unsafe binding.takeExpirationBatchAndPublish(
+      queue: &queue, into: &lane.pointee,
+      clock: clock, counter: counter, output: output)
+  }
+
+  /// Migrate exact sleep-timer ownership through the typed system-clock
+  /// adapter. Both exact queue projections are republished before the probe
+  /// sends the destination owner the scheduler interrupt that makes it consume
+  /// any earlier comparator evidence.
+  static func migrateSleepTimerQueueBatch(
+    from sourceCPU: Int, to destinationCPU: Int,
+    sourceQueue: inout OneShotTimers, destinationQueue: inout OneShotTimers,
+    clock: SystemClocks, counter: UInt64,
+    output: UnsafeMutableBufferPointer<DeepTimerMigrationEntry>
+  ) -> DeepSystemClockMigrationRemote {
+    guard let sourceLane = probeDeepLane(on: sourceCPU),
+      let destinationLane = probeDeepLane(on: destinationCPU)
+    else {
+      return DeepSystemClockMigrationRemote(
+        batch: DeepTimerMigrationBatch(
+          moved: 0, remaining: sourceQueue.count, refused: true),
+        sourceNeed: nil, destinationNeed: nil)
+    }
+    guard let sourceKey = probeDeepSleepTimerSource(on: sourceCPU),
+      let destinationKey = probeDeepSleepTimerSource(on: destinationCPU),
+      let sourceIdentity = kernelSchedulerSleepQueueIdentity(on: sourceCPU),
+      let destinationIdentity = kernelSchedulerSleepQueueIdentity(on: destinationCPU),
+      let plan = DeepSystemClockMigrationPlan(
+        domain: .monotonic, sourceKey: sourceKey, destinationKey: destinationKey,
+        sourceQueueIdentity: sourceIdentity, destinationQueueIdentity: destinationIdentity)
+    else {
+      if destinationCPU == platformCurrentCPU() {
+        var hardware = ProbeDeepHardware()
+        _ = unsafe destinationLane.pointee.replanComparator(clock: clock, hardware: &hardware)
+      }
+      return DeepSystemClockMigrationRemote(
+        batch: DeepTimerMigrationBatch(
+          moved: 0, remaining: sourceQueue.count, refused: true),
+        sourceNeed: nil, destinationNeed: nil)
+    }
+    let remote = unsafe plan.migrateAndRemoteNeed(
+      sourceQueue: &sourceQueue, destinationQueue: &destinationQueue,
+      sourceLane: &sourceLane.pointee, destinationLane: &destinationLane.pointee,
+      clock: clock, counter: counter, output: output)
+    if destinationCPU == platformCurrentCPU() {
+      var hardware = ProbeDeepHardware()
+      _ = unsafe destinationLane.pointee.replanComparator(clock: clock, hardware: &hardware)
+    }
+    return remote
   }
 
   /// Withdraw an evacuated processor's scheduler registration on the lane
@@ -890,12 +1030,16 @@ enum ProbePlatform: KernelSchedulerPlatform {
   static func withdrawEvacuatedDeepTimerSchedulerOnOwner(
     _ cpu: Int, evacuation: KernelSchedulerEvacuation, clock: SystemClocks
   ) -> DeepTimerReplanResult<Bool>? {
-    guard let lane = probeDeepLane(on: cpu), let source = probeDeepSchedulerSource(on: cpu),
-      let binding = KernelSchedulerDeepDeadlineBinding(cpu: cpu, key: source, lane: lane.pointee)
+    guard let lane = probeDeepLane(on: cpu),
+      let executionKey = probeDeepSchedulerSource(on: cpu),
+      let sleepKey = probeDeepSleepTimerSource(on: cpu),
+      let sources = KernelSchedulerDeepDeadlineSources(
+        cpu: cpu, executionKey: executionKey, sleepTimerKey: sleepKey,
+        lane: lane.pointee)
     else { return nil }
     var hardware = ProbeDeepHardware()
-    return unsafe withdrawEvacuatedKernelSchedulerDeadlineSourceAndReplan(
-      lane: &lane.pointee, binding: binding, evacuation: evacuation,
+    return unsafe withdrawEvacuatedKernelSchedulerDeadlineSourcesAndReplan(
+      lane: &lane.pointee, sources: sources, evacuation: evacuation,
       clock: clock, hardware: &hardware)
   }
 
@@ -907,11 +1051,15 @@ enum ProbePlatform: KernelSchedulerPlatform {
     _ cpu: Int, evacuation: KernelSchedulerEvacuation,
     clock: SystemClocks, counter: UInt64
   ) -> DeepTimerRemoteResult<Bool>? {
-    guard let lane = probeDeepLane(on: cpu), let source = probeDeepSchedulerSource(on: cpu),
-      let binding = KernelSchedulerDeepDeadlineBinding(cpu: cpu, key: source, lane: lane.pointee)
+    guard let lane = probeDeepLane(on: cpu),
+      let executionKey = probeDeepSchedulerSource(on: cpu),
+      let sleepKey = probeDeepSleepTimerSource(on: cpu),
+      let sources = KernelSchedulerDeepDeadlineSources(
+        cpu: cpu, executionKey: executionKey, sleepTimerKey: sleepKey,
+        lane: lane.pointee)
     else { return nil }
-    return unsafe withdrawEvacuatedKernelSchedulerDeadlineSourceAndRemoteNeed(
-      lane: &lane.pointee, binding: binding, evacuation: evacuation,
+    return unsafe withdrawEvacuatedKernelSchedulerDeadlineSourcesAndRemoteNeed(
+      lane: &lane.pointee, sources: sources, evacuation: evacuation,
       clock: clock, counter: counter)
   }
 
@@ -922,13 +1070,15 @@ enum ProbePlatform: KernelSchedulerPlatform {
   /// publications may use.
   static func restoreDeepTimerScheduler(on cpu: Int) -> KernelSchedulerDeepDeadlineBinding? {
     guard let lane = probeDeepLane(on: cpu) else { return nil }
-    guard let restored = unsafe restoreKernelSchedulerDeadlineSourceAfterHardwareLoss(
+    guard let restored = unsafe restoreKernelSchedulerDeadlineSourcesAfterHardwareLoss(
       lane: &lane.pointee, cpu: cpu)
     else { return nil }
-    guard probeSetDeepSchedulerSource(on: cpu, restored.key) else {
+    guard probeSetDeepSchedulerSource(on: cpu, restored.execution.key),
+      probeSetDeepSleepTimerSource(on: cpu, restored.sleepTimer.key)
+    else {
       fault(.machineCompositionInvalid)
     }
-    return restored
+    return restored.execution
   }
 
   static func sendRemoteCall(to cpu: Int) -> Bool { platformSendRemoteCall(to: cpu) }
@@ -3108,6 +3258,7 @@ func runProbe() -> UInt64 {
   unsafe deepCenterSlots.initialize(repeating: DeepDeadlineSlot(), count: cpuCount * deepLaneCenterSlots)
   let deepLanes = reserve(DeepTimerLane.self, cpuCount)
   let deepSources = reserve(DeepDeadlineKey.self, cpuCount)
+  let deepSleepSources = reserve(DeepDeadlineKey.self, cpuCount)
   let remoteCallQueues = reserve(KernelRemoteCallQueue.self, cpuCount)
   let quiesceCalls = reserve(KernelRemoteCall.self, cpuCount)
   guard
@@ -3133,13 +3284,16 @@ func runProbe() -> UInt64 {
       var lane = unsafe DeepTimerLane(
         monotonicStorage: monotonicStorage, bootStorage: bootStorage,
         centerStorage: centerStorage, identities: identities, wakesSystem: false),
-      let source = registerKernelSchedulerDeadlineSource(lane: &lane, token: 3)
+      let source = registerKernelSchedulerDeadlineSource(lane: &lane, cpu: cpu),
+      let sleepSource = registerKernelSchedulerSleepTimerDeadlineSource(lane: &lane, cpu: cpu)
     else { return 0x95 }
     unsafe (deepLanes + cpu).initialize(to: consume lane)
-    unsafe (deepSources + cpu).initialize(to: source)
+    unsafe (deepSources + cpu).initialize(to: source.key)
+    unsafe (deepSleepSources + cpu).initialize(to: sleepSource.key)
   }
   deepLanesAddress = UInt(bitPattern: deepLanes)
   deepSchedulerSourcesAddress = UInt(bitPattern: deepSources)
+  deepSleepTimerSourcesAddress = UInt(bitPattern: deepSleepSources)
 
   // One cluster of processors with identical capacity, energy and core
   // pairing. The one synthetic asymmetry is the preemption probe's feature

@@ -960,4 +960,50 @@ final class FileContextTests: XCTestCase {
     XCTAssertEqual(c.take()?.key, c.key)
     XCTAssertEqual(c.call(TarwinCall.fileUnlock, [other, 50, 10]).status, 0)
   }
+
+  func testMalformedWatchMasksCannotArmDirectly() {
+    var c = Caller(CallHost())
+    let root = c.root()
+    let node = create(&c, root, "watched").result0
+    XCTAssertNotEqual(node, 0)
+
+    // WatchMask is a closed wire space at the object boundary as well as at
+    // the provider: event classes in bits 0-4 plus Recursive at bit 8, with
+    // at least one event class. A malformed direct mask refuses the call
+    // synchronously and mints nothing; a word with bits above bit 31 is the
+    // same refusal rather than a trapped narrowing conversion.
+    func refused(_ mask: UInt64, line: UInt = #line) {
+      let (outcome, handle) = c.namespace.context.watch(node: node, mask: mask)
+      XCTAssertEqual(outcome, .invalidArgument, line: line)
+      XCTAssertEqual(handle, 0, "a refused watch mints no handle", line: line)
+    }
+    refused(0)
+    refused(UInt64(TrfsWatchMask.recursive))
+    refused(0x200)
+    refused(1 << 9 | UInt64(TrfsWatchMask.created))
+    refused(1 << 32)
+    refused(UInt64(TrfsWatchMask.created) | 1 << 32)
+    refused(.max)
+
+    // The exact direct space still arms: every event class alone, and
+    // Recursive only together with one on a directory.
+    let (plainOutcome, plain) = c.namespace.context.watch(
+      node: node, mask: UInt64(TrfsWatchMask.created))
+    XCTAssertNil(plainOutcome)
+    XCTAssertNotEqual(plain, 0)
+    XCTAssertTrue(c.close(plain))
+    let directory = create(&c, root, "watched-dir", directory: true).result0
+    let (deepOutcome, deep) = c.namespace.context.watch(
+      node: directory, mask: UInt64(TrfsWatchMask.created | TrfsWatchMask.recursive))
+    XCTAssertNil(deepOutcome)
+    XCTAssertNotEqual(deep, 0)
+
+    // A watch refused by the boundary never took a queue or posted an event:
+    // the armed recursive watch hears exactly the next real change.
+    XCTAssertEqual(create(&c, directory, "inside").error, 0)
+    let read = c.call(TarwinCall.watchRead, [deep, c.address(8192), 512])
+    XCTAssertEqual(read.status, 0)
+    XCTAssertGreaterThan(read.first, 0)
+    XCTAssertTrue(c.close(deep))
+  }
 }
