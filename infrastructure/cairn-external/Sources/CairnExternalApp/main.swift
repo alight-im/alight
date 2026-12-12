@@ -958,7 +958,11 @@ func login(_ arguments: Cli.Args) async throws {
   var config = ClientConfig(server: server, token: try arg(arguments, 1, "token"))
   let api = try ClientApi(config: config)
   do {
-    _ = try await api.get("/repos")
+    // Authentication is what login is checking, so ask the constant-time
+    // account route rather than the repository index: a large or briefly
+    // unhealthy VCS tree must never make a perfectly valid credential look
+    // unusable or turn every fleet login into a repository-listing read.
+    _ = try await api.getApi("/me")
   } catch let failure as ClientError {
     // Only a refusal says anything about the token. Anything else — the
     // server down, its own dependencies failing (a 500), the network —
