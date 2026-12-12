@@ -675,7 +675,10 @@ public struct ProcessThreadRegistry: ~Copyable {
       slots[slot].phase == .suspended || slots[slot].phase == .running
     else { return false }
     let replacing = slots[slot].realtime?.reservationPpb ?? 0
+    guard outstandingRealtimePpb >= replacing else { return false }
     let outstandingWithoutReplacement = outstandingRealtimePpb - replacing
+    guard pendingRealtimeReleasePpb <= UInt64.max - outstandingWithoutReplacement
+    else { return false }
     let liabilityWithoutReplacement = pendingRealtimeReleasePpb + outstandingWithoutReplacement
     return contract.reservationPpb <= UInt64.max - liabilityWithoutReplacement
   }
@@ -697,6 +700,62 @@ public struct ProcessThreadRegistry: ~Copyable {
     outstandingRealtimePpb += contract.reservationPpb
     slots[slot].realtime = contract
     slots[slot].requestedQoS = 5
+    return true
+  }
+
+  /// Reverse a just-installed realtime contract after the wider cross-owner
+  /// transaction refused before commit. This is compensation, not a semantic
+  /// realtime-clearing operation: it requires the exact generation still to
+  /// hold `installed`, restores the prior contract bit-for-bit and restores
+  /// the QoS word captured before installation. The lifecycle composition is
+  /// serialized, so a correct refusal path can always compensate; failure is
+  /// registry-integrity evidence rather than user input.
+  @discardableResult
+  mutating func rollbackRealtimeInstall(
+    _ installed: ThreadRealtimeContract,
+    restoring old: ThreadRealtimeContract?,
+    requestedQoS: UInt8,
+    of token: ThreadExecutionToken
+  ) -> Bool {
+    guard requestedQoS <= 5, let slot = exactIndex(of: token),
+      slots[slot].phase == .suspended || slots[slot].phase == .running,
+      slots[slot].realtime == installed,
+      outstandingRealtimePpb >= installed.reservationPpb
+    else { return false }
+    var restoredOutstandingPpb = outstandingRealtimePpb - installed.reservationPpb
+    if let old {
+      guard old.reservationPpb <= UInt64.max - restoredOutstandingPpb else { return false }
+      restoredOutstandingPpb += old.reservationPpb
+    }
+    guard pendingRealtimeReleasePpb <= UInt64.max - restoredOutstandingPpb
+    else { return false }
+    outstandingRealtimePpb = restoredOutstandingPpb
+    slots[slot].realtime = old
+    slots[slot].requestedQoS = requestedQoS
+    return true
+  }
+
+  /// Restore a just-revoked contract after the wider thermal transaction
+  /// declined before commit. Like installation rollback this is compensation
+  /// rather than a user-visible realtime operation: the exact generation must
+  /// still be live, must currently have no reservation, and receives back the
+  /// bit-for-bit contract and QoS word captured before revocation.
+  @discardableResult
+  mutating func restoreRevokedRealtime(
+    _ contract: ThreadRealtimeContract,
+    requestedQoS: UInt8,
+    of token: ThreadExecutionToken
+  ) -> Bool {
+    guard requestedQoS <= 5, let slot = exactIndex(of: token),
+      slots[slot].phase == .suspended || slots[slot].phase == .running,
+      slots[slot].realtime == nil,
+      pendingRealtimeReleasePpb <= UInt64.max - outstandingRealtimePpb
+    else { return false }
+    let restoredLiabilityPpb = pendingRealtimeReleasePpb + outstandingRealtimePpb
+    guard contract.reservationPpb <= UInt64.max - restoredLiabilityPpb else { return false }
+    outstandingRealtimePpb += contract.reservationPpb
+    slots[slot].realtime = contract
+    slots[slot].requestedQoS = requestedQoS
     return true
   }
 

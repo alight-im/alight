@@ -1037,6 +1037,218 @@ private func start(
   }
 }
 
+@Test func realtimeSchedulerTransactionCommitsAndRollsBackAcrossAllOwners() throws {
+  try withLifecycle(capacity: 2) { lifecycle in
+    withJobs(maximumThreads: 2) { jobs in
+      var mutations = 0
+      let refused = lifecycle.transactThreadRealtime(
+        of: lifecycle.mainThread, replacing: 0,
+        period: 10_000_000, computation: 2_000_000, constraint: 5_000_000,
+        realtimeEntitled: true, jobs: &jobs
+      ) { contract in
+        mutations += 1
+        #expect(contract.reservationPpb == 200_000_000)
+        return (result: 41, commit: false)
+      }
+      guard case .mutationRefused(let refusalEvidence) = refused else {
+        Issue.record("scheduler-refused realtime transaction did not preserve its evidence")
+        return
+      }
+      #expect(refusalEvidence == 41)
+      #expect(mutations == 1)
+      #expect(
+        lifecycle.realtimeAdmissionTerms(for: lifecycle.mainThread, jobs: jobs)
+          == TaskJobRealtimeTerms(usedPpb: 0, limitPpb: .max))
+      #expect(lifecycle.realtimeAdmissionTerms(
+        for: lifecycle.mainThread, replacing: 1, jobs: jobs) == nil)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.realtime == nil)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.requestedQoS == 2)
+      #expect(jobs.realtimeUsedPpb(for: 2) == 0)
+      #expect(jobs.realtimeUsedPpb(for: 1) == 0)
+
+      let committed = lifecycle.transactThreadRealtime(
+        of: lifecycle.mainThread, replacing: 0,
+        period: 10_000_000, computation: 2_000_000, constraint: 5_000_000,
+        realtimeEntitled: true, jobs: &jobs
+      ) { _ in
+        mutations += 1
+        return (result: 42, commit: true)
+      }
+      guard case .committed(let commitEvidence, let installed) = committed else {
+        Issue.record("valid realtime scheduler transaction was refused")
+        return
+      }
+      #expect(commitEvidence == 42)
+      #expect(installed.reservationPpb == 200_000_000)
+      #expect(mutations == 2)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.realtime == installed)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.requestedQoS == 5)
+      #expect(jobs.realtimeUsedPpb(for: 2) == 200_000_000)
+      #expect(jobs.realtimeUsedPpb(for: 1) == 200_000_000)
+      #expect(
+        lifecycle.realtimeAdmissionTerms(
+          for: lifecycle.mainThread, replacing: 200_000_000, jobs: jobs)
+          == TaskJobRealtimeTerms(usedPpb: 0, limitPpb: .max))
+      #expect(lifecycle.realtimeAdmissionTerms(
+        for: lifecycle.mainThread, replacing: 100_000_000, jobs: jobs) == nil)
+
+      // A refused replacement restores the exact prior contract, not merely a
+      // nil reservation. Job accounting likewise remains at the old charge.
+      let refusedReplacement = lifecycle.transactThreadRealtime(
+        of: lifecycle.mainThread, replacing: 200_000_000,
+        period: 10_000_000, computation: 1_000_000, constraint: 5_000_000,
+        realtimeEntitled: true, jobs: &jobs
+      ) { _ in
+        mutations += 1
+        return (result: 43, commit: false)
+      }
+      guard case .mutationRefused(let replacementEvidence) = refusedReplacement else {
+        Issue.record("refused realtime replacement did not preserve scheduler evidence")
+        return
+      }
+      #expect(replacementEvidence == 43)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.realtime == installed)
+      #expect(jobs.realtimeUsedPpb(for: 2) == 200_000_000)
+
+      let replacement = lifecycle.transactThreadRealtime(
+        of: lifecycle.mainThread, replacing: 200_000_000,
+        period: 10_000_000, computation: 1_000_000, constraint: 5_000_000,
+        realtimeEntitled: true, jobs: &jobs
+      ) { _ in
+        mutations += 1
+        return (result: 44, commit: true)
+      }
+      guard case .committed(_, let replacementContract) = replacement else {
+        Issue.record("valid realtime replacement transaction was refused")
+        return
+      }
+      #expect(replacementContract.reservationPpb == 100_000_000)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.realtime == replacementContract)
+      #expect(jobs.realtimeUsedPpb(for: 2) == 100_000_000)
+
+      // Scheduler replacement evidence is authoritative input. If it does not
+      // match the generationed execution ledger, the mutation is never entered
+      // and neither owner is rewritten as though the stale evidence were true.
+      let beforeMismatch = mutations
+      let mismatched = lifecycle.transactThreadRealtime(
+        of: lifecycle.mainThread, replacing: 200_000_000,
+        period: 10_000_000, computation: 500_000, constraint: 5_000_000,
+        realtimeEntitled: true, jobs: &jobs
+      ) { _ in
+        mutations += 1
+        return (result: 45, commit: true)
+      }
+      guard case .inconsistentRealtimeAccounting = mismatched else {
+        Issue.record("stale scheduler replacement evidence was not refused")
+        return
+      }
+      #expect(mutations == beforeMismatch)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.realtime == replacementContract)
+      #expect(jobs.realtimeUsedPpb(for: 2) == 100_000_000)
+
+      let unentitled = lifecycle.transactThreadRealtime(
+        of: lifecycle.mainThread, replacing: 100_000_000,
+        period: 10_000_000, computation: 500_000, constraint: 5_000_000,
+        realtimeEntitled: false, jobs: &jobs
+      ) { _ in
+        mutations += 1
+        return (result: 46, commit: true)
+      }
+      guard case .notEntitled = unentitled else {
+        Issue.record("unentitled realtime transaction was not refused before mutation")
+        return
+      }
+      #expect(mutations == beforeMismatch)
+
+      // Tightening below current use is valid and does not rewrite the old
+      // charge, but a replacement that still exceeds the tightened ceiling is
+      // job-capacity refusal before scheduler mutation rather than a partial
+      // execution-state install.
+      let tightening = jobs.tightenPolicy(
+        of: 2, to: lifecyclePolicy(maxThreads: 2, realtimeLimitPpb: 50_000_000))
+      #expect(tightening == .tightened)
+      let overTightenedCeiling = lifecycle.transactThreadRealtime(
+        of: lifecycle.mainThread, replacing: 100_000_000,
+        period: 10_000_000, computation: 750_000, constraint: 5_000_000,
+        realtimeEntitled: true, jobs: &jobs
+      ) { replacement in
+        mutations += 1
+        #expect(replacement.reservationPpb == 75_000_000)
+        return (result: 47, commit: true)
+      }
+      guard case .jobLimitExceeded = overTightenedCeiling else {
+        Issue.record("replacement above a tightened realtime ceiling entered or misclassified refusal")
+        return
+      }
+      #expect(mutations == beforeMismatch)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.realtime == replacementContract)
+      #expect(jobs.realtimeUsedPpb(for: 2) == 100_000_000)
+    }
+  }
+}
+
+@Test func realtimeRevocationTransactionCommitsAndRestoresAcrossSchedulerAndJob() throws {
+  try withLifecycle(capacity: 2) { lifecycle in
+    withJobs(maximumThreads: 2) { jobs in
+      guard case .installed(let contract) = lifecycle.setThreadRealtime(
+        of: lifecycle.mainThread, period: 10_000_000, computation: 2_000_000,
+        constraint: 5_000_000, realtimeEntitled: true, jobs: &jobs)
+      else {
+        Issue.record("realtime installation for revocation transaction failed")
+        return
+      }
+      var mutations = 0
+      let refused = lifecycle.transactThreadRealtimeRevocation(
+        of: lifecycle.mainThread, jobs: &jobs
+      ) { revoked in
+        mutations += 1
+        #expect(revoked == contract)
+        return (result: 51, commit: false)
+      }
+      guard case .mutationRefused(let refusalEvidence) = refused else {
+        Issue.record("scheduler-refused thermal revocation did not preserve evidence")
+        return
+      }
+      #expect(refusalEvidence == 51)
+      #expect(mutations == 1)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.realtime == contract)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.requestedQoS == 5)
+      #expect(jobs.realtimeUsedPpb(for: 2) == contract.reservationPpb)
+      #expect(jobs.realtimeUsedPpb(for: 1) == contract.reservationPpb)
+
+      let committed = lifecycle.transactThreadRealtimeRevocation(
+        of: lifecycle.mainThread, jobs: &jobs
+      ) { _ in
+        mutations += 1
+        return (result: 52, commit: true)
+      }
+      guard case .committed(let commitEvidence, let reservation) = committed else {
+        Issue.record("valid thermal revocation transaction was refused")
+        return
+      }
+      #expect(commitEvidence == 52)
+      #expect(reservation == contract.reservationPpb)
+      #expect(mutations == 2)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.realtime == nil)
+      #expect(lifecycle.threadSnapshot(of: lifecycle.mainThread)?.requestedQoS == 4)
+      #expect(jobs.realtimeUsedPpb(for: 2) == 0)
+      #expect(jobs.realtimeUsedPpb(for: 1) == 0)
+
+      let repeated = lifecycle.transactThreadRealtimeRevocation(
+        of: lifecycle.mainThread, jobs: &jobs
+      ) { _ in
+        mutations += 1
+        return (result: 53, commit: true)
+      }
+      guard case .noReservation = repeated else {
+        Issue.record("repeated thermal revocation was not distinguished as no reservation")
+        return
+      }
+      #expect(mutations == 2)
+    }
+  }
+}
+
 private func ceilingPolicy(maxThreads: UInt32, ceiling: UInt8) -> JobPolicy {
   JobPolicy(
     memoryLimit: .max, jetsamBand: 0, qosCeiling: ceiling,

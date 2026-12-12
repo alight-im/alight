@@ -236,4 +236,34 @@ final class JobTablePerformanceTests: XCTestCase {
       XCTAssertFalse(failed)
     }
   }
+
+  /// Realtime validation, foreign mutation and commit are one bounded
+  /// ancestry walk. In a wide live population the cost must remain the depth
+  /// of the authority chain rather than sibling jobs or spare fixed capacity.
+  func testRealtimeTransactionBenchmarkAtScale() {
+    withTable(2_048) { table in
+      let policy = benchmarkPolicy()
+      XCTAssertTrue(table.createRoot(id: 1, policy: policy))
+      for id in 2...UInt64(1_800) {
+        XCTAssertTrue(table.createJob(parent: 1 + (id - 1) / 32, id: id, policy: policy))
+      }
+      var failed = false
+      measureKernelOperations {
+        for _ in 0..<512 {
+          let committed = table.transactRealtimeReservation(
+            in: 1_800, old: 0, with: 1
+          ) {
+            (result: true, commit: true)
+          }
+          if committed != true || table.realtimeAdmissionTerms(in: 1_800, replacing: 1) == nil
+            || !table.replaceRealtimeReservation(in: 1_800, old: 1, with: 0)
+          {
+            failed = true
+          }
+        }
+      }
+      XCTAssertFalse(failed)
+      XCTAssertEqual(table.realtimeUsedPpb(for: 1_800), 0)
+    }
+  }
 }

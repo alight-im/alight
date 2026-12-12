@@ -245,6 +245,27 @@ public enum ProcessRealtimePolicyOutcome: Equatable, Sendable {
   case inconsistentRealtimeAccounting
 }
 
+/// Outcome of the three-owner realtime admission transaction. The task-side
+/// validation cases mean the foreign scheduler mutation was never entered.
+/// `mutationRefused` carries the scheduler mutation's result after it ran and
+/// explicitly declined commit; the execution registry and job ledger were
+/// restored to their exact prior state. `committed` means scheduler state,
+/// job accounting and generationed execution state all committed in one
+/// serialized edge. No outcome represents a partial success.
+public enum ProcessRealtimeTransactionOutcome<Result> {
+  case committed(result: Result, contract: ThreadRealtimeContract)
+  case mutationRefused(Result)
+  case invalidPolicy
+  case notEntitled
+  case processTerminated
+  case invalidToken
+  case badState
+  case jobLimitExceeded
+  case qosCeilingExceeded
+  case inconsistentJobMembership
+  case inconsistentRealtimeAccounting
+}
+
 /// Thermal-pressure revocation of one member's deadline reservation. This is
 /// the exact inverse installation edge, not an execution end: the thread
 /// survives with its generation and machine state, so success is distinguished
@@ -252,6 +273,22 @@ public enum ProcessRealtimePolicyOutcome: Equatable, Sendable {
 /// authority already made the end edge the release owner.
 public enum ProcessRealtimeRevocationOutcome: Equatable, Sendable {
   case revoked(reservationPpb: UInt64)
+  case invalidToken
+  case noReservation
+  case badState
+  case inconsistentJobMembership
+  case inconsistentRealtimeAccounting
+}
+
+/// Outcome of thermal realtime withdrawal composed across execution state,
+/// the job ledger and the scheduler's reservation owner. As with admission,
+/// validation refusals occur before the foreign mutation. A mutation that
+/// declines commit restores the exact contract and QoS, while a committed
+/// mutation leaves deadline state removed, the thread at UserInteractive and
+/// the job ancestry debited in the same serialized edge.
+public enum ProcessRealtimeRevocationTransactionOutcome<Result> {
+  case committed(result: Result, reservationPpb: UInt64)
+  case mutationRefused(Result)
   case invalidToken
   case noReservation
   case badState
@@ -999,6 +1036,28 @@ public struct ProcessExecutionLifecycle: ~Copyable {
     return threads.setRequestedQoS(qos, of: token) ? .updated : .badState
   }
 
+  /// Scheduler-facing job admission terms for one exact execution generation.
+  /// The scheduler's replacement evidence must match the generation's current
+  /// reservation before the job ancestry room is even computed: otherwise the
+  /// scheduler and execution registries already disagree and capacity derived
+  /// from that stale evidence cannot authorize a new placement. Only suspended
+  /// or running generations have a future scheduling domain; stopping and
+  /// ended generations release through their execution-end edge instead.
+  /// Nil is fail-closed composition evidence and never a loose zero-capacity
+  /// answer, because callers must distinguish stale identity from a full job.
+  public func realtimeAdmissionTerms(
+    for token: ThreadExecutionToken,
+    replacing old: UInt64 = 0,
+    jobs: borrowing JobTable
+  ) -> TaskJobRealtimeTerms? {
+    guard let snapshot = threadSnapshot(of: token),
+      snapshot.phase == .suspended || snapshot.phase == .running,
+      (snapshot.realtime?.reservationPpb ?? 0) == old,
+      jobs.contains(job)
+    else { return nil }
+    return jobs.realtimeAdmissionTerms(in: job, replacing: old)
+  }
+
   /// Install or replace the exact deadline reservation of one thread. The
   /// scheduler still owns cluster admission and budget enforcement; this
   /// composition owns the job-side reservation and its execution lifetime.
@@ -1029,28 +1088,93 @@ public struct ProcessExecutionLifecycle: ~Copyable {
     // whose inherited ceiling is lower cannot admit the class even when its
     // realtime bandwidth cap itself would allow the charge.
     guard jobs.allowsQoS(in: job, qos: 5) else { return .qosCeilingExceeded }
-    let old = snapshot.realtime?.reservationPpb
-    let accepted: Bool
-    if let old {
-      accepted = jobs.replaceRealtime(in: job, old: old, with: contract.reservationPpb)
-    } else {
-      accepted = jobs.reserveRealtime(in: job, request: contract.reservationPpb)
-    }
-    guard accepted else { return .jobLimitExceeded }
+    let old = snapshot.realtime?.reservationPpb ?? 0
+    guard jobs.replaceRealtimeReservation(
+      in: job, old: old, with: contract.reservationPpb)
+    else { return .jobLimitExceeded }
     guard threads.installRealtime(contract, of: token) else {
       // The prevalidation above is serialized with installation, so this is
       // impossible in a correct composition. If memory corruption or a
       // contract violation still reaches it, reverse the job-side edge before
       // reporting corruption; do not leave one ledger charged for state the
       // other ledger rejected.
-      if let old {
-        _ = jobs.replaceRealtime(in: job, old: contract.reservationPpb, with: old)
-      } else {
-        _ = jobs.releaseRealtime(in: job, request: contract.reservationPpb)
-      }
+      _ = jobs.replaceRealtimeReservation(
+        in: job, old: contract.reservationPpb, with: old)
       return .inconsistentRealtimeAccounting
     }
     return .installed(contract)
+  }
+
+  /// Install or replace realtime state as one transaction across the exact
+  /// execution generation, the job ancestry ledger and the scheduler's own
+  /// admission mutation. `old` is the scheduler's replacement evidence; it
+  /// must equal the generation's current reservation (zero when none) before
+  /// either owner is touched. Validation of the public contract, entitlement,
+  /// process state, exact token, QoS ceiling, execution arithmetic and job
+  /// room completes first. The registry then stages the contract inside this
+  /// serialized edge, the job transaction invokes `mutation` exactly once,
+  /// and the job aggregate commits only when the scheduler reports commit.
+  /// A declined scheduler mutation restores the prior contract and QoS
+  /// bit-for-bit, so no observer can see deadline execution state without
+  /// scheduler and job admission or job accounting without execution state.
+  ///
+  /// The mutation runs beneath the caller's cross-owner serialization and
+  /// must perform only the scheduler state change; it must not re-enter this
+  /// lifecycle or job table. Its result is preserved in both the committed
+  /// and refused outcomes because cluster-admission evidence belongs to the
+  /// scheduler, not to this task ledger.
+  public mutating func transactThreadRealtime<Result>(
+    of token: ThreadExecutionToken,
+    replacing old: UInt64,
+    period: UInt64,
+    computation: UInt64,
+    constraint: UInt64,
+    realtimeEntitled: Bool,
+    jobs: inout JobTable,
+    mutation: (ThreadRealtimeContract) -> (result: Result, commit: Bool)
+  ) -> ProcessRealtimeTransactionOutcome<Result> {
+    guard let contract = ThreadRealtimeContract(
+      period: period, computation: computation, constraint: constraint)
+    else { return .invalidPolicy }
+    guard realtimeEntitled else { return .notEntitled }
+    guard !termination.isTerminated else { return .processTerminated }
+    guard let snapshot = threadSnapshot(of: token) else { return .invalidToken }
+    guard threads.canInstallRealtime(contract, of: token) else { return .badState }
+    guard jobs.contains(job) else { return .inconsistentJobMembership }
+    guard jobs.allowsQoS(in: job, qos: 5) else { return .qosCeilingExceeded }
+    let current = snapshot.realtime?.reservationPpb ?? 0
+    guard current == old else { return .inconsistentRealtimeAccounting }
+    guard jobs.canReplaceRealtimeReservation(
+      in: job, old: old, with: contract.reservationPpb)
+    else { return .jobLimitExceeded }
+
+    let oldContract = snapshot.realtime
+    let oldQoS = snapshot.requestedQoS
+    guard threads.installRealtime(contract, of: token) else {
+      return .inconsistentRealtimeAccounting
+    }
+
+    let produced = jobs.transactRealtimeReservation(
+      in: job, old: old, with: contract.reservationPpb
+    ) {
+      let output = mutation(contract)
+      return (result: output, commit: output.commit)
+    }
+    guard let output = produced else {
+      // The prevalidation above is serialized with this transaction, so a
+      // refusal here means the job ledger diverged beneath the composition.
+      // Undo the staged execution half before reporting integrity evidence.
+      _ = threads.rollbackRealtimeInstall(
+        contract, restoring: oldContract, requestedQoS: oldQoS, of: token)
+      return .inconsistentRealtimeAccounting
+    }
+    if output.commit {
+      return .committed(result: output.result, contract: contract)
+    }
+    guard threads.rollbackRealtimeInstall(
+      contract, restoring: oldContract, requestedQoS: oldQoS, of: token)
+    else { return .inconsistentRealtimeAccounting }
+    return .mutationRefused(output.result)
   }
 
   /// Revoke one member's deadline reservation under thermal pressure.
@@ -1080,7 +1204,7 @@ public struct ProcessExecutionLifecycle: ~Copyable {
       // composition, so a refusal here is ledger divergence rather than a
       // user-visible refusal. The registry edge has already committed; report
       // machine-integrity evidence instead of pretending revocation failed.
-      guard jobs.releaseRealtime(in: job, request: reservationPpb) else {
+      guard jobs.replaceRealtimeReservation(in: job, old: reservationPpb, with: 0) else {
         return .inconsistentRealtimeAccounting
       }
       return .revoked(reservationPpb: reservationPpb)
@@ -1088,6 +1212,61 @@ public struct ProcessExecutionLifecycle: ~Copyable {
     case .noReservation: return .noReservation
     case .badState: return .badState
     }
+  }
+
+  /// Withdraw one member's deadline reservation under thermal pressure as one
+  /// transaction across execution state, job accounting and the scheduler's
+  /// reservation owner. The execution generation is validated and its exact
+  /// contract captured before anything mutates; job release evidence is then
+  /// validated before the scheduler mutation is entered. The registry drops
+  /// the thread to UserInteractive inside this same serialized edge, but that
+  /// staging is compensated bit-for-bit when the scheduler mutation declines
+  /// commit. A committed mutation is the only successful outcome and leaves
+  /// all three owners with the reservation removed exactly once.
+  ///
+  /// The mutation must perform only the scheduler's already serialized
+  /// removal and must not re-enter this lifecycle or job table. Removal of a
+  /// valid reservation cannot ordinarily refuse; a false commit is therefore
+  /// scheduler-composition evidence, preserved in `mutationRefused` for the
+  /// power owner that chose the victim.
+  public mutating func transactThreadRealtimeRevocation<Result>(
+    of token: ThreadExecutionToken,
+    jobs: inout JobTable,
+    mutation: (ThreadRealtimeContract) -> (result: Result, commit: Bool)
+  ) -> ProcessRealtimeRevocationTransactionOutcome<Result> {
+    guard jobs.contains(job) else { return .inconsistentJobMembership }
+    guard let snapshot = threadSnapshot(of: token) else { return .invalidToken }
+    guard snapshot.phase == .suspended || snapshot.phase == .running else { return .badState }
+    guard let contract = snapshot.realtime else { return .noReservation }
+    let reservation = contract.reservationPpb
+    guard jobs.canReplaceRealtimeReservation(in: job, old: reservation, with: 0)
+    else { return .inconsistentRealtimeAccounting }
+
+    let oldQoS = snapshot.requestedQoS
+    switch threads.revokeRealtime(of: token) {
+    case .revoked(let amount) where amount == reservation:
+      break
+    default:
+      _ = threads.restoreRevokedRealtime(contract, requestedQoS: oldQoS, of: token)
+      return .inconsistentRealtimeAccounting
+    }
+
+    let produced = jobs.transactRealtimeReservation(
+      in: job, old: reservation, with: 0
+    ) {
+      let output = mutation(contract)
+      return (result: output, commit: output.commit)
+    }
+    guard let output = produced else {
+      _ = threads.restoreRevokedRealtime(contract, requestedQoS: oldQoS, of: token)
+      return .inconsistentRealtimeAccounting
+    }
+    if output.commit {
+      return .committed(result: output.result, reservationPpb: reservation)
+    }
+    guard threads.restoreRevokedRealtime(contract, requestedQoS: oldQoS, of: token)
+    else { return .inconsistentRealtimeAccounting }
+    return .mutationRefused(output.result)
   }
 
   /// Debit every realtime reservation whose generation ended in the current

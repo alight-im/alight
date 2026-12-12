@@ -114,6 +114,22 @@ public struct JobPolicy: Equatable, Sendable {
   }
 }
 
+/// The job inputs of one deadline-reservation admission. `usedPpb` excludes
+/// the reservation being replaced and is zero in the form consumed by the
+/// scheduler ledger; `limitPpb` is the tightest room remaining under this
+/// job's cap and every ancestor cap. Keeping room rather than a bare ceiling
+/// in the admission terms prevents a caller from recomputing subtraction with
+/// a stale or differently ordered ancestry walk.
+public struct TaskJobRealtimeTerms: Equatable, Sendable {
+  public let usedPpb: UInt64
+  public let limitPpb: UInt64
+
+  public init(usedPpb: UInt64, limitPpb: UInt64) {
+    self.usedPpb = usedPpb
+    self.limitPpb = limitPpb
+  }
+}
+
 /// The job state exposed by LibTessera `JobInfo`. The numeric ordering is
 /// the version-one public wire ordering, but this type is the kernel-owned
 /// semantic value rather than a serialized object record.
@@ -1052,9 +1068,10 @@ public struct JobTable: ~Copyable {
     }
   }
 
-  /// Tightest realtime reservation cap on the ancestry. Admission of a
-  /// deadline thread passes this as jobLimitPpb together with the job's
-  /// current reserved total as jobUsedPpb.
+  /// Tightest realtime reservation cap on the ancestry. This is policy
+  /// evidence for standing publication, not admission room: scheduler
+  /// admission uses `realtimeAdmissionTerms`, whose limit subtracts the exact
+  /// aggregate already charged beneath every row of the same ancestry.
   public func realtimeLimitPpb(for job: UInt64) -> UInt64? {
     var result: UInt64 = .max
     guard ancestors(of: job, body: { i in
@@ -1073,35 +1090,122 @@ public struct JobTable: ~Copyable {
     return slots[i].realtimeUsedPpb
   }
 
-  private func realtimeChainAllows(_ job: UInt64, request: UInt64, remove: Bool) -> Bool {
-    ancestors(of: job) { i in
-      guard let policy = slots[i].policy else { return false }
-      if remove { return slots[i].realtimeUsedPpb >= request }
-      return slots[i].realtimeUsedPpb <= policy.realtimeLimitPpb
-        && request <= policy.realtimeLimitPpb - slots[i].realtimeUsedPpb
+  /// Remaining deadline-reservation room after excluding the reservation
+  /// being replaced. The walk validates `old` against every ancestor row
+  /// before deriving room, so impossible replacement evidence is nil rather
+  /// than a partially meaningful capacity figure. Existing usage can exceed a
+  /// cap after monotonic tightening; that state has zero room but is not
+  /// retroactively corrupted or rewritten.
+  private func realtimeHeadroomPpb(in job: UInt64, replacing old: UInt64) -> UInt64? {
+    guard old <= 1_000_000_000, contains(job) else { return nil }
+    var room = UInt64.max
+    guard ancestors(of: job, body: { i in
+      guard let policy = slots[i].policy, slots[i].realtimeUsedPpb >= old else { return false }
+      let afterReplacement = slots[i].realtimeUsedPpb - old
+      let limit = policy.realtimeLimitPpb
+      if afterReplacement >= limit {
+        room = 0
+      } else {
+        room = min(room, limit - afterReplacement)
+      }
+      return true
+    }) else { return nil }
+    return room
+  }
+
+  /// Admission terms for a reservation replacing `old` (zero for a new
+  /// reservation). The scheduler ledger receives no already-used amount in
+  /// this pair because the replacement being exchanged is excluded and all
+  /// other job usage is folded into the remaining room. Nil means the job is
+  /// absent or the old-reservation evidence cannot be exact.
+  public func realtimeAdmissionTerms(
+    in job: UInt64, replacing old: UInt64 = 0
+  ) -> TaskJobRealtimeTerms? {
+    guard let room = realtimeHeadroomPpb(in: job, replacing: old) else { return nil }
+    return TaskJobRealtimeTerms(usedPpb: 0, limitPpb: room)
+  }
+
+  /// Whether replacing `old` with `request` would fit every cap on the job's
+  /// ancestor path. Zero old is admission and zero request is release. One
+  /// thread's reservation cannot exceed one core, so either side above one
+  /// billion parts per billion is impossible evidence. Terminal standing
+  /// refuses acquisition and enlargement as new realtime admission. Exact
+  /// shrinkage or release of bandwidth acquired before the job was condemned
+  /// can still be validated, but a positive replacement remains subject to
+  /// every current cap.
+  public func canReplaceRealtimeReservation(
+    in job: UInt64, old: UInt64, with request: UInt64
+  ) -> Bool {
+    guard old <= 1_000_000_000, request <= 1_000_000_000, contains(job),
+      request <= old || !isTerminal(job),
+      let room = realtimeHeadroomPpb(in: job, replacing: old)
+    else { return false }
+    return request <= room
+  }
+
+  /// Commit a replacement already validated under the caller's realtime
+  /// accounting serialization. This private half is shared by direct and
+  /// transactional replacement so neither can invent different accounting.
+  private mutating func commitRealtimeReplacement(
+    in job: UInt64, old: UInt64, with request: UInt64
+  ) {
+    _ = ancestors(of: job) { i in
+      slots[i].realtimeUsedPpb = slots[i].realtimeUsedPpb - old + request
+      return true
     }
+  }
+
+  /// Validate one realtime replacement, invoke the foreign scheduler mutation
+  /// exactly once, and commit job totals only when that mutation reports a
+  /// committed scheduler state change. Nil means the job side refused before
+  /// invoking `mutation`; a returned result whose commit bit was false leaves
+  /// every job counter unchanged. The caller must supply the serialization
+  /// that keeps validation true across mutation and commit — in scheduler
+  /// composition the scheduler lock is the outer edge and this job ledger is
+  /// its leaf — and the closure must not re-enter this table.
+  public mutating func transactRealtimeReservation<Result>(
+    in job: UInt64, old: UInt64, with request: UInt64,
+    mutation: () -> (result: Result, commit: Bool)
+  ) -> Result? {
+    guard canReplaceRealtimeReservation(in: job, old: old, with: request) else { return nil }
+    let produced = mutation()
+    if produced.commit { commitRealtimeReplacement(in: job, old: old, with: request) }
+    return produced.result
+  }
+
+  /// Exchange one exact reservation in the job total and every ancestor.
+  /// Admission is zero old, release is zero request, and exact zero-to-zero
+  /// evidence is a valid no-op. Use this direct form only when the object
+  /// mutation and job accounting cannot fail independently; cross-owner
+  /// scheduler admission uses `transactRealtimeReservation`.
+  @discardableResult
+  public mutating func replaceRealtimeReservation(
+    in job: UInt64, old: UInt64, with request: UInt64
+  ) -> Bool {
+    guard canReplaceRealtimeReservation(in: job, old: old, with: request) else { return false }
+    commitRealtimeReplacement(in: job, old: old, with: request)
+    return true
   }
 
   /// Atomically charge one deadline reservation to the owning job and every
   /// ancestor. Failure changes no counter.
   @discardableResult
   public mutating func reserveRealtime(in job: UInt64, request: UInt64) -> Bool {
-    guard request != 0, request <= 1_000_000_000, contains(job), !isTerminal(job),
-      realtimeChainAllows(job, request: request, remove: false)
-    else { return false }
-    _ = ancestors(of: job) { i in
-      slots[i].realtimeUsedPpb += request
-      return true
-    }
-    return true
+    guard request != 0 else { return false }
+    return replaceRealtimeReservation(in: job, old: 0, with: request)
   }
 
-  /// Release exactly the chain charged by reserveRealtime. Releasing more
-  /// than any ancestor holds fails closed without a partial debit.
+  /// Release exactly the chain charged by one or more reservation owners in
+  /// this job. Unlike transaction replacement, whose old/new evidence names a
+  /// single thread reservation and is therefore bounded by one core, this is
+  /// the aggregate teardown debit used when several ended generations are
+  /// released in one serialized lifecycle edge. Validation still covers every
+  /// ancestor before any subtraction, so an impossible aggregate debit fails
+  /// closed without a partial counter update.
   @discardableResult
   public mutating func releaseRealtime(in job: UInt64, request: UInt64) -> Bool {
     guard request != 0, contains(job),
-      realtimeChainAllows(job, request: request, remove: true)
+      ancestors(of: job, body: { i in slots[i].realtimeUsedPpb >= request })
     else { return false }
     _ = ancestors(of: job) { i in
       slots[i].realtimeUsedPpb -= request
@@ -1110,37 +1214,19 @@ public struct JobTable: ~Copyable {
     return true
   }
 
-  private func realtimeReplacementAllows(
-    _ job: UInt64, removing: UInt64, adding: UInt64
-  ) -> Bool {
-    ancestors(of: job) { i in
-      guard let policy = slots[i].policy, slots[i].realtimeUsedPpb >= removing else { return false }
-      let afterRemoval = slots[i].realtimeUsedPpb - removing
-      return afterRemoval <= policy.realtimeLimitPpb
-        && adding <= policy.realtimeLimitPpb - afterRemoval
-    }
-  }
-
   /// Atomically replace one reservation along the owning job and every
   /// ancestor. Validation happens before any counter changes, so a failed
   /// replacement leaves the old charge exact rather than half-debited. A
-  /// terminal job may shrink an existing charge because that is teardown of
-  /// already-acquired bandwidth, but it may never enlarge one: enlargement is
-  /// new realtime acquisition and terminal standing must refuse it.
+  /// terminal job may shrink an existing charge when the positive replacement
+  /// still fits the current caps because that is teardown of already-acquired
+  /// bandwidth, but it may never enlarge one: enlargement is new realtime
+  /// acquisition and terminal standing must refuse it.
   @discardableResult
   public mutating func replaceRealtime(
     in job: UInt64, old: UInt64, with request: UInt64
   ) -> Bool {
-    guard old != 0, request != 0, request <= 1_000_000_000, contains(job),
-      request <= old || !isTerminal(job),
-      realtimeReplacementAllows(job, removing: old, adding: request)
-    else { return false }
-    _ = ancestors(of: job) { i in
-      slots[i].realtimeUsedPpb -= old
-      slots[i].realtimeUsedPpb += request
-      return true
-    }
-    return true
+    guard old != 0, request != 0 else { return false }
+    return replaceRealtimeReservation(in: job, old: old, with: request)
   }
 
   /// Install or clear the channel that receives otherwise-unhandled exceptions
