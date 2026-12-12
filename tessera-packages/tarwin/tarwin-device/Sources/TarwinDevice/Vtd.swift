@@ -94,12 +94,24 @@ public struct VtdDomain: ~Copyable {
     return memory.publish(e, frame)
   }
   /// Non-present, nonzero leaves quarantine the IOVA across failed drains;
-  /// the ordinary mapping path requires a zero slot. No ATS is enabled.
+  /// the ordinary mapping path requires a zero slot. No ATS is enabled, so
+  /// the unit flush is the only cache drain before `releaseDetached`.
   public func drainDetached<M: VtdTableMemory & ~Copyable, R: VtdRegisters & ~Copyable>(
     iova: UInt64, frame: UInt64, unit: VtdLegacyUnit, memory: inout M, registers: inout R
   ) -> Bool {
     guard Self.page(frame, maximum), let e = leaf(iova, create: false, memory: &memory),
-      memory.word(e) == frame, unit.flushTranslations(registers: &registers)
+      memory.word(e) == frame
+    else { return false }
+    return unit.flushTranslations(registers: &registers)
+  }
+  /// Complete a detached page's quarantine after the unit flush. The exact
+  /// frame proof prevents a lost or reordered invalidation from becoming an
+  /// aliased slot.
+  public func releaseDetached<M: VtdTableMemory & ~Copyable>(
+    iova: UInt64, frame: UInt64, memory: inout M
+  ) -> Bool {
+    guard Self.page(frame, maximum), let e = leaf(iova, create: false, memory: &memory),
+      memory.word(e) == frame
     else { return false }
     return memory.publish(e, 0)
   }

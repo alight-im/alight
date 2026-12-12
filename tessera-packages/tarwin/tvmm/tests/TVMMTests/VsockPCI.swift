@@ -103,11 +103,17 @@ private func writeVsockBytes(_ host: VsockPort, _ address: UInt64, _ contents: [
     VirtioVsock(queueSize: 8, vectors: 5, guestCid: cid, seqpacket: true, host: host))
   #expect(device.guestCid == cid)
   #expect(device.function.read(256, 8) == cid)
-  #expect(device.function.common.transport.offered == (1 << 32) | (1 << 1))
+  #expect(
+    device.function.common.transport.offered
+      == ((1 << 32) | VirtioPCITransportFeature.indirectDescriptors
+        | VirtioPCITransportFeature.eventIndex | (1 << 1)))
   #expect(!device.function.write(256, 1, 9))
   let streamOnly = try #require(
     VirtioVsock(queueSize: 8, vectors: 5, guestCid: 3, seqpacket: false, host: host))
-  #expect(streamOnly.function.common.transport.offered == 1 << 32)
+  #expect(
+    streamOnly.function.common.transport.offered
+      == ((1 << 32) | VirtioPCITransportFeature.indirectDescriptors
+        | VirtioPCITransportFeature.eventIndex))
   #expect(VirtioVsock(queueSize: 8, vectors: 5, guestCid: 2, seqpacket: true, host: host) == nil)
   #expect(
     VirtioVsock(queueSize: 8, vectors: 5, guestCid: 0xffff_ffff, seqpacket: true, host: host)

@@ -330,6 +330,8 @@ final class VtdScalableTests: XCTestCase {
     XCTAssertTrue(a.detach(iova: 0x4000, frame: 0x9000_0000, memory: &m))
     XCTAssertNil(machine.reach(0x0100, 0x4000, write: true))
     XCTAssertTrue(a.drainDetached(iova: 0x4000, frame: 0x9000_0000, unit: unit, memory: &m, registers: &r))
+    XCTAssertFalse(a.mapPage(iova: 0x4000, frame: 0x9000_2000, access: .both, memory: &m))
+    XCTAssertTrue(a.releaseDetached(iova: 0x4000, frame: 0x9000_0000, memory: &m))
     XCTAssertTrue(a.mapPage(iova: 0x4000, frame: 0x9000_2000, access: .both, memory: &m))
     XCTAssertEqual(machine.reach(0x0100, 0x4000, write: false), 0x9000_2000)
     XCTAssertTrue(first.retire(requesterStoppedAndDrained: true, unit: unit, memory: &m, registers: &r))
@@ -355,6 +357,8 @@ final class VtdScalableTests: XCTestCase {
       machine.stuck = false
       XCTAssertFalse(d.drainDetached(iova: 0x8000, frame: 0x9000_3000, unit: unit, memory: &m, registers: &r), "another frame")
       XCTAssertTrue(d.drainDetached(iova: 0x8000, frame: 0x9000_0000, unit: unit, memory: &m, registers: &r))
+      XCTAssertFalse(d.mapPage(iova: 0x8000, frame: 0x9000_3000, access: .both, memory: &m))
+      XCTAssertTrue(d.releaseDetached(iova: 0x8000, frame: 0x9000_0000, memory: &m))
       XCTAssertTrue(d.mapPage(iova: 0x8000, frame: 0x9000_3000, access: .both, memory: &m))
       XCTAssertEqual(machine.reach(0x0008, 0x8000, write: true), 0x9000_3000)
       XCTAssertTrue(binding.retire(requesterStoppedAndDrained: true, unit: unit, memory: &m, registers: &r))
@@ -502,6 +506,7 @@ final class VtdScalableTests: XCTestCase {
     XCTAssertFalse(d.drainDetached(iova: 0x4000, frame: 0x9000_0000, unit: unit, memory: &m, registers: &r))
     XCTAssertFalse(d.mapPage(iova: 0x4000, frame: 0x9000_0000, access: .both, memory: &m))
     XCTAssertTrue(d.drainDetached(iova: 0x4000, frame: 0x9000_0000, unit: unit, memory: &m, registers: &r))
+    XCTAssertTrue(d.releaseDetached(iova: 0x4000, frame: 0x9000_0000, memory: &m))
     XCTAssertTrue(d.mapPage(iova: 0x4000, frame: 0x9000_0000, access: .both, memory: &m))
     // The queue keeps working across many more batches than it has slots.
     for i in 0..<UInt64(500) {
@@ -509,6 +514,7 @@ final class VtdScalableTests: XCTestCase {
       XCTAssertTrue(d.mapPage(iova: iova, frame: 0x9000_0000, access: .both, memory: &m))
       XCTAssertTrue(d.detach(iova: iova, frame: 0x9000_0000, memory: &m))
       XCTAssertTrue(d.drainDetached(iova: iova, frame: 0x9000_0000, unit: unit, memory: &m, registers: &r))
+      XCTAssertTrue(d.releaseDetached(iova: iova, frame: 0x9000_0000, memory: &m))
     }
   }
 
@@ -523,6 +529,7 @@ final class VtdScalableTests: XCTestCase {
         XCTAssertTrue(d.mapPage(iova: iova, frame: 0x1_0000_0000, access: .both, memory: &m))
         XCTAssertTrue(d.detach(iova: iova, frame: 0x1_0000_0000, memory: &m))
         XCTAssertTrue(d.drainDetached(iova: iova, frame: 0x1_0000_0000, unit: unit, memory: &m, registers: &r))
+        XCTAssertTrue(d.releaseDetached(iova: iova, frame: 0x1_0000_0000, memory: &m))
       }
       let e = clock.now - start
       return UInt64(e.components.seconds) * 1_000_000_000 + UInt64(e.components.attoseconds / 1_000_000_000)

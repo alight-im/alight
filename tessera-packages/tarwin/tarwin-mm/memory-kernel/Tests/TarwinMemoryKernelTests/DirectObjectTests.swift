@@ -84,6 +84,21 @@ final class DirectObjectTests: XCTestCase {
       UnsafePointer(host.memory), object: object, machine: host.machine())
   }
 
+  private func sharedSlice(
+    _ host: Host, _ object: MemoryObjectHandle, offset: UInt64, length: UInt64
+  ) -> MemoryObjectHandle? {
+    KernelMemorySpace<HostLock>.sliceObjectShared(
+      UnsafePointer(host.memory), object: object, offset: offset, length: length) ?? nil
+  }
+
+  private func copySlice(
+    _ host: Host, _ object: MemoryObjectHandle, offset: UInt64, length: UInt64
+  ) -> MemoryObjectHandle? {
+    KernelMemorySpace<HostLock>.sliceObjectCopyOnWrite(
+      UnsafePointer(host.memory), object: object, offset: offset, length: length,
+      machine: host.machine()) ?? nil
+  }
+
   private func map(
     _ host: Host, _ client: inout Client, _ object: MemoryObjectHandle,
     pages: UInt64, protection: UInt64 = Client.readWrite,
@@ -390,4 +405,164 @@ final class DirectObjectTests: XCTestCase {
         machine: host.machine()),
       false)
   }
+
+  /// A shared slice is a window, not a snapshot: writes through either
+  /// object are visible through both, and the parent cannot roll back while
+  /// the window's alias ownership exists.
+  func testSharedSliceAliasesParentAndPinsItsLifetime() {
+    let host = Host()
+    guard let parent = create(host, pages: 2) else {
+      return XCTFail("object creation refused")
+    }
+    XCTAssertEqual(
+      write(host, parent, offset: Int(Host.pageSize), bytes: [UInt8](repeating: 0x31, count: 64)),
+      true)
+    guard let window = sharedSlice(
+      host, parent, offset: Host.pageSize, length: Host.pageSize)
+    else { return XCTFail("shared slice creation refused") }
+
+    XCTAssertEqual(
+      write(host, window, bytes: [UInt8](repeating: 0x32, count: 64)), true)
+    XCTAssertEqual(
+      read(host, parent, offset: Int(Host.pageSize), count: 64), [UInt8](repeating: 0x32, count: 64))
+    XCTAssertEqual(
+      write(host, parent, offset: Int(Host.pageSize), bytes: [UInt8](repeating: 0x33, count: 64)),
+      true)
+    XCTAssertEqual(read(host, window, count: 64), [UInt8](repeating: 0x33, count: 64))
+
+    XCTAssertEqual(destroy(host, parent), false, "the live window must pin the parent's object storage")
+    XCTAssertEqual(destroy(host, window), true)
+    XCTAssertEqual(destroy(host, parent), true)
+  }
+
+  /// A copy-on-write slice snapshots exactly its window. The separating
+  /// parent write inside the window leaves the child's original bytes,
+  /// while parent memory outside the window is not part of the child at all.
+  func testCopyOnWriteSliceSnapshotsExactlyItsWindow() {
+    let host = Host()
+    guard let parent = create(host, pages: 2) else {
+      return XCTFail("object creation refused")
+    }
+    XCTAssertEqual(write(host, parent, bytes: [UInt8](repeating: 0x41, count: 64)), true)
+    XCTAssertEqual(
+      write(host, parent, offset: Int(Host.pageSize), bytes: [UInt8](repeating: 0x42, count: 64)),
+      true)
+    guard let child = copySlice(host, parent, offset: Host.pageSize, length: Host.pageSize)
+    else { return XCTFail("copy-on-write slice creation refused") }
+
+    XCTAssertEqual(
+      write(host, parent, offset: Int(Host.pageSize), bytes: [UInt8](repeating: 0x43, count: 64)),
+      true)
+    XCTAssertEqual(
+      read(host, parent, offset: Int(Host.pageSize), count: 64), [UInt8](repeating: 0x43, count: 64))
+    XCTAssertEqual(read(host, child, count: 64), [UInt8](repeating: 0x42, count: 64))
+    XCTAssertNil(read(host, child, offset: Int(Host.pageSize), count: 1))
+    XCTAssertEqual(destroy(host, child), true)
+    XCTAssertEqual(destroy(host, parent), true)
+  }
+
+  /// Ranged snapshotting is backing-transparent exactly as the full-object
+  /// clone is: a compressed parent page is retained for the child, not
+  /// dangling after the parent's rollback destruction.
+  func testCopyOnWriteSliceRetainsCompressedBacking() {
+    let host = Host(compressedSlots: 2)
+    guard let parent = create(host, pages: 1) else {
+      return XCTFail("object creation refused")
+    }
+    let input = [UInt8](repeating: 0x54, count: 128)
+    XCTAssertEqual(write(host, parent, bytes: input), true)
+    XCTAssertTrue(compressResidentObject(host, parent))
+    guard let child = copySlice(host, parent, offset: 0, length: Host.pageSize)
+    else { return XCTFail("copy-on-write slice creation refused") }
+    XCTAssertEqual(destroy(host, parent), true)
+    XCTAssertEqual(read(host, child, count: 128), input)
+    XCTAssertEqual(destroy(host, child), true)
+  }
+
+  /// Only the slice window's write authority is withdrawn. Here the first
+  /// page remains writable through its original leaf while the second
+  /// page's leaf loses write authority before the snapshot exists.
+  func testCopyOnWriteSliceRevokesOnlyItsWindow() {
+    let host = Host()
+    var client = Client(host)
+    guard let parent = create(host, pages: 2) else {
+      return XCTFail("object creation refused")
+    }
+    XCTAssertEqual(
+      write(host, parent, offset: Int(Host.pageSize), bytes: [UInt8](repeating: 0x55, count: 32)),
+      true)
+    XCTAssertEqual(map(host, &client, parent, pages: 2, at: base), base)
+    XCTAssertEqual(host.fault(client.process, base, .write), .resume)
+    XCTAssertEqual(host.fault(client.process, base + Host.pageSize, .write), .resume)
+    XCTAssertEqual(host.translation(client.process, base)?.writable, true)
+    XCTAssertEqual(host.translation(client.process, base + Host.pageSize)?.writable, true)
+
+    guard let child = copySlice(host, parent, offset: Host.pageSize, length: Host.pageSize)
+    else { return XCTFail("copy-on-write slice creation refused") }
+    XCTAssertEqual(host.translation(client.process, base)?.writable, true)
+    XCTAssertNotEqual(host.translation(client.process, base + Host.pageSize)?.writable, true)
+    XCTAssertEqual(read(host, child, count: 32), [UInt8](repeating: 0x55, count: 32))
+    XCTAssertEqual(destroy(host, child), true)
+  }
+
+  /// A device refusal during the exact write withdrawal creates no slice.
+  /// When the device later answers, the same operation succeeds; backing
+  /// ownership never changed in between.
+  func testCopyOnWriteSliceRefusesWhenWriteRevocationIsRefused() {
+    let host = Host()
+    var client = Client(host)
+    guard let parent = create(host, pages: 1) else {
+      return XCTFail("object creation refused")
+    }
+    XCTAssertEqual(write(host, parent, bytes: [UInt8](repeating: 0x56, count: 32)), true)
+    XCTAssertEqual(map(host, &client, parent, pages: 1, at: base), base)
+    XCTAssertEqual(host.fault(client.process, base, .write), .resume)
+    guard let name = client.process.pointee.initialMap else {
+      return XCTFail("the client has no address space")
+    }
+    XCTAssertNotNil(host.memory.pointee.bindDeviceMemory(device: 9, pasid: 3, ofAddressSpace: name))
+
+    host.deviceInvalidationFails = true
+    XCTAssertNil(copySlice(host, parent, offset: 0, length: Host.pageSize))
+    host.deviceInvalidationFails = false
+    XCTAssertNotNil(copySlice(host, parent, offset: 0, length: Host.pageSize))
+    XCTAssertEqual(read(host, parent, count: 32), [UInt8](repeating: 0x56, count: 32))
+  }
+
+  /// Physical memory can be windowed because the window aliases the same
+  /// device frames, but it cannot be copy-on-write snapshotted: the snapshot
+  /// owner never took the device-range ownership.
+  func testPhysicalObjectSharesButDoesNotSnapshot() {
+    let host = Host(deviceFrames: 1)
+    guard
+      let parent = KernelMemorySpace<HostLock>.createObject(
+        UnsafePointer(host.memory), kind: .physical, pages: 1,
+        physicalBase: 31 * Host.pageSize, physicalUse: .mmioRange) ?? nil
+    else { return XCTFail("physical object creation refused") }
+    XCTAssertNil(copySlice(host, parent, offset: 0, length: Host.pageSize))
+    guard let window = sharedSlice(host, parent, offset: 0, length: Host.pageSize)
+    else { return XCTFail("physical shared slice creation refused") }
+    XCTAssertEqual(destroy(host, parent), false)
+    XCTAssertEqual(destroy(host, window), true)
+    XCTAssertEqual(destroy(host, parent), true)
+  }
+
+  /// Slice geometry is Memory.slice's own: nonzero whole-page memory inside
+  /// the parent. Refusals consume no object slot, so a valid window can
+  /// still be made in the same fixed object storage.
+  func testSlicesRefuseMalformedAndOutOfRangeWindows() {
+    let host = Host(objects: 3, pages: 4, pagesPerObject: 2)
+    guard let parent = create(host, pages: 2) else {
+      return XCTFail("object creation refused")
+    }
+    XCTAssertNil(sharedSlice(host, parent, offset: 0, length: 0))
+    XCTAssertNil(copySlice(host, parent, offset: 0, length: 0))
+    XCTAssertNil(sharedSlice(host, parent, offset: 1, length: Host.pageSize))
+    XCTAssertNil(copySlice(host, parent, offset: 1, length: Host.pageSize))
+    XCTAssertNil(sharedSlice(host, parent, offset: Host.pageSize, length: Host.pageSize * 2))
+    XCTAssertNil(copySlice(host, parent, offset: Host.pageSize, length: Host.pageSize * 2))
+    XCTAssertNotNil(sharedSlice(host, parent, offset: Host.pageSize, length: Host.pageSize))
+    XCTAssertNotNil(copySlice(host, parent, offset: 0, length: Host.pageSize))
+  }
+
 }

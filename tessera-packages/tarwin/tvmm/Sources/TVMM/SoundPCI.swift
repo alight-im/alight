@@ -51,7 +51,8 @@ public struct VirtioSound {
     let backend = SoundBackend(host, streams: streams)
     guard
       let function = VirtioPCIFunction(
-        device: 25, classCode: 0x040100, features: 1 << 32,
+        device: 25, classCode: 0x040100,
+        features: (1 << 32) | VirtioPCITransportFeature.indirectAndEventIndex,
         queues: [queueSize, queueSize, queueSize, queueSize], vectors: vectors,
         configLength: 16, backend: backend)
     else { return nil }
@@ -405,7 +406,12 @@ private final class SoundBackend: VirtioPCIBackend {
     else { return false }
     var delivered = true
     let result = pump.notify(
-      layout, in: ram, eventIndex: false, memory: host,
+      layout, in: ram,
+      eventIndex: (function.common.transport.accepted
+        & VirtioPCITransportFeature.eventIndex) != 0,
+      indirectDescriptors: (function.common.transport.accepted
+        & VirtioPCITransportFeature.indirectDescriptors) != 0,
+      memory: host,
       attempt: { segments in
         var gathered: [UInt8]?
         let transfer = VirtioSound.transfer(

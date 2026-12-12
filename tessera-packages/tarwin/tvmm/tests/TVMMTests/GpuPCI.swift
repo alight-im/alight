@@ -522,8 +522,12 @@ private func runGpuCommand(
     VirtioGPU(
       queueSize: 4, vectors: 3, memoryLimit: 4096, maxImages: 2, outputs: [output], edid: true,
       host: host))
-  #expect(plain.function.common.read(offset: 4, width: 4) == 0)
-  #expect(offering.function.common.read(offset: 4, width: 4) == 2)
+  #expect(
+    plain.function.common.read(offset: 4, width: 4)
+      == (VirtioPCITransportFeature.indirectDescriptors | VirtioPCITransportFeature.eventIndex))
+  #expect(
+    offering.function.common.read(offset: 4, width: 4)
+      == (VirtioPCITransportFeature.indirectDescriptors | VirtioPCITransportFeature.eventIndex | 2))
 
   // An EDID field beyond virtio's fixed 1024 bytes cannot be represented on
   // the wire, so the construction is invalid rather than truncated.

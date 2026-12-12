@@ -717,14 +717,26 @@ public struct Smmuv3Domain: ~Copyable {
     return memory.publish(e, frame)
   }
   /// An invalid but nonzero leaf quarantines the IOVA across failed
-  /// invalidations; mapping requires a zero slot. Device caches are the
-  /// caller's separate `invalidateDeviceCache` step before this one.
+  /// invalidations; mapping requires a zero slot. The unit drain must
+  /// complete before every offered device cache is invalidated; only then
+  /// does `releaseDetached` open the slot. Reversing that order lets a
+  /// device refill its cache from the unit's stale entry.
   public func drainDetached<M: Smmuv3Memory & ~Copyable, R: Smmuv3Registers & ~Copyable>(
     iova: UInt64, frame: UInt64, unit: Smmuv3Unit, memory: inout M, registers: inout R
   ) -> Bool {
     guard page(frame), let e = leaf(iova, create: false, memory: &memory),
-      memory.word(e) == frame,
-      unit.execute(.address(asid, iova), nil, registers: &registers, memory: &memory)
+      memory.word(e) == frame
+    else { return false }
+    return unit.execute(.address(asid, iova), nil, registers: &registers, memory: &memory)
+  }
+  /// Complete a detached page's quarantine after the unit and every offered
+  /// device cache have been drained. The exact frame proof prevents a lost or
+  /// reordered invalidation from becoming an aliased slot.
+  public func releaseDetached<M: Smmuv3Memory & ~Copyable>(
+    iova: UInt64, frame: UInt64, memory: inout M
+  ) -> Bool {
+    guard page(frame), let e = leaf(iova, create: false, memory: &memory),
+      memory.word(e) == frame
     else { return false }
     return memory.publish(e, 0)
   }

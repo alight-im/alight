@@ -604,7 +604,8 @@ public struct VirtioNet {
     else { return nil }
     let queueCount = profile.pairs * 2 + 1
     let backend = NetBackend(host, profile: profile)
-    var features: UInt64 = (1 << 32) | (1 << 3) | (1 << 5) | (1 << 16)
+    var features: UInt64 = (1 << 32) | VirtioPCITransportFeature.indirectAndEventIndex
+      | (1 << 3) | (1 << 5) | (1 << 16)
     features |= 1 << Self.controlGuestOffloadsFeature
     features |= 1 << Self.controlQueueFeature | 1 << Self.receiveModeFeature
     features |= 1 << Self.vlanFeature | 1 << Self.receiveExtraFeature
@@ -1300,7 +1301,12 @@ private final class NetBackend: VirtioPCIBackend {
     }
     var delivered = true
     let result = pump.notify(
-      layout, in: ram, eventIndex: false, memory: host,
+      layout, in: ram,
+      eventIndex: (function.common.transport.accepted
+        & VirtioPCITransportFeature.eventIndex) != 0,
+      indirectDescriptors: (function.common.transport.accepted
+        & VirtioPCITransportFeature.indirectDescriptors) != 0,
+      memory: host,
       attempt: { segments in
         if queue == controlQueue {
           return VirtioNet.control(segments: segments, host: host, apply: command)
@@ -1471,7 +1477,13 @@ private final class NetBackend: VirtioPCIBackend {
         // frame, as a short buffer does on any link.
         return packet.large ? .divide : .lost
       }
-      switch pump.peek(layout, in: ram, memory: host, ahead: chains.count) {
+      switch pump.peek(
+        layout, in: ram, memory: host,
+        eventIndex: (acceptedFeatures & VirtioPCITransportFeature.eventIndex) != 0,
+        indirectDescriptors: (acceptedFeatures
+          & VirtioPCITransportFeature.indirectDescriptors) != 0,
+        ahead: chains.count)
+      {
       case .broken:
         return .broken
       case .none:
@@ -1504,7 +1516,10 @@ private final class NetBackend: VirtioPCIBackend {
       used.append((chain.head, UInt64(take)))
       done += take
     }
-    pump.complete(layout, memory: host, chains: used)
+    pump.complete(
+      layout, memory: host,
+      eventIndex: (acceptedFeatures & VirtioPCITransportFeature.eventIndex) != 0,
+      chains: used)
     return .placed
   }
 
@@ -1521,7 +1536,10 @@ private final class NetBackend: VirtioPCIBackend {
     defer {
       for (queue, previous) in before {
         guard let pump = pumps[queue] else { continue }
-        if pump.wantsInterrupt(function.common.queues[queue], memory: host, since: previous) {
+        if pump.wantsInterrupt(
+          function.common.queues[queue], memory: host,
+          eventIndex: (acceptedFeatures & VirtioPCITransportFeature.eventIndex) != 0,
+          since: previous) {
           _ = function.queueInterrupt(queue)
         }
       }

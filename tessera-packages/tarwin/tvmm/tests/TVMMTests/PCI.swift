@@ -123,7 +123,10 @@ class QueueTestRAM: PinnedQueueMemory {
 @Test func eventIndexPublishesKickThresholdAndRechecksAfterArming() throws {
   let ram = GuestAperture(base: 0, length: 4096)
   let m = QueueTestRAM()
-  var bus = try #require(PCICommon(features: (1 << 32) | (1 << 29), sizes: [2], vectors: 0))
+  var bus = try #require(
+    PCICommon(
+      features: (1 << 32) | VirtioPCITransportFeature.eventIndex,
+      sizes: [2], vectors: 0))
   func put(_ offset: Int, _ width: Int, _ value: UInt64) -> Bool {
     bus.write(
       offset: offset, width: width, value: value, ram: ram,
@@ -152,4 +155,262 @@ class QueueTestRAM: PinnedQueueMemory {
   #expect(kick() == .progress)
   #expect(m.load16Acquire(84) == 1 && interrupts == 1)
   #expect(kick() == .drained)
+}
+
+@Test func eventIndexBatchCompletionPublishesKickThresholdAndUsesInterruptThreshold() {
+  let memory = QueueTestRAM()
+  var layout = SplitQueueLayout(size: 4)
+  layout.driver = 128
+  layout.device = 256
+  var pump = QueuePump(slots: 4)
+  // The driver's used-event index already covers used index one, so the
+  // completion arms the driver's kick threshold but does not interrupt.
+  memory.put(140, 1, 2)
+  pump.complete(layout, memory: memory, eventIndex: true, chains: [(head: 0, used: 0)])
+  #expect(memory.load16Acquire(292) == 1)
+  #expect(!pump.wantsInterrupt(layout, memory: memory, eventIndex: true, since: 0))
+  // Moving the driver's threshold back across the completed index makes the
+  // same publication require an interrupt.
+  memory.put(140, 0, 2)
+  #expect(pump.wantsInterrupt(layout, memory: memory, eventIndex: true, since: 0))
+}
+
+private func writeTestDescriptor(
+  _ memory: QueueTestRAM, at: UInt64, address: UInt64, length: UInt64, flags: UInt64,
+  next: UInt64 = 0
+) {
+  memory.put(at, address, 8)
+  memory.put(at + 8, length, 4)
+  memory.put(at + 12, flags, 2)
+  memory.put(at + 14, next, 2)
+}
+
+@Test func indirectDescriptorTablesExpandAfterNormalPrefixes() throws {
+  let ram = GuestAperture(base: 0, length: 4096)
+  let memory = QueueTestRAM()
+  // A normal readable prefix, then the indirect-table reference. The
+  // reference's WRITE bit is architecturally ignored rather than making the
+  // reference itself a writable payload descriptor.
+  writeTestDescriptor(memory, at: 0, address: 1536, length: 8, flags: 1, next: 1)
+  writeTestDescriptor(memory, at: 16, address: 1024, length: 48, flags: 4 | 2)
+  writeTestDescriptor(memory, at: 1024, address: 1600, length: 8, flags: 1, next: 1)
+  writeTestDescriptor(memory, at: 1040, address: 1664, length: 8, flags: 1 | 2, next: 2)
+  writeTestDescriptor(memory, at: 1056, address: 1728, length: 4, flags: 2)
+  let decoded = descriptorChain(
+    8, 0, ram,
+    indirectAllowed: true,
+    readIndirect: { memory.read($0, count: $1) }
+  ) { index in
+    memory.read(UInt64(index * 16), count: 16)
+  }
+  guard case .success(let segments) = decoded else {
+    Issue.record("indirect descriptor chain did not decode")
+    return
+  }
+  #expect(
+    segments == [
+      Segment(address: 1536, length: 8, writable: false),
+      Segment(address: 1600, length: 8, writable: false),
+      Segment(address: 1664, length: 8, writable: true),
+      Segment(address: 1728, length: 4, writable: true),
+    ])
+}
+
+@Test func indirectDescriptorMalformedFormsBreakTheQueue() throws {
+  let ram = GuestAperture(base: 0, length: 4096)
+
+  func decode(
+    indirectAllowed: Bool = true,
+    indirectFlags: UInt64 = 0,
+    referenceFlags: UInt64 = 4,
+    referenceLength: UInt64 = 16,
+    tableAddress: UInt64 = 1024
+  ) -> Result<[Segment], QueueError> {
+    let memory = QueueTestRAM()
+    writeTestDescriptor(
+      memory, at: 0, address: tableAddress, length: referenceLength, flags: referenceFlags)
+    // An out-of-range table is never read; there is no descriptor to place.
+    if tableAddress + 16 <= UInt64(memory.bytes.count) {
+      writeTestDescriptor(memory, at: tableAddress, address: 1536, length: 8, flags: indirectFlags)
+    }
+    return descriptorChain(
+      4, 0, ram,
+      indirectAllowed: indirectAllowed,
+      readIndirect: { memory.read($0, count: $1) }
+    ) { index in
+      memory.read(UInt64(index * 16), count: 16)
+    }
+  }
+
+  func failed(_ error: QueueError, _ result: Result<[Segment], QueueError>) -> Bool {
+    switch (result, error) {
+    case (.failure(.invalidQueue), .invalidQueue),
+      (.failure(.invalidDescriptor), .invalidDescriptor),
+      (.failure(.invalidAddress), .invalidAddress),
+      (.failure(.direction), .direction),
+      (.failure(.invalidChain), .invalidChain):
+      return true
+    default:
+      return false
+    }
+  }
+
+  #expect(failed(.invalidDescriptor, decode(indirectAllowed: false)))
+  #expect(failed(.invalidDescriptor, decode(referenceFlags: 4 | 1)))
+  #expect(failed(.invalidDescriptor, decode(referenceLength: 24)))
+  #expect(failed(.invalidAddress, decode(tableAddress: 4096 - 8)))
+  #expect(failed(.invalidDescriptor, decode(indirectFlags: 4)))
+
+  // Once a writable payload appears, a later readable payload violates the
+  // chain direction even when the indirect reference sits between them.
+  let memory = QueueTestRAM()
+  writeTestDescriptor(memory, at: 0, address: 1536, length: 8, flags: 2 | 1, next: 1)
+  writeTestDescriptor(memory, at: 16, address: 1024, length: 16, flags: 4)
+  writeTestDescriptor(memory, at: 1024, address: 1600, length: 8, flags: 0)
+  #expect(
+    failed(
+      .direction,
+      descriptorChain(
+        4, 0, ram,
+        indirectAllowed: true,
+        readIndirect: { memory.read($0, count: $1) }
+      ) { index in
+        memory.read(UInt64(index * 16), count: 16)
+      }))
+
+  // Every linked descriptor spends the queue-size budget, including the
+  // indirect-table reference. The reference plus five payload descriptors
+  // never completes as one chain in a four-entry queue.
+  let longMemory = QueueTestRAM()
+  writeTestDescriptor(longMemory, at: 0, address: 1024, length: 80, flags: 4)
+  for index in 0..<5 {
+    writeTestDescriptor(
+      longMemory, at: 1024 + UInt64(index * 16), address: 1536 + UInt64(index * 16),
+      length: 1, flags: index == 4 ? 0 : 1, next: UInt64(index + 1))
+  }
+  #expect(
+    failed(
+      .invalidChain,
+      descriptorChain(
+        4, 0, ram,
+        indirectAllowed: true,
+        readIndirect: { longMemory.read($0, count: $1) }
+      ) { index in
+        longMemory.read(UInt64(index * 16), count: 16)
+      }))
+}
+
+@Test func descriptorChainsAllowExactlyThirtyTwoBitsOfPayloadButNoMore() {
+  let ram = GuestAperture(base: 0, length: UInt64(1) << 33)
+
+  func decode(secondLength: UInt64) -> Result<[Segment], QueueError> {
+    let memory = QueueTestRAM()
+    writeTestDescriptor(
+      memory, at: 0, address: 4096, length: UInt64(UInt32.max), flags: 1, next: 1)
+    writeTestDescriptor(memory, at: 16, address: 4096, length: secondLength, flags: 0)
+    return descriptorChain(4, 0, ram) { index in
+      memory.read(UInt64(index * 16), count: 16)
+    }
+  }
+
+  if case .failure(let error) = decode(secondLength: 1) {
+    Issue.record("2^32-byte descriptor chain failed: \(error)")
+  }
+  guard case .failure(.invalidChain) = decode(secondLength: 2) else {
+    Issue.record("descriptor chain longer than 2^32 bytes was accepted")
+    return
+  }
+}
+
+@Test func indirectReferenceSpendsQueueSizeBudget() throws {
+  let ram = GuestAperture(base: 0, length: 4096)
+
+  func decode(entries: Int) -> Result<[Segment], QueueError> {
+    let memory = QueueTestRAM()
+    writeTestDescriptor(memory, at: 0, address: 1024, length: UInt64(entries * 16), flags: 4)
+    for index in 0..<entries {
+      writeTestDescriptor(
+        memory, at: 1024 + UInt64(index * 16), address: 1536 + UInt64(index * 16),
+        length: 1, flags: index + 1 == entries ? 0 : 1, next: UInt64(index + 1))
+    }
+    return descriptorChain(
+      4, 0, ram,
+      indirectAllowed: true,
+      readIndirect: { memory.read($0, count: $1) }
+    ) { index in
+      memory.read(UInt64(index * 16), count: 16)
+    }
+  }
+
+  // Three payload descriptors plus the one indirect reference exactly fill a
+  // four-entry queue's descriptor budget; a fourth payload descriptor is one
+  // over the architectural limit even though the table has room for it.
+  if case .failure(let error) = decode(entries: 3) {
+    Issue.record("queue-size boundary chain failed: \(error)")
+  }
+  guard case .failure(.invalidChain) = decode(entries: 4) else {
+    Issue.record("overlong indirect chain was accepted")
+    return
+  }
+}
+
+@Test func pciTransportNegotiatesAndServicesIndirectDescriptors() throws {
+  let ram = GuestAperture(base: 0, length: 4096)
+  let memory = QueueTestRAM()
+  var bus = try #require(
+    PCICommon(
+      features: (1 << 32) | VirtioPCITransportFeature.indirectDescriptors,
+      sizes: [4], vectors: 1))
+  #expect((bus.transport.offered & VirtioPCITransportFeature.indirectDescriptors) != 0)
+
+  func write(_ offset: Int, _ width: Int, _ value: UInt64) -> Bool {
+    bus.write(
+      offset: offset, width: width, value: value, ram: ram,
+      pin: { _, _ in true }, reset: { true }, validateFeatures: { _ in true })
+  }
+  #expect(write(20, 1, 1))
+  #expect(write(20, 1, 3))
+  #expect(write(12, 4, UInt64(1) << 28))
+  #expect(write(8, 4, 1))
+  #expect(write(12, 4, 1))
+  #expect(write(20, 1, 11))
+  #expect((bus.transport.accepted & VirtioPCITransportFeature.indirectDescriptors) != 0)
+  #expect(write(32, 8, 32))
+  #expect(write(40, 8, 128))
+  #expect(write(48, 8, 256))
+  #expect(write(28, 2, 1))
+  #expect(write(20, 1, 15))
+
+  writeTestDescriptor(memory, at: 32, address: 1024, length: 32, flags: 4)
+  writeTestDescriptor(memory, at: 1024, address: 1536, length: 8, flags: 1, next: 1)
+  writeTestDescriptor(memory, at: 1040, address: 1664, length: 8, flags: 2)
+  memory.put(130, 1, 2)
+  memory.put(132, 0, 2)
+
+  var pump = QueuePump(slots: 4)
+  var serviced: [[Segment]] = []
+  var interrupts = 0
+  let result = bus.notify(slot: 0, queue: 0) { _, layout in
+    pump.notify(
+      layout, in: ram, eventIndex: false,
+      indirectDescriptors: (bus.transport.accepted
+        & VirtioPCITransportFeature.indirectDescriptors) != 0,
+      memory: memory,
+      transfer: { segments in
+        serviced.append(segments)
+        return 0
+      },
+      interrupt: { interrupts += 1 }) == .progress
+  }
+  #expect(result)
+  #expect(interrupts == 1)
+  #expect(
+    serviced == [
+      [
+        Segment(address: 1536, length: 8, writable: false),
+        Segment(address: 1664, length: 8, writable: true),
+      ]
+    ])
+  #expect(memory.load16Acquire(258) == 1)
+  #expect(vword(memory.bytes, 260, 4) == 0)
 }

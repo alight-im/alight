@@ -589,16 +589,27 @@ public struct VtdScalableDomain: ~Copyable {
   }
   /// A non-present, nonzero leaf quarantines the IOVA across failed
   /// invalidations; mapping requires a zero slot. The invalidation drains
-  /// in-flight reads and writes. Device caches are the caller's separate
-  /// `invalidateDeviceCache` step before this one.
+  /// in-flight reads and writes. Every offered device cache is invalidated
+  /// after this unit drain and before `releaseDetached`; reversing that
+  /// order lets a device refill its cache from the unit's stale entry.
   public func drainDetached<M: VtdTableMemory & ~Copyable, R: VtdRegisters & ~Copyable>(
     iova: UInt64, frame: UInt64, unit: VtdScalableUnit, memory: inout M, registers: inout R
   ) -> Bool {
     guard VtdDomain.page(frame, tables.maximum),
-      let e = tables.leaf(iova, create: false, memory: &memory), memory.word(e) == frame,
-      unit.execute(
-        unit.pageSelective ? .page(id, iova) : .domainTranslations(id), nil,
-        registers: &registers, memory: &memory)
+      let e = tables.leaf(iova, create: false, memory: &memory), memory.word(e) == frame
+    else { return false }
+    return unit.execute(
+      unit.pageSelective ? .page(id, iova) : .domainTranslations(id), nil,
+      registers: &registers, memory: &memory)
+  }
+  /// Complete a detached page's quarantine after the unit and every offered
+  /// device cache have been drained. The exact frame proof prevents a lost or
+  /// reordered invalidation from becoming an aliased slot.
+  public func releaseDetached<M: VtdTableMemory & ~Copyable>(
+    iova: UInt64, frame: UInt64, memory: inout M
+  ) -> Bool {
+    guard VtdDomain.page(frame, tables.maximum),
+      let e = tables.leaf(iova, create: false, memory: &memory), memory.word(e) == frame
     else { return false }
     return memory.publish(e, 0)
   }

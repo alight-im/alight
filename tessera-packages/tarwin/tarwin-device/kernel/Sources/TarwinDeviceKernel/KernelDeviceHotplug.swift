@@ -56,7 +56,7 @@ public struct KernelHotplugInventory: ~Copyable, @unchecked Sendable {
   private static func alignedBytes(limit: Int, stride: Int) -> Int? {
     let product = limit.multipliedReportingOverflow(by: stride)
     guard !product.overflow else { return nil }
-    let padded = product.partialValue.addingReportingOverflow(by: 15)
+    let padded = product.partialValue.addingReportingOverflow(15)
     guard !padded.overflow else { return nil }
     return padded.partialValue & ~15
   }
@@ -71,7 +71,7 @@ public struct KernelHotplugInventory: ~Copyable, @unchecked Sendable {
     guard let devices = alignedBytes(limit: limit, stride: MemoryLayout<HardwareDevice>.stride),
       let locations = alignedBytes(limit: limit, stride: MemoryLayout<DeviceLocation>.stride)
     else { return nil }
-    let total = devices.addingReportingOverflow(by: locations)
+    let total = devices.addingReportingOverflow(locations)
     guard !total.overflow else { return nil }
     return total.partialValue
   }

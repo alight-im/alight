@@ -68,7 +68,8 @@ public struct VirtioBlock {
       (!backing.discard && !backing.zero || (backing.maxRanges != 0 && backing.maxSectors != 0))
     else { return nil }
     let backend = BlockBackend(host, backing: backing, queueCount: queues)
-    var offered: UInt64 = (1 << 32) | (1 << 1) | (1 << 2) | (1 << 6)
+    var offered: UInt64 = (1 << 32) | VirtioPCITransportFeature.indirectAndEventIndex
+      | (1 << 1) | (1 << 2) | (1 << 6)
     if backing.readOnly { offered |= 1 << 5 }
     if backing.flush { offered |= 1 << 9 }
     if queues > 1 { offered |= 1 << 12 }
@@ -335,7 +336,12 @@ private final class BlockBackend: VirtioPCIBackend {
     guard supported(queue), master, let function, var pump = pumps[queue] else { return false }
     var delivered = true
     let result = pump.notify(
-      layout, in: ram, eventIndex: false, memory: host,
+      layout, in: ram,
+      eventIndex: (function.common.transport.accepted
+        & VirtioPCITransportFeature.eventIndex) != 0,
+      indirectDescriptors: (function.common.transport.accepted
+        & VirtioPCITransportFeature.indirectDescriptors) != 0,
+      memory: host,
       attempt: { segments in
         var gathered: [UInt8]?
         let transfer = VirtioBlock.transfer(

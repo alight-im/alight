@@ -345,7 +345,20 @@ public struct IommuDomains<T: DmaTranslation>: @unchecked Sendable {
           if case .detached(let marker) = unit.leaf(records[record].domain!, iova: iova),
             unit.drainDetached(records[record].domain!, iova: iova, frame: marker)
           {
-            records[record].pages -= 1
+            var cachesDrained = true
+            if records[record].deviceCaches {
+              for requester in 0..<records[record].requesters {
+                cachesDrained = cachesDrained
+                  && unit.invalidateDeviceCache(
+                    requester: requesters[record * requesterLimit + requester].requester,
+                    address: iova, span: 0)
+              }
+            }
+            if cachesDrained,
+              unit.releaseDetached(records[record].domain!, iova: iova, frame: marker)
+            {
+              records[record].pages -= 1
+            }
           }
           undone += 1
         }
@@ -398,9 +411,10 @@ public struct IommuDomains<T: DmaTranslation>: @unchecked Sendable {
     return true
   }
 
-  /// Invalidate the unit's cached translations of a detached range, wait
-  /// for each invalidation and clear the pages' markers. A page that is
-  /// still live makes this false.
+  /// Invalidate the unit's cached translations of a detached range and wait
+  /// for each invalidation. The markers stay in force through the requester
+  /// cache invalidations that follow; a page that is still live makes this
+  /// false.
   @_semantics("tarwin.context.any")
   public func invalidatePages(
     group: UInt64, epoch: UInt64, base: UInt64, bytes: UInt64, unit: inout T
@@ -416,7 +430,6 @@ public struct IommuDomains<T: DmaTranslation>: @unchecked Sendable {
         guard unit.drainDetached(records[record].domain!, iova: iova, frame: frame) else {
           return false
         }
-        records[record].pages -= 1
       case .live, .damaged: return false
       }
       iova += page
@@ -428,6 +441,9 @@ public struct IommuDomains<T: DmaTranslation>: @unchecked Sendable {
   /// requester of the group, by the smallest aligned power of two of pages
   /// that covers it, and wait for each answer. A group that was offered no
   /// cache has none to invalidate: its translation requests are refused.
+  /// Only after every offered cache answered are the unit-drained markers
+  /// released, because invalidating a device first could let it refill from
+  /// the unit's stale entry.
   @_semantics("tarwin.context.any")
   public func invalidateDeviceCaches(
     group: UInt64, epoch: UInt64, base: UInt64, bytes: UInt64, unit: inout T
@@ -435,25 +451,39 @@ public struct IommuDomains<T: DmaTranslation>: @unchecked Sendable {
     let record = retiring(group, epoch)
     guard record >= 0, covers(unit.aperture, unit.pageBytes, base, bytes), unit.pageBytes == 4096
     else { return false }
-    guard records[record].deviceCaches else { return true }
-    let first = base >> 12
-    let last = (base + bytes - 1) >> 12
-    var span: UInt8 = 0
-    while first >> span != last >> span { span += 1 }
-    let address = ((first >> span) << span) << 12
-    for i in 0..<records[record].requesters {
-      guard
-        unit.invalidateDeviceCache(
-          requester: requesters[record * requesterLimit + i].requester, address: address,
-          span: span)
-      else { return false }
+    if records[record].deviceCaches {
+      let first = base >> 12
+      let last = (base + bytes - 1) >> 12
+      var span: UInt8 = 0
+      while first >> span != last >> span { span += 1 }
+      let address = ((first >> span) << span) << 12
+      for i in 0..<records[record].requesters {
+        guard
+          unit.invalidateDeviceCache(
+            requester: requesters[record * requesterLimit + i].requester, address: address,
+            span: span)
+        else { return false }
+      }
+    }
+    var iova = base
+    while iova - base < bytes {
+      switch unit.leaf(records[record].domain!, iova: iova) {
+      case .vacant: break
+      case .detached(let frame):
+        guard unit.releaseDetached(records[record].domain!, iova: iova, frame: frame) else {
+          return false
+        }
+        records[record].pages -= 1
+      case .live, .damaged: return false
+      }
+      iova += unit.pageBytes
     }
     return true
   }
 
   /// True once no page of the range has a translation or a marker left:
-  /// the invalidation that cleared each marker waited out the requests
-  /// translated before it.
+  /// the unit and device-cache invalidations before each marker's release
+  /// waited out the requests translated before them.
   @_semantics("tarwin.context.any")
   public func drained(group: UInt64, epoch: UInt64, base: UInt64, bytes: UInt64, unit: inout T)
     -> Bool

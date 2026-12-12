@@ -38,7 +38,8 @@ public struct VirtioVsock {
     guard
       let function = VirtioPCIFunction(
         device: 19, classCode: 0xff0000,
-        features: (1 << 32) | (seqpacket ? (1 << 1) : 0),
+        features: (1 << 32) | VirtioPCITransportFeature.indirectAndEventIndex
+          | (seqpacket ? (1 << 1) : 0),
         queues: Array(repeating: queueSize, count: Self.queueCount),
         vectors: vectors, configLength: 8, backend: backend)
     else { return nil }
@@ -320,7 +321,12 @@ private final class VsockBackend: VirtioPCIBackend {
     guard master, let function, var pump = pumps[queue] else { return false }
     var delivered = true
     let result = pump.notify(
-      layout, in: ram, eventIndex: false, memory: host,
+      layout, in: ram,
+      eventIndex: (function.common.transport.accepted
+        & VirtioPCITransportFeature.eventIndex) != 0,
+      indirectDescriptors: (function.common.transport.accepted
+        & VirtioPCITransportFeature.indirectDescriptors) != 0,
+      memory: host,
       attempt: { segments in
         var gathered: [UInt8]?
         let transfer = VirtioVsock.transfer(

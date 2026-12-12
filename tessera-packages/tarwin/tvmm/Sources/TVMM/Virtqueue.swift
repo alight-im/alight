@@ -43,7 +43,7 @@ public struct GuestAperture: Sendable, Equatable {
     ]
   }
 }
-public struct Segment {
+public struct Segment: Equatable {
   public let address: UInt64
   public let length: UInt64
   public let writable: Bool
@@ -92,32 +92,89 @@ public func descriptorChain(
 }
 
 func descriptorChain(
-  _ slots: Int, _ head: Int, _ ram: GuestAperture, _ read: (Int) -> [UInt8]
+  _ slots: Int, _ head: Int, _ ram: GuestAperture,
+  indirectAllowed: Bool = false,
+  readIndirect: ((UInt64, Int) -> [UInt8])? = nil,
+  read: (Int) -> [UInt8]
 ) -> Result<[Segment], QueueError> {
-  var index = head
   var chain: [Segment] = []
   var writableSeen = false
+  var totalBytes: UInt64 = 0
+  // The queue-size budget is spent by every descriptor the driver links,
+  // including the descriptor that carries INDIRECT. Payload bytes have the
+  // architecture's 2^32-byte chain ceiling. This is the same accounting as
+  // the transport-independent split-ring model in tvmm/devices.
+  var remainingDescriptors = slots
+
+  // The descriptor carrying the INDIRECT bit is a reference to that table,
+  // not payload; its WRITE bit is reserved and ignored (§2.7.5.3.2).
+  func appendPayload(address: UInt64, size: UInt64, writable: Bool) -> QueueError? {
+    if !containsSpan(ram, address, size) { return .invalidAddress }
+    totalBytes += size
+    if totalBytes > UInt64(1) << 32 { return .invalidChain }
+    if writableSeen && !writable { return .direction }
+    writableSeen = writable
+    chain.append(Segment(address: address, length: size, writable: writable))
+    return nil
+  }
+
+  func appendIndirectTable(base: UInt64, bytes: UInt64) -> QueueError? {
+    guard bytes != 0, bytes % 16 == 0 else { return .invalidDescriptor }
+    guard containsSpan(ram, base, bytes) else { return .invalidAddress }
+    guard let readIndirect else { return .invalidDescriptor }
+    let entries = bytes / 16
+    var index: UInt64 = 0
+    var visited = Set<UInt64>()
+    while true {
+      guard remainingDescriptors > 0 else { return .invalidChain }
+      guard index < entries else { return .invalidChain }
+      guard visited.insert(index).inserted else { return .invalidChain }
+      let table = readIndirect(base + index * 16, 16)
+      guard table.count == 16 else { return .invalidDescriptor }
+      let address = vword(table, 0, 8)
+      let size = vword(table, 8, 4)
+      let flags = vword(table, 12, 2)
+      // Inside the table only NEXT and WRITE are meaningful. In particular
+      // a second INDIRECT bit is malformed rather than a nested table.
+      guard flags & ~3 == 0 else { return .invalidDescriptor }
+      remainingDescriptors -= 1
+      if let error = appendPayload(
+        address: address, size: size, writable: flags & 2 != 0)
+      { return error }
+      if flags & 1 == 0 { return nil }
+      index = vword(table, 14, 2)
+    }
+  }
+
+  var index = head
   var visited = Set<Int>()
-  for _ in 0..<slots {
-    if index < 0 || index >= slots { return .failure(.invalidDescriptor) }
+  while true {
+    guard remainingDescriptors > 0 else { return .failure(.invalidChain) }
+    guard index >= 0 && index < slots else { return .failure(.invalidDescriptor) }
     guard visited.insert(index).inserted else { return .failure(.invalidChain) }
     let table = read(index)
     guard table.count == 16 else { return .failure(.invalidDescriptor) }
-    let p = 0
-    let address = vword(table, p, 8)
-    let size = vword(table, p + 8, 4)
-    let flags = vword(table, p + 12, 2)
-    // No indirect or packed descriptors are advertised by this transport.
-    if flags > 3 { return .failure(.invalidDescriptor) }
-    if !containsSpan(ram, address, size) { return .failure(.invalidAddress) }
-    let writable = (flags & 2) != 0
-    if writableSeen && !writable { return .failure(.direction) }
-    writableSeen = writable
-    chain.append(Segment(address: address, length: size, writable: writable))
-    if (flags & 1) == 0 { return .success(chain) }
-    index = Int(vword(table, p + 14, 2))
+    let address = vword(table, 0, 8)
+    let size = vword(table, 8, 4)
+    let flags = vword(table, 12, 2)
+    // VIRTQ_DESC_F_NEXT, WRITE and INDIRECT are the only split-ring flag
+    // bits. An indirect reference terminates this table's chain: the driver
+    // may not carry NEXT with it, and indirect tables never nest.
+    guard flags & ~7 == 0 else { return .failure(.invalidDescriptor) }
+    remainingDescriptors -= 1
+    if flags & 4 != 0 {
+      guard indirectAllowed, flags & 1 == 0 else { return .failure(.invalidDescriptor) }
+      if let error = appendIndirectTable(base: address, bytes: size) {
+        return .failure(error)
+      }
+      return .success(chain)
+    }
+    if let error = appendPayload(
+      address: address, size: size, writable: flags & 2 != 0)
+    { return .failure(error) }
+    if flags & 1 == 0 { return .success(chain) }
+    index = Int(vword(table, 14, 2))
   }
-  return .failure(.invalidChain)
 }
 
 // Queue event suppression across wrapping 16-bit available/used indices (§2.7.7).

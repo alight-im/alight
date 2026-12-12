@@ -58,7 +58,9 @@ public struct VirtioPmem {
     let backend = PmemBackend(host, backing: backing)
     guard
       let function = VirtioPCIFunction(
-        device: 27, classCode: 0x058000, features: 1 << 32, queues: [queueSize],
+        device: 27, classCode: 0x058000,
+        features: (1 << 32) | VirtioPCITransportFeature.indirectAndEventIndex,
+        queues: [queueSize],
         vectors: vectors, configLength: 16, backend: backend)
     else { return nil }
     persistentMemory = backing
@@ -189,7 +191,12 @@ private final class PmemBackend: VirtioPCIBackend {
     guard queue == 0, master, let function, var pump else { return false }
     var delivered = true
     let result = pump.notify(
-      layout, in: ram, eventIndex: false, memory: host,
+      layout, in: ram,
+      eventIndex: (function.common.transport.accepted
+        & VirtioPCITransportFeature.eventIndex) != 0,
+      indirectDescriptors: (function.common.transport.accepted
+        & VirtioPCITransportFeature.indirectDescriptors) != 0,
+      memory: host,
       attempt: { segments in
         var gathered: [UInt8]?
         let transfer = VirtioPmem.transfer(

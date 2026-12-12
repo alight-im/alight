@@ -12,6 +12,10 @@ private final class Machine {
   var head: UInt32 = 0, commandControl: UInt32 = 0, faultControl: UInt32 = 0
   var pageControl: UInt32 = 0
   var pageResponses: [(UInt64, UInt64)] = []
+  /// The exact ATS invalidation requests consumed, as (requester, payload).
+  var deviceInvalidations: [(UInt32, UInt64)] = []
+  /// The exact low words of consumed IOTINVAL commands.
+  var translationInvalidations: [UInt64] = []
   var deepest: UInt64 = 4
   var stuck = false, acknowledges = true, deviceAnswers = true, rejectNext = false
   var order: [String] = []
@@ -28,7 +32,12 @@ private final class Machine {
         commandControl |= 1 << 10
         return
       }
-      if op == 4, (low >> 7) & 7 == 0 { pendingDevice = !deviceAnswers }
+      if op == 1 { translationInvalidations.append(low) }
+      if op == 4, (low >> 7) & 7 == 0 {
+        pendingDevice = !deviceAnswers
+        deviceInvalidations.append(
+          (UInt32((low >> 40) & 0xffff), words[queue + UInt64(head) * 16 + 8, default: 0]))
+      }
       if op == 4, (low >> 7) & 7 == 1 {
         pageResponses.append((low, words[queue + UInt64(head) * 16 + 8, default: 0]))
       }
@@ -98,8 +107,13 @@ private final class Machine {
     if tc & (1 << 5) != 0 {
       var id: UInt32 = 0
       if let process { id = process } else { guard tc & (1 << 9) != 0 else { return nil } }
-      let depth = UInt32(stage >> 60)
-      guard (1...3).contains(depth), id >> [8, 17, 20][Int(depth) - 1] == 0 else { return nil }
+      let encoding = UInt32(stage >> 60)
+      guard (1...3).contains(encoding),
+        id >> (encoding == 1 ? 8 : encoding == 2 ? 17 : 20) == 0
+      else { return nil }
+      // Architectural PD8/PD17/PD20 encodings are 1/2/3, exactly the
+      // directory's tree depth in levels.
+      let depth = encoding
       var directory = (stage & 0xfff_ffff_ffff) << 12
       var level = depth
       while level > 1 {
@@ -178,6 +192,19 @@ private struct Registers: RiscvIommuRegisters {
   func write32(_ o: UInt32, _ v: UInt32) {
     m.order.append("w\(String(o, radix: 16))")
     switch o {
+    case 0x08:
+      // BE and WSI are WARL. This model is little-endian; a unit advertising
+      // one endianness keeps its initial BE value, MSI-only hardware keeps
+      // WSI clear, WSI-only hardware keeps it set, and BOTH permits the
+      // selection the kernel writes.
+      var value = v
+      if m.cap & (1 << 27) == 0 { value = (value & ~UInt32(1)) | (m.features & 1) }
+      switch (m.cap >> 28) & 3 {
+      case 0: value &= ~UInt32(2)
+      case 1: value |= 2
+      default: break
+      }
+      m.features = value
     case 0x48: m.commandControl = (m.commandControl & 0x700 & ~v) | (v & 1)
     case 0x4c: m.faultControl = (m.faultControl & 0x300 & ~v) | (v & 1)
     case 0x50:
@@ -190,6 +217,9 @@ private struct Registers: RiscvIommuRegisters {
         errors = 0
       }
       m.pageControl = enable | errors
+    case 0x54:
+      // Interrupt-pending bits are write-one-to-clear.
+      m.r32[0x54, default: 0] &= ~v
     default: m.r32[o] = v
     }
     m.process()
@@ -246,9 +276,17 @@ final class RiscvIommuTests: XCTestCase {
     XCTAssertTrue(probe { _ in })
     XCTAssertFalse(probe { $0.cap &= ~(1 << 9) }, "no Sv39 first stage")
     XCTAssertFalse(probe { $0.cap = $0.cap & ~0xff | 0x20 }, "unknown version")
-    XCTAssertFalse(probe { $0.features = 1 }, "big-endian structures")
+    XCTAssertFalse(probe { $0.features = 1 }, "big-endian-only structures")
+    XCTAssertTrue(
+      probe {
+        $0.features = 1
+        $0.cap |= 1 << 27
+      }, "a configurable endianness is selected during cold start")
+    XCTAssertFalse(probe { $0.cap |= 3 << 28 }, "interrupt-generation value 3 is reserved")
     XCTAssertFalse(probe { $0.cap = .max }, "absent unit")
     XCTAssertFalse(probe({ _ in }, bytes: 0x100), "registers missing")
+    XCTAssertFalse(probe({ _ in }, bytes: 0x300), "the MSI configuration table is missing")
+    XCTAssertTrue(probe({ _ in }, bytes: 0x400), "the architectural register file ends after the MSI table")
     XCTAssertFalse(probe({ _ in }, devices: 25), "wider than a device ID")
     XCTAssertFalse(probe({ _ in }, devices: 0))
   }
@@ -288,6 +326,18 @@ final class RiscvIommuTests: XCTestCase {
     XCTAssertNil(good.1.reach(0x0100, 0x1000, write: false))
   }
 
+  func testStartSelectsLittleEndian64BitGuestsAndMessageInterrupts() {
+    let machine = Machine()
+    machine.cap |= (1 << 27) | (2 << 28)  // endianness configurable; MSI and WSI both supported
+    machine.features = 1 | 2 | 4  // reset evidence: big-endian, wire-signaled, 32-bit guests
+    var m = Memory(m: machine)
+    var r = Registers(m: machine)
+    let unit = RiscvIommuUnit(registerBytes: 0x1000, deviceBits: 16, registers: &r, memory: &m)!
+    XCTAssertTrue(unit.start(allDevicesBlocked: true, registers: &r, memory: &m))
+    XCTAssertEqual(machine.features & 7, 0, "BE, WSI and GXL are selected exactly while the unit is off")
+    XCTAssertEqual(machine.order.first, "w8", "feature selection precedes every queue and directory write")
+  }
+
   func testDeviceReachesOnlyWhatItsDomainMaps() {
     for (bits, extended, processBits): (UInt8, Bool, UInt8) in [
       (7, false, 0), (16, false, 0), (16, true, 0), (24, false, 0), (24, true, 20), (16, false, 8),
@@ -296,7 +346,7 @@ final class RiscvIommuTests: XCTestCase {
       let far: UInt32 = (1 << UInt32(bits)) - 1
       let a = RiscvIommuDomain(space: 1, processBits: processBits, unit: unit, memory: &m)!
       let b = RiscvIommuDomain(space: 2, processBits: processBits, unit: unit, memory: &m)!
-      var first = a.bind(device: 5, ats: false, unit: unit, memory: &m)!
+      var first = a.bind(device: 5, ats: true, unit: unit, memory: &m)!
       var second = b.bind(device: far, ats: false, unit: unit, memory: &m)!
       XCTAssertTrue(refused(a.bind(device: far + 1, ats: false, unit: unit, memory: &m)))
       XCTAssertTrue(first.activate(unit: unit, memory: &m, registers: &r))
@@ -331,6 +381,14 @@ final class RiscvIommuTests: XCTestCase {
       XCTAssertTrue(a.detach(iova: 0x4000, frame: 0x9000_0000, memory: &m))
       XCTAssertNil(machine.reach(5, 0x4000, write: false))
       XCTAssertTrue(a.drainDetached(iova: 0x4000, frame: 0x9000_0000, unit: unit, memory: &m, registers: &r))
+      XCTAssertFalse(
+        a.mapPage(iova: 0x4000, frame: 0x9000_3000, access: .both, memoryReadable: true, memory: &m),
+        "the unit drain alone leaves the slot quarantined")
+      XCTAssertTrue(
+        unit.invalidateDeviceCache(device: 5, address: 0x4000, span: 0, registers: &r, memory: &m))
+      XCTAssertFalse(a.releaseDetached(iova: 0x4000, frame: 0x9000_3000, memory: &m), "another frame")
+      XCTAssertTrue(a.releaseDetached(iova: 0x4000, frame: 0x9000_0000, memory: &m))
+      XCTAssertFalse(a.releaseDetached(iova: 0x4000, frame: 0x9000_0000, memory: &m), "exactly once")
       XCTAssertTrue(a.mapPage(iova: 0x4000, frame: 0x9000_3000, access: .both, memoryReadable: true, memory: &m))
       XCTAssertEqual(machine.reach(5, 0x4000, write: false), 0x9000_3000)
       XCTAssertTrue(first.retire(deviceStoppedAndDrained: true, unit: unit, memory: &m, registers: &r))
@@ -343,7 +401,7 @@ final class RiscvIommuTests: XCTestCase {
   func testNoRegrantAfterFailedInvalidation() {
     var (machine, unit, m, r) = started()
     let d = RiscvIommuDomain(space: 7, processBits: 0, unit: unit, memory: &m)!
-    var binding = d.bind(device: 8, ats: false, unit: unit, memory: &m)!
+    var binding = d.bind(device: 8, ats: true, unit: unit, memory: &m)!
     XCTAssertTrue(binding.activate(unit: unit, memory: &m, registers: &r))
     XCTAssertTrue(d.mapPage(iova: 0x8000, frame: 0x9000_0000, access: .both, memoryReadable: true, memory: &m))
     XCTAssertFalse(d.drainDetached(iova: 0x8000, frame: 0x9000_0000, unit: unit, memory: &m, registers: &r), "still mapped")
@@ -357,6 +415,12 @@ final class RiscvIommuTests: XCTestCase {
     machine.stuck = false
     XCTAssertFalse(d.drainDetached(iova: 0x8000, frame: 0x9000_3000, unit: unit, memory: &m, registers: &r), "another frame")
     XCTAssertTrue(d.drainDetached(iova: 0x8000, frame: 0x9000_0000, unit: unit, memory: &m, registers: &r))
+    XCTAssertFalse(
+      d.mapPage(iova: 0x8000, frame: 0x9000_3000, access: .both, memoryReadable: true, memory: &m),
+      "device-cache invalidation still owes before release")
+    XCTAssertTrue(
+      unit.invalidateDeviceCache(device: 8, address: 0x8000, span: 0, registers: &r, memory: &m))
+    XCTAssertTrue(d.releaseDetached(iova: 0x8000, frame: 0x9000_0000, memory: &m))
     XCTAssertTrue(d.mapPage(iova: 0x8000, frame: 0x9000_3000, access: .both, memoryReadable: true, memory: &m))
     XCTAssertEqual(machine.reach(8, 0x8000, write: true), 0x9000_3000)
     XCTAssertTrue(binding.retire(deviceStoppedAndDrained: true, unit: unit, memory: &m, registers: &r))
@@ -386,6 +450,9 @@ final class RiscvIommuTests: XCTestCase {
     machine.deviceAnswers = true
     XCTAssertTrue(binding.retire(deviceStoppedAndDrained: true, unit: unit, memory: &m, registers: &r))
     XCTAssertTrue(binding.retire(deviceStoppedAndDrained: true, unit: unit, memory: &m, registers: &r))
+    XCTAssertTrue(
+      machine.deviceInvalidations.contains { $0.0 == 0x310 && $0.1 == 0x7fff_ffff_ffff_f800 },
+      "retirement invalidates the device's whole cache in PCIe range form")
     var again = b.bind(device: 0x310, ats: false, unit: unit, memory: &m)!
     XCTAssertTrue(again.activate(unit: unit, memory: &m, registers: &r))
     XCTAssertNil(machine.reach(0x310, 0x4000, write: true), "the old domain leaked")
@@ -397,6 +464,11 @@ final class RiscvIommuTests: XCTestCase {
     XCTAssertFalse(plain.invalidateDeviceCache(device: 1, address: 0, span: 52, registers: &r2, memory: &m2))
     XCTAssertFalse(unit.invalidateDeviceCache(device: 1, address: 0x5000, span: 2, registers: &r, memory: &m), "misaligned")
     XCTAssertTrue(unit.invalidateDeviceCache(device: 1, address: 0x4000, span: 2, registers: &r, memory: &m))
+    XCTAssertEqual(
+      machine.deviceInvalidations.last?.0, 1)
+    XCTAssertEqual(
+      machine.deviceInvalidations.last?.1, 0x7800,
+      "two low address bits of range evidence are encoded above the page boundary with S set")
   }
 
   func testProcessContextLifecycle() {
@@ -407,6 +479,10 @@ final class RiscvIommuTests: XCTestCase {
       XCTAssertEqual(d.processBits, wanted)
       var binding = d.bind(device: 0x500, ats: false, unit: unit, memory: &m)!
       var neighbour = other.bind(device: 0x501, ats: false, unit: unit, memory: &m)!
+      let directoryMode: UInt64 = wanted == 8 ? 1 : wanted == 17 ? 2 : 3
+      XCTAssertTrue(
+        machine.words.values.contains { $0 >> 60 == directoryMode },
+        "PD8/PD17/PD20 use the architectural 1/2/3 mode encodings")
       XCTAssertTrue(binding.activate(unit: unit, memory: &m, registers: &r))
       XCTAssertTrue(neighbour.activate(unit: unit, memory: &m, registers: &r))
       XCTAssertTrue(d.mapPage(iova: 0x3000, frame: 0x5000_0000, access: .both, memoryReadable: true, memory: &m))
@@ -452,8 +528,14 @@ final class RiscvIommuTests: XCTestCase {
       XCTAssertTrue(d.detachContext(process: id, memory: &m))
       XCTAssertTrue(d.invalidateContext(process: id, space: 11, device: 0x500, unit: unit, memory: &m, registers: &r))
       XCTAssertTrue(d.releaseContext(process: id, memory: &m))
+      machine.translationInvalidations.removeAll()
       XCTAssertTrue(binding.retire(deviceStoppedAndDrained: true, unit: unit, memory: &m, registers: &r))
+      XCTAssertEqual(
+        machine.translationInvalidations, [1],
+        "retiring a process-directory context invalidates every host translation")
+      machine.translationInvalidations.removeAll()
       XCTAssertTrue(neighbour.retire(deviceStoppedAndDrained: true, unit: unit, memory: &m, registers: &r))
+      XCTAssertEqual(machine.translationInvalidations, [1])
     }
     // A unit without process directories has only the DMA address space.
     var (machine, basic, m, r) = started { $0.cap &= ~(7 << 38) }
@@ -465,7 +547,11 @@ final class RiscvIommuTests: XCTestCase {
     XCTAssertEqual(machine.reach(1, 0x3000, write: true), 0x5000_0000)
     XCTAssertFalse(
       e.installContext(process: 1, tables: RiscvIommuProcessTables(table: 0x7000_0000, space: 2, mode: .sv39), unit: basic, memory: &m))
+    machine.translationInvalidations.removeAll()
     XCTAssertTrue(binding.retire(deviceStoppedAndDrained: true, unit: basic, memory: &m, registers: &r))
+    XCTAssertEqual(
+      machine.translationInvalidations, [1 | UInt64(1) << 12 | 1 << 32],
+      "retiring a direct context invalidates exactly its PSCID")
   }
 
   func testStartProgramsPageRequestQueueAndBindingPolicy() {
@@ -924,9 +1010,10 @@ final class RiscvIommuTests: XCTestCase {
     post(3, cause: 259, device: 0x42, type: 2, address: 0x8888)
     post(4, cause: 266, device: 0x42, process: 9, type: 2, address: 0)
     post(5, cause: 266, device: 0x42, type: 2, address: 0)
-    machine.r32[0x34] = 6
+    post(6, cause: 262, device: 0x42, type: 3, address: 0x44_0000)
+    machine.r32[0x34] = 7
     var seen: [RiscvIommuFault] = []
-    for _ in 0..<6 {
+    for _ in 0..<7 {
       guard case .fault(let fault, lost: false) = unit.nextFault(registers: &r, memory: &m) else {
         return XCTFail()
       }
@@ -935,7 +1022,7 @@ final class RiscvIommuTests: XCTestCase {
     XCTAssertEqual(unit.nextFault(registers: &r, memory: &m), .empty)
     XCTAssertEqual(
       seen.map(\.kind),
-      [.outsideDomain, .outsideDomain, .unassigned, .integrity, .outsideDomain, .integrity])
+      [.outsideDomain, .outsideDomain, .unassigned, .integrity, .outsideDomain, .integrity, .outsideDomain])
     XCTAssertEqual(seen[0].device, 0x42)
     XCTAssertNil(seen[0].process)
     XCTAssertEqual(seen[0].address, 0xdead_0000)
@@ -945,13 +1032,15 @@ final class RiscvIommuTests: XCTestCase {
     XCTAssertFalse(seen[1].write)
     XCTAssertEqual(seen[2].device, 0x99)
     XCTAssertEqual(seen[4].process, 9)
+    XCTAssertEqual(seen[6].address, 0x44_0000)
+    XCTAssertTrue(seen[6].write, "an invalid MSI target is the device's write outside its assigned files")
     // The unit dropped records: reported once, then acknowledged.
     machine.faultControl |= 1 << 9
     XCTAssertEqual(unit.nextFault(registers: &r, memory: &m), .lost)
     XCTAssertEqual(unit.nextFault(registers: &r, memory: &m), .empty)
     machine.faultControl |= 1 << 9
-    post(6, cause: 12, device: 1, type: 1, address: 0x2000)
-    machine.r32[0x34] = 7
+    post(7, cause: 12, device: 1, type: 1, address: 0x2000)
+    machine.r32[0x34] = 8
     guard case .fault(_, lost: true) = unit.nextFault(registers: &r, memory: &m) else { return XCTFail() }
     XCTAssertEqual(unit.nextFault(registers: &r, memory: &m), .empty)
     machine.r32[0x34] = 500
@@ -967,6 +1056,7 @@ final class RiscvIommuTests: XCTestCase {
     XCTAssertFalse(d.drainDetached(iova: 0x4000, frame: 0x9000_0000, unit: unit, memory: &m, registers: &r))
     XCTAssertFalse(d.mapPage(iova: 0x4000, frame: 0x9000_0000, access: .both, memoryReadable: true, memory: &m))
     XCTAssertTrue(d.drainDetached(iova: 0x4000, frame: 0x9000_0000, unit: unit, memory: &m, registers: &r))
+    XCTAssertTrue(d.releaseDetached(iova: 0x4000, frame: 0x9000_0000, memory: &m))
     XCTAssertTrue(d.mapPage(iova: 0x4000, frame: 0x9000_0000, access: .both, memoryReadable: true, memory: &m))
     // The queue keeps working across many more batches than it has slots.
     for i in 0..<UInt64(700) {
@@ -974,6 +1064,7 @@ final class RiscvIommuTests: XCTestCase {
       XCTAssertTrue(d.mapPage(iova: iova, frame: 0x9000_0000, access: .both, memoryReadable: true, memory: &m))
       XCTAssertTrue(d.detach(iova: iova, frame: 0x9000_0000, memory: &m))
       XCTAssertTrue(d.drainDetached(iova: iova, frame: 0x9000_0000, unit: unit, memory: &m, registers: &r))
+      XCTAssertTrue(d.releaseDetached(iova: iova, frame: 0x9000_0000, memory: &m))
     }
   }
 
@@ -988,6 +1079,7 @@ final class RiscvIommuTests: XCTestCase {
         XCTAssertTrue(d.mapPage(iova: iova, frame: 0x1_0000_0000, access: .both, memoryReadable: true, memory: &m))
         XCTAssertTrue(d.detach(iova: iova, frame: 0x1_0000_0000, memory: &m))
         XCTAssertTrue(d.drainDetached(iova: iova, frame: 0x1_0000_0000, unit: unit, memory: &m, registers: &r))
+        XCTAssertTrue(d.releaseDetached(iova: iova, frame: 0x1_0000_0000, memory: &m))
       }
       let e = clock.now - start
       return UInt64(e.components.seconds) * 1_000_000_000 + UInt64(e.components.attoseconds / 1_000_000_000)
@@ -1011,4 +1103,82 @@ extension RiscvIommuTests {
       machine.reach($0, $1, write: $2)
     }
   }
+
+  func testPageRequestInterruptRoutingIsExact() {
+    func route(
+      vector: UInt32 = 3, address: UInt64 = 0xe100_0000, data: UInt32 = 0x2a,
+      change: (Machine) -> Void = { _ in }
+    ) -> Bool {
+      var (_, unit, m, r) = started { change($0) }
+      _ = m
+      return unit.routePageRequestInterrupt(
+        vector: vector, address: address, data: data, registers: &r)
+    }
+
+    var (machine, unit, _, r) = started()
+    var registers = r
+    XCTAssertTrue(
+      unit.routePageRequestInterrupt(
+        vector: 3, address: 0xe100_0000, data: 0x2a, registers: &registers))
+    // Exact order: mask the entry, write address/data, assign the cause,
+    // arm pie, unmask the vector last.
+    XCTAssertEqual(
+      Array(machine.order.suffix(7)),
+      ["w33c", "w330", "w334", "w338", "w2f8", "w50", "w33c"])
+    XCTAssertEqual(machine.r32[0x300 + 3 * 16], 0xe100_0000)
+    XCTAssertEqual(machine.r32[0x300 + 3 * 16 + 4], 0)
+    XCTAssertEqual(machine.r32[0x300 + 3 * 16 + 8], 0x2a)
+    XCTAssertEqual(machine.r32[0x300 + 3 * 16 + 12], 0)
+    // The cause vector is exactly the page-request field, nothing else.
+    XCTAssertEqual(machine.r64[0x2f8, default: 0], 3 << 12)
+    // pie armed with the queue enable preserved and error evidence untouched.
+    XCTAssertEqual(machine.pageControl & 3, 3)
+    XCTAssertFalse(
+      unit.routePageRequestInterrupt(
+        vector: 4, address: 0xe100_0000, data: 0x2b, registers: &registers),
+      "a live route is never replaced underneath its interrupt evidence")
+    XCTAssertEqual(machine.r64[0x2f8, default: 0], 3 << 12)
+
+    XCTAssertFalse(route(vector: 16), "sixteen entries exactly")
+    XCTAssertFalse(
+      route(vector: 0, address: 0xe100_0002),
+      "the message address is 4-byte aligned")
+    XCTAssertFalse(
+      route(vector: 0, address: 1 << 46),
+      "the message address is inside the unit's physical width")
+    XCTAssertFalse(
+      route(change: { $0.cap &= ~(1 << 25) }),
+      "a unit without ATS has no page-request queue to route")
+    XCTAssertFalse(
+      route(change: { $0.cap = ($0.cap & ~(3 << 28)) | 1 << 28 }),
+      "a wire-signaled-only unit never carries this configuration")
+
+    // A both-capable unit selected for wires is not a message-signaling
+    // unit until cold start selects MSI; mutating the model's live control
+    // here is the negative evidence, not a supported transition.
+    var (wireMachine, wireUnit, wireMemory, wireRegisters) = started { $0.cap |= 2 << 28 }
+    _ = wireMemory
+    wireMachine.features = 2
+    XCTAssertFalse(
+      wireUnit.routePageRequestInterrupt(
+        vector: 3, address: 0xe100_0000, data: 0x2a, registers: &wireRegisters))
+
+    // Consumption is exactly-once evidence of the pending bit.
+    XCTAssertFalse(unit.consumePageRequestInterrupt(registers: &registers))
+    machine.r32[0x54] = 1 << 3
+    XCTAssertTrue(unit.consumePageRequestInterrupt(registers: &registers))
+    XCTAssertEqual(machine.r32[0x54, default: 0], 0, "the write of one cleared the bit")
+    XCTAssertFalse(unit.consumePageRequestInterrupt(registers: &registers),
+      "the same notification is never consumed twice")
+    machine.r32[0x54] = 1 << 3
+    var noAtsMachine = Machine()
+    noAtsMachine.cap &= ~(1 << 25)
+    var nm = Memory(m: noAtsMachine)
+    var nr = Registers(m: noAtsMachine)
+    let noAtsUnit = RiscvIommuUnit(registerBytes: 0x1000, deviceBits: 16, registers: &nr, memory: &nm)!
+    noAtsMachine.r32[0x54] = 1 << 3
+    XCTAssertFalse(noAtsUnit.consumePageRequestInterrupt(registers: &nr),
+      "a nonexistent queue has no interrupt notification to consume")
+  }
+
 }

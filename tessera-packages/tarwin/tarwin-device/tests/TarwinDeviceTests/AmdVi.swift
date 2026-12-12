@@ -440,6 +440,10 @@ final class AmdViTests: XCTestCase {
     XCTAssertTrue(
       domain.drainDetached(iova: 0x7000, frame: 0x8000_0000, unit: unit, memory: &memory, registers: &registers))
     XCTAssertNil(m.reach(9, 0x7000, write: false))
+    XCTAssertFalse(
+      domain.mapPage(iova: 0x7000, frame: 0x8000_2000, access: .both, memory: &memory),
+      "the unit drain alone leaves the slot quarantined")
+    XCTAssertTrue(domain.releaseDetached(iova: 0x7000, frame: 0x8000_0000, memory: &memory))
     XCTAssertTrue(domain.mapPage(iova: 0x7000, frame: 0x8000_2000, access: .both, memory: &memory))
     XCTAssertEqual(m.reach(9, 0x7000, write: false), 0x8000_2000)
     XCTAssertTrue(
@@ -486,6 +490,22 @@ final class AmdViTests: XCTestCase {
     var (_, plain, plainMemory, _) = started(ats: false)
     let plainDomain = AmdViDomain(id: 1, memory: &plainMemory)!
     XCTAssertTrue(refused(plainDomain.bind(device: 1, ats: true, unit: plain, memory: &plainMemory)))
+  }
+
+  func testCommandBatchCrossesTheEndOfTheCircularRing() {
+    var (m, unit, memory, registers) = started()
+    // A drained ring may have its tail at the final entry. The command batch
+    // occupies that entry and then wraps; refusing here would wedge every
+    // later invalidation even though the ring is empty.
+    m.reg[0x2000] = 4080
+    m.reg[0x2008] = 4080
+    m.deviceCache[UInt64(5) << 48 | 0x14] = 1
+    XCTAssertTrue(
+      unit.invalidateDeviceCache(
+        device: 5, address: 0x14000, span: 0, registers: &registers, memory: &memory))
+    XCTAssertNil(m.deviceCache[UInt64(5) << 48 | 0x14])
+    XCTAssertEqual(m.reg[0x2008, default: 0], 16)
+    XCTAssertEqual(m.reg[0x2000, default: 0], 16)
   }
 
   func testDeviceCacheInvalidationCoversExactlyTheSpan() {
@@ -618,8 +638,10 @@ final class AmdViTests: XCTestCase {
     XCTAssertTrue(
       domain.drainDetached(iova: 0x2000, frame: 0x5000_1000, unit: unit, memory: &memory, registers: &registers))
     XCTAssertNil(m.reach(3, 0x2000, write: false))
+    XCTAssertTrue(domain.releaseDetached(iova: 0x2000, frame: 0x5000_1000, memory: &memory))
     XCTAssertTrue(
       domain.drainDetached(iova: 0x1000, frame: 0x5000_0000, unit: unit, memory: &memory, registers: &registers))
+    XCTAssertTrue(domain.releaseDetached(iova: 0x1000, frame: 0x5000_0000, memory: &memory))
     XCTAssertTrue(
       binding.retire(deviceStoppedAndDrained: true, unit: unit, memory: &memory, registers: &registers))
   }
@@ -720,6 +742,8 @@ final class AmdViTests: XCTestCase {
     XCTAssertTrue(
       domain.drainDetached(iova: 0x4000, frame: 0x9000_0000, unit: unit, memory: &memory, registers: &registers))
     XCTAssertNil(m.reach(0x0310, 0x4000, write: false))
+    XCTAssertFalse(map(0x4000, 0x9000_4000, .both), "the unit drain alone leaves the slot quarantined")
+    XCTAssertTrue(domain.releaseDetached(iova: 0x4000, frame: 0x9000_0000, memory: &memory))
     XCTAssertTrue(map(0x4000, 0x9000_4000, .both))
     XCTAssertEqual(m.reach(0x0310, 0x4000, write: true), 0x9000_4000)
     for retiring in [0, 1, 2] {
@@ -938,6 +962,7 @@ final class AmdViTests: XCTestCase {
         XCTAssertTrue(domain.detach(iova: iova, frame: frame, memory: &memory))
         XCTAssertTrue(
           domain.drainDetached(iova: iova, frame: frame, unit: unit, memory: &memory, registers: &registers))
+        XCTAssertTrue(domain.releaseDetached(iova: iova, frame: frame, memory: &memory))
       }
       return Self.nanoseconds() - start
     }
@@ -979,6 +1004,7 @@ final class AmdViTests: XCTestCase {
         XCTAssertTrue(domain.detach(iova: iova, frame: frame, memory: &memory))
         XCTAssertTrue(
           domain.drainDetached(iova: iova, frame: frame, unit: unit, memory: &memory, registers: &registers))
+        XCTAssertTrue(domain.releaseDetached(iova: iova, frame: frame, memory: &memory))
       }
       return Self.nanoseconds() - start
     }

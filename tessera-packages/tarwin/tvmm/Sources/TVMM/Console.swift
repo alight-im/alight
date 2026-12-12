@@ -10,7 +10,9 @@ public struct VirtioConsole {
     let backend = ConsoleBackend(host)
     guard
       let function = VirtioPCIFunction(
-        device: 3, classCode: 0x078000, features: 1 << 32, queues: [queueSize, queueSize],
+        device: 3, classCode: 0x078000,
+        features: (1 << 32) | VirtioPCITransportFeature.indirectAndEventIndex,
+        queues: [queueSize, queueSize],
         vectors: vectors, configLength: 0, backend: backend)
     else { return nil }
     self.backend = backend
@@ -121,7 +123,12 @@ private final class ConsoleBackend: VirtioPCIBackend {
     else { return false }
     var delivered = true
     let r = pump.notify(
-      layout, in: ram, eventIndex: false, memory: host,
+      layout, in: ram,
+      eventIndex: (function.common.transport.accepted
+        & VirtioPCITransportFeature.eventIndex) != 0,
+      indirectDescriptors: (function.common.transport.accepted
+        & VirtioPCITransportFeature.indirectDescriptors) != 0,
+      memory: host,
       attempt: { segments in
         var produced: [UInt8]?
         let transfer = VirtioConsole.transfer(

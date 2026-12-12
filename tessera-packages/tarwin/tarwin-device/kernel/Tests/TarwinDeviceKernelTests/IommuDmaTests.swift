@@ -116,8 +116,13 @@ final class IommuDmaTests: XCTestCase {
     XCTAssertEqual(made.status, 0)
     // The device does not answer the invalidation of its translation cache.
     iommu.model.deviceAnswers = false
+    let commandsBefore = iommu.model.order.count
     driver.close(made.first)
     host.settleAll()
+    let commands = iommu.model.order[commandsBefore...].filter { $0.hasPrefix("c") }
+    XCTAssertEqual(
+      Array(commands.prefix(3)), ["c1", "c2", "c4"],
+      "the unit drain and its fence complete before the device cache is invalidated")
     XCTAssertEqual(host.board.pins.count, 1, "unpinned under a device that may hold the translation")
     XCTAssertEqual(host.devices.pointee.pendingCount, 1)
     iommu.model.deviceAnswers = true
@@ -316,6 +321,12 @@ final class IommuDmaTests: XCTestCase {
           iommu.domains.drained(group: group, epoch: epoch, base: 0x1000, bytes: 4096, unit: &unit))
         XCTAssertTrue(
           iommu.domains.invalidatePages(
+            group: group, epoch: epoch, base: 0x1000, bytes: 4096, unit: &unit))
+        XCTAssertFalse(
+          iommu.domains.drained(group: group, epoch: epoch, base: 0x1000, bytes: 4096, unit: &unit),
+          "the unit drain alone leaves the marker while device caches owe")
+        XCTAssertTrue(
+          iommu.domains.invalidateDeviceCaches(
             group: group, epoch: epoch, base: 0x1000, bytes: 4096, unit: &unit))
         XCTAssertTrue(
           iommu.domains.drained(group: group, epoch: epoch, base: 0x1000, bytes: 4096, unit: &unit))

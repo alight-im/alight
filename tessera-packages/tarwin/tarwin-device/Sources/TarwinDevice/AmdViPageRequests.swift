@@ -117,6 +117,22 @@ extension AmdViCommand {
 }
 
 extension AmdViUnit {
+  /// The exact visibility state of one non-idempotent page-group response.
+  /// Unlike invalidation commands, a visible response must never be written
+  /// a second time merely because its completion wait timed out.
+  enum PageResponseSubmission: Equatable {
+    /// The response and its completion wait completed definitely.
+    case complete
+    /// The response never entered the hardware-visible command ring, so the
+    /// same response can be submitted again without duplication.
+    case notVisible
+    /// The response entered the hardware-visible ring but its completion is
+    /// uncertain. Only completion in the same command-ring recovery epoch may
+    /// be polled; a reset makes execution permanently unknowable rather than
+    /// proof or permission to duplicate.
+    case uncertain(recoveryEpoch: UInt64)
+  }
+
   private func requestOffset(_ value: UInt64) -> UInt64? {
     value != .max && value & 15 == 0 && value < Self.requestBytes ? value : nil
   }
@@ -225,10 +241,12 @@ extension AmdViUnit {
   /// Fail one consumed malformed or unserviceable request with its exact
   /// architectural identity. Unsupported record types are not answerable:
   /// their bit positions are not a proven page-request group, so answering
-  /// them would invent device evidence. true means the command completed;
-  /// false is either a definite refusal of unanswerable evidence or uncertain
-  /// command completion, distinguished only by the caller retaining the exact
-  /// poll record it already owns.
+  /// them would invent device evidence. true means the command completed.
+  /// For answerable evidence, this stateless compatibility primitive has
+  /// discarded the visibility distinction when it returns false; the caller
+  /// must therefore treat the response as potentially visible and must not
+  /// write another response for the same identity. Production retirement
+  /// uses `AmdViPageRequestService`, which retains that distinction.
   public func failPageRequest<R: AmdViRegisters & ~Copyable, M: AmdViMemory & ~Copyable>(
     _ request: AmdViInvalidPageRequest, registers r: inout R, memory: inout M
   ) -> Bool {
@@ -238,29 +256,64 @@ extension AmdViUnit {
       registers: &r, memory: &memory)
   }
 
+  /// Submit one response while preserving whether it crossed the command-
+  /// ring visibility boundary. Internal because ownership of `.uncertain`
+  /// state is part of the serialized page-request service; a stateless caller
+  /// cannot safely distinguish a retryable pre-visible refusal from a visible
+  /// command whose completion merely timed out.
+  func submitPageRequestResponse<R: AmdViRegisters & ~Copyable, M: AmdViMemory & ~Copyable>(
+    device: UInt16, pasid: UInt32, tag: UInt16, status: AmdViPageResponseStatus,
+    registers r: inout R, memory: inout M
+  ) -> PageResponseSubmission {
+    guard servicesPageRequests, valid(device), pasid < 1 << 20,
+      tag <= 0x1ff, pasid != 0 || status == .failure,
+      status != .success || pasid >> min(pasidBits, 20) == 0
+    else { return .notVisible }
+    // This read happens before any part of the response is written, so its
+    // failure is a definite pre-visible refusal rather than uncertainty.
+    guard let recoveryEpoch = memory.word(completion + 16) else { return .notVisible }
+    switch executeDetailed(
+      .completePageRequest(device: device, pasid: pasid, tag: tag, status: status), nil,
+      registers: &r, memory: &memory)
+    {
+    case .complete: return .complete
+    case .notVisible: return .notVisible
+    case .uncertain: return .uncertain(recoveryEpoch: recoveryEpoch)
+    }
+  }
+
+  /// Poll completion of the already visible response whose serialized owner
+  /// is waiting on the command ring. The shared generation word remains
+  /// sufficient proof because no later batch can enter the ring until this
+  /// response's wait has been observed; commands before that wait complete in
+  /// ring order. A newer batch can delay the proof by replacing the expected
+  /// generation, never create it for this response. Polling writes no second
+  /// response.
+  func settlePageRequestResponse<R: AmdViRegisters & ~Copyable, M: AmdViMemory & ~Copyable>(
+    recoveryEpoch: UInt64, registers r: inout R, memory: inout M
+  ) -> Bool {
+    guard memory.word(completion + 16) == recoveryEpoch else { return false }
+    return settled(&r, &memory) != nil
+  }
+
   /// Answer one consumed page-request group. `status` must reflect the whole
   /// servicing decision the composition made for the group; this primitive
   /// deliberately does not infer success from a page fault handler's local
   /// outcome. PASID zero is admitted only for `.failure`: it is never a
   /// serviceable shared-address binding, but a malformed or unbound request
   /// that named zero still receives its exact architectural answer rather
-  /// than leaving the device waiting. false is uncertain because the command
-  /// may still execute, so the same response is retried under the unit lock
-  /// rather than inventing a different tag or PASID.
+  /// than leaving the device waiting.
+  ///
+  /// This compatibility primitive reports only definite completion. A false
+  /// answer can be uncertain after the command became visible, so production
+  /// retirement uses `AmdViPageRequestService`, whose state machine polls a
+  /// visible response instead of duplicating it.
   public func completePageRequest<R: AmdViRegisters & ~Copyable, M: AmdViMemory & ~Copyable>(
     device: UInt16, pasid: UInt32, tag: UInt16, status: AmdViPageResponseStatus,
     registers r: inout R, memory: inout M
   ) -> Bool {
-    // The response command carries PCIe/AMD's architected twenty PASID bits
-    // regardless of how many of them this unit trusts for translation. A
-    // malformed request just beyond the trusted width still needs its exact
-    // failure answer; success remains confined to the translation width.
-    guard servicesPageRequests, valid(device), pasid < 1 << 20,
-      tag <= 0x1ff, pasid != 0 || status == .failure,
-      status != .success || pasid >> min(pasidBits, 20) == 0
-    else { return false }
-    return execute(
-      .completePageRequest(device: device, pasid: pasid, tag: tag, status: status), nil,
-      registers: &r, memory: &memory)
+    submitPageRequestResponse(
+      device: device, pasid: pasid, tag: tag, status: status,
+      registers: &r, memory: &memory) == .complete
   }
 }

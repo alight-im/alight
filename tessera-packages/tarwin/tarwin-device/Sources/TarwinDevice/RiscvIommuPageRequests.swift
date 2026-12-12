@@ -106,6 +106,92 @@ public enum RiscvIommuPageRequestPoll: Equatable, Sendable {
 }
 
 extension RiscvIommuUnit {
+  /// Route the page-request queue's interrupt to one MSI. The composition
+  /// names the vector, the 4-byte-aligned message address inside the
+  /// unit's physical width and the message data its interrupt controller
+  /// expects; the kernel programs exactly the architectural sequence:
+  /// mask the table entry, replace address and data and prove all three
+  /// read back, assign the page-request cause to the vector and prove that
+  /// WARL field read back, arm the queue's interrupt enable, and only then
+  /// unmask the vector. The queue must already be running and not yet
+  /// interrupt-enabled: changing a live route would make the old and new
+  /// messages indistinguishable evidence. Wire-signaled-only units, and a
+  /// unit currently selected for wire signaling, never carry this
+  /// configuration. Returns false on any malformed or refused evidence with
+  /// no message made visible.
+  public func routePageRequestInterrupt<R: RiscvIommuRegisters & ~Copyable>(
+    vector: UInt32, address: UInt64, data: UInt32, registers r: inout R
+  ) -> Bool {
+    // One of sixteen table entries; the message address is exactly the
+    // architectural 4-aligned shape inside the unit's physical width. The
+    // unit must have a live page-request queue and be selected for message
+    // signaling (fctl.WSI clear), not merely be capable of it.
+    guard servicesPageRequests, msiInterrupts, vector < 16, address & 3 == 0,
+      address >> physicalBits == 0, r.read32(Reg.featureControl) & 2 == 0
+    else { return false }
+    let queueControl = r.read32(Reg.pageRequestControl)
+    guard queueControl != .max, queueControl & 1 != 0, queueControl & (1 << 16) != 0,
+      queueControl & (1 << 17) == 0, queueControl & 2 == 0
+    else { return false }
+    let entry = Reg.msiTable + vector * 16
+    let addressLow = UInt32(truncatingIfNeeded: address)
+    let addressHigh = UInt32(truncatingIfNeeded: address >> 32)
+    // Mask first: the architecture permits a vector to be shared, so an
+    // already-live user of the vector never observes a half-replaced message
+    // shape. Address/data are WARL; if the unit cannot carry the exact
+    // message the interrupt controller needs, the entry stays masked and no
+    // cause is assigned.
+    r.write32(entry + 12, 1)
+    r.write32(entry, addressLow)
+    r.write32(entry + 4, addressHigh)
+    r.write32(entry + 8, data)
+    guard r.read32(entry) == addressLow, r.read32(entry + 4) == addressHigh,
+      r.read32(entry + 8) == data, r.read32(entry + 12) & 1 == 1
+    else { return false }
+    let cause = r.read64(Reg.causeVector)
+    guard cause != .max else { return false }
+    let wanted = cause & ~(UInt64(0xf) << 12) | UInt64(vector) << 12
+    r.write64(Reg.causeVector, wanted)
+    let selected = r.read64(Reg.causeVector)
+    guard selected != .max, selected & (UInt64(0xf) << 12) == UInt64(vector) << 12
+    else { return false }
+    // Armed before unmasking: pie joins the already-enabled queue without
+    // touching the error evidence bits, which are write-one-to-clear. A
+    // pending condition cannot produce a message until the vector mask is
+    // cleared in the final step.
+    r.write32(Reg.pageRequestControl, queueControl & 1 | 2)
+    guard r.read32(Reg.pageRequestControl) & 2 != 0 else {
+      // The write may have taken effect even though the proof read failed.
+      // Keep the pre-visible route fail-closed rather than leaving an
+      // interrupt enable behind a vector this routine never unmasked.
+      r.write32(Reg.pageRequestControl, queueControl & 1)
+      return false
+    }
+    r.write32(entry + 12, 0)
+    guard r.read32(entry + 12) & 1 == 0 else {
+      // The architecture makes this mask writable. If the implementation
+      // evidence contradicts that, leave the queue exactly as pollable as it
+      // was rather than with an interrupt enable that can never deliver.
+      r.write32(Reg.pageRequestControl, queueControl & 1)
+      return false
+    }
+    return true
+  }
+
+  /// Consume one page-request interrupt notification: true exactly when
+  /// the pending bit was set, cleared by the architectural write of one.
+  /// The service still polls the ring; the interrupt is only the prompt.
+  public func consumePageRequestInterrupt<R: RiscvIommuRegisters & ~Copyable>(
+    registers r: inout R
+  ) -> Bool {
+    let pending = r.read32(Reg.interruptPending)
+    guard servicesPageRequests, pending != .max, pending & (1 << 3) != 0 else {
+      return false
+    }
+    r.write32(Reg.interruptPending, 1 << 3)
+    return true
+  }
+
   /// Consume one page-request record without blocking. The record is copied
   /// before the head index advances, and the head advance is the
   /// exactly-once consumption boundary. An overflow is not hidden: present

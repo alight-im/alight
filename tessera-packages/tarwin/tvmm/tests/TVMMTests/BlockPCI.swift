@@ -320,6 +320,80 @@ private func writeBytes(_ host: BlockPort, _ at: Int, _ bytes: [UInt8]) {
   #expect(host.pinQueues.isEmpty)
 }
 
+@Test func virtioBlockPciServicesIndirectChainsAndEventIndexInterrupts() throws {
+  let host = BlockPort()
+  let device = try #require(
+    VirtioBlock(queueSize: 4, queues: 1, vectors: 8, backing: blockBacking(), host: host))
+  let base: UInt64 = 0xc000_0000
+  let bridge = try #require(VirtioPCIBridge(aperture: .init(base: base, length: 1 << 20)))
+  try #require(bridge.install(device.function, slot: 0))
+  func put(_ at: UInt64, _ width: Int, _ value: UInt64) -> Bool {
+    bridge.write(address: base + at, width: width, value: value)
+  }
+  try #require(bridge.configWrite(offset: 16, width: 4, value: base))
+  try #require(bridge.configWrite(offset: 4, width: 2, value: 6))
+  try #require(put(20, 1, 1) && put(20, 1, 3))
+  // This driver needs neither device-specific feature, but does use both
+  // split-ring mechanics the transport offers.
+  try #require(put(8, 4, 0) && put(12, 4, (1 << 28) | (1 << 29)))
+  try #require(put(8, 4, 1) && put(12, 4, 1))
+  try #require(put(20, 1, 11))
+  try #require(put(22, 2, 0))
+  try #require(put(32, 8, 0) && put(40, 8, 64) && put(48, 8, 128))
+  try #require(put(28, 2, 1))
+  try #require(put(20, 1, 15))
+  #expect(host.pinQueues == [0])
+
+  func descriptor(
+    _ at: UInt64, address: UInt64, length: UInt64, flags: UInt64, next: UInt64 = 0
+  ) {
+    host.put(at, address, 8)
+    host.put(at + 8, length, 4)
+    host.put(at + 12, flags, 2)
+    host.put(at + 14, next, 2)
+  }
+  writeBytes(host, 1024, requestHeader(0, 0))
+  writeBytes(host, 1536, requestHeader(0, 1))
+  // Each chain is one normal header descriptor followed by one indirect
+  // reference. WRITE on the first reference is ignored as virtio reserves it.
+  descriptor(0, address: 1024, length: 16, flags: 1, next: 1)
+  descriptor(16, address: 512, length: 16, flags: 4 | 2)
+  descriptor(32, address: 1536, length: 16, flags: 1, next: 3)
+  descriptor(48, address: 528, length: 16, flags: 4)
+  descriptor(512, address: 2048, length: 513, flags: 2)
+  descriptor(528, address: 4096, length: 513, flags: 2)
+  host.put(68, 0, 2)
+  host.put(70, 2, 2)
+  host.put(66, 1, 2)
+
+  host.readAnswer = .data(Array(repeating: 0xa5, count: 512))
+  #expect(put(4096, 2, 0))
+  #expect(host.reads.count == 1 && host.reads[0].0 == 0 && host.reads[0].1 == 512)
+  #expect(host.bytes[2048] == 0xa5 && host.bytes[2559] == 0xa5)
+  #expect(host.bytes[2560] == 0)
+  #expect(host.load16Acquire(130) == 1)
+  #expect(vword(host.bytes, 132, 4) == 0 && vword(host.bytes, 136, 4) == 513)
+  #expect(host.load16Acquire(164) == 1)
+  // The driver's initial used-event index is zero, so this first publication
+  // asserts the legacy interrupt line. Reading ISR clears it again.
+  #expect(host.line)
+  #expect(bridge.read(address: base + 64, width: 1) == 1 && !host.line)
+
+  host.readAnswer = .data(Array(repeating: 0x5a, count: 512))
+  host.put(66, 2, 2)
+  host.put(76, 2, 2)
+  #expect(put(4096, 2, 0))
+  #expect(host.reads.count == 2 && host.reads[1].0 == 512 && host.reads[1].1 == 512)
+  #expect(host.bytes[4096] == 0x5a && host.bytes[4607] == 0x5a)
+  #expect(host.bytes[4608] == 0)
+  #expect(host.load16Acquire(130) == 2)
+  #expect(vword(host.bytes, 140, 4) == 2 && vword(host.bytes, 144, 4) == 513)
+  #expect(host.load16Acquire(164) == 2)
+  // used-event two asks the device to stay silent until a completion is
+  // placed at used-ring position two; this one is placed at position one.
+  #expect(!host.line)
+}
+
 @Test func virtioBlockQueueRetriesAWriteWithoutASecondKick() throws {
   let host = BlockPort()
   let device = try #require(

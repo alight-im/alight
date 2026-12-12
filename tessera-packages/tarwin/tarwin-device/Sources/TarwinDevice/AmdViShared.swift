@@ -131,14 +131,24 @@ public struct AmdViSharedDomain: ~Copyable {
   /// A not-present but nonzero leaf quarantines the IOVA across failed
   /// invalidations; mapping requires a zero slot. Device caches are the
   /// caller's separate `invalidateDeviceCache` step (without a PASID)
-  /// before this one.
+  /// after this unit drain and before `releaseDetached`.
   public func drainDetached<M: AmdViMemory & ~Copyable, R: AmdViRegisters & ~Copyable>(
     iova: UInt64, frame: UInt64, unit: AmdViUnit, memory: inout M, registers: inout R
   ) -> Bool {
     guard AmdViUnit.page(frame), let e = leaf(iova, create: false, memory: &memory),
-      memory.word(e) == frame,
-      unit.execute(
-        .guestPage(id, 0, iova, tables: false), nil, registers: &registers, memory: &memory)
+      memory.word(e) == frame
+    else { return false }
+    return unit.execute(
+      .guestPage(id, 0, iova, tables: false), nil, registers: &registers, memory: &memory)
+  }
+  /// Complete a detached page's quarantine after the unit and every offered
+  /// device cache have been drained. The exact frame proof prevents a lost or
+  /// reordered invalidation from becoming an aliased slot.
+  public func releaseDetached<M: AmdViMemory & ~Copyable>(
+    iova: UInt64, frame: UInt64, memory: inout M
+  ) -> Bool {
+    guard AmdViUnit.page(frame), let e = leaf(iova, create: false, memory: &memory),
+      memory.word(e) == frame
     else { return false }
     return memory.publish(e, 0)
   }

@@ -77,7 +77,7 @@ func checkDmaTranslation<T: DmaTranslation>(
   check((reach(device, high, false) == nil) == exactDirections, "read of a device-write page")
 
   // Retirement of one page: out of the tables at detach, quarantined
-  // until the invalidation that also empties the unit's cache, then free.
+  // through the unit and device-cache invalidations, then explicitly freed.
   check(!unit.detach(domain, iova: low, frame: frames.2), "detached under another frame")
   check(unit.detach(domain, iova: low, frame: frames.0), "detach")
   check(unit.leaf(domain, iova: low) == .detached(frames.0), "no quarantine marker")
@@ -86,8 +86,17 @@ func checkDmaTranslation<T: DmaTranslation>(
     "a quarantined page was reused")
   check(!unit.detach(domain, iova: low, frame: frames.0), "detached twice")
   check(unit.drainDetached(domain, iova: low, frame: frames.0), "invalidation")
-  check(unit.leaf(domain, iova: low) == .vacant, "the marker outlived the invalidation")
+  check(
+    unit.leaf(domain, iova: low) == .detached(frames.0),
+    "the unit drain released the slot before device caches drained")
+  check(
+    !unit.mapPage(domain, iova: low, frame: frames.2, access: .both, memoryReadable: true),
+    "a unit-drained page was reused before release")
   check(reach(device, low, false) == nil, "an invalidated page translates")
+  check(!unit.releaseDetached(domain, iova: low, frame: frames.2), "released under another frame")
+  check(unit.releaseDetached(domain, iova: low, frame: frames.0), "release")
+  check(unit.leaf(domain, iova: low) == .vacant, "the marker outlived release")
+  check(!unit.releaseDetached(domain, iova: low, frame: frames.0), "released twice")
   check(!unit.drainDetached(domain, iova: low, frame: frames.0), "invalidated a vacant page")
   check(reach(device, high, true) == frames.1, "retiring one page disturbed another")
   check(

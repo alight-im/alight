@@ -9,8 +9,9 @@
 
 /// Accounting for one bounded drain of an AMD-Vi page-request log. Counts
 /// are exact work performed by this invocation; `responsesPending` means one
-/// or more COMPLETE_PPR_REQUEST commands were submitted but their completion
-/// is uncertain and will be retried before newer answers in later drains.
+/// or more exact COMPLETE_PPR_REQUEST responses have not completed. A
+/// definitely pre-visible response is retried unchanged; a visible one is
+/// polled and is never written a second time.
 public struct AmdViPageRequestServiceBatch: Equatable, Sendable {
   /// Present records consumed exactly once from the hardware ring.
   public var consumedRecords: UInt16 = 0
@@ -34,8 +35,11 @@ public struct AmdViPageRequestServiceBatch: Equatable, Sendable {
   /// The unit or ring itself was not valid serviceable evidence.
   public var invalidLog = false
   /// At least one exact response remains pending because command completion
-  /// was uncertain. The same response is retried; no replacement identity is
-  /// invented.
+  /// was uncertain or pre-visible publication was refused. The same identity
+  /// is retained; no replacement identity or second visible copy is invented.
+  /// Command-ring recovery can make a visible response permanently
+  /// unknowable, in which case its group remains conservatively unresolved
+  /// rather than being falsely completed or answered again.
   public var responsesPending = false
   /// Every group slot is occupied, so one consumed record is being held in
   /// the service rather than being serviced out of ring order. The drain is
@@ -59,14 +63,16 @@ public struct AmdViPageRequestServiceBatch: Equatable, Sendable {
 /// outstanding-request programming so this is overload evidence, not normal
 /// operation.
 ///
-/// The type is noncopyable because ownership of response retry state is part
-/// of the machine: copying it could answer a group twice after uncertain
-/// command completion. The `servicePage` closure is the composition's process
-/// fault service. It must synchronously establish (or prove already
-/// established) the exact requested permissions in the named process and
-/// answer true, or answer false without partial-success evidence. It is
-/// invoked at most once for each consumed page record, in ring order, even
-/// when groups interleave.
+/// The retirement probe is indexed one level above a group, at `(device,
+/// PASID)`, so PASID teardown does not scan group storage. The type is
+/// noncopyable because ownership of pre-visible retry and visible-completion
+/// state is part of the machine: copying it could answer a group twice after
+/// uncertain command completion. The `servicePage` closure is the
+/// composition's process fault service. It must synchronously establish (or
+/// prove already established) the exact requested permissions in the named
+/// process and answer true, or answer false without partial-success evidence.
+/// It is invoked at most once for each consumed page record, in ring order,
+/// even when groups interleave.
 public struct AmdViPageRequestService: ~Copyable {
   private struct Group {
     var device: UInt16 = 0
@@ -74,11 +80,26 @@ public struct AmdViPageRequestService: ~Copyable {
     var tag: UInt16 = 0
     var response: UInt8 = 0
     var answering = false
+    /// The response crossed the command-ring tail visibility boundary but its
+    /// completion is not yet definite. While this is set the exact command is
+    /// polled; writing it again could answer the same group twice.
+    var responseVisible = false
+    /// The command-ring recovery epoch in which the visible response was
+    /// submitted. Meaningful only while `responseVisible` is set; a ring reset
+    /// makes its execution unknowable forever, never completion evidence and
+    /// never permission to submit another copy.
+    var responseRecoveryEpoch: UInt64 = 0
   }
 
   private enum PendingRecord {
     case valid(AmdViPageRequest, lost: Bool)
     case invalid(AmdViInvalidPageRequest, lost: Bool)
+  }
+
+  private struct Identity {
+    var device: UInt16 = 0
+    var pasid: UInt32 = 0
+    var groups: UInt16 = 0
   }
 
   private var groups = InlineArray<512, Group>(repeating: Group())
@@ -87,6 +108,14 @@ public struct AmdViPageRequestService: ~Copyable {
   // key hash in `index`.
   private var occupied = InlineArray<8, UInt64>(repeating: 0)
   private var index = InlineArray<1024, Int32>(repeating: -1)
+  // The retirement probe is keyed one level above a group: device and PASID,
+  // without the group tag. This fixed open-addressed summary counts the group
+  // rows of each such identity, so retirement does not scan the group storage
+  // as it fills with unrelated devices.
+  private var identities = InlineArray<512, Identity>(repeating: Identity())
+  private var identityOccupied = InlineArray<8, UInt64>(repeating: 0)
+  private var identityIndex = InlineArray<1024, Int32>(repeating: -1)
+  private var identityCount = 0
   private var pending: PendingRecord?
   public private(set) var openGroupCount: UInt16 = 0
 
@@ -101,6 +130,97 @@ public struct AmdViPageRequestService: ~Copyable {
   private func hashOf(slot: Int) -> UInt64 {
     let group = groups[slot]
     return keyHash(device: group.device, pasid: group.pasid, tag: group.tag)
+  }
+
+  private func identityHash(device: UInt16, pasid: UInt32) -> UInt64 {
+    // Sixteen requester bits and twenty PASID bits pack into thirty-six bits
+    // without overlap. The tag is deliberately absent: retirement asks whether
+    // any group of this device/PASID remains.
+    mix(UInt64(device) << 20 | UInt64(pasid))
+  }
+
+  private func identityHashOf(slot: Int) -> UInt64 {
+    let identity = identities[slot]
+    return identityHash(device: identity.device, pasid: identity.pasid)
+  }
+
+  private func findIdentitySlot(device: UInt16, pasid: UInt32, hash: UInt64) -> Int? {
+    var at = Int(truncatingIfNeeded: hash) & 1023
+    while true {
+      let entry = identityIndex[at]
+      if entry < 0 { return nil }
+      let candidate = identities[Int(entry)]
+      if candidate.device == device, candidate.pasid == pasid {
+        return Int(entry)
+      }
+      at = (at + 1) & 1023
+    }
+  }
+
+  private mutating func insertIdentityIndex(_ hash: UInt64, slot: Int) {
+    var at = Int(truncatingIfNeeded: hash) & 1023
+    while identityIndex[at] >= 0 { at = (at + 1) & 1023 }
+    identityIndex[at] = Int32(slot)
+  }
+
+  private mutating func removeIdentityIndex(_ hash: UInt64, slot: Int) {
+    var at = Int(truncatingIfNeeded: hash) & 1023
+    while identityIndex[at] != Int32(slot) {
+      if identityIndex[at] < 0 { return }
+      at = (at + 1) & 1023
+    }
+    var hole = at
+    var next = (hole + 1) & 1023
+    while identityIndex[next] >= 0 {
+      let home = Int(truncatingIfNeeded: identityHashOf(slot: Int(identityIndex[next]))) & 1023
+      let stays = hole <= next ? (home > hole && home <= next) : (home > hole || home <= next)
+      if !stays {
+        identityIndex[hole] = identityIndex[next]
+        hole = next
+      }
+      next = (next + 1) & 1023
+    }
+    identityIndex[hole] = -1
+  }
+
+  /// Account one additional group of a device/PASID identity. False is
+  /// impossible when the group-storage invariant holds because there are as
+  /// many identity slots as group slots; returning rather than trapping keeps
+  /// corrupted fixed storage fail-closed.
+  private mutating func noteIdentity(device: UInt16, pasid: UInt32) -> Bool {
+    let hash = identityHash(device: device, pasid: pasid)
+    if let existing = findIdentitySlot(device: device, pasid: pasid, hash: hash) {
+      guard identities[existing].groups < .max else { return false }
+      identities[existing].groups += 1
+      return true
+    }
+    guard identityCount < 512 else { return false }
+    var slot: Int?
+    for word in 0..<8 where identityOccupied[word] != .max {
+      let bit = (~identityOccupied[word]).trailingZeroBitCount
+      let candidate = word * 64 + bit
+      if candidate < 512 { slot = candidate }
+      break
+    }
+    guard let fresh = slot else { return false }
+    identities[fresh] = Identity(device: device, pasid: pasid, groups: 1)
+    identityOccupied[fresh >> 6] |= 1 << UInt64(fresh & 63)
+    identityCount += 1
+    insertIdentityIndex(hash, slot: fresh)
+    return true
+  }
+
+  private mutating func unnoteIdentity(device: UInt16, pasid: UInt32) {
+    let hash = identityHash(device: device, pasid: pasid)
+    guard let slot = findIdentitySlot(device: device, pasid: pasid, hash: hash) else { return }
+    if identities[slot].groups > 1 {
+      identities[slot].groups -= 1
+      return
+    }
+    removeIdentityIndex(hash, slot: slot)
+    identities[slot] = Identity()
+    identityOccupied[slot >> 6] &= ~(1 << UInt64(slot & 63))
+    identityCount -= 1
   }
 
   private func findSlot(device: UInt16, pasid: UInt32, tag: UInt16, hash: UInt64) -> Int? {
@@ -151,7 +271,7 @@ public struct AmdViPageRequestService: ~Copyable {
       if candidate < 512 { slot = candidate }
       break
     }
-    guard let fresh = slot else { return nil }
+    guard let fresh = slot, noteIdentity(device: device, pasid: pasid) else { return nil }
     groups[fresh] = Group(device: device, pasid: pasid, tag: tag)
     occupied[fresh >> 6] |= 1 << UInt64(fresh & 63)
     openGroupCount += 1
@@ -161,6 +281,8 @@ public struct AmdViPageRequestService: ~Copyable {
 
   private mutating func clearOccupied(_ slot: Int) {
     removeIndex(hashOf(slot: slot), slot: slot)
+    let group = groups[slot]
+    unnoteIdentity(device: group.device, pasid: group.pasid)
     groups[slot] = Group()
     occupied[slot >> 6] &= ~(1 << UInt64(slot & 63))
     openGroupCount -= 1
@@ -175,10 +297,11 @@ public struct AmdViPageRequestService: ~Copyable {
     return 0
   }
 
-  /// Submit or retry the exact response owned by a group slot. A definite
-  /// command completion frees the slot. False is uncertainty, not permission
-  /// to drop or rewrite the response: the architectural inputs were validated
-  /// before the state entered answering, so the same command is retried.
+  /// Submit, retry or poll the exact response owned by a group slot. The
+  /// visibility boundary is explicit: a pre-visible response may be submitted
+  /// again because it definitely never entered the ring, while a visible one
+  /// is only polled to completion. Rewriting a visible COMPLETE_PPR_REQUEST
+  /// could answer the same page-request group twice.
   private mutating func submitResponse<R: AmdViRegisters & ~Copyable, M: AmdViMemory & ~Copyable>(
     slot: Int, unit: AmdViUnit, batch: inout AmdViPageRequestServiceBatch,
     registers r: inout R, memory: inout M
@@ -195,13 +318,30 @@ public struct AmdViPageRequestService: ~Copyable {
       batch.responsesPending = true
       return
     }
-    if unit.completePageRequest(
+    if group.responseVisible {
+      if unit.settlePageRequestResponse(
+        recoveryEpoch: group.responseRecoveryEpoch, registers: &r, memory: &memory)
+      {
+        clearOccupied(slot)
+        batch.answeredGroups += 1
+      } else {
+        batch.responsesPending = true
+      }
+      return
+    }
+    switch unit.submitPageRequestResponse(
       device: group.device, pasid: group.pasid, tag: group.tag, status: status,
       registers: &r, memory: &memory)
     {
+    case .complete:
       clearOccupied(slot)
       batch.answeredGroups += 1
-    } else {
+    case .notVisible:
+      batch.responsesPending = true
+    case .uncertain(let recoveryEpoch):
+      group.responseVisible = true
+      group.responseRecoveryEpoch = recoveryEpoch
+      groups[slot] = group
       batch.responsesPending = true
     }
   }
@@ -350,6 +490,27 @@ public struct AmdViPageRequestService: ~Copyable {
     case .invalid(let invalid, _):
       return processInvalid(invalid, unit: unit, batch: &batch, registers: &r, memory: &memory)
     }
+  }
+
+  /// Whether this exact page-request identity still owns software-visible
+  /// work: a consumed record held behind full group storage, a collecting
+  /// group, or a group whose response is still uncertain. Besides the one held
+  /// record, the probe is an indexed lookup in fixed identity storage, never a
+  /// scan of group slots, the hardware ring or an unbounded history. PASID
+  /// retirement uses a true answer as proof that the ring must be drained
+  /// again before the hardware detach sequence; a false answer is exact
+  /// because definite response completion removes the slot.
+  public func unresolvedRequests(device: UInt16, pasid: UInt32) -> Bool {
+    if let pending {
+      switch pending {
+      case .valid(let request, _):
+        if request.device == device, request.pasid == pasid { return true }
+      case .invalid(let invalid, _):
+        if invalid.device == device, invalid.pasid == pasid { return true }
+      }
+    }
+    let hash = identityHash(device: device, pasid: pasid)
+    return findIdentitySlot(device: device, pasid: pasid, hash: hash) != nil
   }
 
   /// Drain the currently visible bounded suffix of the page-request ring.

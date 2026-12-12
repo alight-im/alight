@@ -11,7 +11,9 @@ public struct VirtioRNG {
     let backend = RngBackend(host, quota: min(quota, DeviceIoLimit.bytes))
     guard
       let function = VirtioPCIFunction(
-        device: 4, classCode: 0xff0000, features: 1 << 32, queues: [queueSize],
+        device: 4, classCode: 0xff0000,
+        features: (1 << 32) | VirtioPCITransportFeature.indirectAndEventIndex,
+        queues: [queueSize],
         vectors: vectors, configLength: 0, backend: backend)
     else { return nil }
     self.quota = min(quota, DeviceIoLimit.bytes)
@@ -97,7 +99,12 @@ private final class RngBackend: VirtioPCIBackend {
     guard queue == 0, master, let function, var pump else { return false }
     var delivered = true
     let result = pump.notify(
-      layout, in: ram, eventIndex: false, memory: host,
+      layout, in: ram,
+      eventIndex: (function.common.transport.accepted
+        & VirtioPCITransportFeature.eventIndex) != 0,
+      indirectDescriptors: (function.common.transport.accepted
+        & VirtioPCITransportFeature.indirectDescriptors) != 0,
+      memory: host,
       attempt: { VirtioRNG.transfer(segments: $0, quota: quota, host: host) },
       interrupt: { delivered = function.queueInterrupt(0) })
     self.pump = pump

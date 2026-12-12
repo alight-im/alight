@@ -1,7 +1,8 @@
 /// Kernel-private AMD-Vi structure memory: the device table, command
-/// buffer, event log, completion word and I/O page tables. Every page is
-/// pinned, exclusively owned and zero-filled before allocation returns;
-/// `allocateContiguous` returns that many physically adjacent pages.
+/// buffer, event log, completion page (device completion, software generation
+/// and ring-recovery epoch) and I/O page tables. Every
+/// page is pinned, exclusively owned and zero-filled before allocation
+/// returns; `allocateContiguous` returns that many physically adjacent pages.
 /// publish stores one aligned little-endian word atomically and makes it
 /// visible to the unit before return. word also observes what the unit
 /// itself stored (the completion word and event records).
@@ -343,12 +344,19 @@ public struct AmdViUnit {
     r.write64(Reg.control, control & ~Control.commandBuffer)
     r.write64(Reg.commandHead, 0)
     r.write64(Reg.commandTail, 0)
-    guard memory.publish(completion, expected) else { return }
+    // A command-ring reset can drop or reorder evidence of an already visible
+    // non-idempotent response. Mark a new recovery epoch before making the
+    // ring usable again so completion-generation equality alone can never
+    // prove that such a response executed.
+    guard let epoch = memory.word(completion + 16),
+      memory.publish(completion + 16, epoch &+ 1), memory.publish(completion, expected)
+    else { return }
     r.write64(Reg.control, control | Control.commandBuffer)
   }
   /// Every queued command was fetched and the last completion wait stored
-  /// its value.
-  private func settled<R: AmdViRegisters & ~Copyable, M: AmdViMemory & ~Copyable>(
+  /// its value. Internal so the page-request service can distinguish polling
+  /// an already visible response from writing a second copy of it.
+  func settled<R: AmdViRegisters & ~Copyable, M: AmdViMemory & ~Copyable>(
     _ r: inout R, _ memory: inout M
   ) -> UInt64? {
     while true {
@@ -374,29 +382,56 @@ public struct AmdViUnit {
     tail = (tail + 16) % (Self.slots * 16)
     return true
   }
-  /// Run up to two commands and a completion wait to completion. false is
-  /// uncertain: the commands may still execute later, so every caller
-  /// keeps what it was invalidating quarantined and retries the same
-  /// idempotent batch.
-  func execute<R: AmdViRegisters & ~Copyable, M: AmdViMemory & ~Copyable>(
+  /// How far one command batch reached. This distinction matters for the
+  /// one command that is not idempotent, a page-request response: before
+  /// the tail write the ring cannot contain the response, while after it the
+  /// response may already be hardware-visible and must never be written
+  /// again.
+  enum CommandExecution: Equatable {
+    /// The batch and its completion wait completed definitely.
+    case complete
+    /// The batch never became part of the hardware-visible ring. Retrying it
+    /// cannot duplicate execution.
+    case notVisible
+    /// The tail was published but completion is uncertain. The batch may
+    /// still execute; only its completion may be polled, never a copy.
+    case uncertain
+  }
+
+  /// Run up to two commands and a completion wait to completion, preserving
+  /// the exact visibility boundary. Every failure before the tail write is
+  /// `.notVisible`; only a timeout or unit failure after that write is
+  /// `.uncertain`.
+  func executeDetailed<R: AmdViRegisters & ~Copyable, M: AmdViMemory & ~Copyable>(
     _ first: AmdViCommand, _ second: AmdViCommand?, registers r: inout R, memory: inout M
-  ) -> Bool {
-    // The serialized owner starts from a drained, running buffer.
+  ) -> CommandExecution {
+    // The serialized owner starts from a drained, running buffer. An earlier
+    // uncertain batch may still be visible, but this batch is not.
     guard var tail = settled(&r, &memory), let last = memory.word(completion + 8) else {
-      return false
+      return .notVisible
     }
     // A fresh value each batch: a wait left over from a batch that timed
     // out can never be mistaken for this one's.
     let value = last == .max ? 1 : last + 1
     guard memory.publish(completion + 8, value), put(first, at: &tail, memory: &memory) else {
-      return false
+      return .notVisible
     }
-    if let second { guard put(second, at: &tail, memory: &memory) else { return false } }
+    if let second { guard put(second, at: &tail, memory: &memory) else { return .notVisible } }
     guard put(.wait(storing: value, at: completion), at: &tail, memory: &memory) else {
-      return false
+      return .notVisible
     }
     r.write64(Reg.commandTail, tail)
-    return settled(&r, &memory) != nil
+    return settled(&r, &memory) != nil ? .complete : .uncertain
+  }
+
+  /// Run up to two idempotent commands and a completion wait to completion.
+  /// false is uncertain for an idempotent invalidation batch: the commands
+  /// may still execute later, so every caller keeps what it was invalidating
+  /// quarantined and retries the same batch.
+  func execute<R: AmdViRegisters & ~Copyable, M: AmdViMemory & ~Copyable>(
+    _ first: AmdViCommand, _ second: AmdViCommand?, registers r: inout R, memory: inout M
+  ) -> Bool {
+    executeDetailed(first, second, registers: &r, memory: &memory) == .complete
   }
 
   /// Invalidate a device's address translation cache for 2^span pages at an
@@ -580,14 +615,26 @@ public struct AmdViDomain: ~Copyable {
     return memory.publish(e, frame)
   }
   /// A not-present but nonzero leaf quarantines the IOVA across failed
-  /// invalidations; mapping requires a zero slot. Device caches are the
-  /// caller's separate `invalidateDeviceCache` step before this one.
+  /// invalidations; mapping requires a zero slot. Every offered device
+  /// cache is invalidated after this unit drain and before
+  /// `releaseDetached`; reversing that order lets a device refill its cache
+  /// from the unit's stale entry.
   public func drainDetached<M: AmdViMemory & ~Copyable, R: AmdViRegisters & ~Copyable>(
     iova: UInt64, frame: UInt64, unit: AmdViUnit, memory: inout M, registers: inout R
   ) -> Bool {
     guard AmdViUnit.page(frame), let e = leaf(iova, create: false, memory: &memory),
-      memory.word(e) == frame,
-      unit.execute(.page(id, iova), nil, registers: &registers, memory: &memory)
+      memory.word(e) == frame
+    else { return false }
+    return unit.execute(.page(id, iova), nil, registers: &registers, memory: &memory)
+  }
+  /// Complete a detached page's quarantine after the unit and every offered
+  /// device cache have been drained. The exact frame proof prevents a lost or
+  /// reordered invalidation from becoming an aliased slot.
+  public func releaseDetached<M: AmdViMemory & ~Copyable>(
+    iova: UInt64, frame: UInt64, memory: inout M
+  ) -> Bool {
+    guard AmdViUnit.page(frame), let e = leaf(iova, create: false, memory: &memory),
+      memory.word(e) == frame
     else { return false }
     return memory.publish(e, 0)
   }

@@ -357,6 +357,10 @@ final class Smmuv3Tests: XCTestCase {
     machine.executed = []
     XCTAssertTrue(d.drainDetached(iova: iova, frame: frame, unit: unit, memory: &m, registers: &r))
     XCTAssertEqual(machine.executed, [0x12, 0x46])
+    XCTAssertFalse(
+      d.mapPage(iova: iova, frame: frame + 4096, access: .both, memoryReadable: true, memory: &m),
+      "the unit drain alone leaves the slot quarantined")
+    XCTAssertTrue(d.releaseDetached(iova: iova, frame: frame, memory: &m))
     XCTAssertTrue(
       d.mapPage(iova: iova, frame: frame + 4096, access: .both, memoryReadable: true, memory: &m))
     XCTAssertEqual(machine.reach(3, iova, write: true), frame + 4096)
@@ -1040,6 +1044,7 @@ final class Smmuv3Tests: XCTestCase {
         XCTAssertTrue(d.mapPage(iova: iova, frame: 0x1_0000_0000, access: .both, memoryReadable: true, memory: &m))
         XCTAssertTrue(d.detach(iova: iova, frame: 0x1_0000_0000, memory: &m))
         XCTAssertTrue(d.drainDetached(iova: iova, frame: 0x1_0000_0000, unit: unit, memory: &m, registers: &r))
+        XCTAssertTrue(d.releaseDetached(iova: iova, frame: 0x1_0000_0000, memory: &m))
       }
       let e = clock.now - start
       return UInt64(e.components.seconds) * 1_000_000_000 + UInt64(e.components.attoseconds / 1_000_000_000)

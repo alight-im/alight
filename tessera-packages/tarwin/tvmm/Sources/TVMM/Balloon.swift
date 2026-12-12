@@ -79,7 +79,8 @@ public struct VirtioBalloon {
   public init?(queueSize: UInt16, vectors: UInt16, host: any BalloonHost) {
     let backend = BalloonBackend(host)
     // MUST_TELL_HOST, DEFLATE_ON_OOM and PAGE_REPORTING with VERSION_1.
-    let features: UInt64 = (1 << 32) | (1 << 0) | (1 << 2) | (1 << 5)
+    let features: UInt64 = (1 << 32) | VirtioPCITransportFeature.indirectAndEventIndex
+      | (1 << 0) | (1 << 2) | (1 << 5)
     guard
       let function = VirtioPCIFunction(
         device: 5, classCode: 0x058000, features: features,
@@ -254,7 +255,12 @@ private final class BalloonBackend: VirtioPCIBackend {
     var delivered = true
     let balloonQueue: BalloonQueue? = queue == 0 ? .inflate : queue == 1 ? .deflate : nil
     let result = pump.notify(
-      layout, in: ram, eventIndex: false, memory: host,
+      layout, in: ram,
+      eventIndex: (function.common.transport.accepted
+        & VirtioPCITransportFeature.eventIndex) != 0,
+      indirectDescriptors: (function.common.transport.accepted
+        & VirtioPCITransportFeature.indirectDescriptors) != 0,
+      memory: host,
       attempt: { segments in
         if let balloonQueue {
           var gathered: [UInt8]?

@@ -28,7 +28,9 @@ public struct VirtioGPU {
         limit: memoryLimit, maxImages: maxImages, outputs: outputs))
     guard
       let function = VirtioPCIFunction(
-        device: 16, classCode: 0x038000, features: (1 << 32) | (edid ? 1 << 1 : 0),
+        device: 16, classCode: 0x038000,
+        features: (1 << 32) | VirtioPCITransportFeature.indirectAndEventIndex
+          | (edid ? 1 << 1 : 0),
         queues: [queueSize, queueSize], vectors: vectors, configLength: 16,
         backend: backend)
     else { return nil }
@@ -224,7 +226,12 @@ private final class GpuBackend: VirtioPCIBackend {
     else { return false }
     var delivered = true
     let result = pump.notify(
-      layout, in: ram, eventIndex: false, memory: host,
+      layout, in: ram,
+      eventIndex: (function.common.transport.accepted
+        & VirtioPCITransportFeature.eventIndex) != 0,
+      indirectDescriptors: (function.common.transport.accepted
+        & VirtioPCITransportFeature.indirectDescriptors) != 0,
+      memory: host,
       attempt: {
         VirtioGPU.transfer(
           queue: queue, segments: $0, controller: &controller, ram: ram,

@@ -15,11 +15,13 @@ extension QueuePump {
   // validated payload ranges independently and returns only after completion.
   public mutating func notify(
     _ layout: SplitQueueLayout, in ram: GuestAperture, eventIndex: Bool,
+    indirectDescriptors: Bool = false,
     memory: some PinnedQueueMemory, transfer: ([Segment]) -> UInt64?,
     interrupt: () -> Void
   ) -> PumpResult {
     notify(
-      layout, in: ram, eventIndex: eventIndex, memory: memory,
+      layout, in: ram, eventIndex: eventIndex, indirectDescriptors: indirectDescriptors,
+      memory: memory,
       attempt: { transfer($0).map(QueueTransfer.complete) ?? .invalid }, interrupt: interrupt)
   }
 
@@ -27,6 +29,7 @@ extension QueuePump {
   // The caller rearms host readiness and retries; a second guest kick is not required.
   public mutating func notify(
     _ layout: SplitQueueLayout, in ram: GuestAperture, eventIndex: Bool,
+    indirectDescriptors: Bool = false,
     memory: some PinnedQueueMemory, attempt: ([Segment]) -> QueueTransfer,
     interrupt: () -> Void
   ) -> PumpResult {
@@ -40,7 +43,11 @@ extension QueuePump {
         { UInt64(memory.load16Acquire(layout.driver + 2)) },
         { UInt64(memory.load16Acquire(layout.driver + 4 + $0 * 2)) },
         { head in
-          descriptorChain(n, head, ram) {
+          descriptorChain(
+            n, head, ram,
+            indirectAllowed: indirectDescriptors,
+            readIndirect: { memory.read($0, count: $1) }
+          ) {
             memory.read(layout.descriptor + UInt64($0 * 16), count: 16)
           }
         },
@@ -68,11 +75,14 @@ extension QueuePump {
         : memory.load16Acquire(layout.driver) & 1 == 0
       if notify { interrupt() }
     }
-    guard final != .broken && final != .waiting else { return final }
     if eventIndex {
+      // Even when a later chain is waiting or malformed, earlier chains this
+      // kick consumed have advanced the index the driver compares with its
+      // notification threshold.
       memory.store16Release(layout.device + 4 + UInt64(layout.size) * 8, UInt16(nextAvail))
       memory.beforeNotificationCheck()
     }
+    guard final != .broken && final != .waiting else { return final }
     // The caller schedules a continuation without waiting for another kick.
     return UInt64(memory.load16Acquire(layout.driver + 2)) != nextAvail ? .reschedule : final
   }
@@ -94,10 +104,11 @@ extension QueuePump {
 
   /// The chain `ahead` places past the next one to take, not taken.
   mutating func peek(
-    _ layout: SplitQueueLayout, in ram: GuestAperture, memory: some PinnedQueueMemory, ahead: Int
+    _ layout: SplitQueueLayout, in ram: GuestAperture, memory: some PinnedQueueMemory,
+    eventIndex: Bool = false, indirectDescriptors: Bool = false, ahead: Int
   ) -> PeekedChain {
     if broken { return .broken }
-    guard layout.enabled, slots == Int(layout.size), layout.valid(in: ram, eventIndex: false),
+    guard layout.enabled, slots == Int(layout.size), layout.valid(in: ram, eventIndex: eventIndex),
       slots >= 1, slots <= 32768, slots & (slots - 1) == 0
     else {
       broken = true
@@ -117,7 +128,11 @@ extension QueuePump {
       return .broken
     }
     let count = slots
-    let decoded = descriptorChain(count, Int(head), ram) {
+    let decoded = descriptorChain(
+      count, Int(head), ram,
+      indirectAllowed: indirectDescriptors,
+      readIndirect: { memory.read($0, count: $1) }
+    ) {
       memory.read(layout.descriptor + UInt64($0 * 16), count: 16)
     }
     guard case .success(let segments) = decoded else {
@@ -131,6 +146,7 @@ extension QueuePump {
   /// as used with the lengths given, and publish them together.
   mutating func complete(
     _ layout: SplitQueueLayout, memory: some PinnedQueueMemory,
+    eventIndex: Bool = false,
     chains: [(head: UInt64, used: UInt64)]
   ) {
     for (index, chain) in chains.enumerated() {
@@ -141,14 +157,23 @@ extension QueuePump {
     nextUsed = (nextUsed + UInt64(chains.count)) & 65535
     nextAvail = (nextAvail + UInt64(chains.count)) & 65535
     memory.store16Release(layout.device + 2, UInt16(nextUsed))
+    if eventIndex {
+      memory.store16Release(layout.device + 4 + UInt64(layout.size) * 8, UInt16(nextAvail))
+    }
   }
 
   /// Whether the driver is to be told of what was used since `previous`.
   func wantsInterrupt(
-    _ layout: SplitQueueLayout, memory: some PinnedQueueMemory, since previous: UInt64
+    _ layout: SplitQueueLayout, memory: some PinnedQueueMemory,
+    eventIndex: Bool = false, since previous: UInt64
   ) -> Bool {
     guard nextUsed != previous else { return false }
     memory.beforeNotificationCheck()
+    if eventIndex {
+      return needEvent(
+        UInt64(memory.load16Acquire(layout.driver + 4 + UInt64(layout.size) * 2)), nextUsed,
+        previous)
+    }
     return memory.load16Acquire(layout.driver) & 1 == 0
   }
 }

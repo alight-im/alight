@@ -274,7 +274,9 @@ public struct VirtioFS {
     sizes[0] = queueSize
     guard
       let function = VirtioPCIFunction(
-        device: 26, classCode: 0xff0000, features: 1 << 32, queues: sizes,
+        device: 26, classCode: 0xff0000,
+        features: (1 << 32) | VirtioPCITransportFeature.indirectAndEventIndex,
+        queues: sizes,
         vectors: vectors, configLength: 40, backend: backend, sharedMemory: shared)
     else { return nil }
     self.backend = backend
@@ -737,7 +739,12 @@ private final class FileSystemBackend: VirtioPCIBackend {
     guard supported(queue), master, let function, var pump = pumps[queue] else { return false }
     var delivered = true
     let result = pump.notify(
-      layout, in: ram, eventIndex: false, memory: host,
+      layout, in: ram,
+      eventIndex: (function.common.transport.accepted
+        & VirtioPCITransportFeature.eventIndex) != 0,
+      indirectDescriptors: (function.common.transport.accepted
+        & VirtioPCITransportFeature.indirectDescriptors) != 0,
+      memory: host,
       attempt: { segments in
         var gathered: [UInt8]?
         let transfer = VirtioFS.transfer(

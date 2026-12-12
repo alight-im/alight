@@ -2004,7 +2004,7 @@ private struct DomainTeardown<
 @unsafe
 public struct KernelHotplugTeardown<
   P: GroupTeardown & ~Copyable, D: DeviceDmaHardware, B: DeviceDoorbellHardware
->: GroupTeardown {
+>: GroupTeardown, ~Copyable {
   private let space: UnsafePointer<KernelDeviceSpace>
   public var inner: P
   private let dma: UnsafeMutablePointer<D>
@@ -2015,11 +2015,11 @@ public struct KernelHotplugTeardown<
   // Invariant: The caller's promise above, taken once.
   @_semantics("tarwin.context.any")
   public init(
-    space: UnsafePointer<KernelDeviceSpace>, inner: P,
+    space: UnsafePointer<KernelDeviceSpace>, inner: consuming P,
     dma: UnsafeMutablePointer<D>, doorbells: UnsafeMutablePointer<B>
   ) {
     unsafe self.space = space
-    self.inner = inner
+    self.inner = consume inner
     unsafe self.dma = dma
     unsafe self.doorbells = doorbells
   }

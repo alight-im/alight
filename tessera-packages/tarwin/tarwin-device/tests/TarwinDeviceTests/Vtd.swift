@@ -110,6 +110,8 @@ final class VtdTests: XCTestCase {
     XCTAssertFalse(d.drainDetached(iova: i, frame: p, unit: u, memory: &m, registers: &r))
     r.refused = false
     XCTAssertTrue(d.drainDetached(iova: i, frame: p, unit: u, memory: &m, registers: &r))
+    XCTAssertFalse(d.mapPage(iova: i, frame: p + 4096, access: .deviceWrite, memory: &m))
+    XCTAssertTrue(d.releaseDetached(iova: i, frame: p, memory: &m))
     XCTAssertTrue(d.mapPage(iova: i, frame: p + 4096, access: .deviceWrite, memory: &m))
     XCTAssertTrue(m.values.values.contains((p + 4096) | 2))
   }

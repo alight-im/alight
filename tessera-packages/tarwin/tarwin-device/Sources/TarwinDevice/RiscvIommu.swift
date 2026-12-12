@@ -46,12 +46,32 @@ struct RiscvIommuCommand {
     if span >= 52 {
       payload = 0x7fff_ffff_ffff_f000 | 1 << 11
     } else if span > 0 {
-      payload |= ((UInt64(1) << (11 + span)) - 1) & ~UInt64(4095) | 1 << 11
+      payload |= ((UInt64(1) << (12 + span)) - 1) & ~UInt64(4095) | 1 << 11
     }
     var low: UInt64 = 4 | UInt64(id & 0xffff) << 40 | UInt64(id >> 16) << 56
     if id >> 16 != 0 { low |= 1 << 33 }
     if let process { low |= UInt64(process) << 12 | 1 << 32 }
     return RiscvIommuCommand(low: low, high: payload)
+  }
+  /// Every cached first-stage translation associated with one virtual
+  /// machine, IOTINVAL.VMA with the GV operand and neither address nor
+  /// process operands. Even when the installed first stage is Bare, the
+  /// architectural device-context change sequence invalidates these entries
+  /// before the second-stage entries because an implementation may cache
+  /// combined translations rather than the two stages separately.
+  static func guestFirstStageTranslations(_ machine: UInt32) -> RiscvIommuCommand {
+    RiscvIommuCommand(low: 1 | 1 << 33 | UInt64(machine) << 44, high: 0)
+  }
+  /// Every cached second-stage (guest) translation of one virtual machine,
+  /// IOTINVAL.GVMA with the GV operand and no address operand.
+  static func guestTranslations(_ machine: UInt32) -> RiscvIommuCommand {
+    RiscvIommuCommand(low: 1 | 1 << 7 | 1 << 33 | UInt64(machine) << 44, high: 0)
+  }
+  /// The cached second-stage translation of one guest-physical page of one
+  /// virtual machine, IOTINVAL.GVMA with the GV and AV operands.
+  static func guestAddress(_ machine: UInt32, _ address: UInt64) -> RiscvIommuCommand {
+    RiscvIommuCommand(
+      low: 1 | 1 << 7 | 1 << 10 | 1 << 33 | UInt64(machine) << 44, high: (address >> 12) << 10)
   }
   /// The exact ATS.PRGR command for one page-request group. The payload's
   /// upper sixteen bits are architecturally zero in the command; the unit,
@@ -101,6 +121,14 @@ public enum RiscvIommuFaultPoll: Equatable, Sendable {
 public struct RiscvIommuUnit {
   public let deviceBits: UInt8, processBits: UInt8, physicalBits: UInt8
   public let sv48: Bool, sv57: Bool, ats: Bool
+  /// Second-stage translation schemes for guests (capabilities bits 16...19)
+  /// and whether ATS translation completions may carry guest-physical
+  /// addresses (bit 26), the containment ATS of an assigned device needs.
+  public let sv32x4: Bool, sv39x4: Bool, sv48x4: Bool, sv57x4: Bool, t2gpa: Bool
+  /// The unit can signal its queue interrupts as message writes the kernel
+  /// routes (capabilities IGS of MSI or both); wire-signaled-only units
+  /// leave interrupt routing to the platform's composition evidence.
+  public let msiInterrupts: Bool
   let extended: Bool, guests: Bool
   let processModes: UInt8
   let directory: UInt64, levels: UInt8
@@ -108,13 +136,16 @@ public struct RiscvIommuUnit {
   static let commandSlots: UInt32 = 256, faultSlots: UInt32 = 128
   static let pageRequestSlots: UInt32 = 256
   enum Reg {
-    static let capabilities: UInt32 = 0x00, features: UInt32 = 0x08, directory: UInt32 = 0x10
+    static let capabilities: UInt32 = 0x00, featureControl: UInt32 = 0x08, directory: UInt32 = 0x10
     static let commandBase: UInt32 = 0x18, commandHead: UInt32 = 0x20, commandTail: UInt32 = 0x24
     static let faultBase: UInt32 = 0x28, faultHead: UInt32 = 0x30, faultTail: UInt32 = 0x34
     static let pageRequestBase: UInt32 = 0x38, pageRequestHead: UInt32 = 0x40
     static let pageRequestTail: UInt32 = 0x44
     static let commandControl: UInt32 = 0x48, faultControl: UInt32 = 0x4c, pageRequestControl: UInt32 = 0x50
-    static let extent: UInt32 = 0x300
+    static let interruptPending: UInt32 = 0x54, causeVector: UInt32 = 0x2f8, msiTable: UInt32 = 0x300
+    // The architectural register file continues through the sixteen-entry
+    // MSI configuration table at 0x300...0x3ff.
+    static let extent: UInt32 = 0x400
   }
   static let commandErrors: UInt32 = 1 << 8 | 1 << 9 | 1 << 10
 
@@ -125,11 +156,17 @@ public struct RiscvIommuUnit {
   ) {
     guard registerBytes >= Reg.extent, deviceBits > 0, deviceBits <= 24 else { return nil }
     let cap = r.read64(Reg.capabilities)
-    let features = r.read32(Reg.features)
-    guard cap != .max, features != .max else { return nil }
+    let control = r.read32(Reg.featureControl)
+    guard cap != .max, control != .max else { return nil }
     let physical = UInt8((cap >> 32) & 63)
-    // Version 1, Sv39 first stage, little-endian structures.
-    guard cap & 0xf0 == 0x10, cap & (1 << 9) != 0, features & 1 == 0, (32...56).contains(physical)
+    let interruptGeneration = UInt8((cap >> 28) & 3)
+    // Version 1 and Sv39 first stage are mandatory for this composition.
+    // A big-endian-only unit can never carry the little-endian structures
+    // the kernel publishes; one configurable endianness is selected during
+    // cold start while the unit is still off. Interrupt generation value 3
+    // is architectural reserved evidence, not a MSI-capable unit.
+    guard cap & 0xf0 == 0x10, cap & (1 << 9) != 0, interruptGeneration != 3,
+      control & 1 == 0 || cap & (1 << 27) != 0, (32...56).contains(physical)
     else { return nil }
     let extended = cap & (1 << 22) != 0
     let leaf: UInt8 = extended ? 6 : 7
@@ -158,6 +195,12 @@ public struct RiscvIommuUnit {
     sv48 = cap & (1 << 10) != 0
     sv57 = cap & (1 << 11) != 0
     ats = cap & (1 << 25) != 0
+    sv32x4 = cap & (1 << 16) != 0
+    sv39x4 = cap & (1 << 17) != 0
+    sv48x4 = cap & (1 << 18) != 0
+    sv57x4 = cap & (1 << 19) != 0
+    t2gpa = cap & (1 << 26) != 0
+    msiInterrupts = interruptGeneration == 0 || interruptGeneration == 2
     self.extended = extended
     guests = cap & (0xf << 16) != 0
     self.directory = directory
@@ -200,6 +243,22 @@ public struct RiscvIommuUnit {
     guard allDevicesBlocked, pointer != .max, pointer & 31 == 0,
       r.read32(Reg.commandControl) == 0, r.read32(Reg.faultControl) == 0,
       !servicesPageRequests || r.read32(Reg.pageRequestControl) == 0
+    else { return false }
+    // Feature control may only change while the unit is off and its queues
+    // are disabled, exactly the state proven above. Select little-endian
+    // structure access, 64-bit second-stage schemes (GXL clear) and message
+    // signaling wherever the unit can signal messages. WPRI and custom bits
+    // are written back with the values they already carry; a WARL field that
+    // cannot take the required value is evidence the unit cannot run this
+    // composition. A wire-signaled-only unit keeps its hardwired WSI bit and
+    // leaves interrupt delivery to the platform instead.
+    let control = r.read32(Reg.featureControl)
+    guard control != .max else { return false }
+    let wantedControl = control & ~UInt32(7)
+    if wantedControl != control { r.write32(Reg.featureControl, wantedControl) }
+    let selectedControl = r.read32(Reg.featureControl)
+    guard selectedControl != .max, selectedControl & (1 | 4) == 0,
+      !msiInterrupts || selectedControl & 2 == 0
     else { return false }
     let commandBase = Self.number(commands) | 7
     r.write64(Reg.commandBase, commandBase)
@@ -360,7 +419,9 @@ public struct RiscvIommuUnit {
       return .lost
     }
     let slot = faults + UInt64(head) * 32
-    guard let first = memory.word(slot), let address = memory.word(slot + 16) else {
+    guard let first = memory.word(slot), let iotval = memory.word(slot + 16),
+      let iotval2 = memory.word(slot + 24)
+    else {
       return .invalid
     }
     let cause = UInt16(first & 0xfff)
@@ -369,6 +430,14 @@ public struct RiscvIommuUnit {
     let kind: RiscvIommuFaultKind
     switch cause {
     case 12, 13, 15, 260: kind = .outsideDomain
+    // An invalid MSI PTE is the assigned device writing an interrupt file
+    // the machine does not currently own. The table itself is host memory;
+    // load, corruption and misconfiguration causes stay integrity evidence.
+    case 262: kind = .outsideDomain
+    // A guest page fault is the assigned device reaching a guest-physical
+    // address the virtual machine does not own: device behaviour outside
+    // its domain, never the host-owned second-stage tables failing.
+    case 20, 21, 23: kind = .outsideDomain
     // A device naming a process nothing is bound to. The kernel writes
     // process contexts valid or zero, so on process 0 this is the unit's
     // own structure failing instead.
@@ -376,6 +445,10 @@ public struct RiscvIommuUnit {
     case 256, 258: kind = .unassigned
     default: kind = .integrity
     }
+    // A guest page fault reports the guest-physical address in the upper
+    // bits of the second value word; its lowest two bits are the implicit-
+    // access and write evidence of a first-stage walk, not address bits.
+    let address = cause == 20 || cause == 21 || cause == 23 ? iotval2 & ~UInt64(3) : iotval
     let fault = RiscvIommuFault(
       kind: kind, cause: cause, device: UInt32(truncatingIfNeeded: first >> 40),
       process: first & (1 << 32) != 0 ? UInt32((first >> 12) & 0xfffff) : nil,
@@ -551,14 +624,26 @@ public struct RiscvIommuDomain: ~Copyable {
     return memory.publish(e, RiscvIommuUnit.number(frame))
   }
   /// An invalid but nonzero leaf quarantines the IOVA across failed
-  /// invalidations; mapping requires a zero slot. Device caches are the
-  /// caller's separate `invalidateDeviceCache` step before this one.
+  /// invalidations; mapping requires a zero slot. The unit drain must complete
+  /// before every ATS-capable device's page invalidation, because a device
+  /// invalidated first could refill its cache from the unit's stale entry.
+  /// `releaseDetached` opens the slot only after both cache levels drained.
   public func drainDetached<M: RiscvIommuMemory & ~Copyable, R: RiscvIommuRegisters & ~Copyable>(
     iova: UInt64, frame: UInt64, unit: RiscvIommuUnit, memory: inout M, registers: inout R
   ) -> Bool {
     guard page(frame), let e = leaf(iova, create: false, memory: &memory),
-      memory.word(e) == RiscvIommuUnit.number(frame),
-      unit.execute(.address(space, iova), nil, registers: &registers, memory: &memory)
+      memory.word(e) == RiscvIommuUnit.number(frame)
+    else { return false }
+    return unit.execute(.address(space, iova), nil, registers: &registers, memory: &memory)
+  }
+  /// Complete a detached page's quarantine after the unit and every offered
+  /// device cache have been drained. The exact frame proof prevents a lost or
+  /// reordered invalidation from becoming an aliased slot.
+  public func releaseDetached<M: RiscvIommuMemory & ~Copyable>(
+    iova: UInt64, frame: UInt64, memory: inout M
+  ) -> Bool {
+    guard page(frame), let e = leaf(iova, create: false, memory: &memory),
+      memory.word(e) == RiscvIommuUnit.number(frame)
     else { return false }
     return memory.publish(e, 0)
   }
@@ -662,6 +747,8 @@ public struct RiscvIommuDomain: ~Copyable {
     let control: UInt64 =
       1 | (ats ? 2 : 0) | (pageRequests ? 1 << 2 : 0)
       | (responsePasidRequired ? 1 << 6 : 0) | (depth != 0 ? 1 << 5 | 1 << 9 : 0)
+    // pdtp.MODE is the architectural encoding of exactly this tree depth:
+    // PD8 is 1, PD17 is 2 and PD20 is 3.
     let stage: UInt64 =
       depth != 0 ? UInt64(depth) << 60 | processes >> 12 : 8 << 60 | root >> 12
     guard memory.publish(entry + 24, stage), memory.publish(entry + 16, UInt64(space) << 12),
@@ -719,7 +806,14 @@ public struct RiscvIommuBinding: ~Copyable {
       phase = .translations
     }
     if phase == .translations {
-      guard unit.execute(.addressSpace(space), nil, registers: &registers, memory: &memory) else {
+      // A direct first-stage context carries one PSCID and is invalidated
+      // exactly by it. A process-directory context has no single PSCID in
+      // the device context, so the architectural device-context change is
+      // the broad host translation invalidation instead.
+      let translations =
+        control & (1 << 5) != 0
+        ? RiscvIommuCommand.allTranslations : RiscvIommuCommand.addressSpace(space)
+      guard unit.execute(translations, nil, registers: &registers, memory: &memory) else {
         return false
       }
       phase = ats ? .device : .release

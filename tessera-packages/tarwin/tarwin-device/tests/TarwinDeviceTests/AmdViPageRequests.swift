@@ -402,6 +402,41 @@ final class AmdViPageRequestServiceTests: XCTestCase {
     XCTAssertEqual(machine.completions.map(\.status), [0, 0])
   }
 
+  func testRetirementProbeTracksExactDeviceAndPasidWithoutScanningGroups() {
+    var (machine, unit, memory, registers) = started()
+    let domain = domain(processes: [100, 200])
+    machine.offer(record(pasid: 1, tag: 4, last: false, address: 0x4000))
+    machine.offer(record(pasid: 2, tag: 4, last: false, address: 0x8000))
+    var service = AmdViPageRequestService()
+
+    let opened = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
+    ) { _, _, _ in true }
+    XCTAssertEqual(opened.consumedRecords, 2)
+    XCTAssertEqual(service.openGroupCount, 2)
+    XCTAssertTrue(service.unresolvedRequests(device: device, pasid: 1))
+    XCTAssertTrue(service.unresolvedRequests(device: device, pasid: 2))
+    XCTAssertFalse(service.unresolvedRequests(device: device, pasid: 3))
+    XCTAssertFalse(service.unresolvedRequests(device: device &+ 1, pasid: 1))
+
+    machine.offer(record(pasid: 1, tag: 4, last: true, address: 0x5000))
+    let completed = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
+    ) { _, _, _ in true }
+    XCTAssertEqual(completed.answeredGroups, 1)
+    XCTAssertFalse(service.unresolvedRequests(device: device, pasid: 1))
+    XCTAssertTrue(service.unresolvedRequests(device: device, pasid: 2))
+
+    machine.offer(record(pasid: 2, tag: 4, last: true, address: 0x9000))
+    let finished = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
+    ) { _, _, _ in true }
+    XCTAssertEqual(finished.answeredGroups, 1)
+    XCTAssertEqual(service.openGroupCount, 0)
+    XCTAssertFalse(service.unresolvedRequests(device: device, pasid: 1))
+    XCTAssertFalse(service.unresolvedRequests(device: device, pasid: 2))
+  }
+
   func testFiveHundredTwelveOpenGroupsAreIndexedAndExistingKeysStillComplete() {
     var (machine, unit, memory, registers) = started()
     let domain = domain(processes: [100, 200])
@@ -506,7 +541,42 @@ final class AmdViPageRequestServiceTests: XCTestCase {
     XCTAssertEqual(service.openGroupCount, 0)
   }
 
-  func testUncertainResponseIsRetriedWithTheSameIdentityBeforeTheTagIsReusable() {
+  func testPreVisibleResponseBehindAnUnfinishedCommandIsRetriedWithoutDuplication() {
+    var (machine, unit, memory, registers) = started()
+    let domain = domain(processes: [100])
+    machine.stuck = true
+    XCTAssertFalse(
+      unit.invalidateDeviceCache(
+        device: device, address: 0, span: 0, registers: &registers, memory: &memory),
+      "the stuck unit cannot complete the unrelated invalidation now")
+
+    machine.offer(record(pasid: 1, tag: 6, last: true, address: 0x4000))
+    var service = AmdViPageRequestService()
+    let first = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
+    ) { _, _, _ in true }
+    XCTAssertTrue(first.responsesPending)
+    XCTAssertEqual(first.answeredGroups, 0)
+    XCTAssertEqual(service.openGroupCount, 1)
+    XCTAssertTrue(machine.completions.isEmpty)
+
+    machine.stuck = false
+    let second = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
+    ) { _, _, _ in
+      XCTFail("the group was already serviced")
+      return true
+    }
+    XCTAssertEqual(second.answeredGroups, 1)
+    XCTAssertFalse(second.responsesPending)
+    XCTAssertEqual(service.openGroupCount, 0)
+    XCTAssertEqual(machine.completions.count, 1)
+    XCTAssertEqual(machine.completions[0].tag, 6)
+    XCTAssertEqual(machine.completions[0].pasid, 1)
+    XCTAssertEqual(machine.completions[0].status, 0)
+  }
+
+  func testUncertainVisibleResponseIsPolledWithTheSameIdentityBeforeTheTagIsReusable() {
     var (machine, unit, memory, registers) = started()
     let domain = domain(processes: [100])
     machine.offer(record(pasid: 1, tag: 9, last: true, address: 0x4000))
@@ -548,6 +618,87 @@ final class AmdViPageRequestServiceTests: XCTestCase {
     XCTAssertEqual(machine.completions[0].status, 0)
   }
 
+  func testUnrelatedInvalidationDoesNotEraseProofOfAnAlreadyVisibleResponse() {
+    var (machine, unit, memory, registers) = started()
+    let domain = domain(processes: [100])
+    machine.offer(record(pasid: 1, tag: 12, last: true, address: 0x4000))
+    var service = AmdViPageRequestService()
+    machine.stuck = true
+
+    let first = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
+    ) { _, _, _ in true }
+    XCTAssertTrue(first.responsesPending)
+    XCTAssertEqual(service.openGroupCount, 1)
+
+    machine.stuck = false
+    XCTAssertTrue(
+      unit.invalidateDeviceCache(
+        device: device, address: 0, span: 0, registers: &registers, memory: &memory),
+      "the invalidation cannot pass the still-visible response until that response completes")
+    let second = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
+    ) { _, _, _ in
+      XCTFail("the group was already serviced")
+      return true
+    }
+    XCTAssertEqual(second.answeredGroups, 1)
+    XCTAssertFalse(second.responsesPending)
+    XCTAssertEqual(service.openGroupCount, 0)
+    XCTAssertEqual(machine.completions.count, 1)
+    XCTAssertEqual(machine.completions[0].tag, 12)
+  }
+
+  func testCommandRingRecoveryNeverTurnsAnUncertainVisibleResponseIntoCompletion() {
+    var (machine, unit, memory, registers) = started()
+    let domain = domain(processes: [100])
+    machine.offer(record(pasid: 1, tag: 11, last: true, address: 0x4000))
+    var service = AmdViPageRequestService()
+    machine.stuck = true
+    let responseSlot = machine.reg[0x2008, default: 0]
+
+    let first = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
+    ) { _, _, _ in true }
+    XCTAssertTrue(first.responsesPending)
+    XCTAssertEqual(service.openGroupCount, 1)
+    XCTAssertTrue(machine.completions.isEmpty)
+
+    // Let the response command execute, then make its following completion
+    // wait illegal before it can store completion evidence. Software can no
+    // longer know whether the response itself completed, even though this
+    // particular model run did execute it. Ring recovery must not turn the
+    // generation word into false completion evidence, and the group can never
+    // be answered a second time.
+    let commands = machine.reg[0x08, default: 0] & 0x000f_ffff_ffff_f000
+    machine.words[commands + (responseSlot + 16) % 4096] = 9 << 60
+    machine.stuck = false
+    let recovered = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
+    ) { _, _, _ in
+      XCTFail("an uncertain visible response must never be serviced again")
+      return true
+    }
+    XCTAssertTrue(recovered.responsesPending)
+    XCTAssertEqual(recovered.answeredGroups, 0)
+    XCTAssertEqual(service.openGroupCount, 1)
+    XCTAssertTrue(service.unresolvedRequests(device: device, pasid: 1))
+    XCTAssertEqual(machine.completions.count, 1)
+    XCTAssertEqual(machine.reg[0x2000, default: 1], 0, "ring recovery reset the head")
+    XCTAssertEqual(machine.reg[0x2008, default: 1], 0, "ring recovery reset the tail")
+
+    let afterRecovery = service.drain(
+      unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
+    ) { _, _, _ in
+      XCTFail("an uncertain visible response must never be serviced again")
+      return true
+    }
+    XCTAssertTrue(afterRecovery.responsesPending)
+    XCTAssertEqual(afterRecovery.answeredGroups, 0)
+    XCTAssertEqual(service.openGroupCount, 1)
+    XCTAssertEqual(machine.completions.count, 1, "no duplicate response was written")
+  }
+
   func testOverflowFailsEveryStillCollectingGroupAfterTheRingDrains() {
     var (machine, unit, memory, registers) = started()
     let domain = domain(processes: [100])
@@ -571,5 +722,106 @@ final class AmdViPageRequestServiceTests: XCTestCase {
     guard let openGroupAnswer = machine.completions.first(where: { $0.tag == 10 })
     else { return XCTFail("the still-open group was not failed") }
     XCTAssertEqual(openGroupAnswer.status, 2)
+  }
+
+  /// Identity removal uses open-addressed deletion rather than tombstones:
+  /// repeated completion and reuse cycles must not lose or resurrect exact
+  /// `(device, PASID)` evidence as neighboring entries are shifted back.
+  func testRetirementIdentityIndexSurvivesRemovalAndReuseAcrossCycles() {
+    var (machine, unit, memory, registers) = started()
+    let domain = domain(processes: [100])
+    var service = AmdViPageRequestService()
+    let devices = (0..<64).map { UInt16(0x100 + $0) }
+
+    for _ in 0..<6 {
+      for id in devices {
+        machine.offer(
+          record(pasid: 1, tag: 21, last: false, address: 0x4000, device: id))
+      }
+      _ = service.drain(
+        unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
+      ) { _, _, _ in true }
+      XCTAssertEqual(service.openGroupCount, 64)
+      for id in devices {
+        XCTAssertTrue(service.unresolvedRequests(device: id, pasid: 1))
+      }
+
+      for id in devices.reversed() where id & 1 == 0 {
+        machine.offer(
+          record(pasid: 1, tag: 21, last: true, address: 0x5000, device: id))
+      }
+      _ = service.drain(
+        unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
+      ) { _, _, _ in true }
+      for id in devices {
+        XCTAssertEqual(
+          service.unresolvedRequests(device: id, pasid: 1), id & 1 != 0,
+          "the exact completed identity was removed without disturbing its neighbors")
+      }
+
+      for id in devices where id & 1 != 0 {
+        machine.offer(
+          record(pasid: 1, tag: 21, last: true, address: 0x5000, device: id))
+      }
+      _ = service.drain(
+        unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
+      ) { _, _, _ in true }
+      XCTAssertEqual(service.openGroupCount, 0)
+      for id in devices {
+        XCTAssertFalse(service.unresolvedRequests(device: id, pasid: 1))
+      }
+    }
+  }
+
+  /// PASID retirement probes are part of the removal path. Their cost is
+  /// bounded by fixed service storage and must not become dependent on how
+  /// many unrelated tags fill that storage.
+  func testUnresolvedRequestProbeStaysFlatAtCapacity() {
+    func measure(_ groups: Int) -> UInt64 {
+      var (machine, unit, memory, registers) = started()
+      let domain = domain(processes: [100, 101, 102, 103, 104, 105, 106, 107])
+      var service = AmdViPageRequestService()
+      var offered = 0
+      while offered < groups {
+        let batchCount = min(511, groups - offered)
+        for index in 0..<batchCount {
+          machine.offer(
+            record(
+              pasid: UInt32((offered + index) % 8 + 1), tag: UInt16(offered + index),
+              last: false, address: UInt64(0x4000 + (offered + index) * 0x1000)))
+        }
+        _ = service.drain(
+          unit: unit, domain: domain, page: 4096, registers: &registers, memory: &memory
+        ) { _, _, _ in true }
+        offered += batchCount
+      }
+      guard service.openGroupCount == groups else {
+        XCTFail("service did not retain the requested population")
+        return .max
+      }
+      let clock = ContinuousClock()
+      var best = UInt64.max
+      for _ in 0..<3 {
+        let start = clock.now
+        for probe in 0..<4_000 {
+          let pasid = UInt32(probe % 8 + 1)
+          if !service.unresolvedRequests(device: device, pasid: pasid) {
+            preconditionFailure("live group was not reported unresolved")
+          }
+          if service.unresolvedRequests(device: device, pasid: pasid + 8) {
+            preconditionFailure("an inactive PASID aliased a live group")
+          }
+        }
+        let elapsed = clock.now - start
+        let nanos = UInt64(elapsed.components.seconds) * 1_000_000_000
+          + UInt64(elapsed.components.attoseconds / 1_000_000_000)
+        best = min(best, nanos)
+      }
+      return best
+    }
+    let eight = measure(8)
+    let full = measure(512)
+    print("amd-vi page-request unresolved probe benchmark: \(eight) ns at 8 groups, \(full) ns at 512")
+    XCTAssertLessThan(full, eight * 4 + 1_000_000)
   }
 }

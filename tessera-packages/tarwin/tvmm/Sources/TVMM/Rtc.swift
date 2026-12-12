@@ -153,7 +153,8 @@ public struct VirtioRTC {
     guard let state = VirtioRTCState(clocks: clocks), !clocks.isEmpty else { return nil }
     let offersAlarm = clocks.contains { $0.alarm }
     let backend = RTCBackend(host, state: state)
-    let features = (UInt64(1) << 32) | (offersAlarm ? 1 : 0)
+    let features = (UInt64(1) << 32) | VirtioPCITransportFeature.indirectAndEventIndex
+      | (offersAlarm ? 1 : 0)
     guard
       let function = VirtioPCIFunction(
         device: 17, classCode: 0xff0000, features: features,
@@ -497,7 +498,12 @@ private final class RTCBackend: VirtioPCIBackend {
     guard master, let function, var pump = pumps[queue] else { return false }
     var delivered = true
     let result = pump.notify(
-      layout, in: ram, eventIndex: false, memory: host,
+      layout, in: ram,
+      eventIndex: (function.common.transport.accepted
+        & VirtioPCITransportFeature.eventIndex) != 0,
+      indirectDescriptors: (function.common.transport.accepted
+        & VirtioPCITransportFeature.indirectDescriptors) != 0,
+      memory: host,
       attempt: {
         if queue == 0 {
           return VirtioRTC.requestTransfer(

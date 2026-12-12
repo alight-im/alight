@@ -5,7 +5,8 @@ public enum DmaLeaf: Equatable, Sendable {
   /// A translation to this frame that the unit walks.
   case live(UInt64)
   /// The translation was removed and its frame is kept as the quarantine
-  /// marker until the unit's cached copy is invalidated.
+  /// marker until the unit's cached copy and every offered device-cache
+  /// copy have been invalidated and the marker is released.
   case detached(UInt64)
   /// The address is outside the domain, or the walk met memory it could not
   /// read or an entry no operation of the domain writes. Nothing may be
@@ -56,10 +57,15 @@ public protocol DmaTranslation {
   ) -> Bool
   /// Remove a live translation, leaving its quarantine marker.
   mutating func detach(_ domain: borrowing Domain, iova: UInt64, frame: UInt64) -> Bool
-  /// Invalidate the unit's cached translation of a detached page, wait for
-  /// that to complete, which also waits out requests translated before it,
-  /// and clear the marker.
+  /// Invalidate the unit's cached translation of a detached page and wait
+  /// for that to complete, which also waits out requests translated before
+  /// it. The marker stays in force through every offered device-cache
+  /// invalidation; only `releaseDetached` opens the slot.
   mutating func drainDetached(_ domain: borrowing Domain, iova: UInt64, frame: UInt64) -> Bool
+  /// Clear a detached page's marker after the unit drain and every offered
+  /// device-cache invalidation completed. Exact frame proof prevents a lost
+  /// or reordered invalidation from becoming an aliased slot.
+  mutating func releaseDetached(_ domain: borrowing Domain, iova: UInt64, frame: UInt64) -> Bool
   /// Invalidate 2^span pages at `address` in a requester's address
   /// translation cache and wait for its answer.
   mutating func invalidateDeviceCache(requester: UInt32, address: UInt64, span: UInt8) -> Bool
@@ -119,6 +125,11 @@ public struct Smmuv3Translation<R: Smmuv3Registers, M: Smmuv3Memory>: DmaTransla
   {
     domain.drainDetached(
       iova: iova, frame: frame, unit: unit, memory: &memory, registers: &registers)
+  }
+  public mutating func releaseDetached(
+    _ domain: borrowing Smmuv3Domain, iova: UInt64, frame: UInt64
+  ) -> Bool {
+    domain.releaseDetached(iova: iova, frame: frame, memory: &memory)
   }
   public mutating func invalidateDeviceCache(requester: UInt32, address: UInt64, span: UInt8)
     -> Bool
@@ -191,6 +202,11 @@ public struct VtdLegacyTranslation<R: VtdRegisters, M: VtdTableMemory>: DmaTrans
   {
     domain.drainDetached(iova: iova, frame: frame, unit: unit, memory: &memory, registers: &registers)
   }
+  public mutating func releaseDetached(_ domain: borrowing VtdDomain, iova: UInt64, frame: UInt64)
+    -> Bool
+  {
+    domain.releaseDetached(iova: iova, frame: frame, memory: &memory)
+  }
   public mutating func invalidateDeviceCache(requester: UInt32, address: UInt64, span: UInt8)
     -> Bool
   {
@@ -253,6 +269,11 @@ public struct VtdScalableTranslation<R: VtdRegisters, M: VtdTableMemory>: DmaTra
   ) -> Bool {
     domain.drainDetached(
       iova: iova, frame: frame, unit: unit, memory: &memory, registers: &registers)
+  }
+  public mutating func releaseDetached(
+    _ domain: borrowing VtdScalableDomain, iova: UInt64, frame: UInt64
+  ) -> Bool {
+    domain.releaseDetached(iova: iova, frame: frame, memory: &memory)
   }
   public mutating func invalidateDeviceCache(requester: UInt32, address: UInt64, span: UInt8)
     -> Bool
@@ -318,6 +339,11 @@ public struct AmdViTranslation<R: AmdViRegisters, M: AmdViMemory>: DmaTranslatio
     domain.drainDetached(
       iova: iova, frame: frame, unit: unit, memory: &memory, registers: &registers)
   }
+  public mutating func releaseDetached(_ domain: borrowing AmdViDomain, iova: UInt64, frame: UInt64)
+    -> Bool
+  {
+    domain.releaseDetached(iova: iova, frame: frame, memory: &memory)
+  }
   public mutating func invalidateDeviceCache(requester: UInt32, address: UInt64, span: UInt8)
     -> Bool
   {
@@ -380,6 +406,11 @@ public struct RiscvIommuTranslation<R: RiscvIommuRegisters, M: RiscvIommuMemory>
   ) -> Bool {
     domain.drainDetached(
       iova: iova, frame: frame, unit: unit, memory: &memory, registers: &registers)
+  }
+  public mutating func releaseDetached(
+    _ domain: borrowing RiscvIommuDomain, iova: UInt64, frame: UInt64
+  ) -> Bool {
+    domain.releaseDetached(iova: iova, frame: frame, memory: &memory)
   }
   public mutating func invalidateDeviceCache(requester: UInt32, address: UInt64, span: UInt8)
     -> Bool

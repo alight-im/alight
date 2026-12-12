@@ -235,7 +235,9 @@ public struct VirtioInput {
     let backend = InputBackend(host, configuration: VirtioInputConfiguration(description: description))
     guard
       let function = VirtioPCIFunction(
-        device: 18, classCode: 0x098000, features: 1 << 32, queues: [queueSize, queueSize],
+        device: 18, classCode: 0x098000,
+        features: (1 << 32) | VirtioPCITransportFeature.indirectAndEventIndex,
+        queues: [queueSize, queueSize],
         vectors: vectors, configLength: 136, backend: backend)
     else { return nil }
     self.backend = backend
@@ -362,7 +364,12 @@ private final class InputBackend: VirtioPCIBackend {
     }
     var delivered = true
     let result = pump.notify(
-      layout, in: ram, eventIndex: false, memory: host,
+      layout, in: ram,
+      eventIndex: (function.common.transport.accepted
+        & VirtioPCITransportFeature.eventIndex) != 0,
+      indirectDescriptors: (function.common.transport.accepted
+        & VirtioPCITransportFeature.indirectDescriptors) != 0,
+      memory: host,
       attempt: { segments in
         if queue == 0 { return VirtioInput.eventTransfer(segments: segments, host: host) }
         var gathered: [UInt8]?

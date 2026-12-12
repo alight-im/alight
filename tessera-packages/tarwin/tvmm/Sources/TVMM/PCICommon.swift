@@ -26,6 +26,14 @@ public struct SplitQueueLayout {
   }
 }
 
+/// virtio transport feature bits independent of any one device model.
+public enum VirtioPCITransportFeature {
+  public static let indirectDescriptors: UInt64 = 1 << 28
+  public static let eventIndex: UInt64 = 1 << 29
+  public static let version1: UInt64 = 1 << 32
+  static let indirectAndEventIndex: UInt64 = indirectDescriptors | eventIndex
+}
+
 public struct PCICommon {
   private let sizes: [UInt16]
   private let vectors: UInt16
@@ -39,16 +47,20 @@ public struct PCICommon {
   public private(set) var transport: ModernVirtio
 
   public init?(features: UInt64, sizes: [UInt16], vectors: UInt16) {
-    // Device-specific features, event-index and VERSION_1 only: no indirect
-    // descriptors, packed queues, notification data, access platform or ring
+    // Device-specific and explicitly offered ring features plus VERSION_1: no
+    // packed queues, in-order use, notification data, access platform or ring
     // reset. Virtio's original device-specific range is bits 0...23, but
-    // virtio-net's UDP segmentation, HASH_REPORT, exact-header-length and
-    // RSS bits are architecturally assigned at 54...57, 59 and 60, so the
-    // transport admits those device bits explicitly rather than treating
-    // the old range as a ceiling.
-    let supported: UInt64 = (1 << 32) | (1 << 29) | ((1 << 24) - 1)
+    // virtio-net's UDP segmentation, HASH_REPORT, exact-header-length and RSS
+    // bits are architecturally assigned at 54...57, 59 and 60, so the transport
+    // admits those device bits explicitly rather than treating the old range as
+    // a ceiling.
+    let supported: UInt64 = VirtioPCITransportFeature.version1
+      | VirtioPCITransportFeature.indirectDescriptors
+      | VirtioPCITransportFeature.eventIndex
+      | ((1 << 24) - 1)
       | (1 << 54) | (1 << 55) | (1 << 56) | (1 << 57) | (1 << 59) | (1 << 60)
-    guard features & (1 << 32) != 0, features & ~supported == 0, vectors <= 2048,
+    guard features & VirtioPCITransportFeature.version1 != 0,
+      features & ~supported == 0, vectors <= 2048,
       !sizes.isEmpty, sizes.count <= Int(UInt16.max),
       sizes.allSatisfy({ $0.nonzeroBitCount == 1 && $0 <= 32768 })
     else { return nil }
@@ -135,7 +147,8 @@ public struct PCICommon {
         queues[idx].size = UInt16(value)
       case (28, 2):
         let q = queues[idx]
-        guard value == 1, q.valid(in: ram, eventIndex: requested & (1 << 29) != 0), pin(idx, q)
+        let eventIndex = requested & VirtioPCITransportFeature.eventIndex != 0
+        guard value == 1, q.valid(in: ram, eventIndex: eventIndex), pin(idx, q)
         else { return false }
         queues[idx].enabled = true
       default:
@@ -213,6 +226,7 @@ public struct PCICommon {
       status & 0x7f != 0 || (next.requested == 0 && status == 0),
       next.configVector == .max || next.configVector < vectors
     else { return nil }
+    let eventIndex = accepted & VirtioPCITransportFeature.eventIndex != 0
     for index in sizes.indices {
       var queue = SplitQueueLayout(size: UInt16(input.take(2)))
       queue.vector = UInt16(input.take(2))
@@ -224,7 +238,7 @@ public struct PCICommon {
         queue.size <= sizes[index], queue.vector == .max || queue.vector < vectors
       else { return nil }
       if queue.enabled {
-        guard status & 8 != 0, queue.valid(in: ram, eventIndex: accepted & (1 << 29) != 0) else {
+        guard status & 8 != 0, queue.valid(in: ram, eventIndex: eventIndex) else {
           return nil
         }
       }

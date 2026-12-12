@@ -534,7 +534,8 @@ public struct VirtioIOMMU {
     guard
       let function = VirtioPCIFunction(
         device: 23, classCode: 0xff0000,
-        features: (1 << 32) | 1 | 2 | 4 | 16 | 32 | 64,
+        features: (1 << 32) | VirtioPCITransportFeature.indirectAndEventIndex
+          | 1 | 2 | 4 | 16 | 32 | 64,
         queues: [queueSize, queueSize], vectors: vectors,
         configLength: 40, backend: backend)
     else { return nil }
@@ -737,7 +738,12 @@ private final class IommuBackend: VirtioPCIBackend {
     guard queue == 0, var pump = requestPump else { return false }
     var delivered = true
     let result = pump.notify(
-      layout, in: ram, eventIndex: false, memory: host,
+      layout, in: ram,
+      eventIndex: (function.common.transport.accepted
+        & VirtioPCITransportFeature.eventIndex) != 0,
+      indirectDescriptors: (function.common.transport.accepted
+        & VirtioPCITransportFeature.indirectDescriptors) != 0,
+      memory: host,
       attempt: {
         VirtioIOMMU.transfer(
           segments: $0, host: host, machine: &machine,
@@ -795,7 +801,12 @@ private final class IommuBackend: VirtioPCIBackend {
     let layout = function.common.queues[1]
     var delivered = true
     let result = pump.notify(
-      layout, in: ram, eventIndex: false, memory: host,
+      layout, in: ram,
+      eventIndex: (function.common.transport.accepted
+        & VirtioPCITransportFeature.eventIndex) != 0,
+      indirectDescriptors: (function.common.transport.accepted
+        & VirtioPCITransportFeature.indirectDescriptors) != 0,
+      memory: host,
       attempt: { eventTransfer(segments: $0) },
       interrupt: { delivered = function.queueInterrupt(1) })
     eventPump = pump

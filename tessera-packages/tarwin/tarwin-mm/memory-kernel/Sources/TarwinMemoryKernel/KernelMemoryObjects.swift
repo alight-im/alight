@@ -2,18 +2,19 @@ import KCore
 import TarwinMM
 import TarwinMMVirt
 
-// The memory space's own composition-owned object lifecycle (decision
-// MM-255). `Memory.create`, `Memory.slice`, `Memory.read` and object sealing
-// are operations a process reaches through handles and rights; the kernel
-// subsystems that build a process before it runs — the loader creating an
-// image's data template, copy-on-write cloning that template for one process,
-// reading relocation or TLS bytes back, sealing verified code, and rolling
-// the objects away when a later load step refuses — own no such handle. They
-// may nevertheless never use the object space as though it were the owner of
-// process memory: clone and seal change write authority, so every cached
-// writable translation of the exact backing must leave first, and destruction
-// is valid only while no mapping or memory-space ownership record names the
-// object. This file is the one lifecycle path composition code may take.
+// The memory space's own composition-owned object lifecycle (decisions
+// MM-255 and MM-256). `Memory.create`, `Memory.slice`, `Memory.read` and
+// object sealing are operations a process reaches through handles and
+// rights; the kernel subsystems that build a process before it runs — the
+// loader creating an image's data template, copy-on-write cloning or
+// windowing that template for one process, reading relocation or TLS bytes
+// back, sealing verified code, and rolling the objects away when a later
+// load step refuses — own no such handle. They may nevertheless never use
+// the object space as though it were the owner of process memory: clone and
+// seal change write authority, so every cached writable translation of the
+// exact backing must leave first, and destruction is valid only while no
+// mapping or memory-space ownership record names the object. This file is
+// the one lifecycle path composition code may take.
 
 extension KernelMemorySpace {
   /// Create a composition-owned memory object of `pages` pages (decision
@@ -166,6 +167,116 @@ extension KernelMemorySpace {
       // Invariant: as for the function; cloning is of the composition's
       // own live state under the memory lock.
       return unsafe space.pointee.memory.cloneObject(object)
+    }
+  }
+
+  /// Make the shared window of exactly `length` bytes at `offset` in the
+  /// composition-owned object `object` (decision MM-256). This is the
+  /// shared half of `Memory.slice` minus the caller mechanics: there is no
+  /// parent handle to resolve, no duplication right to check because the
+  /// composition is the authority that right gates, and no child handle to
+  /// mint. Everything behavioral stands: the byte range is nonzero, whole
+  /// pages and inside the parent, and every child page is a write-through
+  /// alias of the corresponding ultimate backing entry rather than a copy
+  /// of its references. Bytes materialized later through either object are
+  /// therefore the same backing, exactly as LibTessera's shared slice
+  /// requires. Because no write authority changes, shared slicing publishes
+  /// no translation revocation.
+  ///
+  /// The child is caller-owned composition memory in the same sense as a
+  /// `createObject` result: it has no kernel object header, binding or
+  /// mapping, and `destroyObject` is its rollback edge while ownership is
+  /// exclusive. The alias references are object-lifetime ownership of the
+  /// parent, so destroying the parent refuses until every shared window is
+  /// destroyed; destruction of a shared window never drops a copy-on-write,
+  /// compressed or swap reference it never owned.
+  ///
+  /// The outer nil is a caller that may not sleep. The inner nil is a stale
+  /// object, a malformed or out-of-object range, object-storage exhaustion,
+  /// or an alias-reference limit of the exact backing entries. Failure
+  /// creates no object and changes no backing.
+  // Invariant: `space` is the pinned memory space, the caller's promise, as
+  // for `settle`; the returned object is the caller's until it is mapped or
+  // destroyed through this same memory space.
+  @_semantics("tarwin.context.sleepable")
+  public static func sliceObjectShared(
+    _ space: UnsafePointer<KernelMemorySpace<Lock>>,
+    object: MemoryObjectHandle, offset: UInt64, length: UInt64
+  ) -> MemoryObjectHandle?? {
+    return unsafe space.pointee.serialized {
+      guard let info = unsafe space.pointee.memory.objects.info(object) else { return nil }  // Invariant: `space` is the pinned memory space, alive for the kernel lifetime; the access is of its live state under the memory lock.
+      let pageSize = UInt64(unsafe space.pointee.memory.objects.pageSize)  // Invariant: as above.
+      guard length != 0, offset % pageSize == 0, length % pageSize == 0,
+        offset / pageSize <= UInt64(Int.max), length / pageSize <= UInt64(Int.max)
+      else { return nil }
+      let pageOffset = Int(offset / pageSize)
+      let pageCount = Int(length / pageSize)
+      guard pageOffset <= info.pages, pageCount <= info.pages - pageOffset else { return nil }
+      // Invariant: as for the function; slicing is of the composition's own
+      // live state under the memory lock.
+      return unsafe space.pointee.memory.objects.sliceShared(
+        object, offset: pageOffset, count: pageCount)
+    }
+  }
+
+  /// Make the copy-on-write snapshot of exactly `length` bytes at `offset`
+  /// in the composition-owned object `object` (decision MM-256), for a
+  /// kernel subsystem that needs a window of an image or data template
+  /// rather than the whole-object snapshot `cloneObject` makes. The contract
+  /// is the copy-on-write half of `Memory.slice` minus the caller mechanics:
+  /// the byte range is nonzero, whole pages and inside the parent; before
+  /// the snapshot shares a frame, every writable translation of that exact
+  /// page window leaves every processor and every bound device through every
+  /// object that shares the frames, with directed reverse-index consumers
+  /// retired in the same serialization when the machine carries a virt fault
+  /// director. Writable translations outside the window are not withdrawn.
+  ///
+  /// A refused translation or device invalidation creates no snapshot. Write
+  /// authority already withdrawn stays withdrawn, which only costs its owners
+  /// a later fault; backing ownership is unchanged. Compressed and swapped
+  /// backing inside the window is retained through the composition's backing
+  /// providers exactly as the caller-backed slice path retains it. Physical
+  /// and pinned backing refuses rather than being shared with an owner that
+  /// never took the device reference.
+  ///
+  /// The child is caller-owned composition memory in the same sense as a
+  /// `cloneObject` result. The outer nil is a caller that may not sleep. The
+  /// inner nil is a stale object, a malformed or out-of-object range,
+  /// object-storage exhaustion, an ownership shape the object space cannot
+  /// snapshot, or any revocation refusal above. Failure creates no object.
+  // Invariant: `space` is the pinned memory space, the caller's promise, as
+  // for `settle`; `machine` is composition-pinned for the kernel lifetime
+  // by its own contract.
+  @_semantics("tarwin.context.sleepable")
+  public static func sliceObjectCopyOnWrite<M: MemoryCallMachine>(
+    _ space: UnsafePointer<KernelMemorySpace<M.MemoryLock>>,
+    object: MemoryObjectHandle, offset: UInt64, length: UInt64, machine: M
+  ) -> MemoryObjectHandle?? {
+    return unsafe space.pointee.serialized {
+      guard let info = unsafe space.pointee.memory.objects.info(object) else { return nil }  // Invariant: as for `sliceObjectShared`.
+      let pageSize = UInt64(unsafe space.pointee.memory.objects.pageSize)  // Invariant: as for `sliceObjectShared`.
+      guard length != 0, offset % pageSize == 0, length % pageSize == 0,
+        offset / pageSize <= UInt64(Int.max), length / pageSize <= UInt64(Int.max)
+      else { return nil }
+      let pageOffset = Int(offset / pageSize)
+      let pageCount = Int(length / pageSize)
+      guard pageOffset <= info.pages, pageCount <= info.pages - pageOffset else { return nil }
+      // Invariant: as for the function; the revocation is of the memory
+      // space's own live state under the memory lock.
+      guard
+        unsafe space.pointee.revokeTranslations(
+          .write, of: object, pageRange: pageOffset..<(pageOffset + pageCount),
+          translations: machine.translations,
+          director: machine.virtFaultDirector,
+          invalidateDevice: { device, pasid, base, size in
+            machine.invalidateDeviceTranslations(
+              device: device, pasid: pasid, base: base, size: size)
+          })
+      else { return nil }
+      // Invariant: as for the function; slicing is of the composition's own
+      // live state under the memory lock.
+      return unsafe space.pointee.memory.sliceObjectCopyOnWrite(
+        object, offset: pageOffset, count: pageCount)
     }
   }
 
