@@ -63,7 +63,11 @@ Thread policy values are 0 user-interactive, 1 realtime time constraint,
 policies carry zero period, computation and constraint. A realtime policy
 requires a nonzero computation no larger than its constraint, which is no
 larger than the period; all three are scaled to Mach absolute-time units by
-the task host. Terminating a thread unregisters its
+the task host. The Swift command type represents the policy as
+`TaskThreadPolicy`: realtime commands carry a validated
+`ThreadRealtimeContract`, non-realtime classes carry no scalar triple, and the
+canonical 24-byte realtime wire codec supplies the three realtime fields.
+Terminating a thread unregisters its
 gate slot and destroys its per-thread reply receive right, so rollback cannot
 exhaust the fixed thread table or leak a port per attempt.
 

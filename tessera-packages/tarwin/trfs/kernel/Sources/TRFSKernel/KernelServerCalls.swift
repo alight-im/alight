@@ -365,25 +365,34 @@ extension KernelFileContext {
     let range = calls.userRange
     return calls.machine.withServer(volume: view.volume, mount: view.mount) {
       mount -> FileAnswer in
-      if write, offset != .max {
-        // Preflight the concatenated range before copying or publishing any
-        // buffer. Otherwise a scatter write crossing the composing ceiling
-        // could commit a prefix and only then discover the limit.
-        var total: UInt64 = 0
-        var preflightIndex: UInt64 = 0
-        while preflightIndex < UInt64(bufferCount) {
-          var pair: (UInt64, UInt64) = (0, 0)
-          let copied = withUnsafeMutableBytes(of: &pair) {
-            unsafe context.calls.readBytes(from: buffers + preflightIndex * 16, into: $0)
+      var list = unsafe UnsafeRawBufferPointer(start: nil, count: 0)
+      var entries = 0
+      var total: UInt64 = 0
+      if write {
+        // Copy the bounded scatter list once, exactly as a write on a TRFS
+        // volume does. Validation, append gathering and every wire request
+        // use these entries; user memory cannot change the shape of the call
+        // after its size ceiling or atomic append capacity has been proved.
+        entries = Int(bufferCount)
+        let listBytes = entries * 16
+        guard unsafe listBytes <= mount.scatter.count else { return .failed(FileCode.invalidArgument) }
+        let copiedList = unsafe UnsafeMutableRawBufferPointer(rebasing: mount.scatter[..<listBytes])
+        guard unsafe context.calls.readBytes(from: buffers, into: copiedList) else {
+          return .failed(FileCode.invalidArgument)
+        }
+        unsafe list = UnsafeRawBufferPointer(copiedList)
+        for entry in 0..<entries {
+          let pair = unsafe Self.scatterEntry(list, at: entry)
+          guard userBufferInRange(pair.0, pair.1, range.lowerBound, range.upperBound) else {
+            return .failed(FileCode.invalidArgument)
           }
-          guard copied, userBufferInRange(pair.0, pair.1, range.lowerBound, range.upperBound)
-          else { return .failed(FileCode.invalidArgument) }
           guard pair.1 <= UInt64.max - total else { return .failed(FileCode.outOfRange) }
           total += pair.1
-          preflightIndex += 1
         }
-        guard total <= UInt64.max - offset, offset + total <= mount.fileSizeLimit
-        else { return .failed(FileCode.outOfRange) }
+        if offset != .max {
+          guard total <= UInt64.max - offset, offset + total <= mount.fileSizeLimit
+          else { return .failed(FileCode.outOfRange) }
+        }
       }
       if write, offset == .max {
         // A File.write append is one atomic position reservation. Gather the
@@ -395,20 +404,11 @@ extension KernelFileContext {
         var appendFailure: UInt32? = nil
         var appendIndex: UInt64 = 0
         let most = unsafe min(mount.bounce.count, mount.volume.transferBytes)
-        while appendIndex < UInt64(bufferCount), appendFailure == nil {
-          var pair: (UInt64, UInt64) = (0, 0)
-          let copied = withUnsafeMutableBytes(of: &pair) {
-            unsafe context.calls.readBytes(from: buffers + appendIndex * 16, into: $0)
-          }
-          guard copied, userBufferInRange(pair.0, pair.1, range.lowerBound, range.upperBound)
-          else {
-            appendFailure = FileCode.invalidArgument
-            break
-          }
-          guard pair.1 <= UInt64(most) - gathered else {
-            appendFailure = FileCode.outOfRange
-            break
-          }
+        // Capacity is a fact of the copied list, so prove it before reading
+        // even the first byte the list names.
+        guard total <= UInt64(most) else { return .failed(FileCode.outOfRange) }
+        while appendIndex < UInt64(entries), appendFailure == nil {
+          let pair = unsafe Self.scatterEntry(list, at: Int(appendIndex))
           let start = Int(gathered), size = Int(pair.1)
           let piece = unsafe UnsafeMutableRawBufferPointer(
             rebasing: mount.bounce[start..<(start + size)])
@@ -436,13 +436,21 @@ extension KernelFileContext {
       var failure: UInt32? = nil
       var index: UInt64 = 0
       while index < UInt64(bufferCount), failure == nil {
-        var pair: (UInt64, UInt64) = (0, 0)
-        let copied = withUnsafeMutableBytes(of: &pair) {
-          unsafe context.calls.readBytes(from: buffers + index * 16, into: $0)
-        }
-        guard copied, userBufferInRange(pair.0, pair.1, range.lowerBound, range.upperBound) else {
-          failure = FileCode.invalidArgument
-          break
+        let pair: (UInt64, UInt64)
+        if write {
+          pair = unsafe Self.scatterEntry(list, at: Int(index))
+        } else {
+          var readPair: (UInt64, UInt64) = (0, 0)
+          let copied = withUnsafeMutableBytes(of: &readPair) {
+            unsafe context.calls.readBytes(from: buffers + index * 16, into: $0)
+          }
+          guard copied,
+            userBufferInRange(readPair.0, readPair.1, range.lowerBound, range.upperBound)
+          else {
+            failure = FileCode.invalidArgument
+            break
+          }
+          pair = readPair
         }
         let before = done
         failure = unsafe context.serverTransfer(

@@ -313,17 +313,19 @@ public final class NetPump {
   /// Shared MP_JOIN resolution state handed to listeners. Token correlation
   /// itself is fixed owner memory (decision NET-162): a lookup walks exactly
   /// the live session ids of the token in registration order, never unrelated
-  /// session population. The lookup closures reach the pump weakly so a
-  /// listener retaining this directory cannot retain the pump through it.
-  /// The worker's serialized pass is the only mutation context, so no
-  /// locking belongs here.
+  /// session population. Addresses cross this seam as inline `NetAddress`
+  /// values (decision NET-176), so listener resolution never materializes
+  /// the fixed wire form as hosted bytes. The lookup closures reach the pump
+  /// weakly so a listener retaining this directory cannot retain the pump
+  /// through it. The worker's serialized pass is the only mutation context,
+  /// so no locking belongs here.
   private final class JoinDirectory {
     private let tokenStore: PumpJoinTokenStore
     private let tokens: PumpJoinTokens
     private var factsLookup: ((UInt64) -> (
       fastClosed: Bool, hasSubflows: Bool, localKey: UInt64, peerKey: UInt64
     )?)?
-    private var joinLookup: ((UInt64, [UInt8]) -> (nonce: UInt32, addressId: UInt8)?)?
+    private var joinLookup: ((UInt64, NetAddress) -> (nonce: UInt32, addressId: UInt8)?)?
 
     init(tokenStore: PumpJoinTokenStore) {
       self.tokenStore = tokenStore
@@ -339,7 +341,7 @@ public final class NetPump {
     }
 
     func setJoinLookup(
-      _ lookup: @escaping (UInt64, [UInt8]) -> (nonce: UInt32, addressId: UInt8)?
+      _ lookup: @escaping (UInt64, NetAddress) -> (nonce: UInt32, addressId: UInt8)?
     ) {
       joinLookup = lookup
     }
@@ -375,7 +377,7 @@ public final class NetPump {
       return (localKey: session.localKey, peerKey: session.peerKey)
     }
 
-    func joinParameters(forToken token: UInt32, localAddress: [UInt8])
+    func joinParameters(forToken token: UInt32, localAddress: NetAddress)
       -> (nonce: UInt32, addressId: UInt8)?
     {
       guard let session = uniqueLiveSession(forToken: token) else { return nil }
@@ -1677,7 +1679,7 @@ public final class NetPump {
   /// Listener-consumable session-scoped nonce/address-ID resolver with the
   /// same ownership rule as makeMultipathJoinLookup.
   func makeMultipathJoinParameterResolver()
-    -> (UInt32, [UInt8]) -> (nonce: UInt32, addressId: UInt8)?
+    -> (UInt32, NetAddress) -> (nonce: UInt32, addressId: UInt8)?
   {
     let directory = joinDirectory
     return { token, address in directory.joinParameters(forToken: token, localAddress: address) }
@@ -1707,7 +1709,10 @@ public final class NetPump {
     return nil
   }
 
-  func joinParameters(forToken token: UInt32, localAddress: [UInt8])
+  /// Fixed-address MP_JOIN session parameter lookup used by listener
+  /// composition. The address is the inline wire identity all the way from
+  /// the parsed join to the session's address table.
+  func joinParameters(forToken token: UInt32, localAddress: NetAddress)
     -> (nonce: UInt32, addressId: UInt8)?
   {
     joinDirectory.joinParameters(forToken: token, localAddress: localAddress)

@@ -39,6 +39,10 @@ final class MemoryServer {
   var gone = false
   var readOnly = false
   var syncs = 0
+  /// Test-only interference hook run when a write request reaches the server.
+  /// It models another user thread changing caller memory while one kernel
+  /// write is already in flight.
+  var writeHook: ((FsRecord) -> Void)?
 
   init(requests: consuming RingEndpoint, replies: consuming RingEndpoint) {
     self.requests = requests
@@ -101,6 +105,7 @@ final class MemoryServer {
       let end = min(node.bytes.count, Int(r.offset) + Int(r.outputBytes))
       return (.ok, Array(node.bytes[Int(r.offset)..<end]), nil)
     case .write:
+      writeHook?(r)
       guard node.type == .file else { return (.invalid, [], nil) }
       let at = r.offset == .max ? node.bytes.count : Int(r.offset)
       if node.bytes.count < at + input.count {

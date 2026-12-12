@@ -1518,19 +1518,19 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       // megabytes first.
       let length = words[3]
       let worker = context.worker
-      let raw: [UInt8]
+      let fixedName: InterfaceName
       if length == 0 {
-        raw = []
+        fixedName = InterfaceName()
       } else {
         guard length <= UInt64(Int.max), let interfaceName = worker.interfaceName,
           UInt64(interfaceName.count) == length,
           let copied = context.copyIn(address: words[2], bytes: Int(length)), copied.count == Int(length),
-          validUtf8(copied)
+          let parsed = InterfaceName(copied)
         else { return endpointCallError(1) }
-        raw = copied
+        fixedName = parsed
       }
       return withEndpoint(words[0], need: 512) { koid in
-        endpointOptionResult(worker.setBindToInterface(koid, name: raw))
+        endpointOptionResult(worker.setBindToInterface(koid, name: fixedName))
       }
     }
     if words[1] == 21 {

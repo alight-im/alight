@@ -1,3 +1,4 @@
+import TarwinTaskCore
 import TarwinTaskProtocol
 import Testing
 
@@ -16,10 +17,11 @@ import Testing
     (.suspendThread(id: 17), header(6) + word(17)),
     (.resumeThread(id: 18), header(7) + word(18)),
     (.terminateThread(id: 24), header(13) + word(24)),
-    (.setThreadPolicy(id: 25, policy: 1, periodNanos: 26, computationNanos: 13,
-      constraintNanos: 20), header(14) + word(25) + word(1) + word(26) + word(13) + word(20)),
-    (.setThreadPolicy(id: 25, policy: 5, periodNanos: 0, computationNanos: 0,
-      constraintNanos: 0), header(14) + word(25) + word(5) + word(0) + word(0) + word(0)),
+    (.setThreadPolicy(
+      id: 25, policy: .realtime(commandRealtimeContract(period: 26, computation: 13, constraint: 20))),
+      header(14) + word(25) + word(1) + word(26) + word(13) + word(20)),
+    (.setThreadPolicy(id: 25, policy: .utility),
+      header(14) + word(25) + word(5) + word(0) + word(0) + word(0)),
     (.terminate, header(8)),
     (.snapshot(address: 19, size: 20), header(9) + word(19) + word(20)),
     (.threadIdentity(id: 21), header(10) + word(21)),
@@ -73,6 +75,23 @@ import Testing
   #expect(tryDecode(reserved) == nil)
 }
 
+@Test func threadPolicyValidationUsesTheCanonicalRealtimeContract() {
+  let maximum = commandRealtimeContract(
+    period: UInt64.max, computation: UInt64.max, constraint: UInt64.max)
+  #expect(
+    TaskThreadPolicy(
+      wireValue: 1, periodNanos: UInt64.max, computationNanos: UInt64.max,
+      constraintNanos: UInt64.max) == .realtime(maximum))
+  #expect(
+    TaskThreadPolicy(wireValue: 2, periodNanos: 0, computationNanos: 0, constraintNanos: 0)
+      == .default)
+  #expect(TaskThreadPolicy(wireValue: 6, periodNanos: 0, computationNanos: 0, constraintNanos: 0) == nil)
+  #expect(TaskThreadPolicy(wireValue: 1, periodNanos: 10, computationNanos: 0, constraintNanos: 1) == nil)
+  #expect(TaskThreadPolicy(wireValue: 1, periodNanos: 10, computationNanos: 6, constraintNanos: 5) == nil)
+  #expect(TaskThreadPolicy(wireValue: 1, periodNanos: 10, computationNanos: 5, constraintNanos: 11) == nil)
+  #expect(TaskThreadPolicy(wireValue: 3, periodNanos: 1, computationNanos: 0, constraintNanos: 0) == nil)
+}
+
 @Test func signedStatusWireBytes() {
   var bytes = [UInt8](repeating: 0, count: 8)
   #expect(bytes.withUnsafeMutableBytes { TaskCommandReply(status: -2).encode(into: $0) })
@@ -105,6 +124,12 @@ import Testing
   #expect(data?.withBytes { Array($0) } == original)
   bytes[19] = 1
   #expect(bytes.withUnsafeBytes { TaskCommandReply(decoding: $0) } == nil)
+}
+
+private func commandRealtimeContract(
+  period: UInt64, computation: UInt64, constraint: UInt64
+) -> ThreadRealtimeContract {
+  ThreadRealtimeContract(period: period, computation: computation, constraint: constraint)!
 }
 
 private func tryDecode(_ bytes: [UInt8]) -> TaskCommand? {

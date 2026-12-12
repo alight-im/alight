@@ -15,7 +15,10 @@ final class Harness {
   let pins: FenceWordPins
   private var nextKoid: UInt64 = 0x1000
 
-  init(objects: Int, frames: Int, pins: Int, objectPages: Int = 2) {
+  init(
+    objects: Int, frames: Int, pins: Int, objectPages: Int = 2,
+    contiguousPages: Range<Int>? = nil, physicalPages: Range<Int>? = nil
+  ) {
     self.objectPages = objectPages
     let records = UnsafeMutableBufferPointer<MemoryObjectRecord>.allocate(capacity: objects)
     let entries = UnsafeMutableBufferPointer<MemoryObjectPage>.allocate(
@@ -24,9 +27,18 @@ final class Harness {
     bytes = .allocate(byteCount: frames * pageBytes, alignment: pageBytes)
     let index = UnsafeMutablePointer<MemoryObjectSpaceIndex>.allocate(capacity: 1)
     index.initialize(to: MemoryObjectSpaceIndex())
+    func bitmap(for pages: Range<Int>?) -> UnsafeBufferPointer<UInt64>? {
+      guard let pages else { return nil }
+      let words = (frames + 63) / 64
+      let storage = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: words)
+      storage.initialize(repeating: 0)
+      for page in pages { storage[page / 64] |= UInt64(1) << UInt64(page % 64) }
+      return UnsafeBufferPointer(storage)
+    }
     let space = MemoryObjectSpace(
       objects: records, entries: entries, pages: slots, bytes: bytes, index: index,
-      pageCapacity: objectPages, pageSize: pageBytes)!
+      pageCapacity: objectPages, pageSize: pageBytes,
+      contiguousReserve: bitmap(for: contiguousPages), physicalMemory: bitmap(for: physicalPages))!
     composition.initialize(
       to: MemoryComposition(
         objects: space,

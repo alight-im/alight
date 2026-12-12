@@ -7,7 +7,7 @@ var products: [Product] = [
   .library(name: "TarwinTaskTransport", targets: ["TarwinTaskTransport"]),
 ]
 var targets: [Target] = [
-  .target(name: "TarwinTaskProtocol"),
+  .target(name: "TarwinTaskProtocol", dependencies: ["TarwinTaskCore"]),
   .target(name: "TarwinTaskCore"),
   .target(name: "TarwinTaskTransport", dependencies: ["TarwinTaskProtocol"]),
   .testTarget(name: "TarwinTaskProtocolTests", dependencies: ["TarwinTaskProtocol"]),

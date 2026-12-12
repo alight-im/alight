@@ -232,6 +232,62 @@ final class ServerVolumeCallTests: XCTestCase {
       server.text("note").map { String($0.suffix(7000)) }, String(repeating: "d", count: 7000))
   }
 
+  /// A scatter write is one system call with one shape. Another thread may
+  /// rewrite the caller's list while an early request is at the server, but
+  /// validation and every later request still use the kernel's copied list.
+  func testAServerWriteUsesOneCopiedScatterList() throws {
+    let host = CallHost()
+    let server = host.serve()
+    server.add(1, "note")
+    var c = Caller(host)
+    let root = c.serverRoot()
+    let note = lookup(&c, root, "note")
+    let file = open(&c, note.result0, mode: TrfsOpenMode.read | TrfsOpenMode.write)
+    XCTAssertEqual(file.error, 0)
+
+    let firstBytes = [UInt8](repeating: 0x61, count: 5000)
+    let secondBytes = [UInt8](repeating: 0x62, count: 4000)
+    let first = c.put(firstBytes, at: 4096)
+    let second = c.put(secondBytes, at: 12288)
+    let list = c.put(words([first, 5000, second, 4000]), at: 2048)
+    var interfered = false
+    server.writeHook = { request in
+      guard !interfered, request.offset == 0 else { return }
+      interfered = true
+      // Make the second entry impossible as user memory now describes it.
+      // A use of this changed list would end the write after the first entry.
+      for byte in 0..<8 { host.user[2048 + 16 + 8 + byte] = 0xff }
+    }
+    let written = c.submit(TarwinCall.fileWrite, [file.result0, 0, list, 2])
+    XCTAssertTrue(interfered)
+    XCTAssertEqual(written.error, 0)
+    XCTAssertEqual(written.result0, 9000)
+    XCTAssertEqual(
+      server.text("note"), String(decoding: firstBytes + secondBytes, as: UTF8.self))
+    XCTAssertEqual(server.seen.filter { $0.op == .write }.map { $0.inputBytes }, [5000, 4000])
+
+    // The same Appendix A.3 bound as a TRFS mount: all 1,024 entries fit the
+    // pinned copy, including empty entries. Entry 1,025 is outside the call
+    // surface and is refused synchronously before the mount or server is asked.
+    let pattern: [UInt8] = [3, 1, 4, 1, 5, 9, 2, 6, 5, 3]
+    let data = c.put(pattern, at: 61440)
+    var entries: [UInt64] = []
+    for index in 0..<1024 {
+      entries.append(data)
+      entries.append(index == 0 ? 10 : index == 1023 ? 1 : 0)
+    }
+    let widest = c.put(words(entries), at: 40960)
+    let widestWrite = c.submit(TarwinCall.fileWrite, [file.result0, 0, widest, 1024])
+    XCTAssertEqual(widestWrite.error, 0)
+    XCTAssertEqual(widestWrite.result0, 11)
+    let writesBefore = server.seen.filter { $0.op == .write }.count
+    let refused = c.call(
+      TarwinCall.fileWrite, [file.result0, 0, widest, 1025, c.port, c.key + 1])
+    XCTAssertEqual(refused.status, syscallStatus(1, 1))
+    XCTAssertNil(c.take())
+    XCTAssertEqual(server.seen.filter { $0.op == .write }.count, writesBefore)
+  }
+
   func testChangesGoToTheServer() throws {
     let host = CallHost()
     let server = host.serve()

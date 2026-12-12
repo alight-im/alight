@@ -3197,6 +3197,15 @@ public struct NetInterface: Equatable, Sendable {
     addressWords.withUnsafeMutableBufferPointer { body(InterfaceAddressList(attaching: $0)!) }
   }
 
+  /// Scoped fixed snapshot of the interface inventory for composition
+  /// inside this package. The legacy owner still retains the words and the
+  /// snapshot does not mutate them, but consumers through this seam see
+  /// only the fixed list representation and need not materialize one hosted
+  /// record array merely to copy the inventory.
+  func withFixedAddressSnapshot<R>(_ body: (InterfaceAddressList) -> R) -> R {
+    withAddresses(body)
+  }
+
   public var addresses: [InterfaceAddress] {
     withAddresses { list in (0..<list.count).map { list[$0] } }
   }

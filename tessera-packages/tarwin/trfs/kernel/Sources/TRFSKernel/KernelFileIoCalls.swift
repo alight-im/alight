@@ -80,7 +80,7 @@ extension KernelFileContext: FileIoContext {
   /// (pointer, byte count) pairs; `list` is the mount's kernel copy, so the
   /// user cannot change it between validation and the write transaction.
   // Invariant: `index` names a whole 16-byte entry inside `list`.
-  private static func scatterEntry(_ list: UnsafeRawBufferPointer, at index: Int) -> (UInt64, UInt64) {
+  static func scatterEntry(_ list: UnsafeRawBufferPointer, at index: Int) -> (UInt64, UInt64) {
     let at = index * 16
     return unsafe (
       UInt64(littleEndian: list.loadUnaligned(fromByteOffset: at, as: UInt64.self)),

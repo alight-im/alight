@@ -177,16 +177,25 @@ final class NetInterfaceTests: XCTestCase {
   }
 
   func testWorkerRegistrationCompositionCarriesMtuKindAndOffloads() {
-    let registration = NetInterface(
+    var registration = NetInterface(
       index: 7, name: Array("en7".utf8), kind: .hardware, hardwareAddress: mac,
       mtuRange: 1280...9000, queueCount: 1,
       offloads: [.checksum, .udpSegmentation], link: .up)!
+    XCTAssertTrue(
+      registration.assign(
+        InterfaceAddress(family: .v4, bytes: [10, 0, 0, 7], prefixLength: 24)!, at: 0))
     let worker = NetWorker(
       capacity: 4, registration: registration, linkMtu: 1280, entropy: { (9, nil) })
     XCTAssertNotNil(worker)
     XCTAssertEqual(worker?.interface, 7)
     XCTAssertEqual(worker?.epoch, registration.epoch)
-    XCTAssertEqual(worker?.interfaceName, Array("en7".utf8))
+    XCTAssertEqual(worker?.interfaceName, InterfaceName(Array("en7".utf8)))
+    // Fixed registration composition carries the assigned address inventory
+    // without passing through the legacy array spelling of that inventory.
+    XCTAssertEqual(worker?.sourceAddress(forRemote: [10, 0, 0, 42], at: 0), [10, 0, 0, 7])
+    XCTAssertEqual(
+      worker?.sourceAddress(forRemote: NetAddress(v4: 0x0a00_002a), at: 0),
+      NetAddress(v4: 0x0a00_0007))
     XCTAssertEqual(worker?.linkMtu, 1280)
     XCTAssertFalse(worker?.loopback ?? true)
     XCTAssertTrue(worker?.pump.tcpChecksumOffload ?? false)

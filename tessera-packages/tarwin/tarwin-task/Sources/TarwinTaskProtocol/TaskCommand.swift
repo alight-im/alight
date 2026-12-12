@@ -1,3 +1,62 @@
+import TarwinTaskCore
+
+/// The validated thread-policy value carried by command opcode 14. Policy one
+/// owns a canonical realtime contract, so invalid computation, constraint or
+/// period triples are unrepresentable in commands constructed in-process. The
+/// non-realtime classes carry no scalar triple on the wire or in this value.
+public enum TaskThreadPolicy: Equatable, Sendable {
+  case userInteractive
+  case realtime(ThreadRealtimeContract)
+  case `default`
+  case background
+  case userInitiated
+  case utility
+
+  /// Decode one wire policy number and its three scalar realtime fields.
+  /// Non-realtime classes are exact only when all three fields are zero;
+  /// realtime uses the task owner's canonical scalar assessment rather than a
+  /// transport-local copy of its ordering rules.
+  public init?(
+    wireValue: UInt32,
+    periodNanos: UInt64,
+    computationNanos: UInt64,
+    constraintNanos: UInt64
+  ) {
+    if wireValue == 1 {
+      guard case .valid(let contract) = ThreadRealtimeContract.assess(
+        period: periodNanos, computation: computationNanos, constraint: constraintNanos)
+      else { return nil }
+      self = .realtime(contract)
+      return
+    }
+    guard periodNanos == 0, computationNanos == 0, constraintNanos == 0 else { return nil }
+    switch wireValue {
+    case 0: self = .userInteractive
+    case 2: self = .default
+    case 3: self = .background
+    case 4: self = .userInitiated
+    case 5: self = .utility
+    default: return nil
+    }
+  }
+
+  public var wireValue: UInt32 {
+    switch self {
+    case .userInteractive: 0
+    case .realtime: 1
+    case .default: 2
+    case .background: 3
+    case .userInitiated: 4
+    case .utility: 5
+    }
+  }
+
+  public var realtimeContract: ThreadRealtimeContract? {
+    guard case .realtime(let contract) = self else { return nil }
+    return contract
+  }
+}
+
 /// The Mach header and any memory-entry descriptor precede this payload.
 public enum TaskCommand: Sendable {
   case map(TaskMapping)
@@ -8,9 +67,7 @@ public enum TaskCommand: Sendable {
   case suspendThread(id: UInt64)
   case resumeThread(id: UInt64)
   case terminateThread(id: UInt64)
-  case setThreadPolicy(
-    id: UInt64, policy: UInt32, periodNanos: UInt64, computationNanos: UInt64,
-    constraintNanos: UInt64)
+  case setThreadPolicy(id: UInt64, policy: TaskThreadPolicy)
   case terminate
   case snapshot(address: UInt64, size: UInt64)
   case threadIdentity(id: UInt64)
@@ -127,18 +184,21 @@ public enum TaskCommand: Sendable {
       self = .terminateThread(id: read64(bytes, 8))
     case .setThreadPolicy:
       let policy = read32(bytes, 16)
-      let period = read64(bytes, 24)
-      let computation = read64(bytes, 32)
-      let constraint = read64(bytes, 40)
-      guard read32(bytes, 20) == 0, policy <= 5 else { return nil }
+      let realtimeBytes = UnsafeRawBufferPointer(rebasing: bytes.dropFirst(24))
+      guard read32(bytes, 20) == 0 else { return nil }
+      let threadPolicy: TaskThreadPolicy
       if policy == 1 {
-        guard computation != 0, computation <= constraint, constraint <= period else { return nil }
+        guard case .valid(let contract) = ThreadRealtimePolicyWire.parse(realtimeBytes)
+        else { return nil }
+        threadPolicy = .realtime(contract)
       } else {
-        guard period == 0, computation == 0, constraint == 0 else { return nil }
+        guard realtimeBytes.allSatisfy({ $0 == 0 }),
+          let decoded = TaskThreadPolicy(
+            wireValue: policy, periodNanos: 0, computationNanos: 0, constraintNanos: 0)
+        else { return nil }
+        threadPolicy = decoded
       }
-      self = .setThreadPolicy(
-        id: read64(bytes, 8), policy: policy, periodNanos: period,
-        computationNanos: computation, constraintNanos: constraint)
+      self = .setThreadPolicy(id: read64(bytes, 8), policy: threadPolicy)
     case .terminate:
       self = .terminate
     case .snapshot:
@@ -201,13 +261,19 @@ public enum TaskCommand: Sendable {
       write(UInt32(0), bytes, 284)
     case .suspendThread(let id), .resumeThread(let id), .threadIdentity(let id), .terminateThread(let id):
       write(id, bytes, 8)
-    case .setThreadPolicy(let id, let policy, let period, let computation, let constraint):
+    case .setThreadPolicy(let id, let policy):
       write(id, bytes, 8)
-      write(policy, bytes, 16)
+      write(policy.wireValue, bytes, 16)
       write(UInt32(0), bytes, 20)
-      write(period, bytes, 24)
-      write(computation, bytes, 32)
-      write(constraint, bytes, 40)
+      if let realtime = policy.realtimeContract {
+        guard ThreadRealtimePolicyWire.write(
+          realtime, into: UnsafeMutableRawBufferPointer(rebasing: bytes.dropFirst(24)))
+        else { return false }
+      } else {
+        write(UInt64(0), bytes, 24)
+        write(UInt64(0), bytes, 32)
+        write(UInt64(0), bytes, 40)
+      }
     case .readMemory(let address, let size), .writeMemory(let address, .staged(let size)):
       guard size > 0, size <= TaskMemoryTransfer.maximumSize,
         opcode == .readMemory || size > TaskMemoryTransfer.inlineLimit

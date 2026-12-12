@@ -29,11 +29,13 @@ public final class NetWorker {
   /// nil until composition attaches one — loopback-only workers need none.
   public var bridge: NetTxBridge?
   /// Interface index, epoch and composition-assigned UTF-8 name this
-  /// generation serves. The name is the exact BindToInterface identity;
-  /// nil means composition has not named the interface.
+  /// generation serves. The name is the exact BindToInterface identity,
+  /// held inline in the fixed thirty-two-byte wire representation rather
+  /// than owned as hosted bytes (decision NET-176); nil means composition
+  /// has not named the interface.
   public let interface: UInt32
   public let epoch: UInt64
-  public let interfaceName: [UInt8]?
+  public let interfaceName: InterfaceName?
   /// True when this generation serves the driverless loopback interface:
   /// transmit is input reinjection after the interface's own fair/paced
   /// transmit queue admits it, never driver-ring publication.
@@ -212,7 +214,7 @@ public final class NetWorker {
 
   public init(
     capacity: Int, interface: UInt32, epoch: UInt64, bridge: NetTxBridge? = nil,
-    entropy: @escaping () -> (UInt32, UInt32?), interfaceName: [UInt8]? = nil,
+    entropy: @escaping () -> (UInt32, UInt32?), fixedInterfaceName: InterfaceName? = nil,
     fastOpenKeys: (() -> TcpFastOpenCookieAuthority.Keys)? = nil,
     fastOpenCookieLifetime: UInt64 = 900_000_000_000,
     rssIngress: RssIngress? = nil, loopback: Bool = false, linkMtu: UInt32 = 1500,
@@ -412,7 +414,7 @@ public final class NetWorker {
     self.epoch = epoch
     self.bridge = bridge
     self.entropy = entropy
-    self.interfaceName = interfaceName
+    self.interfaceName = fixedInterfaceName
     self.fastOpenKeys = fastOpenKeys
     self.fastOpenCookieLifetime = fastOpenCookieLifetime
     self.loopback = loopback
@@ -455,6 +457,53 @@ public final class NetWorker {
     }
   }
 
+  /// Legacy hosted construction with the interface name spelled as bytes.
+  /// The bytes are validated once at this boundary into the same inline
+  /// identity the fixed constructor takes; invalid or overlong bytes mean
+  /// no composition name, the same effective BindToInterface refusal they
+  /// already produced. Construction without a hosted name resolves directly
+  /// to the fixed designated form; only this explicitly spelled legacy input
+  /// crosses the byte-array seam.
+  public convenience init(
+    capacity: Int, interface: UInt32, epoch: UInt64, bridge: NetTxBridge? = nil,
+    entropy: @escaping () -> (UInt32, UInt32?), interfaceName: [UInt8]?,
+    fastOpenKeys: (() -> TcpFastOpenCookieAuthority.Keys)? = nil,
+    fastOpenCookieLifetime: UInt64 = 900_000_000_000,
+    rssIngress: RssIngress? = nil, loopback: Bool = false, linkMtu: UInt32 = 1500,
+    interfaceOffloads: InterfaceOffloads? = nil,
+    interfaceAddressLimit: Int = InterfaceAddressList.limitBound,
+    endpointLimit requestedEndpointLimit: Int? = nil,
+    pingCapacity: Int = 64, pacingFlowCapacity: Int = 1024,
+    membershipGroupCapacity: Int = 1024, membershipSourceCapacity: Int = 1024,
+    applicationPolicyCapacity requestedApplicationPolicyCapacity: Int? = nil,
+    endpointFilterCapacity requestedEndpointFilterCapacity: Int? = nil,
+    driverQueueCapacity requestedDriverQueueCapacity: Int? = nil,
+    streamSourceCapacity requestedStreamSourceCapacity: Int? = nil,
+    referencedTransmitCapacity requestedReferencedTransmitCapacity: Int? = nil,
+    tunnelRouteCapacity requestedTunnelRouteCapacity: Int? = nil,
+    tunnelRouteLimitPerTunnel requestedTunnelRouteLimitPerTunnel: Int? = nil,
+    tunnelRouteMemoSlots: Int = 1024
+  ) {
+    self.init(
+      capacity: capacity, interface: interface, epoch: epoch, bridge: bridge,
+      entropy: entropy, fixedInterfaceName: interfaceName.flatMap { InterfaceName($0) },
+      fastOpenKeys: fastOpenKeys, fastOpenCookieLifetime: fastOpenCookieLifetime,
+      rssIngress: rssIngress, loopback: loopback, linkMtu: linkMtu,
+      interfaceOffloads: interfaceOffloads, interfaceAddressLimit: interfaceAddressLimit,
+      endpointLimit: requestedEndpointLimit,
+      pingCapacity: pingCapacity, pacingFlowCapacity: pacingFlowCapacity,
+      membershipGroupCapacity: membershipGroupCapacity,
+      membershipSourceCapacity: membershipSourceCapacity,
+      applicationPolicyCapacity: requestedApplicationPolicyCapacity,
+      endpointFilterCapacity: requestedEndpointFilterCapacity,
+      driverQueueCapacity: requestedDriverQueueCapacity,
+      streamSourceCapacity: requestedStreamSourceCapacity,
+      referencedTransmitCapacity: requestedReferencedTransmitCapacity,
+      tunnelRouteCapacity: requestedTunnelRouteCapacity,
+      tunnelRouteLimitPerTunnel: requestedTunnelRouteLimitPerTunnel,
+      tunnelRouteMemoSlots: tunnelRouteMemoSlots)
+  }
+
   /// Compose a worker directly from its interface registration. This is the
   /// preferred construction: RSS shape, loopback kind, offload consumption,
   /// identity and epoch cannot drift apart, and the composition-selected
@@ -481,7 +530,7 @@ public final class NetWorker {
     guard registration.kind == .loopback || steering != nil else { return nil }
     self.init(
       capacity: capacity, interface: registration.index, epoch: registration.epoch,
-      bridge: bridge, entropy: entropy, interfaceName: registration.name,
+      bridge: bridge, entropy: entropy, fixedInterfaceName: registration.registration.name,
       fastOpenKeys: fastOpenKeys, fastOpenCookieLifetime: fastOpenCookieLifetime,
       rssIngress: steering, loopback: registration.kind == .loopback,
       linkMtu: linkMtu, interfaceOffloads: registration.offloads,
@@ -495,15 +544,35 @@ public final class NetWorker {
       tunnelRouteLimitPerTunnel: tunnelRouteLimitPerTunnel,
       tunnelRouteMemoSlots: tunnelRouteMemoSlots)
     // A NetInterface's own fixed list enforces the same limit as it is
-    // mutated, so this initial replacement cannot fail.
-    _ = updateInterfaceAddresses(registration.addresses)
+    // mutated, so this initial replacement cannot fail. The handoff copies
+    // fixed record to fixed record rather than materializing the interface
+    // inventory as hosted array elements (decision NET-176).
+    _ = registration.withFixedAddressSnapshot { updateInterfaceAddresses($0) }
   }
 
-  /// Replace the source-address inventory for this interface generation.
+  /// Replace the source-address inventory from fixed interface storage.
   /// Address assignment is serialized network-service policy; the worker
   /// stores only the current facts and never derives them from traffic.
   /// False, changing nothing, means the replacement names more records than
   /// the generation's fixed interface inventory holds.
+  @discardableResult
+  public func updateInterfaceAddresses(_ source: InterfaceAddressList) -> Bool {
+    guard source.count <= interfaceAddresses.limit else { return false }
+    interfaceAddresses.removeAll()
+    var position = 0
+    while position < source.count {
+      // Capacity was proven above and reassignment of a duplicate only
+      // refreshes that record, so admission cannot fail after validation.
+      _ = interfaceAddresses.assign(source[position], at: clock)
+      position += 1
+    }
+    interfaceInventoryDidReplace()
+    return true
+  }
+
+  /// Legacy hosted form of fixed interface-inventory replacement. Array
+  /// input is validated one record at a time into the same fixed inventory;
+  /// registration composition uses the fixed form directly.
   @discardableResult
   public func updateInterfaceAddresses(_ addresses: [InterfaceAddress]) -> Bool {
     guard addresses.count <= interfaceAddresses.limit else { return false }
@@ -513,9 +582,16 @@ public final class NetWorker {
       // refreshes that record, so admission cannot fail after validation.
       _ = interfaceAddresses.assign(address, at: clock)
     }
+    interfaceInventoryDidReplace()
+    return true
+  }
+
+  /// Propagate one completed interface-inventory replacement to dependent
+  /// fixed membership policy. Both replacement forms share exactly this
+  /// publication step so fixed and hosted composition cannot drift.
+  private func interfaceInventoryDidReplace() {
     pump.setMembershipSource(membershipSource(.v4), interface: UInt64(interface), family: .v4)
     pump.setMembershipSource(membershipSource(.v6), interface: UInt64(interface), family: .v6)
-    return true
   }
 
   // MARK: - packet-filter hooks (§21.3, §27.3)
@@ -694,32 +770,27 @@ public final class NetWorker {
     !address.isEmpty && address.allSatisfy { $0 == 0 }
   }
 
-  private static func isLoopbackAddress(_ address: [UInt8]) -> Bool {
-    if address.count == 4 { return address[0] == 127 }
-    if address.count == 16 {
-      return address.dropLast().allSatisfy { $0 == 0 } && address.last == 1
-    }
-    return false
+  private static func isLoopback(_ address: NetAddress) -> Bool {
+    address.isV6 ? address.isLoopbackV6 : address.high >> 56 == 127
   }
 
-  private static func isLinkLocalAddress(_ address: [UInt8]) -> Bool {
-    if address.count == 4 { return address[0] == 169 && address[1] == 254 }
-    return address.count == 16 && address[0] == 0xfe && address[1] & 0xc0 == 0x80
+  private static func isLinkLocal(_ address: NetAddress) -> Bool {
+    address.isV6 ? address.isLinkLocalV6 : address.high >> 48 == 0xa9fe
   }
 
-  /// Choose the interface source for a remote tuple. This is deliberately
-  /// the small correct portion of source selection that belongs in the
-  /// per-interface worker: exact loopback first, link-local for link-local
-  /// traffic, then a preferred non-link-local unicast, with valid lifetime
-  /// and preferred lifetime enforced. IPv6 temporary addresses keep RFC
-  /// 8981 preference, while stable ordinary candidates use RFC 6724 rule
-  /// 8's longest matching prefix capped by the candidate's own prefix.
-  /// Multi-interface policy and RFC 6724 destination ordering remain
-  /// network-service composition.
-  public func sourceAddress(forRemote remote: [UInt8], at now: UInt64) -> [UInt8]? {
-    let family: IpFamily = remote.count == 4 ? .v4 : remote.count == 16 ? .v6 : .v4
-    guard remote.count == 4 || remote.count == 16 else { return nil }
-    let remoteAddress = remote.withPacketBytes { NetAddress($0) }
+  /// Choose the interface source for a fixed remote identity. This is
+  /// deliberately the small correct portion of source selection that
+  /// belongs in the per-interface worker: exact loopback first, link-local
+  /// for link-local traffic, then a preferred non-link-local unicast, with
+  /// valid lifetime and preferred lifetime enforced. IPv6 temporary
+  /// addresses keep RFC 8981 preference, while stable ordinary candidates
+  /// use RFC 6724 rule 8's longest matching prefix capped by the
+  /// candidate's own prefix. Multi-interface policy and RFC 6724
+  /// destination ordering remain network-service composition. The scan is
+  /// fixed inventory in, fixed identity out (decision NET-176); hosted
+  /// callers materialize bytes only at their own seam.
+  public func sourceAddress(forRemote remote: NetAddress, at now: UInt64) -> NetAddress? {
+    let family = remote.family
     var first: InterfaceAddress?
     var firstLoopback: InterfaceAddress?
     var firstLinkLocal: InterfaceAddress?
@@ -731,22 +802,20 @@ public final class NetWorker {
       let candidate = interfaceAddresses[position]
       position += 1
       guard candidate.family == family, candidate.valid(at: now), candidate.preferred(at: now),
-        !Self.isUnspecifiedAddress(candidate.bytes)
+        !candidate.address.isUnspecified
       else { continue }
       if first == nil { first = candidate }
-      let loopback = Self.isLoopbackAddress(candidate.bytes)
-      let linkLocal = Self.isLinkLocalAddress(candidate.bytes)
+      let loopback = Self.isLoopback(candidate.address)
+      let linkLocal = Self.isLinkLocal(candidate.address)
       if loopback, firstLoopback == nil { firstLoopback = candidate }
       if linkLocal, firstLinkLocal == nil { firstLinkLocal = candidate }
       guard !loopback, !linkLocal else { continue }
-      let match: Int
-      if family == .v6, let remoteAddress {
-        match = min(
-          candidate.address.commonV6PrefixLength(with: remoteAddress),
+      let match =
+        family == .v6
+        ? min(
+          candidate.address.commonV6PrefixLength(with: remote),
           Int(candidate.prefixLength))
-      } else {
-        match = 0
-      }
+        : 0
       if bestOrdinary == nil || match > bestOrdinaryMatch {
         bestOrdinary = candidate
         bestOrdinaryMatch = match
@@ -756,13 +825,21 @@ public final class NetWorker {
       }
     }
     guard first != nil else { return nil }
-    if Self.isLoopbackAddress(remote), let loopback = firstLoopback { return loopback.bytes }
-    if Self.isLinkLocalAddress(remote), let linkLocal = firstLinkLocal { return linkLocal.bytes }
+    if Self.isLoopback(remote), let loopback = firstLoopback { return loopback.address }
+    if Self.isLinkLocal(remote), let linkLocal = firstLinkLocal { return linkLocal.address }
     // RFC 8981: a valid preferred temporary address is the ordinary
     // outgoing source before the stable address of the same scope. It does
     // not override exact loopback or link-local selection above.
-    if let temporary = firstTemporary { return temporary.bytes }
-    return bestOrdinary?.bytes ?? first?.bytes
+    if let temporary = firstTemporary { return temporary.address }
+    return bestOrdinary?.address ?? first?.address
+  }
+
+  /// Legacy hosted form of fixed interface source selection. Bytes that do
+  /// not spell exactly one IP address have no source; valid input materializes
+  /// only the selected identity back into hosted bytes.
+  public func sourceAddress(forRemote remote: [UInt8], at now: UInt64) -> [UInt8]? {
+    guard let fixedRemote = remote.withPacketBytes({ NetAddress($0) }) else { return nil }
+    return sourceAddress(forRemote: fixedRemote, at: now)?.bytes
   }
 
   /// RFC 4443 §2.2 source selection for ICMPv6 errors originated by this
@@ -772,19 +849,23 @@ public final class NetWorker {
   private func icmp6ErrorSource(
     replyDestination: [UInt8], originalDestination: [UInt8], at now: UInt64
   ) -> [UInt8]? {
-    guard replyDestination.count == 16, originalDestination.count == 16 else { return nil }
+    guard
+      let replyFixed = replyDestination.withPacketBytes({ NetAddress($0) }),
+      let originalFixed = originalDestination.withPacketBytes({ NetAddress($0) }),
+      replyFixed.isV6, originalFixed.isV6
+    else { return nil }
     var assigned = false
     var position = 0
     while position < interfaceAddresses.count {
       let address = interfaceAddresses[position]
       position += 1
-      if address.family == .v6 && address.bytes == originalDestination && address.valid(at: now) {
+      if address.family == .v6 && address.address == originalFixed && address.valid(at: now) {
         assigned = true
         break
       }
     }
     if assigned { return originalDestination }
-    return sourceAddress(forRemote: replyDestination, at: now)
+    return sourceAddress(forRemote: replyFixed, at: now)?.bytes
   }
 
   /// Resolve the wire source for an endpoint whose binding may be wildcard.
@@ -798,7 +879,8 @@ public final class NetWorker {
     // wildcard: a 0.0.0.0 bind must not admit an IPv6 connect.
     if let bound, bound.count != remote.count { return nil }
     if let bound, !Self.isUnspecifiedAddress(bound) { return bound }
-    return sourceAddress(forRemote: remote, at: now)
+    guard let fixedRemote = remote.withPacketBytes({ NetAddress($0) }) else { return nil }
+    return sourceAddress(forRemote: fixedRemote, at: now)?.bytes
   }
 
   /// Normalize an endpoint-surface destination into its wire address. On a
@@ -1889,10 +1971,11 @@ public final class NetWorker {
     )
     let negotiatedReceiveBytes = configuredStreamReceiveBytes(koid, fallback: receiveBytes)
     func makeListener(_ listenerLocal: [UInt8]) -> TcpListener? {
-      TcpListener(
-        serverEntitled: true, local: listenerLocal, port: port, interface: UInt64(interface),
+      guard let fixedLocal = NetAddress(listenerLocal) else { return nil }
+      return TcpListener(
+        serverEntitled: true, local: fixedLocal, port: port, interface: UInt64(interface),
         epoch: epoch, backlog: backlog, receiveBytes: negotiatedReceiveBytes, control: control,
-        fastOpen: fastOpenAuthority,
+        fastOpen: fastOpenAuthority?.listenerAuthority,
         multipathKeys: multipathKeys ?? sessionEntropy, multipathJoin: join,
         multipathJoinParameters: multipathJoin == nil
           ? pump.makeMultipathJoinParameterResolver() : nil)
@@ -3101,10 +3184,8 @@ public final class NetWorker {
       let address = interfaceAddresses[position]
       position += 1
       guard address.family == family, address.valid(at: clock) else { continue }
-      if Self.isUnspecifiedAddress(address.bytes) || Self.isLoopbackAddress(address.bytes) {
-        continue
-      }
-      if family == .v4 || Self.isLinkLocalAddress(address.bytes) { return address.bytes }
+      if address.address.isUnspecified || Self.isLoopback(address.address) { continue }
+      if family == .v4 || Self.isLinkLocal(address.address) { return address.bytes }
     }
     return [UInt8](repeating: 0, count: family == .v4 ? 4 : 16)
   }
@@ -3300,19 +3381,28 @@ public final class NetWorker {
   /// generation of exactly one interface, so an exact name match is the
   /// route constraint itself: every bind, listener, connection and datagram
   /// egress of this worker is already confined to that interface. Unknown
-  /// names are rejected rather than silently becoming unconstrained.
+  /// names are rejected rather than silently becoming unconstrained. The
+  /// fixed form is the worker's canonical comparison; empty clears the
+  /// binding.
   @discardableResult
-  public func setBindToInterface(_ koid: UInt64, name: [UInt8]) -> EndpointError? {
+  public func setBindToInterface(_ koid: UInt64, name: InterfaceName) -> EndpointError? {
     guard endpoints[koid] != nil else { return .unknownEndpoint }
     if name.isEmpty {
       mutateEndpointOptions(koid) { $0.bindToInterface = nil }
       return nil
     }
-    guard let interfaceName, interfaceName == name,
-      let fixedName = InterfaceName(name)
-    else { return .invalidTuple }
-    mutateEndpointOptions(koid) { $0.bindToInterface = fixedName }
+    guard interfaceName == name else { return .invalidTuple }
+    mutateEndpointOptions(koid) { $0.bindToInterface = name }
     return nil
+  }
+
+  /// Hosted byte-array form of fixed BindToInterface mutation. The bytes
+  /// must spell one valid UTF-8 interface identity; invalid or overlong
+  /// input is an invalid tuple, never a lossy different identity.
+  @discardableResult
+  public func setBindToInterface(_ koid: UInt64, name: [UInt8]) -> EndpointError? {
+    guard let fixedName = InterfaceName(name) else { return .invalidTuple }
+    return setBindToInterface(koid, name: fixedName)
   }
 
   /// Empty means unbound. nil means the endpoint object is unknown.

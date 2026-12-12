@@ -117,9 +117,52 @@ final class FenceWordPinTests: XCTestCase {
     let (sealedKoid, sealed) = host.object()
     XCTAssertTrue(host.memory.objects.seal(sealed))
     XCTAssertEqual(host.refusal(sealedKoid, 0), FenceWordPins.invalid)
+    // File backing is not fence memory even when its hole could be made
+    // resident: the pager, not the object alone, owns those bytes. This
+    // applies equally to a copy-on-write clone that still names the file.
+    let fileKoid = UInt64(0x7100)
+    guard let file = host.memory.objects.create(
+      kind: .file, pages: host.objectPages,
+      fileObject: 0x51, fileSize: UInt64(host.objectPages * pageBytes))
+    else { return XCTFail("no file object") }
+    XCTAssertTrue(host.memory.bind(koid: fileKoid, object: file, options: 0))
+    XCTAssertEqual(host.refusal(fileKoid, 0), FenceWordPins.invalid)
+    guard let fileClone = host.memory.objects.clone(file) else { return XCTFail("no file clone") }
+    let cloneKoid = fileKoid + 1
+    XCTAssertTrue(host.memory.bind(koid: cloneKoid, object: fileClone, options: 0))
+    XCTAssertEqual(host.refusal(cloneKoid, 0), FenceWordPins.invalid)
     XCTAssertEqual(host.pins.liveCount, 0)
     XCTAssertTrue(host.memory.destroyObject(handle))
     XCTAssertTrue(host.memory.destroyObject(sealed))
+    XCTAssertTrue(host.memory.destroyObject(fileClone))
+    XCTAssertTrue(host.memory.destroyObject(file))
+  }
+
+  func testContiguousRAMMayBackAFenceButPhysicalDeviceMemoryMayNot() {
+    let host = Harness(
+      objects: 4, frames: 24, pins: 2,
+      contiguousPages: 0..<4, physicalPages: 4..<8)
+    let (contiguousKoid, contiguous) = host.object(kind: .contiguous)
+    guard let pinned = host.pin(contiguousKoid, 0) else {
+      return XCTFail("DMA-contiguous RAM was refused")
+    }
+    pinned.word.pointee.store(17, ordering: .relaxed)
+    XCTAssertEqual(host.read(contiguous, 0), 17)
+    host.pins.release(pinned.pin)
+    XCTAssertEqual(host.pins.drain(memory: host.memory), 1)
+    XCTAssertTrue(host.memory.destroyObject(contiguous))
+
+    for (firstPage, use) in [(4, PhysicalMemoryUse.mmioRange), (6, .firmwareTable)] {
+      guard let physical = host.memory.objects.create(
+        kind: .physical, pages: host.objectPages,
+        physicalBase: UInt64(firstPage * pageBytes), physicalUse: use)
+      else { return XCTFail("no physical object") }
+      let koid = UInt64(0x7200 + firstPage)
+      XCTAssertTrue(host.memory.bind(koid: koid, object: physical, options: 0))
+      XCTAssertEqual(host.refusal(koid, 0), FenceWordPins.invalid)
+      XCTAssertTrue(host.memory.destroyObject(physical))
+    }
+    XCTAssertEqual(host.pins.liveCount, 0)
   }
 
   func testNoFreePinOrFrameIsExhaustionAndIsUndoneByARelease() {

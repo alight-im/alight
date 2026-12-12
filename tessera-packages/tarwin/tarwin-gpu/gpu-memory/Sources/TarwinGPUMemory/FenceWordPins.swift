@@ -112,7 +112,8 @@ public struct FenceWordPins: @unchecked Sendable {
     let pageBytes = UInt64(memory.objects.pageSize)
     guard offset & 7 == 0, let object = memory.object(forKoid: koid),
       let info = memory.objects.info(object), offset / pageBytes < UInt64(info.pages),
-      memory.objects.physicalUse(object) == nil, !memory.objects.isDeviceMemory(object)
+      memory.objects.physicalUse(object) == nil, !memory.objects.isDeviceMemory(object),
+      !memory.objects.namesFile(object)
     else { return .refused(Self.invalid) }
     let page = Int(offset / pageBytes)
     guard memory.objects.permitsWriting(object, pageRange: page..<page + 1) else {

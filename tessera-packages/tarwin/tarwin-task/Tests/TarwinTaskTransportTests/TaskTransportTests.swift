@@ -2,6 +2,7 @@
 import Darwin
 import Dispatch
 import Foundation
+import TarwinTaskCore
 import TarwinTaskProtocol
 @testable import TarwinTaskTransport
 import Testing
@@ -176,10 +177,10 @@ import Testing
   let start = TaskCommand.createThread(id: 1, entry: code, argument: 0, stack: stack, tls: data)
   try #require(try send(start) == KERN_SUCCESS)
   #expect(try send(start) == KERN_INVALID_ARGUMENT)
-  #expect(try send(.setThreadPolicy(id: 1, policy: 1, periodNanos: 20_000_000,
-    computationNanos: 100_000, constraintNanos: 10_000_000)) == KERN_NOT_SUPPORTED)
-  #expect(try send(.setThreadPolicy(id: 1, policy: 2, periodNanos: 0,
-    computationNanos: 0, constraintNanos: 0)) == KERN_SUCCESS)
+  let realtime = ThreadRealtimeContract(
+    period: 20_000_000, computation: 100_000, constraint: 10_000_000)!
+  #expect(try send(.setThreadPolicy(id: 1, policy: .realtime(realtime))) == KERN_NOT_SUPPORTED)
+  #expect(try send(.setThreadPolicy(id: 1, policy: .default)) == KERN_SUCCESS)
   let registers = InlineArray<31, UInt64>(repeating: 0)
   #expect(try send(.setThreadState(id: 1, state: TaskThreadState(
     registers: registers, stack: stack, pc: TaskGatePage.address, cpsr: 0))) == KERN_INVALID_ARGUMENT)

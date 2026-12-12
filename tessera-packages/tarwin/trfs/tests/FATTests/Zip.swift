@@ -620,6 +620,26 @@ final class ZipTests: XCTestCase {
     }
   }
 
+  /// An unsigned descriptor begins with the CRC, and that CRC may itself be
+  /// the descriptor signature value. The parser must not mistake those four
+  /// bytes for a signature and then reject the member when the shifted fields
+  /// do not validate; it falls back to the exact unsigned interpretation.
+  func testUnsignedDescriptorWhoseCRCIsTheSignatureValue() throws {
+    let payload: [UInt8] = [
+      115, 105, 103, 110, 97, 116, 117, 114, 101, 32, 99, 111,
+      108, 108, 105, 115, 105, 111, 110, 33, 98, 10, 76, 243,
+    ]
+    XCTAssertEqual(zipTestCRC32(payload), 0x0807_4b50)
+    let image = makeZip(entries: [
+      ZipTestEntry(
+        name: "collision", data: payload, flags: 0x0808,
+        dataDescriptor: true, signedDataDescriptor: false)
+    ])
+    let volume = try ZipVolume(Media(data: image))
+    let file = try volume.lookup(parent: volume.root, name: Array("collision".utf8))
+    XCTAssertEqual(try volume.bytes(node: file, offset: 0, count: payload.count), payload)
+  }
+
   /// Python's zipfile chooses the signed descriptor spelling when its output
   /// object is honestly unseekable. This is independent implementation
   /// evidence for deflated, stored and small forced-ZIP64 members — the last
@@ -755,6 +775,17 @@ final class ZipTests: XCTestCase {
     nonzeroZip64Placeholder[30 + Array("zip64-stream".utf8).count + 4] = 1
     XCTAssertThrowsError(try ZipVolume(Media(data: nonzeroZip64Placeholder))) {
       XCTAssertEqual($0 as? VolumeError, .invalidMedia)
+    }
+
+    // The wide descriptor's two sizes are commitments too, not advisory
+    // padding after its CRC.
+    let zip64Descriptor = 30 + Array("zip64-stream".utf8).count + 20 + payload.count
+    for offset in [zip64Descriptor + 8, zip64Descriptor + 16] {
+      var badWideSize = zip64
+      badWideSize[offset] ^= 1
+      XCTAssertThrowsError(try ZipVolume(Media(data: badWideSize))) {
+        XCTAssertEqual($0 as? VolumeError, .invalidMedia)
+      }
     }
   }
 
