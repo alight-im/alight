@@ -270,14 +270,13 @@ public struct GpuSharedVirtualSpace: ~Copyable {
     memorySpace: (UInt64) -> UInt64?
   ) -> DevicePageRequest? {
     guard case .service(let process, let address, let access) = domain.verdict(for: request),
-      !(access.contains(.write) && access.contains(.execute)),
-      let map = memorySpace(process),
-      let epoch = bindings.pageTableEpoch(device: domain.group, pasid: request.pasid, process: map)
+      let map = memorySpace(process)
     else { return nil }
-    return DevicePageRequest(
-      kind: kind, device: domain.group, pasid: request.pasid, process: map,
-      address: address, write: access.contains(.write), execute: access.contains(.execute),
-      pageTableEpoch: epoch)
+    return GpuSharedVirtualFaultRequest.make(
+      domain: domain, objectProcess: process, memorySpace: map,
+      pageTableEpoch: bindings.pageTableEpoch(
+        device: domain.group, pasid: request.pasid, process: map),
+      address: address, access: access, kind: kind)
   }
 
   /// The memory-manager request for a device page request of this space.

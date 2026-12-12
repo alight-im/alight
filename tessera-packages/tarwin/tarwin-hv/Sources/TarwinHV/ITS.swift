@@ -63,6 +63,17 @@ public struct VGicItsTranslation: Equatable {
 /// from this coherent table rather than cached, INV/INVALL do not mutate
 /// state; they still validate their operands.
 public struct VGicv3ITS {
+  /// The GITS_TYPER shape matching this implementation's fixed logical
+  /// tables: physical LPIs, eight-bit DeviceIDs and CollectionIDs, twelve-bit
+  /// EventIDs, processor-number targets and an eight-byte implementation
+  /// translation entry. The tables themselves remain kernel-owned, so the
+  /// entry size is a memory-layout fact for the guest's allocation rather
+  /// than a format this implementation reads.
+  public static var implementedTyper: UInt64 {
+    UInt64(1) | UInt64(7) << 4 | UInt64(11) << 8 | UInt64(7) << 13
+      | UInt64(7) << 32 | UInt64(1) << 36
+  }
+
   public let cpuCount: Int
   public let lpiLimit: UInt32
   private var devices: InlineArray<256, VGicItsDeviceEntry>

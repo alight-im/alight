@@ -183,7 +183,7 @@ struct ProbeScheduler: DonationScheduler {
 /// A concrete call machine whose unrelated hooks are inert. The probe never
 /// runs; its purpose is to make the compiler specialize the production
 /// `GpuFenceServiceMachine` witnesses for a concrete composition.
-struct ProbeMachine: GpuFenceServiceMachine, GpuSharedVirtualServiceMachine,
+struct ProbeMachine: GpuFenceServiceMachine, GpuSharedVirtualFaultServiceMachine,
   GpuAddressReservationServiceMachine
 {
   typealias Copy = ProbeCopy
@@ -217,6 +217,26 @@ struct ProbeMachine: GpuFenceServiceMachine, GpuSharedVirtualServiceMachine,
   var gpuFenceWordPins: FenceWordPins { pins }
   var gpuFenceWorkerThread: UInt64 { 1 }
   var gpuSharedVirtualInvalidation: GpuSharedVirtualInvalidation { invalidation }
+
+  func gpuSharedMemorySpace(ofObjectProcess process: UInt64) -> UInt64? { nil }
+
+  func gpuSharedVirtualDeviceEpoch(device: UInt64, pasid: UInt32, process: UInt64) -> UInt64? {
+    nil
+  }
+
+  func serviceSharedVirtualDeviceFault(
+    _ request: DevicePageRequest,
+    publishDevice: @escaping GpuSharedVirtualDevicePublish,
+    fileReadAhead: FileReadAheadContext?,
+    invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
+  ) -> GpuSharedVirtualFaultAttempt? { nil }
+
+  func serviceSharedVirtualDeviceFaultWaitingForMemory(
+    _ request: DevicePageRequest,
+    publishDevice: @escaping GpuSharedVirtualDevicePublish,
+    fileReadAhead: FileReadAheadContext?,
+    invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
+  ) -> ObjectFaultResolution? { nil }
 
   // Invariant: `random` and `randomGate` are pinned initialized storage for
   // the machine's life; the token operations are the concrete port's inert
@@ -282,6 +302,27 @@ typealias ProbeIommuAdapter = GpuIommuSharedVirtualHardware<
   ProbeSvaTranslation, ProbeDmaPins, ProbeSharedTables, ProbeSharedLane
 >
 
+func probePublishOperation(
+  _ context: UnsafeMutableRawPointer,
+  publication: GpuSharedVirtualDevicePublication,
+  publishSharedTable: () -> Bool
+) -> GpuSharedVirtualDevicePublicationProof? {
+  guard publishSharedTable() else { return nil }
+  return GpuSharedVirtualDevicePublicationProof(
+    consumer: publication.consumer, pageBase: publication.pageBase,
+    permission: publication.permission)
+}
+
+func probeDevicePublishOperation(
+  _ publication: GpuSharedVirtualDevicePublication,
+  publishSharedTable: () -> Bool
+) -> GpuSharedVirtualDevicePublicationProof? {
+  guard publishSharedTable() else { return nil }
+  return GpuSharedVirtualDevicePublicationProof(
+    consumer: publication.consumer, pageBase: publication.pageBase,
+    permission: publication.permission)
+}
+
 // Invariant: Every pointer is the caller's pinned, initialized storage.
 func probe(
   graph: UnsafePointer<WaitDonation>,
@@ -289,6 +330,7 @@ func probe(
   donation: FenceDonation,
   pins: FenceWordPins,
   entries: UnsafeMutableBufferPointer<GpuSharedVirtualInvalidationEntry>,
+  publicationEntries: UnsafeMutableBufferPointer<GpuSharedVirtualPublicationEntry>,
   iommu: UnsafeMutablePointer<ProbeIommu>,
   random: UnsafeMutablePointer<KernelRandom>,
   randomGate: UnsafePointer<KernelSpinLock>,
@@ -300,7 +342,12 @@ func probe(
   svaKeys: IommuSvaKeys,
   svaSlots: UnsafeMutableBufferPointer<GpuSharedProcessSlot<ProbeProcessTables>>,
   svaTables: UnsafeMutablePointer<ProbeSharedTables>,
-  svaLane: UnsafeMutablePointer<ProbeSharedLane>
+  svaLane: UnsafeMutablePointer<ProbeSharedLane>,
+  processEntries: UnsafeMutableBufferPointer<GpuSharedVirtualProcessSpaceEntry>,
+  processIndex: UnsafeMutableBufferPointer<Int32>,
+  processMemoryIndex: UnsafeMutableBufferPointer<Int32>,
+  processState: UnsafeMutablePointer<GpuSharedVirtualProcessSpaceState>,
+  svaStorage: UnsafeMutableRawBufferPointer
 ) -> UInt32 {
   let invalidation = GpuSharedVirtualInvalidation(entries: entries)
   let machine = ProbeMachine(
@@ -315,10 +362,40 @@ func probe(
   if !invalidation.register(
     group: 7, context: UnsafeMutableRawPointer(iommu), invalidate: invalidate)
   { status &+= 1 }
+  let publicationTable = GpuSharedVirtualPublication(entries: publicationEntries)
+  if !publicationTable.register(
+    group: 7, context: UnsafeMutableRawPointer(iommu), publish: probePublishOperation)
+  { status &+= 256 }
+  if let object = MemoryObjectHandle(coordinationObject: 1, generation: 1) {
+    let publication = GpuSharedVirtualDevicePublication(
+      consumer: .devicePageRequest(device: 7, pasid: 1, addressSpace: 0x1000),
+      pageBase: 0, object: object, objectPage: 0, permission: .readOnly,
+      cachePolicy: .writeBack, largePage: nil)
+    if publicationTable.publish(publication, publishSharedTable: { true }) == nil {
+      status &+= 512
+    }
+  } else {
+    status &+= 1024
+  }
   if !machine.invalidateDeviceTranslations(device: 7, pasid: 1, base: 0, size: 4096) {
     status &+= 2
   }
+  if let domain = SvaDomain(group: 7, capacity: 1, storage: svaStorage),
+    machine.serviceSharedVirtualDevicePage(
+      domain: domain, objectProcess: 9, address: 0, access: .read,
+      publishDevice: probeDevicePublishOperation)
+  { status &+= 32768 }
   machine.donate(fence: 9, group: 7, priority: 5)
+  if let processSpaces = GpuSharedVirtualProcessSpaces(
+    entries: processEntries, index: processIndex, memoryIndex: processMemoryIndex,
+    state: processState)
+  {
+    if !processSpaces.register(process: 9, memorySpace: 1 << 32) { status &+= 2048 }
+    if processSpaces.gpuSharedMemorySpace(ofObjectProcess: 9) != 1 << 32 { status &+= 4096 }
+    if !processSpaces.withdraw(process: 9, memorySpace: 1 << 32) { status &+= 8192 }
+  } else {
+    status &+= 16384
+  }
   if machine.addressReservationWord() == nil { status &+= 4 }
   _ = machine.gpuFenceLendingScheduler.baseClass(of: 1)
   machine.gpuFenceLendingScheduler.lend(1, class: nil)

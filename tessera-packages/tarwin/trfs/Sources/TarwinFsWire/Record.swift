@@ -56,7 +56,9 @@ public func fsOperationShape(_ op: FsOp) -> FsOperationShape {
   case .getAttributes:
     return .init(input: .forbidden, output: .required, producesOutput: true)
   case .setAttributes:
-    return .init(input: .optional, output: .forbidden, producesOutput: false)
+    // The defined operation is resize: the new size is already the offset.
+    // No input bytes have a meaning to carry beside it.
+    return .init(input: .forbidden, output: .forbidden, producesOutput: false)
   case .read:
     return .init(input: .forbidden, output: .optional, producesOutput: true)
   case .write:
@@ -80,7 +82,10 @@ public func fsOperationShape(_ op: FsOp) -> FsOperationShape {
   case .statFileSystem:
     return .init(input: .forbidden, output: .required, producesOutput: true)
   case .watch:
-    return .init(input: .optional, output: .optional, producesOutput: true)
+    // A watch subscription is a long poll whose only defined completion is
+    // the packed event stream in its output share. Without that share the
+    // request cannot report anything and is malformed, not a no-op.
+    return .init(input: .forbidden, output: .required, producesOutput: true)
   case .getXattr:
     return .init(input: .required, output: .required, producesOutput: true)
   case .setXattr, .removeXattr, .allocate:
@@ -108,10 +113,37 @@ public func fsRequestShapeValid(_ record: FsRecord) -> Bool {
     && shareAllowed(shape.output, record.output, record.outputBytes)
 }
 
+/// True when the fields of one operation use their Appendix A.5 meanings.
+/// The record is the only authority a server has for these fields: an
+/// operation-specific value left nonzero by accident is never harmless
+/// padding, because a server cannot distinguish it from a request for a
+/// different operation. Shape checks that depend on the bytes inside a
+/// share remain the serving volume's responsibility; this is the exact
+/// fixed-record half of the contract.
+private func fsOperationFieldsValid(_ record: FsRecord) -> Bool {
+  switch record.op {
+  case .lookup, .getAttributes, .remove, .link, .symbolicLink, .readLink,
+    .flush, .sync, .statFileSystem, .watch, .getXattr, .setXattr, .listXattr,
+    .removeXattr, .clone:
+    return record.offset == 0
+  case .create:
+    return record.offset == 1 || record.offset == 2
+  case .setAttributes, .read, .write, .rename, .readDirectory, .allocate:
+    // Size, byte position, append sentinel, rename mode, directory cursor
+    // and allocation position are the operation's payload in `offset`.
+    return true
+  }
+}
+
 /// True when one already-decoded request is a valid A.5 operation shape.
 /// In addition to share direction and range checks, operation-specific wire
 /// facts are part of validity: a rename carries a defined mode in `offset`,
-/// and `allocate` carries exactly its twelve-byte length/options input.
+/// `allocate` carries exactly its twelve-byte length/options input, the
+/// operations whose offset has no meaning carry zero there, and `create`
+/// carries only its file/directory kind. Output-share capacity is not
+/// collapsed into these facts: too little room is an operation answer
+/// (invalid, unsupported or no-space as the operation defines), not a
+/// different wire operation.
 public func fsRequestValid(_ record: FsRecord) -> Bool {
   guard record.id != 0, record.node != 0,
     (record.other != 0) == (record.op == .rename || record.op == .link || record.op == .clone),
@@ -122,6 +154,7 @@ public func fsRequestValid(_ record: FsRecord) -> Bool {
       || UInt64(record.outputBytes - 1) <= .max - record.offset,
     record.op != .write || record.inputBytes == 0 || record.offset == .max
       || UInt64(record.inputBytes - 1) <= .max - record.offset,
+    fsOperationFieldsValid(record),
     record.op != .rename || FsRenameMode(rawValue: record.offset) != nil,
     record.op != .allocate || record.inputBytes == 12
   else { return false }

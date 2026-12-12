@@ -121,17 +121,30 @@ final class WatchableRequestServerTests: XCTestCase {
       XCTAssertEqual(server.step(shares: &shares, signalSpace: {}, signalReply: {}), .replied)
       XCTAssertEqual(popReply(from: &clientReplies), FsReply(epoch: 17, id: 1, status: .ok, produced: 24))
 
-      push(FsRecord(
-        op: .watch, id: 2, node: 1, other: 0, offset: 1,
-        input: 0, output: 3, inputBytes: 0, outputBytes: 24), into: &clientRequests)
-      XCTAssertEqual(server.step(shares: &shares, signalSpace: {}, signalReply: {}), .replied)
-      XCTAssertEqual(popReply(from: &clientReplies), FsReply(epoch: 17, id: 2, status: .invalid, produced: 0))
+    }
 
+    // A nonzero watch offset is outside the fixed-record contract itself.
+    // The server therefore treats the ring as damaged rather than inventing
+    // an operation answer to a record it cannot decode.
+    withWatchProbeServer(watch: source) { server, clientRequests, clientReplies in
+      var shares = WatchProbeShares()
       push(FsRecord(
-        op: .watch, id: 3, node: 1, other: 0, offset: 0,
+        op: .watch, id: 1, node: 1, other: 0, offset: 1,
+        input: 0, output: 3, inputBytes: 0, outputBytes: 24), into: &clientRequests)
+      XCTAssertEqual(server.step(shares: &shares, signalSpace: {}, signalReply: {}), .stopped)
+      XCTAssertNil(popReply(from: &clientReplies))
+    }
+
+    // Too small an output share is still a decodable request. The long-poll
+    // service answers that it cannot provide the service rather than
+    // truncating the overflow record.
+    withWatchProbeServer(watch: source) { server, clientRequests, clientReplies in
+      var shares = WatchProbeShares()
+      push(FsRecord(
+        op: .watch, id: 1, node: 1, other: 0, offset: 0,
         input: 0, output: 3, inputBytes: 0, outputBytes: 23), into: &clientRequests)
       XCTAssertEqual(server.step(shares: &shares, signalSpace: {}, signalReply: {}), .replied)
-      XCTAssertEqual(popReply(from: &clientReplies), FsReply(epoch: 17, id: 3, status: .unsupported, produced: 0))
+      XCTAssertEqual(popReply(from: &clientReplies), FsReply(epoch: 17, id: 1, status: .unsupported, produced: 0))
     }
 
     withWatchProbeServer(watch: nil) { server, clientRequests, clientReplies in

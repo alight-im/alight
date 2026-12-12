@@ -38,6 +38,7 @@ let package = Package(
         .product(name: "TarwinKernelRandom", package: "TarwinRandom"),
         .product(name: "TarwinRandomCore", package: "TarwinRandom"),
         .product(name: "TarwinWaitDonation", package: "TarwinWaitDonation"),
+        .product(name: "TarwinSync", package: "tarwin-sync"),
         .product(name: "TarwinGPU", package: "tarwin-gpu"),
         .product(name: "TarwinDevice", package: "tarwin-device"),
         .product(name: "TarwinDeviceKernel", package: "kernel"),

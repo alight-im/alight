@@ -148,12 +148,25 @@ final class FsRingSessionTests: XCTestCase {
       let shape = TarwinFsWire.fsOperationShape(op)
       let input: UInt64 = shape.input == .forbidden ? 0 : 4
       let output: UInt64 = shape.output == .forbidden ? 0 : 5
+      let outputBytes: UInt32
+      if output == 0 {
+        outputBytes = 0
+      } else {
+        switch op {
+        case .lookup, .create, .symbolicLink: outputBytes = 8
+        case .watch: outputBytes = 24
+        case .statFileSystem: outputBytes = 64
+        default: outputBytes = 1
+        }
+      }
+      let offset: UInt64 =
+        op == .create ? 1 : op == .rename ? TarwinFsWire.FsRenameMode.noReplace.rawValue : 0
       let p = TRFS.FsRecord(
         op: op, id: 1, node: 2, other: op == .rename || op == .link || op == .clone ? 3 : 0,
-        offset: op == .rename ? TarwinFsWire.FsRenameMode.noReplace.rawValue : 0,
+        offset: offset,
         input: input, output: output,
         inputBytes: input == 0 ? 0 : op == .allocate ? 12 : 1,
-        outputBytes: output == 0 ? 0 : 1)
+        outputBytes: outputBytes)
       XCTAssertEqual(TRFS.FsRecord(record: p.record()), p)
       var r = p.record()
       r.words[1] = 1
@@ -171,6 +184,48 @@ final class FsRingSessionTests: XCTestCase {
       op: .allocate, id: 1, node: 2, other: 0, offset: 0, input: 4, output: 0,
       inputBytes: 11, outputBytes: 0)
     XCTAssertNil(TRFS.FsRecord(record: shortAllocate.record()))
+
+    // Fixed-record operation facts are canonical: a clone has offset zero,
+    // create carries only its two kinds, and operations without an offset
+    // meaning cannot smuggle one through the ring validator. Output capacity
+    // remains an operation answer rather than a codec fact.
+    let nonzeroCloneOffset = TRFS.FsRecord(
+      op: .clone, id: 1, node: 2, other: 3, offset: 1, input: 0, output: 0,
+      inputBytes: 0, outputBytes: 0)
+    XCTAssertNil(TRFS.FsRecord(record: nonzeroCloneOffset.record()))
+    for kind: UInt64 in [0, 3, .max] {
+      let invalidCreate = TRFS.FsRecord(
+        op: .create, id: 1, node: 2, other: 0, offset: kind, input: 4, output: 5,
+        inputBytes: 1, outputBytes: 8)
+      XCTAssertNil(TRFS.FsRecord(record: invalidCreate.record()))
+    }
+    let shortWatch = TRFS.FsRecord(
+      op: .watch, id: 1, node: 2, other: 0, offset: 0, input: 0, output: 5,
+      inputBytes: 0, outputBytes: 23)
+    XCTAssertEqual(TRFS.FsRecord(record: shortWatch.record()), shortWatch)
+    let watchWithInput = TRFS.FsRecord(
+      op: .watch, id: 1, node: 2, other: 0, offset: 0, input: 4, output: 5,
+      inputBytes: 1, outputBytes: 24)
+    XCTAssertNil(TRFS.FsRecord(record: watchWithInput.record()))
+    let resizeWithInput = TRFS.FsRecord(
+      op: .setAttributes, id: 1, node: 2, other: 0, offset: 4096, input: 4, output: 0,
+      inputBytes: 1, outputBytes: 0)
+    XCTAssertNil(TRFS.FsRecord(record: resizeWithInput.record()))
+    for op: TRFS.FsOp in [
+      .lookup, .getAttributes, .remove, .link, .symbolicLink, .readLink, .flush, .sync,
+      .statFileSystem, .watch, .getXattr, .setXattr, .listXattr, .removeXattr,
+    ] {
+      let shape = TarwinFsWire.fsOperationShape(op)
+      let input: UInt64 = shape.input == .forbidden ? 0 : 4
+      let output: UInt64 = shape.output == .forbidden ? 0 : 5
+      let outputBytes: UInt32 =
+        output == 0 ? 0 : op == .lookup || op == .symbolicLink ? 8 : op == .watch ? 24 : op == .statFileSystem ? 64 : 1
+      let other: UInt64 = op == .link ? 3 : 0
+      let invalidOffset = TRFS.FsRecord(
+        op: op, id: 1, node: 2, other: other, offset: 1, input: input, output: output,
+        inputBytes: input == 0 ? 0 : 1, outputBytes: outputBytes)
+      XCTAssertNil(TRFS.FsRecord(record: invalidOffset.record()))
+    }
     let p = TRFS.FsRecord(
       op: .read, id: 1, node: 2, other: 0, offset: .max, input: 0, output: 1, inputBytes: 0,
       outputBytes: 2)
