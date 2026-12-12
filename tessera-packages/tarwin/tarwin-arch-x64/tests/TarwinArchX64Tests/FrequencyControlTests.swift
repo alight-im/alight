@@ -376,19 +376,39 @@ private func field(
   #expect(X64HardwarePerformanceRequest(msr: request.encoded) == request)
 }
 
-@Test func hwpRequestPublicationPreservesUpperControlState() {
+@Test func hwpCapabilitiesReadIsPositiveEvidenceAndRejectsReservedState() throws {
   var machine = FrequencyMachine(reset: [
-    X64FrequencyControlMSR.hardwarePerformanceRequest: 0xaa55_0000_00ff_ff01
+    X64FrequencyControlMSR.hardwarePerformanceCapabilities: 0x402a_2012
+  ])
+  let capabilities = try #require(
+    x64ReadHardwarePerformanceCapabilities(features: intelFeatures, registers: &machine))
+  #expect(capabilities.highestPerformance == 0x12)
+  #expect(capabilities.guaranteedPerformance == 0x20)
+  #expect(capabilities.mostEfficientPerformance == 0x2a)
+  #expect(capabilities.lowestPerformance == 0x40)
+  #expect(machine.reads == [X64FrequencyControlMSR.hardwarePerformanceCapabilities])
+
+  machine.values[X64FrequencyControlMSR.hardwarePerformanceCapabilities] = UInt64(1) << 32
+  #expect(x64ReadHardwarePerformanceCapabilities(features: intelFeatures, registers: &machine) == nil)
+
+  var unavailable = FrequencyMachine()
+  #expect(x64ReadHardwarePerformanceCapabilities(features: amdFeatures, registers: &unavailable) == nil)
+  #expect(unavailable.reads.isEmpty)
+}
+
+@Test func hwpRequestPublicationPreservesOnlyLegitimateUpperControlState() {
+  var machine = FrequencyMachine(reset: [
+    X64FrequencyControlMSR.hardwarePerformanceRequest: 0x8800_0555_00ff_ff01
   ])
   let request = X64HardwarePerformanceRequest(
     minimumPerformance: 1, maximumPerformance: 2, desiredPerformance: 3,
     energyPerformancePreference: 4)
   #expect(
     x64WriteHardwarePerformanceRequest(
-      request, features: intelFeatures, registers: &machine) == .written)
+      request, features: fullIntelFeatures, registers: &machine) == .written)
   #expect(
     machine.values[X64FrequencyControlMSR.hardwarePerformanceRequest]
-      == 0xaa55_0000_0403_0201)
+      == 0x8800_0555_0403_0201)
 
   var unavailable = FrequencyMachine()
   #expect(
@@ -396,10 +416,35 @@ private func field(
       request, features: amdFeatures, registers: &unavailable) == .unavailable)
   #expect(unavailable.reads.isEmpty && unavailable.writes.isEmpty)
 
+  var noPreference = FrequencyMachine()
+  #expect(
+    x64WriteHardwarePerformanceRequest(
+      request, features: intelFeatures, registers: &noPreference)
+      == .energyPerformancePreferenceUnavailable)
+  #expect(noPreference.reads.isEmpty && noPreference.writes.isEmpty)
+
+  var malformedReserved = FrequencyMachine(reset: [
+    X64FrequencyControlMSR.hardwarePerformanceRequest: UInt64(1) << 43
+  ])
+  #expect(
+    x64WriteHardwarePerformanceRequest(
+      request, features: fullIntelFeatures, registers: &malformedReserved) == .malformed)
+  #expect(malformedReserved.writes.isEmpty)
+  var unsupportedValidBit = FrequencyMachine(reset: [
+    X64FrequencyControlMSR.hardwarePerformanceRequest: UInt64(1) << 59
+  ])
+  #expect(
+    x64WriteHardwarePerformanceRequest(
+      X64HardwarePerformanceRequest(
+        minimumPerformance: 1, maximumPerformance: 2, desiredPerformance: 0,
+        energyPerformancePreference: 0),
+      features: intelFeatures, registers: &unsupportedValidBit) == .malformed)
+  #expect(unsupportedValidBit.writes.isEmpty)
+
   var deaf = FrequencyMachine(deaf: [X64FrequencyControlMSR.hardwarePerformanceRequest])
   #expect(
     x64WriteHardwarePerformanceRequest(
-      request, features: intelFeatures, registers: &deaf) == .publicationFailed)
+      request, features: fullIntelFeatures, registers: &deaf) == .publicationFailed)
 }
 
 @Test func amdCPPCCapabilitiesAndRequestWordsUseTheirArchitecturalByteOrder() throws {
@@ -613,4 +658,660 @@ private func field(
     written += 1
   }
   #expect(written == 4_096)
+}
+
+private let fullIntelFeatures = X64FrequencyControlFeatures(
+  speedStep: true,
+  hardwarePerformanceStates: true,
+  frequencyFeedbackCounters: true,
+  amdPStateControl: false,
+  amdCollaborativePerformance: false,
+  hardwarePerformanceInterrupt: true,
+  hardwarePerformanceActivityWindow: true,
+  hardwarePerformanceEnergyPerformancePreference: true,
+  hardwarePerformancePackageRequest: true,
+  hardwarePerformanceHighestChange: true,
+  hardwarePerformancePECIOverride: true,
+  flexibleHardwarePerformance: true,
+  fastHardwarePerformanceRequest: true,
+  hardwarePerformanceRequestIgnoresIdle: true,
+  hardwarePerformanceControl: true,
+  energyPerformanceBias: true,
+  hardwareDutyCycle: true,
+  softwareClockModulation: true)
+
+@Test func intelHwpCpuidEvidenceDecodesOptionalMachineSurfaces() {
+  let decoded = X64FrequencyControlFeatures(
+    vendor: .intel,
+    leaf1ECX: 1 << 7,
+    leaf6EAX: (1 << 7) | (1 << 8) | (1 << 9) | (1 << 10) | (1 << 11) | (1 << 13)
+      | (1 << 15) | (1 << 16) | (1 << 17) | (1 << 18) | (1 << 20) | (1 << 22),
+    leaf6ECX: 1 | (1 << 3),
+    powerEDX: .max,
+    extendedEBX: .max,
+    leaf1EDX: 1 << 22)
+  #expect(decoded.speedStep)
+  #expect(decoded.hardwarePerformanceStates)
+  #expect(decoded.hardwarePerformanceInterrupt)
+  #expect(decoded.hardwarePerformanceActivityWindow)
+  #expect(decoded.hardwarePerformanceEnergyPerformancePreference)
+  #expect(decoded.hardwarePerformancePackageRequest)
+  #expect(decoded.hardwarePerformanceHighestChange)
+  #expect(decoded.hardwarePerformancePECIOverride)
+  #expect(decoded.flexibleHardwarePerformance)
+  #expect(decoded.fastHardwarePerformanceRequest)
+  #expect(decoded.hardwarePerformanceRequestIgnoresIdle)
+  #expect(decoded.hardwarePerformanceControl)
+  #expect(decoded.energyPerformanceBias)
+  #expect(decoded.hardwareDutyCycle)
+  #expect(decoded.softwareClockModulation)
+  #expect(!decoded.amdPStateControl && !decoded.amdCollaborativePerformance)
+
+  let absent = X64FrequencyControlFeatures(
+    vendor: .intel, leaf1ECX: 0, leaf6EAX: 0, leaf6ECX: 0, powerEDX: 0, extendedEBX: 0)
+  #expect(!absent.hardwarePerformanceInterrupt)
+  #expect(!absent.hardwarePerformanceActivityWindow)
+  #expect(!absent.hardwarePerformancePackageRequest)
+  #expect(!absent.hardwarePerformanceHighestChange)
+  #expect(!absent.hardwarePerformancePECIOverride)
+  #expect(!absent.flexibleHardwarePerformance)
+  #expect(!absent.fastHardwarePerformanceRequest)
+  #expect(!absent.hardwarePerformanceRequestIgnoresIdle)
+  #expect(!absent.hardwarePerformanceControl)
+  #expect(!absent.energyPerformanceBias)
+  #expect(!absent.hardwareDutyCycle)
+  #expect(!absent.softwareClockModulation)
+}
+
+@Test func machineWideHwpEvidenceIntersectsEveryOptionalSurface() {
+  let partial = X64FrequencyControlFeatures(
+    speedStep: true,
+    hardwarePerformanceStates: true,
+    frequencyFeedbackCounters: true,
+    amdPStateControl: false,
+    amdCollaborativePerformance: false,
+    hardwarePerformanceInterrupt: true,
+    hardwarePerformanceActivityWindow: false,
+    hardwarePerformanceEnergyPerformancePreference: false,
+    hardwarePerformancePackageRequest: false,
+    fastHardwarePerformanceRequest: true,
+    hardwarePerformanceControl: false,
+    energyPerformanceBias: true,
+    hardwareDutyCycle: false,
+    softwareClockModulation: true)
+  let both = fullIntelFeatures.intersected(with: partial)
+  #expect(both.hardwarePerformanceInterrupt)
+  #expect(!both.hardwarePerformanceActivityWindow)
+  #expect(!both.hardwarePerformanceEnergyPerformancePreference)
+  #expect(!both.hardwarePerformancePackageRequest)
+  #expect(!both.hardwarePerformanceHighestChange)
+  #expect(!both.hardwarePerformancePECIOverride)
+  #expect(!both.flexibleHardwarePerformance)
+  #expect(both.fastHardwarePerformanceRequest)
+  #expect(!both.hardwarePerformanceRequestIgnoresIdle)
+  #expect(!both.hardwarePerformanceControl)
+  let universal = fullIntelFeatures.intersected(with: fullIntelFeatures)
+  #expect(universal.hardwarePerformanceHighestChange)
+  #expect(universal.hardwarePerformancePECIOverride)
+  #expect(universal.flexibleHardwarePerformance)
+  #expect(universal.hardwarePerformanceRequestIgnoresIdle)
+  #expect(both.energyPerformanceBias)
+  #expect(!both.hardwareDutyCycle)
+  #expect(both.softwareClockModulation)
+}
+
+@Test func architecturalInitialHwpRequestIsTheDocumentedMachineHandoff() {
+  let initial = X64HardwarePerformanceRequest.architecturalInitial
+  #expect(initial.minimumPerformance == 1)
+  #expect(initial.maximumPerformance == 0xff)
+  #expect(initial.desiredPerformance == 0)
+  #expect(initial.energyPerformancePreference == 0x80)
+  #expect(initial.encoded == 0x8000_ff01)
+}
+
+@Test func hardwarePerformanceEnableIsEvidenceGatedWriteOncePublication() {
+  var machine = FrequencyMachine()
+  #expect(
+    x64EnableHardwarePerformance(features: amdFeatures, registers: &machine) == .unavailable)
+  #expect(machine.reads.isEmpty && machine.writes.isEmpty)
+
+  #expect(
+    x64EnableHardwarePerformance(features: fullIntelFeatures, registers: &machine) == .enabled)
+  #expect(machine.values[X64FrequencyControlMSR.hardwarePerformanceEnable] == 1)
+  #expect(
+    x64EnableHardwarePerformance(features: fullIntelFeatures, registers: &machine)
+      == .alreadyEnabled)
+
+  var malformed = FrequencyMachine(reset: [
+    X64FrequencyControlMSR.hardwarePerformanceEnable: 0x8000_0000
+  ])
+  #expect(
+    x64EnableHardwarePerformance(features: fullIntelFeatures, registers: &malformed) == .malformed)
+  #expect(malformed.values[X64FrequencyControlMSR.hardwarePerformanceEnable] == 0x8000_0000)
+  #expect(malformed.writes.isEmpty)
+
+  var deaf = FrequencyMachine(deaf: [X64FrequencyControlMSR.hardwarePerformanceEnable])
+  #expect(
+    x64EnableHardwarePerformance(features: fullIntelFeatures, registers: &deaf)
+      == .publicationFailed)
+}
+
+@Test func packageHwpRequestPublicationRequiresBothBaseAndPackageEvidence() {
+  let request = X64HardwarePerformanceRequest(
+    minimumPerformance: 2, maximumPerformance: 0xf0, desiredPerformance: 0,
+    energyPerformancePreference: 0x40)
+  let control = X64HardwarePerformancePackageRequestControl(performance: request)
+  var machine = FrequencyMachine(reset: [
+    X64FrequencyControlMSR.hardwarePerformancePackageRequest: 0x155_0000_0000
+  ])
+  #expect(
+    x64WriteHardwarePerformancePackageRequest(
+      control, features: intelFeatures, registers: &machine) == .unavailable)
+  #expect(machine.writes.isEmpty)
+  #expect(
+    x64WriteHardwarePerformancePackageRequest(
+      control, features: fullIntelFeatures, registers: &machine) == .written)
+  #expect(
+    machine.values[X64FrequencyControlMSR.hardwarePerformancePackageRequest]
+      == 0x155_4000_f002)
+
+  let window = X64HardwarePerformanceActivityWindow(rawValue: 0x2a5)
+  let windowed = X64HardwarePerformancePackageRequestControl(
+    performance: request, activityWindow: window)
+  #expect(
+    x64WriteHardwarePerformancePackageRequest(
+      windowed, features: fullIntelFeatures, registers: &machine) == .written)
+  #expect(
+    machine.values[X64FrequencyControlMSR.hardwarePerformancePackageRequest]
+      == 0x2a5_4000_f002)
+  #expect(
+    x64ReadHardwarePerformancePackageRequest(features: fullIntelFeatures, registers: &machine)
+      == windowed)
+
+  let noWindowFeature = X64FrequencyControlFeatures(
+    speedStep: true,
+    hardwarePerformanceStates: true,
+    frequencyFeedbackCounters: true,
+    amdPStateControl: false,
+    amdCollaborativePerformance: false,
+    hardwarePerformanceEnergyPerformancePreference: true,
+    hardwarePerformancePackageRequest: true)
+  #expect(
+    x64WriteHardwarePerformancePackageRequest(
+      windowed, features: noWindowFeature, registers: &machine)
+      == .activityWindowUnavailable)
+  #expect(x64ReadHardwarePerformancePackageRequest(features: noWindowFeature, registers: &machine) == nil)
+  machine.values[X64FrequencyControlMSR.hardwarePerformancePackageRequest] = 0
+  #expect(
+    x64ReadHardwarePerformancePackageRequest(features: noWindowFeature, registers: &machine)
+      == X64HardwarePerformancePackageRequestControl(
+        performance: X64HardwarePerformanceRequest(
+          minimumPerformance: 0, maximumPerformance: 0, desiredPerformance: 0,
+          energyPerformancePreference: 0)))
+  var unavailableReader = FrequencyMachine()
+  #expect(x64ReadHardwarePerformancePackageRequest(features: intelFeatures, registers: &unavailableReader) == nil)
+  #expect(unavailableReader.reads.isEmpty)
+
+  var malformed = FrequencyMachine(reset: [
+    X64FrequencyControlMSR.hardwarePerformancePackageRequest: UInt64(1) << 42
+  ])
+  #expect(
+    x64WriteHardwarePerformancePackageRequest(
+      control, features: fullIntelFeatures, registers: &malformed) == .malformed)
+  #expect(malformed.writes.isEmpty)
+
+  var deaf = FrequencyMachine(deaf: [
+    X64FrequencyControlMSR.hardwarePerformancePackageRequest
+  ])
+  #expect(
+    x64WriteHardwarePerformancePackageRequest(
+      control, features: fullIntelFeatures, registers: &deaf) == .publicationFailed)
+}
+
+@Test func peciHwpOverrideInfoIsReadOnlyExactMachineEvidence() {
+  let image = (UInt64(1) << 63) | (UInt64(1) << 60) | UInt64(0x40) << 24
+    | UInt64(0xe0) << 8 | 3
+  let decoded = X64HardwarePerformancePECIRequestInfo(msr: image)
+  #expect(
+    decoded == X64HardwarePerformancePECIRequestInfo(
+      minimumPerformance: 3, maximumPerformance: 0xe0,
+      energyPerformancePreference: 0x40,
+      minimumOverride: true, maximumOverride: false,
+      energyPerformancePreferenceOverride: true))
+  #expect(X64HardwarePerformancePECIRequestInfo(msr: image | 0x0001_0000) == nil)
+  #expect(
+    X64HardwarePerformancePECIRequestInfo(msr: image | (UInt64(1) << 32)) == nil)
+  #expect(
+    X64HardwarePerformancePECIRequestInfo(msr: image | (UInt64(1) << 61)) == nil)
+
+  var machine = FrequencyMachine(reset: [
+    X64FrequencyControlMSR.hardwarePerformancePECIRequestInfo: image
+  ])
+  #expect(x64ReadHardwarePerformancePECIRequestInfo(features: intelFeatures, registers: &machine) == nil)
+  #expect(machine.reads.isEmpty)
+  #expect(x64ReadHardwarePerformancePECIRequestInfo(features: fullIntelFeatures, registers: &machine) == decoded)
+
+  machine.values[X64FrequencyControlMSR.hardwarePerformancePECIRequestInfo] = UInt64(1) << 61
+  #expect(x64ReadHardwarePerformancePECIRequestInfo(features: fullIntelFeatures, registers: &machine) == nil)
+}
+
+@Test func hwpInterruptControlIsExactAndRejectsReservedMachineState() {
+  let both = X64HardwarePerformanceInterruptControl(
+    guaranteedPerformanceChange: true, minimumExcursion: true)
+  #expect(both.encoded == 3)
+  #expect(X64HardwarePerformanceInterruptControl(msr: 3) == both)
+  #expect(
+    X64HardwarePerformanceInterruptControl(msr: 4)
+      == X64HardwarePerformanceInterruptControl(
+        guaranteedPerformanceChange: false, minimumExcursion: false,
+        highestPerformanceChange: true))
+  #expect(X64HardwarePerformanceInterruptControl(msr: 0x10) == nil)
+
+  var machine = FrequencyMachine()
+  #expect(x64ReadHardwarePerformanceInterruptControl(features: intelFeatures, registers: &machine) == nil)
+  #expect(machine.reads.isEmpty)
+  #expect(
+    x64WriteHardwarePerformanceInterruptControl(
+      both, features: intelFeatures, registers: &machine) == .unavailable)
+  #expect(machine.writes.isEmpty)
+
+  #expect(
+    x64WriteHardwarePerformanceInterruptControl(
+      both, features: fullIntelFeatures, registers: &machine) == .written)
+  #expect(machine.values[X64FrequencyControlMSR.hardwarePerformanceInterrupt] == 3)
+  #expect(x64ReadHardwarePerformanceInterruptControl(features: fullIntelFeatures, registers: &machine) == both)
+
+  var malformed = FrequencyMachine(reset: [
+    X64FrequencyControlMSR.hardwarePerformanceInterrupt: 0x1_0000_0000
+  ])
+  #expect(x64ReadHardwarePerformanceInterruptControl(features: fullIntelFeatures, registers: &malformed) == nil)
+
+  let conditional = X64HardwarePerformanceInterruptControl(
+    guaranteedPerformanceChange: false, minimumExcursion: false,
+    highestPerformanceChange: true, peciOverride: true)
+  #expect(conditional.encoded == 12)
+  #expect(
+    x64WriteHardwarePerformanceInterruptControl(
+      conditional, features: fullIntelFeatures, registers: &machine) == .written)
+  #expect(machine.values[X64FrequencyControlMSR.hardwarePerformanceInterrupt] == 12)
+
+  let noConditionalEvidence = X64FrequencyControlFeatures(
+    speedStep: true,
+    hardwarePerformanceStates: true,
+    frequencyFeedbackCounters: true,
+    amdPStateControl: false,
+    amdCollaborativePerformance: false,
+    hardwarePerformanceInterrupt: true)
+  #expect(
+    x64WriteHardwarePerformanceInterruptControl(
+      conditional, features: noConditionalEvidence, registers: &machine) == .unavailable)
+}
+
+@Test func hwpFeedbackReadAndClearUseExactArchitecturalHandshake() {
+  var machine = FrequencyMachine(reset: [
+    X64FrequencyControlMSR.hardwarePerformanceStatus: 0x35
+  ])
+  #expect(x64ReadHardwarePerformanceFeedback(features: amdFeatures, registers: &machine) == nil)
+  #expect(machine.reads.isEmpty)
+  #expect(!x64ClearHardwarePerformanceFeedback(features: amdFeatures, registers: &machine))
+  #expect(machine.writes.isEmpty)
+
+  #expect(
+    x64ReadHardwarePerformanceFeedback(features: fullIntelFeatures, registers: &machine)
+      == X64HardwarePerformanceFeedbackState(
+        guaranteedPerformanceChange: true, minimumExcursion: true,
+        peciOverrideEntry: true, peciOverrideExit: true))
+  machine.values[X64FrequencyControlMSR.hardwarePerformanceStatus] = 0x55
+  #expect(x64ReadHardwarePerformanceFeedback(features: fullIntelFeatures, registers: &machine) == nil)
+  #expect(x64ClearHardwarePerformanceFeedback(features: fullIntelFeatures, registers: &machine))
+  #expect(machine.writes.count == 1)
+  #expect(machine.writes[0].msr == X64FrequencyControlMSR.hardwarePerformanceStatus)
+  #expect(machine.writes[0].value == 0)
+  #expect(machine.values[X64FrequencyControlMSR.hardwarePerformanceStatus] == 0)
+}
+
+@Test func hwpPackagePolarityRequiresFeatureAndWriteOnceEnableAccess() {
+  var machine = FrequencyMachine()
+  #expect(
+    x64WriteHardwarePerformancePackageControlPolarity(
+      reversed: true, features: intelFeatures, registers: &machine) == .unavailable)
+  #expect(machine.reads.isEmpty)
+  #expect(
+    x64WriteHardwarePerformancePackageControlPolarity(
+      reversed: true, features: fullIntelFeatures, registers: &machine)
+      == .inaccessibleUntilHardwarePerformanceEnabled)
+
+  machine.values[X64FrequencyControlMSR.hardwarePerformanceEnable] = 1
+  machine.values[X64FrequencyControlMSR.hardwarePerformanceControl] = 0x100
+  #expect(
+    x64WriteHardwarePerformancePackageControlPolarity(
+      reversed: true, features: fullIntelFeatures, registers: &machine) == .written)
+  #expect(machine.values[X64FrequencyControlMSR.hardwarePerformanceControl] == 0x101)
+  #expect(
+    x64WriteHardwarePerformancePackageControlPolarity(
+      reversed: false, features: fullIntelFeatures, registers: &machine) == .written)
+  #expect(machine.values[X64FrequencyControlMSR.hardwarePerformanceControl] == 0x100)
+
+  var deaf = FrequencyMachine(reset: [
+    X64FrequencyControlMSR.hardwarePerformanceEnable: 1
+  ], deaf: [X64FrequencyControlMSR.hardwarePerformanceControl])
+  #expect(
+    x64WriteHardwarePerformancePackageControlPolarity(
+      reversed: true, features: fullIntelFeatures, registers: &deaf) == .publicationFailed)
+}
+
+@Test func energyPerformanceBiasIsAValidatedFourBitMachinePreference() throws {
+  #expect(X64EnergyPerformanceBias(policy: 15)?.encoded == 15)
+  #expect(X64EnergyPerformanceBias(policy: 16) == nil)
+  #expect(X64EnergyPerformanceBias(msr: 7)?.policy == 7)
+  #expect(X64EnergyPerformanceBias(msr: 0x10) == nil)
+
+  var machine = FrequencyMachine()
+  #expect(x64ReadEnergyPerformanceBias(features: intelFeatures, registers: &machine) == nil)
+  #expect(machine.reads.isEmpty)
+  let bias = try #require(X64EnergyPerformanceBias(policy: 9))
+  #expect(x64WriteEnergyPerformanceBias(bias, features: intelFeatures, registers: &machine) == .unavailable)
+  #expect(machine.writes.isEmpty)
+  #expect(x64WriteEnergyPerformanceBias(bias, features: fullIntelFeatures, registers: &machine) == .written)
+  #expect(machine.values[X64FrequencyControlMSR.energyPerformanceBias] == 9)
+  #expect(x64ReadEnergyPerformanceBias(features: fullIntelFeatures, registers: &machine) == bias)
+
+  var malformed = FrequencyMachine(reset: [
+    X64FrequencyControlMSR.energyPerformanceBias: 0x100
+  ])
+  #expect(x64ReadEnergyPerformanceBias(features: fullIntelFeatures, registers: &malformed) == nil)
+}
+
+@Test func fastHwpWriteDrainObservesTheWriteOnceEnableAndBoundedStatus() {
+  var unavailable = FrequencyMachine()
+  #expect(
+    x64DrainHardwarePerformanceFastWrites(
+      features: intelFeatures, pollLimit: 4, registers: &unavailable) == .unavailable)
+  #expect(
+    x64DrainHardwarePerformanceFastWrites(
+      features: fullIntelFeatures, pollLimit: 0, registers: &unavailable) == .unavailable)
+
+  var inactive = FrequencyMachine()
+  #expect(
+    x64DrainHardwarePerformanceFastWrites(
+      features: fullIntelFeatures, pollLimit: 4, registers: &inactive) == .inactive)
+  #expect(inactive.reads == [X64FrequencyControlMSR.fastUncoreMSRsControl])
+
+  var drained = FrequencyMachine(reset: [
+    X64FrequencyControlMSR.fastUncoreMSRsControl: 1,
+    X64FrequencyControlMSR.fastUncoreMSRsStatus: 0,
+  ])
+  #expect(
+    x64DrainHardwarePerformanceFastWrites(
+      features: fullIntelFeatures, pollLimit: 4, registers: &drained) == .drained)
+  #expect(
+    drained.reads == [
+      X64FrequencyControlMSR.fastUncoreMSRsControl,
+      X64FrequencyControlMSR.fastUncoreMSRsStatus,
+    ])
+
+  var busy = FrequencyMachine(reset: [
+    X64FrequencyControlMSR.fastUncoreMSRsControl: 1,
+    X64FrequencyControlMSR.fastUncoreMSRsStatus: 1,
+  ])
+  #expect(
+    x64DrainHardwarePerformanceFastWrites(
+      features: fullIntelFeatures, pollLimit: 3, registers: &busy) == .notDrained)
+  #expect(busy.reads.count == 4)
+
+  var malformedControl = FrequencyMachine(reset: [
+    X64FrequencyControlMSR.fastUncoreMSRsControl: 2
+  ])
+  #expect(
+    x64DrainHardwarePerformanceFastWrites(
+      features: fullIntelFeatures, pollLimit: 3, registers: &malformedControl) == .malformed)
+  #expect(malformedControl.reads == [X64FrequencyControlMSR.fastUncoreMSRsControl])
+
+  var malformedStatus = FrequencyMachine(reset: [
+    X64FrequencyControlMSR.fastUncoreMSRsControl: 1,
+    X64FrequencyControlMSR.fastUncoreMSRsStatus: 2,
+  ])
+  #expect(
+    x64DrainHardwarePerformanceFastWrites(
+      features: fullIntelFeatures, pollLimit: 3, registers: &malformedStatus) == .malformed)
+}
+
+
+@Test func flexibleHwpValidFieldsEncodeTheExactArchitecturalOverrides() {
+  #expect(X64HardwarePerformanceValidFields.none.encoded == 0)
+  #expect(X64HardwarePerformanceValidFields.none.isEmpty)
+  #expect(X64HardwarePerformanceValidFields.all.encoded == UInt64(0x1f) << 59)
+  #expect(
+    X64HardwarePerformanceValidFields(
+      activityWindow: true, energyPerformancePreference: false,
+      desiredPerformance: true, maximumPerformance: false, minimumPerformance: true)
+      .encoded == (UInt64(1) << 59) | (UInt64(1) << 61) | (UInt64(1) << 63))
+  #expect(X64HardwarePerformanceValidFields(msr: UInt64(0x1f) << 59) == .all)
+  #expect(X64HardwarePerformanceValidFields(msr: UInt64(0x20) << 59) == .none)
+}
+
+@Test func extendedHwpRequestPublishesActivityWindowAndPackageControlExactly() throws {
+  #expect(X64HardwarePerformanceActivityWindow(rawValue: 1_023)?.positioned == 0x3ff_0000_0000)
+  #expect(X64HardwarePerformanceActivityWindow(rawValue: 1_024) == nil)
+  let window = try #require(X64HardwarePerformanceActivityWindow(rawValue: 0x155))
+  let performance = X64HardwarePerformanceRequest(
+    minimumPerformance: 3, maximumPerformance: 0xe0, desiredPerformance: 0x40,
+    energyPerformancePreference: 0x20)
+  let request = X64HardwarePerformanceControlRequest(
+    performance: performance, activityWindow: window, packageControl: true)
+
+  var machine = FrequencyMachine(reset: [
+    X64FrequencyControlMSR.hardwarePerformanceRequest: 0x8000_0000_0000_0000 | 0x2aa_0000_0000
+  ])
+  #expect(
+    x64WriteHardwarePerformanceControlRequest(
+      request, features: intelFeatures, registers: &machine) == .activityWindowUnavailable)
+  #expect(machine.writes.isEmpty)
+
+  let noWindowFeature = X64FrequencyControlFeatures(
+    speedStep: true,
+    hardwarePerformanceStates: true,
+    frequencyFeedbackCounters: true,
+    amdPStateControl: false,
+    amdCollaborativePerformance: false,
+    hardwarePerformanceEnergyPerformancePreference: true)
+  #expect(
+    x64WriteHardwarePerformanceControlRequest(
+      request, features: noWindowFeature, registers: &machine) == .activityWindowUnavailable)
+  #expect(machine.writes.isEmpty)
+
+  #expect(
+    x64WriteHardwarePerformanceControlRequest(
+      request, features: fullIntelFeatures, registers: &machine) == .written)
+  let written = machine.values[X64FrequencyControlMSR.hardwarePerformanceRequest] ?? 0
+  #expect(written & 0xffff_ffff == 0x2040_e003)
+  #expect((written >> 32) & 0x3ff == 0x155)
+  #expect(written & (UInt64(1) << 42) != 0)
+  // Flexible valid bits are part of the exact complete publication. Their
+  // reset state derives every field from the package request.
+  #expect(written & (UInt64(0x1f) << 59) == 0)
+  #expect(X64HardwarePerformanceControlRequest(msr: written) == request)
+
+  var preservedWindow = FrequencyMachine(reset: [
+    X64FrequencyControlMSR.hardwarePerformanceRequest: 0x2aa_0000_0000
+  ])
+  let noWindowRequest = X64HardwarePerformanceControlRequest(
+    performance: performance, activityWindow: nil, packageControl: false)
+  let windowedNoFlexible = X64FrequencyControlFeatures(
+    speedStep: true,
+    hardwarePerformanceStates: true,
+    frequencyFeedbackCounters: true,
+    amdPStateControl: false,
+    amdCollaborativePerformance: false,
+    hardwarePerformanceActivityWindow: true,
+    hardwarePerformanceEnergyPerformancePreference: true)
+  #expect(
+    x64WriteHardwarePerformanceControlRequest(
+      noWindowRequest, features: windowedNoFlexible, registers: &preservedWindow) == .written)
+  var unsupportedWindow = FrequencyMachine(reset: [
+    X64FrequencyControlMSR.hardwarePerformanceRequest: 0x2aa_0000_0000
+  ])
+  #expect(
+    x64WriteHardwarePerformanceControlRequest(
+      noWindowRequest, features: noWindowFeature, registers: &unsupportedWindow) == .malformed)
+  #expect(unsupportedWindow.writes.isEmpty)
+  let preserved = preservedWindow.values[X64FrequencyControlMSR.hardwarePerformanceRequest] ?? 0
+  #expect((preserved >> 32) & 0x3ff == 0x2aa)
+  #expect(preserved & (UInt64(1) << 42) == 0)
+
+  var deaf = FrequencyMachine(deaf: [X64FrequencyControlMSR.hardwarePerformanceRequest])
+  #expect(
+    x64WriteHardwarePerformanceControlRequest(
+      request, features: fullIntelFeatures, registers: &deaf) == .publicationFailed)
+
+  let overriding = X64HardwarePerformanceControlRequest(
+    performance: performance, activityWindow: window, packageControl: true,
+    validFields: X64HardwarePerformanceValidFields(
+      desiredPerformance: true, minimumPerformance: true))
+  var overrideMachine = FrequencyMachine()
+  #expect(
+    x64WriteHardwarePerformanceControlRequest(
+      overriding, features: noWindowFeature, registers: &overrideMachine)
+      == .activityWindowUnavailable)
+  let inflexible = X64FrequencyControlFeatures(
+    speedStep: true,
+    hardwarePerformanceStates: true,
+    frequencyFeedbackCounters: true,
+    amdPStateControl: false,
+    amdCollaborativePerformance: false,
+    hardwarePerformanceActivityWindow: true)
+  #expect(
+    x64WriteHardwarePerformanceControlRequest(
+      overriding, features: inflexible, registers: &overrideMachine)
+      == .validFieldsUnavailable)
+  #expect(overrideMachine.writes.isEmpty)
+  #expect(
+    x64WriteHardwarePerformanceControlRequest(
+      overriding, features: fullIntelFeatures, registers: &overrideMachine) == .written)
+  let overrideWritten = overrideMachine.values[X64FrequencyControlMSR.hardwarePerformanceRequest] ?? 0
+  #expect(
+    overrideWritten & (UInt64(0x1f) << 59)
+      == (UInt64(1) << 61) | (UInt64(1) << 63))
+  #expect(X64HardwarePerformanceControlRequest(msr: overrideWritten) == overriding)
+}
+
+@Test func hwpControlRequestReadOmitsUnsupportedControlsAndRejectsReservedState() throws {
+  let performance = X64HardwarePerformanceRequest(
+    minimumPerformance: 1, maximumPerformance: 2, desiredPerformance: 3,
+    energyPerformancePreference: 4)
+  let valid = X64HardwarePerformanceValidFields(activityWindow: true, minimumPerformance: true)
+  let completeMSR = performance.encoded
+    | (UInt64(0x155) << 32)
+    | (UInt64(1) << 42)
+    | valid.encoded
+  var machine = FrequencyMachine(reset: [
+    X64FrequencyControlMSR.hardwarePerformanceRequest: completeMSR
+  ])
+  let complete = try #require(
+    x64ReadHardwarePerformanceControlRequest(features: fullIntelFeatures, registers: &machine))
+  #expect(complete.performance == performance)
+  #expect(complete.activityWindow?.rawValue == 0x155)
+  #expect(complete.packageControl)
+  #expect(complete.validFields == valid)
+
+  machine.values[X64FrequencyControlMSR.hardwarePerformanceRequest] = 0
+  let baseline = try #require(
+    x64ReadHardwarePerformanceControlRequest(features: intelFeatures, registers: &machine))
+  #expect(baseline.activityWindow == nil)
+  #expect(baseline.validFields == .none)
+  #expect(!baseline.packageControl)
+
+  machine.values[X64FrequencyControlMSR.hardwarePerformanceRequest] = UInt64(1) << 43
+  #expect(x64ReadHardwarePerformanceControlRequest(features: fullIntelFeatures, registers: &machine) == nil)
+  machine.values[X64FrequencyControlMSR.hardwarePerformanceRequest] = UInt64(1) << 24
+  #expect(x64ReadHardwarePerformanceControlRequest(features: intelFeatures, registers: &machine) == nil)
+
+  var unavailable = FrequencyMachine()
+  #expect(x64ReadHardwarePerformanceControlRequest(features: amdFeatures, registers: &unavailable) == nil)
+  #expect(unavailable.reads.isEmpty)
+}
+
+@Test func hardwareDutyCycleUsesExactArchitecturalPackageAndThreadControls() {
+  var machine = FrequencyMachine()
+  #expect(x64ReadHardwareDutyCyclePackageControl(features: intelFeatures, registers: &machine) == nil)
+  #expect(x64ReadHardwareDutyCycleThreadControl(features: intelFeatures, registers: &machine) == nil)
+  #expect(
+    x64WriteHardwareDutyCyclePackageControl(
+      enabled: true, features: intelFeatures, registers: &machine) == .unavailable)
+  #expect(
+    x64WriteHardwareDutyCycleThreadControl(
+      allowed: false, features: intelFeatures, registers: &machine) == .unavailable)
+  #expect(machine.reads.isEmpty && machine.writes.isEmpty)
+
+  #expect(
+    x64WriteHardwareDutyCycleThreadControl(
+      allowed: false, features: fullIntelFeatures, registers: &machine) == .written)
+  #expect(machine.values[X64FrequencyControlMSR.hardwareDutyCycleThreadControl] == 0)
+  #expect(x64ReadHardwareDutyCycleThreadControl(features: fullIntelFeatures, registers: &machine) == false)
+  #expect(
+    x64WriteHardwareDutyCycleThreadControl(
+      allowed: true, features: fullIntelFeatures, registers: &machine) == .written)
+  #expect(machine.values[X64FrequencyControlMSR.hardwareDutyCycleThreadControl] == 1)
+
+  #expect(
+    x64WriteHardwareDutyCyclePackageControl(
+      enabled: true, features: fullIntelFeatures, registers: &machine) == .written)
+  #expect(machine.values[X64FrequencyControlMSR.packageHardwareDutyCycleControl] == 1)
+  #expect(x64ReadHardwareDutyCyclePackageControl(features: fullIntelFeatures, registers: &machine) == true)
+  #expect(
+    x64WriteHardwareDutyCyclePackageControl(
+      enabled: false, features: fullIntelFeatures, registers: &machine) == .written)
+  #expect(machine.values[X64FrequencyControlMSR.packageHardwareDutyCycleControl] == 0)
+
+  machine.values[X64FrequencyControlMSR.hardwareDutyCycleThreadStall] = 0x1234_5678_9abc_def0
+  #expect(
+    x64ReadHardwareDutyCycleThreadStall(features: fullIntelFeatures, registers: &machine)
+      == 0x1234_5678_9abc_def0)
+  #expect(x64ReadHardwareDutyCycleThreadStall(features: intelFeatures, registers: &machine) == nil)
+
+  var deafPackage = FrequencyMachine(deaf: [
+    X64FrequencyControlMSR.packageHardwareDutyCycleControl
+  ])
+  #expect(
+    x64WriteHardwareDutyCyclePackageControl(
+      enabled: true, features: fullIntelFeatures, registers: &deafPackage) == .publicationFailed)
+}
+
+@Test func softwareClockModulationEncodesLegacyDutyControlExactly() throws {
+  let maximum = try #require(X64SoftwareClockModulationControl(dutyCycle: 7))
+  #expect(maximum.encoded == 0x1e)
+  let disabled = X64SoftwareClockModulationControl.disabled
+  #expect(disabled.encoded == 0)
+  #expect(X64SoftwareClockModulationControl(dutyCycle: 0) == nil)
+  #expect(X64SoftwareClockModulationControl(dutyCycle: 8) == nil)
+  #expect(X64SoftwareClockModulationControl(msr: 0x1e) == maximum)
+  #expect(X64SoftwareClockModulationControl(msr: 0) == disabled)
+  #expect(X64SoftwareClockModulationControl(msr: 0x10) == nil)
+  #expect(X64SoftwareClockModulationControl(msr: 1) == nil)
+  #expect(X64SoftwareClockModulationControl(msr: 0x20) == nil)
+
+  var machine = FrequencyMachine()
+  #expect(x64ReadSoftwareClockModulation(features: intelFeatures, registers: &machine) == nil)
+  #expect(machine.reads.isEmpty)
+  #expect(
+    x64WriteSoftwareClockModulation(
+      maximum, features: intelFeatures, registers: &machine) == .unavailable)
+  #expect(machine.writes.isEmpty)
+
+  #expect(
+    x64WriteSoftwareClockModulation(
+      maximum, features: fullIntelFeatures, registers: &machine) == .written)
+  #expect(machine.values[X64FrequencyControlMSR.clockModulation] == 0x1e)
+  #expect(x64ReadSoftwareClockModulation(features: fullIntelFeatures, registers: &machine) == maximum)
+  #expect(
+    x64WriteSoftwareClockModulation(
+      disabled, features: fullIntelFeatures, registers: &machine) == .written)
+  #expect(machine.values[X64FrequencyControlMSR.clockModulation] == 0)
+
+  var malformed = FrequencyMachine(reset: [X64FrequencyControlMSR.clockModulation: 0x21])
+  #expect(x64ReadSoftwareClockModulation(features: fullIntelFeatures, registers: &malformed) == nil)
+  var deaf = FrequencyMachine(deaf: [X64FrequencyControlMSR.clockModulation])
+  #expect(
+    x64WriteSoftwareClockModulation(
+      maximum, features: fullIntelFeatures, registers: &deaf) == .publicationFailed)
 }
