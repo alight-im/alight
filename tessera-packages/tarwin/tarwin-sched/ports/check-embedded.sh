@@ -14,6 +14,7 @@ set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$here/../.." && pwd)
+. "$root/tarwin-sched/swiftq.sh"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT HUP INT TERM
 compiler=${SWIFTC:-swiftc}
@@ -22,16 +23,16 @@ if [ -n "${TARWIN_KERNEL_CHECK_TOOL:-}" ]; then
     tool=$TARWIN_KERNEL_CHECK_TOOL
 else
     scratch=${TARWIN_KERNEL_CHECK_SCRATCH:-$out/build}
-    nice -n 10 swift build -j 2 --package-path "$root/kcore" --scratch-path "$scratch" \
+    tarwin_sched_compile swift build -j 2 --package-path "$root/kcore" --scratch-path "$scratch" \
         --product tarwin-kernel-check >"$out/build.log" 2>&1 || { cat "$out/build.log"; exit 1; }
-    tool=$(swift build --package-path "$root/kcore" --scratch-path "$scratch" --show-bin-path)/tarwin-kernel-check
+    tool=$(tarwin_sched_compile swift build --package-path "$root/kcore" --scratch-path "$scratch" --show-bin-path)/tarwin-kernel-check
 fi
 
 compile_module() {
     module=$1
     path=$2
     shift 2
-    nice -n 10 "$compiler" \
+    tarwin_sched_compile "$compiler" \
         -target "$target" -wmo -O -no-allocations -parse-as-library \
         -enable-experimental-feature Embedded \
         -enable-experimental-feature Extern \
@@ -71,7 +72,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
             exit 1
         fi
     done
-    nice -n 10 "$compiler" \
+    tarwin_sched_compile "$compiler" \
         -target "$target" -wmo -parse-as-library \
         -enable-experimental-feature Embedded \
         -enable-experimental-feature Extern \
@@ -93,10 +94,10 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
             clang_target=riscv64-none-elf
             symbols="tarwin_sched_ports_paravirtual_read_barrier" ;;
     esac
-    nice -n 10 "${CLANG:-clang}" --target="$clang_target" -c \
+    tarwin_sched_compile "${CLANG:-clang}" --target="$clang_target" -c \
         "$here/Sources/TarwinSchedPortsAsm/Status.S" -o "$dir/Status.o"
     for symbol in $symbols; do
-        llvm-nm -g "$dir/Status.o" | grep -q " T $symbol\$" || {
+        tarwin_sched_compile llvm-nm -g "$dir/Status.o" | grep -q " T $symbol\$" || {
             echo "Status.S does not define $symbol" >&2; exit 1; }
     done
     echo "Compiled TarwinSchedPorts: $target"

@@ -6,6 +6,7 @@
 # thread 24 KiB on x64 and rv64).
 set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+. "$here/../swiftq.sh"
 src=$here/../Sources/TarwinSched
 time_src=$(CDPATH= cd -- "$(dirname -- "$0")/../../tarwin-time/Sources/TarwinTime" && pwd)
 swiftc=${EMBEDDED_SWIFTC:?set EMBEDDED_SWIFTC to a freestanding Swift compiler}
@@ -14,20 +15,20 @@ out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT
 for arch in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi; do
     mkdir "$out/$arch"
-    "$swiftc" -target "$arch" -enable-experimental-feature Embedded -no-allocations \
+    tarwin_sched_compile "$swiftc" -target "$arch" -enable-experimental-feature Embedded -no-allocations \
         -wmo -Osize -parse-as-library -swift-version 6 -strict-concurrency=complete \
         -module-name TarwinTime -emit-module -emit-module-path "$out/$arch/TarwinTime.swiftmodule" \
         -c "$time_src"/*.swift -o "$out/$arch/time.o"
-    "$swiftc" -target "$arch" -enable-experimental-feature Embedded -no-allocations \
+    tarwin_sched_compile "$swiftc" -target "$arch" -enable-experimental-feature Embedded -no-allocations \
         -wmo -Osize -parse-as-library -swift-version 6 -strict-concurrency=complete \
         -enable-experimental-feature RawLayout \
         -module-name TarwinSched -I "$out/$arch" -emit-module \
         -emit-module-path "$out/$arch/TarwinSched.swiftmodule" -emit-ir "$src"/*.swift -o "$out/$arch/cpu.ll"
-    "$clang" -target "$arch" -Wno-override-module -Os -fstack-usage -c "$out/$arch/cpu.ll" -o "$out/$arch/cpu.o"
-    "$swiftc" -target "$arch" -enable-experimental-feature Embedded -no-allocations \
+    tarwin_sched_compile "$clang" -target "$arch" -Wno-override-module -Os -fstack-usage -c "$out/$arch/cpu.ll" -o "$out/$arch/cpu.o"
+    tarwin_sched_compile "$swiftc" -target "$arch" -enable-experimental-feature Embedded -no-allocations \
         -wmo -Osize -parse-as-library -swift-version 6 -strict-concurrency=complete \
         -module-name StackFrames -I "$out/$arch" -emit-ir "$here/StackFrames.swift" -o "$out/$arch/frames.ll"
-    "$clang" -target "$arch" -Wno-override-module -Os -fstack-usage -c "$out/$arch/frames.ll" -o "$out/$arch/frames.o"
+    tarwin_sched_compile "$clang" -target "$arch" -Wno-override-module -Os -fstack-usage -c "$out/$arch/frames.ll" -o "$out/$arch/frames.o"
     awk -F '\t' -v arch="$arch" '
         $2 !~ /^[0-9]+$/ || $2 > 4096 || $3 != "static" {
             print arch ": exceeds the 4096 byte static frame budget: " $0 > "/dev/stderr"

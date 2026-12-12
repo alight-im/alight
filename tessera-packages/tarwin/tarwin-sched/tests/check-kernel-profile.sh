@@ -11,6 +11,7 @@ set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$here/.." && pwd)
+. "$root/swiftq.sh"
 kcore=$(CDPATH= cd -- "$root/../kcore" && pwd)
 time=$(CDPATH= cd -- "$root/../tarwin-time" && pwd)
 out=$(mktemp -d)
@@ -20,14 +21,14 @@ if [ -n "${TARWIN_KERNEL_CHECK_TOOL:-}" ]; then
   tool=$TARWIN_KERNEL_CHECK_TOOL
 else
   scratch=${TARWIN_KERNEL_CHECK_SCRATCH:-$out/build}
-  nice -n 10 swift build -j 2 --package-path "$kcore" --scratch-path "$scratch" \
+  tarwin_sched_compile swift build -j 2 --package-path "$kcore" --scratch-path "$scratch" \
     --product tarwin-kernel-check >"$out/build.log" 2>&1 || { cat "$out/build.log"; exit 1; }
-  tool=$(swift build --package-path "$kcore" --scratch-path "$scratch" --show-bin-path)/tarwin-kernel-check
+  tool=$(tarwin_sched_compile swift build --package-path "$kcore" --scratch-path "$scratch" --show-bin-path)/tarwin-kernel-check
 fi
 
 embedded() { # target, module, source directory, further swiftc arguments...
   target=$1; module=$2; sources=$3; shift 3
-  nice -n 10 swiftc -wmo -parse-as-library -target "$target" \
+  tarwin_sched_compile swiftc -wmo -parse-as-library -target "$target" \
     -enable-experimental-feature Embedded -enable-experimental-feature Extern \
     -enable-experimental-feature RawLayout -enable-builtin-module \
     -module-name "$module" -I "$out/$target" "$@" "$sources"/*.swift
@@ -68,13 +69,13 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
   embedded "$target" TarwinSched "$root/Sources/TarwinSched" -Osize -no-allocations $set_regs -Xfrontend -disable-stack-protector \
     -c -o "$out/$target.o" 2>"$out/$target.object.log" \
     || { cat "$out/$target.object.log" >&2; exit 1; }
-  if llvm-objdump -h "$out/$target.o" | grep -E '\.eh_frame|\.gcc_except_table' >/dev/null; then
+  if tarwin_sched_compile llvm-objdump -h "$out/$target.o" | grep -E '\.eh_frame|\.gcc_except_table' >/dev/null; then
     echo "TarwinSched ($target) was built with unwind tables" >&2
     exit 1
   fi
   case $target in
     aarch64-*)
-      llvm-objdump -d --no-show-raw-insn "$out/$target.o" \
+      tarwin_sched_compile llvm-objdump -d --no-show-raw-insn "$out/$target.o" \
         | awk -F'\t' 'NF >= 3 { print $2 "\t" $3 }' | sed 's/<[^>]*>//g' \
         | grep -E '(^|[[:space:],[{(])[vqdshbz][0-9]+([] ,.})]|$)' >"$out/$target.fp" || true
       if [ -s "$out/$target.fp" ]; then

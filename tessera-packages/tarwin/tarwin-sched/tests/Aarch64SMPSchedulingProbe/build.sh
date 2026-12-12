@@ -10,24 +10,25 @@ set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$here/../.." && pwd)
+. "$root/swiftq.sh"
 kcore=$(CDPATH= cd -- "$root/../kcore" && pwd)
 arch=$(CDPATH= cd -- "$root/../tarwin-arch-aarch64" && pwd)
 time=$(CDPATH= cd -- "$root/../tarwin-time" && pwd)
 out=$1
 
-clang --target=aarch64-none-elf -c "$here/Boot.S" -o "$out/Boot.o"
-clang --target=aarch64-none-elf -c \
+tarwin_sched_compile clang --target=aarch64-none-elf -c "$here/Boot.S" -o "$out/Boot.o"
+tarwin_sched_compile clang --target=aarch64-none-elf -c \
   "$arch/Sources/TarwinArchAarch64Asm/Entry.S" -o "$out/Entry.o"
-clang --target=aarch64-none-elf -c \
+tarwin_sched_compile clang --target=aarch64-none-elf -c \
   "$arch/Sources/TarwinArchAarch64Asm/Memory.S" -o "$out/Memory.o"
 for veneer in ArmCounter ArmTimer; do
-  swift "$time/tools/$veneer.swift" >"$out/$veneer.S"
-  clang --target=aarch64-none-elf -c "$out/$veneer.S" -o "$out/$veneer.o"
+  tarwin_sched_compile swift "$time/tools/$veneer.swift" >"$out/$veneer.S"
+  tarwin_sched_compile clang --target=aarch64-none-elf -c "$out/$veneer.S" -o "$out/$veneer.o"
 done
 
 object() { # module, extra swiftc arguments..., sources
   module=$1; shift
-  nice -n 10 swiftc -wmo -parse-as-library -target aarch64-none-none-elf \
+  tarwin_sched_compile swiftc -wmo -parse-as-library -target aarch64-none-none-elf \
     -enable-experimental-feature Embedded -enable-experimental-feature Extern \
     -enable-experimental-feature RawLayout -enable-builtin-module \
     -Osize -no-allocations -Xcc -mgeneral-regs-only -Xcc -mbranch-protection=standard \
@@ -66,7 +67,7 @@ SECTIONS {
 LAYOUT
 
 # The probe boots by itself and its threads never return.
-ld.lld --gc-sections -T "$out/layout.ld" "$out/Boot.o" "$out/SMPSchedulingProbe.o" \
+tarwin_sched_compile ld.lld --gc-sections -T "$out/layout.ld" "$out/Boot.o" "$out/SMPSchedulingProbe.o" \
   "$out/TarwinSchedKernel.o" "$out/TarwinSchedEnergy.o" "$out/TarwinSched.o" \
   "$out/TarwinTimeDeep.o" "$out/TarwinTime.o" \
   "$out/TarwinArchAarch64.o" "$out/KCore.o" \

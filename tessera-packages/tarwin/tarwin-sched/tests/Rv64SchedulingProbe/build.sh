@@ -9,28 +9,29 @@ set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$here/../.." && pwd)
+. "$root/swiftq.sh"
 kcore=$(CDPATH= cd -- "$root/../kcore" && pwd)
 arch=$(CDPATH= cd -- "$root/../tarwin-arch-rv64" && pwd)
 time=$(CDPATH= cd -- "$root/../tarwin-time" && pwd)
 monitor=$arch/tests/PreemptionProbe
 out=$1
 
-clang --target=riscv64-unknown-elf -mabi=lp64 -mno-relax \
+tarwin_sched_compile clang --target=riscv64-unknown-elf -mabi=lp64 -mno-relax \
   -menable-experimental-extensions -march=rv64imafdc_zicsr_zicfilp1p0 \
   -c "$here/Boot.S" -o "$out/Boot.o"
-clang --target=riscv64-unknown-elf -march=rv64imafdc -mabi=lp64 -mno-relax \
+tarwin_sched_compile clang --target=riscv64-unknown-elf -march=rv64imafdc -mabi=lp64 -mno-relax \
   -menable-experimental-extensions -c \
   "$arch/Sources/TarwinArchRv64Asm/Entry.S" -o "$out/Entry.o"
-clang --target=riscv64-unknown-elf -march=rv64i -mabi=lp64 -mno-relax \
+tarwin_sched_compile clang --target=riscv64-unknown-elf -march=rv64i -mabi=lp64 -mno-relax \
   -menable-experimental-extensions -c \
   "$arch/Sources/TarwinArchRv64Asm/Memory.S" -o "$out/Memory.o"
-swift "$time/tools/RvTimer.swift" >"$out/RvTimer.S"
-clang --target=riscv64-unknown-elf -march=rv64i_zicsr -mabi=lp64 -mno-relax \
+tarwin_sched_compile swift "$time/tools/RvTimer.swift" >"$out/RvTimer.S"
+tarwin_sched_compile clang --target=riscv64-unknown-elf -march=rv64i_zicsr -mabi=lp64 -mno-relax \
   -c "$out/RvTimer.S" -o "$out/RvTimer.o"
 
 object() { # module, extra swiftc arguments..., sources
   module=$1; shift
-  nice -n 10 swiftc -wmo -parse-as-library -target riscv64-none-none-eabi \
+  tarwin_sched_compile swiftc -wmo -parse-as-library -target riscv64-none-none-eabi \
     -enable-experimental-feature Embedded -enable-experimental-feature Extern \
     -enable-experimental-feature RawLayout -enable-builtin-module \
     -Osize -no-allocations -Xcc -march=rv64imac_zicsr_zicfilp1p0 -Xcc -mabi=lp64 \
@@ -70,16 +71,16 @@ probe_physical_start = _start - OFFSET;
 LAYOUT
 
 # The probe boots by itself and its threads never return.
-ld.lld --gc-sections -T "$out/layout.ld" "$out/Boot.o" "$out/SchedulingProbe.o" \
+tarwin_sched_compile ld.lld --gc-sections -T "$out/layout.ld" "$out/Boot.o" "$out/SchedulingProbe.o" \
   "$out/TarwinSched.o" "$out/TarwinTime.o" "$out/TarwinArchRv64.o" "$out/KCore.o" \
   "$out/Entry.o" "$out/Memory.o" "$out/RvTimer.o" \
   --defsym=tarwin_kernel_bootstrap=probe_fail \
   -o "$out/scheduling-probe.elf"
 
 # The firmware: machine mode, at the start of memory, integer registers only.
-clang --target=riscv64-unknown-elf -march=rv64imac_zicsr -mabi=lp64 -mno-relax \
+tarwin_sched_compile clang --target=riscv64-unknown-elf -march=rv64imac_zicsr -mabi=lp64 -mno-relax \
   -c "$monitor/Monitor.S" -o "$out/MonitorEntry.o"
-nice -n 10 swiftc -wmo -parse-as-library -target riscv64-none-none-eabi \
+tarwin_sched_compile swiftc -wmo -parse-as-library -target riscv64-none-none-eabi \
   -enable-experimental-feature Embedded -enable-experimental-feature Extern \
   -Osize -no-allocations -Xcc -march=rv64imac_zicsr -Xcc -mabi=lp64 -Xcc -mcmodel=medany \
   -Xfrontend -disable-stack-protector \
@@ -95,5 +96,5 @@ SECTIONS {
   /DISCARD/ : { *(.swift_modhash) *(.comment) *(.note.GNU-stack) *(.eh_frame*) *(.riscv.attributes) }
 }
 LAYOUT
-ld.lld --gc-sections -T "$out/monitor.ld" "$out/MonitorEntry.o" "$out/Monitor.o" \
+tarwin_sched_compile ld.lld --gc-sections -T "$out/monitor.ld" "$out/MonitorEntry.o" "$out/Monitor.o" \
   "$out/Memory.o" -o "$out/scheduling-monitor.elf"

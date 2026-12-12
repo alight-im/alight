@@ -9,23 +9,24 @@ set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 root=$(CDPATH= cd -- "$here/../.." && pwd)
+. "$root/swiftq.sh"
 kcore=$(CDPATH= cd -- "$root/../kcore" && pwd)
 arch=$(CDPATH= cd -- "$root/../tarwin-arch-x64" && pwd)
 time=$(CDPATH= cd -- "$root/../tarwin-time" && pwd)
 out=$1
 
-clang --target=x86_64-unknown-elf -ffreestanding -c "$here/Boot.S" -o "$out/Boot.o"
-clang --target=x86_64-unknown-elf -ffreestanding -c \
+tarwin_sched_compile clang --target=x86_64-unknown-elf -ffreestanding -c "$here/Boot.S" -o "$out/Boot.o"
+tarwin_sched_compile clang --target=x86_64-unknown-elf -ffreestanding -c \
   "$arch/Sources/TarwinArchX64Asm/Entry.S" -o "$out/Entry.o"
-clang --target=x86_64-unknown-elf -ffreestanding -c \
+tarwin_sched_compile clang --target=x86_64-unknown-elf -ffreestanding -c \
   "$arch/Sources/TarwinArchX64Asm/Memory.S" -o "$out/Memory.o"
-swift "$time/tools/X64Timer.swift" kernel >"$out/X64Timer.ll"
-clang --target=x86_64-unknown-elf -Wno-override-module -Oz -mno-red-zone \
+tarwin_sched_compile swift "$time/tools/X64Timer.swift" kernel >"$out/X64Timer.ll"
+tarwin_sched_compile clang --target=x86_64-unknown-elf -Wno-override-module -Oz -mno-red-zone \
   -fcf-protection=full -c "$out/X64Timer.ll" -o "$out/X64Timer.o"
 
 object() { # module, extra swiftc arguments..., sources
   module=$1; shift
-  nice -n 10 swiftc -wmo -parse-as-library -target x86_64-unknown-none-elf \
+  tarwin_sched_compile swiftc -wmo -parse-as-library -target x86_64-unknown-none-elf \
     -enable-experimental-feature Embedded -enable-experimental-feature Extern \
     -enable-experimental-feature RawLayout -enable-builtin-module \
     -Osize -no-allocations -Xcc -mno-sse -Xcc -mno-sse2 -Xcc -mno-mmx -Xcc -mno-red-zone \
@@ -66,7 +67,7 @@ probe_physical_start = _start - OFFSET;
 LAYOUT
 
 # The probe boots by itself and its threads never return.
-ld.lld --gc-sections -T "$out/layout.ld" "$out/Boot.o" "$out/SchedulingProbe.o" \
+tarwin_sched_compile ld.lld --gc-sections -T "$out/layout.ld" "$out/Boot.o" "$out/SchedulingProbe.o" \
   "$out/TarwinSched.o" "$out/TarwinTime.o" "$out/TarwinArchX64.o" "$out/KCore.o" \
   "$out/Entry.o" "$out/Memory.o" "$out/X64Timer.o" \
   --defsym=tarwin_kernel_bootstrap=probe_fail \
