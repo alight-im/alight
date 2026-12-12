@@ -407,7 +407,7 @@ final class Aio9pInteropTests: XCTestCase {
   /// at the outcome of an in-flight transaction.
   func testProductionClientAgainstThirdPartyServer() throws {
     let interpreter = try python()
-    let socketPath = "/tmp/aio9p-interop-\(Process.processIdentifier)-\(UUID().uuidString.prefix(8)).sock"
+    let socketPath = "/tmp/aio9p-interop-\(getpid())-\(UUID().uuidString.prefix(8)).sock"
     defer { try? FileManager.default.removeItem(atPath: socketPath) }
 
     let server = Process()
