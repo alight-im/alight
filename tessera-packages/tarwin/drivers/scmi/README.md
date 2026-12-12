@@ -31,6 +31,19 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   never answered, nothing is written until the platform gives the area
   back, so a late answer is never taken for another command's and a
   command is never written over one the platform still holds.
+  `SCMIEventChannel` is the transport's opposite direction: one shared-memory
+  area the agent publishes free and the platform uses for delayed responses
+  or notifications, completed by the lane's own interrupt. A delayed
+  response is accepted only when its protocol, message and token are those
+  of the command in flight, its status is present and its payload fits the
+  area; malformed event evidence is terminal for the command that observes
+  it and is reported rather than retried as a timeout. A delayed response
+  that arrives after its command already timed out is remembered by token
+  and drained when it appears, so the slow platform's late completion
+  cannot be mistaken for corruption of the next asynchronous command. The
+  lane is interrupt-driven only because its free bit cannot distinguish
+  the platform writing a message from a completed message waiting for the
+  agent.
 - `SCMIPlatform` is the protocols: base (what the platform is and which
   protocols it has), clock, voltage domain, reset domain, power domain,
   pin control, performance and sensors, in the versions of SCMI 1.0 to 4.0.
@@ -78,6 +91,15 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   enable state is left unchanged. A percentage above 100 is refused
   before the platform is asked, and one the platform reports is malformed
   evidence.
+  Sensor reads preserve the version's exact scalar or per-axis shape. When
+  a sensor advertises asynchronous reads and the interface composition
+  supplies the agent-directed area, its interrupt and a distinct interrupt
+  key, `SENSOR_READING_GET` is sent with the asynchronous flag and the
+  result is the delayed response of the same token; the immediate answer
+  must be bare acceptance. Without any one of those composition pieces the
+  same read remains synchronous, so capability discovery never makes a
+  synchronous-only interface less usable. Notification subscription is
+  still not implemented.
   Powercap domains cross the channel as their attributes publish them:
   the cap bounds, measurement-interval bounds, power unit and parent are
   immutable discovery evidence asked once, a cap or interval outside the
@@ -98,10 +120,9 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   the specification's values is refused before the wire in one direction
   and malformed evidence in the other. Both protocols use only the
   synchronous commands: an asynchronous cap change is never requested
-  because the channel carries no delayed answers, and the change
-  notifications and the system-power transition notification need the
-  platform's own channel to the agent, which this transport composition
-  does not have.
+  because no powercap operation has been given delayed-response semantics,
+  and the change notifications and the system-power transition notification
+  need notification subscriptions this driver does not yet implement.
   Statuses become
   `DriverError`s: not supported is `unsupported`; not found, denied and
   bad parameters are `invalidRequest`; the rest is `hardware`.
@@ -115,20 +136,32 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   the power ceilings of the powercap domains, each in its own published
   power scale; the driver vends both once started on a platform that
   implements the protocols rather than registering them as families. `SCMIEnvironment` is what it needs from the
-  driver's process: the area, the doorbell (`SCMIDoorbell`: a mailbox, or
-  a call into firmware), the interrupt, time and the interface's
-  pin-control state description. `scmiPinControlDescription(deviceTree:path:)`
+  driver's process: the command area, the doorbell (`SCMIDoorbell`: a
+  mailbox, or a call into firmware), the completion interrupt, time and
+  the interface's pin-control state description. Environments may also
+  supply the agent-directed shared-memory area and its interrupt; the
+  driver's composition admits that lane only when both exist together
+  with a distinct completion key, and otherwise keeps asynchronous
+  protocol forms on their synchronous fallback.
+  `scmiPinControlDescription(deviceTree:path:)`
   reads the `protocol@19` node's direct `-pins` children out of a flattened
   device tree, including their phandles, string pin/group/function names
   and the generic bias, Schmitt, drive-strength, slew-rate and low-power
   configuration the family can represent. Electrical evidence the family
   cannot represent is refused rather than silently dropped.
 - `SCMISimulation` is a model of a platform at the level of the channel:
-  the area, the doorbell, the interrupt, time, and a platform with
+  the command area, the doorbell, the interrupt, time, and a platform with
   resources behind them, with faults to inject (busy, silent, late,
   malformed answers) and an oracle (`findings`: the area written while
   the platform holds it, a doorbell with no command, a malformed
-  command).
+  command). Its optional agent-directed lane has its own area, ownership
+  direction and interrupt line; asynchronous sensor reads are accepted
+  immediately and their delayed responses are published after the modeled
+  delay, including the repeated sensor identifier and exact scalar or
+  per-axis reading shape. Its delayed-response faults cover late, foreign-token,
+  error-status and truncated completions; the model answers a further
+  asynchronous read busy while its advertised one-request pending capacity
+  is occupied.
 
 ## Evidence
 
@@ -143,6 +176,9 @@ measurement/capping interval separation, paginated concurrent power
 limits, refusals before the platform is asked and one-command operation
 costs; `SensorTests` sparse sensor identifiers, exact
 measurement representation, scalar and multi-axis readings, timestamps,
+interrupt-driven asynchronous reads through a matching delayed response,
+synchronous fallback without the event lane, fallback when the event key or
+area cannot carry the form, malformed and late delayed completions,
 configuration, trip points, version 2 behavior and malformed inventory
 evidence;
 `DescriptionTests` the flattened-device-tree pin states;
@@ -158,9 +194,11 @@ the specification (Arm DEN 0056) and nothing holds it to a real platform.
 
 ## Not here
 
-- Delayed responses and notifications, which need the platform's own
-  channel to the agent: commands are the synchronous ones, and a power
-  domain the platform only changes after answering is `unsupported`.
+- Notification subscription and event dispatch. Delayed responses exist for
+  sensor reads, but power domains and powercap operations still use only
+  synchronous forms: a power domain the platform only changes after
+  answering is `unsupported`, and no powercap cap change requests the
+  asynchronous form.
 - Other transports (virtio, OP-TEE, ACPI PCC) and per-protocol channels.
 - The performance protocol's fastchannels, its statistics region and its
   change notifications, and the powercap protocol's fastchannels and change

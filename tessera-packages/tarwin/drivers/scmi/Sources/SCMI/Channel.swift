@@ -54,6 +54,13 @@ public struct SCMICounters: Equatable, Sendable {
   /// Answers that were not an answer to the command: a bad length, another
   /// command's header, the area's error flag.
   public var malformedAnswers: UInt64 = 0
+  /// Delayed responses whose token and command evidence matched.
+  public var delayedResponses: UInt64 = 0
+  /// Delayed responses consumed after the command they answered had timed
+  /// out. They are drained so a slow platform cannot poison a later token.
+  public var staleDelayedResponses: UInt64 = 0
+  /// Platform-initiated events the driver did not subscribe to.
+  public var unexpectedEvents: UInt64 = 0
 }
 
 /// The platform's status of a command.
@@ -99,6 +106,12 @@ struct SCMIChannel: Sendable {
   /// header.
   let capacity: Int
   private var token: UInt32 = 0
+  /// Delayed responses whose commands already timed out. Commands are
+  /// serialized, but the platform cannot be made to forget one it accepted;
+  /// remembering a bounded recent tail keeps its late answer from being
+  /// mistaken for corruption of the next asynchronous command.
+  private var orphanedDelayedResponses:
+    [(protocolID: UInt8, message: UInt8, token: UInt32)] = []
   private(set) var counters = SCMICounters()
 
   init(
@@ -223,6 +236,203 @@ struct SCMIChannel: Sendable {
         throw .hardware(UInt32(values.count), "the platform's answer to " + what + " is short")
       }
       return values
+    }
+  }
+
+  /// Runs one command whose complete answer is the platform-initiated
+  /// delayed response of the same token. The immediate answer of such a
+  /// command is the bare acceptance status; the result values are those
+  /// after the delayed response's own status. Notifications are not
+  /// command evidence and do not satisfy the wait.
+  mutating func callWithDelayedResponse(
+    _ protocolID: UInt8, _ message: UInt8, _ parameters: [UInt32] = [],
+    events: inout SCMIEventChannel, atLeast: Int = 0, _ what: String
+  ) throws(DriverError) -> [UInt32] {
+    guard parameters.count <= capacity else {
+      throw .invalidRequest("the command does not fit the channel")
+    }
+    var attempt = 0
+    while true {
+      token = (token + 1) & 0x3ff
+      let header = UInt32(message) | UInt32(protocolID) << 10 | token << 18
+      counters.commands += 1
+      let (status, initialValues) = try exchange(header: header, parameters)
+      if status == SCMIStatus.busy, attempt < configuration.busyRetries {
+        attempt += 1
+        counters.busyRetries += 1
+        waiter.pause(microseconds: 100 << UInt32(min(attempt, 6)))
+        continue
+      }
+      guard status == SCMIStatus.success else {
+        counters.refusals += 1
+        throw SCMIStatus.error(status, what)
+      }
+      guard initialValues.isEmpty else {
+        counters.malformedAnswers += 1
+        throw .hardware(
+          UInt32(initialValues.count), "the platform answered an asynchronous command early")
+      }
+
+      let deadline = waiter.nanoseconds() &+ UInt64(configuration.responseMicroseconds) * 1000
+      while true {
+        guard let event = try events.awaitEvent(until: deadline) else {
+          counters.timeouts += 1
+          orphanedDelayedResponses.append((protocolID, message, token))
+          if orphanedDelayedResponses.count > 16 { orphanedDelayedResponses.removeFirst() }
+          throw .deviceNotResponding
+        }
+        // No notification subscription exists on this lane yet. One the
+        // platform sends anyway is unexpected evidence, not the answer to
+        // this command; the bounded wait continues for the command's token.
+        guard event.type == SCMIEventMessage.delayedResponse else {
+          counters.unexpectedEvents += 1
+          continue
+        }
+        guard event.protocolID == protocolID, event.message == message, event.token == token
+        else {
+          if let orphaned = orphanedDelayedResponses.firstIndex(where: {
+            $0.protocolID == event.protocolID && $0.message == event.message
+              && $0.token == event.token
+          }) {
+            orphanedDelayedResponses.remove(at: orphaned)
+            counters.staleDelayedResponses += 1
+            continue
+          }
+          counters.malformedAnswers += 1
+          throw .hardware(event.header, "the platform's delayed response names another command")
+        }
+        guard let delayedStatus = event.status else {
+          counters.malformedAnswers += 1
+          throw .hardware(event.header, "the platform's delayed response has no status")
+        }
+        guard delayedStatus == SCMIStatus.success else {
+          counters.refusals += 1
+          throw SCMIStatus.error(delayedStatus, what)
+        }
+        guard event.values.count >= atLeast else {
+          counters.malformedAnswers += 1
+          throw .hardware(
+            UInt32(event.values.count), "the platform's delayed answer to " + what + " is short")
+        }
+        counters.delayedResponses += 1
+        return event.values
+      }
+    }
+  }
+}
+
+/// One message the platform placed in the agent-directed shared-memory
+/// channel. Delayed responses carry a status first, as command answers do;
+/// notifications carry only their event payload.
+struct SCMIEventMessage: Sendable {
+  static let delayedResponse: UInt32 = 2
+  static let notification: UInt32 = 3
+
+  let header: UInt32
+  let type: UInt32
+  let protocolID: UInt8
+  let message: UInt8
+  let token: UInt32
+  let status: Int32?
+  let values: [UInt32]
+}
+
+/// The platform-to-agent shared-memory lane. The agent initially owns the
+/// area and publishes it free; the platform clears the free bit while it
+/// owns the area, writes one delayed response or notification, raises the
+/// lane's interrupt, and cannot reuse the area until the agent copies the
+/// message and publishes it free again. Unlike the command lane there is no
+/// safe polling form: the free bit means both "being written" and "waiting
+/// for the agent", so only the interrupt is completion evidence.
+struct SCMIEventChannel: Sendable {
+  private typealias Area = SCMIChannel.Area
+
+  private let memory: any MmioRegisterBackend
+  private let waiter: any SCMIWaiter
+  let capacity: Int
+
+  init(
+    memory: any MmioRegisterBackend, waiter: any SCMIWaiter
+  ) throws(DriverError) {
+    guard memory.byteCount >= Area.payload + 4, memory.byteCount <= 1 << 20 else {
+      throw .invalidRequest("the shared memory area is not one an event channel can use")
+    }
+    self.memory = memory
+    self.waiter = waiter
+    capacity = Int((memory.byteCount - Area.payload) / 4)
+    try store(Area.status, Area.free)
+  }
+
+  private func load(_ offset: UInt64) throws(DriverError) -> UInt32 {
+    UInt32(
+      truncatingIfNeeded: try memory.load(offset: offset, width: .u32, ordering: .ordered).get())
+  }
+  private func store(_ offset: UInt64, _ value: UInt32) throws(DriverError) {
+    try memory.store(offset: offset, width: .u32, value: UInt64(value), ordering: .ordered).get()
+  }
+
+  /// Copies and releases the event the last interrupt completed, or nil
+  /// when the delivery was not for a message in the area. Malformed
+  /// evidence is released as well as reported: leaving the lane jammed
+  /// would hide the failure and make every later event unreadable.
+  private func takeEvent() throws(DriverError) -> SCMIEventMessage? {
+    guard try load(Area.status) & Area.free == 0 else { return nil }
+
+    func parsedEvent() throws(DriverError) -> SCMIEventMessage {
+      let length = Int(try load(Area.length))
+      guard length >= 4, length % 4 == 0, (length - 4) / 4 <= capacity else {
+        throw .hardware(
+          UInt32(truncatingIfNeeded: length), "the platform's event has no valid length")
+      }
+      let header = try load(Area.header)
+      let type = header >> 8 & 3
+      let payloadWords = (length - 4) / 4
+      guard header >> 28 == 0,
+        type == SCMIEventMessage.delayedResponse || type == SCMIEventMessage.notification,
+        type != SCMIEventMessage.delayedResponse || payloadWords >= 1
+      else {
+        throw .hardware(header, "the platform's event header is malformed")
+      }
+      var payload: [UInt32] = []
+      payload.reserveCapacity(payloadWords)
+      for index in 0..<payloadWords {
+        payload.append(try load(Area.payload + UInt64(4 * index)))
+      }
+      let status: Int32? =
+        type == SCMIEventMessage.delayedResponse ? Int32(bitPattern: payload[0]) : nil
+      return SCMIEventMessage(
+        header: header, type: type,
+        protocolID: UInt8(truncatingIfNeeded: header >> 10),
+        message: UInt8(truncatingIfNeeded: header), token: header >> 18 & 0x3ff,
+        status: status, values: status == nil ? payload : Array(payload.dropFirst()))
+    }
+
+    do throws(DriverError) {
+      let event = try parsedEvent()
+      try store(Area.status, Area.free)
+      return event
+    } catch {
+      // A malformed event is terminal evidence for the command or driver
+      // that observes it, but the shared lane itself is still returned to
+      // the platform when that write remains possible.
+      _ = try? memory.store(
+        offset: Area.status, width: .u32, value: UInt64(Area.free), ordering: .ordered).get()
+      throw error
+    }
+  }
+
+  /// Waits for one platform-initiated message until `deadline` on the
+  /// lane's monotonic clock. Nil is a timeout. A delivery that proves to be
+  /// unrelated simply consumes that interrupt; the remaining time still
+  /// bounds the wait.
+  mutating func awaitEvent(until deadline: UInt64) throws(DriverError) -> SCMIEventMessage? {
+    while true {
+      let now = waiter.nanoseconds()
+      guard now < deadline else { return nil }
+      let remaining = UInt32(clamping: (deadline - now + 999) / 1000)
+      guard waiter.awaitInterrupt(microseconds: remaining) else { return nil }
+      waiter.interruptHandled()
+      if let event = try takeEvent() { return event }
     }
   }
 }

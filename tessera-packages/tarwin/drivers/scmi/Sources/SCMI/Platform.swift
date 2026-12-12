@@ -206,6 +206,10 @@ struct SCMIPlatform: Sendable {
   }
 
   var channel: SCMIChannel
+  /// The platform-to-agent lane used for commands whose protocol form is
+  /// asynchronous. Nil means only synchronous commands exist; capability
+  /// bits remain discovery evidence and the synchronous form is used.
+  var events: SCMIEventChannel?
   let identity: SCMIIdentity
   let baseVersion: UInt32
   let clocks: Family?
@@ -285,7 +289,8 @@ struct SCMIPlatform: Sendable {
 
   /// Asks the platform what it is. A platform whose base protocol is not
   /// one this driver knows is `unsupported`.
-  init(channel: SCMIChannel) throws(DriverError) {
+  init(channel: SCMIChannel, events: SCMIEventChannel? = nil) throws(DriverError) {
+    self.events = events
     var channel = channel
     let base = SCMIProtocolID.base
     let reportedBaseVersion = try channel.call(

@@ -9,16 +9,20 @@ import XCTest
 /// unmasks it, which is the model's line going down.
 final class Line: InterruptSourceBackend, @unchecked Sendable {
   let model: SimulatedSCMIPlatform
+  let events: Bool
   var bound: (port: UInt64, key: UInt64)?
   var completions = 0
-  init(_ model: SimulatedSCMIPlatform) { self.model = model }
+  init(_ model: SimulatedSCMIPlatform, events: Bool = false) {
+    self.model = model
+    self.events = events
+  }
   func bind(port: UInt64, key: UInt64) -> Result<Void, DriverError> {
     bound = (port, key)
     return .success(())
   }
   func complete() -> Result<Void, DriverError> {
     completions += 1
-    model.completeInterrupt()
+    if events { model.completeEventInterrupt() } else { model.completeInterrupt() }
     return .success(())
   }
   func setModeration(_ moderation: InterruptModeration) -> Result<Void, DriverError> {
@@ -31,9 +35,11 @@ final class Line: InterruptSourceBackend, @unchecked Sendable {
 final class Environment: SCMIEnvironment, @unchecked Sendable {
   let model: SimulatedSCMIPlatform
   let line: Line
+  let eventLine: Line
   var hasInterrupt: Bool
   var responseMicroseconds: UInt32?
   var deliveries = 0
+  var eventDeliveries = 0
   var pauses = 0
   var missingDoorbell = false
 
@@ -41,6 +47,7 @@ final class Environment: SCMIEnvironment, @unchecked Sendable {
     self.model = model
     self.hasInterrupt = hasInterrupt
     line = Line(model)
+    eventLine = Line(model, events: true)
   }
   func sharedMemory(_ slot: DeviceSlotHandle) -> Result<any MmioRegisterBackend, DriverError> {
     .success(model)
@@ -51,6 +58,16 @@ final class Environment: SCMIEnvironment, @unchecked Sendable {
   func interrupt(_ slot: DeviceSlotHandle) -> Result<InterruptSource?, DriverError> {
     .success(
       hasInterrupt ? InterruptSource(interrupt: InterruptHandle(rawValue: 5)!, backend: line) : nil)
+  }
+  func eventSharedMemory(_ slot: DeviceSlotHandle)
+    -> Result<(any MmioRegisterBackend)?, DriverError>
+  {
+    .success(model.hasEventChannel ? model.eventMemory : nil)
+  }
+  func eventInterrupt(_ slot: DeviceSlotHandle) -> Result<InterruptSource?, DriverError> {
+    .success(
+      model.hasEventChannel
+        ? InterruptSource(interrupt: InterruptHandle(rawValue: 6)!, backend: eventLine) : nil)
   }
   func responseMicroseconds(_ slot: DeviceSlotHandle) -> UInt32? { responseMicroseconds }
   var pinDescription = SCMIPinControlDescription()
@@ -66,6 +83,17 @@ final class Environment: SCMIEnvironment, @unchecked Sendable {
       left -= step
     }
     deliveries += 1
+    return true
+  }
+  func awaitEventInterrupt(microseconds: UInt32) -> Bool {
+    var left = UInt64(microseconds) * 1000
+    while !model.eventInterruptAsserted {
+      guard left > 0 else { return false }
+      let step = min(left, 2000)
+      model.advance(nanoseconds: step)
+      left -= step
+    }
+    eventDeliveries += 1
     return true
   }
   func pause(microseconds: UInt32) {
@@ -213,12 +241,13 @@ struct Bench {
 
   init(
     _ configuration: SimulatedSCMIConfiguration = board(),
-    properties: [String: PropertyValue] = ["dt.compatible": .string("arm,scmi")]
+    properties: [String: PropertyValue] = ["dt.compatible": .string("arm,scmi")],
+    eventKey: UInt64? = 72
   ) {
     model = SimulatedSCMIPlatform(configuration)
     environment = Environment(model: model, hasInterrupt: configuration.hasInterrupt)
     manager = Manager(properties: properties)
-    driver = SCMIDriver(environment: environment, port: 70, key: 71)
+    driver = SCMIDriver(environment: environment, port: 70, key: 71, eventKey: eventKey)
   }
 
   static func started(

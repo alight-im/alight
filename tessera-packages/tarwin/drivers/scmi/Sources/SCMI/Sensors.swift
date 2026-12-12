@@ -1,10 +1,11 @@
 // The SCMI sensor protocol behind the platform-sensor family. The driver
-// implements the synchronous command surface exactly: paginated discovery,
-// scalar and multi-axis readings, update-interval and configuration
-// commands, and trip-point programming. Delayed responses and platform
-// notifications are deliberately not requested on this channel because it
-// has no agent-directed event lane; their capability bits remain discovery
-// evidence rather than being silently dropped.
+// implements paginated discovery, scalar and multi-axis readings,
+// update-interval and configuration commands, and trip-point programming.
+// A sensor that advertises asynchronous reads is read through the delayed
+// response of the platform-to-agent lane when that lane and its interrupt
+// exist; otherwise the same reading shape is taken synchronously. Platform
+// notifications still are not subscribed to: their capability bits remain
+// discovery evidence rather than being silently dropped.
 
 import PlatformServices
 import TarwinDeviceKit
@@ -494,17 +495,45 @@ extension SCMIPlatform {
       "configuring a sensor")
   }
 
-  /// Performs one synchronous read. Even when the descriptor says the
-  /// platform can use SCMI's asynchronous completion form, flags remain
-  /// zero: this interface returns reading evidence on the same bounded lane
-  /// rather than fabricating ownership of a delayed completion the channel
-  /// cannot consume.
+  /// Performs one read. A sensor that advertises the asynchronous form
+  /// uses it when this platform composition has an agent-directed event
+  /// lane: the immediate answer is only acceptance, and the reading is the
+  /// delayed response carrying the sensor identifier. Without that lane
+  /// the same sensor is read synchronously; capability evidence never
+  /// fabricates ownership of a delayed completion.
   mutating func read(sensor: Int) throws(DriverError) -> PlatformSensorReading {
     let description = try sensorDescription(sensor)
-    let answer = try channel.call(
-      SCMIProtocolID.sensor, SensorWire.readingGet, [description.identifier, 0],
-      atLeast: 2, "a sensor reading")
     guard let sensors else { throw .unsupported("the platform has no sensors") }
+    let count = max(1, description.axes.count)
+    var asynchronous = false
+    var answer: [UInt32]
+    // The delayed response's payload is status, sensor identifier and then
+    // the reading. A lane too small for that legal shape is no reason to
+    // ask for an answer it physically cannot carry; the synchronous form
+    // remains the protocol's fallback.
+    let delayedPayloadWords = 2 + (sensors.major < 3 ? 2 : count * 4)
+    if description.supportsAsynchronousReads, var eventChannel = events,
+      eventChannel.capacity >= delayedPayloadWords
+    {
+      answer = try channel.callWithDelayedResponse(
+        SCMIProtocolID.sensor, SensorWire.readingGet, [description.identifier, 1],
+        events: &eventChannel, atLeast: 1, "a sensor reading")
+      events = eventChannel
+      asynchronous = true
+    } else {
+      answer = try channel.call(
+        SCMIProtocolID.sensor, SensorWire.readingGet, [description.identifier, 0],
+        atLeast: 2, "a sensor reading")
+    }
+    if asynchronous {
+      let expected = sensors.major < 3 ? 3 : 1 + count * 4
+      guard answer.count == expected, answer[0] == description.identifier else {
+        throw .hardware(
+          answer.first ?? UInt32(answer.count),
+          "the platform's delayed sensor reading names the wrong sensor or shape")
+      }
+      answer.removeFirst()
+    }
     if sensors.major < 3 {
       guard description.axes.isEmpty, answer.count == 2 else {
         throw .hardware(UInt32(answer.count), "the platform's scalar sensor reading is malformed")
@@ -512,7 +541,6 @@ extension SCMIPlatform {
       return PlatformSensorReading(
         samples: [PlatformSensorSample(value: Self.sensorSigned64(answer[0], answer[1]))])
     }
-    let count = max(1, description.axes.count)
     guard answer.count == count * 4 else {
       throw .hardware(UInt32(answer.count), "the platform's sensor reading has the wrong shape")
     }

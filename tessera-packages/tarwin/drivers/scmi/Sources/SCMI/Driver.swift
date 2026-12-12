@@ -29,8 +29,39 @@ public protocol SCMIEnvironment: Sendable {
   /// Waits on the driver's port for the interrupt's key, or until
   /// `microseconds` pass.
   func awaitInterrupt(microseconds: UInt32) -> Bool
+  /// The agent-directed shared memory area when the firmware interface has
+  /// one (a second entry of the node's `shmem`), mapped. Nil means the
+  /// interface is synchronous-only.
+  func eventSharedMemory(_ slot: DeviceSlotHandle)
+    -> Result<(any MmioRegisterBackend)?, DriverError>
+  /// The interrupt of the agent-directed event lane, unbound. It is
+  /// distinct evidence from the command completion interrupt: without it a
+  /// delayed response cannot be distinguished from the platform still
+  /// writing the event area.
+  func eventInterrupt(_ slot: DeviceSlotHandle) -> Result<InterruptSource?, DriverError>
+  /// Waits on the driver's port for the event interrupt's key, or until
+  /// `microseconds` pass.
+  func awaitEventInterrupt(microseconds: UInt32) -> Bool
   func pause(microseconds: UInt32)
   func monotonicNanoseconds() -> UInt64
+}
+
+extension SCMIEnvironment {
+  /// Synchronous-only environments predating an agent-directed lane.
+  public func eventSharedMemory(_ slot: DeviceSlotHandle)
+    -> Result<(any MmioRegisterBackend)?, DriverError>
+  { .success(nil) }
+  public func eventInterrupt(_ slot: DeviceSlotHandle) -> Result<InterruptSource?, DriverError> {
+    .success(nil)
+  }
+  public func awaitEventInterrupt(microseconds: UInt32) -> Bool {
+    // Source compatibility for synchronous-only environments. Waiting on
+    // the command interrupt here would consume the wrong key, so an
+    // environment that supplies an event lane must implement the distinct
+    // wait rather than inherit one.
+    pause(microseconds: microseconds)
+    return false
+  }
 }
 
 /// The platform, shared by the families. Commands are serialized; one that
@@ -363,6 +394,7 @@ public final class SCMIDriver: Driver {
   private let environment: any SCMIEnvironment
   private let port: UInt64
   private let key: UInt64
+  private let eventKey: UInt64?
   private let running = Mutex<Running?>(nil)
 
   /// The system-power control surface, once the driver is started on a
@@ -384,11 +416,17 @@ public final class SCMIDriver: Driver {
   }
 
   /// `port` is the driver process's completion port and `key` the key its
-  /// loop will see for the platform's completion interrupt.
-  public init(environment: any SCMIEnvironment, port: UInt64, key: UInt64) {
+  /// loop will see for the platform's completion interrupt. When the node
+  /// has an agent-directed event lane, `eventKey` is the distinct key its
+  /// interrupt uses; without one the lane is not admitted and asynchronous
+  /// command forms fall back to their synchronous forms.
+  public init(
+    environment: any SCMIEnvironment, port: UInt64, key: UInt64, eventKey: UInt64? = nil
+  ) {
     self.environment = environment
     self.port = port
     self.key = key
+    self.eventKey = eventKey
   }
 
   /// The device-tree bindings whose transport is a shared memory area: with
@@ -428,12 +466,17 @@ public final class SCMIDriver: Driver {
   private struct Waiter: SCMIWaiter {
     let environment: any SCMIEnvironment
     let interrupt: InterruptSource?
+    var events = false
     func awaitInterrupt(microseconds: UInt32) -> Bool {
       guard let interrupt else {
         environment.pause(microseconds: microseconds)
         return false
       }
-      guard environment.awaitInterrupt(microseconds: microseconds) else { return false }
+      let delivered =
+        events
+        ? environment.awaitEventInterrupt(microseconds: microseconds)
+        : environment.awaitInterrupt(microseconds: microseconds)
+      guard delivered else { return false }
       return interrupt.noteDelivery() == .pending
     }
     func interruptHandled() { _ = interrupt?.complete() }
@@ -478,13 +521,36 @@ public final class SCMIDriver: Driver {
     if let microseconds = environment.responseMicroseconds(slot), microseconds > 0 {
       configuration.responseMicroseconds = microseconds
     }
+
+    let eventMemory: (any MmioRegisterBackend)?
+    switch environment.eventSharedMemory(slot) {
+    case .failure(let error): return .failure(error)
+    case .success(let mapped): eventMemory = mapped
+    }
+    let eventSource: InterruptSource?
+    switch environment.eventInterrupt(slot) {
+    case .failure(let error): return .failure(error)
+    case .success(let source): eventSource = source
+    }
+    var eventChannel: SCMIEventChannel?
+    if let eventMemory, let eventSource, let eventKey, eventKey != key {
+      if case .failure(let error) = eventSource.bind(port: port, key: eventKey) {
+        return .failure(error)
+      }
+      do throws(DriverError) {
+        eventChannel = try SCMIEventChannel(
+          memory: eventMemory,
+          waiter: Waiter(environment: environment, interrupt: eventSource, events: true))
+      } catch { return .failure(error) }
+    }
+
     var platform: SCMIPlatform
     do throws(DriverError) {
       platform = try SCMIPlatform(
         channel: try SCMIChannel(
           memory: memory, doorbell: doorbell,
           waiter: Waiter(environment: environment, interrupt: interrupt),
-          configuration: configuration))
+          configuration: configuration), events: eventChannel)
     } catch { return .failure(error) }
     if platform.pinControl != nil {
       let pinDescription: SCMIPinControlDescription

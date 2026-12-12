@@ -337,6 +337,15 @@ public struct SimulatedSCMIPowercapDomain: Equatable, Sendable {
 
 public struct SimulatedSCMIConfiguration: Sendable {
   public var areaBytes: UInt64 = 128
+  /// The platform-to-agent event area. It exists only when
+  /// `hasEventChannel` is set; its wire layout is the command area's.
+  public var eventAreaBytes: UInt64 = 128
+  /// Whether the platform has an agent-directed channel for delayed
+  /// responses. The model gives that lane its own interrupt line.
+  public var hasEventChannel = false
+  /// How long the platform takes with a delayed response after accepting
+  /// the asynchronous command.
+  public var delayedResponseNanoseconds: UInt64 = 10_000
   public var vendor = "Tessera"
   public var subVendor: String? = "Model"
   public var implementationVersion: UInt32? = 7
@@ -414,6 +423,16 @@ public enum SimulatedSCMIFault: Equatable, Sendable {
   case status(Int32)
   /// The next list comes in pieces that never bring it forward.
   case endlessList
+  /// Publishes the next delayed response after this long instead.
+  case delayedLate(nanoseconds: UInt64)
+  /// Gives the next delayed response another command's token.
+  case delayedOtherToken
+  /// Fails the next delayed response with this status.
+  case delayedStatus(Int32)
+  /// Publishes the next delayed response with only its status.
+  case delayedShort
+  /// Publishes the next delayed response with this length.
+  case delayedLength(UInt32)
 }
 
 public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
@@ -425,13 +444,25 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     let fault: SimulatedSCMIFault?
   }
 
+  struct EventCommand: Sendable {
+    let header: UInt32
+    let payload: [UInt32]
+    let due: UInt64
+    let fault: SimulatedSCMIFault?
+  }
+
   struct State: Sendable {
     var configuration: SimulatedSCMIConfiguration
     var area: [UInt32]
+    var eventArea: [UInt32]
     var pending: Command?
+    var pendingEvent: EventCommand?
     var nanoseconds: UInt64 = 0
     var interruptAsserted = false
     var interrupts = 0
+    var eventInterruptAsserted = false
+    var eventInterrupts = 0
+    var delayedResponses = 0
     var removed = false
     var faults: [SimulatedSCMIFault] = []
     var findings: [String] = []
@@ -439,14 +470,15 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     var commands: [(UInt8, UInt8)] = []
     var accesses = 0
   }
-  private let state: Mutex<State>
+  fileprivate let state: Mutex<State>
   public let byteCount: UInt64
 
   public init(_ configuration: SimulatedSCMIConfiguration) {
     byteCount = configuration.areaBytes
     var area = [UInt32](repeating: 0, count: Int(configuration.areaBytes / 4))
     if area.count > 1 { area[1] = 1 }  // The area starts out the agent's.
-    state = Mutex(State(configuration: configuration, area: area))
+    let eventArea = [UInt32](repeating: 0, count: Int(configuration.eventAreaBytes / 4))
+    state = Mutex(State(configuration: configuration, area: area, eventArea: eventArea))
   }
 
   // MARK: The test's side
@@ -456,6 +488,15 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
   public var interruptAsserted: Bool { state.withLock { $0.interruptAsserted } }
   /// How many times the platform raised its interrupt.
   public var interrupts: Int { state.withLock { $0.interrupts } }
+  public var eventInterruptAsserted: Bool { state.withLock { $0.eventInterruptAsserted } }
+  /// How many times the platform raised the agent-directed lane's interrupt.
+  public var eventInterrupts: Int { state.withLock { $0.eventInterrupts } }
+  /// Completed delayed responses the platform published.
+  public var delayedResponses: Int { state.withLock { $0.delayedResponses } }
+  public var hasEventChannel: Bool { state.withLock { $0.configuration.hasEventChannel } }
+  /// The agent-directed shared-memory area. It is a separate object because
+  /// the two sides' ownership direction is the command area's opposite.
+  public var eventMemory: SimulatedSCMIEventMemory { SimulatedSCMIEventMemory(owner: self) }
   public var commandCount: Int { state.withLock { $0.commands.count } }
   /// How many times the area was read or written.
   public var accesses: Int { state.withLock { $0.accesses } }
@@ -491,6 +532,8 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
   public func inject(_ fault: SimulatedSCMIFault) { state.withLock { $0.faults.append(fault) } }
   /// The kernel unmasked the interrupt after the driver completed it.
   public func completeInterrupt() { state.withLock { $0.interruptAsserted = false } }
+  /// The kernel unmasked the agent-directed lane's interrupt.
+  public func completeEventInterrupt() { state.withLock { $0.eventInterruptAsserted = false } }
   /// Something other than the driver changes a resource (firmware, another
   /// agent).
   public func change(_ body: (inout SimulatedSCMIConfiguration) -> Void) {
@@ -538,6 +581,42 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     }
   }
 
+  // MARK: The agent-directed area
+
+  fileprivate func loadEvent(
+    offset: UInt64, width: MmioAccessWidth
+  ) -> Result<UInt64, DriverError> {
+    state.withLock { state in
+      guard !state.removed else { return .failure(.deviceRemoved) }
+      state.accesses += 1
+      guard width == .u32, offset % 4 == 0, offset / 4 < UInt64(state.eventArea.count) else {
+        state.findings.append("event load of \(width) at \(offset)")
+        return .failure(.invalidRequest("not in the event area"))
+      }
+      return .success(UInt64(state.eventArea[Int(offset / 4)]))
+    }
+  }
+
+  fileprivate func storeEvent(
+    offset: UInt64, width: MmioAccessWidth, value: UInt64
+  ) -> Result<Void, DriverError> {
+    state.withLock { state in
+      guard !state.removed else { return .failure(.deviceRemoved) }
+      state.accesses += 1
+      guard width == .u32, offset % 4 == 0, offset / 4 < UInt64(state.eventArea.count) else {
+        state.findings.append("event store of \(width) at \(offset)")
+        return .failure(.invalidRequest("not in the event area"))
+      }
+      // A set free bit means the platform may write the lane. The agent's
+      // only write should be the release after it has consumed a message.
+      if state.eventArea[1] & 1 != 0 {
+        state.findings.append("event store at \(offset) while the platform owns the area")
+      }
+      state.eventArea[Int(offset / 4)] = UInt32(truncatingIfNeeded: value)
+      return .success(())
+    }
+  }
+
   // MARK: The doorbell
 
   public func ring() -> Result<Void, DriverError> {
@@ -560,7 +639,9 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       }
       var fault: SimulatedSCMIFault?
       if !state.faults.isEmpty {
-        // A list's fault waits for a list.
+        // Shape-specific faults wait for a command of that shape: a list's
+        // fault for a list, and a delayed-response fault for the one
+        // asynchronous sensor read that will produce such a response.
         let message = UInt8(header & 0xff)
         let id = UInt8(header >> 10 & 0xff)
         let isList =
@@ -570,7 +651,17 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
           || (message == 0xc && id == SCMIProtocolID.clock)
           || (message == 0x5 && id == SCMIProtocolID.pinControl)
           || ((message == 0x3 || message == 0x7 || message == 0x8) && id == SCMIProtocolID.sensor)
-        if state.faults[0] != .endlessList || isList {
+        let isAsynchronousRead =
+          id == SCMIProtocolID.sensor && message == 0x6 && parameters?.count == 2
+          && (parameters?[1] ?? 0) & 1 != 0
+        let first = state.faults[0]
+        let delayedFault: Bool
+        switch first {
+        case .delayedLate, .delayedOtherToken, .delayedStatus, .delayedShort, .delayedLength:
+          delayedFault = true
+        default: delayedFault = false
+        }
+        if delayedFault ? isAsynchronousRead : first != .endlessList || isList {
           fault = state.faults.removeFirst()
           if case .busy(let times) = fault, times > 1 {
             state.faults.insert(.busy(times - 1), at: 0)
@@ -588,8 +679,37 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     }
   }
 
+  /// Publishes a delayed response whose time has come. The platform may
+  /// use the agent-directed area only while the agent has published it
+  /// free; a consumed previous event therefore back-pressures the lane
+  /// rather than being overwritten.
+  private static func finishEvent(_ state: inout State) {
+    guard let event = state.pendingEvent, state.nanoseconds >= event.due,
+      state.eventArea.count > 7, state.eventArea[1] & 1 != 0
+    else { return }
+    state.pendingEvent = nil
+    var length = UInt32(4 + 4 * event.payload.count)
+    var header = event.header
+    var payload = event.payload
+    switch event.fault {
+    case .delayedOtherToken?: header ^= 1 << 18
+    case .delayedStatus(let code)?: payload[0] = status(code)
+    case .delayedShort?: length = 8
+    case .delayedLength(let other)?: length = other
+    default: break
+    }
+    state.eventArea[5] = length
+    state.eventArea[6] = header
+    for (index, value) in payload.enumerated() { state.eventArea[7 + index] = value }
+    state.eventArea[1] = 0
+    state.eventInterruptAsserted = true
+    state.eventInterrupts += 1
+    state.delayedResponses += 1
+  }
+
   /// Answers the command in flight when its time has come.
   private static func finish(_ state: inout State) {
+    finishEvent(&state)
     guard let command = state.pending, command.fault != .silent,
       state.nanoseconds >= command.due
     else { return }
@@ -598,14 +718,26 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     let message = UInt8(command.header & 0xff)
     state.commands.append((id, message))
     var answer: [UInt32]
+    var delayedPayload: [UInt32]?
     if let parameters = command.parameters {
+      let wantsAsynchronousSensorRead =
+        id == SCMIProtocolID.sensor && message == 0x6 && parameters.count == 2
+        && parameters[1] & 1 != 0
       switch command.fault {
       case .busy?: answer = [status(-6)]
       case .status(let code)?: answer = [status(code)]
       default:
-        answer = run(
-          &state.configuration, room: state.area.count - 7, findings: &state.findings, id,
-          message, parameters, endless: command.fault == .endlessList)
+        if wantsAsynchronousSensorRead, state.pendingEvent != nil {
+          // The model advertises one pending sensor request in its
+          // protocol attributes. A retry of one the agent timed out is
+          // therefore busy until the platform finishes the first, rather
+          // than silently becoming two outstanding requests.
+          answer = [status(-6)]
+        } else {
+          answer = run(
+            &state.configuration, room: state.area.count - 7, findings: &state.findings, id,
+            message, parameters, endless: command.fault == .endlessList, delayed: &delayedPayload)
+        }
       }
     } else {
       answer = [status(-10)]
@@ -631,6 +763,21 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     if command.interrupt {
       state.interruptAsserted = true
       state.interrupts += 1
+    }
+    if let delayedPayload {
+      guard state.configuration.hasEventChannel,
+        delayedPayload.count <= state.eventArea.count - 7, state.pendingEvent == nil
+      else {
+        state.findings.append("the model's delayed response does not fit the event lane")
+        return
+      }
+      var eventDelay = state.configuration.delayedResponseNanoseconds
+      if case .delayedLate(let nanoseconds)? = command.fault { eventDelay = nanoseconds }
+      state.pendingEvent = EventCommand(
+        header: (command.header & ~(UInt32(3) << 8)) | (UInt32(2) << 8), payload: delayedPayload,
+        due: state.nanoseconds &+ eventDelay,
+        fault: command.fault)
+      finishEvent(&state)
     }
   }
 
@@ -816,7 +963,8 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
   /// command costs the model the same however many there are.
   private static func run(
     _ configuration: inout SimulatedSCMIConfiguration, room: Int, findings: inout [String],
-    _ id: UInt8, _ message: UInt8, _ parameters: [UInt32], endless: Bool
+    _ id: UInt8, _ message: UInt8, _ parameters: [UInt32], endless: Bool,
+    delayed: inout [UInt32]?
   ) -> [UInt32] {
     let perAnswer = configuration.entriesPerAnswer
     func expects(_ count: Int) -> Bool {
@@ -1135,25 +1283,37 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       return [0]
     case (SCMIProtocolID.sensor, 0x6):
       guard expects(2) else { return [status(-10)] }
-      guard parameters[1] == 0 else { return [status(-1)] }  // No delayed answers.
+      // Bit zero is the asynchronous-reading request; every other flag is
+      // reserved rather than a platform extension the model can invent.
+      guard parameters[1] & ~UInt32(1) == 0 else { return [status(-2)] }
+      let asynchronous = parameters[1] & 1 != 0
       guard let sensor = configuration.sensors.first(where: { $0.identifier == parameters[0] })
       else { return [status(-4)] }
+      guard !asynchronous || sensor.supportsAsynchronousReads && configuration.hasEventChannel
+      else { return [status(-1)] }
       guard sensor.enabled else { return [status(-2)] }
+      var reading: [UInt32] = []
       if configuration.sensorVersion >> 16 < 3 {
         guard sensor.axes.isEmpty, let value = sensor.values.first else { return [status(-10)] }
-        return [0] + sensorParts(value)
+        reading = sensorParts(value)
+      } else {
+        let count = max(1, sensor.axes.count)
+        guard sensor.values.count >= count else { return [status(-10)] }
+        for index in 0..<count {
+          reading += sensorParts(sensor.values[index])
+          let timestamp = index < sensor.timestamps.count ? sensor.timestamps[index] : 0
+          reading += [
+            UInt32(truncatingIfNeeded: timestamp), UInt32(truncatingIfNeeded: timestamp >> 32),
+          ]
+        }
       }
-      let count = max(1, sensor.axes.count)
-      guard sensor.values.count >= count else { return [status(-10)] }
-      var answer: [UInt32] = [0]
-      for index in 0..<count {
-        answer += sensorParts(sensor.values[index])
-        let timestamp = index < sensor.timestamps.count ? sensor.timestamps[index] : 0
-        answer += [
-          UInt32(truncatingIfNeeded: timestamp), UInt32(truncatingIfNeeded: timestamp >> 32),
-        ]
+      if asynchronous {
+        // The immediate answer is bare acceptance. The complete response
+        // repeats the sensor identifier before the same reading shape.
+        delayed = [0, sensor.identifier] + reading
+        return [0]
       }
-      return answer
+      return [0] + reading
     case (SCMIProtocolID.sensor, 0x5):
       guard expects(4) else { return [status(-10)] }
       guard let index = configuration.sensors.firstIndex(where: { $0.identifier == parameters[0] })
@@ -1788,5 +1948,30 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       return wanted - below <= above - wanted ? below : above
     default: return nil
     }
+  }
+}
+
+/// The simulated platform-to-agent shared-memory area. It is separate
+/// from the command-area backend because the sender and receiver exchange
+/// roles on this lane while using the same wire layout.
+public final class SimulatedSCMIEventMemory: MmioRegisterBackend {
+  private let owner: SimulatedSCMIPlatform
+  public let byteCount: UInt64
+
+  init(owner: SimulatedSCMIPlatform) {
+    self.owner = owner
+    byteCount = owner.state.withLock { UInt64($0.eventArea.count * 4) }
+  }
+
+  public func load(
+    offset: UInt64, width: MmioAccessWidth, ordering: MmioOrdering
+  ) -> Result<UInt64, DriverError> {
+    owner.loadEvent(offset: offset, width: width)
+  }
+
+  public func store(
+    offset: UInt64, width: MmioAccessWidth, value: UInt64, ordering: MmioOrdering
+  ) -> Result<Void, DriverError> {
+    owner.storeEvent(offset: offset, width: width, value: value)
   }
 }

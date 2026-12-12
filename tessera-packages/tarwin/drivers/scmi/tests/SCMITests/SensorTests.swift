@@ -39,6 +39,8 @@ final class SensorTests: XCTestCase {
       SimulatedSCMISensorAxis(identifier: 0x102, type: .watts, scale: -3, name: "vdd-io"),
     ]
     multi.enabled = true
+    multi.supportsAsynchronousReads = true
+    configuration.hasEventChannel = true
     configuration.sensors = [scalar, multi]
     configure(&configuration)
     return configuration
@@ -111,6 +113,91 @@ final class SensorTests: XCTestCase {
         PlatformSensorSample(value: 1500, timestamp: 10),
         PlatformSensorSample(value: -12, timestamp: 20),
       ]))
+    XCTAssertEqual(bench.model.delayedResponses, 2)
+    XCTAssertEqual(bench.model.eventInterrupts, 2)
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testAsynchronousReadsFallBackToSynchronousWithoutAnEventLane() async throws {
+    let bench = try await started { $0.hasEventChannel = false }
+    let sensors = try bench.sensors
+    XCTAssertEqual(
+      try sensors.read(sensor: 0).get(),
+      PlatformSensorReading(samples: [
+        PlatformSensorSample(value: 2537, timestamp: 0x1234_5678_9abc_def0)
+      ]))
+    XCTAssertEqual(bench.model.delayedResponses, 0)
+    XCTAssertEqual(bench.model.eventInterrupts, 0)
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testAsynchronousReadsFallBackWhenTheEventKeyIsNotDistinct() async throws {
+    let bench = Bench(sensorBoard(), eventKey: 71)
+    try await bench.start().get()
+    let sensors = try bench.sensors
+    XCTAssertEqual(
+      try sensors.read(sensor: 0).get(),
+      PlatformSensorReading(samples: [
+        PlatformSensorSample(value: 2537, timestamp: 0x1234_5678_9abc_def0)
+      ]))
+    XCTAssertEqual(bench.model.delayedResponses, 0)
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testAsynchronousReadsFallBackWhenTheEventAreaCannotCarryTheReading() async throws {
+    let bench = try await started { $0.eventAreaBytes = 48 }
+    let sensors = try bench.sensors
+    XCTAssertEqual(
+      try sensors.read(sensor: 0).get(),
+      PlatformSensorReading(samples: [
+        PlatformSensorSample(value: 2537, timestamp: 0x1234_5678_9abc_def0)
+      ]))
+    XCTAssertEqual(bench.model.delayedResponses, 0)
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testMalformedDelayedResponsesAreEvidenceAndDoNotJamTheEventLane() async throws {
+    let bench = try await started()
+    let sensors = try bench.sensors
+    _ = try sensors.read(sensor: 0).get()
+
+    bench.model.inject(.delayedOtherToken)
+    XCTAssertTrue(isHardware(sensors.read(sensor: 0)))
+    bench.model.inject(.delayedShort)
+    XCTAssertTrue(isHardware(sensors.read(sensor: 0)))
+    bench.model.inject(.delayedStatus(-2))
+    XCTAssertTrue(isInvalid(sensors.read(sensor: 0)))
+
+    XCTAssertEqual(
+      try sensors.read(sensor: 0).get(),
+      PlatformSensorReading(samples: [
+        PlatformSensorSample(value: 2537, timestamp: 0x1234_5678_9abc_def0)
+      ]))
+    XCTAssertEqual(bench.model.delayedResponses, 5)
+    XCTAssertEqual(bench.model.findings, [])
+  }
+
+  func testLateDelayedResponseIsDrainedInsteadOfPoisoningTheNextRead() async throws {
+    let bench = Bench(sensorBoard())
+    bench.environment.responseMicroseconds = 50
+    try await bench.start().get()
+    let sensors = try bench.sensors
+
+    bench.model.inject(.delayedLate(nanoseconds: 55_000))
+    switch sensors.read(sensor: 0) {
+    case .failure(.deviceNotResponding): break
+    default: XCTFail("a delayed response past the bounded wait must time out")
+    }
+
+    // The late answer is due five microseconds into this command's wait,
+    // before the command's own ten-microsecond response. It is transport
+    // evidence for the timed-out command, not corruption of this token.
+    XCTAssertEqual(
+      try sensors.read(sensor: 0).get(),
+      PlatformSensorReading(samples: [
+        PlatformSensorSample(value: 2537, timestamp: 0x1234_5678_9abc_def0)
+      ]))
+    XCTAssertEqual(bench.model.delayedResponses, 2)
     XCTAssertEqual(bench.model.findings, [])
   }
 

@@ -146,11 +146,13 @@ public struct PlatformSensorDescription: Equatable, Sendable {
   public let scale: Int
   public let tripPointCount: Int
   /// The platform can complete a read through SCMI's delayed-response
-  /// mechanism. This driver nevertheless uses synchronous reads because the
-  /// production channel owns no delayed-response lane yet.
+  /// mechanism. The SCMI driver uses that form when the interface's
+  /// platform-to-agent lane and interrupt exist, and otherwise preserves
+  /// the same reading through the synchronous command form.
   public let supportsAsynchronousReads: Bool
-  /// Capability evidence only: notifications require the platform's
-  /// agent-directed channel, which is outside the synchronous command lane.
+  /// Capability evidence only: notifications require subscription state on
+  /// the platform's agent-directed channel, which this driver does not yet
+  /// implement.
   public let supportsContinuousUpdateNotifications: Bool
   /// Power-of-ten scale of platform timestamps, when readings carry them.
   public let timestampExponent: Int?
