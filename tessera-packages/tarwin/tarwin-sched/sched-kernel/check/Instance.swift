@@ -395,8 +395,8 @@ public func checkSleepTimerMigrationInstance(
 
 // Instantiate the scheduler-owned typed system-clock migration policy. This
 // is the form hosted and target platform adapters share, so the embedded
-// compiler must prove both the destination-owner comparator repair branch
-// and foreign-owner evidence branch without allocation or runtime support.
+// compiler must prove both owner-local comparator repair branches and the
+// foreign-owner evidence branch without allocation or runtime support.
 public func checkDeepSleepTimerMigrationInstance(
   _ sourceLane: UnsafeMutablePointer<DeepTimerLane>,
   _ destinationLane: UnsafeMutablePointer<DeepTimerLane>,

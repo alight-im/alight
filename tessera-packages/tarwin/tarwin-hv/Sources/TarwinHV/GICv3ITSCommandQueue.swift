@@ -135,15 +135,18 @@ public struct VGicv3ITSCommandQueue {
   /// Consume every command newly visible at the producer tail. The selected
   /// command's logical outcome is exactly the configuration-aware
   /// `VGicv3ITS.execute`; CREADR advances only when that outcome is success.
-  /// A failure stops the ring before any later command with Stalled set. No
-  /// partial command packet is executed, and an INV/INVALL whose architectural
-  /// configuration byte cannot be proven is a real execution failure rather
-  /// than a fictitious synchronization point.
+  /// The direct-injection closure is the same scalar hardware-cache boundary
+  /// as that executor. A failure stops the ring before any later command with
+  /// Stalled set. No partial command packet is executed, and an INV/INVALL
+  /// whose architectural configuration byte or direct-injection invalidation
+  /// cannot be proven is a real execution failure rather than a fictitious
+  /// synchronization point.
   private mutating func processCommands<
     Memory: VGicv3ITSCommandMemory, Configuration: VGicv3LpiConfigurationEnvironment
   >(
     its: inout VGicv3ITS, memory: inout Memory,
-    lpiConfiguration: inout Configuration, retry: Bool = false
+    lpiConfiguration: inout Configuration, retry: Bool = false,
+    invalidateDirect: (Int, UInt32, VGicv3LpiConfigurationByte) -> Bool
   ) {
     guard enabled, let queue = commandQueue() else { return }
     if stalled && !retry { return }
@@ -158,7 +161,10 @@ public struct VGicv3ITSCommandQueue {
         markStalled()
         return
       }
-      guard its.execute(command: command, lpiConfiguration: &lpiConfiguration) else {
+      guard its.execute(
+        command: command, lpiConfiguration: &lpiConfiguration,
+        invalidateDirect: invalidateDirect)
+      else {
         markStalled()
         return
       }
@@ -171,12 +177,20 @@ public struct VGicv3ITSCommandQueue {
   /// offsets are completed and ignored, matching their architectural write-
   /// ignore behavior; unknown offsets return false for composition elsewhere.
   /// GITS_CREADR is read-only in this non-debug-secure virtual composition.
+  /// `invalidateDirect` is consulted only by INV/INVALL after the guest-memory
+  /// byte is proven and before the virtual cache commit; it receives that
+  /// exact configuration evidence. The default means no additional
+  /// direct-injection cache exists. A machine using GICv4.1 passes a closure
+  /// that publishes its physical-table encoding as needed and completes the
+  /// appropriate physical invalidation, or fails the command rather than
+  /// letting hardware retain stale configuration.
   public mutating func writeRegister<
     Memory: VGicv3ITSCommandMemory, Configuration: VGicv3LpiConfigurationEnvironment
   >(
     offset: UInt64, width: Int, value: UInt64,
     its: inout VGicv3ITS, memory: inout Memory,
-    lpiConfiguration: inout Configuration
+    lpiConfiguration: inout Configuration,
+    invalidateDirect: (Int, UInt32, VGicv3LpiConfigurationByte) -> Bool = { _, _, _ in true }
   ) -> Bool {
     if offset == Self.controlOffset, width == 4 {
       let enable = value & Self.controlEnabled != 0
@@ -184,7 +198,9 @@ public struct VGicv3ITSCommandQueue {
         let wasEnabled = enabled
         control |= Self.controlEnabled
         if !wasEnabled {
-          processCommands(its: &its, memory: &memory, lpiConfiguration: &lpiConfiguration)
+          processCommands(
+            its: &its, memory: &memory, lpiConfiguration: &lpiConfiguration,
+            invalidateDirect: invalidateDirect)
         }
       } else {
         control &= ~Self.controlEnabled
@@ -218,7 +234,8 @@ public struct VGicv3ITSCommandQueue {
         let retry = value & Self.retryBit != 0
         commandWriter = value & Self.offsetMask
         processCommands(
-          its: &its, memory: &memory, lpiConfiguration: &lpiConfiguration, retry: retry)
+          its: &its, memory: &memory, lpiConfiguration: &lpiConfiguration, retry: retry,
+          invalidateDirect: invalidateDirect)
       }
       return true
     }

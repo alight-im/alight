@@ -195,6 +195,12 @@ final class WritableExFatTests: XCTestCase {
     XCTAssertEqual(
       m.rename(root, "plain file", root, "plain file", mode: .noReplace), .status(.exists))
     XCTAssertNil(m.rename(root, "plain file", root, "plain file", mode: .replace))
+    // Exchange of one exact link with itself is already complete even
+    // though the format cannot exchange two distinct names atomically.
+    XCTAssertNil(m.rename(root, "plain file", root, "plain file", mode: .exchange))
+    _ = try m.make(root, "swap file").get()
+    XCTAssertEqual(
+      m.rename(root, "plain file", root, "swap file", mode: .exchange), .status(.unsupported))
     let full = try m.make(root, "full", directory: true).get()
     _ = try m.make(full, "occupant").get()
     let empty = try m.make(root, "empty", directory: true).get()

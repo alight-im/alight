@@ -978,10 +978,10 @@ enum ProbePlatform: KernelSchedulerPlatform {
   }
 
   /// Migrate exact sleep-timer ownership through the scheduler's typed
-  /// system-clock policy. A migration already executing on the destination
-  /// owner repairs that owner's architectural comparator before returning;
-  /// every other execution CPU publishes exact remote evidence and never
-  /// writes foreign hardware.
+  /// system-clock policy. A migration already executing on either lane owner
+  /// repairs that owner's architectural comparator before returning; every
+  /// other execution CPU publishes exact remote evidence and never writes
+  /// foreign hardware.
   static func migrateSleepTimerQueueBatch(
     from sourceCPU: Int, to destinationCPU: Int,
     sourceQueue: inout OneShotTimers, destinationQueue: inout OneShotTimers,

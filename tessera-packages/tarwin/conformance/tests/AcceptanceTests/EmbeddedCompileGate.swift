@@ -194,14 +194,51 @@ import Testing
   #expect(probesNative.contains("hit-overhead-nanoseconds"))
   // The statistic's seven samples are repetitions, so the raw capture must
   // retain both round totals of every repetition rather than only the best
-  // derived pair. These rows are audit evidence for the population the
-  // physical performance prefix claims.
+  // derived pair. The clock start/end rows are the controller's machine
+  // evidence that those pairs really alternated: wiring must retain the
+  // storage, measurement handoff and exact row names rather than emitting
+  // totals as an unsupported interleaving claim. The shared fixed figure
+  // buffer is part of that contract too: the probe emits fifty rows (eight
+  // shape/best rows plus six clock/total rows for each repetition), so a
+  // smaller silent-truncating buffer would make otherwise correct target
+  // execution produce incomplete performance evidence.
+  let behaviorHealth = try String(
+    contentsOf: scriptURL.deletingLastPathComponent()
+      .appendingPathComponent("guest/Sources/GuestCases/BehaviorHealth.swift"), encoding: .utf8)
+  #expect(behaviorHealth.contains("InlineArray<50, StaticString>(repeating: \"\")"))
+  #expect(behaviorHealth.contains("InlineArray<50, UInt64>(repeating: 0)"))
+  #expect(behaviorHealth.contains("guard count < 50 else"))
+  #expect(behaviorHealth.contains("private(set) var overflowed = false"))
+  #expect(behaviorHealth.contains("figureCaptureMeasured: true"))
+  #expect(behaviorHealth.contains("figureCaptureComplete: !figures.overflowed"))
+  #expect(behaviorHealth.contains("let figuresFailed = figureCaptureMeasured && !figureCaptureComplete"))
+  #expect(behaviorHealth.contains("checks.failed || !heapRestored || figuresFailed"))
+  #expect(behaviorHealth.contains("context.expect(figureCaptureComplete, \"every measured figure of the case was recorded\")"))
+  let probeFigureNotes = probesNative.components(separatedBy: "figures.note(").count - 1
+  #expect(probeFigureNotes == 50)
+  let objectsAndIPC = try String(
+    contentsOf: scriptURL.deletingLastPathComponent()
+      .appendingPathComponent("guest/Sources/GuestCases/ObjectsAndIPC.swift"), encoding: .utf8)
+  // Figure overflow is carried beside the health outcome and written directly
+  // by the figure-aware runner, so fixing the probe capture must not enlarge
+  // the shared fixed observation table or stack footprint of every case.
+  #expect(objectsAndIPC.contains("InlineArray<96, StaticString>(repeating: \"\")"))
+  #expect(objectsAndIPC.contains("InlineArray<96, Bool>(repeating: false)"))
+  #expect(objectsAndIPC.contains("if count < 96"))
   #expect(probesNative.contains("var repetitionsMeasured: UInt64 = 0"))
   #expect(probesNative.contains("var positiveRoundTotals = true"))
   #expect(probesNative.contains("var unarmedTotals = InlineArray<7, UInt64>(repeating: 0)"))
   #expect(probesNative.contains("var armedTotals = InlineArray<7, UInt64>(repeating: 0)"))
+  #expect(probesNative.contains("var unarmedStarts = InlineArray<7, UInt64>(repeating: 0)"))
+  #expect(probesNative.contains("var unarmedEnds = InlineArray<7, UInt64>(repeating: 0)"))
+  #expect(probesNative.contains("var armedStarts = InlineArray<7, UInt64>(repeating: 0)"))
+  #expect(probesNative.contains("var armedEnds = InlineArray<7, UInt64>(repeating: 0)"))
   #expect(probesNative.contains("result.unarmedTotals[slot] = unarmed"))
   #expect(probesNative.contains("result.armedTotals[slot] = armed"))
+  #expect(probesNative.contains("result.unarmedStarts[slot] = unarmedStart"))
+  #expect(probesNative.contains("result.unarmedEnds[slot] = unarmedEnd"))
+  #expect(probesNative.contains("result.armedStarts[slot] = armedStart"))
+  #expect(probesNative.contains("result.armedEnds[slot] = armedEnd"))
   #expect(probesNative.contains("result.repetitionsMeasured == overheadRepetitions"))
   for repetition in 1...7 {
     #expect(
@@ -212,6 +249,14 @@ import Testing
       probesNative.contains(
         "armed-repetition-\(repetition)-total-nanoseconds"),
       Comment(rawValue: "missing armed repetition \(repetition)"))
+    for side in ["unarmed", "armed"] {
+      for boundary in ["start", "end"] {
+        #expect(
+          probesNative.contains(
+            "\(side)-repetition-\(repetition)-\(boundary)-nanoseconds"),
+          Comment(rawValue: "missing \(side) \(boundary) repetition \(repetition)"))
+      }
+    }
   }
 
   // The guest frame registry must expose the generic Hypervisor mechanism

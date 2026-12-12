@@ -12,10 +12,13 @@ func finishBehaviorHealth(
   behavior: StaticString,
   checks: Observations,
   heapRestored: Bool,
-  completionMask: UInt64
+  completionMask: UInt64,
+  figureCaptureMeasured: Bool = false,
+  figureCaptureComplete: Bool = true
 ) {
   let completed = checks.completedSegments & completionMask == completionMask
-  let failed = checks.failed || !heapRestored
+  let figuresFailed = figureCaptureMeasured && !figureCaptureComplete
+  let failed = checks.failed || !heapRestored || figuresFailed
   let outcome: StaticString
   if completed {
     outcome = failed ? "completed-failed" : "completed-passed"
@@ -41,6 +44,9 @@ func finishBehaviorHealth(
 
   checks.report(&context)
   context.expect(heapRestored, "the heap returned to its starting state")
+  if figureCaptureMeasured {
+    context.expect(figureCaptureComplete, "every measured figure of the case was recorded")
+  }
 }
 
 /// Runs a one-segment behavior case. The body itself must reach
@@ -63,13 +69,21 @@ func measuredBehavior(
 }
 
 /// Figures a case measured, kept off the heap until the heap comparison is
-/// done and then written under the observations.
+/// done and then written under the observations. The largest sealed figure
+/// population is the trivial-probe overhead capture: eight shape, cost, best
+/// and overhead rows plus six start/end/total rows for each of its seven
+/// interleaved repetitions, fifty rows in all. The fixed capacity must never
+/// silently turn that complete experiment back into partial evidence.
 struct Figures {
-  private var names = InlineArray<24, StaticString>(repeating: "")
-  private var values = InlineArray<24, UInt64>(repeating: 0)
+  private var names = InlineArray<50, StaticString>(repeating: "")
+  private var values = InlineArray<50, UInt64>(repeating: 0)
   private var count = 0
+  private(set) var overflowed = false
   mutating func note(_ name: StaticString, _ value: UInt64) {
-    guard count < 24 else { return }
+    guard count < 50 else {
+      overflowed = true
+      return
+    }
     names[count] = name
     values[count] = value
     count &+= 1
@@ -99,7 +113,8 @@ func measuredBehaviorWithFigures(
   let restored = heap.restored
   finishBehaviorHealth(
     &context, rowKind: rowKind, health: health, behavior: behavior,
-    checks: checks, heapRestored: restored, completionMask: 1)
+    checks: checks, heapRestored: restored, completionMask: 1,
+    figureCaptureMeasured: true, figureCaptureComplete: !figures.overflowed)
   figures.report(&context)
 }
 

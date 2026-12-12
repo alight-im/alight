@@ -897,9 +897,6 @@ public final class FatFileSystem<M: MutableVolumeMedia> {
     mode: FsRenameMode = .replace
   ) throws {
     try changeable()
-    // The format cannot swap two names without a partial-change window on
-    // a power cut, so an exchange is never emulated.
-    guard mode != .exchange else { throw FatFailure(.unsupported) }
     guard fatNewName(newName) != nil else { throw FatFailure(.invalid) }
     guard let source = try held(parent, name) else { throw FatFailure(.notFound) }
     let id = try node(in: parent, source)
@@ -916,6 +913,11 @@ public final class FatFileSystem<M: MutableVolumeMedia> {
       // The same entry under another spelling: it is written anew.
       target = nil
     }
+    // The format cannot swap two names without a partial-change window on
+    // a power cut, so an exchange is never emulated. This refusal follows
+    // the exact same-entry no-op above: no host operation is needed to keep
+    // one name swapped with itself.
+    guard mode != .exchange else { throw FatFailure(.unsupported) }
     if let target {
       if mode == .noReplace { throw FatFailure(.exists) }
       if target.isDirectory || record.isDirectory { throw FatFailure(.unsupported) }

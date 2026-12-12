@@ -2030,11 +2030,16 @@ private struct TrivialOverhead {
   var positiveRoundTotals = true
   var unarmedTotals = InlineArray<7, UInt64>(repeating: 0)
   var armedTotals = InlineArray<7, UInt64>(repeating: 0)
+  var unarmedStarts = InlineArray<7, UInt64>(repeating: 0)
+  var unarmedEnds = InlineArray<7, UInt64>(repeating: 0)
+  var armedStarts = InlineArray<7, UInt64>(repeating: 0)
+  var armedEnds = InlineArray<7, UInt64>(repeating: 0)
 }
 
 private func trivialOverheadRepetition(
   _ point: UnsafeMutablePointer<ProbeHookPoint>,
-  dispatcher: UnsafeMutablePointer<ProbeDispatcher>, entries: inout UInt64
+  dispatcher: UnsafeMutablePointer<ProbeDispatcher>, entries: inout UInt64,
+  started: inout UInt64, ended: inout UInt64
 ) -> UInt64 {
   let start = guestBootNanoseconds()
   var round: UInt64 = 0
@@ -2050,7 +2055,10 @@ private func trivialOverheadRepetition(
       })
     round &+= 1
   }
-  return guestBootNanoseconds() &- start
+  let end = guestBootNanoseconds()
+  started = start
+  ended = end
+  return end &- start
 }
 
 private func measureTrivialOverhead() -> TrivialOverhead {
@@ -2073,20 +2081,30 @@ private func measureTrivialOverhead() -> TrivialOverhead {
 
   var repetition: UInt64 = 0
   while repetition < overheadRepetitions {
+    var unarmedStart: UInt64 = 0
+    var unarmedEnd: UInt64 = 0
     let unarmed = trivialOverheadRepetition(
-      point, dispatcher: dispatcher, entries: &result.unarmedEntries)
+      point, dispatcher: dispatcher, entries: &result.unarmedEntries,
+      started: &unarmedStart, ended: &unarmedEnd)
     guard point.pointee.claim(image: image),
       point.pointee.arm(image: image, worstCaseCost: result.cost)
     else {
       result.armFailed = true
       return result
     }
+    var armedStart: UInt64 = 0
+    var armedEnd: UInt64 = 0
     let armed = trivialOverheadRepetition(
-      point, dispatcher: dispatcher, entries: &result.armedEntries)
+      point, dispatcher: dispatcher, entries: &result.armedEntries,
+      started: &armedStart, ended: &armedEnd)
     if !point.pointee.unpublishAndDrain(image: image) { result.drainFailed = true }
     let slot = Int(repetition)
     result.unarmedTotals[slot] = unarmed
     result.armedTotals[slot] = armed
+    result.unarmedStarts[slot] = unarmedStart
+    result.unarmedEnds[slot] = unarmedEnd
+    result.armedStarts[slot] = armedStart
+    result.armedEnds[slot] = armedEnd
     if unarmed == 0 || armed == 0 { result.positiveRoundTotals = false }
     result.repetitionsMeasured &+= 1
     if unarmed < result.unarmedBest { result.unarmedBest = unarmed }
@@ -2121,23 +2139,52 @@ private func overhead(_ checks: inout Observations, figures: inout Figures) {
   }
   // The sealed performance statistic is made from seven repetition
   // observations. Keep each complete interleaved round total in the raw
-  // capture rather than only its derived best pair, so the archived evidence
-  // shows the population the statistic claims instead of asking the adapter
-  // to vouch for repetitions that left no trace.
+  // capture rather than only its derived best pair. The start/end clock rows
+  // are not decoration: the controller replays their subtraction and ordering
+  // to prove that the seven pairs really alternated instead of accepting an
+  // adapter's prose claim that they were interleaved.
   if result.repetitionsMeasured == overheadRepetitions {
+    figures.note("unarmed-repetition-1-start-nanoseconds", result.unarmedStarts[0])
+    figures.note("unarmed-repetition-1-end-nanoseconds", result.unarmedEnds[0])
     figures.note("unarmed-repetition-1-total-nanoseconds", result.unarmedTotals[0])
+    figures.note("armed-repetition-1-start-nanoseconds", result.armedStarts[0])
+    figures.note("armed-repetition-1-end-nanoseconds", result.armedEnds[0])
     figures.note("armed-repetition-1-total-nanoseconds", result.armedTotals[0])
+    figures.note("unarmed-repetition-2-start-nanoseconds", result.unarmedStarts[1])
+    figures.note("unarmed-repetition-2-end-nanoseconds", result.unarmedEnds[1])
     figures.note("unarmed-repetition-2-total-nanoseconds", result.unarmedTotals[1])
+    figures.note("armed-repetition-2-start-nanoseconds", result.armedStarts[1])
+    figures.note("armed-repetition-2-end-nanoseconds", result.armedEnds[1])
     figures.note("armed-repetition-2-total-nanoseconds", result.armedTotals[1])
+    figures.note("unarmed-repetition-3-start-nanoseconds", result.unarmedStarts[2])
+    figures.note("unarmed-repetition-3-end-nanoseconds", result.unarmedEnds[2])
     figures.note("unarmed-repetition-3-total-nanoseconds", result.unarmedTotals[2])
+    figures.note("armed-repetition-3-start-nanoseconds", result.armedStarts[2])
+    figures.note("armed-repetition-3-end-nanoseconds", result.armedEnds[2])
     figures.note("armed-repetition-3-total-nanoseconds", result.armedTotals[2])
+    figures.note("unarmed-repetition-4-start-nanoseconds", result.unarmedStarts[3])
+    figures.note("unarmed-repetition-4-end-nanoseconds", result.unarmedEnds[3])
     figures.note("unarmed-repetition-4-total-nanoseconds", result.unarmedTotals[3])
+    figures.note("armed-repetition-4-start-nanoseconds", result.armedStarts[3])
+    figures.note("armed-repetition-4-end-nanoseconds", result.armedEnds[3])
     figures.note("armed-repetition-4-total-nanoseconds", result.armedTotals[3])
+    figures.note("unarmed-repetition-5-start-nanoseconds", result.unarmedStarts[4])
+    figures.note("unarmed-repetition-5-end-nanoseconds", result.unarmedEnds[4])
     figures.note("unarmed-repetition-5-total-nanoseconds", result.unarmedTotals[4])
+    figures.note("armed-repetition-5-start-nanoseconds", result.armedStarts[4])
+    figures.note("armed-repetition-5-end-nanoseconds", result.armedEnds[4])
     figures.note("armed-repetition-5-total-nanoseconds", result.armedTotals[4])
+    figures.note("unarmed-repetition-6-start-nanoseconds", result.unarmedStarts[5])
+    figures.note("unarmed-repetition-6-end-nanoseconds", result.unarmedEnds[5])
     figures.note("unarmed-repetition-6-total-nanoseconds", result.unarmedTotals[5])
+    figures.note("armed-repetition-6-start-nanoseconds", result.armedStarts[5])
+    figures.note("armed-repetition-6-end-nanoseconds", result.armedEnds[5])
     figures.note("armed-repetition-6-total-nanoseconds", result.armedTotals[5])
+    figures.note("unarmed-repetition-7-start-nanoseconds", result.unarmedStarts[6])
+    figures.note("unarmed-repetition-7-end-nanoseconds", result.unarmedEnds[6])
     figures.note("unarmed-repetition-7-total-nanoseconds", result.unarmedTotals[6])
+    figures.note("armed-repetition-7-start-nanoseconds", result.armedStarts[6])
+    figures.note("armed-repetition-7-end-nanoseconds", result.armedEnds[6])
     figures.note("armed-repetition-7-total-nanoseconds", result.armedTotals[6])
   }
   checks.expect(result.clock, "the machine has a boot clock")

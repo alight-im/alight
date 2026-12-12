@@ -997,9 +997,6 @@ public final class ExFatFileSystem<M: MutableVolumeMedia> {
     mode: FsRenameMode = .replace
   ) throws {
     try changeable()
-    // The format cannot swap two names without a partial-change window on
-    // a power cut, so an exchange is never emulated.
-    guard mode != .exchange else { throw FsFailure(.unsupported) }
     guard exNewName(newName) != nil else { throw FsFailure(.invalid) }
     guard let source = try held(parent, name) else { throw FsFailure(.notFound) }
     let id = try node(in: parent, source)
@@ -1016,6 +1013,11 @@ public final class ExFatFileSystem<M: MutableVolumeMedia> {
       // The same set under another spelling: it is written anew.
       target = nil
     }
+    // The format cannot swap two names without a partial-change window on
+    // a power cut, so an exchange is never emulated. This refusal follows
+    // the exact same-entry no-op above: no host operation is needed to keep
+    // one name swapped with itself.
+    guard mode != .exchange else { throw FsFailure(.unsupported) }
     if let target {
       if mode == .noReplace { throw FsFailure(.exists) }
       if target.isDirectory || record.isDirectory { throw FsFailure(.unsupported) }

@@ -283,11 +283,12 @@ extension KernelScheduler {
       // preflight makes the export and the import exact. Deep compositions
       // use the typed system-clock plan: both queue construction identities
       // must equal their live projection registration tokens before the
-      // destructive export, and both exact queue projections are republished
-      // before the operation returns its owner-kick evidence. Direct
-      // compositions perform the same queue transfer with construction-
-      // identity validation and no center state. Migration is queue mutation
-      // on both processors, never merely memory movement.
+      // destructive export, both exact queue projections are republished,
+      // and the executing lane owner's comparator is repaired before the
+      // operation returns its owner-kick evidence. Direct compositions
+      // perform the same queue transfer with construction-identity
+      // validation and no center state. Migration is queue mutation on both
+      // processors, never merely memory movement.
       let sourceKey = DeepTimerKey(domain: .monotonic, timer: pending.key)
       var migrationEntry = DeepTimerMigrationEntry(
         domain: .monotonic, cookie: pending.cookie,

@@ -33,7 +33,10 @@ public protocol WritableVolume: AnyObject {
   func remove(parent: UInt64, name: [UInt8]) throws
   /// `mode` is the A.5 rename mode the request carries. Because one server
   /// answers one request at a time and owns its medium exclusively, a mode
-  /// enforced inside the request is atomic for the volume.
+  /// enforced inside the request is atomic for the volume. Renaming one
+  /// exact link onto itself is a successful no-op for replace and exchange
+  /// even when the backing cannot exchange distinct names; no-replace
+  /// answers exists because that destination is occupied.
   func rename(
     parent: UInt64, name: [UInt8], to destination: UInt64, newName: [UInt8], mode: FsRenameMode
   ) throws

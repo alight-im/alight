@@ -89,6 +89,9 @@ public struct SwapPublication: Equatable, Sendable {
 /// ciphertext is complete in durable backing and the ledger holds exactly
 /// the metadata arguments; returning early with bytes only staged is a
 /// correctness violation because the next frame may reuse that staging.
+/// `publishCompressedPageToStagedSwap` is the canonical implementation of
+/// that staged ordering; a backing composition's publisher is only the port
+/// binding its pinned staging and durable-commit operation to it.
 public typealias SwapSlotPublisher = (
   _ compressed: UnsafeRawBufferPointer,
   _ logicalBytes: Int,
@@ -98,6 +101,20 @@ public typealias SwapSlotPublisher = (
   _ key: borrowing BootSwapKey,
   _ nonceScratch: UnsafeMutableBufferPointer<UInt8>
 ) -> Int?
+
+/// Commit one encrypted staged frame into durable swap backing. The
+/// ciphertext is exactly `publication.compressedBytes` bytes of the pinned
+/// staging slot, already authenticated and sealed in the ledger. True is
+/// durable completion evidence: after it, power loss may expose the frame in
+/// the backing the commit names, but never a partially committed frame. False
+/// means no owner may ever retarget to the slot; the publication transaction
+/// retires that tentative ledger slot and leaves the compressed source as the
+/// only copy. The commit runs under the memory composition's serialization
+/// and must not mutate the ledger itself.
+public typealias SwapStagedFrameCommitter = (
+  _ publication: SwapPublication,
+  _ ciphertext: UnsafeRawBufferPointer
+) -> Bool
 
 public enum SwapPublicationOutcome: Equatable, Sendable {
   case published(SwapPublication)
@@ -201,6 +218,121 @@ public func publishCompressedPageToSwap(
     SwapPublication(
       slot: slot, nonce: nonce, compressedBytes: count, logicalBytes: logicalBytes,
       tagged: tagged, codec: codec))
+}
+
+/// Commit one already copied compressed frame through one pinned ciphertext
+/// staging slot and answer its exact publication evidence. This is the
+/// canonical backing edge of a staged `SwapSlotPublisher`: tarwin-mm
+/// encrypts and authenticates exactly the compressed frame into staging, the
+/// backing owner copies or moves that exact ciphertext into the reserved
+/// swap-file extent before answering, and only a successful commit makes the
+/// slot answer publication evidence. The ledger slot is allocated before
+/// encryption because its nonce is part of the authenticated frame; a refused
+/// commit therefore abandons that tentative publication through the exact
+/// nonce-and-metadata comparison rather than deleting whatever later occupant
+/// the slot number might otherwise name.
+///
+/// The staging buffer is ciphertext scratch owned by the serialized memory
+/// composition. It is deliberately separate from the durable file image: the
+/// backing owner may flush, copy or transactionally commit it without the
+/// memory owner publishing a frame that is only half written. Because the
+/// operation returns only after the commit answer, one staging slot is enough
+/// for the serialized write-out pass; a later frame cannot overwrite bytes
+/// whose commit is still outstanding. `staging` must be disjoint from
+/// `compressed`, pinned for the call and at least the compressed byte count.
+/// The commit receives no fixed-stride tail: trailing staging bytes are
+/// unauthenticated scratch and remain untouched.
+///
+/// Nil is ledger, encryption, staging-capacity or durable-commit refusal.
+/// The input compressed bytes remain owned by the caller in every case; a
+/// false commit is capacity or durability evidence, never permission to drop
+/// them.
+// Invariant: compressed, staging and nonceScratch are the caller's pinned
+// storage for this call and the two byte buffers are disjoint. The
+// exact-count staged buffer formed here is inside staging because the byte
+// count is checked first; the ciphertext window passed to `commit` is the
+// same storage. `commit` upholds the durable-completion contract above.
+public func writeCompressedFrameToStagedSwap(
+  compressed: UnsafeRawBufferPointer,
+  logicalBytes: Int,
+  tagged: Bool,
+  codec: CompressedCodec,
+  ledger: inout SwapLedger,
+  key: borrowing BootSwapKey,
+  nonceScratch: UnsafeMutableBufferPointer<UInt8>,
+  staging: UnsafeMutableBufferPointer<UInt8>,
+  commit: SwapStagedFrameCommitter
+) -> SwapPublication? {
+  let count = compressed.count
+  guard count <= staging.count, let stagingBase = staging.baseAddress
+  else { return nil }
+  let staged = unsafe UnsafeMutableBufferPointer(  // Invariant: the rebased buffer is the same pinned staging allocation with a count bounded by it, so every write stays inside staging.
+    start: stagingBase, count: count)
+  guard let slot = unsafe swapWriteFrame(
+    ledger: &ledger, key: key, compressed: compressed,
+    logicalBytes: logicalBytes, tagged: tagged, codec: codec,
+    swapOutput: { _ in unsafe staged }, nonceScratch: nonceScratch),
+    let nonce = ledger.nonce(slot),
+    let metadata = ledger.metadata(slot),
+    metadata.compressedBytes == count,
+    metadata.logicalBytes == logicalBytes,
+    metadata.tagged == tagged,
+    metadata.codec == codec
+  else { return nil }
+  let publication = SwapPublication(
+    slot: slot, nonce: nonce, compressedBytes: count, logicalBytes: logicalBytes,
+    tagged: tagged, codec: codec)
+  let ciphertext = unsafe UnsafeRawBufferPointer(  // Invariant: this is the exact encrypted prefix of the pinned staging allocation just written, count-bounded as above.
+    start: stagingBase, count: count)
+  guard unsafe commit(publication, ciphertext) else {
+    // The only correct recovery is retirement of the exact tentative
+    // publication. If composition corruption makes even that comparison
+    // refuse, keep the slot unused-but-active rather than risking retirement
+    // of a different frame after slot reuse.
+    _ = abandonSwapPublication(ledger: &ledger, publication: publication)
+    return nil
+  }
+  return publication
+}
+
+/// Publish one live compressed block through the staged backing edge. The
+/// result and failure ownership are exactly those of
+/// `publishCompressedPageToSwap`: `.scratchTooSmall` or
+/// `.invalidCompressedReference` touch neither ledger nor backing, and
+/// `.writeFailed` leaves the compressed block as the only copy. A false
+/// commit is capacity or durability evidence, never permission to drop that
+/// block; it can be retried as an ordinary candidate by a later pass.
+// Invariant: as for `writeCompressedFrameToStagedSwap`; scratch is the
+// caller's pinned compressed-byte copy storage for this call and is disjoint
+// from staging.
+public func publishCompressedPageToStagedSwap(
+  segment: borrowing CompressedSegment,
+  page: CompressedPage,
+  logicalBytes: Int,
+  tagged: Bool,
+  ledger: inout SwapLedger,
+  key: borrowing BootSwapKey,
+  nonceScratch: UnsafeMutableBufferPointer<UInt8>,
+  staging: UnsafeMutableBufferPointer<UInt8>,
+  commit: SwapStagedFrameCommitter,
+  scratch: UnsafeMutableBufferPointer<UInt8>
+) -> SwapPublicationOutcome {
+  let stored = page.storedBytes
+  guard stored != 0, stored <= UInt64(scratch.count), stored <= UInt64(Int.max)
+  else { return .scratchTooSmall }
+  guard let codec = segment.codec(page) else { return .invalidCompressedReference }
+  let count = Int(stored)
+  let compressed = unsafe UnsafeMutableBufferPointer(
+    start: scratch.baseAddress.unsafelyUnwrapped, count: count)
+  guard unsafe segment.copyStoredBytes(page, into: compressed) else {
+    return .invalidCompressedReference
+  }
+  guard let publication = unsafe writeCompressedFrameToStagedSwap(
+    compressed: UnsafeRawBufferPointer(compressed), logicalBytes: logicalBytes,
+    tagged: tagged, codec: codec, ledger: &ledger, key: key,
+    nonceScratch: nonceScratch, staging: staging, commit: commit)
+  else { return .writeFailed }
+  return .published(publication)
 }
 
 /// Abort a publication whose owners were never retargeted. This is valid

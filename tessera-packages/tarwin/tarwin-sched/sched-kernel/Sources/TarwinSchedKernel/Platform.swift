@@ -324,11 +324,13 @@ public protocol KernelSchedulerPlatform {
   /// processor's queue to another's. Deep deadline-center compositions use
   /// the typed system-clock migration adapter: both key/queue identities are
   /// validated before destructive export, both exact queue projections are
-  /// republished inside the same serialized operation and remote comparator
-  /// evidence is returned for the owners. Direct compositions use the same
-  /// earliest-first queue transfer without center evidence. The scheduler
-  /// holds its lock and interrupt mask across this operation, so batch
-  /// publication and any owner kick it sends cannot be reordered.
+  /// republished inside the same serialized operation, an executing source or
+  /// destination owner repairs its own comparator before returning, and
+  /// remote comparator evidence is returned for the owners. Direct
+  /// compositions use the same earliest-first queue transfer without center
+  /// evidence. The scheduler holds its lock and interrupt mask across this
+  /// operation, so batch publication and any owner kick it sends cannot be
+  /// reordered.
   // Invariant: writes at most `output.count` entries. The caller vouches the
   // output is writable and that the two queue objects are distinct.
   @_semantics("tarwin.context.any")

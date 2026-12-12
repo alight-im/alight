@@ -53,6 +53,24 @@ private struct PhysicalITSQueue: GICv4PhysicalCommandQueue {
   #expect(recording.batches.count == published)
 }
 
+
+@Test func physicalItsRouteInvalidationUsesPhysicalInvAndVpeVsync() throws {
+  let recording = PhysicalITSRecording()
+  var coordinator = GICv4DirectInjectionCoordinator(queue: PhysicalITSQueue(recording: recording))
+  let vpe = GICv4Vpe(id: 6, doorbell: 9000)
+
+  #expect(coordinator.invalidateRoute(device: 0xabcd, event: 5, vpe: vpe))
+  let batch = try #require(recording.batches.first)
+  #expect(batch.count == 2)
+  #expect(field(batch.commands[0], 0, 7, 0) == 0x0c)
+  #expect(field(batch.commands[0], 0, 63, 32) == 0xabcd)
+  #expect(field(batch.commands[0], 1, 31, 0) == 5)
+  // There is no distinct VINV opcode. The virtual completion evidence is the
+  // ordinary physical INV followed by VSYNC naming the route's vPE.
+  #expect(field(batch.commands[1], 0, 7, 0) == 0x25)
+  #expect(field(batch.commands[1], 1, 47, 32) == 6)
+}
+
 @Test func physicalItsUnknownCompletionQuarantinesUntilExplicitRecovery() throws {
   let recording = PhysicalITSRecording()
   var coordinator = GICv4DirectInjectionCoordinator(queue: PhysicalITSQueue(recording: recording))
@@ -155,6 +173,10 @@ private struct PhysicalITSQueue: GICv4PhysicalCommandQueue {
   #expect(GICv4Capabilities(itsTyper: v41ITS, redistributorTyper: v41RD, vpeBits: 0) == nil)
   let sgi = GICv4Capabilities(itsTyper: v41ITS, redistributorTyper: v41RD | 1 << 26, vpeBits: 8)
   #expect(sgi?.directSGI == true && sgi?.vpeLimit == 256)
+  // RVPEID is itself architectural evidence of the virtual-LPI direct
+  // invalidation lane; CTLR.IR, which this discovery input does not carry,
+  // covers only physical LPIs and must not be conflated with it.
+  #expect(sgi?.directLpiInvalidation == true)
 }
 
 @Test func vpeIdentifiersAreUniqueBoundedAndReusable() throws {
@@ -226,6 +248,11 @@ private struct PhysicalITSQueue: GICv4PhysicalCommandQueue {
 
   #expect(field(GICv4Command.sync(vpe: 5), 1, 47, 32) == 5)
   #expect(field(GICv4Command.invalidateAll(vpe: 5), 0, 7, 0) == 0x2d)
+  let routeInvalidate = GICv4Command.invalidateInterrupt(device: 0xabcd, event: 5)
+  #expect(field(routeInvalidate, 0, 7, 0) == 0x0c)
+  #expect(field(routeInvalidate, 0, 63, 32) == 0xabcd)
+  #expect(field(routeInvalidate, 1, 31, 0) == 5)
+  #expect(routeInvalidate[2] == 0 && routeInvalidate[3] == 0)
   let inv = try #require(GICv4Command.invalidateRegister(vpe: 5, intid: 8300))
   #expect(inv >> 63 == 1 && (inv >> 32) & 0xffff == 5 && inv & 0xffff_ffff == 8300)
   #expect(GICv4Command.invalidateRegister(vpe: 5, intid: 100) == nil)

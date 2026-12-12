@@ -156,7 +156,7 @@ final class DriverTests: XCTestCase {
     guard case .accept = await bench.driver.probe(node: bench.manager.node()) else {
       return XCTFail("refused its own compatible")
     }
-    let other = Bench(properties: ["dt.compatible": .string("nxp,pca9539")])
+    let other = Bench(properties: ["dt.compatible": .string("nxp,pcal9554b")])
     guard case .decline = await other.driver.probe(node: other.manager.node()) else {
       return XCTFail("accepted a stranger")
     }
@@ -267,6 +267,25 @@ extension DriverTests {
       guard case .accept = await bench.driver.probe(node: bench.manager.node()) else {
         return XCTFail("refused \(name)")
       }
+    }
+  }
+
+  /// A chip with no INT pin is never wired to a GPIO line, even when
+  /// firmware names interrupt wiring.
+  func testInterruptlessChipsDoNotTakeAnInterruptLine() async {
+    let chips: [(String, PCA9555Variant, UInt64)] = [
+      ("nxp,pca9536", .fourPulledUp, 4),
+      ("nxp,pca9557", .eightOpenDrain, 8),
+    ]
+    for (name, variant, count) in chips {
+      let bench = Bench(
+        properties: ["dt.compatible": .string(name)],
+        chip: SimulatedPCA9555(variant: variant))
+      guard case .success = await bench.start() else { return XCTFail("did not start") }
+      XCTAssertEqual(bench.manager.properties["gpio.lines"], .u64(count))
+      XCTAssertEqual(bench.parentLine.claims, 0)
+      XCTAssertEqual(bench.parentLine.released, 0)
+      XCTAssertNil(bench.parentLine.direction)
     }
   }
 }

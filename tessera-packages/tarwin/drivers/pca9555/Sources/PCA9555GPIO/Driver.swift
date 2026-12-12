@@ -198,10 +198,9 @@ public final class PCA9555Driver: Driver {
   public static let deviceTreeCompatible = "nxp,pca9555"
 
   /// The compatible strings of every chip geometry the driver serves:
-  /// the sixteen-line PCA9555 and PCA9535 and the eight-line PCA9554,
-  /// PCA9534 and PCA9538.
-  public static let compatibles: [String] =
-    PCA9555Variant.sixteen.compatibleNames + PCA9555Variant.eight.compatibleNames
+  /// the plain sixteen-, eight- and four-line PCA953x/PCA955x chips and
+  /// the agile PCAL9555A, PCAL6416A, PCAL9535A and PCAL6408A.
+  public static let compatibles: [String] = PCA9555Variant.served.flatMap(\.compatibleNames)
 
   public static let manifestEntry = DriverManifestEntry(
     name: "PCA9555GPIO", executable: "PCA9555GPIO.Main",
@@ -225,7 +224,7 @@ public final class PCA9555Driver: Driver {
       }
     default: return nil
     }
-    for variant in [PCA9555Variant.sixteen, .eight] {
+    for variant in PCA9555Variant.served {
       if names.contains(where: { variant.compatibleNames.contains($0) }) { return variant }
     }
     return nil
@@ -266,7 +265,11 @@ public final class PCA9555Driver: Driver {
     // chip's output is open-drain and holds until the input ports answer.
     var source: InterruptSource?
     var line: (any GPIOLineEndpoint)?
-    switch environment.interrupt(slot) {
+    // A chip with no INT output is never wired to a GPIO line, whatever
+    // firmware evidence says: there is no pin that could assert it.
+    let interruptWiring: Result<(controller: NodeHandle, line: Int)?, DriverError> =
+      variant.hasInterruptOutput ? environment.interrupt(slot) : .success(nil)
+    switch interruptWiring {
     case .failure(let error): return .failure(error)
     case .success(.none): break
     case .success(.some((let controller, _))):

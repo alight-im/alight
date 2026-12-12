@@ -33,6 +33,12 @@ private struct VGicItsSlot {
   var cpu: UInt16 = .max
   var intid: UInt32 = 0
   var priority: UInt8 = 0x80
+  /// The priority latched when the CPU interface acknowledged the active
+  /// interrupt. A later configuration invalidation updates the cached
+  /// pending/delivery priority in `priority`; it cannot retroactively change
+  /// the running priority of an interrupt already acknowledged, because that
+  /// running priority is CPU-interface state until priority drop.
+  var activePriority: UInt8 = 0
 }
 
 public struct VGicItsTranslation: Equatable {
@@ -432,6 +438,66 @@ public struct VGicv3ITS {
     }
   }
 
+  /// Apply one exact cache-synchronization update to the translation of
+  /// `intid` currently targeting `cpu`. Because the virtual LPI namespace is
+  /// unique across the whole ITS, at most one occupied slot can match. The
+  /// closure is evaluated only after that slot has been found; when no such
+  /// translation exists there is no cached copy to invalidate and the update
+  /// is already complete. A nil closure result is evidence failure: the slot
+  /// keeps its previous exact enable and priority and false is reported.
+  ///
+  /// This is the selective operation a redistributor's single-LPI
+  /// invalidation needs. It is deliberately separate from the device/event
+  /// ITS INV path: redistributor invalidation names only an INTID and is a
+  /// completed invalidation even when the interrupt is not currently
+  /// translated, while an ITS command's device/event operands must exist.
+  public mutating func updateConfiguration(
+    cpu: Int, intid: UInt32,
+    _ configuration: (UInt32) -> (enabled: Bool, priority: UInt8)?
+  ) -> Bool {
+    // An architectural LPI identifier outside this machine's implemented
+    // limit cannot name a cached translation. It is therefore already a
+    // completed no-op invalidation, whereas an identifier below the LPI
+    // base is malformed and non-LPI configuration does not exist at all.
+    guard cpu >= 0 && cpu < cpuCount, intid >= 8192, intid <= 0x00ff_ffff else {
+      return false
+    }
+    var index = 0
+    while index < itsTranslationCount {
+      if slots[index].occupied, slots[index].cpu != .max, Int(slots[index].cpu) == cpu,
+        slots[index].intid == intid
+      {
+        guard let newer = configuration(intid) else { return false }
+        slots[index].enabled = newer.enabled
+        slots[index].priority = newer.priority
+        return true
+      }
+      index += 1
+    }
+    return true
+  }
+
+  /// Invoke `body` for the INTID of every translation currently targeting
+  /// `cpu`, in the same fixed translation-pool order as the mutating
+  /// synchronization pass, without changing any cached state. False from
+  /// `body` stops the pass and is the result. This read-only evidence pass
+  /// exists for operations whose hardware half must complete only after every
+  /// newer configuration byte has been published: they cannot use the
+  /// committing pass as their first proof pass.
+  public func forEachConfigurationTarget(cpu: Int, _ body: (UInt32) -> Bool) -> Bool {
+    guard cpu >= 0 && cpu < cpuCount else { return false }
+    var index = 0
+    while index < itsTranslationCount {
+      if slots[index].occupied, slots[index].cpu != .max, Int(slots[index].cpu) == cpu,
+        !body(slots[index].intid)
+      {
+        return false
+      }
+      index += 1
+    }
+    return true
+  }
+
   /// Apply one exact cache-synchronization pass over every translation
   /// currently targeting `cpu`. The closure proves the newer configuration
   /// of one interrupt identifier — in the virtual composition, by reading
@@ -581,6 +647,7 @@ public struct VGicv3ITS {
     guard let index = acknowledgementIndex(of: translation) else { return false }
     slots[index].pending = false
     slots[index].active = true
+    slots[index].activePriority = slots[index].priority
     return true
   }
 
@@ -765,6 +832,56 @@ public struct VGicv3ITS {
     }
   }
 
+  /// Execute one architectural command with both guest-memory configuration
+  /// evidence and the machine's direct-injection cache boundary. The closure
+  /// is invoked only after the newer byte has been proven and before the
+  /// virtual cache slot that byte will update is committed. It returns true
+  /// when no additional hardware cache exists for `(cpu, intid)` or when that
+  /// cache's invalidation is complete; false makes the command fail without
+  /// committing the slot currently being synchronized. In INVALL the same
+  /// partial-synchronization evidence rules as the environment-only executor
+  /// apply to translations already committed before a later failure.
+  ///
+  /// This hook is deliberately scalar and hardware-neutral. It receives the
+  /// exact configuration evidence already proven from guest memory so the
+  /// caller can publish its physical-table encoding into the vPE table before
+  /// any hardware invalidation; rereading or reconstructing it behind the
+  /// synchronization boundary would not be the same evidence. The caller
+  /// knows which virtual interrupt routes are direct-injected and whether a
+  /// route needs that publication and a redistributor invalidate or no
+  /// hardware operation at all. Non-INV/INVALL commands have no LPI
+  /// configuration-cache effect and execute exactly as the environment-only form without consulting the
+  /// hook.
+  public mutating func execute<Configuration: VGicv3LpiConfigurationEnvironment>(
+    command: ItsCommand, lpiConfiguration: inout Configuration,
+    invalidateDirect: (Int, UInt32, VGicv3LpiConfigurationByte) -> Bool
+  ) -> Bool {
+    switch command[0] & 0xff {
+    case 0x0c:  // INV
+      guard let operands = invCommandOperands(command),
+        let translation = translation(device: operands.device, event: operands.event),
+        let newer = lpiConfiguration.configurationByte(
+          cpu: translation.cpu, intid: translation.intid),
+        invalidateDirect(translation.cpu, translation.intid, newer)
+      else { return false }
+      return applyConfiguration(
+        device: operands.device, event: operands.event,
+        enabled: newer.enabled, priority: newer.priority)
+    case 0x0d:  // INVALL
+      guard let collection = invallCommandCollection(command),
+        collectionTarget(collection) != nil
+      else { return false }
+      return updateConfigurations(collection: collection) { intid, cpu in
+        guard let newer = lpiConfiguration.configurationByte(cpu: cpu, intid: intid),
+          invalidateDirect(cpu, intid, newer)
+        else { return nil }
+        return (newer.enabled, newer.priority)
+      }
+    default:
+      return execute(command: command, lpiConfiguration: &lpiConfiguration)
+    }
+  }
+
   /// Numerically highest priority (lowest value) among this CPU's active
   /// LPIs, or 0xff when none exists. The fixed translation-pool bound keeps
   /// the scan independent of guest history.
@@ -776,9 +893,9 @@ public struct VGicv3ITS {
       let slot = slots[index]
       if slot.occupied, slot.active,
         slot.cpu != .max, Int(slot.cpu) == cpu,
-        slot.priority < best
+        slot.activePriority < best
       {
-        best = slot.priority
+        best = slot.activePriority
       }
       index += 1
     }

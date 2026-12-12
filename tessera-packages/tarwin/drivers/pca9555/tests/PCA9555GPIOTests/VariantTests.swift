@@ -13,8 +13,10 @@ import TarwinDeviceKit
 /// transactions a sample is and which compatible firmware names match.
 final class VariantTests: XCTestCase {
   private func make() throws -> (PCA9555Lines, SimulatedPCA9555) {
-    let chip = SimulatedPCA9555(variant: .eight)
-    let lines = try PCA9555Lines(device: chip, interrupts: true, variant: .eight)
+    // These geometry and interrupt-machine tests start from a floating
+    // low input; the PCA9554's own pull-up evidence is tested separately.
+    let chip = SimulatedPCA9555(variant: .eightFloating)
+    let lines = try PCA9555Lines(device: chip, interrupts: true, variant: .eightFloating)
     return (lines, chip)
   }
 
@@ -43,12 +45,12 @@ final class VariantTests: XCTestCase {
     let chip = SimulatedPCA9555(variant: .eight)
     _ = try PCA9555Lines(device: chip, interrupts: true, variant: .eight)
     // Polarity, output and configuration read back, then the one input
-    // sample: four transactions where the sixteen-line chip costs eight.
+    // sample: four transactions where the sixteen-line chip also costs four.
     XCTAssertEqual(chip.transactions, 4)
     XCTAssertTrue(chip.findings.isEmpty)
     let wideChip = SimulatedPCA9555()
     _ = try PCA9555Lines(device: wideChip, interrupts: true)
-    XCTAssertEqual(wideChip.transactions, 8)
+    XCTAssertEqual(wideChip.transactions, 4)
     XCTAssertTrue(wideChip.findings.isEmpty)
   }
 
@@ -146,32 +148,57 @@ final class VariantTests: XCTestCase {
   func testPowerOnStateMatchesAcrossGeometries() throws {
     // Both geometries power up all-input with the output latches high
     // and no inversion: a started driver changes nothing.
-    let chip = SimulatedPCA9555(variant: .eight)
-    var lines = try PCA9555Lines(device: chip, interrupts: true, variant: .eight)
+    let chip = SimulatedPCA9555(variant: .eightFloating)
+    var lines = try PCA9555Lines(device: chip, interrupts: true, variant: .eightFloating)
     for line in 0..<8 {
       XCTAssertEqual(try lines.level(line: line), false)
       XCTAssertNil(chip.drivenLevel(line: line))
     }
   }
 
+  func testPullUpEvidenceSplitsThePlainGeometries() throws {
+    XCTAssertTrue(PCA9555Variant.sixteen.pullsInputsUp)
+    XCTAssertFalse(PCA9555Variant.sixteenFloating.pullsInputsUp)
+    XCTAssertTrue(PCA9555Variant.eight.pullsInputsUp)
+    XCTAssertFalse(PCA9555Variant.eightFloating.pullsInputsUp)
+
+    let pulledChip = SimulatedPCA9555(variant: .eight)
+    var pulled = try PCA9555Lines(device: pulledChip, interrupts: true, variant: .eight)
+    XCTAssertEqual(try pulled.level(line: 0), true)
+    pulledChip.driveBoard(line: 0, high: false)
+    XCTAssertEqual(try pulled.level(line: 0), false)
+    pulledChip.driveBoard(line: 0, high: false, driving: false)
+    XCTAssertEqual(try pulled.level(line: 0), true)
+
+    let floatingChip = SimulatedPCA9555(variant: .eightFloating)
+    var floating = try PCA9555Lines(
+      device: floatingChip, interrupts: true, variant: .eightFloating)
+    XCTAssertEqual(try floating.level(line: 0), false)
+  }
+
   // MARK: Driver matching
 
   func testCompatiblesMatchTheirVariant() {
-    for name in ["nxp,pca9554", "nxp,pca9534", "nxp,pca9538"] {
+    XCTAssertEqual(
+      PCA9555Driver.matchedVariant(["dt.compatible": .string("nxp,pca9554")]), .eight)
+    for name in ["nxp,pca9534", "nxp,pca9538"] {
       XCTAssertEqual(
-        PCA9555Driver.matchedVariant(["dt.compatible": .string(name)]), .eight, name)
+        PCA9555Driver.matchedVariant(["dt.compatible": .string(name)]), .eightFloating, name)
     }
-    for name in ["nxp,pca9555", "nxp,pca9535"] {
+    XCTAssertEqual(
+      PCA9555Driver.matchedVariant(["dt.compatible": .string("nxp,pca9555")]), .sixteen)
+    for name in ["nxp,pca9535", "nxp,pca9539"] {
       XCTAssertEqual(
-        PCA9555Driver.matchedVariant(["dt.compatible": .string(name)]), .sixteen, name)
+        PCA9555Driver.matchedVariant(["dt.compatible": .string(name)]), .sixteenFloating, name)
     }
     // The array form firmware uses when one node carries several
     // compatibles matches through any of them.
     XCTAssertEqual(
       PCA9555Driver.matchedVariant(
-        ["dt.compatible": .array([.string("vendor,other"), .string("nxp,pca9534")])]), .eight)
+        ["dt.compatible": .array([.string("vendor,other"), .string("nxp,pca9534")])]),
+      .eightFloating)
     // Strangers still do not match.
-    XCTAssertNil(PCA9555Driver.matchedVariant(["dt.compatible": .string("nxp,pca9539")]))
+    XCTAssertNil(PCA9555Driver.matchedVariant(["dt.compatible": .string("nxp,pcal9554b")]))
     XCTAssertNil(PCA9555Driver.matchedVariant([:]))
   }
 
@@ -186,6 +213,6 @@ final class VariantTests: XCTestCase {
     for expected in PCA9555Driver.compatibles {
       XCTAssertTrue(names.contains(expected), "manifest lacks \(expected)")
     }
-    XCTAssertEqual(PCA9555Driver.compatibles.count, 5)
+    XCTAssertEqual(PCA9555Driver.compatibles.count, 14)
   }
 }

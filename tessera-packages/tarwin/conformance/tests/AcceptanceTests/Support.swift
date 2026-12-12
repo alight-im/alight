@@ -151,10 +151,22 @@ func probeTrivialRawEvidenceLines(overhead: UInt64, differenceAdjustment: UInt64
     "armed-hit-nanoseconds \(armedBest / rounds)",
     "hit-overhead-nanoseconds \(difference / rounds)",
   ]
+  var clock: UInt64 = 1_000_000
   for repetition in 1...probeTrivialOverheadMinimumSamples {
     let disturbance = (repetition - 1) * rounds
-    lines.append("unarmed-repetition-\(repetition)-total-nanoseconds \(unarmedBest + disturbance)")
-    lines.append("armed-repetition-\(repetition)-total-nanoseconds \(armedBest + disturbance)")
+    let unarmedTotal = unarmedBest + disturbance
+    let armedTotal = armedBest + disturbance
+    let unarmedStart = clock
+    let unarmedEnd = unarmedStart + unarmedTotal
+    let armedStart = unarmedEnd + 97
+    let armedEnd = armedStart + armedTotal
+    clock = armedEnd + 97
+    lines.append("unarmed-repetition-\(repetition)-start-nanoseconds \(unarmedStart)")
+    lines.append("unarmed-repetition-\(repetition)-end-nanoseconds \(unarmedEnd)")
+    lines.append("unarmed-repetition-\(repetition)-total-nanoseconds \(unarmedTotal)")
+    lines.append("armed-repetition-\(repetition)-start-nanoseconds \(armedStart)")
+    lines.append("armed-repetition-\(repetition)-end-nanoseconds \(armedEnd)")
+    lines.append("armed-repetition-\(repetition)-total-nanoseconds \(armedTotal)")
   }
   return lines
 }

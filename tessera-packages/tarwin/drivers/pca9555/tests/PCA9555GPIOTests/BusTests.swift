@@ -42,6 +42,10 @@ final class BusTests: XCTestCase {
 
   func testNotificationReachesEnvironment() throws {
     let (bus, chip, environment) = try make()
+    // A PCA9555 input's own pull-up already reads high; the rising edge
+    // the claim is for starts from a board-driven low.
+    chip.driveBoard(line: 2, high: false)
+    guard case .success = bus.service() else { return XCTFail("baseline sample failed") }
     guard case .success(let backend) = bus.interrupt(line: 2, trigger: .risingEdge) else {
       return XCTFail("claim refused")
     }
@@ -54,6 +58,8 @@ final class BusTests: XCTestCase {
 
   func testFailedNotifyReleasesTheLine() throws {
     let (bus, chip, environment) = try make()
+    chip.driveBoard(line: 2, high: false)
+    guard case .success = bus.service() else { return XCTFail("baseline sample failed") }
     guard case .success(let backend) = bus.interrupt(line: 2, trigger: .risingEdge) else {
       return XCTFail("claim refused")
     }

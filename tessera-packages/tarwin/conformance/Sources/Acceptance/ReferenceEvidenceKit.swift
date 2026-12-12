@@ -248,23 +248,39 @@ public struct PerformanceCaptureInput: Equatable, Sendable {
 
 /// Measured target facts behind one trivial-probe overhead trial. The two
 /// arrays are indexed by repetition: element zero is the first interleaved
-/// unarmed-control/armed pair and every element is the total nanoseconds of
-/// one complete 4,096-hit round. These are measured facts, not derived best
-/// rows; the canonical serializer computes the derivation so an adapter does
-/// not transcribe it by hand.
+/// unarmed-control/armed pair. Every total is the nanoseconds of one complete
+/// 4,096-hit round, and its start/end clock values are the measurement's own
+/// ordering evidence. The totals are measured facts, not derived best rows;
+/// the canonical serializer computes the derivation so an adapter does not
+/// transcribe it by hand. Clock values must be on one monotonic nanosecond
+/// scale for the whole seven-pair series. The controller accepts either
+/// unarmed-first or armed-first alternation, but not overlapping rounds or a
+/// batch of every control round followed by every probe round.
 public struct ProbeTrivialRawInput: Equatable, Sendable {
   public let verifiedWorstCaseInstructions: UInt64
   public let unarmedRoundTotalsNanoseconds: [UInt64]
   public let armedRoundTotalsNanoseconds: [UInt64]
+  public let unarmedRoundStartsNanoseconds: [UInt64]
+  public let unarmedRoundEndsNanoseconds: [UInt64]
+  public let armedRoundStartsNanoseconds: [UInt64]
+  public let armedRoundEndsNanoseconds: [UInt64]
 
   public init(
     verifiedWorstCaseInstructions: UInt64,
     unarmedRoundTotalsNanoseconds: [UInt64],
-    armedRoundTotalsNanoseconds: [UInt64]
+    armedRoundTotalsNanoseconds: [UInt64],
+    unarmedRoundStartsNanoseconds: [UInt64],
+    unarmedRoundEndsNanoseconds: [UInt64],
+    armedRoundStartsNanoseconds: [UInt64],
+    armedRoundEndsNanoseconds: [UInt64]
   ) {
     self.verifiedWorstCaseInstructions = verifiedWorstCaseInstructions
     self.unarmedRoundTotalsNanoseconds = unarmedRoundTotalsNanoseconds
     self.armedRoundTotalsNanoseconds = armedRoundTotalsNanoseconds
+    self.unarmedRoundStartsNanoseconds = unarmedRoundStartsNanoseconds
+    self.unarmedRoundEndsNanoseconds = unarmedRoundEndsNanoseconds
+    self.armedRoundStartsNanoseconds = armedRoundStartsNanoseconds
+    self.armedRoundEndsNanoseconds = armedRoundEndsNanoseconds
   }
 }
 
@@ -827,9 +843,10 @@ public enum ReferenceEvidenceKit {
 
   /// Serializes measured trivial-probe round totals into the exact raw figure
   /// evidence the performance contract machine-checks. The adapter supplies
-  /// only measured totals and the probe's verified cost; this operation derives
-  /// best rows, integer per-hit quotient diagnostics and the exact decimal
-  /// overhead measurement, rejects incomplete or clock-inconclusive input,
+  /// measured totals, their start/end clock rows and the probe's verified cost;
+  /// this operation derives best rows, integer per-hit quotient diagnostics
+  /// and the exact decimal overhead measurement, rejects incomplete or
+  /// clock-inconclusive input,
   /// and round-trips its output through the controller parser before exposing
   /// it. Zero round totals or a zero best-round difference mean the clock did
   /// not resolve the sealed experiment, so they are not serializable passing
@@ -841,6 +858,10 @@ public enum ReferenceEvidenceKit {
     guard input.verifiedWorstCaseInstructions != 0,
       input.unarmedRoundTotalsNanoseconds.count == repetitions,
       input.armedRoundTotalsNanoseconds.count == repetitions,
+      input.unarmedRoundStartsNanoseconds.count == repetitions,
+      input.unarmedRoundEndsNanoseconds.count == repetitions,
+      input.armedRoundStartsNanoseconds.count == repetitions,
+      input.armedRoundEndsNanoseconds.count == repetitions,
       input.unarmedRoundTotalsNanoseconds.allSatisfy({ $0 != 0 }),
       input.armedRoundTotalsNanoseconds.allSatisfy({ $0 != 0 }),
       let unarmedBest = input.unarmedRoundTotalsNanoseconds.min(),
@@ -864,7 +885,15 @@ public enum ReferenceEvidenceKit {
     for repetition in 0..<repetitions {
       let row = repetition + 1
       rows.append(
+        "unarmed-repetition-\(row)-start-nanoseconds \(input.unarmedRoundStartsNanoseconds[repetition])")
+      rows.append(
+        "unarmed-repetition-\(row)-end-nanoseconds \(input.unarmedRoundEndsNanoseconds[repetition])")
+      rows.append(
         "unarmed-repetition-\(row)-total-nanoseconds \(input.unarmedRoundTotalsNanoseconds[repetition])")
+      rows.append(
+        "armed-repetition-\(row)-start-nanoseconds \(input.armedRoundStartsNanoseconds[repetition])")
+      rows.append(
+        "armed-repetition-\(row)-end-nanoseconds \(input.armedRoundEndsNanoseconds[repetition])")
       rows.append(
         "armed-repetition-\(row)-total-nanoseconds \(input.armedRoundTotalsNanoseconds[repetition])")
     }

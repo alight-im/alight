@@ -371,6 +371,19 @@ public struct GICv4DirectInjectionCoordinator<Queue: GICv4PhysicalCommandQueue> 
     return synchronized(batch)
   }
 
+  /// Invalidate one physical route's cached configuration after its newer
+  /// physical-table byte has been published. This is the required completion
+  /// lane when the redistributors do not report direct LPI invalidation: the
+  /// packet is a normal physical-ITS INV for the assigned device/event, but
+  /// the trailing synchronization is VSYNC for the target vPE rather than a
+  /// processor-collection SYNC. Publication itself remains the caller's
+  /// ordering responsibility because this coordinator never owns table memory.
+  public mutating func invalidateRoute(device: UInt32, event: UInt32, vpe: GICv4Vpe) -> Bool {
+    let command = GICv4Command.invalidateInterrupt(device: device, event: event)
+    let batch = synchronizedBatch(command, GICv4Command.sync(vpe: vpe.id))
+    return synchronized(batch)
+  }
+
   /// Discard a physical route and synchronize the discard before the caller
   /// releases the interrupt's software bookkeeping.
   public mutating func discardRoute(device: UInt32, event: UInt32, vpe: GICv4Vpe) -> Bool {

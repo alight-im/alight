@@ -127,6 +127,13 @@ let probeTrivialExactSampleShapeRequired = "probe-exact-sample-shape-required"
 /// to one consistent value across the series, because one collection
 /// measures one signed probe image.
 let probeTrivialVerifiedCostConsistent = "probe-verified-cost-series-consistent"
+/// Definitions vocabulary binding the probe budget to clock start/end rows
+/// whose arithmetic proves the alternating unarmed/armed repetition order.
+let probeTrivialInterleavingTimestampsRequired = "probe-interleaving-timestamps-required"
+/// Definitions vocabulary binding every figure-shaped raw row to the exact
+/// `name SPACE decimal LF` form. A valueless, tab-delimited or otherwise
+/// malformed figure row is contradictory machine evidence rather than prose.
+let probeTrivialRawFigureRowsExact = "probe-raw-figure-rows-exact"
 /// Hook-hit overhead is a per-CPU measurement: normalizing or averaging it
 /// over a wider processor population measures a different experiment.
 let probeTrivialOverheadMeasurementCores: UInt64 = 1
@@ -213,8 +220,9 @@ func performanceCompilerBound(_ key: String) -> Bool {
 /// binds its flow population, link rate and four-core
 /// measurement ceiling so a faster aggregate experiment cannot masquerade as
 /// the §21.6 single-flow target. The trivial-probe row additionally binds
-/// machine-checked raw repetition totals so the seven-sample health field
-/// cannot be an unsupported adapter claim.
+/// machine-checked raw repetition totals, their interleaving clock evidence
+/// and the exact figure-row syntax so the seven-sample health field cannot be
+/// an unsupported adapter claim.
 func performanceEvidenceRow(_ budget: Budget) -> String {
   var fields = [
     "performance-evidence", budget.name, "tarwin-performance-health", "v4",
@@ -239,7 +247,8 @@ func performanceEvidenceRow(_ budget: Budget) -> String {
   if budget.name == "probe.trivial-ns" {
     fields += [
       probeTrivialRawRepetitionTotalsRequired, probeTrivialExactSampleShapeRequired,
-      probeTrivialVerifiedCostConsistent,
+      probeTrivialVerifiedCostConsistent, probeTrivialInterleavingTimestampsRequired,
+      probeTrivialRawFigureRowsExact,
     ]
   }
   return fields.joined(separator: "\t")
@@ -277,8 +286,12 @@ struct ProbeTrivialRawEvidence {
 /// output may carry other prose or nested capture rows, but every occurrence
 /// of one of these exact figure names must be well formed and unique. The
 /// best rows must be the minima of the seven interleaved repetitions and the
-/// integer per-hit rows must be the exact floors those totals imply. Scoring
-/// derives the untruncated quotient from the best totals themselves.
+/// integer per-hit rows must be the exact floors those totals imply. Every
+/// round also carries the clock values bracketing it: the total must be the
+/// exact end-start difference, and the fourteen ordered rounds must alternate
+/// sides repetition by repetition in either unarmed-first or armed-first
+/// order. Scoring derives the untruncated quotient from the best totals
+/// themselves.
 func probeTrivialRawEvidence(rawText: String) -> ProbeTrivialRawEvidence? {
   var relevant: Set<String> = [
     "rounds", "repetitions", "verified-worst-case-instructions",
@@ -287,26 +300,47 @@ func probeTrivialRawEvidence(rawText: String) -> ProbeTrivialRawEvidence? {
     "hit-overhead-nanoseconds",
   ]
   for repetition in 1...probeTrivialOverheadMinimumSamples {
-    relevant.insert("unarmed-repetition-\(repetition)-total-nanoseconds")
-    relevant.insert("armed-repetition-\(repetition)-total-nanoseconds")
+    for side in ["unarmed", "armed"] {
+      relevant.insert("\(side)-repetition-\(repetition)-total-nanoseconds")
+      relevant.insert("\(side)-repetition-\(repetition)-start-nanoseconds")
+      relevant.insert("\(side)-repetition-\(repetition)-end-nanoseconds")
+    }
+  }
+
+  func repetitionFigureName(_ name: String) -> Bool {
+    // A repetition-indexed row is part of the experiment's figure family
+    // whether or not its index is one of the sealed seven. Emitting an
+    // eighth repetition, a zeroth repetition or a malformed index means the
+    // target ran a different repetition shape; that is not the sealed
+    // statistic, so the capture is method failure rather than extra evidence
+    // the controller may ignore.
+    for prefix in ["unarmed-repetition-", "armed-repetition-"] {
+      if name.hasPrefix(prefix)
+        && (name.hasSuffix("-total-nanoseconds") || name.hasSuffix("-start-nanoseconds")
+          || name.hasSuffix("-end-nanoseconds"))
+      {
+        return true
+      }
+    }
+    return false
   }
 
   var values: [String: [UInt64]] = [:]
   for line in rawText.components(separatedBy: "\n") {
+    // Figure rows begin at the first byte and use exactly one space before
+    // their decimal value. A line beginning with a figure name but using a
+    // tab, omitting its value or otherwise misspelling the row boundary is
+    // malformed machine evidence, not prose the controller may overlook.
+    let firstBreak = line.firstIndex(where: { $0 == " " || $0 == "\t" })
+    let firstTokenEnd = firstBreak ?? line.endIndex
+    let firstToken = String(line[..<firstTokenEnd])
+    if relevant.contains(firstToken) || repetitionFigureName(firstToken) {
+      guard let firstBreak, line[firstBreak] == " " else { return nil }
+    }
     guard let space = line.firstIndex(of: " ") else { continue }
     let name = String(line[..<space])
     if !relevant.contains(name) {
-      // A repetition-indexed row is part of the experiment's figure family
-      // whether or not its index is one of the sealed seven. Emitting an
-      // eighth repetition, a zeroth repetition or a malformed index means
-      // the target ran a different repetition shape; that is not the sealed
-      // statistic, so the capture is method failure rather than extra
-      // evidence the controller may ignore.
-      for prefix in ["unarmed-repetition-", "armed-repetition-"] {
-        if name.hasPrefix(prefix) && name.hasSuffix("-total-nanoseconds") {
-          return nil
-        }
-      }
+      if repetitionFigureName(name) { return nil }
       continue
     }
     let valueText = String(line[line.index(after: space)...])
@@ -330,16 +364,49 @@ func probeTrivialRawEvidence(rawText: String) -> ProbeTrivialRawEvidence? {
     let overhead = single("hit-overhead-nanoseconds")
   else { return nil }
 
-  var unarmedTotals: [UInt64] = []
-  var armedTotals: [UInt64] = []
-  for repetition in 1...probeTrivialOverheadMinimumSamples {
-    guard let unarmed = single("unarmed-repetition-\(repetition)-total-nanoseconds"),
-      let armed = single("armed-repetition-\(repetition)-total-nanoseconds"),
-      unarmed != 0, armed != 0
-    else { return nil }
-    unarmedTotals.append(unarmed)
-    armedTotals.append(armed)
+  struct Round {
+    let start: UInt64
+    let end: UInt64
+    let total: UInt64
   }
+  var unarmedRounds: [Round] = []
+  var armedRounds: [Round] = []
+  for repetition in 1...probeTrivialOverheadMinimumSamples {
+    func round(_ side: String) -> Round? {
+      guard let start = single("\(side)-repetition-\(repetition)-start-nanoseconds"),
+        let end = single("\(side)-repetition-\(repetition)-end-nanoseconds"),
+        let total = single("\(side)-repetition-\(repetition)-total-nanoseconds"),
+        end > start, end - start == total, total != 0
+      else { return nil }
+      return Round(start: start, end: end, total: total)
+    }
+    guard let unarmed = round("unarmed"), let armed = round("armed")
+    else { return nil }
+    unarmedRounds.append(unarmed)
+    armedRounds.append(armed)
+  }
+
+  // Interleaving is sequence evidence, not a prose claim. Choose the side
+  // whose first round completes first, then require the alternating chain
+  // through all seven repetitions: control, probe, control, probe (or the
+  // exact reverse). Running every control round before every probe round can
+  // satisfy individual non-overlap inequalities while being a different
+  // experiment, so the cross-repetition edges are part of validation.
+  let unarmedFirst = unarmedRounds[0].end <= armedRounds[0].start
+  let armedFirst = armedRounds[0].end <= unarmedRounds[0].start
+  guard unarmedFirst != armedFirst else { return nil }
+  for index in 0..<Int(probeTrivialOverheadMinimumSamples) {
+    let first = unarmedFirst ? unarmedRounds[index] : armedRounds[index]
+    let second = unarmedFirst ? armedRounds[index] : unarmedRounds[index]
+    guard first.end <= second.start else { return nil }
+    if index + 1 < Int(probeTrivialOverheadMinimumSamples) {
+      let nextFirst = unarmedFirst ? unarmedRounds[index + 1] : armedRounds[index + 1]
+      guard second.end <= nextFirst.start else { return nil }
+    }
+  }
+
+  let unarmedTotals = unarmedRounds.map(\.total)
+  let armedTotals = armedRounds.map(\.total)
   guard unarmedTotals.min() == unarmedBest, armedTotals.min() == armedBest,
     unarmedHit == unarmedBest / probeTrivialOverheadRounds,
     armedHit == armedBest / probeTrivialOverheadRounds

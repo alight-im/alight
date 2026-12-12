@@ -1353,3 +1353,64 @@ import Testing
     #expect(exact)
   }
 }
+
+/// Benchmark: first-fit run selection prunes fully allocated subtrees through
+/// the exact clear-population tree rather than scanning them. With the lower
+/// half of the bitmap claimed, the candidate sits at the midpoint, so a scan
+/// that walked the allocated prefix leaf by leaf would grow with the capacity
+/// ratio between the two shapes; tree pruning keeps the cost at the boundary
+/// path and the first clear subtree instead.
+@Test func fixedSummaryBitsetRunSearchSkipsAllocatedSubtrees() {
+  let clock = ContinuousClock()
+  let probes = 5_000
+  var exact = true
+  func measure(leafCount: Int) -> Duration {
+    var leaves = [UInt64](repeating: 0, count: leafCount)
+    var summary = [UInt64](
+      repeating: 0, count: FixedSummaryBitset.summaryWords(forLeafWords: leafCount))
+    var best: Duration?
+    leaves.withUnsafeMutableBufferPointer { leafBuffer in
+      summary.withUnsafeMutableBufferPointer { summaryBuffer in
+        guard var bits = FixedSummaryBitset(words: leafBuffer, summary: summaryBuffer) else {
+          Issue.record("subtree-pruning benchmark storage was refused")
+          exact = false
+          return
+        }
+        let half = leafCount * 32
+        exact = bits.claimRun(start: 0, length: half) && exact
+        for _ in 0..<5 {
+          var hits = 0
+          let elapsed = clock.measure {
+            for _ in 0..<probes {
+              if bits.firstClearRun(length: 64, alignment: 64) == half { hits += 1 }
+            }
+          }
+          exact = hits == probes && exact
+          best = best.map { min($0, elapsed) } ?? elapsed
+        }
+      }
+    }
+    guard let best else {
+      Issue.record("subtree-pruning benchmark did not run")
+      return .zero
+    }
+    return best
+  }
+
+  var bestSmall: Duration?
+  var bestLarge: Duration?
+  for _ in 0..<5 {
+    let small = measure(leafCount: 64)
+    let large = measure(leafCount: 16_384)
+    bestSmall = bestSmall.map { min($0, small) } ?? small
+    bestLarge = bestLarge.map { min($0, large) } ?? large
+  }
+  let small = bestSmall ?? .zero
+  let large = bestLarge ?? .zero
+  print(
+    "summary run search past a half-allocated prefix: \(probes) probes in \(small) at 64 leaves, \(large) at 16384 leaves")
+  // The allocated prefix is 256 times wider in the large shape, so a leaf-by-
+  // leaf walk of it would cost far more than this bound; pruning pays only
+  // the deeper tree's boundary path.
+  #expect(exact && large < small * 24 + .milliseconds(3))
+}

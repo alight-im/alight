@@ -447,8 +447,10 @@ final class ReclaimScaleBenchmarkTests: XCTestCase {
   /// Publish and release the same compressed frame while a chosen number of
   /// unrelated slots remains active. The timed operation is the public
   /// high-level transfer: copy from compressed storage, encrypt, publish,
-  /// then release the restored owner's reference.
-  private func measureSwapPublication(activePopulation: Int) -> Double {
+  /// then release the restored owner's reference. `staged` selects the
+  /// backing-specific durable-commit form rather than the fixed memory image,
+  /// so both publication shapes carry the same scale evidence.
+  private func measureSwapPublication(activePopulation: Int, staged: Bool = false) -> Double {
     var compressedBacking = [UInt8](repeating: 0, count: 4096)
     var compressedSlots = [CompressedSlot](repeating: CompressedSlot(), count: 4)
     var result = Double.infinity
@@ -503,6 +505,7 @@ final class ReclaimScaleBenchmarkTests: XCTestCase {
               }
               var image = [UInt8](
                 repeating: 0, count: Int(geometry.byteCount()))
+              var staging = [UInt8](repeating: 0, count: 4096)
               var best = UInt64.max
               let rounds = 200
               for _ in 0..<10 {
@@ -511,14 +514,37 @@ final class ReclaimScaleBenchmarkTests: XCTestCase {
                 scratch.withUnsafeMutableBufferPointer { scratchBuffer in
                   image.withUnsafeMutableBufferPointer { imageBuffer in
                     for _ in 0..<rounds {
-                      let outcome = publishCompressedPageToSwap(
-                        segment: segment, page: compressed, logicalBytes: 4096,
-                        tagged: false, ledger: &ledger, key: key,
-                        scratch: scratchBuffer,
-                        swapOutput: { slot in
-                          swapSlotWriteWindow(
-                            backing: imageBuffer, geometry: geometry, slot: UInt64(slot))
-                        }, nonceScratch: nonce)
+                      let outcome: SwapPublicationOutcome
+                      if staged {
+                        outcome = staging.withUnsafeMutableBufferPointer { stagingBuffer in
+                          publishCompressedPageToStagedSwap(
+                            segment: segment, page: compressed, logicalBytes: 4096,
+                            tagged: false, ledger: &ledger, key: key,
+                            nonceScratch: nonce, staging: stagingBuffer,
+                            commit: { publication, ciphertext in
+                              guard let window = swapSlotWriteWindow(
+                                backing: imageBuffer, geometry: geometry,
+                                slot: UInt64(publication.slot)),
+                                ciphertext.count <= window.count,
+                                let target = window.baseAddress,
+                                let source = ciphertext.baseAddress
+                              else { return false }
+                              UnsafeMutableRawPointer(target).copyMemory(
+                                from: source, byteCount: ciphertext.count)
+                              return true
+                            },
+                            scratch: scratchBuffer)
+                        }
+                      } else {
+                        outcome = publishCompressedPageToSwap(
+                          segment: segment, page: compressed, logicalBytes: 4096,
+                          tagged: false, ledger: &ledger, key: key,
+                          scratch: scratchBuffer,
+                          swapOutput: { slot in
+                            swapSlotWriteWindow(
+                              backing: imageBuffer, geometry: geometry, slot: UInt64(slot))
+                          }, nonceScratch: nonce)
+                      }
                       guard case .published(let publication) = outcome,
                         releaseSwapSlotAfterRestore(
                           ledger: &ledger, slot: publication.slot)
@@ -549,6 +575,16 @@ final class ReclaimScaleBenchmarkTests: XCTestCase {
     let large = measureSwapPublication(activePopulation: 4096)
     print(
       "swap publication+release: \(small) ns beside 16 active slots, "
+        + "\(large) ns beside 4096")
+    XCTAssertLessThan(large, small * 6)
+  }
+
+  func testStagedSwapPublicationCostDoesNotGrowWithUnrelatedActiveSlots() {
+    _ = measureSwapPublication(activePopulation: 16, staged: true)
+    let small = measureSwapPublication(activePopulation: 16, staged: true)
+    let large = measureSwapPublication(activePopulation: 4096, staged: true)
+    print(
+      "staged swap publication+release: \(small) ns beside 16 active slots, "
         + "\(large) ns beside 4096")
     XCTAssertLessThan(large, small * 6)
   }

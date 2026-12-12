@@ -702,15 +702,62 @@ private func kitMethodInputs(battery: Bool = false) -> [PerformanceMethodInput] 
       key: key) == .methodFailure)
 }
 
+private func probeInterleavingClocks(
+  unarmed: [UInt64], armed: [UInt64], armedFirst: Bool = false
+) -> (
+  unarmedStarts: [UInt64], unarmedEnds: [UInt64], armedStarts: [UInt64], armedEnds: [UInt64]
+) {
+  var unarmedStarts: [UInt64] = []
+  var unarmedEnds: [UInt64] = []
+  var armedStarts: [UInt64] = []
+  var armedEnds: [UInt64] = []
+  var clock: UInt64 = 1_000_000
+  for index in unarmed.indices {
+    if armedFirst {
+      let armedStart = clock
+      let armedEnd = armedStart + armed[index]
+      let unarmedStart = armedEnd + 97
+      let unarmedEnd = unarmedStart + unarmed[index]
+      clock = unarmedEnd + 97
+      armedStarts.append(armedStart)
+      armedEnds.append(armedEnd)
+      unarmedStarts.append(unarmedStart)
+      unarmedEnds.append(unarmedEnd)
+    } else {
+      let unarmedStart = clock
+      let unarmedEnd = unarmedStart + unarmed[index]
+      let armedStart = unarmedEnd + 97
+      let armedEnd = armedStart + armed[index]
+      clock = armedEnd + 97
+      unarmedStarts.append(unarmedStart)
+      unarmedEnds.append(unarmedEnd)
+      armedStarts.append(armedStart)
+      armedEnds.append(armedEnd)
+    }
+  }
+  return (unarmedStarts, unarmedEnds, armedStarts, armedEnds)
+}
+
+private func probeRawInput(
+  cost: UInt64 = 12, unarmed: [UInt64], armed: [UInt64], armedFirst: Bool = false
+) -> ProbeTrivialRawInput {
+  let clocks = probeInterleavingClocks(unarmed: unarmed, armed: armed, armedFirst: armedFirst)
+  return ProbeTrivialRawInput(
+    verifiedWorstCaseInstructions: cost,
+    unarmedRoundTotalsNanoseconds: unarmed,
+    armedRoundTotalsNanoseconds: armed,
+    unarmedRoundStartsNanoseconds: clocks.unarmedStarts,
+    unarmedRoundEndsNanoseconds: clocks.unarmedEnds,
+    armedRoundStartsNanoseconds: clocks.armedStarts,
+    armedRoundEndsNanoseconds: clocks.armedEnds)
+}
+
 @Test func probeTrivialRawArtifactDerivesAndRoundTripsTheSealedRepetitionEvidence() throws {
   let unarmed = (0..<7).map { UInt64(4_096_000 + $0 * 4096) }
   let armed = unarmed.map { $0 + 40 * probeTrivialOverheadRounds }
   let artifact = try #require(
     ReferenceEvidenceKit.probeTrivialRawArtifact(
-      input: ProbeTrivialRawInput(
-        verifiedWorstCaseInstructions: 12,
-        unarmedRoundTotalsNanoseconds: unarmed,
-        armedRoundTotalsNanoseconds: armed)))
+      input: probeRawInput(unarmed: unarmed, armed: armed)))
   #expect(artifact.overheadMeasurement == "40")
   #expect(probeTrivialRawEvidence(rawText: artifact.text)?.overheadNanoseconds == 40)
   #expect(
@@ -719,45 +766,124 @@ private func kitMethodInputs(battery: Bool = false) -> [PerformanceMethodInput] 
   #expect(probeTrivialRawEvidence(rawText: artifact.text)?.verifiedWorstCaseInstructions == 12)
   #expect(artifact.text.contains("unarmed-repetition-7-total-nanoseconds"))
   #expect(artifact.text.contains("armed-repetition-7-total-nanoseconds"))
+  #expect(artifact.text.contains("unarmed-repetition-1-start-nanoseconds"))
+  #expect(artifact.text.contains("armed-repetition-7-end-nanoseconds"))
+
+  // Figure-shaped rows are machine evidence even when their delimiter or
+  // index is malformed. They cannot be hidden as prose beside an otherwise
+  // valid capture: a repeated name without a value, a tab-delimited shape row
+  // or an out-of-range repetition row all contradict the sealed experiment.
+  for malformedRow in [
+    "rounds",
+    "rounds\t4096",
+    "unarmed-repetition-1-start-nanoseconds",
+    "unarmed-repetition-8-start-nanoseconds 123",
+    "unarmed-repetition-x-end-nanoseconds 123",
+  ] {
+    #expect(probeTrivialRawEvidence(rawText: artifact.text + malformedRow + "\n") == nil)
+  }
+  // Every figure is a singleton fact. A second copy, even byte-identical, is
+  // a contradictory transcription rather than redundant evidence.
+  #expect(
+    probeTrivialRawEvidence(
+      rawText: artifact.text.replacingOccurrences(
+        of: "rounds 4096\n", with: "rounds 4096\nrounds 4096\n")) == nil)
+
+  // Armed-first alternation is the same interleaved experiment. The clock
+  // rows, not adapter prose, determine which of the two valid orders was run.
+  let reversed = try #require(
+    ReferenceEvidenceKit.probeTrivialRawArtifact(
+      input: probeRawInput(unarmed: unarmed, armed: armed, armedFirst: true)))
+  #expect(probeTrivialRawEvidence(rawText: reversed.text) != nil)
 
   let fractionalArmed = unarmed.map { $0 + 40 * probeTrivialOverheadRounds + 1 }
   let fractional = try #require(
     ReferenceEvidenceKit.probeTrivialRawArtifact(
-      input: ProbeTrivialRawInput(
-        verifiedWorstCaseInstructions: 12,
-        unarmedRoundTotalsNanoseconds: unarmed,
-        armedRoundTotalsNanoseconds: fractionalArmed)))
+      input: probeRawInput(unarmed: unarmed, armed: fractionalArmed)))
   #expect(fractional.overheadMeasurement == "40.000244140625")
   #expect(probeTrivialRawEvidence(rawText: fractional.text)?.overheadNanoseconds == 40)
 
   let subnanosecondArmed = unarmed.map { $0 + 1 }
   let subnanosecond = try #require(
     ReferenceEvidenceKit.probeTrivialRawArtifact(
-      input: ProbeTrivialRawInput(
-        verifiedWorstCaseInstructions: 12,
-        unarmedRoundTotalsNanoseconds: unarmed,
-        armedRoundTotalsNanoseconds: subnanosecondArmed)))
+      input: probeRawInput(unarmed: unarmed, armed: subnanosecondArmed)))
   #expect(subnanosecond.overheadMeasurement == "0.000244140625")
   #expect(probeTrivialRawEvidence(rawText: subnanosecond.text)?.overheadNanoseconds == 0)
 
   #expect(
     ReferenceEvidenceKit.probeTrivialRawArtifact(
-      input: ProbeTrivialRawInput(
-        verifiedWorstCaseInstructions: 12,
-        unarmedRoundTotalsNanoseconds: Array(unarmed.dropLast()),
-        armedRoundTotalsNanoseconds: armed)) == nil)
+      input: probeRawInput(
+        unarmed: Array(unarmed.dropLast()), armed: armed)) == nil)
   #expect(
     ReferenceEvidenceKit.probeTrivialRawArtifact(
-      input: ProbeTrivialRawInput(
-        verifiedWorstCaseInstructions: 0,
-        unarmedRoundTotalsNanoseconds: unarmed,
-        armedRoundTotalsNanoseconds: armed)) == nil)
+      input: probeRawInput(cost: 0, unarmed: unarmed, armed: armed)) == nil)
   #expect(
     ReferenceEvidenceKit.probeTrivialRawArtifact(
-      input: ProbeTrivialRawInput(
-        verifiedWorstCaseInstructions: 12,
-        unarmedRoundTotalsNanoseconds: unarmed,
-        armedRoundTotalsNanoseconds: unarmed)) == nil)
+      input: probeRawInput(unarmed: unarmed, armed: unarmed)) == nil)
+
+  // A timestamp row is evidence only when its exact subtraction is the round
+  // total. Dropping one nanosecond from the clock interval falsifies that
+  // arithmetic even when every total row is otherwise internally consistent.
+  var inconsistent = probeRawInput(unarmed: unarmed, armed: armed)
+  inconsistent = ProbeTrivialRawInput(
+    verifiedWorstCaseInstructions: 12,
+    unarmedRoundTotalsNanoseconds: unarmed,
+    armedRoundTotalsNanoseconds: armed,
+    unarmedRoundStartsNanoseconds: inconsistent.unarmedRoundStartsNanoseconds,
+    unarmedRoundEndsNanoseconds: inconsistent.unarmedRoundEndsNanoseconds.enumerated().map {
+      $0.offset == 0 ? $0.element - 1 : $0.element
+    },
+    armedRoundStartsNanoseconds: inconsistent.armedRoundStartsNanoseconds,
+    armedRoundEndsNanoseconds: inconsistent.armedRoundEndsNanoseconds)
+  #expect(ReferenceEvidenceKit.probeTrivialRawArtifact(input: inconsistent) == nil)
+
+  // Rounds whose clock intervals overlap are not alternating measurements.
+  // Move the first armed start inside the first unarmed round while leaving
+  // every interval's subtraction exact.
+  let interleavedClocks = probeInterleavingClocks(unarmed: unarmed, armed: armed)
+  var overlappingArmedStarts = interleavedClocks.armedStarts
+  overlappingArmedStarts[0] = interleavedClocks.unarmedStarts[0] + 1
+  let overlapping = ProbeTrivialRawInput(
+    verifiedWorstCaseInstructions: 12,
+    unarmedRoundTotalsNanoseconds: unarmed,
+    armedRoundTotalsNanoseconds: armed,
+    unarmedRoundStartsNanoseconds: interleavedClocks.unarmedStarts,
+    unarmedRoundEndsNanoseconds: interleavedClocks.unarmedEnds,
+    armedRoundStartsNanoseconds: overlappingArmedStarts,
+    armedRoundEndsNanoseconds: overlappingArmedStarts.enumerated().map {
+      $0.element + armed[$0.offset]
+    })
+  #expect(ReferenceEvidenceKit.probeTrivialRawArtifact(input: overlapping) == nil)
+
+  // Seven control rounds followed by seven probe rounds is a batch experiment,
+  // not interleaving, even though each indexed pair does not overlap. The
+  // cross-repetition clock chain rejects it.
+  var clock: UInt64 = 1_000_000
+  var batchUnarmedStarts: [UInt64] = []
+  var batchUnarmedEnds: [UInt64] = []
+  var batchArmedStarts: [UInt64] = []
+  var batchArmedEnds: [UInt64] = []
+  for total in unarmed {
+    batchUnarmedStarts.append(clock)
+    clock += total
+    batchUnarmedEnds.append(clock)
+    clock += 97
+  }
+  for total in armed {
+    batchArmedStarts.append(clock)
+    clock += total
+    batchArmedEnds.append(clock)
+    clock += 97
+  }
+  let batched = ProbeTrivialRawInput(
+    verifiedWorstCaseInstructions: 12,
+    unarmedRoundTotalsNanoseconds: unarmed,
+    armedRoundTotalsNanoseconds: armed,
+    unarmedRoundStartsNanoseconds: batchUnarmedStarts,
+    unarmedRoundEndsNanoseconds: batchUnarmedEnds,
+    armedRoundStartsNanoseconds: batchArmedStarts,
+    armedRoundEndsNanoseconds: batchArmedEnds)
+  #expect(ReferenceEvidenceKit.probeTrivialRawArtifact(input: batched) == nil)
 }
 
 @Test func performanceCapturePairPreflightRequiresAnExactDecimalMeasurementAndRawSuffix() throws {

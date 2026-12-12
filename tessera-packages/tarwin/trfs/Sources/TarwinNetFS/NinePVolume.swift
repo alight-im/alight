@@ -664,6 +664,17 @@ public final class NinePVolume: WritableVolume {
       guard !newName.isEmpty, newName.count <= FsEntry.maximumNameBytes, !newName.contains(0),
         !newName.contains(0x2f), newName != [46], newName != [46, 46]
       else { throw FsFailure(.invalid) }
+      let exactSameLink = parent == destination && name == newName
+      if exactSameLink {
+        // Renaming one exact link onto itself is already in its only final
+        // state. That no-op needs no rename operation the dialect may lack,
+        // but it is not proof that the destination was absent for no-replace:
+        // the occupied destination still makes that mode fail. Prove the
+        // source exists before answering either way.
+        _ = try lookup(parent: parent, name: name)
+        guard mode != .noReplace else { throw FsFailure(.exists) }
+        return
+      }
       if mode == .exchange { throw FsFailure(.unsupported) }
       if client.dialect == .linux, mode == .noReplace {
         // 9P2000.L renameat has no noreplace flag. A lookup precheck would
@@ -671,13 +682,6 @@ public final class NinePVolume: WritableVolume {
         throw FsFailure(.unsupported)
       }
       let id = try lookup(parent: parent, name: name)
-      if parent == destination, name == newName {
-        // Renaming one exact link onto itself is already in its only final
-        // state. That no-op is not proof that the destination was absent for
-        // no-replace: the occupied destination still makes that mode fail.
-        guard mode != .noReplace else { throw FsFailure(.exists) }
-        return
-      }
       let sourceIsDirectory = try node(id).qid.type & 0x80 != 0
       var displaced: UInt64?
       var destinationExists = false

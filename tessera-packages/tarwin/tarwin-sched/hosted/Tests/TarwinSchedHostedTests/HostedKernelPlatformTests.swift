@@ -736,6 +736,95 @@ final class HostedKernelPlatformTests: XCTestCase {
     }
   }
 
+  /// A migration performed by the source owner retires the comparator belief
+  /// for the deadline that just left its queue before returning. The hosted
+  /// adapter routes the executing CPU's own architectural timer into the
+  /// source-owner system-clock form, while the destination remains foreign
+  /// hardware and receives only exact kick evidence.
+  func testHostedSleepTimerMigrationOnSourceOwnerRepairsWithinTheOperation() throws {
+    let fixture = HostedKernelPlatformOwner.fixture
+    let machine = fixture.machine
+    let clock = fixture.clockStorage.pointee
+    var sourceSlots = Array(repeating: TimerSlot(), count: 2)
+    var destinationSlots = Array(repeating: TimerSlot(), count: 2)
+    try sourceSlots.withUnsafeMutableBufferPointer { sourceStorage in
+      try destinationSlots.withUnsafeMutableBufferPointer { destinationStorage in
+        guard var source = unsafe OneShotTimers(
+          storage: sourceStorage, identity: 1, domain: .monotonic, wakesSystem: false),
+          var destination = unsafe OneShotTimers(
+            storage: destinationStorage, identity: 2, domain: .monotonic, wakesSystem: false)
+        else {
+          XCTFail("exact scheduler queue construction refused")
+          return
+        }
+        let sourceLane = try XCTUnwrap(fixture.timerLanes.lane(on: 0))
+        let destinationLane = try XCTUnwrap(fixture.timerLanes.lane(on: 1))
+        let now = try XCTUnwrap(clock.read(counter: machine.counter()))
+        let remainingDeadline = now.monotonic + 400_000
+        var programmedWake: KernelSchedulerWakeResult?
+        var expectedComparator: UInt64?
+        try XCTUnwrap(machine.run(cpu: 0) {
+          programmedWake = HostedTestPlatform.programWake(
+            on: 0, schedulerWake: KernelSchedulerWakeSources(
+              execution: .atMonotonic(remainingDeadline), sleepTimers: .none), at: now)
+          expectedComparator = sourceLane.pointee.programmedComparator
+          sourceLane.pointee.noteComparatorHardwareLost()
+        })
+        guard case .programmed = try XCTUnwrap(programmedWake) else {
+          XCTFail("the source execution wake must reach its deep lane")
+          return
+        }
+        let sourceComparator = try XCTUnwrap(expectedComparator)
+        XCTAssertNil(sourceLane.pointee.programmedComparator)
+
+        let key = try XCTUnwrap(source.arm(
+          deadline: now.monotonic + 100_000, at: now, tolerance: .strict, cookie: 80))
+        let entries = UnsafeMutableBufferPointer<DeepTimerMigrationEntry>.allocate(capacity: 1)
+        let uninitializedKey = DeepTimerKey(domain: .monotonic, timer: key)
+        entries.initialize(repeating: DeepTimerMigrationEntry(
+          domain: .monotonic, cookie: 0,
+          source: uninitializedKey, destination: uninitializedKey))
+        defer {
+          entries.deinitialize()
+          entries.deallocate()
+        }
+
+        let destinationProgramBefore = destinationLane.pointee.programmedComparator
+        var remote: DeepSystemClockMigrationRemote?
+        try XCTUnwrap(machine.run(cpu: 0) {
+          remote = HostedTestPlatform.migrateSleepTimerQueueBatch(
+            from: 0, to: 1, sourceQueue: &source, destinationQueue: &destination,
+            clock: clock, counter: machine.counter(), output: entries)
+        })
+        let ownerRemote = try XCTUnwrap(remote)
+        XCTAssertEqual(
+          ownerRemote.batch, DeepTimerMigrationBatch(moved: 1, remaining: 0, refused: false))
+        XCTAssertEqual(source.count, 0)
+        XCTAssertEqual(destination.count, 1)
+        XCTAssertEqual(entries[0].cookie, 80)
+        XCTAssertEqual(sourceLane.pointee.programmedComparator, sourceComparator)
+        XCTAssertEqual(destinationLane.pointee.programmedComparator, destinationProgramBefore)
+        XCTAssertEqual(ownerRemote.sourceNeed?.action, DeepRemoteComparatorAction.none)
+        XCTAssertEqual(ownerRemote.sourceNeed?.requiresKick, false)
+        XCTAssertNotNil(ownerRemote.destinationNeed)
+
+        let migratedKey = entries[0].destination.timer
+        try XCTUnwrap(machine.run(cpu: 1) {
+          let cleanup = HostedTestPlatform.cancelSleepTimerAndRemoteNeed(
+            on: 1, queue: &destination, migratedKey,
+            clock: clock, counter: machine.counter())
+          XCTAssertEqual(cleanup?.mutation, true)
+        })
+        try XCTUnwrap(machine.run(cpu: 0) {
+          _ = HostedTestPlatform.programWake(
+            on: 0, schedulerWake: KernelSchedulerWakeSources(
+              execution: .none, sleepTimers: .none), at: now)
+        })
+        XCTAssertEqual(destination.count, 0)
+      }
+    }
+  }
+
   /// A migration performed by neither owner keeps the foreign-evidence form:
   /// the destination lane's projection is center state before return, but no
   /// comparator is written by the migrating CPU and the destination evidence

@@ -559,7 +559,9 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
   /// Move the name `name` of `parent` to `newName` of `destination` in the
   /// `mode` of Appendix A.5 (decision ST-083): the server enforces the mode
   /// atomically and answers unsupported for one its backing file system
-  /// cannot perform.
+  /// cannot perform. One exact link renamed onto itself is already in its
+  /// final state, so replace and exchange succeed without a backing rename
+  /// operation while no-replace answers exists.
   // Invariant: shares are distinct and pinned for one request; copies are bounded and revocation is terminal.
   public mutating func rename(
     from parent: UInt64, name: UnsafeRawBufferPointer, to destination: UInt64,

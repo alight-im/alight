@@ -1365,10 +1365,13 @@ public enum HostedKernelSchedulerPlatform<Owner: HostedKernelSchedulerOwner>: Ke
   /// Migrate exact sleep-timer ownership through the typed system-clock
   /// adapter when both processors have deadline-center lanes. The adapter
   /// validates both live key/queue identity pairs before export and publishes
-  /// both exact queue projections before returning owner-kick evidence. The
-  /// scheduler's own execution sources are deliberately not part of the plan:
-  /// they carry no sleep evidence in the split composition. Without lanes the
-  /// direct-comparator transfer remains exactly the same queue operation.
+  /// both exact queue projections before returning owner-kick evidence. When
+  /// the executing hosted CPU owns either lane, the same operation also
+  /// repairs that owner's comparator; foreign execution never writes owner
+  /// hardware. The scheduler's own execution sources are deliberately not
+  /// part of the plan: they carry no sleep evidence in the split composition.
+  /// Without lanes the direct-comparator transfer remains exactly the same
+  /// queue operation.
   public static func migrateSleepTimerQueueBatch(
     from sourceCPU: Int, to destinationCPU: Int,
     sourceQueue: inout OneShotTimers, destinationQueue: inout OneShotTimers,

@@ -1299,3 +1299,66 @@ private func referenceFirstClearRun(
     "atomic summary bitset: \(probes) full first-fit refusals in \(small) at 64 bits, \(large) at 4194304 bits")
   #expect(large < small * 30 + .milliseconds(15))
 }
+
+/// Benchmark: first-fit claiming prunes quiescent fully allocated subtrees
+/// through the clear-population tree rather than scanning their leaf words.
+/// With the lower half of the bitmap claimed, the successful candidate sits
+/// at the midpoint, so a scan that walked the allocated prefix leaf by leaf
+/// would grow with the capacity ratio between the two shapes; pruning keeps
+/// the claim-and-release round trip at the boundary path and the first clear
+/// subtree instead.
+@Test func atomicSummaryBitsetFirstFitClaimSkipsAllocatedSubtrees() {
+  let clock = ContinuousClock()
+  let probes = 2_000
+  func measure(bitCount: Int) -> Duration {
+    guard let allocation = allocateAtomicSummaryBitsetWords(bitCount: bitCount),
+      let bits = KernelAtomicSummaryBitset(
+        words: allocation.leafWords, summary: allocation.summaryWords, bitCount: bitCount)
+    else {
+      Issue.record("atomic summary bitset subtree-pruning benchmark storage was refused")
+      return .zero
+    }
+    defer { deallocateAtomicSummaryBitsetWords(allocation) }
+    let half = bitCount / 2
+    // The noncopyable bitset cannot pass through the expectation macro's
+    // copyable function-call surface, so the setup claim is checked as a
+    // plain boolean.
+    let prefixClaimed = bits.claimRun(start: 0, length: half)
+    #expect(prefixClaimed)
+    var exact = true
+    var best: Duration?
+    for _ in 0..<5 {
+      let elapsed = clock.measure {
+        for _ in 0..<probes {
+          if bits.claimFirstClearRun(length: 64, alignment: 64) == half {
+            exact = bits.clearRunRelease(start: half, length: 64) && exact
+          } else {
+            exact = false
+          }
+        }
+      }
+      best = best.map { min($0, elapsed) } ?? elapsed
+    }
+    #expect(exact)
+    return best ?? .zero
+  }
+
+  // Interleave extents for the same reason as the refusal benchmark: host
+  // processor pressure must not be attributed only to the wide measurement.
+  var bestSmall: Duration?
+  var bestLarge: Duration?
+  for _ in 0..<5 {
+    let smallElapsed = measure(bitCount: 4_096)
+    let largeElapsed = measure(bitCount: 1 << 22)
+    bestSmall = bestSmall.map { min($0, smallElapsed) } ?? smallElapsed
+    bestLarge = bestLarge.map { min($0, largeElapsed) } ?? largeElapsed
+  }
+  let small = bestSmall ?? .zero
+  let large = bestLarge ?? .zero
+  print(
+    "atomic summary bitset: \(probes) first-fit claims past a half-allocated prefix in \(small) at 4096 bits, \(large) at 4194304 bits")
+  // The allocated prefix is 1,024 times wider in the large shape, so a leaf-
+  // by-leaf walk of it would cost far more than this bound; pruning pays only
+  // the deeper tree's boundary path.
+  #expect(large < small * 24 + .milliseconds(10))
+}

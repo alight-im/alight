@@ -18,6 +18,13 @@ public typealias ItsCommand = InlineArray<4, UInt64>
 public struct GICv4Capabilities: Equatable {
   public let vpeBits: UInt8
   public let directSGI: Bool
+  /// Whether direct configuration-cache invalidation through
+  /// GICR_INVLPIR/GICR_INVALLR is available for virtual LPIs. DirectLPIS is
+  /// one reporting form; RVPEID is another, and this composition already
+  /// requires RVPEID before it offers v4.1 direct injection. GICR_CTLR.IR is
+  /// deliberately not accepted as evidence here: it describes only the
+  /// physical-LPI subset of direct invalidation.
+  public let directLpiInvalidation: Bool
 
   /// `itsTyper` is GITS_TYPER, `redistributorTyper` the AND-reduction of the
   /// relevant bits over every GICR_TYPER, `vpeBits` the implemented vPE
@@ -39,6 +46,8 @@ public struct GICv4Capabilities: Equatable {
     }
     self.vpeBits = vpeBits
     directSGI = redistributorTyper & (1 << 26) != 0  // VSGI
+    // DirectLPIS or RVPEID.
+    directLpiInvalidation = redistributorTyper & ((1 << 3) | (1 << 7)) != 0
   }
 
   public var vpeLimit: UInt32 { UInt32(1) << UInt32(vpeBits) }
@@ -149,6 +158,19 @@ public enum GICv4Command {
     return c
   }
 
+  /// Invalidate the physical route of one assigned-device event. GICv4.1
+  /// has no separate VINV opcode: the physical operation is the architectural
+  /// INV command for the physical (device, event), with completion ordered
+  /// against the target vPE by the VSYNC the coordinator appends. Device and
+  /// event width validation remains machine assignment evidence rather than
+  /// something this fixed packet encoder can infer.
+  public static func invalidateInterrupt(device: UInt32, event: UInt32) -> ItsCommand {
+    var c = command(0x0c)
+    c[0] |= UInt64(device) << 32
+    c[1] = UInt64(event)
+    return c
+  }
+
   /// Remove a (device, event) mapping and its pending state.
   public static func discard(device: UInt32, event: UInt32) -> ItsCommand {
     var c = command(0x0f)
@@ -191,6 +213,14 @@ public enum GICv4Command {
   public static func invalidateRegister(vpe: UInt16, intid: UInt32) -> UInt64? {
     guard validLpi(intid) else { return nil }
     return 1 << 63 | UInt64(vpe) << 32 | UInt64(intid)
+  }
+
+  /// GICR_INVALLR value reloading every cached vLPI configuration of one
+  /// vPE. The register form is the redistributor-scoped counterpart of the
+  /// VINVALL ITS command: V selects virtual invalidation and bits [47:32]
+  /// carry the vPE identifier, with no interrupt operand in bits [31:0].
+  public static func invalidateAllRegister(vpe: UInt16) -> UInt64 {
+    1 << 63 | UInt64(vpe) << 32
   }
 }
 

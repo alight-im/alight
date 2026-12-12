@@ -43,11 +43,23 @@ public struct VGicv3LpiConfigurationByte: Equatable, Sendable {
   public let priority: UInt8
 
   /// Decode one byte. Every byte value has an architectural meaning, so
-  /// decoding cannot fail; bit one is not part of either field and never
-  /// changes the interrupt's behavior.
+  /// decoding cannot fail. Bit one is not decoded as a separate virtual
+  /// delivery field and does not change this model's group behavior: LPI
+  /// delivery is non-secure Group 1 while enable and priority remain the
+  /// per-interrupt configuration consequences.
   public init(_ byte: UInt8) {
     enabled = byte & 1 != 0
     priority = byte & 0xfc
+  }
+
+  /// The byte a direct-injection machine publishes into a physical vPE
+  /// configuration table. Bit one is the architectural non-secure Group 1
+  /// property and is forced on rather than copied from the guest byte: the
+  /// virtual model delivers every LPI as non-secure Group 1, so allowing a
+  /// stale or guest-written zero there would make hardware inject through a
+  /// group the virtual architecture did not use.
+  public var physicalValue: UInt8 {
+    priority | 0x02 | (enabled ? 1 : 0)
   }
 }
 

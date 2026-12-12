@@ -10,17 +10,21 @@ import TarwinDeviceKit
 /// necessary.
 final class LinesTests: XCTestCase {
   private func make() throws -> (PCA9555Lines, SimulatedPCA9555) {
-    let chip = SimulatedPCA9555()
-    let lines = try PCA9555Lines(device: chip, interrupts: true)
+    // The generic interrupt machine is independent of the input pull
+    // evidence; the floating sixteen-line geometry gives every test a
+    // board-controlled low start rather than the PCA9555's power-on high.
+    let chip = SimulatedPCA9555(variant: .sixteenFloating)
+    let lines = try PCA9555Lines(device: chip, interrupts: true, variant: .sixteenFloating)
     return (lines, chip)
   }
 
   func testStartsAsFirmwareLeftIt() throws {
     let chip = SimulatedPCA9555()
     var lines = try PCA9555Lines(device: chip, interrupts: true)
-    // Power-on: everything an input, reading low.
+    // Power-on: everything an input, the PCA9555's fixed weak pull-ups
+    // reading high where the board does not drive.
     for line in 0..<16 {
-      XCTAssertEqual(try lines.level(line: line), false)
+      XCTAssertEqual(try lines.level(line: line), true)
     }
     XCTAssertTrue(chip.findings.isEmpty)
   }
@@ -264,6 +268,31 @@ final class LinesTests: XCTestCase {
     var (lines, chip) = try make()
     chip.losePower()
     XCTAssertThrowsError(try lines.drive(line: 0, high: true))
+  }
+
+  // MARK: Contention evidence
+
+  func testOutputDrivenFromBothSidesIsAFindingOncePerFight() throws {
+    var (lines, chip) = try make()
+    try lines.configure(line: 3, .output(high: true))
+    chip.driveBoard(line: 3, high: false)
+    XCTAssertEqual(chip.findings, ["line 3 driven from both sides"])
+    // The continuing fight is one finding, not one for everything the
+    // driver does while it holds.
+    try lines.drive(line: 3, high: true)
+    XCTAssertEqual(chip.findings.count, 1)
+    // When the fight ends and starts again it is new evidence.
+    chip.driveBoard(line: 3, high: false, driving: false)
+    chip.driveBoard(line: 3, high: false)
+    XCTAssertEqual(chip.findings.count, 2)
+  }
+
+  func testOutputLowFightingBoardHighIsAFindingWhenTheWriteArrives() throws {
+    var (lines, chip) = try make()
+    chip.driveBoard(line: 3, high: true)
+    XCTAssertTrue(chip.findings.isEmpty)  // the pin is still an input
+    try lines.configure(line: 3, .output(high: false))
+    XCTAssertEqual(chip.findings, ["line 3 driven from both sides"])
   }
 
   // MARK: Cost

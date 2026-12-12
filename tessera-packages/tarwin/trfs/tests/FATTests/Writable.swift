@@ -185,9 +185,13 @@ final class WritableFatTests: XCTestCase {
     XCTAssertEqual(
       m.rename(root, "second.txt", root, "second.txt", mode: .noReplace), .status(.exists))
     XCTAssertNil(m.rename(root, "second.txt", root, "second.txt", mode: .replace))
-    // Exchange is unsupported, never emulated.
+    // Exchange of one exact link with itself is already complete and needs
+    // no format operation; exchanging distinct names remains unsupported,
+    // never emulated.
+    XCTAssertNil(m.rename(root, "second.txt", root, "second.txt", mode: .exchange))
+    _ = try m.make(root, "third.txt").get()
     XCTAssertEqual(
-      m.rename(root, "second.txt", root, "second.txt", mode: .exchange), .status(.unsupported))
+      m.rename(root, "second.txt", root, "third.txt", mode: .exchange), .status(.unsupported))
     XCTAssertNil(m.volume.sync(root))
     XCTAssertEqual(try tools.run("fsck.fat", ["-n", image]).0, 0)
   }

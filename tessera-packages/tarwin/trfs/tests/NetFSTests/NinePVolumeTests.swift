@@ -547,8 +547,10 @@ final class NinePVolumeTests: XCTestCase {
   }
 
   /// The exact same directory entry is already in its final state for
-  /// replace, while no-replace still fails because its destination exists.
-  /// The answer comes after proving the source exists, never before it.
+  /// replace and exchange, while no-replace still fails because its
+  /// destination exists. The answer comes after proving the source exists,
+  /// never before it. Exchange support of the dialect is irrelevant because
+  /// no entry has to change.
   func testBaseRenameExactSameLink() throws {
     let (volume, _) = try volume()
     let file = try volume.create(parent: volume.root, name: Array("file".utf8), directory: false)
@@ -556,6 +558,9 @@ final class NinePVolumeTests: XCTestCase {
     try volume.rename(
       parent: volume.root, name: Array("file".utf8), to: volume.root,
       newName: Array("file".utf8), mode: .replace)
+    try volume.rename(
+      parent: volume.root, name: Array("file".utf8), to: volume.root,
+      newName: Array("file".utf8), mode: .exchange)
     XCTAssertEqual(try volume.lookup(parent: volume.root, name: Array("file".utf8)), file)
     XCTAssertThrowsError(
       try volume.rename(
@@ -571,6 +576,40 @@ final class NinePVolumeTests: XCTestCase {
     ) {
       XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .notFound)
     }
+  }
+
+  /// 9P2000.L has neither exchange nor atomic no-replace, but an exact
+  /// same-link rename needs neither operation: replace and exchange are
+  /// already complete, no-replace is occupied, and no renameat frame is sent.
+  func testLinuxRenameExactSameLinkDoesNotRequireUnsupportedModes() throws {
+    let (volume, transport) = try volume(linux: true)
+    let file = try volume.create(parent: volume.root, name: Array("file".utf8), directory: false)
+    let renameat = transport.renameatSeen
+
+    try volume.rename(
+      parent: volume.root, name: Array("file".utf8), to: volume.root,
+      newName: Array("file".utf8), mode: .replace)
+    try volume.rename(
+      parent: volume.root, name: Array("file".utf8), to: volume.root,
+      newName: Array("file".utf8), mode: .exchange)
+    XCTAssertThrowsError(
+      try volume.rename(
+        parent: volume.root, name: Array("file".utf8), to: volume.root,
+        newName: Array("file".utf8), mode: .noReplace)
+    ) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .exists)
+    }
+    XCTAssertEqual(transport.renameatSeen, renameat)
+    XCTAssertEqual(try volume.lookup(parent: volume.root, name: Array("file".utf8)), file)
+
+    XCTAssertThrowsError(
+      try volume.rename(
+        parent: volume.root, name: Array("file".utf8), to: volume.root,
+        newName: Array("other".utf8), mode: .noReplace)
+    ) {
+      XCTAssertEqual(($0 as? TarwinReadOnlyFS.FsFailure)?.status, .unsupported)
+    }
+    XCTAssertEqual(transport.renameatSeen, renameat)
   }
 
   /// A base-9P directory record contains a qid but no fid. Enumeration must

@@ -311,6 +311,55 @@ private func enable(
   #expect(table.highestPending(cpu: 0, priorityMask: 0xff, runningPriority: 0xff)?.intid == 8300)
 }
 
+@Test func itsCommandQueueInvHonorsTheDirectInjectionCompletionBoundary() throws {
+  var (table, queue, memory, lpiConfiguration) = queueFixture()
+  let base = UInt64(0x4_0000)
+  memory.commands[base] = mapd(3, eventBitsMinusOne: 2)
+  memory.commands[base + 32] = mapc(4, cpu: 0)
+  memory.commands[base + 64] = mapti(3, event: 1, intid: 8300, collection: 4)
+  memory.commands[base + 96] = mapti(3, event: 2, intid: 8400, collection: 4)
+  memory.commands[base + 128] = inv(3, event: 1)
+  memory.commands[base + 160] = inv(3, event: 2)
+  enable(&queue, its: &table, memory: &memory, lpiConfiguration: &lpiConfiguration, base: base)
+  #expect(lpiConfiguration.bind(cpu: 0, base: 0x8000, identifierBits: 16))
+  lpiConfiguration.memory.bytes[0x8000 + 108] = 0x41
+  lpiConfiguration.memory.bytes[0x8000 + 208] = 0xe1
+
+  // Complete the first direct-injection invalidation and fail the second
+  // before its cache slot can commit. The queue must stop exactly at the
+  // failed INV rather than treating hardware completion loss as a virtual
+  // synchronization point.
+  var invalidations: [(Int, UInt32)] = []
+  #expect(
+    queue.writeRegister(
+      offset: VGicv3ITSCommandQueue.commandWriterOffset, width: 4, value: 192,
+      its: &table, memory: &memory, lpiConfiguration: &lpiConfiguration
+    ) { cpu, intid, _ in
+      invalidations.append((cpu, intid))
+      return invalidations.count == 1
+    })
+  #expect(queue.stalled && queue.commandReaderValue == (160 | 1))
+  #expect(invalidations.count == 2)
+  #expect(invalidations[0].0 == 0 && invalidations[0].1 == 8300)
+  #expect(invalidations[1].0 == 0 && invalidations[1].1 == 8400)
+  #expect(table.translation(device: 3, event: 1)?.priority == 0x40)
+  #expect(table.translation(device: 3, event: 2)?.priority == 0x80)
+
+  // Retry re-proves the same byte and now completes the hardware boundary;
+  // only then does the consumer pass the second INV.
+  #expect(
+    queue.writeRegister(
+      offset: VGicv3ITSCommandQueue.commandWriterOffset, width: 4, value: 192 | 1,
+      its: &table, memory: &memory, lpiConfiguration: &lpiConfiguration
+    ) { cpu, intid, _ in
+      invalidations.append((cpu, intid))
+      return true
+    })
+  #expect(!queue.stalled && queue.commandReaderValue == 192)
+  #expect(invalidations.count == 3)
+  #expect(table.translation(device: 3, event: 2)?.priority == 0xe0)
+}
+
 @Test func invallSynchronizesItsCollectionEvenAfterMovallChangesTarget() throws {
   var table = VGicv3ITS(cpuCount: 2, lpiLimit: 65536)!
   var lpiConfiguration = LpiEnvironment(cpuCount: 2, memory: CommandMemory())!

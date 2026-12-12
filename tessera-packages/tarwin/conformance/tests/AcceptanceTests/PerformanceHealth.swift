@@ -142,6 +142,37 @@ private func writeSeries(
     measurementCores: probeTrivialOverheadMeasurementCores)
   #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
 
+  // Interleaving is not a prose annotation. Without the clock start row of
+  // even one armed repetition the controller cannot replay the alternating
+  // fourteen-round sequence, so the capture is method failure even though
+  // every total and best row still balances.
+  let interleavingLog = root.appendingPathComponent("board/probe.trivial-ns/tarwin-4.log")
+  var interleavingLines = try String(contentsOf: interleavingLog, encoding: .utf8)
+    .components(separatedBy: "\n")
+  interleavingLines.removeAll { $0.hasPrefix("armed-repetition-3-start-nanoseconds ") }
+  try Data(interleavingLines.joined(separator: "\n").utf8).write(to: interleavingLog)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+
+  // A clock interval that no longer subtracts to its round total is
+  // contradictory raw evidence. Restore a valid capture and remove exactly
+  // one nanosecond from the first unarmed interval without touching totals.
+  try writePerformanceCapture(
+    root: root, ref: ref, budget: budget, system: "tarwin", trial: 4, value: 40,
+    collection: collection, samples: probeTrivialOverheadMinimumSamples,
+    measurementCores: probeTrivialOverheadMeasurementCores)
+  interleavingLines = try String(contentsOf: interleavingLog, encoding: .utf8)
+    .components(separatedBy: "\n")
+  if let end = interleavingLines.firstIndex(where: {
+    $0.hasPrefix("unarmed-repetition-1-end-nanoseconds ")
+  }) {
+    let row = interleavingLines[end].components(separatedBy: " ")
+    if let value = UInt64(row.last ?? "") {
+      interleavingLines[end] = "unarmed-repetition-1-end-nanoseconds \(value - 1)"
+    }
+  }
+  try Data(interleavingLines.joined(separator: "\n").utf8).write(to: interleavingLog)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+
   // The scored measurement is the exact quotient of the raw nanosecond
   // difference, not its floored integer diagnostic: one additional nanosecond
   // spread over 4,096 hits has a finite positional decimal form and passes
@@ -264,6 +295,41 @@ private func writeSeries(
   try Data(captureText.utf8).write(to: log)
   #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
 
+  // The same exact-population rule covers the timing rows. An indexed clock
+  // row outside the sealed seven repetitions cannot be treated as harmless
+  // prose because it is evidence of a different experiment shape.
+  for foreignRow in [
+    "unarmed-repetition-8-start-nanoseconds 1",
+    "armed-repetition-0-end-nanoseconds 2",
+  ] {
+    try writePerformanceCapture(
+      root: root, ref: ref, budget: budget, system: "tarwin", trial: 4, value: 40,
+      collection: collection, samples: probeTrivialOverheadMinimumSamples,
+      measurementCores: probeTrivialOverheadMeasurementCores)
+    captureText = try String(contentsOf: log, encoding: .utf8)
+    captureText += "\n" + foreignRow + "\n"
+    try Data(captureText.utf8).write(to: log)
+    #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+  }
+
+  // Figure-shaped rows use exactly the machine row form. A valueless or
+  // tab-delimited repetition/shape row cannot be overlooked as prose beside
+  // an otherwise valid capture; it is malformed machine evidence.
+  for malformedRow in [
+    "rounds",
+    "rounds\t4096",
+    "unarmed-repetition-1-start-nanoseconds",
+  ] {
+    try writePerformanceCapture(
+      root: root, ref: ref, budget: budget, system: "tarwin", trial: 4, value: 40,
+      collection: collection, samples: probeTrivialOverheadMinimumSamples,
+      measurementCores: probeTrivialOverheadMeasurementCores)
+    captureText = try String(contentsOf: log, encoding: .utf8)
+    captureText += "\n" + malformedRow + "\n"
+    try Data(captureText.utf8).write(to: log)
+    #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+  }
+
   // The verified worst-case cost is the target's own evidence of which
   // signed probe image was measured. One collection measures one image, so
   // a trial reporting a different verified cost contradicts the series even
@@ -279,6 +345,96 @@ private func writeSeries(
     ).utf8
   ).write(to: log)
   #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+}
+
+@Test func trivialProbeInterleavingIsSequenceEvidenceNotAProseClaim() throws {
+  let (root, ref, budget, collection) = try performanceFixture(key: "probe.trivial-ns")
+  defer { try? FileManager.default.removeItem(at: root) }
+  func writeValidSeries() throws {
+    for trial in 1...10 {
+      try writePerformanceCapture(
+        root: root, ref: ref, budget: budget, system: "tarwin", trial: trial, value: 40,
+        collection: collection, samples: probeTrivialOverheadMinimumSamples,
+        measurementCores: probeTrivialOverheadMeasurementCores)
+    }
+  }
+  try writeValidSeries()
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
+
+  let log = root.appendingPathComponent("board/probe.trivial-ns/tarwin-4.log")
+
+  // Rebuilds the fourteen repetition clock rows of the trial-4 capture in a
+  // chosen round order. Every repetition keeps the total the fixture
+  // measured, so per-round subtraction, the best-row minima, the per-hit
+  // floors and the overhead quotient all remain internally consistent: only
+  // the sequence in which the rounds ran changes.
+  func rewriteClockRows(order: [(String, UInt64)]) throws {
+    let existing = try String(contentsOf: log, encoding: .utf8).components(separatedBy: "\n")
+    var totals: [String: UInt64] = [:]
+    for line in existing {
+      let fields = line.components(separatedBy: " ")
+      guard fields.count == 2, fields[0].hasSuffix("-total-nanoseconds"),
+        fields[0].hasPrefix("unarmed-repetition-") || fields[0].hasPrefix("armed-repetition-"),
+        let value = UInt64(fields[1])
+      else { continue }
+      totals[fields[0]] = value
+    }
+    var kept = existing.filter { line in
+      let first = line.components(separatedBy: " ").first ?? ""
+      return !first.hasPrefix("unarmed-repetition-") && !first.hasPrefix("armed-repetition-")
+    }
+    var clock: UInt64 = 1_000_000
+    for (side, repetition) in order {
+      let total = try #require(totals["\(side)-repetition-\(repetition)-total-nanoseconds"])
+      let start = clock
+      let end = start + total
+      clock = end + 97
+      kept.append("\(side)-repetition-\(repetition)-start-nanoseconds \(start)")
+      kept.append("\(side)-repetition-\(repetition)-end-nanoseconds \(end)")
+      kept.append("\(side)-repetition-\(repetition)-total-nanoseconds \(total)")
+    }
+    try Data(kept.joined(separator: "\n").utf8).write(to: log)
+  }
+
+  // A batch of every control round followed by every probe round satisfies
+  // pairwise non-overlap while being a different experiment: interruption
+  // effects no longer bind the paired rounds, so the controller rejects the
+  // ordering even though every total, best and derived row still balances.
+  let repetitions = 1...probeTrivialOverheadMinimumSamples
+  let batched: [(String, UInt64)] = repetitions.map { ("unarmed", $0) }
+    + repetitions.map { ("armed", $0) }
+  try rewriteClockRows(order: batched)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+
+  // The reverse batch is the same shape violation read from the other side:
+  // probe rounds completed before their controls are not interleaved either.
+  let reverseBatched: [(String, UInt64)] = repetitions.map { ("armed", $0) }
+    + repetitions.map { ("unarmed", $0) }
+  try rewriteClockRows(order: reverseBatched)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+
+  // The chain alternation may start on either side: armed-first order is the
+  // same interleaved experiment with the roles exchanged, so the capture is
+  // valid evidence again.
+  let armedFirst: [(String, UInt64)] = repetitions.flatMap { [("armed", $0), ("unarmed", $0)] }
+  try rewriteClockRows(order: armedFirst)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
+
+  // One inverted pair inside an otherwise alternating chain breaks the
+  // sequence edge exactly where the inversion happened: the controller
+  // replays all thirteen edges rather than checking only the end points.
+  let invertedPair: [(String, UInt64)] = repetitions.flatMap { repetition -> [(String, UInt64)] in
+    repetition == 4
+      ? [("armed", repetition), ("unarmed", repetition)]
+      : [("unarmed", repetition), ("armed", repetition)]
+  }
+  try rewriteClockRows(order: invertedPair)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+
+  // Restore the valid interleaved capture so the fixture leaves no mutated
+  // evidence behind for a verdict that inspects the whole series.
+  try writeValidSeries()
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
 }
 
 @Test func compilerBoundPerformanceEvidenceRequiresOneToolchainAcrossSystems() throws {
@@ -646,6 +802,8 @@ private func writeSeries(
   #expect(probe.contains(probeTrivialRawRepetitionTotalsRequired))
   #expect(probe.contains(probeTrivialExactSampleShapeRequired))
   #expect(probe.contains(probeTrivialVerifiedCostConsistent))
+  #expect(probe.contains(probeTrivialInterleavingTimestampsRequired))
+  #expect(probe.contains(probeTrivialRawFigureRowsExact))
   let spec = try #require(rows.first { $0.contains("spec2017.rate") })
   #expect(spec.contains("compiler-bound"))
   #expect(spec.contains("spec-cpu-2017"))
