@@ -164,6 +164,29 @@ func remoteProtocolAnswersLldbDiscoveryAndRegisterPackets() {
 }
 
 @Test
+func remoteProtocolAnswersAttachedInvariantlyAndNeverTheProcessQueryForm() {
+  var machine = Machine(registers: [0xab], memory: .init(repeating: 0, count: 16))
+  let session = stoppedSession()
+  // The debugger never launches the stopped machine: attach evidence is the
+  // invariant protocol form `1` regardless of architecture composition.
+  var result = run("qAttached", &machine, session: session)
+  #expect(result.0 == .replied && unpack(result.1) == "1")
+  // The pid query form names hosted process inventory the machine does not
+  // have, and trailing punctuation is not the exact packet, so both remain
+  // unsupported rather than inventing a process identifier.
+  result = run("qAttached:1", &machine, session: session)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+  result = run("qAttachedX", &machine, session: session)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+  // While the machine is running the packet mutates nothing and receives
+  // the racing empty reply like every other non-connection packet.
+  var running = stoppedSession()
+  running.noteResumed()
+  result = run("qAttached", &machine, session: running)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+}
+
+@Test
 func remoteProtocolAnswersLldbHostInfoFromTheExactTargetArchitecture() {
   var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 16))
   let session = stoppedSession()
@@ -1032,6 +1055,15 @@ func multiBreakpointValidatesTheWholeJsonEnvelopeBeforeAnyMachineMutation() {
   #expect(unescapeRSP(unpack(result.1) ?? "") == "{\"results\":[\"OK\"]}")
   #expect(machine.breakpointOperations == [90])
   machine.breakpointOperations.removeAll()
+
+  // An unpaired UTF-16 surrogate is still a complete JSON string under RFC
+  // 8259. Its non-ASCII contents cannot spell a z/Z operation, so the batch
+  // envelope remains valid while that independent operation is E01.
+  result = run(
+    "jMultiBreakpoint:{\"breakpoint_requests\":[\"Z0\\uD8341000,4\"]}",
+    &machine, session: session)
+  #expect(unescapeRSP(unpack(result.1) ?? "") == "{\"results\":[\"E01\"]}")
+  #expect(machine.breakpointOperations.isEmpty)
 
   // Trailing object members, a missing array close, non-string elements and
   // trailing bytes are malformed packets. No prefix request executes before
@@ -1969,6 +2001,179 @@ func threadsInfoAnswersTheCanonicalJsonInventoryOnlyWhenItFitsOnePacket() {
   // Trailing bytes are not the exact inventory packet.
   result = run("jThreadsInfoX", &machine, session: session, threadCount: 1)
   #expect(result.0 == .replied && unpack(result.1) == "")
+}
+
+@Test
+func threadExtendedInfoAnswersExactPerProcessorStopEvidence() {
+  var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 16))
+  var session = stoppedSession()
+  session.stopCause = .writeWatchpoint(0x1234)
+  session.stopThread = 2
+
+  // LLDB's bare-colon capability probe is exactly OK; without it the client
+  // never sends the JSON request form at all.
+  var result = run(
+    "jThreadExtendedInfo:", &machine, session: session, threadCount: 3)
+  #expect(result.0 == .replied && unpack(result.1) == "OK")
+
+  // The exact cause belongs to processor two. Other processors are generic
+  // debug halts, and only processor one is the helper's selected thread.
+  result = run(
+    "jThreadExtendedInfo:{\"thread\":2}", &machine, session: session, threadCount: 3)
+  #expect(result.0 == .replied)
+  #expect(
+    unescapeRSP(unpack(result.1) ?? "")
+      == "{\"tid\":2,\"processor\":2,\"selected\":false,\"stop_cause\":\"write_watchpoint\",\"watch_address\":4660}")
+  result = run(
+    "jThreadExtendedInfo:{\"thread\":1}", &machine, session: session, threadCount: 3)
+  #expect(
+    unescapeRSP(unpack(result.1) ?? "")
+      == "{\"tid\":1,\"processor\":1,\"selected\":true,\"stop_cause\":\"trap\"}")
+
+  // Documented extension keys are ignored after complete JSON validation,
+  // including the scalar library offsets LLDB may send and nested extension
+  // values whose braces and brackets occur inside strings as well as in the
+  // container grammar. Whitespace and escaped key spelling remain semantic
+  // JSON rather than wire spelling.
+  result = run(
+    "jThreadExtendedInfo:{ \"plo_pthread_tsd_base_offset\" : 0, \"plo_pthread_tsd_base_address_offset\" : 0, \"plo_pthread_tsd_entry_size\" : 0, \"dti_queue_index\" : 0, \"dti_voucher_index\" : 0, \"dti_qos_class_index\" : 0, \"thre\\u0061d\" : 2, \"note\" : \"ignored\", \"flag\" : true, \"nothing\" : null, \"offset\" : -12.5e+2, \"unicode\" : \"é𝄞\\uD834\\uDD1E\", \"nested\" : { \"array\" : [ 1, { \"text\" : \"}]\" } ], \"empty\" : [] } }",
+    &machine, session: session, threadCount: 3)
+  #expect(result.0 == .replied)
+  #expect(
+    unescapeRSP(unpack(result.1) ?? "")
+      == "{\"tid\":2,\"processor\":2,\"selected\":false,\"stop_cause\":\"write_watchpoint\",\"watch_address\":4660}")
+
+  // RFC 8259 admits even an unpaired UTF-16 surrogate escape in a string.
+  // It is not interoperable Unicode, but this ignored extension value is not
+  // decoded; rejecting the whole object would be stricter than LLDB's JSON
+  // vocabulary rather than more exact. Both halves therefore validate as
+  // complete strings and have no effect on the machine answer.
+  for unicodeBoundary in [
+    "jThreadExtendedInfo:{\"offsets\":\"\\uD834\",\"thread\":1}",
+    "jThreadExtendedInfo:{\"offsets\":\"\\uDD1E\",\"thread\":1}",
+  ] {
+    result = run(unicodeBoundary, &machine, session: session, threadCount: 3)
+    #expect(
+      unescapeRSP(unpack(result.1) ?? "")
+        == "{\"tid\":1,\"processor\":1,\"selected\":true,\"stop_cause\":\"trap\"}")
+  }
+
+  session.stopCause = .interrupt
+  session.stopThread = 0
+  result = run(
+    "jThreadExtendedInfo:{\"thread\":3}", &machine, session: session, threadCount: 3)
+  #expect(
+    unescapeRSP(unpack(result.1) ?? "")
+      == "{\"tid\":3,\"processor\":3,\"selected\":false,\"stop_cause\":\"interrupt\"}")
+}
+
+@Test
+func threadExtendedInfoNestedExtensionValidationIsIterativeAndExact() {
+  var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 16))
+  let session = stoppedSession()
+  let nestedArrays = String(repeating: "[", count: 96) + String(repeating: "]", count: 96)
+  var result = run(
+    "jThreadExtendedInfo:{\"ignored\":" + nestedArrays + ",\"thread\":1}",
+    &machine, session: session, threadCount: 1)
+  #expect(result.0 == .replied)
+  #expect(
+    unescapeRSP(unpack(result.1) ?? "")
+      == "{\"tid\":1,\"processor\":1,\"selected\":true,\"stop_cause\":\"trap\"}")
+
+  // Mixed object and array states are exact as well: empty containers may
+  // close immediately, object member values may themselves be containers, and
+  // scalar leaves inside either container kind end exactly at comma or close.
+  for nested in [
+    "{\"ignored\":[{\"a\":[]},{}],\"thread\":1}",
+    "{\"ignored\":{\"a\":[{\"b\":{}}]},\"thread\":1}",
+    "{\"ignored\":[[null,{\"a\":[true,false,-0.5e+2]}]],\"thread\":1}",
+  ] {
+    result = run(
+      "jThreadExtendedInfo:" + nested, &machine, session: session, threadCount: 1)
+    #expect(
+      unescapeRSP(unpack(result.1) ?? "")
+        == "{\"tid\":1,\"processor\":1,\"selected\":true,\"stop_cause\":\"trap\"}")
+  }
+
+  // The exact packet-bound maximum is 2,030 nested empty arrays: the shortest
+  // member spelling reaches byte 4,096 exactly, so the fixed container stack
+  // cannot be too small for any valid input.
+  let maximumRequest =
+    "jThreadExtendedInfo:{\"thread\":1,\"\":"
+    + String(repeating: "[", count: 2_030) + String(repeating: "]", count: 2_030) + "}"
+  #expect(maximumRequest.count == 4_096)
+  result = run(maximumRequest, &machine, session: session, threadCount: 1)
+  #expect(result.0 == .replied)
+  #expect(
+    unescapeRSP(unpack(result.1) ?? "")
+      == "{\"tid\":1,\"processor\":1,\"selected\":true,\"stop_cause\":\"trap\"}")
+
+  // One missing close is malformed even after ninety-five balanced levels;
+  // the parser cannot accept a prefix merely because the thread member later
+  // appears where the outer object would have continued.
+  result = run(
+    "jThreadExtendedInfo:{\"ignored\":"
+      + String(repeating: "[", count: 96) + "null" + String(repeating: "]", count: 95)
+      + ",\"thread\":1}",
+    &machine, session: session, threadCount: 1)
+  #expect(result.0 == .replied && unpack(result.1) == "E01")
+}
+
+@Test
+func threadExtendedInfoRejectsMalformedInputAndUnknownProcessorsExactly() {
+  var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 16))
+  let session = stoppedSession()
+
+  for malformed in [
+    "jThreadExtendedInfo:{",
+    "jThreadExtendedInfo:{}",
+    "jThreadExtendedInfo:{\"thread\":1,\"thread\":1}",
+    "jThreadExtendedInfo:{\"thread\":1.0}",
+    "jThreadExtendedInfo:{\"thread\":0}",
+    "jThreadExtendedInfo:{\"thread\":-1}",
+    "jThreadExtendedInfo:{\"thread\":18446744073709551616}",
+    "jThreadExtendedInfo:{\"thread\":1}x",
+    "jThreadExtendedInfo:{\"thread\":1",
+    "jThreadExtendedInfo:{\"offsets\":{\"nested\":},\"thread\":1}",
+    "jThreadExtendedInfo:{\"offsets\":[1,],\"thread\":1}",
+    "jThreadExtendedInfo:{\"offsets\":[01],\"thread\":1}",
+    "jThreadExtendedInfo:{\"offsets\":[truex],\"thread\":1}",
+    "jThreadExtendedInfo:{\"offsets\":{\"nested\" 1},\"thread\":1}",
+    "jThreadExtendedInfo:{\"offsets\":[null null],\"thread\":1}",
+    "jThreadExtendedInfo:{\"offsets\":{\"unclosed\":[]},\"thread\":1",
+    "jThreadExtendedInfo:{\"thread\":4097}",
+  ] {
+    let result = run(malformed, &machine, session: session, threadCount: 3)
+    #expect(result.0 == .replied && unpack(result.1) == "E01")
+  }
+
+  // Raw string bytes must be real UTF-8 as well: overlong forms, surrogate
+  // range scalars and truncated sequences are malformed JSON even when the
+  // string belongs to an ignored extension key.
+  for badUTF8 in [
+    [UInt8(0xed), 0xa0, 0x80], [UInt8(0xc0), 0x80], [UInt8(0xe2), 0x82],
+  ] {
+    var bytes = Array("jThreadExtendedInfo:{\"offsets\":\"".utf8)
+    bytes.append(contentsOf: badUTF8)
+    bytes.append(contentsOf: Array("\",\"thread\":1}".utf8))
+    let result = runBytes(bytes, &machine, session: session, threadCount: 3)
+    #expect(result.0 == .replied && unpack(result.1) == "E01")
+  }
+
+  // A completely invalid processor list cannot make thread one valid.
+  let invalidMachine = run(
+    "jThreadExtendedInfo:{\"thread\":1}", &machine, session: session, threadCount: 0)
+  #expect(invalidMachine.0 == .replied && unpack(invalidMachine.1) == "E01")
+
+  // While the machine is running the packet is connection noise like every
+  // other machine-evidence packet: acknowledged empty, never a partial read
+  // of racing stop state.
+  var running = RemoteStop()
+  #expect(running.connect(true, true) { true })
+  running.noteResumed()
+  let runningResult = run(
+    "jThreadExtendedInfo:{\"thread\":1}", &machine, session: running, threadCount: 3)
+  #expect(runningResult.0 == .replied && unpack(runningResult.1) == "")
 }
 
 @Test

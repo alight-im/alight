@@ -197,6 +197,7 @@ private func entryThread(isa: TaskISA) -> ThreadCreateContract {
 /// process of that ISA rather than the shared aarch64 fixture.
 private func withEntryLifecycle<T>(
   isa: TaskISA,
+  processObjectKoid: UInt64,
   _ body: (inout ProcessExecutionLifecycle, inout JobTable) throws -> T
 ) throws -> T {
   var threadStorage = [ThreadExecutionSlot](repeating: ThreadExecutionSlot(), count: 4)
@@ -211,6 +212,7 @@ private func withEntryLifecycle<T>(
         threadStorage: threadBuffer,
         launch: entryLaunch(isa: isa),
         job: 2,
+        processObjectKoid: processObjectKoid,
         jobs: jobs,
         startTime: 0,
         initialResidentBytes: 0,
@@ -280,7 +282,7 @@ final class LifecycleImageBoundTrapEntryTests: XCTestCase {
     let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 2)
     try fixture.withRegistry { registry in
       guard let admitted = admitEntryProcess(fixture, registry: &registry) else { return }
-      try withEntryLifecycle(isa: .aarch64) { lifecycle, jobs in
+      try withEntryLifecycle(isa: .aarch64, processObjectKoid: admitted.koid) { lifecycle, jobs in
         guard case .started = lifecycle.startThread(lifecycle.mainThread) else {
           XCTFail("main thread did not start")
           return
@@ -348,7 +350,7 @@ final class LifecycleImageBoundTrapEntryTests: XCTestCase {
     let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 2)
     try fixture.withRegistry { registry in
       guard let admitted = admitEntryProcess(fixture, registry: &registry) else { return }
-      try withEntryLifecycle(isa: .x64) { lifecycle, jobs in
+      try withEntryLifecycle(isa: .x64, processObjectKoid: admitted.koid) { lifecycle, jobs in
         guard case .started = lifecycle.startThread(lifecycle.mainThread) else {
           XCTFail("main thread did not start")
           return
@@ -420,7 +422,7 @@ final class LifecycleImageBoundTrapEntryTests: XCTestCase {
     let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 2)
     try fixture.withRegistry { registry in
       guard let admitted = admitEntryProcess(fixture, registry: &registry) else { return }
-      try withEntryLifecycle(isa: .aarch64) { lifecycle, jobs in
+      try withEntryLifecycle(isa: .aarch64, processObjectKoid: admitted.koid) { lifecycle, jobs in
         guard case .started = lifecycle.startThread(lifecycle.mainThread) else {
           XCTFail("main thread did not start")
           return
@@ -840,7 +842,7 @@ final class LifecycleImageBoundTrapEntryTests: XCTestCase {
     let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 2)
     try fixture.withRegistry { registry in
       guard let bound = bindEntryImage(fixture: fixture, registry: &registry) else { return }
-      try withEntryLifecycle(isa: .x64) { lifecycle, jobs in
+      try withEntryLifecycle(isa: .x64, processObjectKoid: bound.koid) { lifecycle, jobs in
         guard case .started = lifecycle.startThread(lifecycle.mainThread) else {
           XCTFail("main thread did not start")
           return
@@ -1026,7 +1028,7 @@ final class LifecycleImageBoundTrapEntryTests: XCTestCase {
     let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 2)
     try fixture.withRegistry { registry in
       guard let bound = bindEntryImage(fixture: fixture, registry: &registry) else { return }
-      try withEntryLifecycle(isa: .x64) { lifecycle, jobs in
+      try withEntryLifecycle(isa: .x64, processObjectKoid: bound.koid) { lifecycle, jobs in
         guard case .started = lifecycle.startThread(lifecycle.mainThread) else {
           XCTFail("main thread did not start")
           return
@@ -1102,7 +1104,7 @@ final class LifecycleImageBoundTrapEntryTests: XCTestCase {
     let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 2)
     try fixture.withRegistry { registry in
       guard let bound = bindEntryImage(fixture: fixture, registry: &registry) else { return }
-      try withEntryLifecycle(isa: .rv64) { lifecycle, jobs in
+      try withEntryLifecycle(isa: .rv64, processObjectKoid: bound.koid) { lifecycle, jobs in
         guard case .started = lifecycle.startThread(lifecycle.mainThread) else {
           XCTFail("main thread did not start")
           return
@@ -1169,7 +1171,7 @@ final class LifecycleImageBoundTrapEntryTests: XCTestCase {
     let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 2)
     try fixture.withRegistry { registry in
       guard let bound = bindEntryImage(fixture: fixture, registry: &registry) else { return }
-      try withEntryLifecycle(isa: .rv64) { lifecycle, jobs in
+      try withEntryLifecycle(isa: .rv64, processObjectKoid: bound.koid) { lifecycle, jobs in
         guard case .started = lifecycle.startThread(lifecycle.mainThread) else {
           XCTFail("main thread did not start")
           return

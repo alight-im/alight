@@ -58,7 +58,13 @@ final class ServiceMachine {
     return buffer
   }
 
-  init(channels: Int = 4, cpus count: Int = 2, bindings: Int = 8, queued: Int = 8, messages: Int = 4) {
+  /// `waiters` is the per-CPU count of Service.receive parking slots: the
+  /// space stripes the waiter slab evenly across its CPUs, so a fixture
+  /// parking many receivers on one CPU sizes this rather than the slab.
+  init(
+    channels: Int = 4, cpus count: Int = 2, bindings: Int = 8, queued: Int = 8, messages: Int = 4,
+    waiters: Int = 4
+  ) {
     host = Host(channels: channels, messages: messages, queueBytes: 1024)
     cpuCount = count
     cpus = .allocate(capacity: count)
@@ -89,7 +95,7 @@ final class ServiceMachine {
         parkSlots: slab(ServiceParkSlot.self, bindings),
         servingSlots: slab(ServiceParkSlot.self, bindings),
         queuedSlots: slab(QueuedServiceWaitSlot.self, queued),
-        waiterSlots: slab(ServiceWaiterSlot<BootstrapCPU>.self, count * 4),
+        waiterSlots: slab(ServiceWaiterSlot<BootstrapCPU>.self, count * waiters),
         activeSlots: slab(ActiveServiceCallSlot<BootstrapCPU>.self, count * 4))!)
     serverNames.initialize(repeating: 0)
     responseNames.initialize(repeating: 0)

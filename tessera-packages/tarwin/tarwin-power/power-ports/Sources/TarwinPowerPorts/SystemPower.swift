@@ -511,6 +511,107 @@ import TarwinPower
     return value
   }
 
+  /// ACPI's hardware-reduced sleep-status register bit. WAK_STS is bit
+  /// seven of SLEEP_STATUS_REG: set by the platform when a sleeping state
+  /// ended in a wake, sticky until software clears it with a written one.
+  /// Every other bit of the register is reserved, so the write-one-to-clear
+  /// request is exactly this bit and nothing else.
+  public let x64acpiHardwareReducedWakeStatusBit = UInt8(1 << 7)
+
+  /// Whether one hardware-reduced sleep-status byte shows the machine woke
+  /// from a sleeping state. On hardware-reduced ACPI there are no PM1 event
+  /// registers; this single bit is the whole fixed wake-cause vocabulary,
+  /// and which GPE or other event caused the wake is read back through the
+  /// interrupt controller's own evidence rather than fixed event bits.
+  @_semantics("tarwin.context.any")
+  public func x64ACPIHardwareReducedWakeSignaled(status: UInt8) -> Bool {
+    status & x64acpiHardwareReducedWakeStatusBit != 0
+  }
+
+  /// The architectural effect of software's write-one-to-clear operation on
+  /// the hardware-reduced sleep-status register. Only WAK_STS is defined;
+  /// a correct clear writes exactly bit seven, and a written zero changes
+  /// nothing. The exact value written is constant, so composition audits
+  /// the operation rather than a varying request.
+  @_semantics("tarwin.context.any")
+  public func x64ACPIHardwareReducedSleepStatusAfterWrite(current: UInt8, write: UInt8) -> UInt8 {
+    current & ~write
+  }
+
+  /// The validated hardware-reduced sleep register pair: one byte-wide
+  /// control register and one byte-wide status register in system memory or
+  /// system I/O. The firmware decoder proved the pair is present together;
+  /// composition proves here that the two registers are distinct, because
+  /// one register cannot be both the entry write and the wake readback.
+  /// System-memory forms carry the composition's exact kernel mappings.
+  public struct X64ACPIHardwareReducedSleepRegisters: Equatable, Sendable {
+    public let control: X64ACPISleepControlRegister
+    public let controlMappedAddress: UInt64
+    public let status: X64ACPISleepControlRegister
+    public let statusMappedAddress: UInt64
+
+    @_semantics("tarwin.context.any")
+    public init?(
+      control: X64ACPISleepControlRegister, controlMappedAddress: UInt64 = 0,
+      status: X64ACPISleepControlRegister, statusMappedAddress: UInt64 = 0
+    ) {
+      guard x64ACPIHardwareReducedSleepByteAccessValid(
+        control, mappedAddress: controlMappedAddress),
+        x64ACPIHardwareReducedSleepByteAccessValid(status, mappedAddress: statusMappedAddress)
+      else { return nil }
+      if control.space == status.space, control.address == status.address { return nil }
+      self.control = control
+      self.controlMappedAddress = controlMappedAddress
+      self.status = status
+      self.statusMappedAddress = statusMappedAddress
+    }
+  }
+
+  /// Whether one byte-wide hardware-reduced sleep register has an access
+  /// shape the port can use: an in-range nonzero system-I/O port, or a
+  /// system-memory physical address with composition's exact in-page
+  /// agreeing kernel mapping.
+  @_semantics("tarwin.context.any")
+  private func x64ACPIHardwareReducedSleepByteAccessValid(
+    _ register: X64ACPISleepControlRegister, mappedAddress: UInt64
+  ) -> Bool {
+    switch register.space {
+    case .systemIO:
+      guard let port = UInt16(exactly: register.address),
+        x64PortAccessValid(port, width: 1)
+      else { return false }
+      return true
+    case .systemMemory:
+      return x64ACPIRegisterMappingValid(physical: register.address, mapped: mappedAddress)
+    }
+  }
+
+  /// Read the hardware-reduced sleep-status byte through caller-supplied
+  /// byte access. The access closure names the register's space and address
+  /// exactly; composition owns the physical port or mapping traffic. A
+  /// missing answer is absent evidence rather than a zero status byte.
+  @_semantics("tarwin.context.any")
+  public func x64ReadACPIHardwareReducedSleepStatus(
+    _ registers: X64ACPIHardwareReducedSleepRegisters,
+    read: (X64ACPISleepControlAddressSpace, UInt64) -> UInt8?
+  ) -> UInt8? {
+    read(registers.status.space, registers.status.address)
+  }
+
+  /// Clear the hardware-reduced wake-status bit after a wake readback. The
+  /// exact write-one-to-clear byte is constant bit seven: no other bit is
+  /// defined, and writing anything else would be a request against reserved
+  /// bits. The exact value written is returned.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func x64ClearACPIHardwareReducedWakeStatus(
+    _ registers: X64ACPIHardwareReducedSleepRegisters,
+    write: (X64ACPISleepControlAddressSpace, UInt64, UInt8) -> Void
+  ) -> UInt8 {
+    write(registers.status.space, registers.status.address, x64acpiHardwareReducedWakeStatusBit)
+    return x64acpiHardwareReducedWakeStatusBit
+  }
+
   /// Validated hardware-reduced ACPI S5 entry evidence.
   public struct X64ACPIHardwareReducedPowerOff: Equatable, Sendable {
     public let register: X64ACPISleepControlRegister
@@ -1040,6 +1141,288 @@ import TarwinPower
   @_semantics("tarwin.context.any")
   public func x64ACPICPEEventSignaled(statusByte: UInt8, enableByte: UInt8, mask: UInt8) -> Bool {
     x64ACPICPEPendingMask(statusByte: statusByte, enableByte: enableByte) & mask != 0
+  }
+
+  /// The exact enable byte of one fixed GPE byte index for a total wake
+  /// arming. `armed` is composition's exact wake policy, consulted once per
+  /// event number of the byte: events it answers true carry their enable
+  /// bit set, every other event carries it clear, because a runtime event
+  /// left enabled is a spurious wake source the machine never armed. GPE
+  /// enable bits are plain read/write bits and sleep entry's arming is
+  /// total — every event is either armed or masked — so the byte is exact
+  /// arithmetic rather than a read-modify-write and no sibling bit needs
+  /// preservation.
+  @_semantics("tarwin.context.any")
+  public func x64ACPICPEWakeArmingByte(
+    eventBase: UInt16, byteIndex: UInt8, armed: (UInt16) -> Bool
+  ) -> UInt8 {
+    var target = UInt8(0)
+    var bit = UInt8(0)
+    while bit < 8 {
+      let event = eventBase &+ UInt16(byteIndex) &* 8 &+ UInt16(bit)
+      if armed(event) { target |= UInt8(1) << bit }
+      bit &+= 1
+    }
+    return target
+  }
+
+  /// Program every fixed GPE event's enable bit for one sleep entry's wake
+  /// arming. Each enable byte of both blocks is written exactly once with
+  /// `x64ACPICPEWakeArmingByte`'s exact arming, so the access sequence is
+  /// deterministic for audit and a byte never keeps an arming composition
+  /// did not ask for. The number of bytes written is returned; in a
+  /// complete preparation it equals both blocks' combined half lengths.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func x64ProgramACPICPEWakeArming(
+    _ blocks: X64ACPICPEBlocks, armed: (UInt16) -> Bool,
+    write: (X64ACPILegacyControlAccess, UInt8, UInt8) -> Void
+  ) -> UInt16 {
+    var written = UInt16(0)
+    if let gpe0 = blocks.gpe0 {
+      written &+= x64ProgramACPICPEBlockWakeArming(gpe0, eventBase: 0, armed: armed, write: write)
+    }
+    if let gpe1 = blocks.gpe1 {
+      written &+= x64ProgramACPICPEBlockWakeArming(
+        gpe1, eventBase: UInt16(blocks.gpe1Base), armed: armed, write: write)
+    }
+    return written
+  }
+
+  /// Program one block's enable half byte by byte for wake arming, the
+  /// per-block form of `x64ProgramACPICPEWakeArming` over event numbers
+  /// beginning at `eventBase`.
+  @_semantics("tarwin.context.any")
+  private func x64ProgramACPICPEBlockWakeArming(
+    _ block: X64ACPICPEBlock, eventBase: UInt16, armed: (UInt16) -> Bool,
+    write: (X64ACPILegacyControlAccess, UInt8, UInt8) -> Void
+  ) -> UInt16 {
+    var byteIndex = UInt8(0)
+    while byteIndex < block.halfByteLength {
+      x64WriteACPICPEEnableByte(
+        block, byteIndex: byteIndex,
+        value: x64ACPICPEWakeArmingByte(
+          eventBase: eventBase, byteIndex: byteIndex, armed: armed),
+        write: write)
+      byteIndex &+= 1
+    }
+    return UInt16(byteIndex)
+  }
+
+  /// Enumerate every fixed GPE event that is both enabled and pending, in
+  /// ascending event-number order, invoking `body` with each exact `\_GPE`
+  /// number. This scan is the wake-cause readback after resume and the
+  /// runtime dispatch lookup for the GPE share of the SCI alike: in both
+  /// the answer is the status-and-enable conjunction per byte, read back
+  /// through the same caller-supplied accesses. A byte whose status or
+  /// enable half cannot be read is skipped rather than treated as zero or
+  /// all-ones evidence, and the count of such bytes is returned so
+  /// composition can tell a complete scan from one with accounting gaps.
+  /// The scan clears nothing; sticky status bits stay latched for the
+  /// dispatch or audit path that owns clearing them.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func x64ScanACPICPEPendingEvents(
+    _ blocks: X64ACPICPEBlocks,
+    read: (X64ACPILegacyControlAccess, UInt8) -> UInt8?,
+    body: (UInt16) -> Void
+  ) -> UInt16 {
+    var unreadable = UInt16(0)
+    if let gpe0 = blocks.gpe0 {
+      unreadable &+= x64ScanACPICPEBlockPendingEvents(
+        gpe0, eventBase: 0, read: read, body: body)
+    }
+    if let gpe1 = blocks.gpe1 {
+      unreadable &+= x64ScanACPICPEBlockPendingEvents(
+        gpe1, eventBase: UInt16(blocks.gpe1Base), read: read, body: body)
+    }
+    return unreadable
+  }
+
+  /// Enumerate one block's enabled-and-pending events, the per-block form
+  /// of `x64ScanACPICPEPendingEvents` over event numbers beginning at
+  /// `eventBase`.
+  @_semantics("tarwin.context.any")
+  private func x64ScanACPICPEBlockPendingEvents(
+    _ block: X64ACPICPEBlock, eventBase: UInt16,
+    read: (X64ACPILegacyControlAccess, UInt8) -> UInt8?,
+    body: (UInt16) -> Void
+  ) -> UInt16 {
+    var unreadable = UInt16(0)
+    var byteIndex = UInt8(0)
+    while byteIndex < block.halfByteLength {
+      guard
+        let status = x64ReadACPICPEStatusByte(block, byteIndex: byteIndex, read: read),
+        let enable = x64ReadACPICPEEnableByte(block, byteIndex: byteIndex, read: read)
+      else {
+        unreadable &+= 1
+        byteIndex &+= 1
+        continue
+      }
+      var pending = x64ACPICPEPendingMask(statusByte: status, enableByte: enable)
+      var bit = UInt8(0)
+      while pending != 0 {
+        if pending & 1 != 0 {
+          body(eventBase &+ UInt16(byteIndex) &* 8 &+ UInt16(bit))
+        }
+        pending >>= 1
+        bit &+= 1
+      }
+      byteIndex &+= 1
+    }
+    return unreadable
+  }
+
+  /// The fixed-PM1 wake-cause evidence of one logical status word read back
+  /// after a wake. The booleans are the exact sticky bits of the wake
+  /// vocabulary: WAK_STS, the machine's statement that a sleeping state
+  /// ended in a wake; RTC status; the fixed power and sleep button status
+  /// bits; and the PCI Express wake status bit. The decode is bit-level
+  /// rather than policy: which sources composition armed decides which bits
+  /// can be causes, a level-sensitive input can reassert its bit, and bits
+  /// outside the wake vocabulary (timer, bus master, global) are not wake
+  /// causes even when set. `raw` preserves the whole word exactly for
+  /// audit.
+  public struct X64ACPIPM1WakeCause: Equatable, Sendable {
+    /// WAK_STS (bit 15): the system was in a sleeping state when an enabled
+    /// wake event occurred.
+    public let wake: Bool
+    /// RTC_STS (bit 10): the real-time clock alarm signaled.
+    public let rtcAlarm: Bool
+    /// PWRBTN_STS (bit 8): the fixed power button signaled.
+    public let powerButton: Bool
+    /// SLPBTN_STS (bit 9): the fixed sleep button signaled.
+    public let sleepButton: Bool
+    /// PCIEXP_WAKE_STS (bit 14): PCI Express wake signaling reached the
+    /// machine. Unlike the enable half's bit fourteen this is plain status;
+    /// it carries no disable inversion.
+    public let pciExpressWake: Bool
+    /// The exact logical status word the cause was decoded from.
+    public let raw: UInt16
+
+    @_semantics("tarwin.context.any")
+    public init(
+      wake: Bool, rtcAlarm: Bool, powerButton: Bool, sleepButton: Bool,
+      pciExpressWake: Bool, raw: UInt16
+    ) {
+      self.wake = wake
+      self.rtcAlarm = rtcAlarm
+      self.powerButton = powerButton
+      self.sleepButton = sleepButton
+      self.pciExpressWake = pciExpressWake
+      self.raw = raw
+    }
+  }
+
+  /// Decode the fixed-PM1 wake-cause evidence of one logical PM1 status
+  /// word. Reserved and non-wake bits are preserved in `raw` but never
+  /// decoded into a cause: the ignored bit eleven is not evidence, and the
+  /// wake timer counter is a runtime event source rather than a sleep-wake
+  /// one, exactly as in the arming vocabulary.
+  @_semantics("tarwin.context.any")
+  public func x64ACPIPM1WakeCauseDecode(status: UInt16) -> X64ACPIPM1WakeCause {
+    X64ACPIPM1WakeCause(
+      wake: status & x64acpiPM1WakeStatusBit != 0,
+      rtcAlarm: status & x64acpiPM1RTCStatusBit != 0,
+      powerButton: status & x64acpiPM1PowerButtonStatusBit != 0,
+      sleepButton: status & x64acpiPM1SleepButtonStatusBit != 0,
+      pciExpressWake: status & x64acpiPM1PCIExpressWakeStatusBit != 0,
+      raw: status)
+  }
+
+  /// The exact evidence of one sleep entry's fixed-register wake
+  /// preparation. The byte counts compare against the blocks' combined
+  /// half lengths — one status byte and one enable byte per half byte of
+  /// both GPE blocks — so composition can tell complete preparation from a
+  /// partial one rather than discovering it as a machine that never wakes.
+  public struct X64ACPISleepWakePreparation: Equatable, Sendable {
+    /// The exact write-one-to-clear value written to the PM1 status halves.
+    public let pm1StatusClear: UInt16
+    /// The exact support-masked value written to the PM1 enable halves.
+    public let pm1EnableWritten: UInt16
+    /// GPE status bytes cleared. Equals both blocks' combined half lengths
+    /// in a complete preparation.
+    public let gpeStatusBytesCleared: UInt16
+    /// GPE enable bytes written with the exact total arming. In a complete
+    /// preparation it equals `gpeStatusBytesCleared`, one write per byte of
+    /// both halves of both blocks.
+    public let gpeEnableBytesWritten: UInt16
+
+    @_semantics("tarwin.context.any")
+    public init(
+      pm1StatusClear: UInt16, pm1EnableWritten: UInt16,
+      gpeStatusBytesCleared: UInt16, gpeEnableBytesWritten: UInt16
+    ) {
+      self.pm1StatusClear = pm1StatusClear
+      self.pm1EnableWritten = pm1EnableWritten
+      self.gpeStatusBytesCleared = gpeStatusBytesCleared
+      self.gpeEnableBytesWritten = gpeEnableBytesWritten
+    }
+  }
+
+  /// Perform one sleep entry's fixed-register wake preparation in ACPI's
+  /// exact order, over the composed PM1 event blocks and, when the machine
+  /// has them, the composed fixed GPE blocks.
+  ///
+  /// The GPE half runs first: every status byte of both blocks is cleared
+  /// with all-ones write-one-to-clear so no stale event is latched, and
+  /// only then are the enable halves programmed from composition's wake
+  /// arming. Clearing before arming is the contract of
+  /// `x64ClearAllACPICPEStatus`: a stale latched event cleared after its
+  /// enable was programmed would wake the machine the instant the write
+  /// landed, and clearing per byte is whole-block exact arithmetic rather
+  /// than the per-event policy of which events may wake. The PM1 half then
+  /// clears every implemented sticky status bit — not only the armed ones,
+  /// because a masked but latched bit is still stale evidence for the next
+  /// readback — and programs the enable halves with the arming's exact
+  /// inverted request masked by the machine's support facts.
+  ///
+  /// A level-sensitive input can reassert its status bit the moment it is
+  /// cleared; that is machine state, and the conjunction with the freshly
+  /// programmed enables is exactly the wake the machine armed. Which events
+  /// are wake sources remains composition policy: `armedGPE` is consulted
+  /// once per fixed event number, and a machine with no fixed GPE blocks
+  /// passes nil. The actual sleep-type write, `_PTS`/`_TTS` invocation and
+  /// the decision of which sleeping state is entered remain the machine's.
+  @_semantics("tarwin.context.any")
+  public func x64PrepareACPISleepWakes(
+    pm1 events: X64ACPIPM1EventBlocks,
+    arming: X64ACPIPM1SleepWakeArming,
+    timerSupport: Bool, globalSupport: Bool,
+    fixedPowerButtonSupport: Bool, fixedSleepButtonSupport: Bool,
+    rtcFixedStatusSupport: Bool, pciExpressWakeSupport: Bool,
+    gpes: X64ACPICPEBlocks?, armedGPE: (UInt16) -> Bool,
+    writePM1: (X64ACPILegacyControlAccess, UInt8, UInt16) -> Void,
+    writeGPE: (X64ACPILegacyControlAccess, UInt8, UInt8) -> Void
+  ) -> X64ACPISleepWakePreparation {
+    var gpeStatusBytesCleared = UInt16(0)
+    var gpeEnableBytesWritten = UInt16(0)
+    if let gpes {
+      if let gpe0 = gpes.gpe0 {
+        gpeStatusBytesCleared &+= UInt16(
+          x64ClearAllACPICPEStatus(gpe0, write: writeGPE))
+      }
+      if let gpe1 = gpes.gpe1 {
+        gpeStatusBytesCleared &+= UInt16(
+          x64ClearAllACPICPEStatus(gpe1, write: writeGPE))
+      }
+      gpeEnableBytesWritten = x64ProgramACPICPEWakeArming(
+        gpes, armed: armedGPE, write: writeGPE)
+    }
+    let cleared = x64ClearACPIPM1EventStatus(events, bits: 0xffff, write: writePM1)
+    let written = x64ProgramACPIPM1EventEnable(
+      events,
+      requested: x64ACPIPM1SleepWakeEnableRequest(arming),
+      timer: timerSupport, global: globalSupport,
+      fixedPowerButton: fixedPowerButtonSupport,
+      fixedSleepButton: fixedSleepButtonSupport,
+      rtcFixedStatus: rtcFixedStatusSupport,
+      pciExpressWake: pciExpressWakeSupport,
+      write: writePM1)
+    return X64ACPISleepWakePreparation(
+      pm1StatusClear: cleared, pm1EnableWritten: written,
+      gpeStatusBytesCleared: gpeStatusBytesCleared,
+      gpeEnableBytesWritten: gpeEnableBytesWritten)
   }
 #endif
 

@@ -93,6 +93,7 @@ private func withFreezeComposition<T>(
           threadStorage: threadBuffer,
           launch: freezeTestLaunch(),
           job: 2,
+          processObjectKoid: 77,
           jobs: jobs,
           startTime: 0,
           initialResidentBytes: 0,

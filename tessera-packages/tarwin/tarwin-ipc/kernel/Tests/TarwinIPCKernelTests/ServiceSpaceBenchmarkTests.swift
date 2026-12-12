@@ -128,9 +128,12 @@ final class ServiceSpaceBenchmarkTests: XCTestCase {
   /// cost proves the exit does not scan the service population.
   private func measureThreadExit(population: Int) -> Double {
     let rounds = 48
+    // Every round parks one more receiver, all of them on CPU 0, and they
+    // stay parked until the measured exits: the CPU's stripe of the waiter
+    // slab must hold the whole batch at once.
     let machine = ServiceMachine(
       channels: population + rounds + 4, cpus: 16, bindings: population + rounds + 4,
-      queued: population + 4, messages: 2)
+      queued: population + 4, messages: 2, waiters: rounds + 4)
     machine.threads(server: 0, client: 0)
     let other = serviceWire(1, response: false)
     for index in 0..<population {

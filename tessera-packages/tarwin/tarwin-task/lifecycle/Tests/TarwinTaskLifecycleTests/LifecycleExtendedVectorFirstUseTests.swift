@@ -139,6 +139,7 @@ private func withExtendedVectorLifecycle<T>(
         threadStorage: threadBuffer,
         launch: extendedVectorLaunch(isa: isa),
         job: 2,
+        processObjectKoid: 44,
         jobs: jobs,
         startTime: 0,
         initialResidentBytes: 0,

@@ -44,6 +44,35 @@ func packetReaderDecodesBinaryEscapesWhileCheckummingTransmittedBytes() {
 }
 
 @Test
+func packetReaderDecodesLLDBThreadExtendedInfoWireSpelling() {
+  // LLDB writes the JSON object's final brace and then appends its XOR-0x20
+  // continuation byte manually. On the wire those are the two transmitted
+  // bytes `}` and `]`; PacketReader must hand the command scanner the one
+  // logical closing brace of the JSON object, not the escape machinery.
+  let logical = Array("jThreadExtendedInfo:{\"thread\":2}".utf8)
+  var transmitted = Array(logical.dropLast())
+  transmitted.append(125)       // the final JSON brace is the escape introducer
+  transmitted.append(125 ^ 0x20)  // LLDB's manually appended ']'
+
+  var scratch = [UInt8](repeating: 0, count: 4096)
+  var reader = PacketReader()
+  var action = RxAction.more
+  for byte in framedTransmittedPayload(transmitted) {
+    action = reader.receive(byte, { index, value in scratch[Int(index)] = value })
+  }
+  #expect(action == .packet)
+  #expect(reader.length == UInt64(logical.count))
+  #expect(Array(scratch[0..<logical.count]) == logical)
+  if case .thread(2) = scanDebugThreadExtendedInfoRequest(
+    reader.length, { scratch[Int($0)] }, start: 20)
+  {
+    // The decoded packet is exactly the semantic JSON request.
+  } else {
+    Issue.record("LLDB's escaped extended-thread request did not decode to thread 2")
+  }
+}
+
+@Test
 func overlongPacketsAreRejectedOnceAtTheirOwnChecksumAndResynchronise() {
   var scratch = [UInt8](repeating: 0, count: 4096)
   var writes: UInt64 = 0

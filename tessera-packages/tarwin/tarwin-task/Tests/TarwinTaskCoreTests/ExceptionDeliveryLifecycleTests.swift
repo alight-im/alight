@@ -87,6 +87,7 @@ private func withExceptionLifecycle<T>(
         threadStorage: buffer,
         launch: exceptionLaunch(),
         job: 2,
+        processObjectKoid: 77,
         jobs: jobs,
         startTime: 0,
         initialResidentBytes: 0,

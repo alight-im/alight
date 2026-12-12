@@ -379,6 +379,15 @@ public struct ProcessExecutionLifecycle: ~Copyable {
   /// creation here.
   public let job: UInt64
 
+  /// The never-reused kernel object identity of this exact process. This is
+  /// deliberately not the Launcher-visible `launch.identity.process`: launch
+  /// identity is user/service evidence, while system-call composition keys
+  /// exact image associations by the object owner's koid. Recording both
+  /// immutable facts in the execution owner makes a cross-process composition
+  /// input invalid evidence instead of silently dispatching for another
+  /// process.
+  public let processObjectKoid: UInt64
+
   /// Immutable Launcher identity and creation-time object information facts.
   /// `isMain` is read from the validated launch identity itself rather than a
   /// separate constructor bit that could diverge from it.
@@ -414,6 +423,12 @@ public struct ProcessExecutionLifecycle: ~Copyable {
   /// thread is valid execution state and the process has one live member, or
   /// initialization fails before a process object can be published.
   ///
+  /// `processObjectKoid` is the object owner's nonzero never-reused process
+  /// koid, not the Launcher-visible process identity recorded in `launch`.
+  /// It is immutable for the same reason as the launch contract: composition
+  /// must be unable to slide this execution owner onto another process after
+  /// admission.
+  ///
   /// `jobs` is read in the same construction edge because the first thread
   /// is not exempt from job policy. The job must be live and nonterminal,
   /// inherited launch denial must permit the process, the launch contract's
@@ -434,6 +449,7 @@ public struct ProcessExecutionLifecycle: ~Copyable {
     threadStorage: UnsafeMutableBufferPointer<ThreadExecutionSlot>,
     launch: ProcessLaunchContract,
     job: UInt64,
+    processObjectKoid: UInt64,
     jobs: borrowing JobTable,
     startTime: UInt64,
     initialResidentBytes: UInt64,
@@ -442,7 +458,7 @@ public struct ProcessExecutionLifecycle: ~Copyable {
     mainThreadContract: ThreadCreateContract,
     mainThreadRuntime: ThreadRuntimeState
   ) {
-    guard job != 0,
+    guard job != 0, processObjectKoid != 0,
       jobs.contains(job), !jobs.isTerminal(job), jobs.allowsProcessLaunch(in: job),
       jobs.allowsEntitlements(in: job, entitlements: launch.entitlements),
       jobs.allowsQoS(in: job, qos: launch.initialMainThreadQoS),
@@ -460,6 +476,7 @@ public struct ProcessExecutionLifecycle: ~Copyable {
     self.termination = termination
     self.launch = launch
     self.job = job
+    self.processObjectKoid = processObjectKoid
     extendedVectorUnits = mainThreadRuntime.availableUnits
     self.startTime = startTime
     publishedResidentBytes = initialResidentBytes

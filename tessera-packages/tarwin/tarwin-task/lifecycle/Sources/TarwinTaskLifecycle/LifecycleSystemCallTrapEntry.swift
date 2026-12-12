@@ -128,6 +128,29 @@ public enum LifecycleRv64TrapBoundaryOutcome: Equatable {
 }
 
 extension TaskLifecycleRegistry {
+  /// Prove that the execution evidence attached to a classified system call
+  /// is the exact running thread generation and thread/process object
+  /// identity that entered the boundary. The architecture classification
+  /// itself does not consume lifecycle state, so without this gate a
+  /// caller-composed stale or foreign token could still reach the provider,
+  /// and a process koid naming another object could select that object's
+  /// image evidence for this execution owner. This proof is deliberately
+  /// syscall-only: interrupts, probes, copy fixups and kernel evidence are
+  /// not execution acts of the interrupted thread, while user faults prove
+  /// the same generation in their delivery owner.
+  @_semantics("tarwin.context.any")
+  private static func validSystemCallExecution(
+    lifecycle: borrowing ProcessExecutionLifecycle,
+    faulting token: ThreadExecutionToken,
+    threadKoid: UInt64,
+    processKoid: UInt64
+  ) -> Bool {
+    guard threadKoid == token.id, processKoid == lifecycle.processObjectKoid,
+      let snapshot = lifecycle.threadSnapshot(of: token)
+    else { return false }
+    return snapshot.phase == .running
+  }
+
   /// Translate a non-system-call image-bound outcome into the exact boundary
   /// result. Nil is the single case this boundary consumes: ordinary system
   /// call classification.
@@ -278,7 +301,8 @@ extension TaskLifecycleRegistry {
   /// that of `dispatchAarch64SystemCall`.
   // Invariant: the architecture entry runs at most once. The provider and its
   // observer hooks run only after that entry returns exact system-call
-  // classification for the same pinned frame; no frame is dispatched twice.
+  // classification for the same pinned frame and after the generationed
+  // running-thread/object-identity proof; no frame is dispatched twice.
   @_semantics("tarwin.context.any")
   @unsafe public func deliverAarch64TrapWithSystemCalls<P: CallProvider>(
     slot: ArmExceptionVectorSlot,
@@ -333,6 +357,10 @@ extension TaskLifecycleRegistry {
       recordBackingCrashReport: recordBackingCrashReport,
       alreadyAtSafePoint: alreadyAtSafePoint)
     if let outcome = Self.aarch64BoundaryOutcome(trapped) { return outcome }
+    guard Self.validSystemCallExecution(
+      lifecycle: lifecycle, faulting: token, threadKoid: threadKoid,
+      processKoid: processKoid)
+    else { return .invalidSystemCallMachineEvidence }
     return unsafe Self.aarch64SystemCallBoundaryOutcome(
       dispatchAarch64SystemCall(
         frame: frame, process: processKoid, userRange: userRange,
@@ -399,6 +427,10 @@ extension TaskLifecycleRegistry {
       recordBackingCrashReport: recordBackingCrashReport,
       alreadyAtSafePoint: alreadyAtSafePoint)
     if let outcome = Self.aarch64BoundaryOutcome(trapped) { return outcome }
+    guard Self.validSystemCallExecution(
+      lifecycle: lifecycle, faulting: token, threadKoid: threadKoid,
+      processKoid: processKoid)
+    else { return .invalidSystemCallMachineEvidence }
     return unsafe Self.aarch64SystemCallBoundaryOutcome(
       dispatchAarch64SystemCall(
         frame: frame, process: processKoid, userRange: userRange,
@@ -417,7 +449,8 @@ extension TaskLifecycleRegistry {
   /// resumable dispatcher verdict.
   // Invariant: the architecture entry runs at most once. The provider and its
   // observer hooks run only after exact system-call classification of the
-  // same pinned frame; no frame is dispatched twice.
+  // same pinned frame and after the generationed running-thread/object-
+  // identity proof; no frame is dispatched twice.
   @_semantics("tarwin.context.any")
   @unsafe public func deliverX64TrapWithSystemCalls<P: CallProvider>(
     vector: UInt64,
@@ -476,6 +509,10 @@ extension TaskLifecycleRegistry {
       recordBackingCrashReport: recordBackingCrashReport,
       alreadyAtSafePoint: alreadyAtSafePoint)
     if let outcome = Self.x64BoundaryOutcome(trapped) { return outcome }
+    guard Self.validSystemCallExecution(
+      lifecycle: lifecycle, faulting: token, threadKoid: threadKoid,
+      processKoid: processKoid)
+    else { return .invalidSystemCallMachineEvidence }
     return unsafe Self.x64SystemCallBoundaryOutcome(
       dispatchX64SystemCall(
         frame: frame, process: processKoid, userRange: userRange,
@@ -545,6 +582,10 @@ extension TaskLifecycleRegistry {
       recordBackingCrashReport: recordBackingCrashReport,
       alreadyAtSafePoint: alreadyAtSafePoint)
     if let outcome = Self.x64BoundaryOutcome(trapped) { return outcome }
+    guard Self.validSystemCallExecution(
+      lifecycle: lifecycle, faulting: token, threadKoid: threadKoid,
+      processKoid: processKoid)
+    else { return .invalidSystemCallMachineEvidence }
     return unsafe Self.x64SystemCallBoundaryOutcome(
       dispatchX64SystemCall(
         frame: frame, process: processKoid, userRange: userRange,
@@ -563,7 +604,8 @@ extension TaskLifecycleRegistry {
   /// as a resumable dispatcher verdict.
   // Invariant: the architecture entry runs at most once. The provider and its
   // observer hooks run only after exact system-call classification of the
-  // same pinned frame; no frame is dispatched twice.
+  // same pinned frame and after the generationed running-thread/object-
+  // identity proof; no frame is dispatched twice.
   @_semantics("tarwin.context.any")
   @unsafe public func deliverRv64TrapWithSystemCalls<P: CallProvider>(
     cause: RvTrapCause,
@@ -618,6 +660,10 @@ extension TaskLifecycleRegistry {
       recordBackingCrashReport: recordBackingCrashReport,
       alreadyAtSafePoint: alreadyAtSafePoint)
     if let outcome = Self.rv64BoundaryOutcome(trapped) { return outcome }
+    guard Self.validSystemCallExecution(
+      lifecycle: lifecycle, faulting: token, threadKoid: threadKoid,
+      processKoid: processKoid)
+    else { return .invalidSystemCallMachineEvidence }
     return unsafe Self.rv64SystemCallBoundaryOutcome(
       dispatchRv64SystemCall(
         frame: frame, process: processKoid, userRange: userRange,
@@ -684,6 +730,10 @@ extension TaskLifecycleRegistry {
       recordBackingCrashReport: recordBackingCrashReport,
       alreadyAtSafePoint: alreadyAtSafePoint)
     if let outcome = Self.rv64BoundaryOutcome(trapped) { return outcome }
+    guard Self.validSystemCallExecution(
+      lifecycle: lifecycle, faulting: token, threadKoid: threadKoid,
+      processKoid: processKoid)
+    else { return .invalidSystemCallMachineEvidence }
     return unsafe Self.rv64SystemCallBoundaryOutcome(
       dispatchRv64SystemCall(
         frame: frame, process: processKoid, userRange: userRange,

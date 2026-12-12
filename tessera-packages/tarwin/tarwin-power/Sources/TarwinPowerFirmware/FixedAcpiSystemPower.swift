@@ -19,6 +19,10 @@ public enum FixedAcpiSystemPowerFailure: UInt8, Equatable, Sendable, Error {
   /// SLEEP_CONTROL_REG violates ACPI's space, width, offset or PCI
   /// device/function-number contract or is a partially zero optional register.
   case malformedSleepControlRegister = 3
+  /// SLEEP_STATUS_REG violates ACPI's space, width, offset or PCI
+  /// device/function-number contract, is a partially zero optional register,
+  /// or exactly one of the hardware-reduced sleep register pair is present.
+  case malformedSleepStatusRegister = 4
   /// A PM1 control-block address is partially zero, misaligned, outside the
   /// system-memory/system-I/O spaces ACPI gives that register grouping, or
   /// wider than its byte/word access contract.
@@ -73,6 +77,7 @@ public struct FixedAcpiSystemPowerEvidence: Equatable, Sendable {
   public let resetRegister: FixedAcpiGenericAddress?
   public let resetValue: UInt8?
   public let sleepControlRegister: FixedAcpiGenericAddress?
+  public let sleepStatusRegister: FixedAcpiGenericAddress?
   public let pm1aControl: FixedAcpiPowerControlBlock?
   public let pm1bControl: FixedAcpiPowerControlBlock?
 
@@ -80,6 +85,7 @@ public struct FixedAcpiSystemPowerEvidence: Equatable, Sendable {
     revision: UInt8, hardwareReduced: Bool,
     resetRegister: FixedAcpiGenericAddress?, resetValue: UInt8?,
     sleepControlRegister: FixedAcpiGenericAddress?,
+    sleepStatusRegister: FixedAcpiGenericAddress?,
     pm1aControl: FixedAcpiPowerControlBlock?, pm1bControl: FixedAcpiPowerControlBlock?
   ) {
     self.revision = revision
@@ -87,6 +93,7 @@ public struct FixedAcpiSystemPowerEvidence: Equatable, Sendable {
     self.resetRegister = resetRegister
     self.resetValue = resetValue
     self.sleepControlRegister = sleepControlRegister
+    self.sleepStatusRegister = sleepStatusRegister
     self.pm1aControl = pm1aControl
     self.pm1bControl = pm1bControl
   }
@@ -192,15 +199,30 @@ public func fixedAcpiSystemPower<Table: ByteSource>(
   }
 
   var sleepControl: FixedAcpiGenericAddress? = nil
+  var sleepStatus: FixedAcpiGenericAddress? = nil
   if hardwareReduced, length >= 256 {
     let gas = fixedAcpiGAS(table, at: 244)
     if !fixedAcpiGASIsZero(gas) {
       guard gas.address != 0, fixedAcpiByteRegisterValid(gas, pciConfiguration: true)
       else { return .failure(.malformedSleepControlRegister) }
       sleepControl = gas
-    } else {
-      sleepControl = nil
     }
+  }
+  if hardwareReduced, length >= 268 {
+    let gas = fixedAcpiGAS(table, at: 256)
+    if !fixedAcpiGASIsZero(gas) {
+      guard gas.address != 0, fixedAcpiByteRegisterValid(gas, pciConfiguration: true)
+      else { return .failure(.malformedSleepStatusRegister) }
+      sleepStatus = gas
+    }
+  }
+  // ACPI's hardware-reduced sleep register model is one pair: a machine
+  // whose firmware implements sleeping states carries both the control and
+  // the status register, because the control write is meaningless without
+  // the WAK_STS readback and the readback without the entry. Exactly one
+  // present is inconsistent firmware, not a machine with half an interface.
+  if hardwareReduced, (sleepControl == nil) != (sleepStatus == nil) {
+    return .failure(.malformedSleepStatusRegister)
   }
 
   var pm1a: FixedAcpiPowerControlBlock? = nil
@@ -243,5 +265,6 @@ public func fixedAcpiSystemPower<Table: ByteSource>(
     FixedAcpiSystemPowerEvidence(
       revision: revision, hardwareReduced: hardwareReduced,
       resetRegister: resetRegister, resetValue: resetValue,
-      sleepControlRegister: sleepControl, pm1aControl: pm1a, pm1bControl: pm1b))
+      sleepControlRegister: sleepControl, sleepStatusRegister: sleepStatus,
+      pm1aControl: pm1a, pm1bControl: pm1b))
 }

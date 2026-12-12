@@ -46,6 +46,9 @@ private func powerFadt(
     if length >= 256 {
       putGAS(&bytes, at: 244, space: 0, address: 0x8000_0000_1000)
     }
+    if length >= 268 {
+      putGAS(&bytes, at: 256, space: 0, address: 0x8000_0000_2000)
+    }
   } else {
     put32(&bytes, at: 64, 0x1004)
     put32(&bytes, at: 68, 0x1008)
@@ -112,6 +115,55 @@ final class FixedAcpiSystemPowerTests: XCTestCase {
     let sleep = try XCTUnwrap(evidence.sleepControlRegister)
     XCTAssertEqual(sleep.space, 0)
     XCTAssertEqual(sleep.address, 0x8000_0000_1000)
+    let status = try XCTUnwrap(evidence.sleepStatusRegister)
+    XCTAssertEqual(status.space, 0)
+    XCTAssertEqual(status.bitWidth, 8)
+    XCTAssertEqual(status.address, 0x8000_0000_2000)
+  }
+
+  func testHardwareReducedSleepRegistersAreOnePair() throws {
+    // Both present is the complete interface: neither legacy PM1 evidence
+    // nor any legacy fixed-event register exists on this machine.
+    let complete = try fixedAcpiSystemPower(powerFadt(hardwareReduced: true)).get()
+    XCTAssertNotNil(complete.sleepControlRegister)
+    XCTAssertNotNil(complete.sleepStatusRegister)
+    // Neither present is a hardware-reduced machine without sleeping-state
+    // hardware: valid evidence, simply no sleep register pair.
+    var neitherBytes = powerFadt(hardwareReduced: true).bytes
+    for index in 0..<12 {
+      neitherBytes[244 + index] = 0
+      neitherBytes[256 + index] = 0
+    }
+    let neither = try fixedAcpiSystemPower(repairChecksum(TreeBlob(bytes: neitherBytes))).get()
+    XCTAssertNil(neither.sleepControlRegister)
+    XCTAssertNil(neither.sleepStatusRegister)
+    // Exactly one present is inconsistent firmware, not half an interface.
+    var controlOnly = powerFadt(hardwareReduced: true).bytes
+    for index in 0..<12 { controlOnly[256 + index] = 0 }
+    XCTAssertEqual(
+      fixedAcpiSystemPower(repairChecksum(TreeBlob(bytes: controlOnly))),
+      .failure(.malformedSleepStatusRegister))
+    var statusOnly = powerFadt(hardwareReduced: true).bytes
+    for index in 0..<12 { statusOnly[244 + index] = 0 }
+    XCTAssertEqual(
+      fixedAcpiSystemPower(repairChecksum(TreeBlob(bytes: statusOnly))),
+      .failure(.malformedSleepStatusRegister))
+    // The status register answers the same width and space contract.
+    var wide = powerFadt(hardwareReduced: true).bytes
+    wide[257] = 16
+    XCTAssertEqual(
+      fixedAcpiSystemPower(repairChecksum(TreeBlob(bytes: wide))),
+      .failure(.malformedSleepStatusRegister))
+    var badSpace = powerFadt(hardwareReduced: true).bytes
+    badSpace[256] = 4
+    XCTAssertEqual(
+      fixedAcpiSystemPower(repairChecksum(TreeBlob(bytes: badSpace))),
+      .failure(.malformedSleepStatusRegister))
+    var zeroAddress = powerFadt(hardwareReduced: true).bytes
+    put64(&zeroAddress, at: 260, 0)
+    XCTAssertEqual(
+      fixedAcpiSystemPower(repairChecksum(TreeBlob(bytes: zeroAddress))),
+      .failure(.malformedSleepStatusRegister))
   }
 
   func testAnAcpiOneTableCanUseLegacyPowerControl() throws {

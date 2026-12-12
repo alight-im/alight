@@ -672,6 +672,77 @@ final class SystemPowerPortTests: XCTestCase {
     XCTAssertEqual(writes, [UInt32(0xafe0) << 16 | UInt32(9) << 8 | UInt32(0x02)])
   }
 
+  func testHardwareReducedSleepStatusArithmeticIsExact() {
+    XCTAssertTrue(x64ACPIHardwareReducedWakeSignaled(status: 0x80))
+    XCTAssertTrue(x64ACPIHardwareReducedWakeSignaled(status: 0xff))
+    XCTAssertFalse(x64ACPIHardwareReducedWakeSignaled(status: 0x7f))
+    XCTAssertFalse(x64ACPIHardwareReducedWakeSignaled(status: 0))
+    // Write-one-to-clear drops exactly the written bits; a zero write is no
+    // operation, and only bit seven is ever a correct clear request.
+    XCTAssertEqual(x64ACPIHardwareReducedSleepStatusAfterWrite(current: 0x80, write: 0x80), 0)
+    XCTAssertEqual(x64ACPIHardwareReducedSleepStatusAfterWrite(current: 0x80, write: 0), 0x80)
+    XCTAssertEqual(x64acpiHardwareReducedWakeStatusBit, 0x80)
+  }
+
+  func testHardwareReducedSleepRegisterPairValidation() throws {
+    let control = try XCTUnwrap(
+      X64ACPISleepControlRegister(space: 1, bitWidth: 8, bitOffset: 0, address: 0x600))
+    let status = try XCTUnwrap(
+      X64ACPISleepControlRegister(space: 1, bitWidth: 8, bitOffset: 0, address: 0x601))
+    XCTAssertNotNil(X64ACPIHardwareReducedSleepRegisters(control: control, status: status))
+    // One register cannot be both the entry write and the wake readback.
+    XCTAssertNil(X64ACPIHardwareReducedSleepRegisters(control: control, status: control))
+    // Distinct spaces may coincide in address: a system-memory register
+    // and a system-I/O port are different hardware.
+    let memory601 = try XCTUnwrap(
+      X64ACPISleepControlRegister(space: 0, bitWidth: 8, bitOffset: 0, address: 0x1600))
+    XCTAssertNotNil(
+      X64ACPIHardwareReducedSleepRegisters(
+        control: memory601, controlMappedAddress: 0xffff_8000_0000_1600, status: status))
+    // System-memory forms require composition's exact in-page agreeing mapping.
+    let memory = try XCTUnwrap(
+      X64ACPISleepControlRegister(space: 0, bitWidth: 8, bitOffset: 0, address: 0xfed0_0004))
+    XCTAssertNotNil(
+      X64ACPIHardwareReducedSleepRegisters(
+        control: memory, controlMappedAddress: 0xffff_8000_fed0_0004, status: status))
+    XCTAssertNil(
+      X64ACPIHardwareReducedSleepRegisters(
+        control: memory, controlMappedAddress: 0, status: status))
+    XCTAssertNil(
+      X64ACPIHardwareReducedSleepRegisters(
+        control: memory, controlMappedAddress: 0xffff_8000_fed0_0005, status: status))
+  }
+
+  func testHardwareReducedSleepStatusAccessesAreExact() throws {
+    let control = try XCTUnwrap(
+      X64ACPISleepControlRegister(space: 1, bitWidth: 8, bitOffset: 0, address: 0x600))
+    let status = try XCTUnwrap(
+      X64ACPISleepControlRegister(space: 1, bitWidth: 8, bitOffset: 0, address: 0x601))
+    let registers = try XCTUnwrap(
+      X64ACPIHardwareReducedSleepRegisters(control: control, status: status))
+    // The readback names the status register exactly; a missing answer is
+    // absent evidence, not a zero byte.
+    XCTAssertEqual(
+      x64ReadACPIHardwareReducedSleepStatus(
+        registers,
+        read: { space, address in
+          space == .systemIO && address == 0x601 ? 0x80 : nil
+        }),
+      0x80)
+    XCTAssertNil(
+      x64ReadACPIHardwareReducedSleepStatus(registers, read: { _, _ in nil }))
+    // The clear writes exactly bit seven to the status register and nothing
+    // to the control register.
+    var writes: [UInt32] = []
+    let cleared = x64ClearACPIHardwareReducedWakeStatus(
+      registers,
+      write: { space, address, value in
+        writes.append(UInt32(address) << 8 | UInt32(value))
+      })
+    XCTAssertEqual(cleared, 0x80)
+    XCTAssertEqual(writes, [UInt32(0x601) << 8 | UInt32(0x80)])
+  }
+
   func testPM1SleepWakeEnableRequestIsExactAboutTheDisableInversion() {
     let all = x64ACPIPM1SleepWakeEnableRequest(
       X64ACPIPM1SleepWakeArming(
@@ -714,5 +785,219 @@ final class SystemPowerPortTests: XCTestCase {
         read: { _, _ in nil },
         write: { _, _, _ in writes += 1 }))
     XCTAssertEqual(writes, 0)
+  }
+
+  func testGPEWakeArmingByteIsExactPerEvent() {
+    // Byte zero covers events 0-7 of its block's numbering.
+    XCTAssertEqual(
+      x64ACPICPEWakeArmingByte(eventBase: 0, byteIndex: 0, armed: { $0 == 3 || $0 == 0 }),
+      0x09)
+    // Byte one covers events 8-15; arming event 9 sets bit one of that byte.
+    XCTAssertEqual(
+      x64ACPICPEWakeArmingByte(eventBase: 0, byteIndex: 1, armed: { $0 == 9 }), 0x02)
+    // A GPE1 block's numbering begins at its stated base.
+    XCTAssertEqual(
+      x64ACPICPEWakeArmingByte(eventBase: 0x40, byteIndex: 0, armed: { $0 == 0x40 }), 0x01)
+    XCTAssertEqual(
+      x64ACPICPEWakeArmingByte(eventBase: 0x40, byteIndex: 0, armed: { $0 == 0 }), 0x00)
+    // A fully armed byte is all ones; a fully masked byte is zero.
+    XCTAssertEqual(x64ACPICPEWakeArmingByte(eventBase: 0, byteIndex: 2, armed: { _ in true }), 0xff)
+    XCTAssertEqual(x64ACPICPEWakeArmingByte(eventBase: 0, byteIndex: 2, armed: { _ in false }), 0x00)
+  }
+
+  func testGPEWakeArmingProgramsEveryEnableByteExactlyOnce() throws {
+    let gpe0 = try XCTUnwrap(
+      X64ACPICPEBlock(access: .port(0xafe0, accessBytes: 1), byteLength: 16))
+    let gpe1 = try XCTUnwrap(
+      X64ACPICPEBlock(access: .port(0xafe8, accessBytes: 1), byteLength: 8))
+    let blocks = try XCTUnwrap(X64ACPICPEBlocks(gpe0: gpe0, gpe1: gpe1, gpe1Base: 0x40))
+    var writes: [UInt32] = []
+    let write: (X64ACPILegacyControlAccess, UInt8, UInt8) -> Void = { access, offset, value in
+      guard case .port(let port, _) = access else { return }
+      writes.append(UInt32(port) << 16 | UInt32(offset) << 8 | UInt32(value))
+    }
+    // Arm only GPE0 event 3 and GPE1 event 0x45.
+    let count = x64ProgramACPICPEWakeArming(
+      blocks, armed: { $0 == 3 || $0 == 0x45 }, write: write)
+    // GPE0 has eight enable bytes, GPE1 four; every byte written once.
+    XCTAssertEqual(count, 12)
+    XCTAssertEqual(writes.count, 12)
+    // GPE0's enable half begins at offset eight; event 3 is bit three of
+    // byte zero. Every other byte of the block is fully masked.
+    XCTAssertEqual(writes[0], UInt32(0xafe0) << 16 | UInt32(8) << 8 | UInt32(0x08))
+    for index in 1..<8 {
+      XCTAssertEqual(writes[index], UInt32(0xafe0) << 16 | UInt32(8 + index) << 8 | UInt32(0))
+    }
+    // GPE1's enable half begins at offset four; event 0x45 is bit five of
+    // byte zero at the stated base.
+    XCTAssertEqual(writes[8], UInt32(0xafe8) << 16 | UInt32(4) << 8 | UInt32(0x20))
+    for index in 9..<12 {
+      XCTAssertEqual(writes[index], UInt32(0xafe8) << 16 | UInt32(4 + index - 8) << 8 | UInt32(0))
+    }
+  }
+
+  func testGPEScanEnumeratesPendingEventsInAscendingOrder() throws {
+    let gpe0 = try XCTUnwrap(
+      X64ACPICPEBlock(access: .port(0xafe0, accessBytes: 1), byteLength: 16))
+    let gpe1 = try XCTUnwrap(
+      X64ACPICPEBlock(access: .port(0xafe8, accessBytes: 1), byteLength: 8))
+    let blocks = try XCTUnwrap(X64ACPICPEBlocks(gpe0: gpe0, gpe1: gpe1, gpe1Base: 0x40))
+    // GPE0: 16 bytes over ports 0xafe0-0xafef, status halves first.
+    // GPE1: 8 bytes over ports 0xafe8-0xafef distinct access values keyed
+    // by port in the same flat memory for the test.
+    var memory = [UInt8](repeating: 0, count: 64)
+    let read: (X64ACPILegacyControlAccess, UInt8) -> UInt8? = { access, offset in
+      guard case .port(let port, _) = access else { return nil }
+      return memory[Int(offset) + (port == 0xafe8 ? 32 : 0)]
+    }
+    // GPE0 status byte 0 (offset 0) events 1 and 5 pending; enables in the
+    // half at offset 8: event 1 enabled, event 5 masked.
+    memory[0] = 0x22
+    memory[8] = 0x02
+    // GPE0 status byte 2 (offset 2) event 20 pending and enabled: bit four.
+    memory[2] = 0x10
+    memory[10] = 0x10
+    // GPE1 status byte 1 (offset 32 + 1) event 0x4a pending and enabled:
+    // bit two of byte one at base 0x40.
+    memory[33] = 0x04
+    memory[32 + 4 + 1] = 0x04
+    // A masked pending event in GPE1 byte zero is not a cause.
+    memory[32] = 0x01
+    memory[32 + 4] = 0x00
+    var events: [UInt16] = []
+    let gaps = x64ScanACPICPEPendingEvents(blocks, read: read) { events.append($0) }
+    XCTAssertEqual(gaps, 0)
+    XCTAssertEqual(events, [1, 20, 0x4a])
+  }
+
+  func testGPEScanCountsUnreadableBytesAsGaps() throws {
+    let gpe0 = try XCTUnwrap(
+      X64ACPICPEBlock(access: .port(0xafe0, accessBytes: 1), byteLength: 4))
+    let blocks = try XCTUnwrap(X64ACPICPEBlocks(gpe0: gpe0, gpe1: nil, gpe1Base: 0))
+    // Byte zero reads, byte one's status half never answers.
+    let read: (X64ACPILegacyControlAccess, UInt8) -> UInt8? = { _, offset in
+      switch offset {
+      case 0: return 0x01
+      case 1: return nil
+      case 2: return 0x01
+      case 3: return 0xff
+      default: return nil
+      }
+    }
+    var events: [UInt16] = []
+    let gaps = x64ScanACPICPEPendingEvents(blocks, read: read) { events.append($0) }
+    XCTAssertEqual(gaps, 1)
+    XCTAssertEqual(events, [0])
+  }
+
+  func testPM1WakeCauseDecodeIsExactPerBit() {
+    let none = x64ACPIPM1WakeCauseDecode(status: 0)
+    XCTAssertFalse(none.wake)
+    XCTAssertFalse(none.rtcAlarm)
+    XCTAssertFalse(none.powerButton)
+    XCTAssertFalse(none.sleepButton)
+    XCTAssertFalse(none.pciExpressWake)
+    XCTAssertEqual(none.raw, 0)
+    let rtc = x64ACPIPM1WakeCauseDecode(
+      status: x64acpiPM1WakeStatusBit | x64acpiPM1RTCStatusBit)
+    XCTAssertTrue(rtc.wake)
+    XCTAssertTrue(rtc.rtcAlarm)
+    XCTAssertFalse(rtc.powerButton)
+    // PCI Express wake status bit fourteen carries no disable inversion.
+    let pci = x64ACPIPM1WakeCauseDecode(status: x64acpiPM1PCIExpressWakeStatusBit)
+    XCTAssertTrue(pci.pciExpressWake)
+    XCTAssertFalse(pci.wake)
+    // Timer, bus-master, global and the ignored bit are never causes.
+    let noise = x64ACPIPM1WakeCauseDecode(
+      status: x64acpiPM1TimerStatusBit | x64acpiPM1BusMasterStatusBit
+        | x64acpiPM1GlobalStatusBit | x64acpiPM1IgnoredStatusBit)
+    XCTAssertFalse(noise.wake)
+    XCTAssertFalse(noise.rtcAlarm)
+    XCTAssertFalse(noise.powerButton)
+    XCTAssertFalse(noise.sleepButton)
+    XCTAssertFalse(noise.pciExpressWake)
+    XCTAssertEqual(
+      noise.raw,
+      x64acpiPM1TimerStatusBit | x64acpiPM1BusMasterStatusBit
+        | x64acpiPM1GlobalStatusBit | x64acpiPM1IgnoredStatusBit)
+    let buttons = x64ACPIPM1WakeCauseDecode(
+      status: x64acpiPM1PowerButtonStatusBit | x64acpiPM1SleepButtonStatusBit)
+    XCTAssertTrue(buttons.powerButton)
+    XCTAssertTrue(buttons.sleepButton)
+  }
+
+  func testSleepWakePreparationRunsInACPIOrderWithExactValues() throws {
+    let pm1 = try XCTUnwrap(
+      X64ACPIPM1EventBlocks(pm1aPort: 0x1004, pm1bPort: 0x1008, byteLength: 4))
+    let gpe0 = try XCTUnwrap(
+      X64ACPICPEBlock(access: .port(0xafe0, accessBytes: 1), byteLength: 4))
+    let gpes = try XCTUnwrap(X64ACPICPEBlocks(gpe0: gpe0, gpe1: nil, gpe1Base: 0))
+    var log: [UInt32] = []
+    let writePM1: (X64ACPILegacyControlAccess, UInt8, UInt16) -> Void = { access, offset, value in
+      guard case .port(let port, _) = access else { return }
+      log.append(UInt32(port) << 24 | UInt32(offset) << 16 | UInt32(value))
+    }
+    let writeGPE: (X64ACPILegacyControlAccess, UInt8, UInt8) -> Void = { access, offset, value in
+      guard case .port(let port, _) = access else { return }
+      log.append(UInt32(port) << 24 | 0x0080_0000 | UInt32(offset) << 8 | UInt32(value))
+    }
+    let preparation = x64PrepareACPISleepWakes(
+      pm1: pm1,
+      arming: X64ACPIPM1SleepWakeArming(
+        rtcAlarm: true, powerButton: true, sleepButton: false, pciExpressWake: false),
+      timerSupport: false, globalSupport: false,
+      fixedPowerButtonSupport: true, fixedSleepButtonSupport: false,
+      rtcFixedStatusSupport: true, pciExpressWakeSupport: true,
+      gpes: gpes, armedGPE: { $0 == 2 },
+      writePM1: writePM1, writeGPE: writeGPE)
+    // Order: GPE status clears, GPE enable program, PM1 status clear on
+    // both partitions, PM1 enable write on both partitions.
+    // GPE0 is two bytes long per half: status bytes at offsets 0-1,
+    // enable bytes at offsets 2-3. Event 2 is bit two of byte zero.
+    XCTAssertEqual(log[0], UInt32(0xafe0) << 24 | 0x0080_0000 | UInt32(0) << 8 | UInt32(0xff))
+    XCTAssertEqual(log[1], UInt32(0xafe0) << 24 | 0x0080_0000 | UInt32(1) << 8 | UInt32(0xff))
+    XCTAssertEqual(log[2], UInt32(0xafe0) << 24 | 0x0080_0000 | UInt32(2) << 8 | UInt32(0x04))
+    XCTAssertEqual(log[3], UInt32(0xafe0) << 24 | 0x0080_0000 | UInt32(3) << 8 | UInt32(0x00))
+    // PM1 status clear writes the implemented sticky mask at offset zero
+    // of PM1a before PM1b.
+    XCTAssertEqual(log[4], UInt32(0x1004) << 24 | UInt32(0) << 16 | UInt32(x64acpiPM1WriteClearStatusMask))
+    XCTAssertEqual(log[5], UInt32(0x1008) << 24 | UInt32(0) << 16 | UInt32(x64acpiPM1WriteClearStatusMask))
+    // PM1 enable write at the half-length offset two: RTC and power-button
+    // enables armed and supported; sleep button unsupported; PCI Express
+    // unarmed so its disable bit is set and the machine supports it.
+    let expectedEnable = x64acpiPM1RTCEnableBit | x64acpiPM1PowerButtonEnableBit
+      | x64acpiPM1PCIExpressWakeDisableBit
+    XCTAssertEqual(log[6], UInt32(0x1004) << 24 | UInt32(2) << 16 | UInt32(expectedEnable))
+    XCTAssertEqual(log[7], UInt32(0x1008) << 24 | UInt32(2) << 16 | UInt32(expectedEnable))
+    XCTAssertEqual(log.count, 8)
+    XCTAssertEqual(preparation.pm1StatusClear, x64acpiPM1WriteClearStatusMask)
+    XCTAssertEqual(preparation.pm1EnableWritten, expectedEnable)
+    XCTAssertEqual(preparation.gpeStatusBytesCleared, 2)
+    XCTAssertEqual(preparation.gpeEnableBytesWritten, 2)
+  }
+
+  func testSleepWakePreparationWithoutGPEBlocksTouchesOnlyPM1() throws {
+    let pm1 = try XCTUnwrap(
+      X64ACPIPM1EventBlocks(pm1aPort: 0x1004, pm1bPort: nil, byteLength: 4))
+    var pm1Writes = 0
+    var gpeWrites = 0
+    let preparation = x64PrepareACPISleepWakes(
+      pm1: pm1,
+      arming: X64ACPIPM1SleepWakeArming(
+        rtcAlarm: false, powerButton: false, sleepButton: false, pciExpressWake: true),
+      timerSupport: false, globalSupport: false,
+      fixedPowerButtonSupport: false, fixedSleepButtonSupport: false,
+      rtcFixedStatusSupport: false, pciExpressWakeSupport: true,
+      gpes: nil, armedGPE: { _ in false },
+      writePM1: { _, _, _ in pm1Writes += 1 },
+      writeGPE: { _, _, _ in gpeWrites += 1 })
+    // One partition: one status clear, one enable write, no GPE accesses.
+    XCTAssertEqual(pm1Writes, 2)
+    XCTAssertEqual(gpeWrites, 0)
+    // An armed PCI Express wake writes its disable bit clear, and every
+    // other request bit is zero here.
+    XCTAssertEqual(preparation.pm1EnableWritten, 0)
+    XCTAssertEqual(preparation.gpeStatusBytesCleared, 0)
+    XCTAssertEqual(preparation.gpeEnableBytesWritten, 0)
   }
 }

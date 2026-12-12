@@ -94,6 +94,7 @@ func withProjectionLifecycle<T>(
         threadStorage: threadBuffer,
         launch: projectionLaunch(),
         job: 2,
+        processObjectKoid: 0x2222,
         jobs: jobs,
         startTime: 0,
         initialResidentBytes: 0,

@@ -113,6 +113,7 @@ private func withLifecycle<T>(
         launch: launch ?? lifecycleLaunch(
           .aarch64, initialMainThreadQoS: mainQoS, startSuspended: initiallySuspended),
         job: 2,
+        processObjectKoid: 77,
         jobs: jobs,
         startTime: 123_456,
         initialResidentBytes: 128 * 1024,
@@ -342,6 +343,7 @@ private func start(
   func construct(
     rootPolicy: JobPolicy, childPolicy: JobPolicy,
     launch: ProcessLaunchContract? = nil, mainQoS: UInt8 = 2,
+    processObjectKoid: UInt64 = 77,
     tightenRootTo tightenedRootPolicy: JobPolicy? = nil,
     killChildFirst: Bool = false
   ) -> Bool {
@@ -361,6 +363,7 @@ private func start(
           threadStorage: threadBuffer,
           launch: launch ?? lifecycleLaunch(.aarch64, initialMainThreadQoS: mainQoS),
           job: 2,
+          processObjectKoid: processObjectKoid,
           jobs: jobs,
           startTime: 1,
           initialResidentBytes: 1,
@@ -390,6 +393,7 @@ private func start(
   #expect(!construct(rootPolicy: wide, childPolicy: entitlementCappedChild, launch: entitledLaunch))
   #expect(!construct(rootPolicy: wide, childPolicy: launchDeniedChild))
   #expect(!construct(rootPolicy: wide, childPolicy: wide, killChildFirst: true))
+  #expect(!construct(rootPolicy: wide, childPolicy: wide, processObjectKoid: 0))
 }
 
 @Test func threadInformationUpdatesComposeAtomicallyAndStopAtProcessDeath() throws {
@@ -1079,7 +1083,7 @@ private func ceilingPolicy(maxThreads: UInt32, ceiling: UInt8) -> JobPolicy {
       guard var lifecycle = ProcessExecutionLifecycle(
         threadStorage: buffer,
         launch: lifecycleLaunch(.aarch64, requiredIsaFeatures: 0b101),
-        job: 2, jobs: jobs, startTime: 1, initialResidentBytes: 1,
+        job: 2, processObjectKoid: 77, jobs: jobs, startTime: 1, initialResidentBytes: 1,
         initialMappedBytes: 1, mainThreadID: 1,
         mainThreadContract: lifecycleThread(id: 1), mainThreadRuntime: lifecycleRuntime(id: 1))
       else { throw LifecycleTestFailure.construction }
@@ -1200,7 +1204,7 @@ private func ceilingPolicy(maxThreads: UInt32, ceiling: UInt8) -> JobPolicy {
       guard var lifecycle = ProcessExecutionLifecycle(
         threadStorage: buffer,
         launch: lifecycleLaunch(.aarch64, requiredIsaFeatures: 0b001),
-        job: 2, jobs: jobs, startTime: 1, initialResidentBytes: 1,
+        job: 2, processObjectKoid: 77, jobs: jobs, startTime: 1, initialResidentBytes: 1,
         initialMappedBytes: 1, mainThreadID: 1,
         mainThreadContract: lifecycleThread(id: 1), mainThreadRuntime: lifecycleRuntime(id: 1))
       else { throw LifecycleTestFailure.construction }
@@ -1527,6 +1531,7 @@ private func ceilingPolicy(maxThreads: UInt32, ceiling: UInt8) -> JobPolicy {
           threadStorage: threadBuffer,
           launch: launch,
           job: 2,
+          processObjectKoid: 77,
           jobs: jobs,
           startTime: 1,
           initialResidentBytes: 1,
@@ -1598,6 +1603,7 @@ private func ceilingPolicy(maxThreads: UInt32, ceiling: UInt8) -> JobPolicy {
           threadStorage: threadBuffer,
           launch: lifecycleLaunch(.aarch64, initialMainThreadQoS: mainQoS),
           job: 2,
+          processObjectKoid: 77,
           jobs: jobs,
           startTime: 1,
           initialResidentBytes: 1,
