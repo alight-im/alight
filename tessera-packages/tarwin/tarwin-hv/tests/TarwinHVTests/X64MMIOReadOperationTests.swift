@@ -261,6 +261,160 @@ private func x64Compare(
   #expect(equal & 1 == 0 && equal & 0x80 == 0 && equal & (UInt64(1) << 11) == 0)
 }
 
+@Test func x64MemorySourceMultiplyByteWritesAXAndExactUpperHalfFlags() throws {
+  // mul byte [rbx] (f6 /4): AL times memory produces the whole AX lane.
+  // 0x12 * 0x34 is 0x03a8; the nonzero high byte sets CF and OF together.
+  let unsigned = try #require(
+    x64Compare([0xf6, 0x23], registers: [0: 0xffff_ffff_ffff_aa12, 2: UInt64.max]))
+  #expect(unsigned.kind == .mul && unsigned.width == 1 && unsigned.instructionLength == 2)
+  #expect(unsigned.register == 0 && unsigned.exit().registerIndex == 0)
+  var unsignedWrites: [UInt64: UInt64] = [:]
+  let unsignedFlags = unsigned.completeLoad(0x34, flags: 0xd6) { index, word in
+    unsignedWrites[index] = word
+  }
+  #expect(unsignedWrites == [0: 0xffff_ffff_ffff_03a8])
+  #expect(unsignedFlags == 0x8d7)
+
+  // imul byte [rbx] (f6 /5): -2 * 3 is -6. The high byte 0xff is exactly
+  // the sign extension of low byte 0xfa, so CF and OF clear while the
+  // undefined status bits preserve the completion image.
+  let signed = try #require(
+    x64Compare([0xf6, 0x2b], registers: [0: 0xffff_ffff_ffff_aaFE, 2: UInt64.max]))
+  #expect(signed.kind == .imulOne && signed.width == 1)
+  var signedWrites: [UInt64: UInt64] = [:]
+  let signedFlags = signed.completeLoad(3, flags: 0x8d7) { index, word in
+    signedWrites[index] = word
+  }
+  #expect(signedWrites == [0: 0xffff_ffff_ffff_fffa])
+  #expect(signedFlags == 0xd6)
+}
+
+@Test func x64MemorySourceMultiplyMergesWordPairsIntoTheStoppedImages() throws {
+  // mul word [rbx]: 0x1234 * 0x5678 is 0x0626_0060. AX receives the low
+  // word and DX the high word, each merged into its stopped register image.
+  let unsigned = try #require(
+    x64Compare(
+      [0x66, 0xf7, 0x23],
+      registers: [0: 0xaaaa_0000_bbbb_1234, 2: 0x5555_0000_dddd_9999]))
+  #expect(unsigned.kind == .mul && unsigned.width == 2 && unsigned.instructionLength == 3)
+  var writes: [UInt64: UInt64] = [:]
+  let flags = unsigned.completeLoad(0x5678, flags: 0xd6) { index, word in
+    writes[index] = word
+  }
+  #expect(writes == [0: 0xaaaa_0000_bbbb_0060, 2: 0x5555_0000_dddd_0626])
+  #expect(flags == 0x8d7)
+
+  // The signed form's -2 * 3 product fits its low word as a signed value:
+  // DX is the all-ones sign extension and CF/OF clear.
+  let signed = try #require(
+    x64Compare(
+      [0x66, 0xf7, 0x2b],
+      registers: [0: 0xaaaa_0000_bbbb_fffe, 2: 0x5555_0000_dddd_9999]))
+  var signedWrites: [UInt64: UInt64] = [:]
+  let signedFlags = signed.completeLoad(3, flags: 0x8d7) { index, word in
+    signedWrites[index] = word
+  }
+  #expect(signedWrites == [0: 0xaaaa_0000_bbbb_fffa, 2: 0x5555_0000_dddd_ffff])
+  #expect(signedFlags == 0xd6)
+}
+
+@Test func x64MemorySourceMultiplyZeroExtendsDoublewordPairs() throws {
+  // mul dword [rbx]: EAX * memory writes EDX:EAX. Both thirty-two-bit
+  // destination writes zero their upper thirty-two bits regardless of the
+  // stopped images.
+  let unsigned = try #require(
+    x64Compare(
+      [0xf7, 0x23],
+      registers: [0: 0xffff_ffff_ffff_ffff, 2: UInt64.max]))
+  #expect(unsigned.kind == .mul && unsigned.width == 4 && unsigned.instructionLength == 2)
+  var writes: [UInt64: UInt64] = [:]
+  let flags = unsigned.completeLoad(2, flags: 0xd6) { index, word in
+    writes[index] = word
+  }
+  #expect(writes == [0: 0xffff_fffe, 2: 1])
+  #expect(flags == 0x8d7)
+
+  // The signed dword form distinguishes an exact sign extension from a
+  // significant upper half: -2 * 3 fits and clears CF/OF, while
+  // 0x40000000 * 4 does not fit and sets both.
+  let fitting = try #require(
+    x64Compare([0xf7, 0x2b], registers: [0: 0xffff_ffff_ffff_fffe]))
+  var fittingWrites: [UInt64: UInt64] = [:]
+  let fittingFlags = fitting.completeLoad(3, flags: 0x8d7) { index, word in
+    fittingWrites[index] = word
+  }
+  #expect(fittingWrites == [0: 0xffff_fffa, 2: 0xffff_ffff])
+  #expect(fittingFlags == 0xd6)
+
+  let overflowing = try #require(
+    x64Compare([0xf7, 0x2b], registers: [0: 0x4000_0000]))
+  var overflowingWrites: [UInt64: UInt64] = [:]
+  let overflowingFlags = overflowing.completeLoad(4, flags: 0xd6) { index, word in
+    overflowingWrites[index] = word
+  }
+  #expect(overflowingWrites == [0: 0, 2: 1])
+  #expect(overflowingFlags == 0x8d7)
+}
+
+@Test func x64MemorySourceMultiplyWritesFullQuadwordPairs() throws {
+  // mul qword [rbx] with REX.W: UINT64_MAX * 2 is the 128-bit product
+  // 1:fffffffffffffffe.
+  let unsigned = try #require(
+    x64Compare([0x48, 0xf7, 0x23], registers: [0: UInt64.max, 2: UInt64.max]))
+  #expect(unsigned.kind == .mul && unsigned.width == 8 && unsigned.instructionLength == 3)
+  var writes: [UInt64: UInt64] = [:]
+  let flags = unsigned.completeLoad(2, flags: 0xd6) { index, word in
+    writes[index] = word
+  }
+  #expect(writes == [0: 0xffff_ffff_ffff_fffe, 2: 1])
+  #expect(flags == 0x8d7)
+
+  // Signed -2 * 3 is -6: RDX is exactly the sign extension of RAX's low
+  // half, so CF/OF clear. The complete 128-bit shape is still written.
+  let signed = try #require(
+    x64Compare([0x48, 0xf7, 0x2b], registers: [0: 0xffff_ffff_ffff_fffe]))
+  var signedWrites: [UInt64: UInt64] = [:]
+  let signedFlags = signed.completeLoad(3, flags: 0x8d7) { index, word in
+    signedWrites[index] = word
+  }
+  #expect(signedWrites == [0: 0xffff_ffff_ffff_fffa, 2: UInt64.max])
+  #expect(signedFlags == 0xd6)
+
+  // 2^32 * 2^32 is 2^64, whose low qword is zero and whose upper qword is
+  // one rather than a sign extension: CF/OF set.
+  let overflowing = try #require(
+    x64Compare([0x48, 0xf7, 0x2b], registers: [0: 0x1_0000_0000]))
+  var overflowingWrites: [UInt64: UInt64] = [:]
+  let overflowingFlags = overflowing.completeLoad(0x1_0000_0000, flags: 0xd6) { index, word in
+    overflowingWrites[index] = word
+  }
+  #expect(overflowingWrites == [0: 0, 2: 1])
+  #expect(overflowingFlags == 0x8d7)
+}
+
+@Test func x64MemorySourceMultiplyRefusesDivisionAndMalformedEvidenceExactly() {
+  // DIV and IDIV can fault as a function of the device bytes, so they stay
+  // on the architectural escape path; NOT and NEG are memory-destination
+  // read-modify-write operations owned by the ordered-pair decoder.
+  #expect(x64Compare([0xf6, 0x33]) == nil)  // div byte [rbx]
+  #expect(x64Compare([0xf6, 0x3b]) == nil)  // idiv byte [rbx]
+  #expect(x64Compare([0xf6, 0x13]) == nil)  // not byte [rbx]
+  #expect(x64Compare([0xf7, 0x1b]) == nil)  // neg dword [rbx]
+  // MUL and IMUL never write memory, have no register-direct memory form
+  // and carry no immediate after ModRM. Exact length evidence is decisive.
+  #expect(x64Compare([0xf6, 0x23], qualification: 0x42) == nil)
+  #expect(x64Compare([0xf6, 0xe3]) == nil)
+  #expect(x64Compare([0xf0, 0xf6, 0x23]) == nil)
+  #expect(x64Compare([0xf6, 0x23], length: 3) == nil)
+  #expect(x64Compare([0xf6, 0x23], admitted: false) == nil)
+
+  let reads = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+  reads.initialize(to: 0)
+  defer { reads.deallocate() }
+  #expect(x64Compare([0xf0, 0xf6, 0x23], registers: [0: 1], registerReads: reads) == nil)
+  #expect(reads.pointee == 0)
+}
+
 private func x64MemoryModify(
   _ bytes: [UInt8], qualification: UInt64 = 0x42, length: UInt64? = nil,
   address: UInt64 = 0xfeed_0000, longMode: Bool = true, defaultOperand16: Bool = false,

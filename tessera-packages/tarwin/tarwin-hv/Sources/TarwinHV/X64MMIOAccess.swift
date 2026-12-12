@@ -12,7 +12,9 @@
 /// direction/data tuple cannot express their two ordered MMIO effects.
 ///
 /// Vector memory moves (the SSE legacy encodings and their VEX forms of
-/// MOVUPS/UPD/SS/SD, MOVDQA/DQU, MOVD/MOVQ and the low/high half moves) are
+/// MOVUPS/UPD/SS/SD, MOVAPS/APD, MOVDQA/DQU, MOVD/MOVQ, LDDQU and the
+/// low/high half moves, plus the contiguous non-temporal
+/// MOVNTPS/MOVNTPD/MOVNTDQ stores and MOVNTDQA loads) are
 /// single memory effects of width 4, 8, 16, 32 or 64 bytes whose target is
 /// an XMM/YMM/ZMM register, reported as `register` values of
 /// `x64MMIOVectorRegisterBase + index`. A vector access never carries its
@@ -131,8 +133,12 @@ public struct X64MMIOAccess {
     var vexPP: UInt8 = 0
     var vexRext = false
     /// The opcode byte of a VEX or EVEX encoding, which names its instruction
-    /// in the implied 0x0f map directly rather than after a 0x0f escape byte.
+    /// in the prefix-selected map directly rather than after a 0x0f escape
+    /// byte.
     var vexExtended: UInt8? = nil
+    /// The VEX/EVEX opcode map: 1 is the plain 0x0f map and 2 is the
+    /// three-byte 0x0f 38 map. A two-byte VEX prefix implies map 1.
+    var vexMap: UInt8 = 0
     var evex = false
     /// EVEX.L'L: 0 is 128 bits, 1 is 256 and 2 is 512. Value 3 is reserved
     /// for every whole-image move represented here.
@@ -190,6 +196,7 @@ public struct X64MMIOAccess {
         // or merge form this decoder deliberately refuses.
         guard payload >> 3 & 0xf == 0xf else { return nil }
         vex = true
+        vexMap = 1
         rexPresent = false
         rexW = false
         vexRext = payload & 0x80 == 0
@@ -200,10 +207,14 @@ public struct X64MMIOAccess {
         opcode = 0x0f
         haveOpcode = true
       case 0xc4 where longMode && !vex && !evex:
-        // Three-byte VEX. Only the 0x0f map holds plain vector moves.
+        // Three-byte VEX. The plain vector moves are in the 0x0f map and
+        // MOVNTDQA is the one plain contiguous move in the 0x0f 38 map.
         guard let first = nextByte(), let second = nextByte() else { return nil }
-        guard first & 0x1f == 1, second >> 3 & 0xf == 0xf else { return nil }
+        guard first & 0x1c == 0, first & 3 == 1 || first & 3 == 2,
+          second >> 3 & 0xf == 0xf
+        else { return nil }
         vex = true
+        vexMap = first & 3
         rexPresent = false
         vexRext = first & 0x80 == 0
         vexW = second & 0x80 != 0
@@ -220,11 +231,13 @@ public struct X64MMIOAccess {
         // inactive elements are not accessed by hardware, while service as
         // one range would read or write exactly those device bytes.
         guard let p0 = nextByte(), let p1 = nextByte(), let p2 = nextByte() else { return nil }
-        guard p0 & 0x0c == 0, p0 & 3 == 1,
+        let map = p0 & 3
+        guard p0 & 0x0c == 0, map == 1 || map == 2,
           p1 & 4 != 0, p1 >> 3 & 0xf == 0xf,
           p2 & 0x97 == 0
         else { return nil }
         evex = true
+        vexMap = map
         vex = false
         rexPresent = false
         vexW = p1 & 0x80 != 0
@@ -372,6 +385,7 @@ public struct X64MMIOAccess {
         guard let byte = nextByte() else { return nil }
         extended = byte
       }
+      if prefixed, vexMap != 1, extended != 0x2a { return nil }
       switch extended {
       case 0x38:
         // Three-byte map 0x38. MOVBE is its plain scalar memory move: F0
@@ -383,21 +397,45 @@ public struct X64MMIOAccess {
         guard let third = nextByte(), !vex, !evex, !repeatBytePresent
         else { return nil }
         switch third {
+        case 0x2a:
+          // MOVNTDQA xmm, m128. Its non-temporal cache evidence does not
+          // change the contiguous load effect; the bytes merge into the same
+          // whole vector image as any plain integer vector load. The opcode
+          // is defined only in the mandatory 0x66 class and there is no byte
+          // or scalar-width form.
+          guard readFault, class66 else { return nil }
+          vectorMove(16, shape: 1)
         case 0xf0:
           guard readFault else { return nil }
+          accessWidth = operandWidth
+          outputWidth = operandWidth
+          byteReverse = true
         case 0xf1:
           guard writeFault else { return nil }
+          accessWidth = operandWidth
+          outputWidth = operandWidth
+          byteReverse = true
         default:
           return nil
         }
-        accessWidth = operandWidth
-        outputWidth = operandWidth
-        byteReverse = true
       case 0xb6, 0xbe, 0xb7, 0xbf:
         guard readFault, !vex, !evex else { return nil }
         accessWidth = extended == 0xb6 || extended == 0xbe ? 1 : 2
         outputWidth = operandWidth
         signExtend = extended == 0xbe || extended == 0xbf
+      case 0x2a:
+        // VEX/EVEX MOVNTDQA in the 0x0f 38 map. Like the other whole-image
+        // vector moves, VEX.L or EVEX.L'L is the image width; the legacy
+        // encoding is decoded through escape byte 0x38 above instead.
+        guard readFault, prefixed, vexMap == 2, class66 else { return nil }
+        vectorMove(evex ? UInt64(16) << UInt64(evexLL) : (vexL ? 32 : 16), shape: 1)
+      case 0x2b:
+        // MOVNTPS/MOVNTPD memory, xmm/ymm/zmm: whole-vector non-temporal
+        // stores. Write-combining memory ordering is irrelevant to the one
+        // device write; the exact bytes remain the vector-state lanes.
+        guard writeFault, vexMap == 1 || !prefixed, classNone || class66
+        else { return nil }
+        vectorMove(evex ? UInt64(16) << UInt64(evexLL) : (vex && vexL ? 32 : 16), shape: 1)
       case 0xc3:
         // MOVNTI memory, register: the non-temporal scalar integer store.
         // Its write-combining memory-ordering evidence does not change what
@@ -427,6 +465,21 @@ public struct X64MMIOAccess {
           guard !evex, !vexL else { return nil }
           vectorMove(classF3 ? 4 : 8, shape: 1)
         }
+      case 0x28, 0x29:
+        // MOVAPS/MOVAPD whole-image moves. Their alignment requirement is
+        // evidence the faulting CPU already enforced before the data access;
+        // once such an exit exists, the contiguous memory effect itself is
+        // exactly the same shape as its unaligned-moving counterpart.
+        guard extended == 0x28 ? readFault : writeFault, classNone || class66
+        else { return nil }
+        vectorMove(evex ? UInt64(16) << UInt64(evexLL) : (vex && vexL ? 32 : 16), shape: 1)
+      case 0xf0:
+        // LDDQU xmm/ymm, memory: a contiguous integer-vector load. It exists
+        // in the F2 class with legacy and VEX encodings only; despite the
+        // opcode number there is no connection with the scalar three-byte
+        // 0x0f 38 map's MOVBE opcode.
+        guard readFault, classF2, !evex else { return nil }
+        vectorMove(vex && vexL ? 32 : 16, shape: 1)
       case 0x6f, 0x7f:
         // MOVDQA/MOVDQU. The unprefixed opcode is the MMX form, outside the
         // vector-register state this representation covers.
@@ -457,6 +510,11 @@ public struct X64MMIOAccess {
         // MOVQ m64, xmm, the dedicated quadword store.
         guard writeFault, class66, !evex else { return nil }
         vectorMove(8, shape: 1)
+      case 0xe7:
+        // MOVNTDQ memory, xmm/ymm/zmm, the integer-vector non-temporal
+        // whole-image store. It exists only in the mandatory 0x66 class.
+        guard writeFault, vexMap == 1 || !prefixed, class66 else { return nil }
+        vectorMove(evex ? UInt64(16) << UInt64(evexLL) : (vex && vexL ? 32 : 16), shape: 1)
       case 0x12, 0x16:
         // MOVLPS/MOVLPD and MOVHPS/MOVHPD loads: eight bytes into the low or
         // the high lane, the rest of the register image preserved. VEX forms

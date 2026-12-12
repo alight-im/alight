@@ -18,7 +18,9 @@
 /// digit seven, the TEST register and immediate forms 0x84/0x85 and
 /// 0xf6/0xf7 digit zero, the read-only BT forms 0x0f a3 and 0x0f ba
 /// digit four, the truncated signed multiply forms IMUL register,memory
-/// (0x0f af) and IMUL register,memory,immediate (0x69 and 0x6b), and CRC32
+/// (0x0f af) and IMUL register,memory,immediate (0x69 and 0x6b), the
+/// one-operand unsigned and signed multiplication forms MUL/IMUL of
+/// 0xf6/0xf7 digits four and five, and CRC32
 /// memory,accumulator forms 0xf2 0x0f 0x38 0xf0/0xf1, the ADX memory-source
 /// ADCX/ADOX forms 0x66/0xf3 0x0f 0x38 0xf6, the memory-source POPCNT
 /// form 0xf3 0x0f 0xb8, the CMOVcc register,memory forms 0x0f 0x40
@@ -30,17 +32,18 @@
 /// status flag. A zero-source BSF or BSR likewise writes no destination.
 /// It does not
 /// collapse memory-destination read-modify-write instructions into this
-/// read-only shape. The one-operand multiplication and division digits of
-/// 0xf6/0xf7 are not represented: MUL and the one-operand IMUL write the
-/// double-width DX:AX register pair rather than one target, and DIV/IDIV can
-/// raise a fault that depends on the device bytes themselves, which a load
-/// completion cannot become.
+/// read-only shape. The one-operand MUL and IMUL forms write their
+/// double-width AX or DX:AX register pair through the same completion
+/// callback, so both architectural destination halves are exact fault-time
+/// state. DIV and IDIV are not represented: they can raise a fault that
+/// depends on the device bytes themselves, which a load completion cannot
+/// become.
 public enum X64MMIOArithmeticKind {
   case add, or, adc, sbb, and, sub, xor, cmp
   case test, bt
   case inc, dec, not, neg
   case bts, btr, btc
-  case imul, crc32, adcx, adox, popcnt
+  case imul, mul, imulOne, crc32, adcx, adox, popcnt
   case cmov, bsf, bsr, tzcnt, lzcnt
   case xadd, cmpxchg, cmpxchg8b
   case rol, ror, rcl, rcr, shl, shr, sar
@@ -52,7 +55,9 @@ public struct X64MMIOReadOperation {
   public let width: UInt64
   public let instructionLength: UInt64
   /// Architectural ModRM order for a register target, or
-  /// `x64MMIONoTargetRegister` for CMP.
+  /// `x64MMIONoTargetRegister` for CMP and the other flag-only forms. A
+  /// one-operand multiplication names RAX here because the fixed record has
+  /// one register word; completion writes the architectural AX or DX:AX pair.
   public let register: UInt64
   public let kind: X64MMIOArithmeticKind
 
@@ -83,6 +88,10 @@ public struct X64MMIOReadOperation {
   /// through 0x0f 0x4f. Zero for every other operation, which has no
   /// predicate to evaluate.
   private let cmovCondition: UInt8
+  /// RDX at fault time for a word-or-wider one-operand multiply. Only the
+  /// sixteen-bit form needs those stopped upper bits when it merges DX;
+  /// wider forms replace the whole architectural output width.
+  private let originalPairedRegister: UInt64
 
   static func mask(_ width: UInt64) -> UInt64 {
     width == 8 ? UInt64.max : (UInt64(1) << (width * 8)) - 1
@@ -234,7 +243,8 @@ public struct X64MMIOReadOperation {
     var requiredDigit: UInt64?
     var byteRegisterOperand = false
     var writesRegister = true
-    let operation: X64MMIOArithmeticKind
+    var groupThree = false
+    var operation: X64MMIOArithmeticKind
 
     if opcodeEscape {
       if opcodeMap38 {
@@ -325,11 +335,14 @@ public struct X64MMIOReadOperation {
         memoryIsLeft = true
         writesRegister = false
       case 0xf6, 0xf7:
+        // TEST, MUL and IMUL share this group with operations this decoder
+        // cannot represent. The digit selects the shape after ModRM is read;
+        // only TEST carries an immediate.
         operation = .test
         memoryIsLeft = true
         writesRegister = false
         usesRegisterOperand = false
-        requiredDigit = 0
+        groupThree = true
       default:
         return nil
       }
@@ -364,7 +377,24 @@ public struct X64MMIOReadOperation {
     let digit = UInt64((modrm >> 3) & 7)
     var registerIndex: UInt64 = 0
     var byteLane: UInt64 = 0
-    if let requiredDigit {
+    if groupThree {
+      switch digit {
+      case 0:
+        operation = .test
+      case 4:
+        operation = .mul
+        memoryIsLeft = false
+        writesRegister = true
+      case 5:
+        operation = .imulOne
+        memoryIsLeft = false
+        writesRegister = true
+      default:
+        // NOT and NEG are memory read-modify-write operations, while DIV and
+        // IDIV can raise a device-data-dependent fault. None is this shape.
+        return nil
+      }
+    } else if let requiredDigit {
       // Other digits of these groups are either memory read-modify-write
       // instructions or operations with additional register effects, never
       // this read-only shape.
@@ -417,7 +447,7 @@ public struct X64MMIOReadOperation {
     guard skipBytes(displacement) else { return nil }
 
     var immediateOperand: UInt64 = 0
-    if !usesRegisterOperand {
+    if !usesRegisterOperand && operation != .mul && operation != .imulOne {
       let immediateBytes: UInt64
       switch opcode {
       case 0x80, 0x83, 0xf6, 0xba, 0x6b:
@@ -447,9 +477,11 @@ public struct X64MMIOReadOperation {
     // decoder callback.
     let operand: UInt64
     let originalRegister: UInt64
+    let originalPairedRegister: UInt64
     if usesRegisterOperand {
       let raw = readGPR(registerIndex)
       originalRegister = raw
+      originalPairedRegister = 0
       if operation == .crc32 {
         // The accumulator input is always the destination's low doubleword,
         // independent of the source width or REX.W's destination width.
@@ -457,8 +489,19 @@ public struct X64MMIOReadOperation {
       } else {
         operand = accessWidth == 1 && byteLane != 0 ? (raw >> 8) & 0xff : raw & Self.mask(accessWidth)
       }
+    } else if operation == .mul || operation == .imulOne {
+      // The multiplicand is the implicit accumulator, never an immediate or
+      // the ModRM digit. Capture both output registers before the memory
+      // exit so a machine-owner rewrite cannot become part of the same
+      // instruction's operand or writeback image. A byte product writes only
+      // AX, so it has no paired DX image to preserve.
+      let raw = readGPR(0)
+      originalRegister = raw
+      originalPairedRegister = accessWidth == 1 ? 0 : readGPR(2)
+      operand = raw & Self.mask(accessWidth)
     } else {
       originalRegister = 0
+      originalPairedRegister = 0
       operand = immediateOperand
     }
 
@@ -471,6 +514,7 @@ public struct X64MMIOReadOperation {
     self.byteLane = byteLane
     cmovCondition = operation == .cmov ? opcode & 0xf : 0
     self.outputWidth = outputWidth
+    self.originalPairedRegister = originalPairedRegister
     self.register = writesRegister ? registerIndex : x64MMIONoTargetRegister
     kind = operation
   }
@@ -508,6 +552,93 @@ public struct X64MMIOReadOperation {
     return (originalRegister & ~laneMask) | ((masked & 0xff) << shift)
   }
 
+  /// The exact double-width product and flag image of the one-operand MUL
+  /// and IMUL forms. CF and OF agree for each form: MUL sets them when the
+  /// upper half is nonzero, IMUL when the upper half is not the sign
+  /// extension of the lower half. The other status bits are architecturally
+  /// undefined; as with the truncated multiply this composition preserves
+  /// the completion image rather than inventing data-dependent values.
+  private static func oneOperandMultiply(
+    _ kind: X64MMIOArithmeticKind, multiplicand: UInt64, multiplier: UInt64,
+    width: UInt64, flags: UInt64
+  ) -> (low: UInt64, high: UInt64, flags: UInt64) {
+    let mask = Self.mask(width)
+    let bits = width * 8
+    let sign = UInt64(1) << (bits - 1)
+    let multiplicand = multiplicand & mask
+    let multiplier = multiplier & mask
+    let low: UInt64
+    let high: UInt64
+    let significantUpperHalf: Bool
+    if kind == .mul {
+      if width == 8 {
+        let product = multiplicand.multipliedFullWidth(by: multiplier)
+        low = product.low
+        high = product.high
+      } else {
+        let product = multiplicand * multiplier
+        low = product & mask
+        high = (product >> bits) & mask
+      }
+      significantUpperHalf = high != 0
+    } else {
+      func signedOperand(_ value: UInt64) -> Int64 {
+        if width == 8 { return Int64(bitPattern: value) }
+        var wide = value & mask
+        if wide & sign != 0 { wide |= ~mask }
+        return Int64(bitPattern: wide)
+      }
+      if width == 8 {
+        let product = signedOperand(multiplicand).multipliedFullWidth(
+          by: signedOperand(multiplier))
+        low = product.low
+        high = UInt64(bitPattern: product.high)
+        let extensionHigh: Int64 = low & sign != 0 ? -1 : 0
+        significantUpperHalf = product.high != extensionHigh
+      } else {
+        let product = signedOperand(multiplicand) &* signedOperand(multiplier)
+        let raw = UInt64(bitPattern: product)
+        low = raw & mask
+        high = (raw >> bits) & mask
+        significantUpperHalf = signedOperand(low) != product
+      }
+    }
+    let carryAndOverflow = UInt64(1) | UInt64(1) << 11
+    var next = flags & ~carryAndOverflow
+    if significantUpperHalf { next |= carryAndOverflow }
+    return (low, high, next)
+  }
+
+  /// Write the architectural destination pair of a one-operand multiply.
+  /// A byte product writes the whole AX lane; wider forms write the low half
+  /// to the accumulator and the high half to its DX pair. Thirty-two-bit
+  /// writes zero-extend both registers in sixty-four-bit mode exactly like
+  /// every other dword register destination, while the sixteen-bit form
+  /// merges AX and DX into their stopped images.
+  private func writeMultiplyResult(
+    low: UInt64, high: UInt64, writeGPR: (UInt64, UInt64) -> Void
+  ) {
+    if width == 1 {
+      let ax = (low & 0xff) | ((high & 0xff) << 8)
+      writeGPR(0, (originalRegister & ~UInt64(0xffff)) | ax)
+      return
+    }
+    let lowWrite: UInt64
+    let highWrite: UInt64
+    if width == 8 {
+      lowWrite = low
+      highWrite = high
+    } else if width == 4 {
+      lowWrite = low & 0xffff_ffff
+      highWrite = high & 0xffff_ffff
+    } else {
+      lowWrite = (originalRegister & ~UInt64(0xffff)) | (low & 0xffff)
+      highWrite = (originalPairedRegister & ~UInt64(0xffff)) | (high & 0xffff)
+    }
+    writeGPR(0, lowWrite)
+    writeGPR(2, highWrite)
+  }
+
   /// Evaluate one integer ALU operation at `width` and produce both its
   /// width-masked result and the complete following RFLAGS image. `inputFlags`
   /// is the stopped image at instruction fetch time, so ADC and SBB cannot
@@ -516,6 +647,12 @@ public struct X64MMIOReadOperation {
     _ kind: X64MMIOArithmeticKind, left: UInt64, right: UInt64, width: UInt64,
     inputFlags: UInt64, flags: UInt64
   ) -> (result: UInt64, flags: UInt64) {
+    if kind == .mul || kind == .imulOne {
+      let product = oneOperandMultiply(
+        kind, multiplicand: left, multiplier: right, width: width, flags: flags)
+      return (product.low, product.flags)
+    }
+
     if kind == .crc32 {
       // CRC32C accumulation over the source operand's reflected bytes. Its
       // division polynomial is 0x11edc6f41; reflected byte-at-a-time feedback
@@ -870,7 +1007,7 @@ public struct X64MMIOReadOperation {
       default: result = left
       }
       carryOut = selected
-    case .imul, .crc32, .adcx, .adox, .popcnt, .cmov, .bsf, .bsr, .tzcnt, .lzcnt, .rol, .ror, .rcl, .rcr, .shl, .shr, .sar, .cmpxchg8b:
+    case .imul, .mul, .imulOne, .crc32, .adcx, .adox, .popcnt, .cmov, .bsf, .bsr, .tzcnt, .lzcnt, .rol, .ror, .rcl, .rcr, .shl, .shr, .sar, .cmpxchg8b:
       // These operations evaluate and publish in their own exact clauses
       // above and never reach the shared integer publication. CMPXCHG8B is
       // decoded only by the memory-destination state machine, whose compare
@@ -949,6 +1086,15 @@ public struct X64MMIOReadOperation {
   ) -> UInt64 {
     let mask = Self.mask(width)
     let memory = value & mask
+    if kind == .mul || kind == .imulOne {
+      // Memory is the multiplier and the accumulator captured at fault time
+      // is the multiplicand. The pair writes are one instruction retirement:
+      // no ordinary single-register writeback shape is involved.
+      let product = Self.oneOperandMultiply(
+        kind, multiplicand: operand, multiplier: memory, width: width, flags: flags)
+      writeMultiplyResult(low: product.low, high: product.high, writeGPR: writeGPR)
+      return product.flags
+    }
     if kind == .cmov {
       // The memory read is unconditional, but the destination write is the
       // predicate's only effect and a false predicate writes nothing at
