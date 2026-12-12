@@ -3,7 +3,8 @@ import XCTest
 
 /// Idle pull from the placement board (section 12.8, TS-110): the board
 /// knows which CPUs have waiting work, the donor is the one an exhaustive
-/// search picks, and the cost does not grow with the machine.
+/// search picks in the full-scan cases, and empty parts of the machine cost
+/// no donor-discovery scan steps.
 final class SMPIdlePullTests: XCTestCase {
   private struct Generator {
     var state: UInt64
@@ -216,6 +217,140 @@ final class SMPIdlePullTests: XCTestCase {
     }
     guard case .migrated(_, 2_777, 0, _) = outcome else { return XCTFail("\(outcome)") }
     XCTAssertNotEqual(fixture.heart(0).pointee.runnableLoad, 0)
+  }
+
+  /// A dense run of waiting work in the idle CPU's own cluster must not hide
+  /// the rest of the system after none of that run may move. Donor discovery
+  /// skips the wrong partition one contiguous segment at a time, so even far
+  /// more same-cluster waiting CPUs than the donor probe budget cannot
+  /// consume the outside-system scan.
+  func testPullSkipsImmovableClusterRunAndFindsOutsideDonor() {
+    let clusterDonors = 40
+    var topology = (0...clusterDonors).map { index in
+      SMPTopology(
+        cluster: index == clusterDonors ? 1 : 0,
+        features: index == 0 ? ~(UInt64(1) << 40) : .max,
+        energy: 1)
+    }
+    // Every CPU but the first is one placement class member of one of two
+    // dense cluster runs. CPU 0 is idle; CPUs 1...39 each carry waiting work
+    // whose placement needs a feature CPU 0 lacks. CPU 40 carries one movable
+    // waiting thread in the rest of the system.
+    topology[0].energyPlacementClass = 1
+    for index in 1...clusterDonors { topology[index].energyPlacementClass = 1 }
+    let fixture = SMPFixture(topology)
+    for cpu in 1..<clusterDonors {
+      let running = UInt64(cpu * 10)
+      XCTAssertTrue(fixture.heart(cpu).pointee.create(id: running, qos: SchedClass.normal))
+      XCTAssertNotNil(fixture.heart(cpu).pointee.wake(running, now: 0))
+      XCTAssertTrue(fixture.heart(cpu).pointee.create(id: running + 1, qos: SchedClass.normal))
+      XCTAssertNotNil(fixture.heart(cpu).pointee.wake(running + 1, now: 1))
+    }
+    let outside = UInt64(clusterDonors * 10)
+    XCTAssertTrue(fixture.heart(clusterDonors).pointee.create(id: outside, qos: SchedClass.normal))
+    XCTAssertNotNil(fixture.heart(clusterDonors).pointee.wake(outside, now: 0))
+    XCTAssertTrue(fixture.heart(clusterDonors).pointee.create(id: outside + 1, qos: SchedClass.normal))
+    XCTAssertNotNil(fixture.heart(clusterDonors).pointee.wake(outside + 1, now: 1))
+
+    let environments = fixture.environments()
+    let outcome = withLedger(clusters: 2) { ledger in
+      fixture.withCoordinator { coordinator in
+        environments.withUnsafeBufferPointer {
+          coordinator.pullIntoIdleCPU(
+            0, now: 10, environments: $0, ledger: &ledger,
+            placement: { thread, _ in
+              SchedulerThreadPlacement(
+                job: 7,
+                requiredFeatures: thread < outside ? UInt64(1) << 40 : 0,
+                demand: 100, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true)
+            },
+            migrateMachineFrame: { _, _, _ in true })
+        }
+      }
+    }
+    guard case .migrated(let thread, let from, let to, _) = outcome else {
+      return XCTFail("\(outcome)")
+    }
+    XCTAssertEqual(thread, outside + 1)
+    XCTAssertEqual(from, clusterDonors)
+    XCTAssertEqual(to, 0)
+  }
+
+  /// Repeated donor discovery across one dense contiguous run of waiting
+  /// work in the wrong cluster partition. Every candidate is immovable, so
+  /// the machine never drains; the outside-system stage must skip the run as
+  /// one segment rather than visit its thousands of CPUs on every pull.
+  func testIdlePullBenchmarkSkipsDenseWrongPartitionSegment() {
+    let cpus = SchedulerSMPCoordinator<SMPMachine>.maximumCPUs
+    let split = cpus / 2
+    let topology = (0..<cpus).map { index in
+      SMPTopology(
+        cluster: UInt32(index < split ? 0 : 1),
+        features: index == 0 ? ~(UInt64(1) << 40) : .max,
+        energy: 8)
+    }
+    let fixture = SMPFixture(topology)
+    for cpu in 1..<split {
+      let running = UInt64(10_000 + cpu * 2)
+      XCTAssertTrue(fixture.heart(cpu).pointee.create(id: running, qos: SchedClass.normal))
+      XCTAssertNotNil(fixture.heart(cpu).pointee.wake(running, now: 0))
+      XCTAssertTrue(fixture.heart(cpu).pointee.create(id: running + 1, qos: SchedClass.normal))
+      XCTAssertNotNil(fixture.heart(cpu).pointee.wake(running + 1, now: 1))
+    }
+    let environments = fixture.environments()
+    withLedger(clusters: 2) { ledger in
+      fixture.withCoordinator { coordinator in
+        environments.withUnsafeBufferPointer { environmentBuffer in
+          measureOperations {
+            let outcome = coordinator.pullIntoIdleCPU(
+              0, now: 10, environments: environmentBuffer, ledger: &ledger,
+              placement: { _, _ in
+                SchedulerThreadPlacement(
+                  job: 7, requiredFeatures: UInt64(1) << 40, demand: 100,
+                  jobUsedPpb: 0, jobLimitPpb: .max, entitled: true)
+              },
+              migrateMachineFrame: { _, _, _ in true })
+            guard case .rejected(let rejection) = outcome else { return XCTFail("\(outcome)") }
+            guard case .destinationRejected(let cpu) = rejection else {
+              return XCTFail("\(rejection)")
+            }
+            XCTAssertEqual(cpu, 0)
+          }
+        }
+      }
+    }
+  }
+
+  /// Repeated idle-pull donor discovery on the largest machine whose every
+  /// logical CPU is its own placement class. No CPU has waiting work, so the
+  /// waiting bitmap must answer directly; walking every distinct class or
+  /// segment merely to discover that fact is visible in wall time here.
+  func testIdlePullBenchmarkWithEveryCPUItsOwnClassAndNothingWaiting() {
+    let cpus = SchedulerSMPCoordinator<SMPMachine>.maximumCPUs
+    let topology = (0..<cpus).map { index in
+      var cpu = SMPTopology(cluster: UInt32(index / 4), energy: 8)
+      cpu.energyPlacementClass = UInt16(index + 1)
+      return cpu
+    }
+    let fixture = SMPFixture(topology)
+    for cpu in 1..<cpus {
+      XCTAssertTrue(fixture.heart(cpu).pointee.create(id: UInt64(10_000 + cpu), qos: SchedClass.normal))
+      XCTAssertNotNil(fixture.heart(cpu).pointee.wake(UInt64(10_000 + cpu), now: 0))
+      _ = fixture.heart(cpu).pointee.dispatch(now: 1)
+    }
+    let environments = fixture.environments()
+    withLedger(clusters: (cpus + 3) / 4) { ledger in
+      fixture.withCoordinator { coordinator in
+        environments.withUnsafeBufferPointer { environmentBuffer in
+          measureOperations {
+            let outcome = pull(
+              coordinator, into: 0, now: 10, environments: environmentBuffer, ledger: &ledger)
+            guard case .rejected(let reason) = outcome else { return XCTFail("\(outcome)") }
+            XCTAssertEqual(reason, .noBalancingCandidate)
+          }
+        }
+      }
+    }
   }
 
   /// Mean cost of one idle pull on a machine where every other CPU runs one

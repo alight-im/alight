@@ -45,6 +45,9 @@ private final class TxPinReleaseStore {
 }
 
 public final class NetTxBridge {
+  /// Largest Ethernet header a tagged or untagged resolution writes.
+  private static let scatterHeaderBytes = 18
+
   private var bridge: TxBridge
   private let packets: UnsafeMutableBufferPointer<TxSlot>
   private let flows: UnsafeMutableBufferPointer<TxFlow>
@@ -53,6 +56,9 @@ public final class NetTxBridge {
   private let pool: UnsafeMutableRawBufferPointer
   private let freeSlots: UnsafeMutableBufferPointer<UInt32>
   private let pinStorage: UnsafeMutableBufferPointer<UInt64>
+  /// One fixed Ethernet-header extent for synchronous scatter resolution.
+  /// It is serialized with the bridge and never retained by an emitted view.
+  private let scatterHeaderScratch: UnsafeMutableRawBufferPointer
   /// Release callbacks of referenced pins in fixed owner memory (decision
   /// NET-172), keyed by the caller's pin. Pin identity, ordering and
   /// offload metadata are the bridge's `TxPinTable`; this hosted adaptation
@@ -101,12 +107,15 @@ public final class NetTxBridge {
       return nil
     }
 
+    let scatterHeaderScratch = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: Self.scatterHeaderBytes, alignment: 1)
     bridge = consume formatted
     self.packets = packets
     self.flows = flows
     self.pool = pool
     self.freeSlots = freeSlots
     self.pinStorage = pinStorage
+    self.scatterHeaderScratch = scatterHeaderScratch
     self.releaseStore = releaseStore
     releaseTable = releaseStore.table
     self.attribute = attribute
@@ -135,6 +144,7 @@ public final class NetTxBridge {
     flows.deallocate()
     pinStorage.deinitialize()
     pinStorage.deallocate()
+    scatterHeaderScratch.deallocate()
     freeSlots.deinitialize()
     freeSlots.deallocate()
     pool.deallocate()
@@ -223,22 +233,29 @@ public final class NetTxBridge {
   }
 
   /// As `drain` for an Ethernet interface: every due packet goes through
-  /// the interface's link, which frames it for `emit` or holds it while
+  /// the interface's link, which frames it for `emitView` or holds it while
   /// the next hop's address resolves. A packet the link holds or cannot
   /// route has left the queue, so one silent neighbor never stalls the
   /// flows behind it; only a full ring (the link reporting backpressure)
   /// leaves the packet queued. `unreachable` hears of packets the link
-  /// refused for want of a route or an answering neighbor, by flow.
+  /// refused for want of a route or an answering neighbor, by flow. Each
+  /// frame view ends with `emitView`; a ring publishes or copies it
+  /// synchronously, so no hosted array copy stands between fixed transmit
+  /// memory and the device contract.
   @discardableResult
-  public func drain(
+  public func drainViews(
     at now: UInt64, congested: Bool, link: EthernetLink,
     read: ((UInt64) -> UnsafeRawBufferPointer?)? = nil,
     unreachable: (UInt64, LinkUnreachable) -> Void = { _, _ in },
-    emit: (LinkFrame) -> Bool
+    emitView: (EthernetTransmitView) -> Bool
   ) -> Int {
     drain(at: now, congested: congested, read: read) { bytes, flow, offloads, segmentSize, _ in
-      switch link.output(
-        Array(bytes), offloads: offloads, segmentSize: segmentSize, at: now, emit: emit)
+      // The byte view ends with this synchronous transmit call. A held
+      // packet is copied into the link's fixed resolution storage; a sent
+      // one never copies into the hosted array form at all.
+      switch link.outputViews(
+        PacketBytes(bytes), offloads: offloads, segmentSize: segmentSize, at: now,
+        emitView: emitView)
       {
       case .backpressure:
         return false
@@ -249,6 +266,38 @@ public final class NetTxBridge {
       }
       return true
     }
+  }
+
+  /// Hosted array compatibility form of `drainViews`: each emitted frame is
+  /// copied into the owned byte array the legacy ring contract carries.
+  @discardableResult
+  public func drain(
+    at now: UInt64, congested: Bool, link: EthernetLink,
+    read: ((UInt64) -> UnsafeRawBufferPointer?)? = nil,
+    unreachable: (UInt64, LinkUnreachable) -> Void = { _, _ in },
+    emit: (LinkFrame) -> Bool
+  ) -> Int {
+    drainViews(
+      at: now, congested: congested, link: link, read: read, unreachable: unreachable,
+      emitView: { emit(LinkFrame($0)) })
+  }
+
+  /// Drain scatter/gather referenced packets as DMA-vector views. The
+  /// vector memory's owner lends it through `withVectors`; neither that
+  /// memory nor payload memory is copied here. The vector view is valid
+  /// only for the synchronous `transmit` call. False transmit is
+  /// backpressure and leaves the packet queued.
+  @discardableResult
+  public func drainScatterViews(
+    at now: UInt64, congested: Bool,
+    withVectors: (UInt64, (UnsafeBufferPointer<NetDmaVector>) -> Bool) -> Bool,
+    transmit: (UnsafeBufferPointer<NetDmaVector>, UInt64, UInt32, UInt32, UInt16) -> Bool
+  ) -> Int {
+    bridge.drainScatter(
+      at: now, congested: congested,
+      withVectors: withVectors,
+      release: { pin, disposition in completeReferenced(pin, disposition: disposition) },
+      transmit: transmit)
   }
 
   /// Drain scatter/gather referenced packets as DMA vectors. The vector
@@ -262,15 +311,70 @@ public final class NetTxBridge {
     readVectors: (UInt64) -> [NetDmaVector]?,
     transmit: ([NetDmaVector], UInt64, UInt32, UInt32, UInt16) -> Bool
   ) -> Int {
-    bridge.drainScatter(
+    drainScatterViews(
       at: now, congested: congested,
       withVectors: { pin, use in
-        guard let vectors = readVectors(pin) else { return false }
-        return vectors.withUnsafeBufferPointer { use($0) }
+        withoutActuallyEscaping(use) { use in
+          guard let vectors = readVectors(pin) else { return false }
+          return vectors.withUnsafeBufferPointer { use($0) }
+        }
       },
-      release: { pin, disposition in completeReferenced(pin, disposition: disposition) },
       transmit: { vectors, flow, offloads, segmentSize, vlanTag in
         transmit(Array(vectors), flow, offloads, segmentSize, vlanTag)
+      })
+  }
+
+  /// As `drainScatterViews` for an Ethernet interface, with vector and
+  /// packet memory lent where it lies. `readPacket` resolves the caller pin
+  /// to the contiguous IP header bytes; that memory must remain valid while
+  /// the pin is outstanding. `emitScatterView` receives the resolved Ethernet
+  /// header and original vector list as synchronous views, so a capable ring
+  /// publishes them without the hosted array copies. Control frames produced
+  /// by neighbor resolution are likewise synchronous views for
+  /// `emitFrameView`.
+  @discardableResult
+  public func drainScatterViews(
+    at now: UInt64, congested: Bool, link: EthernetLink,
+    withVectors: (UInt64, (UnsafeBufferPointer<NetDmaVector>) -> Bool) -> Bool,
+    readPacket: (UInt64) -> UnsafeRawBufferPointer?,
+    unreachable: (UInt64, LinkUnreachable) -> Void = { _, _ in },
+    emitFrameView: (EthernetTransmitView) -> Bool,
+    emitScatterView: (LinkScatterView, UInt64) -> Bool
+  ) -> Int {
+    var packet: UnsafeRawBufferPointer?
+    return bridge.drainScatter(
+      at: now, congested: congested,
+      withVectors: { pin, use in
+        guard let header = readPacket(pin) else { return false }
+        packet = header
+        return withoutActuallyEscaping(use) { use in withVectors(pin, use) }
+      },
+      release: { pin, disposition in completeReferenced(pin, disposition: disposition) },
+      transmit: { vectors, flow, offloads, segmentSize, _ in
+        guard let packet,
+          packet.count <= vectors.reduce(0, { $0 + Int($1.bytes) }),
+          Int(vectors.first?.bytes ?? 0) >= packet.count
+        else { return false }
+        var writer = PacketWriter(scatterHeaderScratch)
+        let resolution = link.writeHeader(
+          forPacket: packet, at: now, into: &writer, emitView: emitFrameView)
+        switch resolution {
+        case .waiting:
+          return false
+        case .malformed:
+          break
+        case .unreachable(let reason):
+          unreachable(flow, reason)
+        case .written(vlanTag: let tag, hardwareTag: let hardware):
+          var wireOffloads = offloads
+          if hardware { wireOffloads |= netFrameOffloadVlan }
+          return emitScatterView(
+            LinkScatterView(
+              header: writer.written, vectors: vectors, offloads: wireOffloads,
+              segmentSize: segmentSize, vlanTag: hardware ? tag : 0),
+            flow)
+        }
+        return true
       })
   }
 

@@ -8,11 +8,12 @@ import TarwinNetWire
 /// uses `RxDriver` directly (decision NET-094).
 ///
 /// Serialized with the worker: composition calls complete() from the same
-/// task loop that runs the pass, one record per ring-completion pop. Copy
-/// semantics are deliberate: the pool slot must be reusable immediately,
-/// and the wire bytes are small against the copy cost of endpoint delivery
-/// itself. Zero-copy handoff is the deeper composition the lane pin
-/// ownership already anticipates.
+/// task loop that runs the pass, one record per ring-completion pop. A
+/// completed frame is a synchronous view of its pool slot. Ordinary packet
+/// admission copies it once into fixed ingress staging, since the slot must
+/// be reusable immediately; it no longer detours through a hosted array.
+/// Pin ownership is the deeper zero-copy handoff this composition already
+/// carries.
 public final class NetRxDriver {
   private let laneBytes: UnsafeMutableRawBufferPointer
   private let slotStorage: UnsafeMutableBufferPointer<RxSlot>
@@ -20,8 +21,9 @@ public final class NetRxDriver {
   private let retryStorage: UnsafeMutableBufferPointer<UInt64>
   private let driver: RxDriver
   /// The DMA frame pool. Exposed because the platform's DMA domain mapper
-  /// needs the exact region to make device-visible; composition never
-  /// reads or writes it except copying completed frames out.
+  /// needs the exact region to make device-visible; composition otherwise
+  /// touches a slot only through the synchronous completion view before
+  /// refilling it.
   public let pool: UnsafeMutableRawBufferPointer
   private let iovaForSlot: (Int) -> UInt64
   public let queueCount: Int, slotsPerQueue: Int
@@ -115,28 +117,34 @@ public final class NetRxDriver {
       iovaForSlot: iovaForSlot,
       consume: { bytes, offloads, segmentSize, _ in
         worker.deliver(
-          Array(bytes), queue: queue, offloads: offloads, segmentSize: segmentSize)
+          PacketBytes(bytes), queue: queue, offloads: offloads, segmentSize: segmentSize)
       })
   }
 
   /// As `complete(queue:record:worker:sync:ring:)` for an Ethernet
   /// interface: the completed frame goes through the interface's link,
   /// which answers address resolution itself and gives the worker the IP
-  /// packet with the tag and padding removed. `emit` transmits the link's
-  /// own frames.
+  /// packet with the tag and padding removed. `emitView` transmits the
+  /// link's own frames where they lie; each view ends with its synchronous
+  /// transmit call.
   @discardableResult
   public func complete(
     queue: Int, record: borrowing RingRecord, worker: NetWorker, link: EthernetLink,
-    at now: UInt64, emit: (LinkFrame) -> Bool,
+    at now: UInt64, emitView: (EthernetTransmitView) -> Bool,
     sync: (UInt64) -> Bool, ring: inout RingEndpoint
   ) -> Completion {
     driver.complete(
       queue: queue, record: record, sync: sync, ring: &ring,
       iovaForSlot: iovaForSlot,
       consume: { bytes, offloads, segmentSize, tag in
-        switch link.input(Array(bytes), offloads: offloads, vlanTag: tag, at: now, emit: emit) {
+        switch link.inputViews(
+          PacketBytes(bytes), offloads: offloads, vlanTag: tag, at: now,
+          emitView: emitView)
+        {
         case .packet(let packet):
           // The tag is the link's business; the worker sees the other reports.
+          // Admission copies the packet into fixed ingress staging before
+          // this synchronous ring-buffer view is reused.
           return worker.deliver(
             packet, queue: queue, offloads: offloads & ~netFrameOffloadVlan,
             segmentSize: segmentSize)
@@ -146,5 +154,19 @@ public final class NetRxDriver {
           return false
         }
       })
+  }
+
+  /// Hosted array compatibility form of Ethernet completion. Each control
+  /// frame the link emits is copied into the owned byte array the legacy
+  /// ring contract carries.
+  @discardableResult
+  public func complete(
+    queue: Int, record: borrowing RingRecord, worker: NetWorker, link: EthernetLink,
+    at now: UInt64, emit: (LinkFrame) -> Bool,
+    sync: (UInt64) -> Bool, ring: inout RingEndpoint
+  ) -> Completion {
+    complete(
+      queue: queue, record: record, worker: worker, link: link, at: now,
+      emitView: { emit(LinkFrame($0)) }, sync: sync, ring: &ring)
   }
 }

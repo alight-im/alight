@@ -1741,6 +1741,21 @@ final class NetWorkerDatagramTests: XCTestCase {
     XCTAssertFalse(worker.deliver(frame(p0, 0x12), queue: 2))
   }
 
+  /// Ingress geometry is explicit input backpressure: fixed slots do not
+  /// grow under a burst, an overlarge frame never occupies one, and a pass
+  /// retires the slots it consumes.
+  func testFixedIngressCapacityIsInputBackpressure() {
+    let ingress = RssIngress(queueCount: 1, capacity: 2, frameBytes: 4)!
+    let worker = NetWorker(
+      capacity: 8, interface: 1, epoch: 1, entropy: { (77, nil) }, rssIngress: ingress)
+    XCTAssertFalse(worker.deliver([0, 0, 0, 0, 0], queue: 0))
+    XCTAssertTrue(worker.deliver([0, 1], queue: 0))
+    XCTAssertTrue(worker.deliver([0, 2], queue: 0))
+    XCTAssertFalse(worker.deliver([0, 3], queue: 0))
+    worker.runPass(at: 1)
+    XCTAssertTrue(worker.deliver([0, 3], queue: 0))
+  }
+
   func testIPv6SourceFragmentationUsesWorkerLinkMtu() throws {
     let local: [UInt8] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1]
     let remote: [UInt8] = [0x20, 0x01, 0x0d, 0xb8, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 2]

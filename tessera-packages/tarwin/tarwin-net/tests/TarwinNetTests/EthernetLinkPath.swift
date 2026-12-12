@@ -54,6 +54,13 @@ final class EthernetLinkPathTests: XCTestCase {
 
     var fromA: [LinkFrame] = [], fromB: [LinkFrame] = []
     var unreachable: [UInt64] = []
+    /// The test wire owns arrays, exactly as a ring copies a synchronous
+    /// view into its own descriptor memory before the emit call returns.
+    func copied(_ view: EthernetTransmitView) -> LinkFrame {
+      LinkFrame(
+        bytes: Array(view.bytes.base), offloads: view.offloads,
+        segmentSize: view.segmentSize, vlanTag: view.vlanTag)
+    }
     /// B's device: takes a posted buffer, removes the tag from the frame
     /// on the wire, reports it, and completes the buffer.
     func receiveAtB(_ wire: [UInt8], at now: UInt64) -> NetRxDriver.Completion {
@@ -76,7 +83,11 @@ final class EthernetLinkPathTests: XCTestCase {
         bytes: UInt32(bytes.count), offloads: netFrameOffloadVlan, vlanTag: tag)!.record()
       return driver.complete(
         queue: 0, record: done, worker: worker, link: b, at: now,
-        emit: { fromB.append($0); return true }, sync: { _ in true }, ring: &producer)
+        emitView: { view in
+          fromB.append(copied(view))
+          return true
+        },
+        sync: { _ in true }, ring: &producer)
     }
     /// What B's tag-inserting device transmits for a request.
     func wireFromB(_ frame: LinkFrame) -> [UInt8] {
@@ -100,7 +111,12 @@ final class EthernetLinkPathTests: XCTestCase {
     // Both leave the queue although neither next hop is known yet: the
     // silent neighbor does not hold the other flow back.
     XCTAssertEqual(
-      bridge.drain(at: 0, congested: false, link: a, emit: { fromA.append($0); return true }), 2)
+      bridge.drainViews(
+        at: 0, congested: false, link: a,
+        emitView: { view in
+          fromA.append(copied(view))
+          return true
+        }), 2)
     XCTAssertEqual(a.held, 2)
 
     var now: UInt64 = 1
@@ -110,7 +126,13 @@ final class EthernetLinkPathTests: XCTestCase {
         XCTAssertNotEqual(receiveAtB(frame.bytes, at: now), .rejected)
       }
       if !fromB.isEmpty {
-        _ = a.input(wireFromB(fromB.removeFirst()), at: now) { fromA.append($0); return true }
+        let wire = wireFromB(fromB.removeFirst())
+        wire.withPacketBytes {
+          _ = a.inputViews($0, at: now, emitView: { view in
+            fromA.append(copied(view))
+            return true
+          })
+        }
       }
       now += 1
     }
@@ -122,7 +144,7 @@ final class EthernetLinkPathTests: XCTestCase {
 
     // The unanswered next hop is given up on and reported.
     var rounds = 0
-    while a.held > 0, let next = a.service(at: now, emit: { _ in true }), rounds < 64 {
+    while a.held > 0, let next = a.serviceViews(at: now, emitView: { _ in true }), rounds < 64 {
       now = max(next, now + 1)
       rounds += 1
     }
@@ -141,9 +163,9 @@ final class EthernetLinkPathTests: XCTestCase {
           connection: 0, bytes: datagram([1], to: [192, 0, 2, 1]), notBefore: 0, flow: 11,
           background: false)))
     XCTAssertEqual(
-      bridge.drain(
+      bridge.drainViews(
         at: now, congested: false, link: a, unreachable: { flow, _ in unreachable.append(flow) },
-        emit: { _ in true }), 1)
+        emitView: { _ in true }), 1)
     XCTAssertEqual(unreachable, [11])
 
     // A full ring leaves the packet queued, and it goes out once there is room.
@@ -151,9 +173,15 @@ final class EthernetLinkPathTests: XCTestCase {
       bridge.publish(
         NetEgress(
           connection: 0, bytes: datagram([4], to: b4), notBefore: 0, flow: 5, background: false)))
-    XCTAssertEqual(bridge.drain(at: now, congested: false, link: a, emit: { _ in false }), 0)
     XCTAssertEqual(
-      bridge.drain(at: now, congested: false, link: a, emit: { fromA.append($0); return true }), 1)
+      bridge.drainViews(at: now, congested: false, link: a, emitView: { _ in false }), 0)
+    XCTAssertEqual(
+      bridge.drainViews(
+        at: now, congested: false, link: a,
+        emitView: { view in
+          fromA.append(copied(view))
+          return true
+        }), 1)
     XCTAssertEqual(receiveAtB(fromA.removeFirst().bytes, at: now), .delivered(bytes: 14 + 29))
   }
 }

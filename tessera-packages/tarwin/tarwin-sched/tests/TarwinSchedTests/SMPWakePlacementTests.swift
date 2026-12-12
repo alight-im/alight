@@ -449,7 +449,95 @@ final class SMPWakePlacementTests: XCTestCase {
           }
         }
       }
-      XCTAssertLessThanOrEqual(evaluations, classes * 3, "\(cpus) CPUs")
+      XCTAssertEqual(evaluations, classes, "\(cpus) CPUs")
+    }
+  }
+
+  /// All-distinct placement classes are the adversarial case for tier-aware
+  /// wake selection. Exact energy evidence must be evaluated once for each
+  /// class in one wake: repeating that scan for every losing tier makes the
+  /// operation quadratic on this machine shape.
+  func testExactEnergyEvaluationRunsOncePerClassOnAllDistinctMachine() {
+    for cpus in [128, 1_024] {
+      let topology = (0..<cpus).map { index in
+        var cpu = SMPTopology(cluster: UInt32(index / 4), energy: 8)
+        cpu.energyPlacementClass = UInt16(index + 1)
+        return cpu
+      }
+      let fixture = SMPFixture(topology)
+      for cpu in 0..<cpus {
+        XCTAssertTrue(fixture.heart(cpu).pointee.create(id: UInt64(10_000 + cpu), qos: SchedClass.normal))
+        XCTAssertNotNil(fixture.heart(cpu).pointee.wake(UInt64(10_000 + cpu), now: 0))
+      }
+      XCTAssertTrue(fixture.heart(0).pointee.create(id: 9, qos: SchedClass.normal))
+      let environments = fixture.environments()
+      var evaluations = 0
+      withLedger(clusters: (cpus + 3) / 4) { ledger in
+        fixture.withCoordinator { coordinator in
+          environments.withUnsafeBufferPointer { environmentBuffer in
+            let outcome = coordinator.wake(
+              thread: 9, resident: 0, now: 100, job: 7, requiredFeatures: 0,
+              demand: 100_000_000, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true,
+              environments: environmentBuffer, ledger: &ledger,
+              energyEvaluation: { _, _ in
+                evaluations += 1
+                return SchedulerWakeEnergyEvaluation(
+                  meetsDemand: true, machineCapacityPpb: 1_000_000_000, energyCost: 8)
+              },
+              migrateMachineFrame: { _, _, _ in true })
+            if case .rejected(let reason) = outcome { XCTFail("\(reason)") }
+          }
+        }
+      }
+      XCTAssertEqual(evaluations, cpus, "\(cpus) CPUs, each its own class")
+    }
+  }
+
+  /// Repeated wake selection on the largest machine whose every logical CPU
+  /// is its own placement class. The workload deliberately leaves every CPU
+  /// loaded, forcing both the class scan and the bounded loaded-member sample;
+  /// repeated invocation makes a quadratic tier scan visible in wall time.
+  func testWakeBenchmarkWithEveryCPUItsOwnClass() {
+    let cpus = SchedulerSMPCoordinator<SMPMachine>.maximumCPUs
+    let topology = (0..<cpus).map { index in
+      var cpu = SMPTopology(cluster: UInt32(index / 4), energy: 8)
+      cpu.energyPlacementClass = UInt16(index + 1)
+      return cpu
+    }
+    let fixture = SMPFixture(topology)
+    for cpu in 0..<cpus {
+      XCTAssertTrue(fixture.heart(cpu).pointee.create(id: UInt64(10_000 + cpu), qos: SchedClass.normal))
+      XCTAssertNotNil(fixture.heart(cpu).pointee.wake(UInt64(10_000 + cpu), now: 0))
+    }
+    XCTAssertTrue(fixture.heart(0).pointee.create(id: 9, qos: SchedClass.normal))
+    let environments = fixture.environments()
+    withLedger(clusters: (cpus + 3) / 4) { ledger in
+      fixture.withCoordinator { coordinator in
+        environments.withUnsafeBufferPointer { environmentBuffer in
+          var now = UInt64(100)
+          var resident = 0
+          measureOperations {
+            let outcome = coordinator.wake(
+              thread: 9, resident: resident, now: now, job: 7, requiredFeatures: 0,
+              demand: 100_000_000, jobUsedPpb: 0, jobLimitPpb: .max, entitled: true,
+              environments: environmentBuffer, ledger: &ledger,
+              energyEvaluation: { _, _ in
+                SchedulerWakeEnergyEvaluation(
+                  meetsDemand: true, machineCapacityPpb: 1_000_000_000, energyCost: 8)
+              },
+              migrateMachineFrame: { _, _, _ in true })
+            let chosen: Int
+            switch outcome {
+            case .woke(let cpu, _), .migrated(_, let cpu, _): chosen = cpu
+            case .rejected(let reason): return XCTFail("\(reason)")
+            }
+            resident = chosen
+            now += 10
+            XCTAssertNotNil(fixture.heart(chosen).pointee.block(9, now: now))
+            now += 10
+          }
+        }
+      }
     }
   }
 

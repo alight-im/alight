@@ -2888,9 +2888,12 @@ public struct NeighborTable {
   }
 }
 
-/// `RssLanes` owning its storage and the staged frames' bytes, over array
-/// frames. The staging area doubles when it fills, so staging is bounded
-/// only by what the callers bound. Copies name the same staging.
+/// `RssInputLanes` owning its lane storage and one fixed byte extent for
+/// every staging slot, over array frames at the hosted boundary. The staging
+/// area never grows: capacity and per-frame bytes are composition memory
+/// geometry, fullness is input backpressure, and input can consume a frame
+/// where it lies through the packet-view form (decision NET-187). Copies
+/// name the same staging.
 public struct RssIngress {
   public struct Frame: Equatable, Sendable {
     public let bytes: [UInt8]
@@ -2910,16 +2913,23 @@ public struct RssIngress {
   }
 
   private final class Storage {
-    var words: UnsafeMutableBufferPointer<UInt64>
-    var lanes: RssLanes
-    /// Bytes of each staged frame, by the name staging gave it.
-    var bytes: [[UInt8]]
-    init(words: UnsafeMutableBufferPointer<UInt64>, lanes: RssLanes) {
+    let words: UnsafeMutableBufferPointer<UInt64>
+    let bytes: UnsafeMutableRawBufferPointer
+    let lanes: RssInputLanes
+
+    init(
+      words: UnsafeMutableBufferPointer<UInt64>, bytes: UnsafeMutableRawBufferPointer,
+      lanes: RssInputLanes
+    ) {
       self.words = words
+      self.bytes = bytes
       self.lanes = lanes
-      bytes = Array(repeating: [], count: lanes.capacity)
     }
-    deinit { words.deallocate() }
+
+    deinit {
+      bytes.deallocate()
+      words.deallocate()
+    }
   }
 
   public let key: RssKey?
@@ -2927,97 +2937,116 @@ public struct RssIngress {
   /// Hash-slot indirection entries. Nil means the queue count itself is a
   /// power of two and the masked hash is already the queue number.
   public let indirection: [Int]?
+  /// Simultaneous staged-frame and per-frame byte geometry.
+  public let capacity: Int
+  public let frameBytes: Int
   private let storage: Storage
 
   private static func lanes(
-    key: RssKey?, queueCount: Int, indirection: [Int]?, capacity: Int
-  ) -> (UnsafeMutableBufferPointer<UInt64>, RssLanes)? {
+    key: RssKey?, queueCount: Int, indirection: [Int]?, capacity: Int, frameBytes: Int
+  ) -> (UnsafeMutableBufferPointer<UInt64>, UnsafeMutableRawBufferPointer, RssInputLanes)? {
     guard
-      let count = RssLanes.storageWords(
-        capacity: capacity, queueCount: queueCount, indirectionCount: indirection?.count ?? 0)
+      let wordCount = RssLanes.storageWords(
+        capacity: capacity, queueCount: queueCount, indirectionCount: indirection?.count ?? 0),
+      let byteCount = RssInputLanes.byteStorageCount(capacity: capacity, frameBytes: frameBytes)
     else { return nil }
-    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: count)
-    let formatted: RssLanes?
+    let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: wordCount)
+    let bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: byteCount, alignment: 8)
+    let formatted: RssInputLanes?
     if let indirection {
       formatted = indirection.withUnsafeBufferPointer {
-        RssLanes(
-          formatting: words, key: key, queueCount: queueCount, indirection: $0,
-          capacity: capacity)
+        RssInputLanes(
+          formatting: words, bytes: bytes, key: key, queueCount: queueCount, indirection: $0,
+          capacity: capacity, frameBytes: frameBytes)
       }
     } else {
-      formatted = RssLanes(formatting: words, key: key, queueCount: queueCount, capacity: capacity)
+      formatted = RssInputLanes(
+        formatting: words, bytes: bytes, key: key, queueCount: queueCount,
+        capacity: capacity, frameBytes: frameBytes)
     }
     guard let formatted else {
+      bytes.deallocate()
       words.deallocate()
       return nil
     }
-    return (words, formatted)
+    return (words, bytes, formatted)
   }
 
-  public init?(key: RssKey? = nil, queueCount: Int, indirection: [Int]? = nil) {
+  /// Format hosted staging. The default byte extent admits every packet of
+  /// this stack's non-jumbogram IP profile; a composition that knows its
+  /// driver's smaller maximum frame may state that smaller extent exactly.
+  public init?(
+    key: RssKey? = nil, queueCount: Int, indirection: [Int]? = nil,
+    capacity: Int = 64, frameBytes: Int = IpReassembly.largestDatagram
+  ) {
     guard
-      let (words, lanes) = Self.lanes(
-        key: key, queueCount: queueCount, indirection: indirection, capacity: 64)
+      let (words, bytes, lanes) = Self.lanes(
+        key: key, queueCount: queueCount, indirection: indirection,
+        capacity: capacity, frameBytes: frameBytes)
     else { return nil }
     self.key = key
     self.queueCount = queueCount
     self.indirection = indirection
-    storage = Storage(words: words, lanes: lanes)
+    self.capacity = capacity
+    self.frameBytes = frameBytes
+    storage = Storage(words: words, bytes: bytes, lanes: lanes)
   }
 
   public func steeringQueue(for packet: [UInt8], arrivalQueue: Int) -> Int? {
     packet.withPacketBytes { storage.lanes.steeringQueue(for: $0, arrivalQueue: arrivalQueue) }
   }
 
-  /// Stage one frame. False means the driver reported a queue outside the
-  /// registered interface shape; ownership of the frame remains with the
-  /// caller rather than silently entering the wrong lane.
+  /// Stage one frame already held in memory. The result distinguishes an
+  /// unknown hardware queue, fixed-slot fullness and an overlarge frame;
+  /// every refusal leaves ownership with the caller.
   @discardableResult
-  public mutating func enqueue(
+  public func enqueue(
+    _ packet: PacketBytes, arrivalQueue: Int, offloads: UInt32 = 0, segmentSize: UInt32 = 0,
+    tunnel: UInt64? = nil
+  ) -> RssInputStaging {
+    storage.lanes.enqueue(
+      packet, arrivalQueue: arrivalQueue, offloads: offloads, segmentSize: segmentSize,
+      tunnel: tunnel)
+  }
+
+  /// Stage one array frame. False is the union of the fixed-memory refusal
+  /// cases above; ownership of the frame remains with the caller.
+  @discardableResult
+  public func enqueue(
     _ bytes: [UInt8], arrivalQueue: Int, offloads: UInt32 = 0, segmentSize: UInt32 = 0,
     tunnel: UInt64? = nil
   ) -> Bool {
-    while true {
-      let staging = bytes.withPacketBytes {
-        storage.lanes.enqueue(
-          $0, arrivalQueue: arrivalQueue, offloads: offloads, segmentSize: segmentSize,
-          tunnel: tunnel)
-      }
-      switch staging {
-      case .staged(let name):
-        storage.bytes[name] = bytes
-        return true
-      case .unknownQueue:
-        return false
-      case .full:
-        let capacity = storage.lanes.capacity
-        guard
-          let (words, larger) = Self.lanes(
-            key: key, queueCount: queueCount, indirection: indirection, capacity: capacity * 2)
-        else { return false }
-        guard storage.lanes.move(into: larger) else {
-          words.deallocate()
-          return false
-        }
-        storage.words.deallocate()
-        storage.words = words
-        storage.lanes = larger
-        storage.bytes.append(contentsOf: Array(repeating: [], count: capacity))
-      }
+    bytes.withPacketBytes {
+      if case .staged = enqueue(
+        $0, arrivalQueue: arrivalQueue, offloads: offloads, segmentSize: segmentSize,
+        tunnel: tunnel)
+      { return true }
+      return false
     }
   }
 
   public var pending: Int { storage.lanes.pending }
 
+  /// Consume the oldest frame where it lies. Removal happens after `body`
+  /// returns, so input may stage a frame reentrantly without overwriting
+  /// the packet it is still reading.
+  @discardableResult
+  public func withFirstPacket<R>(_ body: (RssInputFrame) -> R) -> R? {
+    storage.lanes.withOldest(body)
+  }
+
   /// Take one frame in persistent round-robin lane order; each lane is
-  /// first in, first out.
-  public mutating func dequeue() -> Frame? {
-    guard let staged = storage.lanes.dequeue() else { return nil }
-    let bytes = storage.bytes[staged.name]
-    storage.bytes[staged.name] = []
-    return Frame(
-      bytes: bytes, arrivalQueue: staged.arrivalQueue, steeringQueue: staged.steeringQueue,
-      offloads: staged.offloads, segmentSize: staged.segmentSize, tunnel: staged.tunnel)
+  /// first in, first out. This hosted compatibility form copies the fixed
+  /// bytes before the slot is freed.
+  public func dequeue() -> Frame? {
+    var frame: Frame?
+    withFirstPacket { input in
+      frame = Frame(
+        bytes: packetCopy(input.bytes), arrivalQueue: input.arrivalQueue,
+        steeringQueue: input.steeringQueue, offloads: input.offloads,
+        segmentSize: input.segmentSize, tunnel: input.tunnel)
+    }
+    return frame
   }
 }
 

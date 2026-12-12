@@ -221,6 +221,23 @@ final class EthernetLinkTests: XCTestCase {
     XCTAssertEqual(b.input([1, 2, 3], at: 2) { _ in true }, .dropped(.malformed))
   }
 
+  /// The packet-view ingress form exposes exactly the packet the array
+  /// compatibility form copies: Ethernet framing and padding are already
+  /// gone, while the bytes remain synchronous input memory.
+  func testPacketViewInputTrimsEthernetPaddingWhereItLies() {
+    let b = link(mac: macB, v4: b4)
+    let sent = packet4(from: a4, to: b4)
+    var frame = macB + macA + [8, 0] + sent
+    frame += [UInt8](repeating: 0, count: 60 - frame.count)
+    let accepted = frame.withPacketBytes { raw in
+      switch b.inputViews(raw, at: 1, emitView: { _ in true }) {
+      case .packet(let packet): return Array(packet.base) == sent
+      case .consumed, .dropped: return false
+      }
+    }
+    XCTAssertTrue(accepted)
+  }
+
   func testRingBackpressureKeepsHeldPacketsUntilTheRingHasRoom() {
     let a = link(mac: macA, v4: a4), b = link(mac: macB, v4: b4)
     let wire = Wire()

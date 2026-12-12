@@ -1648,22 +1648,40 @@ public final class NetWorker {
     operationStore.submit(operation)
   }
 
-  /// Queue one ingress wire frame — RX-ring delivery or loopback
-  /// reinjection both arrive here; the pass orders them. `queue` is the
-  /// hardware ring that delivered the frame. False means the queue is not
-  /// part of this interface's RSS shape, so the frame is not accepted into
-  /// the input pipeline at all.
-  @discardableResult
+  /// Queue one ingress wire frame already held in memory — RX-ring delivery
+  /// or tunnel injection both arrive here; the pass orders them. `queue` is
+  /// the hardware ring that delivered the frame. False means the queue is
+  /// not part of this interface's RSS shape, every fixed staging slot is
+  /// occupied, or the frame exceeds the generation's staging extent, so the
+  /// frame is not accepted into the input pipeline at all.
+  ///
   /// `offloads`/`segmentSize` are the driver's receive-completion report,
   /// carried verbatim from the ring: a UDP segmentation bit means the frame
   /// is one coalesced train the pass must split before endpoint demux.
+  @discardableResult
+  public func deliver(
+    _ frame: PacketBytes, queue: Int = 0, offloads: UInt32 = 0, segmentSize: UInt32 = 0,
+    tunnelSource: UInt64? = nil
+  ) -> Bool {
+    if case .staged = ingress.enqueue(
+      frame, arrivalQueue: queue, offloads: offloads, segmentSize: segmentSize,
+      tunnel: tunnelSource)
+    { return true }
+    return false
+  }
+
+  /// Hosted array form of fixed ingress admission. The array is only viewed;
+  /// staging itself copies into the fixed slot it owns.
+  @discardableResult
   public func deliver(
     _ frame: [UInt8], queue: Int = 0, offloads: UInt32 = 0, segmentSize: UInt32 = 0,
     tunnelSource: UInt64? = nil
   ) -> Bool {
-    ingress.enqueue(
-      frame, arrivalQueue: queue, offloads: offloads, segmentSize: segmentSize,
-      tunnel: tunnelSource)
+    frame.withPacketBytes {
+      deliver(
+        $0, queue: queue, offloads: offloads, segmentSize: segmentSize,
+        tunnelSource: tunnelSource)
+    }
   }
 
   /// Streams whose handshake completed and that no accept has taken — the
@@ -3912,112 +3930,102 @@ public final class NetWorker {
   ) {
     clock = now
     let publish = publishEgress
-    // The array form can view an ingress packet the wire chain already owns,
-    // so it costs nothing there. Fixed-memory inputs render for an
-    // array-shaped policy only when that policy is actually consulted:
-    // train segments live in re-heading scratch and loopback frames live in
-    // the fixed ring.
-    let datagramWirePermit: (UInt64, UInt32, [UInt8]) -> Bool
+    // Fixed-memory inputs render for an array-shaped policy only when that
+    // policy is actually consulted: RSS-staged packets and train segments
+    // live in their fixed input or re-heading memory, and loopback frames
+    // live in the fixed ring.
     let datagramPacketPolicy: (UInt64, UInt32, PacketBytes) -> Bool
     if let datagramPacketPermit {
-      datagramWirePermit = { process, interface, packet in
-        packet.withPacketBytes { view in
-          datagramPacketPermit(process, interface, view)
-            && (datagramPermit?(process, interface, packet) ?? true)
-        }
-      }
       datagramPacketPolicy = { process, interface, packet in
         datagramPacketPermit(process, interface, packet)
           && (datagramPermit?(process, interface, packetCopy(packet)) ?? true)
       }
     } else if let datagramPermit {
-      datagramWirePermit = datagramPermit
       datagramPacketPolicy = { process, interface, packet in
         datagramPermit(process, interface, packetCopy(packet))
       }
     } else {
-      datagramWirePermit = { _, _, _ in true }
       datagramPacketPolicy = { _, _, _ in true }
     }
-    // Attachments change only between passes, on this task. Coalesced UDP
-    // trains and loopback reinjection use the packet-view hooks directly
-    // because their bytes never need a hosted array inside the pump; driver
-    // ingress remains array-shaped at this composition boundary.
-    let endpointFilter = endpointDeliveryFilter()
+    // Attachments change only between passes, on this task. RSS staging,
+    // coalesced UDP trains and loopback reinjection use the packet-view
+    // hooks directly because their bytes never need a hosted array inside
+    // the input chain (decision NET-187).
     let endpointPacketFilter = endpointDeliveryFilterPacket()
 
-    // 1. ingress: every queued frame through the wire chain.
-    while let input = ingress.dequeue() {
-      let frame = input.bytes
-      // Leaving RSS staging ends the kernel-memory reservation a tunnel
-      // injection made at submission. The frame is now a pass-local copy
-      // whose lifetime is bounded by this serialized iteration.
-      if let source = input.tunnel, tunnelObjects.contains(source) {
-        _ = tunnelObjects.withTunnel(source) { $0.completeInjection(bytes: frame.count) }
-        markSignalDirty(source)
-      }
-      // Packet-filter probes are the first network consumer of an ingress
-      // interface unit. They run before GRO splitting, reassembly or
-      // transport demux because those stages would change the packet shape
-      // the interface delivered. A consuming verdict never falls through
-      // to ordinary demux.
-      guard ingressPacketFilterAdmits(frame, at: now) else { continue }
-      // A driver-reported coalesced train never enters the wire chain as
-      // one frame: its merged payload is not a valid singleton datagram.
-      // Splitting re-heads each slice into an independent wire packet and
-      // admits it through the ordinary mailbox demux — endpoint-visible
-      // semantics are exactly those of uncoalesced traffic.
-      if input.offloads & 4 != 0, input.segmentSize > 0 {
-        // A coalesced train is not a valid singleton datagram. If this
-        // generation did not negotiate UDP segmentation receive offload the
-        // report is outside the driver contract and the frame must drop,
-        // never be reinterpreted byte-wise as ordinary input.
-        if udpReceiveOffload {
-          _ = frame.withPacketBytes { wire in
-            pump.inputDatagramTrain(
-              wire, segmentSize: Int(input.segmentSize), interface: interface, epoch: epoch,
+    // 1. ingress: every staged frame through the wire chain where it lies.
+    // `withFirstPacket` removes the slot only after the whole input chain
+    // returns, so a tunnel injection or other reentrant delivery made by
+    // that input cannot overwrite the packet still being parsed.
+    while ingress.pending != 0 {
+      ingress.withFirstPacket { input in
+        let frame = input.bytes
+        // Leaving RSS staging ends the kernel-memory reservation a tunnel
+        // injection made at submission. The fixed slot itself is retired by
+        // `withFirstPacket` after this serialized iteration.
+        if let source = input.tunnel, tunnelObjects.contains(source) {
+          _ = tunnelObjects.withTunnel(source) { $0.completeInjection(bytes: frame.count) }
+          markSignalDirty(source)
+        }
+        // Packet-filter probes are the first network consumer of an ingress
+        // interface unit. They run before GRO splitting, reassembly or
+        // transport demux because those stages would change the packet shape
+        // the interface delivered. A consuming verdict never falls through
+        // to ordinary demux.
+        guard ingressPacketFilterAdmits(frame, at: now) else { return }
+        // A driver-reported coalesced train never enters the wire chain as
+        // one frame: its merged payload is not a valid singleton datagram.
+        // Splitting re-heads each slice into an independent wire packet and
+        // admits it through the ordinary mailbox demux — endpoint-visible
+        // semantics are exactly those of uncoalesced traffic.
+        if input.offloads & 4 != 0, input.segmentSize > 0 {
+          // A coalesced train is not a valid singleton datagram. If this
+          // generation did not negotiate UDP segmentation receive offload the
+          // report is outside the driver contract and the frame must drop,
+          // never be reinterpreted byte-wise as ordinary input.
+          if udpReceiveOffload {
+            _ = pump.inputDatagramTrain(
+              frame, segmentSize: Int(input.segmentSize), interface: interface, epoch: epoch,
               at: now,
               permit: datagramPacketPolicy, endpointFilter: endpointPacketFilter)
           }
+          return
         }
-        continue
+        // A coalesced TCP train is one stream's in-order run under the first
+        // segment's headers. It enters the wire chain once, as the single
+        // segment it stands for, so demux, option parsing and the receive
+        // queue are paid once for the run. The per-segment checksums are gone,
+        // so the driver's checksum report is the only proof the bytes arrived
+        // intact: without the negotiated capabilities or that report the
+        // frame is outside the driver contract and drops.
+        var coalescedSegmentSize = 0
+        var validated = checksumReceiveOffload && input.offloads & 1 != 0
+        // A coalescing report that does not say what was merged cannot be
+        // read as one packet either.
+        if input.offloads & 8 != 0, input.offloads & 6 == 0 { return }
+        if input.offloads & 0xa == 0xa, input.segmentSize > 0 {
+          guard tcpReceiveCoalescing, validated,
+            restateTcpTrain(input.mutableBytes, segmentSize: Int(input.segmentSize))
+          else { return }
+          coalescedSegmentSize = Int(input.segmentSize)
+          validated = true
+        }
+        _ = pump.inputWire(
+          frame, interface: interface, epoch: epoch, mtu: Int(linkMtu), at: now,
+          permit: permit, initial: entropy,
+          initialForPath: { (self.initialSequence(for: $0, at: now), self.entropy().1) },
+          canPromote: { true },
+          canPromoteListener: { self.acceptQueueHasRoom($0) },
+          accept: { connection, listener in
+            self.queuePromotion(connection: connection, listener: listener)
+          }, datagramPermit: datagramPacketPolicy,
+          publish: publish,
+          checksumValidated: validated,
+          icmp6ErrorSource: { replyDestination, originalDestination in
+            self.icmp6ErrorSource(
+              replyDestination: replyDestination, originalDestination: originalDestination, at: now)
+          }, endpointFilter: endpointPacketFilter, coalescedSegmentSize: coalescedSegmentSize)
       }
-      // A coalesced TCP train is one stream's in-order run under the first
-      // segment's headers. It enters the wire chain once, as the single
-      // segment it stands for, so demux, option parsing and the receive
-      // queue are paid once for the run. The per-segment checksums are gone,
-      // so the driver's checksum report is the only proof the bytes arrived
-      // intact: without the negotiated capabilities or that report the
-      // frame is outside the driver contract and drops.
-      var wire = frame
-      var coalescedSegmentSize = 0
-      var validated = checksumReceiveOffload && input.offloads & 1 != 0
-      // A coalescing report that does not say what was merged cannot be
-      // read as one packet either.
-      if input.offloads & 8 != 0, input.offloads & 6 == 0 { continue }
-      if input.offloads & 0xa == 0xa, input.segmentSize > 0 {
-        guard tcpReceiveCoalescing, validated,
-          let packet = tcpTrainPacket(frame, segmentSize: Int(input.segmentSize))
-        else { continue }
-        wire = packet
-        coalescedSegmentSize = Int(input.segmentSize)
-        validated = true
-      }
-      _ = pump.inputWire(
-        wire, interface: interface, epoch: epoch, mtu: Int(linkMtu), at: now,
-        permit: permit, initial: entropy,
-        initialForPath: { (self.initialSequence(for: $0, at: now), self.entropy().1) },
-        canPromote: { true },
-        canPromoteListener: { self.acceptQueueHasRoom($0) },
-        accept: { connection, listener in
-          self.queuePromotion(connection: connection, listener: listener)
-        }, datagramPermit: datagramWirePermit,
-        publish: publish,
-        checksumValidated: validated,
-        icmp6ErrorSource: { replyDestination, originalDestination in
-          self.icmp6ErrorSource(
-            replyDestination: replyDestination, originalDestination: originalDestination, at: now)
-        }, endpointFilter: endpointFilter, coalescedSegmentSize: coalescedSegmentSize)
     }
 
     adoptPumpSessions()

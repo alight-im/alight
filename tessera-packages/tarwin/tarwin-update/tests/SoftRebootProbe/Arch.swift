@@ -571,7 +571,8 @@ func busyWait(nanoseconds wait: UInt64) {
       // the protection-key, supervisor access and write-enforcement controls,
       // LA57, PCIDE and PGE are the security, mode and translation-caching
       // state the trampoline clears; CR0's cache-control bits are the memory
-      // controls of the same boundary and CR3 must carry only the root address.
+      // controls of the same boundary, CR3 must carry only the root address
+      // and the RFLAGS control bits are the pre-jump helper's exact word.
       && SoftRebootTrampolineEntryControl.x64Neutral(
         cr0: probe_evidence(1), cr3: probe_evidence(2), cr4: probe_evidence(3),
         efer: probe_evidence(4), rflags: probe_evidence(5))

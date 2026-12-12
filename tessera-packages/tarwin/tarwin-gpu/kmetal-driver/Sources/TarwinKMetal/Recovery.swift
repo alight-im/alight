@@ -317,6 +317,12 @@ public struct KMetalRecoveryCoordinator: ~Copyable {
     return true
   }
 
+  /// Whether `ticket` is currently registered for recovery ownership.
+  /// Admission and retirement compositions use this as a same-owner
+  /// preflight; it is exact registration evidence, never a client-visible
+  /// liveness proof of the execution engine.
+  public func containsExecution(ticket: UInt64) -> Bool { index(of: ticket) != nil }
+
   /// Whether a recovery is in progress for any scope.
   public var isRecovering: Bool { state == .recovering }
   /// Whether the device was removed; terminal, never rebinds.
@@ -687,6 +693,153 @@ public struct KMetalRecoveryCoordinator: ~Copyable {
     indicationReconciled = false
     completedStages = 0
     return true
+  }
+}
+
+/// The execution-engine half of recovery ownership.
+///
+/// ``KMetalRecoveryCoordinator`` can only recover work it registered before
+/// that work could complete or fault, while ``KMetalExecutionEngine`` is the
+/// owner that knows when a command-buffer admission succeeds. Calling the two
+/// in sequence is not sufficient: once the engine has returned a ticket,
+/// recovery-storage exhaustion cannot honestly refuse the client operation,
+/// and dropping the ticket would make the live execution invisible to exactly
+/// the recovery that must fail it. This composition passes enrollment into
+/// the engine's unpublished-admission point, making execution admission and
+/// recovery registration one serialized outcome. A refused enrollment rolls
+/// back the unpublished engine admission exactly; it publishes neither a
+/// successful submission nor a synthetic reset failure.
+public enum KMetalExecutionRecoveryComposition {
+  /// Submit one command buffer with recovery registration as part of the
+  /// same admission. `contextIndex` and `engineIndex` are the family-local
+  /// recovery indices of the execution's owning context and this engine.
+  /// Admission is refused before work when that scope is already quarantined,
+  /// and the final enrollment check repeats the query so a scope that became
+  /// quarantined during validation cannot enter the executor. Timeline object
+  /// pinning is exactly the executor's full admission contract.
+  public static func submit(
+    engine: inout KMetalExecutionEngine,
+    coordinator: inout KMetalRecoveryCoordinator,
+    contextIndex: Int,
+    engineIndex: Int,
+    queue: KMetalCommandQueue,
+    serial: UInt64,
+    buffer: inout KMetalCommandBuffer,
+    timelineOperations operations: UnsafeBufferPointer<KMetalTimelineOperation>,
+    schedule: KMetalExecutionSchedule?,
+    context: borrowing KMetalContext,
+    queues: inout KMetalCommandQueueTable,
+    realtimeAuthority: Bool,
+    admitTimeline: (KMetalTimelinePoint, KMetalExecutionTimelineUse, KMetalCommandQueueDescription) -> Bool,
+    validateCommand: (KMetalRecordedCommand, KMetalCommandQueueDescription) -> Bool,
+    beginTimelineUse: (UInt64) -> Bool,
+    endTimelineUse: (UInt64) -> Void
+  ) -> UInt64? {
+    guard !coordinator.quarantined(contextIndex: contextIndex, engineIndex: engineIndex)
+    else { return nil }
+    return engine.submit(
+      queue: queue, serial: serial, buffer: &buffer, timelineOperations: operations,
+      schedule: schedule, context: context, queues: &queues,
+      realtimeAuthority: realtimeAuthority, admitTimeline: admitTimeline,
+      validateCommand: validateCommand,
+      beginTimelineUse: beginTimelineUse, endTimelineUse: endTimelineUse,
+      enrollExecution: { ticket in
+        guard !coordinator.quarantined(contextIndex: contextIndex, engineIndex: engineIndex)
+        else { return false }
+        return coordinator.enrollExecution(
+          ticket: ticket, contextIndex: contextIndex, engineIndex: engineIndex)
+      })
+  }
+
+  /// Submit one command buffer whose timeline identities are kept alive
+  /// outside the executor. This is the unpinned form of ``submit`` and has
+  /// the same atomic recovery-registration rule; shared-event objects must
+  /// use the pinned overload.
+  public static func submit(
+    engine: inout KMetalExecutionEngine,
+    coordinator: inout KMetalRecoveryCoordinator,
+    contextIndex: Int,
+    engineIndex: Int,
+    queue: KMetalCommandQueue,
+    serial: UInt64,
+    buffer: inout KMetalCommandBuffer,
+    timelineOperations operations: UnsafeBufferPointer<KMetalTimelineOperation>,
+    schedule: KMetalExecutionSchedule?,
+    context: borrowing KMetalContext,
+    queues: inout KMetalCommandQueueTable,
+    realtimeAuthority: Bool,
+    admitTimeline: (KMetalTimelinePoint, KMetalExecutionTimelineUse, KMetalCommandQueueDescription) -> Bool,
+    validateCommand: (KMetalRecordedCommand, KMetalCommandQueueDescription) -> Bool
+  ) -> UInt64? {
+    submit(
+      engine: &engine, coordinator: &coordinator,
+      contextIndex: contextIndex, engineIndex: engineIndex,
+      queue: queue, serial: serial, buffer: &buffer, timelineOperations: operations,
+      schedule: schedule, context: context, queues: &queues,
+      realtimeAuthority: realtimeAuthority, admitTimeline: admitTimeline,
+      validateCommand: validateCommand,
+      beginTimelineUse: { _ in true }, endTimelineUse: { _ in })
+  }
+
+  /// The exact failure verdict of one registered execution behind the real
+  /// execution engine. Work that is already drained, retired or unknown is
+  /// terminal ownership rather than recovery work. Formed, waiting and
+  /// executing work is failed through the engine's exactly-once reset drain;
+  /// a refusal remains pending for a later recovery pass. The family supplies
+  /// the signal and event publication edges it would supply to the engine
+  /// directly.
+  public static func failureVerdict(
+    engine: inout KMetalExecutionEngine,
+    queues: inout KMetalCommandQueueTable,
+    ticket: UInt64,
+    deliverSignal: (KMetalTimelinePoint, KMetalExecutionOutcome) -> Void,
+    publishEvent: (KMetalExecutionEvent) -> Void
+  ) -> KMetalRecoveryFailureVerdict {
+    guard let state = engine.state(of: ticket) else { return .terminal }
+    switch state.phase {
+    case .drained:
+      return .terminal
+    case .formed, .waiting, .executing:
+      return engine.drainForReset(
+        ticket: ticket, queues: &queues,
+        deliverSignal: deliverSignal, publishEvent: publishEvent) ? .failed : .pending
+    }
+  }
+
+  /// Retire one execution from engine and recovery ownership as one exact
+  /// pair. The coordinator registration itself is deliberately not part of
+  /// `referencesDrained`: that proof covers software publication references,
+  /// completion-ring references, tracing and diagnostic references. Engine
+  /// retirement runs first only after registration presence was proved on
+  /// this serialized composition; its success makes recovery unregistration
+  /// exact because a generation-tagged ticket cannot name another live
+  /// registration before generation exhaustion.
+  @discardableResult
+  public static func retire(
+    engine: inout KMetalExecutionEngine,
+    coordinator: inout KMetalRecoveryCoordinator,
+    ticket: UInt64,
+    referencesDrained: () -> Bool,
+    endTimelineUse: (UInt64) -> Void
+  ) -> Bool {
+    guard coordinator.containsExecution(ticket: ticket),
+      engine.retire(
+        ticket, referencesDrained: referencesDrained, endTimelineUse: endTimelineUse)
+    else { return false }
+    return coordinator.retireExecution(ticket: ticket)
+  }
+
+  /// The unpinned-timeline form of ``retire``.
+  @discardableResult
+  public static func retire(
+    engine: inout KMetalExecutionEngine,
+    coordinator: inout KMetalRecoveryCoordinator,
+    ticket: UInt64,
+    referencesDrained: () -> Bool
+  ) -> Bool {
+    retire(
+      engine: &engine, coordinator: &coordinator, ticket: ticket,
+      referencesDrained: referencesDrained, endTimelineUse: { _ in })
   }
 }
 

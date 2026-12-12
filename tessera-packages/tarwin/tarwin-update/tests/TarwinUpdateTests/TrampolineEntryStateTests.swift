@@ -1135,8 +1135,9 @@ import Testing
 
   /// CET, event delivery, address-space separation and linear-address
   /// masking, segment-control instructions, supervisor and user protection
-  /// keys, supervisor access protections, write enforcement, direction control, user counter,
-  /// Key Locker and user-interrupt activation, process-context
+  /// keys, supervisor access protections, write enforcement, RFLAGS debug,
+  /// interrupt, direction, privilege, task and alignment control,
+  /// user counter, Key Locker and user-interrupt activation, process-context
   /// identifiers and global translations must not cross the x64 trampoline's
   /// root switch, while the long-mode enables of the machine remain
   /// architectural state.
@@ -1148,6 +1149,12 @@ import Testing
     #expect(
       SoftRebootTrampolineEntryControl.x64Neutral(
         cr0: architecturalCR0, cr3: 0x1000, cr4: architecturalCR4, efer: 0xd00, rflags: flags))
+    // Carry, parity, adjust, zero, sign and overflow are transient arithmetic
+    // results rather than machine-control residue.
+    #expect(
+      SoftRebootTrampolineEntryControl.x64Neutral(
+        cr0: architecturalCR0, cr3: 0x1000, cr4: architecturalCR4, efer: 0xd00,
+        rflags: flags | 0x8d5))
     // TSD must be present rather than absent: it is the fail-closed user
     // timestamp-counter access control until the entered kernel publishes its grant.
     #expect(
@@ -1180,12 +1187,12 @@ import Testing
     #expect(
       !SoftRebootTrampolineEntryControl.x64Neutral(
         cr0: architecturalCR0, cr3: 0x1000, cr4: architecturalCR4, efer: 0xd00 | 1, rflags: flags))
-    #expect(
-      !SoftRebootTrampolineEntryControl.x64Neutral(
-        cr0: architecturalCR0, cr3: 0x1000, cr4: architecturalCR4, efer: 0xd00, rflags: flags | (1 << 18)))
-    #expect(
-      !SoftRebootTrampolineEntryControl.x64Neutral(
-        cr0: architecturalCR0, cr3: 0x1000, cr4: architecturalCR4, efer: 0xd00, rflags: flags | (1 << 10)))
+    for bit in [9, 10, 12, 13, 14, 18] {
+      #expect(
+        !SoftRebootTrampolineEntryControl.x64Neutral(
+          cr0: architecturalCR0, cr3: 0x1000, cr4: architecturalCR4, efer: 0xd00,
+          rflags: flags | (UInt64(1) << bit)))
+    }
     // CR3 control bits are not part of the root's physical address: PCID,
     // cache controls and user linear-address masking are old-kernel residue.
     for control in [UInt64(1), UInt64(1) << 3, UInt64(1) << 4, UInt64(1) << 61, UInt64(1) << 62] {

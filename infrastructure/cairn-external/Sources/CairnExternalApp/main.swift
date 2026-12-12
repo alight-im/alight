@@ -959,8 +959,17 @@ func login(_ arguments: Cli.Args) async throws {
   let api = try ClientApi(config: config)
   do {
     _ = try await api.get("/repos")
-  } catch {
+  } catch let failure as ClientError {
+    // Only a refusal says anything about the token. Anything else — the
+    // server down, its own dependencies failing (a 500), the network —
+    // means the token could not be checked at all, and blaming it sends
+    // the caller into re-login and config-rewrite churn that fixes nothing.
+    guard failure.httpStatus == 401 || failure.httpStatus == 403 else {
+      throw ClientError("the server could not be asked to check the token (it may be fine)", underlying: failure)
+    }
     throw ClientError("the server refused the token")
+  } catch {
+    throw ClientError("the server could not be asked to check the token (it may be fine)", underlying: error)
   }
   // A Cairn session or CLI credential expires and its age is unknown to the
   // file format when typed by hand. Exchange it for a fresh CLI credential

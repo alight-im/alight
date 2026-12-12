@@ -554,6 +554,42 @@ public struct KMetalExecutionEngine: ~Copyable {
     }
   }
 
+  /// Reverse the exactly unpublished admission of `index` after its
+  /// recovery-tracking enrollment was refused. This is not terminal failure:
+  /// the ticket never became visible to the caller or the device, so no
+  /// signal, completion event or failure ownership may be published. Every
+  /// object, timeline, queue and fixed-storage effect of admission therefore
+  /// returns bit-for-bit to the state it had before the attempt.
+  private mutating func rollbackUnpublishedAdmission(
+    submission index: Int, queue: KMetalCommandQueue, queueIndex: Int,
+    queueWasOccupied: Bool, previousHighSerial: UInt64, previousHighDeadline: UInt64,
+    nextFree: Int32,
+    buffer: inout KMetalCommandBuffer, queues: inout KMetalCommandQueueTable,
+    endTimelineUse: (UInt64) -> Void
+  ) {
+    for commandIndex in 0..<slots[index].commandCount {
+      commands[commandPosition(index, commandIndex)] = KMetalExecutionCommandSlot()
+    }
+    buffer.endExecutionUse()
+    rollbackTimelineAdmission(
+      submission: index, through: slots[index].operationCount, endTimelineUse: endTimelineUse)
+    queues.endUse(queue)
+    if queueWasOccupied {
+      queueStates[queueIndex].highSerial = previousHighSerial
+      queueStates[queueIndex].highDeadline = previousHighDeadline
+      if queueStates[queueIndex].liveSubmissions != 0 {
+        queueStates[queueIndex].liveSubmissions -= 1
+      }
+    } else {
+      queueStates[queueIndex] = KMetalExecutionQueueState()
+    }
+    let generation = slots[index].generation
+    slots[index] = KMetalExecutionSlot()
+    slots[index].generation = generation
+    slots[index].nextFree = nextFree
+    freeHead = Int32(index)
+  }
+
   private mutating func appendFormed(index: Int) {
     slots[index].previousFormed = formedTail
     slots[index].nextFormed = -1
@@ -649,6 +685,42 @@ public struct KMetalExecutionEngine: ~Copyable {
     beginTimelineUse: (UInt64) -> Bool,
     endTimelineUse: (UInt64) -> Void
   ) -> UInt64? {
+    submit(
+      queue: queue, serial: serial, buffer: &buffer, timelineOperations: operationsInput,
+      schedule: schedule, context: context, queues: &queues,
+      realtimeAuthority: realtimeAuthority, admitTimeline: admitTimeline,
+      validateCommand: validateCommand, beginTimelineUse: beginTimelineUse,
+      endTimelineUse: endTimelineUse, enrollExecution: { _ in true })
+  }
+
+  /// Validate and take ownership of one committed command buffer only when
+  /// its recovery-tracking enrollment also succeeds.
+  ///
+  /// `enrollExecution` is called exactly once, after every validation,
+  /// object pin and lifetime reference of admission has succeeded and before
+  /// the ticket is linked into the formed-work queue or returned. Its false
+  /// answer refuses the submission as a whole: because nothing was published
+  /// or returned, the engine rolls back those references exactly instead of
+  /// manufacturing a reset failure or leaving execution recovery unable to
+  /// find live work. A true answer makes enrollment and admission one
+  /// serialized outcome. The hook is for fixed recovery bookkeeping only; it
+  /// must not reenter this engine, publish the ticket itself or retain it
+  /// after answering false.
+  public mutating func submit(
+    queue: KMetalCommandQueue,
+    serial: UInt64,
+    buffer: inout KMetalCommandBuffer,
+    timelineOperations operationsInput: UnsafeBufferPointer<KMetalTimelineOperation>,
+    schedule: KMetalExecutionSchedule?,
+    context: borrowing KMetalContext,
+    queues: inout KMetalCommandQueueTable,
+    realtimeAuthority: Bool,
+    admitTimeline: (KMetalTimelinePoint, KMetalExecutionTimelineUse, KMetalCommandQueueDescription) -> Bool,
+    validateCommand: (KMetalRecordedCommand, KMetalCommandQueueDescription) -> Bool,
+    beginTimelineUse: (UInt64) -> Bool,
+    endTimelineUse: (UInt64) -> Void,
+    enrollExecution: (UInt64) -> Bool
+  ) -> UInt64? {
     guard power == .running, serial != 0, freeHead >= 0,
       buffer.committed, !buffer.finished, buffer.commandCount != 0,
       buffer.commandCount <= commandsPerSubmission,
@@ -693,6 +765,9 @@ public struct KMetalExecutionEngine: ~Copyable {
       context.permits(requiredOperations)
     else { return nil }
 
+    let queueWasOccupied = queueStates[queueIndex].occupied
+    let previousQueueHighSerial = queueStates[queueIndex].highSerial
+    let previousQueueHighDeadline = queueStates[queueIndex].highDeadline
     guard queues.beginUse(
       queue, context: context, operations: requiredOperations,
       realtimeAuthority: realtimeAuthority)
@@ -758,7 +833,8 @@ public struct KMetalExecutionEngine: ~Copyable {
       queues.endUse(queue)
       return nil
     }
-    freeHead = slots[index].nextFree
+    let nextFree = slots[index].nextFree
+    freeHead = nextFree
     slots[index].occupied = true
     slots[index].phase = .formed
     slots[index].queue = queue
@@ -797,9 +873,20 @@ public struct KMetalExecutionEngine: ~Copyable {
       queueStates[queueIndex].liveSubmissions = 0
     }
     queueStates[queueIndex].liveSubmissions += 1
+    let admissionTicket = ticket(index: index)
+    guard enrollExecution(admissionTicket) else {
+      rollbackUnpublishedAdmission(
+        submission: index, queue: queue, queueIndex: queueIndex,
+        queueWasOccupied: queueWasOccupied,
+        previousHighSerial: previousQueueHighSerial,
+        previousHighDeadline: previousQueueHighDeadline,
+        nextFree: nextFree,
+        buffer: &buffer, queues: &queues, endTimelineUse: endTimelineUse)
+      return nil
+    }
     appendFormed(index: index)
     count += 1
-    return ticket(index: index)
+    return admissionTicket
   }
 
   /// The state of one live or drained submission ticket.

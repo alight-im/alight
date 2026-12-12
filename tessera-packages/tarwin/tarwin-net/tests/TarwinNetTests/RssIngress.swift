@@ -94,6 +94,42 @@ final class RssIngressTests: XCTestCase {
     XCTAssertEqual(out?.bytes.last, 7)
   }
 
+  func testFixedCapacityIsBackpressureUntilAFrameLeaves() {
+    var ingress = RssIngress(key: key, queueCount: 2, capacity: 1, frameBytes: 64)!
+    XCTAssertTrue(ingress.enqueue([0, 1], arrivalQueue: 0))
+    XCTAssertFalse(ingress.enqueue([0, 2], arrivalQueue: 0))
+    XCTAssertEqual(ingress.dequeue()?.bytes, [0, 1])
+    XCTAssertTrue(ingress.enqueue([0, 2], arrivalQueue: 0))
+    XCTAssertEqual(ingress.dequeue()?.bytes, [0, 2])
+  }
+
+  func testAFrameTooLargeForTheCompositionExtentIsRefused() {
+    var ingress = RssIngress(key: key, queueCount: 2, capacity: 1, frameBytes: 2)!
+    XCTAssertFalse(ingress.enqueue([0, 1, 2], arrivalQueue: 0))
+    XCTAssertEqual(ingress.pending, 0)
+    XCTAssertTrue(ingress.enqueue([0, 1], arrivalQueue: 0))
+    XCTAssertEqual(ingress.dequeue()?.bytes, [0, 1])
+  }
+
+  /// The packet-view form is consumed before the slot is freed. A nested
+  /// enqueue can take another slot but cannot overwrite the frame input is
+  /// still reading; the compatibility dequeue form copies before reuse.
+  func testPacketViewSurvivesNestedAdmissionAndDequeueCopies() {
+    var ingress = RssIngress(key: key, queueCount: 1, capacity: 2, frameBytes: 8)!
+    XCTAssertTrue(ingress.enqueue([0, 7], arrivalQueue: 0))
+    var nested = false
+    ingress.withFirstPacket { input in
+      nested = ingress.enqueue([0, 9], arrivalQueue: 0)
+      XCTAssertEqual(input.bytes[1], 7)
+    }
+    XCTAssertTrue(nested)
+    let copied = ingress.dequeue()
+    XCTAssertEqual(copied?.bytes, [0, 9])
+    XCTAssertTrue(ingress.enqueue([0, 3], arrivalQueue: 0))
+    XCTAssertEqual(ingress.dequeue()?.bytes, [0, 3])
+    XCTAssertEqual(copied?.bytes, [0, 9])
+  }
+
   func testRejectsInvalidShape() {
     XCTAssertNil(RssIngress(key: key, queueCount: 0))
     XCTAssertNil(RssIngress(key: key, queueCount: 3))

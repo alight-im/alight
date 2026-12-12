@@ -110,6 +110,16 @@ the old epoch ends before recovery evidence can be published, reset is
 widened to loss as a fresh indication generation, and rebind installs only a
 strictly newer epoch after every indication and drain obligation is gone.
 
+`KMetalExecutionRecoveryComposition` joins execution admission to that
+tracking. The execution engine calls the recovery-enrollment hook after all
+validation, object pins and lifetime references succeed but before the ticket
+becomes visible; recovery-storage exhaustion or admission into a quarantined
+scope therefore refuses the submission as a whole and rolls the unpublished
+admission back exactly, never returning untracked work or manufacturing a
+reset failure. The same composition pairs drained engine retirement with
+recovery unregistration and routes real engine reset failure into the
+coordinator's exact terminal/pending verdicts.
+
 `KMetalContextRecoveryComposition` is the corresponding hardware-context
 recovery. It quarantines exactly the affected driver context in
 `KMetalContextTable` while the adapter epoch remains live for every other

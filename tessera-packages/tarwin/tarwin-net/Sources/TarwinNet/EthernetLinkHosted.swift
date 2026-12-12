@@ -45,6 +45,29 @@ public enum LinkOutput: Equatable {
   case malformed
 }
 
+/// One scatter/gather IP packet after Ethernet next-hop resolution, where
+/// its parts already lie. Both views are synchronous transmit-call memory:
+/// the Ethernet header belongs to the resolution call and the vector list
+/// belongs to the pin owner. A ring that needs either beyond the call copies
+/// it explicitly; payload memory remains referenced by the vectors.
+public struct LinkScatterView {
+  public let header: PacketBytes
+  public let vectors: UnsafeBufferPointer<NetDmaVector>
+  public let offloads: UInt32, segmentSize: UInt32
+  public let vlanTag: UInt16
+
+  init(
+    header: PacketBytes, vectors: UnsafeBufferPointer<NetDmaVector>, offloads: UInt32,
+    segmentSize: UInt32, vlanTag: UInt16
+  ) {
+    self.header = header
+    self.vectors = vectors
+    self.offloads = offloads
+    self.segmentSize = segmentSize
+    self.vlanTag = vlanTag
+  }
+}
+
 /// One scatter/gather IP packet after Ethernet next-hop resolution. The
 /// vectors are the packet's original DMA vectors (IP header first); `header`
 /// is the contiguous Ethernet header the driver transmits ahead of them.
@@ -78,9 +101,10 @@ public enum LinkHeader: Equatable {
 
 /// Hosted owner of an `EthernetLinkCore` (decision NET-121). The mechanism
 /// is allocation-free over memory fixed before the link exists; this class
-/// allocates that memory and adapts the array packet surface the hosted
-/// worker and interop harnesses use. A kernel composition supplies its own
-/// memory and runtime implementation directly.
+/// allocates that memory, exposes packet and transmit views for composition,
+/// and adapts the array packet surface the hosted worker and interop
+/// harnesses use. A kernel composition supplies its own memory and runtime
+/// implementation directly.
 public final class EthernetLink {
   public let mac: [UInt8]
   /// VLAN identifier (1...4094) every frame of this link carries; nil for
@@ -286,23 +310,53 @@ public final class EthernetLink {
 
   private func adaptDrop(_ drop: LinkDrop) -> LinkInput { .dropped(drop) }
 
+  /// One received Ethernet frame where it lies, with the driver's offload
+  /// report. An IP packet answer is a view of `frame`, or of the link's
+  /// fixed input scratch when tag removal restated the frame; consume or
+  /// copy it before changing either. Runtime control frames are also views
+  /// whose bytes end with `emitView`, so no hosted array detour is needed.
+  public func inputViews(
+    _ frame: PacketBytes, offloads: UInt32 = 0, vlanTag: UInt16 = 0, at now: UInt64,
+    emitView: (EthernetTransmitView) -> Bool
+  ) -> EthernetLinkInput {
+    withRuntimes { runtimes in
+      core.input(
+        frame, offloads: offloads, vlanTag: vlanTag, at: now,
+        runtimes: &runtimes,
+        emit: emitView)
+    }
+  }
+
   /// One received Ethernet frame, with the driver's offload report.
   public func input(
     _ frame: [UInt8], offloads: UInt32 = 0, vlanTag: UInt16 = 0, at now: UInt64,
     emit: (LinkFrame) -> Bool
   ) -> LinkInput {
     frame.withUnsafeBytes { raw in
-      withRuntimes { runtimes in
-        switch core.input(
-          PacketBytes(raw), offloads: offloads, vlanTag: vlanTag, at: now,
-          runtimes: &runtimes,
-          emit: { emit(LinkFrame($0)) })
-        {
-        case .packet(let packet): return .packet(Array(packet.base))
-        case .consumed: return .consumed
-        case .dropped(let drop): return adaptDrop(drop)
-        }
+      switch inputViews(
+        PacketBytes(raw), offloads: offloads, vlanTag: vlanTag, at: now,
+        emitView: { emit(LinkFrame($0)) })
+      {
+      case .packet(let packet): return .packet(Array(packet.base))
+      case .consumed: return .consumed
+      case .dropped(let drop): return adaptDrop(drop)
       }
+    }
+  }
+
+  /// Write the link header of a packet whose payload is transmitted by
+  /// reference into memory the caller owns. `packet` needs only the IP
+  /// header. Control frames produced by resolution are synchronous views.
+  /// This is the scatter transmit composition surface: no hosted array or
+  /// packet copy is needed to resolve and publish one header.
+  public func writeHeader(
+    forPacket packet: UnsafeRawBufferPointer, at now: UInt64,
+    into writer: inout PacketWriter, emitView: (EthernetTransmitView) -> Bool
+  ) -> EthernetLinkHeader {
+    withRuntimes { runtimes in
+      core.writeHeader(
+        forPacket: PacketBytes(packet), at: now, runtimes: &runtimes, into: &writer,
+        emit: emitView)
     }
   }
 
@@ -314,11 +368,9 @@ public final class EthernetLink {
     var room = [UInt8](repeating: 0, count: 18)
     let result: (EthernetLinkHeader, Int) = room.withUnsafeMutableBytes { raw in
       var writer = PacketWriter(raw)
-      let answer = withRuntimes { runtimes in
-        core.writeHeader(
-          forPacket: PacketBytes(packet), at: now, runtimes: &runtimes, into: &writer,
-          emit: { emit(LinkFrame($0)) })
-      }
+      let answer = writeHeader(
+        forPacket: packet, at: now, into: &writer,
+        emitView: { emit(LinkFrame($0)) })
       return (answer, writer.count)
     }
     switch result.0 {
@@ -330,6 +382,24 @@ public final class EthernetLink {
     }
   }
 
+  /// Transmit one IP packet where it lies. `packet` is read synchronously;
+  /// a packet the link holds for resolution is copied into its fixed
+  /// output storage before this call returns. Each wire frame is likewise a
+  /// view whose bytes end with `emitView`; a ring publishes or copies it
+  /// before returning. `offloads` and `segmentSize` are the worker's
+  /// request for the frame and pass through unchanged.
+  public func outputViews(
+    _ packet: PacketBytes, offloads: UInt32 = 0, segmentSize: UInt32 = 0, at now: UInt64,
+    emitView: (EthernetTransmitView) -> Bool
+  ) -> EthernetLinkOutput {
+    withRuntimes { runtimes in
+      core.output(
+        packet, offloads: offloads, segmentSize: segmentSize, at: now,
+        runtimes: &runtimes,
+        emit: emitView)
+    }
+  }
+
   /// Transmit one IP packet. `offloads` and `segmentSize` are the worker's
   /// request for the frame and pass through unchanged.
   public func output(
@@ -337,28 +407,31 @@ public final class EthernetLink {
     emit: (LinkFrame) -> Bool
   ) -> LinkOutput {
     packet.withUnsafeBytes { raw in
-      withRuntimes { runtimes in
-        switch core.output(
-          PacketBytes(raw), offloads: offloads, segmentSize: segmentSize, at: now,
-          runtimes: &runtimes,
-          emit: { emit(LinkFrame($0)) })
-        {
-        case .sent: return .sent
-        case .queued: return .queued
-        case .backpressure: return .backpressure
-        case .unreachable(let reason): return .unreachable(reason)
-        case .malformed: return .malformed
-        }
+      switch outputViews(
+        PacketBytes(raw), offloads: offloads, segmentSize: segmentSize, at: now,
+        emitView: { emit(LinkFrame($0)) })
+      {
+      case .sent: return .sent
+      case .queued: return .queued
+      case .backpressure: return .backpressure
+      case .unreachable(let reason): return .unreachable(reason)
+      case .malformed: return .malformed
       }
     }
   }
 
   /// Timer and transmit-ready service: retransmits probes, sends held
-  /// packets whose next hop resolved and expires the rest.
-  public func service(at now: UInt64, emit: (LinkFrame) -> Bool) -> UInt64? {
+  /// packets whose next hop resolved and expires the rest. Frames are
+  /// offered where the link wrote them; each view ends with `emitView`.
+  public func serviceViews(at now: UInt64, emitView: (EthernetTransmitView) -> Bool) -> UInt64? {
     withRuntimes { runtimes in
-      core.service(at: now, runtimes: &runtimes, emit: { emit(LinkFrame($0)) })
+      core.service(at: now, runtimes: &runtimes, emit: emitView)
     }
+  }
+
+  /// Hosted array compatibility form of link service.
+  public func service(at now: UInt64, emit: (LinkFrame) -> Bool) -> UInt64? {
+    serviceViews(at: now, emitView: { emit(LinkFrame($0)) })
   }
 
   /// Next hops that did not answer since the last call.

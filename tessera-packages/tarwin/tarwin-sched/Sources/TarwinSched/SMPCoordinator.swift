@@ -246,15 +246,15 @@ public enum SchedulerEvacuationOutcome: Equatable, Sendable {
 /// run-queue state when the choice differs, move the deadline ledger
 /// reservation with it, and only then wake the thread on the selected CPU.
 ///
-/// A wake costs the same on eight CPUs as on four thousand (TS-109). The
-/// caller names the CPU the thread is resident on, which the thread's owner
-/// records at every migration, so no queue is searched for it. CPUs with the
-/// same placement properties form one placement class; the board finds the
-/// first unloaded online CPU of a class (lowest cluster, then lowest CPU) in
-/// a bounded number of word reads,
-/// and when a class has none a bounded sample of its CPUs is compared by
-/// published load. Only the resident queue and the candidates actually
-/// examined are touched.
+/// A wake's cost is governed by distinct placement classes, not by how many
+/// logical CPUs share those classes (TS-109). The caller names the CPU the
+/// thread is resident on, which the thread's owner records at every
+/// migration, so no queue is searched for it. CPUs with the same placement
+/// properties form one placement class; every class is evaluated once, the
+/// board finds the first unloaded online CPU of a class (lowest cluster,
+/// then lowest CPU) in a bounded number of word reads, and when a class has
+/// none a bounded sample of its CPUs is compared by published load. Only the
+/// resident queue and the candidates actually examined are touched.
 ///
 /// The caller holds the scheduler composition lock across the whole
 /// operation, which serializes the queues it touches, and uses one monotonic
@@ -280,9 +280,10 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
   public private(set) var hasEfficiencyCores: Bool
   /// The published load of every CPU, indexed by board slot.
   public let board: SchedulerPlacementBoard
-  // Board slots are CPUs ordered by placement class, then by CPU index, so
-  // one class is one contiguous slot range and the lowest slot of a class is
-  // its lowest CPU. Class `c` holds slots `classStart[c]..<classStart[c + 1]`.
+  // Board slots are CPUs ordered by placement class, then by cluster and CPU
+  // index, so one class is one contiguous slot range and one cluster's members
+  // of it are one contiguous segment. Class `c` holds slots
+  // `classStart[c]..<classStart[c + 1]`.
   private var slotCPU = InlineArray<4096, UInt16>(repeating: 0)
   private var cpuSlot = InlineArray<4096, UInt16>(repeating: 0)
   private var classStart = InlineArray<4097, UInt16>(repeating: 0)
@@ -295,6 +296,10 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
   private var segmentStart = InlineArray<4096, UInt16>(repeating: 0)
   private var segmentEnd = InlineArray<4096, UInt16>(repeating: 0)
   private var clusterSegmentStart = InlineArray<4097, UInt16>(repeating: 0)
+  // The inverse segment lookup lets donor discovery skip a whole contiguous
+  // segment of the wrong cluster after its first waiting slot, rather than
+  // paying for every CPU in that segment.
+  private var slotSegment = InlineArray<4096, UInt16>(repeating: 0)
 
   /// Unloaded candidates of one class a wake examines before it falls back
   /// to comparing loaded CPUs.
@@ -331,7 +336,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
     self.board = board
   }
 
-  /// Compose a coordinator on the caller's stack. The value is some 57 KiB,
+  /// Compose a coordinator on the caller's stack. The value is tens of KiB,
   /// more than a kernel stack (section 8.3), so this is for hosted callers
   /// and boot code on a stack sized for it; a kernel composes in place with
   /// `compose(at:cpus:board:)`. The contract on `cpus` and `board` is the
@@ -492,6 +497,7 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
       let segment = Int(clusterSegmentStart[k + 1])
       segmentStart[segment] = UInt16(slot)
       segmentEnd[segment] = UInt16(end)
+      for position in slot..<end { slotSegment[position] = UInt16(segment) }
       end = slot
     }
     for k in 0..<distinctClusters { clusterSegmentStart[k] = clusterSegmentStart[k + 1] }
@@ -1250,13 +1256,120 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
       || ledger.canMove(reservation, from: cpus[query.source].cluster, to: reference.cluster)
   }
 
+  /// One usable member of a placement class, together with the evidence the
+  /// global wake ranking compares. Unloaded members use exact zero load; a
+  /// loaded member carries the board publication it was compared by.
+  private struct WakeCandidateChoice {
+    let cpu: Int
+    let tier: WakeTier
+    let unloaded: Bool
+    let load: UInt32
+
+    /// The order `selectWakeCPU` gives two already admitted candidates. A
+    /// better placement-class tier dominates every dynamic fact; inside one
+    /// tier an unloaded CPU beats every loaded one, unloaded CPUs tie by CPU
+    /// index, and loaded ones are least-loaded first with the lower CPU on a
+    /// tie.
+    @_semantics("tarwin.context.any")
+    func before(_ other: Self) -> Bool {
+      if tier.before(other.tier) { return true }
+      if other.tier.before(tier) { return false }
+      if unloaded != other.unloaded { return unloaded }
+      if unloaded { return cpu < other.cpu }
+      if load != other.load { return load < other.load }
+      return cpu < other.cpu
+    }
+  }
+
+  /// The best usable member of one contiguous board-slot range for one wake
+  /// or cluster-balance migration, applying the bounded unloaded probes and
+  /// loaded sample of tier-aware selection. When `includeResident` is true
+  /// the resident CPU is also one extra candidate of its own range even when
+  /// the moving sample misses it, exactly as a wake never overlooks the queue
+  /// the thread already rests on. Periodic balancing passes false because the
+  /// donor itself is never a destination. The range's energy or static
+  /// evidence is evaluated once by the caller and passed as `tier`; dynamic
+  /// member evidence remains the board and queue admission state.
+  // Invariant: `start..<end` lies inside the board's slots, so `slotCPU`
+  // yields indices of `cpus`.
+  @_semantics("tarwin.context.any")
+  private func wakeRangeCandidate(
+    from start: Int, below end: Int, tier: WakeTier, includeResident: Bool,
+    _ query: WakeQuery,
+    environments: UnsafeBufferPointer<SchedulerCPUEnvironment>,
+    ledger: borrowing DeadlineClusterLedger
+  ) -> WakeCandidateChoice? {
+    let size = end - start
+    guard size > 0 else { return nil }
+
+    var from = start
+    var probes = 0
+    while probes < Self.unloadedProbeLimit,
+      let slot = board.firstUnloadedOnline(from: from, below: end)
+    {
+      let cpu = Int(slotCPU[slot])
+      if (includeResident || cpu != query.source),
+        unsafe wakeCandidateAllowed(cpu, query, environments: environments, ledger: ledger)
+      {
+        return WakeCandidateChoice(cpu: cpu, tier: tier, unloaded: true, load: 0)
+      }
+      probes += 1
+      from = slot + 1
+    }
+
+    let samples = min(size, Self.loadedSampleLimit)
+    // A range larger than the sample is entered at a point that moves with
+    // the thread and the instant, so successive selections spread over it
+    // instead of comparing the same few CPUs.
+    let offset = size <= Self.loadedSampleLimit
+      ? 0
+      : Int(
+        (query.thread &* 0x9E37_79B9_7F4A_7C15 &+ query.now &* 0xC2B2_AE3D_27D4_EB4F) >> 33
+      ) % size
+    let sourceSlot = Int(cpuSlot[query.source])
+    let includeSource = includeResident && sourceSlot >= start && sourceSlot < end
+    var chosen: Int?
+    var chosenLoad = UInt32.max
+    for k in 0..<(samples + (includeSource ? 1 : 0)) {
+      let slot = k < samples ? start + (offset + k) % size : sourceSlot
+      let cpu = Int(slotCPU[slot])
+      guard includeResident || cpu != query.source else { continue }
+      let load = board.load(slot: slot)
+      guard load < chosenLoad || (load == chosenLoad && cpu < chosen ?? .max),
+        unsafe wakeCandidateAllowed(cpu, query, environments: environments, ledger: ledger)
+      else { continue }
+      chosen = cpu
+      chosenLoad = load
+    }
+    guard let chosen else { return nil }
+    return WakeCandidateChoice(cpu: chosen, tier: tier, unloaded: false, load: chosenLoad)
+  }
+
+  /// The best usable member of one placement class for one wake. The class's
+  /// tier is evaluated once by the caller; this is the bounded member probe
+  /// of `wakeRangeCandidate` with the resident CPU included.
+  // Invariant: `c` is below `classCount`, so its board-slot range is valid.
+  @_semantics("tarwin.context.any")
+  private func wakeClassCandidate(
+    ofClass c: Int, tier: WakeTier, _ query: WakeQuery,
+    environments: UnsafeBufferPointer<SchedulerCPUEnvironment>,
+    ledger: borrowing DeadlineClusterLedger
+  ) -> WakeCandidateChoice? {
+    unsafe wakeRangeCandidate(
+      from: Int(classStart[c]), below: Int(classStart[c + 1]), tier: tier,
+      includeResident: true, query, environments: environments, ledger: ledger)
+  }
+
   /// Choose the wake CPU in `selectWakeCPU`'s order without visiting every
-  /// CPU. Classes are taken tier by tier, best first. Within a tier the
-  /// first unloaded CPU that may take the thread wins, by cluster and then
-  /// CPU within a class and lowest CPU across classes; when the tier has
-  /// none, the least-loaded of the resident CPU and a bounded sample of each
-  /// class wins, the lower CPU on a tie. A tier with no usable CPU yields to
-  /// the next.
+  /// CPU. Every placement class contributes at most one bounded-probe
+  /// candidate, evaluated exactly once: its first usable unloaded member
+  /// when the probe reaches one, otherwise the least-loaded of the resident
+  /// CPU and the class's bounded rotating sample. The candidates are then
+  /// ranked directly by class tier, unloaded state, load and CPU index. This
+  /// preserves the tier-by-tier result without re-scanning and re-evaluating
+  /// every class once per losing tier, whose quadratic worst case an
+  /// all-distinct machine at the section 32 ceiling cannot afford. A class
+  /// with no usable CPU simply contributes nothing.
   ///
   /// Up to which of several equally ranked unloaded CPUs wins (`selectWakeCPU`
   /// takes the lowest CPU), the result is `selectWakeCPU`'s whenever each class of the
@@ -1276,82 +1389,22 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
   ) -> Int? {
     guard query.job != 0, (SchedClass.background...SchedClass.deadline).contains(query.qos)
     else { return nil }
-    let sourceSlot = Int(cpuSlot[query.source])
-    var floor: WakeTier?
-    while true {
-      var best: WakeTier?
-      for c in 0..<classCount {
-        guard let tier = wakeTier(ofClass: c, query) else { continue }
-        if let floor, !floor.before(tier) { continue }
-        if let old = best, !tier.before(old) { continue }
-        best = tier
+    var best: WakeCandidateChoice?
+    for c in 0..<classCount {
+      guard let tier = wakeTier(ofClass: c, query) else { continue }
+      // A worse tier can never displace an admitted candidate of a better
+      // one, so its members need no dynamic probe at all.
+      if let old = best, old.tier.before(tier) { continue }
+      guard let candidate = unsafe wakeClassCandidate(
+        ofClass: c, tier: tier, query, environments: environments, ledger: ledger)
+      else { continue }
+      guard let old = best else {
+        best = candidate
+        continue
       }
-      guard let tier = best else { return nil }
-
-      var chosen: Int?
-      var chosenLoad = UInt32.max
-      var sourceInTier = false
-      for c in 0..<classCount {
-        guard let candidate = wakeTier(ofClass: c, query), candidate.same(tier) else { continue }
-        let start = Int(classStart[c])
-        let end = Int(classStart[c + 1])
-        if sourceSlot >= start, sourceSlot < end { sourceInTier = true }
-        var from = start
-        var probes = 0
-        while probes < Self.unloadedProbeLimit,
-          let slot = board.firstUnloadedOnline(from: from, below: end)
-        {
-          let cpu = Int(slotCPU[slot])
-          if unsafe wakeCandidateAllowed(cpu, query, environments: environments, ledger: ledger) {
-            if chosenLoad != 0 || cpu < chosen ?? .max {
-              chosen = cpu
-              chosenLoad = 0
-            }
-            break
-          }
-          probes += 1
-          from = slot + 1
-        }
-      }
-      if let chosen { return chosen }
-
-      for c in 0..<classCount {
-        guard let candidate = wakeTier(ofClass: c, query), candidate.same(tier) else { continue }
-        let start = Int(classStart[c])
-        let size = Int(classStart[c + 1]) - start
-        let samples = min(size, Self.loadedSampleLimit)
-        // A class larger than the sample is entered at a point that moves
-        // with the thread and the instant, so successive wakes spread over
-        // the class instead of comparing the same few CPUs.
-        let offset = size <= Self.loadedSampleLimit
-          ? 0
-          : Int(
-            (query.thread &* 0x9E37_79B9_7F4A_7C15 &+ query.now &* 0xC2B2_AE3D_27D4_EB4F) >> 33
-          ) % size
-        for k in 0..<samples {
-          let slot = start + (offset + k) % size
-          let cpu = Int(slotCPU[slot])
-          let load = board.load(slot: slot)
-          guard load < chosenLoad || (load == chosenLoad && cpu < chosen ?? .max),
-            unsafe wakeCandidateAllowed(cpu, query, environments: environments, ledger: ledger)
-          else { continue }
-          chosen = cpu
-          chosenLoad = load
-        }
-      }
-      if sourceInTier {
-        let load = board.load(slot: sourceSlot)
-        if load < chosenLoad || (load == chosenLoad && query.source < chosen ?? .max),
-          unsafe wakeCandidateAllowed(
-            query.source, query, environments: environments, ledger: ledger)
-        {
-          chosen = query.source
-          chosenLoad = load
-        }
-      }
-      if let chosen { return chosen }
-      floor = tier
+      if candidate.before(old) { best = candidate }
     }
+    return best?.cpu
   }
 
   /// Wake one sleeping or suspended thread on the CPU selected by section
@@ -1547,58 +1600,44 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
     }
   }
 
-  /// The slots of `cluster` within the class range `start..<end`. Clusters
-  /// ascend along a class's slots, so two binary searches find the range.
-  // Invariant: `start..<end` is a class's slot range, so `slotCPU` yields
-  // indices of `cpus`.
-  @_semantics("tarwin.context.any")
-  private func clusterSlots(
-    _ cluster: UInt32, from start: Int, below end: Int
-  ) -> (start: Int, end: Int) {
-    var low = start
-    var high = end
-    while low < high {
-      let middle = (low + high) >> 1
-      if unsafe cpus[Int(slotCPU[middle])].cluster < cluster { low = middle + 1 } else { high = middle }
-    }
-    let first = low
-    high = end
-    while low < high {
-      let middle = (low + high) >> 1
-      if unsafe cpus[Int(slotCPU[middle])].cluster <= cluster { low = middle + 1 } else { high = middle }
-    }
-    return (first, low)
-  }
-
-  /// Collect up to `pullSampleLimit` online CPUs with waiting work from the
-  /// slots `start..<end`, entering the range at `offset` and wrapping, so a
-  /// range with more waiting CPUs than the sample is not always relieved
-  /// from its low end. Slots in `skipStart..<skipEnd` are passed over whole.
-  // Invariant: `start..<end` is a slot range of the board, so `slotCPU`
+  /// Collect up to `pullSampleLimit` online CPUs with waiting work whose
+  /// cluster is, or is not, `cluster`. The scan enters the board's slot order
+  /// at `offset` and wraps, so a machine with more waiting CPUs than the
+  /// sample is not always relieved from its low end. The board's waiting
+  /// summary skips every empty stretch directly: idle classes, segments and
+  /// CPUs cost no scan steps. A waiting segment of the other cluster
+  /// partition is skipped as one contiguous range after its first slot; only
+  /// CPUs of the requested partition count against the four probes allowed
+  /// per sample member. Donor discovery therefore scales with waiting
+  /// segments it must skip and the bounded candidate sample, never with idle
+  /// CPUs or empty placement divisions.
+  // Invariant: `offset` is below the board's CPU count, so wrapping it into
+  // the slot range needs no division; every slot the board returns is below
+  // its CPU count, so `slotCPU` and `slotSegment` are in bounds and `slotCPU`
   // yields indices of `cpus`; `environments.count == cpus.count` was checked
   // by the caller.
   @_semantics("tarwin.context.any")
   private func collectPullDonors(
-    _ donors: inout PullDonors, from start: Int, below end: Int, offset: Int,
-    skipping skipStart: Int, below skipEnd: Int, idleCPU: Int,
-    environments: UnsafeBufferPointer<SchedulerCPUEnvironment>
+    _ donors: inout PullDonors, cluster: UInt32, inCluster: Bool, offset: Int,
+    idleCPU: Int, environments: UnsafeBufferPointer<SchedulerCPUEnvironment>
   ) {
-    let pivot = start + offset
+    let count = board.cpuCount
     var probes = 0
     var pass = 0
     while pass < 2 {
-      var from = pass == 0 ? pivot : start
-      let limit = pass == 0 ? end : pivot
+      var from = pass == 0 ? offset : 0
+      let limit = pass == 0 ? count : offset
       while donors.count < Self.pullSampleLimit, probes < 4 * Self.pullSampleLimit,
         let slot = board.firstWaitingOnline(from: from, below: limit)
       {
-        if slot >= skipStart, slot < skipEnd {
-          from = skipEnd
+        from = slot + 1
+        let cpu = Int(slotCPU[slot])
+        guard (unsafe cpus[cpu].cluster == cluster) == inCluster else {
+          let endOfSegment = Int(segmentEnd[Int(slotSegment[slot])])
+          from = min(endOfSegment, limit)
           continue
         }
-        from = slot + 1
         probes += 1
-        let cpu = Int(slotCPU[slot])
         guard cpu != idleCPU else { continue }
         guard unsafe environments[cpu].online else {
           // The environment is the authority; stop offering this CPU until
@@ -1617,10 +1656,13 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
   /// Pull one dispatcher-selected ready thread into an idle CPU. Donor order
   /// is section 12.8's: the busiest CPU of the idle CPU's cluster that has a
   /// runnable thread waiting, then the busiest such CPU of the rest of the
-  /// system. Donors come from the placement board, so the cost does not grow
-  /// with the number of CPUs: when more than `pullSampleLimit` CPUs of the
-  /// cluster, or of the rest of the system, have waiting work, the busiest of
-  /// a sample that size is taken (TS-110). The destination's hard placement,
+  /// system. Donors come from the placement board's waiting index: empty
+  /// CPUs, classes and segments cost no scan steps, and a run of waiting
+  /// work in the other cluster partition is skipped one contiguous segment
+  /// at a time rather than one CPU at a time. When more than
+  /// `pullSampleLimit` CPUs of the cluster, or of the rest of the system,
+  /// have waiting work, the busiest of a sample that size is taken (TS-110).
+  /// The destination's hard placement,
   /// run-queue import capacity and deadline-ledger capacity are all
   /// preflighted before machine-frame ownership or queue state changes.
   /// `migrateMachineFrame` is called before export; false must mean frame
@@ -1676,28 +1718,15 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
     var stage = 0
     while stage < 2 {
       var donors = PullDonors()
-      // Within a class the slots of one cluster are one range, so the
-      // cluster's donors are that range and the rest of the system's are the
-      // class without it. The classes are entered at a point that moves too,
-      // so no kind of CPU is always the last one relieved.
-      let firstClass = Int(mix % UInt64(classCount))
-      for k in 0..<classCount {
-        let c = (firstClass + k) % classCount
-        let start = Int(classStart[c])
-        let end = Int(classStart[c + 1])
-        let own = clusterSlots(cluster, from: start, below: end)
-        if stage == 0 {
-          guard own.start < own.end else { continue }
-          unsafe collectPullDonors(
-            &donors, from: own.start, below: own.end,
-            offset: Int(mix % UInt64(own.end - own.start)),
-            skipping: 0, below: 0, idleCPU: idleCPU, environments: environments)
-        } else {
-          unsafe collectPullDonors(
-            &donors, from: start, below: end, offset: Int(mix % UInt64(end - start)),
-            skipping: own.start, below: own.end, idleCPU: idleCPU, environments: environments)
-        }
-      }
+      // The waiting bitmap itself finds the members of the cluster partition;
+      // no empty placement class or segment between two waiting CPUs is
+      // visited. Entering the whole board at a moving point preserves the
+      // bounded sample's rotation without paying for the machine's empty
+      // space.
+      unsafe collectPullDonors(
+        &donors, cluster: cluster, inCluster: stage == 0,
+        offset: Int(mix % UInt64(cpus.count)), idleCPU: idleCPU,
+        environments: environments)
       while let source = donors.takeBusiest() {
         if firstDonor == nil { firstDonor = source }
         var chosen: (thread: UInt64, migration: BootstrapCPU.Migration, placement: SchedulerThreadPlacement)?
@@ -1755,13 +1784,13 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
   /// the CPU section 12.6 ranks first among the cluster's CPUs other than
   /// the donor that may take the thread, provided the move narrows the
   /// difference between the two: an unloaded CPU, or a loaded one at least
-  /// two lighter than the donor. Segments are taken tier by tier, best first, as a wake takes
-  /// classes: the first unloaded CPU that may take the thread wins, lowest
-  /// CPU across segments; when the tier has none, the least loaded of a
-  /// bounded sample of each segment wins, the lower CPU on a tie. A tier in
-  /// which no examined CPU may take the thread yields to the next; a tier
-  /// whose best CPU is not that much lighter ends the search, since a
-  /// worse-ranked CPU is not a useful destination either.
+  /// two lighter than the donor. As in wake selection, every segment
+  /// contributes at most one bounded-probe candidate after exactly one tier
+  /// evaluation, and those candidates are ranked directly. This preserves
+  /// tier-by-tier placement without re-scanning every segment once per
+  /// losing tier. A candidate of the best tier that is not usefully lighter
+  /// still ends the search, because a worse-ranked CPU cannot be a useful
+  /// destination either.
   // Invariant: `firstSegment..<endSegment` are the segments of one cluster,
   // whose slot ranges lie inside the board, so `slotCPU` yields indices of
   // `cpus`; `query.source` is a donor `collectPullDonors` took from
@@ -1775,69 +1804,29 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
   ) -> Int? {
     guard query.job != 0, (SchedClass.background...SchedClass.deadline).contains(query.qos)
     else { return nil }
-    var floor: WakeTier?
-    while true {
-      var best: WakeTier?
-      for segment in firstSegment..<endSegment {
-        guard let tier = wakeTier(ofSlot: Int(segmentStart[segment]), query) else { continue }
-        if let floor, !floor.before(tier) { continue }
-        if let old = best, !tier.before(old) { continue }
-        best = tier
+    var best: WakeCandidateChoice?
+    for segment in firstSegment..<endSegment {
+      let start = Int(segmentStart[segment])
+      guard let tier = wakeTier(ofSlot: start, query) else { continue }
+      // As for a wake, dynamic evidence of a worse tier cannot displace an
+      // admitted candidate of a better one.
+      if let old = best, old.tier.before(tier) { continue }
+      guard let candidate = unsafe wakeRangeCandidate(
+        from: start, below: Int(segmentEnd[segment]), tier: tier,
+        includeResident: false, query, environments: environments, ledger: ledger)
+      else { continue }
+      guard let old = best else {
+        best = candidate
+        continue
       }
-      guard let tier = best else { return nil }
-
-      var chosen: Int?
-      for segment in firstSegment..<endSegment {
-        let start = Int(segmentStart[segment])
-        guard let candidate = wakeTier(ofSlot: start, query), candidate.same(tier) else { continue }
-        let end = Int(segmentEnd[segment])
-        var from = start
-        var probes = 0
-        while probes < Self.unloadedProbeLimit,
-          let slot = board.firstUnloadedOnline(from: from, below: end)
-        {
-          let cpu = Int(slotCPU[slot])
-          if cpu != query.source,
-            unsafe wakeCandidateAllowed(cpu, query, environments: environments, ledger: ledger)
-          {
-            if cpu < chosen ?? .max { chosen = cpu }
-            break
-          }
-          probes += 1
-          from = slot + 1
-        }
-      }
-      if let chosen { return sourceLoad != 0 ? chosen : nil }
-
-      var chosenLoad = UInt32.max
-      for segment in firstSegment..<endSegment {
-        let start = Int(segmentStart[segment])
-        guard let candidate = wakeTier(ofSlot: start, query), candidate.same(tier) else { continue }
-        let size = Int(segmentEnd[segment]) - start
-        let samples = min(size, Self.loadedSampleLimit)
-        let offset = size <= Self.loadedSampleLimit
-          ? 0
-          : Int(
-            (query.thread &* 0x9E37_79B9_7F4A_7C15 &+ query.now &* 0xC2B2_AE3D_27D4_EB4F) >> 33
-          ) % size
-        for k in 0..<samples {
-          let slot = start + (offset + k) % size
-          let cpu = Int(slotCPU[slot])
-          guard cpu != query.source else { continue }
-          let load = board.load(slot: slot)
-          guard load < chosenLoad || (load == chosenLoad && cpu < chosen ?? .max),
-            unsafe wakeCandidateAllowed(cpu, query, environments: environments, ledger: ledger)
-          else { continue }
-          chosen = cpu
-          chosenLoad = load
-        }
-      }
-      // A loaded destination is useful only when the move leaves the donor
-      // no lighter than it: otherwise the two only exchange their loads,
-      // and the next round moves the thread back.
-      if let chosen { return chosenLoad < sourceLoad && sourceLoad - chosenLoad >= 2 ? chosen : nil }
-      floor = tier
+      if candidate.before(old) { best = candidate }
     }
+    guard let chosen = best else { return nil }
+    if chosen.unloaded { return sourceLoad != 0 ? chosen.cpu : nil }
+    // A loaded destination is useful only when the move leaves the donor no
+    // lighter than it: otherwise the two only exchange their loads, and the
+    // next round moves the thread back.
+    return chosen.load < sourceLoad && sourceLoad - chosen.load >= 2 ? chosen.cpu : nil
   }
 
   /// Move one dispatcher-selected ready thread from the busiest CPU of a
@@ -1849,11 +1838,13 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
   /// a donor.
   ///
   /// Donor and destination both come from the placement board, so the cost
-  /// grows neither with the machine nor with the cluster (TS-112): when more
-  /// than `pullSampleLimit` CPUs of the cluster have waiting work the busiest
-  /// of a sample that size is the donor, and the destination is chosen as a
-  /// wake chooses its CPU, restricted to the cluster. When no thread of the
-  /// busiest donor has a useful destination the next busiest is tried.
+  /// is governed by distinct placement segments rather than by how many CPUs
+  /// share them (TS-112): when more than `pullSampleLimit` CPUs of the
+  /// cluster have waiting work the busiest of a sample that size is the
+  /// donor, and the destination is chosen as a wake chooses its CPU,
+  /// restricted to the cluster with every segment evaluated once. When no
+  /// thread of the busiest donor has a useful destination the next busiest
+  /// is tried.
   /// `migrateMachineFrame` moves the quiesced ready frame before export;
   /// false must mean ownership was left unchanged.
   // Invariant: `cpus` is the buffer the initializer validated; its caller
@@ -1881,21 +1872,16 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
     let segments = endSegment - firstSegment
     guard segments > 0 else { return balanceRejection(.noBalancingCandidate) }
 
-    // The segments are entered at a point that moves with the cluster and
-    // the instant, and so is each segment, so a cluster with more waiting
-    // CPUs than the sample is not always relieved from its low end.
+    // The board is entered at a point that moves with the cluster and the
+    // instant, so a cluster with more waiting CPUs than the sample is not
+    // always relieved from its low end. Empty segments cost no scan steps:
+    // the waiting bitmap names the next donor candidate directly.
     let mix = (UInt64(cluster) &* 0x9E37_79B9_7F4A_7C15 &+ now &* 0xC2B2_AE3D_27D4_EB4F) >> 33
     var donors = PullDonors()
-    let entry = Int(mix % UInt64(segments))
-    for k in 0..<segments {
-      guard donors.count < Self.pullSampleLimit else { break }
-      let segment = firstSegment + (entry + k) % segments
-      let start = Int(segmentStart[segment])
-      let end = Int(segmentEnd[segment])
-      unsafe collectPullDonors(
-        &donors, from: start, below: end, offset: Int(mix % UInt64(end - start)),
-        skipping: 0, below: 0, idleCPU: -1, environments: environments)
-    }
+    unsafe collectPullDonors(
+      &donors, cluster: cluster, inCluster: true,
+      offset: Int(mix % UInt64(cpus.count)), idleCPU: -1,
+      environments: environments)
 
     // Dispatcher order chooses among ready migrations, but placement can make
     // the best thread immovable while a lower-priority thread is movable. Try

@@ -4,6 +4,10 @@ import TarwinNetIPv6
 /// uses to find the frame's bytes; it is free again once dequeued.
 public struct RssStagedFrame: Equatable, Sendable {
   public let name: Int
+  /// Bytes in the staged frame. The byte memory itself belongs to the
+  /// staging owner; this count is part of the lane record so taking the
+  /// frame never scans or revalidates the packet to learn its extent.
+  public let byteCount: Int
   /// Hardware queue that delivered the frame.
   public let arrivalQueue: Int
   /// Logical input lane selected for processing.
@@ -54,9 +58,10 @@ public enum RssStaging: Equatable, Sendable {
 ///   (index + 1, 0 none), 6...7 unused, then the indirection table (a
 ///   queue per word), the bitmap of lanes holding frames, two words per
 ///   lane (first and last slot, index + 1), and four words per slot: the
-///   next slot of its lane or free chain (low 32 bits, index + 1) and
-///   whether a tunnel is named (bit 32); arrival queue and lane (high
-///   half); offloads and segment size (high half); the tunnel.
+///   next slot of its lane or free chain (low 32 bits, index + 1), whether
+///   a tunnel is named (bit 32) and the frame byte count (bits 33...63);
+///   arrival queue and lane (high half); offloads and segment size (high
+///   half); the tunnel.
 public struct RssLanes {
   public let key: RssKey?
   private let words: UnsafeMutableBufferPointer<UInt64>
@@ -64,6 +69,7 @@ public struct RssLanes {
   private static let header = 8
   private static let slotWords = 4
   private static let hasTunnel: UInt64 = 1 << 32
+  private static let byteCountShift = 33
 
   /// The most slots, queues and indirection entries one staging area can
   /// be formatted with: each fits half a word.
@@ -219,11 +225,16 @@ public struct RssLanes {
     guard let steering = steeringQueue(for: packet, arrivalQueue: arrivalQueue) else {
       return .unknownQueue
     }
+    // Bits 33...63 are the byte count. The IP profile this staging feeds is
+    // far below that bound; the precondition states the encoding invariant
+    // rather than admitting a frame whose extent would be truncated.
+    precondition(packet.count < 1 << 31)
     guard words[5] != 0 else { return .full }
     let name = Int(words[5]) - 1
     let s = slot(name)
     words[5] = words[s] & 0xffff_ffff
-    words[s] = tunnel == nil ? 0 : Self.hasTunnel
+    words[s] = UInt64(packet.count) << Self.byteCountShift
+      | (tunnel == nil ? 0 : Self.hasTunnel)
     words[s + 1] = UInt64(arrivalQueue) | UInt64(steering) << 32
     words[s + 2] = UInt64(offloads) | UInt64(segmentSize) << 32
     words[s + 3] = tunnel ?? 0
@@ -233,7 +244,7 @@ public struct RssLanes {
       words[bitmap + steering / 64] |= 1 << UInt64(steering % 64)
     } else {
       let last = slot(Int(words[l + 1]) - 1)
-      words[last] = words[last] & Self.hasTunnel | UInt64(name + 1)
+      words[last] = words[last] & 0xffff_ffff_0000_0000 | UInt64(name + 1)
     }
     words[l + 1] = UInt64(name + 1)
     words[0] += 1
@@ -256,22 +267,36 @@ public struct RssLanes {
     return nil
   }
 
-  /// Take one frame in persistent round-robin lane order. Per-lane order
-  /// is FIFO, so one flow keeps input order even when its frames arrive on
-  /// different hardware queues; independent lanes make progress without a
-  /// single-stream head-of-line block.
-  public func dequeue() -> RssStagedFrame? {
+  /// The frame persistent round-robin order would take next, without
+  /// freeing its slot. Per-lane order is FIFO, so one flow keeps input
+  /// order even when its frames arrive on different hardware queues;
+  /// independent lanes make progress without a single-stream head-of-line
+  /// block. Byte-owning composition uses this before input so nested
+  /// staging cannot reuse the slot whose bytes input is still reading.
+  public func peek() -> RssStagedFrame? {
     guard words[0] != 0, let steering = activeLane(from: Int(words[4])) else { return nil }
     let l = lane(steering)
     let name = Int(words[l]) - 1
     let s = slot(name)
-    let next = words[s] & 0xffff_ffff
-    let frame = RssStagedFrame(
-      name: name, arrivalQueue: Int(words[s + 1] & 0xffff_ffff),
+    return RssStagedFrame(
+      name: name, byteCount: Int(words[s] >> Self.byteCountShift),
+      arrivalQueue: Int(words[s + 1] & 0xffff_ffff),
       steeringQueue: Int(words[s + 1] >> 32),
       offloads: UInt32(truncatingIfNeeded: words[s + 2]),
       segmentSize: UInt32(truncatingIfNeeded: words[s + 2] >> 32),
       tunnel: words[s] & Self.hasTunnel != 0 ? words[s + 3] : nil)
+  }
+
+  /// Free the frame `peek` names. Staging more frames between the two
+  /// calls is exactly why this pair exists: those frames append behind or
+  /// beside the held one and cannot disturb its lane head. Composition
+  /// never invokes another take between them.
+  public func removeFirst() {
+    guard words[0] != 0, let steering = activeLane(from: Int(words[4])) else { return }
+    let l = lane(steering)
+    let name = Int(words[l]) - 1
+    let s = slot(name)
+    let next = words[s] & 0xffff_ffff
     words[l] = next
     if next == 0 {
       words[l + 1] = 0
@@ -281,6 +306,14 @@ public struct RssLanes {
     words[5] = UInt64(name + 1)
     words[0] -= 1
     words[4] = UInt64(steering + 1 == queueCount ? 0 : steering + 1)
+  }
+
+  /// Take one frame in the order `peek` reports. The frame's slot is free
+  /// when this returns, so byte-owning composition that still needs the
+  /// bytes uses `peek`/`removeFirst` around synchronous input instead.
+  public func dequeue() -> RssStagedFrame? {
+    guard let frame = peek() else { return nil }
+    removeFirst()
     return frame
   }
 
@@ -319,5 +352,136 @@ public struct RssLanes {
     words[4] = 0
     chainFree(from: 0)
     return true
+  }
+}
+
+/// One staged frame and its bytes in fixed input memory. The byte views
+/// are synchronous with `RssInputLanes.withOldest`: the oldest slot is
+/// removed only after the consumer returns, so input may stage more frames
+/// reentrantly without those frames overwriting the packet being read.
+public struct RssInputFrame {
+  public let bytes: PacketBytes
+  /// The same bytes in writable form. Receive-coalescing restatement is
+  /// deliberately in place; no other input stage mutates the packet.
+  let mutableBytes: UnsafeMutableRawBufferPointer
+  /// Hardware queue that delivered the frame.
+  public let arrivalQueue: Int
+  /// Logical input lane selected for processing.
+  public let steeringQueue: Int
+  /// Driver receive-offload report, carried verbatim from the ring
+  /// completion. Zero is an ordinary frame.
+  public let offloads: UInt32
+  public let segmentSize: UInt32
+  /// Tunnel endpoint whose decapsulated write supplied the frame, nil for
+  /// driver/loopback input.
+  public let tunnel: UInt64?
+}
+
+public enum RssInputStaging: Equatable, Sendable {
+  /// Staged under this slot name.
+  case staged(Int)
+  /// The driver reported a queue outside the registered interface shape.
+  case unknownQueue
+  /// Every staging slot is taken.
+  case full
+  /// The frame exceeds the fixed per-slot byte extent.
+  case frameTooLarge
+}
+
+/// RSS input staging with frame bytes beside the lane records (decision
+/// NET-187). One fixed byte extent belongs to every lane slot, so a staged
+/// frame never allocates, the byte cost of the interface is explicit at
+/// formatting time, and fullness is input backpressure rather than growth.
+/// Copies of this value name the same storage.
+public struct RssInputLanes {
+  private let lanes: RssLanes
+  private let bytes: UnsafeMutableRawBufferPointer
+  /// Bytes available to each staged frame.
+  public let frameBytes: Int
+
+  /// Bytes of frame storage for `capacity` slots of `frameBytes` each.
+  /// Nil when either dimension is impossible or their product overflows.
+  public static func byteStorageCount(capacity: Int, frameBytes: Int) -> Int? {
+    guard capacity >= 1, capacity <= RssLanes.bound,
+      frameBytes >= 1, frameBytes < 1 << 31
+    else { return nil }
+    let (count, overflow) = capacity.multipliedReportingOverflow(by: frameBytes)
+    return overflow ? nil : count
+  }
+
+  /// Format input staging in owner-supplied lane words and frame bytes.
+  /// `bytes` must contain exactly the extents `byteStorageCount` measures;
+  /// extra trailing bytes are composition memory, never staging capacity.
+  public init?(
+    formatting words: UnsafeMutableBufferPointer<UInt64>, bytes: UnsafeMutableRawBufferPointer,
+    key: RssKey?, queueCount: Int, indirection: UnsafeBufferPointer<Int>? = nil,
+    capacity: Int, frameBytes: Int
+  ) {
+    guard let byteCount = Self.byteStorageCount(capacity: capacity, frameBytes: frameBytes),
+      bytes.count >= byteCount,
+      let lanes = RssLanes(
+        formatting: words, key: key, queueCount: queueCount, indirection: indirection,
+        capacity: capacity)
+    else { return nil }
+    self.lanes = lanes
+    self.bytes = bytes
+    self.frameBytes = frameBytes
+  }
+
+  public var key: RssKey? { lanes.key }
+  public var pending: Int { lanes.pending }
+  public var capacity: Int { lanes.capacity }
+  public var queueCount: Int { lanes.queueCount }
+
+  /// The lane a packet must join, exactly as in the byteless lane core.
+  public func steeringQueue(for packet: PacketBytes, arrivalQueue: Int) -> Int? {
+    lanes.steeringQueue(for: packet, arrivalQueue: arrivalQueue)
+  }
+
+  private func slot(_ name: Int, count: Int) -> UnsafeMutableRawBufferPointer {
+    let start = name * frameBytes
+    // Invariant: `name < capacity` because lane formatting made exactly one
+    // slot per name, and `count <= frameBytes` because admission enforced it.
+    return UnsafeMutableRawBufferPointer(rebasing: bytes[start..<start + count])
+  }
+
+  /// Copy and stage one frame. The lane slot is committed before the copy;
+  /// because the owning input task is serialized, no consumer can observe
+  /// that slot until admission returns. A refusal copies nothing and leaves
+  /// ownership of the frame with the caller.
+  public func enqueue(
+    _ packet: PacketBytes, arrivalQueue: Int, offloads: UInt32 = 0, segmentSize: UInt32 = 0,
+    tunnel: UInt64? = nil
+  ) -> RssInputStaging {
+    guard packet.count <= frameBytes else { return .frameTooLarge }
+    switch lanes.enqueue(
+      packet, arrivalQueue: arrivalQueue, offloads: offloads, segmentSize: segmentSize,
+      tunnel: tunnel)
+    {
+    case .staged(let name):
+      var writer = PacketWriter(slot(name, count: frameBytes))
+      // The extent check above is exactly the writer's capacity check.
+      guard writer.append(packet) else { preconditionFailure() }
+      return .staged(name)
+    case .unknownQueue: return .unknownQueue
+    case .full: return .full
+    }
+  }
+
+  /// Run `body` for the oldest frame in persistent round-robin lane order,
+  /// then free its slot. The synchronous byte view stays valid through
+  /// reentrant `enqueue` calls made by input because removal — the only
+  /// operation that can reuse the slot — happens after `body` returns.
+  @discardableResult
+  public func withOldest<R>(_ body: (RssInputFrame) -> R) -> R? {
+    guard let staged = lanes.peek() else { return nil }
+    let extent = slot(staged.name, count: staged.byteCount)
+    let frame = RssInputFrame(
+      bytes: PacketBytes(UnsafeRawBufferPointer(extent)), mutableBytes: extent,
+      arrivalQueue: staged.arrivalQueue, steeringQueue: staged.steeringQueue,
+      offloads: staged.offloads, segmentSize: staged.segmentSize, tunnel: staged.tunnel)
+    let result = body(frame)
+    lanes.removeFirst()
+    return result
   }
 }

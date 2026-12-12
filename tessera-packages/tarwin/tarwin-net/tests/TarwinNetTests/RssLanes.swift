@@ -18,6 +18,20 @@ final class RssLanesTests: XCTestCase {
     return (RssLanes(formatting: storage, key: key, queueCount: queues, capacity: capacity)!, storage)
   }
 
+  private func inputLanes(
+    queues: Int, capacity: Int, frameBytes: Int
+  ) -> (RssInputLanes, UnsafeMutableBufferPointer<UInt64>, UnsafeMutableRawBufferPointer) {
+    let storage = words(RssLanes.storageWords(capacity: capacity, queueCount: queues)!)
+    let bytes = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: RssInputLanes.byteStorageCount(capacity: capacity, frameBytes: frameBytes)!,
+      alignment: 8)
+    let key = RssKey((0..<40).map { UInt8($0 * 5 + 3) })
+    let lanes = RssInputLanes(
+      formatting: storage, bytes: bytes, key: key, queueCount: queues,
+      capacity: capacity, frameBytes: frameBytes)!
+    return (lanes, storage, bytes)
+  }
+
   /// A frame with no transport tuple stays on the lane it arrived on.
   private func stage(_ lanes: RssLanes, _ queue: Int, tunnel: UInt64? = nil) -> RssStaging {
     [UInt8]([0x00]).withPacketBytes {
@@ -66,10 +80,113 @@ final class RssLanesTests: XCTestCase {
     XCTAssertEqual(
       first,
       RssStagedFrame(
-        name: a, arrivalQueue: 3, steeringQueue: 3, offloads: 5, segmentSize: 9, tunnel: 0))
+        name: a, byteCount: 1, arrivalQueue: 3, steeringQueue: 3, offloads: 5, segmentSize: 9,
+        tunnel: 0))
     XCTAssertEqual(second.name, b)
     XCTAssertNil(second.tunnel)
     XCTAssertNil(lanes.dequeue())
+  }
+
+  func testInputStagingRefusesBadGeometryAndOverlargeFrames() {
+    XCTAssertNil(RssInputLanes.byteStorageCount(capacity: 0, frameBytes: 8))
+    XCTAssertNil(RssInputLanes.byteStorageCount(capacity: 2, frameBytes: 0))
+    let wordCount = RssLanes.storageWords(capacity: 2, queueCount: 1)!
+    let storage = words(wordCount)
+    let bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: 16, alignment: 8)
+    defer {
+      bytes.deallocate()
+      storage.deallocate()
+    }
+    let short = UnsafeMutableRawBufferPointer(rebasing: bytes[0..<15])
+    XCTAssertNil(
+      RssInputLanes(
+        formatting: storage, bytes: short, key: nil, queueCount: 1,
+        capacity: 2, frameBytes: 8))
+    let lanes = RssInputLanes(
+      formatting: storage, bytes: bytes, key: nil, queueCount: 1,
+      capacity: 2, frameBytes: 8)!
+    let large = [UInt8](repeating: 1, count: 9)
+    let staging = large.withPacketBytes { lanes.enqueue($0, arrivalQueue: 0) }
+    XCTAssertEqual(staging, .frameTooLarge)
+    XCTAssertEqual(lanes.pending, 0)
+  }
+
+  func testInputStagingCopiesBytesAndCarriesTheCompletionFacts() {
+    let (lanes, storage, bytes) = inputLanes(queues: 2, capacity: 2, frameBytes: 16)
+    defer {
+      bytes.deallocate()
+      storage.deallocate()
+    }
+    let packet = [UInt8]([0, 1, 2, 3, 4])
+    let staging = packet.withPacketBytes {
+      lanes.enqueue($0, arrivalQueue: 1, offloads: 5, segmentSize: 9, tunnel: 22)
+    }
+    guard case .staged = staging else { return XCTFail("refused") }
+    var mutated = false
+    let seen = lanes.withOldest { input -> Bool in
+      input.mutableBytes[0] = 0xaa
+      mutated = true
+      return input.bytes.count == packet.count && input.bytes[0] == 0xaa
+        && input.bytes[1] == 1 && input.bytes[4] == 4
+        && input.arrivalQueue == 1 && input.steeringQueue == 1
+        && input.offloads == 5 && input.segmentSize == 9 && input.tunnel == 22
+    }
+    XCTAssertEqual(seen, true)
+    XCTAssertTrue(mutated)
+    XCTAssertNil(lanes.withOldest { _ in () })
+  }
+
+  /// The frame being consumed stays occupied while input synchronously
+  /// injects another frame, so the nested delivery cannot reuse its bytes.
+  func testInputStagedDuringConsumptionCannotOverwriteTheFrameBeingRead() {
+    let (lanes, storage, bytes) = inputLanes(queues: 1, capacity: 2, frameBytes: 8)
+    defer {
+      bytes.deallocate()
+      storage.deallocate()
+    }
+    let first = [UInt8]([0, 7])
+    let second = [UInt8]([0, 9])
+    _ = first.withPacketBytes { lanes.enqueue($0, arrivalQueue: 0) }
+    var nested = false
+    lanes.withOldest { input in
+      nested = second.withPacketBytes {
+        if case .staged = lanes.enqueue($0, arrivalQueue: 0) { return true }
+        return false
+      }
+      XCTAssertEqual(input.bytes[1], 7)
+    }
+    XCTAssertTrue(nested)
+    let next = lanes.withOldest { input in input.bytes[1] }
+    XCTAssertEqual(next, 9)
+    XCTAssertNil(lanes.withOldest { _ in () })
+  }
+
+  /// Staging and consuming a fixed-size frame cost the same with one frame
+  /// waiting as with many frames spread over lanes; only the bytes copied
+  /// may cost anything, never the population already staged.
+  func testInputStagingAndConsumingCostDoesNotGrowWithWhatWaits() {
+    func cost(queues: Int, waiting: Int) -> UInt64 {
+      let (lanes, storage, bytes) = inputLanes(queues: queues, capacity: waiting + 8, frameBytes: 64)
+      defer {
+        bytes.deallocate()
+        storage.deallocate()
+      }
+      let packet = [UInt8](repeating: 3, count: 32)
+      for i in 0..<waiting {
+        _ = packet.withPacketBytes { lanes.enqueue($0, arrivalQueue: i % queues) }
+      }
+      let rounds = 100_000
+      let start = DispatchTime.now().uptimeNanoseconds
+      for i in 0..<rounds {
+        _ = packet.withPacketBytes { lanes.enqueue($0, arrivalQueue: i % queues) }
+        _ = lanes.withOldest { _ in () }
+      }
+      return (DispatchTime.now().uptimeNanoseconds - start) / UInt64(rounds)
+    }
+    let small = cost(queues: 1, waiting: 1)
+    let large = cost(queues: 512, waiting: 20_000)
+    print("RssInputLanes stage+consume: \(small) ns with 1 waiting, \(large) ns with 20000 on 512 lanes")
+    XCTAssertLessThan(large, small * 20 + 2_000)
   }
 
   /// Against a plain model: per-lane FIFOs taken round-robin from the lane

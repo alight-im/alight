@@ -214,6 +214,136 @@ final class SMPPeriodicBalanceTests: XCTestCase {
     }
   }
 
+  /// A cluster whose every CPU is its own placement segment is the
+  /// adversarial case for tier-aware destination selection. Exact energy
+  /// evidence must be evaluated once per segment in one balance rather than
+  /// once per segment for every losing tier.
+  func testBalanceExactEnergyEvaluationRunsOncePerSegment() {
+    for cpus in [128, 1_024] {
+      let topology = (0..<cpus).map { index in
+        var cpu = SMPTopology(cluster: 0, energy: 8)
+        cpu.energyPlacementClass = UInt16(index + 1)
+        return cpu
+      }
+      let fixture = SMPFixture(topology)
+      for cpu in 0..<cpus {
+        XCTAssertTrue(fixture.heart(cpu).pointee.create(id: UInt64(10_000 + cpu), qos: SchedClass.normal))
+        XCTAssertNotNil(fixture.heart(cpu).pointee.wake(UInt64(10_000 + cpu), now: 0))
+        _ = fixture.heart(cpu).pointee.dispatch(now: 1)
+      }
+      XCTAssertTrue(fixture.heart(0).pointee.create(id: 9, qos: SchedClass.normal))
+      XCTAssertNotNil(fixture.heart(0).pointee.wake(9, now: 2))
+      let environments = fixture.environments()
+      var evaluations = 0
+      let outcome = withLedger(clusters: 1) { ledger in
+        fixture.withCoordinator { coordinator in
+          environments.withUnsafeBufferPointer { environmentBuffer in
+            coordinator.balanceCluster(
+              0, now: 10, environments: environmentBuffer, ledger: &ledger,
+              placement: { _, _ in
+                SchedulerThreadPlacement(
+                  job: 7, requiredFeatures: 0, demand: 100_000_000,
+                  jobUsedPpb: 0, jobLimitPpb: .max, entitled: true)
+              },
+              energyEvaluation: { _, _ in
+                evaluations += 1
+                return SchedulerWakeEnergyEvaluation(
+                  meetsDemand: true, machineCapacityPpb: 1_000_000_000, energyCost: 8)
+              },
+              migrateMachineFrame: { _, _, _ in true })
+          }
+        }
+      }
+      guard case .rejected(let reason) = outcome else { return XCTFail("\(outcome)") }
+      XCTAssertEqual(reason, .noUsefulMigration)
+      XCTAssertEqual(evaluations, cpus, "\(cpus) CPUs, each its own segment")
+    }
+  }
+
+  /// Repeated destination selection at the largest all-distinct-segment
+  /// cluster shape. Every CPU is loaded and the only donor is one unit
+  /// heavier, so no migration is useful and each invocation exercises the
+  /// complete scan without mutating the workload. Repetition makes a
+  /// quadratic tier scan visible in wall time.
+  func testBalanceBenchmarkWithEveryCPUItsOwnSegment() {
+    let cpus = SchedulerSMPCoordinator<SMPMachine>.maximumCPUs
+    let topology = (0..<cpus).map { index in
+      var cpu = SMPTopology(cluster: 0, energy: 8)
+      cpu.energyPlacementClass = UInt16(index + 1)
+      return cpu
+    }
+    let fixture = SMPFixture(topology)
+    for cpu in 0..<cpus {
+      XCTAssertTrue(fixture.heart(cpu).pointee.create(id: UInt64(10_000 + cpu), qos: SchedClass.normal))
+      XCTAssertNotNil(fixture.heart(cpu).pointee.wake(UInt64(10_000 + cpu), now: 0))
+      _ = fixture.heart(cpu).pointee.dispatch(now: 1)
+    }
+    XCTAssertTrue(fixture.heart(0).pointee.create(id: 9, qos: SchedClass.normal))
+    XCTAssertNotNil(fixture.heart(0).pointee.wake(9, now: 2))
+    let environments = fixture.environments()
+    withLedger(clusters: 1) { ledger in
+      fixture.withCoordinator { coordinator in
+        environments.withUnsafeBufferPointer { environmentBuffer in
+          measureOperations {
+            let outcome = coordinator.balanceCluster(
+              0, now: 10, environments: environmentBuffer, ledger: &ledger,
+              placement: { _, _ in
+                SchedulerThreadPlacement(
+                  job: 7, requiredFeatures: 0, demand: 100_000_000,
+                  jobUsedPpb: 0, jobLimitPpb: .max, entitled: true)
+              },
+              energyEvaluation: { _, _ in
+                SchedulerWakeEnergyEvaluation(
+                  meetsDemand: true, machineCapacityPpb: 1_000_000_000, energyCost: 8)
+              },
+              migrateMachineFrame: { _, _, _ in true })
+            guard case .rejected(let reason) = outcome else { return XCTFail("\(outcome)") }
+            XCTAssertEqual(reason, .noUsefulMigration)
+          }
+        }
+      }
+    }
+  }
+
+  /// Repeated periodic-balance donor discovery at the largest
+  /// all-distinct-segment cluster shape when nothing has waiting work. The
+  /// waiting bitmap must answer without walking every segment: this is the
+  /// adversarial machine layout for a segment loop, while the correct result
+  /// is empty.
+  func testBalanceBenchmarkWithEveryCPUItsOwnSegmentAndNothingWaiting() {
+    let cpus = SchedulerSMPCoordinator<SMPMachine>.maximumCPUs
+    let topology = (0..<cpus).map { index in
+      var cpu = SMPTopology(cluster: 0, energy: 8)
+      cpu.energyPlacementClass = UInt16(index + 1)
+      return cpu
+    }
+    let fixture = SMPFixture(topology)
+    for cpu in 0..<cpus {
+      XCTAssertTrue(fixture.heart(cpu).pointee.create(id: UInt64(10_000 + cpu), qos: SchedClass.normal))
+      XCTAssertNotNil(fixture.heart(cpu).pointee.wake(UInt64(10_000 + cpu), now: 0))
+      _ = fixture.heart(cpu).pointee.dispatch(now: 1)
+    }
+    let environments = fixture.environments()
+    withLedger(clusters: 1) { ledger in
+      fixture.withCoordinator { coordinator in
+        environments.withUnsafeBufferPointer { environmentBuffer in
+          measureOperations {
+            let outcome = coordinator.balanceCluster(
+              0, now: 10, environments: environmentBuffer, ledger: &ledger,
+              placement: { _, _ in
+                SchedulerThreadPlacement(
+                  job: 7, requiredFeatures: 0, demand: 100_000_000,
+                  jobUsedPpb: 0, jobLimitPpb: .max, entitled: true)
+              },
+              migrateMachineFrame: { _, _, _ in true })
+            guard case .rejected(let reason) = outcome else { return XCTFail("\(outcome)") }
+            XCTAssertEqual(reason, .noBalancingCandidate)
+          }
+        }
+      }
+    }
+  }
+
   /// Mean cost of one balance of a single cluster in which every CPU runs
   /// one thread. With `donor`, one far CPU also has threads waiting and each
   /// balance moves one; without, no CPU has anything to give.

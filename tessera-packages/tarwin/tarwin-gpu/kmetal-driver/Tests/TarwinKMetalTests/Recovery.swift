@@ -15,6 +15,13 @@ private func recoveryNanoseconds() -> UInt64 {
 
 private let recoveryCommands: UInt64 = 0x3FFFF
 
+/// Consume a noncopyable context resolution as a Boolean. XCTest's generic
+/// nil assertions cannot receive a noncopyable optional directly.
+private func recoveryProofResolved(_ proof: consuming KMetalContext?) -> Bool {
+  if case .some(_) = proof { return true }
+  return false
+}
+
 /// Recording state the harness closures write and the test reads.
 private final class RecoveryRecord {
   var signals: [(KMetalTimelinePoint, KMetalExecutionOutcome)] = []
@@ -139,15 +146,14 @@ private func recoverySubmit(
   let operations = [KMetalTimelineOperation.signal(KMetalTimelinePoint(
     timeline: timeline, value: value))]
   operations.withUnsafeBufferPointer { buffer in
-    ticket = engine.submit(
+    ticket = KMetalExecutionRecoveryComposition.submit(
+      engine: &engine, coordinator: &coordinator,
+      contextIndex: contextIndex, engineIndex: engineIndex,
       queue: queue, serial: serial, buffer: &batch, timelineOperations: buffer,
       schedule: nil, context: context, queues: &queues, realtimeAuthority: false,
       admitTimeline: { _, _, _ in true }, validateCommand: { _, _ in true })
   }
-  guard let ticket else { return nil }
-  guard coordinator.enrollExecution(
-    ticket: ticket, contextIndex: contextIndex, engineIndex: engineIndex)
-  else { return nil }
+  guard let ticket, coordinator.containsExecution(ticket: ticket) else { return nil }
   return ticket
 }
 
@@ -159,23 +165,49 @@ private func recoveryAdvance(
 ) -> KMetalRecoveryStage? {
   coordinator.advance(
     failExecution: { ticket, _, _ in
-      // The family hook's exact verdict: an execution that already holds
-      // terminal ownership — a positive completion of before the recovery
-      // included — is `.terminal`, because `drainForReset` has nothing
-      // left to fail for it.
-      let phase = engine.state(of: ticket)?.phase
-      guard phase == .formed || phase == .waiting || phase == .executing else {
-        return .terminal
-      }
-      return engine.drainForReset(
-        ticket: ticket, queues: &queues,
+      KMetalExecutionRecoveryComposition.failureVerdict(
+        engine: &engine, queues: &queues, ticket: ticket,
         deliverSignal: { point, outcome in record.signals.append((point, outcome)) },
-        publishEvent: { record.events.append($0) }) ? .failed : .pending
+        publishEvent: { record.events.append($0) })
     },
     drainComplete: { stage in
       record.drainPolls.append(stage)
       return !record.drainsOpen.contains(stage)
     })
+}
+
+/// Measure repeated enrollment-refused admissions of one already committed
+/// batch. Every attempt must roll back completely for the next one to reach
+/// the same enrollment hook; the caller compares the result before and after
+/// filling the executor with unrelated live work.
+private func recoveryMeasureRefusedAdmissions(
+  engine: inout KMetalExecutionEngine,
+  batch: inout KMetalCommandBuffer,
+  queue: KMetalCommandQueue,
+  context: borrowing KMetalContext,
+  queues: inout KMetalCommandQueueTable,
+  operations: [KMetalTimelineOperation]
+) -> [UInt64] {
+  var times: [UInt64] = []
+  let iterations = 1_200, batchSize = 200
+  var start = recoveryNanoseconds()
+  for iteration in 0..<iterations {
+    let refused: UInt64? = operations.withUnsafeBufferPointer { operationBuffer in
+      engine.submit(
+        queue: queue, serial: 1, buffer: &batch, timelineOperations: operationBuffer,
+        schedule: nil, context: context, queues: &queues, realtimeAuthority: false,
+        admitTimeline: { _, _, _ in true }, validateCommand: { _, _ in true },
+        beginTimelineUse: { _ in true }, endTimelineUse: { _ in },
+        enrollExecution: { _ in false })
+    }
+    if refused != nil { XCTFail("benchmark enrollment unexpectedly succeeded"); return [] }
+    if (iteration + 1) % batchSize == 0 {
+      let end = recoveryNanoseconds()
+      times.append(end - start)
+      start = end
+    }
+  }
+  return times
 }
 
 private func recoveryReport(
@@ -460,6 +492,189 @@ final class KMetalRecoveryTests: XCTestCase {
     }
   }
 
+  func testRecoveryEnrollmentRefusalRollsBackUnpublishedAdmissionExactly() {
+    withRecoveryHarness { engine, queues, buffers, space, coordinator, commandSlots, _ in
+      guard
+        let context = KMetalContext(
+          process: 5, adapter: 31, id: 44, epoch: 7,
+          operations: KMetalOperation.render | KMetalOperation.compute),
+        let queue = queues.create(
+          context: context, engine: 3,
+          operations: KMetalOperation.render | KMetalOperation.compute,
+          priority: .default, realtimeAuthority: false, workInterval: 91),
+        let destination = buffers.create(
+          context: context, space: &space, binding: 100, bytes: 0x1000,
+          access: KMetalBufferAccess.deviceWrite)
+      else { return XCTFail("admission fixture refused") }
+      let slice = UnsafeMutableBufferPointer(
+        start: commandSlots.baseAddress!, count: 4)
+      guard var batch = KMetalCommandBuffer(context: context, slots: slice),
+        batch.fill(
+          destination, offset: 0, bytes: 8, value: 7, context: context,
+          buffers: buffers) == nil,
+        batch.commit(context: context, buffers: &buffers)
+      else { return XCTFail("command fixture refused") }
+
+      let operations: [KMetalTimelineOperation] = [
+        .wait(KMetalTimelinePoint(timeline: 71, value: 1)),
+        .signal(KMetalTimelinePoint(timeline: 71, value: 2)),
+      ]
+      var begins = 0
+      var ends = 0
+      var enrollments = 0
+      let refused: UInt64? = operations.withUnsafeBufferPointer { operationBuffer in
+        engine.submit(
+          queue: queue, serial: 1, buffer: &batch, timelineOperations: operationBuffer,
+          schedule: nil, context: context, queues: &queues, realtimeAuthority: false,
+          admitTimeline: { _, _, _ in true }, validateCommand: { _, _ in true },
+          beginTimelineUse: { _ in begins += 1; return true },
+          endTimelineUse: { _ in ends += 1 },
+          enrollExecution: { _ in enrollments += 1; return false })
+      }
+      XCTAssertNil(refused)
+      XCTAssertEqual(enrollments, 1)
+      XCTAssertEqual(begins, 2)
+      XCTAssertEqual(ends, 2, "every timeline pin of the refused admission rolled back")
+      XCTAssertEqual(engine.count, 0)
+      XCTAssertEqual(
+        engine.service(reached: { _ in true }, publish: { _ in XCTFail("refused work published") }),
+        .idle)
+
+      // Reusing the same serial, signal value and command buffer proves the
+      // rollback restored the queue's high-water mark, the timeline's
+      // monotonic state and the buffer's execution lease rather than merely
+      // hiding the refused ticket.
+      let admitted: UInt64? = operations.withUnsafeBufferPointer { operationBuffer in
+        engine.submit(
+          queue: queue, serial: 1, buffer: &batch, timelineOperations: operationBuffer,
+          schedule: nil, context: context, queues: &queues, realtimeAuthority: false,
+          admitTimeline: { _, _, _ in true }, validateCommand: { _, _ in true },
+          beginTimelineUse: { _ in begins += 1; return true },
+          endTimelineUse: { _ in ends += 1 },
+          enrollExecution: { _ in true })
+      }
+      guard let ticket = admitted else { return XCTFail("exact rollback did not admit the retry") }
+      XCTAssertTrue(engine.drainForReset(
+        ticket: ticket, queues: &queues,
+        deliverSignal: { _, _ in }, publishEvent: { _ in }))
+      XCTAssertTrue(engine.releaseExecution(ticket, buffer: &batch))
+      XCTAssertTrue(batch.finish(buffers: &buffers))
+      XCTAssertTrue(engine.retire(
+        ticket, referencesDrained: { true }, endTimelineUse: { _ in ends += 1 }))
+      XCTAssertEqual(begins, ends, "timeline pins are balanced across refusal, admission and retirement")
+      XCTAssertEqual(engine.count, 0)
+      XCTAssertFalse(coordinator.containsExecution(ticket: ticket),
+        "the direct engine admission used no recovery registration")
+    }
+  }
+
+  func testRecoveryCompositionAdmissionAndRetirementAreExactPairs() {
+    withRecoveryHarness { engine, queues, buffers, space, coordinator, commandSlots, _ in
+      guard
+        let context = KMetalContext(
+          process: 5, adapter: 31, id: 44, epoch: 7,
+          operations: KMetalOperation.render | KMetalOperation.compute),
+        let queue = queues.create(
+          context: context, engine: 3,
+          operations: KMetalOperation.render | KMetalOperation.compute,
+          priority: .default, realtimeAuthority: false, workInterval: 91),
+        let destination = buffers.create(
+          context: context, space: &space, binding: 100, bytes: 0x1000,
+          access: KMetalBufferAccess.deviceWrite)
+      else { return XCTFail("admission fixture refused") }
+      let slice = UnsafeMutableBufferPointer(
+        start: commandSlots.baseAddress!, count: 4)
+      guard var batch = KMetalCommandBuffer(context: context, slots: slice),
+        batch.fill(
+          destination, offset: 0, bytes: 8, value: 7, context: context,
+          buffers: buffers) == nil,
+        batch.commit(context: context, buffers: &buffers)
+      else { return XCTFail("command fixture refused") }
+      let noOperations: [KMetalTimelineOperation] = []
+      guard
+        let ticket = noOperations.withUnsafeBufferPointer({ operationBuffer in
+          KMetalExecutionRecoveryComposition.submit(
+            engine: &engine, coordinator: &coordinator,
+            contextIndex: 0, engineIndex: 0,
+            queue: queue, serial: 1, buffer: &batch, timelineOperations: operationBuffer,
+            schedule: nil, context: context, queues: &queues, realtimeAuthority: false,
+            admitTimeline: { _, _, _ in true }, validateCommand: { _, _ in true })
+        })
+      else { return XCTFail("recovery-composed admission refused") }
+      XCTAssertTrue(coordinator.containsExecution(ticket: ticket))
+
+      XCTAssertTrue(engine.drainForReset(
+        ticket: ticket, queues: &queues,
+        deliverSignal: { _, _ in }, publishEvent: { _ in }))
+      XCTAssertTrue(engine.releaseExecution(ticket, buffer: &batch))
+      XCTAssertTrue(batch.finish(buffers: &buffers))
+      var drainPolls = 0
+      XCTAssertFalse(KMetalExecutionRecoveryComposition.retire(
+        engine: &engine, coordinator: &coordinator, ticket: ticket,
+        referencesDrained: { drainPolls += 1; return false }))
+      XCTAssertEqual(drainPolls, 1)
+      XCTAssertTrue(coordinator.containsExecution(ticket: ticket),
+        "refused drain evidence retired neither half")
+      XCTAssertNotNil(engine.state(of: ticket))
+      XCTAssertTrue(KMetalExecutionRecoveryComposition.retire(
+        engine: &engine, coordinator: &coordinator, ticket: ticket,
+        referencesDrained: { drainPolls += 1; return true }))
+      XCTAssertFalse(coordinator.containsExecution(ticket: ticket))
+      XCTAssertNil(engine.state(of: ticket))
+      XCTAssertFalse(KMetalExecutionRecoveryComposition.retire(
+        engine: &engine, coordinator: &coordinator, ticket: ticket,
+        referencesDrained: { true }), "retirement is exactly once across both owners")
+    }
+  }
+
+  func testRecoveryCompositionRefusesQuarantinedOrUntrackableAdmission() {
+    withRecoveryHarness { engine, queues, buffers, space, coordinator, commandSlots, _ in
+      XCTAssertTrue(coordinator.begin(
+        scope: .context, report: recoveryReport(scope: .context, context: 44),
+        contextIndex: 0, engineIndex: 0, reconstructible: true))
+      XCTAssertNil(recoverySubmit(
+        engine: &engine, queues: &queues, buffers: &buffers, space: &space,
+        coordinator: &coordinator, commandSlots: commandSlots,
+        contextIndex: 0, serial: 1, timeline: 71, value: 9),
+        "a quarantined context cannot admit replacement work")
+      XCTAssertEqual(engine.count, 0)
+      XCTAssertEqual(coordinator.count, 0)
+
+      // Recovery storage exhaustion is an admission refusal, never an
+      // untracked execution. Fill a small fixed registration table with
+      // unrelated live work and prove the composed admission leaves the
+      // executor empty rather than returning a ticket recovery cannot find.
+      var recoverySlots = [KMetalRecoveryExecutionSlot](
+        repeating: KMetalRecoveryExecutionSlot(), count: 2)
+      var hashHeads = [Int32](repeating: -1, count: 2)
+      var contextHeads = [Int32](repeating: -1, count: 4)
+      var engineHeads = [Int32](repeating: -1, count: 2)
+      recoverySlots.withUnsafeMutableBufferPointer { slots in
+        hashHeads.withUnsafeMutableBufferPointer { hashes in
+          contextHeads.withUnsafeMutableBufferPointer { contexts in
+            engineHeads.withUnsafeMutableBufferPointer { engines in
+              guard
+                var small = KMetalRecoveryCoordinator(
+                  slots: slots, hashHeads: hashes,
+                  contextHeads: contexts, engineHeads: engines)
+              else { return XCTFail("small coordinator refused") }
+              XCTAssertTrue(small.enrollExecution(ticket: 901, contextIndex: 3, engineIndex: 1))
+              XCTAssertTrue(small.enrollExecution(ticket: 902, contextIndex: 3, engineIndex: 1))
+              XCTAssertEqual(small.count, 2)
+              XCTAssertNil(recoverySubmit(
+                engine: &engine, queues: &queues, buffers: &buffers, space: &space,
+                coordinator: &small, commandSlots: commandSlots,
+                contextIndex: 1, serial: 2, timeline: 72, value: 10),
+                "recovery-storage exhaustion refuses admission as a whole")
+              XCTAssertEqual(engine.count, 0)
+              XCTAssertEqual(small.count, 2)
+            }
+          }
+        }
+      }
+    }
+  }
+
   func testPositiveCommandEvidenceIsPreservedThroughResetFailure() {
     withRecoveryHarness { engine, queues, buffers, space, coordinator, commandSlots, record in
       guard
@@ -588,20 +803,20 @@ final class KMetalRecoveryTests: XCTestCase {
       XCTAssertTrue(coordinator.isRecovering)
       XCTAssertEqual(coordinator.scope, .context)
 
-      XCTAssertNil(
-        contexts.resolve(
+      XCTAssertFalse(
+        recoveryProofResolved(contexts.resolve(
           target, adapter: adapter, process: 5, requiredOperations: operations,
-          entitledOperations: operations),
+          entitledOperations: operations)),
         "the recovered hardware context continued to admit fresh work")
-      XCTAssertNil(
-        contexts.beginUse(
+      XCTAssertFalse(
+        recoveryProofResolved(contexts.beginUse(
           target, adapter: adapter, process: 5, requiredOperations: operations,
-          entitledOperations: operations),
+          entitledOperations: operations)),
         "a recovered context began another exact use")
-      XCTAssertNotNil(
-        contexts.resolve(
+      XCTAssertTrue(
+        recoveryProofResolved(contexts.resolve(
           survivor, adapter: adapter, process: 6, requiredOperations: operations,
-          entitledOperations: operations),
+          entitledOperations: operations)),
         "an unaffected context of the same live device epoch was quarantined")
       XCTAssertNotNil(
         contexts.create(
@@ -646,15 +861,15 @@ final class KMetalRecoveryTests: XCTestCase {
       XCTAssertFalse(coordinator.isRecovering)
       XCTAssertEqual(adapter.state, .live)
       XCTAssertEqual(adapter.epoch, 7)
-      XCTAssertNil(
-        contexts.resolve(
+      XCTAssertFalse(
+        recoveryProofResolved(contexts.resolve(
           target, adapter: adapter, process: 5, requiredOperations: operations,
-          entitledOperations: operations),
+          entitledOperations: operations)),
         "finishing the recovery resurrected the replaced hardware context")
-      XCTAssertNotNil(
-        contexts.resolve(
+      XCTAssertTrue(
+        recoveryProofResolved(contexts.resolve(
           survivor, adapter: adapter, process: 6, requiredOperations: operations,
-          entitledOperations: operations))
+          entitledOperations: operations)))
     }
   }
 
@@ -749,10 +964,10 @@ final class KMetalRecoveryTests: XCTestCase {
       XCTAssertEqual(adapter.state, .ending)
       XCTAssertEqual(adapter.currentIndication, .deviceLost)
       XCTAssertEqual(adapter.pendingIndications, 2)
-      XCTAssertNil(
-        contexts.resolve(
+      XCTAssertFalse(
+        recoveryProofResolved(contexts.resolve(
           survivor, adapter: adapter, process: 6, requiredOperations: operations,
-          entitledOperations: operations),
+          entitledOperations: operations)),
         "unaffected old-epoch work continued after containment widened")
 
       XCTAssertEqual(
@@ -1184,6 +1399,63 @@ final class KMetalRecoveryScaleBenchmarkTests: XCTestCase {
           }
         }
       }
+    }
+  }
+
+  func testRecoveryEnrollmentRollbackCostDoesNotGrowWithLiveWork() {
+    withRecoveryHarness { engine, queues, buffers, space, coordinator, commandSlots, _ in
+      guard
+        let context = KMetalContext(
+          process: 5, adapter: 31, id: 44, epoch: 7,
+          operations: KMetalOperation.render | KMetalOperation.compute),
+        let queue = queues.create(
+          context: context, engine: 3,
+          operations: KMetalOperation.render | KMetalOperation.compute,
+          priority: .default, realtimeAuthority: false, workInterval: 91),
+        let destination = buffers.create(
+          context: context, space: &space, binding: 100, bytes: 0x1000,
+          access: KMetalBufferAccess.deviceWrite)
+      else { return XCTFail("benchmark fixture refused") }
+      let slice = UnsafeMutableBufferPointer(
+        start: commandSlots.baseAddress!, count: 4)
+      guard var batch = KMetalCommandBuffer(context: context, slots: slice),
+        batch.fill(
+          destination, offset: 0, bytes: 8, value: 7, context: context,
+          buffers: buffers) == nil,
+        batch.commit(context: context, buffers: &buffers)
+      else { return XCTFail("benchmark command refused") }
+      let operations: [KMetalTimelineOperation] = [
+        .wait(KMetalTimelinePoint(timeline: 71, value: 1)),
+        .signal(KMetalTimelinePoint(timeline: 71, value: 2)),
+      ]
+
+      let emptyTimes = recoveryMeasureRefusedAdmissions(
+        engine: &engine, batch: &batch, queue: queue, context: context,
+        queues: &queues, operations: operations)
+      // Occupy the executor with unrelated formed work. A rollback of the
+      // benchmark admission touches only that admission's fixed records and
+      // object references, never the other live submissions.
+      for serial in UInt64(2)...UInt64(8) {
+        guard
+          recoverySubmit(
+            engine: &engine, queues: &queues, buffers: &buffers, space: &space,
+            coordinator: &coordinator, commandSlots: commandSlots,
+            contextIndex: Int(serial % 3), serial: serial,
+            engineIndex: Int(serial % 2), timeline: 80 + serial, value: serial) != nil
+        else { return XCTFail("unrelated live-work fixture refused") }
+      }
+      XCTAssertEqual(engine.count, 7)
+      let populatedTimes = recoveryMeasureRefusedAdmissions(
+        engine: &engine, batch: &batch, queue: queue, context: context,
+        queues: &queues, operations: operations)
+      guard let empty = emptyTimes.min(), let populated = populatedTimes.min() else {
+        return XCTFail("missing benchmark batch")
+      }
+      print(
+        "kmetal recovery enrollment rollback: empty \(empty) populated \(populated) ns per 200; batches \(emptyTimes) / \(populatedTimes)")
+      XCTAssertLessThanOrEqual(
+        populated, empty * 3,
+        "unpublished rollback grew from \(empty) to \(populated) ns beside unrelated live work")
     }
   }
 

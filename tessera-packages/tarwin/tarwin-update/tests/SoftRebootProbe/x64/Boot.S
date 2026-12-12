@@ -2389,11 +2389,12 @@ address_of probe_train, probe_train_table
 /* void probe_enter_trampoline(entry, block, root, trampoline): enter the
  * upper-half x64 helper with clearable register residue in place. rdi, rsi,
  * rdx and rcx already carry its nonzero inputs; the other clearable integer
- * registers are poisoned. The wrapper first opens the supervisor user-copy
- * aperture with STAC, so the entered kernel's AC-clear evidence is positive
- * rather than observation of reset state. Neither this wrapper nor the
- * helper writes memory or returns, so poisoning rsp cannot corrupt the kernel
- * that made the jump. */
+ * registers are poisoned. The wrapper's positive RFLAGS image opens the
+ * supervisor user-copy aperture with AC, so the entered kernel's clear
+ * evidence is positive rather than observation of reset state. It is read
+ * through the same read-only POPFQ cursor form the helper uses, so neither
+ * this wrapper nor the helper needs or writes the kernel stack and neither
+ * returns. */
 function probe_enter_trampoline
     /* Preserve the four helper inputs while CPUID uses rcx and rdx.  The
      * shuffles use only registers and need no live stack or writable memory. */
@@ -4059,7 +4060,6 @@ function probe_enter_trampoline
 .Lpoison_cpuid_enumeration_done:
     mov %r14, %rdx
     mov %r15, %rcx
-    stac
     movabs $0x5151515151515151, %rax
     mov %rax, %rbx
     mov %rax, %rbp
@@ -4072,11 +4072,15 @@ function probe_enter_trampoline
     mov %rax, %r13
     mov %rax, %r14
     mov %rax, %r15
-    /* DF is positive execution-control residue of the same kind as AC: no
-     * string instruction remains before the jump, while the entered kernel's
-     * raw first-instruction RFLAGS sample proves the copied trampoline
-     * restored the forward-copy boundary rather than inheriting reset state. */
-    std
+    /* AC, DF, IF, IOPL and NT are positive execution-control residue in one
+     * immutable POPFQ image.  It is the final write before the jump: no
+     * interrupt controller source is left unmasked to consume the deliberately
+     * open processor mask in the one-branch window before the helper closes
+     * it.  TF and RF are outside this exact proof: the first is pre-handoff
+     * debug quiesce state because it would trap before a clear could execute,
+     * and the second is architecturally transient. */
+    lea probe_rflags_poison(%rip), %rsp
+    popfq
     jmp tarwin_soft_reboot_x64_enter
 
 /* What an application processor runs after its start-up message: real mode
@@ -4090,6 +4094,12 @@ probe_ap_code_end:
 .code64
 
 .section .rodata,"a",@progbits
+.balign 8
+/* The positive pre-jump RFLAGS image: the architectural always-one bit,
+ * alignment check, direction, interrupt enable, both I/O-privilege bits and
+ * nested task. */
+probe_rflags_poison:
+    .quad 0x47602
 .balign 4096
 #include "train.inc"
 #endif

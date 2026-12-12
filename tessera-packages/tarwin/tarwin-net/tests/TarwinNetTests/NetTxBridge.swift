@@ -388,6 +388,35 @@ final class NetTxBridgeZeroCopyTests: XCTestCase {
     XCTAssertEqual(released.count, 1)
   }
 
+  /// The view drain lends exactly the vector memory its owner lends the
+  /// bridge. No snapshot array appears in the transmit fast path.
+  func testScatterVectorViewIsTheOwnersMemory() {
+    let b = bridge()
+    let packet = TxPacket(
+      process: 100, flow: 9, memory: 7, offset: 4096, bytes: 4096,
+      notBefore: 0, background: false, scatterVectors: 2)
+    XCTAssertTrue(b.publishReferenced(packet, pin: 42) { _, _ in })
+    let vectors = [
+      NetDmaVector(address: 0x1000, bytes: 2048),
+      NetDmaVector(address: 0x4000, bytes: 2048),
+    ]
+    var sameMemory = false
+    var flow: UInt64 = 0
+    let sent = vectors.withUnsafeBufferPointer { owner in
+      b.drainScatterViews(
+        at: 0, congested: false,
+        withVectors: { pin, use in pin == 42 ? use(owner) : false },
+        transmit: { view, outFlow, _, _, _ in
+          sameMemory = view.baseAddress == owner.baseAddress && view.count == owner.count
+          flow = outFlow
+          return true
+        })
+    }
+    XCTAssertEqual(sent, 1)
+    XCTAssertTrue(sameMemory)
+    XCTAssertEqual(flow, 9)
+  }
+
   func testScatterVectorShapeMismatchStaysQueued() {
     let b = bridge()
     let packet = TxPacket(
@@ -432,6 +461,133 @@ final class NetTxBridgeZeroCopyTests: XCTestCase {
   private func ip4Header(source: [UInt8], destination: [UInt8], totalBytes: Int) -> [UInt8] {
     [0x45, 0, UInt8(totalBytes >> 8), UInt8(totalBytes & 0xff), 0, 0, 0, 0, 64, 17, 0, 0]
       + source + destination
+  }
+
+  /// A contiguous copy-mode packet reaches the ring as the link's
+  /// synchronous wire-frame view: Ethernet header plus the packet, exact
+  /// metadata, no array ownership handoff.
+  func testLinkAwareDrainViewsOffersWireFrameSynchronously() {
+    let b = bridge()
+    let link = scatterLink()
+    let packet = ip4Header(
+      source: [10, 0, 0, 1], destination: [224, 129, 2, 3], totalBytes: 20)
+    XCTAssertTrue(
+      b.publish(NetEgress(
+        connection: 1, bytes: packet, notBefore: 0, flow: 7, background: false)))
+    var frame: [UInt8] = []
+    var metadata: (offloads: UInt32, segmentSize: UInt32, vlanTag: UInt16)?
+    XCTAssertEqual(
+      b.drainViews(
+        at: 0, congested: false, link: link,
+        emitView: { view in
+          frame = Array(view.bytes.base)
+          metadata = (view.offloads, view.segmentSize, view.vlanTag)
+          return true
+        }), 1)
+    guard frame.count >= 14 else { return XCTFail("no wire frame view") }
+    XCTAssertEqual(frame.count, packet.count + 14)
+    XCTAssertEqual(Array(frame[0..<6]), [1, 0, 0x5e, 1, 2, 3])
+    XCTAssertEqual(Array(frame[12..<14]), [8, 0])
+    XCTAssertEqual(Array(frame[14...]), packet)
+    XCTAssertEqual(metadata?.offloads, netFrameOffloadVlan)
+    XCTAssertEqual(metadata?.segmentSize, 0)
+    XCTAssertEqual(metadata?.vlanTag, 0xa064)
+  }
+
+  /// Link-aware scatter emission can hand a ring the resolved header and
+  /// the pin owner's vector list where they lie. The test copies each view
+  /// only to assert it, exactly as a compatibility ring would.
+  func testLinkAwareScatterViewUsesTheOwnersVectorMemory() {
+    let b = bridge()
+    let link = scatterLink()
+    let packetBytes = ip4Header(
+      source: [10, 0, 0, 1], destination: [224, 129, 2, 3], totalBytes: 30)
+    let packetMemory = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: packetBytes.count, alignment: 1)
+    defer { packetMemory.deallocate() }
+    packetBytes.withUnsafeBytes { packetMemory.copyMemory(from: $0) }
+    let vectors = [NetDmaVector(address: 0x1000, bytes: 20), NetDmaVector(address: 0x2000, bytes: 10)]
+    let tx = TxPacket(
+      process: 1, flow: 7, memory: 9, offset: 0, bytes: 30, notBefore: 0,
+      background: false, offloads: 2, segmentSize: 1460, scatterVectors: 2)
+    XCTAssertTrue(b.publishReferenced(tx, pin: 88) { _, _ in })
+
+    var header: [UInt8] = []
+    var sameVectors = false
+    var metadata: (flow: UInt64, offloads: UInt32, segmentSize: UInt32, vlanTag: UInt16)?
+    let sent = vectors.withUnsafeBufferPointer { owner in
+      b.drainScatterViews(
+        at: 0, congested: false, link: link,
+        withVectors: { pin, use in pin == 88 ? use(owner) : false },
+        readPacket: { pin in pin == 88 ? UnsafeRawBufferPointer(packetMemory) : nil },
+        emitFrameView: { _ in
+          XCTFail("multicast needs no neighbor-resolution control frame")
+          return true
+        },
+        emitScatterView: { view, flow in
+          header = Array(view.header.base)
+          sameVectors = view.vectors.baseAddress == owner.baseAddress
+            && view.vectors.count == owner.count
+          metadata = (flow, view.offloads, view.segmentSize, view.vlanTag)
+          return true
+        })
+    }
+    XCTAssertEqual(sent, 1)
+    XCTAssertTrue(sameVectors)
+    guard header.count >= 14 else { return XCTFail("scatter view carried no Ethernet header") }
+    XCTAssertEqual(Array(header[0..<6]), [1, 0, 0x5e, 1, 2, 3])
+    XCTAssertEqual(Array(header[12..<14]), [8, 0])
+    XCTAssertEqual(metadata?.flow, 7)
+    XCTAssertEqual(metadata?.offloads, 2 | netFrameOffloadVlan)
+    XCTAssertEqual(metadata?.segmentSize, 1460)
+    XCTAssertEqual(metadata?.vlanTag, 0xa064)
+  }
+
+  /// Resolution backpressure in the view path is queue backpressure: the
+  /// control frame is offered as a synchronous view and the referenced
+  /// packet remains owned by the fair queue rather than copied or dropped.
+  func testLinkAwareScatterViewWaitsForResolution() {
+    let b = bridge()
+    let link = scatterLink()
+    let packetBytes = ip4Header(
+      source: [10, 0, 0, 1], destination: [10, 0, 0, 2], totalBytes: 30)
+    let packetMemory = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: packetBytes.count, alignment: 1)
+    defer { packetMemory.deallocate() }
+    packetBytes.withUnsafeBytes { packetMemory.copyMemory(from: $0) }
+    let vectors = [NetDmaVector(address: 0x1000, bytes: 20), NetDmaVector(address: 0x2000, bytes: 10)]
+    let tx = TxPacket(
+      process: 1, flow: 7, memory: 9, offset: 0, bytes: 30, notBefore: 0,
+      background: false, scatterVectors: 2)
+    XCTAssertTrue(b.publishReferenced(tx, pin: 88) { _, _ in })
+
+    var control: [UInt8] = []
+    let sent = vectors.withUnsafeBufferPointer { owner in
+      b.drainScatterViews(
+        at: 0, congested: false, link: link,
+        withVectors: { pin, use in pin == 88 ? use(owner) : false },
+        readPacket: { pin in pin == 88 ? UnsafeRawBufferPointer(packetMemory) : nil },
+        emitFrameView: { view in
+          control = Array(view.bytes.base)
+          return true
+        },
+        emitScatterView: { _, _ in
+          XCTFail("an unresolved next hop must not transmit")
+          return true
+        })
+    }
+    XCTAssertEqual(sent, 0)
+    XCTAssertFalse(control.isEmpty)
+    // The packet is still queued: backpressure again leaves it untouched.
+    let again = vectors.withUnsafeBufferPointer { owner in
+      b.drainScatterViews(
+        at: 0, congested: false, link: link,
+        withVectors: { pin, use in pin == 88 ? use(owner) : false },
+        readPacket: { pin in pin == 88 ? UnsafeRawBufferPointer(packetMemory) : nil },
+        emitFrameView: { _ in true },
+        emitScatterView: { _, _ in false })
+    }
+    XCTAssertEqual(again, 0)
   }
 
   func testLinkAwareScatterDrainComposesEthernetHeaderWithoutPayloadAccess() {

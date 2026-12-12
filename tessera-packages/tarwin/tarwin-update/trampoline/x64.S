@@ -33,8 +33,9 @@
  * Intel CPUID-enumeration,
  * vendor-exact
  * compatibility-entry/SYSENTER and segment-base control, AMD SVM host-state
- * ownership, and the descriptor tables belong to the old kernel and are
- * turned off. Architectural
+ * ownership, RFLAGS interrupt/direction/I/O-privilege/nested-task/
+ * alignment-check control and the descriptor tables belong to the
+ * old kernel and are turned off. Architectural
  * performance-monitor counting, sticky overflow state, dormant PEBS/IBS
  * statistical-profiling composition and Hardware Feedback Interface table
  * ownership are neutralized as well: they are active interrupt or
@@ -2043,21 +2044,43 @@ tarwin_soft_reboot_install:
  *
  * The kernel-side jump for a machine with Linear Address Space Separation.
  * Unlike the copied trampoline, this routine runs in the old kernel's upper
- * half, where execution with CR4.LASS armed is defined.  With interrupts
- * already masked, every other processor held and user execution stopped,
- * clearing LASS here exposes no low-half access to user code: the next
- * instruction is the indirect branch to the trampoline's padded low-half
- * entry, whose first action is the complete neutralization above.  The
- * helper must not return, use lower-half memory or take an interrupt between
- * the clear and the branch.  Clearing an unsupported but necessarily clear
- * bit is not a reserved-bit write. */
+ * half, where execution with CR4.LASS armed is defined.  RFLAGS' persistent
+ * control bits are part of the same ownership boundary: IF is the
+ * processor's interrupt-acceptance mask, DF string-direction control, IOPL
+ * and NT legacy privilege/task composition and AC the supervisor user-copy
+ * aperture.  TF is pre-handoff debug execution state: if it were set, the
+ * helper's first instruction would trap before any clear could execute, so
+ * debug quiesce rather than this boundary owns it; RF is architecturally
+ * transient.  Load the architectural control-neutral image (the always-one
+ * bit and every modifiable control clear) through POPFQ here.  The image is
+ * immutable upper-half bytes of this same entry object and RSP is used only as the
+ * pop cursor, so the helper neither needs nor writes the kernel stack; the
+ * copied trampoline erases that cursor with the other integer registers.
+ * Arithmetic flags become zero in the image but remain outside the ownership
+ * proof because they are transient results rather than machine control.
+ *
+ * With interrupts already masked at their controllers, every other processor
+ * held and user execution stopped, clearing LASS here exposes no low-half
+ * access to user code: the next control-register write is followed only by
+ * the indirect branch to the trampoline's padded low-half entry, whose first
+ * action is the complete neutralization above.  The helper must not return,
+ * use lower-half memory or take an interrupt between the clear and the
+ * branch.  Clearing an unsupported but necessarily clear bit is not a
+ * reserved-bit write. */
 .balign 16
 .globl tarwin_soft_reboot_x64_enter
 .type tarwin_soft_reboot_x64_enter,@function
 tarwin_soft_reboot_x64_enter:
     endbr64
+    cli
+    lea tarwin_soft_reboot_x64_flags(%rip), %rsp
+    popfq                           /* exactly the architectural control-neutral image */
     mov %cr4, %rax
     btr $27, %rax
     mov %rax, %cr4
     jmp *%rcx
 .size tarwin_soft_reboot_x64_enter, . - tarwin_soft_reboot_x64_enter
+
+.balign 8
+tarwin_soft_reboot_x64_flags:
+    .quad 2                         /* always-one bit; arithmetic/control flags clear */

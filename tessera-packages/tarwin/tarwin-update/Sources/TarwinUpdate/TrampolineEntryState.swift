@@ -1275,6 +1275,13 @@ public enum SoftRebootTrampolineEntryControl {
   /// 18) is the aperture user-copy primitives open through SMAP and LASS.
   /// RFLAGS.DF (bit 10) is direction control rather than arithmetic residue:
   /// while set it reverses the memory extent of every string instruction.
+  /// RFLAGS.IF (bit 9) is the processor's interrupt-acceptance mask, while
+  /// IOPL (bits 12 and 13) and NT (bit 14) are legacy privilege/task
+  /// composition. They are machine-control state rather than the transient
+  /// arithmetic flags, so none may be inherited from the machine being
+  /// replaced. TF is pre-handoff debug quiesce state because a set trap flag
+  /// would trap the helper's first instruction before any neutralization;
+  /// RF is architecturally transient.
   /// CR0.CD (bit 30) and NW (bit 29) are the replaced kernel's cache-disable
   /// and not-write-through memory-control state. They are not mode bits of
   /// long mode: either one changes what the entered kernel's first memory
@@ -1301,9 +1308,10 @@ public enum SoftRebootTrampolineEntryControl {
   /// contract is always four-level. CR3 itself is neutral only when every
   /// non-address control bit is zero: PCID, page-write-through/cache-disable
   /// controls and the CR3-resident user LAM mode must not cross the root
-  /// switch. The trampoline closes AC before clearing SMAP, clears CET with
-  /// the other CR4 controls, clears WP before writing CR3 and clears DF
-  /// before the final branch; other
+  /// switch. The pre-jump helper normalizes RFLAGS' control bits before the
+  /// copied page becomes live, the trampoline closes AC before clearing SMAP,
+  /// clears CET with the other CR4 controls, clears WP before writing CR3 and
+  /// clears DF before the final branch; other
   /// architectural CR4, CR0 and EFER bits, such as PAE, PE, PG, LME, LMA and
   /// NXE, are part of long mode rather than old-kernel state.
   public static func x64Neutral(
@@ -1313,7 +1321,8 @@ public enum SoftRebootTrampolineEntryControl {
     return cr0 & ((1 << 30) | (1 << 29) | (1 << 16) | (1 << 3) | (1 << 2)) == 0
       && cr3 & ~physicalRootMask == 0
       && efer & (1 << 12) == 0
-      && rflags & ((1 << 18) | (1 << 10)) == 0 && efer & 1 == 0 && cr4 & (1 << 2) != 0
+      && rflags & ((1 << 18) | (1 << 14) | (3 << 12) | (1 << 10) | (1 << 9)) == 0
+      && efer & 1 == 0 && cr4 & (1 << 2) != 0
       && cr4 & ((1 << 9) | (1 << 10)) == ((1 << 9) | (1 << 10))
       && cr4 & ((UInt64(1) << 32) | (1 << 28) | (1 << 27) | (1 << 25) | (1 << 24) | (1 << 23)
         | (1 << 22) | (1 << 21) | (1 << 20) | (1 << 19) | (1 << 18) | (1 << 17) | (1 << 16)
