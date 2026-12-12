@@ -189,7 +189,14 @@ extension KernelScheduler {
     points: UnsafeBufferPointer<FrequencyPoint>?, now: UInt64, ceiling: UInt64
   ) {
     var enforced = false
-    if let points = unsafe points {
+    if unsafe cluster.pointee.propagatedThermalEnforcement {
+      // A propagated decision already contains the composition's exact
+      // frequency-enforcement evidence. The scheduler must not replace it
+      // with the older inference from its local requested-point state while
+      // the propagation owner is still responsible for refreshing that
+      // evidence.
+      enforced = unsafe cluster.pointee.propagatedThermalHeadroom
+    } else if let points = unsafe points {
       let pointCount = points.count
       if pointCount != 0, unsafe !cluster.pointee.runtimeCapsActive {
         var maximum = UInt64(0)
@@ -477,6 +484,66 @@ extension KernelScheduler {
     } ?? false
   }
 
+  /// Install the scheduler half of one propagated thermal decision. The
+  /// propagation composition has already completed the frequency half of
+  /// section 26.4 for every governed cluster; this entry point must never
+  /// run another frequency selection of its own. It installs exactly the
+  /// decision's class caps on every CPU of the cluster, records the
+  /// decision's positive or negative headroom evidence, and republishes the
+  /// placement environments inside the same scheduler-lock serialization.
+  /// Each member's final placement bit remains conjunctive with that
+  /// processor's independent platform thermal evidence.
+  ///
+  /// Repeating an unchanged policy keeps every run queue's accounting
+  /// window and interrupts no CPU. Nil means no such compact cluster or an
+  /// invalid policy, with nothing changed. A partial throttle installation
+  /// is reported exactly as in `SchedulerClusterThrottleStep`; the decision
+  /// still replaces the cluster's propagated enforcement state because the
+  /// queues that accepted it now enforce the newer class policy.
+  // Invariant: as this file's header; the compact cluster identifier is
+  // checked before the cluster record is indexed.
+  @_semantics("tarwin.context.any")
+  public func enforcePropagatedThermalDecision(
+    cluster: UInt32, throttle: ThermalThrottlePolicy?, thermalHeadroom: Bool
+  ) -> SchedulerClusterThrottleStep? {
+    guard cluster < UInt32(clusterCount), throttle?.isValid ?? true else { return nil }
+    let mask = enter()
+    let step = enforcePropagatedThermalDecisionLocked(
+      cluster: cluster, throttle: throttle, thermalHeadroom: thermalHeadroom)
+    leave(mask)
+    return step
+  }
+
+  /// `enforcePropagatedThermalDecision` for a thermal composition that
+  /// already holds the scheduler lock while propagating one machine-wide
+  /// evaluation. Using the locked form keeps frequency-first ordering and
+  /// class enforcement in one serialization rather than dropping and
+  /// reacquiring the scheduler between clusters.
+  // Invariant: as this file's header; the scheduler lock is held.
+  @_semantics("tarwin.context.any")
+  public func enforcePropagatedThermalDecisionLocked(
+    cluster: UInt32, throttle: ThermalThrottlePolicy?, thermalHeadroom: Bool
+  ) -> SchedulerClusterThrottleStep? {
+    guard cluster < UInt32(clusterCount), throttle?.isValid ?? true else { return nil }
+    let cpu = Platform.currentCPU()
+    let now = monotonic()
+    let record = unsafe clusters + Int(cluster)
+    guard unsafe record.pointee.id == cluster else { return nil }
+    guard
+      let step = unsafe coordinator.pointee.applyThermalThrottle(
+        cluster: cluster, policy: throttle, now: now,
+        reschedule: { target in notify(target, from: cpu) })
+    else { return nil }
+    unsafe record.pointee.runtimeCapsActive = throttle.map {
+      $0.backgroundCapPpb != nil || $0.utilityCapPpb != nil || $0.initiatedCapPpb != nil
+    } ?? false
+    unsafe record.pointee.propagatedThermalEnforcement = true
+    unsafe record.pointee.propagatedThermalHeadroom = thermalHeadroom
+    unsafe publishThermalHeadroom(record, points: nil, now: now, ceiling: 0)
+    settle(cpu)
+    return step
+  }
+
   /// Apply one thermal-pressure reaction to a whole cluster. The platform
   /// must already have moved its thermal ceiling before calling this: the
   /// frequency pass below reads the lower of that ceiling and any persistent
@@ -541,6 +608,8 @@ extension KernelScheduler {
     unsafe record.pointee.runtimeCapsActive = policy.map {
       $0.backgroundCapPpb != nil || $0.utilityCapPpb != nil || $0.initiatedCapPpb != nil
     } ?? false
+    unsafe record.pointee.propagatedThermalEnforcement = false
+    unsafe record.pointee.propagatedThermalHeadroom = false
     unsafe publishThermalHeadroom(
       record, points: reactionPoints, now: now, ceiling: reactionCeiling)
     settle(cpu)
@@ -691,6 +760,8 @@ extension KernelScheduler {
     unsafe record.pointee.runtimeCapsActive = reaction.throttlePolicy.map {
       $0.backgroundCapPpb != nil || $0.utilityCapPpb != nil || $0.initiatedCapPpb != nil
     } ?? false
+    unsafe record.pointee.propagatedThermalEnforcement = false
+    unsafe record.pointee.propagatedThermalHeadroom = false
     // The reaction value returned to the caller reports enforcement of the
     // ladder ceiling. Placement headroom is stricter: it is positive only
     // when the whole operating range is available and no runtime cap is

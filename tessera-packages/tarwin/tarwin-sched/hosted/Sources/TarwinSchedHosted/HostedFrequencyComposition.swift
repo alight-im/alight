@@ -1,6 +1,7 @@
 import TarwinArchHostedMachine
 import TarwinPower
 import TarwinPowerHosted
+import TarwinPowerKernel
 import TarwinSched
 
 /// The hosted machine's coordinated performance-request hardware composed
@@ -40,7 +41,11 @@ public final class HostedKernelFrequencyActuator: SchedulerFrequencyHardware,
   private let clusterStorage: UnsafeMutableBufferPointer<FrequencyClusterDescription>
   private let cpuClusterStorage: UnsafeMutableBufferPointer<UInt32>
   private let pointStorage: UnsafeMutableBufferPointer<FrequencyControlPoint>
-  private var actuator: Actuator
+  // Invariant: initialized pinned memory for the object's lifetime. The
+  // pointer never escapes this class except inside the stateless kernel
+  // frequency composition below, whose callers make the same lifetime
+  // promise to the power composition boundary.
+  private let actuatorStorage: UnsafeMutablePointer<Actuator>
 
   /// Fixed per-CPU boundary rings. State is three words per CPU: ring start,
   /// count and overflow. Every mutation is under the same scheduler
@@ -197,13 +202,17 @@ public final class HostedKernelFrequencyActuator: SchedulerFrequencyHardware,
     self.clusterStorage = clusterStorage
     self.cpuClusterStorage = cpuClusterStorage
     self.pointStorage = pointStorage
-    self.actuator = actuator
+    let actuatorStorage = UnsafeMutablePointer<Actuator>.allocate(capacity: 1)
+    actuatorStorage.initialize(to: actuator)
+    self.actuatorStorage = actuatorStorage
     self.boundaryStorage = boundaryStorage
     self.boundaryState = boundaryState
     self.certifiedFrequencyStorage = certifiedFrequencyStorage
   }
 
   deinit {
+    actuatorStorage.deinitialize(count: 1)
+    actuatorStorage.deallocate()
     certifiedFrequencyStorage.deinitialize()
     certifiedFrequencyStorage.deallocate()
     boundaryStorage.deinitialize()
@@ -273,7 +282,7 @@ public final class HostedKernelFrequencyActuator: SchedulerFrequencyHardware,
   @_semantics("tarwin.context.any")
   public func requestFrequency(cluster: UInt32, hz: UInt64, now: UInt64) -> UInt64? {
     var observer = self
-    return actuator.requestFrequency(
+    return actuatorStorage.pointee.requestFrequency(
       cluster: cluster, hz: hz, now: now, observer: &observer)
   }
 
@@ -295,7 +304,7 @@ public final class HostedKernelFrequencyActuator: SchedulerFrequencyHardware,
         activeCPU = nil
       }
       var observer = self
-      return actuator.applyPending(cpu: cpu, observer: &observer)
+      return actuatorStorage.pointee.applyPending(cpu: cpu, observer: &observer)
     }
   }
 
@@ -309,7 +318,7 @@ public final class HostedKernelFrequencyActuator: SchedulerFrequencyHardware,
     guard let cluster = machine.cluster(ofCPU: cpu),
       machine.performanceCoordination(cluster: cluster) == .everyCPU
     else { return }
-    actuator.invalidate(cpu: cpu)
+    actuatorStorage.pointee.invalidate(cpu: cpu)
   }
 
   /// The latest certified control-point frequency `cpu` observed, or zero
@@ -321,15 +330,36 @@ public final class HostedKernelFrequencyActuator: SchedulerFrequencyHardware,
     return certifiedFrequencyStorage[cpu]
   }
 
+  /// How many compact frequency clusters the machine's certified table has.
+  /// Thermal and power compositions size their fixed cluster tables from
+  /// this exact topology rather than carrying entries the actuator cannot
+  /// program.
+  public var clusterCount: Int {
+    actuatorStorage.pointee.clusterCount
+  }
+
   /// Where one cluster's latest request stands, for power and thermal
   /// composition audit.
   public func status(cluster: UInt32) -> FrequencyClusterStatus? {
-    actuator.status(cluster: cluster)
+    actuatorStorage.pointee.status(cluster: cluster)
   }
 
   /// The highest certified control-point frequency of `cluster` not above
   /// a continuous ceiling, using the actuator's single rounding rule.
   public func controlPointFrequency(cluster: UInt32, notAbove hertz: UInt64) -> UInt64? {
-    actuator.controlPointFrequency(cluster: cluster, notAbove: hertz)
+    actuatorStorage.pointee.controlPointFrequency(cluster: cluster, notAbove: hertz)
+  }
+
+  /// Present this object's pinned actuator through the shared power-kernel
+  /// frequency composition. The returned value is stateless — all frequency
+  /// and governor state remains in this object, the access implementation
+  /// and the scheduler — so it may be formed at each machine hook without
+  /// copying or repinning hardware state. The object must remain alive for
+  /// every use of the returned composition, exactly the kernel-lifetime
+  /// promise the power composition contract already requires.
+  public func kernelFrequencyComposition<Access: KernelFrequencyClusterAccess>(
+    access: Access
+  ) -> KernelFrequencyComposition<HostedFrequencyRequestPort, HostedFrequencyActuatorCPUs, Access> {
+    KernelFrequencyComposition(actuator: actuatorStorage, access: access)
   }
 }

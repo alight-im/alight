@@ -427,6 +427,21 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
     }
   }
 
+  /// Drain the calling processor's exact accepted-frequency boundaries while
+  /// the scheduler lock is already held. Frequency programming performed by
+  /// a power or thermal composition inside this serialization is outside the
+  /// scheduler's own frequency pass, so the composition uses this boundary
+  /// before releasing the lock: no thread can resume with its CPU-time or
+  /// energy interval still charged at the frequency the accepted write
+  /// replaced. `cpu` must be the calling processor, exactly as the per-CPU
+  /// hardware contract requires.
+  // Invariant: as `applyFrequencyBoundaries`; the scheduler lock is held.
+  @_semantics("tarwin.context.any")
+  public func drainFrequencyBoundariesLocked(on cpu: Int) {
+    guard cpu >= 0, cpu < cpuCount else { return }
+    applyFrequencyBoundaries(on: cpu)
+  }
+
   /// Mask interrupts and take the scheduler lock. The result is the
   /// interrupt state to restore.
   // Invariant: as the accessors above; the processor is the caller's, with

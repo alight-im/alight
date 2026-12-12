@@ -75,6 +75,34 @@ final class KernelSwapFileTests: XCTestCase {
     }
   }
 
+  /// Opening validates its pinned staging size before touching the volume.
+  /// A composition that passed the wrong pin must receive nil without paying
+  /// for or leaving behind half of a swap-file reservation, then correct
+  /// pinned storage opens the backing normally.
+  func testOpeningWithWrongStagingSizeDoesNotReserveExtent() throws {
+    let disk = MemoryDisk(blocks: 256)
+    let volumeScratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 8)
+    let shortStaging = UnsafeMutableRawBufferPointer.allocate(byteCount: 4095, alignment: 4096)
+    let staging = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
+    defer {
+      volumeScratch.deallocate()
+      shortStaging.deallocate()
+      staging.deallocate()
+    }
+    var volume = TrfsVolume(media: disk, scratch: volumeScratch)!
+    XCTAssertTrue(volume.formatBlank())
+    let before = volume.snapshot
+    let governor = try XCTUnwrap(SwapFileGovernor(device: .laptop, stride: 4096, totalPages: 32))
+    XCTAssertEqual(kernelTrfsSwapStagingBytes(geometry: governor.geometry), 4096)
+    let roundedGeometry = try XCTUnwrap(SwapFileGeometry(stride: 4097, slots: 1, ceiling: 1))
+    XCTAssertEqual(kernelTrfsSwapStagingBytes(geometry: roundedGeometry), 8192)
+
+    XCTAssertNil(openBacking(volume: &volume, governor: governor, staging: shortStaging))
+    XCTAssertEqual(volume.snapshot, before, "a refused open must not create or reserve the file")
+    let backing = try XCTUnwrap(openBacking(volume: &volume, governor: governor, staging: staging))
+    XCTAssertEqual(backing.store.slots, Int(governor.geometry.ceiling))
+  }
+
   /// A boot reserves the governor's ceiling while publishing only its initial
   /// window. Write-out commits each encrypted frame before reusing the one
   /// staging pin, and both frames authenticate, decrypt and decompress back.
@@ -133,18 +161,15 @@ final class KernelSwapFileTests: XCTestCase {
             let firstPublication = report.publication(0)
           else { return Outcome(report: report, references: references, restored: nil) }
 
-          var ciphertextScratch = [UInt8](repeating: 0, count: 4096)
           var decryptScratch = [UInt8](repeating: 0, count: 4096)
           var restored = SwapTestFrame(data: [UInt8](repeating: 0, count: 4096))
-          let restoredOutcome = ciphertextScratch.withUnsafeMutableBufferPointer { ciphertext in
-            decryptScratch.withUnsafeMutableBufferPointer { decrypt in
-              nonceBytes.withUnsafeMutableBufferPointer { nonce in
-                restoreKernelTrfsSwapFrame(
-                  volume: volume, store: backing.store, ledger: ledger, key: key,
-                  slot: firstPublication.publication.slot,
-                  ciphertextScratch: ciphertext, compressedScratch: decrypt,
-                  logicalOutput: &restored, nonceScratch: nonce)
-              }
+          let restoredOutcome = decryptScratch.withUnsafeMutableBufferPointer { decrypt in
+            nonceBytes.withUnsafeMutableBufferPointer { nonce in
+              restoreKernelTrfsSwapFrame(
+                volume: volume, store: backing.store, ledger: ledger, key: key,
+                slot: firstPublication.publication.slot,
+                compressedScratch: decrypt,
+                logicalOutput: &restored, nonceScratch: nonce)
             }
           }
           guard case .restored = restoredOutcome else {
@@ -199,10 +224,11 @@ final class KernelSwapFileTests: XCTestCase {
       }
       var seenTarget: (UInt64, UInt64)?
       let openingGeometry = governor.geometry
+      let extendFile = kernelTrfsSwapFileExtension(
+        store: backing.store, geometry: openingGeometry)
       let preparation = governor.prepareWrite(ledger: &ledger) { slots, bytes in
         seenTarget = (slots, bytes)
-        return kernelTrfsSwapBackingCovers(
-          store: backing.store, geometry: openingGeometry, targetSlots: slots, targetBytes: bytes)
+        return extendFile(slots, bytes)
       }
       XCTAssertEqual(seenTarget?.0, 8)
       XCTAssertEqual(seenTarget?.1, 8 * 4096)
@@ -212,6 +238,7 @@ final class KernelSwapFileTests: XCTestCase {
       XCTAssertEqual(occupancy.usedSlots, 4)
       XCTAssertEqual(occupancy.freeSlots, 4)
       XCTAssertEqual(ledger.publishedSlotCount(), 8)
+      XCTAssertTrue(extendFile(8, 8 * 4096), "the retainable ownership closure outlives preparation")
       XCTAssertFalse(kernelTrfsSwapBackingCovers(
         store: backing.store, geometry: governor.geometry, targetSlots: 8, targetBytes: 0))
       XCTAssertFalse(kernelTrfsSwapBackingCovers(
@@ -321,39 +348,27 @@ final class KernelSwapFileTests: XCTestCase {
         }
         guard let slot else { return XCTFail("publication failed") }
 
-        var exactScratch = [UInt8](repeating: 0, count: 4096)
-        var tinyScratch = [UInt8](repeating: 0, count: 1)
-        let readsBeforeTiny = disk.reads
-        let tinyFits = tinyScratch.withUnsafeMutableBufferPointer { scratch in
-          loadKernelTrfsSwapCiphertext(
-            volume: volume, store: backing.store, ledger: ledger, slot: slot,
-            ciphertextScratch: scratch) != nil
-        }
-        XCTAssertFalse(tinyFits)
-        XCTAssertEqual(disk.reads, readsBeforeTiny)
-        let exactCount = exactScratch.withUnsafeMutableBufferPointer { scratch -> Int? in
-          guard let ciphertext = loadKernelTrfsSwapCiphertext(
-            volume: volume, store: backing.store, ledger: ledger, slot: slot,
-            ciphertextScratch: scratch)
-          else { return nil }
-          return ciphertext.count
-        }
+        let exactCount = loadKernelTrfsSwapCiphertext(
+          volume: volume, store: backing.store, ledger: ledger, slot: slot)?.count
         XCTAssertEqual(exactCount, ledger.metadata(slot)?.compressedBytes)
-        XCTAssertGreaterThan(disk.reads, readsBeforeTiny)
+
+        let sourceCount = withKernelTrfsSwapFrameSource(
+          volume: volume, store: backing.store, ledger: ledger
+        ) { source in
+          source(slot)?.count
+        }
+        XCTAssertEqual(sourceCount, ledger.metadata(slot)?.compressedBytes)
 
         var shortOutput = SwapTestFrame(data: [UInt8](repeating: 0, count: 4095))
         var output = SwapTestFrame(data: [UInt8](repeating: 0, count: 4096))
-        var ciphertextScratch = [UInt8](repeating: 0, count: 4096)
         var compressedScratch = [UInt8](repeating: 0, count: 4096)
         let readsBeforeInvalid = disk.reads
-        let invalid = ciphertextScratch.withUnsafeMutableBufferPointer { ciphertext in
-          compressedScratch.withUnsafeMutableBufferPointer { compressed in
-            nonceBytes.withUnsafeMutableBufferPointer { nonce in
-              restoreKernelTrfsSwapFrame(
-                volume: volume, store: backing.store, ledger: ledger, key: key, slot: slot,
-                ciphertextScratch: ciphertext, compressedScratch: compressed,
-                logicalOutput: &shortOutput, nonceScratch: nonce)
-            }
+        let invalid = compressedScratch.withUnsafeMutableBufferPointer { compressed in
+          nonceBytes.withUnsafeMutableBufferPointer { nonce in
+            restoreKernelTrfsSwapFrame(
+              volume: volume, store: backing.store, ledger: ledger, key: key, slot: slot,
+              compressedScratch: compressed,
+              logicalOutput: &shortOutput, nonceScratch: nonce)
           }
         }
         guard case .invalidGeometry = invalid else {
@@ -367,14 +382,12 @@ final class KernelSwapFileTests: XCTestCase {
         }
         sector[0] ^= 1
         disk.cells[firstSector] = sector
-        let tampered = ciphertextScratch.withUnsafeMutableBufferPointer { ciphertext in
-          compressedScratch.withUnsafeMutableBufferPointer { compressed in
-            nonceBytes.withUnsafeMutableBufferPointer { nonce in
-              restoreKernelTrfsSwapFrame(
-                volume: volume, store: backing.store, ledger: ledger, key: key, slot: slot,
-                ciphertextScratch: ciphertext, compressedScratch: compressed,
-                logicalOutput: &output, nonceScratch: nonce)
-            }
+        let tampered = compressedScratch.withUnsafeMutableBufferPointer { compressed in
+          nonceBytes.withUnsafeMutableBufferPointer { nonce in
+            restoreKernelTrfsSwapFrame(
+              volume: volume, store: backing.store, ledger: ledger, key: key, slot: slot,
+              compressedScratch: compressed,
+              logicalOutput: &output, nonceScratch: nonce)
           }
         }
         guard case .unreadableOrTampered = tampered else {
@@ -386,12 +399,12 @@ final class KernelSwapFileTests: XCTestCase {
     }
   }
 
-  /// The migration half is commit ordered and cardinality exact. A completed
-  /// clone-shared publication keeps one ledger reference for every owner,
-  /// while a later all-or-nothing refusal abandons only its own unconsumed
-  /// publication: the retained clone references and the original publication
-  /// reference all leave the ledger before the slot can recur.
-  func testMigrationRetainsSharedSlotsAndAbandonsUnconsumedTail() throws {
+  /// The migration half is commit ordered and leaves reference cardinality
+  /// to tarwin-mm's adoption edge. A completed clone-shared publication keeps
+  /// the references that edge installs, while a later refusal abandons only
+  /// its own unconsumed publication: the original publication reference
+  /// leaves the ledger before the slot can recur.
+  func testMigrationAdoptsSharedSlotsAndAbandonsUnconsumedTail() throws {
     struct Outcome {
       var report: KernelTrfsSwapBatchReport
       var migration: KernelTrfsSwapMigrationOutcome
@@ -447,10 +460,17 @@ final class KernelSwapFileTests: XCTestCase {
           var firstCallReferences: UInt32 = 0
           let migration = completeKernelTrfsSwapBatchMigration(
             report: report, ledger: &ledger
-          ) { evidence in
-            if migrationCalls == 0 { firstCallReferences = evidence.sourceReferences }
+          ) { evidence, ledger in
             migrationCalls += 1
-            return migrationCalls == 1
+            guard migrationCalls == 1 else { return .invalidCompressedBacking }
+            firstCallReferences = evidence.sourceReferences
+            var retained = true
+            var owners = 1
+            while UInt32(owners) < evidence.sourceReferences {
+              retained = ledger.retainSlot(evidence.publication.slot) && retained
+              owners += 1
+            }
+            return retained ? .adopted(owners: owners) : .referenceCapacity
           }
           let firstSlot = first.publication.slot
           let secondSlot = second.publication.slot
@@ -469,7 +489,13 @@ final class KernelSwapFileTests: XCTestCase {
 
     let result = try XCTUnwrap(outcome)
     XCTAssertEqual(result.report.published, 2)
-    XCTAssertEqual(result.migration, .migrationRefused(publication: 1, completed: 1))
+    var expectedAbort = SwapPublicationAbortReport()
+    expectedAbort.abandoned = true
+    XCTAssertEqual(
+      result.migration,
+      .adoptionFailed(
+        publication: 1, completed: 1, adoption: .invalidCompressedBacking,
+        abort: expectedAbort, tailAbandoned: true))
     XCTAssertEqual(result.migrationCalls, 2)
     XCTAssertEqual(result.firstCallReferences, 2)
     XCTAssertTrue(result.firstActive)
@@ -477,5 +503,388 @@ final class KernelSwapFileTests: XCTestCase {
     XCTAssertEqual(result.firstReleaseCount, 2)
     XCTAssertNotEqual(result.firstSlot, result.secondSlot)
   }
+
+  /// The long-lived memory-provider form of the frame source captures only
+  /// pinned wiring. It reads the same exact compressed prefix as the direct
+  /// loader without copying the noncopyable volume or ledger into the
+  /// escaping closure.
+  func testEscapingFrameSourceLoadsExactCiphertextFromPinnedComposition() throws {
+    let disk = MemoryDisk(blocks: 128)
+    let volumeScratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 8)
+    let staging = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
+    let volumePointer = UnsafeMutablePointer<TrfsVolume<MemoryDisk>>.allocate(capacity: 1)
+    let swapSlots = UnsafeMutableBufferPointer<SwapSlot>.allocate(capacity: 1)
+    let ledgerPointer = UnsafeMutablePointer<SwapLedger>.allocate(capacity: 1)
+    defer {
+      ledgerPointer.deallocate()
+      swapSlots.deallocate()
+      volumePointer.deallocate()
+      volumeScratch.deallocate()
+      staging.deallocate()
+    }
+    swapSlots.initialize(repeating: SwapSlot())
+    guard let createdVolume = TrfsVolume(media: disk, scratch: volumeScratch) else {
+      return XCTFail("volume")
+    }
+    volumePointer.initialize(to: consume createdVolume)
+    ledgerPointer.initialize(to: SwapLedger(slots: swapSlots, publishedSlots: 1))
+    defer {
+      ledgerPointer.deinitialize(count: 1)
+      volumePointer.deinitialize(count: 1)
+    }
+    XCTAssertTrue(volumePointer.pointee.formatBlank())
+    let geometry = try XCTUnwrap(SwapFileGeometry(stride: 4096, slots: 1, ceiling: 1))
+    let governor = try XCTUnwrap(SwapFileGovernor(device: .laptop, geometry: geometry))
+    let backing = try XCTUnwrap(openBacking(
+      volume: &volumePointer.pointee, governor: governor, staging: staging))
+
+    var keyBytes = swapTestKey(23)
+    let outcome = keyBytes.withUnsafeMutableBufferPointer { keyBuffer -> (slot: Int, count: Int?)? in
+      guard let key = BootSwapKey(key: keyBuffer) else { return nil }
+      var compressedBytes: [UInt8] = [0x71, 0x72, 0x73, 0x74, 0x75]
+      var nonceBytes = [UInt8](repeating: 0, count: 24)
+      let slot = compressedBytes.withUnsafeMutableBytes { compressed in
+        nonceBytes.withUnsafeMutableBufferPointer { nonce in
+          trfsSwapOut(
+            volume: volumePointer.pointee, store: backing.store,
+            ledger: &ledgerPointer.pointee, key: key,
+            compressed: UnsafeRawBufferPointer(compressed), logicalBytes: 4096,
+            tagged: false, codec: .lz4Reclaim, nonceScratch: nonce)
+        }
+      }
+      guard let slot else { return nil }
+      let state = unsafe KernelTrfsSwapFrameSourceState(
+        volume: UnsafePointer(volumePointer), store: backing.store,
+        ledger: UnsafePointer(ledgerPointer))
+      let source = unsafe kernelTrfsSwapFrameSource(state: state)
+      guard let ciphertext = unsafe source(slot) else { return nil }
+      XCTAssertEqual(
+        ciphertext.baseAddress,
+        backing.store.stage(slot)?.baseAddress.map { UnsafeRawPointer($0) },
+        "the source must answer with the already staged bytes, not a second ciphertext copy")
+      return (slot, ciphertext.count)
+    }
+
+    let result = try XCTUnwrap(outcome)
+    XCTAssertEqual(result.count, ledgerPointer.pointee.metadata(result.slot)?.compressedBytes)
+    XCTAssertTrue(ledgerPointer.pointee.retire(result.slot))
+  }
+
+  /// The long-lived memory-reclaim form of the publication edge commits one
+  /// frame before answering its slot, then may reuse the same staging pin for
+  /// the next frame without destroying the first. The escaping closure carries
+  /// only pinned wiring; the scoped adapter is the same edge for a caller that
+  /// does not need to retain it.
+  func testSwapSlotPublisherCommitsStagedFramesBeforeReuse() throws {
+    let disk = MemoryDisk(blocks: 128)
+    let volumeScratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 8)
+    let staging = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
+    let volumePointer = UnsafeMutablePointer<TrfsVolume<MemoryDisk>>.allocate(capacity: 1)
+    let swapSlots = UnsafeMutableBufferPointer<SwapSlot>.allocate(capacity: 2)
+    let ledgerPointer = UnsafeMutablePointer<SwapLedger>.allocate(capacity: 1)
+    defer {
+      ledgerPointer.deallocate()
+      swapSlots.deallocate()
+      volumePointer.deallocate()
+      volumeScratch.deallocate()
+      staging.deallocate()
+    }
+    swapSlots.initialize(repeating: SwapSlot())
+    guard let createdVolume = TrfsVolume(media: disk, scratch: volumeScratch) else {
+      return XCTFail("volume")
+    }
+    volumePointer.initialize(to: consume createdVolume)
+    ledgerPointer.initialize(to: SwapLedger(slots: swapSlots, publishedSlots: 2))
+    defer {
+      ledgerPointer.deinitialize(count: 1)
+      volumePointer.deinitialize(count: 1)
+    }
+    XCTAssertTrue(volumePointer.pointee.formatBlank())
+    let geometry = try XCTUnwrap(SwapFileGeometry(stride: 4096, slots: 2, ceiling: 2))
+    let governor = try XCTUnwrap(SwapFileGovernor(device: .laptop, geometry: geometry))
+    let backing = try XCTUnwrap(openBacking(
+      volume: &volumePointer.pointee, governor: governor, staging: staging))
+
+    var keyBytes = swapTestKey(29)
+    let outcome = keyBytes.withUnsafeMutableBufferPointer {
+      keyBuffer -> (first: Int, second: Int, restored: [UInt8]?)? in
+      guard let key = BootSwapKey(key: keyBuffer) else { return nil }
+      let firstBytes: [UInt8] = [0x51, 0x52, 0x53, 0x54]
+      let secondBytes: [UInt8] = [0x61, 0x62, 0x63, 0x64, 0x65]
+      var nonceBytes = [UInt8](repeating: 0, count: 24)
+      let state = unsafe KernelTrfsSwapSlotPublisherState(
+        volume: UnsafePointer(volumePointer), store: backing.store)
+      let escaping = unsafe kernelTrfsSwapSlotPublisher(state: state)
+      let first = firstBytes.withUnsafeBytes { compressed in
+        nonceBytes.withUnsafeMutableBufferPointer { nonce in
+          escaping(
+            compressed, 4096, false, .lz4Reclaim,
+            &ledgerPointer.pointee, key, nonce)
+        }
+      }
+      let second = secondBytes.withUnsafeBytes { compressed in
+        nonceBytes.withUnsafeMutableBufferPointer { nonce in
+          withKernelTrfsSwapSlotPublisher(
+            volume: volumePointer.pointee, store: backing.store
+          ) { scoped in
+            scoped(
+              compressed, 4096, false, .lz4Reclaim,
+              &ledgerPointer.pointee, key, nonce)
+          }
+        }
+      }
+      guard let first, let second else { return nil }
+      var firstRead = [UInt8](repeating: 0, count: firstBytes.count)
+      let restored = firstRead.withUnsafeMutableBufferPointer { output in
+        nonceBytes.withUnsafeMutableBufferPointer { nonce in
+          trfsSwapIn(
+            volume: volumePointer.pointee, store: backing.store,
+            ledger: ledgerPointer.pointee, key: key, slot: first,
+            output: output, nonceScratch: nonce)
+        }
+      }
+      return (first, second, restored == nil ? nil : firstRead)
+    }
+
+    let result = try XCTUnwrap(outcome)
+    XCTAssertEqual(result.restored, [0x51, 0x52, 0x53, 0x54])
+    XCTAssertNotEqual(result.first, result.second)
+    XCTAssertEqual(ledgerPointer.pointee.referenceCount(result.first), 1)
+    XCTAssertEqual(ledgerPointer.pointee.referenceCount(result.second), 1)
+    XCTAssertTrue(ledgerPointer.pointee.retire(result.first))
+    XCTAssertTrue(ledgerPointer.pointee.retire(result.second))
+  }
+
+  /// Adoption evidence is part of the migration transaction, not only of
+  /// abort cleanup. If outside corruption retires and reuses a slot before
+  /// migration, the memory owner's invalid-publication answer must not retarget
+  /// owners to — or retire — the newer frame now occupying that slot.
+  func testMigrationAdoptionRejectionDoesNotRetireReplacement() throws {
+    struct Outcome {
+      var migration: KernelTrfsSwapMigrationOutcome
+      var adoptionCalls: Int
+      var originalNonce: UInt64
+      var replacementNonce: UInt64?
+      var replacementActive: Bool
+      var replacementRetired: Bool
+    }
+
+    let disk = MemoryDisk(blocks: 128)
+    let volumeScratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 8)
+    let staging = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
+    defer {
+      volumeScratch.deallocate()
+      staging.deallocate()
+    }
+    var volume = TrfsVolume(media: disk, scratch: volumeScratch)!
+    XCTAssertTrue(volume.formatBlank())
+    let geometry = try XCTUnwrap(SwapFileGeometry(stride: 4096, slots: 1, ceiling: 1))
+    let governor = try XCTUnwrap(SwapFileGovernor(device: .laptop, geometry: geometry))
+    let backing = try XCTUnwrap(openBacking(volume: &volume, governor: governor, staging: staging))
+
+    let outcome = try withCompressedSegment(identity: 9104, frames: [swapTestFrame(0x91)]) {
+      segment, _ in
+      var ledgerStorage = [SwapSlot](repeating: SwapSlot(), count: 1)
+      return try ledgerStorage.withUnsafeMutableBufferPointer { ledgerSlots -> Outcome in
+        var ledger = SwapLedger(slots: ledgerSlots, publishedSlots: 1)
+        var keyBytes = swapTestKey(19)
+        return try keyBytes.withUnsafeMutableBufferPointer { keyBuffer -> Outcome in
+          guard let key = BootSwapKey(key: keyBuffer) else { preconditionFailure("key") }
+          var compressedScratch = [UInt8](repeating: 0, count: 4096)
+          var nonceBytes = [UInt8](repeating: 0, count: 24)
+          let report = compressedScratch.withUnsafeMutableBufferPointer { scratch in
+            nonceBytes.withUnsafeMutableBufferPointer { nonce in
+              executeKernelTrfsSwapBatch(
+                volume: volume, store: backing.store, segment: segment,
+                coldThreshold: machineColdnessThresholds().coldest,
+                blocks: 1,
+                metadata: { _ in SwapFrameMetadata(logicalBytes: 4096, tagged: false) },
+                ledger: &ledger, key: key, scratch: scratch, nonceScratch: nonce)
+            }
+          }
+          guard report.publicationCount == 1, let original = report.publication(0) else {
+            throw SwapTestSetupFailure()
+          }
+          guard abandonSwapPublication(ledger: &ledger, publication: original.publication) else {
+            throw SwapTestSetupFailure()
+          }
+
+          var replacementBytes: [UInt8] = [0x61, 0x62, 0x63]
+          let replacementSlot = replacementBytes.withUnsafeMutableBytes { compressed in
+            nonceBytes.withUnsafeMutableBufferPointer { nonce in
+              trfsSwapOut(
+                volume: volume, store: backing.store, ledger: &ledger, key: key,
+                compressed: UnsafeRawBufferPointer(compressed), logicalBytes: 4096,
+                tagged: false, codec: .lz4Reclaim, nonceScratch: nonce)
+            }
+          }
+          guard replacementSlot == original.publication.slot else {
+            throw SwapTestSetupFailure()
+          }
+
+          var adoptionCalls = 0
+          let migration = completeKernelTrfsSwapBatchMigration(
+            report: report, ledger: &ledger
+          ) { _, _ in
+            adoptionCalls += 1
+            return .invalidPublication
+          }
+          let slot = original.publication.slot
+          let replacementActive = ledger.metadata(slot) != nil
+          let replacementNonce = ledger.nonce(slot)
+          let replacementRetired = ledger.retire(slot)
+          return Outcome(
+            migration: migration, adoptionCalls: adoptionCalls,
+            originalNonce: original.publication.nonce, replacementNonce: replacementNonce,
+            replacementActive: replacementActive, replacementRetired: replacementRetired)
+        }
+      }
+    }
+
+    let result = try XCTUnwrap(outcome)
+    var expectedAbort = SwapPublicationAbortReport()
+    expectedAbort.invalidPublicationEvidence = true
+    XCTAssertEqual(
+      result.migration,
+      .adoptionFailed(
+        publication: 0, completed: 0, adoption: .invalidPublication,
+        abort: expectedAbort, tailAbandoned: true))
+    XCTAssertEqual(result.adoptionCalls, 1)
+    XCTAssertTrue(result.replacementActive)
+    XCTAssertNotEqual(result.replacementNonce, result.originalNonce)
+    XCTAssertTrue(result.replacementRetired)
+  }
+
+
+  /// The split batch composition wires its migration port to tarwin-mm's
+  /// real adoption primitive, not a test double: the compressed object owner
+  /// becomes swapped in the same transaction that releases its compressed
+  /// storage, while the publication's initial ledger reference becomes that
+  /// owner's reference without a spurious retain.
+  func testMigrationUsesTarwinMMAdoptionForRealCompressedOwner() throws {
+    let disk = MemoryDisk(blocks: 128)
+    let volumeScratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 8)
+    let staging = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 4096)
+    defer {
+      volumeScratch.deallocate()
+      staging.deallocate()
+    }
+    var volume = TrfsVolume(media: disk, scratch: volumeScratch)!
+    XCTAssertTrue(volume.formatBlank())
+    let geometry = try XCTUnwrap(SwapFileGeometry(stride: 4096, slots: 1, ceiling: 1))
+    let governor = try XCTUnwrap(SwapFileGovernor(device: .laptop, geometry: geometry))
+    let backing = try XCTUnwrap(openBacking(volume: &volume, governor: governor, staging: staging))
+
+    struct Outcome {
+      var report: KernelTrfsSwapBatchReport
+      var migration: KernelTrfsSwapMigrationOutcome
+      var swapped: Bool
+      var compressed: Bool
+      var poolBytes: Int
+      var references: UInt32?
+      var destroyed: Bool
+      var activeSlots: Int
+    }
+
+    var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 1)
+    var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 1)
+    var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: 1)
+    var memoryIndex = MemoryObjectSpaceIndex()
+    let resident = UnsafeMutableRawPointer.allocate(byteCount: 4096, alignment: 4096)
+    defer { resident.deallocate() }
+
+    let outcome = try objectSlots.withUnsafeMutableBufferPointer { objects in
+      try entrySlots.withUnsafeMutableBufferPointer { entries in
+        try pageSlots.withUnsafeMutableBufferPointer { pages -> Outcome in
+          let bytes = UnsafeMutableRawBufferPointer(start: resident, count: 4096)
+          guard let space = MemoryObjectSpace(
+            objects: objects, entries: entries, pages: pages, bytes: bytes,
+            index: &memoryIndex, pageCapacity: 1, pageSize: 4096),
+            let object = space.create(kind: .anonymous, pages: 1)
+          else { throw SwapTestSetupFailure() }
+
+          var input = [UInt8](repeating: 0, count: 4096)
+          for index in input.indices {
+            input[index] = index % 128 < 112 ? 0x43 : UInt8(index % 241)
+          }
+          XCTAssertTrue(input.withUnsafeBytes { space.write(object, offset: 0, from: $0) })
+
+          var poolStorageBytes = [UInt8](repeating: 0, count: 4096)
+          var compressedSlots = [CompressedSlot](repeating: CompressedSlot(), count: 4)
+          var tableEntries = [UInt16](repeating: 0, count: 4096)
+          return try poolStorageBytes.withUnsafeMutableBufferPointer { poolStorage in
+            try compressedSlots.withUnsafeMutableBufferPointer { compressedSlotBuffer in
+              try tableEntries.withUnsafeMutableBufferPointer { tableStorage -> Outcome in
+                guard var pool = CompressedSegment(
+                  identity: 9105, storage: poolStorage, slots: compressedSlotBuffer),
+                  var table = PageMatchTable(tableStorage)
+                else { throw SwapTestSetupFailure() }
+                var scratchBytes = [UInt8](repeating: 0, count: 4096)
+                var ledgerStorage = [SwapSlot](repeating: SwapSlot(), count: 1)
+                var keyBytes = swapTestKey(31)
+                return try scratchBytes.withUnsafeMutableBufferPointer { scratch in
+                  try ledgerStorage.withUnsafeMutableBufferPointer { ledgerSlots in
+                    try keyBytes.withUnsafeMutableBufferPointer { keyBuffer -> Outcome in
+                      guard let key = BootSwapKey(key: keyBuffer) else {
+                        throw SwapTestSetupFailure()
+                      }
+                      guard space.compressPage(
+                        object, page: 0, tagged: false, scratch: scratch,
+                        pool: &pool, table: &table)
+                      else { throw SwapTestSetupFailure() }
+                      for _ in 0..<6 { pool.ageCompressedBlocks() }
+
+                      var ledger = SwapLedger(slots: ledgerSlots, publishedSlots: 1)
+                      var nonceBytes = [UInt8](repeating: 0, count: 24)
+                      let report = nonceBytes.withUnsafeMutableBufferPointer { nonce in
+                        executeKernelTrfsSwapBatch(
+                          volume: volume, store: backing.store, segment: pool,
+                          coldThreshold: machineColdnessThresholds().coldest,
+                          blocks: 1,
+                          metadata: { _ in SwapFrameMetadata(logicalBytes: 4096, tagged: false) },
+                          ledger: &ledger, key: key, scratch: scratch, nonceScratch: nonce)
+                      }
+                      guard report.publicationCount == 1,
+                        let publication = report.publication(0)
+                      else { throw SwapTestSetupFailure() }
+
+                      let migration = withKernelTrfsSwapPublicationAdoption(
+                        space: space, pool: &pool
+                      ) { adopt in
+                        completeKernelTrfsSwapBatchMigration(
+                          report: report, ledger: &ledger, adopt: adopt)
+                      }
+                      let swapped = space.pageSwapped(object, page: 0) == true
+                      let compressed = space.pageCompressed(object, page: 0) == true
+                      let poolBytes = pool.usedBytes
+                      let references = ledger.referenceCount(publication.publication.slot)
+                      let destroyed = space.destroy(
+                        object, compressedPool: &pool, swapLedger: &ledger)
+                      return Outcome(
+                        report: report, migration: migration,
+                        swapped: swapped, compressed: compressed,
+                        poolBytes: poolBytes, references: references,
+                        destroyed: destroyed, activeSlots: ledger.activeSlotCount())
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    let result = try XCTUnwrap(outcome)
+    XCTAssertEqual(result.report.published, 1)
+    XCTAssertEqual(result.migration, .complete(publications: 1))
+    XCTAssertTrue(result.swapped)
+    XCTAssertFalse(result.compressed)
+    XCTAssertEqual(result.poolBytes, 0)
+    XCTAssertEqual(result.references, 1)
+    XCTAssertTrue(result.destroyed)
+    XCTAssertEqual(result.activeSlots, 0)
+  }
+
 
 }

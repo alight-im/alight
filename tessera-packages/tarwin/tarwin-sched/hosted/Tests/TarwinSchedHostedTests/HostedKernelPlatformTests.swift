@@ -6,6 +6,7 @@ import TarwinSchedKernel
 import TarwinSchedHosted
 import TarwinTime
 import TarwinTimeDeep
+import TarwinThermal
 import XCTest
 
 /// Exercise frequency operations through the generic kernel-platform witness
@@ -1500,4 +1501,469 @@ final class HostedThermalCompositionTests: XCTestCase {
       clusterLimits: [nil, try limits()]))
     XCTAssertEqual(partial.governedClusters, [1])
   }
+}
+
+// The two-phase thermal propagation composition: one zone evaluation programs
+// the certified frequency ceiling of every governed cluster before the
+// scheduler receives class caps and placement evidence. The tests use the
+// platform fixture's real coordinated performance-request actuator rather
+// than a frequency-model stub, so acceptance, rounding, refusal and exact
+// boundary drainage are machine evidence.
+final class HostedThermalPropagationTests: XCTestCase {
+  private typealias Composition = HostedKernelSchedulerComposition<HostedKernelPlatformOwner>
+  private let owner: UInt64 = 91
+
+  private func limits() throws -> ClusterThermalLimits {
+    try XCTUnwrap(ClusterThermalLimits(
+      nominalHz: 1_200, fairHz: 900, seriousHz: 600, criticalHz: 300,
+      windowNs: 10_000_000, utilityBackgroundNs: 1_000_000, userInitiatedNs: 5_000_000))
+  }
+
+  private func propagation() throws -> HostedKernelThermalPropagation {
+    let fixture = HostedKernelPlatformOwner.fixture
+    return try XCTUnwrap(HostedKernelThermalPropagation.pin(
+      zoneCapacity: 4, ownerBucketCount: 4, handheld: false,
+      clusterLimits: [try limits()], frequencyActuator: fixture.frequencyActuator,
+      now: fixture.machine.counter()))
+  }
+
+  private func scheduler() throws -> Composition {
+    let fixture = HostedKernelPlatformOwner.fixture
+    return try XCTUnwrap(Composition(
+      threadsPerCPU: 8, timerSlotsPerCPU: 8, evacuationThreadsPerPass: 1,
+      features: [.max, .max], efficiency: [false, false],
+      clocks: UnsafePointer(fixture.clockStorage)))
+  }
+
+  private func frequencyCeiling(
+    _ thermal: HostedKernelThermalPropagation, _ composition: Composition, cluster: UInt32
+  ) -> UInt64? {
+    let machine = HostedKernelPlatformOwner.fixture.machine
+    return machine.run(cpu: 0) {
+      thermal.frequencyCeilingHz(scheduler: composition.scheduler, cluster: cluster)
+    } ?? nil
+  }
+
+  private func registerZone(
+    _ thermal: HostedKernelThermalPropagation, _ composition: Composition
+  ) throws -> UInt64 {
+    let machine = HostedKernelPlatformOwner.fixture.machine
+    return try XCTUnwrap(machine.run(cpu: 0) {
+      let id = thermal.registerZone(
+        scheduler: composition.scheduler, owner: owner, origin: .firmwareTable,
+        role: .platform, fair: 70_000, serious: 85_000, critical: 95_000,
+        staleAfter: 50_000_000)
+      XCTAssertNotEqual(id, 0)
+      return id
+    })
+  }
+
+  /// A complete Nominal report programs the certified 1,200 control point,
+  /// is positive frequency evidence in the shared-write cluster, publishes
+  /// placement headroom only through the propagated decision, and drains the
+  /// calling CPU's exact write boundary before the scheduler serialization
+  /// releases it.
+  func testNominalPropagationEnforcesFrequencyThenHeadroomAndDrainsBoundary() throws {
+    let fixture = HostedKernelPlatformOwner.fixture
+    let machine = fixture.machine
+    let composition = try scheduler()
+    let thermal = try propagation()
+    let zone = try registerZone(thermal, composition)
+
+    let application = try XCTUnwrap(machine.run(cpu: 0) {
+      thermal.recordTemperature(
+        scheduler: composition.scheduler, owner: owner, id: zone,
+        millidegrees: 60_000, now: machine.counter())
+    } ?? nil)
+    XCTAssertEqual(application.evaluation.band, .nominal)
+    XCTAssertTrue(application.evaluation.complete)
+    XCTAssertEqual(application.round.targets, 1)
+    XCTAssertEqual(application.round.programmed, 1)
+    XCTAssertEqual(application.round.frequencyEnforced, 1)
+    XCTAssertEqual(application.round.escalated, 0)
+    XCTAssertEqual(application.round.actuatorRefusals, 0)
+    XCTAssertEqual(application.round.headroom, 1)
+    XCTAssertEqual(machine.performanceRequest(ofCPU: 0), 20)
+    XCTAssertEqual(machine.performanceRequest(ofCPU: 1), 20)
+
+    let target = try XCTUnwrap(machine.run(cpu: 0) {
+      thermal.propagationTarget(scheduler: composition.scheduler, cluster: 0)
+    } ?? nil)
+    XCTAssertEqual(target.latest?.measuredBand, .nominal)
+    XCTAssertEqual(target.latest?.enforcedBand, .nominal)
+    XCTAssertEqual(target.latest?.ceilingHz, 1_200)
+    XCTAssertEqual(target.latest?.frequencyEnforced, true)
+    XCTAssertEqual(target.latest?.thermalHeadroom, true)
+    XCTAssertNil(target.latest?.throttle.backgroundCapPpb)
+    XCTAssertEqual(frequencyCeiling(thermal, composition, cluster: 0), 1_200)
+
+    XCTAssertEqual(machine.run(cpu: 0) {
+      composition.scheduler.processorEnvironment(0)?.thermalHeadroom
+    } ?? nil, true)
+    XCTAssertEqual(machine.run(cpu: 1) {
+      composition.scheduler.processorEnvironment(1)?.thermalHeadroom
+    } ?? nil, true)
+
+    var leftUndrained: [UInt64] = []
+    _ = try XCTUnwrap(machine.run(cpu: 0) {
+      fixture.frequencyActuator.applyPendingFrequency(on: 0) { leftUndrained.append($0) }
+    })
+    XCTAssertEqual(leftUndrained, [], "the propagation drain consumed the exact write boundary")
+  }
+
+  /// A continuous Fair ceiling that falls between certified points is always
+  /// rounded down. The committed application keeps the continuous 900 MHz
+  /// ceiling for audit while the actuator and enforcement evidence use the
+  /// certified 600 MHz point; it is never rounded up to 1,200.
+  func testFairCeilingRoundsDownToTheCertifiedControlPoint() throws {
+    let fixture = HostedKernelPlatformOwner.fixture
+    let machine = fixture.machine
+    let composition = try scheduler()
+    let thermal = try propagation()
+    let zone = try registerZone(thermal, composition)
+
+    let application = try XCTUnwrap(machine.run(cpu: 0) {
+      thermal.recordTemperature(
+        scheduler: composition.scheduler, owner: owner, id: zone,
+        millidegrees: 75_000, now: machine.counter())
+    } ?? nil)
+    XCTAssertEqual(application.evaluation.band, .fair)
+    XCTAssertEqual(application.round.frequencyEnforced, 1)
+    XCTAssertEqual(application.round.escalated, 0)
+    XCTAssertEqual(machine.performanceRequest(ofCPU: 0), 10)
+
+    let target = try XCTUnwrap(machine.run(cpu: 0) {
+      thermal.propagationTarget(scheduler: composition.scheduler, cluster: 0)
+    } ?? nil)
+    XCTAssertEqual(target.latest?.measuredBand, .fair)
+    XCTAssertEqual(target.latest?.enforcedBand, .fair)
+    XCTAssertEqual(target.latest?.ceilingHz, 900)
+    XCTAssertEqual(target.latest?.frequencyEnforced, true)
+    XCTAssertEqual(target.latest?.thermalHeadroom, false)
+    XCTAssertNil(target.latest?.throttle.utilityCapPpb)
+    XCTAssertEqual(frequencyCeiling(thermal, composition, cluster: 0), 900)
+  }
+
+  /// Critical input whose continuous ceiling has no certified control point
+  /// writes nothing and admits no frequency. The measured and enforced bands
+  /// are both Critical, so there is no further escalation, but the class half
+  /// still installs the Critical scheduler caps and placement has no
+  /// headroom.
+  func testUnsatisfiableCriticalCeilingFailsClosedWithoutInventingAFrequency() throws {
+    let fixture = HostedKernelPlatformOwner.fixture
+    let machine = fixture.machine
+    let composition = try scheduler()
+    let thermal = try propagation()
+    let zone = try registerZone(thermal, composition)
+    let controlBefore = machine.performanceRequest(ofCPU: 0)
+
+    let application = try XCTUnwrap(machine.run(cpu: 0) {
+      thermal.invalidateSample(
+        scheduler: composition.scheduler, owner: owner, id: zone, now: machine.counter())
+    } ?? nil)
+    XCTAssertFalse(application.evaluation.complete)
+    XCTAssertEqual(application.round.programmed, 1)
+    XCTAssertEqual(application.round.actuatorRefusals, 1)
+    XCTAssertEqual(application.round.frequencyEnforced, 0)
+    XCTAssertEqual(application.round.escalated, 0)
+    XCTAssertEqual(machine.performanceRequest(ofCPU: 0), controlBefore)
+
+    let target = try XCTUnwrap(machine.run(cpu: 0) {
+      thermal.propagationTarget(scheduler: composition.scheduler, cluster: 0)
+    } ?? nil)
+    XCTAssertEqual(target.latest?.measuredBand, .critical)
+    XCTAssertEqual(target.latest?.enforcedBand, .critical)
+    XCTAssertEqual(target.latest?.ceilingHz, 0)
+    XCTAssertEqual(target.latest?.actuatorAccepted, false)
+    XCTAssertEqual(target.latest?.frequencyEnforced, false)
+    XCTAssertEqual(target.latest?.thermalHeadroom, false)
+    XCTAssertEqual(target.latest?.throttle.initiatedCapPpb, 500_000_000)
+    XCTAssertEqual(frequencyCeiling(thermal, composition, cluster: 0), 0)
+    XCTAssertEqual(machine.run(cpu: 0) {
+      composition.scheduler.processorEnvironment(0)?.thermalHeadroom
+    } ?? nil, false)
+  }
+
+  /// A refused Fair frequency write is not merely a failed optimization:
+  /// the propagation escalates the scheduler half to Serious because the
+  /// frequency-first protection could not be kept. Once hardware accepts
+  /// again, the next evaluation is positive evidence and the same serialized
+  /// mechanism removes both the escalation and its class caps. Nominal is
+  /// deliberately not used here: it has no lower frequency step, so its
+  /// enforcement failure cannot be repaired by class escalation.
+  func testRefusedFrequencyEvidenceEscalatesAndRecoveryRestoresFair() throws {
+    let fixture = HostedKernelPlatformOwner.fixture
+    let machine = fixture.machine
+    let composition = try scheduler()
+    let thermal = try propagation()
+    let zone = try registerZone(thermal, composition)
+    // Tests in this suite share the fixture's machine-lifetime actuator, as
+    // kernel compositions do. Prime this test's governor and hardware at the
+    // Nominal point so the refused Fair write below is always a real write
+    // rather than depending on the frequency an earlier test left behind.
+    _ = try XCTUnwrap(machine.run(cpu: 0) {
+      thermal.recordTemperature(
+        scheduler: composition.scheduler, owner: owner, id: zone,
+        millidegrees: 60_000, now: machine.counter())
+    } ?? nil)
+    XCTAssertEqual(machine.performanceRequest(ofCPU: 0), 20)
+    XCTAssertTrue(machine.setPerformanceRequestsRefused(true, cpu: 0))
+    defer { XCTAssertTrue(machine.setPerformanceRequestsRefused(false, cpu: 0)) }
+    let controlBefore = machine.performanceRequest(ofCPU: 0)
+
+    let refused = try XCTUnwrap(machine.run(cpu: 0) {
+      thermal.recordTemperature(
+        scheduler: composition.scheduler, owner: owner, id: zone,
+        millidegrees: 70_000, now: machine.counter())
+    } ?? nil)
+    XCTAssertEqual(refused.evaluation.band, .fair)
+    XCTAssertEqual(refused.round.actuatorRefusals, 1)
+    XCTAssertEqual(refused.round.escalated, 1)
+    XCTAssertEqual(machine.performanceRequest(ofCPU: 0), controlBefore)
+    let refusedTarget = try XCTUnwrap(machine.run(cpu: 0) {
+      thermal.propagationTarget(scheduler: composition.scheduler, cluster: 0)
+    } ?? nil)
+    XCTAssertEqual(refusedTarget.latest?.measuredBand, .fair)
+    XCTAssertEqual(refusedTarget.latest?.enforcedBand, .serious)
+    XCTAssertEqual(refusedTarget.latest?.frequencyEnforced, false)
+    XCTAssertEqual(refusedTarget.latest?.throttle.utilityCapPpb, 100_000_000)
+    XCTAssertEqual(frequencyCeiling(thermal, composition, cluster: 0), 0)
+
+    XCTAssertTrue(machine.setPerformanceRequestsRefused(false, cpu: 0))
+    machine.advanceCounter(by: 1_000)
+    let recovered = try XCTUnwrap(machine.run(cpu: 0) {
+      thermal.reevaluate(scheduler: composition.scheduler, now: machine.counter())
+    } ?? nil)
+    XCTAssertEqual(recovered.round.sequence, refused.round.sequence + 1)
+    XCTAssertEqual(recovered.round.frequencyEnforced, 1)
+    XCTAssertEqual(recovered.round.escalated, 0)
+    XCTAssertEqual(machine.performanceRequest(ofCPU: 0), 10)
+    let recoveredTarget = try XCTUnwrap(machine.run(cpu: 0) {
+      thermal.propagationTarget(scheduler: composition.scheduler, cluster: 0)
+    } ?? nil)
+    XCTAssertEqual(recoveredTarget.latest?.measuredBand, .fair)
+    XCTAssertEqual(recoveredTarget.latest?.enforcedBand, .fair)
+    XCTAssertEqual(recoveredTarget.latest?.frequencyEnforced, true)
+    XCTAssertEqual(recoveredTarget.latest?.thermalHeadroom, false)
+    XCTAssertNil(recoveredTarget.latest?.throttle.utilityCapPpb)
+    XCTAssertEqual(frequencyCeiling(thermal, composition, cluster: 0), 900)
+
+    let refresh = try XCTUnwrap(machine.run(cpu: 0) {
+      thermal.refreshFrequencyEvidence(scheduler: composition.scheduler, cluster: 0)
+    } ?? nil)
+    XCTAssertFalse(refresh.changed)
+    XCTAssertEqual(refresh.decision.thermalHeadroom, false)
+  }
+
+  /// Refused sensor authority evidence and malformed boot geometry change
+  /// nothing: the composition does not evaluate a foreign owner's report,
+  /// and malformed fixed geometry is a pin refusal rather than a partially
+  /// registered machine.
+  func testPropagationRefusesMalformedInputAndGeometry() throws {
+    let fixture = HostedKernelPlatformOwner.fixture
+    let machine = fixture.machine
+    let composition = try scheduler()
+    let thermal = try propagation()
+    let zone = try registerZone(thermal, composition)
+
+    XCTAssertNil(machine.run(cpu: 0) {
+      thermal.recordTemperature(
+        scheduler: composition.scheduler, owner: owner + 1, id: zone,
+        millidegrees: 60_000, now: machine.counter())
+    } ?? nil)
+    XCTAssertNil(machine.run(cpu: 0) {
+      thermal.recordTemperature(
+        scheduler: composition.scheduler, owner: owner, id: zone + 100,
+        millidegrees: 60_000, now: machine.counter())
+    } ?? nil)
+
+    XCTAssertNil(HostedKernelThermalPropagation.pin(
+      zoneCapacity: 0, ownerBucketCount: 4, handheld: false,
+      clusterLimits: [try limits()], frequencyActuator: fixture.frequencyActuator,
+      now: machine.counter()))
+    XCTAssertNil(HostedKernelThermalPropagation.pin(
+      zoneCapacity: 4, ownerBucketCount: 3, handheld: false,
+      clusterLimits: [try limits()], frequencyActuator: fixture.frequencyActuator,
+      now: machine.counter()))
+    XCTAssertNil(HostedKernelThermalPropagation.pin(
+      zoneCapacity: 4, ownerBucketCount: 4, handheld: false,
+      clusterLimits: [], frequencyActuator: fixture.frequencyActuator,
+      now: machine.counter()))
+    XCTAssertNil(HostedKernelThermalPropagation.pin(
+      zoneCapacity: 4, ownerBucketCount: 4, handheld: false,
+      clusterLimits: [nil, try limits()], frequencyActuator: fixture.frequencyActuator,
+      now: machine.counter()),
+      "an entry beyond the actuator's compact-cluster table is an orphan")
+    let ungoverned = try XCTUnwrap(HostedKernelThermalPropagation.pin(
+      zoneCapacity: 4, ownerBucketCount: 4, handheld: false,
+      clusterLimits: [nil], frequencyActuator: fixture.frequencyActuator,
+      now: machine.counter()))
+    XCTAssertEqual(ungoverned.governedClusters, [])
+    XCTAssertNil(frequencyCeiling(ungoverned, composition, cluster: 0))
+  }
+
+  /// Policy and firmware ceilings use the same shared frequency composition
+  /// as thermal propagation. A service ceiling is rounded down before it is
+  /// stored, firmware keeps its continuous constraint while the actuator
+  /// rounds down, unsatisfiable or lost firmware evidence fails closed, and
+  /// clearing both inputs programs the thermal maximum again.
+  func testPolicyAndFirmwareCeilingsUseSharedCertifiedRounding() throws {
+    let fixture = HostedKernelPlatformOwner.fixture
+    let machine = fixture.machine
+    let composition = try scheduler()
+    let thermal = try propagation()
+    let zone = try registerZone(thermal, composition)
+
+    // Establish the Nominal thermal band first; before an evaluation the
+    // governor correctly starts fail-closed Critical.
+    _ = try XCTUnwrap(machine.run(cpu: 0) {
+      thermal.recordTemperature(
+        scheduler: composition.scheduler, owner: owner, id: zone,
+        millidegrees: 60_000, now: machine.counter())
+    } ?? nil)
+    XCTAssertEqual(machine.performanceRequest(ofCPU: 0), 20)
+
+    let policy = try XCTUnwrap(machine.run(cpu: 0) {
+      thermal.powerFrequencyCeiling(
+        scheduler: composition.scheduler, cluster: 0, hertz: 1_000, now: machine.counter()
+      ) { governor, ceiling, programMaximum in
+        governor.setPolicyCeiling(ceiling, programMaximum: programMaximum)
+      }
+    } ?? nil)
+    XCTAssertEqual(policy, .applied)
+    XCTAssertEqual(machine.performanceRequest(ofCPU: 0), 10)
+    XCTAssertEqual(frequencyCeiling(thermal, composition, cluster: 0), 600,
+      "the service ceiling was rounded down before the governor stored it")
+
+    let clearedPolicy = try XCTUnwrap(machine.run(cpu: 0) {
+      thermal.powerFrequencyCeiling(
+        scheduler: composition.scheduler, cluster: 0, hertz: 0, now: machine.counter()
+      ) { governor, ceiling, programMaximum in
+        governor.setPolicyCeiling(ceiling, programMaximum: programMaximum)
+      }
+    } ?? nil)
+    XCTAssertEqual(clearedPolicy, .applied)
+    XCTAssertEqual(machine.performanceRequest(ofCPU: 0), 20)
+    XCTAssertEqual(frequencyCeiling(thermal, composition, cluster: 0), 1_200)
+
+    let firmware = try XCTUnwrap(machine.run(cpu: 0) {
+      thermal.firmwareFrequencyCeiling(
+        scheduler: composition.scheduler, cluster: 0, hertz: 900, now: machine.counter()
+      ) { governor, ceiling, programMaximum in
+        governor.setFirmwareCeiling(ceiling, programMaximum: programMaximum)
+      }
+    } ?? nil)
+    XCTAssertEqual(firmware, .applied)
+    XCTAssertEqual(machine.performanceRequest(ofCPU: 0), 10)
+    XCTAssertEqual(frequencyCeiling(thermal, composition, cluster: 0), 900,
+      "firmware keeps the continuous ceiling even though the write is certified at 600")
+
+    let unsatisfiable = try XCTUnwrap(machine.run(cpu: 0) {
+      thermal.firmwareFrequencyCeiling(
+        scheduler: composition.scheduler, cluster: 0, hertz: 300, now: machine.counter()
+      ) { governor, ceiling, programMaximum in
+        governor.setFirmwareCeiling(ceiling, programMaximum: programMaximum)
+      }
+    } ?? nil)
+    XCTAssertEqual(unsatisfiable, .unsatisfiable)
+    XCTAssertEqual(machine.performanceRequest(ofCPU: 0), 10, "nothing uncertified was written")
+    XCTAssertEqual(frequencyCeiling(thermal, composition, cluster: 0), 0)
+
+    let clearedFirmware = try XCTUnwrap(machine.run(cpu: 0) {
+      thermal.firmwareFrequencyCeiling(
+        scheduler: composition.scheduler, cluster: 0, hertz: 0, now: machine.counter()
+      ) { governor, ceiling, programMaximum in
+        governor.setFirmwareCeiling(ceiling, programMaximum: programMaximum)
+      }
+    } ?? nil)
+    XCTAssertEqual(clearedFirmware, .applied)
+    XCTAssertEqual(machine.performanceRequest(ofCPU: 0), 20)
+    XCTAssertEqual(frequencyCeiling(thermal, composition, cluster: 0), 1_200)
+
+    let lost = try XCTUnwrap(machine.run(cpu: 0) {
+      thermal.invalidateFirmwareFrequencyCeiling(
+        scheduler: composition.scheduler, cluster: 0, now: machine.counter()
+      ) { governor, programMaximum in
+        governor.invalidateFirmwareCeiling(programMaximum: programMaximum)
+      }
+    } ?? nil)
+    XCTAssertEqual(lost, .unsatisfiable)
+    XCTAssertEqual(machine.performanceRequest(ofCPU: 0), 20, "lost input writes no replacement")
+    XCTAssertEqual(frequencyCeiling(thermal, composition, cluster: 0), 0)
+
+    let unknown = try XCTUnwrap(machine.run(cpu: 0) {
+      thermal.powerFrequencyCeiling(
+        scheduler: composition.scheduler, cluster: 1, hertz: 1_000, now: machine.counter()
+      ) { governor, ceiling, programMaximum in
+        governor.setPolicyCeiling(ceiling, programMaximum: programMaximum)
+      }
+    } ?? nil)
+    XCTAssertEqual(unknown, .noSuchCluster)
+  }
+  /// The machine hooks a power thermal space calls have the same exact
+  /// frequency boundary as the package's own two-phase driver: frequency is
+  /// programmed and drained first, positive evidence is judged from the
+  /// committed application, and enforcement then installs only the scheduler
+  /// half without selecting another frequency.
+  func testPowerThermalMachineHooksProgramJudgeAndEnforceExactly() throws {
+    let fixture = HostedKernelPlatformOwner.fixture
+    let machine = fixture.machine
+    let composition = try scheduler()
+    let thermal = try propagation()
+    let limits = try limits()
+    let evaluation = ThermalZoneEvaluation(
+      band: .fair, zoneCount: 1, skinZoneCount: 0, staleCount: 0, complete: true)
+
+    let application = try XCTUnwrap(machine.run(cpu: 0) {
+      thermal.powerThermalProgramFrequency(
+        scheduler: composition.scheduler, cluster: 0, evaluation: evaluation,
+        now: machine.counter()
+      ) { governor, programMaximum in
+        ThermalClusterPressure.program(
+          evaluation: evaluation, governor: &governor, programMaximum: programMaximum)
+      }
+    } ?? nil)
+    XCTAssertEqual(application.measuredBand, .fair)
+    XCTAssertEqual(application.ceilingHz, 900)
+    XCTAssertTrue(application.actuatorAccepted)
+    XCTAssertEqual(machine.performanceRequest(ofCPU: 0), 10)
+
+    let kept = try XCTUnwrap(machine.run(cpu: 0) {
+      thermal.powerThermalFrequencyKept(
+        scheduler: composition.scheduler, cluster: 0, application: application)
+    } ?? nil)
+    XCTAssertTrue(kept)
+    let decision = ThermalClusterPressure.decision(
+      for: application, limits: limits, ceilingKept: kept)
+    XCTAssertEqual(decision.enforcedBand, .fair)
+    XCTAssertTrue(decision.frequencyEnforced)
+    XCTAssertFalse(decision.escalated)
+
+    machine.run(cpu: 0) {
+      thermal.powerThermalEnforce(
+        scheduler: composition.scheduler, cluster: 0, decision: decision)
+    }
+    XCTAssertEqual(machine.performanceRequest(ofCPU: 0), 10,
+      "enforcement did not run a second frequency pass")
+    XCTAssertEqual(machine.run(cpu: 0) {
+      composition.scheduler.processorEnvironment(0)?.thermalHeadroom
+    } ?? nil, false)
+    XCTAssertNil(decision.throttle.utilityCapPpb)
+    XCTAssertEqual(frequencyCeiling(thermal, composition, cluster: 0), 900)
+
+    XCTAssertNil(machine.run(cpu: 0) {
+      thermal.powerThermalProgramFrequency(
+        scheduler: composition.scheduler, cluster: 1, evaluation: evaluation,
+        now: machine.counter()
+      ) { governor, programMaximum in
+        ThermalClusterPressure.program(
+          evaluation: evaluation, governor: &governor, programMaximum: programMaximum)
+      }
+    } ?? nil)
+    XCTAssertEqual(machine.run(cpu: 0) {
+      thermal.powerThermalFrequencyKept(
+        scheduler: composition.scheduler, cluster: 1, application: application)
+    } ?? nil, false)
+  }
+
 }

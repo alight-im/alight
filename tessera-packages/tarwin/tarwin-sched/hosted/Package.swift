@@ -19,6 +19,8 @@ let package = Package(
     .package(name: "TarwinTimeDeep", path: "../../tarwin-time/deep"),
     .package(path: "../../tarwin-arch-hosted"),
     .package(path: "../../tarwin-power"),
+    .package(name: "TarwinThermal", path: "../../tarwin-power/thermal"),
+    .package(name: "TarwinPowerKernel", path: "../../tarwin-power/power-kernel"),
     .package(path: "../../kcore"),
   ],
   targets: [
@@ -33,12 +35,15 @@ let package = Package(
         .product(name: "TarwinArchHostedMachine", package: "tarwin-arch-hosted"),
         .product(name: "TarwinPower", package: "tarwin-power"),
         .product(name: "TarwinPowerHosted", package: "tarwin-power"),
+        .product(name: "TarwinThermal", package: "TarwinThermal"),
+        .product(name: "TarwinPowerKernel", package: "TarwinPowerKernel"),
         .product(name: "KCore", package: "kcore"),
       ]),
     .testTarget(
       name: "TarwinSchedHostedTests",
       dependencies: [
         "TarwinSchedHosted", .product(name: "TarwinSchedEnergy", package: "energy"),
+        .product(name: "TarwinThermal", package: "TarwinThermal"),
       ]),
   ],
   swiftLanguageModes: [.v6])

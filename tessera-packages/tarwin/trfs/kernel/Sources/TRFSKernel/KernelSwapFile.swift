@@ -55,7 +55,10 @@ public struct KernelTrfsSwapBatchReport {
 /// The difference is the durability edge: TRFS's single staging pin is
 /// committed to the slot's reserved sectors inside each publication, so two
 /// ciphertexts never occupy it at once and a media failure cannot leave a
-/// report for bytes that never reached the extent.
+/// report for bytes that never reached the extent. Publication itself is
+/// tarwin-mm's generalized `publishCompressedPageToSwap`, so the compressed
+/// byte count and authenticated ledger metadata reported to owner adoption
+/// are validated by the memory owner rather than re-stated here.
 ///
 /// Publication remains non-destructive. Each returned source block is still
 /// compressed and each publication is live in the ledger; the object-memory
@@ -109,38 +112,24 @@ public func executeKernelTrfsSwapBatch<M: TrfsMedia>(
       continue
     }
 
-    let stored = candidate.storedBytes
-    guard stored != 0, stored <= UInt64(scratch.count), stored <= UInt64(Int.max),
-      let scratchBase = scratch.baseAddress,
-      let codec = segment.codec(candidate)
-    else {
-      report.skippedInvalid += 1
-      continue
-    }
-    let count = Int(stored)
-    let compressed = unsafe UnsafeMutableBufferPointer(start: scratchBase, count: count)
-    guard unsafe segment.copyStoredBytes(candidate, into: compressed) else {
-      report.skippedInvalid += 1
-      continue
-    }
-
-    guard let slot = unsafe trfsSwapOut(
-      volume: volume, store: store, ledger: &ledger, key: key,
-      compressed: UnsafeRawBufferPointer(compressed),
-      logicalBytes: frameMetadata.logicalBytes, tagged: frameMetadata.tagged,
-      codec: codec, nonceScratch: nonceScratch),
-      let nonce = ledger.nonce(slot)
-    else {
-      report.writeFailed = true
-      break
-    }
-    report.published += 1
-    report.notePublication(
-      source: candidate, sourceReferences: sourceReferences,
-      publication: SwapPublication(
-        slot: slot, nonce: nonce, compressedBytes: count,
+    let outcome = unsafe withKernelTrfsSwapSlotPublisher(volume: volume, store: store) { publisher in
+      unsafe publishCompressedPageToSwap(
+        segment: segment, page: candidate,
         logicalBytes: frameMetadata.logicalBytes, tagged: frameMetadata.tagged,
-        codec: codec))
+        ledger: &ledger, key: key, nonceScratch: nonceScratch,
+        publisher: publisher, scratch: scratch)
+    }
+    switch outcome {
+    case .published(let publication):
+      report.published += 1
+      report.notePublication(
+        source: candidate, sourceReferences: sourceReferences, publication: publication)
+    case .invalidCompressedReference, .scratchTooSmall:
+      report.skippedInvalid += 1
+    case .writeFailed:
+      report.writeFailed = true
+    }
+    if report.writeFailed { break }
   }
   return report
 }
@@ -158,109 +147,123 @@ public func kernelTrfsSwapBatchWorkRemains(
   return report.attempted == effective && !report.exhaustedCandidates
 }
 
-/// Result of the owner-migration half of a TRFS swap batch. Completed
-/// publications remain live for their new object owners; every publication
-/// after a refusal is abandoned because no owner ever named it.
-public enum KernelTrfsSwapMigrationOutcome: Equatable, Sendable {
-  /// Every publication was retargeted. The value is their count.
-  case complete(publications: Int)
-  /// The object owner's all-or-nothing migration operation refused one
-  /// publication after completing earlier independent publications.
-  case migrationRefused(publication: Int, completed: Int)
-  /// A clone-shared publication could not receive the reference cardinality
-  /// its exact compressed owner set requires.
-  case referenceRetentionFailed(publication: Int, completed: Int)
-  /// The ledger no longer matches the batch's exact nonce and metadata
-  /// evidence. This is composition corruption, never memory pressure.
-  case ledgerInconsistent(publication: Int, completed: Int)
+/// The memory-owner adoption port for one staged TRFS publication. The
+/// ledger is passed through rather than captured because this file already
+/// holds it for the batch transaction; production wiring calls
+/// `adoptSwapPublicationOwners` with this ledger and the serialized compressed
+/// segment, so tarwin-mm itself validates the exact owner chain and converts
+/// the publication's initial reference into the exact clone-shared owner
+/// cardinality.
+public typealias KernelTrfsSwapPublicationAdoption = (
+  _ evidence: SwapBatchPublication,
+  _ ledger: inout SwapLedger
+) -> CompressedSwapAdoption
+
+/// Run `body` with the adoption port wired exactly to tarwin-mm's owner
+/// migration primitive. The closure is deliberately scoped because it borrows
+/// the object space and mutates the compressed pool only inside the caller's
+/// serialized batch-migration transaction; it is not a second ownership copy
+/// that can outlive those objects. This is the production `adopt` argument of
+/// `completeKernelTrfsSwapBatchMigration` for a split TRFS write-out
+/// composition.
+// Invariant: space and pool are the caller's serialized memory-owner objects
+// for the whole body; the closure forwards each publication unchanged and
+// keeps no backing reference of its own.
+public func withKernelTrfsSwapPublicationAdoption<Result>(
+  space: borrowing MemoryObjectSpace,
+  pool: inout CompressedSegment,
+  _ body: (KernelTrfsSwapPublicationAdoption) -> Result
+) -> Result {
+  body { evidence, ledger in
+    adoptSwapPublicationOwners(
+      space: space, source: evidence.source, publication: evidence.publication,
+      pool: &pool, ledger: &ledger)
+  }
 }
 
-/// Retire one publication no object owner consumed. `extraReferences` are
-/// clone-sharing retains added by migration preparation; the original ledger
-/// reference is the one `abandonSwapPublication` authenticates and drops.
-private func abandonUnconsumedKernelTrfsPublication(
-  ledger: inout SwapLedger, publication: SwapPublication, extraReferences: Int
-) -> Bool {
-  var clean = true
-  var remaining = extraReferences
-  while remaining > 0 {
-    if !ledger.retire(publication.slot) { clean = false }
-    remaining -= 1
-  }
-  if !abandonSwapPublication(ledger: &ledger, publication: publication) { clean = false }
-  return clean
+/// Result of the owner-adoption half of a TRFS swap batch. Completed
+/// publications remain live for their new object owners; a failed adoption is
+/// answered with tarwin-mm's exact adoption and abort evidence, while every
+/// later publication no owner ever named is abandoned independently.
+public enum KernelTrfsSwapMigrationOutcome: Equatable, Sendable {
+  /// Every publication was adopted. The value is their count.
+  case complete(publications: Int)
+  /// Adoption refused or could not consume one publication after completing
+  /// earlier independent publications. `abort` is the exact transaction-abort
+  /// evidence for that publication; `tailAbandoned` is true only when every
+  /// later unconsumed publication was retired by exact nonce and metadata.
+  case adoptionFailed(
+    publication: Int, completed: Int, adoption: CompressedSwapAdoption,
+    abort: SwapPublicationAbortReport, tailAbandoned: Bool)
 }
 
 /// Abandon every publication from `index` onward. Publications before it are
 /// already object-owned and are deliberately untouched: each compressed page
 /// is an independent migration unit, so a later refusal neither rolls back
-/// nor strands an earlier completed page.
+/// nor strands an earlier completed page. Every abandoned publication still
+/// carries only its initial transaction reference, because object-owner
+/// adoption is the operation that would have changed that cardinality.
 private func abandonUnmigratedKernelTrfsPublications(
   report: borrowing KernelTrfsSwapBatchReport,
   from index: Int,
-  firstExtraReferences: Int,
   ledger: inout SwapLedger
 ) -> Bool {
   var clean = true
   var current = index
   while current < report.publicationCount {
     guard let evidence = report.publication(current) else { return false }
-    let extras = current == index ? firstExtraReferences : 0
-    if !abandonUnconsumedKernelTrfsPublication(
-      ledger: &ledger, publication: evidence.publication, extraReferences: extras)
-    { clean = false }
+    if !abandonSwapPublication(ledger: &ledger, publication: evidence.publication) {
+      clean = false
+    }
     current += 1
   }
   return clean
 }
 
-/// Complete the owner-migration transaction of a non-destructive TRFS write-
-/// out batch. Publications are handled in commit order. Before a clone-shared
-/// publication is exposed to its owners, the ledger is retained to exactly the
-/// compressed block's validated reference cardinality; `retarget` then moves
-/// every owner and drops the compressed references as one all-or-nothing
-/// object-memory operation. A false return is therefore meaningful only when
-/// the operation consumed no owner of that publication, the same precondition
-/// the memory owner's validation-before-mutation algorithm establishes.
+/// Complete the owner-adoption transaction of a non-destructive TRFS write-
+/// out batch. Publications are handled in commit order. `adopt` must be the
+/// memory owner's exact adoption edge — production wiring passes its ledger
+/// argument to `adoptSwapPublicationOwners` — because only tarwin-mm can
+/// validate the compressed-owner chain and move every reference atomically.
+/// TRFS deliberately performs no reference retention here: adoption converts
+/// the initial publication reference into the first owner and retains the
+/// exact clone-sharing cardinality itself. Doing it twice would over-count
+/// every shared slot and could make a later abort destroy live backing.
 ///
 /// A refusal is not a batch-wide rollback: earlier pages already have owners
-/// and remain correct, the refused page remains compressed, and every later
-/// unconsumed publication is retired with exact nonce/metadata evidence so
-/// its slot can be reused. Inconsistent evidence is reported separately
-/// because continuing to retire by slot alone could destroy a newer frame.
+/// and remain correct, the refused page remains compressed, tarwin-mm's abort
+/// discipline is applied to its publication, and every later unconsumed
+/// publication is retired with exact nonce/metadata evidence so its slot can
+/// be reused. An already consumed or mismatched publication is not forced
+/// back by slot number; the returned adoption and abort values distinguish
+/// that composition corruption from an ordinary owner-validation refusal.
 public func completeKernelTrfsSwapBatchMigration(
   report: borrowing KernelTrfsSwapBatchReport,
   ledger: inout SwapLedger,
-  retarget: (SwapBatchPublication) -> Bool
+  adopt: KernelTrfsSwapPublicationAdoption
 ) -> KernelTrfsSwapMigrationOutcome {
   var completed = 0
   var index = 0
   while index < report.publicationCount {
     guard let evidence = report.publication(index) else {
-      return .ledgerInconsistent(publication: index, completed: completed)
+      let abort = SwapPublicationAbortReport()
+      return .adoptionFailed(
+        publication: index, completed: completed, adoption: .invalidPublication,
+        abort: abort, tailAbandoned: false)
     }
-    var extraReferences = 0
-    while UInt32(extraReferences + 1) < evidence.sourceReferences {
-      guard ledger.retainSlot(evidence.publication.slot) else {
-        let clean = abandonUnmigratedKernelTrfsPublications(
-          report: report, from: index, firstExtraReferences: extraReferences, ledger: &ledger)
-        return clean
-          ? .referenceRetentionFailed(publication: index, completed: completed)
-          : .ledgerInconsistent(publication: index, completed: completed)
-      }
-      extraReferences += 1
-    }
-
-    if retarget(evidence) {
+    let adoption = adopt(evidence, &ledger)
+    if case .adopted = adoption {
       completed += 1
       index += 1
       continue
     }
-    let clean = abandonUnmigratedKernelTrfsPublications(
-      report: report, from: index, firstExtraReferences: extraReferences, ledger: &ledger)
-    return clean
-      ? .migrationRefused(publication: index, completed: completed)
-      : .ledgerInconsistent(publication: index, completed: completed)
+    let abort = abortUnconsumedSwapPublication(
+      ledger: &ledger, publication: evidence.publication, adoption: adoption)
+    let tailAbandoned = abandonUnmigratedKernelTrfsPublications(
+      report: report, from: index + 1, ledger: &ledger)
+    return .adoptionFailed(
+      publication: index, completed: completed, adoption: adoption,
+      abort: abort, tailAbandoned: tailAbandoned)
   }
   return .complete(publications: completed)
 }
@@ -278,6 +281,22 @@ public struct KernelTrfsSwapBacking {
   }
 }
 
+/// Bytes of pinned staging memory the backing of `geometry` requires.
+/// A slot's ciphertext length is the governor's fixed logical stride, while
+/// TRFS media transfers whole sectors; the pin is that stride rounded up to
+/// one exact sector multiple. Nil means the geometry cannot be represented in
+/// this kernel's address-sized memory, never permission to use a smaller
+/// buffer.
+public func kernelTrfsSwapStagingBytes(geometry: borrowing SwapFileGeometry) -> Int? {
+  guard geometry.stride <= UInt64(Int.max) else { return nil }
+  let stride = Int(geometry.stride)
+  guard stride > 0, stride <= Int.max - 4095 else { return nil }
+  let sectors = (stride + 4095) / 4096
+  let (bytes, overflow) = sectors.multipliedReportingOverflow(by: 4096)
+  guard !overflow else { return nil }
+  return bytes
+}
+
 /// Open or create the swap file's reserved extent for one boot.
 ///
 /// TRFS v1 never reuses committed sectors and cannot relocate live encrypted
@@ -289,7 +308,9 @@ public struct KernelTrfsSwapBacking {
 /// ceiling slots are not writable until `SwapFileGovernor.prepareWrite` admits
 /// them. The once-a-boot discard covers the whole extent before the first
 /// frame because no frame of the previous boot is readable under this boot's
-/// key.
+/// key. `staging` must be exactly `kernelTrfsSwapStagingBytes` for the
+/// geometry; that wiring is validated before the namespace or extent
+/// allocation is touched, so a wiring error leaves no half-created swap file.
 // Invariant: name and staging are caller-owned for this call and for the
 // store's life respectively. The arithmetic below is checked before it is
 // converted to sector counts or Int.
@@ -305,7 +326,10 @@ public func openKernelTrfsSwapBacking<M: TrfsMedia>(
     return nil
   }
   let slotBytes = Int(geometry.stride)
-  guard slotBytes > 0, slotBytes <= Int.max - 4095 else { return nil }
+  guard slotBytes > 0, slotBytes <= Int.max - 4095,
+    let stagingBytes = kernelTrfsSwapStagingBytes(geometry: geometry),
+    staging.count == stagingBytes
+  else { return nil }
   let sectorsPerSlot = UInt64((slotBytes + 4095) / 4096)
   let (sectors, overflow) = geometry.ceiling.multipliedReportingOverflow(by: sectorsPerSlot)
   guard !overflow, sectors != 0,
@@ -337,38 +361,217 @@ public func kernelTrfsSwapBackingCovers(
   return true
 }
 
+/// The retainable form of TRFS's swap-file growth callback for memory
+/// reclaim ownership. The opened extent already covers the ceiling, so the
+/// closure copies only the fixed slot capacity, stride and ceiling needed for
+/// exact arithmetic validation. It never issues a media transaction and does
+/// not capture the store's staging pin or noncopyable volume state.
+public func kernelTrfsSwapFileExtension(
+  store: TrfsSwapStore,
+  geometry: SwapFileGeometry
+) -> (UInt64, UInt64) -> Bool {
+  let slots = UInt64(store.slots)
+  let stride = geometry.stride
+  let ceiling = geometry.ceiling
+  return { targetSlots, targetBytes in
+    let (expected, overflow) = targetSlots.multipliedReportingOverflow(by: stride)
+    return !overflow && expected == targetBytes && targetSlots <= ceiling && targetSlots <= slots
+  }
+}
+
+/// Pinned wiring of TRFS's durable slot-publication edge. The memory
+/// composition's reclaim-ownership table may retain a `SwapSlotPublisher`
+/// beyond one call, while `TrfsVolume` is noncopyable; this state copies only
+/// the raw volume wiring and fixed store value. The
+/// composition that installs it must keep the pointed-to volume, its media
+/// and the store's staging pin alive, pinned and serialized for exactly the
+/// publisher's lifetime.
+@safe
+public struct KernelTrfsSwapSlotPublisherState<M: TrfsMedia> {
+  private let volume: UnsafePointer<TrfsVolume<M>>
+  private let store: TrfsSwapStore
+
+  // Invariant: volume names a pinned initialized object for every use of the
+  // state and any publisher made from it. The state copies no ownership and
+  // must never be formed from a moving local merely because its address is
+  // temporarily representable.
+  @unsafe public init(
+    volume: UnsafePointer<TrfsVolume<M>>,
+    store: TrfsSwapStore
+  ) {
+    unsafe self.volume = volume
+    self.store = store
+  }
+
+  /// Publish one already copied compressed frame through TRFS's encrypted
+  /// write-out edge. A non-nil answer means its ciphertext was committed to
+  /// the slot's reserved sectors before the pinned staging buffer can be
+  /// reused, exactly as `SwapSlotPublisher` requires.
+  // Invariant: as the initializer. This method is called only inside the
+  // memory owner's serialized write-out operation; scratch arguments are the
+  // operation's pinned storage.
+  @unsafe public func publish(
+    compressed: UnsafeRawBufferPointer,
+    logicalBytes: Int,
+    tagged: Bool,
+    codec: CompressedCodec,
+    ledger: inout SwapLedger,
+    key: borrowing BootSwapKey,
+    nonceScratch: UnsafeMutableBufferPointer<UInt8>
+  ) -> Int? {
+    unsafe trfsSwapOut(
+      volume: volume.pointee, store: store, ledger: &ledger, key: key,
+      compressed: compressed, logicalBytes: logicalBytes, tagged: tagged,
+      codec: codec, nonceScratch: nonceScratch)
+  }
+}
+
+/// Make the escaping `SwapSlotPublisher` a memory reclaim-ownership table can
+/// retain. Escaping is safe only under the state's explicit pinning and
+/// serialization invariant: the closure captures
+/// the small state value, not the noncopyable volume behind its pointer.
+// Invariant: as `KernelTrfsSwapSlotPublisherState.init`.
+@unsafe public func kernelTrfsSwapSlotPublisher<M: TrfsMedia>(
+  state: KernelTrfsSwapSlotPublisherState<M>
+) -> SwapSlotPublisher {
+  { compressed, logicalBytes, tagged, codec, ledger, key, nonceScratch in
+    unsafe state.publish(
+      compressed: compressed, logicalBytes: logicalBytes, tagged: tagged,
+      codec: codec, ledger: &ledger, key: key, nonceScratch: nonceScratch)
+  }
+}
+
+/// Run `body` with TRFS's durable publication edge in the memory owner's
+/// `SwapSlotPublisher` form. The closure is valid only inside `body`; it adds
+/// no batching, caching or durability decision of its own. Every non-nil slot
+/// answer has already committed the encrypted frame to reserved sectors, so
+/// object-owner adoption may expose it as backing.
+// Invariant: the store's staging pin and the volume's media wiring are
+// pinned and exclusive for the enclosing serialized write-out operation.
+public func withKernelTrfsSwapSlotPublisher<M: TrfsMedia, Result>(
+  volume: borrowing TrfsVolume<M>,
+  store: TrfsSwapStore,
+  _ body: (SwapSlotPublisher) -> Result
+) -> Result {
+  unsafe body { compressed, logicalBytes, tagged, codec, ledger, key, nonceScratch in
+    unsafe trfsSwapOut(
+      volume: volume, store: store, ledger: &ledger, key: key,
+      compressed: compressed, logicalBytes: logicalBytes, tagged: tagged,
+      codec: codec, nonceScratch: nonceScratch)
+  }
+}
+
 /// Load one slot's exact ciphertext prefix from its reserved TRFS sectors.
-/// The returned buffer is a prefix of the caller's pinned scratch and remains
-/// valid for that scratch's serialized fault operation. This is the TRFS form
-/// of the memory owner's `SwapFrameSource`: object memory can authenticate,
-/// decrypt, decompress, install and retire through its own invariant while
-/// TRFS supplies only the exact bytes the ledger says belong to the slot.
-/// Nil means absent ledger metadata, insufficient scratch or a media failure;
-/// the caller must treat all three as an unrestorable fault input and must
-/// never invent plaintext.
-// Invariant: scratch is pinned and exclusive for this fault operation; the
-// exact compressed count is checked before its prefix is formed.
+/// The returned buffer is a read-only prefix of the store's pinned,
+/// sector-aligned staging memory. `TrfsSwapStore.load` already stages every
+/// sector there; copying the ciphertext again into a second pin would cost a
+/// frame-sized memory pass without changing ownership, because the memory
+/// composition serializes restoration with write-out and with any later load.
+/// Authentication must consume the bytes before the next serialized backing
+/// access reuses that pin. Nil means absent ledger metadata, impossible slot
+/// geometry or a media failure; the caller must treat all three as an
+/// unrestorable fault input and must never invent plaintext.
+// Invariant: the store's staging pin is pinned and exclusive for this
+// serialized fault operation; the exact compressed count is checked before
+// its prefix is formed.
 public func loadKernelTrfsSwapCiphertext<M: TrfsMedia>(
   volume: borrowing TrfsVolume<M>,
   store: TrfsSwapStore,
   ledger: borrowing SwapLedger,
-  slot: Int,
-  ciphertextScratch: UnsafeMutableBufferPointer<UInt8>
+  slot: Int
 ) -> UnsafeRawBufferPointer? {
   guard let metadata = ledger.metadata(slot), metadata.compressedBytes > 0,
-    metadata.compressedBytes <= ciphertextScratch.count,
-    let ciphertextBase = ciphertextScratch.baseAddress
+    let staged = unsafe store.stage(slot), metadata.compressedBytes <= staged.count,
+    let stagedBase = staged.baseAddress
   else { return nil }
   let ciphertext = unsafe UnsafeMutableRawBufferPointer(
-    start: ciphertextBase, count: metadata.compressedBytes)
+    start: stagedBase, count: metadata.compressedBytes)
   guard unsafe store.load(slot, into: ciphertext, from: volume) else { return nil }
   return UnsafeRawBufferPointer(ciphertext)
 }
 
+/// Pinned wiring of TRFS's slot-indexed ciphertext source. Unlike the
+/// non-escaping adapter below, this value may be captured by the memory
+/// composition's long-lived `SwapFrameSource`: it copies only raw pointers
+/// and the fixed store value, never the noncopyable volume or ledger. The
+/// composition that installs it must keep both pointed-to objects, the media
+/// they own and the store's staging pin pinned and serialized for exactly the
+/// source's lifetime.
+@safe
+public struct KernelTrfsSwapFrameSourceState<M: TrfsMedia> {
+  private let volume: UnsafePointer<TrfsVolume<M>>
+  private let store: TrfsSwapStore
+  private let ledger: UnsafePointer<SwapLedger>
+
+  // Invariant: volume and ledger name pinned initialized objects and the
+  // store's staging pin is pinned exclusive memory, all for every use of the
+  // state and any source made from it. The state copies no ownership and must
+  // never be formed from a moving local merely because its address is
+  // temporarily representable.
+  @unsafe public init(
+    volume: UnsafePointer<TrfsVolume<M>>,
+    store: TrfsSwapStore,
+    ledger: UnsafePointer<SwapLedger>
+  ) {
+    unsafe self.volume = volume
+    self.store = store
+    unsafe self.ledger = ledger
+  }
+
+  /// Load one publication's exact compressed ciphertext prefix into the
+  /// pinned staging memory. See `loadKernelTrfsSwapCiphertext`; nil never
+  /// exposes a partial or invented frame.
+  // Invariant: as the initializer. This method is called only inside the
+  // memory owner's serialized backing-restoration operation.
+  @unsafe public func load(_ slot: Int) -> UnsafeRawBufferPointer? {
+    unsafe loadKernelTrfsSwapCiphertext(
+      volume: volume.pointee, store: store, ledger: ledger.pointee, slot: slot)
+  }
+}
+
+/// Make the escaping `SwapFrameSource` a memory backing-provider table can
+/// retain. Escaping is safe only under the state's explicit pinning and
+/// serialization invariant: the closure captures the small state value, not
+/// the volume or ledger objects behind its pointers.
+// Invariant: as `KernelTrfsSwapFrameSourceState.init`.
+@unsafe public func kernelTrfsSwapFrameSource<M: TrfsMedia>(
+  state: KernelTrfsSwapFrameSourceState<M>
+) -> SwapFrameSource {
+  { slot in unsafe state.load(slot) }
+}
+
+/// Run `body` with the memory owner's slot-indexed swap source form of the
+/// TRFS loader. The source is valid only inside `body`: its returned bytes
+/// are the store's pinned staging, so a restoration operation must consume or
+/// copy them before the next source call or write-out reuses that pin. The
+/// memory owner serializes compressed/swap backing restoration with the
+/// ledger and object tables; this adapter deliberately adds no second
+/// ordering, copy or caching decision of its own.
+///
+/// Each source call reads exactly the ledger publication's compressed prefix
+/// from the reserved extent. Nil means absent metadata, impossible slot
+/// geometry or media failure, all of which the memory owner already treats as
+/// an unrestorable backing input rather than plaintext.
+// Invariant: the store's staging pin is pinned and exclusive for the
+// enclosing serialized fault or backing-restoration operation. The
+// non-escaping source never outlives `body`.
+public func withKernelTrfsSwapFrameSource<M: TrfsMedia, Result>(
+  volume: borrowing TrfsVolume<M>,
+  store: TrfsSwapStore,
+  ledger: borrowing SwapLedger,
+  _ body: (SwapFrameSource) -> Result
+) -> Result {
+  unsafe body { slot in
+    unsafe loadKernelTrfsSwapCiphertext(
+      volume: volume, store: store, ledger: ledger, slot: slot)
+  }
+}
+
 /// Load one slot's exact ciphertext from TRFS and restore it through the
-/// memory owner's authenticated decompressor. `ciphertextScratch` is the
-/// fixed pinned frame-read scratch; only the publication's compressed prefix
-/// is read. Authentication precedes decryption and decompression, the slot
+/// memory owner's authenticated decompressor. Only the publication's
+/// compressed prefix is read, into the store's pinned staging without a
+/// second ciphertext copy. Authentication precedes decryption and
+/// decompression, the slot
 /// remains active while restoration runs, and a media failure is the same
 /// unreadable outcome as tampering because neither may yield plaintext.
 // Invariant: all scratch is pinned and exclusive for this fault operation;
@@ -380,7 +583,6 @@ public func restoreKernelTrfsSwapFrame<M: TrfsMedia, Output: ByteBuffer>(
   ledger: borrowing SwapLedger,
   key: borrowing BootSwapKey,
   slot: Int,
-  ciphertextScratch: UnsafeMutableBufferPointer<UInt8>,
   compressedScratch: UnsafeMutableBufferPointer<UInt8>,
   logicalOutput: inout Output,
   nonceScratch: UnsafeMutableBufferPointer<UInt8>
@@ -390,8 +592,7 @@ public func restoreKernelTrfsSwapFrame<M: TrfsMedia, Output: ByteBuffer>(
     logicalOutput.byteCount() == UInt64(metadata.logicalBytes)
   else { return .invalidGeometry }
   guard let ciphertext = unsafe loadKernelTrfsSwapCiphertext(
-    volume: volume, store: store, ledger: ledger, slot: slot,
-    ciphertextScratch: ciphertextScratch)
+    volume: volume, store: store, ledger: ledger, slot: slot)
   else { return .unreadableOrTampered }
   return unsafe restoreSwappedFrame(
     ledger: ledger, key: key, slot: slot,

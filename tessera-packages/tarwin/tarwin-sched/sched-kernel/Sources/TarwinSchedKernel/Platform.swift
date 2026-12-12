@@ -638,6 +638,16 @@ public struct KernelSchedulerCluster {
   /// scheduler class. Even an unconstrained frequency is not placement
   /// headroom while section 26.4 is restricting the cluster's work.
   var runtimeCapsActive = false
+  /// Whether the cluster's scheduler half of a thermal propagation decision
+  /// is in force. A propagated decision owns its frequency evidence outside
+  /// the scheduler; while this is set, periodic frequency passes must not
+  /// reinterpret the scheduler-local request state as fresh headroom
+  /// evidence ahead of that owner's refresh.
+  public internal(set) var propagatedThermalEnforcement = false
+  /// The propagated decision's cluster-wide positive headroom evidence. It
+  /// is still conjunctive with every member processor's independent platform
+  /// evidence when the placement environment is published.
+  public internal(set) var propagatedThermalHeadroom = false
   /// The pressure report and final enforcement rung of the last
   /// pressure-driven thermal reaction, with the ladder and window that gave
   /// its frequency ceiling. These persist because every later periodic

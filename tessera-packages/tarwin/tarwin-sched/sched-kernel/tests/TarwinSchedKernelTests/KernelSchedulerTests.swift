@@ -1323,6 +1323,110 @@ final class KernelSchedulerTests: XCTestCase {
     XCTAssertTrue(seen.platformEvidence)
   }
 
+  /// The power composition's propagation table programs frequency before it
+  /// calls the scheduler. The scheduler half therefore installs exactly the
+  /// propagated class caps and headroom evidence without selecting frequency
+  /// again, applies it to every member CPU, and keeps it conjunctive with a
+  /// processor's independent platform evidence.
+  func testPropagatedThermalDecisionInstallsOnlyTheSchedulerHalf() {
+    let world = HostWorld(cpus: 2, frequencyPoints: pressureTestPoints())
+    let seen = Mutex<(
+      applied: Bool, constrained: Bool, recovered: Bool,
+      platformEvidence: Bool, invalidUnchanged: Bool, unknownRefused: Bool,
+      frequencyUntouched: Bool
+    )>((false, false, false, false, false, false, false))
+    world.boot { world in
+      let scheduler = world.scheduler!
+      let before = world.frequencyRequests.count
+      let policy = ThermalThrottlePolicy(
+        windowNS: 1_000_000, backgroundCapPpb: 250_000_000,
+        utilityCapPpb: 500_000_000)
+      let applied = scheduler.enforcePropagatedThermalDecision(
+        cluster: 0, throttle: policy, thermalHeadroom: false)
+      let constrained = scheduler.processorEnvironment(0)?.thermalHeadroom == false
+        && scheduler.processorEnvironment(1)?.thermalHeadroom == false
+
+      let recoveredStep = scheduler.enforcePropagatedThermalDecision(
+        cluster: 0, throttle: nil, thermalHeadroom: true)
+      let recovered = recoveredStep?.complete == true
+        && scheduler.processorEnvironment(0)?.thermalHeadroom == true
+        && scheduler.processorEnvironment(1)?.thermalHeadroom == true
+
+      precondition(scheduler.setThermalHeadroom(0, false))
+      let withheld = scheduler.processorEnvironment(0)?.thermalHeadroom == false
+        && scheduler.processorEnvironment(1)?.thermalHeadroom == true
+      precondition(scheduler.setThermalHeadroom(0, true))
+      let restored = scheduler.processorEnvironment(0)?.thermalHeadroom == true
+
+      let invalid = scheduler.enforcePropagatedThermalDecision(
+        cluster: 0,
+        throttle: ThermalThrottlePolicy(windowNS: 0, backgroundCapPpb: 0),
+        thermalHeadroom: false)
+      let unknown = scheduler.enforcePropagatedThermalDecision(
+        cluster: 1, throttle: policy, thermalHeadroom: false)
+      let frequencyUntouched = world.frequencyRequests.count == before
+      seen.withLock {
+        $0 = (
+          applied: applied?.complete == true,
+          constrained: constrained,
+          recovered: recovered,
+          platformEvidence: withheld && restored,
+          invalidUnchanged: invalid == nil
+            && scheduler.processorEnvironment(0)?.thermalHeadroom == true,
+          unknownRefused: unknown == nil,
+          frequencyUntouched: frequencyUntouched
+        )
+      }
+      world.done.signal()
+    }
+    XCTAssertTrue(world.finish())
+    let result = seen.withLock { $0 }
+    XCTAssertTrue(result.applied)
+    XCTAssertTrue(result.constrained)
+    XCTAssertTrue(result.recovered)
+    XCTAssertTrue(result.platformEvidence)
+    XCTAssertTrue(result.invalidUnchanged)
+    XCTAssertTrue(result.unknownRefused)
+    XCTAssertTrue(result.frequencyUntouched)
+  }
+
+  /// Once a propagated decision owns a cluster's thermal enforcement, an
+  /// ordinary periodic frequency pass must not turn its scheduler-local
+  /// accepted request into contradictory placement evidence before the
+  /// propagation owner refreshes that evidence. Here frequency hardware does
+  /// accept a point, yet the negative propagated answer remains in force
+  /// until a newer positive decision replaces it.
+  func testPropagatedThermalHeadroomSurvivesOrdinaryFrequencyPasses() {
+    let world = HostWorld(
+      cpus: 1, policy: KernelSchedulerPolicy(clusterPeriodNS: 100_000),
+      frequencyPoints: pressureTestPoints())
+    let seen = Mutex<(requested: Bool, stayedConstrained: Bool, recovered: Bool)>(
+      (false, false, false))
+    world.boot { world in
+      let scheduler = world.scheduler!
+      XCTAssertNotNil(
+        scheduler.enforcePropagatedThermalDecision(
+          cluster: 0, throttle: nil, thermalHeadroom: false))
+      precondition(scheduler.reviewFrequency(clusterOf: 0))
+      let requested = world.spin(seconds: 5) { !world.frequencyRequests.isEmpty }
+      let stayedConstrained = requested
+        && scheduler.processorEnvironment(0)?.thermalHeadroom == false
+      XCTAssertNotNil(
+        scheduler.enforcePropagatedThermalDecision(
+          cluster: 0, throttle: nil, thermalHeadroom: true))
+      let recovered = scheduler.processorEnvironment(0)?.thermalHeadroom == true
+      seen.withLock {
+        $0 = (requested: requested, stayedConstrained: stayedConstrained, recovered: recovered)
+      }
+      world.done.signal()
+    }
+    XCTAssertTrue(world.finish())
+    let result = seen.withLock { $0 }
+    XCTAssertTrue(result.requested)
+    XCTAssertTrue(result.stayedConstrained)
+    XCTAssertTrue(result.recovered)
+  }
+
   /// Section 26.4 in the kernel composition: when frequency hardware gives
   /// no positive enforcement evidence, a pressure report escalates through
   /// the ladder inside one serialized reaction, asking again at every lower
