@@ -46,6 +46,26 @@ public enum HostedMcsCurrentInterruptTryAcquireResult: Equatable, Sendable {
   case unbound
 }
 
+/// Result of a scoped blocking-form critical section through the calling
+/// host thread's bound MCS node. `.completed` means the convenience ticket
+/// was live for exactly the body and was released before the result returned,
+/// including a throwing body. `.unbound` performs no acquisition.
+public enum HostedMcsCurrentScopedLockResult<R: ~Copyable>: ~Copyable {
+  case completed(R)
+  case contextBusy
+  case unbound
+}
+
+/// Result of a scoped nonblocking critical section through the calling host
+/// thread's bound MCS node. Every refusal runs no body and leaves no live
+/// convenience-ticket evidence behind.
+public enum HostedMcsCurrentScopedTryLockResult<R: ~Copyable>: ~Copyable {
+  case completed(R)
+  case contended
+  case contextBusy
+  case unbound
+}
+
 /// Initialized execution-context node storage pinned by one hosted MCS
 /// spinlock owner. Nodes contain noncopyable atomics, so they are initialized
 /// one at a time rather than through a repeating-value buffer initialization.
@@ -357,6 +377,105 @@ public final class HostedMcsSpinLock: @unchecked Sendable {
       return .contextBusy
     case .invalid:
       preconditionFailure("hosted MCS binding named a node outside its pinned slab")
+    }
+  }
+
+  /// Run `body` inside one bound-node blocking-form acquisition. The
+  /// convenience ticket is recorded before the body exactly as in manual
+  /// current-thread acquisition, so unbinding remains refused inside the
+  /// scope; it is released through the owner's matching convenience even when
+  /// the body throws. `.unbound` and `.contextBusy` run no body.
+  public func withLockCurrentThread<R: ~Copyable>(
+    pause: () -> Void = {}, _ body: () throws -> R
+  ) rethrows -> HostedMcsCurrentScopedLockResult<R> {
+    switch lockCurrentThread(pause: pause) {
+    case .acquired(let ticket):
+      defer {
+        precondition(
+          unlock(ticket, pause: pause) == .released,
+          "hosted MCS scoped ticket changed ownership inside its critical section")
+      }
+      return .completed(try body())
+    case .contextBusy:
+      return .contextBusy
+    case .unbound:
+      return .unbound
+    }
+  }
+
+  /// Run `body` inside one successful bound-node nonblocking acquisition.
+  /// The exact contention and overlapping-node refusals are preserved, no
+  /// ticket escapes, and owner binding-lifetime evidence is retired by the
+  /// deferred release even across a throwing body.
+  public func withTryLockCurrentThread<R: ~Copyable>(
+    pause: () -> Void = {}, _ body: () throws -> R
+  ) rethrows -> HostedMcsCurrentScopedTryLockResult<R> {
+    switch tryLockCurrentThread(pause: pause) {
+    case .acquired(let ticket):
+      defer {
+        precondition(
+          unlock(ticket, pause: pause) == .released,
+          "hosted MCS scoped ticket changed ownership inside its critical section")
+      }
+      return .completed(try body())
+    case .contended:
+      return .contended
+    case .contextBusy:
+      return .contextBusy
+    case .unbound:
+      return .unbound
+    }
+  }
+
+  /// Run `body` inside one interrupt-masked bound-node acquisition. The
+  /// architecture token remains hidden inside the scope: admission, body,
+  /// ownership release and exact restoration complete before normal or
+  /// throwing return. `.unbound` invokes neither `mask` nor `body`.
+  public func withLockCurrentThreadInterrupts<R: ~Copyable>(
+    mask: () -> UInt64,
+    pause: () -> Void = {},
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> HostedMcsCurrentScopedLockResult<R> {
+    switch lockCurrentThreadInterrupts(mask: mask, pause: pause, restore: restore) {
+    case .acquired(let interruptTicket):
+      defer {
+        precondition(
+          unlockInterrupts(interruptTicket, pause: pause, restore: restore) == .released,
+          "hosted MCS scoped interrupt ticket changed ownership inside its critical section")
+      }
+      return .completed(try body())
+    case .contextBusy:
+      return .contextBusy
+    case .unbound:
+      return .unbound
+    }
+  }
+
+  /// Run `body` inside one successful interrupt-masked bound-node try
+  /// acquisition. Contention restores before refusal and runs no body;
+  /// success keeps admission, body, release and exact token restoration in
+  /// one scoped interval even when the body throws.
+  public func withTryLockCurrentThreadInterrupts<R: ~Copyable>(
+    pause: () -> Void = {},
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> HostedMcsCurrentScopedTryLockResult<R> {
+    switch tryLockCurrentThreadInterrupts(pause: pause, mask: mask, restore: restore) {
+    case .acquired(let interruptTicket):
+      defer {
+        precondition(
+          unlockInterrupts(interruptTicket, pause: pause, restore: restore) == .released,
+          "hosted MCS scoped interrupt ticket changed ownership inside its critical section")
+      }
+      return .completed(try body())
+    case .contended:
+      return .contended
+    case .contextBusy:
+      return .contextBusy
+    case .unbound:
+      return .unbound
     }
   }
 

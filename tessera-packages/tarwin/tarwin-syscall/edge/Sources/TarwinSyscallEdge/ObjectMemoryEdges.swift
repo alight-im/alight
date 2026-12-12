@@ -158,6 +158,61 @@ public func assessObjectWaitAsyncWire(
   }
 }
 
+public enum ObjectInfoWireIssue: Equatable, Sendable {
+  case topicNotUInt32
+  case versionNotUInt32
+  case invalidOutputSpan(UserSpanRefusal)
+}
+
+public enum ObjectInfoWireShape: Equatable, Sendable {
+  case valid(topic: UInt32, version: UInt32, byteCount: UInt64)
+  case refused(ObjectInfoWireIssue)
+}
+
+/// Object.info carries width-exact topic and version words plus the entire
+/// caller-declared output span. Topic/type matching, whether a version is
+/// served and whether the capacity is sufficient are object-owner evidence;
+/// a zero capacity performs no user access and is valid wire input even at an
+/// arbitrary address.
+public func assessObjectInfoWire(
+  topicWord: UInt64, versionWord: UInt64,
+  address: UInt64, byteCount: UInt64,
+  userRange: Range<UInt64>
+) -> ObjectInfoWireShape {
+  guard let topic = UInt32(exactly: topicWord) else { return .refused(.topicNotUInt32) }
+  guard let version = UInt32(exactly: versionWord) else { return .refused(.versionNotUInt32) }
+  switch assessUserByteSpan(address: address, byteCount: byteCount, userRange: userRange) {
+  case .valid, .zeroLengthNoAccess:
+    return .valid(topic: topic, version: version, byteCount: byteCount)
+  case .refused(let refusal):
+    return .refused(.invalidOutputSpan(refusal))
+  }
+}
+
+public enum MemoryIOWireIssue: Equatable, Sendable {
+  case invalidUserSpan(UserSpanRefusal)
+}
+
+public enum MemoryIOWireAssessment: Equatable, Sendable {
+  case valid(byteCount: UInt64)
+  case refused(MemoryIOWireIssue)
+}
+
+/// The user-memory half of Memory.read and Memory.write. Direction does not
+/// change the wire-span rule: the object offset and object bounds are memory
+/// owner evidence, while the entire byte-address operand must be a user span.
+/// A zero byte count performs no access and is valid at any address.
+public func assessMemoryIOWire(
+  address: UInt64, byteCount: UInt64, userRange: Range<UInt64>
+) -> MemoryIOWireAssessment {
+  switch assessUserByteSpan(address: address, byteCount: byteCount, userRange: userRange) {
+  case .valid, .zeroLengthNoAccess:
+    return .valid(byteCount: byteCount)
+  case .refused(let refusal):
+    return .refused(.invalidUserSpan(refusal))
+  }
+}
+
 public enum MemoryObjectWireField: Equatable, Sendable {
   case size
   case offset

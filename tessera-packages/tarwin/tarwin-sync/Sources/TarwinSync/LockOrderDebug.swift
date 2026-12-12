@@ -94,7 +94,10 @@ public struct LockClass: Equatable, Sendable {
 /// kernel installs one `LockOrderValidator`, the function that names the
 /// calling context (a thread's slot, or a CPU's interrupt level; negative
 /// while there is none yet) and the function that writes the
-/// `TARWIN-P0004` panic record. A class taken in an order that closes a
+/// `TARWIN-P0004` panic record. An installation that can run in interrupt
+/// context also supplies the architecture mask/restore pair; validation uses
+/// it only around first-edge graph insertion, keeping the recorded-edge fast
+/// path unmasked and gate-free. A class taken in an order that closes a
 /// cycle stops the kernel before the acquisition's critical section is
 /// entered. Without the flag the locks carry no class and none of this is
 /// compiled into them.
@@ -103,6 +106,8 @@ public enum LockOrderDebug {
     private static let validator = Atomic<UInt>(0)
     private static let context = Atomic<UInt>(0)
     private static let report = Atomic<UInt>(0)
+    private static let interruptMask = Atomic<UInt>(0)
+    private static let interruptRestore = Atomic<UInt>(0)
   #endif
 
   /// Whether this image's locks validate their order.
@@ -121,6 +126,12 @@ public enum LockOrderDebug {
   /// Locks held at this moment are unknown to the validator, so the kernel
   /// installs before it takes its first classed lock (or, in a test, while
   /// none is held). Does nothing in an image compiled without validation.
+  ///
+  /// This form is for a composition that already guarantees first-edge
+  /// validation cannot be shared recursively by interrupt and thread context
+  /// on one CPU. Most kernels should use the overload carrying `mask` and
+  /// `restore`, because an interrupt-level validator context is exactly such
+  /// sharing.
   // Invariant: The addresses are stored as numbers and turned back into the
   // same pointer types in `current`; nothing is read here.
   @_semantics("tarwin.context.any")
@@ -130,17 +141,51 @@ public enum LockOrderDebug {
     report: @convention(c) (_ held: Int, _ acquiring: Int) -> Void
   ) {
     #if TARWIN_LOCK_ORDER
+      Self.interruptMask.store(0, ordering: .releasing)
+      Self.interruptRestore.store(0, ordering: .releasing)
       unsafe Self.context.store(unsafeBitCast(context, to: UInt.self), ordering: .releasing)
       unsafe Self.report.store(unsafeBitCast(report, to: UInt.self), ordering: .releasing)
       Self.validator.store(UInt(bitPattern: validator), ordering: .releasing)
     #endif
   }
 
-  /// Stop validating. No classed lock may be held or being taken.
+  /// Start validating with the architecture's interrupt mask/restore pair.
+  /// The validator uses the pair only around first-edge graph insertion:
+  /// recorded-edge acquisition remains a lock-free cell read and private
+  /// stack write, while cold insertion cannot deadlock an interrupt context
+  /// on the insertion gate held by the thread it interrupted. `mask` returns
+  /// the exact token consumed by `restore`.
+  // Invariant: The addresses are stored as numbers and turned back into the
+  // same pointer types when validation runs; nothing is read here.
+  @_semantics("tarwin.context.any")
+  public static func install(
+    _ validator: UnsafePointer<LockOrderValidator>,
+    context: @convention(c) () -> Int,
+    report: @convention(c) (_ held: Int, _ acquiring: Int) -> Void,
+    mask interruptMask: @convention(c) () -> UInt64,
+    restore interruptRestore: @convention(c) (_ token: UInt64) -> Void
+  ) {
+    #if TARWIN_LOCK_ORDER
+      unsafe Self.interruptMask.store(
+        unsafeBitCast(interruptMask, to: UInt.self), ordering: .releasing)
+      unsafe Self.interruptRestore.store(
+        unsafeBitCast(interruptRestore, to: UInt.self), ordering: .releasing)
+      unsafe Self.context.store(unsafeBitCast(context, to: UInt.self), ordering: .releasing)
+      unsafe Self.report.store(unsafeBitCast(report, to: UInt.self), ordering: .releasing)
+      Self.validator.store(UInt(bitPattern: validator), ordering: .releasing)
+    #endif
+  }
+
+  /// Stop validating. No classed lock may be held or being taken. Interrupt
+  /// hooks are withdrawn with the installation even though the zero validator
+  /// word is already what stops new validation; a later hookless installation
+  /// therefore cannot inherit stale architecture callbacks.
   @_semantics("tarwin.context.any")
   public static func uninstall() {
     #if TARWIN_LOCK_ORDER
       validator.store(0, ordering: .releasing)
+      interruptMask.store(0, ordering: .releasing)
+      interruptRestore.store(0, ordering: .releasing)
     #endif
   }
 
@@ -160,13 +205,41 @@ public enum LockOrderDebug {
       return unsafe (validator, index)
     }
 
+    /// Validate one entry through the installed interrupt hooks when they
+    /// exist. A zero hook pair is the original unmasked contract; a nonzero
+    /// pair is used only inside the validator's cold first-edge insertion
+    /// path, never on its recorded-edge fast path.
+    // Invariant: `validator` is the installed, pinned validator and every
+    // nonzero hook word was stored by `install` from a function of the exact
+    // type it is cast back to.
+    @_semantics("tarwin.context.any")
+    private static func validatedEnter(
+      _ validator: UnsafePointer<LockOrderValidator>,
+      context: Int, class lockClass: UInt16, pause: () -> Void
+    ) -> LockOrderEntry {
+      let interruptMaskWord = interruptMask.load(ordering: .acquiring)
+      let interruptRestoreWord = interruptRestore.load(ordering: .acquiring)
+      if interruptMaskWord != 0, interruptRestoreWord != 0 {
+        // Invariant: as above.
+        let mask = unsafe unsafeBitCast(
+          interruptMaskWord, to: (@convention(c) () -> UInt64).self)
+        // Invariant: as above.
+        let restore = unsafe unsafeBitCast(
+          interruptRestoreWord, to: (@convention(c) (UInt64) -> Void).self)
+        return unsafe validator.pointee.enterInterrupts(
+          context: context, class: Int(lockClass), pause: pause, mask: mask, restore: restore)
+      }
+      return unsafe validator.pointee.enter(context: context, class: Int(lockClass), pause: pause)
+    }
+
     /// The validator's answer for the calling context taking `lockClass`;
     /// `.entered` when nothing validates it.
     // Invariant: `current` returned the installed, pinned validator.
     @_semantics("tarwin.context.any")
     static func enter(_ lockClass: UInt16, pause: () -> Void = {}) -> LockOrderEntry {
       guard lockClass != 0, let (validator, context) = unsafe current() else { return .entered }
-      return unsafe validator.pointee.enter(context: context, class: Int(lockClass), pause: pause)
+      return unsafe validatedEnter(
+        validator, context: context, class: lockClass, pause: pause)
     }
 
     /// Before a classed lock is waited for. Does not return on a violation.
@@ -182,7 +255,9 @@ public enum LockOrderDebug {
       // Invariant: `current` returned the installed, pinned validator.
       guard lockClass != 0, let (validator, context) = unsafe current() else { return -1 }
       // Invariant: `validator` is that pinned validator.
-      switch unsafe validator.pointee.enter(context: context, class: Int(lockClass), pause: pause) {
+      switch unsafe validatedEnter(
+        validator, context: context, class: lockClass, pause: pause)
+      {
       case .entered: return context
       case .cycle(let held, let acquiring):
         // Invariant: The report word was stored by `install` from a function
@@ -204,7 +279,9 @@ public enum LockOrderDebug {
     @_semantics("tarwin.context.any")
     static func hold(_ lockClass: UInt16, pause: () -> Void = {}) {
       guard lockClass != 0, let (validator, context) = unsafe current() else { return }
-      switch unsafe validator.pointee.hold(context: context, class: Int(lockClass), pause: pause) {
+      switch unsafe validatedEnter(
+        validator, context: context, class: lockClass, pause: pause)
+      {
       case .entered: return
       case .cycle(let held, let acquiring):
         // Invariant: The report word was stored by `install` from a function

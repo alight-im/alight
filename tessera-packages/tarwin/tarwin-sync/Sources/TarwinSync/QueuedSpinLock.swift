@@ -91,6 +91,26 @@ public enum KernelMcsReleaseResult: Equatable, Sendable {
   case invalid
 }
 
+/// Result of a scoped blocking-form MCS critical section. `.completed` means
+/// the lock was acquired, the body ran and the exact ownership was released;
+/// the ticket never escapes the scoped operation. Failure cases mean the body
+/// did not run and no ownership exists.
+public enum KernelMcsScopedLockResult<R: ~Copyable>: ~Copyable {
+  case completed(R)
+  case contextBusy
+  case invalid
+}
+
+/// Result of a scoped nonblocking MCS critical section. `.completed` means
+/// the empty tail was claimed, the body ran and the exact ownership was
+/// released; every refusal leaves the lock and caller-owned node untouched.
+public enum KernelMcsScopedTryLockResult<R: ~Copyable>: ~Copyable {
+  case completed(R)
+  case contended
+  case contextBusy
+  case invalid
+}
+
 /// Interrupt-carrying ownership evidence. `token` is the exact value returned
 /// by the architecture mask operation and is consumed only by the matching
 /// restore operation supplied to `unlockInterrupts`.
@@ -388,6 +408,55 @@ public struct KernelMcsSpinLock: ~Copyable, Sendable {
     return .released
   }
 
+  /// Run `body` inside one blocking-form acquisition and release that exact
+  /// ownership even when the body throws. The ticket remains inside the
+  /// operation, so caller code cannot copy it, release it early or retain it
+  /// after the critical section. `pause` shapes both acquisition waiting and
+  /// the successor-link publication window of the matching release.
+  @_semantics("tarwin.context.any")
+  public borrowing func withLock<R: ~Copyable>(
+    node: Int, pause: () -> Void = {}, _ body: () throws -> R
+  ) rethrows -> KernelMcsScopedLockResult<R> {
+    switch lock(node: node, pause: pause) {
+    case .acquired(let ticket):
+      defer {
+        guard unlock(ticket, pause: pause) == .released else {
+          preconditionFailure("scoped MCS ticket changed ownership inside its critical section")
+        }
+      }
+      return .completed(try body())
+    case .contextBusy:
+      return .contextBusy
+    case .invalid:
+      return .invalid
+    }
+  }
+
+  /// Run `body` inside one successful nonblocking acquisition and release
+  /// that exact ownership even when the body throws. `.contended`,
+  /// `.contextBusy` and `.invalid` run neither the body nor a release and
+  /// preserve exactly the non-scoped admission distinctions.
+  @_semantics("tarwin.context.any")
+  public borrowing func withTryLock<R: ~Copyable>(
+    node: Int, pause: () -> Void = {}, _ body: () throws -> R
+  ) rethrows -> KernelMcsScopedTryLockResult<R> {
+    switch tryLock(node: node, pause: pause) {
+    case .acquired(let ticket):
+      defer {
+        guard unlock(ticket, pause: pause) == .released else {
+          preconditionFailure("scoped MCS ticket changed ownership inside its critical section")
+        }
+      }
+      return .completed(try body())
+    case .contended:
+      return .contended
+    case .contextBusy:
+      return .contextBusy
+    case .invalid:
+      return .invalid
+    }
+  }
+
   /// Interrupt-safe acquisition. The architecture mask is taken before any
   /// queue operation, so an interrupt on the same CPU cannot enter this lock
   /// unmasked and spin behind the interrupted owner. If admission fails before
@@ -479,6 +548,66 @@ public struct KernelMcsSpinLock: ~Copyable, Sendable {
     let result = unlock(interruptTicket.ticket, pause: pause)
     restore(interruptTicket.token)
     return result
+  }
+
+  /// Run `body` inside one interrupt-masked blocking-form acquisition. Mask
+  /// admission, the complete body, the ownership-release edge and exact token
+  /// restoration form one scoped interval even when the body throws. Failed
+  /// admission restores through the underlying interrupt acquisition and the
+  /// body does not run.
+  @_semantics("tarwin.context.any")
+  public borrowing func withLockInterrupts<R: ~Copyable>(
+    node: Int,
+    mask: () -> UInt64,
+    pause: () -> Void = {},
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> KernelMcsScopedLockResult<R> {
+    switch lockInterrupts(node: node, mask: mask, pause: pause, restore: restore) {
+    case .acquired(let interruptTicket):
+      defer {
+        guard unlockInterrupts(interruptTicket, pause: pause, restore: restore) == .released
+        else {
+          preconditionFailure("scoped MCS interrupt ticket changed ownership inside its critical section")
+        }
+      }
+      return .completed(try body())
+    case .contextBusy:
+      return .contextBusy
+    case .invalid:
+      return .invalid
+    }
+  }
+
+  /// Run `body` inside one successful interrupt-masked nonblocking
+  /// acquisition. A successful scope keeps the tail claim, body, ownership
+  /// release and exact token restoration inside one architecture-masked
+  /// interval; contention, overlapping node use and invalid input restore
+  /// before returning and run no body.
+  @_semantics("tarwin.context.any")
+  public borrowing func withTryLockInterrupts<R: ~Copyable>(
+    node: Int,
+    mask: () -> UInt64,
+    pause: () -> Void = {},
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> KernelMcsScopedTryLockResult<R> {
+    switch tryLockInterrupts(node: node, pause: pause, mask: mask, restore: restore) {
+    case .acquired(let interruptTicket):
+      defer {
+        guard unlockInterrupts(interruptTicket, pause: pause, restore: restore) == .released
+        else {
+          preconditionFailure("scoped MCS interrupt ticket changed ownership inside its critical section")
+        }
+      }
+      return .completed(try body())
+    case .contended:
+      return .contended
+    case .contextBusy:
+      return .contextBusy
+    case .invalid:
+      return .invalid
+    }
   }
 
   /// Diagnostic tail word for tests and machine debugging. It is one atomic

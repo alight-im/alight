@@ -159,7 +159,9 @@ public struct NamespaceCalls<C: NamespaceContext>: CallProvider {
       return unsafe Self.map(context.forward(number: number, words: words))
     case TarwinCall.nodeCreate:
       if let failure = unsafe preflightResult(words[0], Self.nodeKind, 4096, words[6]) { return failure }
-      guard unsafe words[3] <= 1, unsafe words[4] & ~3 == 0 else { return Self.error(1) }
+      guard unsafe words[3] <= 1, unsafe words[4] & ~3 == 0, unsafe words[4] != 3 else {
+        return Self.error(1)
+      }
       if let failure = unsafe pathChecked(words[1], words[2], singleComponent: true) { return failure }
       return unsafe Self.map(context.forward(number: number, words: words))
     case TarwinCall.nodeDelete:
@@ -172,7 +174,7 @@ public struct NamespaceCalls<C: NamespaceContext>: CallProvider {
       // source, Create on the destination.
       if let failure = unsafe preflightResult(words[0], Self.nodeKind, 8192, words[7]) { return failure }
       if let failure = unsafe preflightResult(words[3], Self.nodeKind, 4096, words[7]) { return failure }
-      guard unsafe words[6] & ~3 == 0 else { return Self.error(1) }
+      guard unsafe words[6] & ~3 == 0, unsafe words[6] != 3 else { return Self.error(1) }
       if let failure = unsafe pathChecked(words[1], words[2], singleComponent: true) { return failure }
       if let failure = unsafe pathChecked(words[4], words[5], singleComponent: true) { return failure }
       return unsafe Self.map(context.forward(number: number, words: words))
@@ -197,19 +199,19 @@ public struct NamespaceCalls<C: NamespaceContext>: CallProvider {
       else { return Self.error(1) }
       return unsafe Self.map(context.forward(number: number, words: words))
     case TarwinCall.fileOpen:
-      // OpenMode bits 0-5; rights derive from the mode: Read mode needs Read,
-      // Write/Append/Truncate need Write.
-      guard unsafe words[1] & ~0x3F == 0 else { return Self.error(1) }
+      // OpenMode bits 0-5, with at least one access bit 0-3; rights derive
+      // from the mode: Read mode needs Read, Write/Append/Truncate need Write.
+      guard unsafe words[1] & ~0x3F == 0, unsafe words[1] & 0xF != 0 else { return Self.error(1) }
       var need: UInt64 = 0
       if unsafe words[1] & 1 != 0 { need |= 4 }
       if unsafe words[1] & 0xE != 0 { need |= 8 }
       if let failure = unsafe preflightResult(words[0], Self.nodeKind, need, words[2]) { return failure }
       return unsafe Self.map(context.forward(number: number, words: words))
     case TarwinCall.nodeWatch:
-      // WatchMask bits 0-4 and 8. Whether Recursive's Traverse or the
-      // Enumerate/Read requirement applies is type-dependent and so the
-      // boundary's; the object type is still proved here.
-      guard unsafe words[1] & ~0x11F == 0 else { return Self.error(1) }
+      // WatchMask bits 0-4 and 8, with at least one event class in bits 0-4.
+      // Whether Recursive's Traverse or the Enumerate/Read requirement applies
+      // is type-dependent and so the boundary's; the object type is still proved here.
+      guard unsafe words[1] & ~0x11F == 0, unsafe words[1] & 0x1F != 0 else { return Self.error(1) }
       if let failure = unsafe preflightResult(words[0], Self.nodeKind, 0, 0) { return failure }
       let (outcome, handle) = unsafe context.watch(node: words[0], mask: words[1])
       if let outcome { return Self.map(outcome) }

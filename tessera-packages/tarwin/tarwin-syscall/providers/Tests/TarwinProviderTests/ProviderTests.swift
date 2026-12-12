@@ -2127,24 +2127,31 @@ final class ProviderTests: XCTestCase {
     XCTAssertEqual(calls.context.preflights.last?.1, 8)
     XCTAssertEqual(invoke(TarwinCall.endpointConnect, [11, 0xFFF0, 22, 33]).code, 1)
 
-    // Scatter send/receive: cap, range, flags bits 0-1.
+    // Scatter send/receive: cap, range, send flags bits 0-2 and receive
+    // flags bits 0-1.
     XCTAssertEqual(invoke(TarwinCall.endpointSend, [11, 0x2000, 1025, 0, 22, 33]).code, 1)
     XCTAssertEqual(invoke(TarwinCall.endpointSend, [11, 0xFFF8, 2, 0, 22, 33]).code, 1)
-    XCTAssertEqual(invoke(TarwinCall.endpointSend, [11, 0x2000, 2, 4, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.endpointSend, [11, 0x2000, 2, 8, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.endpointSend, [11, 0x2000, 2, 4, 22, 33]).status, 0)
     XCTAssertEqual(invoke(TarwinCall.endpointSend, [11, 0x2000, 2, 3, 22, 33]).status, 0)
     XCTAssertEqual(calls.context.preflights.last?.1, 8)
     XCTAssertEqual(invoke(TarwinCall.endpointReceive, [11, 0x2000, 2, 1, 22, 33]).status, 0)
+    XCTAssertEqual(invoke(TarwinCall.endpointReceive, [11, 0x2000, 2, 4, 22, 33]).code, 1)
     XCTAssertEqual(calls.context.preflights.last?.1, 4)
 
     // Datagram batches use 56-byte entries.
+    XCTAssertEqual(invoke(TarwinCall.endpointSendMany, [11, 0x2000, 2, 4, 22, 33]).status, 0)
     XCTAssertEqual(invoke(TarwinCall.endpointSendMany, [11, 0x2000, 2, 0, 22, 33]).status, 0)
     XCTAssertEqual(invoke(TarwinCall.endpointSendMany, [11, 0xFFF0, 2, 0, 22, 33]).code, 1)
     XCTAssertEqual(invoke(TarwinCall.endpointReceiveMany, [11, 0x2000, 1, 0, 22, 33]).status, 0)
 
-    // Addressed datagrams validate the address span too.
-    XCTAssertEqual(invoke(TarwinCall.endpointSendTo, [11, 0x2000, 1, 0x3000, 0, 22, 33]).status, 0)
+    // Addressed datagrams validate the address span too; transmit-time is a
+    // send flag only.
+    XCTAssertEqual(invoke(TarwinCall.endpointSendTo, [11, 0x2000, 1, 0x3000, 4, 22, 33]).status, 0)
+    XCTAssertEqual(invoke(TarwinCall.endpointSendTo, [11, 0x2000, 1, 0x3000, 8, 22, 33]).code, 1)
     XCTAssertEqual(invoke(TarwinCall.endpointSendTo, [11, 0x2000, 1, 0xFFF0, 0, 22, 33]).code, 1)
     XCTAssertEqual(invoke(TarwinCall.endpointReceiveFrom, [11, 0x2000, 1, 0x3000, 1, 22, 33]).status, 0)
+    XCTAssertEqual(invoke(TarwinCall.endpointReceiveFrom, [11, 0x2000, 1, 0x3000, 4, 22, 33]).code, 1)
     XCTAssertEqual(calls.context.preflights.last?.1, 4)
 
     // Words pass through unmodified for the boundary.
@@ -2232,6 +2239,7 @@ final class ProviderTests: XCTestCase {
     XCTAssertEqual(calls.context.preflights.last?.2, 4096)
     XCTAssertEqual(invoke(TarwinCall.nodeCreate, [11, 0x2000, 3, 2, 0, 0, 22, 33]).code, 1)
     XCTAssertEqual(invoke(TarwinCall.nodeCreate, [11, 0x2000, 3, 0, 4, 0, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.nodeCreate, [11, 0x2000, 3, 0, 3, 0, 22, 33]).code, 1)
     XCTAssertEqual(invoke(TarwinCall.nodeCreate, [11, 0x2000, 256, 0, 0, 0, 22, 33]).code, 1)
     XCTAssertEqual(invoke(TarwinCall.nodeDelete, [11, 0x2000, 3, 0, 22, 33]).status, 0)
     XCTAssertEqual(calls.context.preflights.last?.2, 8192)
@@ -2249,6 +2257,8 @@ final class ProviderTests: XCTestCase {
     XCTAssertEqual(second.2, 4096)
     XCTAssertEqual(
       invoke(TarwinCall.nodeRename, [11, 0x2000, 3, 12, 0x3000, 4, 4, 22, 33]).code, 1)
+    XCTAssertEqual(
+      invoke(TarwinCall.nodeRename, [11, 0x2000, 3, 12, 0x3000, 4, 3, 22, 33]).code, 1)
 
     // Info/displayPath need Inspect; setAttributes needs SetProperty|Write.
     XCTAssertEqual(invoke(TarwinCall.nodeInfo, [11, 0x2000, 128, 22, 33]).status, 0)
@@ -2280,7 +2290,8 @@ final class ProviderTests: XCTestCase {
     XCTAssertEqual(calls.context.preflights.last?.3, 22)
     XCTAssertEqual(invoke(TarwinCall.sharedContainerOpen, [0x2000, 4097, 0, 22, 33]).code, 1)
 
-    // File.open derives its preflight rights from the mode bits.
+    // File.open requires one data-access bit and derives its preflight
+    // rights from the mode bits.
     XCTAssertEqual(invoke(TarwinCall.fileOpen, [11, 0x3F + 1, 22, 33]).code, 1)
     XCTAssertEqual(invoke(TarwinCall.fileOpen, [11, 1, 22, 33]).status, 0)
     XCTAssertEqual(calls.context.preflights.last?.2, 4)
@@ -2288,11 +2299,17 @@ final class ProviderTests: XCTestCase {
     XCTAssertEqual(calls.context.preflights.last?.2, 8)
     XCTAssertEqual(invoke(TarwinCall.fileOpen, [11, 5, 22, 33]).status, 0)
     XCTAssertEqual(calls.context.preflights.last?.2, 12)
-    XCTAssertEqual(invoke(TarwinCall.fileOpen, [11, 0, 22, 33]).status, 0)
-    XCTAssertEqual(calls.context.preflights.last?.2, 0)
+    XCTAssertEqual(invoke(TarwinCall.fileOpen, [11, 0, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.fileOpen, [11, 0x10, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.fileOpen, [11, 0x20, 22, 33]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.fileOpen, [11, 0x11, 22, 33]).status, 0)
+    XCTAssertEqual(calls.context.preflights.last?.2, 4)
 
-    // Node.watch: mask validation, synchronous handle return.
+    // Node.watch: mask validation, synchronous handle return. Recursive is
+    // a modifier, never an event class by itself.
     XCTAssertEqual(invoke(TarwinCall.nodeWatch, [11, 0x200]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.nodeWatch, [11, 0]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.nodeWatch, [11, 0x100]).code, 1)
     let w = invoke(TarwinCall.nodeWatch, [11, 0x11F])
     XCTAssertEqual(w.status, 0)
     XCTAssertEqual(w.first, 88)

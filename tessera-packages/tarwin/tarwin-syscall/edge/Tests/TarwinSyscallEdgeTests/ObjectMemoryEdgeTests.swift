@@ -69,6 +69,52 @@ final class ObjectMemoryEdgeTests: XCTestCase {
       assessObjectWaitAsyncWire(maskWord: 0, optionWord: 9), .refused(.emptyMask))
   }
 
+  func testObjectInfoWireWidthsAndWholeOutputSpan() {
+    XCTAssertEqual(
+      assessObjectInfoWire(
+        topicWord: 8, versionWord: 1, address: 0x1000, byteCount: 96,
+        userRange: 0x1000..<0x2000),
+      .valid(topic: 8, version: 1, byteCount: 96))
+    XCTAssertEqual(
+      assessObjectInfoWire(
+        topicWord: 8, versionWord: 1, address: .max, byteCount: 0,
+        userRange: 0x1000..<0x2000),
+      .valid(topic: 8, version: 1, byteCount: 0))
+    XCTAssertEqual(
+      assessObjectInfoWire(
+        topicWord: 0x1_0000_0000, versionWord: 1, address: 0x1000, byteCount: 0,
+        userRange: 0x1000..<0x2000),
+      .refused(.topicNotUInt32))
+    XCTAssertEqual(
+      assessObjectInfoWire(
+        topicWord: 8, versionWord: 0x1_0000_0000, address: 0x1000, byteCount: 0,
+        userRange: 0x1000..<0x2000),
+      .refused(.versionNotUInt32))
+    XCTAssertEqual(
+      assessObjectInfoWire(
+        topicWord: 8, versionWord: 1, address: 0x1fff, byteCount: 2,
+        userRange: 0x1000..<0x2000),
+      .refused(.invalidOutputSpan(.extendsBeyondUserEnd)))
+  }
+
+  func testMemoryIOWireUsesWholeByteUserSpan() {
+    XCTAssertEqual(
+      assessMemoryIOWire(address: 0x1f00, byteCount: 0x100, userRange: 0x1000..<0x2000),
+      .valid(byteCount: 0x100))
+    XCTAssertEqual(
+      assessMemoryIOWire(address: .max, byteCount: 0, userRange: 0x1000..<0x2000),
+      .valid(byteCount: 0))
+    XCTAssertEqual(
+      assessMemoryIOWire(address: 0xfff, byteCount: 1, userRange: 0x1000..<0x2000),
+      .refused(.invalidUserSpan(.belowUserRange)))
+    XCTAssertEqual(
+      assessMemoryIOWire(address: 0x1fff, byteCount: 2, userRange: 0x1000..<0x2000),
+      .refused(.invalidUserSpan(.extendsBeyondUserEnd)))
+    XCTAssertEqual(
+      assessMemoryIOWire(address: .max, byteCount: 2, userRange: 0x1000..<0x2000),
+      .refused(.invalidUserSpan(.startsAtOrAboveUserEnd)))
+  }
+
   func testMemoryCreateWireIsExactWholePagesAndOptions() {
     XCTAssertEqual(
       assessMemoryCreateWire(size: 4096, options: 0x1f, machinePageSize: 4096), .valid)

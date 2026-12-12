@@ -271,6 +271,14 @@ private final class HostedLockOrderMutex: @unchecked Sendable {
 /// cannot bind two identities at once, because either would make validation
 /// evidence non-exact.
 ///
+/// An installation constructed with the optional interrupt mask/restore pair
+/// forwards that exact architecture contract to `LockOrderDebug`: cold
+/// first-edge graph insertion masks before validator-gate admission while the
+/// outermost and recorded-edge validation fast paths remain unmasked. The
+/// hooks are process-wide validation installation state, not per-thread host
+/// blocking machinery, and are withdrawn with close exactly as the primitive
+/// installation is.
+///
 /// Fatal cycle publications are retained in a fixed oldest-overwritten ring.
 /// This does not weaken the kernel contract: the report remains a pre-trap
 /// diagnostic, and in-process tests should exercise nonfatal refusals through
@@ -311,13 +319,20 @@ public final class HostedLockOrderValidator: @unchecked Sendable {
   /// Allocate, pin and install one hosted validator. `classCount`,
   /// `contextCount` and `depthLimit` have the same meanings as the kernel
   /// validator's dimensions. `reportCapacity` bounds the retained fatal-cycle
-  /// diagnostic ring independently of validation capacity.
+  /// diagnostic ring independently of validation capacity. Supplying both
+  /// interrupt hooks installs the architecture-masked validation contract;
+  /// supplying neither keeps the original unmasked contract. A half pair is
+  /// refused because validation could otherwise mask without an exact restore
+  /// or restore a token it never acquired.
   public init?(
     classCount: Int = 64,
     contextCount: Int = 256,
     depthLimit: Int = 16,
-    reportCapacity: Int = 128
+    reportCapacity: Int = 128,
+    interruptMask: (@convention(c) () -> UInt64)? = nil,
+    interruptRestore: (@convention(c) (_ token: UInt64) -> Void)? = nil
   ) {
+    guard (interruptMask == nil) == (interruptRestore == nil) else { return nil }
     guard classCount > 0, classCount <= Int(UInt16.max),
       contextCount > 0, contextCount <= Int(UInt16.max),
       depthLimit > 0, reportCapacity > 0
@@ -379,10 +394,19 @@ public final class HostedLockOrderValidator: @unchecked Sendable {
       return nil
     }
     generation = activeGeneration
-    LockOrderDebug.install(
-      UnsafePointer(storage),
-      context: hostedLockOrderContext,
-      report: hostedLockOrderReport)
+    if let interruptMask, let interruptRestore {
+      LockOrderDebug.install(
+        UnsafePointer(storage),
+        context: hostedLockOrderContext,
+        report: hostedLockOrderReport,
+        mask: interruptMask,
+        restore: interruptRestore)
+    } else {
+      LockOrderDebug.install(
+        UnsafePointer(storage),
+        context: hostedLockOrderContext,
+        report: hostedLockOrderReport)
+    }
     installed = true
   }
 

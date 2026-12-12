@@ -5,6 +5,8 @@ import TarwinSync
 import TarwinSyncHosted
 import XCTest
 
+private struct HostedMcsScopedFailure: Error {}
+
 /// Host instrumentation for MCS mutual exclusion. The atomic depth is outside
 /// the lock under test, so overlapping critical sections remain observable;
 /// the protected count is mutated only while the primitive owns the section.
@@ -267,6 +269,127 @@ final class HostedSpinLockOwnerTests: XCTestCase {
     XCTAssertEqual(restoreTokens, [9])
     XCTAssertTrue(owner.unbindCurrentThread())
     XCTAssertEqual(owner.lock.unlock(manual), .released)
+  }
+
+  /// Scoped current-thread acquisition keeps its convenience ticket hidden
+  /// but still uses the owner's live-ticket binding evidence: unbind is
+  /// refused inside the body and becomes possible immediately after the
+  /// deferred release. An unbound thread receives exact evidence without
+  /// running the body.
+  func testHostedMcsScopedCurrentThreadTracksBindingAcrossExactScope() throws {
+    let owner = try XCTUnwrap(HostedMcsSpinLock(capacity: 1))
+    var unboundBodyRuns = 0
+    let unbound: HostedMcsCurrentScopedLockResult<Int> = owner.withLockCurrentThread {
+      unboundBodyRuns += 1
+      return 0
+    }
+    switch consume unbound {
+    case .completed:
+      XCTFail("unbound scoped acquisition ran its body")
+    case .contextBusy:
+      XCTFail("unbound scoped acquisition was reported busy")
+    case .unbound:
+      break
+    }
+    XCTAssertEqual(unboundBodyRuns, 0)
+
+    XCTAssertEqual(owner.bindCurrentThread(), 0)
+    let result: HostedMcsCurrentScopedLockResult<Int> = owner.withLockCurrentThread {
+      XCTAssertFalse(owner.unbindCurrentThread())
+      return 44
+    }
+    switch consume result {
+    case .completed(let value):
+      XCTAssertEqual(value, 44)
+    case .contextBusy:
+      XCTFail("bound uncontended scoped acquisition was busy")
+    case .unbound:
+      XCTFail("bound scoped acquisition was unbound")
+    }
+    XCTAssertTrue(owner.unbindCurrentThread())
+  }
+
+  /// A throwing scoped body must retire both MCS ownership and the hosted
+  /// binding's live-ticket evidence before the error escapes. Rebinding is
+  /// therefore exact rather than depending on a caller-visible ticket.
+  func testHostedMcsScopedCurrentThreadReleasesAcrossThrowingBody() throws {
+    let owner = try XCTUnwrap(HostedMcsSpinLock(capacity: 1))
+    XCTAssertEqual(owner.bindCurrentThread(), 0)
+    var bodyRuns = 0
+
+    do {
+      let result: HostedMcsCurrentScopedLockResult<Int> = try owner.withLockCurrentThread { () -> Int in
+        bodyRuns += 1
+        throw HostedMcsScopedFailure()
+      }
+      _ = consume result
+      XCTFail("throwing hosted scoped body returned normally")
+    } catch {
+      XCTAssertTrue(error is HostedMcsScopedFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertTrue(owner.unbindCurrentThread())
+    XCTAssertEqual(owner.bindCurrentThread(), 0)
+    XCTAssertTrue(owner.unbindCurrentThread())
+  }
+
+  /// Interrupt-scoped hosted acquisition hides the ticket and token while
+  /// preserving their exact interval. The body runs after mask admission and
+  /// before ownership release plus token restoration; a contended scoped try
+  /// restores immediately and records no live binding evidence.
+  func testHostedMcsScopedInterruptFormsPreserveExactTokenAndContention() throws {
+    let owner = try XCTUnwrap(HostedMcsSpinLock(capacity: 2))
+    guard case .acquired(let manual) = owner.lock.lock(node: 1) else {
+      return XCTFail("manual contender acquisition failed")
+    }
+    XCTAssertTrue(owner.bindCurrentThread(node: 0))
+
+    let token = UInt64(63)
+    var events: [String] = []
+    let mask = {
+      events.append("mask")
+      return token
+    }
+    let restore: (UInt64) -> Void = { events.append("restore:\($0)") }
+    var refusedBodyRuns = 0
+    let refused: HostedMcsCurrentScopedTryLockResult<Int> = owner.withTryLockCurrentThreadInterrupts(
+      mask: mask, restore: restore
+    ) {
+      refusedBodyRuns += 1
+      return 0
+    }
+    switch consume refused {
+    case .completed:
+      XCTFail("contended hosted scoped try ran its body")
+    case .contended:
+      break
+    case .contextBusy:
+      XCTFail("contended hosted scoped try was busy")
+    case .unbound:
+      XCTFail("contended hosted scoped try was unbound")
+    }
+    XCTAssertEqual(refusedBodyRuns, 0)
+    XCTAssertEqual(events, ["mask", "restore:\(token)"])
+    XCTAssertEqual(owner.lock.unlock(manual), .released)
+
+    events = []
+    let result: HostedMcsCurrentScopedLockResult<Int> = owner.withLockCurrentThreadInterrupts(
+      mask: mask, restore: restore
+    ) {
+      events.append("body")
+      XCTAssertFalse(owner.unbindCurrentThread())
+      return 9
+    }
+    switch consume result {
+    case .completed(let value):
+      XCTAssertEqual(value, 9)
+    case .contextBusy:
+      XCTFail("uncontended hosted interrupt scope was busy")
+    case .unbound:
+      XCTFail("bound hosted interrupt scope was unbound")
+    }
+    XCTAssertEqual(events, ["mask", "body", "restore:\(token)"])
+    XCTAssertTrue(owner.unbindCurrentThread())
   }
 
   /// Binding ownership ends with the host thread even without an explicit

@@ -31,13 +31,45 @@ private final class Reports: @unchecked Sendable {
   }
 }
 
+/// Process-global evidence for the C-convention interrupt hooks passed to
+/// `LockOrderDebug.install`. The token sequence makes every restore prove it
+/// consumed the exact token its matching mask produced.
+private final class InterruptHookEvents: @unchecked Sendable {
+  static let shared = InterruptHookEvents()
+  private let lock = NSLock()
+  private var nextToken: UInt64 = 0
+  private var events: [String] = []
+
+  func mask() -> UInt64 {
+    lock.withLock {
+      nextToken += 1
+      events.append("mask:\(nextToken)")
+      return nextToken
+    }
+  }
+
+  func restore(_ token: UInt64) {
+    lock.withLock { events.append("restore:\(token)") }
+  }
+
+  func take() -> [String] {
+    lock.withLock {
+      defer {
+        events = []
+        nextToken = 0
+      }
+      return events
+    }
+  }
+}
+
 /// Tarwin §15.1: in a debug build the locks themselves record the order in
 /// which their classes are taken.
 final class LockOrderDebugTests: XCTestCase {
   private final class Installed {
     let validator: UnsafeMutablePointer<LockOrderValidator>
     private let free: () -> Void
-    init(classes: Int = 64, contexts: Int = 8, depth: Int = 8) {
+    init(classes: Int = 64, contexts: Int = 8, depth: Int = 8, interruptHooks: Bool = false) {
       let edges = UnsafeMutableBufferPointer<LockOrderEdge>.allocate(capacity: classes * classes)
       for i in edges.indices { edges.initializeElement(at: i, to: LockOrderEdge()) }
       let search = UnsafeMutableBufferPointer<UInt16>.allocate(capacity: 2 * classes)
@@ -60,9 +92,17 @@ final class LockOrderDebugTests: XCTestCase {
         depths.deallocate()
         stacks.deallocate()
       }
-      LockOrderDebug.install(
-        UnsafePointer(validator), context: { hostContext() },
-        report: { Reports.shared.add($0, $1) })
+      if interruptHooks {
+        LockOrderDebug.install(
+          UnsafePointer(validator), context: { hostContext() },
+          report: { Reports.shared.add($0, $1) },
+          mask: { InterruptHookEvents.shared.mask() },
+          restore: { InterruptHookEvents.shared.restore($0) })
+      } else {
+        LockOrderDebug.install(
+          UnsafePointer(validator), context: { hostContext() },
+          report: { Reports.shared.add($0, $1) })
+      }
     }
     deinit {
       LockOrderDebug.uninstall()
@@ -73,6 +113,7 @@ final class LockOrderDebugTests: XCTestCase {
   override func setUp() {
     becomeContext(0)
     _ = Reports.shared.take()
+    _ = InterruptHookEvents.shared.take()
   }
   override func tearDown() { becomeContext(nil) }
 
@@ -165,6 +206,63 @@ final class LockOrderDebugTests: XCTestCase {
     // So is taking a second lock of the class already held.
     XCTAssertEqual(LockOrderDebug.enter(21), .cycle(held: 21, acquiring: 21))
     inner.unlock()
+  }
+
+  /// An installation carrying architecture interrupt hooks uses them only
+  /// for cold first-edge validation. The first class of a held stack and
+  /// every already-recorded nesting remain unmasked hot paths, while the one
+  /// cold graph insertion restores the exact token before the lock acquires.
+  func testInterruptHookInstallationMasksOnlyColdValidationInsertion() throws {
+    try XCTSkipUnless(LockOrderDebug.compiled)
+    let installed = Installed(interruptHooks: true)
+    let outer = KernelSpinLock(class: LockClass(24))
+    let inner = KernelSpinLock(class: LockClass(25))
+
+    outer.lock()
+    XCTAssertEqual(InterruptHookEvents.shared.take(), [])
+    inner.lock()
+    XCTAssertEqual(InterruptHookEvents.shared.take(), ["mask:1", "restore:1"])
+    XCTAssertTrue(installed.validator.pointee.hasEdge(outer: 24, nested: 25))
+    inner.unlock()
+    outer.unlock()
+
+    outer.lock()
+    inner.lock()
+    XCTAssertEqual(
+      InterruptHookEvents.shared.take(), [],
+      "the recorded edge must not pay the architecture mask on every acquisition")
+    inner.unlock()
+    outer.unlock()
+    XCTAssertEqual(installed.validator.pointee.heldDepth(context: 0), 0)
+  }
+
+  /// Hookless reinstallation is exact lifecycle behavior rather than
+  /// inheritance of stale architecture callbacks: uninstalling one validator
+  /// and installing the original form leaves cold first-edge validation
+  /// unmasked, as the composition explicitly contracted for.
+  func testHooklessReinstallationDoesNotInheritInterruptHooks() throws {
+    try XCTSkipUnless(LockOrderDebug.compiled)
+    do {
+      let first = Installed(interruptHooks: true)
+      let outer = KernelSpinLock(class: LockClass(28))
+      let inner = KernelSpinLock(class: LockClass(29))
+      outer.lock()
+      inner.lock()
+      inner.unlock()
+      outer.unlock()
+      XCTAssertEqual(InterruptHookEvents.shared.take(), ["mask:1", "restore:1"])
+      withExtendedLifetime(first) {}
+    }
+
+    let installed = Installed()
+    let outer = KernelSpinLock(class: LockClass(28))
+    let inner = KernelSpinLock(class: LockClass(29))
+    outer.lock()
+    inner.lock()
+    inner.unlock()
+    outer.unlock()
+    XCTAssertEqual(InterruptHookEvents.shared.take(), [])
+    XCTAssertTrue(installed.validator.pointee.hasEdge(outer: 28, nested: 29))
   }
 
   /// The scalable queued spinlock participates in validation exactly like

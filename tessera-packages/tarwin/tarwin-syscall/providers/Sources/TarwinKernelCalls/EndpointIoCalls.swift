@@ -170,7 +170,7 @@ public struct EndpointIoCalls<C: EndpointIoContext>: CallProvider {
       if let failure = unsafe preflightResult(words[0], 8, words[4]) { return failure }
       guard unsafe words[2] <= Self.maximumScatterEntries,
         unsafe context.spanInRange(words[1], words[2] &* spanEntry),
-        unsafe words[3] & ~3 == 0
+        unsafe words[3] & ~7 == 0
       else { return Self.error(1) }
       return unsafe Self.map(context.async(number: number, words: words))
     case TarwinCall.endpointReceive, TarwinCall.endpointReceiveMany:
@@ -187,7 +187,7 @@ public struct EndpointIoCalls<C: EndpointIoContext>: CallProvider {
       guard unsafe words[2] <= Self.maximumScatterEntries,
         unsafe context.spanInRange(words[1], words[2] &* 16),
         unsafe context.spanInRange(words[3], 32),
-        unsafe words[4] & ~3 == 0
+        unsafe words[4] & ~7 == 0
       else { return Self.error(1) }
       return unsafe Self.map(context.async(number: number, words: words))
     case TarwinCall.endpointReceiveFrom:

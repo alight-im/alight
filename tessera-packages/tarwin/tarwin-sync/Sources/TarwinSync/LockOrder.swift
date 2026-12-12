@@ -45,7 +45,9 @@ public enum LockOrderEntry: Equatable, Sendable {
 /// gate and search the graph, and there are at most `classCount * classCount`
 /// such first times in the life of an image. Entry points accept a bounded
 /// non-sleeping relaxation hint for that gate alone; the warm recorded-edge
-/// path takes no gate and never invokes it.
+/// path takes no gate and never invokes it. Interrupt entry points mask only
+/// that cold insertion gate, so validation shared by a thread and an interrupt
+/// level on one CPU cannot spin behind its interrupted victim.
 public struct LockOrderValidator: ~Copyable, @unchecked Sendable {
   private let gate = KernelSpinLock()
   private let edges: PinnedSlab<LockOrderEdge>
@@ -160,6 +162,48 @@ public struct LockOrderValidator: ~Copyable, @unchecked Sendable {
     return .entered
   }
 
+  /// Interrupt-safe form of `enter`. Validation semantics, exact cycle
+  /// evidence and the private held-stack mutation are unchanged. The caller's
+  /// architecture mask is taken only when a class pair is not yet recorded
+  /// and the first-edge insertion gate is therefore needed; the warm
+  /// recorded-edge path still takes neither the gate nor the mask. The exact
+  /// token is restored after every gate release, including a cycle refusal.
+  ///
+  /// Masking begins before ticket admission, and gate contention invokes the
+  /// bounded non-sleeping hint inside that mask. Without that ordering a thread
+  /// interrupted inside first-edge insertion could leave its interrupt spinning
+  /// on the gate the interrupted victim already holds, the same-CPU deadlock
+  /// shape closed by the other gate-protected synchronization primitives.
+  @_semantics("tarwin.context.any")
+  public borrowing func enterInterrupts(
+    context: Int, class lockClass: Int, pause: () -> Void = {},
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> LockOrderEntry {
+    guard context >= 0, context < contextCount, lockClass >= 0, lockClass < classCount else {
+      return .invalid
+    }
+    let depth = Int(depths[context])
+    guard depth < depthLimit else { return .depthExceeded }
+    let base = context &* depthLimit
+    if depth != 0 {
+      let outer = Int(stacks[base &+ depth &- 1])
+      if !known(outer, lockClass) {
+        let ticket = gate.lockInterrupts(mask: mask, pause: pause)
+        // Another context may have recorded the same edge meanwhile; the
+        // search then finds no path back and the store is idempotent.
+        if reaches(lockClass, outer) {
+          gate.unlockInterrupts(ticket, restore: restore)
+          return .cycle(held: outer, acquiring: lockClass)
+        }
+        edges[outer &* classCount &+ lockClass].known.store(1, ordering: .releasing)
+        gate.unlockInterrupts(ticket, restore: restore)
+      }
+    }
+    stacks[base &+ depth] = UInt16(truncatingIfNeeded: lockClass)
+    depths[context] = UInt16(truncatingIfNeeded: depth &+ 1)
+    return .entered
+  }
+
   /// False when `lockClass` is not the context's innermost held class.
   @_semantics("tarwin.context.any")
   public borrowing func exit(context: Int, class lockClass: Int) -> Bool {
@@ -186,6 +230,18 @@ public struct LockOrderValidator: ~Copyable, @unchecked Sendable {
     context: Int, class lockClass: Int, pause: () -> Void = {}
   ) -> LockOrderEntry {
     enter(context: context, class: lockClass, pause: pause)
+  }
+
+  /// Interrupt-safe form of `hold`. Successful ownership still participates
+  /// in validation exactly once; masking is confined to a cold first-edge
+  /// insertion gate just as in `enterInterrupts`.
+  @_semantics("tarwin.context.any")
+  public borrowing func holdInterrupts(
+    context: Int, class lockClass: Int, pause: () -> Void = {},
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> LockOrderEntry {
+    enterInterrupts(
+      context: context, class: lockClass, pause: pause, mask: mask, restore: restore)
   }
 
   /// Hold a class inside another instance of the same class when the
@@ -259,6 +315,25 @@ public struct LockOrderValidator: ~Copyable, @unchecked Sendable {
     // String runtime in a no-allocation kernel image. The panic report can
     // recover the trap site; the normative identifier is
     // `TarwinSyncDiagnostic.lockOrderCycle`.
+    preconditionFailure()
+  }
+
+  /// Interrupt-safe debug-image acquisition entry. The report and trap keep
+  /// their positions after the exact mask token has been restored, so a
+  /// fatal cycle report never runs with interrupts masked by validation.
+  @_semantics("tarwin.context.any")
+  public borrowing func enterOrPanicInterrupts(
+    context: Int, class lockClass: Int, pause: () -> Void = {},
+    mask: () -> UInt64, restore: (UInt64) -> Void,
+    report: (_ held: Int, _ acquiring: Int) -> Void = { _, _ in }
+  ) {
+    switch enterInterrupts(
+      context: context, class: lockClass, pause: pause, mask: mask, restore: restore)
+    {
+    case .entered: return
+    case .cycle(let held, let acquiring): report(held, acquiring)
+    case .depthExceeded, .invalid: break
+    }
     preconditionFailure()
   }
 }

@@ -40,6 +40,8 @@ private final class McsLockFixture: @unchecked Sendable {
   }
 }
 
+private struct ScopedBodyFailure: Error {}
+
 private final class OrderRecorder: @unchecked Sendable {
   private let gate = NSLock()
   private var values: [Int] = []
@@ -415,6 +417,209 @@ final class QueuedSpinLockTests: XCTestCase {
       .released)
     XCTAssertEqual(events, ["mask", "restore:\(token)"])
     XCTAssertEqual(releasePauses.load(ordering: .sequentiallyConsistent), 0)
+    XCTAssertEqual(fixture.lock.diagnosticTail, 0)
+  }
+
+  /// Scoped acquisition returns the body's value while keeping the ticket
+  /// inside the primitive. Ownership is visible during the body and retired
+  /// before the result is consumed; invalid admission runs no body.
+  func testScopedLockReturnsBodyValueAndRetiresExactOwnership() throws {
+    let fixture = try XCTUnwrap(McsLockFixture(count: 1))
+    var invalidBodyRuns = 0
+
+    let result: KernelMcsScopedLockResult<Int> = fixture.lock.withLock(node: 0) {
+      XCTAssertNotEqual(fixture.lock.diagnosticTail, 0)
+      return 37
+    }
+    switch consume result {
+    case .completed(let value):
+      XCTAssertEqual(value, 37)
+    case .contextBusy:
+      XCTFail("uncontended scoped acquisition was busy")
+    case .invalid:
+      XCTFail("uncontended scoped acquisition was invalid")
+    }
+    XCTAssertEqual(fixture.lock.diagnosticTail, 0)
+
+    let invalid: KernelMcsScopedLockResult<Int> = fixture.lock.withLock(node: 1) {
+      invalidBodyRuns += 1
+      return 0
+    }
+    switch consume invalid {
+    case .completed:
+      XCTFail("invalid scoped acquisition ran its body")
+    case .contextBusy:
+      XCTFail("invalid node was reported as overlapping use")
+    case .invalid:
+      break
+    }
+    XCTAssertEqual(invalidBodyRuns, 0)
+  }
+
+  /// A throwing body must not strand MCS ownership. The scoped form is the
+  /// only place the ticket exists, so its deferred release is the exact owner
+  /// edge before the error escapes.
+  func testScopedLockReleasesAcrossThrowingBody() throws {
+    let fixture = try XCTUnwrap(McsLockFixture(count: 1))
+    var bodyRuns = 0
+
+    do {
+      let result: KernelMcsScopedLockResult<Int> = try fixture.lock.withLock(node: 0) { () -> Int in
+        bodyRuns += 1
+        throw ScopedBodyFailure()
+      }
+      _ = consume result
+      XCTFail("throwing scoped body returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedBodyFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(fixture.lock.diagnosticTail, 0)
+
+    guard case .acquired(let ticket) = fixture.lock.lock(node: 0) else {
+      return XCTFail("node was not reusable after a throwing scoped body")
+    }
+    XCTAssertEqual(fixture.lock.unlock(ticket), .released)
+  }
+
+  /// Interrupt-safe scoped acquisition places the whole body inside the exact
+  /// mask token interval and restores it after ownership release. A throwing
+  /// body receives the same restoration, so no architecture token leaks with
+  /// the error path.
+  func testScopedInterruptLockBracketsBodyAndRestoresAcrossThrow() throws {
+    let fixture = try XCTUnwrap(McsLockFixture(count: 1))
+    let token = UInt64(91)
+    var events: [String] = []
+    let mask = {
+      events.append("mask")
+      return token
+    }
+    let restore: (UInt64) -> Void = { events.append("restore:\($0)") }
+
+    do {
+      let result: KernelMcsScopedLockResult<Int> = try fixture.lock.withLockInterrupts(
+        node: 0, mask: mask, restore: restore
+      ) { () -> Int in
+        events.append("body")
+        throw ScopedBodyFailure()
+      }
+      _ = consume result
+      XCTFail("throwing interrupt-scoped body returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedBodyFailure)
+    }
+    XCTAssertEqual(events, ["mask", "body", "restore:\(token)"])
+    XCTAssertEqual(fixture.lock.diagnosticTail, 0)
+  }
+
+  /// Scoped try acquisition preserves exact nonblocking refusals. A nested
+  /// attempt on the live node is `.contextBusy` without waiting, contention
+  /// runs no body, and the uncontended case returns the body's evidence after
+  /// releasing the tail.
+  func testScopedTryLockPreservesContentionAndBusyEvidence() throws {
+    let fixture = try XCTUnwrap(McsLockFixture(count: 2))
+    var bodyRuns = 0
+
+    let first = try acquire(fixture.lock.lock(node: 0))
+    let contended: KernelMcsScopedTryLockResult<Int> = fixture.lock.withTryLock(node: 1) {
+      bodyRuns += 1
+      return 0
+    }
+    switch consume contended {
+    case .completed:
+      XCTFail("occupied tail was acquired by scoped try")
+    case .contended:
+      break
+    case .contextBusy:
+      XCTFail("occupied tail was reported as overlapping node use")
+    case .invalid:
+      XCTFail("occupied tail was reported as invalid")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertEqual(fixture.lock.unlock(first), .released)
+
+    let nested: KernelMcsScopedTryLockResult<Bool> = fixture.lock.withTryLock(node: 0) {
+      let nested: KernelMcsScopedTryLockResult<Int> = fixture.lock.withTryLock(node: 0) {
+        bodyRuns += 1
+        return 1
+      }
+      switch consume nested {
+      case .completed:
+        return false
+      case .contended:
+        return false
+      case .invalid:
+        return false
+      case .contextBusy:
+        return true
+      }
+    }
+    switch consume nested {
+    case .completed(let wasBusy):
+      XCTAssertTrue(wasBusy)
+    case .contended:
+      XCTFail("outer uncontended scoped try was contended")
+    case .contextBusy:
+      XCTFail("outer uncontended scoped try was busy")
+    case .invalid:
+      XCTFail("outer uncontended scoped try was invalid")
+    }
+
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertEqual(fixture.lock.diagnosticTail, 0)
+  }
+
+  /// Interrupt-safe scoped try acquisition restores immediately for a
+  /// contention refusal, while success keeps the body and ownership release
+  /// inside the exact token interval before restoring.
+  func testScopedTryInterruptLockRestoresAcrossContentionAndSuccess() throws {
+    let fixture = try XCTUnwrap(McsLockFixture(count: 2))
+    let token = UInt64(73)
+    var events: [String] = []
+    let mask = {
+      events.append("mask")
+      return token
+    }
+    let restore: (UInt64) -> Void = { events.append("restore:\($0)") }
+
+    let first = try acquire(fixture.lock.lock(node: 0))
+    let refused: KernelMcsScopedTryLockResult<Int> = fixture.lock.withTryLockInterrupts(
+      node: 1, mask: mask, restore: restore
+    ) {
+      XCTFail("contended scoped try ran its body")
+      return 0
+    }
+    switch consume refused {
+    case .completed:
+      XCTFail("occupied tail was acquired by interrupt-scoped try")
+    case .contended:
+      break
+    case .contextBusy:
+      XCTFail("occupied tail was reported as overlapping node use")
+    case .invalid:
+      XCTFail("occupied tail was reported as invalid")
+    }
+    XCTAssertEqual(events, ["mask", "restore:\(token)"])
+    XCTAssertEqual(fixture.lock.unlock(first), .released)
+
+    events = []
+    let acquired: KernelMcsScopedTryLockResult<Int> = fixture.lock.withTryLockInterrupts(
+      node: 1, mask: mask, restore: restore
+    ) {
+      events.append("body")
+      return 5
+    }
+    switch consume acquired {
+    case .completed(let value):
+      XCTAssertEqual(value, 5)
+    case .contended:
+      XCTFail("uncontended interrupt-scoped try was contended")
+    case .contextBusy:
+      XCTFail("uncontended interrupt-scoped try was busy")
+    case .invalid:
+      XCTFail("uncontended interrupt-scoped try was invalid")
+    }
+    XCTAssertEqual(events, ["mask", "body", "restore:\(token)"])
     XCTAssertEqual(fixture.lock.diagnosticTail, 0)
   }
 

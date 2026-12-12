@@ -167,6 +167,65 @@ public func assessParentStartupEntryWire(
   return .valid
 }
 
+public enum ProcessLaunchWireIssue: Equatable, Sendable {
+  case invalidOptionsSpan(UserSpanRefusal)
+  case optionsCopyFailed
+  case options(LaunchOptionsIssue)
+  case entriesCopyFailed
+  case invalidEntries(StartupEntryWireIssue)
+  case nameCopyFailed
+  case malformedUTF8Name
+}
+
+public enum ProcessLaunchWireAssessment: Equatable, Sendable {
+  case valid(LaunchOptionsFacts)
+  case refused(ProcessLaunchWireIssue)
+}
+
+/// The complete user-memory wire edge of Process.launch after handle
+/// authority is assumed to pass. `optionsCopied` is the fixed 64-byte kernel
+/// snapshot; `entriesCopied` and `nameCopied` are immutable snapshots of the
+/// decoded variable-length spans, with nil modelling a fault-recoverable copy
+/// failure. The ordering is the provider's exact ordering for the wire facts
+/// it owns: fixed-record span, fixed-record copy, scalar options validation,
+/// startup-entry copy and tag validation, then process-name copy and UTF-8
+/// validation. Executable, job and port resolution interleaves with that
+/// order in production but is object evidence rather than wire shape.
+public func assessProcessLaunchWire(
+  optionsAddress: UInt64,
+  optionsCopied: UnsafeRawBufferPointer?,
+  entriesCopied: UnsafeRawBufferPointer?,
+  nameCopied: UnsafeRawBufferPointer?,
+  userRange: Range<UInt64>
+) -> ProcessLaunchWireAssessment {
+  if let issue = userSpanIssue(address: optionsAddress, byteCount: 64, userRange: userRange) {
+    return .refused(.invalidOptionsSpan(issue))
+  }
+  guard let optionsCopied = unsafe optionsCopied, optionsCopied.count == 64 else {
+    return .refused(.optionsCopyFailed)
+  }
+  guard let facts = unsafe LaunchOptionsFacts(wire: optionsCopied) else {
+    return .refused(.optionsCopyFailed)
+  }
+  switch assessLaunchOptions(facts, userRange: userRange) {
+  case .valid: break
+  case .refused(let issue): return .refused(.options(issue))
+  }
+  let entryBytes = Int(facts.initialCount) * 16
+  guard let entries = unsafe entriesCopied, entries.count == entryBytes else {
+    return .refused(.entriesCopyFailed)
+  }
+  switch unsafe assessParentStartupEntryWire(entries) {
+  case .valid: break
+  case .refused(let issue): return .refused(.invalidEntries(issue))
+  }
+  guard let name = unsafe nameCopied, name.count == Int(facts.nameByteCount) else {
+    return .refused(.nameCopyFailed)
+  }
+  guard unsafe utf8WireValid(name) else { return .refused(.malformedUTF8Name) }
+  return .valid(facts)
+}
+
 public enum StartupRightsInterpretation: Equatable, Sendable {
   case passAsIs
   case narrowTo(UInt32)

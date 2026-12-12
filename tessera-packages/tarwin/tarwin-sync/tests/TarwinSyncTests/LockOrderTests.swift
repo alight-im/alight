@@ -1,4 +1,5 @@
 import Dispatch
+import Foundation
 import Synchronization
 import XCTest
 
@@ -44,6 +45,22 @@ private final class Order: @unchecked Sendable {
     search.deallocate()
     depths.deallocate()
     stacks.deallocate()
+  }
+}
+
+/// Thread-safe ordering evidence for validator interrupt-mask tests. Events
+/// are grouped by the exact token a context's mask returned, so concurrent
+/// execution cannot turn one context's pause into another's evidence.
+private final class InterruptMaskEventLog: @unchecked Sendable {
+  private let lock = NSLock()
+  private var events: [(token: UInt64, event: String)] = []
+
+  func add(token: UInt64, _ event: String) {
+    lock.withLock { events.append((token: token, event: event)) }
+  }
+
+  func snapshot() -> [(token: UInt64, event: String)] {
+    lock.withLock { events }
   }
 }
 
@@ -164,6 +181,159 @@ final class LockOrderTests: XCTestCase {
     XCTAssertEqual(pauses, 0)
     XCTAssertTrue(order.exit(context: 0, class: 1))
     XCTAssertTrue(order.exit(context: 0, class: 0))
+  }
+
+  /// Interrupt-safe validation masks only the cold first-edge insertion
+  /// gate. The outermost class needs no edge, a warm class pair needs no
+  /// gate, and every cold critical section restores the exact token supplied
+  /// by the architecture mask before validation returns.
+  func testInterruptEntryMasksOnlyColdFirstEdgeInsertion() {
+    let order = Order(classes: 2, contexts: 1, depth: 2)
+    var events: [String] = []
+    var pauses = 0
+    func enter(_ lockClass: Int) -> LockOrderEntry {
+      order.validator.enterInterrupts(
+        context: 0, class: lockClass,
+        pause: { pauses += 1 },
+        mask: {
+          events.append("mask")
+          return 0x51
+        },
+        restore: { token in events.append("restore:\(token)") })
+    }
+
+    XCTAssertEqual(enter(0), .entered)
+    XCTAssertEqual(events, [])
+    XCTAssertEqual(enter(1), .entered)
+    XCTAssertEqual(events, ["mask", "restore:81"])
+    XCTAssertEqual(pauses, 0)
+    XCTAssertTrue(order.exit(context: 0, class: 1))
+    XCTAssertTrue(order.exit(context: 0, class: 0))
+
+    events.removeAll()
+    XCTAssertEqual(enter(0), .entered)
+    XCTAssertEqual(enter(1), .entered)
+    XCTAssertEqual(events, [], "the recorded-edge path must remain unmasked")
+    XCTAssertTrue(order.exit(context: 0, class: 1))
+    XCTAssertTrue(order.exit(context: 0, class: 0))
+  }
+
+  /// A cycle refusal performs the same bounded masked edge as a successful
+  /// first insertion: restoration is not skipped merely because validation
+  /// refuses the acquisition, and the refused class never joins the context's
+  /// held stack.
+  func testInterruptEntryRestoresExactTokenAcrossCycleRefusal() {
+    let order = Order(classes: 2, contexts: 2, depth: 2)
+    XCTAssertEqual(order.enter(context: 0, class: 0), .entered)
+    XCTAssertEqual(order.enter(context: 0, class: 1), .entered)
+    XCTAssertTrue(order.exit(context: 0, class: 1))
+    XCTAssertTrue(order.exit(context: 0, class: 0))
+    XCTAssertEqual(order.enter(context: 1, class: 1), .entered)
+
+    var events: [String] = []
+    let result = order.validator.enterInterrupts(
+      context: 1, class: 0,
+      mask: {
+        events.append("mask")
+        return 0x2a
+      },
+      restore: { token in events.append("restore:\(token)") })
+    XCTAssertEqual(result, .cycle(held: 1, acquiring: 0))
+    XCTAssertEqual(events, ["mask", "restore:42"])
+    XCTAssertEqual(order.heldDepth(context: 1), 1)
+    XCTAssertTrue(order.exit(context: 1, class: 1))
+  }
+
+  /// Successful interrupt-context try ownership uses the same cold-edge
+  /// masking discipline as waiting-form entry, while retaining the exact
+  /// held-class validation outcome.
+  func testInterruptHoldMasksColdEdgeAndRecordsOwnership() {
+    let order = Order(classes: 2, contexts: 1, depth: 2)
+    var masks = 0
+    var restores: [UInt64] = []
+    XCTAssertEqual(
+      order.validator.holdInterrupts(
+        context: 0, class: 0,
+        mask: {
+          masks += 1
+          return 7
+        },
+        restore: { restores.append($0) }),
+      .entered)
+    XCTAssertEqual(masks, 0)
+    XCTAssertEqual(
+      order.validator.holdInterrupts(
+        context: 0, class: 1,
+        mask: {
+          masks += 1
+          return 7
+        },
+        restore: { restores.append($0) }),
+      .entered)
+    XCTAssertEqual(masks, 1)
+    XCTAssertEqual(restores, [7])
+    XCTAssertEqual(order.heldDepth(context: 0), 2)
+    XCTAssertTrue(order.hasEdge(outer: 0, nested: 1))
+    XCTAssertTrue(order.leave(context: 0, class: 1))
+    XCTAssertTrue(order.leave(context: 0, class: 0))
+  }
+
+  /// Cold insertion contention is inside the exact masked section: a pause
+  /// emitted by a waiter occurs after that same waiter's mask token appears
+  /// and before that token is restored. The long chain makes overlap of the
+  /// two gate-critical sections deterministic enough to produce contention
+  /// while the event check itself validates ordering rather than assuming it.
+  func testInterruptInsertionContentionPausesInsideExactMask() {
+    let classes = 2048
+    let order = Order(classes: classes, contexts: 2, depth: 2)
+    for index in 0..<(classes - 1) {
+      XCTAssertEqual(order.enter(context: 0, class: index), .entered)
+      XCTAssertEqual(order.enter(context: 0, class: index + 1), .entered)
+      XCTAssertTrue(order.exit(context: 0, class: index + 1))
+      XCTAssertTrue(order.exit(context: 0, class: index))
+    }
+    XCTAssertEqual(order.enter(context: 0, class: classes - 1), .entered)
+    XCTAssertEqual(order.enter(context: 1, class: classes - 1), .entered)
+
+    let log = InterruptMaskEventLog()
+    DispatchQueue.concurrentPerform(iterations: 2) { context in
+      let token = UInt64(context + 1)
+      _ = order.validator.enterInterrupts(
+        context: context, class: 0,
+        pause: { log.add(token: token, "pause") },
+        mask: {
+          log.add(token: token, "mask")
+          return token
+        },
+        restore: { token in log.add(token: token, "restore") })
+    }
+
+    let events = log.snapshot()
+    var pauseCount = 0
+    for token in [UInt64(1), UInt64(2)] {
+      var masked = false
+      var restored = false
+      for event in events where event.token == token {
+        switch event.event {
+        case "mask":
+          XCTAssertFalse(masked)
+          masked = true
+        case "pause":
+          XCTAssertTrue(masked, "pause before the same token's mask")
+          XCTAssertFalse(restored, "pause after the same token's restore")
+          pauseCount += 1
+        case "restore":
+          XCTAssertTrue(masked)
+          restored = true
+        default:
+          XCTFail("unknown event")
+        }
+      }
+      XCTAssertEqual(masked, restored, "mask without exactly one restore for token \(token)")
+    }
+    XCTAssertGreaterThan(pauseCount, 0)
+    XCTAssertTrue(order.exit(context: 0, class: classes - 1))
+    XCTAssertTrue(order.exit(context: 1, class: classes - 1))
   }
 
   /// A first class-pair insertion is the one validation path serialized by

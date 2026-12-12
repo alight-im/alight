@@ -4,6 +4,43 @@ import TarwinSync
 import TarwinSyncHosted
 import XCTest
 
+private final class HostedOrderInterruptHooks: @unchecked Sendable {
+  static let shared = HostedOrderInterruptHooks()
+  private let lock = NSLock()
+  private var nextToken: UInt64 = 0
+  private var events: [String] = []
+
+  func mask() -> UInt64 {
+    lock.withLock {
+      nextToken += 1
+      events.append("mask:\(nextToken)")
+      return nextToken
+    }
+  }
+
+  func restore(_ token: UInt64) {
+    lock.withLock { events.append("restore:\(token)") }
+  }
+
+  func take() -> [String] {
+    lock.withLock {
+      defer {
+        events = []
+        nextToken = 0
+      }
+      return events
+    }
+  }
+}
+
+private func hostedOrderInterruptMask() -> UInt64 {
+  HostedOrderInterruptHooks.shared.mask()
+}
+
+private func hostedOrderInterruptRestore(_ token: UInt64) {
+  HostedOrderInterruptHooks.shared.restore(token)
+}
+
 private final class HostedOrderResultBox<Value>: @unchecked Sendable {
   private let lock = NSLock()
   private var stored: Value?
@@ -104,6 +141,46 @@ final class HostedLockOrderValidatorTests: XCTestCase {
     XCTAssertNil(order.currentContext())
     XCTAssertNil(order.currentBoundThread())
     XCTAssertEqual(order.boundContextCount, 0)
+  }
+
+  /// A hosted installation can carry the architecture interrupt hooks through
+  /// to process-wide classed-lock validation. The outermost acquisition and
+  /// recorded-edge reacquisition stay unmasked, cold first-edge insertion
+  /// restores the exact token, and a half-installed hook pair is refused
+  /// rather than becoming an unpaired mask or restore.
+  func testInterruptHookInstallationMasksOnlyColdValidationInsertion() throws {
+    try XCTSkipUnless(LockOrderDebug.compiled)
+    XCTAssertNil(
+      HostedLockOrderValidator(
+        classCount: 16, contextCount: 2, depthLimit: 2,
+        interruptMask: hostedOrderInterruptMask))
+    let order = try XCTUnwrap(
+      HostedLockOrderValidator(
+        classCount: 64, contextCount: 2, depthLimit: 4,
+        interruptMask: hostedOrderInterruptMask,
+        interruptRestore: hostedOrderInterruptRestore))
+    defer { order.close() }
+    _ = HostedOrderInterruptHooks.shared.take()
+
+    XCTAssertTrue(order.bindCurrentThread(91))
+    let outer = KernelSpinLock(class: LockClass(34))
+    let inner = KernelSpinLock(class: LockClass(35))
+    outer.lock()
+    XCTAssertEqual(HostedOrderInterruptHooks.shared.take(), [])
+    inner.lock()
+    XCTAssertEqual(HostedOrderInterruptHooks.shared.take(), ["mask:1", "restore:1"])
+    order.withValidator { validator in
+      XCTAssertTrue(validator.hasEdge(outer: 34, nested: 35))
+    }
+    inner.unlock()
+    outer.unlock()
+
+    outer.lock()
+    inner.lock()
+    XCTAssertEqual(HostedOrderInterruptHooks.shared.take(), [])
+    inner.unlock()
+    outer.unlock()
+    XCTAssertTrue(order.unbindCurrentThread())
   }
 
   /// Simultaneous host threads receive distinct dense contexts even though

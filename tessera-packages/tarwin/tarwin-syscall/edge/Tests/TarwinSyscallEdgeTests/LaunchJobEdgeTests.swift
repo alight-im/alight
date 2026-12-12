@@ -98,6 +98,83 @@ final class LaunchJobEdgeTests: XCTestCase {
     XCTAssertEqual(partial, .refused(.byteCountNotWholeEntries))
   }
 
+  func testProcessLaunchWireCopyOrderingAndValidation() {
+    let user: Range<UInt64> = 0x1000..<0x3000
+    func assess(
+      _ options: [UInt8], entries: [UInt8], name: [UInt8], optionsAddress: UInt64 = 0x1000
+    ) -> ProcessLaunchWireAssessment {
+      options.withUnsafeBytes { optionsRaw in
+        entries.withUnsafeBytes { entriesRaw in
+          name.withUnsafeBytes { nameRaw in
+            assessProcessLaunchWire(
+              optionsAddress: optionsAddress, optionsCopied: optionsRaw,
+              entriesCopied: entriesRaw, nameCopied: nameRaw, userRange: user)
+          }
+        }
+      }
+    }
+
+    let valid = assess(launchRecord(), entries: [], name: Array("proc".utf8))
+    guard case .valid(let facts) = valid else {
+      return XCTFail("valid launch wire refused: \(valid)")
+    }
+    XCTAssertEqual(facts.nameAddress, 0x2000)
+    XCTAssertEqual(facts.nameByteCount, 4)
+    XCTAssertEqual(facts.initialCount, 0)
+
+    XCTAssertEqual(
+      assess(launchRecord(), entries: [], name: [], optionsAddress: 0x2fc1),
+      .refused(.invalidOptionsSpan(.extendsBeyondUserEnd)))
+    let missingOptions = [UInt8]().withUnsafeBytes { empty in
+      assessProcessLaunchWire(
+        optionsAddress: 0x1000, optionsCopied: nil,
+        entriesCopied: empty, nameCopied: empty, userRange: user)
+    }
+    XCTAssertEqual(missingOptions, .refused(.optionsCopyFailed))
+    XCTAssertEqual(
+      assess(launchRecord { put64(65, into: &$0, at: 8) }, entries: [], name: []),
+      .refused(.options(.nameTooLong)))
+
+    var entry = [UInt8](repeating: 0, count: 16)
+    put32(9, into: &entry, at: 0)
+    let oneEntryOptions = launchRecord { put32(1, into: &$0, at: 32) }
+    XCTAssertEqual(
+      assess(oneEntryOptions, entries: entry, name: Array("proc".utf8)),
+      .valid(LaunchOptionsFacts(
+        nameAddress: 0x2000, nameByteCount: 4,
+        initialHandlesAddress: 0x2100, initialCount: 1)))
+    let missingEntries = oneEntryOptions.withUnsafeBytes { optionsRaw in
+      Array("proc".utf8).withUnsafeBytes { nameRaw in
+        assessProcessLaunchWire(
+          optionsAddress: 0x1000, optionsCopied: optionsRaw,
+          entriesCopied: nil, nameCopied: nameRaw, userRange: user)
+      }
+    }
+    XCTAssertEqual(missingEntries, .refused(.entriesCopyFailed))
+    put32(12, into: &entry, at: 0)
+    XCTAssertEqual(
+      assess(oneEntryOptions, entries: entry, name: [0xff, 0xff, 0xff, 0xff]),
+      .refused(.invalidEntries(.reservedTag(index: 0, tag: 12))))
+
+    put32(9, into: &entry, at: 0)
+    let missingName = oneEntryOptions.withUnsafeBytes { optionsRaw in
+      entry.withUnsafeBytes { entriesRaw in
+        assessProcessLaunchWire(
+          optionsAddress: 0x1000, optionsCopied: optionsRaw,
+          entriesCopied: entriesRaw, nameCopied: nil, userRange: user)
+      }
+    }
+    XCTAssertEqual(missingName, .refused(.nameCopyFailed))
+    XCTAssertEqual(
+      assess(oneEntryOptions, entries: entry, name: [0xff, 0xff, 0xff, 0xff]),
+      .refused(.malformedUTF8Name))
+    XCTAssertEqual(
+      assess(launchRecord { put64(0, into: &$0, at: 8) }, entries: [], name: []),
+      .valid(LaunchOptionsFacts(
+        nameAddress: 0x2000, nameByteCount: 0,
+        initialHandlesAddress: 0x2100, initialCount: 0)))
+  }
+
   func testStartupRightsZeroPassesAndNonzeroOnlyNarrows() {
     XCTAssertEqual(interpretStartupRights(0), .passAsIs)
     XCTAssertEqual(interpretStartupRights(0x11), .narrowTo(0x11))
