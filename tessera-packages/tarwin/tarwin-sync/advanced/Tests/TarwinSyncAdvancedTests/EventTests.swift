@@ -360,6 +360,124 @@ final class EventTests: XCTestCase {
     XCTAssertFalse(fixture.event.isSignaled())
   }
 
+  /// A scoped event observation runs its body only after exact signal
+  /// evidence. Timeout and invalid admission preserve refusal evidence and
+  /// never manufacture a body execution.
+  func testScopedEventWaitRunsBodyOnlyAfterSignal() throws {
+    let fixture = try XCTUnwrap(EventFixture(capacity: 2, mode: .autoReset))
+    var machine = EventMachine()
+    var bodyRuns = 0
+    var signalOnPark = true
+    machine.onParkWait = { machine, _ in
+      guard signalOnPark else { return .woken }
+      signalOnPark = false
+      XCTAssertEqual(
+        fixture.event.set { wake in machine.wakeWait(wake) },
+        .set(grants: 1, latched: false))
+      return .woken
+    }
+
+    let result: BlockingScopedEventWaitResult<Int> = fixture.event.withWaitBlocking(
+      thread: 1, context: 101, machine: &machine
+    ) {
+      bodyRuns += 1
+      XCTAssertFalse(fixture.event.isSignaled())
+      return 42
+    }
+    guard case .signaled(let value) = consume result else {
+      return XCTFail("scoped event wait did not preserve signal evidence")
+    }
+    XCTAssertEqual(value, 42)
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(machine.waitParks.count, 1)
+
+    let unsignaled = try XCTUnwrap(EventFixture(capacity: 2, mode: .autoReset))
+    machine.onParkWait = nil
+    machine.waitEnds = [.timeout]
+    let timedOut: BlockingScopedEventWaitResult<Int> = unsignaled.event.withWaitBlocking(
+      thread: 2, context: 102, deadline: 9, machine: &machine
+    ) {
+      bodyRuns += 1
+      return 0
+    }
+    guard case .timeout = consume timedOut else {
+      return XCTFail("timeout did not preserve exact scoped event refusal")
+    }
+    XCTAssertEqual(unsignaled.event.snapshot().queued, 0)
+
+    let invalid: BlockingScopedEventWaitResult<Int> = unsignaled.event.withWaitBlocking(
+      thread: 0, context: 103, machine: &machine
+    ) {
+      bodyRuns += 1
+      return 0
+    }
+    guard case .invalid = consume invalid else {
+      return XCTFail("zero-thread scoped event wait was not invalid")
+    }
+    XCTAssertEqual(bodyRuns, 1)
+  }
+
+  /// A throwing auto-reset observation body escapes after the signal was
+  /// consumed exactly once; the scope neither republishes it nor reinserts
+  /// a synthetic waiter.
+  func testScopedEventWaitThrowingBodyConsumesExactlyOnce() throws {
+    let fixture = try XCTUnwrap(
+      EventFixture(capacity: 1, mode: .autoReset, signaled: true))
+    var machine = EventMachine()
+    var bodyRuns = 0
+
+    do {
+      let throwing: BlockingScopedEventWaitResult<Int> =
+        try fixture.event.withWaitBlocking(thread: 1, context: 101, machine: &machine) { () -> Int in
+          bodyRuns += 1
+          throw ScopedEventFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped event observation returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedEventFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertTrue(machine.waitParks.isEmpty)
+    XCTAssertEqual(
+      fixture.event.snapshot(),
+      KernelEventSnapshot(signaled: false, manualReset: false, queued: 0))
+  }
+
+  /// Interrupt-safe scoped event observation masks admission but neither
+  /// the scheduler park nor the arbitrary body.
+  func testScopedEventWaitInterruptsMaskAdmissionButNotBody() throws {
+    let fixture = try XCTUnwrap(EventFixture(capacity: 1, mode: .manualReset))
+    var machine = EventMachine()
+    machine.onParkWait = { machine, _ in
+      _ = fixture.event.set { wake in machine.wakeWait(wake) }
+      return .woken
+    }
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 61
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    let result: BlockingScopedEventWaitResult<Int> =
+      fixture.event.withWaitBlockingInterrupts(
+        thread: 1, context: 101, machine: &machine, mask: mask, restore: restore
+      ) {
+        events.append("body")
+        return 8
+      }
+    guard case .signaled(let value) = consume result else {
+      return XCTFail("masked scoped event wait did not observe the signal")
+    }
+    XCTAssertEqual(value, 8)
+    XCTAssertEqual(events, ["mask", "restore:61", "body"])
+    XCTAssertEqual(machine.waitParks.count, 1)
+    XCTAssertTrue(fixture.event.isSignaled())
+  }
+
   func testBlockingSetWakesManualBatchInFifoOrder() throws {
     let waiters = 32
     let fixture = try XCTUnwrap(

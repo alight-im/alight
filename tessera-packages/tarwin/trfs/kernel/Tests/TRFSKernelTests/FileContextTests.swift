@@ -69,6 +69,25 @@ final class FileContextTests: XCTestCase {
     return done
   }
 
+  /// Submit one file-control call directly to the object boundary, beneath
+  /// the provider's synchronous wire-shape validation.
+  private func forwardControl(
+    _ c: inout Caller, _ number: UInt64, _ arguments: [UInt64], line: UInt = #line
+  ) -> Completion {
+    c.key += 1
+    let full = arguments + [c.port, c.key]
+    var outcome = FileIoOutcome.submitted
+    full.withUnsafeBufferPointer { words in
+      outcome = c.io.context.control(number: number, words: words)
+    }
+    XCTAssertEqual(outcome, .submitted, line: line)
+    guard let done = c.take() else {
+      XCTFail("a forwarded control call posted no completion", line: line)
+      return Completion(key: 0, kind: 0, error: .max, result0: 0, result1: 0)
+    }
+    return done
+  }
+
   func testOnlyTheNamespaceResourceMintsARootNode() {
     let host = CallHost()
     var c = Caller(host)
@@ -792,6 +811,40 @@ final class FileContextTests: XCTestCase {
     let directory = create(&c, root, "direct", directory: true).result0
     XCTAssertNotEqual(directory, 0)
 
+    // An unknown direct number cannot fall through into file-open's shape,
+    // and a truncated create cannot index the completion words it lacks.
+    // Neither reserves nor posts a completion.
+    var unknown = NamespaceOutcome.submitted
+    [directory, 1, c.port, c.key + 1].withUnsafeBufferPointer { words in
+      unknown = c.namespace.context.forward(number: .max, words: words)
+    }
+    XCTAssertEqual(unknown, .invalidArgument)
+    var truncated = NamespaceOutcome.submitted
+    let truncatedName = c.put("truncated", at: 2304)
+    [directory, truncatedName, 9, 0, 0, all, c.port].withUnsafeBufferPointer { words in
+      truncated = c.namespace.context.forward(number: TarwinCall.nodeCreate, words: words)
+    }
+    XCTAssertEqual(truncated, .invalidArgument)
+    XCTAssertNil(c.take())
+    XCTAssertEqual(lookup(&c, root, "direct/truncated").error, 20)
+
+    // Lookup admits RIGHTS_SAME as its one symbolic rights value; wider bits
+    // are malformed. SharedContainer.open has no symbolic spelling at all:
+    // the sentinel cannot become the container root's full rights beneath
+    // the provider.
+    XCTAssertEqual(forward(&c, TarwinCall.nodeLookup, [directory, 0, 0, 1 << 15]).error, 1)
+    let same = forward(&c, TarwinCall.nodeLookup, [directory, 0, 0, .max])
+    XCTAssertEqual(same.error, 0)
+    XCTAssertNotEqual(same.result0, 0)
+    c.host.containers["group.direct"] = .found(
+      FileRoot(volume: CallHost.volume, mount: CallHost.mount, object: 1, rights: all))
+    let containerID = c.put("group.direct", at: 2560)
+    let containerBytes = UInt64("group.direct".utf8.count)
+    XCTAssertEqual(
+      forward(&c, TarwinCall.sharedContainerOpen, [containerID, containerBytes, .max]).error, 1)
+    XCTAssertEqual(
+      forward(&c, TarwinCall.sharedContainerOpen, [containerID, containerBytes, all]).error, 0)
+
     // CreateKind is file (0) or directory (1). Create options are exclusive
     // in bit 0 and open-existing in bit 1, with their conjunction invalid.
     let kindAt = c.put("badkind", at: 256)
@@ -833,5 +886,78 @@ final class FileContextTests: XCTestCase {
     XCTAssertEqual(lookup(&c, root, "direct/moved").error, 20)
     XCTAssertEqual(c.submit(TarwinCall.nodeRename, [directory, from, 6, directory, to, 5, 1]).error, 0)
     XCTAssertEqual(lookup(&c, root, "direct/moved").error, 0)
+  }
+
+  func testMalformedFileControlsCannotSyncAllocateCloneOrLockDirectly() {
+    var c = Caller(CallHost())
+    let root = c.root()
+    let node = create(&c, root, "controlled").result0
+    let file = open(&c, node, mode: 3).result0
+    let other = open(&c, node, mode: 3).result0
+    let text = Array("control boundary".utf8)
+    XCTAssertEqual(write(&c, file, text, at: 0).error, 0)
+
+    // The control number and exact argument count are closed as well: an
+    // unknown number cannot fall through into clone's shape, and a truncated
+    // lock cannot index a missing completion word. Neither posts completion.
+    var unknown = FileIoOutcome.submitted
+    [UInt64.max, 0, 0, 0].withUnsafeBufferPointer { words in
+      unknown = c.io.context.control(number: .max, words: words)
+    }
+    XCTAssertEqual(unknown, .invalidArgument)
+    var truncated = FileIoOutcome.submitted
+    [file, 0, 100, 1, c.port].withUnsafeBufferPointer { words in
+      truncated = c.io.context.control(number: TarwinCall.fileLock, words: words)
+    }
+    XCTAssertEqual(truncated, .invalidArgument)
+    XCTAssertNil(c.take())
+
+    // SyncOptions is Data (0) or All (1). A wider direct word is malformed;
+    // it is not silently another spelling of TRFS's one publication rule.
+    XCTAssertEqual(forwardControl(&c, TarwinCall.fileSync, [file, 2]).error, 1)
+    XCTAssertEqual(forwardControl(&c, TarwinCall.fileSync, [file, 0]).error, 0)
+    XCTAssertEqual(forwardControl(&c, TarwinCall.fileSync, [file, 1]).error, 0)
+
+    // AllocateOptions occupies bits 0 and 1, and punch-hole plus zero-range
+    // is not a mode. Neither a wide bit nor their conjunction changes bytes,
+    // length or backing; the exact single modes still run.
+    XCTAssertEqual(forwardControl(&c, TarwinCall.fileAllocate, [file, 0, 1, 4]).error, 1)
+    XCTAssertEqual(forwardControl(&c, TarwinCall.fileAllocate, [file, 0, 1, 3]).error, 1)
+    XCTAssertEqual(c.call(TarwinCall.fileInfo, [file, c.address(8192)]).status, 0)
+    XCTAssertEqual(load(c, 8192, as: UInt64.self), UInt64(text.count))
+    XCTAssertEqual(read(&c, file, text.count, at: 0).1, text)
+    XCTAssertEqual(forwardControl(&c, TarwinCall.fileAllocate, [file, 0, 1, 0]).error, 0)
+    XCTAssertEqual(
+      forwardControl(&c, TarwinCall.fileAllocate, [file, UInt64(text.count), 1, 2]).error, 0)
+    XCTAssertEqual(read(&c, file, text.count, at: 0).1, text)
+
+    // File.clone's destination and source are distinct files at the wire.
+    // On native TRFS the volume primitive happens to treat a same-object
+    // clone as a no-op, so the object boundary itself must keep the malformed
+    // direct call closed rather than inheriting that implementation detail.
+    XCTAssertEqual(forwardControl(&c, TarwinCall.fileClone, [file, file]).error, 1)
+    let duplicate = c.call(TarwinCall.handleDuplicate, [file, UInt64.max]).first
+    XCTAssertNotEqual(duplicate, 0)
+    XCTAssertEqual(forwardControl(&c, TarwinCall.fileClone, [file, duplicate]).error, 1)
+    XCTAssertEqual(read(&c, file, text.count, at: 0).1, text)
+    let copy = open(&c, create(&c, root, "controlled-copy").result0, mode: 3).result0
+    XCTAssertEqual(forwardControl(&c, TarwinCall.fileClone, [copy, file]).error, 0)
+    XCTAssertEqual(read(&c, copy, text.count, at: 0).1, text)
+
+    // LockMode is Shared or Exclusive. A malformed direct mode must not fall
+    // through to the implementation's Boolean split and become a shared lock:
+    // an exclusive lock of the same range is still immediately available.
+    XCTAssertEqual(forwardControl(&c, TarwinCall.fileLock, [file, 0, 100, 2]).error, 1)
+    XCTAssertEqual(c.submit(TarwinCall.fileLock, [other, 0, 100, 1]).error, 0)
+    XCTAssertEqual(c.call(TarwinCall.fileUnlock, [other, 0, 100]).status, 0)
+
+    // The exact direct modes continue to mean exactly Shared and Exclusive.
+    XCTAssertEqual(forwardControl(&c, TarwinCall.fileLock, [file, 0, 100, 1]).error, 0)
+    c.key += 1
+    XCTAssertEqual(c.call(TarwinCall.fileLock, [other, 50, 10, 1, c.port, c.key]).status, 0)
+    XCTAssertNil(c.take(), "a valid exclusive direct lock still conflicts")
+    XCTAssertEqual(c.call(TarwinCall.fileUnlock, [file, 0, 100]).status, 0)
+    XCTAssertEqual(c.take()?.key, c.key)
+    XCTAssertEqual(c.call(TarwinCall.fileUnlock, [other, 50, 10]).status, 0)
   }
 }

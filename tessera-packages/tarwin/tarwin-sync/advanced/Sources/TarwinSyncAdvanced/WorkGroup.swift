@@ -106,6 +106,21 @@ public enum BlockingWorkGroupEnd: Equatable, Sendable {
   case invalid
 }
 
+/// Result of a scoped work-group drain observation section. `.inactive`
+/// means no work was active or the zero transition won and the body ran once
+/// after that wait completed. Every other case is the exact blocking
+/// admission evidence and means no body ran. A throwing body escapes without
+/// changing producer-owned activity or reinserting a synthetic waiter: the
+/// wait was already resolved exactly once, and compensation would reorder
+/// unrelated FIFO demand or fabricate work completion.
+public enum BlockingScopedWorkGroupWaitResult<R: ~Copyable>: ~Copyable {
+  case inactive(R)
+  case timeout
+  case cancelled
+  case full
+  case invalid
+}
+
 /// Result of a scoped work-group activity section. `.completed` means one
 /// work item was admitted, the body ran exactly once while it was active
 /// and exactly that item was completed before the result returned,
@@ -476,6 +491,60 @@ public struct KernelWorkGroup: ~Copyable {
         return cancelInterrupts(pause: pause, ticket, mask: mask, restore: restore)
           ? .cancelled : .inactive
       }
+    }
+  }
+
+  /// Complete one blocking drain wait and run `body` once only when no work
+  /// was active or the zero transition won. Timeout, cancellation,
+  /// fixed-storage exhaustion and invalid admission run no body. A throwing
+  /// body escapes without changing producer-owned activity or reinserting a
+  /// synthetic waiter: the wait was already resolved exactly once, and
+  /// compensation would reorder unrelated FIFO demand or fabricate work
+  /// completion.
+  @_semantics("tarwin.context.any")
+  public borrowing func withWaitBlocking<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    thread: UInt64,
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedWorkGroupWaitResult<R> {
+    switch waitBlocking(
+      thread: thread, context: context, pause: pause,
+      deadline: deadline, machine: &machine)
+    {
+    case .inactive: return .inactive(try body())
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withWaitBlocking`. Admission and cancellation
+  /// retain the primitive's masked edges; the scheduler park and caller body
+  /// are never architecture-masked.
+  @_semantics("tarwin.context.any")
+  public borrowing func withWaitBlockingInterrupts<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    thread: UInt64,
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedWorkGroupWaitResult<R> {
+    switch waitBlockingInterrupts(
+      thread: thread, context: context, pause: pause,
+      deadline: deadline, machine: &machine, mask: mask, restore: restore)
+    {
+    case .inactive: return .inactive(try body())
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
     }
   }
 

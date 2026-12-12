@@ -34,8 +34,10 @@ import PackageDescription
 // deferred FIFO release surrounds throwing bodies correctly, and scoped
 // wait-queue observation sections that run consumer work only after exact
 // wake evidence, including edge snapshots whose owner-side consumption is
-// already complete, requeue classification and lock-order depth/witness
-// analysis.
+// already complete, scoped permanent-completion, countdown-latch, event and
+// work-group observation sections whose consumer work runs only after exact
+// completion, open, signal or drain evidence, requeue classification and
+// lock-order depth/witness analysis.
 // The package belongs to layer 2 with tarwin-sync; lower layers must not
 // depend on it, and nothing in it depends on a higher layer.
 let package = Package(

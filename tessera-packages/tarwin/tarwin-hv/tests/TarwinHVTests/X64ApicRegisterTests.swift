@@ -315,6 +315,19 @@ func guestStartsItsOtherProcessorsWithInitThenStartup(extended: Bool) throws {
   #expect(targets(&cluster, 0x11 << 56) == [0])
   #expect(targets(&cluster, 0xff << 56) == [0, 1, 2, 3])
 
+  // A reserved destination-format encoding is neither the flat nor cluster
+  // model. It has no logical membership, including the cluster-mode
+  // all-cluster broadcast form.
+  var reserved = try machine(4)
+  for cpu in 0..<4 {
+    reserved.access(cpu: cpu) { apic in
+      _ = wp(&apic, 0xe0, 1 << 28)
+      _ = wp(&apic, 0xd0, UInt32((cpu / 2 + 1) << 4 | 1 << (cpu % 2)) << 24)
+    }
+  }
+  #expect(targets(&reserved, 0x23 << 56).isEmpty)
+  #expect(targets(&reserved, 0xff << 56).isEmpty)
+
   // x2APIC: the logical identifier is derived from the identifier.
   var wide = try #require(
     X64ApicBus(identifiers: [0, 1, 17, 18, 35], running: [true, true, true, true, true]))

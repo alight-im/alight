@@ -126,6 +126,59 @@ public enum KernelTranslationShootdownAbandonment: Equatable, Sendable {
   case abandoned(ticket: UInt64, unacknowledged: Int)
 }
 
+/// Bounded progress evidence for one active generation. Counts are captured
+/// target entries, not unique CPUs: duplicate explicit entries were signalled
+/// separately and are therefore reported separately. The scan is diagnostic
+/// evidence only; it never completes or abandons the generation.
+public struct KernelTranslationShootdownProgress: Equatable, Sendable {
+  /// Exact active ticket sampled under the coordinator scratch gate.
+  public let ticket: UInt64
+  /// Captured target entries published for this generation.
+  public let targetCount: Int
+  /// Captured entries whose mailbox no longer owes the ticket.
+  public let acknowledgedTargets: Int
+  /// Captured entries whose mailbox still requests the ticket without a
+  /// completion at least as new.
+  public let incompleteTargets: Int
+
+  @_semantics("tarwin.context.any")
+  public init(
+    ticket: UInt64, targetCount: Int,
+    acknowledgedTargets: Int, incompleteTargets: Int
+  ) {
+    self.ticket = ticket
+    self.targetCount = targetCount
+    self.acknowledgedTargets = acknowledgedTargets
+    self.incompleteTargets = incompleteTargets
+  }
+}
+
+/// Result of repairing signal delivery for an active generation.
+public enum KernelTranslationShootdownDeliveryRetry: Equatable, Sendable {
+  /// No generation remained active when the retry scanned or finished. A
+  /// concurrent completion or abandonment transition can produce this even
+  /// after signals were sent; exact-ticket mailboxes discard stale work.
+  case idle
+  /// The caller-pinned retry scratch cannot represent every CPU in the fixed
+  /// mailbox table. No signal was sent and generation state was not changed.
+  case scratchTooSmall
+  /// The retry's final scan found no incomplete captured entry and published
+  /// completion for this exact ticket.
+  case complete(UInt64)
+  /// The exact ticket remains active. `acceptedSignals` and `refusedSignals`
+  /// count delivery attempts made for entries that still owed the ticket when
+  /// copied; `remainingTargets` counts captured entries still unacknowledged
+  /// after every retry signal returned. Signal acceptance is never completion
+  /// evidence, so accepted entries normally remain counted here until their
+  /// handlers execute.
+  case pending(
+    ticket: UInt64,
+    acceptedSignals: Int,
+    refusedSignals: Int,
+    remainingTargets: Int
+  )
+}
+
 /// Result of servicing one target CPU mailbox.
 public enum KernelTranslationShootdownTargetOutcome: Equatable, Sendable {
   /// No outstanding unacknowledged invalidation request exists.
@@ -160,7 +213,13 @@ public enum KernelTranslationShootdownTargetOutcome: Equatable, Sendable {
 /// explicit-target form copies the memory manager's CPU set synchronously, so
 /// starting and polling cost the captured target count rather than unrelated
 /// processors. The predicate form evaluates residency for every CPU and is
-/// for compositions that do not already carry a set.
+/// for compositions that do not already carry a set. Progress uses the same
+/// captured-entry cost without taking the completion transition. Delivery
+/// repair copies exactly the entries that still owe the active ticket into
+/// caller-pinned scratch, signals them outside the scratch gate and reports
+/// accepted, refused and still-remaining entries; retrying a transient signal
+/// or invalidation failure never turns delivery acceptance into completion
+/// evidence.
 @safe
 public struct KernelTranslationShootdown: ~Copyable, @unchecked Sendable {
   /// Newest published generation: odd while active, even while idle. The
@@ -630,24 +689,215 @@ public struct KernelTranslationShootdown: ~Copyable, @unchecked Sendable {
     return serveTarget(on: cpu, invalidate: invalidate)
   }
 
-  /// Scan the captured target list. The caller owns the scratch gate, which
-  /// keeps this scan coherent when it outlives its generation and overlaps
-  /// capture for a later one.
+  /// Report bounded progress for the active generation, or nil while idle.
+  /// The scan is exact for one gated sample and does not take the terminal
+  /// completion transition; ownership must still poll `completion` before
+  /// reusing protected backing.
+  @_semantics("tarwin.context.any")
+  public borrowing func progress(
+    pause: () -> Void
+  ) -> KernelTranslationShootdownProgress? {
+    let ticket = state.loadSeqCst()
+    guard ticket & 1 == 1 else { return nil }
+    return withGate(pause: pause) { progressLocked() }
+  }
+
+  /// Interrupt-safe progress scan. The mask covers only the fixed scratch
+  /// scan; target acknowledgments never acquire the coordinator gate.
+  @_semantics("tarwin.context.any")
+  public borrowing func progressInterrupts<Mask: KernelInterruptMask>(
+    interruptMask: borrowing Mask
+  ) -> KernelTranslationShootdownProgress? {
+    let ticket = state.loadSeqCst()
+    guard ticket & 1 == 1 else { return nil }
+    return withGateInterrupts(mask: interruptMask) { progressLocked() }
+  }
+
+  /// Repair delivery for target entries that still owe the active ticket.
+  /// `retryScratch` is caller-pinned temporary fixed storage with at least
+  /// one initialized `Int` per CPU reference; it must not alias the
+  /// coordinator's target scratch and need only remain valid for this call.
+  /// The owed entries are copied under the coordinator gate, every signal is
+  /// sent after that gate is released, and a final gated scan either finishes
+  /// the generation or reports the exact remaining entries.
+  ///
+  /// A signal is attempted only for a copied mailbox that still requests this
+  /// exact ticket without completion when the signal is reached. Accepted
+  /// delivery means the target handler has another chance to execute its
+  /// invalidation; it is not completion evidence. Refused delivery leaves the
+  /// request unchanged and can be retried again after the composition repairs
+  /// the cause. Duplicate captured entries are repaired as entries, preserving
+  /// the generation's exact signal accounting.
+  // Invariant: the caller of this `@unsafe` function vouches that
+  // `retryScratch` is initialized, exclusive for this call and large enough;
+  // the validated count bounds every copy. Signal delivery reads only copied
+  // CPU values after the scratch gate has been released.
+  @_semantics("tarwin.context.any")
+  @unsafe public borrowing func retryDelivery(
+    into retryScratch: UnsafeMutableBufferPointer<Int>,
+    sendIpi: (Int, UInt64) -> Bool,
+    pause: () -> Void
+  ) -> KernelTranslationShootdownDeliveryRetry {
+    let cpuCount = unsafe cpus.count
+    guard retryScratch.count >= cpuCount else { return .scratchTooSmall }
+    var ticket = state.loadSeqCst()
+    guard ticket & 1 == 1 else { return .idle }
+
+    var copied = 0
+    var active = false
+    withGate(pause: pause) {
+      ticket = state.loadSeqCst()
+      guard ticket & 1 == 1 else { return }
+      copied = unsafe copyIncompleteTargetsLocked(ticket: ticket, into: retryScratch)
+      active = true
+    }
+    guard active else { return .idle }
+
+    var accepted = 0
+    var refused = 0
+    for position in 0..<copied {
+      let cpu = unsafe retryScratch[position]
+      guard unsafe cpus[cpu].state.pointee.requestedTicket() == ticket,
+        unsafe cpus[cpu].state.pointee.completedTicket() < ticket
+      else { continue }
+      if sendIpi(cpu, ticket) {
+        accepted += 1
+      } else {
+        refused += 1
+      }
+    }
+
+    return withGate(pause: pause) {
+      guard state.loadSeqCst() == ticket else { return .idle }
+      let remaining = incompleteCountLocked(ticket: ticket)
+      if remaining == 0 {
+        if finishActive(ticket) { return .complete(ticket) }
+        return .idle
+      }
+      return .pending(
+        ticket: ticket, acceptedSignals: accepted,
+        refusedSignals: refused, remainingTargets: remaining)
+    }
+  }
+
+  /// Interrupt-safe delivery repair. Scratch copies and final evidence scans
+  /// are masked exactly as in `completionInterrupts`; architecture signal
+  /// delivery runs outside both the gate and the mask because it never owns
+  /// coordinator scratch. The retry-scratch and signal-result contracts are
+  /// exactly those of `retryDelivery`.
+  // Invariant: as `retryDelivery`; masking is the architecture object's exact
+  // current-CPU token discipline.
+  @_semantics("tarwin.context.any")
+  @unsafe public borrowing func retryDeliveryInterrupts<Mask: KernelInterruptMask>(
+    into retryScratch: UnsafeMutableBufferPointer<Int>,
+    sendIpi: (Int, UInt64) -> Bool,
+    interruptMask: borrowing Mask
+  ) -> KernelTranslationShootdownDeliveryRetry {
+    let cpuCount = unsafe cpus.count
+    guard retryScratch.count >= cpuCount else { return .scratchTooSmall }
+    var ticket = state.loadSeqCst()
+    guard ticket & 1 == 1 else { return .idle }
+
+    var copied = 0
+    var active = false
+    withGateInterrupts(mask: interruptMask) {
+      ticket = state.loadSeqCst()
+      guard ticket & 1 == 1 else { return }
+      copied = unsafe copyIncompleteTargetsLocked(ticket: ticket, into: retryScratch)
+      active = true
+    }
+    guard active else { return .idle }
+
+    var accepted = 0
+    var refused = 0
+    for position in 0..<copied {
+      let cpu = unsafe retryScratch[position]
+      guard unsafe cpus[cpu].state.pointee.requestedTicket() == ticket,
+        unsafe cpus[cpu].state.pointee.completedTicket() < ticket
+      else { continue }
+      if sendIpi(cpu, ticket) {
+        accepted += 1
+      } else {
+        refused += 1
+      }
+    }
+
+    return withGateInterrupts(mask: interruptMask) {
+      guard state.loadSeqCst() == ticket else { return .idle }
+      let remaining = incompleteCountLocked(ticket: ticket)
+      if remaining == 0 {
+        if finishActive(ticket) { return .complete(ticket) }
+        return .idle
+      }
+      return .pending(
+        ticket: ticket, acceptedSignals: accepted,
+        refusedSignals: refused, remainingTargets: remaining)
+    }
+  }
+
+  /// Count captured entries still owing `ticket`. The caller owns the scratch
+  /// gate, which keeps this scan coherent when it outlives its generation and
+  /// overlaps capture for a later one.
   // Invariant: `publishedTargetCount` is bounded by the capture-time CPU
   // count and therefore by scratch count; entries were validated CPU indexes
   // before publication. Mailbox memory is pinned and atomic.
   @_semantics("tarwin.context.any")
-  private borrowing func incompleteLocked(ticket: UInt64) -> Bool {
+  private borrowing func incompleteCountLocked(ticket: UInt64) -> Int {
     let count = Int(publishedTargetCount.loadAcquire())
+    var incomplete = 0
     for position in 0..<count {
       let cpu = unsafe targetScratch[position]
       if unsafe cpus[cpu].state.pointee.requestedTicket() == ticket
         && (unsafe cpus[cpu].state.pointee.completedTicket()) < ticket
       {
-        return true
+        incomplete += 1
       }
     }
-    return false
+    return incomplete
+  }
+
+  @_semantics("tarwin.context.any")
+  private borrowing func incompleteLocked(ticket: UInt64) -> Bool {
+    incompleteCountLocked(ticket: ticket) != 0
+  }
+
+  /// Copy the CPU indexes of captured entries that still owe `ticket` into
+  /// caller-owned retry scratch. The copy is deliberately taken under the
+  /// generation scratch gate; signal delivery itself happens after the gate
+  /// is released so architecture delivery never runs inside that lock.
+  // Invariant: `retryScratch.count >= cpus.count` was validated by the
+  // caller; at most `cpus.count` captured entries exist. Scratch writes stay
+  // below `copied`, which is bounded by that captured count.
+  @_semantics("tarwin.context.any")
+  @unsafe private borrowing func copyIncompleteTargetsLocked(
+    ticket: UInt64,
+    into retryScratch: UnsafeMutableBufferPointer<Int>
+  ) -> Int {
+    let count = Int(publishedTargetCount.loadAcquire())
+    var copied = 0
+    for position in 0..<count {
+      let cpu = unsafe targetScratch[position]
+      if unsafe cpus[cpu].state.pointee.requestedTicket() == ticket
+        && (unsafe cpus[cpu].state.pointee.completedTicket()) < ticket
+      {
+        unsafe retryScratch[copied] = cpu
+        copied += 1
+      }
+    }
+    return copied
+  }
+
+  // Invariant: called only with the scratch gate held. Counts are exact for
+  // one scan and never mutate generation state.
+  @_semantics("tarwin.context.any")
+  private borrowing func progressLocked() -> KernelTranslationShootdownProgress? {
+    let ticket = state.loadSeqCst()
+    guard ticket & 1 == 1 else { return nil }
+    let targetCount = Int(publishedTargetCount.loadAcquire())
+    let incomplete = incompleteCountLocked(ticket: ticket)
+    return KernelTranslationShootdownProgress(
+      ticket: ticket, targetCount: targetCount,
+      acknowledgedTargets: targetCount - incomplete, incompleteTargets: incomplete)
   }
 
   // Invariant: called only with the scratch gate held; terminal state

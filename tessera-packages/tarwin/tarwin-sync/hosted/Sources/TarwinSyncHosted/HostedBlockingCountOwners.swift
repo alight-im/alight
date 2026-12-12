@@ -32,6 +32,34 @@ public enum HostedBlockingScopedBarrierArrivalResult<R: ~Copyable>: ~Copyable {
   case unbound
 }
 
+/// Result of a scoped current-thread countdown-latch observation section.
+/// `.open` pairs the body result with exact permanent-open evidence; the
+/// other advanced cases preserve admission evidence and run no body.
+/// `.unbound` means the calling host thread owned no machine binding and
+/// neither primitive state nor the body was touched.
+public enum HostedBlockingScopedLatchWaitResult<R: ~Copyable>: ~Copyable {
+  case open(R)
+  case timeout
+  case cancelled
+  case full
+  case invalid
+  case unbound
+}
+
+/// Result of a scoped current-thread kernel-event observation section.
+/// `.signaled` pairs the body result with exact signal evidence; the other
+/// advanced cases preserve admission evidence and run no body. `.unbound`
+/// means the calling host thread owned no machine binding and neither
+/// primitive state nor the body was touched.
+public enum HostedBlockingScopedEventWaitResult<R: ~Copyable>: ~Copyable {
+  case signaled(R)
+  case timeout
+  case cancelled
+  case full
+  case invalid
+  case unbound
+}
+
 /// Current-thread blocking forms of the hosted counting semaphore, countdown
 /// latch, event and fixed-party barrier.
 ///
@@ -170,6 +198,59 @@ extension HostedLatch {
       deadline: deadline, machine: &boundary,
       mask: mask, restore: restore)
   }
+
+  /// Complete one blocking latch wait through the calling thread's machine
+  /// binding and run `body` once only after exact permanent-open evidence.
+  /// The identity is resolved once at entry; timeout, cancellation,
+  /// capacity and invalid evidence run no body, while `.unbound` touches
+  /// neither the latch nor the body.
+  public func withWaitCurrentThreadBlocking<R: ~Copyable>(
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedLatchWaitResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try latch.withWaitBlocking(
+      thread: thread, context: context, pause: pause,
+      deadline: deadline, machine: &boundary, body)
+    {
+    case .open(let value): return .open(value)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withWaitCurrentThreadBlocking`. Primitive
+  /// admission and cancellation remain masked; the host park and caller
+  /// body remain outside the architecture mask.
+  public func withWaitCurrentThreadBlockingInterrupts<R: ~Copyable>(
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedLatchWaitResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try latch.withWaitBlockingInterrupts(
+      thread: thread, context: context, pause: pause,
+      deadline: deadline, machine: &boundary,
+      mask: mask, restore: restore, body)
+    {
+    case .open(let value): return .open(value)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
 }
 
 extension HostedEvent {
@@ -205,6 +286,59 @@ extension HostedEvent {
       thread: thread, context: context, pause: pause,
       deadline: deadline, machine: &boundary,
       mask: mask, restore: restore)
+  }
+
+  /// Complete one blocking event wait through the calling thread's machine
+  /// binding and run `body` once only after exact signal evidence. The
+  /// identity is resolved once at entry; timeout, cancellation, capacity
+  /// and invalid evidence run no body, while `.unbound` touches neither the
+  /// event nor the body.
+  public func withWaitCurrentThreadBlocking<R: ~Copyable>(
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedEventWaitResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try event.withWaitBlocking(
+      thread: thread, context: context, pause: pause,
+      deadline: deadline, machine: &boundary, body)
+    {
+    case .signaled(let value): return .signaled(value)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withWaitCurrentThreadBlocking`. Primitive
+  /// admission and cancellation remain masked; the host park and caller
+  /// body remain outside the architecture mask.
+  public func withWaitCurrentThreadBlockingInterrupts<R: ~Copyable>(
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedEventWaitResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try event.withWaitBlockingInterrupts(
+      thread: thread, context: context, pause: pause,
+      deadline: deadline, machine: &boundary,
+      mask: mask, restore: restore, body)
+    {
+    case .signaled(let value): return .signaled(value)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
   }
 }
 

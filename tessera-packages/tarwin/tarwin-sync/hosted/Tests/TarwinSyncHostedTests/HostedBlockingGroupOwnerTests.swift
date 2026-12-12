@@ -94,7 +94,17 @@ final class HostedBlockingGroupOwnerTests: XCTestCase {
     let group = try XCTUnwrap(HostedWorkGroup(capacity: 2, maximumActive: 8))
     XCTAssertEqual(group.group.add(), .added(active: 1))
     XCTAssertNil(group.waitCurrentThreadBlocking(context: 1, machine: machine))
-    // The refused wait queued nothing: the single added item still drains to
+    var unboundGroupBodyRuns = 0
+    let unboundGroup: HostedBlockingScopedWorkGroupWaitResult<Int> =
+      group.withWaitCurrentThreadBlocking(context: 1, machine: machine) {
+        unboundGroupBodyRuns += 1
+        return 1
+      }
+    guard case .unbound = consume unboundGroup else {
+      return XCTFail("unbound scoped work-group wait did not answer unbound")
+    }
+    XCTAssertEqual(unboundGroupBodyRuns, 0)
+    // The refused waits queued nothing: the single added item still drains to
     // the inactive edge with no waiter releases.
     XCTAssertEqual(group.group.done(), .inactive(releases: 0))
   }
@@ -709,6 +719,34 @@ final class HostedBlockingGroupOwnerTests: XCTestCase {
     // Once inactive, a fresh bound wait completes without parking.
     XCTAssertEqual(
       group.waitCurrentThreadBlocking(context: 11, machine: machine), .inactive)
+  }
+
+  /// The bound scoped work-group observation form parks on the exact bound
+  /// identity and runs its body only after the real zero transition drains
+  /// the active population.
+  func testWorkGroupBoundScopedObservationRunsAfterDrain() throws {
+    let group = try XCTUnwrap(HostedWorkGroup(capacity: 2, maximumActive: 8))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    XCTAssertEqual(group.group.add(), .added(active: 1))
+    let waiter = runGroupOwnerAsync {
+      XCTAssertTrue(machine.bindCurrentThread(2))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      let result: HostedBlockingScopedWorkGroupWaitResult<Int> =
+        group.withWaitCurrentThreadBlocking(context: 21, machine: machine) {
+          XCTAssertEqual(group.group.snapshot().active, 0)
+          return 76
+        }
+      guard case .inactive(let value) = consume result else { return -1 }
+      return value
+    }
+
+    XCTAssertTrue(waitForGroupOwner { machine.isParked(thread: 2) })
+    var boundary = machine
+    XCTAssertEqual(group.group.doneBlocking(machine: &boundary), .inactive(releases: 1))
+    XCTAssertEqual(finishGroupOwner(waiter), 76)
   }
 
   /// Interrupt-safe bound forms pair every mask with its exact restore

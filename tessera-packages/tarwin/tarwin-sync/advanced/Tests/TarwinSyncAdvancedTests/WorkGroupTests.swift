@@ -427,6 +427,132 @@ final class WorkGroupTests: XCTestCase {
     ])
   }
 
+  /// A scoped work-group drain observation runs its body only after exact
+  /// zero-transition evidence. Timeout and invalid admission preserve
+  /// refusal evidence and never manufacture a body execution.
+  func testScopedWorkGroupWaitRunsBodyOnlyAfterDrain() throws {
+    let fixture = try XCTUnwrap(
+      WorkGroupFixture(capacity: 2, initialActive: 1, maximumActive: 4))
+    var machine = WorkGroupMachine()
+    var bodyRuns = 0
+    var drainOnPark = true
+    machine.onParkWait = { machine, _ in
+      guard drainOnPark else { return .woken }
+      drainOnPark = false
+      XCTAssertEqual(
+        fixture.group.done(release: { wake in machine.wakeWait(wake) }),
+        .inactive(releases: 1))
+      return .woken
+    }
+
+    let result: BlockingScopedWorkGroupWaitResult<Int> = fixture.group.withWaitBlocking(
+      thread: 1, context: 101, machine: &machine
+    ) {
+      bodyRuns += 1
+      XCTAssertEqual(fixture.group.snapshot().active, 0)
+      return 42
+    }
+    guard case .inactive(let value) = consume result else {
+      return XCTFail("scoped work-group wait did not preserve drain evidence")
+    }
+    XCTAssertEqual(value, 42)
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(machine.waitParks.count, 1)
+
+    let active = try XCTUnwrap(
+      WorkGroupFixture(capacity: 2, initialActive: 1, maximumActive: 4))
+    machine.onParkWait = nil
+    machine.waitEnds = [.timeout]
+    let timedOut: BlockingScopedWorkGroupWaitResult<Int> = active.group.withWaitBlocking(
+      thread: 2, context: 102, deadline: 9, machine: &machine
+    ) {
+      bodyRuns += 1
+      return 0
+    }
+    guard case .timeout = consume timedOut else {
+      return XCTFail("timeout did not preserve exact scoped work-group refusal")
+    }
+    XCTAssertEqual(
+      active.group.snapshot(),
+      KernelWorkGroupSnapshot(maximum: 4, active: 1, queued: 0))
+
+    let invalid: BlockingScopedWorkGroupWaitResult<Int> = active.group.withWaitBlocking(
+      thread: 0, context: 103, machine: &machine
+    ) {
+      bodyRuns += 1
+      return 0
+    }
+    guard case .invalid = consume invalid else {
+      return XCTFail("zero-thread scoped work-group wait was not invalid")
+    }
+    XCTAssertEqual(bodyRuns, 1)
+  }
+
+  /// A throwing drain-observation body escapes after exactly-once wait
+  /// resolution; the scope neither fabricates activity nor reinserts a
+  /// synthetic waiter.
+  func testScopedWorkGroupWaitThrowingBodyPerformsNoCompensation() throws {
+    let fixture = try XCTUnwrap(
+      WorkGroupFixture(capacity: 1, initialActive: 1, maximumActive: 2))
+    var machine = WorkGroupMachine()
+    machine.onParkWait = { machine, _ in
+      _ = fixture.group.done(release: { wake in machine.wakeWait(wake) })
+      return .woken
+    }
+    var bodyRuns = 0
+
+    do {
+      let throwing: BlockingScopedWorkGroupWaitResult<Int> =
+        try fixture.group.withWaitBlocking(thread: 1, context: 101, machine: &machine) { () -> Int in
+          bodyRuns += 1
+          throw ScopedWorkFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped work-group observation returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedWorkFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(machine.waitParks.count, 1)
+    XCTAssertEqual(
+      fixture.group.snapshot(),
+      KernelWorkGroupSnapshot(maximum: 2, active: 0, queued: 0))
+  }
+
+  /// Interrupt-safe scoped drain observation masks admission but neither
+  /// the scheduler park nor the arbitrary body.
+  func testScopedWorkGroupWaitInterruptsMaskAdmissionButNotBody() throws {
+    let fixture = try XCTUnwrap(
+      WorkGroupFixture(capacity: 1, initialActive: 1, maximumActive: 2))
+    var machine = WorkGroupMachine()
+    machine.onParkWait = { machine, _ in
+      _ = fixture.group.done(release: { wake in machine.wakeWait(wake) })
+      return .woken
+    }
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 63
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    let result: BlockingScopedWorkGroupWaitResult<Int> =
+      fixture.group.withWaitBlockingInterrupts(
+        thread: 1, context: 101, machine: &machine, mask: mask, restore: restore
+      ) {
+        events.append("body")
+        return 8
+      }
+    guard case .inactive(let value) = consume result else {
+      return XCTFail("masked scoped work-group wait did not drain")
+    }
+    XCTAssertEqual(value, 8)
+    XCTAssertEqual(events, ["mask", "restore:63", "body"])
+    XCTAssertEqual(machine.waitParks.count, 1)
+  }
+
   func testDoneBlockingForwardsZeroReleaseAndInterruptMaskingIsExact() throws {
     let fixture = try XCTUnwrap(
       WorkGroupFixture(capacity: 1, initialActive: 1, maximumActive: 2))

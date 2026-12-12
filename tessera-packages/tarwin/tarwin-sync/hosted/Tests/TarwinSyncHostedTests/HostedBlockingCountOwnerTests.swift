@@ -71,11 +71,31 @@ final class HostedBlockingCountOwnerTests: XCTestCase {
 
     let latch = try XCTUnwrap(HostedLatch(capacity: 2, count: 1))
     XCTAssertNil(latch.waitCurrentThreadBlocking(context: 1, machine: machine))
+    var unboundLatchBodyRuns = 0
+    let unboundLatch: HostedBlockingScopedLatchWaitResult<Int> =
+      latch.withWaitCurrentThreadBlocking(context: 1, machine: machine) {
+        unboundLatchBodyRuns += 1
+        return 1
+      }
+    guard case .unbound = consume unboundLatch else {
+      return XCTFail("unbound scoped latch wait did not answer unbound")
+    }
+    XCTAssertEqual(unboundLatchBodyRuns, 0)
     XCTAssertEqual(latch.latch.snapshot().queued, 0)
     XCTAssertEqual(latch.latch.snapshot().remaining, 1)
 
     let event = try XCTUnwrap(HostedEvent(capacity: 2, mode: .autoReset))
     XCTAssertNil(event.waitCurrentThreadBlocking(context: 1, machine: machine))
+    var unboundEventBodyRuns = 0
+    let unboundEvent: HostedBlockingScopedEventWaitResult<Int> =
+      event.withWaitCurrentThreadBlocking(context: 1, machine: machine) {
+        unboundEventBodyRuns += 1
+        return 1
+      }
+    guard case .unbound = consume unboundEvent else {
+      return XCTFail("unbound scoped event wait did not answer unbound")
+    }
+    XCTAssertEqual(unboundEventBodyRuns, 0)
     XCTAssertEqual(event.event.queuedCount(), 0)
 
     let barrier = try XCTUnwrap(HostedBarrier(parties: 2))
@@ -152,6 +172,32 @@ final class HostedBlockingCountOwnerTests: XCTestCase {
       latch.waitCurrentThreadBlocking(context: 11, machine: machine), .open)
   }
 
+  /// The bound scoped latch-observation form parks on the exact bound
+  /// identity and runs its body only after the real permanent open edge.
+  func testLatchBoundScopedObservationRunsAfterOpen() throws {
+    let latch = try XCTUnwrap(HostedLatch(capacity: 2, count: 1))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    let waiter = runCountOwnerAsync {
+      XCTAssertTrue(machine.bindCurrentThread(2))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      let result: HostedBlockingScopedLatchWaitResult<Int> =
+        latch.withWaitCurrentThreadBlocking(context: 21, machine: machine) {
+          XCTAssertEqual(latch.latch.snapshot().remaining, 0)
+          return 74
+        }
+      guard case .open(let value) = consume result else { return -1 }
+      return value
+    }
+
+    XCTAssertTrue(waitForCountOwner { machine.isParked(thread: 2) })
+    var boundary = machine
+    XCTAssertEqual(latch.latch.countDownBlocking(machine: &boundary), .opened(releases: 1))
+    XCTAssertEqual(finishCountOwner(waiter), 74)
+  }
+
   /// An auto-reset event transfers one signal to exactly the oldest bound
   /// waiter; the second signal consumes no waiter and latches nothing.
   func testEventBoundWaitAndSet() throws {
@@ -175,6 +221,34 @@ final class HostedBlockingCountOwnerTests: XCTestCase {
     XCTAssertEqual(grants, 1)
     XCTAssertFalse(latched)
     XCTAssertEqual(finishCountOwner(waiter), .signaled)
+  }
+
+  /// The bound scoped event-observation form parks on the exact bound
+  /// identity and runs its body only after the real signal-transfer edge.
+  func testEventBoundScopedObservationRunsAfterSignal() throws {
+    let event = try XCTUnwrap(HostedEvent(capacity: 2, mode: .autoReset))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    let waiter = runCountOwnerAsync {
+      XCTAssertTrue(machine.bindCurrentThread(2))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      let result: HostedBlockingScopedEventWaitResult<Int> =
+        event.withWaitCurrentThreadBlocking(context: 21, machine: machine) {
+          XCTAssertFalse(event.event.isSignaled())
+          return 75
+        }
+      guard case .signaled(let value) = consume result else { return -1 }
+      return value
+    }
+
+    XCTAssertTrue(waitForCountOwner { machine.isParked(thread: 2) })
+    var boundary = machine
+    XCTAssertEqual(
+      event.event.setBlocking(machine: &boundary),
+      .set(grants: 1, latched: false))
+    XCTAssertEqual(finishCountOwner(waiter), 75)
   }
 
   /// Barrier arrivals through the bound forms park every party but the

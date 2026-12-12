@@ -14,6 +14,12 @@ private final class Replay {
   var script: [(Replay, UnsafeMutablePointer<UInt64>) -> Void] = []
   /// The event-injection control of every entry.
   var entries: [UInt64] = []
+  /// The AVIC/interrupt control word of every entry.
+  var avicControls: [UInt64] = []
+  /// The AVIC physical-table pointer/bound word of every entry.
+  var avicPhysicalControls: [UInt64] = []
+  /// Machine-memory writes in the order the composition made them.
+  var machineWrites: [(physical: UInt64, value: UInt64)] = []
   /// TLB_CONTROL exactly as VMRUN consumed it.
   var tlbControls: [UInt8] = []
   /// The exact TSC_RATIO argument the entry path was told to install before
@@ -21,6 +27,7 @@ private final class Replay {
   var tscRatios: [UInt64] = []
   var failEntry = false
   var failMachineWrites = false
+  var hostApicID: UInt32? = 9
 
   init() {
     vmcb.initializeMemory(as: UInt8.self, repeating: 0, count: 4096)
@@ -61,6 +68,8 @@ private struct Processor: SVMProcessor {
     guard !replay.failEntry else { return false }
     replay.tscRatios.append(tscRatio)
     replay.entries.append(replay.read(VMCB.eventInjection))
+    replay.avicControls.append(replay.read(VMCB.virtualInterrupt))
+    replay.avicPhysicalControls.append(replay.read(VMCB.avicPhysicalTable))
     replay.tlbControls.append(replay.read(VMCB.tlbControl, as: UInt8.self))
     replay.write(VMCB.eventInjection, UInt64(0))
     replay.tsc += 100
@@ -81,6 +90,7 @@ private struct Processor: SVMProcessor {
     }
   }
   func timestamp() -> UInt64 { replay.tsc }
+  func hostApicID() -> UInt32? { replay.hostApicID }
   func readGuest(physical: UInt64, width: Int) -> UInt64? {
     guard physical + UInt64(width) <= UInt64(replay.memory.count) else { return nil }
     var value: UInt64 = 0
@@ -94,6 +104,7 @@ private struct Processor: SVMProcessor {
     guard !replay.failMachineWrites,
       physical + UInt64(width) <= UInt64(replay.memory.count)
     else { return false }
+    replay.machineWrites.append((physical, value))
     for i in 0..<width {
       replay.memory[Int(physical) + i] = UInt8(truncatingIfNeeded: value >> UInt64(8 * i))
     }
@@ -117,7 +128,8 @@ private final class Guest {
 
   init(
     cpuCount: Int = 1, hostTscHz: UInt64? = nil, tscScaling: Bool = true,
-    dynamicASID: Bool = false, exceptions: UInt32 = 0
+    dynamicASID: Bool = false, exceptions: UInt32 = 0, avicMaxIndex: UInt32? = nil,
+    x2Avic: Bool = true
   ) throws {
     processor = Processor(replay: replay)
     bus = try #require(
@@ -138,6 +150,7 @@ private final class Guest {
       X64AvicBackingMap(
         storage: UnsafeBufferPointer(start: backingStorage, count: cpuCount)))
     var features: UInt32 = SVMControls.requiredFeatures | 1 << 5 | 1 << 10
+    if x2Avic { features |= 1 << 18 }
     if tscScaling { features |= 1 << 4 }
     for index in 0..<cpuCount {
       let base = UInt64(0x1000 * UInt64(6 * index + 1))
@@ -156,8 +169,10 @@ private final class Guest {
         cr4Allowed: 1 << 5 | 1 << 7 | 1 << 9 | 1 << 18,
         asid: dynamicASID ? 0 : UInt32(index + 1),
         tscHz: 2_000_000_000, tscOffset: 0, clockOrigin: 0, wallClock: 0,
-        avicBacking: base + 0x3000, avicLogical: base + 0x4000, avicPhysical: base + 0x5000,
-        hostTscHz: hostTscHz, dynamicASID: dynamicASID)
+        // Backing pages are per-vCPU; the logical and physical ID tables are
+        // machine-wide hardware structures shared by every vCPU.
+        avicBacking: base + 0x3000, avicLogical: 0x6000, avicPhysical: 0xc000,
+        avicMaxIndex: avicMaxIndex, hostTscHz: hostTscHz, dynamicASID: dynamicASID)
       var cpu = try #require(
         SVMGuestCpu(
           controls: controls, configuration: configuration, apicIdentifier: UInt32(index),
@@ -232,6 +247,14 @@ private final class Guest {
     var value: UInt32 = 0
     for byte in 0..<4 {
       value |= UInt32(replay.memory[Int(physical) + byte]) << UInt32(8 * byte)
+    }
+    return value
+  }
+  /// One aligned 64-bit value in machine memory.
+  func machineLoad64(_ physical: UInt64) -> UInt64 {
+    var value: UInt64 = 0
+    for byte in 0..<8 {
+      value |= UInt64(replay.memory[Int(physical) + byte]) << UInt64(8 * byte)
     }
     return value
   }
@@ -818,6 +841,164 @@ private final class Guest {
   #expect(record.reason == .hypercall && record.hypercall?.kind == .vmmcall)
 }
 
+@Test func svmInstallPublishesTheConfiguredAvicMaximumIndex() throws {
+  let dense = try Guest(cpuCount: 4)
+  #expect(
+    dense.vmcb.load(fromByteOffset: VMCB.avicPhysicalTable, as: UInt64.self)
+      == dense.cpus[0].configuration.avicPhysical | 3)
+  let sparse = try Guest(cpuCount: 4, avicMaxIndex: 0x1ff)
+  #expect(
+    sparse.vmcb.load(fromByteOffset: VMCB.avicPhysicalTable, as: UInt64.self)
+      == sparse.cpus[0].configuration.avicPhysical | 0x1ff)
+}
+
+@Test func svmRunPublishesAndDeschedulesTheAvicPhysicalEntry() throws {
+  let guest = try Guest()
+  let table = guest.cpus[0].configuration.avicPhysical
+  guest.replay.script.append { replay, _ in
+    for byte in 0..<8 {
+      replay.memory[0x1f000 + byte] = replay.memory[Int(table) + byte]
+    }
+    replay.stop(SVMExitCode.intr)
+  }
+  guard case .preempted = guest.run() else {
+    Issue.record("expected preemption")
+    return
+  }
+  let running = guest.machineLoad64(0x1f000)
+  #expect(running >> 63 == 1)
+  #expect(running >> 62 & 1 == 1)
+  #expect(running & 0xfff == 9)
+  #expect(running & 0x000f_ffff_ffff_f000 == guest.cpus[0].configuration.avicBacking)
+  #expect(guest.machineLoad64(table) == running & ~(UInt64(1) << 62))
+}
+
+@Test func svmRunPublishesLogicalMembershipAndRetiresTheOldIndex() throws {
+  let guest = try Guest()
+  let table = guest.cpus[0].configuration.avicLogical
+  #expect(
+    guest.bus.access(cpu: 0) {
+      $0.writePage(offset: 0xd0, value: 0x08 << 24)
+    } == .done)
+  guard case .preempted = guest.run() else {
+    Issue.record("expected preemption")
+    return
+  }
+  #expect(guest.machineLoad32(table + 3 * 4) == UInt32(1) << 31)
+  #expect(
+    guest.bus.access(cpu: 0) {
+      $0.writePage(offset: 0xd0, value: 0x10 << 24)
+    } == .done)
+  guard case .preempted = guest.run() else {
+    Issue.record("expected preemption")
+    return
+  }
+  #expect(guest.machineLoad32(table + 3 * 4) == 0)
+  #expect(guest.machineLoad32(table + 4 * 4) == UInt32(1) << 31)
+
+  // A reserved destination-format encoding is not cluster mode. It names no
+  // logical membership, so the occupied table entry is retired rather than
+  // left routed through the old bit.
+  #expect(
+    guest.bus.access(cpu: 0) {
+      $0.writePage(offset: 0xe0, value: 1 << 28)
+    } == .done)
+  guard case .preempted = guest.run() else {
+    Issue.record("expected preemption")
+    return
+  }
+  #expect(guest.machineLoad32(table + 4 * 4) == 0)
+}
+
+@Test func svmRunUsesX2AvicModeAndClampsThePhysicalIndexBound() throws {
+  let guest = try Guest(avicMaxIndex: 0x1ff)
+  let base: UInt64 = X64LocalApicRegisters.defaultBase | 1 << 8 | 1 << 10 | 1 << 11
+  guest.wrmsr(UInt64(X64LocalApicRegisters.baseMsr), base)
+  guard case .preempted = guest.run() else {
+    Issue.record("expected preemption")
+    return
+  }
+  #expect(guest.replay.tlbControls == [0, 1])
+  #expect(guest.replay.avicControls.count >= 2)
+  let first = try #require(guest.replay.avicControls.first)
+  let last = try #require(guest.replay.avicControls.last)
+  #expect(first >> 31 & 1 == 1)
+  #expect(first >> 30 & 1 == 0)
+  #expect(last >> 31 & 1 == 1)
+  #expect(last >> 30 & 1 == 1)
+  #expect(
+    guest.replay.avicPhysicalControls.first == guest.cpus[0].configuration.avicPhysical | 0xfe)
+  #expect(
+    guest.replay.avicPhysicalControls.last == guest.cpus[0].configuration.avicPhysical | 0x1ff)
+}
+
+@Test func svmRunDeactivatesPlainAvicInX2Mode() throws {
+  let guest = try Guest(x2Avic: false)
+  let logical = guest.cpus[0].configuration.avicLogical
+  #expect(
+    guest.bus.access(cpu: 0) {
+      $0.writePage(offset: 0xd0, value: 0x08 << 24)
+    } == .done)
+  let base: UInt64 = X64LocalApicRegisters.defaultBase | 1 << 8 | 1 << 10 | 1 << 11
+  guest.wrmsr(UInt64(X64LocalApicRegisters.baseMsr), base)
+  guest.wrmsr(0x80f, 0x1ff)
+  let backing = guest.cpus[0].configuration.avicBacking
+  // With plain AVIC the target VMCB is inactive in x2 mode, but its valid
+  // physical-table entry still lets accelerated senders commit IRR bits to
+  // the backing page. The exit boundary must import that hardware evidence
+  // into the software x2APIC rather than leaving it invisible.
+  guest.replay.script.append { replay, _ in
+    for byte in 0..<4 {
+      replay.memory[Int(backing + 0x210) + byte] = UInt8(byte == 0 ? 1 : 0)
+    }
+    replay.stop(SVMExitCode.intr)
+  }
+  guard case .preempted = guest.run() else {
+    Issue.record("the x2APIC entries did not complete")
+    return
+  }
+  let first = try #require(guest.replay.avicControls.first)
+  let last = try #require(guest.replay.avicControls.last)
+  #expect(first >> 31 & 1 == 1)
+  #expect(last >> 31 & 1 == 0)
+  #expect(last >> 30 & 1 == 0)
+  #expect(
+    guest.replay.avicPhysicalControls.last == guest.cpus[0].configuration.avicPhysical)
+  // Logical membership is xAPIC state. Plain AVIC is inactive in x2 mode,
+  // but the machine-wide table must still retire the old xAPIC membership.
+  #expect(guest.machineLoad32(logical + 3 * 4) == 0)
+  // Vector 0x20 was committed while the target VMCB was inactive. It is
+  // nonetheless deliverable software x2APIC state after the exit boundary.
+  #expect(guest.bus.apics[0].deliverable == 0x20)
+}
+
+@Test func svmRunDeactivatesAvicWhileTheApicIsHardwareDisabled() throws {
+  let guest = try Guest()
+  guest.wrmsr(
+    UInt64(X64LocalApicRegisters.baseMsr), X64LocalApicRegisters.defaultBase | 1 << 8)
+  guard case .preempted = guest.run() else {
+    Issue.record("the APIC-disable entries did not complete")
+    return
+  }
+  let first = try #require(guest.replay.avicControls.first)
+  let last = try #require(guest.replay.avicControls.last)
+  #expect(first >> 31 & 1 == 1)
+  #expect(last >> 31 & 1 == 0)
+  #expect(guest.replay.tlbControls == [0, 1])
+  #expect(
+    guest.replay.avicPhysicalControls.last == guest.cpus[0].configuration.avicPhysical)
+}
+
+@Test func svmRunFailsClosedWithoutHostApicIdentity() throws {
+  let guest = try Guest()
+  guest.replay.hostApicID = nil
+  guard case .failed = guest.run() else {
+    Issue.record("missing host APIC identity did not fail closed")
+    return
+  }
+  #expect(guest.replay.tscRatios.isEmpty)
+}
+
 @Test func svmAvicBackingPublicationWritesTheSoftwareApicImage() throws {
   let guest = try Guest()
   guest.bus.access(cpu: 0) { apic in
@@ -916,6 +1097,35 @@ private final class Guest {
   #expect(guest.machineLoad32(backing + 0xd0) == 1)
   #expect(guest.machineLoad32(backing + 0xe0) == 0xffff_ffff)
   #expect(guest.bus.apics[0].taskPriority == 0x60)
+}
+
+@Test func svmInitDoesNotResurrectBackedInterruptEvidence() throws {
+  let guest = try Guest()
+  guest.bus.access(cpu: 0) { _ = $0.writePage(offset: 0xf0, value: 0x1ff) }
+  let backing = guest.cpus[0].configuration.avicBacking
+  guest.replay.script.append { replay, _ in
+    for byte in 0..<4 {
+      replay.memory[Int(backing + 0x210) + byte] = UInt8(byte == 0 ? 1 : 0)
+    }
+    replay.stop(SVMExitCode.intr)
+  }
+  guard case .preempted = guest.run() else {
+    Issue.record("the first AVIC publication did not complete")
+    return
+  }
+  #expect(guest.bus.apics[0].deliverable == 0x20)
+  _ = guest.bus.access(cpu: 0) { $0.acknowledge() }
+  guest.cpus[0].initialize()
+  // The backing page is machine memory and is not zeroed by INIT. Its stale
+  // pre-reset bits are not evidence for the reset APIC; the next publication
+  // replaces them wholesale rather than importing vector 0x21 back to life.
+  guest.machineStore32(backing + 0x210, 2)
+  guard case .preempted = guest.run() else {
+    Issue.record("the post-INIT AVIC publication did not complete")
+    return
+  }
+  #expect(guest.bus.apics[0].deliverable == nil)
+  #expect(guest.machineLoad32(backing + 0x210) == 0)
 }
 
 @Test func svmAvicUnpublishedBackingIsNotHardwareEvidence() throws {
@@ -1068,6 +1278,31 @@ private final class Guest {
   }
   #expect(guest.effects.contains(.ipi(.interrupt(cpu: 1))))
   #expect(guest.bus.apics[1].deliverable == 0x51)
+}
+
+@Test func svmAvicLdrTrapPublishesLogicalMembershipAtTheExitBoundary() throws {
+  let guest = try Guest()
+  let logical = guest.cpus[0].configuration.avicLogical
+  // A completed LDR trap chooses flat logical bit three. The machine-wide
+  // logical table is written while the exit is handled, not deferred until
+  // the next pre-entry table publication.
+  guest.avicUnaccelerated(offset: 0xd0, write: true, backingWrites: [(0xd0, 0x08 << 24)])
+  guard case .preempted = guest.run() else {
+    Issue.record("an AVIC LDR trap was not consumed in the kernel")
+    return
+  }
+  #expect(guest.machineLoad32(logical + 3 * 4) == UInt32(1) << 31)
+  let logicalWrite = try #require(
+    guest.replay.machineWrites.firstIndex { $0.physical == logical + 3 * 4 })
+  // Publication into this vCPU's backing page happens again before the next
+  // VMRUN. The logical-table write must precede that boundary: if it were
+  // deferred into the next pre-entry table publication it would instead be
+  // after those backing writes.
+  let backing = guest.cpus[0].configuration.avicBacking
+  #expect(
+    guest.replay.machineWrites[logicalWrite...].dropFirst().contains {
+      $0.physical >= backing && $0.physical < backing + X64AvicBacking.pageBytes
+    })
 }
 
 @Test func svmAvicFaultTaskPriorityReadUsesTheSoftwareApicValue() throws {

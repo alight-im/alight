@@ -198,6 +198,21 @@ public enum BlockingScopedCompletionResult<R: ~Copyable>: ~Copyable {
   case alreadyComplete(R)
 }
 
+/// Result of a scoped permanent-completion observation section.
+/// `.complete` means completion was already visible or won the exactly-once
+/// wake race and the body ran once after that wait completed. Every other
+/// case is the exact blocking admission evidence and means no body ran. A
+/// throwing body escapes without compensating queue mutation: completion
+/// waiting has no ownership to roll back, and reinserting a synthetic waiter
+/// after its exact resolution would reorder unrelated FIFO demand.
+public enum BlockingScopedCompletionWaitResult<R: ~Copyable>: ~Copyable {
+  case complete(R)
+  case timeout
+  case cancelled
+  case full
+  case invalid
+}
+
 /// Completion of a blocking countdown-latch wait.
 public enum BlockingLatchEnd: Equatable, Sendable {
   /// The latch was already open or its permanent open edge won. This includes
@@ -211,6 +226,21 @@ public enum BlockingLatchEnd: Equatable, Sendable {
   /// Fixed waiter storage had no slot; the wait was not committed.
   case full
   /// The thread identifier was not valid for admission.
+  case invalid
+}
+
+/// Result of a scoped countdown-latch observation section. `.open` means
+/// the latch was already permanently open or its open edge won and the body
+/// ran once after that wait completed. Every other case is the exact
+/// blocking admission evidence and means no body ran. A throwing body
+/// escapes without restoring count-down events or reinserting a synthetic
+/// waiter: producers own the fan-in count, the wait was already resolved
+/// exactly once, and compensation would reorder unrelated FIFO demand.
+public enum BlockingScopedLatchWaitResult<R: ~Copyable>: ~Copyable {
+  case open(R)
+  case timeout
+  case cancelled
+  case full
   case invalid
 }
 
@@ -260,6 +290,22 @@ public enum BlockingEventEnd: Equatable, Sendable {
   /// Fixed waiter storage had no slot; the wait was not committed.
   case full
   /// The thread identifier was not valid for admission.
+  case invalid
+}
+
+/// Result of a scoped kernel-event observation section. `.signaled` means
+/// the signal was already visible or its exact transfer edge won and the
+/// body ran once after that wait completed. Every other case is the exact
+/// blocking admission evidence and means no body ran. A throwing body
+/// escapes without republishing or reinserting anything: an auto-reset
+/// signal was already consumed or transferred exactly once, a manual signal
+/// was already observed, and synthetic compensation would reorder unrelated
+/// FIFO demand or manufacture a second token.
+public enum BlockingScopedEventWaitResult<R: ~Copyable>: ~Copyable {
+  case signaled(R)
+  case timeout
+  case cancelled
+  case full
   case invalid
 }
 
@@ -2148,6 +2194,59 @@ extension KernelCompletion {
     }
   }
 
+  /// Complete one blocking completion wait and run `body` once only when
+  /// completion was already visible or its exactly-once wake race won.
+  /// Timeout, cancellation, fixed-storage exhaustion and invalid admission
+  /// run no body. A throwing body escapes without compensating queue
+  /// mutation: the wait was already resolved exactly once, and reinserting
+  /// a synthetic waiter would reorder unrelated FIFO demand.
+  @_semantics("tarwin.context.any")
+  public borrowing func withWaitBlocking<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    thread: UInt64,
+    context: UInt64,
+    deadline: UInt64 = .max,
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedCompletionWaitResult<R> {
+    switch waitBlocking(
+      pause: pause, thread: thread, context: context,
+      deadline: deadline, machine: &machine)
+    {
+    case .complete: return .complete(try body())
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withWaitBlocking`. Admission and cancellation
+  /// retain the primitive's masked edges; the scheduler park and caller body
+  /// are never architecture-masked.
+  @_semantics("tarwin.context.any")
+  public borrowing func withWaitBlockingInterrupts<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    thread: UInt64,
+    context: UInt64,
+    deadline: UInt64 = .max,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedCompletionWaitResult<R> {
+    switch waitBlockingInterrupts(
+      pause: pause, thread: thread, context: context,
+      deadline: deadline, machine: &machine, mask: mask, restore: restore)
+    {
+    case .complete: return .complete(try body())
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
   /// Complete permanently and forward every ready edge to the scheduler.
   @_semantics("tarwin.context.any")
   public borrowing func completeBlocking<M: WaitQueueBlockingMachine>(
@@ -3477,6 +3576,60 @@ extension KernelLatch {
       mask: mask, restore: restore)
   }
 
+  /// Complete one blocking latch wait and run `body` once only when the
+  /// latch was already open or its permanent open edge won. Timeout,
+  /// cancellation, fixed-storage exhaustion and invalid admission run no
+  /// body. A throwing body escapes without restoring count-down events or
+  /// reinserting a synthetic waiter: producers own the fan-in count, the
+  /// wait was already resolved exactly once, and compensation would reorder
+  /// unrelated FIFO demand.
+  @_semantics("tarwin.context.any")
+  public borrowing func withWaitBlocking<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    thread: UInt64,
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedLatchWaitResult<R> {
+    switch waitBlocking(
+      thread: thread, context: context, pause: pause,
+      deadline: deadline, machine: &machine)
+    {
+    case .open: return .open(try body())
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withWaitBlocking`. Admission and cancellation
+  /// retain the primitive's masked edges; the scheduler park and caller body
+  /// are never architecture-masked.
+  @_semantics("tarwin.context.any")
+  public borrowing func withWaitBlockingInterrupts<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    thread: UInt64,
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedLatchWaitResult<R> {
+    switch waitBlockingInterrupts(
+      thread: thread, context: context, pause: pause,
+      deadline: deadline, machine: &machine, mask: mask, restore: restore)
+    {
+    case .open: return .open(try body())
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
   /// Consume one count-down event and forward every exact waiter release to
   /// the scheduler when this event opens the latch.
   @_semantics("tarwin.context.any")
@@ -3778,6 +3931,60 @@ extension KernelEvent {
     return finishBlockingAdmissionInterrupts(
       result, deadline: deadline, machine: &machine, pause: pause,
       mask: mask, restore: restore)
+  }
+
+  /// Complete one blocking event wait and run `body` once only when a
+  /// signal was already visible or its exact transfer edge won. Timeout,
+  /// cancellation, fixed-storage exhaustion and invalid admission run no
+  /// body. A throwing body escapes without republishing or reinserting
+  /// anything: an auto-reset signal was already consumed or transferred
+  /// exactly once, a manual signal was already observed, and compensation
+  /// would reorder unrelated FIFO demand or manufacture a second token.
+  @_semantics("tarwin.context.any")
+  public borrowing func withWaitBlocking<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    thread: UInt64,
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedEventWaitResult<R> {
+    switch waitBlocking(
+      thread: thread, context: context, pause: pause,
+      deadline: deadline, machine: &machine)
+    {
+    case .signaled: return .signaled(try body())
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withWaitBlocking`. Admission and cancellation
+  /// retain the primitive's masked edges; the scheduler park and caller body
+  /// are never architecture-masked.
+  @_semantics("tarwin.context.any")
+  public borrowing func withWaitBlockingInterrupts<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    thread: UInt64,
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedEventWaitResult<R> {
+    switch waitBlockingInterrupts(
+      thread: thread, context: context, pause: pause,
+      deadline: deadline, machine: &machine, mask: mask, restore: restore)
+    {
+    case .signaled: return .signaled(try body())
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
   }
 
   /// Publish one signal and forward every exact waiter release to the

@@ -1980,6 +1980,130 @@ final class BlockingLocksTests: XCTestCase {
     XCTAssertEqual(machine.waitParks.count, 2)
   }
 
+  /// A scoped completion observation runs its body only after the exact
+  /// permanent-completion edge. Timeout and invalid admission are precise
+  /// refusal evidence and never manufacture a body execution.
+  func testScopedCompletionWaitRunsBodyOnlyAfterCompletion() throws {
+    let fixture = try XCTUnwrap(CompletionFixture())
+    var machine = BlockingMachine()
+    var bodyRuns = 0
+    var completeOnPark = true
+    machine.waitParkAction = {
+      guard completeOnPark else { return }
+      completeOnPark = false
+      XCTAssertEqual(fixture.completion.completeOnce(ready: { _ in }), .completed(grants: 1))
+    }
+
+    let result: BlockingScopedCompletionWaitResult<Int> =
+      fixture.completion.withWaitBlocking(thread: 1, context: 101, machine: &machine) {
+        bodyRuns += 1
+        XCTAssertTrue(fixture.completion.isComplete())
+        return 42
+      }
+    guard case .complete(let value) = consume result else {
+      return XCTFail("scoped completion wait did not preserve completion evidence")
+    }
+    XCTAssertEqual(value, 42)
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(machine.waitParks.count, 1)
+
+    machine.waitEnds = [.timeout]
+    let timedOut: BlockingScopedCompletionWaitResult<Int> =
+      fixture.completion.withWaitBlocking(
+        thread: 2, context: 102, deadline: 9, machine: &machine
+      ) {
+        bodyRuns += 1
+        return 0
+      }
+    guard case .complete = consume timedOut else {
+      return XCTFail("permanent completion must win over later timeout input")
+    }
+    XCTAssertEqual(bodyRuns, 2)
+
+    let incomplete = try XCTUnwrap(CompletionFixture())
+    machine.waitEnds = [.timeout]
+    let refused: BlockingScopedCompletionWaitResult<Int> =
+      incomplete.completion.withWaitBlocking(
+        thread: 3, context: 103, deadline: 9, machine: &machine
+      ) {
+        bodyRuns += 1
+        return 0
+      }
+    guard case .timeout = consume refused else {
+      return XCTFail("timeout did not preserve exact scoped refusal evidence")
+    }
+
+    let invalid: BlockingScopedCompletionWaitResult<Int> =
+      incomplete.completion.withWaitBlocking(thread: 0, context: 104, machine: &machine) {
+        bodyRuns += 1
+        return 0
+      }
+    guard case .invalid = consume invalid else {
+      return XCTFail("zero-thread scoped completion wait was not invalid")
+    }
+    XCTAssertEqual(bodyRuns, 2)
+  }
+
+  /// A throwing completion-observation body escapes after exactly-once wait
+  /// resolution; the scope synthesizes no replacement waiter or completion
+  /// state mutation.
+  func testScopedCompletionWaitThrowingBodyPerformsNoCompensation() throws {
+    let fixture = try XCTUnwrap(CompletionFixture())
+    var machine = BlockingMachine()
+    machine.waitParkAction = {
+      _ = fixture.completion.completeOnce(ready: { _ in })
+    }
+    var bodyRuns = 0
+
+    do {
+      let throwing: BlockingScopedCompletionWaitResult<Int> =
+        try fixture.completion.withWaitBlocking(thread: 1, context: 101, machine: &machine) { () -> Int in
+          bodyRuns += 1
+          throw BlockingScopedFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped completion observation returned normally")
+    } catch {
+      XCTAssertTrue(error is BlockingScopedFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(machine.waitParks.count, 1)
+    XCTAssertTrue(fixture.completion.isComplete())
+  }
+
+  /// Interrupt-safe scoped completion observation masks admission but not
+  /// the scheduler park or arbitrary body; the exact token is restored
+  /// before body execution.
+  func testScopedCompletionWaitInterruptsMaskAdmissionButNotBody() throws {
+    let fixture = try XCTUnwrap(CompletionFixture())
+    var machine = BlockingMachine()
+    machine.waitParkAction = {
+      _ = fixture.completion.completeOnce(ready: { _ in })
+    }
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 23
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    let result: BlockingScopedCompletionWaitResult<Int> =
+      fixture.completion.withWaitBlockingInterrupts(
+        thread: 1, context: 101, machine: &machine, mask: mask, restore: restore
+      ) {
+        events.append("body")
+        return 8
+      }
+    guard case .complete(let value) = consume result else {
+      return XCTFail("masked scoped completion wait did not complete")
+    }
+    XCTAssertEqual(value, 8)
+    XCTAssertEqual(events, ["mask", "restore:23", "body"])
+    XCTAssertEqual(machine.waitParks.count, 1)
+  }
+
   /// Exactly-once completion publication distinguishes the winning permanent
   /// edge from a repeat. Only the winner forwards the FIFO batch that was
   /// committed when publication became visible.

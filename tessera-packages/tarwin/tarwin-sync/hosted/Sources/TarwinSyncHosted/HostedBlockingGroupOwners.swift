@@ -40,6 +40,20 @@ public enum HostedBlockingScopedPhaserArrivalResult<R: ~Copyable>: ~Copyable {
   case unbound
 }
 
+/// Result of a scoped current-thread work-group drain observation section.
+/// `.inactive` pairs the body result with exact zero-transition evidence;
+/// the other advanced cases preserve admission evidence and run no body.
+/// `.unbound` means the calling host thread owned no machine binding and
+/// neither primitive state nor the body was touched.
+public enum HostedBlockingScopedWorkGroupWaitResult<R: ~Copyable>: ~Copyable {
+  case inactive(R)
+  case timeout
+  case cancelled
+  case full
+  case invalid
+  case unbound
+}
+
 /// Current-thread blocking forms of the hosted exactly-once cell, condition
 /// variable, phase barrier and work group.
 ///
@@ -603,5 +617,58 @@ extension HostedWorkGroup {
       thread: thread, context: context,
       pause: pause, deadline: deadline, machine: &boundary,
       mask: mask, restore: restore)
+  }
+
+  /// Complete one blocking drain wait through the calling thread's machine
+  /// binding and run `body` once only after exact zero-transition evidence.
+  /// The identity is resolved once at entry; timeout, cancellation,
+  /// capacity and invalid evidence run no body, while `.unbound` touches
+  /// neither the work group nor the body.
+  public func withWaitCurrentThreadBlocking<R: ~Copyable>(
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedWorkGroupWaitResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try group.withWaitBlocking(
+      thread: thread, context: context, pause: pause,
+      deadline: deadline, machine: &boundary, body)
+    {
+    case .inactive(let value): return .inactive(value)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withWaitCurrentThreadBlocking`. Primitive
+  /// admission and cancellation remain masked; the host park and caller
+  /// body remain outside the architecture mask.
+  public func withWaitCurrentThreadBlockingInterrupts<R: ~Copyable>(
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedWorkGroupWaitResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try group.withWaitBlockingInterrupts(
+      thread: thread, context: context, pause: pause,
+      deadline: deadline, machine: &boundary,
+      mask: mask, restore: restore, body)
+    {
+    case .inactive(let value): return .inactive(value)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
   }
 }

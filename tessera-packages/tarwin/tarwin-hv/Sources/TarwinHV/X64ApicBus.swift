@@ -169,7 +169,12 @@ public struct X64ApicBus: @unchecked Sendable {
     }
     let own = apic.logicalDestination >> 24
     let wanted = message.destination & 0xff
-    if apic.destinationFormat >> 28 == 0xf { return own & wanted != 0 }
+    let format = apic.destinationFormat >> 28
+    if format == 0xf { return own & wanted != 0 }
+    // Only the flat and cluster encodings are architectural logical-APIC
+    // models. A reserved destination-format value is not a second spelling
+    // of cluster mode; it names no logical membership at all.
+    guard format == 0 else { return false }
     if wanted == 0xff { return true }
     return own & 0xf0 == wanted & 0xf0 && own & wanted & 0x0f != 0
   }

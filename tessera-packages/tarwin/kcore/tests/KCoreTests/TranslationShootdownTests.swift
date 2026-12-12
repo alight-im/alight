@@ -609,6 +609,293 @@ private func completeTicket(_ start: KernelTranslationShootdownStart) -> UInt64?
   }
 }
 
+private func withRetryScratch<R>(
+  cpuCount: Int, _ body: (UnsafeMutableBufferPointer<Int>) -> R
+) -> R {
+  var values = [Int](repeating: 0, count: cpuCount)
+  return values.withUnsafeMutableBufferPointer { scratch in
+    body(scratch)
+  }
+}
+
+@Test func translationShootdownProgressCountsExactCapturedEntries() {
+  let fixture = ShootdownFixture(cpuCount: 3)
+  #expect(fixture.coordinator.progress(pause: {}) == nil)
+
+  let start = withTargetList([1, 2]) { targets in
+    fixture.coordinator.begin(
+      initiatingCpu: 0, targets: targets, broadcastAvailable: false,
+      broadcastInvalidate: { _ in true }, localInvalidate: { _ in true },
+      sendIpi: { _, _ in true }, pause: {})
+  }
+  guard let ticket = pendingTicket(start) else {
+    Issue.record("shootdown was not pending: \(start)")
+    return
+  }
+  #expect(
+    fixture.coordinator.progress(pause: {})
+      == KernelTranslationShootdownProgress(
+        ticket: ticket, targetCount: 2, acknowledgedTargets: 0, incompleteTargets: 2))
+
+  do {
+    let observed = fixture.coordinator.serveTarget(on: 1, invalidate: { _ in true })
+      == .acknowledged(ticket: ticket)
+    #expect(observed)
+  }
+  #expect(
+    fixture.coordinator.progress(pause: {})
+      == KernelTranslationShootdownProgress(
+        ticket: ticket, targetCount: 2, acknowledgedTargets: 1, incompleteTargets: 1))
+
+  do {
+    let observed = fixture.coordinator.serveTarget(on: 2, invalidate: { _ in true })
+      == .acknowledged(ticket: ticket)
+    #expect(observed)
+  }
+  // Progress is diagnostic only: even with no incomplete entries it does not
+  // take the terminal completion transition.
+  #expect(
+    fixture.coordinator.progress(pause: {})
+      == KernelTranslationShootdownProgress(
+        ticket: ticket, targetCount: 2, acknowledgedTargets: 2, incompleteTargets: 0))
+  do {
+    let observed = fixture.coordinator.completion(pause: {}) == .complete(ticket)
+    #expect(observed)
+  }
+  #expect(fixture.coordinator.progress(pause: {}) == nil)
+}
+
+@Test func translationShootdownRetrySignalsOnlyEntriesStillOwingTicket() {
+  let fixture = ShootdownFixture(cpuCount: 4)
+  let start = withTargetList([1, 2, 3]) { targets in
+    fixture.coordinator.begin(
+      initiatingCpu: 0, targets: targets, broadcastAvailable: false,
+      broadcastInvalidate: { _ in true }, localInvalidate: { _ in true },
+      sendIpi: { _, _ in true }, pause: {})
+  }
+  guard let ticket = pendingTicket(start) else {
+    Issue.record("shootdown was not pending: \(start)")
+    return
+  }
+  do {
+    let observed = fixture.coordinator.serveTarget(on: 1, invalidate: { _ in true })
+      == .acknowledged(ticket: ticket)
+    #expect(observed)
+  }
+
+  var signalled: [Int] = []
+  let retry = withRetryScratch(cpuCount: fixture.cpuCount) { scratch in
+    fixture.coordinator.retryDelivery(
+      into: scratch,
+      sendIpi: { cpu, signalledTicket in
+        guard signalledTicket == ticket else {
+          Issue.record("retry signalled \(signalledTicket), not \(ticket)")
+          return false
+        }
+        signalled.append(cpu)
+        return true
+      },
+      pause: {})
+  }
+  #expect(
+    retry == .pending(
+      ticket: ticket, acceptedSignals: 2, refusedSignals: 0, remainingTargets: 2))
+  #expect(signalled == [2, 3])
+
+  // A second retry before either handler executes repeats delivery for the
+  // same owed entries; acceptance alone never rewrites completion evidence.
+  signalled.removeAll()
+  let repeated = withRetryScratch(cpuCount: fixture.cpuCount) { scratch in
+    fixture.coordinator.retryDelivery(
+      into: scratch,
+      sendIpi: { cpu, _ in
+        signalled.append(cpu)
+        return true
+      },
+      pause: {})
+  }
+  #expect(
+    repeated == .pending(
+      ticket: ticket, acceptedSignals: 2, refusedSignals: 0, remainingTargets: 2))
+  #expect(signalled == [2, 3])
+
+  do {
+    let observed = fixture.coordinator.serveTarget(on: 2, invalidate: { _ in true })
+      == .acknowledged(ticket: ticket)
+    #expect(observed)
+  }
+  do {
+    let observed = fixture.coordinator.serveTarget(on: 3, invalidate: { _ in true })
+      == .acknowledged(ticket: ticket)
+    #expect(observed)
+  }
+  let completed = withRetryScratch(cpuCount: fixture.cpuCount) { scratch in
+    fixture.coordinator.retryDelivery(
+      into: scratch,
+      sendIpi: { _, _ in
+        Issue.record("completed entries were signalled again")
+        return true
+      },
+      pause: {})
+  }
+  #expect(completed == .complete(ticket))
+  do {
+    let observed = fixture.coordinator.completion(pause: {}) == .idle
+    #expect(observed)
+  }
+}
+
+@Test func translationShootdownRetryRefusalIsExactAndRepeatable() {
+  let fixture = ShootdownFixture(cpuCount: 2)
+  let start = withTargetList([1]) { targets in
+    fixture.coordinator.begin(
+      initiatingCpu: 0, targets: targets, broadcastAvailable: false,
+      broadcastInvalidate: { _ in true }, localInvalidate: { _ in true },
+      sendIpi: { _, _ in true }, pause: {})
+  }
+  guard let ticket = pendingTicket(start) else {
+    Issue.record("shootdown was not pending: \(start)")
+    return
+  }
+
+  var acceptSignal = false
+  let refused = withRetryScratch(cpuCount: fixture.cpuCount) { scratch in
+    fixture.coordinator.retryDelivery(
+      into: scratch,
+      sendIpi: { _, _ in acceptSignal },
+      pause: {})
+  }
+  #expect(
+    refused == .pending(
+      ticket: ticket, acceptedSignals: 0, refusedSignals: 1, remainingTargets: 1))
+  do {
+    let observed = fixture.coordinator.completion(pause: {}) == .pending(ticket)
+    #expect(observed)
+  }
+
+  acceptSignal = true
+  let accepted = withRetryScratch(cpuCount: fixture.cpuCount) { scratch in
+    fixture.coordinator.retryDelivery(
+      into: scratch,
+      sendIpi: { _, _ in acceptSignal },
+      pause: {})
+  }
+  #expect(
+    accepted == .pending(
+      ticket: ticket, acceptedSignals: 1, refusedSignals: 0, remainingTargets: 1))
+  do {
+    let observed = fixture.coordinator.serveTarget(on: 1, invalidate: { _ in true })
+      == .acknowledged(ticket: ticket)
+    #expect(observed)
+  }
+  do {
+    let observed = fixture.coordinator.completion(pause: {}) == .complete(ticket)
+    #expect(observed)
+  }
+}
+
+@Test func translationShootdownRetryRepairsTransientTargetInvalidationFailure() {
+  let fixture = ShootdownFixture(cpuCount: 2)
+  let start = withTargetList([1]) { targets in
+    fixture.coordinator.begin(
+      initiatingCpu: 0, targets: targets, broadcastAvailable: false,
+      broadcastInvalidate: { _ in true }, localInvalidate: { _ in true },
+      sendIpi: { _, _ in true }, pause: {})
+  }
+  guard let ticket = pendingTicket(start) else {
+    Issue.record("shootdown was not pending: \(start)")
+    return
+  }
+
+  var invalidationAttempts = 0
+  let failedService = fixture.coordinator.serveTarget(on: 1) { _ in
+    invalidationAttempts += 1
+    return false
+  }
+  #expect(failedService == .invalidationFailed(ticket: ticket))
+  #expect(
+    fixture.coordinator.progress(pause: {})
+      == KernelTranslationShootdownProgress(
+        ticket: ticket, targetCount: 1, acknowledgedTargets: 0, incompleteTargets: 1))
+
+  var repairSignals = 0
+  let retry = withRetryScratch(cpuCount: fixture.cpuCount) { scratch in
+    fixture.coordinator.retryDelivery(
+      into: scratch,
+      sendIpi: { cpu, retriedTicket in
+        guard cpu == 1, retriedTicket == ticket else {
+          Issue.record("retry signalled cpu \(cpu) ticket \(retriedTicket), not cpu 1 ticket \(ticket)")
+          return false
+        }
+        repairSignals += 1
+        return true
+      },
+      pause: {})
+  }
+  #expect(repairSignals == 1)
+  #expect(
+    retry == .pending(
+      ticket: ticket, acceptedSignals: 1, refusedSignals: 0, remainingTargets: 1))
+
+  let repairedService = fixture.coordinator.serveTarget(on: 1) { _ in
+    invalidationAttempts += 1
+    return true
+  }
+  #expect(repairedService == .acknowledged(ticket: ticket))
+  #expect(invalidationAttempts == 2)
+  do {
+    let observed = fixture.coordinator.completion(pause: {}) == .complete(ticket)
+    #expect(observed)
+  }
+}
+
+@Test func translationShootdownRetryRejectsSmallScratchWithoutChangingGeneration() {
+  let fixture = ShootdownFixture(cpuCount: 2)
+  let start = withTargetList([1]) { targets in
+    fixture.coordinator.begin(
+      initiatingCpu: 0, targets: targets, broadcastAvailable: false,
+      broadcastInvalidate: { _ in true }, localInvalidate: { _ in true },
+      sendIpi: { _, _ in true }, pause: {})
+  }
+  guard let ticket = pendingTicket(start) else {
+    Issue.record("shootdown was not pending: \(start)")
+    return
+  }
+
+  var smallScratch = [0]
+  var signalled = false
+  let retry = smallScratch.withUnsafeMutableBufferPointer { scratch in
+    fixture.coordinator.retryDelivery(
+      into: scratch,
+      sendIpi: { _, _ in
+        signalled = true
+        return true
+      },
+      pause: {})
+  }
+  #expect(retry == .scratchTooSmall)
+  #expect(!signalled)
+  do {
+    let observed = fixture.coordinator.completion(pause: {}) == .pending(ticket)
+    #expect(observed)
+  }
+  do {
+    let observed = fixture.coordinator.serveTarget(on: 1, invalidate: { _ in true })
+      == .acknowledged(ticket: ticket)
+    #expect(observed)
+  }
+  do {
+    let observed = fixture.coordinator.completion(pause: {}) == .complete(ticket)
+    #expect(observed)
+  }
+
+  let idle = withRetryScratch(cpuCount: fixture.cpuCount) { scratch in
+    fixture.coordinator.retryDelivery(
+      into: scratch, sendIpi: { _, _ in true }, pause: {})
+  }
+  #expect(idle == .idle)
+}
+
 private final class ShootdownMask: KernelInterruptMask {
   private(set) var depth = 0
   private(set) var maskCount = 0
@@ -645,6 +932,30 @@ private final class ShootdownMask: KernelInterruptMask {
     Issue.record("interrupt-safe shootdown was not pending: \(start)")
     return
   }
+  #expect(mask.depth == 0)
+  #expect(mask.maskCount == mask.restoreCount)
+  #expect(
+    fixture.coordinator.progressInterrupts(interruptMask: mask)
+      == KernelTranslationShootdownProgress(
+        ticket: ticket, targetCount: 1, acknowledgedTargets: 0, incompleteTargets: 1))
+  #expect(mask.depth == 0)
+  #expect(mask.maskCount == mask.restoreCount)
+
+  let retry = withRetryScratch(cpuCount: fixture.cpuCount) { scratch in
+    fixture.coordinator.retryDeliveryInterrupts(
+      into: scratch,
+      sendIpi: { _, retriedTicket in
+        guard retriedTicket == ticket else {
+          Issue.record("interrupt retry signalled \(retriedTicket), not \(ticket)")
+          return false
+        }
+        return true
+      },
+      interruptMask: mask)
+  }
+  #expect(
+    retry == .pending(
+      ticket: ticket, acceptedSignals: 1, refusedSignals: 0, remainingTargets: 1))
   #expect(mask.depth == 0)
   #expect(mask.maskCount == mask.restoreCount)
 

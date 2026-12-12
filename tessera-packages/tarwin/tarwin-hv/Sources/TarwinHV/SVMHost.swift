@@ -103,9 +103,16 @@ public struct SVMControls {
   public let ioMap: UInt64
   public let msrMap: UInt64
   public let avic: Bool
+  /// AMD's x2AVIC extension: hardware can use AVIC doorbell and backing-page
+  /// operation while the guest APIC is in x2APIC mode. Plain AVIC does not
+  /// imply it; an x2 guest on such a processor must run with AVIC deactivated.
+  public let x2Avic: Bool
   public let tscScaling: Bool
   public let pauseFilter: Bool
   public let vmcbClean: Bool
+  private let physicalBits: UInt64
+  private let hostSavePA: UInt64
+  private let vmcbPA: UInt64
 
   // CPUID Fn8000_000A EDX.
   static let np: UInt32 = 1 << 0
@@ -116,6 +123,7 @@ public struct SVMControls {
   static let decodeAssists: UInt32 = 1 << 7
   static let pauseFilterBit: UInt32 = 1 << 10
   static let avicBit: UInt32 = 1 << 13
+  static let x2AvicBit: UInt32 = 1 << 18
   /// §5.1's x64 profile on AMD: nested paging and AVIC. Next-RIP save, flush
   /// by ASID and decode assists are what make exits exact without the kernel
   /// re-reading guest memory; without any of them SVM is not offered (§1.4.5).
@@ -154,10 +162,14 @@ public struct SVMControls {
         [hostSavePA, vmcbPA, nestedRoot, ioMapPA, msrMapPA], [4096, 4096, 4096, 12288, 8192])
     else { return nil }
     self.asidCount = asidCount
+    self.physicalBits = physicalBits
+    self.hostSavePA = hostSavePA
+    self.vmcbPA = vmcbPA
     self.nestedRoot = nestedRoot
     ioMap = ioMapPA
     msrMap = msrMapPA
     avic = features & Self.avicBit != 0
+    x2Avic = features & Self.x2AvicBit != 0
     tscScaling = features & Self.tscRate != 0
     pauseFilter = features & Self.pauseFilterBit != 0
     vmcbClean = features & Self.cleanBits != 0
@@ -190,13 +202,32 @@ public struct SVMControls {
   /// `avicLogical` and `avicPhysical` are ignored when the CPU has no AVIC.
   public func install(
     into vmcb: UnsafeMutableRawPointer, asid: UInt32, exceptions: UInt32, tscOffset: UInt64,
-    avicBacking: UInt64, avicLogical: UInt64, avicPhysical: UInt64, avicMaxIndex: UInt8
+    avicBacking: UInt64, avicLogical: UInt64, avicPhysical: UInt64, avicMaxIndex: UInt32
   ) -> Bool {
     guard asid != 0, asid < asidCount else { return false }
     if avic {
       guard (avicBacking | avicLogical | avicPhysical) & 4095 == 0, avicBacking != 0,
-        avicLogical != 0, avicPhysical != 0
+        avicLogical != 0, avicPhysical != 0,
+        (avicBacking | avicLogical | avicPhysical) >> physicalBits == 0,
+        avicMaxIndex <= X64AvicTables.onePageMaximumPhysicalIndex
       else { return false }
+      // AVIC pages are pinned machine memory in the same physical address
+      // space as the host-save/control pages and permission maps. Alignment
+      // alone does not make them private: an overlapping table would let
+      // backing-page publication overwrite a doorbell table or let hardware
+      // consume a permission map as APIC identifiers.
+      let base: InlineArray<8, UInt64> = [
+        hostSavePA, vmcbPA, nestedRoot, ioMap, msrMap,
+        avicBacking, avicLogical, avicPhysical,
+      ]
+      let size: InlineArray<8, UInt64> = [
+        4096, 4096, 4096, 12_288, 8192, 4096, 4096, 4096,
+      ]
+      for i in 0..<8 {
+        for j in (i + 1)..<8 where overlapsGuest(base[i], size[i], base[j], size[j]) {
+          return false
+        }
+      }
     }
     func put<T: FixedWidthInteger>(_ offset: Int, _ value: T) {
       vmcb.storeBytes(of: value, toByteOffset: offset, as: T.self)
@@ -343,12 +374,16 @@ public struct X64TscScaling: Equatable {
   }
 }
 
-/// AVIC physical APIC ID table entry (one per guest APIC ID).
+/// AVIC physical APIC ID table entry (one per guest APIC ID). The host
+/// physical APIC identifier field is twelve bits in both xAPIC and x2AVIC
+/// operation; the guest mode bounds the table index a guest processor may
+/// occupy, never the width of the host-processor identifier the doorbell
+/// needs.
 public struct SVMAvicPhysicalEntry: Equatable {
   public let raw: UInt64
-  public init?(backingPage: UInt64, hostApicID: UInt32, running: Bool, x2: Bool) {
+  public init?(backingPage: UInt64, hostApicID: UInt32, running: Bool) {
     guard backingPage & 4095 == 0, backingPage >> 52 == 0, backingPage != 0,
-      hostApicID <= (x2 ? 0xfff : 0xff)
+      hostApicID <= 0xfff
     else { return nil }
     raw = UInt64(1) << 63 | (running ? UInt64(1) << 62 : 0) | backingPage | UInt64(hostApicID)
   }

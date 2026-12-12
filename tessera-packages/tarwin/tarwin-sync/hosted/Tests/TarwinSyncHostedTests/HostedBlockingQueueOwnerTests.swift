@@ -90,6 +90,17 @@ final class HostedBlockingQueueOwnerTests: XCTestCase {
 
     let completion = try XCTUnwrap(HostedCompletion(capacity: 2))
     XCTAssertNil(completion.waitCurrentThreadBlocking(context: 1, machine: machine))
+    var unboundCompletionBodyRuns = 0
+    let unboundCompletion: HostedBlockingScopedCompletionWaitResult<Int> =
+      completion.withWaitCurrentThreadBlocking(context: 1, machine: machine) {
+        unboundCompletionBodyRuns += 1
+        return 1
+      }
+    guard case .unbound = consume unboundCompletion else {
+      return XCTFail("unbound scoped completion wait did not answer unbound")
+    }
+    XCTAssertEqual(unboundCompletionBodyRuns, 0)
+    XCTAssertFalse(completion.completion.isComplete())
 
     let edgeQueue = try XCTUnwrap(HostedEdgeWaitQueue(capacity: 2))
     XCTAssertNil(
@@ -142,6 +153,33 @@ final class HostedBlockingQueueOwnerTests: XCTestCase {
 
     XCTAssertEqual(
       completion.waitCurrentThreadBlocking(context: 11, machine: machine), .complete)
+  }
+
+  /// The bound scoped completion-observation form resolves the waiter
+  /// identity once, parks on that exact identity and runs its body only
+  /// after the real permanent-completion edge completes the wait.
+  func testCompletionBoundScopedObservationRunsAfterComplete() throws {
+    let completion = try XCTUnwrap(HostedCompletion(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    let waiter = runQueueOwnerAsync {
+      XCTAssertTrue(machine.bindCurrentThread(2))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      let result: HostedBlockingScopedCompletionWaitResult<Int> =
+        completion.withWaitCurrentThreadBlocking(context: 21, machine: machine) {
+          XCTAssertTrue(completion.completion.isComplete())
+          return 73
+        }
+      guard case .complete(let value) = consume result else { return -1 }
+      return value
+    }
+
+    XCTAssertTrue(waitForQueueOwner { machine.isParked(thread: 2) })
+    var boundary = machine
+    XCTAssertEqual(completion.completion.completeBlocking(machine: &boundary), 1)
+    XCTAssertEqual(finishQueueOwner(waiter), 73)
   }
 
   /// An exclusion predicate already satisfied at insertion answers excluded

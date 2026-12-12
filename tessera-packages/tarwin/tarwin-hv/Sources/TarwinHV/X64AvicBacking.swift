@@ -216,71 +216,172 @@ public enum X64AvicBacking {
 }
 
 
-/// AVIC logical and physical APIC ID table composition. Both tables are one
-/// pinned 4 KiB machine page each, shared by the whole machine: the physical
-/// table carries one `SVMAvicPhysicalEntry` per guest physical APIC ID, the
-/// logical table the logical identifier hardware matches multicast and
-/// broadcast IPI destinations against. Every transfer is one exactly-eight-
-/// byte aligned store or load: a partial transfer is machine-memory
-/// corruption, never publication, because hardware can consume a half-written
-/// entry only as a doorbell sent to the wrong processor or a multicast lost
-/// entirely. Publication never allocates and never scans: the caller names
-/// the exact index, which is the vCPU's physical APIC identifier, bounded by
-/// the architectural table capacity.
+/// AVIC logical and physical APIC ID table composition. The logical table is
+/// one pinned 4 KiB machine page of 32-bit entries and the physical table one
+/// pinned 4 KiB machine page of 64-bit entries. Hardware uses the logical
+/// table only for xAPIC logical destinations: the entry index is the logical
+/// bit position, and the entry carries the guest physical APIC identifier of
+/// the processor claiming that bit. The physical table is indexed by guest
+/// physical APIC identifier and carries the backing page plus the host APIC
+/// identifier of the processor the vCPU is running on. Every transfer is one
+/// exactly-aligned store or load of the architecture's entry width: a partial
+/// transfer is machine-memory corruption, never publication, because hardware
+/// can consume a half-written entry only as a doorbell sent to the wrong
+/// processor or a multicast lost entirely. Publication never allocates; the
+/// caller names the exact table index.
 public enum X64AvicTables {
-  /// Bytes of one pinned table page and of one entry in it.
+  /// Bytes of one pinned table page.
   public static let tableBytes: UInt64 = 4096
-  public static let entryBytes: UInt64 = 8
-  /// Architectural entries per table page; the index of a valid entry is
-  /// strictly below this count and is what `avicMaxIndex` bounds lookups by.
-  public static let entryCapacity: UInt32 = 512
+  public static let logicalEntryBytes: UInt64 = 4
+  public static let physicalEntryBytes: UInt64 = 8
+  /// Entries of each encoding that fit the pinned page this composition uses.
+  public static let logicalEntryCapacity: UInt32 = 1024
+  public static let physicalEntryCapacity: UInt32 = 512
+  /// The largest physical-table index representable in the one-page table.
+  /// x2AVIC-extended machines can architecturally address a larger multi-page
+  /// table; this composition does not admit that form.
+  public static let onePageMaximumPhysicalIndex: UInt32 = physicalEntryCapacity - 1
 
-  /// Compose one logical-table entry. In the xAPIC encoding bit 8 is the
-  /// valid bit and bits 0...7 are the logical APIC identifier exactly as the
-  /// software APIC's logical destination register carries it in flat or
-  /// cluster mode; hardware matches a multicast's logical destination
-  /// against these bytes. A logical identifier wider than the xAPIC encoding
-  /// is not representable in this width and is refused rather than
-  /// truncated: a truncated identifier would deliver one guest's interrupts
-  /// to another. Reserved bits above bit 8 are never set: hardware treats
-  /// nonzero reserved table bytes as a malformed VM configuration.
-  public static func logicalEntry(logicalApicID: UInt32, valid: Bool) -> UInt64? {
-    guard logicalApicID <= 0xff else { return nil }
-    return UInt64(logicalApicID) | (valid ? UInt64(1) << 8 : 0)
+  /// Compose one logical-table entry. Bits 7...0 are the guest physical APIC
+  /// identifier claiming the logical bit the entry's index encodes, and bit
+  /// 31 is the valid bit. The logical identifier itself is not stored in the
+  /// entry: hardware derives it from the index. Reserved bits 8...30 are
+  /// never set; hardware treats nonzero reserved table bytes as malformed
+  /// virtual-machine state.
+  public static func logicalEntry(guestPhysicalApicID: UInt32, valid: Bool) -> UInt32? {
+    guard guestPhysicalApicID <= 0xff else { return nil }
+    return guestPhysicalApicID | (valid ? UInt32(1) << 31 : 0)
   }
 
-  /// The logical identifier an entry carries, or nil when the entry is not
-  /// exactly one encodable logical-table entry: bytes above the encoding's
-  /// width, or a valid bit lying about a zeroed entry, are machine-memory
-  /// corruption evidence rather than routing input.
-  public static func logicalIdentifier(entry: UInt64) -> (id: UInt32, valid: Bool)? {
-    guard entry & ~UInt64(0x1ff) == 0 else { return nil }
-    return (UInt32(truncatingIfNeeded: entry & 0xff), entry & (1 << 8) != 0)
+  /// The guest physical target a logical-table entry carries, or nil when
+  /// reserved bytes are nonzero. An all-zero entry is the exact invalid
+  /// encoding, not corruption.
+  public static func logicalTarget(entry: UInt32) -> (id: UInt32, valid: Bool)? {
+    guard entry & ~UInt32(0x8000_00ff) == 0 else { return nil }
+    return (entry & 0xff, entry & (1 << 31) != 0)
   }
 
-  /// Publish one exactly-eight-byte table entry at `index` in the pinned
-  /// table page `table`. The store covers the whole entry in one machine-
-  /// memory transfer; false means no part of the entry is known to be
-  /// published and the caller does not enter the guest on that evidence.
-  public static func publishEntry(
+  /// The logical-table index an xAPIC logical destination register values
+  /// names, or nil when the register cannot name exactly one logical bit.
+  /// `ldr` is the architectural register, whose logical identifier is its
+  /// top byte. In flat mode the identifier must be one nonzero power of two.
+  /// In cluster mode bits 7...4 are the cluster and bits 3...0 one member
+  /// bit; cluster fifteen is the broadcast cluster rather than an individual
+  /// table entry. The index is bit position in flat mode and
+  /// cluster × 4 + bit position in cluster mode, the order hardware uses when
+  /// it translates a logical destination into the table entry carrying the
+  /// guest physical target.
+  public static func logicalIndex(ldr: UInt32, flat: Bool) -> UInt32? {
+    guard ldr & 0x00ff_ffff == 0 else { return nil }
+    let logical = ldr >> 24
+    if flat {
+      guard logical != 0, logical & (logical - 1) == 0 else { return nil }
+      return UInt32(logical.trailingZeroBitCount)
+    }
+    let cluster = logical >> 4
+    let member = logical & 0x0f
+    guard cluster < 0x0f, member != 0, member & (member - 1) == 0
+    else { return nil }
+    return cluster * 4 + UInt32(member.trailingZeroBitCount)
+  }
+
+  /// The logical-table index selected by an architectural xAPIC destination
+  /// format register. Only the defined flat (`0xf`) and cluster (`0x0`)
+  /// models produce membership; every reserved format produces none rather
+  /// than being aliased to cluster routing.
+  public static func logicalIndex(ldr: UInt32, destinationFormat: UInt32) -> UInt32? {
+    switch destinationFormat >> 28 {
+    case 0xf: return logicalIndex(ldr: ldr, flat: true)
+    case 0: return logicalIndex(ldr: ldr, flat: false)
+    default: return nil
+    }
+  }
+
+  /// Publish one exactly-four-byte logical-table entry. False means no part
+  /// of the entry is known to be published and the caller does not enter the
+  /// guest on that evidence.
+  public static func publishLogicalEntry(
+    table: UInt64, index: UInt32, entry: UInt32,
+    _ write: (UInt64, Int, UInt64) -> Bool
+  ) -> Bool {
+    guard table != 0, table & 4095 == 0, index < logicalEntryCapacity
+    else { return false }
+    return write(table + UInt64(index) * logicalEntryBytes, 4, UInt64(entry))
+  }
+
+  /// Read back one exactly-four-byte logical-table entry. A load that cannot
+  /// be exactly satisfied, or an index outside the table, is backing evidence
+  /// corruption and fails closed as nil.
+  public static func logicalEntry(
+    table: UInt64, index: UInt32,
+    _ read: (UInt64, Int) -> UInt64?
+  ) -> UInt32? {
+    guard table != 0, table & 4095 == 0, index < logicalEntryCapacity,
+      let value = read(table + UInt64(index) * logicalEntryBytes, 4), value >> 32 == 0
+    else { return nil }
+    return UInt32(value)
+  }
+
+  /// Publish one xAPIC logical membership. `ldr` and `flat` are the exact
+  /// software-APIC register evidence; `guestPhysicalApicID` is the physical
+  /// identifier hardware must look up in the physical table when the logical
+  /// bit matches. An unencodable logical destination publishes nothing: it
+  /// is a guest configuration that matches no logical bit, never a reason to
+  /// truncate the identifier into another processor's membership.
+  public static func publishLogical(
+    table: UInt64, ldr: UInt32, flat: Bool, guestPhysicalApicID: UInt32, valid: Bool,
+    _ write: (UInt64, Int, UInt64) -> Bool
+  ) -> Bool {
+    guard let index = logicalIndex(ldr: ldr, flat: flat),
+      let composed = logicalEntry(guestPhysicalApicID: guestPhysicalApicID, valid: valid)
+    else { return false }
+    return publishLogicalEntry(table: table, index: index, entry: composed, write)
+  }
+
+  /// Publish membership under an architectural destination-format register.
+  /// A reserved format is the no-membership encoding and publishes nothing.
+  public static func publishLogical(
+    table: UInt64, ldr: UInt32, destinationFormat: UInt32, guestPhysicalApicID: UInt32,
+    valid: Bool, _ write: (UInt64, Int, UInt64) -> Bool
+  ) -> Bool {
+    guard let index = logicalIndex(ldr: ldr, destinationFormat: destinationFormat),
+      let composed = logicalEntry(guestPhysicalApicID: guestPhysicalApicID, valid: valid)
+    else { return false }
+    return publishLogicalEntry(table: table, index: index, entry: composed, write)
+  }
+
+  /// Clear one logical-table entry to the all-zero invalid encoding. Teardown
+  /// uses the index occupied before an LDR or DFR change; writing the new
+  /// index alone would leave the old logical bit pointing at the vCPU.
+  public static func invalidateLogical(
+    table: UInt64, index: UInt32,
+    _ write: (UInt64, Int, UInt64) -> Bool
+  ) -> Bool {
+    publishLogicalEntry(table: table, index: index, entry: 0, write)
+  }
+
+  /// Publish one exactly-eight-byte physical-table entry. False means no
+  /// part of the entry is known to be published and the caller does not enter
+  /// the guest on that evidence.
+  public static func publishPhysicalEntry(
     table: UInt64, index: UInt32, entry: UInt64,
     _ write: (UInt64, Int, UInt64) -> Bool
   ) -> Bool {
-    guard table != 0, table & 4095 == 0, index < entryCapacity
+    guard table != 0, table & 4095 == 0, index < physicalEntryCapacity
     else { return false }
-    return write(table + UInt64(index) * entryBytes, 8, entry)
+    return write(table + UInt64(index) * physicalEntryBytes, 8, entry)
   }
 
-  /// Read back one exactly-eight-byte table entry. A load that cannot be
-  /// exactly satisfied, or an index outside the architectural capacity, is
+  /// Read back one exactly-eight-byte physical-table entry. A load that
+  /// cannot be exactly satisfied, or an index outside the one-page table, is
   /// backing evidence corruption and fails closed as nil.
-  public static func entry(
+  public static func physicalEntry(
     table: UInt64, index: UInt32,
     _ read: (UInt64, Int) -> UInt64?
   ) -> UInt64? {
-    guard table != 0, table & 4095 == 0, index < entryCapacity
+    guard table != 0, table & 4095 == 0, index < physicalEntryCapacity
     else { return nil }
-    return read(table + UInt64(index) * entryBytes, 8)
+    return read(table + UInt64(index) * physicalEntryBytes, 8)
   }
 
   /// Publish one vCPU's physical-table entry from its composed backing-page
@@ -293,7 +394,7 @@ public enum X64AvicTables {
     table: UInt64, index: UInt32, entry: SVMAvicPhysicalEntry,
     _ write: (UInt64, Int, UInt64) -> Bool
   ) -> Bool {
-    publishEntry(table: table, index: index, entry: entry.raw, write)
+    publishPhysicalEntry(table: table, index: index, entry: entry.raw, write)
   }
 
   /// Mark one vCPU's physical-table entry not-running in place, preserving
@@ -309,55 +410,13 @@ public enum X64AvicTables {
     _ read: (UInt64, Int) -> UInt64?,
     _ write: (UInt64, Int, UInt64) -> Bool
   ) -> Bool {
-    guard let current = entry(table: table, index: index, read)
+    guard let current = physicalEntry(table: table, index: index, read)
     else { return false }
     // An invalid or already-descheduled entry carries no running evidence to
     // clear; rewriting it would only risk publication ordering, so the exact
     // no-op is reported as the completed deschedule it already is.
     if current & (UInt64(1) << 62) == 0 { return true }
-    return publishEntry(
+    return publishPhysicalEntry(
       table: table, index: index, entry: current & ~(UInt64(1) << 62), write)
-  }
-
-  /// The xAPIC logical identifier of one software APIC logical destination
-  /// register value, or nil when the register is not exactly an encodable
-  /// xAPIC logical destination. In the xAPIC encoding the identifier is the
-  /// register's top byte and its low twenty-four bits are zero; a register
-  /// carrying anything else — the derived thirty-two-bit x2 logical value
-  /// among them — is not representable in the table's eight-bit encoding
-  /// and is refused rather than truncated, because a truncated identifier
-  /// would deliver one guest's multicast interrupts to another.
-  public static func xapicLogicalIdentifier(ldr: UInt32) -> UInt32? {
-    guard ldr & 0x00ff_ffff == 0 else { return nil }
-    return ldr >> 24
-  }
-
-  /// Publish one vCPU's logical-table entry from the software APIC's logical
-  /// destination register value. `ldr` is the exact 32-bit architectural
-  /// register as the in-kernel APIC captures it; the publication fails
-  /// closed when the register's identifier is not encodable in the xAPIC
-  /// table width. A logical entry is never left valid over a vCPU the
-  /// machine has not admitted: publication of an invalid entry (valid bit
-  /// clear) is the exact admission teardown.
-  public static func publishLogical(
-    table: UInt64, index: UInt32, ldr: UInt32, valid: Bool,
-    _ write: (UInt64, Int, UInt64) -> Bool
-  ) -> Bool {
-    guard let identifier = xapicLogicalIdentifier(ldr: ldr),
-      let composed = logicalEntry(logicalApicID: identifier, valid: valid)
-    else { return false }
-    return publishEntry(table: table, index: index, entry: composed, write)
-  }
-
-  /// Clear one logical-table entry to the all-zero invalid encoding. A vCPU
-  /// whose entry is invalid never matches a multicast or broadcast again, so
-  /// teardown order is logical-invalid before physical-invalid: hardware
-  /// stops routing new work to the vCPU before its doorbell evidence goes
-  /// stale.
-  public static func invalidateLogical(
-    table: UInt64, index: UInt32,
-    _ write: (UInt64, Int, UInt64) -> Bool
-  ) -> Bool {
-    publishEntry(table: table, index: index, entry: 0, write)
   }
 }

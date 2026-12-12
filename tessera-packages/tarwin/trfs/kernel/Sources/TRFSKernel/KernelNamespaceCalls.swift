@@ -57,11 +57,31 @@ extension KernelFileContext: NamespaceContext {
     return UnsafeRawBufferPointer(bytes)
   }
 
-  // Invariant: `words` holds the call's argument count, which the provider
-  // checked before it forwarded the call.
+  // Invariant: the operation number and exact argument count are validated
+  // here rather than trusted from the provider.
   public mutating func forward(number: UInt64, words: UnsafeBufferPointer<UInt64>)
     -> NamespaceOutcome
   {
+    // The operation number and exact argument count are authority at this
+    // boundary too. Without that check an unknown direct number falls into
+    // the file-open shape below, and a truncated call can index a completion
+    // word it does not have.
+    let argumentCount: Int
+    switch number {
+    case TarwinCall.nodeLookup, TarwinCall.nodeList, TarwinCall.nodeDelete:
+      argumentCount = 6
+    case TarwinCall.nodeCreate:
+      argumentCount = 8
+    case TarwinCall.nodeRename:
+      argumentCount = 9
+    case TarwinCall.nodeInfo, TarwinCall.nodeDisplayPath, TarwinCall.sharedContainerOpen:
+      argumentCount = 5
+    case TarwinCall.nodeSetAttributes, TarwinCall.fileOpen:
+      argumentCount = 4
+    default:
+      return .invalidArgument
+    }
+    guard words.count == argumentCount else { return .invalidArgument }
     let portWord: Int
     switch number {
     case TarwinCall.nodeCreate: portWord = 6
@@ -100,6 +120,13 @@ extension KernelFileContext: NamespaceContext {
     let view = base.view
     var context = self
     var second: FileOperand? = nil
+    if number == TarwinCall.nodeLookup {
+      // Rights are a closed wire space. RIGHTS_SAME is the one symbolic
+      // value lookup may carry; wider bits are malformed rather than merely
+      // another way to be denied.
+      guard unsafe words[3] == .max || unsafe words[3] & ~KernelFileSpace.nodeMaximumRights == 0
+      else { return .failed(FileCode.invalidArgument) }
+    }
     if number == TarwinCall.nodeCreate {
       // The syscall provider rejects these shapes synchronously; the object
       // boundary keeps the same closed kind, option and rights space rather
@@ -416,7 +443,12 @@ extension KernelFileContext: NamespaceContext {
     case .notFound: return .failed(FileCode.notFound)
     case .found(let root):
       let wanted = unsafe words[2]
-      let rights = wanted == TarwinRights.same ? root.rights : wanted
+      // Unlike lookup, SharedContainer.open has no RIGHTS_SAME spelling: its
+      // requested rights are explicit. Treating the sentinel as "same" here
+      // would widen a malformed direct call into the container's full root.
+      guard wanted != TarwinRights.same, wanted & ~KernelFileSpace.nodeMaximumRights == 0
+      else { return .failed(FileCode.invalidArgument) }
+      let rights = wanted
       guard rights != 0, rights & ~root.rights == 0 else { return .failed(FileCode.accessDenied) }
       return answer(
         install(

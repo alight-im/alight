@@ -56,6 +56,13 @@ public protocol SVMProcessor {
   ) -> Bool
   func cpuid(_ leaf: UInt32, _ subleaf: UInt32) -> X64CpuidResult
   func timestamp() -> UInt64
+  /// The physical APIC identifier of the host processor the next `enter` will
+  /// occupy, exactly as hardware must find it in the AVIC physical table. The
+  /// owner must sample it inside the same non-migrating entry epoch as VMRUN;
+  /// if migration can intervene, nil is the only honest answer. Nil means the
+  /// owner cannot establish the identity; AVIC publication fails closed rather
+  /// than inventing a doorbell target.
+  func hostApicID() -> UInt32?
   /// A little-endian load of 1, 2, 4 or 8 bytes of guest memory that does
   /// not cross a page; nil where the guest has no memory.
   func readGuest(physical: UInt64, width: Int) -> UInt64?
@@ -83,6 +90,9 @@ extension SVMProcessor {
   /// Owners that do not expose pinned backing memory fail publication closed;
   /// AVIC entry is never attempted with bytes the kernel cannot establish.
   public func writeMachine(physical: UInt64, width: Int, value: UInt64) -> Bool { false }
+  /// Owners without a current-host APIC identity cannot publish a runnable
+  /// physical-table entry. This is fail-closed machine evidence, not a zero ID.
+  public func hostApicID() -> UInt32? { nil }
 }
 
 public struct SVMGuestConfiguration: Sendable {
@@ -105,10 +115,19 @@ public struct SVMGuestConfiguration: Sendable {
   /// Nanoseconds since 1970 at the clock's zero, for the wall-clock record.
   public var wallClock: UInt64
   /// The physical pages AVIC needs, or zero where the software APIC model
-  /// answers everything itself.
+  /// answers everything itself. The backing page is this vCPU's private APIC
+  /// page. The logical and physical ID tables are machine-wide structures:
+  /// every vCPU configuration in one machine must carry the same two table
+  /// addresses, because hardware uses them to route between vCPUs.
   public var avicBacking: UInt64
   public var avicLogical: UInt64
   public var avicPhysical: UInt64
+  /// The highest guest physical APIC-table index the machine can address.
+  /// A machine whose identifiers are the dense zero-based processor indices
+  /// can omit it; a sparse identifier assignment must supply its exact
+  /// maximum so hardware never treats a low dense index as proof that a high
+  /// physical identifier is outside the table.
+  public var avicMaxIndex: UInt32
   /// The instruction-set groups the machine was created with (HV-030).
   public var features: X64GuestFeatures
   /// True when entry must lease a fresh per-physical-CPU ASID through
@@ -121,6 +140,7 @@ public struct SVMGuestConfiguration: Sendable {
     index: Int, cpuCount: Int, physicalBits: UInt8, cr4Allowed: UInt64, asid: UInt32,
     tscHz: UInt64, tscOffset: UInt64, clockOrigin: UInt64, wallClock: UInt64,
     avicBacking: UInt64 = 0, avicLogical: UInt64 = 0, avicPhysical: UInt64 = 0,
+    avicMaxIndex: UInt32? = nil,
     hostTscHz: UInt64? = nil, features: X64GuestFeatures = .all, dynamicASID: Bool = false
   ) {
     self.index = index
@@ -136,6 +156,7 @@ public struct SVMGuestConfiguration: Sendable {
     self.avicBacking = avicBacking
     self.avicLogical = avicLogical
     self.avicPhysical = avicPhysical
+    self.avicMaxIndex = avicMaxIndex ?? UInt32(cpuCount > 0 ? cpuCount - 1 : 0)
     self.features = features
     self.dynamicASID = dynamicASID
   }
@@ -203,6 +224,24 @@ public struct SVMGuestCpu {
   /// after then an entry can commit posted IRR bits and accelerated writes
   /// that the next boundary must import before publication overwrites them.
   private var avicPublished = false
+  /// The logical-table index this vCPU most recently occupied, or nil when it
+  /// occupies none. Tracking the index rather than the register value is exact:
+  /// different flat/cluster spellings that name the same hardware entry need
+  /// no write, while an LDR or DFR change to a non-member encoding must remove
+  /// the old membership before the new entry is written.
+  private var avicLogicalIndex: UInt32?
+  /// Whether the physical table currently carries this vCPU's IsRunning bit.
+  /// The bit is published immediately before VMRUN and cleared immediately
+  /// after the exit, independent of how the exit is later classified.
+  private var avicPhysicalRunning = false
+  /// The exact table index `avicPhysicalRunning` was published at. Keeping
+  /// the index with the running evidence means descheduling cannot derive a
+  /// different slot from mutable guest APIC state.
+  private var avicPhysicalIndex: UInt32 = 0
+  /// The activation form last written to the VMCB: zero inactive, one xAPIC
+  /// AVIC and two x2AVIC. A change is a TLB-relevant remapping of the APIC
+  /// access page, not merely a control-bit update.
+  private var avicControlState: UInt8
   private var access: X64MMIOAccess?
   /// A device memory-source arithmetic read whose result is a register
   /// write, RFLAGS or both.
@@ -268,6 +307,11 @@ public struct SVMGuestCpu {
     }
     self.controls = controls
     self.configuration = configuration
+    // Initial machine state is reset xAPIC. `install` has therefore already
+    // written the xAPIC-active form when this processor has AVIC; counting
+    // that as the current state avoids spending a spurious first-entry TLB
+    // flush while still flushing the first real mode transition.
+    avicControlState = controls.avic ? 1 : 0
     self.vmcb = vmcb
     self.registers = registers
     self.system = system
@@ -415,7 +459,7 @@ public struct SVMGuestCpu {
     guard controls.install(
       into: vmcb, asid: installedAsid, exceptions: exceptions, tscOffset: tscOffset,
       avicBacking: configuration.avicBacking, avicLogical: configuration.avicLogical,
-      avicPhysical: configuration.avicPhysical, avicMaxIndex: 0)
+      avicPhysical: configuration.avicPhysical, avicMaxIndex: configuration.avicMaxIndex)
     else { return false }
     // CR8 reads and writes are the task priority of the in-kernel APIC,
     // and CR4 writes carry the machine's feature policy.
@@ -446,6 +490,10 @@ public struct SVMGuestCpu {
     halted = false
     resumeHalted = false
     blockingReset = true
+    // Reset APIC state is published wholesale on the next AVIC entry. Fixed
+    // edges hardware posted before INIT are not interrupts pending after it,
+    // so the old backing page must not be imported into the reset model.
+    avicPublished = false
   }
 
   // MARK: Register set 4 (HV-028)
@@ -747,6 +795,151 @@ public struct SVMGuestCpu {
     return bus.access(cpu: cpu) { $0.acceptBackedEdgeInterrupts(requested) }
   }
 
+  /// The AVIC activation state for the guest APIC's current mode. Plain AVIC
+  /// accelerates enabled xAPIC operation only; x2APIC operation requires the
+  /// separate x2AVIC processor feature, and a hardware-disabled APIC has no
+  /// accelerated page at all. Without x2AVIC AVIC is deactivated while
+  /// the guest is in x2 mode and the software APIC remains the whole answer,
+  /// rather than letting hardware interpret wide identifiers in xAPIC form.
+  private func avicActivation(
+    for apic: X64LocalApicRegisters
+  ) -> (active: Bool, x2: Bool, maximumIndex: UInt32) {
+    let x2 = apic.mode == .x2apic
+    let architecturalMaximum: UInt32 = x2 ? 0x1ff : 0xfe
+    let active = configuration.avicBacking != 0 && controls.avic && apic.mode != .disabled
+      && (!x2 || controls.x2Avic)
+    return (active, x2, min(configuration.avicMaxIndex, architecturalMaximum))
+  }
+
+  /// Synchronize the mode-dependent AVIC control bits and physical-table
+  /// bound immediately before entry. These are control facts, not guest
+  /// interrupt state: x2APIC mode is bit 30, AVIC enable bit 31, and the low
+  /// twelve bits of the physical-table pointer are the maximum guest physical
+  /// index hardware may address. The write preserves the injected interrupt
+  /// priority and masking fields already present in the control word.
+  private mutating func synchronizeAvicControl(_ bus: X64ApicBus) -> Bool {
+    guard configuration.avicBacking != 0 else { return false }
+    let apic = bus.apics[configuration.index]
+    let activation = avicActivation(for: apic)
+    var control = qword(VMCB.virtualInterrupt)
+    control &= ~(UInt64(3) << 30)
+    if activation.active {
+      control |= UInt64(1) << 31
+      if activation.x2 { control |= UInt64(1) << 30 }
+    }
+    put(VMCB.virtualInterrupt, control)
+    put(
+      VMCB.avicPhysicalTable,
+      configuration.avicPhysical
+        | UInt64(activation.active ? activation.maximumIndex : 0))
+    let state: UInt8 = activation.active ? (activation.x2 ? 2 : 1) : 0
+    if state != avicControlState {
+      // AVIC changes how the APIC access page is translated. Entering once
+      // more with a translation cached for the previous mode can send a
+      // guest access to the backing page (or ordinary memory) for the wrong
+      // mode, so the mode transition itself is the one-entry flush
+      // TLB_CONTROL already uses for exact machine TLB invalidation.
+      put(VMCB.tlbControl, word(VMCB.tlbControl, as: UInt8.self) | 1)
+      avicControlState = state
+    }
+    return activation.active
+  }
+
+  /// Make the machine-wide logical AVIC table agree with this vCPU's current
+  /// architectural xAPIC membership. Membership is independent of whether
+  /// this vCPU's own mode can be accelerated: when plain AVIC is deactivated
+  /// for x2APIC operation or the APIC is disabled, an old xAPIC membership
+  /// must still be retired because other vCPUs can remain accelerated. In
+  /// xAPIC operation a malformed logical destination or reserved DFR names no
+  /// entry; write the new membership only after removing the old.
+  ///
+  /// The table index, not the register value, is the retained evidence:
+  /// different architectural spellings of the same entry need no write, while
+  /// republishing an unchanged index would let an older writer steal a
+  /// contested logical bit back without a newer guest write.
+  private mutating func synchronizeAvicLogical<P: SVMProcessor>(
+    _ p: inout P, apic: X64LocalApicRegisters
+  ) -> Bool {
+    let logicalIndex: UInt32? = apic.mode == .xapic
+      ? X64AvicTables.logicalIndex(
+        ldr: apic.logicalDestination, destinationFormat: apic.destinationFormat)
+      : nil
+    guard logicalIndex != avicLogicalIndex else { return true }
+    if let old = avicLogicalIndex {
+      guard
+        X64AvicTables.invalidateLogical(table: configuration.avicLogical, index: old, {
+          p.writeMachine(physical: $0, width: $1, value: $2)
+        })
+      else { return false }
+    }
+    if logicalIndex != nil {
+      guard let logicalTarget = apic.xapicIdentifier,
+        X64AvicTables.publishLogical(
+          table: configuration.avicLogical, ldr: apic.logicalDestination,
+          destinationFormat: apic.destinationFormat,
+          guestPhysicalApicID: logicalTarget, valid: true, {
+            p.writeMachine(physical: $0, width: $1, value: $2)
+          })
+      else { return false }
+    }
+    avicLogicalIndex = logicalIndex
+    return true
+  }
+
+  /// Publish the logical membership and physical running evidence hardware
+  /// needs for this entry. Physical running evidence is republished every
+  /// time because it names the current host processor and migration makes a
+  /// remembered host identifier actively wrong.
+  private mutating func publishAvicTables<P: SVMProcessor>(
+    _ p: inout P, bus: X64ApicBus
+  ) -> Bool {
+    let cpu = configuration.index
+    let apic = bus.apics[cpu]
+    let activation = avicActivation(for: apic)
+
+    guard synchronizeAvicLogical(&p, apic: apic) else { return false }
+    guard activation.active else { return true }
+    let physicalIndex: UInt32
+    if activation.x2 {
+      physicalIndex = apic.identifier
+    } else {
+      guard let xapic = apic.xapicIdentifier else { return false }
+      physicalIndex = xapic
+    }
+    guard physicalIndex <= activation.maximumIndex,
+      physicalIndex < X64AvicTables.physicalEntryCapacity,
+      let host = p.hostApicID()
+    else { return false }
+
+    guard
+      let entry = SVMAvicPhysicalEntry(
+        backingPage: configuration.avicBacking, hostApicID: host, running: true),
+      X64AvicTables.publishPhysical(
+        table: configuration.avicPhysical, index: physicalIndex, entry: entry, {
+          p.writeMachine(physical: $0, width: $1, value: $2)
+        })
+    else { return false }
+    avicPhysicalIndex = physicalIndex
+    avicPhysicalRunning = true
+    return true
+  }
+
+  /// Clear IsRunning immediately after hardware leaves the guest. The table
+  /// entry itself remains valid: a sender can still commit fixed IRR bits to
+  /// the backing page, but must take the incomplete-IPI exit so the kernel
+  /// wakes the descheduled target rather than ringing a stale doorbell.
+  private mutating func descheduleAvicPhysical<P: SVMProcessor>(_ p: inout P) -> Bool {
+    guard avicPhysicalRunning else { return true }
+    guard
+      X64AvicTables.deschedulePhysical(
+        table: configuration.avicPhysical, index: avicPhysicalIndex,
+        { p.readMachine(physical: $0, width: $1) },
+        { p.writeMachine(physical: $0, width: $1, value: $2) })
+    else { return false }
+    avicPhysicalRunning = false
+    return true
+  }
+
   /// Publish this vCPU's software APIC state into the pinned AVIC backing
   /// page immediately before an entry. The machine-wide backing map is the
   /// ownership proof that the VMCB names the page belonging to this CPU;
@@ -757,6 +950,7 @@ public struct SVMGuestCpu {
   ) -> Bool {
     guard configuration.avicBacking != 0 else { return true }
     let cpu = configuration.index
+    guard avicActivation(for: bus.apics[cpu]).active else { return true }
     guard let backing, backing.page(cpu) == configuration.avicBacking
     else { return false }
     // Once this software state has established the page, hardware may have
@@ -790,9 +984,22 @@ public struct SVMGuestCpu {
   ) -> Bool {
     guard configuration.avicBacking != 0 else { return true }
     let cpu = configuration.index
-    guard let backing, backing.page(cpu) == configuration.avicBacking,
-      importAvicRequests(&p, bus: &bus, backing: backing)
+    guard let backing, backing.page(cpu) == configuration.avicBacking
     else { return false }
+    // The physical table keeps a valid backing entry even while this vCPU's
+    // VMCB acceleration is deactivated: invalid entries are not broadcast
+    // evidence. Consequently an accelerated sender can still commit IRR bits
+    // for an x2APIC vCPU using plain AVIC. Those bits are hardware evidence
+    // independent of the target VMCB mode and must enter the software APIC at
+    // this exit boundary; deactivating the target's accelerated page does not
+    // recall them. A software-disabled APIC cannot accept interrupts, so its
+    // dormant backing bits remain machine memory rather than becoming either
+    // guest state or a spurious machine fault.
+    let activation = avicActivation(for: bus.apics[cpu])
+    if avicPublished, activation.active || bus.apics[cpu].softwareEnabled,
+      !importAvicRequests(&p, bus: &bus, backing: backing)
+    { return false }
+    guard activation.active else { return true }
 
     var state = bus.access(cpu: cpu) { $0.capture() }
     func backingRegister(_ offset: UInt32) -> UInt32? {
@@ -1191,6 +1398,12 @@ public struct SVMGuestCpu {
         result = bus.access(cpu: cpu) { $0.writePage(offset: UInt64(offset), value: value) }
       }
       if let result, !apply(result, &bus, effect) { return .failed }
+      // Logical routing state is consumed by other accelerated vCPUs, so a
+      // completed LDR/DFR write updates the machine-wide table at this exit
+      // boundary rather than only when this target next enters hardware.
+      if (offset == 0xd0 || offset == 0xe0),
+        !synchronizeAvicLogical(&p, apic: bus.apics[cpu])
+      { return .failed }
       return .resume
     }
 
@@ -1246,6 +1459,9 @@ public struct SVMGuestCpu {
           $0.writePage(offset: UInt64(offset), value: UInt32(truncatingIfNeeded: record.data))
         }
         if let result, !apply(result, &bus, effect) { return .failed }
+        if (offset == 0xd0 || offset == 0xe0),
+          !synchronizeAvicLogical(&p, apic: bus.apics[cpu])
+        { return .failed }
       } else {
         let value = bus.access(cpu: cpu) { $0.readPage(offset: UInt64(offset)) } ?? 0
         decoded.completeLoad(UInt64(value)) { index, word in
@@ -1296,6 +1512,9 @@ public struct SVMGuestCpu {
         $0.writePage(offset: UInt64(offset), value: UInt32(truncatingIfNeeded: computed.data))
       }
       if let result, !apply(result, &bus, effect) { return .failed }
+      if (offset == 0xd0 || offset == 0xe0),
+        !synchronizeAvicLogical(&p, apic: bus.apics[cpu])
+      { return .failed }
       guard
         let completedFlags = modify.finish(writeGPR: { index, word in
           registers[Self.slot(index)] = word
@@ -1717,11 +1936,23 @@ public struct SVMGuestCpu {
       advanceTimer(now, &bus)
       deliver(&bus)
       put(VMCB.rax, registers[0])
-      guard publishAvic(&p, bus: &bus, backing: avicBacking) else {
+      _ = synchronizeAvicControl(bus)
+      guard publishAvic(&p, bus: &bus, backing: avicBacking),
+        publishAvicTables(&p, bus: bus)
+      else {
         failed = true
         return .failed
       }
-      guard p.enter(spills: registers + 1, state: &volatile, tscRatio: entryTscRatio) else {
+      let entered = p.enter(spills: registers + 1, state: &volatile, tscRatio: entryTscRatio)
+      // Whether VMRUN entered and exited normally or the processor rejected
+      // the control page, this vCPU no longer occupies the host processor.
+      // Clear the doorbell evidence before any exit classification or APIC
+      // register emulation can make the vCPU observable as running again.
+      guard descheduleAvicPhysical(&p) else {
+        failed = true
+        return .failed
+      }
+      guard entered else {
         failed = true
         return .failed
       }

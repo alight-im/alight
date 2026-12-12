@@ -26,6 +26,8 @@ private func withVMCB<R>(_ body: (UnsafeMutableRawPointer) throws -> R) rethrows
   #expect(controls(vmCR: 1 << 4) == nil)
   for bit: UInt32 in [0, 3, 6, 7, 13] { #expect(controls(features: full & ~(1 << bit)) == nil) }
   #expect(controls(asids: 1) == nil)
+  #expect(controls()?.x2Avic == false)
+  #expect(controls(features: full | 1 << 18)?.x2Avic == true)
 }
 
 @Test func svmRejectsMisalignedOrOverlappingPrivateRegions() {
@@ -53,6 +55,24 @@ private func withVMCB<R>(_ body: (UnsafeMutableRawPointer) throws -> R) rethrows
       !plan.install(
         into: vmcb, asid: 1, exceptions: 0, tscOffset: 0, avicBacking: 0,
         avicLogical: 0x6000, avicPhysical: 0x7000, avicMaxIndex: 3))
+    // AVIC publication writes machine memory. Its backing and ID pages must
+    // be distinct from one another and from the control/permission regions.
+    #expect(
+      !plan.install(
+        into: vmcb, asid: 1, exceptions: 0, tscOffset: 0, avicBacking: 0x5000,
+        avicLogical: 0x5000, avicPhysical: 0x7000, avicMaxIndex: 3))
+    #expect(
+      !plan.install(
+        into: vmcb, asid: 1, exceptions: 0, tscOffset: 0, avicBacking: 0x1000,
+        avicLogical: 0x6000, avicPhysical: 0x7000, avicMaxIndex: 3))
+    #expect(
+      !plan.install(
+        into: vmcb, asid: 1, exceptions: 0, tscOffset: 0, avicBacking: 0x5000,
+        avicLogical: 0x6000, avicPhysical: 0x11000, avicMaxIndex: 3))
+    #expect(
+      !plan.install(
+        into: vmcb, asid: 1, exceptions: 0, tscOffset: 0, avicBacking: 1 << 48,
+        avicLogical: 0x6000, avicPhysical: 0x7000, avicMaxIndex: 3))
     #expect(
       plan.install(
         into: vmcb, asid: 5, exceptions: 1 << 6, tscOffset: 77, avicBacking: 0x5000,
@@ -70,6 +90,18 @@ private func withVMCB<R>(_ body: (UnsafeMutableRawPointer) throws -> R) rethrows
     #expect(half(VMCB.interceptExceptions) == (1 << 6) | (1 << 18))
     #expect(word(VMCB.virtualInterrupt) & (1 << 31) != 0)
     #expect(word(VMCB.avicPhysicalTable) == 0x7003)
+    // The table-index field is twelve bits, not an xAPIC byte: one-page x2AVIC
+    // tables admit index 0x1ff, while an index needing the multi-page extension
+    // this composition does not carry refuses installation.
+    #expect(
+      !plan.install(
+        into: vmcb, asid: 5, exceptions: 0, tscOffset: 0, avicBacking: 0x5000,
+        avicLogical: 0x6000, avicPhysical: 0x7000, avicMaxIndex: 0x200))
+    #expect(
+      plan.install(
+        into: vmcb, asid: 5, exceptions: 0, tscOffset: 0, avicBacking: 0x5000,
+        avicLogical: 0x6000, avicPhysical: 0x7000, avicMaxIndex: 0x1ff))
+    #expect(word(VMCB.avicPhysicalTable) == 0x71ff)
     #expect(word(VMCB.ioPermissionMap) == 0x10000 && word(VMCB.msrPermissionMap) == 0x20000)
   }
 }
@@ -321,12 +353,15 @@ private func classify(_ state: SVMExitState, handled: Set<UInt32> = []) -> SVMEx
 
 @Test func avicExitsAndTableEntries() throws {
   let entry = try #require(
-    SVMAvicPhysicalEntry(backingPage: 0x5000, hostApicID: 9, running: true, x2: false))
+    SVMAvicPhysicalEntry(backingPage: 0x5000, hostApicID: 9, running: true))
   #expect(entry.valid && entry.running && entry.raw & 0xff == 9)
   #expect(entry.descheduled() & (1 << 62) == 0 && entry.descheduled() >> 63 == 1)
-  #expect(SVMAvicPhysicalEntry(backingPage: 0x5000, hostApicID: 0x100, running: true, x2: false) == nil)
-  #expect(SVMAvicPhysicalEntry(backingPage: 0x5000, hostApicID: 0x100, running: true, x2: true) != nil)
-  #expect(SVMAvicPhysicalEntry(backingPage: 0x5001, hostApicID: 1, running: true, x2: false) == nil)
+  // The host APIC identifier field is twelve bits independent of the guest's
+  // xAPIC/x2APIC mode; only values outside that architectural field refuse.
+  #expect(SVMAvicPhysicalEntry(backingPage: 0x5000, hostApicID: 0x100, running: true) != nil)
+  #expect(SVMAvicPhysicalEntry(backingPage: 0x5000, hostApicID: 0xfff, running: true) != nil)
+  #expect(SVMAvicPhysicalEntry(backingPage: 0x5000, hostApicID: 0x1000, running: true) == nil)
+  #expect(SVMAvicPhysicalEntry(backingPage: 0x5001, hostApicID: 1, running: true) == nil)
   guard
     case .avicIncompleteIPI(let icr, let index, let failure) = classify(
       SVMExitState(code: 0x401, info1: 0x2_0000_4031, info2: (1 << 32) | 2))

@@ -532,6 +532,75 @@ public enum HostedBlockingScopedEdgeWaitResult<R: ~Copyable>: ~Copyable {
   case unbound
 }
 
+/// Result of a scoped current-thread permanent-completion observation
+/// section. `.complete` pairs the body result with exact completion
+/// evidence; the other advanced cases preserve admission evidence and run
+/// no body. `.unbound` means the calling host thread owned no machine
+/// binding and neither primitive state nor the body was touched.
+public enum HostedBlockingScopedCompletionWaitResult<R: ~Copyable>: ~Copyable {
+  case complete(R)
+  case timeout
+  case cancelled
+  case full
+  case invalid
+  case unbound
+}
+
+extension HostedCompletion {
+  /// Complete one blocking completion wait through the calling thread's
+  /// machine binding and run `body` once only after exact completion
+  /// evidence. The identity is resolved once at entry; timeout,
+  /// cancellation, capacity and invalid evidence run no body, while
+  /// `.unbound` touches neither the completion nor the body.
+  public func withWaitCurrentThreadBlocking<R: ~Copyable>(
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedCompletionWaitResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try completion.withWaitBlocking(
+      pause: pause, thread: thread, context: context,
+      deadline: deadline, machine: &boundary, body)
+    {
+    case .complete(let value): return .complete(value)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withWaitCurrentThreadBlocking`. Primitive
+  /// admission and cancellation remain masked; the host park and caller
+  /// body remain outside the architecture mask.
+  public func withWaitCurrentThreadBlockingInterrupts<R: ~Copyable>(
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedCompletionWaitResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try completion.withWaitBlockingInterrupts(
+      pause: pause, thread: thread, context: context,
+      deadline: deadline, machine: &boundary,
+      mask: mask, restore: restore, body)
+    {
+    case .complete(let value): return .complete(value)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+}
+
 extension HostedWaitQueue {
   /// Complete one blocking wait through the calling thread's machine
   /// binding and run `body` once only after the exact wake edge wins. The

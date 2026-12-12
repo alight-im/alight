@@ -302,10 +302,27 @@ extension KernelFileContext: FileIoContext {
     return result
   }
 
-  // Invariant: `words` holds the call's argument count, which the provider
-  // checked; `files` is the pinned storage the initializer was promised.
+  // Invariant: `files` is the pinned storage the initializer was promised.
+  // The operation number and exact argument count are validated below rather
+  // than trusted from the provider.
   public mutating func control(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> FileIoOutcome
   {
+    // `number` and the argument count are part of the operation's authority,
+    // not conveniences of the provider: an unknown or truncated direct
+    // control cannot fall through into another shape or index a word it does
+    // not have.
+    let argumentCount: Int
+    switch number {
+    case TarwinCall.fileSync, TarwinCall.fileResize, TarwinCall.fileClone:
+      argumentCount = 4
+    case TarwinCall.fileAllocate, TarwinCall.fileLock:
+      argumentCount = 6
+    case TarwinCall.fileUnlock:
+      argumentCount = 3
+    default:
+      return .invalidArgument
+    }
+    guard words.count == argumentCount else { return .invalidArgument }
     let files = unsafe self.files
     let need: UInt64
     switch number {
@@ -337,6 +354,37 @@ extension KernelFileContext: FileIoContext {
     guard reservation != nil else {
       return unsafe portRefusal(words[portWord]).map(outcome) ?? .quotaExceeded
     }
+    // The provider rejects enum and flags words outside their wire spaces
+    // synchronously. The object boundary keeps that space closed too, so a
+    // malformed direct control call can never become a shared lock by
+    // default, an unspelled synchronization, an allocation mode the format
+    // does not have, or a clone of a file onto itself. The refusal is still
+    // the call's asynchronous completion: it is reported here only after the
+    // reservation exists, and nothing about the file or its locks changes.
+    let malformedControl: Bool
+    switch number {
+    case TarwinCall.fileSync:
+      let options = unsafe words[1]
+      malformedControl = options > 1
+    case TarwinCall.fileAllocate:
+      let options = unsafe words[3]
+      malformedControl = options & ~3 != 0 || options & 3 == 3
+    case TarwinCall.fileClone:
+      let destination = unsafe words[0]
+      let source = unsafe words[1]
+      malformedControl = destination == source
+    case TarwinCall.fileLock:
+      let mode = unsafe words[3]
+      malformedControl = mode > 1
+    default:
+      malformedControl = false
+    }
+    if malformedControl {
+      if let reservation = reservation.take() {
+        complete(reservation, .failed(FileCode.invalidArgument))
+      }
+      return .submitted
+    }
     if number == TarwinCall.fileLock {
       let started = unsafe files.pointee.lock(
         view, offset: words[1], length: words[2], mode: words[3] == 1 ? .exclusive : .shared,
@@ -356,6 +404,18 @@ extension KernelFileContext: FileIoContext {
       case .success(let operand): source = operand
       case .failure(let code):
         if let reservation = reservation.take() { complete(reservation, .failed(code)) }
+        return .submitted
+      }
+      // Handle names are not object identity. A duplicated File is still the
+      // same volume object, and cloning that object onto itself is the
+      // malformed operation the wire forbids even though the native volume
+      // primitive uses a same-object no-op internally.
+      if let source, source.view.volume == view.volume, source.view.mount == view.mount,
+        source.view.object == view.object
+      {
+        if let reservation = reservation.take() {
+          complete(reservation, .failed(FileCode.invalidArgument))
+        }
         return .submitted
       }
     }
@@ -388,11 +448,13 @@ extension KernelFileContext: FileIoContext {
           in: &mount.volume, file: found.file, offset: words[1], length: words[2],
           options: UInt32(truncatingIfNeeded: words[3]), limit: mount.fileSizeLimit,
           mergePage: mount.merge)
-      default:
+      case TarwinCall.fileClone:
         guard let source else { return .failed(FileCode.invalidHandle) }
         error = mount.namespace.cloneFile(
           in: &mount.volume, destination: found.file, source: source.file,
           limit: mount.fileSizeLimit)
+      default:
+        return .failed(FileCode.invalidArgument)
       }
       if let error { return .failed(error) }
       context.modified(view)

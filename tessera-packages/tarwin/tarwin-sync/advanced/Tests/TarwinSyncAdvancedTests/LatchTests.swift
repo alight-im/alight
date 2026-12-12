@@ -335,6 +335,126 @@ final class LatchTests: XCTestCase {
     ])
   }
 
+  /// A scoped latch observation runs its body only after the permanent open
+  /// edge. Timeout and invalid admission preserve exact refusal evidence and
+  /// never manufacture a body execution.
+  func testScopedLatchWaitRunsBodyOnlyAfterOpen() throws {
+    let fixture = try XCTUnwrap(LatchFixture(capacity: 2, count: 1))
+    var machine = LatchMachine()
+    var bodyRuns = 0
+    var openOnPark = true
+    machine.onParkWait = { _, _ in
+      guard openOnPark else { return .woken }
+      openOnPark = false
+      XCTAssertEqual(fixture.latch.countDown(), .opened(releases: 1))
+      return .woken
+    }
+
+    let result: BlockingScopedLatchWaitResult<Int> = fixture.latch.withWaitBlocking(
+      thread: 1, context: 101, machine: &machine
+    ) {
+      bodyRuns += 1
+      XCTAssertEqual(fixture.latch.snapshot().remaining, 0)
+      return 42
+    }
+    guard case .open(let value) = consume result else {
+      return XCTFail("scoped latch wait did not preserve open evidence")
+    }
+    XCTAssertEqual(value, 42)
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(machine.waitParks.count, 1)
+
+    let closed = try XCTUnwrap(LatchFixture(capacity: 2, count: 1))
+    machine.onParkWait = nil
+    machine.waitEnds = [.timeout]
+    let timedOut: BlockingScopedLatchWaitResult<Int> = closed.latch.withWaitBlocking(
+      thread: 2, context: 102, deadline: 9, machine: &machine
+    ) {
+      bodyRuns += 1
+      return 0
+    }
+    guard case .timeout = consume timedOut else {
+      return XCTFail("timeout did not preserve exact scoped latch refusal")
+    }
+    XCTAssertEqual(
+      closed.latch.snapshot(),
+      KernelLatchSnapshot(count: 1, remaining: 1, queued: 0))
+
+    let invalid: BlockingScopedLatchWaitResult<Int> = closed.latch.withWaitBlocking(
+      thread: 0, context: 103, machine: &machine
+    ) {
+      bodyRuns += 1
+      return 0
+    }
+    guard case .invalid = consume invalid else {
+      return XCTFail("zero-thread scoped latch wait was not invalid")
+    }
+    XCTAssertEqual(bodyRuns, 1)
+  }
+
+  /// A throwing latch observation body escapes after exactly-once wait
+  /// resolution; no count-down event is restored and no synthetic waiter is
+  /// reinserted.
+  func testScopedLatchWaitThrowingBodyPerformsNoCompensation() throws {
+    let fixture = try XCTUnwrap(LatchFixture(capacity: 1, count: 1))
+    var machine = LatchMachine()
+    machine.onParkWait = { _, _ in
+      _ = fixture.latch.countDown()
+      return .woken
+    }
+    var bodyRuns = 0
+
+    do {
+      let throwing: BlockingScopedLatchWaitResult<Int> =
+        try fixture.latch.withWaitBlocking(thread: 1, context: 101, machine: &machine) { () -> Int in
+          bodyRuns += 1
+          throw ScopedLatchFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped latch observation returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedLatchFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(machine.waitParks.count, 1)
+    XCTAssertEqual(
+      fixture.latch.snapshot(),
+      KernelLatchSnapshot(count: 1, remaining: 0, queued: 0))
+  }
+
+  /// Interrupt-safe scoped latch observation masks admission but neither the
+  /// scheduler park nor the arbitrary body.
+  func testScopedLatchWaitInterruptsMaskAdmissionButNotBody() throws {
+    let fixture = try XCTUnwrap(LatchFixture(capacity: 1, count: 1))
+    var machine = LatchMachine()
+    machine.onParkWait = { _, _ in
+      _ = fixture.latch.countDown()
+      return .woken
+    }
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 59
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    let result: BlockingScopedLatchWaitResult<Int> =
+      fixture.latch.withWaitBlockingInterrupts(
+        thread: 1, context: 101, machine: &machine, mask: mask, restore: restore
+      ) {
+        events.append("body")
+        return 8
+      }
+    guard case .open(let value) = consume result else {
+      return XCTFail("masked scoped latch wait did not open")
+    }
+    XCTAssertEqual(value, 8)
+    XCTAssertEqual(events, ["mask", "restore:59", "body"])
+    XCTAssertEqual(machine.waitParks.count, 1)
+  }
+
   func testCountDownBlockingForwardsOpenReleaseAndInterruptMaskingIsExact() throws {
     let fixture = try XCTUnwrap(LatchFixture(capacity: 1, count: 1))
     guard case .queued = fixture.latch.wait(thread: 1, context: 101) else {
