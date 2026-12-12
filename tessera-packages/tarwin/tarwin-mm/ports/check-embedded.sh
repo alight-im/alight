@@ -112,6 +112,7 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
     mkdir "$out/$target"
     imported "$target" KCore "$root/kcore/Sources/KCore"
     imported "$target" TarwinMM "$root/tarwin-mm/Sources/TarwinMM"
+    imported "$target" TarwinBoot "$root/tarwin-boot/Sources/TarwinBoot"
     case $target in
         aarch64-*)
             imported "$target" TarwinArchAarch64 "$root/tarwin-arch-aarch64/Sources/TarwinArchAarch64" ;;
