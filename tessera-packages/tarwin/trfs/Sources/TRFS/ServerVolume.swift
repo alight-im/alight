@@ -661,7 +661,9 @@ public struct ServerVolume<Link: FsServerLink>: ~Copyable {
       let want = min(bytes.count - done, transferBytes)
       guard UInt64(done + want - 1) <= UInt64.max - offset else { return .failure(.invalid) }
       switch call(.read, node: node, offset: offset + UInt64(done), room: want) {
-      case .failure(let error): return done == 0 ? .failure(error) : .success(done)
+      // A failure is never end-of-file evidence, even when an earlier piece
+      // reached the caller: the answer would otherwise fabricate a short read.
+      case .failure(let error): return .failure(error)
       case .success(let count):
         for index in 0..<count { unsafe bytes[done + index] = output.bytes[index] }
         done += count

@@ -40,6 +40,12 @@ private final class WatchServer {
   var lookupNode: UInt64?
   /// When set, the exact malformed or controlled list stream to return.
   var listXattrBytes: [UInt8]?
+  /// Positional file bytes and the number of read requests to answer before
+  /// the next one fails with `io`.
+  var fileBytes: [UInt8] = []
+  var readRequests = 0
+  var failAfterReads: Int?
+  var readsUnsupported = true
 
   init(requests: consuming RingEndpoint, replies: consuming RingEndpoint) {
     self.requests = requests
@@ -131,6 +137,20 @@ private final class WatchServer {
       for index in 0..<8 { bytes[index] = UInt8(truncatingIfNeeded: id >> (index * 8)) }
       guard write(bytes, for: request, link: link) else { return false }
       return reply(request, status: .ok, produced: UInt32(bytes.count))
+    case .read:
+      readRequests += 1
+      if readsUnsupported { return reply(request, status: .unsupported, produced: 0) }
+      if let failAfterReads, readRequests > failAfterReads {
+        return reply(request, status: .io, produced: 0)
+      }
+      guard request.offset <= UInt64(fileBytes.count) else {
+        return reply(request, status: .ok, produced: 0)
+      }
+      let start = Int(request.offset)
+      let count = min(Int(request.outputBytes), fileBytes.count - start)
+      guard write(Array(fileBytes[start..<(start + count)]), for: request, link: link)
+      else { return false }
+      return reply(request, status: .ok, produced: UInt32(count))
     case .readLink:
       guard let target = links[request.node] else {
         return reply(request, status: .invalid, produced: 0)
@@ -371,6 +391,36 @@ final class ServerWatchTests: XCTestCase {
       let reads = server.seen.filter { $0.op == .read }
       XCTAssertEqual(reads.count, 1)
       XCTAssertEqual(reads.first?.offset, UInt64.max)
+    }
+  }
+
+  /// A read is short only at end-of-file. A server failure after an earlier
+  /// transfer-sized piece is the read's failure, never EOF evidence.
+  func testAReadErrorAfterATransferPieceIsFailureNotEOF() throws {
+    try withServerVolume { volume, server, _ in
+      server.readsUnsupported = false
+      server.fileBytes = [UInt8](repeating: 0x5a, count: 2048)
+      server.failAfterReads = 1
+      var bytes = [UInt8](repeating: 0, count: 2048)
+      let failed = bytes.withUnsafeMutableBytes {
+        volume.read(volume.root, at: 0, into: $0)
+      }
+      guard case .failure(.status(.io)) = failed else {
+        XCTFail("a server failure after one piece became a short read: \(failed)")
+        return
+      }
+      XCTAssertEqual(server.seen.filter { $0.op == .read }.count, 2)
+
+      server.failAfterReads = nil
+      server.fileBytes = [UInt8](repeating: 0x5a, count: 1500)
+      let eof = bytes.withUnsafeMutableBytes {
+        volume.read(volume.root, at: 0, into: $0)
+      }
+      guard case .success(let count) = eof else {
+        XCTFail("an end-of-file short read failed: \(eof)")
+        return
+      }
+      XCTAssertEqual(count, 1500)
     }
   }
 

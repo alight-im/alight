@@ -260,20 +260,47 @@ public func acpiIdleResourceDependencyProfile(
   _ host: ProfileHost, _ table: UnsafeRawPointer, _ length: Int,
   _ uids: UnsafePointer<UInt64>, _ cpus: Int,
   _ dependencies: UnsafeMutablePointer<AcpiIdleResourceDependency>, _ dependencyCount: Int,
-  _ powerResources: UnsafeMutablePointer<AcpiIdleResourcePowerReference>, _ resourceCount: Int
+  _ powerResources: UnsafeMutablePointer<AcpiIdleResourcePowerReference>, _ resourceCount: Int,
+  _ nodeCapacity: Int,
+  _ runtimeDeviceReferences: UnsafeMutablePointer<UInt32>,
+  _ runtimeExternalReferences: UnsafeMutablePointer<UInt32>,
+  _ runtimePowerStates: UnsafeMutablePointer<UInt8>,
+  _ runtimeControlKinds: UnsafeMutablePointer<UInt8>,
+  _ runtimeNodeMarks: UnsafeMutablePointer<UInt32>
 ) -> Int {
   var acpi = AcpiInterpreter(host: host)
   guard acpi.load(PinnedTable(bytes: UnsafeRawBufferPointer(start: table, count: length))) == nil
   else { return 0 }
+  var total = 0
   if case .success(let tables) = acpiIdleResourceDependencies(
     &acpi,
     processorUIDs: Array(UnsafeBufferPointer(start: uids, count: cpus)),
     dependencies: UnsafeMutableBufferPointer(start: dependencies, count: dependencyCount),
     powerResources: UnsafeMutableBufferPointer(start: powerResources, count: resourceCount))
   {
-    return tables.dependencyCount + tables.referenceCount
+    total += tables.dependencyCount + tables.referenceCount
+    if var runtime = AcpiIdleResourceRuntime(
+      nodeCapacity: nodeCapacity,
+      dependencies: UnsafeBufferPointer(start: dependencies, count: tables.dependencyCount),
+      powerResources: UnsafeBufferPointer(start: powerResources, count: tables.referenceCount),
+      deviceReferences: UnsafeMutableBufferPointer(start: runtimeDeviceReferences, count: nodeCapacity),
+      externalReferences: UnsafeMutableBufferPointer(start: runtimeExternalReferences, count: nodeCapacity),
+      powerStates: UnsafeMutableBufferPointer(start: runtimePowerStates, count: nodeCapacity),
+      controlKinds: UnsafeMutableBufferPointer(start: runtimeControlKinds, count: nodeCapacity),
+      nodeMarks: UnsafeMutableBufferPointer(start: runtimeNodeMarks, count: nodeCapacity))
+    {
+      if let reference = UnsafeBufferPointer(start: powerResources, count: tables.referenceCount).first {
+        total += runtime.retainResourceExternally(reference.node) ? 1 : 0
+        total += runtime.releaseResourceExternally(reference.node) ? 1 : 0
+      }
+      if let row = UnsafeBufferPointer(start: dependencies, count: tables.dependencyCount).first {
+        total +=
+          runtime.admission(
+            systemStateIndex: row.systemStateIndex, coordination: .osInitiated) == .enterable ? 1 : 0
+      }
+    }
   }
-  return 0
+  return total
 }
 
 // Instantiates processor error-polling evidence decoding in the embedded
