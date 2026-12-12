@@ -198,6 +198,94 @@ public struct GpuKMetalBufferLease: Equatable {
   }
 }
 
+/// The exact object-local memory extent of one texture. Layout, compression
+/// and format determine `bytes`; the composition treats them as trusted
+/// family facts already validated against the texture shape. The extent is
+/// inside the unique charged allocation, but need not fill it: several
+/// independently admitted objects may share one charged payload only through
+/// their own exact aliases and translation references. Texture backing is
+/// data memory: it may carry device read, device write or both, and never
+/// execute access.
+public struct GpuKMetalTextureMemoryPlacement: Equatable {
+  public let allocationOffset: UInt64
+  public let bytes: UInt64
+  public let translationAccess: GpuTranslationAccess
+
+  public init?(
+    allocationOffset: UInt64, bytes: UInt64, translationAccess: GpuTranslationAccess
+  ) {
+    guard bytes != 0, allocationOffset <= UInt64.max - bytes,
+      !translationAccess.execute
+    else { return nil }
+    self.allocationOffset = allocationOffset
+    self.bytes = bytes
+    self.translationAccess = translationAccess
+  }
+}
+
+/// Why memory-backed texture publication was refused.
+public enum GpuKMetalTexturePublicationRefusal: Equatable {
+  /// The allocation ticket is stale or retiring, or the accountant record
+  /// does not match the exact backing composition.
+  case memoryLifetime
+  /// The allocation admission belongs to another process, adapter, device
+  /// epoch or backing proof, or the backing class cannot publish a texture.
+  case wrongComposition
+  /// The object-local texture extent differs from the family-validated
+  /// resident extent, overflows or leaves the charged allocation.
+  case extentMismatch
+  /// The texture memory access does not validate as the same translation
+  /// access the system-memory composition proved.
+  case accessMismatch
+  /// The texture's protected usage bit and the charged memory's protected
+  /// fact differ. Neither side may widen or weaken the protected boundary.
+  case protectionMismatch
+  /// Fixed memory-accountant reference storage was full.
+  case referenceCapacity
+  /// The texture table or family texture-state installation refused the
+  /// object. Every memory-accountant reference taken by this operation was
+  /// rolled back exactly.
+  case objectRefused
+}
+
+/// The result of publishing one memory-backed KMetal texture.
+public enum GpuKMetalTexturePublication: Equatable {
+  case published(GpuKMetalTextureLease)
+  case refused(GpuKMetalTexturePublicationRefusal)
+
+  public var lease: GpuKMetalTextureLease? {
+    guard case .published(let lease) = self else { return nil }
+    return lease
+  }
+}
+
+/// Exact object and memory lifetime of one published memory-backed texture.
+/// The texture table owns client-object lifetime; the accountant tickets own
+/// the object alias and the translation references of the same allocation.
+/// Ending the lease is explicit after object and family translation drain,
+/// never implicit in texture destruction.
+public struct GpuKMetalTextureLease: Equatable {
+  public let texture: KMetalTexture
+  public let placement: GpuKMetalTextureMemoryPlacement
+  public let allocation: KMetalMemoryAllocationTicket
+  public let alias: KMetalMemoryAliasTicket
+  public let dmaTranslation: KMetalMemoryUseTicket?
+  public let gpuTranslation: KMetalMemoryUseTicket
+
+  internal init(
+    texture: KMetalTexture, placement: GpuKMetalTextureMemoryPlacement,
+    allocation: KMetalMemoryAllocationTicket, alias: KMetalMemoryAliasTicket,
+    dmaTranslation: KMetalMemoryUseTicket?, gpuTranslation: KMetalMemoryUseTicket
+  ) {
+    self.texture = texture
+    self.placement = placement
+    self.allocation = allocation
+    self.alias = alias
+    self.dmaTranslation = dmaTranslation
+    self.gpuTranslation = gpuTranslation
+  }
+}
+
 /// Why CPU publication of a device-local object was refused. Mapping and
 /// memory-reference admission are one serialized operation: a refusal after
 /// either side's validation leaves neither a CPU alias nor a pressure-ledger
@@ -293,15 +381,17 @@ public enum GpuKMetalDeviceLocalChargeCompletion: Equatable {
 }
 
 /// Composition between Tarwin's exact GPU memory proofs and KMetal's driver
-/// memory and buffer tables (Tarwin.md section 22.7 rules 1, 2 and 6).
+/// memory, buffer and texture tables (Tarwin.md section 22.7 rules 1, 2 and
+/// 6).
 ///
 /// The kernel-side validators in this package prove which Memory object,
 /// DMA mapping, IOMMU domain, aperture registration, allocation charge,
 /// device and slot epoch form one composition. `KMetalMemoryAccountant`
-/// proves unique byte charging and drain. `KMetalBufferTable` proves local
-/// object lifetime and address ownership. This boundary joins those proofs
-/// in one serialized driver operation so none of them is restated from
-/// client or driver-supplied memory.
+/// proves unique byte charging and drain. `KMetalBufferTable` proves linear
+/// object lifetime and address ownership, while `KMetalTextureTable` proves
+/// texture object lifetime and immutable family-admitted shape. This
+/// boundary joins those proofs in one serialized driver operation so none
+/// is restated from client or driver-supplied memory.
 public enum GpuKMetalMemoryComposition {
   /// Construct the accountant charge proof of one exact backing composition.
   /// The allocation must be live-charged, the backing kind must match, and
@@ -514,6 +604,121 @@ public enum GpuKMetalMemoryComposition {
       installTranslation: installTranslation)
   }
 
+  private static func publishTexture(
+    admission: GpuKMetalMemoryAllocationAdmission,
+    backing: GpuKMetalMemoryBackingComposition,
+    context: borrowing KMetalContext,
+    textures: inout KMetalTextureTable,
+    accountant: inout KMetalMemoryAccountant,
+    binding: UInt64, descriptor: GpuTextureDescriptor, usage: UInt64,
+    placement: GpuKMetalTextureMemoryPlacement,
+    requiresDmaReference: Bool,
+    installTexture: (KMetalTextureAdmission, GpuKMetalTextureMemoryPlacement) -> Bool
+  ) -> GpuKMetalTexturePublication {
+    guard let description = accountant.resolve(admission.ticket), !description.retiring
+    else { return .refused(.memoryLifetime) }
+    guard admissionMatches(
+      admission, backing: backing, context: context, description: description)
+    else { return .refused(.wrongComposition) }
+    guard placement.bytes == descriptor.memoryBytes,
+      placement.allocationOffset < backing.bytes,
+      placement.bytes <= backing.bytes - placement.allocationOffset
+    else { return .refused(.extentMismatch) }
+    switch backing {
+    case .system(let proof):
+      guard proof.translationAccess == placement.translationAccess
+      else { return .refused(.accessMismatch) }
+    case .deviceLocal:
+      break
+    case .firmwareImage(_):
+      return .refused(.wrongComposition)
+    }
+    let protectedTexture = usage & KMetalTextureUsage.protected != 0
+    guard protectedTexture == description.protected else { return .refused(.protectionMismatch) }
+    guard let alias = accountant.beginAlias(admission.ticket)
+    else { return .refused(.referenceCapacity) }
+    var dma: KMetalMemoryUseTicket?
+    if requiresDmaReference {
+      guard let ticket = accountant.beginUse(admission.ticket, kind: .dmaTranslation)
+      else {
+        finishLeaseRollback(alias, nil, nil, accountant: &accountant)
+        return .refused(.referenceCapacity)
+      }
+      dma = ticket
+    }
+    guard let gpu = accountant.beginUse(admission.ticket, kind: .gpuTranslation)
+    else {
+      finishLeaseRollback(alias, dma, nil, accountant: &accountant)
+      return .refused(.referenceCapacity)
+    }
+    guard let texture = textures.create(
+      context: context, binding: binding,
+      width: descriptor.width, height: descriptor.height, depth: descriptor.depth,
+      layers: descriptor.layers, mipLevels: descriptor.mipLevels,
+      sampleCount: descriptor.sampleCount, format: descriptor.format,
+      layout: descriptor.layout, compression: descriptor.compression, usage: usage,
+      admit: { textureAdmission in installTexture(textureAdmission, placement) })
+    else {
+      finishLeaseRollback(alias, dma, gpu, accountant: &accountant)
+      return .refused(.objectRefused)
+    }
+    return .published(
+      GpuKMetalTextureLease(
+        texture: texture, placement: placement, allocation: admission.ticket,
+        alias: alias, dmaTranslation: dma, gpuTranslation: gpu))
+  }
+
+  /// Publish a system-memory texture over an exact object-local extent of
+  /// the charged Memory/DmaBuffer/IOMMU composition. Publication takes one
+  /// object alias, one DMA-translation reference and one GPU-translation
+  /// reference before the texture can resolve. `descriptor.memoryBytes` and
+  /// `placement.bytes` are redundant trusted facts and must match exactly.
+  /// `installTexture` is the family's atomic validation and installation of
+  /// the complete texture admission plus memory placement; a refusal rolls
+  /// back every memory reference this operation took.
+  public static func publishSystemTexture(
+    admission: GpuKMetalMemoryAllocationAdmission,
+    proof: GpuSystemMemoryCompositionProof,
+    context: borrowing KMetalContext,
+    textures: inout KMetalTextureTable,
+    accountant: inout KMetalMemoryAccountant,
+    binding: UInt64, descriptor: GpuTextureDescriptor, usage: UInt64,
+    placement: GpuKMetalTextureMemoryPlacement,
+    installTexture: (KMetalTextureAdmission, GpuKMetalTextureMemoryPlacement) -> Bool
+  ) -> GpuKMetalTexturePublication {
+    publishTexture(
+      admission: admission, backing: .system(proof), context: context,
+      textures: &textures, accountant: &accountant,
+      binding: binding, descriptor: descriptor, usage: usage,
+      placement: placement, requiresDmaReference: true,
+      installTexture: installTexture)
+  }
+
+  /// Publish a device-local texture over an exact object-local extent of a
+  /// registered physical Memory object. Device-local memory has no DMA
+  /// mapping reference; its object alias and GPU translation remain exact
+  /// memory lifetime references. `descriptor.memoryBytes` and
+  /// `placement.bytes` are redundant trusted facts and must match exactly.
+  /// CPU visibility of the aperture object is not authority for a CPU alias;
+  /// such an alias is a separate explicit mapping composition.
+  public static func publishDeviceLocalTexture(
+    admission: GpuKMetalMemoryAllocationAdmission,
+    proof: GpuDeviceMemoryObjectProof,
+    context: borrowing KMetalContext,
+    textures: inout KMetalTextureTable,
+    accountant: inout KMetalMemoryAccountant,
+    binding: UInt64, descriptor: GpuTextureDescriptor, usage: UInt64,
+    placement: GpuKMetalTextureMemoryPlacement,
+    installTexture: (KMetalTextureAdmission, GpuKMetalTextureMemoryPlacement) -> Bool
+  ) -> GpuKMetalTexturePublication {
+    publishTexture(
+      admission: admission, backing: .deviceLocal(proof), context: context,
+      textures: &textures, accountant: &accountant,
+      binding: binding, descriptor: descriptor, usage: usage,
+      placement: placement, requiresDmaReference: false,
+      installTexture: installTexture)
+  }
+
   /// Publish one never-executable CPU alias of a CPU-visible device-local
   /// allocation and account that alias as a charge-retirement reference in
   /// the same serialized operation. `process` must be the live process key
@@ -695,24 +900,57 @@ public enum GpuKMetalMemoryComposition {
     }
   }
 
+  private static func endObjectLease(
+    allocation: KMetalMemoryAllocationTicket,
+    alias: KMetalMemoryAliasTicket,
+    dmaTranslation: KMetalMemoryUseTicket?,
+    gpuTranslation: KMetalMemoryUseTicket,
+    accountant: inout KMetalMemoryAccountant
+  ) -> Bool {
+    guard accountant.contains(alias),
+      let gpu = accountant.resolveUse(gpuTranslation),
+      gpu.allocation == allocation, gpu.kind == .gpuTranslation
+    else { return false }
+    if let dmaTranslation {
+      guard let dma = accountant.resolveUse(dmaTranslation),
+        dma.allocation == allocation, dma.kind == .dmaTranslation
+      else { return false }
+    }
+    guard accountant.endUse(gpuTranslation) else { return false }
+    if let dmaTranslation {
+      guard accountant.endUse(dmaTranslation) else { return false }
+    }
+    return accountant.endAlias(alias)
+  }
+
   /// End the memory lifetime lease of one drained buffer object. The caller
   /// must already have closed the client object and proved that family
   /// execution, device translation and DMA lifetime no longer depend on the
-  /// lease. All tickets are validated before any is ended, so a stale or
-  /// foreign ticket finishes nothing and cannot half-consume the lease.
+  /// lease. All tickets are validated before any is ended, so a stale,
+  /// wrong-kind or foreign ticket finishes nothing and cannot half-consume
+  /// the lease.
   public static func endBufferLease(
     _ lease: GpuKMetalBufferLease,
     accountant: inout KMetalMemoryAccountant
   ) -> Bool {
-    guard accountant.contains(lease.alias), accountant.contains(lease.gpuTranslation)
-    else { return false }
-    if let dma = lease.dmaTranslation {
-      guard accountant.contains(dma) else { return false }
-    }
-    guard accountant.endUse(lease.gpuTranslation) else { return false }
-    if let dma = lease.dmaTranslation {
-      guard accountant.endUse(dma) else { return false }
-    }
-    return accountant.endAlias(lease.alias)
+    endObjectLease(
+      allocation: lease.allocation, alias: lease.alias,
+      dmaTranslation: lease.dmaTranslation, gpuTranslation: lease.gpuTranslation,
+      accountant: &accountant)
+  }
+
+  /// End the memory lifetime lease of one drained texture object. As with a
+  /// buffer lease, client-object destruction and family translation drain are
+  /// the caller's prior proof; this operation consumes exactly the alias,
+  /// optional DMA reference and GPU translation reference admitted for the
+  /// same allocation.
+  public static func endTextureLease(
+    _ lease: GpuKMetalTextureLease,
+    accountant: inout KMetalMemoryAccountant
+  ) -> Bool {
+    endObjectLease(
+      allocation: lease.allocation, alias: lease.alias,
+      dmaTranslation: lease.dmaTranslation, gpuTranslation: lease.gpuTranslation,
+      accountant: &accountant)
   }
 }

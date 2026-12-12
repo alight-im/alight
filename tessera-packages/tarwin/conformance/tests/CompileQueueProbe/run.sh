@@ -25,7 +25,11 @@ exit 0
 EOF
 chmod +x "$fakebin/swiftq"
 for tool in clang swift swiftc ld.lld lld-link llvm-nm llvm-objdump llvm-objcopy; do
-    printf '%s\n' '#!/bin/sh' 'exit 0' >"$fakebin/$tool"
+    cat >"$fakebin/$tool" <<EOF
+#!/bin/sh
+echo "TOOL:\${0##*/} \$*" >>"$log"
+exit 0
+EOF
     chmod +x "$fakebin/$tool"
 done
 
@@ -42,13 +46,14 @@ unset TARWIN_EMBEDDED_TOOLCHAIN_LLVM_NM TARWIN_EMBEDDED_TOOLCHAIN_LLVM_OBJDUMP
 unset TARWIN_EMBEDDED_TOOLCHAIN_LLVM_OBJCOPY
 export CONFORMANCE_QUEUE_HELPER=$queue_helper
 
-# Assembler, compiler, linker and object-inspection invocations are each
-# compile-pipeline work and therefore each one is admitted separately.
+# SwiftPM, assembler, compiler, linker and object-inspection invocations are
+# each compile-pipeline work and therefore each one is admitted separately.
 : >"$log"
 PATH=$test_path sh -c '
     . "$CONFORMANCE_QUEUE_HELPER"
     tarwin_conformance_compile clang -c probe.s -o probe.o
-    tarwin_conformance_compile swift build
+    tarwin_conformance_compile swift build -j 2
+    tarwin_conformance_compile swift test -j 2 --filter CompileQueueProbe
     tarwin_conformance_compile swiftc -c probe.swift -o probe-swift.o
     tarwin_conformance_compile ld.lld probe.o -o probe.elf
     tarwin_conformance_compile lld-link /out:probe.exe probe.obj
@@ -56,7 +61,7 @@ PATH=$test_path sh -c '
     tarwin_conformance_compile llvm-objdump -d probe.o
     tarwin_conformance_compile llvm-nm probe.o
 '
-[ "$(queue_count)" -eq 8 ] || {
+[ "$(queue_count)" -eq 9 ] || {
     echo "conformance compile queue: compile-pipeline commands were not each admitted" >&2
     cat "$log" >&2
     exit 1
@@ -106,6 +111,34 @@ done
     exit 1
 }
 
+# Scripts that discover a toolchain normally hold absolute paths to its
+# standard tools. Those paths are still standard tool identities, so the
+# harness's explicit Embedded toolchain wins over them as well; otherwise a
+# same-named queue shim inside that directory would be admitted as the tool.
+: >"$log"
+PATH=$test_path \
+    TARWIN_EMBEDDED_TOOLCHAIN_SWIFTC=/harness/swiftc \
+    TARWIN_EMBEDDED_TOOLCHAIN_CLANG=/harness/clang \
+    TARWIN_EMBEDDED_TOOLCHAIN_LD_LLD=/harness/ld.lld \
+    sh -c '
+        . "$CONFORMANCE_QUEUE_HELPER"
+        tarwin_conformance_compile /toolchain/bin/swiftc --version
+        tarwin_conformance_compile /toolchain/bin/clang --version
+        tarwin_conformance_compile /toolchain/bin/ld.lld --version
+    '
+for tool in swiftc clang ld.lld; do
+    grep -F "QUEUE:run /harness/$tool --version" "$log" >/dev/null || {
+        echo "conformance compile queue: absolute harness $tool was not preserved" >&2
+        cat "$log" >&2
+        exit 1
+    }
+done
+[ "$(queue_count)" -eq 3 ] || {
+    echo "conformance compile queue: absolute tool rewrite produced the wrong admissions" >&2
+    cat "$log" >&2
+    exit 1
+}
+
 # A tool whose name is not one of the harness's standard shims keeps the
 # caller's exact identity. This is what a nonstandard compiler or object-tool
 # override means when it names its own executable.
@@ -131,6 +164,16 @@ for marker in TARWIN_SCRIPT_QUEUE SWIFTQ_HELD; do
     '
     [ "$(queue_count)" -eq 0 ] || {
         echo "conformance compile queue: $marker nested a further queue admission" >&2
+        cat "$log" >&2
+        exit 1
+    }
+    grep -Fx 'TOOL:clang -c outer.s -o outer.o' "$log" >/dev/null || {
+        echo "conformance compile queue: $marker did not execute the tool inside the admission" >&2
+        cat "$log" >&2
+        exit 1
+    }
+    [ "$(grep -c '^TOOL:' "$log" 2>/dev/null || true)" -eq 1 ] || {
+        echo "conformance compile queue: $marker executed the tool more than once" >&2
         cat "$log" >&2
         exit 1
     }
@@ -179,4 +222,4 @@ grep -F 'swiftq is required for compile, build and test invocations' "$out/missi
     exit 1
 }
 
-echo "conformance compile queue: admissions, harness toolchain identity, outer-admission behavior and missing-equipment refusal passed"
+echo "conformance compile queue: admissions, absolute and harness toolchain identity, outer-admission behavior and missing-equipment refusal passed"

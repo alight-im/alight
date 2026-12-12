@@ -51,7 +51,7 @@ done
 
 (
     export TARWIN_DUMP_EVIDENCE="$work"
-    tarwin_conformance_swiftq swift test \
+    tarwin_conformance_compile swift test \
         --package-path "$here/../tarwin-trace/debug-image" -j 2 \
         --filter guestDumpsOnQemuDevicesHoldTheMemoryTheGuestDumped
 )

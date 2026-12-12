@@ -586,6 +586,197 @@ private func x64MemoryModify(
   #expect(x64Compare([0x6b, 0x03, 0x01], qualification: 0x42) == nil)
 }
 
+@Test func x64MemorySourcePopcntCountsExactlyAndPublishesOnlyZeroEvidence() throws {
+  // POPCNT is operand-sized: sixteen with 0x66, thirty-two by default and
+  // sixty-four with REX.W. F3 is mandatory opcode evidence.
+  let word = try #require(x64Compare([0x66, 0xf3, 0x0f, 0xb8, 0x03],
+    registers: [0: 0x1122_3344_5566_7788]))
+  #expect(word.kind == .popcnt && word.width == 2 && word.instructionLength == 5)
+  let dword = try #require(x64Compare([0xf3, 0x0f, 0xb8, 0x03],
+    registers: [0: UInt64.max]))
+  #expect(dword.width == 4 && dword.instructionLength == 4)
+  let qword = try #require(x64Compare([0xf3, 0x48, 0x0f, 0xb8, 0x03]))
+  #expect(qword.width == 8 && qword.instructionLength == 5)
+  // Operand-size and repeat-class bytes belong to independent prefix groups;
+  // their relative order is not instruction evidence.
+  let reversedWord = try #require(x64Compare([0xf3, 0x66, 0x0f, 0xb8, 0x03]))
+  #expect(reversedWord.width == 2 && reversedWord.instructionLength == 5)
+
+  // The count includes only the architectural memory width. Every status bit
+  // clears except ZF, which reports whether that source was zero.
+  var written: UInt64?
+  let nonzero = word.completeLoad(0xffff_00af, flags: 2 | 0x8d5 | 0x202) { _, value in
+    written = value
+  }
+  #expect(written == 0x1122_3344_5566_0006 && nonzero == 2 | 0x202)
+
+  let zeroFlags = dword.completeLoad(0, flags: 2 | 0x8d5 | 0x202) { _, value in
+    written = value
+  }
+  #expect(written == 0 && zeroFlags == 2 | 0x40 | 0x202)
+}
+
+@Test func x64MemorySourcePopcntRefusesMissingPrefixAndWrongShape() {
+  // Without F3 the 0f b8 bytes are not POPCNT. The operation never writes
+  // memory, never has a register-direct memory exit and requires exact fetch
+  // and aperture evidence like every other represented operation.
+  #expect(x64Compare([0x0f, 0xb8, 0x03]) == nil)
+  #expect(x64Compare([0xf2, 0x0f, 0xb8, 0x03]) == nil)
+  #expect(x64Compare([0xf3, 0x0f, 0xb8, 0x03], qualification: 0x42) == nil)
+  #expect(x64Compare([0xf3, 0x0f, 0xb8, 0xc3]) == nil)
+  #expect(x64Compare([0xf3, 0x0f, 0xb8, 0x03], length: 3) == nil)
+  #expect(x64Compare([0xf3, 0x0f, 0xb8, 0x03], admitted: false) == nil)
+}
+
+@Test func x64MemorySourceAdxDecodesWidthsAndPublishesOnlyItsOwnCarryFlag() throws {
+  // ADCX and ADOX share opcode f6 in the 0f38 map; the mandatory prefix
+  // byte is opcode evidence. It is not a sixteen-bit operand-size override.
+  let adcx = try #require(x64Compare([0x66, 0x0f, 0x38, 0xf6, 0x03],
+    longMode: false, defaultOperand16: true, flags: 1,
+    registers: [0: 0xffff_ffff_ffff_ffff]))
+  #expect(adcx.kind == .adcx && adcx.width == 4 && adcx.instructionLength == 5)
+  let adox = try #require(x64Compare([0xf3, 0x0f, 0x38, 0xf6, 0x03]))
+  #expect(adox.kind == .adox && adox.width == 4)
+  let wide = try #require(x64Compare([0x66, 0x48, 0x0f, 0x38, 0xf6, 0x03]))
+  #expect(wide.kind == .adcx && wide.width == 8 && wide.instructionLength == 6)
+
+  // ADCX consumes CF as it was when the instruction faulted. Its zero result
+  // does not republish ZF or any other arithmetic flag; only CF is replaced.
+  var written: UInt64?
+  let flags = adcx.completeLoad(0, flags: 2 | 0x40 | 0x800) { index, value in
+    #expect(index == 0)
+    written = value
+  }
+  #expect(written == 0 && flags == 2 | 0x40 | 0x800 | 1)
+}
+
+@Test func x64MemorySourceAdxWideAndAdoxCarryEvidenceIsExact() throws {
+  // A sixty-four-bit ADCX wraps with carry-out; the register result is the
+  // low sixty-four bits and unrelated flags remain exactly the completion image.
+  let wide = try #require(x64Compare([0x66, 0x48, 0x0f, 0x38, 0xf6, 0x03],
+    flags: 1, registers: [0: UInt64.max]))
+  var written: UInt64?
+  let wideFlags = wide.completeLoad(0, flags: 2 | 0x40) { _, value in written = value }
+  #expect(written == 0 && wideFlags == 2 | 0x40 | 1)
+
+  // ADOX consumes fault-time OF and publishes the unsigned carry back only in
+  // OF. CF and ZF survive unchanged even though this addition produces zero.
+  let adox = try #require(x64Compare([0xf3, 0x0f, 0x38, 0xf6, 0x03],
+    flags: 0x800, registers: [0: 0xffff_ffff]))
+  written = nil
+  let flags = adox.completeLoad(0, flags: 2 | 1 | 0x40) { _, value in written = value }
+  #expect(written == 0 && flags == 2 | 1 | 0x40 | 0x800)
+
+  // Without carry-out the one affected flag clears while every unrelated bit,
+  // including the ordinary arithmetic status bits, remains untouched.
+  let noCarry = try #require(x64Compare([0x66, 0x0f, 0x38, 0xf6, 0x03],
+    flags: 0, registers: [0: 1]))
+  let cleared = noCarry.completeLoad(1, flags: 2 | 1 | 0x40 | 0x800)
+  #expect(cleared == 2 | 0x40 | 0x800)
+}
+
+@Test func x64MemorySourceAdxRefusesMissingOrWrongMandatoryPrefixAndShape() {
+  // Bare f6, CRC32's F2 class, a write fault, register-direct ModRM and exact
+  // length/aperture mismatch are never ADX memory-source arithmetic. ADCX and
+  // ADOX do not write the memory operand.
+  #expect(x64Compare([0x0f, 0x38, 0xf6, 0x03]) == nil)
+  #expect(x64Compare([0xf2, 0x0f, 0x38, 0xf6, 0x03]) == nil)
+  #expect(x64Compare([0x66, 0x0f, 0x38, 0xf6, 0x03], qualification: 0x42) == nil)
+  #expect(x64Compare([0x66, 0x0f, 0x38, 0xf6, 0xc3]) == nil)
+  #expect(x64Compare([0x66, 0x0f, 0x38, 0xf6, 0x03], length: 4) == nil)
+  #expect(x64Compare([0x66, 0x0f, 0x38, 0xf6, 0x03], admitted: false) == nil)
+  #expect(x64Compare([0x66, 0xf2, 0x0f, 0x38, 0xf6, 0x03]) == nil)
+  #expect(x64Compare([0x66, 0xf3, 0x0f, 0x38, 0xf6, 0x03]) == nil)
+  #expect(x64Compare([0xf3, 0x66, 0x0f, 0x38, 0xf6, 0x03]) == nil)
+}
+
+@Test func x64MemorySourceCrc32DecodesWidthsAndKeepsFlags() throws {
+  // The F2 0f38 forms are one byte by opcode f0, and operand-sized by f1:
+  // sixteen bits with 0x66, thirty-two otherwise and sixty-four with REX.W.
+  let byte = try #require(x64Compare([0xf2, 0x0f, 0x38, 0xf0, 0x03]))
+  #expect(byte.kind == .crc32 && byte.width == 1 && byte.instructionLength == 5)
+  let word = try #require(x64Compare([0x66, 0xf2, 0x0f, 0x38, 0xf1, 0x03]))
+  #expect(word.width == 2 && word.instructionLength == 6)
+  let reversedWord = try #require(x64Compare([0xf2, 0x66, 0x0f, 0x38, 0xf1, 0x03]))
+  #expect(reversedWord.width == 2 && reversedWord.instructionLength == 6)
+  let dword = try #require(x64Compare([0xf2, 0x0f, 0x38, 0xf1, 0x03]))
+  #expect(dword.width == 4 && dword.instructionLength == 5)
+  let qword = try #require(x64Compare([0xf2, 0x48, 0x0f, 0x38, 0xf1, 0x03]))
+  #expect(qword.width == 8 && qword.instructionLength == 6)
+
+  // CRC32 affects no flag, including flags already changed by the machine
+  // owner while the device-read completion was outstanding.
+  var written: UInt64?
+  let flags = byte.completeLoad(1, flags: 0x8d5) { index, word in
+    #expect(index == 0)
+    written = word
+  }
+  #expect(written == 0xf26b_8303 && flags == 0x8d5)
+}
+
+@Test func x64MemorySourceCrc32AccumulatesEachSourceWidthExactly() throws {
+  // These remainders are the reflected CRC32C division of the exact source
+  // width with an initial zero accumulator. Narrow sources contain no implicit
+  // zero extension, while a sixty-four-bit source contributes all eight bytes.
+  let word = try #require(x64Compare([0x66, 0xf2, 0x0f, 0x38, 0xf1, 0x03]))
+  var written: UInt64?
+  _ = word.completeLoad(0x5678, flags: 2) { _, value in written = value }
+  #expect(written == 0x55c9_2a04)
+
+  let dword = try #require(x64Compare([0xf2, 0x0f, 0x38, 0xf1, 0x03]))
+  written = nil
+  _ = dword.completeLoad(0x1234_5678, flags: 2) { _, value in written = value }
+  #expect(written == 0xfa74_5634)
+
+  let qword = try #require(x64Compare([0xf2, 0x48, 0x0f, 0x38, 0xf1, 0x03]))
+  written = nil
+  _ = qword.completeLoad(0x1234_5678, flags: 2) { _, value in written = value }
+  #expect(written == 0x4a4a_6d17)
+}
+
+@Test func x64MemorySourceCrc32CapturesTheLowAccumulatorAndZeroesTheResultUpperHalf() throws {
+  // REX.W makes the destination r64, but both the accumulator input and the
+  // result are its low doubleword; bits sixty-three through thirty-two are
+  // architectural zero after the instruction, never preserved.
+  let access = try #require(
+    x64Compare([0xf2, 0x48, 0x0f, 0x38, 0xf0, 0x03], registers: [0: UInt64.max]))
+  var written: UInt64?
+  _ = access.completeLoad(1, flags: 2) { _, value in written = value }
+  #expect(written == 0x0000_0000_5fe9_2fad)
+
+  // Without REX.W the destination is r32 and likewise zero-extends. Its ModRM
+  // digit is an operand-sized register even though the memory source is a
+  // byte: digit four is ESP, never the legacy high-byte AH lane.
+  let espDestination = try #require(x64Compare([0xf2, 0x0f, 0x38, 0xf0, 0x23],
+    registers: [4: 0xffff_ffff_0000_0000]))
+  #expect(espDestination.register == 4)
+  written = nil
+  _ = espDestination.completeLoad(1, flags: 2) { index, value in
+    #expect(index == 4)
+    written = value
+  }
+  #expect(written == 0xf26b_8303)
+
+  // REX.R extends that operand-sized destination index.
+  let high = try #require(x64Compare([0xf2, 0x44, 0x0f, 0x38, 0xf0, 0x03]))
+  #expect(high.register == 8 && high.width == 1)
+}
+
+@Test func x64MemorySourceCrc32RefusesWrongPrefixDirectionAndShape() {
+  // Without F2 these opcode bytes are MOVBE's scalar moves, represented by
+  // the MOV decoder; F3 is incoherent, writes never occur, register-direct
+  // ModRM is not a memory fault, and exact length/aperture evidence remains
+  // mandatory. Unknown 0f38 operations stay on the architectural escape path.
+  #expect(x64Compare([0x0f, 0x38, 0xf0, 0x03]) == nil)
+  #expect(x64Compare([0x0f, 0x38, 0xf1, 0x03]) == nil)
+  #expect(x64Compare([0xf3, 0x0f, 0x38, 0xf0, 0x03]) == nil)
+  #expect(x64Compare([0xf2, 0x0f, 0x38, 0xf0, 0x03], qualification: 0x42) == nil)
+  #expect(x64Compare([0xf2, 0x0f, 0x38, 0xf0, 0xc3]) == nil)
+  #expect(x64Compare([0xf2, 0x0f, 0x38, 0xf0, 0x03], length: 4) == nil)
+  #expect(x64Compare([0xf2, 0x0f, 0x38, 0xf0, 0x03], admitted: false) == nil)
+  #expect(x64Compare([0xf2, 0x0f, 0x38, 0xf6, 0x03]) == nil)
+}
+
 @Test func x64MemoryDestinationShiftsComposeOrderedEffectsAndExactFlags() throws {
   // shl dword [rbx], 1 (d1 /4). 0x40000000 << 1 sets SF and even low-byte
   // parity; CF is the shifted-out zero and count-one OF is MSB XOR CF.

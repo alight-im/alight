@@ -69,11 +69,11 @@ snapshot_scenario_exec() {  # <script name> <output directory> <arguments for th
 # once more, and its second ending stands.
 compile() {
     local code=0
-    tarwin_conformance_swiftq "$swiftc" "$@" || code=$?
+    tarwin_conformance_compile "$swiftc" "$@" || code=$?
     if ((code >= 128)); then
         echo "the compiler was ended by signal $((code - 128)); compiling again" >&2
         code=0
-        tarwin_conformance_swiftq "$swiftc" "$@" || code=$?
+        tarwin_conformance_compile "$swiftc" "$@" || code=$?
     fi
     return $code
 }

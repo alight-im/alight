@@ -4,8 +4,9 @@
 # Expects: tests (this directory). Sets: tarwin, native, swiftc, clang, lld,
 # objcopy, objdump, nm. Tools are looked up on PATH; SWIFTC, CLANG, LLD,
 # OBJCOPY, OBJDUMP and NM override them. compile-queue.sh admits their uses to
-# the machine-wide compile queue, with the platform harness's explicit
-# toolchain winning over same-named queue shims.
+# the machine-wide compile queue through the conformance harness's boundary,
+# with the platform harness's explicit toolchain winning over same-named queue
+# shims.
 . "$tests/compile-queue.sh"
 tarwin=$(CDPATH= cd -- "$tests/../.." && pwd)
 native_root="$tarwin/../libtessera/app/Backend/Tarwin"

@@ -3,9 +3,9 @@
 // update-interval and configuration commands, and trip-point programming.
 // A sensor that advertises asynchronous reads is read through the delayed
 // response of the platform-to-agent lane when that lane and its interrupt
-// exist; otherwise the same reading shape is taken synchronously. Platform
-// notifications still are not subscribed to: their capability bits remain
-// discovery evidence rather than being silently dropped.
+// exist; otherwise the same reading shape is taken synchronously. Trip-point
+// and continuous-update notifications use the same lane after their exact
+// subscription commands.
 
 import PlatformServices
 import TarwinDeviceKit
@@ -675,8 +675,8 @@ extension SCMIPlatform {
 
   mutating func setSensorTripPointNotifications(sensor: Int, enabled: Bool) throws(DriverError) {
     let description = try sensorDescription(sensor)
-    guard events != nil else {
-      throw .unsupported("the platform interface has no agent-directed event lane")
+    guard let eventChannel = events, eventChannel.capacity >= 3 else {
+      throw .unsupported("the platform interface has no event lane for a trip notification")
     }
     _ = try channel.call(
       SCMIProtocolID.sensor, SensorWire.tripPointNotify,

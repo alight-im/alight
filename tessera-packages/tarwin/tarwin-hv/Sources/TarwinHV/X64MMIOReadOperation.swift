@@ -2,19 +2,26 @@
 /// faulting instruction. These instructions have one memory effect — the
 /// read — but their architectural result is not a plain load of those bytes:
 /// CMP writes only flags, and the memory-source ADD/OR/ADC/SBB/AND/SUB/XOR
-/// forms write an arithmetic result to a register as well as flags. The
-/// ordinary MMIO load completion cannot represent either shape. This type
-/// carries the non-memory operand captured when the instruction faulted and
-/// applies the exact arithmetic when the machine owner supplies the device
-/// bytes.
+/// forms write an arithmetic result to a register as well as flags. CRC32's
+/// memory-source forms also write only their destination register, whose low
+/// thirty-two bits are the incoming accumulator; the thirty-two-bit result
+/// changes no flags. ADCX and ADOX write an addition result while replacing
+/// only CF or OF respectively, and POPCNT writes a population count and its
+/// exact flag image. The ordinary MMIO load completion cannot represent any
+/// of those shapes. This type carries the non-memory operand captured when
+/// the instruction faulted and applies the exact arithmetic when the machine
+/// owner supplies the device bytes.
 ///
 /// The decoder accepts the memory-source integer forms 0x02/0x03 through
 /// 0x32/0x33 in the seven ALU families, CMP's register/memory forms
 /// 0x38...0x3b, CMP's immediate forms 0x80, 0x81 and 0x83 with opcode
 /// digit seven, the TEST register and immediate forms 0x84/0x85 and
 /// 0xf6/0xf7 digit zero, the read-only BT forms 0x0f a3 and 0x0f ba
-/// digit four, and the truncated signed multiply forms IMUL register,memory
-/// (0x0f af) and IMUL register,memory,immediate (0x69 and 0x6b). It does not
+/// digit four, the truncated signed multiply forms IMUL register,memory
+/// (0x0f af) and IMUL register,memory,immediate (0x69 and 0x6b), and CRC32
+/// memory,accumulator forms 0xf2 0x0f 0x38 0xf0/0xf1, the ADX memory-source
+/// ADCX/ADOX forms 0x66/0xf3 0x0f 0x38 0xf6, and the memory-source POPCNT
+/// form 0xf3 0x0f 0xb8. It does not
 /// collapse memory-destination read-modify-write instructions into this
 /// read-only shape. The one-operand multiplication and division digits of
 /// 0xf6/0xf7 are not represented: MUL and the one-operand IMUL write the
@@ -26,7 +33,7 @@ public enum X64MMIOArithmeticKind {
   case test, bt
   case inc, dec, not, neg
   case bts, btr, btc
-  case imul
+  case imul, crc32, adcx, adox, popcnt
   case xadd, cmpxchg, cmpxchg8b
   case rol, ror, rcl, rcr, shl, shr, sar
 }
@@ -45,16 +52,23 @@ public struct X64MMIOReadOperation {
   /// for `cmp r/m, r` and `cmp r/m, imm`; the register-destination ALU forms
   /// and `cmp r, r/m` all use memory as the right operand.
   private let memoryIsLeft: Bool
-  /// The non-memory operand, captured at fault time and masked to the access
-  /// width. A pending instruction cannot observe a later machine-owner
-  /// register rewrite as a second operand fetch.
+  /// The non-memory operand, captured at fault time. Most forms mask it to
+  /// the access width; CRC32 instead captures the destination's low
+  /// doubleword accumulator regardless of the memory source width. A pending
+  /// instruction cannot observe a later machine-owner register rewrite as a
+  /// second operand fetch.
   private let operand: UInt64
   /// The destination register's complete image at fault time, used only to
   /// preserve the architectural bits a byte or word writeback does not own.
   private let originalRegister: UInt64
+  /// Width of the destination-register writeback. This is the memory width
+  /// for the ALU forms; CRC32 has a thirty-two-bit result in an r32 or r64
+  /// destination even when its memory source is narrower or wider.
+  private let outputWidth: UInt64
   /// RFLAGS at fault time. ADC and SBB consume its carry bit as an
-  /// architectural input; for logical operations the otherwise undefined AF
-  /// output deterministically preserves this input image.
+  /// architectural input, ADCX consumes CF and ADOX consumes OF; for logical
+  /// operations the otherwise undefined AF output deterministically preserves
+  /// this input image.
   private let inputFlags: UInt64
   private let byteLane: UInt64
 
@@ -110,6 +124,14 @@ public struct X64MMIOReadOperation {
 
     var operandOverride = false
     var addressOverride = false
+    /// Presence of the operand-size byte and the most recent repeat-class
+    /// byte. These are independent legacy prefix groups, so their relative
+    /// order is not instruction evidence; in particular the sixteen-bit
+    /// POPCNT and CRC32 forms carry both 0x66 and their mandatory repeat
+    /// byte. For ADCX, ADOX, CRC32 and POPCNT these bytes are mandatory
+    /// opcode evidence as well as their ordinary prefix effects.
+    var prefix66 = false
+    var repeatPrefix: UInt8 = 0
     // A REX byte is authority only when it immediately precedes the opcode.
     // An intervening legacy prefix cancels its width and register-extension
     // bits even though the byte remains part of the instruction length.
@@ -117,6 +139,7 @@ public struct X64MMIOReadOperation {
     var rexW = false
     var rexR = false
     var opcodeEscape = false
+    var opcodeMap38 = false
     var opcode: UInt8 = 0
     var haveOpcode = false
 
@@ -124,6 +147,12 @@ public struct X64MMIOReadOperation {
       guard let byte = nextByte() else { return nil }
       // No legacy prefix may intervene between 0x0f and its opcode byte.
       if opcodeEscape {
+        // 0x0f 0x38 introduces the three-byte map; its third byte is the
+        // operation. No legacy prefix may intervene in either escape position.
+        if byte == 0x38 && !opcodeMap38 {
+          opcodeMap38 = true
+          continue
+        }
         opcode = byte
         haveOpcode = true
         continue
@@ -139,6 +168,7 @@ public struct X64MMIOReadOperation {
         rexW = false
         rexR = false
         operandOverride = true
+        prefix66 = true
         rexPresent = false
       case 0x67:
         rexW = false
@@ -146,11 +176,12 @@ public struct X64MMIOReadOperation {
         addressOverride = true
         rexPresent = false
       case 0xf2, 0xf3:
-        // Repeat bytes have no string meaning on these integer operations
-        // and do not change the memory effect. They remain prefix bytes for
-        // exact length decode.
+        // Repeat bytes have no string meaning on the ordinary integer
+        // operations, where they remain exact length bytes. For the
+        // prefix-sensitive forms they are mandatory opcode evidence instead.
         rexW = false
         rexR = false
+        repeatPrefix = byte
         rexPresent = false
       case 0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65:
         // Segment selection is already reflected in the faulting address.
@@ -194,21 +225,46 @@ public struct X64MMIOReadOperation {
     let operation: X64MMIOArithmeticKind
 
     if opcodeEscape {
-      switch opcode {
-      case 0xa3:
-        operation = .bt
-        memoryIsLeft = true
-        writesRegister = false
-      case 0xba:
-        operation = .bt
-        memoryIsLeft = true
-        writesRegister = false
-        usesRegisterOperand = false
-        requiredDigit = 4
-      case 0xaf:
-        operation = .imul
-      default:
-        return nil
+      if opcodeMap38 {
+        switch opcode {
+        case 0xf0, 0xf1:
+          guard repeatPrefix == 0xf2 else { return nil }
+          operation = .crc32
+        case 0xf6:
+          // ADCX and ADOX are alternative prefix-selected interpretations
+          // of the same opcode. A stream carrying both selector classes is
+          // contradictory rather than evidence for either one.
+          if prefix66 && repeatPrefix == 0 {
+            operation = .adcx
+          } else if !prefix66 && repeatPrefix == 0xf3 {
+            operation = .adox
+          } else {
+            return nil
+          }
+        default:
+          return nil
+        }
+      } else {
+        switch opcode {
+        case 0xa3:
+          operation = .bt
+          memoryIsLeft = true
+          writesRegister = false
+        case 0xba:
+          operation = .bt
+          memoryIsLeft = true
+          writesRegister = false
+          usesRegisterOperand = false
+          requiredDigit = 4
+        case 0xaf:
+          operation = .imul
+        case 0xb8:
+          // POPCNT is this encoding only with its mandatory F3 prefix.
+          guard repeatPrefix == 0xf3 else { return nil }
+          operation = .popcnt
+        default:
+          return nil
+        }
       }
     } else {
       switch opcode {
@@ -251,14 +307,27 @@ public struct X64MMIOReadOperation {
     }
 
     switch opcode {
+    case 0xf6 where opcodeMap38:
+      // The 0x66 of ADCX is a mandatory opcode prefix, not a sixteen-bit
+      // operand-size override. ADX is thirty-two-bit unless REX.W promotes it.
+      accessWidth = rexW ? 8 : 4
     case 0x80, 0xf6:
       accessWidth = 1
     case 0x81, 0x83, 0xf7:
       accessWidth = operandWidth
+    case 0xf0 where opcodeMap38:
+      accessWidth = 1
+    case 0xf1 where opcodeMap38:
+      accessWidth = operandWidth
     default:
       accessWidth = opcodeEscape ? operandWidth : ((opcode & 1) == 0 ? 1 : operandWidth)
     }
-    byteRegisterOperand = accessWidth == 1
+    // CRC32's byte memory form still has an r32/r64 destination: its ModRM
+    // register field never names AH/CH/DH/BH the way a byte ALU destination
+    // does. Every other byte memory-source form represented here does have a
+    // byte register operand.
+    byteRegisterOperand = accessWidth == 1 && operation != .crc32
+    let outputWidth: UInt64 = operation == .crc32 ? (rexW ? 8 : 4) : accessWidth
 
     guard let modrm = nextByte() else { return nil }
     let mod = modrm >> 6
@@ -352,7 +421,13 @@ public struct X64MMIOReadOperation {
     if usesRegisterOperand {
       let raw = readGPR(registerIndex)
       originalRegister = raw
-      operand = accessWidth == 1 && byteLane != 0 ? (raw >> 8) & 0xff : raw & Self.mask(accessWidth)
+      if operation == .crc32 {
+        // The accumulator input is always the destination's low doubleword,
+        // independent of the source width or REX.W's destination width.
+        operand = raw & 0xffff_ffff
+      } else {
+        operand = accessWidth == 1 && byteLane != 0 ? (raw >> 8) & 0xff : raw & Self.mask(accessWidth)
+      }
     } else {
       originalRegister = 0
       operand = immediateOperand
@@ -365,6 +440,7 @@ public struct X64MMIOReadOperation {
     self.originalRegister = originalRegister
     inputFlags = flags
     self.byteLane = byteLane
+    self.outputWidth = outputWidth
     self.register = writesRegister ? registerIndex : x64MMIONoTargetRegister
     kind = operation
   }
@@ -393,10 +469,10 @@ public struct X64MMIOReadOperation {
   }
 
   private func registerWriteback(_ result: UInt64) -> UInt64 {
-    let masked = result & Self.mask(width)
-    if width == 8 { return masked }
-    if width == 4 { return masked & 0xffff_ffff }
-    if width == 2 { return (originalRegister & ~UInt64(0xffff)) | masked }
+    let masked = result & Self.mask(outputWidth)
+    if outputWidth == 8 { return masked }
+    if outputWidth == 4 { return masked & 0xffff_ffff }
+    if outputWidth == 2 { return (originalRegister & ~UInt64(0xffff)) | masked }
     let shift = byteLane * 8
     let laneMask = UInt64(0xff) << shift
     return (originalRegister & ~laneMask) | ((masked & 0xff) << shift)
@@ -410,6 +486,75 @@ public struct X64MMIOReadOperation {
     _ kind: X64MMIOArithmeticKind, left: UInt64, right: UInt64, width: UInt64,
     inputFlags: UInt64, flags: UInt64
   ) -> (result: UInt64, flags: UInt64) {
+    if kind == .crc32 {
+      // CRC32C accumulation over the source operand's reflected bytes. Its
+      // division polynomial is 0x11edc6f41; reflected byte-at-a-time feedback
+      // with term 0x82f63b78 is the same remainder. The incoming accumulator
+      // is the destination's low doubleword, source bytes are consumed
+      // least-significant first, the result is always thirty-two bits and no
+      // status flag changes.
+      var crc = left & 0xffff_ffff
+      let source = right & Self.mask(width)
+      var byteIndex: UInt64 = 0
+      while byteIndex < width {
+        crc ^= (source >> (byteIndex * 8)) & 0xff
+        var bitIndex = 0
+        while bitIndex < 8 {
+          let feedback = crc & 1 != 0
+          crc >>= 1
+          if feedback { crc ^= 0x82f6_3b78 }
+          bitIndex += 1
+        }
+        byteIndex += 1
+      }
+      return (crc, flags)
+    }
+
+    if kind == .popcnt {
+      // POPCNT's source is memory (`right` in this decoder's operand order).
+      // Its count is exact at the access width; every status flag clears
+      // except ZF, which alone reports whether the source was zero.
+      let source = right & Self.mask(width)
+      var count: UInt64 = 0
+      var bitIndex: UInt64 = 0
+      while bitIndex < width * 8 {
+        if source & (UInt64(1) << bitIndex) != 0 { count += 1 }
+        bitIndex += 1
+      }
+      let statusMask = UInt64(1) | UInt64(1) << 2 | UInt64(1) << 4 | UInt64(1) << 6
+        | UInt64(1) << 7 | UInt64(1) << 11
+      var next = flags & ~statusMask
+      if source == 0 { next |= UInt64(1) << 6 }
+      return (count, next)
+    }
+
+    if kind == .adcx || kind == .adox {
+      // ADX adds the destination, source and exactly one incoming carry-like
+      // flag. ADCX publishes the unsigned carry in CF and leaves every other
+      // flag untouched; ADOX publishes that same unsigned carry in OF and
+      // leaves CF untouched. Neither instruction publishes signed overflow or
+      // any zero/sign/parity evidence.
+      let mask = Self.mask(width)
+      let left = left & mask
+      let right = right & mask
+      let carryIn: UInt64 = kind == .adcx ? inputFlags & 1 : (inputFlags >> 11) & 1
+      let result: UInt64
+      let carryOut: Bool
+      if width == 8 {
+        result = left &+ right &+ carryIn
+        carryOut = result < left || (carryIn != 0 && result == left)
+      } else {
+        let full = left + right + carryIn
+        result = full & mask
+        carryOut = full > mask
+      }
+      if kind == .adcx {
+        return (result, carryOut ? flags | 1 : flags & ~UInt64(1))
+      }
+      let overflowFlag = UInt64(1) << 11
+      return (result, carryOut ? flags | overflowFlag : flags & ~overflowFlag)
+    }
+
     let mask = Self.mask(width)
     let left = left & mask
     let right = right & mask
@@ -644,11 +789,12 @@ public struct X64MMIOReadOperation {
       default: result = left
       }
       carryOut = selected
-    case .imul, .rol, .ror, .rcl, .rcr, .shl, .shr, .sar, .cmpxchg8b:
+    case .imul, .crc32, .adcx, .adox, .popcnt, .rol, .ror, .rcl, .rcr, .shl, .shr, .sar, .cmpxchg8b:
       // These operations evaluate and publish in their own exact clauses
       // above and never reach the shared integer publication. CMPXCHG8B is
       // decoded only by the memory-destination state machine, whose compare
-      // affects ZF alone.
+      // affects ZF alone; CRC32 has no flag result at all, and the ADX forms
+      // publish their one carry-like flag in their own clauses.
       result = left
     }
 

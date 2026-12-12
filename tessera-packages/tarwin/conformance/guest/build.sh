@@ -131,7 +131,7 @@ if [ ! -s "$loader_fixture/loader-image.elf" ] || [ ! -s "$loader_fixture/loader
     || newer "$loader_fixture/loader-image.elf" "$loader_extract" "$loader_archive" \
         "$here/build.sh"; then
     rm -f "$loader_fixture/loader-image.elf" "$loader_fixture/loader-root.der"
-    tarwin_conformance_swiftq "$swiftc" -O "$loader_extract" -o "$loader_fixture/extract"
+    tarwin_conformance_compile "$swiftc" -O "$loader_extract" -o "$loader_fixture/extract"
     "$loader_fixture/extract" "$loader_archive" \
         "$loader_fixture/loader-image.elf" "$loader_fixture/loader-root.der"
 fi
@@ -145,7 +145,7 @@ if [ ! -x "$probe_fixture_tool" ] \
     || newer "$probe_fixture_tool" "$root/tarwin-loader/Sources" "$root/tarwin-loader/Package.swift" \
         "$root/tarwin-security/Sources" "$here/build.sh"; then
     rm -rf "$probe_fixture_scratch"
-    tarwin_conformance_swiftq swift build --package-path "$root/tarwin-loader" \
+    tarwin_conformance_compile swift build --package-path "$root/tarwin-loader" \
         --scratch-path "$probe_fixture_scratch" -c release -j 2 \
         --product probe-fixture >&2
 fi
@@ -153,9 +153,9 @@ fi
 # The Probes cases enter compiled probes: the probe compiler, built for this
 # host, verifies and links probes/*.swift for each architecture below.
 probe_compiler="$root/tarwin-probe/compiler"
-tarwin_conformance_swiftq swift build -j 2 --package-path "$probe_compiler" \
+tarwin_conformance_compile swift build -j 2 --package-path "$probe_compiler" \
     --product tarwin-probe-build >&2
-probe_build=$(tarwin_conformance_swiftq swift build --package-path "$probe_compiler" --show-bin-path)/tarwin-probe-build
+probe_build=$(tarwin_conformance_compile swift build --package-path "$probe_compiler" --show-bin-path)/tarwin-probe-build
 # Compile one probe for $arch: its name in the image, its hook, its source,
 # then its maps. Leaves the text and, for boot/probe-fixture.S, the entry's
 # offset in the text and the verified worst-case cost. The wide-ring probe is
@@ -270,7 +270,7 @@ drivers/virtio/Sources/VirtioBlockService" ;;
     stale=
     compile() {
         # shellcheck disable=SC2086
-        tarwin_conformance_swiftq "$swiftc" -target "$target" -wmo -parse-as-library \
+        tarwin_conformance_compile "$swiftc" -target "$target" -wmo -parse-as-library \
             -enable-experimental-feature Embedded -enable-experimental-feature Extern \
             -enable-experimental-feature RawLayout -enable-experimental-feature Volatile \
             -enable-builtin-module -Xfrontend -disable-stack-protector \
@@ -358,7 +358,7 @@ drivers/virtio/Sources/VirtioBlockService" ;;
     compile -O -module-name GuestMain -c "$here"/Sources/GuestMain/*.swift "$dir/Build.swift" \
         -o "$dir/GuestMain.o"
     # shellcheck disable=SC2086
-    tarwin_conformance_swiftq "$clang" -target "$target" $asmflags -c "$here/boot/$arch.S" -o "$dir/boot.o"
+    tarwin_conformance_compile "$clang" -target "$target" $asmflags -c "$here/boot/$arch.S" -o "$dir/boot.o"
     arch_loader_fixture="$dir/loader-fixture"
     mkdir -p "$arch_loader_fixture"
     if [ "$arch" = aarch64 ]; then
@@ -369,7 +369,7 @@ drivers/virtio/Sources/VirtioBlockService" ;;
             "$arch_loader_fixture/loader-root.der" >&2
     fi
     # shellcheck disable=SC2086
-    tarwin_conformance_swiftq "$clang" -target "$target" $asmflags -I "$arch_loader_fixture" \
+    tarwin_conformance_compile "$clang" -target "$target" $asmflags -I "$arch_loader_fixture" \
         -c "$here/boot/loader-fixture.S" -o "$dir/loader-fixture.o"
     probe_image tally scheduler "$here/probes/tally.swift" \
         --map array:64:8 --map percpu:8:8 --map hash:64:24 --map ring:64:24
@@ -390,30 +390,30 @@ drivers/virtio/Sources/VirtioBlockService" ;;
     record_image file file-event 6
     record_image audit audit 5
     # shellcheck disable=SC2086
-    tarwin_conformance_swiftq "$clang" -target "$target" $asmflags -I "$dir" \
+    tarwin_conformance_compile "$clang" -target "$target" $asmflags -I "$dir" \
         -c "$here/boot/probe-fixture.S" -o "$dir/probe-fixture.o"
     # shellcheck disable=SC2086
-    tarwin_conformance_swiftq "$clang" -target "$target" $asmflags -I "$dir" \
+    tarwin_conformance_compile "$clang" -target "$target" $asmflags -I "$dir" \
         -c "$here/boot/signed-probe-fixture.S" -o "$dir/signed-probe-fixture.o"
     # shellcheck disable=SC2086
-    tarwin_conformance_swiftq "$clang" -target "$target" $asmflags \
+    tarwin_conformance_compile "$clang" -target "$target" $asmflags \
         -c "$root/tarwin-probe/Sources/TarwinProbeEntryAsm/Enter.S" -o "$dir/probe-enter.o"
     # shellcheck disable=SC2086
-    tarwin_conformance_swiftq "$clang" -target "$target" $asmflags \
+    tarwin_conformance_compile "$clang" -target "$target" $asmflags \
         -c "$here/boot/debug-stop.S" -o "$dir/debug-stop.o"
     # The Storage cases: the NIST XTS vectors TRFS's external-reference
     # tests hold, and the AES-instruction routines of this architecture
     # (the other two files assemble to nothing).
     # shellcheck disable=SC2086
-    tarwin_conformance_swiftq "$clang" -target "$target" $asmflags \
+    tarwin_conformance_compile "$clang" -target "$target" $asmflags \
         -I "$root/trfs/external-reference/vectors" \
         -c "$here/boot/storage-fixture.S" -o "$dir/storage-fixture.o"
     for aes in X64 Aarch64 Rv64; do
         # shellcheck disable=SC2086
-        tarwin_conformance_swiftq "$clang" -target "$target" $asmflags \
+        tarwin_conformance_compile "$clang" -target "$target" $asmflags \
             -c "$root/trfs/Sources/TRFSAesAsm/$aes.S" -o "$dir/trfs-aes-$aes.o"
     done
-    tarwin_conformance_swiftq "$lld" -T "$here/boot/$arch.ld" --gc-sections -z max-page-size=4096 \
+    tarwin_conformance_compile "$lld" -T "$here/boot/$arch.ld" --gc-sections -z max-page-size=4096 \
         -o "$dir/guest.elf" "$dir/boot.o" "$dir/loader-fixture.o" "$dir/probe-fixture.o" \
         "$dir/signed-probe-fixture.o" "$dir/probe-enter.o" "$dir/debug-stop.o" "$dir/storage-fixture.o" \
         "$dir/trfs-aes-X64.o" "$dir/trfs-aes-Aarch64.o" "$dir/trfs-aes-Rv64.o" \

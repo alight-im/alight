@@ -411,11 +411,12 @@ It also assembles the counter and thread-pointer routines for each target,
 requires exactly one counter instruction in the counter routine and links
 both with the library. Every assembler, compiler, linker and object-tool
 invocation of the embedded compile and target probe is one machine-wide
-compile-queue admission; when the enclosing platform gate already holds that
-admission, the scripts use the real toolchain directly rather than nesting a
-queue wait. `Tests/CompileQueueProbe/run.sh` proves that boundary with fake
-tools, including harness toolchain identity, outer-admission behavior and
-missing-queue refusal.
+compile-queue admission through the conformance harness's compile boundary;
+when the enclosing platform gate already holds that admission, the scripts use
+the real toolchain directly rather than nesting a queue wait.
+`Tests/CompileQueueProbe/run.sh` proves LibTessera's entry point uses that
+boundary with fake tools, including harness toolchain identity,
+outer-admission behavior and missing-queue refusal.
 
     Tests/TargetProbe/run.sh [aarch64|x64|rv64 ...]
 

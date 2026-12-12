@@ -571,8 +571,13 @@ runs on the tree itself.
   linked ELF into PE32+; LLVM has no RISC-V PE/COFF target).
 
 `TARWIN_E2E_TOOLS` names a directory that keeps the host tool builds and
-the copy of the tree between runs. `run.sh` works from its own directory, so paths given in the
-environment are absolute. All Swift builds run at lowered priority with two jobs.
+the copy of the tree between runs. `run.sh` works from its own directory, so
+paths given in the environment are absolute. All Swift builds run at lowered
+priority with two jobs. SwiftPM builds and direct compiler, assembler and
+linker invocations are separate machine-wide compile-queue admissions through
+the conformance harness's toolchain-preserving boundary; when the caller
+already admitted the whole script as one compile job they run inside that
+admission instead of nesting another queue wait.
 
 ## Host package
 

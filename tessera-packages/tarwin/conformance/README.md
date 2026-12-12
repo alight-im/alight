@@ -16,17 +16,21 @@ swift run --package-path conformance tarwin-conformance --train refs.tsv /absolu
 ```
 
 The host-suite runner and shell validators share one compile discipline:
-every Swift compile, SwiftPM build or test they start is submitted as
-`swiftq run …`, while QEMU, debuggers and already-built witness executables
-remain ordinary child processes. `conformance/swiftq.sh` provides
-`tarwin_conformance_compile` for direct assembler, compiler, linker and
-object-tool invocations; it submits the real harness toolchain named by the
+every Swift compile, SwiftPM build or test they start is machine-wide queue
+work, while QEMU, debuggers and already-built witness executables remain
+ordinary child processes. `conformance/swiftq.sh` provides
+`tarwin_conformance_compile` for the standard compile pipeline: SwiftPM
+build and test invocations plus direct assembler, compiler, linker and
+object-tool invocations. Outside an existing admission it submits that work
+as `swiftq run …` with the real harness toolchain named by the
 `TARWIN_EMBEDDED_TOOLCHAIN_*` variables rather than a same-named queue shim,
-and a script already admitted as one compile job runs the tool inside that
-admission instead of nesting another queue wait. `swiftq` is found on
-`PATH`; `TARWIN_SWIFTQ` names another queue command or executable. A
-validator or host-suite entry without the queue has missing harness evidence
-and stops before compiling rather than bypassing the machine-wide limit.
+whether the invocation names a standard tool on `PATH` or an absolute
+toolchain path whose basename is that standard tool. A script already
+admitted as one compile job runs the tool inside that admission instead of
+nesting another queue wait. `swiftq` is found on `PATH`; `TARWIN_SWIFTQ`
+names another queue command or executable. A validator or host-suite entry
+without the queue has missing harness evidence and stops before compiling
+rather than bypassing the machine-wide limit.
 
 Use the train owner's inventory of **all** reference devices. Each non-comment row begins with eight tab-separated fields: `physical arch serial tarwin-build linux-build battery nested confidential`. Architectures: aarch64, x64, rv64. Append a ninth field, `vmx` or `svm`, for x64 only; an old x64 row with no identified backend cannot pass. Flags: yes/no from hardware discovery. Build identifiers name unique immutable builds; the Linux identifier must be the latest stable mainline configured per workload, not a distro version. The same serial must denote the same physical machine across reboots. Bind these identifiers to measured boot logs, approved reference inventory, compiler/options, workload versions and board configuration in the archived capture. The runner cannot authenticate a lab operator's claims.
 

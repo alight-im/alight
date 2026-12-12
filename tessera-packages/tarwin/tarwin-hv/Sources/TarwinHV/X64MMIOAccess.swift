@@ -51,6 +51,9 @@ public struct X64MMIOAccess {
 
   private let outputWidth: UInt64
   private let signExtend: Bool
+  /// True for MOVBE, whose memory bytes are byte-reversed in the register
+  /// operand in both directions. Other scalar moves copy their bytes in order.
+  private let byteReverse: Bool
   private let byteLane: UInt64
   private let immediate: UInt64?
   private let originalRegister: UInt64
@@ -112,10 +115,14 @@ public struct X64MMIOAccess {
     var rexPresent = false
     var rexW = false
     var rexR = false
-    /// The last group-1 prefix byte of a legacy encoding: 0x66, 0xf2 or 0xf3.
-    /// For the vector opcodes that byte is the mandatory prefix class; when
-    /// several appear the architecturally effective one is the last.
+    /// The most recent 0x66, 0xf2 or 0xf3 prefix byte of a legacy encoding.
+    /// For the vector opcodes that byte is the mandatory-prefix evidence.
     var mandatory: UInt8 = 0
+    /// Whether any repeat-class byte is present, independent of the
+    /// operand-size byte. Prefix order across those distinct legacy groups
+    /// is not instruction evidence, so scalar MOVBE cannot let a later 0x66
+    /// hide the F2 that names CRC32 or the F3 that makes it invalid.
+    var repeatBytePresent = false
     var vex = false
     var vexL = false
     var vexW = false
@@ -163,6 +170,7 @@ public struct X64MMIOAccess {
         rexW = false
         rexR = false
         mandatory = byte
+        repeatBytePresent = true
         rexPresent = false
       case 0x26, 0x2e, 0x36, 0x3e, 0x64, 0x65:
         // Segment override selection affects translation, which the caller's
@@ -249,6 +257,7 @@ public struct X64MMIOAccess {
     var accessWidth: UInt64 = 0
     var outputWidth: UInt64 = 0
     var signExtend = false
+    var byteReverse = false
     var byteLane: UInt64 = 0
     var immediate: UInt64? = nil
     var target: UInt64? = nil
@@ -260,7 +269,7 @@ public struct X64MMIOAccess {
     var vectorShape: UInt8 = 0
 
     // The prefix class of a vector opcode: for a VEX encoding its pp field,
-    // for a legacy encoding the last group-1 byte, zero when there is none.
+    // for a legacy encoding the most recent prefix byte, zero when there is none.
     let prefixed = vex || evex
     let class66 = prefixed ? vexPP == 1 : mandatory == 0x66
     let classF3 = prefixed ? vexPP == 2 : mandatory == 0xf3
@@ -364,6 +373,26 @@ public struct X64MMIOAccess {
         extended = byte
       }
       switch extended {
+      case 0x38:
+        // Three-byte map 0x38. MOVBE is its plain scalar memory move: F0
+        // loads memory into the register byte-reversed and F1 stores the
+        // register byte-reversed. The 0x66 prefix remains the operand-size
+        // override for MOVBE, while F2 names CRC32 instead, so a mandatory
+        // repeat class is never collapsed into a byte-reversed move. There
+        // are no VEX or EVEX MOVBE encodings in this decoder's maps.
+        guard let third = nextByte(), !vex, !evex, !repeatBytePresent
+        else { return nil }
+        switch third {
+        case 0xf0:
+          guard readFault else { return nil }
+        case 0xf1:
+          guard writeFault else { return nil }
+        default:
+          return nil
+        }
+        accessWidth = operandWidth
+        outputWidth = operandWidth
+        byteReverse = true
       case 0xb6, 0xbe, 0xb7, 0xbf:
         guard readFault, !vex, !evex else { return nil }
         accessWidth = extended == 0xb6 || extended == 0xbe ? 1 : 2
@@ -494,6 +523,7 @@ public struct X64MMIOAccess {
     self.vector = vector
     self.outputWidth = outputWidth
     self.signExtend = signExtend
+    self.byteReverse = byteReverse
     self.byteLane = byteLane
     self.immediate = immediate
     self.vectorShape = vectorShape
@@ -506,9 +536,17 @@ public struct X64MMIOAccess {
     width == 8 ? UInt64.max : (UInt64(1) << (width * 8)) - 1
   }
 
+  private static func byteReversed(_ value: UInt64, width: UInt64) -> UInt64 {
+    var result: UInt64 = 0
+    for byte in 0..<width {
+      result |= ((value >> (byte * 8)) & 0xff) << ((width - byte - 1) * 8)
+    }
+    return result
+  }
+
   private func registerValue(_ value: UInt64) -> UInt64 {
-    if width == 1 && byteLane != 0 { return (value >> 8) & 0xff }
-    return value & Self.mask(width)
+    let selected = width == 1 && byteLane != 0 ? (value >> 8) & 0xff : value & Self.mask(width)
+    return byteReverse ? Self.byteReversed(selected, width: width) : selected
   }
 
   public func exit(readGPR: (UInt64) -> UInt64) -> ExitRecord {
@@ -538,6 +576,7 @@ public struct X64MMIOAccess {
     guard !write, !vector, register != x64MMIONoTargetRegister else { return }
     let accessMask = Self.mask(width)
     var data = value & accessMask
+    if byteReverse { data = Self.byteReversed(data, width: width) }
     if signExtend && data & (UInt64(1) << (width * 8 - 1)) != 0 {
       data |= ~accessMask
     }

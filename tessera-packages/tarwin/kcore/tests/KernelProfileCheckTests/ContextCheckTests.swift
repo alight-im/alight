@@ -1391,6 +1391,133 @@ private func recursionDiagnostics(in sil: String, module: String) -> [String] {
     """)
   #expect(diagnostics(of: exactComparison).isEmpty)
 
+  // The compiler's ordinary high-level spelling does not contain a raw
+  // comparison builtin: integer literals are constructed through core
+  // `Int.init(_builtinIntegerLiteral:)`, equality is the concrete core
+  // `static Int.==`, and the branch consumes `Bool._value`. Those direct
+  // core operations preserve the same exact edge.
+  let exactHighLevelComparison = program(body: """
+    bb0:
+      %40 = metatype $@thin Int.Type
+      %41 = integer_literal $Builtin.IntLiteral, 4, loc "ex.swift":2:9, scope 2
+      %42 = function_ref @$sSi22_builtinIntegerLiteralSiBI_tcfC : $@convention(method) (Builtin.IntLiteral, @thin Int.Type) -> Int, loc "ex.swift":2:9, scope 2
+      %43 = apply %42(%41, %40) : $@convention(method) (Builtin.IntLiteral, @thin Int.Type) -> Int, loc "ex.swift":2:9, scope 2
+      %44 = integer_literal $Builtin.IntLiteral, 4, loc "ex.swift":2:14, scope 2
+      %45 = apply %42(%44, %40) : $@convention(method) (Builtin.IntLiteral, @thin Int.Type) -> Int, loc "ex.swift":2:14, scope 2
+      %46 = function_ref @$sSi2eeoiySbSi_SitFZ : $@convention(method) (Int, Int, @thin Int.Type) -> Bool, loc "ex.swift":2:11, scope 2
+      %47 = apply %46(%43, %45, %40) : $@convention(method) (Int, Int, @thin Int.Type) -> Bool, loc "ex.swift":2:11, scope 2
+      %48 = struct_extract %47, #Bool._value, loc "ex.swift":2:11, scope 2
+      cond_br %48, bb1, bb2, loc "ex.swift":2:5, scope 2
+    bb1:
+      \(indented(save))
+      \(indented(use))
+      \(indented(restore))
+      br bb3, loc "ex.swift":6:3, scope 2
+    bb2:
+      \(indented(use))
+      br bb3, loc "ex.swift":7:3, scope 2
+    \(epilogue)
+    """)
+  #expect(diagnostics(of: exactHighLevelComparison).isEmpty)
+
+  // Concrete high-level arithmetic is exact in the same proof: `4 + 5 == 9`
+  // selects only the correctly bracketed edge even though every operation is
+  // a core-library application rather than a raw builtin instruction.
+  let exactHighLevelArithmeticComparison = program(body: """
+    bb0:
+      %40 = metatype $@thin Int.Type
+      %41 = integer_literal $Builtin.IntLiteral, 4, loc "ex.swift":2:9, scope 2
+      %42 = function_ref @$sSi22_builtinIntegerLiteralSiBI_tcfC : $@convention(method) (Builtin.IntLiteral, @thin Int.Type) -> Int, loc "ex.swift":2:9, scope 2
+      %43 = apply %42(%41, %40) : $@convention(method) (Builtin.IntLiteral, @thin Int.Type) -> Int, loc "ex.swift":2:9, scope 2
+      %44 = integer_literal $Builtin.IntLiteral, 5, loc "ex.swift":2:13, scope 2
+      %45 = apply %42(%44, %40) : $@convention(method) (Builtin.IntLiteral, @thin Int.Type) -> Int, loc "ex.swift":2:13, scope 2
+      %46 = function_ref @$sSi1poiyS2i_SitFZ : $@convention(method) (Int, Int, @thin Int.Type) -> Int, loc "ex.swift":2:11, scope 2
+      %47 = apply %46(%43, %45, %40) : $@convention(method) (Int, Int, @thin Int.Type) -> Int, loc "ex.swift":2:11, scope 2
+      %48 = integer_literal $Builtin.IntLiteral, 9, loc "ex.swift":2:18, scope 2
+      %49 = apply %42(%48, %40) : $@convention(method) (Builtin.IntLiteral, @thin Int.Type) -> Int, loc "ex.swift":2:18, scope 2
+      %50 = function_ref @$sSi2eeoiySbSi_SitFZ : $@convention(method) (Int, Int, @thin Int.Type) -> Bool, loc "ex.swift":2:15, scope 2
+      %51 = apply %50(%47, %49, %40) : $@convention(method) (Int, Int, @thin Int.Type) -> Bool, loc "ex.swift":2:15, scope 2
+      %52 = struct_extract %51, #Bool._value, loc "ex.swift":2:15, scope 2
+      cond_br %52, bb1, bb2, loc "ex.swift":2:5, scope 2
+    bb1:
+      \(indented(save))
+      \(indented(use))
+      \(indented(restore))
+      br bb3, loc "ex.swift":6:3, scope 2
+    bb2:
+      \(indented(use))
+      br bb3, loc "ex.swift":7:3, scope 2
+    \(epilogue)
+    """)
+  #expect(diagnostics(of: exactHighLevelArithmeticComparison).isEmpty)
+
+  // A trapping high-level overflow has no proven normal result. The branch
+  // therefore remains opaque and the use on the unbracketed alternative is
+  // still a violation rather than being hidden by arithmetic modulo width.
+  let overflowingHighLevelArithmetic = program(body: """
+    bb0:
+      %40 = metatype $@thin Int8.Type
+      %41 = integer_literal $Builtin.IntLiteral, 100, loc "ex.swift":2:9, scope 2
+      %42 = function_ref @$ss4Int8V22_builtinIntegerLiteralABBI_tcfC : $@convention(method) (Builtin.IntLiteral, @thin Int8.Type) -> Int8, loc "ex.swift":2:9, scope 2
+      %43 = apply %42(%41, %40) : $@convention(method) (Builtin.IntLiteral, @thin Int8.Type) -> Int8, loc "ex.swift":2:9, scope 2
+      %44 = apply %42(%41, %40) : $@convention(method) (Builtin.IntLiteral, @thin Int8.Type) -> Int8, loc "ex.swift":2:13, scope 2
+      %45 = function_ref @$ss4Int8V1poiyA2B_ABtFZ : $@convention(method) (Int8, Int8, @thin Int8.Type) -> Int8, loc "ex.swift":2:11, scope 2
+      %46 = apply %45(%43, %44, %40) : $@convention(method) (Int8, Int8, @thin Int8.Type) -> Int8, loc "ex.swift":2:11, scope 2
+      %47 = integer_literal $Builtin.IntLiteral, -56, loc "ex.swift":2:18, scope 2
+      %48 = apply %42(%47, %40) : $@convention(method) (Builtin.IntLiteral, @thin Int8.Type) -> Int8, loc "ex.swift":2:18, scope 2
+      %49 = function_ref @$ss4Int8V2eeoiySbAB_ABtFZ : $@convention(method) (Int8, Int8, @thin Int8.Type) -> Bool, loc "ex.swift":2:15, scope 2
+      %50 = apply %49(%46, %48, %40) : $@convention(method) (Int8, Int8, @thin Int8.Type) -> Bool, loc "ex.swift":2:15, scope 2
+      %51 = struct_extract %50, #Bool._value, loc "ex.swift":2:15, scope 2
+      cond_br %51, bb1, bb2, loc "ex.swift":2:5, scope 2
+    bb1:
+      \(indented(save))
+      \(indented(use))
+      \(indented(restore))
+      br bb3, loc "ex.swift":6:3, scope 2
+    bb2:
+      \(indented(use))
+      br bb3, loc "ex.swift":7:3, scope 2
+    \(epilogue)
+    """)
+  #expect(
+    diagnostics(of: overflowingHighLevelArithmetic) == [
+      "ex.swift:2:6: error: 'bracketed()' uses floating-point or vector state before the bracketing lazy save"
+    ])
+
+  // Signed remainder has the same minimum-over-negative-one trap as
+  // division even though the mathematical remainder would be zero. That
+  // trapping application must not become an exact true comparison.
+  let overflowingHighLevelRemainder = program(body: """
+    bb0:
+      %40 = metatype $@thin Int8.Type
+      %41 = integer_literal $Builtin.IntLiteral, -128, loc "ex.swift":2:9, scope 2
+      %42 = function_ref @$ss4Int8V22_builtinIntegerLiteralABBI_tcfC : $@convention(method) (Builtin.IntLiteral, @thin Int8.Type) -> Int8, loc "ex.swift":2:9, scope 2
+      %43 = apply %42(%41, %40) : $@convention(method) (Builtin.IntLiteral, @thin Int8.Type) -> Int8, loc "ex.swift":2:9, scope 2
+      %44 = integer_literal $Builtin.IntLiteral, -1, loc "ex.swift":2:20, scope 2
+      %45 = apply %42(%44, %40) : $@convention(method) (Builtin.IntLiteral, @thin Int8.Type) -> Int8, loc "ex.swift":2:20, scope 2
+      %46 = function_ref @$ss4Int8V1roiyA2B_ABtFZ : $@convention(method) (Int8, Int8, @thin Int8.Type) -> Int8, loc "ex.swift":2:17, scope 2
+      %47 = apply %46(%43, %45, %40) : $@convention(method) (Int8, Int8, @thin Int8.Type) -> Int8, loc "ex.swift":2:17, scope 2
+      %48 = integer_literal $Builtin.IntLiteral, 0, loc "ex.swift":2:26, scope 2
+      %49 = apply %42(%48, %40) : $@convention(method) (Builtin.IntLiteral, @thin Int8.Type) -> Int8, loc "ex.swift":2:26, scope 2
+      %50 = function_ref @$ss4Int8V2eeoiySbAB_ABtFZ : $@convention(method) (Int8, Int8, @thin Int8.Type) -> Bool, loc "ex.swift":2:23, scope 2
+      %51 = apply %50(%47, %49, %40) : $@convention(method) (Int8, Int8, @thin Int8.Type) -> Bool, loc "ex.swift":2:23, scope 2
+      %52 = struct_extract %51, #Bool._value, loc "ex.swift":2:23, scope 2
+      cond_br %52, bb1, bb2, loc "ex.swift":2:5, scope 2
+    bb1:
+      \(indented(save))
+      \(indented(use))
+      \(indented(restore))
+      br bb3, loc "ex.swift":6:3, scope 2
+    bb2:
+      \(indented(use))
+      br bb3, loc "ex.swift":7:3, scope 2
+    \(epilogue)
+    """)
+  #expect(
+    diagnostics(of: overflowingHighLevelRemainder) == [
+      "ex.swift:2:6: error: 'bracketed()' uses floating-point or vector state before the bracketing lazy save"
+    ])
+
   // The same shape with the comparison operands inverted is an exact false:
   // only the unbracketed edge remains, and the use on it is before any save.
   let exactInvertedComparison = program(body: """

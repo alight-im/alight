@@ -169,6 +169,74 @@ private func x64MMIO(
   }
 }
 
+@Test func x64MMIOMovbeReversesScalarMemoryBytesInBothDirections() throws {
+  // MOVBE rax, [rbx]: the device supplies little-endian memory bytes and the
+  // architectural register receives them most-significant byte first.
+  let load64 = try #require(
+    x64MMIO([0x48, 0x0f, 0x38, 0xf0, 0x03], qualification: 0x41))
+  #expect(!load64.write && load64.width == 8 && load64.register == 0)
+  var written: UInt64 = 0
+  load64.completeLoad(0x8877_6655_4433_2211) { register, value in
+    #expect(register == 0)
+    written = value
+  }
+  #expect(written == 0x1122_3344_5566_7788)
+
+  // MOVBE [rbx], rax publishes the same byte reversal as its one scalar
+  // store datum; the unaffected high input register bits never participate
+  // in a narrower form.
+  let store32 = try #require(
+    x64MMIO([0x0f, 0x38, 0xf1, 0x03], qualification: 0x42,
+      registers: [0: 0xdead_beef_5566_7788]))
+  #expect(store32.write && store32.width == 4)
+  #expect(store32.exit { $0 == 0 ? 0xdead_beef_5566_7788 : 0 }.data == 0x8877_6655)
+
+  let store16 = try #require(
+    x64MMIO([0x66, 0x0f, 0x38, 0xf1, 0x03], qualification: 0x42,
+      registers: [0: 0xffff_ffff_ffff_abcd]))
+  #expect(store16.width == 2 && store16.exit { $0 == 0 ? 0xffff_ffff_ffff_abcd : 0 }.data == 0xcdab)
+}
+
+@Test func x64MMIOMovbeLoadWritebackKeepsOnlyItsOutputLane() throws {
+  // A sixteen-bit destination keeps the architectural upper bits of its
+  // original register; a thirty-two-bit destination zero-extends.
+  let load16 = try #require(
+    x64MMIO([0x66, 0x0f, 0x38, 0xf0, 0x03], qualification: 0x41,
+      registers: [0: 0x1122_3344_5566_77aa]))
+  var written: UInt64 = 0
+  load16.completeLoad(0xcdab) { _, value in written = value }
+  #expect(written == 0x1122_3344_5566_abcd)
+
+  let load32 = try #require(x64MMIO([0x0f, 0x38, 0xf0, 0x03], qualification: 0x41,
+    registers: [0: 0xffff_ffff_ffff_ffff]))
+  written = 0
+  load32.completeLoad(0xdead_beef) { _, value in written = value }
+  #expect(written == 0x0000_0000_efbe_adde)
+}
+
+@Test func x64MMIOMovbeDecodeIsExactAndNeverConfusedWithCrc32() throws {
+  // REX.R extends the destination of the load, and the ModRM displacement
+  // bytes are part of the exact instruction length.
+  let high = try #require(x64MMIO([0x44, 0x0f, 0x38, 0xf0, 0x03], qualification: 0x41))
+  #expect(high.register == 8 && high.width == 4 && high.instructionLength == 5)
+  let displaced = try #require(
+    x64MMIO([0x0f, 0x38, 0xf0, 0x43, 0x20], qualification: 0x41))
+  #expect(displaced.instructionLength == 5)
+
+  // Direction, hardware length, register-direct ModRM, the CRC32 forms that
+  // share the F0/F1 bytes under F2 and unknown 0f38 operations remain on the
+  // architectural escape path.
+  #expect(x64MMIO([0x0f, 0x38, 0xf0, 0x03], qualification: 0x42) == nil)
+  #expect(x64MMIO([0x0f, 0x38, 0xf1, 0x03], qualification: 0x41) == nil)
+  #expect(x64MMIO([0x0f, 0x38, 0xf0, 0x03], qualification: 0x41, length: 3) == nil)
+  #expect(x64MMIO([0x0f, 0x38, 0xf0, 0xc3], qualification: 0x41) == nil)
+  #expect(x64MMIO([0xf2, 0x0f, 0x38, 0xf0, 0x03], qualification: 0x41) == nil)
+  #expect(x64MMIO([0xf2, 0x0f, 0x38, 0xf1, 0x03], qualification: 0x41) == nil)
+  #expect(x64MMIO([0xf2, 0x66, 0x0f, 0x38, 0xf0, 0x03], qualification: 0x41) == nil)
+  #expect(x64MMIO([0xf3, 0x66, 0x0f, 0x38, 0xf0, 0x03], qualification: 0x41) == nil)
+  #expect(x64MMIO([0x0f, 0x38, 0xf6, 0x03], qualification: 0x41) == nil)
+}
+
 private func vectorLanes(
   _ access: X64MMIOAccess, _ input: [UInt64]
 ) -> [(UInt64, UInt64)] {

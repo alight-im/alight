@@ -66,7 +66,8 @@ for arch in $archs; do
             echo "stop guest: the $arch machine never started" >&2; exit 1; }
         sleep 1
     done
-    site=0x$("$nm" "$work/check.$arch.elf" | sed -n 's/^0*\([0-9a-fA-F]*\) . guest_debug_spin_site$/\1/p')
+    site=0x$(tarwin_conformance_compile "$nm" "$work/check.$arch.elf" |
+        sed -n 's/^0*\([0-9a-fA-F]*\) . guest_debug_spin_site$/\1/p')
     [ "$site" != 0x ] || {
         echo "stop guest: the $arch image has no guest_debug_spin_site" >&2; exit 1; }
     {
@@ -127,7 +128,7 @@ done
 
 (
     export TARWIN_STOP_EVIDENCE="$work"
-    tarwin_conformance_swiftq swift test \
+    tarwin_conformance_compile swift test \
         --package-path "$here/../tarwin-trace/debug-image" -j 2 \
         --filter guestProcessorsStoppedForLldbAreTheOnesLldbSaw
 )

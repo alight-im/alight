@@ -126,7 +126,7 @@ printf '%s\n' "${TARWIN_QEMU_SMP:-4}" > "$work/smp.txt"
 printf '%s\n' "$archs" > "$work/archs.txt"
 (
     export TARWIN_GUEST_EVIDENCE="$work"
-    tarwin_conformance_swiftq swift test --package-path "$here/.." -j 2 \
+    tarwin_conformance_compile swift test --package-path "$here/.." -j 2 \
         --filter "${TARWIN_GUEST_SCORING:-guestCapturesPassTheAdapterParserAndTheControllerCheckers}"
 )
 if [ -n "${TARWIN_GUEST_SCORING:-}" ]; then

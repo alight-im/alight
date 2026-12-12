@@ -1958,6 +1958,203 @@ struct SILParser {
       return nil
     }
 
+    /// The mathematical integer carried by either a builtin scalar or the
+    /// one stored `_value` element of a fixed-width core integer or `Bool`.
+    /// High-level SIL applies core operators to the structs rather than to
+    /// their representation scalars, so exactness has to look through that
+    /// one representation layer without treating a multi-element aggregate
+    /// as an integer.
+    func exactMachineInteger(_ value: SILValue) -> Int? {
+      if let integer = value.integerValue { return integer }
+      guard let elements = value.elements, elements.count == 1 else { return nil }
+      return exactMachineInteger(elements[0])
+    }
+
+    /// Whether `integer` is a mathematical value of the fixed-width core
+    /// type. Unlike the signless builtin facts above, a typed operator knows
+    /// whether negative values are part of its input domain.
+    func integerIsRepresentable(_ integer: Int, width: Int, signed: Bool) -> Bool {
+      guard width > 0, width <= 64 else { return false }
+      if signed {
+        let minimum = width == 64 ? Int.min : -(1 << (width - 1))
+        let maximum = width == 64 ? Int.max : (1 << (width - 1)) - 1
+        return integer >= minimum && integer <= maximum
+      }
+      guard integer >= 0 else { return false }
+      if width >= 63 { return true }
+      return integer < (1 << width)
+    }
+
+    /// The two's-complement bit pattern of a representable fixed-width value.
+    func integerBits(_ integer: Int, width: Int) -> UInt64 {
+      let mask = width == 64 ? UInt64.max : (UInt64(1) << UInt64(width)) - 1
+      return UInt64(bitPattern: Int64(integer)) & mask
+    }
+
+    /// The mathematical value of a fixed-width bit pattern, or nil when the
+    /// positive unsigned integer is outside the host integer the checker uses
+    /// as its exact arithmetic representation.
+    func integerFromBits(_ bits: UInt64, width: Int, signed: Bool) -> Int? {
+      if signed {
+        if width == 64 { return Int(bitPattern: UInt(truncatingIfNeeded: bits)) }
+        let sign = UInt64(1) << UInt64(width - 1)
+        if bits & sign != 0 { return Int(bits) - (1 << width) }
+        return Int(bits)
+      }
+      guard bits <= UInt64(Int.max) else { return nil }
+      return Int(bits)
+    }
+
+    /// A high-level core integer whose one representation field carries the
+    /// exact mathematical value. Keeping the value inside a one-element
+    /// aggregate mirrors the compiler's `struct_extract` spelling of the
+    /// stored property and preserves the distinction between the high-level
+    /// type and a raw builtin machine integer.
+    func typedIntegerValue(_ integer: Int) -> SILValue {
+      var scalar = SILValue(origin: .unknown, noEscape: false)
+      scalar.integerValue = integer
+      var result = SILValue(origin: .unknown, noEscape: false)
+      result.elements = [scalar]
+      return result
+    }
+
+    /// A high-level `Bool` whose `_value` bit is exact.
+    func typedBoolValue(_ answer: Bool) -> SILValue {
+      var bit = SILValue(origin: .unknown, noEscape: false)
+      bit.integerValue = answer ? 1 : 0
+      var result = SILValue(origin: .unknown, noEscape: false)
+      result.elements = [bit]
+      return result
+    }
+
+    /// Interpret the direct, non-generic applications the compiler emits for
+    /// literals, arithmetic and comparisons of the concrete fixed-width core
+    /// integer types. The mangled spellings are part of the core library ABI
+    /// represented in textual SIL. Only results whose operands and result are
+    /// representable mathematical integers become facts: a trapping overflow,
+    /// division by zero, an out-of-domain unsigned subtraction, or a positive
+    /// unsigned result beyond this checker's host representation remains
+    /// opaque rather than silently choosing the wrong machine value.
+    func exactCoreLibraryApplicationValue(calleeID: Int, arguments: [SILValue]) -> SILValue? {
+      guard let directCallee = values[calleeID], case .function(let symbol) = directCallee.origin,
+        symbol.contains("_builtinIntegerLiteral") || symbol.contains("oiy")
+      else { return nil }
+
+      struct CoreIntegerType {
+        var initializer: String
+        var prefix: String
+        var arithmeticSuffix: String
+        var comparisonSuffix: String
+        var width: Int
+        var signed: Bool
+      }
+      let types = [
+        CoreIntegerType(
+          initializer: "$sSi22_builtinIntegerLiteralSiBI_tcfC", prefix: "$sSi",
+          arithmeticSuffix: "S2i_SitFZ", comparisonSuffix: "Si_SitFZ", width: 64, signed: true),
+        CoreIntegerType(
+          initializer: "$sSu22_builtinIntegerLiteralSuBI_tcfC", prefix: "$sSu",
+          arithmeticSuffix: "S2u_SutFZ", comparisonSuffix: "Su_SutFZ", width: 64, signed: false),
+        CoreIntegerType(
+          initializer: "$ss4Int8V22_builtinIntegerLiteralABBI_tcfC", prefix: "$ss4Int8V",
+          arithmeticSuffix: "A2B_ABtFZ", comparisonSuffix: "AB_ABtFZ", width: 8, signed: true),
+        CoreIntegerType(
+          initializer: "$ss5Int16V22_builtinIntegerLiteralABBI_tcfC", prefix: "$ss5Int16V",
+          arithmeticSuffix: "A2B_ABtFZ", comparisonSuffix: "AB_ABtFZ", width: 16, signed: true),
+        CoreIntegerType(
+          initializer: "$ss5Int32V22_builtinIntegerLiteralABBI_tcfC", prefix: "$ss5Int32V",
+          arithmeticSuffix: "A2B_ABtFZ", comparisonSuffix: "AB_ABtFZ", width: 32, signed: true),
+        CoreIntegerType(
+          initializer: "$ss5Int64V22_builtinIntegerLiteralABBI_tcfC", prefix: "$ss5Int64V",
+          arithmeticSuffix: "A2B_ABtFZ", comparisonSuffix: "AB_ABtFZ", width: 64, signed: true),
+        CoreIntegerType(
+          initializer: "$ss5UInt8V22_builtinIntegerLiteralABBI_tcfC", prefix: "$ss5UInt8V",
+          arithmeticSuffix: "A2B_ABtFZ", comparisonSuffix: "AB_ABtFZ", width: 8, signed: false),
+        CoreIntegerType(
+          initializer: "$ss6UInt16V22_builtinIntegerLiteralABBI_tcfC", prefix: "$ss6UInt16V",
+          arithmeticSuffix: "A2B_ABtFZ", comparisonSuffix: "AB_ABtFZ", width: 16, signed: false),
+        CoreIntegerType(
+          initializer: "$ss6UInt32V22_builtinIntegerLiteralABBI_tcfC", prefix: "$ss6UInt32V",
+          arithmeticSuffix: "A2B_ABtFZ", comparisonSuffix: "AB_ABtFZ", width: 32, signed: false),
+        CoreIntegerType(
+          initializer: "$ss6UInt64V22_builtinIntegerLiteralABBI_tcfC", prefix: "$ss6UInt64V",
+          arithmeticSuffix: "A2B_ABtFZ", comparisonSuffix: "AB_ABtFZ", width: 64, signed: false),
+      ]
+
+      for type in types {
+        if symbol == type.initializer {
+          guard arguments.count >= 1, let literal = exactMachineInteger(arguments[0]),
+            integerIsRepresentable(literal, width: type.width, signed: type.signed)
+          else { return nil }
+          return typedIntegerValue(literal)
+        }
+
+        if symbol.hasPrefix(type.prefix), symbol.hasSuffix(type.comparisonSuffix),
+          arguments.count >= 2, let left = exactMachineInteger(arguments[0]),
+          let right = exactMachineInteger(arguments[1]),
+          integerIsRepresentable(left, width: type.width, signed: type.signed),
+          integerIsRepresentable(right, width: type.width, signed: type.signed)
+        {
+          let operation = symbol.dropFirst(type.prefix.count).dropLast(type.comparisonSuffix.count)
+          let answer: Bool?
+          switch operation {
+          case "1loiySb": answer = left < right
+          case "1goiySb": answer = left > right
+          case "2leoiySb": answer = left <= right
+          case "2geoiySb": answer = left >= right
+          case "2eeoiySb": answer = left == right
+          case "2neoiySb": answer = left != right
+          default: answer = nil
+          }
+          if let answer { return typedBoolValue(answer) }
+        }
+
+        if symbol.hasPrefix(type.prefix), symbol.hasSuffix(type.arithmeticSuffix),
+          arguments.count >= 2, let left = exactMachineInteger(arguments[0]),
+          let right = exactMachineInteger(arguments[1]),
+          integerIsRepresentable(left, width: type.width, signed: type.signed),
+          integerIsRepresentable(right, width: type.width, signed: type.signed)
+        {
+          let operation = symbol.dropFirst(type.prefix.count).dropLast(type.arithmeticSuffix.count)
+          let result: Int?
+          switch operation {
+          case "1poiy":
+            let (value, overflow) = left.addingReportingOverflow(right)
+            result = overflow ? nil : value
+          case "1soiy":
+            let (value, overflow) = left.subtractingReportingOverflow(right)
+            result = overflow ? nil : value
+          case "1moiy":
+            let (value, overflow) = left.multipliedReportingOverflow(by: right)
+            result = overflow ? nil : value
+          case "1doiy", "1roiy":
+            let signedMinimum = type.width == 64 ? Int.min : -(1 << (type.width - 1))
+            guard right != 0, !(type.signed && left == signedMinimum && right == -1) else { return nil }
+            result = operation == "1doiy" ? left / right : left % right
+          case "1aoiy":
+            result = integerFromBits(
+              integerBits(left, width: type.width) & integerBits(right, width: type.width),
+              width: type.width, signed: type.signed)
+          case "1ooiy":
+            result = integerFromBits(
+              integerBits(left, width: type.width) | integerBits(right, width: type.width),
+              width: type.width, signed: type.signed)
+          case "1xoiy":
+            result = integerFromBits(
+              integerBits(left, width: type.width) ^ integerBits(right, width: type.width),
+              width: type.width, signed: type.signed)
+          default:
+            result = nil
+          }
+          guard let result,
+            integerIsRepresentable(result, width: type.width, signed: type.signed)
+          else { return nil }
+          return typedIntegerValue(result)
+        }
+      }
+      return nil
+    }
+
     /// Whether the byte at `position` begins `word` inside this instruction.
     func spells(_ word: StaticString, at position: Int) -> Bool {
       word.withUTF8Buffer { buffer in
@@ -3121,7 +3318,9 @@ struct SILParser {
             callee: callee,
             arguments: arguments, position: position))
       }
-      define(SILValue(origin: .unknown, noEscape: false))
+      define(
+        exactCoreLibraryApplicationValue(calleeID: calleeID, arguments: arguments)
+          ?? SILValue(origin: .unknown, noEscape: false))
     case "init_existential_addr":
       // The concrete value of an opaque existential is one exact child cell
       // of the container. Preparation destroys the value on paths that execute

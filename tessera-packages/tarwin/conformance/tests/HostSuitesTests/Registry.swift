@@ -902,15 +902,14 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
   let helper = try String(
     contentsOf: root.appendingPathComponent("libtessera/Tests/compile-queue.sh"), encoding: .utf8)
   for needle in [
-    "libtessera_compile()", "TARWIN_SCRIPT_QUEUE", "SWIFTQ_HELD", "TARWIN_SWIFTQ",
-    "TARWIN_EMBEDDED_TOOLCHAIN_SWIFT", "TARWIN_EMBEDDED_TOOLCHAIN_SWIFTC",
-    "TARWIN_EMBEDDED_TOOLCHAIN_CLANG",
-    "TARWIN_EMBEDDED_TOOLCHAIN_LD_LLD", "TARWIN_EMBEDDED_TOOLCHAIN_LLVM_NM",
-    "TARWIN_EMBEDDED_TOOLCHAIN_LLVM_OBJCOPY", "TARWIN_EMBEDDED_TOOLCHAIN_LLVM_OBJDUMP",
-    "exit 2",
+    "libtessera_compile()",
+    ". \"$tests/../../conformance/swiftq.sh\"",
+    "tarwin_conformance_compile \"$@\"",
   ] {
     #expect(helper.contains(needle), Comment(rawValue: needle))
   }
+  #expect(!helper.contains("libtessera_queue"))
+  #expect(!helper.contains("TARWIN_EMBEDDED_TOOLCHAIN_"))
 
   let embedded = try String(
     contentsOf: root.appendingPathComponent("libtessera/Tests/embedded.sh"), encoding: .utf8)
@@ -941,6 +940,7 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
     contentsOf: root.appendingPathComponent("libtessera/Tests/CompileQueueProbe/run.sh"),
     encoding: .utf8)
   for needle in [
+    "export tests",
     "compile-pipeline commands were not each admitted",
     "harness tool rewrite produced the wrong admissions",
     "TARWIN_SWIFTQ was not honoured",
@@ -976,6 +976,8 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
   for needle in [
     "compile-pipeline commands were not each admitted",
     "harness tool rewrite produced the wrong admissions",
+    "absolute tool rewrite produced the wrong admissions",
+    "did not execute the tool inside the admission",
     "TARWIN_SWIFTQ was not honoured",
     "missing swiftq exited",
     "missing-equipment refusal passed",
@@ -993,6 +995,76 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
   #expect(!nativeHit.contains("\n  $cc "))
   #expect(!nativeHit.contains("\n  ld.lld "))
   #expect(!nativeHit.contains("cc=\"clang"))
+
+  let freestanding = try String(
+    contentsOf: root.appendingPathComponent("conformance/check-embedded.sh"), encoding: .utf8)
+  #expect(freestanding.contains("tarwin_conformance_compile \"$compiler\" \"$@\""))
+  #expect(!freestanding.contains("tarwin_conformance_swiftq \"$compiler\""))
+
+  let guestBuild = try String(
+    contentsOf: root.appendingPathComponent("conformance/guest/build.sh"), encoding: .utf8)
+  #expect(guestBuild.components(separatedBy: "tarwin_conformance_compile \"$swiftc\"").count - 1 == 2)
+  #expect(guestBuild.components(separatedBy: "tarwin_conformance_compile \"$clang\"").count - 1 == 8)
+  #expect(guestBuild.components(separatedBy: "tarwin_conformance_compile \"$lld\"").count - 1 == 1)
+  #expect(!guestBuild.contains("tarwin_conformance_swiftq \"$swiftc\""))
+  #expect(!guestBuild.contains("tarwin_conformance_swiftq \"$clang\""))
+  #expect(!guestBuild.contains("tarwin_conformance_swiftq \"$lld\""))
+
+  let e2eToolchain = try String(
+    contentsOf: root.appendingPathComponent("conformance/e2e/toolchain.sh"), encoding: .utf8)
+  #expect(e2eToolchain.components(separatedBy: "tarwin_conformance_compile \"$swiftc\" \"$@\"").count - 1 == 2)
+  #expect(!e2eToolchain.contains("tarwin_conformance_swiftq \"$swiftc\" \"$@\""))
+
+  let bootGuest = try String(
+    contentsOf: root.appendingPathComponent("conformance/e2e/build-guest.sh"), encoding: .utf8)
+  #expect(bootGuest.components(separatedBy: "tarwin_conformance_compile \"$bin/clang\"").count - 1 == 4)
+  #expect(bootGuest.components(separatedBy: "tarwin_conformance_compile \"$bin/ld.lld\"").count - 1 == 1)
+  #expect(bootGuest.components(separatedBy: "tarwin_conformance_compile \"$bin/lld-link\"").count - 1 == 1)
+  #expect(!bootGuest.contains("tarwin_conformance_swiftq \"$bin/clang\""))
+  #expect(!bootGuest.contains("tarwin_conformance_swiftq \"$bin/ld.lld\""))
+  #expect(!bootGuest.contains("tarwin_conformance_swiftq \"$bin/lld-link\""))
+
+  let kernelBootSet = try String(
+    contentsOf: root.appendingPathComponent("conformance/e2e/assemble-kernel-boot-set.sh"), encoding: .utf8)
+  #expect(kernelBootSet.contains("tarwin_conformance_compile \"$bin/clang\""))
+  #expect(kernelBootSet.contains("tarwin_conformance_compile \"$bin/ld.lld\""))
+  #expect(!kernelBootSet.contains("tarwin_conformance_swiftq \"$bin/clang\""))
+  #expect(!kernelBootSet.contains("tarwin_conformance_swiftq \"$bin/ld.lld\""))
+
+  let stopGuest = try String(
+    contentsOf: root.appendingPathComponent("conformance/check-stop-guest.sh"), encoding: .utf8)
+  #expect(stopGuest.contains("tarwin_conformance_compile \"$nm\" \"$work/check.$arch.elf\""))
+  #expect(!stopGuest.contains("site=0x$(\"$nm\" "))
+
+  for (name, buildCount, testCount) in [
+    ("conformance/check-dump-guest.sh", 0, 1),
+    ("conformance/check-metal-guest.sh", 2, 0),
+    ("conformance/check-metal-host.sh", 2, 0),
+    ("conformance/check-stop-guest.sh", 0, 1),
+    ("conformance/e2e/assemble-boot-set.sh", 2, 0),
+    ("conformance/e2e/assemble-kernel-boot-set.sh", 2, 0),
+    ("conformance/e2e/check-composition-boundaries.sh", 2, 0),
+    ("conformance/e2e/check-w0-boundaries.sh", 2, 0),
+    ("conformance/e2e/compose-kernel.sh", 2, 0),
+    ("conformance/e2e/run.sh", 4, 0),
+    ("conformance/guest/build.sh", 3, 0),
+    ("conformance/guest/run-plan.sh", 0, 1),
+    ("conformance/hosted-e2e/check.sh", 4, 1),
+    ("conformance/hosted-kernel-conformance-common.sh", 2, 0),
+    ("tarwin-probe/probe-kernel/check-embedded.sh", 2, 0),
+  ] {
+    let text = try String(contentsOf: root.appendingPathComponent(name), encoding: .utf8)
+    #expect(
+      text.components(separatedBy: "tarwin_conformance_compile swift build").count - 1 == buildCount,
+      Comment(rawValue: "\(name) SwiftPM build admissions"))
+    #expect(
+      text.components(separatedBy: "tarwin_conformance_compile swift test").count - 1 == testCount,
+      Comment(rawValue: "\(name) SwiftPM test admissions"))
+    #expect(
+      !text.contains("tarwin_conformance_swiftq swift build")
+        && !text.contains("tarwin_conformance_swiftq swift test"),
+      Comment(rawValue: "\(name) SwiftPM admission bypasses the compile boundary"))
+  }
 }
 
 @Test func scriptEnvironmentIsWhatTheScriptRefusesToRunWithout() {

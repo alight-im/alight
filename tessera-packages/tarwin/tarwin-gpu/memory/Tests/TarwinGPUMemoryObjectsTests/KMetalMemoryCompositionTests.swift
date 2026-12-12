@@ -9,9 +9,11 @@ import XCTest
 let compositionDevice = UInt64(55)
 let compositionEpoch = UInt64(9)
 let compositionAdapter = UInt64(31)
-let compositionAdapterFacts = GpuAdapterFacts(
-  adapter: compositionAdapter, device: compositionDevice, slotEpoch: compositionEpoch,
-  supportedOperations: GpuOperationClass.compute, capabilities: 0, replacing: false)!
+var compositionAdapterFacts: GpuAdapterFacts {
+  GpuAdapterFacts(
+    adapter: compositionAdapter, device: compositionDevice, slotEpoch: compositionEpoch,
+    supportedOperations: GpuOperationClass.compute, capabilities: 0, replacing: false)!
+}
 let compositionBytes = UInt64(2 * testPageBytes)
 let readWriteObjectAccess = KMetalBufferAccess.deviceRead | KMetalBufferAccess.deviceWrite
 
@@ -70,7 +72,7 @@ private func withDriverSpace(
 
 /// Build one real charged allocation and one real exact Memory/DmaBuffer/IOMMU
 /// validation proof. The test never synthesizes either side of the boundary.
-private func withChargedSystemComposition(
+func withChargedSystemComposition(
   allocationID: UInt64 = 141,
   access: GpuSystemMemoryAccess = .both,
   _ body: (inout GpuAllocation, GpuSystemMemoryCompositionProof, UInt64) -> Void

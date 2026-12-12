@@ -12,14 +12,14 @@ trap 'rm -rf "$out"' EXIT
 
 . "$root/conformance/swiftq.sh"
 
-tarwin_conformance_swiftq swift build \
+tarwin_conformance_compile swift build \
     --package-path "$root/tarwin-probe/probe-kernel/embedded-check" \
     --configuration release \
     --scratch-path "$out/build" \
     --product tarwin-probe-embedded-check \
     -j 1
 
-tool="$(tarwin_conformance_swiftq swift build \
+tool="$(tarwin_conformance_compile swift build \
     --package-path "$root/tarwin-probe/probe-kernel/embedded-check" \
     --configuration release \
     --scratch-path "$out/build" \

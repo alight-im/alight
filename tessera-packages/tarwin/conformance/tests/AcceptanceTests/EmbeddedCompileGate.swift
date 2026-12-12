@@ -24,7 +24,7 @@ import Testing
     #expect(script.contains(flag))
   }
   #expect(script.contains(". \"$root/conformance/swiftq.sh\""))
-  #expect(script.contains("tarwin_conformance_swiftq \"$compiler\" \"$@\""))
+  #expect(script.contains("tarwin_conformance_compile \"$compiler\" \"$@\""))
   #expect(script.contains("echo \"COMPILE $target:$module\""))
   #expect(!script.contains("/home/"))
   #expect(!script.contains("/Users/"))
@@ -218,7 +218,7 @@ import Testing
     contentsOf: tarwin.appendingPathComponent("tarwin-probe/probe-kernel/check-embedded.sh"),
     encoding: .utf8)
   #expect(script.contains(". \"$root/conformance/swiftq.sh\""))
-  #expect(script.contains("tarwin_conformance_swiftq swift build"))
+  #expect(script.contains("tarwin_conformance_compile swift build"))
   #expect(script.contains("--package-path \"$root/tarwin-probe/probe-kernel/embedded-check\""))
   #expect(script.contains("--scratch-path \"$out/build\""))
   #expect(script.contains("--product tarwin-probe-embedded-check"))
@@ -294,10 +294,12 @@ import Testing
         || trimmed.contains("make-system-image.swift")
       {
         #expect(
-          trimmed.contains("tarwin_conformance_swiftq"),
-          Comment(rawValue: "unqueued Swift invocation in \(name): \(trimmed)"))
+          trimmed.contains("tarwin_conformance_compile"),
+          Comment(rawValue: "Swift invocation outside the compile boundary in \(name): \(trimmed)"))
       }
-      if let helper = trimmed.range(of: "tarwin_conformance_swiftq") {
+      if let helper = trimmed.range(of: "tarwin_conformance_swiftq")
+        ?? trimmed.range(of: "tarwin_conformance_compile")
+      {
         // The queue entry point is a shell function in the same script, not an
         // executable. Putting it behind nice, env or timeout makes the shell
         // look for a nonexistent external command before any compile is
@@ -341,5 +343,5 @@ import Testing
   let toolchain = try String(
     contentsOf: conformance.appendingPathComponent("e2e/toolchain.sh"), encoding: .utf8)
   #expect(toolchain.contains("../swiftq.sh"))
-  #expect(toolchain.contains("tarwin_conformance_swiftq \"$swiftc\" \"$@\""))
+  #expect(toolchain.contains("tarwin_conformance_compile \"$swiftc\" \"$@\""))
 }

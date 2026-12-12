@@ -36,9 +36,14 @@ sh conformance/check-storage-suite-guest.sh
 
 `build.sh` writes `<image-directory>/<build>.<arch>.elf`. It needs `swiftc`
 with the Embedded standard libraries, `clang`, `ld.lld` and `nice` on `PATH`
-(`SWIFTC`, `CLANG`, `LLD` override the lookups). Compiling the kernel modules
-takes a few minutes per architecture; set `TARWIN_GUEST_CACHE` to a directory
-to keep them between builds.
+(`SWIFTC`, `CLANG`, `LLD` override the lookups). Each SwiftPM build and each
+compiler, assembler and linker invocation is admitted to the machine-wide
+compile queue through the conformance harness's toolchain-preserving
+boundary; when the whole build is already one queue admission the same
+invocation runs inside that admission.
+
+Compiling the kernel modules takes a few minutes per architecture; set
+`TARWIN_GUEST_CACHE` to a directory to keep them between builds.
 
 Each kernel module is compiled without implicit allocation, as the
 freestanding compile gate (`check-embedded.sh`) requires. A module that does

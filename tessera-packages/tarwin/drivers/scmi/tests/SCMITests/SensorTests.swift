@@ -423,6 +423,21 @@ final class SensorTests: XCTestCase {
       isUnsupported(synchronousSensors.setTripPointNotifications(sensor: 0, enabled: true)))
     XCTAssertTrue(
       isUnsupported(synchronousSensors.setContinuousUpdateNotifications(sensor: 0, enabled: true)))
+
+    // Two payload words can hold neither notification shape. The lane still
+    // exists for discovery and synchronous fallback, but subscription is not
+    // claimed when the platform could never deliver the event.
+    let narrow = try await started { $0.eventAreaBytes = 36 }
+    let narrowSensors = try narrow.sensors
+    XCTAssertTrue(isUnsupported(narrowSensors.setTripPointNotifications(sensor: 0, enabled: true)))
+    XCTAssertTrue(
+      isUnsupported(narrowSensors.setContinuousUpdateNotifications(sensor: 0, enabled: true)))
+    XCTAssertEqual(
+      try narrowSensors.read(sensor: 0).get(),
+      PlatformSensorReading(samples: [
+        PlatformSensorSample(value: 2537, timestamp: 0x1234_5678_9abc_def0)
+      ]))
+    XCTAssertEqual(narrow.model.delayedResponses, 0)
   }
 
 }

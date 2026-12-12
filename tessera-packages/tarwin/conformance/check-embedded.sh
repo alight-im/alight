@@ -23,7 +23,7 @@ if [ -z "$compiler" ]; then
 fi
 . "$root/conformance/swiftq.sh"
 compile() {
-    tarwin_conformance_swiftq "$compiler" "$@"
+    tarwin_conformance_compile "$compiler" "$@"
 }
 failures=
 for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-eabi; do

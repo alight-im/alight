@@ -50,8 +50,8 @@ fi
 # SwiftPM's normal package build directory is deliberate here, exactly as for
 # the host-suite Swift entries: this large dependency graph must not be
 # recompiled into a fresh scratch copy on every validation run.
-tarwin_conformance_swiftq swift build -j 2 --package-path "$package" --product tarwin-hosted-conformance
-bin_dir=$(tarwin_conformance_swiftq swift build --package-path "$package" --show-bin-path)
+tarwin_conformance_compile swift build -j 2 --package-path "$package" --product tarwin-hosted-conformance
+bin_dir=$(tarwin_conformance_compile swift build --package-path "$package" --show-bin-path)
 runner="$bin_dir/tarwin-hosted-conformance"
 if [ ! -x "$runner" ]; then
   echo "hosted conformance driver was not produced" >&2

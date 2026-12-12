@@ -8,6 +8,8 @@
 set -eu
 
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+tests=$(CDPATH= cd -- "$here/.." && pwd)
+export tests
 queue_helper="$here/../compile-queue.sh"
 out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT HUP INT TERM
@@ -168,7 +170,7 @@ set -e
     cat "$out/missing.err" >&2
     exit 1
 }
-grep -F 'swiftq is required for LibTessera compiler invocations' "$out/missing.err" >/dev/null || {
+grep -F 'swiftq is required for compile, build and test invocations' "$out/missing.err" >/dev/null || {
     echo "LibTessera compile queue: missing swiftq did not name the equipment" >&2
     cat "$out/missing.err" >&2
     exit 1

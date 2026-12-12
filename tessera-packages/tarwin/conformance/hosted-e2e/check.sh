@@ -13,14 +13,14 @@ fi
 cd "$(dirname "$0")"
 task=../../tarwin-task
 . ../swiftq.sh
-tarwin_conformance_swiftq swift test -j 2 --filter HostedIOChecksTests
-tarwin_conformance_swiftq swift build -j 2 --package-path "$task" --product tarwin-task
-tarwin_conformance_swiftq swift build -j 2 --product hosted-io-e2e
-host="$(tarwin_conformance_swiftq swift build --package-path "$task" --show-bin-path)/tarwin-task"
-runner="$(tarwin_conformance_swiftq swift build --show-bin-path)/hosted-io-e2e"
+tarwin_conformance_compile swift test -j 2 --filter HostedIOChecksTests
+tarwin_conformance_compile swift build -j 2 --package-path "$task" --product tarwin-task
+tarwin_conformance_compile swift build -j 2 --product hosted-io-e2e
+host="$(tarwin_conformance_compile swift build --package-path "$task" --show-bin-path)/tarwin-task"
+runner="$(tarwin_conformance_compile swift build --show-bin-path)/hosted-io-e2e"
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
-tarwin_conformance_swiftq swift ../../trfs/tests/fixtures/make-system-image.swift "$tmp"
+tarwin_conformance_compile swift ../../trfs/tests/fixtures/make-system-image.swift "$tmp"
 "$runner" preflight "$host" "$tmp/system.trfs"
 # H1 permits data-only boot with an absent system volume. This check does not.
 if "$runner" preflight "$host" "$tmp/absent.trfs" >"$tmp/missing" 2>&1; then
