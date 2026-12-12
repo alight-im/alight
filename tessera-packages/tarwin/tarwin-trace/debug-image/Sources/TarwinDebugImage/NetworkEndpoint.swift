@@ -292,6 +292,16 @@ public struct DebugNetworkEndpoint: ~Copyable {
   /// Fragment offsets are eight-byte units, but a final fragment may end at
   /// any byte; unit-granular evidence cannot represent that end exactly.
   private var fragmentCoverage = InlineArray<256, UInt8>(repeating: 0)
+  /// Number of distinct payload positions covered in the fixed slot. Once
+  /// the final length is known and no coverage exists beyond it, equality
+  /// with that length is exact contiguous coverage: every covered position
+  /// is below the end, there are no duplicates in the count, and only
+  /// `end` distinct positions exist below `end`.
+  private var fragmentCoveredBytes: UInt64 = 0
+  /// Highest covered payload position. Together with the distinct-position
+  /// count this proves the absence of trailing coverage without an audit:
+  /// once the final end is known, every covered position has to lie below it.
+  private var fragmentMaximumCoveredPosition: UInt64 = 0
   private var fragmentWire = InlineArray<2_108, UInt8>(repeating: 0)
 
   private var inFlightFrame = InlineArray<1514, UInt8>(repeating: 0)
@@ -704,6 +714,8 @@ public struct DebugNetworkEndpoint: ~Copyable {
     fragmentPayloadEnd = 0
     fragmentEndKnown = false
     fragmentCoverage = InlineArray<256, UInt8>(repeating: 0)
+    fragmentCoveredBytes = 0
+    fragmentMaximumCoveredPosition = 0
   }
 
   /// Add one validated IPv4 fragment to the single fixed reassembly slot.
@@ -743,6 +755,8 @@ public struct DebugNetworkEndpoint: ~Copyable {
       fragmentPayloadEnd = 0
       fragmentEndKnown = false
       fragmentCoverage = InlineArray<256, UInt8>(repeating: 0)
+      fragmentCoveredBytes = 0
+      fragmentMaximumCoveredPosition = 0
     }
 
     let end = ipv4.fragmentOffset + ipv4.payloadBytes
@@ -831,6 +845,12 @@ public struct DebugNetworkEndpoint: ~Copyable {
       let at = ipv4.fragmentOffset + index
       fragmentPayload[Int(at)] =
         byte(ethernet.payloadOffset + ipv4.payloadOffset + index)
+      if !fragmentCovered(at) {
+        fragmentCoveredBytes += 1
+        if fragmentCoveredBytes == 1 || at > fragmentMaximumCoveredPosition {
+          fragmentMaximumCoveredPosition = at
+        }
+      }
       coverFragment(at)
       index += 1
     }
@@ -839,21 +859,25 @@ public struct DebugNetworkEndpoint: ~Copyable {
       fragmentEndKnown = true
     }
 
+    // Coverage at or after the final end cannot belong to this datagram. The
+    // highest-position watermark makes that contradiction one comparison even
+    // when the trailing positions arrived before the end was known; after the
+    // end exists, the fragment-end refusal above makes later trailing coverage
+    // impossible.
+    if fragmentEndKnown, fragmentCoveredBytes != 0,
+      fragmentMaximumCoveredPosition >= fragmentPayloadEnd
+    {
+      clearFragmentCache()
+      return nil
+    }
+
     guard fragmentHeaderBytes != 0, fragmentEndKnown else { return nil }
-    var position: UInt64 = 0
-    while position < fragmentPayloadEnd {
-      guard fragmentCovered(position) else { return nil }
-      position += 1
-    }
-    // Bytes beyond the final end cannot be part of the same datagram. They
-    // indicate contradictory sender fragmentation rather than extra evidence.
-    while position < 2_048 {
-      if fragmentCovered(position) {
-        clearFragmentCache()
-        return nil
-      }
-      position += 1
-    }
+    // Because duplicate positions are not counted and the watermark proves
+    // none lies at or after the final end, `end` distinct covered positions
+    // are exactly positions zero through end-minus-one. Completeness therefore
+    // costs two comparisons instead of rescans of the whole fixed payload
+    // window after every fragment.
+    guard fragmentCoveredBytes == fragmentPayloadEnd else { return nil }
 
     var headerIndex: UInt64 = 0
     while headerIndex < fragmentHeaderBytes {

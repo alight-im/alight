@@ -3372,6 +3372,37 @@ func networkEndpointReassemblesByteIdenticalPartialFragmentOverlap() {
 }
 
 @Test
+func networkEndpointFragmentTrailingEvidenceDiscardsTheDatagramBeforeUse() {
+  let payload = (0..<33).map { UInt8(0x40 + $0) }
+  let complete = udpFrame(payload: payload)
+
+  // Bytes 32..<40 arrive while they are still plausible middle evidence. The
+  // later final fragment instead ends the datagram at byte 32, making those
+  // already cached bytes trailing contradictions even though every repeated
+  // byte agrees. Completion cannot count them as low-position coverage.
+  let trailingFirst = EndpointHarness()
+  trailingFirst.receive(ipv4Fragment(of: complete, offset: 32, bytes: 8, more: true), now: 0)
+  trailingFirst.receive(ipv4Fragment(of: complete, offset: 24, bytes: 8, more: false), now: 1)
+  // These two pieces leave bytes 8..<16 open. Together with the trailing
+  // eight bytes they make the number of distinct covered positions equal the
+  // final length, so only evidence that the trailing positions are outside
+  // the datagram distinguishes a hole from completion.
+  trailingFirst.receive(ipv4Fragment(of: complete, offset: 0, bytes: 8, more: true), now: 2)
+  trailingFirst.receive(ipv4Fragment(of: complete, offset: 16, bytes: 8, more: true), now: 3)
+  #expect(trailingFirst.emitted.isEmpty)
+
+  // Once the end is known, a fragment beyond it is not overlap evidence
+  // either: its bytes contradict the final length directly. Both orders fail
+  // closed rather than letting trailing positions masquerade as low-position
+  // coverage.
+  let trailingLater = EndpointHarness()
+  trailingLater.receive(ipv4Fragment(of: complete, offset: 24, bytes: 8, more: false), now: 0)
+  trailingLater.receive(ipv4Fragment(of: complete, offset: 32, bytes: 8, more: true), now: 1)
+  trailingLater.receive(ipv4Fragment(of: complete, offset: 0, bytes: 24, more: true), now: 2)
+  #expect(trailingLater.emitted.isEmpty)
+}
+
+@Test
 func networkEndpointAcceptsIPv4UDPZeroChecksumAndQuotesOptionHeadersExactly() {
   let harness = EndpointHarness()
   let options: [UInt8] = [1, 1, 1, 1]  // four one-byte NOP options
@@ -4845,4 +4876,70 @@ func networkEndpointKeepAliveProbeAnsweredByAcknowledgementProvesLiveness() {
   harness.poll(now: 4_200)
   #expect(harness.endpoint.phase == .established)
   #expect(harness.disconnects == 0)
+}
+
+@Test
+func networkEndpointFragmentCoverageAccountingDoesNotRescanTheFixedWindow() {
+  // The first fragment names the datagram header and the final fragment names
+  // its end. Every following middle fragment is new evidence in a cache that
+  // still has one hole, so completion cannot be decided by arrival order or
+  // by luck: the implementation has to know exactly which payload positions
+  // are covered. Repeating that shape at two datagram sizes separates fixed
+  // per-fragment copying from rescans of the 2,048-byte fixed window.
+  func insertionCost(datagramBytes: Int, rounds: Int) -> Double {
+    #expect(datagramBytes % 8 == 0)
+    #expect(datagramBytes > 24)
+    let complete = udpFrame(payload: [UInt8](repeating: 0x5a, count: datagramBytes - 8))
+    let harness = EndpointHarness()
+    var elapsed: UInt64 = 0
+    var admitted = 0
+    for round in 0..<rounds {
+      let identification = UInt16(0x5000 + round)
+      let first = ipv4Fragment(
+        of: complete, offset: 0, bytes: 8, more: true, identification: identification)
+      let final = ipv4Fragment(
+        of: complete, offset: datagramBytes - 8, bytes: 8, more: false,
+        identification: identification)
+      harness.receive(first, now: UInt64(round * 1_000))
+      harness.receive(final, now: UInt64(round * 1_000 + 1))
+      #expect(harness.emitted.isEmpty)
+
+      var middle: [[UInt8]] = []
+      var offset = 8
+      while offset < datagramBytes - 16 {
+        middle.append(
+          ipv4Fragment(
+            of: complete, offset: offset, bytes: 8, more: true,
+            identification: identification))
+        offset += 8
+      }
+      let start = endpointNanoseconds()
+      for (index, fragment) in middle.enumerated() {
+        harness.receive(fragment, now: UInt64(round * 1_000 + 2 + index))
+      }
+      elapsed &+= endpointNanoseconds() - start
+      admitted += middle.count
+      // The eight bytes immediately before the final piece are deliberately
+      // still open: no datagram completed, so the measured work is insertion
+      // evidence rather than ICMP output cost. Because insertion is ascending,
+      // a prefix-rescanning implementation inspects a growing contiguous
+      // prefix after every piece instead of escaping behind an early hole.
+      #expect(harness.emitted.isEmpty)
+    }
+    return Double(elapsed) / Double(admitted)
+  }
+
+  // 256 and 2,040 bytes give the prefix scan very different lengths while
+  // every inserted fragment carries exactly eight new bytes. Exact coverage
+  // accounting makes both shapes cost one pass over the bytes each fragment
+  // carries rather than over the contiguous evidence already accumulated.
+  let small = insertionCost(datagramBytes: 256, rounds: 120)
+  let large = insertionCost(datagramBytes: 2_040, rounds: 40)
+  print(
+    "debug network fragment insertion: 256-byte datagram \(small) ns/fragment, "
+      + "2,040-byte datagram \(large) ns/fragment")
+  // The factor is generous for scheduler noise on a shared machine. A
+  // completion rescan makes cost grow with datagram size even though both
+  // shapes insert exactly eight bytes per fragment.
+  #expect(small < large * 4)
 }

@@ -37,8 +37,11 @@ import PackageDescription
 // plus scoped bound critical sections of the sleeping mutex, reader-writer
 // lock, counting semaphore and mutex/condition predicate ownership whose
 // hidden ownership or exact permit is released across normal or throwing
-// return, and bound scoped semaphore permit-consumption sections whose
-// acquired units are observed exactly once without compensation publication,
+// return, bound scoped condition signal and broadcast publication sections
+// whose terminating exact FIFO wake or generation drain still publishes
+// across normal or throwing return, and bound scoped semaphore
+// permit-consumption sections whose acquired units are observed exactly once
+// without compensation publication,
 // including bound continuous conversion and downgrade scopes whose refused
 // transitions still release their intermediate ownership before the exact
 // evidence returns, plus bound scoped wait-queue observation sections whose

@@ -480,6 +480,367 @@ final class HostedBlockingGroupOwnerTests: XCTestCase {
     XCTAssertEqual(mutex.mutex.currentOwner(), 0)
   }
 
+  /// Unbound scoped signal and broadcast publication refuse before touching
+  /// the condition or running either producing body. The refusal is binding
+  /// evidence, not mutex-ownership evidence.
+  func testScopedConditionPublicationUnboundRunsNothingAndDoesNotMutate() throws {
+    let condition = try XCTUnwrap(HostedCondition(capacity: 2))
+    let mutex = try XCTUnwrap(HostedMutex(capacity: 2))
+    let machine = HostedBlockingMachine()
+    var signalBodyRuns = 0
+    var broadcastBodyRuns = 0
+
+    let signal: HostedBlockingScopedConditionSignalResult<Int> = condition
+      .withSignalCurrentThreadBlocking(mutex: mutex, machine: machine) {
+        signalBodyRuns += 1
+        return 1
+      }
+    guard case .unbound = consume signal else {
+      return XCTFail("unbound scoped condition signal was not refused")
+    }
+    let broadcast: HostedBlockingScopedConditionSignalResult<Int> = condition
+      .withBroadcastCurrentThreadBlocking(mutex: mutex, machine: machine) {
+        broadcastBodyRuns += 1
+        return 2
+      }
+    guard case .unbound = consume broadcast else {
+      return XCTFail("unbound scoped condition broadcast was not refused")
+    }
+    XCTAssertEqual(signalBodyRuns, 0)
+    XCTAssertEqual(broadcastBodyRuns, 0)
+    XCTAssertEqual(condition.condition.queuedCount(), 0)
+    XCTAssertEqual(mutex.mutex.currentOwner(), 0)
+  }
+
+  /// A bound thread that does not own the associated mutex is the advanced
+  /// composition's upfront `.invalid` refusal. Ownership does not depend on
+  /// the body, so neither publication shape runs its body or mutates the
+  /// queue.
+  func testScopedConditionPublicationNonOwnerRunsNothing() throws {
+    let condition = try XCTUnwrap(HostedCondition(capacity: 2))
+    let mutex = try XCTUnwrap(HostedMutex(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+    XCTAssertEqual(
+      mutex.mutex.lock(thread: 9, context: 91, precedence: 7, ownerRunning: false),
+      .acquired)
+    var signalBodyRuns = 0
+    var broadcastBodyRuns = 0
+    var interruptEvents: [String] = []
+
+    let signal: HostedBlockingScopedConditionSignalResult<Int> = condition
+      .withSignalCurrentThreadBlocking(mutex: mutex, machine: machine) {
+        signalBodyRuns += 1
+        return 1
+      }
+    guard case .invalid = consume signal else {
+      return XCTFail("non-owner scoped condition signal was not refused")
+    }
+    let broadcast: HostedBlockingScopedConditionSignalResult<Int> = condition
+      .withBroadcastCurrentThreadBlockingInterrupts(
+        mutex: mutex, machine: machine,
+        mask: {
+          interruptEvents.append("mask")
+          return 71
+        },
+        restore: { token in
+          interruptEvents.append("restore:\(token)")
+        }
+      ) {
+        broadcastBodyRuns += 1
+        return 2
+      }
+    guard case .invalid = consume broadcast else {
+      return XCTFail("non-owner scoped condition broadcast was not refused")
+    }
+    XCTAssertEqual(signalBodyRuns, 0)
+    XCTAssertEqual(broadcastBodyRuns, 0)
+    XCTAssertEqual(interruptEvents, [])
+    XCTAssertEqual(condition.condition.queuedCount(), 0)
+    XCTAssertEqual(mutex.mutex.unlock(thread: 9), .unlocked)
+  }
+
+  /// A bound scoped signal uses the machine binding as the ownership
+  /// identity. Its body runs once while that thread owns the mutex and
+  /// before publication; the deferred edge then wakes the exact parked
+  /// waiter and pairs the body result with the exact count.
+  func testScopedConditionSignalBoundPublicationWakesParkedWaiter() throws {
+    let condition = try XCTUnwrap(HostedCondition(capacity: 2))
+    let mutex = try XCTUnwrap(HostedMutex(capacity: 2))
+    let machine = HostedBlockingMachine()
+    let ready = GroupOwnerResultBox<Bool>()
+    ready.store(false)
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    let waiter = runGroupOwnerAsync { () -> Int in
+      XCTAssertTrue(machine.bindCurrentThread(2))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      let result: HostedBlockingScopedConditionResult<Int> = condition
+        .withMutexCurrentThreadBlockingUntil(
+          mutex: mutex, context: 21, precedence: 1, ownerRunning: true,
+          machine: machine,
+          until: { ready.load() == true },
+          { 33 })
+      guard case .completed(let value, satisfaction: let satisfaction) = consume result else {
+        return -1
+      }
+      return satisfaction == .signalled ? value : -2
+    }
+
+    XCTAssertTrue(waitForGroupOwner { machine.isParked(thread: 2) })
+    XCTAssertEqual(
+      mutex.lockCurrentThreadBlocking(
+        context: 11, precedence: 1, ownerRunning: false, machine: machine),
+      .acquired)
+    ready.store(true)
+
+    let publication: HostedBlockingScopedConditionSignalResult<Int> = condition
+      .withSignalCurrentThreadBlocking(mutex: mutex, machine: machine) {
+        XCTAssertEqual(mutex.mutex.currentOwner(), 1)
+        XCTAssertEqual(condition.condition.queuedCount(), 1)
+        return 57
+      }
+    guard case .woken(let value, count: let count) = consume publication else {
+      return XCTFail("bound scoped condition signal did not publish")
+    }
+    XCTAssertEqual(value, 57)
+    XCTAssertEqual(count, 1)
+    guard let unlock = mutex.unlockCurrentThreadBlocking(machine: machine) else {
+      return XCTFail("unbound unlock")
+    }
+    switch unlock {
+    case .unlocked, .handedOff: break
+    default: XCTFail("unexpected unlock evidence \(unlock)")
+    }
+
+    XCTAssertEqual(finishGroupOwner(waiter), 33)
+    XCTAssertEqual(condition.condition.queuedCount(), 0)
+    XCTAssertEqual(mutex.mutex.currentOwner(), 0)
+  }
+
+  /// A throwing producer cannot strand a condition waiter behind the work
+  /// it had already represented as ending: the bound scoped signal still
+  /// publishes exactly once before the error escapes.
+  func testScopedConditionSignalThrowingBodyStillWakesParkedWaiter() throws {
+    let condition = try XCTUnwrap(HostedCondition(capacity: 2))
+    let mutex = try XCTUnwrap(HostedMutex(capacity: 2))
+    let machine = HostedBlockingMachine()
+    let ready = GroupOwnerResultBox<Bool>()
+    ready.store(false)
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    let waiter = runGroupOwnerAsync { () -> Int in
+      XCTAssertTrue(machine.bindCurrentThread(2))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      let result: HostedBlockingScopedConditionResult<Int> = condition
+        .withMutexCurrentThreadBlockingUntil(
+          mutex: mutex, context: 21, precedence: 1, ownerRunning: true,
+          machine: machine,
+          until: { ready.load() == true },
+          { 34 })
+      guard case .completed(let value, satisfaction: let satisfaction) = consume result else {
+        return -1
+      }
+      return satisfaction == .signalled ? value : -2
+    }
+
+    XCTAssertTrue(waitForGroupOwner { machine.isParked(thread: 2) })
+    XCTAssertEqual(
+      mutex.lockCurrentThreadBlocking(
+        context: 11, precedence: 1, ownerRunning: false, machine: machine),
+      .acquired)
+    ready.store(true)
+    var bodyRuns = 0
+
+    do {
+      let throwing: HostedBlockingScopedConditionSignalResult<Int> = try condition
+        .withSignalCurrentThreadBlocking(mutex: mutex, machine: machine) { () throws -> Int in
+          bodyRuns += 1
+          throw GroupOwnerScopedFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped condition signal returned normally")
+    } catch {
+      XCTAssertTrue(error is GroupOwnerScopedFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    guard let unlock = mutex.unlockCurrentThreadBlocking(machine: machine) else {
+      return XCTFail("unbound unlock")
+    }
+    switch unlock {
+    case .unlocked, .handedOff: break
+    default: XCTFail("unexpected unlock evidence \(unlock)")
+    }
+
+    XCTAssertEqual(finishGroupOwner(waiter), 34)
+    XCTAssertEqual(condition.condition.queuedCount(), 0)
+  }
+
+  /// A bound scoped broadcast drains exactly the currently parked
+  /// generation. The interrupt form keeps the producing body outside the
+  /// architecture mask and performs the complete queue-gated drain in one
+  /// mask/restore pair.
+  func testScopedConditionBroadcastInterruptsDrainsParkedGeneration() throws {
+    let condition = try XCTUnwrap(HostedCondition(capacity: 2))
+    let mutex = try XCTUnwrap(HostedMutex(capacity: 2))
+    let machine = HostedBlockingMachine()
+    let ready = GroupOwnerResultBox<Bool>()
+    ready.store(false)
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    func waiter(_ thread: UInt64, context: UInt64, value: Int) -> GroupOwnerAsync<Int> {
+      runGroupOwnerAsync { () -> Int in
+        XCTAssertTrue(machine.bindCurrentThread(thread))
+        defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+        let result: HostedBlockingScopedConditionResult<Int> = condition
+          .withMutexCurrentThreadBlockingUntil(
+            mutex: mutex, context: context, precedence: 1, ownerRunning: true,
+            machine: machine,
+            until: { ready.load() == true },
+            { value })
+        guard case .completed(let completed, satisfaction: let satisfaction) = consume result else {
+          return -1
+        }
+        return satisfaction == .signalled ? completed : -2
+      }
+    }
+    let first = waiter(2, context: 21, value: 31)
+    let second = waiter(3, context: 31, value: 32)
+
+    XCTAssertTrue(waitForGroupOwner {
+      machine.isParked(thread: 2) && machine.isParked(thread: 3)
+    })
+    XCTAssertEqual(
+      mutex.lockCurrentThreadBlocking(
+        context: 11, precedence: 1, ownerRunning: false, machine: machine),
+      .acquired)
+    ready.store(true)
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 63
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    let publication: HostedBlockingScopedConditionSignalResult<Int> = condition
+      .withBroadcastCurrentThreadBlockingInterrupts(
+        mutex: mutex, machine: machine, mask: mask, restore: restore
+      ) {
+        events.append("body")
+        XCTAssertEqual(mutex.mutex.currentOwner(), 1)
+        XCTAssertEqual(condition.condition.queuedCount(), 2)
+        return 58
+      }
+    guard case .woken(let value, count: let count) = consume publication else {
+      return XCTFail("bound scoped condition broadcast did not publish")
+    }
+    XCTAssertEqual(value, 58)
+    XCTAssertEqual(count, 2)
+    XCTAssertEqual(events, ["body", "mask", "restore:63"])
+    guard let unlock = mutex.unlockCurrentThreadBlocking(machine: machine) else {
+      return XCTFail("unbound unlock")
+    }
+    switch unlock {
+    case .unlocked, .handedOff: break
+    default: XCTFail("unexpected unlock evidence \(unlock)")
+    }
+
+    XCTAssertEqual(finishGroupOwner(first), 31)
+    XCTAssertEqual(finishGroupOwner(second), 32)
+    XCTAssertEqual(condition.condition.queuedCount(), 0)
+    XCTAssertEqual(mutex.mutex.currentOwner(), 0)
+  }
+
+  /// The interrupt-safe scoped signal forwards the architecture masking
+  /// closures unchanged. With no waiter the zero count is exact empty
+  /// publication evidence, and the only masked interval is the deferred
+  /// queue-gate edge after the body.
+  func testScopedConditionSignalInterruptsEmptyPublicationMasksOnlyQueueGate() throws {
+    let condition = try XCTUnwrap(HostedCondition(capacity: 2))
+    let mutex = try XCTUnwrap(HostedMutex(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+    XCTAssertEqual(
+      mutex.lockCurrentThreadBlocking(
+        context: 11, precedence: 1, ownerRunning: false, machine: machine),
+      .acquired)
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 41
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    let publication: HostedBlockingScopedConditionSignalResult<Int> = condition
+      .withSignalCurrentThreadBlockingInterrupts(
+        mutex: mutex, machine: machine, mask: mask, restore: restore
+      ) {
+        events.append("body")
+        XCTAssertEqual(mutex.mutex.currentOwner(), 1)
+        return 59
+      }
+    guard case .woken(let value, count: 0) = consume publication else {
+      return XCTFail("empty scoped condition signal was not exact zero evidence")
+    }
+    XCTAssertEqual(value, 59)
+    XCTAssertEqual(events, ["body", "mask", "restore:41"])
+    XCTAssertEqual(mutex.unlockCurrentThreadBlocking(machine: machine), .unlocked)
+  }
+
+  /// Hosted scoped broadcast publication turnover at fixed scale. Each
+  /// measured iteration refills the queue to capacity and drains it through
+  /// one bound scope, so the measurement covers the complete hosted binding,
+  /// body, queue-gate and scheduler-forwarding edge rather than a single
+  /// convenient fast path.
+  func testScopedConditionBroadcastTurnoverBenchmarkAtScale() throws {
+    let count = 128
+    let condition = try XCTUnwrap(HostedCondition(capacity: count))
+    let mutex = try XCTUnwrap(HostedMutex(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    measure {
+      for index in 0..<count {
+        let thread = UInt64(index + 2)
+        let context = UInt64(2_000 + index)
+        XCTAssertEqual(
+          mutex.mutex.lock(
+            thread: thread, context: context, precedence: 1, ownerRunning: false),
+          .acquired)
+        guard case .queued = condition.condition.prepareForWait(
+          mutex: mutex.mutex, thread: thread, context: context)
+        else {
+          XCTFail("fixed waiter admission failed")
+          return
+        }
+        XCTAssertEqual(mutex.mutex.unlock(thread: thread), .unlocked)
+      }
+      XCTAssertEqual(
+        mutex.lockCurrentThreadBlocking(
+          context: 11, precedence: 1, ownerRunning: false, machine: machine),
+        .acquired)
+      let publication: HostedBlockingScopedConditionSignalResult<Int> = condition
+        .withBroadcastCurrentThreadBlocking(mutex: mutex, machine: machine) { 60 }
+      guard case .woken(_, count: let woken) = consume publication else {
+        XCTFail("hosted scoped condition broadcast did not complete")
+        return
+      }
+      XCTAssertEqual(woken, UInt32(count))
+      XCTAssertEqual(mutex.unlockCurrentThreadBlocking(machine: machine), .unlocked)
+    }
+    XCTAssertEqual(condition.condition.queuedCount(), 0)
+  }
+
   /// A phaser arrival through the bound form parks on the exact bound
   /// identity and is released by the completing arrival of the other party.
   func testPhaserBoundArrivalReleasedByCompletion() throws {

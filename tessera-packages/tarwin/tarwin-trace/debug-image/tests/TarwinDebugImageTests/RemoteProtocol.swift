@@ -846,6 +846,89 @@ func memorySearchFindsTheFirstExactBinaryPatternOrRefusesInaccessibleEvidence() 
 }
 
 @Test
+func memorySearchTwoWayScanAgreesWithAscendingCandidateEvidence() {
+  func naive(_ pattern: [UInt8], _ memory: [UInt8]) -> UInt64? {
+    guard !pattern.isEmpty, memory.count >= pattern.count else { return nil }
+    for position in 0...(memory.count - pattern.count) {
+      var matched = true
+      for index in 0..<pattern.count where memory[position + index] != pattern[index] {
+        matched = false
+        break
+      }
+      if matched { return UInt64(1_000 + position) }
+    }
+    return nil
+  }
+  func check(_ pattern: [UInt8], _ memory: [UInt8]) {
+    let result = debugMemorySearch(
+      address: 1_000, length: UInt64(memory.count), patternBytes: UInt64(pattern.count),
+      patternByte: { pattern[Int($0)] }, readMemory: { memory[Int($0 - 1_000)] })
+    let expected = naive(pattern, memory)
+    switch (result, expected) {
+    case (.notFound, nil):
+      break
+    case (.found(let address), .some(let expectedAddress)):
+      #expect(address == expectedAddress)
+    default:
+      Issue.record("two-way memory search disagreed with ascending candidate evidence")
+    }
+  }
+
+  // Exhaustive short binary cases cover the periodic overlaps that make
+  // candidate verification expensive and make shift mistakes skip or repeat
+  // occurrences. Longer deterministic ternary cases exercise both branches
+  // of the critical factorization without depending on timing.
+  for patternLength in 1...5 {
+    for patternMask in 0..<(1 << patternLength) {
+      let pattern = (0..<patternLength).map {
+        (patternMask & (1 << $0)) == 0 ? UInt8(0x61) : UInt8(0x62)
+      }
+      for memoryLength in patternLength...8 {
+        for memoryMask in 0..<(1 << memoryLength) {
+          let memory = (0..<memoryLength).map {
+            (memoryMask & (1 << $0)) == 0 ? UInt8(0x61) : UInt8(0x62)
+          }
+          check(pattern, memory)
+        }
+      }
+    }
+  }
+
+  var state: UInt64 = 0x243f_6a88_85a3_08d3
+  func nextByte() -> UInt8 {
+    state = state &* 6_364_136_223_846_793_005 &+ 1_442_695_040_888_963_407
+    return UInt8(0x61 + (state >> 61) % 3)
+  }
+  for _ in 0..<240 {
+    let pattern = (0..<29).map { _ in nextByte() }
+    let memory = (0..<173).map { _ in nextByte() }
+    check(pattern, memory)
+  }
+}
+
+@Test
+func memorySearchDoesNotRecheckPeriodicCandidatesQuadratically() {
+  // A 127-byte partial match at almost every position is the worst shape for
+  // candidate-at-a-time verification. The two-way scan proves each shift
+  // from comparison evidence instead, so its memory accessor calls remain
+  // bounded by the protocol's linear comparison guarantee. Counting reads is
+  // machine-independent scale evidence rather than a wall-clock assertion.
+  let memory = [UInt8](repeating: 0x61, count: 4_096)
+  let pattern = [UInt8](repeating: 0x61, count: 127) + [0x62]
+  var reads = 0
+  let result = debugMemorySearch(
+    address: 0, length: UInt64(memory.count), patternBytes: UInt64(pattern.count),
+    patternByte: { pattern[Int($0)] },
+    readMemory: { address in
+      reads += 1
+      return memory[Int(address)]
+    })
+  #expect(result == .notFound)
+  #expect(reads <= 2 * memory.count - pattern.count)
+  print("debug memory search repetitive miss reads: \(reads)")
+}
+
+@Test
 func framedCtrlCPacketInterruptsARunningMachineWithAnOKAcknowledgement() {
   var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 16))
   var running = stoppedSession()

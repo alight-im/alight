@@ -22,6 +22,19 @@ public enum HostedBlockingScopedConditionResult<R: ~Copyable>: ~Copyable {
   case unbound
 }
 
+/// Result of a scoped current-thread condition signal or broadcast
+/// publication section. `.woken` pairs the body result with the exact FIFO
+/// count the deferred publication released; zero is the complete empty
+/// publication, not an error. `.invalid` is the advanced composition's
+/// upfront non-owner refusal and runs no body. `.unbound` means the calling
+/// host thread owned no machine binding and neither primitive state nor the
+/// body was touched.
+public enum HostedBlockingScopedConditionSignalResult<R: ~Copyable>: ~Copyable {
+  case woken(R, count: UInt32)
+  case invalid
+  case unbound
+}
+
 /// Result of a scoped current-thread dynamic-phase arrival section.
 /// `.released`, `.timeout`, `.cancelled`, `.alreadyArrived`, `.full` and
 /// `.invalidRegistration` preserve the advanced composition's exact evidence
@@ -476,6 +489,108 @@ extension HostedCondition {
     return condition.broadcastBlockingInterrupts(
       pause: pause, mutex: mutex.mutex, thread: thread, machine: &boundary,
       mask: mask, restore: restore)
+  }
+
+  /// Run `body` as the producing work whose completion signals the oldest
+  /// condition waiter, then perform exactly that publication through the
+  /// advanced scoped composition before the result or error escapes. The
+  /// bound identity is resolved once at entry and is the identity whose
+  /// mutex ownership the publication validates. `.unbound` performs no
+  /// primitive-state access and runs no body; `.invalid` is the advanced
+  /// composition's upfront proof that the bound identity does not own the
+  /// mutex. The caller must retain that ownership continuously across the
+  /// body, exactly as in the advanced scope.
+  public func withSignalCurrentThreadBlocking<R: ~Copyable>(
+    pause: () -> Void = {},
+    mutex: HostedMutex,
+    machine: HostedBlockingMachine,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedConditionSignalResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try condition.withSignalBlocking(
+      pause: pause, mutex: mutex.mutex, thread: thread,
+      machine: &boundary, body)
+    {
+    case .woken(let value, count: let count):
+      return .woken(value, count: count)
+    case .invalid:
+      return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withSignalCurrentThreadBlocking`. The exact
+  /// mask/restore pairing is the advanced composition's: only the deferred
+  /// queue-gated publication is masked, never the arbitrary producing body.
+  public func withSignalCurrentThreadBlockingInterrupts<R: ~Copyable>(
+    pause: () -> Void = {},
+    mutex: HostedMutex,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedConditionSignalResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try condition.withSignalBlockingInterrupts(
+      pause: pause, mutex: mutex.mutex, thread: thread,
+      machine: &boundary, mask: mask, restore: restore, body)
+    {
+    case .woken(let value, count: let count):
+      return .woken(value, count: count)
+    case .invalid:
+      return .invalid
+    }
+  }
+
+  /// Run `body` as the producing work whose completion broadcasts to every
+  /// currently queued condition waiter in FIFO order, then perform exactly
+  /// that publication before the result or error escapes. Binding refusal,
+  /// ownership refusal, empty-generation zero evidence and the continuous
+  /// mutex-ownership contract are exactly those of
+  /// `withSignalCurrentThreadBlocking`.
+  public func withBroadcastCurrentThreadBlocking<R: ~Copyable>(
+    pause: () -> Void = {},
+    mutex: HostedMutex,
+    machine: HostedBlockingMachine,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedConditionSignalResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try condition.withBroadcastBlocking(
+      pause: pause, mutex: mutex.mutex, thread: thread,
+      machine: &boundary, body)
+    {
+    case .woken(let value, count: let count):
+      return .woken(value, count: count)
+    case .invalid:
+      return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withBroadcastCurrentThreadBlocking`. The exact
+  /// mask/restore pairing is the advanced composition's: only the deferred
+  /// queue-gated generation drain is masked, never the arbitrary producing
+  /// body.
+  public func withBroadcastCurrentThreadBlockingInterrupts<R: ~Copyable>(
+    pause: () -> Void = {},
+    mutex: HostedMutex,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedConditionSignalResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try condition.withBroadcastBlockingInterrupts(
+      pause: pause, mutex: mutex.mutex, thread: thread,
+      machine: &boundary, mask: mask, restore: restore, body)
+    {
+    case .woken(let value, count: let count):
+      return .woken(value, count: count)
+    case .invalid:
+      return .invalid
+    }
   }
 }
 

@@ -1282,33 +1282,165 @@ enum DebugMemorySearchResult: Equatable, Sendable {
   case inaccessible
 }
 
+/// The maximal-suffix computation of Crochemore and Perrin's two-way
+/// string-matching algorithm. `reverse` selects the reverse lexicographic
+/// ordering. Indexes are signed because the algorithm's empty-prefix state is
+/// the sentinel minus one; the packet bound keeps every real index small.
+private func debugMaximalSuffix(
+  patternBytes: UInt64, patternByte: (UInt64) -> UInt8, reverse: Bool
+) -> (index: Int64, period: Int64) {
+  let count = Int64(patternBytes)
+  var suffix: Int64 = -1
+  var candidate: Int64 = 0
+  var width: Int64 = 1
+  var period: Int64 = 1
+  while candidate + width < count {
+    let incoming = patternByte(UInt64(candidate + width))
+    let current = patternByte(UInt64(suffix + width))
+    if incoming == current {
+      if width != period {
+        width += 1
+      } else {
+        candidate += period
+        width = 1
+      }
+    } else {
+      let incomingEarlier = reverse ? incoming > current : incoming < current
+      if incomingEarlier {
+        candidate += width
+        width = 1
+        period = candidate - suffix
+      } else {
+        suffix = candidate
+        candidate = suffix + 1
+        width = 1
+        period = 1
+      }
+    }
+  }
+  return (suffix, period)
+}
+
 /// Search one exact memory range in ascending address order. A read failure
 /// is not absence evidence: the debugger asked for proof over the whole range,
 /// and an unreadable byte may be the first occurrence of the pattern. The
 /// packet itself bounds the pattern; the stopped-machine memory accessor owns
-/// the cost and meaning of every byte read.
+/// the meaning of every byte read.
+///
+/// Matching uses Crochemore and Perrin's two-way algorithm. Its critical
+/// factorization is computed in linear pattern time with constant storage,
+/// and the scan performs at most `2 * length - patternBytes` byte comparisons
+/// in the worst case. That bound matters to a stopped kernel: a debugger may
+/// search a large physical range for a long repetitive pattern, and quadratic
+/// candidate verification would keep the only debugging processor occupied
+/// for time proportional to the product of the two sizes. Prefix
+/// memorization is exact rather than a cache of memory bytes: it records
+/// only a fact proved by the comparisons already made.
 func debugMemorySearch(
   address: UInt64, length: UInt64, patternBytes: UInt64,
   patternByte: (UInt64) -> UInt8, readMemory: (UInt64) -> UInt8?
 ) -> DebugMemorySearchResult {
   if patternBytes == 0 || length < patternBytes { return .notFound }
-  var position: UInt64 = 0
-  while position <= length - patternBytes {
-    guard let first = readMemory(address + position) else { return .inaccessible }
-    if first == patternByte(0) {
-      var index: UInt64 = 1
-      var matched = true
-      while index < patternBytes {
-        guard let byte = readMemory(address + position + index) else { return .inaccessible }
-        if byte != patternByte(index) {
-          matched = false
+  let count = Int64(patternBytes)
+  let forward = debugMaximalSuffix(
+    patternBytes: patternBytes, patternByte: patternByte, reverse: false)
+  let backward = debugMaximalSuffix(
+    patternBytes: patternBytes, patternByte: patternByte, reverse: true)
+  let cut: Int64
+  var period: Int64
+  if forward.index > backward.index {
+    cut = forward.index
+    period = forward.period
+  } else {
+    cut = backward.index
+    period = backward.period
+  }
+
+  // The factorization is periodic when the left factor repeats at the
+  // critical period. The comparison is `cut + 1` bytes, exactly the C
+  // algorithm's `memcmp(x, x + per, ell + 1)`; an empty left factor is
+  // vacuously periodic.
+  var periodic = true
+  var prefixIndex: Int64 = 0
+  while periodic, prefixIndex <= cut {
+    periodic = patternByte(UInt64(prefixIndex))
+      == patternByte(UInt64(prefixIndex + period))
+    prefixIndex += 1
+  }
+
+  var window: UInt64 = 0
+  if periodic {
+    var memory: Int64 = -1
+    while window <= length - patternBytes {
+      var index = max(cut, memory) + 1
+      var mismatch = false
+      while index < count {
+        guard let byte = readMemory(address + window + UInt64(index)) else {
+          return .inaccessible
+        }
+        if byte != patternByte(UInt64(index)) {
+          mismatch = true
           break
         }
         index += 1
       }
-      if matched { return .found(address + position) }
+      if mismatch {
+        let shift = UInt64(index - cut)
+        window = shift > UInt64.max - window ? UInt64.max : window + shift
+        memory = -1
+        continue
+      }
+
+      var left = cut
+      while left > memory {
+        guard let byte = readMemory(address + window + UInt64(left)) else {
+          return .inaccessible
+        }
+        if byte != patternByte(UInt64(left)) { break }
+        left -= 1
+      }
+      if left <= memory { return .found(address + window) }
+      let shift = UInt64(period)
+      window = shift > UInt64.max - window ? UInt64.max : window + shift
+      memory = count - period - 1
     }
-    position += 1
+  } else {
+    // Without the periodicity proof no prefix can be memorized safely. The
+    // larger critical-factorization shift is still exact and keeps the scan
+    // linear because a mismatch in the right factor shifts by the number of
+    // bytes inspected there.
+    period = max(cut + 1, count - cut - 1) + 1
+    while window <= length - patternBytes {
+      var index = cut + 1
+      var mismatch = false
+      while index < count {
+        guard let byte = readMemory(address + window + UInt64(index)) else {
+          return .inaccessible
+        }
+        if byte != patternByte(UInt64(index)) {
+          mismatch = true
+          break
+        }
+        index += 1
+      }
+      if mismatch {
+        let shift = UInt64(index - cut)
+        window = shift > UInt64.max - window ? UInt64.max : window + shift
+        continue
+      }
+
+      var left = cut
+      while left >= 0 {
+        guard let byte = readMemory(address + window + UInt64(left)) else {
+          return .inaccessible
+        }
+        if byte != patternByte(UInt64(left)) { break }
+        left -= 1
+      }
+      if left < 0 { return .found(address + window) }
+      let shift = UInt64(period)
+      window = shift > UInt64.max - window ? UInt64.max : window + shift
+    }
   }
   return .notFound
 }

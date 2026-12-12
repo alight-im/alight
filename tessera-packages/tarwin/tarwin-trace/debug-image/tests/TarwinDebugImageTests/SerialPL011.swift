@@ -182,7 +182,11 @@ private final class PL011Model: DebugSerialWordRegisters {
   // through the PL011's transmit path alone.
   #expect(stops == 1)
   #expect(connected)
-  #expect(!output.overflowed)
+  // Read the Boolean evidence out of the noncopyable fixed buffer before the
+  // assertion; the testing macro's property-access capture requires a copyable
+  // value even though the bit itself is copyable.
+  let outputOverflowed = output.overflowed
+  #expect(!outputOverflowed)
   // Draining continues after the input runs out.
   var drainTurns = 0
   while output.count != 0, drainTurns < 100 {

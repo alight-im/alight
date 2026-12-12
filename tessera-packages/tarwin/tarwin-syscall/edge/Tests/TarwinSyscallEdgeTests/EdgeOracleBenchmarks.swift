@@ -553,3 +553,91 @@ extension EdgeOracleBenchmarks {
     XCTAssertEqual(accepted, iterations * 5)
   }
 }
+
+extension EdgeOracleBenchmarks {
+  func testFileControlMutableEdgeBenchmark() {
+    let iterations = 300_000
+    var evidence = FileControlMutableEvidence()
+    var accepted = 0
+    reportOracleBest("fileControlMutableEdges", iterations: iterations) {
+      for index in 0..<iterations {
+        switch index % 4 {
+        case 0:
+          evidence = FileControlMutableEvidence()
+          if case .submitted(.completion(.success)) = assessFileControlWire(
+            operation: .sync, evidence: evidence).outcome
+          {
+            accepted += 1
+          }
+        case 1:
+          evidence = FileControlMutableEvidence()
+          if case .submitted(.completion(.success)) = assessFileControlWire(
+            operation: .clone, evidence: evidence).outcome
+          {
+            accepted += 1
+          }
+        case 2:
+          evidence = FileControlMutableEvidence(lockStart: .waiting)
+          if assessFileControlWire(operation: .lock, evidence: evidence).outcome
+            == .submitted(.pendingLock)
+          {
+            accepted += 1
+          }
+        default:
+          if assessFileUnlockWire(
+            preflightFile: .present, operationFile: .present, operationObject: .sameObject,
+            unlock: .released(awakenedWaiters: 1)).outcome == .released(awakenedWaiters: 1)
+          {
+            accepted += 1
+          }
+        }
+      }
+    }
+    XCTAssertEqual(accepted, iterations * 5)
+  }
+}
+
+extension EdgeOracleBenchmarks {
+  func testFileDataMutableEdgeBenchmark() {
+    let iterations = 300_000
+    var evidence = FileDataMutableEvidence()
+    var accepted = 0
+    reportOracleBest("fileDataMutableEdges", iterations: iterations) {
+      for index in 0..<iterations {
+        switch index % 4 {
+        case 0:
+          evidence = FileDataMutableEvidence(requestedBytes: 256)
+          if assessFileDataWire(operation: .read, evidence: evidence).outcome
+            == .submitted(.transferred(256))
+          {
+            accepted += 1
+          }
+        case 1:
+          evidence = FileDataMutableEvidence(requestedBytes: 256)
+          if assessFileDataWire(operation: .write, evidence: evidence).outcome
+            == .submitted(.transferred(256))
+          {
+            accepted += 1
+          }
+        case 2:
+          evidence = FileDataMutableEvidence(route: .serverVolume, requestedBytes: 256)
+          if assessFileDataWire(operation: .appendWrite, evidence: evidence).outcome
+            == .submitted(.transferred(256))
+          {
+            accepted += 1
+          }
+        default:
+          evidence = FileDataMutableEvidence(
+            route: .serverVolume, requestedBytes: 256,
+            transfer: .failed(.init(error: 31, bytesBeforeFailure: 64)))
+          if assessFileDataWire(operation: .write, evidence: evidence).outcome
+            == .submitted(.transferred(64))
+          {
+            accepted += 1
+          }
+        }
+      }
+    }
+    XCTAssertEqual(accepted, iterations * 5)
+  }
+}

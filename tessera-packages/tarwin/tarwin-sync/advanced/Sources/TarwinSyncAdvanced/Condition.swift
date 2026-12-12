@@ -1433,7 +1433,12 @@ public struct KernelCondition: ~Copyable {
     var bodySucceeded = false
     defer {
       if !bodySucceeded {
-        _ = signalBlocking(pause: pause, mutex: mutex, thread: thread, machine: &machine)
+        switch signalBlocking(pause: pause, mutex: mutex, thread: thread, machine: &machine) {
+        case .woken:
+          break
+        case .invalid:
+          preconditionFailure("scoped condition signal contradicted proven mutex ownership")
+        }
       }
     }
     let value = try body()
@@ -1465,9 +1470,15 @@ public struct KernelCondition: ~Copyable {
     var bodySucceeded = false
     defer {
       if !bodySucceeded {
-        _ = signalBlockingInterrupts(
+        switch signalBlockingInterrupts(
           pause: pause, mutex: mutex, thread: thread,
           machine: &machine, mask: mask, restore: restore)
+        {
+        case .woken:
+          break
+        case .invalid:
+          preconditionFailure("scoped condition signal contradicted proven mutex ownership")
+        }
       }
     }
     let value = try body()
@@ -1503,7 +1514,12 @@ public struct KernelCondition: ~Copyable {
     var bodySucceeded = false
     defer {
       if !bodySucceeded {
-        _ = broadcastBlocking(pause: pause, mutex: mutex, thread: thread, machine: &machine)
+        switch broadcastBlocking(pause: pause, mutex: mutex, thread: thread, machine: &machine) {
+        case .woken:
+          break
+        case .invalid:
+          preconditionFailure("scoped condition broadcast contradicted proven mutex ownership")
+        }
       }
     }
     let value = try body()
@@ -1535,9 +1551,15 @@ public struct KernelCondition: ~Copyable {
     var bodySucceeded = false
     defer {
       if !bodySucceeded {
-        _ = broadcastBlockingInterrupts(
+        switch broadcastBlockingInterrupts(
           pause: pause, mutex: mutex, thread: thread,
           machine: &machine, mask: mask, restore: restore)
+        {
+        case .woken:
+          break
+        case .invalid:
+          preconditionFailure("scoped condition broadcast contradicted proven mutex ownership")
+        }
       }
     }
     let value = try body()
