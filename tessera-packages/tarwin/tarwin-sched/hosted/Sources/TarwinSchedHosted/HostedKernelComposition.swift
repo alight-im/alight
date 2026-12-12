@@ -379,6 +379,41 @@ public final class HostedKernelSchedulerComposition<Owner: HostedKernelScheduler
     scheduler.evacuateOffline(cpu, threads: evacuationScanStorage.threads)
   }
 
+  /// Drive evacuation through at most `maximumPasses` of the composition's
+  /// bounded passes, using the same pinned scan memory and exact continuation
+  /// rule as the scheduler. The scheduler lock is still released between
+  /// passes; the pass count is the hosted hotplug controller's explicit
+  /// latency budget, never permission to widen one evacuation critical
+  /// section. When the returned continuation is `.scanRequired` or
+  /// `.timerDrainRequired`, the budget ended while immediate rotating-scan or
+  /// timer-drain progress remained. A waiting continuation is stable exact
+  /// evidence: hotplug must wait for the named resident or timer state rather
+  /// than spinning scheduler passes.
+  public func evacuateOfflineBounded(
+    _ cpu: Int, maximumPasses: Int
+  ) -> KernelSchedulerEvacuationProgress? {
+    scheduler.evacuateOfflineBounded(
+      cpu, threads: evacuationScanStorage.threads, maximumPasses: maximumPasses)
+  }
+
+  /// Resume or start the exact evacuation drive of one processor in
+  /// `progress`, still bounded to `maximumPasses` of this composition's
+  /// pinned-width passes. The hosted hotplug controller uses this form when
+  /// a scan budget ran out or when it waited for the resident/timer state a
+  /// previous drive named: restarting fresh evidence would erase migration
+  /// and first-refusal history even though the run queue's rotating cursor
+  /// had continued correctly. False means the CPU, pass bound or progress's
+  /// processor identity is invalid.
+  @discardableResult
+  public func evacuateOfflineBounded(
+    _ cpu: Int, maximumPasses: Int,
+    into progress: inout KernelSchedulerEvacuationProgress
+  ) -> Bool {
+    scheduler.evacuateOfflineBounded(
+      cpu, threads: evacuationScanStorage.threads, maximumPasses: maximumPasses,
+      into: &progress)
+  }
+
   /// Ask an evacuated processor to disarm its own deep deadline comparator
   /// and return the exact gate at which that bounded operation ended. The
   /// pinned remote call preserves section 18.3 ownership even though the
@@ -453,6 +488,19 @@ public final class HostedKernelSchedulerComposition<Owner: HostedKernelScheduler
     guard let withdrawal = withdrawEvacuatedOfflineDeepDeadline(cpu, evacuation: evacuation)
     else { return .withdrawalUnavailable }
     return .withdrawn(withdrawal)
+  }
+
+  /// The progress-carrying form of the hotplug sequence above. Besides the
+  /// empty-queue predicate, the processor identity embedded in the drive must
+  /// be the identity being withdrawn. That rejects a correct empty report
+  /// carried for the wrong CPU before owner quiescence or center mutation:
+  /// hotplug evidence is exact only as the evidence of the processor whose
+  /// evacuation produced it.
+  public func quiesceAndWithdrawEvacuatedOfflineDeepDeadline(
+    _ cpu: Int, progress: KernelSchedulerEvacuationProgress
+  ) -> HostedKernelEvacuatedDeepWithdrawalOutcome {
+    guard progress.cpu == cpu, progress.processorEmpty else { return .evacuationIncomplete }
+    return quiesceAndWithdrawEvacuatedOfflineDeepDeadline(cpu, evacuation: progress.evacuation)
   }
 
   /// Withdraw the deep scheduler registration of a processor after a bounded

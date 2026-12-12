@@ -164,6 +164,55 @@ private func acpiGPIOLittle16(_ bytes: [UInt8], _ at: Int) -> Int {
   Int(bytes[at]) | Int(bytes[at + 1]) << 8
 }
 
+/// Whether one controller uses a usable pin twice. GPIO pins are 16-bit
+/// keys. Counts inside a small constant bound use direct comparison; beyond
+/// it two byte-wise radix passes order copies in time proportional to the
+/// pin count without depending on hash quality or changing the descriptor
+/// and pin order firmware published. The no-pin marker is not present in
+/// these rows.
+private func acpiHasDuplicateGPIOEventPins(
+  _ descriptors: [AcpiGPIOEventTemplateDescriptor]
+) -> Bool {
+  var pinCount = 0
+  for descriptor in descriptors { pinCount += descriptor.pins.count }
+  guard pinCount > 1 else { return false }
+  var keys: [UInt16] = []
+  keys.reserveCapacity(pinCount)
+  for descriptor in descriptors { keys += descriptor.pins }
+  if keys.count <= 16 {
+    for first in 0..<keys.count {
+      for second in first + 1..<keys.count where keys[first] == keys[second] {
+        return true
+      }
+    }
+    return false
+  }
+  var scratch = [UInt16](repeating: 0, count: keys.count)
+  var positions = [Int](repeating: 0, count: 256)
+  for shift in [0, 8] {
+    for digit in 0..<256 { positions[digit] = 0 }
+    for key in keys {
+      positions[Int((key >> UInt16(shift)) & 0xff)] += 1
+    }
+    var sum = 0
+    for digit in 0..<256 {
+      let count = positions[digit]
+      positions[digit] = sum
+      sum += count
+    }
+    for key in keys {
+      let digit = Int((key >> UInt16(shift)) & 0xff)
+      scratch[positions[digit]] = key
+      positions[digit] += 1
+    }
+    swap(&keys, &scratch)
+  }
+  for index in 1..<keys.count where keys[index] == keys[index - 1] {
+    return true
+  }
+  return false
+}
+
 /// Decode the exact GPIO Interrupt Connection descriptor list of one `_AEI`
 /// template. The parser is shared with package-form `_PRW` validation because
 /// that object names the same descriptor indexes. Resource-source resolution
@@ -174,7 +223,6 @@ func acpiGPIOEventTemplateDescriptors<Host: AcpiHost>(
   _ acpi: inout AcpiInterpreter<Host>, controller: AcpiNodeID, template bytes: [UInt8]
 ) -> Result<[AcpiGPIOEventTemplateDescriptor], AcpiGPIOEventTemplateFailure> {
   var descriptors: [AcpiGPIOEventTemplateDescriptor] = []
-  var claimedPins: [UInt16] = []
   var at = 0
   while at < bytes.count {
     if bytes[at] == 0x79 {
@@ -182,6 +230,9 @@ func acpiGPIOEventTemplateDescriptors<Host: AcpiHost>(
       // this exact resource template. Bytes after it have no resource meaning.
       guard at + 1 < bytes.count, bytes[at + 1] == 0, at + 2 == bytes.count else {
         return .failure(.malformed)
+      }
+      guard !acpiHasDuplicateGPIOEventPins(descriptors) else {
+        return .failure(.conflicting)
       }
       return .success(descriptors)
     }
@@ -239,8 +290,6 @@ func acpiGPIOEventTemplateDescriptors<Host: AcpiHost>(
       // ACPI defines 0xffff as No Pin. It is ignored rather than claimed as
       // an event input or passed to `_EVT`.
       guard pin != UInt16.max else { continue }
-      guard !claimedPins.contains(pin) else { return .failure(.conflicting) }
-      claimedPins.append(pin)
       pins.append(pin)
     }
 
@@ -429,7 +478,9 @@ public func acpiGPIOEventDescriptor(
 
 /// Find one event pin by the controller-relative pin number a GPIO interrupt
 /// dispatch reports. The controller remains part of the key because pin
-/// numbers are controller-relative, not system-wide interrupt numbers.
+/// numbers are controller-relative, not system-wide interrupt numbers. This
+/// linear small-set lookup inspects every earlier row; a large dispatch
+/// composition uses `AcpiGPIOEventPinLookup` over the same copied rows.
 @_semantics("tarwin.context.any")
 public func acpiGPIOEventPin(
   in rows: UnsafeBufferPointer<AcpiGPIOEventPin>, count: Int,

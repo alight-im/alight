@@ -1128,19 +1128,26 @@ final class HostedKernelPlatformTests: XCTestCase {
     // which their scheduler records name the surviving CPU.
     let evacuated = try XCTUnwrap(fixture.machine.run(cpu: 1) {
       let first = try XCTUnwrap(composition.evacuateOffline(0))
-      let second = try XCTUnwrap(composition.evacuateOffline(0))
+      var drive = KernelSchedulerEvacuationProgress(cpu: 0)
+      XCTAssertEqual(drive.absorbPass(first), .scanRequired)
+      XCTAssertNil(composition.evacuateOfflineBounded(0, maximumPasses: 0))
+      XCTAssertFalse(composition.evacuateOfflineBounded(1, maximumPasses: 1, into: &drive))
+      XCTAssertTrue(composition.evacuateOfflineBounded(0, maximumPasses: 1, into: &drive))
       let firstResident = try XCTUnwrap(composition.scheduler.resident(of: 6))
       let secondResident = try XCTUnwrap(composition.scheduler.resident(of: 7))
-      return (first, second, firstResident, secondResident)
+      return (first, drive, firstResident, secondResident)
     })
     XCTAssertEqual(evacuated.0.migratedThreads, 1)
     XCTAssertEqual(evacuated.0.remainingThreads, 1)
     XCTAssertNil(evacuated.0.firstFailure)
-    XCTAssertEqual(evacuated.1.migratedThreads, 1)
-    XCTAssertEqual(evacuated.1.remainingThreads, 0)
-    XCTAssertEqual(evacuated.1.remainingTimers, 0)
-    XCTAssertFalse(evacuated.1.scanIncomplete)
-    XCTAssertNil(evacuated.1.firstFailure)
+    XCTAssertEqual(evacuated.1.passes, 2)
+    XCTAssertEqual(evacuated.1.continuation, .complete)
+    XCTAssertTrue(evacuated.1.processorEmpty)
+    XCTAssertEqual(evacuated.1.evacuation.migratedThreads, 2)
+    XCTAssertEqual(evacuated.1.evacuation.remainingThreads, 0)
+    XCTAssertEqual(evacuated.1.evacuation.remainingTimers, 0)
+    XCTAssertFalse(evacuated.1.evacuation.scanIncomplete)
+    XCTAssertNil(evacuated.1.evacuation.firstFailure)
     XCTAssertEqual(evacuated.2, 1)
     XCTAssertEqual(evacuated.3, 1)
 
@@ -1148,7 +1155,7 @@ final class HostedKernelPlatformTests: XCTestCase {
       let occupied = try XCTUnwrap(
         composition.withdrawEvacuatedOfflineDeepDeadline(0, evacuation: evacuated.0))
       let withdrawn = try XCTUnwrap(
-        composition.withdrawEvacuatedOfflineDeepDeadline(0, evacuation: evacuated.1))
+        composition.withdrawEvacuatedOfflineDeepDeadline(0, evacuation: evacuated.1.evacuation))
       let restored = try XCTUnwrap(composition.restoreOfflineDeepDeadline(0))
       return (occupied, withdrawn, restored)
     })
@@ -1200,6 +1207,18 @@ final class HostedKernelPlatformTests: XCTestCase {
       case .evacuationIncomplete = composition.quiesceAndWithdrawEvacuatedOfflineDeepDeadline(
         0, evacuation: incomplete)
     else { return XCTFail("incomplete evacuation must stop before owner quiescence") }
+    let unscannedProgress = KernelSchedulerEvacuationProgress(cpu: 0)
+    guard
+      case .evacuationIncomplete = composition.quiesceAndWithdrawEvacuatedOfflineDeepDeadline(
+        0, progress: unscannedProgress)
+    else { return XCTFail("an untouched evacuation drive is not empty-processor evidence") }
+    var foreignProgress = KernelSchedulerEvacuationProgress(cpu: 1)
+    foreignProgress.absorbPass(KernelSchedulerEvacuation())
+    XCTAssertTrue(foreignProgress.processorEmpty)
+    guard
+      case .evacuationIncomplete = composition.quiesceAndWithdrawEvacuatedOfflineDeepDeadline(
+        0, progress: foreignProgress)
+    else { return XCTFail("empty evidence for another processor must stop withdrawal") }
     // CPU0 is offline here. The machine's refusal is exact transport
     // evidence, while the pinned operation remains queued for the later
     // owner-local drain rather than being silently rearmed or forgotten.
@@ -1294,9 +1313,12 @@ final class HostedKernelPlatformTests: XCTestCase {
     // retirement into the center withdrawal. Running the controller on CPU1
     // makes this the foreign form: CPU0's comparator has already been proven
     // owner-quiesced, so the remote evidence must not ask for another kick.
+    // The progress form also proves the empty report belongs to CPU0.
+    var completedProgress = KernelSchedulerEvacuationProgress(cpu: 0)
+    completedProgress.absorbPass(KernelSchedulerEvacuation())
     let combined = try XCTUnwrap(machine.run(cpu: 1) {
       composition.quiesceAndWithdrawEvacuatedOfflineDeepDeadline(
-        0, evacuation: KernelSchedulerEvacuation())
+        0, progress: completedProgress)
     })
     guard case .withdrawn(let withdrawal) = combined else {
       return XCTFail("positive quiescence must permit the center withdrawal")

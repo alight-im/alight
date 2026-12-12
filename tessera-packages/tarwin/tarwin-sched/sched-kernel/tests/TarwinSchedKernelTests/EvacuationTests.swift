@@ -111,34 +111,23 @@ final class EvacuationTests: XCTestCase {
     return storage
   }
 
-  /// Drive the bounded passes as a hotplug path does: again until a pass
-  /// migrates nothing and scans everything. The totals are the exact
-  /// aggregation of every pass; `passes` counts the calls it took.
+  /// Drive the bounded passes through the kernel's exact continuation rule.
+  /// The totals are the aggregation of every pass; `passes` counts the calls
+  /// it took before the processor was empty or stable waiting evidence.
   private func evacuateFully(
     _ scheduler: borrowing KernelScheduler<FlatPlatform>, _ cpu: Int,
     storage: UnsafeMutableBufferPointer<UInt64>
   ) -> (report: KernelSchedulerEvacuation, passes: Int) {
-    var total = KernelSchedulerEvacuation()
-    var passes = 0
-    while passes < 100_000 {
-      guard let pass = scheduler.evacuateOffline(cpu, threads: storage) else {
-        XCTFail("evacuation refused a valid processor")
-        break
-      }
-      passes += 1
-      total.migratedThreads += pass.migratedThreads
-      total.migratedTimers += pass.migratedTimers
-      total.remainingThreads = pass.remainingThreads
-      total.remainingTimers = pass.remainingTimers
-      total.scanIncomplete = pass.scanIncomplete
-      if total.firstFailure == nil, pass.firstFailure != nil {
-        total.firstFailureThread = pass.firstFailureThread
-        total.firstFailure = pass.firstFailure
-      }
-      if total.firstTimerFailure == 0 { total.firstTimerFailure = pass.firstTimerFailure }
-      if pass.migratedThreads == 0, pass.migratedTimers == 0 { break }
+    guard let progress = scheduler.evacuateOfflineBounded(
+      cpu, threads: storage, maximumPasses: 100_000)
+    else {
+      XCTFail("evacuation refused a valid processor")
+      return (KernelSchedulerEvacuation(), 0)
     }
-    return (total, passes)
+    XCTAssertFalse(
+      progress.continuation == .scanRequired || progress.continuation == .timerDrainRequired,
+      "the wide test budget ended while immediate evacuation progress remained")
+    return (progress.evacuation, progress.passes)
   }
 
   /// Ordered restoration is gated on the exact hotplug shape before the
@@ -406,6 +395,145 @@ final class EvacuationTests: XCTestCase {
     XCTAssertEqual(evacuation.migratedTimers, 0)
   }
 
+  /// The continuation machine distinguishes work another immediate pass can
+  /// reach from state hotplug must wait for. Empty queue counts complete only
+  /// with the same complete-scan evidence shape center withdrawal requires;
+  /// an incomplete final scan costs one more bounded pass over the empty
+  /// queue rather than weakening that contract.
+  func testEvacuationContinuationNamesImmediateAndWaitingProgress() {
+    var pass = KernelSchedulerEvacuation()
+    XCTAssertEqual(kernelSchedulerEvacuationContinuation(after: pass), .complete)
+
+    pass.remainingThreads = 2
+    pass.scanIncomplete = true
+    XCTAssertEqual(kernelSchedulerEvacuationContinuation(after: pass), .scanRequired)
+    pass.scanIncomplete = false
+    XCTAssertEqual(kernelSchedulerEvacuationContinuation(after: pass), .waitForResidentState)
+
+    pass.remainingThreads = 0
+    pass.remainingTimers = 3
+    XCTAssertEqual(kernelSchedulerEvacuationContinuation(after: pass), .waitForTimerState)
+    pass.migratedTimers = 1
+    XCTAssertEqual(kernelSchedulerEvacuationContinuation(after: pass), .timerDrainRequired)
+
+    pass.remainingTimers = 0
+    pass.scanIncomplete = true
+    XCTAssertEqual(kernelSchedulerEvacuationContinuation(after: pass), .scanRequired)
+    pass.scanIncomplete = false
+    XCTAssertEqual(kernelSchedulerEvacuationContinuation(after: pass), .complete)
+
+    var progress = KernelSchedulerEvacuationProgress(cpu: 0)
+    XCTAssertEqual(progress.continuation, .scanRequired)
+    XCTAssertFalse(progress.processorEmpty)
+    var first = KernelSchedulerEvacuation()
+    first.migratedThreads = 1
+    first.remainingThreads = 4
+    first.scanIncomplete = true
+    first.firstFailureThread = 9
+    first.firstFailure = .notMigratable
+    first.firstTimerFailure = 9
+    XCTAssertEqual(progress.absorbPass(first), .scanRequired)
+    var second = KernelSchedulerEvacuation()
+    second.migratedThreads = 3
+    second.migratedTimers = 2
+    second.remainingThreads = 1
+    second.remainingTimers = 1
+    // Timer progress remains immediate work even while one resident is
+    // stable unmigrated evidence; the pass budget, not a spin, bounds it.
+    XCTAssertEqual(progress.absorbPass(second), .timerDrainRequired)
+    XCTAssertEqual(progress.passes, 2)
+    XCTAssertEqual(progress.evacuation.migratedThreads, 4)
+    XCTAssertEqual(progress.evacuation.migratedTimers, 2)
+    XCTAssertEqual(progress.evacuation.remainingThreads, 1)
+    XCTAssertFalse(progress.evacuation.scanIncomplete)
+    XCTAssertEqual(progress.evacuation.firstFailureThread, 9)
+    XCTAssertEqual(progress.evacuation.firstFailure, .notMigratable)
+    XCTAssertEqual(progress.evacuation.firstTimerFailure, 9)
+  }
+
+  /// The bounded driver is itself bounded by the caller, not by the number
+  /// of residents left behind. When a narrow scan needs more passes than the
+  /// composition budgeted, the returned `.scanRequired` is exact continuation
+  /// evidence and a later drive resumes at the rotating cursor.
+  func testEvacuationBoundedPassBudgetLeavesExactContinuation() {
+    let scheduler = filled(threads: 24)
+    var target = -1
+    var count = 0
+    for thread in 1...UInt64(24) {
+      let cpu = sendToSleep(
+        scheduler, thread: thread, deadline: scheduler.monotonic() + 3_600_000_000_000)
+      if target < 0 { target = cpu }
+      if cpu == target { count += 1 }
+    }
+    guard count > 3 else { return XCTFail("the threads did not share a processor") }
+    FlatPlatform.state.cpu = (target + 1) % cpus
+    let storage = scanStorage(1)
+    defer { storage.deallocate() }
+
+    XCTAssertNil(scheduler.evacuateOfflineBounded(-1, threads: storage, maximumPasses: 2))
+    XCTAssertNil(scheduler.evacuateOfflineBounded(cpus, threads: storage, maximumPasses: 2))
+    XCTAssertNil(scheduler.evacuateOfflineBounded(target, threads: storage, maximumPasses: 0))
+
+    var drive = KernelSchedulerEvacuationProgress(cpu: target)
+    var wrongProcessor = KernelSchedulerEvacuationProgress(cpu: (target + 1) % cpus)
+    XCTAssertFalse(scheduler.evacuateOfflineBounded(
+      target, threads: storage, maximumPasses: 2, into: &wrongProcessor))
+    XCTAssertTrue(scheduler.evacuateOfflineBounded(
+      target, threads: storage, maximumPasses: 2, into: &drive))
+    XCTAssertEqual(drive.passes, 2)
+    XCTAssertEqual(drive.continuation, .scanRequired)
+    XCTAssertEqual(drive.evacuation.migratedThreads, 2)
+    XCTAssertEqual(drive.evacuation.remainingThreads, count - 2)
+
+    XCTAssertTrue(scheduler.evacuateOfflineBounded(
+      target, threads: storage, maximumPasses: 100_000, into: &drive))
+    XCTAssertEqual(drive.continuation, .complete)
+    XCTAssertTrue(drive.processorEmpty)
+    XCTAssertGreaterThan(drive.passes, 2)
+    XCTAssertEqual(drive.evacuation.migratedThreads, count)
+    XCTAssertEqual(drive.evacuation.migratedTimers, count)
+    XCTAssertEqual(drive.evacuation.remainingThreads, 0)
+    XCTAssertEqual(drive.evacuation.remainingTimers, 0)
+  }
+
+  /// Timer migration refusal is stable waiting evidence, not a reason to
+  /// spin passes inside the scheduler. After owner evidence returns, the same
+  /// processor-bound drive resumes, keeps its refusal history and transfers
+  /// the timer that was left behind.
+  func testEvacuationDriveWaitsForTimerStateWithoutSpinning() {
+    let scheduler = filled(threads: 8)
+    let cpu = sendToSleep(
+      scheduler, thread: 1, deadline: scheduler.monotonic() + 3_600_000_000_000)
+    FlatPlatform.state.cpu = (cpu + 1) % cpus
+    let storage = scanStorage(8)
+    defer { storage.deallocate() }
+
+    FlatPlatform.state.sleepTimerQueueOwnershipValid = false
+    var drive = KernelSchedulerEvacuationProgress(cpu: cpu)
+    XCTAssertTrue(scheduler.evacuateOfflineBounded(
+      cpu, threads: storage, maximumPasses: 8, into: &drive))
+    XCTAssertEqual(drive.continuation, .waitForTimerState)
+    XCTAssertEqual(drive.passes, 1)
+    XCTAssertEqual(drive.evacuation.remainingThreads, 0)
+    XCTAssertEqual(drive.evacuation.remainingTimers, 1)
+    XCTAssertEqual(drive.evacuation.migratedTimers, 0)
+    XCTAssertEqual(drive.evacuation.firstTimerFailure, 1)
+    XCTAssertEqual(scheduler.timers(cpu).pointee.count, 1)
+
+    FlatPlatform.state.sleepTimerQueueOwnershipValid = true
+    XCTAssertTrue(scheduler.evacuateOfflineBounded(
+      cpu, threads: storage, maximumPasses: 8, into: &drive))
+    XCTAssertEqual(drive.continuation, .complete)
+    XCTAssertEqual(drive.passes, 2)
+    XCTAssertEqual(drive.evacuation.migratedTimers, 1)
+    XCTAssertEqual(drive.evacuation.remainingTimers, 0)
+    // The first refusal remains diagnostic history even though the resumed
+    // drive later moved the timer and proved the processor empty.
+    XCTAssertEqual(drive.evacuation.firstTimerFailure, 1)
+    XCTAssertTrue(drive.processorEmpty)
+    XCTAssertEqual(scheduler.timers(cpu).pointee.count, 0)
+  }
+
   /// An immovable resident at the front of narrow scan storage must not
   /// hide migratable residents behind it forever. The hotplug pass is still
   /// bounded to one scanned thread and one migrated timer at a time, but the
@@ -430,22 +558,18 @@ final class EvacuationTests: XCTestCase {
     FlatPlatform.state.cpu = 1
     let storage = scanStorage(1)
     defer { storage.deallocate() }
-    var migrated = 0
-    var remaining = 0
-    var firstRemaining = -1
-    for _ in 0..<(2 * sleepers.count + 2) {
-      guard let pass = scheduler.evacuateOffline(cpu, threads: storage) else {
-        return XCTFail("evacuation refused a valid processor")
-      }
-      if firstRemaining < 0 { firstRemaining = pass.remainingThreads }
-      migrated += pass.migratedThreads
-      remaining = pass.remainingThreads
-      if migrated == sleepers.count { break }
-    }
+    guard let driven = scheduler.evacuateOfflineBounded(
+      cpu, threads: storage, maximumPasses: 4 * sleepers.count + 4)
+    else { return XCTFail("evacuation refused a valid processor") }
 
-    XCTAssertEqual(firstRemaining, sleepers.count + 1)
-    XCTAssertEqual(migrated, sleepers.count)
-    XCTAssertEqual(remaining, 1)
+    XCTAssertEqual(driven.continuation, .waitForResidentState)
+    XCTAssertEqual(driven.evacuation.migratedThreads, sleepers.count)
+    XCTAssertEqual(driven.evacuation.migratedTimers, sleepers.count)
+    XCTAssertEqual(driven.evacuation.remainingThreads, 1)
+    XCTAssertEqual(driven.evacuation.remainingTimers, 0)
+    XCTAssertFalse(driven.evacuation.scanIncomplete)
+    XCTAssertEqual(driven.evacuation.firstFailureThread, 1)
+    XCTAssertEqual(driven.evacuation.firstFailure, .notMigratable)
     XCTAssertEqual(scheduler.resident(of: 1), cpu)
     for thread in sleepers {
       XCTAssertNotEqual(scheduler.resident(of: thread), cpu)

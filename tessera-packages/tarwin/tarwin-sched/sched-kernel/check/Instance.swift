@@ -265,6 +265,17 @@ public func checkDeepSchedulerIdentityBindingInstance(
     clock: clocks.pointee, hardware: &hardware)
   if gatedRefusal.mutation { seen &+= 1_024 }
   if kernelSchedulerEvacuationEmptiedProcessor(incompleteEvacuation) { seen &+= 2_048 }
+  var evacuationProgress = KernelSchedulerEvacuationProgress(cpu: cpu)
+  var drainedPass = KernelSchedulerEvacuation()
+  drainedPass.migratedTimers = 1
+  drainedPass.remainingTimers = 2
+  if evacuationProgress.absorbPass(drainedPass) == .timerDrainRequired { seen &+= 65_536 }
+  let emptyPass = KernelSchedulerEvacuation()
+  if evacuationProgress.absorbPass(emptyPass) == .complete,
+    evacuationProgress.processorEmpty
+  {
+    seen &+= 131_072
+  }
   let withdrawn = unsafe withdrawKernelSchedulerDeadlineSourceAndReplanInterrupts(
     lane: &lane.pointee, binding: binding, clock: clocks.pointee, hardware: &hardware,
     mask: { checkMask() }, restore: { checkRestore($0) })

@@ -95,6 +95,50 @@ private struct PendingGenericEventDevice {
   var events: [AcpiGenericEvent]
 }
 
+/// Whether one decoded `_CRS` uses one interrupt number twice. Counts inside
+/// a small constant bound use direct comparison; beyond it the 32-bit keys
+/// take four stable byte-wise radix passes, ordering copies in time
+/// proportional to the descriptor count without depending on hash quality or
+/// reordering the descriptor rows firmware published. The sorted copies are
+/// transient validation storage; failure and success both remain atomic.
+private func acpiHasDuplicateInterruptNumbers(_ interrupts: [AcpiInterruptResource]) -> Bool {
+  guard interrupts.count > 1 else { return false }
+  if interrupts.count <= 16 {
+    for first in 0..<interrupts.count {
+      for second in first + 1..<interrupts.count
+      where interrupts[first].number == interrupts[second].number {
+        return true
+      }
+    }
+    return false
+  }
+  var keys = interrupts.map(\.number)
+  var scratch = [UInt32](repeating: 0, count: keys.count)
+  var positions = [Int](repeating: 0, count: 256)
+  for shift in stride(from: 0, through: 24, by: 8) {
+    for digit in 0..<256 { positions[digit] = 0 }
+    for key in keys {
+      positions[Int((key >> UInt32(shift)) & 0xff)] += 1
+    }
+    var sum = 0
+    for digit in 0..<256 {
+      let count = positions[digit]
+      positions[digit] = sum
+      sum += count
+    }
+    for key in keys {
+      let digit = Int((key >> UInt32(shift)) & 0xff)
+      scratch[positions[digit]] = key
+      positions[digit] += 1
+    }
+    swap(&keys, &scratch)
+  }
+  for index in 1..<keys.count where keys[index] == keys[index - 1] {
+    return true
+  }
+  return false
+}
+
 /// Decode one `_CRS` buffer as the exact list of extended Interrupt
 /// descriptors a GED may carry. The small IRQ descriptor is not accepted as
 /// GED evidence: ACPI's GED interface names GSIVs, while the small form is a
@@ -113,6 +157,9 @@ private func acpiGenericEventInterrupts(
       // this exact resource template. Bytes after it have no resource meaning.
       guard at + 1 < bytes.count, bytes[at + 1] == 0, at + 2 == bytes.count else {
         return .failure(.malformedDevice)
+      }
+      guard !acpiHasDuplicateInterruptNumbers(interrupts) else {
+        return .failure(.conflictingEvent)
       }
       return .success(interrupts)
     }
@@ -135,9 +182,6 @@ private func acpiGenericEventInterrupts(
     var number = UInt32(0)
     for index in 0..<4 {
       number |= UInt32(bytes[body + 2 + index]) << UInt32(8 * index)
-    }
-    for existing in interrupts where existing.number == number {
-      return .failure(.conflictingEvent)
     }
     interrupts.append(
       AcpiInterruptResource(
@@ -277,7 +321,9 @@ public func acpiGenericEvent(
 /// Find one interrupt row by the GSIV a dispatching interrupt controller
 /// reports. The device remains part of the key because different ACPI0013
 /// devices own independent `_CRS` lists even when firmware uses the same
-/// interrupt-number bytes.
+/// interrupt-number bytes. This linear small-set lookup inspects every
+/// earlier row; a large dispatch composition uses
+/// `AcpiGenericEventInterruptLookup` over the same copied rows.
 @_semantics("tarwin.context.any")
 public func acpiGenericEventForInterrupt(
   in rows: UnsafeBufferPointer<AcpiGenericEvent>, count: Int,

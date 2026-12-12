@@ -280,7 +280,8 @@ final class AcpiPerformanceEventTests: XCTestCase {
     var entries: [CpcFixtureEntry] = [
       .integer(23), .integer(3),
       .register(space: 0x7f, bitWidth: 32, bitOffset: 0, address: 0x6000, accessSize: 4),
-      .integer(200), .integer(100), .integer(50), .integer(250),
+      .integer(200), .integer(100), .integer(50),
+      .register(space: 0x7f, bitWidth: 32, bitOffset: 0, address: 0x6004, accessSize: 4),
       .nullRegister, .nullRegister, .nullRegister, .nullRegister, .nullRegister, .integer(90),
       .register(space: 0x7f, bitWidth: 64, bitOffset: 0, address: 0x6020, accessSize: 4),
       .register(space: 0x7f, bitWidth: 64, bitOffset: 0, address: 0x6028, accessSize: 4),

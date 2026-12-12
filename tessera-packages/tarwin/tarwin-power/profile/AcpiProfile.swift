@@ -776,6 +776,14 @@ public func acpiGPEEventProfile(
   else { return count }
   var total = count + Int(event.event) + (event.trigger == .edge ? 1 : 0)
   if case .success = acpiInvokeGPEEvent(&acpi, event: event) { total += 1 }
+  let eventOrder = UnsafeMutableBufferPointer<Int32>.allocate(capacity: count)
+  defer { eventOrder.deallocate() }
+  if case .success(let lookup) = AcpiGPEEventMethodLookup.make(
+    rows: rows, count: count, order: eventOrder),
+    let indexed = lookup.method(event: event.event, space: event.space)
+  {
+    total += Int(indexed.event)
+  }
 
   let wakeStorage = UnsafeMutableBufferPointer<AcpiGPEWakeMethod>.allocate(capacity: 8)
   defer { wakeStorage.deallocate() }
@@ -786,6 +794,14 @@ public func acpiGPEEventProfile(
     {
       total += Int(wake.event)
       if case .success = acpiInvokeGPEWakeMethod(&acpi, method: wake) { total += 1 }
+      let wakeOrder = UnsafeMutableBufferPointer<Int32>.allocate(capacity: wakeCount)
+      defer { wakeOrder.deallocate() }
+      if case .success(let lookup) = AcpiGPEWakeMethodLookup.make(
+        rows: wakeRows, count: wakeCount, order: wakeOrder),
+        let indexed = lookup.method(event: wake.event, space: wake.space)
+      {
+        total += Int(indexed.event)
+      }
     }
   }
   return total
@@ -817,6 +833,14 @@ public func acpiGenericEventDeviceProfile(
   {
     total += Int(row.index)
     if case .success = acpiInvokeGenericEvent(&acpi, event: row) { total += 1 }
+    let order = UnsafeMutableBufferPointer<Int32>.allocate(capacity: counts.eventCount)
+    defer { order.deallocate() }
+    if case .success(let lookup) = AcpiGenericEventInterruptLookup.make(
+      rows: rows, count: counts.eventCount, order: order),
+      let indexed = lookup.interrupt(device: row.device, number: row.interrupt.number)
+    {
+      total += Int(indexed.index)
+    }
   }
   return total
 }
@@ -856,6 +880,14 @@ public func acpiGPIOEventDeviceProfile(
       total += Int(descriptor.index)
     }
     if case .success = acpiInvokeGPIOEvent(&acpi, event: row) { total += 1 }
+    let order = UnsafeMutableBufferPointer<Int32>.allocate(capacity: counts.pinCount)
+    defer { order.deallocate() }
+    if case .success(let lookup) = AcpiGPIOEventPinLookup.make(
+      rows: pinRows, count: counts.pinCount, order: order),
+      let indexed = lookup.pin(controller: row.controller, pin: row.pin)
+    {
+      total += Int(indexed.pin)
+    }
   }
   return total
 }

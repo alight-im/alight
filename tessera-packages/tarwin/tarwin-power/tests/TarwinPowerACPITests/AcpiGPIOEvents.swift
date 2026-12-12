@@ -34,10 +34,13 @@ private func gpioInterrupt(
     0, 0,
     UInt8(truncatingIfNeeded: debounceTimeout),
     UInt8(truncatingIfNeeded: debounceTimeout >> 8),
-    UInt8(pinTableOffset), 0,
+    UInt8(truncatingIfNeeded: pinTableOffset),
+    UInt8(truncatingIfNeeded: pinTableOffset >> 8),
     0,
-    UInt8(sourceOffset), 0,
-    UInt8(vendorOffset), 0,
+    UInt8(truncatingIfNeeded: sourceOffset),
+    UInt8(truncatingIfNeeded: sourceOffset >> 8),
+    UInt8(truncatingIfNeeded: vendorOffset),
+    UInt8(truncatingIfNeeded: vendorOffset >> 8),
     UInt8(truncatingIfNeeded: vendor.count),
     UInt8(truncatingIfNeeded: vendor.count >> 8),
   ]
@@ -354,7 +357,7 @@ final class AcpiGPIOEventTests: XCTestCase {
     var sourceIndex = valid
     sourceIndex[16] = 1
     let wrongSource = gpioInterrupt(pins: [42], flags: gpioEdgeHigh, source: "\\_SB.GPI1")
-    let duplicateSame = gpioInterrupt(pins: [42, 42], flags: gpioEdgeHigh)
+    let duplicateSame = gpioInterrupt(pins: [0x8042, 43, 0x8042], flags: gpioEdgeHigh)
     let duplicateOther = gpioInterrupt(pins: [42], flags: gpioLevelHigh)
 
     let cases: [(template: [UInt8], expected: AcpiGPIOEventFailure)] = [
@@ -454,5 +457,112 @@ final class AcpiGPIOEventTests: XCTestCase {
     XCTAssertEqual(descriptors[1], complete.descriptors[1])
     XCTAssertEqual(pins[0], complete.pins[0])
     XCTAssertEqual(pins[1], complete.pins[1])
+  }
+
+  /// The scan walks the namespace once and a controller costs its own
+  /// descriptors: 4,096 controllers take about 16 times as long as 256.
+  func testDecodeScalesWithTheNamespaceNotWithControllersSquared() throws {
+    func gpioControllerTable(count: Int) -> [UInt8] {
+      let digits = Array("0123456789ABCDEF".utf8)
+      var devices: [UInt8] = []
+      for position in 0..<count {
+        let name = String(decoding: [
+          UInt8(ascii: "G"), digits[position >> 8 & 0xf],
+          digits[position >> 4 & 0xf], digits[position & 0xf],
+        ], as: UTF8.self)
+        devices += wakeDevice(
+          name,
+          wakeName("_HID", wakeString("XYZ0003"))
+            + gpioAEI([
+              gpioInterrupt(pins: [5], flags: gpioEdgeHigh, source: "\\_SB.\(name)"),
+              gpioInterrupt(pins: [6], flags: gpioEdgeHigh, source: "\\_SB.\(name)"),
+            ])
+            + wakeMethod("_EVT", argumentCount: 1, body: []))
+      }
+      return amlRootDefinitionBlock(amlScope(["_SB_"], body: devices))
+    }
+    func nanosecondsPerController(_ count: Int) throws -> Double {
+      let block = gpioControllerTable(count: count)
+      var best = Double.infinity
+      for _ in 0..<3 {
+        var acpi = loaded(block)
+        let devices = UnsafeMutableBufferPointer<AcpiGPIOEventDevice>.allocate(capacity: count)
+        let descriptors = UnsafeMutableBufferPointer<AcpiGPIOEventDescriptor>.allocate(
+          capacity: 2 * count)
+        let pins = UnsafeMutableBufferPointer<AcpiGPIOEventPin>.allocate(capacity: 2 * count)
+        var start = timespec()
+        var end = timespec()
+        clock_gettime(CLOCK_MONOTONIC, &start)
+        let result = acpiGPIOEventDevices(
+          &acpi, devices: devices, descriptors: descriptors, pins: pins)
+        clock_gettime(CLOCK_MONOTONIC, &end)
+        devices.deallocate()
+        descriptors.deallocate()
+        pins.deallocate()
+        let counts = try result.get()
+        XCTAssertEqual(
+          counts,
+          AcpiGPIOEventTables(deviceCount: count, descriptorCount: 2 * count, pinCount: 2 * count))
+        let elapsed =
+          Double(end.tv_sec - start.tv_sec) * 1e9 + Double(end.tv_nsec - start.tv_nsec)
+        best = min(best, elapsed / Double(count))
+      }
+      return best
+    }
+    let small = try nanosecondsPerController(256)
+    let large = try nanosecondsPerController(4_096)
+    print("ACPI GPIO event scan: \(small) ns/controller at 256, \(large) ns/controller at 4,096")
+    // Per-controller cost does not grow with the number of controllers (a
+    // wide margin for a shared machine; a quadratic scan would be 16 times
+    // slower).
+    XCTAssertLessThan(large, max(small, 50) * 8)
+  }
+
+  /// Duplicate-pin validation is part of the pin stream cost even when the
+  /// pins are concentrated in one controller and one descriptor: each pin
+  /// does not scan the pins before it.
+  func testDecodeScalesWithinOneControllerWithPinsNotSquared() throws {
+    func gpioWideControllerTable(count: Int) -> [UInt8] {
+      let pinNumbers = (0..<count).map { UInt16($0) }
+      return amlRootDefinitionBlock(
+        amlScope(
+          ["_SB_"],
+          body: wakeDevice(
+            "GPI0",
+            gpioAEI([
+              gpioInterrupt(pins: pinNumbers, flags: gpioEdgeHigh, source: "\\_SB.GPI0")
+            ])
+              + wakeMethod("_EVT", argumentCount: 1, body: []))))
+    }
+    func nanosecondsPerPin(_ count: Int) throws -> Double {
+      let block = gpioWideControllerTable(count: count)
+      var best = Double.infinity
+      for _ in 0..<3 {
+        var acpi = loaded(block)
+        let devices = UnsafeMutableBufferPointer<AcpiGPIOEventDevice>.allocate(capacity: 1)
+        let descriptors = UnsafeMutableBufferPointer<AcpiGPIOEventDescriptor>.allocate(capacity: 1)
+        let pins = UnsafeMutableBufferPointer<AcpiGPIOEventPin>.allocate(capacity: count)
+        var start = timespec()
+        var end = timespec()
+        clock_gettime(CLOCK_MONOTONIC, &start)
+        let result = acpiGPIOEventDevices(
+          &acpi, devices: devices, descriptors: descriptors, pins: pins)
+        clock_gettime(CLOCK_MONOTONIC, &end)
+        devices.deallocate()
+        descriptors.deallocate()
+        pins.deallocate()
+        let counts = try result.get()
+        XCTAssertEqual(
+          counts, AcpiGPIOEventTables(deviceCount: 1, descriptorCount: 1, pinCount: count))
+        let elapsed =
+          Double(end.tv_sec - start.tv_sec) * 1e9 + Double(end.tv_nsec - start.tv_nsec)
+        best = min(best, elapsed / Double(count))
+      }
+      return best
+    }
+    let small = try nanosecondsPerPin(256)
+    let large = try nanosecondsPerPin(4_096)
+    print("ACPI GPIO pins in one controller: \(small) ns/pin at 256, \(large) at 4,096")
+    XCTAssertLessThan(large, max(small, 50) * 8)
   }
 }

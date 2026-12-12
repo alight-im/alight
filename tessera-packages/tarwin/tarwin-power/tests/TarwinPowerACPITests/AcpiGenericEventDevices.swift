@@ -227,8 +227,9 @@ final class AcpiGenericEventDeviceTests: XCTestCase {
     let producer = gedCRS([gedInterrupt(42, flags: gedEdgeHighConsumer & ~1)])
     let reserved = gedCRS([gedInterrupt(42, flags: gedEdgeHighConsumer | 0x80)])
     let duplicate = gedCRS([
-      gedInterrupt(42, flags: gedEdgeHighConsumer),
-      gedInterrupt(42, flags: gedLevelHighConsumer),
+      gedInterrupt(0x8000_0042, flags: gedEdgeHighConsumer),
+      gedInterrupt(43, flags: gedLevelHighConsumer),
+      gedInterrupt(0x8000_0042, flags: gedLevelHighConsumer),
     ])
 
     let cases: [(body: [UInt8], expected: AcpiGenericEventFailure)] = [
@@ -317,5 +318,108 @@ final class AcpiGenericEventDeviceTests: XCTestCase {
     XCTAssertEqual(devices[0], complete.devices[0])
     XCTAssertEqual(events[0], complete.events[0])
     XCTAssertEqual(events[1], complete.events[1])
+  }
+
+  /// The scan walks the namespace once and a Generic Event Device costs its
+  /// own descriptors: 4,096 devices take about 16 times as long as 256.
+  func testDecodeScalesWithTheNamespaceNotWithDevicesSquared() throws {
+    func gedDeviceTable(count: Int) -> [UInt8] {
+      let digits = Array("0123456789ABCDEF".utf8)
+      var devices: [UInt8] = []
+      for position in 0..<count {
+        let name = String(decoding: [
+          UInt8(ascii: "G"), digits[position >> 8 & 0xf],
+          digits[position >> 4 & 0xf], digits[position & 0xf],
+        ], as: UTF8.self)
+        devices += wakeDevice(
+          name,
+          wakeName("_HID", wakeString("ACPI0013"))
+            + gedCRS([
+              gedInterrupt(UInt32(2 * position), flags: gedLevelHighConsumer),
+              gedInterrupt(UInt32(2 * position + 1), flags: gedEdgeHighConsumer),
+            ])
+            + wakeMethod("_EVT", argumentCount: 1, body: []))
+      }
+      return amlRootDefinitionBlock(amlScope(["_SB_"], body: devices))
+    }
+    func nanosecondsPerDevice(_ count: Int) throws -> Double {
+      let block = gedDeviceTable(count: count)
+      var best = Double.infinity
+      for _ in 0..<3 {
+        var acpi = loaded(block)
+        let devices = UnsafeMutableBufferPointer<AcpiGenericEventDevice>.allocate(
+          capacity: count)
+        let events = UnsafeMutableBufferPointer<AcpiGenericEvent>.allocate(capacity: 2 * count)
+        var start = timespec()
+        var end = timespec()
+        clock_gettime(CLOCK_MONOTONIC, &start)
+        let result = acpiGenericEventDevices(&acpi, devices: devices, events: events)
+        clock_gettime(CLOCK_MONOTONIC, &end)
+        devices.deallocate()
+        events.deallocate()
+        let counts = try result.get()
+        XCTAssertEqual(counts, AcpiGenericEventTables(deviceCount: count, eventCount: 2 * count))
+        let elapsed =
+          Double(end.tv_sec - start.tv_sec) * 1e9 + Double(end.tv_nsec - start.tv_nsec)
+        best = min(best, elapsed / Double(count))
+      }
+      return best
+    }
+    let small = try nanosecondsPerDevice(256)
+    let large = try nanosecondsPerDevice(4_096)
+    print("ACPI GED scan: \(small) ns/device at 256, \(large) ns/device at 4,096")
+    // Per-device cost does not grow with the number of devices (a wide
+    // margin for a shared machine; a quadratic scan would be 16 times
+    // slower).
+    XCTAssertLessThan(large, max(small, 50) * 8)
+  }
+
+  /// Duplicate-interrupt validation is part of the descriptor stream cost:
+  /// concentrating 16 times as many descriptors in one GED does not make each
+  /// descriptor scan the ones before it.
+  func testDecodeScalesWithinOneDeviceWithDescriptorsNotSquared() throws {
+    func gedWideDeviceTable(count: Int) -> [UInt8] {
+      let descriptors = (0..<count).map {
+        // The odd multiplier is a permutation of UInt32, so these unique
+        // numbers exercise every radix key byte rather than only low GSIVs.
+        gedInterrupt(
+          UInt32(truncatingIfNeeded: $0 &* 0x0101_0101),
+          flags: $0 & 1 == 0 ? gedLevelHighConsumer : gedEdgeHighConsumer)
+      }
+      return amlRootDefinitionBlock(
+        wakeDevice(
+          "GED0",
+          wakeName("_HID", wakeString("ACPI0013"))
+            + gedCRS(descriptors)
+            + wakeMethod("_EVT", argumentCount: 1, body: [])))
+    }
+    func nanosecondsPerDescriptor(_ count: Int) throws -> Double {
+      let block = gedWideDeviceTable(count: count)
+      var best = Double.infinity
+      for _ in 0..<3 {
+        var acpi = loaded(block)
+        let devices = UnsafeMutableBufferPointer<AcpiGenericEventDevice>.allocate(capacity: 1)
+        let events = UnsafeMutableBufferPointer<AcpiGenericEvent>.allocate(capacity: count)
+        var start = timespec()
+        var end = timespec()
+        clock_gettime(CLOCK_MONOTONIC, &start)
+        let result = acpiGenericEventDevices(&acpi, devices: devices, events: events)
+        clock_gettime(CLOCK_MONOTONIC, &end)
+        devices.deallocate()
+        events.deallocate()
+        let counts = try result.get()
+        XCTAssertEqual(counts, AcpiGenericEventTables(deviceCount: 1, eventCount: count))
+        let elapsed =
+          Double(end.tv_sec - start.tv_sec) * 1e9 + Double(end.tv_nsec - start.tv_nsec)
+        best = min(best, elapsed / Double(count))
+      }
+      return best
+    }
+    let small = try nanosecondsPerDescriptor(256)
+    let large = try nanosecondsPerDescriptor(4_096)
+    print(
+      "ACPI GED descriptors in one device: \(small) ns/descriptor at 256,",
+      "\(large) at 4,096")
+    XCTAssertLessThan(large, max(small, 50) * 8)
   }
 }

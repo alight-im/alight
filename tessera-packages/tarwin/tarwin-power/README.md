@@ -228,10 +228,12 @@ the descriptor's GSIV number. The rows preserve the exact descriptor index,
 interrupt number, trigger, polarity, sharing and wake capability. Reserved
 flag bits, producer or resource-source-relative interrupts, duplicate GSIVs,
 non-interrupt descriptors and multi-interrupt descriptors are refused rather
-than reinterpreted as global event numbers. For event numbers zero through
-254 a `_Lxx` or `_Exx` method under the GED takes precedence over `_EVT`
-only when its trigger matches the interrupt descriptor; dual-trigger or
-wrong-trigger evidence is conflicting or malformed. `_EVT` remains mandatory
+than reinterpreted as global event numbers. Duplicate validation orders only
+transient copies of the 32-bit numbers in radix passes, so a descriptor-rich
+device costs its own descriptors rather than scanning every earlier one. For
+event numbers zero through 254 a `_Lxx` or `_Exx` method under the GED takes
+precedence over `_EVT` only when its trigger matches the interrupt descriptor;
+dual-trigger or wrong-trigger evidence is conflicting or malformed. `_EVT` remains mandatory
 and receives the GSIV, while a matching numbered method takes no arguments.
 `acpiGenericEvent` resolves package-form `_PRW` evidence by device and
 descriptor index, `acpiGenericEventForInterrupt` resolves a dispatching
@@ -256,12 +258,30 @@ through 254 a correctly triggered `_Lxx` or `_Exx` method takes precedence and
 takes no arguments. Wrong-trigger, malformed, duplicate or dual-trigger
 method evidence fails closed, as do producer-relative resources, nonzero
 reserved fields, resource sources naming another device and pins claimed
-twice. `acpiGPIOEventDescriptor` resolves package wake evidence by controller
-and descriptor index, `acpiGPIOEventPin` resolves interrupt dispatch by
-controller and pin, and `acpiInvokeGPIOEvent` performs the exact serialized
-invocation while refusing a return value. GPIO-controller claiming, pin
-configuration, masking, acknowledgement, deferred execution and Notify
-routing remain machine composition.
+twice. As in the Generic Event Device decoder, duplicate validation orders
+transient copies of the 16-bit pin numbers in radix passes rather than making
+a pin-rich controller scan its earlier pins. `acpiGPIOEventDescriptor`
+resolves package wake evidence by controller and descriptor index,
+`acpiGPIOEventPin` resolves interrupt dispatch by controller and pin, and
+`acpiInvokeGPIOEvent` performs the exact serialized invocation while refusing
+a return value. GPIO-controller claiming, pin configuration, masking,
+acknowledgement, deferred execution and Notify routing remain machine composition.
+
+`AcpiGPEEventMethodLookup`, `AcpiGPEWakeMethodLookup`,
+`AcpiGenericEventInterruptLookup` and `AcpiGPIOEventPinLookup` are the
+dispatch-side indexes over those copied rows (PW-271). Construction validates
+every complete key, radix-orders row indices into caller-pinned order storage
+without reordering the firmware evidence, and rejects duplicate keys before
+publication. Runtime lookup binary-searches the immutable order instead of
+scanning unrelated rows or depending on hash collisions. The linear scan
+helpers remain small-composition convenience interfaces; a large interrupt
+or deferred-dispatch path uses the exact index for its fixed/block GPE space,
+device/GSIV key or controller/pin key. The wake-method index applies the same
+`_SWS` domain and exact-block-node rules as the scan resolver.
+
+`AcpiEventLookupTests` covers exact generations, non-adjacent duplicate keys,
+malformed rows, capacity failure, fixed/block separation, index construction
+and lookup cost on 256 and 4,096 rows.
 
 The hardware-reduced machine's sleep cycle is the same contract in one
 register pair (PW-260). `x64PrepareACPIHardwareReducedSleep` is the pair's
@@ -768,7 +788,8 @@ thermal poll, never on the idle path. Run
 `swift test --filter TarwinPowerACPITests` (definition blocks compiled by
 `iasl` from `tests/AcpiFixtures`, regenerated with `regenerate.sh`, checked
 against `CPUIdleStateSet`, the scheduler's governor and `ThermalZones`, with
-the reads measured on 256 and 4,096 processors and zones) and
+the idle, performance, thermal and event-scan reads measured on 256 and
+4,096 processors, zones, devices, controllers, descriptors and pins) and
 `SWIFTC=swiftc sh check-acpi-profile.sh` for the three-ISA Embedded build.
 
 `suspendState(cpu:capabilities:)` is the state a CPU is parked in for

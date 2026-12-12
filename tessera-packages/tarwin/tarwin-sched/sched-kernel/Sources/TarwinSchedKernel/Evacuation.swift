@@ -21,10 +21,13 @@ import TarwinTimeDeep
 // lock, which the caller holds for the whole operation.
 
 /// What one `evacuateOffline` operation did. Zero `remainingThreads` and
-/// zero `remainingTimers` together are the exact evidence that the
-/// processor holds nothing of the scheduler's any more and may be powered
-/// down. Anything else is the hotplug path's evidence for leaving it
-/// powered and retrying when the named state ends.
+/// zero `remainingTimers` after a complete resident scan are the exact
+/// evidence that the processor holds nothing of the scheduler's any more and
+/// may be powered down. An incomplete scan is not withdrawal evidence even
+/// when the migration it performed happened to empty both queues; one later
+/// bounded pass supplies the clean empty scan. Anything else is the hotplug
+/// path's evidence for leaving the processor powered and retrying when the
+/// named state ends.
 public struct KernelSchedulerEvacuation: Equatable, Sendable {
   public var migratedThreads = 0
   public var remainingThreads = 0
@@ -61,6 +64,121 @@ public enum KernelSchedulerDeepDeadlineWithdrawal {
   }
 }
 
+/// What a hotplug controller may do after one bounded evacuation pass.
+/// `.scanRequired` means the rotating resident scan has not yet examined the
+/// whole queue, so another immediate pass can reach migratable residents the
+/// narrow scan window hid. `.timerDrainRequired` means every resident has had
+/// its scan chance, the timer queue still holds entries, and the last pass
+/// proved drain progress; another immediate pass can continue that exact
+/// ownership transfer. The two waiting outcomes mean the scan is complete
+/// and immediate repetition cannot change the named evidence: resident state
+/// (a running, donating or otherwise uncapturable thread) or timer state
+/// (a full destination, absent owner evidence or another pre-mutation
+/// refusal) must end first. `.complete` is the only power-down evidence.
+public enum KernelSchedulerEvacuationContinuation: Equatable, Sendable {
+  case complete
+  case scanRequired
+  case timerDrainRequired
+  case waitForResidentState
+  case waitForTimerState
+}
+
+/// The exact continuation of one evacuation pass. Completion is deliberately
+/// the same evidence shape center withdrawal already requires: zero remaining
+/// threads and timers after a complete scan. Empty counters beside an
+/// incomplete-scan mark are not enough, because the scan shape is the
+/// contract hotplug evidence carries even when the final migration happened
+/// to empty the queue; one further bounded pass over the now-empty queue
+/// supplies that exact clean scan. Otherwise an incomplete scan always
+/// requires another pass: the residents it did not name may be migratable,
+/// and the rotating cursor reaches them without making the interrupt-masked
+/// window wider. Once the scan is complete, a timer drain that moved an
+/// entry may still usefully continue immediately, including behind a
+/// resident that cannot move, because timers whose owners did move are
+/// independent exact ownership transfers. When no timer moved,
+/// unmigrated residents are the first stable evidence for the controller to
+/// wait on; with no resident left, timer migration is the only state left to
+/// wait for.
+@_semantics("tarwin.context.any")
+public func kernelSchedulerEvacuationContinuation(
+  after pass: KernelSchedulerEvacuation
+) -> KernelSchedulerEvacuationContinuation {
+  if pass.remainingThreads == 0, pass.remainingTimers == 0 {
+    return pass.scanIncomplete ? .scanRequired : .complete
+  }
+  if pass.scanIncomplete { return .scanRequired }
+  if pass.remainingTimers != 0, pass.migratedTimers != 0 { return .timerDrainRequired }
+  if pass.remainingThreads != 0 { return .waitForResidentState }
+  if pass.remainingTimers != 0 { return .waitForTimerState }
+  return .complete
+}
+
+/// Accumulated evidence of one hotplug evacuation drive. The per-pass
+/// `remaining` and `scanIncomplete` fields are deliberately the latest pass's
+/// state, not totals: they are the queue's present proof, while migration
+/// totals are cumulative. The first failure fields remain the first state
+/// that refused movement during the drive, even when a later external change
+/// lets that resident or timer move; they are diagnostic history, never the
+/// empty-processor predicate.
+public struct KernelSchedulerEvacuationProgress: Equatable, Sendable {
+  /// The one processor whose hotplug evacuation this evidence describes.
+  /// Refusing to fold another processor's passes into the drive keeps the
+  /// remainder and migration history exact instead of merely numerically
+  /// plausible.
+  public let cpu: Int
+  public private(set) var evacuation = KernelSchedulerEvacuation()
+  /// Number of bounded passes absorbed into `evacuation`.
+  public private(set) var passes = 0
+  /// What the controller may do after the latest pass. Before the first pass
+  /// this is `.scanRequired` because no resident window has been examined.
+  public private(set) var continuation: KernelSchedulerEvacuationContinuation = .scanRequired
+
+  @_semantics("tarwin.context.any")
+  public init(cpu: Int) {
+    self.cpu = cpu
+    // Before the first pass there is no scan evidence at all. Marking the
+    // initial report incomplete keeps an untouched drive from masquerading
+    // as exact empty-processor evidence; `absorbPass` replaces this with the
+    // first real pass's scan shape.
+    evacuation.scanIncomplete = true
+  }
+
+  /// Whether the latest evidence proves the processor empty. This is the
+  /// same center-withdrawal predicate as one pass, applied to the completed
+  /// drive's latest queue state.
+  @_semantics("tarwin.context.any")
+  public var processorEmpty: Bool {
+    kernelSchedulerEvacuationEmptiedProcessor(evacuation)
+  }
+
+  /// Fold one bounded pass into the drive and answer its exact continuation.
+  /// The pass must have been produced for `cpu`; the type cannot re-prove
+  /// that caller contract because one pass report does not carry processor
+  /// identity. Migration counts accumulate; remainder and scan shape are
+  /// replaced by the latest pass because every migrated object is gone from
+  /// the source queue and the rotating scan's newer window is the accurate
+  /// one.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func absorbPass(
+    _ pass: KernelSchedulerEvacuation
+  ) -> KernelSchedulerEvacuationContinuation {
+    passes += 1
+    evacuation.migratedThreads += pass.migratedThreads
+    evacuation.migratedTimers += pass.migratedTimers
+    evacuation.remainingThreads = pass.remainingThreads
+    evacuation.remainingTimers = pass.remainingTimers
+    evacuation.scanIncomplete = pass.scanIncomplete
+    if evacuation.firstFailure == nil, pass.firstFailure != nil {
+      evacuation.firstFailureThread = pass.firstFailureThread
+      evacuation.firstFailure = pass.firstFailure
+    }
+    if evacuation.firstTimerFailure == 0 { evacuation.firstTimerFailure = pass.firstTimerFailure }
+    continuation = kernelSchedulerEvacuationContinuation(after: pass)
+    return continuation
+  }
+}
+
 /// The exact gate at which a returning processor's ordered hotplug
 /// restoration stopped. `.processorOnline` means placement was already open,
 /// so the operation had no proof that it was restoring the offline transition
@@ -86,7 +204,9 @@ extension KernelScheduler {
   /// window and wake mark. The pass is bounded so that the interrupt-masked
   /// window stays inside section 12.9's discipline on a populated
   /// processor: the hotplug path calls again until the report's remaining
-  /// counts are zero or name the state it waits for. Each call continues
+  /// counts are zero after a complete scan or name the state it waits for.
+  /// `kernelSchedulerEvacuationContinuation` is the exact interpretation of
+  /// that scan, migration and remainder evidence. Each call continues
   /// exactly where the last one stopped: migrated threads and timers are
   /// gone from the processor's queues, and the resident scan rotates past
   /// the window it copied so an unmigratable resident at the front of narrow
@@ -194,6 +314,71 @@ extension KernelScheduler {
     settle(here)
     leave(mask)
     return result
+  }
+
+  /// Drive evacuation through at most `maximumPasses` of the bounded passes
+  /// above, stopping as soon as the exact continuation says an immediate pass
+  /// cannot make further progress. Each pass still owns only its own narrow
+  /// scan window and timer budget; the driver releases the scheduler lock
+  /// between passes, so this convenience never widens one interrupt-masked
+  /// evacuation window into an unbounded hotplug critical section. The total
+  /// number of passes is the caller's explicit composition bound. It must be
+  /// chosen from the hotplug latency budget and the scan storage width, not
+  /// from a hoped-for population size.
+  ///
+  /// The drive continues immediately only while evidence says progress is
+  /// still available: a rotating scan must finish naming the residents, or a
+  /// timer drain that moved an entry may continue even while an uncapturable
+  /// resident remains. Once no timer ownership transfer is immediately
+  /// productive, a complete scan that leaves a running, donating or
+  /// uncapturable resident stops as `.waitForResidentState`; with residents
+  /// empty, a timer pre-mutation refusal with no drain progress stops as
+  /// `.waitForTimerState`. Hotplug must wait for that external state instead
+  /// of spinning inside the scheduler. A
+  /// returned `.scanRequired` or `.timerDrainRequired` after `maximumPasses`
+  /// means the caller's pass budget ran out before stable evidence; resume
+  /// the same progress value so migration totals and first-refusal history
+  /// remain the evidence of this one processor's hotplug drive while the
+  /// queue's rotating cursor supplies the scan continuity. False means the
+  /// CPU, scan storage, pass bound or progress identity is invalid.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func evacuateOfflineBounded(
+    _ cpu: Int, threads storage: UnsafeMutableBufferPointer<UInt64>, maximumPasses: Int,
+    into progress: inout KernelSchedulerEvacuationProgress
+  ) -> Bool {
+    guard cpu >= 0, cpu < cpuCount, maximumPasses > 0, storage.count > 0,
+      progress.cpu == cpu
+    else { return false }
+    var passesThisCall = 0
+    while passesThisCall < maximumPasses {
+      guard let pass = unsafe evacuateOffline(cpu, threads: storage) else { return false }
+      passesThisCall += 1
+      switch progress.absorbPass(pass) {
+      case .scanRequired, .timerDrainRequired:
+        continue
+      case .complete, .waitForResidentState, .waitForTimerState:
+        return true
+      }
+    }
+    return true
+  }
+
+  /// Start a hotplug evacuation drive for `cpu` and run it under the bounded
+  /// continuation rule above. Use the `into` form when an earlier invocation
+  /// exhausted its pass budget or when hotplug waited for resident or timer
+  /// state: the cumulative evidence must remain tied to the same processor
+  /// rather than being restarted as though nothing had migrated. Nil means
+  /// the CPU, scan storage or pass bound is invalid.
+  @_semantics("tarwin.context.any")
+  public func evacuateOfflineBounded(
+    _ cpu: Int, threads storage: UnsafeMutableBufferPointer<UInt64>, maximumPasses: Int
+  ) -> KernelSchedulerEvacuationProgress? {
+    var progress = KernelSchedulerEvacuationProgress(cpu: cpu)
+    guard unsafe evacuateOfflineBounded(
+      cpu, threads: storage, maximumPasses: maximumPasses, into: &progress)
+    else { return nil }
+    return progress
   }
 
   /// Withdraw an evacuated processor's scheduler deadline-center registration

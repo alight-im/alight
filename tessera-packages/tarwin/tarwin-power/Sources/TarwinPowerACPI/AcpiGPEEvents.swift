@@ -249,7 +249,9 @@ public func acpiGPEEventMethods<Host: AcpiHost>(
 
 /// Find one scanned method by exact event number and number space. `count`
 /// is the scan's successful row count, not the backing buffer's capacity;
-/// rows after that count are uninitialized and are never inspected.
+/// rows after that count are uninitialized and are never inspected. This
+/// linear small-set lookup inspects every earlier row; a large dispatch
+/// composition uses `AcpiGPEEventMethodLookup` over the same copied rows.
 @_semantics("tarwin.context.any")
 public func acpiGPEEventMethod(
   in rows: UnsafeBufferPointer<AcpiGPEEventMethod>, count: Int,
@@ -314,7 +316,9 @@ public func acpiGPEWakeMethods<Host: AcpiHost>(
   return .success(rows.count)
 }
 
-/// Find one scanned wake method by exact event number and number space.
+/// Find one scanned wake method by exact event number and number space. This
+/// linear small-set lookup inspects every earlier row; a large resume
+/// composition uses `AcpiGPEWakeMethodLookup` over the same copied rows.
 @_semantics("tarwin.context.any")
 public func acpiGPEWakeMethod(
   in rows: UnsafeBufferPointer<AcpiGPEWakeMethod>, count: Int,
@@ -325,6 +329,26 @@ public func acpiGPEWakeMethod(
     return rows[index]
   }
   return nil
+}
+
+/// Resolve the exact event number and number space one `_SWS` answer can
+/// name. This is shared by the small-set scan helper and the immutable wake
+/// lookup so domain and range evidence cannot diverge.
+func acpiGPEWakeEventForSystemWakeSource(
+  _ source: AcpiSystemWakeSource, blockDevice: AcpiNodeID?
+) -> (event: UInt8, space: AcpiGPEEventSpace)? {
+  guard let index = source.index, index <= UInt64(UInt8.max) else { return nil }
+  let space: AcpiGPEEventSpace
+  switch source.domain {
+  case .gpe:
+    space = .fixed
+  case .gpeBlockDevice:
+    guard let blockDevice else { return nil }
+    space = .blockDevice(blockDevice)
+  case .pm1Status:
+    return nil
+  }
+  return (event: UInt8(index), space: space)
 }
 
 /// Resolve one `_SWS` answer to the scanned `_Wxx` row in its exact number
@@ -341,19 +365,11 @@ public func acpiGPEWakeMethodForSystemWakeSource(
   in rows: UnsafeBufferPointer<AcpiGPEWakeMethod>, count: Int,
   source: AcpiSystemWakeSource, blockDevice: AcpiNodeID? = nil
 ) -> AcpiGPEWakeMethod? {
-  guard let index = source.index, index <= UInt64(UInt8.max) else { return nil }
-  let space: AcpiGPEEventSpace
-  switch source.domain {
-  case .gpe:
-    space = .fixed
-  case .gpeBlockDevice:
-    guard let blockDevice else { return nil }
-    space = .blockDevice(blockDevice)
-  case .pm1Status:
-    return nil
-  }
+  guard let resolved = acpiGPEWakeEventForSystemWakeSource(
+    source, blockDevice: blockDevice)
+  else { return nil }
   return acpiGPEWakeMethod(
-    in: rows, count: count, event: UInt8(index), space: space)
+    in: rows, count: count, event: resolved.event, space: resolved.space)
 }
 
 /// Invoke one scanned `_Wxx` wake-source method with no arguments. The

@@ -256,4 +256,65 @@ final class AcpiGPEEventTests: XCTestCase {
           + amlScope(["_SB_"], body: amlMethod("_E02", arguments: 0, body: []))))
     XCTAssertEqual(try scannedEvents(&ordinary).get(), [])
   }
+
+  /// The scan walks the namespace once and a block device costs its own
+  /// methods: 4,096 devices take about 16 times as long as 256.
+  func testScanScalesWithTheNamespaceNotWithDevicesSquared() throws {
+    func gpeBlockDeviceTable(count: Int) -> [UInt8] {
+      let digits = Array("0123456789ABCDEF".utf8)
+      var devices: [UInt8] = []
+      for position in 0..<count {
+        let name = String(decoding: [
+          UInt8(ascii: "G"), digits[position >> 8 & 0xf],
+          digits[position >> 4 & 0xf], digits[position & 0xf],
+        ], as: UTF8.self)
+        devices += wakeDevice(
+          name,
+          wakeName("_HID", wakeString("ACPI0006"))
+            + amlMethod("_L01", arguments: 0, body: [])
+            + amlMethod("_E02", arguments: 0, body: [])
+            + amlMethod("_W01", arguments: 0, body: []))
+      }
+      return amlRootDefinitionBlock(amlScope(["_SB_"], body: devices))
+    }
+    func nanosecondsPerDevice(_ count: Int) throws -> (events: Double, wakes: Double) {
+      let block = gpeBlockDeviceTable(count: count)
+      var bestEvents = Double.infinity
+      var bestWakes = Double.infinity
+      for _ in 0..<3 {
+        var acpi = loaded(block)
+        let rows = UnsafeMutableBufferPointer<AcpiGPEEventMethod>.allocate(capacity: 2 * count)
+        var start = timespec()
+        var end = timespec()
+        clock_gettime(CLOCK_MONOTONIC, &start)
+        let result = acpiGPEEventMethods(&acpi, events: rows)
+        clock_gettime(CLOCK_MONOTONIC, &end)
+        rows.deallocate()
+        XCTAssertEqual(try result.get(), 2 * count)
+        var elapsed =
+          Double(end.tv_sec - start.tv_sec) * 1e9 + Double(end.tv_nsec - start.tv_nsec)
+        bestEvents = min(bestEvents, elapsed / Double(count))
+
+        let wakeRows = UnsafeMutableBufferPointer<AcpiGPEWakeMethod>.allocate(capacity: count)
+        var wakeAcpi = loaded(block)
+        clock_gettime(CLOCK_MONOTONIC, &start)
+        let wakeResult = acpiGPEWakeMethods(&wakeAcpi, methods: wakeRows)
+        clock_gettime(CLOCK_MONOTONIC, &end)
+        wakeRows.deallocate()
+        XCTAssertEqual(try wakeResult.get(), count)
+        elapsed = Double(end.tv_sec - start.tv_sec) * 1e9 + Double(end.tv_nsec - start.tv_nsec)
+        bestWakes = min(bestWakes, elapsed / Double(count))
+      }
+      return (bestEvents, bestWakes)
+    }
+    let small = try nanosecondsPerDevice(256)
+    let large = try nanosecondsPerDevice(4_096)
+    print("ACPI GPE event scan: \(small.events) ns/device at 256, \(large.events) ns/device at 4,096")
+    print("ACPI GPE wake scan: \(small.wakes) ns/device at 256, \(large.wakes) ns/device at 4,096")
+    // Per-device cost does not grow with the number of devices (a wide
+    // margin for a shared machine; a quadratic scan would be 16 times
+    // slower).
+    XCTAssertLessThan(large.events, max(small.events, 50) * 8)
+    XCTAssertLessThan(large.wakes, max(small.wakes, 50) * 8)
+  }
 }

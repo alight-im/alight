@@ -2170,25 +2170,22 @@ func controller() -> Never {
     guard deadline > monotonic() &+ 40 * millisecond else { fail(0x98) }
     setOnline(survivor, true)
 
-    var evacuation = KernelSchedulerEvacuation()
-    var evacuationPasses = 0
+    var evacuationProgress = KernelSchedulerEvacuationProgress(cpu: target)
     withUnsafeMutablePointer(to: &evacuationScanWords) { scan in
       let scanStart = unsafe UnsafeMutableRawPointer(scan).assumingMemoryBound(to: UInt64.self)
       let threads = unsafe UnsafeMutableBufferPointer(start: scanStart, count: 16)
-      while evacuationPasses < 64 {
-        guard let pass = scheduler.evacuateOffline(target, threads: threads)
-        else { fail(0x99) }
-        evacuationPasses += 1
-        evacuation.migratedThreads += pass.migratedThreads
-        evacuation.migratedTimers += pass.migratedTimers
-        evacuation.remainingThreads = pass.remainingThreads
-        evacuation.remainingTimers = pass.remainingTimers
-        evacuation.scanIncomplete = pass.scanIncomplete
-        guard pass.firstFailure == nil, pass.firstTimerFailure == 0 else { fail(0x9a) }
-        if pass.migratedThreads == 0, pass.migratedTimers == 0 { break }
-      }
+      guard let driven = scheduler.evacuateOfflineBounded(
+        target, threads: threads, maximumPasses: 64)
+      else { fail(0x99) }
+      evacuationProgress = driven
     }
-    guard evacuationPasses < 64, !evacuation.scanIncomplete,
+    guard evacuationProgress.evacuation.firstFailure == nil,
+      evacuationProgress.evacuation.firstTimerFailure == 0
+    else { fail(0x9a) }
+    let evacuation = evacuationProgress.evacuation
+    let evacuationPasses = evacuationProgress.passes
+    guard evacuationPasses < 64, evacuationProgress.continuation == .complete,
+      evacuationProgress.processorEmpty,
       evacuation.migratedThreads == residentsOnTarget + 1,
       evacuation.migratedTimers == 1,
       evacuation.remainingThreads == 0, evacuation.remainingTimers == 0,
