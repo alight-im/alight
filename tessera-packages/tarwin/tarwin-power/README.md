@@ -142,6 +142,43 @@ and an unreadable register is no evidence either way. Which sleeping
 state a suspend enters, `_PTS`/`_TTS`/`_WAK` invocation and the resume
 path itself remain the machine's.
 
+The working-state half of the same fixed-event vocabulary is the runtime
+dispatch of one SCI assertion (PW-259). `X64ACPIPM1FixedEvent` names
+exactly the runtime fixed events — the power-management timer carry, the
+global event and the fixed power and sleep buttons — because the RTC bit
+is wake-event control, the bus-master bit has no enable half, PCI Express
+bit fourteen is wake-only and WAK_STS is sleep evidence rather than a
+runtime event. `x64DispatchACPIPM1FixedEvents` reads the logical status
+and enable words once each under the same unreadable-partition-is-no-
+evidence rule, consumes every enabled-and-pending event in ascending bit
+order, and writes each event's exact one-bit write-one-clear to both
+partitions only after its own consumption — a bit cleared before its
+event is consumed is a lost event, and the clear is immediate per event
+rather than batched because a level-sensitive input reasserting during a
+later event's consumption is new evidence that must survive. One pass per
+assertion is the exact dispatch unit: the SCI is level-triggered, so any
+conjunction still or newly set raises the next assertion, and the pass
+neither loops on a stuck input nor clears an event it has not consumed.
+Runtime arming is the per-event read-modify-write
+`x64ProgramACPIPM1FixedEvent`: the logical enable word is read through
+both partitions under the same no-evidence rule, exactly the event's own
+bit is revised and the word is written back to every partition, so the
+timer, global and button enables the machine already runs with are
+preserved exactly, and a partition that does not answer writes nothing
+because composition must not guess at the sibling bits it would
+overwrite. `x64DispatchACPICPEEvents` is the fixed GPE half in ascending `\_GPE`
+number order, with the clear ordered by each event's trigger —
+composition's exact namespace knowledge of the `_Lxx`/`_Exx` naming: an
+edge-triggered event is cleared before consumption because a second edge
+arriving while the handler runs cannot latch in a bit that was already
+set, while a level-triggered event is consumed first because the handler
+is exactly what deasserts the condition and an early clear reasserts at
+once. The per-event clear writes exactly the event's own bit, so sibling
+events of the same byte keep their latched evidence, and a byte whose
+status or enable half cannot be read is a counted gap whose events are
+neither consumed nor cleared. What an event means — the AML method
+invocation, the device wake — remains composition's consumption.
+
 `fixedAcpiPCCSubspaces` decodes the Platform Communications Channel Table that a performance register in ACPI's platform-communications-channel space indexes (PW-235, PW-236). It validates the table signature, length, checksum, reserved bytes and global reserved flag bits before any entry is read, validates all six subspace types completely before the first row is published into caller-pinned storage, and preserves every immutable fact exactly: shared-memory base and length, doorbell register with its preserve/write masks, nominal latency, maximum periodic access rate in commands per minute, minimum turnaround, the type 1-4 platform interrupt and its polarity/mode flags, and the acknowledgement, command-complete, command-update and error-status registers of the extended and hardware-register forms, including the type 5 layout whose completion and error registers precede its timing fields. Validation follows each type's exact contract: type 0-2 memory must continue beyond its eight-byte header, type 3/4 memory must be at least its sixteen-byte header, type 5 memory may be absent (with its base ignored) or must at least hold its signature, types 1-4 may use functional fixed hardware while types 0 and 5 may not, type 1 does not support level-triggered interrupts, extended acknowledgement is mandatory exactly when a live level-triggered interrupt needs it, extended completion masks must name evidence, type 5 must be version one, and a responder's doorbell alone may be an all-zero GAS. At most 256 rows are valid. Entries longer than their type's canonical form keep their exact stated length, and the validated row count bounds the subspace index a PCC-space register may name.
 
 `PCCChannel` supplies the fixed-storage transaction arithmetic and ownership machine above that evidence (PW-236, PW-237). PCCT validation now carries the exact subspace contract: global reserved flags and the 256-subspace bound, type-specific shared-memory minimums, type 5 version and memoryless form, functional-fixed-hardware register spaces where types 1 to 4 permit them, edge/level acknowledgement requirements, and the responder's optional all-zero doorbell. Shared-memory geometry names PCC address zero exactly (after the 8-, 16- or 4-byte header by type), and PCC-space register descriptors use the descriptor access-size byte as the subspace ID while their bit width/offset define a little-endian field whose edge bits are preserved under channel ownership. Type 0-2 command words and interlocked status access, extended flags/length/command headers, CPPC read/write command values and type 5 inverse completion/error polarity are exact fixed arithmetic or narrow access operations. `PCCCPPCClient` carries the CPPC ordering above a serialized type 0-2 channel (PW-238): several same-subspace register writes are staged while the operating system owns memory and committed by one write-registers command, a read-registers command may not overtake staged or in-flight writes, type 0's implementation-defined initial completion bit is distinguished from later ownership evidence, doorbell retry, exact completion consumption, platform-error polarity, turnaround and periodic-rate pacing remain explicit, and no payload read or write is permitted while the platform owns the memory or the subspace signature is absent. The client does not sleep or pretend that nominal latency is a timeout; completion belongs to the composition's timer or platform-interrupt path.

@@ -1602,6 +1602,272 @@ import TarwinPower
     guard let status else { return .noEvidence }
     return x64ACPIHardwareReducedWakeSignaled(status: status) ? .slept : .notSlept
   }
+
+  /// One runtime fixed event of the PM1 status/enable register pair.
+  ///
+  /// These are exactly the events of `x64ACPIPM1FixedEventSCI`'s working-
+  /// state conjunction: the power-management timer carry, the global event
+  /// and the fixed power and sleep buttons. The RTC bit is wake-event
+  /// control rather than a runtime SCI source, the bus-master bit has no
+  /// enable half, PCI Express bit fourteen is wake-only and WAK_STS is the
+  /// sleep-wake evidence bit, so none of them is a runtime fixed event.
+  public enum X64ACPIPM1FixedEvent: UInt8, Equatable, Sendable {
+    /// TMR_STS/TMR_EN (bit zero): the power-management timer carried.
+    case powerManagementTimer = 0
+    /// GBL_STS/GBL_EN (bit five): the global event signaled.
+    case global = 5
+    /// PWRBTN_STS/PWRBTN_EN (bit eight): the fixed power button pressed.
+    case powerButton = 8
+    /// SLPBTN_STS/SLPBTN_EN (bit nine): the fixed sleep button pressed.
+    case sleepButton = 9
+  }
+
+  /// The exact status-and-enable bit position of one runtime fixed event.
+  /// Status and enable share the position in ACPI's fixed PM1 layout.
+  @_semantics("tarwin.context.any")
+  public func x64ACPIPM1FixedEventBit(_ event: X64ACPIPM1FixedEvent) -> UInt16 {
+    UInt16(1) << event.rawValue
+  }
+
+  /// Which runtime fixed events are both enabled and pending in one pair
+  /// of logical PM1 status and enable words. The exact conjunction is
+  /// masked to the runtime vocabulary: wake-only, enableless and ignored
+  /// bits are never a runtime event even when both words carry them.
+  @_semantics("tarwin.context.any")
+  public func x64ACPIPM1PendingFixedEventMask(status: UInt16, enable: UInt16) -> UInt16 {
+    status & enable
+      & (x64acpiPM1TimerStatusBit | x64acpiPM1GlobalStatusBit
+        | x64acpiPM1PowerButtonStatusBit | x64acpiPM1SleepButtonStatusBit)
+  }
+
+  /// Arm or disarm one runtime fixed event in the PM1 enable halves. The
+  /// runtime revision is a read-modify-write rather than the sleep entry's
+  /// total write: enabling the power button's SCI must not disturb the
+  /// timer or global enables the machine is already running with, so the
+  /// logical enable word is read through both partitions under the same
+  /// no-evidence rule as the runtime reads, exactly the event's own bit is
+  /// revised and the word is written back to every partition. Every
+  /// sibling bit is preserved exactly, including positions outside the
+  /// runtime vocabulary, because the word read back is the machine's own
+  /// state. False means a described partition did not answer and nothing
+  /// was written — a composition that cannot read its enable halves must
+  /// not guess at the sibling bits it would overwrite. Whether the machine
+  /// supports the event at all is composition's knowledge, exactly as the
+  /// support facts are inputs of the sleep-time total write.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func x64ProgramACPIPM1FixedEvent(
+    pm1 events: X64ACPIPM1EventBlocks, event: X64ACPIPM1FixedEvent, armed: Bool,
+    read: (X64ACPILegacyControlAccess, UInt8) -> UInt16?,
+    write: (X64ACPILegacyControlAccess, UInt8, UInt16) -> Void
+  ) -> Bool {
+    guard let current = x64ReadACPIPM1EventEnable(events, read: read) else { return false }
+    let bit = x64ACPIPM1FixedEventBit(event)
+    let revised = armed ? current | bit : current & ~bit
+    let offset = events.enableByteOffset
+    write(events.pm1a, offset, revised)
+    if let pm1b = events.pm1b { write(pm1b, offset, revised) }
+    return true
+  }
+
+  /// The exact evidence of one runtime fixed-event dispatch pass. `events`
+  /// is the mask of events delivered and cleared, in the same bit positions
+  /// as the status register; `evidence` is false when the logical status
+  /// or enable word could not be read, in which case nothing was consumed
+  /// and nothing written.
+  public struct X64ACPIPM1FixedDispatch: Equatable, Sendable {
+    /// The exact bits of the events consumed and cleared this pass.
+    public let events: UInt16
+    /// Whether the dispatch saw complete register evidence. False means
+    /// an unreadable described partition and no consumption at all.
+    public let evidence: Bool
+
+    @_semantics("tarwin.context.any")
+    public init(events: UInt16, evidence: Bool) {
+      self.events = events
+      self.evidence = evidence
+    }
+  }
+
+  /// Dispatch the pending runtime fixed events of one SCI assertion in
+  /// ascending bit order, consuming each before its sticky status bit is
+  /// cleared.
+  ///
+  /// The pass reads the logical status and enable words once each with the
+  /// no-evidence rule of the runtime reads: a described partition that does
+  /// not answer makes the whole dispatch absent evidence rather than zero,
+  /// because consuming on a partial reading could clear an event whose
+  /// enable half was never seen. For every event both enabled and pending,
+  /// in ascending bit order, `consume` runs first and the exact one-bit
+  /// write-one-clear to both partitions follows it — the same ordering the
+  /// wake-cause readback documents, because a bit cleared before its event
+  /// is consumed is a lost event. The clear is immediate per event rather
+  /// than batched: a level-sensitive input that reasserts its bit during a
+  /// later event's consumption is new evidence and must survive to the next
+  /// assertion, which a batched clear would wipe out. Reasserted bits are
+  /// not lost evidence in either direction — the SCI is level-triggered, so
+  /// any conjunction still or newly set raises the next assertion — and one
+  /// pass per assertion is the exact dispatch unit, never a loop that a
+  /// stuck level input could trap inside interrupt context forever.
+  ///
+  /// Which fixed events mean what to power policy — a power-button press is
+  /// the machine's input event, the timer carry is a expired firmware
+  /// timer — remains composition's; this primitive owns only the exact
+  /// scan-consume-clear ordering over hardware evidence.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func x64DispatchACPIPM1FixedEvents(
+    pm1 events: X64ACPIPM1EventBlocks,
+    read: (X64ACPILegacyControlAccess, UInt8) -> UInt16?,
+    write: (X64ACPILegacyControlAccess, UInt8, UInt16) -> Void,
+    consume: (X64ACPIPM1FixedEvent) -> Void
+  ) -> X64ACPIPM1FixedDispatch {
+    guard let status = x64ReadACPIPM1EventStatus(events, read: read),
+      let enable = x64ReadACPIPM1EventEnable(events, read: read)
+    else { return X64ACPIPM1FixedDispatch(events: 0, evidence: false) }
+    let pending = x64ACPIPM1PendingFixedEventMask(status: status, enable: enable)
+    var dispatched = UInt16(0)
+    // Ascending bit order is the raw-value order of the event vocabulary:
+    // bits without a runtime event are not in the mask by construction.
+    var position = UInt8(0)
+    while position < 16 {
+      if let event = X64ACPIPM1FixedEvent(rawValue: position) {
+        let bit = x64ACPIPM1FixedEventBit(event)
+        if pending & bit != 0 {
+          consume(event)
+          x64ClearACPIPM1EventStatus(events, bits: bit, write: write)
+          dispatched |= bit
+        }
+      }
+      position &+= 1
+    }
+    return X64ACPIPM1FixedDispatch(events: dispatched, evidence: true)
+  }
+
+  /// The exact evidence of one runtime GPE dispatch pass.
+  public struct X64ACPICPEDispatch: Equatable, Sendable {
+    /// Events consumed and cleared this pass.
+    public let eventsDispatched: UInt16
+    /// Byte positions whose status or enable half could not be read. A
+    /// gap byte's events are neither consumed nor cleared: unreadable
+    /// hardware is no evidence, never zero or all-ones.
+    public let gaps: UInt16
+
+    @_semantics("tarwin.context.any")
+    public init(eventsDispatched: UInt16, gaps: UInt16) {
+      self.eventsDispatched = eventsDispatched
+      self.gaps = gaps
+    }
+  }
+
+  /// Dispatch the pending runtime events of the fixed GPE blocks in
+  /// ascending `\_GPE` number order, with the exact clear ordering of each
+  /// event's trigger.
+  ///
+  /// The trigger question is composition's exact namespace knowledge: the
+  /// event's control method is named `_Lxx` for level-triggered and `_Exx`
+  /// for edge-triggered, so `edge` is consulted once per pending event
+  /// number and must answer from that naming rather than from policy. The
+  /// ordering is exact because the two triggers lose events in opposite
+  /// directions. An edge-triggered input latches on transition: a second
+  /// edge arriving while the handler runs cannot be distinguished in a bit
+  /// that was already set the whole time, so the bit is cleared before
+  /// `consume` runs — a edge arriving during consumption latches afresh
+  /// and survives to the next assertion, where a clear afterwards would
+  /// have wiped it unconsumed. A level-triggered input reasserts whenever
+  /// the condition persists, so no ordering can lose it, but the handler
+  /// is exactly what makes the condition inactive: clearing before the
+  /// handler runs would reassert immediately and manufacture a spurious
+  /// intermediate assertion, so the clear follows `consume`.
+  ///
+  /// One pass per SCI assertion is the exact dispatch unit, as with the
+  /// fixed events: the shared SCI is level-triggered, so any conjunction
+  /// still or newly set after the pass raises the next assertion, and the
+  /// pass neither loops on a stuck input nor clears an event it has not
+  /// consumed. The per-event clear writes exactly the event's own bit —
+  /// write-one-to-clear semantics mean a byte written with only that bit
+  /// set touches nothing else — so sibling events of the same byte keep
+  /// their latched evidence for their own ascending turn. What the event
+  /// means — invoking the `_Lxx`/`_Exx` method, waking a device driver —
+  /// is composition's consumption; this primitive owns the ordering alone.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func x64DispatchACPICPEEvents(
+    _ blocks: X64ACPICPEBlocks,
+    edge: (UInt16) -> Bool,
+    read: (X64ACPILegacyControlAccess, UInt8) -> UInt8?,
+    write: (X64ACPILegacyControlAccess, UInt8, UInt8) -> Void,
+    consume: (UInt16) -> Void
+  ) -> X64ACPICPEDispatch {
+    var dispatched = UInt16(0)
+    var gaps = UInt16(0)
+    if let gpe0 = blocks.gpe0 {
+      let result = x64DispatchACPICPEBlockEvents(
+        gpe0, eventBase: 0, edge: edge, read: read, write: write, consume: consume)
+      dispatched &+= result.eventsDispatched
+      gaps &+= result.gaps
+    }
+    if let gpe1 = blocks.gpe1 {
+      let result = x64DispatchACPICPEBlockEvents(
+        gpe1, eventBase: UInt16(blocks.gpe1Base),
+        edge: edge, read: read, write: write, consume: consume)
+      dispatched &+= result.eventsDispatched
+      gaps &+= result.gaps
+    }
+    return X64ACPICPEDispatch(eventsDispatched: dispatched, gaps: gaps)
+  }
+
+  /// Dispatch one block's pending events in ascending order, the per-block
+  /// form of `x64DispatchACPICPEEvents` over event numbers beginning at
+  /// `eventBase`.
+  @_semantics("tarwin.context.any")
+  private func x64DispatchACPICPEBlockEvents(
+    _ block: X64ACPICPEBlock, eventBase: UInt16,
+    edge: (UInt16) -> Bool,
+    read: (X64ACPILegacyControlAccess, UInt8) -> UInt8?,
+    write: (X64ACPILegacyControlAccess, UInt8, UInt8) -> Void,
+    consume: (UInt16) -> Void
+  ) -> X64ACPICPEDispatch {
+    var dispatched = UInt16(0)
+    var gaps = UInt16(0)
+    var byteIndex = UInt8(0)
+    while byteIndex < block.halfByteLength {
+      guard
+        let status = x64ReadACPICPEStatusByte(block, byteIndex: byteIndex, read: read),
+        let enable = x64ReadACPICPEEnableByte(block, byteIndex: byteIndex, read: read)
+      else {
+        gaps &+= 1
+        byteIndex &+= 1
+        continue
+      }
+      var pending = x64ACPICPEPendingMask(statusByte: status, enableByte: enable)
+      var bit = UInt8(0)
+      while pending != 0 {
+        defer {
+          pending >>= 1
+          bit &+= 1
+        }
+        guard pending & 1 != 0 else { continue }
+        let event = eventBase &+ UInt16(byteIndex) &* 8 &+ UInt16(bit)
+        let mask = UInt8(1) << bit
+        if edge(event) {
+          // Edge: clear before consumption so a edge arriving during the
+          // handler latches afresh instead of vanishing into a bit that
+          // was set the whole time.
+          x64ClearACPICPEStatusByte(block, byteIndex: byteIndex, bits: mask, write: write)
+          consume(event)
+        } else {
+          // Level: consume before the clear, because the handler is what
+          // deasserts the condition and an early clear reasserts at once.
+          consume(event)
+          x64ClearACPICPEStatusByte(block, byteIndex: byteIndex, bits: mask, write: write)
+        }
+        dispatched &+= 1
+      }
+      byteIndex &+= 1
+    }
+    return X64ACPICPEDispatch(eventsDispatched: dispatched, gaps: gaps)
+  }
 #endif
 
 #if arch(x86_64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)

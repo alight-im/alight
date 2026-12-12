@@ -63,10 +63,11 @@ public struct LifecycleThreadManagementCalls<C: ThreadManagementContext>: CallPr
       let period = unsafe words[1]
       let computation = unsafe words[2]
       let constraint = unsafe words[3]
-      guard ThreadRealtimeContract(
-        period: period, computation: computation, constraint: constraint) != nil
+      guard case .valid(let policy) = ThreadRealtimeContract.assess(
+        period: period, computation: computation, constraint: constraint)
       else { return Self.error(1) }
-      operation = .setRealtime(period: period, computation: computation, constraint: constraint)
+      operation = .setRealtime(
+        period: policy.period, computation: policy.computation, constraint: policy.constraint)
     case TarwinCall.threadKill:
       guard words.count == 1 else { return Self.error(1) }
       operation = .kill

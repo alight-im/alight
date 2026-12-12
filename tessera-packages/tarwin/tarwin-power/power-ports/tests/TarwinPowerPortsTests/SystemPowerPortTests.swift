@@ -1148,4 +1148,226 @@ final class SystemPowerPortTests: XCTestCase {
     XCTAssertEqual(x64ACPIHardwareReducedSleepOutcome(status: 0x00), .notSlept)
     XCTAssertEqual(x64ACPIHardwareReducedSleepOutcome(status: 0x7f), .notSlept)
   }
+
+  func testFixedEventBitPositionsAreExact() {
+    XCTAssertEqual(x64ACPIPM1FixedEventBit(.powerManagementTimer), x64acpiPM1TimerStatusBit)
+    XCTAssertEqual(x64ACPIPM1FixedEventBit(.global), x64acpiPM1GlobalStatusBit)
+    XCTAssertEqual(x64ACPIPM1FixedEventBit(.powerButton), x64acpiPM1PowerButtonStatusBit)
+    XCTAssertEqual(x64ACPIPM1FixedEventBit(.sleepButton), x64acpiPM1SleepButtonStatusBit)
+    XCTAssertEqual(X64ACPIPM1FixedEvent(rawValue: 0), .powerManagementTimer)
+    XCTAssertEqual(X64ACPIPM1FixedEvent(rawValue: 5), .global)
+    XCTAssertEqual(X64ACPIPM1FixedEvent(rawValue: 8), .powerButton)
+    XCTAssertEqual(X64ACPIPM1FixedEvent(rawValue: 9), .sleepButton)
+    XCTAssertNil(X64ACPIPM1FixedEvent(rawValue: 4))
+    XCTAssertNil(X64ACPIPM1FixedEvent(rawValue: 10))
+  }
+
+  func testFixedEventArmingRevisesOneBitAndKeepsSiblings() throws {
+    let pm1 = try XCTUnwrap(
+      X64ACPIPM1EventBlocks(pm1aPort: 0x1004, pm1bPort: 0x1008, byteLength: 4))
+    // The machine runs with the timer and sleep button enables; arming the
+    // power button must preserve both, and the partitioned reads are ORed
+    // exactly as in the runtime reads.
+    let read: (X64ACPILegacyControlAccess, UInt8) -> UInt16? = { access, offset in
+      guard case .port(let port, _) = access, offset == 2 else { return nil }
+      return port == 0x1004 ? x64acpiPM1TimerEnableBit : x64acpiPM1SleepButtonEnableBit
+    }
+    var writes: [(port: UInt16, offset: UInt8, value: UInt16)] = []
+    let armed = x64ProgramACPIPM1FixedEvent(
+      pm1: pm1, event: .powerButton, armed: true, read: read,
+      write: { access, offset, value in
+        guard case .port(let port, _) = access else { return }
+        writes.append((port, offset, value))
+      })
+    XCTAssertTrue(armed)
+    let expected = x64acpiPM1TimerEnableBit | x64acpiPM1SleepButtonEnableBit
+      | x64acpiPM1PowerButtonEnableBit
+    XCTAssertEqual(writes.count, 2)
+    XCTAssertEqual(writes[0].port, 0x1004)
+    XCTAssertEqual(writes[0].offset, 2)
+    XCTAssertEqual(writes[0].value, expected)
+    XCTAssertEqual(writes[1].port, 0x1008)
+    XCTAssertEqual(writes[1].value, expected)
+    // Disarming the sleep button revises exactly its bit.
+    writes.removeAll()
+    let disarmed = x64ProgramACPIPM1FixedEvent(
+      pm1: pm1, event: .sleepButton, armed: false, read: read,
+      write: { access, offset, value in
+        guard case .port(let port, _) = access else { return }
+        writes.append((port, offset, value))
+      })
+    XCTAssertTrue(disarmed)
+    XCTAssertEqual(writes[0].value, x64acpiPM1TimerEnableBit)
+    // An unreadable partition writes nothing.
+    writes.removeAll()
+    let noEvidence = x64ProgramACPIPM1FixedEvent(
+      pm1: pm1, event: .powerButton, armed: true, read: { _, _ in nil },
+      write: { access, offset, value in
+        guard case .port(let port, _) = access else { return }
+        writes.append((port, offset, value))
+      })
+    XCTAssertFalse(noEvidence)
+    XCTAssertTrue(writes.isEmpty)
+  }
+
+  func testPendingFixedEventMaskIsTheExactConjunction() {
+    // Only bits both enabled and pending in the runtime vocabulary count.
+    XCTAssertEqual(
+      x64ACPIPM1PendingFixedEventMask(
+        status: x64acpiPM1PowerButtonStatusBit, enable: x64acpiPM1PowerButtonEnableBit),
+      x64acpiPM1PowerButtonStatusBit)
+    // Status without enable and enable without status are nothing.
+    XCTAssertEqual(
+      x64ACPIPM1PendingFixedEventMask(status: x64acpiPM1PowerButtonStatusBit, enable: 0), 0)
+    XCTAssertEqual(
+      x64ACPIPM1PendingFixedEventMask(status: 0, enable: x64acpiPM1PowerButtonEnableBit), 0)
+    // RTC, PCI Express wake, wake status, bus master and the ignored bit
+    // are not runtime events even with both halves set.
+    let noise = x64acpiPM1RTCStatusBit | x64acpiPM1PCIExpressWakeStatusBit
+      | x64acpiPM1WakeStatusBit | x64acpiPM1BusMasterStatusBit | x64acpiPM1IgnoredStatusBit
+    XCTAssertEqual(x64ACPIPM1PendingFixedEventMask(status: noise, enable: noise), 0)
+    // Timer, global and both buttons are the whole vocabulary.
+    let all = x64acpiPM1TimerStatusBit | x64acpiPM1GlobalStatusBit
+      | x64acpiPM1PowerButtonStatusBit | x64acpiPM1SleepButtonStatusBit
+    XCTAssertEqual(x64ACPIPM1PendingFixedEventMask(status: all, enable: all), all)
+  }
+
+  func testFixedEventDispatchConsumesInAscendingOrderBeforeClearing() throws {
+    let pm1 = try XCTUnwrap(
+      X64ACPIPM1EventBlocks(pm1aPort: 0x1004, pm1bPort: 0x1008, byteLength: 4))
+    // Power button (bit 8), timer (bit 0) and global (bit 5) pending and
+    // enabled, partitioned over both blocks; the sleep button is pending
+    // but masked and is never an event.
+    let statusA = x64acpiPM1TimerStatusBit | x64acpiPM1PowerButtonStatusBit
+      | x64acpiPM1SleepButtonStatusBit
+    let statusB = x64acpiPM1GlobalStatusBit
+    let enableA = x64acpiPM1TimerEnableBit | x64acpiPM1PowerButtonEnableBit
+    let enableB = x64acpiPM1GlobalEnableBit
+    let read: (X64ACPILegacyControlAccess, UInt8) -> UInt16? = { access, offset in
+      guard case .port(let port, _) = access else { return nil }
+      if offset == 0 { return port == 0x1004 ? statusA : statusB }
+      if offset == 2 { return port == 0x1004 ? enableA : enableB }
+      return nil
+    }
+    var log: [UInt32] = []
+    var consumed: [X64ACPIPM1FixedEvent] = []
+    let write: (X64ACPILegacyControlAccess, UInt8, UInt16) -> Void = { access, offset, value in
+      guard case .port(let port, _) = access else { return }
+      log.append(UInt32(port) << 24 | UInt32(offset) << 16 | UInt32(value))
+    }
+    let dispatch = x64DispatchACPIPM1FixedEvents(pm1: pm1, read: read, write: write) { event in
+      consumed.append(event)
+      // At consumption time the event's own clear must not have been
+      // written yet: a bit cleared before its consumption is a lost event.
+      XCTAssertFalse(log.contains(where: { $0 & 0xffff == UInt32(x64ACPIPM1FixedEventBit(event)) }))
+    }
+    // Ascending bit order: timer, global, power button.
+    XCTAssertEqual(consumed, [.powerManagementTimer, .global, .powerButton])
+    XCTAssertTrue(dispatch.evidence)
+    XCTAssertEqual(
+      dispatch.events,
+      x64acpiPM1TimerStatusBit | x64acpiPM1GlobalStatusBit | x64acpiPM1PowerButtonStatusBit)
+    // Each event's exact one-bit clear goes to PM1a before PM1b at offset
+    // zero, interleaved after its consumption: six writes in bit order.
+    XCTAssertEqual(log.count, 6)
+    XCTAssertEqual(log[0], UInt32(0x1004) << 24 | UInt32(x64acpiPM1TimerStatusBit))
+    XCTAssertEqual(log[1], UInt32(0x1008) << 24 | UInt32(x64acpiPM1TimerStatusBit))
+    XCTAssertEqual(log[2], UInt32(0x1004) << 24 | UInt32(x64acpiPM1GlobalStatusBit))
+    XCTAssertEqual(log[3], UInt32(0x1008) << 24 | UInt32(x64acpiPM1GlobalStatusBit))
+    XCTAssertEqual(log[4], UInt32(0x1004) << 24 | UInt32(x64acpiPM1PowerButtonStatusBit))
+    XCTAssertEqual(log[5], UInt32(0x1008) << 24 | UInt32(x64acpiPM1PowerButtonStatusBit))
+  }
+
+  func testFixedEventDispatchWithoutEvidenceConsumesAndWritesNothing() throws {
+    let pm1 = try XCTUnwrap(
+      X64ACPIPM1EventBlocks(pm1aPort: 0x1004, pm1bPort: 0x1008, byteLength: 4))
+    var writes = 0
+    var consumed = 0
+    // The PM1b status read never answers: the logical word is no evidence.
+    let read: (X64ACPILegacyControlAccess, UInt8) -> UInt16? = { access, offset in
+      guard case .port(let port, _) = access else { return nil }
+      if port == 0x1008 { return nil }
+      return offset == 0 ? x64acpiPM1PowerButtonStatusBit : x64acpiPM1PowerButtonEnableBit
+    }
+    let dispatch = x64DispatchACPIPM1FixedEvents(
+      pm1: pm1, read: read, write: { _, _, _ in writes += 1 }
+    ) { _ in consumed += 1 }
+    XCTAssertFalse(dispatch.evidence)
+    XCTAssertEqual(dispatch.events, 0)
+    XCTAssertEqual(consumed, 0)
+    XCTAssertEqual(writes, 0)
+    // Complete evidence with nothing pending consumes nothing and writes
+    // nothing, but is evidence.
+    let quiet = x64DispatchACPIPM1FixedEvents(
+      pm1: pm1, read: { _, _ in 0 }, write: { _, _, _ in writes += 1 }
+    ) { _ in consumed += 1 }
+    XCTAssertTrue(quiet.evidence)
+    XCTAssertEqual(quiet.events, 0)
+    XCTAssertEqual(consumed, 0)
+    XCTAssertEqual(writes, 0)
+  }
+
+  func testGPEDispatchClearsEdgeBeforeAndLevelAfterConsumption() throws {
+    let gpe0 = try XCTUnwrap(
+      X64ACPICPEBlock(access: .port(0xafe0, accessBytes: 1), byteLength: 4))
+    let blocks = try XCTUnwrap(X64ACPICPEBlocks(gpe0: gpe0, gpe1: nil, gpe1Base: 0))
+    // Byte zero: events 0 (level), 2 (edge) and 5 (level) pending and
+    // enabled. Byte one: nothing pending.
+    let read: (X64ACPILegacyControlAccess, UInt8) -> UInt8? = { _, offset in
+      switch offset {
+      case 0: return 0x25
+      case 1: return 0x00
+      case 2: return 0x25
+      case 3: return 0xff
+      default: return nil
+      }
+    }
+    var writes: [(offset: UInt8, value: UInt8)] = []
+    var ordered: [String] = []
+    let edge: (UInt16) -> Bool = { $0 == 2 }
+    let dispatch = x64DispatchACPICPEEvents(
+      blocks, edge: edge, read: read,
+      write: { _, offset, value in
+        writes.append((offset, value))
+        ordered.append("clear\(value)")
+      },
+      consume: { event in ordered.append("event\(event)") })
+    XCTAssertEqual(dispatch.eventsDispatched, 3)
+    XCTAssertEqual(dispatch.gaps, 0)
+    // Event 0 level: consume then clear bit zero. Event 2 edge: clear bit
+    // two before consumption. Event 5 level: consume then clear bit five.
+    XCTAssertEqual(ordered, ["event0", "clear1", "clear4", "event2", "event5", "clear32"])
+    // Every clear write lands at status offset zero with exactly one bit.
+    XCTAssertEqual(writes.map { $0.offset }, [0, 0, 0])
+    XCTAssertEqual(writes.map { $0.value }, [0x01, 0x04, 0x20])
+  }
+
+  func testGPEDispatchSkipsGapBytesAndKeepsSiblingBits() throws {
+    let gpe0 = try XCTUnwrap(
+      X64ACPICPEBlock(access: .port(0xafe0, accessBytes: 1), byteLength: 4))
+    let blocks = try XCTUnwrap(X64ACPICPEBlocks(gpe0: gpe0, gpe1: nil, gpe1Base: 0))
+    // Byte zero unreadable: a gap. Byte one: event 9 pending and enabled,
+    // with the byte's other latched bits never written into the clear.
+    let read: (X64ACPILegacyControlAccess, UInt8) -> UInt8? = { _, offset in
+      switch offset {
+      case 1: return 0xfe
+      case 3: return 0x02
+      default: return nil
+      }
+    }
+    var writes: [(offset: UInt8, value: UInt8)] = []
+    var consumed: [UInt16] = []
+    let dispatch = x64DispatchACPICPEEvents(
+      blocks, edge: { _ in false }, read: read,
+      write: { _, offset, value in writes.append((offset, value)) },
+      consume: { consumed.append($0) })
+    XCTAssertEqual(dispatch.gaps, 1)
+    XCTAssertEqual(dispatch.eventsDispatched, 1)
+    XCTAssertEqual(consumed, [9])
+    // Exactly bit one of status byte one is written; the byte's other
+    // latched bits are sibling evidence left untouched.
+    XCTAssertEqual(writes.count, 1)
+    XCTAssertEqual(writes[0].offset, 1)
+    XCTAssertEqual(writes[0].value, 0x02)
+  }
 }
