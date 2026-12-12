@@ -136,11 +136,13 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
   let aarch64UserPermissionOverlay: Bool
   let aarch64TableAccessFlag: Bool
   let aarch64TaggedMemory: Bool
+  let aarch64ProtectedOverlayIndex: UInt8
   let x64LA57: Bool
   let x64Page1GiB: Bool
   let x64Addressing: X64PageTableAddressing
   let x64UserProtectionKeys: Bool
   let x64SupervisorProtectionKeys: Bool
+  let x64ProtectedSupervisorKey: UInt8
   let rv64Sv57: Bool
   let rv64ExtendedSoftwareBits: Bool
 
@@ -150,9 +152,11 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
     aarch64KernelPermissionOverlay: Bool = false,
     aarch64UserPermissionOverlay: Bool = false,
     aarch64TableAccessFlag: Bool = false, aarch64TaggedMemory: Bool = false,
+    aarch64ProtectedOverlayIndex: UInt8 = 0,
     x64LA57: Bool = false, x64Page1GiB: Bool = false,
     x64Addressing: X64PageTableAddressing = .minimumUnencrypted,
     x64UserProtectionKeys: Bool = false, x64SupervisorProtectionKeys: Bool = false,
+    x64ProtectedSupervisorKey: UInt8 = 0,
     rv64Sv57: Bool = false, rv64ExtendedSoftwareBits: Bool = false
   ) {
     self.architecture = architecture
@@ -162,11 +166,13 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
     self.aarch64UserPermissionOverlay = aarch64UserPermissionOverlay
     self.aarch64TableAccessFlag = aarch64TableAccessFlag
     self.aarch64TaggedMemory = aarch64TaggedMemory
+    self.aarch64ProtectedOverlayIndex = aarch64ProtectedOverlayIndex
     self.x64LA57 = x64LA57
     self.x64Page1GiB = x64Page1GiB
     self.x64Addressing = x64Addressing
     self.x64UserProtectionKeys = x64UserProtectionKeys
     self.x64SupervisorProtectionKeys = x64SupervisorProtectionKeys
+    self.x64ProtectedSupervisorKey = x64ProtectedSupervisorKey
     self.rv64Sv57 = rv64Sv57
     self.rv64ExtendedSoftwareBits = rv64ExtendedSoftwareBits
   }
@@ -185,10 +191,15 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
   /// FEAT_MTE2 evidence plus exact evidence that MAIR index 4 is programmed
   /// as tagged normal write-back memory in the active translation regime;
   /// without it that memory-type selector is not a Tarwin encoding.
+  /// `protectedOverlayIndex` is exact composition evidence for the nonzero
+  /// kernel-half POIndex whose closed/open write state protects protected
+  /// records and page-table memory. Zero is ordinary memory's index, not a
+  /// protected key; leaving it zero therefore gives no nonzero kernel index
+  /// ownership evidence even when the overlay mechanism itself is enabled.
   public static func aarch64(
     lpa2: Bool, permissionIndirection: Bool, hardwareTableAccessFlag: Bool = false,
     kernelPermissionOverlay: Bool = false, userPermissionOverlay: Bool = false,
-    taggedMemory: Bool = false
+    taggedMemory: Bool = false, protectedOverlayIndex: UInt8 = 0
   ) -> Self {
     Self(
       architecture: .aarch64, aarch64LPA2: lpa2,
@@ -196,7 +207,8 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
       aarch64KernelPermissionOverlay: kernelPermissionOverlay,
       aarch64UserPermissionOverlay: userPermissionOverlay,
       aarch64TableAccessFlag: hardwareTableAccessFlag,
-      aarch64TaggedMemory: taggedMemory)
+      aarch64TaggedMemory: taggedMemory,
+      aarch64ProtectedOverlayIndex: protectedOverlayIndex)
   }
 
   /// x64 paging. `la57` is exact machine-wide evidence for the active
@@ -206,16 +218,21 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
   /// assumption that every architected address bit exists on this machine.
   /// The protection-key booleans are exact machine-wide PKU/PKS admission
   /// evidence; a nonzero key of the corresponding privilege class is reserved
-  /// without it.
+  /// without it. `protectedSupervisorKey` is exact composition evidence for
+  /// the nonzero supervisor key whose closed/open write state protects
+  /// protected records and page-table memory. Key zero is ordinary kernel
+  /// memory's unrestricted key, never protected ownership evidence.
   public static func x64(
     la57: Bool, page1GiB: Bool,
     addressing: X64PageTableAddressing = .minimumUnencrypted,
-    userProtectionKeys: Bool = false, supervisorProtectionKeys: Bool = false
+    userProtectionKeys: Bool = false, supervisorProtectionKeys: Bool = false,
+    protectedSupervisorKey: UInt8 = 0
   ) -> Self {
     Self(
       architecture: .x64, x64LA57: la57, x64Page1GiB: page1GiB,
       x64Addressing: addressing, x64UserProtectionKeys: userProtectionKeys,
-      x64SupervisorProtectionKeys: supervisorProtectionKeys)
+      x64SupervisorProtectionKeys: supervisorProtectionKeys,
+      x64ProtectedSupervisorKey: protectedSupervisorKey)
   }
 
   /// RISC-V first-stage paging. `sv57` is exact evidence that the active SATP
@@ -368,9 +385,9 @@ private func decodeAArch64(
   // FEAT_S1POE leaf POIndex in bits [62:60]; no PBHA, software or future
   // extension bit is silently admitted as benign there. Admitting the index
   // requires machine evidence because the same bits are reserved without the
-  // feature. The overlay can only restrict the leaf's own permissions, never
-  // add authority, so the exact index does not weaken the backing-page role
-  // decision made from those base permissions. Bit 5 is the output
+  // feature. A nonzero supervisor index is later bound to protected-storage
+  // ownership rather than treated as a benign restriction hint; user indices
+  // remain architectural user state. Bit 5 is the output
   // security-space selector where that state exists and is clear in every
   // descriptor Tarwin constructs. Treating it as noise would validate one
   // ownership role while hardware used another physical security space.
@@ -516,6 +533,43 @@ private func decodeAArch64(
     userExecutable = userAccess && !bit(word, 54)
     kernelExecutable = !bit(word, 53)
   }
+  // In the direct permission layout DBM is not an independent attribute:
+  // setting it places the leaf in Tarwin's user dirty-tracking lifecycle.
+  // Device memory is outside ordinary dirty-data ownership, and no kernel
+  // constructor publishes a dirty-tracked kernel leaf. Writability is not
+  // tested here because the writable-clean encoding carries AP[2] exactly so
+  // its first write can be observed; the decoder has already accounted that
+  // future write authority in `writable`.
+  if !format.aarch64PermissionIndirection && bit(word, 51) {
+    guard userAccessible, memoryAttribute != 1 else { return nil }
+  }
+  // AF is deliberately not constrained to its constructor value. Initial
+  // publication sets it, access-aging scans write the clear form at epoch
+  // boundaries, and the accounting fault path republishes the set form after
+  // validating the access. Both values are therefore exact live leaf state.
+  // The contiguous bit is Tarwin's 128-entry user small-page TLB hint. It is
+  // not a block attribute and is never part of a kernel translation; either
+  // use would make one isolated store claim membership in a group shape no
+  // Tarwin constructor publishes. Group alignment and uniform membership are
+  // properties of the whole extent and remain the translation composition's
+  // responsibility: this word-local gate can enforce only the bit's exact
+  // leaf placement and owner.
+  if bit(word, 52) {
+    guard depth == 0, userAccessible else { return nil }
+  }
+  // In the 48-bit descriptor format bits [9:8] are the leaf's shareability,
+  // not benign attributes. Tarwin's constructors use inner-shareable normal
+  // memory; device memory uses the outer-shareable encoding in the kernel
+  // device constructor and the user device-object constructor's fixed inner
+  // encoding. A different value is a different hardware ordering domain or
+  // an encoding no Tarwin constructor emits. In the LPA2 format these bit
+  // positions are output-address bits instead and leaf shareability comes
+  // from translation-control state, so there is no leaf field to validate.
+  if !format.aarch64LPA2 {
+    let shareability = (word >> 8) & 3
+    let expected: UInt64 = memoryAttribute == 1 && !userAccessible ? 2 : 3
+    guard shareability == expected else { return nil }
+  }
   // BTI is mandatory in Tarwin's aarch64 machine profile. Every executable
   // leaf carries the guarded-page bit so an indirect branch must land on a
   // BTI, and no non-executable leaf carries a foreign control-flow marker.
@@ -531,10 +585,43 @@ private func decodeAArch64(
       branchTargetGuarded: bit(word, 50)))
 }
 
+/// x64 table-pointer publication state. Tarwin's root constructors publish a
+/// branch with exactly RW set for kernel/transition tables and exactly
+/// RW+User for user tables. They never publish hierarchical NX, cache-control,
+/// dirty, global or ignored software bits in the word being written. The
+/// accessed bit is different: the walker sets it in entries it uses, and a
+/// frozen-half copy or live-table edit may therefore carry either value even
+/// though constructors publish it clear. Imported kernel-half branches keep
+/// their kernel flags
+/// even when physically copied into a user root. Because a word-local write
+/// to a user root does not say whether the slot is in the lower or imported
+/// upper half, `.user` admits the union of those two produced vocabularies;
+/// `.kernel` is the kernel template/transition vocabulary alone.
+@_semantics("tarwin.context.any")
+private func x64PublishedTable(
+  _ word: UInt64, physicalAddress: UInt64, space: PageTableSpace?
+) -> DecodedPageTableEntry? {
+  let flags = word & 0xFFF
+  // Hierarchical NX is a real permission control and bits 52:58 are
+  // architecturally ignored software space with no Tarwin owner. Neither is
+  // part of a produced branch word.
+  guard word & (UInt64(1) << 63) == 0, word & 0x07F0_0000_0000_0000 == 0
+  else { return nil }
+  let constructorFlags = flags & ~UInt64(0x20)
+  if space == .kernel {
+    guard constructorFlags == 3 else { return nil }
+  } else {
+    // User roots and inspection without a target half decode the union of
+    // the lower-half user vocabulary and imported upper-half kernel flags.
+    guard constructorFlags == 3 || constructorFlags == 7 else { return nil }
+  }
+  return .table(physicalAddress: physicalAddress)
+}
+
 /// x64 paging entry. Depth 0 is the page table, 1 the page directory, 2 the
 /// directory-pointer table, 3 and (only in LA57) 4 the upper levels.
 private func decodeX64(
-  _ word: UInt64, _ depth: UInt8, format: ProtectedPageTableFormat
+  _ word: UInt64, _ depth: UInt8, space: PageTableSpace?, format: ProtectedPageTableFormat
 ) -> DecodedPageTableEntry? {
   guard depth <= (format.x64LA57 ? 4 : 3) else { return nil }
   guard bit(word, 0) else { return .notPresent }
@@ -559,7 +646,7 @@ private func decodeX64(
       // Protection keys exist only on leaves; a nonzero key field on a table
       // pointer is not one of Tarwin's encodings.
       guard protectionKeyBits == 0 else { return nil }
-      return .table(physicalAddress: output)
+      return x64PublishedTable(word, physicalAddress: output, space: space)
     }
     guard depth == 1 || format.x64Page1GiB else { return nil }
     byteCount = depth == 1 ? 2 << 20 : 1 << 30
@@ -569,7 +656,7 @@ private func decodeX64(
   default:
     // The page-size bit is reserved in the upper levels.
     guard !large, protectionKeyBits == 0 else { return nil }
-    return .table(physicalAddress: output)
+    return x64PublishedTable(word, physicalAddress: output, space: space)
   }
   let user = bit(word, 2)
   if protectionKeyBits != 0 {
@@ -600,6 +687,16 @@ private func decodeX64(
   // Treating that control-flow write authority as absent would let immutable
   // or read-only backing be used for mutable return state.
   let controlFlowWritable = !bit(word, 1) && bit(word, 6)
+  // Architecturally ignored software bits are not noise in a protected write.
+  // Bits 9:10 and 52:58 have no Tarwin owner. Bit 11 is the memory manager's
+  // sole x64 dirty-tracking ownership mark: ordinary user data only, never an
+  // executable or shadow-stack leaf. Writability itself is not required
+  // because dirty sealing removes W and D together while preserving the
+  // ownership mark until writeback ownership is released.
+  guard word & 0x600 == 0, word & 0x07F0_0000_0000_0000 == 0 else { return nil }
+  if bit(word, 11) {
+    guard user, !executable, !controlFlowWritable else { return nil }
+  }
   let memoryEncrypted = word & addressing.encryptionMetadataMask != 0
   // With SMEP mandatory (section 5.1) the kernel never executes a
   // user-accessible page, and user mode never reaches a supervisor page.
@@ -636,10 +733,11 @@ private func decodeRV64(
   let frame = (word >> 10) & 0x0000_0FFF_FFFF_FFFF
   if !readable && !writable && !executable {
     // A pointer to the next level: the last level cannot hold one, and the
-    // user, accessed, dirty, memory-type, metadata and contiguous bits are
-    // reserved or have no owner in a branch entry.
+    // user, accessed, dirty, memory-type, metadata, software and contiguous
+    // bits are reserved or have no owner in a branch entry. Tarwin's RSW
+    // dirty-tracking marker is leaf ownership evidence only.
     guard depth > 0, !user, !bit(word, 6), !bit(word, 7), memoryType == 0,
-      extendedMetadata == 0, !contiguous
+      extendedMetadata == 0, !contiguous, word & 0x300 == 0
     else { return nil }
     return .table(physicalAddress: frame << 12)
   }
@@ -656,12 +754,28 @@ private func decodeRV64(
   var byteCount = UInt64(4_096) << (9 * UInt64(depth))
   var base = frame
   if contiguous {
-    // The only defined contiguous range is 64 KiB at the last level.
-    guard depth == 0, frame & 0xF == 0x8 else { return nil }
+    // The only defined contiguous range is 64 KiB at the last level. Tarwin
+    // uses Svnapot only in user translations; kernel mappings are explicitly
+    // non-NAPOT even when the same frame size would be representable.
+    guard depth == 0, user, frame & 0xF == 0x8 else { return nil }
     byteCount = 65_536
     base = frame & ~UInt64(0xF)
   } else {
     guard frame & ((UInt64(1) << (9 * UInt64(depth))) - 1) == 0 else { return nil }
+  }
+  // Tarwin uses only the low architecturally ignored RSW bit, and only as
+  // dirty-tracking ownership of ordinary user data. Bit 9 has no Tarwin
+  // owner. The marker must never appear on kernel, global, executable,
+  // device or shadow-stack memory: those leaves are outside the memory
+  // manager's ordinary dirty-data lifecycle, so a marker there is foreign
+  // ownership evidence rather than a harmless software annotation. Writability
+  // itself is not required here because sealing a tracked page read-only
+  // preserves the marker and its historical dirty evidence until writeback
+  // ownership is released.
+  guard !bit(word, 9) else { return nil }
+  if bit(word, 8) {
+    guard user, readable, !executable, !bit(word, 5), memoryType != 2
+    else { return nil }
   }
   // Supervisor mode never executes a user page; user mode reaches only
   // user pages.
@@ -692,7 +806,7 @@ public func decodePageTableEntry(
   guard activeFormat.matches(architecture) else { return nil }
   switch architecture {
   case .aarch64: return decodeAArch64(word, depthFromLeaf, space: space, format: activeFormat)
-  case .x64: return decodeX64(word, depthFromLeaf, format: activeFormat)
+  case .x64: return decodeX64(word, depthFromLeaf, space: space, format: activeFormat)
   case .rv64: return decodeRV64(word, depthFromLeaf, format: activeFormat)
   }
 }
@@ -748,6 +862,79 @@ public func pageTableEntryWriteAllowed(
     }
     guard !(leaf.writable && (leaf.userExecutable || leaf.kernelExecutable)) else { return false }
     guard let role = targetRole(leaf.physicalAddress, leaf.byteCount) else { return false }
+    let activeFormat = format ?? .base(for: architecture)
+    // Nonzero aarch64 kernel POIndex and x64 supervisor protection-key values
+    // are not alternate spellings of ordinary kernel memory. They are the
+    // write-protection ownership key of the protected-data run. The exact
+    // keyed publication is a supervisor, writable, never-executable ordinary
+    // write-back leaf over protected records or page-table memory; the closed
+    // key/overlay is what removes write authority outside the gate. A nonzero
+    // key without exact composition evidence, the wrong numeric key, ordinary
+    // kernel backing, a read-only or executable leaf, or a non-write-back
+    // memory type is therefore foreign ownership evidence rather than a
+    // harmless protection hint. User-half PKU/POIndex values are deliberately
+    // outside this rule: those indices are user architectural state.
+    let protectedStorageRole = role == .pageTable || role == .protectedRecord
+    var keyedProtectedStorage = false
+    if architecture == .aarch64 && !user {
+      let overlayIndex = UInt8((word >> 60) & 7)
+      if overlayIndex != 0 {
+        // Only the ordinary kernel read-write permission shape is the keyed
+        // protected-memory publication. In the guarded layout index 9 is a
+        // kernel guarded control stack: its control-flow stores count as
+        // write authority for backing policy, but they are not the port's
+        // ordinary writable mapping. Direct-layout writable-clean DBM kernel
+        // encodings are already refused as foreign dirty ownership above.
+        let permissionIndex = (bit(word, 54) ? 8 : 0) | (bit(word, 53) ? 4 : 0)
+          | (bit(word, 51) ? 2 : 0) | (bit(word, 6) ? 1 : 0)
+        let ordinaryWritable = activeFormat.aarch64PermissionIndirection
+          ? permissionIndex == 12
+          : !bit(word, 7)
+        guard overlayIndex == activeFormat.aarch64ProtectedOverlayIndex,
+          protectedStorageRole, ordinaryWritable, !leaf.kernelExecutable,
+          leaf.memoryAttribute == 0
+        else { return false }
+        keyedProtectedStorage = true
+      }
+    }
+    if architecture == .x64 && !user {
+      let protectionKey = UInt8((word >> 59) & 0xF)
+      if protectionKey != 0 {
+        // CET's W-clear/D-set leaf is control-flow write authority, not the
+        // ordinary writable mapping the keyed port publishes.
+        guard protectionKey == activeFormat.x64ProtectedSupervisorKey,
+          protectedStorageRole, bit(word, 1), !leaf.kernelExecutable,
+          leaf.memoryAttribute == 0
+        else { return false }
+        keyedProtectedStorage = true
+      }
+    }
+    // x64 bit 11 is the memory manager's explicit ownership mark for exact
+    // machine dirty evidence. It has the same ordinary user-data backing
+    // boundary as rv64 bit 8: anonymous memory, not guest RAM or an immutable
+    // or kernel-owned frame that never entered writeback/copy-out ownership.
+    if architecture == .x64 && word & (UInt64(1) << 11) != 0 {
+      guard role == .anonymous else { return false }
+    }
+    // In the direct layout an aarch64 leaf with DBM set is in the same
+    // memory-manager dirty-data lifecycle. It is writable authority even when
+    // the clean form is stored, so role exactness cannot wait for the first
+    // hardware or software write. Anonymous memory is the user-reachable
+    // ordinary-data role in that lifecycle; guest RAM and immutable or
+    // kernel-owned frames never become writeback evidence this way.
+    if architecture == .aarch64 && !activeFormat.aarch64PermissionIndirection
+      && word & (UInt64(1) << 51) != 0
+    {
+      guard role == .anonymous else { return false }
+    }
+    // rv64's dirty-tracking marker is ordinary data ownership, not merely a
+    // user/non-executable encoding. A signed or sealed code frame can be
+    // mapped read-only for inspection, but it was never writable data whose
+    // writeback lifecycle the memory manager may own. Anonymous memory is the
+    // user-reachable ordinary-data role in that lifecycle.
+    if architecture == .rv64 && word & (UInt64(1) << 8) != 0 {
+      guard role == .anonymous else { return false }
+    }
     // Tarwin's x64 encrypted-memory constructors never encrypt device MMIO:
     // encryption is a memory-semantic alias, not a device access control.
     // Other roles' encryption domains are composition policy carried by the
@@ -771,6 +958,13 @@ public func pageTableEntryWriteAllowed(
     if leaf.kernelExecutable {
       guard !user, role == .kernelCode else { return false }
     }
+    // The keyed protected-storage leaf is deliberately writable in its base
+    // permissions even though the generic page-table/protected-record role
+    // rule forbids ordinary writable mappings of those frames. Its exact
+    // nonzero key and closed machine register are the write boundary; the
+    // checks above have already tied that key, backing, privilege, memory
+    // type and non-executable shape together.
+    if keyedProtectedStorage { return true }
     return mappingAllowed(
       role,
       MappingRights(
