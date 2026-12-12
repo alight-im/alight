@@ -4,8 +4,9 @@
 // segment in flight, fixed in-window input reassembly, ordered peer-window
 // flow control with zero-window persistence, bounded backoff retransmission
 // plus exact fast-retransmit loss evidence, exactly attributed ICMP error
-// evidence and canonical refusal of wire forms the endpoint did not
-// negotiate. The network stack of the stopped kernel is never touched.
+// evidence, RFC 1191 path-MTU resegmentation of the connection's output and
+// canonical refusal of wire forms the endpoint did not negotiate. The
+// network stack of the stopped kernel is never touched.
 
 public struct DebugNetworkConfiguration: Sendable, Equatable {
   /// The endpoint's only station identity. It must be a nonzero unicast MAC
@@ -180,6 +181,18 @@ public struct DebugNetworkEndpoint: ~Copyable {
   public private(set) var lastTCPICMPError: DebugNetworkICMPErrorEvidence?
   public private(set) var softTCPICMPErrorCount: UInt64 = 0
   public private(set) var hardTCPICMPErrorCount: UInt64 = 0
+  /// Number of RFC 1191 path-MTU tightenings this endpoint has applied to
+  /// connection output. The count saturates rather than wrapping; it is
+  /// endpoint-wide evidence because the discovery state itself is per
+  /// connection and dies with it.
+  public private(set) var pathMTUClampCount: UInt64 = 0
+  /// Unsent payload recovered when path-MTU discovery resegmented the frame
+  /// in flight. These bytes own sequence positions immediately after the
+  /// resegmented head, so they must drain before anything the byte pump
+  /// writes later; fixed storage is exact because the one in-flight frame
+  /// bounds the total unsent payload this buffer can ever hold.
+  private var pendingOutput = InlineArray<1_460, UInt8>(repeating: 0)
+  private var pendingOutputBytes: UInt64 = 0
 
   private var fragmentActive = false
   private var fragmentSource: UInt32 = 0
@@ -216,6 +229,9 @@ public struct DebugNetworkEndpoint: ~Copyable {
   private static let maximumFrameBytes: UInt64 = 1514
   private static let tcpHeaderAndIPv4AndEthernetBytes: UInt64 = 14 + 20 + 20
   private static let maximumRetries: UInt64 = 8
+  /// RFC 1191 never discovers a path MTU under the 68-byte minimum
+  /// reassembly size, so the tightened segment never goes under 68 - 40.
+  private static let minimumSegmentBytes: UInt64 = 28
   private static let receiveWindow: UInt16 = 4096
   private static let receiveWindowSlots: UInt32 = 4096
   private static let receiveWindowSlotMask: UInt32 = 4095
@@ -357,6 +373,10 @@ public struct DebugNetworkEndpoint: ~Copyable {
     peerInputClosed = false
     disconnectReported = false
     clearInputReassembly()
+    // Recovered output belongs to this connection's sequence space; a later
+    // connection must never inherit it. The bytes themselves are
+    // unreachable once the count is zero, exactly like input reassembly.
+    pendingOutputBytes = 0
     hasInFlight = false
     inFlightFrameBytes = 0
     inFlightStart = 0
@@ -755,7 +775,15 @@ public struct DebugNetworkEndpoint: ~Copyable {
       switch error.code {
       case 0, 1, 5:
         severity = .soft
-      case 2, 3, 4:
+      case 4:
+        // Fragmentation-needed is RFC 1191 path-MTU discovery evidence,
+        // not a refusal of the connection: because every output frame
+        // carries DF, treating it as a hard error would make any smaller
+        // path permanently fatal to the debugger stream. It is recorded
+        // with the soft errors because the connection survives it, while
+        // its resegmentation action happens below.
+        severity = .soft
+      case 2, 3:
         severity = .hard
       default:
         // RFC 9293 names the exact TCP treatment only for the code classes
@@ -775,12 +803,120 @@ public struct DebugNetworkEndpoint: ~Copyable {
     lastTCPICMPError = evidence
     if severity == .soft {
       if softTCPICMPErrorCount != UInt64.max { softTCPICMPErrorCount += 1 }
+      if error.type == 3, error.code == 4 {
+        applyFragmentationNeeded(
+          nextHopMTU: error.nextHopMTU, now: now, emitFrame: emitFrame)
+      }
       return
     }
     if hardTCPICMPErrorCount != UInt64.max { hardTCPICMPErrorCount += 1 }
     if connected { reportDisconnect(disconnect) }
     stream.removeAll()
     sendReset(emitFrame: emitFrame)
+  }
+
+  /// RFC 1191 path-MTU discovery for the one connection. A validated
+  /// fragmentation-needed error proves the quoted in-flight datagram was
+  /// dropped for its size, so it is certain loss evidence rather than a
+  /// timeout guess. The discovered size only tightens within the
+  /// connection: a later error quoting a larger MTU is inconsistent with
+  /// the discovery already made and cannot reopen it. A nonzero next-hop
+  /// MTU names the new ceiling directly; the obsolete zero form halves the
+  /// current segment instead, and neither form goes below the 28-byte
+  /// segment of RFC 1191's 68-byte minimum path MTU. When the in-flight
+  /// frame's payload exceeds the tightened ceiling its head is resegmented
+  /// into a new smaller frame — stop-and-wait output makes the rewind of
+  /// the connection's unsent sequence positions exact — while the tail
+  /// joins the front of fixed recovered-output storage, because every byte
+  /// already recovered there belongs to a later sequence position. The resized frame is emitted immediately as loss-evidence
+  /// retransmission: the deadline reanchors without touching the RFC 6298
+  /// backoff exponent, exactly as fast retransmission does.
+  private mutating func applyFragmentationNeeded(
+    nextHopMTU: UInt16,
+    now: UInt64,
+    emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
+  ) {
+    let candidate: UInt64
+    if nextHopMTU != 0 {
+      let mtu = UInt64(nextHopMTU)
+      candidate = max(
+        Self.minimumSegmentBytes,
+        mtu > Self.tcpHeaderAndIPv4AndEthernetBytes - 14
+          ? mtu - (Self.tcpHeaderAndIPv4AndEthernetBytes - 14) : 0)
+    } else {
+      candidate = max(Self.minimumSegmentBytes, maximumSegmentBytes / 2)
+    }
+    guard candidate < maximumSegmentBytes else { return }
+    maximumSegmentBytes = candidate
+    if pathMTUClampCount != UInt64.max { pathMTUClampCount += 1 }
+
+    guard hasInFlight, inFlightFrameBytes != 0 else { return }
+    let ipv4Total = UInt64(inFlightFrame[16]) << 8 | UInt64(inFlightFrame[17])
+    guard ipv4Total >= 40 else { return }
+    let payloadBytes = ipv4Total - 40
+    guard payloadBytes > candidate else {
+      // The frame already fits the tightened path; its certain loss is
+      // still evidence, so retransmit it immediately without resegmenting.
+      inFlightDuplicateAcknowledgements = 0
+      emitStoredFrame(now: now, emitFrame: emitFrame)
+      return
+    }
+
+    let head = candidate
+    let tail = payloadBytes - head
+    // The tail owns the earliest unsent sequence positions: output is
+    // stop-and-wait, so everything already recovered belongs to later
+    // positions and must shift behind the new tail. The one in-flight frame
+    // bounds total unsent payload at the frame maximum, so this fixed
+    // storage can never overflow.
+    var shift = pendingOutputBytes
+    while shift != 0 {
+      shift -= 1
+      pendingOutput[Int(tail + shift)] = pendingOutput[Int(shift)]
+    }
+    var copy: UInt64 = 0
+    while copy < tail {
+      pendingOutput[Int(copy)] =
+        inFlightFrame[Int(Self.tcpHeaderAndIPv4AndEthernetBytes + head + copy)]
+      copy += 1
+    }
+    pendingOutputBytes += tail
+    // Nothing else can have consumed the sequence positions after the head:
+    // stop-and-wait output means the rewound positions name exactly the
+    // recovered tail bytes.
+    localNext = inFlightStart &+ UInt32(truncatingIfNeeded: head)
+
+    let old = inFlightFrame
+    var frame = InlineArray<1514, UInt8>(repeating: 0)
+    writeDebugEthernetHeader(
+      destination: peerMAC, source: configuration.localMAC,
+      etherType: DebugEtherType.ipv4
+    ) { frame[Int($0)] = $1 }
+    var index: UInt64 = 0
+    while index < head {
+      frame[Int(Self.tcpHeaderAndIPv4AndEthernetBytes + index)] =
+        old[Int(Self.tcpHeaderAndIPv4AndEthernetBytes + index)]
+      index += 1
+    }
+    _ = writeDebugTCPHeader(
+      sourcePort: configuration.port, destinationPort: peerPort,
+      sequence: inFlightStart, acknowledgement: peerNext,
+      flags: DebugTCPFlag.psh | DebugTCPFlag.ack, window: Self.receiveWindow,
+      source: configuration.localIPv4, destination: peerIPv4,
+      payloadBytes: head,
+      payload: { old[Int(Self.tcpHeaderAndIPv4AndEthernetBytes + $0)] }
+    ) { frame[Int($0) + 34] = $1 }
+    _ = writeDebugIPv4Header(
+      source: configuration.localIPv4, destination: peerIPv4, proto: 6,
+      identification: 0, timeToLive: 64,
+      payloadBytes: DebugNetworkLayout.tcpHeaderBytes + head
+    ) { frame[Int($0) + 14] = $1 }
+    let total = max(Self.tcpHeaderAndIPv4AndEthernetBytes + head, 60)
+    inFlightFrame = frame
+    inFlightFrameBytes = total
+    inFlightEnd = localNext
+    inFlightDuplicateAcknowledgements = 0
+    emitStoredFrame(now: now, emitFrame: emitFrame)
   }
 
   /// Admit one ICMP error emission under the endpoint-wide rate limit. RFC
@@ -1464,14 +1600,18 @@ public struct DebugNetworkEndpoint: ~Copyable {
       return
     }
 
-    if phase == .established || phase == .closeWait, stream.count != 0 {
+    if phase == .established || phase == .closeWait,
+      stream.count != 0 || pendingOutputBytes != 0
+    {
       let probingZeroWindow = peerWindowBytes == 0
       let amount = probingZeroWindow
-        ? 1 : min(stream.count, maximumSegmentBytes, UInt64(peerWindowBytes))
+        ? 1 : min(
+          pendingOutputBytes + stream.count, maximumSegmentBytes,
+          UInt64(peerWindowBytes))
       sendData(
         bytes: amount, zeroWindowProbe: probingZeroWindow, stream: stream,
         now: now, emitFrame: emitFrame)
-      stream.dropFirst(amount)
+      consumeOutput(amount, stream: &stream)
       acknowledgementPending = false
       return
     }
@@ -1479,7 +1619,11 @@ public struct DebugNetworkEndpoint: ~Copyable {
     // FIN consumes one sequence number. When the window is zero it is still
     // the connection's persist probe: the same FIN, never invented payload,
     // is retransmitted until the peer accepts or silence exhausts recovery.
-    if finPending, stream.count == 0, phase == .closeWait || phase == .established {
+    // Recovered resegmentation output is part of the byte stream, so end of
+    // stream cannot consume sequence while any of it remains unsent.
+    if finPending, stream.count == 0, pendingOutputBytes == 0,
+      phase == .closeWait || phase == .established
+    {
       finPending = false
       phase = .lastAck
       sendTrackedControl(
@@ -1494,6 +1638,24 @@ public struct DebugNetworkEndpoint: ~Copyable {
       sendUntrackedControl(flags: DebugTCPFlag.ack, emitFrame: emitFrame)
       acknowledgementPending = false
     }
+  }
+
+  /// Consume output bytes in stream order: recovered resegmentation output
+  /// owns the earlier sequence positions and is always consumed first.
+  private mutating func consumeOutput(
+    _ amount: UInt64, stream: inout DebugOutputBuffer
+  ) {
+    let pendingConsumed = min(amount, pendingOutputBytes)
+    if pendingConsumed != 0 {
+      var index: UInt64 = 0
+      while index < pendingOutputBytes - pendingConsumed {
+        pendingOutput[Int(index)] = pendingOutput[Int(pendingConsumed + index)]
+        index += 1
+      }
+      pendingOutputBytes -= pendingConsumed
+    }
+    let streamConsumed = amount - pendingConsumed
+    if streamConsumed != 0 { stream.dropFirst(streamConsumed) }
   }
 
   private mutating func sendData(
@@ -1511,18 +1673,25 @@ public struct DebugNetworkEndpoint: ~Copyable {
       destination: peerMAC, source: configuration.localMAC,
       etherType: DebugEtherType.ipv4
     ) { frame[Int($0)] = $1 }
+    // Copy the payload before writing the TCP header: the checksum closure
+    // then reads the exact wire bytes whether they came from recovered
+    // resegmentation storage or from the byte pump's stream.
+    var index: UInt64 = 0
+    while index < amount {
+      frame[Int(Self.tcpHeaderAndIPv4AndEthernetBytes + index)] =
+        index < pendingOutputBytes
+        ? pendingOutput[Int(index)]
+        : stream.byte(index - pendingOutputBytes)
+      index += 1
+    }
     _ = writeDebugTCPHeader(
       sourcePort: configuration.port, destinationPort: peerPort,
       sequence: localNext, acknowledgement: peerNext,
       flags: DebugTCPFlag.psh | DebugTCPFlag.ack, window: Self.receiveWindow,
       source: configuration.localIPv4, destination: peerIPv4,
-      payloadBytes: amount, payload: { stream.byte($0) }
+      payloadBytes: amount,
+      payload: { frame[Int(Self.tcpHeaderAndIPv4AndEthernetBytes + $0)] }
     ) { frame[Int($0) + 34] = $1 }
-    var index: UInt64 = 0
-    while index < amount {
-      frame[Int(Self.tcpHeaderAndIPv4AndEthernetBytes + index)] = stream.byte(index)
-      index += 1
-    }
     _ = writeDebugIPv4Header(
       source: configuration.localIPv4, destination: peerIPv4, proto: 6,
       identification: 0, timeToLive: 64,

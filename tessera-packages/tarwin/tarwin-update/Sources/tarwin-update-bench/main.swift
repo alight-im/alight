@@ -714,6 +714,10 @@ for samples in [1_024, 16_384] {
           umwaitControl: 0,
           ignoreUserMonitor: 1, ignoreUserMonitorSupport: 1,
           monitorMitigation: 0, monitorMitigationSupport: 1),
+        SoftRebootTrampolineEntryControl.x64MicrocodeMitigationControlNeutral(
+          control: 0, support: 15),
+        SoftRebootTrampolineEntryControl.x64ResourceControlAssociationNeutral(association: 0),
+        SoftRebootTrampolineEntryControl.x64ResourceMonitorSelectionNeutral(selection: 0),
         SoftRebootTrampolineEntryControl.x64PASIDStateNeutral(pasid: 0),
         SoftRebootTrampolineEntryControl.x64MPXSupervisorControlNeutral(boundsConfiguration: 0),
         SoftRebootTrampolineEntryControl.x64MPXUserStateNeutral(
@@ -725,8 +729,12 @@ for samples in [1_024, 16_384] {
         SoftRebootTrampolineEntryControl.x64HardwarePStateMachineControlNeutral(
           packageRequest: 0x8000ff01, packageRequestSupport: 1, interruptEnable: 0),
         SoftRebootTrampolineEntryControl.x64HardwarePStateControlNeutral(control: 0),
+        SoftRebootTrampolineEntryControl.x64HardwarePStateFeedbackNeutral(status: 0),
         SoftRebootTrampolineEntryControl.x64EnergyPerformanceBiasNeutral(bias: 0),
         SoftRebootTrampolineEntryControl.x64ClockModulationControlNeutral(modulation: 0),
+        SoftRebootTrampolineEntryControl.x64CPUIDEnumerationControlNeutral(miscEnable: 0),
+        SoftRebootTrampolineEntryControl.x64BusLockControlNeutral(
+          memoryControl: 0, splitLockSupport: 0, ucLockSupport: 0),
         SoftRebootTrampolineEntryControl.x64ThermalInterruptControlNeutral(
           control: 0, packageControl: 0),
         SoftRebootTrampolineEntryControl.x64MachineCheckControlNeutral(

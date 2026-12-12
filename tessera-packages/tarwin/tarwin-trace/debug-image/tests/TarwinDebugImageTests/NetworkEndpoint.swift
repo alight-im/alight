@@ -2617,6 +2617,270 @@ func networkEndpointHardICMPErrorAbortsAHalfOpenHandshakeBeforeConnect() {
   #expect(reset.tcp.sequence == 5001)
 }
 
+/// Repair the header checksum of a quoted IPv4 datagram after intentionally
+/// changing identification or length evidence. This keeps a demultiplexing
+/// mutation distinct from the separate malformed-quote rejection tests.
+private func repairQuotedIPv4Checksum(_ quote: inout [UInt8]) {
+  #expect(quote.count >= 20)
+  quote[10] = 0
+  quote[11] = 0
+  var header: [UInt8] = []
+  for index in 0..<20 { header.append(quote[index]) }
+  let checksum = UInt16(~checksumBytes(0, header) & 0xffff)
+  quote[10] = UInt8(checksum >> 8)
+  quote[11] = UInt8(checksum & 0xff)
+}
+
+/// Make one ICMPv4 error whose quote is the IPv4 header and first eight TCP
+/// bytes of an emitted endpoint frame. The outer source defaults to a router
+/// distinct from the peer: ICMP errors are path evidence and do not use the
+/// connection's Ethernet or IPv4 peer identity as the reporter identity.
+private func icmpTCPErrorFrame(
+  quoting quotedFrame: [UInt8], type: UInt8, code: UInt8,
+  quoteBytes: Int = 28,
+  sourceMAC: DebugMacAddress = endpointMac(0x02, 0, 0, 0, 0, 3),
+  sourceIP: UInt32 = endpointIP(10, 0, 2, 1),
+  damageChecksum: Bool = false,
+  unused0: UInt8 = 0, unused1: UInt8 = 0, unused2: UInt8 = 0, unused3: UInt8 = 0,
+  quoteEdit: (inout [UInt8]) -> Void = { _ in }
+) -> [UInt8] {
+  #expect(quotedFrame.count >= 14 + quoteBytes)
+  var quote: [UInt8] = []
+  for index in 0..<quoteBytes { quote.append(quotedFrame[14 + index]) }
+  quoteEdit(&quote)
+  var icmp = [UInt8](repeating: 0, count: 8 + quote.count)
+  icmp[0] = type
+  icmp[1] = code
+  icmp[4] = unused0
+  icmp[5] = unused1
+  icmp[6] = unused2
+  icmp[7] = unused3
+  for index in 0..<quote.count { icmp[8 + index] = quote[index] }
+  let sum = checksumBytes(0, icmp)
+  var checksum = UInt16(~sum & 0xffff)
+  if damageChecksum { checksum ^= 0x0001 }
+  icmp[2] = UInt8(checksum >> 8)
+  icmp[3] = UInt8(checksum & 0xff)
+
+  var frame = [UInt8](repeating: 0, count: 14 + 20 + icmp.count)
+  writeDebugEthernetHeader(
+    destination: endpointLocalMAC, source: sourceMAC, etherType: DebugEtherType.ipv4
+  ) { frame[Int($0)] = $1 }
+  for index in 0..<icmp.count { frame[34 + index] = icmp[index] }
+  #expect(
+    writeDebugIPv4Header(
+      source: sourceIP, destination: endpointLocalIP, proto: 1,
+      identification: 0x3100, timeToLive: 64, payloadBytes: UInt64(icmp.count)
+    ) { frame[Int($0) + 14] = $1 })
+  return frame
+}
+
+@discardableResult
+private func establishedOutputFrame(_ harness: EndpointHarness) -> [UInt8] {
+  harness.handshake()
+  harness.reply = { byte in byte == 97 ? [120, 121] : [] }
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001,
+      flags: DebugTCPFlag.psh | DebugTCPFlag.ack, payload: [97]))
+  #expect(harness.outputInFlight())
+  guard let frame = harness.emitted.last else {
+    Issue.record("the endpoint did not emit its data reply")
+    return []
+  }
+  return frame
+}
+
+@Test
+func networkEndpointHardICMPErrorAbortsOnlyTheExactlyAttributedConnection() {
+  let harness = EndpointHarness()
+  let output = establishedOutputFrame(harness)
+  let emissionsBeforeError = harness.emitted.count
+  harness.receive(
+    icmpTCPErrorFrame(quoting: output, type: 3, code: 3))
+
+  #expect(harness.endpoint.phase == .listen)
+  #expect(harness.disconnects == 1)
+  #expect(harness.endpoint.hardTCPICMPErrorCount == 1)
+  #expect(harness.endpoint.softTCPICMPErrorCount == 0)
+  #expect(harness.stream.count == 0)
+  #expect(harness.stream.byte(0) == 0)
+  #expect(
+    harness.endpoint.lastTCPICMPError
+      == DebugNetworkICMPErrorEvidence(
+        severity: .hard, type: 3, code: 3,
+        reportingIPv4: endpointIP(10, 0, 2, 1), sequence: 5001,
+        nextHopMTU: 0, at: 0))
+  #expect(harness.emitted.count == emissionsBeforeError + 1)
+  guard let reset = parseEndpointFrame(harness.emitted.last ?? []) else {
+    Issue.record("hard-error abort reset did not parse")
+    return
+  }
+  #expect(reset.tcp.flags & DebugTCPFlag.rst != 0)
+  #expect(reset.tcp.sequence == 5003)
+  #expect(reset.tcp.acknowledgement == 1002)
+}
+
+@Test
+func networkEndpointSoftICMPErrorsAreRecordedWithoutAbortingOutput() {
+  let harness = EndpointHarness()
+  let output = establishedOutputFrame(harness)
+  let emissionsBeforeError = harness.emitted.count
+
+  harness.receive(icmpTCPErrorFrame(quoting: output, type: 11, code: 0), now: 77)
+  #expect(harness.endpoint.phase == .established)
+  #expect(harness.outputInFlight())
+  #expect(harness.disconnects == 0)
+  #expect(harness.emitted.count == emissionsBeforeError)
+  #expect(harness.endpoint.softTCPICMPErrorCount == 1)
+  #expect(harness.endpoint.hardTCPICMPErrorCount == 0)
+  #expect(harness.endpoint.lastTCPICMPError?.severity == .soft)
+  #expect(harness.endpoint.lastTCPICMPError?.type == 11)
+  #expect(harness.endpoint.lastTCPICMPError?.at == 77)
+
+  harness.receive(icmpTCPErrorFrame(quoting: output, type: 3, code: 1))
+  #expect(harness.endpoint.phase == .established)
+  #expect(harness.endpoint.softTCPICMPErrorCount == 2)
+  #expect(harness.endpoint.lastTCPICMPError?.code == 1)
+
+  // The soft hints do not consume or alter the retransmission evidence: the
+  // peer's ordinary acknowledgement still completes exactly the same frame.
+  harness.receive(peerTCPFrame(sequence: 1002, acknowledgement: 5003, flags: DebugTCPFlag.ack))
+  #expect(!harness.outputInFlight())
+  #expect(harness.endpoint.phase == .established)
+}
+
+@Test
+func networkEndpointICMPErrorDemultiplexingRequiresExactInFlightEvidence() {
+  let harness = EndpointHarness()
+  let output = establishedOutputFrame(harness)
+  let emissionsBeforeError = harness.emitted.count
+
+  // The low byte of the quoted TCP sequence number is quote byte 27. A
+  // sequence one position away is not evidence about this exact frame.
+  harness.receive(
+    icmpTCPErrorFrame(quoting: output, type: 3, code: 3) { quote in quote[27] &+= 1 })
+  // Quoted IP identification byte five and total-length byte three are part
+  // of the endpoint's fixed emitted datagram evidence, not incidental noise.
+  harness.receive(
+    icmpTCPErrorFrame(quoting: output, type: 3, code: 3) { quote in
+      quote[5] = 1
+      repairQuotedIPv4Checksum(&quote)
+    })
+  harness.receive(
+    icmpTCPErrorFrame(quoting: output, type: 3, code: 3) { quote in
+      quote[3] &+= 1
+      repairQuotedIPv4Checksum(&quote)
+    })
+  // Type of service, fragment evidence and time-to-live are part of the
+  // fixed emitted IPv4 datagram shape even though they are not TCP
+  // demultiplexing fields in a general network stack.
+  for mutation in [UInt8(1), 6, 8] {
+    harness.receive(
+      icmpTCPErrorFrame(quoting: output, type: 3, code: 3) { quote in
+        quote[Int(mutation)] &+= 1
+        repairQuotedIPv4Checksum(&quote)
+      })
+  }
+  // The TCP port pair is the demultiplexing authority carried by the fixed
+  // eight-byte quote. Byte 21 is the low byte of the source port.
+  harness.receive(
+    icmpTCPErrorFrame(quoting: output, type: 3, code: 3) { quote in quote[21] &+= 1 })
+  // Destination-unreachable codes outside RFC 9293's named hard/soft classes
+  // are validated wire input but have no connection action here.
+  harness.receive(icmpTCPErrorFrame(quoting: output, type: 3, code: 6))
+
+  #expect(harness.endpoint.phase == .established)
+  #expect(harness.outputInFlight())
+  #expect(harness.disconnects == 0)
+  #expect(harness.emitted.count == emissionsBeforeError)
+  #expect(harness.endpoint.softTCPICMPErrorCount == 0)
+  #expect(harness.endpoint.hardTCPICMPErrorCount == 0)
+  #expect(harness.endpoint.lastTCPICMPError == nil)
+
+  // Once the exact frame has been acknowledged there is no retransmission
+  // state for even a perfectly quoted late error to act upon.
+  harness.receive(peerTCPFrame(sequence: 1002, acknowledgement: 5003, flags: DebugTCPFlag.ack))
+  harness.receive(icmpTCPErrorFrame(quoting: output, type: 3, code: 3))
+  #expect(harness.endpoint.phase == .established)
+  #expect(harness.endpoint.hardTCPICMPErrorCount == 0)
+  #expect(harness.endpoint.lastTCPICMPError == nil)
+}
+
+@Test
+func networkEndpointSourceQuenchAndMalformedICMPErrorFormsAreSilent() {
+  let harness = EndpointHarness()
+  let output = establishedOutputFrame(harness)
+  let emissionsBeforeError = harness.emitted.count
+
+  harness.receive(icmpTCPErrorFrame(quoting: output, type: 4, code: 0))
+  harness.receive(icmpTCPErrorFrame(quoting: output, type: 3, code: 3, damageChecksum: true))
+  harness.receive(icmpTCPErrorFrame(quoting: output, type: 3, code: 3, quoteBytes: 27))
+  harness.receive(icmpTCPErrorFrame(quoting: output, type: 3, code: 3, unused0: 1))
+  harness.receive(
+    icmpTCPErrorFrame(quoting: output, type: 3, code: 3) { quote in
+      // Damage the quoted IPv4 header checksum without adjusting it. The
+      // outer ICMP checksum is recomputed after the edit, so only the quote
+      // itself is invalid evidence.
+      quote[10] ^= 1
+    })
+
+  #expect(harness.endpoint.phase == .established)
+  #expect(harness.outputInFlight())
+  #expect(harness.disconnects == 0)
+  #expect(harness.emitted.count == emissionsBeforeError)
+  #expect(harness.endpoint.softTCPICMPErrorCount == 0)
+  #expect(harness.endpoint.hardTCPICMPErrorCount == 0)
+  #expect(harness.endpoint.lastTCPICMPError == nil)
+}
+
+@Test
+func networkEndpointReassemblesAFragmentedICMPErrorBeforeAttributingIt() {
+  let harness = EndpointHarness()
+  let output = establishedOutputFrame(harness)
+  let error = icmpTCPErrorFrame(quoting: output, type: 11, code: 1)
+  let first = ipv4Fragment(of: error, offset: 0, bytes: 16, more: true, identification: 0x3100)
+  let second = ipv4Fragment(of: error, offset: 16, bytes: 20, more: false, identification: 0x3100)
+
+  harness.receive(second, now: 20)
+  #expect(harness.endpoint.softTCPICMPErrorCount == 0)
+  harness.receive(first, now: 21)
+
+  #expect(harness.endpoint.phase == .established)
+  #expect(harness.outputInFlight())
+  #expect(harness.endpoint.softTCPICMPErrorCount == 1)
+  #expect(harness.endpoint.lastTCPICMPError?.type == 11)
+  #expect(harness.endpoint.lastTCPICMPError?.code == 1)
+  #expect(harness.endpoint.lastTCPICMPError?.at == 21)
+}
+
+@Test
+func networkEndpointHardICMPErrorAbortsAHalfOpenHandshakeBeforeConnect() {
+  let harness = EndpointHarness()
+  harness.receive(peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn))
+  #expect(harness.endpoint.phase == .synReceived)
+  guard let synack = harness.emitted.last else {
+    Issue.record("SYN+ACK was not emitted")
+    return
+  }
+  let emissionsBeforeError = harness.emitted.count
+
+  harness.receive(icmpTCPErrorFrame(quoting: synack, type: 3, code: 2))
+
+  #expect(harness.endpoint.phase == .listen)
+  #expect(harness.connects == 0)
+  #expect(harness.disconnects == 0)
+  #expect(harness.endpoint.hardTCPICMPErrorCount == 1)
+  #expect(harness.endpoint.lastTCPICMPError?.sequence == 5000)
+  #expect(harness.emitted.count == emissionsBeforeError + 1)
+  guard let reset = parseEndpointFrame(harness.emitted.last ?? []) else {
+    Issue.record("half-open hard-error reset did not parse")
+    return
+  }
+  #expect(reset.tcp.flags & DebugTCPFlag.rst != 0)
+  #expect(reset.tcp.sequence == 5001)
+}
+
 @Test
 func networkEndpointAnswersICMPv4EchoWithExactDataReturned() {
   let harness = EndpointHarness()
@@ -3387,4 +3651,288 @@ func networkEndpointZeroWindowLivenessDoesNotCollapseRetransmissionBackoff() {
   harness.poll(now: 600)
   #expect(harness.emitted.count == 3)
   #expect(harness.emitted[2] == harness.emitted[1])
+}
+
+/// One large reply whose bytes are position evidence: byte `i` of the reply
+/// carries `i % 251`, so a resegmented byte stream can be verified exactly
+/// across chunk boundaries rather than by length alone.
+private func patternedReply(_ bytes: Int) -> (UInt8) -> [UInt8] {
+  { input in
+    input == 97 ? (0..<bytes).map { UInt8(UInt64($0) % 251) } : []
+  }
+}
+
+private func expectPayload(
+  _ frame: [UInt8], payloadOffset: Int, start: Int, count: Int,
+  _ context: String
+) {
+  guard frame.count >= payloadOffset + count else {
+    Issue.record("\(context): frame too short for its payload evidence")
+    return
+  }
+  for index in 0..<count {
+    if frame[payloadOffset + index] != UInt8(UInt64(start + index) % 251) {
+      Issue.record("\(context): payload byte \(index) does not continue the byte stream")
+      return
+    }
+  }
+}
+
+@Test
+func networkEndpointFragmentationNeededResegmentsInFlightOutputPreservingTheByteStream() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.reply = patternedReply(400)
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001,
+      flags: DebugTCPFlag.psh | DebugTCPFlag.ack, payload: [97]))
+  #expect(harness.outputInFlight())
+  guard let output = harness.emitted.last, let original = parseEndpointFrame(output) else {
+    Issue.record("the endpoint did not emit its large data reply")
+    return
+  }
+  #expect(original.tcp.sequence == 5001)
+  #expect(original.tcp.payloadBytes == 400)
+  let emissionsBeforeError = harness.emitted.count
+
+  // A next-hop MTU of 300 leaves 260 payload bytes under the fixed IPv4 and
+  // TCP headers. The error is certain loss evidence for the quoted frame,
+  // so the resegmented head is emitted immediately without aborting the
+  // connection or waiting for the retransmission timer.
+  harness.receive(
+    icmpTCPErrorFrame(quoting: output, type: 3, code: 4, unused2: 1, unused3: 44), now: 40)
+
+  #expect(harness.endpoint.phase == .established)
+  #expect(harness.disconnects == 0)
+  #expect(harness.endpoint.softTCPICMPErrorCount == 1)
+  #expect(harness.endpoint.hardTCPICMPErrorCount == 0)
+  #expect(harness.endpoint.pathMTUClampCount == 1)
+  #expect(
+    harness.endpoint.lastTCPICMPError
+      == DebugNetworkICMPErrorEvidence(
+        severity: .soft, type: 3, code: 4,
+        reportingIPv4: endpointIP(10, 0, 2, 1), sequence: 5001,
+        nextHopMTU: 300, at: 40))
+  #expect(harness.emitted.count == emissionsBeforeError + 1)
+  guard let headFrame = parseEndpointFrame(harness.emitted.last ?? []) else {
+    Issue.record("the resegmented head did not parse")
+    return
+  }
+  #expect(headFrame.tcp.sequence == 5001)
+  #expect(headFrame.tcp.payloadBytes == 260)
+  #expect(headFrame.tcp.flags & (DebugTCPFlag.psh | DebugTCPFlag.ack) == DebugTCPFlag.psh | DebugTCPFlag.ack)
+  expectPayload(
+    harness.emitted.last ?? [], payloadOffset: headFrame.payloadOffset,
+    start: 0, count: 260, "resegmented head")
+  #expect(harness.outputInFlight())
+
+  // Acknowledging exactly the head completes it; the recovered tail then
+  // drains ahead of any later stream output at the tightened segment size.
+  let emissionsBeforeAck = harness.emitted.count
+  harness.receive(peerTCPFrame(sequence: 1002, acknowledgement: 5261, flags: DebugTCPFlag.ack))
+  #expect(harness.emitted.count == emissionsBeforeAck + 1)
+  guard let tailFrame = parseEndpointFrame(harness.emitted.last ?? []) else {
+    Issue.record("the recovered tail did not parse")
+    return
+  }
+  #expect(tailFrame.tcp.sequence == 5261)
+  #expect(tailFrame.tcp.payloadBytes == 140)
+  expectPayload(
+    harness.emitted.last ?? [], payloadOffset: tailFrame.payloadOffset,
+    start: 260, count: 140, "recovered tail")
+
+  let emissionsBeforeCompletion = harness.emitted.count
+  harness.receive(peerTCPFrame(sequence: 1002, acknowledgement: 5401, flags: DebugTCPFlag.ack))
+  #expect(!harness.outputInFlight())
+  #expect(harness.emitted.count == emissionsBeforeCompletion)
+}
+
+@Test
+func networkEndpointFragmentationNeededObsoleteZeroFormHalvesTheSegment() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.reply = patternedReply(400)
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001,
+      flags: DebugTCPFlag.psh | DebugTCPFlag.ack, payload: [97]))
+  guard let output = harness.emitted.last else {
+    Issue.record("the endpoint did not emit its large data reply")
+    return
+  }
+
+  // RFC 1191's obsolete zero-MTU form names no ceiling; the endpoint halves
+  // its current 536-byte segment instead of inventing a plateau table.
+  harness.receive(icmpTCPErrorFrame(quoting: output, type: 3, code: 4), now: 40)
+
+  #expect(harness.endpoint.pathMTUClampCount == 1)
+  guard let headFrame = parseEndpointFrame(harness.emitted.last ?? []) else {
+    Issue.record("the halved resegmented head did not parse")
+    return
+  }
+  #expect(headFrame.tcp.sequence == 5001)
+  #expect(headFrame.tcp.payloadBytes == 268)
+  expectPayload(
+    harness.emitted.last ?? [], payloadOffset: headFrame.payloadOffset,
+    start: 0, count: 268, "halved head")
+}
+
+@Test
+func networkEndpointPathMTUDiscoveryOnlyTightens() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.reply = patternedReply(400)
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001,
+      flags: DebugTCPFlag.psh | DebugTCPFlag.ack, payload: [97]))
+  guard let output = harness.emitted.last else {
+    Issue.record("the endpoint did not emit its large data reply")
+    return
+  }
+  harness.receive(
+    icmpTCPErrorFrame(quoting: output, type: 3, code: 4, unused2: 1, unused3: 44), now: 40)
+  #expect(harness.endpoint.pathMTUClampCount == 1)
+  guard let head = harness.emitted.last else {
+    Issue.record("the first resegmented head was not emitted")
+    return
+  }
+  let emissionsBeforeLargeQuote = harness.emitted.count
+
+  // A later error quoting a larger MTU is inconsistent with the discovery
+  // already made for this connection: it is recorded evidence but cannot
+  // reopen the clamp or emit another copy of the frame.
+  harness.receive(
+    icmpTCPErrorFrame(quoting: head, type: 3, code: 4, unused2: 3, unused3: 232), now: 41)
+  #expect(harness.endpoint.pathMTUClampCount == 1)
+  #expect(harness.emitted.count == emissionsBeforeLargeQuote)
+  #expect(harness.endpoint.softTCPICMPErrorCount == 2)
+
+  // A smaller quoted MTU tightens again: the 260-byte head is resegmented
+  // once more, and its tail joins the already recovered output in exact
+  // sequence order.
+  harness.receive(
+    icmpTCPErrorFrame(quoting: head, type: 3, code: 4, unused2: 0, unused3: 200), now: 42)
+  #expect(harness.endpoint.pathMTUClampCount == 2)
+  guard let tightened = parseEndpointFrame(harness.emitted.last ?? []) else {
+    Issue.record("the twice-tightened head did not parse")
+    return
+  }
+  #expect(tightened.tcp.sequence == 5001)
+  #expect(tightened.tcp.payloadBytes == 160)
+  expectPayload(
+    harness.emitted.last ?? [], payloadOffset: tightened.payloadOffset,
+    start: 0, count: 160, "twice-tightened head")
+
+  // The drained chunks reassemble the whole original reply in order at the
+  // tightened segment size without regard to the split history: 160 bytes
+  // spanning the head's tail and the start of the originally recovered
+  // bytes, then the final 80.
+  harness.receive(peerTCPFrame(sequence: 1002, acknowledgement: 5161, flags: DebugTCPFlag.ack))
+  guard let second = parseEndpointFrame(harness.emitted.last ?? []) else {
+    Issue.record("the second drained chunk did not parse")
+    return
+  }
+  #expect(second.tcp.sequence == 5161)
+  #expect(second.tcp.payloadBytes == 160)
+  expectPayload(
+    harness.emitted.last ?? [], payloadOffset: second.payloadOffset,
+    start: 160, count: 160, "second drained chunk")
+  harness.receive(peerTCPFrame(sequence: 1002, acknowledgement: 5321, flags: DebugTCPFlag.ack))
+  guard let third = parseEndpointFrame(harness.emitted.last ?? []) else {
+    Issue.record("the third drained chunk did not parse")
+    return
+  }
+  #expect(third.tcp.sequence == 5321)
+  #expect(third.tcp.payloadBytes == 80)
+  expectPayload(
+    harness.emitted.last ?? [], payloadOffset: third.payloadOffset,
+    start: 320, count: 80, "final drained chunk")
+}
+
+@Test
+func networkEndpointResegmentationKeepsTheFinBehindRecoveredOutput() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.reply = patternedReply(100)
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001,
+      flags: DebugTCPFlag.psh | DebugTCPFlag.ack, payload: [97]))
+  guard let output = harness.emitted.last else {
+    Issue.record("the endpoint did not emit its data reply")
+    return
+  }
+  harness.close(now: 0)
+  let emissionsBeforeError = harness.emitted.count
+
+  // A next-hop MTU of 100 leaves 60 payload bytes. Even though close is
+  // pending, the FIN cannot consume sequence while recovered output is
+  // unsent: end of stream belongs after every byte of the byte stream.
+  harness.receive(
+    icmpTCPErrorFrame(quoting: output, type: 3, code: 4, unused2: 0, unused3: 100), now: 40)
+  #expect(harness.emitted.count == emissionsBeforeError + 1)
+  guard let head = parseEndpointFrame(harness.emitted.last ?? []) else {
+    Issue.record("the resegmented head did not parse")
+    return
+  }
+  #expect(head.tcp.payloadBytes == 60)
+  #expect(head.tcp.flags & DebugTCPFlag.fin == 0)
+
+  harness.receive(peerTCPFrame(sequence: 1002, acknowledgement: 5061, flags: DebugTCPFlag.ack))
+  guard let tail = parseEndpointFrame(harness.emitted.last ?? []) else {
+    Issue.record("the recovered tail did not parse")
+    return
+  }
+  #expect(tail.tcp.sequence == 5061)
+  #expect(tail.tcp.payloadBytes == 40)
+  #expect(tail.tcp.flags & DebugTCPFlag.fin == 0)
+  expectPayload(
+    harness.emitted.last ?? [], payloadOffset: tail.payloadOffset,
+    start: 60, count: 40, "pre-close tail")
+  #expect(harness.endpoint.phase == .established)
+
+  harness.receive(peerTCPFrame(sequence: 1002, acknowledgement: 5101, flags: DebugTCPFlag.ack))
+  guard let fin = parseEndpointFrame(harness.emitted.last ?? []) else {
+    Issue.record("the closing FIN did not parse")
+    return
+  }
+  #expect(fin.tcp.flags & DebugTCPFlag.fin != 0)
+  #expect(fin.tcp.sequence == 5101)
+  #expect(fin.tcp.payloadBytes == 0)
+  #expect(harness.endpoint.phase == .lastAck)
+}
+
+@Test
+func networkEndpointFragmentationNeededEvidenceAnchorsTheDeadlineWithoutBackoffReset() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.reply = patternedReply(400)
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001,
+      flags: DebugTCPFlag.psh | DebugTCPFlag.ack, payload: [97]), now: 0)
+  guard let output = harness.emitted.last else {
+    Issue.record("the endpoint did not emit its large data reply")
+    return
+  }
+
+  // One timer expiry doubles the backoff generation before the error
+  // arrives. The error-driven resegmented emission reanchors the deadline
+  // at its own arrival time but must not collapse the exponent: the error
+  // proves loss of the quoted frame, not arrival of the retransmission.
+  harness.poll(now: 200)
+  let emissionsBeforeError = harness.emitted.count
+  harness.receive(
+    icmpTCPErrorFrame(quoting: output, type: 3, code: 4, unused2: 1, unused3: 44), now: 250)
+  #expect(harness.emitted.count == emissionsBeforeError + 1)
+
+  // The doubled 400 ns interval measured from the error-driven emission at
+  // 250 expires at 650, not at the unbacked-off 450 or the pre-error 600.
+  harness.poll(now: 649)
+  #expect(harness.emitted.count == emissionsBeforeError + 1)
+  harness.poll(now: 650)
+  #expect(harness.emitted.count == emissionsBeforeError + 2)
+  #expect(harness.emitted.last == harness.emitted[emissionsBeforeError])
 }

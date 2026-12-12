@@ -528,6 +528,157 @@ final class HostedBlockingGroupOwnerTests: XCTestCase {
     XCTAssertEqual(phaser.phaser.snapshot().arrived, 0)
   }
 
+  /// An unbound scoped phaser arrival answers `.unbound` before touching
+  /// primitive state: no entry validation, no body and no arrival happen for
+  /// a host thread with no live machine binding.
+  func testScopedPhaserArrivalUnboundRunsNothingAndDoesNotMutate() throws {
+    let phaser = try XCTUnwrap(HostedPhaser(partyCapacity: 2))
+    let machine = HostedBlockingMachine()
+    guard case .registered(let registration) = phaser.phaser.register() else {
+      return XCTFail("registration failed")
+    }
+    var bodyRuns = 0
+
+    let result: HostedBlockingScopedPhaserArrivalResult<Int> = phaser
+      .withArrivalCurrentThreadBlocking(registration, context: 1, machine: machine) {
+        bodyRuns += 1
+        return 5
+      }
+    guard case .unbound = consume result else {
+      return XCTFail("unbound scoped phaser arrival was not refused")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertEqual(phaser.phaser.snapshot().registered, 1)
+    XCTAssertEqual(phaser.phaser.snapshot().arrived, 0)
+    XCTAssertEqual(phaser.phaser.snapshot().generation, 0)
+  }
+
+  /// A bound scoped phaser arrival runs its body once and then performs the
+  /// party's exact arrival. The non-final party parks inside the scope and
+  /// is released when the completing scoped arrival of the other party
+  /// forwards the FIFO release batch through the machine.
+  func testScopedPhaserArrivalBoundCompletionReleasesParkedParty() throws {
+    let phaser = try XCTUnwrap(HostedPhaser(partyCapacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    guard case .registered(let first) = phaser.phaser.register(),
+      case .registered(let second) = phaser.phaser.register()
+    else {
+      return XCTFail("registration failed")
+    }
+
+    let waiter = runGroupOwnerAsync { () -> Int in
+      XCTAssertTrue(machine.bindCurrentThread(2))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      let result: HostedBlockingScopedPhaserArrivalResult<Int> = phaser
+        .withArrivalCurrentThreadBlocking(first, context: 21, machine: machine) { 33 }
+      guard case .released(let value) = consume result else {
+        return -1
+      }
+      return value
+    }
+
+    XCTAssertTrue(waitForGroupOwner { machine.isParked(thread: 2) })
+
+    let result: HostedBlockingScopedPhaserArrivalResult<Int> = phaser
+      .withArrivalCurrentThreadBlocking(second, context: 11, machine: machine) { 44 }
+    guard case .released(let value) = consume result else {
+      return XCTFail("completing scoped phaser arrival was not released")
+    }
+    XCTAssertEqual(value, 44)
+    XCTAssertEqual(finishGroupOwner(waiter), 33)
+    XCTAssertEqual(phaser.phaser.snapshot().generation, 1)
+    XCTAssertEqual(phaser.phaser.snapshot().queued, 0)
+  }
+
+  /// A throwing scoped phaser body still performs the party's arrival
+  /// before the error escapes. Here that deferred arrival is the
+  /// generation's final one, so the parked other party is released even
+  /// though the throwing composition produced no result.
+  func testScopedPhaserArrivalBoundThrowingBodyStillArrives() throws {
+    let phaser = try XCTUnwrap(HostedPhaser(partyCapacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    guard case .registered(let first) = phaser.phaser.register(),
+      case .registered(let second) = phaser.phaser.register()
+    else {
+      return XCTFail("registration failed")
+    }
+
+    let waiter = runGroupOwnerAsync { () -> Bool in
+      XCTAssertTrue(machine.bindCurrentThread(2))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      guard case .released = phaser.arriveCurrentThreadBlocking(
+        first, context: 21, machine: machine)
+      else {
+        return false
+      }
+      return true
+    }
+
+    XCTAssertTrue(waitForGroupOwner { machine.isParked(thread: 2) })
+
+    var bodyRuns = 0
+    do {
+      let throwing: HostedBlockingScopedPhaserArrivalResult<Int> =
+        try phaser.withArrivalCurrentThreadBlocking(second, context: 11, machine: machine) {
+          bodyRuns += 1
+          throw GroupOwnerScopedFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped phaser arrival body returned normally")
+    } catch {
+      XCTAssertTrue(error is GroupOwnerScopedFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(finishGroupOwner(waiter), true)
+    XCTAssertEqual(phaser.phaser.snapshot().generation, 1)
+  }
+
+  /// Interrupt-safe hosted scoped phaser arrival retains exact mask/restore
+  /// balance across entry validation and the primitive arrival edge while
+  /// the body executes outside the architecture mask.
+  func testScopedPhaserArrivalBoundInterruptFormBalancesMasks() throws {
+    let phaser = try XCTUnwrap(HostedPhaser(partyCapacity: 1))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+    guard case .registered(let registration) = phaser.phaser.register() else {
+      return XCTFail("registration failed")
+    }
+    var masks = 0
+    var restores = 0
+    var bodyInsideMask = true
+
+    let result: HostedBlockingScopedPhaserArrivalResult<Int> = phaser
+      .withArrivalCurrentThreadBlockingInterrupts(
+        registration, context: 11, machine: machine,
+        mask: {
+          masks += 1
+          return UInt64(masks)
+        },
+        restore: { token in
+          XCTAssertEqual(token, UInt64(masks))
+          restores += 1
+        }
+      ) {
+        bodyInsideMask = masks != restores
+        return 24
+      }
+    guard case .released(let value) = consume result else {
+      return XCTFail("interrupt scoped phaser arrival did not complete")
+    }
+    XCTAssertEqual(value, 24)
+    XCTAssertFalse(bodyInsideMask)
+    XCTAssertEqual(masks, restores)
+    XCTAssertGreaterThanOrEqual(masks, 2)
+    XCTAssertEqual(phaser.phaser.snapshot().generation, 1)
+  }
+
   /// A work-group drain wait through the bound form parks until the exact
   /// zero transition, which releases the waiter through the machine.
   func testWorkGroupBoundDrainWait() throws {

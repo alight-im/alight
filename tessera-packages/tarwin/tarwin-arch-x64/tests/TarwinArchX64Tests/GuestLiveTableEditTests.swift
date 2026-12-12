@@ -30,6 +30,16 @@ private func nptTable(frame: UInt64 = 0x3_0000_0000) -> UInt64 {
   frame | 7
 }
 
+/// Issue one real CPU-local SVM lease through the production pool and keep
+/// its exact number/owner/generation triple as live-edit context evidence.
+private func svmLiveContext(processor: UInt64 = 5) -> X64SVMLiveEditContext {
+  guard var pool = X64SVMASIDPool(count: 128, processor: processor),
+    let assignment = pool.assign(current: 0, currentGeneration: 0, currentOwner: 0),
+    let context = X64SVMLiveEditContext(assignment: assignment)
+  else { preconditionFailure("test ASID pool must issue a first lease") }
+  return context
+}
+
 @Test func x64GuestEntryKindClassifiesBothPresentEncodings() {
   // The structural geometry is shared; only the present encoding differs.
   #expect(x64GuestEntryKind(0, level: 0, format: .ept) == .notPresent)
@@ -154,23 +164,31 @@ private func nptTable(frame: UInt64 = 0x3_0000_0000) -> UInt64 {
 }
 
 @Test func x64GuestLiveEditTargetBindsFormatAndContextEvidence() {
+  let svm = svmLiveContext()
   #expect(X64GuestLiveEditTarget.ept(eptp: eptp).format == .ept)
-  #expect(X64GuestLiveEditTarget.svm(asid: 7).format == .npt)
+  #expect(X64GuestLiveEditTarget.svm(context: svm).format == .npt)
 
   #expect(
     x64GuestLiveEditInvalidation(target: .ept(eptp: eptp), physicalBits: 48)
       == .eptContext(eptp: eptp))
   #expect(
-    x64GuestLiveEditInvalidation(target: .svm(asid: 7), physicalBits: 48)
-      == .svmCurrentASID(asid: 7))
-  // Malformed context evidence is nil, never a fence scoped to the wrong
-  // guest.
+    x64GuestLiveEditInvalidation(target: .svm(context: svm), physicalBits: 48)
+      == .svmCurrentASID(context: svm))
+  // The SVM context is the whole CPU-local lease, not a bare ASID number:
+  // another processor's pool can use the same number for a different guest
+  // in the same generation and is a different invalidation obligation.
+  let sameNumberOtherOwner = svmLiveContext(processor: 6)
+  #expect(sameNumberOtherOwner.asid == svm.asid)
+  #expect(sameNumberOtherOwner != svm)
+  #expect(
+    x64GuestLiveEditInvalidation(target: .svm(context: sameNumberOtherOwner), physicalBits: 48)
+      == .svmCurrentASID(context: sameNumberOtherOwner))
+  // Malformed EPT context evidence is nil, never a fence scoped to the
+  // wrong guest.
   #expect(
     x64GuestLiveEditInvalidation(target: .ept(eptp: eptp | 1 << 6), physicalBits: 48) == nil)
   #expect(
     x64GuestLiveEditInvalidation(target: .ept(eptp: eptp), physicalBits: 31) == nil)
-  #expect(
-    x64GuestLiveEditInvalidation(target: .svm(asid: 0), physicalBits: 48) == nil)
 }
 
 @Test func x64GuestLiveEditSequenceStepsThroughTheArchitecturalOrder() {
@@ -212,18 +230,77 @@ private func nptTable(frame: UInt64 = 0x3_0000_0000) -> UInt64 {
 }
 
 @Test func x64GuestLiveEditSequenceCarriesTheSVMContextExactly() {
+  let svm = svmLiveContext()
   var sequence = X64GuestLiveEditSequence(
     old: nptLeaf(), new: 0, guestPhysical: 0x80_0000, level: 0,
-    target: .svm(asid: 412), physicalBits: 48)
-  #expect(sequence?.invalidation == .svmCurrentASID(asid: 412))
+    target: .svm(context: svm), physicalBits: 48)
+  #expect(sequence?.invalidation == .svmCurrentASID(context: svm))
   #expect(sequence?.nextStep() == .store(0))
-  #expect(sequence?.nextStep() == .invalidate(.svmCurrentASID(asid: 412)))
+  #expect(sequence?.nextStep() == .invalidate(.svmCurrentASID(context: svm)))
   #expect(sequence?.nextStep() == nil)
-  // ASID zero is the host, never a guest context.
+
+  // Migration evidence is distinct even when two CPU pools issue the same
+  // numeric ASID: a flush consumed on one owner's VMRUN cannot retire the
+  // other owner's TLB entries.
+  let migrated = svmLiveContext(processor: 6)
+  var migration = X64GuestLiveEditSequence(
+    old: nptLeaf(), new: 0, guestPhysical: 0x80_0000, level: 0,
+    target: .svm(context: migrated), physicalBits: 48)
+  #expect(migration?.invalidation != sequence?.invalidation)
+  #expect(migration?.nextStep() == .store(0))
+  #expect(migration?.nextStep() == .invalidate(.svmCurrentASID(context: migrated)))
+}
+
+@Test func x64GuestLiveEditInvalidationAdmissionBindsExactExecutionEvidence() {
+  let invalidation = X64GuestLiveEditInvalidation.eptContext(eptp: eptp)
+  let eptCaps = X64EPTInvalidationCapabilities(
+    rawValue: X64EPTInvalidationCapabilities.instructionBit
+      | X64EPTInvalidationCapabilities.singleContextBit)
+  let shootdown = x64GuestLiveEditEPTShootdown(
+    invalidation, capabilities: eptCaps, physicalBits: 48)
+  #expect(shootdown?.invalidation == .context(eptp: eptp))
+  #expect(shootdown?.descriptor?.low == eptp)
+  #expect(shootdown?.descriptor?.high == 0)
+
+  let broadOnly = X64EPTInvalidationCapabilities(
+    rawValue: X64EPTInvalidationCapabilities.instructionBit
+      | X64EPTInvalidationCapabilities.allContextsBit)
   #expect(
-    X64GuestLiveEditSequence(
-      old: nptLeaf(), new: 0, guestPhysical: 0x80_0000, level: 0,
-      target: .svm(asid: 0), physicalBits: 48) == nil)
+    x64GuestLiveEditEPTShootdown(invalidation, capabilities: broadOnly, physicalBits: 48)?
+      .invalidation == .fallbackAllContexts)
+  #expect(
+    x64GuestLiveEditEPTShootdown(
+      invalidation,
+      capabilities: X64EPTInvalidationCapabilities(
+        rawValue: X64EPTInvalidationCapabilities.instructionBit),
+      physicalBits: 48) == nil)
+
+  let svm = svmLiveContext()
+  let svmInvalidation = X64GuestLiveEditInvalidation.svmCurrentASID(context: svm)
+  #expect(
+    x64GuestLiveEditEPTShootdown(svmInvalidation, capabilities: eptCaps, physicalBits: 48) == nil)
+  #expect(
+    x64GuestLiveEditSVMFlush(
+      invalidation,
+      capabilities: X64SVMTLBFlushCapabilities(
+        featuresEDX: X64SVMTLBFlushCapabilities.flushByASIDBit)) == nil)
+
+  let selective = x64GuestLiveEditSVMFlush(
+    svmInvalidation,
+    capabilities: X64SVMTLBFlushCapabilities(
+      featuresEDX: X64SVMTLBFlushCapabilities.flushByASIDBit))
+  #expect(selective?.context == svm)
+  #expect(selective?.flush == .currentASID)
+  #expect(selective?.controlJoining(pending: .none) == .currentASID)
+  #expect(selective?.controlJoining(pending: .allASIDs) == .allASIDs)
+
+  let fallback = x64GuestLiveEditSVMFlush(
+    svmInvalidation, capabilities: X64SVMTLBFlushCapabilities(featuresEDX: 0))
+  #expect(fallback?.flush == .fallbackAllASIDs)
+  #expect(fallback?.controlJoining(pending: .currentASIDNonGlobal) == .allASIDs)
+  // The non-global flush form can never satisfy a guest-physical live edit:
+  // it would leave global-scope NPT translations of the old frame usable.
+  #expect(X64SVMLiveEditFlush(context: svm, flush: .currentASIDNonGlobal) == nil)
 }
 
 @Test func x64GuestLiveEditSequenceRefusesEvidenceOutsideTheWalk() {

@@ -52,9 +52,8 @@ import TarwinArchX64
 
   let closed = pool.assign(current: 0, currentGeneration: 0, currentOwner: 0)
   #expect(closed == .generationInvalidationRequired && pool.generationInvalidationPending)
-  let failed = pool.completeGenerationInvalidation(completed: false)
   let stillClosed = pool.assign(current: 0, currentGeneration: 0, currentOwner: 0)
-  #expect(!failed && stillClosed == .generationInvalidationRequired && pool.generation == 1)
+  #expect(stillClosed == .generationInvalidationRequired && pool.generation == 1)
 
   let allCapabilities = X64VPIDInvalidationCapabilities(
     rawValue: X64VPIDInvalidationCapabilities.instructionBit
@@ -69,6 +68,14 @@ import TarwinArchX64
   #expect(
     allPlan.usesAllContexts && allStep?.invalidation == .allContexts
       && allFinishedStep == nil && allPlan.isFinished)
+  #expect(!allPlan.completionComplete)
+  if let allStep {
+    let failedAllCompletion = allPlan.recordCompletion(allStep, outcome: false)
+    #expect(!failedAllCompletion)
+    let allCompletion = allPlan.recordCompletion(allStep, outcome: true)
+    #expect(allCompletion)
+    #expect(allPlan.completionComplete)
+  }
 
   let singleCapabilities = X64VPIDInvalidationCapabilities(
     rawValue: X64VPIDInvalidationCapabilities.instructionBit
@@ -86,14 +93,61 @@ import TarwinArchX64
       && firstSingle?.invalidation == .context(vpid: 1)
       && secondSingle?.invalidation == .context(vpid: 2)
       && singleFinishedStep == nil && singlePlan.isFinished)
+  guard let firstStep = firstSingle, let secondStep = secondSingle else {
+    Issue.record("single-context generation steps missing")
+    return
+  }
+  // Completion is exact ordered evidence, not an unbound boolean. Out-of-
+  // order or failed steps retire nothing, and producing every step is not
+  // itself completion. A pinned record that has not completed is likewise
+  // no evidence even when it names the correct first step.
+  #expect(!singlePlan.completionComplete)
+  let firstRecord = X64VPIDShootdownRecord(firstStep)
+  let pendingRecordCompletion = singlePlan.recordCompletion(record: firstRecord)
+  #expect(!pendingRecordCompletion)
+  let outOfOrderCompletion = singlePlan.recordCompletion(secondStep, outcome: true)
+  #expect(!outOfOrderCompletion)
+  let failedFirstCompletion = singlePlan.recordCompletion(firstStep, outcome: false)
+  #expect(!failedFirstCompletion)
+  #expect(!singlePlan.completionComplete)
+  let firstCompletion = singlePlan.recordCompletion(firstStep, outcome: true)
+  #expect(firstCompletion)
+  #expect(!singlePlan.completionComplete)
+  let incompletePoolCompletion = pool.completeGenerationInvalidation(plan: singlePlan)
+  #expect(!incompletePoolCompletion)
+  let secondCompletion = singlePlan.recordCompletion(secondStep, outcome: true)
+  #expect(secondCompletion)
+  #expect(singlePlan.completionComplete)
 
   let noCoveringCapabilities = X64VPIDInvalidationCapabilities(
     rawValue: X64VPIDInvalidationCapabilities.instructionBit
       | X64VPIDInvalidationCapabilities.singleContextRetainingGlobalsBit)
   #expect(pool.pendingInvalidationPlan(capabilities: noCoveringCapabilities, la57: false) == nil)
 
-  let completed = pool.completeGenerationInvalidation(completed: true)
-  #expect(completed && !pool.completeGenerationInvalidation(completed: true) && pool.generation == 2)
+  // A complete plan of another CPU pool covers that CPU's TLB, not this one.
+  guard var foreignPool = X64VPIDPool(limit: 3, processor: 1),
+    case .assigned = foreignPool.assign(current: 0, currentGeneration: 0, currentOwner: 0),
+    case .assigned = foreignPool.assign(current: 0, currentGeneration: 0, currentOwner: 0),
+    foreignPool.assign(current: 0, currentGeneration: 0, currentOwner: 0)
+      == .generationInvalidationRequired,
+    var foreignPlan = foreignPool.pendingInvalidationPlan(
+      capabilities: singleCapabilities, la57: false),
+    let foreignFirst = foreignPlan.nextStep(),
+    let foreignSecond = foreignPlan.nextStep()
+  else {
+    Issue.record("foreign vpid generation plan refused")
+    return
+  }
+  let foreignFirstCompletion = foreignPlan.recordCompletion(foreignFirst, outcome: true)
+  let foreignSecondCompletion = foreignPlan.recordCompletion(foreignSecond, outcome: true)
+  #expect(foreignFirstCompletion && foreignSecondCompletion && foreignPlan.completionComplete)
+  let foreignPoolCompletion = pool.completeGenerationInvalidation(plan: foreignPlan)
+  #expect(!foreignPoolCompletion)
+  #expect(pool.generationInvalidationPending)
+
+  let completed = pool.completeGenerationInvalidation(plan: singlePlan)
+  let repeatedCompletion = pool.completeGenerationInvalidation(plan: singlePlan)
+  #expect(completed && !repeatedCompletion && pool.generation == 2)
   guard case .assigned(let renewed) = pool.assign(current: 0, currentGeneration: 0, currentOwner: 0)
   else {
     Issue.record("post-wrap vpid lease refused")
@@ -178,7 +232,34 @@ import TarwinArchX64
   }
   #expect(reused.control == .allASIDs)
 
-  #expect(pool.flushConsumed() && !pool.flushConsumed() && !pool.allASIDsFlushPending)
+  // A token of another CPU-local pool has the same architectural byte but is
+  // not retirement evidence for this pool. Producing it through the pending
+  // control path also proves the evidence cannot be fabricated apart from a
+  // serialized lease.
+  guard var foreignPool = X64SVMASIDPool(count: 2, processor: 1),
+    foreignPool.assign(current: 0, currentGeneration: 0, currentOwner: 0) != nil,
+    let foreignWrapped = foreignPool.assign(current: 0, currentGeneration: 0, currentOwner: 0),
+    var foreignPending = X64SVMPendingTLBControl(assignment: foreignWrapped),
+    let foreignEntry = foreignPending.arm()
+  else {
+    Issue.record("foreign generation-wrap control setup refused")
+    return
+  }
+  let foreignFlushConsumed = pool.flushConsumed(entry: foreignEntry)
+  #expect(!foreignFlushConsumed)
+  #expect(pool.allASIDsFlushPending)
+
+  guard var pending = X64SVMPendingTLBControl(assignment: reused),
+    let entry = pending.arm()
+  else {
+    Issue.record("pending generation-wrap control refused")
+    return
+  }
+  #expect(entry.lease.owner == pool.owner && entry.lease.generation == pool.generation)
+  let consumed = pool.flushConsumed(entry: entry)
+  #expect(consumed)
+  let consumedAgain = pool.flushConsumed(entry: entry)
+  #expect(!consumedAgain && !pool.allASIDsFlushPending)
   guard let clean = pool.assign(
     current: wrapped.asid, currentGeneration: wrapped.generation, currentOwner: wrapped.owner)
   else {

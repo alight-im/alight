@@ -211,6 +211,40 @@ public enum BlockingScopedPhaserRegistrationBatchResult<R: ~Copyable>: ~Copyable
   case invalid
 }
 
+/// Result of a scoped dynamic-phase arrival section. The body is the phase
+/// work of one registered party; except for upfront refusal it runs exactly
+/// once before the arrival edge. On normal return the body value is paired
+/// with the exact blocking-arrival evidence. `.released` means the
+/// generation completed and every required scheduler release was forwarded.
+/// `.timeout` and `.cancelled` mean the exact arrival was retracted after
+/// the body, so the body result exists but the party no longer counts toward
+/// the generation. `.alreadyArrived` means this registration had already
+/// committed to the generation: the duplicate was never counted, while the
+/// original committed arrival still counts exactly once. `.full` is
+/// defensive corruption evidence for the same impossible-storage case as
+/// the primitive adapter. `.invalidRegistration` means the capability was
+/// live at the section's entry validation but stale at the arrival edge,
+/// so retirement interleaved between the two; the body result is carried
+/// because the work already happened. `.invalid` is upfront refusal — a
+/// zero thread identifier or a registration already dead at entry — and
+/// runs no body. Retirement is terminal and serials never regress, so a
+/// registration dead at entry can never constitute a party again; that is
+/// why entry validation is exact refusal rather than a statistical sample.
+///
+/// This is completion assistance rather than registration admission: the
+/// section neither admits nor retires the registration, and a throwing body
+/// still arrives and resolves its wait before the error escapes so a failed
+/// participant cannot silently strand the generation's other parties.
+public enum BlockingScopedPhaserArrivalResult<R: ~Copyable>: ~Copyable {
+  case released(R)
+  case timeout(R)
+  case cancelled(R)
+  case alreadyArrived(R)
+  case full(R)
+  case invalidRegistration(R)
+  case invalid
+}
+
 /// Fixed-storage phase barrier with dynamic registration.
 ///
 /// `KernelBarrier` expresses a rendezvous whose party count never changes.
@@ -1049,6 +1083,130 @@ public struct KernelPhaser: ~Copyable {
       return .serialExhausted
     case .invalid:
       preconditionFailure("validated phaser registration batch storage became invalid")
+    }
+  }
+
+  /// Run `body` as the phase work represented by one registered party and
+  /// arrive through the ordinary blocking adapter before returning,
+  /// including when the body throws. A zero thread identifier or a
+  /// registration already dead at entry is refused before the body runs:
+  /// neither can ever constitute a party of the generation, and registration
+  /// death is terminal because retirement never reverses and serials never
+  /// regress. Entry validation is one exact generation-gate edge; it does
+  /// not sample statistics and it does not close the race against a
+  /// retirement that lands after it, because no validation can.
+  ///
+  /// Otherwise the body runs outside every primitive gate, after which the
+  /// scope arrives, parks as needed and resolves timeout or cancellation
+  /// exactly as `arriveBlocking` does. Normal return pairs the body value
+  /// with the exact arrival evidence. Timeout or cancellation therefore
+  /// still carries that value: the work happened, but its arrival was
+  /// retracted and does not count toward the generation. `.invalidRegistration`
+  /// likewise carries the value: entry validation proved the capability
+  /// live, so invalid evidence at the arrival edge means retirement won the
+  /// interleaving race. `.alreadyArrived` means the generation already held
+  /// this registration's one committed contribution; the duplicate was not
+  /// counted and the body result is exact evidence of redundant work, never
+  /// of double accounting. On throwing return the same arrival and
+  /// resolution happen before the error escapes, so participant failure
+  /// cannot silently leave the generation's other parties waiting for an
+  /// arrival the composition had already represented as complete.
+  @_semantics("tarwin.context.any")
+  public borrowing func withArrivalBlocking<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    _ registration: PhaserRegistration,
+    thread: UInt64,
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedPhaserArrivalResult<R> {
+    guard thread != 0 else { return .invalid }
+    gate.lock(pause: pause)
+    let live = validRegistration(registration)
+    gate.unlock()
+    guard live else { return .invalid }
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = arriveBlocking(
+          registration, thread: thread, context: context, pause: pause,
+          deadline: deadline, machine: &machine)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    switch arriveBlocking(
+      registration, thread: thread, context: context, pause: pause,
+      deadline: deadline, machine: &machine)
+    {
+    case .released:
+      return .released(value)
+    case .timeout:
+      return .timeout(value)
+    case .cancelled:
+      return .cancelled(value)
+    case .alreadyArrived:
+      return .alreadyArrived(value)
+    case .full:
+      return .full(value)
+    case .invalid:
+      return .invalidRegistration(value)
+    }
+  }
+
+  /// Interrupt-safe form of `withArrivalBlocking`. Entry validation,
+  /// primitive admission, generation completion and timeout/cancellation
+  /// retraction use the exact mask/restore pairs of the underlying interrupt
+  /// forms. The caller body and the host scheduler park are never
+  /// architecture-masked.
+  @_semantics("tarwin.context.any")
+  public borrowing func withArrivalBlockingInterrupts<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    _ registration: PhaserRegistration,
+    thread: UInt64,
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedPhaserArrivalResult<R> {
+    guard thread != 0 else { return .invalid }
+    let validationTicket = gate.lockInterrupts(mask: mask, pause: pause)
+    let live = validRegistration(registration)
+    gate.unlockInterrupts(validationTicket, restore: restore)
+    guard live else { return .invalid }
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = arriveBlockingInterrupts(
+          registration, thread: thread, context: context, pause: pause,
+          deadline: deadline, machine: &machine,
+          mask: mask, restore: restore)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    switch arriveBlockingInterrupts(
+      registration, thread: thread, context: context, pause: pause,
+      deadline: deadline, machine: &machine,
+      mask: mask, restore: restore)
+    {
+    case .released:
+      return .released(value)
+    case .timeout:
+      return .timeout(value)
+    case .cancelled:
+      return .cancelled(value)
+    case .alreadyArrived:
+      return .alreadyArrived(value)
+    case .full:
+      return .full(value)
+    case .invalid:
+      return .invalidRegistration(value)
     }
   }
 }

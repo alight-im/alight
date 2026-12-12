@@ -1090,6 +1090,53 @@ import Testing
     #expect(!neutral(mitigation: 1, mitigationSupport: 0))
   }
 
+  /// Microcode side-channel disable bits are old-kernel security policy:
+  /// SRBDS, RTM development-mode, fill-buffer-clear and GDS controls must all be clear,
+  /// while the GDS lock and unrelated option bits are not exact-zero residue.
+  /// Without any enumerated control surface the sample must be zero padding.
+  @Test func x64MicrocodeMitigationControlNeutralStateIsExact() {
+    func neutral(control: UInt64 = 0, support: UInt64 = 15) -> Bool {
+      SoftRebootTrampolineEntryControl.x64MicrocodeMitigationControlNeutral(
+        control: control, support: support)
+    }
+    #expect(neutral())
+    #expect(neutral(control: 1 << 5))
+    #expect(neutral(control: 1 << 8))
+    #expect(neutral(control: (1 << 5) | (1 << 8) | (UInt64(1) << 32)))
+    for residue in [UInt64(1), 1 << 1, 1 << 3, 1 << 4, 0x1b, UInt64(1) | (1 << 5)] {
+      #expect(!neutral(control: residue))
+    }
+    // Unenumerated bit positions are outside the ownership proof.
+    #expect(neutral(control: 1, support: 6))
+    #expect(neutral(control: 1 << 3, support: 3))
+    #expect(neutral(control: 1 << 4, support: 3))
+    #expect(neutral(control: 1 << 1, support: 13))
+    #expect(!neutral(control: 0, support: 16))
+    #expect(neutral(control: 0, support: 0))
+    #expect(!neutral(control: 1, support: 0))
+    #expect(!neutral(control: 1 << 5, support: 0))
+  }
+
+  /// IA32_PQR_ASSOC is the logical processor's live RMID/CLOS ownership and
+  /// only exact zero is the architectural default association.
+  @Test func x64ResourceControlAssociationNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.x64ResourceControlAssociationNeutral(association: 0))
+    for residue in [UInt64(1), 1 << 9, UInt64(1) << 32, UInt64.max] {
+      #expect(!SoftRebootTrampolineEntryControl.x64ResourceControlAssociationNeutral(
+        association: residue))
+    }
+  }
+
+  /// IA32_QM_EVTSEL is the live resource-monitoring query cursor and only
+  /// exact zero is the architectural reset event/RMID selection.
+  @Test func x64ResourceMonitorSelectionNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.x64ResourceMonitorSelectionNeutral(selection: 0))
+    for residue in [UInt64(1), 1 << 7, UInt64(1) << 32, UInt64.max] {
+      #expect(!SoftRebootTrampolineEntryControl.x64ResourceMonitorSelectionNeutral(
+        selection: residue))
+    }
+  }
+
   /// ENQCMD's PASID is live process-address-space identity and only zero is
   /// the unowned initial component state.
   @Test func x64PASIDStateNeutralStateIsExact() {
@@ -1214,6 +1261,18 @@ import Testing
     }
   }
 
+  /// HWP feedback is the RWC0 notification handshake for replaced-kernel
+  /// hints, not durable hardware-fault evidence. Only exact zero is the
+  /// reset handoff; every feedback or reserved bit is non-neutral residue.
+  @Test func x64HardwarePStateFeedbackNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.x64HardwarePStateFeedbackNeutral(status: 0))
+    for residue in [UInt64(1), UInt64(1) << 2, UInt64(1) << 3,
+      UInt64(1) << 4, UInt64(1) << 5, UInt64(1) << 32, UInt64.max]
+    {
+      #expect(!SoftRebootTrampolineEntryControl.x64HardwarePStateFeedbackNeutral(status: residue))
+    }
+  }
+
   /// Energy/performance bias is live power policy even when it is dormant
   /// behind HWP on a newer machine. Only exact zero is the architectural
   /// handoff; nonzero padding can never be residue-neutral either.
@@ -1233,6 +1292,75 @@ import Testing
       #expect(
         !SoftRebootTrampolineEntryControl.x64ClockModulationControlNeutral(modulation: residue))
     }
+  }
+
+  /// CPUID enumeration control decides whether every later feature leaf is
+  /// machine evidence at all. The mixed IA32_MISC_ENABLE word is not exact-zero
+  /// state: firmware and power bits may remain nonzero, while LIMIT_CPUID and
+  /// XD_DISABLE must both be clear. Zero padding on a non-Intel vendor is neutral.
+  @Test func x64CPUIDEnumerationControlNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.x64CPUIDEnumerationControlNeutral(miscEnable: 0))
+    let featureVisibilityControls = (UInt64(1) << 22) | (UInt64(1) << 34)
+    for firmwareOrPowerState in [UInt64(1), UInt64(1) << 0, UInt64(1) << 12,
+      UInt64(1) << 16, UInt64(1) << 20, UInt64(1) << 32,
+      UInt64.max & ~featureVisibilityControls]
+    {
+      #expect(
+        SoftRebootTrampolineEntryControl.x64CPUIDEnumerationControlNeutral(
+          miscEnable: firmwareOrPowerState))
+    }
+    for residue in [UInt64(1) << 22, UInt64(1) << 34,
+      (UInt64(1) << 22) | 1, (UInt64(1) << 34) | (UInt64(1) << 16),
+      featureVisibilityControls, UInt64.max]
+    {
+      #expect(
+        !SoftRebootTrampolineEntryControl.x64CPUIDEnumerationControlNeutral(
+          miscEnable: residue))
+    }
+  }
+
+  /// Bus-lock violation controls are execution policy in a mixed
+  /// model-specific register. Unsupported surfaces are exact zero padding;
+  /// unrelated implementation bits are not exact-zero state, while every
+  /// enumerated split/UC disable control itself must be clear.
+  @Test func x64BusLockControlNeutralStateIsExact() {
+    for support in [(UInt64(0), UInt64(0)), (1, 0), (0, 1), (1, 1)] {
+      #expect(
+        SoftRebootTrampolineEntryControl.x64BusLockControlNeutral(
+          memoryControl: 0, splitLockSupport: support.0, ucLockSupport: support.1))
+    }
+    for padding in [UInt64(1) << 28, UInt64(1) << 29, UInt64(1), UInt64.max] {
+      #expect(
+        !SoftRebootTrampolineEntryControl.x64BusLockControlNeutral(
+          memoryControl: padding, splitLockSupport: 0, ucLockSupport: 0))
+    }
+    for unrelated in [UInt64(1), UInt64(1) << 27, UInt64(1) << 31, UInt64(1) << 63] {
+      #expect(
+        SoftRebootTrampolineEntryControl.x64BusLockControlNeutral(
+          memoryControl: unrelated, splitLockSupport: 1, ucLockSupport: 1))
+    }
+    for residue in [UInt64(1) << 29, (UInt64(1) << 29) | 1] {
+      #expect(
+        !SoftRebootTrampolineEntryControl.x64BusLockControlNeutral(
+          memoryControl: residue, splitLockSupport: 1, ucLockSupport: 0))
+      #expect(
+        !SoftRebootTrampolineEntryControl.x64BusLockControlNeutral(
+          memoryControl: residue, splitLockSupport: 1, ucLockSupport: 1))
+    }
+    for residue in [UInt64(1) << 28, (UInt64(1) << 28) | (UInt64(1) << 63)] {
+      #expect(
+        !SoftRebootTrampolineEntryControl.x64BusLockControlNeutral(
+          memoryControl: residue, splitLockSupport: 0, ucLockSupport: 1))
+      #expect(
+        !SoftRebootTrampolineEntryControl.x64BusLockControlNeutral(
+          memoryControl: residue, splitLockSupport: 1, ucLockSupport: 1))
+    }
+    #expect(
+      SoftRebootTrampolineEntryControl.x64BusLockControlNeutral(
+        memoryControl: UInt64(1) << 28, splitLockSupport: 1, ucLockSupport: 0))
+    #expect(
+      SoftRebootTrampolineEntryControl.x64BusLockControlNeutral(
+        memoryControl: UInt64(1) << 29, splitLockSupport: 0, ucLockSupport: 1))
   }
 
   /// Thermal interrupt generation enables are live interrupt ownership.

@@ -20,7 +20,7 @@ public func armSystemExit(
     switch readGPR(0) {
     case 0x8400_0008:
       return powerExit(.shutdown)
-    case 0x8400_0009, 0x8400_0012:
+    case 0x8400_0009, 0x8400_0012, 0xc400_0012:
       return powerExit(.reset)
     default:
       return hypercall
@@ -73,7 +73,10 @@ public func rvSystemExit(
     if extensionID == 0x5352_5354 {
       let function = readGPR(16)
       guard function == 0 else { return hypercall }
-      switch readGPR(10) {
+      // The reset type is architectural uint32 input. Its upper register
+      // half is calling-convention padding, never part of the lifecycle
+      // decision, exactly as the firmware answering the call interprets it.
+      switch readGPR(10) & 0xffff_ffff {
       case 0: return powerExit(.shutdown)
       case 1, 2: return powerExit(.reset)
       default: return hypercall

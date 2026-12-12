@@ -5,13 +5,15 @@ import Testing
 private typealias L = X64GuestSystemStateLayout
 
 private func admissionCapabilities(
-  physicalBits: UInt8 = 44
+  physicalBits: UInt8 = 44, offerLA57: Bool = true,
+  extendedStateComponents: UInt64 = 0xe7
 ) -> X64GuestSystemCapabilities {
   // Bit twelve is LA57: offerable machine evidence. Whether a machine
   // implements the mode is exactly the cross-state fact admission binds.
   guard let capabilities = X64GuestSystemCapabilities(
-    guestPhysicalBits: physicalBits, cr4Allowed: 0x36_04f0 | 1 << 12,
-    extendedStateComponents: 0xe7, rdtscp: true)
+    guestPhysicalBits: physicalBits,
+    cr4Allowed: 0x36_04f0 | (offerLA57 ? 1 << 12 : 0),
+    extendedStateComponents: extendedStateComponents, rdtscp: true)
   else { fatalError("test capabilities must be well formed") }
   return capabilities
 }
@@ -22,17 +24,19 @@ private func admissionSystem(
 ) throws -> X64GuestSystemState {
   var words = X64GuestSystemState().words
   words[L.cr0] = UInt64(1) << 31 | 0x6000_0011
-  words[L.cr4] = capabilities.cr4Allowed | 1 << 5 | (la57 ? 1 << 12 : 0)
+  words[L.cr4] = UInt64(1) << 5 | (la57 ? UInt64(1) << 12 : 0)
   words[L.efer] = 1 | 1 << 8 | 1 << 10 | 1 << 11
   words[L.segmentBase] = 0 | UInt64(0x9b | 1 << 9) << 16 | 0xffff << 32
   return try #require(X64GuestSystemState(words: words, capabilities: capabilities))
 }
 
-private func admissionTarget(la57: Bool, physical: UInt8 = 46) -> X64TargetFeatures {
+private func admissionTarget(
+  la57: Bool, physical: UInt8 = 46, linear: UInt8 = 57, avx512: Bool = true
+) -> X64TargetFeatures {
   var snapshot = [UInt64](repeating: 0, count: 40)
   snapshot[0] = 13
   snapshot[4] = 0x80000008
-  snapshot[36] = UInt64(physical) | UInt64(57) << 8
+  snapshot[36] = UInt64(physical) | UInt64(linear) << 8
   let required = [
     (10, [0, 1, 5, 9, 12, 13, 19, 20, 21, 22, 23, 24, 25, 26, 28, 29, 30]),
     (11, [4, 5, 9, 16]),
@@ -43,6 +47,10 @@ private func admissionTarget(la57: Bool, physical: UInt8 = 46) -> X64TargetFeatu
     for bit in bits { snapshot[row] |= UInt64(1) << UInt64(bit) }
   }
   if la57 { snapshot[14] |= UInt64(1) << 16 }
+  if avx512 {
+    snapshot[13] |= UInt64(1) << 16  // AVX-512F
+    snapshot[24] |= 0xe0  // opmask, ZMM_Hi256 and Hi16_ZMM XSAVE components
+  }
   return snapshot.withUnsafeBufferPointer { X64TargetFeatures($0)! }
 }
 
@@ -70,17 +78,25 @@ private func svmEvidence(asidCount: UInt32 = 16) -> X64HypervisorEvidence {
     svmASIDCount: asidCount)
 }
 
-private func vmxMachine(la57: Bool = true) -> X64ProcessorSetFeatures {
+private func vmxMachine(
+  la57: Bool = true, linear: UInt8 = 57, avx512: Bool = true
+) -> X64ProcessorSetFeatures {
   var machine = X64ProcessorSetFeatures()
   machine.insert(
-    X64CPUFeatureEvidence(target: admissionTarget(la57: la57), hypervisor: vmxEvidence()))
+    X64CPUFeatureEvidence(
+      target: admissionTarget(la57: la57, linear: linear, avx512: avx512),
+      hypervisor: vmxEvidence()))
   return machine
 }
 
-private func svmMachine(la57: Bool = true) -> X64ProcessorSetFeatures {
+private func svmMachine(
+  la57: Bool = true, linear: UInt8 = 57, avx512: Bool = true
+) -> X64ProcessorSetFeatures {
   var machine = X64ProcessorSetFeatures()
   machine.insert(
-    X64CPUFeatureEvidence(target: admissionTarget(la57: la57), hypervisor: svmEvidence()))
+    X64CPUFeatureEvidence(
+      target: admissionTarget(la57: la57, linear: linear, avx512: avx512),
+      hypervisor: svmEvidence()))
   return machine
 }
 
@@ -117,6 +133,31 @@ private let admissionEPTP = admissionRoot | 0x1e
       machine: vmxMachine(), systemCapabilities: capabilities,
       pool: pool))
   #expect(admission.eptp == admissionEPTP && admission.lease == lease)
+}
+
+@Test func guestRunAdmissionRejectsOfferedZMMStateOutsideMachineEvidence() throws {
+  let capabilities = admissionCapabilities()
+  let system = try admissionSystem(capabilities: capabilities)
+  let (vpidPool, vpidLease) = admissionPool()
+  #expect(
+    X64VMXGuestRunAdmission(
+      system: system, eptp: admissionEPTP, lease: vpidLease,
+      machine: vmxMachine(avx512: false), systemCapabilities: capabilities,
+      pool: vpidPool) == nil)
+  let narrowCapabilities = admissionCapabilities(extendedStateComponents: 7)
+  #expect(
+    X64VMXGuestRunAdmission(
+      system: try admissionSystem(capabilities: narrowCapabilities),
+      eptp: admissionEPTP, lease: vpidLease,
+      machine: vmxMachine(avx512: false), systemCapabilities: narrowCapabilities,
+      pool: vpidPool) != nil)
+
+  let (asidPool, asidLease) = admissionASIDPool()
+  #expect(
+    X64SVMGuestRunAdmission(
+      system: system, nestedPagingRoot: admissionRoot, lease: asidLease,
+      machine: svmMachine(avx512: false), systemCapabilities: capabilities,
+      pool: asidPool) == nil)
 }
 
 @Test func vmxGuestRunAdmissionRejectsNonVMXMachineAndBadRoots() throws {
@@ -190,6 +231,61 @@ private let admissionEPTP = admissionRoot | 0x1e
     X64VMXGuestRunAdmission(
       system: la57System, eptp: admissionEPTP, lease: lease,
       machine: vmxMachine(la57: false), systemCapabilities: capabilities, pool: pool) == nil)
+  // LA57 instruction evidence without the machine-wide 57-bit linear width
+  // is not execution evidence for the five-level regime either.
+  #expect(
+    X64VMXGuestRunAdmission(
+      system: la57System, eptp: admissionEPTP, lease: lease,
+      machine: vmxMachine(la57: true, linear: 48), systemCapabilities: capabilities,
+      pool: pool) == nil)
+  // Offering LA57 is itself machine-binding evidence even when the stopped
+  // image does not currently set the bit: a later image validated under that
+  // contract could select the missing regime after migration.
+  let inactiveSystem = try admissionSystem(capabilities: capabilities)
+  #expect(
+    X64VMXGuestRunAdmission(
+      system: inactiveSystem, eptp: admissionEPTP, lease: lease,
+      machine: vmxMachine(la57: false, linear: 48), systemCapabilities: capabilities,
+      pool: pool) == nil)
+  let fourLevelCapabilities = admissionCapabilities(offerLA57: false)
+  let fourLevelSystem = try admissionSystem(capabilities: fourLevelCapabilities)
+  #expect(
+    X64VMXGuestRunAdmission(
+      system: fourLevelSystem, eptp: admissionEPTP, lease: lease,
+      machine: vmxMachine(la57: false, linear: 48),
+      systemCapabilities: fourLevelCapabilities, pool: pool) != nil)
+}
+
+@Test func svmGuestRunAdmissionRejectsFiveLevelStateOnAFourLevelMachine() throws {
+  let capabilities = admissionCapabilities()
+  let system = try admissionSystem(capabilities: capabilities, la57: true)
+  let (pool, lease) = admissionASIDPool()
+  #expect(
+    X64SVMGuestRunAdmission(
+      system: system, nestedPagingRoot: admissionRoot, lease: lease,
+      machine: svmMachine(la57: true), systemCapabilities: capabilities, pool: pool) != nil)
+  #expect(
+    X64SVMGuestRunAdmission(
+      system: system, nestedPagingRoot: admissionRoot, lease: lease,
+      machine: svmMachine(la57: false), systemCapabilities: capabilities, pool: pool) == nil)
+  #expect(
+    X64SVMGuestRunAdmission(
+      system: system, nestedPagingRoot: admissionRoot, lease: lease,
+      machine: svmMachine(la57: true, linear: 48), systemCapabilities: capabilities,
+      pool: pool) == nil)
+  let inactiveSystem = try admissionSystem(capabilities: capabilities)
+  #expect(
+    X64SVMGuestRunAdmission(
+      system: inactiveSystem, nestedPagingRoot: admissionRoot, lease: lease,
+      machine: svmMachine(la57: false, linear: 48), systemCapabilities: capabilities,
+      pool: pool) == nil)
+  let fourLevelCapabilities = admissionCapabilities(offerLA57: false)
+  #expect(
+    X64SVMGuestRunAdmission(
+      system: try admissionSystem(capabilities: fourLevelCapabilities),
+      nestedPagingRoot: admissionRoot, lease: lease,
+      machine: svmMachine(la57: false, linear: 48),
+      systemCapabilities: fourLevelCapabilities, pool: pool) != nil)
 }
 
 @Test func svmGuestRunAdmissionBindsRootLeaseAndSystemImage() throws {

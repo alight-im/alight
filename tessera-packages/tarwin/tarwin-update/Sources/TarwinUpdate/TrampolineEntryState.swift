@@ -1227,6 +1227,81 @@ public enum SoftRebootTrampolineEntryControl {
         ? monitorMitigation == 0 : monitorMitigation == 0)
   }
 
+  /// x64: whether inherited microcode side-channel mitigation control is
+  /// neutral.
+  ///
+  /// `control` is the complete `IA32_MCU_OPT_CTRL` sample at the entered
+  /// kernel's first instruction when at least one of the SRBDS, RTM
+  /// development-mode, fill-buffer clear or gather-data sampling controls is
+  /// enumerated, and exact zero padding when none exists. `support` is those
+  /// four enumeration results compressed in ascending order: bit zero is
+  /// SRBDS control support, bit one RTM development-mode control support,
+  /// bit two fill-buffer clear control support and bit three gather-data
+  /// sampling control support. CPUID.07H:EDX bit 9 enumerates the SRBDS
+  /// control directly. The RTM result is the exact conjunction of
+  /// `IA32_ARCH_CAPABILITIES` bit 7 (the TSX-control MSR), bit 8 absent
+  /// (TAA susceptibility) and that leaf-seven SRBDS control; the two direct
+  /// architectural-capability mitigation controls are bits 18 and 25. Only an
+  /// enumerated control bit
+  /// is ownership evidence in the mixed microcode register: control bit zero
+  /// disables the SRBDS mitigation, bit one re-enables vulnerable TSX
+  /// development mode, bit three disables VERW's fill-buffer clear and bit
+  /// four disables the gather-data sampling mitigation. While any of them is
+  /// set, the replacement machine still runs with side-channel policy
+  /// published by the kernel being replaced. Clear is the fail-closed handoff
+  /// in which the enumerated hardware mitigation is active; the entered
+  /// kernel may relax it only after its own processor admission and
+  /// speculation composition have run. The gather-data lock bit, unenumerated
+  /// bit positions and unrelated microcode options are machine or platform
+  /// state and remain outside this predicate. A locked implementation which
+  /// cannot clear an enabled control bit therefore fails this proof rather
+  /// than laundering the old kernel's policy into the next machine.
+  public static func x64MicrocodeMitigationControlNeutral(
+    control: UInt64, support: UInt64
+  ) -> Bool {
+    guard support < 16 else { return false }
+    var controlledBits: UInt64 = 0
+    if support & 1 != 0 { controlledBits |= 1 }
+    if support & 2 != 0 { controlledBits |= 1 << 1 }
+    if support & 4 != 0 { controlledBits |= 1 << 3 }
+    if support & 8 != 0 { controlledBits |= 1 << 4 }
+    return support == 0 ? control == 0 : control & controlledBits == 0
+  }
+
+  /// x64: whether inherited resource-control association is neutral.
+  ///
+  /// `association` is the complete `IA32_PQR_ASSOC` sample at the entered
+  /// kernel's first instruction when either CPUID.07H:EBX bit 12 enumerates
+  /// resource monitoring or bit 15 enumerates resource allocation, and exact
+  /// zero padding when neither architectural surface exists. The register is
+  /// the live association of this logical processor with a monitoring RMID
+  /// and an allocation class of service. Any nonzero value is therefore the
+  /// kernel being replaced still deciding how the replacement machine's first
+  /// memory traffic is accounted and which cache or memory-bandwidth class it
+  /// uses. Exact zero is the architectural reset handoff: the reserved
+  /// default RMID and class, with no reserved-bit residue. Counter contents
+  /// and resource capacity-mask banks are platform evidence and memory/cache
+  /// policy composition rather than this per-logical-processor association;
+  /// they remain outside this exact-zero predicate.
+  public static func x64ResourceControlAssociationNeutral(association: UInt64) -> Bool {
+    association == 0
+  }
+
+  /// x64: whether inherited resource-monitoring event selection is neutral.
+  ///
+  /// `selection` is the complete `IA32_QM_EVTSEL` sample at the entered
+  /// kernel's first instruction when CPUID.07H:EBX bit 12 enumerates resource
+  /// monitoring, and exact zero padding when that surface does not exist.
+  /// The register is the live query cursor pairing an event identifier with
+  /// an RMID for every later `IA32_QM_CTR` read. A nonzero residue would make
+  /// the entered kernel's first counter read answer a monitoring question
+  /// selected by the kernel being replaced. Exact zero is the architectural
+  /// reset selection. The counter value itself is platform evidence rather
+  /// than query composition and is outside this exact-zero predicate.
+  public static func x64ResourceMonitorSelectionNeutral(selection: UInt64) -> Bool {
+    selection == 0
+  }
+
   /// x64: whether inherited ENQCMD process-address-space identity is neutral.
   ///
   /// `pasid` is the `IA32_PASID` sample at the entered kernel's first
@@ -1304,9 +1379,9 @@ public enum SoftRebootTrampolineEntryControl {
   /// maximum performance 0xff, autonomous desired performance zero and the
   /// balanced energy/performance preference 0x80. Anything else is a stopped
   /// kernel's local performance, quality-of-service or energy policy. The
-  /// write-once HWP activation and fast-write mode, package request,
-  /// notification and status surfaces are distinct machine composition and
-  /// are deliberately outside this per-thread component predicate.
+  /// write-once HWP activation and fast-write mode, package request and
+  /// notification surfaces are distinct machine composition and are
+  /// deliberately outside this per-thread component predicate.
   public static func x64HardwarePStateRequestNeutral(
     request: UInt64, hardwarePStateSupport: UInt64
   ) -> Bool {
@@ -1323,8 +1398,8 @@ public enum SoftRebootTrampolineEntryControl {
   /// notification enables must always be zero. This is deliberately narrower
   /// than power ownership as a whole: package-control polarity is the
   /// separate `x64HardwarePStateControlNeutral` surface, while
-  /// `IA32_PM_ENABLE`, fast-write enable and RWC0 feedback status remain
-  /// architectural machine state rather than claims made by this predicate.
+  /// `IA32_PM_ENABLE` and the fast-write enable remain write-once machine
+  /// state rather than claims made by this predicate.
   public static func x64HardwarePStateMachineControlNeutral(
     packageRequest: UInt64, packageRequestSupport: UInt64, interruptEnable: UInt64
   ) -> Bool {
@@ -1351,6 +1426,22 @@ public enum SoftRebootTrampolineEntryControl {
   /// no software access can have changed the control.
   public static func x64HardwarePStateControlNeutral(control: UInt64) -> Bool {
     control == 0
+  }
+
+  /// x64: whether inherited hardware-P-state feedback is neutral.
+  ///
+  /// `status` is the complete `IA32_HWP_STATUS` sample at the entered
+  /// kernel's first instruction where CPUID leaf six enumerates the HWP base
+  /// registers, and exact zero padding where they do not exist. Its
+  /// guaranteed/highest-performance-change, minimum-excursion and PECI
+  /// entry/exit bits are the RWC0 software notification handshake for hints
+  /// published before the handoff, not durable evidence of a hardware fault;
+  /// IA32_THERM_STATUS retains the underlying thermal and electrical machine
+  /// evidence. A survivor can also suppress or reshape later notification
+  /// edges after the entered kernel publishes its own requests. Zero is the
+  /// reset handoff for every feedback and reserved bit.
+  public static func x64HardwarePStateFeedbackNeutral(status: UInt64) -> Bool {
+    status == 0
   }
 
   /// x64: whether inherited energy/performance-bias control is neutral.
@@ -1382,6 +1473,53 @@ public enum SoftRebootTrampolineEntryControl {
   /// rather than this ownership control.
   public static func x64ClockModulationControlNeutral(modulation: UInt64) -> Bool {
     modulation == 0
+  }
+
+  /// x64: whether inherited CPUID enumeration control is neutral.
+  ///
+  /// `miscEnable` is the complete `IA32_MISC_ENABLE` sample at the entered
+  /// kernel's first instruction on GenuineIntel, and zero padding on a vendor
+  /// without that architectural MSR contract. Only bit 22, LIMIT_CPUID, and
+  /// bit 34, XD_DISABLE, are ownership evidence in the mixed architectural
+  /// register: the other bits carry firmware and power composition outside
+  /// this predicate. While LIMIT_CPUID is set, leaf-zero and leaf-input
+  /// answers no longer enumerate the machine the trampoline and the entered
+  /// kernel must prove. While XD_DISABLE is set, extended-leaf answers hide
+  /// the no-execute capability whose protection contract x64 Tarwin requires.
+  /// A machine admitted for the old Tarwin kernel necessarily had both bits
+  /// clear, because otherwise its own CPUID admission could not have observed
+  /// the mandatory feature leaves or enabled execute protection; clear is
+  /// therefore both the boot-equivalent handoff and the only acceptable
+  /// value. All other bits are ignored here rather than rewritten or demanded
+  /// to be zero.
+  public static func x64CPUIDEnumerationControlNeutral(miscEnable: UInt64) -> Bool {
+    let featureVisibilityControls = (UInt64(1) << 22) | (UInt64(1) << 34)
+    return miscEnable & featureVisibilityControls == 0
+  }
+
+  /// x64: whether inherited bus-lock violation control is neutral.
+  ///
+  /// `memoryControl` is the complete `MSR_MEMORY_CTRL` sample at the entered
+  /// kernel's first instruction when at least one architectural bus-lock
+  /// violation control exists, and exact zero padding when neither does.
+  /// `splitLockSupport` is nonzero exactly where split-lock disable is
+  /// enumerated through `IA32_CORE_CAPABILITIES` bit 5; `ucLockSupport` is
+  /// nonzero exactly where UC-lock disable is enumerated either through
+  /// `IA32_CORE_CAPABILITIES` bit 4 or architectural CPUID leaf 7 subleaf 2.
+  /// Only the supported control bits are ownership evidence in the mixed
+  /// model-specific register: unrelated implementation bits remain outside
+  /// this predicate. Both supported controls must be clear. While either is
+  /// set, locked accesses of the replacement machine still fault under the
+  /// replaced kernel's bus-lock policy before the entered kernel has published
+  /// its own execution composition; zero in each control is the reset handoff.
+  public static func x64BusLockControlNeutral(
+    memoryControl: UInt64, splitLockSupport: UInt64, ucLockSupport: UInt64
+  ) -> Bool {
+    if splitLockSupport == 0 && ucLockSupport == 0 { return memoryControl == 0 }
+    var controls: UInt64 = 0
+    if splitLockSupport != 0 { controls |= 1 << 29 }
+    if ucLockSupport != 0 { controls |= 1 << 28 }
+    return memoryControl & controls == 0
   }
 
   /// x64: whether inherited thermal interrupt generation control is neutral.

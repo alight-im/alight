@@ -18,7 +18,8 @@
 /// MOVSLDUP/MOVSHDUP/MOVDDUP
 /// duplicating loads, the packed PMOVSX/PMOVZX widening loads and unmasked
 /// EVEX VPMOV narrowing stores, the VEX/EVEX scalar and tiled broadcast
-/// loads, plus
+/// loads, the VEX and unmasked EVEX 128/256-bit lane insertion loads and
+/// extraction stores of the VINSERTF/I and VEXTRACTF/I families, plus
 /// the contiguous non-temporal
 /// MOVNTPS/MOVNTPD/MOVNTDQ stores and MOVNTDQA loads) are
 /// single memory effects of width 1, 2, 4, 8, 16, 32 or 64 bytes whose
@@ -60,10 +61,12 @@ public struct X64MMIOAccess {
 
   /// True when `register` names a vector register rather than a GPR.
   public let vector: Bool
-  /// The vector register whose lanes a VEX/EVEX half-load merges around its
-  /// eight-byte memory lane. It is in the same `x64MMIOVectorRegisterBase`
-  /// namespace as `register`; scalar accesses, vector accesses without a
-  /// merge operand and legacy half-loads use `x64MMIONoTargetRegister`.
+  /// The vector register whose lanes a VEX/EVEX merge-form load combines
+  /// with its memory bytes: a half-load's other XMM lane, or every lane of
+  /// a lane insertion outside the inserted lane group. It is in the same
+  /// `x64MMIOVectorRegisterBase` namespace as `register`; scalar accesses,
+  /// vector accesses without a merge operand and legacy half-loads use
+  /// `x64MMIONoTargetRegister`.
   public let vectorMergeRegister: UInt64
 
   private let outputWidth: UInt64
@@ -86,7 +89,12 @@ public struct X64MMIOAccess {
   /// through 22 the same six input/output width pairs zero-extending.
   /// Shapes 23 through 28 are the same width pairs as truncating packed
   /// narrowing stores, 29 through 34 with signed saturation and 35 through
-  /// 40 with unsigned saturation.
+  /// 40 with unsigned saturation. Shapes 41 through 44 insert one contiguous
+  /// 128-bit memory image at lane pair zero through three of the merge
+  /// result; shapes 45 through 48 extract lane pair zero through three into
+  /// the two contiguous memory lanes of a store. Shapes 49 and 50 insert a
+  /// contiguous 256-bit image into the low or high ZMM half, and shapes 51
+  /// and 52 extract one such half into four contiguous memory lanes.
   private let vectorShape: UInt8
   /// True for a VEX or EVEX encoding, whose load zeroes every lane to the
   /// machine's maximum vector length rather than only the XMM lanes.
@@ -168,8 +176,9 @@ public struct X64MMIOAccess {
     /// in the prefix-selected map directly rather than after a 0x0f escape
     /// byte.
     var vexExtended: UInt8? = nil
-    /// The VEX/EVEX opcode map: 1 is the plain 0x0f map and 2 is the
-    /// three-byte 0x0f 38 map. A two-byte VEX prefix implies map 1.
+    /// The VEX/EVEX opcode map: 1 is the plain 0x0f map, 2 the three-byte
+    /// 0x0f 38 map and 3 the immediate-form 0x0f 3a map. A two-byte VEX
+    /// prefix implies map 1.
     var vexMap: UInt8 = 0
     var evex = false
     /// EVEX.L'L: 0 is 128 bits, 1 is 256 and 2 is 512. Value 3 is reserved
@@ -239,10 +248,11 @@ public struct X64MMIOAccess {
         opcode = 0x0f
         haveOpcode = true
       case 0xc4 where longMode && !vex && !evex:
-        // Three-byte VEX. The plain vector moves are in the 0x0f map and
-        // MOVNTDQA is the one plain contiguous move in the 0x0f 38 map.
+        // Three-byte VEX. The plain vector moves are in the 0x0f map,
+        // broadcasts and MOVNTDQA are contiguous moves in the 0x0f 38 map,
+        // and the lane insertions/extractions are in the 0x0f 3a map.
         guard let first = nextByte(), let second = nextByte() else { return nil }
-        guard first & 0x1c == 0, first & 3 == 1 || first & 3 == 2
+        guard first & 0x1c == 0, first & 3 >= 1 && first & 3 <= 3
         else { return nil }
         vvvvField = (second >> 3) & 0xf
         vex = true
@@ -265,10 +275,11 @@ public struct X64MMIOAccess {
         guard let p0 = nextByte(), let p1 = nextByte(), let p2 = nextByte() else { return nil }
         // EVEX carries a three-bit opcode map in P0's low bits; bit three
         // remains reserved zero. Maps one and two hold the AVX/AVX-512 moves
-        // below; map five holds the scalar FP16 move. Other maps either have
-        // no contiguous move this contract represents or are reserved.
+        // below, map three the unmasked lane insertions/extractions and map
+        // five the scalar FP16 move. Other maps either have no contiguous
+        // move this contract represents or are reserved.
         let map = p0 & 7
-        guard p0 & 0x08 == 0, map == 1 || map == 2 || map == 5,
+        guard p0 & 0x08 == 0, map == 1 || map == 2 || map == 3 || map == 5,
           p1 & 4 != 0, p2 & 0x97 == 0
         else { return nil }
         vvvvField = (p1 >> 3) & 0xf
@@ -319,6 +330,13 @@ public struct X64MMIOAccess {
     var vector = false
     var vectorShape: UInt8 = 0
     var vectorMergeRegister = x64MMIONoTargetRegister
+    /// True for the VEX and unmasked EVEX map-three lane insertion and
+    /// extraction encodings, whose trailing immediate byte is architectural
+    /// lane evidence rather than a scalar store datum.
+    var vectorLaneImmediate = false
+    /// The architectural lane-index bits of that immediate. All higher bits
+    /// are ignored by these insertion/extraction forms.
+    var vectorLaneImmediateMask: UInt8 = 1
 
     // The prefix class of a vector opcode: for a VEX encoding its pp field,
     // for a legacy encoding the most recent prefix byte, zero when there is none.
@@ -445,15 +463,19 @@ public struct X64MMIOAccess {
         extended = byte
       }
       // vvvv is architectural source-register evidence only for the
-      // VEX/EVEX MOVLPS/MOVHPS and MOVLPD/MOVHPD memory loads. Every other
-      // represented memory move has no vector source operand and therefore
+      // VEX/EVEX MOVLPS/MOVHPS and MOVLPD/MOVHPD memory loads and the
+      // lane-insertion loads. Every other represented memory move has no
+      // vector source operand and therefore
       // requires both the four ones in vvvv and EVEX.v' set. In particular
       // a non-one field never makes an arithmetic vector instruction into
       // a plain move, and v' must not silently select a high source lane in
       // a reserved form.
       let mergingHalfLoad = prefixed && vexMap == 1
         && (extended == 0x12 || extended == 0x16) && (classNone || class66)
-      if prefixed && !mergingHalfLoad {
+      let mergingInsertLoad = vexMap == 3
+        && (extended == 0x18 || extended == 0x38 || extended == 0x1a || extended == 0x3a)
+        && class66
+      if prefixed && !mergingHalfLoad && !mergingInsertLoad {
         guard vvvvField == 0xf, !evex || evexVPrimeOne else { return nil }
       }
       if prefixed, vexMap != 1 {
@@ -467,7 +489,10 @@ public struct X64MMIOAccess {
             || extended == 0x5b || extended == 0x78 || extended == 0x79 || narrowingMove)
         let map5Scalar = evex && vexMap == 5
           && (extended == 0x10 || extended == 0x11 || extended == 0x6e || extended == 0x7e)
-        guard map2Move || map5Scalar else { return nil }
+        let map3LaneMove = vexMap == 3
+          && (extended == 0x18 || extended == 0x19 || extended == 0x38 || extended == 0x39
+            || extended == 0x1a || extended == 0x1b || extended == 0x3a || extended == 0x3b)
+        guard map2Move || map5Scalar || map3LaneMove else { return nil }
       }
 
       /// Apply one PMOVSX/PMOVZX opcode after its exact map has been
@@ -514,16 +539,52 @@ public struct X64MMIOAccess {
         return true
       }
 
+      /// Apply one map-three lane insertion or extraction. The lane
+      /// immediate itself is consumed only after ModRM addressing bytes,
+      /// but direction, prefix class, vector length and W evidence are all
+      /// opcode facts known here.
+      func laneMove(_ moveOpcode: UInt8) -> Bool {
+        let extraction = moveOpcode == 0x19 || moveOpcode == 0x39
+          || moveOpcode == 0x1b || moveOpcode == 0x3b
+        let wide = moveOpcode == 0x1a || moveOpcode == 0x1b
+          || moveOpcode == 0x3a || moveOpcode == 0x3b
+        // VEX requires its W0 spelling and 256-bit length for the 128-bit
+        // forms. EVEX accepts either W spelling because the single/double
+        // element forms move the same bits. It defines no 128-bit destination
+        // lane-insertion form: LL one is a YMM lane pair and LL two any of a
+        // ZMM's four. The 256-bit forms are EVEX.512-only and use one lane
+        // bit to select a ZMM half. Masked EVEX forms remain sparse and never
+        // reach this decoder through the EVEX prefix admission above.
+        let laneLength = wide ? evexLL == 2 : (vex ? vexL : evexLL != 0)
+        guard extraction ? writeFault : readFault, vex != evex, class66, laneLength,
+          evex || !vexW, !wide || evex
+        else { return false }
+        vectorMove(wide ? 32 : 16, shape: extraction ? (wide ? 51 : 45) : (wide ? 49 : 41))
+        outputWidth = evex ? UInt64(16) << UInt64(evexLL) : 32
+        vectorLaneImmediate = true
+        vectorLaneImmediateMask = wide || !evex || evexLL != 2 ? 1 : 3
+        if !extraction {
+          vectorMergeRegister = x64MMIOVectorRegisterBase + UInt64(15 - vvvvField)
+            + (evex && !evexVPrimeOne ? 16 : 0)
+        }
+        return true
+      }
+
       switch extended {
       case 0x38:
-        // Three-byte map 0x38. MOVBE is its plain scalar memory move: F0
-        // loads memory into the register byte-reversed and F1 stores the
-        // register byte-reversed. The 0x66 prefix remains the operand-size
-        // override for MOVBE, while F2 names CRC32 instead, so a mandatory
-        // repeat class is never collapsed into a byte-reversed move. There
-        // are no VEX or EVEX MOVBE encodings in this decoder's maps.
-        guard let third = nextByte(), !vex, !evex else { return nil }
-        switch third {
+        if vexMap == 3 {
+          // VINSERTI128 is opcode 0x38 of the prefix-selected map-three
+          // encoding, not the escape byte of legacy three-byte map 0x38.
+          guard laneMove(extended) else { return nil }
+        } else {
+          // Three-byte map 0x38. MOVBE is its plain scalar memory move: F0
+          // loads memory into the register byte-reversed and F1 stores the
+          // register byte-reversed. The 0x66 prefix remains the operand-size
+          // override for MOVBE, while F2 names CRC32 instead, so a mandatory
+          // repeat class is never collapsed into a byte-reversed move. There
+          // are no VEX or EVEX MOVBE encodings in this decoder's maps.
+          guard let third = nextByte(), !vex, !evex else { return nil }
+          switch third {
         case 0x20, 0x21, 0x22, 0x23, 0x24, 0x25,
           0x30, 0x31, 0x32, 0x33, 0x34, 0x35:
           guard wideningVectorMove(third) else { return nil }
@@ -558,6 +619,7 @@ public struct X64MMIOAccess {
           outputWidth = accessWidth
         default:
           return nil
+          }
         }
       case 0xb6, 0xbe, 0xb7, 0xbf:
         guard readFault, !vex, !evex else { return nil }
@@ -720,40 +782,56 @@ public struct X64MMIOAccess {
           guard extended >= 0x20, prefixed, vexMap == 2, wideningVectorMove(extended)
           else { return nil }
         }
+      case 0x39, 0x3a, 0x3b:
+        // The integer extraction opcode and the two 256-bit integer lane
+        // opcodes belong to the map-three lane-move rectangle whose integer
+        // 128-bit insertion opcode is handled at 0x38 above.
+        guard vexMap == 3, laneMove(extended) else { return nil }
       case 0x78, 0x79, 0x58, 0x59, 0x5a, 0x5b, 0x18, 0x19, 0x1a, 0x1b:
-        // Broadcast loads in the 0x0f 38 map. Their architectural input is
-        // one small contiguous element or tile and every destination lane is
-        // a repetition of those exact bytes, so a lane-tile broadcast is one
-        // serviceable device read even though the register image widens it.
-        // VEX forms are W0 where the architecture encodes a W bit at all;
-        // EVEX uses W1 only for the qword forms. At opcode 0x59 its W0
-        // form is VBROADCASTI32X2 and at 0x19 VBROADCASTF32X2; those W
-        // alternatives differ in element interpretation but are the same
-        // eight-byte lane replication, as are the two interpretations of
-        // 0x1a/0x5a and 0x1b/0x5b.
-        guard readFault, prefixed, vexMap == 2, class66 else { return nil }
-        let imageWidth: UInt64 = evex ? UInt64(16) << UInt64(evexLL) : (vexL ? 32 : 16)
-        switch extended {
-        case 0x78, 0x79:
-          guard !vexW else { return nil }
-          vectorMove(extended == 0x78 ? 1 : 2, shape: extended == 0x78 ? 7 : 8)
-        case 0x58, 0x18:
-          guard !vexW else { return nil }
-          vectorMove(4, shape: 9)
-        case 0x59:
-          guard evex || !vexW else { return nil }
-          vectorMove(8, shape: 10)
-        case 0x19:
-          guard imageWidth >= 32, evex || !vexW else { return nil }
-          vectorMove(8, shape: 10)
-        case 0x1a, 0x5a:
-          guard imageWidth >= 32, evex || !vexW else { return nil }
-          vectorMove(16, shape: 10)
-        default:
-          guard evex, imageWidth == 64 else { return nil }
-          vectorMove(32, shape: 10)
+        if vexMap == 3 {
+          // The floating-point lane opcodes share these numeric bytes with
+          // broadcast rows of map two. In map three they instead move one
+          // exact contiguous 128- or 256-bit lane group. The immediate's low
+          // lane-index bits are architectural evidence; these forms ignore
+          // its upper bits rather than giving them a second lane meaning.
+          guard extended == 0x18 || extended == 0x19 || extended == 0x1a
+            || extended == 0x1b, laneMove(extended)
+          else { return nil }
+        } else {
+          // Broadcast loads in the 0x0f 38 map. Their architectural input is
+          // one small contiguous element or tile and every destination lane is
+          // a repetition of those exact bytes, so a lane-tile broadcast is one
+          // serviceable device read even though the register image widens it.
+          // VEX forms are W0 where the architecture encodes a W bit at all;
+          // EVEX uses W1 only for the qword forms. At opcode 0x59 its W0
+          // form is VBROADCASTI32X2 and at 0x19 VBROADCASTF32X2; those W
+          // alternatives differ in element interpretation but are the same
+          // eight-byte lane replication, as are the two interpretations of
+          // 0x1a/0x5a and 0x1b/0x5b.
+          guard readFault, prefixed, vexMap == 2, class66 else { return nil }
+          let imageWidth: UInt64 = evex ? UInt64(16) << UInt64(evexLL) : (vexL ? 32 : 16)
+          switch extended {
+          case 0x78, 0x79:
+            guard !vexW else { return nil }
+            vectorMove(extended == 0x78 ? 1 : 2, shape: extended == 0x78 ? 7 : 8)
+          case 0x58, 0x18:
+            guard !vexW else { return nil }
+            vectorMove(4, shape: 9)
+          case 0x59:
+            guard evex || !vexW else { return nil }
+            vectorMove(8, shape: 10)
+          case 0x19:
+            guard imageWidth >= 32, evex || !vexW else { return nil }
+            vectorMove(8, shape: 10)
+          case 0x1a, 0x5a:
+            guard imageWidth >= 32, evex || !vexW else { return nil }
+            vectorMove(16, shape: 10)
+          default:
+            guard evex, imageWidth == 64 else { return nil }
+            vectorMove(32, shape: 10)
+          }
+          outputWidth = imageWidth
         }
-        outputWidth = imageWidth
       case 0x12, 0x16:
         if extended == 0x12, vexMap == 2 {
           // In map two opcode 0x12 is the unsigned-saturating VPMOVUSQB
@@ -840,6 +918,11 @@ public struct X64MMIOAccess {
       guard consumeModRMDisplacement(modrm) else { return nil }
     } else {
       guard skipBytes(consumesMoffs ? Int(addressWidth / 8) : 0) else { return nil }
+    }
+
+    if vectorLaneImmediate {
+      guard let lane = nextByte() else { return nil }
+      vectorShape += lane & vectorLaneImmediateMask
     }
 
     if opcode == 0xc6 || opcode == 0xc7 {
@@ -970,6 +1053,39 @@ public struct X64MMIOAccess {
     lane readLane: (UInt64) -> UInt64, writeLane: (UInt64, UInt64) -> Void
   ) {
     guard vector, !write, vectorShape != 0 else { return }
+    if vectorShape == 49 || vectorShape == 50 {
+      // EVEX 256-bit lane insertion. The four contiguous input lanes replace
+      // the selected ZMM half; the other half is exactly the merge source.
+      let insertionBase = UInt64(vectorShape - 49) * 4
+      for laneIndex in 0..<UInt64(8) {
+        if laneIndex >= insertionBase && laneIndex < insertionBase + 4 {
+          writeLane(laneIndex, readLane(laneIndex - insertionBase))
+        } else {
+          writeLane(laneIndex, readMergeLane(laneIndex))
+        }
+      }
+      return
+    }
+    if vectorShape >= 41 && vectorShape <= 44 {
+      // VINSERTF/I lane insertion. The two contiguous input lanes replace
+      // the selected lane pair of the first source; the other lanes of the
+      // architectural destination width are the merge register's, and every
+      // lane above that width is the VEX/EVEX architectural zero write.
+      let insertionBase = UInt64(vectorShape - 41) * 2
+      let active = outputWidth / 8
+      for laneIndex in 0..<UInt64(8) {
+        let value: UInt64
+        if laneIndex >= insertionBase && laneIndex < insertionBase + 2 {
+          value = readLane(laneIndex - insertionBase)
+        } else if laneIndex < active {
+          value = readMergeLane(laneIndex)
+        } else {
+          value = 0
+        }
+        writeLane(laneIndex, value)
+      }
+      return
+    }
     if vectorShape == 2 || vectorShape == 3 {
       let memoryLane = UInt64(vectorShape - 2)
       guard vectorMergeRegister != x64MMIONoTargetRegister else {
@@ -1147,6 +1263,23 @@ public struct X64MMIOAccess {
     lane readLane: (UInt64) -> UInt64, writeLane: (UInt64, UInt64) -> Void
   ) {
     guard vector, write, vectorShape != 0 else { return }
+    if vectorShape == 51 || vectorShape == 52 {
+      // EVEX 256-bit lane extraction publishes the selected ZMM half as four
+      // contiguous little-endian memory lanes.
+      let extractionBase = UInt64(vectorShape - 51) * 4
+      for laneIndex in 0..<UInt64(4) {
+        writeLane(laneIndex, readLane(extractionBase + laneIndex))
+      }
+      return
+    }
+    if vectorShape >= 45 && vectorShape <= 48 {
+      // VEXTRACTF/I publishes exactly the selected 128-bit lane pair as two
+      // contiguous little-endian memory lanes.
+      let extractionBase = UInt64(vectorShape - 45) * 2
+      writeLane(0, readLane(extractionBase))
+      writeLane(1, readLane(extractionBase + 1))
+      return
+    }
     if vectorShape == 2 || vectorShape == 3 {
       writeLane(0, readLane(UInt64(vectorShape - 2)))
       return

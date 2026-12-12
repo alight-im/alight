@@ -1352,6 +1352,280 @@ final class DynamicPhaserTests: XCTestCase {
         generation: 1, registered: 0, arrived: 0, queued: 0, capacity: 2))
   }
 
+  /// A scoped arrival runs its body once outside every gate and then
+  /// performs exactly one ordinary blocking arrival. When that arrival is
+  /// the final one of the generation, the exact FIFO release batch is
+  /// forwarded to the scheduler machine before the scoped result pairs the
+  /// body value with release evidence.
+  func testScopedArrivalCompletesGenerationAndForwardsReleases() throws {
+    let fixture = try XCTUnwrap(PhaserFixture(partyCapacity: 3, waiterCapacity: 2))
+    guard let first = fixture.registerParty(), let second = fixture.registerParty(),
+      let third = fixture.registerParty()
+    else { return XCTFail("registrations were not admitted") }
+    guard case .queued = fixture.phaser.arrive(first, thread: 1, context: 101),
+      case .queued = fixture.phaser.arrive(second, thread: 2, context: 102)
+    else { return XCTFail("initial arrivals did not queue") }
+    var machine = PhaserMachine()
+    var bodyRuns = 0
+
+    let result: BlockingScopedPhaserArrivalResult<Int> =
+      fixture.phaser.withArrivalBlocking(
+        third, thread: 3, context: 103, machine: &machine
+      ) {
+        bodyRuns += 1
+        XCTAssertEqual(
+          fixture.phaser.snapshot(),
+          KernelPhaserSnapshot(
+            generation: 0, registered: 3, arrived: 2, queued: 2, capacity: 3))
+        return 41
+      }
+    guard case .released(let value) = consume result else {
+      return XCTFail("completing scoped arrival was not released")
+    }
+    XCTAssertEqual(value, 41)
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(machine.wakes.map(\.thread), [1, 2])
+    XCTAssertEqual(machine.wakes.map(\.context), [101, 102])
+    XCTAssertTrue(machine.waitParks.isEmpty)
+    XCTAssertEqual(
+      fixture.phaser.snapshot(),
+      KernelPhaserSnapshot(generation: 1, registered: 3, arrived: 0, queued: 0, capacity: 3))
+  }
+
+  /// Timeout of a scoped arrival retracts the exact committed arrival after
+  /// the body has already run, so the body value survives paired with
+  /// retraction evidence. The retraction also clears the duplicate-arrival
+  /// mark of the still-live registration, allowing an explicit retry of the
+  /// same generation.
+  func testScopedArrivalTimeoutCarriesResultAndRetracts() throws {
+    let fixture = try XCTUnwrap(PhaserFixture(partyCapacity: 2, waiterCapacity: 1))
+    guard let first = fixture.registerParty(), fixture.registerParty() != nil else {
+      return XCTFail("registrations were not admitted")
+    }
+    var machine = PhaserMachine()
+    machine.waitEnds = [.timeout]
+    var bodyRuns = 0
+
+    let result: BlockingScopedPhaserArrivalResult<Int> =
+      fixture.phaser.withArrivalBlocking(
+        first, thread: 1, context: 101, deadline: 44, machine: &machine
+      ) {
+        bodyRuns += 1
+        return 7
+      }
+    guard case .timeout(let value) = consume result else {
+      return XCTFail("timed-out scoped arrival did not carry its result")
+    }
+    XCTAssertEqual(value, 7)
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(machine.events, ["park"])
+    XCTAssertEqual(
+      fixture.phaser.snapshot(),
+      KernelPhaserSnapshot(generation: 0, registered: 2, arrived: 0, queued: 0, capacity: 2))
+
+    // The retraction cleared the duplicate mark: the same registration can
+    // commit a fresh arrival in the same generation.
+    guard case .queued = fixture.phaser.arrive(first, thread: 1, context: 101) else {
+      return XCTFail("retracted scoped arrival could not be retried")
+    }
+    XCTAssertEqual(
+      fixture.phaser.snapshot(),
+      KernelPhaserSnapshot(generation: 0, registered: 2, arrived: 1, queued: 1, capacity: 2))
+  }
+
+  /// Upfront refusal is exact: a zero thread identifier or a registration
+  /// already dead at entry can never constitute a party of the generation,
+  /// so the body never runs and no state changes.
+  func testScopedArrivalInvalidRunsNoBodyAndDoesNotMutate() throws {
+    let fixture = try XCTUnwrap(PhaserFixture(partyCapacity: 2, waiterCapacity: 1))
+    guard let first = fixture.registerParty() else {
+      return XCTFail("registration was not admitted")
+    }
+    var machine = PhaserMachine()
+    var bodyRuns = 0
+
+    let zeroThread: BlockingScopedPhaserArrivalResult<Int> =
+      fixture.phaser.withArrivalBlocking(
+        first, thread: 0, context: 100, machine: &machine
+      ) {
+        bodyRuns += 1
+        return 1
+      }
+    guard case .invalid = consume zeroThread else {
+      return XCTFail("zero-thread scoped arrival was not refused upfront")
+    }
+
+    XCTAssertEqual(fixture.phaser.deregister(first), .completed(generation: 0, releases: 0))
+    let dead: BlockingScopedPhaserArrivalResult<Int> =
+      fixture.phaser.withArrivalBlocking(
+        first, thread: 1, context: 101, machine: &machine
+      ) {
+        bodyRuns += 1
+        return 2
+      }
+    guard case .invalid = consume dead else {
+      return XCTFail("dead-registration scoped arrival was not refused upfront")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertTrue(machine.events.isEmpty)
+    XCTAssertEqual(
+      fixture.phaser.snapshot(),
+      KernelPhaserSnapshot(generation: 1, registered: 0, arrived: 0, queued: 0, capacity: 2))
+  }
+
+  /// A throwing body still performs exactly one arrival before the error
+  /// escapes. When that deferred arrival is the generation's final one, the
+  /// release batch reaches the machine even though no scoped result exists:
+  /// participant failure cannot strand the remaining parties.
+  func testScopedArrivalThrowingBodyStillArrives() throws {
+    let fixture = try XCTUnwrap(PhaserFixture(partyCapacity: 2, waiterCapacity: 1))
+    guard let first = fixture.registerParty(), let second = fixture.registerParty() else {
+      return XCTFail("registrations were not admitted")
+    }
+    guard case .queued = fixture.phaser.arrive(first, thread: 1, context: 101) else {
+      return XCTFail("initial arrival did not queue")
+    }
+    var machine = PhaserMachine()
+    var bodyRuns = 0
+
+    do {
+      let throwing: BlockingScopedPhaserArrivalResult<Int> =
+        try fixture.phaser.withArrivalBlocking(
+          second, thread: 2, context: 102, machine: &machine
+        ) {
+          bodyRuns += 1
+          throw ScopedPhaserFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped arrival body returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedPhaserFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(machine.wakes.map(\.thread), [1])
+    XCTAssertEqual(machine.wakes.map(\.context), [101])
+    XCTAssertEqual(
+      fixture.phaser.snapshot(),
+      KernelPhaserSnapshot(generation: 1, registered: 2, arrived: 0, queued: 0, capacity: 2))
+  }
+
+  /// A duplicate scoped arrival in one generation is never counted twice.
+  /// The body still ran — its work is exact redundant-work evidence paired
+  /// with `.alreadyArrived` — while the generation numerator retains only
+  /// the original committed contribution.
+  func testScopedArrivalDuplicateCarriesResultWithoutDoubleCounting() throws {
+    let fixture = try XCTUnwrap(PhaserFixture(partyCapacity: 3, waiterCapacity: 2))
+    guard let first = fixture.registerParty(), let second = fixture.registerParty(),
+      fixture.registerParty() != nil
+    else { return XCTFail("registrations were not admitted") }
+    guard case .queued = fixture.phaser.arrive(first, thread: 1, context: 101) else {
+      return XCTFail("initial arrival did not queue")
+    }
+    var machine = PhaserMachine()
+    machine.waitEnds = [.woken]
+    var bodyRuns = 0
+
+    let result: BlockingScopedPhaserArrivalResult<Int> =
+      fixture.phaser.withArrivalBlocking(
+        first, thread: 1, context: 111, machine: &machine
+      ) {
+        bodyRuns += 1
+        return 13
+      }
+    guard case .alreadyArrived(let value) = consume result else {
+      return XCTFail("duplicate scoped arrival evidence was not preserved")
+    }
+    XCTAssertEqual(value, 13)
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertTrue(machine.waitParks.isEmpty)
+    XCTAssertEqual(
+      fixture.phaser.snapshot(),
+      KernelPhaserSnapshot(generation: 0, registered: 3, arrived: 1, queued: 1, capacity: 3))
+
+    // The duplicate consumed nothing: the remaining live party still
+    // completes exactly the same generation numerator.
+    guard case .queued = fixture.phaser.arrive(second, thread: 2, context: 102) else {
+      return XCTFail("second arrival did not queue")
+    }
+    XCTAssertEqual(
+      fixture.phaser.snapshot(),
+      KernelPhaserSnapshot(generation: 0, registered: 3, arrived: 2, queued: 2, capacity: 3))
+  }
+
+  /// Entry validation proves the capability live but cannot close the race
+  /// against retirement. Retiring the registration inside the body makes
+  /// that race deterministic: the arrival edge answers invalid evidence,
+  /// which the scope carries paired with the body result because the work
+  /// already happened.
+  func testScopedArrivalRetirementRaceCarriesResult() throws {
+    let fixture = try XCTUnwrap(PhaserFixture(partyCapacity: 3, waiterCapacity: 2))
+    guard let first = fixture.registerParty(), fixture.registerParty() != nil,
+      fixture.registerParty() != nil
+    else { return XCTFail("registrations were not admitted") }
+    var machine = PhaserMachine()
+    var bodyRuns = 0
+
+    let result: BlockingScopedPhaserArrivalResult<Int> =
+      fixture.phaser.withArrivalBlocking(
+        first, thread: 1, context: 101, machine: &machine
+      ) {
+        bodyRuns += 1
+        XCTAssertEqual(fixture.phaser.deregister(first), .deregistered)
+        return 17
+      }
+    guard case .invalidRegistration(let value) = consume result else {
+      return XCTFail("retirement-race scoped arrival did not carry its result")
+    }
+    XCTAssertEqual(value, 17)
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertTrue(machine.events.isEmpty)
+    XCTAssertEqual(
+      fixture.phaser.snapshot(),
+      KernelPhaserSnapshot(generation: 0, registered: 2, arrived: 0, queued: 0, capacity: 3))
+  }
+
+  /// The interrupt-safe scoped form masks exactly entry validation and the
+  /// primitive arrival edges. The body runs outside every
+  /// architecture-masked interval, and a completing arrival never parks.
+  func testScopedArrivalInterruptFormMasksPrimitiveEdgesOnly() throws {
+    let fixture = try XCTUnwrap(PhaserFixture(partyCapacity: 1, waiterCapacity: 1))
+    guard let first = fixture.registerParty() else {
+      return XCTFail("registration was not admitted")
+    }
+    var machine = PhaserMachine()
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 66
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    let result: BlockingScopedPhaserArrivalResult<Int> =
+      fixture.phaser.withArrivalBlockingInterrupts(
+        first, thread: 1, context: 101, machine: &machine,
+        mask: mask, restore: restore
+      ) {
+        events.append("body")
+        XCTAssertEqual(events, ["mask", "restore:66", "body"])
+        return 23
+      }
+    guard case .released(let value) = consume result else {
+      return XCTFail("single-party scoped arrival did not complete its generation")
+    }
+    XCTAssertEqual(value, 23)
+    XCTAssertEqual(events, [
+      "mask", "restore:66",
+      "body",
+      "mask", "restore:66",
+    ])
+    XCTAssertTrue(machine.events.isEmpty)
+    XCTAssertEqual(
+      fixture.phaser.snapshot(),
+      KernelPhaserSnapshot(generation: 1, registered: 1, arrived: 0, queued: 0, capacity: 1))
+  }
+
   /// Scoped registration turnover is two constant-time fixed-table edges:
   /// admit one free record and retire exactly it. The measured loop pins the
   /// composition to slot reuse with no parking, no wake and no scan of the

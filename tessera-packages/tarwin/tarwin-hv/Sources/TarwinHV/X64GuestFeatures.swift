@@ -89,7 +89,10 @@ public struct X64GuestFeatures: OptionSet, Equatable, Sendable {
     // AVX's foundation bit does not imply the FMA or F16C members of the
     // generation. They are separate CPUID bits but one machine feature
     // group, as is their shared YMM register state.
-    if has(leaf1.ecx, 1 << 12 | 1 << 28 | 1 << 29), has(state, 1 << 2) {
+    // XCR0's AVX component is not independently usable: the architecture
+    // requires the SSE state component beside it before YMM instructions are
+    // enabled. x87 state is architectural bit zero and cannot be absent.
+    if has(leaf1.ecx, 1 << 12 | 1 << 28 | 1 << 29), has(state, 1 << 1 | 1 << 2) {
       features.insert(.avx)
     }
     // MOVBE and LZCNT are enumerated apart from AVX2/BMI1/BMI2. All five
@@ -105,7 +108,7 @@ public struct X64GuestFeatures: OptionSet, Equatable, Sendable {
     // enumerations over the same opmask/ZMM state closure. AVX10-only
     // processors are not demoted to scalar guests merely because they lack
     // the legacy AVX512F bit.
-    if features.contains(.avx2), has(state, 0xe0),
+    if features.contains(.avx2), has(state, 1 << 1 | 1 << 2 | 0xe0),
       has(leaf7.ebx, 1 << 16) || coherentAVX10Evidence(host: cpuid)
     {
       features.insert(.avx512)

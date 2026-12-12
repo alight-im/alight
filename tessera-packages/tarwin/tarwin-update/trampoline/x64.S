@@ -18,15 +18,19 @@
  * process-context identifiers, global
  * translations, user performance-counter access, Key Locker and
  * user-interrupt instruction, per-thread control-file, memory-routing and
- * delivery-mask state, user-wait and user-monitor policy, hardware-duty-cycle
+ * delivery-mask state, user-wait, user-monitor and microcode side-channel
+ * mitigation policy, hardware-duty-cycle
  * force-idle ownership, hardware P-state package, notification,
- * package-control polarity and per-thread request control, energy/performance
+ * package-control polarity, per-thread request control and feedback
+ * handshake state, energy/performance
  * bias and software clock modulation, core and package thermal interrupt
  * generation control, machine-check reporting/routing
- * ownership, ENQCMD process-address-space identity,
+ * ownership, enumerated bus-lock violation control,
+ * ENQCMD process-address-space identity,
  * MPX supervisor bounds ownership and user
  * bounds-register/configuration XSAVE state, and APX extended integer lanes,
  * system-call,
+ * Intel CPUID-enumeration,
  * vendor-exact
  * compatibility-entry/SYSENTER and segment-base control, AMD SVM host-state
  * ownership, and the descriptor tables belong to the old kernel and are
@@ -152,19 +156,53 @@ tarwin_soft_reboot_trampoline_long:
      * kernel publishes its own composition.  ebp already owns the replacement
      * root, so WRMSR's use of edx is safe. */
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0xc0000081, %ecx           /* IA32_STAR */
     wrmsr
-    mov $0xc0000082, %ecx           /* IA32_LSTAR */
+    inc %ecx                        /* IA32_LSTAR */
     wrmsr
-    mov $0xc0000084, %ecx           /* IA32_SFMASK */
+    add $2, %ecx                    /* IA32_SFMASK */
     wrmsr
-    mov $0xc0000100, %ecx           /* IA32_FS_BASE */
+    add $0x7c, %ecx                 /* IA32_FS_BASE */
     wrmsr
-    mov $0xc0000101, %ecx           /* IA32_GS_BASE */
+    inc %ecx                        /* IA32_GS_BASE */
     wrmsr
-    mov $0xc0000102, %ecx           /* IA32_KERNEL_GS_BASE */
+    inc %ecx                        /* IA32_KERNEL_GS_BASE */
     wrmsr
+    /* GenuineIntel's LIMIT_CPUID and XD_DISABLE controls are enumeration
+     * ownership of the kernel being replaced and must close before this copied
+     * page consumes any feature leaf.  Leaf zero remains architectural even
+     * when the limit is two, so vendor identification itself is still exact.
+     * XD_DISABLE hides the extended leaf's no-execute capability from the
+     * machine evidence.  A machine admitted for the old Tarwin kernel
+     * necessarily entered with both bits clear: otherwise mandatory x64
+     * feature leaves and execute protection could not have been enumerated.
+     * IA32_MISC_ENABLE is a mixed firmware/power/control register, so only
+     * bits 22 and 34 are cleared and every unrelated bit is preserved.  No
+     * write is made in the common already-clear state because the register
+     * contains read-only implementation evidence beside its writable controls.
+     * CPUID may clobber rdx here because ebp owns the replacement root; rbx
+     * still has no copied-page role. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $0x756e6547, %ebx           /* "Genu" */
+    jne .Lcpuid_enumeration_reset_done
+    cmp $0x49656e69, %edx           /* "ineI" */
+    jne .Lcpuid_enumeration_reset_done
+    cmp $0x6c65746e, %ecx           /* "ntel" */
+    jne .Lcpuid_enumeration_reset_done
+    mov $0x1a0, %ecx                /* IA32_MISC_ENABLE */
+    rdmsr
+    test $0x400000, %eax            /* bit 22: LIMIT_CPUID */
+    jnz .Lcpuid_enumeration_reset
+    test $4, %edx                   /* bit 34: XD_DISABLE */
+    jz .Lcpuid_enumeration_reset_done
+.Lcpuid_enumeration_reset:
+    and $0xffbfffff, %eax
+    and $0xfffffffb, %edx
+    wrmsr
+.Lcpuid_enumeration_reset_done:
     /* Compatibility SYSCALL and SYSENTER are vendor-distinct control
      * surfaces rather than one unconditional MSR bank.  On AMD, CSTAR is
      * the compatibility-mode SYSCALL target and is dormant state that can
@@ -195,7 +233,7 @@ tarwin_soft_reboot_trampoline_long:
     test $0x800, %edx               /* extended SYSCALL/SYSRET */
     jz .Luser_entry_reset_done
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0xc0000083, %ecx           /* IA32_CSTAR */
     wrmsr
     jmp .Luser_entry_reset_done
@@ -212,12 +250,12 @@ tarwin_soft_reboot_trampoline_long:
     test $0x800, %edx               /* SEP */
     jz .Luser_entry_reset_done
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0x174, %ecx                /* IA32_SYSENTER_CS */
     wrmsr
-    mov $0x175, %ecx                /* IA32_SYSENTER_ESP */
+    inc %ecx                        /* IA32_SYSENTER_ESP */
     wrmsr
-    mov $0x176, %ecx                /* IA32_SYSENTER_EIP */
+    inc %ecx                        /* IA32_SYSENTER_EIP */
     wrmsr
 .Luser_entry_reset_done:
     /* Intel's Hardware Feedback Interface is an asynchronous memory writer
@@ -246,11 +284,11 @@ tarwin_soft_reboot_trampoline_long:
     mov $0x17d0, %ecx               /* IA32_HW_FEEDBACK_PTR */
     rdmsr
     mov %eax, %r12d                 /* prior valid-table evidence */
-    mov $0x17d1, %ecx               /* IA32_HW_FEEDBACK_CONFIG */
+    inc %ecx                        /* IA32_HW_FEEDBACK_CONFIG */
     rdmsr
     mov %eax, %r11d                 /* prior enable evidence */
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     wrmsr
     mov %r12d, %eax
     or %r11d, %eax
@@ -268,7 +306,7 @@ tarwin_soft_reboot_trampoline_long:
     jmp tarwin_soft_reboot_trampoline_halt
 .Lhfi_pointer:
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0x17d0, %ecx               /* IA32_HW_FEEDBACK_PTR */
     wrmsr
 .Lhfi_done:
@@ -293,7 +331,7 @@ tarwin_soft_reboot_trampoline_long:
     test $0x800000, %eax            /* Intel Thread Director */
     jz .Lthread_director_reset_done
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0x17d4, %ecx               /* IA32_HW_FEEDBACK_THREAD_CONFIG */
     wrmsr
 .Lthread_director_reset_done:
@@ -342,7 +380,7 @@ tarwin_soft_reboot_trampoline_long:
     test %r11d, %r11d
     jz .Lbranch_debug_store
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0x1d9, %ecx                /* IA32_DEBUGCTL */
     wrmsr
 .Lbranch_debug_store:
@@ -352,7 +390,7 @@ tarwin_soft_reboot_trampoline_long:
     test $0x200000, %edx            /* debug-store architecture */
     jz .Lbranch_arch_lbr
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0x600, %ecx                /* IA32_DS_AREA */
     wrmsr
 .Lbranch_arch_lbr:
@@ -372,7 +410,7 @@ tarwin_soft_reboot_trampoline_long:
     cmp $0x1c, %r15d
     jb .Lbranch_done
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0x14ce, %ecx               /* IA32_LBR_CTL */
     wrmsr
     mov $0x1c, %eax
@@ -389,14 +427,65 @@ tarwin_soft_reboot_trampoline_long:
     wrmsr
 .Lbranch_ler:
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0x1dd, %ecx                /* IA32_LER_FROM_IP */
     wrmsr
-    mov $0x1de, %ecx                /* IA32_LER_TO_IP */
+    inc %ecx                        /* IA32_LER_TO_IP */
     wrmsr
-    mov $0x1e0, %ecx                /* IA32_LER_INFO */
+    add $2, %ecx                    /* IA32_LER_INFO */
     wrmsr
 .Lbranch_done:
+    /* Split-lock and UC-lock disable are execution-control policy of the
+     * kernel being replaced, distinct from bus-lock detection in
+     * IA32_DEBUGCTL.  While either disable survives, locked accesses of the
+     * replacement machine can fault under the old kernel's policy before the
+     * entered kernel publishes its execution composition.  Leaf seven's
+     * IA32_CORE_CAPABILITIES enumeration gates that model-specific
+     * enumeration MSR; its bits five and four enumerate split-lock and the
+     * older UC-lock form.  Leaf seven subleaf two's EDX bit six independently
+     * enumerates the newer architectural UC-lock form.  MSR_MEMORY_CTRL is a
+     * mixed model-specific register, so only the enumerated bits twenty-nine
+     * and twenty-eight are cleared and every unrelated bit is preserved; no
+     * write is made when both are already clear.  The maximum basic leaf in
+     * r15 is still live from the branch-record proof, and r10/r11 have no
+     * copied-page role. */
+    cmp $7, %r15d
+    jb .Lbus_lock_control_done
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %eax, %r10d                 /* maximum leaf-seven subleaf */
+    xor %r11d, %r11d                /* supported MSR_MEMORY_CTRL control mask */
+    test $0x40000000, %edx          /* IA32_CORE_CAPABILITIES exists */
+    jz .Lbus_lock_architectural_uc
+    mov $0xcf, %ecx                 /* IA32_CORE_CAPABILITIES */
+    rdmsr
+    test $0x20, %eax                /* split-lock disable support */
+    jz .Lbus_lock_core_uc
+    or $0x20000000, %r11d           /* MSR_MEMORY_CTRL bit 29 */
+.Lbus_lock_core_uc:
+    test $0x10, %eax                /* UC-lock disable support */
+    jz .Lbus_lock_architectural_uc
+    or $0x10000000, %r11d           /* MSR_MEMORY_CTRL bit 28 */
+.Lbus_lock_architectural_uc:
+    cmp $2, %r10d
+    jb .Lbus_lock_control_write
+    mov $7, %eax
+    mov $2, %ecx
+    cpuid
+    test $0x40, %edx                /* architectural UC-lock disable support */
+    jz .Lbus_lock_control_write
+    or $0x10000000, %r11d           /* MSR_MEMORY_CTRL bit 28 */
+.Lbus_lock_control_write:
+    test %r11d, %r11d
+    jz .Lbus_lock_control_done
+    mov $0x33, %ecx                 /* MSR_MEMORY_CTRL */
+    rdmsr
+    test %r11d, %eax
+    jz .Lbus_lock_control_done
+    andn %eax, %r11d, %eax          /* exactly the enumerated controls clear */
+    wrmsr
+.Lbus_lock_control_done:
     /* Architectural performance monitoring is active execution control of
      * the kernel being replaced, not user-visible register contents.  A
      * counter left enabled can interrupt the entered kernel's first unmasked
@@ -445,7 +534,7 @@ tarwin_soft_reboot_trampoline_long:
     cmp $2, %eax                    /* architectural PerfMon version */
     jb .Lperf_done
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0x38f, %ecx                /* IA32_PERF_GLOBAL_CTRL */
     wrmsr
     mov %r9d, %eax
@@ -453,8 +542,9 @@ tarwin_soft_reboot_trampoline_long:
     or %r10d, %eax
     jz .Lperf_intel_fixed_done
     xor %eax, %eax
-    xor %edx, %edx
-    mov $0x38d, %ecx                /* IA32_FIXED_CTR_CTRL */
+    cdq
+    dec %ecx
+    dec %ecx                        /* IA32_FIXED_CTR_CTRL */
     wrmsr
 .Lperf_intel_fixed_done:
     mov %r8d, %r11d
@@ -469,7 +559,7 @@ tarwin_soft_reboot_trampoline_long:
     cmp %r11d, %r12d
     jae .Lperf_intel_events_done
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0x186, %ecx                /* IA32_PERFEVTSEL0 + index */
     add %r12d, %ecx
     wrmsr
@@ -497,7 +587,7 @@ tarwin_soft_reboot_trampoline_long:
     jnz .Lperf_intel_overflow_mask
     mov $1, %r13d
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0x3f1, %ecx                /* IA32_PEBS_ENABLE */
     wrmsr
     mov $0x600, %ecx                /* IA32_DS_AREA */
@@ -509,7 +599,7 @@ tarwin_soft_reboot_trampoline_long:
     cmp $4, %eax
     jb .Lperf_intel_overflow_mask
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0x3f2, %ecx                /* IA32_PEBS_DATA_CFG */
     wrmsr
 .Lperf_intel_overflow_mask:
@@ -583,7 +673,7 @@ tarwin_soft_reboot_trampoline_long:
     mov %eax, %r9d
 .Lperf_amd_global_write:
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0xc0000301, %ecx           /* AMD PerfMonV2 global control */
     wrmsr
 .Lperf_amd_loop_start:
@@ -596,7 +686,7 @@ tarwin_soft_reboot_trampoline_long:
     add %r10d, %eax
     mov %eax, %ecx
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     wrmsr
     inc %r12d
     jmp .Lperf_amd_event_loop
@@ -619,7 +709,7 @@ tarwin_soft_reboot_trampoline_long:
     cmp $0xd, %eax
     jne .Lperf_done
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0xc0011033, %ecx           /* IBS_OP_CTL */
     wrmsr
 .Lperf_done:
@@ -667,7 +757,7 @@ tarwin_soft_reboot_trampoline_long:
     mov %ebx, %r12d                 /* trace capability bits */
     mov %ecx, %r13d                 /* output capability bits */
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0x570, %ecx                /* IA32_RTIT_CTL */
     wrmsr
     mfence                          /* accepted trace writes are globally visible */
@@ -700,7 +790,7 @@ tarwin_soft_reboot_trampoline_long:
     mov %eax, %r10d
 .Lprocessor_trace_counts_done:
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     test $1, %r12d                  /* CR3 filtering */
     jz .Lprocessor_trace_output
     mov $0x572, %ecx                /* IA32_RTIT_CR3_MATCH */
@@ -711,7 +801,7 @@ tarwin_soft_reboot_trampoline_long:
     mov $0x560, %ecx                /* IA32_RTIT_OUTPUT_BASE */
     wrmsr
     mov $0x7f, %eax                 /* forced-one low bits; writable cursor zero */
-    mov $0x561, %ecx                /* IA32_RTIT_OUTPUT_MASK_PTRS */
+    inc %ecx                        /* IA32_RTIT_OUTPUT_MASK_PTRS */
     wrmsr
     xor %eax, %eax
 .Lprocessor_trace_filters:
@@ -726,7 +816,7 @@ tarwin_soft_reboot_trampoline_long:
     add $0x580, %eax                /* IA32_RTIT_ADDR0_A + two per range */
     mov %eax, %ecx
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     wrmsr                           /* range A */
     inc %ecx
     wrmsr                           /* range B */
@@ -743,13 +833,13 @@ tarwin_soft_reboot_trampoline_long:
     add $0x568, %eax                /* IA32_RTIT_TRIGGER0_CFG + index */
     mov %eax, %ecx
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     wrmsr
     inc %r14d
     jmp .Lprocessor_trace_trigger_loop
 .Lprocessor_trace_status:
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0x571, %ecx                /* IA32_RTIT_STATUS */
     wrmsr
 .Lprocessor_trace_done:
@@ -807,7 +897,7 @@ tarwin_soft_reboot_trampoline_long:
     test $0x4000000, %edx           /* EDX bit 26: IBRS and IBPB */
     jz .Lspeculation_subleaf2
     or $1, %r8d                     /* IBRS */
-    mov $1, %r9d                    /* IBPB */
+    inc %r9d                        /* IBPB */
 .Lspeculation_subleaf2:
     cmp $2, %r12d
     jb .Lspeculation_extended
@@ -859,14 +949,14 @@ tarwin_soft_reboot_trampoline_long:
     test %r9d, %r9d
     jz .Lspeculation_selective_write
     mov $1, %eax                    /* IBPB */
-    xor %edx, %edx
+    cdq
     mov $0x49, %ecx                 /* IA32_PRED_CMD */
     wrmsr
 .Lspeculation_selective_write:
     test %r10d, %r10d
     jz .Lspeculation_done
     mov $0x80, %eax                 /* SBPB: selective return/indirect barrier */
-    xor %edx, %edx
+    cdq
     mov $0x49, %ecx                 /* IA32_PRED_CMD */
     wrmsr
 .Lspeculation_done:
@@ -923,28 +1013,38 @@ tarwin_soft_reboot_trampoline_long:
     mov %rax, %cr4
     clui                            /* UIF zero before the master control closes */
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0x985, %ecx                /* IA32_UINTR_RR */
     wrmsr
-    mov $0x986, %ecx                /* IA32_UINTR_HANDLER */
+    inc %ecx                        /* IA32_UINTR_HANDLER */
     wrmsr
-    mov $0x987, %ecx                /* IA32_UINTR_STACKADJUST */
+    inc %ecx                        /* IA32_UINTR_STACKADJUST */
     wrmsr
-    mov $0x988, %ecx                /* IA32_UINTR_MISC */
+    inc %ecx                        /* IA32_UINTR_MISC */
     wrmsr
-    mov $0x989, %ecx                /* IA32_UINTR_PD */
+    inc %ecx                        /* IA32_UINTR_PD */
     wrmsr
-    mov $0x98a, %ecx                /* IA32_UINTR_TT */
+    inc %ecx                        /* IA32_UINTR_TT */
     wrmsr
 .Luser_interrupt_file_reset_done:
-    /* User-wait and user-monitor policy is operating-system power, latency
-     * and mitigation control rather than thread context.  WAITPKG makes
-     * IA32_UMWAIT_CONTROL the replaced kernel's C-state/time-bound policy;
-     * zero is the control-free handoff.  Where architectural capabilities
-     * enumerate the user-monitor microcode controls, IGN_UMONITOR is set
-     * because a disarmed monitor is fail-closed, MON_UMON_MITG is clear
-     * because that is the architectural default, and every unrelated option
-     * bit is preserved exactly. */
+    /* User-wait, user-monitor and microcode side-channel policy is
+     * operating-system power, latency and mitigation control rather than
+     * thread context.  WAITPKG makes IA32_UMWAIT_CONTROL the replaced
+     * kernel's C-state/time-bound policy; zero is the control-free handoff.
+     * Where architectural capabilities enumerate the user-monitor or
+     * side-channel microcode controls, IGN_UMONITOR is set because a
+     * disarmed monitor is fail-closed, while every clear-polarity control
+     * is clear: MON_UMON_MITG because that is the architectural default and
+     * RNGDS_MITG_DIS, RTM_ALLOW, FB_CLEAR_DIS and GDS_MITG_DIS because the
+     * entered kernel must start with the enumerated hardware mitigation active
+     * and vulnerable-TSX development mode closed rather than the replaced
+     * kernel's performance or development policy.  Every control is isolated
+     * by its own enumeration: unsupported control bits are preserved exactly.
+     * The GDS lock and every unrelated option bit are preserved exactly too.
+     * PEXT/PDEP are x64.v3 baseline instructions, so the five monotonically
+     * ordered clear-polarity enumeration bits are compressed and redeposited
+     * directly as control bits zero, one, three, four and seven without a
+     * branch for each surface. */
     xor %eax, %eax
     cpuid
     cmp $7, %eax
@@ -953,30 +1053,78 @@ tarwin_soft_reboot_trampoline_long:
     xor %ecx, %ecx
     cpuid
     mov %edx, %r15d                 /* ARCH_CAPABILITIES enumeration evidence */
+    mov %edx, %r13d                 /* leaf-seven side-channel enumeration */
+    and $0x200, %r13d               /* EDX bit 9: SRBDS control */
+    xor %eax, %eax                  /* common zero write data for this leaf's MSRs */
+    cdq
     test $0x20, %ecx                /* WAITPKG */
     jz .Lumwait_control_reset_done
-    xor %eax, %eax
-    xor %edx, %edx
     mov $0xe1, %ecx                 /* IA32_UMWAIT_CONTROL */
     wrmsr
 .Lumwait_control_reset_done:
+    /* Resource monitoring and allocation association is per-logical-processor
+     * ownership rather than thread context.  CPUID.07H:EBX bit 12 enumerates
+     * the monitoring side and bit 15 the allocation side; either establishes
+     * IA32_PQR_ASSOC.  Exact zero is the architectural reset handoff: the
+     * default RMID and class of service, with no high-width residue.
+     * Capacity masks, bandwidth controls and counter values are platform
+     * composition/evidence outside this association register.  The write data
+     * is already zero in both halves above; reusing it keeps the enumerate-
+     * and-reset proof inside the assembly-time one-page bound. */
+    test $0x90, %bh                 /* monitoring or allocation enumeration */
+    jz .Lresource_control_association_reset_done
+    mov $0xc8f, %ecx                /* IA32_PQR_ASSOC */
+    wrmsr
+.Lresource_control_association_reset_done:
+    /* The monitoring event selector is the per-logical-processor query cursor
+     * paired with the association: it decides which RMID and event a later
+     * IA32_QM_CTR read reports.  Zero is the architectural reset selection.
+     * The counter value itself is platform evidence and is deliberately not
+     * erased.  EAX/EDX are still the common zero write data established above
+     * because WRMSR does not modify them. */
+    test $0x10, %bh                 /* resource monitoring enumeration */
+    jz .Lresource_monitor_selection_reset_done
+    dec %ecx
+    dec %ecx                        /* IA32_QM_EVTSEL */
+    wrmsr
+.Lresource_monitor_selection_reset_done:
+    mov %r13d, %r14d                /* independent leaf-seven SRBDS enumeration */
     test $0x20000000, %r15d         /* IA32_ARCH_CAPABILITIES exists */
-    jz .Luser_wait_control_reset_done
+    jz .Lmicrocode_control_enumeration_done
     mov $0x10a, %ecx                /* IA32_ARCH_CAPABILITIES */
     rdmsr
-    and $0x60000000, %eax           /* user-monitor control enumeration */
+    mov %eax, %r15d                 /* complete architectural capabilities */
+    and $0x62040000, %eax           /* capability-owned microcode controls */
+    or %eax, %r14d                  /* leaf-seven and capability enumeration */
+    /* RTM_ALLOW has no single architectural enumeration bit.  Its existence
+     * conjunction is the TSX-control MSR, a TAA-susceptible machine
+     * and the SRBDS control.  Compress those three inputs, test the exact
+     * 1/0/1 pattern without a branch and deposit the result as synthetic
+     * enumeration bit ten so the later ascending-order PEXT/PDEP transform
+     * places it at control bit one. */
+    or %r13d, %r15d                 /* leaf-seven SRBDS control bit nine */
+    mov $0x380, %r10d               /* TSX_CTRL_MSR/TAA_NO/SRBDS_CTRL bits */
+    pext %r10d, %r15d, %r11d        /* compressed in ascending bit order */
+    xor $2, %r11d                   /* TAA_NO must be absent, not present */
+    sub $7, %r11d                   /* exact conjunction is now zero */
+    sbb %r11d, %r11d                /* zero when equal, minus one otherwise */
+    inc %r11d                       /* exact conjunction is bit zero */
+    shl $10, %r11d                  /* synthetic enumeration bit ten */
+    or %r11d, %r14d
+.Lmicrocode_control_enumeration_done:
+    test %r14d, %r14d
     jz .Luser_wait_control_reset_done
-    mov %eax, %r14d
     mov $0x123, %ecx                /* IA32_MCU_OPT_CTRL */
     rdmsr
     test $0x20000000, %r14d         /* IGN_UMONITOR is implemented */
     jz .Lignore_umonitor_done
     or $0x40, %eax                  /* disarmed is the fail-closed handoff */
 .Lignore_umonitor_done:
-    test $0x40000000, %r14d         /* MON_UMON_MITG is implemented */
-    jz .Lumon_mitigation_done
-    and $0xffffff7f, %eax           /* architectural default: no mitigation */
-.Lumon_mitigation_done:
+    mov $0x42040600, %r10d          /* clear-polarity control enumeration bits */
+    pext %r10d, %r14d, %r15d        /* compressed in ascending feature order */
+    mov $0x9b, %r10d                /* control bits 0, 1, 3, 4 and 7 */
+    pdep %r10d, %r15d, %r15d        /* exactly the implemented clear mask */
+    andn %eax, %r15d, %eax          /* clear those controls; lock/options preserved */
     wrmsr
 .Luser_wait_control_reset_done:
     /* Hardware duty cycling is replaced-kernel power and scheduling control,
@@ -999,11 +1147,11 @@ tarwin_soft_reboot_trampoline_long:
     test $0x2000, %r14d             /* HDC base registers */
     jz .Lhardware_duty_cycle_reset_done
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0xdb0, %ecx                /* IA32_PKG_HDC_CTL: disabled */
     wrmsr
     mov $1, %eax
-    mov $0xdb1, %ecx                /* IA32_PM_CTL1: HDC allowed */
+    inc %ecx                        /* IA32_PM_CTL1: HDC allowed */
     wrmsr
 .Lhardware_duty_cycle_reset_done:
     /* IA32_HWP_REQUEST is the logical processor's live hardware P-state
@@ -1038,7 +1186,7 @@ tarwin_soft_reboot_trampoline_long:
     test $1, %eax                   /* HWP_ENABLE */
     jz .Lhwp_control_reset_done
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0x776, %ecx                /* IA32_HWP_CTL: reset package polarity */
     wrmsr
 .Lhwp_control_reset_done:
@@ -1063,7 +1211,7 @@ tarwin_soft_reboot_trampoline_long:
     test $0x100, %r14d              /* HWP_INTERRUPT */
     jz .Lhwp_interrupt_reset_done
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0x773, %ecx                /* IA32_HWP_INTERRUPT */
     wrmsr
 .Lhwp_interrupt_reset_done:
@@ -1085,12 +1233,26 @@ tarwin_soft_reboot_trampoline_long:
     mov $0x774, %ecx                /* IA32_HWP_REQUEST */
     wrmsr
     test %r13d, %r13d
-    jz .Lhwp_request_reset_done
+    jz .Lhwp_feedback_reset
     mov $0x65e, %ecx                /* FAST_UNCORE_MSRS_STATUS */
 .Lhwp_request_write_drain:
     rdmsr
     test $1, %eax
     jnz .Lhwp_request_write_drain
+.Lhwp_feedback_reset:
+    /* HWP feedback is the software notification handshake for the request
+     * ownership just replaced, not durable evidence of a hardware fault.
+     * Guaranteed/highest-performance changes, minimum excursions and PECI
+     * entry/exit all refer to hints published by the kernel being replaced;
+     * the architecture requires software to write zero to clear each RWC0
+     * bit so a later condition can set it and issue a new notification.
+     * Reserved bits are zero in the architectural word, so one exact-zero
+     * write clears every current and future feedback bit without choosing a
+     * policy.  IA32_THERM_STATUS retains the underlying hardware evidence. */
+    xor %eax, %eax
+    cdq
+    mov $0x777, %ecx                /* IA32_HWP_STATUS */
+    wrmsr
 .Lhwp_request_reset_done:
     /* IA32_ENERGY_PERF_BIAS is a separate per-logical-processor power and
      * latency policy register.  HWP request neutralisation does not cover it:
@@ -1111,7 +1273,7 @@ tarwin_soft_reboot_trampoline_long:
     test $8, %ecx                   /* energy/performance bias */
     jz .Lenergy_performance_bias_reset_done
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0x1b0, %ecx                /* IA32_ENERGY_PERF_BIAS */
     wrmsr
 .Lenergy_performance_bias_reset_done:
@@ -1132,7 +1294,7 @@ tarwin_soft_reboot_trampoline_long:
     test $0x400000, %edx            /* thermal-control and clock-modulation MSRs */
     jz .Lclock_modulation_reset_done
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0x19a, %ecx                /* IA32_CLOCK_MODULATION: modulation disabled */
     wrmsr
 .Lclock_modulation_reset_done:
@@ -1158,7 +1320,7 @@ tarwin_soft_reboot_trampoline_long:
     test $1, %eax                   /* digital thermal sensor facility */
     jz .Lthermal_interrupt_core_done
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0x1b2, %ecx                /* IA32_THERM_INTERRUPT: generation disabled */
     wrmsr
 .Lthermal_interrupt_core_done:
@@ -1168,7 +1330,7 @@ tarwin_soft_reboot_trampoline_long:
     test $0x40, %eax                /* package thermal management */
     jz .Lthermal_interrupt_reset_done
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0x1b3, %ecx                /* IA32_PACKAGE_THERM_INTERRUPT: generation disabled */
     wrmsr
 .Lthermal_interrupt_reset_done:
@@ -1215,8 +1377,9 @@ tarwin_soft_reboot_trampoline_long:
     test $0x100, %r14d              /* MCG_CTL exists */
     jz .Lmachine_check_global_reset_done
     xor %eax, %eax
-    xor %edx, %edx
-    mov $0x17b, %ecx                /* IA32_MCG_CTL */
+    cdq
+    inc %ecx
+    inc %ecx                        /* IA32_MCG_CTL */
     wrmsr
 .Lmachine_check_global_reset_done:
     xor %r12d, %r12d
@@ -1227,7 +1390,7 @@ tarwin_soft_reboot_trampoline_long:
     shl $2, %ecx
     add $0x400, %ecx                /* IA32_MCi_CTL */
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     wrmsr
     inc %r12d
     jmp .Lmachine_check_bank_control_reset
@@ -1269,7 +1432,7 @@ tarwin_soft_reboot_trampoline_long:
     cmp $0x100001, %eax
     jne .Lmachine_check_reset_done
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0x4d0, %ecx                /* IA32_MCG_EXT_CTL */
     wrmsr
 .Lmachine_check_reset_done:
@@ -1328,7 +1491,7 @@ tarwin_soft_reboot_trampoline_long:
     test $4, %ecx                 /* CPUID.80000001H:ECX bit 2: SVM */
     jz .Lsvm_host_state_reset_done
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0xc0010117, %ecx           /* VM_HSAVE_PA */
     wrmsr
 .Lsvm_host_state_reset_done:
@@ -1412,7 +1575,7 @@ tarwin_soft_reboot_trampoline_long:
     test $0x10, %r12d               /* XFD */
     jz .Lvector_xfd_open
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0x1c4, %ecx                /* IA32_XFD */
     wrmsr
 .Lvector_xfd_open:
@@ -1452,7 +1615,7 @@ tarwin_soft_reboot_trampoline_long:
     test $0x20000000, %ecx          /* ENQCMD */
     jz .Lpasid_state_erased
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0xd93, %ecx                /* IA32_PASID */
     wrmsr
 .Lpasid_state_erased:
@@ -1476,7 +1639,7 @@ tarwin_soft_reboot_trampoline_long:
     cmp $0x18, %eax
     jne .Lmpx_supervisor_state_erased
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0xd90, %ecx                /* IA32_BNDCFGS */
     wrmsr
 .Lmpx_supervisor_state_erased:
@@ -1488,7 +1651,7 @@ tarwin_soft_reboot_trampoline_long:
      * machine and policy.  OSXSAVE is therefore closed again after the
      * control write rather than inherited as already-open residue. */
     mov $1, %eax
-    xor %edx, %edx
+    cdq
     xor %ecx, %ecx
     xsetbv
     jmp .Lvector_control_reset
@@ -1516,7 +1679,7 @@ tarwin_soft_reboot_trampoline_long:
     test $8, %eax                   /* XSAVES/XRSTORS */
     jz .Lsupervisor_xsave_done
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0xda0, %ecx                /* IA32_XSS */
     wrmsr
 .Lsupervisor_xsave_done:
@@ -1534,10 +1697,10 @@ tarwin_soft_reboot_trampoline_long:
     test $0x10, %r12d               /* XFD */
     jz .Lextended_state_done
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0x1c4, %ecx                /* IA32_XFD */
     wrmsr
-    mov $0x1c5, %ecx                /* IA32_XFD_ERR */
+    inc %ecx                        /* IA32_XFD_ERR */
     wrmsr
 .Lextended_state_done:
     mov %cr4, %rax
@@ -1593,7 +1756,7 @@ tarwin_soft_reboot_trampoline_long:
     test $0x80000000, %r8d          /* PKS */
     jz .Lpks_reset_done
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0x6e1, %ecx                /* IA32_PKRS */
     wrmsr
 .Lpks_reset_done:
@@ -1601,24 +1764,24 @@ tarwin_soft_reboot_trampoline_long:
     test $0x100080, %ecx            /* CET_IBT (20) or CET_SS (7) */
     jz 6f
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0x6a0, %ecx                /* IA32_U_CET */
     wrmsr
-    mov $0x6a2, %ecx                /* IA32_S_CET */
+    add $2, %ecx                    /* IA32_S_CET */
     wrmsr
 6:  test $0x80, %r8d                /* CET_SS */
     jz 7f
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0x6a4, %ecx                /* IA32_PL0_SSP / IA32_FRED_SSP0 */
     wrmsr
-    mov $0x6a5, %ecx                /* IA32_PL1_SSP */
+    inc %ecx                        /* IA32_PL1_SSP */
     wrmsr
-    mov $0x6a6, %ecx                /* IA32_PL2_SSP */
+    inc %ecx                        /* IA32_PL2_SSP */
     wrmsr
-    mov $0x6a7, %ecx                /* IA32_PL3_SSP */
+    inc %ecx                        /* IA32_PL3_SSP */
     wrmsr
-    mov $0x6a8, %ecx                /* IA32_INTERRUPT_SSP_TABLE_ADDR */
+    inc %ecx                        /* IA32_INTERRUPT_SSP_TABLE_ADDR */
     wrmsr
 7:  mov $7, %eax
     xor %ecx, %ecx
@@ -1631,18 +1794,18 @@ tarwin_soft_reboot_trampoline_long:
     test $0x20000, %eax             /* CPUID.7.1:EAX bit 17: FRED */
     jz 5f
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0x1cc, %ecx                /* IA32_FRED_RSP0 */
     wrmsr
-    mov $0x1cd, %ecx                /* IA32_FRED_RSP1 */
+    inc %ecx                        /* IA32_FRED_RSP1 */
     wrmsr
-    mov $0x1ce, %ecx                /* IA32_FRED_RSP2 */
+    inc %ecx                        /* IA32_FRED_RSP2 */
     wrmsr
-    mov $0x1cf, %ecx                /* IA32_FRED_RSP3 */
+    inc %ecx                        /* IA32_FRED_RSP3 */
     wrmsr
-    mov $0x1d0, %ecx                /* IA32_FRED_STKLVLS */
+    inc %ecx                        /* IA32_FRED_STKLVLS */
     wrmsr
-    mov $0x1d4, %ecx                /* IA32_FRED_CONFIG */
+    add $4, %ecx                    /* IA32_FRED_CONFIG */
     wrmsr
     /* FRED's level-one-to-three shadow-stack pointers are meaningful only
      * on a machine that also has shadow stacks; without CET_SS they cannot
@@ -1652,9 +1815,9 @@ tarwin_soft_reboot_trampoline_long:
     jz 5f
     mov $0x1d1, %ecx                /* IA32_FRED_SSP1 */
     wrmsr
-    mov $0x1d2, %ecx                /* IA32_FRED_SSP2 */
+    inc %ecx                        /* IA32_FRED_SSP2 */
     wrmsr
-    mov $0x1d3, %ecx                /* IA32_FRED_SSP3 */
+    inc %ecx                        /* IA32_FRED_SSP3 */
     wrmsr
 5:
     /* The TSC-deadline timer is countdown execution control of the kernel
@@ -1673,7 +1836,7 @@ tarwin_soft_reboot_trampoline_long:
     test $0x1000000, %ecx           /* TSC-Deadline */
     jz 4f
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0x6e0, %ecx                /* IA32_TSC_DEADLINE */
     wrmsr
 4:
@@ -1694,7 +1857,7 @@ tarwin_soft_reboot_trampoline_long:
     test $2, %ebx                   /* TSC_ADJUST */
     jz .Ltsc_adjust_done
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0x3b, %ecx                 /* IA32_TSC_ADJUST */
     wrmsr
 .Ltsc_adjust_done:
@@ -1731,7 +1894,7 @@ tarwin_soft_reboot_trampoline_long:
     test %r12d, %r12d
     jz .Ltsc_aux_done
     xor %eax, %eax
-    xor %edx, %edx
+    cdq
     mov $0xc0000103, %ecx           /* IA32_TSC_AUX */
     wrmsr
 .Ltsc_aux_done:

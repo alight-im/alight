@@ -593,6 +593,24 @@ func busyWait(nanoseconds wait: UInt64) {
         umwaitControl: probe_evidence(114),
         ignoreUserMonitor: probe_evidence(116), ignoreUserMonitorSupport: probe_evidence(115),
         monitorMitigation: probe_evidence(118), monitorMitigationSupport: probe_evidence(117))
+      // SRBDS, vulnerable-TSX development, fill-buffer-clear and GDS control
+      // bits are the replaced kernel's side-channel policy in the same mixed
+      // microcode register.
+      // They must be clear while the lock bit and unrelated options remain
+      // outside the exact-zero ownership proof.
+      && SoftRebootTrampolineEntryControl.x64MicrocodeMitigationControlNeutral(
+        control: probe_evidence(153), support: probe_evidence(152))
+      // IA32_PQR_ASSOC is the live monitoring/allocation association of the
+      // logical processor itself. The probe derives a valid nonzero RMID or
+      // class from the implementation's CPUID width where one exists; zero at
+      // entry proves the old kernel's resource-control ownership did not cross.
+      && SoftRebootTrampolineEntryControl.x64ResourceControlAssociationNeutral(
+        association: probe_evidence(154))
+      // The monitoring selector is the query cursor paired with that
+      // association. A valid positive event/RMID selection is armed where the
+      // implementation width permits one; exact zero is the reset selection.
+      && SoftRebootTrampolineEntryControl.x64ResourceMonitorSelectionNeutral(
+        selection: probe_evidence(155))
       // PASID is live shared-addressing identity and IA32_BNDCFGS names a
       // privileged supervisor bounds directory; neither is erased by narrowing
       // XSAVE component control.
@@ -630,6 +648,13 @@ func busyWait(nanoseconds wait: UInt64) {
       // of the request values themselves; exact zero is the reset polarity.
       && SoftRebootTrampolineEntryControl.x64HardwarePStateControlNeutral(
         control: probe_evidence(133))
+      // IA32_HWP_STATUS is the RWC0 notification handshake for the replaced
+      // kernel's HWP composition, while the underlying thermal and electrical
+      // evidence remains in IA32_THERM_STATUS. Hardware alone sets the
+      // feedback bits, so the probe validates the exact reset handoff rather
+      // than manufacturing a positive fixture.
+      && SoftRebootTrampolineEntryControl.x64HardwarePStateFeedbackNeutral(
+        status: probe_evidence(151))
       // IA32_ENERGY_PERF_BIAS is a separate per-logical-processor power and
       // latency preference. HWP neutralisation does not erase this dormant or
       // active bias, so exact zero is required wherever the mechanism exists;
@@ -641,6 +666,22 @@ func busyWait(nanoseconds wait: UInt64) {
       // word itself must be exactly the disabled handoff.
       && SoftRebootTrampolineEntryControl.x64ClockModulationControlNeutral(
         modulation: probe_evidence(132))
+      // LIMIT_CPUID and XD_DISABLE are enumeration ownership rather than
+      // ordinary mixed IA32_MISC_ENABLE state: while either is set, neither
+      // the copied trampoline nor the entered kernel can trust the feature
+      // leaves used for every later ownership proof. The old kernel arms them
+      // only after its own feature poisoning; the entered kernel isolates
+      // those bits while firmware and power bits in the same MSR remain
+      // outside the exact-zero contract.
+      && SoftRebootTrampolineEntryControl.x64CPUIDEnumerationControlNeutral(
+        miscEnable: probe_evidence(147))
+      // Split-lock and UC-lock disable are execution-control ownership in a
+      // mixed model-specific MSR. The support words select exactly the
+      // architectural controls the machine enumerates; unrelated
+      // implementation bits remain outside the proof.
+      && SoftRebootTrampolineEntryControl.x64BusLockControlNeutral(
+        memoryControl: probe_evidence(148), splitLockSupport: probe_evidence(149),
+        ucLockSupport: probe_evidence(150))
       // Thermal interrupt generation enables are live interrupt ownership:
       // masking the thermal LVT does not retract generation control the
       // entered kernel has not yet audited. Zero is the architectural reset

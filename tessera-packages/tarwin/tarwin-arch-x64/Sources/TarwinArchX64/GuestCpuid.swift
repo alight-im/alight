@@ -77,6 +77,35 @@ public struct X64GuestFeatures: OptionSet, Equatable, Sendable {
     (contains(.avx) ? 0 : UInt64(1) << 2) | (contains(.avx512) ? 0 : UInt64(0xe0))
   }
 
+  /// The machine-offerable extended-state components after this feature
+  /// contract's policy is applied. Nil means the value was constructed
+  /// outside the coherent create-word dependency closure. Only the vector
+  /// instruction groups have XCR0 state; all other machine components pass
+  /// through exactly because they are outside this feature policy.
+  @_semantics("tarwin.context.any")
+  public func extendedStateComponents(offerable machineComponents: UInt64) -> UInt64? {
+    guard X64GuestFeatures(word: rawValue) != nil else { return nil }
+    return machineComponents & ~withheldExtendedState
+  }
+
+  /// System-state validation capabilities for a virtual machine whose create
+  /// word admitted exactly this feature contract. Physical width, CR4 policy
+  /// and RDTSCP exposure are independent machine-contract facts; the feature
+  /// word contributes exactly the extended-state component policy and does
+  /// not invent those facts. Malformed feature closure or malformed machine
+  /// input is nil rather than normalized state.
+  @_semantics("tarwin.context.any")
+  public func systemCapabilities(
+    guestPhysicalBits: UInt8, cr4Allowed: UInt64,
+    machineExtendedStateComponents: UInt64, rdtscp: Bool
+  ) -> X64GuestSystemCapabilities? {
+    guard let components = extendedStateComponents(offerable: machineExtendedStateComponents)
+    else { return nil }
+    return X64GuestSystemCapabilities(
+      guestPhysicalBits: guestPhysicalBits, cr4Allowed: cr4Allowed,
+      extendedStateComponents: components, rdtscp: rdtscp)
+  }
+
   /// CPUID bits of one leaf and subleaf that a guest does not see because it
   /// lacks their group. Only feature-flag leaves have any; the extended
   /// state leaf derives its mask from `withheldExtendedState` instead.

@@ -1395,10 +1395,11 @@ _start:
     btr $25, %rax                   /* UINTR: measurement permission ends */
     mov %rax, %cr4
 .Lprobe_uintr_done:
-    /* User-wait and user-monitor controls are operating-system policy rather
-     * than vector or interrupt state.  Sample WAITPKG's UMWAIT control and,
-     * where architectural capabilities enumerate the microcode controls,
-     * normalized support and value words for IGN_UMONITOR/MON_UMON_MITG.
+    /* User-wait, user-monitor and microcode side-channel controls are
+     * operating-system policy rather than vector or interrupt state.  Sample
+     * WAITPKG's UMWAIT control and, where architectural capabilities
+     * enumerate the microcode controls, normalized support and value words for
+     * IGN_UMONITOR/MON_UMON_MITG plus the complete mitigation-control word.
      * Absent surfaces keep zero padding. */
     xor %eax, %eax
     xor %ecx, %ecx
@@ -1419,16 +1420,63 @@ _start:
     or %rdx, %rax
     mov %rax, probe_evidence_words + 912(%rip)  /* 114: UMWAIT control */
 .Lprobe_umwait_sampled:
+    test $0x9000, %r12d             /* resource monitoring or allocation */
+    jz .Lprobe_resource_association_sampled
+    mov $0xc8f, %ecx                /* IA32_PQR_ASSOC */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 1232(%rip) /* 154: resource association */
+.Lprobe_resource_association_sampled:
+    test $0x1000, %r12d             /* resource monitoring */
+    jz .Lprobe_resource_selection_sampled
+    mov $0xc8d, %ecx                /* IA32_QM_EVTSEL */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 1240(%rip) /* 155: monitor selection */
+.Lprobe_resource_selection_sampled:
+    mov %r15d, %r8d
+    and $0x200, %r8d                /* CPUID.07H:EDX bit 9: SRBDS control */
+    mov %r8d, %r10d                 /* complete microcode control enumeration */
     test $0x20000000, %r15d         /* IA32_ARCH_CAPABILITIES exists */
-    jz .Lprobe_monitor_control_done
+    jz .Lprobe_microcode_enumeration_done
     mov $0x10a, %ecx                /* IA32_ARCH_CAPABILITIES */
     rdmsr
-    mov %eax, %r13d                 /* user-monitor control support bits */
-    test $0x60000000, %r13d
+    mov %eax, %r13d                 /* complete architectural capabilities */
+    mov %eax, %r11d
+    and $0x62040000, %r11d          /* capability-owned microcode controls */
+    or %r11d, %r10d                 /* leaf-seven and capability enumeration */
+    /* RTM_ALLOW exists exactly when the TSX-control MSR exists, the machine
+     * remains TAA susceptible and the leaf-seven SRBDS control exists.
+     * Deposit that conjunction as synthetic enumeration bit ten so the same
+     * ascending compression order used by the trampoline yields support bit
+     * one. */
+    test $0x80, %r13d               /* TSX-control MSR */
+    jz .Lprobe_rtm_allow_support_done
+    test $0x100, %r13d              /* TAA immunity */
+    jnz .Lprobe_rtm_allow_support_done
+    test %r8d, %r8d                 /* SRBDS control */
+    jz .Lprobe_rtm_allow_support_done
+    or $0x400, %r10d                /* synthetic RTM_ALLOW support bit ten */
+.Lprobe_rtm_allow_support_done:
+.Lprobe_microcode_enumeration_done:
+    mov %r10d, %r13d                /* complete control enumeration */
+    test %r13d, %r13d
     jz .Lprobe_monitor_control_done
     mov $0x123, %ecx                /* IA32_MCU_OPT_CTRL */
     rdmsr
     mov %eax, %r9d
+    mov $0x02040600, %r10d          /* control enumeration bits including RTM */
+    pext %r10d, %r13d, %r11d        /* compressed control support mask */
+    test %r11d, %r11d
+    jz .Lprobe_mitigation_control_sampled
+    mov %r9d, %eax
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 1224(%rip) /* 153: mitigation control */
+    mov %r11, probe_evidence_words + 1216(%rip) /* 152: mitigation support mask */
+.Lprobe_mitigation_control_sampled:
     test $0x20000000, %r13d         /* IGN_UMONITOR support */
     jz .Lprobe_ignore_umonitor_sampled
     mov $1, %rax
@@ -1554,6 +1602,18 @@ _start:
     xor %ecx, %ecx
     cpuid
     mov %eax, %r14d
+    /* IA32_HWP_STATUS is hardware-set RWC0 feedback: software cannot create
+     * a positive fixture by writing one, but the entered kernel must still
+     * find the notification handshake at reset-zero before it publishes HWP
+     * composition.  Sample it wherever the base register file exists. */
+    test $0x80, %r14d               /* HWP base registers */
+    jz .Lprobe_hwp_feedback_sampled
+    mov $0x777, %ecx                /* IA32_HWP_STATUS */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 1208(%rip) /* 151: HWP feedback */
+.Lprobe_hwp_feedback_sampled:
     /* IA32_HWP_CTL is the persistent package-control polarity.  It is
      * accessible only after the write-once HWP enable is active; when that
      * enable is clear no software can have opened the MSR since reset, so the
@@ -1631,6 +1691,26 @@ _start:
     or %rdx, %rax
     mov %rax, probe_evidence_words + 1056(%rip) /* 132: clock modulation */
 .Lprobe_clock_modulation_done:
+    /* IA32_MISC_ENABLE is vendor-specific mixed state rather than an exact-zero
+     * control word.  Sample the complete architectural register on GenuineIntel
+     * so the Swift predicate can isolate LIMIT_CPUID and XD_DISABLE while
+     * firmware and power bits remain outside the ownership proof; other
+     * vendors keep zero padding. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $0x756e6547, %ebx           /* "Genu" */
+    jne .Lprobe_cpuid_enumeration_done
+    cmp $0x49656e69, %edx           /* "ineI" */
+    jne .Lprobe_cpuid_enumeration_done
+    cmp $0x6c65746e, %ecx           /* "ntel" */
+    jne .Lprobe_cpuid_enumeration_done
+    mov $0x1a0, %ecx                /* IA32_MISC_ENABLE */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 1176(%rip) /* 147: CPUID enumeration control */
+.Lprobe_cpuid_enumeration_done:
     /* Thermal interrupt generation control is live interrupt ownership.
      * Sample both MSRs behind the same CPUID leaf-six enumeration the
      * trampoline uses; machines without the digital thermal sensor facility
@@ -2113,7 +2193,26 @@ _start:
     or %rdx, %rax
     mov %rax, probe_evidence_words + 440(%rip)
 .Lprobe_speculation_done:
+    /* MSR_MEMORY_CTRL is a mixed model-specific word.  Once the probe stack
+     * exists, derive the exact split/UC support mask and sample the complete
+     * register only when at least one control exists; nothing above writes
+     * the register, so this remains the entered-kernel inheritance. */
     lea probe_stack_top(%rip), %rsp
+    call probe_bus_lock_control_mask
+    mov %r11d, %eax
+    and $0x20000000, %eax
+    mov %rax, probe_evidence_words + 1192(%rip) /* 149: split-lock control support */
+    mov %r11d, %eax
+    and $0x10000000, %eax
+    mov %rax, probe_evidence_words + 1200(%rip) /* 150: UC-lock control support */
+    test %r11d, %r11d
+    jz .Lprobe_bus_lock_measurement_done
+    mov $0x33, %ecx                 /* MSR_MEMORY_CTRL */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 1184(%rip) /* 148: bus-lock violation control */
+.Lprobe_bus_lock_measurement_done:
     pushfq
     pop %rax
     mov %rax, probe_evidence_words + 40(%rip)
@@ -2185,6 +2284,45 @@ function probe_ticks
 function probe_evidence
     lea probe_evidence_words(%rip), %rax
     mov (%rax,%rdi,8), %rax
+    ret
+
+/* Return the supported MSR_MEMORY_CTRL bus-lock violation control mask in
+ * r11d: bit 29 for split-lock disable and bit 28 for UC-lock disable, or
+ * zero when neither control is enumerated.  This is probe-machine evidence
+ * collection rather than an ABI function; it clobbers the CPUID/RDMSR
+ * registers and r10. */
+function probe_bus_lock_control_mask
+    xor %r11d, %r11d
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $7, %eax
+    jb .Lprobe_bus_lock_control_mask_done
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %eax, %r10d                 /* maximum leaf-seven subleaf */
+    test $0x40000000, %edx          /* IA32_CORE_CAPABILITIES exists */
+    jz .Lprobe_bus_lock_architectural_uc
+    mov $0xcf, %ecx                 /* IA32_CORE_CAPABILITIES */
+    rdmsr
+    test $0x20, %eax                /* split-lock disable support */
+    jz .Lprobe_bus_lock_core_uc
+    or $0x20000000, %r11d           /* MSR_MEMORY_CTRL bit 29 */
+.Lprobe_bus_lock_core_uc:
+    test $0x10, %eax                /* UC-lock disable support */
+    jz .Lprobe_bus_lock_architectural_uc
+    or $0x10000000, %r11d           /* MSR_MEMORY_CTRL bit 28 */
+.Lprobe_bus_lock_architectural_uc:
+    cmp $2, %r10d
+    jb .Lprobe_bus_lock_control_mask_done
+    mov $7, %eax
+    mov $2, %ecx
+    cpuid
+    test $0x40, %edx                /* architectural UC-lock disable support */
+    jz .Lprobe_bus_lock_control_mask_done
+    or $0x10000000, %r11d           /* MSR_MEMORY_CTRL bit 28 */
+.Lprobe_bus_lock_control_mask_done:
     ret
 
 .macro address_of name, symbol
@@ -2555,12 +2693,14 @@ function probe_enter_trampoline
     mov $0x17d4, %ecx               /* IA32_HW_FEEDBACK_THREAD_CONFIG */
     wrmsr
 .Lprobe_thread_director_poison_done:
-    /* Positive user-wait and user-monitor policy residue immediately before
-     * the jump.  UMWAIT receives the C0.2 disable plus a nonzero maximum-time
-     * bit; where the monitor controls are enumerated, IGN_UMONITOR is cleared
-     * and MON_UMON_MITG set.  The trampoline must restore the control-free,
-     * disarmed, architectural-default handoff without disturbing unrelated
-     * microcode options. */
+    /* Positive user-wait, user-monitor and microcode mitigation policy
+     * residue immediately before the jump.  UMWAIT receives the C0.2 disable
+     * plus a nonzero maximum-time bit; where the monitor controls are
+     * enumerated, IGN_UMONITOR is cleared and MON_UMON_MITG set; where each
+     * side-channel control is enumerated, its mitigation-disable bit is set.
+     * The trampoline must restore the control-free, disarmed,
+     * architectural-default and mitigation-active handoff without disturbing
+     * unrelated microcode options. */
     xor %eax, %eax
     xor %ecx, %ecx
     cpuid
@@ -2569,6 +2709,7 @@ function probe_enter_trampoline
     mov $7, %eax
     xor %ecx, %ecx
     cpuid
+    mov %ebx, %r12d                 /* resource-control enumeration evidence */
     mov %ecx, %r14d                 /* WAITPKG evidence */
     mov %edx, %r15d                 /* ARCH_CAPABILITIES enumeration evidence */
     test $0x20, %r14d               /* WAITPKG */
@@ -2578,15 +2719,123 @@ function probe_enter_trampoline
     mov $0xe1, %ecx                 /* IA32_UMWAIT_CONTROL */
     wrmsr
 .Lprobe_umwait_poison_done:
+    /* Positive resource-control association residue.  A class-of-service or
+     * RMID can be written only inside the implementation's enumerated maximum;
+     * derive one from CPUID rather than inventing a model-specific width.
+     * Leaf 10H resource subleaves enumerate allocation classes, while leaf
+     * 0FH subleaf one enumerates the monitoring RMID width.  If a machine has
+     * only the default association in a category, that category cannot make a
+     * positive fixture and the other category is tried; absence still leaves
+     * architectural zero padding. */
+    test $0x9000, %r12d             /* resource monitoring or allocation */
+    jz .Lprobe_resource_association_poison_done
+    xor %r10d, %r10d                /* positive RMID */
+    xor %r11d, %r11d                /* positive class of service */
+    xor %r9d, %r9d                  /* selected valid event identifier */
+    test $0x8000, %r12d             /* allocation enumeration */
+    jz .Lprobe_resource_association_monitor
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $0x10, %eax
+    jb .Lprobe_resource_association_monitor
+    mov $0x10, %eax
+    xor %ecx, %ecx
+    cpuid
+    mov %ebx, %r8d                  /* allocation resource bitmap */
+    mov $1, %ecx                    /* L3 allocation */
+    test $2, %r8b
+    jnz .Lprobe_resource_association_cos_query
+    inc %ecx                        /* L2 allocation */
+    test $4, %r8b
+    jnz .Lprobe_resource_association_cos_query
+    inc %ecx                        /* memory-bandwidth allocation */
+    test $8, %r8b
+    jz .Lprobe_resource_association_monitor
+.Lprobe_resource_association_cos_query:
+    mov $0x10, %eax
+    cpuid
+    test $0xffff, %edx              /* maximum class of service */
+    jz .Lprobe_resource_association_monitor
+    mov $1, %r11d                   /* class one is inside a nonzero maximum */
+.Lprobe_resource_association_monitor:
+    test $0x1000, %r12d             /* monitoring enumeration */
+    jz .Lprobe_resource_association_write
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $0xf, %eax
+    jb .Lprobe_resource_association_write
+    mov $0xf, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $2, %edx                   /* L3 monitoring resource */
+    jz .Lprobe_resource_association_write
+    mov $0xf, %eax
+    mov $1, %ecx
+    cpuid
+    xor %r9d, %r9d                  /* selected valid event identifier */
+    test $1, %edx                   /* L3 occupancy event */
+    jz .Lprobe_resource_selection_total
+    mov $1, %r9d
+    jmp .Lprobe_resource_selection_rmid
+.Lprobe_resource_selection_total:
+    test $2, %edx                   /* total memory-bandwidth event */
+    jz .Lprobe_resource_selection_local
+    mov $2, %r9d
+    jmp .Lprobe_resource_selection_rmid
+.Lprobe_resource_selection_local:
+    test $4, %edx                   /* local memory-bandwidth event */
+    jz .Lprobe_resource_selection_rmid
+    mov $3, %r9d
+.Lprobe_resource_selection_rmid:
+    test %ecx, %ecx                 /* maximum RMID */
+    jz .Lprobe_resource_association_write
+    mov $1, %r10d                   /* RMID one is inside a nonzero maximum */
+.Lprobe_resource_association_write:
+    mov %r10d, %eax
+    or %r11d, %eax
+    jz .Lprobe_resource_association_written
+    mov %r10d, %eax
+    mov %r11d, %edx
+    mov $0xc8f, %ecx                /* IA32_PQR_ASSOC */
+    wrmsr
+.Lprobe_resource_association_written:
+    test %r9d, %r9d                 /* valid monitoring event selection */
+    jz .Lprobe_resource_association_poison_done
+    mov %r9d, %eax                  /* positive event identifier */
+    mov %r10d, %edx                 /* RMID in bits 41:32 */
+    mov $0xc8d, %ecx                /* IA32_QM_EVTSEL */
+    wrmsr
+.Lprobe_resource_association_poison_done:
+    mov %r15d, %r8d
+    and $0x200, %r8d                /* CPUID.07H:EDX bit 9: SRBDS control */
+    mov %r8d, %r13d                 /* complete microcode control enumeration */
+    xor %r10d, %r10d                /* vulnerable-TSX development poison */
     test $0x20000000, %r15d         /* IA32_ARCH_CAPABILITIES exists */
-    jz .Lprobe_user_wait_poison_done
+    jz .Lprobe_microcode_poison_enumeration_done
     mov $0x10a, %ecx                /* IA32_ARCH_CAPABILITIES */
     rdmsr
-    and $0x60000000, %eax
+    mov %eax, %r11d                 /* complete architectural capabilities */
+    mov %eax, %r9d
+    and $0x62040000, %r9d           /* capability-owned microcode controls */
+    or %r9d, %r13d                  /* leaf-seven and capability enumeration */
+    test $0x80, %r11d               /* TSX-control MSR exists */
+    jz .Lprobe_microcode_poison_enumeration_done
+    test $0x100, %r11d              /* TAA immunity */
+    jnz .Lprobe_microcode_poison_enumeration_done
+    test %r8d, %r8d                 /* SRBDS control exists */
+    jz .Lprobe_microcode_poison_enumeration_done
+    mov $1, %r10d
+.Lprobe_microcode_poison_enumeration_done:
+    test %r13d, %r13d
     jz .Lprobe_user_wait_poison_done
-    mov %eax, %r13d
     mov $0x123, %ecx                /* IA32_MCU_OPT_CTRL */
     rdmsr
+    test %r10d, %r10d
+    jz .Lprobe_rtm_allow_poisoned
+    or $2, %eax                     /* nonzero vulnerable-TSX development policy */
+.Lprobe_rtm_allow_poisoned:
     test $0x20000000, %r13d         /* IGN_UMONITOR implemented */
     jz .Lprobe_ignore_umonitor_poisoned
     and $0xffffffbf, %eax           /* monitoring armed: nonzero risk residue */
@@ -2595,6 +2844,18 @@ function probe_enter_trampoline
     jz .Lprobe_umon_mitigation_poisoned
     or $0x80, %eax                  /* nonzero cache-flush mitigation policy */
 .Lprobe_umon_mitigation_poisoned:
+    test $0x200, %r13d              /* SRBDS control implemented */
+    jz .Lprobe_srbds_poisoned
+    or $1, %eax                     /* nonzero SRBDS mitigation-disable policy */
+.Lprobe_srbds_poisoned:
+    test $0x40000, %r13d            /* fill-buffer clear control implemented */
+    jz .Lprobe_fb_clear_poisoned
+    or $8, %eax                     /* nonzero fill-buffer-clear-disable policy */
+.Lprobe_fb_clear_poisoned:
+    test $0x2000000, %r13d          /* GDS control implemented */
+    jz .Lprobe_gds_poisoned
+    or $0x10, %eax                  /* nonzero GDS mitigation-disable policy */
+.Lprobe_gds_poisoned:
     wrmsr
 .Lprobe_user_wait_poison_done:
     /* Positive hardware duty-cycle residue.  Enabling the package control
@@ -3753,6 +4014,49 @@ function probe_enter_trampoline
     wrmsr
     stui                            /* UIF one: independent delivery-mask residue */
 .Lpoison_uintr_file_done:
+    mov %r14, %rdx
+    mov %r15, %rcx
+    /* Positive bus-lock violation residue is execution policy rather than
+     * live memory traffic: the split/UC disable bits only change how a later
+     * locked access faults.  Arm exactly the controls the machine enumerates
+     * after all feature probing above; the short remainder uses no split or
+     * uncacheable locked memory access. */
+    mov %rdx, %r14
+    mov %rcx, %r15
+    call probe_bus_lock_control_mask
+    test %r11d, %r11d
+    jz .Lpoison_bus_lock_control_done
+    mov $0x33, %ecx                 /* MSR_MEMORY_CTRL */
+    rdmsr
+    or %r11d, %eax                  /* enumerated split/UC disable controls */
+    wrmsr
+.Lpoison_bus_lock_control_done:
+    mov %r14, %rdx
+    mov %r15, %rcx
+    /* Positive CPUID-enumeration residue is deliberately armed only after
+     * every feature probe above: while LIMIT_CPUID is set, later CPUID leaf
+     * admission would itself be corrupted, and XD_DISABLE hides the extended
+     * leaf's execute-protection evidence.  The few remaining instructions use
+     * no CPUID.  Preserve the trampoline inputs in rcx and rdx across the
+     * vendor check and MSR write; every scratch register clobbered here is
+     * poisoned immediately below anyway. */
+    mov %rdx, %r14
+    mov %rcx, %r15
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $0x756e6547, %ebx           /* "Genu" */
+    jne .Lpoison_cpuid_enumeration_done
+    cmp $0x49656e69, %edx           /* "ineI" */
+    jne .Lpoison_cpuid_enumeration_done
+    cmp $0x6c65746e, %ecx           /* "ntel" */
+    jne .Lpoison_cpuid_enumeration_done
+    mov $0x1a0, %ecx                /* IA32_MISC_ENABLE */
+    rdmsr
+    bts $22, %rax                   /* LIMIT_CPUID */
+    bts $2, %rdx                    /* bit 34: XD_DISABLE */
+    wrmsr
+.Lpoison_cpuid_enumeration_done:
     mov %r14, %rdx
     mov %r15, %rcx
     stac

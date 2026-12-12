@@ -62,6 +62,7 @@ import Testing
   #expect(off?.reason == .shutdown && off?.hypercall == nil && off?.registerIndex == 0)
   #expect(decode(0x8400_0009)?.reason == .reset)
   #expect(decode(0x8400_0012)?.reason == .reset)
+  #expect(decode(0xc400_0012)?.reason == .reset)
   let cpuOn = decode(0x8400_0003)
   #expect(cpuOn?.reason == .hypercall && cpuOn?.hypercall?.kind == .hvc)
 }
@@ -85,6 +86,8 @@ import Testing
   #expect(decode(extensionID: 0x5352_5354, resetType: 0)?.reason == .shutdown)
   #expect(decode(extensionID: 0x5352_5354, resetType: 1)?.reason == .reset)
   #expect(decode(extensionID: 0x5352_5354, resetType: 2)?.reason == .reset)
+  #expect(decode(extensionID: 0x5352_5354, resetType: 0x1234_0000_0000_0000)?.reason == .shutdown)
+  #expect(decode(extensionID: 0x5352_5354, resetType: 0xffff_0000_0000_0002)?.reason == .reset)
   let reserved = decode(extensionID: 0x5352_5354, resetType: 3)
   #expect(reserved?.reason == .hypercall && reserved?.hypercall?.kind == .sbiEcall)
   #expect(decode(extensionID: 0x5352_5354, function: 1, resetType: 1)?.reason == .hypercall)

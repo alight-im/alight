@@ -22,6 +22,24 @@ public enum HostedBlockingScopedConditionResult<R: ~Copyable>: ~Copyable {
   case unbound
 }
 
+/// Result of a scoped current-thread dynamic-phase arrival section.
+/// `.released`, `.timeout`, `.cancelled`, `.alreadyArrived`, `.full` and
+/// `.invalidRegistration` preserve the advanced composition's exact evidence
+/// together with the body result. `.invalid` is upfront zero-thread or
+/// dead-registration refusal from the primitive composition and runs no
+/// body; `.unbound` means the calling host thread owned no machine binding
+/// and neither primitive state nor the body was touched.
+public enum HostedBlockingScopedPhaserArrivalResult<R: ~Copyable>: ~Copyable {
+  case released(R)
+  case timeout(R)
+  case cancelled(R)
+  case alreadyArrived(R)
+  case full(R)
+  case invalidRegistration(R)
+  case invalid
+  case unbound
+}
+
 /// Current-thread blocking forms of the hosted exactly-once cell, condition
 /// variable, phase barrier and work group.
 ///
@@ -484,6 +502,70 @@ extension HostedPhaser {
       registration, thread: thread, context: context,
       pause: pause, deadline: deadline, machine: &boundary,
       mask: mask, restore: restore)
+  }
+
+  /// Run `body` as the phase work of the calling thread's registered party,
+  /// then arrive and resolve the generation wait through the advanced scoped
+  /// composition. The bound identity is resolved once at entry; `.unbound`
+  /// performs no state access and runs no body. Normal completion preserves
+  /// whether the party was released, its arrival was retracted by timeout or
+  /// cancellation, the arrival was a never-counted duplicate, or retirement
+  /// won the race against the arrival edge — each paired with the body
+  /// result. `.invalid` is the advanced composition's upfront zero-thread or
+  /// dead-registration refusal and runs no body.
+  public func withArrivalCurrentThreadBlocking<R: ~Copyable>(
+    _ registration: PhaserRegistration,
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedPhaserArrivalResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try phaser.withArrivalBlocking(
+      registration, thread: thread, context: context, pause: pause,
+      deadline: deadline, machine: &boundary, body)
+    {
+    case .released(let value): return .released(value)
+    case .timeout(let value): return .timeout(value)
+    case .cancelled(let value): return .cancelled(value)
+    case .alreadyArrived(let value): return .alreadyArrived(value)
+    case .full(let value): return .full(value)
+    case .invalidRegistration(let value): return .invalidRegistration(value)
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withArrivalCurrentThreadBlocking`. Entry
+  /// validation, primitive arrival and retraction edges keep their exact
+  /// mask/restore pairing; host parking and the body remain outside the
+  /// architecture mask.
+  public func withArrivalCurrentThreadBlockingInterrupts<R: ~Copyable>(
+    _ registration: PhaserRegistration,
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedPhaserArrivalResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try phaser.withArrivalBlockingInterrupts(
+      registration, thread: thread, context: context, pause: pause,
+      deadline: deadline, machine: &boundary,
+      mask: mask, restore: restore, body)
+    {
+    case .released(let value): return .released(value)
+    case .timeout(let value): return .timeout(value)
+    case .cancelled(let value): return .cancelled(value)
+    case .alreadyArrived(let value): return .alreadyArrived(value)
+    case .full(let value): return .full(value)
+    case .invalidRegistration(let value): return .invalidRegistration(value)
+    case .invalid: return .invalid
+    }
   }
 }
 

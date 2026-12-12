@@ -333,3 +333,45 @@ private let controlBits: UInt64 = 1 << 11 | 1 << 16 | 1 << 17 | 1 << 18 | 1 << 2
     #expect(machine?.contains(.avx2) == true)
   }
 }
+
+@Test func x64GuestFeatureProjectionBindsSystemStateCapabilitiesExactly() {
+  let machineComponents: UInt64 = 0xe7
+  let none = X64GuestFeatures(rawValue: 0)
+  #expect(none.extendedStateComponents(offerable: machineComponents) == 3)
+
+  let avx = X64GuestFeatures(rawValue: X64GuestFeatures.avx.rawValue)
+  #expect(avx.extendedStateComponents(offerable: machineComponents) == 7)
+  #expect(X64GuestFeatures.all.extendedStateComponents(offerable: machineComponents) == machineComponents)
+  // Non-vector components outside the XSAVE offerable closure pass through
+  // unchanged; the capabilities constructor below still validates the whole
+  // resulting contract.
+  #expect(X64GuestFeatures.all.extendedStateComponents(offerable: 0x1e7) == 0x1e7)
+  // A dependent group constructed without its dependency is malformed and
+  // never projects a partial XCR0 contract.
+  #expect(X64GuestFeatures(rawValue: X64GuestFeatures.avx2.rawValue).extendedStateComponents(offerable: machineComponents) == nil)
+
+  guard let capabilities = X64GuestFeatures.all.systemCapabilities(
+    guestPhysicalBits: 44, cr4Allowed: controlBits,
+    machineExtendedStateComponents: machineComponents, rdtscp: true)
+  else {
+    Issue.record("coherent x64 system capabilities refused")
+    return
+  }
+  #expect(capabilities.guestPhysicalBits == 44)
+  #expect(capabilities.cr4Allowed == controlBits)
+  #expect(capabilities.extendedStateComponents == machineComponents)
+  #expect(capabilities.rdtscp)
+
+  guard let narrowed = avx.systemCapabilities(
+    guestPhysicalBits: 44, cr4Allowed: controlBits,
+    machineExtendedStateComponents: machineComponents, rdtscp: false)
+  else {
+    Issue.record("narrowed x64 system capabilities refused")
+    return
+  }
+  #expect(narrowed.extendedStateComponents == 7)
+  #expect(!narrowed.rdtscp)
+  #expect(X64GuestFeatures.all.systemCapabilities(
+    guestPhysicalBits: 44, cr4Allowed: 1 << 13,
+    machineExtendedStateComponents: machineComponents, rdtscp: true) == nil)
+}

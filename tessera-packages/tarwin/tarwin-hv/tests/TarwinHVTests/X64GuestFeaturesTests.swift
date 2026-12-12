@@ -137,6 +137,12 @@ private func answer(_ cpuid: X64GuestCpuid, _ leaf: UInt32, _ subleaf: UInt32 = 
     leaf == 0xd && subleaf == 0 ? X64CpuidResult(7, 0, 0, 0) : fullHost(leaf, subleaf)
   }
   #expect(noState == X64GuestFeatures.all.subtracting(.avx512))
+  // YMM state without its architectural SSE state sibling is not usable AVX
+  // evidence, so every dependent vector generation disappears with it.
+  let ymmWithoutSSEState = X64GuestFeatures.host { leaf, subleaf in
+    leaf == 0xd && subleaf == 0 ? X64CpuidResult(5, 0, 0, 0) : fullHost(leaf, subleaf)
+  }
+  #expect(ymmWithoutSSEState == [.sse4, .aes, .sha])
   let noSave = X64GuestFeatures.host { leaf, subleaf in
     var r = fullHost(leaf, subleaf)
     if leaf == 1 { r.ecx &= ~(1 << 26) }

@@ -72,9 +72,13 @@ final class PageTableEntryValidationTests: XCTestCase {
     // User read-write data.
     XCTAssertTrue(allowed(arm(address: page, userAccess: true), .aarch64, space: .user, role: .anonymous))
     XCTAssertTrue(
-      allowed(x64(address: page, writable: true, user: true), .x64, space: .user, role: .anonymous))
+      allowed(
+        x64(address: page, writable: true, user: true) | 0x60,
+        .x64, space: .user, role: .anonymous))
     XCTAssertTrue(
-      allowed(rv(address: page, r: true, w: true, user: true), .rv64, space: .user, role: .anonymous))
+      allowed(
+        rv(address: page, r: true, w: true, user: true) | 0xc0,
+        .rv64, space: .user, role: .anonymous))
     // User read-execute signed code.
     XCTAssertTrue(
       allowed(
@@ -869,6 +873,26 @@ final class PageTableEntryValidationTests: XCTestCase {
     // a sealed tracked leaf retain anonymous user-data ownership.
     XCTAssertTrue(allowed(writableClean, .x64, space: .user, role: .anonymous))
     XCTAssertTrue(allowed(writableDirty, .x64, space: .user, role: .anonymous))
+
+    // Without the marker there is no exact clean-evidence owner. Publication
+    // of untracked writable anonymous memory is the conservative dirty form;
+    // hardware can set D but no untracked owner ever clears it. A read-only
+    // leaf remains outside the rule because sealing removes write authority.
+    let untrackedDirty = x64(address: page, writable: true, user: true) | accessed | dirty
+    let untrackedClean = x64(address: page, writable: true, user: true) | accessed
+    XCTAssertTrue(allowed(untrackedDirty, .x64, space: .user, role: .anonymous))
+    XCTAssertFalse(allowed(untrackedClean, .x64, space: .user, role: .anonymous))
+    XCTAssertTrue(
+      allowed(x64(address: page, user: true), .x64, space: .user, role: .anonymous))
+    let largeUntrackedDirty = x64(address: 0x4020_0000, writable: true, user: true, large: true)
+      | accessed | dirty
+    XCTAssertTrue(
+      allowed(largeUntrackedDirty, .x64, depth: 1, space: .user, role: .anonymous))
+    XCTAssertFalse(
+      allowed(
+        largeUntrackedDirty & ~dirty, .x64, depth: 1,
+        space: .user, role: .anonymous))
+
     let sealedTracked = x64(address: page, user: true) | marker
     XCTAssertTrue(allowed(sealedTracked, .x64, space: .user, role: .anonymous))
     XCTAssertFalse(allowed(sealedTracked, .x64, space: .user, role: .guestRam))
@@ -910,15 +934,65 @@ final class PageTableEntryValidationTests: XCTestCase {
     let x64Shadow = x64(address: page) | (UInt64(1) << 6)
     XCTAssertTrue(allowed(x64Shadow, .x64, space: .kernel, role: .kernelData))
     XCTAssertFalse(allowed(x64Shadow, .x64, space: .kernel, role: .signedImageCode))
+    let x64UserShadow = x64(address: page, user: true) | (UInt64(1) << 6)
+    XCTAssertTrue(allowed(x64UserShadow, .x64, space: .user, role: .anonymous))
+
+    // Tarwin's user and supervisor shadow-stack constructors publish only a
+    // final-level 4 KiB write-back leaf without a protection key or global
+    // lifetime. The same W-clear/D-set control-flow encoding in a large,
+    // cache-altered, keyed or global leaf is not a produced shadow stack.
+    let x64LargeShadow = x64(address: 0x4020_0000, large: true) | (UInt64(1) << 6)
+    XCTAssertFalse(
+      allowed(x64LargeShadow, .x64, depth: 1, space: .kernel, role: .kernelData))
+    XCTAssertFalse(
+      allowed(
+        x64Shadow | (UInt64(1) << 4) | (UInt64(1) << 3), .x64,
+        space: .kernel, role: .kernelData))
+    XCTAssertFalse(
+      allowed(x64Shadow | (UInt64(1) << 8), .x64, space: .kernel, role: .kernelData))
+    let userKeys = ProtectedPageTableFormat.x64(
+      la57: false, page1GiB: false, userProtectionKeys: true)
+    XCTAssertFalse(
+      allowed(
+        x64UserShadow | (UInt64(1) << 59), .x64, space: .user,
+        role: .anonymous, format: userKeys))
 
     // rv64 Zicfiss uses the final-level W-without-R encoding for the same
-    // control-flow-only write authority, in both privilege halves.
+    // control-flow-only write authority, in both privilege halves. Kernel
+    // publication is complete with A/D set; aging may later clear A but no
+    // owner clears D from shadow memory.
+    let rvKernelShadow = rv(address: page, w: true) | 0xc0
+    XCTAssertTrue(allowed(rvKernelShadow, .rv64, space: .kernel, role: .kernelData))
     XCTAssertTrue(
-      allowed(rv(address: page, w: true), .rv64, space: .kernel, role: .kernelData))
+      allowed(rvKernelShadow & ~(UInt64(1) << 6), .rv64, space: .kernel, role: .kernelData))
+    XCTAssertFalse(
+      allowed(rvKernelShadow & ~(UInt64(1) << 7), .rv64, space: .kernel, role: .kernelData))
     XCTAssertTrue(
       allowed(rv(address: page, w: true, user: true), .rv64, space: .user, role: .anonymous))
     XCTAssertFalse(
       allowed(rv(address: page, w: true, user: true), .rv64, space: .user, role: .signedImageCode))
+
+    // The dedicated rv64 shadow constructors have no NAPOT, cache-policy,
+    // global or extended-metadata variant. Those bits are not decoration on
+    // the control-flow encoding: they change the translation extent, memory
+    // ordering, lifetime or software ownership contract.
+    XCTAssertFalse(
+      allowed(
+        rv(address: 0x4001_8000, w: true, user: true) | (UInt64(1) << 63),
+        .rv64, space: .user, role: .anonymous))
+    XCTAssertFalse(
+      allowed(
+        rvKernelShadow | (UInt64(2) << 61), .rv64,
+        space: .kernel, role: .kernelData))
+    XCTAssertFalse(
+      allowed(
+        rvKernelShadow | (UInt64(1) << 5), .rv64,
+        space: .kernel, role: .kernelData))
+    let extended = ProtectedPageTableFormat.rv64(sv57: false, extendedSoftwareBits: true)
+    XCTAssertFalse(
+      allowed(
+        rvKernelShadow | (UInt64(1) << 59), .rv64, space: .kernel,
+        role: .kernelData, format: extended))
   }
 
   func testMemoryAttributeSelectorsAreExactMachineEncodings() throws {
@@ -964,7 +1038,7 @@ final class PageTableEntryValidationTests: XCTestCase {
     // complete fixed image. Reset/legacy aliases for WT, UC- and the duplicate
     // entries are foreign memory-type contracts rather than spelling variants.
     for index in [UInt64(0), 3, 6] {
-      var word = x64(address: page, writable: true, user: true)
+      var word = x64(address: page, writable: true, user: true) | 0x60
       if index & 4 != 0 { word |= 1 << 7 }
       if index & 2 != 0 { word |= 1 << 4 }
       if index & 1 != 0 { word |= 1 << 3 }
@@ -1138,6 +1212,29 @@ final class PageTableEntryValidationTests: XCTestCase {
     let writableTracked = rv(address: page, r: true, w: true, user: true)
       | marker | (UInt64(1) << 6)
     XCTAssertTrue(allowed(writableTracked, .rv64, space: .user, role: .anonymous))
+
+    // An unmarked writable ordinary anonymous leaf is untracked. Its only
+    // produced writable form is conservatively dirty: the walker may set D,
+    // but no untracked owner clears it or reinterprets D-clear as exact clean
+    // evidence. Sealed read-only memory and shadow-stack control-flow memory
+    // are outside that ordinary writable-data publication rule.
+    let untrackedDirty = rv(address: page, r: true, w: true, user: true) | 0xc0
+    let untrackedClean = rv(address: page, r: true, w: true, user: true)
+      | (UInt64(1) << 6)
+    XCTAssertTrue(allowed(untrackedDirty, .rv64, space: .user, role: .anonymous))
+    XCTAssertFalse(allowed(untrackedClean, .rv64, space: .user, role: .anonymous))
+    XCTAssertTrue(
+      allowed(rv(address: page, r: true, user: true), .rv64, space: .user, role: .anonymous))
+    XCTAssertTrue(
+      allowed(rv(address: page, w: true, user: true), .rv64, space: .user, role: .anonymous))
+    let largeUntrackedDirty = rv(address: 0x4200_0000, r: true, w: true, user: true) | 0xc0
+    XCTAssertTrue(
+      allowed(largeUntrackedDirty, .rv64, depth: 1, space: .user, role: .anonymous))
+    XCTAssertFalse(
+      allowed(
+        largeUntrackedDirty & ~(UInt64(1) << 7), .rv64, depth: 1,
+        space: .user, role: .anonymous))
+
     let sealedTracked = rv(address: page, r: true, user: true)
       | marker | (UInt64(1) << 6) | (UInt64(1) << 7)
     XCTAssertTrue(allowed(sealedTracked, .rv64, space: .user, role: .anonymous))
@@ -1193,7 +1290,8 @@ final class PageTableEntryValidationTests: XCTestCase {
     // Svnapot's final-level encoding is N=1 with PPN[3:0]=0b1000. The base is
     // therefore the aligned 64 KiB frame plus the architectural half-pattern.
     let encodedAddress: UInt64 = 0x4001_8000
-    let napot = rv(address: encodedAddress, r: true, w: true, user: true) | (UInt64(1) << 63)
+    let napot = rv(address: encodedAddress, r: true, w: true, user: true)
+      | (UInt64(1) << 63) | 0xc0
     XCTAssertTrue(allowed(napot, .rv64, space: .user, role: .anonymous))
     let napotCode = rv(address: encodedAddress, r: true, x: true, user: true) | (UInt64(1) << 63)
     XCTAssertTrue(allowed(napotCode, .rv64, space: .user, role: .signedImageCode))
@@ -1333,7 +1431,7 @@ final class PageTableEntryValidationTests: XCTestCase {
         closeAlias: { events.append("close"); return true },
         unmaskInterrupts: { _ in events.append("unmask") })
     }
-    let good = x64(address: 0x7000, writable: true, user: true)
+    let good = x64(address: 0x7000, writable: true, user: true) | 0x60
     XCTAssertEqual(attempt(good, role: .anonymous), .written)
     XCTAssertEqual(stored, [good])
     XCTAssertEqual(events, ["mask", "open", "store", "close", "unmask"])
@@ -1356,7 +1454,8 @@ final class PageTableEntryValidationTests: XCTestCase {
         for index in 0..<count {
           let address = UInt64(index) << 12
           if pageTableEntryWriteAllowed(
-            x64(address: address, writable: true, user: true), architecture: .x64,
+            x64(address: address, writable: true, user: true) | 0x60,
+            architecture: .x64,
             depthFromLeaf: 0, space: .user, targetRole: { _, _ in .anonymous })
           {
             admitted += 1

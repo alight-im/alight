@@ -687,6 +687,17 @@ private func decodeX64(
   // Treating that control-flow write authority as absent would let immutable
   // or read-only backing be used for mutable return state.
   let controlFlowWritable = !bit(word, 1) && bit(word, 6)
+  if controlFlowWritable {
+    // Tarwin publishes shadow-stack memory only as one final-level 4 KiB
+    // write-back leaf with no protection key or global translation lifetime.
+    // The user and supervisor constructors have that exact shape: thread
+    // shadow storage is ordinary memory whose control-flow writes are the
+    // only mutation authority, not a large-page, cache-policy or protection-
+    // key object. A W-clear/D-set word outside that shape is a foreign use
+    // of the control-flow encoding rather than a spelling of the same leaf.
+    guard depth == 0, memoryAttribute == 0, protectionKeyBits == 0, !bit(word, 8)
+    else { return nil }
+  }
   // Architecturally ignored software bits are not noise in a protected write.
   // Bits 9:10 and 52:58 have no Tarwin owner. Bit 11 is the memory manager's
   // sole x64 dirty-tracking ownership mark: ordinary user data only, never an
@@ -745,7 +756,21 @@ private func decodeRV64(
     // Zicfiss gives the W-without-R final-level encoding to shadow-stack
     // memory. The W+X-without-R encoding remains reserved, and the
     // shadow-stack encoding is not defined for a large or NAPOT leaf level.
-    guard depth == 0, !executable else { return nil }
+    // Tarwin's dedicated user and supervisor constructors have no cache,
+    // global or metadata variant: the memory must be PBMT=PMA because only
+    // ordinary memory has shadow-stack store semantics, the dedicated kernel
+    // insertion is explicitly non-global, and the extended-metadata insertion
+    // operations construct ordinary readable leaves rather than control-flow
+    // state. Supervisor publication is complete, so D is set exactly as in
+    // the constructor; dirty tracking never consumes or re-arms a shadow
+    // leaf. A remains mutable access evidence and may be aged clear while D
+    // is preserved.
+    guard depth == 0, !executable, !contiguous, memoryType == 0, !bit(word, 5),
+      extendedMetadata == 0
+    else { return nil }
+    if !user {
+      guard bit(word, 7) else { return nil }
+    }
   } else {
     // No other write-without-read encoding exists. Execute-only and
     // read/execute combinations remain architectural leaf permissions.
@@ -913,8 +938,20 @@ public func pageTableEntryWriteAllowed(
     // machine dirty evidence. It has the same ordinary user-data backing
     // boundary as rv64 bit 8: anonymous memory, not guest RAM or an immutable
     // or kernel-owned frame that never entered writeback/copy-out ownership.
-    if architecture == .x64 && word & (UInt64(1) << 11) != 0 {
-      guard role == .anonymous else { return false }
+    // Without the mark, a writable ordinary anonymous leaf is untracked. The
+    // translation format publishes such a leaf in the conservative
+    // already-dirty form because publication itself is the last certain write
+    // observation, and no owner later clears evidence it is not tracking. A
+    // writable unmarked leaf with D clear is therefore not live conservative
+    // state and must not be reinterpreted as exact clean evidence. The
+    // control-flow W-clear/D-set encoding is outside this ordinary writable
+    // data lifecycle.
+    if architecture == .x64 {
+      if bit(word, 11) {
+        guard role == .anonymous else { return false }
+      } else if user, role == .anonymous, bit(word, 1) {
+        guard bit(word, 6) else { return false }
+      }
     }
     // In the direct layout an aarch64 leaf with DBM set is in the same
     // memory-manager dirty-data lifecycle. It is writable authority even when
@@ -931,9 +968,18 @@ public func pageTableEntryWriteAllowed(
     // user/non-executable encoding. A signed or sealed code frame can be
     // mapped read-only for inspection, but it was never writable data whose
     // writeback lifecycle the memory manager may own. Anonymous memory is the
-    // user-reachable ordinary-data role in that lifecycle.
-    if architecture == .rv64 && word & (UInt64(1) << 8) != 0 {
-      guard role == .anonymous else { return false }
+    // user-reachable ordinary-data role in that lifecycle. As on x64, an
+    // unmarked writable ordinary anonymous leaf is untracked and remains in
+    // the conservative already-dirty form: hardware never clears D and no
+    // untracked owner consumes the evidence. The write-without-read
+    // shadow-stack encoding is control-flow memory, not ordinary writable
+    // data, and is outside this publication rule.
+    if architecture == .rv64 {
+      if bit(word, 8) {
+        guard role == .anonymous else { return false }
+      } else if user, role == .anonymous, bit(word, 1), bit(word, 2) {
+        guard bit(word, 7) else { return false }
+      }
     }
     // Tarwin's x64 encrypted-memory constructors never encrypt device MMIO:
     // encryption is a memory-semantic alias, not a device access control.

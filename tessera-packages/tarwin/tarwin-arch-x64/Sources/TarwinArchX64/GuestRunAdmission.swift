@@ -30,6 +30,24 @@ private func x64GuestStateSelectsLA57(_ cr4: UInt64) -> Bool {
   cr4 & (1 << 12) != 0
 }
 
+/// Whether the machine-wide hardware evidence can preserve every extended
+/// component a guest contract offers. The x87/SSE/AVX triple is part of the
+/// mandatory x64 closure and needs no optional bit here; the three eager
+/// ZMM/opmask components are optional machine state and must exist on every
+/// CPU before a capabilities contract may offer them, even if the particular
+/// stopped image currently has them disabled in XCR0.
+@_semantics("tarwin.context.any")
+private func x64MachineAdmitsOfferedExtendedState(
+  _ components: UInt64,
+  machine: X64ProcessorSetFeatures
+) -> Bool {
+  if components & 0xe0 != 0 {
+    guard machine.machineWideOptionalMachineFeatures?.avx512.xsaveComponents == true
+    else { return false }
+  }
+  return true
+}
+
 /// Cross-state admission of one production Intel VMX entry.
 ///
 /// Nil is fail-closed admission evidence; no field is normalized into a
@@ -59,6 +77,8 @@ public struct X64VMXGuestRunAdmission: Equatable, Sendable {
     guard machine.supportsTarwin, machine.vmxMandatoryOnEveryCPU,
       let widths = machine.machineWideAddressWidths,
       X64GuestSystemState.valid(system.words, capabilities: systemCapabilities),
+      x64MachineAdmitsOfferedExtendedState(
+        systemCapabilities.extendedStateComponents, machine: machine),
       x64EPTPValid(eptp, physicalBits: widths.physicalAddressBits),
       systemCapabilities.guestPhysicalBits <= widths.physicalAddressBits
     else { return nil }
@@ -68,12 +88,15 @@ public struct X64VMXGuestRunAdmission: Equatable, Sendable {
     // closure that already requires exactly those IA32_VMX_EPT_VPID_CAP bits
     // on every inserted CPU.
 
-    // Guest state selecting five-level paging binds the machine, not only
-    // the CPU that captured the image: migration must never carry the vCPU
-    // onto a processor that cannot execute its translation regime.
+    // Guest state and the CR4 contract validating it both bind the machine,
+    // not only the CPU that captured the image. Even when the current image
+    // has LA57 clear, offering the bit would admit a later migrated image no
+    // processor here can execute.
     let cr4 = system.words[X64GuestSystemStateLayout.cr4]
-    if x64GuestStateSelectsLA57(cr4) {
-      guard machine.featureIsMachineWide(.la57) else { return nil }
+    if x64GuestStateSelectsLA57(cr4)
+      || x64GuestStateSelectsLA57(systemCapabilities.cr4Allowed)
+    {
+      guard machine.admitsMachineWidePagingMode(la57: true) else { return nil }
     }
 
     // The lease is valid only as the exact current-generation proof of the
@@ -119,6 +142,8 @@ public struct X64SVMGuestRunAdmission: Equatable, Sendable {
     guard machine.supportsTarwin, machine.svmMandatoryOnEveryCPU,
       let widths = machine.machineWideAddressWidths,
       X64GuestSystemState.valid(system.words, capabilities: systemCapabilities),
+      x64MachineAdmitsOfferedExtendedState(
+        systemCapabilities.extendedStateComponents, machine: machine),
       systemCapabilities.guestPhysicalBits <= widths.physicalAddressBits
     else { return nil }
 
@@ -133,8 +158,10 @@ public struct X64SVMGuestRunAdmission: Equatable, Sendable {
     guard nestedPagingRoot <= physicalLimit - 4096 else { return nil }
 
     let cr4 = system.words[X64GuestSystemStateLayout.cr4]
-    if x64GuestStateSelectsLA57(cr4) {
-      guard machine.featureIsMachineWide(.la57) else { return nil }
+    if x64GuestStateSelectsLA57(cr4)
+      || x64GuestStateSelectsLA57(systemCapabilities.cr4Allowed)
+    {
+      guard machine.admitsMachineWidePagingMode(la57: true) else { return nil }
     }
 
     guard lease.asid != 0, lease.asid < pool.count,

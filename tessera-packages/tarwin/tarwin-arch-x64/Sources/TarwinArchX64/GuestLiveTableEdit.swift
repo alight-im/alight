@@ -154,17 +154,52 @@ public func x64GuestLiveEdit(
   }
 }
 
+/// The exact AMD ASID lease whose VMRUN must consume a live-edit
+/// TLB_CONTROL flush. AMD ASIDs are tags in one logical processor's TLB,
+/// not machine-wide translation namespaces: the same number may concurrently
+/// name another guest in another CPU's pool, and after a generation wrap the
+/// same CPU's old entries are not ownership evidence for the new epoch. The
+/// assignment's number, pool owner and generation therefore travel together.
+public struct X64SVMLiveEditContext: Equatable, Sendable {
+  /// Nonzero VMCB ASID of the lease.
+  public let asid: UInt32
+  /// CPU-pool generation of the lease.
+  public let generation: UInt64
+  /// Dense logical processor owning the pool that issued the lease.
+  public let owner: UInt64
+
+  /// Preserve the freshness proof of a lease produced by `X64SVMASIDPool`.
+  /// Nil is evidence no correctly formed CPU-local pool could have issued:
+  /// ASID or generation zero, or an owner outside Tarwin's dense processor
+  /// namespace. The pool's count and serialization remain composition
+  /// evidence; this value never turns a bare number into ownership.
+  @_semantics("tarwin.context.any")
+  public init?(assignment: X64SVMASIDAssignment) {
+    guard assignment.asid != 0, assignment.generation != 0,
+      X64LogicalProcessor.valid(assignment.owner)
+    else { return nil }
+    asid = assignment.asid
+    generation = assignment.generation
+    owner = assignment.owner
+  }
+}
+
 /// The translation context one live edit's invalidation retires. This is
-/// the exact context evidence of the owning guest root: INVEPT's EP4TA
-/// qualification is the EPTP itself, and SVM retirement is scoped to the
-/// nonzero ASID whose VMRUN consumes the TLB_CONTROL operation.
+/// the exact context evidence of the owning guest root or lease: INVEPT's
+/// EP4TA qualification is machine-wide because it names the EPT root itself,
+/// while an SVM ASID is exact only as one CPU-local assignment triple. An
+/// SVM value is one obligation for that owner's next suitable VMRUN, never
+/// a broadcast token that can be carried to another CPU or reused after a
+/// generation transition.
 public enum X64GuestLiveEditTarget: Equatable, Sendable {
   /// One Intel EPT translation context, named by its EPTP in Tarwin's
   /// validated four-level shape.
   case ept(eptp: UInt64)
-  /// One AMD SVM translation context. ASID zero is the host's own tag and
-  /// is never a guest context.
-  case svm(asid: UInt32)
+  /// One AMD SVM CPU-local translation lease. Composition derives one such
+  /// target for every cached lease whose translations the shared guest
+  /// physical edit may have reached; it does not widen one lease into a
+  /// machine-wide ASID namespace.
+  case svm(context: X64SVMLiveEditContext)
 
   @_semantics("tarwin.context.any")
   public var format: X64GuestTableFormat {
@@ -187,17 +222,21 @@ public enum X64GuestLiveEditInvalidation: Equatable, Sendable {
   /// Every translation derived from this EPTP, on every logical CPU that
   /// may hold one.
   case eptContext(eptp: UInt64)
-  /// Every translation of this nonzero ASID, global-scope guest entries
-  /// included, on every logical CPU whose TLB may hold one.
-  case svmCurrentASID(asid: UInt32)
+  /// Every translation of this exact CPU-local ASID lease, global-scope
+  /// guest entries included. The operation is consumed by VMRUN on the
+  /// lease's owning logical CPU; it is not evidence about the same numeric
+  /// ASID in another CPU pool or generation.
+  case svmCurrentASID(context: X64SVMLiveEditContext)
 }
 
 /// The invalidation an edit in `target`'s context must complete before the
 /// sequence continues. Validation is of the context evidence alone: the
 /// uniform scope means no geometry input can refine it, but malformed
 /// context evidence — an EPTP outside the discovered physical width or with
-/// the wrong shape, or ASID zero — is nil rather than a fence scoped to the
-/// wrong guest.
+/// the wrong shape — is nil rather than a fence scoped to the wrong guest.
+/// The SVM lease value is already validated at construction; its number,
+/// owner and generation are inseparable here because TLB_CONTROL has no
+/// operand that could re-scope the operation after they are separated.
 @_semantics("tarwin.context.any")
 public func x64GuestLiveEditInvalidation(
   target: X64GuestLiveEditTarget, physicalBits: UInt8
@@ -206,10 +245,71 @@ public func x64GuestLiveEditInvalidation(
   case .ept(let eptp):
     guard x64EPTPValid(eptp, physicalBits: physicalBits) else { return nil }
     return .eptContext(eptp: eptp)
-  case .svm(let asid):
-    guard asid != 0 else { return nil }
-    return .svmCurrentASID(asid: asid)
+  case .svm(let context):
+    return .svmCurrentASID(context: context)
   }
+}
+
+/// The SVM half of one live edit's invalidation, after CPU capability
+/// admission. `context` remains part of the value because the flush control
+/// byte alone is not scoped evidence: it must be joined into the VMRUN of
+/// the vCPU entering under this exact lease on this exact CPU pool.
+public struct X64SVMLiveEditFlush: Equatable, Sendable {
+  public let context: X64SVMLiveEditContext
+  public let flush: X64SVMTLBFlush
+
+  /// Bind an admitted flush to the lease it retires. The non-global form is
+  /// never sufficient for a guest-physical table edit: NPT translations may
+  /// carry global-scope guest entries, and dropping them would leave the old
+  /// translation usable after the sequence continued. The all-ASIDs forms
+  /// are correct broad evidence.
+  @_semantics("tarwin.context.any")
+  public init?(context: X64SVMLiveEditContext, flush: X64SVMTLBFlush) {
+    guard flush != .currentASIDNonGlobal else { return nil }
+    self.context = context
+    self.flush = flush
+  }
+
+  /// Join this edit obligation with a TLB_CONTROL operation already pending
+  /// for the same VMRUN. No operation may overwrite another: generation-wrap
+  /// and independent edit obligations are retired by the narrowest operation
+  /// covering both, exactly as `x64SVMTLBControlJoin` defines.
+  @_semantics("tarwin.context.any")
+  public func controlJoining(
+    pending: X64SVMTLBControlOperation
+  ) -> X64SVMTLBControlOperation {
+    x64SVMTLBControlJoin(pending, flush.operation)
+  }
+}
+
+/// Admit the EPT execution of one live-edit invalidation. Only the matching
+/// context form can execute; an SVM lease has no INVEPT interpretation. The
+/// returned value already records whether hardware required the broad
+/// all-contexts fallback.
+@_semantics("tarwin.context.any")
+public func x64GuestLiveEditEPTShootdown(
+  _ invalidation: X64GuestLiveEditInvalidation,
+  capabilities: X64EPTInvalidationCapabilities,
+  physicalBits: UInt8
+) -> X64EPTShootdown? {
+  guard case .eptContext(let eptp) = invalidation else { return nil }
+  return X64EPTShootdown(
+    .context(eptp: eptp), capabilities: capabilities, physicalBits: physicalBits)
+}
+
+/// Admit the SVM execution of one live-edit invalidation. The request is
+/// always the current ASID including global-scope entries; hardware without
+/// selective flush-by-ASID evidence produces the exact all-ASIDs fallback in
+/// the returned value. The caller joins it with any pending control of the
+/// VMRUN rather than storing it over that control.
+@_semantics("tarwin.context.any")
+public func x64GuestLiveEditSVMFlush(
+  _ invalidation: X64GuestLiveEditInvalidation,
+  capabilities: X64SVMTLBFlushCapabilities
+) -> X64SVMLiveEditFlush? {
+  guard case .svmCurrentASID(let context) = invalidation else { return nil }
+  let flush = x64SVMTLBFlush(.currentASID, capabilities: capabilities)
+  return X64SVMLiveEditFlush(context: context, flush: flush)
 }
 
 /// One action of a guest-table live edit, in the order it must happen.
@@ -217,10 +317,10 @@ public enum X64GuestLiveEditStep: Equatable, Sendable {
   /// Store `value` into the table entry through the composition's gated
   /// writer.
   case store(UInt64)
-  /// Execute the invalidation on every logical CPU that may hold this
-  /// context's translations — the admitted `X64EPTShootdown` or the
-  /// VMRUN-consumed `X64SVMTLBFlush` — and wait for completion before the
-  /// next step.
+  /// Execute the invalidation where this context's translations may be
+  /// held — the admitted `X64EPTShootdown` on every logical CPU for EPT, or
+  /// the VMRUN-consumed `X64SVMTLBFlush` on the SVM lease's owning CPU — and
+  /// wait for completion before the next step.
   case invalidate(X64GuestLiveEditInvalidation)
 }
 
@@ -231,9 +331,12 @@ public enum X64GuestLiveEditStep: Equatable, Sendable {
 /// the sequence passes through cannot linger in any TLB once the make is
 /// visible. The caller serializes edits of the table for the whole sequence
 /// and owns the guest root's liveness — the entry cannot be edited here
-/// after the EPTP or ASID context has been retired for reuse, because
-/// retire-then-reuse is exactly the covering-invalidation protocol the
-/// identifier pools and shootdown surfaces implement.
+/// after the EPTP context or every relevant SVM lease epoch has been retired
+/// for reuse, because retire-then-reuse is exactly the covering-invalidation
+/// protocol the identifier pools and shootdown surfaces implement. One SVM
+/// sequence is exact for one CPU-local lease; a shared guest-physical edit
+/// composes one obligation for every lease whose cached translations may
+/// have reached the entry.
 public struct X64GuestLiveEditSequence: Equatable, Sendable {
   public let edit: X64GuestLiveEdit
   public let new: UInt64

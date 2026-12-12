@@ -53,28 +53,38 @@ public struct X64VPIDPoolInvalidationPlan: Equatable, Sendable {
   public let capabilities: X64VPIDInvalidationCapabilities
   public let la57: Bool
   public let limit: UInt32
+  /// Dense logical processor whose tagged translations this plan retires.
+  public let owner: UInt64
+  /// Pool generation whose numeric space is being retired.
+  public let generation: UInt64
   public let usesAllContexts: Bool
   private var nextVPID: UInt32 = 1
   private var allContextsStepPending: Bool
+  private var completedVPIDCount: UInt32 = 0
+  private var allContextsCompleted = false
 
   @_semantics("tarwin.context.any")
-  public init?(
+  init?(
     capabilities: X64VPIDInvalidationCapabilities,
     la57: Bool,
-    limit: UInt32
+    limit: UInt32,
+    owner: UInt64,
+    generation: UInt64
   ) {
     guard capabilities.instruction, limit >= 2, limit <= 65_536 else { return nil }
     self.capabilities = capabilities
     self.la57 = la57
     self.limit = limit
+    self.owner = owner
+    self.generation = generation
     usesAllContexts = capabilities.supports(.allContexts)
     allContextsStepPending = usesAllContexts
     guard usesAllContexts || capabilities.supports(.singleContext) else { return nil }
   }
 
-  /// Whether every required invalidation step has been produced. Completion of
-  /// every produced step is the boolean input to the pool's transition
-  /// completion; a caller that stops early has no retirement evidence.
+  /// Whether every required invalidation step has been produced. This is a
+  /// production fact only: retirement evidence is `completionComplete`, never
+  /// the mere fact that the caller has seen every step.
   @_semantics("tarwin.context.any")
   public var isFinished: Bool {
     usesAllContexts ? !allContextsStepPending : nextVPID >= limit
@@ -94,6 +104,62 @@ public struct X64VPIDPoolInvalidationPlan: Equatable, Sendable {
     let vpid = UInt16(nextVPID)
     nextVPID += 1
     return X64VPIDShootdown(.context(vpid: vpid), capabilities: capabilities, la57: la57)
+  }
+
+  /// Record the architectural outcome of one produced step. Completion order
+  /// is the plan's production order. That ordering is conservative rather than
+  /// architectural, but it makes completion exact fixed-size evidence for a
+  /// rare generation transition; a missing, failed, foreign or out-of-order
+  /// step retires nothing. Equivalent step values are indistinguishable and
+  /// therefore interchangeable evidence, while broadened or narrower forms are
+  /// not.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func recordCompletion(
+    _ step: X64VPIDShootdown,
+    outcome: Bool
+  ) -> Bool {
+    guard outcome, step.la57 == la57 else { return false }
+    if usesAllContexts {
+      guard allContextsStepPending == false,
+        step.request == .allContexts,
+        step.invalidation == .allContexts,
+        !allContextsCompleted
+      else { return false }
+      allContextsCompleted = true
+      return true
+    }
+    let expected = completedVPIDCount + 1
+    guard expected < limit,
+      let vpid = UInt16(exactly: expected),
+      step.request == .context(vpid: vpid),
+      step.invalidation == .context(vpid: vpid)
+    else { return false }
+    completedVPIDCount = expected
+    return true
+  }
+
+  /// Record the outcome pinned in one remote or local shootdown record. The
+  /// record binds the boolean to the exact admitted step value; pending,
+  /// failed, malformed or out-of-order outcomes retire nothing. As with every
+  /// remote shootdown, composition must present the record only after the
+  /// matching remote call is idle.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func recordCompletion(
+    record: borrowing X64VPIDShootdownRecord
+  ) -> Bool {
+    guard let outcome = record.outcome() else { return false }
+    return recordCompletion(record.shootdown, outcome: outcome)
+  }
+
+  /// Whether every step needed to cover the pool's retiring generation has
+  /// both been produced and reported successful architectural completion.
+  /// Production alone or an unbound boolean is never generation-completion
+  /// evidence.
+  @_semantics("tarwin.context.any")
+  public var completionComplete: Bool {
+    isFinished && (usesAllContexts ? allContextsCompleted : completedVPIDCount + 1 == limit)
   }
 }
 
@@ -184,17 +250,29 @@ public struct X64VPIDPool: Equatable, Sendable {
   ) -> X64VPIDPoolInvalidationPlan? {
     guard invalidationPending else { return nil }
     return X64VPIDPoolInvalidationPlan(
-      capabilities: capabilities, la57: la57, limit: limit)
+      capabilities: capabilities, la57: la57, limit: limit,
+      owner: owner, generation: generation)
   }
 
-  /// Consume the result of covering INVVPID for a pending generation
-  /// transition. False means either no transition was pending or the machine
-  /// reported failure; in both cases the numeric space remains closed. True
-  /// advances the generation exactly once and reopens identifiers at one.
+  /// Consume exact covering INVVPID evidence for a pending generation
+  /// transition. The plan must belong to this pool's CPU, current generation
+  /// and numeric limit, and every step it produced must have reported success
+  /// through `recordCompletion`. False means either no transition was pending
+  /// or the evidence is incomplete or foreign; in both cases the numeric space
+  /// remains closed. True advances the generation exactly once and reopens
+  /// identifiers at one.
   @_semantics("tarwin.context.any")
   @discardableResult
-  public mutating func completeGenerationInvalidation(completed: Bool) -> Bool {
-    guard invalidationPending, completed, generation != UInt64.max else { return false }
+  public mutating func completeGenerationInvalidation(
+    plan: borrowing X64VPIDPoolInvalidationPlan
+  ) -> Bool {
+    guard invalidationPending,
+      plan.completionComplete,
+      plan.owner == owner,
+      plan.generation == generation,
+      plan.limit == limit,
+      generation != UInt64.max
+    else { return false }
     generation += 1
     next = 1
     invalidationPending = false
@@ -212,8 +290,8 @@ public struct X64SVMASIDAssignment: Equatable, Sendable {
   public let owner: UInt64
   /// Exact TLB_CONTROL operation the next VMRUN on this CPU must carry. This
   /// is `.allASIDs` while a generation-wrap flush remains unconsumed and
-  /// `.none` otherwise; selective edit flushes are joined by composition with
-  /// `x64SVMTLBControlJoin` rather than overwritten.
+  /// `.none` otherwise; selective edit flushes are joined by composition in
+  /// the lease-bound `X64SVMPendingTLBControl` state rather than overwritten.
   public let control: X64SVMTLBControlOperation
 }
 
@@ -287,12 +365,20 @@ public struct X64SVMASIDPool: Equatable, Sendable {
   }
 
   /// Record that VMRUN on this CPU consumed the generation-wrap all-ASIDs
-  /// flush. False means no flush was pending; composition must not use this as
-  /// a way to clear uncertainty after a failed or unproven entry.
+  /// flush. The entry evidence must carry that exact operation and provenance
+  /// for a lease of this pool in the current generation. False means no flush
+  /// was pending or the evidence belongs to another CPU, generation or merely
+  /// broadened live-edit flush; composition must not use this as a way to
+  /// clear uncertainty after a failed or unproven entry.
   @_semantics("tarwin.context.any")
   @discardableResult
-  public mutating func flushConsumed() -> Bool {
-    guard flushPending else { return false }
+  public mutating func flushConsumed(entry: X64SVMEntryTLBControl) -> Bool {
+    guard flushPending,
+      entry.operation == .allASIDs,
+      entry.retiresGenerationWrap,
+      entry.lease.owner == owner,
+      entry.lease.generation == generation
+    else { return false }
     flushPending = false
     return true
   }
