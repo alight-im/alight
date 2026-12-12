@@ -12,6 +12,7 @@ let package = Package(
   products: [.library(name: "TarwinIPCLarge", targets: ["TarwinIPCLarge"])],
   dependencies: [
     .package(path: "../../tarwin-ipc"),
+    .package(name: "TarwinIPCKernel", path: "../kernel"),
     .package(name: "TarwinChannelCalls", path: "../../tarwin-syscall/channel-calls"),
     .package(name: "TarwinProviders", path: "../../tarwin-syscall/providers"),
     .package(path: "../../tarwin-syscall"),
@@ -36,6 +37,7 @@ let package = Package(
         .product(name: "TarwinMMCalls", package: "TarwinMMCalls"),
         .product(name: "TarwinMMChannelTransfers", package: "TarwinMMCalls"),
         .product(name: "TarwinMemoryKernel", package: "TarwinMemoryKernel"),
+        .product(name: "TarwinIPCKernel", package: "TarwinIPCKernel"),
       ], swiftSettings: [.strictMemorySafety()]),
     .testTarget(
       name: "TarwinIPCLargeTests",
@@ -49,5 +51,6 @@ let package = Package(
         .product(name: "TarwinObject", package: "tarwin-object"),
         .product(name: "TarwinObjectCalls", package: "TarwinProviders"),
         .product(name: "TarwinMM", package: "TarwinMM"),
+        .product(name: "TarwinIPCKernel", package: "TarwinIPCKernel"),
       ]),
   ])

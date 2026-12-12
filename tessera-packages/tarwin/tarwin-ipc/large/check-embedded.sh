@@ -45,13 +45,17 @@ for target in $targets; do
     compile_module TarwinSecurity tarwin-security/Sources/TarwinSecurity
     compile_module TarwinSecurityKernel tarwin-security/security-kernel/Sources/TarwinSecurityKernel
     compile_module TarwinTime tarwin-time/Sources/TarwinTime
+    compile_module TarwinTimeDeep tarwin-time/deep/Sources/TarwinTimeDeep
     compile_module TarwinObject tarwin-object/Sources/TarwinObject
     compile_module TarwinSync tarwin-sync/Sources/TarwinSync
     compile_module TarwinSyncCalls tarwin-syscall/providers/Sources/TarwinSyncCalls
     compile_module TarwinSched tarwin-sched/Sources/TarwinSched
+    compile_module TarwinSchedEnergy tarwin-sched/energy/Sources/TarwinSchedEnergy
+    compile_module TarwinSchedKernel tarwin-sched/sched-kernel/Sources/TarwinSchedKernel
     compile_module TarwinIPC tarwin-ipc/Sources/TarwinIPC
     compile_module TarwinIPCChannels tarwin-ipc/Sources/TarwinIPCChannels
     compile_module TarwinIPCObservers tarwin-ipc/Sources/TarwinIPCObservers
+    compile_module TarwinSyscallExact tarwin-syscall/edge/Sources/TarwinSyscallExact
     compile_module TarwinObjectCalls tarwin-syscall/providers/Sources/TarwinObjectCalls
     compile_module TarwinKernelCalls tarwin-syscall/providers/Sources/TarwinKernelCalls
     compile_module TarwinCallKernel tarwin-syscall/providers/Sources/TarwinCallKernel
@@ -63,6 +67,8 @@ for target in $targets; do
     compile_module TarwinMMVirt tarwin-mm/virt/Sources/TarwinMMVirt
     compile_module TarwinMMVirtReclaim tarwin-mm/virt/Sources/TarwinMMVirtReclaim
     compile_module TarwinMemoryKernel tarwin-mm/memory-kernel/Sources/TarwinMemoryKernel
+    compile_module TarwinIPCServices tarwin-ipc/services/Sources/TarwinIPCServices
+    compile_module TarwinIPCKernel tarwin-ipc/kernel/Sources/TarwinIPCKernel
     compile_module TarwinIPCLarge tarwin-ipc/large/Sources/TarwinIPCLarge
     echo "Compiled TarwinIPCLarge: $target"
 done
