@@ -125,15 +125,21 @@ public final class SharedSnapshotItems: @unchecked Sendable {
     operation: @escaping @Sendable () async throws -> Snapshot
   ) async throws -> Snapshot {
     let key = Key(scope: scope, repo: repo, sequence: sequence, path: path)
-    lock.lock()
-    if let hit = snapshots[key] {
-      lock.unlock()
-      return hit
+    // The synchronous half of joining the fetch, so no platform lock is
+    // taken directly in an asynchronous context.
+    enum Join {
+      case hit(Snapshot)
+      case running(Task<Snapshot, Error>)
     }
-    let task: Task<Snapshot, Error>
-    if let running = snapshotFetches[key] {
-      task = running
-    } else {
+    let join: Join = {
+      lock.lock()
+      defer { lock.unlock() }
+      if let hit = snapshots[key] {
+        return .hit(hit)
+      }
+      if let running = snapshotFetches[key] {
+        return .running(running)
+      }
       let started = Task {
         do {
           let built = try await operation()
@@ -146,10 +152,14 @@ public final class SharedSnapshotItems: @unchecked Sendable {
         }
       }
       snapshotFetches[key] = started
-      task = started
+      return .running(started)
+    }()
+    switch join {
+    case .hit(let hit):
+      return hit
+    case .running(let task):
+      return try await task.value
     }
-    lock.unlock()
-    return try await task.value
   }
 
   private func finishSnapshotFetch(_ key: Key) {
@@ -177,15 +187,21 @@ public final class SharedSnapshotItems: @unchecked Sendable {
     operation: @escaping @Sendable () async throws -> [SnapshotFile]
   ) async throws -> [SnapshotFile] {
     let key = Key(scope: scope, repo: repo, sequence: sequence, path: path)
-    lock.lock()
-    if let hit = rows[key] {
-      lock.unlock()
-      return hit
+    // The synchronous half of joining the fetch, so no platform lock is
+    // taken directly in an asynchronous context.
+    enum Join {
+      case hit([SnapshotFile])
+      case running(Task<[SnapshotFile], Error>)
     }
-    let task: Task<[SnapshotFile], Error>
-    if let running = fetches[key] {
-      task = running
-    } else {
+    let join: Join = {
+      lock.lock()
+      defer { lock.unlock() }
+      if let hit = rows[key] {
+        return .hit(hit)
+      }
+      if let running = fetches[key] {
+        return .running(running)
+      }
       // Completion is recorded by the fetch task itself, not by whichever
       // caller happens to survive: a cancelled waiter must neither drop the
       // immutable answer nor remove the in-flight marker while work is still
@@ -202,10 +218,14 @@ public final class SharedSnapshotItems: @unchecked Sendable {
         }
       }
       fetches[key] = started
-      task = started
+      return .running(started)
+    }()
+    switch join {
+    case .hit(let hit):
+      return hit
+    case .running(let task):
+      return try await task.value
     }
-    lock.unlock()
-    return try await task.value
   }
 
   private func finishFetch(_ key: Key) {

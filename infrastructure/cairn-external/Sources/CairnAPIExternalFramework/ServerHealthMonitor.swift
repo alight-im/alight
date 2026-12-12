@@ -35,10 +35,19 @@ actor ServerHealthMonitor {
   /// last one leaves.
   private var waiters = 0
   private var probing = false
+  /// One continuation sleeping until positive evidence or its own backoff
+  /// deadline. Waking waiters is O(waiters) once per recovery, not a polling
+  /// loop for every millisecond of the outage; the timeout task is cancelled
+  /// with the continuation so a short outage never leaves hundreds of sleeper
+  /// tasks alive for the whole original backoff.
+  private struct EvidenceWaiter {
+    var continuation: CheckedContinuation<Void, Never>
+    var timeout: Task<Void, Never>?
+  }
 
-  /// How often a waiter re-reads the in-memory state while its backoff is
-  /// running. This is local work only; it makes no network requests.
-  private let statePollPause: Duration = .milliseconds(100)
+  private var evidenceWaiters: [UInt64: EvidenceWaiter] = [:]
+  private var nextEvidenceWaiter: UInt64 = 0
+
   /// The first delay between health probes, doubled up to `longestProbePause`.
   private let firstProbePause: Duration = .milliseconds(250)
   private let longestProbePause: Duration = .seconds(5)
@@ -48,6 +57,7 @@ actor ServerHealthMonitor {
   func noteRequestAnswered() {
     evidenceGeneration += 1
     state = .online
+    resumeEvidenceWaiters()
   }
 
   /// A real request failed in transport. Other servers in the group may
@@ -79,13 +89,54 @@ actor ServerHealthMonitor {
     waiters += 1
     ensureProbing(probe)
     defer { waiters -= 1 }
+    await waitForEvidence(for: pause)
+    if Task.isCancelled {
+      throw CancellationError()
+    }
+  }
 
-    let clock = ContinuousClock()
-    let end = clock.now + pause
-    while clock.now < end {
-      if state == .online { return }
-      let remaining = clock.now.duration(to: end)
-      try await Task.sleep(for: min(statePollPause, remaining))
+  /// Sleeps until positive evidence or `pause`, whichever comes first. The
+  /// timeout task is the one sleeping operation each waiter needs; there is
+  /// no polling while the outage lasts.
+  private func waitForEvidence(for pause: Duration) async {
+    let id = nextEvidenceWaiter
+    nextEvidenceWaiter += 1
+    await withTaskCancellationHandler {
+      await withCheckedContinuation { continuation in
+        evidenceWaiters[id] = EvidenceWaiter(continuation: continuation)
+        if Task.isCancelled {
+          cancelEvidenceWaiter(id)
+        } else {
+          let timeout = Task {
+            try? await Task.sleep(for: pause)
+            self.timeoutEvidenceWaiter(id)
+          }
+          evidenceWaiters[id]?.timeout = timeout
+        }
+      }
+    } onCancel: {
+      Task {
+        await self.cancelEvidenceWaiter(id)
+      }
+    }
+  }
+
+  private func timeoutEvidenceWaiter(_ id: UInt64) {
+    guard let waiter = evidenceWaiters.removeValue(forKey: id) else { return }
+    waiter.timeout?.cancel()
+    waiter.continuation.resume()
+  }
+
+  private func cancelEvidenceWaiter(_ id: UInt64) {
+    timeoutEvidenceWaiter(id)
+  }
+
+  private func resumeEvidenceWaiters() {
+    let waiters = Array(evidenceWaiters.values)
+    evidenceWaiters.removeAll()
+    for waiter in waiters {
+      waiter.timeout?.cancel()
+      waiter.continuation.resume()
     }
   }
 
@@ -124,6 +175,7 @@ actor ServerHealthMonitor {
       // the authoritative check of the route it needs.
       evidenceGeneration += 1
       state = .online
+      resumeEvidenceWaiters()
     } else if started == evidenceGeneration {
       // Nothing succeeded while this probe was in flight, so its negative
       // answer is current. It still only shapes backoff; it is not a gate.
