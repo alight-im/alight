@@ -1007,6 +1007,23 @@ final class IcmpGenerationScratchStore {
   deinit { packet.deallocate() }
 }
 
+/// Hosted memory owner of the worker's TCP tunnel-segmentation scratch
+/// (decision NET-188). Kernel composition measures the fixed packet extent
+/// beside the tunnel object table; this owner retains it while hosted
+/// composition expands one pre-offload superframe segment at a time without
+/// materializing the expansion as Swift arrays. The extent holds the largest
+/// single emitted segment, never the whole superframe.
+final class TcpTunnelSegmentationScratchStore {
+  let packet: UnsafeMutableRawBufferPointer
+
+  init?(bytes: Int) {
+    guard bytes > 0, bytes <= 65_535 else { return nil }
+    packet = UnsafeMutableRawBufferPointer.allocate(byteCount: bytes, alignment: 8)
+  }
+
+  deinit { packet.deallocate() }
+}
+
 extension LoopbackFrame {
   /// Array rendering of one frame for the hosted input surface. The kernel
   /// mechanism lends `first` and `second` directly and never materializes

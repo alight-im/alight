@@ -34,4 +34,30 @@ final class TcpSegmentationTests: XCTestCase {
     XCTAssertNil(tcpSoftwareSegments(ordinary, segmentSize: 1460))
     XCTAssertNil(tcpSoftwareSegments([], segmentSize: 1460))
   }
+
+  /// Fixed expansion memory is measured by exactly the first wire packet:
+  /// the full segment is its largest output and later segments never need
+  /// more room. This is a behavior relation to the writer, not a restated
+  /// header-size constant.
+  func testSoftwareExpansionScratchBoundAdmitsTheWriter() {
+    let path = TcpPath(
+      local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 0x8144, remotePort: 80,
+      mtu: 1500)!
+    let payload = [UInt8](repeating: 7, count: 2920)
+    let superframe = path.encode(
+      100, 700, 0x18, 60_000, [], payload, segmentedChecksumSeed: true)
+    let measured = superframe.withPacketBytes {
+      tcpSoftwareSegmentationScratchBytes($0, segmentSize: 1460)
+    }
+    guard let measured else { return XCTFail("superframe had no scratch measurement") }
+    var scratch = [UInt8](repeating: 0, count: measured)
+    let written = scratch.withUnsafeMutableBytes { raw in
+      var writer = PacketWriter(raw)
+      let first = superframe.withPacketBytes {
+        writeTcpSoftwareSegment($0, segmentSize: 1460, index: 0, to: &writer)
+      }
+      return first ? writer.count : nil
+    }
+    XCTAssertEqual(written, measured)
+  }
 }

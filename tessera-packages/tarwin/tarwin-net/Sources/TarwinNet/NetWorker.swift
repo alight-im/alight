@@ -181,6 +181,11 @@ public final class NetWorker {
   public let tunnelCapacity: Int
   public let tunnelSlotPacketLimit: Int
   public let tunnelSlotByteLimit: Int
+  /// Fixed current-segment scratch of software TCP expansion into tunnel
+  /// endpoints (decision NET-188). A smaller explicit composition bound is
+  /// honest capture backpressure for a superframe whose segment does not fit.
+  public let tunnelSegmentScratchBytes: Int
+  private let tunnelSegmentationStore: TcpTunnelSegmentationScratchStore
   /// Valid addresses composition has assigned to this interface generation.
   /// They are the only source inventory a wildcard or unbound endpoint may
   /// use; the network service updates them whenever address policy changes.
@@ -243,7 +248,8 @@ public final class NetWorker {
     tunnelRouteMemoSlots: Int = 1024,
     tunnelCapacity requestedTunnelCapacity: Int? = nil,
     tunnelSlotPacketLimit: Int = 256,
-    tunnelSlotByteLimit: Int = 1 << 20
+    tunnelSlotByteLimit: Int = 1 << 20,
+    tunnelSegmentScratchBytes requestedTunnelSegmentScratchBytes: Int? = nil
   ) {
     // Invariant: the fixed composition capacities below are positive and far
     // under their tables' arithmetic bounds, so their measured storage formats.
@@ -283,6 +289,13 @@ public final class NetWorker {
     self.tunnelCapacity = tunnelCapacity
     self.tunnelSlotPacketLimit = tunnelSlotPacketLimit
     self.tunnelSlotByteLimit = tunnelSlotByteLimit
+    // One emitted segment is a header plus the path's payload segment. The
+    // link MTU bounds that payload in the compositions this worker creates;
+    // 120 covers the largest IPv4/IPv6 plus TCP header expansion shape.
+    let tunnelSegmentScratchBytes =
+      requestedTunnelSegmentScratchBytes ?? min(65_535, max(2048, Int(linkMtu)) + 120)
+    precondition(tunnelSegmentScratchBytes > 0 && tunnelSegmentScratchBytes <= 65_535)
+    self.tunnelSegmentScratchBytes = tunnelSegmentScratchBytes
     let tunnelRouteCapacity = requestedTunnelRouteCapacity ?? endpointLimit
     self.tunnelRouteCapacity = tunnelRouteCapacity
     // Omission chooses the ordinary 64-route policy where global memory can
@@ -421,6 +434,11 @@ public final class NetWorker {
     else { preconditionFailure("tunnel object memory does not format") }
     self.tunnelObjectStore = tunnelObjectStore
     tunnelObjects = tunnelObjectStore.table
+    guard
+      let tunnelSegmentationStore = TcpTunnelSegmentationScratchStore(
+        bytes: tunnelSegmentScratchBytes)
+    else { preconditionFailure("tunnel segmentation memory does not format") }
+    self.tunnelSegmentationStore = tunnelSegmentationStore
     guard let endpointSignalDirtyStore = EndpointSignalDirtyStore(capacity: endpointLimit)
     else { preconditionFailure("endpoint readiness-invalidation memory does not format") }
     self.endpointSignalDirtyStore = endpointSignalDirtyStore
@@ -530,7 +548,8 @@ public final class NetWorker {
     tunnelRouteMemoSlots: Int = 1024,
     tunnelCapacity requestedTunnelCapacity: Int? = nil,
     tunnelSlotPacketLimit: Int = 256,
-    tunnelSlotByteLimit: Int = 1 << 20
+    tunnelSlotByteLimit: Int = 1 << 20,
+    tunnelSegmentScratchBytes requestedTunnelSegmentScratchBytes: Int? = nil
   ) {
     self.init(
       capacity: capacity, interface: interface, epoch: epoch, bridge: bridge,
@@ -554,7 +573,8 @@ public final class NetWorker {
       tunnelRouteMemoSlots: tunnelRouteMemoSlots,
       tunnelCapacity: requestedTunnelCapacity,
       tunnelSlotPacketLimit: tunnelSlotPacketLimit,
-      tunnelSlotByteLimit: tunnelSlotByteLimit)
+      tunnelSlotByteLimit: tunnelSlotByteLimit,
+      tunnelSegmentScratchBytes: requestedTunnelSegmentScratchBytes)
   }
 
   /// Compose a worker directly from its interface registration. This is the
@@ -575,7 +595,8 @@ public final class NetWorker {
     tunnelRouteMemoSlots: Int = 1024,
     tunnelCapacity: Int? = nil,
     tunnelSlotPacketLimit: Int = 256,
-    tunnelSlotByteLimit: Int = 1 << 20
+    tunnelSlotByteLimit: Int = 1 << 20,
+    tunnelSegmentScratchBytes: Int? = nil
   ) {
     // IPv4 total length and the non-jumbogram IPv6 wire format used by this
     // stack both cap packets at 65535 bytes; a larger link MTU is not a
@@ -605,7 +626,8 @@ public final class NetWorker {
       tunnelRouteMemoSlots: tunnelRouteMemoSlots,
       tunnelCapacity: tunnelCapacity,
       tunnelSlotPacketLimit: tunnelSlotPacketLimit,
-      tunnelSlotByteLimit: tunnelSlotByteLimit)
+      tunnelSlotByteLimit: tunnelSlotByteLimit,
+      tunnelSegmentScratchBytes: tunnelSegmentScratchBytes)
     // A NetInterface's own fixed list enforces the same limit as it is
     // mutated, so this initial replacement cannot fail. The handoff copies
     // fixed record to fixed record rather than materializing the interface
@@ -768,49 +790,96 @@ public final class NetWorker {
       udpChecksumPartial: egress.udpChecksumPartial)
   }
 
-  /// Capture one egress into a live tunnel endpoint. This is the shared
-  /// mechanism for destination-prefix VPN selection and packet-filter
-  /// redirect verdicts: bounded atomic handoff, checksum-seed completion,
-  /// TSO expansion and pacing/QoS metadata preservation are inseparable.
-  private func captureInTunnel(
-    _ egress: NetEgress, koid: UInt64, checksumSeed: Bool
+  /// Capture one packet into a live tunnel endpoint, where it lies. This is
+  /// the shared mechanism for destination-prefix VPN selection and
+  /// packet-filter redirect verdicts: bounded atomic handoff, checksum-seed
+  /// completion, TSO expansion and pacing/QoS metadata preservation are
+  /// inseparable. Ordinary packets enter the fixed tunnel ring directly. A
+  /// TCP segmentation superframe is expanded one
+  /// segment at a time through the worker's fixed scratch (decision NET-188):
+  /// segment count, wire-byte cost and scratch fit are all proved before the
+  /// first enqueue, preserving the expansion's all-or-none admission without
+  /// materializing an array of packets.
+  private func capturePacketInTunnel(
+    _ packet: PacketBytes, facts: TunnelPacketFacts, udpChecksumPartial: Bool,
+    koid: UInt64, checksumSeed: Bool
   ) -> TunnelCaptureResult {
     guard tunnelObjects.contains(koid) else { return .unavailable }
-    var batch = [egress]
-    if egress.tcpSegmentSize > 0 {
-      // Tunnel endpoints consume real inner IP packets, not a link-layer
-      // pre-segmentation representation. Expand the superframe here and
-      // accept the expansion atomically; if the endpoint queue cannot hold
-      // every segment, the connection remains retryable exactly as though
-      // the physical interface had declined the original frame.
-      guard let segments = tcpSoftwareSegments(egress.bytes, segmentSize: Int(egress.tcpSegmentSize))
-      else { return .backpressure }
-      batch = segments.map {
-        NetEgress(
-          connection: egress.connection, bytes: $0, notBefore: egress.notBefore,
-          flow: egress.flow, background: egress.background, packetMark: egress.packetMark,
-          udpChecksumPartial: egress.udpChecksumPartial)
-      }
-    }
-    guard tunnelObjects.withTunnel(koid, { $0.canEnqueueAll(batch) }) == true else { return .backpressure }
-    // Room is settled first, so a retried publication never runs the
-    // endpoint's filters twice over the same packet.
     let filtered = endpointFilterAttachments.count(for: koid) != 0
-    for packet in batch {
-      if filtered, !endpointFilterAdmits(koid, packet.bytes, flow: packet.flow) { continue }
-      let segmentedExpansion = batch.count > 1
-      // Held where it is: room for the whole batch was settled above.
-      guard
-        tunnelObjects.withTunnel(koid, {
-          $0.enqueue(
-            packet,
-            finishTcpChecksum: checksumSeed && !segmentedExpansion && pump.tcpChecksumOffload,
-            finishUdpChecksum: checksumSeed && pump.udpChecksumOffload && packet.udpChecksumPartial)
-        }) == true
+
+    if facts.tcpSegmentSize == 0 {
+      guard tunnelObjects.withTunnel(koid, { $0.admits(packets: 1, bytes: packet.count) }) == true
       else { return .backpressure }
+      if !filtered || endpointFilterAdmits(koid, packet, flow: facts.flow) {
+        guard
+          tunnelObjects.withTunnel(koid, {
+            $0.enqueue(
+              packet, facts: facts,
+              finishTcpChecksum: checksumSeed && pump.tcpChecksumOffload,
+              finishUdpChecksum: checksumSeed && pump.udpChecksumOffload && udpChecksumPartial)
+          }) == true
+        else { return .backpressure }
+      }
+      markSignalDirty(koid)
+      return .captured
+    }
+
+    // Tunnel endpoints consume real inner IP packets, not a link-layer
+    // pre-segmentation representation. Expand the superframe here and accept
+    // the expansion atomically; if the endpoint queue cannot hold every
+    // segment, the connection remains retryable exactly as though the
+    // physical interface had declined the original frame.
+    let segmentSize = Int(facts.tcpSegmentSize)
+    guard let segments = tcpSoftwareSegmentCount(packet, segmentSize: segmentSize),
+      let wireBytes = tcpSegmentationWireBytes(packet, segmentSize: segmentSize),
+      let scratchBytes = tcpSoftwareSegmentationScratchBytes(packet, segmentSize: segmentSize),
+      scratchBytes <= tunnelSegmentationStore.packet.count,
+      tunnelObjects.withTunnel(koid, { $0.admits(packets: segments, bytes: wireBytes) }) == true
+    else { return .backpressure }
+
+    var segmentFacts = facts
+    segmentFacts.tcpSegmentSize = 0
+    var index = 0
+    while index < segments {
+      var writer = PacketWriter(tunnelSegmentationStore.packet)
+      // Scratch and packet shape were proved before admission, and no other
+      // work runs inside this serialized capture, so the same writer cannot
+      // fail here. Keeping the proof upfront is what makes the expansion
+      // atomic rather than committing a prefix of its segments.
+      guard writeTcpSoftwareSegment(packet, segmentSize: segmentSize, index: index, to: &writer)
+      else { preconditionFailure() }
+      let expanded = writer.written
+      if !filtered || endpointFilterAdmits(koid, expanded, flow: facts.flow) {
+        guard
+          tunnelObjects.withTunnel(koid, {
+            $0.enqueue(
+              expanded, facts: segmentFacts,
+              finishUdpChecksum: checksumSeed && pump.udpChecksumOffload && udpChecksumPartial)
+          }) == true
+        else { return .backpressure }
+      }
+      index += 1
     }
     markSignalDirty(koid)
     return .captured
+  }
+
+  private func captureInTunnel(
+    _ egress: NetEgress, koid: UInt64, checksumSeed: Bool
+  ) -> TunnelCaptureResult {
+    // A tunnel takes whole contiguous inner packets. Referenced payload is
+    // materialized before capture; if a caller reaches here with one anyway,
+    // treating it as backpressure preserves the former ring refusal exactly.
+    guard egress.payloadReference == nil else { return .backpressure }
+    let facts = TunnelPacketFacts(
+      connection: egress.connection, notBefore: egress.notBefore, flow: egress.flow,
+      background: egress.background, tcpSegmentSize: egress.tcpSegmentSize,
+      packetMark: egress.packetMark)
+    return egress.bytes.withPacketBytes {
+      capturePacketInTunnel(
+        $0, facts: facts, udpChecksumPartial: egress.udpChecksumPartial,
+        koid: koid, checksumSeed: checksumSeed)
+    }
   }
 
   /// Ingress hook application. True means ordinary input continues. False
@@ -818,26 +887,13 @@ public final class NetWorker {
   /// loss or a redirect into a tunnel endpoint. Redirect handoff fullness is
   /// loss on ingress because there is no transport publication to retry.
   private func ingressPacketFilterAdmits(_ frame: [UInt8], at now: UInt64) -> Bool {
-    guard ingressPacketFilterCount != 0 else { return true }
-    switch evaluatePacketFilters(bytes: frame, direction: .ingress, flow: nil) {
-    case .pass:
-      return true
-    case .drop:
-      return false
-    case .redirect(let endpoint):
-      guard packetFilterRedirectEndpointValid(endpoint) else { return false }
-      let facts = packetFilterFacts(frame)
-      let redirected = NetEgress(
-        connection: 0, bytes: frame, notBefore: now,
-        flow: facts.flow == 0 ? 1 : facts.flow, background: false)
-      _ = captureInTunnel(redirected, koid: endpoint, checksumSeed: false)
-      return false
-    }
+    frame.withPacketBytes { ingressPacketFilterAdmits($0, at: now) }
   }
 
-  /// Ingress hook application over packet memory where it lies. Pass, drop
-  /// and mark verdicts never render a hosted packet; only a redirect copies,
-  /// because the tunnel endpoint handoff is still array-owned.
+  /// Ingress hook application over packet memory where it lies. Pass, drop,
+  /// mark and redirect verdicts never render a hosted packet; redirect hands
+  /// the synchronous frame straight to the fixed tunnel ring (decision
+  /// NET-188).
   private func ingressPacketFilterAdmits(_ frame: PacketBytes, at now: UInt64) -> Bool {
     guard ingressPacketFilterCount != 0 else { return true }
     switch evaluatePacketFilters(bytes: frame, direction: .ingress, flow: nil) {
@@ -848,10 +904,12 @@ public final class NetWorker {
     case .redirect(let endpoint):
       guard packetFilterRedirectEndpointValid(endpoint) else { return false }
       let facts = packetFilterFacts(frame)
-      let redirected = NetEgress(
-        connection: 0, bytes: packetCopy(frame), notBefore: now,
-        flow: facts.flow == 0 ? 1 : facts.flow, background: false)
-      _ = captureInTunnel(redirected, koid: endpoint, checksumSeed: false)
+      let redirected = TunnelPacketFacts(
+        connection: 0, notBefore: now, flow: facts.flow == 0 ? 1 : facts.flow,
+        background: false)
+      _ = capturePacketInTunnel(
+        frame, facts: redirected, udpChecksumPartial: false,
+        koid: endpoint, checksumSeed: false)
       return false
     }
   }

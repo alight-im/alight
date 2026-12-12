@@ -231,7 +231,7 @@ final class PacketFilterTests: XCTestCase {
     XCTAssertLessThan(full, one * 128, "chain cost must stay linear in the fixed hook bound")
   }
 
-  func testLoopbackIngressRedirectCapturesACopyInTunnel() {
+  func testLoopbackIngressRedirectCapturesInTunnel() {
     let worker = makeWorker(loopback: true)
     makeTunnel(worker)
     let server: [UInt8] = [127, 0, 0, 1]

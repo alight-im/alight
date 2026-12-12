@@ -63,6 +63,22 @@ func tcpSoftwareSegmentCount(_ packet: PacketBytes, segmentSize: Int) -> Int? {
   return (frame.payloadBytes + segmentSize - 1) / segmentSize
 }
 
+/// Largest output packet one expansion of `packet` can write: one header
+/// plus a full segment's payload. Nil when `packet` is not a TCP
+/// superframe. Final segments may be smaller; this bound is what fixed
+/// scratch memory must admit before an atomic expansion starts.
+func tcpSoftwareSegmentationScratchBytes(_ packet: PacketBytes, segmentSize: Int) -> Int? {
+  guard tcpSoftwareSegmentCount(packet, segmentSize: segmentSize) != nil,
+    let frame = tcpSuperframe(packet, segmentSize: segmentSize, referencedBytes: 0)
+  else { return nil }
+  let largest = frame.payloadStart + segmentSize
+  // A superframe by definition has more than one full segment's payload, so
+  // this is exactly the first emitted packet's length. If that length does
+  // not fit the non-jumbogram IP wire format the expansion itself is invalid.
+  guard largest <= 0xffff else { return nil }
+  return largest
+}
+
 /// Write segment `index` of the expansion of `packet`: its headers over
 /// the segment's share of the payload, at most `payloadStart + segmentSize`
 /// bytes. False, writing nothing, when `packet` is not a TCP superframe,
