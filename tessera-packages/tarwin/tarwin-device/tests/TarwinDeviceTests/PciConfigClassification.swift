@@ -155,6 +155,50 @@ final class PciConfigClassificationTests: XCTestCase {
     }
   }
 
+  func testResizableBarControlPairsAreExactlyProtectedFromRawDriverWrites() {
+    let model = ConfigModel()
+    model.capability(0x10, at: 0x40, [0x02, 0x00])
+    model.extended(0x0015, at: 0x100, second: 0x29 << 4)
+      .extended(0x0024, at: 0x120, second: 0x11 << 4)
+    // Two function-BAR entries at 0x104/0x108 and 0x10c/0x110, and one VF-BAR
+    // entry at 0x124/0x128. The exact entry counts are architecture, not a
+    // fixed guess at how many BARs a device happens to use.
+    model.set32(0x108, 2 | 2 << 5 | 3 << 8)
+    model.set32(0x110, 5 | 4 << 8)
+    model.set32(0x128, 4 | 1 << 5 | 4 << 8)
+    guard case .success(let found) = classify(model) else { return XCTFail("not classified") }
+    XCTAssertEqual(found.securityCapabilities.map(\.kind), [.resizableBar, .vfResizableBar])
+    XCTAssertEqual(found.securityCapabilities[0].protectedBytes.length, 20)
+    XCTAssertEqual(found.securityCapabilities[1].protectedBytes.length, 12)
+
+    for offset in [UInt32(0x100), 0x104, 0x108, 0x10c, 0x110] {
+      XCTAssertEqual(write(model, offset, 4, 0), .denied)
+    }
+    XCTAssertEqual(write(model, 0x112, 1, 0), .denied)
+    XCTAssertTrue(found.filter.bytesAreOutsideProtectedExtents(offset: 0x114, width: 4))
+    // Outside the exact extent is not driver-owned merely by being outside:
+    // unknown extended-capability bytes remain read-only.
+    XCTAssertEqual(write(model, 0x114, 4, 0xdead_beef), .denied)
+    for offset in [UInt32(0x120), 0x124, 0x128] {
+      XCTAssertEqual(write(model, offset, 4, 0), .denied)
+    }
+    XCTAssertTrue(found.filter.bytesAreOutsideProtectedExtents(offset: 0x12c, width: 4))
+    XCTAssertEqual(write(model, 0x12c, 4, 0xdead_beef), .denied)
+
+    // With one entry the next dword is outside the capability rather than
+    // conservatively confiscated as a possible second entry.
+    let oneEntry = ConfigModel()
+    oneEntry.capability(0x10, at: 0x40, [0x02, 0x00])
+    oneEntry.extended(0x0015, at: 0x100, second: 0x29 << 4)
+    oneEntry.set32(0x108, 2 | 1 << 5 | 3 << 8)
+    guard case .success(let oneEntryFound) = classify(oneEntry) else {
+      return XCTFail("one-entry function not classified")
+    }
+    XCTAssertTrue(oneEntryFound.filter.bytesAreOutsideProtectedExtents(offset: 0x10c, width: 4))
+    XCTAssertEqual(write(oneEntry, 0x108, 4, 0), .denied)
+    XCTAssertEqual(write(oneEntry, 0x10c, 4, 0xdead_beef), .denied)
+  }
+
   func testAVendorCapabilityBodyIsTheDriversAndItsHeaderIsNot() {
     // The shape of virtio's configuration-access capability: 20 bytes.
     let model = ConfigModel()

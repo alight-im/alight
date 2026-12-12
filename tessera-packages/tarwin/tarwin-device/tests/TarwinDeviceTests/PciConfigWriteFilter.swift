@@ -239,6 +239,49 @@ final class PciConfigWriteFilterTests: XCTestCase {
     }
   }
 
+  func testSecurityCapabilityScanRejectsUnknownOwnedCapabilityVersion() {
+    // Version one is the only register contract the kernel implements. This
+    // matters even for ACS, whose control is programmed directly from the
+    // scan rather than through a separate feature-body decoder.
+    switch PciConfigWriteFilter.scanSecurityCapabilities(read: { offset, _ in
+      offset == 0x100 ? 0x000d | (2 << 16) : nil
+    }) {
+    case .failure(.malformedExtendedCapabilityList): break
+    case .failure(let rejection): XCTFail("version-two ACS produced \(rejection)")
+    case .success: XCTFail("version-two ACS admitted as version-one evidence")
+    }
+  }
+
+  func testSecurityCapabilityScanRejectsDuplicateOwnedCapabilities() {
+    func header(_ id: UInt32, next: UInt32 = 0) -> UInt32 { id | (1 << 16) | (next << 20) }
+    switch PciConfigWriteFilter.scanSecurityCapabilities(read: { offset, _ in
+      switch offset {
+      case 0x100: return header(0x000d, next: 0x140)
+      case 0x140: return header(0x000d)
+      default: return nil
+      }
+    }) {
+    case .failure(.duplicateCapabilities): break
+    case .failure(let rejection): XCTFail("duplicate ACS produced \(rejection)")
+    case .success: XCTFail("duplicate ACS capabilities admitted")
+    }
+
+    // Repetition is not intrinsically malformed for unknown capabilities;
+    // only the architecture-unique security capabilities have singleton
+    // ownership. Unknown repetition therefore still terminates as an empty
+    // protected list.
+    switch PciConfigWriteFilter.scanSecurityCapabilities(read: { offset, _ in
+      switch offset {
+      case 0x100: return header(0x000b, next: 0x140)
+      case 0x140: return header(0x000b)
+      default: return nil
+      }
+    }) {
+    case .success(let capabilities): XCTAssertTrue(capabilities.isEmpty)
+    case .failure(let rejection): XCTFail("repeated unknown capabilities rejected: \(rejection)")
+    }
+  }
+
   func testSecurityCapabilityScanEmptyMalformedAndCyclicChains() {
     func header(_ id: UInt32, next: UInt32 = 0) -> UInt32 { id | (1 << 16) | (next << 20) }
     switch PciConfigWriteFilter.scanSecurityCapabilities(read: { _, _ in 0 }) {

@@ -34,6 +34,14 @@ public enum TrfsOpenMode {
   public static let mask: UInt64 = read | write | append | truncate | noCache | sync
 }
 
+/// Whether a successful rename changed the namespace. A rename to its own
+/// exact name is defined as a successful no-op in replace and exchange mode;
+/// it is not evidence of a change.
+public enum TrfsRenameEffect {
+  case unchanged
+  case changed
+}
+
 public enum TrfsNamespaceError: Error, Equatable {
   case invalidArgument
   case outOfRange
@@ -384,8 +392,16 @@ public struct TrfsNamespace {
   ) -> Result<TrfsNodeCapability, TrfsNamespaceError> {
     if let error = valid(node: directory) { return .failure(error) }
     guard kind == .file || kind == .directory, unsafe componentBytes(name),
-      let rights = effectiveRights(requested, base: directory.rights)
+      !(exclusive && openExisting)
     else { return .failure(.invalidArgument) }
+    // The rights word itself is argument validation: outside the namespace
+    // mask, apart from the same-as-source sentinel, it is malformed. A
+    // well-formed word that exceeds the directory's own rights is a denial
+    // rather than a malformed argument — widening authority is never the
+    // caller's to mint — exactly as lookup answers the same widening.
+    guard requested == .max || valid(rights: requested) else { return .failure(.invalidArgument) }
+    guard let rights = effectiveRights(requested, base: directory.rights)
+    else { return .failure(.accessDenied) }
     guard directory.rights & TrfsRights.create != 0 else { return .failure(.accessDenied) }
     guard let snapshot = volumeIO.snapshot else { return .failure(.damaged) }
     switch unsafe volumeIO.lookup(directory.object, nameBytes: name, in: snapshot) {
@@ -427,9 +443,11 @@ public struct TrfsNamespace {
   ) -> Result<TrfsNodeCapability, TrfsNamespaceError> {
     if let error = valid(node: directory) { return .failure(error) }
     guard unsafe componentBytes(name),
-      unsafe TrfsVolume<M>.validLinkTargetBytes(target),
-      let rights = effectiveRights(requested, base: directory.rights)
+      unsafe TrfsVolume<M>.validLinkTargetBytes(target)
     else { return .failure(.invalidArgument) }
+    guard requested == .max || valid(rights: requested) else { return .failure(.invalidArgument) }
+    guard let rights = effectiveRights(requested, base: directory.rights)
+    else { return .failure(.accessDenied) }
     guard directory.rights & TrfsRights.create != 0 else { return .failure(.accessDenied) }
     guard let snapshot = volumeIO.snapshot else { return .failure(.damaged) }
     switch unsafe volumeIO.lookup(directory.object, nameBytes: name, in: snapshot) {
@@ -559,30 +577,32 @@ public struct TrfsNamespace {
   /// require Delete on the destination capability as well as Create, because
   /// they displace existing destination authority.
   // Invariant: borrowed names, object storage and scratch stay live; component and object bounds are checked.
-  public func rename<M: TrfsMedia>(
+  public func renameEffect<M: TrfsMedia>(
     in volumeIO: inout TrfsVolume<M>, fromDirectory: TrfsNodeCapability,
     fromNameBytes fromName: UnsafeRawBufferPointer, toDirectory: TrfsNodeCapability,
     toNameBytes toName: UnsafeRawBufferPointer, mode: TrfsRenameMode
-  ) -> TrfsNamespaceError? {
-    if let error = valid(node: fromDirectory) { return error }
-    if let error = valid(node: toDirectory) { return error }
-    guard unsafe componentBytes(fromName), unsafe componentBytes(toName) else { return .invalidPath }
+  ) -> Result<TrfsRenameEffect, TrfsNamespaceError> {
+    if let error = valid(node: fromDirectory) { return .failure(error) }
+    if let error = valid(node: toDirectory) { return .failure(error) }
+    guard unsafe componentBytes(fromName), unsafe componentBytes(toName) else {
+      return .failure(.invalidPath)
+    }
     guard fromDirectory.rights & TrfsRights.delete != 0,
       toDirectory.rights & TrfsRights.create != 0
-    else { return .accessDenied }
-    let sameName = unsafe fromDirectory.object == toDirectory.object 
+    else { return .failure(.accessDenied) }
+    let sameName = unsafe fromDirectory.object == toDirectory.object
       && TrfsVolume<M>.sameBytes(fromName, toName)
-    guard let snapshot = volumeIO.snapshot else { return .damaged }
+    guard let snapshot = volumeIO.snapshot else { return .failure(.damaged) }
     guard volumeIO.kind(of: fromDirectory.object, in: snapshot) == .directory,
       volumeIO.kind(of: toDirectory.object, in: snapshot) == .directory
-    else { return .notDirectory }
+    else { return .failure(.notDirectory) }
 
     let source = unsafe volumeIO.lookup(fromDirectory.object, nameBytes: fromName, in: snapshot)
     let sourceObject: UInt64
     let sourceKind: TrfsNodeKind
     switch source {
-    case .damaged: return .damaged
-    case .absent: return .notFound
+    case .damaged: return .failure(.damaged)
+    case .absent: return .failure(.notFound)
     case .file(let object):
       sourceObject = object
       sourceKind = .file
@@ -593,35 +613,66 @@ public struct TrfsNamespace {
       sourceObject = object
       sourceKind = .directory
     }
-    guard !isProtected(sourceObject) else { return .protectedNode }
-    if sameName { return mode == .noReplace ? .alreadyExists : nil }
+    guard !isProtected(sourceObject) else { return .failure(.protectedNode) }
+    if sameName {
+      return mode == .noReplace ? .failure(.alreadyExists) : .success(.unchanged)
+    }
 
     let destination = unsafe volumeIO.lookup(toDirectory.object, nameBytes: toName, in: snapshot)
     switch destination {
-    case .damaged: return .damaged
+    case .damaged: return .failure(.damaged)
     case .absent:
-      if mode == .exchange { return .notFound }
+      if mode == .exchange { return .failure(.notFound) }
     case .file(let object), .symlink(let object):
-      guard !isProtected(object) else { return .protectedNode }
-      if mode == .noReplace { return .alreadyExists }
-      if toDirectory.rights & TrfsRights.delete == 0 { return .accessDenied }
+      guard !isProtected(object) else { return .failure(.protectedNode) }
+      if mode == .noReplace { return .failure(.alreadyExists) }
+      if toDirectory.rights & TrfsRights.delete == 0 { return .failure(.accessDenied) }
     case .directory(let object):
-      guard !isProtected(object) else { return .protectedNode }
-      if mode == .noReplace { return .alreadyExists }
-      if toDirectory.rights & TrfsRights.delete == 0 { return .accessDenied }
-      return .unsupported
+      guard !isProtected(object) else { return .failure(.protectedNode) }
+      if mode == .noReplace { return .failure(.alreadyExists) }
+      if toDirectory.rights & TrfsRights.delete == 0 { return .failure(.accessDenied) }
+      return .failure(.unsupported)
     }
 
     if sourceKind == .directory {
-      guard mode != .exchange, case .absent = destination else { return .unsupported }
+      guard mode != .exchange, case .absent = destination else { return .failure(.unsupported) }
       return unsafe volumeIO.moveDirectory(
         fromDirectory.object, nameBytes: fromName, to: toDirectory.object, asBytes: toName)
-        ? nil : mutationError(volumeIO)
+        ? .success(.changed) : .failure(mutationError(volumeIO))
     }
     return unsafe volumeIO.moveFile(
       fromDirectory.object, nameBytes: fromName, to: toDirectory.object, asBytes: toName,
       mode: mode)
-      ? nil : mutationError(volumeIO)
+      ? .success(.changed) : .failure(mutationError(volumeIO))
+  }
+
+  // Invariant: borrowed names, object storage and scratch stay live; component and object bounds are checked.
+  public func renameEffect<M: TrfsMedia>(
+    in volumeIO: inout TrfsVolume<M>, fromDirectory: TrfsNodeCapability, fromName: [UInt8],
+    toDirectory: TrfsNodeCapability, toName: [UInt8], mode: TrfsRenameMode
+  ) -> Result<TrfsRenameEffect, TrfsNamespaceError> {
+    fromName.withUnsafeBytes { from in
+      toName.withUnsafeBytes {
+        unsafe renameEffect(
+          in: &volumeIO, fromDirectory: fromDirectory, fromNameBytes: from,
+          toDirectory: toDirectory, toNameBytes: $0, mode: mode)
+      }
+    }
+  }
+
+  // Invariant: borrowed names and namespace scratch stay live; every copied component is length-checked.
+  public func rename<M: TrfsMedia>(
+    in volumeIO: inout TrfsVolume<M>, fromDirectory: TrfsNodeCapability,
+    fromNameBytes fromName: UnsafeRawBufferPointer, toDirectory: TrfsNodeCapability,
+    toNameBytes toName: UnsafeRawBufferPointer, mode: TrfsRenameMode
+  ) -> TrfsNamespaceError? {
+    switch unsafe renameEffect(
+      in: &volumeIO, fromDirectory: fromDirectory, fromNameBytes: fromName,
+      toDirectory: toDirectory, toNameBytes: toName, mode: mode)
+    {
+    case .success: return nil
+    case .failure(let error): return error
+    }
   }
 
   // Invariant: borrowed names, object storage and scratch stay live; component and object bounds are checked.

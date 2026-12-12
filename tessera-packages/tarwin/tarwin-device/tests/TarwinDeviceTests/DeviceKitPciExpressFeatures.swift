@@ -1,3 +1,4 @@
+import TarwinDevice
 import TarwinDeviceKit
 import XCTest
 
@@ -127,17 +128,22 @@ final class DeviceKitPciExpressFeaturesTests: XCTestCase {
     XCTAssertNil(PciResizableBar(barIndex: 6, supportedSizes: 1))
     XCTAssertNil(PciResizableBar(barIndex: 0, supportedSizes: 0))
     XCTAssertNotNil(PciResizableBar(barIndex: 0, supportedSizes: 1 << 20))
+    XCTAssertNil(PciResizableBar(barIndex: 0, supportedSizes: 1 << 28))
     let bar = PciResizableBar(barIndex: 2, supportedSizes: 1 | (1 << 3) | (1 << 5))!
     XCTAssertEqual(PciResizableBar.bytes(forEncoding: 0), 1 << 20)
     XCTAssertEqual(PciResizableBar.bytes(forEncoding: 19), UInt64(1) << 39)
     XCTAssertEqual(PciResizableBar.bytes(forEncoding: 20), UInt64(1) << 40)
-    XCTAssertEqual(PciResizableBar.bytes(forEncoding: 31), UInt64(1) << 51)
-    XCTAssertNil(PciResizableBar.bytes(forEncoding: 32))
+    XCTAssertEqual(PciResizableBar.bytes(forEncoding: 27), UInt64(1) << 47)
+    XCTAssertNil(PciResizableBar.bytes(forEncoding: 28))
     XCTAssertEqual(PciResizableBar.encoding(forBytes: 8 << 20), 3)
     XCTAssertNil(PciResizableBar.encoding(forBytes: 3 << 20))
-    XCTAssertEqual(PciResizableBar.encoding(forBytes: UInt64(1) << 51), 31)
+    XCTAssertEqual(PciResizableBar.encoding(forBytes: UInt64(1) << 47), 27)
+    XCTAssertNil(PciResizableBar.encoding(forBytes: UInt64(1) << 48))
     XCTAssertTrue(bar.supports(bytes: 32 << 20))
     XCTAssertFalse(bar.supports(bytes: 2 << 20))
+    let largestArchitected = PciResizableBar(barIndex: 0, supportedSizes: 1 << 27)!
+    XCTAssertTrue(largestArchitected.supports(bytes: UInt64(1) << 47))
+    XCTAssertFalse(largestArchitected.supports(bytes: UInt64(1) << 48))
   }
 
   func testResizableBarChoosesLargestPlatformSupportedGrowth() {
@@ -187,6 +193,49 @@ final class DeviceKitPciExpressFeaturesTests: XCTestCase {
       pciResizableBarDecision(
         capability: small, currentBytes: 1 << 20,
         platformMaximumBytes: 1 << 20, duringEnumeration: true),
+      .leaveUnchanged)
+  }
+
+  func testResizableBarDecisionConsumesTrustedEnumerationFactsExactly() {
+    var entries = PciResizableBarEntrySet()
+    XCTAssertTrue(entries.insert(PciResizableBarEntryFacts(
+      controlOffset: 0x108,
+      capabilityRawValue: 0x29 << 4,
+      controlRawValue: 2 | 1 << 5 | 3 << 8,
+      firstEntry: true, entryCount: 1)!))
+    let capability = PciResizableBarCapabilityFacts(offset: 0x100, entries: entries)!
+    let facts = PciResizableBarConfigurationFacts(capability: capability)
+
+    XCTAssertEqual(
+      pciResizableBarDecision(
+        facts: facts, barIndex: 2, platformMaximumBytes: 64 << 20,
+        duringEnumeration: true),
+      .resize(barIndex: 2, encoding: 5, bytes: 32 << 20))
+    XCTAssertEqual(
+      pciResizableBarDecision(
+        facts: facts, barIndex: 1, platformMaximumBytes: 64 << 20,
+        duringEnumeration: true),
+      .leaveUnchanged)
+    XCTAssertEqual(
+      pciResizableBarDecision(
+        facts: facts, barIndex: 2, platformMaximumBytes: 64 << 20,
+        duringEnumeration: false),
+      .leaveUnchanged)
+    XCTAssertNil(PciResizableBarConfigurationFacts(capability: nil).capability)
+
+    let vfCapability = PciResizableBarCapabilityFacts(
+      offset: 0x100, entries: entries, virtualFunctions: true)!
+    let vfFacts = PciResizableBarConfigurationFacts(
+      capability: nil, vfCapability: vfCapability)
+    XCTAssertEqual(
+      pciVfResizableBarDecision(
+        facts: vfFacts, barIndex: 2, platformMaximumBytes: 64 << 20,
+        duringEnumeration: true),
+      .resize(barIndex: 2, encoding: 5, bytes: 32 << 20))
+    XCTAssertEqual(
+      pciVfResizableBarDecision(
+        facts: facts, barIndex: 2, platformMaximumBytes: 64 << 20,
+        duringEnumeration: true),
       .leaveUnchanged)
   }
 }

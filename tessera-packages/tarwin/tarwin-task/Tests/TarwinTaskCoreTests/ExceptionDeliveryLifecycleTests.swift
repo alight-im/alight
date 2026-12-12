@@ -171,6 +171,50 @@ private func withBackingFailureEvidence<T>(
   }
 }
 
+@Test func exceptionWaitStopEndsRoutingWithoutCrashOrExecutionMutation() throws {
+  try withExceptionLifecycle { lifecycle in
+    try withExceptionJobs { jobs in
+      #expect(startExceptionThread(&lifecycle, lifecycle.mainThread))
+      #expect(lifecycle.setThreadExceptionChannel(of: lifecycle.mainThread, to: 10) == true)
+      #expect(lifecycle.setProcessExceptionChannel(to: 20) == true)
+      let routed = withExceptionMessage { message in
+        var delivered: [UInt64] = []
+        var crashRecorded = false
+        let outcome = lifecycle.deliverExceptionLanes(
+          message,
+          faulting: lifecycle.mainThread,
+          jobs: &jobs,
+          systemCrashHandler: 99,
+          threadKoid: 0x1111,
+          processKoid: 0x2222,
+          resources: exceptionResources(),
+          deliver: { channel, _, _ in
+            delivered.append(channel)
+            return .waitStopped
+          },
+          recordCrashReport: { _ in
+            crashRecorded = true
+            return true
+          })
+        return (outcome, delivered, crashRecorded, lifecycle.threadInformation(of: lifecycle.mainThread))
+      }
+      guard let routed else {
+        Issue.record("message construction failed")
+        return
+      }
+      guard case .threadStopped(channel: 10) = routed.0 else {
+        Issue.record("wait stop did not end exception routing: \(routed.0)")
+        return
+      }
+      #expect(routed.1 == [10])
+      #expect(routed.2 == false)
+      #expect(routed.3?.state == .running)
+      #expect(routed.3?.exitCode == 0)
+      #expect(lifecycle.isTerminated == false)
+    }
+  }
+}
+
 @Test func exceptionLanesFollowExactOrderAndResumeWithoutExecutionMutation() throws {
   try withExceptionLifecycle { lifecycle in
     try withExceptionJobs { jobs in

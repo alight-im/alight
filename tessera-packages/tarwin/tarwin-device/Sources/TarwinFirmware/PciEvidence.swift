@@ -92,26 +92,36 @@ public struct PciFunctionEvidence: Equatable {
   public let acsCapability: UInt16?
   /// The ACS control register read back after enumeration enabled it.
   public let acsControl: UInt16
-  /// Where the function's ACS, ATS, PRI, PASID, SR-IOV and L1 PM Substates
-  /// capabilities are: the registers a driver's configuration write may
-  /// never reach (section 19.2). Nil when the extended capability list is
+  /// Where the function's ACS, ATS, PRI, PASID, SR-IOV, Resizable BAR,
+  /// VF Resizable BAR and L1 PM Substates capabilities are: the registers a
+  /// driver's configuration write may never reach (section 19.2). Nil when the extended capability list is
   /// malformed, so that no filter can be built and the function gets no
   /// configuration access.
   public let securityCapabilities: PciConfigSecurityCapabilityList?
   /// The decoded ATS/PRI/PASID evidence, including the control/status state
   /// enumeration found. Non-nil even when all three capabilities are absent
-  /// whenever the extended chain was valid; nil means there was no decode
-  /// (a conventional function or no extended space) or decoding failed.
-  /// `svaDiscoveryRejection` is the exact chain or body decode failure.
+  /// whenever absence is exact, including a conventional function or one
+  /// with no extended space; nil means decoding failed. `svaDiscoveryRejection`
+  /// is the exact chain or body decode failure.
   public let svaFacts: PciSvaConfigurationFacts?
   public let svaDiscoveryRejection: PciSvaDiscoveryRejection?
   /// The decoded SR-IOV evidence, including the control, geometry, page-size
   /// and raw VF-BAR state enumeration found. Non-nil even when SR-IOV is
-  /// absent whenever the extended chain was valid; nil means there was no
-  /// decode (a conventional function or no extended space) or decoding
-  /// failed. `sriovDiscoveryRejection` is the exact chain or body failure.
+  /// absent whenever absence is exact, including a conventional function or
+  /// one with no extended space; nil means decoding failed.
+  /// `sriovDiscoveryRejection` is the exact chain or body failure.
   public let sriovFacts: PciSriovConfigurationFacts?
   public let sriovDiscoveryRejection: PciSriovDiscoveryRejection?
+  /// The decoded Resizable BAR and VF Resizable BAR evidence, including
+  /// supported sizes and the enumeration sample of current size encodings.
+  /// Non-nil even when both capabilities are absent whenever the extended
+  /// chain was valid, including a conventional function or one with no
+  /// extended space; nil means decoding failed.
+  /// `resizableBarDiscoveryRejection` is the exact chain or body failure.
+  /// Resource composition rereads the mutable control dword before any
+  /// mediated resize.
+  public let resizableBarFacts: PciResizableBarConfigurationFacts?
+  public let resizableBarDiscoveryRejection: PciResizableBarDiscoveryRejection?
   /// The decoded L1 PM Substates evidence, including the exact enable and
   /// timing control state enumeration found. Non-nil even when the
   /// capability is absent whenever the extended chain was valid; nil means
@@ -159,6 +169,8 @@ public struct PciFunctionEvidence: Equatable {
     svaDiscoveryRejection: PciSvaDiscoveryRejection? = nil,
     sriovFacts: PciSriovConfigurationFacts? = nil,
     sriovDiscoveryRejection: PciSriovDiscoveryRejection? = nil,
+    resizableBarFacts: PciResizableBarConfigurationFacts? = nil,
+    resizableBarDiscoveryRejection: PciResizableBarDiscoveryRejection? = nil,
     l1SubstateFacts: PciL1SubstateConfigurationFacts? = nil,
     l1SubstateDiscoveryRejection: PciL1SubstateDiscoveryRejection? = nil,
     advancedErrorFacts: PciAdvancedErrorConfigurationFacts? = nil,
@@ -188,6 +200,8 @@ public struct PciFunctionEvidence: Equatable {
     self.svaDiscoveryRejection = svaDiscoveryRejection
     self.sriovFacts = sriovFacts
     self.sriovDiscoveryRejection = sriovDiscoveryRejection
+    self.resizableBarFacts = resizableBarFacts
+    self.resizableBarDiscoveryRejection = resizableBarDiscoveryRejection
     self.l1SubstateFacts = l1SubstateFacts
     self.l1SubstateDiscoveryRejection = l1SubstateDiscoveryRejection
     self.advancedErrorFacts = advancedErrorFacts
@@ -347,6 +361,8 @@ public func probePciFunction<A: PciEnumerationAccess>(
   var svaRejection: PciSvaDiscoveryRejection?
   var sriovFacts: PciSriovConfigurationFacts?
   var sriovRejection: PciSriovDiscoveryRejection?
+  var resizableBarFacts: PciResizableBarConfigurationFacts?
+  var resizableBarRejection: PciResizableBarDiscoveryRejection?
   var l1SubstateFacts: PciL1SubstateConfigurationFacts?
   var l1SubstateRejection: PciL1SubstateDiscoveryRejection?
   var advancedErrorFacts: PciAdvancedErrorConfigurationFacts?
@@ -355,14 +371,22 @@ public func probePciFunction<A: PciEnumerationAccess>(
   var rootComplexAssociationRejection: PciRootComplexAssociationDiscoveryRejection?
   if portType == .conventional {
     // A conventional PCI function has no PCI Express capability and therefore
-    // cannot implement the PCI Express extended AER capability. That absence
-    // is exact empty scan evidence, not a missing scan row.
+    // cannot implement the PCI Express extended capabilities decoded by this
+    // pass. That absence is exact empty scan evidence, not missing scan rows.
+    svaFacts = PciSvaConfigurationFacts(ats: nil, pri: nil, pasid: nil)
+    sriovFacts = PciSriovConfigurationFacts(capability: nil)
+    resizableBarFacts = PciResizableBarConfigurationFacts(capability: nil)
+    l1SubstateFacts = PciL1SubstateConfigurationFacts(capability: nil)
     advancedErrorFacts = PciAdvancedErrorConfigurationFacts(capability: nil)
   } else {
     let head = read(&access, 0x100)
     // All ones: the function implements no extended space, which is exact
-    // empty evidence because AER is an extended capability.
+    // empty evidence for every extended capability decoded by this pass.
     if head == 0xffff_ffff {
+      svaFacts = PciSvaConfigurationFacts(ats: nil, pri: nil, pasid: nil)
+      sriovFacts = PciSriovConfigurationFacts(capability: nil)
+      resizableBarFacts = PciResizableBarConfigurationFacts(capability: nil)
+      l1SubstateFacts = PciL1SubstateConfigurationFacts(capability: nil)
       advancedErrorFacts = PciAdvancedErrorConfigurationFacts(capability: nil)
     } else {
       // The scan bounds the chain, refuses a cycle and admits a capability
@@ -388,6 +412,12 @@ public func probePciFunction<A: PciEnumerationAccess>(
         }) {
         case .success(let facts): sriovFacts = facts
         case .failure(let rejection): sriovRejection = rejection
+        }
+        switch PciResizableBarConfigurationFacts.decode(capabilities: found, read: { offset in
+          read(&access, offset)
+        }) {
+        case .success(let facts): resizableBarFacts = facts
+        case .failure(let rejection): resizableBarRejection = rejection
         }
         switch PciL1SubstateConfigurationFacts.decode(capabilities: found, read: { offset in
           read(&access, offset)
@@ -426,6 +456,7 @@ public func probePciFunction<A: PciEnumerationAccess>(
         case .malformedConfigurationRead:
           svaRejection = .malformedConfigurationRead
           sriovRejection = .malformedConfigurationRead
+          resizableBarRejection = .malformedConfigurationRead
           l1SubstateRejection = .malformedConfigurationRead
           advancedErrorRejection = .malformedConfigurationRead
           if portType == .rootComplexEventCollector {
@@ -434,6 +465,7 @@ public func probePciFunction<A: PciEnumerationAccess>(
         case .malformedExtendedCapabilityList:
           svaRejection = .malformedExtendedCapabilityList
           sriovRejection = .malformedExtendedCapabilityList
+          resizableBarRejection = .malformedExtendedCapabilityList
           l1SubstateRejection = .malformedExtendedCapabilityList
           advancedErrorRejection = .malformedExtendedCapabilityList
           if portType == .rootComplexEventCollector {
@@ -442,10 +474,22 @@ public func probePciFunction<A: PciEnumerationAccess>(
         case .capabilityListCycle:
           svaRejection = .capabilityListCycle
           sriovRejection = .capabilityListCycle
+          resizableBarRejection = .capabilityListCycle
           l1SubstateRejection = .capabilityListCycle
           advancedErrorRejection = .capabilityListCycle
           if portType == .rootComplexEventCollector {
             rootComplexAssociationRejection = .capabilityListCycle
+          }
+        case .duplicateCapabilities:
+          svaRejection = .duplicateCapabilities
+          sriovRejection = .duplicateCapabilities
+          resizableBarRejection = .duplicateCapabilities
+          l1SubstateRejection = .duplicateCapabilities
+          advancedErrorRejection = .duplicateCapabilities
+          if portType == .rootComplexEventCollector {
+            // Association evidence is not a protected security capability,
+            // but the chain carrying it is just as unusable.
+            rootComplexAssociationRejection = .malformedExtendedCapabilityList
           }
         }
       }
@@ -497,6 +541,8 @@ public func probePciFunction<A: PciEnumerationAccess>(
     acsCapability: acsCapability, acsControl: acsControl, securityCapabilities: security,
     svaFacts: svaFacts, svaDiscoveryRejection: svaRejection,
     sriovFacts: sriovFacts, sriovDiscoveryRejection: sriovRejection,
+    resizableBarFacts: resizableBarFacts,
+    resizableBarDiscoveryRejection: resizableBarRejection,
     l1SubstateFacts: l1SubstateFacts,
     l1SubstateDiscoveryRejection: l1SubstateRejection,
     advancedErrorFacts: advancedErrorFacts,

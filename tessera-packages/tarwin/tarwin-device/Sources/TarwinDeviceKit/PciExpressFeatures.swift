@@ -187,25 +187,30 @@ public func pciSriovEnablement(
 }
 
 /// One resizable-BAR entry. In the PCIe encoding bit n of the supported-size
-/// mask names 2^(n + 20) bytes; the architected encodings are 0...31
-/// (1 MiB through 128 TiB).
+/// mask names 2^(n + 20) bytes. The capability register's 28 size bits make
+/// the architected encodings 0...27 (1 MiB through 128 TiB); encodings 28...31
+/// of the five-bit control field are outside every architected support vector.
 public struct PciResizableBar: Equatable, Sendable {
   public let barIndex: UInt8
   public let supportedSizes: UInt32
 
   public init?(barIndex: UInt8, supportedSizes: UInt32) {
-    guard barIndex < 6, supportedSizes != 0 else { return nil }
+    // The 32-bit capability register carries size support in bits 4...31,
+    // which this shifted vector represents as bits 0...27. Bits 28...31 are
+    // not architecturally representable support and must not become a
+    // reserved control encoding through this policy interface.
+    guard barIndex < 6, supportedSizes != 0, supportedSizes & 0xf000_0000 == 0 else { return nil }
     self.barIndex = barIndex
     self.supportedSizes = supportedSizes
   }
 
   public static func bytes(forEncoding encoding: UInt8) -> UInt64? {
-    guard encoding < 32 else { return nil }
+    guard encoding < 28 else { return nil }
     return UInt64(1) << (UInt32(encoding) + 20)
   }
 
   public static func encoding(forBytes bytes: UInt64) -> UInt8? {
-    guard bytes >= 1 << 20, bytes <= UInt64(1) << 51,
+    guard bytes >= 1 << 20, bytes <= UInt64(1) << 47,
       bytes & (bytes - 1) == 0
     else { return nil }
     let log2 = bytes.trailingZeroBitCount
@@ -258,6 +263,50 @@ public func pciResizableBarDecision(
   else { return .leaveUnchanged }
   if bytes == currentBytes { return .alreadyLargest(bytes: bytes) }
   return .resize(barIndex: capability.barIndex, encoding: encoding, bytes: bytes)
+}
+
+extension PciResizableBar {
+  /// The policy view of one trusted enumeration entry. The conversion is
+  /// field-preserving: it does not reinterpret the size vector or invent a
+  /// current size, and malformed entry evidence cannot reach this type
+  /// because discovery construction has already rejected it.
+  public init?(facts: PciResizableBarEntryFacts) {
+    self.init(barIndex: facts.barIndex, supportedSizes: facts.supportedSizes)
+  }
+}
+
+/// Apply the resizable-BAR policy directly to trusted enumeration facts.
+/// Current size is the immutable enumeration sample carried with the entry;
+/// the mediated programmer rereads the mutable control dword if composition
+/// elects the resulting resize. Unknown or absent BAR evidence is exact
+/// no-op evidence, never a guessed default size.
+public func pciResizableBarDecision(
+  facts: PciResizableBarConfigurationFacts, barIndex: UInt8,
+  platformMaximumBytes: UInt64, duringEnumeration: Bool
+) -> PciResizableBarDecision {
+  guard let entry = facts.capability?.entries.entry(forBar: barIndex),
+    let capability = PciResizableBar(facts: entry),
+    let currentBytes = entry.currentBytes
+  else { return .leaveUnchanged }
+  return pciResizableBarDecision(
+    capability: capability, currentBytes: currentBytes,
+    platformMaximumBytes: platformMaximumBytes, duringEnumeration: duringEnumeration)
+}
+
+/// Apply the same resize policy to trusted VF Resizable BAR enumeration
+/// facts. The platform maximum is the trusted upstream aperture available
+/// to the SR-IOV VF BAR, not the physical function's own BAR window.
+public func pciVfResizableBarDecision(
+  facts: PciResizableBarConfigurationFacts, barIndex: UInt8,
+  platformMaximumBytes: UInt64, duringEnumeration: Bool
+) -> PciResizableBarDecision {
+  guard let entry = facts.vfCapability?.entries.entry(forBar: barIndex),
+    let capability = PciResizableBar(facts: entry),
+    let currentBytes = entry.currentBytes
+  else { return .leaveUnchanged }
+  return pciResizableBarDecision(
+    capability: capability, currentBytes: currentBytes,
+    platformMaximumBytes: platformMaximumBytes, duringEnumeration: duringEnumeration)
 }
 
 

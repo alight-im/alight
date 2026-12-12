@@ -131,6 +131,39 @@ final class NodeCapabilityTests: XCTestCase {
         in: &volume, directory: dir, name: bytes("up"), target: bytes("outside"), rights: .max),
       .failure(.alreadyExists))
 
+    // A well-formed rights word that would widen authority beyond the
+    // creating directory is a denial, never a malformed argument, exactly as
+    // lookup answers the same widening; only bits outside the namespace mask
+    // are argument damage. The createless directory denies creation itself
+    // either way, so both refusals publish nothing.
+    let createless = TrfsNodeCapability(
+      volume: dir.volume, mount: dir.mount, object: dir.object,
+      rights: dir.rights & ~TrfsRights.create)
+    XCTAssertEqual(
+      namespace.createSymlink(
+        in: &volume, directory: createless, name: bytes("denied"), target: bytes("inside/copy"),
+        rights: TrfsRights.namespaceMask),
+      .failure(.accessDenied))
+    XCTAssertEqual(
+      namespace.create(
+        in: &volume, directory: createless, name: bytes("denied-file"), kind: .file,
+        rights: TrfsRights.namespaceMask),
+      .failure(.accessDenied))
+    XCTAssertEqual(
+      namespace.createSymlink(
+        in: &volume, directory: dir, name: bytes("garbage-rights"), target: bytes("outside"),
+        rights: TrfsRights.namespaceMask &+ (1 << 40)),
+      .failure(.invalidArgument))
+    XCTAssertEqual(
+      namespace.create(
+        in: &volume, directory: dir, name: bytes("garbage-rights-file"), kind: .file,
+        rights: TrfsRights.namespaceMask &+ (1 << 40)),
+      .failure(.invalidArgument))
+    switch volume.lookup(dir.object, name: bytes("denied"), in: try XCTUnwrap(volume.snapshot)) {
+    case .absent: break
+    default: XCTFail("a denied symlink creation published a name")
+    }
+
     let noTraverse = TrfsRights.namespaceMask & ~TrfsRights.traverse
     let confined = TrfsNodeCapability(
       volume: namespace.volume, mount: namespace.mount, object: dir.object, rights: noTraverse)
@@ -687,6 +720,11 @@ final class NodeCapabilityTests: XCTestCase {
         in: &volume, fromDirectory: base, fromName: bytes("first"), toDirectory: base,
         toName: bytes("first"), mode: .exchange))
     XCTAssertEqual(
+      namespace.renameEffect(
+        in: &volume, fromDirectory: base, fromName: bytes("first"), toDirectory: base,
+        toName: bytes("first"), mode: .exchange),
+      .success(.unchanged))
+    XCTAssertEqual(
       namespace.rename(
         in: &volume, fromDirectory: base, fromName: bytes("missing"), toDirectory: base,
         toName: bytes("missing"), mode: .replace), .notFound)
@@ -724,6 +762,22 @@ final class NodeCapabilityTests: XCTestCase {
       try namespace.create(in: &volume, directory: base, name: bytes("second"), kind: .file,
         rights: TrfsRights.read, openExisting: true).get().object,
       first.object)
+
+    // Exclusive and OpenExisting are contradictory create modes at the
+    // namespace boundary too, not only in the user-side syscall validator.
+    // The combination neither opens the existing file nor creates a new one.
+    XCTAssertEqual(
+      namespace.create(in: &volume, directory: base, name: bytes("second"), kind: .file,
+        rights: TrfsRights.read, exclusive: true, openExisting: true),
+      .failure(.invalidArgument))
+    XCTAssertEqual(
+      namespace.create(in: &volume, directory: base, name: bytes("contradictory"), kind: .file,
+        rights: TrfsRights.read, exclusive: true, openExisting: true),
+      .failure(.invalidArgument))
+    XCTAssertEqual(
+      namespace.lookup(in: volume, base: base, path: bytes("contradictory"), storage: walk,
+        rights: .max),
+      .failure(.notFound))
     _ = second
   }
 }

@@ -67,11 +67,20 @@ public enum ExceptionHandlerResult: Equatable, Sendable {
   case unavailable
   case resumeThread
   case terminateThread
+  /// The faulting thread was told to stop by an execution owner while it
+  /// waited for this handler. That stop is not the handler's
+  /// terminate-thread answer: routing must end without offering later lanes,
+  /// recording a crash or claiming process death here.
+  case waitStopped
 }
 
 public enum ExceptionResolution: Equatable, Sendable {
   case threadResumed(channel: UInt64)
   case threadTerminated(channel: UInt64)
+  /// The wait ended because an independent thread/process/job stop reached
+  /// the faulting thread. The channel identifies the lane whose offer was
+  /// interrupted; execution completion belongs to that independent stop edge.
+  case threadStopped(channel: UInt64)
   case processTerminated(recordCrashReport: Bool)
 }
 
@@ -86,6 +95,7 @@ public enum ExceptionRouter {
     case .unavailable: return nil
     case .resumeThread: return .threadResumed(channel: channel)
     case .terminateThread: return .threadTerminated(channel: channel)
+    case .waitStopped: return .threadStopped(channel: channel)
     }
   }
 

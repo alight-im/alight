@@ -70,8 +70,9 @@ public enum PciConfigClassifier {
   /// of each vendor-specific extended capability. A capability whose stated
   /// extent runs into another capability or off the end of its area is left
   /// read-only rather than trusted. Power management, MSI and MSI-X belong
-  /// to `setPowerState` and `allocateVectors`; ACS, ATS, PRI and PASID are
-  /// protected outright; designated vendor-specific capabilities are not
+  /// to `setPowerState` and `allocateVectors`; ACS, ATS, PRI, PASID, SR-IOV,
+  /// Resizable BAR, VF Resizable BAR, L1 PM Substates and Advanced Error
+  /// Reporting are protected outright; designated vendor-specific capabilities are not
   /// opened because a designating vendor's registers (CXL's, for one) can
   /// decode address ranges as BARs do.
   public static func classify(
@@ -197,7 +198,7 @@ public enum PciConfigClassifier {
         // function may answer differently this time.
         var offset: UInt32 = 0x100
         var header = head
-        for _ in 0..<PciConfigSecurityCapabilityList.capacity where header != 0 {
+        for _ in 0..<((0x1000 - 0x100) / 4) where header != 0 {
           startsAt[Int(offset >> 8)] |= 1 << UInt64(offset >> 2 & 63)
           offset = header >> 20 & 0xffc
           if offset < 0x100 { break }
@@ -214,7 +215,7 @@ public enum PciConfigClassifier {
         }
         offset = 0x100
         header = head
-        for _ in 0..<PciConfigSecurityCapabilityList.capacity where header != 0 {
+        for _ in 0..<((0x1000 - 0x100) / 4) where header != 0 {
           if header & 0xffff == 0x000b, offset <= 0xff8 {
             guard let vendor = read(offset + 4) else {
               return .failure(.malformedConfigurationRead)

@@ -18,6 +18,9 @@ final class MemoryServer {
     var type: FsNodeType
     var name: [UInt8]
     var bytes: [UInt8]
+    /// A sparse-file size the in-memory byte array cannot represent. Real
+    /// servers can report one; nil means the exact array length.
+    var reportedSize: UInt64? = nil
     var children: [[UInt8]: UInt64] = [:]
     init(type: FsNodeType, name: [UInt8], bytes: [UInt8] = []) {
       self.type = type
@@ -76,7 +79,7 @@ final class MemoryServer {
   private func entry(_ id: UInt64) -> [UInt8] {
     let node = nodes[id]!
     return FsEntry(
-      id: id, size: UInt64(node.bytes.count), type: node.type,
+      id: id, size: node.reportedSize ?? UInt64(node.bytes.count), type: node.type,
       name: node.name.isEmpty ? Array("root".utf8) : node.name)!.bytes()
   }
 

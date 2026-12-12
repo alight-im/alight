@@ -166,6 +166,8 @@ public struct PciAdvancedErrorConfigurationFacts: Equatable, Sendable {
       return .failure(.malformedExtendedCapabilityList)
     case .failure(.capabilityListCycle):
       return .failure(.capabilityListCycle)
+    case .failure(.duplicateCapabilities):
+      return .failure(.duplicateCapabilities)
     }
   }
 }

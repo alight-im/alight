@@ -27,6 +27,12 @@ public struct PciConfigSecurityCapability: Equatable, Sendable {
     case sriov = 5
     /// L1 PM Substates (0x001e).
     case l1Substate = 6
+    /// Resizable BAR (0x0015). Its block length is exact to the number of
+    /// control entries discovered in the capability.
+    case resizableBar = 7
+    /// VF Resizable BAR (0x0024), with the same variable entry layout
+    /// applied to the SR-IOV VF BARs.
+    case vfResizableBar = 8
 
     public init?(extendedCapabilityID: UInt16) {
       switch extendedCapabilityID {
@@ -35,6 +41,8 @@ public struct PciConfigSecurityCapability: Equatable, Sendable {
       case 0x000f: self = .ats
       case 0x0010: self = .sriov
       case 0x0013: self = .pri
+      case 0x0015: self = .resizableBar
+      case 0x0024: self = .vfResizableBar
       case 0x001b: self = .pasid
       case 0x001e: self = .l1Substate
       default: return nil
@@ -51,33 +59,59 @@ public struct PciConfigSecurityCapability: Equatable, Sendable {
   /// The flag is meaningless for every other capability kind and rejects
   /// construction there rather than becoming accidental protected state.
   public let protectsRootErrorRegisters: Bool
+  /// Exact bytes in the protected extended-capability block, including the
+  /// capability header. Fixed-layout capabilities have the architecture's
+  /// fixed size. Resizable BAR supplies the size implied by its Number of
+  /// Resizable BARs evidence; the default is its one-entry minimum.
+  public let registerByteCount: UInt32
 
   public init?(
-    kind: Kind, offset: UInt32, protectsRootErrorRegisters: Bool = false
+    kind: Kind, offset: UInt32, protectsRootErrorRegisters: Bool = false,
+    registerByteCount: UInt32? = nil
   ) {
     guard kind == .advancedError || !protectsRootErrorRegisters else { return nil }
+    let byteCount = registerByteCount ?? Self.registerBlockBytes(for: kind)
+    if kind == .resizableBar || kind == .vfResizableBar {
+      guard byteCount >= Self.registerBlockBytes(for: kind),
+        byteCount <= Self.maximumResizableBarBlockBytes,
+        (byteCount - 4) % 8 == 0
+      else { return nil }
+    } else {
+      guard byteCount == Self.registerBlockBytes(for: kind) else { return nil }
+    }
     // The version-one AER register map extends through the fourth TLP
     // Prefix Log dword at offset + 0x47. Root-error bytes occupy the middle
     // of that fixed map only on a root-error receiver, but the prefix-log
     // ownership boundary is the same either way. Accepting a capability any
     // later would invent truncated failure evidence at the end of the 4 KiB
     // configuration space. ACS, ATS, PRI and PASID need only their protected
-    // dword pair; SR-IOV owns its fixed 0x40-byte register block and the
-    // L1 PM Substates capability its fixed 16-byte header/capability/control
-    // block.
-    guard offset >= 0x100, offset <= 0x1000 - Self.registerBlockBytes(for: kind),
-      offset & 3 == 0
+    // dword pair; SR-IOV owns its fixed 0x40-byte register block, the L1 PM
+    // Substates capability its fixed 16-byte header/capability/control block,
+    // and Resizable BAR the exact entries its control evidence enumerates.
+    guard offset >= 0x100, offset <= 0x1000 - byteCount, offset & 3 == 0
     else { return nil }
     self.kind = kind
     self.offset = offset
     self.protectsRootErrorRegisters = protectsRootErrorRegisters
+    self.registerByteCount = byteCount
   }
 
-  private static func registerBlockBytes(for kind: Kind) -> UInt32 {
+  /// The one-entry minimum Resizable BAR block is the header plus one
+  /// capability/control pair. Each additional architected BAR entry is one
+  /// further pair, and there are only six standard BARs.
+  public static var maximumResizableBarBlockBytes: UInt32 { 4 + 6 * 8 }
+
+  public static func resizableBarBlockBytes(entryCount: UInt32) -> UInt32? {
+    guard entryCount >= 1, entryCount <= 6 else { return nil }
+    return 4 + entryCount * 8
+  }
+
+  fileprivate static func registerBlockBytes(for kind: Kind) -> UInt32 {
     switch kind {
     case .advancedError: 0x48
     case .sriov: 0x40
     case .l1Substate: 0x10
+    case .resizableBar, .vfResizableBar: 0x0c
     case .acs, .ats, .pri, .pasid: 8
     }
   }
@@ -93,8 +127,11 @@ public struct PciConfigSecurityCapability: Equatable, Sendable {
   /// device-composition state, never raw driver bytes. L1 PM Substates owns
   /// its capability and two control dwords because link power state and its
   /// timing are ordered link-composition state, never raw driver bytes.
+  /// Resizable BAR and VF Resizable BAR own exactly their discovered
+  /// capability/control entries because BAR geometry is resource-composition
+  /// state, never raw driver bytes.
   public var protectedBytes: DeviceRange {
-    DeviceRange(base: UInt64(offset), length: UInt64(Self.registerBlockBytes(for: kind)))
+    DeviceRange(base: UInt64(offset), length: UInt64(registerByteCount))
   }
 }
 
@@ -159,6 +196,7 @@ public struct PciConfigSecurityCapabilityList: Equatable, Sendable {
   private var offsets = InlineArray<64, UInt16>(repeating: 0)
   private var kinds = InlineArray<64, UInt8>(repeating: 0)
   private var rootErrorBlocks = InlineArray<64, UInt8>(repeating: 0)
+  private var byteCounts = InlineArray<64, UInt8>(repeating: 0)
   public private(set) var count = 0
 
   public init() {}
@@ -173,11 +211,13 @@ public struct PciConfigSecurityCapabilityList: Equatable, Sendable {
       offsets[at] = offsets[at - 1]
       kinds[at] = kinds[at - 1]
       rootErrorBlocks[at] = rootErrorBlocks[at - 1]
+      byteCounts[at] = byteCounts[at - 1]
       at -= 1
     }
     offsets[at] = UInt16(capability.offset)
     kinds[at] = capability.kind.rawValue
     rootErrorBlocks[at] = capability.protectsRootErrorRegisters ? 1 : 0
+    byteCounts[at] = UInt8(capability.registerByteCount)
     count += 1
     return true
   }
@@ -188,7 +228,8 @@ public struct PciConfigSecurityCapabilityList: Equatable, Sendable {
     return PciConfigSecurityCapability(
       kind: PciConfigSecurityCapability.Kind(rawValue: kinds[index])!,
       offset: UInt32(offsets[index]),
-      protectsRootErrorRegisters: rootErrorBlocks[index] != 0)!
+      protectsRootErrorRegisters: rootErrorBlocks[index] != 0,
+      registerByteCount: UInt32(byteCounts[index]))!
   }
 
   public static func == (
@@ -198,6 +239,7 @@ public struct PciConfigSecurityCapabilityList: Equatable, Sendable {
     for index in 0..<left.count
     where left.offsets[index] != right.offsets[index] || left.kinds[index] != right.kinds[index]
       || left.rootErrorBlocks[index] != right.rootErrorBlocks[index]
+      || left.byteCounts[index] != right.byteCounts[index]
     {
       return false
     }
@@ -275,6 +317,11 @@ public struct PciConfigWriteFilter: Equatable, @unchecked Sendable {
     case malformedExtendedCapabilityList
     /// The next-pointer chain revisits a capability.
     case capabilityListCycle
+    /// An architecture-singleton security capability appeared twice. Unknown
+    /// capabilities may repeat, but repeating one of the owned isolation,
+    /// virtualization, power or error contracts makes control ownership
+    /// ambiguous before any feature body is decoded.
+    case duplicateCapabilities
   }
 
   /// Scan the PCIe extended-capability list for the capabilities whose
@@ -284,21 +331,30 @@ public struct PciConfigWriteFilter: Equatable, @unchecked Sendable {
   /// only for access synchronisation, never for proving that malformed device
   /// bytes are well formed. Unknown capabilities do not fail enumeration, but
   /// a malformed chain does: a device must not be able to hide an ACS, ATS,
-  /// SR-IOV, L1 PM Substates, PRI, PASID or Advanced Error Reporting
-  /// capability behind bytes the kernel cannot parse.
+  /// SR-IOV, Resizable BAR, VF Resizable BAR, L1 PM Substates, PRI, PASID or
+  /// Advanced Error Reporting capability behind bytes the kernel cannot parse.
   public static func scanSecurityCapabilities(
     read: (UInt32, UInt32) -> UInt32?,
     rootErrorRegisters: Bool = false
   ) -> Result<PciConfigSecurityCapabilityList, SecurityCapabilityScanRejection> {
     guard let first = read(0x100, 4) else { return .failure(.malformedConfigurationRead) }
     var capabilities = PciConfigSecurityCapabilityList()
-    if first == 0 { return .success(capabilities) }
+    // Zero is the empty chain encoding; all ones at the architected first
+    // header is the absence answer of a PCIe function with no extended
+    // capability space. A later chain pointer may never use either as a
+    // capability header, but standalone discovery must not turn the initial
+    // architectural absence answer into malformed evidence.
+    if first == 0 || first == 0xffff_ffff { return .success(capabilities) }
 
     var offset: UInt32 = 0x100
     var header = first
-    // One bit per dword of the 4 KiB configuration space.
+    // One bit per dword of the 4 KiB configuration space. The walk bound is
+    // architectural rather than the much smaller capacity of the security
+    // list: 960 dword positions exist below 4 KiB, and the visited map makes
+    // any repeated position terminal cycle evidence. Unknown capabilities are
+    // not stored, but they still consume chain positions.
     var visited = InlineArray<16, UInt64>(repeating: 0)
-    for _ in 0..<PciConfigSecurityCapabilityList.capacity {
+    for _ in 0..<((0x1000 - 0x100) / 4) {
       guard offset >= 0x100, offset <= 0xffc, offset & 3 == 0 else {
         return .failure(.capabilityListCycle)
       }
@@ -322,9 +378,46 @@ public struct PciConfigWriteFilter: Equatable, @unchecked Sendable {
       }
       var currentBlockEnd: UInt32?
       if let kind = PciConfigSecurityCapability.Kind(extendedCapabilityID: id) {
+        // The scan is the one place chain bytes become owned register ranges.
+        // It recognizes only the version-one contract implemented by the
+        // feature decoders and ACS programming below; a later version is not
+        // approximated by version-one bit meanings.
+        guard (header >> 16) & 0xf == 1 else {
+          return .failure(.malformedExtendedCapabilityList)
+        }
+        // Every security capability this scan owns is architecturally unique
+        // in one function. A second instance is not two equivalent byte
+        // ranges: control ownership and enumeration meaning become ambiguous,
+        // including ACS, whose control is consumed directly from this scan.
+        for index in 0..<capabilities.count where capabilities[index].kind == kind {
+          return .failure(.duplicateCapabilities)
+        }
+        var registerByteCount: UInt32?
+        if kind == .resizableBar || kind == .vfResizableBar {
+          // The first control register carries the capability's entry count.
+          // That dword is part of the fixed first entry and must exist inside
+          // configuration space for the capability to have a meaningful shape.
+          // Do not issue an out-of-space access and mistake the impossible
+          // chain shape for a transaction fault.
+          guard offset
+            <= 0x1000 - PciConfigSecurityCapability.registerBlockBytes(for: kind)
+          else {
+            return .failure(.malformedExtendedCapabilityList)
+          }
+          guard let firstControl = read(offset + 8, 4) else {
+            return .failure(.malformedConfigurationRead)
+          }
+          let entries = (firstControl >> 5) & 0x7
+          guard entries != 0,
+            let blockBytes = PciConfigSecurityCapability.resizableBarBlockBytes(
+              entryCount: entries)
+          else { return .failure(.malformedExtendedCapabilityList) }
+          registerByteCount = blockBytes
+        }
         guard let capability = PciConfigSecurityCapability(
           kind: kind, offset: offset,
-          protectsRootErrorRegisters: kind == .advancedError && rootErrorRegisters)
+          protectsRootErrorRegisters: kind == .advancedError && rootErrorRegisters,
+          registerByteCount: registerByteCount)
         else { return .failure(.malformedExtendedCapabilityList) }
         // A backward jump can make this capability cover a header the chain
         // already visited. Because capability order is not necessarily

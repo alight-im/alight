@@ -12,6 +12,11 @@ public enum ProcessExceptionDeliveryOutcome: Equatable, Sendable {
   /// removing that member made it the process's last live thread and therefore
   /// produced the ordinary `.lastThreadExited` process death.
   case threadTerminated(channel: UInt64, processTermination: ProcessTerminationEffects?)
+  /// An independent thread/process/job stop ended the exception wait before
+  /// the handler answered. Routing stops without crash recording or a second
+  /// death claim; completion of the thread end belongs to that independent
+  /// stop edge. The channel identifies the lane whose offer was interrupted.
+  case threadStopped(channel: UInt64)
   /// No lane handled the fault. The process reporter and system crash-record
   /// edges ran first, then crash won the process death claim and condemned
   /// every active member in the same serialized composition.
@@ -72,7 +77,10 @@ extension ProcessExecutionLifecycle {
   /// backtrace bytes it retains: the message borrows pinned trap storage only
   /// for this routing walk. It must not reenter this lifecycle. Returning
   /// `.unavailable` offers the next lane; `.resumeThread` and
-  /// `.terminateThread` end routing immediately.
+  /// `.terminateThread` end routing immediately. `.waitStopped` also ends
+  /// routing immediately but performs no lifecycle mutation here: it is the
+  /// interruption of the wait by an independent stop owner, never the
+  /// handler's terminate-thread answer.
   ///
   /// Handler-directed thread termination is immediate because the faulting
   /// thread is already stopped at the trap boundary. If no lane handles the
@@ -167,6 +175,8 @@ extension ProcessExecutionLifecycle {
     switch resolution {
     case .threadResumed(let channel):
       return .threadResumed(channel: channel)
+    case .threadStopped(let channel):
+      return .threadStopped(channel: channel)
     case .threadTerminated(let channel):
       switch endThreadAtException(token, resources: resources, jobs: &jobs) {
       case .ended(_, let termination):

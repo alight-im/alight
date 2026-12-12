@@ -1,6 +1,7 @@
 import TRFS
 import TRFSKernel
 import TarwinABI
+import TarwinKernelCalls
 import TarwinObject
 import TarwinSyscall
 import XCTest
@@ -49,6 +50,24 @@ final class FileContextTests: XCTestCase {
     c.host.user.loadUnaligned(fromByteOffset: offset, as: type)
   }
   private func status(_ code: UInt32) -> UInt64 { syscallStatus(code, 1) }
+  /// Submit one namespace call directly to the object boundary, beneath the
+  /// provider's synchronous wire-shape validation.
+  private func forward(
+    _ c: inout Caller, _ number: UInt64, _ arguments: [UInt64], line: UInt = #line
+  ) -> Completion {
+    c.key += 1
+    let full = arguments + [c.port, c.key]
+    var outcome = NamespaceOutcome.submitted
+    full.withUnsafeBufferPointer { words in
+      outcome = c.namespace.context.forward(number: number, words: words)
+    }
+    XCTAssertEqual(outcome, .submitted, line: line)
+    guard let done = c.take() else {
+      XCTFail("a forwarded call posted no completion", line: line)
+      return Completion(key: 0, kind: 0, error: .max, result0: 0, result1: 0)
+    }
+    return done
+  }
 
   func testOnlyTheNamespaceResourceMintsARootNode() {
     let host = CallHost()
@@ -418,6 +437,37 @@ final class FileContextTests: XCTestCase {
     XCTAssertEqual(events(&c, onB.first).map { $0.0 }, [2])
     XCTAssertEqual(c.submit(TarwinCall.nodeDelete, [b, gone, 9, 0]).error, 20)
     XCTAssertTrue(events(&c, onB.first).isEmpty, "a failed change posts nothing")
+
+    // An exchange reports the node arriving at each name: the destination's
+    // old node at the source name, and the moved source node at the
+    // destination. A rename to its own name is a successful no-op and posts
+    // no change evidence at all.
+    _ = create(&c, a, "x")
+    _ = create(&c, b, "y")
+    _ = events(&c, onA.first)
+    _ = events(&c, onB.first)
+    func objectID(_ node: UInt64) -> UInt64 {
+      XCTAssertEqual(c.submit(TarwinCall.nodeInfo, [node, c.address(8192), 128]).error, 0)
+      return load(c, 8208, as: UInt64.self)
+    }
+    let xObject = objectID(lookup(&c, root, "a/x").result0)
+    let yObject = objectID(lookup(&c, root, "b/y").result0)
+    let xName = c.put("x", at: 0), yName = c.put("y", at: 512)
+    XCTAssertEqual(c.submit(TarwinCall.nodeRename, [a, xName, 1, b, yName, 1, 2]).error, 0)
+    let sourceHalf = events(&c, onA.first)
+    let destinationHalf = events(&c, onB.first)
+    XCTAssertEqual(sourceHalf.map { $0.0 }, [8])
+    XCTAssertEqual(destinationHalf.map { $0.0 }, [8])
+    XCTAssertEqual(sourceHalf.first?.1, "x")
+    XCTAssertEqual(destinationHalf.first?.1, "y")
+    XCTAssertEqual(sourceHalf.first?.3, yObject)
+    XCTAssertEqual(destinationHalf.first?.3, xObject)
+    XCTAssertEqual(sourceHalf.first?.2, destinationHalf.first?.2)
+
+    let same = c.put("x", at: 256)
+    XCTAssertEqual(c.submit(TarwinCall.nodeRename, [a, same, 1, a, same, 1, 2]).error, 0)
+    XCTAssertTrue(events(&c, onA.first).isEmpty, "a same-name rename is not a change")
+    XCTAssertTrue(events(&c, onB.first).isEmpty)
     _ = made
     // A closed Watch gives its queue back: watches can be made again.
     for _ in 0..<12 {
@@ -733,5 +783,55 @@ final class FileContextTests: XCTestCase {
     XCTAssertEqual(load(c, 8200, as: UInt64.self), 0, "no byte landed anywhere")
     XCTAssertEqual(write(&c, file, Array("ok".utf8), at: 0).error, 0)
     XCTAssertEqual(read(&c, file, 2, at: 0).1, Array("ok".utf8))
+  }
+
+
+  func testMalformedNamespaceBitsCannotCreateDeleteOrRenameDirectly() {
+    var c = Caller(CallHost())
+    let root = c.root()
+    let directory = create(&c, root, "direct", directory: true).result0
+    XCTAssertNotEqual(directory, 0)
+
+    // CreateKind is file (0) or directory (1). Create options are exclusive
+    // in bit 0 and open-existing in bit 1, with their conjunction invalid.
+    let kindAt = c.put("badkind", at: 256)
+    XCTAssertEqual(
+      forward(&c, TarwinCall.nodeCreate, [directory, kindAt, 7, 2, 0, all]).error, 1)
+    XCTAssertEqual(lookup(&c, root, "direct/badkind").error, 20)
+    let contradictoryName = c.put("contradictory", at: 1536)
+    XCTAssertEqual(
+      forward(&c, TarwinCall.nodeCreate, [directory, contradictoryName, 13, 0, 3, all]).error, 1)
+    let wideOptionsName = c.put("wideoptions", at: 1792)
+    XCTAssertEqual(
+      forward(&c, TarwinCall.nodeCreate, [directory, wideOptionsName, 11, 0, 4, all]).error, 1)
+    let sameRightsName = c.put("samerights", at: 1280)
+    XCTAssertEqual(
+      forward(&c, TarwinCall.nodeCreate, [directory, sameRightsName, 10, 0, 0, .max]).error, 1)
+    XCTAssertEqual(lookup(&c, root, "direct/contradictory").error, 20)
+    XCTAssertEqual(lookup(&c, root, "direct/wideoptions").error, 20)
+    XCTAssertEqual(lookup(&c, root, "direct/samerights").error, 20)
+    let badRightsName = c.put("badrights", at: 2048)
+    XCTAssertEqual(
+      forward(&c, TarwinCall.nodeCreate, [directory, badRightsName, 9, 0, 0, 1 << 15]).error, 1)
+    XCTAssertEqual(lookup(&c, root, "direct/badrights").error, 20)
+
+    // Delete mode bits are recursive in bit 0 and permanent in bit 1. A wider
+    // bit cannot widen the operation into recursive deletion or anything else.
+    let doomed = create(&c, directory, "doomed").result0
+    let doomedName = c.put("doomed", at: 512)
+    XCTAssertNotEqual(doomed, 0)
+    XCTAssertEqual(forward(&c, TarwinCall.nodeDelete, [directory, doomedName, 6, 4]).error, 1)
+    XCTAssertEqual(lookup(&c, root, "direct/doomed").error, 0)
+
+    // Rename mode bits are replace and exchange without their contradictory
+    // conjunction. Neither a wide bit nor bit pair 3 changes the namespace.
+    let from = c.put("doomed", at: 768)
+    let to = c.put("moved", at: 1024)
+    XCTAssertEqual(forward(&c, TarwinCall.nodeRename, [directory, from, 6, directory, to, 5, 4]).error, 1)
+    XCTAssertEqual(forward(&c, TarwinCall.nodeRename, [directory, from, 6, directory, to, 5, 3]).error, 1)
+    XCTAssertEqual(lookup(&c, root, "direct/doomed").error, 0)
+    XCTAssertEqual(lookup(&c, root, "direct/moved").error, 20)
+    XCTAssertEqual(c.submit(TarwinCall.nodeRename, [directory, from, 6, directory, to, 5, 1]).error, 0)
+    XCTAssertEqual(lookup(&c, root, "direct/moved").error, 0)
   }
 }

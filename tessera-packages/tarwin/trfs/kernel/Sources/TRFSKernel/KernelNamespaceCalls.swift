@@ -100,14 +100,26 @@ extension KernelFileContext: NamespaceContext {
     let view = base.view
     var context = self
     var second: FileOperand? = nil
+    if number == TarwinCall.nodeCreate {
+      // The syscall provider rejects these shapes synchronously; the object
+      // boundary keeps the same closed kind, option and rights space rather
+      // than ever widening a malformed direct call into file creation.
+      guard unsafe words[3] <= 1, unsafe words[4] & ~3 == 0, unsafe words[4] != 3,
+        unsafe words[5] != .max, unsafe words[5] & ~KernelFileSpace.nodeMaximumRights == 0
+      else { return .failed(FileCode.invalidArgument) }
+    }
+    if number == TarwinCall.nodeDelete {
+      guard unsafe words[3] & ~3 == 0 else { return .failed(FileCode.invalidArgument) }
+    }
     if number == TarwinCall.nodeRename {
+      guard unsafe words[6] & ~3 == 0, unsafe words[6] != 3
+      else { return .failed(FileCode.invalidArgument) }
       switch unsafe operand(words[3], kind: TarwinKind.node, need: TarwinRights.create) {
       case .failure(let code): return .failed(code)
       case .success(let found): second = found
       }
       // One volume's anchor publishes a rename; two volumes have none.
-      guard let second, second.view.volume == view.volume, second.view.mount == view.mount,
-        unsafe words[6] != 3
+      guard let second, second.view.volume == view.volume, second.view.mount == view.mount
       else { return .failed(FileCode.unsupported) }
     }
     let machine = calls.machine
@@ -287,14 +299,19 @@ extension KernelFileContext: NamespaceContext {
     let displaced = unsafe child(mount, to.view.object, toName)
     let mode: TrfsRenameMode =
       unsafe words[6] & 2 != 0 ? .exchange : words[6] & 1 != 0 ? .replace : .noReplace
-    if let error = unsafe mount.namespace.rename(
+    switch unsafe mount.namespace.renameEffect(
       in: &mount.volume, fromDirectory: from.node, fromNameBytes: fromName, toDirectory: to.node,
       toNameBytes: toName, mode: mode)
     {
-      return .failed(error)
+    case .failure(let error): return .failed(error)
+    case .success(.unchanged): return FileAnswer()
+    case .success(.changed): break
     }
+    // A rename to its own name is defined as successful but changes nothing,
+    // so the namespace reports it unchanged and it posts no change evidence.
+    // Every other successful rename is one atomic change whose halves carry
+    // one cookie (LibTessera section 13.3).
     guard moved != 0 else { return FileAnswer() }
-    // Both halves of a rename carry one cookie (LibTessera section 13.3).
     let cookie = unsafe files.pointee.renameCookie()
     let volume = from.view.volume
     let incarnation = from.view.mount

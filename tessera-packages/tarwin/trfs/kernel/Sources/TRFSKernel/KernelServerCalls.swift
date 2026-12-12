@@ -155,14 +155,18 @@ extension KernelFileContext {
           mode: mode)
         {
         case .failure(let error): return .failed(error)
-        case .success(let moved):
+        case .success(let renamed):
+          guard renamed.changed else { return FileAnswer() }
           let cookie = unsafe context.files.pointee.renameCookie()
+          // In an exchange the destination's old node is the one arriving at
+          // the source name; the moved source node arrives at the destination.
           unsafe context.serverChanged(
-            view, directory: view.object, event: TrfsWatchMask.renamed, node: moved,
+            view, directory: view.object, event: TrfsWatchMask.renamed,
+            node: mode == .exchange ? renamed.displaced : renamed.moved,
             cookie: cookie, name: fromName)
           unsafe context.serverChanged(
-            view, directory: second.view.object, event: TrfsWatchMask.renamed, node: moved,
-            cookie: cookie, name: toName)
+            view, directory: second.view.object, event: TrfsWatchMask.renamed,
+            node: renamed.moved, cookie: cookie, name: toName)
           return FileAnswer()
         }
       case TarwinCall.nodeInfo: return unsafe context.serverInfo(&mount, words, base)
@@ -269,7 +273,13 @@ extension KernelFileContext {
     unsafe record.storeBytes(of: base.node.rights, toByteOffset: 64, as: UInt64.self)
     // What a server keeps at rest is not the kernel's to state: no flag.
     unsafe record.storeBytes(of: 4096, toByteOffset: 104, as: UInt32.self)
-    unsafe record.storeBytes(of: (size &+ 4095) & ~4095, toByteOffset: 112, as: UInt64.self)
+    // A server does not expose physical backing, so the wire reports the
+    // allocation-unit ceiling of the logical size. Near UINT64_MAX that
+    // ceiling is unrepresentable and saturates rather than wrapping into a
+    // small allocation claim.
+    var allocated = (size &+ 4095) & ~4095
+    if size > UInt64.max - 4095 { allocated = .max }
+    unsafe record.storeBytes(of: allocated, toByteOffset: 112, as: UInt64.self)
     let count = unsafe Int(min(words[2], 128))
     let bytes = unsafe UnsafeRawBufferPointer(rebasing: record[0..<count])
     guard unsafe count == 0 || calls.writeBytes(to: words[1], from: bytes) else {

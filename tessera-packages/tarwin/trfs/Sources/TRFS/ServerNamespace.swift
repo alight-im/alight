@@ -6,6 +6,21 @@ public struct ServerEntry {
   public let kind: TrfsNodeKind
 }
 
+/// The exact namespace effect of one successful rename. `moved` is the
+/// source node; `displaced` is the destination node the operation displaced,
+/// or zero when no destination existed. `changed` is false only for the
+/// defined same-name no-op, which has no server request and no watch evidence.
+public struct ServerRenameResult: Equatable {
+  public let moved: UInt64
+  public let displaced: UInt64
+  public let changed: Bool
+  public init(moved: UInt64, displaced: UInt64, changed: Bool) {
+    self.moved = moved
+    self.displaced = displaced
+    self.changed = changed
+  }
+}
+
 /// `Node` and `File` capabilities on a file-system server's volume (Tarwin
 /// section 20.5: "the same capability semantics"). Every rule here is the
 /// rule `TrfsNamespace` applies to a TRFS volume, decided by the kernel
@@ -150,8 +165,13 @@ extension ServerVolume {
   ) -> Result<(node: TrfsNodeCapability, existed: Bool), TrfsNamespaceError> {
     if let error = rules.valid(node: directory) { return .failure(error) }
     guard kind == .file || kind == .directory, unsafe rules.componentBytes(name),
-      let rights = rules.effectiveRights(requested, base: directory.rights)
+      !(exclusive && openExisting)
     else { return .failure(.invalidArgument) }
+    guard requested == .max || rules.valid(rights: requested) else {
+      return .failure(.invalidArgument)
+    }
+    guard let rights = rules.effectiveRights(requested, base: directory.rights)
+    else { return .failure(.accessDenied) }
     guard directory.rights & TrfsRights.create != 0 else { return .failure(.accessDenied) }
     switch unsafe child(directory.object, name) {
     case .failure(let error): return .failure(error)
@@ -180,9 +200,13 @@ extension ServerVolume {
     target: UnsafeRawBufferPointer, rights requested: UInt64
   ) -> Result<TrfsNodeCapability, TrfsNamespaceError> {
     if let error = rules.valid(node: directory) { return .failure(error) }
-    guard unsafe rules.componentBytes(name), unsafe trfsValidLinkTargetBytes(target),
-      let rights = rules.effectiveRights(requested, base: directory.rights)
+    guard unsafe rules.componentBytes(name), unsafe trfsValidLinkTargetBytes(target)
     else { return .failure(.invalidArgument) }
+    guard requested == .max || rules.valid(rights: requested) else {
+      return .failure(.invalidArgument)
+    }
+    guard let rights = rules.effectiveRights(requested, base: directory.rights)
+    else { return .failure(.accessDenied) }
     guard directory.rights & TrfsRights.create != 0 else { return .failure(.accessDenied) }
     switch unsafe child(directory.object, name) {
     case .failure(let error): return .failure(error)
@@ -297,16 +321,16 @@ extension ServerVolume {
     return .success(gone.node)
   }
 
-  /// Rename inside the volume (`TrfsNamespace.rename`); answers the node
-  /// that moved. The mode reaches the server in the request's offset
-  /// (decision ST-083): the server enforces no-replace, replace and
+  /// Rename inside the volume (`TrfsNamespace.rename`); answers the nodes
+  /// the operation affected. The mode reaches the server in the request's
+  /// offset (decision ST-083): the server enforces no-replace, replace and
   /// exchange atomically, so the checks here authorize the call and answer
   /// cheap failures, and the server's answer is the truth of the change.
   // Invariant: borrowed names and namespace scratch stay live; every copied component is length-checked.
   public mutating func rename(
     fromDirectory: TrfsNodeCapability, fromName: UnsafeRawBufferPointer,
     toDirectory: TrfsNodeCapability, toName: UnsafeRawBufferPointer, mode: TrfsRenameMode
-  ) -> Result<UInt64, TrfsNamespaceError> {
+  ) -> Result<ServerRenameResult, TrfsNamespaceError> {
     if let error = rules.valid(node: fromDirectory) { return .failure(error) }
     if let error = rules.valid(node: toDirectory) { return .failure(error) }
     guard unsafe rules.componentBytes(fromName), unsafe rules.componentBytes(toName) else {
@@ -326,7 +350,12 @@ extension ServerVolume {
     if same {
       for index in 0..<fromName.count where unsafe fromName[index] != toName[index] { same = false }
     }
-    if same { return mode == .noReplace ? .failure(.alreadyExists) : .success(source.node) }
+    if same {
+      return mode == .noReplace
+        ? .failure(.alreadyExists)
+        : .success(ServerRenameResult(moved: source.node, displaced: source.node, changed: false))
+    }
+    var displacedNode: UInt64 = 0
     switch unsafe child(toDirectory.object, toName) {
     case .failure(let error): return .failure(error)
     case .success(nil):
@@ -340,6 +369,7 @@ extension ServerVolume {
       if displaced.type == .directory || source.type == .directory {
         return .failure(.unsupported)
       }
+      displacedNode = displaced.node
     }
     if let failure = unsafe rename(
       from: fromDirectory.object, name: fromName, to: toDirectory.object, newName: toName,
@@ -347,7 +377,8 @@ extension ServerVolume {
     {
       return .failure(error(failure))
     }
-    return .success(source.node)
+    return .success(
+      ServerRenameResult(moved: source.node, displaced: displacedNode, changed: true))
   }
 
   /// Open a file `Node` into a `File` (`TrfsNamespace.openFile`).

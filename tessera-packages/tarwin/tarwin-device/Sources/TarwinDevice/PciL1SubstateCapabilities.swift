@@ -174,6 +174,8 @@ public struct PciL1SubstateConfigurationFacts: Equatable, Sendable {
       return .failure(.malformedConfigurationRead)
     case .failure(.capabilityListCycle):
       return .failure(.capabilityListCycle)
+    case .failure(.duplicateCapabilities):
+      return .failure(.duplicateCapabilities)
     case .failure(.malformedExtendedCapabilityList):
       return .failure(.malformedExtendedCapabilityList)
     }

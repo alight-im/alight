@@ -367,6 +367,42 @@ final class ServerVolumeCallTests: XCTestCase {
     for record in server.seen { XCTAssertLessThanOrEqual(record.inputBytes, 255) }
   }
 
+  func testServerNodeInfoAllocatedBytesNeverWrap() throws {
+    let host = CallHost()
+    let server = host.serve()
+    let exact = server.add(1, "exact")
+    let huge = server.add(1, "huge")
+    server.nodes[exact]?.reportedSize = UInt64.max - 4095
+    server.nodes[huge]?.reportedSize = UInt64.max - 4094
+    var c = Caller(host)
+    let root = c.serverRoot()
+
+    func allocated(_ name: String) -> (size: UInt64, allocated: UInt64) {
+      let node = lookup(&c, root, name)
+      XCTAssertEqual(node.error, 0)
+      XCTAssertEqual(c.submit(TarwinCall.nodeInfo, [node.result0, c.address(8192), 128]).error, 0)
+      return (
+        c.host.user.loadUnaligned(fromByteOffset: 8200, as: UInt64.self),
+        c.host.user.loadUnaligned(fromByteOffset: 8304, as: UInt64.self)
+      )
+    }
+    let exactInfo = allocated("exact")
+    XCTAssertEqual(exactInfo.size, UInt64.max - 4095)
+    XCTAssertEqual(exactInfo.allocated, UInt64.max - 4095)
+    let hugeInfo = allocated("huge")
+    XCTAssertEqual(hugeInfo.size, UInt64.max - 4094)
+    XCTAssertEqual(hugeInfo.allocated, UInt64.max, "an unrepresentable allocation ceiling saturates")
+
+    // FileInfo applies the same allocation-unit ceiling to the same server
+    // evidence rather than wrapping the size's last representable page.
+    let node = lookup(&c, root, "huge")
+    let file = open(&c, node.result0, mode: 1)
+    XCTAssertEqual(file.error, 0)
+    XCTAssertEqual(c.call(TarwinCall.fileInfo, [file.result0, c.address(8192)]).status, 0)
+    XCTAssertEqual(c.host.user.loadUnaligned(fromByteOffset: 8192, as: UInt64.self), UInt64.max - 4094)
+    XCTAssertEqual(c.host.user.loadUnaligned(fromByteOffset: 8200, as: UInt64.self), UInt64.max)
+  }
+
   func testWatchesOfAServerVolumeSeeChangesMadeThroughTheKernel() throws {
     let host = CallHost()
     host.serve()
@@ -381,6 +417,44 @@ final class ServerVolumeCallTests: XCTestCase {
     let event = c.bytes(at: 8192, Int(read.first))
     XCTAssertNotNil(
       event.indices.first { event[$0...].starts(with: Array("seen".utf8)) }, "the event names it")
+  }
+
+  func testServerExchangeRenameWatchFactsAndSameNameNoop() throws {
+    let host = CallHost()
+    let server = host.serve()
+    let aServer = server.add(1, "a", .directory)
+    let bServer = server.add(1, "b", .directory)
+    let oneObject = server.add(aServer, "one", bytes: "one")
+    let twoObject = server.add(bServer, "two", bytes: "two")
+    var c = Caller(host)
+    let root = c.serverRoot()
+    let a = lookup(&c, root, "a").result0
+    let b = lookup(&c, root, "b").result0
+    let onA = c.call(TarwinCall.nodeWatch, [a, UInt64(TrfsWatchMask.renamed)])
+    let onB = c.call(TarwinCall.nodeWatch, [b, UInt64(TrfsWatchMask.renamed)])
+    XCTAssertEqual(onA.status, 0)
+    XCTAssertEqual(onB.status, 0)
+    XCTAssertTrue(watchFacts(&c, onA.first).isEmpty)
+    XCTAssertTrue(watchFacts(&c, onB.first).isEmpty)
+
+    XCTAssertEqual(rename(&c, a, "one", b, "two", flags: 2).error, 0)
+    let sourceHalf = watchFacts(&c, onA.first)
+    let destinationHalf = watchFacts(&c, onB.first)
+    XCTAssertEqual(sourceHalf.map { $0.mask }, [UInt16(TrfsWatchMask.renamed)])
+    XCTAssertEqual(destinationHalf.map { $0.mask }, [UInt16(TrfsWatchMask.renamed)])
+    XCTAssertEqual(sourceHalf.first?.name, "one")
+    XCTAssertEqual(destinationHalf.first?.name, "two")
+    XCTAssertEqual(sourceHalf.first?.node, twoObject)
+    XCTAssertEqual(destinationHalf.first?.node, oneObject)
+
+    // The same object now owns the name "one" in directory a. Renaming it
+    // to that very name is defined as a no-op: the server is not asked to
+    // mutate anything and no watcher is told that anything changed.
+    let requests = server.seen.filter { $0.op == .rename }.count
+    XCTAssertEqual(rename(&c, a, "one", a, "one", flags: 2).error, 0)
+    XCTAssertEqual(server.seen.filter { $0.op == .rename }.count, requests)
+    XCTAssertTrue(watchFacts(&c, onA.first).isEmpty)
+    XCTAssertTrue(watchFacts(&c, onB.first).isEmpty)
   }
 
   func testServerOriginatedEventsReachTheirWatches() throws {

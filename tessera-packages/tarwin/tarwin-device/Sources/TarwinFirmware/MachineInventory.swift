@@ -692,27 +692,42 @@ public struct MachineInventory: Equatable {
   public let iommuTranslations: [DeviceLocation: MachineIommuTranslation]
   /// Decoded ATS/PRI/PASID evidence of PCI functions whose extended
   /// capability chain was valid, including functions with none of the three
-  /// capabilities. Chain and body-decode failures are instead exact entries
-  /// in `pciSvaDiscoveryRejections`; neither map has an entry for
-  /// conventional functions or functions with no extended space.
+  /// capabilities. A conventional function or one with no extended space
+  /// carries exact empty facts because these PCIe extended capabilities
+  /// cannot exist there. Chain and body-decode failures are instead exact
+  /// entries in `pciSvaDiscoveryRejections`.
   public let pciSvaFacts: [DeviceLocation: PciSvaConfigurationFacts]
   public let pciSvaDiscoveryRejections: [DeviceLocation: PciSvaDiscoveryRejection]
   /// Decoded SR-IOV evidence of PCI functions whose extended capability chain
   /// was valid, including functions without the capability. Chain and
   /// register-decode failures are instead exact entries in
-  /// `pciSriovDiscoveryRejections`; neither map has an entry for conventional
-  /// functions or functions with no extended space. SR-IOV composition uses
+  /// `pciSriovDiscoveryRejections`. A conventional function or one with no
+  /// extended space carries exact empty facts because the PCIe extended
+  /// capability cannot exist there. SR-IOV composition uses
   /// this trusted sample only as discovery evidence: it rereads the mutable
   /// NumVFs-dependent geometry under serialized configuration access before
   /// enablement.
   public let pciSriovFacts: [DeviceLocation: PciSriovConfigurationFacts]
   public let pciSriovDiscoveryRejections: [DeviceLocation: PciSriovDiscoveryRejection]
+  /// Decoded Resizable BAR and VF Resizable BAR evidence of PCI functions
+  /// whose extended capability chain was valid, including functions without
+  /// either capability.
+  /// Chain and register-decode failures are instead exact entries in
+  /// `pciResizableBarDiscoveryRejections`. A conventional function or one
+  /// with no extended space carries exact empty facts because the PCIe
+  /// extended capability cannot exist there. Resource composition uses this
+  /// trusted sample as discovery evidence and rereads
+  /// the mutable control dword in the same serialized transaction as a
+  /// mediated resize.
+  public let pciResizableBarFacts: [DeviceLocation: PciResizableBarConfigurationFacts]
+  public let pciResizableBarDiscoveryRejections: [DeviceLocation: PciResizableBarDiscoveryRejection]
   /// Decoded L1 PM Substates evidence of PCI functions whose extended
   /// capability chain was valid, including functions without the capability.
   /// Chain and register-decode failures are instead exact entries in
-  /// `pciL1SubstateDiscoveryRejections`; neither map has an entry for
-  /// conventional functions or functions with no extended space. Link-power
-  /// composition uses this trusted sample as discovery evidence and fences
+  /// `pciL1SubstateDiscoveryRejections`. A conventional function or one
+  /// with no extended space carries exact empty facts because the PCIe
+  /// extended capability cannot exist there. Link-power composition uses this
+  /// trusted sample as discovery evidence and fences
   /// or reprograms the mutable controls under serialized configuration
   /// access before changing either end of a link.
   public let pciL1SubstateFacts: [DeviceLocation: PciL1SubstateConfigurationFacts]
@@ -866,6 +881,8 @@ public func enumerateMachine<A: PciEnumerationAccess>(
   var pciSvaRejections: [DeviceLocation: PciSvaDiscoveryRejection] = [:]
   var pciSriovFacts: [DeviceLocation: PciSriovConfigurationFacts] = [:]
   var pciSriovRejections: [DeviceLocation: PciSriovDiscoveryRejection] = [:]
+  var pciResizableBarFacts: [DeviceLocation: PciResizableBarConfigurationFacts] = [:]
+  var pciResizableBarRejections: [DeviceLocation: PciResizableBarDiscoveryRejection] = [:]
   var pciL1SubstateFacts: [DeviceLocation: PciL1SubstateConfigurationFacts] = [:]
   var pciL1SubstateRejections: [DeviceLocation: PciL1SubstateDiscoveryRejection] = [:]
   var pciAdvancedErrorFacts: [DeviceLocation: PciAdvancedErrorConfigurationFacts] = [:]
@@ -997,6 +1014,10 @@ public func enumerateMachine<A: PciEnumerationAccess>(
       if let rejection = item.svaDiscoveryRejection { pciSvaRejections[location] = rejection }
       if let facts = item.sriovFacts { pciSriovFacts[location] = facts }
       if let rejection = item.sriovDiscoveryRejection { pciSriovRejections[location] = rejection }
+      if let facts = item.resizableBarFacts { pciResizableBarFacts[location] = facts }
+      if let rejection = item.resizableBarDiscoveryRejection {
+        pciResizableBarRejections[location] = rejection
+      }
       if let facts = item.l1SubstateFacts { pciL1SubstateFacts[location] = facts }
       if let rejection = item.l1SubstateDiscoveryRejection {
         pciL1SubstateRejections[location] = rejection
@@ -1478,6 +1499,8 @@ public func enumerateMachine<A: PciEnumerationAccess>(
     matchEvidence: matchEvidence, iommuTranslations: iommuTranslations,
     pciSvaFacts: pciSvaFacts, pciSvaDiscoveryRejections: pciSvaRejections,
     pciSriovFacts: pciSriovFacts, pciSriovDiscoveryRejections: pciSriovRejections,
+    pciResizableBarFacts: pciResizableBarFacts,
+    pciResizableBarDiscoveryRejections: pciResizableBarRejections,
     pciL1SubstateFacts: pciL1SubstateFacts,
     pciL1SubstateDiscoveryRejections: pciL1SubstateRejections,
     pciAdvancedErrorFacts: pciAdvancedErrorFacts,

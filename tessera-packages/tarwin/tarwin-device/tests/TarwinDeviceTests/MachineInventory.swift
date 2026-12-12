@@ -510,6 +510,80 @@ final class MachineInventoryTests: XCTestCase {
     XCTAssertEqual(evidence.l1SubstateFacts?.capability?.programmedCommonModeRestoreMicroseconds, 20)
   }
 
+  /// Enumeration and the long-lived inventory carry exact Resizable BAR
+  /// supported-size/current-size evidence by hardware location, including
+  /// the variable-length write-filter protection implied by the entry count.
+  func testInventoryCarriesResizableBarFactsAndRejectionsByLocation() throws {
+    func rebar(_ malformed: Bool = false) -> SimFunction {
+      var function = endpoint().extended(0x0015)
+      function.words[0x104 / 4] = (malformed ? 0x21 : 0x29) << 4
+      function.words[0x108 / 4] = 2 | 2 << 5 | 3 << 8
+      function.words[0x10c / 4] = 0x11 << 4
+      function.words[0x110 / 4] = 5 | 4 << 8
+      function.words[0x100 / 4] |= 0x120 << 20
+      function.words[0x120 / 4] = 0x0001_0024
+      function.words[0x124 / 4] = 0x11 << 4
+      function.words[0x128 / 4] = 4 | 1 << 5 | 4 << 8
+      return function
+    }
+    var sim = SimMachine()
+    sim.add(rebar(true), bus: 0, device: 0)
+    sim.add(rebar(), bus: 0, device: 1)
+    var withoutExtendedSpace = SimFunction(device: 0x1042, classCode: 0x020000).express(9)
+    withoutExtendedSpace.words[0x100 / 4] = 0xffff_ffff
+    sim.add(withoutExtendedSpace, bus: 0, device: 2)
+    sim.add(SimFunction(device: 0x1043, classCode: 0x020000), bus: 0, device: 3)
+
+    let inventory = try enumerateMachine(
+      firmware: [], hosts: [host()], access: &sim, stableIdentity: identities())
+    XCTAssertNil(inventory.pciResizableBarFacts[pci(0, 0)])
+    XCTAssertEqual(
+      inventory.pciResizableBarDiscoveryRejections[pci(0, 0)],
+      .malformedResizableBarCapability)
+    let facts = inventory.pciResizableBarFacts[pci(0, 1)]?.capability
+    XCTAssertEqual(facts?.offset, 0x100)
+    XCTAssertEqual(facts?.entries.count, 2)
+    XCTAssertEqual(facts?.entries[ordinal: 0]?.barIndex, 2)
+    XCTAssertEqual(facts?.entries[ordinal: 0]?.supportedSizes, 0x29)
+    XCTAssertEqual(facts?.entries[ordinal: 0]?.currentSizeEncoding, 3)
+    XCTAssertEqual(facts?.entries[ordinal: 1]?.barIndex, 5)
+    XCTAssertEqual(facts?.entries[ordinal: 1]?.currentSizeEncoding, 4)
+    XCTAssertNil(inventory.pciResizableBarDiscoveryRejections[pci(0, 1)])
+    XCTAssertEqual(
+      inventory.pciResizableBarFacts[pci(0, 1)]?.vfCapability?.entries.entry(forBar: 4)?
+        .controlOffset, 0x128)
+    XCTAssertEqual(
+      inventory.pciResizableBarFacts[pci(0, 1)]?.vfCapability?.virtualFunctions, true)
+    XCTAssertNil(inventory.pciResizableBarFacts[pci(0, 2)]?.capability)
+    XCTAssertNotNil(inventory.pciResizableBarFacts[pci(0, 2)])
+    // Exact absence is not a missing row on either a PCIe function without
+    // extended space or a conventional function. Every extended-capability
+    // consumer can distinguish that absence from malformed evidence without
+    // redoing enumeration.
+    for location in [pci(0, 2), pci(0, 3)] {
+      XCTAssertNotNil(inventory.pciSvaFacts[location])
+      XCTAssertNotNil(inventory.pciSriovFacts[location])
+      XCTAssertNotNil(inventory.pciResizableBarFacts[location])
+      XCTAssertNotNil(inventory.pciL1SubstateFacts[location])
+      XCTAssertNil(inventory.pciSvaDiscoveryRejections[location])
+      XCTAssertNil(inventory.pciSriovDiscoveryRejections[location])
+      XCTAssertNil(inventory.pciResizableBarDiscoveryRejections[location])
+      XCTAssertNil(inventory.pciL1SubstateDiscoveryRejections[location])
+    }
+
+    let words = sim.functions[SimMachine.key(0, 0, 1, 0)]!.words
+    let evidence = probePciFunction(
+      PciFunction(
+        bus: 0, device: 1, functionNumber: 0, identity: words[0], classRevision: words[2],
+        parent: -1), segment: 0, access: &sim)
+    XCTAssertEqual(
+      evidence.securityCapabilities?.map(\.kind), [.resizableBar, .vfResizableBar])
+    XCTAssertEqual(evidence.securityCapabilities?[0].protectedBytes.length, 20)
+    XCTAssertEqual(evidence.securityCapabilities?[1].protectedBytes.length, 12)
+    XCTAssertEqual(
+      evidence.resizableBarFacts?.capability?.entries.entry(forBar: 5)?.controlOffset, 0x110)
+  }
+
   /// The long-lived inventory carries exact AER capability locations and
   /// malformed-register ownership by hardware location. Error service must
   /// not rediscover a mutable extended-capability chain at interrupt time.

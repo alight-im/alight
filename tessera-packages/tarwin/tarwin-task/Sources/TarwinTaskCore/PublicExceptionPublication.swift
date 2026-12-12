@@ -179,6 +179,7 @@ extension ExceptionRouter {
     case .unavailable: return nil
     case .resumeThread: return .threadResumed(channel: channel)
     case .terminateThread: return .threadTerminated(channel: channel)
+    case .waitStopped: return .threadStopped(channel: channel)
     }
   }
 
