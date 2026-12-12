@@ -141,4 +141,138 @@ final class FixedAcpiPowerEventTests: XCTestCase {
     damaged[45] ^= 1
     XCTAssertEqual(fixedAcpiPowerEvents(TreeBlob(bytes: damaged)), .failure(.malformed))
   }
+
+  private func eventPutGPE0(_ bytes: inout [UInt8], port: UInt32, length: UInt8) {
+    eventPut32(&bytes, at: 80, port)
+    bytes[92] = length
+  }
+
+  private func eventPutGPE1(_ bytes: inout [UInt8], port: UInt32, length: UInt8, base: UInt8) {
+    eventPut32(&bytes, at: 84, port)
+    bytes[93] = length
+    bytes[94] = base
+  }
+
+  func testAbsentGPEBlocksDecodeAsNoEvents() throws {
+    let evidence = try fixedAcpiPowerEvents(eventFadt()).get()
+    XCTAssertNil(evidence.generalPurposeEvents.gpe0)
+    XCTAssertNil(evidence.generalPurposeEvents.gpe1)
+    XCTAssertEqual(evidence.generalPurposeEvents.gpe1Base, 0)
+  }
+
+  func testLegacyGPEBlocksAreDecodedWithExactHalves() throws {
+    var bytes = eventFadt().bytes
+    eventPutGPE0(&bytes, port: 0xafe0, length: 16)
+    eventPutGPE1(&bytes, port: 0xafe8, length: 8, base: 0x80)
+    let evidence = try fixedAcpiPowerEvents(eventRepairChecksum(TreeBlob(bytes: bytes))).get()
+    let gpe0 = try XCTUnwrap(evidence.generalPurposeEvents.gpe0)
+    XCTAssertEqual(gpe0.legacyPort, 0xafe0)
+    XCTAssertNil(gpe0.extended)
+    XCTAssertEqual(gpe0.byteLength, 16)
+    XCTAssertEqual(gpe0.halfByteLength, 8)
+    XCTAssertEqual(gpe0.enableByteOffset, 8)
+    XCTAssertEqual(gpe0.eventCount, 64)
+    let gpe1 = try XCTUnwrap(evidence.generalPurposeEvents.gpe1)
+    XCTAssertEqual(gpe1.legacyPort, 0xafe8)
+    XCTAssertEqual(gpe1.byteLength, 8)
+    XCTAssertEqual(gpe1.eventCount, 32)
+    XCTAssertEqual(evidence.generalPurposeEvents.gpe1Base, 0x80)
+  }
+
+  func testExtendedGPEBlocksArePreservedBesideLegacyForms() throws {
+    var bytes = eventFadt().bytes
+    eventPutGPE0(&bytes, port: 0xafe0, length: 16)
+    eventPutGPE1(&bytes, port: 0, length: 4, base: 0x40)
+    eventPutGAS(&bytes, at: 220, space: 1, accessSize: 1, address: 0xb000)
+    eventPutGAS(&bytes, at: 232, space: 0, accessSize: 1, address: 0xfed0_1000)
+    let evidence = try fixedAcpiPowerEvents(eventRepairChecksum(TreeBlob(bytes: bytes))).get()
+    XCTAssertEqual(evidence.generalPurposeEvents.gpe0?.extended?.space, 1)
+    XCTAssertEqual(evidence.generalPurposeEvents.gpe0?.extended?.address, 0xb000)
+    XCTAssertEqual(evidence.generalPurposeEvents.gpe0?.extended?.accessSize, 1)
+    let gpe1 = try XCTUnwrap(evidence.generalPurposeEvents.gpe1)
+    XCTAssertEqual(gpe1.legacyPort, 0)
+    XCTAssertEqual(gpe1.extended?.space, 0)
+    XCTAssertEqual(gpe1.extended?.address, 0xfed0_1000)
+  }
+
+  func testGPEBlocksAreAbsentOnHardwareReducedMachines() throws {
+    var bytes = eventFadt(hardwareReduced: true).bytes
+    eventPutGPE0(&bytes, port: 0xafe0, length: 16)
+    let evidence = try fixedAcpiPowerEvents(eventRepairChecksum(TreeBlob(bytes: bytes))).get()
+    XCTAssertTrue(evidence.hardwareReduced)
+    XCTAssertNil(evidence.generalPurposeEvents.gpe0)
+    XCTAssertNil(evidence.generalPurposeEvents.gpe1)
+  }
+
+  func testMalformedGPEEvidenceIsRefused() {
+    var oddLength = eventFadt().bytes
+    eventPutGPE0(&oddLength, port: 0xafe0, length: 9)
+    XCTAssertEqual(
+      fixedAcpiPowerEvents(eventRepairChecksum(TreeBlob(bytes: oddLength))),
+      .failure(.malformedGeneralPurposeEvent))
+
+    var noAddress = eventFadt().bytes
+    noAddress[92] = 8
+    XCTAssertEqual(
+      fixedAcpiPowerEvents(eventRepairChecksum(TreeBlob(bytes: noAddress))),
+      .failure(.malformedGeneralPurposeEvent))
+
+    var noLength = eventFadt().bytes
+    eventPut32(&noLength, at: 80, 0xafe0)
+    XCTAssertEqual(
+      fixedAcpiPowerEvents(eventRepairChecksum(TreeBlob(bytes: noLength))),
+      .failure(.malformedGeneralPurposeEvent))
+
+    var lengthlessGPE1 = eventFadt().bytes
+    eventPut32(&lengthlessGPE1, at: 84, 0xafe8)
+    XCTAssertEqual(
+      fixedAcpiPowerEvents(eventRepairChecksum(TreeBlob(bytes: lengthlessGPE1))),
+      .failure(.malformedGeneralPurposeEvent))
+
+    var baseWithoutBlock = eventFadt().bytes
+    baseWithoutBlock[94] = 0x80
+    XCTAssertEqual(
+      fixedAcpiPowerEvents(eventRepairChecksum(TreeBlob(bytes: baseWithoutBlock))),
+      .failure(.malformedGeneralPurposeEvent))
+
+    var badSpace = eventFadt().bytes
+    eventPutGPE0(&badSpace, port: 0, length: 8)
+    eventPutGAS(&badSpace, at: 220, space: 2, address: 0xb000)
+    XCTAssertEqual(
+      fixedAcpiPowerEvents(eventRepairChecksum(TreeBlob(bytes: badSpace))),
+      .failure(.malformedGeneralPurposeEvent))
+
+    var bitOffset = eventFadt().bytes
+    eventPutGPE0(&bitOffset, port: 0, length: 8)
+    eventPutGAS(&bitOffset, at: 220, space: 1, bitOffset: 4, address: 0xb000)
+    XCTAssertEqual(
+      fixedAcpiPowerEvents(eventRepairChecksum(TreeBlob(bytes: bitOffset))),
+      .failure(.malformedGeneralPurposeEvent))
+
+    var zeroWidth = eventFadt().bytes
+    eventPutGPE0(&zeroWidth, port: 0, length: 8)
+    eventPutGAS(&zeroWidth, at: 220, space: 1, bitWidth: 0, address: 0xb000)
+    XCTAssertEqual(
+      fixedAcpiPowerEvents(eventRepairChecksum(TreeBlob(bytes: zeroWidth))),
+      .failure(.malformedGeneralPurposeEvent))
+
+    // Unlike the PM1 blocks, a byte-wide GPE address needs no alignment.
+    var unaligned = eventFadt().bytes
+    eventPutGPE0(&unaligned, port: 0, length: 8)
+    eventPutGAS(&unaligned, at: 220, space: 1, accessSize: 1, address: 0xb001)
+    XCTAssertNoThrow(
+      try fixedAcpiPowerEvents(eventRepairChecksum(TreeBlob(bytes: unaligned))).get())
+  }
+
+  func testGPEExtendedFormNeedsALongEnoughTable() throws {
+    // A table ending before X_GPE1_BLK keeps only the legacy/extended forms
+    // it actually carries; the extended form is absent rather than imagined.
+    var bytes = eventFadt(length: 232).bytes
+    eventPutGPE0(&bytes, port: 0xafe0, length: 16)
+    eventPutGPE1(&bytes, port: 0xafe8, length: 4, base: 0x40)
+    let evidence = try fixedAcpiPowerEvents(eventRepairChecksum(TreeBlob(bytes: bytes))).get()
+    XCTAssertNotNil(evidence.generalPurposeEvents.gpe0)
+    XCTAssertNil(evidence.generalPurposeEvents.gpe1?.extended)
+    XCTAssertEqual(evidence.generalPurposeEvents.gpe1?.legacyPort, 0xafe8)
+  }
 }

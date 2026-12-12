@@ -75,7 +75,10 @@ public enum GpuMemoryBackingProof: Equatable {
   case deviceLocal(base: UInt64, bytes: UInt64)
   /// Shared virtual addressing: the device reaches the bytes through the
   /// process's own page tables, at the CPU address of the process's mapping
-  /// of the Memory object.
+  /// of the Memory object. The outer translation or queue-ring proof carries
+  /// the exact allocation identity and Memory-object byte offset; this case
+  /// keeps the stable memory/address/extent shape used by memory composition
+  /// and shared-virtual consumers.
   case processMapping(memory: UInt64, address: UInt64, bytes: UInt64)
 }
 

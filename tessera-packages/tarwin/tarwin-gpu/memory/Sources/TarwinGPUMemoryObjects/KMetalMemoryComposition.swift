@@ -309,6 +309,43 @@ public struct GpuKMetalTextureLease: Equatable {
   }
 }
 
+/// Exact scanout lifetime of one in-flight frame's memory (Tarwin.md
+/// section 22.9 rule 5). While the GPU owns a submitted frame — including a
+/// copy into scanout storage whose sources stay owned until that copy
+/// completes on the device — the allocation carries a scanout use reference
+/// so charge retirement cannot begin while scanout or device sampling still
+/// translates the bytes. The reference belongs to the allocation, not to any
+/// object lease: object destruction may drain while a frame of its memory is
+/// still in flight, and this use is what keeps the unique charge counted
+/// across that handoff. The protection evidence the accountant recorded at
+/// admission is part of the lease, so the compositor transition never asks
+/// the caller to restate it.
+public struct GpuKMetalScanoutLease: Equatable {
+  public let allocation: KMetalMemoryAllocationTicket
+  public let scanout: KMetalMemoryUseTicket
+
+  internal init(allocation: KMetalMemoryAllocationTicket, scanout: KMetalMemoryUseTicket) {
+    self.allocation = allocation
+    self.scanout = scanout
+  }
+}
+
+/// Exact compositor lifetime of one frame's memory after GPU completion
+/// passed ownership to the compositor (Tarwin.md section 22.9 rule 5). Only
+/// the compositor's completed release makes the memory reusable, so the
+/// compositor use reference outlives GPU completion exactly: it is begun
+/// before the scanout reference ends, and charge retirement of the
+/// allocation waits for it like every other external use.
+public struct GpuKMetalCompositorLease: Equatable {
+  public let allocation: KMetalMemoryAllocationTicket
+  public let compositor: KMetalMemoryUseTicket
+
+  internal init(allocation: KMetalMemoryAllocationTicket, compositor: KMetalMemoryUseTicket) {
+    self.allocation = allocation
+    self.compositor = compositor
+  }
+}
+
 /// Why CPU publication of a device-local object was refused. Mapping and
 /// memory-reference admission are one serialized operation: a refusal after
 /// either side's validation leaves neither a CPU alias nor a pressure-ledger
@@ -947,6 +984,91 @@ public enum GpuKMetalMemoryComposition {
     case .draining: return .chargeDraining
     case .refused: return .wrongComposition
     }
+  }
+
+  /// Begin the scanout ownership of one in-flight frame's memory. The
+  /// reference attaches to the exact charged allocation the frame's memory
+  /// was published from: the admission ticket must still resolve to a live,
+  /// non-retiring allocation, so a frame can never begin scanout ownership
+  /// of bytes whose charge is already draining. `protectedPath` is positive
+  /// platform evidence that scanout of protected memory stays inside the
+  /// protected display path (Tarwin.md section 22.10 rule 5); the accountant
+  /// refuses the reference when the evidence and the allocation's protected
+  /// fact do not agree exactly. nil is a refusal and nothing is recorded.
+  public static func beginScanout(
+    admission: GpuKMetalMemoryAllocationAdmission,
+    accountant: inout KMetalMemoryAccountant,
+    protectedPath: Bool = false
+  ) -> GpuKMetalScanoutLease? {
+    guard let description = accountant.resolve(admission.ticket), !description.retiring,
+      description.allocation == admission.charge.allocation,
+      description.process == admission.charge.process,
+      description.bytes == admission.charge.bytes,
+      description.backing == admission.charge.backing,
+      description.protected == admission.charge.protected,
+      let scanout = accountant.beginUse(
+        admission.ticket, kind: .scanout, protectedPath: protectedPath)
+    else { return nil }
+    return GpuKMetalScanoutLease(allocation: admission.ticket, scanout: scanout)
+  }
+
+  /// Pass one frame's memory from scanout ownership to compositor ownership
+  /// at its exact GPU completion (Tarwin.md section 22.9 rule 5). The
+  /// accountant transfers the live reference atomically: use counts and
+  /// referenced bytes never observe an unowned gap, the scanout generation is
+  /// stale immediately afterward, and no additional fixed use slot is needed.
+  /// Because the memory was already referenced, the handoff remains valid
+  /// even when charge retirement began while the frame was in flight. The
+  /// compositor reference carries the scanout reference's own recorded
+  /// protection evidence rather than a restated one. Both sides are validated
+  /// before the mutation, so a stale, wrong-kind or foreign scanout lease
+  /// transitions nothing. nil when the scanout lease does not resolve exactly
+  /// or the transfer cannot be represented; the scanout lease is untouched
+  /// then and the frame's memory remains scanout-owned, never dropped.
+  public static func completeScanout(
+    _ lease: GpuKMetalScanoutLease,
+    accountant: inout KMetalMemoryAccountant
+  ) -> GpuKMetalCompositorLease? {
+    guard let scanout = accountant.resolveUse(lease.scanout),
+      scanout.allocation == lease.allocation, scanout.kind == .scanout
+    else { return nil }
+    guard let compositor = accountant.transferUse(
+      lease.scanout, from: .scanout, to: .compositor,
+      protectedPath: scanout.protectedPath, cpuReadable: scanout.cpuReadable)
+    else { return nil }
+    return GpuKMetalCompositorLease(allocation: lease.allocation, compositor: compositor)
+  }
+
+  /// End scanout ownership without GPU completion: the frame failed
+  /// explicitly, its submission was never published, or the queue drained
+  /// under reset. Failure ends memory ownership by the same exact drain as
+  /// success; nothing here completes or advances the frame's timeline. The
+  /// ticket is validated against its allocation and kind before it is
+  /// consumed, so a stale or foreign lease ends nothing. False when the
+  /// lease named no live scanout use of its allocation.
+  public static func endScanout(
+    _ lease: GpuKMetalScanoutLease,
+    accountant: inout KMetalMemoryAccountant
+  ) -> Bool {
+    guard let scanout = accountant.resolveUse(lease.scanout),
+      scanout.allocation == lease.allocation, scanout.kind == .scanout
+    else { return false }
+    return accountant.endUse(lease.scanout)
+  }
+
+  /// Consume one compositor release. Only the compositor's completed release
+  /// makes the memory reusable (Tarwin.md section 22.9 rule 5), so this is
+  /// the one operation that ends a compositor reference; GPU completion,
+  /// object destruction and charge retirement never do. False when the lease
+  /// named no live compositor use of its allocation.
+  public static func releaseCompositor(
+    _ lease: GpuKMetalCompositorLease,
+    accountant: inout KMetalMemoryAccountant
+  ) -> Bool {
+    guard let compositor = accountant.resolveUse(lease.compositor),
+      compositor.allocation == lease.allocation, compositor.kind == .compositor
+    else { return false }
+    return accountant.endUse(lease.compositor)
   }
 
   private static func endObjectLease(

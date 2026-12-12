@@ -72,6 +72,11 @@ public struct GpuMediatedQueue: ~Copyable {
   private let lengths: UnsafeMutableBufferPointer<UInt16>
   private var oldestSequence: UInt64 = 1
   private var nextSequence: UInt64 = 1
+  /// Total commands ever admitted into this queue generation. Memory
+  /// lifetime publication uses zero as proof that no private command bytes
+  /// were consumed before the allocation reference existed; draining the
+  /// current window does not reset this evidence.
+  public private(set) var admittedCommands: UInt64 = 0
   public private(set) var count: Int = 0
   public private(set) var disconnected = false
 
@@ -183,6 +188,7 @@ public struct GpuMediatedQueue: ~Copyable {
     lengths[index] = UInt16(source.count)
     let sequence = nextSequence
     nextSequence += 1
+    admittedCommands += 1
     count += 1
     return ticket(sequence: sequence, bytes: source.count)
   }

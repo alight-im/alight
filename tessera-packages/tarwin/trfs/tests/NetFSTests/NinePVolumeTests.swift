@@ -241,7 +241,7 @@ final class NinePVolumeTests: XCTestCase {
   /// a prefix because several positioned transactions would not be one
   /// server-atomic A.5 append.
   func testLinuxAppendUsesOpenAppendAndRefusesSplitInput() throws {
-    let (volume, transport) = try volume(maximumMessageBytes: 128, linux: true)
+    let (volume, transport) = try volume(maximumMessageBytes: 160, linux: true)
     let file = try volume.create(parent: volume.root, name: Array("log".utf8), directory: false)
     XCTAssertEqual(try volume.write(file, offset: 0, bytes: Array("start".utf8)), 5)
     XCTAssertEqual(try volume.write(file, offset: .max, bytes: Array("+end".utf8)), 4)
@@ -260,7 +260,7 @@ final class NinePVolumeTests: XCTestCase {
   /// could interleave another writer. The volume fails closed rather than
   /// presenting either unchanged media or a composed append.
   func testLinuxShortAppendAnswerIsTerminalMutationDamage() throws {
-    let (volume, transport) = try volume(maximumMessageBytes: 128, linux: true)
+    let (volume, transport) = try volume(maximumMessageBytes: 160, linux: true)
     let file = try volume.create(parent: volume.root, name: Array("log".utf8), directory: false)
     XCTAssertEqual(try volume.write(file, offset: 0, bytes: Array("start".utf8)), 5)
     transport.shortAppendWrite = true

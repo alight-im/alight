@@ -114,6 +114,120 @@ func withChargedSystemComposition(
   }
 }
 
+/// Build the same real charged system-memory composition, keeping the exact
+/// mapping facts, object headers and process key a user-mode queue ring
+/// validation consumes, so the ring proof and the memory proof can only be
+/// the one composition.
+func withChargedSystemRingComposition(
+  allocationID: UInt64 = 141,
+  allocationBytes: UInt64 = compositionBytes,
+  memoryPages: Int = 3,
+  entitlements: UInt64 = 0,
+  _ body: (
+    inout GpuAllocation, GpuSystemMemoryCompositionProof, GpuSystemMemoryMappingFacts,
+    UnsafeMutablePointer<ObjectHeader>, UnsafeMutablePointer<ObjectHeader>,
+    UnsafeMutablePointer<ObjectHeader>, ProcessKey, inout ProcessExecution, inout JobTree
+  ) -> Void
+) {
+  gpuMemoryAccounting(entitlements: entitlements) { client, driver, tree in
+    guard case .installed(let name) = driver.install(client.header, rights: 0) else {
+      return XCTFail()
+    }
+    let noRetire: (UnsafePointer<ObjectHeader>) -> Void = { _ in XCTFail() }
+    var footprint = GpuFootprint(member: client.member, limit: .max, objectLimit: 2)
+    var allocation = GpuAllocation(id: allocationID, bytes: allocationBytes, backing: .system)!
+    XCTAssertTrue(
+      footprint.charge(
+        &allocation, client: client, name: name, driver: driver.reader, nonGpu: client.member.fixedFootprint,
+        tree: tree, retire: noRetire))
+    let harness = GpuMemoryObjectsHarness(objects: 8, frames: 32)
+    let (memoryObject, memory) = harness.anonymous(pages: memoryPages)
+    defer { harness.releaseHeader(memory) }
+    let buffer = harness.header(TarwinKind.dmaBuffer)
+    let domain = harness.header(TarwinKind.iommuDomain)
+    defer {
+      harness.releaseHeader(buffer)
+      harness.releaseHeader(domain)
+    }
+    guard memoryPages > 1, allocationBytes <= UInt64((memoryPages - 1) * testPageBytes),
+      let facts = GpuSystemMemoryMappingFacts(
+      mapping: 77, buffer: buffer.pointee.koid, memory: memory.pointee.koid,
+      domain: domain.pointee.koid, device: compositionDevice,
+      offset: UInt64(testPageBytes), bytes: allocationBytes,
+      ioAddress: 0x80_0000, access: .both),
+      let required = GpuTranslationAccess(read: true, write: true, execute: false)
+    else { return XCTFail() }
+    guard case .valid(let proof) = GpuSystemMemoryComposition.validate(
+      allocation: allocation, memoryObject: memoryObject, memory: memory,
+      buffer: buffer, domain: domain, facts: facts,
+      expectedDevice: compositionDevice, slotEpoch: compositionEpoch,
+      requiredAccess: required, composition: harness.memory)
+    else { return XCTFail("exact system composition refused") }
+    body(&allocation, proof, facts, memory, buffer, domain, client.member, &client, &tree)
+  }
+}
+
+/// Validate one system-memory submission ring of the fixture composition.
+/// The doorbell grant and its designated page set are the real kernel
+/// objects of the doorbell contract, never a restated page number.
+func validateFixtureSubmissionRing(
+  allocation: borrowing GpuAllocation,
+  memory: UnsafePointer<ObjectHeader>, buffer: UnsafePointer<ObjectHeader>,
+  domain: UnsafePointer<ObjectHeader>, facts: GpuSystemMemoryMappingFacts,
+  process: ProcessKey, context: UInt64, queueOffset: UInt64,
+  memoryBytes: UInt64 = UInt64(3 * testPageBytes)
+) -> GpuUserQueueBinding? {
+  guard let geometry = GpuUserQueueGeometry(capacity: 64, slotBytes: 64)
+  else { return nil }
+  let offsets = [UInt64(2 * testPageBytes), UInt64(3 * testPageBytes)]
+  return offsets.withUnsafeBufferPointer { pages in
+    guard let designated = DoorbellPageSet(
+      storage: pages, apertureBytes: UInt64(4 * testPageBytes), pageBytes: UInt64(testPageBytes))
+    else { return nil as GpuUserQueueBinding? }
+    return GpuUserQueue.validateSystemSubmission(
+      geometry: geometry, allocation: allocation, memory: memory,
+      memoryBytes: memoryBytes, buffer: buffer, domain: domain,
+      facts: facts, queueOffset: queueOffset, process: process, context: context,
+      device: compositionDevice,
+      doorbell: DoorbellGrant(process: process.id, page: UInt64(2 * testPageBytes), slotEpoch: compositionEpoch),
+      designated: designated, liveEpoch: compositionEpoch)
+  }
+}
+
+/// Validate one system-memory completion ring of the fixture composition.
+func validateFixtureCompletionRing(
+  allocation: borrowing GpuAllocation,
+  memory: UnsafePointer<ObjectHeader>, buffer: UnsafePointer<ObjectHeader>,
+  domain: UnsafePointer<ObjectHeader>, facts: GpuSystemMemoryMappingFacts,
+  process: ProcessKey, context: UInt64, queueOffset: UInt64,
+  memoryBytes: UInt64 = UInt64(3 * testPageBytes)
+) -> GpuUserQueueBinding? {
+  guard let geometry = GpuUserQueueGeometry(capacity: 64, slotBytes: 64)
+  else { return nil }
+  return GpuUserQueue.validateSystemCompletion(
+    geometry: geometry, allocation: allocation, memory: memory,
+    memoryBytes: memoryBytes, buffer: buffer, domain: domain,
+    facts: facts, queueOffset: queueOffset, process: process, context: context,
+    device: compositionDevice, liveEpoch: compositionEpoch)
+}
+
+/// Create the real kernel context proof used when independently validated
+/// rings compose as one queue lane. The registry storage is fixture-local;
+/// the proof is the value the queue validator consumes, not a client-named
+/// context number.
+func ringContextProof(
+  client: borrowing ProcessExecution, tree: borrowing JobTree
+) -> GpuContextProof? {
+  var storage = [GpuContextSlot](repeating: GpuContextSlot(), count: 1)
+  return storage.withUnsafeMutableBufferPointer { slots in
+    guard var registry = GpuContextRegistry(slots: slots)
+    else { return nil as GpuContextProof? }
+    return registry.create(
+      client: client, tree: tree, adapter: compositionAdapterFacts,
+      operations: GpuOperationClass.compute)
+  }
+}
+
 /// The composition boundary from kernel memory proofs to KMetal memory
 /// pressure and buffer objects (Tarwin.md section 22.7 rules 1, 2 and 6).
 final class KMetalMemoryCompositionTests: XCTestCase {
@@ -417,6 +531,198 @@ final class KMetalMemoryCompositionTests: XCTestCase {
             XCTAssertEqual(accountant.snapshot().useCount, 0)
           }
         }
+      }
+    }
+  }
+
+  func testScanoutOwnershipHandsOffToTheCompositorExactly() {
+    withChargedSystemComposition { allocation, proof, _ in
+      withCompositionAccountant { accountant in
+        guard case .admitted(let admission) = GpuKMetalMemoryComposition.admit(
+          allocation: allocation, backing: .system(proof), adapter: compositionAdapterFacts,
+          accountant: &accountant,
+          charge: 0x9200)
+        else { return XCTFail() }
+        XCTAssertEqual(accountant.snapshot().referencedBytes, 0)
+        guard let scanout = GpuKMetalMemoryComposition.beginScanout(
+          admission: admission, accountant: &accountant)
+        else { return XCTFail("scanout ownership of a live allocation refused") }
+        XCTAssertEqual(scanout.allocation, admission.ticket)
+        XCTAssertEqual(accountant.snapshot().useCount, 1)
+        XCTAssertEqual(accountant.snapshot().referencedBytes, compositionBytes,
+          "scanout ownership references the unique charged payload")
+        XCTAssertEqual(
+          accountant.resolveUse(scanout.scanout)?.kind, .scanout)
+
+        guard let compositor = GpuKMetalMemoryComposition.completeScanout(
+          scanout, accountant: &accountant)
+        else { return XCTFail("exact GPU completion handoff refused") }
+        XCTAssertFalse(accountant.contains(scanout.scanout),
+          "the scanout reference ends at the handoff, never after it")
+        XCTAssertEqual(accountant.snapshot().useCount, 1,
+          "the compositor reference begins before the scanout reference ends")
+        XCTAssertEqual(accountant.snapshot().referencedBytes, compositionBytes)
+        XCTAssertEqual(
+          accountant.resolveUse(compositor.compositor)?.kind, .compositor)
+        XCTAssertFalse(
+          GpuKMetalMemoryComposition.endScanout(scanout, accountant: &accountant),
+          "a consumed scanout lease must not end the compositor's ownership")
+        XCTAssertEqual(accountant.snapshot().useCount, 1)
+        XCTAssertFalse(
+          GpuKMetalMemoryComposition.completeScanout(scanout, accountant: &accountant) != nil,
+          "a consumed scanout lease cannot transition a second frame")
+
+        XCTAssertTrue(
+          GpuKMetalMemoryComposition.releaseCompositor(compositor, accountant: &accountant))
+        XCTAssertEqual(accountant.snapshot().useCount, 0)
+        XCTAssertEqual(accountant.snapshot().referencedBytes, 0)
+        XCTAssertFalse(
+          GpuKMetalMemoryComposition.releaseCompositor(compositor, accountant: &accountant),
+          "a compositor release is consumed exactly once")
+      }
+    }
+  }
+
+  func testScanoutFailureEndsOwnershipWithoutAHandoff() {
+    withChargedSystemComposition { allocation, proof, _ in
+      withCompositionAccountant { accountant in
+        guard case .admitted(let admission) = GpuKMetalMemoryComposition.admit(
+          allocation: allocation, backing: .system(proof), adapter: compositionAdapterFacts,
+          accountant: &accountant,
+          charge: 0x9201)
+        else { return XCTFail() }
+        guard let scanout = GpuKMetalMemoryComposition.beginScanout(
+          admission: admission, accountant: &accountant)
+        else { return XCTFail("scanout ownership of a live allocation refused") }
+        XCTAssertTrue(
+          GpuKMetalMemoryComposition.endScanout(scanout, accountant: &accountant),
+          "an explicitly failed frame drains scanout ownership exactly")
+        XCTAssertEqual(accountant.snapshot().useCount, 0)
+        XCTAssertEqual(accountant.snapshot().referencedBytes, 0)
+        XCTAssertFalse(
+          GpuKMetalMemoryComposition.endScanout(scanout, accountant: &accountant),
+          "drained scanout ownership cannot drain twice")
+        XCTAssertNil(
+          GpuKMetalMemoryComposition.completeScanout(scanout, accountant: &accountant),
+          "a failed frame never reaches the compositor")
+      }
+    }
+  }
+
+  func testScanoutRefusesWrongKindAndForeignTickets() {
+    withChargedSystemComposition { allocation, proof, _ in
+      withCompositionAccountant { accountant in
+        guard case .admitted(let admission) = GpuKMetalMemoryComposition.admit(
+          allocation: allocation, backing: .system(proof), adapter: compositionAdapterFacts,
+          accountant: &accountant,
+          charge: 0x9202)
+        else { return XCTFail() }
+        guard let translationUse = accountant.beginUse(
+          admission.ticket, kind: .gpuTranslation)
+        else { return XCTFail("fixture use refused") }
+        let wrongKind = GpuKMetalScanoutLease(
+          allocation: admission.ticket, scanout: translationUse)
+        XCTAssertNil(
+          GpuKMetalMemoryComposition.completeScanout(wrongKind, accountant: &accountant),
+          "a translation reference is not scanout ownership")
+        XCTAssertFalse(
+          GpuKMetalMemoryComposition.endScanout(wrongKind, accountant: &accountant))
+        XCTAssertTrue(accountant.contains(translationUse),
+          "a refused transition consumes nothing")
+
+        withChargedSystemComposition(allocationID: allocation.id + 1) {
+          foreignAllocation, foreignProof, _ in
+          guard case .admitted(let foreignAdmission) = GpuKMetalMemoryComposition.admit(
+            allocation: foreignAllocation, backing: .system(foreignProof),
+            adapter: compositionAdapterFacts, accountant: &accountant,
+            charge: 0x9203),
+            let foreignScanout = accountant.beginUse(foreignAdmission.ticket, kind: .scanout)
+          else { return XCTFail("foreign allocation fixture refused") }
+          let foreign = GpuKMetalScanoutLease(
+            allocation: admission.ticket, scanout: foreignScanout)
+          XCTAssertNil(
+            GpuKMetalMemoryComposition.completeScanout(foreign, accountant: &accountant),
+            "one allocation's scanout use never transitions another allocation")
+          XCTAssertFalse(
+            GpuKMetalMemoryComposition.endScanout(foreign, accountant: &accountant))
+          XCTAssertTrue(accountant.contains(foreignScanout))
+          XCTAssertTrue(accountant.endUse(foreignScanout))
+          XCTAssertTrue(accountant.endUse(translationUse))
+        }
+      }
+    }
+  }
+
+  func testScanoutHandoffContinuesDuringChargeRetirement() {
+    withChargedSystemComposition { allocation, proof, _ in
+      withCompositionAccountant(useCapacity: 1) { accountant in
+        guard case .admitted(let admission) = GpuKMetalMemoryComposition.admit(
+          allocation: allocation, backing: .system(proof), adapter: compositionAdapterFacts,
+          accountant: &accountant,
+          charge: 0x9204)
+        else { return XCTFail() }
+        guard let scanout = GpuKMetalMemoryComposition.beginScanout(
+          admission: admission, accountant: &accountant)
+        else { return XCTFail("scanout ownership of a live allocation refused") }
+        XCTAssertEqual(
+          accountant.retire(admission.ticket, chargeReleased: { true }), .draining,
+          "scanout ownership keeps the charge counted while the frame is in flight")
+        guard let compositor = GpuKMetalMemoryComposition.completeScanout(
+          scanout, accountant: &accountant)
+        else { return XCTFail("an in-flight frame could not reach compositor ownership") }
+        XCTAssertFalse(accountant.contains(scanout.scanout),
+          "the scanout generation is stale at the atomic handoff")
+        XCTAssertEqual(accountant.snapshot().useCount, 1,
+          "ownership transfer needs no additional fixed use slot")
+        XCTAssertEqual(accountant.snapshot().referencedBytes, compositionBytes)
+        XCTAssertTrue(
+          GpuKMetalMemoryComposition.releaseCompositor(compositor, accountant: &accountant))
+        XCTAssertEqual(
+          accountant.retire(admission.ticket, chargeReleased: { true }), .released,
+          "the compositor release is the final drain evidence")
+      }
+    }
+  }
+
+  func testScanoutProtectionEvidenceIsExactAndPropagates() {
+    withChargedSystemComposition { allocation, proof, _ in
+      withCompositionAccountant { accountant in
+        guard case .admitted(let admission) = GpuKMetalMemoryComposition.admit(
+          allocation: allocation, backing: .system(proof), adapter: compositionAdapterFacts,
+          accountant: &accountant,
+          charge: 0x9205, protected: true)
+        else { return XCTFail() }
+        XCTAssertNil(
+          GpuKMetalMemoryComposition.beginScanout(admission: admission, accountant: &accountant),
+          "protected memory never enters an unprotected scanout path")
+        guard let scanout = GpuKMetalMemoryComposition.beginScanout(
+          admission: admission, accountant: &accountant, protectedPath: true)
+        else { return XCTFail("protected scanout with path evidence refused") }
+        guard let compositor = GpuKMetalMemoryComposition.completeScanout(
+          scanout, accountant: &accountant)
+        else { return XCTFail("protected handoff refused") }
+        XCTAssertEqual(
+          accountant.resolveUse(compositor.compositor)?.protectedPath, true,
+          "the compositor reference carries the scanout reference's evidence")
+        XCTAssertTrue(
+          GpuKMetalMemoryComposition.releaseCompositor(compositor, accountant: &accountant))
+      }
+    }
+  }
+
+  func testScanoutNeverLaundersUnprotectedMemoryThroughAProtectionClaim() {
+    withChargedSystemComposition { allocation, proof, _ in
+      withCompositionAccountant { accountant in
+        guard case .admitted(let admission) = GpuKMetalMemoryComposition.admit(
+          allocation: allocation, backing: .system(proof), adapter: compositionAdapterFacts,
+          accountant: &accountant,
+          charge: 0x9206)
+        else { return XCTFail() }
+        XCTAssertNil(
+          GpuKMetalMemoryComposition.beginScanout(
+            admission: admission, accountant: &accountant, protectedPath: true),
+          "unprotected memory must not carry protection evidence")
+        XCTAssertEqual(accountant.snapshot().useCount, 0)
       }
     }
   }
@@ -1024,6 +1330,493 @@ final class KMetalMemoryCompositionTests: XCTestCase {
           XCTAssertLessThan(populated, few * 3 + 200)
         }
       }
+    }
+  }
+
+  /// Scanout admission, the compositor handoff and release are indexed
+  /// generation operations. Their cost must not grow with the unrelated
+  /// outstanding external-use population of the same ledger (the repository
+  /// performance rule): a busy scanout or composition pipeline must never
+  /// turn one frame's ownership transitions into a scan.
+  func testScanoutLifecycleCostDoesNotScanUnrelatedUses() {
+    withChargedSystemComposition { allocation, proof, _ in
+      withCompositionAccountant(useCapacity: 512) { accountant in
+        guard case .admitted(let admission) = GpuKMetalMemoryComposition.admit(
+          allocation: allocation, backing: .system(proof), adapter: compositionAdapterFacts,
+          accountant: &accountant,
+          charge: 0x9207)
+        else { return XCTFail() }
+        var fillers: [KMetalMemoryUseTicket] = []
+        func populate(_ count: Int) {
+          while fillers.count < count {
+            guard let filler = accountant.beginUse(admission.ticket, kind: .execution)
+            else { return XCTFail("use population fixture refused") }
+            fillers.append(filler)
+          }
+          while fillers.count > count {
+            XCTAssertTrue(accountant.endUse(fillers.removeLast()))
+          }
+        }
+        func cycleCost() -> Double {
+          var best = UInt64.max
+          for _ in 0..<8 {
+            let rounds = 64
+            let start = Self.nanoseconds()
+            for _ in 0..<rounds {
+              guard let scanout = GpuKMetalMemoryComposition.beginScanout(
+                admission: admission, accountant: &accountant),
+                let compositor = GpuKMetalMemoryComposition.completeScanout(
+                  scanout, accountant: &accountant)
+              else {
+                XCTFail("scanout lifecycle refused during measurement")
+                return .infinity
+              }
+              XCTAssertTrue(
+                GpuKMetalMemoryComposition.releaseCompositor(compositor, accountant: &accountant))
+            }
+            best = min(best, Self.nanoseconds() - start)
+          }
+          return Double(best) / 64
+        }
+        populate(1)
+        let few = cycleCost()
+        populate(256)
+        let populated = cycleCost()
+        populate(0)
+        print(
+          "scanout/compositor lifecycle: \(few) ns beside one outstanding use, \(populated) ns beside 256")
+        XCTAssertLessThan(populated, few * 3 + 200)
+      }
+    }
+  }
+
+  func testSystemQueueRingPublicationReferencesTheExactComposition() {
+    withChargedSystemRingComposition { allocation, proof, facts, memory, buffer, domain, process, _, _ in
+      withCompositionAccountant { accountant in
+        guard case .admitted(let admission) = GpuKMetalMemoryComposition.admit(
+          allocation: allocation, backing: .system(proof), adapter: compositionAdapterFacts,
+          accountant: &accountant,
+          charge: 0x9300)
+        else { return XCTFail() }
+        guard let submission = validateFixtureSubmissionRing(
+          allocation: allocation, memory: memory, buffer: buffer, domain: domain,
+          facts: facts, process: process, context: 44, queueOffset: 0)
+        else { return XCTFail("exact submission ring composition refused") }
+        XCTAssertEqual(submission.allocation, allocation.id)
+        XCTAssertEqual(submission.backingOffset, facts.offset)
+        let publication = GpuKMetalMemoryComposition.publishQueueRingMemory(
+          admission: admission, ring: submission, accountant: &accountant)
+        guard case .published(let lease) = publication else {
+          return XCTFail("exact ring memory publication refused: \(publication)")
+        }
+        XCTAssertEqual(lease.use, .submission)
+        XCTAssertEqual(lease.allocation, admission.ticket)
+        XCTAssertEqual(accountant.resolveUse(lease.translation)?.kind, .dmaTranslation)
+        XCTAssertEqual(accountant.snapshot().useCount, 1)
+        XCTAssertEqual(accountant.snapshot().referencedBytes, compositionBytes,
+          "a live ring references its one charged allocation without charging it again")
+        XCTAssertEqual(accountant.snapshot().totalBytes, compositionBytes)
+
+        XCTAssertTrue(
+          GpuKMetalMemoryComposition.endQueueRingLease(lease, accountant: &accountant))
+        XCTAssertEqual(accountant.snapshot().useCount, 0)
+        XCTAssertEqual(accountant.snapshot().referencedBytes, 0)
+        XCTAssertFalse(
+          GpuKMetalMemoryComposition.endQueueRingLease(lease, accountant: &accountant),
+          "a drained ring lease cannot drain twice")
+
+        guard let completion = validateFixtureCompletionRing(
+          allocation: allocation, memory: memory, buffer: buffer, domain: domain,
+          facts: facts, process: process, context: 44, queueOffset: 640)
+        else { return XCTFail("exact completion ring composition refused") }
+        guard case .published(let completionLease) = GpuKMetalMemoryComposition
+          .publishQueueRingMemory(admission: admission, ring: completion, accountant: &accountant)
+        else { return XCTFail("completion ring memory publication refused") }
+        XCTAssertEqual(completionLease.use, .completion)
+        XCTAssertEqual(accountant.snapshot().useCount, 1)
+        XCTAssertTrue(
+          GpuKMetalMemoryComposition.endQueueRingLease(completionLease, accountant: &accountant))
+        XCTAssertEqual(accountant.snapshot().useCount, 0)
+      }
+    }
+  }
+
+  func testQueueRingRefusesAnotherAllocationOrBacking() {
+    withChargedSystemRingComposition { allocation, proof, facts, memory, buffer, domain, process, _, _ in
+      withCompositionAccountant { accountant in
+        guard case .admitted(let admission) = GpuKMetalMemoryComposition.admit(
+          allocation: allocation, backing: .system(proof), adapter: compositionAdapterFacts,
+          accountant: &accountant,
+          charge: 0x9301)
+        else { return XCTFail() }
+        guard let submission = validateFixtureSubmissionRing(
+          allocation: allocation, memory: memory, buffer: buffer, domain: domain,
+          facts: facts, process: process, context: 44, queueOffset: 0)
+        else { return XCTFail("exact submission ring composition refused") }
+        withChargedSystemComposition(allocationID: allocation.id + 1) {
+          foreignAllocation, foreignProof, _ in
+          guard case .admitted(let foreignAdmission) = GpuKMetalMemoryComposition.admit(
+            allocation: foreignAllocation, backing: .system(foreignProof),
+            adapter: compositionAdapterFacts, accountant: &accountant,
+            charge: 0x9302)
+          else { return XCTFail("foreign allocation fixture refused") }
+          let publication = GpuKMetalMemoryComposition.publishQueueRingMemory(
+            admission: foreignAdmission, ring: submission, accountant: &accountant)
+          guard case .refused(.wrongComposition) = publication else {
+            return XCTFail("a ring of one allocation published against another: \(publication)")
+          }
+          XCTAssertEqual(accountant.snapshot().useCount, 0,
+            "a refused ring publication records no memory reference")
+          // The same ring against its own admission's exact composition is
+          // admitted, proving the refusal was the pairing rather than the ring.
+          guard case .published(let lease) = GpuKMetalMemoryComposition.publishQueueRingMemory(
+            admission: admission, ring: submission, accountant: &accountant)
+          else { return XCTFail("the exact ring composition refused after the foreign one") }
+          XCTAssertTrue(
+            GpuKMetalMemoryComposition.endQueueRingLease(lease, accountant: &accountant))
+        }
+      }
+    }
+  }
+
+  func testQueueRingEndRefusesWrongKindAndForeignTickets() {
+    withChargedSystemRingComposition { allocation, proof, facts, memory, buffer, domain, process, _, _ in
+      withCompositionAccountant { accountant in
+        guard case .admitted(let admission) = GpuKMetalMemoryComposition.admit(
+          allocation: allocation, backing: .system(proof), adapter: compositionAdapterFacts,
+          accountant: &accountant,
+          charge: 0x9303)
+        else { return XCTFail() }
+        guard let submission = validateFixtureSubmissionRing(
+          allocation: allocation, memory: memory, buffer: buffer, domain: domain,
+          facts: facts, process: process, context: 44, queueOffset: 0),
+          case .published(let lease) = GpuKMetalMemoryComposition.publishQueueRingMemory(
+            admission: admission, ring: submission, accountant: &accountant)
+        else { return XCTFail("exact ring memory publication refused") }
+        guard let firmwareUse = accountant.beginUse(admission.ticket, kind: .firmware)
+        else { return XCTFail("fixture use refused") }
+        let wrongKind = GpuKMetalQueueRingLease(
+          allocation: admission.ticket, use: .submission, memoryUse: .dmaTranslation,
+          translation: firmwareUse)
+        XCTAssertFalse(
+          GpuKMetalMemoryComposition.endQueueRingLease(wrongKind, accountant: &accountant),
+          "a firmware reference is never ring translation lifetime")
+        XCTAssertTrue(accountant.contains(firmwareUse))
+        XCTAssertTrue(
+          GpuKMetalMemoryComposition.endQueueRingLease(lease, accountant: &accountant))
+        XCTAssertTrue(accountant.endUse(firmwareUse))
+        XCTAssertEqual(accountant.snapshot().useCount, 0)
+      }
+    }
+  }
+
+  func testDeviceLocalQueueRingPublicationCarriesExecutionLifetime() {
+    gpuMemoryAccounting { client, driver, tree in
+      guard case .installed(let name) = driver.install(client.header, rights: 0) else {
+        return XCTFail()
+      }
+      let noRetire: (UnsafePointer<ObjectHeader>) -> Void = { _ in XCTFail() }
+      var footprint = GpuFootprint(member: client.member, limit: .max, objectLimit: 2)
+      var allocation = GpuAllocation(id: 144, bytes: compositionBytes, backing: .deviceLocal)!
+      XCTAssertTrue(
+        footprint.charge(
+          &allocation, client: client, name: name, driver: driver.reader, nonGpu: client.member.fixedFootprint,
+          tree: tree, retire: noRetire))
+      let harness = GpuMemoryObjectsHarness(objects: 8, frames: 32, physicalPages: 8...15)
+      let storage = UnsafeMutableBufferPointer<DeviceMemoryRecord>.allocate(capacity: 4)
+      storage.initialize(repeating: DeviceMemoryRecord())
+      defer {
+        storage.deinitialize()
+        storage.deallocate()
+      }
+      let apertureBase = UInt64(8 * testPageBytes)
+      guard let aperture = GpuMemoryAperture(
+        deviceBase: apertureBase, deviceBytes: UInt64(8 * testPageBytes),
+        cpuBase: apertureBase, cpuBytes: UInt64(8 * testPageBytes),
+        pageBytes: UInt64(testPageBytes)),
+        var table = DeviceMemoryTable(
+          storage: storage, aperture: aperture, device: compositionDevice)
+      else { return XCTFail() }
+      guard let object = GpuDeviceMemoryObjects.createRegistered(
+        objects: harness.memory.objects, table: &table,
+        base: apertureBase, bytes: compositionBytes, cpuVisible: true)
+      else { return XCTFail("device memory object was not registered") }
+      let memoryObject = harness.publish(object)
+      defer { harness.releaseHeader(memoryObject) }
+      guard let proof = GpuDeviceMemoryObjects.bind(
+        allocation: &allocation, memoryObject: object, memory: memoryObject,
+        composition: harness.memory, table: &table,
+        base: apertureBase, slotEpoch: compositionEpoch)
+      else { return XCTFail("device memory object did not bind") }
+      guard let geometry = GpuUserQueueGeometry(capacity: 64, slotBytes: 64)
+      else { return XCTFail() }
+      let offsets = [UInt64(2 * testPageBytes)]
+      offsets.withUnsafeBufferPointer { pages in
+        guard let designated = DoorbellPageSet(
+          storage: pages, apertureBytes: UInt64(4 * testPageBytes), pageBytes: UInt64(testPageBytes))
+        else { return XCTFail() }
+        guard let ring = GpuUserQueue.validateDeviceLocalSubmission(
+          geometry: geometry, allocation: allocation,
+          memoryBase: apertureBase, memoryBytes: compositionBytes,
+          table: table, queueOffset: 0, process: client.member, context: 44,
+          device: compositionDevice,
+          doorbell: DoorbellGrant(
+            process: client.member.id, page: UInt64(2 * testPageBytes), slotEpoch: compositionEpoch),
+          designated: designated, liveEpoch: compositionEpoch)
+        else { return XCTFail("exact device-local ring composition refused") }
+        withCompositionAccountant { accountant in
+          guard case .admitted(let admission) = GpuKMetalMemoryComposition.admit(
+            allocation: allocation, backing: .deviceLocal(proof), adapter: compositionAdapterFacts,
+            accountant: &accountant,
+            charge: 0x9304)
+          else { return XCTFail("device-local allocation admission refused") }
+          let publication = GpuKMetalMemoryComposition.publishQueueRingMemory(
+            admission: admission, ring: ring, accountant: &accountant)
+          guard case .published(let lease) = publication else {
+            return XCTFail("device-local ring memory publication refused: \(publication)")
+          }
+          XCTAssertEqual(accountant.resolveUse(lease.translation)?.kind, .execution,
+            "device-local ring memory is execution memory of the device, never a DMA mapping")
+          XCTAssertEqual(accountant.snapshot().useCount, 1)
+          XCTAssertTrue(
+            GpuKMetalMemoryComposition.endQueueRingLease(lease, accountant: &accountant))
+          XCTAssertEqual(accountant.snapshot().useCount, 0)
+        }
+      }
+    }
+  }
+
+  func testSharedVirtualQueueRingPublicationCarriesGpuTranslationLifetime() {
+    withChargedSystemRingComposition(
+      allocationBytes: UInt64(3 * testPageBytes), memoryPages: 4,
+      entitlements: TarwinEntitlement.kmetal(1)!
+    ) { allocation, proof, facts, memory, buffer, domain, process, client, tree in
+      guard let geometry = GpuUserQueueGeometry(capacity: 64, slotBytes: 64),
+        let spaceGeometry = GpuAddressSpaceGeometry(
+          base: 0x1_0000_0000, bytes: 0x1_0000, pageBytes: UInt64(testPageBytes)),
+        let mapping = GpuProcessMappingFacts(
+          process: process, memory: memory.pointee.koid,
+          address: spaceGeometry.base, offset: facts.offset, bytes: allocation.bytes,
+          read: true, write: true, execute: false),
+        let readWrite = GpuTranslationAccess(read: true, write: true, execute: false)
+      else { return XCTFail() }
+      var translationStorage = [GpuTranslationRecord](repeating: GpuTranslationRecord(), count: 2)
+      translationStorage.withUnsafeMutableBufferPointer { records in
+        guard var space = GpuAddressSpace(
+          process: process, context: 44, device: compositionDevice, slotEpoch: compositionEpoch,
+          kind: .sharedVirtual(pasid: 17), geometry: spaceGeometry, storage: records)
+        else { return XCTFail("valid shared-virtual address space rejected") }
+        guard space.mapShared(
+          allocation: allocation, memory: memory, memoryBytes: UInt64(4 * testPageBytes),
+          mapping: mapping, allocationOffset: 0, bytes: allocation.bytes,
+          access: readWrite) != nil
+        else { return XCTFail("valid shared allocation admission rejected") }
+        let offsets = [UInt64(2 * testPageBytes)]
+        offsets.withUnsafeBufferPointer { pages in
+          guard let designated = DoorbellPageSet(
+            storage: pages, apertureBytes: UInt64(4 * testPageBytes), pageBytes: UInt64(testPageBytes))
+          else { return XCTFail() }
+          guard let ring = GpuUserQueue.validateSharedVirtualSubmission(
+            geometry: geometry, allocation: allocation, memory: memory,
+            memoryBytes: UInt64(4 * testPageBytes), mapping: mapping, queueOffset: 0,
+            space: space, process: process, context: 44, device: compositionDevice,
+            doorbell: DoorbellGrant(
+              process: process.id, page: UInt64(2 * testPageBytes), slotEpoch: compositionEpoch),
+            designated: designated, liveEpoch: compositionEpoch)
+          else { return XCTFail("exact shared-virtual ring composition refused") }
+          XCTAssertEqual(ring.allocation, allocation.id)
+          XCTAssertEqual(ring.backingOffset, facts.offset)
+          withCompositionAccountant { accountant in
+            guard case .admitted(let admission) = GpuKMetalMemoryComposition.admit(
+              allocation: allocation, backing: .system(proof), adapter: compositionAdapterFacts,
+              accountant: &accountant,
+              charge: 0x9305)
+            else { return XCTFail("shared-virtual allocation admission refused") }
+            let publication = GpuKMetalMemoryComposition.publishQueueRingMemory(
+              admission: admission, ring: ring, accountant: &accountant)
+            guard case .published(let lease) = publication else {
+              return XCTFail("shared-virtual ring memory publication refused: \(publication)")
+            }
+            XCTAssertEqual(lease.memoryUse, .gpuTranslation)
+            XCTAssertEqual(
+              accountant.resolveUse(lease.translation)?.kind, .gpuTranslation,
+              "a shared-virtual ring holds the admitted process-memory GPU translation lifetime")
+            XCTAssertEqual(accountant.snapshot().useCount, 1)
+            XCTAssertEqual(accountant.snapshot().referencedBytes, allocation.bytes)
+            XCTAssertTrue(
+              GpuKMetalMemoryComposition.endQueueRingLease(lease, accountant: &accountant))
+            XCTAssertEqual(accountant.snapshot().useCount, 0)
+            XCTAssertFalse(
+              GpuKMetalMemoryComposition.endQueueRingLease(lease, accountant: &accountant),
+              "a drained shared-virtual ring lease cannot drain twice")
+
+            guard facts.offset >= UInt64(testPageBytes),
+              let wrongMapping = GpuProcessMappingFacts(
+                process: process, memory: memory.pointee.koid,
+                address: spaceGeometry.base, offset: facts.offset - UInt64(testPageBytes),
+                bytes: allocation.bytes, read: true, write: true, execute: false)
+            else { return XCTFail() }
+            var wrongTranslationStorage = [GpuTranslationRecord](
+              repeating: GpuTranslationRecord(), count: 2)
+            wrongTranslationStorage.withUnsafeMutableBufferPointer { wrongRecords in
+              guard var wrongSpace = GpuAddressSpace(
+                process: process, context: 44, device: compositionDevice,
+                slotEpoch: compositionEpoch, kind: .sharedVirtual(pasid: 18),
+                geometry: spaceGeometry, storage: wrongRecords),
+                wrongSpace.mapShared(
+                  allocation: allocation, memory: memory, memoryBytes: UInt64(4 * testPageBytes),
+                  mapping: wrongMapping, allocationOffset: 0, bytes: allocation.bytes,
+                  access: readWrite) != nil,
+                let wrongRing = GpuUserQueue.validateSharedVirtualSubmission(
+                  geometry: geometry, allocation: allocation, memory: memory,
+                  memoryBytes: UInt64(4 * testPageBytes), mapping: wrongMapping,
+                  queueOffset: 0, space: wrongSpace, process: process, context: 44,
+                  device: compositionDevice,
+                  doorbell: DoorbellGrant(
+                    process: process.id, page: UInt64(2 * testPageBytes),
+                    slotEpoch: compositionEpoch),
+                  designated: designated, liveEpoch: compositionEpoch)
+              else { return XCTFail("object-offset-mismatched ring fixture rejected") }
+              let wrongPublication = GpuKMetalMemoryComposition.publishQueueRingMemory(
+                admission: admission, ring: wrongRing, accountant: &accountant)
+              guard case .refused(.wrongComposition) = wrongPublication else {
+                return XCTFail(
+                  "a ring of another object-local payload offset published: \(wrongPublication)")
+              }
+              XCTAssertEqual(accountant.snapshot().useCount, 0,
+                "a wrong shared-virtual payload publishes no memory reference")
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /// Build one disjoint submission/completion pair of one charged system
+  /// allocation, through the kernel's real ring and pair validators. The
+  /// allocation occupies three pages inside a four-page Memory object so two
+  /// minimum-size rings fit without overlapping.
+  private func withValidatedSystemQueuePair(
+    charge: UInt64, useCapacity: Int = 64,
+    _ body: (
+      inout GpuAllocation, GpuKMetalMemoryAllocationAdmission, GpuUserQueuePair,
+      inout KMetalMemoryAccountant
+    ) -> Void
+  ) {
+    let allocationBytes = UInt64(3 * testPageBytes)
+    let memoryBytes = UInt64(4 * testPageBytes)
+    withChargedSystemRingComposition(
+      allocationBytes: allocationBytes, memoryPages: 4,
+      entitlements: TarwinEntitlement.kmetal(1)!
+    ) { allocation, proof, facts, memory, buffer, domain, process, client, tree in
+      guard let context = ringContextProof(client: client, tree: tree)
+      else { return XCTFail("valid compute context rejected") }
+      let ringBytes = UInt64(128 + 64 * 64)
+      guard let submission = validateFixtureSubmissionRing(
+        allocation: allocation, memory: memory, buffer: buffer, domain: domain,
+        facts: facts, process: process, context: context.context, queueOffset: 0,
+        memoryBytes: memoryBytes),
+        let completion = validateFixtureCompletionRing(
+          allocation: allocation, memory: memory, buffer: buffer, domain: domain,
+          facts: facts, process: process, context: context.context, queueOffset: ringBytes,
+          memoryBytes: memoryBytes),
+        let pair = GpuUserQueue.validatePair(
+          submission: submission, completion: completion, context: context,
+          operations: GpuOperationClass.compute, client: client, tree: tree)
+      else { return XCTFail("valid disjoint queue ring pair rejected") }
+      withCompositionAccountant(useCapacity: useCapacity) { accountant in
+        guard case .admitted(let admission) = GpuKMetalMemoryComposition.admit(
+          allocation: allocation, backing: .system(proof), adapter: compositionAdapterFacts,
+          accountant: &accountant,
+          charge: charge)
+        else { return XCTFail("queue pair allocation admission refused") }
+        body(&allocation, admission, pair, &accountant)
+      }
+    }
+  }
+
+  func testQueuePairPublicationReferencesBothDirectionsExactly() {
+    withValidatedSystemQueuePair(charge: 0x9306) { _, admission, pair, accountant in
+      let publication = GpuKMetalMemoryComposition.publishQueuePairMemory(
+        submissionAdmission: admission, completionAdmission: admission,
+        pair: pair, accountant: &accountant)
+      guard case .published(let lease) = publication else {
+        return XCTFail("exact queue pair memory publication refused: \(publication)")
+      }
+      XCTAssertEqual(lease.submission.use, .submission)
+      XCTAssertEqual(lease.completion.use, .completion)
+      XCTAssertEqual(lease.submission.memoryUse, .dmaTranslation)
+      XCTAssertEqual(lease.completion.memoryUse, .dmaTranslation)
+      XCTAssertNotEqual(lease.submission.translation, lease.completion.translation,
+        "each ring direction holds its own exact reference even in one allocation")
+      XCTAssertEqual(accountant.snapshot().useCount, 2)
+      XCTAssertEqual(
+        accountant.snapshot().referencedBytes, UInt64(3 * testPageBytes),
+        "two ring references of one allocation still reference its unique bytes once")
+      XCTAssertEqual(accountant.snapshot().totalBytes, UInt64(3 * testPageBytes))
+
+      XCTAssertTrue(
+        GpuKMetalMemoryComposition.endQueuePairLease(lease, accountant: &accountant))
+      XCTAssertEqual(accountant.snapshot().useCount, 0)
+      XCTAssertEqual(accountant.snapshot().referencedBytes, 0)
+      XCTAssertFalse(
+        GpuKMetalMemoryComposition.endQueuePairLease(lease, accountant: &accountant),
+        "a drained queue lane cannot consume either ring reference twice")
+    }
+  }
+
+  func testQueuePairTeardownValidatesBothTicketsBeforeConsumingEither() {
+    withValidatedSystemQueuePair(charge: 0x9308) { _, admission, pair, accountant in
+      let publication = GpuKMetalMemoryComposition.publishQueuePairMemory(
+        submissionAdmission: admission, completionAdmission: admission,
+        pair: pair, accountant: &accountant)
+      guard case .published(let lease) = publication else {
+        return XCTFail("exact queue pair memory publication refused: \(publication)")
+      }
+      let wrongKindCompletion = GpuKMetalQueueRingLease(
+        allocation: lease.completion.allocation, use: .completion,
+        memoryUse: .gpuTranslation, translation: lease.completion.translation)
+      XCTAssertFalse(
+        GpuKMetalMemoryComposition.endQueuePairLease(
+          GpuKMetalQueuePairLease(
+            submission: lease.submission, completion: wrongKindCompletion),
+          accountant: &accountant),
+        "a wrong-kind completion ticket must not let the submission reference drain")
+      XCTAssertEqual(accountant.snapshot().useCount, 2)
+      XCTAssertEqual(
+        accountant.snapshot().referencedBytes, UInt64(3 * testPageBytes))
+
+      let wrongDirectionCompletion = GpuKMetalQueueRingLease(
+        allocation: lease.completion.allocation, use: .submission,
+        memoryUse: lease.completion.memoryUse, translation: lease.completion.translation)
+      XCTAssertFalse(
+        GpuKMetalMemoryComposition.endQueuePairLease(
+          GpuKMetalQueuePairLease(
+            submission: lease.submission, completion: wrongDirectionCompletion),
+          accountant: &accountant),
+        "direction evidence is part of the exact pair teardown")
+      XCTAssertEqual(accountant.snapshot().useCount, 2)
+
+      XCTAssertTrue(
+        GpuKMetalMemoryComposition.endQueuePairLease(lease, accountant: &accountant))
+      XCTAssertEqual(accountant.snapshot().useCount, 0)
+    }
+  }
+
+  func testQueuePairPublicationRollsBackSubmissionWhenCompletionCannotPublish() {
+    withValidatedSystemQueuePair(charge: 0x9307, useCapacity: 1) {
+      _, admission, pair, accountant in
+      let publication = GpuKMetalMemoryComposition.publishQueuePairMemory(
+        submissionAdmission: admission, completionAdmission: admission,
+        pair: pair, accountant: &accountant)
+      guard case .refused(.completion(.referenceCapacity)) = publication else {
+        return XCTFail("a one-slot reference ledger did not refuse the completion ring: \(publication)")
+      }
+      XCTAssertEqual(accountant.snapshot().useCount, 0,
+        "the unpublished lane keeps no submission reference behind")
+      XCTAssertEqual(accountant.snapshot().referencedBytes, 0)
+      XCTAssertEqual(accountant.snapshot().totalBytes, UInt64(3 * testPageBytes),
+        "reference rollback never discards the charged allocation admission")
     }
   }
 }

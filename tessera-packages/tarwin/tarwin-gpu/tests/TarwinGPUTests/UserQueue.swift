@@ -428,9 +428,10 @@ final class UserQueueTests: XCTestCase {
               context: contextProof, operations: GpuOperationClass.render,
               client: client, tree: tree),
             "disjoint shared-virtual rings did not compose as a pair")
-          guard case .processMapping(let memory, let address, let bytes) = submission.memory else {
-            return XCTFail("process-memory backing proof missing")
-          }
+          guard case .processMapping(let memory, let address, let bytes) = submission.memory
+          else { return XCTFail("process-memory backing proof missing") }
+          XCTAssertEqual(submission.allocation, allocation.id)
+          XCTAssertEqual(submission.backingOffset, 0)
           XCTAssertEqual(memory, headers.memory.pointee.koid)
           XCTAssertEqual(address, spaceGeometry.base)
           XCTAssertEqual(bytes, 12_288)

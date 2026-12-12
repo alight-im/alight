@@ -210,6 +210,14 @@ public struct GpuProgramRegistry: ~Copyable {
     return index
   }
 
+  /// Whether one exact program generation ticket is currently live. Memory
+  /// lifetime teardown uses this as removal evidence: the execution reference
+  /// of a still-admitted program must never be consumable merely because the
+  /// caller stopped naming it.
+  public func contains(_ ticket: UInt64) -> Bool {
+    unpack(ticket) != nil
+  }
+
   /// Resolve a program for one command on `engine`. The command's engine
   /// class must be the one the binary was verified for, the context must be
   /// the admitting context in its live epoch and the process must still hold

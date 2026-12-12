@@ -115,13 +115,14 @@ final class TestDeviceMemoryObjectAllocator: GpuDeviceMemoryObjectAllocator {
 /// carries no Manage or Inspect authority.
 func gpuMemoryAccounting(
   footprint: UInt64 = 1 << 30,
+  entitlements: UInt64 = 0,
   _ body: (inout ProcessExecution, inout HandleTable, inout JobTree) -> Void
 ) {
   let ids = KoidSource()
   let policy = JobLimits(
     processes: 4, threadsPerProcess: 2, handlesPerProcess: 8,
     footprint: footprint, cpuShare: 50, maxQos: 3, jetsamBand: 3, ioRank: 2,
-    entitlements: 0, denials: 0, killOnClose: false)
+    entitlements: entitlements, denials: 0, killOnClose: false)
   let root = ObjectHeader(source: ids, ownerJob: 0, kind: TarwinKind.job, maximumRights: 0)!
   let jobs = UnsafeMutableBufferPointer<JobNode>.allocate(capacity: 2)
   let members = UnsafeMutableBufferPointer<JobMember>.allocate(capacity: 2)
@@ -141,7 +142,7 @@ func gpuMemoryAccounting(
   let driverCells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 4)
   var client = ProcessExecution(
     header: processHeader, job: child, tree: tree, slots: threads, cells: cells, salt: 1,
-    executableEntitlements: 0)!
+    executableEntitlements: entitlements)!
   var driver = HandleTable(storage: driverCells, salt: 2)!
   body(&client, &driver, &tree)
   driver.drain { _ in XCTFail("unexpected final reference") }

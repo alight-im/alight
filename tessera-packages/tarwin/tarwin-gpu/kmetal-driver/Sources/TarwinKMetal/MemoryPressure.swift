@@ -588,6 +588,25 @@ public struct KMetalMemoryAccountant: ~Copyable {
     return true
   }
 
+  private static func usePermitted(
+    protected: Bool, kind: KMetalMemoryUseKind,
+    protectedPath: Bool, cpuReadable: Bool
+  ) -> Bool {
+    if protected {
+      switch kind {
+      case .capture, .debugging, .compression, .swap:
+        return false
+      case .cpuMapping:
+        return !cpuReadable || protectedPath
+      case .scanout, .compositor:
+        return protectedPath
+      case .gpuTranslation, .dmaTranslation, .execution, .firmware:
+        return true
+      }
+    }
+    return !protectedPath
+  }
+
   /// Begin one exact external use. Protected memory is never admitted to a
   /// capture, debugging, compression or swap path (Tarwin.md section 22.10
   /// rule 5). A CPU-readable mapping of protected memory
@@ -602,23 +621,11 @@ public struct KMetalMemoryAccountant: ~Copyable {
     protectedPath: Bool = false, cpuReadable: Bool = true
   ) -> KMetalMemoryUseTicket? {
     guard let index = allocationIndex(ticket), !allocations[index].retiring,
-      allocations[index].useCount != .max, useFreeHead >= 0
+      allocations[index].useCount != .max, useFreeHead >= 0,
+      Self.usePermitted(
+        protected: allocations[index].protected, kind: kind,
+        protectedPath: protectedPath, cpuReadable: cpuReadable)
     else { return nil }
-    let protected = allocations[index].protected
-    if protected {
-      switch kind {
-      case .capture, .debugging, .compression, .swap:
-        return nil
-      case .cpuMapping:
-        guard !cpuReadable || protectedPath else { return nil }
-      case .scanout, .compositor:
-        guard protectedPath else { return nil }
-      case .gpuTranslation, .dmaTranslation, .execution, .firmware:
-        break
-      }
-    } else if protectedPath {
-      return nil
-    }
     let useIndex = Int(useFreeHead)
     guard uses[useIndex].generation < Self.maximumGeneration else { return nil }
     useFreeHead = uses[useIndex].nextFree
@@ -632,6 +639,44 @@ public struct KMetalMemoryAccountant: ~Copyable {
     useCount += 1
     return KMetalMemoryUseTicket(
       raw: Self.ticket(generation: uses[useIndex].generation, index: useIndex))
+  }
+
+  /// Transfer one exact live use to another lifetime kind as one atomic
+  /// ownership handoff. The old generation becomes stale in place and the
+  /// replacement generation is issued in the same slot: use counts and
+  /// referenced bytes never observe an unowned gap, no extra fixed use slot
+  /// is needed, and the same ticket storage cannot be consumed through the
+  /// old kind afterward. This is not a way to add a new reference after
+  /// retirement begins; it only reclassifies memory already referenced, so a
+  /// scanout that was live when charge retirement started can still become
+  /// the compositor ownership its completion proved. Protection and CPU
+  /// readability evidence are validated against the destination kind exactly
+  /// as they are for a fresh use.
+  public mutating func transferUse(
+    _ ticket: KMetalMemoryUseTicket,
+    from source: KMetalMemoryUseKind, to destination: KMetalMemoryUseKind,
+    protectedPath: Bool, cpuReadable: Bool = true
+  ) -> KMetalMemoryUseTicket? {
+    guard source != destination,
+      let unpacked = Self.unpack(ticket.raw, count: uses.count),
+      uses[unpacked.index].live,
+      uses[unpacked.index].generation == unpacked.generation,
+      uses[unpacked.index].kind == source.rawValue,
+      uses[unpacked.index].generation < Self.maximumGeneration,
+      let allocationIndex = allocationIndex(
+        KMetalMemoryAllocationTicket(raw: uses[unpacked.index].allocationRaw)),
+      allocations[allocationIndex].useCount != 0,
+      Self.usePermitted(
+        protected: allocations[allocationIndex].protected, kind: destination,
+        protectedPath: protectedPath, cpuReadable: cpuReadable)
+    else { return nil }
+    uses[unpacked.index].generation += 1
+    uses[unpacked.index].kind = destination.rawValue
+    uses[unpacked.index].protectedPath = protectedPath
+    uses[unpacked.index].cpuReadable = cpuReadable
+    return KMetalMemoryUseTicket(
+      raw: Self.ticket(
+        generation: uses[unpacked.index].generation, index: unpacked.index))
   }
 
   private mutating func releaseUseSlot(index: Int) {

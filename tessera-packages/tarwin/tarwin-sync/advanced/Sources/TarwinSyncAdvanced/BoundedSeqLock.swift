@@ -160,6 +160,30 @@ public struct KernelBoundedSeqLock: ~Copyable, Sendable {
     return try body()
   }
 
+  /// Interrupt-safe scoped write. Both sequence publications and the payload
+  /// body are inside the masked writer-gate section; the exact interrupt state
+  /// is restored after gate release even when the body throws.
+  @_semantics("tarwin.context.any")
+  public borrowing func withWriteInterrupts<R: ~Copyable>(
+    mask: () -> UInt64, restore: (UInt64) -> Void, _ body: () throws -> R
+  ) rethrows -> R {
+    try withWriteInterrupts(mask: mask, pause: {}, restore: restore, body)
+  }
+
+  /// Interrupt-safe scoped write with the caller's architecture relaxation
+  /// hint in a contended masked writer-gate wait. The hint runs only while
+  /// admission waits behind an earlier writer and never shapes the body or
+  /// changes odd/even publication order.
+  @_semantics("tarwin.context.any")
+  public borrowing func withWriteInterrupts<R: ~Copyable>(
+    mask: () -> UInt64, pause: () -> Void, restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> R {
+    let ticket = writeBeginInterrupts(mask: mask, pause: pause)
+    defer { writeEndInterrupts(ticket, restore: restore) }
+    return try body()
+  }
+
   /// Interrupt-masking writer entry for a writer whose data can be touched by
   /// interrupt-level readers. The caller owns the architecture mask operation
   /// and supplies the matching restore to `writeEndInterrupts`.

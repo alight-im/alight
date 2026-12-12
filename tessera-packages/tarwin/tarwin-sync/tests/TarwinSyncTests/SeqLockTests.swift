@@ -118,6 +118,20 @@ final class SeqLockTests: XCTestCase {
     lock.writeEnd()
   }
 
+  /// Read snapshots need no equality operation: validation is the sequence
+  /// comparison, never a payload comparison, so a non-`Equatable` copied
+  /// result is a valid snapshot type.
+  func testReadSnapshotDoesNotRequireEquatablePayload() {
+    struct Snapshot {
+      let first: Int
+      let second: Int
+    }
+    let lock = KernelSeqLock()
+    let snapshot = lock.read { Snapshot(first: 4, second: 8) }
+    XCTAssertEqual(snapshot.first, 4)
+    XCTAssertEqual(snapshot.second, 8)
+  }
+
   /// The shaped writer gate invokes the architecture hint only while an
   /// earlier writer owns the gate; immediate ownership does not pay it, and
   /// the contended writer still publishes exactly one odd/even generation.

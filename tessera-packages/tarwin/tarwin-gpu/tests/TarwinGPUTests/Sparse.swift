@@ -152,6 +152,11 @@ final class SparseTests: XCTestCase {
       else { return XCTFail("valid sparse system binding rejected") }
       XCTAssertEqual(installs, 2)
       XCTAssertEqual(binding.region, 0)
+      XCTAssertEqual(binding.process, client.member)
+      XCTAssertEqual(binding.context, proof.context)
+      XCTAssertEqual(binding.device, 55)
+      XCTAssertEqual(binding.slotEpoch, 9)
+      XCTAssertEqual(binding.regionBytes, 4096)
       XCTAssertEqual(binding.allocation, 31)
       XCTAssertEqual(binding.allocationOffset, 4096)
       XCTAssertEqual(sparse.count, 1)

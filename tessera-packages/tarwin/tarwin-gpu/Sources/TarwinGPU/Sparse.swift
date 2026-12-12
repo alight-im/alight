@@ -26,19 +26,33 @@ public struct GpuSparseGeometry: Equatable {
 
 /// One exact sparse-region backing composition. The allocation offset names a
 /// subrange of the same charged allocation; binding a region neither creates
-/// an alias nor charges the bytes again. The proof is validation state for the
+/// an alias nor charges the bytes again. The proof carries the residency
+/// generation (process, context, device and slot epoch) and fixed region
+/// granularity with the backing so memory ownership can compose the same
+/// evidence inside the platform installation or invalidation callback without
+/// borrowing the mutating residency table. It is validation state for the
 /// driver and memory owner, never a client capability.
 public struct GpuSparseBinding: Equatable {
   public let region: UInt32
+  public let process: ProcessKey
+  public let context: UInt64, device: UInt64, slotEpoch: UInt64
+  public let regionBytes: UInt64
   public let allocation: UInt64, allocationOffset: UInt64
   public let backing: GpuMemoryBackingProof
   public let access: GpuTranslationAccess
 
   fileprivate init(
-    region: UInt32, allocation: UInt64, allocationOffset: UInt64,
-    backing: GpuMemoryBackingProof, access: GpuTranslationAccess
+    region: UInt32, process: ProcessKey, context: UInt64, device: UInt64,
+    slotEpoch: UInt64, regionBytes: UInt64, allocation: UInt64,
+    allocationOffset: UInt64, backing: GpuMemoryBackingProof,
+    access: GpuTranslationAccess
   ) {
     self.region = region
+    self.process = process
+    self.context = context
+    self.device = device
+    self.slotEpoch = slotEpoch
+    self.regionBytes = regionBytes
     self.allocation = allocation
     self.allocationOffset = allocationOffset
     self.backing = backing
@@ -227,7 +241,9 @@ public struct GpuSparseResidency: ~Copyable {
     else { return nil }
     return publish(
       GpuSparseBinding(
-        region: region, allocation: allocation.id, allocationOffset: allocationOffset,
+        region: region, process: process, context: context, device: device,
+        slotEpoch: slotEpoch, regionBytes: geometry.regionBytes,
+        allocation: allocation.id, allocationOffset: allocationOffset,
         backing: .system(system), access: access),
       installAtomically: installAtomically)
   }
@@ -260,7 +276,9 @@ public struct GpuSparseResidency: ~Copyable {
     else { return nil }
     return publish(
       GpuSparseBinding(
-        region: region, allocation: allocation.id, allocationOffset: allocationOffset,
+        region: region, process: process, context: context, device: device,
+        slotEpoch: slotEpoch, regionBytes: geometry.regionBytes,
+        allocation: allocation.id, allocationOffset: allocationOffset,
         backing: .deviceLocal(base: memoryBase, bytes: memoryBytes), access: access),
       installAtomically: installAtomically)
   }

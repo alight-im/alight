@@ -72,6 +72,12 @@ public struct GpuUserQueueBinding: Equatable {
   public let device: UInt64
   public let slotEpoch: UInt64
   public let use: GpuUserQueueUse
+  /// The unique charged allocation identity admitted for this ring. Aliases
+  /// share this identity rather than becoming separate backing payloads.
+  public let allocation: UInt64
+  /// The byte offset of the charged payload inside its Memory object. A
+  /// complete CPU-visible device-local object uses zero.
+  public let backingOffset: UInt64
   public let memory: GpuMemoryBackingProof
   public let queueOffset: UInt64
   public let queueBytes: UInt64
@@ -83,7 +89,8 @@ public struct GpuUserQueueBinding: Equatable {
 
   fileprivate init(
     process: UInt64, context: UInt64, device: UInt64, slotEpoch: UInt64,
-    use: GpuUserQueueUse, memory: GpuMemoryBackingProof, queueOffset: UInt64,
+    use: GpuUserQueueUse, allocation: UInt64, backingOffset: UInt64,
+    memory: GpuMemoryBackingProof, queueOffset: UInt64,
     queueBytes: UInt64, geometry: GpuUserQueueGeometry, doorbellPage: UInt64?
   ) {
     self.process = process
@@ -91,6 +98,8 @@ public struct GpuUserQueueBinding: Equatable {
     self.device = device
     self.slotEpoch = slotEpoch
     self.use = use
+    self.allocation = allocation
+    self.backingOffset = backingOffset
     self.memory = memory
     self.queueOffset = queueOffset
     self.queueBytes = queueBytes
@@ -132,20 +141,6 @@ public struct GpuUserQueuePair: Equatable {
 /// device access, registered geometry, process context and doorbell grant
 /// belong together before the driver publishes the queue. Pair publication is also the point at which the live context proof re-checks the queue operation class against the client entitlement set.
 public enum GpuUserQueue {
-  private enum BackingIdentity: Equatable {
-    case systemAllocation(UInt64)
-    case deviceLocalObject(base: UInt64, bytes: UInt64)
-    case processMemory(UInt64)
-  }
-
-  private static func identity(_ memory: GpuMemoryBackingProof) -> BackingIdentity {
-    switch memory {
-    case .system(let binding): return .systemAllocation(binding.allocation)
-    case .deviceLocal(let base, let bytes): return .deviceLocalObject(base: base, bytes: bytes)
-    case .processMapping(let memory, _, _): return .processMemory(memory)
-    }
-  }
-
   private static func rangesOverlap(
     _ firstBase: UInt64, _ firstBytes: UInt64, _ secondBase: UInt64, _ secondBytes: UInt64
   ) -> Bool {
@@ -155,10 +150,10 @@ public enum GpuUserQueue {
 
   /// Compose the two independently validated rings into one lane. The pair
   /// must belong to the same charged client, context, device and live slot
-  /// epoch. When both rings are subranges of one unique allocation, their
-  /// byte ranges must be disjoint; distinct allocation or aperture-object
-  /// identities are distinct backing because allocation aliases share the
-  /// allocation identity rather than creating a second one. This is the
+  /// epoch. When both rings are subranges of one unique charged allocation,
+  /// their byte ranges must be disjoint. Allocation aliases share that
+  /// identity rather than creating a second payload, while a device-local
+  /// aperture object can bind at most one allocation. This is the
   /// aliasing boundary required before publication: independent ring proofs
   /// alone cannot see whether the two directions address the same bytes.
   public static func validatePair(
@@ -181,7 +176,7 @@ public enum GpuUserQueue {
       submission.slotEpoch == proof.slotEpoch,
       submission.doorbellPage != nil, completion.doorbellPage == nil
     else { return nil }
-    if identity(submission.memory) == identity(completion.memory),
+    if submission.allocation == completion.allocation,
       rangesOverlap(
         submission.queueOffset, submission.queueBytes,
         completion.queueOffset, completion.queueBytes)
@@ -250,7 +245,8 @@ public enum GpuUserQueue {
     else { return nil }
     return GpuUserQueueBinding(
       process: process.id, context: context, device: device, slotEpoch: liveEpoch,
-      use: use, memory: .system(system), queueOffset: queueOffset,
+      use: use, allocation: allocation.id, backingOffset: system.offset,
+      memory: .system(system), queueOffset: queueOffset,
       queueBytes: geometry.byteCount, geometry: geometry, doorbellPage: doorbellPage)
   }
 
@@ -339,8 +335,8 @@ public enum GpuUserQueue {
     return GpuUserQueueBinding(
       process: process.id, context: context, device: device, slotEpoch: liveEpoch,
       use: use,
-      memory: .processMapping(
-        memory: mapping.memory, address: mapping.address, bytes: mapping.bytes),
+      allocation: allocation.id, backingOffset: mapping.offset,
+      memory: .processMapping(memory: mapping.memory, address: mapping.address, bytes: mapping.bytes),
       queueOffset: queueOffset, queueBytes: geometry.byteCount, geometry: geometry,
       doorbellPage: doorbellPage)
   }
@@ -413,7 +409,8 @@ public enum GpuUserQueue {
     else { return nil }
     return GpuUserQueueBinding(
       process: process.id, context: context, device: device, slotEpoch: liveEpoch,
-      use: use, memory: .deviceLocal(base: memoryBase, bytes: memoryBytes),
+      use: use, allocation: allocation.id, backingOffset: 0,
+      memory: .deviceLocal(base: memoryBase, bytes: memoryBytes),
       queueOffset: queueOffset, queueBytes: geometry.byteCount, geometry: geometry,
       doorbellPage: doorbellPage)
   }

@@ -123,7 +123,10 @@ final class GpuProgramTests: XCTestCase {
             allocation: allocation, operation: GpuOperationClass.compute, client: client,
             tree: tree)
         else { return XCTFail("setup rejected") }
+        XCTAssertTrue(programs.contains(program.program))
         XCTAssertFalse(programs.remove(program.program, referencesDrained: { false }))
+        XCTAssertTrue(programs.contains(program.program),
+          "a refused drain leaves the exact generation live")
         XCTAssertNotNil(
           programs.proof(
             for: program.program, context: context, engine: 1, client: client, tree: tree))
@@ -140,6 +143,8 @@ final class GpuProgramTests: XCTestCase {
             allocation: allocation, operation: GpuOperationClass.compute, client: client,
             tree: tree))
         XCTAssertTrue(programs.remove(program.program, referencesDrained: { true }))
+        XCTAssertFalse(programs.contains(program.program),
+          "a drained generation is no longer live removal evidence")
         XCTAssertFalse(programs.remove(program.program, referencesDrained: { true }))
         guard
           let again = programs.admit(

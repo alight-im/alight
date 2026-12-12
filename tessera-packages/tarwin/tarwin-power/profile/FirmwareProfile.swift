@@ -159,6 +159,9 @@ public func firmwareProfile(
     if events.rtcWakeFixedStatus { total += 1 }
     if events.pm1aEvent != nil { total += 1 }
     if events.pm1bEvent != nil { total += 1 }
+    if events.generalPurposeEvents.gpe0 != nil { total += 1 }
+    if events.generalPurposeEvents.gpe1 != nil { total += 1 }
+    total += Int(events.generalPurposeEvents.gpe1Base & 1)
   }
   if case .success(let levels) = fixedAcpiSmartBatteryLevels(tree) {
     total += Int(levels.warningEnergyMilliwattHours & 1)

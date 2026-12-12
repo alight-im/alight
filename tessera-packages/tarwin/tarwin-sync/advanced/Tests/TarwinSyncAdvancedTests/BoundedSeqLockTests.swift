@@ -137,6 +137,56 @@ final class BoundedSeqLockTests: XCTestCase {
     XCTAssertEqual(lock.rawSequence(), 2)
   }
 
+  /// Scoped interrupt writing pairs the same begin/end ticket across the
+  /// body: masking precedes admission, mutation happens inside the odd/even
+  /// publication section, and exact restoration follows gate release.
+  func testScopedInterruptWriterWrapsBodyInExactTokenInterval() {
+    let lock = KernelBoundedSeqLock()
+    var events: [String] = []
+    let value = lock.withWriteInterrupts(
+      mask: {
+        events.append("mask")
+        return 133
+      },
+      restore: { events.append("restore:\($0)") }
+    ) {
+      events.append("body")
+      return 24
+    }
+    XCTAssertEqual(value, 24)
+    XCTAssertEqual(events, ["mask", "body", "restore:133"])
+    XCTAssertEqual(lock.rawSequence(), 2)
+  }
+
+  /// The scoped form's defer edge is part of the writer contract rather than
+  /// a success-only convenience: a throwing payload body still publishes the
+  /// even sequence, releases the writer gate and restores the exact token.
+  func testScopedInterruptWriterRestoresExactTokenWhenBodyThrows() {
+    enum Failure: Error { case payload }
+    let lock = KernelBoundedSeqLock()
+    var events: [String] = []
+
+    XCTAssertThrowsError(
+      try lock.withWriteInterrupts(
+        mask: {
+          events.append("mask")
+          return 134
+        },
+        restore: { events.append("restore:\($0)") }
+      ) {
+        events.append("body")
+        throw Failure.payload
+      }
+    ) { error in
+      guard case Failure.payload = error else {
+        XCTFail("unexpected error \(error)")
+        return
+      }
+    }
+    XCTAssertEqual(events, ["mask", "body", "restore:134"])
+    XCTAssertEqual(lock.rawSequence(), 2)
+  }
+
   /// The interrupt-safe reader fallback masks before taking the writer gate
   /// and restores the caller's exact token after the bounded copy. This is
   /// the edge that prevents an interrupt on the same CPU from spinning on a

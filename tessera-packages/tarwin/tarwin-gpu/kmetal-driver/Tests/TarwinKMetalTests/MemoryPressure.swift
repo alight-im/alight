@@ -183,6 +183,43 @@ final class KMetalMemoryPressureTests: XCTestCase {
     }
   }
 
+  func testUseTransferIsAtomicExactAndValidDuringRetirement() {
+    withMemoryAccountant(useCapacity: 1) { accountant in
+      guard let allocation = accountant.admit(chargeProof(61, bytes: 0x2000)),
+        let scanout = accountant.beginUse(allocation, kind: .scanout)
+      else { return XCTFail("scanout fixture refused") }
+      XCTAssertNil(
+        accountant.transferUse(
+          scanout, from: .gpuTranslation, to: .compositor, protectedPath: false),
+        "the source kind is part of the exact transfer")
+      XCTAssertNil(
+        accountant.transferUse(
+          scanout, from: .scanout, to: .scanout, protectedPath: false),
+        "a same-kind rewrite is not an ownership transfer")
+      XCTAssertNil(
+        accountant.transferUse(
+          scanout, from: .scanout, to: .compositor, protectedPath: true),
+        "unprotected memory cannot gain protection evidence in a transfer")
+      XCTAssertEqual(accountant.resolveUse(scanout)?.kind, .scanout)
+      XCTAssertEqual(accountant.snapshot().useCount, 1)
+
+      XCTAssertEqual(accountant.retire(allocation, chargeReleased: { true }), .draining)
+      guard let compositor = accountant.transferUse(
+        scanout, from: .scanout, to: .compositor, protectedPath: false)
+      else { return XCTFail("retirement blocked an already referenced ownership handoff") }
+      XCTAssertFalse(accountant.contains(scanout),
+        "the source generation is stale in the same serialized mutation")
+      XCTAssertEqual(accountant.resolveUse(compositor)?.kind, .compositor)
+      XCTAssertEqual(accountant.resolveUse(compositor)?.allocation, allocation)
+      XCTAssertEqual(accountant.snapshot().useCount, 1)
+      XCTAssertEqual(accountant.snapshot().referencedBytes, 0x2000)
+      XCTAssertFalse(accountant.endUse(scanout),
+        "the stale source ticket cannot consume the replacement")
+      XCTAssertTrue(accountant.endUse(compositor))
+      XCTAssertEqual(accountant.retire(allocation, chargeReleased: { true }), .released)
+    }
+  }
+
   func testPressureLifecycleCostDoesNotGrowWithLiveAllocationsOrHistory() {
     let allocationCapacity = 4096
     var allocationSlots = [KMetalMemoryAllocationSlot](

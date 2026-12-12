@@ -142,7 +142,7 @@ public struct KernelSeqLock: ~Copyable, Sendable {
   /// Execute a read retry loop. The body must copy out every field it uses;
   /// it must not retain references into the protected data.
   @_semantics("tarwin.context.any")
-  public borrowing func read<R: Equatable>(_ body: () -> R) -> R {
+  public borrowing func read<R>(_ body: () -> R) -> R {
     while true {
       if let begin = readBegin() {
         let value = body()

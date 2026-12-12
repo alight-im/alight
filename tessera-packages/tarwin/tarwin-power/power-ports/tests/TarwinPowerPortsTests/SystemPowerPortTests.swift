@@ -462,4 +462,257 @@ final class SystemPowerPortTests: XCTestCase {
         UInt32(0x1004) << 16 | UInt32(2) << 8 | UInt32(expected),
       ])
   }
+
+  func testGPEBlockLayoutUsesEqualHalves() {
+    XCTAssertEqual(
+      x64ACPICPEBlockLayout(byteLength: 2)?.statusBytes, 1)
+    XCTAssertEqual(
+      x64ACPICPEBlockLayout(byteLength: 16)?.enableByteOffset, 8)
+    XCTAssertNil(x64ACPICPEBlockLayout(byteLength: 0))
+    XCTAssertNil(x64ACPICPEBlockLayout(byteLength: 1))
+    XCTAssertNil(x64ACPICPEBlockLayout(byteLength: 9))
+  }
+
+  func testGPELocationMapsExactEventNumbering() throws {
+    let gpe0 = try XCTUnwrap(
+      X64ACPICPEBlock(access: .port(0xafe0, accessBytes: 1), byteLength: 16))
+    let gpe1 = try XCTUnwrap(
+      X64ACPICPEBlock(access: .port(0xafe8, accessBytes: 1), byteLength: 8))
+    // GPE0 numbers [0, 64); a base of exactly 64 is adjacent, not overlap.
+    let adjacent = try XCTUnwrap(X64ACPICPEBlocks(gpe0: gpe0, gpe1: gpe1, gpe1Base: 0x40))
+    let first = try XCTUnwrap(adjacent.location(gpe: 0))
+    XCTAssertEqual(first.block, .gpe0)
+    XCTAssertEqual(first.byteIndex, 0)
+    XCTAssertEqual(first.bit, 0)
+    XCTAssertEqual(first.mask, 1)
+    let last0 = try XCTUnwrap(adjacent.location(gpe: 63))
+    XCTAssertEqual(last0.block, .gpe0)
+    XCTAssertEqual(last0.byteIndex, 7)
+    XCTAssertEqual(last0.bit, 7)
+    XCTAssertEqual(last0.mask, 0x80)
+    // A base inside GPE0's numbering makes bit numbers ambiguous; the
+    // composition refuses it.
+    XCTAssertNil(X64ACPICPEBlocks(gpe0: gpe0, gpe1: gpe1, gpe1Base: 0x20))
+    XCTAssertNil(X64ACPICPEBlocks(gpe0: gpe0, gpe1: gpe1, gpe1Base: 0x3f))
+    let separate = try XCTUnwrap(X64ACPICPEBlocks(gpe0: gpe0, gpe1: gpe1, gpe1Base: 0x80))
+    let g1 = try XCTUnwrap(separate.location(gpe: 0x80))
+    XCTAssertEqual(g1.block, .gpe1)
+    XCTAssertEqual(g1.byteIndex, 0)
+    XCTAssertEqual(g1.bit, 0)
+    let g1last = try XCTUnwrap(separate.location(gpe: 0x80 + 31))
+    XCTAssertEqual(g1last.block, .gpe1)
+    XCTAssertEqual(g1last.byteIndex, 3)
+    XCTAssertEqual(g1last.bit, 7)
+    XCTAssertNil(separate.location(gpe: 0x80 + 32))
+    // The adjacent composition answers GPE1's first event at its base.
+    let adjG1 = try XCTUnwrap(adjacent.location(gpe: 0x40))
+    XCTAssertEqual(adjG1.block, .gpe1)
+    XCTAssertEqual(adjG1.byteIndex, 0)
+    // GPE0-only machines refuse nothing: numbers past the block are absent.
+    let single = try XCTUnwrap(X64ACPICPEBlocks(gpe0: gpe0, gpe1: nil, gpe1Base: 0))
+    XCTAssertNil(single.location(gpe: 64))
+    // Neither block is not a composition.
+    XCTAssertNil(X64ACPICPEBlocks(gpe0: nil, gpe1: nil, gpe1Base: 0))
+    // An absent GPE1 carries no base.
+    XCTAssertNil(X64ACPICPEBlocks(gpe0: gpe0, gpe1: nil, gpe1Base: 1))
+  }
+
+  func testGPEBlockValidationRefusesBadShapes() {
+    XCTAssertNotNil(X64ACPICPEBlock(access: .port(0xafe0, accessBytes: 1), byteLength: 2))
+    XCTAssertNotNil(X64ACPICPEBlock(access: .port(0xafe1, accessBytes: 1), byteLength: 2))
+    // Byte-wide registers need no alignment, but the access must exist.
+    XCTAssertNil(X64ACPICPEBlock(access: .port(0, accessBytes: 1), byteLength: 2))
+    XCTAssertNil(X64ACPICPEBlock(access: .port(0xafe0, accessBytes: 1), byteLength: 3))
+    XCTAssertNil(X64ACPICPEBlock(access: .port(0xafe0, accessBytes: 1), byteLength: 0))
+    XCTAssertNil(
+      X64ACPICPEBlock(
+        access: .memory(physical: 0, mapped: 0xffff_8000_fed0_0000, accessBytes: 1),
+        byteLength: 2))
+    XCTAssertNotNil(
+      X64ACPICPEBlock(
+        access: .memory(physical: 0xfed0_0001, mapped: 0xffff_8000_fed0_0001, accessBytes: 1),
+        byteLength: 2))
+  }
+
+  func testComposeGPEBlocksPrefersExtendedAndRequiresUsableBlocks() throws {
+    let memoryExtended = X64ACPIGenericControlAddress(
+      space: 0, bitWidth: 64, bitOffset: 0, accessSize: 1, address: 0xfed0_0000)
+    let blocks = try XCTUnwrap(
+      x64ComposeACPICPEBlocks(
+        gpe0LegacyPort: 0xafe0, gpe0Extended: memoryExtended,
+        gpe0MappedAddress: 0xffff_8000_fed0_0000, gpe0ByteLength: 8,
+        gpe1LegacyPort: 0, gpe1Extended: nil,
+        gpe1MappedAddress: 0, gpe1ByteLength: 0,
+        gpe1Base: 0))
+    guard case .memory(let physical, let mapped, _) = blocks.gpe0?.access else {
+      return XCTFail("extended memory form must win over the legacy port")
+    }
+    XCTAssertEqual(physical, 0xfed0_0000)
+    XCTAssertEqual(mapped, 0xffff_8000_fed0_0000)
+    XCTAssertNil(blocks.gpe1)
+
+    // An unmapped memory extended form falls back to the legacy port.
+    let legacy = try XCTUnwrap(
+      x64ComposeACPICPEBlocks(
+        gpe0LegacyPort: 0xafe0, gpe0Extended: memoryExtended,
+        gpe0MappedAddress: 0, gpe0ByteLength: 8,
+        gpe1LegacyPort: 0, gpe1Extended: nil,
+        gpe1MappedAddress: 0, gpe1ByteLength: 0,
+        gpe1Base: 0))
+    guard case .port(let port, let accessBytes) = legacy.gpe0?.access else {
+      return XCTFail("an unusable extended form falls back to the legacy port")
+    }
+    XCTAssertEqual(port, 0xafe0)
+    XCTAssertEqual(accessBytes, 1)
+
+    // A stated length with no usable address form refuses rather than
+    // composing a block nobody can read.
+    XCTAssertNil(
+      x64ComposeACPICPEBlocks(
+        gpe0LegacyPort: 0, gpe0Extended: nil,
+        gpe0MappedAddress: 0, gpe0ByteLength: 8,
+        gpe1LegacyPort: 0, gpe1Extended: nil,
+        gpe1MappedAddress: 0, gpe1ByteLength: 0,
+        gpe1Base: 0))
+  }
+
+  func testGPEStatusAndEnableByteAccessesUseExactHalfOffsets() throws {
+    let block = try XCTUnwrap(
+      X64ACPICPEBlock(access: .port(0xafe0, accessBytes: 1), byteLength: 16))
+    var reads: [UInt32] = []
+    var writes: [UInt32] = []
+    let read: (X64ACPILegacyControlAccess, UInt8) -> UInt8? = { access, offset in
+      guard case .port(let port, _) = access else { return nil }
+      reads.append(UInt32(port) << 8 | UInt32(offset))
+      return 0xa5
+    }
+    let write: (X64ACPILegacyControlAccess, UInt8, UInt8) -> Void = { access, offset, value in
+      guard case .port(let port, _) = access else { return }
+      writes.append(UInt32(port) << 16 | UInt32(offset) << 8 | UInt32(value))
+    }
+    XCTAssertEqual(x64ReadACPICPEStatusByte(block, byteIndex: 0, read: read), 0xa5)
+    XCTAssertEqual(x64ReadACPICPEStatusByte(block, byteIndex: 7, read: read), 0xa5)
+    XCTAssertNil(x64ReadACPICPEStatusByte(block, byteIndex: 8, read: read))
+    XCTAssertEqual(x64ReadACPICPEEnableByte(block, byteIndex: 0, read: read), 0xa5)
+    XCTAssertEqual(x64ReadACPICPEEnableByte(block, byteIndex: 7, read: read), 0xa5)
+    XCTAssertNil(x64ReadACPICPEEnableByte(block, byteIndex: 8, read: read))
+    XCTAssertEqual(
+      reads,
+      [
+        UInt32(0xafe0) << 8 | 0, UInt32(0xafe0) << 8 | 7,
+        UInt32(0xafe0) << 8 | 8, UInt32(0xafe0) << 8 | 15,
+      ])
+    x64WriteACPICPEEnableByte(block, byteIndex: 2, value: 0x10, write: write)
+    XCTAssertEqual(writes, [UInt32(0xafe0) << 16 | UInt32(10) << 8 | 0x10])
+
+    writes.removeAll()
+    XCTAssertEqual(x64ClearACPICPEStatusByte(block, byteIndex: 3, bits: 0x20, write: write), 0x20)
+    XCTAssertEqual(writes, [UInt32(0xafe0) << 16 | UInt32(3) << 8 | 0x20])
+    writes.removeAll()
+    XCTAssertEqual(x64ClearACPICPEStatusByte(block, byteIndex: 3, bits: 0, write: write), 0)
+    XCTAssertEqual(writes, [])
+    XCTAssertEqual(x64ClearACPICPEStatusByte(block, byteIndex: 8, bits: 1, write: write), 0)
+
+    XCTAssertEqual(x64ClearAllACPICPEStatus(block, write: write), 8)
+    XCTAssertEqual(writes.count, 8)
+    for index in 0..<8 {
+      XCTAssertEqual(writes[index], UInt32(0xafe0) << 16 | UInt32(index) << 8 | 0xff)
+    }
+  }
+
+  func testGPEStatusAndPendingArithmeticIsExact() {
+    XCTAssertEqual(x64ACPICPEStatusByteAfterWrite(current: 0xff, write: 0x01), 0xfe)
+    XCTAssertEqual(x64ACPICPEStatusByteAfterWrite(current: 0xff, write: 0x00), 0xff)
+    XCTAssertEqual(x64ACPICPEStatusByteAfterWrite(current: 0x07, write: 0x02), 0x05)
+    // A clear request for a bit that is not set changes nothing.
+    XCTAssertEqual(x64ACPICPEStatusByteAfterWrite(current: 0x05, write: 0x02), 0x05)
+    XCTAssertEqual(x64ACPICPEPendingMask(statusByte: 0xa5, enableByte: 0x0f), 0x05)
+    XCTAssertEqual(x64ACPICPEPendingMask(statusByte: 0xa5, enableByte: 0x00), 0x00)
+    XCTAssertEqual(x64ACPICPEEnableWrite(current: 0x01, mask: 0x10, armed: true), 0x11)
+    XCTAssertEqual(x64ACPICPEEnableWrite(current: 0x11, mask: 0x10, armed: false), 0x01)
+    XCTAssertEqual(x64ACPICPEEnableWrite(current: 0x01, mask: 0x10, armed: false), 0x01)
+    XCTAssertTrue(x64ACPICPEEventSignaled(statusByte: 0x10, enableByte: 0x10, mask: 0x10))
+    XCTAssertFalse(x64ACPICPEEventSignaled(statusByte: 0x10, enableByte: 0x01, mask: 0x10))
+    XCTAssertFalse(x64ACPICPEEventSignaled(statusByte: 0x01, enableByte: 0x10, mask: 0x10))
+  }
+
+  func testGPEProgramEventRevisesOneBitAndKeepsSiblings() throws {
+    let gpe0 = try XCTUnwrap(
+      X64ACPICPEBlock(access: .port(0xafe0, accessBytes: 1), byteLength: 16))
+    let gpe1 = try XCTUnwrap(
+      X64ACPICPEBlock(access: .port(0xafe8, accessBytes: 1), byteLength: 8))
+    let blocks = try XCTUnwrap(X64ACPICPEBlocks(gpe0: gpe0, gpe1: gpe1, gpe1Base: 0x40))
+    var enableMemory = [UInt8](repeating: 0, count: 64)
+    var writes: [UInt32] = []
+    let read: (X64ACPILegacyControlAccess, UInt8) -> UInt8? = { access, offset in
+      guard case .port(let port, _) = access else { return nil }
+      return enableMemory[Int(offset) + (port == 0xafe8 ? 32 : 0)]
+    }
+    let write: (X64ACPILegacyControlAccess, UInt8, UInt8) -> Void = { access, offset, value in
+      guard case .port(let port, _) = access else { return }
+      enableMemory[Int(offset) + (port == 0xafe8 ? 32 : 0)] = value
+      writes.append(UInt32(port) << 16 | UInt32(offset) << 8 | UInt32(value))
+    }
+    // Sibling events already armed in the same byte must survive. GPE1's
+    // enable byte zero lives at the half-length offset four of the block.
+    enableMemory[36] = 0x05
+    let location = try XCTUnwrap(blocks.location(gpe: 0x45))
+    XCTAssertEqual(location.block, .gpe1)
+    XCTAssertEqual(location.byteIndex, 0)
+    XCTAssertEqual(location.bit, 5)
+    XCTAssertTrue(x64ProgramACPICPEEvent(blocks, at: location, armed: true, read: read, write: write))
+    XCTAssertEqual(writes, [UInt32(0xafe8) << 16 | UInt32(4) << 8 | UInt32(0x25)])
+    writes.removeAll()
+    XCTAssertTrue(x64ProgramACPICPEEvent(blocks, at: location, armed: false, read: read, write: write))
+    XCTAssertEqual(writes, [UInt32(0xafe8) << 16 | UInt32(4) << 8 | UInt32(0x05)])
+    // A GPE0 event programs in its own block, not the sibling's.
+    writes.removeAll()
+    let zero = try XCTUnwrap(blocks.location(gpe: 9))
+    XCTAssertTrue(x64ProgramACPICPEEvent(blocks, at: zero, armed: true, read: read, write: write))
+    XCTAssertEqual(writes, [UInt32(0xafe0) << 16 | UInt32(9) << 8 | UInt32(0x02)])
+  }
+
+  func testPM1SleepWakeEnableRequestIsExactAboutTheDisableInversion() {
+    let all = x64ACPIPM1SleepWakeEnableRequest(
+      X64ACPIPM1SleepWakeArming(
+        rtcAlarm: true, powerButton: true, sleepButton: true, pciExpressWake: true))
+    XCTAssertEqual(
+      all,
+      x64acpiPM1RTCEnableBit | x64acpiPM1PowerButtonEnableBit | x64acpiPM1SleepButtonEnableBit)
+    // An unarmed PCI Express wake sets the disable bit rather than leaving
+    // propagation unmasked.
+    let masked = x64ACPIPM1SleepWakeEnableRequest(
+      X64ACPIPM1SleepWakeArming(
+        rtcAlarm: true, powerButton: false, sleepButton: false, pciExpressWake: false))
+    XCTAssertEqual(masked, x64acpiPM1RTCEnableBit | x64acpiPM1PCIExpressWakeDisableBit)
+    XCTAssertEqual(
+      x64ACPIPM1SleepWakeEnableRequest(
+        X64ACPIPM1SleepWakeArming(
+          rtcAlarm: false, powerButton: false, sleepButton: false, pciExpressWake: false)),
+      x64acpiPM1PCIExpressWakeDisableBit)
+    // The wake timer counter's enable is not a sleep-wake source.
+    XCTAssertEqual(all & x64acpiPM1TimerEnableBit, 0)
+    // The support mask still applies: a machine without fixed buttons or
+    // PCI Express wake never programs those bits.
+    XCTAssertEqual(
+      x64ACPIPM1EnableWrite(
+        requested: all, timer: false, global: false,
+        fixedPowerButton: false, fixedSleepButton: true,
+        rtcFixedStatus: true, pciExpressWake: false),
+      x64acpiPM1RTCEnableBit | x64acpiPM1SleepButtonEnableBit)
+  }
+
+  func testGPEProgramEventWithoutAReadWritesNothing() throws {
+    let gpe0 = try XCTUnwrap(
+      X64ACPICPEBlock(access: .port(0xafe0, accessBytes: 1), byteLength: 16))
+    let blocks = try XCTUnwrap(X64ACPICPEBlocks(gpe0: gpe0, gpe1: nil, gpe1Base: 0))
+    var writes = 0
+    let location = try XCTUnwrap(blocks.location(gpe: 3))
+    XCTAssertFalse(
+      x64ProgramACPICPEEvent(
+        blocks, at: location, armed: true,
+        read: { _, _ in nil },
+        write: { _, _, _ in writes += 1 }))
+    XCTAssertEqual(writes, 0)
+  }
 }

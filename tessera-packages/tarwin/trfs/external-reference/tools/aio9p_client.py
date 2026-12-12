@@ -83,12 +83,17 @@ async def create_in(client, number, name, perm, mode):
     return msgbody[:13], extract(msgbody, 13, 4)
 
 
-def fire(client, msg):
+async def fire(client, msg):
     # Issue one operation whose correct reply is empty, without awaiting
     # that reply. The task stays pending on the uncompensated upstream
     # receive defect documented above; the mutation is proved or disproved
-    # by the next non-empty reply on the same ordered stream.
-    return asyncio.ensure_future(client.message(msg))
+    # by the next non-empty reply on the same ordered stream. Scheduling the
+    # task is not enough: it writes its frame only when the event loop first
+    # runs it, so without this yield the proof operation behind it would
+    # reach the wire first and the sequence would test nothing.
+    task = asyncio.ensure_future(client.message(msg))
+    await asyncio.sleep(0)
+    return task
 
 
 def stat_records(data):
@@ -158,7 +163,7 @@ async def scenario(client):
     # it on the same ordered stream is the proof.
     truncating_tail = Py9P2000Stat(
         p9qid=b"\xff" * 13, p9length=len(sparse)).to_bytes(with_envelope=True)
-    fire(client, (c.TWSTAT, 4 + len(truncating_tail), (fid(2), truncating_tail)))
+    await fire(client, (c.TWSTAT, 4 + len(truncating_tail), (fid(2), truncating_tail)))
     assert (await read_fid(client, 2, 0, 64)) == sparse
 
     # Object operations require the open transaction: reading the walked but
@@ -259,7 +264,7 @@ async def scenario(client):
     assert len(qids) == 2, qids
     assert qids[0][0] & 0x80, qids[0].hex()
     assert not qids[1][0] & 0x80, qids[1].hex()
-    fire(client, (c.TREMOVE, 4, (fid(7),)))
+    await fire(client, (c.TREMOVE, 4, (fid(7),)))
 
     await p9_walk(client, fid(1), fid(8), (b"sub",))
     await open_fid(client, 8, OREAD)
@@ -274,10 +279,10 @@ async def scenario(client):
     written = await p9_write(client, fid(10), 0, b"12345678")
     assert written == 8, written
     truncating = Py9P2000Stat(p9qid=b"\xff" * 13, p9length=5).to_bytes(with_envelope=True)
-    fire(client, (c.TWSTAT, 4 + len(truncating), (fid(10), truncating)))
+    await fire(client, (c.TWSTAT, 4 + len(truncating), (fid(10), truncating)))
     assert (await read_fid(client, 10, 0, 64)) == b"12345"
     renaming = Py9P2000Stat(p9qid=b"\xff" * 13, p9name=b"gamma").to_bytes(with_envelope=True)
-    fire(client, (c.TWSTAT, 4 + len(renaming), (fid(10), renaming)))
+    await fire(client, (c.TWSTAT, 4 + len(renaming), (fid(10), renaming)))
     raised = None
     try:
         await p9_walk(client, fid(1), fid(11), (b"beta",))
@@ -286,7 +291,7 @@ async def scenario(client):
     assert raised is not None, "the old name survived a wstat rename"
     qids = await p9_walk(client, fid(1), fid(12), (b"gamma",))
     assert len(qids) == 1, qids
-    fire(client, (c.TREMOVE, 4, (fid(12),)))
+    await fire(client, (c.TREMOVE, 4, (fid(12),)))
 
     # The removal behind the fire is proved exactly like the directory one:
     # the same ordered stream now refuses the name.
@@ -307,7 +312,7 @@ async def scenario(client):
     # refused above. The empty reply is fired without awaiting it; the walk
     # refusal behind it on the same ordered stream is the proof.
     await p9_walk(client, fid(1), fid(18), (b"sub",))
-    fire(client, (c.TREMOVE, 4, (fid(18),)))
+    await fire(client, (c.TREMOVE, 4, (fid(18),)))
     raised = None
     try:
         await p9_walk(client, fid(1), fid(19), (b"sub",))
