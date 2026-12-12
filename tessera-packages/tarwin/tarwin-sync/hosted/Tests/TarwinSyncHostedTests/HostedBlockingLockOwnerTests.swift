@@ -751,7 +751,29 @@ final class HostedBlockingLockOwnerTests: XCTestCase {
     var writeUnbound = false
     if case .unbound = consume writeResult { writeUnbound = true }
 
-    XCTAssertTrue(mutexUnbound && readUnbound && writeUnbound && bodyRuns == 0)
+    let upgradeResult: HostedBlockingScopedRwTryUpgradeResult<Int> =
+      rw.withTryUpgradedWriteLockCurrentThreadBlocking(
+        context: 1, precedence: 1, machine: machine
+      ) {
+        bodyRuns += 1
+        return 0
+      }
+    var upgradeUnbound = false
+    if case .unbound = consume upgradeResult { upgradeUnbound = true }
+
+    let downgradeResult: HostedBlockingScopedRwTryDowngradeResult<Int> =
+      rw.withTryDowngradedReadLockCurrentThreadBlocking(
+        context: 1, precedence: 1, machine: machine
+      ) {
+        bodyRuns += 1
+        return 0
+      }
+    var downgradeUnbound = false
+    if case .unbound = consume downgradeResult { downgradeUnbound = true }
+
+    XCTAssertTrue(
+      mutexUnbound && readUnbound && writeUnbound && upgradeUnbound && downgradeUnbound
+        && bodyRuns == 0)
     XCTAssertEqual(
       fixture.mutex.lock(thread: 9, context: 9, precedence: 1, ownerRunning: false), .acquired)
     XCTAssertEqual(fixture.mutex.unlock(thread: 9), .unlocked)
@@ -859,6 +881,123 @@ final class HostedBlockingLockOwnerTests: XCTestCase {
     if case .contended = consume refused { contended = true }
     XCTAssertTrue(writeCompleted && contended && contendedRuns == 0)
     XCTAssertEqual(fixture.lock.unlockWrite(thread: 9), .unlocked)
+  }
+
+  /// Bound scoped nonblocking ownership transitions resolve their identity
+  /// from the host-thread binding. Upgrade contention releases only the
+  /// scope's intermediate read ownership, while a completed downgrade is
+  /// shared ownership inside the body rather than a hidden exclusive section.
+  func testRwScopedTryTransitionCurrentThreadFormsReleaseExactOwnership() throws {
+    let fixture = try XCTUnwrap(HostedRwLock(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    let upgraded: HostedBlockingScopedRwTryUpgradeResult<Int> =
+      fixture.withTryUpgradedWriteLockCurrentThreadBlocking(
+        context: 11, precedence: 4, machine: machine
+      ) {
+        XCTAssertEqual(
+          fixture.lock.tryWriteLock(thread: 9, context: 9, precedence: 1),
+          .contended)
+        return 81
+      }
+    var upgradeCompleted = false
+    if case .completed(let value) = consume upgraded { upgradeCompleted = value == 81 }
+
+    XCTAssertEqual(
+      fixture.lock.readLock(thread: 9, context: 9, precedence: 1),
+      .acquired)
+    var contentionRuns = 0
+    let refused: HostedBlockingScopedRwTryUpgradeResult<Int> =
+      fixture.withTryUpgradedWriteLockCurrentThreadBlocking(
+        context: 11, precedence: 4, machine: machine
+      ) {
+        contentionRuns += 1
+        return 0
+      }
+    var upgradeContended = false
+    if case .upgradeContended = consume refused { upgradeContended = true }
+    XCTAssertEqual(fixture.lock.unlockRead(thread: 9), .unlocked)
+
+    let downgraded: HostedBlockingScopedRwTryDowngradeResult<Int> =
+      fixture.withTryDowngradedReadLockCurrentThreadBlocking(
+        context: 11, precedence: 4, machine: machine
+      ) {
+        XCTAssertEqual(
+          fixture.lock.readLock(thread: 9, context: 9, precedence: 1),
+          .acquired)
+        XCTAssertEqual(fixture.lock.unlockRead(thread: 9), .unlocked)
+        return 82
+      }
+    var downgradeCompleted = false
+    if case .completed(let value) = consume downgraded { downgradeCompleted = value == 82 }
+
+    XCTAssertTrue(
+      upgradeCompleted && upgradeContended && contentionRuns == 0 && downgradeCompleted)
+    XCTAssertEqual(
+      fixture.lock.tryWriteLock(thread: 9, context: 9, precedence: 1), .acquired)
+    XCTAssertEqual(fixture.lock.unlockWrite(thread: 9), .unlocked)
+  }
+
+  /// Interrupt-safe bound transition scopes keep admission, conversion and
+  /// release as separate primitive mask intervals. Neither continuous scope
+  /// widens the architecture mask across its body.
+  func testRwScopedTryTransitionInterruptIntervalsRemainPrimitiveEdges() throws {
+    let fixture = try XCTUnwrap(HostedRwLock(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    let events = LockOwnerResultBox<[String]>()
+    events.store([])
+    var token: UInt64 = 0
+    func mask() -> UInt64 {
+      token += 1
+      var log = events.load() ?? []
+      log.append("mask:\(token)")
+      events.store(log)
+      return token
+    }
+    func restore(_ token: UInt64) {
+      var log = events.load() ?? []
+      log.append("restore:\(token)")
+      events.store(log)
+    }
+
+    let upgraded: HostedBlockingScopedRwTryUpgradeResult<Int> =
+      fixture.withTryUpgradedWriteLockCurrentThreadBlockingInterrupts(
+        context: 11, precedence: 4,
+        machine: machine, mask: mask, restore: restore
+      ) {
+        var log = events.load() ?? []
+        log.append("upgradeBody")
+        events.store(log)
+        return 3
+      }
+    var upgradeCompleted = false
+    if case .completed(let value) = consume upgraded { upgradeCompleted = value == 3 }
+
+    let downgraded: HostedBlockingScopedRwTryDowngradeResult<Int> =
+      fixture.withTryDowngradedReadLockCurrentThreadBlockingInterrupts(
+        context: 11, precedence: 4,
+        machine: machine, mask: mask, restore: restore
+      ) {
+        var log = events.load() ?? []
+        log.append("downgradeBody")
+        events.store(log)
+        return 4
+      }
+    var downgradeCompleted = false
+    if case .completed(let value) = consume downgraded { downgradeCompleted = value == 4 }
+
+    XCTAssertTrue(
+      upgradeCompleted && downgradeCompleted && events.load() == [
+        "mask:1", "restore:1", "mask:2", "restore:2", "upgradeBody",
+        "mask:3", "restore:3",
+        "mask:4", "restore:4", "mask:5", "restore:5", "downgradeBody",
+        "mask:6", "restore:6",
+      ])
   }
 
   /// Interrupt-safe hosted scoped try forms keep both mask intervals narrow:

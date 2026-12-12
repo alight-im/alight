@@ -47,7 +47,10 @@ import PackageDescription
 // without compensation publication,
 // including bound continuous conversion and downgrade scopes whose refused
 // transitions still release their intermediate ownership before the exact
-// evidence returns, plus bound scoped wait-queue observation sections whose
+// evidence returns, bound nonblocking continuous conversion and downgrade
+// scopes whose refused try upgrade releases the intermediate read ownership
+// and whose won ownership is released across normal or throwing return,
+// plus bound scoped wait-queue observation sections whose
 // consumer bodies run only after exact wake evidence and edge owner-side
 // snapshot consumption, bound scoped thread-park observation sections whose
 // consumer bodies run only after exactly-once token and owner-side edge

@@ -1260,6 +1260,25 @@ final class ConsolePort: DeviceHost, ConsoleHost, @unchecked Sendable {
     return bytes
   }
 
+  /// Emergency output is the same host console descriptor. Unlike a batch of
+  /// virtqueue output its one byte either reaches that descriptor or the
+  /// configuration write is refused; a closed reader must not be reported as
+  /// output the guest's emergency path produced.
+  func emergencyWrite(_ byte: UInt8) -> Bool {
+    var byte = byte
+    while true {
+      let result = write(output, &byte, 1)
+      if result == 1 { return true }
+      if result < 0, errno == EINTR { continue }
+      if result < 0, errno == EAGAIN {
+        var wait = pollfd(fd: output, events: Int16(POLLOUT), revents: 0)
+        poll(&wait, 1, -1)
+        continue
+      }
+      return false
+    }
+  }
+
   /// The guest's output is written whole: a console that dropped or
   /// reordered bytes under backpressure would be worse than one that waits.
   func transmit(_ bytes: [UInt8]) -> Bool {

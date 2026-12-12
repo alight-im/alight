@@ -864,3 +864,81 @@ extension EdgeOracleBenchmarks {
     XCTAssertEqual(accepted, iterations * 5)
   }
 }
+
+extension EdgeOracleBenchmarks {
+  func testFileMemoryMutableEdgeBenchmark() {
+    let iterations = 300_000
+    let transfer = FileMemoryMutableEvidence(requestedBytes: 256)
+    let serverAppend = FileMemoryMutableEvidence(
+      route: .serverVolume, requestedBytes: 256)
+    let info = FileInfoMutableEvidence()
+    var accepted = 0
+    reportOracleBest("fileMemoryMutableEdges", iterations: iterations) {
+      for index in 0..<iterations {
+        switch index % 4 {
+        case 0:
+          if assessFileMemoryWire(operation: .read, evidence: transfer).outcome
+            == .submitted(.transferred(256))
+          {
+            accepted += 1
+          }
+        case 1:
+          if assessFileMemoryWire(operation: .write, evidence: transfer).outcome
+            == .submitted(.transferred(256))
+          {
+            accepted += 1
+          }
+        case 2:
+          if assessFileMemoryWire(operation: .appendWrite, evidence: serverAppend).outcome
+            == .submitted(.transferred(256))
+          {
+            accepted += 1
+          }
+        default:
+          if assessFileInfoMutableWire(evidence: info).outcome == .written {
+            accepted += 1
+          }
+        }
+      }
+    }
+    XCTAssertEqual(accepted, iterations * 5)
+  }
+}
+
+extension EdgeOracleBenchmarks {
+  func testFileOpenMutableEdgeBenchmark() {
+    let iterations = 200_000
+    let immediate = FileOpenMutableEvidence(handleInstallation: .installed(31))
+    let truncating = FileOpenMutableEvidence(
+      truncate: .truncated, objectCreation: .createdAfterReclaim,
+      handleInstallation: .installed(32))
+    let server = FileOpenMutableEvidence(
+      route: .serverVolume, objectCreation: .createdAfterReclaim,
+      handleInstallation: .installed(33))
+    var accepted = 0
+    reportOracleBest("fileOpenMutableEdges", iterations: iterations) {
+      for index in 0..<iterations {
+        switch index % 3 {
+        case 0:
+          let plan = assessFileOpenMutableWire(mode: FileOpenModeWire.read, evidence: immediate)
+          if plan.outcome == .submitted(.opened(31)) && plan.constructionReferenceReleased {
+            accepted += 1
+          }
+        case 1:
+          let plan = assessFileOpenMutableWire(
+            mode: FileOpenModeWire.write | FileOpenModeWire.truncate, evidence: truncating)
+          if plan.outcome == .submitted(.opened(32)) && plan.truncationPublished {
+            accepted += 1
+          }
+        default:
+          let plan = assessFileOpenMutableWire(
+            mode: FileOpenModeWire.write | FileOpenModeWire.sync, evidence: server)
+          if plan.outcome == .submitted(.opened(33)) && plan.constructionReferenceReleased {
+            accepted += 1
+          }
+        }
+      }
+    }
+    XCTAssertEqual(accepted, iterations * 5)
+  }
+}

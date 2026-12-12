@@ -84,8 +84,14 @@ public struct HostMachineConfiguration {
   /// The vendor firmware-version evidence TPM2_Quote places in TPMS_ATTEST.
   public var tpmFirmwareVersion: UInt64 = 0
   /// Where the guest's console writes, and where it reads (nil: no input).
+  /// The columns and rows are the size its virtio console publishes when
+  /// the machine starts. A running machine's size changes through
+  /// `HostMachineControl.resizeConsole`, and that host input survives device
+  /// reset.
   public var consoleOutput: Int32 = 1
   public var consoleInput: Int32?
+  public var consoleColumns: UInt16 = 80
+  public var consoleRows: UInt16 = 25
   /// The embedder's hold on the running machine, if it wants one.
   public var control: HostMachineControl?
   /// Start from this snapshot instead of a boot image (§24.4). The
@@ -224,6 +230,7 @@ public final class HostMachineControl: Sendable {
     var balloon: MemoryBalloon?
     var addCpu: (() -> Bool)?
     var announceNetwork: (() -> Bool)?
+    var resizeConsole: ((UInt16, UInt16) -> Bool)?
     var dirtySample: DirtySample?
     var migrationCapture: MigrationCapture?
     var migrationStorage: HostMigrationStorageSet?
@@ -258,6 +265,7 @@ public final class HostMachineControl: Sendable {
   func attach(
     machine: TvmmNativeMachine, ram: GuestRam, lane: Lane, balloon: MemoryBalloon,
     addCpu: @escaping () -> Bool, announceNetwork: (() -> Bool)?,
+    resizeConsole: ((UInt16, UInt16) -> Bool)?,
     dirtySample: @escaping DirtySample, migrationCapture: @escaping MigrationCapture,
     migrationStorage: HostMigrationStorageSet,
     migrationPlan: @escaping () -> MigrationMachinePlan?, snapshot: @escaping Snapshot
@@ -265,7 +273,8 @@ public final class HostMachineControl: Sendable {
     attached.withLock {
       $0 = Attached(
         machine: machine, ram: ram, snapshot: snapshot, lane: lane, balloon: balloon,
-        addCpu: addCpu, announceNetwork: announceNetwork, dirtySample: dirtySample,
+        addCpu: addCpu, announceNetwork: announceNetwork, resizeConsole: resizeConsole,
+        dirtySample: dirtySample,
         migrationCapture: migrationCapture, migrationStorage: migrationStorage,
         migrationPlan: migrationPlan)
     }
@@ -303,6 +312,18 @@ public final class HostMachineControl: Sendable {
   @discardableResult public func requestNetworkAnnouncement() -> Bool {
     guard let announce = attached.withLock({ $0.announceNetwork }) else { return false }
     return announce()
+  }
+
+  /// Change the size the machine's virtio console publishes (§24.3). The
+  /// device configuration changes on the machine lane before its
+  /// configuration-change interrupt is raised for a ready driver. False
+  /// means no machine is running or interrupt injection failed; in the
+  /// second case the size has still changed. The dimensions are device
+  /// configuration values and are not otherwise interpreted here. Called
+  /// from a thread that runs none of the machine's vCPUs.
+  @discardableResult public func resizeConsole(columns: UInt16, rows: UInt16) -> Bool {
+    guard let resize = attached.withLock({ $0.resizeConsole }) else { return false }
+    return resize(columns, rows)
   }
 
   /// Ask the guest to give up `bytes` of its memory, a multiple of 4096
@@ -1053,7 +1074,10 @@ enum HostMachine {
 
     let console = ConsolePort(
       memory: ram, lane: lane, output: configuration.consoleOutput, deliver: deliver(slot: 1))
-    guard let consoleDevice = VirtioConsole(queueSize: queueSize, vectors: 3, host: console),
+    guard
+      let consoleDevice = VirtioConsole(
+        queueSize: queueSize, vectors: 3, host: console,
+        columns: configuration.consoleColumns, rows: configuration.consoleRows),
       bridge.install(consoleDevice.function, slot: 1)
     else { return .failure(.host) }
     console.device = consoleDevice
@@ -1886,9 +1910,12 @@ enum HostMachine {
             configuration: migrationCreationConfiguration)
         }
       }
+      let resizeConsole: (UInt16, UInt16) -> Bool = { columns, rows in
+        lane.serialized { console.device?.resize(columns: columns, rows: rows) ?? false }
+      }
       control.attach(
         machine: machine, ram: ram, lane: lane, balloon: balloon, addCpu: addCpu,
-        announceNetwork: announceNetwork, dirtySample: dirtySample,
+        announceNetwork: announceNetwork, resizeConsole: resizeConsole, dirtySample: dirtySample,
         migrationCapture: migrationCapture, migrationStorage: migrationStorage,
         migrationPlan: migrationPlan
       ) { identifier, parent, stopping, volume, cancellation in

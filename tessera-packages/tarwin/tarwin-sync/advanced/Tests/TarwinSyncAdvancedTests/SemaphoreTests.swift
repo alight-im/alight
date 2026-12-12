@@ -632,6 +632,102 @@ final class SemaphoreTests: XCTestCase {
     XCTAssertEqual(fixture.semaphore.queuedCount(), 0)
   }
 
+  /// A scoped nonblocking permit section consumes only an immediately free
+  /// permit, runs no body when none exists and republishes a won permit even
+  /// though admission never named a thread or parked.
+  func testScopedTryPermitCompletionAndUnavailableEvidence() throws {
+    let fixture = try XCTUnwrap(SemaphoreFixture(initial: 1, maximum: 2))
+    var machine = SemaphoreMachine()
+
+    let result: BlockingScopedSemaphoreTryPermitResult<Int> =
+      fixture.semaphore.withTryPermitBlocking(machine: &machine) {
+        XCTAssertEqual(fixture.semaphore.permitCount(), 0)
+        return 21
+      }
+    guard case .completed(let value) = consume result else {
+      return XCTFail("uncontended scoped try permit acquisition did not complete")
+    }
+    XCTAssertEqual(value, 21)
+    XCTAssertTrue(machine.waitParks.isEmpty)
+    XCTAssertTrue(machine.wakes.isEmpty)
+    XCTAssertEqual(fixture.semaphore.permitCount(), 1)
+
+    XCTAssertEqual(fixture.semaphore.tryWait(), true)
+    var bodyRuns = 0
+    let unavailable: BlockingScopedSemaphoreTryPermitResult<Int> =
+      fixture.semaphore.withTryPermitBlocking(machine: &machine) {
+        bodyRuns += 1
+        return 0
+      }
+    guard case .unavailable = consume unavailable else {
+      return XCTFail("empty scoped try permit acquisition was not exact refusal")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertEqual(fixture.semaphore.permitCount(), 0)
+    XCTAssertEqual(fixture.semaphore.queuedCount(), 0)
+  }
+
+  /// The deferred release of a throwing try scope is real semaphore
+  /// publication: a waiter that queued behind the held permit receives the
+  /// direct FIFO grant through the scheduler machine before the error escapes.
+  func testScopedTryPermitThrowingBodyPublishesQueuedGrant() throws {
+    let fixture = try XCTUnwrap(SemaphoreFixture(initial: 1, maximum: 2))
+    var machine = SemaphoreMachine()
+
+    do {
+      let result: BlockingScopedSemaphoreTryPermitResult<Int> =
+        try fixture.semaphore.withTryPermitBlocking(machine: &machine) { () -> Int in
+          guard case .queued = fixture.semaphore.wait(thread: 2, context: 202) else {
+            return -1
+          }
+          throw ScopedPermitFailure()
+        }
+      _ = consume result
+      XCTFail("throwing scoped try permit body returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedPermitFailure)
+    }
+
+    XCTAssertEqual(machine.wakes.count, 1)
+    XCTAssertEqual(machine.wakes[0].thread, 2)
+    XCTAssertEqual(machine.wakes[0].context, 202)
+    XCTAssertEqual(fixture.semaphore.queuedCount(), 0)
+    XCTAssertEqual(fixture.semaphore.permitCount(), 0)
+  }
+
+  /// Interrupt-safe try scoping masks exactly the empty/free count test and
+  /// the deferred publication gate. The body is outside both intervals and
+  /// no parking edge exists.
+  func testScopedTryPermitInterruptFormMasksPrimitiveEdgesOnly() throws {
+    let fixture = try XCTUnwrap(SemaphoreFixture(initial: 1, maximum: 2))
+    var machine = SemaphoreMachine()
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 71
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    let result: BlockingScopedSemaphoreTryPermitResult<Int> =
+      fixture.semaphore.withTryPermitBlockingInterrupts(
+        machine: &machine, mask: mask, restore: restore
+      ) {
+        XCTAssertEqual(events, ["mask", "restore:71"])
+        return 8
+      }
+    guard case .completed(let value) = consume result else {
+      return XCTFail("interrupt-safe scoped try permit acquisition did not complete")
+    }
+    XCTAssertEqual(value, 8)
+    XCTAssertEqual(events, [
+      "mask", "restore:71",
+      "mask", "restore:71",
+    ])
+    XCTAssertEqual(fixture.semaphore.permitCount(), 1)
+  }
+
   /// Scoped permit consumption is the semaphore's producer/consumer shape:
   /// exact acquisition runs the body once and is not republished. A throwing
   /// consumer cannot inflate the producer's count with compensation.

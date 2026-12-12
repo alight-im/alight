@@ -38,8 +38,14 @@ public struct TarwinGuestConfiguration: Sendable {
   public var tpmPlatformAuthorization: [UInt8] = []
   /// The vendor firmware-version evidence TPM2_Quote places in TPMS_ATTEST.
   public var tpmFirmwareVersion: UInt64 = 0
+  /// Where the guest's console writes, and where it reads (nil: no input).
+  /// The dimensions are the virtio console's initial size; a running
+  /// machine changes them through its control object, and that host input
+  /// survives device reset.
   public var consoleOutput: Int32 = 1
   public var consoleInput: Int32?
+  public var consoleColumns: UInt16 = 80
+  public var consoleRows: UInt16 = 25
   public var control: HostMachineControl?
   /// Start from this snapshot of a machine of the same configuration
   /// instead of entering the kernel (§24.4).
@@ -103,6 +109,8 @@ public enum TarwinGuest {
     machine.tpmFirmwareVersion = configuration.tpmFirmwareVersion
     machine.consoleOutput = configuration.consoleOutput
     machine.consoleInput = configuration.consoleInput
+    machine.consoleColumns = configuration.consoleColumns
+    machine.consoleRows = configuration.consoleRows
     machine.control = configuration.control
     machine.restore = configuration.restore
     return HostMachine.run(machine, gate: gate) { parts in

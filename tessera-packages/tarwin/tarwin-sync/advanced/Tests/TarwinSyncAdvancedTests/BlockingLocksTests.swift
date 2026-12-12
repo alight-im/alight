@@ -1159,6 +1159,280 @@ final class BlockingLocksTests: XCTestCase {
       ])
   }
 
+  /// A scoped nonblocking upgrade performs no queue or park: immediate
+  /// single-reader conversion runs the body as writer and releases that exact
+  /// ownership, while peer shared ownership makes the conversion exact
+  /// contention evidence after the scope has released only its intermediate
+  /// read ownership.
+  func testScopedTryUpgradeCompletionAndConversionContention() throws {
+    let fixture = try XCTUnwrap(RwFixture())
+    var machine = BlockingMachine()
+
+    let result: BlockingScopedRwTryUpgradeResult<Int> =
+      fixture.lock.withTryUpgradedWriteLockBlocking(
+        thread: 1, context: 101, precedence: 4, machine: &machine
+      ) {
+        XCTAssertEqual(
+          fixture.lock.tryWriteLock(thread: 9, context: 9, precedence: 1),
+          .contended)
+        return 31
+      }
+    var completed = false
+    if case .completed(let value) = consume result { completed = value == 31 }
+    XCTAssertTrue(completed && machine.rwParks.isEmpty)
+    XCTAssertEqual(
+      fixture.lock.tryWriteLock(thread: 2, context: 202, precedence: 5),
+      .acquired)
+    XCTAssertEqual(fixture.lock.unlockWrite(thread: 2), .unlocked)
+
+    XCTAssertEqual(
+      fixture.lock.readLock(thread: 2, context: 202, precedence: 5),
+      .acquired)
+    var bodyRuns = 0
+    let refused: BlockingScopedRwTryUpgradeResult<Int> =
+      fixture.lock.withTryUpgradedWriteLockBlocking(
+        thread: 1, context: 101, precedence: 4, machine: &machine
+      ) {
+        bodyRuns += 1
+        return 0
+      }
+    var upgradeContended = false
+    if case .upgradeContended = consume refused { upgradeContended = true }
+    XCTAssertTrue(upgradeContended && bodyRuns == 0 && machine.rwParks.isEmpty)
+    // The scope's intermediate reader is gone even though the peer reader
+    // remains active: no hidden read ownership is left behind by refusal.
+    XCTAssertEqual(fixture.lock.unlockRead(thread: 2), .unlocked)
+    XCTAssertEqual(
+      fixture.lock.tryWriteLock(thread: 3, context: 303, precedence: 5),
+      .acquired)
+    XCTAssertEqual(fixture.lock.unlockWrite(thread: 3), .unlocked)
+  }
+
+  /// Nonblocking transition scopes preserve admission evidence exactly:
+  /// shared-owner storage exhaustion and zero-thread input are distinct
+  /// refusal cases, run no body and leave every active owner untouched.
+  func testScopedTryTransitionAdmissionRefusalEvidence() throws {
+    let fixture = try XCTUnwrap(RwFixture(capacity: 2))
+    var machine = BlockingMachine()
+
+    XCTAssertEqual(
+      fixture.lock.readLock(thread: 8, context: 808, precedence: 3),
+      .acquired)
+    XCTAssertEqual(
+      fixture.lock.readLock(thread: 9, context: 909, precedence: 3),
+      .acquired)
+    var fullRuns = 0
+    let full: BlockingScopedRwTryUpgradeResult<Int> =
+      fixture.lock.withTryUpgradedWriteLockBlocking(
+        thread: 1, context: 101, precedence: 4, machine: &machine
+      ) {
+        fullRuns += 1
+        return 0
+      }
+    var readFull = false
+    if case .readFull = consume full { readFull = true }
+    XCTAssertTrue(readFull && fullRuns == 0)
+    XCTAssertEqual(fixture.lock.unlockRead(thread: 8), .unlocked)
+    XCTAssertEqual(fixture.lock.unlockRead(thread: 9), .unlocked)
+
+    var invalidRuns = 0
+    let invalidUpgrade: BlockingScopedRwTryUpgradeResult<Int> =
+      fixture.lock.withTryUpgradedWriteLockBlocking(
+        thread: 0, context: 101, precedence: 4, machine: &machine
+      ) {
+        invalidRuns += 1
+        return 0
+      }
+    var upgradeInvalid = false
+    if case .invalid = consume invalidUpgrade { upgradeInvalid = true }
+
+    let invalidDowngrade: BlockingScopedRwTryDowngradeResult<Int> =
+      fixture.lock.withTryDowngradedReadLockBlocking(
+        thread: 0, context: 101, precedence: 4, machine: &machine
+      ) {
+        invalidRuns += 1
+        return 0
+      }
+    var downgradeInvalid = false
+    if case .invalid = consume invalidDowngrade { downgradeInvalid = true }
+
+    XCTAssertTrue(upgradeInvalid && downgradeInvalid && invalidRuns == 0)
+    XCTAssertTrue(machine.rwParks.isEmpty)
+    XCTAssertEqual(
+      fixture.lock.tryWriteLock(thread: 2, context: 202, precedence: 5),
+      .acquired)
+    XCTAssertEqual(fixture.lock.unlockWrite(thread: 2), .unlocked)
+  }
+
+  /// A throwing nonblocking upgrade scope still performs the deferred
+  /// exclusive release. A writer queued inside the body receives exactly-once
+  /// handoff evidence before the error escapes.
+  func testScopedTryUpgradeThrowingBodyPublishesWriterHandoff() throws {
+    let fixture = try XCTUnwrap(RwFixture())
+    var machine = BlockingMachine()
+    var queuedTicket: RwTicket?
+
+    do {
+      let result: BlockingScopedRwTryUpgradeResult<Int> =
+        try fixture.lock.withTryUpgradedWriteLockBlocking(
+          thread: 1, context: 101, precedence: 4, machine: &machine
+        ) { () -> Int in
+          guard case .queued(let ticket) = fixture.lock.writeLock(
+            thread: 2, context: 202, precedence: 8)
+          else { return -1 }
+          queuedTicket = ticket
+          throw BlockingScopedFailure()
+        }
+      _ = consume result
+      XCTFail("throwing scoped try upgrade body returned normally")
+    } catch {
+      XCTAssertTrue(error is BlockingScopedFailure)
+    }
+
+    XCTAssertEqual(machine.rwWakes.count, 1)
+    XCTAssertEqual(machine.rwWakes.first?.ticket, queuedTicket)
+    XCTAssertEqual(machine.rwWakes.first?.thread, 2)
+    XCTAssertEqual(fixture.lock.unlockWrite(thread: 2), .unlocked)
+  }
+
+  /// Interrupt-safe nonblocking upgrade scoping has three narrow primitive
+  /// intervals — shared try admission, conversion and deferred release — and
+  /// leaves the body outside every architecture mask.
+  func testScopedTryUpgradeInterruptFormMasksPrimitiveEdgesOnly() throws {
+    let fixture = try XCTUnwrap(RwFixture())
+    var machine = BlockingMachine()
+    let events = EventLog()
+    var token: UInt64 = 0
+    let mask: () -> UInt64 = {
+      token += 1
+      events.append("mask:\(token)")
+      return token
+    }
+    let restore: (UInt64) -> Void = { events.append("restore:\($0)") }
+
+    let result: BlockingScopedRwTryUpgradeResult<Int> =
+      fixture.lock.withTryUpgradedWriteLockBlockingInterrupts(
+        thread: 1, context: 101, precedence: 4,
+        machine: &machine, mask: mask, restore: restore
+      ) {
+        events.append("body")
+        return 6
+      }
+    var completed = false
+    if case .completed(let value) = consume result { completed = value == 6 }
+    XCTAssertTrue(
+      completed && events.values == [
+        "mask:1", "restore:1", "mask:2", "restore:2", "body",
+        "mask:3", "restore:3",
+      ])
+  }
+
+  /// A scoped nonblocking downgrade observes shared ownership inside its
+  /// body, while active ownership makes the initial exclusive try exact
+  /// contention evidence that runs no body. Completion retires the downgraded
+  /// reader ownership rather than the original writer edge.
+  func testScopedTryDowngradeCompletionAndContention() throws {
+    let fixture = try XCTUnwrap(RwFixture())
+    var machine = BlockingMachine()
+
+    let result: BlockingScopedRwTryDowngradeResult<Int> =
+      fixture.lock.withTryDowngradedReadLockBlocking(
+        thread: 1, context: 101, precedence: 4, machine: &machine
+      ) {
+        XCTAssertEqual(
+          fixture.lock.readLock(thread: 9, context: 9, precedence: 1),
+          .acquired)
+        XCTAssertEqual(fixture.lock.unlockRead(thread: 9), .unlocked)
+        return 41
+      }
+    var completed = false
+    if case .completed(let value) = consume result { completed = value == 41 }
+    XCTAssertTrue(completed && machine.rwParks.isEmpty)
+    XCTAssertEqual(
+      fixture.lock.tryWriteLock(thread: 2, context: 202, precedence: 5),
+      .acquired)
+    XCTAssertEqual(fixture.lock.unlockWrite(thread: 2), .unlocked)
+
+    XCTAssertEqual(
+      fixture.lock.writeLock(thread: 2, context: 202, precedence: 5),
+      .acquired)
+    var bodyRuns = 0
+    let refused: BlockingScopedRwTryDowngradeResult<Int> =
+      fixture.lock.withTryDowngradedReadLockBlocking(
+        thread: 1, context: 101, precedence: 4, machine: &machine
+      ) {
+        bodyRuns += 1
+        return 0
+      }
+    var contended = false
+    if case .contended = consume refused { contended = true }
+    XCTAssertTrue(contended && bodyRuns == 0 && machine.rwParks.isEmpty)
+    XCTAssertEqual(fixture.lock.unlockWrite(thread: 2), .unlocked)
+  }
+
+  /// A throwing nonblocking downgrade scope still retires the shared
+  /// ownership produced by its continuous conversion. A writer queued behind
+  /// the body receives the exact handoff edge before the error escapes.
+  func testScopedTryDowngradeThrowingBodyPublishesWriterHandoff() throws {
+    let fixture = try XCTUnwrap(RwFixture())
+    var machine = BlockingMachine()
+    var queuedTicket: RwTicket?
+
+    do {
+      let result: BlockingScopedRwTryDowngradeResult<Int> =
+        try fixture.lock.withTryDowngradedReadLockBlocking(
+          thread: 1, context: 101, precedence: 4, machine: &machine
+        ) { () -> Int in
+          guard case .queued(let ticket) = fixture.lock.writeLock(
+            thread: 2, context: 202, precedence: 8)
+          else { return -1 }
+          queuedTicket = ticket
+          throw BlockingScopedFailure()
+        }
+      _ = consume result
+      XCTFail("throwing scoped try downgrade body returned normally")
+    } catch {
+      XCTAssertTrue(error is BlockingScopedFailure)
+    }
+
+    XCTAssertEqual(machine.rwWakes.count, 1)
+    XCTAssertEqual(machine.rwWakes.first?.ticket, queuedTicket)
+    XCTAssertEqual(machine.rwWakes.first?.thread, 2)
+    XCTAssertEqual(fixture.lock.unlockWrite(thread: 2), .unlocked)
+  }
+
+  /// Interrupt-safe nonblocking downgrading masks exclusive admission, the
+  /// atomic conversion edge and the deferred shared release as independent
+  /// primitive intervals. The body remains outside every mask.
+  func testScopedTryDowngradeInterruptFormMasksPrimitiveEdgesOnly() throws {
+    let fixture = try XCTUnwrap(RwFixture())
+    var machine = BlockingMachine()
+    let events = EventLog()
+    var token: UInt64 = 0
+    let mask: () -> UInt64 = {
+      token += 1
+      events.append("mask:\(token)")
+      return token
+    }
+    let restore: (UInt64) -> Void = { events.append("restore:\($0)") }
+
+    let result: BlockingScopedRwTryDowngradeResult<Int> =
+      fixture.lock.withTryDowngradedReadLockBlockingInterrupts(
+        thread: 1, context: 101, precedence: 4,
+        machine: &machine, mask: mask, restore: restore
+      ) {
+        events.append("body")
+        return 5
+      }
+    var completed = false
+    if case .completed(let value) = consume result { completed = value == 5 }
+    XCTAssertTrue(
+      completed && events.values == [
+        "mask:1", "restore:1", "mask:2", "restore:2", "body",
+        "mask:3", "restore:3",
+      ])
+  }
+
   /// A scoped upgrade whose conversion wins immediately runs the body as
   /// writer exactly once and releases that exclusive ownership before the
   /// value returns, including across a throwing body: a later exclusive

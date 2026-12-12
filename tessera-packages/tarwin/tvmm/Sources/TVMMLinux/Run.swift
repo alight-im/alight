@@ -58,6 +58,15 @@ public func runLinuxGuest(_ spec: RunSpec) throws -> Int32 {
     input = devices
   }
   let control = HostMachineControl()
+  // When tvmm itself owns a terminal, the virtio console follows that
+  // terminal rather than publishing a fixed size. The service owns SIGWINCH
+  // like the other signal services own theirs; the initial size is read
+  // again in each guest configuration immediately before the machine starts.
+  var consoleSizes: ConsoleSizeService?
+  if terminalConsoleSize(STDOUT_FILENO) != nil {
+    consoleSizes = ConsoleSizeService(control: control, descriptor: STDOUT_FILENO)
+    if consoleSizes == nil { note("the console will not follow terminal resizes") }
+  }
   var processors: ProcessorService?
   if let limit = spec.maximumVcpus, limit > spec.vcpus {
     guard let service = ProcessorService(control: control, note: note) else {
@@ -91,6 +100,10 @@ public func runLinuxGuest(_ spec: RunSpec) throws -> Int32 {
     configuration.input = input
     configuration.network = network
     configuration.sockets = sockets
+    if let size = terminalConsoleSize(STDOUT_FILENO) {
+      configuration.consoleColumns = size.columns
+      configuration.consoleRows = size.rows
+    }
     configuration.consoleInput = 0
     configuration.control = control
     configuration.restore = restore
@@ -101,6 +114,7 @@ public func runLinuxGuest(_ spec: RunSpec) throws -> Int32 {
       folders: folders, input: input,
       control: control, restore: restore)
   }
+  _ = consoleSizes
   _ = processors
   switch result {
   case .success(.shutdown), .success(.reset), .success(.stopped):
@@ -111,6 +125,52 @@ public func runLinuxGuest(_ spec: RunSpec) throws -> Int32 {
   case .failure(let error):
     note("instance \(spec.instance) did not start: \(error)")
     return 1
+  }
+}
+
+/// TIOCGWINSZ on x86-64 Linux answers four little-endian unsigned shorts:
+/// rows, columns and then pixel dimensions tvmm does not use. The bytes are
+/// decoded explicitly rather than through a Swift struct whose layout is not
+/// an ABI promise.
+private func terminalConsoleSize(_ descriptor: Int32) -> (columns: UInt16, rows: UInt16)? {
+  var bytes = [UInt8](repeating: 0, count: 8)
+  let answered = bytes.withUnsafeMutableBytes { raw in
+    raw.baseAddress.map { ioctl(descriptor, UInt(0x5413), $0) == 0 } ?? false
+  }
+  let rows = UInt16(bytes[0]) | (UInt16(bytes[1]) << 8)
+  let columns = UInt16(bytes[2]) | (UInt16(bytes[3]) << 8)
+  guard answered, columns != 0, rows != 0 else { return nil }
+  return (columns: columns, rows: rows)
+}
+
+/// Terminal resizes as virtio-console configuration changes. SIGWINCH is
+/// blocked in the calling thread, and so in every thread made after this
+/// service, before the machine exists; only this thread receives it.
+private final class ConsoleSizeService: @unchecked Sendable {
+  private var waiter: HostThread?
+
+  init?(control: HostMachineControl, descriptor: Int32) {
+    var signals = sigset_t()
+    sigemptyset(&signals)
+    sigaddset(&signals, SIGWINCH)
+    guard pthread_sigmask(SIG_BLOCK, &signals, nil) == 0 else { return nil }
+    waiter = HostThread {
+      func publish() {
+        if let size = terminalConsoleSize(descriptor) {
+          _ = control.resizeConsole(columns: size.columns, rows: size.rows)
+        }
+      }
+      publish()
+      var signals = sigset_t()
+      sigemptyset(&signals)
+      sigaddset(&signals, SIGWINCH)
+      while true {
+        var received: Int32 = 0
+        guard sigwait(&signals, &received) == 0 else { continue }
+        publish()
+      }
+    }
+    guard waiter != nil else { return nil }
   }
 }
 
@@ -233,6 +293,10 @@ private func runLinux(
   configuration.input = input
   configuration.network = network
   configuration.sockets = sockets
+  if let size = terminalConsoleSize(STDOUT_FILENO) {
+    configuration.consoleColumns = size.columns
+    configuration.consoleRows = size.rows
+  }
   configuration.consoleInput = 0
   configuration.control = control
   configuration.restore = restore

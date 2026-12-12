@@ -22,7 +22,9 @@ import PackageDescription
 // serialized-batch publication/consumption sections whose exact transfer
 // edges surround throwing bodies correctly, scoped
 // semaphore permit publication sections whose exact capacity-validated
-// batches surround throwing bodies correctly, scoped semaphore permit
+// batches surround throwing bodies correctly, scoped nonblocking semaphore
+// permit sections whose exact empty-count refusal runs no body and whose won
+// permit is republished across normal or throwing return, scoped semaphore permit
 // acquisition and work-group activity sections — including exact
 // all-or-nothing activity batches — that republish or complete their exact
 // counted units across normal or throwing return, scoped semaphore
@@ -37,7 +39,10 @@ import PackageDescription
 // release still forwards queued handoff across normal or throwing return,
 // continuous ownership-transition sections whose hidden read-to-write
 // conversion or write-to-read downgrade still retires every intermediate
-// ownership across exact refusal evidence, exact scheduler-boundary
+// ownership across exact refusal evidence, scoped nonblocking continuous
+// ownership-transition sections whose refused upgrade still releases the
+// intermediate read ownership and whose won conversion or downgrade is
+// released across normal or throwing return, exact scheduler-boundary
 // thread-park and address-wait composition including scoped unpark
 // publication sections whose terminating work still notifies the owner
 // across normal or throwing return, scoped thread-park observation sections

@@ -734,6 +734,36 @@ final class AdvancedPerformanceTests: XCTestCase {
     XCTAssertEqual(fixture.semaphore.queuedCount(), 0)
   }
 
+  /// An uncontended scoped try permit section is the same two fixed gates as
+  /// blocking scoped publication with neither admission identity nor a park
+  /// edge: one empty/free count test and one deferred publication. The loop
+  /// pins that composition to constant-time count work with no scheduler
+  /// traffic while nobody queues behind the held permit.
+  func testScopedTryPermitUncontendedTurnoverBenchmark() throws {
+    let fixture = try XCTUnwrap(
+      SemaphoreFixture(capacity: 8, initialPermits: 1, maximumPermits: 1))
+    var machine = SilentWaitMachine()
+    var sections = 0
+    var failed = false
+    measure {
+      for _ in 0..<1024 {
+        let section: BlockingScopedSemaphoreTryPermitResult<Void> =
+          fixture.semaphore.withTryPermitBlocking(machine: &machine) {}
+        guard case .completed = consume section else {
+          failed = true
+          continue
+        }
+        sections &+= 1
+      }
+    }
+    XCTAssertFalse(failed)
+    XCTAssertGreaterThan(sections, 0)
+    XCTAssertEqual(machine.parks, 0)
+    XCTAssertEqual(machine.wakes, 0)
+    XCTAssertEqual(fixture.semaphore.permitCount(), 1)
+    XCTAssertEqual(fixture.semaphore.queuedCount(), 0)
+  }
+
   /// An uncontended scoped work-group section is one batch-validated
   /// admission and one completion that drains an otherwise idle group: two
   /// constant-time gate round trips whose zero transition publishes no wake
@@ -865,4 +895,66 @@ final class AdvancedPerformanceTests: XCTestCase {
       lock.tryWriteLock(thread: 9, context: 9, precedence: 1), .acquired)
     XCTAssertEqual(lock.unlockWrite(thread: 9), .unlocked)
   }
+
+
+  /// Uncontended scoped nonblocking ownership transitions are fixed gate
+  /// round trips: shared try admission plus immediate conversion and write
+  /// release for an upgrade, or exclusive try admission plus conversion and
+  /// shared release for a downgrade. Neither rotation queues, parks, scans
+  /// waiter capacity or publishes a wake on an idle lock.
+  func testScopedTryRwTransitionUncontendedTurnoverBenchmark() {
+    let capacity = 64
+    let state = UnsafeMutablePointer<RwLockState>.allocate(capacity: 1)
+    let readers = UnsafeMutableBufferPointer<RwReader>.allocate(capacity: 8)
+    let waiters = UnsafeMutableBufferPointer<RwWaiter>.allocate(capacity: capacity)
+    state.initialize(to: RwLockState())
+    readers.initialize(repeating: RwReader())
+    waiters.initialize(repeating: RwWaiter())
+    defer {
+      state.deinitialize(count: 1)
+      state.deallocate()
+      readers.deinitialize()
+      readers.deallocate()
+      waiters.deinitialize()
+      waiters.deallocate()
+    }
+    guard var lock = KernelRwLock(state: state, readers: readers, waiters: waiters) else {
+      return XCTFail("rwlock setup")
+    }
+
+    var machine = TimeoutMachine()
+    var sections = 0
+    var failed = false
+    withUnsafeMutablePointer(to: &lock) { lockPointer in
+      measure {
+        for round in 0..<256 {
+          let context = UInt64(round + 1)
+          let upgrade: BlockingScopedRwTryUpgradeResult<Void> =
+            lockPointer.pointee.withTryUpgradedWriteLockBlocking(
+              thread: 1, context: context, precedence: 4, machine: &machine
+            ) {}
+          guard case .completed = consume upgrade else {
+            failed = true
+            continue
+          }
+          let downgrade: BlockingScopedRwTryDowngradeResult<Void> =
+            lockPointer.pointee.withTryDowngradedReadLockBlocking(
+              thread: 1, context: context, precedence: 4, machine: &machine
+            ) {}
+          guard case .completed = consume downgrade else {
+            failed = true
+            continue
+          }
+          sections &+= 2
+        }
+      }
+    }
+    XCTAssertFalse(failed)
+    XCTAssertGreaterThan(sections, 0)
+    XCTAssertEqual(machine.rwWakes, 0)
+    XCTAssertEqual(
+      lock.tryWriteLock(thread: 9, context: 9, precedence: 1), .acquired)
+    XCTAssertEqual(lock.unlockWrite(thread: 9), .unlocked)
+  }
+
 }

@@ -108,6 +108,19 @@ public enum BlockingScopedSemaphoreWaitResult<R: ~Copyable>: ~Copyable {
   case invalid
 }
 
+/// Result of a scoped nonblocking semaphore-permit critical section.
+/// `.completed` means one immediately available permit was consumed by the
+/// try edge, the body ran exactly once while holding it and exactly one
+/// permit was published back through the scheduler-forwarding adapter before
+/// the result returned, including when the body threw. `.unavailable` means
+/// no free permit existed; the scope ran no body, queued nothing and mutated
+/// no counting or waiter state. Timeout, cancellation, fixed waiter storage
+/// and thread identity are not outcomes because this admission never waits.
+public enum BlockingScopedSemaphoreTryPermitResult<R: ~Copyable>: ~Copyable {
+  case completed(R)
+  case unavailable
+}
+
 /// Result of a scoped semaphore permit publication section. The body is the
 /// work whose completion publishes `count` permits; it runs exactly once for
 /// every nonzero count. On normal return the body result is paired with the
@@ -155,6 +168,38 @@ public enum BlockingScopedUpgradeResult<R: ~Copyable>: ~Copyable {
   case upgradeTimeout
   case upgradeCancelled
   case upgradeFull
+  case upgradeContended
+}
+
+/// Result of a scoped nonblocking continuous write-to-read ownership
+/// transition. `.completed` means exclusive try admission won, continuous
+/// ownership was atomically downgraded before the body, the body ran once as
+/// reader and exactly that shared ownership was released before return.
+/// `.contended` and `.invalid` are the exact exclusive try-admission evidence
+/// and run no body. There is no `.full` case because exclusive admission
+/// consumes no fixed shared-owner or waiter storage.
+public enum BlockingScopedRwTryDowngradeResult<R: ~Copyable>: ~Copyable {
+  case completed(R)
+  case contended
+  case invalid
+}
+
+/// Result of a scoped nonblocking read-to-write ownership-transition
+/// critical section. `.completed` means shared try admission won, the
+/// continuous conversion to exclusive ownership won because this thread was
+/// the sole active reader, the body ran exactly once as writer and the write
+/// ownership was released before the result returned, including when the body
+/// threw. `.readContended`, `.readFull` and `.invalid` are the exact shared
+/// try-admission evidence and mean no ownership ever existed. `.upgradeContended`
+/// means the shared try edge won but the nonblocking conversion found another
+/// active reader or a competing conversion; the scope released that intermediate
+/// read ownership before returning and ran no body. No timeout, cancellation or
+/// waiter-storage case exists because neither admission nor conversion queues.
+public enum BlockingScopedRwTryUpgradeResult<R: ~Copyable>: ~Copyable {
+  case completed(R)
+  case readContended
+  case readFull
+  case invalid
   case upgradeContended
 }
 
@@ -1780,6 +1825,220 @@ extension KernelRwLock {
     case .invalid:
       return .invalid
     }
+  }
+
+  /// Run `body` as writer inside one continuous nonblocking ownership scope
+  /// that begins as a shared try acquisition and converts to exclusive
+  /// ownership before the body starts. Neither edge spins, queues or parks.
+  /// Shared-admission refusal is exact try evidence and leaves no ownership.
+  /// Conversion contention means the intermediate read ownership was won but
+  /// this thread was not the sole active reader (or a conversion was already
+  /// queued); the scope releases exactly that ownership through the
+  /// scheduler-forwarding adapter before `.upgradeContended` returns and runs
+  /// no body. A successful conversion holds continuous ownership, so the
+  /// deferred exclusive release still runs across normal or throwing return
+  /// and forwards every same-edge handoff or reader grant to the machine.
+  @_semantics("tarwin.context.any")
+  public borrowing func withTryUpgradedWriteLockBlocking<M: RwLockBlockingMachine, R: ~Copyable>(
+    thread: UInt64,
+    context: UInt64,
+    precedence: UInt32,
+    pause: () -> Void = {},
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedRwTryUpgradeResult<R> {
+    switch tryReadLock(
+      pause: pause, thread: thread, context: context, precedence: precedence)
+    {
+    case .acquired:
+      break
+    case .contended:
+      return .readContended
+    case .full:
+      return .readFull
+    case .invalid:
+      return .invalid
+    }
+
+    switch tryUpgradeRead(
+      pause: pause,
+      thread: thread,
+      publishInheritance: { state in machine.publishRwInheritance(state) })
+    {
+    case .upgraded:
+      defer {
+        switch unlockWriteBlocking(thread: thread, pause: pause, machine: &machine) {
+        case .unlocked, .handedOff:
+          break
+        case .invalid:
+          preconditionFailure("scoped writer try ownership changed inside its critical section")
+        }
+      }
+      return .completed(try body())
+    case .contended:
+      releaseScopedIntermediateRead(thread: thread, pause: pause, machine: &machine)
+      return .upgradeContended
+    case .invalid:
+      preconditionFailure("scoped try conversion contradicted proven reader ownership")
+    }
+  }
+
+  /// Interrupt-safe form of `withTryUpgradedWriteLockBlocking`. Shared try
+  /// admission, conversion and every release use independent exact
+  /// mask/restore intervals around their primitive gates; the arbitrary body
+  /// is never architecture-masked and no scheduler park exists to mask.
+  @_semantics("tarwin.context.any")
+  public borrowing func withTryUpgradedWriteLockBlockingInterrupts<M: RwLockBlockingMachine, R: ~Copyable>(
+    thread: UInt64,
+    context: UInt64,
+    precedence: UInt32,
+    pause: () -> Void = {},
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedRwTryUpgradeResult<R> {
+    switch tryReadLockInterrupts(
+      pause: pause, thread: thread, context: context, precedence: precedence,
+      mask: mask, restore: restore)
+    {
+    case .acquired:
+      break
+    case .contended:
+      return .readContended
+    case .full:
+      return .readFull
+    case .invalid:
+      return .invalid
+    }
+
+    switch tryUpgradeReadInterrupts(
+      pause: pause,
+      thread: thread,
+      publishInheritance: { state in machine.publishRwInheritance(state) },
+      mask: mask, restore: restore)
+    {
+    case .upgraded:
+      defer {
+        switch unlockWriteBlockingInterrupts(
+          thread: thread, pause: pause, machine: &machine,
+          mask: mask, restore: restore)
+        {
+        case .unlocked, .handedOff:
+          break
+        case .invalid:
+          preconditionFailure("scoped writer try ownership changed inside its critical section")
+        }
+      }
+      return .completed(try body())
+    case .contended:
+      releaseScopedIntermediateReadInterrupts(
+        thread: thread, pause: pause, machine: &machine, mask: mask, restore: restore)
+      return .upgradeContended
+    case .invalid:
+      preconditionFailure("scoped try conversion contradicted proven reader ownership")
+    }
+  }
+
+  /// Run `body` as reader inside one continuous nonblocking ownership scope
+  /// that begins as an exclusive try acquisition and atomically downgrades
+  /// before the body starts. Shared or active ownership makes the initial
+  /// try exact `.contended` evidence that runs no body; fixed reader storage
+  /// is irrelevant to exclusive admission, so a `.full` admission answer is
+  /// impossible after valid input and traps as primitive corruption. Once
+  /// exclusive admission wins, downgrade cannot refuse
+  /// because that ownership itself is the conversion capability. The body's
+  /// deferred shared release runs across normal or throwing return and
+  /// forwards every same-edge grant through the machine.
+  @_semantics("tarwin.context.any")
+  public borrowing func withTryDowngradedReadLockBlocking<M: RwLockBlockingMachine, R: ~Copyable>(
+    thread: UInt64,
+    context: UInt64,
+    precedence: UInt32,
+    pause: () -> Void = {},
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedRwTryDowngradeResult<R> {
+    switch tryWriteLock(
+      pause: pause, thread: thread, context: context, precedence: precedence)
+    {
+    case .acquired:
+      break
+    case .contended:
+      return .contended
+    case .full:
+      preconditionFailure("exclusive try admission cannot exhaust shared-owner storage")
+    case .invalid:
+      return .invalid
+    }
+
+    switch downgradeWriteBlocking(thread: thread, pause: pause, machine: &machine) {
+    case .downgraded, .downgradedWithGrants:
+      break
+    case .invalid:
+      preconditionFailure("scoped try downgrade contradicted proven writer ownership")
+    }
+    defer {
+      switch unlockReadBlocking(thread: thread, pause: pause, machine: &machine) {
+      case .unlocked, .handedOff:
+        break
+      case .invalid:
+        preconditionFailure("scoped reader try ownership changed inside its critical section")
+      }
+    }
+    return .completed(try body())
+  }
+
+  /// Interrupt-safe form of `withTryDowngradedReadLockBlocking`. Exclusive
+  /// try admission, conversion and the deferred shared release are three
+  /// independent exact mask/restore intervals; the arbitrary body is never
+  /// architecture-masked.
+  @_semantics("tarwin.context.any")
+  public borrowing func withTryDowngradedReadLockBlockingInterrupts<M: RwLockBlockingMachine, R: ~Copyable>(
+    thread: UInt64,
+    context: UInt64,
+    precedence: UInt32,
+    pause: () -> Void = {},
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedRwTryDowngradeResult<R> {
+    switch tryWriteLockInterrupts(
+      pause: pause, thread: thread, context: context, precedence: precedence,
+      mask: mask, restore: restore)
+    {
+    case .acquired:
+      break
+    case .contended:
+      return .contended
+    case .full:
+      preconditionFailure("exclusive try admission cannot exhaust shared-owner storage")
+    case .invalid:
+      return .invalid
+    }
+
+    switch downgradeWriteBlockingInterrupts(
+      thread: thread, pause: pause, machine: &machine,
+      mask: mask, restore: restore)
+    {
+    case .downgraded, .downgradedWithGrants:
+      break
+    case .invalid:
+      preconditionFailure("scoped try downgrade contradicted proven writer ownership")
+    }
+    defer {
+      switch unlockReadBlockingInterrupts(
+        thread: thread, pause: pause, machine: &machine,
+        mask: mask, restore: restore)
+      {
+      case .unlocked, .handedOff:
+        break
+      case .invalid:
+        preconditionFailure("scoped reader try ownership changed inside its critical section")
+      }
+    }
+    return .completed(try body())
   }
 
   /// Run `body` as writer inside one continuous ownership scope that begins
@@ -3465,6 +3724,62 @@ extension KernelSemaphore {
     case .invalid:
       return .invalid
     }
+  }
+
+  /// Run `body` holding one immediately available permit and publish that
+  /// permit back before returning, including when the body throws. The try
+  /// edge never queues or parks and carries no thread identity; `.unavailable`
+  /// is exact empty-count evidence that runs no body. A successful scope can
+  /// still publish a direct FIFO grant at its deferred release because other
+  /// threads may queue behind the held permit while the body runs, so release
+  /// uses the scheduler-boundary adapter rather than a raw count mutation.
+  /// `.atMaximum` or `.invalid` of that release after proven acquisition is
+  /// counting corruption rather than body evidence and traps.
+  @_semantics("tarwin.context.any")
+  public borrowing func withTryPermitBlocking<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedSemaphoreTryPermitResult<R> {
+    guard tryWait(pause: pause) else { return .unavailable }
+    defer {
+      switch signalBlocking(count: 1, pause: pause, machine: &machine) {
+      case .signaled:
+        break
+      case .atMaximum, .invalid:
+        preconditionFailure("scoped semaphore try permit publication contradicted proven acquisition")
+      }
+    }
+    return .completed(try body())
+  }
+
+  /// Interrupt-safe form of `withTryPermitBlocking`. The try count gate and
+  /// deferred publication gate are independent exact mask/restore intervals;
+  /// the arbitrary body is never architecture-masked and no scheduler park
+  /// exists to mask.
+  @_semantics("tarwin.context.any")
+  public borrowing func withTryPermitBlockingInterrupts<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedSemaphoreTryPermitResult<R> {
+    guard tryWaitInterrupts(pause: pause, mask: mask, restore: restore) else {
+      return .unavailable
+    }
+    defer {
+      switch signalBlockingInterrupts(
+        count: 1, pause: pause, machine: &machine,
+        mask: mask, restore: restore)
+      {
+      case .signaled:
+        break
+      case .atMaximum, .invalid:
+        preconditionFailure("scoped semaphore try permit publication contradicted proven acquisition")
+      }
+    }
+    return .completed(try body())
   }
 
   /// Complete one blocking permit wait and run `body` once only when exact

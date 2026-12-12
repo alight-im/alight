@@ -213,6 +213,10 @@ public let usage = """
   cloud-init (a cidata-labelled FAT image is generated as seed.img),
   security-groups.json and network.json describe resolved policy, and a
   spot-drain marker is honoured as guest drain once a guest agent lands.
+
+  On the KVM backend, when standard output is a terminal the guest's virtio
+  console publishes that terminal's size and follows SIGWINCH resizes; an
+  output redirected elsewhere has the machine's default console size.
   """
 
 private func value(_ arguments: [String], _ flag: String) -> String? {

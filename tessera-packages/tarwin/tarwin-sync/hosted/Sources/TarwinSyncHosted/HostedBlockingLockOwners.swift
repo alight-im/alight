@@ -68,6 +68,39 @@ public enum HostedBlockingScopedRwTryLockResult<R: ~Copyable>: ~Copyable {
   case unbound
 }
 
+/// Result of a scoped current-thread nonblocking write-to-read ownership
+/// transition. `.completed` means the bound identity won exclusive try
+/// admission, continuous ownership was atomically downgraded before the body,
+/// the body ran once as reader and exactly that shared ownership was released
+/// before return. `.contended` and `.invalid` are exact exclusive try
+/// evidence and run no body; fixed reader storage cannot be exhausted by
+/// exclusive admission. `.unbound` means the calling host thread owned no
+/// machine binding and neither primitive state nor the body was touched.
+public enum HostedBlockingScopedRwTryDowngradeResult<R: ~Copyable>: ~Copyable {
+  case completed(R)
+  case contended
+  case invalid
+  case unbound
+}
+
+/// Result of a scoped current-thread nonblocking read-to-write ownership
+/// transition. `.completed` means the bound identity won shared try admission,
+/// converted that continuous ownership to exclusive ownership without queueing,
+/// ran the body once as writer and released before return. The `read` cases
+/// are exact shared try-admission evidence with no ownership ever existing;
+/// `.upgradeContended` means conversion refused and the intermediate read
+/// ownership was already released before return. `.unbound` means the calling
+/// host thread owned no machine binding and neither primitive state nor the
+/// body was touched.
+public enum HostedBlockingScopedRwTryUpgradeResult<R: ~Copyable>: ~Copyable {
+  case completed(R)
+  case readContended
+  case readFull
+  case invalid
+  case upgradeContended
+  case unbound
+}
+
 /// Current-thread blocking forms of the hosted sleeping mutex and
 /// reader-writer lock.
 ///
@@ -763,4 +796,106 @@ extension HostedRwLock {
     case .invalid: return .invalid
     }
   }
+
+
+  /// Run `body` as writer inside one bound continuous nonblocking ownership
+  /// scope that begins as shared try admission and converts to exclusive
+  /// ownership before the body starts. The bound identity snapshot is shared
+  /// by both admission edges and every release. Conversion contention retires
+  /// the intermediate read ownership before exact evidence returns;
+  /// `.unbound` touches neither primitive state nor the body.
+  public func withTryUpgradedWriteLockCurrentThreadBlocking<R: ~Copyable>(
+    pause: () -> Void = {},
+    context: UInt64,
+    precedence: UInt32,
+    machine: HostedBlockingMachine,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedRwTryUpgradeResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try lock.withTryUpgradedWriteLockBlocking(
+      thread: thread, context: context, precedence: precedence,
+      pause: pause, machine: &boundary, body)
+    {
+    case .completed(let value): return .completed(value)
+    case .readContended: return .readContended
+    case .readFull: return .readFull
+    case .invalid: return .invalid
+    case .upgradeContended: return .upgradeContended
+    }
+  }
+
+  /// Interrupt-safe form of `withTryUpgradedWriteLockCurrentThreadBlocking`.
+  /// Mask intervals remain scoped to the primitive admission, conversion and
+  /// release gates; the body remains outside them.
+  public func withTryUpgradedWriteLockCurrentThreadBlockingInterrupts<R: ~Copyable>(
+    pause: () -> Void = {},
+    context: UInt64,
+    precedence: UInt32,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedRwTryUpgradeResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try lock.withTryUpgradedWriteLockBlockingInterrupts(
+      thread: thread, context: context, precedence: precedence,
+      pause: pause, machine: &boundary, mask: mask, restore: restore, body)
+    {
+    case .completed(let value): return .completed(value)
+    case .readContended: return .readContended
+    case .readFull: return .readFull
+    case .invalid: return .invalid
+    case .upgradeContended: return .upgradeContended
+    }
+  }
+
+  /// Run `body` as reader inside one bound continuous nonblocking ownership
+  /// scope that begins as exclusive try admission and atomically downgrades
+  /// before the body starts. Admission refusal is exact try evidence that
+  /// runs no body; a won ownership is downgraded without an unlocked edge
+  /// and its shared release still publishes every same-edge grant before
+  /// normal or throwing return.
+  public func withTryDowngradedReadLockCurrentThreadBlocking<R: ~Copyable>(
+    pause: () -> Void = {},
+    context: UInt64,
+    precedence: UInt32,
+    machine: HostedBlockingMachine,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedRwTryDowngradeResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try lock.withTryDowngradedReadLockBlocking(
+      thread: thread, context: context, precedence: precedence,
+      pause: pause, machine: &boundary, body)
+    {
+    case .completed(let value): return .completed(value)
+    case .contended: return .contended
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withTryDowngradedReadLockCurrentThreadBlocking`.
+  public func withTryDowngradedReadLockCurrentThreadBlockingInterrupts<R: ~Copyable>(
+    pause: () -> Void = {},
+    context: UInt64,
+    precedence: UInt32,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedRwTryDowngradeResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try lock.withTryDowngradedReadLockBlockingInterrupts(
+      thread: thread, context: context, precedence: precedence,
+      pause: pause, machine: &boundary, mask: mask, restore: restore, body)
+    {
+    case .completed(let value): return .completed(value)
+    case .contended: return .contended
+    case .invalid: return .invalid
+    }
+  }
+
 }
