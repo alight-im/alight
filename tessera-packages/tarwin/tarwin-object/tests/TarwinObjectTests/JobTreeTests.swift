@@ -208,6 +208,118 @@ final class JobTreeTests: XCTestCase {
     }
   }
 
+  /// Tarwin §12.3 rule 3: one reservation is charged to its job and every
+  /// ancestor, admission sees the tightest subtree cap, and removal is
+  /// impossible while committed budget still stands.
+  func testRealtimeReservationAccountingAggregatesCapsAndRemovalExactly() {
+    graph { tree, ids in
+      var rootPolicy = ceiling
+      rootPolicy.realtimeLimitPpb = 600_000_000
+      XCTAssertTrue(tree.tighten(tree.root, to: rootPolicy))
+      var branchPolicy = ceiling
+      branchPolicy.realtimeLimitPpb = 500_000_000
+      let branch = tree.create(
+        header(ids, tree.root, TarwinKind.job), under: tree.root, policy: branchPolicy)!
+      var leafPolicy = branchPolicy
+      leafPolicy.realtimeLimitPpb = nil
+      let leaf = tree.create(header(ids, branch, TarwinKind.job), under: branch, policy: leafPolicy)!
+
+      XCTAssertEqual(tree.realtimeTerms(for: leaf), JobRealtimeTerms(usedPpb: 0, limitPpb: 500_000_000))
+      XCTAssertTrue(tree.replaceRealtimeReservation(0, with: 250_000_000, in: leaf))
+      XCTAssertEqual(tree.realtimeUsedPpb(of: leaf), 250_000_000)
+      XCTAssertEqual(tree.realtimeUsedPpb(of: branch), 250_000_000)
+      XCTAssertEqual(tree.realtimeUsedPpb(of: tree.root), 250_000_000)
+      XCTAssertEqual(tree.realtimeHeadroomPpb(of: leaf), 250_000_000)
+      XCTAssertEqual(tree.realtimeHeadroomPpb(of: tree.root), 350_000_000)
+
+      XCTAssertTrue(tree.replaceRealtimeReservation(0, with: 150_000_000, in: leaf))
+      XCTAssertFalse(tree.canReplaceRealtimeReservation(0, with: 100_000_001, in: leaf))
+      XCTAssertFalse(tree.replaceRealtimeReservation(0, with: 100_000_001, in: leaf))
+      XCTAssertEqual(tree.realtimeUsedPpb(of: leaf), 400_000_000)
+
+      XCTAssertTrue(tree.replaceRealtimeReservation(250_000_000, with: 300_000_000, in: leaf))
+      XCTAssertEqual(tree.realtimeUsedPpb(of: leaf), 450_000_000)
+      XCTAssertEqual(tree.realtimeUsedPpb(of: branch), 450_000_000)
+      XCTAssertFalse(tree.remove(leaf))
+
+      XCTAssertTrue(tree.replaceRealtimeReservation(300_000_000, with: 0, in: leaf))
+      XCTAssertTrue(tree.replaceRealtimeReservation(150_000_000, with: 0, in: leaf))
+      XCTAssertEqual(tree.realtimeUsedPpb(of: leaf), 0)
+      XCTAssertEqual(tree.realtimeUsedPpb(of: branch), 0)
+      XCTAssertEqual(tree.realtimeUsedPpb(of: tree.root), 0)
+      XCTAssertTrue(tree.remove(leaf))
+      XCTAssertNil(tree.realtimeTerms(for: leaf))
+      XCTAssertFalse(tree.replaceRealtimeReservation(0, with: 1, in: leaf))
+    }
+  }
+
+  /// The transaction is atomic across the foreign scheduler mutation: a
+  /// refused mutation publishes no accounting, while a committed one is
+  /// visible in the same replacement edge.
+  func testRealtimeReservationTransactionCommitsOnlyWithSchedulerMutation() {
+    graph { tree, ids in
+      var policy = ceiling
+      policy.realtimeLimitPpb = 500_000_000
+      let job = tree.create(header(ids, tree.root, TarwinKind.job), under: tree.root, policy: policy)!
+      var invocations = 0
+
+      let refused = tree.transactRealtimeReservation(0, with: 200_000_000, in: job) {
+        invocations += 1
+        return (result: false, commit: false)
+      }
+      XCTAssertEqual(refused, false)
+      XCTAssertEqual(invocations, 1)
+      XCTAssertEqual(tree.realtimeUsedPpb(of: job), 0)
+
+      let overCap = tree.transactRealtimeReservation(0, with: 500_000_001, in: job) {
+        invocations += 1
+        return (result: true, commit: true)
+      }
+      XCTAssertNil(overCap)
+      XCTAssertEqual(invocations, 1)
+      XCTAssertEqual(tree.realtimeUsedPpb(of: job), 0)
+
+      let admitted = tree.transactRealtimeReservation(0, with: 200_000_000, in: job) {
+        invocations += 1
+        return (result: true, commit: true)
+      }
+      XCTAssertEqual(admitted, true)
+      XCTAssertEqual(invocations, 2)
+      XCTAssertEqual(tree.realtimeUsedPpb(of: job), 200_000_000)
+      XCTAssertEqual(tree.realtimeUsedPpb(of: tree.root), 200_000_000)
+
+      // The replacement subtracts its old budget before measuring the cap:
+      // the old 200 leaves no used budget against the request, so the full
+      // 500 cap exactly fits as the replacement total.
+      let replaced = tree.transactRealtimeReservation(200_000_000, with: 500_000_000, in: job) {
+        return (result: true, commit: true)
+      }
+      XCTAssertEqual(replaced, true)
+      XCTAssertEqual(tree.realtimeUsedPpb(of: job), 500_000_000)
+      XCTAssertFalse(tree.canReplaceRealtimeReservation(500_000_000, with: 500_000_001, in: job))
+      XCTAssertNil(tree.realtimeHeadroomPpb(of: job, replacing: 500_000_001))
+      XCTAssertFalse(tree.replaceRealtimeReservation(500_000_001, with: 0, in: job))
+      XCTAssertEqual(tree.realtimeUsedPpb(of: job), 500_000_000)
+      XCTAssertTrue(tree.replaceRealtimeReservation(500_000_000, with: 0, in: job))
+    }
+  }
+
+  /// An explicit zero cap is a valid tightening of §12.3 policy: it admits
+  /// no positive deadline reservation, without making the no-op replacement
+  /// malformed.
+  func testZeroRealtimeCapAdmitsNoPositiveReservation() {
+    graph { tree, ids in
+      var policy = ceiling
+      policy.realtimeLimitPpb = 0
+      let job = tree.create(header(ids, tree.root, TarwinKind.job), under: tree.root, policy: policy)!
+      XCTAssertEqual(tree.realtimeTerms(for: job), JobRealtimeTerms(usedPpb: 0, limitPpb: 0))
+      XCTAssertFalse(tree.canReplaceRealtimeReservation(0, with: 1, in: job))
+      XCTAssertFalse(tree.replaceRealtimeReservation(0, with: 1, in: job))
+      XCTAssertTrue(tree.replaceRealtimeReservation(0, with: 0, in: job))
+      XCTAssertEqual(tree.realtimeUsedPpb(of: job), 0)
+    }
+  }
+
   func testAncestorProcessAndFootprintReservationsAreAtomic() {
     graph { tree, ids in
       let branch = tree.create(

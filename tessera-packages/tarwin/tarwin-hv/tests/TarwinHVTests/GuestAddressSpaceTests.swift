@@ -431,7 +431,7 @@ final class GuestAddressSpaceTests: XCTestCase {
     var transitioned: [(guest: UInt64, length: UInt64, pin: UInt64, permissions: UInt64)] = []
     XCTAssertEqual(
       space.trapWrites(
-        containing: 0x41000, enabled: true,
+        containing: 0x40800, enabled: true,
         detach: { backing.detach($0, $1) },
         invalidate: { _, _ in true },
         install: { guest, length, pin, permissions in

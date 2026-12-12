@@ -135,8 +135,14 @@ public protocol CallMachine {
   /// layer has checked the job's QoS ceiling and the realtime entitlement;
   /// the scheduler admits a deadline reservation or refuses it, and refuses
   /// the realtime class for a thread that holds no reservation, with
-  /// `unsupported`. Runs under the process's lock and the job-tree lock: it
-  /// takes only the scheduler's own locks and does not sleep.
+  /// `unsupported`. Reservation accounting is not pre-charged here: the
+  /// scheduler platform's admission and replacement hooks resolve `thread`
+  /// through `KernelTaskSpace.realtimeTerms(forThread:)` or
+  /// `transactRealtimeReservation(forThread:)` under the scheduler lock, so
+  /// validation, scheduler mutation and job commit are one atomic edge.
+  /// This runs under the process's lock and the job-tree lock: it takes only
+  /// the scheduler's own locks and the realtime-accounting leaf beneath them,
+  /// and does not sleep.
   @_semantics("tarwin.context.any")
   func apply(
     _ policy: ThreadPolicy, toThread thread: UInt64,

@@ -26,6 +26,7 @@ private final class JobFixture: JobControlContext {
   var mintUsed = 0, unminted = 0
   var lastUnmintedKoid: UInt64 = 0
   var stops: [ProcessKey] = []
+  var realtimeLocks = 0, realtimeUnlocks = 0
   var memory = [UInt64](repeating: 0, count: 8)
   var fault = false
   let userRange: Range<UInt64> = 0x4000..<0x4040
@@ -100,6 +101,22 @@ private final class JobFixture: JobControlContext {
     named: UInt64, need: UInt64,
     _ body: (JobKey, inout JobTree, inout HandleTable, (ProcessKey) -> Void) -> R
   ) -> ObjectLookup<R> {
+    withJobAndRealtimeSerialization(named: named, need: need) { key, tree, table, kick, _ in
+      withoutActuallyEscaping(kick) { forwardingKick in
+        body(key, &tree, &table, forwardingKick)
+      }
+    }
+  }
+
+  /// Instrumented brackets prove that registration and policy writes are
+  /// serialized; the underlying lookup path is the original fixture method.
+  func withJobAndRealtimeSerialization<R>(
+    named: UInt64, need: UInt64,
+    _ body: (
+      JobKey, inout JobTree, inout HandleTable, (ProcessKey) -> Void,
+      (lock: () -> Void, unlock: () -> Void)
+    ) -> R
+  ) -> ObjectLookup<R> {
     switch table.reader.pinWithinEpoch(named, kind: TarwinKind.job, need: need) {
     case .invalidHandle: return .invalidHandle
     case .wrongType: return .wrongType
@@ -109,7 +126,11 @@ private final class JobFixture: JobControlContext {
         grant.drop { _ in }
         return .invalidHandle
       }
-      let value = body(key, &tree, &table) { self.stops.append($0) }
+      let value = body(
+        key, &tree, &table, { self.stops.append($0) },
+        (
+          lock: { self.realtimeLocks += 1 },
+          unlock: { self.realtimeUnlocks += 1 }))
       grant.drop { _ in }
       return .value(value)
     }
@@ -143,7 +164,29 @@ private final class JobFixture: JobControlContext {
   }
 }
 
+/// A context written before realtime accounting existed: it implements only
+/// the original job-control access. This compile-and-route fixture protects
+/// the compatibility default used by lifecycle routing compositions.
+private final class LegacyJobFixture: JobControlContext {
+  let userRange: Range<UInt64> = 0..<0
+  func withJob<R>(
+    named: UInt64, need: UInt64,
+    _ body: (JobKey, inout JobTree, inout HandleTable, (ProcessKey) -> Void) -> R
+  ) -> ObjectLookup<R> { .invalidHandle }
+  func mintJob(ownerJob: UInt64) -> UnsafePointer<ObjectHeader>? { nil }
+  func unmint(_ header: UnsafePointer<ObjectHeader>) {}
+  func readWords(from: UInt64, into: UnsafeMutableBufferPointer<UInt64>) -> Bool { false }
+}
+
 final class JobControlTests: XCTestCase {
+  func testLegacyJobControlContextStillRoutesThroughCompatibilityDefault() {
+    var calls = JobControlCalls(context: LegacyJobFixture())
+    let result = [UInt64(1)].withUnsafeBufferPointer {
+      calls.invoke(number: TarwinCall.jobFreeze, words: $0)
+    }
+    XCTAssertEqual(result.status, syscallStatus(2, 1))
+  }
+
   func testValidationAndAuthority() {
     let f = JobFixture()!
     var calls = JobControlCalls(context: f)
@@ -216,6 +259,30 @@ final class JobControlTests: XCTestCase {
     else { return XCTFail() }
     XCTAssertEqual(grandPolicy.processes, 1)
     XCTAssertEqual(grandPolicy.footprint, 1 << 20)
+  }
+
+  /// The job-control ABI has no realtime field: neither create nor setPolicy
+  /// may turn that omission into a reset of an inherited or stored cap.
+  func testUnrepresentedRealtimeCapSurvivesCreateAndSetPolicy() {
+    var realtime = ceiling
+    realtime.realtimeLimitPpb = 400_000_000
+    let f = JobFixture(limits: realtime)!
+    var calls = JobControlCalls(context: f)
+    f.policy()
+    let created = f.invoke(&calls, TarwinCall.jobCreate, [f.rootName, JobFixture.policyAddress])
+    XCTAssertEqual(created.status, 0)
+    XCTAssertEqual(f.realtimeLocks, 1)
+    XCTAssertEqual(f.realtimeUnlocks, 1)
+    guard let key = f.childKey(of: created.first) else { return XCTFail() }
+    XCTAssertEqual(f.tree.policy(key)?.realtimeLimitPpb, 400_000_000)
+
+    f.policy(processes: 1)
+    XCTAssertEqual(
+      f.invoke(&calls, TarwinCall.jobSetPolicy, [created.first, JobFixture.policyAddress]).status, 0)
+    XCTAssertEqual(f.tree.policy(key)?.processes, 1)
+    XCTAssertEqual(f.tree.policy(key)?.realtimeLimitPpb, 400_000_000)
+    XCTAssertEqual(f.realtimeLocks, 2)
+    XCTAssertEqual(f.realtimeUnlocks, 2)
   }
 
   func testLooseningIsAccessDeniedAndChangesNothing() {

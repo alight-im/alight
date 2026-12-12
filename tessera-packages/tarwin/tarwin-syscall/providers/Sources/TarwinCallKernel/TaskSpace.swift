@@ -105,6 +105,13 @@ public struct KernelTaskSpace: ~Copyable, @unchecked Sendable {
   private let processHeaders: PinnedSlab<ObjectHeader>
   let directory: ProcessDirectory
   private let gate = KernelSpinLock(class: .callTaskGate)
+  // The leaf serialization of the job tree's realtime-reservation totals.
+  // It shares the task accounting class because it never nests with the pool
+  // gate: scheduler mutation validation enters it below the scheduler lock,
+  // while job registration, removal and policy stores enter it below the
+  // tree lock only for bounded ledger maintenance. That shared edge makes
+  // even stale-key refusal serialized with generation slot reuse.
+  private let realtimeLock = KernelSpinLock(class: .callTaskGate)
   private let jobFree = Atomic<Int>(-1)
   private let processFree = Atomic<Int>(-1)
   private let released = Atomic<Int>(-1)
@@ -558,8 +565,12 @@ public struct KernelTaskSpace: ~Copyable, @unchecked Sendable {
       treeLock.lock()
       if let key = jobSlots[slot].key {
         if let above = tree.parent(of: key) { parent = jobOfNode[above.index] }
-        // Children and processes hold references, so the job is empty.
+        // Children and processes hold references, so the job is empty. The
+        // realtime leaf makes the empty-reservation proof and generation
+        // retirement atomic with any scheduler admission transaction.
+        realtimeLock.lock()
         _ = tree.remove(key)
+        realtimeLock.unlock()
         jobOfNode[key.index] = -1
         jobSlots[slot].key = nil
       }
@@ -749,6 +760,117 @@ public struct KernelTaskSpace: ~Copyable, @unchecked Sendable {
     let standing = tree.standing(member)
     treeLock.unlock()
     return standing
+  }
+
+  /// The acquire half of realtime-policy serialization, exposed only so a
+  /// nonescaping call-layer composition can pass the bracket through a
+  /// provider boundary without allocation. The caller already holds the tree
+  /// lock; this leaf is taken beneath it only around the bounded mutation,
+  /// never around a scheduler kick or object publication. Every acquire must
+  /// have the exact paired release below in the same critical section, whose
+  /// body mutates JobTree policy storage only and does not sleep, allocate or
+  /// re-enter this space.
+  @_semantics("tarwin.context.any")
+  public func lockRealtimePolicySerialization() { realtimeLock.lock() }
+
+  /// The exact paired release of `lockRealtimePolicySerialization`.
+  @_semantics("tarwin.context.any")
+  public func unlockRealtimePolicySerialization() { realtimeLock.unlock() }
+
+  /// The job-side admission terms of a realtime reservation in `job`
+  /// (Tarwin §12.3 rule 3), serialized against every replacement committed
+  /// through this space. A scheduler platform calls this under its scheduler
+  /// lock while forming `SchedulerThreadPlacement`; `realtimeLock` is the
+  /// leaf job-accounting serialization inside that lock, so no lock-order
+  /// inversion reaches the job tree or a process. Nil means the job key is
+  /// stale or the old-reservation evidence cannot be true.
+  // Invariant: `job` is the live membership key of the process whose thread
+  // the scheduler is admitting or migrating, captured while that process is
+  // alive. The tree lock is never taken here.
+  @_semantics("tarwin.context.any")
+  public func realtimeTerms(for job: JobKey, replacing old: UInt64 = 0) -> JobRealtimeTerms? {
+    realtimeLock.lock()
+    defer { realtimeLock.unlock() }
+    return tree.realtimeTerms(for: job, replacing: old)
+  }
+
+  /// Run the scheduler's realtime-reservation mutation inside the job
+  /// object's exact accounting transaction. The caller is the platform hook
+  /// entered under the scheduler lock; this method's leaf lock serializes the
+  /// validation, foreign mutation and commit as one cross-package edge.
+  /// `mutation` must therefore perform only the already serialized scheduler
+  /// mutation and must not re-enter this space or sleep. Its `commit` bit is
+  /// the exact truth of whether scheduler state changed.
+  // Invariant: as `realtimeTerms`; the closure is nonescaping and runs once
+  // only after validation, beneath the leaf lock.
+  @_semantics("tarwin.context.any")
+  public func transactRealtimeReservation<Result>(
+    in job: JobKey, replacing old: UInt64, with request: UInt64,
+    mutation: () -> (result: Result, commit: Bool)
+  ) -> Result? {
+    realtimeLock.lock()
+    defer { realtimeLock.unlock() }
+    return tree.transactRealtimeReservation(old, with: request, in: job, mutation: mutation)
+  }
+
+  /// Direct exact replacement for compositions whose scheduler mutation and
+  /// job accounting cannot fail independently. Cross-object realtime
+  /// admission, replacement and teardown use `transactRealtimeReservation`.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public func replaceRealtimeReservation(
+    in job: JobKey, replacing old: UInt64, with request: UInt64
+  ) -> Bool {
+    realtimeLock.lock()
+    defer { realtimeLock.unlock() }
+    return tree.replaceRealtimeReservation(old, with: request, in: job)
+  }
+
+  /// Resolve the immutable job-accounting key of the scheduler thread object
+  /// `thread`. This is the lookup half of the scheduler platform's deadline
+  /// hooks: the thread pool's koid index makes resolution proportional to one
+  /// fixed bucket chain rather than to thread population. The thread gate is
+  /// released before any realtime accounting lock is taken.
+  // Invariant: The caller uses the result only for a scheduler thread whose
+  // lifetime it serializes; a stale or unknown thread has no job terms.
+  @_semantics("tarwin.context.any")
+  public func jobKey(ofThread thread: UInt64) -> JobKey? {
+    guard let threads = unsafe threads else { return nil }
+    return unsafe threads.pointee.jobKey(ofKoid: thread)
+  }
+
+  /// `realtimeTerms`, resolving the scheduler's thread koid to the exact job
+  /// key its thread object was created with. Nil covers either an unknown or
+  /// dead thread object and stale job-accounting evidence.
+  @_semantics("tarwin.context.any")
+  public func realtimeTerms(forThread thread: UInt64, replacing old: UInt64 = 0) -> JobRealtimeTerms? {
+    guard let job = jobKey(ofThread: thread) else { return nil }
+    return realtimeTerms(for: job, replacing: old)
+  }
+
+  /// `transactRealtimeReservation`, resolving the scheduler's thread koid at
+  /// the same accounting boundary. The job key copy and the transaction are
+  /// separately serialized; exactness comes from the platform hook's promise
+  /// that the scheduler thread cannot complete its terminal reservation
+  /// release concurrently with this replacement.
+  @_semantics("tarwin.context.any")
+  public func transactRealtimeReservation<Result>(
+    forThread thread: UInt64, replacing old: UInt64, with request: UInt64,
+    mutation: () -> (result: Result, commit: Bool)
+  ) -> Result? {
+    guard let job = jobKey(ofThread: thread) else { return nil }
+    return transactRealtimeReservation(
+      in: job, replacing: old, with: request, mutation: mutation)
+  }
+
+  /// `replaceRealtimeReservation`, resolving the scheduler's thread koid.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public func replaceRealtimeReservation(
+    forThread thread: UInt64, replacing old: UInt64, with request: UInt64
+  ) -> Bool {
+    guard let job = jobKey(ofThread: thread) else { return false }
+    return replaceRealtimeReservation(in: job, replacing: old, with: request)
   }
 
   /// `thread` of `process` has stopped for good and nothing uses its stacks:

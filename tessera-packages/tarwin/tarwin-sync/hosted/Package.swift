@@ -9,7 +9,10 @@ import PackageDescription
 // and wait-on-address admission, plus the hosted installation that binds real
 // host threads to dense debug lock-order validator contexts, and the hosted
 // epoch owner that pins reader storage, binds participant slots and drives
-// bounded reclamation passes from retirement/timer evidence.
+// bounded reclamation passes from retirement/timer evidence, plus the hosted
+// publication cell that composes exact epoch-protected read-mostly object
+// replacement with intrusive box retirement and universal type-erased
+// handback.
 let package = Package(
   name: "TarwinSyncHosted",
   platforms: [.macOS(.v26)],

@@ -232,6 +232,18 @@ public final class HostedEpochReclaimer: @unchecked Sendable {
 
   private let slots: UnsafeMutableBufferPointer<EpochReaderSlot>
   private let reclaimer: UnsafeMutablePointer<EpochReclaimer>
+
+  /// Module-internal access to the pinned primitive for hosted compositions
+  /// over the same reclaimer, such as publication cells whose read and
+  /// writer edges must enter exactly this epoch domain. The pointer is
+  /// stable for the object's lifetime because destruction follows the
+  /// primitive's upstream contract. Compositions must not retire, advance or
+  /// destroy through this access in ways the object's own operations already
+  /// own; it exists so primitive operations one composition layer up name
+  /// the identical noncopyable reclaimer rather than a copy or a second
+  /// domain.
+  var primitiveReclaimer: UnsafeMutablePointer<EpochReclaimer> { reclaimer }
+
   private let monitor = HostedEpochMonitor()
   private let driverState = HostedEpochDriverState()
   private var bindings: [UInt64: Int] = [:]
@@ -468,7 +480,7 @@ public final class HostedEpochReclaimer: @unchecked Sendable {
     return state.running
   }
 
-  private func kickReclamationDriver() {
+  func kickReclamationDriver() {
     let state = driverState
     state.monitor.lock()
     if state.running {

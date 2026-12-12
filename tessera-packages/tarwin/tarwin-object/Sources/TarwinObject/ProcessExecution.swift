@@ -56,6 +56,10 @@ public struct ThreadLaunch: Equatable, Sendable {
 @safe
 public struct ThreadExecution: ~Copyable {
   public let process: ProcessKey
+  /// The exact live-job identity admitted with the thread. Scheduler realtime
+  /// accounting uses this immutable evidence rather than rediscovering job
+  /// membership after the process may already be tearing the thread down.
+  public let job: JobKey
   public let header: UnsafePointer<ObjectHeader>
   /// The object this value was created for.
   var object: ObjectHeader {
@@ -104,6 +108,7 @@ public struct ThreadExecution: ~Copyable {
     }
     unsafe self.header = header
     self.process = process
+    self.job = job
   }
 
   /// Serialize this thread's Object.info Thread record. The scheduler owns

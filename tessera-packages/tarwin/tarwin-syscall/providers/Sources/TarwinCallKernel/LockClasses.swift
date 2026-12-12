@@ -18,7 +18,9 @@ extension LockClass {
   public static var callEventSlot: LockClass {
     @_semantics("tarwin.context.any") get { LockClass(18) }
   }
-  /// The job and process pools' gate.
+  /// The job and process pools' gate and the task space's realtime-accounting
+  /// leaf. The two locks are never nested; sharing the class keeps both in the
+  /// same leaf position of the task lock order.
   public static var callTaskGate: LockClass {
     @_semantics("tarwin.context.any") get { LockClass(19) }
   }

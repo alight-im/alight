@@ -10,8 +10,17 @@ import TarwinSyscall
 public struct ThreadPoolSlot: ~Copyable {
   // Handed to the epoch reclaimer when the thread object is destroyed.
   fileprivate var node = EpochRetired()
-  // Under the space's gate.
+  // Under the space's gate. Besides the free chain, every occupied slot is
+  // linked into the koid bucket selected by its immutable object name. The
+  // bucket heads live in the fixed slots themselves: bucket count is pool
+  // capacity, so lookup follows kernel-issued koid distribution rather than
+  // scanning unrelated threads and needs no allocation or separate index
+  // array. `indexed` distinguishes a never-published or retired slot whose
+  // chain links have already been withdrawn.
   fileprivate var nextFree = -1
+  fileprivate var koidHead = -1
+  fileprivate var nextKoid = -1
+  fileprivate var indexed = false
   @_semantics("tarwin.context.any")
   public init() {}
 }
@@ -46,10 +55,13 @@ public enum ThreadPolicy: Equatable {
 /// sizes at boot, each a header with its `ThreadExecution` beside it.
 ///
 /// Nothing is allocated, and no operation's cost grows with the number of
-/// threads: a thread is found from its header address by arithmetic. A
-/// destroyed thread's slot waits out the object space's read epoch before
-/// it is reused (Tarwin §9.3). A thread object is kept by its handles and,
-/// from admission until the thread has stopped, by its process.
+/// threads: a thread is found from its header address by arithmetic, and a
+/// scheduler thread is found from its never-reused koid through fixed bucket
+/// chains stored in the slots themselves. Kernel-issued monotonic koids are
+/// distributed across those buckets rather than chosen adversarially by
+/// userspace. A destroyed thread's slot waits out the object space's read
+/// epoch before it is reused (Tarwin §9.3). A thread object is kept by its
+/// handles and, from admission until the thread has stopped, by its process.
 @safe
 public struct KernelThreadSpace: ~Copyable, @unchecked Sendable {
   let space: UnsafePointer<KernelObjectSpace>
@@ -121,6 +133,52 @@ public struct KernelThreadSpace: ~Copyable, @unchecked Sendable {
     live.wrappingSubtract(1, ordering: .relaxed)
   }
 
+  /// Publish `slot` in the fixed koid index. The header must already carry
+  /// its immutable koid; the slot is still unpublished to userspace, but the
+  /// index is object-storage evidence rather than a capability.
+  // Invariant: `slot` is occupied, initialized and not already indexed.
+  @_semantics("tarwin.context.any")
+  private func indexKoid(_ slot: Int) {
+    gate.lock()
+    let bucket = Int(headers[slot].koid % UInt64(slots.count))
+    slots[slot].nextKoid = slots[bucket].koidHead
+    slots[bucket].koidHead = slot
+    slots[slot].indexed = true
+    gate.unlock()
+  }
+
+  /// Withdraw `slot` from the fixed koid index, if it was published there.
+  /// Missing chain evidence is internal corruption, but destruction remains
+  /// fail-closed: the slot is marked unindexed either way so a later lookup
+  /// cannot admit it.
+  // Invariant: `slot` is one of the fixed pool slots; its header storage is
+  // pinned for the life of the space.
+  @_semantics("tarwin.context.any")
+  private func unindexKoid(_ slot: Int) {
+    gate.lock()
+    guard slots[slot].indexed else {
+      gate.unlock()
+      return
+    }
+    let bucket = Int(headers[slot].koid % UInt64(slots.count))
+    if slots[bucket].koidHead == slot {
+      slots[bucket].koidHead = slots[slot].nextKoid
+    } else {
+      var cursor = slots[bucket].koidHead
+      while cursor != -1 {
+        let next = slots[cursor].nextKoid
+        if next == slot {
+          slots[cursor].nextKoid = slots[slot].nextKoid
+          break
+        }
+        cursor = next
+      }
+    }
+    slots[slot].nextKoid = -1
+    slots[slot].indexed = false
+    gate.unlock()
+  }
+
   // Invariant: `slot` is a thread slot whose header is initialized.
   @_semantics("tarwin.context.any")
   func header(_ slot: Int) -> UnsafePointer<ObjectHeader> {
@@ -172,6 +230,7 @@ public struct KernelThreadSpace: ~Copyable, @unchecked Sendable {
       return .unavailable
     }
     records.initialize(slot, to: record)
+    indexKoid(slot)
     return .minted(slot)
   }
 
@@ -181,6 +240,7 @@ public struct KernelThreadSpace: ~Copyable, @unchecked Sendable {
   // published to a handle, process registry or object index.
   @_semantics("tarwin.context.any")
   private func discardUnpublished(_ slot: Int) {
+    unindexKoid(slot)
     guard headers[slot].release() == .destroy else { return }
     if let tasks = unsafe space.pointee.tasks {
       unsafe tasks.pointee.reclaimObjectMemory(of: headers[slot])
@@ -212,6 +272,28 @@ public struct KernelThreadSpace: ~Copyable, @unchecked Sendable {
     return unsafe records.address(slot)
   }
 
+  /// The immutable job-accounting key of the live thread object named
+  /// `koid`, copied beneath the pool gate. Nil means no live thread object in
+  /// this space has that exact never-reused name. Fixed storage remains
+  /// pinned after destruction, so a concurrent retire cannot make the copy
+  /// unsafe; a caller that uses the key for scheduler accounting must already
+  /// serialize the scheduler thread's lifetime against that retire edge.
+  // Invariant: The gate is a leaf. No object or process lock is acquired.
+  @_semantics("tarwin.context.any")
+  func jobKey(ofKoid koid: UInt64) -> JobKey? {
+    guard slots.count != 0 else { return nil }
+    gate.lock()
+    defer { gate.unlock() }
+    var cursor = slots[Int(koid % UInt64(slots.count))].koidHead
+    while cursor != -1 {
+      if slots[cursor].indexed, headers[cursor].koid == koid {
+        return unsafe records.address(cursor).pointee.job
+      }
+      cursor = slots[cursor].nextKoid
+    }
+    return nil
+  }
+
   /// The last reference to `header` has gone. True when it was one of the
   /// space's threads; its slot waits for the read epoch.
   // Invariant: The address is only located in the slab. A slot's node is
@@ -220,6 +302,7 @@ public struct KernelThreadSpace: ~Copyable, @unchecked Sendable {
   @_semantics("tarwin.context.any")
   func retire(_ header: UnsafePointer<ObjectHeader>) -> Bool {
     guard let slot = unsafe headers.slot(of: UnsafeRawPointer(header)) else { return false }
+    unindexKoid(slot)
     // The node is the slot's first stored property, at offset zero.
     unsafe space.pointee.reclaimer.retire(
       UnsafeMutableRawPointer(slots.address(slot)).assumingMemoryBound(to: EpochRetired.self))

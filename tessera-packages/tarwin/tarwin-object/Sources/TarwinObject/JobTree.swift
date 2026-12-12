@@ -168,6 +168,22 @@ public struct JobUsage: Equatable {
   public fileprivate(set) var kernelMemory: UInt64 = 0
 }
 
+/// The job inputs of one deadline-reservation admission (Tarwin §12.3 rule 3).
+/// `usedPpb` excludes the reservation being replaced, and `limitPpb` is the
+/// tightest room remaining under the job's own cap and every ancestor's cap.
+/// The scheduler's admission uses the pair exactly as it uses cluster capacity
+/// figures; the transaction form below validates and commits the same walk.
+public struct JobRealtimeTerms: Equatable, Sendable {
+  public let usedPpb: UInt64
+  public let limitPpb: UInt64
+
+  @_semantics("tarwin.context.any")
+  public init(usedPpb: UInt64, limitPpb: UInt64) {
+    self.usedPpb = usedPpb
+    self.limitPpb = limitPpb
+  }
+}
+
 /// Snapshot used for JobInfo production. CPU time is supplied by the scheduler
 /// because the object registry enforces membership/lifetime, not timekeeping.
 public struct JobInfoValues: Equatable {
@@ -215,6 +231,12 @@ public struct JobNode {
   fileprivate var generation: UInt64 = 0
   fileprivate var id: UInt64 = 0, parent: Int? = nil, limits: JobLimits? = nil
   fileprivate var usage = JobUsage(), frozen = false, killed = false
+  /// Deadline-reservation budget of every thread in this job's subtree, in
+  /// parts per billion of one processor. The total is propagated up the
+  /// ancestry at commit, so each row caps its whole subtree without scanning
+  /// descendant jobs, processes or threads. It is zero in an empty slot and
+  /// must be zero again before removal.
+  fileprivate var realtimeUsedPpb: UInt64 = 0
   /// Exact owner-parent kernel-memory charge admitted for this child object's
   /// registration. Zero for the kernel-owned root and for empty slots; removal
   /// reverses this immutable value rather than recomputing layout facts that
@@ -683,6 +705,108 @@ public struct JobTree: ~Copyable {
   @_semantics("tarwin.context.any")
   public func usage(_ job: JobKey) -> JobUsage? { valid(job) ? jobs[job.slot].usage : nil }
 
+  /// The deadline reservation currently charged to this job's whole subtree.
+  /// Zero includes an invalid key only in the sense that nil is impossible to
+  /// confuse with it: the optional distinguishes live registry evidence.
+  @_semantics("tarwin.context.any")
+  public func realtimeUsedPpb(of job: JobKey) -> UInt64? {
+    valid(job) ? jobs[job.slot].realtimeUsedPpb : nil
+  }
+
+  /// The tightest realtime headroom beneath `job` after subtracting the
+  /// reservation being replaced. `old` is zero for a new admission and exactly
+  /// the thread's current reservation for replacement or release. Nil means
+  /// the key is dead or the caller's old-reservation evidence is impossible.
+  /// The caller serializes this with every other realtime mutation of the
+  /// tree (normally the scheduler's admission serialization); the walk costs
+  /// the job depth and never scans unrelated jobs or threads.
+  // Invariant: `job` names a live node throughout the caller's serialization,
+  // and a live node's parent chain contains only live ancestors because
+  // children and member processes hold their ancestors in the tree.
+  @_semantics("tarwin.context.any")
+  public func realtimeHeadroomPpb(of job: JobKey, replacing old: UInt64 = 0) -> UInt64? {
+    guard valid(job) else { return nil }
+    var room = UInt64.max
+    var cursor: Int? = job.slot
+    while let slot = cursor {
+      let used = jobs[slot].realtimeUsedPpb
+      guard used >= old else { return nil }
+      let net = used - old
+      let limit = jobs[slot].limits!.realtimeLimitPpb ?? .max
+      room = min(room, net > limit ? 0 : limit - net)
+      cursor = jobs[slot].parent
+    }
+    return room
+  }
+
+  /// The job inputs of an admission replacing `old` (zero for a new one):
+  /// the tightest remaining room as a limit with nothing already used against
+  /// it, matching the scheduler's admission-input contract.
+  @_semantics("tarwin.context.any")
+  public func realtimeTerms(for job: JobKey, replacing old: UInt64 = 0) -> JobRealtimeTerms? {
+    guard let room = realtimeHeadroomPpb(of: job, replacing: old) else { return nil }
+    return JobRealtimeTerms(usedPpb: 0, limitPpb: room)
+  }
+
+  /// Whether replacing `old` with `request` in `job` would fit every cap on
+  /// its ancestor path. A release (`request == 0`) always fits once the old
+  /// reservation evidence itself is exact.
+  @_semantics("tarwin.context.any")
+  public func canReplaceRealtimeReservation(
+    _ old: UInt64, with request: UInt64, in job: JobKey
+  ) -> Bool {
+    guard let room = realtimeHeadroomPpb(of: job, replacing: old) else { return false }
+    return request <= room
+  }
+
+  /// Commit a replacement already validated by
+  /// `canReplaceRealtimeReservation`. This is shared by direct replacement
+  /// and the transactional form so neither can invent different accounting.
+  // Invariant: validation under the caller's serialization proved every
+  // subtraction and cap inequality, so the additions cannot overflow.
+  @_semantics("tarwin.context.any")
+  private func commitRealtimeReplacement(_ old: UInt64, with request: UInt64, in job: JobKey) {
+    var cursor: Int? = job.slot
+    while let slot = cursor {
+      jobs[slot].realtimeUsedPpb = jobs[slot].realtimeUsedPpb - old + request
+      cursor = jobs[slot].parent
+    }
+  }
+
+  /// Validate one realtime replacement, run the scheduler mutation that owns
+  /// the reservation, and commit the job totals only when that mutation says
+  /// it committed. Nil means the job side refused before invoking `mutation`;
+  /// a returned mutation result with `commit == false` leaves the job totals
+  /// unchanged. The caller must hold the serialization that makes validation
+  /// true across the mutation and commit — in the native scheduler that is
+  /// the scheduler lock, with this job accounting treated as its leaf — and
+  /// the mutation must not re-enter that serialization.
+  @_semantics("tarwin.context.any")
+  public func transactRealtimeReservation<Result>(
+    _ old: UInt64, with request: UInt64, in job: JobKey,
+    mutation: () -> (result: Result, commit: Bool)
+  ) -> Result? {
+    guard canReplaceRealtimeReservation(old, with: request, in: job) else { return nil }
+    let produced = mutation()
+    if produced.commit { commitRealtimeReplacement(old, with: request, in: job) }
+    return produced.result
+  }
+
+  /// Exchange the reservation `old` of one thread of `job` for `request`, in
+  /// the job's total and every ancestor's. Admission is `old == 0`, release
+  /// is `request == 0`. Use this direct form only when the object mutation
+  /// and accounting cannot fail independently; cross-object operations use
+  /// `transactRealtimeReservation`.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public func replaceRealtimeReservation(
+    _ old: UInt64, with request: UInt64, in job: JobKey
+  ) -> Bool {
+    guard canReplaceRealtimeReservation(old, with: request, in: job) else { return false }
+    commitRealtimeReplacement(old, with: request, in: job)
+    return true
+  }
+
   /// Produce the live registry facts behind JobInfo. The public process count
   /// is direct membership, while `usage.processes` is the subtree population
   /// used for the Killing/Dead transition. Empty child-job objects still being
@@ -1019,7 +1143,7 @@ public struct JobTree: ~Copyable {
     // tests makes the empty-leaf rule explicit rather than inherited.
     guard valid(job), job != root, jobs[job.slot].usage.processes == 0,
       jobs[job.slot].firstChild == -1, jobs[job.slot].usage.kernelMemory == 0,
-      jobs[job.slot].usage.footprint == 0
+      jobs[job.slot].usage.footprint == 0, jobs[job.slot].realtimeUsedPpb == 0
     else { return false }
     if let parent = jobs[job.slot].parent {
       // The child object header, its occupied registry slot and every

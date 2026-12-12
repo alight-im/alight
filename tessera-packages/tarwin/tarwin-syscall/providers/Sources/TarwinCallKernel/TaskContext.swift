@@ -181,17 +181,37 @@ extension KernelTaskContext: JobControlContext {
     unsafe tasks.pointee.unmintJob(slot)
   }
 
+  /// Original job-control access remains available to contexts and callers
+  /// whose operations have no realtime-accounting write; the provider's
+  /// registration and policy operations use the serializing overload below.
+  public mutating func withJob<R>(
+    named name: UInt64, need: UInt64,
+    _ body: (JobKey, inout JobTree, inout HandleTable, (ProcessKey) -> Void) -> R
+  ) -> ObjectLookup<R> {
+    withJobAndRealtimeSerialization(named: name, need: need) { key, tree, table, kick, _ in
+      withoutActuallyEscaping(kick) { forwardingKick in
+        body(key, &tree, &table, forwardingKick)
+      }
+    }
+  }
+
   /// The caller's lock, then the tree lock, are held across `body`. What the
   /// body did to the tree is completed before they are released: a child it
   /// registered is recorded and keeps its parent, a kill publishes
   /// `TERMINATED` on the jobs it emptied for good, and a tightened policy is
-  /// announced to the processes it narrows (Tarwin §11.1).
+  /// announced to the processes it narrows (Tarwin §11.1). This overload is
+  /// the production implementation of the realtime serialization surface: the
+  /// brackets it passes are the task space's leaf, not the empty compatibility
+  /// brackets.
   // Invariant: `tasks` and `process` are the pinned storage the initializer
   // was promised. The job is reached from a header the grant holds a
   // reference to until the body has returned.
-  public mutating func withJob<R>(
+  public mutating func withJobAndRealtimeSerialization<R>(
     named name: UInt64, need: UInt64,
-    _ body: (JobKey, inout JobTree, inout HandleTable, (ProcessKey) -> Void) -> R
+    _ body: (
+      JobKey, inout JobTree, inout HandleTable, (ProcessKey) -> Void,
+      (lock: () -> Void, unlock: () -> Void)
+    ) -> R
   ) -> ObjectLookup<R> {
     let machine = self.machine
     let tasks = unsafe self.tasks
@@ -224,7 +244,10 @@ extension KernelTaskContext: JobControlContext {
       let value = unsafe process.pointee.execution.withHandlesWriter { table in
         unsafe body(
           key, &tasks.pointee.tree, &table,
-          { unsafe machine.kick(process: directory.state($0)) })
+          { unsafe machine.kick(process: directory.state($0)) },
+          (
+            lock: { unsafe tasks.pointee.lockRealtimePolicySerialization() },
+            unlock: { unsafe tasks.pointee.unlockRealtimePolicySerialization() }))
       }
       // The creator's reference to a child the body registered and named in
       // the table ends here; the handle and the tree's records keep it.
