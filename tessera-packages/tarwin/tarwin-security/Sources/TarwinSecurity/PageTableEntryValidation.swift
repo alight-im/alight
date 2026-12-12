@@ -628,6 +628,13 @@ private func decodeAArch64(
     // The level-one 64 GiB block exists only in the FEAT_LPA2 descriptor
     // format. In the 48-bit format a level-one block encoding is reserved.
     guard format.aarch64LPA2 else { return nil }
+    // Tarwin section 13.2 reserves the 64 GiB block form for the kernel
+    // direct map. User and file-cache translations promote only to the
+    // contiguous 2 MiB and level-two 32 MiB forms — the user block insertion
+    // primitive exists only at level two and its level-one counterpart is
+    // the direct map's — so a level-one block leaf in a user table is
+    // foreign translation-grain state whatever its permission bits.
+    guard space != .user else { return nil }
     byteCount = 64 << 30
     guard output & (byteCount - 1) == 0 else { return nil }
   default:

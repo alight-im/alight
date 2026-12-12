@@ -446,12 +446,22 @@ final class PageTableEntryValidationTests: XCTestCase {
         format: .x64(la57: false, page1GiB: true)))
 
     // The 64 GiB aarch64 level-one block exists only in the FEAT_LPA2
-    // descriptor format.
-    let arm64GiB = arm(address: 0x10_0000_0000, block: true, userAccess: true)
-    XCTAssertFalse(allowed(arm64GiB, .aarch64, depth: 2, space: .user, role: .anonymous))
+    // descriptor format, and only in the kernel half: section 13.2 reserves
+    // that translation grain for the direct map, so no machine evidence
+    // admits it in a user table.
+    let arm64GiBUser = arm52(address: UInt64(1) << 36, block: true, userAccess: true)
+    XCTAssertFalse(allowed(arm64GiBUser, .aarch64, depth: 2, space: .user, role: .anonymous))
+    XCTAssertFalse(
+      allowed(
+        arm64GiBUser, .aarch64, depth: 2, space: .user, role: .anonymous,
+        format: .aarch64(
+          lpa2: true, permissionIndirection: false,
+          addressing: .architecturalMaximum)))
+    let arm64GiBKernel = arm52(address: UInt64(1) << 36, block: true)
+    XCTAssertFalse(allowed(arm64GiBKernel, .aarch64, depth: 2, space: .kernel, role: .kernelData))
     XCTAssertTrue(
       allowed(
-        arm64GiB, .aarch64, depth: 2, space: .user, role: .anonymous,
+        arm64GiBKernel, .aarch64, depth: 2, space: .kernel, role: .kernelData,
         format: .aarch64(
           lpa2: true, permissionIndirection: false,
           addressing: .architecturalMaximum)))
@@ -532,12 +542,19 @@ final class PageTableEntryValidationTests: XCTestCase {
     // Large-leaf byte count is part of the same boundary. A 64 GiB level-one
     // block at physical zero starts inside every width but fits only the
     // architectural maximum; a narrower proved width must not publish a tail
-    // outside the memory owner's physical vocabulary.
-    let hugeLeaf = arm52(address: 0, block: true, userAccess: true)
+    // outside the memory owner's physical vocabulary. The grain exists only
+    // in the kernel half (section 13.2 reserves it for the direct map), so
+    // the width boundary is proved there.
+    let hugeLeaf = arm52(address: 0, block: true)
     XCTAssertFalse(
-      allowed(hugeLeaf, .aarch64, depth: 2, space: .user, role: .anonymous, format: lpa2Width48))
+      allowed(hugeLeaf, .aarch64, depth: 2, space: .kernel, role: .kernelData, format: lpa2Width48))
     XCTAssertTrue(
-      allowed(hugeLeaf, .aarch64, depth: 2, space: .user, role: .anonymous, format: lpa2Width52))
+      allowed(hugeLeaf, .aarch64, depth: 2, space: .kernel, role: .kernelData, format: lpa2Width52))
+    // In a user table the same word is foreign translation-grain state in
+    // every width, even the architectural maximum.
+    let hugeUserLeaf = arm52(address: 0, block: true, userAccess: true)
+    XCTAssertFalse(
+      allowed(hugeUserLeaf, .aarch64, depth: 2, space: .user, role: .anonymous, format: lpa2Width52))
   }
 
   func testRv64PhysicalWidthAndExtentAreExact() throws {
@@ -2419,6 +2436,64 @@ final class PageTableEntryValidationTests: XCTestCase {
     XCTAssertEqual(attempt(good, role: .signedImageCode), .invalid)
     XCTAssertEqual(stored, [good])
     XCTAssertEqual(events, ["mask", "open", "close", "unmask"])
+  }
+
+  func testAarch64LevelOneBlockIsTheKernelDirectMapGrainOnly() throws {
+    // Section 13.2 reserves the 64 GiB level-one block form for the kernel
+    // direct map: user and file-cache translations promote only to the
+    // contiguous 2 MiB and level-two 32 MiB forms. A level-one block leaf in
+    // a user table is therefore foreign translation-grain state whatever its
+    // permission bits, backing role or machine evidence.
+    let lpa2 = ProtectedPageTableFormat.aarch64(
+      lpa2: true, permissionIndirection: false, addressing: .architecturalMaximum)
+    let aligned = UInt64(2) << 36  // 128 GiB: exactly 64 GiB aligned.
+    let userBlock = arm52(address: aligned, block: true, userAccess: true)
+    for role in [PageRole.anonymous, .signedImageCode, .guestRam, .deviceMemory, .kernelData] {
+      XCTAssertFalse(
+        allowed(userBlock, .aarch64, depth: 2, space: .user, role: role, format: lpa2),
+        "a user-table level-one block must not be admitted over \(role)")
+    }
+    // The guarded permission-indirection layout has the same grain boundary:
+    // the form is kernel-only because of section 13.2, not because of one
+    // permission encoding.
+    let guardedLpa2 = ProtectedPageTableFormat.aarch64(
+      lpa2: true, permissionIndirection: true, addressing: .architecturalMaximum)
+    let piUserBlock = (aligned & ((UInt64(1) << 50) - 1)) | ((aligned >> 50) << 8)
+      | 1 | (UInt64(1) << 10) | (UInt64(1) << 6) | (UInt64(1) << 11)
+      | (UInt64(1) << 54) | (UInt64(1) << 51)
+    XCTAssertFalse(
+      allowed(piUserBlock, .aarch64, depth: 2, space: .user, role: .anonymous, format: guardedLpa2))
+
+    // The exact direct-map form remains valid in the kernel half with the
+    // same machine evidence: privileged, writable, never executable,
+    // ordinary write-back memory over kernel data.
+    let kernelBlock = arm52(address: aligned, block: true)
+    XCTAssertTrue(
+      allowed(kernelBlock, .aarch64, depth: 2, space: .kernel, role: .kernelData, format: lpa2))
+
+    // A level-one block in the 48-bit format stays reserved in both halves.
+    XCTAssertFalse(
+      allowed(kernelBlock, .aarch64, depth: 2, space: .kernel, role: .kernelData))
+
+    // User large translations are not narrowed: the level-two 32 MiB block
+    // keeps its user-memory-object form in both descriptor formats.
+    let block32 = arm(address: 0x4000_0000, block: true, userAccess: true)
+    XCTAssertTrue(allowed(block32, .aarch64, depth: 1, space: .user, role: .anonymous))
+    XCTAssertTrue(
+      allowed(
+        arm52(address: 0x4000_0000, block: true, userAccess: true), .aarch64, depth: 1,
+        space: .user, role: .anonymous, format: lpa2))
+
+    // Inspection without a target half still decodes the union of the two
+    // encoding regimes: the word is a well-formed level-one leaf even though
+    // no user write may publish it.
+    if case .leaf(let leaf)? = decodePageTableEntry(
+      userBlock, architecture: .aarch64, depthFromLeaf: 2, format: lpa2)
+    {
+      XCTAssertEqual(leaf.byteCount, UInt64(64) << 30)
+    } else {
+      XCTFail("spaceless inspection must still decode the kernel-half grain")
+    }
   }
 
   func testValidationCostDoesNotGrowWithTheNumberOfEntriesWritten() {

@@ -241,14 +241,20 @@ func removeTree(_ url: URL) -> UInt64 {
   return freed
 }
 
-/// Bytes the files under `url` hold on disk, links not followed.
+/// Bytes the files under `url` hold on disk, links not followed. The
+/// traversal is iterative for the same reason removal's is: measuring a
+/// generated tree must not depend on its nesting fitting a thread stack.
 func treeBytes(_ url: URL) -> UInt64 {
-  var raw = stat()
-  guard lstat(url.path(percentEncoded: false), &raw) == 0 else { return 0 }
-  var total = UInt64(max(0, raw.st_blocks)) * 512
-  if (raw.st_mode & S_IFMT) == S_IFDIR {
-    for name in listDirectory(url) ?? [] {
-      total += treeBytes(url.appendingPathComponent(name))
+  var total: UInt64 = 0
+  var stack = [url]
+  while let current = stack.popLast() {
+    var raw = stat()
+    guard lstat(current.path(percentEncoded: false), &raw) == 0 else { continue }
+    total += UInt64(max(0, raw.st_blocks)) * 512
+    if (raw.st_mode & S_IFMT) == S_IFDIR {
+      for name in listDirectory(current) ?? [] {
+        stack.append(current.appendingPathComponent(name))
+      }
     }
   }
   return total
