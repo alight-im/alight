@@ -53,6 +53,7 @@ final class DatagramDirectRingTests: XCTestCase {
     XCTAssertEqual(mailbox.count, 0)
     XCTAssertEqual(mailbox.bytesQueued, 0)
     XCTAssertEqual(mailbox.directReceiveCount, 1)
+    XCTAssertEqual(mailbox.directCompletionCount, 1)
     XCTAssertNil(mailbox.takeDirectCompletion(token: 1))
     let completion = mailbox.takeDirectCompletion(token: 2)
     XCTAssertEqual(completion?.bytes, 6)
@@ -62,14 +63,17 @@ final class DatagramDirectRingTests: XCTestCase {
     XCTAssertEqual(completion?.sourcePort, 4200)
     XCTAssertEqual(completion?.receivedAt, 55)
     XCTAssertEqual(mailbox.bytesReceived, 6)
+    XCTAssertEqual(mailbox.directCompletionCount, 0)
 
     // With no fitting registration left, the oldest takes the truncation.
     XCTAssertEqual(input(mailbox, [7, 8, 9]), .queued)
     XCTAssertEqual(small.bytes, [7, 8])
+    XCTAssertEqual(mailbox.directCompletionCount, 1)
     let truncated = mailbox.takeDirectCompletion(token: 1)
     XCTAssertEqual(truncated?.bytes, 2)
     XCTAssertEqual(truncated?.truncated, true)
     XCTAssertEqual(mailbox.bytesReceived, 8)
+    XCTAssertEqual(mailbox.directCompletionCount, 0)
   }
 
   func testDirectRingWithdrawalAndFaultNeverRetainOrDeliverPayload() {
@@ -94,11 +98,13 @@ final class DatagramDirectRingTests: XCTestCase {
         return !faulted.fault
       })
     XCTAssertEqual(input(mailbox, [3, 4, 5]), .queued)
+    XCTAssertEqual(mailbox.directCompletionCount, 1)
     let completion = mailbox.takeDirectCompletion(token: 2)
     XCTAssertEqual(completion?.fault, true)
     XCTAssertEqual(completion?.bytes, 0)
     XCTAssertEqual(mailbox.count, 0)
     XCTAssertEqual(mailbox.bytesQueued, 0)
     XCTAssertEqual(mailbox.bytesReceived, 0)
+    XCTAssertEqual(mailbox.directCompletionCount, 0)
   }
 }

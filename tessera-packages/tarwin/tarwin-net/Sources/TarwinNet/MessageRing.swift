@@ -198,12 +198,24 @@ public struct MessageRing {
     words[4] = 0
   }
 
-  /// Move every message into `other`, which must be empty and have room
-  /// for them. False, changing nothing, otherwise. This ring is empty
-  /// afterwards.
+  /// Whether any byte of this ring's payload storage lies inside `other`'s.
+  /// Zero-length storage shares nothing.
+  func sharesByteStorage(with other: MessageRing) -> Bool {
+    guard bytes.count > 0, other.bytes.count > 0,
+      let first = bytes.baseAddress, let second = other.bytes.baseAddress
+    else { return false }
+    let a = UInt(bitPattern: first)
+    let b = UInt(bitPattern: second)
+    if a <= b { return b - a < UInt(bytes.count) }
+    return a - b < UInt(other.bytes.count)
+  }
+
+  /// Move every message into `other`, which must be empty, have room for
+  /// them and own disjoint byte storage. False, changing nothing,
+  /// otherwise. This ring is empty afterwards.
   public func move(into other: MessageRing) -> Bool {
     guard other.count == 0, other.packets >= count, other.byteCapacity >= bytesQueued,
-      other.words.baseAddress != words.baseAddress
+      other.words.baseAddress != words.baseAddress, !sharesByteStorage(with: other)
     else { return false }
     var offset = 0
     while offset < count {

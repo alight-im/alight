@@ -3291,35 +3291,79 @@ public struct NetInterface: Equatable, Sendable {
   }
 }
 
+/// Hosted array adapters over the fixed driver-egress queue. The kernel
+/// form copies the packet prefix into owner memory synchronously; the array
+/// form only renders that fixed frame back out for hosted workers, tests
+/// and direct-driver seams that still spell packets as arrays.
+private func netEgressFacts(_ egress: NetEgress) -> NetEgressFacts {
+  NetEgressFacts(
+    connection: egress.connection, notBefore: egress.notBefore, flow: egress.flow,
+    background: egress.background, tcpSegmentSize: egress.tcpSegmentSize,
+    packetMark: egress.packetMark, payloadReference: egress.payloadReference,
+    referenceChecksumPartial: egress.referenceChecksumPartial,
+    udpChecksumPartial: egress.udpChecksumPartial)
+}
+
+extension NetEgressQueue {
+  /// Copy one hosted array publication into fixed queue memory.
+  @discardableResult
+  func enqueue(_ egress: NetEgress) -> Bool {
+    egress.bytes.withPacketBytes { enqueue($0, facts: netEgressFacts(egress)) }
+  }
+
+  /// Copy the oldest fixed frame out as the hosted array publication form.
+  func dequeue() -> NetEgress? {
+    guard let frame = first() else { return nil }
+    let facts = frame.facts
+    guard let bytes = packetArray(room: frame.length, { frame.write(to: &$0) })
+    else { preconditionFailure("fixed egress frame did not fit its exact rendering") }
+    removeFirst()
+    return NetEgress(
+      connection: facts.connection, bytes: bytes, notBefore: facts.notBefore,
+      flow: facts.flow, background: facts.background, tcpSegmentSize: facts.tcpSegmentSize,
+      packetMark: facts.packetMark, payloadReference: facts.payloadReference,
+      referenceChecksumPartial: facts.referenceChecksumPartial,
+      udpChecksumPartial: facts.udpChecksumPartial)
+  }
+}
+
 /// Hosted memory owner of one worker's fixed driver-egress queue
-/// (decision NET-173). Kernel composition measures the queue beside the
-/// interface; this owner only retains the memory while hosted composition
-/// uses the same publication geometry.
+/// (decision NET-173, byte ownership NET-178). Kernel composition measures
+/// the queue beside the interface; this owner only retains the memory while
+/// hosted composition uses the same publication geometry.
 final class NetEgressQueueStore {
   let objects: UnsafeMutableRawBufferPointer
   let words: UnsafeMutableBufferPointer<UInt64>
+  let bytes: UnsafeMutableRawBufferPointer
   let queue: NetEgressQueue
 
-  init?(capacity: Int) {
-    guard let objectBytes = NetEgressQueue.objectBytes(capacity: capacity),
+  init?(capacity: Int, byteCapacity: Int) {
+    guard byteCapacity > 0,
+      let objectBytes = NetEgressQueue.objectBytes(capacity: capacity),
       let wordCount = NetEgressQueue.storageWords(capacity: capacity)
     else { return nil }
     let objects = UnsafeMutableRawBufferPointer.allocate(
-      byteCount: objectBytes, alignment: MemoryLayout<NetEgress>.alignment)
+      byteCount: objectBytes, alignment: MemoryLayout<NetEgressFacts>.alignment)
     let words = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: wordCount)
-    guard let queue = NetEgressQueue(formatting: objects, words: words, capacity: capacity)
+    let bytes = UnsafeMutableRawBufferPointer.allocate(byteCount: byteCapacity, alignment: 8)
+    guard
+      let queue = NetEgressQueue(
+        formatting: objects, words: words, bytes: bytes, capacity: capacity)
     else {
+      bytes.deallocate()
       words.deallocate()
       objects.deallocate()
       return nil
     }
     self.objects = objects
     self.words = words
+    self.bytes = bytes
     self.queue = queue
   }
 
   deinit {
     queue.removeAll()
+    bytes.deallocate()
     words.deallocate()
     objects.deallocate()
   }

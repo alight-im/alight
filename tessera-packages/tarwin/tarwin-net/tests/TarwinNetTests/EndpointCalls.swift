@@ -90,6 +90,17 @@ private final class MockContext: EndpointCallContext {
     return true
   }
 
+  var packetCopyOuts = 0
+  func copyOutPacket(address: UInt64, bytes: PacketBytes) -> Bool {
+    packetCopyOuts += 1
+    var at = 0
+    while at < bytes.count {
+      flatMemoryBox.bytes[address + UInt64(at)] = bytes[at]
+      at += 1
+    }
+    return true
+  }
+
   var lastChildKoid: UInt64?, lastChildHandle: UInt64 = 0
   func mintEndpoint(rights: UInt64) -> (koid: UInt64, handle: UInt64)? {
     let header = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 1)
@@ -1377,11 +1388,13 @@ final class EndpointDatagramProviderTests: XCTestCase {
     let sender = invoke(TarwinCall.endpointCreate, [0, 1, 0])
     ctx.userMemory[0x1100] = netAddress(0, 9091, [127, 0, 0, 1])
     _ = invoke(TarwinCall.endpointBind, [sender.first, 0x1100])
-    // post receiveFrom on the receiver
+    // post receiveFrom on the receiver through two adjacent spans, so the
+    // direct fill crosses a vector boundary exactly as a ring receive must
     ctx.userMemory[0x5000] = [UInt8](repeating: 0, count: 64)
+    ctx.userMemory[0x5040] = [UInt8](repeating: 0, count: 64)
     ctx.userMemory[0x5100] = [UInt8](repeating: 0, count: 32)
-    ctx.userMemory[0x6000] = vector([(0x5000, 48)])
-    let rs = invoke(TarwinCall.endpointReceiveFrom, [receiver.first, 0x6000, 1, 0x5100, 0, 55, 701])
+    ctx.userMemory[0x6000] = vector([(0x5000, 5), (0x5040, 43)])
+    let rs = invoke(TarwinCall.endpointReceiveFrom, [receiver.first, 0x6000, 2, 0x5100, 0, 55, 701])
     XCTAssertEqual(rs.status, 0)
     // sendTo the receiver
     let payload = Array("datagram proof".utf8)
@@ -1401,7 +1414,12 @@ final class EndpointDatagramProviderTests: XCTestCase {
     }
     XCTAssertEqual(receiveCompletion.error, 0)
     XCTAssertEqual(receiveCompletion.result0, UInt64(payload.count))
-    XCTAssertEqual(Array(ctx.userMemory[0x5000]!.prefix(payload.count)), payload)
+    XCTAssertEqual(Array(ctx.userMemory[0x5000]!.prefix(5)), Array(payload.prefix(5)))
+    XCTAssertEqual(
+      Array(ctx.userMemory[0x5040]!.prefix(payload.count - 5)), Array(payload.dropFirst(5)))
+    // The direct ring used the packet-memory copy primitive once per span
+    // rather than materializing the datagram as an array slice.
+    XCTAssertEqual(ctx.packetCopyOuts, 2)
     // EndpointInfo counts accepted send payload and delivered receive payload.
     let senderInfo = ctx.worker.endpointInfo(ctx.koidByHandle[sender.first]!)!
     let receiverInfo = ctx.worker.endpointInfo(ctx.koidByHandle[receiver.first]!)!
@@ -3707,6 +3725,73 @@ final class EndpointCancelTests: XCTestCase {
     drive(1...20)
     XCTAssertEqual(Array(ctx.userMemory[0x5000]!.prefix(16)), [UInt8](repeating: 0, count: 16))
     XCTAssertNil(ctx.completions.first(where: { $0.key == 701 && $0.error == 0 }))
+  }
+
+  func testCancelAfterDirectFillConsumesTheCommittedCompletion() {
+    let ctx = MockContext()
+    ctx.setup()
+    ctx.entitlements = (1 << 1) | (1 << 2)
+    var provider = EndpointSyncCalls(ctx)
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { provider.invoke(number: number, words: $0) }
+    }
+    func netAddress(_ port: UInt16) -> [UInt8] {
+      var out = [UInt8](repeating: 0, count: 32)
+      out[4] = UInt8(port & 0xff)
+      out[5] = UInt8(port >> 8)
+      out[8] = 127
+      out[11] = 1
+      return out
+    }
+    func vector(_ address: UInt64, _ length: Int) -> [UInt8] {
+      var out: [UInt8] = []
+      for j in 0..<8 { out.append(UInt8((address >> UInt64(j * 8)) & 0xff)) }
+      for j in 0..<8 { out.append(UInt8((UInt64(length) >> UInt64(j * 8)) & 0xff)) }
+      return out
+    }
+    func drive(_ ticks: ClosedRange<UInt64>) {
+      for tick in ticks {
+        ctx.worker.runPass(at: tick)
+        for frame in ctx.worker.drainDriver() { _ = ctx.worker.pump.publishLoopback(frame.bytes) }
+      }
+    }
+    let receiver = invoke(TarwinCall.endpointCreate, [0, 1, 0])
+    ctx.userMemory[0x1000] = netAddress(9710)
+    XCTAssertEqual(invoke(TarwinCall.endpointBind, [receiver.first, 0x1000]).status, 0)
+    let sender = invoke(TarwinCall.endpointCreate, [0, 1, 0])
+    ctx.userMemory[0x1100] = netAddress(9711)
+    XCTAssertEqual(invoke(TarwinCall.endpointBind, [sender.first, 0x1100]).status, 0)
+
+    ctx.userMemory[0x5000] = [UInt8](repeating: 0, count: 16)
+    ctx.userMemory[0x5100] = [UInt8](repeating: 0, count: 32)
+    ctx.userMemory[0x6000] = vector(0x5000, 16)
+    XCTAssertEqual(
+      invoke(TarwinCall.endpointReceiveFrom, [receiver.first, 0x6000, 1, 0x5100, 0, 55, 701]).status,
+      0)
+    let payload: [UInt8] = [1, 2, 3, 4]
+    ctx.userMemory[0x7000] = payload
+    ctx.userMemory[0x7200] = vector(0x7000, payload.count)
+    ctx.userMemory[0x2000] = netAddress(9710)
+    XCTAssertEqual(
+      invoke(TarwinCall.endpointSendTo, [sender.first, 0x7200, 1, 0x2000, 0, 55, 702]).status, 0)
+
+    // The first pass publishes the send; the second drains loopback after
+    // operations have polled, so input commits the direct fill while the
+    // receive operation is still outstanding.
+    drive(1...2)
+    XCTAssertEqual(Array(ctx.userMemory[0x5000]!.prefix(payload.count)), payload)
+    let receiverKoid = ctx.koidByHandle[receiver.first]!
+    XCTAssertEqual(ctx.worker.pumpMailbox(receiverKoid)?.directCompletionCount, 1)
+
+    XCTAssertEqual(ctx.worker.cancelOperations(port: 55, key: 701), 1)
+    XCTAssertEqual(ctx.completions.last?.key, 701)
+    XCTAssertEqual(ctx.completions.last?.error, 26 | (6 << 32))
+    XCTAssertEqual(ctx.worker.pumpMailbox(receiverKoid)?.directCompletionCount, 0)
+    XCTAssertEqual(ctx.worker.endpointInfo(of: receiverKoid)?.bytesReceived, UInt64(payload.count))
+
+    drive(3...5)
+    XCTAssertNil(ctx.completions.first(where: { $0.key == 701 && $0.error == 0 }))
+    XCTAssertEqual(ctx.worker.pumpMailbox(receiverKoid)?.directCompletionCount, 0)
   }
 }
 

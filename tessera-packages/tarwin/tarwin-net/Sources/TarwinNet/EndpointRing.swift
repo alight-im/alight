@@ -137,6 +137,9 @@ final class EndpointRingCallContext<Base: EndpointRingContext>: EndpointCallCont
   func copyOutSlice(address: UInt64, bytes: ArraySlice<UInt8>) -> Bool {
     base.copyOutSlice(address: address, bytes: bytes)
   }
+  func copyOutPacket(address: UInt64, bytes: PacketBytes) -> Bool {
+    base.copyOutPacket(address: address, bytes: bytes)
+  }
   func checksumIn(address: UInt64, bytes: Int) -> UInt32? {
     base.checksumIn(address: address, bytes: bytes)
   }

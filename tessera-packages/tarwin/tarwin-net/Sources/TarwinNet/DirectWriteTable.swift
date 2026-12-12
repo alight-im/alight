@@ -1,13 +1,18 @@
+import TarwinNetIPv6
+
 /// Fixed token-keyed storage of direct datagram destination writes. The
 /// core direct-receive list remains the authority for bounded metadata,
-/// capacity and one-shot completion; this hosted table is only the closure
-/// reference a scalar list cannot hold, in exactly the same geometry. No
+/// capacity and one-shot completion; this table is only the composition
+/// callback reference a scalar list cannot hold, in exactly the same
+/// geometry. Writers consume checked packet memory rather than array
+/// slices, so the fixed mechanism itself enters the kernel
+/// profile while hosted array callers adapt at their own boundary. No
 /// direct-write storage grows behind kernel composition.
 ///
 /// Copies of this value name the same storage. Every operation is
 /// serialized by the mailbox owner.
 struct DirectWriteTable {
-  typealias Write = (ArraySlice<UInt8>) -> Bool
+  typealias Write = (PacketBytes) -> Bool
 
   private let objects: UnsafeMutableRawBufferPointer
   private let words: UnsafeMutableBufferPointer<UInt64>

@@ -30,6 +30,11 @@ public protocol EndpointCallContext: AnyObject {
   /// Compositions with a user-memory primitive keyed by contiguous memory
   /// implement this without materializing a second kernel array.
   func copyOutSlice(address: UInt64, bytes: ArraySlice<UInt8>) -> Bool
+  /// Copy bytes out directly from checked packet memory; false on fault.
+  /// The view is synchronous input or fixed packet storage and never escapes
+  /// the call. Compositions with a user-memory primitive keyed by contiguous
+  /// memory implement this without materializing a second kernel array.
+  func copyOutPacket(address: UInt64, bytes: PacketBytes) -> Bool
   /// Internet-checksum user memory in network byte order without
   /// materializing it as a packet copy. nil on fault.
   func checksumIn(address: UInt64, bytes: Int) -> UInt32?
@@ -85,8 +90,20 @@ extension EndpointCallContext {
   /// A composition that does not report the caller's class creates no
   /// `Background` endpoint.
   public func callerIsBackground() -> Bool { false }
-  func copyOutSlice(address: UInt64, bytes: ArraySlice<UInt8>) -> Bool {
+  public func copyOutSlice(address: UInt64, bytes: ArraySlice<UInt8>) -> Bool {
     copyOut(address: address, bytes: Array(bytes))
+  }
+  /// Hosted correctness fallback for the packet-memory copy primitive. A
+  /// kernel composition overrides it with the same fault-recoverable user
+  /// copy `copyOutSlice` represents, keyed directly by contiguous memory.
+  public func copyOutPacket(address: UInt64, bytes: PacketBytes) -> Bool {
+    var copy = [UInt8](repeating: 0, count: bytes.count)
+    if bytes.count > 0, let source = bytes.base.baseAddress {
+      copy.withUnsafeMutableBytes { destination in
+        destination.baseAddress?.copyMemory(from: source, byteCount: bytes.count)
+      }
+    }
+    return copyOutSlice(address: address, bytes: copy[...])
   }
 }
 
@@ -992,15 +1009,13 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       for (i, b) in surfaceBytes.enumerated() { source[8 + i] = b }
       _ = ctx.copyOut(address: sourceOut, bytes: source)
     }
-    let writePayload: (ArraySlice<UInt8>) -> Bool = { payload in
+    let writePayload: (PacketBytes) -> Bool = { payload in
       var offset = 0
       for span in spans where span.length > 0 && offset < payload.count {
         let n = min(span.length, payload.count - offset)
-        let start = payload.index(payload.startIndex, offsetBy: offset)
-        let end = payload.index(start, offsetBy: n)
-        guard ctx.copyOutSlice(address: span.address, bytes: payload[start..<end]) else {
-          return false
-        }
+        guard let part = payload.slice(offset, n),
+          ctx.copyOutPacket(address: span.address, bytes: part)
+        else { return false }
         offset += n
       }
       return offset == payload.count
@@ -1014,7 +1029,16 @@ public struct EndpointSyncCalls<C: EndpointCallContext>: CallProvider {
       ? nil
       : worker.registerDatagramReceive(koid, capacity: capacity, write: writePayload)
     worker.submit(NetWorker.Operation(endpoint: koid, port: port, key: key, cancel: {
-        if let directToken { _ = worker.withdrawDatagramReceive(koid, token: directToken) }
+        if let directToken, !worker.withdrawDatagramReceive(koid, token: directToken) {
+          // Input may already have committed the one-shot fill before the
+          // cancellation was serialized. The cancelled operation cannot
+          // report that outcome, but it still must consume the completion
+          // entry; otherwise fixed direct-ring metadata leaks behind a
+          // caller cancellation. Taking it also preserves the delivery
+          // counter: the fill already put those payload bytes in memory,
+          // even though the operation completion is Cancelled.
+          _ = worker.takeDatagramDirectCompletion(koid, token: directToken)
+        }
         ctx.postCompletion(
           port: port, key: key, error: syscallStatus(26, 6), result0: 0, result1: 0, aux: 0)
       }, poll: { _ in

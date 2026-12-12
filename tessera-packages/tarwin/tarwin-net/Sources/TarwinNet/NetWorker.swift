@@ -226,6 +226,7 @@ public final class NetWorker {
     applicationPolicyCapacity requestedApplicationPolicyCapacity: Int? = nil,
     endpointFilterCapacity requestedEndpointFilterCapacity: Int? = nil,
     driverQueueCapacity requestedDriverQueueCapacity: Int? = nil,
+    driverQueueByteCapacity requestedDriverQueueByteCapacity: Int? = nil,
     streamSourceCapacity requestedStreamSourceCapacity: Int? = nil,
     referencedTransmitCapacity requestedReferencedTransmitCapacity: Int? = nil,
     referencedTransmitVectorCapacity requestedReferencedTransmitVectorCapacity: Int? = nil,
@@ -314,7 +315,17 @@ public final class NetWorker {
       requestedDriverQueueCapacity ?? max(1024, defaultDriverQueueDepth.partialValue)
     precondition(driverQueueCapacity > 0)
     self.driverQueueCapacity = driverQueueCapacity
-    guard let driverQueueStore = NetEgressQueueStore(capacity: driverQueueCapacity)
+    let driverQueueFrameBytes = max(1_024, min(Int(linkMtu), 2_048))
+    let defaultDriverQueueBytes = driverQueueCapacity.multipliedReportingOverflow(
+      by: driverQueueFrameBytes)
+    let driverQueueByteCapacity =
+      requestedDriverQueueByteCapacity
+      ?? (defaultDriverQueueBytes.overflow
+        ? 262_144 : min(262_144, max(16_384, defaultDriverQueueBytes.partialValue)))
+    precondition(driverQueueByteCapacity > 0)
+    self.driverQueueByteCapacity = driverQueueByteCapacity
+    guard let driverQueueStore = NetEgressQueueStore(
+      capacity: driverQueueCapacity, byteCapacity: driverQueueByteCapacity)
     else { preconditionFailure("driver-queue memory does not format") }
     self.driverQueueStore = driverQueueStore
     driverQueue = driverQueueStore.queue
@@ -486,6 +497,7 @@ public final class NetWorker {
     applicationPolicyCapacity requestedApplicationPolicyCapacity: Int? = nil,
     endpointFilterCapacity requestedEndpointFilterCapacity: Int? = nil,
     driverQueueCapacity requestedDriverQueueCapacity: Int? = nil,
+    driverQueueByteCapacity requestedDriverQueueByteCapacity: Int? = nil,
     streamSourceCapacity requestedStreamSourceCapacity: Int? = nil,
     referencedTransmitCapacity requestedReferencedTransmitCapacity: Int? = nil,
     referencedTransmitVectorCapacity requestedReferencedTransmitVectorCapacity: Int? = nil,
@@ -506,6 +518,7 @@ public final class NetWorker {
       applicationPolicyCapacity: requestedApplicationPolicyCapacity,
       endpointFilterCapacity: requestedEndpointFilterCapacity,
       driverQueueCapacity: requestedDriverQueueCapacity,
+      driverQueueByteCapacity: requestedDriverQueueByteCapacity,
       streamSourceCapacity: requestedStreamSourceCapacity,
       referencedTransmitCapacity: requestedReferencedTransmitCapacity,
       referencedTransmitVectorCapacity: requestedReferencedTransmitVectorCapacity,
@@ -525,6 +538,7 @@ public final class NetWorker {
     fastOpenCookieLifetime: UInt64 = 900_000_000_000,
     endpointLimit: Int? = nil, applicationPolicyCapacity: Int? = nil,
     endpointFilterCapacity: Int? = nil, driverQueueCapacity: Int? = nil,
+    driverQueueByteCapacity: Int? = nil,
     streamSourceCapacity: Int? = nil, referencedTransmitCapacity: Int? = nil,
     referencedTransmitVectorCapacity: Int? = nil,
     tunnelRouteCapacity: Int? = nil, tunnelRouteLimitPerTunnel: Int? = nil,
@@ -549,6 +563,7 @@ public final class NetWorker {
       applicationPolicyCapacity: applicationPolicyCapacity,
       endpointFilterCapacity: endpointFilterCapacity,
       driverQueueCapacity: driverQueueCapacity,
+      driverQueueByteCapacity: driverQueueByteCapacity,
       streamSourceCapacity: streamSourceCapacity,
       referencedTransmitCapacity: referencedTransmitCapacity,
       referencedTransmitVectorCapacity: referencedTransmitVectorCapacity,
@@ -1683,10 +1698,39 @@ public final class NetWorker {
   private let driverQueueStore: NetEgressQueueStore
   private let driverQueue: NetEgressQueue
   /// Fixed simultaneous driver-publication geometry when no TX bridge is
-  /// attached. A full queue is transmit backpressure.
+  /// attached. Full packet or byte memory is transmit backpressure. The
+  /// hosted default byte geometry is deliberately small; kernel composition
+  /// chooses both dimensions explicitly.
   public let driverQueueCapacity: Int
+  public let driverQueueByteCapacity: Int
 
-  /// Take the driver-bound frames published since the last drain.
+  /// Publications currently waiting for the direct driver drain.
+  public var driverQueueCount: Int { driverQueue.count }
+  /// Copied prefix bytes those publications hold in fixed queue memory.
+  public var driverQueueBytesQueued: Int { driverQueue.bytesQueued }
+
+  /// Inspect the oldest driver-bound frame in fixed queue memory. The byte
+  /// views borrow that memory for the synchronous call; composition copies,
+  /// publishes or otherwise finishes with them inside `body`, then calls
+  /// `removeFirstDriverFrame` when the publication is consumed. Nil means
+  /// the queue is empty.
+  public func withFirstDriverFrame<R>(_ body: (NetEgressFrame) -> R) -> R? {
+    guard let frame = driverQueue.first() else { return nil }
+    return body(frame)
+  }
+
+  /// Retire the oldest driver-bound frame after its synchronous consumer
+  /// has finished with its byte views. False means the queue was empty.
+  @discardableResult
+  public func removeFirstDriverFrame() -> Bool {
+    guard !driverQueue.isEmpty else { return false }
+    driverQueue.removeFirst()
+    return true
+  }
+
+  /// Take the driver-bound frames published since the last drain. This is
+  /// the hosted array rendering; kernel composition uses the fixed frame
+  /// inspection and removal pair above.
   public func drainDriver() -> [NetEgress] {
     var out: [NetEgress] = []
     while let egress = driverQueue.dequeue() { out.append(egress) }
@@ -3589,13 +3633,14 @@ public final class NetWorker {
   /// the endpoint has no already queued datagrams. Queued bytes keep the
   /// legacy copy path so older input is never bypassed by a later call.
   func registerDatagramReceive(
-    _ koid: UInt64, capacity: Int, write: @escaping (ArraySlice<UInt8>) -> Bool
+    _ koid: UInt64, capacity: Int, write: @escaping (PacketBytes) -> Bool
   ) -> UInt64? {
     guard let mailbox = pumpMailbox(koid), mailbox.count == 0 else { return nil }
     let token = nextDirectDatagramToken
     nextDirectDatagramToken = nextDirectDatagramToken &+ 1
     if nextDirectDatagramToken == 0 { nextDirectDatagramToken = 1 }
-    return mailbox.postDirectReceive(token: token, capacity: capacity, write: write) ? token : nil
+    return mailbox.postDirectReceivePacket(token: token, capacity: capacity, write: write)
+      ? token : nil
   }
 
   @discardableResult

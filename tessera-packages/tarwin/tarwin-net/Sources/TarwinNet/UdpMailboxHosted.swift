@@ -271,13 +271,15 @@ public final class UdpMailbox: EndpointPayload {
   public var count: Int { coreBox.core.count }
   public var bytesQueued: Int { coreBox.core.bytesQueued }
   var directReceiveCount: Int { coreBox.core.directReceiveCount }
+  var directCompletionCount: Int { coreBox.core.directCompletionCount }
 
-  /// Register one direct destination. false means closed, duplicate token,
-  /// or the bounded ring metadata is full. Registration is one-shot: input
-  /// removes the entry before writing, so a fault can never write twice.
+  /// Register one direct destination whose synchronous writer consumes
+  /// checked packet memory. false means closed, duplicate token, or the
+  /// bounded ring metadata is full. Registration is one-shot: input removes
+  /// the entry before writing, so a fault can never write twice.
   @discardableResult
-  func postDirectReceive(
-    token: UInt64, capacity: Int, write: @escaping (ArraySlice<UInt8>) -> Bool
+  func postDirectReceivePacket(
+    token: UInt64, capacity: Int, write: @escaping (PacketBytes) -> Bool
   ) -> Bool {
     guard coreBox.core.postDirectReceive(token: token, capacity: capacity) else { return false }
     guard directWrites.insert(token, write: write) else {
@@ -287,6 +289,19 @@ public final class UdpMailbox: EndpointPayload {
       return false
     }
     return true
+  }
+
+  /// Hosted array-slice compatibility form of direct registration. The
+  /// endpoint operation path registers `PacketBytes` directly; this adapter
+  /// remains for tests and object-graph callers still spelled in arrays.
+  @discardableResult
+  func postDirectReceive(
+    token: UInt64, capacity: Int, write: @escaping (ArraySlice<UInt8>) -> Bool
+  ) -> Bool {
+    postDirectReceivePacket(token: token, capacity: capacity) { payload in
+      let copy = copied(payload)
+      return write(copy[...])
+    }
   }
 
   /// Withdraw a still-unfilled registration. A filled entry is already
@@ -408,7 +423,7 @@ public final class UdpMailbox: EndpointPayload {
         looped: looped
       ) { token, bytes in
         guard let write = directWrites.remove(token) else { return false }
-        return write(ip[wire.payload..<wire.payload + bytes.count])
+        return write(bytes)
       }
     }
   }

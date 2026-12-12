@@ -129,6 +129,40 @@ final class MessageRingTests: XCTestCase {
     }
   }
 
+  func testMovingRefusesOverlappingByteStorageWithoutConsumingMessages() {
+    var sourceWords = [UInt64](repeating: 0, count: MessageRing.storageWords(packets: 2)!)
+    var overlappingWords = [UInt64](repeating: 0, count: MessageRing.storageWords(packets: 2)!)
+    var disjointWords = [UInt64](repeating: 0, count: MessageRing.storageWords(packets: 2)!)
+    var room = [UInt8](repeating: 0, count: 16)
+    sourceWords.withUnsafeMutableBufferPointer { sourceStorage in
+      overlappingWords.withUnsafeMutableBufferPointer { overlappingStorage in
+        disjointWords.withUnsafeMutableBufferPointer { disjointStorage in
+          room.withUnsafeMutableBytes { bytes in
+            let sourceRoom = UnsafeMutableRawBufferPointer(rebasing: bytes[0..<8])
+            let overlappingRoom = UnsafeMutableRawBufferPointer(rebasing: bytes[4..<12])
+            let disjointRoom = UnsafeMutableRawBufferPointer(rebasing: bytes[8..<16])
+            let source = MessageRing(formatting: sourceStorage, bytes: sourceRoom, packets: 2)!
+            let overlapping = MessageRing(formatting: overlappingStorage, bytes: overlappingRoom, packets: 2)!
+            let payload: [UInt8] = [1, 2, 3]
+            XCTAssertTrue(payload.withPacketBytes { source.append($0, origin: origin(9)) })
+            XCTAssertFalse(source.move(into: overlapping))
+            XCTAssertEqual(source.count, 1)
+            XCTAssertEqual(source.bytesQueued, payload.count)
+            XCTAssertEqual(overlapping.count, 0)
+            XCTAssertEqual(contents(source.message(at: 0)), payload)
+
+            // Disjoint partitions of one owner allocation are independent
+            // storage and can receive the move.
+            let disjoint = MessageRing(formatting: disjointStorage, bytes: disjointRoom, packets: 2)!
+            XCTAssertTrue(source.move(into: disjoint))
+            XCTAssertEqual(source.count, 0)
+            XCTAssertEqual(contents(disjoint.message(at: 0)), payload)
+          }
+        }
+      }
+    }
+  }
+
   private func withDirect<R>(capacity: Int, _ body: (DirectReceiveList) -> R) -> R {
     var words = [UInt64](
       repeating: 0, count: DirectReceiveList.storageWords(capacity: capacity)!)

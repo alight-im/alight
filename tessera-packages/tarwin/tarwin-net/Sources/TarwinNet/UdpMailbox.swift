@@ -188,6 +188,8 @@ public struct UdpMailboxCore: ~Copyable {
   public var egressBytes: Int { egress.bytesQueued }
   public var egressRoom: Int { egress.room }
   public var directReceiveCount: Int { direct.registered }
+  /// Filled direct destinations whose outcome no operation has consumed.
+  public var directCompletionCount: Int { direct.completed }
   public var corkState: DatagramCork { cork }
 
   /// Move the receive budget inside its fixed memory. Shrinking never drops
