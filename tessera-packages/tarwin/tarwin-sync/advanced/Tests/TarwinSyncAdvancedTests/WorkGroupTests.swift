@@ -3,6 +3,8 @@ import Foundation
 import Synchronization
 import XCTest
 
+private struct ScopedWorkFailure: Error {}
+
 @testable import TarwinSync
 @testable import TarwinSyncAdvanced
 
@@ -665,5 +667,132 @@ final class WorkGroupTests: XCTestCase {
         XCTAssertEqual(fixture.group.done(), .inactive(releases: UInt32(waiters)))
       }
     }
+  }
+
+  /// A scoped work item runs its body exactly once while the item is active
+  /// and completes exactly that item across normal or throwing return. The
+  /// active count the admission raised is therefore exactly restored before
+  /// the result or error escapes.
+  func testScopedWorkReturnsValueAndCompletesAcrossThrow() throws {
+    let fixture = try XCTUnwrap(WorkGroupFixture(initialActive: 0, maximumActive: 4))
+    var machine = WorkGroupMachine()
+
+    let result: BlockingScopedWorkResult<Int> = fixture.group.withActiveWorkBlocking(
+      machine: &machine
+    ) {
+      XCTAssertEqual(fixture.group.snapshot().active, 1)
+      return 31
+    }
+    switch consume result {
+    case .completed(let value):
+      XCTAssertEqual(value, 31)
+    default:
+      XCTFail("uncontended scoped work admission did not complete")
+    }
+    XCTAssertEqual(fixture.group.snapshot().active, 0)
+    XCTAssertTrue(machine.wakes.isEmpty)
+
+    var bodyRuns = 0
+    do {
+      let throwing: BlockingScopedWorkResult<Int> = try fixture.group.withActiveWorkBlocking(
+        machine: &machine
+      ) { () -> Int in
+        bodyRuns += 1
+        throw ScopedWorkFailure()
+      }
+      _ = consume throwing
+      XCTFail("throwing scoped work body returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedWorkFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(fixture.group.snapshot().active, 0)
+    // The epoch is reusable after a throwing scoped section: the drain was
+    // exact rather than stranded at one active item.
+    XCTAssertEqual(fixture.group.add(), .added(active: 1))
+    XCTAssertEqual(fixture.group.done(), .inactive(releases: 0))
+  }
+
+  /// Scoped refusal is the primitive's exact admission evidence. Capacity
+  /// overflow never runs the body and activates nothing.
+  func testScopedWorkAtMaximumRunsNoBodyAndActivatesNothing() throws {
+    let fixture = try XCTUnwrap(
+      WorkGroupFixture(initialActive: 1, maximumActive: 1))
+    var machine = WorkGroupMachine()
+    var bodyRuns = 0
+
+    let result: BlockingScopedWorkResult<Int> = fixture.group.withActiveWorkBlocking(
+      machine: &machine
+    ) {
+      bodyRuns += 1
+      return 1
+    }
+    guard case .atMaximum = consume result else {
+      return XCTFail("capacity overflow was not preserved")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertEqual(fixture.group.snapshot().active, 1)
+  }
+
+  /// The deferred completion is an ordinary exact zero-transition edge: a
+  /// waiter queued while the body held the item active is released in FIFO
+  /// order, and the scheduler machine sees its frozen wake evidence before
+  /// the scoped result returns.
+  func testScopedWorkCompletionReleasesQueuedWaiterThroughMachine() throws {
+    let fixture = try XCTUnwrap(
+      WorkGroupFixture(capacity: 2, initialActive: 0, maximumActive: 2))
+    var machine = WorkGroupMachine()
+
+    let result: BlockingScopedWorkResult<Int> = fixture.group.withActiveWorkBlocking(
+      machine: &machine
+    ) {
+      guard case .queued = fixture.group.wait(thread: 2, context: 20) else {
+        XCTFail("waiter did not queue inside the scoped section")
+        return 0
+      }
+      return 5
+    }
+    guard case .completed(let value) = consume result else {
+      return XCTFail("scoped work admission did not complete")
+    }
+    XCTAssertEqual(value, 5)
+    XCTAssertEqual(machine.wakes.count, 1)
+    XCTAssertEqual(machine.wakes[0].thread, 2)
+    XCTAssertEqual(machine.wakes[0].context, 20)
+    XCTAssertEqual(
+      fixture.group.snapshot(),
+      KernelWorkGroupSnapshot(maximum: 2, active: 0, queued: 0))
+  }
+
+  /// The interrupt-safe scoped form masks exactly the primitive gate
+  /// sections of admission and the deferred completion. The body itself
+  /// runs outside every architecture-masked interval.
+  func testScopedWorkInterruptFormMasksPrimitiveEdgesOnly() throws {
+    let fixture = try XCTUnwrap(WorkGroupFixture(initialActive: 0, maximumActive: 2))
+    var machine = WorkGroupMachine()
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 77
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    let result: BlockingScopedWorkResult<Int> = fixture.group.withActiveWorkBlockingInterrupts(
+      machine: &machine, mask: mask, restore: restore
+    ) {
+      XCTAssertEqual(events, ["mask", "restore:77"])
+      return 9
+    }
+    guard case .completed(let value) = consume result else {
+      return XCTFail("scoped work admission did not complete")
+    }
+    XCTAssertEqual(value, 9)
+    XCTAssertEqual(events, [
+      "mask", "restore:77",
+      "mask", "restore:77",
+    ])
+    XCTAssertEqual(fixture.group.snapshot().active, 0)
   }
 }

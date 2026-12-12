@@ -1,6 +1,22 @@
 import TarwinSync
 import TarwinSyncAdvanced
 
+/// Result of a scoped current-thread semaphore-permit critical section.
+/// `.completed` means the bound identity acquired one permit, the body ran
+/// once while holding it and exactly one permit was published back before
+/// return, including when the body threw. The admission cases preserve the
+/// primitive's evidence, while `.unbound` means the calling host thread
+/// owned no machine binding and neither primitive state nor the body was
+/// touched.
+public enum HostedBlockingScopedPermitResult<R: ~Copyable>: ~Copyable {
+  case completed(R)
+  case timeout
+  case cancelled
+  case full
+  case invalid
+  case unbound
+}
+
 /// Current-thread blocking forms of the hosted counting semaphore, countdown
 /// latch, event and fixed-party barrier.
 ///
@@ -49,6 +65,59 @@ extension HostedSemaphore {
       thread: thread, context: context, pause: pause,
       deadline: deadline, machine: &boundary,
       mask: mask, restore: restore)
+  }
+
+  /// Run `body` inside one bound blocking permit acquisition. The identity
+  /// is resolved once at entry, the primitive's hidden admission ticket
+  /// never escapes, and the exact one-count publication is deferred across
+  /// normal or throwing return. Refusals preserve exact acquisition
+  /// evidence; `.unbound` runs neither admission nor body.
+  public func withPermitCurrentThreadBlocking<R: ~Copyable>(
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedPermitResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try semaphore.withPermitBlocking(
+      thread: thread, context: context, pause: pause,
+      deadline: deadline, machine: &boundary, body)
+    {
+    case .completed(let value): return .completed(value)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withPermitCurrentThreadBlocking`. The exact
+  /// mask/restore pair remains scoped to primitive gate sections; neither
+  /// host parking nor the body is interrupt-masked.
+  public func withPermitCurrentThreadBlockingInterrupts<R: ~Copyable>(
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedPermitResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try semaphore.withPermitBlockingInterrupts(
+      thread: thread, context: context, pause: pause,
+      deadline: deadline, machine: &boundary,
+      mask: mask, restore: restore, body)
+    {
+    case .completed(let value): return .completed(value)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
   }
 }
 

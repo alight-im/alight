@@ -10,7 +10,9 @@ import PackageDescription
 // execution whose throwing attempts are abandoned before their error escapes,
 // fixed lock-free word rings, bounded
 // blocking word queues with atomic caller-sized transfer batches, scoped
-// sleeping mutex and reader-writer critical sections that release exact
+// semaphore permit and work-group activity sections that republish or
+// complete their exact counted unit across normal or throwing return,
+// scoped sleeping mutex and reader-writer critical sections that release exact
 // ownership across normal or throwing return, including scoped continuous
 // ownership-transition sections whose hidden read-to-write conversion or
 // write-to-read downgrade still retires every intermediate ownership across

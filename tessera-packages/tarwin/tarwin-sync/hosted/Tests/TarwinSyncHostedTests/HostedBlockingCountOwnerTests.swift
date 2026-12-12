@@ -5,6 +5,8 @@ import TarwinSyncAdvanced
 import TarwinSyncHosted
 import XCTest
 
+private struct CountOwnerScopedFailure: Error {}
+
 private final class CountOwnerResultBox<Value>: @unchecked Sendable {
   private let lock = NSLock()
   private var stored: Value?
@@ -239,5 +241,148 @@ final class HostedBlockingCountOwnerTests: XCTestCase {
     // Admission and retraction are separate masked edges, so at least two
     // pairs must have occurred.
     XCTAssertGreaterThanOrEqual(events.filter { $0 == "mask" }.count, 2)
+  }
+
+  /// An unbound scoped permit form answers `.unbound` before touching
+  /// primitive state and never runs the body.
+  func testScopedPermitUnboundRunsNoBodyAndDoesNotMutate() throws {
+    let machine = HostedBlockingMachine()
+    let semaphore = try XCTUnwrap(
+      HostedSemaphore(capacity: 2, initialPermits: 1, maximumPermits: 2))
+    var bodyRuns = 0
+
+    let result: HostedBlockingScopedPermitResult<Int> = semaphore.withPermitCurrentThreadBlocking(
+      context: 1, machine: machine
+    ) {
+      bodyRuns += 1
+      return 1
+    }
+    guard case .unbound = consume result else {
+      return XCTFail("unbound scoped permit was not refused")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertEqual(semaphore.semaphore.permitCount(), 1)
+    XCTAssertEqual(semaphore.semaphore.queuedCount(), 0)
+  }
+
+  /// A bound scoped permit runs the body once while the permit count is
+  /// consumed and republishes exactly one permit across normal and throwing
+  /// return, so the hosted composition never strands acquired counting
+  /// state.
+  func testScopedPermitBoundSectionRepublishesAcrossThrow() throws {
+    let semaphore = try XCTUnwrap(
+      HostedSemaphore(capacity: 2, initialPermits: 1, maximumPermits: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    let result: HostedBlockingScopedPermitResult<Int> = semaphore.withPermitCurrentThreadBlocking(
+      context: 11, machine: machine
+    ) {
+      XCTAssertEqual(semaphore.semaphore.permitCount(), 0)
+      return 31
+    }
+    guard case .completed(let value) = consume result else {
+      return XCTFail("bound scoped permit did not complete")
+    }
+    XCTAssertEqual(value, 31)
+    XCTAssertEqual(semaphore.semaphore.permitCount(), 1)
+
+    var bodyRuns = 0
+    do {
+      let throwing: HostedBlockingScopedPermitResult<Int> = try semaphore.withPermitCurrentThreadBlocking(
+        context: 11, machine: machine
+      ) { () -> Int in
+        bodyRuns += 1
+        throw CountOwnerScopedFailure()
+      }
+      _ = consume throwing
+      XCTFail("throwing scoped permit body returned normally")
+    } catch {
+      XCTAssertTrue(error is CountOwnerScopedFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(semaphore.semaphore.permitCount(), 1)
+  }
+
+  /// The deferred publication of a bound scoped permit is the primitive's
+  /// ordinary exact FIFO grant edge: a waiter parked while the body holds
+  /// the permit is resumed by direct transfer before the scoped section
+  /// returns.
+  func testScopedPermitReleaseTransfersToBoundWaiter() throws {
+    let semaphore = try XCTUnwrap(
+      HostedSemaphore(capacity: 2, initialPermits: 1, maximumPermits: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    let waiterBox = CountOwnerResultBox<CountOwnerAsync<BlockingAcquireEnd?>>()
+    let result: HostedBlockingScopedPermitResult<Int> = semaphore.withPermitCurrentThreadBlocking(
+      context: 11, machine: machine
+    ) { () -> Int in
+      let waiter = runCountOwnerAsync {
+        XCTAssertTrue(machine.bindCurrentThread(2))
+        defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+        return semaphore.waitCurrentThreadBlocking(context: 21, machine: machine)
+      }
+      waiterBox.store(waiter)
+      XCTAssertTrue(waitForCountOwner { machine.isParked(thread: 2) })
+      return 5
+    }
+    guard case .completed(let value) = consume result else {
+      return XCTFail("bound scoped permit did not complete")
+    }
+    XCTAssertEqual(value, 5)
+    // The scoped release already published the direct transfer before the
+    // result returned, so the parked waiter resumes as acquired.
+    let waiter = try XCTUnwrap(waiterBox.load())
+    XCTAssertEqual(finishCountOwner(waiter), .acquired)
+    XCTAssertEqual(semaphore.semaphore.permitCount(), 0)
+    XCTAssertEqual(semaphore.semaphore.queuedCount(), 0)
+  }
+
+  /// Concurrent scoped permit sections over a one-permit semaphore are
+  /// mutual exclusion with exact conservation: because every section
+  /// republishes its permit before returning, the protected non-atomic
+  /// counter never observes a torn increment and the final count is the
+  /// exact iteration total rather than a race-truncated one.
+  func testScopedPermitConcurrentSectionsConservePermits() throws {
+    let semaphore = try XCTUnwrap(
+      HostedSemaphore(capacity: 8, initialPermits: 1, maximumPermits: 1))
+    let machine = HostedBlockingMachine()
+    let threads = 4
+    let iterations = 150
+    let counter = CountOwnerResultBox<Int>()
+    counter.store(0)
+    let group = DispatchGroup()
+
+    for index in 0..<threads {
+      group.enter()
+      DispatchQueue.global().async {
+        XCTAssertTrue(machine.bindCurrentThread(UInt64(index + 1)))
+        for _ in 0..<iterations {
+          let deadline = HostedBlockingMachine.monotonicNow() + 5_000_000_000
+          let section: HostedBlockingScopedPermitResult<Void> = semaphore.withPermitCurrentThreadBlocking(
+            context: UInt64(index), deadline: deadline, machine: machine
+          ) {
+            // A non-atomic read-modify-write inside the section. Any
+            // overlapping pair of sections tears this increment.
+            let current = counter.load() ?? 0
+            counter.store(current + 1)
+          }
+          guard case .completed = consume section else {
+            XCTFail("scoped permit section did not complete")
+            break
+          }
+        }
+        XCTAssertTrue(machine.unbindCurrentThread())
+        group.leave()
+      }
+    }
+
+    XCTAssertEqual(group.wait(timeout: .now() + 30), .success)
+    XCTAssertEqual(counter.load(), threads * iterations)
+    XCTAssertEqual(semaphore.semaphore.permitCount(), 1)
+    XCTAssertEqual(semaphore.semaphore.queuedCount(), 0)
   }
 }

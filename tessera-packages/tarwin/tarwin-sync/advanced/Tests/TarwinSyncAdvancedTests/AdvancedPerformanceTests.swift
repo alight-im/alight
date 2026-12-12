@@ -210,6 +210,72 @@ private final class TimeoutMachine:
   func publishRwInheritance(_ state: RwOwnerState) { rwPublications &+= 1 }
 }
 
+/// Fixed pinned storage for one work group.
+private final class WorkGroupFixture: @unchecked Sendable {
+  let state: UnsafeMutablePointer<KernelWorkGroupState>
+  let sleepers: UnsafeMutableBufferPointer<WaitQueueSleeper>
+  let head: UnsafeMutablePointer<Int>
+  let tail: UnsafeMutablePointer<Int>
+  let group: KernelWorkGroup
+
+  init?(capacity: Int, initialActive: UInt64 = 0, maximumActive: UInt64 = 1 << 20) {
+    let state = UnsafeMutablePointer<KernelWorkGroupState>.allocate(capacity: 1)
+    let sleepers = UnsafeMutableBufferPointer<WaitQueueSleeper>.allocate(capacity: capacity)
+    let head = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+    let tail = UnsafeMutablePointer<Int>.allocate(capacity: 1)
+    state.initialize(to: KernelWorkGroupState())
+    sleepers.initialize(repeating: WaitQueueSleeper())
+    head.initialize(to: -1)
+    tail.initialize(to: -1)
+    guard let queue = KernelWaitQueue(sleepers: sleepers, head: head, tail: tail),
+      let group = KernelWorkGroup(
+        state: state, queue: consume queue,
+        initialActive: initialActive, maximumActive: maximumActive)
+    else {
+      state.deinitialize(count: 1)
+      state.deallocate()
+      sleepers.deinitialize()
+      sleepers.deallocate()
+      head.deinitialize(count: 1)
+      head.deallocate()
+      tail.deinitialize(count: 1)
+      tail.deallocate()
+      return nil
+    }
+    self.state = state
+    self.sleepers = sleepers
+    self.head = head
+    self.tail = tail
+    self.group = group
+  }
+
+  deinit {
+    state.deinitialize(count: 1)
+    state.deallocate()
+    sleepers.deinitialize()
+    sleepers.deallocate()
+    head.deinitialize(count: 1)
+    head.deallocate()
+    tail.deinitialize(count: 1)
+    tail.deallocate()
+  }
+}
+
+/// Machine whose park and wake edges are silent. Uncontended scoped sections
+/// never reach either; the machine exists only because the blocking
+/// composition is typed over it.
+private final class SilentWaitMachine: WaitQueueBlockingMachine, @unchecked Sendable {
+  var parks = 0
+  var wakes = 0
+
+  func parkWait(_ ticket: WaitTicket, deadline: UInt64) -> BlockingParkEnd {
+    parks &+= 1
+    return .woken
+  }
+
+  func wakeWait(_ wake: WaitWake) { wakes &+= 1 }
+}
+
 final class AdvancedPerformanceTests: XCTestCase {
 
   /// Permit transfer and readmission are the semaphore's hot path. Keep the
@@ -635,5 +701,67 @@ final class AdvancedPerformanceTests: XCTestCase {
     XCTAssertGreaterThan(cycles, 0)
     XCTAssertEqual(releases, cycles * capacity)
     XCTAssertEqual(fixture.event.queuedCount(), 0)
+  }
+
+  /// An uncontended scoped permit section is exactly one immediate
+  /// acquisition and one publication: two constant-time gate round trips
+  /// with no park, no wake and no capacity-dependent work. The measured
+  /// loop pins the scoped composition to that cost rather than letting the
+  /// deferred release grow into a scan or an allocation.
+  func testScopedPermitUncontendedTurnoverBenchmark() throws {
+    let fixture = try XCTUnwrap(
+      SemaphoreFixture(capacity: 8, initialPermits: 1, maximumPermits: 1))
+    var machine = SilentWaitMachine()
+    var sections = 0
+    var failed = false
+    measure {
+      for _ in 0..<1024 {
+        let section: BlockingScopedPermitResult<Void> = fixture.semaphore.withPermitBlocking(
+          thread: 1, context: 1, machine: &machine
+        ) {}
+        guard case .completed = consume section else {
+          failed = true
+          continue
+        }
+        sections &+= 1
+      }
+    }
+    XCTAssertFalse(failed)
+    XCTAssertGreaterThan(sections, 0)
+    XCTAssertEqual(machine.parks, 0)
+    XCTAssertEqual(machine.wakes, 0)
+    XCTAssertEqual(fixture.semaphore.permitCount(), 1)
+    XCTAssertEqual(fixture.semaphore.queuedCount(), 0)
+  }
+
+  /// An uncontended scoped work-group section is one batch-validated
+  /// admission and one completion that drains an otherwise idle group: two
+  /// constant-time gate round trips whose zero transition publishes no wake
+  /// because no waiter exists. The measured loop pins the scoped pairing to
+  /// that cost across repeated activity epochs.
+  func testScopedWorkUncontendedTurnoverBenchmark() throws {
+    let fixture = try XCTUnwrap(
+      WorkGroupFixture(capacity: 8, initialActive: 0, maximumActive: 1))
+    var machine = SilentWaitMachine()
+    var sections = 0
+    var failed = false
+    measure {
+      for _ in 0..<1024 {
+        let section: BlockingScopedWorkResult<Void> = fixture.group.withActiveWorkBlocking(
+          machine: &machine
+        ) {}
+        guard case .completed = consume section else {
+          failed = true
+          continue
+        }
+        sections &+= 1
+      }
+    }
+    XCTAssertFalse(failed)
+    XCTAssertGreaterThan(sections, 0)
+    XCTAssertEqual(machine.parks, 0)
+    XCTAssertEqual(machine.wakes, 0)
+    XCTAssertEqual(fixture.group.snapshot().active, 0)
+    XCTAssertEqual(fixture.group.snapshot().queued, 0)
   }
 }

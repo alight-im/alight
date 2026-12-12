@@ -31,8 +31,9 @@ import PackageDescription
 // work group, counting semaphore, countdown latch, event, fixed-party
 // barrier, wait queue, completion, edge wait queue, thread parker and
 // bounded word queue whose kernel-thread identity is the machine binding's,
-// plus scoped bound critical sections of the sleeping mutex and reader-writer
-// lock whose hidden ownership is released across normal or throwing return,
+// plus scoped bound critical sections of the sleeping mutex, reader-writer
+// lock and counting semaphore whose hidden ownership or exact permit is
+// released across normal or throwing return,
 // including bound continuous conversion and downgrade scopes whose refused
 // transitions still release their intermediate ownership before the exact
 // evidence returns.

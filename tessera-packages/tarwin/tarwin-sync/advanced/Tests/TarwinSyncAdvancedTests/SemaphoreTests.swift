@@ -4,6 +4,8 @@ import XCTest
 @testable import TarwinSync
 @testable import TarwinSyncAdvanced
 
+private struct ScopedPermitFailure: Error {}
+
 /// Fixed pinned storage for one counting semaphore. The reference object is
 /// only the host test's pinning box; the primitive remains noncopyable and
 /// performs no allocation after initialization.
@@ -434,5 +436,199 @@ final class SemaphoreTests: XCTestCase {
     XCTAssertGreaterThan(pauses.load(ordering: .relaxed), 0)
     XCTAssertEqual(fixture.semaphore.queuedCount(), 0)
     XCTAssertEqual(fixture.semaphore.permitCount(), 0)
+  }
+
+  /// A scoped permit runs its body exactly once while holding the permit
+  /// and republishes exactly one permit across normal or throwing return.
+  /// The permit count the acquisition consumed is therefore exactly
+  /// restored before the result or error escapes.
+  func testScopedPermitReturnsValueAndRepublishesAcrossThrow() throws {
+    let fixture = try XCTUnwrap(SemaphoreFixture(initial: 1, maximum: 2))
+    var machine = SemaphoreMachine()
+
+    let result: BlockingScopedPermitResult<Int> = fixture.semaphore.withPermitBlocking(
+      thread: 1, context: 101, machine: &machine
+    ) {
+      XCTAssertEqual(fixture.semaphore.permitCount(), 0)
+      return 31
+    }
+    switch consume result {
+    case .completed(let value):
+      XCTAssertEqual(value, 31)
+    default:
+      XCTFail("uncontended scoped permit acquisition did not complete")
+    }
+    XCTAssertTrue(machine.waitParks.isEmpty)
+    XCTAssertEqual(fixture.semaphore.permitCount(), 1)
+
+    var bodyRuns = 0
+    do {
+      let throwing: BlockingScopedPermitResult<Int> = try fixture.semaphore.withPermitBlocking(
+        thread: 1, context: 101, machine: &machine
+      ) { () -> Int in
+        bodyRuns += 1
+        throw ScopedPermitFailure()
+      }
+      _ = consume throwing
+      XCTFail("throwing scoped permit body returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedPermitFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(fixture.semaphore.permitCount(), 1)
+    XCTAssertTrue(fixture.semaphore.tryWait())
+    XCTAssertEqual(fixture.semaphore.permitCount(), 0)
+  }
+
+  /// Scoped refusal is the primitive's exact blocking-admission evidence.
+  /// A deadline winning before grant removes the queued ticket and leaves
+  /// no permit behind; invalid thread zero and full fixed storage never run
+  /// the body and consume nothing.
+  func testScopedPermitRefusalsRunNoBodyAndAcquireNothing() throws {
+    let fixture = try XCTUnwrap(SemaphoreFixture(capacity: 1, initial: 0, maximum: 2))
+    var machine = SemaphoreMachine()
+    machine.waitEnds = [.timeout]
+    var bodyRuns = 0
+
+    let timedOut: BlockingScopedPermitResult<Int> = fixture.semaphore.withPermitBlocking(
+      thread: 1, context: 10, deadline: 12, machine: &machine
+    ) {
+      bodyRuns += 1
+      return 1
+    }
+    guard case .timeout = consume timedOut else {
+      return XCTFail("scoped permit did not preserve timeout evidence")
+    }
+    XCTAssertEqual(machine.waitParks.count, 1)
+    XCTAssertEqual(fixture.semaphore.queuedCount(), 0)
+    XCTAssertEqual(fixture.semaphore.permitCount(), 0)
+
+    let invalid: BlockingScopedPermitResult<Int> = fixture.semaphore.withPermitBlocking(
+      thread: 0, context: 10, machine: &machine
+    ) {
+      bodyRuns += 1
+      return 1
+    }
+    guard case .invalid = consume invalid else {
+      return XCTFail("thread zero was not refused")
+    }
+
+    guard case .queued = fixture.semaphore.wait(thread: 7, context: 70) else {
+      return XCTFail("fixture waiter did not queue")
+    }
+    machine.waitEnds = []
+    let full: BlockingScopedPermitResult<Int> = fixture.semaphore.withPermitBlocking(
+      thread: 2, context: 20, machine: &machine
+    ) {
+      bodyRuns += 1
+      return 1
+    }
+    guard case .full = consume full else {
+      return XCTFail("exhausted fixed storage was not reported")
+    }
+    XCTAssertEqual(machine.waitParks.count, 1)
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertEqual(fixture.semaphore.queuedCount(), 1)
+    XCTAssertEqual(fixture.semaphore.permitCount(), 0)
+  }
+
+  /// The deferred publication is an ordinary exact FIFO grant edge: a
+  /// waiter queued while the body held the permit receives the direct
+  /// transfer, and the scheduler machine sees its frozen wake evidence
+  /// before the scoped result returns.
+  func testScopedPermitReleaseTransfersDirectlyToQueuedWaiter() throws {
+    let fixture = try XCTUnwrap(SemaphoreFixture(capacity: 2, initial: 1, maximum: 2))
+    var machine = SemaphoreMachine()
+
+    let result: BlockingScopedPermitResult<Int> = fixture.semaphore.withPermitBlocking(
+      thread: 1, context: 10, machine: &machine
+    ) {
+      guard case .queued = fixture.semaphore.wait(thread: 2, context: 20) else {
+        XCTFail("waiter did not queue inside the scoped section")
+        return 0
+      }
+      return 5
+    }
+    guard case .completed(let value) = consume result else {
+      return XCTFail("scoped permit acquisition did not complete")
+    }
+    XCTAssertEqual(value, 5)
+    XCTAssertEqual(machine.wakes.count, 1)
+    XCTAssertEqual(machine.wakes[0].thread, 2)
+    XCTAssertEqual(machine.wakes[0].context, 20)
+    XCTAssertEqual(fixture.semaphore.queuedCount(), 0)
+    // The permit was transferred to the waiter, not published as free
+    // storage: nothing remains for a later consumer until that grant is
+    // itself republished.
+    XCTAssertEqual(fixture.semaphore.permitCount(), 0)
+    XCTAssertFalse(fixture.semaphore.tryWait())
+  }
+
+  /// The interrupt-safe scoped form masks exactly the primitive gate
+  /// sections of admission and the deferred publication. The body itself
+  /// runs outside every architecture-masked interval.
+  func testScopedPermitInterruptFormMasksPrimitiveEdgesOnly() throws {
+    let fixture = try XCTUnwrap(SemaphoreFixture(initial: 1, maximum: 2))
+    var machine = SemaphoreMachine()
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 77
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    let result: BlockingScopedPermitResult<Int> = fixture.semaphore.withPermitBlockingInterrupts(
+      thread: 1, context: 10, machine: &machine,
+      mask: mask, restore: restore
+    ) {
+      XCTAssertEqual(events, ["mask", "restore:77"])
+      return 9
+    }
+    guard case .completed(let value) = consume result else {
+      return XCTFail("scoped permit acquisition did not complete")
+    }
+    XCTAssertEqual(value, 9)
+    XCTAssertEqual(events, [
+      "mask", "restore:77",
+      "mask", "restore:77",
+    ])
+    XCTAssertEqual(fixture.semaphore.permitCount(), 1)
+  }
+
+  /// Grant-before-timeout linearization is preserved through the scoped
+  /// form: when the direct transfer wins before the deadline resume, the
+  /// admission is an acquisition, the body runs and the deferred
+  /// publication still republishes exactly one permit. Nothing about the
+  /// racing scheduler edge leaks into the section's counting.
+  func testScopedPermitGrantBeforeTimeoutRunsBodyAndRepublishes() throws {
+    let fixture = try XCTUnwrap(SemaphoreFixture(capacity: 2, initial: 0, maximum: 2))
+    var machine = SemaphoreMachine()
+    machine.onParkWait = { machine, _ in
+      XCTAssertEqual(
+        fixture.semaphore.signal { wake in machine.wakeWait(wake) },
+        .signaled(grants: 1, freePermits: 0))
+      return .timeout
+    }
+
+    var bodyRuns = 0
+    let result: BlockingScopedPermitResult<Int> = fixture.semaphore.withPermitBlocking(
+      thread: 1, context: 10, deadline: 12, machine: &machine
+    ) {
+      bodyRuns += 1
+      return 7
+    }
+    guard case .completed(let value) = consume result else {
+      return XCTFail("grant-before-timeout acquisition did not complete")
+    }
+    XCTAssertEqual(value, 7)
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(machine.wakes.count, 1)
+    XCTAssertEqual(machine.wakes[0].thread, 1)
+    // The transferred permit was held through the body and republished as
+    // free storage because no waiter remained at the release edge.
+    XCTAssertEqual(fixture.semaphore.permitCount(), 1)
+    XCTAssertEqual(fixture.semaphore.queuedCount(), 0)
   }
 }

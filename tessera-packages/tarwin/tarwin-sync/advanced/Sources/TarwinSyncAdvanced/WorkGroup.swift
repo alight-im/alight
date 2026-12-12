@@ -106,6 +106,22 @@ public enum BlockingWorkGroupEnd: Equatable, Sendable {
   case invalid
 }
 
+/// Result of a scoped work-group activity section. `.completed` means one
+/// work item was admitted, the body ran exactly once while it was active
+/// and exactly that item was completed before the result returned,
+/// including when the body threw. Every other case is the exact admission
+/// evidence and means the body did not run and no item is active. A work
+/// item carries no owner identity, so unlike scoped sleeping-lock
+/// ownership the completion edge cannot validate the finisher; the
+/// exact-completion guarantee is instead structural in the scoped
+/// composition, which never completes the admitted item through any other
+/// path.
+public enum BlockingScopedWorkResult<R: ~Copyable>: ~Copyable {
+  case completed(R)
+  case atMaximum
+  case invalid
+}
+
 /// Fixed-storage dynamically counted work-completion group.
 ///
 /// A work group is the reusable fan-in edge neither a countdown latch nor a
@@ -476,5 +492,77 @@ public struct KernelWorkGroup: ~Copyable {
       count: count,
       mask: mask, restore: restore,
       release: { machine.wakeWait($0) })
+  }
+
+  /// Run `body` as exactly one active work item and complete that item
+  /// before returning, including when the body throws. Admission never
+  /// parks: `.atMaximum` and `.invalid` are the exact non-scoped admission
+  /// evidence and mean the body did not run and no work item is active.
+  ///
+  /// A work item carries no owner identity, so unlike scoped sleeping-lock
+  /// ownership the completion edge cannot validate the finisher; the
+  /// exact-completion guarantee is instead structural in this composition,
+  /// which never completes the admitted item through any other path. When
+  /// the deferred completion drains the active count to zero, the exact
+  /// FIFO release batch is forwarded to the same machine before the result
+  /// or error escapes. `.underflow` or `.invalid` of that completion after
+  /// a proven admission is accounting corruption rather than body evidence
+  /// — the admitted item itself proves one unit of the active count — and
+  /// traps.
+  @_semantics("tarwin.context.any")
+  public borrowing func withActiveWorkBlocking<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedWorkResult<R> {
+    switch add(pause: pause) {
+    case .added:
+      defer {
+        switch doneBlocking(count: 1, pause: pause, machine: &machine) {
+        case .active, .inactive:
+          break
+        case .underflow, .invalid:
+          preconditionFailure("scoped work completion contradicted proven admission")
+        }
+      }
+      return .completed(try body())
+    case .atMaximum:
+      return .atMaximum
+    case .invalid:
+      return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withActiveWorkBlocking`. The mask/restore pair
+  /// wraps only the activity-gate sections of admission and the deferred
+  /// completion, exactly as in the underlying interrupt forms. The caller
+  /// body is never part of that architecture-masked interval.
+  @_semantics("tarwin.context.any")
+  public borrowing func withActiveWorkBlockingInterrupts<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedWorkResult<R> {
+    switch addInterrupts(pause: pause, mask: mask, restore: restore) {
+    case .added:
+      defer {
+        switch doneBlockingInterrupts(
+          count: 1, pause: pause, machine: &machine,
+          mask: mask, restore: restore)
+        {
+        case .active, .inactive:
+          break
+        case .underflow, .invalid:
+          preconditionFailure("scoped work completion contradicted proven admission")
+        }
+      }
+      return .completed(try body())
+    case .atMaximum:
+      return .atMaximum
+    case .invalid:
+      return .invalid
+    }
   }
 }

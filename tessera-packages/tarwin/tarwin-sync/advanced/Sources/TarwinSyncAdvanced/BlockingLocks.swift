@@ -51,6 +51,23 @@ public enum BlockingScopedLockResult<R: ~Copyable>: ~Copyable {
   case invalid
 }
 
+/// Result of a scoped semaphore-permit critical section. `.completed` means
+/// one permit was acquired, the body ran exactly once while holding it and
+/// exactly one permit was published back before the result returned,
+/// including when the body threw. Every other case is the exact
+/// blocking-admission evidence and means the body did not run and no permit
+/// is held. A semaphore permit carries no owner identity, so unlike scoped
+/// sleeping-lock ownership the release edge cannot validate the holder; the
+/// exact-publication guarantee is instead structural in this composition,
+/// which never publishes the acquired permit through any other path.
+public enum BlockingScopedPermitResult<R: ~Copyable>: ~Copyable {
+  case completed(R)
+  case timeout
+  case cancelled
+  case full
+  case invalid
+}
+
 /// Result of a scoped read-to-write ownership-transition critical section.
 /// `.completed` means shared acquisition won, conversion to exclusive
 /// ownership won, the body ran exactly once as writer and the write ownership
@@ -2269,6 +2286,95 @@ extension KernelSemaphore {
       count: count,
       wake: { wake in machine.wakeWait(wake) },
       mask: mask, restore: restore)
+  }
+
+  /// Run `body` holding exactly one acquired permit and publish that permit
+  /// back before returning, including when the body throws. The admission
+  /// ticket, if one exists, never escapes the primitive's blocking
+  /// composition; `.timeout`, `.cancelled`, `.full` and `.invalid` preserve
+  /// the non-scoped acquisition evidence and run no body.
+  ///
+  /// Grant or free-permit evidence published by the deferred release is
+  /// forwarded to the same machine before the result or error escapes.
+  /// `.atMaximum` of that release after a proven acquisition is counting
+  /// corruption rather than body evidence — the held permit itself proves
+  /// one unit of invariant capacity — and traps.
+  @_semantics("tarwin.context.any")
+  public borrowing func withPermitBlocking<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    thread: UInt64,
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedPermitResult<R> {
+    switch waitBlocking(
+      thread: thread, context: context, pause: pause,
+      deadline: deadline, machine: &machine)
+    {
+    case .acquired:
+      defer {
+        switch signalBlocking(count: 1, pause: pause, machine: &machine) {
+        case .signaled:
+          break
+        case .atMaximum, .invalid:
+          preconditionFailure("scoped semaphore permit publication contradicted proven acquisition")
+        }
+      }
+      return .completed(try body())
+    case .timeout:
+      return .timeout
+    case .cancelled:
+      return .cancelled
+    case .full:
+      return .full
+    case .invalid:
+      return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withPermitBlocking`. The mask/restore pair
+  /// wraps only the count-gate sections in admission, timeout or
+  /// cancellation resolution and the deferred publication, exactly as in
+  /// the underlying interrupt forms. Neither scheduler parking nor the
+  /// caller body is part of that architecture-masked interval.
+  @_semantics("tarwin.context.any")
+  public borrowing func withPermitBlockingInterrupts<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    thread: UInt64,
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedPermitResult<R> {
+    switch waitBlockingInterrupts(
+      thread: thread, context: context, pause: pause,
+      deadline: deadline, machine: &machine, mask: mask, restore: restore)
+    {
+    case .acquired:
+      defer {
+        switch signalBlockingInterrupts(
+          count: 1, pause: pause, machine: &machine,
+          mask: mask, restore: restore)
+        {
+        case .signaled:
+          break
+        case .atMaximum, .invalid:
+          preconditionFailure("scoped semaphore permit publication contradicted proven acquisition")
+        }
+      }
+      return .completed(try body())
+    case .timeout:
+      return .timeout
+    case .cancelled:
+      return .cancelled
+    case .full:
+      return .full
+    case .invalid:
+      return .invalid
+    }
   }
 }
 
