@@ -235,6 +235,42 @@ public struct KernelVector<Element>: ~Copyable {
     return removed
   }
 
+  /// Move every live element into caller-owned uninitialized output storage
+  /// in exact vector index order, keeping the vector allocation for reuse.
+  /// `nil` means the output cannot hold the live population; in that case the
+  /// vector is left completely unchanged. Otherwise the returned count names
+  /// exactly the initialized prefix of `output`, while the vector is empty:
+  /// controlled teardown can destroy, reuse or inspect those elements without
+  /// reverse-order `popLast` spelling or an order-preserving removal scan.
+  ///
+  /// The output storage is borrowed only for the duration of the call. It
+  /// must be valid, exclusive, uninitialized and disjoint from the vector's
+  /// allocation for at least `count` elements. Elements past the returned
+  /// prefix are not written. This operation moves rather than deinitializes:
+  /// ownership of every element is transferred exactly once. Cost is linear
+  /// in the live population, never in unused reserved capacity.
+  // Invariant: The caller of this `@unsafe` method vouches that `output`
+  // names uninitialized, exclusive storage for `outputCapacity` elements and
+  // is disjoint from the vector allocation. The capacity check happens before
+  // any mutation; `live <= outputCapacity` thereafter, so the move-initialized
+  // output prefix is in bounds. `storage` holds `capacity` elements of
+  // `stride` bytes, aligned for `Element`, exactly the first `live` of them
+  // initialized; `moveInitialize` moves each once, after which those source
+  // slots are outside the vector's initialized population.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func drain(
+    into output: UnsafeMutablePointer<Element>, capacity outputCapacity: Int
+  ) -> Int? {
+    guard outputCapacity >= 0, outputCapacity >= count else { return nil }
+    let live = count
+    if live == 0 { return 0 }
+    guard let storage = unsafe storage else { return nil }
+    let source = unsafe storage.assumingMemoryBound(to: Element.self)
+    unsafe output.moveInitialize(from: source, count: live)
+    count = 0
+    return live
+  }
+
   /// Deinitialize every element while keeping the allocation for reuse.
   // Invariant: `storage` holds `capacity` elements of `stride` bytes, aligned
   // for `Element`, of which exactly the first `count` are initialized. Pointers

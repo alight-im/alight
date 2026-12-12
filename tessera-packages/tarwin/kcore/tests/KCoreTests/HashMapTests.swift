@@ -192,6 +192,109 @@ private struct MapTestAllocator: KernelAllocator {
   }
   check(map.count == reference.count)
   for probe in UInt64(0)..<600 { check(map.value(for: probe) == reference[probe]) }
+
+  // Draining after hostile insertion/removal runs transfers exactly the same
+  // key/value population as the reference, independent of mechanical slot
+  // order and with no occupancy byte left behind.
+  let outputCapacity = max(1, reference.count)
+  let keys = UnsafeMutablePointer<UInt64>.allocate(capacity: outputCapacity)
+  let values = UnsafeMutablePointer<UInt64>.allocate(capacity: outputCapacity)
+  defer {
+    keys.deallocate()
+    values.deallocate()
+  }
+  let drained = unsafe map.drain(
+    keysInto: keys, valuesInto: values, capacity: reference.count)
+  check(drained == reference.count)
+  check(map.isEmpty)
+  var drainedReference: [UInt64: UInt64] = [:]
+  for index in 0..<reference.count {
+    drainedReference[keys[index]] = values[index]
+  }
+  check(drainedReference == reference)
+  values.deinitialize(count: reference.count)
+
+  map.destroy(allocator: &allocator)
+  check(allocator.liveAllocations == 0)
+}
+
+@Test func kernelHashMapDrainTransfersExactKeyValueOwnership() {
+  var allocator = MapTestAllocator()
+  var map = KernelHashMap<UInt64>(typeIdentity: 0x2000_0005, seed: 0x51ed)
+  var reference: [UInt64: UInt64] = [:]
+  for key in UInt64(0)..<37 {
+    let storedKey = key &* 0x1_0000_0001
+    let value = key &* 17 &+ 3
+    reference[storedKey] = value
+    guard case .inserted = map.update(value, for: storedKey, allocator: &allocator, context: .anyContext)
+    else {
+      Issue.record("drain fixture insert failed")
+      return
+    }
+  }
+
+  let keys = UnsafeMutablePointer<UInt64>.allocate(capacity: 37)
+  let values = UnsafeMutablePointer<UInt64>.allocate(capacity: 37)
+  defer {
+    keys.deallocate()
+    values.deallocate()
+  }
+
+  let beforeCount = map.count
+  let beforeSlots = map.slotCount
+  let short = unsafe map.drain(keysInto: keys, valuesInto: values, capacity: 36)
+  check(short == nil)
+  check(map.count == beforeCount)
+  check(map.slotCount == beforeSlots)
+  for (key, value) in reference {
+    check(map.value(for: key) == value)
+  }
+
+  let drained = unsafe map.drain(keysInto: keys, valuesInto: values, capacity: 37)
+  check(drained == 37)
+  check(map.count == 0)
+  check(map.isEmpty)
+  check(map.entry(from: 0) == nil)
+  var drainedReference: [UInt64: UInt64] = [:]
+  for index in 0..<37 {
+    drainedReference[keys[index]] = values[index]
+  }
+  check(drainedReference == reference)
+  values.deinitialize(count: 37)
+
+  // Every occupancy byte was cleared by the drain: the retained allocation
+  // accepts new ownership without confusing a moved-out value for a live one.
+  guard case .inserted = map.update(91, for: 77, allocator: &allocator, context: .anyContext)
+  else {
+    Issue.record("map was not reusable after drain")
+    return
+  }
+  check(map.value(for: 77) == 91)
+  map.destroy(allocator: &allocator)
+  check(allocator.liveAllocations == 0)
+}
+
+@Test func kernelHashMapDrainNegativeCapacityAndEmptyMapChangeNothing() {
+  var allocator = MapTestAllocator()
+  var map = KernelHashMap<UInt64>(typeIdentity: 0x2000_0006, seed: 9)
+  let keys = UnsafeMutablePointer<UInt64>.allocate(capacity: 1)
+  let values = UnsafeMutablePointer<UInt64>.allocate(capacity: 1)
+  defer {
+    keys.deallocate()
+    values.deallocate()
+  }
+
+  check(unsafe map.drain(keysInto: keys, valuesInto: values, capacity: -1) == nil)
+  check(unsafe map.drain(keysInto: keys, valuesInto: values, capacity: 0) == 0)
+  check(map.isEmpty)
+  guard case .inserted = map.update(4, for: 3, allocator: &allocator, context: .anyContext)
+  else {
+    Issue.record("insert before negative drain failed")
+    return
+  }
+  check(unsafe map.drain(keysInto: keys, valuesInto: values, capacity: -1) == nil)
+  check(map.count == 1)
+  check(map.value(for: 3) == 4)
   map.destroy(allocator: &allocator)
   check(allocator.liveAllocations == 0)
 }

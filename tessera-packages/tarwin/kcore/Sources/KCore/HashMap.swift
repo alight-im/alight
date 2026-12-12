@@ -278,6 +278,52 @@ public struct KernelHashMap<Value>: ~Copyable {
     return nil
   }
 
+  /// Move every live entry into paired caller-owned uninitialized key and
+  /// value output storage, keeping the table allocation for reuse. `nil`
+  /// means the outputs cannot hold the live population; in that case the map
+  /// is left completely unchanged. Otherwise the returned count names exactly
+  /// the initialized prefix of both outputs, with `keys[index]` the key whose
+  /// value was moved to `values[index]`.
+  ///
+  /// Emission follows mechanical slot order. That order is exact teardown
+  /// evidence for one table, not a stable ordering contract: reserving or
+  /// rebuilding the table can change it. The output storages are borrowed only
+  /// for the duration of the call. They must be valid, exclusive, uninitialized
+  /// and disjoint from one another and the map allocation for at least
+  /// `count` entries.
+  /// Entries past the returned prefix are not written. This operation moves
+  /// rather than deinitializes values: ownership of every live value is
+  /// transferred exactly once. Cost is linear in the fixed table slot count
+  /// because occupancy bytes are the only live-entry index; it is a controlled
+  /// teardown or migration operation, not an ordinary removal-heavy path.
+  // Invariant: The caller of this `@unsafe` method vouches that `keys` and
+  // `values` name uninitialized, exclusive storage for `outputCapacity`
+  // entries and are disjoint from one another and the map allocation. The
+  // capacity check happens before mutation; `written` never exceeds the live population or
+  // output capacity. `table` describes the map's live allocation of
+  // `slotCount` slots; each table index below `slotCount` is in bounds, a
+  // value slot is moved only where its occupancy byte is 1, and clearing the
+  // byte after the move leaves no initialized value behind.
+  @_semantics("tarwin.context.any")
+  @unsafe public mutating func drain(
+    keysInto keys: UnsafeMutablePointer<UInt64>,
+    valuesInto values: UnsafeMutablePointer<Value>,
+    capacity outputCapacity: Int
+  ) -> Int? {
+    guard outputCapacity >= 0, outputCapacity >= count else { return nil }
+    if count == 0 { return 0 }
+    guard let table else { return nil }
+    var written = 0
+    for index in 0..<slotCount where unsafe table.flags[index] != 0 {
+      unsafe keys[written] = unsafe table.keys[index]
+      unsafe (values + written).initialize(to: (table.values + index).move())
+      unsafe table.flags[index] = 0
+      written += 1
+    }
+    count = 0
+    return written
+  }
+
   /// Deinitialize every value while keeping the table for reuse.
   // Invariant: `table` describes the map's live allocation of `slotCount`
   // slots. Every index used is masked with `slotCount - 1` (a power of two) or

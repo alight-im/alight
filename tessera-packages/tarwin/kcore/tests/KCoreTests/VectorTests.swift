@@ -214,12 +214,17 @@ private struct VectorTestAllocator: KernelAllocator {
       }
     }
   }
-  while !model.isEmpty {
-    let position = Int(random() % UInt64(model.count))
-    let drained = vector.remove(at: position)
-    #expect(drained == model[position])
-    model.remove(at: position)
+  // A controlled drain after the same positional churn transfers the whole
+  // population in exact vector order rather than in removal or storage order.
+  let outputCapacity = max(1, model.count)
+  let output = UnsafeMutablePointer<UInt64>.allocate(capacity: outputCapacity)
+  defer { output.deallocate() }
+  let drained = unsafe vector.drain(into: output, capacity: model.count)
+  #expect(drained == model.count)
+  for index in model.indices {
+    #expect(output[index] == model[index])
   }
+  output.deinitialize(count: model.count)
   if !vector.isEmpty { Issue.record("drained vector not empty") }
   vector.destroy(allocator: &allocator)
   #expect(allocator.liveAllocations == 0)
@@ -249,6 +254,64 @@ private struct VectorTestAllocator: KernelAllocator {
   let recoveredInsertion = vector.insert(99, at: 1, allocator: &allocator, context: .anyContext)
   #expect(recoveredInsertion)
   if vector.element(1) != 99 { Issue.record("recovered insertion misplaced") }
+  vector.destroy(allocator: &allocator)
+  #expect(allocator.liveAllocations == 0)
+}
+
+@Test func kernelVectorDrainTransfersExactOrderedOwnership() {
+  var allocator = VectorTestAllocator()
+  var vector = KernelVector<UInt64>(typeIdentity: 0x1000_0006)
+  for value in [UInt64(11), 22, 33, 44] {
+    #expect(vector.append(value, allocator: &allocator, context: .anyContext))
+  }
+  let output = UnsafeMutablePointer<UInt64>.allocate(capacity: 5)
+  defer { output.deallocate() }
+  (output + 4).initialize(to: 0xffff)
+  defer { (output + 4).deinitialize(count: 1) }
+
+  let short = unsafe vector.drain(into: output, capacity: 3)
+  #expect(short == nil)
+  #expect(vector.count == 4)
+  for index in 0..<4 {
+    #expect(vector.element(index) == [UInt64(11), 22, 33, 44][index])
+  }
+
+  let drained = unsafe vector.drain(into: output, capacity: 4)
+  #expect(drained == 4)
+  let emptyAfterDrain = vector.isEmpty
+  let retainedCapacity = vector.capacity
+  #expect(vector.count == 0)
+  #expect(emptyAfterDrain)
+  #expect(retainedCapacity >= 4)
+  for index in 0..<4 {
+    #expect(output[index] == [UInt64(11), 22, 33, 44][index])
+  }
+  #expect(output[4] == 0xffff)
+  output.deinitialize(count: 4)
+
+  // The allocation remains reusable after ownership transfer; draining is a
+  // population transition, not destruction of the vector's storage.
+  #expect(vector.append(55, allocator: &allocator, context: .anyContext))
+  #expect(vector.element(0) == 55)
+  vector.destroy(allocator: &allocator)
+  #expect(allocator.liveAllocations == 0)
+}
+
+@Test func kernelVectorDrainNegativeCapacityAndEmptyVectorChangeNothing() {
+  var allocator = VectorTestAllocator()
+  var vector = KernelVector<UInt64>(typeIdentity: 0x1000_0007)
+  let output = UnsafeMutablePointer<UInt64>.allocate(capacity: 1)
+  defer { output.deallocate() }
+
+  #expect(unsafe vector.drain(into: output, capacity: -1) == nil)
+  #expect(unsafe vector.drain(into: output, capacity: 0) == 0)
+  let initiallyEmpty = vector.isEmpty
+  #expect(initiallyEmpty)
+
+  #expect(vector.append(9, allocator: &allocator, context: .anyContext))
+  #expect(unsafe vector.drain(into: output, capacity: -1) == nil)
+  #expect(vector.count == 1)
+  #expect(vector.element(0) == 9)
   vector.destroy(allocator: &allocator)
   #expect(allocator.liveAllocations == 0)
 }
