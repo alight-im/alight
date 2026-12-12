@@ -183,7 +183,7 @@ public struct TrfsNamespace {
     TrfsNodeCapability(volume: volume, mount: mount, object: object, rights: rights)
   }
   private func mutationError<M: TrfsMedia>(_ volumeIO: borrowing TrfsVolume<M>) -> TrfsNamespaceError {
-    volumeIO.lastFailure == .spaceExhausted ? .noSpace : .operationFailed
+    volumeIO.noSpaceFailure ? .noSpace : .operationFailed
   }
   // Invariant: borrowed names, object storage and scratch stay live; component and object bounds are checked.
   func componentBytes(_ name: UnsafeRawBufferPointer) -> Bool {

@@ -10,7 +10,8 @@ exercise it directly.
 
 Implemented pieces:
 
-- exact 4 KiB anchor encoding, checksum validation and two-anchor recovery;
+- exact 4 KiB anchor encoding, checksum validation and two-anchor recovery,
+  including the formatter's sole generation-one empty-head/tail-two shape;
 - rejection of I/O failure as neither blank nor torn media, and of every
   checksum-valid malformed anchor;
 - generation selection with the append-only high-water-mark ordering proof;

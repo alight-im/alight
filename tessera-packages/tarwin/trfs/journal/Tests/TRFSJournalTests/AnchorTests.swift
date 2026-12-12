@@ -31,6 +31,50 @@ final class TRFSJournalAnchorTests: XCTestCase {
     XCTAssertEqual(decoded(malformed, slot: 1, volumeSectors: 8), .malformed)
   }
 
+  func testGenerationOneIsExactlyTheFormattedEmptyAnchor() {
+    func generationOneBytes(firstUnused: UInt64, head: TRFSJournalReference) -> [UInt8] {
+      var bytes = encodedAnchor(TRFSJournalAnchor(
+        generation: 3, firstUnused: firstUnused, volumeSectors: 8, head: head))
+      putJournalWord(1, into: &bytes, at: 8)
+      rehash(&bytes)
+      return bytes
+    }
+
+    let head = reference(to: sectorBytes(7), sector: 2)
+    XCTAssertEqual(
+      decoded(generationOneBytes(firstUnused: 3, head: head), slot: 1, volumeSectors: 8),
+      .malformed)
+    XCTAssertEqual(
+      decoded(generationOneBytes(firstUnused: 3, head: .empty), slot: 1, volumeSectors: 8),
+      .malformed)
+
+    let media = MemoryMedia(sectors: 8)
+    media.stable[1] = generationOneBytes(firstUnused: 3, head: head)
+    withScratch { scratch in
+      XCTAssertEqual(unsafe TRFSJournalAnchors.recover(media: media, scratch: scratch), .malformed)
+    }
+
+    let withHead = TRFSJournalAnchor(
+      generation: 1, firstUnused: 3, volumeSectors: 8, head: head)
+    var output = Array(repeating: UInt8(0xaa), count: 4096)
+    output.withUnsafeMutableBytes { bytes in
+      XCTAssertFalse(unsafe TRFSJournalAnchors.encode(withHead, into: bytes))
+    }
+    XCTAssertEqual(output, Array(repeating: UInt8(0xaa), count: 4096))
+
+    let formatted = TRFSJournalAnchor(
+      generation: 1, firstUnused: 2, volumeSectors: 8, head: .empty)
+    XCTAssertEqual(
+      decoded(encodedAnchor(formatted), slot: 1, volumeSectors: 8), .valid(formatted))
+    let formattedMedia = MemoryMedia(sectors: 8)
+    formattedMedia.stable[1] = encodedAnchor(formatted)
+    withScratch { scratch in
+      XCTAssertEqual(
+        unsafe TRFSJournalAnchors.recover(media: formattedMedia, scratch: scratch),
+        .selected(formatted))
+    }
+  }
+
   func testChecksumValidMalformedAnchorFailsRecoveryEvenWhenOtherAnchorIsValid() {
     let media = MemoryMedia(sectors: 8)
     let older = TRFSJournalAnchor(
@@ -78,7 +122,7 @@ final class TRFSJournalAnchorTests: XCTestCase {
     let media = MemoryMedia(sectors: 16)
     let head = reference(to: sectorBytes(3), sector: 2)
     media.stable[1] = encodedAnchor(
-      TRFSJournalAnchor(generation: 1, firstUnused: 12, volumeSectors: 16, head: head))
+      TRFSJournalAnchor(generation: 3, firstUnused: 12, volumeSectors: 16, head: head))
     media.stable[0] = encodedAnchor(
       TRFSJournalAnchor(generation: 2, firstUnused: 8, volumeSectors: 16, head: head))
 
@@ -92,7 +136,7 @@ final class TRFSJournalAnchorTests: XCTestCase {
     let media = MemoryMedia(sectors: 8)
     let head = reference(to: sectorBytes(4), sector: 2)
     let anchor = TRFSJournalAnchor(
-      generation: 1, firstUnused: 3, volumeSectors: 8, head: head)
+      generation: 3, firstUnused: 3, volumeSectors: 8, head: head)
     media.stable[1] = encodedAnchor(anchor)
 
     withScratch { scratch in

@@ -194,9 +194,10 @@ private enum TrfsParentLookup: Equatable {
 public enum TrfsResizeResult: Equatable { case ok, busy, outOfRange, noSpace, failed }
 /// Classifies the root cause of the most recent failed publication attempt.
 /// The distinction is observable at the capability boundary: running out of
-/// never-reused v1 sectors is NoSpace, while media and integrity failures are
-/// operation failures. Every attempted mutation starts a fresh diagnosis.
-public enum TrfsVolumeFailure: Equatable { case spaceExhausted, media }
+/// never-reused v1 sectors or reaching the final publication generation is
+/// NoSpace, while media and integrity failures are operation failures. Every
+/// attempted mutation starts a fresh diagnosis.
+public enum TrfsVolumeFailure: Equatable { case spaceExhausted, generationExhausted, media }
 /// One live directory entry in a selected immutable snapshot. IDs remain
 /// volume-local facts, never capabilities; the namespace layer checks rights
 /// before exposing or resolving them.
@@ -370,9 +371,13 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
       if blank(0, 4096) { continue }
       guard unsafe TrfsSHA256.hash(.init(rebasing: p[..<4064])) == TrfsDigest(p, 4064) else { continue }
       let a = unsafe TrfsAnchor(generation: p.word(8), tail: p.word(16), head: .init(p, 32))
+      // Generation one is the formatter's exact initial state. Any written
+      // chain has advanced the generation, so a checksum-valid anchor that
+      // keeps generation one while moving the tail or head is malformed.
       guard unsafe p.word(0) == Self.anchorMagic, unsafe p.word(24) == io.blocks, blank(72, 4064),
         a.generation != 0, a.generation & 1 == slot, a.tail >= 2, a.tail <= io.blocks,
-        a.head.valid(before: a.tail)
+        a.head.valid(before: a.tail),
+        a.generation != 1 || (a.tail == 2 && a.head == .empty)
       else { return nil }
       if let older = selected {
         // The first-unused sector is the append-only high-water mark. If a
@@ -893,10 +898,19 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   /// when the head is answered from the record chain and stays that way.
   private mutating func begin() -> (TrfsAnchor, TrfsSnapshot?)? {
     beginMutation()
-    guard let a = writable else { return nil }
+    guard let a = writable else {
+      if !readonly, let state, state.generation == .max { noteFailure(.generationExhausted) }
+      return nil
+    }
     next = a.tail
     txStart = a.tail
     return (a, a.indexed && !chainOnly ? a.index : nil)
+  }
+  /// Whether the diagnosed publication failure is exhaustion rather than
+  /// media or integrity damage. Generation exhaustion is terminal append
+  /// capacity in v1 even when sectors remain physically unused.
+  var noSpaceFailure: Bool {
+    lastFailure == .spaceExhausted || lastFailure == .generationExhausted
   }
   private mutating func indexSet(_ tree: inout TrfsSnapshot?, _ e: TrfsIndexEntry) -> Bool {
     guard let old = tree else { return true }
@@ -1535,7 +1549,9 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
   ) -> TrfsResizeResult {
     beginMutation()
     guard size <= limit else { return .outOfRange }
-    guard let (a, base) = begin(), let old = length(file, in: a.head) else { return .failed }
+    guard let (a, base) = begin(), let old = length(file, in: a.head) else {
+      return noSpaceFailure ? .noSpace : .failed
+    }
     if old == size { return .ok }
     var head = a.head
     var tree = base
@@ -1551,21 +1567,21 @@ public struct TrfsVolume<M: TrfsMedia>: ~Copyable {
           guard let blob = unsafe appendPage(p),
             let map = unsafe appendBytes(head, tag: 3, id: file, key: index, name: Self.emptyBytes, blob: blob),
             indexSet(&tree, Self.pageEntry(file, index, blob))
-          else { return lastFailure == .spaceExhausted ? .noSpace : .failed }
+          else { return noSpaceFailure ? .noSpace : .failed }
           head = map
         }
       }
       let first = index + (tail == 0 ? 0 : 1)
       guard let barrier = unsafe appendBytes(head, tag: 4, id: file, key: first, name: Self.emptyBytes),
         indexCut(&tree, from: .init(file, 3, first), before: .init(file, 4, 0))
-      else { return lastFailure == .spaceExhausted ? .noSpace : .failed }
+      else { return noSpaceFailure ? .noSpace : .failed }
       head = barrier
     }
     guard indexSet(&tree, Self.fileEntry(file, length: size)),
       let inode = unsafe appendBytes(
         head, tag: 2, id: file, value: size, name: Self.emptyBytes, kind: 1, index: tree),
       commit(inode, a, tree)
-    else { return lastFailure == .spaceExhausted ? .noSpace : .failed }
+    else { return noSpaceFailure ? .noSpace : .failed }
     return .ok
   }
   /// True only when a live mapping exists. Absence and a hole suppressed by

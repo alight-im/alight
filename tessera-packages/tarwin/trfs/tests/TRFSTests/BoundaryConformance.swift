@@ -138,7 +138,7 @@ final class BoundaryConformanceTests: XCTestCase {
       var cells = Array(repeating: boundaryZero, count: 8)
       cells[sector] = record
       cells[1] = boundaryFixtureAnchor(
-        generation: 1, tail: UInt64(sector + 1), blocks: 8, headBlock: UInt64(sector),
+        generation: 3, tail: UInt64(sector + 1), blocks: 8, headBlock: UInt64(sector),
         headDigest: TestSHA256.hash(Array(record)))
       return BoundaryDisk(cells)
     }

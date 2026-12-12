@@ -47,6 +47,9 @@ public struct TRFSJournalReference: Equatable {
 /// The complete publication state carried by one anchor. `firstUnused` is the
 /// append-only high-water mark: every sector below it other than the two anchor
 /// slots belongs to a committed snapshot or to an allocated reserved extent.
+/// Generation one is the formatter's anchor exactly: empty head, first unused
+/// sector two. Only that generation is constrained to the pair; a later
+/// generation may describe written records or a branch's empty root.
 public struct TRFSJournalAnchor: Equatable {
   public var generation: UInt64
   public var firstUnused: UInt64
@@ -127,7 +130,8 @@ public enum TRFSJournalAnchors {
       anchor.generation & 1 == slot,
       anchor.firstUnused >= 2,
       anchor.firstUnused <= volumeSectors,
-      anchor.head.valid(before: anchor.firstUnused)
+      anchor.head.valid(before: anchor.firstUnused),
+      anchor.generation != 1 || (anchor.firstUnused == 2 && anchor.head.isEmpty)
     else { return .malformed }
     return .valid(anchor)
   }
@@ -145,7 +149,8 @@ public enum TRFSJournalAnchors {
       anchor.volumeSectors >= 4,
       anchor.firstUnused >= 2,
       anchor.firstUnused <= anchor.volumeSectors,
-      anchor.head.valid(before: anchor.firstUnused)
+      anchor.head.valid(before: anchor.firstUnused),
+      anchor.generation != 1 || (anchor.firstUnused == 2 && anchor.head.isEmpty)
     else { return false }
     // Invariant: the count guard above proves every index and fixed-format
     // field offset is inside the complete anchor sector.

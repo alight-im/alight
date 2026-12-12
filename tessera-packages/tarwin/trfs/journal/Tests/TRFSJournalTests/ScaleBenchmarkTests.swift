@@ -8,7 +8,7 @@ final class TRFSJournalScaleBenchmarkTests: XCTestCase {
       let head = reference(to: sectorBytes(9), sector: 2)
       media.stable[1] = encodedAnchor(
         TRFSJournalAnchor(
-          generation: 1, firstUnused: highWater, volumeSectors: UInt64(sectors), head: head))
+          generation: 3, firstUnused: highWater, volumeSectors: UInt64(sectors), head: head))
       return media
     }
 
@@ -16,12 +16,12 @@ final class TRFSJournalScaleBenchmarkTests: XCTestCase {
       let small = volume(sectors: 8, highWater: 4)
       XCTAssertEqual(unsafe TRFSJournalAnchors.recover(media: small, scratch: scratch), .selected(
         TRFSJournalAnchor(
-          generation: 1, firstUnused: 4, volumeSectors: 8,
+          generation: 3, firstUnused: 4, volumeSectors: 8,
           head: reference(to: sectorBytes(9), sector: 2))))
       let large = volume(sectors: 4096, highWater: 4000)
       XCTAssertEqual(unsafe TRFSJournalAnchors.recover(media: large, scratch: scratch), .selected(
         TRFSJournalAnchor(
-          generation: 1, firstUnused: 4000, volumeSectors: 4096,
+          generation: 3, firstUnused: 4000, volumeSectors: 4096,
           head: reference(to: sectorBytes(9), sector: 2))))
       XCTAssertEqual(small.readCount, 2)
       XCTAssertEqual(large.readCount, small.readCount)
@@ -149,7 +149,7 @@ final class TRFSJournalScaleBenchmarkTests: XCTestCase {
       let media = SparseMedia(sectors: volumeSectors)
       media.stored[1] = encodedAnchor(
         TRFSJournalAnchor(
-          generation: 1, firstUnused: highWater, volumeSectors: volumeSectors, head: .empty))
+          generation: 3, firstUnused: highWater, volumeSectors: volumeSectors, head: .empty))
       let lease = TRFSJournalExtentLease(first: 2, sectors: extent, mount: 1)
       let written = sectorBytes(107)
       var readback = Array(repeating: UInt8(0), count: 4096)

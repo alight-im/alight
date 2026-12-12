@@ -5,7 +5,7 @@ final class TRFSJournalMalformedAnchorTests: XCTestCase {
   func testChecksumValidAnchorShapeBoundariesFailClosed() {
     let goodHead = reference(to: sectorBytes(12), sector: 2)
     var valid = encodedAnchor(
-      TRFSJournalAnchor(generation: 1, firstUnused: 3, volumeSectors: 8, head: goodHead))
+      TRFSJournalAnchor(generation: 3, firstUnused: 3, volumeSectors: 8, head: goodHead))
 
     let mutations: [(inout [UInt8]) -> Void] = [
       { putJournalWord(0, into: &$0, at: 8) },
@@ -33,7 +33,7 @@ final class TRFSJournalMalformedAnchorTests: XCTestCase {
     XCTAssertEqual(
       decoded(valid, slot: 1, volumeSectors: 8),
       .valid(TRFSJournalAnchor(
-        generation: 1, firstUnused: 3, volumeSectors: 8, head: goodHead)))
+        generation: 3, firstUnused: 3, volumeSectors: 8, head: goodHead)))
   }
 
   func testEncoderRefusesOutOfFormatAnchorsWithoutWriting() {

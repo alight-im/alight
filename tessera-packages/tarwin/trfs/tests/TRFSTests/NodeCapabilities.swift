@@ -561,6 +561,32 @@ final class NodeCapabilityTests: XCTestCase {
       .invalidArgument)
   }
 
+  func testGenerationExhaustionIsNoSpaceAtTheCapabilityBoundary() throws {
+    let disk = NamespaceDisk(blocks: 8)
+    var formatted = TrfsVolume(media: disk, scratch: scratch)!
+    XCTAssertTrue(formatted.formatBlank())
+
+    var anchor = disk.data[1]
+    for index in 0..<8 {
+      anchor[8 + index] = UInt8(truncatingIfNeeded: UInt64.max >> (index * 8))
+    }
+    let checksum = TestSHA256.hash(Array(anchor[..<4064]))
+    anchor.replaceSubrange(4064..<4096, with: checksum)
+    disk.data[1] = anchor
+
+    let separateScratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 8)
+    defer { separateScratch.deallocate() }
+    var volume = TrfsVolume(media: disk, scratch: separateScratch)!
+    XCTAssertTrue(volume.mount())
+    let namespace = TrfsNamespace(volume: 0x5152, mount: 7)!
+    let rootNode = try root(namespace, volume)
+    XCTAssertEqual(
+      namespace.create(
+        in: &volume, directory: rootNode, name: bytes("file"), kind: .file, rights: .max),
+      .failure(.noSpace))
+    XCTAssertEqual(volume.lastFailure, .generationExhausted)
+  }
+
   func testCapacityExhaustionIsNoSpaceAndMediaFailureIsNotMisclassified() throws {
     let disk = NamespaceDisk(blocks: 5)
     var volume = TrfsVolume(media: disk, scratch: scratch)!

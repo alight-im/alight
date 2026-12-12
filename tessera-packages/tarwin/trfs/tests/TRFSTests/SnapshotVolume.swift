@@ -148,6 +148,64 @@ final class SnapshotVolumeTests: XCTestCase {
     XCTAssertEqual(refusingDiscard.discards.count, 1)
   }
 
+  func testMountRejectsGenerationOneWithAChainHead() throws {
+    var cells = Array(repeating: zero, count: 8)
+    let record = metadataRecord(object: 2, tag: 2, subtype: 1)
+    cells[2] = record
+    cells[1] = fixtureAnchor(
+      generation: 1, tail: 3, blocks: 8, headBlock: 2,
+      headDigest: TestSHA256.hash(Array(record)))
+    let disk = Disk(cells)
+    var volume = TrfsVolume(media: disk, scratch: scratch)!
+    XCTAssertFalse(volume.mount())
+  }
+
+  func testMountRejectsGenerationOneBeyondTheFormattedTail() throws {
+    var cells = Array(repeating: zero, count: 8)
+    cells[1] = fixtureAnchor(
+      generation: 1, tail: 3, blocks: 8, headBlock: 0,
+      headDigest: Array(repeating: 0, count: 32))
+    let disk = Disk(cells)
+    var volume = TrfsVolume(media: disk, scratch: scratch)!
+    XCTAssertFalse(volume.mount())
+  }
+
+  func testMaximumGenerationRefusesPublicationBeforeAnyWrite() throws {
+    var controlCells = Array(repeating: zero, count: 8)
+    controlCells[1] = fixtureAnchor(
+      generation: UInt64.max - 2, tail: 2, blocks: 8, headBlock: 0,
+      headDigest: Array(repeating: 0, count: 32))
+    let controlDisk = Disk(controlCells)
+    var control = TrfsVolume(media: controlDisk, scratch: out)!
+    XCTAssertTrue(control.mount())
+    let file = try XCTUnwrap(control.create(1, name: a, kind: .file))
+    XCTAssertTrue(Data([7]).withUnsafeBytes { control.writePage(file, index: 0, bytes: $0) })
+    let exhausted = controlDisk.live
+    XCTAssertEqual(controlDisk.stable, exhausted)
+    XCTAssertNil(control.create(1, name: b, kind: .file))
+    XCTAssertEqual(control.lastFailure, .generationExhausted)
+    XCTAssertEqual(
+      control.resize(file, to: 0, limit: 1, isUnmapped: { _ in true }), .noSpace)
+    XCTAssertEqual(control.lastFailure, .generationExhausted)
+    XCTAssertFalse(Data([8]).withUnsafeBytes { control.writePage(file, index: 0, bytes: $0) })
+    XCTAssertEqual(control.lastFailure, .generationExhausted)
+    XCTAssertEqual(controlDisk.live, exhausted)
+    XCTAssertEqual(controlDisk.stable, exhausted)
+
+    var cells = Array(repeating: zero, count: 8)
+    cells[1] = fixtureAnchor(
+      generation: UInt64.max, tail: 2, blocks: 8, headBlock: 0,
+      headDigest: Array(repeating: 0, count: 32))
+    let disk = Disk(cells)
+    let before = disk.live
+    var volume = TrfsVolume(media: disk, scratch: scratch)!
+    XCTAssertTrue(volume.mount())
+    XCTAssertNil(volume.create(1, name: a, kind: .file))
+    XCTAssertEqual(volume.lastFailure, .generationExhausted)
+    XCTAssertEqual(disk.live, before)
+    XCTAssertEqual(disk.stable, before)
+  }
+
   func testLinksStayRelativeToTheAuthorizedNodeAndSnapshot() throws {
     func bytes(_ s: String) -> [UInt8] { Array(s.utf8) }
     let disk = Disk()
@@ -642,9 +700,9 @@ final class SnapshotVolumeTests: XCTestCase {
     let emptyDigest = [UInt8](repeating: 0, count: 32)
     var cells = Array(repeating: zero, count: 16)
     cells[0] = fixtureAnchor(
-      generation: 2, tail: 5, blocks: 16, headBlock: 0, headDigest: emptyDigest)
+      generation: 4, tail: 5, blocks: 16, headBlock: 0, headDigest: emptyDigest)
     cells[1] = fixtureAnchor(
-      generation: 1, tail: 10, blocks: 16, headBlock: 0, headDigest: emptyDigest)
+      generation: 3, tail: 10, blocks: 16, headBlock: 0, headDigest: emptyDigest)
     var volume = TrfsVolume(media: Disk(cells), scratch: scratch)!
     XCTAssertFalse(volume.mount())
     XCTAssertNil(volume.snapshot)
@@ -652,7 +710,7 @@ final class SnapshotVolumeTests: XCTestCase {
     // The newest anchor may keep or advance the append-only high-water mark;
     // equality is how a branch republishes an old root without recycling.
     cells[0] = fixtureAnchor(
-      generation: 2, tail: 10, blocks: 16, headBlock: 0, headDigest: emptyDigest)
+      generation: 4, tail: 10, blocks: 16, headBlock: 0, headDigest: emptyDigest)
     var recovered = TrfsVolume(media: Disk(cells), scratch: scratch)!
     XCTAssertTrue(recovered.mount())
   }
@@ -668,7 +726,7 @@ final class SnapshotVolumeTests: XCTestCase {
       var cells = Array(repeating: zero, count: 8)
       cells[2] = record
       cells[1] = fixtureAnchor(
-        generation: 1, tail: 3, blocks: 8, headBlock: 2,
+        generation: 3, tail: 3, blocks: 8, headBlock: 2,
         headDigest: TestSHA256.hash(Array(record)))
       var volume = TrfsVolume(media: Disk(cells), scratch: scratch)!
       XCTAssertFalse(volume.mount())
@@ -685,7 +743,7 @@ final class SnapshotVolumeTests: XCTestCase {
     cells[2] = Data(repeating: 7, count: 4096)
     cells[3] = data
     cells[1] = fixtureAnchor(
-      generation: 1, tail: 4, blocks: 8, headBlock: 3,
+      generation: 3, tail: 4, blocks: 8, headBlock: 3,
       headDigest: TestSHA256.hash(Array(data)))
     var volume = TrfsVolume(media: Disk(cells), scratch: scratch)!
     XCTAssertFalse(volume.mount())
