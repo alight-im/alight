@@ -2,7 +2,8 @@
 // is a SHA-256 PCR bank, exact PCR extend/event/reset behavior, one-shot
 // SHA-256 hashing, the hash/event sequence object family with exact
 // completion tickets and a bounded transient inventory, TPM-controlled
-// entropy, monotonic clock evidence, capability discovery, self-test
+// entropy, exact fractional monotonic clock evidence with provision-authorized
+// clock setting and rate control, capability discovery, self-test
 // evidence and the ordinary/counter/bits/extend NV commands used by
 // Tarwin's boot chain, including authorized read/write locking and exact
 // reset-boundary NV behavior. Unsupported TPM commands
@@ -282,6 +283,11 @@ private enum VirtualTPMSessionParse {
   case failure(UInt32)
 }
 
+private enum VirtualTPMProvisionedParse {
+  case success(Int)
+  case failure(UInt32)
+}
+
 public struct VirtualTPM {
   public static let commandLimit = 4096
   /// TPM2_GetRandom answers in a TPM2B_DIGEST; with one SHA-256 bank the
@@ -328,6 +334,13 @@ public struct VirtualTPM {
   /// the guest clock still never retreats.
   private var clockAnchorNanoseconds: UInt64
   private var clockLogicalMilliseconds: UInt64
+  /// The unconsumed scaled fraction below one millisecond, in units of
+  /// 10^-12 milliseconds. With one million units per host nanosecond at the
+  /// nominal rate, carrying this exact remainder means frequent ClockRead
+  /// integration points cannot freeze or quantize away sub-millisecond
+  /// progress. The same representation makes a rate change begin exactly at
+  /// its command boundary without losing either side's fractional phase.
+  private var clockMillisecondFractionUnits: UInt64 = 0
   /// TPMS_TIME_INFO.time is uptime since the architectural _TPM_Init
   /// power/reset boundary. It is deliberately independent of Clock, which is
   /// the powered evidence clock carried across that boundary. Both are logical
@@ -335,6 +348,15 @@ public struct VirtualTPM {
   /// host epochs.
   private var timeAnchorNanoseconds: UInt64
   private var timeLogicalMilliseconds: UInt64
+  private var timeMillisecondFractionUnits: UInt64 = 0
+  /// The current signed clock-rate adjustment in parts per million. The
+  /// adjustment is additive in the architecture's fine/medium/coarse steps:
+  /// a faster step and the same-sized slower step cancel exactly. tvmm's
+  /// minimum representable step is one part per million, its medium step the
+  /// reference-recommended 0.1 percent and its coarse step one percent. The
+  /// ±15 percent bound is the architecture's required nominal accuracy, so a
+  /// command that would cross it has no effect.
+  private var rateAdjustmentPpm = 0
   /// Once the host's monotonic-clock contract is violated or the logical
   /// clock saturates, evidence already reported cannot be proven unique again.
   /// The unsafe indication therefore latches for the lifetime of the chip.
@@ -392,17 +414,30 @@ public struct VirtualTPM {
     return value
   }
 
-  /// Elapsed whole milliseconds between one logical anchor and the host
-  /// clock, clamped rather than allowed to retreat if the host violates the
-  /// monotonic-clock contract.
-  private static func elapsedMilliseconds(from anchor: UInt64, logical: UInt64, now: UInt64)
-    -> (value: UInt64, hostFailure: Bool)
-  {
+  /// Elapsed whole milliseconds and the exact scaled sub-millisecond
+  /// remainder between one logical anchor and the host clock, clamped rather
+  /// than allowed to retreat if the host violates the monotonic-clock
+  /// contract. One millisecond is 10^12 scaled units: a host nanosecond adds
+  /// 1,000,000 + ppm units, so every in-profile rate step is an exact integer
+  /// and no integration point ever discards fractional progress.
+  private static func elapsedMilliseconds(
+    from anchor: UInt64, logical: UInt64, fractionUnits: UInt64, now: UInt64,
+    rateAdjustmentPpm: Int
+  ) -> (value: UInt64, fractionUnits: UInt64, hostFailure: Bool) {
     let backwards = now < anchor
-    let delta = backwards ? 0 : now - anchor
-    let elapsed = delta / 1_000_000
+    let delta = backwards ? UInt64(0) : now - anchor
+    let numerator = UInt64(1_000_000 + rateAdjustmentPpm)
+    let scaled = UInt128(delta) * UInt128(numerator) + UInt128(fractionUnits)
+    let unitsPerMillisecond = UInt128(1_000_000_000_000)
+    let quotient = scaled / unitsPerMillisecond
+    let remainder = UInt64(scaled % unitsPerMillisecond)
+    let intervalSaturated = quotient > UInt128(UInt64.max)
+    let elapsed = intervalSaturated ? UInt64.max : UInt64(quotient)
     let (sum, overflow) = logical.addingReportingOverflow(elapsed)
-    return (overflow ? UInt64.max : sum, backwards || overflow)
+    let saturated = intervalSaturated || overflow
+    return (
+      saturated ? UInt64.max : sum, saturated ? 0 : remainder,
+      backwards || saturated)
   }
 
   /// The current TPMS_CLOCK_INFO.clock in milliseconds. Construction,
@@ -412,7 +447,8 @@ public struct VirtualTPM {
   private func clockReading() -> (clock: UInt64, safe: Bool) {
     let reading = Self.elapsedMilliseconds(
       from: clockAnchorNanoseconds, logical: clockLogicalMilliseconds,
-      now: clock.monotonicNanoseconds())
+      fractionUnits: clockMillisecondFractionUnits,
+      now: clock.monotonicNanoseconds(), rateAdjustmentPpm: rateAdjustmentPpm)
     return (reading.value, clockSafe && !reading.hostFailure)
   }
 
@@ -424,7 +460,8 @@ public struct VirtualTPM {
   private func timeReading() -> UInt64 {
     Self.elapsedMilliseconds(
       from: timeAnchorNanoseconds, logical: timeLogicalMilliseconds,
-      now: clock.monotonicNanoseconds()).value
+      fractionUnits: timeMillisecondFractionUnits,
+      now: clock.monotonicNanoseconds(), rateAdjustmentPpm: rateAdjustmentPpm).value
   }
 
   private static func success(tag: UInt16, body: [UInt8], sessions: Bool, sessionCount: Int = 1)
@@ -1029,6 +1066,33 @@ public struct VirtualTPM {
     return Self.success(tag: 0x8001, body: body, sessions: false)
   }
 
+  /// Integrate the host interval since both anchors into the logical clocks
+  /// at the rate in effect for that interval. Rate changes and ClockSet call
+  /// this before replacing the rate or value so a later command never applies
+  /// retroactively to time that elapsed under the old evidence. The host
+  /// clock clamps to its maximum observed sample: evidence a guest was once
+  /// shown cannot retreat when the host violates its monotonic contract, and
+  /// the logical clocks freeze at the integrated value instead. Time the host
+  /// advanced and retreated entirely between two integration points is
+  /// invisible to any sampler; no implementation can report it.
+  private mutating func integrateClocks(now: UInt64) {
+    let clockProbe = Self.elapsedMilliseconds(
+      from: clockAnchorNanoseconds, logical: clockLogicalMilliseconds,
+      fractionUnits: clockMillisecondFractionUnits, now: now,
+      rateAdjustmentPpm: rateAdjustmentPpm)
+    let timeProbe = Self.elapsedMilliseconds(
+      from: timeAnchorNanoseconds, logical: timeLogicalMilliseconds,
+      fractionUnits: timeMillisecondFractionUnits, now: now,
+      rateAdjustmentPpm: rateAdjustmentPpm)
+    if clockProbe.hostFailure || timeProbe.hostFailure { clockSafe = false }
+    clockLogicalMilliseconds = clockProbe.value
+    clockMillisecondFractionUnits = clockProbe.fractionUnits
+    clockAnchorNanoseconds = max(now, clockAnchorNanoseconds)
+    timeLogicalMilliseconds = timeProbe.value
+    timeMillisecondFractionUnits = timeProbe.fractionUnits
+    timeAnchorNanoseconds = max(now, timeAnchorNanoseconds)
+  }
+
   /// TPM2_ClockRead. The response is the architectural TPMS_TIME_INFO:
   /// uptime since the _TPM_Init power/reset boundary first, then
   /// TPMS_CLOCK_INFO's powered clock, reset/restart counters and safe
@@ -1036,33 +1100,117 @@ public struct VirtualTPM {
   /// wall time. `safe` latches off after a host-clock contract violation or
   /// saturation; snapshot and migration carry the logical values explicitly
   /// instead of trusting either host's epoch.
-  ///
-  /// Each read integrates the host elapsed time into the logical values and
-  /// re-anchors them, clamping the host clock to its maximum observed
-  /// sample. Evidence a guest was once shown therefore cannot retreat when
-  /// the host violates its monotonic contract: the clock freezes at the
-  /// integrated value instead of falling back to an anchor. Time the host
-  /// advanced and retreated entirely between two reads is invisible to any
-  /// sampler; no implementation can report it.
   private mutating func clockRead(_ command: [UInt8]) -> [UInt8] {
     guard command.count == 10 else { return Self.failure(Self.rcCommandSize) }
-    let now = clock.monotonicNanoseconds()
-    let clockProbe = Self.elapsedMilliseconds(
-      from: clockAnchorNanoseconds, logical: clockLogicalMilliseconds, now: now)
-    let timeProbe = Self.elapsedMilliseconds(
-      from: timeAnchorNanoseconds, logical: timeLogicalMilliseconds, now: now)
-    if clockProbe.hostFailure || timeProbe.hostFailure { clockSafe = false }
-    clockLogicalMilliseconds = clockProbe.value
-    clockAnchorNanoseconds = max(now, clockAnchorNanoseconds)
-    timeLogicalMilliseconds = timeProbe.value
-    timeAnchorNanoseconds = max(now, timeAnchorNanoseconds)
+    integrateClocks(now: clock.monotonicNanoseconds())
     var body: [UInt8] = []
-    tpmAppendBE(&body, timeProbe.value, 8)
-    tpmAppendBE(&body, clockProbe.value, 8)
+    tpmAppendBE(&body, timeLogicalMilliseconds, 8)
+    tpmAppendBE(&body, clockLogicalMilliseconds, 8)
     tpmAppendBE(&body, UInt64(resetCount), 4)
     tpmAppendBE(&body, UInt64(restartCount), 4)
     body.append(clockReading().safe ? 1 : 0)
     return Self.success(tag: 0x8001, body: body, sessions: false)
+  }
+
+  /// Whether a password proves the owner or platform provisioning
+  /// credential. Owner authorization is the empty initial hierarchy authValue:
+  /// this profile has no TPM2_HierarchyChangeAuth with which a guest could
+  /// replace it. Platform authorization remains a machine input because the
+  /// host control plane owns it. No other handle is a provisioning handle.
+  private func provisionCredentialValid(authHandle: UInt64, password: [UInt8]) -> Bool? {
+    if authHandle == 0x4000_0001 { return password.isEmpty }
+    if authHandle == UInt64(Self.platformHandle) {
+      return tpmEqualSecret(password, platformAuthorization)
+    }
+    return nil
+  }
+
+  /// Parse the authorization and parameter tail shared by ClockSet and
+  /// ClockRateAdjust. Both commands have exactly one provisioning handle at
+  /// the first handle position and exactly one password session.
+  private func provisionedTimeCommand(_ command: [UInt8], parameterBytes: Int)
+    -> VirtualTPMProvisionedParse
+  {
+    guard command.count >= 23, let authHandle = tpmBE(command, 10, 4) else {
+      return .failure(Self.rcInsufficient)
+    }
+    let session: VirtualTPMPasswordSession
+    switch Self.passwordSession(command, sizeAt: 14) {
+    case .failure(let code): return .failure(code)
+    case .success(let value): session = value
+    }
+    guard session.end + parameterBytes == command.count else {
+      return .failure(Self.parameterError(Self.rcSize, 1))
+    }
+    guard let valid = provisionCredentialValid(authHandle: authHandle, password: session.password)
+    else { return .failure(Self.handleError(Self.rcHandle, 1)) }
+    guard valid else { return .failure(Self.sessionError(Self.rcBadAuth, 1)) }
+    return .success(session.end)
+  }
+
+  /// TPM2_ClockSet. The command may only advance Clock, never make it
+  /// retreat, and the architecture's upper setting keeps the powered clock
+  /// from wrapping in any realistic machine lifetime. Time — uptime since
+  /// _TPM_Init — is deliberately not moved: it is a different clock even
+  /// though both advance at the same adjusted rate.
+  private mutating func clockSet(_ command: [UInt8]) -> [UInt8] {
+    let parsed = provisionedTimeCommand(command, parameterBytes: 8)
+    let parameterStart: Int
+    switch parsed {
+    case .failure(let code): return Self.failure(code)
+    case .success(let value): parameterStart = value
+    }
+    guard let rawTime = tpmBE(command, parameterStart, 8) else {
+      return Self.failure(Self.rcInsufficient)
+    }
+    let now = clock.monotonicNanoseconds()
+    let probe = Self.elapsedMilliseconds(
+      from: clockAnchorNanoseconds, logical: clockLogicalMilliseconds,
+      fractionUnits: clockMillisecondFractionUnits, now: now,
+      rateAdjustmentPpm: rateAdjustmentPpm)
+    if probe.hostFailure { clockSafe = false }
+    guard rawTime >= probe.value, rawTime <= 0xffff_0000_0000_0000 else {
+      return Self.failure(Self.parameterError(Self.rcValue, 1))
+    }
+    integrateClocks(now: now)
+    clockLogicalMilliseconds = rawTime
+    // newTime is a whole-millisecond Clock setting: the next fractional
+    // phase starts from that setting, not from the superseded value.
+    clockMillisecondFractionUnits = 0
+    return Self.success(tag: 0x8002, body: [], sessions: true)
+  }
+
+  /// TPM2_ClockRateAdjust. The rate values are the signed architecture
+  /// constants -3...3. Their effect is cumulative and atomic: validate the
+  /// resulting rate before committing any change, so crossing the accuracy
+  /// limit leaves the prior rate rather than clamping to a rate the caller
+  /// did not request.
+  private mutating func clockRateAdjust(_ command: [UInt8]) -> [UInt8] {
+    let parsed = provisionedTimeCommand(command, parameterBytes: 1)
+    let parameterStart: Int
+    switch parsed {
+    case .failure(let code): return Self.failure(code)
+    case .success(let value): parameterStart = value
+    }
+    let adjustment = Int(Int8(bitPattern: command[parameterStart]))
+    guard adjustment >= -3, adjustment <= 3 else {
+      return Self.failure(Self.parameterError(Self.rcValue, 1))
+    }
+    let magnitude: Int
+    switch abs(adjustment) {
+    case 0: magnitude = 0
+    case 1: magnitude = 1
+    case 2: magnitude = 1_000
+    default: magnitude = 10_000
+    }
+    let delta = adjustment < 0 ? -magnitude : magnitude
+    let adjusted = rateAdjustmentPpm + delta
+    guard adjusted >= -150_000, adjusted <= 150_000 else {
+      return Self.failure(Self.parameterError(Self.rcValue, 1))
+    }
+    integrateClocks(now: clock.monotonicNanoseconds())
+    rateAdjustmentPpm = adjusted
+    return Self.success(tag: 0x8002, body: [], sessions: true)
   }
 
   private func capabilityEntry(property: UInt32, value: UInt32) -> [UInt8] {
@@ -1103,12 +1251,31 @@ public struct VirtualTPM {
       tpmAppendBE(&entry, 0x000b, 2)
       tpmAppendBE(&entry, 4, 4)
       return finishList([entry])
-    case 1:  // TPM_CAP_HANDLES: the preprovisioned NV index inventory.
+    case 1:  // TPM_CAP_HANDLES: preprovisioned NV indexes and live sequences.
       // The property selects the handle type in its high byte and the first
-      // handle in its low bytes. Runtime-defined, persistent, transient,
-      // session and policy handles do not exist in this profile.
-      guard property >> 24 == 0x01 else { return finishList([]) }
-      let entries = nv.keys.sorted().filter { $0 >= property }.map { handle in
+      // handle in its low bytes. Hash/event sequences are transient objects:
+      // although they are not keying objects, their 0x80000000-family handles
+      // are exactly the resources a TRM must be able to enumerate. PCR handles
+      // name the implemented PCR bank. Permanent handles name the architectural
+      // provisioning, hierarchy, password and lockout entities. Persistent,
+      // loaded-session and saved-session families are valid but empty because
+      // this profile has no object persistence or session contexts.
+      let handleType = property >> 24
+      guard [UInt32(0x00), 0x01, 0x02, 0x03, 0x40, 0x80, 0x81].contains(handleType)
+      else { return Self.failure(Self.parameterError(Self.rcHandle, 2)) }
+      let handles: [UInt32]
+      switch handleType {
+      case 0x00: handles = (0..<Self.pcrCount).map { UInt32($0) }
+      case 0x01: handles = nv.keys.sorted()
+      case 0x40:
+        handles = [
+          0x4000_0001, 0x4000_0007, 0x4000_0009, 0x4000_000a,
+          0x4000_000b, 0x4000_000c, 0x4000_000d,
+        ]
+      case 0x80: handles = sequences.keys.sorted()
+      default: handles = []
+      }
+      let entries = handles.filter { $0 >= property }.map { handle in
         var out: [UInt8] = []
         tpmAppendBE(&out, UInt64(handle), 4)
         return out
@@ -1116,6 +1283,7 @@ public struct VirtualTPM {
       return finishList(entries)
     case 2:  // TPM_CAP_COMMANDS
       let commands: [(UInt32, UInt32)] = [
+        (0x128, 0x0040_0000 | (1 << 25)), (0x130, 1 << 25),
         (0x134, 0x0040_0000 | (2 << 25)), (0x135, 0x0040_0000 | (2 << 25)),
         (0x136, 0x0040_0000 | (2 << 25)), (0x137, 0x0040_0000 | (2 << 25)),
         (0x138, 0x0040_0000 | (2 << 25)), (0x13c, 1 << 25), (0x13d, 1 << 25),
@@ -1133,11 +1301,21 @@ public struct VirtualTPM {
     case 3, 4:  // TPM_CAP_PP_COMMANDS and TPM_CAP_AUDIT_COMMANDS: none.
       return finishList([])
     case 5:  // TPM_CAP_PCRS: one SHA-256 bank with PCRs 0...23.
+      guard property == 0 else { return Self.failure(Self.parameterError(Self.rcValue, 2)) }
       var entry: [UInt8] = []
       tpmAppendBE(&entry, 0x000b, 2)
       entry.append(3)
       entry.append(contentsOf: [0xff, 0xff, 0xff])
-      return finishList([entry])
+      // Unlike the ordinary paginated capabilities, the architecture requires
+      // the complete PCR allocation in one response and moreData=NO even
+      // when the caller supplies propertyCount=0.
+      var list: [UInt8] = []
+      tpmAppendBE(&list, 1, 4)
+      list.append(contentsOf: entry)
+      var body: [UInt8] = [0]
+      tpmAppendBE(&body, cap, 4)
+      body.append(contentsOf: list)
+      return Self.success(tag: 0x8001, body: body, sessions: false)
     case 7:  // TPM_CAP_PCR_PROPERTIES: Shutdown(STATE) coverage and locality-zero reset.
       // Only the properties meaningful in tvmm's locality-zero profile are
       // present. SAVE covers the complete bank because this implementation
@@ -1162,8 +1340,22 @@ public struct VirtualTPM {
         return out
       }
       return finishList(entries)
-    case 8, 9, 10:  // ECC curves, auth policies and ACT handles: none exist.
+    case 8, 10:  // ECC curves and ACT handles: none exist.
       return finishList([])
+    case 9:  // TPM_CAP_AUTH_POLICIES: empty policies on the policy-bearing permanent handles.
+      guard property >> 24 == 0x40 else {
+        return Self.failure(Self.parameterError(Self.rcValue, 2))
+      }
+      let policyHandles: [UInt32] = [0x4000_0001, 0x4000_000a, 0x4000_000b, 0x4000_000c]
+      let entries = policyHandles.filter { $0 >= property }.map { handle in
+        var out: [UInt8] = []
+        tpmAppendBE(&out, UInt64(handle), 4)
+        // Every hierarchy policy in this machine profile is the Empty Policy:
+        // TPMT_HA selects TPM_ALG_NULL and therefore has no digest bytes.
+        tpmAppendBE(&out, 0x0010, 2)
+        return out
+      }
+      return finishList(entries)
     case 6:  // TPM_CAP_TPM_PROPERTIES, fixed group.
       let fixed: UInt32 = 0x100
       let values: [(UInt32, UInt32)] = [
@@ -1171,15 +1363,22 @@ public struct VirtualTPM {
         (fixed + 3, 312), (fixed + 4, 2019), (fixed + 5, 0x5456_4d4d),
         (fixed + 6, 0x5456_4d4d), (fixed + 7, 0), (fixed + 8, 0), (fixed + 9, 0),
         (fixed + 10, 1), (fixed + 11, 1), (fixed + 12, 0),
-        (fixed + 13, UInt32(Self.nvBufferLimit)), (fixed + 14, 0), (fixed + 15, 0),
-        (fixed + 16, 1), (fixed + 17, 1), (fixed + 18, UInt32(Self.pcrCount)),
-        (fixed + 19, 3), (fixed + 20, 0), (fixed + 21, 8), (fixed + 22, 2048),
-        (fixed + 23, 0), (fixed + 24, 0), (fixed + 25, 0x000b), (fixed + 26, 0x0010),
-        (fixed + 27, 0), (fixed + 28, 0), (fixed + 29, 0),
+        (fixed + 13, UInt32(Self.nvBufferLimit)),
+        (fixed + 14, UInt32(VirtualTPMSequence.slotCount)), (fixed + 15, 0),
+        (fixed + 16, 0), (fixed + 17, 0), (fixed + 18, UInt32(Self.pcrCount)),
+        (fixed + 19, 3), (fixed + 20, 0), (fixed + 22, 8), (fixed + 23, 2048),
+        // PT_FIXED+21 is architecturally skipped. Memory is compartmentalized
+        // (zero). Clock has no lower-resolution NV shadow in this machine
+        // model: every millisecond of the logical value is machine state, so
+        // its update interval is one millisecond. Context saving is outside
+        // the profile, hence the NULL context cipher and zero key size/orderly
+        // count below.
+        (fixed + 24, 0), (fixed + 25, 1), (fixed + 26, 0x000b), (fixed + 27, 0x0010),
+        (fixed + 28, 0), (fixed + 29, 0),
         (fixed + 30, UInt32(Self.commandLimit)), (fixed + 31, UInt32(Self.commandLimit)),
         (fixed + 32, 32), (fixed + 33, 0), (fixed + 34, 0),
         (fixed + 35, 0), (fixed + 36, 0), (fixed + 37, 0), (fixed + 38, 0),
-        (fixed + 39, 0), (fixed + 40, 0), (fixed + 41, 11), (fixed + 42, 11),
+        (fixed + 39, 0), (fixed + 40, 0), (fixed + 41, 27), (fixed + 42, 27),
         (fixed + 43, 0), (fixed + 44, UInt32(Self.nvBufferLimit)), (fixed + 45, 0),
         (fixed + 46, 1024),
       ]
@@ -1426,12 +1625,27 @@ public struct VirtualTPM {
       out.put(UInt64(key), 4)
       out.bytes += hierarchyProofs[key]!
     }
-    let clockEvidence = clockReading()
-    out.put(clockEvidence.clock, 8)
-    out.put(timeReading(), 8)
-    out.put(clockEvidence.safe)
+    // Snapshot state must contain the integrated value and the integrated
+    // fractional phase at the same instant. Copying the visible millisecond
+    // forward but the older anchor fraction unchanged would discard or
+    // replay up to one millisecond across migration.
+    let now = clock.monotonicNanoseconds()
+    let clockEvidence = Self.elapsedMilliseconds(
+      from: clockAnchorNanoseconds, logical: clockLogicalMilliseconds,
+      fractionUnits: clockMillisecondFractionUnits, now: now,
+      rateAdjustmentPpm: rateAdjustmentPpm)
+    let timeEvidence = Self.elapsedMilliseconds(
+      from: timeAnchorNanoseconds, logical: timeLogicalMilliseconds,
+      fractionUnits: timeMillisecondFractionUnits, now: now,
+      rateAdjustmentPpm: rateAdjustmentPpm)
+    out.put(clockEvidence.value, 8)
+    out.put(timeEvidence.value, 8)
+    out.put(clockEvidence.fractionUnits, 8)
+    out.put(timeEvidence.fractionUnits, 8)
+    out.put(clockSafe && !clockEvidence.hostFailure && !timeEvidence.hostFailure)
     out.put(UInt64(resetCount), 4)
     out.put(UInt64(restartCount), 4)
+    out.put(UInt64(UInt32(bitPattern: Int32(rateAdjustmentPpm))), 4)
     out.put(UInt64(sequences.count), 1)
     for key in sequences.keys.sorted() {
       let sequence = sequences[key]!
@@ -1481,11 +1695,16 @@ public struct VirtualTPM {
     guard !reader.failed, proofs.values.allSatisfy({ $0.count == 32 }) else { return false }
     let recordedClock = reader.take(8)
     let recordedTime = reader.take(8)
+    let recordedClockFraction = reader.take(8)
+    let recordedTimeFraction = reader.take(8)
     let recordedSafe = reader.flag()
     let recordedResetCount = UInt32(reader.take(4))
     let recordedRestartCount = UInt32(reader.take(4))
+    let recordedRate = Int(Int32(bitPattern: UInt32(reader.take(4))))
     let sequenceCount = Int(reader.take(1))
     guard !reader.failed, recordedResetCount != 0,
+      recordedClockFraction < 1_000_000_000_000, recordedTimeFraction < 1_000_000_000_000,
+      recordedRate >= -150_000, recordedRate <= 150_000,
       sequenceCount <= VirtualTPMSequence.slotCount
     else { return false }
     var recordedSequences: [UInt32: VirtualTPMSequence] = [:]
@@ -1523,11 +1742,14 @@ public struct VirtualTPM {
     let anchor = clock.monotonicNanoseconds()
     clockAnchorNanoseconds = anchor
     clockLogicalMilliseconds = recordedClock
+    clockMillisecondFractionUnits = recordedClockFraction
     timeAnchorNanoseconds = anchor
     timeLogicalMilliseconds = recordedTime
+    timeMillisecondFractionUnits = recordedTimeFraction
     clockSafe = recordedSafe
     resetCount = recordedResetCount
     restartCount = recordedRestartCount
+    rateAdjustmentPpm = recordedRate
     return true
   }
 
@@ -1544,9 +1766,14 @@ public struct VirtualTPM {
     // Volatile transient objects die at the power/reset boundary with the
     // rest of the execution context.
     sequences.removeAll()
+    // Rate correction need not survive a power cycle. Resetting it at the
+    // architectural reset boundary avoids implying persistence the platform
+    // does not owe the guest.
+    rateAdjustmentPpm = 0
     if resetCount != UInt32.max { resetCount += 1 }
     restartCount = 0
     timeLogicalMilliseconds = 0
+    timeMillisecondFractionUnits = 0
     timeAnchorNanoseconds = clock.monotonicNanoseconds()
   }
 
@@ -1631,6 +1858,12 @@ public struct VirtualTPM {
     case 0x17c:
       guard !sessions else { return Self.failure(Self.rcAuthContext) }
       return testResult(command)
+    case 0x128:  // TPM2_ClockSet
+      guard sessions else { return Self.failure(Self.rcAuthMissing) }
+      return clockSet(command)
+    case 0x130:  // TPM2_ClockRateAdjust
+      guard sessions else { return Self.failure(Self.rcAuthMissing) }
+      return clockRateAdjust(command)
     case 0x181:  // TPM2_ReadClock
       guard !sessions else { return Self.failure(Self.rcAuthContext) }
       return clockRead(command)

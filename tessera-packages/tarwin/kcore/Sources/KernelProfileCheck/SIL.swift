@@ -1985,10 +1985,17 @@ struct SILParser {
       return integer < (1 << width)
     }
 
+    /// The low `width` bits set in one machine word. Every core integer
+    /// width the checker recognizes is eight, sixteen, thirty-two or
+    /// sixty-four bits, so the shift population of a masking shift is always
+    /// `width - 1`.
+    func fixedWidthMask(_ width: Int) -> UInt64 {
+      width == 64 ? UInt64.max : (UInt64(1) << UInt64(width)) - 1
+    }
+
     /// The two's-complement bit pattern of a representable fixed-width value.
     func integerBits(_ integer: Int, width: Int) -> UInt64 {
-      let mask = width == 64 ? UInt64.max : (UInt64(1) << UInt64(width)) - 1
-      return UInt64(bitPattern: Int64(integer)) & mask
+      UInt64(bitPattern: Int64(integer)) & fixedWidthMask(width)
     }
 
     /// The mathematical value of a fixed-width bit pattern, or nil when the
@@ -2027,6 +2034,130 @@ struct SILParser {
       return result
     }
 
+    /// One fixed-width core integer type in either a concrete mangled symbol
+    /// or the substituted type of a core protocol operation.
+    struct CoreIntegerType {
+      var name: String
+      var initializer: String
+      var prefix: String
+      var arithmeticSuffix: String
+      var comparisonSuffix: String
+      var width: Int
+      var signed: Bool
+    }
+    let coreIntegerTypes = [
+      CoreIntegerType(
+        name: "Int", initializer: "$sSi22_builtinIntegerLiteralSiBI_tcfC", prefix: "$sSi",
+        arithmeticSuffix: "S2i_SitFZ", comparisonSuffix: "Si_SitFZ", width: 64, signed: true),
+      CoreIntegerType(
+        name: "UInt", initializer: "$sSu22_builtinIntegerLiteralSuBI_tcfC", prefix: "$sSu",
+        arithmeticSuffix: "S2u_SutFZ", comparisonSuffix: "Su_SutFZ", width: 64, signed: false),
+      CoreIntegerType(
+        name: "Int8", initializer: "$ss4Int8V22_builtinIntegerLiteralABBI_tcfC", prefix: "$ss4Int8V",
+        arithmeticSuffix: "A2B_ABtFZ", comparisonSuffix: "AB_ABtFZ", width: 8, signed: true),
+      CoreIntegerType(
+        name: "Int16", initializer: "$ss5Int16V22_builtinIntegerLiteralABBI_tcfC", prefix: "$ss5Int16V",
+        arithmeticSuffix: "A2B_ABtFZ", comparisonSuffix: "AB_ABtFZ", width: 16, signed: true),
+      CoreIntegerType(
+        name: "Int32", initializer: "$ss5Int32V22_builtinIntegerLiteralABBI_tcfC", prefix: "$ss5Int32V",
+        arithmeticSuffix: "A2B_ABtFZ", comparisonSuffix: "AB_ABtFZ", width: 32, signed: true),
+      CoreIntegerType(
+        name: "Int64", initializer: "$ss5Int64V22_builtinIntegerLiteralABBI_tcfC", prefix: "$ss5Int64V",
+        arithmeticSuffix: "A2B_ABtFZ", comparisonSuffix: "AB_ABtFZ", width: 64, signed: true),
+      CoreIntegerType(
+        name: "UInt8", initializer: "$ss5UInt8V22_builtinIntegerLiteralABBI_tcfC", prefix: "$ss5UInt8V",
+        arithmeticSuffix: "A2B_ABtFZ", comparisonSuffix: "AB_ABtFZ", width: 8, signed: false),
+      CoreIntegerType(
+        name: "UInt16", initializer: "$ss6UInt16V22_builtinIntegerLiteralABBI_tcfC", prefix: "$ss6UInt16V",
+        arithmeticSuffix: "A2B_ABtFZ", comparisonSuffix: "AB_ABtFZ", width: 16, signed: false),
+      CoreIntegerType(
+        name: "UInt32", initializer: "$ss6UInt32V22_builtinIntegerLiteralABBI_tcfC", prefix: "$ss6UInt32V",
+        arithmeticSuffix: "A2B_ABtFZ", comparisonSuffix: "AB_ABtFZ", width: 32, signed: false),
+      CoreIntegerType(
+        name: "UInt64", initializer: "$ss6UInt64V22_builtinIntegerLiteralABBI_tcfC", prefix: "$ss6UInt64V",
+        arithmeticSuffix: "A2B_ABtFZ", comparisonSuffix: "AB_ABtFZ", width: 64, signed: false),
+    ]
+
+    /// The type description for a simple substituted core integer type name.
+    func coreIntegerType(named name: String) -> CoreIntegerType? {
+      for type in coreIntegerTypes where type.name == name { return type }
+      return nil
+    }
+
+    /// The bit pattern of a fixed-width left shift. A nonnegative regular
+    /// shift at or beyond the type width shifts every bit out; a masking
+    /// shift never reaches this helper with such an amount because its amount
+    /// was already reduced modulo the width.
+    func leftShiftedBits(_ bits: UInt64, width: Int, amount: Int) -> UInt64 {
+      guard amount < width else { return 0 }
+      return (bits << UInt64(amount)) & fixedWidthMask(width)
+    }
+
+    /// The bit pattern of a fixed-width right shift. Signed shifts replicate
+    /// the sign bit, including when the shift is wider than the type;
+    /// unsigned shifts bring in zero bits.
+    func rightShiftedBits(
+      _ bits: UInt64, left: Int, width: Int, signed: Bool, amount: Int
+    ) -> UInt64 {
+      let sign = UInt64(1) << UInt64(width - 1)
+      guard amount < width else {
+        return signed && bits & sign != 0 ? fixedWidthMask(width) : 0
+      }
+      if signed { return integerBits(left >> amount, width: width) }
+      return bits >> UInt64(amount)
+    }
+
+    /// The exact result of a core integer shift. Regular shifts reverse
+    /// direction for a negative amount and saturate to the shifted-out value
+    /// beyond the type width; masking shifts reduce the low bits of the
+    /// amount modulo the width instead. Results whose positive unsigned value
+    /// cannot be represented by the checker's host integer remain opaque.
+    func exactShiftedInteger(
+      left: Int, right: Int, width: Int, signed: Bool, shiftingLeft: Bool, masking: Bool,
+      rightHasLeftType: Bool
+    ) -> Int? {
+      guard integerIsRepresentable(left, width: width, signed: signed),
+        !rightHasLeftType || integerIsRepresentable(right, width: width, signed: signed)
+      else { return nil }
+      let amount: Int
+      var directionIsLeft = shiftingLeft
+      if masking {
+        amount = Int(integerBits(right, width: width) & UInt64(width - 1))
+      } else {
+        if right < 0 {
+          directionIsLeft.toggle()
+          amount = right <= -width ? width : -right
+        } else {
+          amount = right
+        }
+      }
+      let bits = integerBits(left, width: width)
+      let resultBits = directionIsLeft
+        ? leftShiftedBits(bits, width: width, amount: amount)
+        : rightShiftedBits(bits, left: left, width: width, signed: signed, amount: amount)
+      return integerFromBits(resultBits, width: width, signed: signed)
+    }
+
+    /// The exact modulo-width result of a core wrapping binary operation.
+    func exactWrappingInteger(
+      operation: String, left: Int, right: Int, width: Int, signed: Bool
+    ) -> Int? {
+      guard integerIsRepresentable(left, width: width, signed: signed),
+        integerIsRepresentable(right, width: width, signed: signed)
+      else { return nil }
+      let leftBits = integerBits(left, width: width)
+      let rightBits = integerBits(right, width: width)
+      let mask = fixedWidthMask(width)
+      let resultBits: UInt64
+      switch operation {
+      case "add": resultBits = (leftBits &+ rightBits) & mask
+      case "subtract": resultBits = (leftBits &- rightBits) & mask
+      case "multiply": resultBits = (leftBits &* rightBits) & mask
+      default: return nil
+      }
+      return integerFromBits(resultBits, width: width, signed: signed)
+    }
+
     /// Interpret the direct, non-generic applications the compiler emits for
     /// literals, arithmetic and comparisons of the concrete fixed-width core
     /// integer types. The mangled spellings are part of the core library ABI
@@ -2040,48 +2171,7 @@ struct SILParser {
         symbol.contains("_builtinIntegerLiteral") || symbol.contains("oiy")
       else { return nil }
 
-      struct CoreIntegerType {
-        var initializer: String
-        var prefix: String
-        var arithmeticSuffix: String
-        var comparisonSuffix: String
-        var width: Int
-        var signed: Bool
-      }
-      let types = [
-        CoreIntegerType(
-          initializer: "$sSi22_builtinIntegerLiteralSiBI_tcfC", prefix: "$sSi",
-          arithmeticSuffix: "S2i_SitFZ", comparisonSuffix: "Si_SitFZ", width: 64, signed: true),
-        CoreIntegerType(
-          initializer: "$sSu22_builtinIntegerLiteralSuBI_tcfC", prefix: "$sSu",
-          arithmeticSuffix: "S2u_SutFZ", comparisonSuffix: "Su_SutFZ", width: 64, signed: false),
-        CoreIntegerType(
-          initializer: "$ss4Int8V22_builtinIntegerLiteralABBI_tcfC", prefix: "$ss4Int8V",
-          arithmeticSuffix: "A2B_ABtFZ", comparisonSuffix: "AB_ABtFZ", width: 8, signed: true),
-        CoreIntegerType(
-          initializer: "$ss5Int16V22_builtinIntegerLiteralABBI_tcfC", prefix: "$ss5Int16V",
-          arithmeticSuffix: "A2B_ABtFZ", comparisonSuffix: "AB_ABtFZ", width: 16, signed: true),
-        CoreIntegerType(
-          initializer: "$ss5Int32V22_builtinIntegerLiteralABBI_tcfC", prefix: "$ss5Int32V",
-          arithmeticSuffix: "A2B_ABtFZ", comparisonSuffix: "AB_ABtFZ", width: 32, signed: true),
-        CoreIntegerType(
-          initializer: "$ss5Int64V22_builtinIntegerLiteralABBI_tcfC", prefix: "$ss5Int64V",
-          arithmeticSuffix: "A2B_ABtFZ", comparisonSuffix: "AB_ABtFZ", width: 64, signed: true),
-        CoreIntegerType(
-          initializer: "$ss5UInt8V22_builtinIntegerLiteralABBI_tcfC", prefix: "$ss5UInt8V",
-          arithmeticSuffix: "A2B_ABtFZ", comparisonSuffix: "AB_ABtFZ", width: 8, signed: false),
-        CoreIntegerType(
-          initializer: "$ss6UInt16V22_builtinIntegerLiteralABBI_tcfC", prefix: "$ss6UInt16V",
-          arithmeticSuffix: "A2B_ABtFZ", comparisonSuffix: "AB_ABtFZ", width: 16, signed: false),
-        CoreIntegerType(
-          initializer: "$ss6UInt32V22_builtinIntegerLiteralABBI_tcfC", prefix: "$ss6UInt32V",
-          arithmeticSuffix: "A2B_ABtFZ", comparisonSuffix: "AB_ABtFZ", width: 32, signed: false),
-        CoreIntegerType(
-          initializer: "$ss6UInt64V22_builtinIntegerLiteralABBI_tcfC", prefix: "$ss6UInt64V",
-          arithmeticSuffix: "A2B_ABtFZ", comparisonSuffix: "AB_ABtFZ", width: 64, signed: false),
-      ]
-
-      for type in types {
+      for type in coreIntegerTypes {
         if symbol == type.initializer {
           guard arguments.count >= 1, let literal = exactMachineInteger(arguments[0]),
             integerIsRepresentable(literal, width: type.width, signed: type.signed)
@@ -2143,6 +2233,14 @@ struct SILParser {
             result = integerFromBits(
               integerBits(left, width: type.width) ^ integerBits(right, width: type.width),
               width: type.width, signed: type.signed)
+          case "3alloiy":
+            result = exactShiftedInteger(
+              left: left, right: right, width: type.width, signed: type.signed,
+              shiftingLeft: true, masking: true, rightHasLeftType: true)
+          case "3aggoiy":
+            result = exactShiftedInteger(
+              left: left, right: right, width: type.width, signed: type.signed,
+              shiftingLeft: false, masking: true, rightHasLeftType: true)
           default:
             result = nil
           }
@@ -2570,11 +2668,136 @@ struct SILParser {
       }
     }
 
+    /// Interpret the indirect core integer operations silgen emits for
+    /// concrete fixed-width values. Protocol witnesses and protocol-extension
+    /// operators use the generic indirect calling convention even when their
+    /// substitution is concrete: the result is written to the first local
+    /// address and the operands are read through the following addresses.
+    /// Recognizing only the pure integer operations is important for memory
+    /// soundness as well as exactness. These operations cannot capture or
+    /// write through their input addresses, so the ordinary escape rule would
+    /// be unnecessary conservative impairment; every other application keeps
+    /// that fail-closed rule.
+    func exactCoreIntegerMemoryApplication() -> (output: SILMemoryLocation, value: SILValue)? {
+      guard opcode == "apply" || opcode == "try_apply" || opcode == "begin_apply" else { return nil }
+      let ids = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart)
+      guard let calleeID = ids.first, let callee = values[calleeID] else { return nil }
+
+      // The argument list is the last parenthesized group before the type,
+      // exactly as in the ordinary `apply` interpretation below.
+      var open = typeStart
+      while open > opcodeEnd, text.bytes[open - 1] != 0x28 { open -= 1 }
+      let argumentIDs = SILParser.valueIDs(in: text, from: open, to: typeStart)
+      guard argumentIDs.count >= 3, let output = memoryBase(of: argumentIDs[0]) else { return nil }
+
+      func firstSubstitutionType() -> String? {
+        guard let less = text.find("<", from: opcodeEnd), less < open else { return nil }
+        let start = less + 1
+        var end = start
+        while end < open, isIdentifierByte(text.bytes[end]) || text.bytes[end] == 0x2E { end += 1 }
+        guard end > start, end < open, text.bytes[end] == 0x2C || text.bytes[end] == 0x3E
+        else { return nil }
+        return text.string(start..<end)
+      }
+
+      func exactInput(_ position: Int) -> Int? {
+        guard argumentIDs.count > position, let base = memoryBase(of: argumentIDs[position]),
+          let stored = storedValue(at: base)
+        else { return nil }
+        return exactMachineInteger(stored)
+      }
+
+      var type: CoreIntegerType?
+      var operation: String?
+      if case .witness(let key, let typeName) = callee.origin,
+        let witnessType = coreIntegerType(named: typeName)
+      {
+        type = witnessType
+        switch key {
+        case "BinaryInteger.\"<<\"": operation = "shiftLeft"
+        case "BinaryInteger.\">>\"": operation = "shiftRight"
+        case "BinaryInteger.\"~\"": operation = "complement"
+        case "SignedNumeric.\"-\"": operation = "negate"
+        case "FixedWidthInteger.\"&*\"": operation = "wrappingMultiply"
+        default: operation = nil
+        }
+      } else if case .function(let symbol) = callee.origin {
+        let wrappingOperation: String?
+        switch symbol {
+        case "$ss17FixedWidthIntegerPsE2apoiyxx_xtFZ": wrappingOperation = "wrappingAdd"
+        case "$ss17FixedWidthIntegerPsE2asoiyxx_xtFZ": wrappingOperation = "wrappingSubtract"
+        case "$ss17FixedWidthIntegerPsE2amoiyxx_xtFZ": wrappingOperation = "wrappingMultiply"
+        default: wrappingOperation = nil
+        }
+        if let wrappingOperation, let typeName = firstSubstitutionType(),
+          let substitutedType = coreIntegerType(named: typeName)
+        {
+          type = substitutedType
+          operation = wrappingOperation
+        }
+      }
+      guard let type, let operation else { return nil }
+
+      let result: Int?
+      switch operation {
+      case "shiftLeft", "shiftRight", "wrappingAdd", "wrappingSubtract", "wrappingMultiply":
+        guard argumentIDs.count == 4, let left = exactInput(1), let right = exactInput(2)
+        else { return nil }
+        switch operation {
+        case "shiftLeft":
+          result = exactShiftedInteger(
+            left: left, right: right, width: type.width, signed: type.signed,
+            shiftingLeft: true, masking: false, rightHasLeftType: false)
+        case "shiftRight":
+          result = exactShiftedInteger(
+            left: left, right: right, width: type.width, signed: type.signed,
+            shiftingLeft: false, masking: false, rightHasLeftType: false)
+        case "wrappingAdd":
+          result = exactWrappingInteger(
+            operation: "add", left: left, right: right, width: type.width, signed: type.signed)
+        case "wrappingSubtract":
+          result = exactWrappingInteger(
+            operation: "subtract", left: left, right: right, width: type.width, signed: type.signed)
+        default:
+          result = exactWrappingInteger(
+            operation: "multiply", left: left, right: right, width: type.width, signed: type.signed)
+        }
+      case "complement", "negate":
+        guard argumentIDs.count == 3, let input = exactInput(1) else { return nil }
+        if operation == "complement" {
+          guard integerIsRepresentable(input, width: type.width, signed: type.signed)
+          else { return nil }
+          result = integerFromBits(
+            ~integerBits(input, width: type.width) & fixedWidthMask(type.width),
+            width: type.width, signed: type.signed)
+        } else {
+          guard type.signed, integerIsRepresentable(input, width: type.width, signed: true)
+          else { return nil }
+          let minimum = type.width == 64 ? Int.min : -(1 << (type.width - 1))
+          guard input != minimum else { return nil }
+          result = -input
+        }
+      default:
+        result = nil
+      }
+      guard let result, integerIsRepresentable(result, width: type.width, signed: type.signed)
+      else { return nil }
+      return (output, typedIntegerValue(result))
+    }
+
+    let exactIntegerMemoryApplication = exactCoreIntegerMemoryApplication()
+    let preservesExactIntegerMemoryApplication: Bool
+    if exactIntegerMemoryApplication != nil {
+      preservesExactIntegerMemoryApplication = true
+    } else {
+      preservesExactIntegerMemoryApplication = false
+    }
+
     // A local address passed anywhere the dataflow does not understand may be
     // stored elsewhere and written later. Conservatively forget every slot in
     // that allocation before interpreting this instruction. Reads and
     // projections in the whitelist cannot perform such a write by themselves.
-    if !SILParser.isLocalMemoryAccessOpcode(opcode) {
+    if !SILParser.isLocalMemoryAccessOpcode(opcode), !preservesExactIntegerMemoryApplication {
       for id in SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart) {
         if let base = memoryBase(of: id) { invalidateMemory(root: base.root) }
       }
@@ -3317,6 +3540,9 @@ struct SILParser {
           .apply(
             callee: callee,
             arguments: arguments, position: position))
+      }
+      if let exactIntegerMemoryApplication {
+        storeMemory(exactIntegerMemoryApplication.value, to: exactIntegerMemoryApplication.output)
       }
       define(
         exactCoreLibraryApplicationValue(calleeID: calleeID, arguments: arguments)

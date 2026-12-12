@@ -100,11 +100,12 @@ public struct AcpiCollaborativeControl: Equatable, Sendable {
   /// Optional register for the least performance the platform may deliver
   /// while optimising below the desired-performance request.
   public let performanceReductionTolerance: AcpiPerformanceValue
-  /// Optional register carrying the nominal millisecond window between
-  /// delivered-performance counter reads.
+  /// Optional read/write register carrying the evaluation window in
+  /// milliseconds; when autonomous selection is enabled, reads instead carry
+  /// the minimum spacing of feedback-counter reads.
   public let timeWindow: AcpiPerformanceValue
   /// Minimum seconds in which either feedback counter may wrap. Integer zero
-  /// and a null register both mean no stated wraparound bound.
+  /// and a null register both carry ACPI's explicit never-wraps meaning.
   public let counterWraparoundTime: AcpiPerformanceValue
   /// The counter pair whose ratio is the performance delivered.
   public let referenceCounter: AcpiPerformanceRegister

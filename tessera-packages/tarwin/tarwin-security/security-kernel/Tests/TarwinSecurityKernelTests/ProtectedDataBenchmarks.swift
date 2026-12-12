@@ -131,6 +131,58 @@ final class KernelProtectedDataBenchmarks: XCTestCase {
     XCTAssertLessThan(large, small * 6 + 1_000_000)
   }
 
+  /// Nanoseconds for `operations` handle-table root lifetimes — install,
+  /// one mutation publication, a coherent read and removal — in tables that
+  /// already hold `live` processes on a machine of `cpus` CPUs. Reaching
+  /// one root must be slot arithmetic, never a scan.
+  private func handleRootCost(live: Int, cpus: Int, operations: Int) throws -> UInt64 {
+    let fixture = try XCTUnwrap(Fixture(cpus: cpus, images: 1, processes: live + 1))
+    let data = fixture.data
+    var cost: UInt64 = 0
+    fixture.port.run(cpu: cpus - 1) {
+      for n in 1...UInt64(live) {
+        guard
+          case .installed = data.installProcessSecurityState(
+            owner: n, signed: KernelEntitlements(mask: 0xff), jobCeiling: ~0,
+            handleTable: ProtectedHandleTableRootShape(
+              storageBase: 0x1000_0000 + n * 4096, capacity: 8, salt: 1, initialLimit: 8))
+        else { return XCTFail("fill stopped at \(n)") }
+      }
+      let owner = UInt64(live) + 1
+      let shape = ProtectedHandleTableRootShape(
+        storageBase: 0x1000_0000 + owner * 4096, capacity: 8, salt: 1, initialLimit: 8)
+      let occupied = ProtectedHandleTableRootMutation(
+        firstFree: 1, liveHead: 0, unused: 7, count: 1, limit: 8)
+      let drained = ProtectedHandleTableRootMutation(
+        firstFree: 0, liveHead: -1, unused: 8, count: 0, limit: 8)
+      cost = best(5) {
+        for _ in 0..<operations {
+          guard
+            case .installed(let slot) = data.installProcessSecurityState(
+              owner: owner, signed: KernelEntitlements(mask: 0xff), jobCeiling: ~0,
+              handleTable: shape),
+            data.updateHandleTableRoot(slot: slot, owner: owner, mutation: occupied) == .written,
+            data.handleTableRoot(slot: slot, owner: owner)?.mutation == occupied,
+            data.updateHandleTableRoot(slot: slot, owner: owner, mutation: drained) == .written,
+            data.removeProcessSecurityState(slot: slot, owner: owner) == .removed
+          else { return XCTFail("handle-table root lifetime refused") }
+        }
+      }
+    }
+    return cost
+  }
+
+  func testHandleRootCostDoesNotGrowWithTheTablesOrTheMachine() throws {
+    let operations = 1_000
+    _ = try handleRootCost(live: 16, cpus: 1, operations: operations)
+    let small = try handleRootCost(live: 16, cpus: 1, operations: operations)
+    let large = try handleRootCost(live: 200_000, cpus: 512, operations: operations)
+    print(
+      "kernel protected handle-table roots, \(operations) lifetimes:",
+      "\(small) ns beside 16 records on 1 CPU, \(large) ns beside 200000 on 512")
+    XCTAssertLessThan(large, small * 8 + 1_000_000)
+  }
+
   func testOperationCostDoesNotGrowWithTheTablesOrTheMachine() throws {
     let operations = 2_000
     _ = try cost(live: 16, cpus: 1, operations: operations)

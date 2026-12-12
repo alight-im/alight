@@ -344,7 +344,23 @@ and returns the complete replacement control rather than merging fields
 (PW-239). Valid replacement input reports
 highest/guaranteed changes atomically, while an unevaluable object or
 unreadable register clears the valid snapshot rather than letting stale
-capacity or sustained-performance evidence run the machine (PW-202). Legacy duty-cycle input
+capacity or sustained-performance evidence run the machine (PW-202). Feedback
+has the same register-evidence boundary (PW-240):
+`acpiReadCollaborativeFeedbackCounters` extracts the exact 32/64-bit reference
+and delivered counter fields in one fixed reference-then-delivered order,
+`acpiResolveCollaborativeFeedbackScale` resolves the reference counter's rate
+(with zero or absent Reference Performance falling back to Nominal
+Performance) and the rollover bound, and `acpiResolveCollaborativeFeedback`
+computes one measurement from an explicit beginning/ending pair, while
+`acpiReadCollaborativePerformanceLimitation` extracts the sticky excursion
+bits and rejects reserved input rather than masking it. The counter ratio's
+modulo deltas are correct across one wrap; an interval longer than the stated
+rollover bound fails closed, while zero is ACPI's never-wraps answer. The
+integer performance quotient is truncating, with the exact deltas still
+carried beside it. A zero-length interval, a non-advancing reference counter,
+incomparable widths or an unrepresentable quotient is failure rather than
+fabricated utilization. Choosing the actual sampling cadence and using
+the measured performance remain power-policy composition. Legacy duty-cycle input
 is represented separately: `acpiThrottlingStates` validates `_TSS`, `_PTC` and
 `_TSD` into shared caller-pinned state slices, `acpiThrottlingLimit` evaluates
 the positional `_TPC` ceiling, `acpiThrottlingDepthLimit` evaluates the

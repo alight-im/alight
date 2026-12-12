@@ -49,13 +49,16 @@ public func acpiPerformanceCounterDelta(
 
 /// Delivered performance over one counter sample interval.
 ///
-/// ACPI defines the ratio as
-/// `referencePerformance × deliveredDelta / referenceDelta`. Pass the
-/// currently valid Reference Performance value when firmware provides one,
-/// otherwise Nominal Performance. The result is nil when the reference
-/// counter did not advance, the exact quotient is not representable in
-/// ACPI's 32-bit performance vocabulary, or intermediate arithmetic would
-/// overflow. The result is deliberately not clamped to Lowest/Highest
+/// ACPI defines the rational ratio
+/// `referencePerformance × deliveredDelta / referenceDelta`. This integer
+/// helper returns the truncating quotient and therefore never hides the
+/// inputs a composition needs for a different rounding or comparison policy.
+/// Pass the currently valid Reference Performance value when firmware
+/// provides one, otherwise Nominal Performance. The result is nil when the
+/// reference counter did not advance, the truncated quotient is not
+/// representable in ACPI's 32-bit performance vocabulary, or intermediate
+/// arithmetic would overflow. The result is deliberately not clamped to
+/// Lowest/Highest
 /// Performance: a counter pair outside firmware's stated range is hardware
 /// evidence the composition must handle, not input to hide.
 public func acpiCollaborativeDeliveredPerformance(

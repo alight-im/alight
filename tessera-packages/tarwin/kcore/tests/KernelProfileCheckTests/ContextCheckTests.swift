@@ -1518,6 +1518,253 @@ private func recursionDiagnostics(in sil: String, module: String) -> [String] {
       "ex.swift:2:6: error: 'bracketed()' uses floating-point or vector state before the bracketing lazy save"
     ])
 
+  // The indirect memory shape of a concrete binary core operation. This is
+  // the calling convention silgen uses for a protocol witness or a generic
+  // protocol-extension operator: exact input values are stored in local
+  // operand slots, the pure core operation writes its result slot, and the
+  // later load must recover that exact result rather than treating the
+  // operand addresses as escaped memory.
+  func exactIndirectBinaryCoreOperation(
+    type: String, initializer: String, comparison: String,
+    left: Int, right: Int, expected: Int,
+    callee: String, substitution: String, applicationType: String
+  ) -> String {
+    program(body: """
+      bb0:
+        %40 = metatype $@thin \(type).Type
+        %41 = integer_literal $Builtin.IntLiteral, \(left), loc "ex.swift":2:9, scope 2
+        %42 = function_ref @\(initializer) : $@convention(method) (Builtin.IntLiteral, @thin \(type).Type) -> \(type), loc "ex.swift":2:9, scope 2
+        %43 = apply %42(%41, %40) : $@convention(method) (Builtin.IntLiteral, @thin \(type).Type) -> \(type), loc "ex.swift":2:9, scope 2
+        %44 = integer_literal $Builtin.IntLiteral, \(right), loc "ex.swift":2:13, scope 2
+        %45 = apply %42(%44, %40) : $@convention(method) (Builtin.IntLiteral, @thin \(type).Type) -> \(type), loc "ex.swift":2:13, scope 2
+        %46 = alloc_stack $\(type), loc "ex.swift":2:10, scope 2
+        %47 = alloc_stack $\(type), loc "ex.swift":2:10, scope 2
+        store %43 to [trivial] %47, loc "ex.swift":2:10, scope 2
+        %48 = alloc_stack $\(type), loc "ex.swift":2:14, scope 2
+        store %45 to [trivial] %48, loc "ex.swift":2:14, scope 2
+        %49 = metatype $@thick \(type).Type
+        %50 = \(callee)
+        %51 = apply %50<\(substitution)>(%46, %47, %48, %49) : \(applicationType), loc "ex.swift":2:11, scope 2
+        %52 = load [trivial] %46 : $*\(type), loc "ex.swift":2:11, scope 2
+        %53 = integer_literal $Builtin.IntLiteral, \(expected), loc "ex.swift":2:18, scope 2
+        %54 = apply %42(%53, %40) : $@convention(method) (Builtin.IntLiteral, @thin \(type).Type) -> \(type), loc "ex.swift":2:18, scope 2
+        %55 = function_ref @\(comparison) : $@convention(method) (\(type), \(type), @thin \(type).Type) -> Bool, loc "ex.swift":2:15, scope 2
+        %56 = apply %55(%52, %54, %40) : $@convention(method) (\(type), \(type), @thin \(type).Type) -> Bool, loc "ex.swift":2:15, scope 2
+        %57 = struct_extract %56, #Bool._value, loc "ex.swift":2:15, scope 2
+        cond_br %57, bb1, bb2, loc "ex.swift":2:5, scope 2
+      bb1:
+        \(indented(save))
+        \(indented(use))
+        \(indented(restore))
+        br bb3, loc "ex.swift":6:3, scope 2
+      bb2:
+        \(indented(use))
+        br bb3, loc "ex.swift":7:3, scope 2
+      \(epilogue)
+      """)
+  }
+
+  // The corresponding unary indirect core operation shape.
+  func exactIndirectUnaryCoreOperation(
+    type: String, initializer: String, comparison: String,
+    input: Int, expected: Int,
+    callee: String, substitution: String, applicationType: String
+  ) -> String {
+    program(body: """
+      bb0:
+        %40 = metatype $@thin \(type).Type
+        %41 = integer_literal $Builtin.IntLiteral, \(input), loc "ex.swift":2:10, scope 2
+        %42 = function_ref @\(initializer) : $@convention(method) (Builtin.IntLiteral, @thin \(type).Type) -> \(type), loc "ex.swift":2:10, scope 2
+        %43 = apply %42(%41, %40) : $@convention(method) (Builtin.IntLiteral, @thin \(type).Type) -> \(type), loc "ex.swift":2:10, scope 2
+        %44 = alloc_stack $\(type), loc "ex.swift":2:9, scope 2
+        %45 = alloc_stack $\(type), loc "ex.swift":2:10, scope 2
+        store %43 to [trivial] %45, loc "ex.swift":2:10, scope 2
+        %46 = metatype $@thick \(type).Type
+        %47 = \(callee)
+        %48 = apply %47<\(substitution)>(%44, %45, %46) : \(applicationType), loc "ex.swift":2:9, scope 2
+        %49 = load [trivial] %44 : $*\(type), loc "ex.swift":2:9, scope 2
+        %50 = integer_literal $Builtin.IntLiteral, \(expected), loc "ex.swift":2:16, scope 2
+        %51 = apply %42(%50, %40) : $@convention(method) (Builtin.IntLiteral, @thin \(type).Type) -> \(type), loc "ex.swift":2:16, scope 2
+        %52 = function_ref @\(comparison) : $@convention(method) (\(type), \(type), @thin \(type).Type) -> Bool, loc "ex.swift":2:13, scope 2
+        %53 = apply %52(%49, %51, %40) : $@convention(method) (\(type), \(type), @thin \(type).Type) -> Bool, loc "ex.swift":2:13, scope 2
+        %54 = struct_extract %53, #Bool._value, loc "ex.swift":2:13, scope 2
+        cond_br %54, bb1, bb2, loc "ex.swift":2:5, scope 2
+      bb1:
+        \(indented(save))
+        \(indented(use))
+        \(indented(restore))
+        br bb3, loc "ex.swift":6:3, scope 2
+      bb2:
+        \(indented(use))
+        br bb3, loc "ex.swift":7:3, scope 2
+      \(epilogue)
+      """)
+  }
+
+  let binaryIntegerWitnessType = "$@convention(witness_method: BinaryInteger) <τ_0_0 where τ_0_0 : BinaryInteger><τ_1_0 where τ_1_0 : BinaryInteger> (@in_guaranteed τ_0_0, @in_guaranteed τ_1_0, @thick τ_0_0.Type) -> @out τ_0_0"
+  let unaryBinaryIntegerWitnessType = "$@convention(witness_method: BinaryInteger) <τ_0_0 where τ_0_0 : BinaryInteger> (@in_guaranteed τ_0_0, @thick τ_0_0.Type) -> @out τ_0_0"
+  let unarySignedNumericWitnessType = "$@convention(witness_method: SignedNumeric) <τ_0_0 where τ_0_0 : SignedNumeric> (@in_guaranteed τ_0_0, @thick τ_0_0.Type) -> @out τ_0_0"
+  let fixedWidthIntegerWitnessType = "$@convention(witness_method: FixedWidthInteger) <τ_0_0 where τ_0_0 : FixedWidthInteger> (@in_guaranteed τ_0_0, @in_guaranteed τ_0_0, @thick τ_0_0.Type) -> @out τ_0_0"
+  let fixedWidthIntegerExtensionType = "$@convention(method) <τ_0_0 where τ_0_0 : FixedWidthInteger> (@in_guaranteed τ_0_0, @in_guaranteed τ_0_0, @thick τ_0_0.Type) -> @out τ_0_0"
+
+  // A regular left shift is a generic `BinaryInteger` witness in silgen.
+  // The pure operation reads two exact memory operands and writes the exact
+  // result cell: `4 << 2 == 16` selects only the bracketed edge.
+  let exactWitnessLeftShift = exactIndirectBinaryCoreOperation(
+    type: "Int", initializer: "$sSi22_builtinIntegerLiteralSiBI_tcfC",
+    comparison: "$sSi2eeoiySbSi_SitFZ",
+    left: 4, right: 2, expected: 16,
+    callee: "witness_method $Int, #BinaryInteger.\"<<\" : <Self where Self : BinaryInteger><RHS where RHS : BinaryInteger> (Self.Type) -> (Self, RHS) -> Self : \(binaryIntegerWitnessType)",
+    substitution: "Int, Int", applicationType: binaryIntegerWitnessType)
+  #expect(diagnostics(of: exactWitnessLeftShift).isEmpty)
+
+  // A negative regular shift amount reverses direction. For a signed type
+  // the reversed right shift is arithmetic: `-64 << -1 == -32`.
+  let exactNegativeWitnessShift = exactIndirectBinaryCoreOperation(
+    type: "Int8", initializer: "$ss4Int8V22_builtinIntegerLiteralABBI_tcfC",
+    comparison: "$ss4Int8V2eeoiySbAB_ABtFZ",
+    left: -64, right: -1, expected: -32,
+    callee: "witness_method $Int8, #BinaryInteger.\"<<\" : <Self where Self : BinaryInteger><RHS where RHS : BinaryInteger> (Self.Type) -> (Self, RHS) -> Self : \(binaryIntegerWitnessType)",
+    substitution: "Int8, Int8", applicationType: binaryIntegerWitnessType)
+  #expect(diagnostics(of: exactNegativeWitnessShift).isEmpty)
+
+  // A signed right shift wider than the type replicates the sign bit in
+  // every position rather than becoming opaque or zero: `-64 >> 8 == -1`
+  // in eight bits.
+  let exactWideSignedWitnessShift = exactIndirectBinaryCoreOperation(
+    type: "Int8", initializer: "$ss4Int8V22_builtinIntegerLiteralABBI_tcfC",
+    comparison: "$ss4Int8V2eeoiySbAB_ABtFZ",
+    left: -64, right: 8, expected: -1,
+    callee: "witness_method $Int8, #BinaryInteger.\">>\" : <Self where Self : BinaryInteger><RHS where RHS : BinaryInteger> (Self.Type) -> (Self, RHS) -> Self : \(binaryIntegerWitnessType)",
+    substitution: "Int8, Int8", applicationType: binaryIntegerWitnessType)
+  #expect(diagnostics(of: exactWideSignedWitnessShift).isEmpty)
+
+  // Complement is the unary `BinaryInteger` witness through the same
+  // indirect memory shape.
+  let exactWitnessComplement = exactIndirectUnaryCoreOperation(
+    type: "Int8", initializer: "$ss4Int8V22_builtinIntegerLiteralABBI_tcfC",
+    comparison: "$ss4Int8V2eeoiySbAB_ABtFZ",
+    input: 4, expected: -5,
+    callee: "witness_method $Int8, #BinaryInteger.\"~\" : <Self where Self : BinaryInteger> (Self.Type) -> (Self) -> Self : \(unaryBinaryIntegerWitnessType)",
+    substitution: "Int8", applicationType: unaryBinaryIntegerWitnessType)
+  #expect(diagnostics(of: exactWitnessComplement).isEmpty)
+
+  // Signed negation is exact away from the type minimum.
+  let exactWitnessNegation = exactIndirectUnaryCoreOperation(
+    type: "Int8", initializer: "$ss4Int8V22_builtinIntegerLiteralABBI_tcfC",
+    comparison: "$ss4Int8V2eeoiySbAB_ABtFZ",
+    input: 4, expected: -4,
+    callee: "witness_method $Int8, #SignedNumeric.\"-\" : <Self where Self : SignedNumeric> (Self.Type) -> (Self) -> Self : \(unarySignedNumericWitnessType)",
+    substitution: "Int8", applicationType: unarySignedNumericWitnessType)
+  #expect(diagnostics(of: exactWitnessNegation).isEmpty)
+
+  // Negating the signed minimum traps and therefore has no proven normal
+  // result. Comparing it to that same bit pattern must not become an exact
+  // true edge that hides the unbracketed alternative.
+  let trappingWitnessNegation = exactIndirectUnaryCoreOperation(
+    type: "Int8", initializer: "$ss4Int8V22_builtinIntegerLiteralABBI_tcfC",
+    comparison: "$ss4Int8V2eeoiySbAB_ABtFZ",
+    input: -128, expected: -128,
+    callee: "witness_method $Int8, #SignedNumeric.\"-\" : <Self where Self : SignedNumeric> (Self.Type) -> (Self) -> Self : \(unarySignedNumericWitnessType)",
+    substitution: "Int8", applicationType: unarySignedNumericWitnessType)
+  #expect(
+    diagnostics(of: trappingWitnessNegation) == [
+      "ex.swift:2:6: error: 'bracketed()' uses floating-point or vector state before the bracketing lazy save"
+    ])
+
+  // The protocol-extension spelling of wrapping addition is a direct generic
+  // function reference, still with indirect memory operands. Modulo-width
+  // arithmetic is exact: `250 &+ 10 == 4` in `UInt8`.
+  let exactWrappingExtensionAddition = exactIndirectBinaryCoreOperation(
+    type: "UInt8", initializer: "$ss5UInt8V22_builtinIntegerLiteralABBI_tcfC",
+    comparison: "$ss5UInt8V2eeoiySbAB_ABtFZ",
+    left: 250, right: 10, expected: 4,
+    callee: "function_ref @$ss17FixedWidthIntegerPsE2apoiyxx_xtFZ : \(fixedWidthIntegerExtensionType)",
+    substitution: "UInt8", applicationType: fixedWidthIntegerExtensionType)
+  #expect(diagnostics(of: exactWrappingExtensionAddition).isEmpty)
+
+  // Wrapping subtraction uses the other protocol-extension spelling and
+  // wraps below zero in an unsigned type: `1 &- 10 == 247` in `UInt8`.
+  let exactWrappingExtensionSubtraction = exactIndirectBinaryCoreOperation(
+    type: "UInt8", initializer: "$ss5UInt8V22_builtinIntegerLiteralABBI_tcfC",
+    comparison: "$ss5UInt8V2eeoiySbAB_ABtFZ",
+    left: 1, right: 10, expected: 247,
+    callee: "function_ref @$ss17FixedWidthIntegerPsE2asoiyxx_xtFZ : \(fixedWidthIntegerExtensionType)",
+    substitution: "UInt8", applicationType: fixedWidthIntegerExtensionType)
+  #expect(diagnostics(of: exactWrappingExtensionSubtraction).isEmpty)
+
+  // Wrapping multiplication is the corresponding fixed-width-integer
+  // witness. It wraps in the type rather than trapping on the overflow.
+  let exactWrappingWitnessMultiplication = exactIndirectBinaryCoreOperation(
+    type: "UInt8", initializer: "$ss5UInt8V22_builtinIntegerLiteralABBI_tcfC",
+    comparison: "$ss5UInt8V2eeoiySbAB_ABtFZ",
+    left: 16, right: 16, expected: 0,
+    callee: "witness_method $UInt8, #FixedWidthInteger.\"&*\" : <Self where Self : FixedWidthInteger> (Self.Type) -> (Self, Self) -> Self : \(fixedWidthIntegerWitnessType)",
+    substitution: "UInt8", applicationType: fixedWidthIntegerWitnessType)
+  #expect(diagnostics(of: exactWrappingWitnessMultiplication).isEmpty)
+
+  // Masking shifts are direct concrete operators rather than protocol
+  // witnesses. Their amount is reduced modulo the type width, so
+  // `4 &<< 9 == 8` in eight bits.
+  let exactMaskingShift = program(body: """
+    bb0:
+      %40 = metatype $@thin Int8.Type
+      %41 = integer_literal $Builtin.IntLiteral, 4, loc "ex.swift":2:9, scope 2
+      %42 = function_ref @$ss4Int8V22_builtinIntegerLiteralABBI_tcfC : $@convention(method) (Builtin.IntLiteral, @thin Int8.Type) -> Int8, loc "ex.swift":2:9, scope 2
+      %43 = apply %42(%41, %40) : $@convention(method) (Builtin.IntLiteral, @thin Int8.Type) -> Int8, loc "ex.swift":2:9, scope 2
+      %44 = integer_literal $Builtin.IntLiteral, 9, loc "ex.swift":2:15, scope 2
+      %45 = apply %42(%44, %40) : $@convention(method) (Builtin.IntLiteral, @thin Int8.Type) -> Int8, loc "ex.swift":2:15, scope 2
+      %46 = function_ref @$ss4Int8V3alloiyA2B_ABtFZ : $@convention(method) (Int8, Int8, @thin Int8.Type) -> Int8, loc "ex.swift":2:12, scope 2
+      %47 = apply %46(%43, %45, %40) : $@convention(method) (Int8, Int8, @thin Int8.Type) -> Int8, loc "ex.swift":2:12, scope 2
+      %48 = integer_literal $Builtin.IntLiteral, 8, loc "ex.swift":2:21, scope 2
+      %49 = apply %42(%48, %40) : $@convention(method) (Builtin.IntLiteral, @thin Int8.Type) -> Int8, loc "ex.swift":2:21, scope 2
+      %50 = function_ref @$ss4Int8V2eeoiySbAB_ABtFZ : $@convention(method) (Int8, Int8, @thin Int8.Type) -> Bool, loc "ex.swift":2:18, scope 2
+      %51 = apply %50(%47, %49, %40) : $@convention(method) (Int8, Int8, @thin Int8.Type) -> Bool, loc "ex.swift":2:18, scope 2
+      %52 = struct_extract %51, #Bool._value, loc "ex.swift":2:18, scope 2
+      cond_br %52, bb1, bb2, loc "ex.swift":2:5, scope 2
+    bb1:
+      \(indented(save))
+      \(indented(use))
+      \(indented(restore))
+      br bb3, loc "ex.swift":6:3, scope 2
+    bb2:
+      \(indented(use))
+      br bb3, loc "ex.swift":7:3, scope 2
+    \(epilogue)
+    """)
+  #expect(diagnostics(of: exactMaskingShift).isEmpty)
+
+  // Masking right shift uses the sibling concrete spelling and remains an
+  // arithmetic shift on a signed type: `-64 &>> 9 == -32` because nine
+  // reduces to one modulo eight.
+  let exactMaskingRightShift = program(body: """
+    bb0:
+      %40 = metatype $@thin Int8.Type
+      %41 = integer_literal $Builtin.IntLiteral, -64, loc "ex.swift":2:9, scope 2
+      %42 = function_ref @$ss4Int8V22_builtinIntegerLiteralABBI_tcfC : $@convention(method) (Builtin.IntLiteral, @thin Int8.Type) -> Int8, loc "ex.swift":2:9, scope 2
+      %43 = apply %42(%41, %40) : $@convention(method) (Builtin.IntLiteral, @thin Int8.Type) -> Int8, loc "ex.swift":2:9, scope 2
+      %44 = integer_literal $Builtin.IntLiteral, 9, loc "ex.swift":2:16, scope 2
+      %45 = apply %42(%44, %40) : $@convention(method) (Builtin.IntLiteral, @thin Int8.Type) -> Int8, loc "ex.swift":2:16, scope 2
+      %46 = function_ref @$ss4Int8V3aggoiyA2B_ABtFZ : $@convention(method) (Int8, Int8, @thin Int8.Type) -> Int8, loc "ex.swift":2:13, scope 2
+      %47 = apply %46(%43, %45, %40) : $@convention(method) (Int8, Int8, @thin Int8.Type) -> Int8, loc "ex.swift":2:13, scope 2
+      %48 = integer_literal $Builtin.IntLiteral, -32, loc "ex.swift":2:22, scope 2
+      %49 = apply %42(%48, %40) : $@convention(method) (Builtin.IntLiteral, @thin Int8.Type) -> Int8, loc "ex.swift":2:22, scope 2
+      %50 = function_ref @$ss4Int8V2eeoiySbAB_ABtFZ : $@convention(method) (Int8, Int8, @thin Int8.Type) -> Bool, loc "ex.swift":2:19, scope 2
+      %51 = apply %50(%47, %49, %40) : $@convention(method) (Int8, Int8, @thin Int8.Type) -> Bool, loc "ex.swift":2:19, scope 2
+      %52 = struct_extract %51, #Bool._value, loc "ex.swift":2:19, scope 2
+      cond_br %52, bb1, bb2, loc "ex.swift":2:5, scope 2
+    bb1:
+      \(indented(save))
+      \(indented(use))
+      \(indented(restore))
+      br bb3, loc "ex.swift":6:3, scope 2
+    bb2:
+      \(indented(use))
+      br bb3, loc "ex.swift":7:3, scope 2
+    \(epilogue)
+    """)
+  #expect(diagnostics(of: exactMaskingRightShift).isEmpty)
+
   // The same shape with the comparison operands inverted is an exact false:
   // only the unbracketed edge remains, and the use on it is before any save.
   let exactInvertedComparison = program(body: """

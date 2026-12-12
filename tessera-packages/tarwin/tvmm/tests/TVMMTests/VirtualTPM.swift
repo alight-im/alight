@@ -120,6 +120,12 @@ private func passwordArea(_ password: [UInt8]) -> [UInt8] {
     + password
 }
 
+private func provisionedCommand(
+  _ code: UInt32, authHandle: UInt32, password: [UInt8], parameters: [UInt8]
+) -> [UInt8] {
+  command(0x8002, code, be(UInt64(authHandle), 4) + passwordArea(password) + parameters)
+}
+
 @Test func tpmNVCounterPublicReadAndIncrementMatchBootWire() throws {
   let index = VirtualTPMNVIndex(
     index: 0x0100_0010, attributes: 0x6204_0011,
@@ -465,6 +471,34 @@ private struct TPMFIFOAdapter: TPMFIFORegisters {
   #expect(word(later, 10, 8) >= word(initial, 10, 8))
 }
 
+/// ClockRead integration points are not quantization boundaries: repeated
+/// sub-millisecond samples accumulate exactly, and stopped state carries the
+/// fractional phase as well as the visible millisecond value.
+@Test func tpmClockCarriesSubMillisecondPhaseThroughReadsAndSnapshots() throws {
+  let clock = TPMClock()
+  var tpm = try #require(tpmFixture(clock: clock))
+  _ = tpm.execute(startupClear())
+  clock.advance(nanoseconds: 500_000)
+  #expect(word(tpm.execute(command(0x8001, 0x181, [])), 18, 8) == 0)
+  clock.advance(nanoseconds: 500_000)
+  #expect(word(tpm.execute(command(0x8001, 0x181, [])), 18, 8) == 1)
+
+  clock.advance(nanoseconds: 250_000)
+  #expect(word(tpm.execute(command(0x8001, 0x181, [])), 18, 8) == 1)
+  var writer = StateWriter()
+  tpm.encodeState(into: &writer)
+  let destinationClock = TPMClock()
+  destinationClock.now = 60_000_000_000
+  var restored = try #require(tpmFixture(clock: destinationClock))
+  var reader = StateReader(writer.bytes)
+  #expect(restored.restoreState(from: &reader) && reader.finished)
+  #expect(word(restored.execute(command(0x8001, 0x181, [])), 18, 8) == 1)
+  destinationClock.advance(nanoseconds: 749_999)
+  #expect(word(restored.execute(command(0x8001, 0x181, [])), 18, 8) == 1)
+  destinationClock.advance(nanoseconds: 1)
+  #expect(word(restored.execute(command(0x8001, 0x181, [])), 18, 8) == 2)
+}
+
 /// Snapshot and migration carry the TPM's logical clock, then re-anchor it
 /// to the destination host clock. Different host epochs therefore do not
 /// make TPM time jump backwards or forward by an epoch difference; only time
@@ -530,6 +564,137 @@ private struct TPMFIFOAdapter: TPMFIFORegisters {
   #expect(restoredReading[34] == 0)
 }
 
+/// TPM2_ClockSet advances only the powered Clock under owner or platform
+/// authorization. It cannot move Clock backwards, cannot use another
+/// hierarchy, cannot pass the architecture's no-wrap boundary and does not
+/// rewrite uptime since _TPM_Init.
+@Test func tpmClockSetAdvancesOnlyClockWithProvisioningAuthorization() throws {
+  let clock = TPMClock()
+  var tpm = try #require(tpmFixture(clock: clock))
+  _ = tpm.execute(startupClear())
+  clock.advance(nanoseconds: 2_000_000_000)
+  let before = tpm.execute(command(0x8001, 0x181, []))
+  #expect(word(before, 10, 8) == 2_000)
+  #expect(word(before, 18, 8) == 2_000)
+
+  let set = tpm.execute(provisionedCommand(
+    0x128, authHandle: 0x4000_000c, password: [9, 8, 7], parameters: be(5_000, 8)))
+  #expect(word(set, 6, 4) == 0)
+  let moved = tpm.execute(command(0x8001, 0x181, []))
+  #expect(word(moved, 10, 8) == 2_000)
+  #expect(word(moved, 18, 8) == 5_000)
+
+  clock.advance(nanoseconds: 1_000_000_000)
+  let progressed = tpm.execute(command(0x8001, 0x181, []))
+  #expect(word(progressed, 10, 8) == 3_000)
+  #expect(word(progressed, 18, 8) == 6_000)
+
+  let backwards = tpm.execute(provisionedCommand(
+    0x128, authHandle: 0x4000_000c, password: [9, 8, 7], parameters: be(5_999, 8)))
+  #expect(word(backwards, 6, 4) == 0x1c4)
+  let beyondWrap = tpm.execute(provisionedCommand(
+    0x128, authHandle: 0x4000_000c, password: [9, 8, 7],
+    parameters: be(0xffff_0000_0000_0001, 8)))
+  #expect(word(beyondWrap, 6, 4) == 0x1c4)
+  let wrongPassword = tpm.execute(provisionedCommand(
+    0x128, authHandle: 0x4000_000c, password: [0], parameters: be(7_000, 8)))
+  #expect(word(wrongPassword, 6, 4) == 0x9a2)
+  let wrongHandle = tpm.execute(provisionedCommand(
+    0x128, authHandle: 0x4000_000b, password: [], parameters: be(7_000, 8)))
+  #expect(word(wrongHandle, 6, 4) == 0x18b)
+  let unchanged = tpm.execute(command(0x8001, 0x181, []))
+  #expect(word(unchanged, 18, 8) == 6_000)
+
+  let owner = tpm.execute(provisionedCommand(
+    0x128, authHandle: 0x4000_0001, password: [], parameters: be(7_000, 8)))
+  #expect(word(owner, 6, 4) == 0)
+  #expect(word(tpm.execute(command(0x8001, 0x181, [])), 18, 8) == 7_000)
+}
+
+/// TPM2_ClockRateAdjust's signed fine/medium/coarse values are cumulative,
+/// exact and atomic at the accuracy boundary. The same step in opposite
+/// directions cancels; an adjustment that would cross ±15 percent changes
+/// nothing rather than clamping to a different rate.
+@Test func tpmClockRateAdjustScalesClockAndTimeExactly() throws {
+  let clock = TPMClock()
+  var tpm = try #require(tpmFixture(clock: clock))
+  _ = tpm.execute(startupClear())
+  func adjust(_ value: Int8, password: [UInt8] = [9, 8, 7]) -> [UInt8] {
+    tpm.execute(provisionedCommand(
+      0x130, authHandle: 0x4000_000c, password: password,
+      parameters: [UInt8(bitPattern: value)]))
+  }
+
+  #expect(word(adjust(3), 6, 4) == 0)
+  clock.advance(nanoseconds: 1_000_000_000)
+  #expect(word(tpm.execute(command(0x8001, 0x181, [])), 10, 8) == 1_010)
+  #expect(word(adjust(-2), 6, 4) == 0)
+  clock.advance(nanoseconds: 1_000_000_000)
+  let net = tpm.execute(command(0x8001, 0x181, []))
+  #expect(word(net, 10, 8) == 2_019)
+  #expect(word(net, 18, 8) == 2_019)
+
+  #expect(word(adjust(4), 6, 4) == 0x1c4)
+  #expect(word(adjust(0, password: [0]), 6, 4) == 0x9a2)
+  #expect(word(adjust(0), 6, 4) == 0)
+
+  var fastest = try #require(tpmFixture(clock: clock))
+  _ = fastest.execute(startupClear())
+  func fastestAdjust(_ value: Int8) -> [UInt8] {
+    fastest.execute(provisionedCommand(
+      0x130, authHandle: 0x4000_000c, password: [9, 8, 7],
+      parameters: [UInt8(bitPattern: value)]))
+  }
+  for _ in 0..<15 { #expect(word(fastestAdjust(3), 6, 4) == 0) }
+  #expect(word(fastestAdjust(1), 6, 4) == 0x1c4)
+  clock.advance(nanoseconds: 1_000_000_000)
+  #expect(word(fastest.execute(command(0x8001, 0x181, [])), 10, 8) == 1_150)
+  for _ in 0..<15 { #expect(word(fastestAdjust(-3), 6, 4) == 0) }
+  clock.advance(nanoseconds: 1_000_000_000)
+  #expect(word(fastest.execute(command(0x8001, 0x181, [])), 10, 8) == 2_150)
+}
+
+/// A rate change begins at the command boundary. It is not retroactive over
+/// host time that elapsed before the guest proved authorization to adjust it.
+@Test func tpmClockRateAdjustIsNotRetroactive() throws {
+  let clock = TPMClock()
+  var tpm = try #require(tpmFixture(clock: clock))
+  _ = tpm.execute(startupClear())
+  clock.advance(nanoseconds: 1_000_000_000)
+  #expect(word(tpm.execute(provisionedCommand(
+    0x130, authHandle: 0x4000_000c, password: [9, 8, 7], parameters: [3])), 6, 4) == 0)
+  clock.advance(nanoseconds: 1_000_000_000)
+  let reading = tpm.execute(command(0x8001, 0x181, []))
+  #expect(word(reading, 10, 8) == 2_010)
+  #expect(word(reading, 18, 8) == 2_010)
+}
+
+/// The rate correction is live TPM state across snapshot/migration but not
+/// evidence the architecture requires to survive the machine's power/reset
+/// boundary.
+@Test func tpmClockRateSurvivesSnapshotButNotMachineReset() throws {
+  let sourceClock = TPMClock()
+  var source = try #require(tpmFixture(clock: sourceClock))
+  _ = source.execute(startupClear())
+  _ = source.execute(provisionedCommand(
+    0x130, authHandle: 0x4000_000c, password: [9, 8, 7], parameters: [3]))
+  var writer = StateWriter()
+  source.encodeState(into: &writer)
+
+  let destinationClock = TPMClock()
+  var restored = try #require(tpmFixture(clock: destinationClock))
+  var reader = StateReader(writer.bytes)
+  #expect(restored.restoreState(from: &reader) && reader.finished)
+  #expect(word(restored.execute(startupClear()), 6, 4) == 0x100)
+  destinationClock.advance(nanoseconds: 1_000_000_000)
+  #expect(word(restored.execute(command(0x8001, 0x181, [])), 10, 8) == 1_010)
+
+  restored.machineReset()
+  #expect(word(restored.execute(startupClear()), 6, 4) == 0)
+  destinationClock.advance(nanoseconds: 1_000_000_000)
+  #expect(word(restored.execute(command(0x8001, 0x181, [])), 10, 8) == 1_000)
+}
+
 /// TPM2_GetTestResult reports the observable self-test state rather than
 /// implying success before TPM2_SelfTest ran.
 @Test func tpmGetTestResultFollowsSelfTestExecution() throws {
@@ -557,37 +722,51 @@ private struct TPMFIFOAdapter: TPMFIFORegisters {
   #expect(word(fixedReply, 6, 4) == 0)
   #expect(fixedReply[10] == 0 && word(fixedReply, 11, 4) == 6)
   let fixedCount = Int(word(fixedReply, 15, 4))
-  #expect(fixedCount == 47)
+  #expect(fixedCount == 46)
   var fixed: [UInt64: UInt64] = [:]
   for i in 0..<fixedCount {
     fixed[word(fixedReply, 19 + i * 8, 4)] = word(fixedReply, 23 + i * 8, 4)
   }
   #expect(fixed[0x100] == 0x322e_3000)
   #expect(fixed[0x10d] == UInt64(VirtualTPM.nvBufferLimit))
+  #expect(fixed[0x10e] == 4)
+  #expect(fixed[0x110] == 0)
+  #expect(fixed[0x111] == 0)
   #expect(fixed[0x112] == 24)
   #expect(fixed[0x113] == 3)
-  #expect(fixed[0x116] == 2048)
+  #expect(fixed[0x115] == nil)
+  #expect(fixed[0x116] == 8)
+  #expect(fixed[0x117] == 2048)
+  #expect(fixed[0x119] == 1)
   #expect(fixed[0x11e] == UInt64(VirtualTPM.commandLimit))
   #expect(fixed[0x11f] == UInt64(VirtualTPM.commandLimit))
   #expect(fixed[0x120] == 32)
-  #expect(fixed[0x129] == 11)
+  #expect(fixed[0x129] == 27)
+  #expect(fixed[0x12a] == 27)
+  #expect(fixed[0x12b] == 0)
   #expect(fixed[0x12c] == UInt64(VirtualTPM.nvBufferLimit))
 
   let pcrReply = capability(5, 0, 1)
   #expect(pcrReply[10] == 0 && word(pcrReply, 15, 4) == 1)
   #expect(Array(pcrReply[19..<25]) == [0, 11, 3, 0xff, 0xff, 0xff])
+  let unpaginatedPcrReply = capability(5, 0, 0)
+  #expect(unpaginatedPcrReply[10] == 0 && word(unpaginatedPcrReply, 15, 4) == 1)
+  #expect(word(capability(5, 1, 1), 6, 4) == 0x2c4)
 
   let commandReply = capability(2, 0, 32)
   let commandCount = Int(word(commandReply, 15, 4))
-  #expect(commandCount == 25)
+  #expect(commandCount == 27)
+  #expect(word(commandReply, 19, 4) == 0x0240_0128)
+  #expect(word(commandReply, 23, 4) == 0x0200_0130)
   let commands = Set((0..<commandCount).map { word(commandReply, 19 + $0 * 4, 4) & 0xffff })
-  #expect(commands == [0x134, 0x135, 0x136, 0x137, 0x138, 0x13c, 0x13d, 0x13e, 0x143, 0x144, 0x145, 0x14e, 0x14f, 0x15c, 0x165, 0x169, 0x17a, 0x17b, 0x17c, 0x17d, 0x17e, 0x181, 0x182, 0x185, 0x186])
+  #expect(commands == [0x128, 0x130, 0x134, 0x135, 0x136, 0x137, 0x138, 0x13c, 0x13d, 0x13e, 0x143, 0x144, 0x145, 0x14e, 0x14f, 0x15c, 0x165, 0x169, 0x17a, 0x17b, 0x17c, 0x17d, 0x17e, 0x181, 0x182, 0x185, 0x186])
 }
 
 /// TPM_CAP_HANDLES enumerates exactly the VM image's preprovisioned NV
-/// indexes in handle order, paginates by the architectural property/count
-/// contract and reports no runtime object handle families.
-@Test func tpmCapabilityHandlesEnumerateExactlyTheNvInventory() throws {
+/// indexes and live transient sequence objects in handle order, paginates by
+/// the architectural property/count contract and reports empty handle
+/// families as empty lists.
+@Test func tpmCapabilityHandlesEnumerateExactlyTheHandleInventory() throws {
   let first = try #require(
     VirtualTPMNVIndex(index: 0x0100_0020, attributes: 0x0004_0000, data: [1], authorization: []))
   let second = try #require(
@@ -598,6 +777,20 @@ private struct TPMFIFOAdapter: TPMFIFORegisters {
     tpm.execute(command(
       0x8001, 0x17a, be(1, 4) + be(UInt64(property), 4) + be(UInt64(count), 4)))
   }
+
+  let pcrs = capability(0, 24)
+  #expect(word(pcrs, 15, 4) == 24)
+  #expect(word(pcrs, 19, 4) == 0)
+  #expect(word(pcrs, 19 + 23 * 4, 4) == 23)
+  #expect(word(capability(24, 8), 15, 4) == 0)
+
+  let permanent = capability(0x4000_0000, 8)
+  #expect(word(permanent, 15, 4) == 7)
+  #expect((0..<7).map { word(permanent, 19 + $0 * 4, 4) } == [
+    0x4000_0001, 0x4000_0007, 0x4000_0009, 0x4000_000a,
+    0x4000_000b, 0x4000_000c, 0x4000_000d,
+  ])
+  #expect(word(capability(0xff00_0000, 8), 6, 4) == 0x2cb)
 
   let both = capability(0x0100_0000, 8)
   #expect(word(both, 6, 4) == 0)
@@ -613,6 +806,14 @@ private struct TPMFIFOAdapter: TPMFIFORegisters {
   #expect(rest[10] == 0 && word(rest, 15, 4) == 1)
   #expect(word(rest, 19, 4) == 0x0100_0020)
   #expect(word(capability(0x8000_0000, 8), 15, 4) == 0)
+
+  let started = tpm.execute(sequenceStartCommand(auth: [], algorithm: 0x000b))
+  #expect(word(started, 6, 4) == 0)
+  let sequenceHandle = UInt32(word(started, 10, 4))
+  let transient = capability(0x8000_0000, 8)
+  #expect(word(transient, 15, 4) == 1)
+  #expect(word(transient, 19, 4) == UInt64(sequenceHandle))
+  #expect(word(capability(sequenceHandle + 1, 8), 15, 4) == 0)
 }
 
 /// TPM_CAP_PCR_PROPERTIES publishes the exact reset/save matrix of the
@@ -637,7 +838,16 @@ private struct TPMFIFOAdapter: TPMFIFORegisters {
   #expect(Array(onlyReset[19..<27]) == [0, 0, 0, 2, 3, 0, 0, 0x81])
   #expect(word(capability(7, 3), 15, 4) == 0)
 
-  for cap in [UInt32(3), 4, 8, 9, 10] {
+  let policies = capability(9, 0x4000_0000)
+  #expect(word(policies, 6, 4) == 0)
+  #expect(word(policies, 15, 4) == 4)
+  #expect(Array(policies[19..<25]) == [0x40, 0, 0, 1, 0, 0x10])
+  #expect(Array(policies[25..<31]) == [0x40, 0, 0, 0x0a, 0, 0x10])
+  #expect(Array(policies[31..<37]) == [0x40, 0, 0, 0x0b, 0, 0x10])
+  #expect(Array(policies[37..<43]) == [0x40, 0, 0, 0x0c, 0, 0x10])
+  #expect(word(capability(9, 0), 6, 4) == 0x2c4)
+
+  for cap in [UInt32(3), 4, 8, 10] {
     let empty = capability(cap, 0)
     #expect(word(empty, 6, 4) == 0)
     #expect(empty[10] == 0 && word(empty, 11, 4) == UInt64(cap))
