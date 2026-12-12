@@ -947,9 +947,27 @@ func protectedData(_ report: inout Report) {
     next: UInt(Place.portState), end: UInt(Place.portState + Machine.pageBytes))
   let pageWords = Int(Machine.pageBytes) / 8
   #if arch(arm64)
-  let hardware = Aarch64ProtectedAlias(cpus: ProbeCPUs(), mask: ProbeInterruptMask(), asidBits: 16)
+  // The probe machine programs a 48-bit direct-permission translation
+  // regime, so those are its exact format facts; the 52-bit encoding is
+  // proven below as arithmetic rather than as this machine's tables.
+  guard
+    let hardware = Aarch64ProtectedAlias(
+      cpus: ProbeCPUs(), mask: ProbeInterruptMask(), asidBits: 16, format: .bits48)
+  else {
+    report.check(suite, "alias-port", "built", false)
+    return
+  }
   #elseif arch(x86_64)
-  let hardware = X64ProtectedAlias(cpus: ProbeCPUs(), la57: false, physicalAddressBits: 36)
+  // The probe machine is not memory-encrypted, so its exact encryption
+  // evidence is nil; the encrypted-machine encoding is proven below from
+  // synthetic geometry.
+  guard
+    let hardware = X64ProtectedAlias(
+      cpus: ProbeCPUs(), la57: false, physicalAddressBits: 36, encryption: nil)
+  else {
+    report.check(suite, "alias-port", "built", false)
+    return
+  }
   #elseif arch(riscv64)
   let hardware = Rv64ProtectedAlias(cpus: ProbeCPUs(), sv57: false)
   #endif
@@ -995,6 +1013,90 @@ func protectedData(_ report: inout Report) {
   report.check(suite, "alias-entry-in-use", "refused", unguarded)
 
   #if arch(x86_64)
+  // The alias leaf is machine-format exact about memory encryption. The
+  // probe machine is not encrypted, so the geometry is synthetic evidence
+  // of the exact shape CPUID supplies on an encrypted machine: host width
+  // 36, a four-bit reduction to data width 32, and the architectural C-bit
+  // at position 35. CPUID encodes the position in ebx bits 5:0 and the
+  // reduction in ebx bits 11:6.
+  let encryptionCPUID = X64AMDMemoryEncryptionCPUID(
+    eax: X64AMDMemoryEncryptionFeature.secureMemoryEncryption,
+    ebx: 35 | (4 << 6))
+  let amdEncoding = X64MemoryEncryptionEncoding(cpuid: encryptionCPUID, hostAddressBits: 36)
+  let encryption = amdEncoding.map { X64ProtectedMemoryEncryption.amd($0) }
+  let encryptedAlias = encryption.flatMap {
+    X64ProtectedAlias(cpus: ProbeCPUs(), la57: false, physicalAddressBits: 36, encryption: $0)
+  }
+  report.check(
+    suite, "alias-encryption-geometry", "admitted",
+    amdEncoding?.dataAddressBits == 32 && amdEncoding?.encryptionBitMask == UInt64(1) << 35
+      && encryption?.dataAddressBits == 32 && encryptedAlias != nil)
+  // A leaf inside the reduced data width carries the exact C-bit beside an
+  // exact data address; the same frame on the unencrypted machine encodes
+  // without it.
+  let encryptedLeaf = encryptedAlias?.writableLeaf(physical: 0x1000) ?? 0
+  let plainLeaf = hardware.writableLeaf(physical: 0x1000)
+  report.check(
+    suite, "alias-encryption-leaf", "exact",
+    encryptedLeaf == 0x1000 | 1 | 2 | (UInt64(1) << 63) | (UInt64(1) << 35)
+      && plainLeaf == 0x1000 | 1 | 2 | (UInt64(1) << 63))
+  // The frame at 2^32 is representable in the host width but not in the
+  // encryption-reduced data width: the encrypted machine cannot alias it,
+  // while the unencrypted machine can. The last frame inside the reduced
+  // width remains exact in both geometries.
+  let beyondDataWidth = UInt64(1) << 32
+  let lastInside = beyondDataWidth - 0x1000
+  report.check(
+    suite, "alias-encryption-width", "exact",
+    encryptedAlias?.writableLeaf(physical: beyondDataWidth) == 0
+      && hardware.writableLeaf(physical: beyondDataWidth) != 0
+      && encryptedAlias?.writableLeaf(physical: lastInside)
+        == lastInside | 1 | 2 | (UInt64(1) << 63) | (UInt64(1) << 35))
+  // Encryption evidence paired with another host width, and a host width
+  // outside Tarwin's supported range, are malformed machine evidence: no
+  // alias port exists for them.
+  report.check(
+    suite, "alias-encryption-evidence", "refused",
+    encryption != nil
+      && X64ProtectedAlias(
+        cpus: ProbeCPUs(), la57: false, physicalAddressBits: 48, encryption: encryption) == nil
+      && X64ProtectedAlias(
+        cpus: ProbeCPUs(), la57: false, physicalAddressBits: 20, encryption: nil) == nil
+      && X64ProtectedAlias(
+        cpus: ProbeCPUs(), la57: false, physicalAddressBits: 53, encryption: nil) == nil)
+
+  // Intel TME uses a contiguous KeyID field rather than one C-bit. The
+  // synthetic geometry has the same reduced data width as the AMD case;
+  // key five is ownership evidence of the kernel-memory alias. The leaf is
+  // built against the reduced width and then has the exact key applied in
+  // bits [35:32].
+  let intelGeometry = X64IntelMemoryEncryptionGeometry(hostAddressBits: 36, keyIDBits: 4)
+  let intelEncryption = intelGeometry.flatMap {
+    X64ProtectedMemoryEncryption.intel($0, keyID: 5)
+  }
+  let intelAlias = intelEncryption.flatMap {
+    X64ProtectedAlias(cpus: ProbeCPUs(), la57: false, physicalAddressBits: 36, encryption: $0)
+  }
+  let intelLeaf = intelAlias?.writableLeaf(physical: 0x1000) ?? 0
+  report.check(
+    suite, "alias-intel-keyid-leaf", "exact",
+    intelEncryption?.dataAddressBits == 32 && intelAlias != nil
+      && intelLeaf == 0x1000 | 1 | 2 | (UInt64(1) << 63) | (UInt64(5) << 32))
+  report.check(
+    suite, "alias-intel-keyid-width", "exact",
+    intelAlias?.writableLeaf(physical: beyondDataWidth) == 0
+      && intelAlias?.writableLeaf(physical: lastInside)
+        == lastInside | 1 | 2 | (UInt64(1) << 63) | (UInt64(5) << 32))
+  // A numeric key outside the activated width, and geometry paired with
+  // another host width, are malformed evidence rather than aliases with
+  // clipped encryption metadata.
+  report.check(
+    suite, "alias-intel-keyid-evidence", "refused",
+    intelGeometry != nil
+      && intelGeometry.flatMap { X64ProtectedMemoryEncryption.intel($0, keyID: 16) } == nil
+      && intelEncryption != nil
+      && X64ProtectedAlias(
+        cpus: ProbeCPUs(), la57: false, physicalAddressBits: 48, encryption: intelEncryption) == nil)
   guard Machine.hasProtectionKeys else {
     report.notRun(suite, "protection-key", "the CPU has no supervisor protection keys")
     return
@@ -1035,6 +1137,77 @@ func protectedData(_ report: inout Report) {
   #endif
 
   #if arch(arm64)
+  // The alias leaf is machine-format exact. The probe machine runs the
+  // 48-bit descriptor format; the 52-bit FEAT_LPA2 regime is proven as
+  // encoding arithmetic because QEMU's virt machine does not select it
+  // here. A privileged writable data page carries the access flag, UXN,
+  // PXN and the page descriptor type in either format; what changes is the
+  // output-address encoding.
+  let leafPermissions = UInt64(0x400) | (UInt64(1) << 53) | (UInt64(1) << 54)
+  guard
+    let lpa2Hardware = Aarch64ProtectedAlias(
+      cpus: ProbeCPUs(), mask: ProbeInterruptMask(), asidBits: 16, format: .bits52)
+  else {
+    report.check(suite, "alias-format-port", "built", false)
+    return
+  }
+  // Inside the 48-bit regime the leaf is the contiguous output address,
+  // inner-shareable bits [9:8], and exactly the data permissions.
+  report.check(
+    suite, "alias-format-48", "exact",
+    hardware.writableLeaf(physical: 0x4000)
+      == 0x4000 | (UInt64(3) << 8) | 3 | leafPermissions)
+  // A frame at 2^48 does not exist in the 48-bit output range — the alias
+  // then translates nothing — while the 52-bit regime encodes it
+  // contiguously and without shareability bits, which that format moves to
+  // the translation control register.
+  let at48 = UInt64(1) << 48
+  report.check(
+    suite, "alias-format-edge", "exact",
+    hardware.writableLeaf(physical: at48) == 0
+      && lpa2Hardware.writableLeaf(physical: at48)
+        == at48 | 3 | leafPermissions)
+  // Output-address bits [51:50] of the 52-bit format live in descriptor
+  // bits [9:8]: the frame at 2^50 sets descriptor bit 8 and no contiguous
+  // address bit, the exact field the 48-bit format would have read as
+  // shareability.
+  let at50 = UInt64(1) << 50
+  report.check(
+    suite, "alias-format-52", "exact",
+    lpa2Hardware.writableLeaf(physical: at50)
+      == (UInt64(1) << 8) | 3 | leafPermissions
+      && lpa2Hardware.writableLeaf(physical: at50 + 0x4000)
+        == 0x4000 | (UInt64(1) << 8) | 3 | leafPermissions)
+  // A misaligned frame and a frame at the 52-bit limit encode as
+  // not-present in the regime that cannot name them.
+  report.check(
+    suite, "alias-format-refused", "exact",
+    lpa2Hardware.writableLeaf(physical: 0x2000) == 0
+      && lpa2Hardware.writableLeaf(physical: UInt64(1) << 52) == 0
+      && hardware.writableLeaf(physical: 0x2000) == 0)
+  // The alias invalidation uses the same format evidence. This high-half
+  // address is canonical in the 52-bit input regime but not in the 48-bit
+  // one, so an operand exists only with the former. The operation is the
+  // all-ASID leaf form because kernel leaves are global; giving that form
+  // a nonzero ASID is malformed and no operand exists.
+  let va52 = UInt64(0xfff0_0000_0000_0000) + 0x4000
+  let operandMask = (UInt64(1) << 44) - 1
+  report.check(
+    suite, "alias-format-invalidation", "exact",
+    armTlbiOperandForASIDWidth(
+      .vaale1is, va: va52, asid: 0, asidBits: 16, format: .bits52)
+      == ((va52 >> 12) & operandMask)
+      && armTlbiOperandForASIDWidth(
+        .vaale1is, va: va52, asid: 0, asidBits: 16, format: .bits48) == nil
+      && armTlbiOperandForASIDWidth(
+        .vaale1is, va: va52, asid: 1, asidBits: 16, format: .bits52) == nil)
+  // An ASID width outside the architecture's two encodable widths is
+  // malformed machine evidence at construction, not a port whose every
+  // invalidation later fails.
+  report.check(
+    suite, "alias-asid-evidence", "refused",
+    Aarch64ProtectedAlias(
+      cpus: ProbeCPUs(), mask: ProbeInterruptMask(), asidBits: 12, format: .bits48) == nil)
   guard Machine.hasPermissionOverlay else {
     report.notRun(suite, "permission-overlay", "the CPU has no permission overlay")
     return

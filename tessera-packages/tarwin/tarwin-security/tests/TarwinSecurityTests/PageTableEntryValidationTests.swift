@@ -507,6 +507,56 @@ final class PageTableEntryValidationTests: XCTestCase {
         format: .rv64(sv57: false, extendedSoftwareBits: true)))
   }
 
+  func testAarch64PermissionOverlayIndexRequiresEvidenceAndDoesNotGrantAuthority() {
+    let page: UInt64 = 0x4000_0000
+    let indexOne = UInt64(1) << 60
+    let overlay = ProtectedPageTableFormat.aarch64(
+      lpa2: false, permissionIndirection: false, userPermissionOverlay: true)
+    let kernelOverlay = ProtectedPageTableFormat.aarch64(
+      lpa2: false, permissionIndirection: false, kernelPermissionOverlay: true)
+    let indexedData = arm(address: page, userAccess: true) | indexOne
+
+    // Bits [62:60] are a POIndex only with machine-wide FEAT_S1POE and an
+    // enabled translation regime. Without that evidence they remain reserved
+    // upper descriptor bits rather than benign software metadata.
+    XCTAssertFalse(allowed(indexedData, .aarch64, space: .user, role: .anonymous))
+    XCTAssertTrue(
+      allowed(indexedData, .aarch64, space: .user, role: .anonymous, format: overlay))
+    XCTAssertFalse(
+      allowed(indexedData, .aarch64, space: .user, role: .anonymous, format: kernelOverlay))
+    let indexedKernelData = arm(address: page) | indexOne
+    XCTAssertTrue(
+      allowed(
+        indexedKernelData, .aarch64, space: .kernel, role: .kernelData,
+        format: kernelOverlay))
+    XCTAssertFalse(
+      allowed(
+        indexedKernelData, .aarch64, space: .kernel, role: .kernelData,
+        format: overlay))
+    // Every value of the three-bit field is an architected index; bit 59 is
+    // outside the field and stays reserved even with the feature.
+    XCTAssertTrue(
+      allowed(
+        arm(address: page, userAccess: true) | (UInt64(7) << 60), .aarch64,
+        space: .user, role: .anonymous, format: overlay))
+    XCTAssertFalse(
+      allowed(
+        indexedData | (UInt64(1) << 59), .aarch64, space: .user, role: .anonymous,
+        format: overlay))
+
+    // The overlay masks permissions; it never adds them. A leaf whose own
+    // permissions violate W^X remains refused even when its overlay index is
+    // valid, and a table descriptor cannot carry the leaf-local index field.
+    XCTAssertFalse(
+      allowed(
+        arm(address: page, userAccess: true, uxn: false) | indexOne, .aarch64,
+        space: .user, role: .signedImageCode, format: overlay))
+    XCTAssertFalse(
+      allowed(
+        arm(address: page, table: true) | indexOne, .aarch64, depth: 1,
+        space: .user, role: .pageTable, format: overlay))
+  }
+
   func testAarch64TableDescriptorsAreExact() {
     let table = arm(address: 0x1_0000_0000, table: true)
     XCTAssertTrue(allowed(table, .aarch64, depth: 1, space: .user, role: .pageTable))
@@ -526,6 +576,17 @@ final class PageTableEntryValidationTests: XCTestCase {
       allowed(table | (UInt64(1) << 11), .aarch64, depth: 1, space: .user, role: .pageTable))
     XCTAssertFalse(
       allowed(table | (UInt64(1) << 59), .aarch64, depth: 1, space: .user, role: .pageTable))
+
+    // In the 52-bit format output bits [51:50] live in descriptor bits
+    // [9:8]. Reconstructing the table descriptor must use that in-place
+    // encoding, not the extracted contiguous output address, or every high
+    // LPA2 table is refused as malformed.
+    let lpa2 = ProtectedPageTableFormat.aarch64(lpa2: true, permissionIndirection: false)
+    let highTable = arm52(address: UInt64(1) << 50, table: true)
+    XCTAssertTrue(
+      allowed(highTable, .aarch64, depth: 1, space: .user, role: .pageTable, format: lpa2))
+    XCTAssertFalse(
+      allowed(highTable, .aarch64, depth: 1, space: .user, role: .pageTable))
   }
 
   func testAarch64PermissionIndirectionAndDirtyWriteAuthorityAreDecoded() {

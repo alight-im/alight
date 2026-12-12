@@ -25,7 +25,12 @@
     public func restoreInterrupts(_ state: UInt64) { mask.restoreInterrupts(state) }
     public func spinPause() { rv64SpinPause() }
 
-    /// Zero, an invalid entry, when the frame is not one Sv48 can name.
+    /// Zero, an invalid entry, when the frame is not one the page-table
+    /// entry's physical field can name. The field is the same width in
+    /// every translation mode — Sv48 and Sv57 differ in walk depth, not in
+    /// leaf encoding — so the mode evidence the constructor carries decides
+    /// only the invalidation form, and the architecture package's leaf
+    /// constructor alone judges the frame.
     public func writableLeaf(physical: UInt64) -> UInt64 {
       rvKernelPage(physical, write: true, execute: false)
     }

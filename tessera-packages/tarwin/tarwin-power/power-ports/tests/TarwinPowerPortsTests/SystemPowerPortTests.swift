@@ -713,6 +713,42 @@ final class SystemPowerPortTests: XCTestCase {
         control: memory, controlMappedAddress: 0xffff_8000_fed0_0005, status: status))
   }
 
+  func testHardwareReducedSleepAccessValidationCarriesThePagingMode() throws {
+    let port = try XCTUnwrap(
+      X64ACPISleepControlRegister(space: 1, bitWidth: 8, bitOffset: 0, address: 0xffff))
+    XCTAssertTrue(
+      x64ACPIHardwareReducedSleepAccessValid(
+        port, mappedAddress: 0, la57: false))
+    XCTAssertTrue(
+      x64ACPIHardwareReducedSleepAccessValid(
+        port, mappedAddress: 0, la57: true))
+
+    let memory = try XCTUnwrap(
+      X64ACPISleepControlRegister(space: 0, bitWidth: 8, bitOffset: 0, address: 0xfed0_0004))
+    let fourLevel = UInt64(0xffff_8000_fed0_0004)
+    XCTAssertTrue(
+      x64ACPIHardwareReducedSleepAccessValid(
+        memory, mappedAddress: fourLevel, la57: false))
+    XCTAssertTrue(
+      x64ACPIHardwareReducedSleepAccessValid(
+        memory, mappedAddress: fourLevel, la57: true))
+
+    // The la57-only kernel-half address is canonical in five-level paging
+    // and merely a noncanonical hole address in four-level paging, even
+    // though its in-page offset agrees with the firmware physical address.
+    let la57Only = (UInt64(0xff80) << 48) | (UInt64(0xfed0_0004) & 0xfff)
+    XCTAssertFalse(
+      x64ACPIHardwareReducedSleepAccessValid(
+        memory, mappedAddress: la57Only, la57: false))
+    XCTAssertTrue(
+      x64ACPIHardwareReducedSleepAccessValid(
+        memory, mappedAddress: la57Only, la57: true))
+    // The narrower machine answer never repairs a mismatched in-page offset.
+    XCTAssertFalse(
+      x64ACPIHardwareReducedSleepAccessValid(
+        memory, mappedAddress: fourLevel + 1, la57: false))
+  }
+
   func testHardwareReducedSleepStatusAccessesAreExact() throws {
     let control = try XCTUnwrap(
       X64ACPISleepControlRegister(space: 1, bitWidth: 8, bitOffset: 0, address: 0x600))
@@ -1369,5 +1405,146 @@ final class SystemPowerPortTests: XCTestCase {
     XCTAssertEqual(writes.count, 1)
     XCTAssertEqual(writes[0].offset, 1)
     XCTAssertEqual(writes[0].value, 0x02)
+  }
+
+  func testHardwareReducedPreparationClearsWakeStatusBeforeEntry() throws {
+    let control = try XCTUnwrap(
+      X64ACPISleepControlRegister(space: 1, bitWidth: 8, bitOffset: 0, address: 0x600))
+    let status = try XCTUnwrap(
+      X64ACPISleepControlRegister(space: 1, bitWidth: 8, bitOffset: 0, address: 0x601))
+    let registers = try XCTUnwrap(
+      X64ACPIHardwareReducedSleepRegisters(control: control, status: status))
+    var writes: [(space: X64ACPISleepControlAddressSpace, address: UInt64, value: UInt8)] = []
+    let write: (X64ACPISleepControlAddressSpace, UInt64, UInt8) -> Void = {
+      space, address, value in
+      writes.append((space, address, value))
+    }
+    // The preparation's whole register traffic is exactly bit seven of the
+    // status register, before any control write the entry performs.
+    let cleared = x64PrepareACPIHardwareReducedSleep(registers, write: write)
+    XCTAssertEqual(cleared, 0x80)
+    XCTAssertEqual(writes.count, 1)
+    XCTAssertEqual(writes[0].address, 0x601)
+    XCTAssertEqual(writes[0].value, 0x80)
+    // A complete cycle orders the clear before the entry write.
+    writes.removeAll()
+    let entry = try XCTUnwrap(
+      X64ACPIHardwareReducedSleepEntry(registers: registers, sleepType: 3))
+    _ = x64PrepareACPIHardwareReducedSleep(registers, write: write)
+    _ = x64WriteACPIHardwareReducedSleepEntry(entry, write: write)
+    XCTAssertEqual(writes.count, 2)
+    XCTAssertEqual(writes[0].address, 0x601)
+    XCTAssertEqual(writes[0].value, 0x80)
+    XCTAssertEqual(writes[1].address, 0x600)
+    XCTAssertEqual(writes[1].value, 0x20 | (3 << 2))
+  }
+
+  func testHardwareReducedWakeReadbackClassifiesAndClearsNothing() throws {
+    let control = try XCTUnwrap(
+      X64ACPISleepControlRegister(space: 1, bitWidth: 8, bitOffset: 0, address: 0x600))
+    let status = try XCTUnwrap(
+      X64ACPISleepControlRegister(space: 1, bitWidth: 8, bitOffset: 0, address: 0x601))
+    let registers = try XCTUnwrap(
+      X64ACPIHardwareReducedSleepRegisters(control: control, status: status))
+    let read: (X64ACPISleepControlAddressSpace, UInt64) -> UInt8? = { space, address in
+      space == .systemIO && address == 0x601 ? 0x80 : nil
+    }
+    // A set WAK_STS is positive evidence of the whole sleep-wake cycle.
+    XCTAssertEqual(
+      x64ReadACPIHardwareReducedWake(registers, read: read), .slept)
+    // A clear bit is the conservative not-slept reading; reserved bits
+    // are never evidence either way.
+    XCTAssertEqual(
+      x64ReadACPIHardwareReducedWake(registers, read: { _, _ in 0x00 }), .notSlept)
+    XCTAssertEqual(
+      x64ReadACPIHardwareReducedWake(registers, read: { _, _ in 0x7f }), .notSlept)
+    // A missing answer is no evidence, never a zero byte.
+    XCTAssertEqual(
+      x64ReadACPIHardwareReducedWake(registers, read: { _, _ in nil }), .noEvidence)
+    // The readback performs no write traffic at all — its signature takes
+    // no write closure — because the clear belongs to the dispatch path
+    // that consumes the outcome.
+    XCTAssertEqual(
+      x64ReadACPIHardwareReducedWake(registers, read: read), .slept)
+  }
+
+  func testComposedDispatchRunsFixedHalfBeforeGPEHalfInOnePass() throws {
+    let pm1 = try XCTUnwrap(
+      X64ACPIPM1EventBlocks(pm1aPort: 0x1004, pm1bPort: nil, byteLength: 4))
+    let gpe0 = try XCTUnwrap(
+      X64ACPICPEBlock(access: .port(0xafe0, accessBytes: 1), byteLength: 2))
+    let blocks = try XCTUnwrap(X64ACPICPEBlocks(gpe0: gpe0, gpe1: nil, gpe1Base: 0))
+    // Fixed half: power button pending and enabled. GPE half: level event
+    // zero pending and enabled.
+    let readPM1: (X64ACPILegacyControlAccess, UInt8) -> UInt16? = { _, offset in
+      if offset == 0 { return x64acpiPM1PowerButtonStatusBit }
+      if offset == 2 { return x64acpiPM1PowerButtonEnableBit }
+      return nil
+    }
+    let readGPE: (X64ACPILegacyControlAccess, UInt8) -> UInt8? = { _, offset in
+      switch offset {
+      case 0: return 0x01
+      case 1: return 0x01
+      default: return nil
+      }
+    }
+    var order: [String] = []
+    let result = x64DispatchACPIEvents(
+      pm1: pm1, gpes: blocks, edge: { _ in false },
+      readPM1: readPM1, writePM1: { _, _, _ in },
+      readGPE: readGPE, writeGPE: { _, _, _ in },
+      consumeFixed: { event in order.append("fixed\(event.rawValue)") },
+      consumeGPE: { event in order.append("gpe\(event)") })
+    XCTAssertEqual(order, ["fixed8", "gpe0"])
+    XCTAssertTrue(result.fixed.evidence)
+    XCTAssertEqual(result.fixed.events, x64acpiPM1PowerButtonStatusBit)
+    XCTAssertEqual(result.gpes?.eventsDispatched, 1)
+    XCTAssertEqual(result.gpes?.gaps, 0)
+  }
+
+  func testComposedDispatchWithoutGPEBlocksDispatchesFixedHalfAlone() throws {
+    let pm1 = try XCTUnwrap(
+      X64ACPIPM1EventBlocks(pm1aPort: 0x1004, pm1bPort: nil, byteLength: 4))
+    var consumedGPEs = 0
+    let result = x64DispatchACPIEvents(
+      pm1: pm1, gpes: nil, edge: { _ in false },
+      readPM1: { _, _ in 0 }, writePM1: { _, _, _ in },
+      readGPE: { _, _ in nil }, writeGPE: { _, _, _ in },
+      consumeFixed: { _ in },
+      consumeGPE: { _ in consumedGPEs += 1 })
+    XCTAssertNil(result.gpes)
+    XCTAssertTrue(result.fixed.evidence)
+    XCTAssertEqual(result.fixed.events, 0)
+    XCTAssertEqual(consumedGPEs, 0)
+  }
+
+  func testComposedDispatchKeepsHalvesIndependentUnderMissingEvidence() throws {
+    let pm1 = try XCTUnwrap(
+      X64ACPIPM1EventBlocks(pm1aPort: 0x1004, pm1bPort: nil, byteLength: 4))
+    let gpe0 = try XCTUnwrap(
+      X64ACPICPEBlock(access: .port(0xafe0, accessBytes: 1), byteLength: 2))
+    let blocks = try XCTUnwrap(X64ACPICPEBlocks(gpe0: gpe0, gpe1: nil, gpe1Base: 0))
+    // The fixed half's enable read never answers: the half is no evidence
+    // and consumes nothing. The halves are independent register groups, so
+    // the GPE half still dispatches its own pending event.
+    let readPM1: (X64ACPILegacyControlAccess, UInt8) -> UInt16? = { _, offset in
+      offset == 0 ? x64acpiPM1PowerButtonStatusBit : nil
+    }
+    let readGPE: (X64ACPILegacyControlAccess, UInt8) -> UInt8? = { _, offset in
+      offset <= 1 ? 0x01 : nil
+    }
+    var consumedFixed = 0
+    var consumedGPEs: [UInt16] = []
+    let result = x64DispatchACPIEvents(
+      pm1: pm1, gpes: blocks, edge: { _ in false },
+      readPM1: readPM1, writePM1: { _, _, _ in },
+      readGPE: readGPE, writeGPE: { _, _, _ in },
+      consumeFixed: { _ in consumedFixed += 1 },
+      consumeGPE: { consumedGPEs.append($0) })
+    XCTAssertFalse(result.fixed.evidence)
+    XCTAssertEqual(result.fixed.events, 0)
+    XCTAssertEqual(consumedFixed, 0)
+    XCTAssertEqual(consumedGPEs, [0])
+    XCTAssertEqual(result.gpes?.eventsDispatched, 1)
   }
 }

@@ -117,7 +117,8 @@ public struct X64PageTableAddressing: Equatable, Sendable {
 /// moves output-address and shareability bits, x64 LA57 changes the number of
 /// walk levels, and rv64 Sv57 adds one walk level. Optional encodings are
 /// likewise evidence: x64 1 GiB leaves exist only where the processor has
-/// them, and rv64 PTE bits 60:59 are nonzero-reserved unless the machine has
+/// them, aarch64 leaf bits [62:60] are a POIndex only with FEAT_S1POE, and
+/// rv64 PTE bits 60:59 are nonzero-reserved unless the machine has
 /// Svrsw60t59b.
 ///
 /// The constructors fix every fact for their architecture. Callers that do
@@ -131,6 +132,8 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
   public let architecture: CpuArchitecture
   let aarch64LPA2: Bool
   let aarch64PermissionIndirection: Bool
+  let aarch64KernelPermissionOverlay: Bool
+  let aarch64UserPermissionOverlay: Bool
   let aarch64TableAccessFlag: Bool
   let x64LA57: Bool
   let x64Page1GiB: Bool
@@ -143,6 +146,8 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
   private init(
     architecture: CpuArchitecture, aarch64LPA2: Bool = false,
     aarch64PermissionIndirection: Bool = false,
+    aarch64KernelPermissionOverlay: Bool = false,
+    aarch64UserPermissionOverlay: Bool = false,
     aarch64TableAccessFlag: Bool = false,
     x64LA57: Bool = false, x64Page1GiB: Bool = false,
     x64Addressing: X64PageTableAddressing = .minimumUnencrypted,
@@ -152,6 +157,8 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
     self.architecture = architecture
     self.aarch64LPA2 = aarch64LPA2
     self.aarch64PermissionIndirection = aarch64PermissionIndirection
+    self.aarch64KernelPermissionOverlay = aarch64KernelPermissionOverlay
+    self.aarch64UserPermissionOverlay = aarch64UserPermissionOverlay
     self.aarch64TableAccessFlag = aarch64TableAccessFlag
     self.x64LA57 = x64LA57
     self.x64Page1GiB = x64Page1GiB
@@ -167,14 +174,21 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
   /// a request for wider addresses. `permissionIndirection` is exact evidence
   /// that both roots use Tarwin's fixed guarded permission-indirection layout;
   /// without it the descriptor permission bits have their direct meanings.
-  /// `hardwareTableAccessFlag` is machine-wide FEAT_HAFT evidence for the
-  /// table-descriptor aging bit; without it a set bit remains reserved.
+  /// `kernelPermissionOverlay` and `userPermissionOverlay` are machine-wide
+  /// FEAT_S1POE evidence plus exact evidence that TCR2_EL2.POE or E0POE
+  /// respectively is enabled for the half being edited. Without the half's
+  /// evidence leaf bits [62:60] remain reserved there. `hardwareTableAccessFlag`
+  /// is machine-wide FEAT_HAFT evidence for the table-descriptor aging bit;
+  /// without it a set bit remains reserved.
   public static func aarch64(
-    lpa2: Bool, permissionIndirection: Bool, hardwareTableAccessFlag: Bool = false
+    lpa2: Bool, permissionIndirection: Bool, hardwareTableAccessFlag: Bool = false,
+    kernelPermissionOverlay: Bool = false, userPermissionOverlay: Bool = false
   ) -> Self {
     Self(
       architecture: .aarch64, aarch64LPA2: lpa2,
       aarch64PermissionIndirection: permissionIndirection,
+      aarch64KernelPermissionOverlay: kernelPermissionOverlay,
+      aarch64UserPermissionOverlay: userPermissionOverlay,
       aarch64TableAccessFlag: hardwareTableAccessFlag)
   }
 
@@ -291,12 +305,26 @@ private func aarch64OutputAddress(_ word: UInt64, lpa2: Bool) -> UInt64 {
   return (word & 0x0003_FFFF_FFFF_C000) | (((word >> 8) & 3) << 50)
 }
 
+/// The in-place output-address bits of one exact aarch64 descriptor. This is
+/// the inverse of `aarch64OutputAddress` for a proven-aligned address: bits
+/// [49:14] remain in place in both formats, while the 52-bit format stores
+/// output bits [51:50] in descriptor bits [9:8]. Reconstructing through this
+/// encoding rather than the extracted output is essential: in that format the
+/// extracted bits have moved away from the positions the hardware word must
+/// carry.
+@_semantics("tarwin.context.any")
+private func aarch64EncodedOutputBits(_ output: UInt64, lpa2: Bool) -> UInt64 {
+  if !lpa2 { return output }
+  return (output & ((UInt64(1) << 50) - 1)) | ((output >> 50) << 8)
+}
+
 /// AArch64 stage-1 descriptor, 16 KiB granule, in the two-privilege-level
 /// regime the kernel runs in. Depth 0 is level 3. `lpa2` admits the 52-bit
 /// output-address encoding and the level-one 64 GiB block; without that
 /// machine evidence both remain malformed.
 private func decodeAArch64(
-  _ word: UInt64, _ depth: UInt8, format: ProtectedPageTableFormat
+  _ word: UInt64, _ depth: UInt8, space: PageTableSpace?,
+  format: ProtectedPageTableFormat
 ) -> DecodedPageTableEntry? {
   guard depth <= 3 else { return nil }
   guard bit(word, 0) else { return .notPresent }
@@ -308,13 +336,31 @@ private func decodeAArch64(
   // [49:48] are likewise reserved; only the LPA2 format widens the in-place
   // output field.
   guard word & 0x3000 == 0 else { return nil }
-  // Tarwin's stage-one regime never uses descriptor bits [63:55]; no PBHA,
-  // software or future extension bit is silently admitted as benign there.
-  // Bit 5 is the output security-space selector where that state exists and
-  // is clear in every descriptor Tarwin constructs. Treating it as noise
-  // would validate one ownership role while hardware used another physical
-  // security space.
-  guard word & 0xFF80_0000_0000_0020 == 0 else { return nil }
+  // Tarwin's stage-one regime never uses descriptor bits [63:55] except the
+  // FEAT_S1POE leaf POIndex in bits [62:60]; no PBHA, software or future
+  // extension bit is silently admitted as benign there. Admitting the index
+  // requires machine evidence because the same bits are reserved without the
+  // feature. The overlay can only restrict the leaf's own permissions, never
+  // add authority, so the exact index does not weaken the backing-page role
+  // decision made from those base permissions. Bit 5 is the output
+  // security-space selector where that state exists and is clear in every
+  // descriptor Tarwin constructs. Treating it as noise would validate one
+  // ownership role while hardware used another physical security space.
+  let overlayIndexMask = UInt64(7) << 60
+  let overlayEvidence: Bool
+  if space == .user {
+    overlayEvidence = format.aarch64UserPermissionOverlay
+  } else if space == .kernel {
+    overlayEvidence = format.aarch64KernelPermissionOverlay
+  } else {
+    // A spaceless decode is the union of the two encoding regimes. The
+    // writer always passes its exact space; this form exists only for
+    // callers inspecting a word outside a write decision.
+    overlayEvidence =
+      format.aarch64KernelPermissionOverlay || format.aarch64UserPermissionOverlay
+  }
+  let admittedHighBits = overlayEvidence ? overlayIndexMask : 0
+  guard word & (0xFF80_0000_0000_0020 & ~admittedHighBits) == 0 else { return nil }
   if !format.aarch64LPA2 {
     guard word & (UInt64(3) << 48) == 0 else { return nil }
   }
@@ -329,7 +375,8 @@ private func decodeAArch64(
     // instead of silently treating them as benign.
     guard !bit(word, 10) || format.aarch64TableAccessFlag else { return nil }
     let accessFlag = bit(word, 10) ? UInt64(1) << 10 : 0
-    guard (output | 3 | accessFlag) == word else { return nil }
+    let encodedOutput = aarch64EncodedOutputBits(output, lpa2: format.aarch64LPA2)
+    guard (encodedOutput | 3 | accessFlag) == word else { return nil }
     return .table(physicalAddress: output)
   }
   let byteCount: UInt64
@@ -561,19 +608,22 @@ private func decodeRV64(
 /// Decode the word about to be stored into a translation table.
 /// `depthFromLeaf` is 0 for the last-level table and grows toward the root.
 /// Nil means the encoding is reserved or is one Tarwin never produces in the
-/// evidenced machine format.
+/// evidenced machine format. `space` is the half whose table the word belongs
+/// to when feature evidence is half-specific; omitting it decodes the union
+/// of the two halves and is for inspection, not a write decision.
 ///
 /// `format` must describe the same architecture as `architecture`; a mismatch
 /// is malformed evidence and refuses the write. Omitting it selects the
 /// unconditional base profile documented on `ProtectedPageTableFormat`.
 public func decodePageTableEntry(
   _ word: UInt64, architecture: CpuArchitecture, depthFromLeaf: UInt8,
+  space: PageTableSpace? = nil,
   format: ProtectedPageTableFormat? = nil
 ) -> DecodedPageTableEntry? {
   let activeFormat = format ?? .base(for: architecture)
   guard activeFormat.matches(architecture) else { return nil }
   switch architecture {
-  case .aarch64: return decodeAArch64(word, depthFromLeaf, format: activeFormat)
+  case .aarch64: return decodeAArch64(word, depthFromLeaf, space: space, format: activeFormat)
   case .x64: return decodeX64(word, depthFromLeaf, format: activeFormat)
   case .rv64: return decodeRV64(word, depthFromLeaf, format: activeFormat)
   }
@@ -603,7 +653,8 @@ public func pageTableEntryWriteAllowed(
 ) -> Bool {
   guard
     let decoded = decodePageTableEntry(
-      word, architecture: architecture, depthFromLeaf: depthFromLeaf, format: format)
+      word, architecture: architecture, depthFromLeaf: depthFromLeaf,
+      space: space, format: format)
   else { return false }
   switch decoded {
   case .notPresent:

@@ -3,6 +3,78 @@
   import TarwinArchX64
   import TarwinSecurityKernel
 
+  /// Memory-encryption geometry evidence for an x64 protected writable
+  /// alias. AMD supplies one architectural C-bit through CPUID; Intel TME
+  /// supplies a contiguous KeyID field and the exact numeric key the kernel
+  /// memory composition owns. The two forms have the same protected-memory
+  /// obligation — validate the data frame in the reduced width and then add
+  /// the machine's encryption metadata once — but their encodings are not
+  /// interchangeable.
+  public struct X64ProtectedMemoryEncryption: Equatable, Sendable {
+    fileprivate enum Form: Equatable, Sendable {
+      case amd(X64MemoryEncryptionEncoding)
+      case intel(X64IntelMemoryEncryptionGeometry, keyID: UInt32)
+    }
+
+    fileprivate let form: Form
+    /// The host physical width before encryption's reduction.
+    public let hostAddressBits: UInt8
+    /// The width available to data physical addresses before encryption
+    /// metadata is encoded.
+    public let dataAddressBits: UInt8
+
+    private init(form: Form, hostAddressBits: UInt8, dataAddressBits: UInt8) {
+      self.form = form
+      self.hostAddressBits = hostAddressBits
+      self.dataAddressBits = dataAddressBits
+    }
+
+    /// AMD CPUID memory-encryption geometry. The encoding type has already
+    /// proved the position and reduction; pairing it with the alias's host
+    /// width remains the port constructor's proof.
+    public static func amd(_ encoding: X64MemoryEncryptionEncoding) -> Self {
+      Self(
+        form: .amd(encoding), hostAddressBits: encoding.hostAddressBits,
+        dataAddressBits: encoding.dataAddressBits)
+    }
+
+    /// Intel TME geometry and the exact nonzero or zero KeyID whose alias
+    /// the protected kernel memory uses. The numeric key is ownership
+    /// evidence of the memory composition, not inferred from the geometry:
+    /// ordinary MKTME keys, TDX keys and keys firmware left unassigned occupy
+    /// the same numeric namespace. Nil means the key cannot exist in the
+    /// activated width.
+    public static func intel(
+      _ geometry: X64IntelMemoryEncryptionGeometry, keyID: UInt32
+    ) -> Self? {
+      guard keyID <= geometry.maximumKeyID else { return nil }
+      return Self(
+        form: .intel(geometry, keyID: keyID), hostAddressBits: geometry.hostAddressBits,
+        dataAddressBits: geometry.dataAddressBits)
+    }
+
+    /// The exact alias leaf under this encryption geometry, or zero when
+    /// the frame is not wholly representable in its reduced data width.
+    /// Intel construction follows the architecture package's composition
+    /// rule: build the ordinary leaf against the reduced data width, prove
+    /// the complete extent, then apply the owned KeyID once.
+    func writableLeaf(physical: UInt64) -> UInt64 {
+      switch form {
+      case .amd(let encoding):
+        return x64KernelPageCached(
+          physical, paBits: encoding.hostAddressBits, write: true, execute: false,
+          cachePolicy: .writeBack, encryption: encoding)
+      case .intel(let geometry, let keyID):
+        guard geometry.dataExtentValid(physical, size: 4_096) else { return 0 }
+        let leaf = x64KernelPageCached(
+          physical, paBits: geometry.dataAddressBits, write: true, execute: false,
+          cachePolicy: .writeBack)
+        guard leaf != 0 else { return 0 }
+        return geometry.applyingKeyID(keyID, toLeaf: leaf, dataPhysical: physical) ?? 0
+      }
+    }
+  }
+
   /// The per-CPU writable alias on x64 (Tarwin.md section 25.2.1): a
   /// supervisor, writable, never-executable 4 KiB leaf, and INVLPG on this
   /// CPU. Only this CPU uses its alias address, and it does so with
@@ -12,13 +84,37 @@
     private let mask = X64InterruptFlagMask()
     private let la57: Bool
     private let physicalAddressBits: UInt8
+    private let encryption: X64ProtectedMemoryEncryption?
 
     /// `la57` and `physicalAddressBits` are the machine's paging mode and
     /// MAXPHYADDR, as the memory manager's kernel tables use them.
-    public init(cpus: CPUs, la57: Bool, physicalAddressBits: UInt8) {
+    /// `encryption` is the machine's memory-encryption geometry and owned
+    /// kernel-memory key when encryption or KeyID reduction is active, nil
+    /// only on a machine with neither. It is machine evidence, never a
+    /// per-call choice: on an encrypted machine a leaf without the
+    /// architectural encryption metadata does not name the same memory in a
+    /// weaker encoding, it names a different encryption context entirely, so
+    /// protected stores through it would write plaintext bytes the machine
+    /// later reads as ciphertext — corrupting the protected run while
+    /// believing it written. An Intel machine with KeyID reduction active
+    /// must pass that geometry even when the owned key is zero, because the
+    /// unencrypted alias still has only the reduced data width. Evidence is
+    /// required rather than inferred so a composition cannot silently build
+    /// unencrypted or over-wide aliases on such a machine. Nil when the
+    /// width is outside Tarwin's supported x64 range or the encryption
+    /// evidence pairs with another host width: either is malformed machine
+    /// evidence, and an alias port that cannot encode its frames exactly
+    /// must not exist.
+    public init?(
+      cpus: CPUs, la57: Bool, physicalAddressBits: UInt8,
+      encryption: X64ProtectedMemoryEncryption?
+    ) {
+      guard physicalAddressBits >= 32, physicalAddressBits <= 52 else { return nil }
+      if let encryption, encryption.hostAddressBits != physicalAddressBits { return nil }
       self.cpus = cpus
       self.la57 = la57
       self.physicalAddressBits = physicalAddressBits
+      self.encryption = encryption
     }
 
     public var cpuCount: Int { cpus.cpuCount }
@@ -28,9 +124,15 @@
     public func spinPause() { x64SpinPause() }
 
     /// Zero, a leaf that is not present, when the frame is not one the
-    /// machine can address: the alias then translates nothing.
+    /// machine can address within the encryption-reduced data width: the
+    /// alias then translates nothing. On an encrypted machine the leaf
+    /// carries the exact architectural C-bit or owned KeyID of the machine's
+    /// geometry, so the alias names the same encrypted memory the kernel
+    /// direct map names; the encryption metadata is added beside the data
+    /// address, never part of the frame number.
     public func writableLeaf(physical: UInt64) -> UInt64 {
-      x64KernelPageCached(
+      if let encryption { return encryption.writableLeaf(physical: physical) }
+      return x64KernelPageCached(
         physical, paBits: physicalAddressBits, write: true, execute: false,
         cachePolicy: .writeBack)
     }

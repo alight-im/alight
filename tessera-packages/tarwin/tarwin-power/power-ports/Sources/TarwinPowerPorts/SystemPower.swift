@@ -586,6 +586,27 @@ import TarwinPower
     }
   }
 
+  /// Whether one byte-wide hardware-reduced sleep register can be accessed
+  /// on a machine whose paging mode is known. Discovery validates the exact
+  /// in-page-agreeing mapping without knowing that mode; this is the port's
+  /// narrower pre-access answer. System memory must be a naturally aligned
+  /// canonical kernel-half address in the selected mode, while a system-I/O
+  /// register must fit the x64 port space without wrapping.
+  @_semantics("tarwin.context.any")
+  public func x64ACPIHardwareReducedSleepAccessValid(
+    _ register: X64ACPISleepControlRegister, mappedAddress: UInt64, la57: Bool
+  ) -> Bool {
+    guard x64ACPIHardwareReducedSleepByteAccessValid(
+      register, mappedAddress: mappedAddress)
+    else { return false }
+    switch register.space {
+    case .systemIO:
+      return true
+    case .systemMemory:
+      return x64MMIOAccessValid(mappedAddress, width: 1, la57: la57)
+    }
+  }
+
   /// Read the hardware-reduced sleep-status byte through caller-supplied
   /// byte access. The access closure names the register's space and address
   /// exactly; composition owns the physical port or mapping traffic. A
@@ -1603,6 +1624,56 @@ import TarwinPower
     return x64ACPIHardwareReducedWakeSignaled(status: status) ? .slept : .notSlept
   }
 
+  /// Perform one hardware-reduced sleep entry's fixed-register wake
+  /// preparation: clear the sleep-status register's wake bit before the
+  /// entry write, so the readback's outcome classification is evidence of
+  /// this cycle alone.
+  ///
+  /// A hardware-reduced machine has no PM1 event registers and no fixed
+  /// event enables to program — wake arming is the interrupt controller's
+  /// own evidence and remains composition's — so the register pair's whole
+  /// preparation is the clear. It is not optional arithmetic: WAK_STS is
+  /// sticky write-one-to-clear, so a bit left set from a previous wake
+  /// would make a refused or never-entered transition read back as
+  /// `slept`, and the classifier cannot tell stale evidence from a real
+  /// sleep-wake cycle. Clearing before the entry write is exactly the
+  /// stale-evidence contract the legacy preparation's status clears carry,
+  /// in the one register the hardware-reduced interface has. The exact
+  /// constant byte written is returned for audit.
+  ///
+  /// The clear runs before `x64WriteACPIHardwareReducedSleepEntry` and
+  /// never after it: a clear after the write could erase a wake that ended
+  /// a short sleep before any software ran again.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func x64PrepareACPIHardwareReducedSleep(
+    _ registers: X64ACPIHardwareReducedSleepRegisters,
+    write: (X64ACPISleepControlAddressSpace, UInt64, UInt8) -> Void
+  ) -> UInt8 {
+    x64ClearACPIHardwareReducedWakeStatus(registers, write: write)
+  }
+
+  /// Perform one hardware-reduced wake-cause readback after resume: read
+  /// the sleep-status byte and classify what the machine did.
+  ///
+  /// WAK_STS is the whole fixed wake-cause vocabulary of a hardware-reduced
+  /// machine — which interrupting event caused the wake is the interrupt
+  /// controller's own evidence rather than a fixed register bit — so the
+  /// readback's register half is exactly the outcome question. As with the
+  /// legacy readback, this primitive is pure evidence and clears nothing:
+  /// the sticky bit belongs to the dispatch path that consumes it, because
+  /// a bit cleared before its evidence is consumed is a wake whose outcome
+  /// can never be known. Composition owns the clear afterwards, which is
+  /// exactly the preparation primitive's constant write.
+  @_semantics("tarwin.context.any")
+  public func x64ReadACPIHardwareReducedWake(
+    _ registers: X64ACPIHardwareReducedSleepRegisters,
+    read: (X64ACPISleepControlAddressSpace, UInt64) -> UInt8?
+  ) -> X64ACPISleepOutcome {
+    x64ACPIHardwareReducedSleepOutcome(
+      status: x64ReadACPIHardwareReducedSleepStatus(registers, read: read))
+  }
+
   /// One runtime fixed event of the PM1 status/enable register pair.
   ///
   /// These are exactly the events of `x64ACPIPM1FixedEventSCI`'s working-
@@ -1868,9 +1939,192 @@ import TarwinPower
     }
     return X64ACPICPEDispatch(eventsDispatched: dispatched, gaps: gaps)
   }
+
+  /// The exact evidence of one composed SCI dispatch pass: the fixed half's
+  /// result and the fixed GPE half's result of the same assertion. The two
+  /// halves are reported separately because their evidence vocabularies
+  /// differ — the fixed half is all-or-nothing register evidence while the
+  /// GPE half counts byte gaps — and composition audits each against its
+  /// own machine facts.
+  public struct X64ACPIDispatch: Equatable, Sendable {
+    /// The fixed-PM1 half of the pass.
+    public let fixed: X64ACPIPM1FixedDispatch
+    /// The fixed-GPE half of the pass, or nil on a machine with no fixed
+    /// GPE blocks.
+    public let gpes: X64ACPICPEDispatch?
+
+    @_semantics("tarwin.context.any")
+    public init(fixed: X64ACPIPM1FixedDispatch, gpes: X64ACPICPEDispatch?) {
+      self.fixed = fixed
+      self.gpes = gpes
+    }
+  }
+
+  /// Dispatch one SCI assertion completely: the fixed PM1 events and the
+  /// fixed GPE events of the same interrupt in one pass, fixed half first.
+  ///
+  /// Both halves answer the same level-triggered system control interrupt,
+  /// so the assertion is their shared dispatch unit: a composition that
+  /// dispatched them as independent ad-hoc passes would have to decide per
+  /// machine whether the halves interleave, repeat or order, where any
+  /// divergence is a behavior invented rather than derived. One pass makes
+  /// the unit structural — whatever conjunction remains or newly latches
+  /// in either half after the pass raises the next assertion, exactly as
+  /// each half documents alone. The fixed half runs first because its
+  /// events are the machine's architecturally named power events in a
+  /// bounded sixteen-bit vocabulary, dispatching in constant time, while
+  /// the GPE half scales with the machine's event capacity: ordering the
+  /// bounded half first keeps one assertion's worst-case latency
+  /// dominated by the machine's size rather than adding the fixed cost
+  /// behind it. The ordering is invisible to correctness in either direction
+  /// — both passes are complete per assertion — so it is fixed here for
+  /// audit rather than left to composition.
+  ///
+  /// Each half keeps its own exact rules inside the pass: consumption
+  /// before clearing, the edge/level split in the GPE half, per-event
+  /// one-bit clears and the no-evidence and gap accounting. What the
+  /// events mean remains composition's consumption, and a hardware-reduced
+  /// machine has no fixed registers to dispatch at all — its runtime
+  /// events arrive through interrupt-controller evidence instead.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func x64DispatchACPIEvents(
+    pm1 events: X64ACPIPM1EventBlocks,
+    gpes: X64ACPICPEBlocks?,
+    edge: (UInt16) -> Bool,
+    readPM1: (X64ACPILegacyControlAccess, UInt8) -> UInt16?,
+    writePM1: (X64ACPILegacyControlAccess, UInt8, UInt16) -> Void,
+    readGPE: (X64ACPILegacyControlAccess, UInt8) -> UInt8?,
+    writeGPE: (X64ACPILegacyControlAccess, UInt8, UInt8) -> Void,
+    consumeFixed: (X64ACPIPM1FixedEvent) -> Void,
+    consumeGPE: (UInt16) -> Void
+  ) -> X64ACPIDispatch {
+    let fixed = x64DispatchACPIPM1FixedEvents(
+      pm1: events, read: readPM1, write: writePM1, consume: consumeFixed)
+    var gpeResult: X64ACPICPEDispatch? = nil
+    if let gpes {
+      gpeResult = x64DispatchACPICPEEvents(
+        gpes, edge: edge, read: readGPE, write: writeGPE, consume: consumeGPE)
+    }
+    return X64ACPIDispatch(fixed: fixed, gpes: gpeResult)
+  }
 #endif
 
 #if arch(x86_64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
+  /// The x64 hardware-reduced ACPI sleeping-state port over one validated
+  /// register pair. The port is deliberately narrower than the system-sleep
+  /// composition: it performs the pair's exact byte accesses, while wake
+  /// arming through the interrupt controller, `_TTS`/`_PTS`/`_WAK`, device
+  /// quiescing and the decision to enter a state remain composition work.
+  ///
+  /// Every system-memory access is revalidated against the machine's paging
+  /// mode immediately before use. Discovery-time evidence validation cannot
+  /// know whether the kernel uses four- or five-level paging, and a canonical
+  /// address in the other mode is not a mapping merely because its in-page
+  /// offset agrees. Entry preflights both halves before the control write:
+  /// writing a state whose status half cannot be read back would manufacture
+  /// a transition whose outcome can never be known.
+  @safe public struct X64ACPIHardwareReducedSleepPort: Sendable {
+    private let entry: X64ACPIHardwareReducedSleepEntry
+    private let la57: Bool
+
+    public init(entry: X64ACPIHardwareReducedSleepEntry, la57: Bool) {
+      self.entry = entry
+      self.la57 = la57
+    }
+
+    @_semantics("tarwin.context.any")
+    private func accessValid(
+      _ register: X64ACPISleepControlRegister, mappedAddress: UInt64
+    ) -> Bool {
+      x64ACPIHardwareReducedSleepAccessValid(
+        register, mappedAddress: mappedAddress, la57: la57)
+    }
+
+    @_semantics("tarwin.context.any")
+    private func write(
+      _ register: X64ACPISleepControlRegister, mappedAddress: UInt64, value: UInt8
+    ) -> Bool {
+      guard accessValid(register, mappedAddress: mappedAddress) else { return false }
+      switch register.space {
+      case .systemIO:
+        // The exact-width guard above makes the truncation lossless.
+        x64PortWrite8(UInt16(truncatingIfNeeded: register.address), value)
+        return true
+      case .systemMemory:
+        return x64MMIOWrite8(address: mappedAddress, value: value, la57: la57)
+      }
+    }
+
+    @_semantics("tarwin.context.any")
+    private func read(
+      _ register: X64ACPISleepControlRegister, mappedAddress: UInt64
+    ) -> UInt8? {
+      guard accessValid(register, mappedAddress: mappedAddress) else { return nil }
+      switch register.space {
+      case .systemIO:
+        return x64PortRead8(UInt16(truncatingIfNeeded: register.address))
+      case .systemMemory:
+        return x64MMIORead8(address: mappedAddress, la57: la57)
+      }
+    }
+
+    /// Perform the pair's required pre-entry preparation: write exactly the
+    /// hardware-reduced WAK_STS bit to the sleep-status register. False means
+    /// the byte write was not issued. The clear must run before the control
+    /// write; running it afterwards could erase a wake that ended a short
+    /// sleep before software ran again.
+    @_semantics("tarwin.context.any")
+    @discardableResult
+    public func prepare() -> Bool {
+      write(
+        entry.registers.status, mappedAddress: entry.registers.statusMappedAddress,
+        value: x64acpiHardwareReducedWakeStatusBit)
+    }
+
+    /// Issue the sleeping-state entry write and return the exact control
+    /// byte written. Both register accesses are validated before the first
+    /// byte is written; nil means the entry write was not issued. An issued
+    /// byte is evidence of the request alone: the platform may refuse the
+    /// state or wake immediately, so `wakeOutcome` after execution resumes
+    /// is the register evidence of what happened.
+    @_semantics("tarwin.context.any")
+    public func enter() -> UInt8? {
+      guard accessValid(
+        entry.registers.control, mappedAddress: entry.registers.controlMappedAddress),
+        accessValid(entry.registers.status, mappedAddress: entry.registers.statusMappedAddress)
+      else { return nil }
+      // Construction validated the three-bit sleep type, so the control
+      // byte arithmetic cannot fail.
+      let value = x64ACPIHardwareReducedSleepControl(entry.sleepType) ?? 0
+      guard write(
+        entry.registers.control, mappedAddress: entry.registers.controlMappedAddress,
+        value: value)
+      else { return nil }
+      return value
+    }
+
+    /// Read the sleep-status byte and classify one resumed execution. The
+    /// readback clears nothing: the sticky bit belongs to the path that
+    /// consumes the outcome, because clearing it first would make a real
+    /// sleep-wake cycle indistinguishable from a refusal.
+    @_semantics("tarwin.context.any")
+    public func wakeOutcome() -> X64ACPISleepOutcome {
+      x64ACPIHardwareReducedSleepOutcome(
+        status: read(
+          entry.registers.status, mappedAddress: entry.registers.statusMappedAddress))
+    }
+
+    /// Clear WAK_STS after its outcome has been consumed. This is exactly
+    /// the same constant write-one-to-clear byte as pre-entry preparation;
+    /// false means the byte write was not issued.
+    @_semantics("tarwin.context.any")
+    @discardableResult
+    public func clearWakeStatus() -> Bool {
+      prepare()
+    }
+  }
+
   /// The x64 terminal-power port over the platform's validated ACPI terminal
   /// registers. `powerOff` is nil on a machine with no admitted S5 mechanism;
   /// `reset` is nil when the FADT has no valid reset register. System-memory

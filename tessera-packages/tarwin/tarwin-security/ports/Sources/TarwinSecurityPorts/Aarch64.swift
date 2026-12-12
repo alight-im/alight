@@ -21,13 +21,31 @@
     private let cpus: CPUs
     private let mask: Mask
     private let asidBits: UInt8
+    private let format: ArmDescriptorFormat
 
     /// `asidBits` is the machine's ASID width, which the TLBI operand is
-    /// checked against.
-    public init(cpus: CPUs, mask: Mask, asidBits: UInt8) {
+    /// checked against. `format` is machine evidence of the translation
+    /// regime the kernel's own tables use, the descriptor format TCR_EL2.DS
+    /// selects. It is required rather than defaulted because a leaf encoded
+    /// for one regime stored in a table of the other is not a degraded
+    /// mapping: bits [9:8] are shareability in the 48-bit format but
+    /// output-address bits [51:50] in the 52-bit format, so the wrong
+    /// encoding either faults every protected store or places the frame at
+    /// an address the machine never backed. The permission layout is not
+    /// evidence here because the architecture's writable-data encoding is
+    /// deliberately identical under the direct and the guarded
+    /// permission-indirection layout. Nil means the reported ASID width is
+    /// not one of the architecture's 8- or 16-bit forms: that is malformed
+    /// machine evidence, and an alias port whose invalidations could never
+    /// be encoded must not exist.
+    public init?(
+      cpus: CPUs, mask: Mask, asidBits: UInt8, format: ArmDescriptorFormat
+    ) {
+      guard armASIDWidthValid(asidBits) else { return nil }
       self.cpus = cpus
       self.mask = mask
       self.asidBits = asidBits
+      self.format = format
     }
 
     public var cpuCount: Int { cpus.cpuCount }
@@ -36,22 +54,34 @@
     public func restoreInterrupts(_ state: Mask.Token) { mask.restoreInterrupts(state) }
     public func spinPause() { armSpinPause() }
 
-    /// The direct map's attributes (access flag, inner shareable, global,
-    /// privileged read-write, PXN and UXN) on a page descriptor. Zero when
-    /// the frame is outside the 48-bit output range or not page-aligned.
+    /// The direct map's privileged read-write, never-executable page
+    /// descriptor in the machine's own descriptor format: the architecture
+    /// package's exact leaf constructor, so output address bits [51:50]
+    /// land in descriptor bits [9:8] under FEAT_LPA2 rather than being
+    /// clipped into the shareability field, and frames between 2^48 and the
+    /// 52-bit limit are encodable exactly when the machine's regime admits
+    /// them. Zero — a leaf that translates nothing — when the frame is not
+    /// page-aligned or ends outside the format's output range.
     public func writableLeaf(physical: UInt64) -> UInt64 {
-      guard physical & 0x3fff == 0, physical < UInt64(1) << 48 else { return 0 }
-      return armKernelDirectMapBlock32MiB(0) | 2 | physical
+      armKernelPage(physical, access: .data, format: format)
     }
 
     public func aliasPublished(address: UInt) -> Bool {
       // Invalid descriptors are never cached, but the last close may have
-      // been refused after it cleared the entry.
-      armInvalidateStage1(.vale1is, va: UInt64(address), asid: 0, asidBits: asidBits)
+      // been refused after it cleared the entry. The kernel leaf is global
+      // (nG clear), so the operation must name every ASID; an ASID-tagged
+      // form would not withdraw exactly the translation this port changed.
+      // The machine's descriptor format also selects the canonical input
+      // width of the TLBI address field: under FEAT_LPA2 the high half is
+      // 52 bits, and treating it as the 48-bit form would refuse real
+      // kernel alias addresses rather than invalidate them.
+      armInvalidateStage1(
+        .vaale1is, va: UInt64(address), asid: 0, asidBits: asidBits, format: format)
     }
 
     public func aliasWithdrawn(address: UInt) -> Bool {
-      armInvalidateStage1(.vale1is, va: UInt64(address), asid: 0, asidBits: asidBits)
+      armInvalidateStage1(
+        .vaale1is, va: UInt64(address), asid: 0, asidBits: asidBits, format: format)
     }
   }
 
