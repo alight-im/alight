@@ -6,8 +6,9 @@
 // plus exact fast-retransmit loss evidence, exactly attributed ICMP error
 // evidence, RFC 1191 path-MTU resegmentation of the connection's output,
 // RFC 5961 challenge-acknowledgement hardening, RFC 6298 round-trip
-// measurement with Karn's retransmission exclusion and canonical refusal of
-// wire forms the endpoint did not negotiate. The network stack of the
+// measurement with Karn's retransmission exclusion, the RFC's SYN-loss
+// reinitialization rule and canonical refusal of wire forms the endpoint did
+// not negotiate. The network stack of the
 // stopped kernel is never touched.
 
 public struct DebugNetworkConfiguration: Sendable, Equatable {
@@ -24,7 +25,9 @@ public struct DebugNetworkConfiguration: Sendable, Equatable {
   public let initialSequence: UInt32
   /// Initial retransmission interval. Every timer-driven retransmission of
   /// one unacknowledged frame doubles the following interval under RFC 6298
-  /// binary backoff; a newly tracked frame starts again at this value.
+  /// binary backoff; a newly tracked frame starts again at this value except
+  /// where rule 5.7 reinitializes data transmission to three seconds after
+  /// loss of the handshake synchronizer.
   public let retransmitNanoseconds: UInt64
   /// Lower bound applied to the measured retransmission timeout of RFC 6298
   /// rule 2.4. The composition knows the link's worst acceptable latency
@@ -288,10 +291,19 @@ public struct DebugNetworkEndpoint: ~Copyable {
   private var rttMeasured = false
   private var rttSmoothedX8: UInt64 = 0
   private var rttVariationX4: UInt64 = 0
+  /// RFC 6298 rule 5.7 connection state: a timer expiry while the SYN+ACK
+  /// was unacknowledged means data transmission starts with the reinitialized
+  /// three-second timeout rather than the shorter pre-loss interval. The
+  /// state lasts until a valid unretransmitted segment supplies a round-trip
+  /// measurement on this connection.
+  private var retransmitAfterSynLoss = false
 
   private static let maximumFrameBytes: UInt64 = 1514
   private static let tcpHeaderAndIPv4AndEthernetBytes: UInt64 = 14 + 20 + 20
   private static let maximumRetries: UInt64 = 8
+  /// RFC 6298 rule 5.7's reinitialized timeout after loss of the handshake
+  /// synchronizer when the pre-loss timeout was shorter than three seconds.
+  private static let synLossRetransmissionNanoseconds: UInt64 = 3_000_000_000
   /// RFC 1191 never discovers a path MTU under the 68-byte minimum
   /// reassembly size, so the tightened segment never goes under 68 - 40.
   private static let minimumSegmentBytes: UInt64 = 28
@@ -370,7 +382,8 @@ public struct DebugNetworkEndpoint: ~Copyable {
       sendReset(emitFrame: emitFrame)
       return
     }
-    if hasInFlight, now &- inFlightAt >= retransmissionInterval() {
+    let expiredInterval = retransmissionInterval()
+    if hasInFlight, now &- inFlightAt >= expiredInterval {
       guard inFlightRetries < Self.maximumRetries else {
         if connected { reportDisconnect(disconnect) }
         stream.removeAll()
@@ -379,6 +392,15 @@ public struct DebugNetworkEndpoint: ~Copyable {
       }
       inFlightRetries += 1
       if inFlightBackoff < Self.maximumRetries { inFlightBackoff += 1 }
+      // Rule 5.7 keys on expiry while awaiting the handshake acknowledgement,
+      // not on a later inference from the retransmitted frame. In this
+      // endpoint `synReceived` has exactly one tracked sequence-consuming
+      // frame, the SYN+ACK, so the phase is the exact wire evidence.
+      if phase == .synReceived,
+        expiredInterval < Self.synLossRetransmissionNanoseconds
+      {
+        retransmitAfterSynLoss = true
+      }
       emitStoredFrame(now: now, emitFrame: emitFrame)
     }
     drainOutput(now: now, stream: &stream, emitFrame: emitFrame)
@@ -454,6 +476,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
     rttMeasured = false
     rttSmoothedX8 = 0
     rttVariationX4 = 0
+    retransmitAfterSynLoss = false
   }
 
   /// Clear all undelivered input evidence. Consumed bytes have already had
@@ -1960,6 +1983,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
     let sample = now &- inFlightAt
     if !rttMeasured {
       rttMeasured = true
+      retransmitAfterSynLoss = false
       rttSmoothedX8 = sample > UInt64.max / 8 ? UInt64.max : sample * 8
       rttVariationX4 = sample > UInt64.max / 2 ? UInt64.max : sample * 2
       return
@@ -1996,15 +2020,25 @@ public struct DebugNetworkEndpoint: ~Copyable {
 
   /// RFC 6298 binary backoff for the current retransmission generation. The
   /// base interval is the measured timeout once any unretransmitted frame
-  /// has completed on this connection and the composition's initial
-  /// interval before that first measurement. Each timer-driven emission
-  /// doubles the next interval, while the eight-generation cap keeps the
+  /// has completed on this connection, rule 5.7's three-second reinitialized
+  /// timeout after handshake-synchronizer loss before such a measurement,
+  /// and otherwise the composition's initial interval. Rule 5.7 names data
+  /// transmission as its reinitialization point, so the still-unacknowledged
+  /// synchronizer itself continues backing off from the pre-loss base. Each
+  /// timer-driven emission doubles the next interval, while the
+  /// eight-generation cap keeps the
   /// exponent itself bounded. Saturating doubling makes even an
   /// extreme composition value total rather than wrapping into immediate
   /// retransmission.
   private func retransmissionInterval() -> UInt64 {
-    var interval = rttMeasured
-      ? measuredRetransmissionTimeout() : configuration.retransmitNanoseconds
+    var interval: UInt64
+    if rttMeasured {
+      interval = measuredRetransmissionTimeout()
+    } else if retransmitAfterSynLoss, phase != .synReceived {
+      interval = Self.synLossRetransmissionNanoseconds
+    } else {
+      interval = configuration.retransmitNanoseconds
+    }
     var doublings = inFlightBackoff
     while doublings != 0 {
       if interval > UInt64.max / 2 { return UInt64.max }

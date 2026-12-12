@@ -4118,3 +4118,251 @@ func networkEndpointRoundTripMeasurementIsPerConnectionState() {
   #expect(harness.emitted.count == 2)
   #expect(harness.emitted.last == original)
 }
+
+@Test
+func networkEndpointSynLossReinitializesDataRetransmissionToThreeSeconds() {
+  let harness = EndpointHarness()
+  harness.receive(
+    peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn), now: 0)
+  #expect(harness.emitted.count == 1)
+  harness.poll(now: 199)
+  #expect(harness.emitted.count == 1)
+
+  // The handshake's 200 ns timer expires while the SYN+ACK is
+  // unacknowledged. RFC 6298 rule 5.7 therefore reinitializes data
+  // transmission to three seconds; the retransmitted synchronizer itself is
+  // excluded from round-trip measurement by Karn's rule.
+  harness.poll(now: 200)
+  #expect(harness.emitted.count == 2)
+  #expect(harness.emitted[1] == harness.emitted[0])
+  harness.receive(
+    peerTCPFrame(sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.ack),
+    now: 250)
+  #expect(harness.endpoint.phase == .established)
+
+  harness.emitted.removeAll()
+  harness.reply = { _ in [1, 2, 3, 4] }
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [65]), now: 300)
+  #expect(harness.emitted.count == 1)
+  let original = harness.emitted.last ?? []
+
+  // The composition's 200 ns pre-loss interval would expire at 500. Rule
+  // 5.7 instead makes the first data timeout expire exactly three seconds
+  // after the data emission at 300.
+  harness.poll(now: 500)
+  #expect(harness.emitted.count == 1)
+  harness.poll(now: 3_000_000_299)
+  #expect(harness.emitted.count == 1)
+  harness.poll(now: 3_000_000_300)
+  #expect(harness.emitted.count == 2)
+  #expect(harness.emitted.last == original)
+
+  // Binary backoff doubles the reinitialized base: the next deadline is six
+  // seconds after the retransmission, not a multiple of the pre-loss 200 ns.
+  harness.poll(now: 9_000_000_299)
+  #expect(harness.emitted.count == 2)
+  harness.poll(now: 9_000_000_300)
+  #expect(harness.emitted.count == 3)
+  #expect(harness.emitted.last == original)
+}
+
+@Test
+func networkEndpointSynLossReinitializationWaitsForDataTransmission() {
+  let harness = EndpointHarness()
+  harness.receive(
+    peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn), now: 0)
+  #expect(harness.emitted.count == 1)
+
+  // Rule 5.7 reinitializes the RTO when data transmission begins, not while
+  // the synchronizer itself is still being retransmitted. After expiry at
+  // 200 the synchronizer therefore keeps binary backoff from the pre-loss
+  // base and expires again at 600.
+  harness.poll(now: 200)
+  #expect(harness.emitted.count == 2)
+  harness.poll(now: 599)
+  #expect(harness.emitted.count == 2)
+  harness.poll(now: 600)
+  #expect(harness.emitted.count == 3)
+  #expect(harness.emitted[2] == harness.emitted[0])
+
+  harness.receive(
+    peerTCPFrame(sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.ack),
+    now: 650)
+  harness.emitted.removeAll()
+  harness.reply = { _ in [1, 2, 3, 4] }
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [65]), now: 700)
+  #expect(harness.emitted.count == 1)
+
+  // Once the first data frame is tracked, the reinitialized three-second
+  // base applies exactly from that frame's emission.
+  harness.poll(now: 3_000_000_699)
+  #expect(harness.emitted.count == 1)
+  harness.poll(now: 3_000_000_700)
+  #expect(harness.emitted.count == 2)
+}
+
+@Test
+func networkEndpointRoundTripMeasurementReplacesTheSynLossReinitialization() {
+  let harness = EndpointHarness()
+  harness.receive(
+    peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn), now: 0)
+  harness.poll(now: 200)
+  harness.receive(
+    peerTCPFrame(sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.ack),
+    now: 250)
+  harness.emitted.removeAll()
+  harness.reply = { _ in [1, 2, 3, 4] }
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [65]), now: 300)
+  #expect(harness.emitted.count == 1)
+
+  // The first data frame completes without retransmission 100 ns after
+  // emission. That valid sample replaces rule 5.7's reinitialized timeout:
+  // rule 2.2 seeds SRTT = 100 and RTTVAR = 50, so the next frame uses the
+  // measured 300 ns timeout rather than remaining at three seconds.
+  harness.receive(
+    peerTCPFrame(sequence: 1002, acknowledgement: 5005, flags: DebugTCPFlag.ack),
+    now: 400)
+  #expect(!harness.outputInFlight())
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1002, acknowledgement: 5005, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [66]), now: 500)
+  #expect(harness.emitted.count == 2)
+  let original = harness.emitted.last ?? []
+  harness.poll(now: 799)
+  #expect(harness.emitted.count == 2)
+  harness.poll(now: 800)
+  #expect(harness.emitted.count == 3)
+  #expect(harness.emitted.last == original)
+}
+
+@Test
+func networkEndpointSynLossReinitializationIsPerConnectionState() {
+  let harness = EndpointHarness()
+  harness.receive(
+    peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn), now: 0)
+  harness.poll(now: 200)
+  harness.receive(
+    peerTCPFrame(sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.ack),
+    now: 250)
+
+  // Teardown ends the connection whose synchronizer timed out. An exact
+  // reset is enough here: rule 5.7's state is not endpoint-wide path cache.
+  harness.receive(
+    peerTCPFrame(sequence: 1001, acknowledgement: 0, flags: DebugTCPFlag.rst),
+    now: 260)
+  #expect(harness.endpoint.phase == .listen)
+  harness.emitted.removeAll()
+
+  // The replacement connection's synchronizer completes without
+  // retransmission. Its 50 ns measurement is below the 200 ns floor after
+  // rule 2.2's calculation, so the first data deadline is exactly 200 ns
+  // after emission — not rule 5.7's three seconds inherited from the old
+  // connection.
+  harness.receive(
+    peerTCPFrame(sequence: 2000, acknowledgement: 0, flags: DebugTCPFlag.syn), now: 300)
+  harness.receive(
+    peerTCPFrame(sequence: 2001, acknowledgement: 5001, flags: DebugTCPFlag.ack),
+    now: 350)
+  harness.emitted.removeAll()
+  harness.reply = { _ in [1, 2, 3, 4] }
+  harness.receive(
+    peerTCPFrame(
+      sequence: 2001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [65]), now: 400)
+  #expect(harness.emitted.count == 1)
+  let original = harness.emitted.last ?? []
+  harness.poll(now: 599)
+  #expect(harness.emitted.count == 1)
+  harness.poll(now: 600)
+  #expect(harness.emitted.count == 2)
+  #expect(harness.emitted.last == original)
+}
+
+@Test
+func networkEndpointRepeatedSynchronizerLossEvidenceDoesNotTriggerRule57() {
+  let harness = EndpointHarness()
+  let syn = peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn)
+  harness.receive(syn, now: 0)
+  #expect(harness.emitted.count == 1)
+
+  // A repeated synchronizer is loss evidence and retransmits the same
+  // SYN+ACK, but it is not expiry of the retransmission timer. RFC 6298
+  // rule 5.7 therefore does not apply even though Karn excludes the
+  // completing handshake acknowledgement exactly as it would after a timer.
+  harness.receive(syn, now: 100)
+  #expect(harness.emitted.count == 2)
+  #expect(harness.emitted[1] == harness.emitted[0])
+  harness.receive(
+    peerTCPFrame(sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.ack),
+    now: 150)
+  #expect(harness.endpoint.phase == .established)
+
+  harness.emitted.removeAll()
+  harness.reply = { _ in [1, 2, 3, 4] }
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [65]), now: 200)
+  #expect(harness.emitted.count == 1)
+  let original = harness.emitted.last ?? []
+  harness.poll(now: 399)
+  #expect(harness.emitted.count == 1)
+  harness.poll(now: 400)
+  #expect(harness.emitted.count == 2)
+  #expect(harness.emitted.last == original)
+}
+
+@Test
+func networkEndpointAmbiguousFirstDataCompletionKeepsTheSynLossTimeout() {
+  let harness = EndpointHarness()
+  harness.receive(
+    peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn), now: 0)
+  harness.poll(now: 200)
+  harness.receive(
+    peerTCPFrame(sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.ack),
+    now: 250)
+  harness.emitted.removeAll()
+  harness.reply = { _ in [1, 2, 3, 4] }
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [65]), now: 300)
+  #expect(harness.emitted.count == 1)
+
+  // The first data frame times out at the reinitialized three-second
+  // deadline. Its completing acknowledgement is then ambiguous under Karn,
+  // so it cannot replace the reinitialized timeout with a measurement.
+  harness.poll(now: 3_000_000_300)
+  #expect(harness.emitted.count == 2)
+  harness.receive(
+    peerTCPFrame(sequence: 1002, acknowledgement: 5005, flags: DebugTCPFlag.ack),
+    now: 3_000_000_400)
+  #expect(!harness.outputInFlight())
+
+  // The next frame therefore still uses three seconds as its base. The
+  // composition's pre-loss 200 ns interval must not return merely because
+  // the ambiguous first frame completed.
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1002, acknowledgement: 5005, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [66]), now: 4_000_000_000)
+  #expect(harness.emitted.count == 3)
+  let original = harness.emitted.last ?? []
+  harness.poll(now: 4_000_000_200)
+  #expect(harness.emitted.count == 3)
+  harness.poll(now: 6_999_999_999)
+  #expect(harness.emitted.count == 3)
+  harness.poll(now: 7_000_000_000)
+  #expect(harness.emitted.count == 4)
+  #expect(harness.emitted.last == original)
+}
