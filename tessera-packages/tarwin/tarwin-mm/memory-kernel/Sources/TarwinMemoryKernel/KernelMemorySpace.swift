@@ -1490,6 +1490,41 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
     return written ?? false
   }
 
+  /// The object's kind, exact page count, cache policy, seal, volatile
+  /// state and physical base in one serialized memory-owner snapshot
+  /// (section 13.3). A device or loader owner validating a pin or a
+  /// population range against the object's real geometry answers every
+  /// field from the same instant: pairing a page count read before a
+  /// resize with a cache policy read after it is exactly the incoherence
+  /// the memory owner's serialization exists to prevent. The answer is
+  /// evidence only — it neither pins backing nor mutates purgeable state,
+  /// and a `volatile` answer is the object's present reclamation class,
+  /// not a promise that its contents survive. Nil when the object is
+  /// stale or the caller is not a thread that may sleep.
+  // Invariant: `composition` is the pinned composition the initializer was
+  // promised, under the memory lock.
+  @_semantics("tarwin.context.sleepable")
+  public func objectInfo(
+    _ object: MemoryObjectHandle
+  ) -> (
+    kind: MemoryObjectKind, pages: Int, cachePolicy: MemoryCachePolicy, sealed: Bool,
+    volatile: Bool, physicalBase: UInt64
+  )? {
+    typealias Info = (
+      kind: MemoryObjectKind, pages: Int, cachePolicy: MemoryCachePolicy, sealed: Bool,
+      volatile: Bool, physicalBase: UInt64
+    )
+    let info: Info?? = serialized {
+      guard let snapshot = unsafe composition.pointee.objects.info(object)  // Invariant: composition is the pinned kernel memory composition, alive for the kernel lifetime, and the access is of its own live state.
+      else { return nil }
+      return (
+        kind: snapshot.kind, pages: snapshot.pages, cachePolicy: snapshot.cachePolicy,
+        sealed: snapshot.sealed, volatile: snapshot.volatile, physicalBase: snapshot.physicalBase
+      )
+    }
+    return info ?? nil
+  }
+
   /// Release the device-access pins of exactly `pageRange` of `object`
   /// (section 13.3). Release is atomic over the range: if any page is not
   /// pinned, the object is stale or the range is malformed, false answers

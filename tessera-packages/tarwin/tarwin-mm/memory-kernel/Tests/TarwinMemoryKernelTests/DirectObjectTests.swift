@@ -162,6 +162,88 @@ final class DirectObjectTests: XCTestCase {
     XCTAssertNotNil(create(host, pages: 1), "destruction did not return the object slot")
   }
 
+  /// The object information snapshot is one serialized answer: geometry,
+  /// kind, seal, volatile state and physical base never pair fields from
+  /// different memory operations, a resize moves the exact page count with
+  /// the object, the purgeable lifecycle moves the volatile bit with lock
+  /// and unlock, and destruction makes the handle stale rather than
+  /// answering recycled state.
+  func testObjectInfoIsOneExactSnapshotAcrossTheLifecycle() {
+    let host = Host()
+    guard let object = create(host, pages: 2) else {
+      return XCTFail("composition object creation refused")
+    }
+    guard let initial = host.memory.pointee.objectInfo(object) else {
+      return XCTFail("live object information refused")
+    }
+    XCTAssertEqual(initial.kind, .anonymous)
+    XCTAssertEqual(initial.pages, 2)
+    XCTAssertEqual(initial.cachePolicy, .writeBack)
+    XCTAssertFalse(initial.sealed)
+    XCTAssertFalse(initial.volatile)
+    XCTAssertEqual(initial.physicalBase, 0)
+
+    XCTAssertEqual(resize(host, object, size: Host.pageSize * 3), true)
+    guard let grown = host.memory.pointee.objectInfo(object) else {
+      return XCTFail("resized object information refused")
+    }
+    XCTAssertEqual(grown.pages, 3)
+    XCTAssertEqual(grown.kind, initial.kind)
+    XCTAssertEqual(grown.cachePolicy, initial.cachePolicy)
+
+    // Seal refuses backing that does not exist, so every page is resident
+    // before the seal edge is exercised.
+    for page: UInt64 in 0..<3 {
+      XCTAssertEqual(write(host, object, offset: Int(page * Host.pageSize), bytes: [0x5a]), true)
+    }
+    XCTAssertEqual(seal(host, object), true)
+    XCTAssertEqual(host.memory.pointee.objectInfo(object)?.sealed, true)
+
+    XCTAssertEqual(destroy(host, object), true)
+    XCTAssertNil(host.memory.pointee.objectInfo(object), "a stale handle still answered")
+  }
+
+  /// The volatile bit of the snapshot is the object's present reclamation
+  /// class exactly: discardable creation enters it volatile, locking takes
+  /// the object out, and unlocking returns it.
+  func testObjectInfoTracksThePurgeableLifecycleExactly() {
+    let host = Host()
+    guard
+      let object = KernelMemorySpace<HostLock>.createObject(
+        UnsafePointer(host.memory), kind: .anonymous, pages: 1, discardable: true) ?? nil
+    else { return XCTFail("discardable object creation refused") }
+    XCTAssertEqual(host.memory.pointee.objectInfo(object)?.volatile, true)
+
+    guard let locked = lockObject(host, object) else {
+      return XCTFail("lock refused a nonvolatile answer")
+    }
+    XCTAssertEqual(locked, true)
+    XCTAssertEqual(host.memory.pointee.objectInfo(object)?.volatile, false)
+
+    XCTAssertEqual(unlockObject(host, object), true)
+    XCTAssertEqual(host.memory.pointee.objectInfo(object)?.volatile, true)
+    XCTAssertEqual(destroy(host, object), true)
+  }
+
+  /// A physical object's snapshot names the exact physical base the
+  /// composition described at creation, so device ownership never has to
+  /// reach beside the memory owner for the geometry it was created with.
+  func testObjectInfoAnswersPhysicalGeometryExactly() {
+    let host = Host(deviceFrames: 1)
+    guard
+      let object = KernelMemorySpace<HostLock>.createObject(
+        UnsafePointer(host.memory), kind: .physical, pages: 1,
+        physicalBase: 31 * Host.pageSize, physicalUse: .mmioRange) ?? nil
+    else { return XCTFail("physical object creation refused") }
+    guard let info = host.memory.pointee.objectInfo(object) else {
+      return XCTFail("physical object information refused")
+    }
+    XCTAssertEqual(info.kind, .physical)
+    XCTAssertEqual(info.pages, 1)
+    XCTAssertEqual(info.physicalBase, 31 * Host.pageSize)
+    XCTAssertEqual(destroy(host, object), true)
+  }
+
   /// Compression is not a second memory interface for composition code:
   /// after reclamation moves the page into compressed backing, the same
   /// lifecycle read restores it and returns exactly the bytes written.

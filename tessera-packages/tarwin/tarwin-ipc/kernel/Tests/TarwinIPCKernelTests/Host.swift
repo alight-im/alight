@@ -28,6 +28,9 @@ final class Host: @unchecked Sendable {
   let koids: UnsafeMutablePointer<KoidSource>
   let channels: UnsafeMutablePointer<KernelChannelSpace>
   let tasks: UnsafeMutablePointer<KernelTaskSpace>
+  /// The pinned process-state slab handed to `tasks`, kept for composition
+  /// tests that need the same constant-time process-slot geometry.
+  let processStates: UnsafeMutableBufferPointer<ProcessCallState>
   let ports: UnsafeMutablePointer<KernelPortSpace>
   let observers: UnsafeMutablePointer<KernelObserverSpace>
   let timers: UnsafeMutablePointer<KernelTimerSpace>
@@ -120,6 +123,8 @@ final class Host: @unchecked Sendable {
     observers = .allocate(capacity: 1)
     timers = .allocate(capacity: 1)
     polling = pollCPUs == 0 ? nil : .allocate(capacity: 1)
+    processStates = UnsafeMutableBufferPointer<ProcessCallState>.allocate(capacity: processes * 2)
+    storage.append(UnsafeMutableRawPointer(processStates.baseAddress!))
     func queue() -> UnsafePointer<AddressQueue> {
       let buckets = slab(AddressBucket.self, 64)
       for index in buckets.indices { buckets.initializeElement(at: index, to: AddressBucket()) }
@@ -149,7 +154,7 @@ final class Host: @unchecked Sendable {
         jobSlots: slab(JobSlot.self, jobs * 2), jobHeaders: slab(ObjectHeader.self, jobs * 2),
         jobOfNode: slab(Int.self, jobs), processSlots: slab(ProcessSlot.self, processes * 2),
         processHeaders: slab(ObjectHeader.self, processes * 2),
-        processStates: slab(ProcessCallState.self, processes * 2),
+        processStates: processStates,
         processOfMember: slab(Int.self, processes))!)
     space.pointee.bind(tasks: tasks)
     var buckets = 1

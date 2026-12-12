@@ -42,10 +42,10 @@ public struct LifecycleCalls<
   private var crashReporter: CrashReporterCalls<TaskContext>
   private var threadCreation: LifecycleThreadCreationCalls<TaskContext>
   private var threadManagement: LifecycleThreadManagementCalls<TaskContext>
-  private var threadControl: ThreadControlCalls<LifecycleThreadControlContext<TaskContext>>
+  private var threadControl: LifecycleThreadControlCalls<TaskContext>
   private var threadSpawn: LifecycleThreadSpawnCalls<TaskContext>
   private var debug: DebugCalls<TaskContext>
-  private var exceptionControl: ExceptionControlCalls<TaskContext>
+  private var exceptionControl: LifecycleExceptionControlCalls<TaskContext>
 
   /// Compose the lifecycle surface. `processDefaultStackSize` is the
   /// system-information owner's nonzero default thread-stack size; zero means
@@ -78,12 +78,11 @@ public struct LifecycleCalls<
     crashReporter = CrashReporterCalls(context: task)
     threadCreation = LifecycleThreadCreationCalls(context: task)
     threadManagement = LifecycleThreadManagementCalls(context: task)
-    threadControl = ThreadControlCalls(
-      context: LifecycleThreadControlContext(base: task))
+    threadControl = LifecycleThreadControlCalls(context: task)
     threadSpawn = LifecycleThreadSpawnCalls(
       context: task, isa: threadSpawnISA, defaultStackSize: processDefaultStackSize)
     debug = DebugCalls(context: task)
-    exceptionControl = ExceptionControlCalls(context: task)
+    exceptionControl = LifecycleExceptionControlCalls(context: task)
   }
 
   private func owner(of number: UInt64) -> UInt8 {

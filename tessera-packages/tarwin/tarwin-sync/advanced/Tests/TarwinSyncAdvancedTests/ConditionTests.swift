@@ -1165,6 +1165,7 @@ final class ConditionTests: XCTestCase {
     var machine = ConditionMachine()
     var maskSerial = 0
     var predicateSamples = 0
+    var scopedEvents: [String] = []
 
     let result = fixture.condition.withMutexBlockingUntilInterrupts(
       mutex: fixture.mutex,
@@ -1175,17 +1176,17 @@ final class ConditionTests: XCTestCase {
       machine: &machine,
       mask: {
         maskSerial += 1
-        machine.events.append("mask\(maskSerial)")
+        scopedEvents.append("mask\(maskSerial)")
         return UInt64(maskSerial)
       },
-      restore: { token in machine.events.append("restore\(token)") },
+      restore: { token in scopedEvents.append("restore\(token)") },
       until: {
         predicateSamples += 1
-        machine.events.append("predicate")
+        scopedEvents.append("predicate")
         return true
       },
       { () -> Int in
-        machine.events.append("body")
+        scopedEvents.append("body")
         XCTAssertEqual(fixture.mutex.currentOwner(), 1)
         return 5
       })
@@ -1199,7 +1200,7 @@ final class ConditionTests: XCTestCase {
     }
     XCTAssertEqual(predicateSamples, 1)
     XCTAssertEqual(
-      machine.events,
+      scopedEvents,
       ["mask1", "restore1", "predicate", "body", "mask2", "restore2"])
     XCTAssertEqual(fixture.mutex.currentOwner(), 0)
   }

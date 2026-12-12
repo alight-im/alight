@@ -46,35 +46,44 @@ public struct LifecycleThreadManagementCalls<C: ThreadManagementContext>: CallPr
     }
   }
 
-  // Invariant: `words` holds exactly this call's argument count, checked
-  // before any word is read, so every index is inside it. Scalar realtime
-  // input never leaves the kernel argument window before the canonical
-  // contract validates it.
+  // Invariant: `words` is the dispatcher's checked argument buffer. The
+  // canonical scalar contract proves exact width and field order before any
+  // word becomes thread evidence, so malformed input cannot consume object
+  // authority merely to discover scalar geometry.
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
-    let operation: ThreadOperation
+    let scalar: ThreadManagementScalarOperation
     switch number {
     case TarwinCall.threadSetQos:
-      guard words.count == 2, let qos = unsafe UInt32(exactly: words[1]), qos <= 5 else {
-        return Self.error(1)
-      }
-      operation = .setQos(qos)
-    case TarwinCall.threadSetRealtime:
-      guard words.count == 4 else { return Self.error(1) }
-      let period = unsafe words[1]
-      let computation = unsafe words[2]
-      let constraint = unsafe words[3]
-      guard case .valid(let policy) = ThreadRealtimeContract.assess(
-        period: period, computation: computation, constraint: constraint)
+      guard case .valid(let operation) = unsafe ThreadManagementScalarContract.assessSetQos(words: words)
       else { return Self.error(1) }
-      operation = .setRealtime(
-        period: policy.period, computation: policy.computation, constraint: policy.constraint)
+      scalar = operation
+    case TarwinCall.threadSetRealtime:
+      guard case .valid(let operation) = unsafe ThreadManagementScalarContract.assessSetRealtime(words: words)
+      else { return Self.error(1) }
+      scalar = operation
     case TarwinCall.threadKill:
-      guard words.count == 1 else { return Self.error(1) }
-      operation = .kill
+      guard case .valid(let operation) = unsafe ThreadManagementScalarContract.assessKill(words: words)
+      else { return Self.error(1) }
+      scalar = operation
     default:
       return Self.error(10)
     }
+
+    let thread: UInt64
+    let operation: ThreadOperation
+    switch scalar {
+    case .setQos(let handle, let qos):
+      thread = handle
+      operation = .setQos(qos)
+    case .setRealtime(let handle, let policy):
+      thread = handle
+      operation = .setRealtime(
+        period: policy.period, computation: policy.computation, constraint: policy.constraint)
+    case .kill(let handle):
+      thread = handle
+      operation = .kill
+    }
     return unsafe Self.map(
-      context.applyThread(named: words[0], need: TarwinRights.manage, operation: operation))
+      context.applyThread(named: thread, need: TarwinRights.manage, operation: operation))
   }
 }

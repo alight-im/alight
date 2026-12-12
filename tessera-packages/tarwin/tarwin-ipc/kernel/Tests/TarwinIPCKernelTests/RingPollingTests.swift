@@ -325,6 +325,7 @@ private struct HostRingPollComposition: KernelRingPollComposition {
   let host: Host
   var routing: KernelCallRouting? = nil
   var bufferAccounts: [UInt64: UInt64] = [:]
+  var accountTable: KernelRingPollAccountTable? = nil
   var channels: UnsafePointer<KernelChannelSpace> { UnsafePointer(host.channels) }
 
   func transfers(for calls: KernelCallContext<Host.Machine>) -> ChannelWriteNoPageTransfers {
@@ -338,7 +339,8 @@ private struct HostRingPollComposition: KernelRingPollComposition {
   }
 
   func bufferAccount(for process: UnsafeMutablePointer<ProcessCallState>) -> UInt64 {
-    bufferAccounts[process.pointee.koid] ?? 0
+    if let accountTable { return accountTable.bufferAccount(for: process) }
+    return bufferAccounts[process.pointee.koid] ?? 0
   }
 }
 
@@ -381,7 +383,8 @@ private func snapshotChannelPoller(_ host: Host) -> KernelRingChannelPoller<Snap
 }
 
 private func channelPoller(
-  _ host: Host, routing: KernelCallRouting? = nil, bufferAccounts: [UInt64: UInt64] = [:]
+  _ host: Host, routing: KernelCallRouting? = nil, bufferAccounts: [UInt64: UInt64] = [:],
+  accountTable: KernelRingPollAccountTable? = nil
 ) -> KernelRingChannelPoller<PollChannels> {
   KernelRingChannelPoller(
     polling: UnsafePointer(host.polling!), cpu: 0,
@@ -390,7 +393,8 @@ private func channelPoller(
       objectWait: false),
     channels: PollChannels(
       composition: HostRingPollComposition(
-        host: host, routing: routing, bufferAccounts: bufferAccounts)))
+        host: host, routing: routing, bufferAccounts: bufferAccounts,
+        accountTable: accountTable)))
 }
 
 private func grant(_ host: Host, _ process: UnsafeMutablePointer<ProcessCallState>) -> Bool {
@@ -450,11 +454,24 @@ final class KernelRingChannelPollingTests: XCTestCase {
   func testPolledChannelBytesAreChargedToTheService() {
     let host = Host(channels: 2, messages: 4, portCapacity: 16, pollCPUs: 1)
     let process = host.process(handles: 16)
-    let account = host.channels.pointee.accounts!.open(0)!
+    let stampStorage = UnsafeMutableBufferPointer<Atomic<UInt64>>.allocate(
+      capacity: host.processStates.count)
+    defer {
+      stampStorage.baseAddress?.deinitialize(count: stampStorage.count)
+      stampStorage.deallocate()
+    }
+    guard
+      let accountTable = KernelRingPollAccountTable(
+        processStates: host.processStates, stamps: stampStorage),
+      let account = accountTable.openAccount(for: process, in: host.channels.pointee.accounts!)
+    else {
+      XCTFail("the process-slot account table did not open the service account")
+      return
+    }
     let user = ChannelRingUser(host, process)
     let (a, b) = user.kernel.createPair()
     XCTAssertTrue(grant(host, process))
-    var cpu = channelPoller(host, bufferAccounts: [process.pointee.koid: account])
+    var cpu = channelPoller(host, accountTable: accountTable)
 
     user.store([1, 2, 3, 4, 5])
     user.write(key: 1, a, count: 5)
@@ -467,6 +484,8 @@ final class KernelRingChannelPollingTests: XCTestCase {
     XCTAssertEqual(user.completions().map(\.error), [0])
     XCTAssertEqual(user.load(5, at: 1600), [1, 2, 3, 4, 5])
     XCTAssertEqual(host.channels.pointee.accounts!.bytes(account), 0)
+    XCTAssertTrue(accountTable.closeAccount(for: process, in: host.channels.pointee.accounts!))
+    XCTAssertEqual(accountTable.bufferAccount(for: process), 0)
   }
 
   /// A copy-on-write write of a polled service uses the transfer owner the

@@ -423,7 +423,9 @@ public protocol KernelRingPollComposition {
   /// service never enters the kernel, so nothing else can supply the stamp
   /// an ordinary thread's `KernelChannelContext` carries; returning zero for
   /// a user process makes its queued ring writes footprint-free and is a
-  /// composition error, not a neutral default.
+  /// composition error, not a neutral default. Kernels whose process-state
+  /// slots and buffer-account slots are the same use
+  /// `KernelRingPollAccountTable` for this lookup.
   func bufferAccount(for process: UnsafeMutablePointer<ProcessCallState>) -> UInt64
 }
 

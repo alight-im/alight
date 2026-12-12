@@ -36,12 +36,12 @@ extension ThreadControlBoundaryContext: ThreadControlContext {
 
 private func makeControlCalls(
   _ base: ThreadControlBoundaryContext
-) -> ThreadControlCalls<LifecycleThreadControlContext<ThreadControlBoundaryContext>> {
-  ThreadControlCalls(context: LifecycleThreadControlContext(base: base))
+) -> LifecycleThreadControlCalls<ThreadControlBoundaryContext> {
+  LifecycleThreadControlCalls(context: base)
 }
 
 private func invokeControl(
-  _ calls: inout ThreadControlCalls<LifecycleThreadControlContext<ThreadControlBoundaryContext>>,
+  _ calls: inout LifecycleThreadControlCalls<ThreadControlBoundaryContext>,
   _ number: UInt64,
   _ input: [UInt64]
 ) -> CallResult {
@@ -50,7 +50,7 @@ private func invokeControl(
   }
 }
 
-final class LifecycleThreadControlContextTests: XCTestCase {
+final class LifecycleThreadControlCallsTests: XCTestCase {
   func testZeroReplacementThreadPointerIsMalformedBeforeDelegation() {
     let base = ThreadControlBoundaryContext()
     var calls = makeControlCalls(base)
