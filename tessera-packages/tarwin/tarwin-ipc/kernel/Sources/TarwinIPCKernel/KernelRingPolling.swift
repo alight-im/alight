@@ -334,7 +334,7 @@ public struct KernelRingPoller<M: PortCallMachine>: RingPollMachine {
 /// on the polling thread.
 public protocol RingPollChannels {
   associatedtype M: PortCallMachine
-  associatedtype Space: ChannelNamespace
+  associatedtype Space: ChannelCallNamespace
   associatedtype Memory: ChannelUserInput & ChannelUserOutput
   associatedtype Lifecycle: HandleRetirement
   associatedtype Transfers: ChannelPageTransfers

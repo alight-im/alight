@@ -879,6 +879,29 @@ final class AsyncCallTests: XCTestCase {
     XCTAssertNotEqual(user.ring.kernel.take(b).status, 0)
   }
 
+  /// End capacity is measured only after deadline and duplicate evidence.
+  /// A full end therefore still reports an already-passed deadline as the
+  /// call's Timeout completion, and still rejects a duplicate as malformed
+  /// submission rather than as lack of room.
+  func testDeadlineAndDuplicateEvidencePrecedeEndCapacity() {
+    let kernel = CallHost(channels: 2, callsPerEnd: 1)
+    kernel.host.manualClock.store(1000, ordering: .relaxed)
+    let user = CallUser(kernel, kernel.host.process(handles: 16))
+    let (a, b) = user.ring.kernel.createPair()
+    let port = user.createPort()
+    XCTAssertEqual(user.call(a, transaction: 6, port: port, key: 1), 0)
+    XCTAssertEqual(user.call(a, transaction: 6, port: port, key: 2), status(1))
+    XCTAssertEqual(user.call(a, transaction: 7, port: port, key: 3, deadline: 500), 0)
+    XCTAssertEqual(user.call(a, transaction: 6, port: port, key: 4, deadline: 500), 0)
+
+    let done = user.wait(port).done
+    XCTAssertEqual(done.map(\.key), [3, 4])
+    XCTAssertEqual(done.map(\.error), [25, 25])
+    XCTAssertEqual(kernel.space.pointee.boundCount, 1)
+    XCTAssertEqual(user.ring.kernel.take(b).bytes.count, 24)
+    XCTAssertNotEqual(user.ring.kernel.take(b).status, 0)
+  }
+
   /// §16.5: `Port.cancel` ends a call as Cancelled, and the reply to a
   /// cancelled call is discarded, whether it came before or after.
   func testACancelledCallIsCancelledOnceAndItsReplyDiscarded() {

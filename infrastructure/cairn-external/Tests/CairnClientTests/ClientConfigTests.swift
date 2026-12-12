@@ -51,6 +51,29 @@ private func tempHome(_ name: String) -> URL {
 }
 
 #if canImport(Darwin) || canImport(Glibc)
+  /// Concurrent logins and credential rotations are serialized by the side
+  /// lock, while atomic replacement protects readers. Whatever writer wins
+  /// last, the file left behind is one complete config — never a torn or
+  /// interleaved JSON document.
+  @Test func testConcurrentConfigWritersLeaveOneCompleteConfig() async throws {
+    let home = tempHome("config-race")
+    try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+    try await withThrowingTaskGroup(of: Void.self) { group in
+      for index in 0..<16 {
+        group.addTask {
+          try ClientConfig(server: "http://server-\(index)", token: "token-\(index)")
+            .save(homeDirectory: home)
+        }
+      }
+      for try await _ in group {}
+    }
+    let data = try Data(contentsOf: home.appendingPathComponent("config.json"))
+    let written = try JSONDecoder().decode(ClientConfig.self, from: data)
+    #expect(written.server.replacingOccurrences(of: "http://server-", with: "")
+      == written.token.replacingOccurrences(of: "token-", with: ""))
+    try FileManager.default.removeItem(at: home)
+  }
+
   @Test func testConfigLockExcludesAnotherWriter() throws {
     let home = tempHome("config-lock")
     let first = try ConfigFileLock.acquire(homeDirectory: home, blocking: true)
@@ -107,18 +130,29 @@ private func tempHome(_ name: String) -> URL {
 
 @Test func testDaemonInfoRoundTrips() throws {
   let home = tempHome("daemon")
-  let info = DaemonInfo(port: 8788, secret: "shh", pid: 1234)
+  let info = DaemonInfo(port: 8788, secret: "shh", pid: 1234, binary: "/daemon/cairnd")
   try info.save(homeDirectory: home)
   let loaded = try #require(DaemonInfo.load(homeDirectory: home))
   #expect(loaded.port == 8788)
   #expect(loaded.secret == "shh")
   #expect(loaded.pid == 1234)
+  #expect(loaded.binary == "/daemon/cairnd")
   #expect(DaemonInfo.path(homeDirectory: home).lastPathComponent == "daemon.json")
   // The secret file is private, like `write_private` wrote it.
   let attributes = try FileManager.default.attributesOfItem(
     atPath: DaemonInfo.path(homeDirectory: home).path)
   let mode = try #require(attributes[.posixPermissions] as? Int)
   #expect(mode & 0o077 == 0)
+  try FileManager.default.removeItem(at: home)
+}
+
+@Test func testDaemonInfoBeforeBinaryStillLoads() throws {
+  let home = tempHome("daemon-old")
+  try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+  try Data("{\"port\":8788,\"secret\":\"shh\",\"pid\":1234}".utf8)
+    .write(to: DaemonInfo.path(homeDirectory: home))
+  let loaded = try #require(DaemonInfo.load(homeDirectory: home))
+  #expect(loaded.binary == nil)
   try FileManager.default.removeItem(at: home)
 }
 

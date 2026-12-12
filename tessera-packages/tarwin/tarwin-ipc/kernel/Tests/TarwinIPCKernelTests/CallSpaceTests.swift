@@ -138,6 +138,28 @@ final class CallSpaceTests: XCTestCase {
     XCTAssertEqual(h.calls.boundCount, 2)
   }
 
+  /// Pool storage is measured before validation when a new end needs a
+  /// table, but an end's own call bound is measured only after deadline and
+  /// duplicate evidence. Validation never consumes either capacity.
+  func testValidationPrecedesEndCapacityButNotPoolStorage() {
+    let h = CallSpaceHarness(channels: 4, tables: 2, callsPerEnd: 1, operations: 8)
+    XCTAssertNotNil(h.open(0, 7))
+    XCTAssertEqual(h.begin(0, 7), .invalid, "a duplicate is invalid even when the end is full")
+    XCTAssertEqual(
+      h.begin(0, 8, deadline: 10, now: 10), .expired,
+      "an expired deadline is reported even when the end is full")
+    XCTAssertEqual(
+      h.begin(0, 7, deadline: 10, now: 10), .expired,
+      "deadline evidence precedes duplicate evidence")
+    XCTAssertEqual(h.calls.count(end: 0), 1)
+    XCTAssertNotNil(h.open(1, 9))
+    XCTAssertEqual(h.calls.boundCount, 2)
+    XCTAssertEqual(
+      h.begin(2, 10, deadline: 10, now: 10), .noSpace,
+      "pool storage is measured before validation for a newly bound end")
+    XCTAssertEqual(h.calls.count(end: 2), 0)
+  }
+
   func testAReservationThePortHasNoRoomForIsGivenUp() {
     let h = CallSpaceHarness(channels: 2, tables: 1, callsPerEnd: 2, operations: 4)
     guard case .reserved(let reservation) = h.begin(1, 9, deadline: 50) else {

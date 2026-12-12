@@ -846,6 +846,7 @@ public actor ClientApi {
     var missing = Set<String>()
     var offset = 0
     while offset < files.count {
+      try Task.checkCancellation()
       let slice = files[offset..<min(offset + 2000, files.count)]
       let answer = try await post(
         "/blobs/missing",
@@ -858,6 +859,7 @@ public actor ClientApi {
     var chunks: [[(blobId: String, path: URL)]] = []
     var chunkSize: UInt64 = 0
     for file in files where missing.remove(file.blobId) != nil {
+      try Task.checkCancellation()
       let length: UInt64
       do {
         length = UInt64(
@@ -896,6 +898,7 @@ public actor ClientApi {
   private func uploadChunk(_ files: [(blobId: String, path: URL)]) async throws {
     var raw = Data()
     for file in files {
+      try Task.checkCancellation()
       let bytes = try Data(contentsOf: file.path)
       var head = UInt64(bytes.count).littleEndian
       raw.append(Data(bytes: &head, count: 8))
@@ -909,6 +912,7 @@ public actor ClientApi {
     }
     var lastError: Error? = nil
     for attempt in 0..<3 {
+      try Task.checkCancellation()
       if attempt > 0 {
         try await Task.sleep(for: .milliseconds(500 << attempt))
       }
@@ -919,6 +923,7 @@ public actor ClientApi {
             try self.postBody(root, "/vcs/blobs/chunk", body: body)
           })
       } catch {
+        if error is CancellationError { throw error }
         lastError = error
         continue
       }

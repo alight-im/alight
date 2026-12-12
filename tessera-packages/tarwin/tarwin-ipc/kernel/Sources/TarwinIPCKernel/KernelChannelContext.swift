@@ -200,15 +200,14 @@ extension KernelChannelContext: ChannelCreateContext {
   }
 }
 
-extension KernelChannelContext: ChannelNamespace {
-  /// Resolve `name` to one of the space's channels and run `body` on its
-  /// pair, holding the caller's table lock and then the pair's lock. The
-  /// providers check the end's rights themselves, under both.
+extension KernelChannelContext: ChannelCallNamespace {
   // Invariant: `channels`, the object space and the process state are the
   // pinned storage the initializers were promised. The header comes from a
   // name the locked table holds, so it stays referenced for the whole use.
-  public mutating func withPair(
+  @inline(__always)
+  private mutating func withPairInKernelOrder(
     named name: UInt64,
+    authorizePort: (inout HandleTable) -> UInt32,
     _ body: (inout ChannelPair, inout HandleTable, (UnsafePointer<ObjectHeader>) -> Void) ->
       CallResult
   ) -> CallResult {
@@ -221,6 +220,8 @@ extension KernelChannelContext: ChannelNamespace {
     var kept: KernelRetirement<M>? = nil
     let result = calls.withWriter { table, lifecycle -> CallResult in
       kept = lifecycle
+      let portStatus = authorizePort(&table)
+      guard portStatus == 0 else { return failure(portStatus) }
       let header: UnsafePointer<ObjectHeader>
       switch table.reader.pinWithinEpoch(name, kind: TarwinKind.channel, need: 0) {
       case .invalidHandle: return failure(2)
@@ -246,6 +247,32 @@ extension KernelChannelContext: ChannelNamespace {
     self.transfers = transfers
     if var lifecycle = kept { _ = settle(&lifecycle) }
     return result
+  }
+
+  /// Resolve `name` to one of the space's channels and run `body` on its
+  /// pair, holding the caller's table lock and then the pair's lock. The
+  /// providers check the end's rights themselves, under both.
+  // Invariant: as `withPairInKernelOrder`.
+  public mutating func withPair(
+    named name: UInt64,
+    _ body: (inout ChannelPair, inout HandleTable, (UnsafePointer<ObjectHeader>) -> Void) ->
+      CallResult
+  ) -> CallResult {
+    withPairInKernelOrder(named: name, authorizePort: { _ in 0 }, body)
+  }
+
+  /// The asynchronous-call resolution order: the completion port's final
+  /// handle evidence is consumed under the caller's table lock before the
+  /// channel's final resolution, after which `body` runs under both the
+  /// table and pair locks exactly as `withPair` runs it.
+  // Invariant: as `withPairInKernelOrder`.
+  public mutating func withPairForCall(
+    named name: UInt64,
+    authorizePort: (inout HandleTable) -> UInt32,
+    _ body: (inout ChannelPair, inout HandleTable, (UnsafePointer<ObjectHeader>) -> Void) ->
+      CallResult
+  ) -> CallResult {
+    withPairInKernelOrder(named: name, authorizePort: authorizePort, body)
   }
 }
 

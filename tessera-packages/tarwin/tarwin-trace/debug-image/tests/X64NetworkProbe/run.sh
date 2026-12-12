@@ -4,8 +4,10 @@
 # and production debugger byte pump carry a real remote-protocol session
 # against the host debugger through QEMU's user networking. The host
 # resolves the endpoint by ARP, completes the TCP handshake, reads and
-# writes exact registers and memory both ways, is refused exactly out of
-# range and detaches.
+# writes exact registers and memory both ways in hexadecimal and
+# binary form, requires exact memory-search, memory-checksum and
+# breakpoint-mutation evidence, is refused exactly out of range and
+# detaches.
 #
 # X64_QEMU names the emulator to use; EMBEDDED_SWIFTC names the swift.org
 # toolchain compiler when the `swiftc` on PATH cannot build freestanding

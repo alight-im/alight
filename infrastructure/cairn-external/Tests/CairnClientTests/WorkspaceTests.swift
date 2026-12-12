@@ -66,6 +66,83 @@ func testALimitedPushKeepsTheLatestRevisionsOtherOperations() {
 }
 
 @Test
+func testOnlyAConnectionThatNeverOpenedProvesAWriteWasNotSent() {
+  #expect(requestProvenNeverSent(URLError(.cannotConnectToHost)))
+  #expect(!requestProvenNeverSent(URLError(.networkConnectionLost)))
+  #expect(!requestProvenNeverSent(URLError(.timedOut)))
+}
+
+@Test
+func testAPushedRevisionIsRecognisedByItsWholeIdentity() {
+  let ops: [JSONValue] = [
+    .object([
+      "op": .string("put"), "path": .string("a.txt"), "blob": .string("b1"),
+      "executable": .bool(false),
+    ]),
+    .object(["op": .string("delete"), "path": .string("gone.txt")]),
+  ]
+  let revision: JSONValue = .object([
+    "number": .number(3),
+    "base": .number(12),
+    "kind": .string("push"),
+    "ops": .array(ops),
+  ])
+  #expect(
+    revisionMatches(revision, base: 12, ops: ops, resolution: false, parentRevision: nil))
+}
+
+@Test
+func testASimilarRevisionIsNotTheLostPush() {
+  let ops: [JSONValue] = [
+    .object([
+      "op": .string("put"), "path": .string("a.txt"), "blob": .string("b1"),
+      "executable": .bool(false),
+    ])
+  ]
+  func revision(
+    base: Double = 12, kind: String = "push", parent: JSONValue = .null,
+    operations: [JSONValue]? = nil
+  ) -> JSONValue {
+    .object([
+      "number": .number(3), "base": .number(base), "kind": .string(kind),
+      "parentRevision": parent, "ops": .array(operations ?? ops),
+    ])
+  }
+  let wrongOps: [JSONValue] = [
+    .object([
+      "op": .string("put"), "path": .string("a.txt"), "blob": .string("other"),
+      "executable": .bool(false),
+    ])
+  ]
+  let mismatches = [
+    revision(base: 13),
+    revision(kind: "rebase"),
+    revision(parent: .number(2)),
+    revision(operations: wrongOps),
+  ]
+  #expect(
+    mismatches.allSatisfy {
+      !revisionMatches($0, base: 12, ops: ops, resolution: false, parentRevision: nil)
+    })
+}
+
+@Test
+func testAResolutionRevisionMatchesItsKindAndParentTip() {
+  let ops: [JSONValue] = [
+    .object(["op": .string("delete"), "path": .string("conflicted.txt")])
+  ]
+  let revision: JSONValue = .object([
+    "number": .number(4),
+    "base": .number(12),
+    "kind": .string("resolution"),
+    "parentRevision": .number(8),
+    "ops": .array(ops),
+  ])
+  #expect(
+    revisionMatches(revision, base: 12, ops: ops, resolution: true, parentRevision: 8))
+}
+
+@Test
 func testOnlyFoldersThatLostAFileAreCheckedAfterASync() {
   let populated: Set<String> = ["", "a", "a/b", "a/b/c", "keep", "other"]
   let changes: JSONValue = .object([
@@ -102,10 +179,39 @@ func testBuildOutputFoldersAreRecognised() throws {
 }
 
 @Test
-func testCombinedDiffHasAColumnPerSideAndNoMarkers() {
+func testAPathologicalLineDiffStillTransformsOldIntoNew() throws {
+  let oldLines = (0..<4_000).map { "old-\($0)\n" }
+  let newLines = (0..<4_000).map { "new-\($0)\n" }
+  let operations = try diffLines(from: oldLines, to: newLines)
+  var transformed: [String] = []
+  var oldAt = 0
+  var newAt = 0
+  for operation in operations {
+    switch operation {
+    case .context(let index):
+      #expect(index == oldAt)
+      transformed.append(oldLines[index])
+      oldAt += 1
+      newAt += 1
+    case .delete(let index):
+      #expect(index == oldAt)
+      oldAt += 1
+    case .insert(let index):
+      #expect(index == newAt)
+      transformed.append(newLines[index])
+      newAt += 1
+    }
+  }
+  #expect(oldAt == oldLines.count)
+  #expect(newAt == newLines.count)
+  #expect(transformed == newLines)
+}
+
+@Test
+func testCombinedDiffHasAColumnPerSideAndNoMarkers() throws {
   let ours = "one\ntwo\nthree\n"
   let theirs = "one\n2\nthree\n"
-  let text = combinedDiff(path: "f.txt", ours: ours, theirs: theirs, result: ours)
+  let text = try combinedDiff(path: "f.txt", ours: ours, theirs: theirs, result: ours)
   // The working file is ours, so the first column is blank; theirs lacks
   // "two" and has "2".
   #expect(
@@ -118,8 +224,8 @@ func testCombinedDiffHasAColumnPerSideAndNoMarkers() {
 }
 
 @Test
-func testCombinedDiffOfIdenticalSidesIsOnlyTheHeader() {
-  #expect(combinedDiff(path: "f", ours: "x\n", theirs: "x\n", result: "x\n") == "diff --cc f\n")
+func testCombinedDiffOfIdenticalSidesIsOnlyTheHeader() throws {
+  #expect(try combinedDiff(path: "f", ours: "x\n", theirs: "x\n", result: "x\n") == "diff --cc f\n")
 }
 
 @Test
@@ -217,6 +323,16 @@ private actor StatusWorkspaceApi: WorkspaceApi {
   var changesetRequests: [UInt64] = []
   /// What `/changesets/<id>` answers: parent and state by id.
   var changesets: [UInt64: (parent: UInt64?, state: String)] = [:]
+  /// The revisions each request answers with, as the server stores them.
+  var revisions: [UInt64: [JSONValue]] = [:]
+  /// The summaries the open-request list answers, by id.
+  var changesetSummaries: [UInt64: JSONValue] = [:]
+  /// Whether the next revision POST applies its revision and then loses the
+  /// answer, as a dropped connection does after the server commits.
+  var dropNextRevisionAnswer = false
+  /// Whether reading the request back first reveals another writer's newer
+  /// revision, as happens between a lost answer and reconciliation.
+  var shouldAddConcurrentRevisionOnNextRead = false
 
   init(files: [String: Data], executable: [String: Bool] = [:]) {
     blobs = Dictionary(
@@ -234,6 +350,12 @@ private actor StatusWorkspaceApi: WorkspaceApi {
     let at = query?.first(where: { $0.name == "at" })?.value
     let sequence = at.flatMap(UInt64.init) ?? mainSequence
     let snapshot = historicalItems[sequence] ?? items
+    if path.contains("/changesets?") {
+      return .object([
+        "items": .array(changesetSummaries.keys.sorted(by: >).compactMap { changesetSummaries[$0] }),
+        "next": .null,
+      ])
+    }
     if path.contains("/changesets/"),
       let idText = path.components(separatedBy: "/changesets/").last?.split(separator: "/").first,
       let id = UInt64(idText)
@@ -243,12 +365,32 @@ private actor StatusWorkspaceApi: WorkspaceApi {
       }
       changesetRequests.append(id)
       let entry = changesets[id] ?? (parent: nil, state: "open")
+      if shouldAddConcurrentRevisionOnNextRead,
+        // The push's first read happens before its POST. The concurrent
+        // writer belongs between that POST and reconciliation, so it appears
+        // only once the lost revision itself is present.
+        !(revisions[id]?.isEmpty ?? true)
+      {
+        shouldAddConcurrentRevisionOnNextRead = false
+        let number = UInt64((revisions[id]?.count ?? 0) + 1)
+        revisions[id, default: []].append(.object([
+          "number": .number(Double(number)),
+          "base": .number(99),
+          "kind": .string("push"),
+          "parentRevision": .null,
+          "ops": .array([]),
+        ]))
+      }
+      var fields: [String: JSONValue] = [:]
+      if let summaryValue = changesetSummaries[id], case .object(let summary) = summaryValue {
+        fields = summary
+      }
+      fields["id"] = .number(Double(id))
+      fields["parent"] = entry.parent.map { .number(Double($0)) } ?? .null
+      fields["state"] = .string(entry.state)
       return .object([
-        "changeset": .object([
-          "id": .number(Double(id)),
-          "parent": entry.parent.map { .number(Double($0)) } ?? .null,
-          "state": .string(entry.state),
-        ])
+        "changeset": .object(fields),
+        "revisions": .array(revisions[id] ?? []),
       ])
     }
     if path.contains("/files") {
@@ -309,6 +451,62 @@ private actor StatusWorkspaceApi: WorkspaceApi {
   var posts: [(path: String, body: JSONValue)] = []
   func post(_ path: String, body: JSONValue) async throws -> JSONValue {
     posts.append((path, body))
+    if path.contains("/revisions"),
+      let idText = path.components(separatedBy: "/changesets/").last?.split(separator: "/").first,
+      let id = UInt64(idText)
+    {
+      let number = UInt64((revisions[id]?.count ?? 0) + 1)
+      let revision: JSONValue = .object([
+        "number": .number(Double(number)),
+        "base": body["base"] ?? .null,
+        "kind": .string(body["resolution"]?.boolean == true ? "resolution" : "push"),
+        "parentRevision": body["parentRevision"] ?? .null,
+        "ops": body["ops"] ?? .array([]),
+      ])
+      revisions[id, default: []].append(revision)
+      if dropNextRevisionAnswer {
+        dropNextRevisionAnswer = false
+        throw URLError(.networkConnectionLost)
+      }
+      return .object([
+        "changeset": .object(["id": .number(Double(id))]),
+        "revision": .object(["number": .number(Double(number))]),
+      ])
+    }
+    if path.hasSuffix("/changesets") {
+      if dropNextRevisionAnswer {
+        dropNextRevisionAnswer = false
+        let id = UInt64((changesetSummaries.keys.max() ?? 41) + 1)
+        let revision: JSONValue = .object([
+          "number": .number(1),
+          "base": body["base"] ?? .null,
+          "kind": .string("push"),
+          "parentRevision": body["parentRevision"] ?? .null,
+          "ops": body["ops"] ?? .array([]),
+        ])
+        revisions[id] = [revision]
+        changesetSummaries[id] = .object([
+          "id": .number(Double(id)),
+          "title": body["title"] ?? .null,
+          "description": body["description"] ?? .null,
+          "parent": body["parent"] ?? .null,
+          "state": .string("open"),
+          "createdAt": .number(Date().timeIntervalSince1970),
+        ])
+        // A request created after the lost one sorts ahead of it; recovery
+        // must pass unrelated newer work rather than only inspect the head.
+        changesetSummaries[id + 1] = .object([
+          "id": .number(Double(id + 1)),
+          "title": .string("someone else's request"),
+          "description": .string(""),
+          "parent": .null,
+          "state": .string("open"),
+          "createdAt": .number(Date().timeIntervalSince1970),
+        ])
+        throw URLError(.networkConnectionLost)
+      }
+      return .object(["changeset": .object(["id": .number(1)])])
+    }
     return .object(["changeset": .object(["id": .number(1)])])
   }
   func postBytes(_ path: String, _ body: Data) async throws -> JSONValue { .null }
@@ -331,6 +529,16 @@ private actor StatusWorkspaceApi: WorkspaceApi {
   }
   func delayMain(by nanoseconds: UInt64) { mainDelayNanoseconds = nanoseconds }
   func delayChangesets(by nanoseconds: UInt64) { changesetDelayNanoseconds = nanoseconds }
+  func loseNextRevisionAnswer() { dropNextRevisionAnswer = true }
+  func setRevisions(_ value: [JSONValue], changeset id: UInt64) {
+    revisions[id] = value
+    if changesets[id] == nil { changesets[id] = (parent: nil, state: "open") }
+  }
+  func setChangesetSummary(_ value: JSONValue, changeset id: UInt64) {
+    changesetSummaries[id] = value
+    if changesets[id] == nil { changesets[id] = (parent: nil, state: "open") }
+  }
+  func addConcurrentRevisionOnNextRead() { shouldAddConcurrentRevisionOnNextRead = true }
   func stackChangeset(_ id: UInt64, on parent: UInt64) {
     changesets[id] = (parent: parent, state: "open")
     if changesets[parent] == nil { changesets[parent] = (parent: nil, state: "open") }
@@ -881,6 +1089,136 @@ func testPushTurnsDeletedFilesIntoDeleteOps() async throws {
   #expect(!ops.contains { $0["path"]?.string == "keep.txt" })
 }
 
+@Test
+func testACancelledQueuedOperationDoesNotTakeTheGate() async throws {
+  let scratch = FileManager.default.temporaryDirectory
+    .appendingPathComponent("cairn-test-\(UUID().uuidString)", isDirectory: true)
+  defer { try? FileManager.default.removeItem(at: scratch) }
+  let api = StatusWorkspaceApi(files: ["file.txt": Data("before".utf8)])
+  let (workspace, _, _) = try makeStatusWorkspace(scratch: scratch, api: api)
+  try await workspace.acquireOperation()
+  let waiting = Task {
+    try await workspace.acquireOperation()
+  }
+  try await Task.sleep(nanoseconds: 20_000_000)
+  waiting.cancel()
+
+  await #expect(throws: CancellationError.self) {
+    try await waiting.value
+  }
+
+  await workspace.releaseOperation()
+  try await workspace.acquireOperation()
+  await workspace.releaseOperation()
+}
+
+@Test
+func testPushRecoversTheRevisionWhoseAnswerWasLost() async throws {
+  let scratch = FileManager.default.temporaryDirectory
+    .appendingPathComponent("cairn-test-\(UUID().uuidString)", isDirectory: true)
+  defer { try? FileManager.default.removeItem(at: scratch) }
+  let api = StatusWorkspaceApi(files: ["file.txt": Data("before".utf8)])
+  let (workspace, _, root) = try makeStatusWorkspace(scratch: scratch, api: api)
+  try writeFile(Data("after".utf8), at: root.appendingPathComponent("file.txt"))
+  await api.loseNextRevisionAnswer()
+  await api.addConcurrentRevisionOnNextRead()
+
+  let pushed = try await workspace.push(target: .to(41))
+
+  #expect(pushed["revision"]?.unsignedInteger == 1)
+}
+
+@Test
+func testRepeatingTheSamePushDoesNotWriteADuplicateRevision() async throws {
+  let scratch = FileManager.default.temporaryDirectory
+    .appendingPathComponent("cairn-test-\(UUID().uuidString)", isDirectory: true)
+  defer { try? FileManager.default.removeItem(at: scratch) }
+  let api = StatusWorkspaceApi(files: ["file.txt": Data("before".utf8)])
+  let (workspace, _, root) = try makeStatusWorkspace(scratch: scratch, api: api)
+  try writeFile(Data("after".utf8), at: root.appendingPathComponent("file.txt"))
+
+  let first = try await workspace.push(target: .to(41))
+  let second = try await workspace.push(target: .to(41))
+
+  #expect(first["revision"] == second["revision"])
+  let posts = await api.posts
+  #expect(posts.filter { $0.path.contains("/revisions") }.count == 1)
+}
+
+@Test
+func testNewPushRecoversTheChangesetWhoseAnswerWasLost() async throws {
+  let scratch = FileManager.default.temporaryDirectory
+    .appendingPathComponent("cairn-test-\(UUID().uuidString)", isDirectory: true)
+  defer { try? FileManager.default.removeItem(at: scratch) }
+  let api = StatusWorkspaceApi(files: ["file.txt": Data("before".utf8)])
+  let (workspace, _, root) = try makeStatusWorkspace(scratch: scratch, api: api)
+  try writeFile(Data("after".utf8), at: root.appendingPathComponent("file.txt"))
+  await api.loseNextRevisionAnswer()
+
+  let pushed = try await workspace.push(title: "recovered request", target: .new)
+
+  #expect(pushed["changeset"]?.unsignedInteger == 42)
+}
+
+@Test
+func testAnInterruptedPushIsReconciledBeforeAnotherPushCanDuplicateIt() async throws {
+  let scratch = FileManager.default.temporaryDirectory
+    .appendingPathComponent("cairn-test-\(UUID().uuidString)", isDirectory: true)
+  defer { try? FileManager.default.removeItem(at: scratch) }
+  let api = StatusWorkspaceApi(files: ["file.txt": Data("before".utf8)])
+  let (workspace, store, root) = try makeStatusWorkspace(scratch: scratch, api: api)
+  try writeFile(Data("before".utf8), at: root.appendingPathComponent("file.txt"))
+  let after = Data("after".utf8)
+  let op: JSONValue = .object([
+    "op": .string("put"), "path": .string("file.txt"), "blob": .string(blobId(of: after)),
+    "executable": .bool(false),
+  ])
+  let revision: JSONValue = .object([
+    "number": .number(1), "base": .number(1), "kind": .string("push"),
+    "parentRevision": .null, "ops": .array([op]),
+  ])
+  await api.setRevisions([revision], changeset: 42)
+  await api.setChangesetSummary(.object([
+    "id": .number(42), "title": .string("interrupted"), "description": .string(""),
+    "parent": .null, "state": .string("open"), "createdAt": .number(Date().timeIntervalSince1970),
+  ]), changeset: 42)
+  try store.save(
+    InterruptedPush(
+      changeset: nil, title: "interrupted", description: "", base: 1, ops: [op],
+      resolution: false, parent: nil, parentRevision: nil, origin: nil, attemptedAt: Date(),
+      creationScanFloor: 0),
+    to: store.workspacesDirectory.appendingPathComponent("status-workspace.push.kten"))
+
+  await #expect(throws: (any Error).self) {
+    try await workspace.push(title: "would duplicate", target: .new)
+  }
+
+  #expect(await workspace.state().changeset == 42)
+  #expect(await api.posts.isEmpty)
+  #expect(!FileManager.default.fileExists(
+    atPath: store.workspacesDirectory.appendingPathComponent("status-workspace.push.kten")
+      .path(percentEncoded: false)))
+}
+
+@Test
+func testAnUnreadableInterruptedPushJournalBlocksABlindRetry() async throws {
+  let scratch = FileManager.default.temporaryDirectory
+    .appendingPathComponent("cairn-test-\(UUID().uuidString)", isDirectory: true)
+  defer { try? FileManager.default.removeItem(at: scratch) }
+  let api = StatusWorkspaceApi(files: ["file.txt": Data("before".utf8)])
+  let (workspace, store, root) = try makeStatusWorkspace(scratch: scratch, api: api)
+  try writeFile(Data("before".utf8), at: root.appendingPathComponent("file.txt"))
+  let journal = store.workspacesDirectory.appendingPathComponent("status-workspace.push.kten")
+  try FileManager.default.createDirectory(at: journal.deletingLastPathComponent(), withIntermediateDirectories: true)
+  try Data("not kten".utf8).write(to: journal)
+
+  await #expect(throws: ClientError.self) {
+    try await workspace.push(title: "would duplicate", target: .new)
+  }
+
+  #expect(await api.posts.isEmpty)
+}
+
 /// A full workspace is not a second copy of the machine's content store:
 /// downloads are verified into the shared cache and cloned out from there,
 /// so another workspace at the same base uses the same blob rather than
@@ -1074,6 +1412,29 @@ func testPathspecScansDirectoryReplacementsExactly() async throws {
   #expect(swap.changes.map(\.path) == ["swap", "swap/child.txt"])
   let lost = try await workspace.status(only: ["lost"])
   #expect(lost.changes.map(\.path) == ["lost/base.txt"])
+}
+
+@Test
+func testStatusScanReadsOneFileSnapshotRatherThanATreePerDirectory() async throws {
+  let scratch = FileManager.default.temporaryDirectory
+    .appendingPathComponent("cairn-test-\(UUID().uuidString)", isDirectory: true)
+  defer { try? FileManager.default.removeItem(at: scratch) }
+  let api = StatusWorkspaceApi(files: [
+    "a/one.txt": Data("one".utf8),
+    "a/b/two.txt": Data("two".utf8),
+    "c/three.txt": Data("three".utf8),
+  ])
+  let (workspace, _, root) = try makeStatusWorkspace(scratch: scratch, api: api)
+  try writeFile(Data("one".utf8), at: root.appendingPathComponent("a/one.txt"))
+  try writeFile(Data("two".utf8), at: root.appendingPathComponent("a/b/two.txt"))
+  try writeFile(Data("three".utf8), at: root.appendingPathComponent("c/three.txt"))
+
+  #expect(try await workspace.status().changes.isEmpty)
+
+  let requests = await api.requestedFileSnapshots()
+  #expect(requests == [""], "one immutable file snapshot answers the whole scan: \(requests)")
+  let listed = await api.requestedTrees()
+  #expect(listed.isEmpty, "a scan must not list every base directory separately: \(listed)")
 }
 
 @Test

@@ -504,16 +504,35 @@ extension KernelRingPortContext {
           unsafe raw.copyMemory(from: UnsafeRawBufferPointer(rebasing: data[0..<24]))
         }
       }
-      let transaction = UInt64(littleEndian: head.0)
-      let valid = withUnsafeBytes(of: &head) {
-        unsafe serviceRequestTransactionValid($0, transaction: transaction)
-      }
-      guard valid else {
-        code = 1
-        return CallResult()
-      }
-      let result = unsafe space.withPair(named: name) { pair, table, notify in
-        // The end, with Write (Tarwin §9.3.2).
+      var resolvedPort: UInt64 = 0
+      var resolvedKey: UInt64 = 0
+      let result = unsafe space.withPairForCall(
+        named: name,
+        authorizePort: { table in
+          switch target {
+          case .reserved(_, let koid):
+            resolvedPort = koid
+            resolvedKey = 0
+            return 0
+          case .named(let portName, let given):
+            resolvedKey = given
+            switch table.reader.pinWithinEpoch(
+              portName, kind: TarwinKind.port, need: TarwinRights.write)
+            {
+            case .invalidHandle: return 2
+            case .wrongType: return 3
+            case .accessDenied: return 4
+            case .found(let grant):
+              unsafe resolvedPort = grant.header.pointee.koid
+              unsafe grant.drop { unsafe tableStillHolds($0) }
+              return 0
+            }
+          }
+        }
+      ) { pair, table, notify in
+        let port = resolvedPort
+        let key = resolvedKey
+        // The end, with Write.
         let end: ChannelEnd
         let index: Int
         switch table.reader.pinWithinEpoch(
@@ -539,31 +558,18 @@ extension KernelRingPortContext {
           end = found
           index = slot
         }
-        // The port, with Write for the system call; a ring's turn proved it.
-        let port: UInt64
-        let key: UInt64
-        switch target {
-        case .reserved(_, let koid):
-          port = koid
-          key = 0
-        case .named(let portName, let given):
-          key = given
-          switch table.reader.pinWithinEpoch(
-            portName, kind: TarwinKind.port, need: TarwinRights.write)
-          {
-          case .invalidHandle:
-            code = 2
-            return CallResult()
-          case .wrongType:
-            code = 3
-            return CallResult()
-          case .accessDenied:
-            code = 4
-            return CallResult()
-          case .found(let grant):
-            unsafe port = grant.header.pointee.koid
-            unsafe grant.drop { unsafe tableStillHolds($0) }
-          }
+        // The immutable request bytes were captured before the locks, but
+        // their service-header evidence is consumed only after the final
+        // capability resolution here. A malformed request therefore cannot
+        // mask a handle that raced invalid, and capability refusal never
+        // consumes transaction or completion capacity.
+        let transaction = UInt64(littleEndian: head.0)
+        let valid = withUnsafeBytes(of: &head) {
+          unsafe serviceRequestTransactionValid($0, transaction: transaction)
+        }
+        guard valid else {
+          code = 1
+          return CallResult()
         }
         let now = machine.monotonic()
         let earliest = unsafe callSpace.pointee.nextDeadline
@@ -797,7 +803,7 @@ extension KernelRingPortContext: PortNamespace {
 /// a zero port word selects the blocking form (`BlockingChannelCalls`) and
 /// anything else the asynchronous one (`KernelRingPortContext.callChannel`).
 public struct KernelChannelCalls<
-  M: PortCallMachine, Space: ChannelNamespace, Memory: ChannelUserInput & ChannelUserOutput,
+  M: PortCallMachine, Space: ChannelCallNamespace, Memory: ChannelUserInput & ChannelUserOutput,
   Lifecycle: HandleRetirement, Transfers: ChannelPageTransfers,
   Blocking: BlockingChannelCallCaller
 >: CallProvider {

@@ -228,6 +228,25 @@ func ringContextProof(
   }
 }
 
+private struct RecordingUserQueueLaneDrain: KMetalCommandQueueDrainEvidence {
+  var polled: [KMetalCommandQueueDrainStep] = []
+  var queues: [KMetalCommandQueueDescription] = []
+  var refuseInvalidateOnce = false
+
+  mutating func complete(
+    _ step: KMetalCommandQueueDrainStep,
+    queue: KMetalCommandQueueDescription
+  ) -> Bool {
+    if step == .invalidateMappings, refuseInvalidateOnce {
+      refuseInvalidateOnce = false
+      return false
+    }
+    polled.append(step)
+    queues.append(queue)
+    return true
+  }
+}
+
 /// The composition boundary from kernel memory proofs to KMetal memory
 /// pressure and buffer objects (Tarwin.md section 22.7 rules 1, 2 and 6).
 final class KMetalMemoryCompositionTests: XCTestCase {
@@ -1819,4 +1838,330 @@ final class KMetalMemoryCompositionTests: XCTestCase {
         "reference rollback never discards the charged allocation admission")
     }
   }
+
+  /// Construct the command queue and lane tables over fixed storage for one
+  /// already validated ring pair. The KMetal context names exactly the
+  /// process, adapter, context and epoch of that kernel proof.
+  private func withUserQueueLaneComposition(
+    laneCapacity: Int = 8,
+    queueCapacity: Int = 8,
+    operations: UInt64 = KMetalOperation.compute,
+    pair: GpuUserQueuePair,
+    _ body: (
+      inout GpuKMetalUserQueueLaneTable, inout KMetalCommandQueueTable,
+      inout KMetalContext
+    ) -> Void
+  ) {
+    var laneSlots = [GpuKMetalUserQueueLaneSlot](
+      repeating: GpuKMetalUserQueueLaneSlot(), count: laneCapacity)
+    var queueSlots = [KMetalCommandQueueSlot](
+      repeating: KMetalCommandQueueSlot(), count: queueCapacity)
+    laneSlots.withUnsafeMutableBufferPointer { laneSlots in
+      queueSlots.withUnsafeMutableBufferPointer { queueSlots in
+        guard var lanes = GpuKMetalUserQueueLaneTable(slots: laneSlots),
+          var queues = KMetalCommandQueueTable(
+            slots: queueSlots, adapter: compositionAdapter, admissionEpoch: 701,
+            realtimeCapacity: 8, lowLatencyPresentationCapacity: 8, thermalOpen: true),
+          var context = KMetalContext(
+            process: pair.submission.process, adapter: compositionAdapter,
+            id: pair.submission.context, epoch: pair.submission.slotEpoch,
+            operations: operations)
+        else { return XCTFail("user queue lane composition setup refused") }
+        body(&lanes, &queues, &context)
+      }
+    }
+  }
+
+  func testUserQueueLanePublicationJoinsQueueAdmissionAndMemoryLifetime() {
+    withValidatedSystemQueuePair(charge: 0x9400) { _, admission, pair, accountant in
+      withUserQueueLaneComposition(pair: pair) { lanes, queues, context in
+        let publication = lanes.publish(
+          pair: pair, submissionAdmission: admission, completionAdmission: admission,
+          context: context, engine: 9, operations: KMetalOperation.compute,
+          priority: .default, realtimeAuthority: false, workInterval: 91,
+          queues: &queues, accountant: &accountant)
+        guard case .published(let published) = publication else {
+          return XCTFail("exact user queue lane publication refused: \(publication)")
+        }
+        XCTAssertEqual(lanes.count, 1)
+        XCTAssertEqual(queues.count, 1)
+        XCTAssertEqual(accountant.snapshot().useCount, 2)
+        XCTAssertEqual(accountant.snapshot().referencedBytes, UInt64(3 * testPageBytes))
+        let description = lanes.resolve(
+          published.lane, context: context, queues: &queues)
+        XCTAssertEqual(description?.process, pair.submission.process)
+        XCTAssertEqual(description?.adapter, compositionAdapter)
+        XCTAssertEqual(description?.context, pair.submission.context)
+        XCTAssertEqual(description?.epoch, compositionEpoch)
+        XCTAssertEqual(description?.engine, 9)
+        XCTAssertEqual(description?.operations, KMetalOperation.compute)
+        XCTAssertEqual(description?.priority, .default)
+        XCTAssertEqual(description?.workInterval, 91)
+        XCTAssertTrue(
+          lanes.beginUse(
+            published.lane, context: context, operations: KMetalOperation.compute,
+            realtimeAuthority: false, queues: &queues))
+        XCTAssertTrue(lanes.inUse(published.lane, queues: &queues))
+
+        XCTAssertEqual(lanes.close(published.lane, queues: &queues), .draining)
+        XCTAssertEqual(lanes.close(published.lane, queues: &queues), .refused,
+          "close is not an idempotent memory-release or drain-completion hint")
+        XCTAssertEqual(
+          lanes.drainDescription(published.lane, queues: &queues)?.workInterval, 91,
+          "closing keeps exact recovery evidence without admitting work")
+        XCTAssertNil(
+          lanes.resolve(published.lane, context: context, queues: &queues),
+          "a closing lane admitted new work")
+        XCTAssertFalse(
+          lanes.beginUse(
+            published.lane, context: context, operations: KMetalOperation.compute,
+            realtimeAuthority: false, queues: &queues))
+        var evidence = RecordingUserQueueLaneDrain()
+        XCTAssertEqual(
+          lanes.advanceDrain(
+            published.lane, queues: &queues, evidence: &evidence, accountant: &accountant),
+          .pending(.drainGpu),
+          "execution use ownership blocks honest GPU drain")
+        XCTAssertEqual(
+          evidence.polled,
+          [.stopNotifications, .stopInterrupts, .stopDeviceConsumption],
+          "an incomplete earlier step is never skipped and GPU drain is not polled early")
+        XCTAssertEqual(accountant.snapshot().useCount, 2,
+          "client close and device-consumption stop never release ring memory")
+
+        lanes.endUse(published.lane, queues: &queues)
+        XCTAssertEqual(
+          lanes.advanceDrain(
+            published.lane, queues: &queues, evidence: &evidence, accountant: &accountant),
+          .released)
+        XCTAssertEqual(
+          evidence.polled,
+          [.stopNotifications, .stopInterrupts, .stopDeviceConsumption,
+            .drainGpu, .drainCpu, .invalidateMappings],
+          "the section 22.8 teardown steps ran in order exactly once")
+        XCTAssertEqual(lanes.count, 0)
+        XCTAssertEqual(queues.count, 0)
+        XCTAssertNil(lanes.drainDescription(published.lane, queues: &queues))
+        XCTAssertEqual(accountant.snapshot().useCount, 0)
+        XCTAssertEqual(accountant.snapshot().referencedBytes, 0,
+          "both directions' references leave only after mapping invalidation")
+        XCTAssertEqual(lanes.close(published.lane, queues: &queues), .refused)
+        XCTAssertEqual(
+          lanes.advanceDrain(
+            published.lane, queues: &queues, evidence: &evidence, accountant: &accountant),
+          .refused)
+
+        let replacementPublication = lanes.publish(
+          pair: pair, submissionAdmission: admission, completionAdmission: admission,
+          context: context, engine: 9, operations: KMetalOperation.compute,
+          priority: .default, realtimeAuthority: false, workInterval: 91,
+          queues: &queues, accountant: &accountant)
+        guard case .published(let replacement) = replacementPublication else {
+          return XCTFail("the released lane generation was not reusable: \(replacementPublication)")
+        }
+        XCTAssertNotEqual(replacement.lane, published.lane,
+          "generation reuse resurrected the retired lane ticket")
+        XCTAssertEqual(lanes.close(replacement.lane, queues: &queues), .draining)
+        var replacementEvidence = RecordingUserQueueLaneDrain()
+        XCTAssertEqual(
+          lanes.advanceDrain(
+            replacement.lane, queues: &queues, evidence: &replacementEvidence,
+            accountant: &accountant),
+          .released)
+        XCTAssertEqual(lanes.count, 0)
+        XCTAssertEqual(queues.count, 0)
+        XCTAssertEqual(accountant.snapshot().useCount, 0)
+      }
+    }
+  }
+
+  func testUserQueueLaneMemoryReleaseWaitsForMappingInvalidation() {
+    withValidatedSystemQueuePair(charge: 0x9407) { _, admission, pair, accountant in
+      withUserQueueLaneComposition(pair: pair) { lanes, queues, context in
+        guard case .published(let published) = lanes.publish(
+          pair: pair, submissionAdmission: admission, completionAdmission: admission,
+          context: context, engine: 9, operations: KMetalOperation.compute,
+          priority: .default, realtimeAuthority: false,
+          queues: &queues, accountant: &accountant)
+        else { return XCTFail("exact user queue lane publication refused") }
+        XCTAssertEqual(lanes.close(published.lane, queues: &queues), .draining)
+        var evidence = RecordingUserQueueLaneDrain()
+        evidence.refuseInvalidateOnce = true
+        XCTAssertEqual(
+          lanes.advanceDrain(
+            published.lane, queues: &queues, evidence: &evidence, accountant: &accountant),
+          .pending(.invalidateMappings),
+          "memory release may not pass a failed device or IOMMU invalidation")
+        XCTAssertEqual(
+          evidence.polled,
+          [.stopNotifications, .stopInterrupts, .stopDeviceConsumption,
+            .drainGpu, .drainCpu],
+          "invalidation failure leaves the completed earlier drain steps retired")
+        XCTAssertEqual(lanes.count, 1)
+        XCTAssertEqual(queues.count, 1)
+        XCTAssertEqual(accountant.snapshot().useCount, 2,
+          "GPU and CPU drain alone never release queue ring memory")
+        XCTAssertEqual(accountant.snapshot().referencedBytes, UInt64(3 * testPageBytes))
+
+        XCTAssertEqual(
+          lanes.advanceDrain(
+            published.lane, queues: &queues, evidence: &evidence, accountant: &accountant),
+          .released)
+        XCTAssertEqual(evidence.polled.last, .invalidateMappings,
+          "the uncompleted invalidation step is retried without repeating completed steps")
+        XCTAssertEqual(lanes.count, 0)
+        XCTAssertEqual(queues.count, 0)
+        XCTAssertEqual(accountant.snapshot().useCount, 0)
+        XCTAssertEqual(accountant.snapshot().referencedBytes, 0)
+      }
+    }
+  }
+
+  func testUserQueueLaneRefusesMismatchedGenerationFactsBeforePublication() {
+    withValidatedSystemQueuePair(charge: 0x9401) { _, admission, pair, accountant in
+      withUserQueueLaneComposition(pair: pair) { lanes, queues, context in
+        let publication = lanes.publish(
+          pair: pair, submissionAdmission: admission, completionAdmission: admission,
+          context: context, engine: 9, operations: KMetalOperation.compute,
+          priority: .userInteractive, realtimeAuthority: false,
+          queues: &queues, accountant: &accountant)
+        guard case .refused(.wrongComposition) = publication else {
+          return XCTFail("a queue priority different from the ring pair published: \(publication)")
+        }
+        XCTAssertEqual(lanes.count, 0)
+        XCTAssertEqual(queues.count, 0)
+        XCTAssertEqual(accountant.snapshot().useCount, 0)
+        XCTAssertEqual(accountant.snapshot().referencedBytes, 0)
+      }
+    }
+  }
+
+  func testUserQueueLaneCapacityRefusalPublishesNoMemoryOrQueue() {
+    withValidatedSystemQueuePair(charge: 0x9402) { _, admission, pair, accountant in
+      withUserQueueLaneComposition(laneCapacity: 1, pair: pair) { lanes, queues, context in
+        guard case .published = lanes.publish(
+          pair: pair, submissionAdmission: admission, completionAdmission: admission,
+          context: context, engine: 9, operations: KMetalOperation.compute,
+          priority: .default, realtimeAuthority: false,
+          queues: &queues, accountant: &accountant)
+        else { return XCTFail("first lane publication refused") }
+        let publication = lanes.publish(
+          pair: pair, submissionAdmission: admission, completionAdmission: admission,
+          context: context, engine: 9, operations: KMetalOperation.compute,
+          priority: .default, realtimeAuthority: false,
+          queues: &queues, accountant: &accountant)
+        guard case .refused(.laneCapacity) = publication else {
+          return XCTFail("a full lane table admitted another generation: \(publication)")
+        }
+        XCTAssertEqual(lanes.count, 1)
+        XCTAssertEqual(queues.count, 1)
+        XCTAssertEqual(accountant.snapshot().useCount, 2,
+          "capacity refusal happens before either memory reference is taken")
+      }
+    }
+  }
+
+  func testUserQueueLaneMemoryRefusalConsumesNoQueueGeneration() {
+    withValidatedSystemQueuePair(charge: 0x9403, useCapacity: 1) {
+      _, admission, pair, accountant in
+      withUserQueueLaneComposition(pair: pair) { lanes, queues, context in
+        let publication = lanes.publish(
+          pair: pair, submissionAdmission: admission, completionAdmission: admission,
+          context: context, engine: 9, operations: KMetalOperation.compute,
+          priority: .default, realtimeAuthority: false,
+          queues: &queues, accountant: &accountant)
+        guard case .refused(.memory(.completion(.referenceCapacity))) = publication else {
+          return XCTFail("memory publication failure was not preserved exactly: \(publication)")
+        }
+        XCTAssertEqual(lanes.count, 0)
+        XCTAssertEqual(queues.count, 0)
+        XCTAssertEqual(accountant.snapshot().useCount, 0)
+      }
+    }
+  }
+
+  func testUserQueueLaneQueueAdmissionRefusalRollsBackMemoryExactly() {
+    withValidatedSystemQueuePair(charge: 0x9404) { _, admission, pair, accountant in
+      withUserQueueLaneComposition(
+        operations: KMetalOperation.render, pair: pair
+      ) { lanes, queues, context in
+        let publication = lanes.publish(
+          pair: pair, submissionAdmission: admission, completionAdmission: admission,
+          context: context, engine: 9, operations: KMetalOperation.compute,
+          priority: .default, realtimeAuthority: false,
+          queues: &queues, accountant: &accountant)
+        guard case .refused(.queueAdmission) = publication else {
+          return XCTFail("a compute lane entered a render-only context: \(publication)")
+        }
+        XCTAssertEqual(lanes.count, 0)
+        XCTAssertEqual(queues.count, 0)
+        XCTAssertEqual(accountant.snapshot().useCount, 0,
+          "queue refusal consumed the just-published pair memory lease")
+        XCTAssertEqual(accountant.snapshot().referencedBytes, 0)
+        XCTAssertEqual(accountant.snapshot().totalBytes, UInt64(3 * testPageBytes),
+          "rollback never discards admission of the charged allocation itself")
+      }
+    }
+  }
+
+  private static func laneBenchmarkNanoseconds() -> UInt64 {
+    var ts = timespec()
+    clock_gettime(CLOCK_MONOTONIC, &ts)
+    return UInt64(ts.tv_sec) &* 1_000_000_000 &+ UInt64(ts.tv_nsec)
+  }
+
+  private func measureUserQueueLaneLifecycle(unrelatedQueues: Int, charge: UInt64) -> Double {
+    var result = Double.infinity
+    withValidatedSystemQueuePair(charge: charge) { _, admission, pair, accountant in
+      withUserQueueLaneComposition(
+        laneCapacity: 2, queueCapacity: unrelatedQueues + 2, pair: pair
+      ) { lanes, queues, context in
+        for _ in 0..<unrelatedQueues {
+          guard queues.create(
+            context: context, engine: 10, operations: KMetalOperation.compute,
+            priority: .default, realtimeAuthority: false) != nil
+          else { return XCTFail("unrelated queue population refused") }
+        }
+        let rounds = 200
+        var best = UInt64.max
+        for _ in 0..<8 {
+          let start = Self.laneBenchmarkNanoseconds()
+          for _ in 0..<rounds {
+            let publication = lanes.publish(
+              pair: pair, submissionAdmission: admission, completionAdmission: admission,
+              context: context, engine: 9, operations: KMetalOperation.compute,
+              priority: .default, realtimeAuthority: false,
+              queues: &queues, accountant: &accountant)
+            guard case .published(let published) = publication,
+              lanes.close(published.lane, queues: &queues) == .draining
+            else {
+              XCTFail("user queue lane benchmark publication or close failed")
+              return
+            }
+            var evidence = RecordingUserQueueLaneDrain()
+            guard lanes.advanceDrain(
+              published.lane, queues: &queues, evidence: &evidence,
+              accountant: &accountant) == .released
+            else {
+              XCTFail("user queue lane benchmark drain failed")
+              return
+            }
+          }
+          best = min(best, Self.laneBenchmarkNanoseconds() - start)
+        }
+        XCTAssertEqual(accountant.snapshot().useCount, 0)
+        result = Double(best) / Double(rounds)
+      }
+    }
+    return result
+  }
+
+  func testUserQueueLaneLifecycleCostDoesNotScanUnrelatedQueues() {
+    let few = measureUserQueueLaneLifecycle(unrelatedQueues: 2, charge: 0x9405)
+    let many = measureUserQueueLaneLifecycle(unrelatedQueues: 256, charge: 0x9406)
+    print(
+      "user queue lane memory lifecycle: \(few) ns beside 2 queues, \(many) ns beside 256")
+    XCTAssertLessThan(many, few * 3 + 200)
+  }
+
 }

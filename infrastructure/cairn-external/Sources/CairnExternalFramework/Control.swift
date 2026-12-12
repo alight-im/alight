@@ -113,6 +113,20 @@ private func canonical(_ path: String) -> String {
   #endif
 }
 
+/// One loopback control response, already associated into a sendable value
+/// so the watchdog can race the request task safely.
+private struct ControlHTTPAnswer: Sendable {
+  var status: Int
+  var data: Data
+}
+
+/// One daemon control answer, associated as a sendable value so the
+/// peer-disconnect watchdog can race the operation task safely.
+private struct ControlCommandAnswer: Sendable {
+  var status: Int
+  var data: JSONValue
+}
+
 /// The daemon side and the client side of the control conversation.
 public enum Control {
 
@@ -419,10 +433,12 @@ public enum Control {
     let info = try await readyDaemon()
     do {
       return try await tryCall(info, command, body)
-    } catch let error as URLError where daemonWentAway(error) {
-      // The daemon was replaced or stopped under this command. A stopping
-      // daemon finishes running operations and starts none, so nothing of
-      // this command ran: it goes to the fresh one.
+    } catch let error as URLError where retriesAfterDaemonDisconnect(command, error: error) {
+      // A connection refused before the request arrived — or any idempotent
+      // control read — can go to the fresh daemon. A lost push answer cannot:
+      // the old daemon may already have committed the revision, and repeating
+      // the whole command blindly was how one push became two revisions or
+      // two requests.
       return try await tryCall(try await readyDaemon(), command, body)
     }
   }
@@ -430,6 +446,18 @@ public enum Control {
   /// Whether a call failed because the daemon's connection went away.
   static func daemonWentAway(_ error: URLError) -> Bool {
     [.networkConnectionLost, .cannotConnectToHost, .notConnectedToInternet].contains(error.code)
+  }
+
+  /// Whether a daemon disconnect proves enough about a command to repeat it.
+  /// `cannotConnect` never carried the request. After any other loss only a
+  /// read may go to the fresh daemon blindly; writes and workspace moves have
+  /// to reconcile or fail rather than risk applying their effect twice.
+  static func retriesAfterDaemonDisconnect(_ command: String, error: URLError) -> Bool {
+    guard daemonWentAway(error) else { return false }
+    if error.code == .cannotConnectToHost { return true }
+    return [
+      "conflicts", "diff", "ping", "stage", "status", "status-text", "workspace", "workspaces",
+    ].contains(command)
   }
 
   /// Calls a control endpoint whose successful answer is one UTF-8 text body.
@@ -446,67 +474,123 @@ public enum Control {
 
   /// One POST to the daemon: `http://127.0.0.1:<port>/<command>` with the
   /// `x-cairn-secret` header and a JSON body. A refused answer carries the
-  /// daemon's `error` field text.
-  static func tryCall(_ info: DaemonInfo, _ command: String, _ body: JSONValue) async throws -> JSONValue {
+  /// daemon's `error` field text. Long operations keep their long transport
+  /// budget, but after `watchdogAfter` the client concurrently asks the same
+  /// daemon for a ping: control requests are answered concurrently, so a
+  /// daemon whose actor can still schedule answers at once. If it cannot,
+  /// the operation is not left hanging for an hour behind a wedged process;
+  /// the call fails as a lost daemon connection and normal startup recovery
+  /// verifies the process image before replacing it.
+  private static func post(
+    _ info: DaemonInfo, _ command: String, _ body: JSONValue,
+    watchdogAfter: TimeInterval, pingTimeout: TimeInterval
+  ) async throws -> ControlHTTPAnswer {
+    enum Race {
+      case answer(ControlHTTPAnswer)
+      case wedged
+      case stopped
+    }
+
     // A ping is answered at once by a daemon that is up; anything else may
     // run as long as a push or a full download does.
-    let wait: TimeInterval = command == "ping" ? 5 : 3600
+    let wait: TimeInterval = command == "ping" ? pingTimeout : 3600
     guard let url = URL(string: "http://127.0.0.1:\(info.port)/\(command)") else {
       throw ClientError("bad daemon address")
     }
-    var request = URLRequest(url: url)
-    request.httpMethod = "POST"
-    request.setValue(info.secret, forHTTPHeaderField: "x-cairn-secret")
-    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    request.httpBody = try body.encoded()
-    request.timeoutInterval = wait
+    var mutableRequest = URLRequest(url: url)
+    mutableRequest.httpMethod = "POST"
+    mutableRequest.setValue(info.secret, forHTTPHeaderField: "x-cairn-secret")
+    mutableRequest.setValue("application/json", forHTTPHeaderField: "Content-Type")
+    mutableRequest.httpBody = try body.encoded()
+    mutableRequest.timeoutInterval = wait
+    let request = mutableRequest
     let configuration = URLSessionConfiguration.ephemeral
     configuration.timeoutIntervalForRequest = wait
     configuration.timeoutIntervalForResource = wait
     let session = URLSession(configuration: configuration)
-    let (data, response) = try await session.data(for: request)
-    session.invalidateAndCancel()
-    guard let http = response as? HTTPURLResponse else {
-      throw ClientError("the daemon answered something unreadable")
+    defer { session.invalidateAndCancel() }
+
+    return try await withThrowingTaskGroup(of: Race.self) { group in
+      group.addTask {
+        let (data, response) = try await session.data(for: request)
+        guard let http = response as? HTTPURLResponse else {
+          throw ClientError("the daemon answered something unreadable")
+        }
+        return .answer(ControlHTTPAnswer(status: http.statusCode, data: data))
+      }
+      if command != "ping" {
+        group.addTask {
+          while true {
+            do {
+              try await Task.sleep(nanoseconds: UInt64(watchdogAfter * 1_000_000_000))
+            } catch {
+              return .stopped
+            }
+            do {
+              _ = try await tryCall(
+                info, "ping", .object([:]), watchdogAfter: watchdogAfter,
+                pingTimeout: pingTimeout)
+            } catch {
+              return .wedged
+            }
+          }
+        }
+      }
+      do {
+        guard let first = try await group.next() else {
+          throw ClientError("the daemon answer ended early")
+        }
+        session.invalidateAndCancel()
+        group.cancelAll()
+        switch first {
+        case .answer(let value):
+          return value
+        case .wedged:
+          throw URLError(.networkConnectionLost)
+        case .stopped:
+          throw CancellationError()
+        }
+      } catch {
+        session.invalidateAndCancel()
+        group.cancelAll()
+        throw error
+      }
     }
+  }
+
+  /// One JSON control POST. The watchdog belongs to the transport in
+  /// `post`, so long JSON commands and the status text endpoint share the
+  /// same liveness behavior.
+  static func tryCall(
+    _ info: DaemonInfo, _ command: String, _ body: JSONValue,
+    watchdogAfter: TimeInterval = 10, pingTimeout: TimeInterval = 5
+  ) async throws -> JSONValue {
+    let answer = try await post(
+      info, command, body, watchdogAfter: watchdogAfter, pingTimeout: pingTimeout)
     let value: JSONValue
     do {
-      value = try JSONDecoder().decode(JSONValue.self, from: data)
+      value = try JSONDecoder().decode(JSONValue.self, from: answer.data)
     } catch {
       throw ClientError("the daemon answered something unreadable")
     }
-    guard (200 ... 299).contains(http.statusCode) else {
+    guard (200 ... 299).contains(answer.status) else {
       throw ClientError(value["error"]?.string ?? "the daemon refused")
     }
     return value
   }
 
   /// One POST whose successful body is plain UTF-8 text.
-  static func tryCallText(_ info: DaemonInfo, _ command: String, _ body: JSONValue) async throws -> String {
-    let wait: TimeInterval = 3600
-    guard let url = URL(string: "http://127.0.0.1:\(info.port)/\(command)") else {
-      throw ClientError("bad daemon address")
-    }
-    var request = URLRequest(url: url)
-    request.httpMethod = "POST"
-    request.setValue(info.secret, forHTTPHeaderField: "x-cairn-secret")
-    request.setValue("application/json", forHTTPHeaderField: "Content-Type")
-    request.httpBody = try body.encoded()
-    request.timeoutInterval = wait
-    let configuration = URLSessionConfiguration.ephemeral
-    configuration.timeoutIntervalForRequest = wait
-    configuration.timeoutIntervalForResource = wait
-    let session = URLSession(configuration: configuration)
-    let (data, response) = try await session.data(for: request)
-    session.invalidateAndCancel()
-    guard let http = response as? HTTPURLResponse else {
-      throw ClientError("the daemon answered something unreadable")
-    }
-    guard (200 ... 299).contains(http.statusCode) else {
-      let value = try? JSONDecoder().decode(JSONValue.self, from: data)
+  static func tryCallText(
+    _ info: DaemonInfo, _ command: String, _ body: JSONValue,
+    watchdogAfter: TimeInterval = 10, pingTimeout: TimeInterval = 5
+  ) async throws -> String {
+    let answer = try await post(
+      info, command, body, watchdogAfter: watchdogAfter, pingTimeout: pingTimeout)
+    guard (200 ... 299).contains(answer.status) else {
+      let value = try? JSONDecoder().decode(JSONValue.self, from: answer.data)
       throw ClientError(value?["error"]?.string ?? "the daemon refused")
     }
-    guard let text = String(data: data, encoding: .utf8) else {
+    guard let text = String(data: answer.data, encoding: .utf8) else {
       throw ClientError("the daemon answered non-UTF-8 text")
     }
     return text
@@ -519,6 +603,84 @@ public enum Control {
     } catch {
       return false
     }
+  }
+
+  /// The executable image of `pid`, or nil when it is gone or cannot be
+  /// inspected. Recovery never signals a pid whose image it cannot check:
+  /// process ids are reused, while `daemon.json` can easily be hours old.
+  static func executablePathOfProcess(_ pid: UInt32) -> String? {
+    #if canImport(Darwin)
+      var buffer = [CChar](repeating: 0, count: 4096)
+      let count = buffer.withUnsafeMutableBytes { pointer -> Int in
+        guard let base = pointer.baseAddress else { return 0 }
+        return Int(proc_pidpath(pid_t(pid), base, UInt32(pointer.count)))
+      }
+      guard count > 0 else { return nil }
+      let end = buffer.firstIndex(of: 0) ?? min(count, buffer.count)
+      return String(decoding: buffer[..<end].map { UInt8(bitPattern: $0) }, as: UTF8.self)
+    #elseif canImport(Glibc)
+      var buffer = [CChar](repeating: 0, count: 4096)
+      let count = buffer.withUnsafeMutableBufferPointer { pointer -> Int in
+        guard let base = pointer.baseAddress else { return -1 }
+        return readlink("/proc/\(pid)/exe", base, pointer.count - 1)
+      }
+      guard count >= 0 else { return nil }
+      var path = String(decoding: buffer[..<count].map { UInt8(bitPattern: $0) }, as: UTF8.self)
+      // Linux marks the image of a process whose binary was replaced while
+      // it ran. That is the normal upgrade shape, not evidence of a reused
+      // pid: compare it with the path it was executed from.
+      if path.hasSuffix(" (deleted)") {
+        path.removeLast(" (deleted)".count)
+      }
+      return path
+    #else
+      return nil
+    #endif
+  }
+
+  /// Whether `pid` is still the daemon image `expectedPath` was checked
+  /// against. The path is compared on every signal and wait iteration, so a
+  /// process id recycled after the daemon exits is never the recovery's
+  /// target.
+  private static func processIsDaemon(pid: UInt32, expectedPath: String) -> Bool {
+    guard let actual = executablePathOfProcess(pid) else { return false }
+    return canonical(actual) == canonical(expectedPath)
+  }
+
+  private static func signalDaemon(pid: UInt32, expectedPath: String, _ signal: Int32) -> Bool {
+    guard processIsDaemon(pid: pid, expectedPath: expectedPath) else { return false }
+    return kill(pid_t(pid), signal) == 0
+  }
+
+  /// Stops a daemon that still exists but no longer answers even `ping`.
+  /// The control listener answers pings independently of workspace scans, so
+  /// reaching this path means the process itself is wedged or gone while its
+  /// record remains. State writes are atomic or journaled precisely so this
+  /// recovery cannot choose a corrupted half-write over leaving the machine
+  /// without a daemon.
+  ///
+  /// Answers false without signalling anything when the pid cannot be proven
+  /// to be the daemon executable named by the record (or, for an old record,
+  /// the sibling daemon). Killing an innocent process that reused the pid
+  /// would be worse than asking the caller to start again.
+  static func terminateWedgedDaemon(_ info: DaemonInfo) async -> Bool {
+    guard let expectedPath = info.binary ?? siblingDaemon()?.path,
+      processIsDaemon(pid: info.pid, expectedPath: expectedPath)
+    else { return false }
+    if signalDaemon(pid: info.pid, expectedPath: expectedPath, SIGTERM) {
+      for _ in 0..<40 {
+        if !processIsDaemon(pid: info.pid, expectedPath: expectedPath) { return true }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+      }
+    }
+    if processIsDaemon(pid: info.pid, expectedPath: expectedPath) {
+      _ = signalDaemon(pid: info.pid, expectedPath: expectedPath, SIGKILL)
+      for _ in 0..<20 {
+        if !processIsDaemon(pid: info.pid, expectedPath: expectedPath) { return true }
+        try? await Task.sleep(nanoseconds: 50_000_000)
+      }
+    }
+    return !processIsDaemon(pid: info.pid, expectedPath: expectedPath)
   }
 
   /// This process's executable, symlinks resolved.
@@ -631,8 +793,20 @@ public enum Control {
         underlying: ClientError(String(cString: strerror(failure))))
     }
     defer { close(lockDescriptor) }
-    if let info = DaemonInfo.load(), await alive(info) {
-      return
+    if let info = DaemonInfo.load() {
+      if await alive(info) {
+        return
+      }
+      // `daemon.lock` also stops a replacement while the old process is
+      // alive. When even ping cannot get through, recovery has to clear that
+      // holder itself; merely spawning another cairnd made every command pay
+      // fifteen seconds and then fail with "already running" forever. The
+      // signal path re-checks the executable image so a recycled pid is not
+      // collateral damage.
+      if await terminateWedgedDaemon(info) {
+        FileHandle.standardError.write(Data(
+          "cairn: replaced unresponsive workspace daemon process \(info.pid)\n".utf8))
+      }
     }
 
     rotateDaemonLog(home: home, reopenOutput: false)
@@ -765,6 +939,24 @@ public struct LoopbackResponse: Sendable {
 /// One accepted loopback connection.
 public struct LoopbackConnection: Sendable {
   public let descriptor: Int32
+
+  /// Whether the peer has hung up. This peeks rather than reads: the control
+  /// protocol has one request per connection, so any byte that did arrive is
+  /// still the request's to consume. A daemon operation watches this while it
+  /// runs because a client that timed out must not leave its push queued or
+  /// running as though the answer still had somewhere to go.
+  func peerClosed() -> Bool {
+    var watched = pollfd(fd: descriptor, events: Int16(POLLIN), revents: 0)
+    let ready = poll(&watched, 1, 0)
+    guard ready > 0 else { return false }
+    if (watched.revents & Int16(POLLHUP | POLLERR)) != 0 { return true }
+    guard (watched.revents & Int16(POLLIN)) != 0 else { return false }
+    var byte: UInt8 = 0
+    let peeked = withUnsafeMutablePointer(to: &byte) { pointer in
+      recv(descriptor, pointer, 1, Int32(MSG_PEEK | MSG_DONTWAIT))
+    }
+    return peeked == 0
+  }
 
   /// Closes the socket; safe to call more than once.
   public func close() {
@@ -1028,6 +1220,25 @@ private final class SerialTreeWorkExecutor: @unchecked Sendable {
   }
 }
 
+/// Persistent backoff for File Provider domain cleanup. The cleanup is a
+/// migration detail, not operational state worth a log line on every daemon
+/// start: macOS can keep `NSFileProvider` unavailable for hours, while every
+/// retry used to be another daemon restart's worth of identical errors.
+struct FileProviderCleanupState: Codable, Sendable, Equatable {
+  var failures: Int
+  var lastFailureAt: Double
+
+  /// Whether enough time has passed since the last failed cleanup to retry.
+  /// The interval grows exponentially to a six-hour ceiling; a successful
+  /// cleanup deletes the record entirely.
+  func due(now: Date) -> Bool {
+    let exponent = min(max(failures, 1), 6) - 1
+    let minutes = min(15 << exponent, 360)
+    let delay = TimeInterval(minutes * 60)
+    return now.timeIntervalSince1970 - lastFailureAt >= delay
+  }
+}
+
 /// The daemon: keeps every workspace mounted and answers the `cairn`
 /// command line — Rust `control::Daemon`.
 public actor Daemon {
@@ -1056,6 +1267,10 @@ public actor Daemon {
   /// reconnect, or a slow platform call before it, never holds commands for
   /// every other workspace or for folders that are no workspace at all.
   private var pendingRoots: Set<String> = []
+  /// Backoff tasks for workspaces whose last reconnect failed, by id. A
+  /// transient server, projection or volume failure must not turn a daemon
+  /// restart into a manual remount for every affected workspace.
+  private var reconnectRetries: [String: Task<Void, Never>] = [:]
   /// Set by `stop`: the daemon finishes what runs and takes nothing new.
   private var stopping = false
   /// Set by the control loop: when the last request arrived (epoch seconds).
@@ -1138,7 +1353,10 @@ public actor Daemon {
       store.loadWorkspaces().filter { $0.pruned == nil }.map { Control.norm($0.root) })
     await leaveFileProvider()
     await reconnectAll()
-    pendingRoots = []
+    // Failed reconnects keep their root pending while their independent
+    // backoff retry runs. Commands for them still wait for the workspace
+    // they mean, but one permanent failure no longer holds the restore
+    // phase (or every other workspace) open.
     restoring = false
   }
 
@@ -1154,7 +1372,14 @@ public actor Daemon {
   /// from there pulled the domain out from under the home still using it.
   func leaveFileProvider() async {
     let inProvider = store.loadWorkspaces().filter { $0.root.contains("/Library/CloudStorage/") }
-    guard !inProvider.isEmpty else { return }
+    let backoffURL = store.home.appendingPathComponent("file-provider-cleanup.kten")
+    // A recorded cleanup failure is retried even once every workspace has
+    // been moved out: the migration is exactly what makes the domains
+    // removable, so requiring a workspace still inside one would never let
+    // a backed-off cleanup finish.
+    guard !inProvider.isEmpty
+      || store.load(FileProviderCleanupState.self, from: backoffURL) != nil
+    else { return }
     #if canImport(FileProvider)
       for var state in inProvider {
         let from = state.root
@@ -1173,9 +1398,23 @@ public actor Daemon {
         }
       }
     #endif
+      let now = Date()
+      let previous = store.load(FileProviderCleanupState.self, from: backoffURL)
+      if let previous, !previous.due(now: now) {
+        return
+      }
       do {
         try await removeFileProviderDomains(store)
+        try? FileManager.default.removeItem(at: backoffURL)
       } catch {
+        let next = FileProviderCleanupState(
+          failures: (previous?.failures ?? 0) + 1,
+          lastFailureAt: now.timeIntervalSince1970)
+        do {
+          try store.save(next, to: backoffURL)
+        } catch {
+          noteFailure("save File Provider cleanup backoff", error)
+        }
         FileHandle.standardError.write(Data(
           "cairnd: could not remove Cairn File Provider domains: \(error)\n".utf8))
       }
@@ -1200,10 +1439,100 @@ public actor Daemon {
       "\(leaf)-\(String(state.id.prefix(8)))", isDirectory: true)
   }
 
+  private struct ReconnectOutcome: Sendable {
+    var state: WorkspaceState
+    var error: String?
+  }
+
+  /// One reconnect attempt, including the projection's after-connect
+  /// metadata refresh and the timing line operators use to spot a slow one.
+  private func reconnectOne(_ state: WorkspaceState) async throws {
+    let started = ContinuousClock.now
+    let mount = try await connect(state)
+    // macOS may hold item metadata from an older provider build.
+    if !state.full {
+      await mount.platform.changed(workspace: mount)
+    }
+    let elapsed = ContinuousClock.now - started
+    let seconds =
+      Double(elapsed.components.seconds)
+      + Double(elapsed.components.attoseconds) / 1e18
+    let rootPath = await mount.root().path(percentEncoded: false)
+    FileHandle.standardError.write(Data(
+      "cairnd: reconnected \(rootPath) in \(String(format: "%.1f", seconds))s\n".utf8))
+  }
+
+  private func reconnectOutcome(_ state: WorkspaceState) async -> ReconnectOutcome {
+    do {
+      try await reconnectOne(state)
+      return ReconnectOutcome(state: state, error: nil)
+    } catch {
+      return ReconnectOutcome(state: state, error: String(describing: error))
+    }
+  }
+
+  /// Schedule another reconnect after a failure. The retry is independent
+  /// of the initial restore pass, jittered so a fleet-wide server blip does
+  /// not make every workspace (or every machine) retry in lockstep, and
+  /// unbounded in count because the workspace is still registered: a later
+  /// server recovery must bring it back without a manual remount.
+  private func scheduleReconnect(_ state: WorkspaceState, failures: Int) {
+    guard reconnectRetries[state.id] == nil else { return }
+    pendingRoots.insert(Control.norm(state.root))
+    if let requested = state.requestedRoot {
+      pendingRoots.insert(Control.norm(requested))
+    }
+    let exponent = min(failures, 5)
+    let baseSeconds = min(1 << exponent, 30)
+    let delay = Double(baseSeconds) * Double.random(in: 0.75 ... 1.25)
+    reconnectRetries[state.id] = Task.detached {
+      do {
+        try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
+      } catch {
+        return
+      }
+      guard !Task.isCancelled else { return }
+      await self.retryReconnect(state, failures: failures)
+    }
+  }
+
+  private func retryReconnect(_ original: WorkspaceState, failures: Int) async {
+    reconnectRetries.removeValue(forKey: original.id)
+    guard let state = store.loadWorkspace(id: original.id), state.pruned == nil else {
+      pendingRoots.remove(Control.norm(original.root))
+      if let requested = original.requestedRoot {
+        pendingRoots.remove(Control.norm(requested))
+      }
+      return
+    }
+    do {
+      try await reconnectOne(state)
+      pendingRoots.remove(Control.norm(original.root))
+      pendingRoots.remove(Control.norm(state.root))
+      if let requested = original.requestedRoot {
+        pendingRoots.remove(Control.norm(requested))
+      }
+      if let requested = state.requestedRoot {
+        pendingRoots.remove(Control.norm(requested))
+      }
+    } catch {
+      // The first failure was logged by the restore pass. Retry failures
+      // stay visible without turning a long outage into one line per
+      // workspace per half-minute forever.
+      if failures <= 2 || failures % 20 == 0 {
+        FileHandle.standardError.write(Data(
+          "cairnd: could not reconnect \(state.root): \(error)\n".utf8))
+      }
+      scheduleReconnect(state, failures: failures + 1)
+    }
+  }
+
   private func reconnectAll() async {
     // A pruned workspace has no folder until it is mounted again.
-    for state in store.loadWorkspaces() where state.pruned == nil {
-      defer { pendingRoots.remove(Control.norm(state.root)) }
+    var states = store.loadWorkspaces().filter { $0.pruned == nil }
+    states.sort { $0.root < $1.root }
+    var present: [WorkspaceState] = []
+    for state in states {
       // A mount left by a daemon that stopped answers nothing, so the
       // folder looks gone; its files are what count.
       if !FileManager.default.fileExists(atPath: state.root)
@@ -1214,25 +1543,40 @@ public actor Daemon {
         let freed = store.removeDerivedState(id: state.id, includingLock: false)
         FileHandle.standardError.write(Data(
           "cairnd: \(state.root) is gone (freed \(formatByteSize(freed)) of its cache); run `cairn unmount` to forget it\n".utf8))
-        continue
+        pendingRoots.remove(Control.norm(state.root))
+      } else {
+        present.append(state)
       }
-      let started = ContinuousClock.now
-      do {
-        let mount = try await connect(state)
-        // macOS may hold item metadata from an older provider build.
-        if !state.full {
-          await mount.platform.changed(workspace: mount)
+    }
+
+    // Registration and projection setup are independent per workspace. A
+    // bounded wave restores a machine of dozens of workspaces in parallel
+    // without turning a server or filesystem blip into an unbounded storm.
+    let parallelism = max(1, min(4, ProcessInfo.processInfo.activeProcessorCount))
+    await withTaskGroup(of: ReconnectOutcome.self) { group in
+      var next = 0
+      var running = 0
+      while next < present.count || running > 0 {
+        while running < parallelism && next < present.count {
+          let state = present[next]
+          next += 1
+          running += 1
+          group.addTask {
+            await self.reconnectOutcome(state)
+          }
         }
-        let elapsed = ContinuousClock.now - started
-        let seconds =
-          Double(elapsed.components.seconds)
-          + Double(elapsed.components.attoseconds) / 1e18
-        let rootPath = await mount.root().path(percentEncoded: false)
-        FileHandle.standardError.write(Data(
-          "cairnd: reconnected \(rootPath) in \(String(format: "%.1f", seconds))s\n".utf8))
-      } catch {
-        FileHandle.standardError.write(Data(
-          "cairnd: could not reconnect \(state.root): \(error)\n".utf8))
+        guard running > 0, let outcome = await group.next() else { break }
+        running -= 1
+        if let error = outcome.error {
+          FileHandle.standardError.write(Data(
+            "cairnd: could not reconnect \(outcome.state.root): \(error)\n".utf8))
+          scheduleReconnect(outcome.state, failures: 1)
+        } else {
+          pendingRoots.remove(Control.norm(outcome.state.root))
+          if let requested = outcome.state.requestedRoot {
+            pendingRoots.remove(Control.norm(requested))
+          }
+        }
       }
     }
   }
@@ -1317,7 +1661,6 @@ public actor Daemon {
 
   /// Whether `cwd` is inside a workspace that is still reconnecting.
   private func stillReconnecting(_ cwd: String) -> Bool {
-    guard restoring else { return false }
     let here = Control.norm(cwd)
     return pendingRoots.contains { root in here == root || here.hasPrefix(root + "\\") }
   }
@@ -1492,6 +1835,7 @@ public actor Daemon {
           root: state.requestedRootURL ?? state.rootURL, id: state.id,
           files: state.filesURL)
       }
+      reconnectRetries.removeValue(forKey: state.id)?.cancel()
       forgetMissingWorkspace(state)
       pendingRoots.remove(Control.norm(state.root))
       if let requestedRoot = state.requestedRoot {
@@ -1499,10 +1843,11 @@ public actor Daemon {
       }
       return .object(["root": .string(state.root), "repo": .string(state.repo)])
     }
-    // Stop it before its record goes: a download still running would write
-    // the state back and resurrect the workspace.
-    await mount.retire()
+    // Stop it before its record goes: a download or reconnect retry still
+    // running would write the state back and resurrect the workspace.
     let state = await mount.state()
+    reconnectRetries.removeValue(forKey: state.id)?.cancel()
+    await mount.retire()
     // Gone first, so File Provider drops the workspace's folder.
     do {
       try FileManager.default.removeItem(at: store.workspaceFile(id: state.id))
@@ -2042,7 +2387,8 @@ public actor Daemon {
       + paddedHex(UInt64.random(in: .min ... .max), width: 16)
     try DaemonInfo(
       port: server.port, secret: secret,
-      pid: UInt32(ProcessInfo.processInfo.processIdentifier)
+      pid: UInt32(ProcessInfo.processInfo.processIdentifier),
+      binary: binary
     ).save()
     FileHandle.standardError.write(Data(
       "cairnd: listening on 127.0.0.1:\(server.port), \(live.count) workspace(s)\n".utf8))
@@ -2072,8 +2418,8 @@ public actor Daemon {
       let request = try LoopbackHTTP.readRequest(connection)
       let allowed = request.header("x-cairn-secret") == secret
       let command = String(request.target.drop(while: { $0 == "/" }))
-      let status: Int
-      let out: JSONValue
+      var status: Int
+      var out: JSONValue
       if !allowed {
         status = 403
         out = .object(["error": .string("wrong secret")])
@@ -2084,28 +2430,62 @@ public actor Daemon {
         } catch {
           input = .null
         }
-        if command == "status-text" {
-          do {
-            let text = StatusText.render(try await self.controlStatus(input))
-            let response = LoopbackResponse(
-              status: 200, contentType: "text/plain; charset=utf-8",
-              body: Data(text.utf8))
-            try LoopbackHTTP.respond(connection, response)
-          } catch {
-            let errorBody = try JSONValue.object(["error": .string("\(error)")]).encoded()
-            let response = LoopbackResponse(
-              status: 400, contentType: "application/json", body: errorBody)
-            try LoopbackHTTP.respond(connection, response)
+        // The client speaks one request per connection. Once that connection
+        // is gone there is no answer to deliver, and abandoning a timeout must
+        // cancel the queued or running workspace operation rather than let a
+        // ghost push or scan wake up later and write.
+        func cancellingWhenPeerDisconnects<T: Sendable>(
+          _ body: @escaping @Sendable () async -> T
+        ) async -> T {
+          let operation = Task {
+            await body()
           }
+          let disconnectWatch = Task.detached {
+            while !operation.isCancelled {
+              if connection.peerClosed() {
+                operation.cancel()
+                return
+              }
+              do {
+                try await Task.sleep(nanoseconds: 50_000_000)
+              } catch {
+                return
+              }
+            }
+          }
+          let value = await operation.value
+          disconnectWatch.cancel()
+          _ = await disconnectWatch.value
+          return value
+        }
+        if command == "status-text" {
+          let response = await cancellingWhenPeerDisconnects {
+            do {
+              let text = StatusText.render(try await self.controlStatus(input))
+              return LoopbackResponse(
+                status: 200, contentType: "text/plain; charset=utf-8",
+                body: Data(text.utf8))
+            } catch {
+              let errorBody =
+                (try? JSONValue.object(["error": .string("\(error)")]).encoded())
+                ?? Data("{\"error\":\"status failed\"}".utf8)
+              return LoopbackResponse(
+                status: 400, contentType: "application/json", body: errorBody)
+            }
+          }
+          try LoopbackHTTP.respond(connection, response)
           return
         }
-        do {
-          out = try await self.handle(command, input)
-          status = 200
-        } catch {
-          status = 400
-          out = .object(["error": .string("\(error)")])
+        let answer = await cancellingWhenPeerDisconnects {
+          do {
+            return ControlCommandAnswer(status: 200, data: try await self.handle(command, input))
+          } catch {
+            return ControlCommandAnswer(
+              status: 400, data: JSONValue.object(["error": .string("\(error)")]))
+          }
         }
+        status = answer.status
+        out = answer.data
       }
       var body = Data()
       do {

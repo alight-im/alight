@@ -4,6 +4,7 @@ import Foundation
 #endif
 import Testing
 
+import CairnAPIExternalFramework
 @testable import CairnExternalFramework
 
 /// Tests for the control-protocol helpers, `browser_login`'s callback
@@ -16,8 +17,8 @@ struct ControlTests {
   @Test func testLoopbackCallbackRequiresExactStateAndSafeToken() {
     let state = String(repeating: "a", count: 48)
     #expect(
-      BrowserLogin.validCallback("state=\(state)&token=cairn_cli_valid_123", expectedState: state)
-        == "cairn_cli_valid_123")
+      BrowserLogin.validCallback("state=\(state)&token=cairn_cli_valid_123", expectedState: state)?
+        .token == "cairn_cli_valid_123")
     let bad: [String] = [
       "state=\(String(repeating: "b", count: 48))&token=cairn_cli_valid_123",
       "state=\(state)&token=browser_token",
@@ -117,6 +118,64 @@ struct ControlTests {
     #expect(badStatus == 403)
   }
 
+  /// Wedged-daemon recovery identifies process ids by executable image
+  /// before it signals them. The current test process is the only process a
+  /// test may safely inspect; the assertion is that the platform lookup is
+  /// the same executable the client itself reports.
+  @Test func testExecutablePathOfCurrentProcessIsInspectable() throws {
+    let pid = UInt32(ProcessInfo.processInfo.processIdentifier)
+    let ownExecutable = try Control.executablePath()
+    #expect(Control.executablePathOfProcess(pid) == ownExecutable)
+  }
+
+  /// A record pointing at the wrong executable must never be terminated,
+  /// however long ago its pid was written: pid reuse is exactly the case the
+  /// image check protects.
+  @Test func testWedgedDaemonTerminationRefusesAReusedPid() async throws {
+    let info = DaemonInfo(
+      port: 9, secret: "test", pid: UInt32(ProcessInfo.processInfo.processIdentifier),
+      binary: "/definitely/not/cairnd")
+    #expect(await Control.terminateWedgedDaemon(info) == false)
+  }
+
+  /// A lost daemon answer is uncertainty, not proof that a push never ran.
+  /// Only a connection refused before the request arrived may repeat it.
+  @Test func testALostPushAnswerIsNotRetriedBlindly() {
+    #expect(
+      !Control.retriesAfterDaemonDisconnect(
+        "push", error: URLError(.networkConnectionLost)))
+    #expect(
+      Control.retriesAfterDaemonDisconnect(
+        "push", error: URLError(.cannotConnectToHost)))
+    #expect(
+      Control.retriesAfterDaemonDisconnect(
+        "status", error: URLError(.networkConnectionLost)))
+    #expect(
+      !Control.retriesAfterDaemonDisconnect(
+        "sync", error: URLError(.networkConnectionLost)))
+  }
+
+  /// The daemon can tell a caller that abandoned its request from one still
+  /// waiting, without consuming a byte of the request protocol.
+  @Test func testPeerCloseIsVisibleWithoutConsumingTheConnection() throws {
+    var pair: [Int32] = [0, 0]
+    #if os(Linux)
+      let streamType = Int32(SOCK_STREAM.rawValue)
+    #else
+      let streamType = Int32(SOCK_STREAM)
+    #endif
+    try #require(socketpair(AF_UNIX, streamType, 0, &pair) == 0)
+    let connection = LoopbackConnection(descriptor: pair[0])
+    defer { connection.close() }
+    #expect(!connection.peerClosed())
+    #if canImport(Darwin)
+      Darwin.close(pair[1])
+    #elseif canImport(Glibc)
+      Glibc.close(pair[1])
+    #endif
+    #expect(connection.peerClosed())
+  }
+
   /// `LoopbackHTTP.accept(timeout:)` returns nil when the deadline passes —
   /// the `recv_timeout` the browser login loop waits on.
   @Test func testAcceptTimesOut() async throws {
@@ -125,5 +184,35 @@ struct ControlTests {
     let connection = try listener.accept(timeout: .milliseconds(100))
     #expect(connection == nil)
     #expect(ContinuousClock.now - started >= .milliseconds(50))
+  }
+
+  /// A long command may keep its connection open, but it may not hide a
+  /// daemon that cannot answer even ping. This server accepts both the
+  /// command and the watchdog probe and answers neither; the client surfaces
+  /// the same lost-daemon error its normal recovery path already handles.
+  @Test func testUnansweredCommandWatchesDaemonLiveness() async throws {
+    let listener = try LoopbackHTTP(port: 0)
+    let accepting = Task.detached {
+      var accepted: [LoopbackConnection] = []
+      while accepted.count < 2 {
+        guard let connection = try listener.accept() else { continue }
+        accepted.append(connection)
+      }
+      try await Task.sleep(nanoseconds: 1_000_000_000)
+      return accepted.count
+    }
+    let info = DaemonInfo(
+      port: listener.port, secret: "test",
+      pid: UInt32(ProcessInfo.processInfo.processIdentifier), binary: nil)
+
+    do {
+      _ = try await Control.tryCall(
+        info, "status", .object([:]), watchdogAfter: 0.05, pingTimeout: 0.2)
+      Issue.record("an unanswered daemon command unexpectedly succeeded")
+    } catch let error as URLError {
+      #expect(error.code == .networkConnectionLost)
+    }
+
+    #expect(try await accepting.value == 2)
   }
 }

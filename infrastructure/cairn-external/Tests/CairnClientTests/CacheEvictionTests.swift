@@ -319,7 +319,7 @@ private actor SnapshotFetchGate {
 struct SharedSnapshotFetchTests {
   @Test func concurrentWorkspacesShareOneInFlightFetchEvenAfterACallerLeaves() async throws {
     let scope = "shared-fetch-\(UUID().uuidString)"
-    let expected = [SnapshotFile(path: "dir/file.txt", blob: blobId(of: Data("contents".utf8)))]
+    let expected = [SnapshotFile(path: "dir/file.txt", blob: blobId(of: Data("contents".utf8)), executable: false)]
     let gate = SnapshotFetchGate()
     let operation: @Sendable () async throws -> [SnapshotFile] = {
       await gate.start()
@@ -355,7 +355,7 @@ struct SharedSnapshotFetchTests {
 
   @Test func concurrentWorkspacesShareOneSnapshotIndexConstruction() async throws {
     let scope = "shared-index-\(UUID().uuidString)"
-    let items = [SnapshotFile(path: "dir/file.txt", blob: blobId(of: Data("contents".utf8)))]
+    let items = [SnapshotFile(path: "dir/file.txt", blob: blobId(of: Data("contents".utf8)), executable: false)]
     let gate = SnapshotFetchGate()
     let operation: @Sendable () async throws -> Snapshot = {
       await gate.start()

@@ -303,11 +303,17 @@ public struct DaemonInfo: Codable, Sendable, Equatable {
   public var port: UInt16
   public var secret: String
   public var pid: UInt32
+  /// The daemon executable as it started. Recovery uses it to tell the
+  /// process this record belongs to from a reused pid before signalling it;
+  /// records written before the field existed fall back to the sibling
+  /// daemon path of the command doing the recovery.
+  public var binary: String?
 
-  public init(port: UInt16, secret: String, pid: UInt32) {
+  public init(port: UInt16, secret: String, pid: UInt32, binary: String? = nil) {
     self.port = port
     self.secret = secret
     self.pid = pid
+    self.binary = binary
   }
 
   public static func path(

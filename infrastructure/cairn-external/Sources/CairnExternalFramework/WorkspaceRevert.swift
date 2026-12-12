@@ -47,7 +47,7 @@ extension Workspace {
   /// so `cairn merge --abort` undoes it. The plan must be for this
   /// workspace's base, and no path it touches may have local edits.
   public func applyRevert(_ plan: JSONValue) async throws -> JSONValue {
-    await acquireOperation()
+    try await acquireOperation()
     defer { releaseOperation() }
     try SyncJournal.recover(state: state(), store: store)
     try await refuseUnresolved("revert")

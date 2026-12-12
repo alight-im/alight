@@ -3,8 +3,11 @@
 # client at the other end of QEMU's serial server. It connects to the
 # serial line's forwarded port, negotiates features, reads the register
 # file back exactly as the probe seeded it, replaces it and reads the
-# replacement back, reads and writes exact memory both ways, requires an
-# exact refusal of an out-of-range read and detaches. The machine's pass
+# replacement back, reads and writes exact memory both ways in hexadecimal
+# and binary form, requires exact memory-search first-occurrence and
+# not-found evidence, an exact memory checksum and exact breakpoint
+# insertion, refusal and removal dispatch evidence, requires an exact
+# refusal of an out-of-range read and detaches. The machine's pass
 # evidence is its own console's, checked by the harness outside this wire.
 # Exiting nonzero means the wire byte stream was not exactly what the
 # production byte pump was given.
@@ -19,7 +22,32 @@ memory_bytes = 2048
 
 
 def frame(payload):
-    return b"$" + payload + b"#" + ("%02x" % (sum(payload) & 0xFF)).encode("ascii")
+    # '$', '#' and '}' cannot appear literally inside a frame: the first two
+    # are frame boundaries and the third introduces the XOR-0x20 binary
+    # escape. The checksum covers the transmitted bytes, escape pair
+    # included, exactly as the stub's PacketReader validates it.
+    wire = bytearray()
+    for byte in payload:
+        if byte in (0x24, 0x23, 0x7D):
+            wire.append(0x7D)
+            wire.append(byte ^ 0x20)
+        else:
+            wire.append(byte)
+    return b"$" + bytes(wire) + b"#" + ("%02x" % (sum(wire) & 0xFF)).encode("ascii")
+
+
+def crc32_msb(data):
+    # The qCRC checksum: CRC-32 as defined by IEEE 802.3, most significant
+    # bit first, initial pattern 0xffffffff and no final inversion.
+    crc = 0xFFFFFFFF
+    for byte in data:
+        crc ^= byte << 24
+        for _ in range(8):
+            if crc & 0x80000000:
+                crc = ((crc << 1) ^ 0x04C11DB7) & 0xFFFFFFFF
+            else:
+                crc = (crc << 1) & 0xFFFFFFFF
+    return crc
 
 
 class Session:
@@ -160,6 +188,89 @@ require(hexbytes(reply) == written, "the written memory did not read back exactl
 reply = session.command(b"m0,10")
 require(hexbytes(reply) == seeded_memory[:0x10], "bytes beside the write changed")
 
+# The peer's own model of the flat memory: the seed with every write of
+# this session applied in order. Binary access, search and checksum
+# evidence below is exact because the peer independently predicts the
+# bytes the wire must carry, never because it trusts the wire.
+memory = bytearray(seeded_memory)
+memory[0x40:0x60] = written
+
+# Binary memory access both ways. The written block carries the three
+# byte values the wire has to escape ('$', '#' and '}'), a zero byte and
+# every high-bit shape, so the write exercises the stub's binary
+# unescaping rather than the hexadecimal text path, and the binary read
+# exercises its output escape.
+binary = bytes([
+    0x24, 0x23, 0x7D, 0x2A, 0x00, 0xFF, 0x01, 0x80,
+    0x24, 0x41, 0x23, 0x42, 0x7D, 0x43, 0x2A, 0x44,
+    0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC,
+    0x24, 0x23, 0x7D, 0x00, 0xFF, 0x10, 0x20, 0x30,
+])
+require(session.command(b"X100,20:" + binary) == b"OK",
+        "the binary memory write was refused")
+memory[0x100:0x120] = binary
+reply = session.command(b"x100,20")
+require(reply == binary, "the binary memory read does not match the binary write")
+reply = session.command(b"m100,20")
+require(hexbytes(reply) == binary,
+        "the hexadecimal read of binary-written memory differs")
+reply = session.command(b"m120,10")
+require(hexbytes(reply) == bytes(memory[0x120:0x130]),
+        "bytes beside the binary write changed")
+
+# Memory search is exact first-occurrence evidence against the model. The
+# pattern begins inside the binary-written block and carries escaped wire
+# bytes, so the search also exercises binary packet unescaping on this
+# path; the required answer is the model's own first occurrence wherever
+# the seeded bytes place it.
+pattern = bytes(memory[0x102:0x10C])
+expected = bytes(memory).find(pattern)
+require(expected >= 0, "the peer's own model lost the pattern it wrote")
+reply = session.command(b"qSearch:memory:0;%x;" % memory_bytes + pattern)
+require(reply == b"1," + ("%x" % expected).encode("ascii"),
+        "memory search did not find the model's exact first occurrence")
+
+# A pattern the model proves absent is exactly not-found. Flipping one
+# byte of a present pattern with the first XOR value the model excludes
+# keeps the case deterministic without trusting position luck.
+absent = None
+for flip in range(1, 256):
+    candidate = bytes(memory[0x104:0x10C])[:-1] + bytes([memory[0x10B] ^ flip])
+    if bytes(memory).find(candidate) < 0:
+        absent = candidate
+        break
+require(absent is not None, "the peer could not construct an absent pattern")
+reply = session.command(b"qSearch:memory:0;%x;" % memory_bytes + absent)
+require(reply == b"0", "a memory search for absent bytes was not reported not-found")
+
+# The memory checksum is the protocol's most-significant-bit-first CRC-32
+# of exactly the modelled range, initial pattern 0xffffffff with no final
+# inversion.
+reply = session.command(b"qCRC:0,100")
+require(reply == b"C" + ("%x" % crc32_msb(bytes(memory[:0x100]))).encode("ascii"),
+        "the memory checksum does not match the model")
+
+# Breakpoint mutation is exact dispatch evidence. The machine model accepts
+# exactly one software breakpoint of kind 4 inside its flat memory, so every
+# acceptance and refusal below proves the type, address and kind tuple the
+# packet parser handed the composition: a valid insertion, a duplicate of
+# the same tuple, the wrong type, the wrong kind, the exact removal and a
+# removal with nothing present.
+require(session.command(b"Z0,200,4") == b"OK",
+        "a valid software breakpoint insertion was refused")
+require(session.command(b"Z0,200,4").startswith(b"E"),
+        "a duplicate breakpoint insertion was not refused")
+require(session.command(b"Z1,200,4").startswith(b"E"),
+        "a hardware breakpoint insertion was not refused by the software-only model")
+require(session.command(b"Z0,200,8").startswith(b"E"),
+        "a breakpoint of a kind the model does not implement was not refused")
+require(session.command(b"Z0,%x,4" % memory_bytes).startswith(b"E"),
+        "an out-of-range breakpoint insertion was not refused")
+require(session.command(b"z0,200,4") == b"OK",
+        "a present software breakpoint's removal was refused")
+require(session.command(b"z0,200,4").startswith(b"E"),
+        "removing an absent breakpoint was not refused")
+
 # An out-of-range read is an exact refusal, never silent bytes.
 reply = session.command(b"m%x,10" % memory_bytes)
 require(reply.startswith(b"E"), "an out-of-range memory read was not refused")
@@ -168,5 +279,6 @@ require(reply.startswith(b"E"), "an out-of-range memory read was not refused")
 # own acknowledgement.
 require(session.command(b"D") == b"OK", "detach was refused")
 line.close()
-print("peer: exact register and memory reads and writes both ways, "
-      "an exact out-of-range refusal and a clean detach")
+print("peer: exact register and memory reads and writes both ways in hexadecimal "
+      "and binary form, exact memory-search, checksum and breakpoint dispatch "
+      "evidence, an exact out-of-range refusal and a clean detach")

@@ -249,6 +249,22 @@ public struct KernelRingChannelWork<Backend: PortRingBackend & PortNotifications
   }
 }
 
+/// A channel namespace whose asynchronous `Channel.call` path can consume
+/// completion-port capability evidence before final channel resolution under
+/// one handle-table serialization (Tarwin §9.3.2, §16.4). `authorizePort`
+/// runs first under that lock and returns zero when the completion target is
+/// authoritative; the pair resolution and locked body are then exactly
+/// `ChannelNamespace.withPair`. A ring-originated call whose completion was
+/// already reserved by its ring turn passes an authorizer that returns zero.
+public protocol ChannelCallNamespace: ChannelNamespace {
+  mutating func withPairForCall(
+    named: UInt64,
+    authorizePort: (inout HandleTable) -> UInt32,
+    _ body: (inout ChannelPair, inout HandleTable, (UnsafePointer<ObjectHeader>) -> Void) ->
+      CallResult
+  ) -> CallResult
+}
+
 /// The kernel's `Port.enter` context for ports whose rings carry channel
 /// operations (Tarwin §10.5 rule 2, §16.1): `KernelPortContext`, plus what
 /// the channel calls are composed over. A kernel with channels composes
@@ -282,7 +298,7 @@ public struct KernelRingChannelWork<Backend: PortRingBackend & PortNotifications
 /// (completion kind 3): the drain finishes the cancellation.
 @safe
 public struct KernelRingPortContext<
-  M: PortCallMachine, Space: ChannelNamespace, Memory: ChannelUserInput & ChannelUserOutput,
+  M: PortCallMachine, Space: ChannelCallNamespace, Memory: ChannelUserInput & ChannelUserOutput,
   Lifecycle: HandleRetirement, Transfers: ChannelPageTransfers
 > {
   public var ports: KernelPortContext<M>

@@ -23,6 +23,8 @@ actor BenchApi: WorkspaceApi {
   let blobs: [String: Data]
   let changedFilesByDirectory: [String: [SnapshotFile]]
   let packLatencyNanoseconds: UInt64
+  /// How many unrelated requests crowd the lost creation's recovery scan.
+  let recoveryCreations: Int
   /// How many `/files` requests and rows were answered: the server work a
   /// scan or sync costs.
   private(set) var filesRequestsServed = 0
@@ -32,10 +34,14 @@ actor BenchApi: WorkspaceApi {
   /// How many folder listings a scan or sync asked for. Status must scale
   /// through immutable file snapshots, not one of these per directory.
   private(set) var treeRequestsServed = 0
+  private var dropCreationAnswer: Bool
+  private var changesetSummaries: [UInt64: JSONValue] = [:]
+  private var changesetRevisions: [UInt64: [JSONValue]] = [:]
 
   init(
     items: [SnapshotFile], changes: [SnapshotFile] = [], newest: UInt64 = 1,
-    blobs: [String: Data] = [:], packLatencyNanoseconds: UInt64 = 1_000_000
+    blobs: [String: Data] = [:], packLatencyNanoseconds: UInt64 = 1_000_000,
+    recoveryCreations: Int = 0
   ) {
     self.items = items
     self.changes = changes
@@ -45,6 +51,18 @@ actor BenchApi: WorkspaceApi {
       file.path.split(separator: "/").dropLast().joined(separator: "/")
     }
     self.packLatencyNanoseconds = packLatencyNanoseconds
+    self.recoveryCreations = recoveryCreations
+    dropCreationAnswer = recoveryCreations > 0
+    if recoveryCreations > 0 {
+      // A real repository already has requests before this push. Their
+      // newest id is the recovery scan's floor, so unrelated history older
+      // than the POST is never read.
+      changesetSummaries[1000] = .object([
+        "id": .number(1000), "title": .string("already open before the push"),
+        "description": .string(""), "parent": .null, "state": .string("open"),
+        "createdAt": .number(Date().timeIntervalSince1970 - 60),
+      ])
+    }
   }
 
   private func row(_ item: SnapshotFile) -> JSONValue {
@@ -61,6 +79,29 @@ actor BenchApi: WorkspaceApi {
   }
 
   func get(_ path: String) async throws -> JSONValue {
+    if path.contains("/changesets?") {
+      let limit = query(path, "limit").flatMap(Int.init) ?? 500
+      let before = query(path, "before").flatMap(UInt64.init)
+      let newestFirst = changesetSummaries.keys.sorted(by: >).filter { id in
+        before.map { id < $0 } ?? true
+      }
+      let page = newestFirst.prefix(limit)
+      return .object([
+        "items": .array(page.compactMap { changesetSummaries[$0] }),
+        "next": page.last.map { .number(Double($0)) } ?? .null,
+      ])
+    }
+    if path.contains("/changesets/"),
+      let idText = path.components(separatedBy: "/changesets/").last?.split(separator: "/").first,
+      let id = UInt64(idText),
+      let summaryValue = changesetSummaries[id],
+      case .object(let summary) = summaryValue
+    {
+      return .object([
+        "changeset": .object(summary),
+        "revisions": .array(changesetRevisions[id] ?? []),
+      ])
+    }
     if path.contains("/files") {
       // As on the server, `path` walks a directory; naming a file itself
       // answers empty and the client falls back to its parent.
@@ -109,7 +150,46 @@ actor BenchApi: WorkspaceApi {
     return .null
   }
 
-  func post(_ path: String, body: JSONValue) async throws -> JSONValue { .null }
+  func post(_ path: String, body: JSONValue) async throws -> JSONValue {
+    if path.hasSuffix("/changesets"), dropCreationAnswer {
+      dropCreationAnswer = false
+      let createdAt = Date().timeIntervalSince1970
+      let recoveredId: UInt64 = 1001
+      changesetRevisions[recoveredId] = [
+        .object([
+          "number": .number(1),
+          "base": body["base"] ?? .null,
+          "kind": .string("push"),
+          "parentRevision": body["parentRevision"] ?? .null,
+          "ops": body["ops"] ?? .array([]),
+        ])
+      ]
+      changesetSummaries[recoveredId] = .object([
+        "id": .number(Double(recoveredId)),
+        "title": body["title"] ?? .null,
+        "description": body["description"] ?? .null,
+        "parent": body["parent"] ?? .null,
+        "state": .string("open"),
+        "createdAt": .number(createdAt),
+      ])
+      // Other clients keep creating requests while this client notices the
+      // dropped answer. The recovery scan has to pass those newer rows before
+      // it reaches the one this POST created.
+      for index in 0..<recoveryCreations {
+        let id = UInt64(index + 1002)
+        changesetSummaries[id] = .object([
+          "id": .number(Double(id)),
+          "title": .string("unrelated request \(id)"),
+          "description": .string(""),
+          "parent": .null,
+          "state": .string("open"),
+          "createdAt": .number(createdAt),
+        ])
+      }
+      throw URLError(.networkConnectionLost)
+    }
+    return .null
+  }
   func postBytes(_ path: String, _ body: Data) async throws -> JSONValue { .null }
   func bytes(_ path: String) async throws -> Data { Data() }
   func blob(_ id: String) async throws -> Data {
@@ -255,6 +335,9 @@ func usage() -> Never {
     snapshot-concurrent   thirty-two workspaces fetching one uncached snapshot together
     sync-apply            apply and commit --files incoming files with the undo log enabled
     fetch-prefetch        packed cache prefetch of every file's blob
+    push-recovery         reconcile a lost creation answer past --files newer
+                          unrelated requests
+    diff-pathological     diff a --files-line file rewritten with unrelated lines
     output-size           iterative measurement of a generated-output tree
     output-remove         iterative removal of a generated-output tree
     inode-renames         2,000 build-output renames with --files paths already
@@ -502,12 +585,17 @@ do {
     }
   }
   if options.cases.contains("status-cold") {
+    let treeRequestsBefore = await api.treeRequestsServed
     _ = try await measure(
-    label: options.label, caseName: "status-cold", files: options.files,
-    fileBytes: options.fileBytes, repeatIndex: 0, changes: { $0.changes.count }
-  ) {
-    try await workspace.status()
+      label: options.label, caseName: "status-cold", files: options.files,
+      fileBytes: options.fileBytes, repeatIndex: 0, changes: { $0.changes.count }
+    ) {
+      try await workspace.status()
     }
+    let treeRequests = await api.treeRequestsServed - treeRequestsBefore
+    print(
+      "{\"label\":\"\(jsonEscape(options.label))\",\"case\":\"status-cold-tree-requests\",\"files\":\(options.files),\"treeRequests\":\(treeRequests)}"
+    )
   }
   if options.cases.contains("status-warm") {
   for repeatIndex in 0..<options.repeats {
@@ -691,6 +779,59 @@ do {
         changes: { _ in options.files }
       ) {
         workspaceOutputBytes(root: workspaceRoot.path(percentEncoded: false), folder: ".build")
+      }
+    }
+  }
+  if options.cases.contains("push-recovery") {
+    let recoveryRoot = options.root.appendingPathComponent("push-recovery-tree", isDirectory: true)
+    try FileManager.default.createDirectory(at: recoveryRoot, withIntermediateDirectories: true)
+    let before = Data("before\n".utf8)
+    let after = Data("after\n".utf8)
+    let fileUrl = recoveryRoot.appendingPathComponent("file.txt")
+    try before.write(to: fileUrl)
+    let baseFile = SnapshotFile(
+      path: "file.txt", blob: blobId(of: before), executable: false,
+      size: UInt64(before.count))
+    let store = LocalStore(home: home)
+    try store.saveSnapshot(
+      SnapshotDocument(sequence: 1, items: [baseFile]), repo: "bench", sequence: 1, prefix: "")
+    try after.write(to: fileUrl)
+    for repeatIndex in 0..<options.repeats {
+      let recoveryApi = BenchApi(items: [baseFile], recoveryCreations: options.files)
+      let recovering = makeWorkspace(
+        root: recoveryRoot, home: home, api: recoveryApi, id: "push-recovery-\(repeatIndex)")
+      _ = try await measure(
+        label: options.label, caseName: "push-recovery", files: options.files,
+        fileBytes: options.fileBytes, repeatIndex: repeatIndex,
+        changes: { _ in options.files }
+      ) {
+        try await recovering.push(title: "recover the lost creation", target: .new)
+      }
+    }
+  }
+  if options.cases.contains("diff-pathological") {
+    let diffRoot = options.root.appendingPathComponent("diff-pathological-tree", isDirectory: true)
+    try FileManager.default.createDirectory(at: diffRoot, withIntermediateDirectories: true)
+    let before = Data((0..<options.files).map { "before-\($0)\n" }.joined().utf8)
+    let after = Data((0..<options.files).map { "after-\($0)\n" }.joined().utf8)
+    let fileUrl = diffRoot.appendingPathComponent("file.txt")
+    try after.write(to: fileUrl)
+    let baseFile = SnapshotFile(
+      path: "file.txt", blob: blobId(of: before), executable: false,
+      size: UInt64(before.count))
+    let store = LocalStore(home: home)
+    try store.saveSnapshot(
+      SnapshotDocument(sequence: 1, items: [baseFile]), repo: "bench", sequence: 1, prefix: "")
+    for repeatIndex in 0..<options.repeats {
+      let diffApi = BenchApi(items: [baseFile], blobs: [blobId(of: before): before])
+      let diffing = makeWorkspace(
+        root: diffRoot, home: home, api: diffApi, id: "diff-pathological-\(repeatIndex)")
+      _ = try await measure(
+        label: options.label, caseName: "diff-pathological", files: options.files,
+        fileBytes: options.fileBytes, repeatIndex: repeatIndex,
+        changes: { _ in 1 }
+      ) {
+        try await diffing.diff(only: [])
       }
     }
   }

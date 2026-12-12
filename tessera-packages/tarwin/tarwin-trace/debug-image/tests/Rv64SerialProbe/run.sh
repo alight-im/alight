@@ -4,9 +4,12 @@
 # production debugger byte pump carry a real remote-protocol session
 # against the host debugger over the machine's own serial port, which
 # QEMU serves on a host port. The host negotiates features, reads and
-# writes exact registers and memory both ways, is refused exactly out of
-# range and detaches; the machine's own pass evidence is the last bytes on
-# the same wire. A serial line has no handshake, checksum or
+# writes exact registers and memory both ways in hexadecimal and binary
+# form, requires exact memory-search, memory-checksum and
+# breakpoint-mutation evidence, is refused exactly out of range and
+# detaches; the machine's own pass
+# evidence is the last bytes on the same
+# wire. A serial line has no handshake, checksum or
 # retransmission of its own, so every framing, checksum and
 # acknowledgement rule exercised is the byte pump's alone.
 #

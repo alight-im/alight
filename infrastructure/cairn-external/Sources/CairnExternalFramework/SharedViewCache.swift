@@ -40,6 +40,77 @@ public enum StringInterner {
   }
 }
 
+/// One immutable answer being built once for every concurrent caller. The
+/// flight exists in the cache before its work starts, so even a computation
+/// that finishes immediately cannot race registration; every waiter receives
+/// the same result rather than some starting duplicate work.
+private struct SharedFetchOutcome<Value>: @unchecked Sendable {
+  var result: Result<Value, any Error>
+}
+
+private final class SharedFetchFlight<Value>: @unchecked Sendable {
+  private let lock = NSLock()
+  private var result: SharedFetchOutcome<Value>?
+  private var waiters: [UInt64: CheckedContinuation<SharedFetchOutcome<Value>, Never>] = [:]
+  private var cancelled: Set<UInt64> = []
+  private var nextWaiter: UInt64 = 0
+
+  func finish(_ result: Result<Value, any Error>) {
+    lock.lock()
+    guard self.result == nil else {
+      lock.unlock()
+      return
+    }
+    let outcome = SharedFetchOutcome(result: result)
+    self.result = outcome
+    let waiting = waiters
+    waiters.removeAll()
+    lock.unlock()
+    for waiter in waiting.values {
+      waiter.resume(returning: outcome)
+    }
+  }
+
+  /// The shared answer. Cancelling one waiter resumes only that waiter; the
+  /// immutable work itself continues for every caller still interested in it.
+  func value() async throws -> Value {
+    let id = lock.withLock {
+      let id = nextWaiter
+      nextWaiter += 1
+      return id
+    }
+    let result = await withTaskCancellationHandler {
+      await withCheckedContinuation { continuation in
+        lock.lock()
+        if let finished = self.result {
+          lock.unlock()
+          continuation.resume(returning: finished)
+        } else if cancelled.remove(id) != nil {
+          lock.unlock()
+          continuation.resume(returning: SharedFetchOutcome(result: .failure(CancellationError())))
+        } else {
+          waiters[id] = continuation
+          lock.unlock()
+        }
+      }
+    } onCancel: {
+      lock.lock()
+      if self.result != nil {
+        lock.unlock()
+        return
+      }
+      if let waiter = waiters.removeValue(forKey: id) {
+        lock.unlock()
+        waiter.resume(returning: SharedFetchOutcome(result: .failure(CancellationError())))
+      } else {
+        cancelled.insert(id)
+        lock.unlock()
+      }
+    }
+    return try result.result.get()
+  }
+}
+
 /// The daemon-wide memory copy of immutable `/files` answers. Rows at one
 /// sequence never change, and the disk copy under the shared snapshots
 /// directory already deduplicates the fetch itself; what it cannot
@@ -70,10 +141,10 @@ public final class SharedSnapshotItems: @unchecked Sendable {
   private var snapshots: [Key: Snapshot] = [:]
   /// The immutable answer currently being fetched, so fifty workspaces that
   /// miss together wait for one server round-trip rather than starting fifty.
-  private var fetches: [Key: Task<[SnapshotFile], Error>] = [:]
+  private var fetches: [Key: SharedFetchFlight<[SnapshotFile]>] = [:]
   /// A full-root index currently being built from rows already coalesced by
   /// `fetches`; indexing a monorepo is itself work fifty workspaces must share.
-  private var snapshotFetches: [Key: Task<Snapshot, Error>] = [:]
+  private var snapshotFetches: [Key: SharedFetchFlight<Snapshot>] = [:]
   /// Newest sequence stored per scope+repo+path, so older sequences can
   /// leave once the fleet has moved past them.
   private var newest: [String: UInt64] = [:]
@@ -118,47 +189,45 @@ public final class SharedSnapshotItems: @unchecked Sendable {
   }
 
   /// `operation`, coalesced with any concurrent construction of the same
-  /// immutable folder index. As with row fetches, completion belongs to the
-  /// unstructured task so a cancelled waiter cannot strand or duplicate it.
+  /// immutable folder index. Completion belongs to the unstructured task so
+  /// a cancelled waiter cannot strand or duplicate it.
   public func fetchSnapshot(
     scope: String, repo: String, sequence: UInt64, path: String,
     operation: @escaping @Sendable () async throws -> Snapshot
   ) async throws -> Snapshot {
     let key = Key(scope: scope, repo: repo, sequence: sequence, path: path)
-    // The synchronous half of joining the fetch, so no platform lock is
-    // taken directly in an asynchronous context.
-    enum Join {
-      case hit(Snapshot)
-      case running(Task<Snapshot, Error>)
+    enum FetchState {
+      case cached(Snapshot)
+      case running(SharedFetchFlight<Snapshot>, owner: Bool)
     }
-    let join: Join = {
-      lock.lock()
-      defer { lock.unlock() }
+    let state = lock.withLock {
       if let hit = snapshots[key] {
-        return .hit(hit)
+        return FetchState.cached(hit)
       }
       if let running = snapshotFetches[key] {
-        return .running(running)
+        return FetchState.running(running, owner: false)
       }
-      let started = Task {
-        do {
-          let built = try await operation()
-          self.storeSnapshot(built, scope: scope, repo: repo, sequence: sequence, path: path)
-          self.finishSnapshotFetch(key)
-          return built
-        } catch {
-          self.finishSnapshotFetch(key)
-          throw error
+      let flight = SharedFetchFlight<Snapshot>()
+      snapshotFetches[key] = flight
+      return FetchState.running(flight, owner: true)
+    }
+    switch state {
+    case .cached(let snapshot): return snapshot
+    case .running(let flight, let owner):
+      if owner {
+        Task {
+          do {
+            let built = try await operation()
+            self.storeSnapshot(built, scope: scope, repo: repo, sequence: sequence, path: path)
+            self.finishSnapshotFetch(key)
+            flight.finish(.success(built))
+          } catch {
+            self.finishSnapshotFetch(key)
+            flight.finish(.failure(error))
+          }
         }
       }
-      snapshotFetches[key] = started
-      return .running(started)
-    }()
-    switch join {
-    case .hit(let hit):
-      return hit
-    case .running(let task):
-      return try await task.value
+      return try await flight.value()
     }
   }
 
@@ -180,51 +249,45 @@ public final class SharedSnapshotItems: @unchecked Sendable {
   /// answer. The task is deliberately not a child of the first caller: that
   /// caller's cancellation must not make every other workspace retry, and a
   /// completed fetch remains valid for every caller because the answer cannot
-  /// change. Callers that arrive while it runs await the same task; callers
-  /// after it complete use the stored rows.
+  /// change. Callers that arrive while it runs await the same flight; callers
+  /// after it completes use the stored rows.
   public func fetch(
     scope: String, repo: String, sequence: UInt64, path: String,
     operation: @escaping @Sendable () async throws -> [SnapshotFile]
   ) async throws -> [SnapshotFile] {
     let key = Key(scope: scope, repo: repo, sequence: sequence, path: path)
-    // The synchronous half of joining the fetch, so no platform lock is
-    // taken directly in an asynchronous context.
-    enum Join {
-      case hit([SnapshotFile])
-      case running(Task<[SnapshotFile], Error>)
+    enum FetchState {
+      case rows([SnapshotFile])
+      case running(SharedFetchFlight<[SnapshotFile]>, owner: Bool)
     }
-    let join: Join = {
-      lock.lock()
-      defer { lock.unlock() }
+    let state = lock.withLock {
       if let hit = rows[key] {
-        return .hit(hit)
+        return FetchState.rows(hit)
       }
       if let running = fetches[key] {
-        return .running(running)
+        return FetchState.running(running, owner: false)
       }
-      // Completion is recorded by the fetch task itself, not by whichever
-      // caller happens to survive: a cancelled waiter must neither drop the
-      // immutable answer nor remove the in-flight marker while work is still
-      // running (which would let the next workspace start a duplicate).
-      let started = Task {
-        do {
-          let fetched = try await operation()
-          self.store(fetched, scope: scope, repo: repo, sequence: sequence, path: path)
-          self.finishFetch(key)
-          return fetched
-        } catch {
-          self.finishFetch(key)
-          throw error
+      let flight = SharedFetchFlight<[SnapshotFile]>()
+      fetches[key] = flight
+      return FetchState.running(flight, owner: true)
+    }
+    switch state {
+    case .rows(let cached): return cached
+    case .running(let flight, let owner):
+      if owner {
+        Task {
+          do {
+            let fetched = try await operation()
+            self.store(fetched, scope: scope, repo: repo, sequence: sequence, path: path)
+            self.finishFetch(key)
+            flight.finish(.success(fetched))
+          } catch {
+            self.finishFetch(key)
+            flight.finish(.failure(error))
+          }
         }
       }
-      fetches[key] = started
-      return .running(started)
-    }()
-    switch join {
-    case .hit(let hit):
-      return hit
-    case .running(let task):
-      return try await task.value
+      return try await flight.value()
     }
   }
 

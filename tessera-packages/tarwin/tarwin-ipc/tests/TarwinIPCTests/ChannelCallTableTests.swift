@@ -127,6 +127,12 @@ final class ChannelCallTableTests: XCTestCase {
     XCTAssertEqual(harness.begin(1), .duplicate)
     guard let _ = harness.open(3) else { return XCTFail("third open failed") }
     XCTAssertEqual(harness.begin(4), .noSpace)
+    // End capacity is measured only after deadline and duplicate evidence:
+    // validation never consumes capacity, even when the end is full.
+    XCTAssertEqual(harness.begin(1), .duplicate)
+    XCTAssertEqual(harness.begin(5, deadline: 8, now: 8), .expired)
+    XCTAssertEqual(harness.begin(1, deadline: 8, now: 8), .expired)
+    XCTAssertEqual(harness.table.count, 3)
     guard case .matched = harness.table.matchResponse(transaction: 2, now: 0) else {
       return XCTFail("match failed")
     }

@@ -165,6 +165,30 @@ final class ChannelSpaceTests: XCTestCase {
     kernel.reclaimAll()
   }
 
+  /// The asynchronous-call namespace consumes completion-port evidence
+  /// before final channel resolution under one table serialization. A port
+  /// refusal therefore cannot be masked by a channel name that raced invalid.
+  func testCallPairAuthorizesPortBeforeChannelResolution() {
+    let host = Host(channels: 1)
+    var kernel = Kernel(host, host.process(handles: 4))
+    var bodyRan = false
+    let refused = kernel.channels.withPairForCall(
+      named: 0xdead_beef,
+      authorizePort: { _ in 4 },
+      { _, _, _ in
+        bodyRan = true
+        return CallResult()
+      })
+    XCTAssertEqual(refused.status, status(4))
+    XCTAssertFalse(bodyRan)
+
+    let invalidChannel = kernel.channels.withPairForCall(
+      named: 0xdead_beef,
+      authorizePort: { _ in 0 },
+      { _, _, _ in CallResult() })
+    XCTAssertEqual(invalidChannel.status, status(2))
+  }
+
   /// Tarwin §16.1: a full queue refuses the write with `ShouldWait`, and
   /// `WRITABLE` is asserted again when a read frees space.
   func testAFullQueueRefusesUntilARead() {

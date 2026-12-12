@@ -268,15 +268,18 @@ struct DaemonUpkeepTests {
     try fixture.write(".build/debug/App.o", "object\n")
     _ = try await fixture.status()
 
+    // Capture the daemon actor alone: the test fixture itself is not a
+    // concurrency-safe value, while the actor is what both tasks use.
+    let daemon = fixture.daemon
     let removalTask = Task {
-      await fixture.daemon.freeOutput(bytesToFree: nil, minimumIdle: 0)
+      await daemon.freeOutput(bytesToFree: nil, minimumIdle: 0)
     }
     await gate.waitUntilStarted()
     #expect(gate.hasStarted)
 
     let pingAnswered = CompletionFlag()
     Task {
-      if let answer = try? await fixture.daemon.handle("ping", .object([:])),
+      if let answer = try? await daemon.handle("ping", .object([:])),
         answer["ok"]?.boolean == true
       {
         pingAnswered.answer()

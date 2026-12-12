@@ -146,6 +146,13 @@ struct BoundedWaitTests {
     #expect(try await backing.read(inode, offset: 0, size: 100) == contents)
   }
 
+  /// A cancellation-insensitive synchronous wait, kept out of the async
+  /// closure so the test can deliberately model a kernel wait that cancellation
+  /// cannot interrupt.
+  private static func sleepSynchronouslyForTest(seconds: TimeInterval) {
+    Thread.sleep(forTimeInterval: seconds)
+  }
+
   /// `withinBoundedWait` drops the loser of the race: a worker stuck in a
   /// synchronous wait cancellation cannot end does not hold the caller.
   /// The sleeper wakes eventually so the test suite is not left with a
@@ -159,7 +166,7 @@ struct BoundedWaitTests {
       ) {
         // A synchronous sleep answers task cancellation no more than a
         // kernel wait does: the caller must still hear the timeout.
-        Thread.sleep(forTimeInterval: 2)
+        Self.sleepSynchronouslyForTest(seconds: 2)
         return 42
       }
       Issue.record("a worker that never answers answered")

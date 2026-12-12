@@ -470,7 +470,7 @@ public actor View {
     let folders = try await SharedSnapshotItems.shared.fetchSnapshot(
       scope: cacheScope, repo: repo, sequence: sequence, path: prefix
     ) {
-      let items = try await self.snapshotItems(api: api, at: sequence, path: prefix)
+      let items = try await self.snapshotItems(api: api, at: sequence, path: self.prefix)
       return Self.makeSnapshot(items)
     }
     snapshots[sequence] = folders
@@ -581,7 +581,7 @@ public actor View {
         root.isEmpty || item.path == root || item.path.hasPrefix(root + "/")
       }
       do {
-        try store.saveSnapshot(
+        try self.store.saveSnapshot(
           SnapshotDocument(sequence: sequence, items: fetched),
           repo: repo, sequence: sequence, prefix: root)
       } catch {
@@ -645,23 +645,23 @@ public actor View {
       // Disk is inside the coalesced operation too: after a daemon restart,
       // fifty workspaces otherwise decode the same multi-hundred-thousand-row
       // cache at once before any of them can store the shared memory copy.
-      if let cached = store.loadSnapshot(
-        repo: repo, sequence: sequence, prefix: path)
+      if let cached = self.store.loadSnapshot(
+        repo: self.repo, sequence: sequence, prefix: path)
       {
         return cached.items
       }
       let fetched: [SnapshotFile]
-      if let older = store.newestSnapshot(repo: repo, before: sequence, prefix: path) {
+      if let older = self.store.newestSnapshot(repo: self.repo, before: sequence, prefix: path) {
         // A sync moves the base a few landings ahead: what changed in between
         // is small, the whole list is not.
-        fetched = try await carriedForward(older, to: sequence, path: path, api: api)
+        fetched = try await self.carriedForward(older, to: sequence, path: path, api: api)
       } else {
-        fetched = try await listedFiles(api: api, at: sequence, path: path)
+        fetched = try await self.listedFiles(api: api, at: sequence, path: path)
       }
       do {
-        try store.saveSnapshot(
+        try self.store.saveSnapshot(
           SnapshotDocument(sequence: sequence, items: fetched),
-          repo: repo, sequence: sequence, prefix: path)
+          repo: self.repo, sequence: sequence, prefix: path)
       } catch {
         // The cache is a shortcut only; a failed write just means the
         // next daemon asks the server again — Rust ignores the same

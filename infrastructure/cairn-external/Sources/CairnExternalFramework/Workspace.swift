@@ -666,6 +666,27 @@ private struct WorkspaceStateFileStamp: Equatable, Sendable {
   }
 }
 
+/// The exact write a push was about to make when the daemon last went away.
+/// The record is written before the POST and removed only after the workspace
+/// state records its answer, so a restart never has to guess whether repeating
+/// the operation would duplicate a revision or open a duplicate request.
+struct InterruptedPush: Codable {
+  var changeset: UInt64?
+  var title: String?
+  var description: String?
+  var base: UInt64
+  var ops: [JSONValue]
+  var resolution: Bool
+  var parent: UInt64?
+  var parentRevision: UInt64?
+  var origin: JSONValue?
+  var attemptedAt: Date
+  /// The newest request id known before creation began (0 when there was
+  /// none): recovery scans only ids above it, however long the daemon was
+  /// down afterwards.
+  var creationScanFloor: UInt64
+}
+
 /// A mounted workspace — `workspace.rs`'s `Mount`. The actor serializes all
 /// mutation; `push`/`sync`/`abortSync`/`markResolved` additionally take the
 /// operation gate so only one runs at a time per workspace.
@@ -707,7 +728,16 @@ public actor Workspace {
   private var fileHashesLastSaveAttempt: Date?
   /// One push, sync or fetch at a time per workspace (`op` in Rust).
   private var operationHeld = false
-  private var operationWaiters: [CheckedContinuation<Void, Never>] = []
+  /// Queued operation acquires. The Boolean continuation answer is whether
+  /// the waiter received the gate (`true`) or was cancelled out of the queue
+  /// (`false`); without that distinction cancellation either leaked the
+  /// waiter or made a cancelled push run as though it owned the workspace.
+  private var operationWaiters: [(id: UInt64, continuation: CheckedContinuation<Bool, Never>)] = []
+  /// Cancellation can land in the same instant as a handoff; these completions
+  /// make that order explicit until the awakened task itself has looked at its
+  /// cancellation state.
+  private var completedOperationWaiters: Set<UInt64> = []
+  private var nextOperationWaiter: UInt64 = 0
 
   /// The portion of the filesystem scan already observed, and the path
   /// coverage that answer is known to describe. Coverage is hierarchical:
@@ -885,7 +915,7 @@ public actor Workspace {
   /// Waits for the running operation, if any, and holds the workspace so
   /// that no other starts: the daemon is about to exit.
   public func quiesce() async {
-    await acquireOperation()
+    await acquireOperationUncancelled()
   }
 
   /// Holds the workspace like `quiesce`, but only when no push, sync or
@@ -896,21 +926,67 @@ public actor Workspace {
     return true
   }
 
-  func acquireOperation() async {
+  /// Take the operation gate, or throw away a wait whose task was cancelled.
+  /// Cancellation is part of the gate rather than a timeout bolted onto a
+  /// caller: a queued push that its daemon client abandoned must not wake up
+  /// later and still write its revision.
+  func acquireOperation() async throws {
+    try Task.checkCancellation()
     if !operationHeld {
       operationHeld = true
       return
     }
-    await withCheckedContinuation { continuation in
-      operationWaiters.append(continuation)
+    nextOperationWaiter += 1
+    let id = nextOperationWaiter
+    let granted: Bool = await withTaskCancellationHandler {
+      await withCheckedContinuation { continuation in
+        operationWaiters.append((id: id, continuation: continuation))
+      }
+    } onCancel: {
+      Task { await self.cancelOperationWaiter(id) }
     }
+    completedOperationWaiters.remove(id)
+    guard granted else { throw CancellationError() }
+    // Cancellation can land in the same instant as the handoff. Then this
+    // task did receive the gate, so it must pass it on before reporting the
+    // cancellation; simply returning here would wedge every later push.
+    guard !Task.isCancelled else {
+      releaseOperation()
+      throw CancellationError()
+    }
+  }
+
+  /// A cancellation-insensitive gate take for daemon quiescence. Quiescing
+  /// is itself the safe-shutdown invariant: abandoning that wait because the
+  /// shutdown task was cancelled must not make the caller believe the gate
+  /// is held, so this path deliberately waits it out.
+  private func acquireOperationUncancelled() async {
+    if !operationHeld {
+      operationHeld = true
+      return
+    }
+    nextOperationWaiter += 1
+    let id = nextOperationWaiter
+    let _: Bool = await withCheckedContinuation { continuation in
+      operationWaiters.append((id: id, continuation: continuation))
+    }
+    completedOperationWaiters.remove(id)
+  }
+
+  private func cancelOperationWaiter(_ id: UInt64) {
+    guard !completedOperationWaiters.contains(id) else { return }
+    guard let index = operationWaiters.firstIndex(where: { $0.id == id }) else { return }
+    let waiter = operationWaiters.remove(at: index)
+    waiter.continuation.resume(returning: false)
   }
 
   func releaseOperation() {
     if operationWaiters.isEmpty {
       operationHeld = false
     } else {
-      operationWaiters.removeFirst().resume()
+      let waiter = operationWaiters.removeFirst()
+      completedOperationWaiters.insert(waiter.id)
+      waiter.continuation.resume(returning: true)
     }
   }
 
@@ -1399,6 +1475,7 @@ public actor Workspace {
     } else {
       parent = nil
     }
+    try Task.checkCancellation()
     return Status(
       repo: st.repo,
       root: st.root,
@@ -1435,12 +1512,16 @@ public actor Workspace {
     #else
       var found = try await scanFilesystem(st, only: only)
     #endif
+    // The scan's work is complete here; persisting its accelerator must not
+    // keep a cancelled status or diff alive after the client has gone away.
+    try Task.checkCancellation()
     saveHashes()
     // A conflict's `path~ours` / `path~theirs` are part of the conflict.
     let sides = conflictSideFiles(st.merge)
     if !sides.isEmpty {
       found.0 = found.0.filter { !sides.contains($0.key) }
     }
+    try Task.checkCancellation()
     return found
   }
 
@@ -1936,7 +2017,9 @@ public actor Workspace {
   /// Inspect one directory completely. This is the bulk of a clean status
   /// scan — directory listing, `lstat`, cache comparison and, only when the
   /// cache cannot answer, an xattr probe — so it runs off the workspace actor
-  /// in a bounded group. It scales with metadata but not file size.
+  /// in a bounded group. Its base entries come from the scan's one immutable
+  /// file snapshot, never a tree request or cache read per directory. It
+  /// scales with metadata but not file size.
   private nonisolated static func scanDirectory(
     filesRoot: URL, input: DirectoryScanInput, view: View,
     snapshot: Snapshot, platform: any WorkspacePlatform, only: Pathspecs,
@@ -1967,7 +2050,13 @@ public actor Workspace {
     guard let names = listDirectory(fullDirectory) else { return scanned }
     var seen = Set<String>()
 
+    var entriesSinceCancellationCheck = 0
     for name in names {
+      entriesSinceCancellationCheck += 1
+      if entriesSinceCancellationCheck >= 128 {
+        entriesSinceCancellationCheck = 0
+        try Task.checkCancellation()
+      }
       let path = join(dir, name)
       seen.insert(name)
       if !view.covers(path) {
@@ -2161,6 +2250,7 @@ public actor Workspace {
     var scanned: [ScannedDirectory] = []
     scanned.reserveCapacity(inputs.count)
     for input in inputs {
+      try Task.checkCancellation()
       scanned.append(
         try await scanDirectory(
           filesRoot: filesRoot, input: input, view: view,
@@ -2183,6 +2273,7 @@ public actor Workspace {
     let chunkSize = 1000
     var chunkStart = 0
     while chunkStart < pending.count {
+      try Task.checkCancellation()
       let chunkEnd = min(chunkStart + chunkSize, pending.count)
       let chunk = Array(pending[chunkStart..<chunkEnd])
       chunkStart = chunkEnd
@@ -2275,6 +2366,7 @@ public actor Workspace {
       var running = 0
 
       while next < dirs.count || running > 0 {
+        try Task.checkCancellation()
         while running < workerCount && next < dirs.count {
           let end = min(next + chunkSize, dirs.count)
           let inputs = dirs[next..<end].map { dir in
@@ -2399,6 +2491,7 @@ public actor Workspace {
             // file made tiny-file trees allocate megabytes they never used.
             var buffer = [UInt8](repeating: 0, count: 1024 * 1024)
             for request in batch {
+              try Task.checkCancellation()
               let blob = try Self.streamedBlobId(of: request.readPath, buffer: &buffer)
               computedBatch.append(ComputedFileHash(key: request.key, blob: blob))
             }
@@ -2438,6 +2531,10 @@ public actor Workspace {
     }
     let hasher = BLAKE3()
     while true {
+      // A multi-gigabyte edit is one file of the scan, so the per-file check
+      // outside this loop is not enough: cancellation has to arrive inside
+      // the stream as well.
+      try Task.checkCancellation()
       let count = buffer.withUnsafeMutableBytes { bytes -> Int in
         guard let base = bytes.baseAddress else { return 0 }
         return read(descriptor, base, bytes.count)
@@ -2592,6 +2689,7 @@ public actor Workspace {
     let unmerged = st.merge?.conflicts ?? [:]
     for (path, conflict) in unmerged.sorted(by: { $0.key < $1.key })
     where within(path, only: only) {
+      try Task.checkCancellation()
       func side(_ blobId: String?) async throws -> String? {
         guard let blobId else { return "" }
         return String(data: try await self.blob(blobId), encoding: .utf8)
@@ -2614,13 +2712,14 @@ public actor Workspace {
       }
       let result = String(data: resultBytes, encoding: .utf8)
       if let ours, let theirs, let result {
-        out += combinedDiff(path: path, ours: ours, theirs: theirs, result: result)
+        out += try combinedDiff(path: path, ours: ours, theirs: theirs, result: result)
       } else {
         out += "diff --cc \(path)\nBinary files differ\n"
       }
     }
     for change in changes.sorted(by: { $0.key < $1.key }).map(\.value)
     where within(change.path, only: only) && unmerged[change.path] == nil {
+      try Task.checkCancellation()
       let path = change.path
       let baseEntry = try await view.entry(api: api, at: st.base, path: path)
       let sameBlobModified: Bool
@@ -2681,7 +2780,7 @@ public actor Workspace {
       if let oldText = String(data: before, encoding: .utf8),
         let newText = String(data: after, encoding: .utf8)
       {
-        let hunks = unifiedHunks(linesKeepingEnd(oldText), linesKeepingEnd(newText))
+        let hunks = try unifiedHunks(linesKeepingEnd(oldText), linesKeepingEnd(newText))
         if !hunks.isEmpty {
           out += "--- \(from)\n+++ \(to)\n\(hunks)"
           if !out.hasSuffix("\n") { out += "\n" }
@@ -2713,11 +2812,12 @@ public actor Workspace {
     title: String? = nil, description: String? = nil,
     target: PushTarget = .bound, only: [String] = []
   ) async throws -> JSONValue {
-    await acquireOperation()
+    try await acquireOperation()
     defer { releaseOperation() }
-    let st = state()
     try SyncJournal.recover(state: state(), store: store)
+    try await recoverInterruptedPush()
     try await refuseUnresolved("push")
+    let st = state()
     var (changes, _) = try await self.changes(st, only: only)
     changes = changes.filter { within($0.key, only: only) }
     if changes.isEmpty {
@@ -2771,6 +2871,7 @@ public actor Workspace {
       parent = nil
     }
 
+    try Task.checkCancellation()
     // What each changed path should hold after this push: its content
     // (and executable bit) or nothing.
     var wanted: [String: Content] = [:]
@@ -2797,7 +2898,9 @@ public actor Workspace {
         wanted[path] = .delete
       }
     }
+    try Task.checkCancellation()
     _ = try await api.uploadMissing(uploads)
+    try Task.checkCancellation()
 
     var ops: [JSONValue] = []
     var parentRevision: UInt64? = nil
@@ -2877,14 +2980,68 @@ public actor Workspace {
 
     let value: JSONValue
     if let changesetId = changeset {
-      value = try await api.post(
-        "/repos/\(repo)/changesets/\(changesetId)/revisions",
-        body: .object([
-          "base": .number(Double(st.base)),
-          "ops": .array(ops),
-          "resolution": .bool(st.task != nil),
-          "parentRevision": parentRevision.map { .number(Double($0)) } ?? .null,
-        ]))
+      // Repeating a push whose first answer never arrived is the normal case
+      // after a client or daemon restart. The request was already read above;
+      // exactly this revision in its history is the push's result, so no new
+      // revision is written at all.
+      if let already = request?["revisions"]?.array?
+        .filter({
+          revisionMatches(
+            $0, base: st.base, ops: ops, resolution: st.task != nil,
+            parentRevision: parentRevision)
+            // Once the workspace no longer carries the conflict task, an
+            // identical resolution already satisfies the content this push
+            // would write; repeating it as an ordinary revision is still a
+            // duplicate. While the task is active the kind stays strict,
+            // because only a resolution can close it.
+            || (st.task == nil
+              && revisionMatches(
+                $0, base: st.base, ops: ops, resolution: true,
+                parentRevision: parentRevision))
+        })
+        .max(by: {
+          ($0["number"]?.unsignedInteger ?? 0) < ($1["number"]?.unsignedInteger ?? 0)
+        }),
+        let number = already["number"]?.unsignedInteger
+      {
+        value = .object([
+          "changeset": .object(["id": .number(Double(changesetId))]),
+          "revision": .object(["number": .number(Double(number))]),
+        ])
+      } else {
+        try noteInterruptedPush(InterruptedPush(
+          changeset: changesetId, title: nil, description: nil, base: st.base, ops: ops,
+          resolution: st.task != nil, parent: parent, parentRevision: parentRevision,
+          origin: nil, attemptedAt: Date(), creationScanFloor: 0))
+        do {
+          value = try await api.post(
+            "/repos/\(repo)/changesets/\(changesetId)/revisions",
+            body: .object([
+              "base": .number(Double(st.base)),
+              "ops": .array(ops),
+              "resolution": .bool(st.task != nil),
+              "parentRevision": parentRevision.map { .number(Double($0)) } ?? .null,
+            ]))
+        } catch {
+          // A connection that never opened cannot have carried the write;
+          // reconciling then would risk adopting somebody else's identical
+          // revision. Every other failure is uncertain enough to read back.
+          guard !requestProvenNeverSent(error) else {
+            try? FileManager.default.removeItem(at: interruptedPushFile)
+            throw error
+          }
+          // A lost answer is not a lost revision: the server may have applied
+          // the POST and dropped the connection afterwards. Repeating that push
+          // blindly would add a duplicate revision, so first read the request
+          // back; exactly this revision in its history is the answer the POST
+          // meant to return. Any other failure surface is rethrown unchanged.
+          guard let recovered = try? await recoveredRevision(
+            escapedRepo: repo, changeset: changesetId, base: st.base, ops: ops,
+            resolution: st.task != nil, parentRevision: parentRevision)
+          else { throw error }
+          value = recovered
+        }
+      }
     } else {
       // A revert or reapply made here (`cairn revert --no-push`) names its
       // request, and links it to what it reverts.
@@ -2895,17 +3052,44 @@ public actor Workspace {
       else {
         throw ClientError("a new changeset request needs a title (-m)")
       }
-      value = try await api.post(
-        "/repos/\(repo)/changesets",
-        body: .object([
-          "title": .string(title),
-          "description": .string(description ?? ""),
-          "base": .number(Double(st.base)),
-          "ops": .array(ops),
-          "parent": parent.map { .number(Double($0)) } ?? .null,
-          "parentRevision": parentRevision.map { .number(Double($0)) } ?? .null,
-          "origin": origin.map(\.value) ?? .null,
-        ]))
+      let createBody: JSONValue = .object([
+        "title": .string(title),
+        "description": .string(description ?? ""),
+        "base": .number(Double(st.base)),
+        "ops": .array(ops),
+        "parent": parent.map { .number(Double($0)) } ?? .null,
+        "parentRevision": parentRevision.map { .number(Double($0)) } ?? .null,
+        "origin": origin.map(\.value) ?? .null,
+      ])
+      // The newest id before the POST is the lower bound of a later crash
+      // recovery scan. Without it a daemon restarted days later would read
+      // every request created in the meantime merely to prove whether this
+      // one POST landed. One row now bounds that error path forever.
+      let creationScanFloor = try await api.get(
+        "/repos/\(repo)/changesets?state=all&limit=1"
+      )["items"]?.array?.first?["id"]?.unsignedInteger ?? 0
+      let attemptedAt = Date()
+      try noteInterruptedPush(InterruptedPush(
+        changeset: nil, title: title, description: description ?? "", base: st.base, ops: ops,
+        resolution: st.task != nil, parent: parent, parentRevision: parentRevision,
+        origin: origin?.value, attemptedAt: attemptedAt, creationScanFloor: creationScanFloor))
+      do {
+        value = try await api.post("/repos/\(repo)/changesets", body: createBody)
+      } catch {
+        guard !requestProvenNeverSent(error) else {
+          try? FileManager.default.removeItem(at: interruptedPushFile)
+          throw error
+        }
+        // Creating the request has the same lost-answer shape as adding a
+        // revision, with a worse cost: a blind retry opens a duplicate
+        // request. Reconcile through the newest-first request index instead.
+        guard let recovered = try? await recoveredNewChangeset(
+          escapedRepo: repo, title: title, description: description ?? "",
+          base: st.base, ops: ops, parent: parent, parentRevision: parentRevision,
+          origin: origin?.value, attemptedAt: attemptedAt, creationScanFloor: creationScanFloor)
+        else { throw error }
+        value = recovered
+      }
     }
     let id = value["changeset"]?["id"]?.unsignedInteger
     try await update { state in
@@ -2913,6 +3097,9 @@ public actor Workspace {
       state.task = nil
       state.origin = nil
     }
+    // Only the durable state update ends the uncertain write. If the daemon
+    // dies before this line, the journal still represents the unanswered POST.
+    try? FileManager.default.removeItem(at: interruptedPushFile)
     return .object([
       "changeset": id.map { .number(Double($0)) } ?? .null,
       "parent": parent.map { .number(Double($0)) } ?? .null,
@@ -2922,6 +3109,171 @@ public actor Workspace {
       "base": .number(Double(st.base)),
       "resolution": .bool(st.task != nil),
     ])
+  }
+
+  private var interruptedPushFile: URL {
+    store.workspacesDirectory.appendingPathComponent("\(workspaceId).push.kten")
+  }
+
+  /// Reconcile the write whose answer or state update may have been lost with
+  /// the daemon. Until the server proves whether that exact write landed, a
+  /// new push is refused: repeating it is the operation that creates duplicate
+  /// revisions and duplicate requests.
+  private func recoverInterruptedPush() async throws {
+    guard FileManager.default.fileExists(atPath: interruptedPushFile.path(percentEncoded: false))
+    else { return }
+    guard let interrupted: InterruptedPush = store.load(InterruptedPush.self, from: interruptedPushFile)
+    else {
+      throw ClientError(
+        "the previous push's recovery journal is unreadable; not pushing again blindly")
+    }
+    let st = state()
+    let repo = percentEncode(st.repo)
+    do {
+      let recovered: JSONValue?
+      if let changeset = interrupted.changeset {
+        recovered = try await recoveredRevision(
+          escapedRepo: repo, changeset: changeset, base: interrupted.base, ops: interrupted.ops,
+          resolution: interrupted.resolution, parentRevision: interrupted.parentRevision)
+      } else {
+        guard let title = interrupted.title else {
+          try? FileManager.default.removeItem(at: interruptedPushFile)
+          return
+        }
+        recovered = try await recoveredNewChangeset(
+          escapedRepo: repo, title: title, description: interrupted.description ?? "",
+          base: interrupted.base, ops: interrupted.ops, parent: interrupted.parent,
+          parentRevision: interrupted.parentRevision, origin: interrupted.origin,
+          attemptedAt: interrupted.attemptedAt, creationScanFloor: interrupted.creationScanFloor)
+      }
+      if let recovered, let id = recovered["changeset"]?["id"]?.unsignedInteger {
+        try await update { state in
+          state.changeset = id
+          state.task = nil
+          state.origin = nil
+        }
+      }
+      // A complete negative answer is proof the POST never committed. Either
+      // way the journal has done its job; cleanup failure is retried naturally
+      // on the next push and must not fail this one.
+      try? FileManager.default.removeItem(at: interruptedPushFile)
+    } catch {
+      throw ClientError(
+        "the previous push may already have reached the server, but recovering it failed; not pushing again blindly",
+        underlying: error)
+    }
+  }
+
+  private func noteInterruptedPush(_ interrupted: InterruptedPush) throws {
+    try store.save(interrupted, to: interruptedPushFile)
+  }
+
+  /// The response a revision POST would have returned when the request's
+  /// history holds exactly the revision just sent, or nil when the failure
+  /// was not a lost answer to that POST. A concurrent writer may already
+  /// have added a newer revision; the lost write still happened, so the
+  /// match is looked up through the whole history rather than only at the
+  /// tip. Reconciliation deliberately reads the request rather than
+  /// retrying the write: revision application is not idempotent on the
+  /// wire, while the revision's content is the identity that matters here.
+  private func recoveredRevision(
+    escapedRepo: String, changeset: UInt64, base: UInt64, ops: [JSONValue],
+    resolution: Bool, parentRevision: UInt64?
+  ) async throws -> JSONValue? {
+    let request = try await api.get("/repos/\(escapedRepo)/changesets/\(changeset)")
+    guard let recovered = request["revisions"]?.array?
+      .filter({
+        revisionMatches(
+          $0, base: base, ops: ops, resolution: resolution,
+          parentRevision: parentRevision)
+      })
+      .max(by: {
+        ($0["number"]?.unsignedInteger ?? 0) < ($1["number"]?.unsignedInteger ?? 0)
+      }),
+      let number = recovered["number"]?.unsignedInteger
+    else { return nil }
+    return .object([
+      "changeset": .object(["id": .number(Double(changeset))]),
+      "revision": .object(["number": .number(Double(number))]),
+    ])
+  }
+
+  /// The response a changeset POST would have returned when a request made
+  /// since the POST began already holds exactly the revision that POST was
+  /// creating, or nil when the failure was not a lost answer. The list is
+  /// only read on this error path, newest first and only back to the newest
+  /// request known before the POST began; candidates are narrowed by title,
+  /// description and parent before any detail is fetched. Recovery therefore
+  /// costs concurrent creation activity, never the repository's whole
+  /// changeset history.
+  private func recoveredNewChangeset(
+    escapedRepo: String, title: String, description: String, base: UInt64,
+    ops: [JSONValue], parent: UInt64?, parentRevision: UInt64?, origin: JSONValue?,
+    attemptedAt: Date, creationScanFloor: UInt64
+  ) async throws -> JSONValue? {
+    // Server and client clocks can be minutes apart on a fleet machine.
+    // The grace only widens the error-path scan; the exact revision match
+    // is what decides whether a request in that window is the lost write.
+    let cutoff = attemptedAt.timeIntervalSince1970 - 300
+    var cursor: UInt64? = nil
+    repeat {
+      var path = "/repos/\(escapedRepo)/changesets?state=all&limit=500"
+      if let cursor {
+        path += "&before=\(cursor)"
+      }
+      let page = try await api.get(path)
+      var reachedEarlierCreations = false
+      for candidate in page["items"]?.array ?? [] {
+        guard let id = candidate["id"]?.unsignedInteger else { continue }
+        if id <= creationScanFloor {
+          reachedEarlierCreations = true
+          break
+        }
+        if creationScanFloor == 0,
+          let createdAt = candidate["createdAt"]?.double, createdAt < cutoff
+        {
+          reachedEarlierCreations = true
+          break
+        }
+        guard
+          candidate["state"]?.string != "landed",
+          candidate["state"]?.string != "abandoned",
+          candidate["title"]?.string == title,
+          (candidate["description"]?.string ?? "") == description,
+          candidate["parent"]?.unsignedInteger == parent
+        else { continue }
+        let detail = try await api.get("/repos/\(escapedRepo)/changesets/\(id)")
+        // An origin is part of the creation's identity. When the detail does
+        // not expose it, there is no proof this is the lost write, so a
+        // revert/reapply creation fails rather than adopting a lookalike.
+        if let origin {
+          guard detail["changeset"]?["origin"] == origin else { continue }
+        } else if let wireOrigin = detail["changeset"]?["origin"], !wireOrigin.isNull {
+          continue
+        }
+        guard detail["changeset"]?["title"]?.string == title,
+          (detail["changeset"]?["description"]?.string ?? "") == description,
+          detail["changeset"]?["parent"]?.unsignedInteger == parent,
+          let recovered = detail["revisions"]?.array?
+            .filter({
+              revisionMatches(
+                $0, base: base, ops: ops, resolution: false,
+                parentRevision: parentRevision)
+            })
+            .max(by: {
+              ($0["number"]?.unsignedInteger ?? 0) < ($1["number"]?.unsignedInteger ?? 0)
+            }),
+          let number = recovered["number"]?.unsignedInteger
+        else { continue }
+        return .object([
+          "changeset": .object(["id": .number(Double(id))]),
+          "revision": .object(["number": .number(Double(number))]),
+        ])
+      }
+      if reachedEarlierCreations { break }
+      cursor = page["next"]?.unsignedInteger
+    } while cursor != nil
+    return nil
   }
 
   /// The operations of `request`'s latest revision on paths outside
@@ -2990,7 +3342,7 @@ public actor Workspace {
 
   /// Rebases the workspace onto main.
   public func sync() async throws -> JSONValue {
-    await acquireOperation()
+    try await acquireOperation()
     defer { releaseOperation() }
     try SyncJournal.recover(state: state(), store: store)
     try await refuseUnresolved("sync")
@@ -3411,7 +3763,7 @@ public actor Workspace {
   /// Undoes the sync that left conflicts: the base goes back to what it was
   /// and every file the sync touched returns to how it was.
   public func abortSync() async throws -> JSONValue {
-    await acquireOperation()
+    try await acquireOperation()
     defer { releaseOperation() }
     let st = state()
     guard let merge = st.merge else {
@@ -3508,7 +3860,7 @@ public actor Workspace {
   /// the file as it is now is the result. Paths without a conflict are
   /// left alone.
   public func markResolved(only: [String]) async throws -> [String] {
-    await acquireOperation()
+    try await acquireOperation()
     defer { releaseOperation() }
     let st = state()
     let done = (st.merge?.conflicts.keys.sorted() ?? []).filter { within($0, only: only) }
@@ -3721,7 +4073,7 @@ public actor Workspace {
   /// placeholder attribute are hydrated.
   @discardableResult
   func hydratePlainFolderFiles(only: [String]) async throws -> [URL] {
-    await acquireOperation()
+    try await acquireOperation()
     defer { releaseOperation() }
     let st = state()
     let specs = only.isEmpty ? [st.prefix] : only
@@ -4522,6 +4874,35 @@ func latestRevision(_ request: JSONValue) -> JSONValue? {
   }
 }
 
+/// Whether a transport failure proves a write never reached the server.
+/// This deliberately mirrors `ClientApi`'s conservative non-idempotent-write
+/// rule: only a connection that never opened is proof; timeouts and lost
+/// connections are uncertainty and must be reconciled instead.
+func requestProvenNeverSent(_ error: any Error) -> Bool {
+  (error as? URLError)?.code == .cannotConnectToHost
+}
+
+/// Whether `revision` is exactly the revision a push intended to write.
+/// Revision application is not idempotent on the wire, so reconciliation
+/// after a lost answer must recognise the write by its whole identity —
+/// base, operation sequence, kind and parent tip — rather than by a newer
+/// revision number alone.
+func revisionMatches(
+  _ revision: JSONValue, base: UInt64, ops: [JSONValue], resolution: Bool,
+  parentRevision: UInt64?
+) -> Bool {
+  guard revision["base"]?.unsignedInteger == base,
+    revision["ops"]?.array == ops,
+    revision["kind"]?.string == (resolution ? "resolution" : "push")
+  else { return false }
+  if let parentRevision {
+    return revision["parentRevision"]?.unsignedInteger == parentRevision
+  }
+  // Older wire answers may omit an optional null member rather than writing
+  // JSON null; both encode the same absence of a parent tip.
+  return revision["parentRevision"] == nil || revision["parentRevision"]?.isNull == true
+}
+
 /// A revision's operations on paths outside `only`.
 func opsOutside(_ revision: JSONValue, only: [String]) -> [JSONValue] {
   (revision["ops"]?.array ?? []).filter { op in
@@ -5085,80 +5466,28 @@ func linesKeepingEnd(_ text: String) -> [String] {
   return lines
 }
 
-/// `diffy`'s line diff: Myers' O(ND) over whole lines (keeping their
-/// endings, so the diff knows when a file ends without a newline).
-func diffLines(from: [String], to: [String]) -> [LineOp] {
-  let fromCount = from.count
-  let toCount = to.count
-  if fromCount == 0 { return to.indices.map { .insert($0) } }
-  if toCount == 0 { return from.indices.map { .delete($0) } }
-  // The Myers trace: `trace[d]` is the frontier (furthest x per k) as it
-  // stood before step d, so backtracking can read the point each edit
-  // stepped from.
-  var trace: [[Int: Int]] = []
-  var frontier = [1: 0]
-  var depth = 0
-  let limit = fromCount + toCount
-  outer: for d in 0 ... limit {
-    trace.append(frontier)
-    var next: [Int: Int] = [:]
-    for k in stride(from: -d, through: d, by: 2) {
-      var x: Int
-      if k == -d || (k != d && (frontier[k - 1] ?? 0) < (frontier[k + 1] ?? 0)) {
-        x = frontier[k + 1] ?? 0
-      } else {
-        x = (frontier[k - 1] ?? 0) + 1
-      }
-      var y = x - k
-      while x < fromCount, y < toCount, from[x] == to[y] {
-        x += 1
-        y += 1
-      }
-      next[k] = x
-      if x >= fromCount, y >= toCount {
-        depth = d
-        break outer
-      }
-    }
-    frontier = next
-  }
-  // Backtrack from (fromCount, toCount) to (0, 0).
-  var ops: [LineOp] = []
-  var x = fromCount
-  var y = toCount
-  for d in stride(from: depth, through: 0, by: -1) {
-    let v = trace[d]
-    let k = x - y
-    let previousK: Int
-    if k == -d || (k != d && (v[k - 1] ?? 0) < (v[k + 1] ?? 0)) {
-      previousK = k + 1
-    } else {
-      previousK = k - 1
-    }
-    let previousX = v[previousK] ?? 0
-    let previousY = previousX - previousK
-    while x > previousX, y > previousY {
-      ops.append(.context(x - 1))
-      x -= 1
-      y -= 1
-    }
-    if d > 0 {
-      if x == previousX {
-        ops.append(.insert(previousY))
-        y -= 1
-      } else {
-        ops.append(.delete(previousX))
-        x -= 1
-      }
+/// `diffy`'s line diff over whole lines (keeping their endings, so the diff
+/// knows when a file ends without a newline). CairnMerge's bounded
+/// divide-and-conquer Myers implementation does the search: linear memory,
+/// with a coarse but valid fallback for pathologically unrelated spans rather
+/// than quadratic memory that wedges the workspace actor.
+func diffLines(from: [String], to: [String]) throws -> [LineOp] {
+  try Task.checkCancellation()
+  let operations = lineDiffOperations(from: from, to: to)
+  try Task.checkCancellation()
+  return operations.map { operation in
+    switch operation {
+    case .context(let index): return .context(index)
+    case .delete(let index): return .delete(index)
+    case .insert(let index): return .insert(index)
     }
   }
-  return ops.reversed()
 }
 
 /// `diffy::create_patch`'s hunks: `@@ -a,b +c,d @@` groups with three lines
 /// of context and the `\ No newline at end of file` markers.
-func unifiedHunks(_ from: [String], _ to: [String]) -> String {
-  let ops = diffLines(from: from, to: to)
+func unifiedHunks(_ from: [String], _ to: [String]) throws -> String {
+  let ops = try diffLines(from: from, to: to)
   if ops.allSatisfy(\.isContext) { return "" }
   // A hunk covers each change plus three context lines either way; runs
   // merge where their context windows touch.
@@ -5221,7 +5550,7 @@ func unifiedHunks(_ from: [String], _ to: [String]) -> String {
 /// Git's combined diff of `result` against two parents, here ours and
 /// theirs: `diff --cc`, `@@@` hunks, and one column per parent holding `+`
 /// (a line the parent lacks), `-` (a line only the parent has) or a space.
-func combinedDiff(path: String, ours: String, theirs: String, result: String) -> String {
+func combinedDiff(path: String, ours: String, theirs: String, result: String) throws -> String {
   let context = 3
   let lines = linesKeepingEnd(result)
   // For each parent: whether each result line is new to it, and the
@@ -5235,15 +5564,18 @@ func combinedDiff(path: String, ours: String, theirs: String, result: String) ->
     [[String]](repeating: [], count: lines.count + 1),
   ]
   for (parent, text) in [ours, theirs].enumerated() {
+    try Task.checkCancellation()
+    let parentLines = linesKeepingEnd(text)
+    let parentOps = try diffLines(from: parentLines, to: lines)
     var at = 0
-    for op in diffLines(from: linesKeepingEnd(text), to: lines) {
+    for op in parentOps {
       switch op {
       case .context: at += 1
       case .insert(let index):
         added[parent][index] = true
         at += 1
       case .delete(let index):
-        removed[parent][at].append(linesKeepingEnd(text)[index])
+        removed[parent][at].append(parentLines[index])
       }
     }
   }

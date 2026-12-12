@@ -3,9 +3,11 @@
 // a real remote-protocol session over a real serial port and a real wire.
 // The host is the debugger peer at the other end of QEMU's serial server:
 // it speaks the remote serial protocol — feature negotiation, exact
-// register reads and writes, exact memory reads and writes, an
-// out-of-range refusal and detach — against the production packet parser,
-// stop session and machine operations, then closes. The probe is the
+// register reads and writes, exact memory reads and writes in
+// hexadecimal and binary form, exact memory-search, memory-checksum
+// and breakpoint-mutation evidence, an out-of-range refusal and detach —
+// against the production packet parser, stop session and machine
+// operations, then closes. The probe is the
 // kernel, entered through PVH in long mode; the serial line has no
 // handshake, checksum or retransmission of its own, so every framing,
 // checksum and acknowledgement rule is the byte pump's, exercised against
@@ -121,6 +123,10 @@ func probeMain() -> UInt64 {
   var registerBytesWritten: UInt64 = 0
   var memoryBytesRead: UInt64 = 0
   var memoryBytesWritten: UInt64 = 0
+  var breakpointInsertions: UInt64 = 0
+  var breakpointRemovals: UInt64 = 0
+  var breakpointPresent = false
+  var breakpointAddress: UInt64 = 0
 
   // The wire protocol of the probe is the debugger's own: the production
   // byte pump parses framed remote-protocol packets out of the serial
@@ -165,7 +171,29 @@ func probeMain() -> UInt64 {
         return true
       },
       continueAll: { true },
-      stepAll: { true })
+      stepAll: { true },
+      setBreakpoint: { type, address, kind in
+        // The debuggee's breakpoint model is exact dispatch evidence:
+        // one software breakpoint of kind 4 inside the flat memory.
+        // Any other type, kind or address the packet parser hands down
+        // is refused, so the peer's acceptance and refusal evidence
+        // proves the exact tuple the wire carried.
+        guard type == .software, kind == 4, address < memoryWindowBytes,
+          !breakpointPresent
+        else { return false }
+        breakpointPresent = true
+        breakpointAddress = address
+        breakpointInsertions &+= 1
+        return true
+      },
+      clearBreakpoint: { type, address, kind in
+        guard type == .software, kind == 4, breakpointPresent,
+          address == breakpointAddress
+        else { return false }
+        breakpointPresent = false
+        breakpointRemovals &+= 1
+        return true
+      })
     if transport.connected { sessionOpened = true }
     // Detach closes the byte pump inside the protocol processing; the
     // session is finished once the session the peer opened has been
@@ -182,5 +210,9 @@ func probeMain() -> UInt64 {
   guard stopRequests == 1 else { return 5 }
   guard registerBytesRead > 0, registerBytesWritten > 0 else { return 6 }
   guard memoryBytesRead > 0, memoryBytesWritten > 0 else { return 7 }
+  // The session inserted exactly one breakpoint and removed exactly the
+  // one it inserted; every refusal the peer required never mutated the
+  // machine model.
+  guard breakpointInsertions == 1, breakpointRemovals == 1 else { return 8 }
   return 0
 }

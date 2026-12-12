@@ -258,7 +258,10 @@ public struct KernelCallSpace: ~Copyable, @unchecked Sendable {
   /// Reserve `transaction` on `end` before its request can be seen (the
   /// order of `ChannelCallTable`): the caller then reserves the call's
   /// completion with the reservation's attachment and calls `activate`, or
-  /// `abandon` when the port has no room.
+  /// `abandon` when the port has no room. Binding a previously unused end
+  /// measures pool storage first, as creation of its transaction state must;
+  /// once that storage exists, deadline and duplicate validation precede the
+  /// end's own call bound and never consume capacity.
   @_semantics("tarwin.context.any")
   public func begin(
     end: Int, transaction: UInt64, deadline: UInt64, port: UInt64, key: UInt64,

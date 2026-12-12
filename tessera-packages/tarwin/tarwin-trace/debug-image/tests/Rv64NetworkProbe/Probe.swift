@@ -5,8 +5,10 @@
 // user networking: it resolves the endpoint's address with ARP, completes
 // the TCP handshake and speaks the remote serial protocol — feature
 // negotiation, exact register reads and writes, exact memory reads and
-// writes, an out-of-range refusal and detach — against the production
-// packet parser, stop session and machine operations, then closes. The
+// writes in hexadecimal and binary form, exact memory-search,
+// memory-checksum and breakpoint-mutation evidence, an out-of-range
+// refusal and detach — against the production packet parser, stop
+// session and machine operations, then closes. The
 // probe is the kernel, in supervisor mode as the machine's SBI firmware
 // enters it; the wire endpoint's retransmission, acknowledgement and
 // teardown rules and the byte pump's framing are exercised against a peer
@@ -150,6 +152,10 @@ func probeMain() -> UInt64 {
   var registerBytesWritten: UInt64 = 0
   var memoryBytesRead: UInt64 = 0
   var memoryBytesWritten: UInt64 = 0
+  var breakpointInsertions: UInt64 = 0
+  var breakpointRemovals: UInt64 = 0
+  var breakpointPresent = false
+  var breakpointAddress: UInt64 = 0
 
   // The wire protocol of the probe is the debugger's own: the production
   // byte pump parses framed remote-protocol packets out of the production
@@ -206,6 +212,28 @@ func probeMain() -> UInt64 {
         },
         continueAll: { true },
         stepAll: { true },
+        setBreakpoint: { type, address, kind in
+          // The debuggee's breakpoint model is exact dispatch evidence:
+          // one software breakpoint of kind 4 inside the flat memory.
+          // Any other type, kind or address the packet parser hands down
+          // is refused, so the peer's acceptance and refusal evidence
+          // proves the exact tuple the wire carried.
+          guard type == .software, kind == 4, address < memoryWindowBytes,
+            !breakpointPresent
+          else { return false }
+          breakpointPresent = true
+          breakpointAddress = address
+          breakpointInsertions &+= 1
+          return true
+        },
+        clearBreakpoint: { type, address, kind in
+          guard type == .software, kind == 4, breakpointPresent,
+            address == breakpointAddress
+          else { return false }
+          breakpointPresent = false
+          breakpointRemovals &+= 1
+          return true
+        },
         emitFrame: { length, byte in
           if !device.transmitFrame(length: length, byte: byte) {
             transmitFailed = true
@@ -241,5 +269,9 @@ func probeMain() -> UInt64 {
   guard stopRequests == 1 else { return 13 }
   guard registerBytesRead > 0, registerBytesWritten > 0 else { return 18 }
   guard memoryBytesRead > 0, memoryBytesWritten > 0 else { return 19 }
+  // The session inserted exactly one breakpoint and removed exactly the
+  // one it inserted; every refusal the peer required never mutated the
+  // machine model.
+  guard breakpointInsertions == 1, breakpointRemovals == 1 else { return 20 }
   return 0
 }

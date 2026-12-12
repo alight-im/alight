@@ -11,7 +11,9 @@ import Testing
 struct FileProviderCleanupTests {
   private actor Calls {
     var count = 0
+    var failing = false
     func record() { count += 1 }
+    func setFailing(_ value: Bool) { failing = value }
   }
 
   private func home() throws -> (URL, LocalStore) {
@@ -54,6 +56,43 @@ struct FileProviderCleanupTests {
     await daemon.leaveFileProvider()
 
     #expect(await calls.count == 1)
+  }
+
+  /// macOS can keep the File Provider service unavailable for hours. A
+  /// failure is remembered and the next daemon starts do not multiply the
+  /// same domain removal attempt (and its identical log error) by restart
+  /// count; once the backoff has expired the cleanup is retried for real.
+  @Test func failedDomainCleanupBacksOffAndEventuallyRetries() async throws {
+    let (scratch, store) = try home()
+    defer { try? FileManager.default.removeItem(at: scratch) }
+    let inProvider = scratch.appendingPathComponent("Library/CloudStorage/Cairn/ws")
+    try store.saveWorkspace(workspace(root: inProvider))
+    let calls = Calls()
+    await calls.setFailing(true)
+    let daemon = Daemon(
+      store: store, api: HistoryApi([:]),
+      removeFileProviderDomains: { _ in
+        await calls.record()
+        if await calls.failing { throw ClientError("file provider unavailable") }
+      })
+
+    await daemon.leaveFileProvider()
+    await daemon.leaveFileProvider()
+    #expect(await calls.count == 1)
+
+    let backoffURL = store.home.appendingPathComponent("file-provider-cleanup.kten")
+    let backoff = try #require(store.load(FileProviderCleanupState.self, from: backoffURL))
+    try store.save(
+      FileProviderCleanupState(
+        failures: backoff.failures,
+        lastFailureAt: Date().timeIntervalSince1970 - 2 * 24 * 3600),
+      to: backoffURL)
+    await calls.setFailing(false)
+
+    await daemon.leaveFileProvider()
+
+    #expect(await calls.count == 2)
+    #expect(store.load(FileProviderCleanupState.self, from: backoffURL) == nil)
   }
 }
 

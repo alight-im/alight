@@ -215,21 +215,35 @@ public struct ChannelCallTable: ~Copyable {
   /// Begin a call before the request is visible. A transaction remains
   /// reserved even if the direct-switch handoff runs the server immediately;
   /// no response can therefore arrive before the matcher knows about it.
+  /// Validation precedence is fixed before the end's capacity is measured:
+  /// ownership-shape evidence, then an already-passed deadline, then a
+  /// duplicate live transaction, and only then the end's call bound.
+  /// Validation never consumes capacity, including when the end is full.
   public mutating func begin(
     transaction: UInt64, deadline: UInt64, port: UInt64, key: UInt64,
     response: ChannelCallResponse, now: UInt64
   ) -> ChannelCallBeginResult {
     guard response.process != 0 else { return .invalidProcess }
-    guard freeHead >= 0 else { return .noSpace }
+    // Validation never consumes end capacity. The transaction table already
+    // orders an expired deadline and then a duplicate before its own slot
+    // measurement; because its fixed extent is the same extent as the outer
+    // response slots, reaching `.noSpace` there is exactly this end's
+    // post-validation capacity refusal. Choosing the outer slot here is not
+    // consumption: it is committed only after `.opened`.
     let index = freeHead
-    var generation = slots[index].generation &+ 1
-    if generation == 0 { generation = 1 }
-    let context = attachment(index: index, generation: generation)
+    var generation: UInt32 = 0
+    var context: UInt64 = 0
+    if index >= 0 {
+      generation = slots[index].generation &+ 1
+      if generation == 0 { generation = 1 }
+      context = attachment(index: index, generation: generation)
+    }
     switch transactions.open(
       transaction: transaction, deadline: deadline, port: port, key: key,
       context: context, now: now)
     {
     case .opened(let transactionToken):
+      precondition(index >= 0, "transaction storage and response storage diverged")
       freeHead = slots[index].nextFree
       slots[index].nextFree = -1
       slots[index].generation = generation

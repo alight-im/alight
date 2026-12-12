@@ -268,7 +268,7 @@ private func findMiddleSnake(
   for d in 0..<dMax {
     // Both sweeps together step through about `2 * (d + 1)` k-lines.
     budget -= 2 * (d + 1)
-    if budget <= 0 { return nil }
+    if budget <= 0 || Task.isCancelled { return nil }
     // Forward path
     var k = d
     while k >= -d {
@@ -411,6 +411,51 @@ private func myersDiff(old: [Int], new: [Int]) -> [DiffOp] {
     new: new, newRange: IndexRange(offset: 0, length: new.count),
     vf: &vf, vb: &vb, budget: &budget, solution: &solution)
   return solution
+}
+
+/// One operation of a line-oriented two-way diff, exposed for callers that
+/// render patches rather than merge content. Indexes are in the input whose
+/// operation they name; context indexes the old input.
+public enum LineDiffOperation: Equatable, Sendable {
+  case context(Int)
+  case delete(Int)
+  case insert(Int)
+}
+
+/// A bounded Myers diff over whole lines. The divide-and-conquer search is
+/// linear in memory, and a pathologically unrelated span degrades to one
+/// valid coarse delete/insert instead of quadratic time and memory. Line
+/// identity is exact bytes of the caller's strings; no normalization is done.
+public func lineDiffOperations(from oldLines: [String], to newLines: [String]) -> [LineDiffOperation] {
+  var classifier: [String: Int] = [:]
+  func ids(_ lines: [String]) -> [Int] {
+    lines.map { line in
+      if let id = classifier[line] { return id }
+      let id = classifier.count
+      classifier[line] = id
+      return id
+    }
+  }
+  let oldIDs = ids(oldLines)
+  let newIDs = ids(newLines)
+  var operations: [LineDiffOperation] = []
+  for operation in diffSlice(old: oldIDs, new: newIDs) {
+    switch operation {
+    case .equal(let old, _):
+      for offset in 0..<old.length {
+        operations.append(.context(old.offset + offset))
+      }
+    case .delete(let old):
+      for offset in 0..<old.length {
+        operations.append(.delete(old.offset + offset))
+      }
+    case .insert(let new):
+      for offset in 0..<new.length {
+        operations.append(.insert(new.offset + offset))
+      }
+    }
+  }
+  return operations
 }
 
 // MARK: diff compaction
