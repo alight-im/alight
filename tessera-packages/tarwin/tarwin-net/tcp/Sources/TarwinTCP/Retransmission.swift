@@ -167,6 +167,11 @@ public struct TcpFlightTable {
   /// Sequence units neither fully SACKed nor lost: congestion-window
   /// flight size in sequence units.
   public private(set) var outstandingUnits = 0
+  /// Application payload bytes still owned by the scoreboard. Unlike
+  /// `outstandingUnits` this excludes SYN/FIN control units and is not
+  /// reduced by loss or selective acknowledgment: Nagle's question is
+  /// whether previously accepted data remains cumulatively unacknowledged.
+  public private(set) var payloadBytes = 0
   public private(set) var lostUnits = 0
   public private(set) var selectivelyAcknowledgedUnits = 0
   private var sendFirst = 0
@@ -256,6 +261,7 @@ public struct TcpFlightTable {
       outstandingUnits += flight.sequenceUnits
       linkSendOrder(slot: slot)
     }
+    payloadBytes += flight.payloadBytes
     return true
   }
 
@@ -302,6 +308,7 @@ public struct TcpFlightTable {
       guard flight.end.isAtOrBefore(ack) else { break }
       result.sequenceUnits += flight.sequenceUnits
       result.payloadBytes += flight.payloadBytes
+      payloadBytes -= flight.payloadBytes
       result.flightsRemoved += 1
       result.newestDelivered = flight
       delivered(flight)
@@ -349,6 +356,7 @@ public struct TcpFlightTable {
     selectivelyAcknowledgedUnits -= sackCoverage
     result.sequenceUnits += unitsAdvanced
     result.payloadBytes += payloadAdvanced
+    payloadBytes -= payloadAdvanced
     result.partialFlightAdvanced = true
     records[slot(0)] = flight
     return result

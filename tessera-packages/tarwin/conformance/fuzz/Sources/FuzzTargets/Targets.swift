@@ -40,7 +40,7 @@ public func fuzzDrivers() -> [FuzzDriver] {
     FuzzDriver(TvmmFsFuzz.self), FuzzDriver(TvmmVsockFuzz.self), FuzzDriver(TvmmIommuFuzz.self),
     FuzzDriver(TvmmTpmFuzz.self),
     FuzzDriver(GpuMemoryFuzz.self), FuzzDriver(GpuFenceFuzz.self), FuzzDriver(GpuDoorbellFuzz.self), FuzzDriver(GpuQueueFuzz.self),
-    FuzzDriver(PowerWakeFuzz.self), FuzzDriver(ObjectHandleFuzz.self), FuzzDriver(PackagingFuzz.self), FuzzDriver(PackagingPlanningFuzz.self), FuzzDriver(PackagingArchiveFuzz.self), FuzzDriver(PackagingEvidenceFuzz.self), FuzzDriver(PackagingInventoryFuzz.self), FuzzDriver(ChannelWireFuzz.self), FuzzDriver(ServiceCallFuzz.self),
+    FuzzDriver(PowerWakeFuzz.self), FuzzDriver(ObjectHandleFuzz.self), FuzzDriver(PackagingFuzz.self), FuzzDriver(PackagingPlanningFuzz.self), FuzzDriver(PackagingArchiveFuzz.self), FuzzDriver(PackagingEvidenceFuzz.self), FuzzDriver(PackagingEvidenceSetFuzz.self), FuzzDriver(PackagingInventoryFuzz.self), FuzzDriver(ChannelWireFuzz.self), FuzzDriver(ServiceCallFuzz.self),
     FuzzDriver(SyncWaitFuzz.self), FuzzDriver(JournalFuzz.self), FuzzDriver(SyscallDispatchFuzz.self), FuzzDriver(BlockFuzz.self),
   ]
 }

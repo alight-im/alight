@@ -249,6 +249,9 @@ public struct TcpConnectionCore {
   /// retransmission is dataless; whatever the SYN/ACK leaves unacknowledged
   /// becomes the first ordinary post-handshake data retransmission.
   private var fastOpenDataInSyn = false
+  /// RFC 7413 cookie-validated passive opens may send response data before
+  /// the handshake's final ACK. Ordinary SYN-RECEIVED state never can.
+  private var fastOpenServerDataAllowed = false
   /// Newest opaque Fast Open cookie the peer sent on a SYN/ACK. Composition
   /// caches it against the exact remote address for a later open; transport
   /// never interprets server cookie bytes.
@@ -406,7 +409,7 @@ public struct TcpConnectionCore {
     handler: TcpEmitHandler
   ) {
     var actualFlags = flags
-    if state.synchronized || flags.contains(.syn) || flags.contains(.rst) {
+    if state.synchronized || state == .synReceived || flags.contains(.syn) || flags.contains(.rst) {
       if !flags.contains(.syn), !flags.contains(.rst) { actualFlags.insert(.ack) }
     }
     actualFlags = feedbackFlags(base: actualFlags, accurateAce: accurateAce)
@@ -465,6 +468,7 @@ public struct TcpConnectionCore {
     guard state == .closed else { return false }
     fastOpenOption = nil
     fastOpenDataInSyn = false
+    fastOpenServerDataAllowed = false
     state = .synSent
     localWindowScale = min(configuration.localWindowScale, 14)
     timestamps = configuration.timestamps
@@ -504,6 +508,7 @@ public struct TcpConnectionCore {
     let accepted = sendBuffer.append(boundedPayload)
     fastOpenOption = cookie.map { .cookie($0) } ?? .request
     fastOpenDataInSyn = accepted > 0
+    fastOpenServerDataAllowed = false
     state = .synSent
     localWindowScale = min(configuration.localWindowScale, 14)
     timestamps = configuration.timestamps
@@ -533,7 +538,7 @@ public struct TcpConnectionCore {
   ) -> Bool {
     openPassiveImplementation(
       syn: segment, acceptSynPayload: false, fastOpenAnswer: nil,
-      ipMark: ipMark, now: now, emit: handler)
+      fastOpenServer: false, ipMark: ipMark, now: now, emit: handler)
   }
 
   /// Begin the server half of an RFC 7413 passive open. The listener or
@@ -541,7 +546,9 @@ public struct TcpConnectionCore {
   /// `acceptSynPayload`; transport deliberately does not know client address
   /// policy. Accepted SYN payload enters the receive ring at once, so the
   /// SYN/ACK acknowledges exactly the contiguous prefix the ring admitted
-  /// and the application can read before the handshake's final ACK. An
+  /// and the application can read before the handshake's final ACK. The
+  /// cookie validation also authorizes response payload in SYN-RECEIVED;
+  /// such segments carry the ordinary acknowledgment of the peer's SYN. An
   /// invalid or absent cookie must use ordinary `openPassive`, which makes
   /// the peer retransmit the data after the handshake.
   @discardableResult
@@ -552,12 +559,12 @@ public struct TcpConnectionCore {
   ) -> Bool {
     openPassiveImplementation(
       syn: segment, acceptSynPayload: acceptSynPayload, fastOpenAnswer: answerCookie,
-      ipMark: ipMark, now: now, emit: handler)
+      fastOpenServer: true, ipMark: ipMark, now: now, emit: handler)
   }
 
   private mutating func openPassiveImplementation(
     syn segment: TcpSegmentView, acceptSynPayload: Bool,
-    fastOpenAnswer: TcpFastOpenCookieValue?, ipMark: TcpIpEcn?,
+    fastOpenAnswer: TcpFastOpenCookieValue?, fastOpenServer: Bool, ipMark: TcpIpEcn?,
     now: UInt64, emit handler: TcpEmitHandler
   ) -> Bool {
     guard state == .closed, segment.flags.contains(.syn), !segment.flags.contains(.rst)
@@ -575,6 +582,13 @@ public struct TcpConnectionCore {
     }
     fastOpenOption = fastOpenAnswer.map { .cookie($0) }
     fastOpenDataInSyn = false
+    fastOpenServerDataAllowed = fastOpenServer
+    // A SYN's advertised window is unscaled even when window scaling is
+    // later negotiated. It is nevertheless the peer's first receive window
+    // and is what cookie-validated Fast Open response data uses before the
+    // handshake-completing ACK supplies the first scaled update.
+    sendWindow = Int(segment.window)
+    maximumPeerWindow = max(maximumPeerWindow, sendWindow)
     localWindowScale = min(configuration.localWindowScale, 14)
     if let scale = options.windowScale {
       peerWindowScale = min(scale, 14)
@@ -625,7 +639,7 @@ public struct TcpConnectionCore {
   public mutating func send(
     _ payload: UnsafeBufferPointer<UInt8>, now: UInt64, emit handler: TcpEmitHandler
   ) -> Int {
-    guard state.dataMayFlow else { return 0 }
+    guard applicationDataStateAllowed else { return 0 }
     let accepted = sendBuffer.append(payload)
     if accepted > 0 {
       if flights.outstandingUnits == 0 {
@@ -684,6 +698,13 @@ public struct TcpConnectionCore {
     return true
   }
 
+  /// Whether application payload may enter sequence space now. Besides
+  /// ordinary synchronized data states this is exactly the RFC 7413 server
+  /// case: a cookie-validated passive open in SYN-RECEIVED.
+  private var applicationDataStateAllowed: Bool {
+    state.dataMayFlow || (state == .synReceived && fastOpenServerDataAllowed)
+  }
+
   private mutating func transitionClosed(events: inout TcpConnectionEvents) {
     if state != .closed {
       state = .closed
@@ -725,7 +746,9 @@ public struct TcpConnectionCore {
     if state.synchronized {
       inputSynchronized(
         segment, options: options, ipMark: ipMark, now: now,
-        handshakeSynConsumed: consumedHandshakeSyn, events: &events, handler: handler)
+        handshakeSynConsumed: consumedHandshakeSyn,
+        acknowledgmentConsumed: events.becameEstablished,
+        events: &events, handler: handler)
     }
     return events
   }
@@ -820,7 +843,7 @@ public struct TcpConnectionCore {
         acknowledgment: segment.acknowledgment, window: segment.window,
         segmentSequence: segment.sequence, now: now,
         timestampEcho: options.timestamp?.value, accurateAce: handshakeAce,
-        events: &events, handler: handler)
+        emitCompletionAcknowledgment: true, events: &events, handler: handler)
     } else {
       // Simultaneous open: the peer's SYN consumes one receive unit, and
       // our SYN remains unacknowledged in SYN-RECEIVED.
@@ -875,13 +898,15 @@ public struct TcpConnectionCore {
     completeHandshake(
       acknowledgment: segment.acknowledgment, window: segment.window,
       segmentSequence: segment.sequence, now: now,
-      timestampEcho: options.timestamp?.value, events: &events, handler: handler)
+      timestampEcho: options.timestamp?.value,
+      emitCompletionAcknowledgment: false, events: &events, handler: handler)
   }
 
   private mutating func completeHandshake(
     acknowledgment: TcpSequenceNumber, window: UInt16,
     segmentSequence: TcpSequenceNumber, now: UInt64,
     timestampEcho: UInt32?, accurateAce: UInt8? = nil,
+    emitCompletionAcknowledgment: Bool,
     events: inout TcpConnectionEvents, handler: TcpEmitHandler
   ) {
     var fastOpenPayloadLeft = false
@@ -905,6 +930,15 @@ public struct TcpConnectionCore {
       }
       fastOpenDataInSyn = false
     }
+    // RFC 6298 §5.2/§5.3: acknowledgment of the handshake retires the
+    // retransmission timer when nothing remains outstanding and otherwise
+    // restarts it once, at this acknowledgment. The same segment must not
+    // score a second time when synchronized payload processing continues.
+    if flights.outstandingUnits == 0 {
+      retransmissionDeadline = 0
+    } else {
+      retransmissionDeadline = now + roundTrip.timeout
+    }
     // The SYN/ACK (or completing ACK in simultaneous open) is also the
     // first RFC 9293 send-window update. Without taking it here the sender
     // would remain behind the zero initial window even though the peer has
@@ -915,10 +949,15 @@ public struct TcpConnectionCore {
     sendWindowUpdateAcknowledgment = acknowledgment
     state = .established
     events.becameEstablished = true
-    emit(
-      sequence: sendNext, flags: [.ack], payloadBytes: 0, cause: .acknowledgment,
-      now: now, timestampEcho: timestampEcho, accurateAce: accurateAce,
-      handler: handler)
+    if emitCompletionAcknowledgment {
+      // Only the side that received SYN/ACK owes the handshake's final
+      // ACK. A passive or simultaneous-open peer completing from its own
+      // final ACK must not answer that pure ACK with another pure ACK.
+      emit(
+        sequence: sendNext, flags: [.ack], payloadBytes: 0, cause: .acknowledgment,
+        now: now, timestampEcho: timestampEcho, accurateAce: accurateAce,
+        handler: handler)
+    }
     if fastOpenPayloadLeft {
       // RFC 7413 fallback: data the peer did not acknowledge in the SYN/ACK
       // is not sent in further SYN retransmissions. It becomes ordinary
@@ -984,6 +1023,7 @@ public struct TcpConnectionCore {
   private mutating func inputSynchronized(
     _ segment: TcpSegmentView, options: TcpInputOptionSummary, ipMark: TcpIpEcn?,
     now: UInt64, handshakeSynConsumed: Bool = false,
+    acknowledgmentConsumed: Bool = false,
     events: inout TcpConnectionEvents, handler: TcpEmitHandler
   ) {
     let consumedHandshakeSyn = handshakeSynConsumed && segment.sequence == initialReceiveSequence
@@ -1074,8 +1114,9 @@ public struct TcpConnectionCore {
     // discarded; this is not one of the RST/SYN challenge classes and is
     // therefore outside the challenge-ACK throttle.
     let oldestAcceptableAck = sendUnacknowledged - UInt32(maximumPeerWindow)
-    if segment.acknowledgment.isBefore(oldestAcceptableAck)
-      || segment.acknowledgment.isAfter(sendNext)
+    if !acknowledgmentConsumed,
+      segment.acknowledgment.isBefore(oldestAcceptableAck)
+        || segment.acknowledgment.isAfter(sendNext)
     {
       emit(
         sequence: sendNext, flags: [.ack], payloadBytes: 0,
@@ -1118,7 +1159,12 @@ public struct TcpConnectionCore {
       }
       if timestampIsNewer { latestTimestampEcho = echo }
     }
-    if segment.acknowledgment.isAfter(sendUnacknowledged) {
+    if acknowledgmentConsumed {
+      // completeHandshake has already scored this exact ACK once. The
+      // segment still carries receive payload, FIN, SACK and feedback
+      // evidence, but its cumulative number is not a duplicate ACK merely
+      // because it no longer advances the already-updated SND.UNA.
+    } else if segment.acknowledgment.isAfter(sendUnacknowledged) {
       if segment.acknowledgment.isAfter(sendNext) {
         // ACK of something not yet sent: answer with the current ACK and
         // ignore the rest of the segment, as RFC 9293 requires.
@@ -1299,7 +1345,11 @@ public struct TcpConnectionCore {
 
     if retransmissionDeadline != 0, flights.outstandingUnits == 0 {
       retransmissionDeadline = 0
-    } else if flights.outstandingUnits > 0 {
+    } else if ackAdvanced {
+      // RFC 6298 §5.3 restarts the retransmission timer only when the
+      // cumulative ACK acknowledges previously unacknowledged sequence
+      // space. Duplicate ACKs, window updates and SACK-only progress must
+      // not postpone loss recovery for the oldest flight.
       retransmissionDeadline = now + roundTrip.timeout
     }
 
@@ -1482,7 +1532,7 @@ public struct TcpConnectionCore {
       emitted += 1
     }
 
-    guard state.dataMayFlow || finPending else { return }
+    guard applicationDataStateAllowed || finPending else { return }
     while emitted < maximumSegments {
       let unsent = sendNext.bytesForward(to: sendBuffer.endSequence)
       let usableWindow = usablePeerWindow()
@@ -1495,7 +1545,7 @@ public struct TcpConnectionCore {
         // Nagle: with unacknowledged payload, a partial segment waits
         // unless TCP_NODELAY is set or this is the final byte stream.
         let finalData = finPending && allowance == unsent
-        if !configuration.noDelay, flights.outstandingUnits > 0,
+        if !configuration.noDelay, flights.payloadBytes > 0,
           allowance < maximumSegmentSize, !finalData
         {
           break
@@ -1504,7 +1554,7 @@ public struct TcpConnectionCore {
         // a full segment, when it reaches half the peer window, or when no
         // unacknowledged data is outstanding (the RFC's bracketed cases).
         if usableWindow < maximumSegmentSize, usableWindow < sendWindow / 2,
-          flights.outstandingUnits > 0, !finalData
+          flights.payloadBytes > 0, !finalData
         {
           break
         }
@@ -1515,7 +1565,7 @@ public struct TcpConnectionCore {
         recordNewFlight(
           sequence: sequence, payloadBytes: allowance, syn: false, fin: false, now: now)
         sendNext = sendNext + allowance
-        retransmissionDeadline = now + roundTrip.timeout
+        armRetransmissionTimerIfNeeded(now: now)
         armTailLossProbe(now: now)
         emitted += 1
         continue
@@ -1561,6 +1611,16 @@ public struct TcpConnectionCore {
     return max(0, sendNext.bytesForward(to: rightEdge))
   }
 
+  /// RFC 6298 §5.1: a new transmission starts the retransmission timer
+  /// only when it is not already running. Later sends never restart it;
+  /// otherwise a continuously writing application could starve recovery of
+  /// the oldest unacknowledged flight forever.
+  private mutating func armRetransmissionTimerIfNeeded(now: UInt64) {
+    if retransmissionDeadline == 0 {
+      retransmissionDeadline = now + roundTrip.timeout
+    }
+  }
+
   private mutating func retransmit(
     _ index: Int, now: UInt64, probe: Bool, emit handler: TcpEmitHandler
   ) {
@@ -1580,7 +1640,7 @@ public struct TcpConnectionCore {
     _ = flights.noteRetransmission(
       index: index, now: now,
       timestamp: timestamps ? timestampValue(now: now) : nil, probe: probe)
-    retransmissionDeadline = now + roundTrip.timeout
+    armRetransmissionTimerIfNeeded(now: now)
   }
 
   /// The single next transport timer. RACK reordering, TLP, RTO and the
@@ -1692,7 +1752,7 @@ public struct TcpConnectionCore {
           sequence: sequence, payloadBytes: 1, syn: false, fin: false,
           now: now, probe: true)
         sendNext = sendNext + 1
-        retransmissionDeadline = now + roundTrip.timeout
+        armRetransmissionTimerIfNeeded(now: now)
         zeroWindowDeadline = now + configuration.zeroWindowProbeInterval
       } else if let first = flights.flight(0), first.payloadBytes > 0 {
         // With nothing unsent, probe with one byte of the oldest

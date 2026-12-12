@@ -346,6 +346,81 @@ final class TcpConnectionLifecycleTests: XCTestCase {
     })
   }
 
+  func testLaterSendsAndDuplicateAcksDoNotRestartRetransmissionTimer() {
+    let harness = ConnectionHarness(iss: 1_000)
+    establishActiveOpen(harness)
+    let first: [UInt8] = Array(repeating: 1, count: 40)
+    _ = first.withUnsafeBufferPointer { bytes in
+      harness.capture { emit in
+        XCTAssertEqual(harness.core.send(bytes, now: 10_000_000, emit: emit), 40)
+      }
+    }
+    guard case let .retransmissionTimeout(firstDeadline) = harness.core.lossTimer(now: 10_000_000)
+    else { return XCTFail("first data flight did not arm its retransmission timer") }
+
+    let midpoint = 10_000_000 + (firstDeadline - 10_000_000) / 2
+    let second: [UInt8] = Array(repeating: 2, count: 40)
+    _ = second.withUnsafeBufferPointer { bytes in
+      harness.capture { emit in
+        XCTAssertEqual(harness.core.send(bytes, now: midpoint, emit: emit), 40)
+      }
+    }
+    guard case let .retransmissionTimeout(afterSend) = harness.core.lossTimer(now: midpoint)
+    else { return XCTFail("outstanding data lost its retransmission timer") }
+    XCTAssertEqual(afterSend, firstDeadline)
+
+    let duplicateAckBytes = wireSegment(sequence: 5_001, acknowledgment: 1_001, flags: [.ack])
+    _ = withView(duplicateAckBytes) { view in
+      harness.capture { emit in
+        _ = harness.core.input(view, ipMark: nil, now: firstDeadline - 1, emit: emit)
+      }
+    }
+    guard case let .retransmissionTimeout(afterDuplicate) = harness.core.lossTimer(now: firstDeadline - 1)
+    else { return XCTFail("outstanding data lost its retransmission timer") }
+    XCTAssertEqual(afterDuplicate, firstDeadline)
+
+    let repaired = harness.capture { emit in
+      _ = harness.core.timer(
+        .retransmissionTimeout(deadline: firstDeadline), now: firstDeadline, emit: emit)
+    }
+    XCTAssertTrue(repaired.contains {
+      $0.transmit.cause == .retransmission
+        && $0.transmit.sequence == TcpSequenceNumber(1_001)
+        && $0.payload == first
+    })
+  }
+
+  func testHandshakeAcknowledgmentDoesNotCountTowardFastRetransmitDuplicates() {
+    let harness = ConnectionHarness(iss: 1_000)
+    establishActiveOpen(harness)
+    let payload: [UInt8] = Array(repeating: 7, count: 40)
+    _ = payload.withUnsafeBufferPointer { bytes in
+      harness.capture { emit in
+        XCTAssertEqual(harness.core.send(bytes, now: 10_000, emit: emit), 40)
+      }
+    }
+
+    let duplicateAckBytes = wireSegment(sequence: 5_001, acknowledgment: 1_001, flags: [.ack])
+    for index in 0..<2 {
+      let output = withView(duplicateAckBytes) { view in
+        harness.capture { emit in
+          _ = harness.core.input(view, ipMark: nil, now: 11_000 + UInt64(index), emit: emit)
+        }
+      }
+      XCTAssertFalse(output.contains { $0.transmit.cause == .retransmission })
+    }
+    let third = withView(duplicateAckBytes) { view in
+      harness.capture { emit in
+        _ = harness.core.input(view, ipMark: nil, now: 11_002, emit: emit)
+      }
+    }
+    XCTAssertTrue(third.contains {
+      $0.transmit.cause == .retransmission
+        && $0.transmit.sequence == TcpSequenceNumber(1_001)
+        && $0.payload == payload
+    })
+  }
+
   func testUserTimeoutClosesConnectionWithUnacknowledgedData() {
     let harness = ConnectionHarness(iss: 1_000) { configuration in
       configuration.userTimeout = 500

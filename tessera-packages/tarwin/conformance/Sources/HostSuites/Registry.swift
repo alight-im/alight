@@ -773,6 +773,10 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     filter: "PackagingEvidenceFuzzTests",
     relatedCases: ["boot.rollback", "boot.recovery", "boot.ab-fallback"]),
   HostSuiteEntry(
+    "fuzz.packaging-evidence-set", suite: "boot-update", package: "conformance/fuzz",
+    filter: "PackagingEvidenceSetFuzzTests",
+    relatedCases: ["boot.rollback", "boot.recovery", "boot.ab-fallback"]),
+  HostSuiteEntry(
     "fuzz.packaging-inventory", suite: "boot-update", package: "conformance/fuzz",
     filter: "PackagingInventoryFuzzTests",
     relatedCases: ["boot.rollback", "boot.recovery", "boot.ab-fallback"]),

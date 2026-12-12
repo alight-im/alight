@@ -315,11 +315,21 @@ final class DrillHarness {
   private let peerBase: UInt32 = 70
   private let timestampOffset: UInt32?
   private let control: TcpControlLaw
+  private let receiveBytes: Int
+  private let noDelay: Bool
+  private let delayedAcknowledgementDelay: UInt64
   private(set) var failure: String?
 
-  init(timestampOffset: UInt32? = nil, control: TcpControlLaw = .cubic) {
+  init(
+    timestampOffset: UInt32? = nil, control: TcpControlLaw = .cubic,
+    receiveBytes: Int = 4096, noDelay: Bool = false,
+    delayedAcknowledgementDelay: UInt64 = 0
+  ) {
     self.timestampOffset = timestampOffset
     self.control = control
+    self.receiveBytes = receiveBytes
+    self.noDelay = noDelay
+    self.delayedAcknowledgementDelay = delayedAcknowledgementDelay
   }
 
   private func emit(_ bytes: [UInt8]) -> Bool {
@@ -352,7 +362,7 @@ final class DrillHarness {
     if text.hasPrefix("listen(") {
       listener = TcpListener(
         serverEntitled: true, local: [192, 0, 2, 2], port: 0x8144, interface: 1, epoch: 1,
-        backlog: 4, receiveBytes: 4096, control: control, fastOpen: Self.fastOpenAuthority())
+        backlog: 4, receiveBytes: receiveBytes, control: control, fastOpen: Self.fastOpenAuthority())
       if listener == nil { failure = failure ?? "listen fixture was rejected" }
       return
     }
@@ -361,8 +371,10 @@ final class DrillHarness {
         local: [192, 0, 2, 2], remote: [192, 0, 2, 1], localPort: 0x8144,
         remotePort: 80, mtu: 1500)!
       connection = TcpConnection(
-        path: path, initialSequence: localBase, receiveBytes: 4096, retries: 3,
+        path: path, initialSequence: localBase, receiveBytes: receiveBytes, retries: 3,
         timestampOffset: timestampOffset, control: control)
+      connection?.corkSmallWrites = !noDelay
+      connection?.delayedAcknowledgementDelay = delayedAcknowledgementDelay
       guard connection?.connect(at: now, emit: emit) == true else {
         failure = failure ?? "connect did not emit"
         return
@@ -370,7 +382,10 @@ final class DrillHarness {
       return
     }
     if text.hasPrefix("write("), let length = integerArgument(text, ordinal: 2) {
-      let accepted = connection?.write(
+      // Socket writes own their bytes in TCP even when Nagle, congestion or
+      // the peer window prevents immediate emission. Use the endpoint-facing
+      // buffered write rather than the exact one-shot mapping-preserving form.
+      let accepted = connection?.writeBuffered(
         [UInt8](repeating: 0, count: length)[...], at: now, emit: emit) ?? 0
       let expected = expectedResult(text) ?? length
       if accepted != expected { failure = failure ?? "write accepted \(accepted), expected \(expected)" }
@@ -437,6 +452,8 @@ final class DrillHarness {
       initial: { (self.localBase, self.timestampOffset) }, canPromote: { true }, emit: emitFrame)
     switch result {
     case .established(var established):
+      established.corkSmallWrites = !noDelay
+      established.delayedAcknowledgementDelay = delayedAcknowledgementDelay
       _ = established.pump(at: now, emit: emit)
       connection = consume established
     case .ignored:
@@ -775,20 +792,223 @@ final class PacketdrillTests: XCTestCase {
       +0.001 > S 0:0(0) win 4096
       +0.001 < S. 0:0(0) ack 1 win 0
       +0.001 > . 1:1(0) ack 1 win 4096
-      +0.001 write(3, x, 2) = 1
+      +0.001 write(3, x, 2) = 2
       +1.0 > P. 1:2(1) ack 1
       +2.0 > P. 1:2(1) ack 1
       +0.001 < . 1:1(0) ack 2 win 10
-      +0.001 write(3, x, 1) = 1
       +0.001 > P. 2:3(1) ack 1
-      +0.001 < . 1:1(0) ack 3 win 10
+      +0.001 write(3, x, 1) = 1
+      +0.001 > P. 3:4(1) ack 1
+      +0.001 < . 1:1(0) ack 4 win 10
       """
     guard let script = DrillParse.script(scriptText) else {
       return XCTFail("packetdrill zero-window script did not parse")
     }
+    // Nagle is orthogonal to zero-window probing; disable it so the final
+    // one-byte write tests window reopening rather than small-write corking.
+    XCTAssertNil(DrillHarness(noDelay: true).run(script))
+  }
+
+
+  func testPacketdrillNagleHoldsSmallWriteBehindUnacknowledgedPayload() {
+    let scriptText = """
+      // RFC 9293 small-segment avoidance: a socket write is accepted into
+      // kernel memory even while it cannot be emitted, then the ACK that
+      // drains the earlier small flight releases it.
+      0 socket(2, 1, 6) = 3
+      +0.001 connect(3, 16) = 0
+      +0.001 > S 0:0(0) win 4096
+      +0.001 < S. 0:0(0) ack 1 win 60000
+      +0.001 > . 1:1(0) ack 1 win 4096
+      +0.001 write(3, x, 10) = 10
+      +0.001 > P. 1:11(10) ack 1
+      +0.001 write(3, x, 5) = 5
+      +0.001 < . 1:1(0) ack 11 win 60000
+      +0.001 > P. 11:16(5) ack 1
+      +0.001 < . 1:1(0) ack 16 win 60000
+      """
+    guard let script = DrillParse.script(scriptText) else {
+      return XCTFail("packetdrill Nagle script did not parse")
+    }
     XCTAssertNil(DrillHarness().run(script))
   }
 
+  func testPacketdrillNoDelayEmitsSmallWriteBehindUnacknowledgedPayload() {
+    let scriptText = """
+      0 socket(2, 1, 6) = 3
+      +0.001 connect(3, 16) = 0
+      +0.001 > S 0:0(0) win 4096
+      +0.001 < S. 0:0(0) ack 1 win 60000
+      +0.001 > . 1:1(0) ack 1 win 4096
+      +0.001 write(3, x, 10) = 10
+      +0.001 > P. 1:11(10) ack 1
+      +0.001 write(3, x, 5) = 5
+      +0.001 > P. 11:16(5) ack 1
+      +0.001 < . 1:1(0) ack 16 win 60000
+      """
+    guard let script = DrillParse.script(scriptText) else {
+      return XCTFail("packetdrill TCP_NODELAY script did not parse")
+    }
+    XCTAssertNil(DrillHarness(noDelay: true).run(script))
+  }
+
+  func testPacketdrillDelayedAcknowledgesSecondContiguousSegment() {
+    let scriptText = """
+      // RFC 1122 delayed acknowledgments: one lone in-order segment may
+      // wait, but the arrival of a second contiguous segment makes the
+      // cumulative acknowledgment due without waiting for the timer. If the
+      // first segment were acknowledged immediately, this expectation would
+      // consume an ACK of 101 rather than 201.
+      0 socket(2, 1, 6) = 3
+      +0.001 connect(3, 16) = 0
+      +0.001 > S 0:0(0) win 4096
+      +0.001 < S. 0:0(0) ack 1 win 60000
+      +0.001 > . 1:1(0) ack 1 win 4096
+      +0.001 < . 1:101(100) ack 1 win 60000
+      +0.005 < . 101:201(100) ack 1 win 60000
+      +0.005 > . 1:1(0) ack 201 win 4096
+      +0.001 read(3, x, 200) = 200
+      """
+    guard let script = DrillParse.script(scriptText) else {
+      return XCTFail("packetdrill delayed-ACK script did not parse")
+    }
+    XCTAssertNil(DrillHarness(delayedAcknowledgementDelay: 20_000_000).run(script))
+  }
+
+  func testPacketdrillSimultaneousOpenCrossedSynBecomesSynAck() {
+    let scriptText = """
+      // RFC 9293 simultaneous open: the crossed SYN is answered as a
+      // SYN/ACK without moving the local sequence number, and the final ACK
+      // establishes both sides of the crossing.
+      0 socket(2, 1, 6) = 3
+      +0.001 connect(3, 16) = 0
+      +0.001 > S 0:0(0) win 4096
+      +0.001 < S 0:0(0) win 60000
+      +0.001 > S. 0:0(0) ack 1 win 4096
+      +0.001 < . 1:1(0) ack 1 win 60000
+      +0.001 write(3, x, 20) = 20
+      +0.001 > P. 1:21(20) ack 1 win 4096
+      """
+    guard let script = DrillParse.script(scriptText) else {
+      return XCTFail("packetdrill simultaneous-open script did not parse")
+    }
+    XCTAssertNil(DrillHarness().run(script))
+  }
+
+  func testPacketdrillRstInsideWindowButOffEdgeOnlyChallenges() {
+    let scriptText = """
+      // RFC 5961: in synchronized state an in-window RST whose sequence is
+      // not exactly RCV.NXT is a probe, answered by one challenge ACK rather
+      // than teardown. The following in-order data proves the connection
+      // survived.
+      0 socket(2, 1, 6) = 3
+      +0.001 connect(3, 16) = 0
+      +0.001 > S 0:0(0) win 4096
+      +0.001 < S. 0:0(0) ack 1 win 60000
+      +0.001 > . 1:1(0) ack 1 win 4096
+      +0.001 < R 5:5(0) win 60000
+      +0.001 > . 1:1(0) ack 1 win 4096
+      +0.001 < . 1:11(10) ack 1 win 60000
+      +0.001 > . 1:1(0) ack 11 win 4096
+      +0.001 read(3, x, 10) = 10
+      """
+    guard let script = DrillParse.script(scriptText) else {
+      return XCTFail("packetdrill RST challenge script did not parse")
+    }
+    XCTAssertNil(DrillHarness().run(script))
+  }
+
+  func testPacketdrillSynInSynchronizedStateOnlyChallenges() {
+    let scriptText = """
+      // RFC 5961: a SYN arriving in synchronized state is never allowed to
+      // reinitialize the connection. It is answered by the current
+      // challenge ACK, after which ordinary data remains deliverable.
+      0 socket(2, 1, 6) = 3
+      +0.001 connect(3, 16) = 0
+      +0.001 > S 0:0(0) win 4096
+      +0.001 < S. 0:0(0) ack 1 win 60000
+      +0.001 > . 1:1(0) ack 1 win 4096
+      +0.001 < S. 500:500(0) ack 1 win 60000
+      +0.001 > . 1:1(0) ack 1 win 4096
+      +0.001 < . 1:11(10) ack 1 win 60000
+      +0.001 > . 1:1(0) ack 11 win 4096
+      +0.001 read(3, x, 10) = 10
+      """
+    guard let script = DrillParse.script(scriptText) else {
+      return XCTFail("packetdrill SYN challenge script did not parse")
+    }
+    XCTAssertNil(DrillHarness().run(script))
+  }
+
+  func testPacketdrillNegotiatedTimestampIsMandatory() {
+    let scriptText = """
+      // RFC 7323 §3.2: after successful TSopt negotiation a non-RST segment
+      // without the option is silently discarded. If the first hundred
+      // bytes were accepted by mistake, the second hundred would advance
+      // the cumulative ACK to 201 instead of being out of order at 101.
+      0 socket(2, 1, 6) = 3
+      0.001 bind(3, 16) = 0
+      0.002 listen(3, 4) = 0
+      0.003 < S 0:0(0) win 20000 <mss 1000,sackOK,TS val 100 ecr 0>
+      0.003 > S. 0:0(0) ack 1 <mss 1460,sackOK,TS val 3 ecr 100>
+      0.004 < . 1:1(0) ack 1 win 20000 <nop,nop,TS val 200 ecr 3>
+      0.004 accept(3, 16) = 4
+      0.005 < . 1:101(100) ack 1 win 20000
+      0.006 < . 101:201(100) ack 1 win 20000 <nop,nop,TS val 201 ecr 3>
+      0.006 > . 1:1(0) ack 1 <sack 101:201,nop,nop,nop,nop,TS val 6 ecr 201>
+      """
+    guard let script = DrillParse.script(scriptText) else {
+      return XCTFail("packetdrill mandatory-timestamp script did not parse")
+    }
+    XCTAssertNil(DrillHarness(timestampOffset: 0).run(script))
+  }
+
+  func testPacketdrillPawsRejectsOldTimestampWithoutLosingSequenceTruth() {
+    let scriptText = """
+      // RFC 7323 PAWS: the old TSval copy is answered with the unchanged
+      // TS.Recent and dropped; the fresh retransmission then fills the same
+      // sequence range exactly once.
+      0 socket(2, 1, 6) = 3
+      0.001 bind(3, 16) = 0
+      0.002 listen(3, 4) = 0
+      0.003 < S 0:0(0) win 20000 <mss 1000,sackOK,TS val 100 ecr 0>
+      0.003 > S. 0:0(0) ack 1 <mss 1460,sackOK,TS val 3 ecr 100>
+      0.004 < . 1:1(0) ack 1 win 20000 <nop,nop,TS val 200 ecr 3>
+      0.004 accept(3, 16) = 4
+      0.005 < . 1:101(100) ack 1 win 20000 <nop,nop,TS val 150 ecr 3>
+      0.005 > . 1:1(0) ack 1 <nop,nop,TS val 5 ecr 200>
+      0.006 < . 1:101(100) ack 1 win 20000 <nop,nop,TS val 201 ecr 3>
+      0.006 > . 1:1(0) ack 101 <nop,nop,TS val 6 ecr 201>
+      0.006 read(4, x, 100) = 100
+      """
+    guard let script = DrillParse.script(scriptText) else {
+      return XCTFail("packetdrill PAWS script did not parse")
+    }
+    XCTAssertNil(DrillHarness(timestampOffset: 0).run(script))
+  }
+
+  func testPacketdrillWindowScalingNegotiationScalesPeerWindow() {
+    let scriptText = """
+      // RFC 7323: SYN windows are unscaled, while the peer's scaled SYN
+      // shift applies to every later window it advertises. Here win 500 on
+      // the final ACK is 2000 bytes with shift two, enough for two full
+      // segments; without scaling only a small first flight could leave.
+      0 socket(2, 1, 6) = 3
+      +0.001 bind(3, 16) = 0
+      +0.001 listen(3, 4) = 0
+      +0.001 < S 0:0(0) win 32792 <mss 1000,wscale 2,nop>
+      +0.001 > S. 0:0(0) ack 1 win 65535 <mss 1460,wscale 1,nop>
+      +0.001 < . 1:1(0) ack 1 win 500
+      +0.001 accept(3, 16) = 4
+      +0.001 write(4, x, 2000) = 2000
+      +0.001 > P. 1:1001(1000) ack 1
+      +0.001 > P. 1001:2001(1000) ack 1
+      """
+    guard let script = DrillParse.script(scriptText) else {
+      return XCTFail("packetdrill window-scaling script did not parse")
+    }
+    XCTAssertNil(DrillHarness(receiveBytes: 100_000).run(script))
+  }
 
   func testPacketdrillSackFastRetransmitDoesNotRepairSackedFlight() {
     let scriptText = """

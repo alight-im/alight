@@ -92,11 +92,15 @@ final class TcpControlTests: XCTestCase {
       XCTAssertTrue(table.append(first))
       XCTAssertTrue(table.append(second))
       XCTAssertEqual(table.outstandingUnits, 200)
+      XCTAssertEqual(table.payloadBytes, 200)
 
       let covered = table.acknowledgeSelectively(
         TcpSequenceRange(start: TcpSequenceNumber(200), end: TcpSequenceNumber(300)))
       XCTAssertEqual(covered, 100)
       XCTAssertEqual(table.outstandingUnits, 100)
+      // Selective acknowledgment reduces congestion flight size but not
+      // the cumulative unacknowledged payload ownership Nagle tests.
+      XCTAssertEqual(table.payloadBytes, 200)
 
       let detection = table.detectRackLosses(
         deliveredSent: 2_000, deliveredEnd: TcpSequenceNumber(300),
@@ -112,6 +116,7 @@ final class TcpControlTests: XCTestCase {
       let ack = table.acknowledgeThrough(TcpSequenceNumber(300))
       XCTAssertEqual(ack.payloadBytes, 200)
       XCTAssertTrue(table.isEmpty)
+      XCTAssertEqual(table.payloadBytes, 0)
     }
   }
 
