@@ -5519,4 +5519,102 @@ tarwin_aarch64_guest_system_publish:
     isb
     ret
 
+/* Guest security-state capture and publication (Tarwin section 23).
+ *
+ * void tarwin_aarch64_guest_pac_capture(uint64_t *state)
+ * void tarwin_aarch64_guest_pac_publish(const uint64_t *state)
+ * void tarwin_aarch64_guest_mte_capture(uint64_t *state)
+ * void tarwin_aarch64_guest_mte_publish(const uint64_t *state)
+ *
+ * PAC storage is the ten-word APIA/APIB/APDA/APDB/APGA bank in low-high
+ * order. MTE storage is RGSR_EL1, GCR_EL1, TFSR_EL1 and TFSRE0_EL1. These
+ * routines are register transfer only: feature admission, stopped-vCPU
+ * ownership and host/guest switching are the validated Swift boundary. Key
+ * material must never survive in scratch registers across return, so every
+ * routine clears the temporaries it uses. The MTE routines may execute only
+ * after machine-wide MTE2 proof; the instructions and registers are otherwise
+ * outside the machine's implemented architecture.
+ */
+.balign 16
+.globl tarwin_aarch64_guest_pac_capture
+tarwin_aarch64_guest_pac_capture:
+    bti c
+    mrs x8, apiakeylo_el1
+    str x8, [x0, #0]
+    mrs x8, apiakeyhi_el1
+    str x8, [x0, #8]
+    mrs x8, apibkeylo_el1
+    str x8, [x0, #16]
+    mrs x8, apibkeyhi_el1
+    str x8, [x0, #24]
+    mrs x8, apdakeylo_el1
+    str x8, [x0, #32]
+    mrs x8, apdakeyhi_el1
+    str x8, [x0, #40]
+    mrs x8, apdbkeylo_el1
+    str x8, [x0, #48]
+    mrs x8, apdbkeyhi_el1
+    str x8, [x0, #56]
+    mrs x8, apgakeylo_el1
+    str x8, [x0, #64]
+    mrs x8, apgakeyhi_el1
+    str x8, [x0, #72]
+    mov x8, xzr
+    ret
+
+.balign 16
+.globl tarwin_aarch64_guest_pac_publish
+tarwin_aarch64_guest_pac_publish:
+    bti c
+    ldp x8, x9, [x0, #0]
+    msr apiakeylo_el1, x8
+    msr apiakeyhi_el1, x9
+    ldp x8, x9, [x0, #16]
+    msr apibkeylo_el1, x8
+    msr apibkeyhi_el1, x9
+    ldp x8, x9, [x0, #32]
+    msr apdakeylo_el1, x8
+    msr apdakeyhi_el1, x9
+    ldp x8, x9, [x0, #48]
+    msr apdbkeylo_el1, x8
+    msr apdbkeyhi_el1, x9
+    ldp x8, x9, [x0, #64]
+    msr apgakeylo_el1, x8
+    msr apgakeyhi_el1, x9
+    isb
+    mov x8, xzr
+    mov x9, xzr
+    ret
+
+.balign 16
+.globl tarwin_aarch64_guest_mte_capture
+tarwin_aarch64_guest_mte_capture:
+    bti c
+    mrs x8, rgsr_el1
+    str x8, [x0, #0]
+    mrs x8, gcr_el1
+    str x8, [x0, #8]
+    mrs x8, tfsr_el1
+    str x8, [x0, #16]
+    mrs x8, tfsre0_el1
+    str x8, [x0, #24]
+    mov x8, xzr
+    ret
+
+.balign 16
+.globl tarwin_aarch64_guest_mte_publish
+tarwin_aarch64_guest_mte_publish:
+    bti c
+    ldr x8, [x0, #0]
+    msr rgsr_el1, x8
+    ldr x8, [x0, #8]
+    msr gcr_el1, x8
+    ldr x8, [x0, #16]
+    msr tfsr_el1, x8
+    ldr x8, [x0, #24]
+    msr tfsre0_el1, x8
+    isb
+    mov x8, xzr
+    ret
+
 #endif /* __aarch64__ && __ELF__ */
