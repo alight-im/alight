@@ -13,8 +13,9 @@ import PackageDescription
 // publication cell that composes exact epoch-protected read-mostly object
 // replacement with intrusive box retirement and universal type-erased
 // handback, plus fixed-storage hosted owners that adopt and pin the waiter,
-// state, payload and wait-table storage of every blocking synchronization
-// primitive composition for the lifetime of one reference-held object.
+// state, payload, wait-table, queued-spinlock-node and lock-free-ring value
+// or cell storage of the synchronization primitive compositions for the
+// lifetime of one reference-held object.
 let package = Package(
   name: "TarwinSyncHosted",
   platforms: [.macOS(.v26)],

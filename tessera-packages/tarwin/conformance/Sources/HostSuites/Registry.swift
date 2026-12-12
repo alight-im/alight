@@ -281,6 +281,9 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     package: "documentation/validation/verification",
     filter: "TarwinDocumentationIndexVerificationTests", relatedCases: []),
   HostSuiteEntry(
+    script: "harness.compile-queue", suite: "harness",
+    path: "conformance/tests/CompileQueueProbe/run.sh", relatedCases: []),
+  HostSuiteEntry(
     script: "harness.libtessera-compile-queue", suite: "harness",
     path: "libtessera/Tests/CompileQueueProbe/run.sh", relatedCases: []),
   HostSuiteEntry(

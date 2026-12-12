@@ -413,6 +413,34 @@ final class DeepTimerLaneTests: XCTestCase {
     }
   }
 
+  func testWakeMarkMutationDoesNotRewriteAnUnchangedComparatorButRepairsLoss() throws {
+    try withLane { lane in
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      var hardware = LaneFakeHardware()
+      let armed = lane.armAndReplan(
+        on: .boot, deadline: 100, clock: clock, counter: 0, hardware: &hardware,
+        tolerance: .strict, cookie: 1)
+      let key = try XCTUnwrap(armed.mutation)
+      hardware.programs = 0
+
+      let marked = lane.setWakeSourceAndReplan(
+        key, true, clock: clock, counter: 0, hardware: &hardware)
+      XCTAssertTrue(marked.mutation)
+      XCTAssertEqual(marked.comparator, .armed(counter: 100, changed: false, uncertain: false))
+      XCTAssertEqual(hardware.programs, 0)
+      XCTAssertTrue(lane.isWakeSource(key))
+
+      lane.noteComparatorHardwareLost()
+      let unmarked = lane.setWakeSourceAndReplan(
+        key, false, clock: clock, counter: 0, hardware: &hardware)
+      XCTAssertTrue(unmarked.mutation)
+      XCTAssertEqual(unmarked.comparator, .armed(counter: 100, changed: true, uncertain: false))
+      XCTAssertEqual(hardware.programs, 1)
+      XCTAssertEqual(hardware.programmed, 100)
+      XCTAssertFalse(lane.isWakeSource(key))
+    }
+  }
+
   func testPeriodicAndExternalSourceMutationFormsReplanTheComparator() throws {
     try withLane { lane in
       let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))

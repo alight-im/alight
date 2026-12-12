@@ -183,6 +183,163 @@ func remoteProtocolAnswersLldbHostInfoFromTheExactTargetArchitecture() {
 }
 
 @Test
+func remoteProtocolAnswersServerVersionExactly() {
+  var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 16))
+  let session = stoppedSession()
+  var result = run("qGDBServerVersion", &machine, session: session)
+  #expect(result.0 == .replied && unpack(result.1) == "name:tarwin-debug-image;version:26.11.1;")
+  result = run("qGDBServerVersionX", &machine, session: session)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+}
+
+@Test
+func remoteProtocolRegisterInfoDescribesTheExactAarch64Layout() {
+  var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 16))
+  let session = stoppedSession()
+
+  func probe(_ packet: String) -> String? {
+    let result = runBytes(
+      packetBytes(packet), &machine, session: session, targetArchitecture: .aarch64)
+    #expect(result.0 == .replied)
+    return unpack(result.1)
+  }
+
+  let common = "bitsize:64;offset:0;encoding:uint;format:hex;set:General Purpose Registers;"
+  #expect(probe("qRegisterInfo0") == "name:x0;" + common + "gcc:0;dwarf:0;generic:arg1;")
+  #expect(
+    probe("qRegisterInfo1d")
+      == "name:x29;alt-name:fp;bitsize:64;offset:232;encoding:uint;format:hex;"
+        + "set:General Purpose Registers;gcc:29;dwarf:29;generic:fp;")
+  #expect(
+    probe("qRegisterInfo1f")
+      == "name:sp;bitsize:64;offset:248;encoding:uint;format:hex;"
+        + "set:General Purpose Registers;gcc:31;dwarf:31;generic:sp;")
+  #expect(
+    probe("qRegisterInfo20")
+      == "name:pc;bitsize:64;offset:256;encoding:uint;format:hex;"
+        + "set:General Purpose Registers;gcc:32;dwarf:32;generic:pc;")
+  #expect(
+    probe("qRegisterInfo21")
+      == "name:cpsr;bitsize:32;offset:264;encoding:uint;format:hex;"
+        + "set:General Purpose Registers;generic:flags;")
+  #expect(probe("qRegisterInfo22") == "E45")
+}
+
+@Test
+func remoteProtocolRegisterInfoDescribesTheExactX64Layout() {
+  var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 16))
+  let session = stoppedSession()
+
+  func probe(_ packet: String) -> String? {
+    let result = runBytes(
+      packetBytes(packet), &machine, session: session, targetArchitecture: .x64)
+    #expect(result.0 == .replied)
+    return unpack(result.1)
+  }
+
+  #expect(
+    probe("qRegisterInfo0")
+      == "name:rax;bitsize:64;offset:0;encoding:uint;format:hex;"
+        + "set:General Purpose Registers;gcc:0;dwarf:0;")
+  #expect(
+    probe("qRegisterInfo5")
+      == "name:rdi;bitsize:64;offset:40;encoding:uint;format:hex;"
+        + "set:General Purpose Registers;gcc:5;dwarf:5;generic:arg1;")
+  #expect(
+    probe("qRegisterInfo6")
+      == "name:rbp;alt-name:fp;bitsize:64;offset:48;encoding:uint;format:hex;"
+        + "set:General Purpose Registers;gcc:6;dwarf:6;generic:fp;")
+  #expect(
+    probe("qRegisterInfo10")
+      == "name:rip;alt-name:pc;bitsize:64;offset:128;encoding:uint;format:hex;"
+        + "set:General Purpose Registers;gcc:16;dwarf:16;generic:pc;")
+  #expect(
+    probe("qRegisterInfo11")
+      == "name:eflags;bitsize:32;offset:136;encoding:uint;format:hex;"
+        + "set:General Purpose Registers;generic:flags;")
+  #expect(
+    probe("qRegisterInfo17")
+      == "name:gs;bitsize:32;offset:160;encoding:uint;format:hex;"
+        + "set:General Purpose Registers;")
+  #expect(probe("qRegisterInfo18") == "E45")
+}
+
+@Test
+func remoteProtocolRegisterInfoDescribesTheExactRv64Layout() {
+  var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 16))
+  let session = stoppedSession()
+
+  func probe(_ packet: String) -> String? {
+    let result = runBytes(
+      packetBytes(packet), &machine, session: session, targetArchitecture: .rv64)
+    #expect(result.0 == .replied)
+    return unpack(result.1)
+  }
+
+  #expect(
+    probe("qRegisterInfo0")
+      == "name:zero;bitsize:64;offset:0;encoding:uint;format:hex;"
+        + "set:General Purpose Registers;gcc:0;dwarf:0;")
+  #expect(
+    probe("qRegisterInfo1")
+      == "name:ra;bitsize:64;offset:8;encoding:uint;format:hex;"
+        + "set:General Purpose Registers;gcc:1;dwarf:1;generic:ra;")
+  #expect(
+    probe("qRegisterInfo8")
+      == "name:fp;alt-name:s0;bitsize:64;offset:64;encoding:uint;format:hex;"
+        + "set:General Purpose Registers;gcc:8;dwarf:8;generic:fp;")
+  #expect(
+    probe("qRegisterInfoa")
+      == "name:a0;bitsize:64;offset:80;encoding:uint;format:hex;"
+        + "set:General Purpose Registers;gcc:10;dwarf:10;generic:arg1;")
+  #expect(
+    probe("qRegisterInfo20")
+      == "name:pc;bitsize:64;offset:256;encoding:uint;format:hex;"
+        + "set:General Purpose Registers;generic:pc;")
+  #expect(probe("qRegisterInfo21") == "E45")
+}
+
+@Test
+func remoteProtocolRegisterInfoRefusesMalformedOrUnknownLayoutsExactly() {
+  var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 16))
+  let session = stoppedSession()
+
+  // No positive target architecture means no register metadata at all.
+  var result = run("qRegisterInfo0", &machine, session: session)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+
+  for malformed in ["qRegisterInfoX", "qRegisterInfo0x", "qRegisterInfo10000000000000000"] {
+    result = runBytes(
+      packetBytes(malformed), &machine, session: session, targetArchitecture: .aarch64)
+    #expect(result.0 == .replied && unpack(result.1) == "E01")
+  }
+  result = runBytes(
+    packetBytes("qRegisterInfo"), &machine, session: session, targetArchitecture: .aarch64)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+  result = runBytes(
+    packetBytes("qRegisterInfo0junk"), &machine, session: session, targetArchitecture: .aarch64)
+  #expect(result.0 == .replied && unpack(result.1) == "E01")
+}
+
+@Test
+func remoteProtocolRegisterInfoOffsetsAreContiguousForEveryArchitecture() {
+  for architecture in [DebugTargetArchitecture.aarch64, .x64, .rv64] {
+    var expectedOffset: UInt64 = 0
+    var number: UInt64 = 0
+    while number < architecture.registerCount {
+      let span = architecture.registerSpan(number)
+      #expect(span?.offset == expectedOffset)
+      #expect(span?.bytes == (number < (architecture == .x64 ? 17 : 33) ? 8 : 4))
+      expectedOffset += span?.bytes ?? 0
+      #expect(architecture.registerInfoName(number) != nil)
+      number += 1
+    }
+    #expect(expectedOffset == architecture.registerBytes)
+    #expect(architecture.registerInfoName(architecture.registerCount) == nil)
+  }
+}
+
+@Test
 func remoteProtocolAnswersLoadOffsetsOnlyWhenTheCompositionKnowsThem() {
   var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 16))
   let session = stoppedSession()

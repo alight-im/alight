@@ -145,6 +145,32 @@ final class DeepTimerInterruptFormTests: XCTestCase {
     }
   }
 
+  func testLaneWakeMarkRepairsTheComparatorInsideTheMask() throws {
+    try withLane { lane in
+      let recorder = InterruptRecorder()
+      var hardware = RecordingHardware(recorder: recorder)
+      let clock = try clock()
+      let key = try XCTUnwrap(
+        lane.arm(on: .boot, deadline: 300, clock: clock, counter: 0,
+          tolerance: .strict, cookie: 1))
+      let result = lane.setWakeSourceAndReplanInterrupts(
+        key, true, clock: clock, counter: 0, hardware: &hardware,
+        mask: recorder.mask, restore: recorder.restore)
+      XCTAssertTrue(result.mutation)
+      XCTAssertEqual(result.comparator, .armed(counter: 300, changed: true, uncertain: false))
+      XCTAssertEqual(recorder.events, ["mask", "program(300)", "restore(77)"])
+
+      recorder.events.removeAll()
+      let wrongDomain = DeepTimerKey(domain: .monotonic, timer: key.timer)
+      let refused = lane.setWakeSourceAndReplanInterrupts(
+        wrongDomain, false, clock: clock, counter: 0, hardware: &hardware,
+        mask: recorder.mask, restore: recorder.restore)
+      XCTAssertFalse(refused.mutation)
+      XCTAssertNil(refused.comparator)
+      XCTAssertEqual(recorder.events, ["mask", "restore(77)"])
+    }
+  }
+
   func testPeriodicAndSourcePublicationFormsKeepTheSameMaskingContract() throws {
     try withLane { lane in
       let recorder = InterruptRecorder()
@@ -354,6 +380,31 @@ final class DeepTimerInterruptFormTests: XCTestCase {
         XCTAssertTrue(result.mutation)
         XCTAssertEqual(result.comparator, .armed(counter: 200, changed: true, uncertain: false))
         XCTAssertEqual(recorder.events, ["mask", "program(200)", "restore(77)"])
+      }
+    }
+  }
+
+  func testUTCWakeMarkRestoresOnlyAfterComparatorRepair() throws {
+    try withLane { lane in
+      try withQueue { queue in
+        let recorder = InterruptRecorder()
+        var hardware = RecordingHardware(recorder: recorder)
+        let clock = try utcClock()
+        let key = try XCTUnwrap(lane.registerDeadlineSource(token: 77, domain: .boot))
+        let armed = try XCTUnwrap(
+          queue.armAndReplan(
+            into: &lane, key: key, deadlineUTC: 10_300, clock: clock, counter: 0,
+            hardware: &hardware, tolerance: .strict, cookie: 9).mutation)
+        recorder.events.removeAll()
+        lane.noteComparatorHardwareLost()
+
+        let result = queue.setWakeSourceAndReplanInterrupts(
+          into: &lane, key: key, armed, true, clock: clock, counter: 0,
+          hardware: &hardware, mask: recorder.mask, restore: recorder.restore)
+        XCTAssertTrue(result.mutation)
+        XCTAssertEqual(result.comparator, .armed(counter: 300, changed: true, uncertain: false))
+        XCTAssertTrue(queue.isWakeSource(armed))
+        XCTAssertEqual(recorder.events, ["mask", "program(300)", "restore(77)"])
       }
     }
   }

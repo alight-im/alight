@@ -5,10 +5,12 @@ import XCTest
 private struct UTCFakeHardware: DeepDeadlineTimerHardware {
   var counter: UInt64 = 0
   var programmed: UInt64? = nil
+  var programs = 0
 
   mutating func readCounter() -> UInt64 { counter }
 
   mutating func programDeadline(_ counter: UInt64) -> Bool {
+    programs += 1
     programmed = counter
     return true
   }
@@ -828,6 +830,77 @@ final class DeepUTCQueueTests: XCTestCase {
               .destinationRegistrationTokenMismatch)
           }
         }
+      }
+    }
+  }
+
+  /// An owning-CPU UTC wake-mark mutation republishes the exact UTC-to-Boot
+  /// projection before returning. A matching comparator program is not
+  /// rewritten, but lost hardware evidence is repaired in the same operation.
+  func testUTCOwnerWakeMarkRepublishesAndRepairsComparator() throws {
+    try withQueue { queue in
+      try withLane { lane in
+        let clock = try XCTUnwrap(SystemClocks(
+          frequency: 1_000_000_000, counter: 0, utc: 10_000))
+        let source = try XCTUnwrap(lane.registerDeadlineSource(token: 77, domain: .boot))
+        var hardware = UTCFakeHardware()
+        let armed = queue.armAndReplan(
+          into: &lane, key: source, deadlineUTC: 10_500, clock: clock, counter: 0,
+          hardware: &hardware, tolerance: .strict, cookie: 47)
+        let timer = try XCTUnwrap(armed.mutation)
+        XCTAssertEqual(hardware.programmed, 500)
+        XCTAssertEqual(hardware.programs, 1)
+
+        let marked = queue.setWakeSourceAndReplan(
+          into: &lane, key: source, timer, true, clock: clock, counter: 0,
+          hardware: &hardware)
+        XCTAssertTrue(marked.mutation)
+        XCTAssertEqual(marked.comparator, .armed(counter: 500, changed: false, uncertain: false))
+        XCTAssertTrue(queue.isWakeSource(timer))
+        XCTAssertEqual(hardware.programs, 1)
+
+        lane.noteComparatorHardwareLost()
+        let unmarked = queue.setWakeSourceAndReplan(
+          into: &lane, key: source, timer, false, clock: clock, counter: 0,
+          hardware: &hardware)
+        XCTAssertTrue(unmarked.mutation)
+        XCTAssertEqual(unmarked.comparator, .armed(counter: 500, changed: true, uncertain: false))
+        XCTAssertFalse(queue.isWakeSource(timer))
+        XCTAssertEqual(hardware.programmed, 500)
+        XCTAssertEqual(hardware.programs, 2)
+
+        XCTAssertTrue(queue.cancel(timer))
+        let missing = queue.setWakeSourceAndReplan(
+          into: &lane, key: source, timer, true, clock: clock, counter: 0,
+          hardware: &hardware)
+        XCTAssertFalse(missing.mutation)
+        XCTAssertNil(missing.comparator)
+        XCTAssertEqual(hardware.programs, 2)
+      }
+    }
+  }
+
+  /// UTC wake-mark mutation validates the live Boot registration before it
+  /// changes sleep policy. A token mismatch cannot use another owner's lane
+  /// registration as projection evidence.
+  func testUTCOwnerWakeMarkRejectsRegistrationMismatchBeforeMutation() throws {
+    try withQueue { queue in
+      try withLane { lane in
+        let clock = try XCTUnwrap(SystemClocks(
+          frequency: 1_000_000_000, counter: 0, utc: 10_000))
+        let wrongOwner = try XCTUnwrap(lane.registerDeadlineSource(token: 7, domain: .boot))
+        var hardware = UTCFakeHardware()
+        let timer = try XCTUnwrap(
+          queue.arm(deadlineUTC: 10_500, clock: clock, counter: 0,
+            tolerance: .strict, cookie: 48))
+
+        let refused = queue.setWakeSourceAndReplan(
+          into: &lane, key: wrongOwner, timer, true, clock: clock, counter: 0,
+          hardware: &hardware)
+        XCTAssertFalse(refused.mutation)
+        XCTAssertNil(refused.comparator)
+        XCTAssertFalse(queue.isWakeSource(timer))
+        XCTAssertNil(hardware.programmed)
       }
     }
   }

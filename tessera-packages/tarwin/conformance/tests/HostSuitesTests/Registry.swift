@@ -612,7 +612,8 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
     "harness.acceptance", "harness.host-suites", "harness.guest-evidence",
     "harness.process-control", "harness.qemu-matrix", "harness.qemu-suite-adapter",
     "harness.spec-audit-foundation-verification", "harness.spec-audit-systems-verification",
-    "harness.validation-documentation-verification", "harness.libtessera-compile-queue",
+    "harness.validation-documentation-verification", "harness.compile-queue",
+    "harness.libtessera-compile-queue",
   ]
   #expect(ids.map { hostWiringProjection($0, root: root) } == [
     ["harness.acceptance", "swift-test", "harness", "conformance", "AcceptanceTests", "", "", "", "present"],
@@ -635,6 +636,10 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
       "harness.validation-documentation-verification", "swift-test", "harness",
       "documentation/validation/verification", "TarwinDocumentationIndexVerificationTests",
       "", "", "", "present",
+    ],
+    [
+      "harness.compile-queue", "script", "harness",
+      "conformance/tests/CompileQueueProbe", "run.sh", "", "", "", "present",
     ],
     [
       "harness.libtessera-compile-queue", "script", "harness",
@@ -944,6 +949,50 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
   ] {
     #expect(probe.contains(needle), Comment(rawValue: needle))
   }
+}
+
+@Test func conformanceCompileQueueIsCompleteHarnessEvidence() throws {
+  let root = tarwinRoot()
+  let helper = try String(
+    contentsOf: root.appendingPathComponent("conformance/swiftq.sh"), encoding: .utf8)
+  for needle in [
+    "tarwin_conformance_compile()", "TARWIN_SCRIPT_QUEUE", "SWIFTQ_HELD", "TARWIN_SWIFTQ",
+    "TARWIN_EMBEDDED_TOOLCHAIN_SWIFT", "TARWIN_EMBEDDED_TOOLCHAIN_SWIFTC",
+    "TARWIN_EMBEDDED_TOOLCHAIN_CLANG", "TARWIN_EMBEDDED_TOOLCHAIN_LD_LLD",
+    "TARWIN_EMBEDDED_TOOLCHAIN_LLD_LINK", "TARWIN_EMBEDDED_TOOLCHAIN_LLVM_NM",
+    "TARWIN_EMBEDDED_TOOLCHAIN_LLVM_OBJCOPY", "TARWIN_EMBEDDED_TOOLCHAIN_LLVM_OBJDUMP",
+    "exit 2",
+  ] {
+    #expect(helper.contains(needle), Comment(rawValue: needle))
+  }
+
+  let entry = try #require(hostSuiteEntry(id: "harness.compile-queue"))
+  #expect(
+    entry.suite == "harness" && entry.packagePath == "conformance/tests/CompileQueueProbe"
+      && entry.filter == "run.sh" && entry.relatedCases.isEmpty && entry.requirements.isEmpty)
+  let probe = try String(
+    contentsOf: root.appendingPathComponent("conformance/tests/CompileQueueProbe/run.sh"),
+    encoding: .utf8)
+  for needle in [
+    "compile-pipeline commands were not each admitted",
+    "harness tool rewrite produced the wrong admissions",
+    "TARWIN_SWIFTQ was not honoured",
+    "missing swiftq exited",
+    "missing-equipment refusal passed",
+  ] {
+    #expect(probe.contains(needle), Comment(rawValue: needle))
+  }
+
+  let nativeHit = try String(
+    contentsOf: root.appendingPathComponent("tarwin-probe/tests/NativeHitProbe/run.sh"),
+    encoding: .utf8)
+  #expect(nativeHit.components(separatedBy: "tarwin_conformance_compile clang ").count - 1 == 3)
+  #expect(nativeHit.components(separatedBy: "tarwin_conformance_compile swiftc ").count - 1 == 1)
+  #expect(nativeHit.components(separatedBy: "tarwin_conformance_compile ld.lld ").count - 1 == 1)
+  #expect(nativeHit.components(separatedBy: "tarwin_conformance_compile swift ").count - 1 == 2)
+  #expect(!nativeHit.contains("\n  $cc "))
+  #expect(!nativeHit.contains("\n  ld.lld "))
+  #expect(!nativeHit.contains("cc=\"clang"))
 }
 
 @Test func scriptEnvironmentIsWhatTheScriptRefusesToRunWithout() {

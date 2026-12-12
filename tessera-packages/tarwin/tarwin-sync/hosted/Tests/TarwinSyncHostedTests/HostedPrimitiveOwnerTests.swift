@@ -107,6 +107,17 @@ final class HostedPrimitiveOwnerTests: XCTestCase {
     XCTAssertNil(HostedAddressQueue(pageBytes: 8192))
     XCTAssertNotNil(HostedAddressQueue(bucketCount: 1, sleeperCount: 1, pageBytes: 4096))
     XCTAssertNotNil(HostedAddressQueue(bucketCount: 1, sleeperCount: 1, pageBytes: 16_384))
+    XCTAssertNil(HostedMcsSpinLock(capacity: 0))
+    XCTAssertNotNil(HostedMcsSpinLock(capacity: 1))
+    XCTAssertNil(HostedSpscWordRing(capacity: 1))
+    XCTAssertNil(HostedSpscWordRing(capacity: 3))
+    XCTAssertNotNil(HostedSpscWordRing(capacity: 2))
+    XCTAssertNil(HostedMpscWordRing(capacity: 1))
+    XCTAssertNil(HostedMpscWordRing(capacity: 6))
+    XCTAssertNotNil(HostedMpscWordRing(capacity: 4))
+    XCTAssertNil(HostedMpmcWordRing(capacity: 1))
+    XCTAssertNil(HostedMpmcWordRing(capacity: 6))
+    XCTAssertNotNil(HostedMpmcWordRing(capacity: 4))
   }
 
   /// One-party barriers and one-registration phasers semantically need no

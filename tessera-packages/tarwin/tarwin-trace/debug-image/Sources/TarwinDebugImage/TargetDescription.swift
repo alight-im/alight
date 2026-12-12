@@ -90,6 +90,229 @@ public enum DebugTargetArchitecture: UInt8, Sendable {
     }
   }
 
+  /// The primary name of register `number` in the exact target layout, or nil
+  /// when the layout has no such register. These are the same spellings the
+  /// target XML document uses, so LLDB's probe and XML discovery cannot name
+  /// one machine register differently.
+  public func registerInfoName(_ number: UInt64) -> StaticString? {
+    switch self {
+    case .aarch64:
+      switch number {
+      case 0: return "x0"
+      case 1: return "x1"
+      case 2: return "x2"
+      case 3: return "x3"
+      case 4: return "x4"
+      case 5: return "x5"
+      case 6: return "x6"
+      case 7: return "x7"
+      case 8: return "x8"
+      case 9: return "x9"
+      case 10: return "x10"
+      case 11: return "x11"
+      case 12: return "x12"
+      case 13: return "x13"
+      case 14: return "x14"
+      case 15: return "x15"
+      case 16: return "x16"
+      case 17: return "x17"
+      case 18: return "x18"
+      case 19: return "x19"
+      case 20: return "x20"
+      case 21: return "x21"
+      case 22: return "x22"
+      case 23: return "x23"
+      case 24: return "x24"
+      case 25: return "x25"
+      case 26: return "x26"
+      case 27: return "x27"
+      case 28: return "x28"
+      case 29: return "x29"
+      case 30: return "x30"
+      case 31: return "sp"
+      case 32: return "pc"
+      case 33: return "cpsr"
+      default: return nil
+      }
+    case .x64:
+      switch number {
+      case 0: return "rax"
+      case 1: return "rbx"
+      case 2: return "rcx"
+      case 3: return "rdx"
+      case 4: return "rsi"
+      case 5: return "rdi"
+      case 6: return "rbp"
+      case 7: return "rsp"
+      case 8: return "r8"
+      case 9: return "r9"
+      case 10: return "r10"
+      case 11: return "r11"
+      case 12: return "r12"
+      case 13: return "r13"
+      case 14: return "r14"
+      case 15: return "r15"
+      case 16: return "rip"
+      case 17: return "eflags"
+      case 18: return "cs"
+      case 19: return "ss"
+      case 20: return "ds"
+      case 21: return "es"
+      case 22: return "fs"
+      case 23: return "gs"
+      default: return nil
+      }
+    case .rv64:
+      switch number {
+      case 0: return "zero"
+      case 1: return "ra"
+      case 2: return "sp"
+      case 3: return "gp"
+      case 4: return "tp"
+      case 5: return "t0"
+      case 6: return "t1"
+      case 7: return "t2"
+      case 8: return "fp"
+      case 9: return "s1"
+      case 10: return "a0"
+      case 11: return "a1"
+      case 12: return "a2"
+      case 13: return "a3"
+      case 14: return "a4"
+      case 15: return "a5"
+      case 16: return "a6"
+      case 17: return "a7"
+      case 18: return "s2"
+      case 19: return "s3"
+      case 20: return "s4"
+      case 21: return "s5"
+      case 22: return "s6"
+      case 23: return "s7"
+      case 24: return "s8"
+      case 25: return "s9"
+      case 26: return "s10"
+      case 27: return "s11"
+      case 28: return "t3"
+      case 29: return "t4"
+      case 30: return "t5"
+      case 31: return "t6"
+      case 32: return "pc"
+      default: return nil
+      }
+    }
+  }
+
+  /// An architecture spelling alias for register `number`, when one exists.
+  /// Aliases are names for the same machine register, never pseudo-registers
+  /// with a different width or byte extent.
+  public func registerInfoAlternateName(_ number: UInt64) -> StaticString? {
+    switch self {
+    case .aarch64:
+      switch number {
+      case 29: return "fp"
+      case 30: return "lr"
+      default: return nil
+      }
+    case .x64:
+      switch number {
+      case 6: return "fp"
+      case 7: return "sp"
+      case 16: return "pc"
+      default: return nil
+      }
+    case .rv64:
+      switch number {
+      case 8: return "s0"
+      default: return nil
+      }
+    }
+  }
+
+  /// The debugger's generic role for register `number`, or nil when the ABI
+  /// assigns no such role. Argument-register roles are the architecture's
+  /// calling-convention facts; they do not assert that the interrupted kernel
+  /// was itself at a function call boundary.
+  public func registerInfoGeneric(_ number: UInt64) -> StaticString? {
+    switch self {
+    case .aarch64:
+      switch number {
+      case 0: return "arg1"
+      case 1: return "arg2"
+      case 2: return "arg3"
+      case 3: return "arg4"
+      case 4: return "arg5"
+      case 5: return "arg6"
+      case 6: return "arg7"
+      case 7: return "arg8"
+      case 29: return "fp"
+      case 30: return "ra"
+      case 31: return "sp"
+      case 32: return "pc"
+      case 33: return "flags"
+      default: return nil
+      }
+    case .x64:
+      switch number {
+      case 5: return "arg1"
+      case 4: return "arg2"
+      case 3: return "arg3"
+      case 2: return "arg4"
+      case 8: return "arg5"
+      case 9: return "arg6"
+      case 6: return "fp"
+      case 7: return "sp"
+      case 16: return "pc"
+      case 17: return "flags"
+      default: return nil
+      }
+    case .rv64:
+      switch number {
+      case 1: return "ra"
+      case 2: return "sp"
+      case 8: return "fp"
+      case 10: return "arg1"
+      case 11: return "arg2"
+      case 12: return "arg3"
+      case 13: return "arg4"
+      case 14: return "arg5"
+      case 15: return "arg6"
+      case 16: return "arg7"
+      case 17: return "arg8"
+      case 32: return "pc"
+      default: return nil
+      }
+    }
+  }
+
+  /// The DWARF number for register `number`, or nil when the architecture
+  /// assigns no machine-register number to it. AArch64 x0 through sp and pc
+  /// use DWARF numbers 0 through 32; x64 uses the x86-64 numbering; rv64 x0
+  /// through x31 use 0 through 31. Tarwin's x64 eflags and selector capture
+  /// and rv64 program counter have no machine-register DWARF number in those
+  /// mappings, so omission is exact rather than an invented number.
+  public func registerInfoDwarfNumber(_ number: UInt64) -> UInt64? {
+    switch self {
+    case .aarch64:
+      return number <= 32 ? number : nil
+    case .x64:
+      switch number {
+      case 0: return 0  // rax
+      case 1: return 3  // rbx
+      case 2: return 2  // rcx
+      case 3: return 1  // rdx
+      case 4: return 4  // rsi
+      case 5: return 5  // rdi
+      case 6: return 6  // rbp
+      case 7: return 7  // rsp
+      case 8...15: return number
+      case 16: return 16  // rip
+      default: return nil
+      }
+    case .rv64:
+      return number <= 31 ? number : nil
+    }
+  }
+
   /// The target description served for `qXfer:features:read:target.xml`.
   public var targetXml: StaticString {
     switch self {

@@ -6,7 +6,10 @@
 For each ISA it builds the fixture probes `counter.swift` and `filter.swift`
 through the complete signed compile service: exact-module verification and
 LLVM lowering, canonical ELF emission, hybrid Ed25519+ML-DSA-65 device
-signing and public-key extraction. It builds the probe package as Embedded
+signing and public-key extraction. Every assembler, Swift compiler and
+linker invocation is one admission to the machine-wide compile queue through
+the conformance harness's toolchain-preserving boundary; QEMU execution is
+not queued. It builds the probe package as Embedded
 Swift with the kernel's flags and boots a bare image in which `Probe.swift`
 plays the kernel: it copies each complete `Probe.attach` wire once into
 pinned memory, authenticates and parses that copy with the production

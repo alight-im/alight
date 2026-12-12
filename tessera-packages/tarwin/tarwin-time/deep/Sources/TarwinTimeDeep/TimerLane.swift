@@ -684,6 +684,21 @@ public struct DeepTimerLane: ~Copyable {
     return true
   }
 
+  /// Change a lane-owned timer's wake-source mark, republish and reprogram
+  /// in one serialized operation. The mark is sleep policy rather than awake
+  /// ordering, so an already correct program is not rewritten; lost hardware
+  /// evidence is still repaired before the mutation returns.
+  @_semantics("tarwin.context.any")
+  public mutating func setWakeSourceAndReplan<Hardware: DeepDeadlineTimerHardware>(
+    _ key: DeepTimerKey, _ marked: Bool, clock: SystemClocks, counter: UInt64,
+    hardware: inout Hardware
+  ) -> DeepTimerReplanResult<Bool> {
+    guard setWakeSource(key, marked, clock: clock, counter: counter)
+    else { return DeepTimerReplanResult(mutation: false, comparator: nil) }
+    let update = replanComparator(clock: clock, hardware: &hardware)
+    return DeepTimerReplanResult(mutation: true, comparator: update)
+  }
+
   /// Arm a one-shot timer and reprogram this CPU's comparator in the one
   /// serialized operation. Use this form on the CPU that owns the lane; use
   /// the matching `AndRemoteNeed` form when the mutation is made from
@@ -1075,6 +1090,22 @@ public struct DeepTimerLane: ~Copyable {
     let ticket = mask()
     defer { restore(ticket) }
     return cancelAndReplan(key, clock: clock, counter: counter, hardware: &hardware)
+  }
+
+  /// Interrupt-safe form of `setWakeSourceAndReplan` with the same masking
+  /// contract as `armAndReplanInterrupts`. The wake mark, republication and
+  /// comparator repair remain one critical section even when the mutation is
+  /// refused.
+  @_semantics("tarwin.context.any")
+  public mutating func setWakeSourceAndReplanInterrupts<Hardware: DeepDeadlineTimerHardware>(
+    _ key: DeepTimerKey, _ marked: Bool, clock: SystemClocks, counter: UInt64,
+    hardware: inout Hardware,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> DeepTimerReplanResult<Bool> {
+    let ticket = mask()
+    defer { restore(ticket) }
+    return setWakeSourceAndReplan(
+      key, marked, clock: clock, counter: counter, hardware: &hardware)
   }
 
   /// Interrupt-safe form of `publishDeadlineSourceAndReplan` with the same

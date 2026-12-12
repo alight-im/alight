@@ -1193,6 +1193,25 @@ public struct DeepUTCTimerQueue: ~Copyable {
     return DeepTimerReplanResult(mutation: true, comparator: replanned.comparator)
   }
 
+  /// Change a UTC timer's wake-source mark, republish and reprogram in one
+  /// serialized operation. The mark is sleep policy rather than awake
+  /// ordering, but the UTC-to-Boot publication can still carry conversion
+  /// uncertainty and a lost owner comparator program must be repaired before
+  /// the mutation returns.
+  @_semantics("tarwin.context.any")
+  public mutating func setWakeSourceAndReplan<Hardware: DeepDeadlineTimerHardware>(
+    into lane: inout DeepTimerLane, key: DeepDeadlineKey,
+    _ timer: TimerKey, _ marked: Bool, clock: SystemClocks, counter: UInt64,
+    hardware: inout Hardware
+  ) -> DeepTimerReplanResult<Bool> {
+    guard ownsProjectionRegistration(key, in: lane), setWakeSource(timer, marked)
+    else { return DeepTimerReplanResult(mutation: false, comparator: nil) }
+    let replanned = lane.publishDeadlineSourceAndReplan(
+      key, publication: publication(clock: clock, counter: counter),
+      clock: clock, hardware: &hardware)
+    return DeepTimerReplanResult(mutation: true, comparator: replanned.comparator)
+  }
+
   // MARK: Remote-mutation kick evidence
   //
   // A mutation made while serializing the lane from another CPU cannot use
@@ -1437,6 +1456,23 @@ public struct DeepUTCTimerQueue: ~Copyable {
     defer { restore(ticket) }
     return cancelAndReplan(
       into: &lane, key: key, timer, clock: clock, counter: counter, hardware: &hardware)
+  }
+
+  /// Interrupt-safe form of `setWakeSourceAndReplan`. The mask covers the
+  /// queue mark, UTC-to-Boot republication and comparator repair even though
+  /// the mark itself does not alter awake deadline ordering.
+  @_semantics("tarwin.context.any")
+  public mutating func setWakeSourceAndReplanInterrupts<Hardware: DeepDeadlineTimerHardware>(
+    into lane: inout DeepTimerLane, key: DeepDeadlineKey,
+    _ timer: TimerKey, _ marked: Bool, clock: SystemClocks, counter: UInt64,
+    hardware: inout Hardware,
+    mask: () -> UInt64, restore: (UInt64) -> Void
+  ) -> DeepTimerReplanResult<Bool> {
+    let ticket = mask()
+    defer { restore(ticket) }
+    return setWakeSourceAndReplan(
+      into: &lane, key: key, timer, marked, clock: clock, counter: counter,
+      hardware: &hardware)
   }
 
   /// Interrupt-safe form of `migrateTimersAndReplan`. The mask covers the

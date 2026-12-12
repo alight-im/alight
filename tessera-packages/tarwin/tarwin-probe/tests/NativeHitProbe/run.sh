@@ -15,8 +15,8 @@ out=$(mktemp -d)
 trap 'rm -rf "$out"' EXIT HUP INT TERM
 [ "$#" -gt 0 ] || set -- aarch64 x64 rv64
 
-tarwin_conformance_swiftq swift build -j 2 --package-path "$probe/compiler" --product tarwin-probe-build >&2
-build=$(tarwin_conformance_swiftq swift build --package-path "$probe/compiler" --show-bin-path)/tarwin-probe-build
+tarwin_conformance_compile swift build -j 2 --package-path "$probe/compiler" --product tarwin-probe-build >&2
+build=$(tarwin_conformance_compile swift build --package-path "$probe/compiler" --show-bin-path)/tarwin-probe-build
 fixtures="$probe/compiler/tests/ProbeFrontendTests/Fixtures"
 
 for isa in "$@"; do
@@ -26,19 +26,19 @@ for isa in "$@"; do
   case "$isa" in
     aarch64)
       triple=aarch64-none-none-elf
-      cc="clang --target=aarch64-none-elf -mgeneral-regs-only"
+      cflags="--target=aarch64-none-elf -mgeneral-regs-only"
       flags="-Xcc -mgeneral-regs-only"
       base=0x40080000 ;;
     x64)
       triple=x86_64-unknown-none-elf
-      cc="clang --target=x86_64-unknown-none-elf -mno-red-zone"
+      cflags="--target=x86_64-unknown-none-elf -mno-red-zone"
       flags="-Xcc -mno-red-zone"
       base=0x100000
       phdrs='PHDRS { entry PT_LOAD FLAGS(7); note PT_NOTE FLAGS(4); }'
       text=':entry' rest=':entry' ;;
     rv64)
       triple=riscv64-none-none-eabi
-      cc="clang --target=riscv64-unknown-elf -march=rv64imac -mabi=lp64 -mno-relax -mcmodel=medany"
+      cflags="--target=riscv64-unknown-elf -march=rv64imac -mabi=lp64 -mno-relax -mcmodel=medany"
       flags="-Xcc -mcmodel=medany"
       base=0x80000000 ;;
     *)
@@ -76,15 +76,19 @@ for isa in "$@"; do
   emit_array probe_mldsa65_public_key "$work/mldsa65.public" >>"$work/images.h"
   rm -f "$work/device-seed" "$work/probe.keys" "$work/ed25519.public" "$work/mldsa65.public"
 
-  $cc -c "$here/Boot-$isa.S" -o "$work/Boot.o"
-  $cc -c "$probe/Sources/TarwinProbeEntryAsm/Enter.S" -o "$work/Enter.o"
-  $cc -O1 -ffreestanding -fno-builtin -I "$work" -c "$here/Support.c" -o "$work/Support.o"
+  # shellcheck disable=SC2086
+  tarwin_conformance_compile clang $cflags -c "$here/Boot-$isa.S" -o "$work/Boot.o"
+  # shellcheck disable=SC2086
+  tarwin_conformance_compile clang $cflags -c "$probe/Sources/TarwinProbeEntryAsm/Enter.S" -o "$work/Enter.o"
+  # shellcheck disable=SC2086
+  tarwin_conformance_compile clang $cflags -O1 -ffreestanding -fno-builtin -I "$work" \
+    -c "$here/Support.c" -o "$work/Support.o"
 
   # The kernel's language and flags for the probe package and what it imports.
   compile_probe_module() {
     # `flags` is the target architecture's word-separated compiler flag list.
     # shellcheck disable=SC2086
-    tarwin_conformance_swiftq swiftc -wmo -parse-as-library -target "$triple" \
+    tarwin_conformance_compile swiftc -wmo -parse-as-library -target "$triple" \
       -enable-experimental-feature Embedded -enable-experimental-feature Extern \
       -enable-experimental-feature RawLayout -enable-experimental-feature Volatile \
       -enable-builtin-module -O -no-allocations $flags \
@@ -132,7 +136,8 @@ SECTIONS {
 }
 LAYOUT
   # shellcheck disable=SC2086
-  ld.lld --gc-sections -T "$work/layout.ld" "$work/Boot.o" "$work/Enter.o" "$work/Support.o" \
+  tarwin_conformance_compile ld.lld --gc-sections -T "$work/layout.ld" \
+    "$work/Boot.o" "$work/Enter.o" "$work/Support.o" \
     $objects -o "$work/probe.elf"
 
   log="$work/capture"

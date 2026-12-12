@@ -218,6 +218,23 @@ func replyTargetXml(
   return true
 }
 
+/// Emit a decimal integer with no leading zeroes. LLDB's register metadata
+/// specifies decimal rather than the hexadecimal spelling used by most RSP
+/// numeric fields.
+func replyDecimalNumber(_ out: inout Reply, _ value: UInt64, _ send: (UInt8) -> Void) {
+  var divisor: UInt64 = 10_000_000_000_000_000_000
+  var started = false
+  while true {
+    let decimalDigit = value / divisor % 10
+    if decimalDigit != 0 || started || divisor == 1 {
+      out.byte(48 + UInt8(decimalDigit), send)
+      started = true
+    }
+    if divisor == 1 { break }
+    divisor /= 10
+  }
+}
+
 func replyHexNumber(_ out: inout Reply, _ value: UInt64, _ send: (UInt8) -> Void) {
   var shift: UInt64 = 60
   var started = false
@@ -262,6 +279,71 @@ func replyHostInfo(_ architecture: DebugTargetArchitecture, _ send: (UInt8) -> V
   replyAscii(&out, "triple:", send)
   replyAsciiAsHex(&out, architecture.hostTriple, send)
   replyAscii(&out, ";endian:little;ptrsize:8;", send)
+  out.finish(send)
+}
+
+/// Identify this server implementation closely enough for a debugger to
+/// retain workarounds across releases. The version is Tarwin's train version:
+/// it is the one deployed identity shared by the kernel and its debug stub,
+/// rather than a second protocol number that could drift from the image.
+func replyGDBServerVersion(_ send: (UInt8) -> Void) {
+  var out = Reply()
+  send(36)
+  replyAscii(&out, "name:tarwin-debug-image;version:26.11.1;", send)
+  out.finish(send)
+}
+
+/// One register-discovery answer. Width and byte offset come only from the
+/// architecture layout used by the `g` packet, so discovery cannot disagree
+/// with register transfer even though the metadata names and ABI roles are
+/// architecture facts rather than XML text. There are no pseudo-registers in
+/// the captured machine state, hence no container or invalidation relations.
+func replyRegisterInfo(
+  _ architecture: DebugTargetArchitecture, _ number: UInt64, _ send: (UInt8) -> Void
+) -> Bool {
+  guard number < architecture.registerCount,
+    let span = architecture.registerSpan(number),
+    let name = architecture.registerInfoName(number)
+  else { return false }
+  var out = Reply()
+  send(36)
+  replyAscii(&out, "name:", send)
+  replyAscii(&out, name, send)
+  if let alternate = architecture.registerInfoAlternateName(number) {
+    replyAscii(&out, ";alt-name:", send)
+    replyAscii(&out, alternate, send)
+  }
+  replyAscii(&out, ";bitsize:", send)
+  replyDecimalNumber(&out, span.bytes * 8, send)
+  replyAscii(&out, ";offset:", send)
+  replyDecimalNumber(&out, span.offset, send)
+  replyAscii(&out, ";encoding:uint;format:hex;set:General Purpose Registers;", send)
+  if let dwarf = architecture.registerInfoDwarfNumber(number) {
+    // The three target ABIs use the same machine-register numbering for
+    // compiler unwind frames and DWARF. Emit both keys because debugger
+    // register matching treats them as independent spellings.
+    replyAscii(&out, "gcc:", send)
+    replyDecimalNumber(&out, dwarf, send)
+    replyAscii(&out, ";dwarf:", send)
+    replyDecimalNumber(&out, dwarf, send)
+    out.byte(59, send)  // ;
+  }
+  if let generic = architecture.registerInfoGeneric(number) {
+    replyAscii(&out, "generic:", send)
+    replyAscii(&out, generic, send)
+    out.byte(59, send)  // ;
+  }
+  out.finish(send)
+  return true
+}
+
+/// The protocol's end-of-register-list answer for LLDB register discovery.
+func replyRegisterInfoEnd(_ send: (UInt8) -> Void) {
+  var out = Reply()
+  send(36)
+  out.byte(69, send)  // E
+  out.byte(52, send)  // 4
+  out.byte(53, send)  // 5
   out.finish(send)
 }
 
@@ -649,6 +731,33 @@ public func handleDebugPacket(
     if let targetArchitecture {
       replyHostInfo(targetArchitecture, send)
     } else {
+      finishSimpleReply(0, send)
+    }
+    return .replied
+  }
+  if n == 17 && packetStartsWith(n, get, "qGDBServerVersion") {
+    replyGDBServerVersion(send)
+    return .replied
+  }
+  if n > 13 && packetStartsWith(n, get, "qRegisterInfo") {
+    // qRegisterInfo<hex register number>. LLDB walks the zero-based numbers
+    // until E45. Without positive architecture evidence there is no register
+    // layout to describe, so even a well-formed probe is unsupported rather
+    // than answered against a guessed architecture.
+    let number = scanHex(n, get, 13)
+    guard number.valid, number.next == n else {
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    guard let targetArchitecture else {
+      finishSimpleReply(0, send)
+      return .replied
+    }
+    if number.value >= targetArchitecture.registerCount {
+      replyRegisterInfoEnd(send)
+    } else if !replyRegisterInfo(targetArchitecture, number.value, send) {
+      // Every architecture case describes every register in its layout. This
+      // branch is defensive consistency evidence, not a second layout.
       finishSimpleReply(0, send)
     }
     return .replied

@@ -329,6 +329,100 @@ final class DeepSystemClockMutationTests: XCTestCase {
     }
   }
 
+  /// An owning-CPU wake-mark mutation is part of the same projection and
+  /// comparator operation as deadline mutation. An intact program is not
+  /// rewritten merely because sleep policy changed, while lost hardware
+  /// evidence is repaired before the mutation returns.
+  func testOwnerWakeMarkRepublishesAndRepairsComparatorBeforeReturning() throws {
+    try withSystemClockMutationTarget { box in
+      let clock = try self.clock()
+      var hardware = SystemClockMutationHardware()
+      let armed = box.binding.armAndReplan(
+        queue: &box.queue, into: &box.lane, deadline: 220,
+        clock: clock, counter: 0, hardware: &hardware,
+        tolerance: .strict, cookie: 57)
+      let key = try XCTUnwrap(armed.mutation)
+      XCTAssertEqual(hardware.programmed, 220)
+      XCTAssertEqual(hardware.programs, 1)
+      XCTAssertFalse(box.queue.isWakeSource(key))
+
+      let marked = box.binding.setWakeSourceAndReplan(
+        queue: &box.queue, into: &box.lane, key, true,
+        clock: clock, counter: 0, hardware: &hardware)
+      XCTAssertTrue(marked.mutation)
+      XCTAssertEqual(marked.comparator, .armed(counter: 220, changed: false, uncertain: false))
+      XCTAssertTrue(box.queue.isWakeSource(key))
+      XCTAssertEqual(hardware.programs, 1)
+
+      box.lane.noteComparatorHardwareLost()
+      let unmarked = box.binding.setWakeSourceAndReplan(
+        queue: &box.queue, into: &box.lane, key, false,
+        clock: clock, counter: 0, hardware: &hardware)
+      XCTAssertTrue(unmarked.mutation)
+      XCTAssertEqual(unmarked.comparator, .armed(counter: 220, changed: true, uncertain: false))
+      XCTAssertFalse(box.queue.isWakeSource(key))
+      XCTAssertEqual(hardware.programmed, 220)
+      XCTAssertEqual(hardware.programs, 2)
+
+      XCTAssertTrue(box.queue.cancel(key))
+      let missing = box.binding.setWakeSourceAndReplan(
+        queue: &box.queue, into: &box.lane, key, true,
+        clock: clock, counter: 0, hardware: &hardware)
+      XCTAssertFalse(missing.mutation)
+      XCTAssertNil(missing.comparator)
+      XCTAssertEqual(hardware.programs, 2)
+    }
+  }
+
+  /// The interrupt-safe wake-mark form masks before queue mutation and
+  /// restores only after comparator repair, exactly as deadline mutation
+  /// does. The wake mark's sleep-policy meaning does not create a weaker
+  /// serialization boundary.
+  func testInterruptWakeMarkRestoresOnlyAfterComparatorRepair() throws {
+    try withSystemClockMutationTarget { box in
+      let clock = try self.clock()
+      var hardware = SystemClockMutationHardware()
+      let armed = box.binding.armAndReplan(
+        queue: &box.queue, into: &box.lane, deadline: 180,
+        clock: clock, counter: 0, hardware: &hardware,
+        tolerance: .strict, cookie: 58)
+      let key = try XCTUnwrap(armed.mutation)
+      let recorder = SystemClockMutationInterruptRecorder()
+      hardware.recorder = recorder
+      box.lane.noteComparatorHardwareLost()
+
+      let marked = box.binding.setWakeSourceAndReplanInterrupts(
+        queue: &box.queue, into: &box.lane, key, true,
+        clock: clock, counter: 0, hardware: &hardware,
+        mask: recorder.mask, restore: recorder.restore)
+      XCTAssertTrue(marked.mutation)
+      XCTAssertEqual(marked.comparator, .armed(counter: 180, changed: true, uncertain: false))
+      XCTAssertEqual(recorder.events, ["mask", "program(180)", "restore(91)"])
+    }
+  }
+
+  /// Wake-mark mutation uses the same positive key/queue ownership evidence
+  /// as arm and cancellation. A registration-token mismatch refuses before
+  /// the queue's sleep policy, center projection or comparator changes.
+  func testWakeMarkIdentityMismatchRefusesBeforeMutation() throws {
+    try withSystemClockMutationTarget(token: 999) { box in
+      let clock = try self.clock()
+      var hardware = SystemClockMutationHardware()
+      let now = try XCTUnwrap(clock.read(counter: 0))
+      let key = try XCTUnwrap(
+        box.queue.arm(deadline: 210, at: now, tolerance: .strict, cookie: 59))
+
+      let refused = box.binding.setWakeSourceAndReplan(
+        queue: &box.queue, into: &box.lane, key, true,
+        clock: clock, counter: 0, hardware: &hardware)
+      XCTAssertFalse(refused.mutation)
+      XCTAssertNil(refused.comparator)
+      XCTAssertFalse(box.queue.isWakeSource(key))
+      XCTAssertNil(hardware.programmed)
+      XCTAssertNil(box.lane.nextDeadline(at: now))
+    }
+  }
+
   /// The split comparator-interrupt drain consumes exact expirations and
   /// republishes post-drain evidence without writing the comparator. Bounded
   /// output remains the only bound on batch work.

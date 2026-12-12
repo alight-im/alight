@@ -540,12 +540,24 @@ public func checkDeepTimerLaneInterruptInstance(
     queue.forEachActiveCookie { _ in utcCookies += 1 }
     if utcCookies == 1 { seen += 2_048 }
     if let timer = utc.mutation {
+      if queue.setWakeSourceAndReplanInterrupts(
+        into: &lane, key: key, timer, true, clock: clock, counter: 0,
+        hardware: &hardware, mask: mask, restore: restore).mutation
+      {
+        seen += 256
+      }
       let cancelled = queue.cancelAndReplanInterrupts(
         into: &lane, key: key, timer, clock: clock, counter: 0,
         hardware: &hardware, mask: mask, restore: restore)
       if cancelled.mutation { seen += 16 }
     }
     if let laneTimer = armed.mutation {
+      if lane.setWakeSourceAndReplanInterrupts(
+        laneTimer, true, clock: clock, counter: 0, hardware: &hardware,
+        mask: mask, restore: restore).mutation
+      {
+        seen += 512
+      }
       let laneCancelled = lane.cancelAndReplanInterrupts(
         laneTimer, clock: clock, counter: 0, hardware: &hardware,
         mask: mask, restore: restore)
@@ -821,6 +833,12 @@ public func checkSystemClockRefreshInstance(
       mask: { 96 }, restore: { _ in }).mutation
     {
       seen &+= 64
+    }
+    if binding.setWakeSourceAndReplanInterrupts(
+      queue: &queue, into: &lane, timer, true, clock: mutationClock,
+      counter: 0, hardware: &hardware, mask: { 98 }, restore: { _ in }).mutation
+    {
+      seen &+= 32_768
     }
     if binding.cancelAndReplanInterrupts(
       queue: &queue, into: &lane, timer, clock: mutationClock, counter: 0,
