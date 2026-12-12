@@ -9,7 +9,7 @@ private func utf8Continuation(
   return byte >= lower && byte <= upper
 }
 
-func validUtf8(_ bytes: PacketBytes) -> Bool {
+public func validUtf8(_ bytes: PacketBytes) -> Bool {
   var i = 0
   while i < bytes.count {
     let first = bytes[i]
@@ -99,9 +99,37 @@ public struct InterfaceName: Equatable, Sendable {
 
   public var isEmpty: Bool { count == 0 }
 
+  /// The four canonical storage words of the name, for fixed-memory tables.
+  /// The byte order is the one documented on the words.
+  public var storageWords: (UInt64, UInt64, UInt64, UInt64) { (word0, word1, word2, word3) }
+
+  /// Reconstruct a name from its canonical storage words. Nil when the
+  /// count is outside the fixed representation or nonzero padding would make
+  /// two spellings of the same name compare unequal.
+  public init?(storageWords words: (UInt64, UInt64, UInt64, UInt64), count: Int) {
+    guard count >= 0, count <= Self.limit else { return nil }
+    var index = count
+    while index < Self.limit {
+      let word: UInt64
+      switch index >> 3 {
+      case 0: word = words.0
+      case 1: word = words.1
+      case 2: word = words.2
+      default: word = words.3
+      }
+      if UInt8(truncatingIfNeeded: word >> (56 - 8 * UInt64(index & 7))) != 0 { return nil }
+      index += 1
+    }
+    word0 = words.0
+    word1 = words.1
+    word2 = words.2
+    word3 = words.3
+    self.count = count
+  }
+
   /// Byte `index` of the name.
   public subscript(index: Int) -> UInt8 {
-    precondition(index >= 0 && index < count, "interface name index out of range")
+    precondition(index >= 0 && index < count)
     let word: UInt64
     switch index >> 3 {
     case 0: word = word0

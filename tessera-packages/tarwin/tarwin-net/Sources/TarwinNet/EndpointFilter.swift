@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// Endpoint-filter hook surface for Tarwin §27.3: "a packet delivered to an
 /// endpoint", verdict pass or drop. Like the packet-filter seam (NET-026)
 /// the network worker owns the hook point and the verified probe machinery

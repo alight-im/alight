@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// The session scheduler (RFC 8684 §3.3): binds the connection-level send
 /// plane to actual subflow connections. This is a pure decision layer —
 /// subflow TcpConnections are value types owned by the endpoint/pump

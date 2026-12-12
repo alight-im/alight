@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 import TarwinObject
 
 /// Proof that the caller presented the `Network` resource (Tarwin §9.4,

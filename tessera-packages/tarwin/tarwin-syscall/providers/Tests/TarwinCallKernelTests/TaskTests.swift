@@ -265,6 +265,36 @@ final class TaskTests: XCTestCase {
     XCTAssertNil(host.tasks.pointee.takeReleased())
   }
 
+  /// Tarwin §11.5 orders process cleanup as handles, memory, terminal
+  /// publication and job accounting. The production settlement edge releases
+  /// the machine's address-space ownership before observers can see
+  /// TERMINATED, and a repeated settlement cannot release it again.
+  func testProcessMemoryReleasePrecedesTerminalPublicationExactlyOnce() {
+    let host = Host(events: 4)
+    let process = host.process(handles: 4, initialMap: 0x5200)
+    host.probeTerminationTableAccess = true
+    let thread = host.thread(in: process)
+    var kernel = taskCalls(host, process, thread: thread)
+
+    XCTAssertEqual(kernel.call(TarwinCall.processExit, [3]).status, 0)
+    host.tasks.pointee.threadStopped(thread, of: process, code: 3, machine: host.machine(0))
+
+    let koid = process.pointee.koid
+    XCTAssertEqual(host.terminationOrder.map { $0.memoryRelease }, [true, false])
+    XCTAssertEqual(host.terminationOrder.map { $0.koid }, [koid, koid])
+    XCTAssertEqual(host.mapsReleased(), [0x5200])
+    XCTAssertEqual(host.terminationTableEmpty, [true])
+    XCTAssertTrue(host.terminated(process.pointee.header))
+
+    // A losing termination claimant still enters settlement, but the object
+    // layer's committed memory edge makes the machine hook exactly once.
+    XCTAssertFalse(
+      host.tasks.pointee.terminate(
+        process, cause: TaskExit(.killed, code: 0), machine: host.machine(0)))
+    XCTAssertEqual(host.terminationOrder.map { $0.memoryRelease }, [true, false])
+    XCTAssertEqual(host.mapsReleased(), [0x5200])
+  }
+
   /// Tarwin §11.5: Process.kill through a handle stops another process;
   /// Process.suspend holds its threads and Process.resume releases them.
   func testAProcessHandleControlsAnotherProcess() {

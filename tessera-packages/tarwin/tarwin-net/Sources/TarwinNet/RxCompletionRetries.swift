@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// Validated receive completions whose DMA synchronization failed and which
 /// the driver must retry without validating the same ring record twice.
 ///

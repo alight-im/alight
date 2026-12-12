@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// Endpoint-independent closing streams in owner-supplied fixed words
 /// (decision NET-149). A stream whose endpoint object closed still drains or
 /// aborts by its Linger deadline, so the worker tracks it by connection with

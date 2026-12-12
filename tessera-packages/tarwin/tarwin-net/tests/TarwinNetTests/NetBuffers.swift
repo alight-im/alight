@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 @testable import TarwinNet
 import XCTest
 

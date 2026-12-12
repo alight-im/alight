@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// BBRv3 congestion control model in nanosecond time and integer fixed
 /// point, following draft-cardwell-ccwg-bbr. The connection owns pacing
 /// enforcement, loss detection and retransmission; this type answers how

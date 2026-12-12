@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// Array forms of the kernel-profile operations (decision NET-036), for the
 /// parts of this package that still hold packets and addresses in Swift
 /// arrays, and for hosted tests. Each one only views the array's bytes and

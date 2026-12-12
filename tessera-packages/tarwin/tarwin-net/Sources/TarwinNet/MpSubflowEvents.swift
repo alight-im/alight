@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// A mapping a subflow received whole: `length` units of the connection's
 /// data sequence space starting at `dsn`, carried from the relative subflow
 /// sequence number `ssn`. A DATA_FIN is the last unit and carries no byte.

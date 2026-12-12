@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// The options of one TCP segment while it is being put together (decision
 /// NET-068). Nothing in this file allocates: the forty bytes a TCP header
 /// has for options (RFC 9293 section 3.1) are this inline value, written

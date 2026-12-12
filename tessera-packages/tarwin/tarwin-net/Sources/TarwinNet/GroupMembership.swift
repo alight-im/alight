@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// IGMPv3 (RFC 3376) / MLDv2 (RFC 3810) host membership state for one
 /// interface generation, with the older-version compatibility both
 /// documents require: IGMPv1 (RFC 1112), IGMPv2 (RFC 2236) and MLDv1

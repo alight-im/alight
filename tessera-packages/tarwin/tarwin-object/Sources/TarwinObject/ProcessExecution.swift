@@ -205,12 +205,14 @@ public struct ProcessExecution: ~Copyable {
   public private(set) var threadCount: UInt32 = 0
   public private(set) var exit: TaskExit?
   private var started = false, suspended = false, cleaning = false, finished = false
+  private enum CleanupMemoryState: Equatable { case pending, releasing, committed }
   // §11.5 orders memory release after handle closing and before observer or
-  // job-accounting publication. The bit is object cleanup state rather than
-  // memory-manager state: once the caller's release edge commits, a retry of
-  // cleanup can never issue a second release even if job accounting later
-  // refuses and is retried.
-  private var cleanupMemoryCommitted = false
+  // job-accounting publication. This is object cleanup state rather than
+  // memory-manager state: the in-progress edge excludes every retry while a
+  // composition drops its own locks around the memory owner, and once that
+  // edge commits a retry can never issue a second release even if job
+  // accounting later refuses and is resumed.
+  private var cleanupMemoryState: CleanupMemoryState = .pending
   /// Nonmutating backing validation shared by the entropy-taking production
   /// edge and the explicit-salt low-level initializer. Running it before the
   /// entropy draw keeps malformed backing from consuming randomness for a
@@ -948,6 +950,39 @@ public struct ProcessExecution: ~Copyable {
         tree.lastHandleClosed(job, kick: kick, terminationReady: jobTerminated)
       })
   }
+  /// Claim the memory-release effect of cleanup before the memory owner runs.
+  /// This is the split form for a composition that must drop and reacquire its
+  /// own lifecycle locks around the memory owner: the claim is made here while
+  /// cleanup's sole owner still holds that lifecycle state, the owner runs
+  /// outside it, and `commitCleanupMemory()` completes the object edge after
+  /// the owner returns. While the state is releasing, neither another cleanup
+  /// entry nor a retry of this one can claim the edge again. The split owner
+  /// must be total: because it runs outside the object operation that can
+  /// roll the claim back, abandoning a claimed release would leave cleanup
+  /// with no later effect able to run.
+  @_semantics("tarwin.context.any")
+  public mutating func beginCleanupMemory() -> Bool {
+    guard cleaning, !finished, cleanupMemoryState == .pending else { return false }
+    cleanupMemoryState = .releasing
+    return true
+  }
+
+  /// Commit a claimed memory-release effect after the memory owner has run.
+  /// It is valid only for the cleanup owner that claimed the edge with
+  /// `beginCleanupMemory`; a repeated claim, a retry after commitment and any
+  /// terminal cleanup state are refused rather than releasing memory again.
+  @_semantics("tarwin.context.any")
+  public mutating func commitCleanupMemory() -> Bool {
+    guard cleaning, !finished, cleanupMemoryState == .releasing else { return false }
+    cleanupMemoryState = .committed
+    return true
+  }
+
+  @_semantics("tarwin.context.any")
+  private mutating func rollBackCleanupMemory() {
+    if cleanupMemoryState == .releasing { cleanupMemoryState = .pending }
+  }
+
   /// Commit the memory-release effect of cleanup exactly once. This runs
   /// after `beginCleanup` has closed the handle table and before the strict
   /// finish publishes `TERMINATED` or changes job accounting. A false release
@@ -957,12 +992,18 @@ public struct ProcessExecution: ~Copyable {
   /// The closure is the composition's memory-owner edge for this process's
   /// initial address space. For a process with no such space it is the empty
   /// successful edge. It runs outside the job-tree lock so the memory owner
-  /// can take its own lock in the composition's order.
+  /// can take its own lock in the composition's order. Compositions whose
+  /// memory owner must run outside their own process lifecycle lock use the
+  /// split claim/commit pair above rather than dropping that lock inside this
+  /// mutating object-state operation.
   @_semantics("tarwin.context.any")
   public mutating func commitCleanupMemory(_ release: () -> Bool) -> Bool {
-    guard cleaning, !finished, !cleanupMemoryCommitted, release() else { return false }
-    cleanupMemoryCommitted = true
-    return true
+    guard beginCleanupMemory() else { return false }
+    guard release() else {
+      rollBackCleanupMemory()
+      return false
+    }
+    return commitCleanupMemory()
   }
 
   /// Strict §11.5 cleanup finish: refuse until the memory-release effect has
@@ -979,7 +1020,7 @@ public struct ProcessExecution: ~Copyable {
     tree: borrowing JobTree, notify: (UnsafePointer<ObjectHeader>) -> Void,
     jobTerminated: (UInt64) -> Void = { _ in }
   ) -> Bool {
-    guard cleanupMemoryCommitted else { return false }
+    guard cleanupMemoryState == .committed else { return false }
     // Invariant: The headers and callbacks are this function's own arguments,
     // handed on under the contract stated above it.
     return unsafe finishCleanup(tree: tree, notify: notify, jobTerminated: jobTerminated)

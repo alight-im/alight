@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 import TarwinNetWire
 
 /// One frame for an Ethernet interface's transmit ring. `bytes` is the

@@ -13,7 +13,7 @@ public struct Sha256Digest: Equatable, Sendable {
 
   /// Byte `index` of the digest in its standard (big-endian) order.
   public subscript(index: Int) -> UInt8 {
-    precondition(index >= 0 && index < 32, "digest index out of range")
+    precondition(index >= 0 && index < 32)
     return UInt8(truncatingIfNeeded: words[index / 4] >> (24 - 8 * UInt32(index % 4)))
   }
 

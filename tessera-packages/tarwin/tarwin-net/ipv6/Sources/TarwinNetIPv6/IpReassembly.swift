@@ -183,7 +183,7 @@ public struct IpReassembly {
     }
     words[0] -= UInt64(bytes(slot))
     guard flows.remove(words[r + 5]) == slot else {
-      preconditionFailure("reassembly index disagrees with its records")
+      preconditionFailure()
     }
   }
 
@@ -376,6 +376,7 @@ public struct IpReassembly {
     let held = PacketBytes(UnsafeRawBufferPointer(start: area(slot) + offset, count: fragment.count))
     return held.equals(fragment)
   }
+
   /// True when the first fragment's two header pieces equal the header
   /// already stored for `slot`. The pieces are contiguous in reassembled
   /// form but separated by the Fragment header on the wire.

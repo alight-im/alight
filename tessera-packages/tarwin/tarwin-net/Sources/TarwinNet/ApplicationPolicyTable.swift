@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// Per-application interface policy of one worker (Tarwin §21.3 rule 2):
 /// which application each endpoint object belongs to, which applications
 /// the network service has barred from the interface, and which endpoints a

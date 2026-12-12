@@ -172,7 +172,7 @@ public struct EthernetRouteTable {
     }
     words[at] = 0
     guard flows.remove(id) == slot else {
-      preconditionFailure("route index disagrees with its slots")
+      preconditionFailure()
     }
     countLength(v6: prefix.isV6, length, by: -1)
     return true

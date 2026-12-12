@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// Timer-driven connection pump core (COMPOSITION.md §4): the serialized
 /// coordination point between the connection table, the deadline registry
 /// and per-connection pacing. Owns no rings and no endpoints — the owner

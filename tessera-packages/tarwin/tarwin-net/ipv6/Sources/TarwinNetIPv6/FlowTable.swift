@@ -161,10 +161,10 @@ public struct FlowTable {
   }
 
   /// SipHash-1-3 state: one compression round per word, three to finish.
-  struct Sip {
+  public struct Sip {
     var v0: UInt64, v1: UInt64, v2: UInt64, v3: UInt64
 
-    init(_ key0: UInt64, _ key1: UInt64) {
+    public init(_ key0: UInt64, _ key1: UInt64) {
       v0 = key0 ^ 0x736f_6d65_7073_6575
       v1 = key1 ^ 0x646f_7261_6e64_6f6d
       v2 = key0 ^ 0x6c79_6765_6e65_7261
@@ -184,13 +184,13 @@ public struct FlowTable {
       v2 = v2 << 32 | v2 >> 32
     }
 
-    mutating func absorb(_ word: UInt64) {
+    public mutating func absorb(_ word: UInt64) {
       v3 ^= word
       round()
       v0 ^= word
     }
 
-    mutating func finish() -> UInt64 {
+    public mutating func finish() -> UInt64 {
       v2 ^= 0xff
       round()
       round()
@@ -289,7 +289,7 @@ public struct FlowTable {
   public func remove(_ id: UInt64) -> Int? {
     guard let slot = slot(of: id) else { return nil }
     let place = probe(flow(atOccupied: slot))
-    guard place.slot == slot else { preconditionFailure("flow index disagrees with its slots") }
+    guard place.slot == slot else { preconditionFailure() }
     // Close the gap: every later name of the same probe run moves back
     // when its home lies at or before the gap, so no probe meets an empty
     // index slot before its stream.

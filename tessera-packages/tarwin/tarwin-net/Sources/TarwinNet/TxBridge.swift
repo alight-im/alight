@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 import TarwinNetWire
 
 /// The allocation-free transmit bridge (decision NET-093): copy-mode frames

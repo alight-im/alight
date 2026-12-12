@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// The memory layout of one multipath session pipe (decision NET-130).
 ///
 /// `MpPipe` coordinates several fixed-memory mechanisms: ordered endpoint

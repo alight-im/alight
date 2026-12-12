@@ -719,6 +719,35 @@ final class ProcessTests: XCTestCase {
     }
   }
 
+  /// The split memory edge is for a composition that drops its own lifecycle
+  /// lock while the memory owner runs. Its in-progress state is still object
+  /// cleanup state: neither a nested cleanup retry nor terminal publication
+  /// can pass before the sole owner commits the finished edge.
+  func testSplitCleanupMemoryClaimExcludesRetriesAcrossOwnerEdge() {
+    fixture { process, tree, _, _ in
+      guard case .installed = process.currentHandle(tree: tree) else { return XCTFail() }
+      XCTAssertTrue(
+        process.requestExit(TaskExit(.killed, code: 9), tree: tree, stop: { _ in XCTFail() }))
+      XCTAssertTrue(
+        process.beginCleanup(
+          invalidate: { _ in }, retire: { _ in XCTFail("the creator reference keeps it alive") }))
+
+      XCTAssertTrue(process.beginCleanupMemory())
+      XCTAssertFalse(
+        process.beginCleanupMemory(), "a retry while the owner runs cannot release memory again")
+      XCTAssertFalse(
+        process.finishCleanupAfterMemory(tree: tree, notify: { _ in XCTFail() }),
+        "terminal publication still waits for the split edge to commit")
+      XCTAssertEqual(process.header.pointee.signals & TarwinSignal.terminated, 0)
+
+      XCTAssertTrue(process.commitCleanupMemory())
+      XCTAssertFalse(process.beginCleanupMemory(), "a committed memory edge is exactly once")
+      XCTAssertFalse(process.commitCleanupMemory(), "the split commit itself is exactly once")
+      XCTAssertTrue(process.finishCleanupAfterMemory(tree: tree, notify: { _ in }))
+      XCTAssertEqual(process.phase, .terminated)
+    }
+  }
+
   func testObjectInfoProductionUsesLiveExecutionState() {
     fixture { process, tree, a, _ in
       let id = a.pointee.header.pointee.koid

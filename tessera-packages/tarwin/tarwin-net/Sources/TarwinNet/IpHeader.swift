@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// The IP header every locally originated packet starts with, and the
 /// checksum arithmetic its transports share (decision NET-036).
 

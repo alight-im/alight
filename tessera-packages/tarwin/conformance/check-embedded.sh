@@ -79,7 +79,8 @@ for target in aarch64-none-none-elf x86_64-unknown-none-elf riscv64-none-none-ea
         tarwin-trace/debug-image/Sources/TarwinDebugImage \
         tarwin-device/Sources/TarwinIoCompletion tarwin-device/Sources/TarwinDevice \
         tarwin-block/Sources/TarwinBlockWire tarwin-block/Sources/TarwinBlock \
-        tarwin-net/Sources/TarwinNetWire tarwin-net/Sources/TarwinNet \
+        tarwin-net/Sources/TarwinNetWire tarwin-net/ipv6/Sources/TarwinNetIPv6 \
+        tarwin-net/Sources/TarwinNet \
         tarwin-gpu/Sources/TarwinGPU tarwin-power/Sources/TarwinPower \
         trfs/Sources/TarwinFsWire trfs/Sources/TRFS trfs/Sources/TRFSBlock \
         tarwin-trace/observe/Sources/TarwinObserve \

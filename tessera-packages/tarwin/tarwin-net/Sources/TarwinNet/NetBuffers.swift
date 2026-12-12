@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// A kernel snapshot of already pinned writable spans, not user descriptors
 /// (decision NET-081). The spans are immutable once added: their addresses
 /// and lengths are words the owner supplies, and nothing in this file

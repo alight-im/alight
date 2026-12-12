@@ -48,6 +48,16 @@ final class Host: @unchecked Sendable {
   private(set) var stops: [(thread: UInt64, process: UInt64)] = []
   private(set) var exits: [Int64] = []
   private(set) var releasedMaps: [UInt64] = []
+  /// The observable order of process memory-release hooks and terminal
+  /// object-signal publications. `memoryRelease` distinguishes the two event
+  /// kinds; both carry the process koid.
+  private(set) var terminationOrder: [(memoryRelease: Bool, koid: UInt64)] = []
+  /// When true, the machine teardown probe enters the process table through
+  /// the ordinary writer interface; this proves the hook's no-process-lock
+  /// composition environment. The result is whether the already drained
+  /// table was empty.
+  var probeTerminationTableAccess = false
+  private(set) var terminationTableEmpty: [Bool] = []
   /// The writable user mappings a thread's stack and control block may lie
   /// in; everything else is inaccessible.
   var writable: [Range<UInt64>] = [0x6000_0000..<0x6001_0000, 0x7400_0000..<0x7800_0000]
@@ -255,13 +265,13 @@ final class Host: @unchecked Sendable {
   /// A process in `job` (the root when nil), as a kernel's launch path makes it.
   func process(
     handles: Int, in job: UnsafePointer<ObjectHeader>? = nil, threads: Int = 4,
-    entitlements: UInt64 = 0
+    entitlements: UInt64 = 0, initialMap: UInt64? = nil
   ) -> UnsafeMutablePointer<ProcessCallState> {
     let slots = slab(ThreadSlot.self, threads)
     slots.initialize(repeating: ThreadSlot())
     return tasks.pointee.createProcess(
       in: job ?? tasks.pointee.rootJob, threads: slots, cells: slab(HandleCell.self, handles),
-      salt: 5, executableEntitlements: entitlements, machine: machine(0))!
+      salt: 5, initialMap: initialMap, executableEntitlements: entitlements, machine: machine(0))!
   }
 
   /// A thread admitted to `process` and started; returns its koid.
@@ -737,7 +747,13 @@ final class Host: @unchecked Sendable {
       host.record { $0.invalidatedNames.append(name) }
     }
     func signalsChanged(_ object: UnsafePointer<ObjectHeader>) {
-      host.record { $0.signalChanges += 1 }
+      let koid = object.pointee.koid
+      let terminal = object.pointee.kind == TarwinKind.process
+        && object.pointee.signals & TarwinSignal.terminated != 0
+      host.record {
+        $0.signalChanges += 1
+        if terminal { $0.terminationOrder.append((memoryRelease: false, koid: koid)) }
+      }
     }
     func kick(process: UnsafeMutablePointer<ProcessCallState>) {
       let koid = process.pointee.koid
@@ -749,8 +765,17 @@ final class Host: @unchecked Sendable {
     func exitCurrentThread(code: Int64) { host.record { $0.exits.append(code) } }
     func terminated(process: UnsafeMutablePointer<ProcessCallState>) {
       let map = process.pointee.initialMap ?? 0
+      let koid = process.pointee.koid
+      var tableEmpty: Bool? = nil
+      if host.probeTerminationTableAccess {
+        tableEmpty = process.pointee.withTable(space: UnsafePointer(host.space), machine: self) {
+          table, _ in table.count == 0
+        }
+      }
       host.record {
         $0.releasedMaps.append(map)
+        $0.terminationOrder.append((memoryRelease: true, koid: koid))
+        if let tableEmpty { $0.terminationTableEmpty.append(tableEmpty) }
         $0.memoryCrashesBeforeTermination.append($0.memoryCrashes.count)
       }
     }

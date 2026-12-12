@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// One mapping a subflow has bound: `length` units of the connection's data
 /// sequence space starting at `dsn`, carried from the subflow sequence
 /// number `ssn`. A DATA_FIN takes one unit of data sequence space; riding

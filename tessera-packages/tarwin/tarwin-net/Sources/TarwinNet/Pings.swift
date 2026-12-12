@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// What became of one ping echo request: its reply arrived and carries the
 /// round-trip time, or its deadline passed and it timed out.
 public enum PingOutcome: Equatable {

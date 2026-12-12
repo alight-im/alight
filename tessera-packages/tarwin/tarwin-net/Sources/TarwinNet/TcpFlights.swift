@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// One transmitted range of a stream's sequence space that the peer has
 /// not acknowledged: what was sent, when, and what is known of its fate.
 /// Its payload is bytes the stream owns (held by the `TcpFlightRing`) or a

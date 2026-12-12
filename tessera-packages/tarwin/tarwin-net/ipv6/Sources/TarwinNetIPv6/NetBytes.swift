@@ -13,7 +13,9 @@ public enum IpFamily: Equatable, Sendable {
 /// trap, never into neighbouring memory. The view does not own the bytes:
 /// its creator keeps them alive and unchanged while the view is in use.
 public struct PacketBytes {
-  let base: UnsafeRawBufferPointer
+  /// The memory the packet view spans. Zero-copy composition reads it
+  /// directly; the view never outlives what it names.
+  public let base: UnsafeRawBufferPointer
 
   public init(_ base: UnsafeRawBufferPointer) { self.base = base }
 
@@ -21,7 +23,7 @@ public struct PacketBytes {
   public var isEmpty: Bool { base.count == 0 }
 
   public subscript(index: Int) -> UInt8 {
-    precondition(index >= 0 && index < base.count, "packet index out of range")
+    precondition(index >= 0 && index < base.count)
     // Invariant: `index` was just checked to lie inside `base`, which the
     // creator of this view keeps alive.
     return base.load(fromByteOffset: index, as: UInt8.self)
@@ -41,7 +43,7 @@ public struct PacketBytes {
   public func suffix(from start: Int) -> PacketBytes? { slice(start, base.count - start) }
 
   /// True when each of the `length` bytes at `start` is zero.
-  func isZero(_ start: Int, _ length: Int) -> Bool {
+  public func isZero(_ start: Int, _ length: Int) -> Bool {
     var at = start
     while at < start + length {
       if self[at] != 0 { return false }
@@ -51,7 +53,7 @@ public struct PacketBytes {
   }
 
   /// True when both views hold the same bytes.
-  func equals(_ other: PacketBytes) -> Bool {
+  public func equals(_ other: PacketBytes) -> Bool {
     guard count == other.count else { return false }
     var at = 0
     while at < count {
@@ -134,7 +136,7 @@ public struct PacketWriter {
 
   /// Overwrite one already written byte.
   public mutating func set(_ index: Int, _ byte: UInt8) {
-    precondition(index >= 0 && index < count, "packet index out of range")
+    precondition(index >= 0 && index < count)
     // Invariant: `index < count <= base.count`.
     base.storeBytes(of: byte, toByteOffset: index, as: UInt8.self)
   }
@@ -147,19 +149,19 @@ public struct PacketWriter {
 }
 
 /// The 16-bit network-order field at `at`.
-func word(_ bytes: PacketBytes, _ at: Int) -> UInt32 {
+public func word(_ bytes: PacketBytes, _ at: Int) -> UInt32 {
   (UInt32(bytes[at]) << 8) | UInt32(bytes[at + 1])
 }
 
 /// The 32-bit network-order field at `at`.
-func long(_ bytes: PacketBytes, _ at: Int) -> UInt32 {
+public func long(_ bytes: PacketBytes, _ at: Int) -> UInt32 {
   word(bytes, at) << 16 | word(bytes, at + 2)
 }
 
 /// Internet checksum accumulation (RFC 1071) over `length` bytes at
 /// `start`, continuing from `initial`. The result is folded to 17 bits; a
 /// range that verifies sums to 0xffff.
-func sumBytes(_ bytes: PacketBytes, _ start: Int, _ length: Int, _ initial: UInt32) -> UInt32 {
+public func sumBytes(_ bytes: PacketBytes, _ start: Int, _ length: Int, _ initial: UInt32) -> UInt32 {
   var sum = initial
   var index = start
   let end = start + length
@@ -259,7 +261,7 @@ public struct NetAddress: Hashable, Sendable {
   public var count: Int { isV6 ? 16 : 4 }
 
   public subscript(index: Int) -> UInt8 {
-    precondition(index >= 0 && index < count, "address index out of range")
+    precondition(index >= 0 && index < count)
     return index < 8
       ? UInt8(truncatingIfNeeded: high >> (56 - 8 * UInt64(index)))
       : UInt8(truncatingIfNeeded: low >> (120 - 8 * UInt64(index)))

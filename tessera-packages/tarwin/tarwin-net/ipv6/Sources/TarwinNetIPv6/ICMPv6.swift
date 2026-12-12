@@ -171,7 +171,7 @@ private func finishICMPv6Checksum(
   guard let message = writer.written.suffix(from: start),
     let checksum = ipv6TransportChecksum(
       message: message, source: source, destination: destination, transportProtocol: 58)
-  else { preconditionFailure("ICMPv6 checksum over a message just written") }
+  else { preconditionFailure() }
   writer.set(word: start + 2, checksum)
 }
 

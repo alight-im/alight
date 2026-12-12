@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// Fixed receive-plane memory of one multipath pipe (decisions NET-125
 /// and NET-130).
 ///

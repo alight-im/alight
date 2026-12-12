@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// Fixed connection-local indexes of one network pump.
 ///
 /// Allocation-free (decisions NET-036 and NET-141). A connection can carry

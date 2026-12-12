@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 import TarwinNetWire
 
 /// One Ethernet frame's header, read in place (decision NET-089).

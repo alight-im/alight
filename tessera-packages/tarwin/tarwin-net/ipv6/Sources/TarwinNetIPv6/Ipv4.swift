@@ -6,7 +6,7 @@
 /// routes are different: an incomplete route is a forwarding instruction,
 /// which a host network stack must not reinterpret as local delivery. A
 /// completed strict/loose source route is accepted at its final destination.
-enum Ipv4Packet: Equatable {
+public enum Ipv4Packet: Equatable, Sendable {
   case unfragmented(headerLength: Int, totalLength: Int)
   case fragment(headerLength: Int, totalLength: Int)
   case invalid
@@ -45,7 +45,7 @@ private func ipv4OptionsValid(_ packet: PacketBytes, end: Int) -> Bool? {
 /// options are processed before reassembly. Unsupported means the header is
 /// valid IP but requires behavior outside this host profile (an incomplete
 /// source route); invalid means malformed bytes or checksum evidence.
-func parseIpv4Packet(_ packet: PacketBytes) -> Ipv4Packet {
+public func parseIpv4Packet(_ packet: PacketBytes) -> Ipv4Packet {
   guard packet.count >= 20, packet[0] >> 4 == 4 else { return .invalid }
   let headerLength = Int(packet[0] & 15) * 4
   let totalLength = Int(word(packet, 2))

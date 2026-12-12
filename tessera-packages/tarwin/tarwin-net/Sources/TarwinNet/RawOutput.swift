@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// Raw network-layer and ICMP endpoint output encoding. Raw payloads are
 /// transport bytes below one kernel-owned IP header. ICMP payloads carry the
 /// ICMP type, code and body with bytes 2-3 kernel-owned checksum space.

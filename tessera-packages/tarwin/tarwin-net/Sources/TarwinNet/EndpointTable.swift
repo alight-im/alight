@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// The binding state of one endpoint object in a network worker. The value
 /// is family independent: object identity is the table key, while listener,
 /// stream, datagram, raw and tunnel state names only the pump object or

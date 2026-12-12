@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// A fixed list of subflow identifiers. Pipe tables are sized for at most
 /// thirty-two live subflows, so this value carries every identifier one
 /// pipe operation can affect without turning a bounded scan into a set.

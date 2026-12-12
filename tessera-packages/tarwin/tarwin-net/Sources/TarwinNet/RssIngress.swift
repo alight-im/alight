@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// One staged frame: where it arrived, the lane it was put on and what the
 /// driver reported with it. `name` is the staging slot, which the owner
 /// uses to find the frame's bytes; it is free again once dequeued.

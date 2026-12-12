@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 // Offsets are relative to the IP header, not Ethernet. Fragments belong to
 // reassembly and never reach an endpoint via this path.
 public struct Datagram: Equatable {

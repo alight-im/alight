@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 import TarwinABI
 import TarwinNetWire
 import TarwinObject

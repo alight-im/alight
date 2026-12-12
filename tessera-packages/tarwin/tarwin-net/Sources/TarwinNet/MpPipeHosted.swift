@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// Hosted allocation of one multipath pipe's owner memory image
 /// (decision NET-130). Kernel composition formats or reuses owner memory
 /// itself and calls the layout-taking `MpPipe` initializer directly; this

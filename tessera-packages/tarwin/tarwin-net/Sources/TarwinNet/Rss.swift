@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// Receive-side scaling hash (Tarwin §21.4): the Microsoft Toeplitz hash
 /// hardware queues use to steer flows to rings. Software needs the same
 /// answer hardware gives — flow-to-queue prediction for ring pairing,

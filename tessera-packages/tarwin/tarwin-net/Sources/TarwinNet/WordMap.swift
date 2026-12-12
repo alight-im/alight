@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// A map from a 64-bit key to a fixed number of 64-bit value words, for the
 /// indexes of the network runtime: which slot holds a connection, how many
 /// owners reserved a token, where a listener's queue starts and ends.

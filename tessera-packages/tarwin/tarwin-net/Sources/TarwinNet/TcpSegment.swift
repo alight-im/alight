@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 public struct SackBlock: Equatable {
   public let left: UInt32, right: UInt32
   /// A block the segment parser already validated.

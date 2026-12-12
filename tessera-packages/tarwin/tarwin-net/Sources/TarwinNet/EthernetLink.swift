@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 import TarwinNetWire
 
 /// Runtime access an Ethernet link needs from composition. The link owns

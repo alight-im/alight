@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 import TarwinDevice
 import TarwinIPC
 import TarwinNet

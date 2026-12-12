@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 import TarwinNetWire
 
 /// Hosted owner of the allocation-free transmit bridge (`TxBridge`,

@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 import TarwinNetWire
 
 /// Serialized network worker (WORKER.md): the object a tarwind network task
@@ -2516,11 +2517,16 @@ public final class NetWorker {
     let options = endpointOptions(koid)
     let receiveBytes = options.datagramReceiveBuffer.map(Int.init) ?? bytes
     let sendBytes = options.datagramSendBuffer.map(Int.init) ?? bytes
+    // The pre-bind option is the initial admission budget, not the fixed
+    // memory size: otherwise a small pre-bind budget could never be raised
+    // after bind even inside the composition memory the endpoint already has.
+    let receiveMemory = max(bytes, receiveBytes)
+    let sendMemory = max(bytes, sendBytes)
     guard
       let mailbox = UdpMailbox(
         koid: koid, binding: binding, interface: interface, epoch: epoch,
         packets: packets, bytes: bytes,
-        receiveMemoryBytes: receiveBytes, sendMemoryBytes: sendBytes,
+        receiveMemoryBytes: receiveMemory, sendMemoryBytes: sendMemory,
         receiveBudget: receiveBytes, sendBudget: sendBytes)
     else { return .invalidTuple }
     mailbox.checksumOffload = pump.udpChecksumOffload

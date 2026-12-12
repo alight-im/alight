@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// RFC 9438 CUBIC congestion control law in nanosecond time and integer
 /// fixed point. Segments are scaled by 256 inside; the exposed window is a
 /// floored segment count. Times entering the curve are scaled seconds

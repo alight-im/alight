@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// VPN tunnel endpoint mechanism (Tarwin §21.3.3). A tunnel is not an IP
 /// router and it is not a VPN protocol: the application owns encapsulation,
 /// cryptography and the outer transport in user space. The kernel-owned part

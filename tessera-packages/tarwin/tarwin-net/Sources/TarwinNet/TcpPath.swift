@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// The route of one TCP connection and the writer of its segments (decision
 /// NET-064). Nothing in this file allocates: the addresses are inline
 /// values and a segment is written at a `PacketWriter`'s cursor over memory

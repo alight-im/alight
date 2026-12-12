@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// Stream payload shared with the kernel Endpoint object's registry. Serialize
 /// all access with the network worker, including transfer out of the backlog.
 public final class TcpAcceptedStream {

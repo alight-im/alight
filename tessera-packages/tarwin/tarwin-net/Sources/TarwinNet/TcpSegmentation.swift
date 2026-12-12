@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// Where the payload of a TCP segmentation superframe starts and how much
 /// of it there is, counting `referencedBytes` of payload held outside the
 /// frame. Nil when the frame is not a superframe: not IP, too short for its

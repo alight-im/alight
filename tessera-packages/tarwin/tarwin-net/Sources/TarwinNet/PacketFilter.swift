@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// Packet-filter hook surface for Tarwin §21.3/§27.3. The network worker
 /// owns the hook points because they are interface fast paths; the verified
 /// probe machinery in tarwin-probe owns authentication, attachment authority

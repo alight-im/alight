@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// TCP receive coalescing (Tarwin §21.4, decision NET-035).
 ///
 /// A driver with receive coalescing hands the stack one frame for a run of

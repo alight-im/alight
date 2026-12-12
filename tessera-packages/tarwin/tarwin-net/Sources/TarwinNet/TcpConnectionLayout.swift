@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// The memory layout of one stream's owner-supplied slab (decision program
 /// in WORKER.md, "Kernel-profile conversion program"). A converted
 /// `TcpConnection` allocates nothing: its receive ring, output ring, flight

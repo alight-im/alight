@@ -171,6 +171,19 @@ import Testing
     #expect(hypervisorExitCases.contains("GuestCase(\"" + key + "\""), Comment(rawValue: key))
   }
 
+  // The crash-report case must execute the transport's producer and canonical
+  // crash-handler pump on target rather than only naming the acceptance key in
+  // a plan. Otherwise corrupt or incomplete ring evidence would still score as
+  // an implemented frame whose finite sequence never ran.
+  let traceCases = try String(
+    contentsOf: scriptURL.deletingLastPathComponent()
+      .appendingPathComponent("guest/Sources/GuestCases/Trace.swift"), encoding: .utf8)
+  #expect(traceCases.contains("GuestCase(\"trace.crash-report\""))
+  #expect(traceCases.contains("CrashReportRingProducer"))
+  #expect(traceCases.contains("CrashReportHandlerRing"))
+  #expect(traceCases.contains("behavior: \"crash-report\""))
+  #expect(traceCases.contains("crashValidationMatches"))
+
   // The simultaneous measurement must saturate the mechanism before any
   // actor probes one beyond it, and every probe must finish before release.
   // Without those happens-before edges an early probe can succeed while

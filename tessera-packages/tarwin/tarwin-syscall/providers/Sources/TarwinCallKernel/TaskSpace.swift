@@ -926,11 +926,12 @@ public struct KernelTaskSpace: ~Copyable, @unchecked Sendable {
 
   /// Terminate `process` if it is exiting and its last thread has stopped
   /// (Tarwin §11.5): every handle is closed, which cancels the operations
-  /// made through them; the process leaves its job, whose accounting is
-  /// updated; its object signals `TERMINATED`, and so does each job this
-  /// emptied for good; then the kernel's reference to the process and the
-  /// process's reference to its job go. It happens once; the cost is the
-  /// handles the process still held plus the depth of its job.
+  /// made through them; the machine releases the process memory exactly
+  /// once; its object signals `TERMINATED`; the process leaves its job,
+  /// whose accounting is then updated, and so does each job this emptied
+  /// for good; then the kernel's reference to the process and the process's
+  /// reference to its job go. It happens once; the cost is the handles the
+  /// process still held plus the depth of its job.
   // Invariant: `process` is one of the space's pinned process states, kept
   // by the kernel's reference, which is only released at the end here, once.
   @_semantics("tarwin.context.any")
@@ -949,19 +950,35 @@ public struct KernelTaskSpace: ~Copyable, @unchecked Sendable {
       unsafe process.pointee.lock.unlock()
       return
     }
+    // Release the process memory after the handle drain and before the
+    // object may publish TERMINATED. Claim the object cleanup edge while the
+    // process lock still orders lifecycle state, then drop that lock across
+    // the machine hook as its composition contract requires. The object
+    // state stays `releasing` throughout the hook, so a nested or concurrent
+    // settlement cannot claim the edge again; committing after the hook keeps
+    // the once-only transition outside the memory owner's reentrant access.
+    guard unsafe process.pointee.execution.beginCleanupMemory() else {
+      unsafe process.pointee.lock.unlock()
+      return
+    }
+    unsafe process.pointee.lock.unlock()
+    unsafe machine.terminated(process: process)
+    unsafe process.pointee.lock.lock()
+    precondition(
+      unsafe process.pointee.execution.commitCleanupMemory(),
+      "process cleanup memory edge disappeared while its sole owner ran")
     treeLock.lock()
-    let finished = unsafe process.pointee.execution.finishCleanup(
+    let finished = unsafe process.pointee.execution.finishCleanupAfterMemory(
       tree: tree, notify: { unsafe publishSignals(space, machine, $0) },
       jobTerminated: { jobTerminated($0, machine: machine) })
     treeLock.unlock()
     unsafe process.pointee.lock.unlock()
     guard finished, let slot = unsafe processHeaders.slot(of: UnsafeRawPointer(process.pointee.header))
     else { return }
-    // Its memory goes with it (Tarwin §11.5); the object and its storage
-    // stay until the last handle does.
+    // Its object and storage stay until the last handle does; memory release
+    // has already committed in the cleanup order above.
     unsafe exceptions?.pointee.forget(
       .process(processKoid: processHeaders[slot].koid), machine: machine)
-    unsafe machine.terminated(process: process)
     let job = processSlots[slot].job
     if jobHeaders[job].release() == .destroy {
       unsafe destroyObject(space, machine, jobHeader(job))

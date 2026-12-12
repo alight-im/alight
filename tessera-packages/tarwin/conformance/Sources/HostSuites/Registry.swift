@@ -928,7 +928,7 @@ let hostSuiteEntries: [HostSuiteEntry] = [
     path: "conformance/check-trace-guest.sh",
     relatedCases: [
       "trace.log-filter-ring", "trace.counters-ownership", "trace.per-cpu-events",
-      "trace.user-ring", "trace.monotonic", "trace.counter-callchains",
+      "trace.user-ring", "trace.monotonic", "trace.counter-callchains", "trace.crash-report",
     ],
     requirements: [.qemu, .timeout]),
   HostSuiteEntry(

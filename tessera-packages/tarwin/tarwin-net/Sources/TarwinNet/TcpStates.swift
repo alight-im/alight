@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// RFC 9293 connection state. The machine itself is `TcpConnection`; the
 /// small value is what timers, endpoint notifications and transition events
 /// compare and carry.

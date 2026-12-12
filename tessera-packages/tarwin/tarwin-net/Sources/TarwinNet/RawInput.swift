@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// Payload bounds and addresses of one IP packet after reassembly, read in
 /// place (decision NET-086). Only header-level structure is validated here;
 /// transport validity remains the protocol demux's business. IPv4 options

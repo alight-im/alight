@@ -134,6 +134,97 @@ private func entryAarch64Syndrome(exceptionClass: UInt8, iss: UInt64 = 0) -> Arm
   ArmExceptionSyndrome(rawValue: UInt64(exceptionClass) << 26 | iss)
 }
 
+private enum EntryLifecycleFixtureFailure: Error {
+  case construction
+}
+
+private func entryKey(_ low: UInt64) -> ProcessKey128 {
+  ProcessKey128(low: low, high: low + 1)
+}
+
+private func entryPolicy() -> JobPolicy {
+  JobPolicy(
+    memoryLimit: .max, jetsamBand: 0, qosCeiling: 5,
+    cpuLimitPpb: 1_000_000_000, cpuWindowNS: 1_000_000,
+    ioCeiling: .max, maximumProcesses: 64,
+    maximumThreadsPerProcess: 64, maximumHandlesPerProcess: 1_024,
+    entitlementCeiling: .max, killOnClose: false)!
+}
+
+private func entryLaunch(isa: TaskISA) -> ProcessLaunchContract {
+  ProcessLaunchContract(
+    isa: isa,
+    identity: ProcessIdentity(
+      application: 3, process: 44, team: 5, signingSource: .tessera, developerMode: false,
+      isMain: false),
+    entitlements: 0, entitlementCeiling: 0,
+    keys: ProcessKeySet(
+      ia: entryKey(101), ib: entryKey(201), da: entryKey(301),
+      db: entryKey(401), ga: entryKey(501)),
+    memoryTagging: .disabled,
+    machineMemoryTaggingPresent: false, memoryTaggingSubject: .application, vscale: 0,
+    shadowStackConfiguration: ProcessShadowStackConfiguration(
+      isa: isa, hardwareShadowStackPresent: true)!,
+    syscallRange: SyscallRange(lowerBound: 0x1000, upperBound: 0x2000)!,
+    bootstrapChannel: 9, startupHandles: 0, launchResource: 10,
+    addressSpace: 11, handleTable: 12, processHandle: 13, launcherChannel: 14)!
+}
+
+private func entryThread(isa: TaskISA) -> ThreadCreateContract {
+  let page = isa.pageSize
+  let base = page * 48
+  let stackBytes = page * 8
+  let top = base + stackBytes
+  let shadow = ThreadCreateContract.requiredShadowStackBytes(forStack: stackBytes, isa: isa)!
+  // The x64 ABI enters a thread with the stack pointer eight bytes off the
+  // 16-byte grid; aarch64 and rv64 enter exactly on it.
+  let entryStackPointer = isa == .x64 ? top - 8 : top
+  return ThreadCreateContract(
+    isa: isa, entry: 0x1100, argument: 0, stackPointer: entryStackPointer,
+    tcb: 0x40_0000,
+    userStackBase: base, userStackBytes: stackBytes, userGuardBytes: 64 * 1024,
+    userGuardBelow: true, shadowStackBytes: shadow, shadowGuardBelow: true,
+    shadowGuardAbove: true, userShadowStackPrivate: true,
+    kernelStackBytes: ThreadCreateContract.requiredKernelStackBytes(for: isa),
+    kernelGuardBelow: true, kernelShadowStackBytes: page)!
+}
+
+/// The trap-entry equivalent of `withProjectionLifecycle` parameterized by
+/// the thread's runtime ISA. Capture evidence is architecture-exact: an x64
+/// or rv64 trap frame can only project through a thread whose execution
+/// runtime is the same architecture, so cross-ISA trap-entry proof needs a
+/// process of that ISA rather than the shared aarch64 fixture.
+private func withEntryLifecycle<T>(
+  isa: TaskISA,
+  _ body: (inout ProcessExecutionLifecycle, inout JobTable) throws -> T
+) throws -> T {
+  var threadStorage = [ThreadExecutionSlot](repeating: ThreadExecutionSlot(), count: 4)
+  var jobStorage = [TarwinTaskCore.JobSlot](repeating: TarwinTaskCore.JobSlot(), count: 4)
+  return try jobStorage.withUnsafeMutableBufferPointer { jobBuffer in
+    var jobs = JobTable(storage: jobBuffer)
+    guard jobs.createRoot(id: 1, policy: entryPolicy()),
+      jobs.createJob(parent: 1, id: 2, policy: entryPolicy())
+    else { throw EntryLifecycleFixtureFailure.construction }
+    return try threadStorage.withUnsafeMutableBufferPointer { threadBuffer in
+      guard var lifecycle = ProcessExecutionLifecycle(
+        threadStorage: threadBuffer,
+        launch: entryLaunch(isa: isa),
+        job: 2,
+        jobs: jobs,
+        startTime: 0,
+        initialResidentBytes: 0,
+        initialMappedBytes: 0,
+        mainThreadID: 1,
+        mainThreadContract: entryThread(isa: isa),
+        mainThreadRuntime: ThreadRuntimeState(
+          isa: isa, tcb: 0x40_0000,
+          availableUnits: .architecturallyPossible(for: isa))!)
+      else { throw EntryLifecycleFixtureFailure.construction }
+      return try body(&lifecycle, &jobs)
+    }
+  }
+}
+
 final class LifecycleImageBoundTrapEntryTests: XCTestCase {
   private func admitEntryProcess(
     _ fixture: AdmissionFixture,
@@ -150,12 +241,12 @@ final class LifecycleImageBoundTrapEntryTests: XCTestCase {
   }
 
   /// Bind one registered trap image to the admitted process. Returns the
-  /// process koid and the image base whose first trap site is at `base + 0x10`
-  /// with code `0x100`.
+  /// process token and koid and the image base whose first trap site is at
+  /// `base + 0x10` with code `0x100`.
   private func bindEntryImage(
     fixture: AdmissionFixture,
     registry: inout TaskLifecycleRegistry<AdmissionLock>
-  ) -> (koid: UInt64, base: UInt64, backing: EntryImageTableBacking, file: [UInt8])? {
+  ) -> (token: LifecycleProcessToken, koid: UInt64, base: UInt64, backing: EntryImageTableBacking, file: [UInt8])? {
     guard let admitted = admitEntryProcess(fixture, registry: &registry) else { return nil }
     let backing = EntryImageTableBacking(imageCapacity: 2)
     let image = entryTrapFixture(sites: 3)
@@ -181,7 +272,7 @@ final class LifecycleImageBoundTrapEntryTests: XCTestCase {
       XCTFail("image-table binding failed")
       return nil
     }
-    return (admitted.koid, base, backing, image.file)
+    return (admitted.token, admitted.koid, base, backing, image.file)
   }
 
   func testAarch64TrapSiteRoutesTIRThroughLiveImageAssociation() throws {
@@ -431,11 +522,113 @@ final class LifecycleImageBoundTrapEntryTests: XCTestCase {
     }
   }
 
+  func testX64SystemCallEntryNeverTouchesTheImageAssociation() throws {
+    let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 2)
+    try fixture.withRegistry { registry in
+      guard let admitted = admitEntryProcess(fixture, registry: &registry) else { return }
+      try withProjectionLifecycle { lifecycle, jobs in
+        withEntryTrapFrame(
+          byteCount: X64TrapLayout.allocationSize, alignment: X64TrapLayout.alignment
+        ) { frame in
+          storeEntryTrapWord(
+            frame, byteOffset: X64TrapLayout.vector, value: X64TrapLayout.syscallVector)
+          storeEntryTrapWord(frame, byteOffset: X64TrapLayout.rip, value: 0x1100)
+          storeEntryTrapWord(frame, byteOffset: X64TrapLayout.fromUser, value: 1)
+          var registers = [UInt64](repeating: 0xa5, count: ExceptionRegisterSnapshotShape.wordCount(for: .x64))
+          var backtrace = [UInt64](repeating: 0, count: 2)
+          let outcome = registers.withUnsafeMutableBufferPointer { registerStorage in
+            backtrace.withUnsafeMutableBufferPointer { backtraceStorage in
+              registry.deliverX64Trap(
+                vector: X64TrapLayout.syscallVector,
+                errorCode: 0,
+                faultAddress: 0,
+                instructionPointer: 0x1100,
+                fromUser: true,
+                copyFaults: .empty,
+                directFaultingAddress: 0,
+                lifecycle: &lifecycle,
+                faulting: lifecycle.mainThread,
+                frame: UnsafeRawBufferPointer(frame),
+                x64FSBase: 0x40_0000,
+                registerStorage: registerStorage,
+                backtraceStorage: backtraceStorage,
+                jobs: &jobs,
+                systemCrashHandler: nil,
+                threadKoid: 42,
+                processKoid: admitted.koid,
+                resources: entryTrapResources(),
+                readWord: { _ in nil },
+                handlePageFault: { _ in .waitForMemory },
+                deliver: { _, _, _ in .resumeThread },
+                recordExceptionCrashReport: { _ in false },
+                recordBackingCrashReport: { _ in false })
+            }
+          }
+          // The process has no bound association at all. A system-call entry
+          // must still pass through untouched: taking the lifecycle gate on
+          // the hottest entry in the kernel for evidence it never consumes
+          // would be pure cost.
+          XCTAssertEqual(outcome, .entered(.systemCall))
+          XCTAssertTrue(registers.allSatisfy { $0 == 0xa5 })
+        }
+      }
+    }
+  }
+
+  func testRv64SystemCallEntryNeverTouchesTheImageAssociation() throws {
+    let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 2)
+    try fixture.withRegistry { registry in
+      guard let admitted = admitEntryProcess(fixture, registry: &registry) else { return }
+      try withProjectionLifecycle { lifecycle, jobs in
+        withEntryTrapFrame(
+          byteCount: Rv64TrapLayout.allocationSize, alignment: Rv64TrapLayout.alignment
+        ) { frame in
+          storeEntryTrapWord(
+            frame, byteOffset: Rv64TrapLayout.scause,
+            value: RvTrapCause.environmentCallFromU.rawValue)
+          storeEntryTrapWord(frame, byteOffset: Rv64TrapLayout.sepc, value: 0x1100)
+          storeEntryTrapWord(frame, byteOffset: Rv64TrapLayout.fromUser, value: 1)
+          var registers = [UInt64](repeating: 0xa5, count: ExceptionRegisterSnapshotShape.wordCount(for: .rv64))
+          var backtrace = [UInt64](repeating: 0, count: 2)
+          let outcome = registers.withUnsafeMutableBufferPointer { registerStorage in
+            backtrace.withUnsafeMutableBufferPointer { backtraceStorage in
+              registry.deliverRv64Trap(
+                cause: .environmentCallFromU,
+                trapValue: 0,
+                exceptionPC: 0x1100,
+                fromUser: true,
+                copyFaults: .empty,
+                leaf: nil,
+                directFaultingAddress: 0,
+                lifecycle: &lifecycle,
+                faulting: lifecycle.mainThread,
+                frame: UnsafeRawBufferPointer(frame),
+                registerStorage: registerStorage,
+                backtraceStorage: backtraceStorage,
+                jobs: &jobs,
+                systemCrashHandler: nil,
+                threadKoid: 42,
+                processKoid: admitted.koid,
+                resources: entryTrapResources(),
+                readWord: { _ in nil },
+                handlePageFault: { _ in .waitForMemory },
+                deliver: { _, _, _ in .resumeThread },
+                recordExceptionCrashReport: { _ in false },
+                recordBackingCrashReport: { _ in false })
+            }
+          }
+          XCTAssertEqual(outcome, .entered(.systemCall))
+          XCTAssertTrue(registers.allSatisfy { $0 == 0xa5 })
+        }
+      }
+    }
+  }
+
   func testX64TrapSiteResolvesThroughLiveImageAssociation() throws {
     let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 2)
     try fixture.withRegistry { registry in
       guard let bound = bindEntryImage(fixture: fixture, registry: &registry) else { return }
-      try withProjectionLifecycle { lifecycle, jobs in
+      try withEntryLifecycle(isa: .x64) { lifecycle, jobs in
         guard case .started = lifecycle.startThread(lifecycle.mainThread) else {
           XCTFail("main thread did not start")
           return
@@ -445,18 +638,21 @@ final class LifecycleImageBoundTrapEntryTests: XCTestCase {
           byteCount: X64TrapLayout.allocationSize, alignment: X64TrapLayout.alignment
         ) { frame in
           let interrupted = bound.base + 0x10
+          storeEntryTrapWord(frame, byteOffset: X64TrapLayout.rbp, value: 0x8000)
           storeEntryTrapWord(
             frame, byteOffset: X64TrapLayout.vector,
             value: UInt64(X64ExceptionVector.invalidOpcode.rawValue))
           storeEntryTrapWord(frame, byteOffset: X64TrapLayout.error, value: 0)
           storeEntryTrapWord(frame, byteOffset: X64TrapLayout.cr2, value: 0)
           storeEntryTrapWord(frame, byteOffset: X64TrapLayout.rip, value: interrupted)
+          storeEntryTrapWord(frame, byteOffset: X64TrapLayout.cs, value: 0x1b)
+          storeEntryTrapWord(frame, byteOffset: X64TrapLayout.ss, value: 0x23)
           storeEntryTrapWord(frame, byteOffset: X64TrapLayout.fromUser, value: 1)
           storeEntryTrapWord(frame, byteOffset: X64TrapLayout.xfdError, value: 0)
           var registers = [UInt64](repeating: 0, count: ExceptionRegisterSnapshotShape.wordCount(for: .x64))
           var backtrace = [UInt64](repeating: 0, count: 4)
+          let memory: [UInt64: UInt64] = [0x8000: 0, 0x8008: 0x1abc]
           var deliveredKind: SynchronousFaultKind?
-          var deliveries = 0
           let outcome = registers.withUnsafeMutableBufferPointer { registerStorage in
             backtrace.withUnsafeMutableBufferPointer { backtraceStorage in
               registry.deliverX64Trap(
@@ -471,6 +667,8 @@ final class LifecycleImageBoundTrapEntryTests: XCTestCase {
                 faulting: lifecycle.mainThread,
                 frame: UnsafeRawBufferPointer(frame),
                 x64FSBase: 0x40_0000,
+                x64State: X64PublicCrashRegisterState(
+                  originalRax: 0, gsBase: 0x6500, ds: 0x2b, es: 0x2c, fs: 0x2d, gs: 0x2e),
                 registerStorage: registerStorage,
                 backtraceStorage: backtraceStorage,
                 jobs: &jobs,
@@ -478,10 +676,9 @@ final class LifecycleImageBoundTrapEntryTests: XCTestCase {
                 threadKoid: 42,
                 processKoid: bound.koid,
                 resources: entryTrapResources(),
-                readWord: { _ in nil },
+                readWord: { memory[$0] },
                 handlePageFault: { _ in .waitForMemory },
                 deliver: { channel, lane, message in
-                  deliveries += 1
                   deliveredKind = message.kind
                   return .resumeThread
                 },
@@ -489,17 +686,11 @@ final class LifecycleImageBoundTrapEntryTests: XCTestCase {
                 recordBackingCrashReport: { _ in false })
             }
           }
-          // The image is bound, so the answer must never be composition
-          // evidence. Whether capture reaches delivery depends on the x64
-          // public register evidence of the frame; the binding's contribution
-          // is that the projection itself resolved through the live table.
-          if case .imageAssociationUnavailable = outcome {
-            XCTFail("a bound image association reported unavailable")
+          guard case .entered(.userFault(.synchronousFault)) = outcome else {
+            XCTFail("x64 TIR trap did not become direct exception delivery: \(outcome)")
             return
           }
-          if deliveries == 1 {
-            XCTAssertEqual(deliveredKind, .tirTrap(code: 0x100))
-          }
+          XCTAssertEqual(deliveredKind, .tirTrap(code: 0x100))
         }
       }
     }
@@ -603,6 +794,396 @@ final class LifecycleImageBoundTrapEntryTests: XCTestCase {
                 systemCrashHandler: nil,
                 threadKoid: 42,
                 processKoid: admitted.koid,
+                resources: entryTrapResources(),
+                readWord: { _ in nil },
+                handlePageFault: { _ in .waitForMemory },
+                deliver: { _, _, _ in .resumeThread },
+                recordExceptionCrashReport: { _ in false },
+                recordBackingCrashReport: { _ in false })
+            }
+          }
+          XCTAssertEqual(outcome, .imageAssociationUnavailable)
+        }
+      }
+    }
+  }
+
+  func testX64NonTrapSiteKeepsArchitecturalEvidence() throws {
+    let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 2)
+    try fixture.withRegistry { registry in
+      guard let bound = bindEntryImage(fixture: fixture, registry: &registry) else { return }
+      try withEntryLifecycle(isa: .x64) { lifecycle, jobs in
+        guard case .started = lifecycle.startThread(lifecycle.mainThread) else {
+          XCTFail("main thread did not start")
+          return
+        }
+        XCTAssertTrue(lifecycle.setThreadExceptionChannel(of: lifecycle.mainThread, to: 10))
+        withEntryTrapFrame(
+          byteCount: X64TrapLayout.allocationSize, alignment: X64TrapLayout.alignment
+        ) { frame in
+          // One byte past the first registered site is exact non-site
+          // evidence: an invalid opcode there keeps its architectural kind
+          // even though the byte before it is a registered trap instruction.
+          let interrupted = bound.base + 0x11
+          storeEntryTrapWord(frame, byteOffset: X64TrapLayout.rbp, value: 0x8000)
+          storeEntryTrapWord(
+            frame, byteOffset: X64TrapLayout.vector,
+            value: UInt64(X64ExceptionVector.invalidOpcode.rawValue))
+          storeEntryTrapWord(frame, byteOffset: X64TrapLayout.error, value: 0)
+          storeEntryTrapWord(frame, byteOffset: X64TrapLayout.cr2, value: 0)
+          storeEntryTrapWord(frame, byteOffset: X64TrapLayout.rip, value: interrupted)
+          storeEntryTrapWord(frame, byteOffset: X64TrapLayout.cs, value: 0x1b)
+          storeEntryTrapWord(frame, byteOffset: X64TrapLayout.ss, value: 0x23)
+          storeEntryTrapWord(frame, byteOffset: X64TrapLayout.fromUser, value: 1)
+          storeEntryTrapWord(frame, byteOffset: X64TrapLayout.xfdError, value: 0)
+          var registers = [UInt64](repeating: 0, count: ExceptionRegisterSnapshotShape.wordCount(for: .x64))
+          var backtrace = [UInt64](repeating: 0, count: 4)
+          let memory: [UInt64: UInt64] = [0x8000: 0, 0x8008: 0x1abc]
+          var deliveredKind: SynchronousFaultKind?
+          let outcome = registers.withUnsafeMutableBufferPointer { registerStorage in
+            backtrace.withUnsafeMutableBufferPointer { backtraceStorage in
+              registry.deliverX64Trap(
+                vector: UInt64(X64ExceptionVector.invalidOpcode.rawValue),
+                errorCode: 0,
+                faultAddress: 0,
+                instructionPointer: interrupted,
+                fromUser: true,
+                copyFaults: .empty,
+                directFaultingAddress: interrupted,
+                lifecycle: &lifecycle,
+                faulting: lifecycle.mainThread,
+                frame: UnsafeRawBufferPointer(frame),
+                x64FSBase: 0x40_0000,
+                x64State: X64PublicCrashRegisterState(
+                  originalRax: 0, gsBase: 0x6500, ds: 0x2b, es: 0x2c, fs: 0x2d, gs: 0x2e),
+                registerStorage: registerStorage,
+                backtraceStorage: backtraceStorage,
+                jobs: &jobs,
+                systemCrashHandler: nil,
+                threadKoid: 42,
+                processKoid: bound.koid,
+                resources: entryTrapResources(),
+                readWord: { memory[$0] },
+                handlePageFault: { _ in .waitForMemory },
+                deliver: { channel, lane, message in
+                  deliveredKind = message.kind
+                  return .resumeThread
+                },
+                recordExceptionCrashReport: { _ in false },
+                recordBackingCrashReport: { _ in false })
+            }
+          }
+          guard case .entered(.userFault(.synchronousFault)) = outcome else {
+            XCTFail("x64 invalid opcode did not become direct exception delivery: \(outcome)")
+            return
+          }
+          XCTAssertEqual(deliveredKind, .undefinedInstruction)
+        }
+      }
+    }
+  }
+
+  func testRv64NonTrapSiteKeepsArchitecturalEvidence() throws {
+    let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 2)
+    try fixture.withRegistry { registry in
+      guard let bound = bindEntryImage(fixture: fixture, registry: &registry) else { return }
+      try withEntryLifecycle(isa: .rv64) { lifecycle, jobs in
+        guard case .started = lifecycle.startThread(lifecycle.mainThread) else {
+          XCTFail("main thread did not start")
+          return
+        }
+        XCTAssertTrue(lifecycle.setThreadExceptionChannel(of: lifecycle.mainThread, to: 10))
+        withEntryTrapFrame(
+          byteCount: Rv64TrapLayout.allocationSize, alignment: Rv64TrapLayout.alignment
+        ) { frame in
+          // One byte past the first registered site is exact non-site
+          // evidence: a breakpoint there keeps its architectural kind.
+          let interrupted = bound.base + 0x11
+          storeEntryTrapWord(frame, byteOffset: Rv64TrapLayout.s0, value: 0x8000)
+          storeEntryTrapWord(frame, byteOffset: Rv64TrapLayout.tp, value: 0x40_0000)
+          storeEntryTrapWord(
+            frame, byteOffset: Rv64TrapLayout.scause, value: RvTrapCause.breakpoint.rawValue)
+          storeEntryTrapWord(frame, byteOffset: Rv64TrapLayout.stval, value: 0)
+          storeEntryTrapWord(frame, byteOffset: Rv64TrapLayout.sepc, value: interrupted)
+          storeEntryTrapWord(frame, byteOffset: Rv64TrapLayout.fromUser, value: 1)
+          var registers = [UInt64](repeating: 0, count: ExceptionRegisterSnapshotShape.wordCount(for: .rv64))
+          var backtrace = [UInt64](repeating: 0, count: 4)
+          let memory: [UInt64: UInt64] = [0x7ff0: 0, 0x7ff8: 0x1abc]
+          var deliveredKind: SynchronousFaultKind?
+          let outcome = registers.withUnsafeMutableBufferPointer { registerStorage in
+            backtrace.withUnsafeMutableBufferPointer { backtraceStorage in
+              registry.deliverRv64Trap(
+                cause: .breakpoint,
+                trapValue: 0,
+                exceptionPC: interrupted,
+                fromUser: true,
+                copyFaults: .empty,
+                leaf: nil,
+                directFaultingAddress: interrupted,
+                lifecycle: &lifecycle,
+                faulting: lifecycle.mainThread,
+                frame: UnsafeRawBufferPointer(frame),
+                registerStorage: registerStorage,
+                backtraceStorage: backtraceStorage,
+                jobs: &jobs,
+                systemCrashHandler: nil,
+                threadKoid: 42,
+                processKoid: bound.koid,
+                resources: entryTrapResources(),
+                readWord: { memory[$0] },
+                handlePageFault: { _ in .waitForMemory },
+                deliver: { channel, lane, message in
+                  deliveredKind = message.kind
+                  return .resumeThread
+                },
+                recordExceptionCrashReport: { _ in false },
+                recordBackingCrashReport: { _ in false })
+            }
+          }
+          guard case .entered(.userFault(.synchronousFault)) = outcome else {
+            XCTFail("rv64 breakpoint did not become direct exception delivery: \(outcome)")
+            return
+          }
+          XCTAssertEqual(deliveredKind, .breakpoint)
+        }
+      }
+    }
+  }
+
+  func testRv64TrapSiteRoutesTIRThroughLiveImageAssociation() throws {
+    let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 2)
+    try fixture.withRegistry { registry in
+      guard let bound = bindEntryImage(fixture: fixture, registry: &registry) else { return }
+      try withEntryLifecycle(isa: .rv64) { lifecycle, jobs in
+        guard case .started = lifecycle.startThread(lifecycle.mainThread) else {
+          XCTFail("main thread did not start")
+          return
+        }
+        XCTAssertTrue(lifecycle.setThreadExceptionChannel(of: lifecycle.mainThread, to: 10))
+        withEntryTrapFrame(
+          byteCount: Rv64TrapLayout.allocationSize, alignment: Rv64TrapLayout.alignment
+        ) { frame in
+          let interrupted = bound.base + 0x10
+          storeEntryTrapWord(frame, byteOffset: Rv64TrapLayout.s0, value: 0x8000)
+          storeEntryTrapWord(frame, byteOffset: Rv64TrapLayout.tp, value: 0x40_0000)
+          storeEntryTrapWord(
+            frame, byteOffset: Rv64TrapLayout.scause, value: RvTrapCause.breakpoint.rawValue)
+          storeEntryTrapWord(frame, byteOffset: Rv64TrapLayout.stval, value: 0)
+          storeEntryTrapWord(frame, byteOffset: Rv64TrapLayout.sepc, value: interrupted)
+          storeEntryTrapWord(frame, byteOffset: Rv64TrapLayout.fromUser, value: 1)
+          var registers = [UInt64](repeating: 0, count: ExceptionRegisterSnapshotShape.wordCount(for: .rv64))
+          var backtrace = [UInt64](repeating: 0, count: 4)
+          // The RISC-V frame record lies below the frame pointer: the caller
+          // frame pointer at fp - 16 and the return address at fp - 8.
+          let memory: [UInt64: UInt64] = [0x7ff0: 0, 0x7ff8: 0x1abc]
+          var deliveredKind: SynchronousFaultKind?
+          let outcome = registers.withUnsafeMutableBufferPointer { registerStorage in
+            backtrace.withUnsafeMutableBufferPointer { backtraceStorage in
+              registry.deliverRv64Trap(
+                cause: .breakpoint,
+                trapValue: 0,
+                exceptionPC: interrupted,
+                fromUser: true,
+                copyFaults: .empty,
+                leaf: nil,
+                directFaultingAddress: interrupted,
+                lifecycle: &lifecycle,
+                faulting: lifecycle.mainThread,
+                frame: UnsafeRawBufferPointer(frame),
+                registerStorage: registerStorage,
+                backtraceStorage: backtraceStorage,
+                jobs: &jobs,
+                systemCrashHandler: nil,
+                threadKoid: 42,
+                processKoid: bound.koid,
+                resources: entryTrapResources(),
+                readWord: { memory[$0] },
+                handlePageFault: { _ in .waitForMemory },
+                deliver: { channel, lane, message in
+                  deliveredKind = message.kind
+                  return .resumeThread
+                },
+                recordExceptionCrashReport: { _ in false },
+                recordBackingCrashReport: { _ in false })
+            }
+          }
+          guard case .entered(.userFault(.synchronousFault)) = outcome else {
+            XCTFail("rv64 TIR trap did not become direct exception delivery: \(outcome)")
+            return
+          }
+          XCTAssertEqual(deliveredKind, .tirTrap(code: 0x100))
+        }
+      }
+    }
+  }
+
+  func testAarch64DeadGenerationFailsClosedAsCompositionEvidence() throws {
+    let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 2)
+    try fixture.withRegistry { registry in
+      guard let bound = bindEntryImage(fixture: fixture, registry: &registry) else { return }
+      // The death claimant ends the image association before memory teardown.
+      // A trap entry that resolves its interrupted program counter after that
+      // edge can never treat the missing answer as a negative trap-site
+      // answer, because a dead generation's answer was never evidence about
+      // the program counter at all.
+      XCTAssertTrue(registry.terminated(bound.token))
+      try withProjectionLifecycle { lifecycle, jobs in
+        guard case .started = lifecycle.startThread(lifecycle.mainThread) else {
+          XCTFail("main thread did not start")
+          return
+        }
+        XCTAssertTrue(lifecycle.setThreadExceptionChannel(of: lifecycle.mainThread, to: 10))
+        withEntryTrapFrame(byteCount: ArmTrapLayout.allocationSize) { frame in
+          let interrupted = bound.base + 0x10
+          storeEntryTrapWord(frame, byteOffset: 29 * 8, value: 0x8000)
+          storeEntryTrapWord(frame, byteOffset: ArmTrapLayout.elr, value: interrupted)
+          storeEntryTrapWord(frame, byteOffset: ArmTrapLayout.tpidr, value: 0x40_0000)
+          storeEntryTrapWord(
+            frame, byteOffset: ArmTrapLayout.vectorSlotKind,
+            value: UInt64(ArmExceptionVectorSlot.lowerA64Sync.rawValue))
+          storeEntryTrapWord(frame, byteOffset: ArmTrapLayout.faultAddress, value: 0)
+          storeEntryTrapWord(
+            frame, byteOffset: ArmTrapLayout.esr,
+            value: entryAarch64Syndrome(exceptionClass: 0x3c).rawValue)
+          var registers = [UInt64](repeating: 0, count: ExceptionRegisterSnapshotShape.wordCount(for: .aarch64))
+          var backtrace = [UInt64](repeating: 0, count: 4)
+          let memory: [UInt64: UInt64] = [0x8000: 0, 0x8008: 0x1abc]
+          let outcome = registers.withUnsafeMutableBufferPointer { registerStorage in
+            backtrace.withUnsafeMutableBufferPointer { backtraceStorage in
+              registry.deliverAarch64Trap(
+                slot: .lowerA64Sync,
+                syndrome: entryAarch64Syndrome(exceptionClass: 0x3c),
+                faultAddress: 0,
+                exceptionLink: interrupted,
+                copyFaults: .empty,
+                translationControl: 0,
+                directFaultingAddress: interrupted,
+                lifecycle: &lifecycle,
+                faulting: lifecycle.mainThread,
+                frame: UnsafeRawBufferPointer(frame),
+                registerStorage: registerStorage,
+                backtraceStorage: backtraceStorage,
+                jobs: &jobs,
+                systemCrashHandler: nil,
+                threadKoid: 42,
+                processKoid: bound.koid,
+                resources: entryTrapResources(),
+                readWord: { memory[$0] },
+                handlePageFault: { _ in .waitForMemory },
+                deliver: { _, _, _ in .resumeThread },
+                recordExceptionCrashReport: { _ in false },
+                recordBackingCrashReport: { _ in false })
+            }
+          }
+          // The interrupted address is a registered trap site of the dead
+          // process's image; only the generation end decides the outcome,
+          // never the bytes the table still pins.
+          XCTAssertEqual(outcome, .imageAssociationUnavailable)
+        }
+      }
+    }
+  }
+
+  func testX64DeadGenerationFailsClosedAsCompositionEvidence() throws {
+    let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 2)
+    try fixture.withRegistry { registry in
+      guard let bound = bindEntryImage(fixture: fixture, registry: &registry) else { return }
+      XCTAssertTrue(registry.terminated(bound.token))
+      try withProjectionLifecycle { lifecycle, jobs in
+        guard case .started = lifecycle.startThread(lifecycle.mainThread) else {
+          XCTFail("main thread did not start")
+          return
+        }
+        XCTAssertTrue(lifecycle.setThreadExceptionChannel(of: lifecycle.mainThread, to: 10))
+        withEntryTrapFrame(
+          byteCount: X64TrapLayout.allocationSize, alignment: X64TrapLayout.alignment
+        ) { frame in
+          let interrupted = bound.base + 0x10
+          storeEntryTrapWord(
+            frame, byteOffset: X64TrapLayout.vector,
+            value: UInt64(X64ExceptionVector.invalidOpcode.rawValue))
+          storeEntryTrapWord(frame, byteOffset: X64TrapLayout.error, value: 0)
+          storeEntryTrapWord(frame, byteOffset: X64TrapLayout.cr2, value: 0)
+          storeEntryTrapWord(frame, byteOffset: X64TrapLayout.rip, value: interrupted)
+          storeEntryTrapWord(frame, byteOffset: X64TrapLayout.fromUser, value: 1)
+          storeEntryTrapWord(frame, byteOffset: X64TrapLayout.xfdError, value: 0)
+          var registers = [UInt64](repeating: 0, count: ExceptionRegisterSnapshotShape.wordCount(for: .x64))
+          var backtrace = [UInt64](repeating: 0, count: 4)
+          let outcome = registers.withUnsafeMutableBufferPointer { registerStorage in
+            backtrace.withUnsafeMutableBufferPointer { backtraceStorage in
+              registry.deliverX64Trap(
+                vector: UInt64(X64ExceptionVector.invalidOpcode.rawValue),
+                errorCode: 0,
+                faultAddress: 0,
+                instructionPointer: interrupted,
+                fromUser: true,
+                copyFaults: .empty,
+                directFaultingAddress: interrupted,
+                lifecycle: &lifecycle,
+                faulting: lifecycle.mainThread,
+                frame: UnsafeRawBufferPointer(frame),
+                x64FSBase: 0x40_0000,
+                registerStorage: registerStorage,
+                backtraceStorage: backtraceStorage,
+                jobs: &jobs,
+                systemCrashHandler: nil,
+                threadKoid: 42,
+                processKoid: bound.koid,
+                resources: entryTrapResources(),
+                readWord: { _ in nil },
+                handlePageFault: { _ in .waitForMemory },
+                deliver: { _, _, _ in .resumeThread },
+                recordExceptionCrashReport: { _ in false },
+                recordBackingCrashReport: { _ in false })
+            }
+          }
+          XCTAssertEqual(outcome, .imageAssociationUnavailable)
+        }
+      }
+    }
+  }
+
+  func testRv64DeadGenerationFailsClosedAsCompositionEvidence() throws {
+    let fixture = AdmissionFixture(footprintLimit: 1 << 20, pressureCapacity: 2)
+    try fixture.withRegistry { registry in
+      guard let bound = bindEntryImage(fixture: fixture, registry: &registry) else { return }
+      XCTAssertTrue(registry.terminated(bound.token))
+      try withProjectionLifecycle { lifecycle, jobs in
+        guard case .started = lifecycle.startThread(lifecycle.mainThread) else {
+          XCTFail("main thread did not start")
+          return
+        }
+        XCTAssertTrue(lifecycle.setThreadExceptionChannel(of: lifecycle.mainThread, to: 10))
+        withEntryTrapFrame(
+          byteCount: Rv64TrapLayout.allocationSize, alignment: Rv64TrapLayout.alignment
+        ) { frame in
+          let interrupted = bound.base + 0x10
+          storeEntryTrapWord(
+            frame, byteOffset: Rv64TrapLayout.scause, value: RvTrapCause.breakpoint.rawValue)
+          storeEntryTrapWord(frame, byteOffset: Rv64TrapLayout.stval, value: 0)
+          storeEntryTrapWord(frame, byteOffset: Rv64TrapLayout.sepc, value: interrupted)
+          storeEntryTrapWord(frame, byteOffset: Rv64TrapLayout.fromUser, value: 1)
+          var registers = [UInt64](repeating: 0, count: ExceptionRegisterSnapshotShape.wordCount(for: .rv64))
+          var backtrace = [UInt64](repeating: 0, count: 4)
+          let outcome = registers.withUnsafeMutableBufferPointer { registerStorage in
+            backtrace.withUnsafeMutableBufferPointer { backtraceStorage in
+              registry.deliverRv64Trap(
+                cause: .breakpoint,
+                trapValue: 0,
+                exceptionPC: interrupted,
+                fromUser: true,
+                copyFaults: .empty,
+                leaf: nil,
+                directFaultingAddress: interrupted,
+                lifecycle: &lifecycle,
+                faulting: lifecycle.mainThread,
+                frame: UnsafeRawBufferPointer(frame),
+                registerStorage: registerStorage,
+                backtraceStorage: backtraceStorage,
+                jobs: &jobs,
+                systemCrashHandler: nil,
+                threadKoid: 42,
+                processKoid: bound.koid,
                 resources: entryTrapResources(),
                 readWord: { _ in nil },
                 handlePageFault: { _ in .waitForMemory },

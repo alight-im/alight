@@ -1704,6 +1704,454 @@ private func word(_ bytes: UnsafeMutablePointer<UInt8>, _ offset: UInt64) -> UIn
   return value
 }
 
+
+// MARK: - trace.crash-report
+
+/// One deterministic exception snapshot. The byte patterns derive from the
+/// thread identity so ordering mistakes are visible in every payload section
+/// without the case storing copies of the reports it is meant to read back.
+private struct CrashSnapshotFixture: CrashSnapshot {
+  var process: UInt64
+  var thread: UInt64
+  var runtimeCode: UInt32
+  var crashCause: CrashReportCause
+  var faultAddress: UInt64
+  var retiredMemoryPage: UInt64
+  var signingSource: UInt8
+  var developerMode: UInt8
+  var applicationIdentifierBytes: UInt16
+  var developerTeamBytes: UInt16
+  var registerBytes: UInt32
+  var frameCount: UInt16
+
+  func applicationIdentifierByte(_ offset: UInt16) -> UInt8 {
+    UInt8(truncatingIfNeeded: 0x41 &+ UInt64(offset) &+ (thread & 0xf))
+  }
+
+  func developerTeamByte(_ offset: UInt16) -> UInt8 {
+    UInt8(truncatingIfNeeded: 0x61 &+ UInt64(offset) &+ (thread & 0x7))
+  }
+
+  func registerByte(_ offset: UInt32) -> UInt8 {
+    UInt8(truncatingIfNeeded: 5 &+ UInt64(offset) &* 3 &+ (thread & 0xff))
+  }
+
+  func frame(_ index: UInt16) -> UInt64 {
+    0x6000_0000 &+ UInt64(index) &* 0x210 &+ (thread & 0xff)
+  }
+}
+
+private func crashSnapshotFixture(
+  process: UInt64, thread: UInt64, runtimeCode: UInt32, cause: CrashReportCause,
+  faultAddress: UInt64, retiredMemoryPage: UInt64, signingSource: UInt8, developerMode: UInt8,
+  applicationBytes: UInt16, teamBytes: UInt16, registerBytes: UInt32, frameCount: UInt16
+) -> CrashSnapshotFixture {
+  CrashSnapshotFixture(
+    process: process, thread: thread, runtimeCode: runtimeCode, crashCause: cause,
+    faultAddress: faultAddress, retiredMemoryPage: retiredMemoryPage,
+    signingSource: signingSource, developerMode: developerMode,
+    applicationIdentifierBytes: applicationBytes, developerTeamBytes: teamBytes,
+    registerBytes: registerBytes, frameCount: frameCount)
+}
+
+private func ordinaryCrashSnapshot(thread: UInt64) -> CrashSnapshotFixture {
+  crashSnapshotFixture(
+    process: 0x1_0000_0000 &+ thread, thread: thread, runtimeCode: 0x8800_0001,
+    cause: .exception, faultAddress: 0x7fff_0000_1000 &+ thread, retiredMemoryPage: 0,
+    signingSource: 3, developerMode: 1, applicationBytes: 11, teamBytes: 7,
+    registerBytes: 64, frameCount: 5)
+}
+
+private func largeCrashSnapshot(thread: UInt64) -> CrashSnapshotFixture {
+  crashSnapshotFixture(
+    process: 0x2_0000_0000 &+ thread, thread: thread, runtimeCode: 0x8800_0002,
+    cause: .exception, faultAddress: 0x7fff_2000_1000 &+ thread, retiredMemoryPage: 0,
+    signingSource: 2, developerMode: 0, applicationBytes: 128, teamBytes: 128,
+    registerBytes: 4096, frameCount: 256)
+}
+
+/// Whether the structured validation the crash handler received describes
+/// exactly the snapshot the exception path supplied, payload byte by payload
+/// byte. The comparison deliberately uses the format owner's bounded
+/// accessors rather than reimplementing container offsets in the case.
+private func crashValidationMatches(
+  _ validation: CrashReportValidation, _ get: (UInt64) -> UInt8,
+  _ snapshot: CrashSnapshotFixture
+) -> Bool {
+  guard validation.length == untruncatedCrashReportBytes(snapshot),
+    validation.process == snapshot.process, validation.thread == snapshot.thread,
+    validation.runtimeCode == snapshot.runtimeCode, validation.cause == snapshot.crashCause,
+    validation.faultAddress == snapshot.faultAddress,
+    validation.retiredMemoryPage == snapshot.retiredMemoryPage,
+    validation.signingSource == snapshot.signingSource,
+    validation.developerMode == (snapshot.developerMode == 1), !validation.truncated,
+    validation.applicationBytes == UInt64(snapshot.applicationIdentifierBytes),
+    validation.teamBytes == UInt64(snapshot.developerTeamBytes),
+    validation.registerBytes == UInt64(snapshot.registerBytes),
+    validation.frameCount == UInt64(snapshot.frameCount),
+    validation.storedFrameCount == UInt64(snapshot.frameCount)
+  else { return false }
+
+  var index: UInt64 = 0
+  while index < validation.applicationBytes {
+    guard crashReportApplicationByte(validation, index, get)
+      == snapshot.applicationIdentifierByte(UInt16(index))
+    else { return false }
+    index &+= 1
+  }
+  index = 0
+  while index < validation.teamBytes {
+    guard crashReportTeamByte(validation, index, get)
+      == snapshot.developerTeamByte(UInt16(index))
+    else { return false }
+    index &+= 1
+  }
+  index = 0
+  while index < validation.registerBytes {
+    guard crashReportRegisterByte(validation, index, get)
+      == snapshot.registerByte(UInt32(index))
+    else { return false }
+    index &+= 1
+  }
+  index = 0
+  while index < validation.storedFrameCount {
+    guard crashReportFrame(validation, index, get) == snapshot.frame(UInt16(index))
+    else { return false }
+    index &+= 1
+  }
+  return crashReportApplicationByte(validation, validation.applicationBytes, get) == nil
+    && crashReportTeamByte(validation, validation.teamBytes, get) == nil
+    && crashReportRegisterByte(validation, validation.registerBytes, get) == nil
+    && crashReportFrame(validation, validation.storedFrameCount, get) == nil
+}
+
+/// The machine-wide crash-report transport on the machine: exception-path
+/// publication, reader wake publication, validation-before-tail consumption,
+/// loss before evidence, full-ring recovery, corruption refusal and a
+/// replacement handler continuing at the shared tail.
+private func crashReportTransport(_ checks: inout Observations) {
+  let capacity = CrashReportLayout.maxBytes
+  guard let ringBytes = CrashReportRingLayout.regionBytes(capacity: capacity) else {
+    checks.fail("the kernel sizes the machine-wide crash-report ring")
+    return
+  }
+  let ringPages = Pages(ringBytes)
+  let scratchPages = Pages(CrashReportLayout.maxBytes)
+  let replacementScratchPages = Pages(CrashReportLayout.maxBytes)
+  defer {
+    replacementScratchPages.free()
+    scratchPages.free()
+    ringPages.free()
+  }
+  guard let memory = CrashReportRingMemory(region: ringPages.body, capacity: capacity),
+    let view = CrashReportRingView(mapping: ringPages.body)
+  else {
+    checks.fail("the kernel initializes crash-report transport in boot-reserved pages")
+    return
+  }
+  var producer = CrashReportRingProducer(memory: memory)
+  guard var handler = CrashReportHandlerRing(
+    mapping: ringPages.body, scratch: scratchPages.body)
+  else {
+    checks.fail("the crash handler binds the ring and its fixed report scratch")
+    return
+  }
+
+  var lossCalls = 0
+  var reportCalls = 0
+  let initial = handler.step(
+    loss: { _ in
+      lossCalls &+= 1
+      return true
+    },
+    report: { _, _ in
+      reportCalls &+= 1
+      return true
+    })
+  checks.expect(
+    initial == .empty && lossCalls == 0 && reportCalls == 0 && view.head() == 0
+      && view.tail() == 0 && view.lost == 0,
+    "a new crash-report ring is empty, unconsumed and without transport loss")
+
+  var invalid = ordinaryCrashSnapshot(thread: 0x21)
+  invalid.process = 0
+  let invalidWrite = producer.publishDetailed(snapshot: invalid, cpu: 0)
+  checks.expect(
+    invalidWrite == CrashReportRingWrite(.invalid) && view.head() == 0 && view.lost == 0,
+    "a snapshot that cannot form a canonical report is invalid input, not transport loss")
+
+  let ordinary = ordinaryCrashSnapshot(thread: 0x22)
+  guard let ordinaryBytes = untruncatedCrashReportBytes(ordinary) else {
+    checks.fail("the ordinary crash snapshot has an untruncated canonical size")
+    return
+  }
+  handler.announceWaiting()
+  let waitingBefore = handler.waiting
+  let ordinaryWrite = producer.publishDetailed(snapshot: ordinary, cpu: 1)
+  checks.expect(
+    waitingBefore && !handler.waiting
+      && ordinaryWrite == CrashReportRingWrite(.stored, wakeReader: true),
+    "publishing a report consumes the crash handler's sleeping indication exactly once")
+
+  var backpressureValid = false
+  reportCalls = 0
+  let backpressured = handler.step(
+    loss: { _ in false },
+    report: { validation, get in
+      reportCalls &+= 1
+      backpressureValid = crashValidationMatches(validation, get, ordinary)
+      return false
+    })
+  checks.expect(
+    backpressured == .backpressure && reportCalls == 1 && backpressureValid
+      && handler.consumed == 0 && view.tail() == 0,
+    "crash-handler backpressure validates the report but leaves it unconsumed for an identical retry")
+
+  var deliveredValid = false
+  let delivered = handler.step(
+    loss: { _ in false },
+    report: { validation, get in
+      deliveredValid = crashValidationMatches(validation, get, ordinary)
+      return true
+    })
+  checks.expect(
+    delivered == .report && deliveredValid && handler.consumed == ordinaryBytes
+      && view.tail() == ordinaryBytes,
+    "the crash handler receives the complete report, field for field, before the ring tail moves")
+
+  lossCalls = 0
+  reportCalls = 0
+  let afterDelivery = handler.step(
+    loss: { _ in
+      lossCalls &+= 1
+      return true
+    },
+    report: { _, _ in
+      reportCalls &+= 1
+      return true
+    })
+  checks.expect(
+    afterDelivery == .empty && lossCalls == 0 && reportCalls == 0,
+    "a consumed crash report is never replayed")
+
+  let memoryError = crashSnapshotFixture(
+    process: 0x1_0000_0100, thread: 0x23, runtimeCode: 0x8800_00ee,
+    cause: .memoryError, faultAddress: 0x7fff_3000_2000,
+    retiredMemoryPage: 0x0000_0002_0000_0000, signingSource: 1, developerMode: 0,
+    applicationBytes: 13, teamBytes: 0, registerBytes: 96, frameCount: 3)
+  guard let memoryErrorBytes = untruncatedCrashReportBytes(memoryError) else {
+    checks.fail("the memory-error crash snapshot has an untruncated canonical size")
+    return
+  }
+  let memoryErrorWrite = producer.publishDetailed(snapshot: memoryError, cpu: 2)
+  var memoryErrorValid = false
+  let memoryErrorDelivery = handler.step(
+    loss: { _ in false },
+    report: { validation, get in
+      memoryErrorValid = crashValidationMatches(validation, get, memoryError)
+      return true
+    })
+  checks.expect(
+    memoryErrorWrite == CrashReportRingWrite(.stored, wakeReader: false)
+      && memoryErrorDelivery == .report && memoryErrorValid
+      && handler.consumed == ordinaryBytes &+ memoryErrorBytes,
+    "an uncorrectable user memory error carries its cause and retired physical page through the same ring")
+  let consumedBeforeLarge = handler.consumed
+
+  guard let largeBytes = untruncatedCrashReportBytes(largeCrashSnapshot(thread: 0x5000)),
+    largeBytes <= capacity
+  else {
+    checks.fail("the largest fixture report fits the machine-wide ring")
+    return
+  }
+  let fit = capacity / largeBytes
+  var stored: UInt64 = 0
+  var largeWriteFailed = false
+  while stored < fit {
+    let write = producer.publishDetailed(
+      snapshot: largeCrashSnapshot(thread: 0x5000 &+ stored), cpu: UInt64(stored % 3))
+    if write != CrashReportRingWrite(.stored, wakeReader: false) {
+      largeWriteFailed = true
+      break
+    }
+    stored &+= 1
+  }
+  // Large reports do not divide the ring exactly. Fill the remainder with
+  // ordinary reports; because the circular write position is the small
+  // reports' consumed end rather than zero, this fill crosses byte zero of
+  // the ring before the next large report is refused for space.
+  let fillerBytes = ordinaryBytes
+  let fillerCount = (capacity - fit * largeBytes) / fillerBytes
+  var filler: UInt64 = 0
+  var fillerWriteFailed = false
+  while filler < fillerCount {
+    var fillerSnapshot = ordinaryCrashSnapshot(thread: 0x6000 &+ filler)
+    fillerSnapshot.process = 0x3_0000_0000 &+ filler
+    let write = producer.publishDetailed(snapshot: fillerSnapshot, cpu: UInt64(filler % 3))
+    if write != CrashReportRingWrite(.stored, wakeReader: false) {
+      fillerWriteFailed = true
+      break
+    }
+    filler &+= 1
+  }
+  let circularWriteStart = consumedBeforeLarge & (capacity - 1)
+  let occupied = fit * largeBytes + fillerCount * fillerBytes
+  checks.expect(
+    stored == fit && !largeWriteFailed && filler == fillerCount && !fillerWriteFailed
+      && circularWriteStart + occupied > capacity,
+    "the exception path fills the ring with tightly packed complete reports across the circular boundary")
+
+  let fullWrite = producer.publishDetailed(snapshot: largeCrashSnapshot(thread: 0x5fff), cpu: 3)
+  let invalidAfterFull = producer.publishDetailed(snapshot: invalid, cpu: 4)
+  checks.expect(
+    fullWrite == CrashReportRingWrite(.full) && view.lost == 1
+      && invalidAfterFull == CrashReportRingWrite(.invalid) && view.lost == 1,
+    "a full ring loses the newest complete report without truncating it, and invalid input is not transport loss")
+
+  var lossValue: UInt64 = 0
+  lossCalls = 0
+  let lossBackpressured = handler.step(
+    loss: { value in
+      lossCalls &+= 1
+      lossValue = value
+      return false
+    },
+    report: { _, _ in true })
+  checks.expect(
+    lossBackpressured == .backpressure && lossCalls == 1 && lossValue == 1
+      && handler.consumed == consumedBeforeLarge && view.tail() == consumedBeforeLarge,
+    "crash-handler backpressure leaves cumulative transport loss unacknowledged")
+
+  lossValue = 0
+  let lossDelivered = handler.step(
+    loss: { value in
+      lossValue = value
+      return true
+    },
+    report: { _, _ in true })
+  checks.expect(
+    lossDelivered == .loss && lossValue == 1 && handler.exportedLoss == 1
+      && handler.consumed == consumedBeforeLarge,
+    "the crash handler receives the ring's cumulative loss count before later report bytes")
+
+  var firstLargeValid = false
+  let firstLarge = handler.step(
+    loss: { _ in false },
+    report: { validation, get in
+      firstLargeValid = crashValidationMatches(
+        validation, get, largeCrashSnapshot(thread: 0x5000))
+      return true
+    })
+  checks.expect(
+    firstLarge == .report && firstLargeValid
+      && handler.consumed == consumedBeforeLarge &+ largeBytes,
+    "after loss the handler drains the oldest tightly packed report first")
+
+  let corruptedPosition = handler.consumed
+  let corruptedByte = Int(CrashReportRingLayout.reportsOffset + (corruptedPosition & (capacity - 1)))
+  ringPages.body[corruptedByte] ^= 1
+  var corruptionReported = false
+  let corrupted = handler.step(
+    loss: { _ in false },
+    report: { _, _ in
+      corruptionReported = true
+      return true
+    })
+  ringPages.body[corruptedByte] ^= 1
+  checks.expect(
+    corrupted == .invalid && !corruptionReported && handler.consumed == corruptedPosition
+      && view.tail() == corruptedPosition,
+    "damaged shared report bytes are refused before validation, delivery or tail movement")
+
+  guard var replacement = CrashReportHandlerRing(
+    mapping: ringPages.body, scratch: replacementScratchPages.body)
+  else {
+    checks.fail("a replacement crash handler binds the same ring")
+    return
+  }
+  var replacementLoss: UInt64 = 0
+  let replacementLossStep = replacement.step(
+    loss: { value in
+      replacementLoss = value
+      return true
+    },
+    report: { _, _ in true })
+  var secondLargeValid = false
+  let secondLarge = replacement.step(
+    loss: { _ in false },
+    report: { validation, get in
+      secondLargeValid = crashValidationMatches(
+        validation, get, largeCrashSnapshot(thread: 0x5001))
+      return true
+    })
+  checks.expect(
+    replacementLossStep == .loss && replacementLoss == 1 && secondLarge == .report
+      && secondLargeValid && replacement.consumed == consumedBeforeLarge &+ 2 &* largeBytes,
+    "a replacement crash handler reports current loss once and resumes at the shared tail instead of replaying consumed reports")
+
+  var largeIndex: UInt64 = 2
+  var largeOrderValid = true
+  while largeIndex < fit {
+    var largeValid = false
+    let result = replacement.step(
+      loss: { _ in false },
+      report: { validation, get in
+        largeValid = crashValidationMatches(
+          validation, get, largeCrashSnapshot(thread: 0x5000 &+ largeIndex))
+        return true
+      })
+    if result != .report || !largeValid { largeOrderValid = false }
+    largeIndex &+= 1
+  }
+  checks.expect(
+    largeOrderValid && replacement.consumed == consumedBeforeLarge &+ fit &* largeBytes,
+    "every tightly packed large report reaches the handler in publication order")
+
+  var fillerIndex: UInt64 = 0
+  var fillerOrderValid = true
+  var wrappedReports: UInt64 = 0
+  while fillerIndex < fillerCount {
+    let reportPosition = replacement.consumed
+    let wrapsRingEnd = (reportPosition & (capacity - 1)) + fillerBytes > capacity
+    var fillerValid = false
+    let result = replacement.step(
+      loss: { _ in false },
+      report: { validation, get in
+        var expected = ordinaryCrashSnapshot(thread: 0x6000 &+ fillerIndex)
+        expected.process = 0x3_0000_0000 &+ fillerIndex
+        fillerValid = crashValidationMatches(validation, get, expected)
+        return true
+      })
+    if result != .report || !fillerValid { fillerOrderValid = false }
+    if result == .report && fillerValid && wrapsRingEnd { wrappedReports &+= 1 }
+    fillerIndex &+= 1
+  }
+  checks.expect(
+    fillerOrderValid && wrappedReports != 0
+      && replacement.consumed == consumedBeforeLarge &+ occupied
+      && view.tail() == replacement.consumed && view.head() == replacement.consumed,
+    "reports split by the circular end are copied whole, validated and consumed in order")
+
+  let recovered = ordinaryCrashSnapshot(thread: 0x70)
+  let recoveredWrite = producer.publishDetailed(snapshot: recovered, cpu: 1)
+  var recoveredValid = false
+  let recoveredDelivery = replacement.step(
+    loss: { _ in false },
+    report: { validation, get in
+      recoveredValid = crashValidationMatches(validation, get, recovered)
+      return true
+    })
+  checks.expect(
+    recoveredWrite == CrashReportRingWrite(.stored, wakeReader: false)
+      && recoveredDelivery == .report && recoveredValid && view.tail() == view.head(),
+    "the ring accepts and delivers a complete report again after full-ring loss is drained")
+
+  checks.expect(
+    ringPages.guardsIntact && scratchPages.guardsIntact && replacementScratchPages.guardsIntact,
+    "crash-report capture and transport write no byte outside their pinned regions")
+  checks.completeSegment(0)
+}
+
 func traceCases() -> [GuestCase] {
   [
     GuestCase("trace.log-filter-ring") { context in
@@ -1743,6 +2191,11 @@ func traceCases() -> [GuestCase] {
       measuredBehavior(
         &context, rowKind: "trace-behavior", health: "tarwin-trace-health",
         behavior: "counter-callchains", counterCallChains)
+    },
+    GuestCase("trace.crash-report") { context in
+      measuredBehavior(
+        &context, rowKind: "trace-behavior", health: "tarwin-trace-health",
+        behavior: "crash-report", crashReportTransport)
     },
   ]
 }

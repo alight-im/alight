@@ -9,6 +9,7 @@ let package = Package(
   ],
   dependencies: [
     .package(path: "../tarwin-ipc"), .package(path: "../tarwin-device"),
+    .package(path: "ipv6"),
     .package(path: "../tarwin-object"), .package(path: "../tarwin-syscall"),
   ],
   targets: [
@@ -17,7 +18,8 @@ let package = Package(
     .target(
       name: "TarwinNet",
       dependencies: [
-        "TarwinNetWire", .product(name: "TarwinIPC", package: "tarwin-ipc"),
+        "TarwinNetWire", .product(name: "TarwinNetIPv6", package: "ipv6"),
+        .product(name: "TarwinIPC", package: "tarwin-ipc"),
         .product(name: "TarwinIPCObservers", package: "tarwin-ipc"),
         .product(name: "TarwinIoCompletion", package: "tarwin-device"),
         .product(name: "TarwinObject", package: "tarwin-object"),
@@ -27,7 +29,9 @@ let package = Package(
     .testTarget(
       name: "TarwinNetTests",
       dependencies: [
-        "TarwinNet", "TarwinNetWire", .product(name: "TarwinDevice", package: "tarwin-device"),
+        "TarwinNet", "TarwinNetWire",
+        .product(name: "TarwinNetIPv6", package: "ipv6"),
+        .product(name: "TarwinDevice", package: "tarwin-device"),
         .product(name: "TarwinIPC", package: "tarwin-ipc"),
         .product(name: "TarwinIPCObservers", package: "tarwin-ipc"),
         .product(name: "TarwinObject", package: "tarwin-object"),

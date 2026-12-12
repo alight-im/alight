@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 private func delta(_ a: UInt32, _ b: UInt32) -> Int { Int(Int32(bitPattern: a &- b)) }
 
 /// Keep the earlier deadline. A free function rather than a nested one: a

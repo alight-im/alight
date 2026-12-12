@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// Hosted worker composition of the endpoint-filter seam. The kernel-profile
 /// invocation types live in EndpointFilter.swift; this file still owns the
 /// growing handler tables of the hosted worker.

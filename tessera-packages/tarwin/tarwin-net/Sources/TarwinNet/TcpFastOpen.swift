@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// Write one RFC 7413 Fast Open option, without alignment padding. A nil
 /// cookie is the empty-cookie request; nonempty cookies are 4...16 bytes
 /// and necessarily even-sized because the enclosing option length is even.

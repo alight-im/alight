@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// The send side of a datagram endpoint (Tarwin §21.1, §21.2): the packets
 /// it holds until its interface takes them, and the fragments of a datagram
 /// the application is still adding to.

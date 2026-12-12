@@ -100,10 +100,15 @@ public protocol CallMachine {
   /// mode, and once nothing uses its stacks the switch path calls
   /// `KernelTaskSpace.threadStopped` with that code (Tarwin §11.3).
   func exitCurrentThread(code: Int64)
-  /// `process` has terminated: every thread has stopped, every handle is
-  /// closed and its object signals `TERMINATED` (Tarwin §11.5). The address
-  /// space named by its `initialMap` is released here, once; the memory
-  /// package queues the teardown, this must not sleep.
+  /// `process` is at its memory-release cleanup edge: every thread has
+  /// stopped and every handle is closed, while its object has not yet
+  /// signalled `TERMINATED` and job accounting has not yet moved (Tarwin
+  /// §11.5). The address space named by its `initialMap` is released here,
+  /// once, before that terminal publication; the memory package queues the
+  /// teardown, this must not sleep. The edge is total: cleanup has no later
+  /// owner that can retry a refused release. It runs outside the process and
+  /// job-tree locks, so a composition may settle object references and port
+  /// reservations through the ordinary kernel interfaces.
   @_semantics("tarwin.context.any")
   func terminated(process: UnsafeMutablePointer<ProcessCallState>)
 

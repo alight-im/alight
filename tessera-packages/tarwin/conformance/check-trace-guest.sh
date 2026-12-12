@@ -7,4 +7,4 @@ set -eu
 here=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
 exec nice -n 10 sh "$here/guest/run-plan.sh" "trace guest" \
     trace.log-filter-ring trace.counters-ownership trace.per-cpu-events \
-    trace.user-ring trace.monotonic trace.counter-callchains
+    trace.user-ring trace.monotonic trace.counter-callchains trace.crash-report

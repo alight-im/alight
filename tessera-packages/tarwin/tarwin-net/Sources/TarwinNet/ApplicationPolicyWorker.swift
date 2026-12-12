@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 extension NetWorker {
   /// Install the network service's decision on whether `application` may
   /// use this worker's interface. Application 0 names endpoints created

@@ -18,7 +18,7 @@ public struct LinkAddress: Equatable, Sendable {
   }
 
   public subscript(index: Int) -> UInt8 {
-    precondition(index >= 0 && index < 6, "link address index out of range")
+    precondition(index >= 0 && index < 6)
     return UInt8(truncatingIfNeeded: value >> (40 - 8 * UInt64(index)))
   }
 
@@ -38,37 +38,39 @@ extension PacketWriter {
 
 /// An address a packet may be sent to through a neighbor: unicast, not
 /// unspecified and not loopback.
-func validNextHop(_ ip: NetAddress) -> Bool {
+public func validNextHop(_ ip: NetAddress) -> Bool {
   if !ip.isV6 { return ip[0] != 0 && ip[0] != 127 && ip[0] < 224 }
   return ip[0] != 255 && !ip.isUnspecified && !(ip.high == 0 && ip.low == 1)
 }
 
 /// The solicited-node multicast address of an IPv6 address (RFC 4291).
-func solicited(_ target: NetAddress) -> NetAddress {
+public func solicited(_ target: NetAddress) -> NetAddress {
   NetAddress(v6High: 0xff02_0000_0000_0000, low: 0x0000_0001_ff00_0000 | (target.low & 0xff_ffff))
 }
 
 /// The Ethernet group address of an IPv6 multicast address (RFC 2464).
-func multicastMac(_ ip: NetAddress) -> LinkAddress {
+public func multicastMac(_ ip: NetAddress) -> LinkAddress {
   LinkAddress(0x3333_0000_0000 | (ip.low & 0xffff_ffff))
 }
 
 /// Checksum accumulation of the `n`-byte ICMPv6 message of an Ethernet
 /// frame with its pseudo-header; a message that verifies sums to 0xffff.
-func ndSum(_ frame: PacketBytes, _ n: Int) -> UInt32 {
+public func ndSum(_ frame: PacketBytes, _ n: Int) -> UInt32 {
   sumBytes(frame, 54, n, sumBytes(frame, 22, 32, UInt32(n) + 58))
 }
 
 /// What the options of a neighbor solicitation or advertisement said.
-struct NdOptions {
+public struct NdOptions: Equatable, Sendable {
   /// The source (solicitation) or target (advertisement) link address.
-  let link: LinkAddress?
+  public let link: LinkAddress?
+
+  public init(link: LinkAddress?) { self.link = link }
 }
 
 /// Validate an Ethernet frame as a neighbor solicitation (135) or
 /// advertisement (136): IPv6, hop limit 255, code 0, checksum, and options
 /// that fill the message exactly with at most one link-address option.
-func ndOptions(_ b: PacketBytes, type: UInt8) -> NdOptions? {
+public func ndOptions(_ b: PacketBytes, type: UInt8) -> NdOptions? {
   guard b.count >= 78, word(b, 12) == 0x86dd, b[14] >> 4 == 6, b[20] == 58, b[21] == 255,
     b[54] == type, b[55] == 0
   else { return nil }

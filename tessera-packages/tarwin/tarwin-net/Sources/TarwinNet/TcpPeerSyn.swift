@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// The SYN a peer sent and the SYN/ACK that answers it (decision NET-071).
 /// Nothing in this file allocates: what is kept of a SYN is one inline
 /// value, and its answer is written through a `PacketWriter`.

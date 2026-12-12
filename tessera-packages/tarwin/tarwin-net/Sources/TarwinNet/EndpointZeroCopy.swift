@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 import TarwinNetWire
 
 /// One grouped transmit pin for a zero-copy UDP datagram. `memory` and

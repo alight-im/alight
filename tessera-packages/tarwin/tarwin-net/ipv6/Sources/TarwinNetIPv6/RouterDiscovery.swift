@@ -72,7 +72,7 @@ public struct TemporaryAddressPolicy: Equatable, Sendable {
 
 /// Identifiers set aside by RFC 5453 (subnet-router and reserved anycast)
 /// and the IANA Ethernet block cannot name a host.
-func usableIdentifier(_ identifier: UInt64) -> Bool {
+public func usableIdentifier(_ identifier: UInt64) -> Bool {
   identifier != 0 && identifier >> 16 != 0x0200_5eff_fe00
     && !(identifier >= 0xfdff_ffff_ffff_ff80 && identifier <= 0xfdff_ffff_ffff_ffff)
 }

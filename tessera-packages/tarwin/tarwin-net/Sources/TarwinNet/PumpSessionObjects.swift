@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// Session state placed in one fixed object slot of a network pump.
 ///
 /// The pipe is the mechanism authority; the binding list and endpoint byte

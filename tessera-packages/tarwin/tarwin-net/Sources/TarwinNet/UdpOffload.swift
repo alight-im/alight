@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// UDP segmentation and receive offload mechanics (Tarwin §21.1, §21.4).
 ///
 /// One expansion serves both directions. Egress: a driver without

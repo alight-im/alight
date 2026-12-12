@@ -1,3 +1,4 @@
+import TarwinNetIPv6
 /// Connection identity for the composition runtime (COMPOSITION.md §4):
 /// the 4-tuple. Path properties (mtu, hops) are not identity — a path MTU
 /// change must never re-key a connection. The kernel-profile form is inline:
