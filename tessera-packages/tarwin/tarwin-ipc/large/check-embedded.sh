@@ -60,6 +60,8 @@ for target in $targets; do
     compile_module TarwinMMReclaim tarwin-mm/reclaim/Sources/TarwinMMReclaim
     compile_module TarwinMMCalls tarwin-mm/calls/Sources/TarwinMMCalls
     compile_module TarwinMMChannelTransfers tarwin-mm/calls/Sources/TarwinMMChannelTransfers
+    compile_module TarwinMMVirt tarwin-mm/virt/Sources/TarwinMMVirt
+    compile_module TarwinMMVirtReclaim tarwin-mm/virt/Sources/TarwinMMVirtReclaim
     compile_module TarwinMemoryKernel tarwin-mm/memory-kernel/Sources/TarwinMemoryKernel
     compile_module TarwinIPCLarge tarwin-ipc/large/Sources/TarwinIPCLarge
     echo "Compiled TarwinIPCLarge: $target"

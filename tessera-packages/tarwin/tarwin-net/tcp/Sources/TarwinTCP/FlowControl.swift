@@ -283,19 +283,28 @@ public struct TcpReassemblyWindow {
   }
 
   /// Build up to four SACK blocks for out-of-order payload beyond the
-  /// contiguous edge. The scan is bounded by the receive-window capacity;
-  /// every bit inspected belongs to this window rather than connection
-  /// history.
+  /// contiguous edge. The scan ends at the advertised right edge rather
+  /// than covering the whole ring: presence bits below RCV.NXT belong to
+  /// contiguously received bytes the application has not read yet, and
+  /// keyed modularly they would alias into the scan exactly one capacity
+  /// later, fabricating blocks for sequence numbers the peer has not
+  /// sent. Genuine out-of-order bytes always lie strictly inside the
+  /// advertised edge — the edge never retreats, so admitted bytes stay
+  /// within it as RCV.NXT advances — and aliased bits always begin at or
+  /// beyond it, because their true sequence is behind RCV.NXT by less
+  /// than the occupancy the edge already withholds. Every bit inspected
+  /// therefore belongs to this window rather than connection history.
   public func sackBlocks(maximum: Int = 4) -> TcpSackSet {
     var result = TcpSackSet()
     guard maximum > 0 else { return result }
+    let limit = min(capacity, advertisedWindow)
     var offset = 0
     var produced = 0
-    while offset < capacity, produced < maximum {
+    while offset < limit, produced < maximum {
       let present = bit(position(receiveNext + offset))
       if present {
         let startOffset = offset
-        while offset < capacity, bit(position(receiveNext + offset)) { offset += 1 }
+        while offset < limit, bit(position(receiveNext + offset)) { offset += 1 }
         result.insert(
           TcpSequenceRange(start: receiveNext + startOffset, end: receiveNext + offset))
         produced += 1

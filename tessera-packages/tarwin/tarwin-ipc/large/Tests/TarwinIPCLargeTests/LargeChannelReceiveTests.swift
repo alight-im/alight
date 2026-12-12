@@ -7,7 +7,7 @@ import TarwinObjectCalls
 import TarwinSyscall
 import XCTest
 
-private final class SnapshotState {
+final class SnapshotState {
   var pageSize: UInt64 = 4096
   var next: UInt64 = 1
   var snapshots: [UInt64: [UInt8]] = [:]
@@ -15,7 +15,7 @@ private final class SnapshotState {
   var released: [UInt64] = []
 }
 
-private struct SnapshotTransfers: ChannelPageTransfers {
+struct SnapshotTransfers: ChannelPageTransfers {
   let state: SnapshotState
   var pageSize: UInt64 { state.pageSize }
 
@@ -48,7 +48,7 @@ private struct SnapshotTransfers: ChannelPageTransfers {
 
 /// One process holding both ends of a kernel-shaped channel pair, with the
 /// transfer slots the copy-on-write queue requires.
-private final class LargeChannelHarness: ChannelNamespace {
+final class LargeChannelHarness: ChannelNamespace {
   static let messages = 4
   let koids = KoidSource()
   let heads = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 3)

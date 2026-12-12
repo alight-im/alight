@@ -5,9 +5,9 @@ import TarwinIPCLarge
 import TarwinMM
 import XCTest
 
-private let outputPinPageBytes = Int(getpagesize())
+let outputPinPageBytes = Int(getpagesize())
 
-private enum OutputMappingEvent: Equatable {
+enum OutputMappingEvent: Equatable {
   case map(position: Int, frame: Int)
   case unmap(position: Int, count: Int)
   case settle
@@ -18,7 +18,7 @@ private enum OutputMappingEvent: Equatable {
 /// numbers handed to the primitive are fake kernel numbers, but every alias
 /// is byte-identical with the object space's frame memory, so writes through
 /// the window exercise the same ordering the production primitive requires.
-private final class OutputPinningHarness {
+final class OutputPinningHarness {
   static let frameBase: UInt64 = 0x0000_0002_0000_0000
 
   let frameCount: Int
@@ -179,7 +179,7 @@ private final class OutputPinningHarness {
   }
 }
 
-private struct HarnessOutputMemory: LargeChannelOutputMemory {
+struct HarnessOutputMemory: LargeChannelOutputMemory {
   let memory: UnsafePointer<MemoryComposition>
   let addressSpace: UnsafePointer<UserAddressSpace>
 
@@ -198,7 +198,7 @@ private struct RefusingOutputMemory: LargeChannelOutputMemory {
   }
 }
 
-private func makePinning(
+func makePinning(
   harness: OutputPinningHarness,
   records: UnsafeMutableBufferPointer<LargeChannelOutputPinFrame>
 ) -> LargeChannelOutputPinning<HarnessOutputMemory> {

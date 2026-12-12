@@ -83,9 +83,8 @@ private final class PopulationStorage {
 /// harness's life; nothing is sized per measurement round.
 private final class LargeBenchmarkHarness {
   let store = BenchmarkCaptureStore()
-  let koids = KoidSource()
-  let heads = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 2)
-  let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 8)
+  let heads: UnsafeMutablePointer<ObjectHeader>
+  let cells: UnsafeMutableBufferPointer<HandleCell>
   var table: HandleTable
 
   let measuredLengths: UnsafeMutableBufferPointer<ChannelSize>
@@ -100,34 +99,47 @@ private final class LargeBenchmarkHarness {
   var secondPopulation: ChannelQueue
 
   init(measuredSlots: Int, populationSlots: Int) {
+    let objectHeads = UnsafeMutablePointer<ObjectHeader>.allocate(capacity: 2)
+    let objectCells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 8)
+    let source = KoidSource()
     for index in 0..<2 {
-      (heads + index).initialize(
+      (objectHeads + index).initialize(
         to: ObjectHeader(
-          source: koids, ownerJob: 1, kind: TarwinKind.channel,
+          source: source, ownerJob: 1, kind: TarwinKind.channel,
           maximumRights: TarwinRights.defaultCreated | TarwinRights.map)!)
     }
-    table = HandleTable(storage: cells, salt: 9)!
+    heads = objectHeads
+    cells = objectCells
+    table = HandleTable(storage: objectCells, salt: 9)!
     let bytes = 32 * 1024
-    measuredLengths = .allocate(capacity: 2 * measuredSlots)
-    measuredLengths.initialize(repeating: ChannelSize())
-    measuredPayload = .allocate(byteCount: 2 * bytes, alignment: 4096)
-    measuredGrants = .allocate(capacity: 2 * measuredSlots * 64)
-    measuredTransfers = .allocate(capacity: 2 * measuredSlots)
-    measuredTransfers.initialize(repeating: 0)
+    let lengths: UnsafeMutableBufferPointer<ChannelSize> = .allocate(capacity: 2 * measuredSlots)
+    lengths.initialize(repeating: ChannelSize())
+    let payload = UnsafeMutableRawBufferPointer.allocate(byteCount: 2 * bytes, alignment: 4096)
+    let grants: UnsafeMutableBufferPointer<ObjectGrant> = .allocate(
+      capacity: 2 * measuredSlots * 64)
+    let transferSlots: UnsafeMutableBufferPointer<UInt64> = .allocate(capacity: 2 * measuredSlots)
+    transferSlots.initialize(repeating: 0)
+    measuredLengths = lengths
+    measuredPayload = payload
+    measuredGrants = grants
+    measuredTransfers = transferSlots
     func queue(_ index: Int) -> ChannelQueue {
       let first = index * measuredSlots
       return ChannelQueue(
-        lengths: .init(rebasing: measuredLengths[first..<first + measuredSlots]),
-        bytes: .init(rebasing: measuredPayload[(index * bytes)..<((index + 1) * bytes)]),
-        grants: .init(start: measuredGrants.baseAddress! + first * 64, count: measuredSlots * 64),
-        transfers: .init(rebasing: measuredTransfers[first..<first + measuredSlots]))!
+        lengths: .init(rebasing: lengths[first..<first + measuredSlots]),
+        bytes: .init(rebasing: payload[(index * bytes)..<((index + 1) * bytes)]),
+        grants: .init(start: grants.baseAddress! + first * 64, count: measuredSlots * 64),
+        transfers: .init(rebasing: transferSlots[first..<first + measuredSlots]))!
     }
-    pair = ChannelPair(a: .init(heads), b: .init(heads + 1), toA: queue(0), toB: queue(1))!
+    pair = ChannelPair(
+      a: .init(objectHeads), b: .init(objectHeads + 1), toA: queue(0), toB: queue(1))!
     let heldMessages = Swift.max(populationSlots, 1)
-    firstPopulationStorage = PopulationStorage(messages: heldMessages)
-    secondPopulationStorage = PopulationStorage(messages: heldMessages)
-    firstPopulation = firstPopulationStorage.makeQueue()
-    secondPopulation = secondPopulationStorage.makeQueue()
+    let firstStorage = PopulationStorage(messages: heldMessages)
+    let secondStorage = PopulationStorage(messages: heldMessages)
+    firstPopulationStorage = firstStorage
+    secondPopulationStorage = secondStorage
+    firstPopulation = firstStorage.makeQueue()
+    secondPopulation = secondStorage.makeQueue()
   }
 
   deinit {
@@ -153,9 +165,8 @@ private final class LargeBenchmarkHarness {
   /// queues; they stay outstanding for the whole measurement.
   func holdCaptures(_ count: Int, source: UnsafeRawBufferPointer) {
     var transfers = BenchmarkTransfers(store: store)
-    // The benchmark traffic never carries handles, so a frame copy of the
-    // table is the same table: nothing is ever installed in or moved from it.
-    var table = self.table
+    // The benchmark traffic never carries handles, so using the harness
+    // table directly cannot install or move anything.
     var remaining = count
     let empty = UnsafeBufferPointer<UInt64>(start: nil, count: 0)
     let address = UInt64(UInt(bitPattern: source.baseAddress))
@@ -185,7 +196,6 @@ private final class LargeBenchmarkHarness {
     source: UnsafeRawBufferPointer, output: UnsafeMutableRawBufferPointer
   ) -> Bool {
     var transfers = BenchmarkTransfers(store: store)
-    var table = self.table
     let empty = UnsafeBufferPointer<UInt64>(start: nil, count: 0)
     let emptyOut = UnsafeMutableBufferPointer<UInt64>(start: nil, count: 0)
     let written = pair.sendCopyOnWrite(

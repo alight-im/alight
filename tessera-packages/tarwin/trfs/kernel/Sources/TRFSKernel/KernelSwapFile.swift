@@ -461,6 +461,259 @@ public func withKernelTrfsSwapSlotPublisher<M: TrfsMedia, Result>(
   }
 }
 
+/// What one owner-aware compressed-to-swap batch over TRFS did. `batch` is
+/// the victim-pass accounting shape exactly; the optional failure evidence
+/// preserves the publication, adoption and abort facts that shape cannot
+/// carry. Every optional failure value is nil and `ownerEvidenceMissing` is
+/// false after a batch whose every attempted conversion completed.
+public struct KernelTrfsObjectSwapBatchReport: Equatable, Sendable {
+  public var batch = ObjectSwapBatchReport()
+  public private(set) var publicationFailure: SwapPublicationOutcome?
+  public private(set) var adoptionFailure: CompressedSwapAdoption?
+  public private(set) var adoptionAbort: SwapPublicationAbortReport?
+  /// Object memory's candidate interface selected an owner whose exact
+  /// backing identity was no longer the compressed block it named. This is
+  /// composition-invariant evidence distinct from backing or adoption refusal.
+  public private(set) var ownerEvidenceMissing = false
+
+  public init() {}
+
+  mutating func notePublicationFailure(_ outcome: SwapPublicationOutcome) {
+    publicationFailure = outcome
+  }
+
+  mutating func noteOwnerEvidenceMissing() {
+    ownerEvidenceMissing = true
+  }
+
+  mutating func noteAdoptionFailure(
+    _ adoption: CompressedSwapAdoption, abort: SwapPublicationAbortReport
+  ) {
+    adoptionFailure = adoption
+    adoptionAbort = abort
+  }
+}
+
+/// Execute a bounded owner-aware compressed-to-swap batch through TRFS's
+/// durable publication edge. This is the TRFS form of tarwin-mm's owner-aware
+/// batch: object memory chooses the coldest owner candidate, the exact owner
+/// record supplies the compressed block and tagged-frame metadata, TRFS
+/// commits the encrypted frame to reserved sectors before the slot answer,
+/// and tarwin-mm then retargets every clone-shared owner in the same
+/// serialized operation. Unlike the memory-image executor there is no
+/// `SwapFrameSink`: the fixed stride is sector backing behind one staging
+/// pin, so returning a writable window without committing it would let the
+/// next frame overwrite ciphertext that object memory already named.
+///
+/// Successful conversions remove their compressed owner references, so the
+/// next selection naturally advances. A publication or adoption refusal ends
+/// the batch because the public candidate interface has no failure cursor;
+/// immediate rotation or repetition would reselect the same still-compressed
+/// block. A failed adoption receives tarwin-mm's exact abort discipline, and
+/// the publication/adoption/abort evidence remains in the result even though
+/// the victim-pass report shape carries only the bounded counts.
+// Invariant: compressedScratch, nonceScratch, the store's staging pin and
+// the volume's media wiring are pinned and exclusive for this serialized
+// batch. Reuse of the staging pin is safe because publication commits one
+// frame before this loop selects the next.
+public func executeKernelTrfsObjectSwapBatch<M: TrfsMedia>(
+  space: borrowing MemoryObjectSpace,
+  pool: inout CompressedSegment,
+  volume: borrowing TrfsVolume<M>,
+  store: TrfsSwapStore,
+  coldThreshold: UInt8,
+  blocks: UInt32,
+  ledger: inout SwapLedger,
+  key: borrowing BootSwapKey,
+  compressedScratch: UnsafeMutableBufferPointer<UInt8>,
+  nonceScratch: UnsafeMutableBufferPointer<UInt8>
+) -> KernelTrfsObjectSwapBatchReport {
+  var outcomeReport = KernelTrfsObjectSwapBatchReport()
+  let limit = blocks < swapBatchExecutionLimit() ? blocks : swapBatchExecutionLimit()
+  unsafe withKernelTrfsSwapSlotPublisher(volume: volume, store: store) { publisher in
+    conversionLoop: while outcomeReport.batch.attempted < limit {
+      guard let candidate = space.swapCandidate(pool: pool, coldThreshold: coldThreshold) else {
+        outcomeReport.batch.exhaustedCandidates = true
+        break
+      }
+      outcomeReport.batch.attempted += 1
+      guard let identity = space.backingIdentity(of: candidate.handle, page: candidate.page),
+        identity.storage == .compressedBlock,
+        let compressed = identity.compressed
+      else {
+        outcomeReport.noteOwnerEvidenceMissing()
+        outcomeReport.batch.failed += 1
+        break
+      }
+      let logicalBytes = Int(frameBytes(UInt64(space.pageSize), tagged: identity.tagged))
+      let outcome = unsafe publishCompressedPageToSwap(
+        segment: pool, page: compressed,
+        logicalBytes: logicalBytes, tagged: identity.tagged,
+        ledger: &ledger, key: key, nonceScratch: nonceScratch,
+        publisher: publisher, scratch: compressedScratch)
+      switch outcome {
+      case .published(let publication):
+        let adoption = adoptSwapPublicationOwners(
+          space: space, source: compressed, publication: publication,
+          pool: &pool, ledger: &ledger)
+        if case .adopted = adoption {
+          outcomeReport.batch.swapped += 1
+        } else {
+          let abort = abortUnconsumedSwapPublication(
+            ledger: &ledger, publication: publication, adoption: adoption)
+          outcomeReport.noteAdoptionFailure(adoption, abort: abort)
+          outcomeReport.batch.failed += 1
+          break conversionLoop
+        }
+      case .invalidCompressedReference, .scratchTooSmall, .writeFailed:
+        outcomeReport.notePublicationFailure(outcome)
+        outcomeReport.batch.failed += 1
+        break conversionLoop
+      }
+    }
+  }
+  return outcomeReport
+}
+
+/// Exact post-batch evidence for one directory victim, accessed through the
+/// composition's serialized segment port. Nil means either the directory
+/// named no live segment or the access port refused to run; both are the
+/// victim pass's composition-invariant missing-victim case.
+private func kernelTrfsSwapVictimEvidence<M: TrfsMedia>(
+  victim: Int,
+  coldThreshold: UInt8,
+  budget: UInt32,
+  space: borrowing MemoryObjectSpace,
+  volume: borrowing TrfsVolume<M>,
+  store: TrfsSwapStore,
+  withPoolSegment: PoolSegmentAccess,
+  ledger: inout SwapLedger,
+  key: borrowing BootSwapKey,
+  compressedScratch: UnsafeMutableBufferPointer<UInt8>,
+  nonceScratch: UnsafeMutableBufferPointer<UInt8>
+) -> SwapVictimBatchEvidence? {
+  var evidence: SwapVictimBatchEvidence?
+  let present = withPoolSegment(victim) { segment in
+    let outcome = unsafe executeKernelTrfsObjectSwapBatch(
+      space: space, pool: &segment, volume: volume, store: store,
+      coldThreshold: coldThreshold, blocks: budget,
+      ledger: &ledger, key: key,
+      compressedScratch: compressedScratch, nonceScratch: nonceScratch)
+    evidence = SwapVictimBatchEvidence(
+      report: outcome.batch, liveBytes: UInt32(segment.usedBytes),
+      pageCount: compressedSegmentPageCount(segment),
+      coldestAge: compressedSegmentColdestAge(segment))
+  }
+  guard present else { return nil }
+  return evidence
+}
+
+/// Execute one bounded victim-ordered swap pass whose owner-aware conversions
+/// publish through TRFS. Victim choice, budget division, repeated-victim
+/// detection and accounting republication remain tarwin-mm's
+/// `executeSwapVictimPass`; this adapter supplies only the serialized access
+/// to each real compressed segment and the TRFS durable publication edge.
+// Invariant: as `executeKernelTrfsObjectSwapBatch`; all memory-owner tables,
+// pool segments, volume media and pinned scratch are serialized for the pass.
+public func executeKernelTrfsSwapVictimPass<M: TrfsMedia>(
+  space: borrowing MemoryObjectSpace,
+  directory: inout CompressedPoolDirectory,
+  thresholds: ColdnessThresholds,
+  blocks: UInt32,
+  volume: borrowing TrfsVolume<M>,
+  store: TrfsSwapStore,
+  withPoolSegment: PoolSegmentAccess,
+  ledger: inout SwapLedger,
+  key: borrowing BootSwapKey,
+  compressedScratch: UnsafeMutableBufferPointer<UInt8>,
+  nonceScratch: UnsafeMutableBufferPointer<UInt8>
+) -> SwapVictimPassReport {
+  executeSwapVictimPass(
+    directory: &directory, thresholds: thresholds, blocks: blocks
+  ) { victim, cold, budget in
+    unsafe kernelTrfsSwapVictimEvidence(
+      victim: victim, coldThreshold: cold, budget: budget,
+      space: space, volume: volume, store: store,
+      withPoolSegment: withPoolSegment, ledger: &ledger, key: key,
+      compressedScratch: compressedScratch, nonceScratch: nonceScratch)
+  }
+}
+
+/// Execute the swap rung's repeated bounded victim passes over TRFS backing.
+/// The rung's quantum repetition, assignment deficit and stop conditions are
+/// tarwin-mm's; TRFS supplies only complete owner-aware conversion through
+/// its one-slot-at-a-time durable publication edge.
+// Invariant: as `executeKernelTrfsSwapVictimPass`.
+public func executeKernelTrfsSwapVictimRung<M: TrfsMedia>(
+  space: borrowing MemoryObjectSpace,
+  directory: inout CompressedPoolDirectory,
+  thresholds: ColdnessThresholds,
+  pages: UInt64,
+  volume: borrowing TrfsVolume<M>,
+  store: TrfsSwapStore,
+  withPoolSegment: PoolSegmentAccess,
+  ledger: inout SwapLedger,
+  key: borrowing BootSwapKey,
+  compressedScratch: UnsafeMutableBufferPointer<UInt8>,
+  nonceScratch: UnsafeMutableBufferPointer<UInt8>
+) -> SwapVictimRungReport {
+  executeSwapVictimRung(
+    directory: &directory, thresholds: thresholds, pages: pages
+  ) { victim, cold, budget in
+    unsafe kernelTrfsSwapVictimEvidence(
+      victim: victim, coldThreshold: cold, budget: budget,
+      space: space, volume: volume, store: store,
+      withPoolSegment: withPoolSegment, ledger: &ledger, key: key,
+      compressedScratch: compressedScratch, nonceScratch: nonceScratch)
+  }
+}
+
+/// Execute a governed victim-ordered swap rung over TRFS. Planning happens
+/// first and closes its ledger access before victim conversion, exactly as
+/// tarwin-mm's ownership contract requires: TRFS's already reserved ceiling
+/// is validated as backing growth, free published slots cap the assignment,
+/// then every conversion publishes and is adopted inside the victim batch.
+/// TRFS cannot use the generic governed runner directly because its correct
+/// batch step needs the same swap ledger the preparation mutates; this
+/// composition preserves that ordering without overlapping access.
+// Invariant: as `executeKernelTrfsSwapVictimPass`; governor, ledger,
+// directory and segment storage are the caller's serialized memory-owner
+// state for the whole operation.
+public func executeGovernedKernelTrfsSwapVictimRung<M: TrfsMedia>(
+  governor: inout SwapFileGovernor,
+  space: borrowing MemoryObjectSpace,
+  directory: inout CompressedPoolDirectory,
+  thresholds: ColdnessThresholds,
+  pages: UInt64,
+  volume: borrowing TrfsVolume<M>,
+  store: TrfsSwapStore,
+  withPoolSegment: PoolSegmentAccess,
+  ledger: inout SwapLedger,
+  key: borrowing BootSwapKey,
+  compressedScratch: UnsafeMutableBufferPointer<UInt8>,
+  nonceScratch: UnsafeMutableBufferPointer<UInt8>
+) -> GovernedSwapVictimRungReport {
+  let plan = planGovernedSwapVictimWrite(
+    governor: &governor, ledger: &ledger, pages: pages,
+    extendFile: kernelTrfsSwapFileExtension(store: store, geometry: governor.geometry))
+  var empty = SwapVictimRungReport()
+  empty.assigned = pages
+  guard !plan.geometryBlocked, plan.fileLimitedPages != 0 else {
+    return GovernedSwapVictimRungReport(
+      preparation: plan.preparation, freeSlots: plan.freeSlots,
+      geometryBlocked: plan.geometryBlocked, rung: empty)
+  }
+  var rung = unsafe executeKernelTrfsSwapVictimRung(
+    space: space, directory: &directory, thresholds: thresholds,
+    pages: plan.fileLimitedPages, volume: volume, store: store,
+    withPoolSegment: withPoolSegment, ledger: &ledger, key: key,
+    compressedScratch: compressedScratch, nonceScratch: nonceScratch)
+  rung.assigned = pages
+  return GovernedSwapVictimRungReport(
+    preparation: plan.preparation, freeSlots: plan.freeSlots,
+    geometryBlocked: false, rung: rung)
+}
+
 /// Load one slot's exact ciphertext prefix from its reserved TRFS sectors.
 /// The returned buffer is a read-only prefix of the store's pinned,
 /// sector-aligned staging memory. `TrfsSwapStore.load` already stages every
