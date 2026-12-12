@@ -585,10 +585,10 @@ public protocol HostedKernelSchedulerOwner {
     _ cpu: Int, evacuation: KernelSchedulerEvacuation,
     clock: SystemClocks, counter: UInt64
   ) -> DeepTimerRemoteResult<Bool>?
-  /// Restore a processor's scheduler registration after the CPU-offline
+  /// Restore a processor's scheduler registration pair after the CPU-offline
   /// transition that withdrew it, discarding any comparator belief hardware
   /// may have lost while off.
-  static func restoreDeepTimerScheduler(on cpu: Int) -> KernelSchedulerDeepDeadlineBinding?
+  static func restoreDeepTimerScheduler(on cpu: Int) -> KernelSchedulerDeepDeadlineSources?
   /// The processor's section 12.11 target meter, when it has one.
   /// `HostedKernelTargetMeterOwner` is the standard pinned composition that
   /// answers this hook; a custom owner still answers exactly the storage its
@@ -644,7 +644,7 @@ extension HostedKernelSchedulerOwner {
     _ cpu: Int, evacuation: KernelSchedulerEvacuation,
     clock: SystemClocks, counter: UInt64
   ) -> DeepTimerRemoteResult<Bool>? { nil }
-  public static func restoreDeepTimerScheduler(on cpu: Int) -> KernelSchedulerDeepDeadlineBinding? {
+  public static func restoreDeepTimerScheduler(on cpu: Int) -> KernelSchedulerDeepDeadlineSources? {
     nil
   }
 
@@ -1421,7 +1421,7 @@ public enum HostedKernelSchedulerPlatform<Owner: HostedKernelSchedulerOwner>: Ke
       cpu, evacuation: evacuation, clock: clock, counter: counter)
   }
 
-  public static func restoreDeepTimerScheduler(on cpu: Int) -> KernelSchedulerDeepDeadlineBinding? {
+  public static func restoreDeepTimerScheduler(on cpu: Int) -> KernelSchedulerDeepDeadlineSources? {
     Owner.restoreDeepTimerScheduler(on: cpu)
   }
 

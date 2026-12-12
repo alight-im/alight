@@ -854,10 +854,12 @@ final class HostedKernelPlatformTests: XCTestCase {
     let restored1 = try XCTUnwrap(lanes.restoreScheduler(on: 1))
     let lane1 = try XCTUnwrap(lanes.lane(on: 1))
     XCTAssertNil(lane1.pointee.programmedComparator)
-    XCTAssertEqual(restored0.cpu, 0)
-    XCTAssertEqual(restored1.cpu, 1)
-    XCTAssertEqual(lanes.schedulerBinding(on: 0), restored0)
-    XCTAssertEqual(lanes.schedulerBinding(on: 1), restored1)
+    XCTAssertEqual(restored0.execution.cpu, 0)
+    XCTAssertEqual(restored1.execution.cpu, 1)
+    XCTAssertEqual(lanes.schedulerBinding(on: 0), restored0.execution)
+    XCTAssertEqual(lanes.schedulerBinding(on: 1), restored1.execution)
+    XCTAssertEqual(lanes.sleepTimerBinding(on: 0), restored0.sleepTimer)
+    XCTAssertEqual(lanes.sleepTimerBinding(on: 1), restored1.sleepTimer)
     XCTAssertEqual(lanes.restoreScheduler(on: 0), restored0)
     XCTAssertNil(lanes.restoreScheduler(on: 2))
   }
@@ -1432,8 +1434,9 @@ final class HostedKernelPlatformTests: XCTestCase {
     }
     XCTAssertTrue(remote.mutation)
     XCTAssertEqual(remote.need?.action, DeepRemoteComparatorAction.none)
-    XCTAssertEqual(deep.2.cpu, 0)
-    XCTAssertEqual(fixture.timerLanes.schedulerBinding(on: 0), deep.2)
+    XCTAssertEqual(deep.2.execution.cpu, 0)
+    XCTAssertEqual(fixture.timerLanes.schedulerBinding(on: 0), deep.2.execution)
+    XCTAssertEqual(fixture.timerLanes.sleepTimerBinding(on: 0), deep.2.sleepTimer)
   }
 
   /// Boot composition also pins the deep-timer remote-call queues. A post
@@ -1619,7 +1622,8 @@ final class HostedKernelPlatformTests: XCTestCase {
     guard case .restored(let restored) = restoration else {
       return XCTFail("closed placement with no lane fault must restore the returning CPU")
     }
-    XCTAssertEqual(fixture.timerLanes.schedulerBinding(on: 0), restored)
+    XCTAssertEqual(fixture.timerLanes.schedulerBinding(on: 0), restored.execution)
+    XCTAssertEqual(fixture.timerLanes.sleepTimerBinding(on: 0), restored.sleepTimer)
     XCTAssertTrue(try XCTUnwrap(machine.run(cpu: 1) {
       try XCTUnwrap(composition.scheduler.processorEnvironment(0)).online
     }))

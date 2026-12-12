@@ -928,6 +928,64 @@ final class DeepTimerCompositionTests: XCTestCase {
     }
   }
 
+  /// Restoration after comparator loss is a pair transaction. Foreign
+  /// withdrawal cannot write the outgoing owner's comparator, so the lane can
+  /// still believe in a compare that power loss may have erased. Replacement
+  /// must discard that belief and hand hotplug both positive identities: the
+  /// execution source and the exact sleep-queue projection. Returning either
+  /// one alone would leave migration ownership unproven.
+  func testSchedulerRestorationReplacesBothSourcesAndDiscardsLostComparator() throws {
+    try withLane(centerSlots: 6) { lane in
+      let execution = try XCTUnwrap(registerKernelSchedulerDeadlineSource(lane: &lane, cpu: 0))
+      let sleepTimer = try XCTUnwrap(
+        registerKernelSchedulerSleepTimerDeadlineSource(lane: &lane, cpu: 0))
+      let sources = try XCTUnwrap(KernelSchedulerDeepDeadlineSources(
+        cpu: 0, executionKey: execution.key, sleepTimerKey: sleepTimer.key, lane: lane))
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      var hardware = CompositionHardware()
+
+      XCTAssertEqual(
+        programKernelSchedulerWakeSources(
+          lane: &lane, sources: sources,
+          schedulerWake: KernelSchedulerWakeSources(
+            execution: .atMonotonic(100), sleepTimers: .none),
+          clock: clock, hardware: &hardware),
+        .programmed(100))
+      XCTAssertEqual(lane.programmedComparator, 100)
+
+      let withdrawal = withdrawKernelSchedulerDeadlineSourcesAndRemoteNeed(
+        lane: &lane, sources: sources, clock: clock, counter: 0)
+      XCTAssertTrue(withdrawal.mutation)
+      XCTAssertFalse(sources.isValid(in: lane))
+      XCTAssertEqual(lane.programmedComparator, 100)
+
+      let restored = try XCTUnwrap(
+        restoreKernelSchedulerDeadlineSourcesAfterHardwareLoss(lane: &lane, cpu: 0))
+      XCTAssertNil(lane.programmedComparator)
+      XCTAssertNotEqual(restored.execution.key, execution.key)
+      XCTAssertNotEqual(restored.sleepTimer.key, sleepTimer.key)
+      XCTAssertTrue(restored.isValid(in: lane))
+      XCTAssertEqual(restored.execution.cpu, 0)
+      XCTAssertEqual(
+        lane.deadlineSourceToken(restored.sleepTimer.key),
+        kernelSchedulerSleepQueueIdentity(on: 0))
+    }
+  }
+
+  /// A lane with room for only the execution half cannot keep that half when
+  /// the sleep registration fails. The rollback is exact ownership evidence:
+  /// the one free external center slot is available to a later unrelated
+  /// source rather than leaked as a duplicate scheduler projection.
+  func testSchedulerRestorationRollsBackExecutionWhenSleepRegistrationFails() throws {
+    try withLane(centerSlots: 3) { lane in
+      XCTAssertNil(restoreKernelSchedulerDeadlineSourcesAfterHardwareLoss(lane: &lane, cpu: 0))
+      let independent = try XCTUnwrap(
+        lane.registerDeadlineSource(token: 99, domain: .monotonic))
+      XCTAssertEqual(lane.deadlineSourceDomain(independent), .monotonic)
+      XCTAssertNil(lane.registerDeadlineSource(token: 100, domain: .monotonic))
+    }
+  }
+
   /// Service due work beside a full fixed center. Routing reads the center
   /// root and each pass handles one bounded batch; neither operation walks
   /// the timer tables behind the registered subsystem sources.

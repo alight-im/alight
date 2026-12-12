@@ -650,7 +650,7 @@ public func checkSchedulerInstance(
       case .invalidCPU: seen += 4
       case .processorOnline: seen += 8
       case .deepRegistrationUnavailable: seen += 16
-      case .restored(let binding): seen += binding.token &+ 32
+      case .restored(let sources): seen += sources.execution.token &+ 32
       }
     }
     _ = scheduler.setOnline(0, true)

@@ -247,22 +247,24 @@ public final class HostedKernelTimerLanes: @unchecked Sendable {
       clock: clock, counter: counter)
   }
 
-  /// Restore one CPU's scheduler registration after a withdrawn lane returns
-  /// to service. If the existing stored key is still live and identity-valid
-  /// it is reused; otherwise a new center generation is registered under the
-  /// same processor token and replaces the dead stored key. Nil means the CPU
-  /// is absent or the fixed center cannot accept the replacement. The new
-  /// registration carries no wake until the CPU's first scheduler settle
-  /// publishes it. A replacement registration also discards the lane's
-  /// comparator belief: evacuation withdrawal is part of a CPU-offline
-  /// transition, after which hardware may have lost the compare even when the
-  /// remote withdrawal path could not touch it. The next program therefore
-  /// writes from proven center state instead of trusting a stale word.
+  /// Restore one CPU's scheduler registration pair after a withdrawn lane
+  /// returns to service. If both existing stored keys are still live and
+  /// identity-valid the pair is reused; otherwise new center generations are
+  /// registered under the same processor identities and replace the dead stored
+  /// keys. Nil means the CPU is absent, the fixed center cannot accept the
+  /// replacement pair, or exactly half of the old pair survives — conflicting
+  /// evidence that must not gain a duplicate projection beside it. The new
+  /// registrations carry no wake until the CPU's first scheduler settle
+  /// publishes them. A replacement pair also discards the lane's comparator
+  /// belief: evacuation withdrawal is part of a CPU-offline transition, after
+  /// which hardware may have lost the compare even when the remote withdrawal
+  /// path could not touch it. The next program therefore writes from proven
+  /// center state instead of trusting a stale word.
   @discardableResult
-  public func restoreScheduler(on cpu: Int) -> KernelSchedulerDeepDeadlineBinding? {
+  public func restoreScheduler(on cpu: Int) -> KernelSchedulerDeepDeadlineSources? {
     guard cpu >= 0, cpu < schedulerSourceStorage.count, let lane = lane(on: cpu)
     else { return nil }
-    if let live = schedulerSources(on: cpu) { return live.execution }
+    if let live = schedulerSources(on: cpu) { return live }
     // Restoration is a pair transaction. A half-live composition is
     // conflicting center evidence, never authorization to register a second
     // execution or sleep projection beside the surviving one.
@@ -273,7 +275,7 @@ public final class HostedKernelTimerLanes: @unchecked Sendable {
     else { return nil }
     schedulerSourceStorage[cpu] = replacement.execution.key
     sleepTimerSourceStorage[cpu] = replacement.sleepTimer.key
-    return replacement.execution
+    return replacement
   }
 }
 
@@ -329,7 +331,7 @@ extension HostedKernelDeepTimerOwner {
   }
 
   @_semantics("tarwin.context.any")
-  public static func restoreDeepTimerScheduler(on cpu: Int) -> KernelSchedulerDeepDeadlineBinding? {
+  public static func restoreDeepTimerScheduler(on cpu: Int) -> KernelSchedulerDeepDeadlineSources? {
     timerLanes.restoreScheduler(on: cpu)
   }
 }

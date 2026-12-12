@@ -185,13 +185,14 @@ public struct KernelSchedulerEvacuationProgress: Equatable, Sendable {
 /// whose comparator and center generation were withdrawn; the registration was
 /// not touched. `.deepRegistrationUnavailable` means placement was still
 /// closed but the platform could not establish a positive replacement
-/// scheduler identity, so placement remains closed. Only `.restored` carries
-/// the replacement binding whose publication preceded reopening.
+/// scheduler identity pair, so placement remains closed. Only `.restored` carries
+/// the replacement execution and sleep-queue bindings whose publication preceded
+/// reopening.
 public enum KernelSchedulerOfflineRestoration: Equatable, Sendable {
   case invalidCPU
   case processorOnline
   case deepRegistrationUnavailable
-  case restored(KernelSchedulerDeepDeadlineBinding)
+  case restored(KernelSchedulerDeepDeadlineSources)
 }
 
 extension KernelScheduler {
@@ -437,22 +438,22 @@ extension KernelScheduler {
     return withdrawal
   }
 
-  /// Restore one processor's scheduler registration as it returns from the
-  /// offline transition. Registration is serialized with scheduler-source
+  /// Restore one processor's scheduler registration pair as it returns from
+  /// the offline transition. Registration is serialized with scheduler-source
   /// publication by the same lock; the platform discards comparator belief
   /// hardware may have lost while powered down. Placement remains closed here:
-  /// the hotplug path reopens it only after this positive identity exists, and
-  /// the returning processor's first settle publishes whatever wake it owns.
+  /// the hotplug path reopens it only after both positive identities exist,
+  /// and the returning processor's first settle publishes whatever wake it owns.
   @_semantics("tarwin.context.any")
   @discardableResult
   public func restoreOfflineDeepDeadline(
     _ cpu: Int
-  ) -> KernelSchedulerDeepDeadlineBinding? {
+  ) -> KernelSchedulerDeepDeadlineSources? {
     guard cpu >= 0, cpu < cpuCount else { return nil }
     let mask = enter()
-    let binding = Platform.restoreDeepTimerScheduler(on: cpu)
+    let sources = Platform.restoreDeepTimerScheduler(on: cpu)
     leave(mask)
-    return binding
+    return sources
   }
 
   /// Restore one offlined processor's scheduler registration and reopen it to
@@ -484,7 +485,7 @@ extension KernelScheduler {
       leave(mask)
       return .processorOnline
     }
-    guard let binding = Platform.restoreDeepTimerScheduler(on: cpu) else {
+    guard let sources = Platform.restoreDeepTimerScheduler(on: cpu) else {
       leave(mask)
       return .deepRegistrationUnavailable
     }
@@ -493,6 +494,6 @@ extension KernelScheduler {
       runningSiblingJob: old.runningSiblingJob)
     unsafe coordinator.pointee.setOnline(cpu: cpu, true)
     leave(mask)
-    return .restored(binding)
+    return .restored(sources)
   }
 }

@@ -1052,7 +1052,7 @@ enum ProbePlatform: KernelSchedulerPlatform {
   /// transition; restoration therefore always discards comparator belief,
   /// and the replacement generation becomes the only key later scheduler
   /// publications may use.
-  static func restoreDeepTimerScheduler(on cpu: Int) -> KernelSchedulerDeepDeadlineBinding? {
+  static func restoreDeepTimerScheduler(on cpu: Int) -> KernelSchedulerDeepDeadlineSources? {
     guard let lane = probeDeepLane(on: cpu) else { return nil }
     guard let restored = unsafe restoreKernelSchedulerDeadlineSourcesAfterHardwareLoss(
       lane: &lane.pointee, cpu: cpu)
@@ -1062,7 +1062,7 @@ enum ProbePlatform: KernelSchedulerPlatform {
     else {
       fault(.machineCompositionInvalid)
     }
-    return restored.execution
+    return restored
   }
 
   static func sendRemoteCall(to cpu: Int) -> Bool { platformSendRemoteCall(to: cpu) }
@@ -2338,8 +2338,10 @@ func controller() -> Never {
     // any later sleep is allowed to use the lane again.
     guard let lane = probeDeepLane(on: target),
       let evacuatedSource = probeDeepSchedulerSource(on: target),
-      let evacuatedBinding = KernelSchedulerDeepDeadlineBinding(
-        cpu: target, key: evacuatedSource, lane: lane.pointee)
+      let evacuatedSleepSource = probeDeepSleepTimerSource(on: target),
+      let evacuatedSources = KernelSchedulerDeepDeadlineSources(
+        cpu: target, executionKey: evacuatedSource, sleepTimerKey: evacuatedSleepSource,
+        lane: lane.pointee)
     else { fail(0xf5) }
     guard probeQuiesceDeepComparator(on: target) else { fail(0xfb) }
     note("evacuation.deep-quiesced", 1)
@@ -2349,7 +2351,7 @@ func controller() -> Never {
     guard case .remote(let remoteWithdrawal) = withdrawal, remoteWithdrawal.mutation,
       let withdrawalNeed = remoteWithdrawal.need, !withdrawalNeed.requiresKick
     else { fail(0xf7) }
-    guard !evacuatedBinding.isValid(in: lane.pointee) else { fail(0xf8) }
+    guard !evacuatedSources.isValid(in: lane.pointee) else { fail(0xf8) }
     note("evacuation.deep-withdrawn", 1)
 
     guard let survivorTimerInterrupts = scheduler.processorCounts(survivor)?.timerInterrupts
@@ -2383,8 +2385,12 @@ func controller() -> Never {
     // unknown carry later sleep deadlines.
     let restoration = scheduler.restoreOfflineDeepDeadlineAndPlacement(target)
     guard case .restored(let restored) = restoration else { fail(0xf9) }
-    guard restored.key != evacuatedSource, restored.isValid(in: lane.pointee),
-      probeDeepSchedulerSource(on: target) == restored.key,
+    guard restored.execution.key != evacuatedSource,
+      restored.sleepTimer.key != evacuatedSleepSource,
+      restored.execution.isValid(in: lane.pointee),
+      restored.sleepTimer.queueIdentity != 0,
+      probeDeepSchedulerSource(on: target) == restored.execution.key,
+      probeDeepSleepTimerSource(on: target) == restored.sleepTimer.key,
       scheduler.processorEnvironment(target)?.online == true
     else { fail(0xfa) }
     note("evacuation.deep-restored", 1)

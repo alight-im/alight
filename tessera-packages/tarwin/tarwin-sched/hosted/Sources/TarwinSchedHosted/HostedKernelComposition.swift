@@ -532,14 +532,14 @@ public final class HostedKernelSchedulerComposition<Owner: HostedKernelScheduler
   @discardableResult
   public func restoreOfflineDeepDeadline(
     _ cpu: Int
-  ) -> KernelSchedulerDeepDeadlineBinding? {
+  ) -> KernelSchedulerDeepDeadlineSources? {
     Owner.frequencyRegisterContextLost(on: cpu)
     return scheduler.restoreOfflineDeepDeadline(cpu)
   }
 
   /// Run the ordered return half of processor hotplug: invalidate the exact
   /// per-CPU frequency-register evidence power loss destroyed, restore the
-  /// scheduler's replacement deadline-center generation, and only then reopen
+  /// scheduler's replacement deadline-center generation pair, and only then reopen
   /// the processor to placement. The scheduler operation keeps the latter two
   /// mutations inside one scheduler-lock serialization, so no wake can choose
   /// the returning processor while its lane still names the withdrawn

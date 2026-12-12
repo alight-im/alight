@@ -361,12 +361,14 @@ public protocol KernelSchedulerPlatform {
     clock: SystemClocks, counter: UInt64
   ) -> DeepTimerRemoteResult<Bool>?
 
-  /// Restore a processor's scheduler registration after the CPU-offline
-  /// transition that withdrew it, discarding comparator belief hardware may
-  /// have lost while off. Called under the scheduler lock before the CPU is
-  /// made visible to placement again.
+  /// Restore a processor's two scheduler registrations after the CPU-offline
+  /// transition that withdrew them, discarding comparator belief hardware may
+  /// have lost while off. The execution and exact sleep-queue projections are
+  /// one replacement pair: returning only the execution key would hide whether
+  /// the sleep ownership projection exists. Called under the scheduler lock
+  /// before the CPU is made visible to placement again.
   @_semantics("tarwin.context.any")
-  static func restoreDeepTimerScheduler(on cpu: Int) -> KernelSchedulerDeepDeadlineBinding?
+  static func restoreDeepTimerScheduler(on cpu: Int) -> KernelSchedulerDeepDeadlineSources?
 
   /// Switch this processor's registers from one thread to another; thread
   /// zero is the processor's idle context. Returns in the context of
@@ -765,7 +767,7 @@ extension KernelSchedulerPlatform {
   ) -> DeepTimerRemoteResult<Bool>? { nil }
 
   @_semantics("tarwin.context.any")
-  public static func restoreDeepTimerScheduler(on cpu: Int) -> KernelSchedulerDeepDeadlineBinding? {
+  public static func restoreDeepTimerScheduler(on cpu: Int) -> KernelSchedulerDeepDeadlineSources? {
     nil
   }
 
