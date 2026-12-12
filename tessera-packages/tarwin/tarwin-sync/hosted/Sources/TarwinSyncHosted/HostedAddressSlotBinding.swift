@@ -9,6 +9,36 @@ import Musl
 import TarwinSync
 import TarwinSyncAdvanced
 
+/// Result of a scoped current-thread physical-address wait observation
+/// section. The advanced cases preserve exact wait evidence; `.unbound` means
+/// the calling host thread owns no sleeper slot of this table, so neither
+/// primitive state nor the body was touched.
+public enum HostedBlockingScopedAddressWaitResult<R: ~Copyable>: ~Copyable {
+  case woken(R)
+  case timeout
+  case cancelled
+  case badState
+  case fault
+  case invalid
+  case unbound
+}
+
+/// Result of a scoped current-thread synchronous-object wait observation
+/// section. `.signaled` pairs the body result with the frozen publication
+/// word the body consumed; the other advanced cases preserve exact evidence.
+/// `.unbound` means no sleeper slot belongs to the calling host thread and
+/// neither primitive state nor the body was touched.
+public enum HostedBlockingScopedObjectWaitResult<R: ~Copyable>: ~Copyable {
+  case signaled(R, signals: UInt32)
+  case timeout
+  case cancelled
+  case badState
+  case fault
+  case invalid
+  case missingWakeEvidence
+  case unbound
+}
+
 /// Serialization for hosted address-queue sleeper-slot binding. The wait
 /// primitive itself remains its fixed bucket gates; this mutex protects only
 /// host-thread ownership bookkeeping and is never held while the primitive
@@ -263,6 +293,73 @@ extension HostedAddressQueue {
       pause: pause, slot: slot, deadline: deadline, machine: &machine, now: now)
   }
 
+  /// Complete one scoped physical-address wait through the calling thread's
+  /// bound sleeper slot. The body runs once only after the exact wake edge
+  /// wins and the primitive/scheduler ticket race is fully resolved. Timeout,
+  /// cancellation, bad state, fault and invalid evidence run no body.
+  /// `.unbound` performs neither the atomic pinned-word sample nor the body.
+  public func withWaitCurrentThreadBlocking<M: AddressBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    key: WaitAddress,
+    width: UInt32,
+    expected: UInt64,
+    deadline: UInt64 = .max,
+    owner: UInt64 = 0,
+    machine: inout M,
+    load: () -> UInt64?,
+    now: () -> UInt64,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedAddressWaitResult<R> {
+    guard let slot = currentBoundSlot() else { return .unbound }
+    beginSlotUse(slot)
+    defer { endSlotUse(slot) }
+    switch try queue.pointee.withWaitBlocking(
+      pause: pause, slot: slot, key: key, width: width, expected: expected,
+      deadline: deadline, owner: owner, machine: &machine,
+      load: load, now: now, body)
+    {
+    case .woken(let value): return .woken(value)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .badState: return .badState
+    case .fault: return .fault
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Complete one scoped synchronous-object wait through the calling thread's
+  /// bound sleeper slot. The body receives the exact frozen publication word
+  /// after ticket resolution; timeout, cancellation, admission failure,
+  /// invalid input and missing frozen evidence run no body. `.unbound`
+  /// performs neither the atomic object sample nor the body.
+  public func withObjectWaitCurrentThreadBlocking<M: AddressBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    key: WaitAddress,
+    objectMask: UInt32,
+    deadline: UInt64 = .max,
+    machine: inout M,
+    load: () -> UInt64?,
+    now: () -> UInt64,
+    _ body: (UInt32) throws -> R
+  ) rethrows -> HostedBlockingScopedObjectWaitResult<R> {
+    guard let slot = currentBoundSlot() else { return .unbound }
+    beginSlotUse(slot)
+    defer { endSlotUse(slot) }
+    switch try queue.pointee.withObjectWaitBlocking(
+      pause: pause, slot: slot, key: key, objectMask: objectMask,
+      deadline: deadline, machine: &machine, load: load, now: now, body)
+    {
+    case .signaled(let value, signals: let signals):
+      return .signaled(value, signals: signals)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .badState: return .badState
+    case .fault: return .fault
+    case .invalid: return .invalid
+    case .missingWakeEvidence: return .missingWakeEvidence
+    }
+  }
+
   /// Interrupt-safe physical-address wait through the calling thread's bound
   /// sleeper slot. Masking and restoration remain inside the primitive's exact
   /// admission and post-park resolution intervals; they are not broadened into
@@ -310,6 +407,78 @@ extension HostedAddressQueue {
       pause: pause, slot: slot, key: key, objectMask: objectMask,
       deadline: deadline, machine: &machine, mask: mask, restore: restore,
       load: load, now: now)
+  }
+
+  /// Interrupt-safe scoped physical-address wait through the calling
+  /// thread's bound sleeper slot. Primitive admission and cancellation
+  /// resolution keep the exact mask/restore pairing; host parking and the
+  /// body remain outside the architecture mask. `.unbound` masks nothing,
+  /// samples nothing and runs no body.
+  public func withWaitCurrentThreadBlockingInterrupts<M: AddressBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    key: WaitAddress,
+    width: UInt32,
+    expected: UInt64,
+    deadline: UInt64 = .max,
+    owner: UInt64 = 0,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    load: () -> UInt64?,
+    now: () -> UInt64,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedAddressWaitResult<R> {
+    guard let slot = currentBoundSlot() else { return .unbound }
+    beginSlotUse(slot)
+    defer { endSlotUse(slot) }
+    switch try queue.pointee.withWaitBlockingInterrupts(
+      pause: pause, slot: slot, key: key, width: width, expected: expected,
+      deadline: deadline, owner: owner, machine: &machine,
+      mask: mask, restore: restore, load: load, now: now, body)
+    {
+    case .woken(let value): return .woken(value)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .badState: return .badState
+    case .fault: return .fault
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe scoped synchronous-object wait through the calling
+  /// thread's bound sleeper slot. The exact frozen word reaches the body only
+  /// after masked primitive resolution; host parking and the body remain
+  /// outside the mask. `.unbound` masks nothing, samples nothing and runs no
+  /// body.
+  public func withObjectWaitCurrentThreadBlockingInterrupts<M: AddressBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    key: WaitAddress,
+    objectMask: UInt32,
+    deadline: UInt64 = .max,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    load: () -> UInt64?,
+    now: () -> UInt64,
+    _ body: (UInt32) throws -> R
+  ) rethrows -> HostedBlockingScopedObjectWaitResult<R> {
+    guard let slot = currentBoundSlot() else { return .unbound }
+    beginSlotUse(slot)
+    defer { endSlotUse(slot) }
+    switch try queue.pointee.withObjectWaitBlockingInterrupts(
+      pause: pause, slot: slot, key: key, objectMask: objectMask,
+      deadline: deadline, machine: &machine,
+      mask: mask, restore: restore, load: load, now: now, body)
+    {
+    case .signaled(let value, signals: let signals):
+      return .signaled(value, signals: signals)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .badState: return .badState
+    case .fault: return .fault
+    case .invalid: return .invalid
+    case .missingWakeEvidence: return .missingWakeEvidence
+    }
   }
 
   /// Interrupt-safe private sleep through the calling thread's bound sleeper

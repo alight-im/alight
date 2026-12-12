@@ -49,6 +49,34 @@ private func configuredITS() -> VGicv3ITS {
 
   table.unbind()
   #expect(!table.bound && table.byteAddress(intid: 8300) == nil)
+  // Even when overflow arithmetic would not wrap, a base outside the
+  // architectural register's 52-bit physical-address field cannot be bound.
+  // Nor can a representable base whose table crosses out of that address
+  // space: width fourteen covers four pages of configuration bytes.
+  #expect(!table.bind(base: UInt64(1) << 52, identifierBits: 16))
+  #expect(!table.bind(base: (UInt64(1) << 52) - 4096, identifierBits: 14))
+}
+
+@Test func lpiTablePropertiesBaseWireBindingPreservesExactRegisterState() throws {
+  var table = VGicv3LpiConfigurationTable()
+  #expect(table.propertiesBaseValue == nil)
+  let base = UInt64(0x0000_0001_0000_0000)
+  let attributes = UInt64(0x2) << 7 | UInt64(0x3) << 10 | UInt64(0x5) << 56
+  let wire = base | UInt64(15) | attributes  // sixteen identifier bits
+
+  #expect(table.bindPropertiesBase(wire))
+  #expect(table.bound && table.base == base && table.identifierBits == 16)
+  #expect(table.memoryAttributes == attributes)
+  #expect(table.propertiesBaseValue == wire)
+  #expect(table.byteAddress(intid: 8300) == base + 108)
+
+  // Reserved low bit five, reserved high bit sixty-three, and an identifier
+  // width below fourteen are malformed or unusable register evidence. None
+  // replaces the proven binding.
+  #expect(!table.bindPropertiesBase(wire | UInt64(1) << 5))
+  #expect(!table.bindPropertiesBase(wire | UInt64(1) << 63))
+  #expect(!table.bindPropertiesBase(base | 12 | attributes))
+  #expect(table.propertiesBaseValue == wire)
 }
 
 @Test func lpiTableByteAddressesFollowArchitecturalIndexing() throws {
@@ -190,4 +218,48 @@ private func configuredITS() -> VGicv3ITS {
     device: copy.device, event: copy.event, collection: copy.collection,
     intid: copy.intid, cpu: copy.cpu, priority: 0x01)
   #expect(its.translation(device: 0, event: 0)?.priority == 0x80)
+}
+
+@Test func perCpuConfigurationEnvironmentUsesOnlyTheExactRedistributorsTable() throws {
+  #expect(VGicv3LpiConfigurationTables(cpuCount: 0, memory: TestTableMemory()) == nil)
+  #expect(VGicv3LpiConfigurationTables(cpuCount: 513, memory: TestTableMemory()) == nil)
+  var environment = try #require(
+    VGicv3LpiConfigurationTables(cpuCount: 2, memory: TestTableMemory()))
+
+  #expect(!environment.bind(cpu: -1, base: 0x8000, identifierBits: 16))
+  #expect(!environment.bind(cpu: 2, base: 0x8000, identifierBits: 16))
+  #expect(environment.configurationByte(cpu: 0, intid: 8300) == nil)
+
+  #expect(environment.bind(cpu: 0, base: 0x8000, identifierBits: 16))
+  #expect(environment.bind(cpu: 1, base: 0x9000, identifierBits: 16))
+  environment.memory.bytes[0x8000 + 108] = 0x41
+  environment.memory.bytes[0x9000 + 108] = 0x21
+
+  let cpu0 = try #require(environment.configurationByte(cpu: 0, intid: 8300))
+  #expect(cpu0.enabled && cpu0.priority == 0x40)
+  let cpu1 = try #require(environment.configurationByte(cpu: 1, intid: 8300))
+  #expect(cpu1.enabled && cpu1.priority == 0x20)
+
+  // A rejected rebind does not drop the old binding, and unbinding removes
+  // exactly that CPU's evidence without touching the other redistributor.
+  #expect(!environment.bind(cpu: 0, base: 0x1800, identifierBits: 16))
+  #expect(environment.table(cpu: 0)?.base == 0x8000)
+  #expect(environment.unbind(cpu: 0))
+  #expect(environment.configurationByte(cpu: 0, intid: 8300) == nil)
+  #expect(environment.configurationByte(cpu: 1, intid: 8300)?.priority == 0x20)
+}
+
+@Test func perCpuConfigurationEnvironmentFailsMachineMemoryClosed() throws {
+  var environment = try #require(
+    VGicv3LpiConfigurationTables(cpuCount: 1, memory: TestTableMemory()))
+  #expect(environment.bind(cpu: 0, base: 0x8000, identifierBits: 16))
+  environment.memory.bytes[0x8000 + 108] = 0x41
+  #expect(environment.configurationByte(cpu: 0, intid: 8300)?.priority == 0x40)
+
+  environment.memory.failingAddresses.insert(0x8000 + 108)
+  #expect(environment.configurationByte(cpu: 0, intid: 8300) == nil)
+  // The failure is synchronization evidence, not a rewritten guest byte:
+  // removing the machine failure proves the same original value again.
+  environment.memory.failingAddresses.remove(0x8000 + 108)
+  #expect(environment.configurationByte(cpu: 0, intid: 8300)?.priority == 0x40)
 }

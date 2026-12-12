@@ -112,6 +112,38 @@ final class HostedAddressSlotBindingTests: XCTestCase {
       owner.sleepCurrentThreadBlocking(
         deadline: .max, machine: &machine,
         now: { HostedBlockingMachine.monotonicNow() }))
+    var unboundScopedBodyRuns = 0
+    let unboundScopedWait: HostedBlockingScopedAddressWaitResult<Int> =
+      owner.withWaitCurrentThreadBlocking(
+        key: key, width: 4, expected: 0, machine: &machine,
+        load: {
+          XCTFail("unbound scoped wait sampled the pinned word")
+          return nil
+        },
+        now: { HostedBlockingMachine.monotonicNow() }
+      ) {
+        unboundScopedBodyRuns += 1
+        return 1
+      }
+    guard case .unbound = consume unboundScopedWait else {
+      return XCTFail("unbound scoped address wait did not answer unbound")
+    }
+    let unboundScopedObjectWait: HostedBlockingScopedObjectWaitResult<Int> =
+      owner.withObjectWaitCurrentThreadBlocking(
+        key: key, objectMask: 1, machine: &machine,
+        load: {
+          XCTFail("unbound scoped object wait sampled the signal word")
+          return nil
+        },
+        now: { HostedBlockingMachine.monotonicNow() }
+      ) { _ in
+        unboundScopedBodyRuns += 1
+        return 1
+      }
+    guard case .unbound = consume unboundScopedObjectWait else {
+      return XCTFail("unbound scoped object wait did not answer unbound")
+    }
+    XCTAssertEqual(unboundScopedBodyRuns, 0)
 
     XCTAssertTrue(owner.bindCurrentThread(slot: 0))
     XCTAssertTrue(owner.bindCurrentThread(slot: 0))
@@ -282,6 +314,135 @@ final class HostedAddressSlotBindingTests: XCTestCase {
       owner.queue.pointee.wakeObjectBlocking(key, signals: 0x8, machine: &mainMachine), 1)
     signals.value.store(0, ordering: .releasing)
     XCTAssertEqual(finishHostedAddress(waiter), .signaled(0x8))
+  }
+
+  /// The scoped bound physical wait resolves exact hosted wake evidence
+  /// before running its body. Slot ownership remains occupied for the whole
+  /// observation scope: even the body cannot unbind the storage it is using,
+  /// while the deferred unbind after the scope succeeds normally.
+  func testBoundScopedPhysicalWaitRunsBodyAfterRealHostedWake() throws {
+    let owner = try XCTUnwrap(HostedAddressQueue(bucketCount: 2, sleeperCount: 1))
+    let machine = HostedBlockingMachine()
+    let word = HostedAddressWord()
+    let key = WaitAddress(frame: 31, offset: 0)
+
+    let waiter = runHostedAddressAsync { () -> Int in
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(41))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      XCTAssertEqual(owner.bindCurrentThread(), 0)
+      defer { XCTAssertTrue(owner.unbindCurrentThread()) }
+      let result: HostedBlockingScopedAddressWaitResult<Int> =
+        owner.withWaitCurrentThreadBlocking(
+          key: key, width: 4, expected: 0, machine: &machine,
+          load: { word.value.load(ordering: .acquiring) },
+          now: { HostedBlockingMachine.monotonicNow() }
+        ) {
+          XCTAssertFalse(owner.unbindCurrentThread())
+          return 52
+        }
+      guard case .woken(let value) = consume result else { return -1 }
+      return value
+    }
+
+    XCTAssertTrue(waitForHostedAddressCondition { machine.isParked(thread: 41) })
+    word.value.store(1, ordering: .releasing)
+    var mainMachine = machine
+    XCTAssertEqual(
+      owner.queue.pointee.wakeBlocking(key, count: 1, machine: &mainMachine), 1)
+    XCTAssertEqual(finishHostedAddress(waiter), 52)
+  }
+
+  /// The scoped bound object wait carries the real frozen publication word
+  /// into its body. Clearing live object state after publication cannot
+  /// change the evidence the consumer body or result observes.
+  func testBoundScopedObjectWaitBodyReceivesRealFrozenSignals() throws {
+    let owner = try XCTUnwrap(HostedAddressQueue(bucketCount: 2, sleeperCount: 1))
+    let machine = HostedBlockingMachine()
+    let signals = HostedAddressWord()
+    let key = WaitAddress(frame: 32, offset: 0)
+
+    let waiter = runHostedAddressAsync { () -> Int in
+      var machine = machine
+      XCTAssertTrue(machine.bindCurrentThread(42))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      XCTAssertEqual(owner.bindCurrentThread(), 0)
+      defer { XCTAssertTrue(owner.unbindCurrentThread()) }
+      let result: HostedBlockingScopedObjectWaitResult<Int> =
+        owner.withObjectWaitCurrentThreadBlocking(
+          key: key, objectMask: 0x8, machine: &machine,
+          load: { signals.value.load(ordering: .acquiring) },
+          now: { HostedBlockingMachine.monotonicNow() }
+        ) { frozen in
+          XCTAssertEqual(frozen, 0x8)
+          return Int(frozen) + 1
+        }
+      guard case .signaled(let value, signals: let snapshot) = consume result,
+        snapshot == 0x8
+      else { return -1 }
+      return value
+    }
+
+    XCTAssertTrue(waitForHostedAddressCondition { machine.isParked(thread: 42) })
+    signals.value.store(0x8, ordering: .releasing)
+    var mainMachine = machine
+    XCTAssertEqual(
+      owner.queue.pointee.wakeObjectBlocking(key, signals: 0x8, machine: &mainMachine), 1)
+    signals.value.store(0, ordering: .releasing)
+    XCTAssertEqual(finishHostedAddress(waiter), 0x9)
+  }
+
+  /// A scoped interrupt-safe bound wait keeps primitive admission masked but
+  /// restores the host interruption state before the consumer body runs. The
+  /// immediately satisfied word needs no parking and therefore makes that
+  /// interval directly observable.
+  func testBoundScopedInterruptWaitRestoresMaskBeforeBody() throws {
+    let owner = try XCTUnwrap(HostedAddressQueue(bucketCount: 2, sleeperCount: 1))
+    var machine = HostedBlockingMachine()
+    let key = WaitAddress(frame: 33, offset: 0)
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 88
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    XCTAssertTrue(machine.bindCurrentThread(43))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+    XCTAssertEqual(owner.bindCurrentThread(), 0)
+    defer { XCTAssertTrue(owner.unbindCurrentThread()) }
+    let result: HostedBlockingScopedAddressWaitResult<Int> =
+      owner.withWaitCurrentThreadBlockingInterrupts(
+        key: key, width: 4, expected: 0, machine: &machine,
+        mask: mask, restore: restore, load: { 1 },
+        now: { HostedBlockingMachine.monotonicNow() }
+      ) {
+        events.append("body")
+        return 7
+      }
+    guard case .woken(let value) = consume result else {
+      return XCTFail("scoped interrupt wait lost immediate satisfaction")
+    }
+    XCTAssertEqual(value, 7)
+
+    let objectResult: HostedBlockingScopedObjectWaitResult<Int> =
+      owner.withObjectWaitCurrentThreadBlockingInterrupts(
+        key: key, objectMask: 0x8, machine: &machine,
+        mask: mask, restore: restore, load: { 0x8 },
+        now: { HostedBlockingMachine.monotonicNow() }
+      ) { frozen in
+        events.append("objectBody")
+        return Int(frozen)
+      }
+    guard case .signaled(let objectValue, signals: 0x8) = consume objectResult else {
+      return XCTFail("scoped interrupt object wait lost immediate satisfaction")
+    }
+    XCTAssertEqual(objectValue, 8)
+    XCTAssertEqual(
+      events,
+      ["mask", "restore:88", "body", "mask", "restore:88", "objectBody"])
   }
 
   /// Private sleep uses the same owned sleeper slot and resolves its monotonic

@@ -598,4 +598,211 @@ final class AddressBlockingTests: XCTestCase {
     })
   }
 
+
+  /// A scoped physical-address wait runs its consumer body only after the
+  /// exact wake edge has won the scheduler race. Here the scheduler answer is
+  /// a timeout, but the wake serialized first, so the positive edge is exact
+  /// and the body observes publication evidence before it starts.
+  func testScopedAddressWaitRunsBodyAfterExactWake() throws {
+    let fixture = try XCTUnwrap(AddressBlockingFixture())
+    var machine = AddressBlockingTestMachine()
+    let machineRead = machine
+    let key = WaitAddress(frame: 101, offset: 0)
+    machine.onPark = { machine, _ in
+      XCTAssertEqual(
+        fixture.queue.pointee.wake(key, count: 1) { machine.publishAddressChange($0) }, 1)
+      return .timeout
+    }
+    var bodySawWake = false
+
+    let result: BlockingScopedAddressWaitResult<Int> =
+      fixture.queue.pointee.withWaitBlocking(
+        slot: 0, key: key, width: 4, expected: 3, machine: &machine,
+        load: { 3 }, now: { 0 }
+      ) {
+        bodySawWake = machineRead.readyCount(reason: .woken) == 1
+        return 42
+      }
+    guard case .woken(let value) = consume result else {
+      return XCTFail("scoped address wait did not report its exact wake")
+    }
+    XCTAssertEqual(value, 42)
+    XCTAssertTrue(bodySawWake)
+    XCTAssertEqual(machine.readyCount(reason: .timeout), 0)
+  }
+
+  /// Timeout and invalid admission are not positive observation evidence.
+  /// Neither runs the scoped body; a winning timeout also retracts the exact
+  /// ticket, so a later publication finds no waiter.
+  func testScopedAddressWaitRefusalsRunNoBody() throws {
+    let fixture = try XCTUnwrap(AddressBlockingFixture())
+    var machine = AddressBlockingTestMachine()
+    machine.end = .timeout
+    let key = WaitAddress(frame: 102, offset: 0)
+    var bodyRuns = 0
+
+    let timedOut: BlockingScopedAddressWaitResult<Int> =
+      fixture.queue.pointee.withWaitBlocking(
+        slot: 0, key: key, width: 4, expected: 4, machine: &machine,
+        load: { 4 }, now: { 0 }
+      ) {
+        bodyRuns += 1
+        return 1
+      }
+    guard case .timeout = consume timedOut else {
+      return XCTFail("scoped address wait did not preserve timeout evidence")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertEqual(machine.readyCount(reason: .timeout), 1)
+    XCTAssertEqual(
+      fixture.queue.pointee.wake(key, count: 1) { machine.publishAddressChange($0) }, 0)
+
+    machine.changes.removeAll()
+    let invalid: BlockingScopedAddressWaitResult<Int> =
+      fixture.queue.pointee.withWaitBlocking(
+        slot: 0, key: key, width: 3, expected: 4, machine: &machine,
+        load: { 4 }, now: { 0 }
+      ) {
+        bodyRuns += 1
+        return 1
+      }
+    guard case .invalid = consume invalid else {
+      return XCTFail("invalid scoped address wait was not preserved")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertTrue(machine.changes.isEmpty)
+  }
+
+  /// A scoped object wait supplies the frozen publication word to its body.
+  /// Even when the scheduler answer is cancellation after publication already
+  /// serialized, the exact signal edge wins and the body cannot observe a
+  /// later racy object sample.
+  func testScopedObjectWaitBodyReceivesFrozenPublicationWord() throws {
+    let fixture = try XCTUnwrap(AddressBlockingFixture())
+    var machine = AddressBlockingTestMachine()
+    let key = WaitAddress(frame: 103, offset: 0)
+    machine.onPark = { machine, _ in
+      XCTAssertEqual(
+        fixture.queue.pointee.wakeObject(key, signals: 0x2c) {
+          machine.publishAddressChange($0)
+        },
+        1)
+      return .cancelled
+    }
+    var bodySnapshots: [UInt32] = []
+
+    let result: BlockingScopedObjectWaitResult<Int> =
+      fixture.queue.pointee.withObjectWaitBlocking(
+        slot: 0, key: key, objectMask: 0x4, machine: &machine,
+        load: { 0 }, now: { 0 }
+      ) { signals in
+        bodySnapshots.append(signals)
+        return Int(signals) + 1
+      }
+    guard case .signaled(let value, signals: let signals) = consume result else {
+      return XCTFail("scoped object wait did not report exact signal evidence")
+    }
+    XCTAssertEqual(value, 0x2d)
+    XCTAssertEqual(signals, 0x2c)
+    XCTAssertEqual(bodySnapshots, [0x2c])
+    XCTAssertEqual(machine.readyCount(reason: .cancelled), 0)
+  }
+
+  /// Object timeout is refusal evidence, not a satisfying signal. It runs no
+  /// body and retracts the exact waiter, so a later matching object
+  /// publication is a complete empty publication.
+  func testScopedObjectWaitTimeoutRunsNoBodyAndRetracts() throws {
+    let fixture = try XCTUnwrap(AddressBlockingFixture())
+    var machine = AddressBlockingTestMachine()
+    machine.end = .timeout
+    let key = WaitAddress(frame: 104, offset: 0)
+    var bodyRuns = 0
+
+    let result: BlockingScopedObjectWaitResult<Int> =
+      fixture.queue.pointee.withObjectWaitBlocking(
+        slot: 0, key: key, objectMask: 0x8, machine: &machine,
+        load: { 0 }, now: { 0 }
+      ) { _ in
+        bodyRuns += 1
+        return 1
+      }
+    guard case .timeout = consume result else {
+      return XCTFail("scoped object wait did not preserve timeout evidence")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    machine.changes.removeAll()
+    XCTAssertEqual(
+      fixture.queue.pointee.wakeObject(key, signals: 0x8) {
+        machine.publishAddressChange($0)
+      },
+      0)
+  }
+
+  /// A throwing scoped object consumer does not synthesize a second signal
+  /// publication or hide the one already consumed: exactly the original wake
+  /// edge exists when the error escapes.
+  func testScopedObjectWaitThrowingBodyDoesNotRepublish() throws {
+    let fixture = try XCTUnwrap(AddressBlockingFixture())
+    var machine = AddressBlockingTestMachine()
+    let key = WaitAddress(frame: 105, offset: 0)
+    machine.onPark = { machine, _ in
+      XCTAssertEqual(
+        fixture.queue.pointee.wakeObject(key, signals: 0x10) {
+          machine.publishAddressChange($0)
+        },
+        1)
+      return .woken
+    }
+    var bodyRuns = 0
+
+    do {
+      let throwing: BlockingScopedObjectWaitResult<Int> =
+        try fixture.queue.pointee.withObjectWaitBlocking(
+          slot: 0, key: key, objectMask: 0x10, machine: &machine,
+          load: { 0 }, now: { 0 }
+        ) { signals -> Int in
+          bodyRuns += 1
+          XCTAssertEqual(signals, 0x10)
+          throw ScopedAddressWakeFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped object wait returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedAddressWakeFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(machine.readyCount(reason: .woken), 1)
+  }
+
+  /// Immediate object satisfaction is still a primitive-masked admission
+  /// edge, while the consumer body runs after restoration outside the mask.
+  func testScopedObjectWaitInterruptsRestoresMaskBeforeBody() throws {
+    let fixture = try XCTUnwrap(AddressBlockingFixture())
+    var machine = AddressBlockingTestMachine()
+    let key = WaitAddress(frame: 106, offset: 0)
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 77
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    let result: BlockingScopedObjectWaitResult<Int> =
+      fixture.queue.pointee.withObjectWaitBlockingInterrupts(
+        slot: 0, key: key, objectMask: 0x8, machine: &machine,
+        mask: mask, restore: restore, load: { 0x8 }, now: { 0 }
+      ) { signals in
+        XCTAssertEqual(events, ["mask", "restore:77"])
+        return Int(signals)
+      }
+    guard case .signaled(let value, signals: 0x8) = consume result else {
+      return XCTFail("masked scoped object wait did not preserve satisfaction")
+    }
+    XCTAssertEqual(value, 0x8)
+    XCTAssertEqual(events, ["mask", "restore:77"])
+    XCTAssertTrue(machine.parks.isEmpty)
+  }
+
 }

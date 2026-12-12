@@ -43,6 +43,21 @@ public protocol GpuFootprintPublisher {
   func publishGpuFootprint(
     of process: UnsafeMutablePointer<ProcessCallState>, to bytes: UInt64
   ) -> DeviceMemoryCharge
+
+  /// Drop publication-side state owned for `client` when its process
+  /// terminates. The GPU ledger removes its own record separately; this edge
+  /// exists for implementations whose aggregation spans owner terms beyond
+  /// the GPU term. It runs without the ledger gate held, must not sleep and
+  /// must not reenter the ledger.
+  @_semantics("tarwin.context.any")
+  func gpuFootprintPublicationTerminated(_ client: UnsafePointer<ObjectHeader>)
+}
+
+extension GpuFootprintPublisher {
+  /// A publisher whose termination state is entirely lifecycle-owned needs
+  /// no separate aggregation cleanup.
+  @_semantics("tarwin.context.any")
+  public func gpuFootprintPublicationTerminated(_ client: UnsafePointer<ObjectHeader>) {}
 }
 
 /// The GPU memory charged to every process (Tarwin §22.1 rule 2).

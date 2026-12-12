@@ -133,11 +133,17 @@ public struct VGicv3ITSCommandQueue {
   }
 
   /// Consume every command newly visible at the producer tail. The selected
-  /// command's logical outcome is exactly `VGicv3ITS.execute`; CREADR advances
-  /// only when that outcome is success. A failure stops the ring before any
-  /// later command with Stalled set. No partial command packet is executed.
-  private mutating func processCommands<Memory: VGicv3ITSCommandMemory>(
-    its: inout VGicv3ITS, memory: inout Memory, retry: Bool = false
+  /// command's logical outcome is exactly the configuration-aware
+  /// `VGicv3ITS.execute`; CREADR advances only when that outcome is success.
+  /// A failure stops the ring before any later command with Stalled set. No
+  /// partial command packet is executed, and an INV/INVALL whose architectural
+  /// configuration byte cannot be proven is a real execution failure rather
+  /// than a fictitious synchronization point.
+  private mutating func processCommands<
+    Memory: VGicv3ITSCommandMemory, Configuration: VGicv3LpiConfigurationEnvironment
+  >(
+    its: inout VGicv3ITS, memory: inout Memory,
+    lpiConfiguration: inout Configuration, retry: Bool = false
   ) {
     guard enabled, let queue = commandQueue() else { return }
     if stalled && !retry { return }
@@ -152,7 +158,7 @@ public struct VGicv3ITSCommandQueue {
         markStalled()
         return
       }
-      guard its.execute(command: command) else {
+      guard its.execute(command: command, lpiConfiguration: &lpiConfiguration) else {
         markStalled()
         return
       }
@@ -165,16 +171,21 @@ public struct VGicv3ITSCommandQueue {
   /// offsets are completed and ignored, matching their architectural write-
   /// ignore behavior; unknown offsets return false for composition elsewhere.
   /// GITS_CREADR is read-only in this non-debug-secure virtual composition.
-  public mutating func writeRegister<Memory: VGicv3ITSCommandMemory>(
+  public mutating func writeRegister<
+    Memory: VGicv3ITSCommandMemory, Configuration: VGicv3LpiConfigurationEnvironment
+  >(
     offset: UInt64, width: Int, value: UInt64,
-    its: inout VGicv3ITS, memory: inout Memory
+    its: inout VGicv3ITS, memory: inout Memory,
+    lpiConfiguration: inout Configuration
   ) -> Bool {
     if offset == Self.controlOffset, width == 4 {
       let enable = value & Self.controlEnabled != 0
       if enable {
         let wasEnabled = enabled
         control |= Self.controlEnabled
-        if !wasEnabled { processCommands(its: &its, memory: &memory) }
+        if !wasEnabled {
+          processCommands(its: &its, memory: &memory, lpiConfiguration: &lpiConfiguration)
+        }
       } else {
         control &= ~Self.controlEnabled
       }
@@ -206,7 +217,8 @@ public struct VGicv3ITSCommandQueue {
       if width == 8 || offset == Self.commandWriterOffset {
         let retry = value & Self.retryBit != 0
         commandWriter = value & Self.offsetMask
-        processCommands(its: &its, memory: &memory, retry: retry)
+        processCommands(
+          its: &its, memory: &memory, lpiConfiguration: &lpiConfiguration, retry: retry)
       }
       return true
     }

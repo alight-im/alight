@@ -159,6 +159,34 @@ final class DirectFileMapTests: XCTestCase {
     XCTAssertEqual(host.releasedFileBackings, [backing])
   }
 
+  /// The composition file map keeps the same advisory large-page preference
+  /// Memory.map would have carried: query reports the bit while pager
+  /// restoration, backing ownership and the ordinary protection contract are
+  /// unchanged.
+  func testFileMappingHugePagesPreferenceIsRecordedForQuery() {
+    let bytes = [UInt8](repeating: 0x49, count: 4096)
+    let pager = TestFilePager(object: 90, bytes: bytes)
+    let host = Host(filePager: pager)
+    let client = Client(host)
+    guard let backing = pager.backing(object: 90) else { return XCTFail("file backing") }
+    XCTAssertTrue(reserve(host, client, base: base, size: Host.pageSize))
+
+    XCTAssertEqual(
+      mapFile(
+        host, client, backing: backing, size: Host.pageSize,
+        protection: read, rights: TarwinRights.read, hugePages: true, at: base),
+      base)
+    guard let query = mapping(host, client, base + 9) else {
+      return XCTFail("huge-page file mapping was not queryable")
+    }
+    XCTAssertNotEqual(query.options & UInt32(MemoryCallConstants.mapHugePages), 0)
+    XCTAssertEqual(host.fault(client.process, base, .read), .resume)
+    XCTAssertEqual(host.releasedFileBackings, [])
+
+    XCTAssertTrue(unmap(host, client, base: base, size: Host.pageSize))
+    XCTAssertEqual(host.releasedFileBackings, [backing])
+  }
+
   /// A short final file page still faults as one page. The pager receives
   /// the exact valid-byte count and zero-fills the tail; memory management
   /// publishes no invented file bytes beyond EOF.

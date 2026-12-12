@@ -59,9 +59,13 @@ public struct VGicItsTranslation: Equatable {
 /// One virtual ITS. Device tables are sized in powers of two, as ITT memory
 /// is, and allocations are naturally aligned in the translation pool. Every
 /// mutation first validates the complete input; command failure cannot remove
-/// an old mapping or publish half of a new one. Because translations are read
-/// from this coherent table rather than cached, INV/INVALL do not mutate
-/// state; they still validate their operands.
+/// an old mapping or publish half of a new one. Translations themselves are
+/// read from this coherent table rather than cached, but each slot's enable
+/// and priority are the cached consequence of architectural guest-memory LPI
+/// configuration bytes. INV/INVALL therefore require a redistributor-memory
+/// synchronization environment; the environmentless executor fails those
+/// commands closed rather than claiming a synchronization point it cannot
+/// prove.
 public struct VGicv3ITS {
   /// The GITS_TYPER shape matching this implementation's fixed logical
   /// tables: physical LPIs, eight-bit DeviceIDs and CollectionIDs, twelve-bit
@@ -126,6 +130,27 @@ public struct VGicv3ITS {
   private func targetNumber(_ word: UInt64) -> Int? {
     let target = Int((word >> 16) & 0xffff)
     return target >= 0 && target < cpuCount ? target : nil
+  }
+
+  /// The operands of an INV packet after exact wire-shape validation. INV
+  /// shares the device/event form of CLEAR and INT, but is decoded separately
+  /// so cache-synchronization execution cannot accidentally accept one of
+  /// those different commands as invalidation evidence.
+  private func invCommandOperands(_ command: ItsCommand) -> (device: UInt32, event: UInt32)? {
+    guard command[0] & 0xff == 0x0c, deviceWordIsExact(command[0]),
+      command[1] >> 32 == 0, command[2] == 0, command[3] == 0
+    else { return nil }
+    return (UInt32(command[0] >> 32), UInt32(command[1] & 0xffff_ffff))
+  }
+
+  /// The collection operand of an INVALL packet after exact wire-shape
+  /// validation. Whether that collection currently has a redistributor target
+  /// is execution evidence, not packet shape, and is checked by the executor.
+  private func invallCommandCollection(_ command: ItsCommand) -> UInt32? {
+    guard command[0] & 0xff == 0x0d, controlWordIsExact(command[0]),
+      command[1] == 0, command[2] >> 16 == 0, command[3] == 0
+    else { return nil }
+    return UInt32(command[2] & 0xffff)
   }
 
   private func bit(_ index: Int) -> UInt64 { UInt64(1) << UInt64(index % 64) }
@@ -342,6 +367,22 @@ public struct VGicv3ITS {
     return true
   }
 
+  /// Apply one already proven architectural configuration byte to one
+  /// occupied translation. Both stores are simple field writes once the slot
+  /// has been proven, so the pair is atomic to every observer serialized by
+  /// the interrupt-controller lock: no ordering exists in which a proven
+  /// priority is visible with a stale enable or the reverse.
+  private mutating func applyConfiguration(
+    device: UInt32, event: UInt32, enabled: Bool, priority: UInt8
+  ) -> Bool {
+    guard let index = slotIndex(device: device, event: event), slots[index].occupied else {
+      return false
+    }
+    slots[index].enabled = enabled
+    slots[index].priority = priority
+    return true
+  }
+
   /// MOVI's atomic logical effect. The command retargets the existing ITTE
   /// to another mapped collection; it carries no replacement INTID, so the
   /// virtual interrupt number necessarily moves unchanged with pending
@@ -422,6 +463,41 @@ public struct VGicv3ITS {
     return true
   }
 
+  /// Apply the INVALL cache-synchronization pass of one architectural
+  /// collection. The collection number remains the interrupt's architectural
+  /// ownership even when MOVALL changed its effective redistributor target,
+  /// so the pass cannot be approximated as every interrupt currently on that
+  /// redistributor: doing so would examine foreign collections while leaving
+  /// moved members of this collection stale. The closure receives both the
+  /// virtual INTID and the exact current redistributor index because each
+  /// redistributor can bind different configuration-table memory.
+  ///
+  /// A nil closure result stops at the first unproven byte and reports
+  /// failure. Earlier proven updates remain exactly as synchronized, the
+  /// failing interrupt retains its previous cached byte consequence, and no
+  /// later slot is examined, so success is the only evidence of a completed
+  /// architectural invalidation pass.
+  public mutating func updateConfigurations(
+    collection: UInt32,
+    _ configuration: (UInt32, Int) -> (enabled: Bool, priority: UInt8)?
+  ) -> Bool {
+    guard validCollection(collection), collections[Int(collection)].valid else { return false }
+    var index = 0
+    while index < itsTranslationCount {
+      if slots[index].occupied, slots[index].collection == UInt8(collection),
+        slots[index].cpu != .max
+      {
+        guard let newer = configuration(slots[index].intid, Int(slots[index].cpu)) else {
+          return false
+        }
+        slots[index].enabled = newer.enabled
+        slots[index].priority = newer.priority
+      }
+      index += 1
+    }
+    return true
+  }
+
   /// A device MSI/MSI-X edge. Unknown or discarded translations cannot latch
   /// state and therefore cannot become visible later.
   public mutating func postInterrupt(device: UInt32, event: UInt32) -> Bool {
@@ -437,9 +513,12 @@ public struct VGicv3ITS {
     return true
   }
 
-  /// INV/INVALL validation. This implementation never caches guest translation
-  /// memory, so there is no stale copy to invalidate; returning true records
-  /// that the required synchronization point has been observed.
+  /// Translation-operand validation for INV. This predicate is only the
+  /// kernel-owned translation half of the command: it does not prove or apply
+  /// the architectural guest-memory configuration byte. Full command execution
+  /// uses `execute(command:lpiConfiguration:)`; this predicate remains for
+  /// table-management code that needs to know whether the device/event pair
+  /// names a translation slot.
   public func invalidateInterrupt(device: UInt32, event: UInt32) -> Bool {
     slotIndex(device: device, event: event) != nil
   }
@@ -552,6 +631,13 @@ public struct VGicv3ITS {
   /// representable device, event, collection or target fail before mutation,
   /// reserved/unknown opcodes are not interpreted as other commands, and the
   /// implementation never silently drops a command it did not execute.
+  ///
+  /// This environmentless form executes only commands whose effects are
+  /// wholly kernel-owned. INV and INVALL fail closed here: their architectural
+  /// effect depends on guest memory this form cannot read, so reporting
+  /// success would manufacture a synchronization point. Use the overload
+  /// carrying `VGicv3LpiConfigurationEnvironment` for production command
+  /// execution.
   public mutating func execute(command: ItsCommand) -> Bool {
     let opcode = command[0] & 0xff
     let device = UInt32(command[0] >> 32)
@@ -599,16 +685,17 @@ public struct VGicv3ITS {
         command[2] >> 16 == 0, command[3] == 0
       else { return false }
       return moveInterrupt(device: device, event: event, collection: collection)
-    case 0x0f, 0x04, 0x03, 0x0c:  // DISCARD, CLEAR, INT, INV
+    case 0x0f, 0x04, 0x03:  // DISCARD, CLEAR, INT
       guard deviceWordIsExact(command[0]), command[1] >> 32 == 0,
         command[2] == 0, command[3] == 0
       else { return false }
       switch opcode {
       case 0x0f: return discardInterrupt(device: device, event: event)
       case 0x04: return clearInterrupt(device: device, event: event)
-      case 0x03: return postInterrupt(device: device, event: event)
-      default: return invalidateInterrupt(device: device, event: event)
+      default: return postInterrupt(device: device, event: event)
       }
+    case 0x0c:  // INV requires guest-memory synchronization evidence.
+      return false
     case 0x0e:  // MOVALL: source in word two, destination in word three.
       // This virtual implementation uses linear processor-number targets.
       // The processor-number MOVALL form is outside the architecture's
@@ -622,12 +709,8 @@ public struct VGicv3ITS {
         let source = targetNumber(command[2]), let destination = targetNumber(command[3])
       else { return false }
       return moveAllInterrupts(from: source, to: destination)
-    case 0x0d:  // INVALL
-      guard controlWordIsExact(command[0]), command[1] == 0,
-        command[2] >> 16 == 0, command[3] == 0,
-        collectionTarget(collection) != nil
-      else { return false }
-      return invalidateAll()
+    case 0x0d:  // INVALL requires guest-memory synchronization evidence.
+      return false
     case 0x05:  // SYNC: synchronous translation state is always complete.
       guard controlWordIsExact(command[0]), command[1] == 0, command[3] == 0,
         targetWordShapeIsExact(command[2], lowHalf: false, validBit: false),
@@ -636,6 +719,49 @@ public struct VGicv3ITS {
       return true
     default:
       return false
+    }
+  }
+
+  /// Execute one architectural command with the redistributor configuration
+  /// memory needed by INV and INVALL. Every other command has exactly the
+  /// kernel-owned behavior of `execute(command:)`. INV synchronizes the one
+  /// translation named by the packet through the configuration table of its
+  /// current target redistributor. INVALL synchronizes every translation
+  /// architecturally owned by its collection, including one MOVALL moved to
+  /// another redistributor, and never foreign collections that merely happen
+  /// to target the same CPU.
+  ///
+  /// A configuration byte that cannot be proved is a command-execution
+  /// failure. No default enable, priority or wider-table fallback is
+  /// invented; because INV/INVALL mutate no translation routing state,
+  /// failure before the first byte application leaves the interrupt exactly
+  /// as it was, while a later INVALL failure leaves only earlier proven bytes
+  /// synchronized and never claims completion.
+  public mutating func execute<Configuration: VGicv3LpiConfigurationEnvironment>(
+    command: ItsCommand, lpiConfiguration: inout Configuration
+  ) -> Bool {
+    switch command[0] & 0xff {
+    case 0x0c:  // INV
+      guard let operands = invCommandOperands(command),
+        let translation = translation(device: operands.device, event: operands.event),
+        let newer = lpiConfiguration.configurationByte(
+          cpu: translation.cpu, intid: translation.intid)
+      else { return false }
+      return applyConfiguration(
+        device: operands.device, event: operands.event,
+        enabled: newer.enabled, priority: newer.priority)
+    case 0x0d:  // INVALL
+      guard let collection = invallCommandCollection(command),
+        collectionTarget(collection) != nil
+      else { return false }
+      return updateConfigurations(collection: collection) { intid, cpu in
+        guard let newer = lpiConfiguration.configurationByte(cpu: cpu, intid: intid) else {
+          return nil
+        }
+        return (newer.enabled, newer.priority)
+      }
+    default:
+      return execute(command: command)
     }
   }
 

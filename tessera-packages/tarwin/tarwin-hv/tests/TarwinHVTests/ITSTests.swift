@@ -170,8 +170,10 @@ private func its() -> VGicv3ITS {
 
   #expect(table.execute(command: deviceEvent(0x04, device: 3, event: 1)))
   #expect(table.highestPending(cpu: 0, priorityMask: 0xff, runningPriority: 0xff) == nil)
-  #expect(table.execute(command: deviceEvent(0x0c, device: 3, event: 1)))
-  #expect(table.execute(command: [0x0d, 0, 5, 0]))
+  // Without redistributor configuration memory, invalidation commands fail
+  // closed rather than claiming cache synchronization they cannot prove.
+  #expect(!table.execute(command: deviceEvent(0x0c, device: 3, event: 1)))
+  #expect(!table.execute(command: [0x0d, 0, 5, 0]))
   #expect(table.execute(command: [0x05, 0, UInt64(1) << 16, 0]))
   #expect(table.execute(command: deviceEvent(0x0f, device: 3, event: 1)))
   #expect(!table.execute(command: deviceEvent(0x03, device: 3, event: 1)))

@@ -27,7 +27,10 @@ extension KernelMemorySpace {
   /// the mapping extent, the form a thread stack or thread-control area
   /// needs; fixed placement must reserve the guards as part of the exact
   /// occupied extent, and dynamic placement excludes them from every later
-  /// allocation exactly as the call layer's guard flags do. `noCommit` is
+  /// allocation exactly as the call layer's guard flags do. `hugePages` is
+  /// `Memory.map`'s advisory large-page preference: it is preserved in the
+  /// mapping record and query answer without changing backing, protection,
+  /// or placement contract (decision MM-262). `noCommit` is
   /// recorded in the mapping-owned object record, so the backing
   /// commitment path refuses the memory exactly as it refuses a Memory
   /// object created NoCommit. The object is never consumed on failure —
@@ -56,7 +59,8 @@ extension KernelMemorySpace {
     _ space: UnsafePointer<KernelMemorySpace<M.MemoryLock>>,
     object: MemoryObjectHandle, offset: UInt64, size: UInt64,
     protection: UInt64, rights: UInt64,
-    guardBelow: UInt64 = 0, guardAbove: UInt64 = 0, noCommit: Bool = false,
+    guardBelow: UInt64 = 0, guardAbove: UInt64 = 0,
+    hugePages: Bool = false, noCommit: Bool = false,
     at address: UInt64? = nil, in map: UInt64, machine: M
   ) -> UInt64?? {
     return unsafe space.pointee.serialized {
@@ -67,7 +71,8 @@ extension KernelMemorySpace {
         object, backing: nil, queryKoid: 0,
         objectOffset: offset, length: size, protectionBits: protection, rights: rights,
         fixed: address, hint: address ?? 0,
-        guardBelow: guardBelow, guardAbove: guardAbove, noCommit: noCommit)
+        guardBelow: guardBelow, guardAbove: guardAbove,
+        hugePages: hugePages, noCommit: noCommit)
     }
   }
 
@@ -85,8 +90,10 @@ extension KernelMemorySpace {
   /// is whole pages inside the file object's rounded extent, shared writable
   /// mappings require write authority while a private copy does not, a
   /// private mapping clones the whole file object so pager-hole offsets stay
-  /// object-relative, fixed placement still requires the composition
-  /// reservation, dynamic placement treats `hint` as only a lowest
+  /// object-relative, `hugePages` is the same advisory large-page preference
+  /// the mapping record and query answer preserve, fixed placement still
+  /// requires the composition reservation, dynamic placement treats `hint`
+  /// as only a lowest
   /// acceptable byte and uses the entropy draw of section 13.9 when it is
   /// zero (`hint` is meaningless once `address` makes placement fixed), and
   /// rollback destroys or retains every unpublished object

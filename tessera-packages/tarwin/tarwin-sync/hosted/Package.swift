@@ -41,7 +41,10 @@ import PackageDescription
 // consumer bodies run only after exact wake evidence and edge owner-side
 // snapshot consumption, bound scoped thread-park observation sections whose
 // consumer bodies run only after exactly-once token and owner-side edge
-// consumption, and bound scoped permanent-completion,
+// consumption, bound scoped physical-address and synchronous-object wait
+// observation sections whose sleeper-slot ownership spans scheduler
+// resolution and consumer work after exact wake or frozen signal evidence,
+// and bound scoped permanent-completion,
 // countdown-latch, event and work-group observation sections whose consumer
 // bodies run only after exact completion, open, signal or drain evidence.
 let package = Package(

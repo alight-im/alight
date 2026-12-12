@@ -1041,10 +1041,14 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
   /// mapping metadata changed. `backing` and `queryKoid` are the file
   /// backing and query identity the internal record carries, both nil and
   /// zero for an anonymous object the composition created itself.
+  /// `hugePages` is the same advisory large-page preference as
+  /// `Memory.map`'s HugePages option: it is preserved in the mapping record
+  /// and query answer, never a different backing or protection contract.
   public func mapOwnedObjectInCaller(
     _ object: MemoryObjectHandle, backing: MemoryFileBacking?, queryKoid: UInt64,
     objectOffset: UInt64, length: UInt64, protectionBits: UInt64, rights: UInt64,
-    fixed: UInt64?, hint: UInt64, guardBelow: UInt64, guardAbove: UInt64, noCommit: Bool
+    fixed: UInt64?, hint: UInt64, guardBelow: UInt64, guardAbove: UInt64,
+    hugePages: Bool = false, noCommit: Bool
   ) -> UInt64? {
     if protectionBits & MemoryCallConstants.protectionWrite != 0
       && protectionBits & MemoryCallConstants.protectionExecute != 0
@@ -1066,13 +1070,14 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
       fixed: fixed, hint: hint, length: length, guardBelow: guardBelow, guardAbove: guardAbove)
     else { return nil }
     guard context.mappingAdded(object, offset: objectOffset, bytes: length) else { return nil }
+    let options = UInt32(hugePages ? MemoryCallConstants.mapHugePages : 0)
     guard let base = placeMapping(
       object: object, objectOffset: objectOffset, length: length, protection: protection,
       readRight: rights & TarwinRights.read != 0,
       writeRight: rights & TarwinRights.write != 0,
       executeRight: rights & TarwinRights.execute != 0,
       fixed: fixed, dynamicBase: dynamicBase,
-      guardBelow: guardBelow, guardAbove: guardAbove, options: 0)
+      guardBelow: guardBelow, guardAbove: guardAbove, options: options)
     else {
       context.mappingRemoved(object, offset: objectOffset, bytes: length)
       return nil

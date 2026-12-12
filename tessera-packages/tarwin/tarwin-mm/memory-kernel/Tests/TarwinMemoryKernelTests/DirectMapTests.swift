@@ -200,6 +200,33 @@ final class DirectMapTests: XCTestCase {
     XCTAssertEqual(host.fault(client.process, base, .write), .resume)
   }
 
+  /// The composition map carries Memory.map's advisory large-page preference
+  /// into the same mapping record query reports. It is an option bit, not a
+  /// second backing or permission contract: the same page still faults in
+  /// under the mapping's ordinary protection.
+  func testHugePagesPreferenceIsRecordedForQuery() {
+    let host = Host()
+    var client = Client(host)
+    guard let object = createObject(host, pages: 1),
+      let name = client.process.pointee.initialMap
+    else { return XCTFail("fixture creation refused") }
+    XCTAssertTrue(host.memory.pointee.reserveRange(base: base, size: Host.pageSize, in: name))
+
+    let placed: UInt64?? = KernelMemorySpace<HostLock>.mapObject(
+      UnsafePointer(host.memory), object: object, offset: 0, size: Host.pageSize,
+      protection: Client.readWrite, rights: TarwinRights.read | TarwinRights.write,
+      hugePages: true, at: base, in: name, machine: host.machine())
+    XCTAssertEqual((placed ?? nil), base)
+
+    guard case .mapping(let query)? =
+      host.memory.pointee.queryRange(at: base + 13, in: name) ?? nil
+    else { return XCTFail("the huge-page mapping was not queryable") }
+    XCTAssertEqual(
+      query.options,
+      UInt32(MemoryCallConstants.mapFixed | MemoryCallConstants.mapHugePages))
+    XCTAssertEqual(host.fault(client.process, base, .write), .resume)
+  }
+
   func testValidationRefusals() {
     let host = Host()
     var client = Client(host)

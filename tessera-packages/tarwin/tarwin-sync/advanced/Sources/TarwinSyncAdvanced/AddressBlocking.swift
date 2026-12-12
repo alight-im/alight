@@ -82,6 +82,40 @@ public enum BlockingScopedAddressRequeueResult<R: ~Copyable>: ~Copyable {
   case invalid
 }
 
+/// Result of a scoped physical-address wait observation section. `.woken`
+/// means the exact address wake edge won, all exact-ticket resolution was
+/// complete and the body ran once. Every other case preserves the blocking
+/// wait's admission, timeout, cancellation or machine evidence and means no
+/// body ran. A throwing body escapes without compensating queue mutation:
+/// the wake was already exactly once and synthetic requeueing would reorder
+/// unrelated FIFO demand.
+public enum BlockingScopedAddressWaitResult<R: ~Copyable>: ~Copyable {
+  case woken(R)
+  case timeout
+  case cancelled
+  case badState
+  case fault
+  case invalid
+}
+
+/// Result of a scoped synchronous-object wait observation section.
+/// `.signaled` means the exact object signal edge won, all exact-ticket
+/// resolution was complete and the body ran once with the frozen publication
+/// word returned beside its value. Every other case preserves the blocking
+/// object wait's exact evidence and means no body ran; in particular
+/// `.missingWakeEvidence` remains corruption evidence rather than permission
+/// to consume a later racy sample. A throwing body escapes without synthetic
+/// republication because the satisfying publication was already exactly once.
+public enum BlockingScopedObjectWaitResult<R: ~Copyable>: ~Copyable {
+  case signaled(R, signals: UInt32)
+  case timeout
+  case cancelled
+  case badState
+  case fault
+  case invalid
+  case missingWakeEvidence
+}
+
 /// Completion of a blocking private sleep admission.
 public enum BlockingSleepEnd: Equatable, Sendable {
   /// The timer removed the exact sleeper. This is the ordinary completion of
@@ -338,6 +372,168 @@ extension AddressQueue {
         return .signaled(signals)
       }
       return outcome == .timeout ? .timeout : .cancelled
+    }
+  }
+
+  /// Complete one physical-address wait and run `body` once only when its
+  /// exact wake edge wins. Admission uses the same atomic pinned-word sample
+  /// as `waitBlocking`; timeout, cancellation, mismatched or occupied fixed
+  /// storage, load faults and invalid input run no body. The body runs after
+  /// the primitive and scheduler race is fully resolved, never while a bucket
+  /// gate is held. A throwing body escapes without synthetic requeueing: the
+  /// wake grant was consumed exactly once and manufacturing another waiter
+  /// would reorder independent demand.
+  @_semantics("tarwin.context.any")
+  public borrowing func withWaitBlocking<M: AddressBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    slot: Int,
+    key: WaitAddress,
+    width: UInt32,
+    expected: UInt64,
+    deadline: UInt64 = .max,
+    owner: UInt64 = 0,
+    machine: inout M,
+    load: () -> UInt64?,
+    now: () -> UInt64,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedAddressWaitResult<R> {
+    switch waitBlocking(
+      pause: pause, slot: slot, key: key, width: width, expected: expected,
+      deadline: deadline, owner: owner, machine: &machine, load: load, now: now)
+    {
+    case .woken:
+      return .woken(try body())
+    case .timeout:
+      return .timeout
+    case .cancelled:
+      return .cancelled
+    case .badState:
+      return .badState
+    case .fault:
+      return .fault
+    case .invalid:
+      return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withWaitBlocking`. Primitive admission and
+  /// timeout or cancellation resolution keep their exact mask/restore
+  /// pairing; the scheduler park and the caller body are never
+  /// architecture-masked.
+  @_semantics("tarwin.context.any")
+  public borrowing func withWaitBlockingInterrupts<M: AddressBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    slot: Int,
+    key: WaitAddress,
+    width: UInt32,
+    expected: UInt64,
+    deadline: UInt64 = .max,
+    owner: UInt64 = 0,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    load: () -> UInt64?,
+    now: () -> UInt64,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedAddressWaitResult<R> {
+    switch waitBlockingInterrupts(
+      pause: pause, slot: slot, key: key, width: width, expected: expected,
+      deadline: deadline, owner: owner, machine: &machine,
+      mask: mask, restore: restore, load: load, now: now)
+    {
+    case .woken:
+      return .woken(try body())
+    case .timeout:
+      return .timeout
+    case .cancelled:
+      return .cancelled
+    case .badState:
+      return .badState
+    case .fault:
+      return .fault
+    case .invalid:
+      return .invalid
+    }
+  }
+
+  /// Complete one synchronous-object wait and run `body` once with the frozen
+  /// publication word only when its exact signal edge wins. The body runs
+  /// after ticket resolution, so it cannot erase or resample the satisfying
+  /// object state. Timeout, cancellation, admission failure, invalid input
+  /// and missing frozen evidence run no body. A throwing body escapes without
+  /// compensating republication: the signal publication already satisfied
+  /// this wait exactly once, and republishing its word would duplicate the
+  /// edge for unrelated waiters.
+  @_semantics("tarwin.context.any")
+  public borrowing func withObjectWaitBlocking<M: AddressBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    slot: Int,
+    key: WaitAddress,
+    objectMask: UInt32,
+    deadline: UInt64 = .max,
+    machine: inout M,
+    load: () -> UInt64?,
+    now: () -> UInt64,
+    _ body: (UInt32) throws -> R
+  ) rethrows -> BlockingScopedObjectWaitResult<R> {
+    switch objectWaitBlocking(
+      pause: pause, slot: slot, key: key, objectMask: objectMask,
+      deadline: deadline, machine: &machine, load: load, now: now)
+    {
+    case .signaled(let signals):
+      return .signaled(try body(signals), signals: signals)
+    case .timeout:
+      return .timeout
+    case .cancelled:
+      return .cancelled
+    case .badState:
+      return .badState
+    case .fault:
+      return .fault
+    case .invalid:
+      return .invalid
+    case .missingWakeEvidence:
+      return .missingWakeEvidence
+    }
+  }
+
+  /// Interrupt-safe form of `withObjectWaitBlocking`. Admission, frozen-word
+  /// publication resolution and timeout or cancellation retraction remain in
+  /// the primitive's masked edges; the scheduler park and the caller body are
+  /// never architecture-masked.
+  @_semantics("tarwin.context.any")
+  public borrowing func withObjectWaitBlockingInterrupts<M: AddressBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    slot: Int,
+    key: WaitAddress,
+    objectMask: UInt32,
+    deadline: UInt64 = .max,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    load: () -> UInt64?,
+    now: () -> UInt64,
+    _ body: (UInt32) throws -> R
+  ) rethrows -> BlockingScopedObjectWaitResult<R> {
+    switch objectWaitBlockingInterrupts(
+      pause: pause, slot: slot, key: key, objectMask: objectMask,
+      deadline: deadline, machine: &machine,
+      mask: mask, restore: restore, load: load, now: now)
+    {
+    case .signaled(let signals):
+      return .signaled(try body(signals), signals: signals)
+    case .timeout:
+      return .timeout
+    case .cancelled:
+      return .cancelled
+    case .badState:
+      return .badState
+    case .fault:
+      return .fault
+    case .invalid:
+      return .invalid
+    case .missingWakeEvidence:
+      return .missingWakeEvidence
     }
   }
 

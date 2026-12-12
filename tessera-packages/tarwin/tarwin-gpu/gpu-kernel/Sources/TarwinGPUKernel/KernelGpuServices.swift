@@ -12,10 +12,13 @@ import TarwinObject
 /// `releaseDeviceMemory`, rather than requiring every kernel image to restate
 /// their atomic status and termination rules beside the device-memory space.
 ///
-/// The publisher is deliberately still machine-supplied: lifecycle owns the
-/// aggregation of memory, backing, registration and other external terms.
-/// This boundary guarantees only that the GPU owner always enters that edge
-/// through the one ledger which knows the complete GPU term.
+/// The publisher is deliberately still machine-supplied because lifecycle's
+/// atomic preflight belongs to the kernel image. ``KernelGpuExternalFootprints``
+/// is the fixed owner-term aggregation edge a composition can place between
+/// this ledger and that image-owned lifecycle sink. This boundary guarantees
+/// that the GPU owner always enters its publisher through the one ledger
+/// which knows the complete GPU term, and that process termination reaches
+/// both the ledger and the publisher's aggregation state.
 public protocol GpuDeviceMemoryServiceMachine: DeviceMemoryCallMachine {
   associatedtype GpuDeviceMemoryPublisher: GpuFootprintPublisher
 
@@ -61,6 +64,7 @@ extension GpuDeviceMemoryServiceMachine {
   @_semantics("tarwin.context.any")
   public func gpuDeviceMemoryProcessTerminated(_ client: UnsafePointer<ObjectHeader>) {
     unsafe gpuDeviceMemoryFootprints.pointee.terminated(client)
+    gpuDeviceMemoryPublisher.gpuFootprintPublicationTerminated(client)
   }
 }
 
