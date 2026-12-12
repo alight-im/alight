@@ -232,13 +232,24 @@ private func maxD(_ len1: Int, _ len2: Int) -> Int {
   (len1 + len2 + 1) / 2 + 1
 }
 
+/// Total inner k-line steps one diff may explore before it falls back to a
+/// coarse delete/insert for the unexplained span. The Myers search costs
+/// about D² steps for edit distance D, which is quadratic in the input for
+/// dissimilar files: a moved or generated file of some thousand lines
+/// aligned against unrelated content otherwise wedges a sync for minutes.
+/// The fallback diff is still a valid transformation — coarser, so a merge
+/// may report a conflict a minimal diff would have resolved — but the cost
+/// stays bounded no matter the input.
+private let diffWorkBudget = 2_000_000
+
 /// Finds the middle snake of an optimal D-path by running the basic
-/// algorithm in both directions until the paths overlap.
+/// algorithm in both directions until the paths overlap. Returns nil when
+/// the diff's work budget is spent.
 private func findMiddleSnake(
   old: [Int], oldRange: IndexRange,
   new: [Int], newRange: IndexRange,
-  vf: inout VArray, vb: inout VArray
-) -> (Int, Snake) {
+  vf: inout VArray, vb: inout VArray, budget: inout Int
+) -> (Int, Snake)? {
   let n = oldRange.length
   let m = newRange.length
 
@@ -255,6 +266,9 @@ private func findMiddleSnake(
   let dMax = maxD(n, m)
 
   for d in 0..<dMax {
+    // Both sweeps together step through about `2 * (d + 1)` k-lines.
+    budget -= 2 * (d + 1)
+    if budget <= 0 { return nil }
     // Forward path
     var k = d
     while k >= -d {
@@ -324,13 +338,14 @@ private func findMiddleSnake(
     }
   }
 
-  preconditionFailure("unable to find a middle snake")
+  return nil
 }
 
 private func conquer(
   old: [Int], oldRange: IndexRange,
   new: [Int], newRange: IndexRange,
   vf: inout VArray, vb: inout VArray,
+  budget: inout Int,
   solution: inout [DiffOp]
 ) {
   var oldSpan = oldRange
@@ -360,16 +375,24 @@ private func conquer(
     solution.append(.delete(oldSpan))
   } else {
     // Divide & conquer.
-    let (_, snake) = findMiddleSnake(
-      old: old, oldRange: oldSpan, new: new, newRange: newSpan, vf: &vf, vb: &vb)
+    if let (_, snake) = findMiddleSnake(
+      old: old, oldRange: oldSpan, new: new, newRange: newSpan, vf: &vf, vb: &vb,
+      budget: &budget)
+    {
+      let (oldA, oldB) = oldSpan.split(at: snake.xStart)
+      let (newA, newB) = newSpan.split(at: snake.yStart)
 
-    let (oldA, oldB) = oldSpan.split(at: snake.xStart)
-    let (newA, newB) = newSpan.split(at: snake.yStart)
-
-    conquer(old: old, oldRange: oldA, new: new, newRange: newA,
-            vf: &vf, vb: &vb, solution: &solution)
-    conquer(old: old, oldRange: oldB, new: new, newRange: newB,
-            vf: &vf, vb: &vb, solution: &solution)
+      conquer(old: old, oldRange: oldA, new: new, newRange: newA,
+              vf: &vf, vb: &vb, budget: &budget, solution: &solution)
+      conquer(old: old, oldRange: oldB, new: new, newRange: newB,
+              vf: &vf, vb: &vb, budget: &budget, solution: &solution)
+    } else {
+      // Budget spent: the unexplained span becomes one coarse edit. The
+      // diff stays a valid transformation of the old lines into the new,
+      // only less than minimal.
+      solution.append(.delete(oldSpan))
+      solution.append(.insert(newSpan))
+    }
   }
 
   if commonSuffix > 0 {
@@ -382,10 +405,11 @@ private func myersDiff(old: [Int], new: [Int]) -> [DiffOp] {
   let d = maxD(old.count, new.count)
   var vf = VArray(maxD: d)
   var vb = VArray(maxD: d)
+  var budget = diffWorkBudget
   conquer(
     old: old, oldRange: IndexRange(offset: 0, length: old.count),
     new: new, newRange: IndexRange(offset: 0, length: new.count),
-    vf: &vf, vb: &vb, solution: &solution)
+    vf: &vf, vb: &vb, budget: &budget, solution: &solution)
   return solution
 }
 

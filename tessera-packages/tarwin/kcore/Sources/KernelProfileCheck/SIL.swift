@@ -90,6 +90,12 @@ struct SILValue: Equatable {
   /// provenance: it never makes unknown memory provenance-bearing, but exact
   /// pack projections use it to name the one child slot the index denotes.
   var integerValue: Int? = nil
+  /// The exact enum case when this value is an `enum` construction or a
+  /// whole-enum memory reconstruction. Payload values deliberately do not
+  /// inherit it. Selection instructions use it to discard edges the case
+  /// cannot take; merging two different cases erases it rather than choosing
+  /// one control-flow alternative.
+  var enumCase: String? = nil
   /// Positions of entry-block parameters this value may representationally
   /// be. Control-flow merging forms a bounded union because either supplied
   /// parameter may be the value on the edge actually taken. Unlike
@@ -116,6 +122,7 @@ struct SILValue: Equatable {
       && left.indirectOrigin == right.indirectOrigin
       && left.possibleOrigins == right.possibleOrigins
       && left.integerValue == right.integerValue
+      && left.enumCase == right.enumCase
       && left.parameterPositions == right.parameterPositions
   }
 }
@@ -143,6 +150,7 @@ func mergedSILValue(_ left: SILValue, _ right: SILValue) -> SILValue {
     merged.isDeclaredNonEscapingParameter = false
     merged.indirectOrigin = nil
     merged.integerValue = left.integerValue == right.integerValue ? left.integerValue : nil
+    merged.enumCase = left.enumCase == right.enumCase ? left.enumCase : nil
     merged.parameterPositions = left.parameterPositions.union(right.parameterPositions)
     return merged
   }
@@ -181,6 +189,7 @@ func mergedSILValue(_ left: SILValue, _ right: SILValue) -> SILValue {
   merged.isDeclaredNonEscapingParameter = false
   merged.indirectOrigin = nil
   merged.integerValue = left.integerValue == right.integerValue ? left.integerValue : nil
+  merged.enumCase = left.enumCase == right.enumCase ? left.enumCase : nil
   merged.parameterPositions = left.parameterPositions.union(right.parameterPositions)
   merged.provenanceID = -1
   return merged
@@ -346,6 +355,14 @@ struct SILMemoryLocation: Equatable, Hashable {
       && projection.count <= other.projection.count
       && other.projection.starts(with: projection)
   }
+}
+
+/// One compile-time literal that can discriminate a selection instruction.
+/// Enum-case identity and integer identity are separate because SIL uses the
+/// same selection surface for enum tags and scalar tag-like values.
+enum SILSelectionLiteral: Equatable {
+  case integer(Int)
+  case enumCase(String)
 }
 
 /// One value that may feed a basic-block parameter. Most operands are SSA
@@ -1442,6 +1459,145 @@ struct SILParser {
       return value
     }
 
+    /// Whether the byte at `position` begins `word` inside this instruction.
+    func spells(_ word: StaticString, at position: Int) -> Bool {
+      word.withUTF8Buffer { buffer in
+        guard position + buffer.count <= text.bytes.endIndex else { return false }
+        for offset in 0..<buffer.count where text.bytes[position + offset] != buffer[offset] {
+          return false
+        }
+        return true
+      }
+    }
+
+    /// One SSA identifier at exactly `position`, not merely the next percent
+    /// token somewhere later in the instruction.
+    func percentID(at position: Int) -> (id: Int, end: Int)? {
+      guard position < text.bytes.endIndex, text.bytes[position] == 0x25 else { return nil }
+      var cursor = position + 1
+      var value = 0
+      var any = false
+      while cursor < text.bytes.endIndex,
+        text.bytes[cursor] >= 0x30, text.bytes[cursor] <= 0x39
+      {
+        let (multiplied, multiplicationOverflow) = value.multipliedReportingOverflow(by: 10)
+        let (added, additionOverflow) = multiplied.addingReportingOverflow(
+          Int(text.bytes[cursor] - 0x30))
+        guard !multiplicationOverflow, !additionOverflow else { return nil }
+        value = added
+        any = true
+        cursor += 1
+      }
+      return any ? (value, cursor) : nil
+    }
+
+    /// The `#Type.case` key of an enum construction or tag injection. The
+    /// `!enumelt` suffix is implementation spelling rather than part of the
+    /// identity used to correlate selection alternatives.
+    func enumCaseKey() -> String? {
+      guard let hash = text.find("#", from: opcodeEnd), hash < commentStart else { return nil }
+      let start = hash + 1
+      var end = start
+      while end < commentStart,
+        isIdentifierByte(text.bytes[end]) || text.bytes[end] == 0x2E
+      {
+        end += 1
+      }
+      guard end > start, end < commentStart, text.bytes[end] == 0x21 else { return nil }
+      return text.string(start..<end)
+    }
+
+    /// The case and default alternatives of a selection instruction, with the
+    /// SSA value each one selects. Enum keys and integer case literals are
+    /// distinct evidence even where their spellings never overlap in correct
+    /// SIL; keeping both lets exact Boolean/select-value input use the same
+    /// proof path as a compiler-emitted enum selection.
+    func selectionAlternatives() -> [(match: SILSelectionLiteral?, value: Int)] {
+      var result: [(match: SILSelectionLiteral?, value: Int)] = []
+      var cursor = opcodeEnd
+      while cursor < commentStart {
+        if spells("case", at: cursor), cursor + 4 < commentStart,
+          text.bytes[cursor + 4] == 0x20
+        {
+          cursor += 4
+          while cursor < commentStart, text.bytes[cursor] == 0x20 { cursor += 1 }
+          var match: SILSelectionLiteral?
+          if cursor < commentStart, text.bytes[cursor] == 0x23 {
+            let start = cursor + 1
+            var end = start
+            while end < commentStart,
+              isIdentifierByte(text.bytes[end]) || text.bytes[end] == 0x2E
+            {
+              end += 1
+            }
+            if end > start, end < commentStart, text.bytes[end] == 0x21 {
+              match = .enumCase(text.string(start..<end))
+            }
+            cursor = end
+          } else {
+            var end = cursor
+            while end < commentStart, text.bytes[end] != 0x3A { end += 1 }
+            var literalStart = cursor
+            var literalEnd = end
+            while literalStart < literalEnd, text.bytes[literalStart] == 0x20 { literalStart += 1 }
+            while literalEnd > literalStart, text.bytes[literalEnd - 1] == 0x20 { literalEnd -= 1 }
+            if let integer = integerLiteral(in: literalStart..<literalEnd) {
+              match = .integer(integer)
+            }
+            cursor = end
+          }
+          while cursor < commentStart, text.bytes[cursor] != 0x3A { cursor += 1 }
+          guard cursor < commentStart else { break }
+          cursor += 1
+          while cursor < commentStart, text.bytes[cursor] == 0x20 { cursor += 1 }
+          if let operand = percentID(at: cursor), let match {
+            result.append((match: match, value: operand.id))
+            cursor = operand.end
+          }
+        } else if spells("default", at: cursor), cursor + 7 < commentStart,
+          text.bytes[cursor + 7] == 0x20
+        {
+          cursor += 7
+          while cursor < commentStart, text.bytes[cursor] == 0x20 { cursor += 1 }
+          if let operand = percentID(at: cursor) {
+            result.append((match: nil, value: operand.id))
+            cursor = operand.end
+          }
+        } else {
+          cursor += 1
+        }
+      }
+      return result
+    }
+
+    /// The alternative a selection must take when the scrutinee's compile-time
+    /// enum case or integer value is exact. A covered exact case selects its
+    /// case operand; otherwise a present default is the only edge. Unknown or
+    /// malformed selection evidence returns nil and the caller keeps the
+    /// conservative union of every alternative.
+    func exactSelectionAlternative(
+      scrutinee: SILValue?,
+      alternatives: [(match: SILSelectionLiteral?, value: Int)]
+    ) -> Int? {
+      guard let scrutinee, !alternatives.isEmpty,
+        scrutinee.integerValue != nil || scrutinee.enumCase != nil
+      else { return nil }
+      var defaultValue: Int?
+      for alternative in alternatives {
+        guard let match = alternative.match else {
+          defaultValue = alternative.value
+          continue
+        }
+        switch match {
+        case .integer(let integer):
+          if scrutinee.integerValue == integer { return alternative.value }
+        case .enumCase(let key):
+          if scrutinee.enumCase == key { return alternative.value }
+        }
+      }
+      return defaultValue
+    }
+
     /// Whether the pointee type spelled by a `load` is itself a noescape
     /// function type. The attribute may occur inside a tuple or struct pointee
     /// type without making the aggregate a function value, so this deliberately
@@ -2379,15 +2535,35 @@ struct SILParser {
       // operand is an alternative the instruction may select. Unlike the
       // instructions above, the first ` : $` is the scrutinee's type rather
       // than the end of the operand list, so scan to the debug location (or
-      // trailing comment) instead. Exactly as at a branch phi, the result is
-      // the bounded union of the alternatives because any selected arm may
-      // execute. An alternative whose provenance is opaque contributes that
-      // unknown alternative to the merge; it is not dropped merely because
-      // another alternative is exact.
+      // trailing comment) instead. An exact enum construction or integer
+      // literal proves the one arm the select can take. When the scrutinee is
+      // unknown, exactly as at a branch phi, the result is the bounded union
+      // of the alternatives because any selected arm may execute. An
+      // alternative whose provenance is opaque contributes that unknown
+      // alternative to the merge; it is not dropped merely because another
+      // alternative is exact.
       let operandEnd = text.find(", loc", from: opcodeEnd) ?? commentStart
       let ids = SILParser.valueIDs(in: text, from: opcodeEnd, to: operandEnd)
+      var scrutinee: SILValue?
+      if let scrutineeID = ids.first {
+        if opcode == "select_enum_addr", let base = memoryBase(of: scrutineeID) {
+          scrutinee = storedValue(at: base)
+        } else {
+          scrutinee = values[scrutineeID]
+        }
+      }
+      let alternatives = selectionAlternatives()
+      let selectedAlternativeIDs: [Int]
+      if alternatives.count == ids.dropFirst().count,
+        let exactID = exactSelectionAlternative(
+          scrutinee: scrutinee, alternatives: alternatives)
+      {
+        selectedAlternativeIDs = [exactID]
+      } else {
+        selectedAlternativeIDs = Array(ids.dropFirst())
+      }
       var selected: SILValue?
-      for id in ids.dropFirst() {
+      for id in selectedAlternativeIDs {
         let alternative = values[id] ?? SILValue(origin: .unknown, noEscape: false)
         selected = selected.map { mergedSILValue($0, alternative) } ?? alternative
       }
@@ -2404,9 +2580,12 @@ struct SILParser {
       // nevertheless the same local slot — commonly two access spellings of
       // one allocation — the result remains exact. Distinct or unknown
       // alternatives simply carry no memory fact and later uses fail closed.
+      // Exact selection first reduces the address alternatives to the one arm
+      // the scrutinee proves, so two arms may use distinct storage without
+      // laundering the selected one into an unknown address.
       var selectedMemory: SILMemoryLocation?
-      var exactMemory = !ids.dropFirst().isEmpty
-      for id in ids.dropFirst() {
+      var exactMemory = !selectedAlternativeIDs.isEmpty
+      for id in selectedAlternativeIDs {
         guard let base = memoryBase(of: id) else {
           exactMemory = false
           break
@@ -2536,6 +2715,7 @@ struct SILParser {
         function.events.append(.sleepingFlags(position: position))
       }
       var value = SILValue(origin: .unknown, noEscape: false)
+      value.enumCase = enumCaseKey()
       if opcode == "enum",
         let payloadID = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart).first
       {
@@ -2560,6 +2740,7 @@ struct SILParser {
           let base = memoryBase(of: id)
         {
           var injected = SILValue(origin: .unknown, noEscape: false)
+          injected.enumCase = enumCaseKey()
           if case .some(.value(let payload)) = memoryContents[base.projected(0)] {
             injected.elements = [payload]
           } else {

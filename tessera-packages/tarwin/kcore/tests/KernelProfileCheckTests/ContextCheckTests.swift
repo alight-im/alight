@@ -2211,9 +2211,8 @@ private func recursionDiagnostics(in sil: String, module: String) -> [String] {
     } // end sil function '$s1S6secondyyF'
 
     // caller(), loc "s.swift":13:6, scope 5
-    sil hidden [ossa] @$s1S6calleryyF : $@convention(thin) () -> () {
-    bb0:
-      %0 = integer_literal $Builtin.Int1, 0, loc "s.swift":14:7, scope 5
+    sil hidden [ossa] @$s1S6calleryyF : $@convention(thin) (Builtin.Int1) -> () {
+    bb0(%0 : $Builtin.Int1):
       %1 = function_ref @$s1S5firstyyF : $@convention(thin) () -> (), loc "s.swift":15:14, scope 5
       %2 = thin_to_thick_function %1 to $@noescape @callee_guaranteed () -> (), loc "s.swift":15:14, scope 5
       %3 = function_ref @$s1S6secondyyF : $@convention(thin) () -> (), loc "s.swift":16:14, scope 5
@@ -2229,6 +2228,115 @@ private func recursionDiagnostics(in sil: String, module: String) -> [String] {
     check(sil) == [
       "s.swift:10:3: error: TARWIN-K0001: 'second()' runs in @AnyContext but calls 'sleeps()', which is @Sleepable"
     ])
+}
+
+/// A scalar selection whose tag is a compile-time literal has exactly one
+/// reachable alternative. The unchosen sleeping closure is still present in
+/// the module, but it is not provenance of the selected function value and
+/// must not be checked as though the select were a control-flow merge.
+@Test func exactIntegerSelectChoosesOnlyTheProvenAlternative() {
+  let sil = closureMemoryModule(file: "si.swift", callerBody: """
+    %0 = integer_literal $Builtin.Int1, 0, loc "si.swift":12:7, scope 4
+    %1 = function_ref @$s1M11goodClosureyyF : $@convention(thin) () -> (), loc "si.swift":12:24, scope 4
+    %2 = thin_to_thick_function %1 to $@noescape @callee_guaranteed () -> (), loc "si.swift":12:24, scope 4
+    %3 = function_ref @$s1M6secondyyF : $@convention(thin) () -> (), loc "si.swift":13:24, scope 4
+    %4 = thin_to_thick_function %3 to $@noescape @callee_guaranteed () -> (), loc "si.swift":13:24, scope 4
+    %5 = select_enum %0 : $Builtin.Int1, case 0: %2, case 1: %4 : $@noescape @callee_guaranteed () -> (), loc "si.swift":14:14, scope 4
+    %6 = function_ref @$s1M3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "si.swift":15:3, scope 4
+    %7 = apply %6(%5) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "si.swift":15:3, scope 4
+  """, extraDeclarations: """
+  // goodClosure(), loc "si.swift":22:6, scope 8
+  sil [_semantics "tarwin.context.any"] [ossa] @$s1M11goodClosureyyF : $@convention(thin) () -> () {
+  bb0:
+    %0 = tuple (), loc "si.swift":23:1, scope 8
+    return %0, loc "si.swift":23:1, scope 8
+  } // end sil function '$s1M11goodClosureyyF'
+  """, secondIsAnyContext: false)
+  #expect(check(sil).isEmpty)
+}
+
+/// Exact scalar selection is layout evidence as well as value provenance:
+/// when `select_value` proves the same zero index on a store and load, the
+/// exact indexed slot keeps the good closure even though a different index in
+/// the same allocation contains the sleeping one.
+@Test func exactScalarSelectPreservesTheSelectedIndex() {
+  let sil = closureMemoryModule(file: "sx.swift", callerBody: """
+    %0 = alloc_stack $@noescape @callee_guaranteed () -> (), loc "sx.swift":12:7, scope 4
+    %1 = integer_literal $Builtin.Int64, 0, loc "sx.swift":12:9, scope 4
+    %2 = integer_literal $Builtin.Int64, 0, loc "sx.swift":12:14, scope 4
+    %3 = integer_literal $Builtin.Int64, 1, loc "sx.swift":12:19, scope 4
+    %4 = select_value %1 : $Builtin.Int64, case 0: %2, default %3 : $Builtin.Int64, loc "sx.swift":12:24, scope 4
+    %5 = index_addr %0 : $*@noescape @callee_guaranteed () -> (), %4 : $Builtin.Int64, loc "sx.swift":12:7, scope 4
+    %6 = function_ref @$s1M6secondyyF : $@convention(thin) () -> (), loc "sx.swift":13:24, scope 4
+    %7 = thin_to_thick_function %6 to $@noescape @callee_guaranteed () -> (), loc "sx.swift":13:24, scope 4
+    %8 = integer_literal $Builtin.Int64, 1, loc "sx.swift":13:9, scope 4
+    %9 = index_addr %0 : $*@noescape @callee_guaranteed () -> (), %8 : $Builtin.Int64, loc "sx.swift":13:7, scope 4
+    store %7 to %9 : $*@noescape @callee_guaranteed () -> (), loc "sx.swift":13:7, scope 4
+    %10 = function_ref @$s1M11goodClosureyyF : $@convention(thin) () -> (), loc "sx.swift":14:24, scope 4
+    %11 = thin_to_thick_function %10 to $@noescape @callee_guaranteed () -> (), loc "sx.swift":14:24, scope 4
+    store %11 to %5 : $*@noescape @callee_guaranteed () -> (), loc "sx.swift":14:7, scope 4
+    %12 = index_addr %0 : $*@noescape @callee_guaranteed () -> (), %4 : $Builtin.Int64, loc "sx.swift":15:14, scope 4
+    %13 = load %12 : $*@noescape @callee_guaranteed () -> (), loc "sx.swift":15:14, scope 4
+    %14 = function_ref @$s1M3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "sx.swift":15:3, scope 4
+    %15 = apply %14(%13) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "sx.swift":15:3, scope 4
+    dealloc_stack %0 : $*@noescape @callee_guaranteed () -> (), loc "sx.swift":16:1, scope 4
+  """, extraDeclarations: """
+  // goodClosure(), loc "sx.swift":22:6, scope 8
+  sil [_semantics "tarwin.context.any"] [ossa] @$s1M11goodClosureyyF : $@convention(thin) () -> () {
+  bb0:
+    %0 = tuple (), loc "sx.swift":23:1, scope 8
+    return %0, loc "sx.swift":23:1, scope 8
+  } // end sil function '$s1M11goodClosureyyF'
+  """, secondIsAnyContext: false)
+  #expect(check(sil).isEmpty)
+}
+
+/// Enum selection uses case identity rather than positional integer evidence.
+/// An exact `enum` construction proves which case arm the select takes even
+/// when both arms are function values with otherwise identical shapes.
+@Test func exactEnumCaseSelectChoosesOnlyTheProvenAlternative() {
+  let sil = closureMemoryModule(file: "se.swift", callerBody: """
+    %0 = enum $E, #E.first!enumelt, loc "se.swift":12:7, scope 4
+    %1 = function_ref @$s1M11goodClosureyyF : $@convention(thin) () -> (), loc "se.swift":12:24, scope 4
+    %2 = thin_to_thick_function %1 to $@noescape @callee_guaranteed () -> (), loc "se.swift":12:24, scope 4
+    %3 = function_ref @$s1M6secondyyF : $@convention(thin) () -> (), loc "se.swift":13:24, scope 4
+    %4 = thin_to_thick_function %3 to $@noescape @callee_guaranteed () -> (), loc "se.swift":13:24, scope 4
+    %5 = select_enum %0, case #E.first!enumelt: %2, case #E.second!enumelt: %4 : $@noescape @callee_guaranteed () -> (), loc "se.swift":14:14, scope 4
+    %6 = function_ref @$s1M3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "se.swift":15:3, scope 4
+    %7 = apply %6(%5) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "se.swift":15:3, scope 4
+  """, extraDeclarations: """
+  // goodClosure(), loc "se.swift":22:6, scope 8
+  sil [_semantics "tarwin.context.any"] [ossa] @$s1M11goodClosureyyF : $@convention(thin) () -> () {
+  bb0:
+    %0 = tuple (), loc "se.swift":23:1, scope 8
+    return %0, loc "se.swift":23:1, scope 8
+  } // end sil function '$s1M11goodClosureyyF'
+  """, secondIsAnyContext: false)
+  #expect(check(sil).isEmpty)
+}
+
+/// When a statically exact enum case is not one of the explicit selection
+/// cases, the default arm is the only possible result. The explicit arm is
+/// unreachable rather than another alternative in a conservative merge.
+@Test func exactEnumCaseSelectUsesOnlyDefaultWhenTheCaseIsNotCovered() {
+  let sil = closureMemoryModule(file: "sd.swift", callerBody: """
+    %0 = enum $E, #E.second!enumelt, loc "sd.swift":12:7, scope 4
+    %1 = function_ref @$s1M6secondyyF : $@convention(thin) () -> (), loc "sd.swift":12:24, scope 4
+    %2 = thin_to_thick_function %1 to $@noescape @callee_guaranteed () -> (), loc "sd.swift":12:24, scope 4
+    %3 = function_ref @$s1M11goodClosureyyF : $@convention(thin) () -> (), loc "sd.swift":13:24, scope 4
+    %4 = thin_to_thick_function %3 to $@noescape @callee_guaranteed () -> (), loc "sd.swift":13:24, scope 4
+    %5 = select_enum %0, case #E.first!enumelt: %2, default %4 : $@noescape @callee_guaranteed () -> (), loc "sd.swift":14:14, scope 4
+    %6 = function_ref @$s1M3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "sd.swift":15:3, scope 4
+    %7 = apply %6(%5) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "sd.swift":15:3, scope 4
+  """, extraDeclarations: """
+  // goodClosure(), loc "sd.swift":22:6, scope 8
+  sil [_semantics "tarwin.context.any"] [ossa] @$s1M11goodClosureyyF : $@convention(thin) () -> () {
+  bb0:
+    %0 = tuple (), loc "sd.swift":23:1, scope 8
+    return %0, loc "sd.swift":23:1, scope 8
+  } // end sil function '$s1M11goodClosureyyF'
+  """, secondIsAnyContext: false)
+  #expect(check(sil).isEmpty)
 }
 
 /// An aggregate parameter is part of the same handoff contract as a bare
@@ -3290,10 +3398,12 @@ private func recursionDiagnostics(in sil: String, module: String) -> [String] {
 /// `secondIsAnyContext: false`, leaving `second` sleepable but otherwise
 /// unannotated.
 private func closureMemoryModule(
-  file: String, callerBody: String, extraDeclarations: String = "",
-  secondIsAnyContext: Bool = true
+  file: String, callerBody: String, callerScalarType: String? = nil,
+  extraDeclarations: String = "", secondIsAnyContext: Bool = true
 ) -> String {
   let secondAttributes = secondIsAnyContext ? "[_semantics \"tarwin.context.any\"] " : ""
+  let callerSignature = callerScalarType.map { "(\($0)) -> ()" } ?? "() -> ()"
+  let callerEntry = callerScalarType.map { "bb0(%20 : $\($0)):" } ?? "bb0:"
   return """
   sil_stage raw
 
@@ -3323,8 +3433,8 @@ private func closureMemoryModule(
 
   \(extraDeclarations)
   // caller(), loc "\(file)":11:6, scope 4
-  sil hidden [ossa] @$s1M6calleryyF : $@convention(thin) () -> () {
-  bb0:
+  sil hidden [ossa] @$s1M6calleryyF : $@convention(thin) \(callerSignature) {
+  \(callerEntry)
   \(callerBody)
     %90 = tuple (), loc "\(file)":20:1, scope 4
     return %90, loc "\(file)":20:1, scope 4
@@ -3925,14 +4035,12 @@ private func closureMemoryModule(
     %3 = thin_to_thick_function %2 to $@noescape @callee_guaranteed () -> (), loc "dp.swift":12:24, scope 4
     %8 = alloc_stack $@noescape @callee_guaranteed () -> (), loc "dp.swift":12:8, scope 4
     store %3 to %8 : $*@noescape @callee_guaranteed () -> (), loc "dp.swift":12:8, scope 4
-    %20 = integer_literal $Builtin.Word, 0, loc "dp.swift":12:30, scope 4
     %21 = integer_literal $Builtin.Word, 1, loc "dp.swift":12:34, scope 4
     %22 = select_value %20 : $Builtin.Word, case 0: %20, default %21 : $Builtin.Word, loc "dp.swift":12:38, scope 4
     %30 = dynamic_pack_index %22 of $Pack{@noescape @callee_guaranteed () -> ()}, loc "dp.swift":12:40, scope 4
     pack_element_set %8 : $*@noescape @callee_guaranteed () -> () into %30 of %0 : $*Pack{@noescape @callee_guaranteed () -> ()}, loc "dp.swift":12:7, scope 4
-    %23 = integer_literal $Builtin.Word, 0, loc "dp.swift":13:30, scope 4
     %24 = integer_literal $Builtin.Word, 1, loc "dp.swift":13:34, scope 4
-    %25 = select_value %23 : $Builtin.Word, case 0: %23, default %24 : $Builtin.Word, loc "dp.swift":13:38, scope 4
+    %25 = select_value %20 : $Builtin.Word, case 0: %20, default %24 : $Builtin.Word, loc "dp.swift":13:38, scope 4
     %31 = dynamic_pack_index %25 of $Pack{@noescape @callee_guaranteed () -> ()}, loc "dp.swift":13:40, scope 4
     %4 = pack_element_get %31 of %0 : $*Pack{@noescape @callee_guaranteed () -> ()} as $*@noescape @callee_guaranteed () -> (), loc "dp.swift":13:14, scope 4
     %5 = load %4 : $*@noescape @callee_guaranteed () -> (), loc "dp.swift":13:14, scope 4
@@ -3940,7 +4048,7 @@ private func closureMemoryModule(
     %7 = apply %6(%5) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "dp.swift":14:3, scope 4
     dealloc_stack %8 : $*@noescape @callee_guaranteed () -> (), loc "dp.swift":15:1, scope 4
     dealloc_pack %0 : $*Pack{@noescape @callee_guaranteed () -> ()}, loc "dp.swift":15:1, scope 4
-  """)
+  """, callerScalarType: "Builtin.Word")
   #expect(
     check(sil) == [
       "dp.swift:8:3: error: TARWIN-K0001: 'second()' runs in @AnyContext but calls 'sleeps()', which is @Sleepable",
@@ -3973,6 +4081,42 @@ private func closureMemoryModule(
     check(sil) == [
       "s.swift:8:3: error: TARWIN-K0001: 'second()' runs in @AnyContext but calls 'sleeps()', which is @Sleepable"
     ])
+}
+
+/// An address-valued enum select can still be exact when the enum tag in
+/// memory is exact. Distinct address alternatives do not force the result to
+/// unknown memory once the tag proves that only the good-closure slot can be
+/// selected.
+@Test func exactEnumAddressSelectPreservesOnlyTheSelectedStorage() {
+  let sil = closureMemoryModule(file: "sa.swift", callerBody: """
+    %0 = alloc_stack $@noescape @callee_guaranteed () -> (), loc "sa.swift":12:7, scope 4
+    %1 = alloc_stack $E, loc "sa.swift":12:7, scope 4
+    %10 = alloc_stack $@noescape @callee_guaranteed () -> (), loc "sa.swift":12:8, scope 4
+    %2 = function_ref @$s1M6secondyyF : $@convention(thin) () -> (), loc "sa.swift":12:24, scope 4
+    %3 = thin_to_thick_function %2 to $@noescape @callee_guaranteed () -> (), loc "sa.swift":12:24, scope 4
+    store %3 to %0 : $*@noescape @callee_guaranteed () -> (), loc "sa.swift":12:7, scope 4
+    %11 = function_ref @$s1M11goodClosureyyF : $@convention(thin) () -> (), loc "sa.swift":13:24, scope 4
+    %12 = thin_to_thick_function %11 to $@noescape @callee_guaranteed () -> (), loc "sa.swift":13:24, scope 4
+    store %12 to %10 : $*@noescape @callee_guaranteed () -> (), loc "sa.swift":13:7, scope 4
+    %13 = init_enum_data_addr %1 : $*E, #E.first!enumelt, loc "sa.swift":14:7, scope 4
+    store %12 to %13 : $*@noescape @callee_guaranteed () -> (), loc "sa.swift":14:7, scope 4
+    inject_enum_addr %1 : $*E, #E.first!enumelt, loc "sa.swift":14:7, scope 4
+    %14 = select_enum_addr %1 : $*E, case #E.first!enumelt: %10, default %0 : $*@noescape @callee_guaranteed () -> (), loc "sa.swift":15:14, scope 4
+    %15 = load %14 : $*@noescape @callee_guaranteed () -> (), loc "sa.swift":15:14, scope 4
+    %16 = function_ref @$s1M3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "sa.swift":15:3, scope 4
+    %17 = apply %16(%15) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "sa.swift":15:3, scope 4
+    dealloc_stack %1 : $*E, loc "sa.swift":16:1, scope 4
+    dealloc_stack %10 : $*@noescape @callee_guaranteed () -> (), loc "sa.swift":16:1, scope 4
+    dealloc_stack %0 : $*@noescape @callee_guaranteed () -> (), loc "sa.swift":16:1, scope 4
+  """, extraDeclarations: """
+  // goodClosure(), loc "sa.swift":22:6, scope 8
+  sil [_semantics "tarwin.context.any"] [ossa] @$s1M11goodClosureyyF : $@convention(thin) () -> () {
+  bb0:
+    %0 = tuple (), loc "sa.swift":23:1, scope 8
+    return %0, loc "sa.swift":23:1, scope 8
+  } // end sil function '$s1M11goodClosureyyF'
+  """, secondIsAnyContext: false)
+  #expect(check(sil).isEmpty)
 }
 
 /// The indirect form of a memory-resident `Builtin.Borrow` initializes the
@@ -4009,20 +4153,18 @@ private func closureMemoryModule(
     %0 = alloc_stack $@noescape @callee_guaranteed () -> (), loc "dyn.swift":12:7, scope 4
     %2 = function_ref @$s1M6secondyyF : $@convention(thin) () -> (), loc "dyn.swift":12:24, scope 4
     %3 = thin_to_thick_function %2 to $@noescape @callee_guaranteed () -> (), loc "dyn.swift":12:24, scope 4
-    %20 = integer_literal $Builtin.Int64, 0, loc "dyn.swift":12:30, scope 4
     %21 = integer_literal $Builtin.Int64, 1, loc "dyn.swift":12:34, scope 4
     %22 = select_value %20 : $Builtin.Int64, case 0: %20, default %21 : $Builtin.Int64, loc "dyn.swift":12:38, scope 4
     %4 = index_addr %0 : $*@noescape @callee_guaranteed () -> (), %22 : $Builtin.Int64, loc "dyn.swift":12:7, scope 4
     store %3 to %4 : $*@noescape @callee_guaranteed () -> (), loc "dyn.swift":12:7, scope 4
-    %23 = integer_literal $Builtin.Int64, 0, loc "dyn.swift":13:30, scope 4
     %24 = integer_literal $Builtin.Int64, 1, loc "dyn.swift":13:34, scope 4
-    %25 = select_value %23 : $Builtin.Int64, case 0: %23, default %24 : $Builtin.Int64, loc "dyn.swift":13:38, scope 4
+    %25 = select_value %20 : $Builtin.Int64, case 0: %20, default %24 : $Builtin.Int64, loc "dyn.swift":13:38, scope 4
     %5 = index_addr %0 : $*@noescape @callee_guaranteed () -> (), %25 : $Builtin.Int64, loc "dyn.swift":13:14, scope 4
     %6 = load %5 : $*@noescape @callee_guaranteed () -> (), loc "dyn.swift":13:14, scope 4
     %7 = function_ref @$s1M3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "dyn.swift":14:3, scope 4
     %8 = apply %7(%6) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "dyn.swift":14:3, scope 4
     dealloc_stack %0 : $*@noescape @callee_guaranteed () -> (), loc "dyn.swift":15:1, scope 4
-  """)
+  """, callerScalarType: "Builtin.Int64")
   #expect(
     check(sil) == [
       "dyn.swift:8:3: error: TARWIN-K0001: 'second()' runs in @AnyContext but calls 'sleeps()', which is @Sleepable",
@@ -4095,7 +4237,6 @@ private func closureMemoryModule(
     %3 = thin_to_thick_function %2 to $@noescape @callee_guaranteed () -> (), loc "db.swift":12:24, scope 4
     store %3 to %0 : $*@noescape @callee_guaranteed () -> (), loc "db.swift":12:7, scope 4
     init_borrow_addr %1 : $*Builtin.Borrow<@noescape @callee_guaranteed () -> ()> with %0 : $*@noescape @callee_guaranteed () -> (), loc "db.swift":13:7, scope 4
-    %20 = integer_literal $Builtin.Int64, 0, loc "db.swift":13:30, scope 4
     %21 = integer_literal $Builtin.Int64, 1, loc "db.swift":13:34, scope 4
     %22 = select_value %20 : $Builtin.Int64, case 0: %20, default %21 : $Builtin.Int64, loc "db.swift":13:38, scope 4
     %23 = index_addr %0 : $*@noescape @callee_guaranteed () -> (), %22 : $Builtin.Int64, loc "db.swift":13:40, scope 4
@@ -4106,7 +4247,7 @@ private func closureMemoryModule(
     %7 = apply %6(%5) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "db.swift":14:3, scope 4
     dealloc_stack %1 : $*Builtin.Borrow<@noescape @callee_guaranteed () -> ()>, loc "db.swift":15:1, scope 4
     dealloc_stack %0 : $*@noescape @callee_guaranteed () -> (), loc "db.swift":15:1, scope 4
-  """)
+  """, callerScalarType: "Builtin.Int64")
   #expect(
     check(sil) == [
       "db.swift:8:3: error: TARWIN-K0001: 'second()' runs in @AnyContext but calls 'sleeps()', which is @Sleepable",
