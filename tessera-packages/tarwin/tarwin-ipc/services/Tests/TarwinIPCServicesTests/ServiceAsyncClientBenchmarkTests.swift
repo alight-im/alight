@@ -184,7 +184,7 @@ final class ServiceAsyncClientBenchmarkTests: XCTestCase {
       completion.kind = ServiceAsyncClient.completionKind
       completion.result0 = 32
       completion.key = key
-      if case .completed(_, let outcome) = table.complete(
+      if case .completed(_, let outcome, _) = table.complete(
         channel: &channel, completion: completion),
         case .reply(let version, let flags, let bodyBytes, let handles) = outcome
       {

@@ -478,7 +478,8 @@ final class ServiceAsyncClientTests: XCTestCase {
         completed,
         .completed(
           key: firstKey,
-          outcome: .reply(version: 202610, flags: 0, bodyBytes: 8, handles: 0)))
+          outcome: .reply(version: 202610, flags: 0, bodyBytes: 8, handles: 0),
+          lifecycle: ServiceAsyncClientOperationLifecycle(epoch: 1, retiring: false)))
       XCTAssertEqual(table.count, 1)
       XCTAssertEqual(table.complete(channel: &channel, completion: packet), .unknownKey)
 
@@ -487,7 +488,9 @@ final class ServiceAsyncClientTests: XCTestCase {
       errorPacket.key = secondKey
       XCTAssertEqual(
         table.complete(channel: &channel, completion: errorPacket),
-        .completed(key: secondKey, outcome: .serviceError(error)))
+        .completed(
+          key: secondKey, outcome: .serviceError(error),
+          lifecycle: ServiceAsyncClientOperationLifecycle(epoch: 1, retiring: false)))
       XCTAssertEqual(table.count, 0)
 
       var reuseEncoder = AsyncOneByteRequest()
@@ -525,7 +528,9 @@ final class ServiceAsyncClientTests: XCTestCase {
       let completed = table.complete(channel: &channel, completion: packet)
       XCTAssertEqual(
         completed,
-        .completed(key: key, outcome: .failed(.responseIdentityMismatch)))
+        .completed(
+          key: key, outcome: .failed(.responseIdentityMismatch),
+          lifecycle: ServiceAsyncClientOperationLifecycle(epoch: 1, retiring: false)))
       XCTAssertEqual(channel.closedHandles, [913])
       XCTAssertEqual(table.count, 0)
     }
@@ -590,7 +595,9 @@ final class ServiceAsyncClientTests: XCTestCase {
       terminal.key = key
       XCTAssertEqual(
         table.complete(channel: &channel, completion: terminal),
-        .completed(key: key, outcome: .failed(.transport(cancelled))))
+        .completed(
+          key: key, outcome: .failed(.transport(cancelled)),
+          lifecycle: ServiceAsyncClientOperationLifecycle(epoch: 1, retiring: false)))
       XCTAssertEqual(table.count, 0)
       XCTAssertEqual(table.cancel(channel: &channel, key: key), .unknownKey)
       XCTAssertEqual(channel.cancelKeys, [key])
@@ -650,19 +657,114 @@ final class ServiceAsyncClientTests: XCTestCase {
         table.completeBatch(
           channel: &channel, completions: packetBuffer, outcomes: outcomeStorage)
       }
-      XCTAssertEqual(report, ServiceAsyncClientBatchCompletionReport(completed: 2, unknownKeys: 1))
+      XCTAssertEqual(
+        report,
+        ServiceAsyncClientBatchCompletionReport(
+          completed: 2, unknownKeys: 1, retiringCompleted: 0, newlyDrained: false))
       XCTAssertEqual(
         outcomeStorage[0],
         .completed(
           key: submitted.firstKey,
-          outcome: .reply(version: 202610, flags: 0, bodyBytes: 8, handles: 0)))
+          outcome: .reply(version: 202610, flags: 0, bodyBytes: 8, handles: 0),
+          lifecycle: ServiceAsyncClientOperationLifecycle(epoch: 1, retiring: false)))
       XCTAssertEqual(outcomeStorage[1], .unknownKey)
       XCTAssertEqual(
         outcomeStorage[2],
         .completed(
           key: submitted.secondKey,
-          outcome: .reply(version: 202610, flags: 0, bodyBytes: 8, handles: 0)))
+          outcome: .reply(version: 202610, flags: 0, bodyBytes: 8, handles: 0),
+          lifecycle: ServiceAsyncClientOperationLifecycle(epoch: 1, retiring: false)))
       XCTAssertEqual(table.count, 0)
+    }
+  }
+
+  func testBatchCompletionReportsTerminalLifecycleAndDrainEdgeOnce() {
+    withTable(capacity: 2) { table in
+      var channel = ScriptedAsyncChannel()
+      let retiring = AsyncBufferSet()
+      let current = AsyncBufferSet()
+      let later = AsyncBufferSet()
+      var retiringEncoder = AsyncOneByteRequest()
+      let old = table.submit(
+        channel: &channel, ordinal: ordinal(), version: 1, encoder: &retiringEncoder,
+        request: retiring.request, requestHandles: retiring.requestHandles,
+        response: retiring.response, responseHandles: retiring.responseHandles,
+        deadline: 100)
+      guard case .submitted(let oldKey, let oldTransaction) = old else {
+        return XCTFail("old-epoch submission failed: \(old)")
+      }
+      XCTAssertNotNil(table.beginEpoch(channel: &channel))
+
+      var currentEncoder = AsyncOneByteRequest()
+      let replacement = table.submit(
+        channel: &channel, ordinal: ordinal(), version: 1, encoder: &currentEncoder,
+        request: current.request, requestHandles: current.requestHandles,
+        response: current.response, responseHandles: current.responseHandles,
+        deadline: 200)
+      guard case .submitted(let currentKey, let currentTransaction) = replacement else {
+        return XCTFail("new-epoch submission failed: \(replacement)")
+      }
+
+      let currentPacket = terminalSuccessPacket(
+        key: currentKey, transaction: currentTransaction, response: current.response)
+      let retiringPacket = terminalSuccessPacket(
+        key: oldKey, transaction: oldTransaction, response: retiring.response)
+      let packets = [currentPacket, retiringPacket]
+      let outcomes = UnsafeMutableBufferPointer<ServiceAsyncClientTableCompletion>.allocate(
+        capacity: packets.count)
+      outcomes.initialize(repeating: .unknownKey)
+      defer { outcomes.deallocate() }
+      let report = packets.withUnsafeBufferPointer { packetBuffer in
+        table.completeBatch(channel: &channel, completions: packetBuffer, outcomes: outcomes)
+      }
+      XCTAssertEqual(
+        report,
+        ServiceAsyncClientBatchCompletionReport(
+          completed: 2, unknownKeys: 0, retiringCompleted: 1, newlyDrained: true))
+      XCTAssertEqual(
+        outcomes[0],
+        .completed(
+          key: currentKey,
+          outcome: .reply(version: 202610, flags: 0, bodyBytes: 8, handles: 0),
+          lifecycle: ServiceAsyncClientOperationLifecycle(epoch: 2, retiring: false)))
+      XCTAssertEqual(
+        outcomes[1],
+        .completed(
+          key: oldKey,
+          outcome: .reply(version: 202610, flags: 0, bodyBytes: 8, handles: 0),
+          lifecycle: ServiceAsyncClientOperationLifecycle(epoch: 1, retiring: true)))
+      XCTAssertTrue(table.lifecycle.drained)
+
+      var laterEncoder = AsyncOneByteRequest()
+      let next = table.submit(
+        channel: &channel, ordinal: ordinal(), version: 1, encoder: &laterEncoder,
+        request: later.request, requestHandles: later.requestHandles,
+        response: later.response, responseHandles: later.responseHandles,
+        deadline: 300)
+      guard case .submitted(let laterKey, let laterTransaction) = next else {
+        return XCTFail("post-drain submission failed: \(next)")
+      }
+      let laterPacket = terminalSuccessPacket(
+        key: laterKey, transaction: laterTransaction, response: later.response)
+      let laterPackets = [laterPacket]
+      let laterOutcomes = UnsafeMutableBufferPointer<ServiceAsyncClientTableCompletion>.allocate(
+        capacity: 1)
+      laterOutcomes.initialize(repeating: .unknownKey)
+      defer { laterOutcomes.deallocate() }
+      let repeated = laterPackets.withUnsafeBufferPointer { packetBuffer in
+        table.completeBatch(
+          channel: &channel, completions: packetBuffer, outcomes: laterOutcomes)
+      }
+      XCTAssertEqual(
+        repeated,
+        ServiceAsyncClientBatchCompletionReport(
+          completed: 1, unknownKeys: 0, retiringCompleted: 0, newlyDrained: false))
+      XCTAssertEqual(
+        laterOutcomes[0],
+        .completed(
+          key: laterKey,
+          outcome: .reply(version: 202610, flags: 0, bodyBytes: 8, handles: 0),
+          lifecycle: ServiceAsyncClientOperationLifecycle(epoch: 2, retiring: false)))
     }
   }
 
@@ -823,7 +925,8 @@ final class ServiceAsyncClientTests: XCTestCase {
         table.complete(channel: &channel, completion: firstPacket),
         .completed(
           key: submitted.firstKey,
-          outcome: .reply(version: 202610, flags: 0, bodyBytes: 8, handles: 0)))
+          outcome: .reply(version: 202610, flags: 0, bodyBytes: 8, handles: 0),
+          lifecycle: ServiceAsyncClientOperationLifecycle(epoch: 1, retiring: true)))
       XCTAssertEqual(table.lifecycle.live, 2)
       XCTAssertEqual(table.lifecycle.retiring, 1)
       XCTAssertNil(table.operationLifecycle(for: submitted.firstKey))
@@ -834,7 +937,8 @@ final class ServiceAsyncClientTests: XCTestCase {
         table.complete(channel: &channel, completion: thirdPacket),
         .completed(
           key: thirdKey,
-          outcome: .reply(version: 202610, flags: 0, bodyBytes: 8, handles: 0)))
+          outcome: .reply(version: 202610, flags: 0, bodyBytes: 8, handles: 0),
+          lifecycle: ServiceAsyncClientOperationLifecycle(epoch: 2, retiring: false)))
       XCTAssertEqual(table.lifecycle.live, 1)
       XCTAssertEqual(table.lifecycle.retiring, 1)
       XCTAssertFalse(table.lifecycle.drained)
@@ -846,7 +950,8 @@ final class ServiceAsyncClientTests: XCTestCase {
         table.complete(channel: &channel, completion: secondPacket),
         .completed(
           key: submitted.secondKey,
-          outcome: .reply(version: 202610, flags: 0, bodyBytes: 8, handles: 0)))
+          outcome: .reply(version: 202610, flags: 0, bodyBytes: 8, handles: 0),
+          lifecycle: ServiceAsyncClientOperationLifecycle(epoch: 1, retiring: true)))
       XCTAssertEqual(
         table.lifecycle,
         ServiceAsyncClientLifecycleState(epoch: 2, live: 0, retiring: 0, accepting: true))
@@ -953,7 +1058,8 @@ final class ServiceAsyncClientTests: XCTestCase {
       XCTAssertEqual(
         table.complete(channel: &channel, completion: packet),
         .completed(
-          key: key, outcome: .reply(version: 202610, flags: 0, bodyBytes: 8, handles: 0)))
+          key: key, outcome: .reply(version: 202610, flags: 0, bodyBytes: 8, handles: 0),
+          lifecycle: ServiceAsyncClientOperationLifecycle(epoch: 1, retiring: true)))
       XCTAssertEqual(
         table.lifecycle,
         ServiceAsyncClientLifecycleState(epoch: 2, live: 0, retiring: 0, accepting: false))

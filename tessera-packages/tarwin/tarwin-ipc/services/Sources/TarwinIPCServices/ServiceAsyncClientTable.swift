@@ -42,9 +42,15 @@ public enum ServiceAsyncClientTableSubmission: Equatable {
 
 /// The result of completing through a client table. `unknownKey` means the
 /// packet cannot be evidence of a live operation in this table and is not
-/// interpreted against any response storage.
+/// interpreted against any response storage. A completed operation carries
+/// the lifecycle evidence captured before its slot was released: after this
+/// result the key is stale, so without that terminal evidence a reconnection
+/// owner could not distinguish the drain of an old epoch from completion of
+/// replacement work.
 public enum ServiceAsyncClientTableCompletion: Equatable {
-  case completed(key: UInt64, outcome: ServiceClientOutcome)
+  case completed(
+    key: UInt64, outcome: ServiceClientOutcome,
+    lifecycle: ServiceAsyncClientOperationLifecycle)
   case unknownKey
 }
 
@@ -60,16 +66,27 @@ public enum ServiceAsyncClientTableCancellation: Equatable {
 /// Exact evidence of consuming one batch of completion packets through a
 /// client table. `completed` counts packets that ended a live operation,
 /// including packets whose evidence was malformed; `unknownKeys` counts
-/// packets the table could not attribute to a live operation. The sum is the
-/// packet count when the batch ran.
+/// packets the table could not attribute to a live operation. Their sum is
+/// the packet count when the batch ran. `retiringCompleted` is the subset of
+/// completed operations already sealed behind an epoch or close boundary.
+/// `newlyDrained` is the exact drain edge: the batch began with retiring
+/// operations outstanding and left none. It is not merely the drained state —
+/// a batch consumed while no retirement exists, or after an earlier batch
+/// already emptied the drain, does not create a second lifecycle edge.
 public struct ServiceAsyncClientBatchCompletionReport: Equatable {
   public let completed: Int
   public let unknownKeys: Int
+  public let retiringCompleted: Int
+  public let newlyDrained: Bool
 
   @_semantics("tarwin.context.any")
-  public init(completed: Int, unknownKeys: Int) {
+  public init(
+    completed: Int, unknownKeys: Int, retiringCompleted: Int, newlyDrained: Bool
+  ) {
     self.completed = completed
     self.unknownKeys = unknownKeys
+    self.retiringCompleted = retiringCompleted
+    self.newlyDrained = newlyDrained
   }
 }
 
@@ -535,7 +552,10 @@ public struct ServiceAsyncClientCallTable {
   /// Consume a batch of terminal packets in the order a port pump obtained
   /// them. Keys still index the table directly; batching adds no scan,
   /// transaction history or allocation. `outcomes` receives exactly one
-  /// result at the same index as every packet, including `.unknownKey`.
+  /// result at the same index as every packet, including `.unknownKey`; every
+  /// completed result carries the operation lifecycle captured before its
+  /// slot was released, and the returned aggregate exposes the batch's exact
+  /// retirement count and drain edge.
   ///
   /// Nil means the outcome storage cannot represent the whole batch. That
   /// shape refusal happens before any packet is consumed, so a caller never
@@ -548,18 +568,24 @@ public struct ServiceAsyncClientCallTable {
     outcomes: UnsafeMutableBufferPointer<ServiceAsyncClientTableCompletion>
   ) -> ServiceAsyncClientBatchCompletionReport? {
     guard outcomes.count >= completions.count else { return nil }
+    let retiringAtStart = retiringCount
     var completed = 0
     var unknownKeys = 0
+    var retiringCompleted = 0
     for index in completions.indices {
       let outcome = complete(channel: &channel, completion: unsafe completions[index])
       unsafe outcomes[index] = outcome
       switch outcome {
-      case .completed: completed += 1
+      case .completed(_, _, let lifecycle):
+        completed += 1
+        if lifecycle.retiring { retiringCompleted += 1 }
       case .unknownKey: unknownKeys += 1
       }
     }
     return ServiceAsyncClientBatchCompletionReport(
-      completed: completed, unknownKeys: unknownKeys)
+      completed: completed, unknownKeys: unknownKeys,
+      retiringCompleted: retiringCompleted,
+      newlyDrained: retiringAtStart != 0 && retiringCount == 0)
   }
 
   /// Consume the terminal packet addressed by `completion.key`. A live key
@@ -568,6 +594,9 @@ public struct ServiceAsyncClientCallTable {
   /// The operation ends even when the packet is malformed transport evidence,
   /// because Channel.call owes exactly one terminal completion and waiting for
   /// a second would strand the operation. Unknown or stale keys move nothing.
+  /// The lifecycle in a completed result is terminal evidence captured before
+  /// release; querying the same key afterward correctly answers nil because
+  /// the operation no longer exists.
   @_semantics("tarwin.context.any")
   public mutating func complete<Channel: ServiceAsyncClientChannel & ~Copyable>(
     channel: inout Channel,
@@ -577,6 +606,8 @@ public struct ServiceAsyncClientCallTable {
 
     let transaction = slots[index].transaction
     let ordinal = slots[index].ordinal
+    let lifecycle = ServiceAsyncClientOperationLifecycle(
+      epoch: slots[index].epoch, retiring: slots[index].retiring)
     let responseAddress = slots[index].responseAddress
     let responseCapacity = slots[index].responseByteCapacity
     let handlesAddress = slots[index].responseHandlesAddress
@@ -584,7 +615,8 @@ public struct ServiceAsyncClientCallTable {
     guard let responseBase = unsafe UnsafeMutableRawPointer(bitPattern: responseAddress)
     else {
       release(index)
-      return .completed(key: completion.key, outcome: .failed(.malformedTransport))
+      return .completed(
+        key: completion.key, outcome: .failed(.malformedTransport), lifecycle: lifecycle)
     }
     let response = unsafe UnsafeRawBufferPointer(start: responseBase, count: responseCapacity)
     let handles = unsafe UnsafeMutableBufferPointer<UInt64>(
@@ -594,6 +626,6 @@ public struct ServiceAsyncClientCallTable {
       ordinal: ordinal, response: response, responseHandles: handles)
     let key = completion.key
     release(index)
-    return .completed(key: key, outcome: outcome)
+    return .completed(key: key, outcome: outcome, lifecycle: lifecycle)
   }
 }
