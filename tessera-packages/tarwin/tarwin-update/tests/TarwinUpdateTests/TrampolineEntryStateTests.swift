@@ -1022,6 +1022,29 @@ import Testing
     }
   }
 
+  /// User-interrupt pending state, receiving composition, memory descriptor
+  /// ownership, sender routing and the independent UIF delivery mask are one
+  /// exact per-thread control file.
+  @Test func x64UserInterruptControlNeutralStateIsExact() {
+    func neutral(
+      request: UInt64 = 0, handler: UInt64 = 0, stackAdjust: UInt64 = 0,
+      misc: UInt64 = 0, postedInterrupt: UInt64 = 0, targetTable: UInt64 = 0,
+      flag: UInt64 = 0
+    ) -> Bool {
+      SoftRebootTrampolineEntryControl.x64UserInterruptControlNeutral(
+        request: request, handler: handler, stackAdjust: stackAdjust, misc: misc,
+        postedInterrupt: postedInterrupt, targetTable: targetTable, flag: flag)
+    }
+    #expect(neutral())
+    #expect(!neutral(request: 1))
+    #expect(!neutral(handler: 0x1000))
+    #expect(!neutral(stackAdjust: 0x80))
+    #expect(!neutral(misc: 0x30_0000_0007))
+    #expect(!neutral(postedInterrupt: 0x2000))
+    #expect(!neutral(targetTable: 0x3001))
+    #expect(!neutral(flag: 1))
+  }
+
   /// Branch-trace generation, architectural LBR composition and explicit
   /// control-flow records are independently observable. Zero depth padding is
   /// neutral only for a machine without the architectural feature; with the

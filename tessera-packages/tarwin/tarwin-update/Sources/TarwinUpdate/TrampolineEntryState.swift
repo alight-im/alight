@@ -1133,6 +1133,36 @@ public enum SoftRebootTrampolineEntryControl {
     pointer == 0 && configuration == 0
   }
 
+  /// x64: whether inherited user-interrupt control state is neutral.
+  ///
+  /// The samples are the six `IA32_UINTR` registers at the entered kernel's
+  /// first instruction where CPUID enumerates user interrupts, and zero
+  /// padding where it does not. `request` is the pending user-interrupt
+  /// request bitmap, `handler` and `stackAdjust` the receiving thread's
+  /// entry composition, `misc` the notification-vector and target-table-size
+  /// composition, `postedInterrupt` the linear address of the posted-interrupt
+  /// descriptor hardware uses for notification ownership, and `targetTable`
+  /// the sender-side routing-table composition. `flag` is the exact zero-or-one
+  /// TESTUI answer for UIF. All seven samples must be exactly zero. UIF is
+  /// architectural thread state distinct from `IA32_UINTR_MISC`: bit 63 of
+  /// that MSR is reserved even though the XSAVE image carries UIF as bit 63
+  /// of the same 8-byte component word, so a zero MSR write cannot clear it.
+  /// Clearing CR4.UINTR stops delivery but does not erase this per-thread
+  /// state: pending requests, handler memory identity, descriptor ownership,
+  /// sender routing and the delivery mask become live again when the entered
+  /// kernel enables the mechanism. Zero is the architectural initial
+  /// configuration of every user-interrupt register including UIF, and
+  /// therefore the unowned handoff.
+  /// The separate `IA32_XSS` component mask is proved with supervisor XSAVE
+  /// control rather than substituted for this register file.
+  public static func x64UserInterruptControlNeutral(
+    request: UInt64, handler: UInt64, stackAdjust: UInt64, misc: UInt64,
+    postedInterrupt: UInt64, targetTable: UInt64, flag: UInt64
+  ) -> Bool {
+    request == 0 && handler == 0 && stackAdjust == 0 && misc == 0
+      && postedInterrupt == 0 && targetTable == 0 && flag == 0
+  }
+
   /// x64: whether inherited performance-monitor and statistical-profiling
   /// control is neutral.
   ///

@@ -1314,6 +1314,68 @@ _start:
     or %rdx, %rax
     mov %rax, probe_evidence_words + 840(%rip)  /* 105: HFI configuration */
 .Lprobe_hfi_done:
+    /* The user-interrupt file and delivery mask are sampled before the
+     * entered kernel can publish receiving, notification or sender
+     * composition of its own.  The six MSRs and TESTUI share CPUID.7.0:EDX
+     * bit 5 as their mechanism evidence; absent implementations keep zero
+     * padding. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $7, %eax
+    jb .Lprobe_uintr_done
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x20, %edx                /* user interrupts */
+    jz .Lprobe_uintr_done
+    mov $0x985, %ecx                /* IA32_UINTR_RR */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 848(%rip)  /* 106: user-interrupt requests */
+    mov $0x986, %ecx                /* IA32_UINTR_HANDLER */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 856(%rip)  /* 107: user-interrupt handler */
+    mov $0x987, %ecx                /* IA32_UINTR_STACKADJUST */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 864(%rip)  /* 108: user-interrupt stack adjust */
+    mov $0x988, %ecx                /* IA32_UINTR_MISC */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 872(%rip)  /* 109: user-interrupt misc */
+    mov $0x989, %ecx                /* IA32_UINTR_PD */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 880(%rip)  /* 110: posted-interrupt descriptor */
+    mov $0x98a, %ecx                /* IA32_UINTR_TT */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 888(%rip)  /* 111: target table */
+    /* UIF is not part of IA32_UINTR_MISC: bit 63 of that MSR is reserved,
+     * while the XSAVE image carries it as bit 63 of the same 8-byte
+     * component word.  Open the master control only for TESTUI, copy CF
+     * exactly as zero or one, and close the control again before any later
+     * composition.  The inherited CR4 value itself has already been
+     * recorded, so this measurement cannot launder control evidence. */
+    mov %cr4, %rax
+    bts $25, %rax                   /* UINTR: temporary permission for TESTUI */
+    mov %rax, %cr4
+    xor %eax, %eax
+    testui
+    setc %al
+    mov %rax, probe_evidence_words + 896(%rip)  /* 112: user-interrupt flag */
+    mov %cr4, %rax
+    btr $25, %rax                   /* UINTR: measurement permission ends */
+    mov %rax, %cr4
+.Lprobe_uintr_done:
     /* Vector-register data is entry evidence independent of the component
      * controls above.  Capture the legacy x87 environment before touching
      * vector state.  FNSTENV also masks x87 exceptions after storing, but
@@ -2062,11 +2124,15 @@ function probe_enter_trampoline
     xor %edx, %edx
     xor %ecx, %ecx
     xsetbv
-    /* Positive supervisor-extended-state residue where the machine has both
-     * XSAVES and supervisor shadow stacks: component 12 is CET_S in
-     * IA32_XSS.  On a machine without either feature the residue cannot be
-     * installed architecturally, so the zero sample is absence rather than a
-     * skipped positive case; host predicate tests cover the nonzero refusal. */
+    /* Positive supervisor-extended-state residue where the machine has
+     * XSAVES and a supervisor component Tarwin can arm: component 12 is CET_S
+     * and component 14 is the user-interrupt register file in IA32_XSS.  The
+     * leaf D component bitmap is the write-validity evidence for both; leaf 7
+     * ties each component to its feature.  On a machine without either pair
+     * the residue cannot be installed architecturally, so the zero sample is
+     * absence rather than a skipped positive case; host predicate tests cover
+     * the nonzero refusal. */
+    xor %r12d, %r12d                /* supervisor component mask */
     xor %eax, %eax
     cpuid
     cmp $0xd, %eax
@@ -2076,6 +2142,7 @@ function probe_enter_trampoline
     cpuid
     test $8, %eax                   /* XSAVES/XRSTORS */
     jz .Lprobe_xss_poison_done
+    mov %ecx, %r13d                 /* implemented supervisor components */
     xor %eax, %eax
     cpuid
     cmp $7, %eax
@@ -2084,8 +2151,20 @@ function probe_enter_trampoline
     xor %ecx, %ecx
     cpuid
     test $0x80, %ecx                /* CET_SS */
+    jz .Lprobe_xss_uintr_poison
+    test $0x1000, %r13d             /* CET supervisor component implemented */
+    jz .Lprobe_xss_uintr_poison
+    or $0x1000, %r12d               /* XSAVE component 12: CET supervisor state */
+.Lprobe_xss_uintr_poison:
+    test $0x20, %edx                /* user interrupts */
+    jz .Lprobe_xss_poison_write
+    test $0x4000, %r13d             /* user-interrupt component implemented */
+    jz .Lprobe_xss_poison_write
+    or $0x4000, %r12d               /* XSAVE component 14: user-interrupt state */
+.Lprobe_xss_poison_write:
+    test %r12d, %r12d
     jz .Lprobe_xss_poison_done
-    mov $0x1000, %eax               /* XSAVE component 12: CET supervisor state */
+    mov %r12d, %eax
     xor %edx, %edx
     mov $0xda0, %ecx                /* IA32_XSS */
     wrmsr
@@ -2646,6 +2725,68 @@ function probe_enter_trampoline
 .Lpoison_cr4_write:
     mov %r12, %rax
     mov %rax, %cr4
+    /* Positive user-interrupt file residue where the mechanism exists.  The
+     * master enable above makes the writes unambiguously architectural, but
+     * no user interrupt can be delivered at CPL0 in the few instructions
+     * before the jump.  The values use valid canonical low memory and legal
+     * notification/table shapes: pending vector zero, a nonzero handler and
+     * red-zone adjustment, vector 0x30 with eight table entries, and the
+     * probe's aligned UPID and UITT; STUI then leaves the independent UIF
+     * delivery mask set.  The trampoline must erase the whole dormant file
+     * and flag rather than only close CR4.UINTR.  CPUID and WRMSR consume
+     * the two architectural inputs in rcx and rdx, so preserve them across
+     * the feature test and register writes. */
+    mov %rdx, %r14
+    mov %rcx, %r15
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $7, %eax
+    jb .Lpoison_uintr_file_done
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x20, %edx                /* CPUID.7.0:EDX bit 5: user interrupts */
+    jz .Lpoison_uintr_file_done
+    mov $1, %eax                    /* user-interrupt vector zero pending */
+    xor %edx, %edx
+    mov $0x985, %ecx                /* IA32_UINTR_RR */
+    wrmsr
+    mov $0x1000, %eax               /* canonical handler identity */
+    xor %edx, %edx
+    mov $0x986, %ecx                /* IA32_UINTR_HANDLER */
+    wrmsr
+    mov $0x80, %eax                 /* ordinary red-zone stack adjustment */
+    xor %edx, %edx
+    mov $0x987, %ecx                /* IA32_UINTR_STACKADJUST */
+    wrmsr
+    mov $7, %eax                    /* eight target-table entries */
+    mov $0x30, %edx                 /* notification vector 0x30 */
+    mov $0x988, %ecx                /* IA32_UINTR_MISC */
+    wrmsr
+    /* Make routing genuinely usable rather than merely naming memory: UPID
+     * notification vector 0x30 is neither outstanding nor suppressed, and
+     * target-table entry zero validly routes user vector zero to that UPID. */
+    lea probe_uintr_upid(%rip), %rax
+    movq $0x300000, (%rax)          /* NV 0x30; ON/SN clear */
+    lea probe_uintr_uitt(%rip), %rdx
+    movq $1, (%rdx)                 /* V set; UV zero */
+    mov %rax, 8(%rdx)               /* UPIDADDR */
+    lea probe_uintr_upid(%rip), %rax
+    mov %rax, %rdx
+    shr $32, %rdx
+    mov $0x989, %ecx                /* IA32_UINTR_PD */
+    wrmsr
+    lea probe_uintr_uitt(%rip), %rax
+    mov %rax, %rdx
+    shr $32, %rdx
+    or $1, %rax                     /* valid target-table composition */
+    mov $0x98a, %ecx                /* IA32_UINTR_TT */
+    wrmsr
+    stui                            /* UIF one: independent delivery-mask residue */
+.Lpoison_uintr_file_done:
+    mov %r14, %rdx
+    mov %r15, %rcx
     stac
     movabs $0x5151515151515151, %rax
     mov %rax, %rbx
@@ -2716,6 +2857,14 @@ probe_far64:
     .long probe_la57_64
     .word 0x08
     .word 0
+/* Aligned user-interrupt memory objects for the positive poison.  The UPID
+ * is the architectural 64-byte posted-notification descriptor; eight initially
+ * empty 16-byte entries make the target table legally sized for the MISC value
+ * written above before entry zero is made valid. */
+.balign 64
+probe_uintr_upid: .zero 64
+.balign 64
+probe_uintr_uitt: .zero 128
 /* A valid page-aligned hardware-feedback table for the positive HFI
  * poison.  Its contents are deliberately unimportant: hardware may write
  * capability feedback there while the old kernel still owns the machine. */

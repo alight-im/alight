@@ -1,4 +1,142 @@
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
+
 import TarwinSyncAdvanced
+
+/// Result of publishing through the calling host thread's bound singular
+/// producer role. `.unbound` means the thread does not own that role; full
+/// and enqueued are the primitive's exact non-destructive outcomes.
+public enum HostedRingCurrentEnqueueResult: Equatable, Sendable {
+  case enqueued
+  case full
+  case unbound
+}
+
+/// Result of consuming through the calling host thread's bound singular
+/// consumer role. `.unbound` means the thread does not own that role.
+public enum HostedRingCurrentDequeueResult: Equatable, Sendable {
+  case value(UInt64)
+  case empty
+  case unbound
+}
+
+/// Result of a producer batch through the calling host thread's bound role.
+/// The primitive report remains intact so accepted-prefix evidence is not
+/// reinterpreted by the hosted binding convenience.
+public enum HostedRingCurrentEnqueueBatchResult: Equatable, Sendable {
+  case report(KernelRingEnqueueBatchReport)
+  case unbound
+}
+
+/// Result of a consumer batch through the calling host thread's bound role.
+public enum HostedRingCurrentDequeueBatchResult: Equatable, Sendable {
+  case report(KernelRingDequeueBatchReport)
+  case unbound
+}
+
+/// Minimal pthread mutex used to serialize hosted ring role ownership. The
+/// ring protocol itself remains lock-free; this mutex only protects the
+/// hosted composition's host-thread role tables.
+private final class HostedRingBindingMonitor: @unchecked Sendable {
+  private let mutex: UnsafeMutablePointer<pthread_mutex_t>
+
+  init() {
+    mutex = .allocate(capacity: 1)
+    mutex.initialize(to: pthread_mutex_t())
+    precondition(pthread_mutex_init(mutex, nil) == 0, "hosted ring binding mutex")
+  }
+
+  deinit {
+    pthread_mutex_destroy(mutex)
+    mutex.deallocate()
+  }
+
+  func lock() { pthread_mutex_lock(mutex) }
+  func unlock() { pthread_mutex_unlock(mutex) }
+}
+
+/// Binding ownership of one host thread. The thread-local record keeps every
+/// hosted ring owner whose singular role belongs to the thread alive until
+/// unbind or normal host-thread exit. The destructor is execution-context
+/// lifecycle evidence: POSIX may reuse the dead thread's numeric identifier,
+/// and a successor must not inherit the singular producer or consumer role.
+private final class HostedRingBindingRecord {
+  var spscOwners: [ObjectIdentifier: HostedSpscWordRing] = [:]
+  var mpscOwners: [ObjectIdentifier: HostedMpscWordRing] = [:]
+}
+
+private let hostedRingBindingKey: pthread_key_t = {
+  var key = pthread_key_t()
+  #if canImport(Darwin)
+    let result = pthread_key_create(&key) { raw in
+      let record = Unmanaged<HostedRingBindingRecord>.fromOpaque(raw).takeRetainedValue()
+      for owner in Array(record.spscOwners.values) {
+        owner.unbindCurrentThreadRoles()
+      }
+      for owner in Array(record.mpscOwners.values) {
+        owner.unbindCurrentThreadConsumerRole()
+      }
+    }
+  #else
+    let result = pthread_key_create(&key) { raw in
+      if let raw {
+        let record = Unmanaged<HostedRingBindingRecord>.fromOpaque(raw).takeRetainedValue()
+        for owner in Array(record.spscOwners.values) {
+          owner.unbindCurrentThreadRoles()
+        }
+        for owner in Array(record.mpscOwners.values) {
+          owner.unbindCurrentThreadConsumerRole()
+        }
+      }
+    }
+  #endif
+  precondition(result == 0, "hosted ring binding key")
+  return key
+}()
+
+private func hostedRingBindingRecord() -> HostedRingBindingRecord {
+  if let existing = pthread_getspecific(hostedRingBindingKey) {
+    return Unmanaged<HostedRingBindingRecord>.fromOpaque(existing).takeUnretainedValue()
+  }
+  let record = HostedRingBindingRecord()
+  pthread_setspecific(hostedRingBindingKey, Unmanaged.passRetained(record).toOpaque())
+  return record
+}
+
+private func noteHostedRingBinding(_ owner: HostedSpscWordRing) {
+  hostedRingBindingRecord().spscOwners[ObjectIdentifier(owner)] = owner
+}
+
+private func noteHostedRingBinding(_ owner: HostedMpscWordRing) {
+  hostedRingBindingRecord().mpscOwners[ObjectIdentifier(owner)] = owner
+}
+
+private func dropHostedRingBinding(_ owner: HostedSpscWordRing) {
+  guard let existing = pthread_getspecific(hostedRingBindingKey) else { return }
+  Unmanaged<HostedRingBindingRecord>.fromOpaque(existing).takeUnretainedValue()
+    .spscOwners[ObjectIdentifier(owner)] = nil
+}
+
+private func dropHostedRingBinding(_ owner: HostedMpscWordRing) {
+  guard let existing = pthread_getspecific(hostedRingBindingKey) else { return }
+  Unmanaged<HostedRingBindingRecord>.fromOpaque(existing).takeUnretainedValue()
+    .mpscOwners[ObjectIdentifier(owner)] = nil
+}
+
+private func hostedRingCurrentHostThreadKey() -> UInt64 {
+  #if os(Linux)
+    return UInt64(pthread_self())
+  #else
+    var identifier: UInt64 = 0
+    pthread_threadid_np(nil, &identifier)
+    return identifier
+  #endif
+}
 
 /// Initialized cell storage pinned by one hosted multi-producer ring owner.
 /// Cells contain noncopyable atomics, so they are initialized one at a time
@@ -40,6 +178,10 @@ public final class HostedSpscWordRing: @unchecked Sendable {
   private let values: HostedStorageBuffer<UInt64>
   public let ring: KernelSpscWordRing
 
+  private let monitor = HostedRingBindingMonitor()
+  private var producerHost: UInt64?
+  private var consumerHost: UInt64?
+
   /// Create a ring owner. `capacity` is the complete fixed value count and
   /// must be a power of two greater than one, exactly as the primitive's
   /// full/empty position encoding requires.
@@ -54,6 +196,146 @@ public final class HostedSpscWordRing: @unchecked Sendable {
 
   private static func validCapacity(_ capacity: Int) -> Bool {
     capacity > 1 && (capacity & (capacity - 1)) == 0
+  }
+
+  /// Give the calling host thread the ring's singular producer role. Binding
+  /// is idempotent for the same thread and fails while another live thread
+  /// owns the role. One thread may own both singular roles when a hosted
+  /// composition deliberately uses the ring from one execution context; the
+  /// role-count contract remains singular rather than requiring distinct
+  /// thread identities.
+  @discardableResult
+  public func bindCurrentThreadAsProducer() -> Bool {
+    let host = hostedRingCurrentHostThreadKey()
+    monitor.lock()
+    let available = producerHost == nil || producerHost == host
+    if available { producerHost = host }
+    monitor.unlock()
+    guard available else { return false }
+    noteHostedRingBinding(self)
+    return true
+  }
+
+  /// Give the calling host thread the ring's singular consumer role.
+  @discardableResult
+  public func bindCurrentThreadAsConsumer() -> Bool {
+    let host = hostedRingCurrentHostThreadKey()
+    monitor.lock()
+    let available = consumerHost == nil || consumerHost == host
+    if available { consumerHost = host }
+    monitor.unlock()
+    guard available else { return false }
+    noteHostedRingBinding(self)
+    return true
+  }
+
+  /// End the calling thread's producer role. False means the role belongs
+  /// to another live thread or was never bound here. Ring operations leave
+  /// no live ticket behind, so a successful unbind is complete role
+  /// ownership retirement rather than cancellation of data transfer.
+  @discardableResult
+  public func unbindCurrentThreadAsProducer() -> Bool {
+    let host = hostedRingCurrentHostThreadKey()
+    monitor.lock()
+    guard producerHost == host else {
+      monitor.unlock()
+      return false
+    }
+    producerHost = nil
+    let consumerStillBound = consumerHost == host
+    monitor.unlock()
+    if !consumerStillBound { dropHostedRingBinding(self) }
+    return true
+  }
+
+  /// End the calling thread's consumer role.
+  @discardableResult
+  public func unbindCurrentThreadAsConsumer() -> Bool {
+    let host = hostedRingCurrentHostThreadKey()
+    monitor.lock()
+    guard consumerHost == host else {
+      monitor.unlock()
+      return false
+    }
+    consumerHost = nil
+    let producerStillBound = producerHost == host
+    monitor.unlock()
+    if !producerStillBound { dropHostedRingBinding(self) }
+    return true
+  }
+
+  /// Whether the calling thread currently owns the singular producer role.
+  public func currentThreadIsProducer() -> Bool {
+    let host = hostedRingCurrentHostThreadKey()
+    monitor.lock()
+    defer { monitor.unlock() }
+    return producerHost == host
+  }
+
+  /// Whether the calling thread currently owns the singular consumer role.
+  public func currentThreadIsConsumer() -> Bool {
+    let host = hostedRingCurrentHostThreadKey()
+    monitor.lock()
+    defer { monitor.unlock() }
+    return consumerHost == host
+  }
+
+  /// Publish through the calling thread's bound producer role. `.unbound`
+  /// is answered before touching ring state, so a thread without role
+  /// ownership cannot accidentally become a second producer.
+  public func enqueueCurrentThread(_ value: UInt64) -> HostedRingCurrentEnqueueResult {
+    guard currentThreadIsProducer() else { return .unbound }
+    switch ring.enqueue(value) {
+    case .enqueued: return .enqueued
+    case .full: return .full
+    }
+  }
+
+  /// Publish a prefix batch through the calling thread's bound producer
+  /// role. The primitive's exact accepted/stop report is preserved.
+  public func enqueueBatchCurrentThread(
+    _ input: UnsafeBufferPointer<UInt64>
+  ) -> HostedRingCurrentEnqueueBatchResult {
+    guard currentThreadIsProducer() else { return .unbound }
+    return .report(ring.enqueueBatch(input))
+  }
+
+  /// Consume through the calling thread's bound consumer role.
+  public func dequeueCurrentThread() -> HostedRingCurrentDequeueResult {
+    guard currentThreadIsConsumer() else { return .unbound }
+    switch ring.dequeue() {
+    case .value(let value): return .value(value)
+    case .empty: return .empty
+    }
+  }
+
+  /// Drain a batch through the calling thread's bound consumer role.
+  public func dequeueBatchCurrentThread(
+    into output: UnsafeMutableBufferPointer<UInt64>
+  ) -> HostedRingCurrentDequeueBatchResult {
+    guard currentThreadIsConsumer() else { return .unbound }
+    return .report(ring.dequeueBatch(into: output))
+  }
+
+  /// Release every SPSC role belonging to the calling thread. This is the
+  /// pthread-teardown edge; because neither role has a live ticket object,
+  /// normal thread exit proves that this thread is no longer inside either
+  /// singular position-writing operation.
+  func unbindCurrentThreadRoles() {
+    let host = hostedRingCurrentHostThreadKey()
+    monitor.lock()
+    var released = false
+    if producerHost == host {
+      producerHost = nil
+      released = true
+    }
+    if consumerHost == host {
+      consumerHost = nil
+      released = true
+    }
+    let stillBound = producerHost == host || consumerHost == host
+    monitor.unlock()
+    if released, !stillBound { dropHostedRingBinding(self) }
   }
 }
 
@@ -71,6 +353,9 @@ public final class HostedMpscWordRing: @unchecked Sendable {
   private let storage: HostedRingCellStorage
   public let ring: KernelMpscWordRing
 
+  private let monitor = HostedRingBindingMonitor()
+  private var consumerHost: UInt64?
+
   /// Create a ring owner. `capacity` is the complete fixed cell count and
   /// must be a power of two greater than one.
   public init?(capacity: Int) {
@@ -84,6 +369,79 @@ public final class HostedMpscWordRing: @unchecked Sendable {
 
   private static func validCapacity(_ capacity: Int) -> Bool {
     capacity > 1 && (capacity & (capacity - 1)) == 0
+  }
+
+  /// Give the calling host thread the ring's singular consumer role. Binding
+  /// is idempotent for the same thread and fails while another live thread
+  /// owns the role. Producers deliberately have no binding surface: the MPSC
+  /// protocol admits any number of publication contexts, so producer identity
+  /// is not ownership evidence the hosted composition needs to allocate.
+  @discardableResult
+  public func bindCurrentThreadAsConsumer() -> Bool {
+    let host = hostedRingCurrentHostThreadKey()
+    monitor.lock()
+    let available = consumerHost == nil || consumerHost == host
+    if available { consumerHost = host }
+    monitor.unlock()
+    guard available else { return false }
+    noteHostedRingBinding(self)
+    return true
+  }
+
+  /// End the calling thread's consumer role. False means the role belongs
+  /// to another live thread or was never bound here.
+  @discardableResult
+  public func unbindCurrentThreadAsConsumer() -> Bool {
+    let host = hostedRingCurrentHostThreadKey()
+    monitor.lock()
+    guard consumerHost == host else {
+      monitor.unlock()
+      return false
+    }
+    consumerHost = nil
+    monitor.unlock()
+    dropHostedRingBinding(self)
+    return true
+  }
+
+  /// Whether the calling thread currently owns the singular consumer role.
+  public func currentThreadIsConsumer() -> Bool {
+    let host = hostedRingCurrentHostThreadKey()
+    monitor.lock()
+    defer { monitor.unlock() }
+    return consumerHost == host
+  }
+
+  /// Consume through the calling thread's bound consumer role. `.unbound`
+  /// is answered before touching ring state, so a thread without ownership
+  /// cannot accidentally become a second consumer.
+  public func dequeueCurrentThread() -> HostedRingCurrentDequeueResult {
+    guard currentThreadIsConsumer() else { return .unbound }
+    switch ring.dequeue() {
+    case .value(let value): return .value(value)
+    case .empty: return .empty
+    }
+  }
+
+  /// Drain a batch through the calling thread's bound consumer role. The
+  /// exact contiguous-published-prefix report remains the primitive's.
+  public func dequeueBatchCurrentThread(
+    into output: UnsafeMutableBufferPointer<UInt64>
+  ) -> HostedRingCurrentDequeueBatchResult {
+    guard currentThreadIsConsumer() else { return .unbound }
+    return .report(ring.dequeueBatch(into: output))
+  }
+
+  /// Release the consumer role if it belongs to the calling thread. This is
+  /// the pthread-teardown edge and needs no ticket cancellation because ring
+  /// consumption has no persistent per-operation ownership after return.
+  func unbindCurrentThreadConsumerRole() {
+    let host = hostedRingCurrentHostThreadKey()
+    monitor.lock()
+    let released = consumerHost == host
+    if released { consumerHost = nil }
+    monitor.unlock()
+    if released { dropHostedRingBinding(self) }
   }
 }
 

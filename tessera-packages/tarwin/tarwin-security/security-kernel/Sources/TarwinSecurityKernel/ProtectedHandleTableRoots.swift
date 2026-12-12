@@ -11,11 +11,13 @@ import TarwinSecurity
 // A root is sixteen words and never crosses a protected page. Word zero is
 // a publication sequence: zero means empty, odd means a mutation is open
 // and an even nonzero value means the remaining words are complete. Word
-// one is a slot generation preserved across removal so corruption or reuse
-// cannot continue an earlier root unnoticed. Lock-free readers use a
-// bounded seqlock read and revalidate every shape rule after copying;
-// writers hold the protected-data store lock, open one page, write the
-// sequence edge and data in order, and close the same page.
+// one is a slot generation preserved across removal and advanced by every
+// installation and mutation, so sequence reuse when a slot is removed and
+// installed again cannot authenticate a mixture of two roots. Lock-free
+// readers use a bounded seqlock read and revalidate every shape rule after
+// copying; writers hold the protected-data store lock, open one page, write
+// the sequence edge and data in order, publish the generation only after
+// the data it summarizes, and close the same page.
 //
 // The mutable words are updated as one transaction. The object layer owns
 // the table cells and serializes table mutation; this record does not
@@ -89,6 +91,8 @@ public struct ProtectedHandleTableRootMutation: Equatable, Sendable {
 /// One coherent live root copied out of protected storage. The snapshot is
 /// immutable evidence; retaining it does not pin the process or its table.
 public struct ProtectedHandleTableRoot: Equatable, Sendable {
+  /// Installation-and-mutation generation of this root slot. It never wraps
+  /// and is publication-ordered after the data words it summarizes.
   public let generation: UInt64
   public let owner: UInt64
   public let storageBase: UInt64
@@ -214,7 +218,8 @@ private func handleRootMutationValid(
     mutation.limit <= capacity,
     mutation.unused <= capacity - mutation.count,
     (mutation.firstFree == -1) == (mutation.unused == 0),
-    (mutation.liveHead == -1) == (mutation.count == 0)
+    (mutation.liveHead == -1) == (mutation.count == 0),
+    mutation.firstFree == -1 || mutation.firstFree != mutation.liveHead
   else { return false }
   return true
 }
@@ -314,6 +319,11 @@ extension KernelProtectedData {
       // publication. The data-word copies below must not move before it.
       kernelMemoryFenceAcquire()
       let generation = handleRootPages.load(first + 1)
+      // The generation is independently publication-ordered after the words
+      // it summarizes. If this copy already belongs to a later incarnation
+      // whose sequence number reused the token above, this acquire edge is
+      // what orders the following word copies after that incarnation's data.
+      kernelMemoryFenceAcquire()
       let owner = handleRootPages.load(first + 2)
       let storageBase = handleRootPages.load(first + 3)
       let packed = handleRootPages.load(first + 4)
@@ -394,7 +404,6 @@ extension KernelProtectedData {
       maskInterrupts: { handleRootPages.maskInterrupts() },
       openAlias: { handleRootPages.openAlias(forWord: first) },
       writeBytes: {
-        if !writeHandleRootWord(first + 1, nextGeneration) { return false }
         if !writeHandleRootWord(first + 2, owner) { return false }
         if !writeHandleRootWord(first + 3, storage.storageBase) { return false }
         if !writeHandleRootWord(
@@ -410,6 +419,13 @@ extension KernelProtectedData {
         if !writeHandleRootWord(first + 7, UInt64(initial.unused)) { return false }
         if !writeHandleRootWord(first + 8, UInt64(initial.count)) { return false }
         if !writeHandleRootWord(first + 9, UInt64(initial.limit)) { return false }
+        // The generation is the second publication edge after the sequence
+        // number is reused by a later incarnation of this slot. It therefore
+        // becomes visible only after every word it summarizes; a reader that
+        // copies this generation cannot be reading the new incarnation's
+        // identity beside mutation words that predate it.
+        kernelMemoryFenceRelease()
+        if !writeHandleRootWord(first + 1, nextGeneration) { return false }
         kernelMemoryFenceRelease()
         return writeHandleRootWord(first, 2)
       },
@@ -449,8 +465,11 @@ extension KernelProtectedData {
   /// already have made the table cells this root describes exact: publishing
   /// the root is the authority edge, never permission to finish cell writes
   /// afterwards. The writer-open sequence is odd while the
-  /// mutation words change and the next even sequence publishes them, so a
-  /// lock-free reader sees the old or new complete root rather than a mixture.
+  /// mutation words change; those words are release-ordered before the next
+  /// mutation generation, and the next even sequence publishes them. The
+  /// generation is the edge that also distinguishes a later incarnation when
+  /// removal and same-slot installation reuse the sequence value, so a
+  /// lock-free reader sees one complete root rather than a mixture.
   public func updateHandleTableRoot(
     slot: UInt32, owner: UInt64, mutation: ProtectedHandleTableRootMutation
   ) -> ProtectedHandleTableRootWrite {
@@ -468,8 +487,10 @@ extension KernelProtectedData {
       guard handleRootMutationValid(mutation, capacity: current.capacity),
         mutation.limit <= current.mutation.limit,
         currentSequence != 0, currentSequence & 1 == 0,
-        currentSequence <= UInt64.max - 3
+        currentSequence <= UInt64.max - 3,
+        current.generation != UInt64.max
       else { return .invalid }
+      let nextGeneration = current.generation + 1
       let outcome = writer.write(
         validate: {
           guard case .live(let still) = handleRootState(atFirst: first), still == current,
@@ -499,6 +520,13 @@ extension KernelProtectedData {
           if !writeHandleRootWord(first + 7, UInt64(mutation.unused)) { return false }
           if !writeHandleRootWord(first + 8, UInt64(mutation.count)) { return false }
           if !writeHandleRootWord(first + 9, UInt64(mutation.limit)) { return false }
+          // A mutation is a new generation of the root as well as a new
+          // sequence number. Publishing that generation after the mutation
+          // words keeps a reader that spans removal and same-slot reuse from
+          // accepting words of two incarnations merely because both used the
+          // same small even sequence value.
+          kernelMemoryFenceRelease()
+          if !writeHandleRootWord(first + 1, nextGeneration) { return false }
           kernelMemoryFenceRelease()
           return writeHandleRootWord(first, sequence + 2)
         },

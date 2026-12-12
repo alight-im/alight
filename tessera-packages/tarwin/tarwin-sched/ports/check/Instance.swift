@@ -210,6 +210,27 @@ public func checkArmSchedulerIdleLaneInstance(
   case .malformedFallback: return 6
   }
 }
+
+/// Instantiate the fixed whole-machine aarch64 idle composition. The
+/// parallel table and context arrays are composition input; this proves
+/// lane assembly, unalarmed entry and independent-alarm entry without
+/// linking or executing the firmware wait.
+@_semantics("tarwin.context.any")
+@unsafe public func checkArmKernelIdleCompositionInstance(
+  tables: UnsafeBufferPointer<ArmSchedulerIdleTable>, client: ArmPSCIClient,
+  contexts: UnsafeBufferPointer<ArmSuspendContext>, plan: IdleGovernorPlan
+) -> UInt64 {
+  guard let composition = unsafe ArmKernelIdleComposition(
+    tables: tables, client: client, contexts: contexts)
+  else { return 0 }
+  var seen = composition.context(on: 0) != nil ? 1 : 0
+  if composition.table(on: 0) != nil { seen &+= 2 }
+  if composition.lane(on: 0) != nil { seen &+= 4 }
+  if composition.enter(plan: plan, on: 0) != nil { seen &+= 8 }
+  var alarm = CheckIdleWakeAlarm()
+  if composition.enter(plan: plan, on: 0, wakeAlarm: &alarm) != nil { seen &+= 16 }
+  return UInt64(seen)
+}
 #endif
 
 #if arch(x86_64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
@@ -248,6 +269,48 @@ public func checkX64SchedulerIdleLaneInstance(
   case .missingStateFallback: return 7
   }
 }
+
+/// Instantiate fixed per-CPU MONITOR/MWAIT wake-block construction. The
+/// storage and output arrays are composition inputs; the function is compile
+/// evidence only and is never linked or run.
+@_semantics("tarwin.context.any")
+@unsafe public func checkX64KernelIdleWakeWordsInstance(
+  capabilities: UnsafeBufferPointer<X64MonitorWaitCapabilities>,
+  storage: UnsafeMutableRawBufferPointer,
+  words: UnsafeMutableBufferPointer<X64IdleWakeWord?>
+) -> UInt64 {
+  if unsafe x64BuildKernelIdleWakeWords(
+    capabilities: capabilities, storage: storage, into: words)
+  { return 1 }
+  return 0
+}
+
+/// Instantiate the fixed whole-machine x64 idle composition. The parallel
+/// pinned arrays are composition inputs; this proves the specialized prepare,
+/// publication, unalarmed entry and independent-alarm entry paths without
+/// linking or executing the waits.
+@_semantics("tarwin.context.any")
+@unsafe public func checkX64KernelIdleCompositionInstance(
+  tables: UnsafeBufferPointer<X64SchedulerIdleTable>,
+  wakeWords: UnsafeBufferPointer<X64IdleWakeWord?>,
+  observations: UnsafeMutableBufferPointer<X64SchedulerIdleObservation>,
+  capabilities: UnsafeBufferPointer<X64MonitorWaitCapabilities>,
+  retention: X64IdleRetention, plan: IdleGovernorPlan
+) -> UInt64 {
+  guard let composition = unsafe X64KernelIdleComposition(
+    tables: tables, wakeWords: wakeWords, observations: observations,
+    capabilities: capabilities, retention: retention)
+  else { return 0 }
+  composition.prepareWait(on: 0)
+  var seen = composition.signalWork(on: 0) ? 1 : 0
+  if composition.capabilities(on: 0) != nil { seen &+= 2 }
+  if composition.table(on: 0) != nil { seen &+= 4 }
+  if composition.enter(plan: plan, on: 0) != nil { seen &+= 8 }
+  var alarm = CheckIdleWakeAlarm()
+  if composition.enter(plan: plan, on: 0, wakeAlarm: &alarm) != nil { seen &+= 16 }
+  return UInt64(seen)
+}
+
 #endif
 
 #if arch(riscv64) && os(none) && hasFeature(Embedded) && hasFeature(Extern)
@@ -278,6 +341,27 @@ public func checkRvSchedulerIdleLaneInstance(
   case .firmwareFailureFallback: return 5
   case .malformedFallback: return 6
   }
+}
+
+/// Instantiate the fixed whole-machine rv64 idle composition. The parallel
+/// table and context arrays are composition input; this proves lane
+/// assembly, unalarmed entry and independent-alarm entry without linking or
+/// executing the firmware wait.
+@_semantics("tarwin.context.any")
+@unsafe public func checkRvKernelIdleCompositionInstance(
+  tables: UnsafeBufferPointer<RvSchedulerIdleTable>,
+  contexts: UnsafeBufferPointer<RvSuspendContext>, plan: IdleGovernorPlan
+) -> UInt64 {
+  guard let composition = unsafe RvKernelIdleComposition(
+    tables: tables, contexts: contexts)
+  else { return 0 }
+  var seen = composition.context(on: 0) != nil ? 1 : 0
+  if composition.table(on: 0) != nil { seen &+= 2 }
+  if composition.lane(on: 0) != nil { seen &+= 4 }
+  if composition.enter(plan: plan, on: 0) != nil { seen &+= 8 }
+  var alarm = CheckIdleWakeAlarm()
+  if composition.enter(plan: plan, on: 0, wakeAlarm: &alarm) != nil { seen &+= 16 }
+  return UInt64(seen)
 }
 #endif
 

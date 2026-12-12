@@ -148,6 +148,70 @@ final class SchedulerIdleTableTests: XCTestCase {
     XCTAssertNil(noHardware)
   }
 
+  /// Whole-machine idle composition uses the machine-wide architectural
+  /// processor ceiling rather than a policy of the idle port.
+  func testKernelIdleCompositionCPUCountValidation() {
+    XCTAssertTrue(kernelIdleCompositionCPUCountValid(1))
+    XCTAssertTrue(kernelIdleCompositionCPUCountValid(4_096))
+    XCTAssertFalse(kernelIdleCompositionCPUCountValid(0))
+    XCTAssertFalse(kernelIdleCompositionCPUCountValid(-1))
+    XCTAssertFalse(kernelIdleCompositionCPUCountValid(4_097))
+  }
+
+  /// The whole-machine x64 composition admits only exact parallel per-CPU
+  /// storage. A missing observation, capability or wake-word slot cannot
+  /// silently make two CPUs share the monitored pre-decision evidence.
+  func testX64KernelIdleCompositionShapeRequiresExactParallelStorage() {
+    XCTAssertTrue(x64KernelIdleCompositionShapeValid(
+      tableCount: 1, wakeWordCount: 1, observationCount: 1, capabilityCount: 1))
+    XCTAssertTrue(x64KernelIdleCompositionShapeValid(
+      tableCount: 4_096, wakeWordCount: 4_096, observationCount: 4_096, capabilityCount: 4_096))
+    XCTAssertFalse(x64KernelIdleCompositionShapeValid(
+      tableCount: 0, wakeWordCount: 0, observationCount: 0, capabilityCount: 0))
+    XCTAssertFalse(x64KernelIdleCompositionShapeValid(
+      tableCount: 4_097, wakeWordCount: 4_097, observationCount: 4_097, capabilityCount: 4_097))
+    XCTAssertFalse(x64KernelIdleCompositionShapeValid(
+      tableCount: 2, wakeWordCount: 1, observationCount: 2, capabilityCount: 2))
+    XCTAssertFalse(x64KernelIdleCompositionShapeValid(
+      tableCount: 2, wakeWordCount: 2, observationCount: 1, capabilityCount: 2))
+    XCTAssertFalse(x64KernelIdleCompositionShapeValid(
+      tableCount: 2, wakeWordCount: 2, observationCount: 2, capabilityCount: 1))
+
+    let usable = X64MonitorWaitCapabilities(
+      cpuid1ECX: 1 << 3,
+      leaf5: (eax: 64, ebx: 64, ecx: 3, edx: 0xffff_ffff))
+    let unusable = X64MonitorWaitCapabilities(
+      cpuid1ECX: 0,
+      leaf5: (eax: 64, ebx: 64, ecx: 3, edx: 0xffff_ffff))
+    XCTAssertEqual([usable].withUnsafeBufferPointer {
+      x64KernelIdleWakeStorageBytes(capabilities: $0)
+    }, 64)
+    XCTAssertEqual(Array(repeating: usable, count: 4).withUnsafeBufferPointer {
+      x64KernelIdleWakeStorageBytes(capabilities: $0)
+    }, 256)
+    XCTAssertEqual([usable, unusable, usable].withUnsafeBufferPointer {
+      x64KernelIdleWakeStorageBytes(capabilities: $0)
+    }, 192)
+    XCTAssertEqual(Array(repeating: unusable, count: 4).withUnsafeBufferPointer {
+      x64KernelIdleWakeStorageBytes(capabilities: $0)
+    }, 0)
+    let empty = UnsafeBufferPointer<X64MonitorWaitCapabilities>(start: nil, count: 0)
+    XCTAssertNil(x64KernelIdleWakeStorageBytes(capabilities: empty))
+    let wider = X64MonitorWaitCapabilities(
+      cpuid1ECX: 1 << 3,
+      leaf5: (eax: 64, ebx: 128, ecx: 3, edx: 0xffff_ffff))
+    XCTAssertEqual([usable, wider].withUnsafeBufferPointer {
+      x64KernelIdleWakeStorageBytes(capabilities: $0)
+    }, 256)
+    XCTAssertEqual([unusable, wider].withUnsafeBufferPointer {
+      x64KernelIdleUniformWakeBlockBytes($0)
+    }, 128)
+    XCTAssertEqual([unusable, unusable].withUnsafeBufferPointer {
+      x64KernelIdleUniformWakeBlockBytes($0)
+    }, 0)
+    XCTAssertNil(x64KernelIdleUniformWakeBlockBytes(empty))
+  }
+
   func testX64IdleObservationIsSingleShotAndRearmable() {
     var observation = X64SchedulerIdleObservation()
     XCTAssertNil(observation.take())

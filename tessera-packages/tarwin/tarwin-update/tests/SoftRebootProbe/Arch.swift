@@ -565,6 +565,16 @@ func busyWait(nanoseconds wait: UInt64) {
       // may cross the jump.
       && SoftRebootTrampolineEntryControl.x64HardwareFeedbackControlNeutral(
         pointer: probe_evidence(104), configuration: probe_evidence(105))
+      // The user-interrupt MSR file is per-thread pending state, receiving
+      // composition, posted-notification memory ownership and sender routing;
+      // UIF is the independent delivery mask outside that MSR file. Clearing
+      // CR4.UINTR stops delivery without erasing either side. Absent
+      // implementations contribute zero padding.
+      && SoftRebootTrampolineEntryControl.x64UserInterruptControlNeutral(
+        request: probe_evidence(106), handler: probe_evidence(107),
+        stackAdjust: probe_evidence(108), misc: probe_evidence(109),
+        postedInterrupt: probe_evidence(110), targetTable: probe_evidence(111),
+        flag: probe_evidence(112))
       // Branch-trace generation shares the debug-store area proof above;
       // IA32_DEBUGCTL itself, architectural LBR control/depth, OR-reduced
       // implemented entries and the Last Event Record are explicit

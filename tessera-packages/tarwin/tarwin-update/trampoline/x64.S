@@ -17,7 +17,9 @@
  * adjustment and auxiliary identity, supervisor pointer masking,
  * process-context identifiers, global
  * translations, user performance-counter access, Key Locker and
- * user-interrupt instruction state, system-call, vendor-exact
+ * user-interrupt instruction, per-thread control-file, memory-routing and
+ * delivery-mask state, system-call,
+ * vendor-exact
  * compatibility-entry/SYSENTER and segment-base control, AMD SVM host-state
  * ownership, and the descriptor tables belong to the old kernel and are
  * turned off. Architectural
@@ -851,6 +853,55 @@ tarwin_soft_reboot_trampoline_long:
     bts $21, %eax                   /* AIBRSE: close inherited user-trained predictors */
 .Lspeculation_efer_write:
     wrmsr
+    /* User-interrupt state is per-thread control and memory ownership, not
+     * erased by the CR4 master enable cleared below.  UIRR is pending
+     * delivery evidence; the handler and stack-adjust words are
+     * receiving-thread entry composition; MISC carries the notification
+     * vector and target-table size; the posted-interrupt descriptor and
+     * target-table addresses are memory ownership used by hardware and
+     * SENDUIPI.  UIF is architectural thread state distinct from
+     * IA32_UINTR_MISC: bit 63 of that MSR is reserved, so none of the six
+     * MSR writes can clear the flag.  CLUI is the direct live-state erase
+     * and is defined only while CR4.UINTR is set, so open that bit
+     * temporarily on an enumerated machine before clearing UIF.  Delivery
+     * remains impossible at CPL0, ordinary interrupts are masked for
+     * notification processing, and the common CR4 write below closes the
+     * master control again.  The supervisor XSAVE component mask cleared
+     * later only decides whether XSAVES moves this state; the architecture
+     * explicitly permits direct RDMSR and WRMSR access to these MSRs even
+     * when XSAVE is not configured to manage them.  CPUID.7.0:EDX bit 5 is
+     * the mechanism's existence test.
+     * Direct writes are exact here because the copied trampoline owns the
+     * active logical processor rather than a saved XSAVE image.  Absent
+     * machines contribute zero padding. */
+    xor %eax, %eax
+    cpuid
+    cmp $7, %eax
+    jb .Luser_interrupt_file_reset_done
+    mov $7, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x20, %edx                /* user interrupts */
+    jz .Luser_interrupt_file_reset_done
+    mov %cr4, %rax
+    bts $25, %rax                   /* UINTR: temporary permission for CLUI */
+    mov %rax, %cr4
+    clui                            /* UIF zero before the master control closes */
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0x985, %ecx                /* IA32_UINTR_RR */
+    wrmsr
+    mov $0x986, %ecx                /* IA32_UINTR_HANDLER */
+    wrmsr
+    mov $0x987, %ecx                /* IA32_UINTR_STACKADJUST */
+    wrmsr
+    mov $0x988, %ecx                /* IA32_UINTR_MISC */
+    wrmsr
+    mov $0x989, %ecx                /* IA32_UINTR_PD */
+    wrmsr
+    mov $0x98a, %ecx                /* IA32_UINTR_TT */
+    wrmsr
+.Luser_interrupt_file_reset_done:
     mov %cr4, %rax
     /* FRED (32), LAM_SUP (28), LASS (27), UINTR (25), PKS (24), CET (23),
      * PKE (22), SMAP (21), SMEP (20), KL (19), PCIDE (17), FSGSBASE (16),

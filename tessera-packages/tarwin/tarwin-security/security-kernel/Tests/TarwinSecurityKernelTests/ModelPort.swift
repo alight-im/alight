@@ -31,6 +31,9 @@ final class ModelPort: ProtectedMemoryPort, @unchecked Sendable {
   /// Set by a test: called before each protected-word read, in place of
   /// nothing. Lookups use this to compose exact read/write interleavings.
   var whileLoading: ((Int) -> Void)?
+  /// Set by a test: called before each gated protected-word store, in place
+  /// of nothing. Publication-order tests use it to record the exact edges.
+  var whileStoring: ((Int, UInt64) -> Void)?
   private(set) var refusedStores = 0
   private let counterLock = NSLock()
 
@@ -112,6 +115,7 @@ final class ModelPort: ProtectedMemoryPort, @unchecked Sendable {
       counterLock.unlock()
       return false
     }
+    whileStoring?(word, value)
     UnsafeAtomicWord.store(words + word, value)
     return true
   }

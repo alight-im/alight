@@ -106,11 +106,53 @@ final class ProtectedHandleTableRootTests: XCTestCase {
       XCTAssertEqual(
         data.installHandleTableRoot(slot: 1, owner: owner, storage: shape()), .written)
       XCTAssertEqual(
-        try XCTUnwrap(data.handleTableRoot(slot: 1, owner: owner)).generation, 2)
+        try XCTUnwrap(data.handleTableRoot(slot: 1, owner: owner)).generation, 5)
       XCTAssertFalse(fixture.port.interruptsMasked)
       XCTAssertFalse(fixture.port.aliasOpen)
     }
     XCTAssertEqual(fixture.port.refusedStores, 0)
+  }
+
+  /// The sequence number of a later incarnation may be the same small even
+  /// value as an earlier one. The mutation generation is therefore a second
+  /// publication edge, written only after the data words it summarizes.
+  func testMutationGenerationPublicationOrderAndAdvancement() throws {
+    let fixture = try XCTUnwrap(Fixture())
+    let data = fixture.data
+    try fixture.port.run(cpu: 0) {
+      XCTAssertEqual(installEntitlement(in: data, owner: owner), 1)
+      let first = data.layout.handleRootFirstWord
+        + ProtectedHandleTableRootLayout.recordWordCount
+      var stores: [(word: Int, value: UInt64)] = []
+      fixture.port.whileStoring = { word, value in stores.append((word, value)) }
+      XCTAssertEqual(
+        data.installHandleTableRoot(slot: 1, owner: owner, storage: shape()), .written)
+      fixture.port.whileStoring = nil
+      var words = stores.filter { $0.word >= first && $0.word < first + 16 }
+        .map { $0.word }
+      XCTAssertEqual(
+        words,
+        [first + 2, first + 3, first + 4, first + 5, first + 6, first + 7, first + 8,
+          first + 9, first + 1, first])
+      XCTAssertEqual(
+        try XCTUnwrap(data.handleTableRoot(slot: 1, owner: owner)).generation, 1)
+
+      stores.removeAll()
+      fixture.port.whileStoring = { word, value in stores.append((word, value)) }
+      XCTAssertEqual(
+        data.updateHandleTableRoot(slot: 1, owner: owner, mutation: occupiedMutation()),
+        .written)
+      fixture.port.whileStoring = nil
+      let rootStores = stores.filter { $0.word >= first && $0.word < first + 16 }
+      words = rootStores.map { $0.word }
+      XCTAssertEqual(
+        words,
+        [first, first + 5, first + 6, first + 7, first + 8, first + 9, first + 1, first])
+      XCTAssertEqual(rootStores.map { $0.value }, [3, 2, 1, 7, 1, 6, 2, 4])
+      let updated = try XCTUnwrap(data.handleTableRoot(slot: 1, owner: owner))
+      XCTAssertEqual(updated.generation, 2)
+      XCTAssertEqual(updated.mutation, occupiedMutation())
+    }
   }
 
   func testMalformedStaticAndMutableShapesWriteNothing() throws {
@@ -156,6 +198,7 @@ final class ProtectedHandleTableRootTests: XCTestCase {
       let badPairs = [
         occupiedMutation(firstFree: -1, unused: 7),
         occupiedMutation(firstFree: 8),
+        occupiedMutation(firstFree: 0, liveHead: 0),
         occupiedMutation(liveHead: -1),
         occupiedMutation(count: 7),
         occupiedMutation(unused: 8),
@@ -198,6 +241,17 @@ final class ProtectedHandleTableRootTests: XCTestCase {
       XCTAssertEqual(data.removeHandleTableRoot(slot: 1, owner: owner), .corruptStore)
       port.forceStore(first, 2)
       XCTAssertNotNil(data.handleTableRoot(slot: 1, owner: owner))
+
+      // Generation exhaustion is terminal rather than an ABA wrap. The root
+      // remains readable evidence, but no mutation may reuse its namespace.
+      port.forceStore(first + 1, UInt64.max)
+      XCTAssertEqual(
+        data.updateHandleTableRoot(
+          slot: 1, owner: owner, mutation: occupiedMutation()), .invalid)
+      port.forceStore(first + 1, 1)
+      XCTAssertEqual(
+        data.updateHandleTableRoot(
+          slot: 1, owner: owner, mutation: occupiedMutation()), .written)
       XCTAssertEqual(port.refusedStores, 0)
     }
   }

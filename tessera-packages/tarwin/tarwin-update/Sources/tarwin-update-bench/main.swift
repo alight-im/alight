@@ -705,6 +705,9 @@ for samples in [1_024, 16_384] {
         SoftRebootTrampolineEntryControl.x64ProtectionKeyControlNeutral(pkrs: 0),
         SoftRebootTrampolineEntryControl.x64HardwareFeedbackControlNeutral(
           pointer: 0, configuration: 0),
+        SoftRebootTrampolineEntryControl.x64UserInterruptControlNeutral(
+          request: 0, handler: 0, stackAdjust: 0, misc: 0,
+          postedInterrupt: 0, targetTable: 0, flag: 0),
         SoftRebootTrampolineEntryControl.rv64CounterAccessNeutral(scounteren: 0),
         SoftRebootTrampolineEntryControl.rv64Neutral(senvcfg: 0, sstatus: 0x6600),
         SoftRebootTrampolineEntryControl.rv64FloatingPointVectorStateNeutral(
