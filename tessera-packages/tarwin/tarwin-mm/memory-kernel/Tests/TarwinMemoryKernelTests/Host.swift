@@ -506,7 +506,7 @@ final class Host: @unchecked Sendable {
     tableFrames tableFrameCount: Int = 64, publishes: Bool = true,
     compressedSlots compressedSlotCount: Int = 4, compressedShards compressedShardCount: Int = 1,
     compressedPoolAccounting: CompressedPoolAccounting? = nil, filePager: TestFilePager? = nil,
-    dirtyTracking: Bool = false, twoMemoryNodes: Bool = false
+    dirtyTracking: Bool = false, twoMemoryNodes: Bool = false, deviceFrames: Int = 0
   ) {
     self.filePager = filePager
     tableFrames = TableFrames(frames: tableFrameCount)
@@ -594,11 +594,26 @@ final class Host: @unchecked Sendable {
         ranges: ranges, rankings: rankings, nodeCPUs: nodeCPUs, nodeCPUStart: nodeCPUStart)
       precondition(nodeTopology != nil, "fixture topology must satisfy topology validation")
     }
+    // Device-memory tests mark the fixture's highest frames as physical —
+    // MMIO rather than ordinary RAM — so composition-owned device objects
+    // can be created over them. The bitmap is empty by default, leaving the
+    // ordinary frame inventory every other test sees unchanged.
+    var physicalMemory: UnsafeBufferPointer<UInt64>? = nil
+    if deviceFrames > 0 {
+      precondition(deviceFrames <= pages, "device frames exceed the fixture's memory")
+      let words = slab(UInt64.self, (pages + 63) / 64)
+      words.initialize(repeating: 0)
+      for frame in (pages - deviceFrames)..<pages {
+        words[frame / 64] |= UInt64(1) << UInt64(frame % 64)
+      }
+      physicalMemory = UnsafeBufferPointer(words)
+    }
     let objects = MemoryObjectSpace(
       objects: slab(MemoryObjectRecord.self, objectCount),
       entries: slab(MemoryObjectPage.self, objectCount * pagesPerObject),
       pages: slab(MemoryPageSlot.self, pages), bytes: bytes, index: memoryIndex,
       pageCapacity: pagesPerObject, pageSize: Int(Host.pageSize),
+      physicalMemory: physicalMemory,
       nodeTopology: nodeTopology, frameBase: Host.frameBase)!
     composition.initialize(
       to: MemoryComposition(
