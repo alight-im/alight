@@ -931,41 +931,23 @@ struct SCMIPlatform: Sendable {
     }
   }
 
-  /// Turns the domain on or off; it is in that state when this returns.
-  /// A domain the platform changes before it answers uses the synchronous
-  /// form, as before. One the platform only finishes after answering is
-  /// the protocol's asynchronous form: the state-set command's flag bit,
-  /// bare acceptance as the immediate answer, and the delayed response of
-  /// the same token as the completion evidence. Without the agent-directed
-  /// lane that completion cannot exist, so the domain stays `unsupported`
-  /// rather than being promised early. Notifications interleaved with the
-  /// wait are sensor evidence in their own right and are routed before the
+  /// Runs one asynchronous command whose completion is a delayed response
+  /// on the agent-directed lane. Notifications interleaved with the wait
+  /// remain sensor evidence in their own right and are routed before the
   /// command's outcome surfaces, exactly as in a delayed sensor read.
-  mutating func setOn(domain: Int, _ on: Bool) throws(DriverError) {
-    let id = try resource(domains, domain, "power domain")
-    let wire = try powerDomainWireDescription(domain: domain)
-    let state = on ? UInt32(0) : Power.off
-    let what = on ? "turning a power domain on" : "turning a power domain off"
-    if wire.synchronous {
-      // Flags zero: the platform answers when the domain is in the state.
-      _ = try channel.call(
-        SCMIProtocolID.powerDomain, Power.stateSet, [0, id, state], what)
-      return
-    }
-    guard wire.asynchronous else {
-      throw .unsupported("the platform never changes the power domain")
-    }
+  mutating func callWithDelayedResponse(
+    _ protocolID: UInt8, _ message: UInt8, _ parameters: [UInt32], atLeast: Int, _ what: String
+  ) throws(DriverError) -> [UInt32] {
     guard var eventChannel = events else {
-      throw .unsupported("the platform only changes the power domain after answering")
+      throw .unsupported("the platform interface has no event lane for a delayed response")
     }
     var notifications: [SCMIEventMessage] = []
     var commandError: DriverError?
+    var answer: [UInt32] = []
     do throws(DriverError) {
-      _ = try channel.callWithDelayedResponse(
-        SCMIProtocolID.powerDomain, Power.stateSet, [Power.asynchronousSet, id, state],
-        events: &eventChannel,
-        notification: { notifications.append($0) },
-        what)
+      answer = try channel.callWithDelayedResponse(
+        protocolID, message, parameters, events: &eventChannel,
+        notification: { notifications.append($0) }, atLeast: atLeast, what)
     } catch {
       commandError = error
     }
@@ -980,6 +962,37 @@ struct SCMIPlatform: Sendable {
     }
     if let notificationError { throw notificationError }
     if let commandError { throw commandError }
+    return answer
+  }
+
+  /// Turns the domain on or off; it is in that state when this returns.
+  /// A domain the platform changes before it answers uses the synchronous
+  /// form, as before. One the platform only finishes after answering is
+  /// the protocol's asynchronous form: the state-set command's flag bit,
+  /// bare acceptance as the immediate answer, and the delayed response of
+  /// the same token as the completion evidence. Without the agent-directed
+  /// lane that completion cannot exist, so the domain stays `unsupported`
+  /// rather than being promised early.
+  mutating func setOn(domain: Int, _ on: Bool) throws(DriverError) {
+    let id = try resource(domains, domain, "power domain")
+    let wire = try powerDomainWireDescription(domain: domain)
+    let state = on ? UInt32(0) : Power.off
+    let what = on ? "turning a power domain on" : "turning a power domain off"
+    if wire.synchronous {
+      // Flags zero: the platform answers when the domain is in the state.
+      _ = try channel.call(
+        SCMIProtocolID.powerDomain, Power.stateSet, [0, id, state], what)
+      return
+    }
+    guard wire.asynchronous else {
+      throw .unsupported("the platform never changes the power domain")
+    }
+    guard events != nil else {
+      throw .unsupported("the platform only changes the power domain after answering")
+    }
+    _ = try callWithDelayedResponse(
+      SCMIProtocolID.powerDomain, Power.stateSet, [Power.asynchronousSet, id, state], atLeast: 0,
+      what)
   }
 
   // MARK: Performance domains

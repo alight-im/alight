@@ -51,6 +51,14 @@ public struct ArmPmu<Registers: ArmPmuRegisters>: CounterHardware {
   /// The kernel runs at EL2 (the host regime of §5.1) rather than EL1.
   let kernelAtEL2: Bool
   public let overflowInterrupt: Bool
+  /// PMU bits owned for the life of the machine composition by another
+  /// CPU-local consumer, one bit per architectural counter bit: indexed
+  /// event counters in bits 0 through 30 and the cycle counter in bit 31.
+  /// The hard-lockup watchdog is such an owner. Discovery does not stop,
+  /// reconfigure, interrupt-clear or overflow-clear a reserved counter; no
+  /// claim offers one and overflow acknowledgment leaves its sticky bit for
+  /// that owner.
+  public let externallyReservedSlots: UInt64
   static var cycleSlot: UInt8 { 31 }
   /// The statistical profiling buffer and the session it samples for
   /// (`ArmProfiling.swift`).
@@ -58,26 +66,59 @@ public struct ArmPmu<Registers: ArmPmuRegisters>: CounterHardware {
 
   public var slots: UInt8 { 32 }
 
-  /// Bring this CPU's unit to a known state: every counter stopped, no
-  /// interrupt enabled, no overflow pending, no access from EL0, the unit
-  /// enabled. Nil when the CPU has no PMUv3. `overflowInterrupt` says
+  /// Bring this CPU's unit to a known state: every profiling-owned counter
+  /// stopped, no profiling interrupt enabled or overflow pending, no access
+  /// from EL0, the unit enabled. An externally reserved counter is outside
+  /// that ownership and is deliberately not stopped, reset, reconfigured or
+  /// overflow-acknowledged. Nil when the CPU has no PMUv3 or the reservation
+  /// names a counter the CPU does not implement. `overflowInterrupt` says
   /// whether the unit's interrupt is routed to `CpuCounters.overflow`.
-  public init?(registers: Registers, kernelAtEL2: Bool, overflowInterrupt: Bool) {
+  public init?(
+    registers: Registers, kernelAtEL2: Bool, overflowInterrupt: Bool,
+    externallyReservedSlots: UInt64 = 0
+  ) {
     let version = (registers.read(.debugFeatures) >> 8) & 0xf
     // 0 is no unit, 0xf an implementation-defined one.
     guard version != 0, version != 0xf else { return nil }
     self.registers = registers
     self.kernelAtEL2 = kernelAtEL2
     self.overflowInterrupt = overflowInterrupt
+    self.externallyReservedSlots = externallyReservedSlots
     longEventCounters = version >= 6
-    registers.write(.enableClear, 0xffff_ffff)
-    registers.write(.interruptClear, 0xffff_ffff)
-    registers.write(.overflowClear, 0xffff_ffff)
+    // PMCR.N is read-only discovery evidence, so it is available before the
+    // control write. Bit 31 is the separate cycle counter rather than an
+    // indexed event counter.
+    let discoveredCounters = UInt8((registers.read(.control) >> 11) & 0x1f)
+    let eventMask: UInt64 = (1 << UInt64(discoveredCounters)) - 1
+    let implementedMask = eventMask | 1 << UInt64(ArmPmu.cycleSlot)
+    guard externallyReservedSlots & ~implementedMask == 0 else { return nil }
+    let clearMask: UInt64 = 0xffff_ffff & ~externallyReservedSlots
+    registers.write(.enableClear, clearMask)
+    registers.write(.interruptClear, clearMask)
+    registers.write(.overflowClear, clearMask)
     registers.write(.userEnable, 0)
-    // E, with P and C to reset the counters, LC for a 64-bit cycle counter
-    // overflow and LP for 64-bit event counters where they exist.
-    registers.write(.control, 1 | 1 << 1 | 1 << 2 | 1 << 6 | (longEventCounters ? 1 << 7 : 0))
-    eventCounters = UInt8((registers.read(.control) >> 11) & 0x1f)
+    // E, LC for a 64-bit cycle counter overflow and LP for 64-bit event
+    // counters where they exist. P and C are one-shot reset bits for every
+    // event counter and the cycle counter respectively, so each is omitted
+    // whenever its reset would touch an externally owned counter. Unreserved
+    // indexed counters are then reset individually below: no profiling
+    // session observes their value before `start` writes it, but the unit's
+    // known-state invariant is preserved exactly.
+    var control: UInt64 = 1 | 1 << 6 | (longEventCounters ? 1 << 7 : 0)
+    if externallyReservedSlots & eventMask == 0 { control |= 1 << 1 }
+    if externallyReservedSlots & (1 << UInt64(ArmPmu.cycleSlot)) == 0 { control |= 1 << 2 }
+    registers.write(.control, control)
+    eventCounters = discoveredCounters
+    if externallyReservedSlots & eventMask != 0 {
+      var slot: UInt8 = 0
+      while slot < eventCounters {
+        if externallyReservedSlots & (1 << UInt64(slot)) == 0 {
+          registers.write(.select, UInt64(slot))
+          registers.write(.selectedCount, 0)
+        }
+        slot += 1
+      }
+    }
   }
 
   public func width(_ slot: UInt8) -> UInt8 {
@@ -133,9 +174,10 @@ public struct ArmPmu<Registers: ArmPmuRegisters>: CounterHardware {
   }
 
   public mutating func claim(_ selection: CounterSelection, busy: UInt64) -> UInt8? {
+    let excluded = busy | externallyReservedSlots
     guard let event = eventNumber(selection) else { return nil }
     let bits = filter(selection)
-    if selection.event == .cycles && busy & (1 << UInt64(ArmPmu.cycleSlot)) == 0 {
+    if selection.event == .cycles && excluded & (1 << UInt64(ArmPmu.cycleSlot)) == 0 {
       registers.write(.cycleFilter, bits)
       return ArmPmu.cycleSlot
     }
@@ -144,7 +186,7 @@ public struct ArmPmu<Registers: ArmPmuRegisters>: CounterHardware {
     if selection.event == .cycles && !implemented(event) { return nil }
     var slot: UInt8 = 0
     while slot < eventCounters {
-      if busy & (1 << UInt64(slot)) == 0 {
+      if excluded & (1 << UInt64(slot)) == 0 {
         registers.write(.select, UInt64(slot))
         registers.write(.selectedType, bits | event)
         return slot
@@ -180,7 +222,7 @@ public struct ArmPmu<Registers: ArmPmuRegisters>: CounterHardware {
   }
 
   public mutating func overflowed() -> UInt64 {
-    let pending = registers.read(.overflowClear) & 0xffff_ffff
+    let pending = registers.read(.overflowClear) & 0xffff_ffff & ~externallyReservedSlots
     if pending != 0 { registers.write(.overflowClear, pending) }
     return pending
   }

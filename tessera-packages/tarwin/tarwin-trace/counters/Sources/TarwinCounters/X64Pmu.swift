@@ -63,6 +63,13 @@ public struct X64Pmu<Access: X64PmuAccess>: CounterHardware {
   let extended: Bool
   let family: UInt32
   public let overflowInterrupt: Bool
+  /// Slots owned for the life of the machine composition by another
+  /// CPU-local consumer, in the same slot namespace `claim` uses. Intel
+  /// fixed counters are slots 32 up and general counters slots 0 up; AMD's
+  /// watchdog counter is general slot zero. Initialization preserves those
+  /// counters' enable, control and pending-overflow state, no claim offers
+  /// them, and overflow acknowledgment never consumes their evidence.
+  public let externallyReservedSlots: UInt64
   /// Slots started with an interrupt, for a unit without a status register.
   var armed: UInt64 = 0
   /// The general counters claimed and not released.
@@ -75,13 +82,22 @@ public struct X64Pmu<Access: X64PmuAccess>: CounterHardware {
   static var fixedBase: UInt8 { 32 }
 
 
-  /// Find this CPU's unit and stop all of it. Nil when the CPU has neither
-  /// Intel's architectural monitoring (version 2 or later) nor AMD's
-  /// counters. `overflowInterrupt` says whether the local APIC's
-  /// performance-counter vector reaches `CpuCounters.overflow`.
-  public init?(access: Access, overflowInterrupt: Bool) {
+  /// Find this CPU's unit and stop the counters profiling may own. Nil when
+  /// the CPU has neither Intel's architectural monitoring (version 2 or
+  /// later) nor AMD's counters, or when `externallyReservedSlots` names a
+  /// counter the discovered unit does not implement. A valid external
+  /// reservation (the hard-lockup watchdog's counter, in particular) is not
+  /// stopped, reconfigured or overflow-acknowledged here: taking ownership
+  /// away even during unit discovery would destroy the watchdog heartbeat
+  /// the reservation exists to protect. `overflowInterrupt` says whether
+  /// the local APIC's performance-counter vector reaches
+  /// `CpuCounters.overflow`.
+  public init?(
+    access: Access, overflowInterrupt: Bool, externallyReservedSlots: UInt64 = 0
+  ) {
     self.access = access
     self.overflowInterrupt = overflowInterrupt
+    self.externallyReservedSlots = externallyReservedSlots
     let (maximum, b, c, d) = access.cpuid(0, 0)
     let signature = access.cpuid(1, 0).0
     let baseFamily = (signature >> 8) & 0xf
@@ -106,16 +122,34 @@ public struct X64Pmu<Access: X64PmuAccess>: CounterHardware {
       fullWidthWrites = hasCapabilities && access.readMSR(X64PmuMSR.capabilities) & (1 << 13) != 0
       globalControl = true
       extended = false
-      access.writeMSR(X64PmuMSR.globalControl, 0)
-      access.writeMSR(X64PmuMSR.fixedControl, 0)
+      // Only the implemented counter bits: other status bits are not all
+      // writable. A reservation outside them is impossible ownership
+      // evidence, so the unit is refused rather than partially preserved.
+      let known: UInt64 = (1 << UInt64(general)) - 1 | ((1 << UInt64(fixed)) - 1) << 32
+      guard externallyReservedSlots & ~known == 0 else { return nil }
+      let reserved = externallyReservedSlots
+      access.writeMSR(
+        X64PmuMSR.globalControl, access.readMSR(X64PmuMSR.globalControl) & reserved)
+      let fixedControl = access.readMSR(X64PmuMSR.fixedControl)
+      var preservedFixedControl: UInt64 = 0
+      var fixedIndex: UInt64 = 0
+      while fixedIndex < UInt64(fixed) {
+        if reserved & (1 << (32 + fixedIndex)) != 0 {
+          preservedFixedControl |= fixedControl & (0xf << (4 * fixedIndex))
+        }
+        fixedIndex += 1
+      }
+      access.writeMSR(X64PmuMSR.fixedControl, preservedFixedControl)
       var index: UInt32 = 0
       while index < UInt32(general) {
-        access.writeMSR(X64PmuMSR.eventSelect + index, 0)
+        if reserved & (1 << UInt64(index)) == 0 {
+          access.writeMSR(X64PmuMSR.eventSelect + index, 0)
+        }
         index += 1
       }
-      // Only the counter bits: other status bits are not all writable.
-      let known: UInt64 = (1 << UInt64(general)) - 1 | ((1 << UInt64(fixed)) - 1) << 32
-      access.writeMSR(X64PmuMSR.globalOverflowControl, access.readMSR(X64PmuMSR.globalStatus) & known)
+      access.writeMSR(
+        X64PmuMSR.globalOverflowControl,
+        access.readMSR(X64PmuMSR.globalStatus) & known & ~reserved)
     } else if b == 0x6874_7541 && d == 0x6974_6e65 && c == 0x444d_4163 {  // AuthenticAMD
       let top = access.cpuid(0x8000_0000, 0).0
       guard top >= 0x8000_0001 else { return nil }
@@ -137,13 +171,25 @@ public struct X64Pmu<Access: X64PmuAccess>: CounterHardware {
       fixedWidth = 0
       unavailable = 0
       fullWidthWrites = true
-      if global { access.writeMSR(X64PmuMSR.amdGlobalControl, 0) }
+      let known: UInt64 = (1 << UInt64(count)) - 1
+      guard externallyReservedSlots & ~known == 0 else { return nil }
+      let reserved = externallyReservedSlots
+      if global {
+        access.writeMSR(
+          X64PmuMSR.amdGlobalControl, access.readMSR(X64PmuMSR.amdGlobalControl) & reserved)
+      }
       var index: UInt32 = 0
       while index < count {
-        access.writeMSR(X64Pmu.amdControlMSR(index, extended: extended), 0)
+        if reserved & (1 << UInt64(index)) == 0 {
+          access.writeMSR(X64Pmu.amdControlMSR(index, extended: extended), 0)
+        }
         index += 1
       }
-      if global { access.writeMSR(X64PmuMSR.amdGlobalStatusClear, access.readMSR(X64PmuMSR.amdGlobalStatus)) }
+      if global {
+        access.writeMSR(
+          X64PmuMSR.amdGlobalStatusClear,
+          access.readMSR(X64PmuMSR.amdGlobalStatus) & known & ~reserved)
+      }
     } else {
       return nil
     }
@@ -207,11 +253,12 @@ public struct X64Pmu<Access: X64PmuAccess>: CounterHardware {
   }
 
   public mutating func claim(_ selection: CounterSelection, busy: UInt64) -> UInt8? {
+    let excluded = busy | externallyReservedSlots
     if vendor == .intel {
       // Instructions and cycles have a fixed counter each.
       let index: UInt8? =
         selection.event == .instructions ? 0 : selection.event == .cycles ? 1 : nil
-      if let index, index < fixed, busy & (1 << UInt64(X64Pmu.fixedBase + index)) == 0 {
+      if let index, index < fixed, excluded & (1 << UInt64(X64Pmu.fixedBase + index)) == 0 {
         // OS (0) and USR (1) of the counter's field in IA32_FIXED_CTR_CTRL.
         pending[Int(X64Pmu.fixedBase + index)] =
           (selection.kernel ? 1 : 0) | (selection.user ? 2 : 0)
@@ -222,7 +269,7 @@ public struct X64Pmu<Access: X64PmuAccess>: CounterHardware {
     var slot: UInt8 = 0
     while slot < general {
       // Not the counter that samples precisely for another session.
-      if busy & (1 << UInt64(slot)) == 0 && slot != profiling.counter {
+      if excluded & (1 << UInt64(slot)) == 0 && slot != profiling.counter {
         // USR (16) and OS (17); the enable bit is set by `start`.
         let bits = event | (selection.user ? 1 << 16 : 0) | (selection.kernel ? 1 << 17 : 0)
         access.writeMSR(controlMSR(slot), bits)
@@ -306,16 +353,19 @@ public struct X64Pmu<Access: X64PmuAccess>: CounterHardware {
   public mutating func overflowed() -> UInt64 {
     if vendor == .intel {
       let status = access.readMSR(X64PmuMSR.globalStatus)
-      let fixedBits: UInt64 = (status >> 32) & 0x7
-      // The counter PEBS records for does not interrupt by itself.
+      let fixedBits: UInt64 = (status >> 32) & 0x7 & ~((externallyReservedSlots >> 32) & 0x7)
+      // The counter PEBS records for does not interrupt by itself. An
+      // externally owned counter is not acknowledged at all: its pending
+      // bit remains for that owner's interrupt attribution.
       let generalBits =
-        status & 0xffff_ffff & ~(profiling.counter < 32 ? 1 << UInt64(profiling.counter) : 0)
+        status & 0xffff_ffff & ~externallyReservedSlots
+        & ~(profiling.counter < 32 ? 1 << UInt64(profiling.counter) : 0)
       let acknowledge = generalBits | fixedBits << 32
       if acknowledge != 0 { access.writeMSR(X64PmuMSR.globalOverflowControl, acknowledge) }
       return generalBits | fixedBits << UInt64(X64Pmu.fixedBase)
     }
     if globalControl {
-      let status = access.readMSR(X64PmuMSR.amdGlobalStatus) & 0xffff
+      let status = access.readMSR(X64PmuMSR.amdGlobalStatus) & 0xffff & ~externallyReservedSlots
       if status != 0 { access.writeMSR(X64PmuMSR.amdGlobalStatusClear, status) }
       return status
     }

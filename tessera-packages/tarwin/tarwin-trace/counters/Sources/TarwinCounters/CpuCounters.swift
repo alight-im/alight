@@ -45,12 +45,26 @@ public struct CpuCounters<Hardware: CounterHardware & ~Copyable>: ~Copyable {
   var meterLast: UInt64 = 0
   var meterTotal: UInt64 = 0
 
+  /// Slots owned for the life of the machine composition by another
+  /// CPU-local consumer, one bit per hardware slot. The hard-lockup
+  /// watchdog is such an owner where its source is a performance counter.
+  /// The reservation is construction evidence, never session state: it is
+  /// part of every hardware claim alongside the counters sessions and the
+  /// probe instruction meter already hold, so neither path can program,
+  /// stop or fold a counter whose ownership belongs elsewhere.
+  public let externallyReservedSlots: UInt64
+
   /// The bit of the meter's slot in a claim's busy mask.
   var meterBit: UInt64 { meterSlot == 255 ? 0 : 1 << UInt64(meterSlot) }
 
-  public init(hardware: consuming Hardware, sessions: CounterSessions) {
+  public init(
+    hardware: consuming Hardware, sessions: CounterSessions,
+    externallyReservedSlots: UInt64 = 0
+  ) {
+    let hardwareReservations = hardware.externallyReservedSlots
     self.hardware = hardware
     self.sessions = sessions
+    self.externallyReservedSlots = externallyReservedSlots | hardwareReservations
     slots = InlineArray(repeating: CounterSlot())
   }
 
@@ -80,7 +94,7 @@ public struct CpuCounters<Hardware: CounterHardware & ~Copyable>: ~Copyable {
     // session is decided here, and a counter that cannot is passed over
     // for the unit's next choice. Without an overflow interrupt nothing
     // samples, and a narrow counter would wrap unseen.
-    var passed = busy | meterBit
+    var passed = busy | meterBit | externallyReservedSlots
     var chosen: (slot: UInt8, width: UInt8)?
     while chosen == nil, let slot = hardware.claim(selection, busy: passed) {
       guard slot < 64, slot < hardware.slots, passed & (1 << UInt64(slot)) == 0 else { break }
@@ -331,7 +345,7 @@ public struct CpuCounters<Hardware: CounterHardware & ~Copyable>: ~Copyable {
   public mutating func armInstructionMeter() -> Bool {
     guard meterSlot == 255,
       let selection = CounterSelection(event: .instructions, user: false, kernel: true),
-      let slot = hardware.claim(selection, busy: busy)
+      let slot = hardware.claim(selection, busy: busy | externallyReservedSlots)
     else { return false }
     hardware.start(slot, value: 0, interrupt: false)
     meterSlot = slot

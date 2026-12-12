@@ -340,3 +340,36 @@ func armEventCountersKeepExactTotalsAcrossWrapsAndSample(version: UInt64) throws
   #expect(cpu.read(first) == 640)
   #expect(cpu.read(second) == 700)
 }
+
+@Test func armExternallyReservedCounterSurvivesDiscoveryAndIsNeverServiced() throws {
+  let model = ArmModel(count: 4)
+  let reserved = UInt64(1) << 3
+  model.enabled = reserved | 1
+  model.interrupts = reserved | 1
+  model.overflow = reserved | 1
+  model.types[3] = 0x11 | 1 << 27
+  model.values[0] = 0xdead_beef
+  model.values[3] = 0x1234_5678
+  var unit = try #require(
+    ArmPmu(
+      registers: model, kernelAtEL2: true, overflowInterrupt: true,
+      externallyReservedSlots: reserved))
+  #expect(model.enabled == reserved)
+  #expect(model.interrupts == reserved)
+  #expect(model.overflow == reserved)
+  #expect(model.types[3] == 0x11 | 1 << 27)
+  #expect(model.values[3] == 0x1234_5678)
+  #expect(model.values[0] == 0)
+
+  let instructions = try selection(.instructions)
+  #expect(unit.claim(instructions, busy: 0b111) == nil)
+  model.overflow = reserved | 1
+  #expect(unit.overflowed() == 1)
+  #expect(model.overflow == reserved)
+
+  let impossible = ArmModel(count: 4)
+  #expect(
+    ArmPmu(
+      registers: impossible, kernelAtEL2: true, overflowInterrupt: true,
+      externallyReservedSlots: 1 << 4) == nil)
+}

@@ -188,3 +188,33 @@ func rvSessionsCountTheirModesAndNeverMachineMode(sscofpmf: Bool) throws {
   #expect(second.scheduledCount == 0)
   #expect((table.sessions.unscheduled(refused) ?? 0) >= 1)
 }
+
+@Test func rvExternallyReservedCounterSurvivesDiscoveryAndIsNeverServiced() throws {
+  let model = RvModel(programmable: 3)
+  let reserved = UInt64(1) << 2  // slot 2 reads hpmcounter3.
+  model.counters[2].event = 1
+  model.counters[2].value = 0x1234_5678
+  model.counters[2].running = true
+  var unit = try #require(
+    RvPmu(access: model, overflowInterrupt: true, externallyReservedSlots: reserved))
+  #expect(model.counters[2].event == 1)
+  #expect(model.counters[2].value == 0x1234_5678)
+  #expect(model.counters[2].running)
+
+  // A sampling selection cannot use cycle or instret; with hpmcounter3
+  // reserved it must choose hpmcounter4 rather than stealing the owner.
+  let sampling = try selection(.cycles, period: 4_096)
+  #expect(unit.claim(sampling, busy: 0) == 3)
+  model.pending = true
+  model.overflowFlags = 1 << 3
+  #expect(unit.overflowed() == 0)
+  #expect(model.pending)
+  model.pending = true
+  model.overflowFlags = 1 << 4
+  #expect(unit.overflowed() == 1 << 3)
+  #expect(!model.pending)
+
+  let impossible = RvModel(programmable: 3)
+  #expect(
+    RvPmu(access: impossible, overflowInterrupt: true, externallyReservedSlots: 1 << 5) == nil)
+}

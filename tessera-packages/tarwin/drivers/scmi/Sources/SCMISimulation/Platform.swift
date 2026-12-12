@@ -286,6 +286,8 @@ public struct SimulatedSCMIPowercapDomain: Equatable, Sendable {
   /// Whether capping averaging intervals can be set in protocol version 3.
   /// Version 2 has no separate bit; its PAI bit controls the one interval.
   public var canSetCai = true
+  /// Whether caps can be changed asynchronously, the attributes' bit 29.
+  public var asynchronousCapSet = false
   public var limits: [SimulatedSCMIPowercapLimit]
   public var sustainablePower: UInt32 = 0
   public var accuracy: UInt32 = 0
@@ -453,16 +455,24 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     let fault: SimulatedSCMIFault?
   }
 
+  /// The resource change one accepted asynchronous command completes. It
+  /// happens when that command completes, and only when the completion
+  /// reports success: a failed asynchronous change never happens.
+  enum DelayedEffect: Sendable {
+    case powerDomainTransition(domain: Int, state: UInt32)
+    case powercapCap(domain: Int, limit: Int, cap: UInt32)
+  }
+
   struct EventCommand: Sendable {
     let header: UInt32
     let payload: [UInt32]
     let due: UInt64
     let fault: SimulatedSCMIFault?
-    /// The power-domain transition this delayed response completes. The
-    /// state changes when the response is published, and only when the
-    /// response reports success: a failed asynchronous transition never
-    /// happens.
-    var transition: (domain: Int, state: UInt32)?
+    var effect: DelayedEffect?
+    /// Whether completion is platform-initiated wire evidence. An
+    /// asynchronous powercap command whose ignore-response flag is set
+    /// completes silently instead.
+    var publishes = true
   }
 
   struct State: Sendable {
@@ -475,8 +485,13 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     /// to publish. Platform notifications and delayed responses share the
     /// one agent-directed area, so their order is the platform's order.
     var queuedEvents: [EventCommand] = []
-    /// Whether a command-answer delayed response is outstanding. This is
-    /// distinct from a queued notification occupying the shared lane.
+    /// Asynchronous operations whose completions the caller asked not to
+    /// publish. They are not lane traffic and are never ordered behind it.
+    var silentEvents: [EventCommand] = []
+    /// Whether an asynchronous command's completion is outstanding. This
+    /// is distinct from a queued notification occupying the shared lane,
+    /// and includes a completion the caller asked the platform not to
+    /// publish.
     var delayedResponseInFlight = false
     var nanoseconds: UInt64 = 0
     var interruptAsserted = false
@@ -488,8 +503,10 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     var removed = false
     var faults: [SimulatedSCMIFault] = []
     var findings: [String] = []
-    /// Every command the platform took: protocol and message.
+    /// Every command the platform took: protocol and message. The aligned
+    /// parameter list is exact wire evidence for tests that pin a form.
     var commands: [(UInt8, UInt8)] = []
+    var commandParameters: [[UInt32]] = []
     var accesses = 0
   }
   fileprivate let state: Mutex<State>
@@ -527,6 +544,11 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
   /// The commands taken since `index`, as (protocol, message).
   public func commands(since index: Int = 0) -> [(protocol: UInt8, message: UInt8)] {
     state.withLock { $0.commands.dropFirst(index).map { (protocol: $0.0, message: $0.1) } }
+  }
+  /// The parameters of the commands taken since `index`, aligned with
+  /// `commands(since:)`.
+  public func commandParameters(since index: Int = 0) -> [[UInt32]] {
+    state.withLock { Array($0.commandParameters.dropFirst(index)) }
   }
   public var clocks: [SimulatedSCMIClock] { state.withLock { $0.configuration.clocks } }
   public var regulators: [SimulatedSCMIRegulator] {
@@ -724,11 +746,15 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
           || (message == 0xc && id == SCMIProtocolID.clock)
           || (message == 0x5 && id == SCMIProtocolID.pinControl)
           || ((message == 0x3 || message == 0x7 || message == 0x8) && id == SCMIProtocolID.sensor)
-        let isAsynchronousRead =
+        let powercapFlags =
+          parameters?.count == 3 ? parameters?[1] : parameters?.count == 4 ? parameters?[2] : nil
+        let wantsAsynchronousResponse =
           (id == SCMIProtocolID.sensor && message == 0x6 && parameters?.count == 2
             && (parameters?[1] ?? 0) & 1 != 0)
           || (id == SCMIProtocolID.powerDomain && message == 0x4 && parameters?.count == 3
             && (parameters?[0] ?? 0) & 1 != 0)
+          || (id == SCMIProtocolID.powercap && message == 0x5
+            && (powercapFlags ?? 0) & 2 != 0 && (powercapFlags ?? 0) & 1 == 0)
         let first = state.faults[0]
         let delayedFault: Bool
         switch first {
@@ -736,7 +762,7 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
           delayedFault = true
         default: delayedFault = false
         }
-        if delayedFault ? isAsynchronousRead : first != .endlessList || isList {
+        if delayedFault ? wantsAsynchronousResponse : first != .endlessList || isList {
           fault = state.faults.removeFirst()
           if case .busy(let times) = fault, times > 1 {
             state.faults.insert(.busy(times - 1), at: 0)
@@ -764,7 +790,7 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       return
     }
     let header = UInt32(message) | UInt32(SCMIProtocolID.sensor) << 10 | UInt32(3) << 8
-    let event = EventCommand(header: header, payload: payload, due: due, fault: nil)
+    let event = EventCommand(header: header, payload: payload, due: due, fault: nil, effect: nil)
     if state.pendingEvent == nil {
       state.pendingEvent = event
     } else {
@@ -773,14 +799,49 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     finishEvent(&state)
   }
 
+  /// Applies the resource change of one completed asynchronous command.
+  private static func applyDelayedEffect(
+    _ state: inout State, _ effect: DelayedEffect, payload: [UInt32]
+  ) {
+    guard payload[0] == 0 else { return }
+    switch effect {
+    case .powerDomainTransition(let domain, let domainState):
+      state.configuration.domains[domain].state = domainState
+      state.configuration.domains[domain].history.append(domainState == 0 ? "on" : "off")
+    case .powercapCap(let domain, let limit, let cap):
+      state.configuration.powercapDomains[domain].limits[limit].cap = cap
+      state.configuration.powercapDomains[domain].history.append(
+        (limit == 0 ? "cap" : "cpl\(limit) cap") + " \(cap)")
+    }
+  }
+
+  /// Completes silent asynchronous operations waiting behind lane traffic.
+  /// They are not wire events, so a publishable notification or response
+  /// back-pressured by the agent cannot delay their resource changes.
+  private static func finishQueuedSilentEvents(_ state: inout State) {
+    var index = 0
+    while index < state.silentEvents.count {
+      let event = state.silentEvents[index]
+      guard state.nanoseconds >= event.due else {
+        index += 1
+        continue
+      }
+      state.silentEvents.remove(at: index)
+      var payload = event.payload
+      if case .delayedStatus(let code)? = event.fault { payload[0] = status(code) }
+      if let effect = event.effect { applyDelayedEffect(&state, effect, payload: payload) }
+      state.delayedResponseInFlight = false
+    }
+  }
+
   /// Publishes a delayed response whose time has come. The platform may
   /// use the agent-directed area only while the agent has published it
   /// free; a consumed previous event therefore back-pressures the lane
-  /// rather than being overwritten.
+  /// rather than being overwritten. A silent asynchronous completion needs
+  /// no lane, but its resource change still waits for the operation's time.
   private static func finishEvent(_ state: inout State) {
-    guard let event = state.pendingEvent, state.nanoseconds >= event.due,
-      state.eventArea.count > 7, state.eventArea[1] & 1 != 0
-    else { return }
+    finishQueuedSilentEvents(&state)
+    guard let event = state.pendingEvent, state.nanoseconds >= event.due else { return }
     state.pendingEvent = nil
     var length = UInt32(4 + 4 * event.payload.count)
     var header = event.header
@@ -791,6 +852,10 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     case .delayedShort?: length = 8
     case .delayedLength(let other)?: length = other
     default: break
+    }
+    guard state.eventArea.count > 7, state.eventArea[1] & 1 != 0 else {
+      state.pendingEvent = event
+      return
     }
     guard payload.count <= state.eventArea.count - 7 else {
       state.findings.append("the model's event does not fit the event lane")
@@ -805,11 +870,7 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     if header >> 8 & 3 == 2 {
       state.delayedResponseInFlight = false
       state.delayedResponses += 1
-      if let transition = event.transition, payload[0] == 0 {
-        state.configuration.domains[transition.domain].state = transition.state
-        state.configuration.domains[transition.domain].history.append(
-          transition.state == 0 ? "on" : "off")
-      }
+      if let effect = event.effect { applyDelayedEffect(&state, effect, payload: payload) }
     } else {
       state.sensorNotifications += 1
     }
@@ -828,20 +889,27 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
     let id = UInt8(command.header >> 10 & 0xff)
     let message = UInt8(command.header & 0xff)
     state.commands.append((id, message))
+    state.commandParameters.append(command.parameters ?? [])
     var answer: [UInt32]
     var delayedPayload: [UInt32]?
-    var delayedTransition: (domain: Int, state: UInt32)?
+    var delayedEffect: DelayedEffect?
+    var delayedPublishes = true
     if let parameters = command.parameters {
-      let wantsAsynchronousSensorRead =
-        id == SCMIProtocolID.sensor && message == 0x6 && parameters.count == 2
-        && parameters[1] & 1 != 0
+      let powercapFlags =
+        parameters.count == 3 ? parameters[1] : parameters.count == 4 ? parameters[2] : 0
+      let wantsAsynchronousCommand =
+        (id == SCMIProtocolID.sensor && message == 0x6 && parameters.count == 2
+          && parameters[1] & 1 != 0)
+        || (id == SCMIProtocolID.powerDomain && message == 0x4 && parameters.count == 3
+          && parameters[0] & 1 != 0)
+        || (id == SCMIProtocolID.powercap && message == 0x5 && powercapFlags & 2 != 0)
       switch command.fault {
       case .busy?: answer = [status(-6)]
       case .status(let code)?: answer = [status(code)]
       default:
-        if wantsAsynchronousSensorRead, state.delayedResponseInFlight {
-          // The model advertises one pending sensor request in its
-          // protocol attributes. A retry of one the agent timed out is
+        if wantsAsynchronousCommand, state.delayedResponseInFlight {
+          // The model carries one outstanding asynchronous command on the
+          // agent-directed lane. A retry of one the agent timed out is
           // therefore busy until the platform finishes the first, rather
           // than silently becoming two outstanding requests.
           answer = [status(-6)]
@@ -849,13 +917,13 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
           answer = run(
             &state.configuration, room: state.area.count - 7, findings: &state.findings, id,
             message, parameters, endless: command.fault == .endlessList, delayed: &delayedPayload,
-            delayedTransition: &delayedTransition)
+            delayedEffect: &delayedEffect, delayedPublishes: &delayedPublishes)
         }
       }
     } else {
       answer = [status(-10)]
     }
-    if delayedPayload == nil { delayedTransition = nil }
+    if delayedPayload == nil { delayedEffect = nil }
     let room = state.area.count - 7
     if answer.count > room {
       state.findings.append("the model's answer does not fit the area")
@@ -879,23 +947,28 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       state.interrupts += 1
     }
     if let delayedPayload {
-      guard state.configuration.hasEventChannel,
-        delayedPayload.count <= state.eventArea.count - 7
+      guard !delayedPublishes
+        || (state.configuration.hasEventChannel && delayedPayload.count <= state.eventArea.count - 7)
       else {
         state.findings.append("the model's delayed response does not fit the event lane")
         return
       }
       var eventDelay = state.configuration.delayedResponseNanoseconds
       if case .delayedLate(let nanoseconds)? = command.fault { eventDelay = nanoseconds }
-      let event = EventCommand(
+      var event = EventCommand(
         header: (command.header & ~(UInt32(3) << 8)) | (UInt32(2) << 8), payload: delayedPayload,
         due: state.nanoseconds &+ eventDelay,
-        fault: command.fault, transition: delayedTransition)
+        fault: command.fault, effect: delayedEffect)
+      event.publishes = delayedPublishes
       state.delayedResponseInFlight = true
-      if state.pendingEvent == nil {
-        state.pendingEvent = event
+      if event.publishes {
+        if state.pendingEvent == nil {
+          state.pendingEvent = event
+        } else {
+          state.queuedEvents.append(event)
+        }
       } else {
-        state.queuedEvents.append(event)
+        state.silentEvents.append(event)
       }
       finishEvent(&state)
     }
@@ -1106,7 +1179,8 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
   private static func run(
     _ configuration: inout SimulatedSCMIConfiguration, room: Int, findings: inout [String],
     _ id: UInt8, _ message: UInt8, _ parameters: [UInt32], endless: Bool,
-    delayed: inout [UInt32]?, delayedTransition: inout (domain: Int, state: UInt32)?
+    delayed: inout [UInt32]?, delayedEffect: inout DelayedEffect?,
+    delayedPublishes: inout Bool
   ) -> [UInt32] {
     let perAnswer = configuration.entriesPerAnswer
     func expects(_ count: Int) -> Bool {
@@ -1521,6 +1595,7 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       if domain.canSetCap { attributes |= 1 << 27 }
       if domain.canMeasure { attributes |= 1 << 26 }
       if domain.canSetMai { attributes |= 1 << 25 }
+      if domain.asynchronousCapSet { attributes |= 1 << 29 }
       if long { attributes |= 1 << 28 }
       if major >= 3 {
         if domain.canSetCai { attributes |= 1 << 20 }
@@ -1568,11 +1643,27 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
       let capCanBeSet =
         domain.limits.count == 1 ? domain.canSetCap : domain.limits[limit].canSetCap
       guard capCanBeSet else { return [status(-1)] }
-      guard flags == 0 else { return [status(-1)] }  // No delayed answers.
+      // Bits one and zero are the asynchronous request and suppression of
+      // its delayed response; every other flag is reserved rather than a
+      // platform extension the model can invent.
+      guard flags & ~UInt32(3) == 0 else { return [status(-2)] }
       guard cap == 0
         || cap >= domain.limits[limit].minimumPowerCap
           && cap <= domain.limits[limit].maximumPowerCap
       else { return [status(-2)] }
+      if flags & 2 != 0 {
+        guard domain.asynchronousCapSet else { return [status(-1)] }
+        let publishes = flags & 1 == 0
+        guard !publishes || configuration.hasEventChannel else { return [status(-1)] }
+        // The immediate answer is bare acceptance. The completion repeats
+        // the domain and cap; protocol version 3 then names the CPL too.
+        // The cap itself changes when that completion arrives, and a
+        // failed completion means the change never happened.
+        delayed = version3 ? [0, parameters[0], cap, UInt32(limit)] : [0, parameters[0], cap]
+        delayedEffect = .powercapCap(domain: index, limit: limit, cap: cap)
+        delayedPublishes = publishes
+        return [0]
+      }
       configuration.powercapDomains[index].limits[limit].cap = cap
       configuration.powercapDomains[index].history.append(
         (limit == 0 ? "cap" : "cpl\(limit) cap") + " \(cap)")
@@ -1965,7 +2056,7 @@ public final class SimulatedSCMIPlatform: MmioRegisterBackend, SCMIDoorbell {
         // completes when the delayed response is published; one the
         // platform reports as failed never happens.
         delayed = [0]
-        delayedTransition = (domain: index, state: parameters[2])
+        delayedEffect = .powerDomainTransition(domain: index, state: parameters[2])
         return [0]
       }
       guard domain.synchronous else { return [status(-1)] }

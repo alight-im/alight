@@ -372,6 +372,9 @@ public struct SCMIPowercaps: Sendable {
       try platform.powercapCap(domain: domain, limit: limit)
     }
   }
+  /// Keeps the power limit inside `cap`; the limit has that ceiling when
+  /// this returns, whether the platform performed the change before its
+  /// answer or completed it with the asynchronous form's delayed response.
   public func setCap(domain: Int, limit: Int = 0, cap: UInt32) -> Result<Void, DriverError> {
     agent.running { platform throws(DriverError) in
       try platform.setPowercapCap(domain: domain, limit: limit, cap: cap)

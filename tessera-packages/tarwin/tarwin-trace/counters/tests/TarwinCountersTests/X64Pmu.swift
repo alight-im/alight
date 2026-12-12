@@ -397,3 +397,54 @@ func x64SessionsCountTheirModesExactlyAcrossWrapsAndSample(_ machine: X64Case) t
   #expect(cpu.read(forged) == 0)
   #expect(model.faults.isEmpty)
 }
+
+@Test func x64IntelExternallyReservedFixedCounterSurvivesDiscoveryAndOverflowService() throws {
+  let model = X64Model(.intel)
+  let reserved = UInt64(1) << 34  // Intel fixed counter 2, the preferred watchdog counter.
+  model.fixedControl = 0xf | 0xb << 8
+  model.globalControl = 0xf | reserved
+  model.fixedValue[2] = 0x1234_5678
+  model.status = reserved | 1 << 32
+  var unit = try #require(
+    X64Pmu(access: model, overflowInterrupt: true, externallyReservedSlots: reserved))
+  #expect(model.globalControl == reserved)
+  #expect(model.fixedControl == 0xb << 8)
+  #expect(model.fixedValue[2] == 0x1234_5678)
+  #expect(model.status == reserved)
+  #expect(model.select.allSatisfy { $0 == 0 })
+
+  // A later overflow of the watchdog counter is not acknowledged or even
+  // reported as a profiling overflow; an unreserved fixed overflow beside
+  // it is still serviced exactly.
+  model.status = reserved | 1 << 32
+  #expect(unit.overflowed() == 1 << 32)
+  #expect(model.status == reserved)
+  #expect(model.faults.isEmpty)
+}
+
+@Test func x64ReservationsAreNeverOfferedAndImpossibleReservationsAreRefused() throws {
+  let intel = X64Model(.intel, general: 1)
+  var unit = try #require(
+    X64Pmu(access: intel, overflowInterrupt: true, externallyReservedSlots: 1 << 32))
+  let instructions = try selection(.instructions)
+  #expect(unit.claim(instructions, busy: 0) == 0)
+  #expect(unit.claim(instructions, busy: 1) == nil)
+  #expect(intel.fixedControl == 0)
+
+  // AMD's watchdog owns programmable counter zero. Discovery preserves its
+  // global enable and pending overflow while claims start at counter one.
+  let amd = X64Model(.amd)
+  amd.globalControl = 0x3f
+  amd.status = 3
+  var amdUnit = try #require(
+    X64Pmu(access: amd, overflowInterrupt: true, externallyReservedSlots: 1))
+  #expect(amd.globalControl == 1)
+  #expect(amd.status == 1)
+  #expect(amdUnit.claim(instructions, busy: 0) == 1)
+  #expect(amdUnit.overflowed() == 0)
+  #expect(amd.status == 1)
+
+  let impossible = X64Model(.intel, fixed: 0)
+  #expect(
+    X64Pmu(access: impossible, overflowInterrupt: true, externallyReservedSlots: 1 << 32) == nil)
+}

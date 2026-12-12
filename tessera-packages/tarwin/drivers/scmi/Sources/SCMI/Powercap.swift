@@ -1,10 +1,12 @@
 // The SCMI powercap protocol behind the channel (Arm DEN 0056): the power
 // ceilings the platform keeps its powercap domains inside, in the power
-// unit the domain's attributes publish. Only the synchronous commands are
-// used. An asynchronous cap change (the attributes' asynchronous bit) is
-// never requested because this channel carries no delayed answers, the
-// fastchannel bits remain discovery evidence for the same reason, and the
-// change notifications need the platform's own channel to the agent.
+// unit the domain's attributes publish. A cap change whose domain advertises
+// the asynchronous form uses it when the composition carries the
+// agent-directed lane: the immediate answer is bare acceptance and the
+// delayed response of the same token is the completion. Without that lane
+// the command's synchronous form remains the protocol's fallback. The
+// fastchannel bits remain discovery evidence, and the change notifications
+// need protocol-specific subscription and routing.
 //
 // Protocol version 2 calls one power averaging interval the PAI and uses
 // it both for measurement and enforcement. Version 3 separates the two as
@@ -130,6 +132,12 @@ extension SCMIPlatform {
     static let cpcAttributes: UInt8 = 0xd
     static let caiGet: UInt8 = 0xe
     static let caiSet: UInt8 = 0xf
+    /// The attributes word's asynchronous-cap evidence and the flags word's
+    /// asynchronous-form bit. Bit zero of the flags suppresses the delayed
+    /// response; this driver never suppresses the completion evidence it
+    /// needs before answering the caller.
+    static let asynchronousCapSet: UInt32 = 1 << 29
+    static let asynchronousSet: UInt32 = 1 << 1
     static let capConfiguration: UInt32 = 1 << 27
     static let monitoring: UInt32 = 1 << 26
     static let maiConfiguration: UInt32 = 1 << 25
@@ -164,6 +172,7 @@ struct PowercapDomainWireDescription: Equatable, Sendable {
   var maximumMeasurementAveragingInterval: UInt32
   var measurementAveragingIntervalStep: UInt32
   var canSetCappingAveragingInterval: Bool
+  var asynchronousCapSet: Bool
   var limits: [PowercapLimitWireDescription]
   var sustainablePower: UInt32
   var accuracy: UInt32
@@ -375,6 +384,7 @@ extension SCMIPlatform {
       maximumMeasurementAveragingInterval: answer[6],
       measurementAveragingIntervalStep: answer[7],
       canSetCappingAveragingInterval: canSetCai,
+      asynchronousCapSet: attributes & PowercapWire.asynchronousCapSet != 0,
       limits: limits,
       sustainablePower: answer[11], accuracy: answer[12], parent: answer[13])
     powercapDescriptions[domain] = description
@@ -433,11 +443,17 @@ extension SCMIPlatform {
     return answer[0]
   }
 
-  /// Keeps one of the domain's power limits inside `cap`. A ceiling
-  /// outside the bounds the platform described is refused before the
-  /// platform is asked, except zero, which the protocol defines as
-  /// disabling that power limit. The synchronous form is the only one this
-  /// channel can run.
+  /// Keeps one of the domain's power limits inside `cap`; the limit has
+  /// that ceiling when this returns. A ceiling outside the bounds the
+  /// platform described is refused before the platform is asked, except
+  /// zero, which the protocol defines as disabling that power limit. A
+  /// domain advertising the asynchronous form is changed through it when
+  /// the agent-directed lane can carry its completion: the flags' bit one
+  /// asks for the asynchronous form, the immediate answer is bare
+  /// acceptance and the delayed response repeats the domain, cap and (in
+  /// protocol version 3) CPL identifier. Without the lane the synchronous
+  /// form remains the protocol's fallback rather than a completion being
+  /// promised early.
   mutating func setPowercapCap(domain: Int, limit: Int = 0, cap: UInt32) throws(DriverError) {
     let id = try powercapResource(domain)
     let wire = try powercapWireDescription(domain: domain)
@@ -448,11 +464,36 @@ extension SCMIPlatform {
     guard cap == 0 || cap >= powerLimit.minimumPowerCap && cap <= powerLimit.maximumPowerCap else {
       throw .invalidRequest("the powercap limit's bounds do not hold that cap")
     }
-    let parameters =
-      powercap!.major >= 3 ? [id, UInt32(limit), 0, cap] : [id, 0, cap]
-    _ = try channel.call(
-      SCMIProtocolID.powercap, PowercapWire.capSet, parameters,
-      "setting a powercap domain's cap")
+    let version3 = powercap!.major >= 3
+    let what = "setting a powercap domain's cap"
+    let delayedPayloadWords = version3 ? 4 : 3
+    if wire.asynchronousCapSet, let eventChannel = events,
+      eventChannel.capacity >= delayedPayloadWords
+    {
+      let parameters =
+        version3
+        ? [id, UInt32(limit), PowercapWire.asynchronousSet, cap]
+        : [id, PowercapWire.asynchronousSet, cap]
+      let completion = try callWithDelayedResponse(
+        SCMIProtocolID.powercap, PowercapWire.capSet, parameters,
+        atLeast: delayedPayloadWords - 1, what)
+      if version3 {
+        guard completion.count == 3, completion[0] == id, completion[2] == UInt32(limit) else {
+          throw .hardware(
+            completion.first ?? UInt32(completion.count),
+            "the platform's delayed powercap completion names another domain or limit")
+        }
+      } else {
+        guard completion.count == 2, completion[0] == id else {
+          throw .hardware(
+            completion.first ?? UInt32(completion.count),
+            "the platform's delayed powercap completion names another domain")
+        }
+      }
+      return
+    }
+    let parameters = version3 ? [id, UInt32(limit), 0, cap] : [id, 0, cap]
+    _ = try channel.call(SCMIProtocolID.powercap, PowercapWire.capSet, parameters, what)
   }
 
   /// The interval the domain averages power measurements over, in

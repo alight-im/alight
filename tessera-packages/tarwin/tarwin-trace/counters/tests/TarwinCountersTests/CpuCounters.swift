@@ -184,3 +184,19 @@ import Testing
   #expect(cpu.read(token) == 100_000)
   #expect(samples == 10)
 }
+
+@Test func externallyReservedCountersAreNeverClaimedBySessionsOrMeter() throws {
+  let table = try #require(Table(capacity: 64))
+  let unit = ModelUnit(count: 1, bits: 48)
+  var cpu = CpuCounters(
+    hardware: ModelHardware(unit: unit, externallyReservedSlots: 1), sessions: table.sessions)
+  #expect(cpu.externallyReservedSlots == 1)
+  cpu.switched(thread: 1, process: 1)
+  let token = cpu.start(.thread, target: 1, try selection(.cycles))
+  #expect(cpu.scheduledCount == 0)
+  #expect((table.sessions.unscheduled(token) ?? 0) >= 1)
+  let meterArmed = cpu.armInstructionMeter()
+  #expect(!meterArmed)
+  #expect(unit.counters[0].selection == nil)
+  #expect(unit.counters[0].running == false)
+}

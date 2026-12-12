@@ -85,6 +85,15 @@ public struct CounterSelection: Sendable, Equatable {
 public protocol CounterHardware: ~Copyable {
   /// Counters this unit has, at most 64.
   var slots: UInt8 { get }
+  /// Slots owned for the life of the machine composition by another
+  /// CPU-local consumer, one bit per slot. The hard-lockup watchdog is such
+  /// an owner where its source is a performance counter. A unit with no
+  /// external owner reports zero; a unit that does have one must never offer
+  /// the slot from `claim` nor acknowledge its overflow as profiling
+  /// evidence. `CpuCounters` also places this mask in the `busy` evidence it
+  /// passes, so a session or the probe meter cannot steal the slot even if
+  /// the machine is composed through a backend that merely reports it.
+  var externallyReservedSlots: UInt64 { get }
   /// Whether a counter can interrupt when it overflows. Without it nothing
   /// can sample and only a 64-bit counter can count.
   var overflowInterrupt: Bool { get }
@@ -169,6 +178,8 @@ public struct PreciseSample: Sendable, Equatable {
 }
 
 extension CounterHardware where Self: ~Copyable {
+  public var externallyReservedSlots: UInt64 { 0 }
+
   public mutating func detachSampling(
     _ slot: UInt8, _ selection: CounterSelection, remaining: UInt64
   ) -> Bool { false }

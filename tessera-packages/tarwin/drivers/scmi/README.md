@@ -137,15 +137,19 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   CPL0 agreement with the domain attributes are checked, and operations
   carry the exact CPL identifier. Cap zero disables a limit as the
   protocol defines, rather than being rejected merely because it is below
-  the configurable range. The system-power protocol controls the one system rather
+  the configurable range. A domain advertising asynchronous cap changes
+  uses that form when the agent-directed lane can carry its completion:
+  the immediate answer is bare acceptance, the delayed response of the
+  same token is the completion evidence, and version 2 and version 3's
+  different domain, cap and CPL payloads are checked exactly. Without the
+  lane the synchronous command remains the protocol's fallback. The
+  system-power protocol controls the one system rather
   than numbered resources: power-up is evidence the platform reports,
   never a transition a running system can ask for, and a state outside
   the specification's values is refused before the wire in one direction
-  and malformed evidence in the other. Both protocols use only the
-  synchronous commands: an asynchronous cap change is never requested
-  because no powercap operation has been given delayed-response semantics,
-  while their change notifications and the system-power transition
-  notification still need protocol-specific subscription and routing.
+  and malformed evidence in the other. Powercap change notifications and
+  the system-power transition notification still need protocol-specific
+  subscription and routing.
   Statuses become
   `DriverError`s: not supported is `unsupported`; not found, denied and
   bad parameters are `invalidRequest`; the rest is `hardware`.
@@ -181,15 +185,17 @@ families, by way of the manager and `PowerControl` (DeviceKit.md 9.2).
   direction and interrupt line; asynchronous sensor reads are accepted
   immediately and their delayed responses are published after the modeled
   delay, including the repeated sensor identifier and exact scalar or
-  per-axis reading shape. Asynchronous power-domain transitions complete
-  the same way: the state itself changes when the delayed response is
-  published, and one the platform reports as failed never happens.
+  per-axis reading shape. Asynchronous power-domain transitions and
+  powercap cap changes complete the same way: the resource itself changes
+  when the delayed response is published, and one the platform reports as
+  failed never happens. A powercap command that suppresses its delayed
+  response completes silently after the same modeled delay.
   Sensor trip-point and continuous-update notifications share the same
   lane in FIFO order, back-pressured while the agent owns it, and the
   test side can emit their exact wire payloads.
   Its delayed-response faults cover late, foreign-token, error-status and
-  truncated completions; the model answers a further asynchronous read
-  busy while its advertised one-request pending capacity is occupied.
+  truncated completions; the model answers a further asynchronous command
+  busy while its one outstanding asynchronous command is occupied.
 
 ## Evidence
 
@@ -213,7 +219,11 @@ ordering, version 2 behavior and malformed inventory evidence;
 `PowerDomainAsyncTests` asynchronous power-domain transitions through
 the event lane, synchronous-form preservation on domains that have it,
 refusals before the platform is asked and malformed or failed delayed
-completions; `DescriptionTests` the flattened-device-tree pin states;
+completions; `PowercapAsyncTests` version 2 and version 3 asynchronous
+cap wire forms and completions, synchronous fallback without a usable
+event lane, interleaved sensor notifications, malformed or failed delayed
+completions and the cap's completion-time state change; `DescriptionTests`
+the flattened-device-tree pin states;
 `DriverTests` the lifecycle and the channel against a platform that
 misbehaves; `ScaleTests` what each operation costs the platform, the same
 with 2 and with 60,000 resources of each kind, pin-control operations
@@ -228,9 +238,7 @@ the specification (Arm DEN 0056) and nothing holds it to a real platform.
 
 - Notification subscription and event dispatch outside sensors. Sensor
   trip-point and continuous-update notifications exist, but power-domain,
-  performance, powercap and system-power notifications do not. Powercap
-  operations still use only synchronous forms: no cap change requests the
-  asynchronous form.
+  performance, powercap and system-power notifications do not.
 - Other transports (virtio, OP-TEE, ACPI PCC) and per-protocol channels.
 - The performance protocol's fastchannels, its statistics region and its
   change notifications, and the powercap protocol's fastchannels and change

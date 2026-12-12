@@ -32,6 +32,12 @@ public struct RvPmu<Access: RvPmuAccess>: CounterHardware {
   public let counters: UInt8
   /// Sscofpmf: counters can interrupt on overflow.
   public let overflowInterrupt: Bool
+  /// Firmware counter slots owned for the life of the machine composition
+  /// by another hart-local consumer, one bit per slot. The hard-lockup
+  /// watchdog is such an owner. Initialization does not stop or reset those
+  /// counters, no claim offers them, and their sticky overflow flags are
+  /// never reported as profiling samples.
+  public let externallyReservedSlots: UInt64
   /// Per counter: the CSR it is read through (zero for a firmware counter
   /// or one out of range) and its width.
   var csr: InlineArray<64, UInt16> = InlineArray(repeating: 0)
@@ -42,12 +48,14 @@ public struct RvPmu<Access: RvPmuAccess>: CounterHardware {
 
 
   /// Ask the firmware for its counters. Nil when it has no performance
-  /// monitoring extension or no hardware counter. `overflowInterrupt` is
+  /// monitoring extension, no hardware counter, or an external reservation
+  /// that does not name a hardware counter slot. `overflowInterrupt` is
   /// whether the CPU has Sscofpmf and its interrupt reaches
   /// `CpuCounters.overflow`.
-  public init?(access: Access, overflowInterrupt: Bool) {
+  public init?(access: Access, overflowInterrupt: Bool, externallyReservedSlots: UInt64 = 0) {
     self.access = access
     self.overflowInterrupt = overflowInterrupt
+    self.externallyReservedSlots = externallyReservedSlots
     let (error, count) = access.sbi(RvPmuFunction.counters, 0, 0, 0, 0, 0)
     guard error == 0, count != 0 else { return nil }
     counters = UInt8(count > 64 ? 64 : count)
@@ -67,9 +75,11 @@ public struct RvPmu<Access: RvPmuAccess>: CounterHardware {
       }
       index += 1
     }
-    guard usable else { return nil }
-    // Whatever an earlier kernel left running: stop and reset.
-    _ = access.sbi(RvPmuFunction.stop, 0, hardwareMask, 1, 0, 0)
+    guard usable, externallyReservedSlots & ~hardwareMask == 0 else { return nil }
+    // Whatever an earlier kernel left running and this composition may own:
+    // stop and reset it. An externally owned counter is deliberately outside
+    // the mask, so discovery cannot destroy its event, value or heartbeat.
+    _ = access.sbi(RvPmuFunction.stop, 0, hardwareMask & ~externallyReservedSlots, 1, 0, 0)
   }
 
   var hardwareMask: UInt64 {
@@ -101,7 +111,7 @@ public struct RvPmu<Access: RvPmuAccess>: CounterHardware {
       event = 2 << 16
       data = selection.raw
     }
-    var available = hardwareMask & ~busy
+    var available = hardwareMask & ~busy & ~externallyReservedSlots
     if selection.period != 0 {
       // `cycle` and `instret` have no overflow flag; only the programmable
       // counters can sample.
@@ -146,17 +156,28 @@ public struct RvPmu<Access: RvPmuAccess>: CounterHardware {
   public mutating func overflowed() -> UInt64 {
     guard overflowInterrupt else { return 0 }
     // Bit n of scountovf is hpmcounter n; find the slots read through them.
+    // The single local-counter-overflow pending bit is shared by every
+    // owner. Clear it only when no externally owned overflow is present:
+    // otherwise this profiling drain would destroy the evidence the other
+    // owner's claim requires before that owner has run. Profiling counters
+    // present in the same snapshot are still reported and restarted; the
+    // interrupt then correctly remains pending for the external owner.
     let flags = access.readOverflow()
-    access.clearOverflowPending()
     var result: UInt64 = 0
+    var externalPending = false
     var index = 0
     while index < Int(counters) {
       let number = csr[index]
       if number >= 0xc03, flags & (1 << UInt64(number - 0xc00)) != 0 {
-        result |= 1 << UInt64(index)
+        if externallyReservedSlots & (1 << UInt64(index)) == 0 {
+          result |= 1 << UInt64(index)
+        } else {
+          externalPending = true
+        }
       }
       index += 1
     }
+    if !externalPending { access.clearOverflowPending() }
     return result
   }
 

@@ -70,6 +70,13 @@ final class ModelUnit {
 
 struct ModelHardware: CounterHardware {
   let unit: ModelUnit
+  let externallyReservedSlots: UInt64
+
+  init(unit: ModelUnit, externallyReservedSlots: UInt64 = 0) {
+    self.unit = unit
+    self.externallyReservedSlots = externallyReservedSlots
+  }
+
   var slots: UInt8 { UInt8(unit.counters.count) }
   var overflowInterrupt: Bool { unit.canInterrupt }
   func width(_ slot: UInt8) -> UInt8 { unit.bits }
