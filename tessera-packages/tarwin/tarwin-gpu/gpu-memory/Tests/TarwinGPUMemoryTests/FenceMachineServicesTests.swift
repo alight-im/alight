@@ -49,14 +49,38 @@ private final class Ledger: DonationScheduler {
   }
 }
 
-/// The pinned graph, donation table, pin table and memory composition a
-/// kernel image holds. The machine values are cheap references into this
-/// rig, exactly as call-machine values are references into a kernel image.
+private struct FenceSignalRecord {
+  var count = 0
+  var firstCpu: UInt64 = 0, firstFence: UInt64 = 0, firstValue: UInt64 = 0
+  var secondCpu: UInt64 = 0, secondFence: UInt64 = 0, secondValue: UInt64 = 0
+}
+
+private func recordFenceSignal(
+  _ context: UnsafeMutableRawPointer, _ cpu: UInt64, _ fence: UInt64, _ value: UInt64
+) {
+  let record = context.assumingMemoryBound(to: FenceSignalRecord.self)
+  if record.pointee.count == 0 {
+    record.pointee.firstCpu = cpu
+    record.pointee.firstFence = fence
+    record.pointee.firstValue = value
+  } else if record.pointee.count == 1 {
+    record.pointee.secondCpu = cpu
+    record.pointee.secondFence = fence
+    record.pointee.secondValue = value
+  }
+  record.pointee.count += 1
+}
+
+/// The pinned graph, donation table, pin table, memory composition and trace
+/// edge a kernel image holds. The machine values are cheap references into
+/// this rig, exactly as call-machine values are references into a kernel image.
 private final class ServiceRig {
   let harness: Harness
   let graph: WaitDonation
   let fences: FenceDonation
   let scheduler: Ledger
+  let signalRecord: UnsafeMutablePointer<FenceSignalRecord>
+  let signalTrace: GpuFenceSignalTraceEdge
   private let frees: [() -> Void]
 
   init() {
@@ -87,6 +111,11 @@ private final class ServiceRig {
       groups: buffer(4) { FenceDonationGroup() }, workers: buffer(8) { FenceDonationWorker() },
       entryIndex: buffer(power(8)) { -1 }, groupIndex: buffer(power(4)) { -1 },
       workerIndex: buffer(power(8)) { -1 })!
+    signalRecord = UnsafeMutablePointer<FenceSignalRecord>.allocate(capacity: 1)
+    signalRecord.initialize(to: FenceSignalRecord())
+    frees.append { signalRecord.deallocate() }
+    signalTrace = GpuFenceSignalTraceEdge(
+      context: UnsafeMutableRawPointer(signalRecord), report: recordFenceSignal)
     self.frees = frees
   }
 
@@ -96,7 +125,7 @@ private final class ServiceRig {
 /// The smallest machine needed to exercise the production default witnesses.
 /// Every unrelated hook fatal-errors: these tests prove composition, not the
 /// rest of the call layer.
-private final class ServiceMachine: GpuFenceServiceMachine {
+private final class ServiceMachine: GpuFenceTraceServiceMachine {
   typealias Copy = DeadCopy
   typealias Word = DeadWord
   typealias GpuFenceScheduler = Ledger
@@ -106,7 +135,8 @@ private final class ServiceMachine: GpuFenceServiceMachine {
 
   var copy: DeadCopy { DeadCopy() }
   var userRange: Range<UInt64> { 0..<0x8000 }
-  var cpuSlot: Int { 0 }
+  var cpu = 0
+  var cpuSlot: Int { cpu }
   var threadSlot: Int { 0 }
   var waitPriority: UInt32 { UInt32(SchedClass.background) }
 
@@ -114,6 +144,7 @@ private final class ServiceMachine: GpuFenceServiceMachine {
   var gpuFenceScheduler: Ledger { rig.scheduler }
   var gpuFenceWordPins: FenceWordPins { rig.harness.pins }
   var gpuFenceWorkerThread: UInt64 { 1 }
+  var gpuFenceSignalTrace: GpuFenceSignalTraceEdge { rig.signalTrace }
 
   func withGpuFenceWaitDonation<R>(_ body: (borrowing WaitDonation) -> R) -> R {
     body(rig.graph)
@@ -155,7 +186,6 @@ private final class ServiceMachine: GpuFenceServiceMachine {
     _ policy: ThreadPolicy, toThread thread: UInt64,
     of process: UnsafeMutablePointer<ProcessCallState>
   ) -> ThreadApplyResult { fatalError() }
-  func fenceSignaled(fence koid: UInt64, value: UInt64) { fatalError() }
 }
 
 /// The production machine composition joins the two halves a kernel would
@@ -266,5 +296,23 @@ final class FenceMachineServicesTests: XCTestCase {
     else { return XCTFail("an unbound object was pinned") }
     XCTAssertEqual(code, FenceWordPins.invalid)
     XCTAssertEqual(rig.harness.pins.liveCount, 0)
+  }
+
+  func testTheTraceWitnessReportsTheExactSuccessfulSignalOnTheCallingCPU() {
+    let rig = ServiceRig()
+    let machine = ServiceMachine(rig: rig)
+
+    machine.cpu = 2
+    machine.fenceSignaled(fence: 77, value: 41)
+    machine.cpu = 3
+    machine.fenceSignaled(fence: 78, value: 42)
+
+    XCTAssertEqual(rig.signalRecord.pointee.count, 2)
+    XCTAssertEqual(rig.signalRecord.pointee.firstCpu, 2)
+    XCTAssertEqual(rig.signalRecord.pointee.firstFence, 77)
+    XCTAssertEqual(rig.signalRecord.pointee.firstValue, 41)
+    XCTAssertEqual(rig.signalRecord.pointee.secondCpu, 3)
+    XCTAssertEqual(rig.signalRecord.pointee.secondFence, 78)
+    XCTAssertEqual(rig.signalRecord.pointee.secondValue, 42)
   }
 }

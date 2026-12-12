@@ -170,6 +170,13 @@ struct ProbeTeardown: GroupTeardown {
   mutating func reset(group: UInt64) -> Bool { true }
 }
 
+func probeFenceSignalReport(
+  _ context: UnsafeMutableRawPointer, _ cpu: UInt64, _ fence: UInt64, _ value: UInt64
+) {
+  unsafe context.assumingMemoryBound(to: UInt8.self).pointee = UInt8(
+    truncatingIfNeeded: cpu ^ fence ^ value)
+}
+
 struct ProbeScheduler: DonationScheduler {
   let lent: UnsafeMutablePointer<UInt8>
   // Invariant: `lent` is the caller's pinned cell.
@@ -182,8 +189,9 @@ struct ProbeScheduler: DonationScheduler {
 
 /// A concrete call machine whose unrelated hooks are inert. The probe never
 /// runs; its purpose is to make the compiler specialize the production
-/// `GpuFenceServiceMachine` witnesses for a concrete composition.
-struct ProbeMachine: GpuFenceServiceMachine, GpuSharedVirtualFaultServiceMachine,
+/// `GpuFenceServiceMachine` and `GpuFenceTraceServiceMachine` witnesses for
+/// a concrete composition.
+struct ProbeMachine: GpuFenceTraceServiceMachine, GpuSharedVirtualFaultServiceMachine,
   GpuAddressReservationServiceMachine
 {
   typealias Copy = ProbeCopy
@@ -203,6 +211,7 @@ struct ProbeMachine: GpuFenceServiceMachine, GpuSharedVirtualFaultServiceMachine
   let graph: UnsafePointer<WaitDonation>
   let memory: UnsafePointer<MemoryComposition>
   let invalidation: GpuSharedVirtualInvalidation
+  let trace: GpuFenceSignalTraceEdge
   let random: UnsafeMutablePointer<KernelRandom>
   let randomGate: UnsafePointer<KernelSpinLock>
 
@@ -216,6 +225,7 @@ struct ProbeMachine: GpuFenceServiceMachine, GpuSharedVirtualFaultServiceMachine
   var gpuFenceScheduler: ProbeScheduler { scheduler }
   var gpuFenceWordPins: FenceWordPins { pins }
   var gpuFenceWorkerThread: UInt64 { 1 }
+  var gpuFenceSignalTrace: GpuFenceSignalTraceEdge { trace }
   var gpuSharedVirtualInvalidation: GpuSharedVirtualInvalidation { invalidation }
 
   func gpuSharedMemorySpace(ofObjectProcess process: UInt64) -> UInt64? { nil }
@@ -288,7 +298,6 @@ struct ProbeMachine: GpuFenceServiceMachine, GpuSharedVirtualFaultServiceMachine
     _ policy: ThreadPolicy, toThread thread: UInt64,
     of process: UnsafeMutablePointer<ProcessCallState>
   ) -> ThreadApplyResult { .unsupported }
-  func fenceSignaled(fence koid: UInt64, value: UInt64) {}
 
   func configSpace(of node: RegistryNode) -> ProbeConfig? { nil }
   func controlHardware(of node: RegistryNode) -> ProbeHardware { ProbeHardware() }
@@ -352,8 +361,11 @@ func probe(
   let invalidation = GpuSharedVirtualInvalidation(entries: entries)
   let machine = ProbeMachine(
     donation: donation, pins: pins, scheduler: ProbeScheduler(lent: lent),
-    graph: graph, memory: memory, invalidation: invalidation, random: random,
-    randomGate: randomGate)
+    graph: graph, memory: memory, invalidation: invalidation,
+    trace: GpuFenceSignalTraceEdge(
+      context: UnsafeMutableRawPointer(lent), report: probeFenceSignalReport),
+    random: random, randomGate: randomGate)
+  machine.fenceSignaled(fence: 7, value: 1)
   var status = machine.completionThread(group: 7, register: true)
   let invalidate: GpuSharedVirtualInvalidate = { raw, group, pasid, base, size in
     unsafe raw.assumingMemoryBound(to: ProbeIommu.self).pointee.invalidateRange(

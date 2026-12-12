@@ -20,7 +20,7 @@ private func vpEntryPartition() -> X64IntelKeyIDPartition? {
 
 @Suite("Intel TDX virtual-processor entry and key-reuse ordering")
 struct IntelTDXVPEntryTests {
-  @Test("Entry operands validate the root page as a data-physical operand")
+  @Test("Initial entry operands validate the root page as a data-physical operand")
   func entryOperands() {
     let geometry = vpEntryGeometry()
     #expect(X64TDXVPEnterOperands(tdvprPhysical: 0x50_0000, geometry: geometry)?.rcx
@@ -30,7 +30,7 @@ struct IntelTDXVPEntryTests {
     #expect(X64TDXVPEnterOperands(tdvprPhysical: UInt64(1) << 44, geometry: geometry) == nil)
   }
 
-  @Test("Entry register images carry the operand and architectural zero")
+  @Test("Initial entry register images carry the operand and architectural zero")
   func entryRegisterImage() {
     let geometry = vpEntryGeometry()
     guard let operands = X64TDXVPEnterOperands(tdvprPhysical: 0x50_0000, geometry: geometry)
@@ -69,7 +69,7 @@ struct IntelTDXVPEntryTests {
     #expect(X64TDXKeyReuseEvidence(keyID: 0, partition: partition) == nil)
   }
 
-  @Test("Key reuse requires the exact free-then-writeback order")
+  @Test("Key reuse requires flush proof, complete writeback, then key free")
   func keyReuseOrdering() {
     guard let partition = vpEntryPartition(),
       var evidence = X64TDXKeyReuseEvidence(keyID: 3, partition: partition)
@@ -78,26 +78,76 @@ struct IntelTDXVPEntryTests {
       return
     }
     #expect(evidence.phase == .vended)
+    #expect(evidence.cacheWritebackRequired)
     #expect(!evidence.reusePermitted)
-    // Writeback before the free is not lifecycle progress.
+    // Neither writeback nor key release is lifecycle progress before the
+    // domain-wide virtual-processor flush proof.
     #expect(!evidence.writebackCompletionPermitted)
-    #expect(!evidence.recordWritebackCompletion())
+    let transition1 = evidence.recordWritebackCompletion()
+    #expect(!transition1)
+    #expect(!evidence.keyFreePermitted)
+    let transition2 = evidence.recordKeyFreeSuccess()
+    #expect(!transition2)
     #expect(evidence.phase == .vended)
 
-    #expect(evidence.keyFreePermitted)
-    #expect(evidence.recordKeyFreeSuccess())
-    #expect(evidence.phase == .freed)
-    // The key is freed but old ciphertext may remain in the hierarchy.
-    #expect(!evidence.reusePermitted)
-    // Freeing twice is never silently meaningful.
-    #expect(!evidence.recordKeyFreeSuccess())
+    #expect(evidence.virtualProcessorFlushDonePermitted)
+    let transition3 = evidence.recordVirtualProcessorFlushDoneSuccess()
+    #expect(transition3)
+    #expect(evidence.phase == .virtualProcessorsFlushed)
+    let transition4 = evidence.recordVirtualProcessorFlushDoneSuccess()
+    #expect(!transition4)
+    // Flushing translations is not enough: dirty ciphertext lines must be
+    // written back before KEY.FREEID can be architectural progress.
+    #expect(!evidence.keyFreePermitted)
+    let transition5 = evidence.recordKeyFreeSuccess()
+    #expect(!transition5)
 
     #expect(evidence.writebackCompletionPermitted)
-    #expect(evidence.recordWritebackCompletion())
+    let transition6 = evidence.recordWritebackCompletion()
+    #expect(transition6)
     #expect(evidence.phase == .writebackComplete)
+    #expect(!evidence.reusePermitted)
+    let transition7 = evidence.recordWritebackCompletion()
+    #expect(!transition7)
+
+    #expect(evidence.keyFreePermitted)
+    let transition8 = evidence.recordKeyFreeSuccess()
+    #expect(transition8)
+    #expect(evidence.phase == .freed)
     #expect(evidence.reusePermitted)
     // Terminal evidence has no further transitions.
-    #expect(!evidence.recordKeyFreeSuccess())
-    #expect(!evidence.recordWritebackCompletion())
+    let transition9 = evidence.recordVirtualProcessorFlushDoneSuccess()
+    #expect(!transition9)
+    let transition10 = evidence.recordWritebackCompletion()
+    #expect(!transition10)
+    let transition11 = evidence.recordKeyFreeSuccess()
+    #expect(!transition11)
+  }
+
+  @Test("An architectural writeback skip never skips the flush proof")
+  func keyReuseWritebackSkipOrdering() {
+    guard let partition = vpEntryPartition(),
+      var evidence = X64TDXKeyReuseEvidence(
+        keyID: 3, partition: partition, cacheWritebackRequired: false)
+    else {
+      Issue.record("valid key-reuse evidence construction refused")
+      return
+    }
+    #expect(!evidence.cacheWritebackRequired)
+    #expect(!evidence.keyFreePermitted)
+    let transition12 = evidence.recordKeyFreeSuccess()
+    #expect(!transition12)
+    // A skipped writeback is not completion evidence and cannot be invented.
+    #expect(!evidence.writebackCompletionPermitted)
+    let transition13 = evidence.recordWritebackCompletion()
+    #expect(!transition13)
+
+    let transition14 = evidence.recordVirtualProcessorFlushDoneSuccess()
+    #expect(transition14)
+    #expect(evidence.keyFreePermitted)
+    let transition15 = evidence.recordKeyFreeSuccess()
+    #expect(transition15)
+    #expect(evidence.phase == .freed)
+    #expect(evidence.reusePermitted)
   }
 }

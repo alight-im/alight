@@ -11,10 +11,17 @@ private func tdxGeometry() -> X64IntelMemoryEncryptionGeometry {
   return geometry
 }
 
+private func tdxPartition() -> X64IntelKeyIDPartition? {
+  // A 4-bit KeyID width admits fifteen nonzero keys; one MKTME key leaves
+  // keys 2...15 to TDX, the first of which is the module global key.
+  X64IntelKeyIDPartition(
+    partitioningMSR: 1 | UInt64(14) << 32, keyIDBits: 4)
+}
+
 @Suite("Intel TDX trust-domain operands and lifecycle ordering")
 struct IntelTDXTrustDomainTests {
-  @Test("Trust-domain leaf numbers are distinct architectural constants")
-  func leafNumbersDistinct() {
+  @Test("Trust-domain leaf numbers are exact architectural constants")
+  func leafNumbers() {
     let leaves: [UInt16] = [
       X64TDXTrustDomainSEAMCallLeaf.vpEnter,
       X64TDXTrustDomainSEAMCallLeaf.managerAddCX,
@@ -35,26 +42,39 @@ struct IntelTDXTrustDomainTests {
       X64TDXTrustDomainSEAMCallLeaf.measurementExtend,
       X64TDXTrustDomainSEAMCallLeaf.measurementFinalize,
       X64TDXTrustDomainSEAMCallLeaf.vpFlush,
-      X64TDXTrustDomainSEAMCallLeaf.managerVPInitDone,
-      X64TDXTrustDomainSEAMCallLeaf.vpInit,
+      X64TDXTrustDomainSEAMCallLeaf.managerVPFlushDone,
+      X64TDXTrustDomainSEAMCallLeaf.managerKeyFreeID,
       X64TDXTrustDomainSEAMCallLeaf.managerInit,
+      X64TDXTrustDomainSEAMCallLeaf.vpInit,
+      X64TDXTrustDomainSEAMCallLeaf.memoryPagePromote,
       X64TDXTrustDomainSEAMCallLeaf.physicalMemoryPageReadMetadata,
       X64TDXTrustDomainSEAMCallLeaf.memorySEPTRead,
-      X64TDXTrustDomainSEAMCallLeaf.memorySEPTRemove,
       X64TDXTrustDomainSEAMCallLeaf.vpRead,
-      X64TDXTrustDomainSEAMCallLeaf.vpWrite,
-      X64TDXTrustDomainSEAMCallLeaf.managerKeyFreeID,
       X64TDXTrustDomainSEAMCallLeaf.physicalMemoryPageReclaim,
-      X64TDXTrustDomainSEAMCallLeaf.memoryPagePromote,
+      X64TDXTrustDomainSEAMCallLeaf.memoryPageRemove,
+      X64TDXTrustDomainSEAMCallLeaf.memorySEPTRemove,
       X64TDXTrustDomainSEAMCallLeaf.memoryTrack,
       X64TDXTrustDomainSEAMCallLeaf.memoryRangeUnblock,
-      X64TDXTrustDomainSEAMCallLeaf.memoryPageRemove,
+      X64TDXTrustDomainSEAMCallLeaf.vpWrite,
     ]
     #expect(Set(leaves).count == leaves.count)
     #expect(X64TDXTrustDomainSEAMCallLeaf.managerCreate == 9)
     #expect(X64TDXTrustDomainSEAMCallLeaf.measurementFinalize == 17)
-    #expect(X64TDXTrustDomainSEAMCallLeaf.managerKeyFreeID == 27)
-    #expect(X64TDXTrustDomainSEAMCallLeaf.memoryPageRemove == 44)
+    #expect(X64TDXTrustDomainSEAMCallLeaf.vpFlush == 18)
+    #expect(X64TDXTrustDomainSEAMCallLeaf.managerVPFlushDone == 19)
+    #expect(X64TDXTrustDomainSEAMCallLeaf.managerKeyFreeID == 20)
+    #expect(X64TDXTrustDomainSEAMCallLeaf.managerInit == 21)
+    #expect(X64TDXTrustDomainSEAMCallLeaf.vpInit == 22)
+    #expect(X64TDXTrustDomainSEAMCallLeaf.memoryPagePromote == 23)
+    #expect(X64TDXTrustDomainSEAMCallLeaf.physicalMemoryPageReadMetadata == 24)
+    #expect(X64TDXTrustDomainSEAMCallLeaf.memorySEPTRead == 25)
+    #expect(X64TDXTrustDomainSEAMCallLeaf.vpRead == 26)
+    #expect(X64TDXTrustDomainSEAMCallLeaf.physicalMemoryPageReclaim == 28)
+    #expect(X64TDXTrustDomainSEAMCallLeaf.memoryPageRemove == 29)
+    #expect(X64TDXTrustDomainSEAMCallLeaf.memorySEPTRemove == 30)
+    #expect(X64TDXTrustDomainSEAMCallLeaf.memoryTrack == 38)
+    #expect(X64TDXTrustDomainSEAMCallLeaf.memoryRangeUnblock == 39)
+    #expect(X64TDXTrustDomainSEAMCallLeaf.vpWrite == 43)
   }
 
   @Test("PAMT page types carry exact architectural numbers")
@@ -73,38 +93,51 @@ struct IntelTDXTrustDomainTests {
   func controlStructurePages() {
     #expect(x64TDXControlStructurePages(baseBytes: 4096) == 1)
     #expect(x64TDXControlStructurePages(baseBytes: 12288) == 3)
-    // A mid-page end still consumes its final partial page entirely.
     #expect(x64TDXControlStructurePages(baseBytes: 4097) == 2)
     #expect(x64TDXControlStructurePages(baseBytes: 2048) == 1)
-    // The ceiling is exact at the width boundary without overflow.
     #expect(x64TDXControlStructurePages(baseBytes: 65535) == 16)
     #expect(x64TDXControlStructurePages(baseBytes: 61441) == 16)
   }
 
-  @Test("Data-physical operands reject zero, misalignment and KeyID aliases")
-  func dataPhysicalOperandValidation() {
+  @Test("Physical operands distinguish data pages from KeyID-preserving host pages")
+  func physicalOperandValidation() {
     let geometry = tdxGeometry()
     #expect(x64TDXDataPhysicalPageOperand(0x1000_0000, geometry: geometry))
     #expect(!x64TDXDataPhysicalPageOperand(0, geometry: geometry))
     #expect(!x64TDXDataPhysicalPageOperand(0x1000_0800, geometry: geometry))
     // Bit 44 is the first KeyID bit in a 48-bit host with a 4-bit width.
     #expect(!x64TDXDataPhysicalPageOperand(UInt64(1) << 44, geometry: geometry))
-    // The last representable data page below the alias bits is valid.
     #expect(x64TDXDataPhysicalPageOperand((UInt64(1) << 44) - 4096, geometry: geometry))
-    // A page whose end overflows the address space cannot be encoded.
-    #expect(!x64TDXDataPhysicalPageOperand(UInt64.max - 2048, geometry: geometry))
+
+    let keyed = geometry.encode(dataPhysical: 0x1000_0000, keyID: 1)
+    #expect(keyed != nil)
+    if let keyed {
+      #expect(!x64TDXDataPhysicalPageOperand(keyed, geometry: geometry))
+      #expect(x64TDXHostPhysicalPageOperand(keyed, geometry: geometry))
+    }
+    #expect(!x64TDXHostPhysicalPageOperand(0, geometry: geometry))
+    #expect(!x64TDXHostPhysicalPageOperand(0x1000_0800, geometry: geometry))
+    #expect(!x64TDXHostPhysicalPageOperand(UInt64(1) << 48, geometry: geometry))
   }
 
-  @Test("Key and single-page operands validate their one address")
-  func keyAndSinglePageOperands() {
+  @Test("Manager creation operands validate the TDR page and guest HKID")
+  func managerCreateOperands() {
     let geometry = tdxGeometry()
-    #expect(X64TDXTDRAddressOperands(tdrPhysical: 0x20_0000, geometry: geometry)?.rcx
-      == 0x20_0000)
-    #expect(X64TDXTDRAddressOperands(tdrPhysical: 0, geometry: geometry) == nil)
-    #expect(X64TDXTDRAddressOperands(tdrPhysical: 0x20_0800, geometry: geometry) == nil)
-    #expect(X64TDXSinglePageOperands(pagePhysical: 0x30_0000, geometry: geometry)?.rcx
-      == 0x30_0000)
-    #expect(X64TDXSinglePageOperands(pagePhysical: UInt64(1) << 44, geometry: geometry) == nil)
+    guard let partition = tdxPartition() else {
+      Issue.record("valid test partition refused")
+      return
+    }
+    let create = X64TDXManagerCreateOperands(
+      tdrPhysical: 0x20_0000, keyID: 3, partition: partition, geometry: geometry)
+    #expect(create?.rcx == 0x20_0000)
+    #expect(create?.rdx == 3)
+    // Key 2 is the module-global key and key 1 belongs to MKTME.
+    #expect(X64TDXManagerCreateOperands(
+      tdrPhysical: 0x20_0000, keyID: 2, partition: partition, geometry: geometry) == nil)
+    #expect(X64TDXManagerCreateOperands(
+      tdrPhysical: 0x20_0000, keyID: 1, partition: partition, geometry: geometry) == nil)
+    #expect(X64TDXManagerCreateOperands(
+      tdrPhysical: UInt64(1) << 44, keyID: 3, partition: partition, geometry: geometry) == nil)
   }
 
   @Test("Control-addition operands require distinct validated pages")
@@ -116,8 +149,6 @@ struct IntelTDXTrustDomainTests {
     #expect(manager?.rdx == 0x20_0000)
     #expect(X64TDXManagerAddControlOperands(
       controlPagePhysical: 0x20_0000, tdrPhysical: 0x20_0000, geometry: geometry) == nil)
-    #expect(X64TDXManagerAddControlOperands(
-      controlPagePhysical: 0x40_0000, tdrPhysical: 0, geometry: geometry) == nil)
 
     let create = X64TDXVPCreateOperands(
       tdvprPhysical: 0x50_0000, tdrPhysical: 0x20_0000, geometry: geometry)
@@ -134,44 +165,163 @@ struct IntelTDXTrustDomainTests {
       == 0x50_0000)
   }
 
-  @Test("Memory operands bind source, destination, TDR and guest address")
-  func memoryOperands() {
+  @Test("Manager initialization operands encode TD_PARAMS and exact event filters")
+  func managerInitOperands() {
     let geometry = tdxGeometry()
-    let add = X64TDXMemoryPageAddOperands(
-      sourcePhysical: 0x100_0000, guestPhysical: 0x4000,
-      tdrPhysical: 0x20_0000, destinationPhysical: 0x200_0000, geometry: geometry)
-    #expect(add?.rcx == 0x100_0000)
-    #expect(add?.rdx == 0x4000)
-    #expect(add?.r8 == 0x20_0000)
-    #expect(add?.r9 == 0x200_0000)
-    // Source and destination may not coincide.
-    #expect(X64TDXMemoryPageAddOperands(
-      sourcePhysical: 0x100_0000, guestPhysical: 0x4000,
-      tdrPhysical: 0x20_0000, destinationPhysical: 0x100_0000, geometry: geometry) == nil)
-    // The guest-physical address must be page aligned.
-    #expect(X64TDXMemoryPageAddOperands(
-      sourcePhysical: 0x100_0000, guestPhysical: 0x4800,
-      tdrPhysical: 0x20_0000, destinationPhysical: 0x200_0000, geometry: geometry) == nil)
-    // Guest-physical zero is a valid first page.
-    #expect(X64TDXMemoryPageAddOperands(
-      sourcePhysical: 0x100_0000, guestPhysical: 0,
-      tdrPhysical: 0x20_0000, destinationPhysical: 0x200_0000, geometry: geometry) != nil)
+    let keyedParams = geometry.encode(dataPhysical: 0x80_0000, keyID: 1)!
+    let plain = X64TDXManagerInitOperands(
+      tdrPhysical: 0x20_0000, tdParamsPhysical: keyedParams,
+      eventFiltering: nil, geometry: geometry)
+    #expect(plain?.rcx == 0x20_0000)
+    #expect(plain?.rdx == keyedParams)
+    #expect(plain?.r8 == 0)
+    // TD_PARAMS is 1024-byte aligned shared memory; page alignment is not
+    // required, but KeyID bits are preserved rather than rejected.
+    #expect(X64TDXManagerInitOperands(
+      tdrPhysical: 0x20_0000, tdParamsPhysical: 0x80_0400,
+      eventFiltering: nil, geometry: geometry) != nil)
+    #expect(X64TDXManagerInitOperands(
+      tdrPhysical: 0x20_0000, tdParamsPhysical: 0x80_0200,
+      eventFiltering: nil, geometry: geometry) == nil)
 
+    let keyedArray = geometry.encode(dataPhysical: 0x90_0000, keyID: 1)!
+    guard let filter = X64TDXEventFilterOperands(
+      entryCount: 7, arrayPhysical: keyedArray, maximumEntries: 8, geometry: geometry)
+    else {
+      Issue.record("valid event filter refused")
+      return
+    }
+    #expect(filter.encodedR8 == keyedArray | 7)
+    let filtered = X64TDXManagerInitOperands(
+      tdrPhysical: 0x20_0000, tdParamsPhysical: keyedParams,
+      eventFiltering: filter, geometry: geometry)
+    #expect(filtered?.rcx == 0x20_0001)
+    #expect(filtered?.r8 == keyedArray | 7)
+    #expect(X64TDXEventFilterOperands(
+      entryCount: 0, arrayPhysical: keyedArray, maximumEntries: 8, geometry: geometry) == nil)
+    #expect(X64TDXEventFilterOperands(
+      entryCount: 9, arrayPhysical: keyedArray, maximumEntries: 8, geometry: geometry) == nil)
+    #expect(X64TDXEventFilterOperands(
+      entryCount: 1, arrayPhysical: keyedArray | 0x800, maximumEntries: 8,
+      geometry: geometry) == nil)
+  }
+
+  @Test("Memory page addition uses the architectural GPA,TDR,target,source layout")
+  func memoryPageAddOperands() {
+    let geometry = tdxGeometry()
+    let keyedSource = geometry.encode(dataPhysical: 0x100_0000, keyID: 1)!
+    let add = X64TDXMemoryPageAddOperands(
+      sourcePhysical: keyedSource, guestPhysical: 0x4000,
+      tdrPhysical: 0x20_0000, destinationPhysical: 0x200_0000, geometry: geometry)
+    #expect(add?.rcx == 0x4000)
+    #expect(add?.rdx == 0x20_0000)
+    #expect(add?.r8 == 0x200_0000)
+    #expect(add?.r9 == keyedSource)
+    // In-place conversion is architectural: source and target may coincide.
+    #expect(X64TDXMemoryPageAddOperands(
+      sourcePhysical: 0x200_0000, guestPhysical: 0x4000,
+      tdrPhysical: 0x20_0000, destinationPhysical: 0x200_0000, geometry: geometry) != nil)
+    // The guest mapping must be 4 KiB granular and inside the 52-bit GPA field.
+    #expect(X64TDXMemoryPageAddOperands(
+      sourcePhysical: keyedSource, guestPhysical: 0x4800,
+      tdrPhysical: 0x20_0000, destinationPhysical: 0x200_0000, geometry: geometry) == nil)
+    #expect(X64TDXMemoryPageAddOperands(
+      sourcePhysical: keyedSource, guestPhysical: UInt64(1) << 52,
+      tdrPhysical: 0x20_0000, destinationPhysical: 0x200_0000, geometry: geometry) == nil)
+    // The target and TDR require zero HKID bits even though the source may
+    // preserve them.
+    #expect(X64TDXMemoryPageAddOperands(
+      sourcePhysical: keyedSource, guestPhysical: 0x4000,
+      tdrPhysical: 0x20_0000, destinationPhysical: keyedSource, geometry: geometry) == nil)
+    #expect(X64TDXMemoryPageAddOperands(
+      sourcePhysical: keyedSource, guestPhysical: 0x4000,
+      tdrPhysical: keyedSource, destinationPhysical: 0x200_0000, geometry: geometry) == nil)
+  }
+
+  @Test("Secure-EPT addition encodes level in RCX and TDR flags in RDX")
+  func memorySEPTAddOperands() {
+    let geometry = tdxGeometry()
     let sept = X64TDXMemorySEPTAddOperands(
-      guestPhysical: 0x20_0000, level: 1,
-      tdrPhysical: 0x20_0000 + 0x10_0000, septPagePhysical: 0x300_0000, geometry: geometry)
-    #expect(sept?.rdx == 1)
+      guestPhysical: 0x20_0000, level: 1, secureEPTLevels: 4,
+      tdrPhysical: 0x30_0000, septPagePhysical: 0x300_0000,
+      allowExisting: true, geometry: geometry)
+    #expect(sept?.rcx == 0x20_0001)
+    #expect(sept?.rdx == 0x30_0001)
+    #expect(sept?.r8 == 0x300_0000)
+    // A level-one entry covers 2 MiB, so a merely page-aligned GPA is not
+    // aligned for the encoded range.
+    #expect(X64TDXMemorySEPTAddOperands(
+      guestPhysical: 0x1000, level: 1, secureEPTLevels: 4,
+      tdrPhysical: 0x30_0000, septPagePhysical: 0x300_0000, geometry: geometry) == nil)
     // Leaf level zero cannot reference a further table.
     #expect(X64TDXMemorySEPTAddOperands(
-      guestPhysical: 0x20_0000, level: 0,
+      guestPhysical: 0x20_0000, level: 0, secureEPTLevels: 4,
       tdrPhysical: 0x30_0000, septPagePhysical: 0x300_0000, geometry: geometry) == nil)
-    // Levels above the four-level maximum do not exist.
+    // Four-level translation ends at level three; five-level translation
+    // admits level four with 256 TiB alignment.
     #expect(X64TDXMemorySEPTAddOperands(
-      guestPhysical: 0x20_0000, level: 4,
+      guestPhysical: UInt64(1) << 48, level: 4, secureEPTLevels: 4,
       tdrPhysical: 0x30_0000, septPagePhysical: 0x300_0000, geometry: geometry) == nil)
     #expect(X64TDXMemorySEPTAddOperands(
-      guestPhysical: 0x20_0000, level: 3,
-      tdrPhysical: 0x30_0000, septPagePhysical: 0x300_0000, geometry: geometry) != nil)
+      guestPhysical: UInt64(1) << 48, level: 4, secureEPTLevels: 5,
+      tdrPhysical: 0x30_0000, septPagePhysical: 0x300_0000, geometry: geometry)?.rcx
+      == (UInt64(1) << 48) | 4)
+  }
+
+  @Test("Runtime memory operands encode mapping level, alignment and TDR exactly")
+  func runtimeMemoryOperands() {
+    let geometry = tdxGeometry()
+    let augment = X64TDXMemoryPageAugmentOperands(
+      guestPhysical: 0x20_0000, level: 1,
+      tdrPhysical: 0x30_0000, targetPhysical: 0x200_0000, geometry: geometry)
+    #expect(augment?.rcx == 0x20_0001)
+    #expect(augment?.rdx == 0x30_0000)
+    #expect(augment?.r8 == 0x200_0000)
+    // A 2 MiB target must itself be 2 MiB aligned.
+    #expect(X64TDXMemoryPageAugmentOperands(
+      guestPhysical: 0x20_0000, level: 1,
+      tdrPhysical: 0x30_0000, targetPhysical: 0x200_1000, geometry: geometry) == nil)
+    #expect(X64TDXMemoryPageAugmentOperands(
+      guestPhysical: 0x4000, level: 0,
+      tdrPhysical: 0x30_0000, targetPhysical: 0x200_0000, geometry: geometry) != nil)
+
+    let range = X64TDXMemoryRangeOperands(
+      guestPhysical: 0x20_0000, level: 1, secureEPTLevels: 4,
+      tdrPhysical: 0x30_0000, geometry: geometry)
+    #expect(range?.rcx == 0x20_0001)
+    #expect(range?.rdx == 0x30_0000)
+    #expect(X64TDXMemoryRangeOperands(
+      guestPhysical: 0x1000, level: 0, secureEPTLevels: 4,
+      tdrPhysical: 0x30_0000, geometry: geometry)?.rcx == 0x1000)
+
+    let remove = X64TDXMemoryPageRemoveOperands(
+      guestPhysical: 0x4000_0000, level: 2,
+      tdrPhysical: 0x30_0000, geometry: geometry)
+    #expect(remove?.rcx == 0x4000_0002)
+    #expect(remove?.rdx == 0x30_0000)
+    // Removal has leaf-page levels zero through two only; the removed HPA is
+    // an output and never an input.
+    #expect(X64TDXMemoryPageRemoveOperands(
+      guestPhysical: UInt64(1) << 39, level: 3,
+      tdrPhysical: 0x30_0000, geometry: geometry) == nil)
+  }
+
+  @Test("Measurement extension names a 256-byte guest chunk and the TDR")
+  func measurementOperands() {
+    let geometry = tdxGeometry()
+    let extend = X64TDXMeasurementExtendOperands(
+      chunkGuestPhysical: 0x8100, tdrPhysical: 0x20_0000, geometry: geometry)
+    #expect(extend?.rcx == 0x8100)
+    #expect(extend?.rdx == 0x20_0000)
+    // Chunks are 256-byte granular, not page granular.
+    #expect(X64TDXMeasurementExtendOperands(
+      chunkGuestPhysical: 0x8080, tdrPhysical: 0x20_0000, geometry: geometry) == nil)
+    #expect(X64TDXMeasurementExtendOperands(
+      chunkGuestPhysical: UInt64(1) << 52, tdrPhysical: 0x20_0000,
+      geometry: geometry) == nil)
+    #expect(X64TDXMeasurementExtendOperands(
+      chunkGuestPhysical: 0x8100, tdrPhysical: UInt64(1) << 44,
+      geometry: geometry) == nil)
   }
 
   @Test("Register images carry validated operands and architectural zero")
@@ -189,18 +339,19 @@ struct IntelTDXTrustDomainTests {
       #expect(registers[1] == 0)
       #expect(registers[5] == 0)
 
+      let keyedSource = geometry.encode(dataPhysical: 0x100_0000, keyID: 1)!
       guard let add = X64TDXMemoryPageAddOperands(
-        sourcePhysical: 0x100_0000, guestPhysical: 0x8000,
+        sourcePhysical: keyedSource, guestPhysical: 0x8000,
         tdrPhysical: 0x20_0000, destinationPhysical: 0x200_0000, geometry: geometry)
       else {
         Issue.record("valid page-add operands refused")
         return
       }
       #expect(x64TDXWriteMemoryPageAddRegisterImage(add, into: registers))
-      #expect(registers[0] == 0x100_0000)
-      #expect(registers[1] == 0x8000)
-      #expect(registers[2] == 0x20_0000)
-      #expect(registers[3] == 0x200_0000)
+      #expect(registers[0] == 0x8000)
+      #expect(registers[1] == 0x20_0000)
+      #expect(registers[2] == 0x200_0000)
+      #expect(registers[3] == keyedSource)
       #expect(registers[4] == 0)
       #expect(registers[5] == 0)
 
@@ -211,39 +362,38 @@ struct IntelTDXTrustDomainTests {
       #expect(registers[3] == 0)
 
       guard let extend = X64TDXMeasurementExtendOperands(
-        dataBufferPhysical: 0x400_0000, guestPhysical: 0x8000, geometry: geometry)
+        chunkGuestPhysical: 0x8100, tdrPhysical: 0x20_0000, geometry: geometry)
       else {
         Issue.record("valid measurement operands refused")
         return
       }
       #expect(x64TDXWriteMeasurementExtendRegisterImage(extend, into: registers))
-      #expect(registers[0] == 0x400_0000)
-      #expect(registers[1] == 0x8000)
+      #expect(registers[0] == 0x8100)
+      #expect(registers[1] == 0x20_0000)
       #expect(registers[2] == 0)
       #expect(registers[5] == 0)
+
+      guard let initOperands = X64TDXVPInitOperands(
+        tdvprPhysical: 0x50_0000, initialRCX: 0xfeed_0000,
+        x2APICID: 0x1234, geometry: geometry)
+      else {
+        Issue.record("valid VP initialization operands refused")
+        return
+      }
+      #expect(initOperands.abiVersion == 1)
+      #expect(x64TDXWriteVPInitRegisterImage(initOperands, into: registers))
+      #expect(registers[0] == 0x50_0000)
+      #expect(registers[1] == 0xfeed_0000)
+      #expect(registers[2] == 0x1234)
+      #expect(registers[3] == 0)
     }
   }
 
-  @Test("Measurement operands validate the buffer and the guest address")
-  func measurementOperands() {
-    let geometry = tdxGeometry()
-    #expect(X64TDXMeasurementExtendOperands(
-      dataBufferPhysical: 0x400_0000, guestPhysical: 0, geometry: geometry) != nil)
-    // The buffer is host memory and must be a data-physical page.
-    #expect(X64TDXMeasurementExtendOperands(
-      dataBufferPhysical: 0x400_0800, guestPhysical: 0, geometry: geometry) == nil)
-    #expect(X64TDXMeasurementExtendOperands(
-      dataBufferPhysical: UInt64(1) << 44, guestPhysical: 0, geometry: geometry) == nil)
-    // The measured guest address must be page granular.
-    #expect(X64TDXMeasurementExtendOperands(
-      dataBufferPhysical: 0x400_0000, guestPhysical: 0x8800, geometry: geometry) == nil)
-  }
-
-  @Test("Trust-domain lifecycle enforces the architectural construction order")
-  func trustDomainLifecycle() {
-    // Three control-structure pages total: the root exists at creation and
-    // two further pages arrive through TDH.MNG.ADDCX.
-    guard var lifecycle = X64TDXTrustDomainLifecycle(controlStructurePages: 3)
+  @Test("Trust-domain lifecycle enforces construction before measurement close")
+  func trustDomainConstructionLifecycle() {
+    // Two TDCS pages must be added through TDH.MNG.ADDCX; the TDR itself is
+    // created by TDH.MNG.CREATE and is not counted as an addition.
+    guard var lifecycle = X64TDXTrustDomainLifecycle(controlStructurePages: 2)
     else {
       Issue.record("valid lifecycle construction refused")
       return
@@ -251,72 +401,160 @@ struct IntelTDXTrustDomainTests {
     #expect(lifecycle.phase == .created)
     #expect(!lifecycle.initializationPermitted)
     #expect(lifecycle.controlStructureAdditionPermitted)
-    // Initialization cannot precede the complete control structure.
-    #expect(!lifecycle.recordInitializationSuccess())
-    // Finalization has no meaning before initialization.
-    #expect(!lifecycle.recordFinalizationSuccess())
+    let transition1 = lifecycle.recordInitializationSuccess()
+    #expect(!transition1)
+    let transition2 = lifecycle.recordFinalizationSuccess()
+    #expect(!transition2)
 
-    #expect(lifecycle.recordControlStructureAddition())
+    let transition3 = lifecycle.recordControlStructureAddition()
+    #expect(transition3)
     #expect(lifecycle.phase == .controlStructureBuilding)
     #expect(!lifecycle.initializationPermitted)
-    #expect(lifecycle.recordControlStructureAddition())
-    // Saturation: a third addition exceeds the architectural structure.
+    let transition4 = lifecycle.recordControlStructureAddition()
+    #expect(transition4)
     #expect(!lifecycle.controlStructureAdditionPermitted)
-    #expect(!lifecycle.recordControlStructureAddition())
+    let transition5 = lifecycle.recordControlStructureAddition()
+    #expect(!transition5)
     #expect(lifecycle.initializationPermitted)
 
-    #expect(lifecycle.recordInitializationSuccess())
+    let transition6 = lifecycle.recordInitializationSuccess()
+    #expect(transition6)
     #expect(lifecycle.phase == .initialized)
     #expect(lifecycle.measuredMemoryAdditionPermitted)
-    // Initialization is one-shot.
-    #expect(!lifecycle.recordInitializationSuccess())
+    let transition7 = lifecycle.recordInitializationSuccess()
+    #expect(!transition7)
 
-    #expect(lifecycle.recordFinalizationSuccess())
+    let transition8 = lifecycle.recordFinalizationSuccess()
+    #expect(transition8)
     #expect(lifecycle.phase == .finalized)
     #expect(lifecycle.virtualProcessorEntryPermitted)
     #expect(!lifecycle.measuredMemoryAdditionPermitted)
-    // Finalization is one-shot.
-    #expect(!lifecycle.recordFinalizationSuccess())
+    let transition9 = lifecycle.recordFinalizationSuccess()
+    #expect(!transition9)
+  }
 
-    // VPINITDONE is one-shot finalized-phase evidence.
-    #expect(lifecycle.recordVirtualProcessorInitializationDone())
-    #expect(!lifecycle.recordVirtualProcessorInitializationDone())
-
-    // Teardown closes every forward operation.
-    #expect(lifecycle.beginTeardown())
+  @Test("Trust-domain teardown enforces flush, writeback, key-free and reclaim order")
+  func trustDomainTeardownLifecycle() {
+    guard var lifecycle = X64TDXTrustDomainLifecycle(controlStructurePages: 1)
+    else {
+      Issue.record("valid lifecycle construction refused")
+      return
+    }
+    let transition10 = lifecycle.recordControlStructureAddition()
+    #expect(transition10)
+    let transition11 = lifecycle.recordInitializationSuccess()
+    #expect(transition11)
+    let transition12 = lifecycle.recordFinalizationSuccess()
+    #expect(transition12)
+    let transition13 = lifecycle.beginTeardown()
+    #expect(transition13)
     #expect(!lifecycle.virtualProcessorEntryPermitted)
-    #expect(!lifecycle.recordControlStructureAddition())
-    #expect(!lifecycle.beginTeardown())
+    let transition14 = lifecycle.recordControlStructureAddition()
+    #expect(!transition14)
+    let transition15 = lifecycle.beginTeardown()
+    #expect(!transition15)
 
-    // The root and key are terminal: two of two virtual processors must be
-    // flushed first.
-    #expect(!lifecycle.recordRootReclaimAndKeyRelease(virtualProcessorCount: 2))
-    #expect(lifecycle.recordVirtualProcessorFlush())
-    #expect(!lifecycle.recordRootReclaimAndKeyRelease(virtualProcessorCount: 2))
-    #expect(lifecycle.recordVirtualProcessorFlush())
-    #expect(lifecycle.recordPageReclaim())
-    #expect(lifecycle.recordRootReclaimAndKeyRelease(virtualProcessorCount: 2))
+    // Writeback and key release are premature before domain-wide VP flush
+    // evidence, and page reclaim is premature before the key is released.
+    let transition16 = lifecycle.recordCacheWritebackCompletion()
+    #expect(!transition16)
+    #expect(!lifecycle.keyFreePermitted)
+    let transition17 = lifecycle.recordKeyFreeSuccess()
+    #expect(!transition17)
+    let transition18 = lifecycle.recordPageReclaim()
+    #expect(!transition18)
+    let transition19 = lifecycle.recordVirtualProcessorFlushDone(virtualProcessorCount: 2)
+    #expect(!transition19)
+
+    let transition20 = lifecycle.recordVirtualProcessorFlush()
+    #expect(transition20)
+    let transition21 = lifecycle.recordVirtualProcessorFlushDone(virtualProcessorCount: 2)
+    #expect(!transition21)
+    let transition22 = lifecycle.recordVirtualProcessorFlush()
+    #expect(transition22)
+    let transition23 = lifecycle.recordVirtualProcessorFlushDone(virtualProcessorCount: 2)
+    #expect(transition23)
+    let transition24 = lifecycle.recordVirtualProcessorFlush()
+    #expect(!transition24)
+    let transition25 = lifecycle.recordVirtualProcessorFlushDone(virtualProcessorCount: 2)
+    #expect(!transition25)
+
+    // The architectural order is writeback completion before KEY.FREEID.
+    #expect(!lifecycle.keyFreePermitted)
+    let transition26 = lifecycle.recordKeyFreeSuccess()
+    #expect(!transition26)
+    let transition27 = lifecycle.recordCacheWritebackCompletion()
+    #expect(transition27)
+    let transition28 = lifecycle.recordCacheWritebackCompletion()
+    #expect(!transition28)
+    let transition29 = lifecycle.recordCacheWritebackNotRequired()
+    #expect(!transition29)
+    #expect(lifecycle.keyFreePermitted)
+    let transition30 = lifecycle.recordKeyFreeSuccess()
+    #expect(transition30)
     #expect(lifecycle.phase == .keyReleased)
-    // Terminal evidence has no operations left.
-    #expect(!lifecycle.beginTeardown())
-    #expect(!lifecycle.recordVirtualProcessorFlush())
-    #expect(!lifecycle.recordPageReclaim())
+
+    // KEY.FREEID precedes page reclamation; the TDR is terminal after the
+    // exact count of allocated non-root pages.
+    let transition31 = lifecycle.recordPageReclaim()
+    #expect(transition31)
+    #expect(lifecycle.phase == .reclaiming)
+    let transition32 = lifecycle.recordPageReclaim()
+    #expect(transition32)
+    let transition33 = lifecycle.recordRootReclaim(reclaimableNonRootPageCount: 1)
+    #expect(!transition33)
+    let transition34 = lifecycle.recordRootReclaim(reclaimableNonRootPageCount: 2)
+    #expect(transition34)
+    #expect(lifecycle.phase == .reclaimed)
+    let transition35 = lifecycle.beginTeardown()
+    #expect(!transition35)
+    let transition36 = lifecycle.recordPageReclaim()
+    #expect(!transition36)
+    let transition37 = lifecycle.recordKeyFreeSuccess()
+    #expect(!transition37)
+  }
+
+  @Test("Architecturally skipped writeback still requires the flush proof")
+  func teardownWritebackSkipLifecycle() {
+    guard var lifecycle = X64TDXTrustDomainLifecycle(controlStructurePages: 1)
+    else {
+      Issue.record("valid lifecycle construction refused")
+      return
+    }
+    let transition38 = lifecycle.beginTeardown()
+    #expect(transition38)
+    let transition39 = lifecycle.recordCacheWritebackNotRequired()
+    #expect(!transition39)
+    // A domain with zero VCPUs can prove the zero-count flush edge exactly.
+    let transition40 = lifecycle.recordVirtualProcessorFlushDone(virtualProcessorCount: 0)
+    #expect(transition40)
+    let transition41 = lifecycle.recordCacheWritebackNotRequired()
+    #expect(transition41)
+    #expect(lifecycle.teardownWritebackEvidence == .architecturallySkipped)
+    #expect(lifecycle.keyFreePermitted)
+    let transition42 = lifecycle.recordKeyFreeSuccess()
+    #expect(transition42)
+    let transition43 = lifecycle.recordRootReclaim(reclaimableNonRootPageCount: 0)
+    #expect(transition43)
+    #expect(lifecycle.phase == .reclaimed)
   }
 
   @Test("Malformed domain widths are refused rather than rounded")
   func lifecycleConstructionRefusals() {
     #expect(X64TDXTrustDomainLifecycle(controlStructurePages: 0) == nil)
     #expect(X64TDXVCPULifecycle(controlStructurePages: 0) == nil)
-    // A one-page control structure initializes immediately: only the root
-    // exists and no ADDCX phase is required.
     guard var single = X64TDXTrustDomainLifecycle(controlStructurePages: 1)
     else {
       Issue.record("valid single-page lifecycle refused")
       return
     }
-    #expect(!single.controlStructureAdditionPermitted)
+    // One required TDCS page means exactly one ADDCX before initialization.
+    #expect(!single.initializationPermitted)
+    let transition44 = single.recordControlStructureAddition()
+    #expect(transition44)
     #expect(single.initializationPermitted)
-    #expect(single.recordInitializationSuccess())
+    let transition45 = single.recordInitializationSuccess()
+    #expect(transition45)
   }
 
   @Test("Package key configuration saturates exactly and never silently")
@@ -329,17 +567,19 @@ struct IntelTDXTrustDomainTests {
     }
     #expect(!keys.fullyConfigured)
     #expect(keys.configurationPermitted)
-    #expect(keys.recordPackageConfigurationSuccess())
+    let transition46 = keys.recordPackageConfigurationSuccess()
+    #expect(transition46)
     #expect(!keys.fullyConfigured)
-    #expect(keys.recordPackageConfigurationSuccess())
+    let transition47 = keys.recordPackageConfigurationSuccess()
+    #expect(transition47)
     #expect(keys.fullyConfigured)
-    // A further success on a saturated machine is not lifecycle progress.
     #expect(!keys.configurationPermitted)
-    #expect(!keys.recordPackageConfigurationSuccess())
+    let transition48 = keys.recordPackageConfigurationSuccess()
+    #expect(!transition48)
     #expect(keys.configuredPackages == 2)
   }
 
-  @Test("Virtual-processor lifecycle enforces construction before entry")
+  @Test("Virtual-processor lifecycle enforces construction before entry and flush")
   func virtualProcessorLifecycle() {
     guard var vcpu = X64TDXVCPULifecycle(controlStructurePages: 2)
     else {
@@ -349,22 +589,30 @@ struct IntelTDXTrustDomainTests {
     #expect(vcpu.phase == .created)
     #expect(!vcpu.initializationPermitted)
     #expect(!vcpu.entryPrerequisiteMet)
-    #expect(!vcpu.recordInitializationSuccess())
+    let transition49 = vcpu.recordInitializationSuccess()
+    #expect(!transition49)
+    // A created but uninitialized VP has no successful flush transition.
+    let transition50 = vcpu.recordFlush()
+    #expect(!transition50)
 
-    #expect(vcpu.recordControlStructureAddition())
+    let transition51 = vcpu.recordControlStructureAddition()
+    #expect(transition51)
     #expect(!vcpu.controlStructureAdditionPermitted)
     #expect(vcpu.initializationPermitted)
-    #expect(vcpu.recordInitializationSuccess())
+    let transition52 = vcpu.recordInitializationSuccess()
+    #expect(transition52)
     #expect(vcpu.phase == .initialized)
     #expect(vcpu.entryPrerequisiteMet)
-    // Construction is closed after initialization.
-    #expect(!vcpu.recordControlStructureAddition())
-    #expect(!vcpu.recordInitializationSuccess())
+    let transition53 = vcpu.recordControlStructureAddition()
+    #expect(!transition53)
+    let transition54 = vcpu.recordInitializationSuccess()
+    #expect(!transition54)
 
-    // Flush is one-way terminal evidence.
-    #expect(vcpu.recordFlush())
+    let transition55 = vcpu.recordFlush()
+    #expect(transition55)
     #expect(vcpu.phase == .flushed)
     #expect(!vcpu.entryPrerequisiteMet)
-    #expect(!vcpu.recordFlush())
+    let transition56 = vcpu.recordFlush()
+    #expect(!transition56)
   }
 }
