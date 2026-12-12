@@ -43,6 +43,10 @@ func fail(_ code: UInt64) -> Never {
 @_extern(c, "probe_idt_address") func idtAddress() -> UInt64
 @_extern(c, "probe_queue_address") func queueAddress() -> UInt64
 @_extern(c, "probe_calls_address") func callsAddress() -> UInt64
+@_extern(c, "probe_native_slots_address") func nativeSlotsAddress() -> UInt64
+@_extern(c, "probe_native_recovery_address") func nativeRecoveryAddress() -> UInt64
+@_extern(c, "probe_native_state_address") func nativeStateAddress() -> UInt64
+@_extern(c, "probe_trigger_invalid_opcode") func triggerInvalidOpcode()
 @_extern(c, "probe_stack_pointer") func stackPointer() -> UInt64
 
 let nmiVector: UInt64 = 2
@@ -50,10 +54,15 @@ let spuriousVector: UInt8 = 0xff
 let stackBytes: UInt64 = 32768
 let patience: UInt64 = 200_000_000
 
-// Offsets inside a CPU's block (Boot.S, probe_cpu_block_address).
-let gdtOffset: UInt64 = 128
-let tssOffset: UInt64 = 192
-let pointerOffset: UInt64 = 320
+// Offsets inside a CPU's block (Boot.S, probe_cpu_block_address). The
+// architecture's cache-line control publication is 128 bytes; the two words
+// this probe declares through the section round its replicated block to 192.
+// Descriptor tables start after that stride rather than overlaying the
+// per-CPU variables.
+let perCPUBlockStride = 192
+let gdtOffset = UInt64(perCPUBlockStride)
+let tssOffset: UInt64 = 256
+let pointerOffset: UInt64 = 384
 
 /// The words both CPUs share; each is a kcore atomic.
 enum Word: UInt64 {
@@ -61,6 +70,7 @@ enum Word: UInt64 {
   case command, holding, release, pending
   case callsRun, callOrder, callCPUs
   case stopRequested, stopEvidence, reschedulesAtStop
+  case nativeTrap
 }
 
 // Invariant: Boot.S reserves sixteen zeroed 8-byte-aligned words at
@@ -144,8 +154,8 @@ struct ProbePerCPU {
 func probePerCPU() -> ProbePerCPU {
   guard var section = X64PerCPUSection(), let owner = section.declare(UInt64.self),
     let interruptsTaken = section.declare(UInt64.self),
-    // Boot.S reserves 128 bytes for each CPU's block.
-    let stride = section.blockStride, stride <= 128
+    // The fixed layout above leaves exactly this stride before the GDT.
+    let stride = section.blockStride, stride == perCPUBlockStride
   else { fail(0x04) }
   return ProbePerCPU(section: section, owner: owner, interruptsTaken: interruptsTaken)
 }
@@ -158,9 +168,10 @@ func bringUpThisCPU(_ cpu: UInt64) -> UInt64 {
   let gdt = block + gdtOffset
   let pointer = block + pointerOffset
   let exceptionTop = exceptionStackTop(cpu)
-  // Invariant: Boot.S reserves and zeroes 128 bytes at the start of each
-  // CPU's block; each CPU initializes and installs only its own, before its
-  // IDT exists, and with interrupts off reads its own instance.
+  // Invariant: Boot.S reserves and zeroes `perCPUBlockStride` bytes at the
+  // start of each CPU's block; each CPU initializes and installs only its
+  // own, before its IDT exists, and with interrupts off reads its own
+  // instance.
   let perCPU = probePerCPU()
   guard
     unsafe perCPU.section.initializeBlock(
@@ -214,6 +225,41 @@ func bringUpThisCPU(_ cpu: UInt64) -> UInt64 {
   // this APIC broadcasts its EOIs; not every model can suppress that.
   guard x64InstallSpuriousVector(spuriousVector, suppressEOIBroadcast: false) else { return 7 }
   x64WriteMSR(X64X2APICMSR.taskPriority, 0)
+
+  // Native-probe publication is exact CPU-local evidence: the dense number
+  // is this CPU's logical index, malformed tables change nothing, and the
+  // exported helper reads only this CPU's precomputed slot through GS base.
+  guard unsafe x64CurrentLogicalProcessor() == cpu else { return 8 }
+  let slots = nativeSlotsAddress()
+  guard unsafe !x64PublishProbeFrameTable(base: slots + 4, slots: 2),
+    unsafe !x64PublishProbeFrameTable(base: slots, slots: 0),
+    unsafe !x64PublishProbeFrameTable(base: slots, slots: cpu),
+    unsafe x64PublishProbeFrameTable(base: slots, slots: 2)
+  else { return 8 }
+  let slot = slots + cpu * X64NativeProbe.frameSlotBytes
+  // Invariant: Boot.S reserves exactly two aligned zeroed pointer slots at
+  // `probe_native_slots`; each CPU writes only the slot its dense number
+  // indexes, as the probe dispatcher does for its helper frame word.
+  unsafe UnsafeMutablePointer<UInt64>(bitPattern: UInt(slot))!.pointee = slot
+  guard unsafe x64ProbeCurrentFrame() == UnsafeMutableRawPointer(bitPattern: UInt(slot))
+  else { return 9 }
+  unsafe x64UnpublishProbeFrameTable()
+  guard unsafe x64ProbeCurrentFrame() == nil else { return 10 }
+  return 0
+}
+
+/// Run one synchronous kernel trap through the same architectural frame a
+/// native-probe trap uses. Reaching the instruction after the trigger proves
+/// the recovery landing pad preserved the interrupted stack; its memory
+/// evidence proves the first argument register was replaced exactly.
+func proveNativeTrapRecovery() -> UInt64 {
+  let state = nativeStateAddress()
+  store(state, 0, 0)
+  store(state, 8, 0)
+  write(.nativeTrap, 1)
+  triggerInvalidOpcode()
+  write(.nativeTrap, 0)
+  guard load(state, 0) == state, load(state, 8) == 1 else { return 0x90 }
   return 0
 }
 
@@ -232,6 +278,23 @@ func dispatch(_ frame: UInt64, _ vector: UInt64) {
     unsafe owner.pointee == cpu + 1
   else { fail(0x27) }
   unsafe taken.pointee &+= 1
+  if vector == UInt64(X64ExceptionVector.invalidOpcode.rawValue), read(.nativeTrap) == 1 {
+    // The probe-owned invalid opcode must both classify as native-probe
+    // recovery and perform the frame mutation; the interrupted instruction
+    // stream resumes only if the mutation preserves its exact machine state.
+    guard var trap = unsafe X64TrapFrame(bytes: bytes(frame, X64TrapLayout.allocationSize))
+    else { fail(0x28) }
+    let state = nativeStateAddress()
+    guard
+      let recovery = X64ProbeTrapRecovery(
+        programCounter: nativeRecoveryAddress(), argument: state),
+      case .nativeProbeTrap(let dispatched) = trap.disposition(
+        copyFaults: .empty, probeRecovery: recovery),
+      dispatched == recovery,
+      trap.resumeKernelTrap(recovery)
+    else { fail(0x29) }
+    return
+  }
   if vector == nmiVector {
     // Stop carries no vector: the sender published the request first.
     guard read(.stopRequested) == 1 else { fail(0x21) }
@@ -313,6 +376,8 @@ func main() -> UInt64 {
   let step = bringUpThisCPU(0)
   guard step == 0 else { return 0x10 + step }
   x64UnmaskInterrupts()
+  let nativeTrapStep = proveNativeTrapRecovery()
+  guard nativeTrapStep == 0 else { return nativeTrapStep }
 
   // CPU 1's queue and the requests exist before it can be interrupted.
   // Invariant: the storage is reserved, zeroed and so far unused (see

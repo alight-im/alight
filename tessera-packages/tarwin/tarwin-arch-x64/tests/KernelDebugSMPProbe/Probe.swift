@@ -42,10 +42,13 @@ let stackBytes: UInt64 = 32768
 let patience: UInt64 = 200_000_000
 let spuriousVector: UInt8 = 0xff
 
-// Offsets inside a CPU's block (Boot.S, probe_cpu_block_address).
-let gdtOffset: UInt64 = 128
-let tssOffset: UInt64 = 192
-let pointerOffset: UInt64 = 320
+// Offsets inside a CPU's block (Boot.S, probe_cpu_block_address). The
+// architecture's cache-line control publication is 128 bytes; this probe's
+// owner word rounds the replicated section to 192, so tables start after it.
+let perCPUBlockStride = 192
+let gdtOffset = UInt64(perCPUBlockStride)
+let tssOffset: UInt64 = 256
+let pointerOffset: UInt64 = 384
 
 /// The words both CPUs share; each is a kcore atomic. The per-CPU pairs are
 /// indexed by CPU: slot `firstOfPair + cpu`.
@@ -112,7 +115,7 @@ struct ProbePerCPU {
 }
 func probePerCPU() -> ProbePerCPU {
   guard var section = X64PerCPUSection(), let owner = section.declare(UInt64.self),
-    let stride = section.blockStride, stride <= 128
+    let stride = section.blockStride, stride == perCPUBlockStride
   else { fail(0x04) }
   return ProbePerCPU(section: section, owner: owner)
 }
@@ -126,9 +129,9 @@ func bringUpThisCPU(_ cpu: UInt64) -> UInt64 {
   let gdt = block + gdtOffset
   let pointer = block + pointerOffset
   let exceptionTop = exceptionStackTop(cpu)
-  // Invariant: Boot.S reserves and zeroes 128 bytes at the start of each
-  // CPU's block; each CPU initializes and installs only its own, before its
-  // IDT exists, and with interrupts off reads its own instance.
+  // Invariant: Boot.S reserves and zeroes `perCPUBlockStride` bytes at the
+  // start of each CPU's block; each CPU initializes and installs only its own,
+  // before its IDT exists, and with interrupts off reads its own instance.
   let perCPU = probePerCPU()
   guard
     unsafe perCPU.section.initializeBlock(

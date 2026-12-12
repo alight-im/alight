@@ -27,12 +27,16 @@ import TarwinArchRv64
 @_extern(c, "probe_compressed_break_address") func compressedBreakAddress() -> UInt64
 @_extern(c, "probe_standard_break") func standardBreak() -> UInt64
 @_extern(c, "probe_compressed_break") func compressedBreak() -> UInt64
+@_extern(c, "probe_native_recovery_address") func nativeRecoveryAddress() -> UInt64
+@_extern(c, "probe_native_state_address") func nativeStateAddress() -> UInt64
+@_extern(c, "probe_native_illegal_instruction") func nativeIllegalInstruction()
 
 let standardMagic: UInt64 = 0xdeb0_0000_0000_0004
 let compressedMagic: UInt64 = 0xdeb0_0000_0000_0002
 
 nonisolated(unsafe) var standardHits: UInt64 = 0
 nonisolated(unsafe) var compressedHits: UInt64 = 0
+nonisolated(unsafe) var nativeTrapRequested: UInt64 = 0
 
 func fail(_ code: UInt64) -> Never {
   reportFailure(code)
@@ -41,6 +45,10 @@ func fail(_ code: UInt64) -> Never {
 
 func load(_ address: UInt64, _ offset: Int) -> UInt64 {
   unsafe UnsafeMutablePointer<UInt64>(bitPattern: UInt(address) + UInt(offset))!.pointee
+}
+
+func store(_ address: UInt64, _ offset: Int, _ value: UInt64) {
+  unsafe UnsafeMutablePointer<UInt64>(bitPattern: UInt(address) + UInt(offset))!.pointee = value
 }
 
 // Instruction bytes are loaded one at a time: a compressed break is only
@@ -63,6 +71,22 @@ func dispatch(_ frameAddress: UInt64) {
   guard var frame = unsafe Rv64TrapFrame(base: frameAddress) else { fail(0x30) }
   let cause = frame.cause
   let pc = frame.loadWord(Rv64TrapLayout.sepc)
+  if cause == .illegalInstruction, nativeTrapRequested == 1 {
+    // The probe-owned illegal instruction must both classify as native-probe
+    // recovery and perform the exact frame repair; the interrupted stream
+    // resumes only when its other machine state is preserved.
+    let state = nativeStateAddress()
+    guard
+      let recovery = RvProbeTrapRecovery(
+        programCounter: nativeRecoveryAddress(), argument: state, sv57: false),
+      case .nativeProbeTrap(let dispatched) = rvExceptionDisposition(
+        cause: cause, trapValue: frame.trapValue, exceptionPC: pc,
+        fromUser: frame.isUser, probeRecovery: recovery, copyFaults: .empty),
+      dispatched == recovery,
+      frame.resumeKernelTrap(recovery)
+    else { fail(0x40) }
+    return
+  }
   guard cause == .breakpoint else {
     reportUnexpected(cause.rawValue, pc)
     while true {}
@@ -127,5 +151,14 @@ func main() -> UInt64 {
     load(perCPU, Rv64PerCPULayout.exceptionNesting) == 0,
     load(perCPU, Rv64PerCPULayout.threadWork) == 0
   else { return 0x12 }
+
+  let nativeState = nativeStateAddress()
+  store(nativeState, 0, 0)
+  store(nativeState, 8, 0)
+  nativeTrapRequested = 1
+  nativeIllegalInstruction()
+  nativeTrapRequested = 0
+  guard load(nativeState, 0) == nativeState, load(nativeState, 8) == 1
+  else { return 0x13 }
   return 0
 }

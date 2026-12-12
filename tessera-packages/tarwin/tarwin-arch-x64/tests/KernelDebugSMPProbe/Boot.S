@@ -238,8 +238,8 @@ address_of probe_idt_address, probe_idt
 address_of probe_breakpoint_target_address, probe_debug_target_first_byte
 address_of probe_watched_address, probe_watched
 
-/* uint64_t probe_cpu_block_address(cpu): the CPU's control block (128
- * bytes), then its GDT at 128, TSS at 192 and descriptor pointer at 320. */
+/* uint64_t probe_cpu_block_address(cpu): the CPU's per-CPU section (192
+ * bytes), then its GDT at 192, TSS at 256 and descriptor pointer at 384. */
 .balign 16
 .globl probe_cpu_block_address
 probe_cpu_block_address:

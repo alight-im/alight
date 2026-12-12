@@ -53,10 +53,13 @@ let uartIIRFCR: UInt16 = 0x3fa
 let uartMCR: UInt16 = 0x3fc
 let uartLSR: UInt16 = 0x3fd
 
-// Offsets inside the CPU control block reserved by Boot.S.
-let gdtOffset: UInt64 = 128
-let tssOffset: UInt64 = 192
-let pointerOffset: UInt64 = 320
+// Offsets inside the CPU block reserved by Boot.S. The architecture's
+// cache-line control publication is 128 bytes; this probe's owner word rounds
+// the replicated section to 192, so descriptor tables start after that.
+let perCPUBlockStride = 192
+let gdtOffset = UInt64(perCPUBlockStride)
+let tssOffset: UInt64 = 256
+let pointerOffset: UInt64 = 384
 
 enum Word: UInt64 {
   case deliveries, evidence, maximumPins
@@ -107,7 +110,7 @@ struct ProbePerCPU {
 }
 func probePerCPU() -> ProbePerCPU {
   guard var section = X64PerCPUSection(), let owner = section.declare(UInt64.self),
-    let stride = section.blockStride, stride <= 128
+    let stride = section.blockStride, stride == perCPUBlockStride
   else { fail(0x04) }
   return ProbePerCPU(section: section, owner: owner)
 }
@@ -120,9 +123,9 @@ func bringUpThisCPU() -> UInt64 {
   let gdt = block + gdtOffset
   let pointer = block + pointerOffset
   let exceptionTop = exceptionStackTop()
-  // Invariant: Boot.S reserves and zeroes 128 bytes at the start of the
-  // CPU's block; this CPU initialises and installs only it, before its IDT
-  // exists, and with interrupts off reads its own instance.
+  // Invariant: Boot.S reserves and zeroes `perCPUBlockStride` bytes at the
+  // start of the CPU's block; this CPU initialises and installs only it,
+  // before its IDT exists, and with interrupts off reads its own instance.
   let perCPU = probePerCPU()
   guard
     unsafe perCPU.section.initializeBlock(

@@ -375,7 +375,7 @@ probe_second_stack_end:
 probe_exception_stack: .skip 32768
 probe_exception_stack_end:
 .balign 16
-probe_percpu: .skip 64
+probe_percpu: .skip 128
 probe_contexts: .skip 2 * 1024
 .balign 16
 probe_roots: .skip 128

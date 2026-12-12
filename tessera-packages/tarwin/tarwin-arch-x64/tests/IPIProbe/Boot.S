@@ -211,6 +211,27 @@ probe_stop:
 0:  hlt
     jmp 0b
 
+/* Trigger one kernel-mode invalid-opcode trap. At the trapping instruction
+ * the caller's return address is the word interrupted RSP names. */
+.balign 16
+.globl probe_trigger_invalid_opcode
+probe_trigger_invalid_opcode:
+    endbr64
+    ud2
+    ret
+
+/* Native-probe recovery landing pad. The validated frame repair reaches it
+ * through the exception return with the recovery argument in RDI and the
+ * interrupted stack exactly restored; record the argument and return as the
+ * original interrupted call would have. */
+.balign 16
+.globl probe_native_recovery
+probe_native_recovery:
+    endbr64
+    mov %rdi, probe_native_state(%rip)
+    movq $1, probe_native_state + 8(%rip)
+    ret
+
 .macro address_of name, symbol
 .balign 16
 .globl \name
@@ -224,9 +245,12 @@ address_of probe_words_address, probe_words
 address_of probe_idt_address, probe_idt
 address_of probe_queue_address, probe_queue
 address_of probe_calls_address, probe_calls
+address_of probe_native_slots_address, probe_native_slots
+address_of probe_native_recovery_address, probe_native_recovery
+address_of probe_native_state_address, probe_native_state
 
-/* uint64_t probe_cpu_block_address(cpu): the CPU's control block (128
- * bytes), then its GDT at 128, TSS at 192 and descriptor pointer at 320. */
+/* uint64_t probe_cpu_block_address(cpu): the CPU's per-CPU section (192
+ * bytes), then its GDT at 192, TSS at 256 and descriptor pointer at 384. */
 .balign 16
 .globl probe_cpu_block_address
 probe_cpu_block_address:
@@ -344,3 +368,6 @@ probe_cpu_blocks: .zero 2 * CPU_BLOCK
 probe_queue: .zero 64
 probe_calls: .zero 512
 probe_words: .zero 16 * 8
+.balign 8
+probe_native_slots: .zero 16
+probe_native_state: .zero 16

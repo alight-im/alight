@@ -129,9 +129,13 @@ func run(_ command: ArmITSCommand?) -> Bool {
 @_cdecl("probe_main")
 func main() -> UInt64 {
   let perCPU = perCPUAddress()
-  store(perCPU, ArmPerCPUExceptionLayout.exceptionStackTop, exceptionStackTop())
-  guard armInstallPerCPUBase(perCPU),
-    unsafe armPublishThreadStackTop(bootStackTop()),
+  guard let section = ArmPerCPUSection(), let stride = section.blockStride, stride <= 128,
+    unsafe section.initializeBlock(
+      base: perCPU,
+      control: ArmPerCPUControl(
+        exceptionStackTop: exceptionStackTop(), speculation: .none,
+        threadStackTop: bootStackTop(), processor: 0)),
+    armInstallPerCPUBase(perCPU),
     unsafe installArmExceptionVectors(table: vectorsAddress())
   else { return 0x01 }
 

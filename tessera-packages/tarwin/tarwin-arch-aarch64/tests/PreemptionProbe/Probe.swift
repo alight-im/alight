@@ -231,9 +231,13 @@ func spinUntil(_ limit: UInt64, _ done: () -> Bool) -> Bool {
 func main() -> UInt64 {
   // This CPU's control block and vectors.
   let perCPU = perCPUAddress()
-  store(perCPU, ArmPerCPUExceptionLayout.exceptionStackTop, exceptionStackTop())
-  guard armInstallPerCPUBase(perCPU),
-    unsafe armPublishThreadStackTop(threadStackTop(0)),
+  guard let section = ArmPerCPUSection(), let stride = section.blockStride, stride <= 128,
+    unsafe section.initializeBlock(
+      base: perCPU,
+      control: ArmPerCPUControl(
+        exceptionStackTop: exceptionStackTop(), speculation: .none,
+        threadStackTop: threadStackTop(0), processor: 0)),
+    armInstallPerCPUBase(perCPU),
     unsafe installArmExceptionVectors(table: vectorsAddress())
   else { return 0x01 }
 

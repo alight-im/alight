@@ -9,7 +9,7 @@
  */
 .equ PROBE_OFFSET, 0xffff800000000000
 .equ STACK_BYTES, 32768
-.equ CPU_BLOCK, 384
+.equ CPU_BLOCK, 512
 
 .section .note.Xen,"a",@note
 .p2align 2
@@ -170,8 +170,8 @@ address_of probe_vector_stubs_address, tarwin_x64_vector_stub_base
 address_of probe_words_address, probe_words
 address_of probe_idt_address, probe_idt
 
-/* The CPU control block (128 bytes), then its GDT at 128, TSS at 192 and
- * descriptor pointer at 320. */
+/* The CPU per-CPU section (192 bytes), then its GDT at 192, TSS at 256 and
+ * descriptor pointer at 384. */
 .balign 16
 .globl probe_cpu_block_address
 probe_cpu_block_address:

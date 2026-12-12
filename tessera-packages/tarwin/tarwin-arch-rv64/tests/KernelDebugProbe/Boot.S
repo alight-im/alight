@@ -171,6 +171,31 @@ probe_compressed_break_instruction:
     .2byte 0x9002                 /* c.ebreak */
     ret
 
+/* One kernel illegal instruction. At the trapping instruction the caller's
+ * return address is ra, and no stack or frame state has changed. */
+.balign 4
+.globl probe_native_illegal_instruction
+.type probe_native_illegal_instruction,@function
+probe_native_illegal_instruction:
+    lpad 0
+    .word 0                       /* architecturally illegal */
+    ret
+
+/* Native-probe recovery landing pad. The validated frame repair reaches it
+ * through the trap return with its argument in a0 and the interrupted state
+ * otherwise restored; record evidence and return as the interrupted call
+ * would have. */
+.balign 4
+.globl probe_native_recovery
+.type probe_native_recovery,@function
+probe_native_recovery:
+    lpad 0
+    lla t0, probe_native_state
+    sd a0, 0(t0)
+    li t1, 1
+    sd t1, 8(t0)
+    ret
+
 .macro address_of name, symbol
 .globl \name
 .type \name,@function
@@ -185,6 +210,8 @@ address_of probe_exception_shadow_top, probe_exception_shadow_top_label
 address_of probe_stack_top, probe_stack_top_label
 address_of probe_standard_break_address, probe_standard_break_instruction
 address_of probe_compressed_break_address, probe_compressed_break_instruction
+address_of probe_native_recovery_address, probe_native_recovery
+address_of probe_native_state_address, probe_native_state
 
 
 .section .rodata,"a",@progbits
@@ -209,3 +236,5 @@ probe_shadow_top_label:
 probe_exception_shadow_top_label:
 .balign 64
 probe_percpu: .zero 128
+.balign 8
+probe_native_state: .zero 16

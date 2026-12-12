@@ -200,4 +200,4 @@ probe_exception_stack_end:
 .balign 16
 probe_lane: .skip 4 * 528
 probe_scratch: .skip 2 * 528
-probe_percpu: .skip 64
+probe_percpu: .skip 128

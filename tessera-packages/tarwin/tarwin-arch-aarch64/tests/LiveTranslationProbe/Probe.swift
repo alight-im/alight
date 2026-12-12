@@ -29,6 +29,17 @@ import TarwinArchAarch64
 @_extern(c, "probe_last_syndrome") func lastSyndrome() -> UInt64
 @_extern(c, "probe_set_pan") func setPAN(_ value: UInt64)
 @_extern(c, "probe_set_cpu_block") func setCPUBlock(_ address: UInt64)
+@_extern(c, "probe_fail") func reportFailure(_ code: UInt64)
+@_extern(c, "probe_production_vectors_address") func productionVectorsAddress() -> UInt64
+@_extern(c, "probe_native_recovery_address") func nativeRecoveryAddress() -> UInt64
+@_extern(c, "probe_native_state_address") func nativeStateAddress() -> UInt64
+@_extern(c, "probe_prepare_native_trap") func prepareNativeTrap()
+@_extern(c, "probe_trigger_undefined") func triggerUndefined()
+
+func fail(_ code: UInt64) -> Never {
+  reportFailure(code)
+  while true {}
+}
 
 /// Upper-half address of physical address `pa` of the image.
 let imageOffset: UInt64 = 0xffff_8000_0000_0000
@@ -60,6 +71,14 @@ let asidProcessors: UInt64 = 0x4700_4000
 let asidBitmap: UInt64 = 0x4700_8000
 let asidAllocator: UInt64 = 0x4701_0000
 let asidContexts: UInt64 = 0x4710_0000
+/// Unused direct-mapped frames for the native-probe publication evidence.
+/// The first holds one per-CPU block and the second the dense slot table.
+let nativeProbeControl: UInt64 = 0x4720_0000
+let nativeProbeSlots: UInt64 = 0x4720_4000
+/// Set only while the production-vector undefined-instruction hit below is
+/// executing. Every other synchronous exception in this harness is recovered
+/// by its own small vector table, not by production dispatch.
+var nativeTrapRequested: UInt64 = 0
 
 /// Frames given a second, small-page mapping to prove which frame a
 /// direct-map address reaches: one in each 32 MiB block.
@@ -237,6 +256,115 @@ func liveEdit(entry: UInt64, virtual: UInt64, new: UInt64, expecting: ArmLiveEdi
   return steps
 }
 
+/// Exercise the CPU-local native-probe helper-frame publication through the
+/// translated kernel addresses it will use in a composition. The probe has
+/// one CPU, so dense number zero is the only live index; malformed
+/// publication attempts are still exact because validation completes before
+/// any control word changes.
+func proveNativeProbeFramePublication() -> UInt64 {
+  guard let section = ArmPerCPUSection(), let stride = section.blockStride, stride <= 16384
+  else { return 53 }
+  let block = directMapOffset + nativeProbeControl
+  let slots = directMapOffset + nativeProbeSlots
+  // Invariant: both frames are inside the direct map proved above, 16 KiB
+  // aligned and otherwise unused. `initializeBlock` writes exactly the
+  // section's block bytes; the slot frame is written only through its one
+  // dense entry below, as probe dispatch writes the current helper frame.
+  guard
+    unsafe section.initializeBlock(
+      base: block,
+      control: ArmPerCPUControl(
+        exceptionStackTop: bootStackTop() + imageOffset, speculation: .none,
+        threadStackTop: bootStackTop() + imageOffset, processor: 0)),
+    armInstallPerCPUBase(block),
+    unsafe armCurrentLogicalProcessor() == 0,
+    unsafe armProbeCurrentFrame() == nil
+  else { return 53 }
+
+  guard unsafe !armPublishProbeFrameTable(base: slots + 4, slots: 1, format: .bits48),
+    unsafe !armPublishProbeFrameTable(base: slots, slots: 0, format: .bits48),
+    unsafe armPublishProbeFrameTable(base: slots, slots: 1, format: .bits48)
+  else { return 54 }
+  // Invariant: `slots` is the aligned first entry of the table just
+  // published. This probe stores the entry address itself as the frame word
+  // so the readback proves both the dense index arithmetic and the exact
+  // pointer-sized load; production stores a `ProbeHelperFrame` pointer.
+  unsafe UnsafeMutablePointer<UInt64>(bitPattern: UInt(slots))!.pointee = slots
+  guard unsafe armProbeCurrentFrame() == UnsafeMutableRawPointer(bitPattern: UInt(slots))
+  else { return 54 }
+
+  unsafe armUnpublishProbeFrameTable()
+  guard unsafe armProbeCurrentFrame() == nil else { return 55 }
+  // This harness's root-switch checks below install their own TPIDR_EL1
+  // values explicitly; restoring the empty boot state keeps the publication
+  // probe from changing that independent evidence.
+  setCPUBlock(0)
+  return 0
+}
+
+/// The production vector table calls this symbol for the one intentional
+/// undefined-instruction hit at the end of the probe. Production dispatch
+/// must own it as native-probe evidence and resume its fixed recovery pad;
+/// composition panic, interrupt and user-exception paths do not exist here.
+@_cdecl("tarwin_aarch64_exception_dispatch")
+func dispatch(_ frameAddress: UInt64, _ slotNumber: UInt64) {
+  guard let slot = ArmExceptionVectorSlot(rawValue: UInt8(truncatingIfNeeded: slotNumber)),
+    let base = unsafe UnsafeMutableRawPointer(bitPattern: UInt(frameAddress))
+  else { fail(0x60) }
+  // Invariant: the production vector entry passes this CPU's live complete
+  // trap allocation, which nothing else touches until entry restores it.
+  let bytes = unsafe UnsafeMutableRawBufferPointer(start: base, count: ArmTrapLayout.allocationSize)
+  guard case .some(var frame) = unsafe ArmTrapFrame(bytes: bytes), frame.isKernelException,
+    nativeTrapRequested == 1
+  else { fail(0x61) }
+  let state = nativeStateAddress()
+  guard
+    let recovery = ArmProbeTrapRecovery(
+      programCounter: nativeRecoveryAddress(), argument: state, format: .bits48),
+    case .nativeProbeTrap(let dispatched) = armExceptionDisposition(
+      slot: slot, syndrome: frame.exceptionSyndrome, exceptionLink: frame.exceptionLink,
+      probeRecovery: recovery, copyFaults: .empty),
+    dispatched == recovery,
+    frame.resumeKernelTrap(recovery)
+  else { fail(0x62) }
+}
+
+/// Run one architecturally undefined instruction through the production
+/// vector table while executing at the translated upper-half addresses. The
+/// recovery pad proves the architecture dispatcher rewrote the exact frame:
+/// it receives the constructor's argument in x0 and returns through the
+/// interrupted x30, so execution continues after the hit rather than at it.
+func proveNativeTrapRecovery() -> UInt64 {
+  guard let section = ArmPerCPUSection(), let stride = section.blockStride, stride <= 16384
+  else { return 56 }
+  let block = directMapOffset + nativeProbeControl
+  // Invariant: the publication probe used only the first pointer of the
+  // native-probe slot frame. Its last byte is therefore an aligned private
+  // exception-stack top; reusing the live boot stack as the exception stack
+  // would overwrite the interrupted call frame this hit must resume.
+  let exceptionTop = directMapOffset + nativeProbeSlots + 16384
+  guard
+    unsafe section.initializeBlock(
+      base: block,
+      control: ArmPerCPUControl(
+        exceptionStackTop: exceptionTop, speculation: .none,
+        threadStackTop: bootStackTop() + imageOffset, processor: 0)),
+    armInstallPerCPUBase(block),
+    unsafe installArmExceptionVectors(table: productionVectorsAddress())
+  else { return 56 }
+  prepareNativeTrap()
+  let state = nativeStateAddress()
+  let statePointer = unsafe UnsafeMutablePointer<UInt64>(bitPattern: UInt(state))!
+  unsafe statePointer.pointee = 0
+  unsafe (statePointer + 1).pointee = 0
+  nativeTrapRequested = 1
+  triggerUndefined()
+  nativeTrapRequested = 0
+  guard unsafe statePointer.pointee == state, unsafe (statePointer + 1).pointee == 1
+  else { return 57 }
+  return 0
+}
+
 @_cdecl("probe_high")
 public func probeHigh(_ kernelRoot: UInt64) -> UInt64 {
   // Running at the linked address, translated by the kernel root.
@@ -274,6 +402,11 @@ public func probeHigh(_ kernelRoot: UInt64) -> UInt64 {
     read(lastWord + 8) == nil, lastFault().translation,
     read(directMapOffset + directMapStart - 8) == nil, lastFault().translation
   else { return 23 }
+
+  // The helper-frame publication runs on the walker's kernel upper-half
+  // mappings, not on host-model arithmetic alone.
+  let nativeProbeResult = proveNativeProbeFramePublication()
+  guard nativeProbeResult == 0 else { return nativeProbeResult }
 
   // W^X on the walker: text and constants refuse stores, and neither the
   // direct map nor data executes. 0xd65f03c0 is `ret`.
@@ -501,5 +634,10 @@ func asidSwitches(
     readUser() == markA
   else { return 52 }
   setPAN(0)
+  // Only after every fault-recovery check has finished: this replaces the
+  // harness's small vector table with the production table and proves the
+  // architecture-owned native-probe recovery on the same hardware walker.
+  let nativeTrapResult = proveNativeTrapRecovery()
+  guard nativeTrapResult == 0 else { return nativeTrapResult }
   return 0
 }

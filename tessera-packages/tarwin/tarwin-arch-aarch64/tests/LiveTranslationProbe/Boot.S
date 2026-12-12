@@ -84,6 +84,47 @@ address_of probe_image_end_address, probe_image_end
 address_of probe_boot_stack_top_address, probe_boot_stack_top
 address_of probe_high_entry_address, probe_high_entry
 address_of probe_trampoline_address, tarwin_aarch64_enable_translation
+address_of probe_production_vectors_address, tarwin_aarch64_vectors
+address_of probe_native_recovery_address, probe_native_recovery
+address_of probe_native_state_address, probe_native_state
+
+/* void probe_prepare_native_trap(void): opening CPTR_EL2.FPEN is needed
+ * because the production exception entry preserves the complete vector
+ * register file before dispatch.  This probe does not otherwise use SIMD. */
+.balign 16
+.globl probe_prepare_native_trap
+probe_prepare_native_trap:
+    bti c
+    mrs x0, cptr_el2
+    orr x0, x0, #(3 << 20)
+    msr cptr_el2, x0
+    isb
+    ret
+
+/* void probe_trigger_undefined(void): one architecturally undefined
+ * instruction, the synchronous hit this probe asks production dispatch to
+ * recover. */
+.balign 16
+.globl probe_trigger_undefined
+probe_trigger_undefined:
+    bti c
+    udf #0
+    ret
+
+/* void probe_native_recovery(argument): the production vector's fixed
+ * recovery pad.  It proves that dispatch resumed the interrupted kernel
+ * frame by recording the architecture-passed argument and returning through
+ * the interrupted x30 to the instruction after the hit. */
+.balign 16
+.globl probe_native_recovery
+probe_native_recovery:
+    bti c
+    adrp x1, probe_native_state
+    add x1, x1, :lo12:probe_native_state
+    str x0, [x1]
+    mov x2, #1
+    str x2, [x1, #8]
+    ret
 
 /* uint64_t probe_memory_features(void): ID_AA64MMFR0_EL1. */
 .balign 16
@@ -240,6 +281,8 @@ probe_syndrome: .quad 0
 fail_digits: .asciz "FAIL aa\n"
 
 .section .bss,"aw",%nobits
+.balign 8
+probe_native_state: .skip 16
 .balign 16384
 probe_boot_stack_bottom: .skip 65536
 .globl probe_boot_stack_top

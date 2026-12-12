@@ -489,9 +489,15 @@ public func probeHigh(_ argument: UInt64) -> UInt64 {
     store(perCPUAddress(), offset, 0)
     offset += 8
   }
-  store(perCPUAddress(), ArmPerCPUExceptionLayout.exceptionStackTop, exceptionStackTop())
-  store(perCPUAddress(), ArmPerCPUExceptionLayout.threadStackTop, bootStackTop())
-  guard armInstallPerCPUBase(perCPUAddress()), !armKernelShadowStackActive() else { return 0x27 }
+  let perCPU = perCPUAddress()
+  guard let section = ArmPerCPUSection(), let stride = section.blockStride, stride <= 128,
+    unsafe section.initializeBlock(
+      base: perCPU,
+      control: ArmPerCPUControl(
+        exceptionStackTop: exceptionStackTop(), speculation: .none,
+        threadStackTop: bootStackTop(), processor: 0)),
+    armInstallPerCPUBase(perCPU), !armKernelShadowStackActive()
+  else { return 0x27 }
   // A CPU inside an exception may not turn it on, and a stack top that is
   // not one is refused.
   store(perCPUAddress(), ArmPerCPUExceptionLayout.exceptionNesting, 1)

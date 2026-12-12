@@ -239,5 +239,5 @@ probe_user_stack_end:
 probe_contexts: .skip 4 * CONTEXT_SLOT
 probe_shadow_stacks: .skip 4 * 256
 probe_user_frame: .skip 1024
-probe_percpu: .skip 64
+probe_percpu: .skip 128
 probe_words: .skip 8 * 8

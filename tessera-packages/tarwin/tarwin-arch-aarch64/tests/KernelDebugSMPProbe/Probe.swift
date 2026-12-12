@@ -129,14 +129,18 @@ func exceptionStackTop(cpu: UInt64) -> UInt64 {
   exceptionStacksAddress() + (cpu + 1) * stackBytes
 }
 
-/// Install this CPU's control block, thread-stack fact and vector table.
-/// The block is zeroed Boot.S storage; translation is off in this probe, so
-/// its virtual and physical addresses are the same.  Only the exception top
-/// needs a nonzero architecture-owned word before installation.
+/// Install this CPU's complete control block and vector table. The block is
+/// zeroed Boot.S storage; translation is off in this probe, so its virtual
+/// and physical addresses are the same.
 func installThisCPU(_ cpu: UInt64, threadStackTop: UInt64) -> Bool {
-  let block = perCPUBlocksAddress() + cpu * 64
-  store(block, ArmPerCPUExceptionLayout.exceptionStackTop, exceptionStackTop(cpu: cpu))
-  guard armInstallPerCPUBase(block), unsafe armPublishThreadStackTop(threadStackTop)
+  let block = perCPUBlocksAddress() + cpu * 128
+  guard let section = ArmPerCPUSection(), let stride = section.blockStride, stride <= 128,
+    unsafe section.initializeBlock(
+      base: block,
+      control: ArmPerCPUControl(
+        exceptionStackTop: exceptionStackTop(cpu: cpu), speculation: .none,
+        threadStackTop: threadStackTop, processor: cpu)),
+    armInstallPerCPUBase(block)
   else { return false }
   return unsafe installArmExceptionVectors(table: vectorsAddress())
 }

@@ -796,7 +796,7 @@ expected_results: .quad 0, 0, 0, 0
 
 .section .bss
 .balign 16
-percpu: .zero 96
+percpu: .zero 128
 user_frame: .zero 576
 .balign 16
     .zero 16384

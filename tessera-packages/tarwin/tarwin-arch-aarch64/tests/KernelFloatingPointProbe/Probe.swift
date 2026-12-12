@@ -157,9 +157,13 @@ func holds(_ seed: UInt64, _ control: UInt64, _ status: UInt64) -> Bool {
 func main() -> UInt64 {
   // This CPU's control block and vectors.
   let perCPU = perCPUAddress()
-  store(perCPU, ArmPerCPUExceptionLayout.exceptionStackTop, exceptionStackTop())
-  guard armInstallPerCPUBase(perCPU),
-    unsafe armPublishThreadStackTop(stackTop()),
+  guard let section = ArmPerCPUSection(), let stride = section.blockStride, stride <= 128,
+    unsafe section.initializeBlock(
+      base: perCPU,
+      control: ArmPerCPUControl(
+        exceptionStackTop: exceptionStackTop(), speculation: .none,
+        threadStackTop: stackTop(), processor: 0)),
+    armInstallPerCPUBase(perCPU),
     unsafe installArmExceptionVectors(table: vectorsAddress())
   else { return 0x01 }
 

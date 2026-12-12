@@ -98,4 +98,4 @@ probe_boot_stack_end:
 probe_exception_stack: .skip STACK_BYTES
 probe_exception_stack_end:
 .balign 64
-probe_percpu: .skip 64
+probe_percpu: .skip 128

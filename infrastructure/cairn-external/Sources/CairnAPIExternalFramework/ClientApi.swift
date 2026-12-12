@@ -344,25 +344,6 @@ public actor ClientApi {
     await refreshFollowedCliTokenIfNeeded()
   }
 
-  /// Whether the CLI credential in use is close enough to expiry to rotate.
-  /// A missing expiry is how configs written before credential refresh say
-  /// "unknown": rotate once, then carry every replacement's expiry forward.
-  private func cliTokenNeedsRefresh(_ token: String, expiresAt: TimeInterval?, now: TimeInterval) -> Bool {
-    guard token.hasPrefix("cairn_") else { return false }
-    guard let expiresAt else { return true }
-    return expiresAt <= now + Self.cliTokenRefreshMargin
-  }
-
-  /// Takes in the followed config and rotates its credential when due. The
-  /// daemon calls this on its maintenance clock as well as requests calling
-  /// it before use: a machine idle through the whole refresh margin still
-  /// has its credential renewed before expiry. It never throws; a failure is
-  /// retried on a later maintenance pass or request.
-  public func maintainCredentials() async {
-    followConfig()
-    await refreshFollowedCliTokenIfNeeded()
-  }
-
   /// Rotates the followed file's CLI credential before it can expire.
   ///
   /// This is deliberately part of the client, not of an external shim or
