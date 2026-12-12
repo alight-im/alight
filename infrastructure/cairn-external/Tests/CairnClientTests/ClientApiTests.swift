@@ -373,6 +373,56 @@ private func jsonBody(_ request: URLRequest) throws -> JSONValue {
   #expect(requests[1].url?.host() == "b")
 }
 
+@Test func testWriteRetriesTheLoadSheddersPreRoutingRefusal() async throws {
+  // `MemoryBudgetBusy` is raised before the request reaches its route:
+  // retrying it cannot apply the write twice.
+  let transport = FakeTransport([
+    .respond(status: 503, body: Data(), headers: ["Retry-After": "0"]),
+    .respond(status: 200, body: Data("{}".utf8)),
+  ])
+  let api = try testApi(transport, transientRetry: quickRetry)
+  _ = try await api.post("/merge", body: json(["base": .number(1)]))
+  #expect(await transport.requests.count == 2)
+}
+
+@Test func testWriteIsNotRepeatedAfterAPlainUnavailableAnswer() async throws {
+  let transport = FakeTransport([
+    .respond(status: 503, body: Data()),
+    .respond(status: 200, body: Data("{}".utf8)),
+  ])
+  let api = try testApi(transport, transientRetry: quickRetry)
+  await #expect(throws: ClientError.self) {
+    _ = try await api.post("/merge", body: json(["base": .number(1)]))
+  }
+  #expect(await transport.requests.count == 1)
+}
+
+@Test func testWriteDoesNotFailOverAfterAPlainUnavailableAnswer() async throws {
+  let transport = FakeTransport([
+    .respond(status: 503, body: Data()),
+    .respond(status: 200, body: Data("{}".utf8)),
+  ])
+  let api = try testApi(transport, server: "http://a,http://b", transientRetry: quickRetry)
+  await #expect(throws: ClientError.self) {
+    _ = try await api.post("/merge", body: json(["base": .number(1)]))
+  }
+  let requests = await transport.requests
+  #expect(requests.count == 1)
+  #expect(requests.first?.url?.host() == "a")
+}
+
+@Test func testWriteFailsOverAfterTheLoadSheddersRefusal() async throws {
+  let transport = FakeTransport([
+    .respond(status: 503, body: Data(), headers: ["Retry-After": "0"]),
+    .respond(status: 200, body: Data("{}".utf8)),
+  ])
+  let api = try testApi(transport, server: "http://a,http://b", transientRetry: quickRetry)
+  _ = try await api.post("/merge", body: json(["base": .number(1)]))
+  let requests = await transport.requests
+  #expect(requests.count == 2)
+  #expect(requests[1].url?.host() == "b")
+}
+
 @Test func testMissingBlobsAskAgainAfterATimeout() async throws {
   // `/blobs/missing` only asks: the POST body carries what a GET cannot,
   // and a transient failure is retried like a read's.

@@ -1028,7 +1028,16 @@ public actor Workspace {
     -> (entries: [String: ViewEntry], pending: Set<String>)
   {
     let st = state()
-    let base = try await view.snapshot(api: api, at: st.base)
+    // The provider answers the kernel: the base's fetch never waits on
+    // the network without a bound, or a dead server wedges whoever reads
+    // through the domain in an uninterruptible sleep.
+    let base = try await withinBoundedWait(
+      MountNetworkTimeouts().listing,
+      timeout: FileSystemFailure(
+        ETIMEDOUT, "snapshot \(st.prefix): the server did not answer in time")
+    ) {
+      try await self.view.snapshot(api: self.api, at: st.base)
+    }
     var entries: [String: ViewEntry] = [:]
     for (dir, children) in base {
       for entry in children {
@@ -1117,7 +1126,15 @@ public actor Workspace {
     if entry.isDirectory {
       throw ClientError("\(path) is a folder, not a file")
     }
-    return try await blob(entry.id)
+    // Bounded like the snapshot: the wait scales with the entry's size,
+    // and past it the kernel hears ETIMEDOUT instead of hanging.
+    return try await withinBoundedWait(
+      MountNetworkTimeouts().blob(size: entry.size ?? 0),
+      timeout: FileSystemFailure(
+        ETIMEDOUT, "download \(path): the server did not answer in time")
+    ) {
+      try await self.blob(entry.id)
+    }
   }
 
   /// Record folders whose children have local File Provider edits so

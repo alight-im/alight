@@ -1,5 +1,5 @@
 #!/bin/sh
-# Builds the ACPI idle-state, thermal-zone and performance-state decoders (Sources/TarwinPowerACPI)
+# Builds the ACPI idle-state, thermal-zone, performance-state and Time and Alarm decoders (Sources/TarwinPowerACPI)
 # as Embedded Swift for the three ISAs, with profile/AcpiProfile.swift
 # instantiating them over a concrete host so the specialized code is lowered
 # too. Firmware interpretation is cold boot work and allocates, as

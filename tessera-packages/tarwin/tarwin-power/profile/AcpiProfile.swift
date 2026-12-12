@@ -924,3 +924,70 @@ public func acpiGPIOEventDeviceProfile(
   }
   return total
 }
+
+// Instantiates ACPI Time and Alarm capability scanning, exact real-time
+// marshalling and all timer control surfaces in the embedded object profile.
+// AML evaluation remains cold firmware work; the fixed capability row and
+// range/result validation are the power package's owned boundary.
+public func acpiTimeAlarmProfile(
+  _ host: ProfileHost, _ table: UnsafeRawPointer, _ length: Int,
+  _ devices: UnsafeMutablePointer<AcpiTimeAlarmDevice>, _ deviceCount: Int
+) -> Int {
+  var acpi = AcpiInterpreter(host: host)
+  guard acpi.load(PinnedTable(bytes: UnsafeRawBufferPointer(start: table, count: length))) == nil
+  else { return 0 }
+  var total = 0
+  guard
+    case .success(let count) = acpiTimeAlarmDevices(
+      &acpi, devices: UnsafeMutableBufferPointer(start: devices, count: deviceCount)),
+    count > 0
+  else { return 0 }
+  total += count
+  let device = devices[0].node
+  if case .success(let capabilities) = acpiTimeAlarmCapabilities(&acpi, device: device) {
+    total += Int(capabilities)
+  }
+  if case .success(let time) = acpiTimeAlarmRealTime(&acpi, device: device) {
+    total += Int(time.year) + Int(time.milliseconds)
+    let setting = AcpiTimeAlarmTimeSetting(
+      year: time.year, month: time.month, day: time.day, hour: time.hour,
+      minute: time.minute, second: time.second, milliseconds: time.milliseconds,
+      timeZoneMinutes: time.timeZoneMinutes, daylightBits: time.daylightBits)
+    if case .success(let result) = acpiSetTimeAlarmRealTime(&acpi, device: device, time: setting) {
+      total += Int(result == .success ? 1 : 2)
+    }
+  }
+  for timer in [AcpiTimeAlarmTimer.ac, .dc] {
+    if case .success(let status) = acpiTimeAlarmWakeStatus(&acpi, device: device, timer: timer) {
+      total += (status.expired ? 1 : 0) + (status.causedWake ? 2 : 0)
+    }
+    if case .success(let result) = acpiClearTimeAlarmWakeStatus(
+      &acpi, device: device, timer: timer)
+    {
+      total += Int(result.rawValue)
+    }
+    if case .success(let result) = acpiSetTimeAlarmExpiredTimerPolicy(
+      &acpi, device: device, timer: timer, policySeconds: 0xffff_ffff)
+    {
+      total += Int(result.rawValue)
+    }
+    if case .success(let result) = acpiSetTimeAlarmTimerValue(
+      &acpi, device: device, timer: timer, seconds: 0xffff_ffff)
+    {
+      total += Int(result.rawValue)
+    }
+    if case .success(let policy) = acpiTimeAlarmExpiredTimerPolicy(
+      &acpi, device: device, timer: timer)
+    {
+      total += Int(policy)
+    }
+    if case .success(let value) = acpiTimeAlarmTimerValue(&acpi, device: device, timer: timer) {
+      total += Int(value)
+    }
+  }
+  switch acpiTimeAlarmNotify(value: 2) {
+  case .wakeAlarm: total += 1
+  case .unsupported(let value): total += Int(truncatingIfNeeded: value)
+  }
+  return total
+}

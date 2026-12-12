@@ -261,10 +261,11 @@ public actor ClientApi {
   /// 503 or 504. A long fetch is hundreds of such reads; one busy moment
   /// on the server must not fail all of them. A write is repeated only
   /// when the failure proves the request never arrived — the connection
-  /// was refused, so not a byte of it reached the server: a server that
-  /// is restarting or momentarily overloaded then no longer fails a push
-  /// outright, while a write whose fate is uncertain (it may have landed
-  /// before the connection dropped) is still never repeated.
+  /// was refused, so not a byte of it reached the server, or the server's
+  /// load shedder answered before routing it: a server that is restarting
+  /// or momentarily overloaded then no longer fails a push outright, while
+  /// a write whose fate is uncertain (it may have landed before the
+  /// connection dropped) is still never repeated.
   private func send(
     idempotent: Bool = false,
     _ makeRequest: (String) throws -> URLRequest
@@ -283,17 +284,14 @@ public actor ClientApi {
       var wait = pause
       switch outcome {
       case .success((_, let response)):
-        // A write is never repeated on a server answer: even a load-
-        // shedder's 503 cannot be told apart from one written after the
-        // request was already handled.
-        transient = idempotent && [502, 503, 504].contains(response.statusCode)
-        // Cairn's load shedder supplies Retry-After in seconds.
-        if transient, response.statusCode == 503,
-          let delay = response.value(forHTTPHeaderField: "Retry-After")?
-            .trimmingCharacters(in: .whitespaces),
-          !delay.isEmpty, delay.utf8.allSatisfy({ (48...57).contains($0) })
-        {
-          wait = max(pause, .seconds(Int64(delay) ?? Int64.max))
+        let retryAfter = Self.loadShedRetryAfter(response)
+        // A write is repeated after a server answer only when the answer
+        // is the load shedder's pre-routing refusal: it carries a numeric
+        // Retry-After, and no part of the request was handled.
+        transient = (idempotent && [502, 503, 504].contains(response.statusCode))
+          || retryAfter != nil
+        if transient, let retryAfter {
+          wait = max(pause, .seconds(retryAfter))
         }
       case .failure(let error as URLError):
         transient = idempotent
@@ -306,6 +304,20 @@ public actor ClientApi {
       try await Task.sleep(for: wait)
       pause = min(pause * 2, .seconds(30))
     }
+  }
+
+  /// The seconds of Cairn's pre-routing load-shed refusal, or nil when a
+  /// 503 is any other server answer. `MemoryBudgetBusy` is raised before
+  /// the request reaches its route and always carries a numeric
+  /// `Retry-After`; a plain 503, or one whose header is a HTTP date, does
+  /// not prove that a write was never handled.
+  private static func loadShedRetryAfter(_ response: HTTPURLResponse) -> Int64? {
+    guard response.statusCode == 503,
+      let delay = response.value(forHTTPHeaderField: "Retry-After")?
+        .trimmingCharacters(in: .whitespaces),
+      !delay.isEmpty, delay.utf8.allSatisfy({ (48...57).contains($0) })
+    else { return nil }
+    return Int64(delay) ?? Int64.max
   }
 
   /// Sends a request to the servers in turn until one answers with
@@ -331,7 +343,9 @@ public actor ClientApi {
       request.setValue(PackEncoding.lzfse.rawValue, forHTTPHeaderField: PackEncoding.acceptHeader)
       do {
         let reply = try await transport.data(for: request)
-        if reply.1.statusCode == 503, offset + 1 < roots.count {
+        if reply.1.statusCode == 503, offset + 1 < roots.count,
+          idempotent || Self.loadShedRetryAfter(reply.1) != nil
+        {
           lastError = ClientError("\(roots[index]) is unavailable")
           continue
         }

@@ -13,6 +13,35 @@ enum AcpiOwnObject {
   case failed
 }
 
+/// Decode a compressed EISA identifier exactly as ACPI's `EISAID` integer
+/// representation specifies. AML supplies the DWORD little-endian; the text
+/// itself is three letters followed by four uppercase hexadecimal digits.
+private func acpiPowerEisaText(_ id: UInt32) -> [UInt8] {
+  let swapped = id.byteSwapped
+  var text: [UInt8] = [
+    0x40 + UInt8(swapped >> 26 & 0x1f), 0x40 + UInt8(swapped >> 21 & 0x1f),
+    0x40 + UInt8(swapped >> 16 & 0x1f),
+  ]
+  for shift in [12, 8, 4, 0] as [UInt32] {
+    let nibble = UInt8(truncatingIfNeeded: swapped >> shift) & 0x0f
+    text.append(nibble < 10 ? 0x30 + nibble : 0x41 + nibble - 10)
+  }
+  return text
+}
+
+/// One ACPI hardware or compatible identifier as text, whether firmware
+/// carried it as a string or a compressed EISA integer. Other values are not
+/// identifiers.
+private func acpiPowerIdentifierText(_ value: AcpiValue) -> [UInt8]? {
+  switch value {
+  case .integer(let id):
+    guard id <= UInt64(UInt32.max) else { return nil }
+    return acpiPowerEisaText(UInt32(id))
+  case .string(let text): return text.bytes
+  default: return nil
+  }
+}
+
 func acpiName(_ text: StaticString) -> [UInt8] {
   var bytes: [UInt8] = []
   bytes.reserveCapacity(text.utf8CodeUnitCount)
@@ -128,7 +157,14 @@ extension AcpiInterpreter {
   /// object's value, as ACPICA hands a package element back. Nil when the
   /// reference cannot be read.
   mutating func plain(_ value: AcpiValue) -> AcpiValue? {
-    guard case .reference(.node(let node)) = value else { return value }
+    let node: AcpiNodeID
+    switch value {
+    case .reference(.node(let resolved)): node = resolved
+    case .reference(.unresolved(let path, let scope)):
+      guard let resolved = acpiResolveEncodedName(path.bytes, from: scope) else { return nil }
+      node = resolved
+    default: return value
+    }
     switch kind(of: node) {
     case .integer?, .string?, .buffer?, .package?:
       guard case .success(let named) = evaluate(node) else { return nil }
@@ -137,10 +173,28 @@ extension AcpiInterpreter {
     }
   }
 
-  /// Whether the device's `_HID` is the string `identifier`.
+  /// Whether the device claims `identifier` as its hardware ID or one
+  /// compatible ID. `_HID` and `_CID` carry either a string or ACPI's
+  /// compressed EISA integer; `_CID` may instead be a package of those
+  /// values. Package elements that reference named strings or integers are
+  /// read through exactly as other ACPI package evidence is.
   mutating func hardwareIdentifier(of node: AcpiNodeID, is identifier: [UInt8]) -> Bool {
-    guard case .value(.string(let text)) = ownValue(node, acpiName("_HID")) else { return false }
-    return text.bytes == identifier
+    if case .value(let hid) = ownValue(node, acpiName("_HID")),
+      acpiPowerIdentifierText(hid) == identifier
+    {
+      return true
+    }
+    guard case .value(let cid) = ownValue(node, acpiName("_CID")) else { return false }
+    switch cid {
+    case .package(let package):
+      for element in package.elements {
+        guard let plain = plain(element), acpiPowerIdentifierText(plain) == identifier
+        else { continue }
+        return true
+      }
+      return false
+    default: return acpiPowerIdentifierText(cid) == identifier
+    }
   }
 
   /// Every scope, device, processor and thermal zone of the namespace that

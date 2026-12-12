@@ -599,3 +599,70 @@ public func firmwarePCCProfile(
   }
   return total
 }
+
+// Instantiates the power-supply decoder in the same non-allocating Embedded
+// profile.
+public func firmwarePowerSupplyProfile(
+  _ blob: UnsafeRawPointer, _ length: Int,
+  _ batteries: UnsafeMutablePointer<DeviceTreeBattery>, _ batteryCount: Int,
+  _ ocvTables: UnsafeMutablePointer<DeviceTreeBatteryOcvTable>, _ ocvTableCount: Int,
+  _ monitors: UnsafeMutablePointer<DeviceTreeMonitoredBattery>, _ monitorCount: Int,
+  _ scratch: UnsafeMutablePointer<DeviceTreePowerSupplyScanFrame>, _ depthCount: Int,
+  _ handles: UnsafeMutablePointer<DeviceTreePowerSupplyHandleRow>, _ handleCount: Int
+) -> Int {
+  let tree = PinnedTree(bytes: UnsafeRawBufferPointer(start: blob, count: length))
+  var total = 0
+  if case .success(let tables) = deviceTreePowerSupplies(
+    tree,
+    batteries: UnsafeMutableBufferPointer(start: batteries, count: batteryCount),
+    ocvTables: UnsafeMutableBufferPointer(start: ocvTables, count: ocvTableCount),
+    monitors: UnsafeMutableBufferPointer(start: monitors, count: monitorCount),
+    scratchNodes: UnsafeMutableBufferPointer(start: scratch, count: depthCount),
+    scratchHandles: UnsafeMutableBufferPointer(start: handles, count: handleCount))
+  {
+    total += tables.batteryCount + tables.ocvTableCount + tables.monitorCount
+    if tables.batteryCount != 0 {
+      total += Int(batteries[0].voltageMinimumMicrovolt ?? 0)
+      total += Int(batteries[0].voltageMaximumMicrovolt ?? 0)
+      total += Int(batteries[0].energyFullDesignMicrowattHours ?? 0)
+      total += Int(batteries[0].chargeFullDesignMicroampHours ?? 0)
+      total += Int(batteries[0].prechargeCurrentMicroamp ?? 0)
+      total += Int(batteries[0].chargeTerminationCurrentMicroamp ?? 0)
+      total += Int(batteries[0].constantChargeCurrentMaximumMicroamp ?? 0)
+      total += Int(batteries[0].constantChargeVoltageMaximumMicrovolt ?? 0)
+      total += Int(batteries[0].factoryInternalResistanceMicroohms ?? 0)
+      total += Int(batteries[0].overVoltageThresholdMicrovolt ?? 0)
+      total += Int(batteries[0].rechargeVoltageMicrovolt ?? 0)
+      total += Int(batteries[0].trickleChargeCurrentMicroamp ?? 0)
+      total += Int(batteries[0].prechargeUpperLimitMicrovolt ?? 0)
+      total += batteries[0].chemistry == .lithiumIonIronPhosphate ? 1 : 0
+      total += Int(batteries[0].operatingRangeCelsius?.minimumCelsius ?? 0)
+      total += Int(batteries[0].ambientRangeCelsius?.maximumCelsius ?? 0)
+      total += Int(batteries[0].alertRangeCelsius?.maximumCelsius ?? 0)
+      if let resistance = batteries[0].resistanceTemperaturePair(tree, at: 0) {
+        total += Int(resistance.celsius & 1) + Int(resistance.resistancePercent & 1)
+      }
+      total += Int(batteries[0].resistancePercent(atCelsius: 5, in: tree) ?? 0)
+      total += Int(batteries[0].ocvCapacityCelsius(tree, at: 0) ?? 0)
+      total += batteries[0].nodeIsNamed("battery", in: tree) ? 1 : 0
+    }
+    if tables.ocvTableCount != 0 {
+      total += Int(ocvTables[0].index)
+      if let pair = ocvTables[0].pair(tree, at: 0) {
+        total += Int(pair.microvolt & 1) + Int(pair.capacityPercent & 1)
+      }
+      total += Int(ocvTables[0].capacityPercent(forOpenCircuitMicrovolt: 3_975_000, in: tree) ?? 0)
+      if tables.batteryCount != 0 {
+        let rows = UnsafeBufferPointer(start: ocvTables, count: tables.ocvTableCount)
+        total += Int(
+          batteries[0].capacityPercent(
+            atOpenCircuitMicrovolt: 3_975_000, celsius: 0, tables: rows, in: tree) ?? 0)
+      }
+    }
+    if tables.monitorCount != 0 {
+      total += Int(monitors[0].batteryHandle & 1)
+      total += monitors[0].consumerIsNamed("charger@0", in: tree) ? 1 : 0
+    }
+  }
+  return total
+}

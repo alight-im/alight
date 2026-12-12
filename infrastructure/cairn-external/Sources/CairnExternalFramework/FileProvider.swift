@@ -1135,7 +1135,14 @@ public func projectionErrorKind(of message: String) -> ProjectionErrorKind {
     if entry.size != nil || entry.isDirectory { return entry.size }
     let listing: [ViewEntry]
     do {
-      listing = try await workspace.listing(parent(path))
+      // Bounded: the extension answers the kernel, so a server that never
+      // answers must not hang the lookup without a bound.
+      listing = try await withinBoundedWait(
+        MountNetworkTimeouts().listing,
+        timeout: FileSystemFailure(ETIMEDOUT, "the server did not answer in time")
+      ) {
+        try await workspace.listing(parent(path))
+      }
     } catch {
       // `.ok()?` in Rust — no listing, no size.
       return nil
@@ -1767,8 +1774,15 @@ public func projectionErrorKind(of message: String) -> ProjectionErrorKind {
           guard let workspace = byWorkspaceId[state.id] else {
             throw ClientError("sync anchor expired")
           }
-          let snapshot = try await workspace.view.snapshot(
-            api: workspace.api, at: previousBase)
+          // Bounded like every fetch the extension serves: the kernel's
+          // enumeration must not wait on a dead server without a bound.
+          let snapshot = try await withinBoundedWait(
+            MountNetworkTimeouts().listing,
+            timeout: FileSystemFailure(ETIMEDOUT, "the server did not answer in time")
+          ) {
+            try await workspace.view.snapshot(
+              api: workspace.api, at: previousBase)
+          }
           var old: [String: ViewEntry] = [:]
           for (dir, children) in snapshot {
             for entry in children {
