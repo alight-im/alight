@@ -2,7 +2,8 @@
 // (`../SMPSchedulingProbe/Scenario.swift`): QEMU's virt machine at EL2 in the
 // host regime, four processors started through PSCI, the generic interrupt
 // controller with one redistributor a processor, each processor's EL2
-// physical timer, and the kernel's reschedule interrupt between them.
+// physical timer, and the kernel's reschedule and remote-call interrupts
+// between them.
 import KCore
 import TarwinArchAarch64
 import TarwinSched
@@ -105,6 +106,12 @@ func platformSendReschedule(to cpu: Int) -> Bool {
   return armSendKernelIPI(.reschedule, to: affinity, rangeSelectorsSupported: false)
 }
 
+func platformSendRemoteCall(to cpu: Int) -> Bool {
+  guard let affinity = ArmGICAffinity(aff0: UInt8(truncatingIfNeeded: cpu), aff1: 0, aff2: 0, aff3: 0)
+  else { return false }
+  return armSendKernelIPI(.remoteCall, to: affinity, rangeSelectorsSupported: false)
+}
+
 /// Runs on the per-CPU exception stack. It may not switch threads there, so
 /// it records the interrupt, silencing the timer when it is the timer's,
 /// and asks for thread work.
@@ -118,6 +125,12 @@ func dispatch(_ frame: UInt64, _ slot: UInt64) {
     timerInterrupt()
   } else if ArmKernelIPI(acknowledged: interrupt) == .reschedule {
     rescheduleInterrupt()
+  } else if ArmKernelIPI(acknowledged: interrupt) == .remoteCall {
+    // Finish first: a call posted while the queue drains must observe an
+    // empty queue and raise a new remote-call interrupt.
+    ArmGICGroup1InterruptIO.finish(interrupt)
+    remoteCallInterrupt()
+    return
   } else {
     fail(0x1f)
   }

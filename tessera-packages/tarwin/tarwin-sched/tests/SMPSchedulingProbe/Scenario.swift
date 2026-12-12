@@ -50,8 +50,10 @@
 //   balancing spreads them once the processors are back (section 12.8);
 // - evacuating a processor for hot-plug moves every sleeping resident to
 //   the surviving processor and moves its armed sleep timer with it, so the
-//   deadline arrives neither early nor from the evacuated queue (sections
-//   12.8 and 17.2);
+//   deadline arrives neither early nor from the evacuated queue; the empty
+//   processor then disarms its own comparator before its deep scheduler
+//   registration withdraws and restores as a new generation whose first sleep
+//   deadline fires on the returning processor (sections 12.8, 17.2 and 18.3);
 // - on a vulnerable physical core, hardware threads never execute threads of
 //   different jobs at once, a foreign-job hold still receives whole-slice
 //   turns, and it receives the core once the conflicting thread is gone
@@ -502,6 +504,7 @@ nonisolated(unsafe) var readyAddress: UInt = 0
 nonisolated(unsafe) var targetMeterCompositionAddress: UInt = 0
 nonisolated(unsafe) var deepLanesAddress: UInt = 0
 nonisolated(unsafe) var deepSchedulerSourcesAddress: UInt = 0
+nonisolated(unsafe) var deepRemoteCallsAddress: UInt = 0
 
 /// Fixed lane geometry of the probe's deep deadline centers. Four timer
 /// slots a queue and four center sources are enough for the lane's two own
@@ -582,6 +585,18 @@ func probeDeepSchedulerSource(on cpu: Int) -> DeepDeadlineKey? {
   return unsafe (UnsafeMutablePointer<DeepDeadlineKey>(bitPattern: deepSchedulerSourcesAddress)! + cpu).pointee
 }
 
+/// Replace one processor's scheduler-source key after hotplug restoration.
+/// Registration generations are withdrawal evidence: the probe keeps exactly
+/// the key the lane last positively registered, never a side copy that could
+/// publish through dead ownership.
+// Invariant: as `probeDeepSchedulerSource`; restoration is serialized by the
+// scheduler lock whose operation produced the replacement binding.
+func probeSetDeepSchedulerSource(on cpu: Int, _ source: DeepDeadlineKey) -> Bool {
+  guard cpu >= 0, cpu < cpuCount, deepSchedulerSourcesAddress != 0 else { return false }
+  unsafe (UnsafeMutablePointer<DeepDeadlineKey>(bitPattern: deepSchedulerSourcesAddress)! + cpu).pointee = source
+  return true
+}
+
 /// The probe architecture's counter/compare pair as deep-timer hardware.
 /// The deep planner hands this adapter absolute counter values; the
 /// architecture-owned compare operation beneath it keeps the architecture's
@@ -590,6 +605,63 @@ struct ProbeDeepHardware: DeepDeadlineTimerHardware {
   mutating func readCounter() -> UInt64 { platformCounterTicks() }
   mutating func programDeadline(_ counter: UInt64) -> Bool { platformProgramCompare(counter) }
   mutating func cancelDeadline() { platformDisarmCompare() }
+}
+
+/// The probe's pinned production remote-call composition. The composition
+/// owns the queue/call validation and routine dispatch; the architecture
+/// boundary only sends the remote-call interrupt and drains the current CPU.
+typealias ProbeDeepRemoteCalls = KernelSchedulerDeepTimerRemoteCalls<ProbePlatform>
+
+// Invariant: `runProbe` reserves and initializes one composition value whose
+// queue and call storage covers every processor before any secondary
+// processor starts, and nothing frees or moves any of the storage.
+func probeDeepRemoteCalls() -> UnsafeMutablePointer<ProbeDeepRemoteCalls>? {
+  guard deepRemoteCallsAddress != 0 else { return nil }
+  return unsafe UnsafeMutablePointer<ProbeDeepRemoteCalls>(bitPattern: deepRemoteCallsAddress)!
+}
+
+/// Drain this processor's remote-call queue. Retiring the quiescence call is
+/// the exact acknowledgement after which no stale deadline interrupt can race
+/// the foreign center withdrawal. The drain runs on the exception stack
+/// because the owner operation is one bounded hardware write and never
+/// switches threads.
+func remoteCallInterrupt() {
+  let cpu = platformCurrentCPU()
+  guard cpu >= 0, cpu < cpuCount, let remoteCalls = probeDeepRemoteCalls()
+  else { fail(0xfc) }
+  guard unsafe remoteCalls.pointee.interrupt(on: cpu) != 0 else { fail(0xfe) }
+}
+
+/// The rv64 harness multiplexes remote calls and rescheduling onto one
+/// software interrupt. Drain only when the queue positively has work; a post
+/// that arrives after this empty observation sees the queue empty and sends
+/// its own interrupt, so no call is lost.
+func remoteCallInterruptIfQueued() {
+  let cpu = platformCurrentCPU()
+  guard cpu >= 0, cpu < cpuCount, let remoteCalls = probeDeepRemoteCalls(),
+    unsafe remoteCalls.pointee.hasPendingCalls(on: cpu) == true
+  else { return }
+  remoteCallInterrupt()
+}
+
+/// Ask an evacuated processor to disarm its own deep comparator and wait
+/// for exact call retirement. `KernelRemoteCall`'s release retirement gives
+/// the controller every write the owner made before the center withdrawal;
+/// the bounded wait is exact hotplug evidence rather than a sleeps-until
+/// heuristic. False means the outgoing processor did not become quiescent
+/// and withdrawal must not proceed.
+func probeQuiesceDeepComparator(on cpu: Int) -> Bool {
+  guard cpu >= 0, cpu < cpuCount, let remoteCalls = probeDeepRemoteCalls()
+  else { return false }
+  let posted = unsafe remoteCalls.pointee.postQuiescence(on: cpu)
+  guard case .queued(let interruptTarget) = posted else { return false }
+  if interruptTarget, unsafe !remoteCalls.pointee.sendQuiescenceInterrupt(on: cpu) { return false }
+  let end = monotonic() &+ 20 * millisecond
+  while unsafe !remoteCalls.pointee.quiesced(on: cpu) {
+    guard monotonic() < end else { return false }
+    platformSpinHint()
+  }
+  return true
 }
 
 // Invariant: `runProbe` reserves and initializes exactly one work interval
@@ -777,6 +849,22 @@ enum ProbePlatform: KernelSchedulerPlatform {
       clock: clocks.pointee, hardware: &hardware)
   }
 
+  /// Publish the scheduler source inside a split comparator interrupt. The
+  /// interrupt's finish operation owns the one architectural comparator
+  /// program, so this path computes the same idle evidence from center state
+  /// without touching hardware.
+  static func publishWake(
+    on cpu: Int, schedulerWake: SchedulerWakeProgramming, at now: SystemTime
+  ) -> KernelSchedulerWakeResult {
+    guard let lane = probeDeepLane(on: cpu), let source = probeDeepSchedulerSource(on: cpu),
+      let binding = KernelSchedulerDeepDeadlineBinding(cpu: cpu, key: source, lane: lane.pointee)
+    else { fault(.machineCompositionInvalid) }
+    var hardware = ProbeDeepHardware()
+    return unsafe publishKernelSchedulerWakeResult(
+      lane: &lane.pointee, binding: binding, schedulerWake: schedulerWake,
+      clock: clocks.pointee, counter: hardware.readCounter()) ?? .refused
+  }
+
   /// Validate the exact queue/registration ownership pair before any sleep
   /// timer mutation. The probe's scheduler source is composite, so ownership
   /// is the scheduler-specific high-bit token relation rather than the
@@ -788,6 +876,67 @@ enum ProbePlatform: KernelSchedulerPlatform {
       let binding = KernelSchedulerDeepDeadlineBinding(cpu: cpu, key: source, lane: lane.pointee)
     else { return false }
     return binding.ownsSleepQueue(queue, in: lane.pointee)
+  }
+
+  /// Withdraw an evacuated processor's scheduler registration on the lane
+  /// owner. The scheduler lock already masks interrupts and serializes every
+  /// scheduler-source publication in this probe, so the deep operation owns
+  /// the one comparator repair it performs.
+  static func withdrawEvacuatedDeepTimerSchedulerOnOwner(
+    _ cpu: Int, evacuation: KernelSchedulerEvacuation, clock: SystemClocks
+  ) -> DeepTimerReplanResult<Bool>? {
+    guard let lane = probeDeepLane(on: cpu), let source = probeDeepSchedulerSource(on: cpu),
+      let binding = KernelSchedulerDeepDeadlineBinding(cpu: cpu, key: source, lane: lane.pointee)
+    else { return nil }
+    var hardware = ProbeDeepHardware()
+    return unsafe withdrawEvacuatedKernelSchedulerDeadlineSourceAndReplan(
+      lane: &lane.pointee, binding: binding, evacuation: evacuation,
+      clock: clock, hardware: &hardware)
+  }
+
+  /// Foreign-CPU scheduler-source withdrawal. The probe cannot write the
+  /// outgoing processor's comparator from the hotplug controller, so exact
+  /// center evidence is the operation's answer; restoration below is what
+  /// discards comparator belief before the lane is used again.
+  static func withdrawEvacuatedDeepTimerSchedulerFromRemote(
+    _ cpu: Int, evacuation: KernelSchedulerEvacuation,
+    clock: SystemClocks, counter: UInt64
+  ) -> DeepTimerRemoteResult<Bool>? {
+    guard let lane = probeDeepLane(on: cpu), let source = probeDeepSchedulerSource(on: cpu),
+      let binding = KernelSchedulerDeepDeadlineBinding(cpu: cpu, key: source, lane: lane.pointee)
+    else { return nil }
+    return unsafe withdrawEvacuatedKernelSchedulerDeadlineSourceAndRemoteNeed(
+      lane: &lane.pointee, binding: binding, evacuation: evacuation,
+      clock: clock, counter: counter)
+  }
+
+  /// Restore the processor's scheduler registration after its offline
+  /// transition. The architectural compare may not have survived the power
+  /// transition; restoration therefore always discards comparator belief,
+  /// and the replacement generation becomes the only key later scheduler
+  /// publications may use.
+  static func restoreDeepTimerScheduler(on cpu: Int) -> KernelSchedulerDeepDeadlineBinding? {
+    guard let lane = probeDeepLane(on: cpu) else { return nil }
+    guard let restored = unsafe restoreKernelSchedulerDeadlineSourceAfterHardwareLoss(
+      lane: &lane.pointee, cpu: cpu)
+    else { return nil }
+    guard probeSetDeepSchedulerSource(on: cpu, restored.key) else {
+      fault(.machineCompositionInvalid)
+    }
+    return restored
+  }
+
+  static func sendRemoteCall(to cpu: Int) -> Bool { platformSendRemoteCall(to: cpu) }
+
+  /// Owner-local comparator quiescence for the production remote-call
+  /// composition. The architecture routes this only to `cpu`, and checking
+  /// that fact here keeps a misrouted interrupt from disarming the wrong
+  /// processor while looking like positive hotplug evidence.
+  static func quiesceDeepTimerComparatorOnOwner(_ cpu: Int) {
+    guard cpu == platformCurrentCPU(), let lane = probeDeepLane(on: cpu)
+    else { fault(.machineCompositionInvalid) }
+    var hardware = ProbeDeepHardware()
+    _ = unsafe lane.pointee.disarmComparator(hardware: &hardware)
   }
 
   static func sendReschedule(to cpu: Int) -> Bool { platformSendReschedule(to: cpu) }
@@ -2043,6 +2192,30 @@ func controller() -> Never {
     note("evacuation.migrated.threads", UInt64(evacuation.migratedThreads))
     note("evacuation.migrated.timers", UInt64(evacuation.migratedTimers))
     note("evacuation.passes", UInt64(evacuationPasses))
+
+    // Once the report proves the processor empty, the outgoing processor
+    // itself disarms its architectural comparator. Only after that exact
+    // owner acknowledgement may the foreign hotplug controller withdraw the
+    // scheduler's deadline-center registration before the power transition.
+    // The controller is not the lane owner here, so the exact evidence is
+    // the foreign-CPU mutation result. The old generation must be dead before
+    // any later sleep is allowed to use the lane again.
+    guard let lane = probeDeepLane(on: target),
+      let evacuatedSource = probeDeepSchedulerSource(on: target),
+      let evacuatedBinding = KernelSchedulerDeepDeadlineBinding(
+        cpu: target, key: evacuatedSource, lane: lane.pointee)
+    else { fail(0xf5) }
+    guard probeQuiesceDeepComparator(on: target) else { fail(0xfb) }
+    note("evacuation.deep-quiesced", 1)
+    guard let withdrawal = scheduler.withdrawEvacuatedOfflineDeepDeadline(
+      target, evacuation: evacuation)
+    else { fail(0xf6) }
+    guard case .remote(let remoteWithdrawal) = withdrawal, remoteWithdrawal.mutation,
+      let withdrawalNeed = remoteWithdrawal.need, !withdrawalNeed.requiresKick
+    else { fail(0xf7) }
+    guard !evacuatedBinding.isValid(in: lane.pointee) else { fail(0xf8) }
+    note("evacuation.deep-withdrawn", 1)
+
     guard let survivorTimerInterrupts = scheduler.processorCounts(survivor)?.timerInterrupts
     else { fail(0xa0) }
 
@@ -2067,6 +2240,53 @@ func controller() -> Never {
     else { fail(0xa1) }
     note("evacuation.survivor.timer-interrupts", 1)
     note("evacuation.deadline.late.ns", monotonic() &- deadline)
+
+    // Restore the lane as the processor returns. Restoration must retire the
+    // withdrawn generation and publish a new one; merely keeping the old key
+    // would let a registration whose power-transition comparator state is
+    // unknown carry later sleep deadlines.
+    guard let restored = scheduler.restoreOfflineDeepDeadline(target) else { fail(0xf9) }
+    guard restored.key != evacuatedSource, restored.isValid(in: lane.pointee),
+      probeDeepSchedulerSource(on: target) == restored.key
+    else { fail(0xfa) }
+    note("evacuation.deep-restored", 1)
+
+    for cpu in 0..<cpuCount { setOnline(cpu, true) }
+    guard case .removed = scheduler.remove(15) else { fail(0x9f) }
+
+    // The restored registration is not only center metadata: force a new
+    // sleeper onto the returning processor and require its exact deadline to
+    // arrive there. This exercises the replacement key in the ordinary
+    // programWake path after the hardware-loss discard.
+    for cpu in 0..<cpuCount { setOnline(cpu, cpu == target) }
+    word(15, Field.period).pointee = 60 * millisecond
+    word(15, Field.work).pointee = 0
+    word(15, Field.finished).pointee = 0
+    start(15, qos: SchedClass.normal, mode: Mode.nap)
+    guard resident(15) == target else { fail(0xaa) }
+    let restorePublishEnd = monotonic() &+ 50 * millisecond
+    while word(15, Field.work).pointee == 0 {
+      guard monotonic() < restorePublishEnd else { fail(0xab) }
+      platformSpinHint()
+    }
+    let restoredDeadline = word(15, Field.work).pointee
+    guard restoredDeadline > monotonic() &+ 20 * millisecond else { fail(0xac) }
+    guard let targetTimerInterrupts = scheduler.processorCounts(target)?.timerInterrupts
+    else { fail(0xad) }
+    while monotonic() < restoredDeadline {
+      guard word(15, Field.finished).pointee == 0 else { fail(0xae) }
+      platformSpinHint()
+    }
+    let restoredLateEnd = restoredDeadline &+ 20 * millisecond
+    while word(15, Field.finished).pointee == 0 {
+      guard monotonic() < restoredLateEnd else { fail(0xaf) }
+      platformSpinHint()
+    }
+    guard word(15, Field.finished).pointee == 2,
+      scheduler.processorCounts(target)?.timerInterrupts == targetTimerInterrupts &+ 1
+    else { fail(0xbb) }
+    note("evacuation.restored.timer-interrupts", 1)
+    note("evacuation.restored.deadline.late.ns", monotonic() &- restoredDeadline)
     for cpu in 0..<cpuCount { setOnline(cpu, true) }
     guard case .removed = scheduler.remove(15) else { fail(0x9f) }
   }
@@ -2884,6 +3104,16 @@ func runProbe() -> UInt64 {
   unsafe deepCenterSlots.initialize(repeating: DeepDeadlineSlot(), count: cpuCount * deepLaneCenterSlots)
   let deepLanes = reserve(DeepTimerLane.self, cpuCount)
   let deepSources = reserve(DeepDeadlineKey.self, cpuCount)
+  let remoteCallQueues = reserve(KernelRemoteCallQueue.self, cpuCount)
+  let quiesceCalls = reserve(KernelRemoteCall.self, cpuCount)
+  guard
+    let deepRemoteCalls = unsafe ProbeDeepRemoteCalls(
+      initializingQueues: UnsafeMutableBufferPointer(start: remoteCallQueues, count: cpuCount),
+      quiesceCalls: UnsafeMutableBufferPointer(start: quiesceCalls, count: cpuCount))
+  else { return 0x95 }
+  let deepRemoteCallStorage = reserve(ProbeDeepRemoteCalls.self, 1)
+  unsafe deepRemoteCallStorage.initialize(to: consume deepRemoteCalls)
+  deepRemoteCallsAddress = UInt(bitPattern: deepRemoteCallStorage)
   for cpu in 0..<cpuCount {
     let monotonicStorage = unsafe UnsafeMutableBufferPointer(
       start: deepMonotonicSlots + cpu * deepLaneTimerSlots, count: deepLaneTimerSlots)

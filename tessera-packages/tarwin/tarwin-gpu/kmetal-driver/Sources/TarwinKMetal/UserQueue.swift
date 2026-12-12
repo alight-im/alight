@@ -588,6 +588,43 @@ public enum KMetalQueueDrainTransfer: Equatable {
   case malformed
 }
 
+/// The result of moving one valid command still published in the command
+/// ring into drain ownership. This is the reset or quarantine path for work
+/// the device never consumed: the ring position is consumed exactly once,
+/// the command's private copy is already in caller-owned scratch, and the
+/// lane owner owes the command the same exact terminal transition as work
+/// already accepted by the family.
+public enum KMetalQueueDrainSeizure: Equatable {
+  /// One unconsumed command moved to the lane owner under this exactly-once
+  /// drain token. The token remains valid only for
+  /// ``KMetalUserQueueDevice/finishDrain(_:)``.
+  case transferred(KMetalQueueCommandToken)
+  /// The command ring has no valid published but unconsumed slot.
+  case empty
+  /// Every fixed ownership record is already active, retained or leased.
+  /// The ring position was not advanced; drain older ownership first.
+  case completionCapacity
+  /// Already consumed commands or retained completions are still in the
+  /// transport. They are older than every ringed command, so draining the
+  /// newer ring first would invent completion order the transport does not
+  /// have.
+  case orderedOwnershipOutstanding
+  /// Drain seizure is refused while the lane is live. Normal consumption is
+  /// the only honest ownership transition of live work.
+  case live
+  /// The lane was quarantined without evidence that its command-ring
+  /// positions remained transport evidence, or corruption was already
+  /// observed. Bytes in shared memory cannot then prove which commands were
+  /// validly published, so none are seized as owned work.
+  case transportLost
+  /// The caller's output storage is malformed or overlaps transport or
+  /// retention memory. Nothing was consumed.
+  case malformed
+  /// The seizure operation itself observed transport corruption. The lane
+  /// is quarantined and later seizure is `transportLost`.
+  case violation
+}
+
 private let kmetalQueueMaximumCompletionRecords = 65_536
 private let kmetalQueueMaximumGeneration: UInt64 = (1 << 47) - 1
 
@@ -627,6 +664,11 @@ private func kmetalCompletionRecordFootprint(
 /// generation-tagged drain leases. The lane owner must make or preserve the
 /// exact terminal transition, drain every reference and call `finishDrain`
 /// before the fixed record can recycle or transport drain can be positive.
+/// When the lane stops with a valid command still published but never
+/// consumed, `takeUnconsumedCommandForDrain` moves that ring publication
+/// itself into the same drain-lease form after the older ownership above,
+/// so teardown does not mistake a validly published command for reusable
+/// memory merely because the family never copied it.
 ///
 /// The family remains responsible for validating the private command copy,
 /// executing or refusing it, and passing the token back exactly once. The
@@ -655,6 +697,16 @@ public struct KMetalUserQueueDevice<Interrupt: KMetalQueueNotificationHook & ~Co
   /// proved finished through ``finishDrain(_:)``.
   public private(set) var drainingLeases = 0
   public private(set) var state = KMetalUserQueueState.live
+  /// Whether command-ring bytes are still admissible transport evidence in a
+  /// quarantined lane. Ordinary `quarantine()` deliberately does not assert
+  /// that: it is the conservative conviction used when corruption is already
+  /// known or the ring cannot be sampled before teardown, so its positions
+  /// can no longer prove which shared slots were validly published.
+  /// `quarantinePreservingCommandRingEvidence()` is the narrower external
+  /// conviction — for example a doorbell-access fault observed while the
+  /// ring endpoint itself remains valid — under which valid
+  /// unconsumed commands can still be seized exactly once for drain.
+  public private(set) var commandRingEvidenceIntact = true
 
   /// Take ownership of the two device endpoints and the fixed completion
   /// ownership storage. `completionBytes.count` must be exactly
@@ -766,6 +818,7 @@ public struct KMetalUserQueueDevice<Interrupt: KMetalQueueNotificationHook & ~Co
     case .malformed: return .malformed
     case .violation:
       state = .quarantined
+      commandRingEvidenceIntact = false
       return .violation
     }
   }
@@ -896,6 +949,67 @@ public struct KMetalUserQueueDevice<Interrupt: KMetalQueueNotificationHook & ~Co
     }
   }
 
+  /// Transfer the oldest valid command still published in the command ring
+  /// into a drain lease, copying it into caller-owned private scratch first.
+  /// This is the retirement/reset half of section 22.8 rule 7 for work the
+  /// family never consumed: publication made the command part of the lane,
+  /// so teardown cannot leave it as unowned bytes merely because no consumer
+  /// position advanced before the lane was stopped.
+  ///
+  /// Seizure is deliberately ordered after older transport ownership. Every
+  /// command already consumed by `nextCommand` precedes every slot still in
+  /// the ring, and every retained completion is terminal evidence of such an
+  /// older command. The caller therefore drains active commands and retained
+  /// completions first; this operation answers `orderedOwnershipOutstanding`
+  /// rather than inventing a different order. Completion-capacity refusal
+  /// consumes nothing. The fixed record still bounds the seizure, so no
+  /// teardown path allocates or queues unbounded private work.
+  ///
+  /// The operation is meaningful in a retiring lane and in the narrower
+  /// quarantine established by `quarantinePreservingCommandRingEvidence()`.
+  /// Ordinary `quarantine()` asserts that the ring bytes are no longer
+  /// evidence — for example when corruption is already known or teardown can
+  /// no longer sample them — and then answers `transportLost`: a byte
+  /// pattern in memory the peer can rewrite cannot prove it was a valid
+  /// published command. If the seizure itself observes corruption the
+  /// violation latches exactly as ordinary consumption does.
+  ///
+  /// Transfer is ownership, never failure evidence. The lane owner receives
+  /// the exact copied command bytes and token, performs the command's exact
+  /// terminal transition, drains every reference and calls `finishDrain`.
+  /// The token never becomes valid for normal `complete`.
+  public mutating func takeUnconsumedCommandForDrain(
+    into bytes: UnsafeMutableRawBufferPointer
+  ) -> KMetalQueueDrainSeizure {
+    guard state != .live else { return .live }
+    guard commandRingEvidenceIntact else { return .transportLost }
+    guard activeCommands == 0, retainedCompletions == 0
+    else { return .orderedOwnershipOutstanding }
+    guard bytes.count == commands.slotBytes, let target = bytes.baseAddress,
+      !overlapsTransport(UnsafeRawPointer(target), bytes: bytes.count)
+    else { return .malformed }
+    guard freeHead >= 0 else { return .completionCapacity }
+    let index = Int(freeHead)
+    guard records[index].generation < kmetalQueueMaximumGeneration else {
+      return .completionCapacity
+    }
+    switch commands.read(into: bytes) {
+    case .copied:
+      freeHead = records[index].next
+      records[index].state = 3
+      records[index].next = -1
+      records[index].previous = -1
+      drainingLeases += 1
+      return .transferred(token(at: index))
+    case .empty: return .empty
+    case .malformed: return .malformed
+    case .violation:
+      state = .quarantined
+      commandRingEvidenceIntact = false
+      return .violation
+    }
+  }
+
   /// Transfer the oldest accepted command out of the transport for reset,
   /// retirement or quarantine drain. The transfer is exactly once and in
   /// command-consumption order. It is not failure evidence: the lane owner
@@ -970,27 +1084,56 @@ public struct KMetalUserQueueDevice<Interrupt: KMetalQueueNotificationHook & ~Co
     if state == .live { state = .retiring }
   }
 
-  /// Convict the lane from outside the transport, for example after a
-  /// doorbell violation or device reset. Outstanding resources drain through
-  /// the lane owner's recovery path, never through these untrusted rings.
-  public mutating func quarantine() { state = .quarantined }
+  /// Convict the lane from outside the transport without asserting that its
+  /// shared command-ring bytes still prove valid publication. This is the
+  /// conservative conviction for corruption already known elsewhere or for
+  /// teardown that can no longer sample the ring. Outstanding private
+  /// ownership still drains exactly, but unconsumed ring bytes cannot be
+  /// seized as owned commands because the positions may no longer be
+  /// transport evidence.
+  public mutating func quarantine() {
+    state = .quarantined
+    commandRingEvidenceIntact = false
+  }
+
+  /// Convict the lane for a reason outside the rings while preserving the
+  /// command ring as evidence. A doorbell access fault is the example: the
+  /// notification lane is convicted, but the ring endpoint has not observed
+  /// corruption and its private high-water state can still distinguish valid
+  /// publication from corrupt shared bytes. The caller must already have
+  /// stopped new submission at its own serialization point; seizure then
+  /// validates each remaining position sample before consuming it. If that
+  /// validation later observes corruption, seizure becomes impossible and
+  /// the conservative private-ownership drain remains.
+  public mutating func quarantinePreservingCommandRingEvidence() {
+    if state != .quarantined { state = .quarantined }
+  }
 
   /// Positive drain evidence for the transport's private ownership memory.
   /// In a live-or-retiring lane whose positions remain trustworthy this also
-  /// requires the canonical command ring to have no unpublished work. In a
-  /// quarantined lane the positions are corruption evidence rather than drain
-  /// evidence; there the private accepted-command, retained-completion and
-  /// drain-lease lists are the exact ownership remainder. A true answer for a
-  /// quarantined lane therefore means every command the transport accepted was
-  /// either published or transferred and finished exactly once. It does not by
+  /// requires the canonical command ring to have no unpublished work. A lane
+  /// quarantined through `quarantinePreservingCommandRingEvidence()` has the
+  /// same requirement: valid published commands must either have been seized
+  /// into drain ownership and finished, or have become private ownership
+  /// through ordinary consumption. A conservatively quarantined lane instead treats
+  /// the positions as corruption evidence rather than drain evidence; there
+  /// the private accepted-command, retained-completion and drain-lease lists
+  /// are the exact ownership remainder. A true answer for such a lane means
+  /// every command the transport could still prove it accepted was either
+  /// published or transferred and finished exactly once. It does not by
   /// itself prove that the client stopped writing ring memory: doorbell
   /// revocation, CPU unmapping, object drain, scanout drain and client
   /// teardown remain the lane owner's additional steps before memory reuse.
   public mutating func transportDrained() -> Bool {
     guard activeCommands == 0, retainedCompletions == 0, drainingLeases == 0
     else { return false }
-    if state == .quarantined { return true }
-    return commands.validateIdle()
+    if state == .quarantined, !commandRingEvidenceIntact { return true }
+    let idle = commands.validateIdle()
+    if commands.isViolated {
+      commandRingEvidenceIntact = false
+      state = .quarantined
+    }
+    return idle
   }
 
   /// The interrupt hook, for a caller that owns platform state inside it.

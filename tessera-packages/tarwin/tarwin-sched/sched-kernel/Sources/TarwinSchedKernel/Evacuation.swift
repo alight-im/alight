@@ -188,11 +188,18 @@ extension KernelScheduler {
   /// withdrawal cannot sample center evidence from a different scheduler-source
   /// mutation. The platform hook remains responsible for the lane-wide
   /// serialization that excludes concurrently in-flight foreign subsystem
-  /// publications. The owner
-  /// form is selected only when the operation executes on the outgoing CPU;
-  /// otherwise the platform cannot write that CPU's architectural comparator
-  /// and the remote result carries the exact kick evidence. Nil means the CPU
-  /// is absent or the platform has no valid scheduler registration to act on.
+  /// publications.
+  ///
+  /// The owner form is selected only when the operation executes on the
+  /// outgoing CPU; otherwise the platform cannot write that CPU's
+  /// architectural comparator and the remote result carries the exact kick
+  /// evidence. Before using the remote form, hotplug must already have run
+  /// the outgoing processor's owner-local quiescence (ordinarily through the
+  /// machine's remote-call mechanism) and obtained positive evidence that its
+  /// comparator is disarmed. The center withdrawal below cannot retract a
+  /// compare interrupt that is still armed or pending on the owner. Nil means
+  /// the CPU is absent or the platform has no valid scheduler registration to
+  /// act on.
   @_semantics("tarwin.context.any")
   public func withdrawEvacuatedOfflineDeepDeadline(
     _ cpu: Int, evacuation: KernelSchedulerEvacuation

@@ -220,6 +220,25 @@ public protocol KernelSchedulerPlatform {
   @_semantics("tarwin.context.any")
   static func sendReschedule(to cpu: Int) -> Bool
 
+  /// Send the architecture's remote-call interrupt to another processor.
+  /// The interrupt is only transport for a pinned `KernelRemoteCallQueue`;
+  /// it carries no scheduler run-queue meaning. False means the machine did
+  /// not accept the bounded send. Compositions that do not use remote calls
+  /// keep the default refusal.
+  @_semantics("tarwin.context.any")
+  static func sendRemoteCall(to cpu: Int) -> Bool
+
+  /// Disarm this processor's deep deadline comparator on that processor
+  /// itself, updating any lane comparator belief in the same bounded
+  /// operation. Remote-call hotplug quiescence invokes this on the owner
+  /// with interrupts masked, often on an exception stack, so the hook must
+  /// never allocate, sleep, take the scheduler lock or switch threads. A
+  /// deep deadline-center composition must implement it; the default stops
+  /// as machine-composition corruption rather than silently leaving either
+  /// hardware or lane state armed.
+  @_semantics("tarwin.context.any")
+  static func quiesceDeepTimerComparatorOnOwner(_ cpu: Int)
+
   /// The processor's pause in a spin loop. Called in any interrupt state.
   @_semantics("tarwin.context.any")
   static func spinHint()
@@ -589,6 +608,19 @@ extension KernelSchedulerPlatform {
 
   @_semantics("tarwin.context.any")
   public static func publishThreadWork(to cpu: Int) {}
+
+  /// A composition without remote-call transport cannot accept the send;
+  /// posting queue evidence remains exact and the caller receives false.
+  @_semantics("tarwin.context.any")
+  public static func sendRemoteCall(to cpu: Int) -> Bool { false }
+
+  /// A deep lane cannot be quiesced correctly by guessing at its hardware or
+  /// comparator belief. Until the platform implements the owner-local hook,
+  /// using remote hotplug quiescence is composition corruption.
+  @_semantics("tarwin.context.any")
+  public static func quiesceDeepTimerComparatorOnOwner(_ cpu: Int) {
+    fault(.machineCompositionInvalid)
+  }
 
   @_semantics("tarwin.context.any")
   public static func waitForInterrupt(plan: IdleGovernorPlan) { waitForInterrupt() }

@@ -126,6 +126,69 @@ final class SystemMemoryCompositionTests: XCTestCase {
     }
   }
 
+  func testSharedPhysicalMemoryCannotLaunderFirmwareOrDeviceMemoryIntoDma() {
+    gpuMemoryAccounting { client, driver, tree in
+      guard case .installed(let name) = driver.install(client.header, rights: 0) else {
+        return XCTFail()
+      }
+      let noRetire: (UnsafePointer<ObjectHeader>) -> Void = { _ in XCTFail() }
+      var footprint = GpuFootprint(member: client.member, limit: .max, objectLimit: 2)
+      var allocation = GpuAllocation(id: 44, bytes: allocationBytes, backing: .system)!
+      XCTAssertTrue(
+        footprint.charge(
+          &allocation, client: client, name: name, driver: driver.reader,
+          nonGpu: client.member.fixedFootprint, tree: tree, retire: noRetire))
+      let harness = GpuMemoryObjectsHarness(objects: 8, frames: 32, physicalPages: 8...13)
+      let buffer = harness.header(TarwinKind.dmaBuffer)
+      let domain = harness.header(TarwinKind.iommuDomain)
+      defer {
+        harness.releaseHeader(buffer)
+        harness.releaseHeader(domain)
+      }
+      guard let readWrite = GpuTranslationAccess(read: true, write: true, execute: false)
+      else { return XCTFail() }
+
+      for (use, firstPage) in [
+        (PhysicalMemoryUse.mmioRange, 8),
+        (PhysicalMemoryUse.firmwareTable, 11),
+      ] {
+        guard let physical = harness.memory.objects.create(
+          kind: .physical, pages: 3,
+          physicalBase: UInt64(firstPage * testPageBytes), physicalUse: use)
+        else { return XCTFail("no physical object") }
+        let directHeader = harness.publish(physical)
+        defer { harness.releaseHeader(directHeader) }
+        guard let trustedDirect = facts(
+          memory: directHeader, buffer: buffer, domain: domain)
+        else { return XCTFail() }
+        refuse(
+          GpuSystemMemoryComposition.validate(
+            allocation: allocation, memoryObject: physical, memory: directHeader,
+            buffer: buffer, domain: domain, facts: trustedDirect,
+            expectedDevice: device, slotEpoch: epoch,
+            requiredAccess: readWrite, composition: harness.memory),
+          .notSystemMemory)
+
+        // The view itself has `.shared` kind and no `PhysicalMemoryUse`.
+        // Validation must follow the backing object instead of accepting
+        // that empty metadata as ordinary system RAM.
+        guard let view = harness.memory.objects.sliceShared(physical, offset: 0, count: 3)
+        else { return XCTFail("no shared physical window") }
+        let viewHeader = harness.publish(view)
+        defer { harness.releaseHeader(viewHeader) }
+        guard let trustedView = facts(memory: viewHeader, buffer: buffer, domain: domain)
+        else { return XCTFail() }
+        refuse(
+          GpuSystemMemoryComposition.validate(
+            allocation: allocation, memoryObject: view, memory: viewHeader,
+            buffer: buffer, domain: domain, facts: trustedView,
+            expectedDevice: device, slotEpoch: epoch,
+            requiredAccess: readWrite, composition: harness.memory),
+          .notSystemMemory)
+      }
+    }
+  }
+
   func testExecutableFetchesNeedDeviceReadDmaAndWritesNeedDeviceWriteDma() {
     gpuMemoryAccounting { client, driver, tree in
       guard case .installed(let name) = driver.install(client.header, rights: 0) else {

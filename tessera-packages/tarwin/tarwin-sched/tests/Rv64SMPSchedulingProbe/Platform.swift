@@ -2,7 +2,8 @@
 // (`../SMPSchedulingProbe/Scenario.swift`): four harts of QEMU's virt
 // machine in S-mode, started through the firmware's hart state management,
 // each with the time counter and its supervisor timer compare (Sstc) as the
-// one-shot timer, and the supervisor software interrupt between them.
+// one-shot timer, and the supervisor software interrupt that carries the
+// kernel's reschedule and remote-call work between them.
 import KCore
 import TarwinArchRv64
 import TarwinSched
@@ -102,6 +103,11 @@ func platformStartCPU(_ cpu: Int) -> Bool {
 /// does not have, so the firmware raises the supervisor software interrupt.
 func platformSendReschedule(to cpu: Int) -> Bool { sendInterrupt(UInt64(cpu)) == 0 }
 
+/// The harness has no message-signalled interrupt file, so the same software
+/// interrupt carries remote-call availability; the receiver drains the queue
+/// before doing the reschedule pass that interrupt also represents.
+func platformSendRemoteCall(to cpu: Int) -> Bool { sendInterrupt(UInt64(cpu)) == 0 }
+
 // Invariant: `frame` is the trap frame the entry assembly made and `offset`
 // a word offset of `Rv64TrapLayout` inside it.
 func load(_ frame: UInt64, _ offset: Int) -> UInt64 {
@@ -119,6 +125,7 @@ func dispatch(_ frame: UInt64) {
     timerInterrupt()
   } else if cause == RvTrapCause.supervisorSoftwareInterrupt.rawValue {
     clearSoftwareInterrupt()
+    remoteCallInterruptIfQueued()
     rescheduleInterrupt()
   } else {
     reportUnexpected(cause, load(frame, Rv64TrapLayout.sepc))

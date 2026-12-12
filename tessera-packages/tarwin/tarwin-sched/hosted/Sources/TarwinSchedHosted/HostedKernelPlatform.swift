@@ -1018,6 +1018,22 @@ public enum HostedKernelSchedulerPlatform<Owner: HostedKernelSchedulerOwner>: Ke
     return machine.disarmDeadline()
   }
 
+  /// Owner-local deep-comparator quiescence. In a lane composition the lane
+  /// must retire its programmed-word belief in the same operation as the
+  /// hardware disarm; in the direct-comparator fallback `setDeadline(nil)` is
+  /// already the complete machine state. The hook is exact owner evidence, so
+  /// executing it for another CPU is composition corruption, never a positive
+  /// quiescence answer.
+  public static func quiesceDeepTimerComparatorOnOwner(_ cpu: Int) {
+    guard currentCPU() == cpu else { Owner.fault(.machineCompositionInvalid) }
+    if let lane = Owner.deepTimerLane(on: cpu) {
+      var hardware = HostedKernelDeadlineHardware<Owner>(machine: machine)
+      _ = lane.pointee.disarmComparator(hardware: &hardware)
+      return
+    }
+    guard setDeadline(nil) else { Owner.fault(.timerRefused) }
+  }
+
   public static func switchThread(from: UInt64, to: UInt64, on cpu: Int) {
     guard machine.completeSwitch() else { Owner.fault(.contextSwitchRefused) }
   }

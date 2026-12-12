@@ -105,6 +105,19 @@ private func complete(
   return bytes.withUnsafeBytes { device.complete(token, bytes: $0) }
 }
 
+private func seizeUnconsumed(
+  _ device: inout KMetalUserQueueDevice<CountingQueueHook>, seed: UInt8
+) -> KMetalQueueCommandToken? {
+  var copy = [UInt8](repeating: 0, count: 64)
+  let outcome = copy.withUnsafeMutableBytes { device.takeUnconsumedCommandForDrain(into: $0) }
+  guard case .transferred(let token) = outcome else {
+    XCTFail("unconsumed command \(seed) did not transfer: \(outcome)")
+    return nil
+  }
+  XCTAssertEqual(copy, queueBytes(seed))
+  return token
+}
+
 final class KMetalUserQueueLaneTests: XCTestCase {
 
   func testCompletionOwnershipStorageMustBeDisjoint() {
@@ -516,6 +529,217 @@ final class KMetalUserQueueLaneTests: XCTestCase {
       var receipt = [UInt8](repeating: 0, count: 64)
       XCTAssertEqual(
         receipt.withUnsafeMutableBytes { client.pollCompletion(into: $0) }, .copied)
+      XCTAssertTrue(device.transportDrained())
+    }
+  }
+
+  func testRetirementSeizesUnconsumedCommandsInPublicationOrderExactlyOnce() {
+    withQueueLane { client, device, _, _ in
+      submit(&client, seed: 90)
+      submit(&client, seed: 91)
+      submit(&client, seed: 92)
+      device.retire()
+      XCTAssertFalse(device.transportDrained())
+
+      var seized: [KMetalQueueCommandToken] = []
+      for seed in [UInt8(90), 91, 92] {
+        guard let token = seizeUnconsumed(&device, seed: seed) else { return }
+        XCTAssertEqual(device.activeCommands, 0)
+        XCTAssertEqual(device.drainingLeases, seized.count + 1)
+        XCTAssertEqual(
+          complete(&device, token, seed: seed), .unowned,
+          "a seized drain lease retained ordinary completion authority")
+        seized.append(token)
+      }
+      var scratch = [UInt8](repeating: 0, count: 64)
+      XCTAssertEqual(
+        scratch.withUnsafeMutableBytes { device.takeUnconsumedCommandForDrain(into: $0) },
+        .empty)
+      XCTAssertFalse(device.transportDrained())
+
+      XCTAssertTrue(device.finishDrain(seized[2]))
+      XCTAssertTrue(device.finishDrain(seized[0]))
+      XCTAssertTrue(device.finishDrain(seized[1]))
+      XCTAssertFalse(device.finishDrain(seized[1]), "a seized drain lease finished twice")
+      XCTAssertTrue(device.transportDrained())
+    }
+  }
+
+  func testUnconsumedSeizureWaitsBehindAlreadyConsumedOwnership() {
+    withQueueLane { client, device, _, _ in
+      submit(&client, seed: 100)
+      guard let consumed = consume(&device, seed: 100) else { return }
+      submit(&client, seed: 101)
+      device.retire()
+
+      var copy = [UInt8](repeating: 0, count: 64)
+      XCTAssertEqual(
+        copy.withUnsafeMutableBytes { device.takeUnconsumedCommandForDrain(into: $0) },
+        .orderedOwnershipOutstanding)
+      XCTAssertEqual(copy, [UInt8](repeating: 0, count: 64))
+
+      guard case .transferred(let drained) = device.takeActiveCommandForDrain()
+      else { return XCTFail("the older active command did not transfer") }
+      XCTAssertEqual(drained, consumed)
+      XCTAssertTrue(device.finishDrain(consumed))
+      guard let seized = seizeUnconsumed(&device, seed: 101) else { return }
+      XCTAssertTrue(device.finishDrain(seized))
+      XCTAssertTrue(device.transportDrained())
+    }
+  }
+
+  func testUnconsumedSeizureWaitsBehindRetainedCompletionEvidence() {
+    withQueueLane(ownershipCapacity: 65) { client, device, _, _ in
+      var tokens: [KMetalQueueCommandToken] = []
+      for index in 0..<65 {
+        submit(&client, seed: UInt8(index + 1))
+        guard let token = consume(&device, seed: UInt8(index + 1)) else { return }
+        tokens.append(token)
+      }
+      for index in 0..<64 {
+        XCTAssertEqual(
+          complete(&device, tokens[index], seed: UInt8(index + 1)), .published)
+      }
+      XCTAssertEqual(complete(&device, tokens[64], seed: 65), .retained)
+      submit(&client, seed: 66)
+      device.retire()
+
+      var copy = [UInt8](repeating: 0, count: 64)
+      XCTAssertEqual(
+        copy.withUnsafeMutableBytes { device.takeUnconsumedCommandForDrain(into: $0) },
+        .orderedOwnershipOutstanding)
+
+      var retained = [UInt8](repeating: 0, count: 64)
+      guard case .transferred(let retainedToken) = retained.withUnsafeMutableBytes({
+        device.takeRetainedCompletionForDrain(into: $0)
+      }) else { return XCTFail("the older retained completion did not transfer") }
+      XCTAssertEqual(retainedToken, tokens[64])
+      XCTAssertTrue(device.finishDrain(retainedToken))
+      guard let seized = seizeUnconsumed(&device, seed: 66) else { return }
+      XCTAssertTrue(device.finishDrain(seized))
+      XCTAssertTrue(device.transportDrained())
+    }
+  }
+
+  func testCompletionCapacityLeavesUnconsumedCommandRingedUntilALeaseFinishes() {
+    withQueueLane(ownershipCapacity: 4) { client, device, _, _ in
+      for index in 0..<5 { submit(&client, seed: UInt8(index + 1)) }
+      var tokens: [KMetalQueueCommandToken] = []
+      for index in 0..<4 {
+        guard let token = consume(&device, seed: UInt8(index + 1)) else { return }
+        tokens.append(token)
+      }
+      device.retire()
+      for _ in 0..<4 {
+        XCTAssertNotEqual(device.takeActiveCommandForDrain(), .empty)
+      }
+      XCTAssertEqual(device.drainingLeases, 4)
+
+      var copy = [UInt8](repeating: 0, count: 64)
+      XCTAssertEqual(
+        copy.withUnsafeMutableBytes { device.takeUnconsumedCommandForDrain(into: $0) },
+        .completionCapacity)
+      XCTAssertTrue(device.finishDrain(tokens[0]))
+      guard let seized = seizeUnconsumed(&device, seed: 5) else { return }
+      for token in tokens.dropFirst() { XCTAssertTrue(device.finishDrain(token)) }
+      XCTAssertTrue(device.finishDrain(seized))
+      XCTAssertTrue(device.transportDrained())
+    }
+  }
+
+  func testTransportIntactQuarantineSeizesValidUnconsumedCommands() {
+    withQueueLane { client, device, _, _ in
+      submit(&client, seed: 110)
+      submit(&client, seed: 111)
+      device.quarantinePreservingCommandRingEvidence()
+      XCTAssertEqual(device.state, .quarantined)
+      XCTAssertTrue(device.commandRingEvidenceIntact)
+      XCTAssertFalse(device.transportDrained())
+
+      guard let first = seizeUnconsumed(&device, seed: 110),
+        let second = seizeUnconsumed(&device, seed: 111)
+      else { return }
+      var scratch = [UInt8](repeating: 0, count: 64)
+      XCTAssertEqual(
+        scratch.withUnsafeMutableBytes { device.takeUnconsumedCommandForDrain(into: $0) },
+        .empty)
+      XCTAssertTrue(device.finishDrain(first))
+      XCTAssertTrue(device.finishDrain(second))
+      XCTAssertTrue(device.transportDrained())
+    }
+  }
+
+  func testConservativeQuarantineCannotInventOwnershipFromRingBytes() {
+    withQueueLane { client, device, _, _ in
+      submit(&client, seed: 120)
+      device.quarantine()
+      XCTAssertFalse(device.commandRingEvidenceIntact)
+      var copy = [UInt8](repeating: 0, count: 64)
+      XCTAssertEqual(
+        copy.withUnsafeMutableBytes { device.takeUnconsumedCommandForDrain(into: $0) },
+        .transportLost)
+      XCTAssertEqual(copy, [UInt8](repeating: 0, count: 64))
+      // Because this quarantine form does not assert that the shared positions
+      // remained evidence, the exact provable remainder is empty private
+      // ownership. Recovery must use the wider context/client teardown path for
+      // anything the bytes might have meant.
+      XCTAssertTrue(device.transportDrained())
+    }
+  }
+
+  func testCorruptionObservedDuringSeizureLatchesTransportLoss() {
+    withQueueLane { client, device, commandMemory, _ in
+      submit(&client, seed: 130)
+      device.quarantinePreservingCommandRingEvidence()
+      let head = commandMemory.baseAddress!.assumingMemoryBound(to: Atomic<UInt64>.self)
+      head.pointee.store(65, ordering: .releasing)
+      var copy = [UInt8](repeating: 0, count: 64)
+      XCTAssertEqual(
+        copy.withUnsafeMutableBytes { device.takeUnconsumedCommandForDrain(into: $0) },
+        .violation)
+      XCTAssertFalse(device.commandRingEvidenceIntact)
+      XCTAssertEqual(
+        copy.withUnsafeMutableBytes { device.takeUnconsumedCommandForDrain(into: $0) },
+        .transportLost)
+      XCTAssertTrue(device.transportDrained())
+    }
+  }
+
+  func testLiveAndMalformedSeizureConsumeNothing() {
+    withQueueLane { client, device, commandMemory, _ in
+      submit(&client, seed: 140)
+      var copy = [UInt8](repeating: 0, count: 64)
+      XCTAssertEqual(
+        copy.withUnsafeMutableBytes { device.takeUnconsumedCommandForDrain(into: $0) },
+        .live)
+      device.retire()
+      var short = [UInt8](repeating: 0, count: 63)
+      XCTAssertEqual(
+        short.withUnsafeMutableBytes { device.takeUnconsumedCommandForDrain(into: $0) },
+        .malformed)
+      let overlapping = UnsafeMutableRawBufferPointer(
+        start: commandMemory.baseAddress, count: 64)
+      XCTAssertEqual(
+        device.takeUnconsumedCommandForDrain(into: overlapping), .malformed)
+      guard let seized = seizeUnconsumed(&device, seed: 140) else { return }
+      XCTAssertTrue(device.finishDrain(seized))
+      XCTAssertTrue(device.transportDrained())
+    }
+  }
+
+  func testDrainValidationCorruptionQuarantinesARetiringLane() {
+    withQueueLane { client, device, commandMemory, _ in
+      submit(&client, seed: 150)
+      device.retire()
+      let head = commandMemory.baseAddress!.assumingMemoryBound(to: Atomic<UInt64>.self)
+      head.pointee.store(65, ordering: .releasing)
+      XCTAssertFalse(device.transportDrained())
+      XCTAssertEqual(device.state, .quarantined)
+      XCTAssertFalse(device.commandRingEvidenceIntact)
+      var copy = [UInt8](repeating: 0, count: 64)
+      XCTAssertEqual(
+        copy.withUnsafeMutableBytes { device.takeUnconsumedCommandForDrain(into: $0) },
+        .transportLost)
       XCTAssertTrue(device.transportDrained())
     }
   }

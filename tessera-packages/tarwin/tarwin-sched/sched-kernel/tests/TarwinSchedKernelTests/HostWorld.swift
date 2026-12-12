@@ -91,6 +91,7 @@ final class HostContext: @unchecked Sendable {
 final class HostProcessor: @unchecked Sendable {
   let wake = NSCondition()
   var reschedule = false
+  var remoteCall = false
   var deadline: UInt64?
   var stopped = false
   var deadlinesSet = 0
@@ -135,6 +136,10 @@ final class HostWorld: @unchecked Sendable {
   private var plans: [(cpu: Int, plan: IdleGovernorPlan)] = []
   private var idleEvents: [(cpu: Int, prepared: Bool)] = []
   private var rescheduleEventLog: [(cpu: Int, event: HostRescheduleEvent)] = []
+  private var deepQuiescenceLog: [Int] = []
+  /// The architecture boundary's remote-call drain, installed once by a test
+  /// composition before it posts through the queue transport.
+  var remoteCallDrain: ((Int) -> Void)?
   private var requests: [(cluster: UInt32, hz: UInt64)] = []
   private var refusesFrequencyRequests = false
   private var frequencyLatency = UInt64(0)
@@ -335,6 +340,20 @@ final class HostWorld: @unchecked Sendable {
     power.lock()
     defer { power.unlock() }
     return rescheduleEventLog
+  }
+
+
+  /// Owner-local deep-comparator quiescence operations the host machine ran.
+  var deepQuiescences: [Int] {
+    power.lock()
+    defer { power.unlock() }
+    return deepQuiescenceLog
+  }
+
+  func noteDeepQuiescence(on cpu: Int) {
+    power.lock()
+    deepQuiescenceLog.append(cpu)
+    power.unlock()
   }
 
   func noteThreadWorkPublication(on cpu: Int) {
@@ -670,6 +689,8 @@ final class HostWorld: @unchecked Sendable {
       processor.wake.lock()
       let reschedule = processor.reschedule
       processor.reschedule = false
+      let remoteCall = processor.remoteCall
+      processor.remoteCall = false
       var timer = false
       if let deadline = processor.deadline, ticks() >= deadline {
         // The entry silences the timer.
@@ -677,11 +698,14 @@ final class HostWorld: @unchecked Sendable {
         timer = true
       }
       processor.wake.unlock()
-      guard reschedule || timer else { return }
+      guard reschedule || timer || remoteCall else { return }
       context.masked = true
-      if timer { scheduler.timerInterrupt() }
-      if reschedule { scheduler.rescheduleInterrupt() }
-      scheduler.interruptThreadWork()
+      if timer || reschedule {
+        if timer { scheduler.timerInterrupt() }
+        if reschedule { scheduler.rescheduleInterrupt() }
+        scheduler.interruptThreadWork()
+      }
+      if remoteCall { remoteCallDrain?(context.cpu) }
       context.masked = false
     }
   }
@@ -805,6 +829,24 @@ enum HostPlatform: KernelSchedulerPlatform {
     return true
   }
 
+  static func sendRemoteCall(to cpu: Int) -> Bool {
+    let world = HostContext.current.world
+    guard cpu >= 0, cpu < world.cpus else { return false }
+    let processor = world.processors[cpu]
+    processor.wake.lock()
+    processor.remoteCall = true
+    processor.wake.signal()
+    processor.wake.unlock()
+    return true
+  }
+
+  static func quiesceDeepTimerComparatorOnOwner(_ cpu: Int) {
+    let context = HostContext.current
+    guard context.cpu == cpu else { fault(.machineCompositionInvalid) }
+    context.world.noteDeepQuiescence(on: cpu)
+    guard setDeadline(nil) else { fault(.timerRefused) }
+  }
+
   static func directWaitExpired(_ thread: UInt64, on queue: inout KernelDirectCPU<HostPlatform>) {
     HostContext.current.world.directExpired?(thread, &queue)
   }
@@ -816,7 +858,7 @@ enum HostPlatform: KernelSchedulerPlatform {
     let world = context.world
     let processor = world.processors[context.cpu]
     processor.wake.lock()
-    while !processor.reschedule {
+    while !processor.reschedule && !processor.remoteCall {
       if processor.stopped {
         processor.wake.unlock()
         Thread.exit()

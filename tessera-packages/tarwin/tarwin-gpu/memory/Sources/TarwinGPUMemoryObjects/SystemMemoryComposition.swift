@@ -101,7 +101,12 @@ public enum GpuSystemMemoryComposition {
     let memoryKoid = unsafe memory.pointee.koid
     guard memoryKoid != 0, composition.object(forKoid: memoryKoid) == memoryObject
     else { return .refused(.memoryBinding) }
-    guard composition.objects.physicalUse(memoryObject) == nil,
+    // A shared window carries no physical-memory metadata of its own. Judge
+    // the backing object it writes through to, exactly as the device-memory
+    // query does, so a view cannot launder firmware or MMIO memory into an
+    // ordinary DMA composition.
+    guard let backing = composition.objects.cachePolicyDomain(memoryObject)?.object,
+      composition.objects.physicalUse(backing) == nil,
       !composition.objects.isDeviceMemory(memoryObject),
       let objectInfo = composition.objects.info(memoryObject)
     else { return .refused(.notSystemMemory) }

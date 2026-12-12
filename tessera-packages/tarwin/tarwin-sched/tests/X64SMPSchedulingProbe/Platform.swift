@@ -2,7 +2,8 @@
 // (`../SMPSchedulingProbe/Scenario.swift`): four CPUs of QEMU's q35 machine,
 // started with INIT and startup interrupts, each with its local APIC in
 // x2APIC mode and that APIC's timer in TSC-deadline mode as its one-shot
-// timer, and the kernel's reschedule interrupt between them. The counter is
+// timer, and the kernel's reschedule and remote-call interrupts between them.
+// The counter is
 // the time-stamp counter, at the rate the machine reports, corroborated
 // against the power-management timer (`tarwin-time/tests/X64CounterRate.swift`).
 //
@@ -518,6 +519,10 @@ func platformSendReschedule(to cpu: Int) -> Bool {
   x64SendKernelIPI(.reschedule, to: UInt32(cpu))
 }
 
+func platformSendRemoteCall(to cpu: Int) -> Bool {
+  x64SendKernelIPI(.remoteCall, to: UInt32(cpu))
+}
+
 // Invariant: `address` is an 8-byte-aligned block Boot.S reserves, or a trap
 // frame the entry assembly made, and `offset` a word offset inside it.
 func store(_ address: UInt64, _ offset: Int, _ value: UInt64) {
@@ -546,6 +551,12 @@ func dispatch(_ frame: UInt64, _ vector: UInt64) {
   } else if X64KernelIPI(acknowledgedVector: vector) == .reschedule {
     x64EndOfInterrupt()
     rescheduleInterrupt()
+  } else if X64KernelIPI(acknowledgedVector: vector) == .remoteCall {
+    // Finish first: a call posted while the queue drains must observe an
+    // empty queue and raise a new remote-call interrupt.
+    x64EndOfInterrupt()
+    remoteCallInterrupt()
+    return
   } else {
     reportUnexpected(vector, load(frame, X64TrapLayout.rip))
     while true {}
