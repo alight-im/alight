@@ -32,6 +32,9 @@ import PackageDescription
 // throwing return,
 // scoped sleeping mutex, reader-writer and mutex/condition predicate critical
 // sections that release exact ownership across normal or throwing return,
+// scoped nonblocking sleeping mutex and reader-writer try sections whose
+// refusal is exact admission evidence that runs no body and whose deferred
+// release still forwards queued handoff across normal or throwing return,
 // continuous ownership-transition sections whose hidden read-to-write
 // conversion or write-to-read downgrade still retires every intermediate
 // ownership across exact refusal evidence, exact scheduler-boundary

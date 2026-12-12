@@ -252,6 +252,50 @@ public func acpiDevicePowerResourceProfile(
   return 0
 }
 
+// Instantiates root low-power-idle resource dependency decoding in the same
+// embedded object profile, including singular-hierarchy validation, exact
+// `_LPI` cardinality, passive/traditional resource classification and fixed
+// flat output publication.
+public func acpiIdleResourceDependencyProfile(
+  _ host: ProfileHost, _ table: UnsafeRawPointer, _ length: Int,
+  _ uids: UnsafePointer<UInt64>, _ cpus: Int,
+  _ dependencies: UnsafeMutablePointer<AcpiIdleResourceDependency>, _ dependencyCount: Int,
+  _ powerResources: UnsafeMutablePointer<AcpiIdleResourcePowerReference>, _ resourceCount: Int
+) -> Int {
+  var acpi = AcpiInterpreter(host: host)
+  guard acpi.load(PinnedTable(bytes: UnsafeRawBufferPointer(start: table, count: length))) == nil
+  else { return 0 }
+  if case .success(let tables) = acpiIdleResourceDependencies(
+    &acpi,
+    processorUIDs: Array(UnsafeBufferPointer(start: uids, count: cpus)),
+    dependencies: UnsafeMutableBufferPointer(start: dependencies, count: dependencyCount),
+    powerResources: UnsafeMutableBufferPointer(start: powerResources, count: resourceCount))
+  {
+    return tables.dependencyCount + tables.referenceCount
+  }
+  return 0
+}
+
+// Instantiates processor error-polling evidence decoding in the embedded
+// object profile, preserving absent/zero/exact intervals and fixed output.
+public func acpiProcessorErrorPollingProfile(
+  _ host: ProfileHost, _ table: UnsafeRawPointer, _ length: Int,
+  _ uids: UnsafePointer<UInt64>, _ cpus: Int,
+  _ rows: UnsafeMutablePointer<AcpiProcessorErrorPolling>, _ rowCount: Int
+) -> Int {
+  var acpi = AcpiInterpreter(host: host)
+  guard acpi.load(PinnedTable(bytes: UnsafeRawBufferPointer(start: table, count: length))) == nil
+  else { return 0 }
+  if case .success(let count) = acpiProcessorErrorPolling(
+    &acpi,
+    processorUIDs: Array(UnsafeBufferPointer(start: uids, count: cpus)),
+    cpus: UnsafeMutableBufferPointer(start: rows, count: rowCount))
+  {
+    return count
+  }
+  return 0
+}
+
 // Instantiates control-method battery static decoding in the embedded object
 // profile, including flat string publication. `_BST` itself is a runtime ACPI
 // effect read by the battery driver rather than a boot-table scan.

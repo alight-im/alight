@@ -764,4 +764,105 @@ final class AdvancedPerformanceTests: XCTestCase {
     XCTAssertEqual(fixture.group.snapshot().active, 0)
     XCTAssertEqual(fixture.group.snapshot().queued, 0)
   }
+
+  /// An uncontended scoped mutex try section is exactly one immediate
+  /// admission and one deferred release: two constant-time gate round trips
+  /// with no spin, no park and no wake. The measured loop pins the scoped
+  /// try composition to that cost rather than letting it fall back to a
+  /// blocking admission or an allocation.
+  func testScopedTryMutexUncontendedTurnoverBenchmark() {
+    let waiters = UnsafeMutableBufferPointer<MutexWaiter>.allocate(capacity: 8)
+    let state = UnsafeMutablePointer<MutexQueueState>.allocate(capacity: 1)
+    waiters.initialize(repeating: MutexWaiter())
+    state.initialize(to: MutexQueueState())
+    defer {
+      waiters.deinitialize()
+      waiters.deallocate()
+      state.deinitialize(count: 1)
+      state.deallocate()
+    }
+    guard var mutex = KernelMutex(waiters: waiters, state: state) else {
+      return XCTFail("mutex setup")
+    }
+
+    var machine = TimeoutMachine()
+    var sections = 0
+    var failed = false
+    withUnsafeMutablePointer(to: &mutex) { mutexPointer in
+      measure {
+        for _ in 0..<1024 {
+          let section: BlockingScopedMutexTryLockResult<Void> = mutexPointer.pointee.withTryLockBlocking(
+            thread: 1, context: 1, precedence: 4, machine: &machine
+          ) {}
+          guard case .completed = consume section else {
+            failed = true
+            continue
+          }
+          sections &+= 1
+        }
+      }
+    }
+    XCTAssertFalse(failed)
+    XCTAssertGreaterThan(sections, 0)
+    XCTAssertEqual(mutex.currentOwner(), 0)
+    XCTAssertEqual(
+      mutex.tryLock(thread: 9, context: 9, precedence: 1), .acquired)
+    XCTAssertEqual(mutex.unlock(thread: 9), .unlocked)
+  }
+
+  /// Uncontended scoped shared and exclusive try sections are the reader-
+  /// writer lock's hot path: immediate admission plus a deferred release
+  /// that publishes no wake because nothing queued behind the body. Both
+  /// rotations must stay constant-time regardless of waiter capacity.
+  func testScopedTryRwLockUncontendedTurnoverBenchmark() {
+    let capacity = 64
+    let state = UnsafeMutablePointer<RwLockState>.allocate(capacity: 1)
+    let readers = UnsafeMutableBufferPointer<RwReader>.allocate(capacity: 8)
+    let waiters = UnsafeMutableBufferPointer<RwWaiter>.allocate(capacity: capacity)
+    state.initialize(to: RwLockState())
+    readers.initialize(repeating: RwReader())
+    waiters.initialize(repeating: RwWaiter())
+    defer {
+      state.deinitialize(count: 1)
+      state.deallocate()
+      readers.deinitialize()
+      readers.deallocate()
+      waiters.deinitialize()
+      waiters.deallocate()
+    }
+    guard var lock = KernelRwLock(state: state, readers: readers, waiters: waiters) else {
+      return XCTFail("rwlock setup")
+    }
+
+    var machine = TimeoutMachine()
+    var sections = 0
+    var failed = false
+    withUnsafeMutablePointer(to: &lock) { lockPointer in
+      measure {
+        for round in 0..<512 {
+          let shared: BlockingScopedRwTryLockResult<Void> = lockPointer.pointee.withTryReadLockBlocking(
+            thread: 1, context: UInt64(round + 1), precedence: 4, machine: &machine
+          ) {}
+          guard case .completed = consume shared else {
+            failed = true
+            continue
+          }
+          let exclusive: BlockingScopedRwTryLockResult<Void> = lockPointer.pointee.withTryWriteLockBlocking(
+            thread: 1, context: UInt64(round + 1), precedence: 4, machine: &machine
+          ) {}
+          guard case .completed = consume exclusive else {
+            failed = true
+            continue
+          }
+          sections &+= 2
+        }
+      }
+    }
+    XCTAssertFalse(failed)
+    XCTAssertGreaterThan(sections, 0)
+    XCTAssertEqual(machine.rwWakes, 0)
+    XCTAssertEqual(
+      lock.tryWriteLock(thread: 9, context: 9, precedence: 1), .acquired)
+    XCTAssertEqual(lock.unlockWrite(thread: 9), .unlocked)
+  }
 }

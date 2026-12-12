@@ -38,6 +38,36 @@ public enum HostedBlockingScopedUpgradeResult<R: ~Copyable>: ~Copyable {
   case unbound
 }
 
+/// Result of a scoped current-thread nonblocking mutex critical section.
+/// `.completed` means the bound identity won the try edge, the body ran once
+/// and that exact ownership was released before return, including across a
+/// throwing body. `.contended` and `.invalid` are the primitive's exact try
+/// admission evidence and run no body; `.unbound` means the calling host
+/// thread owned no machine binding and neither primitive state nor the body
+/// was touched.
+public enum HostedBlockingScopedMutexTryLockResult<R: ~Copyable>: ~Copyable {
+  case completed(R)
+  case contended
+  case invalid
+  case unbound
+}
+
+/// Result of a scoped current-thread nonblocking reader-writer critical
+/// section. `.completed` means the bound identity won the shared or exclusive
+/// try edge, the body ran once and that exact ownership was released before
+/// return, including across a throwing body. The other admission cases are
+/// the primitive's exact try evidence — writer-preference or active-ownership
+/// contention, fixed shared-owner storage exhaustion, malformed input — and
+/// run no body; `.unbound` means the calling host thread owned no machine
+/// binding and neither primitive state nor the body was touched.
+public enum HostedBlockingScopedRwTryLockResult<R: ~Copyable>: ~Copyable {
+  case completed(R)
+  case contended
+  case full
+  case invalid
+  case unbound
+}
+
 /// Current-thread blocking forms of the hosted sleeping mutex and
 /// reader-writer lock.
 ///
@@ -181,6 +211,57 @@ extension HostedMutex {
     case .timeout: return .timeout
     case .cancelled: return .cancelled
     case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Run `body` inside one bound nonblocking mutex try acquisition. The
+  /// identity is resolved once at entry, admission never spins, queues or
+  /// parks, and refusal preserves the primitive's exact try evidence with no
+  /// body. A won ownership is still released through the scheduler-boundary
+  /// adapter deferred across normal or throwing return, so a waiter that
+  /// queued behind the body receives its handoff before the result or error
+  /// escapes. `.unbound` runs neither admission nor body.
+  public func withTryLockCurrentThreadBlocking<R: ~Copyable>(
+    pause: () -> Void = {},
+    context: UInt64,
+    precedence: UInt32,
+    machine: HostedBlockingMachine,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedMutexTryLockResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try mutex.withTryLockBlocking(
+      thread: thread, context: context, precedence: precedence,
+      pause: pause, machine: &boundary, body)
+    {
+    case .completed(let value): return .completed(value)
+    case .contended: return .contended
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withTryLockCurrentThreadBlocking`. The exact
+  /// mask/restore pairs remain scoped to the try admission gate and the
+  /// deferred release gate; neither the body nor any scheduler handoff
+  /// processing is interrupt-masked.
+  public func withTryLockCurrentThreadBlockingInterrupts<R: ~Copyable>(
+    pause: () -> Void = {},
+    context: UInt64,
+    precedence: UInt32,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedMutexTryLockResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try mutex.withTryLockBlockingInterrupts(
+      thread: thread, context: context, precedence: precedence,
+      pause: pause, machine: &boundary, mask: mask, restore: restore, body)
+    {
+    case .completed(let value): return .completed(value)
+    case .contended: return .contended
     case .invalid: return .invalid
     }
   }
@@ -582,6 +663,102 @@ extension HostedRwLock {
     case .completed(let value): return .completed(value)
     case .timeout: return .timeout
     case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Run `body` inside one bound nonblocking shared try acquisition. Writer
+  /// preference, active ownership, reader-storage exhaustion and malformed
+  /// input remain the primitive's exact try evidence and run no body; the
+  /// deferred release of a won ownership still publishes every same-edge
+  /// grant through the machine before normal or throwing return.
+  public func withTryReadLockCurrentThreadBlocking<R: ~Copyable>(
+    pause: () -> Void = {},
+    context: UInt64,
+    precedence: UInt32,
+    machine: HostedBlockingMachine,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedRwTryLockResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try lock.withTryReadLockBlocking(
+      thread: thread, context: context, precedence: precedence,
+      pause: pause, machine: &boundary, body)
+    {
+    case .completed(let value): return .completed(value)
+    case .contended: return .contended
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withTryReadLockCurrentThreadBlocking`.
+  public func withTryReadLockCurrentThreadBlockingInterrupts<R: ~Copyable>(
+    pause: () -> Void = {},
+    context: UInt64,
+    precedence: UInt32,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedRwTryLockResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try lock.withTryReadLockBlockingInterrupts(
+      thread: thread, context: context, precedence: precedence,
+      pause: pause, machine: &boundary, mask: mask, restore: restore, body)
+    {
+    case .completed(let value): return .completed(value)
+    case .contended: return .contended
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Run `body` inside one bound nonblocking exclusive try acquisition. Any
+  /// active ownership is exact contention evidence that runs no body and
+  /// consumes no waiter storage; the deferred release of a won ownership
+  /// still forwards the writer-preferred handoff or atomic reader batch
+  /// through the machine before normal or throwing return.
+  public func withTryWriteLockCurrentThreadBlocking<R: ~Copyable>(
+    pause: () -> Void = {},
+    context: UInt64,
+    precedence: UInt32,
+    machine: HostedBlockingMachine,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedRwTryLockResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try lock.withTryWriteLockBlocking(
+      thread: thread, context: context, precedence: precedence,
+      pause: pause, machine: &boundary, body)
+    {
+    case .completed(let value): return .completed(value)
+    case .contended: return .contended
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withTryWriteLockCurrentThreadBlocking`.
+  public func withTryWriteLockCurrentThreadBlockingInterrupts<R: ~Copyable>(
+    pause: () -> Void = {},
+    context: UInt64,
+    precedence: UInt32,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedRwTryLockResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try lock.withTryWriteLockBlockingInterrupts(
+      thread: thread, context: context, precedence: precedence,
+      pause: pause, machine: &boundary, mask: mask, restore: restore, body)
+    {
+    case .completed(let value): return .completed(value)
+    case .contended: return .contended
     case .full: return .full
     case .invalid: return .invalid
     }

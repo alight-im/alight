@@ -712,4 +712,191 @@ final class HostedBlockingLockOwnerTests: XCTestCase {
       fixture.lock.writeLock(thread: 9, context: 9, precedence: 1, donate: { _ in }), .acquired)
     XCTAssertEqual(fixture.lock.unlockWrite(thread: 9), .unlocked)
   }
+
+  /// Unbound scoped try forms answer `.unbound` before touching primitive
+  /// state and run no body, exactly as the blocking scoped forms do.
+  func testUnboundScopedTryFormsDoNotRunOrMutate() throws {
+    let fixture = try XCTUnwrap(HostedMutex(capacity: 2))
+    let rw = try XCTUnwrap(HostedRwLock(capacity: 2))
+    let machine = HostedBlockingMachine()
+    var bodyRuns = 0
+
+    let mutexResult: HostedBlockingScopedMutexTryLockResult<Int> =
+      fixture.withTryLockCurrentThreadBlocking(
+        context: 1, precedence: 1, machine: machine
+      ) {
+        bodyRuns += 1
+        return 0
+      }
+    var mutexUnbound = false
+    if case .unbound = consume mutexResult { mutexUnbound = true }
+
+    let readResult: HostedBlockingScopedRwTryLockResult<Int> =
+      rw.withTryReadLockCurrentThreadBlocking(
+        context: 1, precedence: 1, machine: machine
+      ) {
+        bodyRuns += 1
+        return 0
+      }
+    var readUnbound = false
+    if case .unbound = consume readResult { readUnbound = true }
+
+    let writeResult: HostedBlockingScopedRwTryLockResult<Int> =
+      rw.withTryWriteLockCurrentThreadBlocking(
+        context: 1, precedence: 1, machine: machine
+      ) {
+        bodyRuns += 1
+        return 0
+      }
+    var writeUnbound = false
+    if case .unbound = consume writeResult { writeUnbound = true }
+
+    XCTAssertTrue(mutexUnbound && readUnbound && writeUnbound && bodyRuns == 0)
+    XCTAssertEqual(
+      fixture.mutex.lock(thread: 9, context: 9, precedence: 1, ownerRunning: false), .acquired)
+    XCTAssertEqual(fixture.mutex.unlock(thread: 9), .unlocked)
+    XCTAssertEqual(
+      rw.lock.writeLock(thread: 9, context: 9, precedence: 1, donate: { _ in }), .acquired)
+    XCTAssertEqual(rw.lock.unlockWrite(thread: 9), .unlocked)
+  }
+
+  /// A bound scoped mutex try section resolves the owner identity from the
+  /// binding, completes uncontended without parking and releases across a
+  /// throwing body. Contention is exact evidence that runs no body.
+  func testMutexScopedTryCurrentThreadCompletesAndReleasesAcrossThrow() throws {
+    let fixture = try XCTUnwrap(HostedMutex(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    let result: HostedBlockingScopedMutexTryLockResult<Int> =
+      fixture.withTryLockCurrentThreadBlocking(
+        context: 11, precedence: 4, machine: machine
+      ) {
+        XCTAssertEqual(fixture.mutex.currentOwner(), 1)
+        return 52
+      }
+    var completed = false
+    if case .completed(let value) = consume result { completed = value == 52 }
+    XCTAssertTrue(completed && fixture.mutex.currentOwner() == 0)
+
+    var bodyRuns = 0
+    do {
+      let throwing: HostedBlockingScopedMutexTryLockResult<Int> =
+        try fixture.withTryLockCurrentThreadBlocking(
+          context: 11, precedence: 4, machine: machine
+        ) { () -> Int in
+          bodyRuns += 1
+          throw HostedScopedLockFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing bound scoped mutex try body returned normally")
+    } catch {
+      XCTAssertTrue(error is HostedScopedLockFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(fixture.mutex.currentOwner(), 0)
+
+    XCTAssertEqual(
+      fixture.mutex.lock(thread: 9, context: 9, precedence: 1, ownerRunning: false), .acquired)
+    var contendedRuns = 0
+    let refused: HostedBlockingScopedMutexTryLockResult<Int> =
+      fixture.withTryLockCurrentThreadBlocking(
+        context: 11, precedence: 4, machine: machine
+      ) {
+        contendedRuns += 1
+        return 0
+      }
+    var contended = false
+    if case .contended = consume refused { contended = true }
+    XCTAssertTrue(contended && contendedRuns == 0)
+    XCTAssertEqual(fixture.mutex.unlock(thread: 9), .unlocked)
+  }
+
+  /// Bound scoped reader-writer try sections complete uncontended through
+  /// the bound identity and release across a throwing body, while a shared
+  /// try behind active exclusive ownership is exact contention evidence.
+  func testRwScopedTryCurrentThreadFormsReleaseExactOwnership() throws {
+    let fixture = try XCTUnwrap(HostedRwLock(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    let written: HostedBlockingScopedRwTryLockResult<Int> =
+      fixture.withTryWriteLockCurrentThreadBlocking(
+        context: 11, precedence: 4, machine: machine
+      ) { 71 }
+    var writeCompleted = false
+    if case .completed(let value) = consume written { writeCompleted = value == 71 }
+
+    var bodyRuns = 0
+    do {
+      let throwing: HostedBlockingScopedRwTryLockResult<Int> =
+        try fixture.withTryReadLockCurrentThreadBlocking(
+          context: 11, precedence: 4, machine: machine
+        ) { () -> Int in
+          bodyRuns += 1
+          throw HostedScopedLockFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing bound scoped reader try body returned normally")
+    } catch {
+      XCTAssertTrue(error is HostedScopedLockFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+
+    XCTAssertEqual(
+      fixture.lock.writeLock(thread: 9, context: 9, precedence: 1, donate: { _ in }), .acquired)
+    var contendedRuns = 0
+    let refused: HostedBlockingScopedRwTryLockResult<Int> =
+      fixture.withTryReadLockCurrentThreadBlocking(
+        context: 11, precedence: 4, machine: machine
+      ) {
+        contendedRuns += 1
+        return 0
+      }
+    var contended = false
+    if case .contended = consume refused { contended = true }
+    XCTAssertTrue(writeCompleted && contended && contendedRuns == 0)
+    XCTAssertEqual(fixture.lock.unlockWrite(thread: 9), .unlocked)
+  }
+
+  /// Interrupt-safe hosted scoped try forms keep both mask intervals narrow:
+  /// one pair around the try admission gate and one around the deferred
+  /// release gate, with the body outside both.
+  func testMutexScopedTryInterruptIntervalsRemainPrimitiveEdges() throws {
+    let fixture = try XCTUnwrap(HostedMutex(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    let events = LockOwnerResultBox<[String]>()
+    events.store([])
+    func mask() -> UInt64 {
+      var log = events.load() ?? []
+      log.append("mask")
+      events.store(log)
+      return 42
+    }
+    func restore(_ token: UInt64) {
+      var log = events.load() ?? []
+      log.append("restore:\(token)")
+      events.store(log)
+    }
+
+    let result: HostedBlockingScopedMutexTryLockResult<Int> =
+      fixture.withTryLockCurrentThreadBlockingInterrupts(
+        context: 11, precedence: 4,
+        machine: machine, mask: mask, restore: restore
+      ) {
+        var log = events.load() ?? []
+        log.append("body")
+        events.store(log)
+        return 7
+      }
+    var completed = false
+    if case .completed(let value) = consume result { completed = value == 7 }
+    XCTAssertTrue(
+      completed && events.load() == ["mask", "restore:42", "body", "mask", "restore:42"])
+  }
 }

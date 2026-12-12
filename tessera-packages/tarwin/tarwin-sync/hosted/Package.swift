@@ -37,6 +37,9 @@ import PackageDescription
 // plus scoped bound critical sections of the sleeping mutex, reader-writer
 // lock, counting semaphore and mutex/condition predicate ownership whose
 // hidden ownership or exact permit is released across normal or throwing
+// return, scoped bound nonblocking try sections of the sleeping mutex and
+// reader-writer lock whose exact refusal evidence runs no body while a won
+// ownership still forwards its queued handoff across normal or throwing
 // return, bound scoped condition signal and broadcast publication sections
 // whose terminating exact FIFO wake or generation drain still publishes
 // across normal or throwing return, and bound scoped semaphore

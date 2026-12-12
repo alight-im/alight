@@ -792,6 +792,110 @@ final class BlockingLocksTests: XCTestCase {
     XCTAssertEqual(fixture.mutex.currentOwner(), 0)
   }
 
+  /// A scoped mutex try acquisition performs no adaptive spin, queue or park,
+  /// yet still pairs successful ownership with its exact deferred release.
+  /// Normal completion leaves the mutex free and the machine untouched.
+  func testScopedTryMutexCompletesWithoutParkingAndReleasesOwnership() throws {
+    let fixture = try XCTUnwrap(MutexFixture())
+    var machine = BlockingMachine()
+
+    let result: BlockingScopedMutexTryLockResult<Int> = fixture.mutex.withTryLockBlocking(
+      thread: 1, context: 101, precedence: 5, machine: &machine
+    ) {
+      XCTAssertEqual(fixture.mutex.currentOwner(), 1)
+      return 17
+    }
+    var completed = false
+    if case .completed(let value) = consume result { completed = value == 17 }
+    XCTAssertTrue(
+      completed && machine.mutexParks.isEmpty && machine.mutexWakes.isEmpty
+        && fixture.mutex.currentOwner() == 0)
+  }
+
+  /// Try refusal is exact nonblocking evidence rather than a hidden wait:
+  /// ownership by another thread makes the scope run no body and consume no
+  /// waiter storage.
+  func testScopedTryMutexContentionRunsNoBody() throws {
+    let fixture = try XCTUnwrap(MutexFixture())
+    var machine = BlockingMachine()
+    XCTAssertEqual(
+      fixture.mutex.lock(thread: 1, context: 101, precedence: 5, ownerRunning: false),
+      .acquired)
+
+    var bodyRuns = 0
+    let result: BlockingScopedMutexTryLockResult<Int> = fixture.mutex.withTryLockBlocking(
+      thread: 2, context: 202, precedence: 7, machine: &machine
+    ) {
+      bodyRuns += 1
+      return 0
+    }
+    var contended = false
+    if case .contended = consume result { contended = true }
+    XCTAssertTrue(contended && bodyRuns == 0 && machine.mutexParks.isEmpty)
+    XCTAssertEqual(fixture.mutex.unlock(thread: 1), .unlocked)
+  }
+
+  /// The deferred release of a throwing try scope remains a real mutex
+  /// release: a waiter that queued behind the body receives exactly-once
+  /// ownership handoff evidence before the body's error escapes.
+  func testScopedTryMutexThrowingBodyPublishesQueuedHandoff() throws {
+    let fixture = try XCTUnwrap(MutexFixture())
+    var machine = BlockingMachine()
+    var queuedTicket: MutexTicket?
+
+    do {
+      let result: BlockingScopedMutexTryLockResult<Int> = try fixture.mutex.withTryLockBlocking(
+        thread: 1, context: 101, precedence: 5, machine: &machine
+      ) { () -> Int in
+        guard case .queued(let ticket, donation: _) = fixture.mutex.lock(
+          thread: 2, context: 202, precedence: 8, ownerRunning: false)
+        else { return -1 }
+        queuedTicket = ticket
+        throw BlockingScopedFailure()
+      }
+      _ = consume result
+      XCTFail("throwing scoped mutex try body returned normally")
+    } catch {
+      XCTAssertTrue(error is BlockingScopedFailure)
+    }
+
+    XCTAssertEqual(machine.mutexWakes.map(\.thread), [2])
+    XCTAssertEqual(machine.mutexWakes.first?.ticket, queuedTicket)
+    XCTAssertEqual(fixture.mutex.currentOwner(), 2)
+    XCTAssertEqual(fixture.mutex.unlock(thread: 2), .unlocked)
+  }
+
+  /// Interrupt-safe try scoping masks the short admission and release gates
+  /// as two independent primitive edges. The body is outside both intervals
+  /// and no sleeping admission exists to mask.
+  func testScopedTryMutexInterruptFormMasksPrimitiveEdgesOnly() throws {
+    let fixture = try XCTUnwrap(MutexFixture())
+    var machine = BlockingMachine()
+    let events = EventLog()
+    var token: UInt64 = 0
+    let mask: () -> UInt64 = {
+      token += 1
+      events.append("mask:\(token)")
+      return token
+    }
+    let restore: (UInt64) -> Void = { events.append("restore:\($0)") }
+
+    let result: BlockingScopedMutexTryLockResult<Int> =
+      fixture.mutex.withTryLockBlockingInterrupts(
+        thread: 1, context: 101, precedence: 5,
+        machine: &machine, mask: mask, restore: restore
+      ) {
+        events.append("body")
+        return 4
+      }
+    var completed = false
+    if case .completed(let value) = consume result { completed = value == 4 }
+    XCTAssertTrue(
+      completed && events.values == [
+        "mask:1", "restore:1", "body", "mask:2", "restore:2",
+      ] && fixture.mutex.currentOwner() == 0)
+  }
+
   func testRwReadTimeoutCancelsAndWriteUnlockForwardsExactWake() throws {
     let fixture = try XCTUnwrap(RwFixture())
     var machine = BlockingMachine()
@@ -931,6 +1035,128 @@ final class BlockingLocksTests: XCTestCase {
     XCTAssertEqual(events.values, [
       "mask:1", "restore:1", "body", "mask:2", "restore:2",
     ])
+  }
+
+  /// Scoped shared and exclusive try acquisitions use the same exact release
+  /// pairing as their blocking forms without admitting a wait. Normal write
+  /// completion is immediately reacquirable, while a read try behind that
+  /// writer is exact contention and runs no body.
+  func testScopedTryRwCompletionAndContentionEvidence() throws {
+    let fixture = try XCTUnwrap(RwFixture())
+    var machine = BlockingMachine()
+
+    let written: BlockingScopedRwTryLockResult<Int> = fixture.lock.withTryWriteLockBlocking(
+      thread: 1, context: 101, precedence: 4, machine: &machine
+    ) { 29 }
+    var writeCompleted = false
+    if case .completed(let value) = consume written { writeCompleted = value == 29 }
+
+    XCTAssertEqual(
+      fixture.lock.writeLock(thread: 1, context: 101, precedence: 4),
+      .acquired)
+    var bodyRuns = 0
+    let read: BlockingScopedRwTryLockResult<Int> = fixture.lock.withTryReadLockBlocking(
+      thread: 2, context: 202, precedence: 7, machine: &machine
+    ) {
+      bodyRuns += 1
+      return 0
+    }
+    var readContended = false
+    if case .contended = consume read { readContended = true }
+    XCTAssertTrue(
+      writeCompleted && readContended && bodyRuns == 0 && machine.rwParks.isEmpty)
+    XCTAssertEqual(fixture.lock.unlockWrite(thread: 1), .unlocked)
+  }
+
+  /// A throwing shared try scope still retires its active reader record. A
+  /// writer queued behind that body receives the exact handoff edge through
+  /// the machine before the error escapes, proving no compensation or second
+  /// ownership transition was synthesized.
+  func testScopedTryReadThrowingBodyPublishesWriterHandoff() throws {
+    let fixture = try XCTUnwrap(RwFixture())
+    var machine = BlockingMachine()
+    var queuedTicket: RwTicket?
+
+    do {
+      let result: BlockingScopedRwTryLockResult<Int> = try fixture.lock.withTryReadLockBlocking(
+        thread: 1, context: 101, precedence: 4, machine: &machine
+      ) { () -> Int in
+        guard case .queued(let ticket) = fixture.lock.writeLock(
+          thread: 2, context: 202, precedence: 8)
+        else { return -1 }
+        queuedTicket = ticket
+        throw BlockingScopedFailure()
+      }
+      _ = consume result
+      XCTFail("throwing scoped reader try body returned normally")
+    } catch {
+      XCTAssertTrue(error is BlockingScopedFailure)
+    }
+
+    XCTAssertEqual(machine.rwWakes.count, 1)
+    XCTAssertEqual(machine.rwWakes.first?.ticket, queuedTicket)
+    XCTAssertEqual(machine.rwWakes.first?.thread, 2)
+    XCTAssertEqual(fixture.lock.unlockWrite(thread: 2), .unlocked)
+  }
+
+  /// A throwing exclusive try scope releases writer ownership even when a
+  /// reader queued behind the body. The same-edge reader grant is scheduler
+  /// evidence, not a hidden reacquisition by the scope.
+  func testScopedTryWriteThrowingBodyPublishesReaderGrant() throws {
+    let fixture = try XCTUnwrap(RwFixture())
+    var machine = BlockingMachine()
+    var queuedTicket: RwTicket?
+
+    do {
+      let result: BlockingScopedRwTryLockResult<Int> = try fixture.lock.withTryWriteLockBlocking(
+        thread: 1, context: 101, precedence: 4, machine: &machine
+      ) { () -> Int in
+        guard case .queued(let ticket) = fixture.lock.readLock(
+          thread: 2, context: 202, precedence: 8)
+        else { return -1 }
+        queuedTicket = ticket
+        throw BlockingScopedFailure()
+      }
+      _ = consume result
+      XCTFail("throwing scoped writer try body returned normally")
+    } catch {
+      XCTAssertTrue(error is BlockingScopedFailure)
+    }
+
+    XCTAssertEqual(machine.rwWakes.count, 1)
+    XCTAssertEqual(machine.rwWakes.first?.ticket, queuedTicket)
+    XCTAssertEqual(machine.rwWakes.first?.kind, .read)
+    XCTAssertEqual(fixture.lock.unlockRead(thread: 2), .unlocked)
+  }
+
+  /// Interrupt-safe try scoping masks shared admission and release as two
+  /// independent primitive edges while leaving the body outside them.
+  func testScopedTryRwInterruptFormMasksPrimitiveEdgesOnly() throws {
+    let fixture = try XCTUnwrap(RwFixture())
+    var machine = BlockingMachine()
+    let events = EventLog()
+    var token: UInt64 = 0
+    let mask: () -> UInt64 = {
+      token += 1
+      events.append("mask:\(token)")
+      return token
+    }
+    let restore: (UInt64) -> Void = { events.append("restore:\($0)") }
+
+    let result: BlockingScopedRwTryLockResult<Int> =
+      fixture.lock.withTryReadLockBlockingInterrupts(
+        thread: 1, context: 101, precedence: 4,
+        machine: &machine, mask: mask, restore: restore
+      ) {
+        events.append("body")
+        return 5
+      }
+    var completed = false
+    if case .completed(let value) = consume result { completed = value == 5 }
+    XCTAssertTrue(
+      completed && events.values == [
+        "mask:1", "restore:1", "body", "mask:2", "restore:2",
+      ])
   }
 
   /// A scoped upgrade whose conversion wins immediately runs the body as

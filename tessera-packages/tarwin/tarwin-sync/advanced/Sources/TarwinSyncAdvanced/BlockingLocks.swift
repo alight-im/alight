@@ -51,6 +51,32 @@ public enum BlockingScopedLockResult<R: ~Copyable>: ~Copyable {
   case invalid
 }
 
+/// Result of a scoped nonblocking mutex acquisition. `.completed` means the
+/// try edge won, the body ran exactly once and the same ownership was
+/// released through the scheduler-boundary adapter before the result
+/// returned, including when the body threw. `.contended` and `.invalid` are
+/// the exact try-admission evidence and run no body. Fixed waiter storage is
+/// not a failure case because a try acquisition never consumes a waiter.
+public enum BlockingScopedMutexTryLockResult<R: ~Copyable>: ~Copyable {
+  case completed(R)
+  case contended
+  case invalid
+}
+
+/// Result of a scoped nonblocking reader-writer acquisition. `.completed`
+/// means the try edge won, the body ran exactly once and the same shared or
+/// exclusive ownership was released through the scheduler-boundary adapter
+/// before the result returned, including when the body threw. The other
+/// cases are the exact try-admission evidence and run no body: `.contended`
+/// includes writer-preference exclusion, `.full` is fixed shared-owner
+/// storage exhaustion and `.invalid` is malformed or recursive ownership.
+public enum BlockingScopedRwTryLockResult<R: ~Copyable>: ~Copyable {
+  case completed(R)
+  case contended
+  case full
+  case invalid
+}
+
 /// Result of a scoped semaphore-permit critical section. `.completed` means
 /// one permit was acquired, the body ran exactly once while holding it and
 /// exactly one permit was published back before the result returned,
@@ -958,6 +984,81 @@ extension KernelMutex {
       return .invalid
     }
   }
+
+  /// Run `body` inside one nonblocking mutex try acquisition and release
+  /// exactly that ownership before returning, including when the body throws.
+  /// Admission never spins, queues or parks: `.contended` and `.invalid` are
+  /// the primitive's exact try evidence and run no body. A successful scope
+  /// can still publish a handoff at its deferred release because other threads
+  /// may queue behind the ownership while the body runs; that wake is
+  /// forwarded to the same machine before the result or error escapes.
+  @_semantics("tarwin.context.any")
+  public borrowing func withTryLockBlocking<M: MutexBlockingMachine, R: ~Copyable>(
+    thread: UInt64,
+    context: UInt64,
+    precedence: UInt32,
+    pause: () -> Void = {},
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedMutexTryLockResult<R> {
+    switch tryLock(
+      pause: pause, thread: thread, context: context, precedence: precedence)
+    {
+    case .acquired:
+      defer {
+        switch unlockBlocking(thread: thread, pause: pause, machine: &machine) {
+        case .unlocked, .handedOff:
+          break
+        case .invalid:
+          preconditionFailure("scoped mutex try ownership changed inside its critical section")
+        }
+      }
+      return .completed(try body())
+    case .contended:
+      return .contended
+    case .invalid:
+      return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withTryLockBlocking`. The admission and deferred
+  /// release use independent exact mask/restore intervals around their state
+  /// gates; neither the arbitrary body nor scheduler handoff processing by the
+  /// machine's caller is part of those intervals.
+  @_semantics("tarwin.context.any")
+  public borrowing func withTryLockBlockingInterrupts<M: MutexBlockingMachine, R: ~Copyable>(
+    thread: UInt64,
+    context: UInt64,
+    precedence: UInt32,
+    pause: () -> Void = {},
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedMutexTryLockResult<R> {
+    switch tryLockInterrupts(
+      pause: pause, thread: thread, context: context, precedence: precedence,
+      mask: mask, restore: restore)
+    {
+    case .acquired:
+      defer {
+        switch unlockBlockingInterrupts(
+          thread: thread, pause: pause, machine: &machine,
+          mask: mask, restore: restore)
+        {
+        case .unlocked, .handedOff:
+          break
+        case .invalid:
+          preconditionFailure("scoped mutex try ownership changed inside its critical section")
+        }
+      }
+      return .completed(try body())
+    case .contended:
+      return .contended
+    case .invalid:
+      return .invalid
+    }
+  }
 }
 
 /// Scheduler boundary a blocking `KernelRwLock` composition implements.
@@ -1517,6 +1618,163 @@ extension KernelRwLock {
       return .timeout
     case .cancelled:
       return .cancelled
+    case .full:
+      return .full
+    case .invalid:
+      return .invalid
+    }
+  }
+
+  /// Run `body` inside one nonblocking shared try acquisition and release
+  /// exactly that read ownership before returning, including when the body
+  /// throws. Admission never queues or parks: writer preference, active
+  /// ownership, reader-storage exhaustion and invalid input preserve the
+  /// primitive's exact try evidence and run no body. Other threads can queue
+  /// behind this ownership while the body runs, so the deferred release still
+  /// uses the scheduler-boundary adapter and forwards every same-edge grant
+  /// before the result or error escapes.
+  @_semantics("tarwin.context.any")
+  public borrowing func withTryReadLockBlocking<M: RwLockBlockingMachine, R: ~Copyable>(
+    thread: UInt64,
+    context: UInt64,
+    precedence: UInt32,
+    pause: () -> Void = {},
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedRwTryLockResult<R> {
+    switch tryReadLock(
+      pause: pause, thread: thread, context: context, precedence: precedence)
+    {
+    case .acquired:
+      defer {
+        switch unlockReadBlocking(thread: thread, pause: pause, machine: &machine) {
+        case .unlocked, .handedOff:
+          break
+        case .invalid:
+          preconditionFailure("scoped reader try ownership changed inside its critical section")
+        }
+      }
+      return .completed(try body())
+    case .contended:
+      return .contended
+    case .full:
+      return .full
+    case .invalid:
+      return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withTryReadLockBlocking`. Admission and the
+  /// deferred shared release use independent exact mask/restore intervals
+  /// around their state gates; the caller body remains outside them.
+  @_semantics("tarwin.context.any")
+  public borrowing func withTryReadLockBlockingInterrupts<M: RwLockBlockingMachine, R: ~Copyable>(
+    thread: UInt64,
+    context: UInt64,
+    precedence: UInt32,
+    pause: () -> Void = {},
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedRwTryLockResult<R> {
+    switch tryReadLockInterrupts(
+      pause: pause, thread: thread, context: context, precedence: precedence,
+      mask: mask, restore: restore)
+    {
+    case .acquired:
+      defer {
+        switch unlockReadBlockingInterrupts(
+          thread: thread, pause: pause, machine: &machine,
+          mask: mask, restore: restore)
+        {
+        case .unlocked, .handedOff:
+          break
+        case .invalid:
+          preconditionFailure("scoped reader try ownership changed inside its critical section")
+        }
+      }
+      return .completed(try body())
+    case .contended:
+      return .contended
+    case .full:
+      return .full
+    case .invalid:
+      return .invalid
+    }
+  }
+
+  /// Run `body` inside one nonblocking exclusive try acquisition and release
+  /// exactly that write ownership before returning, including when the body
+  /// throws. Admission never queues or parks and consumes no waiter storage;
+  /// `.contended` and `.invalid` run no body. The deferred release still uses
+  /// the scheduler-boundary adapter because waiters may arrive behind the
+  /// scope's ownership and the exact writer-preferred handoff or reader batch
+  /// must be published before the result or error escapes.
+  @_semantics("tarwin.context.any")
+  public borrowing func withTryWriteLockBlocking<M: RwLockBlockingMachine, R: ~Copyable>(
+    thread: UInt64,
+    context: UInt64,
+    precedence: UInt32,
+    pause: () -> Void = {},
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedRwTryLockResult<R> {
+    switch tryWriteLock(
+      pause: pause, thread: thread, context: context, precedence: precedence)
+    {
+    case .acquired:
+      defer {
+        switch unlockWriteBlocking(thread: thread, pause: pause, machine: &machine) {
+        case .unlocked, .handedOff:
+          break
+        case .invalid:
+          preconditionFailure("scoped writer try ownership changed inside its critical section")
+        }
+      }
+      return .completed(try body())
+    case .contended:
+      return .contended
+    case .full:
+      return .full
+    case .invalid:
+      return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withTryWriteLockBlocking`. Admission and the
+  /// deferred exclusive release use independent exact mask/restore intervals
+  /// around their state gates; the caller body remains outside them.
+  @_semantics("tarwin.context.any")
+  public borrowing func withTryWriteLockBlockingInterrupts<M: RwLockBlockingMachine, R: ~Copyable>(
+    thread: UInt64,
+    context: UInt64,
+    precedence: UInt32,
+    pause: () -> Void = {},
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedRwTryLockResult<R> {
+    switch tryWriteLockInterrupts(
+      pause: pause, thread: thread, context: context, precedence: precedence,
+      mask: mask, restore: restore)
+    {
+    case .acquired:
+      defer {
+        switch unlockWriteBlockingInterrupts(
+          thread: thread, pause: pause, machine: &machine,
+          mask: mask, restore: restore)
+        {
+        case .unlocked, .handedOff:
+          break
+        case .invalid:
+          preconditionFailure("scoped writer try ownership changed inside its critical section")
+        }
+      }
+      return .completed(try body())
+    case .contended:
+      return .contended
     case .full:
       return .full
     case .invalid:

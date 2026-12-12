@@ -237,6 +237,16 @@ private func lowPowerIdleEntries<Host: AcpiHost>(
   return entries
 }
 
+/// The exact count of state entries in an `_LPI` package, including disabled
+/// states. `_RDI` indexing is over the package's positions rather than the
+/// states the platform may currently enter, so resource-dependency decoding
+/// uses this count without flattening or dropping any entry.
+func acpiLowPowerIdleEntryCount<Host: AcpiHost>(
+  _ acpi: inout AcpiInterpreter<Host>, _ value: AcpiValue
+) -> Int? {
+  lowPowerIdleEntries(&acpi, value)?.count
+}
+
 /// A processor's `_LPI` states, then for each enclosing processor container
 /// with an `_LPI` the states made by entering one of its states together
 /// with one already made (ACPI 6.5 §8.4.3.3.2, platform-coordinated).

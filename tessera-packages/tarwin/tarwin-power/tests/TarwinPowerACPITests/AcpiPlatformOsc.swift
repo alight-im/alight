@@ -152,21 +152,21 @@ final class AcpiPlatformOscTests: XCTestCase {
     var wrongShape = loaded(platformBlock(returnedSupport: 0, malformedAnswer: true))
     XCTAssertEqual(
       acpiPlatformOsc(
-        &wrongShape, systemBus: systemBus(&wrongShape), query: true,
+        &wrongShape, systemBus: try systemBus(&wrongShape), query: true,
         support: powerSupport()).failure,
       .malformed)
 
     var reservedStatus = loaded(platformBlock(status: 0x20, returnedSupport: 0))
     XCTAssertEqual(
       acpiPlatformOsc(
-        &reservedStatus, systemBus: systemBus(&reservedStatus), query: true,
+        &reservedStatus, systemBus: try systemBus(&reservedStatus), query: true,
         support: powerSupport()).failure,
       .malformed)
 
     var reservedSupport = loaded(platformBlock(returnedSupport: 1 << 23))
     XCTAssertEqual(
       acpiPlatformOsc(
-        &reservedSupport, systemBus: systemBus(&reservedSupport), query: true,
+        &reservedSupport, systemBus: try systemBus(&reservedSupport), query: true,
         support: powerSupport()).failure,
       .malformed)
   }
@@ -211,7 +211,7 @@ final class AcpiPlatformOscTests: XCTestCase {
     var absent = loaded(wakeDefinitionBlock([]))
     XCTAssertEqual(
       acpiPlatformOsc(
-        &absent, systemBus: systemBus(&absent), query: true, support: powerSupport()).failure,
+        &absent, systemBus: try systemBus(&absent), query: true, support: powerSupport()).failure,
       .absent)
   }
 
@@ -224,7 +224,7 @@ final class AcpiPlatformOscTests: XCTestCase {
       AcpiPlatformOscSupport(bits: 0x8000_0000),
     ] {
       XCTAssertEqual(
-        acpiPlatformOsc(&acpi, systemBus: systemBus(&acpi), query: true, support: support)
+        acpiPlatformOsc(&acpi, systemBus: try systemBus(&acpi), query: true, support: support)
           .failure,
         .invalidInput)
     }
