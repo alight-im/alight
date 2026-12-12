@@ -231,6 +231,32 @@ final class PacketFilterTests: XCTestCase {
     XCTAssertLessThan(full, one * 128, "chain cost must stay linear in the fixed hook bound")
   }
 
+  func testLoopbackIngressRedirectCapturesACopyInTunnel() {
+    let worker = makeWorker(loopback: true)
+    makeTunnel(worker)
+    let server: [UInt8] = [127, 0, 0, 1]
+    worker.updateInterfaceAddresses([
+      InterfaceAddress(family: .v4, bytes: server, prefixLength: 8)!
+    ])
+    XCTAssertTrue(worker.createEndpoint(koid: 1))
+    XCTAssertNil(worker.listenEndpoint(
+      1, local: server, port: 80, backlog: 4, receiveBytes: 4096,
+      entitlements: NetWorker.networkServer, multipathKeys: { 77 }))
+    XCTAssertTrue(worker.createEndpoint(koid: 2))
+    guard case .success = worker.connectEndpoint(
+      2, remote: server, remotePort: 80, localPort: 9999, receiveBytes: 4096, retries: 3,
+      entitlements: NetWorker.networkClient, at: 0)
+    else { return XCTFail("connect refused") }
+    XCTAssertTrue(worker.attachPacketFilter(hookToken: 52, direction: .ingress) { _ in .redirect(9) })
+    worker.runPass(at: 1)
+    XCTAssertEqual(worker.tunnelSnapshot(9)?.queuedPackets, 1)
+    guard let redirected = worker.drainTunnel(koid: 9, maxPackets: 1)?.first,
+      let segment = tcpSegment(redirected.bytes)
+    else { return XCTFail("loopback redirect did not capture one TCP packet") }
+    XCTAssertEqual(segment.destinationPort, 80)
+    XCTAssertEqual(segment.destination, server)
+  }
+
   func testLoopbackIngressFilterAppliesToReinjectedFrames() {
     let worker = makeWorker(loopback: true)
     let server: [UInt8] = [127, 0, 0, 1]

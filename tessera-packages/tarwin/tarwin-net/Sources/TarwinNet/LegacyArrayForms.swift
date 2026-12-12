@@ -933,6 +933,22 @@ final class LoopbackQueueStore {
   }
 }
 
+/// Hosted memory owner of the pump's contiguous loopback-input scratch
+/// (decision NET-186). Kernel composition measures the fixed extent beside
+/// the reinjection ring; this owner retains it while hosted composition uses
+/// the same bounded memory to make the rare frame that crosses the ring's end
+/// contiguous for the packet-view input chain.
+final class LoopbackInputScratchStore {
+  let packet: UnsafeMutableRawBufferPointer
+
+  init?(bytes: Int) {
+    guard bytes > 0, bytes <= IpReassembly.largestDatagram else { return nil }
+    packet = UnsafeMutableRawBufferPointer.allocate(byteCount: bytes, alignment: 8)
+  }
+
+  deinit { packet.deallocate() }
+}
+
 /// Hosted memory owner of the pump's UDP/IPv6 fragmentation scratch
 /// (decision NET-180). Kernel composition measures the two fixed packet
 /// extents beside the pump; this owner retains them while hosted
@@ -2607,6 +2623,24 @@ public enum IpReassemblyResult: Equatable {
   case full
 }
 
+/// `IpFragmentVerdict` with a completed datagram still in the reassembler's
+/// fixed output area. The packet view is synchronous: consume it before the
+/// next reassembly input. Nonfragments are not copied or retained.
+public enum IpReassemblyPacketResult {
+  /// Input is a well-formed datagram that was never fragmented.
+  case notFragment
+  /// Input was a valid fragment; no complete datagram is available yet.
+  case fragment
+  /// Input completed or atomically contained a reassembled datagram.
+  case complete(PacketBytes)
+  /// Input violates the IP encoding or overlaps differently.
+  case invalid
+  /// Input uses a version or pre-fragment extension outside this profile.
+  case unsupported
+  /// The bounded reassembly cache cannot retain this fragment.
+  case full
+}
+
 /// Fragment reassembly while the pump still allocates: it owns the words
 /// `IpReassembly` works in and the area a completed datagram is written
 /// to. Every operation is `IpReassembly`'s. Copies share the storage.
@@ -2658,6 +2692,21 @@ public struct IpReassembler {
     case .notFragment: return .notFragment
     case .fragment: return .fragment
     case .complete: return .complete(Array(writer.written.base))
+    case .invalid: return .invalid
+    case .unsupported: return .unsupported
+    case .full: return .full
+    }
+  }
+
+  /// Feed one packet view without rendering a completed datagram as a
+  /// hosted array (decision NET-186). A complete result names the fixed
+  /// output area and must be consumed before the next input.
+  public mutating func input(_ packet: PacketBytes, at now: UInt64) -> IpReassemblyPacketResult {
+    var writer = PacketWriter(storage.datagram)
+    switch core.input(packet, at: now, into: &writer) {
+    case .notFragment: return .notFragment
+    case .fragment: return .fragment
+    case .complete: return .complete(writer.written)
     case .invalid: return .invalid
     case .unsupported: return .unsupported
     case .full: return .full

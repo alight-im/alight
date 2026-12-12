@@ -208,6 +208,48 @@ final class RawEndpointTests: XCTestCase {
     XCTAssertEqual(Array(packet[view.header..<view.end]), Array(base[40...]))
   }
 
+  func testFixedWireRawTapReadsTheCallerMemory() {
+    let pump = NetPump(capacity: 4)
+    guard let raw = RawMailbox(
+      koid: 11, process: 21, kind: .raw, family: .v4, local: [192, 0, 2, 2],
+      protocolNumber: 99, interface: 5, epoch: 9, packets: 2, bytes: 4096)
+    else { return XCTFail("mailbox init") }
+    pump.addRawMailbox(raw)
+    let route = RawRoute(
+      family: .v4, source: [192, 0, 2, 1], destination: [192, 0, 2, 2],
+      transportProtocol: 99, hops: 64, mtu: 1500)
+    guard case .packet(let packet) = rawOutput(route, [1, 2, 3]) else {
+      return XCTFail("raw output rejected valid packet")
+    }
+    var permitCount = 0
+    var filterCount = 0
+    let result = packet.withPacketBytes { wire in
+      pump.inputWire(
+        wire, interface: 5, epoch: 9, mtu: 1500, at: 10,
+        permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+        accept: { _, _ in },
+        datagramPermit: { process, interface, view in
+          XCTAssertEqual(process, 21)
+          XCTAssertEqual(interface, 5)
+          XCTAssertEqual(view.base.baseAddress, wire.base.baseAddress)
+          permitCount += 1
+          return true
+        },
+        publish: { _ in true },
+        endpointFilter: { delivery, view in
+          XCTAssertEqual(delivery, .raw(11))
+          XCTAssertEqual(view.base.baseAddress, wire.base.baseAddress)
+          filterCount += 1
+          return true
+        })
+    }
+    XCTAssertEqual(result, .undeliverable)
+    XCTAssertEqual(permitCount, 1)
+    XCTAssertEqual(filterCount, 1)
+    XCTAssertEqual(raw.count, 1)
+    XCTAssertEqual(raw.message(at: 0).bytes, [1, 2, 3])
+  }
+
   func testRawWildcardAndExactTapsMergeInRegistrationOrder() {
     let route = RawRoute(
       family: .v4, source: [192, 0, 2, 1], destination: [192, 0, 2, 2],

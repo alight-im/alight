@@ -234,6 +234,35 @@ final class EndpointFilterTests: XCTestCase {
     XCTAssertEqual(worker.endpointFilterDrops, 3)
   }
 
+  func testUdpTrainFilterReadsEachReheadedPacket() {
+    let worker = NetWorker(
+      capacity: 16, interface: 7, epoch: 1, entropy: { (0x1234_5678, nil) },
+      interfaceOffloads: [.udpSegmentation])
+    bindDatagram(worker, koid: 21, port: 5000)
+    var observed: [(byteCount: UInt64, udpLength: UInt64?, payload: UInt64?)] = []
+    XCTAssertTrue(
+      worker.attachEndpointFilter(hookToken: 1, endpoint: 21) { context in
+        observed.append((
+          context.byteCount, context.read(at: 24, width: 2), context.read(at: 28, width: 1)))
+        return .pass
+      })
+
+    let first = [UInt8](repeating: 0xaa, count: 4)
+    let second = [UInt8](repeating: 0xbb, count: 4)
+    let third = [UInt8](repeating: 0xcc, count: 2)
+    var train = udp(to: 5000, first) + second + third
+    let total = train.count
+    train[2] = UInt8(total >> 8)
+    train[3] = UInt8(total & 0xff)
+    XCTAssertTrue(worker.deliver(train, queue: 0, offloads: 12, segmentSize: 4))
+    worker.runPass(at: 1)
+
+    XCTAssertEqual(worker.pumpMailbox(21)?.count, 3)
+    XCTAssertEqual(observed.map { $0.byteCount }, [32, 32, 30])
+    XCTAssertEqual(observed.map { $0.udpLength }, [12, 12, 10])
+    XCTAssertEqual(observed.map { $0.payload }, [0xaa, 0xbb, 0xcc])
+  }
+
   // MARK: raw endpoints
 
   func testRawEndpointDropDoesNotChangeProtocolDemux() {

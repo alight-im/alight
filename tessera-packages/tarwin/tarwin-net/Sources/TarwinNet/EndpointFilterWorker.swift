@@ -46,34 +46,50 @@ extension NetWorker {
   }
 
   /// True when `packet` may reach `endpoint`. `flow` is the transport's
-  /// queue identity when the caller already has it.
+  /// queue identity when the caller already has it. This array form is the
+  /// hosted boundary; invocation itself consumes the packet-view form.
   func endpointFilterAdmits(_ endpoint: UInt64, _ packet: [UInt8], flow: UInt64? = nil) -> Bool {
-    guard endpointFilterAttachments.count(for: endpoint) != 0 else { return true }
-    return packet.withPacketBytes { view in
-      let facts = packetFilterFacts(view, includeFlow: flow == nil)
-      let context = EndpointFilterContext(
-        endpoint: endpoint, bytes: view, transportProtocol: facts.transportProtocol,
-        flow: flow ?? facts.flow)
-      var admitted = true
-      endpointFilterAttachments.forEach(endpoint: endpoint) { attachment in
-        guard attachment.handler(context) != .drop else {
-          endpointFilterDropCount &+= 1
-          admitted = false
-          return false
-        }
-        return true
-      }
-      return admitted
-    }
+    packet.withPacketBytes { endpointFilterAdmits(endpoint, $0, flow: flow) }
   }
 
-  /// The pump's delivery hook for one pass: nil while nothing is attached,
-  /// so unfiltered workers keep their input path unchanged.
-  func endpointDeliveryFilter() -> ((EndpointDelivery, [UInt8]) -> Bool)? {
+  /// True when the synchronous packet view may reach `endpoint`. The filter
+  /// context receives the same view, so invoking a chain never materializes
+  /// packet bytes (decision NET-185).
+  func endpointFilterAdmits(_ endpoint: UInt64, _ packet: PacketBytes, flow: UInt64? = nil) -> Bool {
+    guard endpointFilterAttachments.count(for: endpoint) != 0 else { return true }
+    let facts = packetFilterFacts(packet, includeFlow: flow == nil)
+    let context = EndpointFilterContext(
+      endpoint: endpoint, bytes: packet, transportProtocol: facts.transportProtocol,
+      flow: flow ?? facts.flow)
+    var admitted = true
+    endpointFilterAttachments.forEach(endpoint: endpoint) { attachment in
+      guard attachment.handler(context) != .drop else {
+        endpointFilterDropCount &+= 1
+        admitted = false
+        return false
+      }
+      return true
+    }
+    return admitted
+  }
+
+  /// The pump's fixed-memory delivery hook for one pass: nil while nothing
+  /// is attached, so unfiltered workers keep their input path unchanged.
+  func endpointDeliveryFilterPacket() -> ((EndpointDelivery, PacketBytes) -> Bool)? {
     guard !endpointFilterAttachments.isEmpty else { return nil }
     return { delivery, packet in
       guard let endpoint = self.endpointOwning(delivery) else { return true }
       return self.endpointFilterAdmits(endpoint, packet)
+    }
+  }
+
+  /// The array-shaped delivery hook used by input paths whose composition
+  /// surface is still hosted. The packet is already an array there, so the
+  /// adapter only views it; it never copies the bytes.
+  func endpointDeliveryFilter() -> ((EndpointDelivery, [UInt8]) -> Bool)? {
+    guard let fixed = endpointDeliveryFilterPacket() else { return nil }
+    return { delivery, packet in
+      packet.withPacketBytes { fixed(delivery, $0) }
     }
   }
 }

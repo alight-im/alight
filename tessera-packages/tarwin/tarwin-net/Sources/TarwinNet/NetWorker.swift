@@ -717,35 +717,44 @@ public final class NetWorker {
   func evaluatePacketFilters(
     bytes: [UInt8], direction: PacketFilterDirection, flow: UInt64?
   ) -> PacketFilterOutcome {
+    bytes.withPacketBytes {
+      evaluatePacketFilters(bytes: $0, direction: direction, flow: flow)
+    }
+  }
+
+  /// Evaluate one direction's chain over packet memory where it lies. The
+  /// context remains synchronous with that memory; no packet copy is made
+  /// merely to run pass/drop/mark probes (decision NET-186).
+  func evaluatePacketFilters(
+    bytes: PacketBytes, direction: PacketFilterDirection, flow: UInt64?
+  ) -> PacketFilterOutcome {
     guard packetFilterCount(direction) != 0 else { return .pass(mark: 0) }
     // Egress transports already paid for their exact 5-tuple queue identity;
     // do not hash the packet again merely to expose the same scalar context.
     // Ingress has no upstream identity, so its first hook hit derives it here.
-    return bytes.withPacketBytes { view in
-      let facts = packetFilterFacts(view, includeFlow: flow == nil)
-      let context = PacketFilterContext(
-        interface: interface, direction: direction, bytes: view,
-        transportProtocol: facts.transportProtocol, flow: flow ?? facts.flow)
-      var outcome = PacketFilterOutcome.pass(mark: 0)
-      packetFilterAttachments.forEach { attachment in
-        guard attachment.direction == direction else { return true }
-        switch attachment.handler(context) {
-        case .pass:
-          return true
-        case .drop:
-          outcome = .drop
-          return false
-        case .redirect(let endpoint):
-          outcome = .redirect(endpoint)
-          return false
-        case .mark(let mark):
-          packetMarkSink?(context, mark)
-          outcome = .pass(mark: mark)
-          return false
-        }
+    let facts = packetFilterFacts(bytes, includeFlow: flow == nil)
+    let context = PacketFilterContext(
+      interface: interface, direction: direction, bytes: bytes,
+      transportProtocol: facts.transportProtocol, flow: flow ?? facts.flow)
+    var outcome = PacketFilterOutcome.pass(mark: 0)
+    packetFilterAttachments.forEach { attachment in
+      guard attachment.direction == direction else { return true }
+      switch attachment.handler(context) {
+      case .pass:
+        return true
+      case .drop:
+        outcome = .drop
+        return false
+      case .redirect(let endpoint):
+        outcome = .redirect(endpoint)
+        return false
+      case .mark(let mark):
+        packetMarkSink?(context, mark)
+        outcome = .pass(mark: mark)
+        return false
       }
-      return outcome
     }
+    return outcome
   }
 
   private func withPacketMark(_ egress: NetEgress, _ mark: UInt64) -> NetEgress {
@@ -820,6 +829,27 @@ public final class NetWorker {
       let facts = packetFilterFacts(frame)
       let redirected = NetEgress(
         connection: 0, bytes: frame, notBefore: now,
+        flow: facts.flow == 0 ? 1 : facts.flow, background: false)
+      _ = captureInTunnel(redirected, koid: endpoint, checksumSeed: false)
+      return false
+    }
+  }
+
+  /// Ingress hook application over packet memory where it lies. Pass, drop
+  /// and mark verdicts never render a hosted packet; only a redirect copies,
+  /// because the tunnel endpoint handoff is still array-owned.
+  private func ingressPacketFilterAdmits(_ frame: PacketBytes, at now: UInt64) -> Bool {
+    guard ingressPacketFilterCount != 0 else { return true }
+    switch evaluatePacketFilters(bytes: frame, direction: .ingress, flow: nil) {
+    case .pass:
+      return true
+    case .drop:
+      return false
+    case .redirect(let endpoint):
+      guard packetFilterRedirectEndpointValid(endpoint) else { return false }
+      let facts = packetFilterFacts(frame)
+      let redirected = NetEgress(
+        connection: 0, bytes: packetCopy(frame), notBefore: now,
         flow: facts.flow == 0 ? 1 : facts.flow, background: false)
       _ = captureInTunnel(redirected, koid: endpoint, checksumSeed: false)
       return false
@@ -3868,15 +3898,53 @@ public final class NetWorker {
     return min(transport, departure)
   }
 
+  /// Run one serialized pass. `datagramPermit` is the hosted array policy
+  /// boundary; `datagramPacketPermit` reads the packet where it lies. When
+  /// both are present both must admit, with the packet-view policy first.
+  /// Omitting both is the ordinary unconditional admission and renders no
+  /// datagram copies in coalesced UDP or contiguous loopback input
+  /// (decisions NET-185 and NET-186).
   public func runPass(
     at now: UInt64,
     permit: (TcpSegment) -> Bool = { _ in true },
-    datagramPermit: (UInt64, UInt32, [UInt8]) -> Bool = { _, _, _ in true }
+    datagramPacketPermit: ((UInt64, UInt32, PacketBytes) -> Bool)? = nil,
+    datagramPermit: ((UInt64, UInt32, [UInt8]) -> Bool)? = nil
   ) {
     clock = now
     let publish = publishEgress
-    // Attachments change only between passes, on this task.
+    // The array form can view an ingress packet the wire chain already owns,
+    // so it costs nothing there. Fixed-memory inputs render for an
+    // array-shaped policy only when that policy is actually consulted:
+    // train segments live in re-heading scratch and loopback frames live in
+    // the fixed ring.
+    let datagramWirePermit: (UInt64, UInt32, [UInt8]) -> Bool
+    let datagramPacketPolicy: (UInt64, UInt32, PacketBytes) -> Bool
+    if let datagramPacketPermit {
+      datagramWirePermit = { process, interface, packet in
+        packet.withPacketBytes { view in
+          datagramPacketPermit(process, interface, view)
+            && (datagramPermit?(process, interface, packet) ?? true)
+        }
+      }
+      datagramPacketPolicy = { process, interface, packet in
+        datagramPacketPermit(process, interface, packet)
+          && (datagramPermit?(process, interface, packetCopy(packet)) ?? true)
+      }
+    } else if let datagramPermit {
+      datagramWirePermit = datagramPermit
+      datagramPacketPolicy = { process, interface, packet in
+        datagramPermit(process, interface, packetCopy(packet))
+      }
+    } else {
+      datagramWirePermit = { _, _, _ in true }
+      datagramPacketPolicy = { _, _, _ in true }
+    }
+    // Attachments change only between passes, on this task. Coalesced UDP
+    // trains and loopback reinjection use the packet-view hooks directly
+    // because their bytes never need a hosted array inside the pump; driver
+    // ingress remains array-shaped at this composition boundary.
     let endpointFilter = endpointDeliveryFilter()
+    let endpointPacketFilter = endpointDeliveryFilterPacket()
 
     // 1. ingress: every queued frame through the wire chain.
     while let input = ingress.dequeue() {
@@ -3905,9 +3973,12 @@ public final class NetWorker {
         // report is outside the driver contract and the frame must drop,
         // never be reinterpreted byte-wise as ordinary input.
         if udpReceiveOffload {
-          _ = pump.inputDatagramTrain(
-            frame, segmentSize: Int(input.segmentSize), interface: interface, epoch: epoch,
-            at: now, permit: datagramPermit, endpointFilter: endpointFilter)
+          _ = frame.withPacketBytes { wire in
+            pump.inputDatagramTrain(
+              wire, segmentSize: Int(input.segmentSize), interface: interface, epoch: epoch,
+              at: now,
+              permit: datagramPacketPolicy, endpointFilter: endpointPacketFilter)
+          }
         }
         continue
       }
@@ -3940,7 +4011,7 @@ public final class NetWorker {
         canPromoteListener: { self.acceptQueueHasRoom($0) },
         accept: { connection, listener in
           self.queuePromotion(connection: connection, listener: listener)
-        }, datagramPermit: datagramPermit,
+        }, datagramPermit: datagramWirePermit,
         publish: publish,
         checksumValidated: validated,
         icmp6ErrorSource: { replyDestination, originalDestination in
@@ -3970,6 +4041,9 @@ public final class NetWorker {
     //    fair queue; the outer loop drains it again when its departure
     //    time is already due, so a conforming paced packet still cannot
     //    leapfrog the interface scheduler.
+    let loopbackInputFilter: (PacketBytes) -> Bool = {
+      self.ingressPacketFilterAdmits($0, at: now)
+    }
     while true {
       if loopback, let bridge {
         _ = bridge.drain(at: now, congested: false) { bytes, _, _, _, _ in
@@ -3981,7 +4055,7 @@ public final class NetWorker {
         }
       }
       guard pump.loopbackPending else { break }
-      _ = pump.drainLoopback(
+      _ = pump.drainLoopbackPacketViews(
         interface: interface, epoch: epoch, mtu: Int(linkMtu), at: now,
         permit: permit, initial: entropy,
         initialForPath: { (self.initialSequence(for: $0, at: now), self.entropy().1) },
@@ -3990,13 +4064,13 @@ public final class NetWorker {
         accept: { connection, listener in
           self.queuePromotion(connection: connection, listener: listener)
         },
-        datagramPermit: datagramPermit, publish: publish,
+        datagramPermit: datagramPacketPolicy, publish: publish,
         icmp6ErrorSource: { replyDestination, originalDestination in
           self.icmp6ErrorSource(
             replyDestination: replyDestination, originalDestination: originalDestination, at: now)
         },
-        inputFilter: { self.ingressPacketFilterAdmits($0, at: now) },
-        endpointFilter: endpointFilter)
+        inputFilter: loopbackInputFilter,
+        endpointFilter: endpointPacketFilter)
     }
 
     adoptPumpSessions()

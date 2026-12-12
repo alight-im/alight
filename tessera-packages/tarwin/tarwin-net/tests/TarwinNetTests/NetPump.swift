@@ -913,6 +913,41 @@ final class NetPumpUdpTests: XCTestCase {
     XCTAssertEqual(box.count, 1)
   }
 
+  func testFixedInputDemuxFeedsPolicyTheWireView() {
+    let pump = NetPump(capacity: 4)
+    let box = mailbox()
+    pump.addMailbox(box)
+    let inbound = UdpRoute(
+      family: .v4, source: peer, destination: local, sourcePort: 0x1234, destinationPort: 9,
+      hops: 64, mtu: 1500)
+    guard case .packet(let ip) = udpOutput(inbound, [9, 9, 9]) else { return XCTFail() }
+    var permitCount = 0
+    var filterCount = 0
+    let result = ip.withPacketBytes { packet in
+      pump.inputDatagram(
+        packet, interface: 5, epoch: 1, at: 21,
+        permit: { process, interface, view in
+          XCTAssertEqual(process, 7)
+          XCTAssertEqual(interface, 5)
+          XCTAssertTrue(view.equals(packet))
+          XCTAssertEqual(view.base.baseAddress, packet.base.baseAddress)
+          permitCount += 1
+          return true
+        },
+        endpointFilter: { delivery, view in
+          XCTAssertEqual(delivery, .datagram(99))
+          XCTAssertTrue(view.equals(packet))
+          XCTAssertEqual(view.base.baseAddress, packet.base.baseAddress)
+          filterCount += 1
+          return true
+        })
+    }
+    XCTAssertEqual(result, .queued)
+    XCTAssertEqual(permitCount, 1)
+    XCTAssertEqual(filterCount, 1)
+    XCTAssertEqual(box.count, 1)
+  }
+
   func testInputIgnoresUnregisteredAndRemoved() {
     let pump = NetPump(capacity: 4)
     let box = mailbox()
@@ -1054,6 +1089,49 @@ final class NetPumpUdpTests: XCTestCase {
     XCTAssertEqual(box.bytesQueued, 14)
   }
 
+  func testFixedTrainSplitFeedsPolicyEachReheadedView() {
+    let pump = NetPump(capacity: 4)
+    var binding = UdpEndpoint(process: 7, family: .v4, port: 9, limit: 1)
+    binding.local = local
+    let box = UdpMailbox(koid: 99, binding: binding, interface: 5, epoch: 9, packets: 8, bytes: 4096)!
+    pump.addMailbox(box)
+    let frame = trainFrame(payload: [UInt8](repeating: 7, count: 14))
+    var payloadLengths: [Int] = []
+    var packetLengths: [Int] = []
+    var admittedSegment: UnsafeRawPointer?
+    var filterCount = 0
+    let result = frame.withPacketBytes { wire in
+      pump.inputDatagramTrain(
+        wire, segmentSize: 4, interface: 5, epoch: 9, at: 30,
+        permit: { _, _, segment in
+          guard case .accepted(let datagram) = decodeUdp(segment) else {
+            XCTFail("fixed train emitted a segment that does not decode")
+            return false
+          }
+          payloadLengths.append(datagram.length)
+          packetLengths.append(segment.count)
+          admittedSegment = segment.base.baseAddress
+          return true
+        },
+        endpointFilter: { delivery, segment in
+          XCTAssertEqual(delivery, .datagram(99))
+          XCTAssertEqual(segment.base.baseAddress, admittedSegment)
+          guard case .accepted = decodeUdp(segment) else {
+            XCTFail("endpoint filter saw a segment that does not decode")
+            return false
+          }
+          filterCount += 1
+          return true
+        })
+    }
+    XCTAssertEqual(result, .split(4))
+    XCTAssertEqual(payloadLengths, [4, 4, 4, 2])
+    XCTAssertEqual(packetLengths, [32, 32, 32, 30])
+    XCTAssertEqual(filterCount, 4)
+    XCTAssertEqual(box.count, 4)
+    XCTAssertEqual(box.bytesQueued, 14)
+  }
+
   func testTrainHonorsFixedSegmentationScratch() {
     let frame = trainFrame(payload: [UInt8](repeating: 7, count: 14))
     let needed = 20 + 8 + 4
@@ -1114,6 +1192,19 @@ final class NetPumpWireTests: XCTestCase {
       packet, interface: 5, epoch: 9, mtu: 1500, at: now,
       permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
       accept: { _, _ in }, datagramPermit: { _, _, _ in true }, publish: { e in sink.publish(e) })
+  }
+
+  private func fixedWireInput(
+    _ pump: NetPump, _ packet: PacketBytes, at now: UInt64,
+    datagramPermit: (UInt64, UInt32, PacketBytes) -> Bool,
+    endpointFilter: ((EndpointDelivery, PacketBytes) -> Bool)? = nil
+  ) -> NetPump.WireInput {
+    let sink = BoxSink()
+    return pump.inputWire(
+      packet, interface: 5, epoch: 9, mtu: 1500, at: now,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+      accept: { _, _ in }, datagramPermit: datagramPermit,
+      publish: { e in sink.publish(e) }, endpointFilter: endpointFilter)
   }
 
   /// Wrap a payload in a v4 header with correct checksum.
@@ -1180,6 +1271,130 @@ final class NetPumpWireTests: XCTestCase {
     XCTAssertEqual(wireInput(pump, ip, at: 4), .datagram(.queued))
   }
 
+  func testFixedWireDatagramFeedsHooksTheCallerMemory() {
+    let pump = NetPump(capacity: 4)
+    var binding = UdpEndpoint(process: 7, family: .v4, port: 9, limit: 1)
+    binding.local = local
+    let box = UdpMailbox(koid: 99, binding: binding, interface: 5, epoch: 9, packets: 2, bytes: 4096)!
+    pump.addMailbox(box)
+    let inbound = UdpRoute(
+      family: .v4, source: peer, destination: local, sourcePort: 0x1234, destinationPort: 9,
+      hops: 64, mtu: 1500)
+    guard case .packet(let ip) = udpOutput(inbound, [1, 2]) else { return XCTFail() }
+    var permitCount = 0
+    var filterCount = 0
+    let result = ip.withPacketBytes { wire in
+      fixedWireInput(
+        pump, wire, at: 4,
+        datagramPermit: { process, interface, packet in
+          XCTAssertEqual(process, 7)
+          XCTAssertEqual(interface, 5)
+          XCTAssertEqual(packet.base.baseAddress, wire.base.baseAddress)
+          permitCount += 1
+          return true
+        },
+        endpointFilter: { delivery, packet in
+          XCTAssertEqual(delivery, .datagram(99))
+          XCTAssertEqual(packet.base.baseAddress, wire.base.baseAddress)
+          filterCount += 1
+          return true
+        })
+    }
+    XCTAssertEqual(result, .datagram(.queued))
+    XCTAssertEqual(permitCount, 1)
+    XCTAssertEqual(filterCount, 1)
+    XCTAssertEqual(box.count, 1)
+  }
+
+  func testFixedLoopbackDrainParsesTheRingFrame() {
+    let pump = NetPump(capacity: 4)
+    let box = datagramMailbox(pump)
+    let inbound = UdpRoute(
+      family: .v4, source: peer, destination: local, sourcePort: 0x1234, destinationPort: 9,
+      hops: 64, mtu: 1500)
+    guard case .packet(let ip) = udpOutput(inbound, [1, 2]) else { return XCTFail() }
+    XCTAssertTrue(pump.publishLoopback(ip))
+
+    var addresses: [UnsafeRawPointer?] = []
+    let inputFilter: (PacketBytes) -> Bool = { packet in
+      addresses.append(packet.base.baseAddress)
+      XCTAssertEqual(packet.count, ip.count)
+      return true
+    }
+    let datagramPermit: (UInt64, UInt32, PacketBytes) -> Bool = { process, interface, packet in
+      XCTAssertEqual(process, 7)
+      XCTAssertEqual(interface, 5)
+      addresses.append(packet.base.baseAddress)
+      return true
+    }
+    let endpointFilter: (EndpointDelivery, PacketBytes) -> Bool = { delivery, packet in
+      XCTAssertEqual(delivery, .datagram(99))
+      addresses.append(packet.base.baseAddress)
+      return true
+    }
+    let sink = BoxSink()
+    let count = pump.drainLoopbackPacketViews(
+      interface: 5, epoch: 9, mtu: 1500, at: 4,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+      accept: { _, _ in }, datagramPermit: datagramPermit,
+      publish: { e in sink.publish(e) }, inputFilter: inputFilter,
+      endpointFilter: endpointFilter)
+    XCTAssertEqual(count, 1)
+    XCTAssertEqual(addresses.count, 3)
+    if addresses.count == 3 {
+      XCTAssertTrue(addresses[0] == addresses[1])
+      XCTAssertTrue(addresses[1] == addresses[2])
+    }
+    XCTAssertEqual(box.count, 1)
+  }
+
+  func testFixedLoopbackDrainReassemblesAFrameSplitByTheRingEnd() {
+    let pump = NetPump(capacity: 4, loopbackPackets: 8, loopbackBytes: 1500)
+    let box = datagramMailbox(pump)
+    let filler = [UInt8](repeating: 0, count: 1400)
+    let keeper = [UInt8](repeating: 0, count: 50)
+    XCTAssertTrue(pump.publishLoopback(filler))
+    XCTAssertTrue(pump.publishLoopback(keeper))
+    let inbound = UdpRoute(
+      family: .v4, source: peer, destination: local, sourcePort: 0x1234, destinationPort: 9,
+      hops: 64, mtu: 1500)
+    guard case .packet(let ip) = udpOutput(inbound, [UInt8](repeating: 7, count: 40))
+    else { return XCTFail() }
+    XCTAssertGreaterThan(ip.count, keeper.count)
+
+    var input = 0
+    let sink = BoxSink()
+    let count = pump.drainLoopbackPacketViews(
+      interface: 5, epoch: 9, mtu: 1500, at: 4,
+      permit: { _ in true }, initial: { (77, nil) }, canPromote: { true },
+      accept: { _, _ in }, datagramPermit: { _, _, _ in true },
+      publish: { e in sink.publish(e) },
+      inputFilter: { packet in
+        input += 1
+        switch input {
+        case 1:
+          XCTAssertEqual(packet.count, filler.count)
+          return false
+        case 2:
+          XCTAssertEqual(packet.count, keeper.count)
+          // The keeper still occupies the ring while this append runs. The
+          // new frame starts fifty bytes before the end, so its tail wraps
+          // to the ring's front.
+          XCTAssertTrue(pump.publishLoopback(ip))
+          return false
+        case 3:
+          XCTAssertEqual(packetCopy(packet), ip)
+          return true
+        default:
+          XCTFail("loopback drain input more than the three queued frames")
+          return false
+        }
+      })
+    XCTAssertEqual(count, 1)
+    XCTAssertEqual(input, 3)
+    XCTAssertEqual(box.count, 1)
+  }
+
   func testIcmpErrorViaWire() {
     let pump = NetPump(capacity: 4)
     let id = pump.add(connection())!
@@ -1222,19 +1437,17 @@ final class NetPumpWireTests: XCTestCase {
     return out
   }
 
-  func testFragmentedDatagramReassemblesIntoMailbox() {
-    let pump = NetPump(capacity: 4)
-    var binding = UdpEndpoint(process: 7, family: .v4, port: 9, limit: 1)
-    binding.local = local
-    let box = UdpMailbox(koid: 99, binding: binding, interface: 5, epoch: 9, packets: 2, bytes: 4096)!
-    pump.addMailbox(box)
+  private func fragmentedDatagram() -> [[UInt8]] {
     // A 200-byte datagram fragmented into two pieces — offsets must be
     // 8-aligned, so 96 + rest.
     let inbound = UdpRoute(
       family: .v4, source: peer, destination: local, sourcePort: 0x1234, destinationPort: 9,
       hops: 64, mtu: 1500)
     guard case .packet(let ip) = udpOutput(inbound, [UInt8](repeating: 3, count: 200))
-    else { return XCTFail() }
+    else {
+      XCTFail("UDP fixture did not encode")
+      return []
+    }
     // Give both fragments the same nonzero identification.
     var tagged = ip
     tagged[4] = 0xab
@@ -1250,12 +1463,61 @@ final class NetPumpWireTests: XCTestCase {
     let check = 0xffff ^ sum
     tagged[10] = UInt8(check >> 8)
     tagged[11] = UInt8(check & 0xff)
-    let fragments = fragment4(tagged, sizes: [96, 0])
+    return fragment4(tagged, sizes: [96, 0])
+  }
+
+  private func datagramMailbox(_ pump: NetPump) -> UdpMailbox {
+    var binding = UdpEndpoint(process: 7, family: .v4, port: 9, limit: 1)
+    binding.local = local
+    let box = UdpMailbox(koid: 99, binding: binding, interface: 5, epoch: 9, packets: 2, bytes: 4096)!
+    pump.addMailbox(box)
+    return box
+  }
+
+  func testFragmentedDatagramReassemblesIntoMailbox() {
+    let pump = NetPump(capacity: 4)
+    let box = datagramMailbox(pump)
+    let fragments = fragmentedDatagram()
     XCTAssertEqual(fragments.count, 2)
     XCTAssertEqual(wireInput(pump, fragments[0], at: 10), .fragmentBuffered)
     XCTAssertEqual(box.count, 0)
     // Completing fragment: the datagram reassembles and demuxes in one pass.
     XCTAssertEqual(wireInput(pump, fragments[1], at: 11), .datagram(.queued))
+    XCTAssertEqual(box.count, 1)
+  }
+
+  func testFixedWireReassemblyFeedsHooksTheCompletedStorage() {
+    let pump = NetPump(capacity: 4)
+    let box = datagramMailbox(pump)
+    let fragments = fragmentedDatagram()
+    XCTAssertEqual(fragments.count, 2)
+    let buffered = fragments[0].withPacketBytes {
+      fixedWireInput(pump, $0, at: 10) { _, _, _ in true }
+    }
+    XCTAssertEqual(buffered, .fragmentBuffered)
+    XCTAssertEqual(box.count, 0)
+
+    var observed: [(count: Int, address: UnsafeRawPointer?)] = []
+    let result = fragments[1].withPacketBytes { fragment in
+      fixedWireInput(
+        pump, fragment, at: 11,
+        datagramPermit: { _, _, packet in
+          XCTAssertNotEqual(packet.base.baseAddress, fragment.base.baseAddress)
+          observed.append((packet.count, packet.base.baseAddress))
+          return true
+        },
+        endpointFilter: { delivery, packet in
+          XCTAssertEqual(delivery, .datagram(99))
+          observed.append((packet.count, packet.base.baseAddress))
+          return true
+        })
+    }
+    XCTAssertEqual(result, .datagram(.queued))
+    XCTAssertEqual(observed.map { $0.count }, [228, 228])
+    XCTAssertEqual(observed.count, 2)
+    if observed.count == 2 {
+      XCTAssertTrue(observed[0].address == observed[1].address)
+    }
     XCTAssertEqual(box.count, 1)
   }
 

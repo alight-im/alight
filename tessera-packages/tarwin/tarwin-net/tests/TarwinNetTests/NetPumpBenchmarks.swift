@@ -182,4 +182,35 @@ final class NetPumpBenchmarkTests: XCTestCase {
       dense, sparse * 24 + 250_000,
       "loopback drain grew from \(sparse) to \(dense) ns for sixteen times the frames")
   }
+
+  /// The packet-view drain `runPass` uses must scale the same way: reinjection
+  /// cost is the frames drained, never the square of a burst. The input chain
+  /// consumes each frame where the fixed ring holds it, so the drain performs
+  /// no per-frame array rendering of its own.
+  func testPacketViewLoopbackDrainCostScalesWithFramesDrained() {
+    let pump = NetPump(
+      capacity: 4, loopbackPackets: 16_384, loopbackBytes: 16_384 * 20)
+    let frame = [UInt8](repeating: 0, count: 20)
+    func measure(_ frames: Int) -> UInt64 {
+      var best = UInt64.max
+      for _ in 0..<5 {
+        for _ in 0..<frames { XCTAssertTrue(pump.publishLoopback(frame)) }
+        let start = Self.nanoseconds()
+        _ = pump.drainLoopbackPacketViews(
+          interface: 0, epoch: 1, mtu: 1500, at: 0,
+          permit: { _ in true }, initial: { (1, nil) }, canPromote: { true },
+          accept: { _, _ in }, datagramPermit: { _, _, _ in true },
+          publish: { _ in true }, inputFilter: { _ in false })
+        best = min(best, Self.nanoseconds() - start)
+        XCTAssertFalse(pump.loopbackPending)
+      }
+      return best
+    }
+    let sparse = measure(1_024)
+    let dense = measure(16_384)
+    print("packet-view loopback drain: sparse=\(sparse)ns dense=\(dense)ns")
+    XCTAssertLessThanOrEqual(
+      dense, sparse * 24 + 250_000,
+      "packet-view loopback drain grew from \(sparse) to \(dense) ns for sixteen times the frames")
+  }
 }

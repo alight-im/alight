@@ -1360,7 +1360,28 @@ final class NetWorkerDatagramTests: XCTestCase {
     train[3] = UInt8(total & 0xff)
     // zero checksum like udpOutput leaves it; inputDatagramTrain re-heads
     XCTAssertTrue(worker.deliver(train, queue: 0, offloads: 12, segmentSize: 100))
-    worker.runPass(at: 1)
+    var policyPackets: [Int] = []
+    var arrayPolicyPayloads: [Int] = []
+    worker.runPass(
+      at: 1,
+      datagramPacketPermit: { process, interface, packet in
+        XCTAssertEqual(process, 7)
+        XCTAssertEqual(interface, 1)
+        policyPackets.append(packet.count)
+        return true
+      },
+      datagramPermit: { process, interface, packet in
+        XCTAssertEqual(process, 7)
+        XCTAssertEqual(interface, 1)
+        guard case .accepted(let datagram) = decodeUdp(packet) else {
+          XCTFail("array train policy saw a segment that does not decode")
+          return false
+        }
+        arrayPolicyPayloads.append(datagram.length)
+        return true
+      })
+    XCTAssertEqual(policyPackets, [128, 128, 68])
+    XCTAssertEqual(arrayPolicyPayloads, [100, 100, 40])
     var received: [[UInt8]] = []
     while let message = worker.readMailboxMessage(36) {
       received.append(message.bytes)

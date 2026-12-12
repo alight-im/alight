@@ -145,6 +145,10 @@ public final class NetPump {
   /// below only retains that memory while the pump lives.
   private let loopbackStore: LoopbackQueueStore
   private let loopbackQueue: LoopbackQueue
+  /// Fixed contiguous input scratch for the rare reinjected frame split by
+  /// the end of the loopback byte ring (decision NET-186). Frames already
+  /// contiguous in the ring are parsed where they lie and never touch this.
+  private let loopbackInputStore: LoopbackInputScratchStore
   /// Registered UDP mailboxes by koid. Input demux indexes them by
   /// family+destination port in fixed owner memory (decision NET-151): a
   /// packet never scans unrelated endpoints, while each exact key's
@@ -483,7 +487,9 @@ public final class NetPump {
   /// `loopbackPackets` and `loopbackBytes` are the fixed reinjection memory
   /// of this pump (decision NET-133). A loopback composition sizes them from
   /// its transmit queue's worst simultaneous frame occupancy; publication
-  /// beyond them is ordinary backpressure.
+  /// beyond them is ordinary backpressure. `loopbackInputBytes` is the fixed
+  /// contiguous scratch used only when a frame crosses the end of that byte
+  /// ring (decision NET-186); the default admits every non-jumbogram packet.
   ///
   /// `listenerCapacity` is the fixed simultaneous-listener geometry of the
   /// demultiplexing chains and object table (decisions NET-142 and NET-144).
@@ -575,6 +581,7 @@ public final class NetPump {
     connectionReceiveBytes: Int = 1_048_576,
     connectionScratchBytes: Int = TcpConnection.maximumSegmentScratchBytes,
     loopbackPackets: Int = 64, loopbackBytes: Int = 64 * 2048,
+    loopbackInputBytes: Int = IpReassembly.largestDatagram,
     listenerCapacity: Int = 1024, datagramCapacity: Int = 1024, rawCapacity: Int = 1024,
     pingCapacity: Int = 64, pacingFlowCapacity: Int = 1024, sessionCapacity: Int = 1024,
     multipathTokenCapacity requestedMultipathTokenCapacity: Int? = nil,
@@ -650,6 +657,9 @@ public final class NetPump {
     else { preconditionFailure("loopback reinjection memory does not format") }
     self.loopbackStore = loopbackStore
     loopbackQueue = loopbackStore.queue
+    guard let loopbackInputStore = LoopbackInputScratchStore(bytes: loopbackInputBytes)
+    else { preconditionFailure("loopback input memory does not format") }
+    self.loopbackInputStore = loopbackInputStore
     guard let connectionTablesStore = PumpConnectionTablesStore(capacity: capacity)
     else { preconditionFailure("pump connection-index memory does not format") }
     self.connectionTablesStore = connectionTablesStore
@@ -2450,6 +2460,10 @@ public final class NetPump {
   /// registration order. The first non-ignored admission ends the scan.
   /// Only the destination family+port candidate set is scanned; endpoints
   /// that decode would certainly ignore cannot make input cost grow.
+  ///
+  /// This array form is the hosted compatibility boundary. It shares the
+  /// array it was given with array policy hooks and runs the same fixed
+  /// demux as the packet-view form below.
   @discardableResult
   public func inputDatagram(
     _ ip: [UInt8], interface: UInt32, epoch: UInt64, at now: UInt64,
@@ -2457,25 +2471,41 @@ public final class NetPump {
     checksumValidated: Bool = false,
     endpointFilter: ((EndpointDelivery, [UInt8]) -> Bool)? = nil
   ) -> DatagramAdmission {
-    ip.withPacketBytes {
+    let fixedFilter: ((EndpointDelivery, PacketBytes) -> Bool)? = endpointFilter.map { filter in
+      { delivery, _ in filter(delivery, ip) }
+    }
+    return ip.withPacketBytes {
       inputDatagramBytes(
-        $0, interface: interface, epoch: epoch, at: now, permit: permit, looped: looped,
-        checksumValidated: checksumValidated, endpointFilter: endpointFilter, render: { ip })
+        $0, interface: interface, epoch: epoch, at: now,
+        permit: { process, interface, _ in permit(process, interface, ip) }, looped: looped,
+        checksumValidated: checksumValidated, endpointFilter: fixedFilter)
     }
   }
 
-  /// Fixed-memory inbound UDP demux. The packet view is synchronous: decode,
-  /// binding selection, permission and the mailbox payload copy all finish
-  /// before the caller reuses its storage. Array policy hooks are rendered
-  /// once, lazily, at the hosted boundary; endpoints whose bindings or
-  /// process admission never ask for the policy bytes do not cause that
-  /// rendering.
+  /// Inbound UDP demux over memory the caller already owns (decision
+  /// NET-185). The packet view is synchronous: decode, binding selection,
+  /// permission, endpoint filtering and the mailbox payload copy all finish
+  /// before the caller reuses its storage. Policy hooks receive the same
+  /// view, so a matching endpoint does not materialize a hosted packet copy.
+  @discardableResult
+  public func inputDatagram(
+    _ ip: PacketBytes, interface: UInt32, epoch: UInt64, at now: UInt64,
+    permit: (UInt64, UInt32, PacketBytes) -> Bool, looped: Bool = false,
+    checksumValidated: Bool = false,
+    endpointFilter: ((EndpointDelivery, PacketBytes) -> Bool)? = nil
+  ) -> DatagramAdmission {
+    inputDatagramBytes(
+      ip, interface: interface, epoch: epoch, at: now, permit: permit, looped: looped,
+      checksumValidated: checksumValidated, endpointFilter: endpointFilter)
+  }
+
+  /// Fixed-memory inbound UDP demux implementation. Every hook and mailbox
+  /// admission consumes the wire packet where it lies.
   private func inputDatagramBytes(
     _ ip: PacketBytes, interface: UInt32, epoch: UInt64, at now: UInt64,
-    permit: (UInt64, UInt32, [UInt8]) -> Bool, looped: Bool,
+    permit: (UInt64, UInt32, PacketBytes) -> Bool, looped: Bool,
     checksumValidated: Bool,
-    endpointFilter: ((EndpointDelivery, [UInt8]) -> Bool)?,
-    render: () -> [UInt8]
+    endpointFilter: ((EndpointDelivery, PacketBytes) -> Bool)?
   ) -> DatagramAdmission {
     // Multicast/broadcast destinations replicate: every matching mailbox
     // gets its own copy (one receive queue per endpoint, never shared
@@ -2488,13 +2518,6 @@ public final class NetPump {
     else { return .ignored }
     let replicating =
       v4 ? (ip[16] & 0xf0 == 224 || ip[16] == 255) : ip[24] == 0xff
-    var rendered: [UInt8]?
-    func packetArray() -> [UInt8] {
-      if let rendered { return rendered }
-      let copy = render()
-      rendered = copy
-      return copy
-    }
     var best: DatagramAdmission = .ignored
     var immediate: DatagramAdmission?
     datagramChains.forEach(family: datagram.family, port: datagram.destinationPort) { koid in
@@ -2506,15 +2529,13 @@ public final class NetPump {
         // port-unreachable and without reaching another mailbox's queue.
         result = mailbox.inputAccepted(
           ip, datagram: datagram, interface: interface, epoch: epoch, at: now,
-          permit: { process, interface, _ in
-            let bytes = packetArray()
-            return permit(process, interface, bytes) && endpointFilter(.datagram(koid), bytes)
+          permit: { process, interface, packet in
+            permit(process, interface, packet) && endpointFilter(.datagram(koid), packet)
           }, looped: looped)
       } else {
         result = mailbox.inputAccepted(
           ip, datagram: datagram, interface: interface, epoch: epoch, at: now,
-          permit: { process, interface, _ in permit(process, interface, packetArray()) },
-          looped: looped)
+          permit: permit, looped: looped)
       }
       if result != .ignored {
         signalObjects.insert(.datagram(koid))
@@ -2779,11 +2800,48 @@ public final class NetPump {
   /// mailbox demux before that scratch is reused. Composition calls this
   /// only when the driver reported a coalesced frame; singleton traffic
   /// uses inputDatagram directly.
+  ///
+  /// This array form is the hosted compatibility boundary: every re-headed
+  /// segment its policy hooks consult is rendered at that boundary. The
+  /// packet-view form below performs decode, splitting, policy and mailbox
+  /// admission without that rendering (decision NET-185).
   @discardableResult
   public func inputDatagramTrain(
     _ packet: [UInt8], segmentSize: Int, interface: UInt32, epoch: UInt64, at now: UInt64,
     permit: (UInt64, UInt32, [UInt8]) -> Bool,
     endpointFilter: ((EndpointDelivery, [UInt8]) -> Bool)? = nil
+  ) -> TrainInput {
+    // Rendering remains lazy and shared exactly as the array contract was:
+    // a filter runs only after policy admission of the same synchronous
+    // segment, before the re-heading scratch advances to the next one.
+    var rendered: [UInt8]?
+    let fixedFilter: ((EndpointDelivery, PacketBytes) -> Bool)? = endpointFilter.map { filter in
+      { delivery, segment in
+        if let rendered { return filter(delivery, rendered) }
+        return filter(delivery, packetCopy(segment))
+      }
+    }
+    return packet.withPacketBytes {
+      inputDatagramTrain(
+        $0, segmentSize: segmentSize, interface: interface, epoch: epoch, at: now,
+        permit: { process, interface, segment in
+          let bytes = packetCopy(segment)
+          rendered = bytes
+          return permit(process, interface, bytes)
+        }, endpointFilter: fixedFilter)
+    }
+  }
+
+  /// Ingress GRO split over memory the caller already owns. Train tuple
+  /// decode reads the two inline addresses directly, each segment exists
+  /// only in the fixed re-heading scratch, and fixed policy hooks receive
+  /// that synchronous packet view. No source, destination or segment array
+  /// is materialized on this path.
+  @discardableResult
+  public func inputDatagramTrain(
+    _ packet: PacketBytes, segmentSize: Int, interface: UInt32, epoch: UInt64, at now: UInt64,
+    permit: (UInt64, UInt32, PacketBytes) -> Bool,
+    endpointFilter: ((EndpointDelivery, PacketBytes) -> Bool)? = nil
   ) -> TrainInput {
     guard segmentSize > 0, packet.count >= 28 else { return .invalid }
     let v4 = packet[0] == 0x45
@@ -2792,34 +2850,28 @@ public final class NetPump {
     guard packet.count >= ipHeader + 8 else { return .invalid }
     let width = v4 ? 4 : 16
     let addrStart = v4 ? 12 : 8
-    let source = Array(packet[addrStart..<addrStart + width])
-    let destination = Array(packet[addrStart + width..<addrStart + 2 * width])
+    let family: IpFamily = v4 ? .v4 : .v6
     let sport = UInt16(word(packet, ipHeader))
     let dport = UInt16(word(packet, ipHeader + 2))
     let payloadStart = ipHeader + 8
     let total = packet.count - payloadStart
     guard total > 0, dport != 0 else { return .invalid }
     let hops = v4 ? packet[8] : packet[7]
-    guard let sourceAddress = NetAddress(source), let destinationAddress = NetAddress(destination),
-      sourceAddress.family == (v4 ? .v4 : .v6), destinationAddress.family == sourceAddress.family
+    guard let sourceAddress = NetAddress(packet, at: addrStart, family: family),
+      let destinationAddress = NetAddress(packet, at: addrStart + width, family: family)
     else { return .invalid }
     let path = IpPath(
       source: sourceAddress, destination: destinationAddress, hops: hops, mtu: 65535)
+    guard let payload = packet.slice(payloadStart, total) else { return .invalid }
     var count = 0
-    let outcome: UdpSegmentationWrite = packet.withPacketBytes { wire in
-      guard let payload = wire.slice(payloadStart, total) else {
-        return UdpSegmentationWrite.invalid
-      }
-      return UdpSegmentation.write(
-        path: path, sourcePort: sport, destinationPort: dport, payload: payload,
-        segmentSize: segmentSize, storage: udpSegmentationStore.packet
-      ) { segment in
-        _ = inputDatagramBytes(
-          segment, interface: interface, epoch: epoch, at: now, permit: permit, looped: false,
-          checksumValidated: false, endpointFilter: endpointFilter,
-          render: { packetCopy(segment) })
-        count += 1
-      }
+    let outcome = UdpSegmentation.write(
+      path: path, sourcePort: sport, destinationPort: dport, payload: payload,
+      segmentSize: segmentSize, storage: udpSegmentationStore.packet
+    ) { segment in
+      _ = inputDatagramBytes(
+        segment, interface: interface, epoch: epoch, at: now, permit: permit, looped: false,
+        checksumValidated: false, endpointFilter: endpointFilter)
+      count += 1
     }
     switch outcome {
     case .written:
@@ -3402,6 +3454,56 @@ public final class NetPump {
     loopbackQueue.append(frame)
   }
 
+  /// Drain looped frames back through the wire input chain without first
+  /// rendering the fixed ring into hosted arrays (decision NET-186). Returns
+  /// the count reinjected. A contiguous frame is parsed where the ring holds
+  /// it. A frame wrapped
+  /// across the end of the byte ring has no single contiguous address range,
+  /// so only that frame is copied before the same packet-view input chain.
+  /// The oldest frame leaves the ring only after input has finished reading
+  /// it, so an answer published during input can never overwrite the frame
+  /// being parsed.
+  @discardableResult
+  public func drainLoopbackPacketViews(
+    interface: UInt32, epoch: UInt64, mtu: Int, at now: UInt64,
+    permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?),
+    initialForPath: ((TcpPath) -> (UInt32, UInt32?))? = nil, canPromote: () -> Bool,
+    canPromoteListener: ((UInt64) -> Bool)? = nil,
+    accept: (UInt64, UInt64) -> Void, datagramPermit: (UInt64, UInt32, PacketBytes) -> Bool,
+    publish: (NetEgress) -> Bool,
+    icmp6ErrorSource: (([UInt8], [UInt8]) -> [UInt8]?)? = nil,
+    inputFilter: (PacketBytes) -> Bool = { _ in true },
+    endpointFilter: ((EndpointDelivery, PacketBytes) -> Bool)? = nil
+  ) -> Int {
+    var count = 0
+    func reinject(_ wire: PacketBytes) {
+      if inputFilter(wire) {
+        _ = inputWire(
+          wire, interface: interface, epoch: epoch, mtu: mtu, at: now,
+          permit: permit, initial: initial, initialForPath: initialForPath,
+          canPromote: canPromote, canPromoteListener: canPromoteListener, accept: accept,
+          datagramPermit: datagramPermit, publish: publish, looped: true,
+          icmp6ErrorSource: icmp6ErrorSource, endpointFilter: endpointFilter)
+        count += 1
+      }
+    }
+    while let held = loopbackQueue.first() {
+      if held.second.isEmpty {
+        reinject(held.first)
+      } else if held.length <= loopbackInputStore.packet.count {
+        var writer = PacketWriter(loopbackInputStore.packet)
+        // The length check above is exactly the writer's capacity check.
+        guard held.write(to: &writer) else { preconditionFailure() }
+        reinject(writer.written)
+      }
+      // A split frame larger than the composition's explicit scratch cannot
+      // be a packet of the non-jumbogram profile this input chain implements
+      // at the default geometry; a smaller bound consumes it as malformed.
+      loopbackQueue.removeFirst()
+    }
+    return count
+  }
+
   /// Drain looped frames back through the wire input chain. Returns the
   /// count reinjected. Looped egress produced BY the reinjection (a
   /// loopback-hosted service answering) re-queues and is delivered on
@@ -3550,42 +3652,40 @@ public final class NetPump {
   /// result is deliberately unused: tap fullness is ordinary datagram loss
   /// and never changes the packet's protocol-demux disposition.
   private func inputRawEndpoints(
-    _ packet: [UInt8], interface: UInt32, epoch: UInt64, at now: UInt64,
-    permit: (UInt64, UInt32, [UInt8]) -> Bool,
-    endpointFilter: ((EndpointDelivery, [UInt8]) -> Bool)? = nil
+    _ packet: PacketBytes, interface: UInt32, epoch: UInt64, at now: UInt64,
+    permit: (UInt64, UInt32, PacketBytes) -> Bool,
+    endpointFilter: ((EndpointDelivery, PacketBytes) -> Bool)? = nil
   ) {
     guard rawChains.count != 0 else { return }
-    packet.withPacketBytes { wire in
-      guard let view = rawPacketView(wire), let payloadView = view.payload(in: wire) else { return }
-      forEachRawCandidate(
-        family: view.family, protocolNumber: view.transportProtocol,
-        interface: interface, epoch: epoch, destination: view.destination
-      ) { koid in
-        guard let mailbox = rawMailboxObjects.object(for: koid), !mailbox.closed,
-          mailbox.interface == interface, mailbox.epoch == epoch, mailbox.family == view.family
+    guard let view = rawPacketView(packet), let payloadView = view.payload(in: packet) else { return }
+    forEachRawCandidate(
+      family: view.family, protocolNumber: view.transportProtocol,
+      interface: interface, epoch: epoch, destination: view.destination
+    ) { koid in
+      guard let mailbox = rawMailboxObjects.object(for: koid), !mailbox.closed,
+        mailbox.interface == interface, mailbox.epoch == epoch, mailbox.family == view.family
+      else { return }
+      let protocolMatches: Bool
+      switch mailbox.kind {
+      case .raw:
+        protocolMatches = mailbox.protocolNumber == 0 || mailbox.protocolNumber == view.transportProtocol
+      case .icmp:
+        protocolMatches = view.transportProtocol == (view.family == .v4 ? 1 : 58)
+      }
+      guard protocolMatches else { return }
+      guard Self.wildcard(mailbox.local) || NetAddress(mailbox.local) == view.destination else { return }
+      guard permit(mailbox.process, interface, packet) else { return }
+      if let endpointFilter, !endpointFilter(.raw(koid), packet) { return }
+      if mailbox.kind == .icmp {
+        guard icmpChecksumValid(
+          payloadView, source: view.source, destination: view.destination)
         else { return }
-        let protocolMatches: Bool
-        switch mailbox.kind {
-        case .raw:
-          protocolMatches = mailbox.protocolNumber == 0 || mailbox.protocolNumber == view.transportProtocol
-        case .icmp:
-          protocolMatches = view.transportProtocol == (view.family == .v4 ? 1 : 58)
-        }
-        guard protocolMatches else { return }
-        guard Self.wildcard(mailbox.local) || NetAddress(mailbox.local) == view.destination else { return }
-        guard permit(mailbox.process, interface, packet) else { return }
-        if let endpointFilter, !endpointFilter(.raw(koid), packet) { return }
-        if mailbox.kind == .icmp {
-          guard icmpChecksumValid(
-            payloadView, source: view.source, destination: view.destination)
-          else { return }
-        }
-        if mailbox.enqueue(
-          payloadView, source: view.source,
-          sourcePort: mailbox.kind == .raw ? UInt16(view.transportProtocol) : 0, at: now)
-        {
-          signalObjects.insert(.raw(koid))
-        }
+      }
+      if mailbox.enqueue(
+        payloadView, source: view.source,
+        sourcePort: mailbox.kind == .raw ? UInt16(view.transportProtocol) : 0, at: now)
+      {
+        signalObjects.insert(.raw(koid))
       }
     }
   }
@@ -3595,6 +3695,10 @@ public final class NetPump {
   /// admission is `permit`; listener promotion needs the same entropy and
   /// accept plumbing as inputListening. Non-error ICMP (echo) and unknown
   /// protocols are undeliverable here — a ping service is separate policy.
+  ///
+  /// This array form is the hosted compatibility boundary. Its datagram and
+  /// endpoint-filter hooks keep receiving the array that reassembly produced
+  /// (or the array the caller supplied), while demux itself runs on views.
   @discardableResult
   public func inputWire(
     _ packet: [UInt8], interface: UInt32, epoch: UInt64, mtu: Int, at now: UInt64,
@@ -3611,12 +3715,30 @@ public final class NetPump {
     // not a packet outside the implemented profile.
     guard let version = packet.first.map({ $0 >> 4 }), version == 4 || version == 6
     else { return .malformed }
-    var packet = packet
+    func inputComplete(_ complete: [UInt8]) -> WireInput {
+      complete.withPacketBytes { wire in
+        inputWireBytes(
+          wire, interface: interface, epoch: epoch, mtu: mtu, at: now,
+          permit: permit, initial: initial, initialForPath: initialForPath,
+          canPromote: canPromote, canPromoteListener: canPromoteListener,
+          accept: accept,
+          datagramPermit: { process, interface, _ in
+            datagramPermit(process, interface, complete)
+          },
+          publish: publish, looped: looped, checksumValidated: checksumValidated,
+          icmp6ErrorSource: icmp6ErrorSource,
+          endpointFilter: endpointFilter.map { filter in
+            { delivery, _ in filter(delivery, complete) }
+          },
+          coalescedSegmentSize: coalescedSegmentSize,
+          renderPacket: { complete })
+      }
+    }
     switch reassembler.input(packet, at: now) {
     case .notFragment:
-      break
+      return inputComplete(packet)
     case .complete(let datagram):
-      packet = datagram
+      return inputComplete(datagram)
     case .fragment:
       return .fragmentBuffered
     case .full:
@@ -3627,6 +3749,79 @@ public final class NetPump {
       emitIpv6ParameterProblemIfNeeded(
         packet, at: now, icmp6ErrorSource: icmp6ErrorSource, publish: publish)
       return .unsupported
+    }
+  }
+
+  /// One raw IP packet view into the demux chain (decision NET-186).
+  /// Reassembly, transport decode, UDP/raw admission and endpoint filtering
+  /// all consume the wire packet or the reassembler's fixed output where it
+  /// lies. The TCP admission policy remains array-shaped and is rendered
+  /// lazily only when a connection or listener consults it.
+  @discardableResult
+  public func inputWire(
+    _ packet: PacketBytes, interface: UInt32, epoch: UInt64, mtu: Int, at now: UInt64,
+    permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?),
+    initialForPath: ((TcpPath) -> (UInt32, UInt32?))? = nil, canPromote: () -> Bool,
+    canPromoteListener: ((UInt64) -> Bool)? = nil,
+    accept: (UInt64, UInt64) -> Void, datagramPermit: (UInt64, UInt32, PacketBytes) -> Bool,
+    publish: (NetEgress) -> Bool, looped: Bool = false, checksumValidated: Bool = false,
+    icmp6ErrorSource: (([UInt8], [UInt8]) -> [UInt8]?)? = nil,
+    endpointFilter: ((EndpointDelivery, PacketBytes) -> Bool)? = nil,
+    coalescedSegmentSize: Int = 0
+  ) -> WireInput {
+    guard !packet.isEmpty, packet[0] >> 4 == 4 || packet[0] >> 4 == 6
+    else { return .malformed }
+    func inputComplete(_ complete: PacketBytes) -> WireInput {
+      inputWireBytes(
+        complete, interface: interface, epoch: epoch, mtu: mtu, at: now,
+        permit: permit, initial: initial, initialForPath: initialForPath,
+        canPromote: canPromote, canPromoteListener: canPromoteListener,
+        accept: accept, datagramPermit: datagramPermit,
+        publish: publish, looped: looped, checksumValidated: checksumValidated,
+        icmp6ErrorSource: icmp6ErrorSource, endpointFilter: endpointFilter,
+        coalescedSegmentSize: coalescedSegmentSize,
+        renderPacket: { packetCopy(complete) })
+    }
+    switch reassembler.input(packet, at: now) {
+    case .notFragment:
+      return inputComplete(packet)
+    case .complete(let datagram):
+      return inputComplete(datagram)
+    case .fragment:
+      return .fragmentBuffered
+    case .full:
+      return .reassemblyFull
+    case .invalid:
+      return .malformed
+    case .unsupported:
+      emitIpv6ParameterProblemIfNeeded(
+        packetCopy(packet), at: now, icmp6ErrorSource: icmp6ErrorSource, publish: publish)
+      return .unsupported
+    }
+  }
+
+  /// Transport demux of one complete, unfragmented packet view. Hooks that
+  /// take packet memory consume the synchronous view; `renderPacket` is the
+  /// compatibility escape for the older array-shaped pieces and runs at
+  /// most once, only when one of those pieces is reached.
+  private func inputWireBytes(
+    _ packet: PacketBytes, interface: UInt32, epoch: UInt64, mtu: Int, at now: UInt64,
+    permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?),
+    initialForPath: ((TcpPath) -> (UInt32, UInt32?))?, canPromote: () -> Bool,
+    canPromoteListener: ((UInt64) -> Bool)?,
+    accept: (UInt64, UInt64) -> Void, datagramPermit: (UInt64, UInt32, PacketBytes) -> Bool,
+    publish: (NetEgress) -> Bool, looped: Bool, checksumValidated: Bool,
+    icmp6ErrorSource: (([UInt8], [UInt8]) -> [UInt8]?)?,
+    endpointFilter: ((EndpointDelivery, PacketBytes) -> Bool)?,
+    coalescedSegmentSize: Int,
+    renderPacket: () -> [UInt8]
+  ) -> WireInput {
+    var renderedPacket: [UInt8]?
+    func packetArray() -> [UInt8] {
+      if let renderedPacket { return renderedPacket }
+      let copy = renderPacket()
+      renderedPacket = copy
+      return copy
     }
     guard packet.count >= 20 else { return .malformed }
     let v4 = packet[0] >> 4 == 4
@@ -3649,7 +3844,7 @@ public final class NetPump {
         return .undeliverable
       case .parameterProblem(let code, let pointer):
         emitIpv6ParameterProblemEvidence(
-          packet, code: code, pointer: pointer, at: now,
+          packetArray(), code: code, pointer: pointer, at: now,
           icmp6ErrorSource: icmp6ErrorSource, publish: publish)
         return .unsupported
       case .fragment, .invalid:
@@ -3671,93 +3866,92 @@ public final class NetPump {
       // they lie. The array segment the composition's admission policy
       // consumes is rendered once, lazily, only when a connection or a
       // listener actually consults that policy. Every use stays inside the
-      // array's byte-view lifetime.
-      return packet.withPacketBytes { wire -> WireInput in
-        guard let parsed = parseTcpSegment(wire, checksumValidated: checksumValidated)
-        else { return .malformed }
-        let trainSegments =
-          coalescedSegmentSize > 0
-          ? tcpTrainSegments(
-            payloadBytes: parsed.payload.count, segmentSize: coalescedSegmentSize)
-          : 1
-        // Invariant: `parsed` was decoded from `wire`, so its ranges lie
-        // inside the packet and the arrival cannot refuse them.
-        guard let arrival = TcpArrival(parsed, of: wire, coalescedSegments: trainSegments)
-        else { return .malformed }
-        // Demux keys on the parser's inline addresses directly: wire input
-        // always satisfies the tuple form, so no rendering or validation
-        // failure path belongs here.
-        let segmentFlow = TcpFlow(
-          local: parsed.destination, remote: parsed.source,
-          localPort: parsed.destinationPort, remotePort: parsed.sourcePort)
-        var rendered: TcpSegment?
-        func policySegment() -> TcpSegment {
-          if let rendered { return rendered }
-          var copy = TcpSegment(parsed, of: packet)
-          // The rendered form is exactly the segment the old decode handed
-          // the policy, coalesced train cardinality included.
-          copy.coalescedSegments = trainSegments
-          rendered = copy
-          return copy
-        }
-        if let endpointFilter,
-          let id = table.find(segmentFlow),
-          !endpointFilter(.connection(id, session: connectionTables.subflows[id]?.session), packet)
-        {
-          // Dropped on delivery: the connection never sees the segment, so
-          // the peer's retransmission is what recovers it.
-          return .endpointFiltered
-        }
-        if inputArrival(
-          arrival, flow: segmentFlow, at: now, admit: { (_: TcpArrival) in
-            permit(policySegment())
-          })
-        {
-          // Owed ACKs — the handshake-completing one above all — are offered
-          // in this same pass. Immediate obligations have no timer of their
-          // own, while a delayed obligation either emits now (second segment)
-          // or this pump's rearm publishes its exact deadline. pump() is a
-          // cheap no-op when nothing is presently owed.
-          if let id = table.find(segmentFlow) {
-            pump(id, at: now, publish: publish)
-          }
-          return .connection
-        }
-        guard
-          let path = TcpPath(
-            local: parsed.destination, remote: parsed.source,
-            localPort: parsed.destinationPort, remotePort: parsed.sourcePort, mtu: mtu)
-        else { return .undeliverable }
-        let listening = inputListeningArrival(
-          arrival, policySegment: policySegment, path: path, interface: UInt64(interface),
-          epoch: epoch, at: now,
-          permit: permit, initial: initial, initialForPath: initialForPath,
-          canPromote: canPromote, canPromoteListener: canPromoteListener, accept: accept,
-          publish: publish,
-          listenerFilter: endpointFilter.map { filter in { filter(.listener($0), packet) } })
-        if listening { return .listener }
-        // No connection, no listener: RFC 793 §3.4 reset, paced like all
-        // egress. writeTcpReset itself declines resets in response to
-        // resets. The reply is encoded once, directly into the array the
-        // hosted publication boundary owns — the reset never consults the
-        // admission policy, so this path renders nothing.
-        var reply = [UInt8](repeating: 0, count: tcpResetLength(parsed.family))
-        let owed = reply.withUnsafeMutableBytes { raw in
-          var writer = PacketWriter(raw)
-          return writeTcpReset(
-            TcpResetCause(parsed), hops: 64, checksumOffload: tcpChecksumOffload, to: &writer)
-        }
-        if owed {
-          let flow = flowKey(
-            source: parsed.destination, destination: parsed.source,
-            sourcePort: parsed.destinationPort, destinationPort: parsed.sourcePort,
-            transportProtocol: 6)
-          let notBefore = scheduleFlowPacer(flow, bytes: UInt32(reply.count), now: now)
-          _ = publish(
-            NetEgress(connection: 0, bytes: reply, notBefore: notBefore, flow: flow, background: false))
-        }
-        return .undeliverable
+      // packet view's synchronous lifetime.
+      let wire = packet
+      guard let parsed = parseTcpSegment(wire, checksumValidated: checksumValidated)
+      else { return .malformed }
+      let trainSegments =
+        coalescedSegmentSize > 0
+        ? tcpTrainSegments(
+          payloadBytes: parsed.payload.count, segmentSize: coalescedSegmentSize)
+        : 1
+      // Invariant: `parsed` was decoded from `wire`, so its ranges lie
+      // inside the packet and the arrival cannot refuse them.
+      guard let arrival = TcpArrival(parsed, of: wire, coalescedSegments: trainSegments)
+      else { return .malformed }
+      // Demux keys on the parser's inline addresses directly: wire input
+      // always satisfies the tuple form, so no rendering or validation
+      // failure path belongs here.
+      let segmentFlow = TcpFlow(
+        local: parsed.destination, remote: parsed.source,
+        localPort: parsed.destinationPort, remotePort: parsed.sourcePort)
+      var rendered: TcpSegment?
+      func policySegment() -> TcpSegment {
+        if let rendered { return rendered }
+        var copy = TcpSegment(parsed, of: packetArray())
+        // The rendered form is exactly the segment the old decode handed
+        // the policy, coalesced train cardinality included.
+        copy.coalescedSegments = trainSegments
+        rendered = copy
+        return copy
       }
+      if let endpointFilter,
+        let id = table.find(segmentFlow),
+        !endpointFilter(.connection(id, session: connectionTables.subflows[id]?.session), packet)
+      {
+        // Dropped on delivery: the connection never sees the segment, so
+        // the peer's retransmission is what recovers it.
+        return .endpointFiltered
+      }
+      if inputArrival(
+        arrival, flow: segmentFlow, at: now, admit: { (_: TcpArrival) in
+          permit(policySegment())
+        })
+      {
+        // Owed ACKs — the handshake-completing one above all — are offered
+        // in this same pass. Immediate obligations have no timer of their
+        // own, while a delayed obligation either emits now (second segment)
+        // or this pump's rearm publishes its exact deadline. pump() is a
+        // cheap no-op when nothing is presently owed.
+        if let id = table.find(segmentFlow) {
+          pump(id, at: now, publish: publish)
+        }
+        return .connection
+      }
+      guard
+        let path = TcpPath(
+          local: parsed.destination, remote: parsed.source,
+          localPort: parsed.destinationPort, remotePort: parsed.sourcePort, mtu: mtu)
+      else { return .undeliverable }
+      let listening = inputListeningArrival(
+        arrival, policySegment: policySegment, path: path, interface: UInt64(interface),
+        epoch: epoch, at: now,
+        permit: permit, initial: initial, initialForPath: initialForPath,
+        canPromote: canPromote, canPromoteListener: canPromoteListener, accept: accept,
+        publish: publish,
+        listenerFilter: endpointFilter.map { filter in { filter(.listener($0), packet) } })
+      if listening { return .listener }
+      // No connection, no listener: RFC 793 §3.4 reset, paced like all
+      // egress. writeTcpReset itself declines resets in response to
+      // resets. The reply is encoded once, directly into the array the
+      // hosted publication boundary owns — the reset never consults the
+      // admission policy, so this path renders nothing.
+      var reply = [UInt8](repeating: 0, count: tcpResetLength(parsed.family))
+      let owed = reply.withUnsafeMutableBytes { raw in
+        var writer = PacketWriter(raw)
+        return writeTcpReset(
+          TcpResetCause(parsed), hops: 64, checksumOffload: tcpChecksumOffload, to: &writer)
+      }
+      if owed {
+        let flow = flowKey(
+          source: parsed.destination, destination: parsed.source,
+          sourcePort: parsed.destinationPort, destinationPort: parsed.sourcePort,
+          transportProtocol: 6)
+        let notBefore = scheduleFlowPacer(flow, bytes: UInt32(reply.count), now: now)
+        _ = publish(
+          NetEgress(connection: 0, bytes: reply, notBefore: notBefore, flow: flow, background: false))
+      }
+      return .undeliverable
     case 17:
       // The wire codec validates the UDP checksum in software unless the
       // driver’s receive offload already proved it — checksumValidated
@@ -3769,20 +3963,20 @@ public final class NetPump {
       // limited, when the UDP header itself decodes. Anything malformed
       // drops silently as the wire requires.
       if admission == .ignored, let error = udpPortUnreachable(
-        packet, ipHeader: ipHeader, v6: !v4, at: now,
+        packetArray(), ipHeader: ipHeader, v6: !v4, at: now,
         icmp6ErrorSource: icmp6ErrorSource, publish: publish)
       {
         return error
       }
       return .datagram(admission)
     case 2:
-      inputGroupProtocol(packet, interface: UInt64(interface), at: now, random: { self.membershipDelay($0) }, publish: publish)
+      inputGroupProtocol(packetArray(), interface: UInt64(interface), at: now, random: { self.membershipDelay($0) }, publish: publish)
       return .undeliverable
     case 1, 58:
       guard packet.count > ipHeader else { return .malformed }
       let v6 = proto == 58
       if v6, packet.count > ipHeader, [130, 131, 132].contains(packet[ipHeader]) {
-        inputGroupProtocol(packet, interface: UInt64(interface), at: now, random: { self.membershipDelay($0) }, publish: publish)
+        inputGroupProtocol(packetArray(), interface: UInt64(interface), at: now, random: { self.membershipDelay($0) }, publish: publish)
         return .undeliverable
       }
       let width = v6 ? 16 : 4
@@ -3792,41 +3986,40 @@ public final class NetPump {
       // Decode the ICMP message in place. The old array forms copied the
       // message once for echo recognition and again for error recognition;
       // the fixed parser validates both interpretations over the same view.
-      // Every use stays inside the array's byte-view lifetime.
-      return packet.withPacketBytes { wire -> WireInput in
-        guard let sourceAddress = NetAddress(wire, at: a0, family: family),
-          let destinationAddress = NetAddress(wire, at: a0 + width, family: family),
-          let message = wire.suffix(from: ipHeader)
-        else { return .malformed }
-        let echo = parseIcmpEcho(message, source: sourceAddress, destination: destinationAddress)
-        // Echo requests are answered one-for-one, paced — never to a
-        // multicast or broadcast destination (RFC 1122 §3.2.2.6 smurf rule),
-        // which here means: only when the enclosing packet was not a reply
-        // and the reply can be built. Everything else falls to error demux.
-        if let echo, !echo.request {
-          // Echo replies terminate at the ping client registry — they carry
-          // no error semantics and must not fall through to the error parser.
-          _ = inputEchoReply(identifier: echo.identifier, sequence: echo.sequence, at: now)
-          return .undeliverable
-        }
-        if let echo, echo.request, echoAnswers,
-          let echoBody = message.slice(echo.body.offset, echo.body.count),
-          let reply = echoReply(
-            wire, echo: echo, body: echoBody, v6: v6)
-        {
-          let flow = flowKey(
-            source: destinationAddress, destination: sourceAddress,
-            sourcePort: 0, destinationPort: 0, transportProtocol: proto)
-          let notBefore = scheduleFlowPacer(flow, bytes: UInt32(reply.count), now: now)
-          _ = publish(
-            NetEgress(connection: 0, bytes: reply, notBefore: notBefore, flow: flow, background: false))
-          return .undeliverable
-        }
-        guard let error = parseIcmpError(
-          message, source: sourceAddress, destination: destinationAddress)
-        else { return .malformed }
-        return .icmpError(inputIcmpError(error, at: now))
+      // Every use stays inside the packet view's synchronous lifetime.
+      let wire = packet
+      guard let sourceAddress = NetAddress(wire, at: a0, family: family),
+        let destinationAddress = NetAddress(wire, at: a0 + width, family: family),
+        let message = wire.suffix(from: ipHeader)
+      else { return .malformed }
+      let echo = parseIcmpEcho(message, source: sourceAddress, destination: destinationAddress)
+      // Echo requests are answered one-for-one, paced — never to a
+      // multicast or broadcast destination (RFC 1122 §3.2.2.6 smurf rule),
+      // which here means: only when the enclosing packet was not a reply
+      // and the reply can be built. Everything else falls to error demux.
+      if let echo, !echo.request {
+        // Echo replies terminate at the ping client registry — they carry
+        // no error semantics and must not fall through to the error parser.
+        _ = inputEchoReply(identifier: echo.identifier, sequence: echo.sequence, at: now)
+        return .undeliverable
       }
+      if let echo, echo.request, echoAnswers,
+        let echoBody = message.slice(echo.body.offset, echo.body.count),
+        let reply = echoReply(
+          wire, echo: echo, body: echoBody, v6: v6)
+      {
+        let flow = flowKey(
+          source: destinationAddress, destination: sourceAddress,
+          sourcePort: 0, destinationPort: 0, transportProtocol: proto)
+        let notBefore = scheduleFlowPacer(flow, bytes: UInt32(reply.count), now: now)
+        _ = publish(
+          NetEgress(connection: 0, bytes: reply, notBefore: notBefore, flow: flow, background: false))
+        return .undeliverable
+      }
+      guard let error = parseIcmpError(
+        message, source: sourceAddress, destination: destinationAddress)
+      else { return .malformed }
+      return .icmpError(inputIcmpError(error, at: now))
     default:
       return .undeliverable
     }
