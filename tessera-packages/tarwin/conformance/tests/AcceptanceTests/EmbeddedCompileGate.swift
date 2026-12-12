@@ -181,6 +181,12 @@ import Testing
   #expect(probesNative.contains("private let overheadRepetitions: UInt64 = 7"))
   #expect(probesNative.contains(#"figures.note("rounds", overheadRounds)"#))
   #expect(probesNative.contains(#"figures.note("repetitions", overheadRepetitions)"#))
+  // The verified-cost figure is not decoration: the physical controller
+  // cross-checks it as one consistent value across the ten-trial series
+  // because one collection measures one signed probe image. A guest that
+  // drops or renames the row must fail wiring here rather than produce
+  // performance evidence the controller cannot machine-check.
+  #expect(probesNative.contains(#"figures.note("verified-worst-case-instructions", result.cost)"#))
   #expect(probesNative.contains("while repetition < overheadRepetitions"))
   #expect(probesNative.contains("point.pointee.observe(\n          cpu: 0,"))
   #expect(probesNative.contains(#"figures.note("unarmed-total-nanoseconds", result.unarmedBest)"#))

@@ -20,7 +20,11 @@ import TarwinTaskCore
 /// Crash-reporter registration and the Debug exception-lane controls are
 /// routed beside them because both are process-lifecycle diagnostic state;
 /// neither is itself one of the exception-decision lanes owned by execution
-/// routing.
+/// routing. `Object.info` is routed beside them because its process, thread
+/// and job topics are lifecycle-owned state: the provider canonicalizes the
+/// scalar wire shape before object authority, while handle lookup, Inspect
+/// rights, object lifetime, topic production and foreign topics remain with
+/// the object context it forwards to.
 /// Keeping them as separate generic inputs preserves those boundaries instead
 /// of falsely requiring one context type to implement all three. No context
 /// shares mutable wire state through this wrapper.
@@ -28,7 +32,8 @@ public struct LifecycleCalls<
   TaskContext: CurrentProcessContext & ExitingProcessContext & ProcessControlContext
     & ProcessCreationContext & JobControlContext & CurrentThreadContext
     & ThreadExitContext & CrashReporterContext & ThreadCreationContext & ThreadManagementContext
-    & ThreadControlContext & ThreadSpawnContext & DebugCallContext & ExceptionControlContext,
+    & ThreadControlContext & ThreadSpawnContext & DebugCallContext & ExceptionControlContext
+    & ObjectPropertyContext,
   ObjectContext: ThreadObjectContext,
   LaunchContext: ProcessLaunchContext
 >: CallProvider {
@@ -48,6 +53,7 @@ public struct LifecycleCalls<
   private var threadSpawn: LifecycleThreadSpawnCalls<TaskContext>
   private var debug: LifecycleDebugCalls<TaskContext>
   private var exceptionControl: LifecycleExceptionControlCalls<TaskContext>
+  private var objectInformation: LifecycleObjectInformationCalls<TaskContext>
 
   /// Compose the lifecycle surface. `processDefaultStackSize` is the
   /// system-information owner's nonzero default thread-stack size; zero means
@@ -85,6 +91,7 @@ public struct LifecycleCalls<
       context: task, isa: threadSpawnISA, defaultStackSize: processDefaultStackSize)
     debug = LifecycleDebugCalls(context: task)
     exceptionControl = LifecycleExceptionControlCalls(context: task)
+    objectInformation = LifecycleObjectInformationCalls(context: task)
   }
 
   private func owner(of number: UInt64) -> UInt8 {
@@ -106,6 +113,7 @@ public struct LifecycleCalls<
     if crashReporter.argumentCount(for: number) != nil { found = 14; count += 1 }
     if debug.argumentCount(for: number) != nil { found = 15; count += 1 }
     if exceptionControl.argumentCount(for: number) != nil { found = 16; count += 1 }
+    if objectInformation.argumentCount(for: number) != nil { found = 17; count += 1 }
     return count == 1 ? found : 0
   }
 
@@ -127,6 +135,7 @@ public struct LifecycleCalls<
     case 14: return crashReporter.argumentCount(for: number)
     case 15: return debug.argumentCount(for: number)
     case 16: return exceptionControl.argumentCount(for: number)
+    case 17: return objectInformation.argumentCount(for: number)
     default: return nil
     }
   }
@@ -161,6 +170,7 @@ public struct LifecycleCalls<
     case 14: return unsafe crashReporter.copyUserWords(number: number, from: address, into: destination)
     case 15: return unsafe debug.copyUserWords(number: number, from: address, into: destination)
     case 16: return unsafe exceptionControl.copyUserWords(number: number, from: address, into: destination)
+    case 17: return unsafe objectInformation.copyUserWords(number: number, from: address, into: destination)
     default: return false
     }
   }
@@ -185,6 +195,7 @@ public struct LifecycleCalls<
     case 14: return unsafe crashReporter.invoke(number: number, words: words)
     case 15: return unsafe debug.invoke(number: number, words: words)
     case 16: return unsafe exceptionControl.invoke(number: number, words: words)
+    case 17: return unsafe objectInformation.invoke(number: number, words: words)
     default: return CallResult(status: syscallStatus(10, 1))
     }
   }

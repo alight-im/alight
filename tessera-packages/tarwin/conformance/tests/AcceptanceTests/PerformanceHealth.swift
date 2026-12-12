@@ -218,6 +218,69 @@ private func writeSeries(
   #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
 }
 
+@Test func trivialProbeEvidenceRequiresTheExactExperimentShape() throws {
+  let (root, ref, budget, collection) = try performanceFixture(key: "probe.trivial-ns")
+  defer { try? FileManager.default.removeItem(at: root) }
+  func writeValidSeries() throws {
+    for trial in 1...10 {
+      try writePerformanceCapture(
+        root: root, ref: ref, budget: budget, system: "tarwin", trial: trial, value: 40,
+        collection: collection, samples: probeTrivialOverheadMinimumSamples,
+        measurementCores: probeTrivialOverheadMeasurementCores)
+    }
+  }
+  try writeValidSeries()
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
+
+  // Seven repetitions are the experiment, not a floor. A row claiming more
+  // samples than the sealed shape contains is summarizing a different
+  // statistic even when every raw figure row is individually consistent.
+  try writePerformanceCapture(
+    root: root, ref: ref, budget: budget, system: "tarwin", trial: 4, value: 40,
+    collection: collection, samples: probeTrivialOverheadMinimumSamples + 1,
+    measurementCores: probeTrivialOverheadMeasurementCores)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+
+  // An eighth repetition row in the raw capture is the same shape violation
+  // observed from the target side: a fourteen-repetition or open-ended
+  // experiment is not the sealed seven-repetition statistic, so the extra
+  // rows are method failure rather than additional evidence.
+  try writePerformanceCapture(
+    root: root, ref: ref, budget: budget, system: "tarwin", trial: 4, value: 40,
+    collection: collection, samples: probeTrivialOverheadMinimumSamples,
+    measurementCores: probeTrivialOverheadMeasurementCores)
+  let log = root.appendingPathComponent("board/probe.trivial-ns/tarwin-4.log")
+  var captureText = try String(contentsOf: log, encoding: .utf8)
+  captureText += "\nunarmed-repetition-8-total-nanoseconds 4096000\n"
+  try Data(captureText.utf8).write(to: log)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+
+  try writePerformanceCapture(
+    root: root, ref: ref, budget: budget, system: "tarwin", trial: 4, value: 40,
+    collection: collection, samples: probeTrivialOverheadMinimumSamples,
+    measurementCores: probeTrivialOverheadMeasurementCores)
+  captureText = try String(contentsOf: log, encoding: .utf8)
+  captureText += "\narmed-repetition-0-total-nanoseconds 4096000\n"
+  try Data(captureText.utf8).write(to: log)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+
+  // The verified worst-case cost is the target's own evidence of which
+  // signed probe image was measured. One collection measures one image, so
+  // a trial reporting a different verified cost contradicts the series even
+  // when every row is internally consistent and the measurement meets the
+  // ceiling.
+  try writeValidSeries()
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .passed)
+  captureText = try String(contentsOf: log, encoding: .utf8)
+  try Data(
+    captureText.replacingOccurrences(
+      of: "verified-worst-case-instructions 12",
+      with: "verified-worst-case-instructions 13"
+    ).utf8
+  ).write(to: log)
+  #expect(budgetVerdict(root.path, ref, budget, collection: collection) == .missed)
+}
+
 @Test func compilerBoundPerformanceEvidenceRequiresOneToolchainAcrossSystems() throws {
   let (root, ref, budget, collection) = try performanceFixture(key: "spec2017.rate")
   defer { try? FileManager.default.removeItem(at: root) }
@@ -581,6 +644,8 @@ private func writeSeries(
     probe.contains(
       "exact-measurement-cores-" + String(probeTrivialOverheadMeasurementCores)))
   #expect(probe.contains(probeTrivialRawRepetitionTotalsRequired))
+  #expect(probe.contains(probeTrivialExactSampleShapeRequired))
+  #expect(probe.contains(probeTrivialVerifiedCostConsistent))
   let spec = try #require(rows.first { $0.contains("spec2017.rate") })
   #expect(spec.contains("compiler-bound"))
   #expect(spec.contains("spec-cpu-2017"))

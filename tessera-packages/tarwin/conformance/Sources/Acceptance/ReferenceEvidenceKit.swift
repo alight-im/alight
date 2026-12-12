@@ -871,7 +871,8 @@ public enum ReferenceEvidenceKit {
     let text = rows.joined(separator: "\n") + "\n"
     guard let roundTrip = probeTrivialRawEvidence(rawText: text),
       roundTrip.overheadNanoseconds == overhead,
-      roundTrip.overheadDifferenceNanoseconds == difference
+      roundTrip.overheadDifferenceNanoseconds == difference,
+      roundTrip.verifiedWorstCaseInstructions == input.verifiedWorstCaseInstructions
     else { return nil }
     return ProbeTrivialRawArtifact(text: text, overheadMeasurement: measurement)
   }

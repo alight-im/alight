@@ -716,6 +716,7 @@ private func kitMethodInputs(battery: Bool = false) -> [PerformanceMethodInput] 
   #expect(
     probeTrivialRawEvidence(rawText: artifact.text)?.overheadDifferenceNanoseconds
       == 40 * probeTrivialOverheadRounds)
+  #expect(probeTrivialRawEvidence(rawText: artifact.text)?.verifiedWorstCaseInstructions == 12)
   #expect(artifact.text.contains("unarmed-repetition-7-total-nanoseconds"))
   #expect(artifact.text.contains("armed-repetition-7-total-nanoseconds"))
 

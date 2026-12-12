@@ -42,6 +42,14 @@ struct PerformanceHealth: Equatable {
   /// The best-round nanosecond difference whose exact quotient by 4,096 is
   /// cross-bound to the scored measurement row.
   let probeOverheadDifferenceNanoseconds: UInt64?
+  /// The verified worst-case instruction cost the raw target evidence
+  /// attributes to the signed probe image. One collection measures one probe
+  /// on one machine under one build, so this figure is a series-consistency
+  /// fact rather than a per-trial measurement: a trial naming a different
+  /// verified cost either switched the probe image mid-series or transcribed
+  /// the figures, and either way the ten rows no longer describe one
+  /// experiment.
+  let probeVerifiedWorstCaseInstructions: UInt64?
 
   /// Whether the capture satisfies the method rules that one row can prove
   /// by itself. Cross-row consistency is checked over the complete series.
@@ -55,11 +63,19 @@ struct PerformanceHealth: Equatable {
       ? measurementCores <= performanceOneFlowLineRateMaximumCores && networkFlows == 1
         && networkLinkBitsPerSecond == performance100GbELineRateBitsPerSecond
       : networkFlows == nil && networkLinkBitsPerSecond == nil
+    // The probe statistic is exactly seven interleaved repetitions, so its
+    // sample population is exactly seven rather than merely at least seven:
+    // a row claiming more samples than the sealed experiment shape contains
+    // is claiming a different statistic, exactly as a mean would.
+    let samplesValid =
+      key == "probe.trivial-ns"
+      ? samples == probeTrivialOverheadMinimumSamples
+      : samples >= performanceMinimumSamples(key)
     return machineProcessors >= 1 && machineProcessors <= referenceMaximumLogicalCPUs
       && measurementCores >= 1 && measurementCores <= machineProcessors
       && (performanceExactMeasurementCores(key).map({ measurementCores == $0 }) ?? true)
       && networkValid
-      && samples >= performanceMinimumSamples(key) && independent && isolated && rawComplete
+      && samplesValid && independent && isolated && rawComplete
       && statistic == performanceStatistic(key) && compilerPairConsistent
       && (!performanceCompilerBound(key) || compilerBound)
       && (requiredWorkload == nil || workload == requiredWorkload)
@@ -102,6 +118,15 @@ let probeTrivialOverheadRounds: UInt64 = 4096
 /// Definitions vocabulary binding the probe budget to machine-checkable raw
 /// repetition totals rather than an adapter's unsupported sample-count claim.
 let probeTrivialRawRepetitionTotalsRequired = "probe-raw-repetition-totals-required"
+/// Definitions vocabulary binding the probe budget's sample population to
+/// exactly the seven repetitions of the sealed experiment shape. The raw
+/// figure rows carry the same shape: repetition rows outside one through
+/// seven are a different experiment rather than additional evidence.
+let probeTrivialExactSampleShapeRequired = "probe-exact-sample-shape-required"
+/// Definitions vocabulary binding the verified worst-case instruction figure
+/// to one consistent value across the series, because one collection
+/// measures one signed probe image.
+let probeTrivialVerifiedCostConsistent = "probe-verified-cost-series-consistent"
 /// Hook-hit overhead is a per-CPU measurement: normalizing or averaging it
 /// over a wider processor population measures a different experiment.
 let probeTrivialOverheadMeasurementCores: UInt64 = 1
@@ -144,9 +169,12 @@ let performanceOneFlowLineRateMaximumCores: UInt64 = 4
 /// what it claims to be. A 99th percentile cannot be measured from fewer
 /// than one hundred independent observations, nor a 99.9th percentile from
 /// fewer than one thousand. The probe statistic names its hit-round shape
-/// exactly, so its minimum is the seven repetition observations that shape
-/// contains. Reporting fewer anyway is a method failure even when
-/// its number meets the budget.
+/// exactly, so its population is exactly the seven repetition observations
+/// that shape contains rather than a minimum an adapter may exceed: health
+/// evaluation binds that budget's sample count to equality in
+/// `PerformanceHealth.healthy`. Reporting fewer anyway, or claiming a larger
+/// population the sealed experiment does not contain, is a method failure
+/// even when its number meets the budget.
 func performanceMinimumSamples(_ key: String) -> UInt64 {
   switch performanceStatistic(key) {
   case "p99-under-load": return 100
@@ -209,7 +237,10 @@ func performanceEvidenceRow(_ budget: Budget) -> String {
     fields += ["exact-measurement-cores-" + String(exactCores)]
   }
   if budget.name == "probe.trivial-ns" {
-    fields += [probeTrivialRawRepetitionTotalsRequired]
+    fields += [
+      probeTrivialRawRepetitionTotalsRequired, probeTrivialExactSampleShapeRequired,
+      probeTrivialVerifiedCostConsistent,
+    ]
   }
   return fields.joined(separator: "\t")
 }
@@ -232,10 +263,13 @@ private func performanceDecimal(_ text: String) -> UInt64? {
 /// workload output. The integer overhead row is validated as the floor
 /// diagnostic the target emits, while the untruncated best-round difference
 /// is kept separately for exact cross-binding with the positional decimal
-/// measurement row.
+/// measurement row. The verified worst-case instruction figure is retained
+/// because it is the target's own evidence of which signed probe image was
+/// measured, and one series measures one image.
 struct ProbeTrivialRawEvidence {
   let overheadNanoseconds: UInt64
   let overheadDifferenceNanoseconds: UInt64
+  let verifiedWorstCaseInstructions: UInt64
 }
 
 /// Decodes and validates the raw figure rows of the sealed trivial-probe
@@ -261,7 +295,20 @@ func probeTrivialRawEvidence(rawText: String) -> ProbeTrivialRawEvidence? {
   for line in rawText.components(separatedBy: "\n") {
     guard let space = line.firstIndex(of: " ") else { continue }
     let name = String(line[..<space])
-    guard relevant.contains(name) else { continue }
+    if !relevant.contains(name) {
+      // A repetition-indexed row is part of the experiment's figure family
+      // whether or not its index is one of the sealed seven. Emitting an
+      // eighth repetition, a zeroth repetition or a malformed index means
+      // the target ran a different repetition shape; that is not the sealed
+      // statistic, so the capture is method failure rather than extra
+      // evidence the controller may ignore.
+      for prefix in ["unarmed-repetition-", "armed-repetition-"] {
+        if name.hasPrefix(prefix) && name.hasSuffix("-total-nanoseconds") {
+          return nil
+        }
+      }
+      continue
+    }
     let valueText = String(line[line.index(after: space)...])
     guard valueText.firstIndex(of: " ") == nil,
       let value = performanceDecimal(valueText)
@@ -300,7 +347,8 @@ func probeTrivialRawEvidence(rawText: String) -> ProbeTrivialRawEvidence? {
   let difference = armedBest > unarmedBest ? armedBest - unarmedBest : 0
   guard overhead == difference / probeTrivialOverheadRounds else { return nil }
   return ProbeTrivialRawEvidence(
-    overheadNanoseconds: overhead, overheadDifferenceNanoseconds: difference)
+    overheadNanoseconds: overhead, overheadDifferenceNanoseconds: difference,
+    verifiedWorstCaseInstructions: verifiedCost)
 }
 
 private func lowerHexDigest(_ text: String) -> Bool {
@@ -332,7 +380,8 @@ func performanceHealth(
     text: capture.prefix, ref: ref, key: key, system: system, trial: trial, unit: unit,
     collection: collection,
     probeRawEvidenceComplete: key != "probe.trivial-ns" || probeEvidence != nil,
-    probeOverheadDifferenceNanoseconds: probeEvidence?.overheadDifferenceNanoseconds)
+    probeOverheadDifferenceNanoseconds: probeEvidence?.overheadDifferenceNanoseconds,
+    probeVerifiedWorstCaseInstructions: probeEvidence?.verifiedWorstCaseInstructions)
 }
 
 /// Parses exactly one canonical performance-health prefix after raw workload
@@ -342,7 +391,8 @@ func performanceHealth(
 func performanceHealth(
   text: String, ref: Reference, key: String, system: String, trial: Int,
   unit: String, collection: UUID,
-  probeRawEvidenceComplete: Bool = true, probeOverheadDifferenceNanoseconds: UInt64? = nil
+  probeRawEvidenceComplete: Bool = true, probeOverheadDifferenceNanoseconds: UInt64? = nil,
+  probeVerifiedWorstCaseInstructions: UInt64? = nil
 ) -> PerformanceHealth? {
   var lines = text.components(separatedBy: .newlines).makeIterator()
   guard lines.next() == "tarwin-performance-health\tv4\t26.11.1" else { return nil }
@@ -429,7 +479,8 @@ func performanceHealth(
     isolated: interference == "isolated",
     rawComplete: raw == "complete",
     probeRawEvidenceComplete: probeRawEvidenceComplete,
-    probeOverheadDifferenceNanoseconds: probeOverheadDifferenceNanoseconds)
+    probeOverheadDifferenceNanoseconds: probeOverheadDifferenceNanoseconds,
+    probeVerifiedWorstCaseInstructions: probeVerifiedWorstCaseInstructions)
 }
 
 /// A budget comparison is meaningful only when every system and trial used
@@ -439,11 +490,18 @@ func performanceHealth(
 /// can reject a series whose operator changed those inputs mid-run.
 func performanceSeriesConsistent(_ healths: [PerformanceHealth]) -> Bool {
   guard let first = healths.first else { return false }
+  // The verified probe cost is nil for every budget outside the trivial
+  // probe, so the equality is vacuous there. For the probe series it is the
+  // target-emitted identity of the measured image: unlike the adapter-claimed
+  // workload and configuration fields, a divergence here is machine evidence
+  // contradicting itself, and no laboratory explanation can reconcile it
+  // with one unchanged experiment.
   return healths.allSatisfy {
     $0.measurementCores == first.measurementCores && $0.workload == first.workload
       && $0.workloadVersion == first.workloadVersion
       && $0.configuration == first.configuration && $0.compiler == first.compiler
       && $0.compilerOptions == first.compilerOptions
+      && $0.probeVerifiedWorstCaseInstructions == first.probeVerifiedWorstCaseInstructions
   }
 }
 

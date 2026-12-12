@@ -20,11 +20,15 @@ import TarwinTaskCore
 /// scalar input shape of the service calls before provider authority, proves
 /// that every call number it routes has exactly one provider, and hands the
 /// dispatcher's checked words to that provider unchanged.
+/// `Object.info` is part of the wrapped lifecycle surface: its process,
+/// thread and job topics are lifecycle-owned state, so the same composition
+/// constraint carries the object-information provider beside the launch half.
 public struct LifecycleLaunchCalls<
   TaskContext: CurrentProcessContext & ExitingProcessContext & ProcessControlContext
     & ProcessCreationContext & JobControlContext & CurrentThreadContext
     & ThreadExitContext & CrashReporterContext & ThreadCreationContext & ThreadManagementContext
-    & ThreadControlContext & ThreadSpawnContext & DebugCallContext & ExceptionControlContext,
+    & ThreadControlContext & ThreadSpawnContext & DebugCallContext & ExceptionControlContext
+    & ObjectPropertyContext,
   ObjectContext: ThreadObjectContext,
   M: LaunchCallMachine
 >: CallProvider {

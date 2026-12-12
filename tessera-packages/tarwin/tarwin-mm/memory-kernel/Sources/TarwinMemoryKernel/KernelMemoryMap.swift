@@ -13,8 +13,10 @@ extension KernelMemorySpace {
   /// and 13.9), executed by the call layer's own map operation over the
   /// live space: write and execute never combine, the range is whole pages
   /// inside the object, the object allows the protection, the address is
-  /// exactly `address` when one is given and otherwise drawn with the
-  /// entropy rules of a hintless Memory map, ownership of the object range
+  /// exactly `address` when one is given, dynamic placement treats a nonzero
+  /// `hint` as the lowest byte the mapping accepts exactly as `Memory.map`
+  /// does (decision MM-263), and a zero hint uses the entropy rules of a
+  /// hintless Memory map. Ownership of the object range
   /// is announced before the mapping is placed and rolled back exactly when
   /// the placement fails, and a successful map moves the object into the
   /// internal ownership record, so a later unmap — the composition's own or
@@ -61,7 +63,7 @@ extension KernelMemorySpace {
     protection: UInt64, rights: UInt64,
     guardBelow: UInt64 = 0, guardAbove: UInt64 = 0,
     hugePages: Bool = false, noCommit: Bool = false,
-    at address: UInt64? = nil, in map: UInt64, machine: M
+    hint: UInt64 = 0, at address: UInt64? = nil, in map: UInt64, machine: M
   ) -> UInt64?? {
     return unsafe space.pointee.serialized {
       guard let slot = unsafe space.pointee.slot(ofAddressSpace: map) else { return nil }
@@ -70,7 +72,7 @@ extension KernelMemorySpace {
       return calls.mapOwnedObjectInCaller(
         object, backing: nil, queryKoid: 0,
         objectOffset: offset, length: size, protectionBits: protection, rights: rights,
-        fixed: address, hint: address ?? 0,
+        fixed: address, hint: address ?? hint,
         guardBelow: guardBelow, guardAbove: guardAbove,
         hugePages: hugePages, noCommit: noCommit)
     }

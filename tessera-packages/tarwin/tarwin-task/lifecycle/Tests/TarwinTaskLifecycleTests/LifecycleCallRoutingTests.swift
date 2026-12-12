@@ -21,6 +21,9 @@ private final class LifecycleTaskContext {
   var exceptionBinds: [(resource: UInt64, subject: UInt64, channel: UInt64)] = []
   var exceptionUnbinds: [(resource: UInt64, subject: UInt64)] = []
   var exceptionAnswers: [(channel: UInt64, thread: UInt64, exchange: UInt64, response: UInt64)] = []
+  var objectInfoCalls:
+    [(object: UInt64, topic: UInt32, version: UInt32, address: UInt64, bytesAvailable: UInt64)] = []
+  var objectInfoResult: ObjectLookup<ObjectInfoOutcome> = .value(.written(96))
 }
 
 extension LifecycleTaskContext: CurrentProcessContext {
@@ -123,6 +126,21 @@ extension LifecycleTaskContext: ExceptionControlContext {
   ) -> ExceptionControlOutcome {
     exceptionAnswers.append((channel, thread, exchange, response))
     return .answered
+  }
+}
+
+extension LifecycleTaskContext: ObjectPropertyContext {
+  func writeBytes(to: UInt64, from: UnsafeRawBufferPointer) -> Bool { true }
+  func checkObject(named: UInt64, need: UInt64) -> ObjectLookup<Void> { .value(()) }
+  func withObject<R>(
+    named: UInt64, need: UInt64, _ body: (UnsafePointer<ObjectHeader>) -> R
+  ) -> ObjectLookup<R> { .invalidHandle }
+  func objectInfo(
+    named: UInt64, topic: UInt32, version: UInt32,
+    address: UInt64, bytesAvailable: UInt64
+  ) -> ObjectLookup<ObjectInfoOutcome> {
+    objectInfoCalls.append((named, topic, version, address, bytesAvailable))
+    return objectInfoResult
   }
 }
 
@@ -281,6 +299,7 @@ final class LifecycleCallRoutingTests: XCTestCase {
       TarwinCall.crashSetReporter,
       TarwinCall.debugAnswerException, TarwinCall.debugBindException,
       TarwinCall.debugBreak, TarwinCall.debugIsAttached, TarwinCall.debugUnbindException,
+      TarwinCall.objectInfo,
       TarwinCall.jobCreate, TarwinCall.jobKill, TarwinCall.jobSetPolicy,
       TarwinCall.jobFreeze, TarwinCall.jobThaw,
       TarwinCall.processCurrent, TarwinCall.processExit, TarwinCall.processKill,
@@ -390,6 +409,65 @@ final class LifecycleCallRoutingTests: XCTestCase {
     XCTAssertTrue(task.exceptionUnbinds.isEmpty)
     XCTAssertTrue(task.exceptionAnswers.isEmpty)
     XCTAssertEqual(task.debuggerBreaks, 0)
+    XCTAssertTrue(task.objectInfoCalls.isEmpty)
+  }
+
+  func testObjectInfoIsPartOfTheLifecycleSurface() {
+    var (calls, task, _) = makeCalls()
+    // object, topic, version, output address, output capacity: valid scalar
+    // geometry reaches the object owner verbatim, including a foreign topic.
+    let words: [UInt64] = [55, 1, 1, 0x8000, 128]
+    let result = words.withUnsafeBufferPointer { buffer in
+      calls.invoke(number: TarwinCall.objectInfo, words: buffer)
+    }
+    XCTAssertEqual(result.status, 0)
+    XCTAssertEqual(result.first, 96)
+    XCTAssertEqual(task.objectInfoCalls.count, 1)
+    XCTAssertEqual(task.objectInfoCalls.first?.object, 55)
+    XCTAssertEqual(task.objectInfoCalls.first?.topic, 1)
+    XCTAssertEqual(task.objectInfoCalls.first?.version, 1)
+    XCTAssertEqual(task.objectInfoCalls.first?.address, 0x8000)
+    XCTAssertEqual(task.objectInfoCalls.first?.bytesAvailable, 128)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.objectInfo), 5)
+  }
+
+  func testMalformedObjectInfoGeometryIsRefusedBeforeObjectAuthority() {
+    var (calls, task, _) = makeCalls()
+    // A nonzero-capacity output whose extent leaves the user range is
+    // malformed wire input: the object owner is never consulted.
+    let words: [UInt64] = [55, 1, 1, UInt64.max - 8, 128]
+    let result = words.withUnsafeBufferPointer { buffer in
+      calls.invoke(number: TarwinCall.objectInfo, words: buffer)
+    }
+    XCTAssertNotEqual(result.status, 0)
+    XCTAssertTrue(task.objectInfoCalls.isEmpty)
+
+    // Wrong scalar widths are unowned-width input and likewise cannot reach
+    // object authority.
+    let short: [UInt64] = [55, 1, 1, 0x8000]
+    let shortResult = short.withUnsafeBufferPointer { buffer in
+      calls.invoke(number: TarwinCall.objectInfo, words: buffer)
+    }
+    XCTAssertNotEqual(shortResult.status, 0)
+    XCTAssertTrue(task.objectInfoCalls.isEmpty)
+  }
+
+  func testObjectInfoOutcomeMappingIsPreservedThroughTheLifecycleSurface() {
+    var (calls, task, _) = makeCalls()
+    task.objectInfoResult = .value(.bufferTooSmall(96))
+    let words: [UInt64] = [55, 1, 1, 0x8000, 16]
+    let result = words.withUnsafeBufferPointer { buffer in
+      calls.invoke(number: TarwinCall.objectInfo, words: buffer)
+    }
+    XCTAssertEqual(result.status, syscallStatus(7, 1))
+    XCTAssertEqual(result.detail, 96)
+    XCTAssertEqual(task.objectInfoCalls.count, 1)
+
+    task.objectInfoResult = .invalidHandle
+    let invalid = words.withUnsafeBufferPointer { buffer in
+      calls.invoke(number: TarwinCall.objectInfo, words: buffer)
+    }
+    XCTAssertEqual(invalid.status, syscallStatus(2, 1))
   }
 
   private func makeLaunchServiceCalls() -> (

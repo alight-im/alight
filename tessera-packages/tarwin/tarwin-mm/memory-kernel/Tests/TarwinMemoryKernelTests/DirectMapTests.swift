@@ -80,6 +80,27 @@ final class DirectMapTests: XCTestCase {
     XCTAssertEqual(host.fault(client.process, drawn, .write), .resume)
   }
 
+  /// A nonzero dynamic hint is the lowest byte the object mapping accepts,
+  /// exactly as Memory.map and the composition file map answer it: placement
+  /// rounds upward to a page and uses the first ordinary-region gap at or
+  /// after that floor rather than treating the hint as an exact address.
+  func testDynamicMapHintRoundsToFirstPageAtOrAfterFloor() {
+    let host = Host()
+    var client = Client(host)
+    guard let object = createObject(host, pages: 1),
+      let name = client.process.pointee.initialMap
+    else { return XCTFail("fixture creation refused") }
+    let hint = ordinaryMappingRegionBase + 8 * Host.pageSize + 17
+    let floorPage = ordinaryMappingRegionBase + 9 * Host.pageSize
+
+    let placed: UInt64?? = KernelMemorySpace<HostLock>.mapObject(
+      UnsafePointer(host.memory), object: object, offset: 0, size: Host.pageSize,
+      protection: Client.readWrite, rights: TarwinRights.read | TarwinRights.write,
+      hint: hint, in: name, machine: host.machine())
+    XCTAssertEqual((placed ?? nil), floorPage)
+    XCTAssertEqual(host.fault(client.process, floorPage, .write), .resume)
+  }
+
   func testAnOccupiedFixedAddressIsRefusedAndTheObjectStaysOwned() {
     let host = Host()
     var client = Client(host)
