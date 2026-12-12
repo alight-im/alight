@@ -1861,6 +1861,60 @@ private func ceilingPolicy(maxThreads: UInt32, ceiling: UInt8) -> JobPolicy {
   }
 }
 
+@Test func processInformationPublicationWritesTheOwnedSnapshotWithoutPartialOutput() throws {
+  try withLifecycle(capacity: 1) { lifecycle in
+    var output = [UInt8](repeating: 0, count: ProcessInformationWire.byteCount)
+    output.withUnsafeMutableBytes { bytes in
+      let outcome = lifecycle.writeInformation(into: bytes)
+      #expect(outcome == .written)
+    }
+    let expectedInformation = lifecycle.information
+    output.withUnsafeBytes { bytes in
+      #expect(ProcessInformationWire.parse(bytes) == .valid(expectedInformation))
+    }
+
+    var short = [UInt8](repeating: 0xa5, count: ProcessInformationWire.byteCount - 1)
+    let before = short
+    short.withUnsafeMutableBytes { bytes in
+      let outcome = lifecycle.writeInformation(into: bytes)
+      #expect(outcome == .outputTooSmall)
+    }
+    #expect(short == before)
+  }
+}
+
+@Test func threadInformationPublicationUsesExactGenerationAndRefusesUnknownOrShortOutput() throws {
+  try withLifecycle(capacity: 1, mainQoS: 4) { lifecycle in
+    var output = [UInt8](repeating: 0, count: ThreadInformationWire.byteCount)
+    output.withUnsafeMutableBytes { bytes in
+      let outcome = lifecycle.writeThreadInformation(of: lifecycle.mainThread, into: bytes)
+      #expect(outcome == .written)
+    }
+    let expected = ThreadInformation(
+      threadId: 1, processId: 44, state: .created, qos: 4, exitCode: 0, cpuTime: 0)
+    output.withUnsafeBytes { bytes in
+      #expect(ThreadInformationWire.parse(bytes) == .valid(expected))
+    }
+
+    var unknownOutput = [UInt8](repeating: 0xa5, count: ThreadInformationWire.byteCount)
+    let beforeUnknown = unknownOutput
+    let unknownToken = ThreadExecutionToken(id: 99, generation: 1)!
+    unknownOutput.withUnsafeMutableBytes { bytes in
+      let outcome = lifecycle.writeThreadInformation(of: unknownToken, into: bytes)
+      #expect(outcome == .unknownThread)
+    }
+    #expect(unknownOutput == beforeUnknown)
+
+    var short = [UInt8](repeating: 0xa5, count: ThreadInformationWire.byteCount - 1)
+    let beforeShort = short
+    short.withUnsafeMutableBytes { bytes in
+      let outcome = lifecycle.writeThreadInformation(of: lifecycle.mainThread, into: bytes)
+      #expect(outcome == .outputTooSmall)
+    }
+    #expect(short == beforeShort)
+  }
+}
+
 @Test func threadAdmissionRequiresExactInitialUserMemoryOwnership() throws {
   try withLifecycle(capacity: 3) { lifecycle in
     withJobs(maximumThreads: 2) { jobs in

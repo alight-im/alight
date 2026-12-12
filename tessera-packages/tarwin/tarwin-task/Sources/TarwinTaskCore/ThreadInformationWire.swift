@@ -58,15 +58,17 @@ public enum ThreadInformationWire {
   public static let byteCount = 48
 
   /// Write `information` as one canonical little-endian version-one record.
-  /// Returns false before byte one is written when the caller-pinned output
-  /// cannot hold the complete record. A semantic snapshot is already valid
-  /// input, so output capacity is the only runtime refusal at this layer.
+  /// Refusal happens before byte one is written when the caller-pinned output
+  /// cannot hold the complete record or when the semantic snapshot carries a
+  /// QoS value outside the closed version-one domain. The parser correctly
+  /// rejects such a value as malformed; the writer must never manufacture it.
   @discardableResult
   public static func write(
     _ information: ThreadInformation,
     into output: UnsafeMutableRawBufferPointer
-  ) -> Bool {
-    guard output.count >= byteCount else { return false }
+  ) -> ThreadInformationWireWriteOutcome {
+    guard output.count >= byteCount else { return .outputTooSmall }
+    guard information.qos <= 5 else { return .invalidQoS(information.qos) }
     storeUInt64(information.threadId, into: output, at: 0)
     storeUInt64(information.processId, into: output, at: 8)
     storeUInt32(UInt32(information.state.rawValue), into: output, at: 16)
@@ -74,7 +76,7 @@ public enum ThreadInformationWire {
     storeUInt64(UInt64(bitPattern: information.exitCode), into: output, at: 24)
     storeUInt64(information.cpuTime, into: output, at: 32)
     storeUInt64(0, into: output, at: 40)
-    return true
+    return .written
   }
 
   /// Parse one complete version-one record. A short input, unknown public
@@ -133,6 +135,12 @@ public enum ThreadInformationWire {
   }
 }
 
+public enum ThreadInformationWireWriteOutcome: Equatable, Sendable {
+  case written
+  case outputTooSmall
+  case invalidQoS(UInt32)
+}
+
 public enum ThreadInformationWireIssue: Equatable, Sendable {
   case shortInput
   case unknownState(UInt32)
@@ -143,4 +151,30 @@ public enum ThreadInformationWireIssue: Equatable, Sendable {
 public enum ThreadInformationWireAssessment: Equatable, Sendable {
   case valid(ThreadInformation)
   case refused(ThreadInformationWireIssue)
+}
+
+public enum ThreadInformationPublicationOutcome: Equatable, Sendable {
+  case written
+  case unknownThread
+  case outputTooSmall
+  case invalidQoS(UInt32)
+}
+
+extension ProcessExecutionLifecycle {
+  /// Write the exact generationed thread-information snapshot owned by this
+  /// lifecycle. Token lookup, process identity projection and serialization
+  /// are composed here so an object-information answer cannot accidentally
+  /// combine a valid record from one generation with identity or bytes from
+  /// another. Refusal mutates no output byte at the wire layer.
+  public func writeThreadInformation(
+    of token: ThreadExecutionToken,
+    into output: UnsafeMutableRawBufferPointer
+  ) -> ThreadInformationPublicationOutcome {
+    guard let information = threadInformation(of: token) else { return .unknownThread }
+    switch ThreadInformationWire.write(information, into: output) {
+    case .written: return .written
+    case .outputTooSmall: return .outputTooSmall
+    case .invalidQoS(let qos): return .invalidQoS(qos)
+    }
+  }
 }

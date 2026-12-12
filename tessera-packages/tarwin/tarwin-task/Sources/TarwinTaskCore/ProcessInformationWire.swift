@@ -18,9 +18,12 @@ public enum ProcessInformationWire {
 
   /// Write `information` as one canonical little-endian version-one record.
   /// Refusal happens before byte one is written when the output cannot hold
-  /// the complete record or when terminated state lacks the reason the wire
-  /// readers will treat as meaningful. A live process may carry nil reason;
-  /// its zero wire field is meaningless exactly as the contract states.
+  /// the complete record or when the state/reason pair is outside the
+  /// semantic contract: a terminated process must carry its first claimant's
+  /// reason. Nonterminated states deliberately do not make the reason or exit
+  /// code invalid: termination claims are exact before the completed effect
+  /// sequence reaches terminated state, and wire readers use state to decide
+  /// whether those fields are meaningful.
   @discardableResult
   public static func write(
     _ information: ProcessInformation,
@@ -147,6 +150,19 @@ public enum ProcessInformationWireAssessment: Equatable, Sendable {
   case refused(ProcessInformationWireIssue)
 }
 
+extension ProcessExecutionLifecycle {
+  /// Write the process information snapshot owned by this lifecycle as one
+  /// canonical version-one record. The execution owner is the only sampling
+  /// point; object and memory owner counts have already been published into
+  /// that snapshot by their exact level-state edges. Refusal mutates no
+  /// output byte at the wire layer.
+  public func writeInformation(
+    into output: UnsafeMutableRawBufferPointer
+  ) -> ProcessInformationWireWriteOutcome {
+    ProcessInformationWire.write(information, into: output)
+  }
+}
+
 /// Canonical version-one object-information wire encoding for jobs. As with
 /// process information, membership counts and subtree resources are semantic
 /// inputs maintained by the job owner; this codec only fixes their public
@@ -235,4 +251,25 @@ public enum JobInformationWireIssue: Equatable, Sendable {
 public enum JobInformationWireAssessment: Equatable, Sendable {
   case valid(JobInformation)
   case refused(JobInformationWireIssue)
+}
+
+public enum JobInformationPublicationOutcome: Equatable, Sendable {
+  case written
+  case unknownJob
+  case outputTooSmall
+}
+
+extension JobTable {
+  /// Write the exact recursive job-information snapshot for one live job.
+  /// Lookup, state derivation, recursive accounting projection and output
+  /// capacity refusal share this edge so callers cannot substitute a stale
+  /// independently sampled record for the table's current generation. The
+  /// wire writer still refuses before byte one when the output is short.
+  public func writeInformation(
+    of job: UInt64,
+    into output: UnsafeMutableRawBufferPointer
+  ) -> JobInformationPublicationOutcome {
+    guard let information = jobInformation(of: job) else { return .unknownJob }
+    return JobInformationWire.write(information, into: output) ? .written : .outputTooSmall
+  }
 }

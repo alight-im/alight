@@ -33,7 +33,7 @@ private func storeThreadReferenceUInt64(_ value: UInt64, into output: inout [UIn
     state: .terminated, qos: 5, exitCode: -23, cpuTime: 123_456_789)
   var output = [UInt8](repeating: 0, count: ThreadInformationWire.byteCount)
   output.withUnsafeMutableBytes { bytes in
-    #expect(ThreadInformationWire.write(information, into: bytes))
+    #expect(ThreadInformationWire.write(information, into: bytes) == .written)
   }
 
   var reference = [UInt8](repeating: 0, count: ThreadInformationWire.byteCount)
@@ -53,7 +53,7 @@ private func storeThreadReferenceUInt64(_ value: UInt64, into output: inout [UIn
 @Test func threadInformationWireRefusesMalformedInputWithoutInventingState() {
   var output = [UInt8](repeating: 0, count: ThreadInformationWire.byteCount)
   output.withUnsafeMutableBytes { bytes in
-    #expect(ThreadInformationWire.write(wireTestThreadInformation(), into: bytes))
+    #expect(ThreadInformationWire.write(wireTestThreadInformation(), into: bytes) == .written)
   }
 
   output.dropLast().withUnsafeBytes { bytes in
@@ -83,7 +83,18 @@ private func storeThreadReferenceUInt64(_ value: UInt64, into output: inout [UIn
   var output = [UInt8](repeating: 0xa5, count: ThreadInformationWire.byteCount - 1)
   let before = output
   output.withUnsafeMutableBytes { bytes in
-    #expect(!ThreadInformationWire.write(wireTestThreadInformation(), into: bytes))
+    #expect(ThreadInformationWire.write(wireTestThreadInformation(), into: bytes) == .outputTooSmall)
+  }
+  #expect(output == before)
+}
+
+@Test func threadInformationWireRefusesAQosOutsideTheClosedDomainWithoutMutation() {
+  var output = [UInt8](repeating: 0xa5, count: ThreadInformationWire.byteCount)
+  let before = output
+  output.withUnsafeMutableBytes { bytes in
+    #expect(
+      ThreadInformationWire.write(wireTestThreadInformation(qos: 6), into: bytes)
+        == .invalidQoS(6))
   }
   #expect(output == before)
 }
@@ -114,7 +125,7 @@ private func storeThreadReferenceUInt64(_ value: UInt64, into output: inout [UIn
     var parsed = 0
     for _ in 0..<512 {
       output.withUnsafeMutableBytes { bytes in
-        if ThreadInformationWire.write(information, into: bytes) { written += 1 }
+        if ThreadInformationWire.write(information, into: bytes) == .written { written += 1 }
       }
       output.withUnsafeBytes { bytes in
         if case .valid(let decoded) = ThreadInformationWire.parse(bytes), decoded == information {

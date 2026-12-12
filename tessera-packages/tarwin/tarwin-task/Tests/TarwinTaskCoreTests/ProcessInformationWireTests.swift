@@ -3,6 +3,7 @@ import Testing
 
 private func wireTestProcessInformation(
   state: ProcessExecutionVisibleState = .suspended,
+  exitCode: Int64 = 0,
   terminationReason: ProcessInformationTerminationReason? = nil
 ) -> ProcessInformation {
   ProcessInformation(
@@ -11,7 +12,7 @@ private func wireTestProcessInformation(
     appId: 0xf0e0_d0c0_b0a0_9080,
     state: state,
     isMain: true,
-    exitCode: -17,
+    exitCode: exitCode,
     startTime: 1_234_567_890,
     cpuTime: 9_876_543_210,
     threadCount: 37,
@@ -72,12 +73,25 @@ private func storeReferenceUInt64(_ value: UInt64, into output: inout [UInt8], a
 }
 
 @Test func terminatedProcessInformationWireRoundTripsItsMeaningfulReason() {
-  let information = wireTestProcessInformation(state: .terminated, terminationReason: .jobKilled)
+  let information = wireTestProcessInformation(
+    state: .terminated, exitCode: -17, terminationReason: .jobKilled)
   var output = [UInt8](repeating: 0, count: ProcessInformationWire.byteCount)
   output.withUnsafeMutableBytes { bytes in
     #expect(ProcessInformationWire.write(information, into: bytes) == .written)
   }
   #expect(output[80] == 3)
+  output.withUnsafeBytes { bytes in
+    #expect(ProcessInformationWire.parse(bytes) == .valid(information))
+  }
+}
+
+@Test func processInformationWirePreservesClaimEvidenceBeforeThePublicTerminationEdge() {
+  let information = wireTestProcessInformation(
+    state: .running, exitCode: 42, terminationReason: .killed)
+  var output = [UInt8](repeating: 0, count: ProcessInformationWire.byteCount)
+  output.withUnsafeMutableBytes { bytes in
+    #expect(ProcessInformationWire.write(information, into: bytes) == .written)
+  }
   output.withUnsafeBytes { bytes in
     #expect(ProcessInformationWire.parse(bytes) == .valid(information))
   }
@@ -137,6 +151,52 @@ private func storeReferenceUInt64(_ value: UInt64, into output: inout [UInt8], a
 
   output.withUnsafeBytes { bytes in
     #expect(JobInformationWire.parse(bytes) == .valid(information))
+  }
+}
+
+@Test func jobInformationPublicationWritesTheOwnedSnapshotWithoutPartialOutput() {
+  var storage = [JobSlot](repeating: JobSlot(), count: 4)
+  storage.withUnsafeMutableBufferPointer { buffer in
+    var jobs = JobTable(storage: buffer)
+    let policy = JobPolicy(
+      memoryLimit: .max, jetsamBand: 0, qosCeiling: 5,
+      cpuLimitPpb: 1_000_000_000, cpuWindowNS: 1_000_000,
+      ioCeiling: .max, maximumProcesses: 64,
+      maximumThreadsPerProcess: 64, maximumHandlesPerProcess: 1_024,
+      entitlementCeiling: .max, killOnClose: false)!
+    let rootCreated = jobs.createRoot(id: 1, policy: policy)
+    let childCreated = jobs.createJob(parent: 1, id: 2, policy: policy)
+    #expect(rootCreated)
+    #expect(childCreated)
+    guard let expected = jobs.jobInformation(of: 2) else {
+      Issue.record("live child job had no information snapshot")
+      return
+    }
+
+    var output = [UInt8](repeating: 0, count: JobInformationWire.byteCount)
+    output.withUnsafeMutableBytes { bytes in
+      let outcome = jobs.writeInformation(of: 2, into: bytes)
+      #expect(outcome == .written)
+    }
+    output.withUnsafeBytes { bytes in
+      #expect(JobInformationWire.parse(bytes) == .valid(expected))
+    }
+
+    var unknownOutput = [UInt8](repeating: 0xa5, count: JobInformationWire.byteCount)
+    let beforeUnknown = unknownOutput
+    unknownOutput.withUnsafeMutableBytes { bytes in
+      let outcome = jobs.writeInformation(of: 99, into: bytes)
+      #expect(outcome == .unknownJob)
+    }
+    #expect(unknownOutput == beforeUnknown)
+
+    var short = [UInt8](repeating: 0xa5, count: JobInformationWire.byteCount - 1)
+    let beforeShort = short
+    short.withUnsafeMutableBytes { bytes in
+      let outcome = jobs.writeInformation(of: 2, into: bytes)
+      #expect(outcome == .outputTooSmall)
+    }
+    #expect(short == beforeShort)
   }
 }
 
