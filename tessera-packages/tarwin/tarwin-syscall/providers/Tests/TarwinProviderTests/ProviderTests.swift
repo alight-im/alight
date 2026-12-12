@@ -2427,6 +2427,139 @@ final class ProviderTests: XCTestCase {
     XCTAssertEqual(invoke(TarwinCall.streamStart, [11, 22, 33]).code, 23)
   }
 
+  /// Memory object extents are page-shaped at creation, resize and slicing,
+  /// while reads and writes remain byte granular. The provider proves that
+  /// wire shape before the memory boundary can touch object state.
+  func testMemoryObjectWireValidationAndOutcomeMapping() {
+    final class Context: MemoryObjectContext {
+      var outcome: MemoryObjectOutcome = .ok
+      var pageSize: UInt64 = 4096
+      var creations: [(UInt64, UInt32)] = []
+      var resizes: [(UInt64, UInt64)] = []
+      var slices: [(UInt64, UInt64, UInt64, UInt32)] = []
+      var reads: [(UInt64, UInt64, UInt64, UInt64)] = []
+      var writes: [(UInt64, UInt64, UInt64, UInt64)] = []
+      let userRange: Range<UInt64> = 0x1000..<0x10000
+      var memoryPageSize: UInt64 { pageSize }
+      func memoryCreate(size: UInt64, options: UInt32) -> MemoryObjectOutcome {
+        creations.append((size, options))
+        return outcome
+      }
+      func memoryResize(memory: UInt64, size: UInt64) -> MemoryObjectOutcome {
+        resizes.append((memory, size))
+        return outcome
+      }
+      func memorySlice(parent: UInt64, offset: UInt64, length: UInt64, options: UInt32)
+        -> MemoryObjectOutcome
+      {
+        slices.append((parent, offset, length, options))
+        return outcome
+      }
+      func memoryRead(memory: UInt64, offset: UInt64, into: UInt64, count: UInt64)
+        -> MemoryObjectOutcome
+      {
+        reads.append((memory, offset, into, count))
+        return outcome
+      }
+      func memoryWrite(memory: UInt64, offset: UInt64, from: UInt64, count: UInt64)
+        -> MemoryObjectOutcome
+      {
+        writes.append((memory, offset, from, count))
+        return outcome
+      }
+    }
+    var calls = MemoryObjectCalls(context: Context())
+    func invoke(_ number: UInt64, _ words: [UInt64]) -> CallResult {
+      words.withUnsafeBufferPointer { calls.invoke(number: number, words: $0) }
+    }
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.memoryCreate), 2)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.memoryResize), 2)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.memorySlice), 4)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.memoryRead), 4)
+    XCTAssertEqual(calls.argumentCount(for: TarwinCall.memoryWrite), 4)
+    XCTAssertNil(calls.argumentCount(for: TarwinCall.memoryMap))
+
+    // Arity and unknown numbers.
+    XCTAssertEqual(invoke(TarwinCall.memoryCreate, [4096]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.memoryMap, [1, 2]).code, 10)
+    XCTAssertTrue(calls.context.creations.isEmpty)
+
+    // Create: nonzero whole machine pages and exactly the defined option bits.
+    XCTAssertEqual(invoke(TarwinCall.memoryCreate, [0, 0]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.memoryCreate, [2048, 0]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.memoryCreate, [4096, 32]).code, 1)
+    XCTAssertTrue(calls.context.creations.isEmpty)
+    XCTAssertEqual(invoke(TarwinCall.memoryCreate, [4096, 31]).status, 0)
+    XCTAssertEqual(calls.context.creations.last?.0, 4096)
+    XCTAssertEqual(calls.context.creations.last?.1, 31)
+    calls.context.pageSize = 16384
+    XCTAssertEqual(invoke(TarwinCall.memoryCreate, [4096, 0]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.memoryCreate, [16384, 0]).status, 0)
+    calls.context.pageSize = 4096
+
+    // Resize is page shaped but may shrink an object to no pages.
+    XCTAssertEqual(invoke(TarwinCall.memoryResize, [11, 2048]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.memoryResize, [11, 0]).status, 0)
+    XCTAssertEqual(calls.context.resizes.last?.0, 11)
+    XCTAssertEqual(calls.context.resizes.last?.1, 0)
+
+    // Slice: a nonempty, nonoverflowing page window and exactly Shared or
+    // CopyOnWrite. Malformed windows never reach the object boundary.
+    XCTAssertEqual(invoke(TarwinCall.memorySlice, [11, 0, 0, 0]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.memorySlice, [11, 2048, 4096, 0]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.memorySlice, [11, 0, 2048, 0]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.memorySlice, [11, UInt64.max - 4095, 4096, 0]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.memorySlice, [11, 0, 4096, 2]).code, 1)
+    XCTAssertTrue(calls.context.slices.isEmpty)
+    XCTAssertEqual(invoke(TarwinCall.memorySlice, [11, 4096, 8192, 1]).status, 0)
+    XCTAssertEqual(calls.context.slices.last?.0, 11)
+    XCTAssertEqual(calls.context.slices.last?.1, 4096)
+    XCTAssertEqual(calls.context.slices.last?.2, 8192)
+    XCTAssertEqual(calls.context.slices.last?.3, 1)
+
+    // Reads and writes are byte granular in the object but their user memory
+    // span is proved before the object boundary. A zero-byte span accesses no
+    // user memory and is valid at any address.
+    XCTAssertEqual(invoke(TarwinCall.memoryRead, [11, 3, 0x2001, 17]).status, 0)
+    XCTAssertEqual(calls.context.reads.last?.0, 11)
+    XCTAssertEqual(calls.context.reads.last?.1, 3)
+    XCTAssertEqual(calls.context.reads.last?.2, 0x2001)
+    XCTAssertEqual(calls.context.reads.last?.3, 17)
+    XCTAssertEqual(invoke(TarwinCall.memoryWrite, [11, 5, 0x3001, 19]).status, 0)
+    XCTAssertEqual(calls.context.writes.last?.0, 11)
+    XCTAssertEqual(calls.context.writes.last?.1, 5)
+    XCTAssertEqual(calls.context.writes.last?.2, 0x3001)
+    XCTAssertEqual(calls.context.writes.last?.3, 19)
+    XCTAssertEqual(invoke(TarwinCall.memoryRead, [11, 0, 0xFFF0, 17]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.memoryWrite, [11, 0, 0xFFF0, 17]).code, 1)
+    XCTAssertEqual(invoke(TarwinCall.memoryRead, [11, 0, 0, 0]).status, 0)
+    XCTAssertEqual(invoke(TarwinCall.memoryWrite, [11, 0, 0, 0]).status, 0)
+
+    // Outcomes carry the exact status and handle result shape.
+    calls.context.outcome = .handle(77)
+    let created = invoke(TarwinCall.memoryCreate, [4096, 0])
+    XCTAssertEqual(created.status, 0)
+    XCTAssertEqual(created.first, 77)
+    calls.context.outcome = .invalidArgument
+    XCTAssertEqual(invoke(TarwinCall.memoryResize, [11, 0]).code, 1)
+    calls.context.outcome = .invalidHandle
+    XCTAssertEqual(invoke(TarwinCall.memoryResize, [11, 0]).code, 2)
+    calls.context.outcome = .wrongType
+    XCTAssertEqual(invoke(TarwinCall.memoryResize, [11, 0]).code, 3)
+    calls.context.outcome = .accessDenied
+    XCTAssertEqual(invoke(TarwinCall.memoryResize, [11, 0]).code, 4)
+    calls.context.outcome = .notEntitled
+    XCTAssertEqual(invoke(TarwinCall.memoryResize, [11, 0]).code, 5)
+    calls.context.outcome = .outOfRange
+    XCTAssertEqual(invoke(TarwinCall.memoryResize, [11, 0]).code, 6)
+    calls.context.outcome = .outOfMemory
+    XCTAssertEqual(invoke(TarwinCall.memoryResize, [11, 0]).code, 30)
+    calls.context.outcome = .quotaExceeded
+    XCTAssertEqual(invoke(TarwinCall.memoryResize, [11, 0]).code, 32)
+    calls.context.outcome = .busy
+    XCTAssertEqual(invoke(TarwinCall.memoryResize, [11, 0]).code, 22)
+  }
+
 }
 
 

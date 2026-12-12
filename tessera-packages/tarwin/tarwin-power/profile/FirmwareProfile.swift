@@ -153,6 +153,18 @@ public func firmwareProfile(
     if power.pm1aControl != nil { total += 1 }
     if power.pm1bControl != nil { total += 1 }
   }
+  if case .success(let events) = fixedAcpiPowerEvents(tree) {
+    if events.powerButtonFixedHardware { total += 1 }
+    if events.sleepButtonFixedHardware { total += 1 }
+    if events.rtcWakeFixedStatus { total += 1 }
+    if events.pm1aEvent != nil { total += 1 }
+    if events.pm1bEvent != nil { total += 1 }
+  }
+  if case .success(let levels) = fixedAcpiSmartBatteryLevels(tree) {
+    total += Int(levels.warningEnergyMilliwattHours & 1)
+    total += Int(levels.lowEnergyMilliwattHours & 1)
+    total += Int(levels.criticalEnergyMilliwattHours & 1)
+  }
   return total
 }
 

@@ -1,6 +1,6 @@
 # tarwin-power
 
-Power dependency ordering and rollback for suspend, power-off and restart, architecture terminal-power ports for PSCI, ACPI and SBI system power, explicit secondary-CPU/memory-self-refresh/boot-CPU idle sequencing, finite attributed wake locks with indexed expiry, device-scope lookup and constant-time system admission, fixed-size wake filters with explicit suspend arming lifecycle, process-surviving scheduled wakes and periodic connected-standby maintenance wakeups, provenanced thermal-zone registration/freshness evaluation, bounded firmware thermal polling, thermal bands and scheduler throttling policy, per-CPU idle states from firmware tables for the idle governor and for suspend with per-state residency, validated devicetree clock, fixed/factor-clock-rate decoding, GPIO-controlled clock evidence and exact basic-clock-chain resolution, reset, power-domain, regulator, thermal-cooling, operating-point dependency, hardware-variant operating-point filtering, energy-model projection and frequency-actuator formation and power-domain idle-state links plus operating constraints, exact ACPI idle-dependency (`_CSD`) and thermal-basis (`_RTV`/`_NTT`) evidence, exact devicetree/ACPI wake-capability and syscon power-off/restart and GPIO power-off firmware evidence, exact ACPI device power-resource, state-constraint, enumeration/reset-resource, control-method battery and power-source firmware evidence, control-method battery event routing and static-information re-evaluation, validated runtime ACPI device/power-resource control and system-power transition surfaces, complete ACPI collaborative-performance-control evidence and exact feedback/autonomous-control arithmetic, fixed PCC shared-memory/register transaction arithmetic, serialized channel ownership and exact batched CPPC read/write ordering, runtime `_CPC` re-evaluation, validated exact-frequency CPU energy models, and energy accounting. Scale benchmarks cover wake-lock acquisition/release and capacity-independent expiry, device-scope queries, snapshots and final close, wake-source activation, capacity-independent sleep programming and owner teardown, wake-alarm scheduling, periodic rearming and audit, thermal-zone operations, owner teardown and capacity-independent evaluation, firmware wake decoding, syscon/GPIO system-power decoding, terminal-handler chain formation, basic-clock decoding/resolution, GPIO-controlled-clock decoding and operating-point dependency decoding, energy, exact-frequency CPU-model lookup and boot normalization, thermal-reservation, power-page, battery-usage scan and suspend-transaction hot paths. No physical suspend/resume endurance result.
+Power dependency ordering and rollback for suspend, power-off and restart, architecture terminal-power ports for PSCI, ACPI and SBI system power, explicit secondary-CPU/memory-self-refresh/boot-CPU idle sequencing, finite attributed wake locks with indexed expiry, device-scope lookup and constant-time system admission, fixed-size wake filters with explicit suspend arming lifecycle, process-surviving scheduled wakes and periodic connected-standby maintenance wakeups, provenanced thermal-zone registration/freshness evaluation, bounded firmware thermal polling, thermal bands and scheduler throttling policy, per-CPU idle states from firmware tables for the idle governor and for suspend with per-state residency, validated devicetree clock, fixed/factor-clock-rate decoding, GPIO-controlled clock evidence and exact basic-clock-chain resolution, reset, power-domain, regulator, thermal-cooling, operating-point dependency, hardware-variant operating-point filtering, energy-model projection and frequency-actuator formation and power-domain idle-state links plus operating constraints, exact ACPI idle-dependency (`_CSD`) and thermal-basis (`_RTV`/`_NTT`) evidence, exact devicetree/ACPI wake-capability, console-button/fixed-PM1-event and syscon power-off/restart and GPIO power-off firmware evidence, exact ACPI device power-resource, state-constraint, enumeration/reset-resource, fixed ACPI Smart Battery threshold evidence, control-method battery, Smart Battery subsystem/host-controller and power-source firmware evidence, control-method battery operating-system capability negotiation, battery event routing and static-information re-evaluation, power-source event routing and information re-evaluation, power-meter event routing and capability re-evaluation, validated runtime ACPI device/power-resource control and system-power transition surfaces, complete ACPI collaborative-performance-control evidence and exact feedback/autonomous-control arithmetic, fixed PCC shared-memory/register transaction arithmetic, serialized channel ownership and exact batched CPPC read/write ordering, runtime `_CPC` re-evaluation, validated exact-frequency CPU energy models, and energy accounting. Scale benchmarks cover wake-lock acquisition/release and capacity-independent expiry, device-scope queries, snapshots and final close, wake-source activation, capacity-independent sleep programming and owner teardown, wake-alarm scheduling, periodic rearming and audit, thermal-zone operations, owner teardown and capacity-independent evaluation, firmware wake decoding, syscon/GPIO system-power decoding, terminal-handler chain formation, basic-clock decoding/resolution, GPIO-controlled-clock decoding and operating-point dependency decoding, energy, exact-frequency CPU-model lookup and boot normalization, thermal-reservation, power-page, battery-usage scan and suspend-transaction hot paths. No physical suspend/resume endurance result.
 
 Run `swiftq run swift test --filter TarwinPowerTests` on macOS. For object-only checks, run `SWIFTC=swiftc sh check-energy-profile.sh` (the complete package and its scheduler boundary as non-allocating Embedded Swift, plus focused energy/wake profiles on three ISAs) or `../tarwin-device/check-profile.sh "$PWD"` for the shared dependency-light profile. The package's profile and Embedded-object checks source `swiftq.sh` and submit every compiler invocation through `swiftq` (`TARWIN_SWIFTQ` names the queue command when it is not on `PATH`). Host tests and cross-compiled objects do not demonstrate a booted Tarwin kernel.
 
@@ -25,6 +25,27 @@ An early wake or device refusal rolls back the suspended prefix in reverse order
 `power-ports` supplies the architecture half of that platform primitive (PW-225). `ArmSystemPowerPort` maps power-off and restart to PSCI SYSTEM_OFF and SYSTEM_RESET over the admitted SMC client, and `RvSystemPowerPort` maps them to SBI SRST shutdown and cold reboot after probing the extension; because neither interface has a successful return, a returned error or malformed word is a pre-effect refusal. `X64SystemPowerPort` uses validated ACPI evidence instead: hardware-reduced S5 writes the exact sleep-control byte, legacy S5 evidence selection prefers a nonzero usable extended PM1 GAS over the legacy port as the FADT requires; the port validates the three-bit PM1 sleep types and system-I/O or memory-mapped PM1 access in ACPI's byte or word form, ORs the partitioned PM1a/PM1b control reads as ACPI defines and performs ACPI's ordered SLP_TYP+SLP_EN writes to PM1a before PM1b while preserving unrelated implemented PM1-control bits, and restart issues the validated FADT reset-register write. ACPI gives no success feedback, so an issued write is the x64 point of no return even if the old kernel runs briefly; invalid evidence, an unmapped system-memory register or an unwritable port refuses before the first write. PCI-configuration reset or sleep-control routing remains outside the port until the PCI owner supplies it.
 
 `fixedAcpiSystemPower` decodes the FADT evidence that feeds that x64 port (PW-226). It validates the table signature, length, checksum and reserved byte; applies RESET_REG_SUP before exposing reset evidence; enforces ACPI's eight-bit, zero-offset space rules for RESET_REG and SLEEP_CONTROL_REG, including in-range PCI device/function numbers; and, on non-hardware-reduced machines, requires the nonzero legacy PM1a control port with PM1_CNT_LEN at least two while preserving legacy and extended block addresses exactly; a partially zero or misaligned PM1 control address, an access size outside byte/word or an extended PM1 address outside that grouping's system-memory/system-I/O spaces is malformed. Hardware-reduced machines must carry a revision-five-or-later FADT and ignore the legacy fixed-register fields as ACPI directs. The decoder does not choose whether an extended address is usable, invoke `_PTS`/`_TTS`, map memory, route PCI configuration space or write a terminal register: machine composition makes those ownership decisions before constructing `X64SystemPowerPort`.
+
+`fixedAcpiPowerEvents` separately preserves the FADT's fixed-event half
+(PW-249): positive fixed power/sleep-button and RTC-status meanings after
+ACPI's inverted flag senses, RTC-S4, PCI-Express wake and S4-RTC-valid
+evidence, and exact legacy/extended PM1a/PM1b event blocks with equal
+status/enable halves. The x64 port's bit arithmetic clears only implemented
+sticky status bits on write-one, leaves ignored bit eleven alone, masks
+unsupported enable bits to zero, treats PCIEXP_WAKE_DIS as a disable rather
+than an enable or status source, and exposes only the timer/global/
+fixed-button SCI conjunction; it does not infer RTC runtime SCI or decide
+button or wake policy. `X64ACPIPM1EventBlocks` carries the validated PM1a
+and optional PM1b base accesses with that equal-half layout (PW-250). The
+composition helper applies the FADT's usable-extended-before-legacy selection
+to each block and refuses a described but unusable PM1b rather than dropping
+half of the partitioned logical register. The port's register-group arithmetic
+reads the architectural low 16 status or enable bits at byte offset zero or at
+the half-length enable offset, ORs the partitions, treats an unreadable
+described partition as no answer rather than zero, writes only implemented
+sticky status bits as write-one clear requests and writes the support-masked
+enable value to every partition. Physical byte or word access, wider event
+halves, serialization and wake policy remain the machine's.
 
 `fixedAcpiPCCSubspaces` decodes the Platform Communications Channel Table that a performance register in ACPI's platform-communications-channel space indexes (PW-235, PW-236). It validates the table signature, length, checksum, reserved bytes and global reserved flag bits before any entry is read, validates all six subspace types completely before the first row is published into caller-pinned storage, and preserves every immutable fact exactly: shared-memory base and length, doorbell register with its preserve/write masks, nominal latency, maximum periodic access rate in commands per minute, minimum turnaround, the type 1-4 platform interrupt and its polarity/mode flags, and the acknowledgement, command-complete, command-update and error-status registers of the extended and hardware-register forms, including the type 5 layout whose completion and error registers precede its timing fields. Validation follows each type's exact contract: type 0-2 memory must continue beyond its eight-byte header, type 3/4 memory must be at least its sixteen-byte header, type 5 memory may be absent (with its base ignored) or must at least hold its signature, types 1-4 may use functional fixed hardware while types 0 and 5 may not, type 1 does not support level-triggered interrupts, extended acknowledgement is mandatory exactly when a live level-triggered interrupt needs it, extended completion masks must name evidence, type 5 must be version one, and a responder's doorbell alone may be an all-zero GAS. At most 256 rows are valid. Entries longer than their type's canonical form keep their exact stated length, and the validated row count bounds the subspace index a PCC-space register may name.
 
@@ -89,7 +110,23 @@ percentage: `acpiBatteryInformation` prefers a valid `_BIX` while validating
 any overlapping `_BIF` agreement, requires `_BST`, preserves exact capacity
 units, design warning/low values, measurement limits, cycle count, swapping
 capability and unterminated identifying strings in fixed output, and refuses
-contradictory or incomplete battery objects (PW-177). `acpiBatteryStatus` is
+contradictory or incomplete battery objects (PW-177). Smart Battery
+subsystems behind an SMBus host controller are separate evidence:
+`acpiSmartBatterySubsystems` validates every ACPI0002 device's exact
+zero-through-four `_SBS` configuration in namespace order, preserving the
+maximum battery count and whether a manager or selector is present without
+inferring present batteries, charge state or SMBus topology (PW-243). The
+matching ACPI0001/ACPI0005 EC-based SMBus host-controller scan preserves
+`_EC` as its exact WORD: high-byte controller offset in embedded-controller
+space and low-byte query value for all SMBus events, with SMBus 1.0 against
+2.0 distinguished by hardware identifier and no register or slave-device
+behavior invented (PW-247). Fixed
+`fixedAcpiSmartBatteryLevels` decoding preserves the SBST's exact
+machine-specific warning, low and critical milliwatt-hour thresholds for
+those systems without ordering, clamping or choosing the power-management
+response (PW-244).
+
+`acpiBatteryStatus` is
 the separate runtime `_BST` read: exact state bits and DWORD rate, capacity
 and voltage, with ACPI's `0xffffffff` unknown marker preserved rather than
 converted into a false zero. AC adapters and other ACPI power sources are
@@ -102,7 +139,13 @@ measurement averaging/sampling, maintenance calibration and charge control,
 peak-power characteristics/state/thresholds, thermal charge throttling and
 remaining-capacity trip points validate caller input before invoking
 firmware and preserve ACPI's exact status/result DWORDs rather than turning
-failure or unknown values into zero (PW-196). Battery notifications are live
+failure or unknown values into zero (PW-196). Revision-one control-method
+battery `_OSC` negotiation is equally exact: the battery UUID is encoded in
+ACPI's `ToUUID` byte order, count-two input carries only the query bit in
+DWORD0 and the three defined operating-system feature bits in DWORD2, while
+the returned standard error bits and disregarded DWORD2 echo are preserved
+without inventing feature acknowledgement bits (PW-246). Battery
+notifications are live
 input rather than polling hints: `AcpiBatteryEventTable` routes Notify 0x80,
 0x81, 0x82 and 0x83 through fixed node/battery indexes, atomically replaces
 `_BST` and `_BMD` evidence or invalidates it when replacement fails, marks
@@ -111,13 +154,28 @@ complete replacement row in scratch storage, and preserves power-threshold
 crossings as events rather than inventing an object to read (PW-241). Power
 sources add `_PCS`
 current-output evidence and `_PST` output threshold programming with the
-same reserved-shape and exact-status treatment (PW-197). ACPI power meters
+same reserved-shape and exact-status treatment (PW-197). Power-source
+notifications are live input as well: `AcpiPowerSourceEventTable` routes Bus
+Check, the AC-adapter 0x80 online notification and `_PCS` Notify 0x83
+through fixed node/source indexes, atomically replaces `_PSR` and `_PCS`
+evidence or invalidates it when replacement fails, and marks `_PIF`
+information stale until `acpiEvaluatePowerSourceInformation` produces a
+complete replacement in scratch storage without re-reading powered-consumer
+or redundancy topology (PW-245). ACPI power meters
 are decoded as measured-energy input rather than policy: `acpiPowerMeters`
 validates revision-independent `_PMC` capability/unit/accuracy/averaging
 and hardware-limit words, identity strings and `_PMD` metered-device
 references atomically into caller-pinned output; `_PMM`, `_GAI` and `_GHL`
 preserve unavailable markers, while `_PTP`, `_PAI` and `_SHL` validate
-ranges and preserve exact status words (PW-198). Wireless Power Calibration
+ranges and preserve exact status words (PW-198). Power-meter
+notifications are likewise live input rather than polling hints:
+`AcpiPowerMeterEventTable` routes Notify 0x80 through 0x84 through fixed
+node/meter indexes, atomically replaces `_PMM`, `_GHL` and `_GAI` runtime
+evidence or invalidates it when replacement fails, marks capabilities stale
+until `acpiEvaluatePowerMeterCapabilities` produces a complete `_PMC`
+replacement in scratch storage without touching `_PMD` topology, and
+preserves hardware-limit enforcement as an event rather than inventing an
+object to read (PW-242). Wireless Power Calibration
 devices add an atomically validated ACPI0014 scan, exact `_WPC` operational
 state, `_WPP` no-poll/tenths-of-second cadence evidence and strict Notify
 action-family classification without inventing participant-radio routing
@@ -384,6 +442,11 @@ evaluates `_PRW` and `_S0W` at most once each, preserves fixed-GPE and
 GPE-block forms, validates the deepest sleep and S0 device state numbers and
 writes each device's ordered `PowerResource` references into flat
 caller-pinned storage only after the whole namespace validates (PW-175).
+Console buttons are split the same way: PNP0C0C/PNP0C0E scans preserve only
+control-method power/sleep-button identity, FADT flag plus namespace
+presence selects fixed hardware, control method or absence exactly, and
+Notify arithmetic exposes 0x80 working-state requests and 0x2 wake
+responsibility without deciding sleep-versus-off policy (PW-248).
 Package references keep AML's exact root, caret, multi-name, upward-search
 and forward-reference semantics through one shared resolver rather than
 being mistaken for dotted textual paths (PW-181). `acpiDevicePowerResources`

@@ -299,6 +299,14 @@ public func acpiBatteryProfile(
       _ = acpiBatterySetThrottleLimit(&acpi, battery: battery, percent: 100)
       _ = acpiBatteryTime(&acpi, battery: battery, dischargeRate: 0)
       _ = acpiBatterySetTripPoint(&acpi, battery: battery, capacity: 0)
+      if case .success(let osc) = acpiBatteryOscCapabilities(
+        &acpi, battery: battery, query: true,
+        support: AcpiBatteryOscSupport(
+          revisedGranularity: true, wakeOnLowBatteryUserPreference: true,
+          powerDeliveryCapabilityThresholdNotifications: true))
+      {
+        total += Int(truncatingIfNeeded: osc.statusBits)
+      }
 
       let replacementRow = UnsafeMutableBufferPointer<AcpiBatteryInformation>.allocate(capacity: 1)
       let replacementBytes = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: max(1, byteCount))
@@ -344,6 +352,35 @@ public func acpiBatteryProfile(
   return 0
 }
 
+// Instantiates Smart Battery subsystem decoding in the embedded object
+// profile. SMBus host-controller access and alarm delivery remain device
+// composition outside this firmware evidence scan.
+public func acpiSmartBatteryProfile(
+  _ host: ProfileHost, _ table: UnsafeRawPointer, _ length: Int,
+  _ subsystems: UnsafeMutablePointer<AcpiSmartBatterySubsystem>, _ subsystemCount: Int
+) -> Int {
+  var acpi = AcpiInterpreter(host: host)
+  guard acpi.load(PinnedTable(bytes: UnsafeRawBufferPointer(start: table, count: length))) == nil
+  else { return 0 }
+  guard case .success(let count) = acpiSmartBatterySubsystems(
+    &acpi,
+    subsystems: UnsafeMutableBufferPointer(start: subsystems, count: subsystemCount))
+  else { return 0 }
+  var total = count
+  if count != 0 {
+    total += subsystems[0].configuration.maximumBatteries
+    total += subsystems[0].configuration.hasSystemManagerOrSelector ? 1 : 0
+  }
+  let controllers = UnsafeMutableBufferPointer<AcpiSmbusHostController>.allocate(capacity: 1)
+  defer { controllers.deallocate() }
+  if case .success(let controllerCount) = acpiSmbusHostControllers(&acpi, controllers: controllers),
+    controllerCount != 0
+  {
+    total += Int(controllers[0].embeddedControllerOffset) + Int(controllers[0].queryValue)
+  }
+  return total
+}
+
 // Instantiates power-source static/topology decoding in the embedded object
 // profile. `_PSR` remains a runtime machine read outside the boot scan.
 public func acpiPowerSourceProfile(
@@ -366,15 +403,61 @@ public func acpiPowerSourceProfile(
     var total = tables.sourceCount + tables.consumerReferenceCount + tables.redundancyReferenceCount
     if tables.sourceCount != 0 {
       let source = sources[0].node
+      var initialOnline: Bool?
+      var initialOutput: UInt32?
       if case .success(let online) = acpiPowerSourceOnline(&acpi, powerSource: source) {
+        initialOnline = online
         total += online ? 1 : 0
       }
       if case .success(let status) = acpiPowerSourceCurrentStatus(&acpi, powerSource: source) {
+        initialOutput = status.currentOutputMilliwatts
         total += Int(truncatingIfNeeded: status.currentOutputMilliwatts)
       }
       _ = acpiPowerSourceSetStatusThreshold(
         &acpi, powerSource: source, threshold: .clearAll, value: 0,
         maximumOutputMilliwatts: sources[0].maximumOutputMilliwatts)
+
+      let replacementRow = UnsafeMutableBufferPointer<AcpiPowerSourceInformation>.allocate(
+        capacity: 1)
+      let replacementBytes = UnsafeMutableBufferPointer<UInt8>.allocate(
+        capacity: max(1, byteCount))
+      defer {
+        replacementRow.deallocate()
+        replacementBytes.deallocate()
+      }
+      if case .success(let replacement) = acpiEvaluatePowerSourceInformation(
+        &acpi, powerSource: source, row: replacementRow, stringBytes: replacementBytes)
+      {
+        total += replacement.stringByteCount + (replacement.information == nil ? 0 : 1)
+      }
+
+      // Instantiate the fixed power-source event table and its generic Notify
+      // path. The arrays are boot-time storage in this profile; production
+      // callers pin the same shapes in composition memory.
+      var slots = [AcpiPowerSourceEventSlot](repeating: AcpiPowerSourceEventSlot(), count: 1)
+      var nodeBuckets = [Int](repeating: -1, count: 1)
+      var sourceBuckets = [Int](repeating: -1, count: 1)
+      slots.withUnsafeMutableBufferPointer { slotBuffer in
+        nodeBuckets.withUnsafeMutableBufferPointer { nodeBuffer in
+          sourceBuckets.withUnsafeMutableBufferPointer { sourceBuffer in
+            if var events = AcpiPowerSourceEventTable(
+              slots: slotBuffer, nodeBuckets: nodeBuffer, sourceBuckets: sourceBuffer),
+              events.bind(
+                node: source, source: 0, online: initialOnline,
+                currentOutputMilliwatts: initialOutput, informationValid: true)
+            {
+              switch events.notify(&acpi, node: source, value: 0x80) {
+              case .onlineUnchanged(_, let online), .onlineChanged(_, let online):
+                total += online ? 1 : 0
+              case .unboundNode, .unsupportedNotify, .informationChanged, .onlineInvalidated,
+                .currentOutputUnchanged, .currentOutputChanged, .currentOutputInvalidated:
+                total += 1
+              }
+              total += events.count
+            }
+          }
+        }
+      }
     }
     return total
   }
@@ -403,13 +486,19 @@ public func acpiPowerMeterProfile(
     var total = tables.meterCount + tables.stringByteCount + tables.meteredReferenceCount
     if tables.meterCount != 0 {
       let meter = meters[0]
+      var initialMeasurement: UInt32?
+      var initialInterval: UInt32?
+      var initialLimit: UInt32?
       if case .success(let measurement) = acpiPowerMeterMeasurement(&acpi, meter: meter.node) {
+        initialMeasurement = measurement
         total += Int(truncatingIfNeeded: measurement)
       }
       if case .success(let interval) = acpiPowerMeterAveragingInterval(&acpi, meter: meter.node) {
+        initialInterval = interval
         total += Int(truncatingIfNeeded: interval)
       }
       if case .success(let limit) = acpiPowerMeterHardwareLimit(&acpi, meter: meter.node) {
+        initialLimit = limit
         total += Int(truncatingIfNeeded: limit)
       }
       _ = acpiPowerMeterSetTripPoints(&acpi, meter: meter.node, upper: 0xffff_ffff, lower: 0)
@@ -418,6 +507,51 @@ public func acpiPowerMeterProfile(
       _ = acpiPowerMeterSetHardwareLimit(
         &acpi, meter: meter.node, limit: meter.minimumHardwareLimit,
         minimum: meter.minimumHardwareLimit, maximum: meter.maximumHardwareLimit)
+
+      let replacementRow = UnsafeMutableBufferPointer<AcpiPowerMeterCapabilities>.allocate(
+        capacity: 1)
+      let replacementBytes = UnsafeMutableBufferPointer<UInt8>.allocate(
+        capacity: max(1, byteCount))
+      defer {
+        replacementRow.deallocate()
+        replacementBytes.deallocate()
+      }
+      if case .success(let replacement) = acpiEvaluatePowerMeterCapabilities(
+        &acpi, meter: meter.node, row: replacementRow, stringBytes: replacementBytes)
+      {
+        total += replacement.stringByteCount + (replacement.capabilities == nil ? 0 : 1)
+      }
+
+      // Instantiate the fixed power-meter event table and its generic Notify
+      // path. The arrays are boot-time storage in this profile; production
+      // callers pin the same shapes in composition memory.
+      var slots = [AcpiPowerMeterEventSlot](repeating: AcpiPowerMeterEventSlot(), count: 1)
+      var nodeBuckets = [Int](repeating: -1, count: 1)
+      var meterBuckets = [Int](repeating: -1, count: 1)
+      slots.withUnsafeMutableBufferPointer { slotBuffer in
+        nodeBuckets.withUnsafeMutableBufferPointer { nodeBuffer in
+          meterBuckets.withUnsafeMutableBufferPointer { meterBuffer in
+            if var events = AcpiPowerMeterEventTable(
+              slots: slotBuffer, nodeBuckets: nodeBuffer, meterBuckets: meterBuffer),
+              events.bind(
+                node: meter.node, meter: 0, measurement: initialMeasurement,
+                hardwareLimit: initialLimit, averagingInterval: initialInterval,
+                capabilitiesValid: true)
+            {
+              switch events.notify(&acpi, node: meter.node, value: 0x81) {
+              case .measurementUnchanged(_, let measurement), .measurementChanged(_, let measurement):
+                total += Int(truncatingIfNeeded: measurement)
+              case .unboundNode, .unsupportedNotify, .capabilitiesChanged,
+                .measurementInvalidated, .hardwareLimitUnchanged, .hardwareLimitChanged,
+                .hardwareLimitInvalidated, .hardwareLimitEnforced, .averagingIntervalUnchanged,
+                .averagingIntervalChanged, .averagingIntervalInvalidated:
+                total += 1
+              }
+              total += events.count
+            }
+          }
+        }
+      }
     }
     return total
   }
@@ -591,5 +725,34 @@ public func acpiDevicePowerControlProfile(
       total += 1
     }
   }
+  return total
+}
+
+// Instantiates control-method console-button evidence and exact Notify
+// classification in the embedded object profile. FADT fixed-register access
+// and wake policy remain machine composition.
+public func acpiConsoleButtonProfile(
+  _ host: ProfileHost, _ table: UnsafeRawPointer, _ length: Int,
+  _ buttons: UnsafeMutablePointer<AcpiConsoleButton>, _ buttonCount: Int
+) -> Int {
+  var acpi = AcpiInterpreter(host: host)
+  guard acpi.load(PinnedTable(bytes: UnsafeRawBufferPointer(start: table, count: length))) == nil
+  else { return 0 }
+  var total = 0
+  if case .success(let count) = acpiConsoleButtons(
+    &acpi,
+    buttons: UnsafeMutableBufferPointer(start: buttons, count: buttonCount))
+  {
+    total += count
+    if count != 0 {
+      total += buttons[0].kind == .power ? 1 : 2
+      switch acpiConsoleButtonNotify(kind: buttons[0].kind, value: 0x80) {
+      case .workingStateRequest: total += 1
+      case .wake, .unsupported: break
+      }
+    }
+  }
+  total += acpiConsoleButtonSupport(flagSet: false, devicePresent: total != 0) == .fixedHardware
+    ? 1 : 0
   return total
 }

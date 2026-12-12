@@ -297,6 +297,138 @@ public func acpiPowerSources<Host: AcpiHost>(
       consumerReferenceCount: consumerCount, redundancyReferenceCount: redundancyCount))
 }
 
+private func initializePowerSourceStrings(
+  _ strings: [[UInt8]], byteAt: inout Int,
+  stringBytes: UnsafeMutableBufferPointer<UInt8>
+) -> (starts: [Int], counts: [Int]) {
+  var starts: [Int] = []
+  var counts: [Int] = []
+  starts.reserveCapacity(3)
+  counts.reserveCapacity(3)
+  for text in strings {
+    starts.append(byteAt)
+    counts.append(text.count)
+    for byte in text {
+      stringBytes.initializeElement(at: byteAt, to: byte)
+      byteAt += 1
+    }
+  }
+  while starts.count < 3 {
+    starts.append(byteAt)
+    counts.append(0)
+  }
+  return (starts, counts)
+}
+
+/// One power source's replacement `_PIF` evidence.
+///
+/// Power values are exact milliwatt DWORDs with ACPI's all-ones unavailable
+/// marker preserved. The identifying strings are byte slices in the scratch
+/// flat string storage supplied to the evaluation, without terminators.
+public struct AcpiPowerSourceInformation: Equatable, Sendable {
+  public let node: AcpiNodeID
+  public let stateBits: UInt32
+  public let maximumOutputMilliwatts: UInt32
+  public let maximumInputMilliwatts: UInt32
+  public let modelStart: Int
+  public let modelCount: Int
+  public let serialStart: Int
+  public let serialCount: Int
+  public let oemStart: Int
+  public let oemCount: Int
+
+  public init(
+    node: AcpiNodeID, stateBits: UInt32, maximumOutputMilliwatts: UInt32,
+    maximumInputMilliwatts: UInt32, modelStart: Int, modelCount: Int,
+    serialStart: Int, serialCount: Int, oemStart: Int, oemCount: Int
+  ) {
+    self.node = node
+    self.stateBits = stateBits
+    self.maximumOutputMilliwatts = maximumOutputMilliwatts
+    self.maximumInputMilliwatts = maximumInputMilliwatts
+    self.modelStart = modelStart
+    self.modelCount = modelCount
+    self.serialStart = serialStart
+    self.serialCount = serialCount
+    self.oemStart = oemStart
+    self.oemCount = oemCount
+  }
+
+  public var redundant: Bool { stateBits & 1 != 0 }
+  public var sharedAcrossMachines: Bool { stateBits & 2 != 0 }
+  public var outputIsUnavailable: Bool {
+    maximumOutputMilliwatts == AcpiPowerSource.unavailablePower
+  }
+  public var inputIsUnavailable: Bool {
+    maximumInputMilliwatts == AcpiPowerSource.unavailablePower
+  }
+}
+
+/// The outcome of one `_PIF` replacement evaluation. Nil information means
+/// the power source currently has no `_PIF` object, not that the power source
+/// itself disappeared; topology and source lifetime remain composition.
+public struct AcpiPowerSourceInformationReplacement: Equatable, Sendable {
+  public let information: AcpiPowerSourceInformation?
+  public let stringByteCount: Int
+
+  public init(information: AcpiPowerSourceInformation?, stringByteCount: Int) {
+    self.information = information
+    self.stringByteCount = stringByteCount
+  }
+}
+
+/// Re-evaluate one power source's `_PIF` object after firmware reports the
+/// power source changed.
+///
+/// The replacement uses the boot decoder's six-element shape, reserved state
+/// bits, DWORD and unterminated-string validation. `_PSR` must still exist so
+/// arbitrary device input cannot become power-source evidence. `_PCL` and
+/// `_PRL` are not re-read: ACPI's notification names `_PIF` replacement, not
+/// powered-consumer or redundancy topology replacement. The caller supplies
+/// one uninitialized row and flat scratch bytes; nothing is written when the
+/// object is absent, malformed or too large. AML evaluation may allocate, so
+/// composition serializes this with its immutable publication replacement
+/// before committing event-table validity.
+public func acpiEvaluatePowerSourceInformation<Host: AcpiHost>(
+  _ acpi: inout AcpiInterpreter<Host>, powerSource node: AcpiNodeID,
+  row: UnsafeMutableBufferPointer<AcpiPowerSourceInformation>,
+  stringBytes: UnsafeMutableBufferPointer<UInt8>
+) -> Result<AcpiPowerSourceInformationReplacement, AcpiPowerSourceFailure> {
+  guard acpi.kind(of: node) == .device else { return .failure(.absent) }
+  guard acpi.ownObject(node, acpiName("_PSR")) != nil else {
+    return .failure(.malformedPowerSource)
+  }
+  let value: AcpiValue?
+  switch acpiPowerSourceValue(&acpi, device: node, name: acpiName("_PIF")) {
+  case .success(let found): value = found
+  case .failure(let failure): return .failure(failure)
+  }
+  guard let value else {
+    return .success(AcpiPowerSourceInformationReplacement(information: nil, stringByteCount: 0))
+  }
+  var pending = PendingPowerSource(node: node)
+  guard acpiPowerSourceInformation(&acpi, into: &pending, value: value) else {
+    return .failure(.malformedPowerSource)
+  }
+  var byteCount = 0
+  for text in pending.strings { byteCount += text.count }
+  guard !row.isEmpty, byteCount <= stringBytes.count else { return .failure(.capacity) }
+  var byteAt = 0
+  let strings = initializePowerSourceStrings(
+    pending.strings, byteAt: &byteAt, stringBytes: stringBytes)
+  row.initializeElement(
+    at: 0,
+    to: AcpiPowerSourceInformation(
+      node: node, stateBits: pending.stateBits,
+      maximumOutputMilliwatts: pending.output ?? 0,
+      maximumInputMilliwatts: pending.input ?? 0,
+      modelStart: strings.starts[0], modelCount: strings.counts[0],
+      serialStart: strings.starts[1], serialCount: strings.counts[1],
+      oemStart: strings.starts[2], oemCount: strings.counts[2]))
+  return .success(
+    AcpiPowerSourceInformationReplacement(information: row[0], stringByteCount: byteAt))
+}
+
 /// Evaluate a power source's mutable `_PSR` online state.
 ///
 /// This is the runtime read used after ACPI notifies a power-source change.

@@ -383,10 +383,11 @@ private func firmwareTopologyScratchValid(
           memoryRegAt = item.valueAt
           memoryRegLength = item.valueLength
         } else if firmwareTreeName(tree, at: item.nameAt, length: item.nameLength, "status") {
-          guard memoryFields & 4 == 0 else { return .failure(.malformedMemoryAffinity) }
+          guard memoryFields & 4 == 0,
+            let enabled = firmwareTreeStatusEnabled(tree, at: item.valueAt, length: item.valueLength)
+          else { return .failure(.malformedMemoryAffinity) }
           memoryFields |= 4
-          memoryEnabled = firmwareTreeName(
-            tree, at: item.valueAt, length: item.valueLength, "okay", cstring: true)
+          memoryEnabled = enabled
         } else if firmwareTreeName(tree, at: item.nameAt, length: item.nameLength, "numa-node-id") {
           guard !memoryNodeSeen, item.valueLength == 4 else {
             return .failure(.malformedMemoryAffinity)

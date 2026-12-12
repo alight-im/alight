@@ -13,10 +13,12 @@
 ///
 /// Vector memory moves (the SSE legacy encodings and their VEX forms of
 /// MOVUPS/UPD/SS/SD, MOVAPS/APD, MOVDQA/DQU, MOVD/MOVQ, LDDQU and the
-/// low/high half moves, plus the contiguous non-temporal
+/// low/high half moves, the contiguous MOVSLDUP/MOVSHDUP/MOVDDUP
+/// duplicating loads, the VEX/EVEX scalar and tiled broadcast loads, plus
+/// the contiguous non-temporal
 /// MOVNTPS/MOVNTPD/MOVNTDQ stores and MOVNTDQA loads) are
-/// single memory effects of width 4, 8, 16, 32 or 64 bytes whose target is
-/// an XMM/YMM/ZMM register, reported as `register` values of
+/// single memory effects of width 1, 2, 4, 8, 16, 32 or 64 bytes whose
+/// target is an XMM/YMM/ZMM register, reported as `register` values of
 /// `x64MMIOVectorRegisterBase + index`. A vector access never carries its
 /// data in the exit record's scalar data word: the exact bytes flow through
 /// the vCPU's vector-state register set (the standard-format XSAVE image,
@@ -26,12 +28,14 @@
 /// the instruction, the same division of labour as a string port transfer.
 /// `X64VectorState.vectorLaneByteRange` names where each lane lives in that
 /// standard-format image.
-/// Unmasked EVEX whole-image encodings are accepted in the same contract.
+/// Unmasked EVEX whole-image encodings and fixed-width half stores are
+/// accepted in the same contract.
 /// Masked EVEX forms are still refused: their inactive elements make the
 /// architectural memory effects sparse, and one contiguous exit record cannot
 /// represent that without reading or writing device bytes hardware never
-/// touched. MMX forms and the duplicating/shuffling loads are likewise no
-/// plain move of one contiguous memory effect into one register lane image.
+/// touched. MMX forms and the arithmetic shuffling loads are likewise no
+/// plain move or duplication of one contiguous memory effect into one register
+/// lane image.
 public let x64MMIONoTargetRegister = UInt64.max
 
 /// `register` values at or above this base name XMM/YMM/ZMM vector registers
@@ -61,8 +65,12 @@ public struct X64MMIOAccess {
   private let originalRegister: UInt64
   /// Vector writeback shape: 0 none (scalar), 1 whole lanes zero-padded to
   /// the XMM width (or the full maximum vector length for a VEX/EVEX
-  /// encoding), 2 only the
-  /// low lane, 3 only the high lane (the half moves). Value 4 is impossible.
+  /// encoding), 2 only the low lane, 3 only the high lane (the half moves),
+  /// 4 even single-precision lanes duplicated into both lane halves, 5 the
+  /// same duplication from odd lanes and 6 every source double-precision
+  /// lane duplicated into two adjacent lanes. Shapes 7, 8 and 9 broadcast
+  /// one byte, word or doubleword across every lane; shape 10 repeats the
+  /// contiguous whole-lane tile of the memory access across the destination.
   private let vectorShape: UInt8
   /// True for a VEX or EVEX encoding, whose load zeroes every lane to the
   /// machine's maximum vector length rather than only the XMM lanes.
@@ -275,6 +283,7 @@ public struct X64MMIOAccess {
     var immediate: UInt64? = nil
     var target: UInt64? = nil
     var usesModRM = true
+    var consumesMoffs = false
     var usesRegister = true
     var requiresZeroOpcodeDigit = false
     var byteRegisterOperand = false
@@ -361,14 +370,26 @@ public struct X64MMIOAccess {
     case 0xa0, 0xa1:
       guard readFault, !vex else { return nil }
       usesModRM = false
+      consumesMoffs = true
       accessWidth = opcode == 0xa0 ? 1 : operandWidth
       outputWidth = accessWidth
       target = 0
     case 0xa2, 0xa3:
       guard writeFault, !vex else { return nil }
       usesModRM = false
+      consumesMoffs = true
       accessWidth = opcode == 0xa2 ? 1 : operandWidth
       outputWidth = accessWidth
+      target = 0
+    case 0xd7:
+      // XLAT/XLATB: AL is replaced by the byte at the table address. The
+      // faulting address is hardware's already translated evidence, so the
+      // instruction has no ModRM byte or inline address bytes to consume.
+      // Its register effect is exactly a byte load into lane zero of RAX.
+      guard readFault, !vex else { return nil }
+      usesModRM = false
+      accessWidth = 1
+      outputWidth = 1
       target = 0
     case 0x63:
       // MOVSDX exists only in 64-bit mode. In legacy opcode maps 0x63 is ARPL,
@@ -385,7 +406,11 @@ public struct X64MMIOAccess {
         guard let byte = nextByte() else { return nil }
         extended = byte
       }
-      if prefixed, vexMap != 1, extended != 0x2a { return nil }
+      if prefixed, vexMap != 1,
+        !(extended == 0x2a || extended == 0x18 || extended == 0x19 || extended == 0x1a
+          || extended == 0x1b || extended == 0x58 || extended == 0x59 || extended == 0x78
+          || extended == 0x79)
+      { return nil }
       switch extended {
       case 0x38:
         // Three-byte map 0x38. MOVBE is its plain scalar memory move: F0
@@ -515,18 +540,69 @@ public struct X64MMIOAccess {
         // whole-image store. It exists only in the mandatory 0x66 class.
         guard writeFault, vexMap == 1 || !prefixed, class66 else { return nil }
         vectorMove(evex ? UInt64(16) << UInt64(evexLL) : (vex && vexL ? 32 : 16), shape: 1)
+      case 0x78, 0x79, 0x58, 0x59, 0x18, 0x19, 0x1a, 0x1b:
+        // Broadcast loads in the 0x0f 38 map. Their architectural input is
+        // one small contiguous element or tile and every destination lane is
+        // a repetition of those exact bytes, so a lane-tile broadcast is one
+        // serviceable device read even though the register image widens it.
+        // VEX forms are W0 where the architecture encodes a W bit at all;
+        // EVEX uses W1 only for the qword forms. At opcode 0x19 the EVEX W0
+        // and W1 instructions differ in element interpretation but are the
+        // same eight-byte lane replication, as are the two interpretations
+        // of 0x1a and 0x1b.
+        guard readFault, prefixed, vexMap == 2, class66 else { return nil }
+        let imageWidth: UInt64 = evex ? UInt64(16) << UInt64(evexLL) : (vexL ? 32 : 16)
+        switch extended {
+        case 0x78, 0x79:
+          guard !vexW else { return nil }
+          vectorMove(extended == 0x78 ? 1 : 2, shape: extended == 0x78 ? 7 : 8)
+        case 0x58, 0x18:
+          guard !vexW else { return nil }
+          vectorMove(4, shape: 9)
+        case 0x59:
+          guard (evex ? vexW : !vexW) else { return nil }
+          vectorMove(8, shape: 10)
+        case 0x19:
+          guard imageWidth >= 32, evex || !vexW else { return nil }
+          vectorMove(8, shape: 10)
+        case 0x1a:
+          guard imageWidth >= 32, evex || !vexW else { return nil }
+          vectorMove(16, shape: 10)
+        default:
+          guard evex, imageWidth == 64 else { return nil }
+          vectorMove(32, shape: 10)
+        }
+        outputWidth = imageWidth
       case 0x12, 0x16:
-        // MOVLPS/MOVLPD and MOVHPS/MOVHPD loads: eight bytes into the low or
-        // the high lane, the rest of the register image preserved. VEX forms
-        // merge a source register and are already refused by the vvvv check;
-        // the F2/F3 class bytes are the duplicating loads, which are no lane
-        // image of the memory bytes and stay refused here too.
-        guard readFault, !vex, !evex, classNone || class66 else { return nil }
-        vectorMove(8, shape: extended == 0x12 ? 2 : 3)
+        // MOVLPS/MOVLPD and MOVHPS/MOVHPD loads put eight bytes into the
+        // low or high lane and preserve the rest of the register image. The
+        // F3 forms instead load a contiguous single-precision vector and
+        // duplicate each even or odd element into both halves of its lane;
+        // F2 at 0x12 is MOVDDUP, whose input width is half the destination
+        // image because every source double lane is duplicated. VEX forms
+        // of the half loads merge a source register and are already refused
+        // by the vvvv check, while the duplicating forms have that field
+        // reserved exactly like the whole-image moves.
+        guard readFault else { return nil }
+        if classF3 {
+          vectorMove(
+            evex ? UInt64(16) << UInt64(evexLL) : (vex && vexL ? 32 : 16),
+            shape: extended == 0x12 ? 4 : 5)
+        } else if classF2 {
+          guard extended == 0x12 else { return nil }
+          vectorMove(
+            evex ? UInt64(8) << UInt64(evexLL) : (vex && vexL ? 16 : 8),
+            shape: 6)
+        } else {
+          guard !vex, !evex, classNone || class66 else { return nil }
+          vectorMove(8, shape: extended == 0x12 ? 2 : 3)
+        }
       case 0x13, 0x17:
-        // The half stores are a plain eight-byte memory effect; VEX encodes
-        // them without a merge, so they are accepted in either encoding.
-        guard writeFault, classNone || class66, !vexL, !evex else { return nil }
+        // The half stores are a plain eight-byte memory effect; VEX and
+        // EVEX both encode them without a merge. They exist only at the
+        // 128-bit vector length, so VEX.L and EVEX.L'L are reserved here.
+        guard writeFault, classNone || class66, !vexL, !evex || evexLL == 0
+        else { return nil }
         vectorMove(8, shape: extended == 0x13 ? 2 : 3)
       default:
         return nil
@@ -559,7 +635,7 @@ public struct X64MMIOAccess {
       }
       guard consumeModRMDisplacement(modrm) else { return nil }
     } else {
-      guard skipBytes(Int(addressWidth / 8)) else { return nil }
+      guard skipBytes(consumesMoffs ? Int(addressWidth / 8) : 0) else { return nil }
     }
 
     if opcode == 0xc6 || opcode == 0xc7 {
@@ -684,6 +760,74 @@ public struct X64MMIOAccess {
     guard vector, !write, vectorShape != 0 else { return }
     if vectorShape == 2 || vectorShape == 3 {
       writeLane(UInt64(vectorShape - 2), readLane(0))
+      return
+    }
+    if vectorShape == 4 || vectorShape == 5 {
+      // MOVSLDUP/MOVSHDUP. Each 64-bit lane of the contiguous input holds
+      // two single-precision lanes; the selected even or odd one is copied
+      // into both halves of the corresponding destination lane. The input
+      // width is the full destination vector width, unlike MOVDDUP's half.
+      let covered = width / 8
+      let total: UInt64 = vexEncoding ? 8 : 2
+      for laneIndex in 0..<total {
+        var value: UInt64 = 0
+        if laneIndex < covered {
+          let source = readLane(laneIndex)
+          let element = vectorShape == 4 ? source & 0xffff_ffff : source >> 32
+          value = element | element << 32
+        }
+        writeLane(laneIndex, value)
+      }
+      return
+    }
+    if vectorShape == 6 {
+      // MOVDDUP. Source lane zero feeds destination lanes zero and one,
+      // source lane one feeds lanes two and three and so on; therefore the
+      // architectural memory access is half as wide as the vector image it
+      // writes. Upper lanes of a narrower VEX/EVEX destination still zero.
+      let writtenLanes = width / 4
+      let total: UInt64 = vexEncoding ? 8 : 2
+      for laneIndex in 0..<total {
+        writeLane(laneIndex, laneIndex < writtenLanes ? readLane(laneIndex / 2) : 0)
+      }
+      return
+    }
+    if vectorShape == 7 || vectorShape == 8 || vectorShape == 9 {
+      // Sub-lane scalar broadcasts. The device read is zero-padded in lane
+      // zero, then its one byte, word or doubleword is repeated through the
+      // whole 64-bit lane. Every lane of the destination vector width writes
+      // that repeated lane; VEX/EVEX lanes above it are architecturally zero.
+      let elementBits: UInt64 = vectorShape == 7 ? 8 : (vectorShape == 8 ? 16 : 32)
+      let elementMask = (UInt64(1) << elementBits) - 1
+      let element = readLane(0) & elementMask
+      var repeated: UInt64 = 0
+      var shift: UInt64 = 0
+      while shift < 64 {
+        repeated |= element << shift
+        shift += elementBits
+      }
+      let active = outputWidth / 8
+      let total: UInt64 = vexEncoding ? 8 : 2
+      for laneIndex in 0..<total {
+        writeLane(laneIndex, laneIndex < active ? repeated : 0)
+      }
+      return
+    }
+    if vectorShape == 10 {
+      // Whole-lane tiled broadcasts. A tile of one, two or four 64-bit
+      // memory lanes repeats by lane number through the destination width:
+      // destination lane n reads memory lane n modulo the tile lane count.
+      // This one shape covers the qword broadcasts as well as the wider
+      // floating-point broadcast tiles, whose element typing does not change
+      // any transferred bit.
+      let tileLanes = width / 8
+      let active = outputWidth / 8
+      let total: UInt64 = vexEncoding ? 8 : 2
+      for laneIndex in 0..<total {
+        writeLane(
+          laneIndex,
+          laneIndex < active ? readLane(laneIndex % tileLanes) : 0)
+      }
       return
     }
     let covered: UInt64 = width <= 8 ? 1 : width / 8

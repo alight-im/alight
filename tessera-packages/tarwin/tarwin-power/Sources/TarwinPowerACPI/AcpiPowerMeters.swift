@@ -81,6 +81,67 @@ public struct AcpiPowerMeter: Equatable, Sendable {
   public var reportsOnlyWhileDischarging: Bool { supportedCapabilityBits & 0x100 != 0 }
 }
 
+/// One power meter's replacement `_PMC` evidence after Notify 0x80.
+///
+/// This is the capability half of `AcpiPowerMeter`, without `_PMD` topology:
+/// ACPI's capabilities notification does not say the metered-device list
+/// changed. String positions address the scratch byte output passed to
+/// `acpiEvaluatePowerMeterCapabilities`.
+public struct AcpiPowerMeterCapabilities: Equatable, Sendable {
+  public let node: AcpiNodeID
+  public let supportedCapabilityBits: UInt32
+  public let measurementType: AcpiPowerMeterMeasurementType
+  /// Accuracy in thousandths of a percent.
+  public let measurementAccuracy: UInt32
+  public let measurementSamplingMilliseconds: UInt32
+  public let minimumAveragingMilliseconds: UInt32
+  public let maximumAveragingMilliseconds: UInt32
+  public let hysteresisMargin: UInt32
+  public let hardwareLimitConfigurable: Bool
+  public let minimumHardwareLimit: UInt32
+  public let maximumHardwareLimit: UInt32
+  public let modelStart: Int
+  public let modelCount: Int
+  public let serialStart: Int
+  public let serialCount: Int
+  public let oemStart: Int
+  public let oemCount: Int
+
+  public init(
+    node: AcpiNodeID, supportedCapabilityBits: UInt32,
+    measurementType: AcpiPowerMeterMeasurementType, measurementAccuracy: UInt32,
+    measurementSamplingMilliseconds: UInt32, minimumAveragingMilliseconds: UInt32,
+    maximumAveragingMilliseconds: UInt32, hysteresisMargin: UInt32,
+    hardwareLimitConfigurable: Bool, minimumHardwareLimit: UInt32,
+    maximumHardwareLimit: UInt32, modelStart: Int, modelCount: Int,
+    serialStart: Int, serialCount: Int, oemStart: Int, oemCount: Int
+  ) {
+    self.node = node
+    self.supportedCapabilityBits = supportedCapabilityBits
+    self.measurementType = measurementType
+    self.measurementAccuracy = measurementAccuracy
+    self.measurementSamplingMilliseconds = measurementSamplingMilliseconds
+    self.minimumAveragingMilliseconds = minimumAveragingMilliseconds
+    self.maximumAveragingMilliseconds = maximumAveragingMilliseconds
+    self.hysteresisMargin = hysteresisMargin
+    self.hardwareLimitConfigurable = hardwareLimitConfigurable
+    self.minimumHardwareLimit = minimumHardwareLimit
+    self.maximumHardwareLimit = maximumHardwareLimit
+    self.modelStart = modelStart
+    self.modelCount = modelCount
+    self.serialStart = serialStart
+    self.serialCount = serialCount
+    self.oemStart = oemStart
+    self.oemCount = oemCount
+  }
+
+  public var supportsMeasurement: Bool { supportedCapabilityBits & 1 != 0 }
+  public var supportsTripPoints: Bool { supportedCapabilityBits & 2 != 0 }
+  public var supportsHardwareLimit: Bool { supportedCapabilityBits & 4 != 0 }
+  public var supportsHardwareLimitEnforcedNotify: Bool { supportedCapabilityBits & 8 != 0 }
+  public var reportsOnlyWhileDischarging: Bool { supportedCapabilityBits & 0x100 != 0 }
+}
+
 /// How much caller-pinned output `acpiPowerMeters` filled.
 public struct AcpiPowerMeterTables: Equatable, Sendable {
   public let meterCount: Int
@@ -126,6 +187,32 @@ private struct PendingPowerMeter {
   var metered: [AcpiNodeID] = []
 }
 
+/// Copy one row's three flat strings and answer their start/count pairs.
+/// `_PMC` carries exactly three strings; absent optional string content is
+/// represented as an empty range at the current byte position.
+private func initializePowerMeterStrings(
+  _ strings: [[UInt8]], byteAt: inout Int,
+  stringBytes: UnsafeMutableBufferPointer<UInt8>
+) -> (starts: [Int], counts: [Int]) {
+  var starts: [Int] = []
+  var counts: [Int] = []
+  starts.reserveCapacity(3)
+  counts.reserveCapacity(3)
+  for text in strings {
+    starts.append(byteAt)
+    counts.append(text.count)
+    for byte in text {
+      stringBytes.initializeElement(at: byteAt, to: byte)
+      byteAt += 1
+    }
+  }
+  while starts.count < 3 {
+    starts.append(byteAt)
+    counts.append(0)
+  }
+  return (starts, counts)
+}
+
 private func acpiPowerMeterValue<Host: AcpiHost>(
   _ acpi: inout AcpiInterpreter<Host>, device node: AcpiNodeID, name: [UInt8]
 ) -> Result<AcpiValue?, AcpiPowerMeterFailure> {
@@ -151,7 +238,7 @@ private func acpiPowerMeterString<Host: AcpiHost>(
   return text.bytes
 }
 
-private func acpiPowerMeterCapabilities<Host: AcpiHost>(
+private func acpiDecodePowerMeterCapabilities<Host: AcpiHost>(
   _ acpi: inout AcpiInterpreter<Host>, into row: inout PendingPowerMeter, value: AcpiValue
 ) -> Bool {
   guard case .package(let package) = value, package.elements.count == 14,
@@ -233,7 +320,7 @@ private func acpiPendingPowerMeter<Host: AcpiHost>(
   }
   guard let capabilitiesValue else { return .failure(.malformedPowerMeter) }
   var row = PendingPowerMeter(node: node)
-  guard acpiPowerMeterCapabilities(&acpi, into: &row, value: capabilitiesValue) else {
+  guard acpiDecodePowerMeterCapabilities(&acpi, into: &row, value: capabilitiesValue) else {
     return .failure(.malformedPowerMeter)
   }
   if let meteredValue {
@@ -280,22 +367,10 @@ public func acpiPowerMeters<Host: AcpiHost>(
   var byteAt = 0
   var referenceAt = 0
   for (index, row) in pending.enumerated() {
-    var starts: [Int] = []
-    var counts: [Int] = []
-    starts.reserveCapacity(3)
-    counts.reserveCapacity(3)
-    for text in row.strings {
-      starts.append(byteAt)
-      counts.append(text.count)
-      for byte in text {
-        stringBytes.initializeElement(at: byteAt, to: byte)
-        byteAt += 1
-      }
-    }
-    while starts.count < 3 {
-      starts.append(byteAt)
-      counts.append(0)
-    }
+    let strings = initializePowerMeterStrings(
+      row.strings, byteAt: &byteAt, stringBytes: stringBytes)
+    let starts = strings.starts
+    let counts = strings.counts
     let firstReference = referenceAt
     for reference in row.metered {
       meteredDevices.initializeElement(at: referenceAt, to: reference)
@@ -317,6 +392,72 @@ public func acpiPowerMeters<Host: AcpiHost>(
     AcpiPowerMeterTables(
       meterCount: pending.count, stringByteCount: stringCount,
       meteredReferenceCount: referenceCount))
+}
+
+/// The replacement capability evidence of one power meter after Notify 0x80.
+/// Nil capabilities means the node does not currently carry `_PMC`; a meter
+/// can cease to be a meter when its firmware or BMC hardware changes. The
+/// byte count is the exact flat string storage the replacement used.
+public struct AcpiPowerMeterCapabilitiesReplacement: Equatable, Sendable {
+  public let capabilities: AcpiPowerMeterCapabilities?
+  public let stringByteCount: Int
+
+  public init(capabilities: AcpiPowerMeterCapabilities?, stringByteCount: Int) {
+    self.capabilities = capabilities
+    self.stringByteCount = stringByteCount
+  }
+}
+
+/// Re-evaluate one power meter's `_PMC` object into uninitialized scratch.
+///
+/// This is the serialized notifier-path counterpart of the cold scan's
+/// capability half. The same package shape, unit, reserved-bit, range and
+/// flat-string validation applies. `row` must have at least one element and
+/// the replacement strings are packed from byte zero only after the complete
+/// object validates. Capacity failure and malformed firmware leave both
+/// scratch buffers untouched. `_PMD` is deliberately not re-read: ACPI's
+/// Notify 0x80 replaces capabilities, not metered-device topology.
+///
+/// Committing the replacement into the machine's power-meter table is machine
+/// composition. This function neither compares with nor mutates that table.
+public func acpiEvaluatePowerMeterCapabilities<Host: AcpiHost>(
+  _ acpi: inout AcpiInterpreter<Host>, meter node: AcpiNodeID,
+  row: UnsafeMutableBufferPointer<AcpiPowerMeterCapabilities>,
+  stringBytes: UnsafeMutableBufferPointer<UInt8>
+) -> Result<AcpiPowerMeterCapabilitiesReplacement, AcpiPowerMeterFailure> {
+  guard acpi.kind(of: node) == .device else { return .failure(.absent) }
+  let value: AcpiValue?
+  switch acpiPowerMeterValue(&acpi, device: node, name: acpiName("_PMC")) {
+  case .success(let found): value = found
+  case .failure(let failure): return .failure(failure)
+  }
+  guard let value else {
+    return .success(AcpiPowerMeterCapabilitiesReplacement(capabilities: nil, stringByteCount: 0))
+  }
+  var pending = PendingPowerMeter(node: node)
+  guard acpiDecodePowerMeterCapabilities(&acpi, into: &pending, value: value) else {
+    return .failure(.malformedPowerMeter)
+  }
+  var byteCount = 0
+  for text in pending.strings { byteCount += text.count }
+  guard !row.isEmpty, byteCount <= stringBytes.count else { return .failure(.capacity) }
+  var byteAt = 0
+  let strings = initializePowerMeterStrings(
+    pending.strings, byteAt: &byteAt, stringBytes: stringBytes)
+  row.initializeElement(
+    at: 0,
+    to: AcpiPowerMeterCapabilities(
+      node: node, supportedCapabilityBits: pending.capabilities, measurementType: pending.type,
+      measurementAccuracy: pending.accuracy, measurementSamplingMilliseconds: pending.sampling,
+      minimumAveragingMilliseconds: pending.minimumAveraging,
+      maximumAveragingMilliseconds: pending.maximumAveraging,
+      hysteresisMargin: pending.hysteresis, hardwareLimitConfigurable: pending.configurable,
+      minimumHardwareLimit: pending.minimumLimit, maximumHardwareLimit: pending.maximumLimit,
+      modelStart: strings.starts[0], modelCount: strings.counts[0],
+      serialStart: strings.starts[1], serialCount: strings.counts[1],
+      oemStart: strings.starts[2], oemCount: strings.counts[2]))
+  return .success(
+    AcpiPowerMeterCapabilitiesReplacement(capabilities: row[0], stringByteCount: byteAt))
 }
 
 private func acpiPowerMeterInvoke<Host: AcpiHost>(

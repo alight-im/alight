@@ -425,13 +425,12 @@ extension KernelCallContext: WaitCallContext {
     machine.schedule(event, deadline: deadline)
   }
 
-  /// Sleep until the ticket completes. The reference an `Object.wait` held
-  /// on its object is released here, by the thread that took it and outside
-  /// every lock.
+  /// Sleep until the ticket completes. Object-wait lifetime is settled by
+  /// `finishedObjectWait` rather than this shared parking primitive: the
+  /// non-parking split system-call edge reaches the same terminal completion
+  /// without passing through `park`, while `Sync.wait` has no object pin.
   public func park(_ ticket: SleepTicket) -> WaitEnd {
-    let end = machine.park(ticket)
-    releasePin()
-    return end
+    machine.park(ticket)
   }
 
   // Invariant: `space` is the pinned object space; the pin's reference passes
@@ -445,6 +444,17 @@ extension KernelCallContext: WaitCallContext {
 extension KernelCallContext: ObjectWaitParkContext {
   // Invariant: `space` is the pinned object space; its wait tables outlive it.
   public var objectWaits: UnsafePointer<AddressQueue> { unsafe space.pointee.objectWaits }
+
+  /// Settle the calling thread's object-wait lifetime at the terminal edge
+  /// that consumes its ticket. Wake publication may have run on another
+  /// thread, so the parked or restarted caller releases the reference here,
+  /// outside the wait table and object locks, exactly once. A second terminal
+  /// completion finds no reservation and is inert.
+  // Invariant: `space` is the pinned object space; the pin's reference passes
+  // to `releasePin`, which releases it once.
+  public func finishedObjectWait(_ ticket: SleepTicket, reason: WaitEnd) {
+    releasePin()
+  }
 
   /// Revalidate the exact generation that currently owns a wait and require
   /// it still to name the same object with Wait. This is the publication-time

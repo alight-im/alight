@@ -163,7 +163,7 @@ private func twoNodeTree(
   memoryNodeIDs: [UInt32?] = [0, 1],
   matrixBytes: [UInt8]? = twoNodeMatrix(),
   disabledCPU: Bool = false,
-  disabledMemory: Bool = false
+  memoryStatus: String? = nil
 ) -> Bytes {
   var writer = TreeWriter()
   writer.begin("")
@@ -195,7 +195,7 @@ private func twoNodeTree(
   writer.begin("memory@80000000")
   writer.property("device_type", TreeWriter.string("memory"))
   writer.property("reg", TreeWriter.words([0x8000_0000, 0x4000_0000]))
-  if disabledMemory { writer.property("status", TreeWriter.string("disabled")) }
+  if let memoryStatus { writer.property("status", TreeWriter.string(memoryStatus)) }
   if memoryNodeIDs.count > 1, let node = memoryNodeIDs[1] { writer.cells("numa-node-id", [node]) }
   writer.end()
 
@@ -315,13 +315,36 @@ nonisolated(unsafe) private let fourLogicalCPUs = [
   let scratch = NodeTopologyScratch(logical: logical)
   defer { _ = scratch }
   let result = scratch.tree(twoNodeTree(
-    cpuNodeIDs: [0, 0, 1, nil], disabledCPU: true, disabledMemory: true))
+    cpuNodeIDs: [0, 0, 1, nil], disabledCPU: true, memoryStatus: "disabled"))
   guard case .success(.some(let topology)) = result else {
     Issue.record("expected topology, got \(result)")
     return
   }
   #expect(topology.cpuCount == 3)
   #expect(topology.node(ofCPU: 2) == 1)
+  #expect(topology.node(forMemoryBase: 0x9000_0000, length: 0x1000) == nil)
+}
+
+@Test func malformedDeviceTreeMemoryStatusFailsTheWholeTopology() {
+  let scratch = NodeTopologyScratch(logical: fourLogicalCPUs)
+  defer { _ = scratch }
+  if case .failure(let failure) = scratch.tree(twoNodeTree(memoryStatus: "sometimes")) {
+    #expect(failure == .malformedMemoryAffinity)
+  } else {
+    Issue.record("malformed memory status accepted")
+  }
+}
+
+@Test func reservedDeviceTreeMemoryStatusIsDisabledNotMalformed() {
+  let logical = Array(fourLogicalCPUs.dropLast())
+  let scratch = NodeTopologyScratch(logical: logical)
+  defer { _ = scratch }
+  let result = scratch.tree(twoNodeTree(
+    cpuNodeIDs: [0, 0, 1, nil], disabledCPU: true, memoryStatus: "reserved"))
+  guard case .success(.some(let topology)) = result else {
+    Issue.record("reserved memory status was not admitted as disabled")
+    return
+  }
   #expect(topology.node(forMemoryBase: 0x9000_0000, length: 0x1000) == nil)
 }
 

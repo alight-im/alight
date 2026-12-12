@@ -2,6 +2,16 @@ import XCTest
 
 @testable import TarwinPowerACPI
 
+private func wakeBuffer(_ bytes: [UInt8]) -> [UInt8] {
+  [0x11] + wakePackageLength(wakeInteger(UInt32(bytes.count)) + bytes)
+}
+
+private func oscDwordBytes(_ first: UInt32, _ second: UInt32) -> [UInt8] {
+  [first, second].flatMap { value in
+    (0..<4).map { UInt8(truncatingIfNeeded: value >> (8 * $0)) }
+  }
+}
+
 final class AcpiBatteryControlTests: XCTestCase {
   private func objectInteger(_ acpi: inout Firmware, _ path: String) -> UInt64? {
     guard let node = acpi.lookup(Array(path.utf8)),
@@ -10,9 +20,18 @@ final class AcpiBatteryControlTests: XCTestCase {
     return value
   }
 
+  private func objectBuffer(_ acpi: inout Firmware, _ path: String) -> [UInt8]? {
+    guard let node = acpi.lookup(Array(path.utf8)),
+      case .success(.buffer(let value)) = acpi.evaluate(node)
+    else { return nil }
+    return value.bytes
+  }
+
   private func batteryDevice(
     maintenanceStatus: UInt32 = 0x39, maintenanceCapabilities: UInt32 = 0x3f,
-    powerCapabilities: UInt32 = 3, malformedMaintenance: Bool = false
+    powerCapabilities: UInt32 = 3, malformedMaintenance: Bool = false,
+    oscStatus: UInt32 = 0, oscReturnedCapabilities: UInt32 = 0xa5a5_5a5a,
+    malformedOscAnswer: Bool = false
   ) -> [UInt8] {
     var body = wakeMethod0("_BST", returning: wakePackage([
       wakeInteger(2), wakeInteger(100), wakeInteger(4_000), wakeInteger(12_000),
@@ -65,6 +84,17 @@ final class AcpiBatteryControlTests: XCTestCase {
     body += wakeName("BTPV", wakeInteger(0xaaaa_0008))
     body += wakeMethod(
       "_BTP", argumentCount: 1, body: wakeStoreArgument(0, to: "BTPV"))
+    body += wakeName("OUID", wakeBuffer([UInt8](repeating: 0, count: 16)))
+    body += wakeName("OREV", wakeInteger(0xaaaa_0009))
+    body += wakeName("OCNT", wakeInteger(0xaaaa_000a))
+    body += wakeName("OCAP", wakeBuffer([UInt8](repeating: 0, count: 8)))
+    let oscAnswer = malformedOscAnswer
+      ? wakeInteger(1) : wakeBuffer(oscDwordBytes(oscStatus, oscReturnedCapabilities))
+    body += wakeMethod(
+      "_OSC", argumentCount: 4,
+      body: wakeStoreArgument(0, to: "OUID") + wakeStoreArgument(1, to: "OREV")
+        + wakeStoreArgument(2, to: "OCNT") + wakeStoreArgument(3, to: "OCAP")
+        + wakeReturn(oscAnswer))
     return wakeDevice("BAT0", body)
   }
 
@@ -123,6 +153,81 @@ final class AcpiBatteryControlTests: XCTestCase {
       try acpiBatteryTime(&acpi, battery: battery, dischargeRate: 0).get(), 0xffff_ffff)
     try acpiBatterySetTripPoint(&acpi, battery: battery, capacity: 1_234).get()
     XCTAssertEqual(objectInteger(&acpi, "\\_SB.BAT0.BTPV"), 1_234)
+  }
+
+  func testBatteryOscSendsExactUuidRevisionCountCapabilitiesAndPreservesReturn() throws {
+    var acpi = loaded(wakeDefinitionBlock(batteryDevice()))
+    let battery = try XCTUnwrap(acpi.lookup(Array("\\_SB.BAT0".utf8)))
+    let support = AcpiBatteryOscSupport(
+      revisedGranularity: true, wakeOnLowBatteryUserPreference: true,
+      powerDeliveryCapabilityThresholdNotifications: true)
+    XCTAssertEqual(support.capabilityBits, 7)
+
+    let result = try acpiBatteryOscCapabilities(
+      &acpi, battery: battery, query: true, support: support).get()
+    XCTAssertEqual(result.statusBits, 0)
+    XCTAssertFalse(result.oscFailed)
+    XCTAssertFalse(result.unrecognizedUUID)
+    XCTAssertFalse(result.unrecognizedRevision)
+    XCTAssertFalse(result.capabilitiesMasked)
+    XCTAssertEqual(result.returnedCapabilityBits, 0xa5a5_5a5a)
+
+    XCTAssertEqual(
+      objectBuffer(&acpi, "\\_SB.BAT0.OUID"),
+      [0x8b, 0xc7, 0x8f, 0xf1, 0x15, 0x0f, 0x78, 0x49,
+        0xb7, 0x93, 0x53, 0xf8, 0x33, 0xa1, 0xd3, 0x5b])
+    XCTAssertEqual(objectInteger(&acpi, "\\_SB.BAT0.OREV"), 1)
+    XCTAssertEqual(objectInteger(&acpi, "\\_SB.BAT0.OCNT"), 2)
+    XCTAssertEqual(objectBuffer(&acpi, "\\_SB.BAT0.OCAP"), [1, 0, 0, 0, 7, 0, 0, 0])
+
+    _ = try acpiBatteryOscCapabilities(
+      &acpi, battery: battery, query: false,
+      support: AcpiBatteryOscSupport(
+        revisedGranularity: true, wakeOnLowBatteryUserPreference: false,
+        powerDeliveryCapabilityThresholdNotifications: false)).get()
+    XCTAssertEqual(objectBuffer(&acpi, "\\_SB.BAT0.OCAP"), [0, 0, 0, 0, 1, 0, 0, 0])
+  }
+
+  func testBatteryOscErrorBitsAreExactAndMalformedAnswersAreRefused() throws {
+    for (status, failed, unknownUUID, unknownRevision, masked) in [
+      (UInt32(2), true, false, false, false),
+      (UInt32(4), false, true, false, false),
+      (UInt32(8), false, false, true, false),
+      (UInt32(0x10), false, false, false, true),
+    ] {
+      var acpi = loaded(wakeDefinitionBlock(batteryDevice(oscStatus: status)))
+      let battery = try XCTUnwrap(acpi.lookup(Array("\\_SB.BAT0".utf8)))
+      let result = try acpiBatteryOscCapabilities(
+        &acpi, battery: battery, query: false,
+        support: AcpiBatteryOscSupport(
+          revisedGranularity: false, wakeOnLowBatteryUserPreference: false,
+          powerDeliveryCapabilityThresholdNotifications: false)).get()
+      XCTAssertEqual(result.statusBits, status)
+      XCTAssertEqual(result.oscFailed, failed)
+      XCTAssertEqual(result.unrecognizedUUID, unknownUUID)
+      XCTAssertEqual(result.unrecognizedRevision, unknownRevision)
+      XCTAssertEqual(result.capabilitiesMasked, masked)
+    }
+
+    var reserved = loaded(wakeDefinitionBlock(batteryDevice(oscStatus: 1)))
+    let reservedBattery = try XCTUnwrap(reserved.lookup(Array("\\_SB.BAT0".utf8)))
+    XCTAssertEqual(
+      acpiBatteryOscCapabilities(
+        &reserved, battery: reservedBattery, query: false,
+        support: AcpiBatteryOscSupport(
+          revisedGranularity: false, wakeOnLowBatteryUserPreference: false,
+          powerDeliveryCapabilityThresholdNotifications: false)),
+      .failure(.malformedBattery))
+
+    var wrongType = loaded(wakeDefinitionBlock(batteryDevice(malformedOscAnswer: true)))
+    let wrongTypeBattery = try XCTUnwrap(wrongType.lookup(Array("\\_SB.BAT0".utf8)))
+    XCTAssertEqual(
+      acpiBatteryOscCapabilities(
+        &wrongType, battery: wrongTypeBattery, query: false,
+        support: AcpiBatteryOscSupport(
+          revisedGranularity: false, wakeOnLowBatteryUserPreference: false,
+          powerDeliveryCapabilityThresholdNotifications: false)),
+      .failure(.malformedBattery))
   }
 
   func testInvalidInputsFailClosedBeforeFirmwareMutation() throws {

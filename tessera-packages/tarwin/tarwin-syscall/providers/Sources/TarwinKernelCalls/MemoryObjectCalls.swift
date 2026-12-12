@@ -84,10 +84,15 @@ public struct MemoryObjectCalls<C: MemoryObjectContext>: CallProvider {
       guard words.count == 2, unsafe words[1] % page == 0 else { return Self.error(1) }
       return unsafe Self.result(context.memoryResize(memory: words[0], size: words[1]))
     case TarwinCall.memorySlice:
-      guard words.count == 4, unsafe words[1] % page == 0, unsafe words[2] % page == 0, unsafe words[3] & ~1 == 0
+      guard words.count == 4 else { return Self.error(1) }
+      let offset = unsafe words[1]
+      let length = unsafe words[2]
+      let rawOptions = unsafe words[3]
+      guard offset % page == 0, length != 0, length % page == 0,
+        offset <= UInt64.max - length, rawOptions & ~1 == 0
       else { return Self.error(1) }
       return unsafe Self.result(context.memorySlice(
-        parent: words[0], offset: words[1], length: words[2], options: UInt32(words[3])))
+        parent: words[0], offset: offset, length: length, options: UInt32(rawOptions)))
     case TarwinCall.memoryRead:
       guard words.count == 4,
         unsafe userBufferInRange(words[2], words[3], context.userRange.lowerBound, context.userRange.upperBound)

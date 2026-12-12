@@ -11,6 +11,17 @@ public protocol ObjectWaitContext: WaitQueueContext {
   /// Transfer a pin to the wait only when body returns blocked; release on ready.
   func withWaitObject(name: UInt64, mask: UInt32,
     _ body: (UnsafePointer<ObjectHeader>) -> SplitWaitResult) -> SplitWaitResult
+  /// The thread's object wait reached its terminal completion edge. This is
+  /// where the calling thread drops wait-lifetime state such as its object
+  /// pin; wake publication may have happened on another thread and cannot
+  /// release that state for it.
+  func finishedObjectWait(_ ticket: SleepTicket, reason: WaitEnd)
+}
+
+public extension ObjectWaitContext {
+  /// Compositions without per-thread object lifetime state have nothing to
+  /// settle at the terminal edge.
+  func finishedObjectWait(_ ticket: SleepTicket, reason: WaitEnd) {}
 }
 
 /// Native callers can keep the stack parked until the ticket completes.
@@ -78,6 +89,7 @@ public struct ObjectWaitCalls<C: ObjectWaitContext> {
   // Invariant: The wait queue is the context's stable kernel storage, alive for
   // as long as the context.
   public func complete(_ ticket: SleepTicket, reason: WaitEnd) -> CallResult {
+    context.finishedObjectWait(ticket, reason: reason)
     let result = waitCallCompletion(reason)
     guard reason == .woken else { return CallResult(status: result.status) }
     // The result is the publication that satisfied the wait. Sampling the

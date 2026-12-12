@@ -258,6 +258,40 @@ import TarwinPower
       sleepTypeA: sleepTypeA, sleepTypeB: sleepTypeB)
   }
 
+  /// Whether one system-I/O or memory access has the shape ACPI requires
+  /// for a fixed PM1 register block. The paging-mode-specific half of memory
+  /// validation belongs to the port that performs the access.
+  @_semantics("tarwin.context.any")
+  private func x64ACPIPM1AccessValid(_ access: X64ACPILegacyControlAccess) -> Bool {
+    switch access {
+    case .port(let port, let accessBytes):
+      guard port != 0, accessBytes == 1 || accessBytes == 2, (port & 3) == 0 else { return false }
+      if accessBytes == 1 {
+        return port != UInt16.max && x64PortAccessValid(port &+ 1, width: 1)
+      }
+      return x64PortAccessValid(port, width: 2)
+    case .memory(let physical, let mapped, let accessBytes):
+      guard accessBytes == 1 || accessBytes == 2 else { return false }
+      return x64ACPIRegisterMappingValid(physical: physical, mapped: mapped)
+        && (physical & 3) == 0 && (mapped & 3) == 0
+    }
+  }
+
+  /// Whether two accesses name one PM1 block regardless of byte/word access
+  /// form. PM1a and PM1b are partitions of one logical register, so giving
+  /// both the same block is not a valid partitioned implementation.
+  @_semantics("tarwin.context.any")
+  private func x64ACPIPM1SameBlock(
+    _ lhs: X64ACPILegacyControlAccess, _ rhs: X64ACPILegacyControlAccess
+  ) -> Bool {
+    switch (lhs, rhs) {
+    case (.port(let left, _), .port(let right, _)): return left == right
+    case (.memory(let lp, let lm, _), .memory(let rp, let rm, _)):
+      return lp == rp || lm == rm
+    default: return false
+    }
+  }
+
   /// Validated legacy ACPI S5 entry evidence. PM1 control is a 16-bit
   /// register at the start of a block whose FADT length is at least two;
   /// PM1b is optional and, when present, is a different partitioned block.
@@ -271,46 +305,15 @@ import TarwinPower
     public let sleepTypeB: UInt8
 
     @_semantics("tarwin.context.any")
-    private static func accessValid(_ access: X64ACPILegacyControlAccess) -> Bool {
-      switch access {
-      case .port(let port, let accessBytes):
-        guard port != 0, accessBytes == 1 || accessBytes == 2, (port & 3) == 0 else { return false }
-        if accessBytes == 1 {
-          return port != UInt16.max && x64PortAccessValid(port &+ 1, width: 1)
-        }
-        return x64PortAccessValid(port, width: 2)
-      case .memory(let physical, let mapped, let accessBytes):
-        guard accessBytes == 1 || accessBytes == 2 else { return false }
-        return x64ACPIRegisterMappingValid(physical: physical, mapped: mapped)
-          && (physical & 3) == 0 && (mapped & 3) == 0
-      }
-    }
-
-    /// Whether two accesses name one PM1 block regardless of byte/word access
-    /// form. PM1a and PM1b are partitions of one logical register, so giving
-    /// both the same block is not a valid partitioned implementation.
-    @_semantics("tarwin.context.any")
-    private static func sameBlock(
-      _ lhs: X64ACPILegacyControlAccess, _ rhs: X64ACPILegacyControlAccess
-    ) -> Bool {
-      switch (lhs, rhs) {
-      case (.port(let left, _), .port(let right, _)): return left == right
-      case (.memory(let lp, let lm, _), .memory(let rp, let rm, _)):
-        return lp == rp || lm == rm
-      default: return false
-      }
-    }
-
-    @_semantics("tarwin.context.any")
     public init?(
       pm1a: X64ACPILegacyControlAccess, pm1b: X64ACPILegacyControlAccess?,
       controlLength: UInt8, sleepTypeA: UInt8, sleepTypeB: UInt8
     ) {
       guard controlLength >= 2, sleepTypeA <= 7, sleepTypeB <= 7,
-        Self.accessValid(pm1a)
+        x64ACPIPM1AccessValid(pm1a)
       else { return nil }
       if let pm1b {
-        guard !Self.sameBlock(pm1a, pm1b), Self.accessValid(pm1b) else { return nil }
+        guard !x64ACPIPM1SameBlock(pm1a, pm1b), x64ACPIPM1AccessValid(pm1b) else { return nil }
       }
       self.pm1a = pm1a
       self.pm1b = pm1b
@@ -360,6 +363,154 @@ import TarwinPower
     return true
   }
 
+  /// Validated fixed ACPI PM1 event-block evidence.
+  ///
+  /// The access values name the base of the complete PM1a and optional PM1b
+  /// event blocks rather than either half-register directly. `byteLength` is
+  /// the FADT's PM1_EVT_LEN: the first half of each block is its status
+  /// register and the second half its enable register. The architectural
+  /// status and enable vocabularies are the low sixteen bits of those halves;
+  /// wider firmware-described halves remain composition evidence rather than
+  /// bits this arithmetic interprets.
+  public struct X64ACPIPM1EventBlocks: Equatable, Sendable {
+    public let pm1a: X64ACPILegacyControlAccess
+    public let pm1b: X64ACPILegacyControlAccess?
+    public let byteLength: UInt8
+
+    /// Bytes in each of the status and enable halves.
+    public var halfByteLength: UInt8 { byteLength / 2 }
+
+    /// Byte offset from the block base to the enable register.
+    public var enableByteOffset: UInt8 { halfByteLength }
+
+    @_semantics("tarwin.context.any")
+    public init?(
+      pm1a: X64ACPILegacyControlAccess, pm1b: X64ACPILegacyControlAccess?,
+      byteLength: UInt8
+    ) {
+      guard x64ACPIPM1EventBlockLayout(byteLength: byteLength) != nil,
+        x64ACPIPM1AccessValid(pm1a)
+      else { return nil }
+      if let pm1b {
+        guard !x64ACPIPM1SameBlock(pm1a, pm1b), x64ACPIPM1AccessValid(pm1b) else { return nil }
+      }
+      self.pm1a = pm1a
+      self.pm1b = pm1b
+      self.byteLength = byteLength
+    }
+
+    @_semantics("tarwin.context.any")
+    public init?(pm1aPort: UInt16, pm1bPort: UInt16?, byteLength: UInt8) {
+      self.init(
+        pm1a: .port(pm1aPort, accessBytes: 2),
+        pm1b: pm1bPort.map { X64ACPILegacyControlAccess.port($0, accessBytes: 2) },
+        byteLength: byteLength)
+    }
+  }
+
+  /// Compose complete fixed PM1 event evidence from the FADT-shaped legacy
+  /// and extended addresses of both blocks. The selection rule is the same as
+  /// for PM1 control: a nonzero usable extended address wins over the legacy
+  /// port. PM1a must be usable, while a described PM1b must also be usable so
+  /// no half of one partitioned logical register is silently dropped.
+  @_semantics("tarwin.context.any")
+  public func x64ComposeACPIPM1Events(
+    pm1aLegacyPort: UInt32, pm1aExtended: X64ACPIGenericControlAddress?,
+    pm1aMappedAddress: UInt64,
+    pm1bLegacyPort: UInt32, pm1bExtended: X64ACPIGenericControlAddress?,
+    pm1bMappedAddress: UInt64,
+    byteLength: UInt8
+  ) -> X64ACPIPM1EventBlocks? {
+    guard let pm1a = x64SelectACPILegacyControlAccess(
+      legacyPort: pm1aLegacyPort, extended: pm1aExtended, mappedAddress: pm1aMappedAddress)
+    else { return nil }
+    var pm1b: X64ACPILegacyControlAccess? = nil
+    if pm1bLegacyPort != 0 || pm1bExtended != nil {
+      guard let access = x64SelectACPILegacyControlAccess(
+        legacyPort: pm1bLegacyPort, extended: pm1bExtended, mappedAddress: pm1bMappedAddress)
+      else { return nil }
+      pm1b = access
+    }
+    return X64ACPIPM1EventBlocks(pm1a: pm1a, pm1b: pm1b, byteLength: byteLength)
+  }
+
+  /// Read the logical fixed PM1 status register through caller-supplied
+  /// register-half accesses. ACPI partitions implemented bits over PM1a and
+  /// PM1b, so the architectural answer is their bitwise OR. `byteOffset` is
+  /// zero here; the access value and offset together let the caller perform
+  /// the byte or word accesses its GAS admitted. A missing read of either
+  /// described partition makes the logical answer absent rather than treating
+  /// unread hardware as zero.
+  @_semantics("tarwin.context.any")
+  public func x64ReadACPIPM1EventStatus(
+    _ events: X64ACPIPM1EventBlocks,
+    read: (X64ACPILegacyControlAccess, UInt8) -> UInt16?
+  ) -> UInt16? {
+    guard let status = read(events.pm1a, 0) else { return nil }
+    guard let pm1b = events.pm1b else { return status }
+    guard let statusB = read(pm1b, 0) else { return nil }
+    return status | statusB
+  }
+
+  /// Read the logical fixed PM1 enable register through caller-supplied
+  /// register-half accesses. As with status, implemented partition bits are
+  /// ORed and an unreadable described partition is not zero evidence.
+  @_semantics("tarwin.context.any")
+  public func x64ReadACPIPM1EventEnable(
+    _ events: X64ACPIPM1EventBlocks,
+    read: (X64ACPILegacyControlAccess, UInt8) -> UInt16?
+  ) -> UInt16? {
+    let offset = events.enableByteOffset
+    guard let enable = read(events.pm1a, offset) else { return nil }
+    guard let pm1b = events.pm1b else { return enable }
+    guard let enableB = read(pm1b, offset) else { return nil }
+    return enable | enableB
+  }
+
+  /// Clear implemented sticky fixed-PM1 status bits in every described
+  /// partition. Write-one bits outside the implemented mask are dropped
+  /// before the first access, so ignored bit eleven and reserved bits are
+  /// never written as clear requests. The same masked value goes to PM1a and
+  /// PM1b because ACPI does not require software to know which partition
+  /// implements each bit. The return is the exact value written; zero means
+  /// the request contained no implemented sticky bit and no access was made.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func x64ClearACPIPM1EventStatus(
+    _ events: X64ACPIPM1EventBlocks, bits: UInt16,
+    write: (X64ACPILegacyControlAccess, UInt8, UInt16) -> Void
+  ) -> UInt16 {
+    let clear = bits & x64acpiPM1WriteClearStatusMask
+    guard clear != 0 else { return 0 }
+    write(events.pm1a, 0, clear)
+    if let pm1b = events.pm1b { write(pm1b, 0, clear) }
+    return clear
+  }
+
+  /// Program the fixed-PM1 enable halves in every described partition. The
+  /// caller's requested bits are first masked by the machine's support facts
+  /// through `x64ACPIPM1EnableWrite`, so unsupported optional bits are zero
+  /// exactly as ACPI directs and PCI Express wake bit fourteen keeps its
+  /// disable meaning. The exact value written to PM1a and PM1b is returned.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public func x64ProgramACPIPM1EventEnable(
+    _ events: X64ACPIPM1EventBlocks,
+    requested: UInt16, timer: Bool, global: Bool,
+    fixedPowerButton: Bool, fixedSleepButton: Bool,
+    rtcFixedStatus: Bool, pciExpressWake: Bool,
+    write: (X64ACPILegacyControlAccess, UInt8, UInt16) -> Void
+  ) -> UInt16 {
+    let value = x64ACPIPM1EnableWrite(
+      requested: requested, timer: timer, global: global,
+      fixedPowerButton: fixedPowerButton, fixedSleepButton: fixedSleepButton,
+      rtcFixedStatus: rtcFixedStatus, pciExpressWake: pciExpressWake)
+    let offset = events.enableByteOffset
+    write(events.pm1a, offset, value)
+    if let pm1b = events.pm1b { write(pm1b, offset, value) }
+    return value
+  }
+
   /// Validated hardware-reduced ACPI S5 entry evidence.
   public struct X64ACPIHardwareReducedPowerOff: Equatable, Sendable {
     public let register: X64ACPISleepControlRegister
@@ -380,6 +531,109 @@ import TarwinPower
   public enum X64ACPISystemPowerOff: Equatable, Sendable {
     case hardwareReduced(X64ACPIHardwareReducedPowerOff)
     case legacy(X64ACPILegacyPowerOff)
+  }
+
+  /// ACPI's architecturally defined PM1 status bits in their exact positions.
+  /// Bit eleven is ignored rather than reserved and therefore is not part of
+  /// the write-one-to-clear mask.
+  public let x64acpiPM1TimerStatusBit = UInt16(1 << 0)
+  public let x64acpiPM1BusMasterStatusBit = UInt16(1 << 4)
+  public let x64acpiPM1GlobalStatusBit = UInt16(1 << 5)
+  public let x64acpiPM1PowerButtonStatusBit = UInt16(1 << 8)
+  public let x64acpiPM1SleepButtonStatusBit = UInt16(1 << 9)
+  public let x64acpiPM1RTCStatusBit = UInt16(1 << 10)
+  public let x64acpiPM1IgnoredStatusBit = UInt16(1 << 11)
+  public let x64acpiPM1PCIExpressWakeStatusBit = UInt16(1 << 14)
+  public let x64acpiPM1WakeStatusBit = UInt16(1 << 15)
+  public let x64acpiPM1WriteClearStatusMask = UInt16(0xc731)
+  public let x64acpiPM1KnownStatusMask = UInt16(0xcf31)
+
+  /// One raw PM1 status half-register. The bits can be split over PM1a and
+  /// PM1b; composition ORs the halves before constructing this logical view.
+  public struct X64ACPIPM1Status: Equatable, Sendable {
+    public let rawValue: UInt16
+
+    @_semantics("tarwin.context.any")
+    public init(rawValue: UInt16) { self.rawValue = rawValue }
+
+    public var timerCarry: Bool { rawValue & x64acpiPM1TimerStatusBit != 0 }
+    public var busMaster: Bool { rawValue & x64acpiPM1BusMasterStatusBit != 0 }
+    public var global: Bool { rawValue & x64acpiPM1GlobalStatusBit != 0 }
+    public var powerButton: Bool { rawValue & x64acpiPM1PowerButtonStatusBit != 0 }
+    public var sleepButton: Bool { rawValue & x64acpiPM1SleepButtonStatusBit != 0 }
+    public var rtc: Bool { rawValue & x64acpiPM1RTCStatusBit != 0 }
+    public var pciExpressWake: Bool { rawValue & x64acpiPM1PCIExpressWakeStatusBit != 0 }
+    public var wake: Bool { rawValue & x64acpiPM1WakeStatusBit != 0 }
+
+    /// Raw bits in ACPI's ignored bit position. Composition must not treat
+    /// them as an event or clear them.
+    public var ignoredBits: UInt16 { rawValue & x64acpiPM1IgnoredStatusBit }
+
+    /// Raw bits outside every defined or ignored PM1 status position.
+    public var reservedBits: UInt16 { rawValue & ~x64acpiPM1KnownStatusMask }
+  }
+
+  /// The architectural effect of software's write-one-to-clear operation on
+  /// implemented sticky PM1 status bits. Writes outside that mask have no
+  /// effect in this arithmetic; level-sensitive hardware can still set a bit
+  /// again immediately when its input remains active, which is machine state
+  /// rather than write arithmetic.
+  @_semantics("tarwin.context.any")
+  public func x64ACPIPM1StatusAfterWrite(current: UInt16, write: UInt16) -> UInt16 {
+    current & ~(write & x64acpiPM1WriteClearStatusMask)
+  }
+
+  /// ACPI's architecturally defined PM1 enable bits in their exact positions.
+  /// Bit fourteen is named PCIEXP_WAKE_DIS by the specification: it masks
+  /// wake propagation but does not clear or produce PCI Express wake status.
+  public let x64acpiPM1TimerEnableBit = UInt16(1 << 0)
+  public let x64acpiPM1GlobalEnableBit = UInt16(1 << 5)
+  public let x64acpiPM1PowerButtonEnableBit = UInt16(1 << 8)
+  public let x64acpiPM1SleepButtonEnableBit = UInt16(1 << 9)
+  public let x64acpiPM1RTCEnableBit = UInt16(1 << 10)
+  public let x64acpiPM1PCIExpressWakeDisableBit = UInt16(1 << 14)
+  public let x64acpiPM1KnownEnableMask = UInt16(0x4721)
+
+  /// The enable bits a machine supports, with unsupported optional bits
+  /// written as zero exactly as ACPI directs. Timer/global support is an
+  /// explicit caller input because the FADT's button and RTC flags do not
+  /// describe those features. `pciExpressWake` is the FADT support bit; it
+  /// controls whether the disable bit exists, not whether it is set.
+  @_semantics("tarwin.context.any")
+  public func x64ACPIPM1EnableWrite(
+    requested: UInt16, timer: Bool, global: Bool,
+    fixedPowerButton: Bool, fixedSleepButton: Bool,
+    rtcFixedStatus: Bool, pciExpressWake: Bool
+  ) -> UInt16 {
+    var supported = UInt16(0)
+    if timer { supported |= x64acpiPM1TimerEnableBit }
+    if global { supported |= x64acpiPM1GlobalEnableBit }
+    if fixedPowerButton { supported |= x64acpiPM1PowerButtonEnableBit }
+    if fixedSleepButton { supported |= x64acpiPM1SleepButtonEnableBit }
+    if rtcFixedStatus { supported |= x64acpiPM1RTCEnableBit }
+    if pciExpressWake { supported |= x64acpiPM1PCIExpressWakeDisableBit }
+    return requested & supported
+  }
+
+  /// Whether the enabled timer, global, fixed-power-button or fixed-sleep
+  /// button status bits raise the fixed-event SCI in the working state.
+  /// RTC enable is a wake-event control in ACPI's PM1 enable vocabulary and
+  /// PCI Express bit fourteen is a disable mask, so neither is included here.
+  @_semantics("tarwin.context.any")
+  public func x64ACPIPM1FixedEventSCI(status: UInt16, enable: UInt16) -> Bool {
+    status & enable
+      & (x64acpiPM1TimerStatusBit | x64acpiPM1GlobalStatusBit
+        | x64acpiPM1PowerButtonStatusBit | x64acpiPM1SleepButtonStatusBit) != 0
+  }
+
+  /// Validate the fixed PM1 event block's equal status/enable halves and
+  /// return `(statusBytes, enableByteOffset)`. ACPI requires PM1_EVT_LEN to
+  /// be at least four; an odd length cannot split into the equal halves the
+  /// register model defines.
+  @_semantics("tarwin.context.any")
+  public func x64ACPIPM1EventBlockLayout(byteLength: UInt8) -> (statusBytes: UInt8, enableByteOffset: UInt8)? {
+    guard byteLength >= 4, byteLength & 1 == 0 else { return nil }
+    return (byteLength / 2, byteLength / 2)
   }
 #endif
 

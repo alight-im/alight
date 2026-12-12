@@ -284,4 +284,182 @@ final class SystemPowerPortTests: XCTestCase {
     XCTAssertNotNil(X64ACPIHardwareReducedPowerOff(register: register, sleepType: 5))
     XCTAssertNil(X64ACPIHardwareReducedPowerOff(register: register, sleepType: 8))
   }
+
+  func testPM1StatusDecodeAndWriteOneToClearAreExact() {
+    let raw = x64acpiPM1TimerStatusBit | x64acpiPM1BusMasterStatusBit
+      | x64acpiPM1PowerButtonStatusBit | x64acpiPM1SleepButtonStatusBit
+      | x64acpiPM1RTCStatusBit | x64acpiPM1IgnoredStatusBit
+      | x64acpiPM1PCIExpressWakeStatusBit | x64acpiPM1WakeStatusBit | UInt16(1 << 1) | UInt16(1 << 12)
+    let status = X64ACPIPM1Status(rawValue: raw)
+    XCTAssertTrue(status.timerCarry)
+    XCTAssertTrue(status.busMaster)
+    XCTAssertFalse(status.global)
+    XCTAssertTrue(status.powerButton)
+    XCTAssertTrue(status.sleepButton)
+    XCTAssertTrue(status.rtc)
+    XCTAssertTrue(status.pciExpressWake)
+    XCTAssertTrue(status.wake)
+    XCTAssertEqual(status.ignoredBits, x64acpiPM1IgnoredStatusBit)
+    XCTAssertEqual(status.reservedBits, UInt16(1 << 1) | UInt16(1 << 12))
+
+    let write = x64acpiPM1PowerButtonStatusBit | x64acpiPM1IgnoredStatusBit | UInt16(1 << 1)
+    XCTAssertEqual(
+      x64ACPIPM1StatusAfterWrite(current: 0xffff, write: write),
+      0xffff & ~x64acpiPM1PowerButtonStatusBit)
+  }
+
+  func testPM1EnableWriteSupportAndSCIAreExact() {
+    XCTAssertEqual(
+      x64ACPIPM1EnableWrite(
+        requested: 0xffff, timer: true, global: true,
+        fixedPowerButton: true, fixedSleepButton: true,
+        rtcFixedStatus: true, pciExpressWake: true),
+      x64acpiPM1KnownEnableMask)
+    XCTAssertEqual(
+      x64ACPIPM1EnableWrite(
+        requested: 0xffff, timer: true, global: false,
+        fixedPowerButton: false, fixedSleepButton: true,
+        rtcFixedStatus: false, pciExpressWake: false),
+      x64acpiPM1TimerEnableBit | x64acpiPM1SleepButtonEnableBit)
+
+    XCTAssertTrue(
+      x64ACPIPM1FixedEventSCI(
+        status: x64acpiPM1PowerButtonStatusBit,
+        enable: x64acpiPM1PowerButtonEnableBit))
+    XCTAssertFalse(
+      x64ACPIPM1FixedEventSCI(
+        status: x64acpiPM1PowerButtonStatusBit, enable: 0))
+    XCTAssertFalse(
+      x64ACPIPM1FixedEventSCI(
+        status: x64acpiPM1RTCStatusBit, enable: x64acpiPM1RTCEnableBit))
+    XCTAssertFalse(
+      x64ACPIPM1FixedEventSCI(
+        status: x64acpiPM1PCIExpressWakeStatusBit,
+        enable: x64acpiPM1PCIExpressWakeDisableBit))
+  }
+
+  func testPM1EventBlockLayoutUsesEqualHalves() {
+    XCTAssertEqual(x64ACPIPM1EventBlockLayout(byteLength: 4)?.statusBytes, 2)
+    XCTAssertEqual(x64ACPIPM1EventBlockLayout(byteLength: 4)?.enableByteOffset, 2)
+    XCTAssertEqual(x64ACPIPM1EventBlockLayout(byteLength: 8)?.statusBytes, 4)
+    XCTAssertEqual(x64ACPIPM1EventBlockLayout(byteLength: 8)?.enableByteOffset, 4)
+    XCTAssertNil(x64ACPIPM1EventBlockLayout(byteLength: 2))
+    XCTAssertNil(x64ACPIPM1EventBlockLayout(byteLength: 5))
+  }
+
+  func testPM1EventBlocksValidateEqualHalvesAndDistinctPartitions() throws {
+    let events = try XCTUnwrap(
+      X64ACPIPM1EventBlocks(pm1aPort: 0x1000, pm1bPort: 0x1004, byteLength: 4))
+    XCTAssertEqual(events.halfByteLength, 2)
+    XCTAssertEqual(events.enableByteOffset, 2)
+    XCTAssertNil(X64ACPIPM1EventBlocks(pm1aPort: 0x1000, pm1bPort: nil, byteLength: 2))
+    XCTAssertNil(X64ACPIPM1EventBlocks(pm1aPort: 0x1000, pm1bPort: nil, byteLength: 5))
+    XCTAssertNil(X64ACPIPM1EventBlocks(pm1aPort: 0x1000, pm1bPort: 0x1000, byteLength: 4))
+    XCTAssertNil(X64ACPIPM1EventBlocks(pm1aPort: 0, pm1bPort: nil, byteLength: 4))
+  }
+
+  func testComposePM1EventsPrefersExtendedAndRequiresEveryPartition() throws {
+    let composed = try XCTUnwrap(
+      x64ComposeACPIPM1Events(
+        pm1aLegacyPort: 0x1000,
+        pm1aExtended: X64ACPIGenericControlAddress(
+          space: 1, bitWidth: 32, bitOffset: 0, accessSize: 0, address: 0x2000),
+        pm1aMappedAddress: 0,
+        pm1bLegacyPort: 0x1004, pm1bExtended: nil, pm1bMappedAddress: 0,
+        byteLength: 4))
+    XCTAssertEqual(composed.pm1a, .port(0x2000, accessBytes: 2))
+    XCTAssertEqual(composed.pm1b, .port(0x1004, accessBytes: 2))
+
+    XCTAssertNil(
+      x64ComposeACPIPM1Events(
+        pm1aLegacyPort: 0x1000, pm1aExtended: nil, pm1aMappedAddress: 0,
+        pm1bLegacyPort: 0,
+        pm1bExtended: X64ACPIGenericControlAddress(
+          space: 0, bitWidth: 32, bitOffset: 0, accessSize: 0, address: 0xfed0_0000),
+        pm1bMappedAddress: 0,
+        byteLength: 4))
+    XCTAssertNil(
+      x64ComposeACPIPM1Events(
+        pm1aLegacyPort: 0x1000, pm1aExtended: nil, pm1aMappedAddress: 0,
+        pm1bLegacyPort: 0x1000, pm1bExtended: nil, pm1bMappedAddress: 0,
+        byteLength: 4))
+  }
+
+  func testPM1EventLogicalReadsORPartitionsAtExactHalfOffsets() throws {
+    let events = try XCTUnwrap(
+      X64ACPIPM1EventBlocks(pm1aPort: 0x1000, pm1bPort: 0x1004, byteLength: 4))
+    var reads: [UInt32] = []
+    let read: (X64ACPILegacyControlAccess, UInt8) -> UInt16? = { access, offset in
+      guard case .port(let port, _) = access else { return nil }
+      reads.append(UInt32(port) << 8 | UInt32(offset))
+      switch (port, offset) {
+      case (0x1000, 0): return x64acpiPM1PowerButtonStatusBit
+      case (0x1004, 0): return x64acpiPM1RTCStatusBit
+      case (0x1000, 2): return x64acpiPM1PowerButtonEnableBit
+      case (0x1004, 2): return x64acpiPM1RTCEnableBit
+      default: return 0
+      }
+    }
+    XCTAssertEqual(
+      x64ReadACPIPM1EventStatus(events, read: read),
+      x64acpiPM1PowerButtonStatusBit | x64acpiPM1RTCStatusBit)
+    XCTAssertEqual(
+      x64ReadACPIPM1EventEnable(events, read: read),
+      x64acpiPM1PowerButtonEnableBit | x64acpiPM1RTCEnableBit)
+    XCTAssertEqual(reads, [0x1000_00, 0x1004_00, 0x1000_02, 0x1004_02])
+  }
+
+  func testPM1EventStatusClearWritesOnlyImplementedBitsToEveryPartition() throws {
+    let events = try XCTUnwrap(
+      X64ACPIPM1EventBlocks(pm1aPort: 0x1000, pm1bPort: 0x1004, byteLength: 4))
+    var writes: [UInt32] = []
+    let clear = x64ClearACPIPM1EventStatus(
+      events,
+      bits: x64acpiPM1PowerButtonStatusBit | x64acpiPM1IgnoredStatusBit | UInt16(1 << 1),
+      write: { access, offset, value in
+        guard case .port(let port, _) = access else { return }
+        writes.append(UInt32(port) << 16 | UInt32(offset) << 8 | UInt32(value))
+      })
+    XCTAssertEqual(clear, x64acpiPM1PowerButtonStatusBit)
+    XCTAssertEqual(
+      writes,
+      [
+        UInt32(0x1000) << 16 | UInt32(x64acpiPM1PowerButtonStatusBit),
+        UInt32(0x1004) << 16 | UInt32(x64acpiPM1PowerButtonStatusBit),
+      ])
+
+    writes.removeAll()
+    XCTAssertEqual(
+      x64ClearACPIPM1EventStatus(
+        events, bits: x64acpiPM1IgnoredStatusBit | UInt16(1 << 1),
+        write: { access, offset, value in
+          guard case .port(let port, _) = access else { return }
+          writes.append(UInt32(port) << 16 | UInt32(offset) << 8 | UInt32(value))
+        }),
+      0)
+    XCTAssertEqual(writes, [])
+  }
+
+  func testPM1EventEnableProgramWritesMaskedValueAtEnableOffset() throws {
+    let events = try XCTUnwrap(
+      X64ACPIPM1EventBlocks(pm1aPort: 0x1000, pm1bPort: 0x1004, byteLength: 4))
+    var writes: [UInt32] = []
+    let value = x64ProgramACPIPM1EventEnable(
+      events,
+      requested: 0xffff, timer: true, global: false,
+      fixedPowerButton: false, fixedSleepButton: true,
+      rtcFixedStatus: false, pciExpressWake: false,
+      write: { access, offset, value in
+        guard case .port(let port, _) = access else { return }
+        writes.append(UInt32(port) << 16 | UInt32(offset) << 8 | UInt32(value))
+      })
+    let expected = x64acpiPM1TimerEnableBit | x64acpiPM1SleepButtonEnableBit
+    XCTAssertEqual(value, expected)
+    XCTAssertEqual(
+      writes,
+      [
+        UInt32(0x1000) << 16 | UInt32(2) << 8 | UInt32(expected),
+        UInt32(0x1004) << 16 | UInt32(2) << 8 | UInt32(expected),
+      ])
+  }
 }

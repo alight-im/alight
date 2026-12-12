@@ -45,6 +45,119 @@ private func acpiBatteryControlVoid<Host: AcpiHost>(
   }
 }
 
+/// The operating-system feature support a control-method battery `_OSC`
+/// invocation communicates in revision one's capabilities DWORD2.
+///
+/// These bits are one-way operating-system input. They are not platform
+/// feature bits and are not interpreted as acknowledgement in the returned
+/// DWORD2.
+public struct AcpiBatteryOscSupport: Equatable, Sendable {
+  public let revisedGranularity: Bool
+  public let wakeOnLowBatteryUserPreference: Bool
+  public let powerDeliveryCapabilityThresholdNotifications: Bool
+
+  public init(
+    revisedGranularity: Bool, wakeOnLowBatteryUserPreference: Bool,
+    powerDeliveryCapabilityThresholdNotifications: Bool
+  ) {
+    self.revisedGranularity = revisedGranularity
+    self.wakeOnLowBatteryUserPreference = wakeOnLowBatteryUserPreference
+    self.powerDeliveryCapabilityThresholdNotifications = powerDeliveryCapabilityThresholdNotifications
+  }
+
+  public var capabilityBits: UInt32 {
+    (revisedGranularity ? 1 : 0)
+      | (wakeOnLowBatteryUserPreference ? 2 : 0)
+      | (powerDeliveryCapabilityThresholdNotifications ? 4 : 0)
+  }
+}
+
+/// The exact returned DWORDs of one control-method battery `_OSC`
+/// invocation.
+///
+/// `returnedCapabilityBits` is preserved only as evidence. ACPI's battery
+/// `_OSC` definition says DWORD2 is one-way input and the operating system
+/// disregards the corresponding bits in the return, so those bits are never
+/// exposed as granted feature support. Only the four standard error bits are
+/// valid in `statusBits`; malformed reserved input is rejected before this
+/// value exists.
+public struct AcpiBatteryOscResult: Equatable, Sendable {
+  public let statusBits: UInt32
+  public let returnedCapabilityBits: UInt32
+
+  public init(statusBits: UInt32, returnedCapabilityBits: UInt32) {
+    self.statusBits = statusBits
+    self.returnedCapabilityBits = returnedCapabilityBits
+  }
+
+  public var oscFailed: Bool { statusBits & 2 != 0 }
+  public var unrecognizedUUID: Bool { statusBits & 4 != 0 }
+  public var unrecognizedRevision: Bool { statusBits & 8 != 0 }
+  public var capabilitiesMasked: Bool { statusBits & 0x10 != 0 }
+}
+
+// ACPI's `ToUUID` byte order for
+// F18FC78B-0F15-4978-B793-53F833A1D35B.
+private let acpiBatteryOscUUID: [UInt8] = [
+  0x8b, 0xc7, 0x8f, 0xf1, 0x15, 0x0f, 0x78, 0x49,
+  0xb7, 0x93, 0x53, 0xf8, 0x33, 0xa1, 0xd3, 0x5b,
+]
+
+private func acpiBatteryOscDwordBytes(_ first: UInt32, _ second: UInt32) -> [UInt8] {
+  var bytes: [UInt8] = []
+  bytes.reserveCapacity(8)
+  for value in [first, second] {
+    for shift in [UInt32(0), 8, 16, 24] {
+      bytes.append(UInt8(truncatingIfNeeded: value >> shift))
+    }
+  }
+  return bytes
+}
+
+private func acpiBatteryOscDword(_ bytes: [UInt8], at offset: Int) -> UInt32 {
+  UInt32(bytes[offset])
+    | UInt32(bytes[offset + 1]) << 8
+    | UInt32(bytes[offset + 2]) << 16
+    | UInt32(bytes[offset + 3]) << 24
+}
+
+/// Invoke revision-one `_OSC` for one control-method battery.
+///
+/// The invocation always sends the battery UUID, revision one, count two and
+/// exactly two capabilities DWORDs. DWORD0 carries only the query flag; all
+/// other input bits are zero because ACPI reserves them. `query` true asks
+/// the platform whether control may be taken; false is the control attempt.
+/// Whether composition must perform a query first and how it acts on error
+/// bits remain policy, while this boundary preserves the exact standard
+/// error DWORD and the disregarded DWORD2 echo rather than inventing feature
+/// acknowledgement bits ACPI explicitly does not define.
+public func acpiBatteryOscCapabilities<Host: AcpiHost>(
+  _ acpi: inout AcpiInterpreter<Host>, battery node: AcpiNodeID,
+  query: Bool, support: AcpiBatteryOscSupport
+) -> Result<AcpiBatteryOscResult, AcpiBatteryFailure> {
+  let capabilityBits = support.capabilityBits
+  let capabilities = acpiBatteryOscDwordBytes(query ? 1 : 0, capabilityBits)
+  switch acpiBatteryControlValue(
+    &acpi, battery: node, name: acpiName("_OSC"),
+    arguments: [
+      .buffer(AcpiBytes(acpiBatteryOscUUID)), .integer(1), .integer(2),
+      .buffer(AcpiBytes(capabilities)),
+    ])
+  {
+  case .failure(let failure): return .failure(failure)
+  case .success(let value):
+    guard case .buffer(let buffer) = value, buffer.bytes.count == 8 else {
+      return .failure(.malformedBattery)
+    }
+    let status = acpiBatteryOscDword(buffer.bytes, at: 0)
+    guard status & ~UInt32(0x1e) == 0 else { return .failure(.malformedBattery) }
+    return .success(
+      AcpiBatteryOscResult(
+        statusBits: status,
+        returnedCapabilityBits: acpiBatteryOscDword(buffer.bytes, at: 4)))
+  }
+}
+
 /// `_BCT`: the estimated seconds until the battery reaches a percentage of
 /// its last-full-charge capacity.
 ///

@@ -285,6 +285,61 @@ final class CallKernelTests: XCTestCase {
     XCTAssertEqual(host.space.pointee.eventCount, 0)
   }
 
+  /// The split non-parking entry reaches the same terminal lifetime edge as
+  /// a parked wait: completing its ticket releases the object reference the
+  /// wait pinned, so a later final close destroys the event instead of
+  /// leaving it behind the thread's forgotten pin.
+  func testSplitObjectWaitCompletionReleasesPinnedObject() {
+    let host = Host(events: 1)
+    let process = host.process(handles: 4)
+    var kernel = calls(host, process)
+    let name = kernel.call(TarwinCall.eventCreate, [0]).first
+    let context = host.context(process, thread: 3)
+    let objectWait = ObjectWaitCalls(context: context)
+
+    let begun = [name, UInt64(TarwinSignal.signaled), UInt64.max].withUnsafeBufferPointer {
+      objectWait.begin(number: TarwinCall.objectWait, words: $0)
+    }
+    guard case .blocked(let ticket) = begun else {
+      XCTFail("the unsignalled object wait did not block")
+      return
+    }
+    XCTAssertTrue(host.isBlocked(3))
+    XCTAssertEqual(
+      kernel.call(TarwinCall.objectSignal, [name, UInt64(TarwinSignal.signaled), 0]).status, 0)
+
+    let completed = objectWait.complete(ticket, reason: .woken)
+    XCTAssertEqual(completed.status, 0)
+    XCTAssertEqual(UInt32(completed.first) & TarwinSignal.signaled, TarwinSignal.signaled)
+    XCTAssertEqual(kernel.call(TarwinCall.handleClose, [name]).status, 0)
+    while host.space.pointee.reclaimer.outstandingCount != 0 { host.space.pointee.reclaim(limit: 4) }
+    XCTAssertEqual(host.space.pointee.eventCount, 0)
+  }
+
+  /// A split wait cancelled by closing its name reaches the same terminal
+  /// lifetime edge. Completion consumes the cancellation, drops the pin's
+  /// object reference and leaves no event storage behind.
+  func testSplitObjectWaitCancellationReleasesPinnedObject() {
+    let host = Host(events: 1)
+    let process = host.process(handles: 4)
+    var kernel = calls(host, process)
+    let name = kernel.call(TarwinCall.eventCreate, [0]).first
+    let context = host.context(process, thread: 4)
+    let objectWait = ObjectWaitCalls(context: context)
+
+    let begun = [name, UInt64(TarwinSignal.signaled), UInt64.max].withUnsafeBufferPointer {
+      objectWait.begin(number: TarwinCall.objectWait, words: $0)
+    }
+    guard case .blocked(let ticket) = begun else {
+      XCTFail("the unsignalled object wait did not block")
+      return
+    }
+    XCTAssertEqual(kernel.call(TarwinCall.handleClose, [name]).status, 0)
+    XCTAssertEqual(objectWait.complete(ticket, reason: .cancelled).status, cancelled)
+    while host.space.pointee.reclaimer.outstandingCount != 0 { host.space.pointee.reclaim(limit: 4) }
+    XCTAssertEqual(host.space.pointee.eventCount, 0)
+  }
+
   /// Tarwin §15.2: Sync.wait sleeps on the word's physical address while it
   /// holds the expected value and Sync.wake wakes it; a changed word does
   /// not sleep.
