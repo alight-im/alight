@@ -79,6 +79,60 @@ private let hostedLockOrderContextKey: pthread_key_t = {
   return key
 }()
 
+/// Binding ownership of one host thread. The record keeps every hosted
+/// lock-order validator it is bound to alive until unbind or normal thread
+/// exit. Its destructor is exact execution-context lifecycle evidence: POSIX
+/// may reuse a dead thread's numeric identifier, and a successor must not
+/// inherit a dense validation context whose held stack belongs to the dead
+/// thread. A context that still holds a class cannot be recycled even at
+/// thread exit; in that case `unbindCurrentThread` remains false and the
+/// validator preserves the fail-closed held-depth evidence.
+private final class HostedLockOrderBindingRecord {
+  var owners: [ObjectIdentifier: HostedLockOrderValidator] = [:]
+}
+
+private let hostedLockOrderBindingKey: pthread_key_t = {
+  var key = pthread_key_t()
+  #if canImport(Darwin)
+    let result = pthread_key_create(&key) { raw in
+      let record = Unmanaged<HostedLockOrderBindingRecord>.fromOpaque(raw).takeRetainedValue()
+      for owner in Array(record.owners.values) {
+        _ = owner.unbindCurrentThread()
+      }
+    }
+  #else
+    let result = pthread_key_create(&key) { raw in
+      if let raw {
+        let record = Unmanaged<HostedLockOrderBindingRecord>.fromOpaque(raw).takeRetainedValue()
+        for owner in Array(record.owners.values) {
+          _ = owner.unbindCurrentThread()
+        }
+      }
+    }
+  #endif
+  precondition(result == 0, "hosted lock-order binding key")
+  return key
+}()
+
+private func hostedLockOrderBindingRecord() -> HostedLockOrderBindingRecord {
+  if let existing = pthread_getspecific(hostedLockOrderBindingKey) {
+    return Unmanaged<HostedLockOrderBindingRecord>.fromOpaque(existing).takeUnretainedValue()
+  }
+  let record = HostedLockOrderBindingRecord()
+  pthread_setspecific(hostedLockOrderBindingKey, Unmanaged.passRetained(record).toOpaque())
+  return record
+}
+
+private func noteHostedLockOrderBinding(_ owner: HostedLockOrderValidator) {
+  hostedLockOrderBindingRecord().owners[ObjectIdentifier(owner)] = owner
+}
+
+private func dropHostedLockOrderBinding(_ owner: HostedLockOrderValidator) {
+  guard let existing = pthread_getspecific(hostedLockOrderBindingKey) else { return }
+  Unmanaged<HostedLockOrderBindingRecord>.fromOpaque(existing).takeUnretainedValue()
+    .owners[ObjectIdentifier(owner)] = nil
+}
+
 private let hostedLockOrderActiveGeneration = Atomic<UInt64>(0)
 
 private func hostedLockOrderStoredContext() -> Int {
@@ -93,11 +147,21 @@ private func hostedLockOrderContext() -> Int {
   hostedLockOrderStoredContext()
 }
 
-private func hostedLockOrderSetContext(generation: UInt64, context: Int?) {
-  let value = context.map {
-    UnsafeRawPointer(bitPattern: Int((generation << 16) | UInt64($0 + 1)))
-  } ?? nil
-  pthread_setspecific(hostedLockOrderContextKey, value)
+private func hostedLockOrderSetContext(generation: UInt64, context: Int) {
+  pthread_setspecific(
+    hostedLockOrderContextKey,
+    UnsafeRawPointer(bitPattern: Int((generation << 16) | UInt64(context + 1))))
+}
+
+/// Clear exactly one generation-tagged binding word. A closed installation's
+/// stale binding may be unbound after a replacement has bound the same host
+/// thread; unconditional clearing would erase the replacement's live context
+/// even though its dense stack remains owned by that thread.
+private func hostedLockOrderClearContext(generation: UInt64, context: Int) {
+  let raw = pthread_getspecific(hostedLockOrderContextKey)
+  let expected = (generation << 16) | UInt64(context + 1)
+  guard UInt64(UInt(bitPattern: raw)) == expected else { return }
+  pthread_setspecific(hostedLockOrderContextKey, nil)
 }
 
 private func hostedLockOrderReport(held: Int, acquiring: Int) {
@@ -358,7 +422,10 @@ public final class HostedLockOrderValidator: @unchecked Sendable {
   /// Bind the calling host thread to the nonzero kernel-thread identity whose
   /// lock ordering it executes. The first successful binding returns the
   /// lowest free dense context. Rebinding the same identity on the same host
-  /// thread is a successful no-op. False means the thread or identity is
+  /// thread is a successful no-op. Binding ownership is the host thread's
+  /// lifetime: normal thread exit attempts the same unbind through the
+  /// pthread-thread-local destructor so numeric host-thread reuse cannot
+  /// inherit the dead execution context. False means the thread or identity is
   /// already bound, the identity is zero, every validator context is live, or
   /// the validator is closed.
   @discardableResult
@@ -377,13 +444,16 @@ public final class HostedLockOrderValidator: @unchecked Sendable {
     freeContexts.remove(at: freeIndex)
     hostBindings[host] = (thread: thread, context: context)
     kernelThreads[thread] = context
+    noteHostedLockOrderBinding(self)
     hostedLockOrderSetContext(generation: generation, context: context)
     return true
   }
 
   /// Remove the calling host thread's binding. The dense context becomes
   /// reusable only when it holds no lock class; false leaves every binding
-  /// and validator stack unchanged.
+  /// and validator stack unchanged. The pthread-exit destructor uses this
+  /// same operation, so a thread that ends inside a classed critical section
+  /// never has that impossible ownership silently erased or recycled.
   @discardableResult
   public func unbindCurrentThread() -> Bool {
     let host = Self.currentHostThreadKey()
@@ -398,7 +468,8 @@ public final class HostedLockOrderValidator: @unchecked Sendable {
     freeContexts.append(binding.context)
     // Binding selection scans for the minimum, so this list need not stay
     // ordered; appending preserves exact reuse without making unbinding O(n).
-    hostedLockOrderSetContext(generation: generation, context: nil)
+    hostedLockOrderClearContext(generation: generation, context: binding.context)
+    dropHostedLockOrderBinding(self)
     return true
   }
 

@@ -141,6 +141,23 @@ public struct GpuKMetalMemoryAllocationAdmission: Equatable {
   }
 }
 
+/// The exact object-local memory extent of one buffer. A buffer need not
+/// fill its unique charged allocation: suballocations share the payload only
+/// through their own object aliases, translation references and family
+/// translations. The extent is trusted family composition input; this
+/// boundary checks that it is nonempty, overflow-free and inside the charged
+/// allocation before publication.
+public struct GpuKMetalBufferMemoryPlacement: Equatable {
+  public let allocationOffset: UInt64
+  public let bytes: UInt64
+
+  public init?(allocationOffset: UInt64, bytes: UInt64) {
+    guard bytes != 0, allocationOffset <= UInt64.max - bytes else { return nil }
+    self.allocationOffset = allocationOffset
+    self.bytes = bytes
+  }
+}
+
 /// Why memory-backed buffer publication was refused.
 public enum GpuKMetalBufferPublicationRefusal: Equatable {
   /// The allocation ticket is stale or retiring, or the accountant record
@@ -149,6 +166,9 @@ public enum GpuKMetalBufferPublicationRefusal: Equatable {
   /// The allocation admission belongs to another process, adapter, device
   /// epoch or backing proof.
   case wrongComposition
+  /// The object-local buffer extent overflows or leaves the charged
+  /// allocation.
+  case extentMismatch
   /// The KMetal object rights do not validate as the same translation access
   /// the memory composition proved.
   case accessMismatch
@@ -179,6 +199,7 @@ public enum GpuKMetalBufferPublication: Equatable {
 public struct GpuKMetalBufferLease: Equatable {
   public let buffer: KMetalBuffer
   public let translation: KMetalBufferTranslation
+  public let placement: GpuKMetalBufferMemoryPlacement
   public let allocation: KMetalMemoryAllocationTicket
   public let alias: KMetalMemoryAliasTicket
   public let dmaTranslation: KMetalMemoryUseTicket?
@@ -186,11 +207,13 @@ public struct GpuKMetalBufferLease: Equatable {
 
   internal init(
     buffer: KMetalBuffer, translation: KMetalBufferTranslation,
+    placement: GpuKMetalBufferMemoryPlacement,
     allocation: KMetalMemoryAllocationTicket, alias: KMetalMemoryAliasTicket,
     dmaTranslation: KMetalMemoryUseTicket?, gpuTranslation: KMetalMemoryUseTicket
   ) {
     self.buffer = buffer
     self.translation = translation
+    self.placement = placement
     self.allocation = allocation
     self.alias = alias
     self.dmaTranslation = dmaTranslation
@@ -502,14 +525,28 @@ public enum GpuKMetalMemoryComposition {
     buffers: inout KMetalBufferTable,
     accountant: inout KMetalMemoryAccountant,
     binding: UInt64, objectAccess: UInt64,
+    placement requestedPlacement: GpuKMetalBufferMemoryPlacement?,
     requiresDmaReference: Bool,
-    installTranslation: (KMetalBufferTranslation) -> Bool
+    installTranslation: (KMetalBufferTranslation, GpuKMetalBufferMemoryPlacement) -> Bool
   ) -> GpuKMetalBufferPublication {
     guard let description = accountant.resolve(admission.ticket), !description.retiring
     else { return .refused(.memoryLifetime) }
     guard admissionMatches(
       admission, backing: backing, context: context, description: description)
     else { return .refused(.wrongComposition) }
+    let placement: GpuKMetalBufferMemoryPlacement
+    if let requestedPlacement {
+      placement = requestedPlacement
+    } else if let whole = GpuKMetalBufferMemoryPlacement(
+      allocationOffset: 0, bytes: backing.bytes)
+    {
+      placement = whole
+    } else {
+      return .refused(.extentMismatch)
+    }
+    guard placement.allocationOffset < backing.bytes,
+      placement.bytes <= backing.bytes - placement.allocationOffset
+    else { return .refused(.extentMismatch) }
     guard let access = KMetalBufferAccessProof(objectAccess: objectAccess)
     else { return .refused(.accessMismatch) }
     if case .system(let proof) = backing {
@@ -533,8 +570,9 @@ public enum GpuKMetalMemoryComposition {
       return .refused(.referenceCapacity)
     }
     guard let buffer = buffers.create(
-      context: context, space: &space, binding: binding, bytes: backing.bytes,
-      access: objectAccess, installTranslation: installTranslation)
+      context: context, space: &space, binding: binding, bytes: placement.bytes,
+      access: objectAccess,
+      installTranslation: { translation in installTranslation(translation, placement) })
     else {
       finishLeaseRollback(alias, dma, gpu, accountant: &accountant)
       return .refused(.objectRefused)
@@ -553,15 +591,19 @@ public enum GpuKMetalMemoryComposition {
       bytes: description.bytes, access: description.access)
     return .published(
       GpuKMetalBufferLease(
-        buffer: buffer, translation: translation, allocation: admission.ticket,
+        buffer: buffer, translation: translation, placement: placement,
+        allocation: admission.ticket,
         alias: alias, dmaTranslation: dma, gpuTranslation: gpu))
   }
 
   /// Publish a system-memory buffer whose exact Memory/DmaBuffer/IOMMU
   /// composition was already validated. The publication takes one object
   /// alias, one DMA-translation reference and one GPU-translation reference
-  /// before the buffer can resolve. If the buffer table or family install
-  /// refuses, all three are rolled back before the refusal is returned.
+  /// before the buffer can resolve. `placement` is the exact object-local
+  /// memory extent, defaulting to the whole charged allocation; the family
+  /// installation callback receives that same extent with the GPU
+  /// translation. If the buffer table or family install refuses, all three
+  /// references are rolled back before the refusal is returned.
   public static func publishSystemBuffer(
     admission: GpuKMetalMemoryAllocationAdmission,
     proof: GpuSystemMemoryCompositionProof,
@@ -570,21 +612,26 @@ public enum GpuKMetalMemoryComposition {
     buffers: inout KMetalBufferTable,
     accountant: inout KMetalMemoryAccountant,
     binding: UInt64, objectAccess: UInt64,
-    installTranslation: (KMetalBufferTranslation) -> Bool
+    placement: GpuKMetalBufferMemoryPlacement? = nil,
+    installTranslation: (KMetalBufferTranslation, GpuKMetalBufferMemoryPlacement) -> Bool
   ) -> GpuKMetalBufferPublication {
     publishBuffer(
       admission: admission, backing: .system(proof), context: context,
       space: &space, buffers: &buffers, accountant: &accountant,
-      binding: binding, objectAccess: objectAccess, requiresDmaReference: true,
+      binding: binding, objectAccess: objectAccess, placement: placement,
+      requiresDmaReference: true,
       installTranslation: installTranslation)
   }
 
   /// Publish a device-local buffer whose exact physical Memory object was
   /// registered over the trusted aperture. Device-local memory has no DMA
   /// mapping reference; its object alias and GPU translation are still exact
-  /// memory lifetime references. `requiresCpuVisible` is true only for uses
-  /// such as device-local user-queue rings whose contract requires a CPU
-  /// alias through the resizable-BAR window.
+  /// memory lifetime references. `placement` is the exact object-local
+  /// memory extent, defaulting to the whole charged allocation, and is passed
+  /// to the family installation callback with the GPU translation.
+  /// `requiresCpuVisible` is true only for uses such as device-local
+  /// user-queue rings whose contract requires a CPU alias through the
+  /// resizable-BAR window.
   public static func publishDeviceLocalBuffer(
     admission: GpuKMetalMemoryAllocationAdmission,
     proof: GpuDeviceMemoryObjectProof,
@@ -593,14 +640,16 @@ public enum GpuKMetalMemoryComposition {
     buffers: inout KMetalBufferTable,
     accountant: inout KMetalMemoryAccountant,
     binding: UInt64, objectAccess: UInt64,
+    placement: GpuKMetalBufferMemoryPlacement? = nil,
     requiresCpuVisible: Bool = false,
-    installTranslation: (KMetalBufferTranslation) -> Bool
+    installTranslation: (KMetalBufferTranslation, GpuKMetalBufferMemoryPlacement) -> Bool
   ) -> GpuKMetalBufferPublication {
     guard !requiresCpuVisible || proof.cpuVisible else { return .refused(.wrongComposition) }
     return publishBuffer(
       admission: admission, backing: .deviceLocal(proof), context: context,
       space: &space, buffers: &buffers, accountant: &accountant,
-      binding: binding, objectAccess: objectAccess, requiresDmaReference: false,
+      binding: binding, objectAccess: objectAccess, placement: placement,
+      requiresDmaReference: false,
       installTranslation: installTranslation)
   }
 
@@ -907,7 +956,8 @@ public enum GpuKMetalMemoryComposition {
     gpuTranslation: KMetalMemoryUseTicket,
     accountant: inout KMetalMemoryAccountant
   ) -> Bool {
-    guard accountant.contains(alias),
+    guard let aliasDescription = accountant.resolveAlias(alias),
+      aliasDescription.allocation == allocation,
       let gpu = accountant.resolveUse(gpuTranslation),
       gpu.allocation == allocation, gpu.kind == .gpuTranslation
     else { return false }

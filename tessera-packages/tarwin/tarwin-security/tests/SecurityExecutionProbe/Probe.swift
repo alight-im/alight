@@ -825,7 +825,7 @@ struct Pinned {
   }
 }
 
-/// The kernel's protected data over `port`, whose run is the three pages at
+/// The kernel's protected data over `port`, whose run is the four pages at
 /// `run`: an image and a process recorded, read back and removed, each
 /// store in a different page of the run, with a store the kernel makes
 /// itself refused before and after.  `refused` says whether the trap just
@@ -872,21 +872,29 @@ func protectedLifetime<Port: ProtectedMemoryPort>(
     suite, executable, "permitted",
     !data.permitsExecution(image, identity: identity) && data.markExecutable(image) == .written
       && data.permitsExecution(image, identity: identity))
-  // A process's entitlements are in the run's second page and a resource's
-  // rights in its third: the alias follows the word being stored.
+  // A process's entitlements are in the run's second page, its handle-table
+  // root in the third and a resource's rights in the fourth: the alias
+  // follows the word being stored.
   var slot: UInt32?
-  if case .installed(let installed) = data.installEntitlements(
-    owner: 9, signed: KernelEntitlements(mask: 0xff), jobCeiling: 0x0f)
+  if case .installed(let installed) = data.installProcessSecurityState(
+    owner: 9, signed: KernelEntitlements(mask: 0xff), jobCeiling: 0x0f,
+    handleTable: ProtectedHandleTableRootShape(
+      storageBase: Place.spare, capacity: 8, salt: 0x5a, initialLimit: 6))
   {
     slot = installed
   }
   let second = run + Machine.pageBytes
   let third = run + 2 * Machine.pageBytes
+  let fourth = run + 3 * Machine.pageBytes
   var filled = false
   for word in 0..<UInt64(pages) where load(second + 8 * word) != 0 { filled = true }
+  var rootFilled = false
+  for word in 0..<UInt64(pages) where load(third + 8 * word) != 0 { rootFilled = true }
   report.check(
     suite, entitled, "granted",
     slot.map { data.entitlements(slot: $0, owner: 9).mask == 0x0f } == true && filled
+      && rootFilled
+      && slot.map { data.handleTableRoot(slot: $0, owner: 9)?.capacity == 8 } == true
       && data.createResource(kind: 1, object: 77, rights: 0x3) == .written
       && data.resourceRights(kind: 1, object: 77) == 0x3)
   // Nothing the stores opened is left: the kernel's own store is refused
@@ -896,17 +904,20 @@ func protectedLifetime<Port: ProtectedMemoryPort>(
   resetObservations()
   let middle = attempt(Routine.store, second, 0) == 1 && refused(second)
   resetObservations()
-  let last = attempt(Routine.store, third, 0) == 1 && refused(third)
+  let rootRefused = attempt(Routine.store, third, 0) == 1 && refused(third)
+  resetObservations()
+  let last = attempt(Routine.store, fourth, 0) == 1 && refused(fourth)
   let now = maskInterrupts()
   restoreInterrupts(now)
   report.check(
     suite, after, "refused",
-    first && middle && last && data.permitsExecution(image, identity: identity)
+    first && middle && rootRefused && last && data.permitsExecution(image, identity: identity)
       && data.resourceRights(kind: 1, object: 77) == 0x3 && !data.aliasLeftOpen
       && now & Machine.interruptBits == before)
   report.check(
     suite, removed, "removed",
-    slot.map { data.removeEntitlements(slot: $0, owner: 9) == .written } == true
+    slot.map { data.removeProcessSecurityState(slot: $0, owner: 9) == .removed } == true
+      && slot.map { data.handleTableRoot(slot: $0, owner: 9) == nil } == true
       && data.unload(image) == .written && data.record(of: image) == nil
       && !data.permitsExecution(image, identity: identity)
       && data.destroyResource(kind: 1, object: 77) == .written
@@ -925,14 +936,14 @@ func protectedData(_ report: inout Report) {
   #elseif arch(riscv64)
   let hardware = Rv64ProtectedAlias(cpus: ProbeCPUs(), sv57: false)
   #endif
-  guard let frames = pinned.take(UInt64.self, 3), let slots = pinned.take(ProtectedAliasSlot.self, 1),
+  guard let frames = pinned.take(UInt64.self, 4), let slots = pinned.take(ProtectedAliasSlot.self, 1),
     let entry = UnsafeMutablePointer<UInt64>(bitPattern: UInt(Place.aliasTable)),
     let words = UnsafePointer<UInt64>(bitPattern: UInt(Place.protected))
   else {
     report.check(suite, "alias-port", "built", false)
     return
   }
-  for page in 0..<3 { frames[page] = Place.protected + UInt64(page) * Machine.pageBytes }
+  for page in 0..<4 { frames[page] = Place.protected + UInt64(page) * Machine.pageBytes }
   slots.initializeElement(
     at: 0, to: ProtectedAliasSlot(entry: entry, address: UInt(Machine.aliasBase)))
   guard
@@ -986,7 +997,7 @@ func protectedData(_ report: inout Report) {
     installed && (x64ReadControl4() & X64CR4.pks) != 0 && keyClosed)
   guard installed,
     let keyedPort = KeyedProtectedMemoryPort(
-      hardware: keys, words: keyed, pageWordCount: pageWords, pageCount: 3, open: open)
+      hardware: keys, words: keyed, pageWordCount: pageWords, pageCount: 4, open: open)
   else {
     report.check(suite, "key-port", "built", false)
     return
@@ -1016,7 +1027,7 @@ func protectedData(_ report: inout Report) {
     let overlayOpen = pinned.take(Int.self, 1),
     let overlaid = UnsafeMutablePointer<UInt64>(bitPattern: UInt(Place.keyed)),
     let overlayPort = KeyedProtectedMemoryPort(
-      hardware: overlay, words: overlaid, pageWordCount: pageWords, pageCount: 3,
+      hardware: overlay, words: overlaid, pageWordCount: pageWords, pageCount: 4,
       open: overlayOpen)
   else {
     report.check(suite, "overlay-port", "built", false)

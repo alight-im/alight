@@ -71,6 +71,8 @@ final class KMetalMemoryPressureTests: XCTestCase {
       XCTAssertEqual(snapshot.useCount, 1)
       XCTAssertTrue(accountant.contains(firstAlias))
       XCTAssertTrue(accountant.contains(use))
+      XCTAssertEqual(accountant.resolveAlias(firstAlias)?.allocation, allocation)
+      XCTAssertEqual(accountant.resolveAlias(secondAlias)?.allocation, allocation)
 
       var chargeReleaseAsked = false
       XCTAssertEqual(
@@ -87,6 +89,8 @@ final class KMetalMemoryPressureTests: XCTestCase {
       XCTAssertTrue(accountant.endAlias(firstAlias))
       XCTAssertFalse(accountant.contains(use))
       XCTAssertFalse(accountant.contains(firstAlias))
+      XCTAssertNil(accountant.resolveAlias(firstAlias))
+      XCTAssertEqual(accountant.resolveAlias(secondAlias)?.allocation, allocation)
       snapshot = accountant.snapshot()
       XCTAssertEqual(snapshot.sharedBytes, 0x4000, "the remaining alias still shares one charge")
       XCTAssertEqual(snapshot.referencedBytes, 0, "the last use drained")

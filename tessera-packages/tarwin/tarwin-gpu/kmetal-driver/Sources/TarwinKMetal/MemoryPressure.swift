@@ -161,6 +161,14 @@ public struct KMetalMemoryAllocationDescription: Equatable {
   public let useCount: UInt32
 }
 
+/// The exact composition fact of one live object-alias generation. Returning
+/// the allocation ticket rather than a restated allocation number lets a
+/// cross-table lease prove that the alias it is about to consume belongs to
+/// the same allocation as its translation references before anything mutates.
+public struct KMetalMemoryAliasDescription: Equatable {
+  public let allocation: KMetalMemoryAllocationTicket
+}
+
 /// The exact composition facts of one live external-use generation.
 /// Returning the allocation ticket rather than a restated allocation number
 /// lets a composition prove that a firmware, translation or mapping use is
@@ -546,6 +554,19 @@ public struct KMetalMemoryAccountant: ~Copyable {
     else { return false }
     return aliases[unpacked.index].live
       && aliases[unpacked.index].generation == unpacked.generation
+  }
+
+  /// Resolve one exact live object-alias generation. Compositions use this
+  /// before paired mutations so one object's drain cannot consume another
+  /// allocation's alias; reading never mutates the ticket.
+  public func resolveAlias(_ ticket: KMetalMemoryAliasTicket) -> KMetalMemoryAliasDescription? {
+    guard let unpacked = Self.unpack(ticket.raw, count: aliases.count),
+      aliases[unpacked.index].live,
+      aliases[unpacked.index].generation == unpacked.generation,
+      allocationIndex(KMetalMemoryAllocationTicket(raw: aliases[unpacked.index].allocationRaw)) != nil
+    else { return nil }
+    return KMetalMemoryAliasDescription(
+      allocation: KMetalMemoryAllocationTicket(raw: aliases[unpacked.index].allocationRaw))
   }
 
   /// End exactly one alias generation. Ending a stale or already ended

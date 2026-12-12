@@ -47,6 +47,23 @@ private func finishHostedOrder<Value>(
   return result.box.load()
 }
 
+/// Run one short-lived pthread-backed host thread. Tests that need the
+/// thread-exit destructor poll after joining the body because body completion
+/// and pthread teardown are adjacent but not the same instant.
+private func runHostedOrderThread<Value: Sendable>(
+  _ body: @escaping @Sendable () -> Value
+) -> Value? {
+  let box = HostedOrderResultBox<Value>()
+  let done = DispatchSemaphore(value: 0)
+  let thread = Thread {
+    box.store(body())
+    done.signal()
+  }
+  thread.start()
+  guard done.wait(timeout: .now() + 10) == .success else { return nil }
+  return box.load()
+}
+
 final class HostedLockOrderValidatorTests: XCTestCase {
   /// Binding a host thread supplies the dense context that classed kernel
   /// locks need. Nesting records the exact class edge, arbitrary release
@@ -320,6 +337,13 @@ final class HostedLockOrderValidatorTests: XCTestCase {
     XCTAssertTrue(second.bindCurrentThread(82))
     XCTAssertEqual(second.currentContext(), 0)
 
+    // Unbinding the closed installation removes only its generation-tagged
+    // word. It must not erase the replacement's live context on the same host
+    // thread merely because both bindings use dense context zero in their own
+    // matrices.
+    XCTAssertTrue(first.unbindCurrentThread())
+    XCTAssertEqual(second.currentContext(), 0)
+
     let lock = KernelSpinLock(class: LockClass(8))
     lock.lock()
     second.withValidator { validator in
@@ -352,5 +376,131 @@ final class HostedLockOrderValidatorTests: XCTestCase {
     let replacement = HostedLockOrderValidator(classCount: 16, contextCount: 2, depthLimit: 2)
     XCTAssertNotNil(replacement)
     replacement?.close()
+  }
+
+  /// Binding ownership ends with the host thread even when the thread does
+  /// not explicitly unbind. Without the pthread destructor a reused numeric
+  /// host identifier could inherit the dead execution context's dense
+  /// validator context and held stack.
+  func testThreadExitReleasesUnunboundZeroDepthBinding() throws {
+    let order = try XCTUnwrap(
+      HostedLockOrderValidator(classCount: 16, contextCount: 2, depthLimit: 2))
+    defer { order.close() }
+
+    let bound = runHostedOrderThread { order.bindCurrentThread(91) }
+    XCTAssertEqual(bound, true)
+
+    var recycled = false
+    for _ in 0..<500 {
+      if order.context(forKernelThread: 91) == nil, order.boundContextCount == 0 {
+        recycled = true
+        break
+      }
+      Thread.sleep(forTimeInterval: 0.001)
+    }
+    XCTAssertTrue(recycled)
+
+    XCTAssertTrue(order.bindCurrentThread(91))
+    XCTAssertEqual(order.context(forKernelThread: 91), 0)
+    XCTAssertTrue(order.unbindCurrentThread())
+  }
+
+  /// A live binding owns the validator as execution-context state. Dropping
+  /// the creator's reference cannot leave a host-thread binding pointing at
+  /// destroyed validator storage; explicit unbind is what ends that ownership
+  /// on a long-lived thread.
+  func testLiveBindingRetainsValidatorUntilUnbind() throws {
+    var order: HostedLockOrderValidator? = try XCTUnwrap(
+      HostedLockOrderValidator(classCount: 16, contextCount: 2, depthLimit: 2))
+    weak var weakOrder = order
+    XCTAssertTrue(order?.bindCurrentThread(94) ?? false)
+    order = nil
+
+    let retained = try XCTUnwrap(weakOrder)
+    XCTAssertEqual(retained.currentBoundThread(), 94)
+    XCTAssertEqual(retained.boundContextCount, 1)
+    XCTAssertTrue(retained.unbindCurrentThread())
+    retained.close()
+  }
+
+  /// Closing an installation invalidates future validation generation evidence
+  /// but does not strand the execution-context binding itself: a thread that
+  /// was bound before close still has its zero-depth binding retired by the
+  /// thread-exit destructor, because identity reuse remains a hazard even
+  /// though the installation is no longer active.
+  func testThreadExitReleasesBindingMadeBeforeClose() throws {
+    let order = try XCTUnwrap(
+      HostedLockOrderValidator(classCount: 16, contextCount: 2, depthLimit: 2))
+
+    let bound = DispatchSemaphore(value: 0)
+    let release = DispatchSemaphore(value: 0)
+    let finished = DispatchSemaphore(value: 0)
+    let bindResult = HostedOrderResultBox<Bool>()
+    let thread = Thread {
+      bindResult.store(order.bindCurrentThread(93))
+      bound.signal()
+      _ = release.wait(timeout: .now() + 2)
+      finished.signal()
+    }
+    thread.start()
+    XCTAssertEqual(bound.wait(timeout: .now() + 2), .success)
+    XCTAssertEqual(bindResult.load(), true)
+    XCTAssertEqual(order.boundContextCount, 1)
+
+    order.close()
+    release.signal()
+    XCTAssertEqual(finished.wait(timeout: .now() + 2), .success)
+
+    var recycled = false
+    for _ in 0..<500 {
+      if order.context(forKernelThread: 93) == nil, order.boundContextCount == 0 {
+        recycled = true
+        break
+      }
+      Thread.sleep(forTimeInterval: 0.001)
+    }
+    XCTAssertTrue(recycled)
+  }
+
+  /// Thread exit cannot erase lock ownership. If the dying context still
+  /// holds a class the destructor uses the ordinary unbind rule, refuses
+  /// recycling and preserves the nonzero depth as fail-closed evidence rather
+  /// than making the class appear released.
+  func testThreadExitDoesNotRecycleContextWithHeldClass() throws {
+    let order = try XCTUnwrap(
+      HostedLockOrderValidator(classCount: 16, contextCount: 2, depthLimit: 2))
+    defer { order.close() }
+
+    struct ExitOutcome: Sendable {
+      var bound: Bool
+      var context: Int?
+      var depth: Int?
+    }
+    let outcome = runHostedOrderThread { () -> ExitOutcome in
+      guard order.bindCurrentThread(92) else {
+        return ExitOutcome(bound: false, context: nil, depth: nil)
+      }
+      let context = order.currentContext()
+      let depth = order.withValidator { validator -> Int? in
+        guard let context else { return nil }
+        guard validator.enter(context: context, class: 5) == .entered else { return nil }
+        return validator.heldDepth(context: context)
+      }
+      return ExitOutcome(bound: true, context: context, depth: depth)
+    }
+    XCTAssertEqual(outcome?.bound, true)
+    XCTAssertEqual(outcome?.depth, 1)
+
+    // Give the pthread teardown edge ample opportunity to run. Regardless of
+    // when it runs, the ordinary nonzero-depth refusal must preserve this
+    // identity and context; recycling them would erase live lock ownership.
+    Thread.sleep(forTimeInterval: 0.02)
+    XCTAssertNotNil(order.context(forKernelThread: 92))
+    XCTAssertEqual(order.boundContextCount, 1)
+    if let context = outcome?.context {
+      order.withValidator { validator in
+        XCTAssertEqual(validator.heldDepth(context: context), 1)
+      }
+    }
   }
 }

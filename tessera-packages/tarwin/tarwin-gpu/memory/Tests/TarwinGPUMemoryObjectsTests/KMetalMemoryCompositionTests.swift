@@ -1,6 +1,6 @@
 import Foundation
 import TarwinGPU
-import TarwinGPUMemoryObjects
+@testable import TarwinGPUMemoryObjects
 import TarwinKMetal
 import TarwinMM
 import TarwinObject
@@ -139,7 +139,7 @@ final class KMetalMemoryCompositionTests: XCTestCase {
             admission: admission, proof: proof, context: context,
             space: &space, buffers: &buffers, accountant: &accountant,
             binding: 0x51, objectAccess: readWriteObjectAccess,
-            installTranslation: { translation in
+            installTranslation: { translation, _ in
               installed.append(translation)
               return true
             })
@@ -147,6 +147,9 @@ final class KMetalMemoryCompositionTests: XCTestCase {
             return XCTFail("exact buffer publication refused: \(publication)")
           }
           XCTAssertEqual(installed, [lease.translation])
+          XCTAssertEqual(
+            lease.placement,
+            GpuKMetalBufferMemoryPlacement(allocationOffset: 0, bytes: compositionBytes))
           XCTAssertEqual(lease.translation.binding, 0x51)
           XCTAssertEqual(lease.translation.bytes, compositionBytes)
           XCTAssertEqual(lease.translation.access, readWriteObjectAccess)
@@ -187,10 +190,82 @@ final class KMetalMemoryCompositionTests: XCTestCase {
             admission: admission, proof: proof, context: context,
             space: &space, buffers: &buffers, accountant: &accountant,
             binding: 0x58, objectAccess: readWriteObjectAccess,
-            installTranslation: { _ in true })
+            installTranslation: { _, _ in true })
           guard case .refused(.memoryLifetime) = stale else {
             return XCTFail("a retired allocation ticket published memory: \(stale)")
           }
+        }
+      }
+    }
+  }
+
+  func testBufferPlacementPublishesTheExactObjectLocalExtent() {
+    withChargedSystemComposition { allocation, proof, process in
+      withCompositionAccountant { accountant in
+        guard case .admitted(let admission) = GpuKMetalMemoryComposition.admit(
+          allocation: allocation, backing: .system(proof), adapter: compositionAdapterFacts,
+          accountant: &accountant,
+          charge: 0x9007)
+        else { return XCTFail() }
+        withDriverSpace(process: process) { buffers, space, context in
+          let offset = UInt64(testPageBytes)
+          guard let placement = GpuKMetalBufferMemoryPlacement(
+            allocationOffset: offset, bytes: offset)
+          else { return XCTFail("valid buffer placement refused") }
+          var installedPlacements: [GpuKMetalBufferMemoryPlacement] = []
+          let publication = GpuKMetalMemoryComposition.publishSystemBuffer(
+            admission: admission, proof: proof, context: context,
+            space: &space, buffers: &buffers, accountant: &accountant,
+            binding: 0x59, objectAccess: readWriteObjectAccess,
+            placement: placement,
+            installTranslation: { translation, memoryPlacement in
+              installedPlacements.append(memoryPlacement)
+              return translation.bytes == placement.bytes
+            })
+          guard case .published(let lease) = publication else {
+            return XCTFail("exact suballocation publication refused: \(publication)")
+          }
+          XCTAssertEqual(installedPlacements, [placement])
+          XCTAssertEqual(lease.placement, placement)
+          XCTAssertEqual(lease.translation.bytes, offset)
+          XCTAssertEqual(buffers.resolve(lease.buffer, context: context)?.bytes, offset)
+          XCTAssertNotNil(
+            buffers.range(
+              of: lease.buffer, offset: 0, bytes: offset,
+              access: KMetalBufferAccess.deviceRead, context: context))
+          XCTAssertNil(
+            buffers.range(
+              of: lease.buffer, offset: 0, bytes: offset + 1,
+              access: KMetalBufferAccess.deviceRead, context: context))
+
+          for refusedPlacement in [
+            GpuKMetalBufferMemoryPlacement(allocationOffset: compositionBytes, bytes: 1),
+            GpuKMetalBufferMemoryPlacement(allocationOffset: offset, bytes: offset + 1),
+          ] {
+            guard let refusedPlacement else { return XCTFail("placement construction refused") }
+            let publication = GpuKMetalMemoryComposition.publishSystemBuffer(
+              admission: admission, proof: proof, context: context,
+              space: &space, buffers: &buffers, accountant: &accountant,
+              binding: 0x5a, objectAccess: readWriteObjectAccess,
+              placement: refusedPlacement,
+              installTranslation: { _, _ in true })
+            guard case .refused(.extentMismatch) = publication else {
+              return XCTFail("out-of-allocation extent published: \(publication)")
+            }
+          }
+          XCTAssertNil(GpuKMetalBufferMemoryPlacement(allocationOffset: .max, bytes: 1))
+          XCTAssertEqual(accountant.snapshot().aliasCount, 1)
+          XCTAssertEqual(accountant.snapshot().useCount, 2)
+          XCTAssertEqual(accountant.snapshot().totalBytes, compositionBytes,
+            "a suballocation aliases its one charged payload without charging it again")
+          XCTAssertEqual(
+            buffers.close(
+              lease.buffer, space: &space, drained: { true }, invalidated: { true }),
+            .released)
+          XCTAssertTrue(
+            GpuKMetalMemoryComposition.endBufferLease(lease, accountant: &accountant))
+          XCTAssertEqual(accountant.snapshot().aliasCount, 0)
+          XCTAssertEqual(accountant.snapshot().useCount, 0)
         }
       }
     }
@@ -209,7 +284,7 @@ final class KMetalMemoryCompositionTests: XCTestCase {
             admission: admission, proof: proof, context: context,
             space: &space, buffers: &buffers, accountant: &accountant,
             binding: 0x52, objectAccess: readWriteObjectAccess,
-            installTranslation: { _ in false })
+            installTranslation: { _, _ in false })
           guard case .refused(.objectRefused) = publication else {
             return XCTFail("failed install published or misreported: \(publication)")
           }
@@ -240,7 +315,7 @@ final class KMetalMemoryCompositionTests: XCTestCase {
             admission: admission, proof: proof, context: context,
             space: &space, buffers: &buffers, accountant: &accountant,
             binding: 0x53, objectAccess: KMetalBufferAccess.deviceWrite,
-            installTranslation: { _ in true })
+            installTranslation: { _, _ in true })
           guard case .refused(.accessMismatch) = writeOnly else {
             return XCTFail("weaker object rights were accepted: \(writeOnly)")
           }
@@ -250,7 +325,7 @@ final class KMetalMemoryCompositionTests: XCTestCase {
             admission: admission, proof: proof, context: context,
             space: &space, buffers: &buffers, accountant: &accountant,
             binding: 0x54, objectAccess: readWriteObjectAccess,
-            installTranslation: { _ in true })
+            installTranslation: { _, _ in true })
           guard case .refused(.wrongComposition) = foreignAdapter else {
             return XCTFail("another adapter reused the composition: \(foreignAdapter)")
           }
@@ -260,7 +335,7 @@ final class KMetalMemoryCompositionTests: XCTestCase {
             admission: admission, proof: proof, context: context,
             space: &space, buffers: &buffers, accountant: &accountant,
             binding: 0x55, objectAccess: readWriteObjectAccess,
-            installTranslation: { _ in true })
+            installTranslation: { _, _ in true })
           guard case .refused(.wrongComposition) = oldEpoch else {
             return XCTFail("another epoch reused the composition: \(oldEpoch)")
           }
@@ -284,7 +359,7 @@ final class KMetalMemoryCompositionTests: XCTestCase {
             admission: admission, proof: proof, context: context,
             space: &space, buffers: &buffers, accountant: &accountant,
             binding: 0x57, objectAccess: readWriteObjectAccess,
-            installTranslation: { _ in true })
+            installTranslation: { _, _ in true })
           guard case .refused(.referenceCapacity) = publication else {
             return XCTFail("exhausted reference storage published: \(publication)")
           }
@@ -293,6 +368,54 @@ final class KMetalMemoryCompositionTests: XCTestCase {
           XCTAssertEqual(accountant.snapshot().aliasCount, 0)
           XCTAssertEqual(accountant.snapshot().useCount, 0,
             "the DMA reference acquired first is rolled back when the GPU reference cannot be")
+        }
+      }
+    }
+  }
+
+  func testBufferLeaseRefusesAForeignAllocationAlias() {
+    withChargedSystemComposition { allocation, proof, process in
+      withCompositionAccountant { accountant in
+        guard case .admitted(let admission) = GpuKMetalMemoryComposition.admit(
+          allocation: allocation, backing: .system(proof), adapter: compositionAdapterFacts,
+          accountant: &accountant,
+          charge: 0x9008)
+        else { return XCTFail() }
+        withChargedSystemComposition(allocationID: allocation.id + 1) {
+          foreignAllocation, foreignProof, _ in
+          guard case .admitted(let foreignAdmission) = GpuKMetalMemoryComposition.admit(
+            allocation: foreignAllocation, backing: .system(foreignProof),
+            adapter: compositionAdapterFacts, accountant: &accountant,
+            charge: 0x9108),
+            let foreignAlias = accountant.beginAlias(foreignAdmission.ticket)
+          else { return XCTFail("foreign allocation fixture refused") }
+          withDriverSpace(process: process) { buffers, space, context in
+            guard case .published(let lease) = GpuKMetalMemoryComposition.publishSystemBuffer(
+              admission: admission, proof: proof, context: context,
+              space: &space, buffers: &buffers, accountant: &accountant,
+              binding: 0x5b, objectAccess: readWriteObjectAccess,
+              installTranslation: { _, _ in true })
+            else { return XCTFail("exact buffer publication refused") }
+            let mismatched = GpuKMetalBufferLease(
+              buffer: lease.buffer, translation: lease.translation,
+              placement: lease.placement, allocation: lease.allocation,
+              alias: foreignAlias, dmaTranslation: lease.dmaTranslation,
+              gpuTranslation: lease.gpuTranslation)
+            XCTAssertFalse(
+              GpuKMetalMemoryComposition.endBufferLease(mismatched, accountant: &accountant),
+              "a foreign allocation alias must not satisfy this object's lease")
+            XCTAssertEqual(accountant.snapshot().aliasCount, 2)
+            XCTAssertEqual(accountant.snapshot().useCount, 2)
+            XCTAssertEqual(
+              buffers.close(
+                lease.buffer, space: &space, drained: { true }, invalidated: { true }),
+              .released)
+            XCTAssertTrue(
+              GpuKMetalMemoryComposition.endBufferLease(lease, accountant: &accountant))
+            XCTAssertTrue(accountant.endAlias(foreignAlias))
+            XCTAssertEqual(accountant.snapshot().aliasCount, 0)
+            XCTAssertEqual(accountant.snapshot().useCount, 0)
+          }
         }
       }
     }
@@ -350,7 +473,7 @@ final class KMetalMemoryCompositionTests: XCTestCase {
             space: &space, buffers: &buffers, accountant: &accountant,
             binding: 0x56, objectAccess: readWriteObjectAccess,
             requiresCpuVisible: true,
-            installTranslation: { _ in true })
+            installTranslation: { _, _ in true })
           else { return XCTFail("device-local buffer publication refused") }
           XCTAssertNil(lease.dmaTranslation,
             "device-local memory has no DMA mapping reference")
@@ -860,7 +983,7 @@ final class KMetalMemoryCompositionTests: XCTestCase {
               admission: admission, proof: proof, context: context,
               space: &space, buffers: &buffers, accountant: &accountant,
               binding: binding, objectAccess: readWriteObjectAccess,
-              installTranslation: { _ in true })
+              installTranslation: { _, _ in true })
             else { return false }
             retained[(retainedHead + retainedCount) % retained.count] = lease
             retainedCount += 1

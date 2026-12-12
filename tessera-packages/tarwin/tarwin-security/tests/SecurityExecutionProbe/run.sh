@@ -139,9 +139,9 @@ SECTIONS {
   probe_shadow_stack = .;
   . += $page;
   probe_protected = .;
-  . += 3 * $page;
+  . += 4 * $page;
   probe_keyed = .;
-  . += 3 * $page;
+  . += 4 * $page;
   probe_port_state = .;
   . += $page;
   probe_image_end = .;
