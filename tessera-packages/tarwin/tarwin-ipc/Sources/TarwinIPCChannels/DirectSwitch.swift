@@ -208,3 +208,24 @@ public struct DirectSwitchCPUHandle<CPU: DirectSwitchCPU & ~Copyable>: DirectSwi
     unsafe state.pointee.revoke(loan, now: now)
   }
 }
+
+extension DirectSwitchCPUHandle: DirectSwitchEndingCPU where CPU: DirectSwitchEndingCPU {
+  public typealias End = CPU.End
+
+  /// Forward the explicit terminal cause exactly as the base withdrawal is
+  /// forwarded. The handle remains a reference to one pinned scheduler state:
+  /// copying it cannot duplicate either the receiver token or the end record
+  /// the underlying scheduler writes.
+  @_semantics("tarwin.context.any")
+  public mutating func withdraw(_ wait: Receiver, now: UInt64, end: End) -> Bool {
+    unsafe state.pointee.withdraw(wait, now: now, end: end)
+  }
+
+  /// Forward donation revocation with its exact terminal cause. As with the
+  /// base operation, the token is consumed by the pinned scheduler state or
+  /// the answer is false; the handle adds no second revocation path.
+  @_semantics("tarwin.context.any")
+  public mutating func revoke(_ loan: Donation, now: UInt64, end: End) -> Bool {
+    unsafe state.pointee.revoke(loan, now: now, end: end)
+  }
+}

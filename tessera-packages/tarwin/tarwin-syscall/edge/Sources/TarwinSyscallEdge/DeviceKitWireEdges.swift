@@ -367,6 +367,381 @@ public func assessDeviceRootRecordOutputWire(
   }
 }
 
+/// What the DeviceRoot resource proof established. The resource is itself
+/// the authority: a valid Resource object that is not the registered
+/// DeviceRoot is AccessDenied rather than a separate policy decision.
+public enum DeviceRootResourceEvidence: Equatable, Sendable {
+  case invalidHandle
+  case wrongType
+  case notProven
+  case proven
+}
+
+private func deviceRootResourceFailure(
+  _ evidence: DeviceRootResourceEvidence
+) -> SyscallErrorCode? {
+  switch evidence {
+  case .invalidHandle: return .invalidHandle
+  case .wrongType: return .wrongType
+  case .notProven: return .accessDenied
+  case .proven: return nil
+  }
+}
+
+/// What the driver-process publication used by DeviceRoot.createSlot
+/// established. Manage is required because the created DeviceSlot gives the
+/// process control of the device.
+public enum DeviceRootDriverEvidence: Equatable, Sendable {
+  case invalidHandle
+  case wrongType
+  case accessDenied
+  case proven
+}
+
+private func deviceRootDriverFailure(
+  _ evidence: DeviceRootDriverEvidence
+) -> SyscallErrorCode? {
+  switch evidence {
+  case .invalidHandle: return .invalidHandle
+  case .wrongType: return .wrongType
+  case .accessDenied: return .accessDenied
+  case .proven: return nil
+  }
+}
+
+/// Backend evidence for one slot-creation attempt. `missingNode`,
+/// `unassignable` and `refused` are registry, isolation and reconciliation
+/// evidence rather than malformed wire. `exhausted` is capacity evidence
+/// before the creation edge's bounded reclaim retry; it may name the slot
+/// pool, object identity or fixed auxiliary object storage.
+public enum DeviceRootSlotCreationEvidence: Equatable, Sendable {
+  case created
+  case exhausted
+  case missingNode
+  case unassignableWithoutIommuCoverage
+  case refusedBusy
+}
+
+public enum DeviceRootCreateSlotWireOutcome: Equatable, Sendable {
+  case created
+  case refused(SyscallErrorCode)
+}
+
+public enum DeviceRootCreateSlotWireStep: Equatable, Sendable {
+  case proveDeviceRoot
+  case proveDriverProcess
+  case createSlot
+  case reclaimAndRetryCreation
+  case installSlotHandle
+}
+
+/// The externally visible ownership edge of one create attempt. Registry
+/// and isolation refusals mutate nothing. A created slot whose handle cannot
+/// be installed is not left assigned: the unpublished object's final release
+/// starts the normal destruction edge whose settlement revokes the lease.
+public enum DeviceRootCreateSlotOwnership: Equatable, Sendable {
+  case noMutation
+  case installedSlotHandle
+  case creationRevokedAfterInstallFailure
+}
+
+public enum DeviceRootCreateSlotDiagnostic: Equatable, Sendable {
+  case none
+  case deviceWithoutIommuCoverage
+}
+
+public struct DeviceRootCreateSlotWirePlan: Equatable, Sendable {
+  public var outcome: DeviceRootCreateSlotWireOutcome
+  public var steps: [DeviceRootCreateSlotWireStep]
+  public var ownership: DeviceRootCreateSlotOwnership
+  public var diagnostic: DeviceRootCreateSlotDiagnostic
+
+  public init(
+    outcome: DeviceRootCreateSlotWireOutcome,
+    steps: [DeviceRootCreateSlotWireStep],
+    ownership: DeviceRootCreateSlotOwnership,
+    diagnostic: DeviceRootCreateSlotDiagnostic
+  ) {
+    self.outcome = outcome
+    self.steps = steps
+    self.ownership = ownership
+    self.diagnostic = diagnostic
+  }
+}
+
+private func deviceRootCreationFailure(
+  _ evidence: DeviceRootSlotCreationEvidence
+) -> SyscallErrorCode? {
+  switch evidence {
+  case .created: return nil
+  case .exhausted: return .outOfMemory
+  case .missingNode: return .notFound
+  case .unassignableWithoutIommuCoverage: return .unsupported
+  case .refusedBusy: return .busy
+  }
+}
+
+/// Evaluate `DeviceRoot.createSlot` in production evidence order. The
+/// DeviceRoot resource is proved before the driver process; both handle
+/// refusals happen before the node identifier reaches the device registry.
+/// A first exhausted creation outcome performs the bounded reclaim retry exactly
+/// once. The retry evidence is consulted only on that path: a creation that
+/// is not initially exhausted never performs a hidden second registry or
+/// isolation attempt. Once creation succeeds, handle-table capacity is the
+/// only ordinary installation refusal; that failure rolls the assignment
+/// back through object destruction rather than leaving a slot lease with no
+/// capability.
+public func assessDeviceRootCreateSlotWire(
+  resource: DeviceRootResourceEvidence,
+  driver: DeviceRootDriverEvidence,
+  firstCreation: DeviceRootSlotCreationEvidence,
+  retryCreation: DeviceRootSlotCreationEvidence,
+  handleCapacityAvailable: Bool
+) -> DeviceRootCreateSlotWirePlan {
+  var steps: [DeviceRootCreateSlotWireStep] = [.proveDeviceRoot]
+  if let failure = deviceRootResourceFailure(resource) {
+    return DeviceRootCreateSlotWirePlan(
+      outcome: .refused(failure), steps: steps,
+      ownership: .noMutation, diagnostic: .none)
+  }
+
+  steps.append(.proveDriverProcess)
+  if let failure = deviceRootDriverFailure(driver) {
+    return DeviceRootCreateSlotWirePlan(
+      outcome: .refused(failure), steps: steps,
+      ownership: .noMutation, diagnostic: .none)
+  }
+
+  steps.append(.createSlot)
+  var creation = firstCreation
+  if creation == .exhausted {
+    steps.append(.reclaimAndRetryCreation)
+    creation = retryCreation
+  }
+  if let failure = deviceRootCreationFailure(creation) {
+    let diagnostic: DeviceRootCreateSlotDiagnostic =
+      creation == .unassignableWithoutIommuCoverage ? .deviceWithoutIommuCoverage : .none
+    return DeviceRootCreateSlotWirePlan(
+      outcome: .refused(failure), steps: steps,
+      ownership: .noMutation, diagnostic: diagnostic)
+  }
+
+  steps.append(.installSlotHandle)
+  guard handleCapacityAvailable else {
+    return DeviceRootCreateSlotWirePlan(
+      outcome: .refused(.outOfMemory), steps: steps,
+      ownership: .creationRevokedAfterInstallFailure, diagnostic: .none)
+  }
+  return DeviceRootCreateSlotWirePlan(
+    outcome: .created, steps: steps,
+    ownership: .installedSlotHandle, diagnostic: .none)
+}
+
+/// Which request `DeviceRoot.change`'s `after` word encodes. Only
+/// `UInt64.max` is the snapshot token because real registry revisions never
+/// reach it; every other word is a delta cursor whose freshness is registry
+/// evidence.
+public enum DeviceRootChangeRequestKind: Equatable, Sendable {
+  case snapshot
+  case delta(after: UInt64)
+}
+
+/// Registry evidence already evaluated for the request cursor. The oracle
+/// does not reimplement retention or reconciliation; it fixes how each
+/// answer is represented on the wire.
+public enum DeviceRootRegistryAnswerEvidence: Equatable, Sendable {
+  case transitioning
+  case unchanged(revision: UInt64)
+  case snapshot(revision: UInt64, count: UInt64)
+  case changes(revision: UInt64, count: UInt64)
+}
+
+public enum DeviceRootChangeWireOutcome: Equatable, Sendable {
+  case unchanged(revision: UInt64)
+  case snapshot(revision: UInt64, count: UInt64)
+  case changes(revision: UInt64, count: UInt64)
+  case refused(SyscallErrorCode)
+}
+
+public enum DeviceRootChangeWireStep: Equatable, Sendable {
+  case proveDeviceRoot
+  case readRegistry
+}
+
+public struct DeviceRootChangeWirePlan: Equatable, Sendable {
+  public var request: DeviceRootChangeRequestKind
+  public var outcome: DeviceRootChangeWireOutcome
+  public var steps: [DeviceRootChangeWireStep]
+
+  public init(
+    request: DeviceRootChangeRequestKind,
+    outcome: DeviceRootChangeWireOutcome,
+    steps: [DeviceRootChangeWireStep]
+  ) {
+    self.request = request
+    self.outcome = outcome
+    self.steps = steps
+  }
+}
+
+/// Evaluate `DeviceRoot.change`. No bit pattern of `after` is malformed:
+/// the top value is the snapshot token and every other value is a cursor
+/// whose meaning belongs to the registry. The resource proof is still the
+/// first externally visible evidence edge, and a reconciliation in progress
+/// is Busy rather than a partial snapshot or delta.
+public func assessDeviceRootChangeWire(
+  after: UInt64,
+  resource: DeviceRootResourceEvidence,
+  registry: DeviceRootRegistryAnswerEvidence
+) -> DeviceRootChangeWirePlan {
+  let request: DeviceRootChangeRequestKind = after == .max ? .snapshot : .delta(after: after)
+  var steps: [DeviceRootChangeWireStep] = [.proveDeviceRoot]
+  if let failure = deviceRootResourceFailure(resource) {
+    return DeviceRootChangeWirePlan(
+      request: request, outcome: .refused(failure), steps: steps)
+  }
+  steps.append(.readRegistry)
+  switch registry {
+  case .transitioning:
+    return DeviceRootChangeWirePlan(
+      request: request, outcome: .refused(.busy), steps: steps)
+  case .unchanged(let revision):
+    return DeviceRootChangeWirePlan(
+      request: request, outcome: .unchanged(revision: revision), steps: steps)
+  case .snapshot(let revision, let count):
+    return DeviceRootChangeWirePlan(
+      request: request, outcome: .snapshot(revision: revision, count: count), steps: steps)
+  case .changes(let revision, let count):
+    return DeviceRootChangeWirePlan(
+      request: request, outcome: .changes(revision: revision, count: count), steps: steps)
+  }
+}
+
+public enum DeviceRootRecordQueryWireStep: Equatable, Sendable {
+  case proveDeviceRoot
+  case validateOutputAddress
+  case compareRevision
+  case resolveRecordIndex
+  case writeFixedRecord
+}
+
+public enum DeviceRootRecordQueryWireRefusal: Equatable, Sendable {
+  case invalidResourceHandle
+  case wrongResourceType
+  case resourceNotProven
+  case missingOutput
+  case misalignedOutput(UInt64)
+  case staleRevision
+  case recordIndexUnavailable
+  case invalidOutputSpan(UserSpanRefusal)
+
+  /// The kernel error userspace receives for this exact refusal.
+  public var errorCode: SyscallErrorCode {
+    switch self {
+    case .invalidResourceHandle: return .invalidHandle
+    case .wrongResourceType: return .wrongType
+    case .resourceNotProven: return .accessDenied
+    case .missingOutput, .misalignedOutput, .invalidOutputSpan:
+      return .invalidArgument
+    case .staleRevision: return .badState
+    case .recordIndexUnavailable: return .outOfRange
+    }
+  }
+}
+
+public enum DeviceRootRecordQueryWireOutcome: Equatable, Sendable {
+  case admitted(byteCount: UInt64)
+  case refused(DeviceRootRecordQueryWireRefusal)
+}
+
+public struct DeviceRootRecordQueryWirePlan: Equatable, Sendable {
+  public var outcome: DeviceRootRecordQueryWireOutcome
+  public var steps: [DeviceRootRecordQueryWireStep]
+
+  public init(
+    outcome: DeviceRootRecordQueryWireOutcome,
+    steps: [DeviceRootRecordQueryWireStep]
+  ) {
+    self.outcome = outcome
+    self.steps = steps
+  }
+}
+
+private func deviceRootRecordResourcePlan(
+  _ resource: DeviceRootResourceEvidence,
+  steps: inout [DeviceRootRecordQueryWireStep]
+) -> DeviceRootRecordQueryWirePlan? {
+  steps.append(.proveDeviceRoot)
+  switch resource {
+  case .invalidHandle:
+    return DeviceRootRecordQueryWirePlan(
+      outcome: .refused(.invalidResourceHandle), steps: steps)
+  case .wrongType:
+    return DeviceRootRecordQueryWirePlan(
+      outcome: .refused(.wrongResourceType), steps: steps)
+  case .notProven:
+    return DeviceRootRecordQueryWirePlan(
+      outcome: .refused(.resourceNotProven), steps: steps)
+  case .proven:
+    return nil
+  }
+}
+
+/// Evaluate one `DeviceRoot.snapshotNode` or `DeviceRoot.changeEvent` fixed
+/// record read in production edge order. Resource authority is proved first.
+/// A zero or unaligned output address is malformed before revision evidence
+/// is compared; a stale revision is BadState before index existence is
+/// examined; only an in-revision available record reaches the fixed-size
+/// user-write edge. Whether the bytes are actually resident and writable at
+/// the copy instant remains memory evidence, but the whole declared output
+/// span is part of the call's independent wire shape.
+public func assessDeviceRootRecordQueryWire(
+  _ kind: DeviceRootRecordWireKind,
+  resource: DeviceRootResourceEvidence,
+  revisionMatches: Bool,
+  indexAvailable: Bool,
+  output: UInt64,
+  userRange: Range<UInt64>
+) -> DeviceRootRecordQueryWirePlan {
+  var steps: [DeviceRootRecordQueryWireStep] = []
+  if let plan = deviceRootRecordResourcePlan(resource, steps: &steps) { return plan }
+
+  steps.append(.validateOutputAddress)
+  guard output != 0 else {
+    return DeviceRootRecordQueryWirePlan(outcome: .refused(.missingOutput), steps: steps)
+  }
+  guard output & 7 == 0 else {
+    return DeviceRootRecordQueryWirePlan(
+      outcome: .refused(.misalignedOutput(output)), steps: steps)
+  }
+
+  steps.append(.compareRevision)
+  guard revisionMatches else {
+    return DeviceRootRecordQueryWirePlan(outcome: .refused(.staleRevision), steps: steps)
+  }
+
+  steps.append(.resolveRecordIndex)
+  guard indexAvailable else {
+    return DeviceRootRecordQueryWirePlan(
+      outcome: .refused(.recordIndexUnavailable), steps: steps)
+  }
+
+  steps.append(.writeFixedRecord)
+  switch assessUserByteSpan(
+    address: output, byteCount: kind.byteCount, userRange: userRange, alignment: 8)
+  {
+  case .valid:
+    return DeviceRootRecordQueryWirePlan(
+      outcome: .admitted(byteCount: kind.byteCount), steps: steps)
+  case .zeroLengthNoAccess:
+    return DeviceRootRecordQueryWirePlan(
+      outcome: .refused(.invalidOutputSpan(.emptyUserRange)), steps: steps)
+  case .refused(let refusal):
+    return DeviceRootRecordQueryWirePlan(
+      outcome: .refused(.invalidOutputSpan(refusal)), steps: steps)
+  }
+}
+
 public enum FenceCreateWireAssessment: Equatable, Sendable {
   case valid
   case misalignedWordOffset(UInt64)

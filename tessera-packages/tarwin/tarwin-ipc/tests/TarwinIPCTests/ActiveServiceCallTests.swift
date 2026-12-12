@@ -329,6 +329,10 @@ final class ActiveServiceCallTests: XCTestCase {
     XCTAssertEqual(active.nextDeadline, 10)
 
     XCTAssertEqual(
+      active.expireForCaller(5_000, now: 29, cpu: &cpu, end: .deadline), .none)
+    XCTAssertEqual(active.count, 2)
+    XCTAssertEqual(cpu.terminalEvents, [])
+    XCTAssertEqual(
       active.expireForCaller(5_000, now: 30, cpu: &cpu, end: .deadline),
       .cancelled(transaction: 61))
     XCTAssertEqual(active.count, 1)

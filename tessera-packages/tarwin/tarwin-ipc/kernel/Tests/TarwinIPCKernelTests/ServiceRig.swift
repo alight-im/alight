@@ -10,6 +10,7 @@ import TarwinKernelCalls
 import TarwinObject
 import TarwinObjectCalls
 import TarwinSched
+import TarwinSchedKernel
 import TarwinSync
 import TarwinSyscall
 import XCTest
@@ -47,6 +48,11 @@ final class ServiceRig: @unchecked Sendable {
   private var inherited: [UInt64: UInt8] = [:]
   /// The thread each CPU ran, in order, one entry per change.
   private var trace: [[UInt64]]
+  /// The direct-operation deadline armed for a thread that left its CPU,
+  /// and the terminal result produced when that exact deadline was driven.
+  /// Both are gate-owned host-rig scheduler state, as `holder` is.
+  private var directDeadlines: [UInt64: (cpu: Int, deadline: UInt64)] = [:]
+  private var directEnds: [UInt64: ServiceResume] = [:]
 
   private func slab<T: ~Copyable>(_ type: T.Type, _ count: Int) -> UnsafeMutableBufferPointer<T> {
     let buffer = UnsafeMutableBufferPointer<T>.allocate(capacity: count)
@@ -194,9 +200,33 @@ final class ServiceRig: @unchecked Sendable {
     return services.pointee.nextDeadline(on: UInt32(cpu)).map { $0 <= now() } ?? false
   }
 
+  /// Drive the exact direct-operation deadline of `thread` on `cpu`. The
+  /// receiver token is tried first, as in the production deadline bridge;
+  /// when no receive exists the donated call belonging to that exact caller
+  /// is expired. The timer evidence is consumed either way: a false answer
+  /// means the operation had already completed, never that another caller's
+  /// deadline may be substituted.
+  private func expireDirectDeadline(_ thread: UInt64, on cpu: Int) {
+    var cpuHandle = DirectSwitchCPUHandle<BootstrapCPU>(state: cpus + cpu)
+    if services.pointee.withdraw(
+      thread: thread, cpu: &cpuHandle, on: UInt32(cpu), now: now(), end: .deadline)
+      || services.pointee.expire(
+        thread: thread, cpu: &cpuHandle, on: UInt32(cpu), now: now(), end: .deadline)
+    {
+      directEnds[thread] = .timeout
+    }
+    directDeadlines.removeValue(forKey: thread)
+  }
+
   /// Take the CPU's pending interrupts. The caller executes on `cpu` or the
   /// CPU is idle.
   private func interrupt(_ cpu: Int) {
+    let dueDirect = directDeadlines.filter { entry in
+      entry.value.cpu == cpu && entry.value.deadline <= now()
+    }.map(\.key).sorted()
+    for thread in dueDirect {
+      expireDirectDeadline(thread, on: cpu)
+    }
     for entry in interrupts[cpu] {
       switch entry {
       case .create(let thread, let qos):
@@ -212,10 +242,6 @@ final class ServiceRig: @unchecked Sendable {
         cpu: &cpuHandle, on: UInt32(cpu), now: now(), retire: { self.drop($0) },
         notify: { self.notify($0) })
     }
-    if let deadline = services.pointee.nextDeadline(on: UInt32(cpu)), deadline <= now() {
-      var cpuHandle = DirectSwitchCPUHandle<BootstrapCPU>(state: cpus + cpu)
-      _ = services.pointee.expire(cpu: &cpuHandle, on: UInt32(cpu), now: now())
-    }
   }
 
   /// The CPU's thread stopped executing: run what its scheduler state runs,
@@ -229,31 +255,28 @@ final class ServiceRig: @unchecked Sendable {
     gate.broadcast()
   }
 
-  /// Wait until `thread` executes on `cpu`. A receiver still parked when
-  /// `deadline` passes is withdrawn by its idle CPU's timer; when the wait is
-  /// a donated synchronous call instead, the due active-call heap revokes it.
+  /// Wait until `thread` executes on `cpu`. When this direct operation's
+  /// deadline passes, the exact receiver or donated caller named by the
+  /// operation is ended first. Only then does the idle CPU take unrelated
+  /// work; in particular the active-call heap is never allowed to substitute
+  /// a different expired caller for the thread whose deadline fired.
   private func waitForCPU(_ thread: UInt64, _ cpu: Int, deadline: UInt64 = .max) -> ServiceResume {
-    var resume = ServiceResume.resumed
     while holder[cpu] != thread {
       if holder[cpu] == 0 {
-        if due(cpu) {
+        if deadline != .max, now() >= deadline {
+          expireDirectDeadline(thread, on: cpu)
           dispatch(cpu)
           continue
         }
-        if deadline != .max, now() >= deadline {
-          var cpuHandle = DirectSwitchCPUHandle<BootstrapCPU>(state: cpus + cpu)
-          if services.pointee.withdraw(
-            thread: thread, cpu: &cpuHandle, on: UInt32(cpu), now: now())
-          {
-            resume = .timeout
-          }
+        if due(cpu) {
           dispatch(cpu)
           continue
         }
       }
       _ = gate.wait(until: Date(timeIntervalSinceNow: 0.001))
     }
-    return resume
+    directDeadlines.removeValue(forKey: thread)
+    return directEnds.removeValue(forKey: thread) ?? .resumed
   }
 
   /// Run `body` as kernel thread `slot + 1` on `cpu`, from the moment the
@@ -307,6 +330,7 @@ final class ServiceRig: @unchecked Sendable {
     defer { gate.unlock() }
     interrupt(cpu)
     guard cpus[cpu].running != thread else { return (result, .resumed) }
+    if deadline != .max { directDeadlines[thread] = (cpu, deadline) }
     holder[cpu] = 0
     dispatch(cpu)
     return (result, waitForCPU(thread, cpu, deadline: deadline))
@@ -328,6 +352,23 @@ final class ServiceRig: @unchecked Sendable {
     _ = waitForCPU(thread, cpu)
     gate.unlock()
     return end
+  }
+
+  /// Deliver this CPU's timer interrupt in the host model. A busy CPU keeps
+  /// its current thread after the exact direct operation has been ended,
+  /// just as an interrupt handler does not itself perform a direct switch;
+  /// an idle CPU dispatches the work the expiry made runnable.
+  func timerInterrupt(on cpu: Int) {
+    gate.lock()
+    let dueDirect = directDeadlines.filter { entry in
+      entry.value.cpu == cpu && entry.value.deadline <= now()
+    }.map(\.key).sorted()
+    for thread in dueDirect {
+      expireDirectDeadline(thread, on: cpu)
+    }
+    if holder[cpu] == 0 { dispatch(cpu) }
+    gate.broadcast()
+    gate.unlock()
   }
 
   /// May run under a channel's lock: it only records the interrupt.

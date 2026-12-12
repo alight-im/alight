@@ -251,6 +251,187 @@ final class DeviceKitWireEdgeTests: XCTestCase {
       .invalidOutputSpan(.belowUserRange))
   }
 
+  func testDeviceRootCreateSlotEvidenceOrderRetryAndOwnership() {
+    let rootFailure = assessDeviceRootCreateSlotWire(
+      resource: .invalidHandle, driver: .invalidHandle,
+      firstCreation: .missingNode, retryCreation: .created,
+      handleCapacityAvailable: false)
+    XCTAssertEqual(rootFailure.outcome, .refused(.invalidHandle))
+    XCTAssertEqual(rootFailure.steps, [.proveDeviceRoot])
+    XCTAssertEqual(rootFailure.ownership, .noMutation)
+    XCTAssertEqual(rootFailure.diagnostic, .none)
+
+    let driverFailure = assessDeviceRootCreateSlotWire(
+      resource: .proven, driver: .accessDenied,
+      firstCreation: .missingNode, retryCreation: .created,
+      handleCapacityAvailable: true)
+    XCTAssertEqual(driverFailure.outcome, .refused(.accessDenied))
+    XCTAssertEqual(driverFailure.steps, [.proveDeviceRoot, .proveDriverProcess])
+    XCTAssertEqual(driverFailure.ownership, .noMutation)
+
+    // A non-exhausted first attempt never consults the retry evidence.
+    let missing = assessDeviceRootCreateSlotWire(
+      resource: .proven, driver: .proven,
+      firstCreation: .missingNode, retryCreation: .created,
+      handleCapacityAvailable: true)
+    XCTAssertEqual(missing.outcome, .refused(.notFound))
+    XCTAssertEqual(
+      missing.steps, [.proveDeviceRoot, .proveDriverProcess, .createSlot])
+    XCTAssertEqual(missing.ownership, .noMutation)
+    XCTAssertEqual(missing.diagnostic, .none)
+
+    let unassignable = assessDeviceRootCreateSlotWire(
+      resource: .proven, driver: .proven,
+      firstCreation: .unassignableWithoutIommuCoverage, retryCreation: .created,
+      handleCapacityAvailable: true)
+    XCTAssertEqual(unassignable.outcome, .refused(.unsupported))
+    XCTAssertEqual(unassignable.diagnostic, .deviceWithoutIommuCoverage)
+    XCTAssertEqual(unassignable.ownership, .noMutation)
+
+    let busy = assessDeviceRootCreateSlotWire(
+      resource: .proven, driver: .proven,
+      firstCreation: .refusedBusy, retryCreation: .created,
+      handleCapacityAvailable: true)
+    XCTAssertEqual(busy.outcome, .refused(.busy))
+
+    let stillExhausted = assessDeviceRootCreateSlotWire(
+      resource: .proven, driver: .proven,
+      firstCreation: .exhausted, retryCreation: .exhausted,
+      handleCapacityAvailable: true)
+    XCTAssertEqual(stillExhausted.outcome, .refused(.outOfMemory))
+    XCTAssertEqual(
+      stillExhausted.steps,
+      [.proveDeviceRoot, .proveDriverProcess, .createSlot, .reclaimAndRetryCreation])
+    XCTAssertEqual(stillExhausted.ownership, .noMutation)
+
+    let retried = assessDeviceRootCreateSlotWire(
+      resource: .proven, driver: .proven,
+      firstCreation: .exhausted, retryCreation: .created,
+      handleCapacityAvailable: true)
+    XCTAssertEqual(retried.outcome, .created)
+    XCTAssertEqual(
+      retried.steps,
+      [.proveDeviceRoot, .proveDriverProcess, .createSlot, .reclaimAndRetryCreation,
+       .installSlotHandle])
+    XCTAssertEqual(retried.ownership, .installedSlotHandle)
+
+    let noHandleCapacity = assessDeviceRootCreateSlotWire(
+      resource: .proven, driver: .proven,
+      firstCreation: .created, retryCreation: .unassignableWithoutIommuCoverage,
+      handleCapacityAvailable: false)
+    XCTAssertEqual(noHandleCapacity.outcome, .refused(.outOfMemory))
+    XCTAssertEqual(noHandleCapacity.ownership, .creationRevokedAfterInstallFailure)
+    XCTAssertEqual(noHandleCapacity.diagnostic, .none)
+  }
+
+  func testDeviceRootChangeRequestCursorAndRegistryOutcome() {
+    let snapshot = assessDeviceRootChangeWire(
+      after: .max, resource: .proven,
+      registry: .snapshot(revision: 9, count: 3))
+    XCTAssertEqual(snapshot.request, .snapshot)
+    XCTAssertEqual(snapshot.outcome, .snapshot(revision: 9, count: 3))
+    XCTAssertEqual(snapshot.steps, [.proveDeviceRoot, .readRegistry])
+
+    let delta = assessDeviceRootChangeWire(
+      after: 8, resource: .proven,
+      registry: .changes(revision: 9, count: 2))
+    XCTAssertEqual(delta.request, .delta(after: 8))
+    XCTAssertEqual(delta.outcome, .changes(revision: 9, count: 2))
+
+    let unchanged = assessDeviceRootChangeWire(
+      after: 9, resource: .proven,
+      registry: .unchanged(revision: 9))
+    XCTAssertEqual(unchanged.outcome, .unchanged(revision: 9))
+
+    let transitioning = assessDeviceRootChangeWire(
+      after: 1, resource: .proven,
+      registry: .transitioning)
+    XCTAssertEqual(transitioning.outcome, .refused(.busy))
+
+    let unproven = assessDeviceRootChangeWire(
+      after: .max, resource: .notProven,
+      registry: .snapshot(revision: 9, count: 3))
+    XCTAssertEqual(unproven.outcome, .refused(.accessDenied))
+    XCTAssertEqual(unproven.steps, [.proveDeviceRoot])
+  }
+
+  func testDeviceRootRecordQueryEvidenceOrderAndExactOutputShape() {
+    let resourceFailure = assessDeviceRootRecordQueryWire(
+      .snapshotNode, resource: .wrongType,
+      revisionMatches: false, indexAvailable: false,
+      output: 0, userRange: 0..<0)
+    XCTAssertEqual(resourceFailure.outcome, .refused(.wrongResourceType))
+    XCTAssertEqual(resourceFailure.steps, [.proveDeviceRoot])
+    XCTAssertEqual(DeviceRootRecordQueryWireRefusal.wrongResourceType.errorCode, .wrongType)
+
+    let missingOutput = assessDeviceRootRecordQueryWire(
+      .snapshotNode, resource: .proven,
+      revisionMatches: false, indexAvailable: false,
+      output: 0, userRange: user)
+    XCTAssertEqual(missingOutput.outcome, .refused(.missingOutput))
+    XCTAssertEqual(missingOutput.steps, [.proveDeviceRoot, .validateOutputAddress])
+    XCTAssertEqual(DeviceRootRecordQueryWireRefusal.missingOutput.errorCode, .invalidArgument)
+
+    let misaligned = assessDeviceRootRecordQueryWire(
+      .changeEvent, resource: .proven,
+      revisionMatches: false, indexAvailable: false,
+      output: 0x1004, userRange: user)
+    XCTAssertEqual(misaligned.outcome, .refused(.misalignedOutput(0x1004)))
+    XCTAssertEqual(misaligned.steps, [.proveDeviceRoot, .validateOutputAddress])
+
+    let stale = assessDeviceRootRecordQueryWire(
+      .snapshotNode, resource: .proven,
+      revisionMatches: false, indexAvailable: false,
+      output: 0x1000, userRange: user)
+    XCTAssertEqual(stale.outcome, .refused(.staleRevision))
+    XCTAssertEqual(
+      stale.steps, [.proveDeviceRoot, .validateOutputAddress, .compareRevision])
+    XCTAssertEqual(DeviceRootRecordQueryWireRefusal.staleRevision.errorCode, .badState)
+
+    // Index existence is registry evidence before the output write. Even an
+    // output span that will be invalid is not examined for a missing record.
+    let missingIndex = assessDeviceRootRecordQueryWire(
+      .changeEvent, resource: .proven,
+      revisionMatches: true, indexAvailable: false,
+      output: 0x2e00, userRange: user)
+    XCTAssertEqual(missingIndex.outcome, .refused(.recordIndexUnavailable))
+    XCTAssertEqual(
+      missingIndex.steps,
+      [.proveDeviceRoot, .validateOutputAddress, .compareRevision, .resolveRecordIndex])
+    XCTAssertEqual(
+      DeviceRootRecordQueryWireRefusal.recordIndexUnavailable.errorCode, .outOfRange)
+
+    let node = assessDeviceRootRecordQueryWire(
+      .snapshotNode, resource: .proven,
+      revisionMatches: true, indexAvailable: true,
+      output: 0x1000, userRange: user)
+    XCTAssertEqual(node.outcome, .admitted(byteCount: 512))
+    XCTAssertEqual(
+      node.steps,
+      [.proveDeviceRoot, .validateOutputAddress, .compareRevision, .resolveRecordIndex,
+       .writeFixedRecord])
+
+    let event = assessDeviceRootRecordQueryWire(
+      .changeEvent, resource: .proven,
+      revisionMatches: true, indexAvailable: true,
+      output: 0x1000, userRange: user)
+    XCTAssertEqual(event.outcome, .admitted(byteCount: 528))
+
+    let shortSpan = assessDeviceRootRecordQueryWire(
+      .changeEvent, resource: .proven,
+      revisionMatches: true, indexAvailable: true,
+      output: 0x2e00, userRange: user)
+    XCTAssertEqual(
+      shortSpan.outcome, .refused(.invalidOutputSpan(.extendsBeyondUserEnd)))
+    XCTAssertEqual(
+      shortSpan.steps,
+      [.proveDeviceRoot, .validateOutputAddress, .compareRevision, .resolveRecordIndex,
+       .writeFixedRecord])
+    XCTAssertEqual(
+      DeviceRootRecordQueryWireRefusal.invalidOutputSpan(.extendsBeyondUserEnd).errorCode,
+      .invalidArgument)
+  }
+
   func testFenceAndDeviceMemoryGeometry() {
     XCTAssertEqual(assessFenceCreateWire(offset: 0), .valid)
     XCTAssertEqual(assessFenceCreateWire(offset: 8), .valid)

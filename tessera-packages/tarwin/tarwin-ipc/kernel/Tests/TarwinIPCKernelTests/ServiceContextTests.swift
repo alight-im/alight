@@ -1281,8 +1281,12 @@ final class ServiceContextTests: XCTestCase {
       var thread = ServiceThread(rig, world.server, slot: self.server)
       let got = thread.receive(channel.b)
       // Keep the service running without replying until the caller's
-      // twenty-millisecond deadline has passed.
-      Thread.sleep(forTimeInterval: 0.08)
+      // deadline has actually revoked the donation; real time alone would
+      // make the ordering depend on the host's thread scheduling.
+      waitUntil {
+        rig.timerInterrupt(on: 0)
+        return rig.services.pointee.nextDeadline(on: 0) == nil
+      }
       _ = thread.reply(channel.b, transaction: got.transaction, answer)
       return got
     }

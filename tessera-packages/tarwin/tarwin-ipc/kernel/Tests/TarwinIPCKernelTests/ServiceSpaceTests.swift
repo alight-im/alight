@@ -6,6 +6,7 @@ import TarwinIPCChannels
 import TarwinIPCKernel
 import TarwinObject
 import TarwinSched
+import TarwinSchedKernel
 import XCTest
 
 /// A request or a reply in the service wire format: the transaction in the
@@ -521,6 +522,55 @@ final class ServiceSpaceTests: XCTestCase {
     machine.close(channel.b, on: 0)
     XCTAssertEqual(machine.notified, [])
     XCTAssertEqual(machine.space.bindingCount, 0)
+  }
+
+  func testExactDonatedCallerDeadlineEndsOnlyThatCallersDonation() {
+    let machine = M()
+    machine.threads(server: 0, client: 0)
+    let channel = machine.channel()
+    parkServer(machine, channel, server: 0, client: 0)
+    let deadline = machine.now + 100
+    guard case .started(.switched(transaction: 3), _, _) =
+      machine.call(channel, serviceWire(3, response: false), on: 0, deadline: deadline)
+    else { return XCTFail("the call did not switch") }
+
+    XCTAssertFalse(
+      machine.space.expire(
+        thread: M.client, cpu: &machine.cpus[0], on: 0, now: deadline - 1, end: .deadline))
+    XCTAssertEqual(machine.cpus[0].charging, M.client)
+    XCTAssertEqual(machine.space.nextDeadline(on: 0), deadline)
+    XCTAssertTrue(
+      machine.space.expire(
+        thread: M.client, cpu: &machine.cpus[0], on: 0, now: deadline, end: .deadline))
+    XCTAssertNil(machine.space.nextDeadline(on: 0))
+    XCTAssertEqual(machine.cpus[0].charging, machine.cpus[0].running)
+    XCTAssertFalse(
+      machine.space.expire(
+        thread: M.client, cpu: &machine.cpus[0], on: 0, now: deadline, end: .deadline))
+    XCTAssertEqual(
+      machine.reply(channel, serviceWire(3, response: true), transaction: 3, on: 0), .notFound)
+  }
+
+  func testExactDonatedCallerCancellationDoesNotWaitForItsDeadline() {
+    let machine = M()
+    machine.threads(server: 0, client: 0)
+    let channel = machine.channel()
+    parkServer(machine, channel, server: 0, client: 0)
+    let deadline = machine.now + 100
+    guard case .started(.switched(transaction: 4), _, _) =
+      machine.call(channel, serviceWire(4, response: false), on: 0, deadline: deadline)
+    else { return XCTFail("the call did not switch") }
+
+    XCTAssertTrue(
+      machine.space.cancel(
+        thread: M.client, cpu: &machine.cpus[0], on: 0, now: machine.now, end: .cancelled))
+    XCTAssertNil(machine.space.nextDeadline(on: 0))
+    XCTAssertEqual(machine.cpus[0].charging, machine.cpus[0].running)
+    XCTAssertFalse(
+      machine.space.cancel(
+        thread: M.client, cpu: &machine.cpus[0], on: 0, now: machine.now, end: .cancelled))
+    XCTAssertEqual(
+      machine.reply(channel, serviceWire(4, response: true), transaction: 4, on: 0), .notFound)
   }
 
   func testAnExitingServerLeavesItsWaitAndItsDonatedCalls() {
