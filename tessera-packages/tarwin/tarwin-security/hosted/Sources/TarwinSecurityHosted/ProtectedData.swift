@@ -61,7 +61,7 @@ public typealias HostedProtectedRecordPages = KernelProtectedRecordPages<HostedP
 
 public final class HostedProtectedData: @unchecked Sendable {
   public let machine: HostedMachine
-  /// The pages that hold the three tables.
+  /// The pages that hold the protected security records.
   public let memory: HostedProtectedMemory
   /// The kernel's protected data; everything below forwards to it.
   public let kernel: KernelProtectedData<HostedProtectedPort>
@@ -129,9 +129,10 @@ public final class HostedProtectedData: @unchecked Sendable {
     processLinks.deallocate()
   }
 
-  /// The six runs of protected words, for reading.
+  /// The seven runs of protected words, for reading.
   public var codeSigningPages: HostedProtectedRecordPages { kernel.codeSigningPages }
   public var entitlementPages: HostedProtectedRecordPages { kernel.entitlementPages }
+  public var handleRootPages: HostedProtectedRecordPages { kernel.handleRootPages }
   public var resourcePages: HostedProtectedRecordPages { kernel.resourcePages }
   public var trustRootPages: HostedProtectedRecordPages { kernel.trustRootPages }
   public var revocationPages: HostedProtectedRecordPages { kernel.revocationPages }
@@ -212,6 +213,53 @@ public final class HostedProtectedData: @unchecked Sendable {
 
   public func removeEntitlements(slot: UInt32, owner: UInt64) -> GatedWriteOutcome {
     kernel.removeEntitlements(slot: slot, owner: owner)
+  }
+
+  // MARK: Process security state and handle-table roots
+
+  /// Install a starting process's entitlement record and empty handle-table
+  /// root as one protected-data transition.
+  public func installProcessSecurityState(
+    owner: UInt64, signed: KernelEntitlements, jobCeiling: UInt64,
+    handleTable storage: ProtectedHandleTableRootShape
+  ) -> ProtectedProcessSecurityInstallation {
+    kernel.installProcessSecurityState(
+      owner: owner, signed: signed, jobCeiling: jobCeiling, handleTable: storage)
+  }
+
+  /// Remove a drained process's paired root and entitlement evidence.
+  public func removeProcessSecurityState(
+    slot: UInt32, owner: UInt64
+  ) -> ProtectedProcessSecurityRemoval {
+    kernel.removeProcessSecurityState(slot: slot, owner: owner)
+  }
+
+  /// A coherent snapshot of one process's protected handle-table root.
+  public func handleTableRoot(slot: UInt32, owner: UInt64) -> ProtectedHandleTableRoot? {
+    kernel.handleTableRoot(slot: slot, owner: owner)
+  }
+
+  /// Install the root of an already allocated process slot. Process creation
+  /// normally uses `installProcessSecurityState` instead.
+  public func installHandleTableRoot(
+    slot: UInt32, owner: UInt64, storage: ProtectedHandleTableRootShape
+  ) -> ProtectedHandleTableRootWrite {
+    kernel.installHandleTableRoot(slot: slot, owner: owner, storage: storage)
+  }
+
+  /// Publish the object layer's next exact handle-table root mutation.
+  public func updateHandleTableRoot(
+    slot: UInt32, owner: UInt64, mutation: ProtectedHandleTableRootMutation
+  ) -> ProtectedHandleTableRootWrite {
+    kernel.updateHandleTableRoot(slot: slot, owner: owner, mutation: mutation)
+  }
+
+  /// Remove an empty root without touching entitlement evidence. Process
+  /// teardown normally uses `removeProcessSecurityState` instead.
+  public func removeHandleTableRoot(
+    slot: UInt32, owner: UInt64
+  ) -> ProtectedHandleTableRootWrite {
+    kernel.removeHandleTableRoot(slot: slot, owner: owner)
   }
 
   // MARK: Rights of resources

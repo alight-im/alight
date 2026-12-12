@@ -136,6 +136,11 @@ func replyPacketSize(
   var out = Reply()
   send(36)
   for i in 0..<15 { out.byte(bytes[i], send) }
+  // These three standard capabilities are unconditional rather than
+  // composition probes: exact breakpoint causes are part of the stop-reply
+  // vocabulary, and the binary `x` memory-read command is implemented with
+  // the same validation and snapshot rules as hexadecimal `m`.
+  replyAscii(&out, ";swbreak+;hwbreak+;binary-upload+", send)
   if threadSuffix { replyAscii(&out, ";QThreadSuffixSupported+", send) }
   if listThreads { replyAscii(&out, ";QListThreadsInStopReply+", send) }
   if targetXml { for i in 0..<21 { out.byte(xfer[i], send) } }
@@ -782,6 +787,47 @@ public func handleDebugPacket(
   }
   if n == 17 && packetStartsWith(n, get, "qGDBServerVersion") {
     replyGDBServerVersion(send)
+    return .replied
+  }
+  if n >= 17 && packetStartsWith(n, get, "qThreadExtraInfo,") {
+    // qThreadExtraInfo,<thread-id>. The information is inherently about one
+    // processor, so the protocol's any-thread zero and all-thread negative
+    // forms are not evidence here. Positive out-of-range and malformed forms
+    // are input errors rather than unknown packets.
+    let thread = scanHex(n, get, 17)
+    guard thread.valid, thread.next == n, thread.value >= 1, thread.value <= threadCount else {
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    replyThreadExtraInfo(
+      thread: thread.value,
+      cause: session.stopCause(for: thread.value, threadCount: threadCount), send)
+    return .replied
+  }
+  if n >= 6 && packetStartsWith(n, get, "qRcmd,") {
+    // qRcmd,<hex-command>. This is deliberately a fixed read-only console,
+    // not a shell into the stopped kernel: the four verbs below expose the
+    // same composition evidence already available in packet form. Unknown
+    // well-formed input is reported in output as the protocol requires;
+    // malformed hexadecimal command encoding is packet damage instead.
+    guard debugMonitorCommandHexValid(n, get, start: 6) else {
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    var command = DebugMonitorCommand.unknown
+    if debugMonitorCommandIs(n, get, start: 6, text: "help") {
+      command = .help
+    } else if debugMonitorCommandIs(n, get, start: 6, text: "version") {
+      command = .version
+    } else if debugMonitorCommandIs(n, get, start: 6, text: "threads") {
+      command = .threads
+    } else if debugMonitorCommandIs(n, get, start: 6, text: "stopcause") {
+      command = .stopcause
+    }
+    replyMonitorLine(
+      cause: session.stopCause,
+      thread: session.stopReportThread(currentThread: currentThread, threadCount: threadCount),
+      command: command, threadCount: threadCount, selectedThread: currentThread, send)
     return .replied
   }
   if n > 13 && packetStartsWith(n, get, "qRegisterInfo") {

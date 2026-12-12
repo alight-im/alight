@@ -25,22 +25,22 @@ final class ProtectedTrustRootTests: XCTestCase {
         imageCapacity: 4, processCapacity: 4, pageWordCount: 512,
         pageTablePageCount: 1, revocationPageCount: 1, trustRootCapacity: 2))
     XCTAssertEqual(layout.trustRootCapacity, 2)
-    XCTAssertEqual(layout.trustFirstWord, 3 * 512)
+    XCTAssertEqual(layout.trustFirstWord, 4 * 512)
     XCTAssertEqual(layout.trustWordCount, 5 * 512)
-    XCTAssertEqual(layout.revocationFirstWord, 8 * 512)
+    XCTAssertEqual(layout.revocationFirstWord, 9 * 512)
     XCTAssertEqual(layout.revocationWordCount, 512)
-    XCTAssertEqual(layout.pageTableFirstWord, 9 * 512)
-    XCTAssertEqual(layout.wordCount, 10 * 512)
+    XCTAssertEqual(layout.pageTableFirstWord, 10 * 512)
+    XCTAssertEqual(layout.wordCount, 11 * 512)
 
-    let historical = try XCTUnwrap(
+    let withoutTrust = try XCTUnwrap(
       ProtectedDataLayout(
         imageCapacity: 4, processCapacity: 4, pageWordCount: 512,
         pageTablePageCount: 1, revocationPageCount: 1))
-    XCTAssertEqual(historical.trustRootCapacity, 0)
-    XCTAssertNil(historical.trustRootLayout)
-    XCTAssertEqual(historical.trustWordCount, 0)
-    XCTAssertEqual(historical.revocationFirstWord, 3 * 512)
-    XCTAssertEqual(historical.pageTableFirstWord, 4 * 512)
+    XCTAssertEqual(withoutTrust.trustRootCapacity, 0)
+    XCTAssertNil(withoutTrust.trustRootLayout)
+    XCTAssertEqual(withoutTrust.trustWordCount, 0)
+    XCTAssertEqual(withoutTrust.revocationFirstWord, 4 * 512)
+    XCTAssertEqual(withoutTrust.pageTableFirstWord, 5 * 512)
   }
 
   func testEnrollmentLooksUpExactCertificateBytesAcrossPages() throws {

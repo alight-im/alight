@@ -3,8 +3,9 @@ import TarwinSecurity
 
 // The protected data of one kernel (Tarwin.md sections 25.2 and 25.3): the
 // code-signing state of every loaded image instance, the entitlement record
-// of every process, the rights of resources, the image trust roots and the
-// train revocation member, in pages the kernel can only read. Every change is
+// and handle-table root of every process, the rights of resources, the image
+// trust roots and the train revocation member, in pages the kernel can only
+// read. Every change is
 // a store through
 // `GatedWriter` with the port's
 // interrupt mask and per-CPU writable alias (section 25.2.1), judged from
@@ -167,7 +168,8 @@ private func protectedControlStateDisjoint<Element>(
 }
 
 /// Where the protected data lies in a port's run: code-signing records from
-/// word 0, entitlement records from the next page boundary, the resource
+/// word 0, entitlement records from the next page boundary, per-process
+/// handle-table roots from the following page boundary, the resource
 /// directory in the page after them, optional trust-root pages, optional
 /// revocation pages and then the pages the memory manager uses for
 /// translation tables. Those mechanism regions are whole pages so a word's
@@ -178,6 +180,8 @@ public struct ProtectedDataLayout: Equatable, Sendable {
   public let processCapacity: Int
   public let pageWordCount: Int
   public let entitlementFirstWord: Int
+  public let handleRootFirstWord: Int
+  public let handleRootWordCount: Int
   public let resourceFirstWord: Int
   public let trustRootCapacity: Int
   /// Nil exactly when `trustRootCapacity` is zero.
@@ -203,8 +207,7 @@ public struct ProtectedDataLayout: Equatable, Sendable {
   /// overflows. `trustRootCapacity` reserves fixed-size root records in whole
   /// pages after the resource directory. `revocationPageCount` reserves whole
   /// pages after those roots and before translation tables for the canonical
-  /// train revocation member. Zero values leave the historical layout
-  /// unchanged.
+  /// train revocation member. Zero optional values reserve no pages.
   public init?(
     imageCapacity: Int, processCapacity: Int, pageWordCount: Int, pageTablePageCount: Int,
     revocationPageCount: Int = 0, trustRootCapacity: Int = 0
@@ -214,7 +217,8 @@ public struct ProtectedDataLayout: Equatable, Sendable {
       processCapacity <= limit, pageWordCount > 0, pageTablePageCount >= 0,
       revocationPageCount >= 0, trustRootCapacity >= 0,
       pageWordCount % CodeSigningRecord.wordCount == 0,
-      pageWordCount % EntitlementRecord.wordCount == 0
+      pageWordCount % EntitlementRecord.wordCount == 0,
+      pageWordCount % ProtectedHandleTableRootLayout.recordWordCount == 0
     else { return nil }
     func pages(_ words: Int) -> Int {
       words / pageWordCount + (words % pageWordCount == 0 ? 0 : 1)
@@ -225,14 +229,22 @@ public struct ProtectedDataLayout: Equatable, Sendable {
     guard trustRootCapacity == 0 || trustLayout != nil else { return nil }
     // Capacities count usable records. Backing record zero of each chained
     // table is the sacrificial speculation target and still occupies space.
+    // Handle roots use the same slot numbering as those process records, so
+    // their region also carries backing slot zero.
     let imageRecordWords = (imageCapacity + 1).multipliedReportingOverflow(
       by: CodeSigningRecord.wordCount)
     let processRecordWords = (processCapacity + 1).multipliedReportingOverflow(
       by: EntitlementRecord.wordCount)
-    guard !imageRecordWords.overflow, !processRecordWords.overflow else { return nil }
+    let handleRecordWords = (processCapacity + 1).multipliedReportingOverflow(
+      by: ProtectedHandleTableRootLayout.recordWordCount)
+    guard !imageRecordWords.overflow, !processRecordWords.overflow,
+      !handleRecordWords.overflow
+    else { return nil }
     let imagePages = pages(imageRecordWords.partialValue)
     let processPages = pages(processRecordWords.partialValue)
-    let fixedPageSum = imagePages.addingReportingOverflow(processPages)
+    let handlePages = pages(handleRecordWords.partialValue)
+    let imageAndProcessPages = imagePages.addingReportingOverflow(processPages)
+    let fixedPageSum = imageAndProcessPages.partialValue.addingReportingOverflow(handlePages)
     let fixedPages = fixedPageSum.partialValue.addingReportingOverflow(1)
     let trustPages = pages(trustLayout?.wordCount ?? 0)
     let trustPageSum = fixedPages.partialValue.addingReportingOverflow(trustPages)
@@ -242,20 +254,26 @@ public struct ProtectedDataLayout: Equatable, Sendable {
     let totalWords = recordWords.partialValue.addingReportingOverflow(tableWords.partialValue)
     let trustWords = trustPages.multipliedReportingOverflow(by: pageWordCount)
     let revocationWords = revocationPageCount.multipliedReportingOverflow(by: pageWordCount)
+    let handleWords = handlePages.multipliedReportingOverflow(by: pageWordCount)
     let trustFirst = fixedPages.partialValue.multipliedReportingOverflow(by: pageWordCount)
     let revocationFirst = trustPageSum.partialValue.multipliedReportingOverflow(by: pageWordCount)
     let entitlementFirst = imagePages.multipliedReportingOverflow(by: pageWordCount)
+    let handleFirst = imageAndProcessPages.partialValue.multipliedReportingOverflow(
+      by: pageWordCount)
     let resourceFirst = fixedPageSum.partialValue.multipliedReportingOverflow(by: pageWordCount)
-    guard !fixedPageSum.overflow, !fixedPages.overflow, !trustPageSum.overflow,
-      !mechanismPages.overflow, !tableWords.overflow, !recordWords.overflow,
-      !totalWords.overflow, !trustWords.overflow, !revocationWords.overflow,
-      !trustFirst.overflow, !revocationFirst.overflow, !entitlementFirst.overflow,
+    guard !imageAndProcessPages.overflow, !fixedPageSum.overflow, !fixedPages.overflow,
+      !trustPageSum.overflow, !mechanismPages.overflow, !tableWords.overflow,
+      !recordWords.overflow, !totalWords.overflow, !trustWords.overflow,
+      !revocationWords.overflow, !handleWords.overflow, !trustFirst.overflow,
+      !revocationFirst.overflow, !entitlementFirst.overflow, !handleFirst.overflow,
       !resourceFirst.overflow
     else { return nil }
     self.imageCapacity = imageCapacity
     self.processCapacity = processCapacity
     self.pageWordCount = pageWordCount
     entitlementFirstWord = entitlementFirst.partialValue
+    handleRootFirstWord = handleFirst.partialValue
+    handleRootWordCount = handleWords.partialValue
     resourceFirstWord = resourceFirst.partialValue
     self.trustRootCapacity = trustRootCapacity
     trustRootLayout = trustLayout
@@ -276,15 +294,17 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
   /// One writer per CPU, used only by that CPU with interrupts masked.
   let writers: UnsafeMutableBufferPointer<GatedWriter>
 
-  /// The six runs of protected words, for reading. `pageTablePages` is not
+  /// The seven runs of protected words, for reading. `pageTablePages` is not
   /// itself a translation table: it is the memory manager's region of pages
   /// that hold translation tables, indexed in 64-bit words from its first
-  /// page. `trustRootPages` holds the image trust-root index and fixed-size
-  /// root records. `revocationPages` is word-addressed protected storage for
-  /// the train revocation member; byte zero of the member is packed in the
-  /// low byte of its first data word, after the region's validity word.
+  /// page. `handleRootPages` holds the fixed per-process handle-table roots.
+  /// `trustRootPages` holds the image trust-root index and fixed-size root
+  /// records. `revocationPages` is word-addressed protected storage for the
+  /// train revocation member; byte zero of the member is packed in the low
+  /// byte of its first data word, after the region's validity word.
   public let codeSigningPages: KernelProtectedRecordPages<Port>
   public let entitlementPages: KernelProtectedRecordPages<Port>
+  public let handleRootPages: KernelProtectedRecordPages<Port>
   public let resourcePages: KernelProtectedRecordPages<Port>
   public let trustRootPages: KernelProtectedRecordPages<Port>
   public let revocationPages: KernelProtectedRecordPages<Port>
@@ -397,6 +417,9 @@ public struct KernelProtectedData<Port: ProtectedMemoryPort>: @unchecked Sendabl
       port: port, state: state, firstWord: 0, wordCount: imageWords)
     entitlementPages = KernelProtectedRecordPages(
       port: port, state: state, firstWord: layout.entitlementFirstWord, wordCount: processWords)
+    handleRootPages = KernelProtectedRecordPages(
+      port: port, state: state, firstWord: layout.handleRootFirstWord,
+      wordCount: layout.handleRootWordCount)
     resourcePages = KernelProtectedRecordPages(
       port: port, state: state, firstWord: layout.resourceFirstWord,
       wordCount: directory.wordCount)

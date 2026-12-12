@@ -100,10 +100,10 @@ public struct KernelServiceThread {
 /// four handle names. The rest of the page stays with the thread.
 ///
 /// A kernel that pins each control page for its thread's lifetime and maps
-/// those pages consecutively in a kernel window passes the first page's
-/// payload address and a stride of one page to `KernelServiceAreas`. Direct
-/// delivery then writes the receiving process's own memory, with no copy
-/// through a kernel buffer (IP-090).
+/// those pages consecutively in a kernel window constructs its
+/// `KernelServiceAreas` with `init(threadControlPages:pageBytes:threads:grants:)`.
+/// Direct delivery then writes the receiving process's own memory, with no
+/// copy through a kernel buffer (IP-090).
 public enum KernelServiceAreaLayout {
   public static var threadControlBlockBytes: Int { 64 }
   public static var messageBytesOffset: Int { 64 }
@@ -139,6 +139,51 @@ public struct KernelServiceAreas: @unchecked Sendable {
 
   public static var areaBytes: Int { 128 }
   public static var areaNames: Int { 4 }
+
+  /// The areas of a kernel that pins its thread control pages in one
+  /// consecutive kernel window. `pages` is exactly `threads.count` pages of
+  /// `pageBytes` bytes; every page carries the layout of
+  /// `KernelServiceAreaLayout`, so each thread's payload bytes are at offset
+  /// 64 and its handle names at offset 192 of its page. The base must be
+  /// eight-byte aligned and the page stride must be a multiple of eight, so
+  /// the names in every page are naturally aligned. `grants` is pinned,
+  /// uninitialized transit storage as in the strided initializer.
+  ///
+  /// Returning nil leaves all three caller-owned buffers uninitialized. This
+  /// is the production composition for the no-kernel-copy layout: it never
+  /// falls back to compact kernel areas when a control page is short,
+  /// misaligned, or not present for every thread.
+  // Invariant: `pages`, `threads` and `grants` obey the pinned-storage
+  // promise of the strided initializer whenever it succeeds; the exact
+  // geometry checks below make the formed byte and name slices the disjoint
+  // offsets of each control page.
+  @_semantics("tarwin.context.any")
+  public init?(
+    threadControlPages pages: UnsafeMutableRawBufferPointer,
+    pageBytes: Int,
+    threads: UnsafeMutableBufferPointer<KernelServiceThread>,
+    grants: UnsafeMutableBufferPointer<ObjectGrant>
+  ) {
+    guard threads.count > 0, pageBytes >= KernelServiceAreaLayout.endOffset,
+      pageBytes % 8 == 0,
+      pages.count % pageBytes == 0, pages.count / pageBytes == threads.count,
+      let base = unsafe pages.baseAddress,
+      UInt(bitPattern: base) % 8 == 0
+    else { return nil }
+    let byteBase = unsafe base.advanced(by: KernelServiceAreaLayout.messageBytesOffset)
+    let nameAddress = unsafe base.advanced(by: KernelServiceAreaLayout.messageNamesOffset)
+    let nameBase = unsafe UnsafeMutablePointer<UInt64>(OpaquePointer(nameAddress))
+    self.init(
+      threads: threads,
+      bytes: unsafe UnsafeMutableRawBufferPointer(
+        start: byteBase, count: pages.count - KernelServiceAreaLayout.messageBytesOffset),
+      names: unsafe UnsafeMutableBufferPointer(
+        start: nameBase,
+        count: (pages.count - KernelServiceAreaLayout.messageNamesOffset) / 8),
+      grants: grants,
+      byteStride: pageBytes,
+      nameStride: pageBytes / 8)
+  }
 
   /// Pinned, uninitialized memory that outlives the areas: one
   /// `KernelServiceThread` per thread slot, 128 bytes, four names and four

@@ -229,10 +229,40 @@ public final class HostedKeyedProtectedData: @unchecked Sendable {
   public var aliasLeftOpen: Bool { kernel.aliasLeftOpen }
   public var codeSigningPages: HostedKeyedProtectedRecordPages { kernel.codeSigningPages }
   public var entitlementPages: HostedKeyedProtectedRecordPages { kernel.entitlementPages }
+  public var handleRootPages: HostedKeyedProtectedRecordPages { kernel.handleRootPages }
   public var resourcePages: HostedKeyedProtectedRecordPages { kernel.resourcePages }
   public var trustRootPages: HostedKeyedProtectedRecordPages { kernel.trustRootPages }
   public var revocationPages: HostedKeyedProtectedRecordPages { kernel.revocationPages }
   public var pageTablePages: HostedKeyedProtectedRecordPages { kernel.pageTablePages }
+
+  /// Install a starting process's entitlement record and empty handle-table
+  /// root as one protected-data transition.
+  public func installProcessSecurityState(
+    owner: UInt64, signed: KernelEntitlements, jobCeiling: UInt64,
+    handleTable storage: ProtectedHandleTableRootShape
+  ) -> ProtectedProcessSecurityInstallation {
+    kernel.installProcessSecurityState(
+      owner: owner, signed: signed, jobCeiling: jobCeiling, handleTable: storage)
+  }
+
+  /// Remove a drained process's paired root and entitlement evidence.
+  public func removeProcessSecurityState(
+    slot: UInt32, owner: UInt64
+  ) -> ProtectedProcessSecurityRemoval {
+    kernel.removeProcessSecurityState(slot: slot, owner: owner)
+  }
+
+  /// A coherent snapshot of one process's protected handle-table root.
+  public func handleTableRoot(slot: UInt32, owner: UInt64) -> ProtectedHandleTableRoot? {
+    kernel.handleTableRoot(slot: slot, owner: owner)
+  }
+
+  /// Publish the object layer's next exact handle-table root mutation.
+  public func updateHandleTableRoot(
+    slot: UInt32, owner: UInt64, mutation: ProtectedHandleTableRootMutation
+  ) -> ProtectedHandleTableRootWrite {
+    kernel.updateHandleTableRoot(slot: slot, owner: owner, mutation: mutation)
+  }
 
   public func trustRootClass(ofRoot certificate: UnsafeRawBufferPointer) -> SigningRole? {
     kernel.trustRootClass(ofRoot: certificate)

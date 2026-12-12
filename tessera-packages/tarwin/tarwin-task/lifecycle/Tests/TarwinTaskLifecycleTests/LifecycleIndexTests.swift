@@ -97,6 +97,11 @@ final class LifecycleIndexTests: XCTestCase {
       registry.records[0].generation = .max
       registry.records[0].process = 1
       XCTAssertTrue(registry.index.insert(0))
+      // Production reaches this recycling only after admission popped the
+      // slot from the free chain: a live slot is never free-chain resident.
+      // The harness constructs the live record by hand, so it must reproduce
+      // that pop exactly or the retired slot would still be allocated from.
+      registry.freeHead = registry.records[0].nextFree
 
       registry.recycleLocked(0)
 

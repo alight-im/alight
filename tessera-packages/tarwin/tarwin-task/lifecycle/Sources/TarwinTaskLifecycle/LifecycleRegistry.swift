@@ -254,7 +254,7 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
   var index: IntrusiveTree<LifecycleProcessRecord>
   var addressIndex: IntrusiveTree<LifecycleAddressNode>
   var memorySlotIndex: IntrusiveTree<LifecycleAddressNode>
-  private var freeHead = -1
+  var freeHead = -1
   var standingHead = -1
   var standingTail = -1
   var footprintViolationHead = -1

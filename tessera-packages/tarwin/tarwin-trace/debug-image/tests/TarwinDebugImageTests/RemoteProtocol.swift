@@ -5,6 +5,10 @@ import Testing
 
 private func packetBytes(_ text: String) -> [UInt8] { Array(text.utf8) }
 
+private func hexEncodedASCII(_ text: String) -> String {
+  text.utf8.map { String(format: "%02x", $0) }.joined()
+}
+
 private func unpack(_ output: [UInt8]) -> String? {
   guard output.count >= 4, output[0] == 36, output[output.count - 3] == 35 else { return nil }
   let payload = Array(output[1..<(output.count - 3)])
@@ -128,9 +132,9 @@ func remoteProtocolAnswersLldbDiscoveryAndRegisterPackets() {
   var machine = Machine(registers: [0xab, 0xcd], memory: .init(repeating: 0, count: 256))
   let session = stoppedSession()
   var result = run("qSupported", &machine, session: session)
-  #expect(result.0 == .replied && unpack(result.1) == "PacketSize=1000;QListThreadsInStopReply+;vContSupported+;qXfer:threads:read+")
+  #expect(result.0 == .replied && unpack(result.1) == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;QListThreadsInStopReply+;vContSupported+;qXfer:threads:read+")
   result = run("qSupported:xmlRegisters=aarch64;multiprocess+", &machine, session: session)
-  #expect(result.0 == .replied && unpack(result.1) == "PacketSize=1000;QListThreadsInStopReply+;vContSupported+;qXfer:threads:read+")
+  #expect(result.0 == .replied && unpack(result.1) == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;QListThreadsInStopReply+;vContSupported+;qXfer:threads:read+")
   result = run("qSupportedX", &machine, session: session)
   #expect(result.0 == .replied && unpack(result.1) == "")
   result = run("qfThreadInfo", &machine, session: session)
@@ -190,6 +194,59 @@ func remoteProtocolAnswersServerVersionExactly() {
   #expect(result.0 == .replied && unpack(result.1) == "name:tarwin-debug-image;version:26.11.1;")
   result = run("qGDBServerVersionX", &machine, session: session)
   #expect(result.0 == .replied && unpack(result.1) == "")
+}
+
+@Test
+func remoteProtocolAnswersThreadExtraInfoWithExactProcessorStopEvidence() {
+  var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 16))
+  var session = stoppedSession()
+  var result = run("qThreadExtraInfo,1", &machine, session: session, threadCount: 2)
+  #expect(result.0 == .replied && unpack(result.1) == hexEncodedASCII("processor 1 stopped: debug halt"))
+
+  session.noteResumed()
+  let writeWatchpointStop = session.stopEvent(cause: .writeWatchpoint(0x2000), thread: 2)
+  #expect(writeWatchpointStop)
+  result = run("qThreadExtraInfo,1", &machine, session: session, threadCount: 2)
+  #expect(unpack(result.1) == hexEncodedASCII("processor 1 stopped: debug halt"))
+  result = run("qThreadExtraInfo,2", &machine, session: session, threadCount: 2)
+  #expect(
+    unpack(result.1) == hexEncodedASCII("processor 2 stopped: write watchpoint at 0x2000"))
+
+  for malformed in ["qThreadExtraInfo,0", "qThreadExtraInfo,3", "qThreadExtraInfo,-1",
+    "qThreadExtraInfo,1x", "qThreadExtraInfo,"]
+  {
+    result = run(malformed, &machine, session: session, threadCount: 2)
+    #expect(result.0 == .replied && unpack(result.1) == "E01")
+  }
+}
+
+@Test
+func remoteProtocolMonitorCommandsExposeOnlyExactReadOnlyEvidence() {
+  var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 16))
+  var session = stoppedSession()
+
+  func monitor(_ command: String) -> String? {
+    let result = run(
+      "qRcmd," + hexEncodedASCII(command), &machine, session: session, threadCount: 3)
+    #expect(result.0 == .replied)
+    return unpack(result.1)
+  }
+
+  #expect(monitor("help") == hexEncodedASCII("commands:help,version,threads,stopcause\n"))
+  #expect(monitor("version") == hexEncodedASCII("tarwin-debug-image 26.11.1\n"))
+  #expect(monitor("threads") == hexEncodedASCII("processors:3;selected:1;state:stopped\n"))
+  #expect(monitor("stopcause") == hexEncodedASCII("cause:trap;thread:1;\n"))
+  #expect(monitor("version ") == hexEncodedASCII("unknown command\n"))
+
+  session.noteResumed()
+  let monitorWatchpointStop = session.stopEvent(cause: .writeWatchpoint(0x2000), thread: 2)
+  #expect(monitorWatchpointStop)
+  #expect(monitor("stopcause") == hexEncodedASCII("cause:watch;thread:2;address:2000;\n"))
+
+  for malformed in ["qRcmd,", "qRcmd,0", "qRcmd,zz"] {
+    let result = run(malformed, &machine, session: session, threadCount: 3)
+    #expect(result.0 == .replied && unpack(result.1) == "E01")
+  }
 }
 
 @Test
@@ -363,7 +420,7 @@ func noAcknowledgeModeIsOfferedAndAcceptedOnlyOnAReliableTransport() {
     packetBytes("qSupported"), &machine, session: session, reliableTransport: true)
   #expect(
     result.0 == .replied
-      && unpack(result.1) == "PacketSize=1000;QListThreadsInStopReply+;vContSupported+;QStartNoAckMode+;qXfer:threads:read+")
+      && unpack(result.1) == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;QListThreadsInStopReply+;vContSupported+;QStartNoAckMode+;qXfer:threads:read+")
 
   result = runBytes(packetBytes("QStartNoAckMode"), &machine, session: session)
   #expect(result.0 == .replied && unpack(result.1) == "")
@@ -382,7 +439,7 @@ func remoteProtocolAdvertisesAndTransfersTheComposedTargetDescriptionInChunks() 
   let xml = packetBytes(xmlText)
   let session = stoppedSession()
   var result = run("qSupported:xmlRegisters=aarch64", &machine, xml: xml, session: session)
-  #expect(unpack(result.1) == "PacketSize=1000;QListThreadsInStopReply+;qXfer:features:read+;vContSupported+;qXfer:threads:read+")
+  #expect(unpack(result.1) == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;QListThreadsInStopReply+;qXfer:features:read+;vContSupported+;qXfer:threads:read+")
   result = run("qXfer:features:read:target.xml:0,8", &machine, xml: xml, session: session)
   #expect(result.0 == .replied && unpack(result.1) == "m" + String(xmlText.prefix(8)))
   result = run("qXfer:features:read:target.xml:8,100", &machine, xml: xml, session: session)
@@ -407,7 +464,7 @@ func remoteProtocolAdvertisesAndTransfersTheCanonicalThreadListXml() {
   #expect(
     result.0 == .replied
       && unpack(result.1)
-        == "PacketSize=1000;QListThreadsInStopReply+;vContSupported+;qXfer:threads:read+")
+        == "PacketSize=1000;swbreak+;hwbreak+;binary-upload+;QListThreadsInStopReply+;vContSupported+;qXfer:threads:read+")
 
   result = run("qfThreadInfo", &machine, session: session, threadCount: 3)
   #expect(unpack(result.1) == "m1,2,3")

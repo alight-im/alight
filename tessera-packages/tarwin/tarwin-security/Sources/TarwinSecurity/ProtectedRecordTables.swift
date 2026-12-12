@@ -317,6 +317,16 @@ public struct ProtectedEntitlementTable: ~Copyable {
     return .full
   }
 
+  /// Whether the slot holds exactly this process's record. Unlike an
+  /// effective-mask read, this distinguishes a valid process granted no
+  /// entitlements from no record at all; process-state composition needs
+  /// that distinction before pairing other protected records with the slot.
+  public func contains<Pages: ProtectedRecordPages>(
+    slot: UInt32, owner: UInt64, pages: Pages
+  ) -> Bool {
+    record(slot: slot, owner: owner, pages: pages) != nil
+  }
+
   /// The effective mask the kernel's checks read for `owner`. Zero when the
   /// slot does not hold that process's record.
   public func effective<Pages: ProtectedRecordPages>(
