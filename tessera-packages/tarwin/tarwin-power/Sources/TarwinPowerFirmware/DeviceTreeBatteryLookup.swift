@@ -198,4 +198,42 @@ extension DeviceTreeBattery {
     else { return nil }
     return table.capacityPercent(forOpenCircuitMicrovolt: voltage, in: tree)
   }
+
+  /// Select the exact voltage-drop-rate table for `index` in the battery's
+  /// same-node chain.
+  ///
+  /// The binding defines `volt-drop-N-microvolt` as the table measured at
+  /// `volt-drop-temperatures-millicelsius` entry N and with entries
+  /// corresponding one-for-one to `volt-drop-soc-bp`. This operation validates
+  /// those exact associations and follows only the battery's own chain; it
+  /// deliberately does not interpolate temperatures or implement a vendor's
+  /// correction arithmetic, neither of which the binding defines. Nil means
+  /// the selector entry, chain or exact cardinality correspondence is absent.
+  public func voltageDropTable<Tree: ByteSource>(
+    atTableIndex index: UInt32,
+    tables: UnsafeBufferPointer<DeviceTreeBatteryVoltageDropTable>, in tree: Tree
+  ) -> DeviceTreeBatteryVoltageDropTable? {
+    guard voltageDropTemperatureMillicelsius(tree, at: index) != nil,
+      firstVoltageDropTable != UInt32.max
+    else { return nil }
+    var rowIndex = firstVoltageDropTable
+    var remaining = voltageDropTableCount
+    var found: DeviceTreeBatteryVoltageDropTable?
+    while remaining != 0 {
+      guard rowIndex != UInt32.max, Int(rowIndex) < tables.count else { return nil }
+      let table = tables[Int(rowIndex)]
+      guard table.batteryNameOffset == nodeNameOffset,
+        table.batteryNameLength == nodeNameLength,
+        table.entries == voltageDropSocCount
+      else { return nil }
+      if table.index == index {
+        guard found == nil else { return nil }
+        found = table
+      }
+      rowIndex = table.nextVoltageDropTable
+      remaining -= 1
+    }
+    guard rowIndex == UInt32.max else { return nil }
+    return found
+  }
 }

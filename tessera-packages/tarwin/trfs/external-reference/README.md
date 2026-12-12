@@ -75,10 +75,12 @@ record and data references, parses the copy-on-write index tree with its
 levels, ordering and bounds, replays directory hash-key collision and gap
 marker state, truncate barriers and reserved extents, refuses cross-role
 reuse of a committed sector or authenticated reuse inside a reserved
-extent or a directory parent cycle (while allowing cloned pages and shared
-index nodes), and requires the index to answer exactly what the chain
-answers. Retained snapshot heads can be validated in the same role-use
-universe, so copy-on-write branches may share chain records, cloned pages and
+extent, a second live directory entry for one object, nonzero bytes beyond
+a file end, a shrink that leaves backing able to reappear beyond its end,
+or a directory parent cycle (while allowing cloned pages and shared index
+nodes), and requires the index to answer exactly what the chain answers.
+Retained snapshot heads can be validated in the same role-use universe, so
+copy-on-write branches may share chain records, cloned pages and
 index nodes while any sector that changes roles or enters a reserved extent is
 still reuse. `check --retained SECTOR:DIGEST` adds one pinned snapshot head to
 that validation; the option may repeat.
@@ -107,8 +109,16 @@ boundary-page visibility and deterministic regeneration.
 The corpus validation is negative as well as positive: one flipped byte in
 the selected head record, or in the head record of any pinned snapshot, must
 fail authentication, so the retained heads cannot pass as decorative metadata.
-This is a second writer and corpus inside the repository, not the third-party
-reference whose absence the first section records.
+The corpus harness uses the writer's sector and index machinery to construct
+six more chains whose authenticated answers agree but whose semantics are
+invalid: two live names for one file, nonzero backing beyond EOF, a shrink
+with no barrier, a shrink that keeps nonzero bytes in its partial end page,
+a shrink after rewritten backing superseded an earlier barrier and a shrink
+whose barrier starts too high. The reader must refuse all six while accepting
+zero preallocation, a valid partial-page shrink and a clone whose leading
+key-zero barrier validly replaces a longer destination. This is a second
+writer and corpus inside the repository, not the third-party reference whose
+absence the first section records.
 
 ## 9P network protocol diversity
 

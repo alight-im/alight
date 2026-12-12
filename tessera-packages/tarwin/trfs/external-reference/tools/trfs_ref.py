@@ -3,13 +3,15 @@
 
 This module is deliberately small and uses only Python's standard library.  It
 authenticates anchors, records, data references and index nodes, replays the
-record chain, and requires the index rooted at the selected head to answer
-exactly what the chain answers.  It shares no code with the Swift
-implementation; TRFS.md is its input.
+record chain, enforces the namespace's single live link for each object,
+requires nonzero bytes beyond a file end to be absent, rejects a shrink that
+leaves backing able to reappear beyond its end, and requires the index rooted
+at the selected head to answer exactly what the chain answers.  It shares no
+code with the Swift implementation; TRFS.md is its input.
 """
 
 import hashlib
-from bisect import bisect_right
+from bisect import bisect_left, bisect_right
 
 SECTOR = 4096
 ANCHOR_MAGIC = bytes.fromhex("5452465300000100")
@@ -254,12 +256,63 @@ def dirent_remove(state, key):
                 raise Damage("gap-marker chain wraps the key space")
 
 
-def replay(records):
+def replay(image, records):
     """Replay oldest-first and return (live index state, reserved extents)."""
     inodes = {}
     pages = {}
     extents = {}
     dirents = {}
+    # File object -> sorted live page keys.  Besides making a barrier's
+    # suffix removal proportional to what it removes, the highest remaining
+    # key is the exact evidence for whether a shrink leaves backing that a
+    # later sparse growth would revive.
+    page_keys = {}
+    # File object -> sorted live page keys whose sector contains any nonzero
+    # byte.  Zero backing may validly be preallocated beyond EOF; nonzero
+    # backing may not, because later sparse growth would expose it.
+    nonzero_keys = {}
+
+    def insert_page(obj, key, blob):
+        if (obj, key) not in pages:
+            keys = page_keys.setdefault(obj, [])
+            keys.insert(bisect_left(keys, key), key)
+        sector = image.sector(blob[0])
+        nonzero = any(sector)
+        nonzero_for_file = nonzero_keys.setdefault(obj, [])
+        at = bisect_left(nonzero_for_file, key)
+        present = at < len(nonzero_for_file) and nonzero_for_file[at] == key
+        if nonzero and not present:
+            nonzero_for_file.insert(at, key)
+        elif not nonzero and present:
+            del nonzero_for_file[at]
+        pages[(obj, key)] = blob
+
+    def cut_pages(obj, first):
+        keys = page_keys.get(obj)
+        if keys is None:
+            return
+        cut = bisect_left(keys, first)
+        for key in keys[cut:]:
+            del pages[(obj, key)]
+        del keys[cut:]
+        nonzero_for_file = nonzero_keys.get(obj)
+        if nonzero_for_file is not None:
+            del nonzero_for_file[bisect_left(nonzero_for_file, first):]
+
+    def check_nonzero_beyond_eof(obj, length, where):
+        first = length // SECTOR
+        tail = length % SECTOR
+        keys = nonzero_keys.get(obj, [])
+        at = bisect_left(keys, first)
+        if at == len(keys):
+            return
+        key = keys[at]
+        bad = key > first or tail == 0
+        if not bad:
+            blob = pages[(obj, key)]
+            bad = any(image.sector(blob[0])[tail:]) or at + 1 < len(keys)
+        if bad:
+            raise Damage(f"{where}: nonzero bytes beyond file end")
 
     for record in reversed(records):
         obj = record["object"]
@@ -275,9 +328,17 @@ def replay(records):
             old = inodes.get(obj)
             if old is not None and old["subtype"] != record["subtype"]:
                 raise Damage(f"record {record['index']}: inode subtype changed")
+            if old is not None and record["subtype"] == 1 and record["value"] < old["value"]:
+                first_removed = (record["value"] + SECTOR - 1) // SECTOR
+                keys = page_keys.get(obj, [])
+                if keys and keys[-1] >= first_removed:
+                    raise Damage(
+                        f"record {record['index']}: file shrink leaves backing beyond its end")
             inodes[obj] = {
                 "subtype": record["subtype"], "value": record["value"], "blob": record["blob"],
             }
+            if record["subtype"] == 1:
+                check_nonzero_beyond_eof(obj, record["value"], f"record {record['index']}")
         elif tag == 1:
             parent_kind = 2 if obj == 1 else inodes.get(obj, {}).get("subtype")
             if parent_kind != 2:
@@ -296,12 +357,11 @@ def replay(records):
         elif tag == 3:
             if inodes.get(obj, {}).get("subtype") != 1:
                 raise Damage(f"record {record['index']}: page of a non-file")
-            pages[(obj, record["key"])] = record["blob"]
+            insert_page(obj, record["key"], record["blob"])
         elif tag == 4:
             if inodes.get(obj, {}).get("subtype") != 1:
                 raise Damage(f"record {record['index']}: truncate barrier of a non-file")
-            for victim in [k for k in pages if k[0] == obj and k[1] >= record["key"]]:
-                del pages[victim]
+            cut_pages(obj, record["key"])
         else:
             if inodes.get(obj, {}).get("subtype") != 1:
                 raise Damage(f"record {record['index']}: extent of a non-file")
@@ -314,6 +374,14 @@ def replay(records):
                     raise Damage(
                         f"record {record['index']}: reserved extent overlaps object {other}'s extent")
             extents[obj] = (first, count)
+
+    # A retained or corrupted head can name any immutable record, including
+    # one a well-formed writer uses only inside a larger transaction.  The
+    # selected state's own EOF invariant is therefore checked after replay as
+    # well as at every inode record.
+    for obj, inode in inodes.items():
+        if inode["subtype"] == 1:
+            check_nonzero_beyond_eof(obj, inode["value"], f"object {obj}")
 
     expected = {}
 
@@ -334,12 +402,16 @@ def replay(records):
                 put(parent, 1, key, inode["subtype"], len(name), child, payload)
 
     directory_links = {}
+    object_links = {}
     for parent, state in dirents.items():
         for key, entry in state.items():
             child = entry["child"]
-            if child and inodes.get(child, {}).get("subtype") == 2:
-                if child in directory_links:
-                    raise Damage(f"directory {child}: two live parent entries")
+            if not child:
+                continue
+            if child in object_links:
+                raise Damage(f"object {child}: two live directory entries")
+            object_links[child] = (parent, key)
+            if inodes.get(child, {}).get("subtype") == 2:
                 directory_links[child] = (parent, key)
 
     # A directory has at most one live parent entry, so the parent edges are
@@ -575,7 +647,7 @@ def validate_head(image, head, tail):
     records = chain(image, head, tail)
     extents = {}
     if records:
-        expected, extents = replay(records)
+        expected, extents = replay(image, records)
         head_index = records[0]["index_ref"]
         if empty_ref(head_index):
             if any(not empty_ref(r["index_ref"]) for r in records):

@@ -606,7 +606,10 @@ public func firmwarePowerSupplyProfile(
   _ blob: UnsafeRawPointer, _ length: Int,
   _ batteries: UnsafeMutablePointer<DeviceTreeBattery>, _ batteryCount: Int,
   _ ocvTables: UnsafeMutablePointer<DeviceTreeBatteryOcvTable>, _ ocvTableCount: Int,
+  _ voltageDropTables: UnsafeMutablePointer<DeviceTreeBatteryVoltageDropTable>,
+  _ voltageDropTableCount: Int,
   _ monitors: UnsafeMutablePointer<DeviceTreeMonitoredBattery>, _ monitorCount: Int,
+  _ links: UnsafeMutablePointer<DeviceTreePowerSupplyLink>, _ linkCount: Int,
   _ scratch: UnsafeMutablePointer<DeviceTreePowerSupplyScanFrame>, _ depthCount: Int,
   _ handles: UnsafeMutablePointer<DeviceTreePowerSupplyHandleRow>, _ handleCount: Int
 ) -> Int {
@@ -616,11 +619,15 @@ public func firmwarePowerSupplyProfile(
     tree,
     batteries: UnsafeMutableBufferPointer(start: batteries, count: batteryCount),
     ocvTables: UnsafeMutableBufferPointer(start: ocvTables, count: ocvTableCount),
+    voltageDropTables: UnsafeMutableBufferPointer(
+      start: voltageDropTables, count: voltageDropTableCount),
     monitors: UnsafeMutableBufferPointer(start: monitors, count: monitorCount),
+    links: UnsafeMutableBufferPointer(start: links, count: linkCount),
     scratchNodes: UnsafeMutableBufferPointer(start: scratch, count: depthCount),
     scratchHandles: UnsafeMutableBufferPointer(start: handles, count: handleCount))
   {
-    total += tables.batteryCount + tables.ocvTableCount + tables.monitorCount
+    total += tables.batteryCount + tables.ocvTableCount + tables.voltageDropTableCount
+      + tables.monitorCount + tables.linkCount
     if tables.batteryCount != 0 {
       total += Int(batteries[0].voltageMinimumMicrovolt ?? 0)
       total += Int(batteries[0].voltageMaximumMicrovolt ?? 0)
@@ -634,7 +641,11 @@ public func firmwarePowerSupplyProfile(
       total += Int(batteries[0].overVoltageThresholdMicrovolt ?? 0)
       total += Int(batteries[0].rechargeVoltageMicrovolt ?? 0)
       total += Int(batteries[0].trickleChargeCurrentMicroamp ?? 0)
+      total += Int(batteries[0].trickleChargeUpperLimitMicrovolt ?? 0)
       total += Int(batteries[0].prechargeUpperLimitMicrovolt ?? 0)
+      total += Int(batteries[0].voltageDropThresholdMicrovolt ?? 0)
+      total += Int(batteries[0].voltageDropSocBasisPoints(tree, at: 0) ?? 0)
+      total += Int(batteries[0].voltageDropTemperatureMillicelsius(tree, at: 0) ?? 0)
       total += batteries[0].chemistry == .lithiumIonIronPhosphate ? 1 : 0
       total += Int(batteries[0].operatingRangeCelsius?.minimumCelsius ?? 0)
       total += Int(batteries[0].ambientRangeCelsius?.maximumCelsius ?? 0)
@@ -659,9 +670,23 @@ public func firmwarePowerSupplyProfile(
             atOpenCircuitMicrovolt: 3_975_000, celsius: 0, tables: rows, in: tree) ?? 0)
       }
     }
+    if tables.voltageDropTableCount != 0 {
+      total += Int(voltageDropTables[0].index)
+      total += Int(voltageDropTables[0].entry(tree, at: 0) ?? 0)
+      if tables.batteryCount != 0 {
+        let rows = UnsafeBufferPointer(start: voltageDropTables, count: tables.voltageDropTableCount)
+        total += Int(
+          batteries[0].voltageDropTable(atTableIndex: 0, tables: rows, in: tree)?.entry(tree, at: 0)
+            ?? 0)
+      }
+    }
     if tables.monitorCount != 0 {
       total += Int(monitors[0].batteryHandle & 1)
       total += monitors[0].consumerIsNamed("charger@0", in: tree) ? 1 : 0
+    }
+    if tables.linkCount != 0 {
+      total += Int(links[0].supplierHandle & 1)
+      total += links[0].supplierIsNamed("adapter@0", in: tree) ? 1 : 0
     }
   }
   return total

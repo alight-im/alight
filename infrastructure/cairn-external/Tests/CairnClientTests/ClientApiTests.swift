@@ -35,6 +35,13 @@ private actor FakeTransport: ClientTransport {
   }
 
   func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    // Recovery probes run beside the request sequence being pinned. They
+    // neither consume a canned API answer nor count as one: whether and
+    // when a probe wins a race is the recovery tests' subject, not every
+    // retry test's.
+    if request.url?.path.hasSuffix("/api/health") == true {
+      return (Data(), try Self.response(url: request.url ?? URL(filePath: "/"), status: 500))
+    }
     requests.append(request)
     guard !steps.isEmpty else {
       throw ClientError("a test request had no canned answer")
@@ -48,8 +55,8 @@ private actor FakeTransport: ClientTransport {
   }
 }
 
-private func testApi(
-  _ transport: FakeTransport, server: String = "http://one",
+private func testApi<Transport: ClientTransport>(
+  _ transport: Transport, server: String = "http://one",
   transientRetry: TransientRetry = TransientRetry(firstPause: .zero, window: .zero)
 ) throws -> ClientApi {
   try ClientApi(
@@ -59,6 +66,146 @@ private func testApi(
 
 /// Retries at once and for long enough that only the canned answers end them.
 private let quickRetry = TransientRetry(firstPause: .milliseconds(1), window: .seconds(60))
+
+/// A transport whose API is down until its first health probe is released.
+/// It counts the probes so concurrent recovery can be pinned as coalesced.
+private actor RecoveryTransport: ClientTransport {
+  private var servingAPI = false
+  private var healthOpen = false
+  private var healthWaiters: [CheckedContinuation<Void, Never>] = []
+  private(set) var apiRequests = 0
+  private(set) var healthRequests = 0
+
+  func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    let url = request.url ?? URL(filePath: "/")
+    if url.path.hasSuffix("/api/health") {
+      healthRequests += 1
+      await waitForHealthGate()
+      servingAPI = true
+      return (
+        Data(#"{"ok":true}"#.utf8),
+        try FakeTransport.response(url: url, status: 200)
+      )
+    }
+    apiRequests += 1
+    guard servingAPI else { throw URLError(.cannotConnectToHost) }
+    return (Data("{}".utf8), try FakeTransport.response(url: url, status: 200))
+  }
+
+  func openHealth() {
+    healthOpen = true
+    let waiters = healthWaiters
+    healthWaiters.removeAll()
+    for waiter in waiters {
+      waiter.resume()
+    }
+  }
+
+  private func waitForHealthGate() async {
+    if healthOpen { return }
+    await withCheckedContinuation { continuation in
+      if healthOpen {
+        continuation.resume()
+      } else {
+        healthWaiters.append(continuation)
+      }
+    }
+  }
+}
+
+/// Every probe reaches a healthy server, recording what was asked.
+private actor HealthProbeTransport: ClientTransport {
+  private(set) var requests: [URLRequest] = []
+
+  func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    requests.append(request)
+    let url = request.url ?? URL(filePath: "/")
+    return (
+      Data(#"{"ok":true}"#.utf8),
+      try FakeTransport.response(url: url, status: 200)
+    )
+  }
+}
+
+/// `/health` stays in flight while the API itself answers. Its eventual
+/// negative probe answer is stale and must not erase that positive evidence.
+private actor StaleProbeTransport: ClientTransport {
+  private var healthOpen = false
+  private var healthWaiters: [CheckedContinuation<Void, Never>] = []
+  private(set) var healthRequests = 0
+
+  func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    let url = request.url ?? URL(filePath: "/")
+    if url.path.hasSuffix("/api/health") {
+      healthRequests += 1
+      await waitForHealthGate()
+      return (Data(), try FakeTransport.response(url: url, status: 500))
+    }
+    return (Data("{}".utf8), try FakeTransport.response(url: url, status: 200))
+  }
+
+  func openHealth() {
+    healthOpen = true
+    let waiters = healthWaiters
+    healthWaiters.removeAll()
+    for waiter in waiters {
+      waiter.resume()
+    }
+  }
+
+  private func waitForHealthGate() async {
+    if healthOpen { return }
+    await withCheckedContinuation { continuation in
+      if healthOpen {
+        continuation.resume()
+      } else {
+        healthWaiters.append(continuation)
+      }
+    }
+  }
+}
+
+/// One load-shed refusal with a healthy `/health`: the server's explicit
+/// Retry-After budget must not be shortened by recovery evidence.
+private actor RetryAfterTransport: ClientTransport {
+  private let clock = ContinuousClock()
+  private(set) var apiTimes: [ContinuousClock.Instant] = []
+  private(set) var healthRequests = 0
+
+  func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    let url = request.url ?? URL(filePath: "/")
+    if url.path.hasSuffix("/api/health") {
+      healthRequests += 1
+      return (
+        Data(#"{"ok":true}"#.utf8),
+        try FakeTransport.response(url: url, status: 200)
+      )
+    }
+    apiTimes.append(clock.now)
+    if apiTimes.count == 1 {
+      return (Data(), try FakeTransport.response(url: url, status: 503, headers: ["Retry-After": "1"]))
+    }
+    return (Data("{}".utf8), try FakeTransport.response(url: url, status: 200))
+  }
+}
+
+/// The API fails once and then recovers while `/health` keeps answering
+/// 500: the sequence a sticky health verdict must never be able to hide.
+private actor FalseNegativeHealthTransport: ClientTransport {
+  private(set) var apiRequests = 0
+  private(set) var healthRequests = 0
+
+  func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    let url = request.url ?? URL(filePath: "/")
+    if url.path.hasSuffix("/api/health") {
+      healthRequests += 1
+      return (Data(), try FakeTransport.response(url: url, status: 500))
+    }
+    apiRequests += 1
+    if apiRequests == 1 { throw URLError(.cannotConnectToHost) }
+    return (Data("{}".utf8), try FakeTransport.response(url: url, status: 200))
+  }
+}
 
 private func jsonBody(_ request: URLRequest) throws -> JSONValue {
   try JSONDecoder().decode(JSONValue.self, from: #require(request.httpBody))
@@ -252,6 +399,16 @@ private func jsonBody(_ request: URLRequest) throws -> JSONValue {
   #expect(requests[1].url?.host() == "b")
 }
 
+@Test func testAReadFailsOverABadGateway() async throws {
+  let transport = FakeTransport([
+    .respond(status: 502, body: Data()),
+    .respond(status: 200, body: Data("{}".utf8)),
+  ])
+  let api = try testApi(transport, server: "http://a,http://b")
+  _ = try await api.get("/repos")
+  #expect(await transport.requests.last?.url?.host() == "b")
+}
+
 @Test func testEveryServerDownFailsWithLastError() async throws {
   let transport = FakeTransport([
     .fail(URLError(.cannotConnectToHost)),
@@ -361,6 +518,20 @@ private func jsonBody(_ request: URLRequest) throws -> JSONValue {
   #expect(requests.first?.url?.host() == "a")
 }
 
+@Test func testWriteDoesNotFailOverABadGateway() async throws {
+  // A gateway answer does not prove whether the write reached the server
+  // behind it, so only a read may try the next server after one.
+  let transport = FakeTransport([
+    .respond(status: 502, body: Data()),
+    .respond(status: 200, body: Data("{}".utf8)),
+  ])
+  let api = try testApi(transport, server: "http://a,http://b", transientRetry: quickRetry)
+  await #expect(throws: ClientError.self) {
+    _ = try await api.post("/merge", body: json(["base": .number(1)]))
+  }
+  #expect(await transport.requests.count == 1)
+}
+
 @Test func testWriteFailsOverWhenRefused() async throws {
   let transport = FakeTransport([
     .fail(URLError(.cannotConnectToHost)),
@@ -383,6 +554,106 @@ private func jsonBody(_ request: URLRequest) throws -> JSONValue {
   let api = try testApi(transport, transientRetry: quickRetry)
   _ = try await api.post("/merge", body: json(["base": .number(1)]))
   #expect(await transport.requests.count == 2)
+}
+
+@Test func testSharedRecoveryProbeShortensLockstepBackoff() async throws {
+  // Thirty-two operations fail into backoff together after one outage.
+  // Once `/health` answers, all wake through the one shared probe loop; none
+  // waits for its own backoff expiry or runs a private recovery poller.
+  let transport = RecoveryTransport()
+  let api = try testApi(
+    transport,
+    transientRetry: TransientRetry(firstPause: .seconds(5), window: .seconds(60)))
+  let clock = ContinuousClock()
+  let started = clock.now
+  try await withThrowingTaskGroup(of: Void.self) { group in
+    for _ in 0..<32 {
+      group.addTask {
+        _ = try await api.get("/repos/tessera")
+      }
+    }
+    group.addTask {
+      let clock = ContinuousClock()
+      let started = clock.now
+      while await transport.healthRequests == 0 {
+        guard started.duration(to: clock.now) < .seconds(2) else {
+          throw ClientError("recovery was never probed")
+        }
+        try await Task.sleep(for: .milliseconds(5))
+      }
+      await transport.openHealth()
+    }
+    try await group.waitForAll()
+  }
+  #expect(started.duration(to: clock.now) < .seconds(2))
+  #expect(await transport.apiRequests > 32)
+  #expect(await transport.healthRequests < 3)
+}
+
+@Test func testServerHealthNeverGatesTheNextRequest() async throws {
+  // `/health` remains false-negative while the API itself recovers. The
+  // request's own retry is what proves recovery; there is no remembered
+  // verdict that could keep refusing operations after this process observes
+  // them succeeding.
+  let transport = FalseNegativeHealthTransport()
+  let api = try testApi(
+    transport,
+    transientRetry: TransientRetry(firstPause: .milliseconds(20), window: .seconds(5)))
+  _ = try await api.get("/repos/tessera")
+  #expect(await transport.apiRequests >= 2)
+  #expect(await api.serverHealth() == .online)
+  _ = try await api.get("/repos/tessera")
+  #expect(await transport.apiRequests >= 3)
+}
+
+@Test func testExplicitServerHealthUsesLightweightPublicRoute() async throws {
+  let transport = HealthProbeTransport()
+  let retry = TransientRetry(firstPause: .zero, window: .zero, probeTimeout: .milliseconds(123))
+  let api = try testApi(transport, server: "http://a,http://b", transientRetry: retry)
+  #expect(await api.checkServerHealth())
+  let requests = await transport.requests
+  #expect(requests.count == 1)
+  #expect(requests.first?.url?.path() == "/api/health")
+  #expect(requests.first?.httpMethod == "GET")
+  #expect(requests.first?.timeoutInterval == retry.probeTimeoutInterval)
+  #expect(requests.first?.value(forHTTPHeaderField: "Authorization") == "Bearer tok")
+  #expect(await api.serverHealth() == .online)
+}
+
+@Test func testStaleNegativeProbeCannotOverwritePositiveRequestEvidence() async throws {
+  let transport = StaleProbeTransport()
+  let api = try testApi(transport)
+  async let probe = api.checkServerHealth()
+  let clock = ContinuousClock()
+  let started = clock.now
+  while await transport.healthRequests == 0 {
+    guard started.duration(to: clock.now) < .seconds(2) else {
+      Issue.record("the health probe never started")
+      return
+    }
+    try await Task.sleep(for: .milliseconds(1))
+  }
+  _ = try await api.get("/repos/tessera")
+  await transport.openHealth()
+  let probeAnswer = await probe
+  #expect(probeAnswer == false)
+  #expect(await api.serverHealth() == .online)
+}
+
+@Test func testLoadShedBackoffIsNotShortenedByAHealthyProbe() async throws {
+  let transport = RetryAfterTransport()
+  let clock = ContinuousClock()
+  let started = clock.now
+  let api = try testApi(
+    transport,
+    transientRetry: TransientRetry(firstPause: .milliseconds(1), window: .seconds(5)))
+  _ = try await api.get("/repos/tessera")
+  #expect(await transport.apiTimes.count == 2)
+  #expect(started.duration(to: clock.now) >= .milliseconds(900))
+  // A healthy health route must not erase explicit server backpressure.
+  #expect(await transport.healthRequests == 0)
+  // The load shedder's answer is itself proof that the server is online.
+  #expect(await api.serverHealth() == .online)
 }
 
 @Test func testWriteIsNotRepeatedAfterAPlainUnavailableAnswer() async throws {

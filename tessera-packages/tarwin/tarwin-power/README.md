@@ -1,6 +1,6 @@
 # tarwin-power
 
-Power dependency ordering and rollback for suspend, power-off and restart, architecture terminal-power ports for PSCI, ACPI and SBI system power, explicit secondary-CPU/memory-self-refresh/boot-CPU idle sequencing, finite attributed wake locks with indexed expiry, device-scope lookup and constant-time system admission, fixed-size wake filters with explicit suspend arming lifecycle, process-surviving scheduled wakes, ACPI Time and Alarm device capability/timer/real-time evidence and periodic connected-standby maintenance wakeups, provenanced thermal-zone registration/freshness evaluation, bounded firmware thermal polling, thermal bands and scheduler throttling policy, per-CPU idle states from firmware tables for the idle governor and for suspend with per-state residency, validated devicetree clock, fixed/factor-clock-rate decoding, GPIO-controlled clock evidence and exact basic-clock-chain resolution, devicetree battery/power-supply evidence with exact temperature-selected voltage/capacity and resistance interpolation, reset, power-domain, regulator, thermal-cooling, operating-point dependency, hardware-variant operating-point filtering, energy-model projection and frequency-actuator formation and power-domain idle-state links plus operating constraints, exact ACPI idle-dependency (`_CSD`) and thermal-basis (`_RTV`/`_NTT`) evidence, exact compatible-ID-aware ACPI power-device identification, exact devicetree/ACPI wake-capability, console-button/fixed-PM1-event, control-method lid status evidence, fixed general-purpose-event block, exact fixed-event sleep-wake preparation, entry, outcome classification, wake-cause readback, per-assertion runtime dispatch, embedded legacy and hardware-reduced sleep-cycle access ports and syscon power-off/restart and GPIO power-off firmware evidence, exact ACPI device power-resource, state-constraint, enumeration/reset-resource, fixed ACPI Smart Battery threshold evidence, control-method battery, Smart Battery subsystem/host-controller and power-source firmware evidence, control-method battery operating-system capability negotiation, battery event routing and static-information re-evaluation, power-source event routing and information re-evaluation, power-meter event routing and capability re-evaluation, exact ACPI fan-device capability/performance-state evidence with simple-or-advanced control classification, processor-aggregator utilization-request evidence and exact `_OST` idle-status reporting, validated runtime ACPI device/power-resource control and system-power transition surfaces, exact ACPI general-purpose-event and wake-method binding, exact package-form wake-event spaces, interrupt-signaled Generic Event Device evidence and handler invocation, GPIO-signaled event descriptor/pin evidence and handler invocation, fixed-capacity deferred runtime ACPI event intake and invocation plus descriptor-indexed GPIO trigger resolution, complete ACPI collaborative-performance-control evidence and exact feedback/autonomous-control arithmetic, fixed PCC shared-memory/register transaction arithmetic, serialized channel ownership and exact batched CPPC read/write ordering, runtime `_CPC` re-evaluation, validated exact-frequency CPU energy models, and energy accounting. Scale benchmarks cover wake-lock acquisition/release and capacity-independent expiry, device-scope queries, snapshots and final close, wake-source activation, capacity-independent sleep programming and owner teardown, wake-alarm scheduling, periodic rearming and audit, thermal-zone operations, owner teardown and capacity-independent evaluation, firmware wake decoding, syscon/GPIO system-power decoding, terminal-handler chain formation, basic-clock decoding/resolution, GPIO-controlled-clock decoding, power-supply decoding and battery lookup, and operating-point dependency decoding, energy, exact-frequency CPU-model lookup and boot normalization, thermal-reservation, power-page, battery-usage scan and suspend-transaction hot paths. No physical suspend/resume endurance result.
+Power dependency ordering and rollback for suspend, power-off and restart, architecture terminal-power ports for PSCI, ACPI and SBI system power, explicit secondary-CPU/memory-self-refresh/boot-CPU idle sequencing, finite attributed wake locks with indexed expiry, device-scope lookup and constant-time system admission, fixed-size wake filters with explicit suspend arming lifecycle, process-surviving scheduled wakes, ACPI Time and Alarm device capability/timer/real-time evidence and periodic connected-standby maintenance wakeups, provenanced thermal-zone registration/freshness evaluation, bounded firmware thermal polling, thermal bands and scheduler throttling policy, per-CPU idle states from firmware tables for the idle governor and for suspend with per-state residency, validated devicetree clock, fixed/factor-clock-rate decoding, GPIO-controlled clock evidence and exact basic-clock-chain resolution, devicetree battery/power-supply evidence with exact temperature-selected voltage/capacity and resistance interpolation, voltage-drop correction evidence and supplier topology, reset, power-domain, regulator, thermal-cooling, operating-point dependency, hardware-variant operating-point filtering, energy-model projection and frequency-actuator formation and power-domain idle-state links plus operating constraints, exact ACPI idle-dependency (`_CSD`) and thermal-basis (`_RTV`/`_NTT`) evidence, exact compatible-ID-aware ACPI power-device identification, exact devicetree/ACPI wake-capability, console-button/fixed-PM1-event, control-method lid status evidence, fixed general-purpose-event block, exact fixed-event sleep-wake preparation, entry, outcome classification, wake-cause readback, per-assertion runtime dispatch, embedded legacy and hardware-reduced sleep-cycle access ports and syscon power-off/restart and GPIO power-off firmware evidence, exact ACPI device power-resource, state-constraint, enumeration/reset-resource, fixed ACPI Smart Battery threshold evidence, control-method battery, Smart Battery subsystem/host-controller and power-source firmware evidence, control-method battery operating-system capability negotiation, battery event routing and static-information re-evaluation, power-source event routing and information re-evaluation, power-meter event routing and capability re-evaluation, exact ACPI fan-device capability/performance-state evidence with simple-or-advanced control classification, processor-aggregator utilization-request evidence and exact `_OST` idle-status reporting, validated runtime ACPI device/power-resource control and system-power transition surfaces, exact ACPI general-purpose-event and wake-method binding, exact package-form wake-event spaces, interrupt-signaled Generic Event Device evidence and handler invocation, GPIO-signaled event descriptor/pin evidence and handler invocation, fixed-capacity deferred runtime ACPI event intake and invocation plus descriptor-indexed GPIO trigger resolution, complete ACPI collaborative-performance-control evidence and exact feedback/autonomous-control arithmetic, fixed PCC shared-memory/register transaction arithmetic, serialized channel ownership and exact batched CPPC read/write ordering, runtime `_CPC` re-evaluation, validated exact-frequency CPU energy models, and energy accounting. Scale benchmarks cover wake-lock acquisition/release and capacity-independent expiry, device-scope queries, snapshots and final close, wake-source activation, capacity-independent sleep programming and owner teardown, wake-alarm scheduling, periodic rearming and audit, thermal-zone operations, owner teardown and capacity-independent evaluation, firmware wake decoding, syscon/GPIO system-power decoding, terminal-handler chain formation, basic-clock decoding/resolution, GPIO-controlled-clock decoding, power-supply decoding and battery lookup, and operating-point dependency decoding, energy, exact-frequency CPU-model lookup and boot normalization, thermal-reservation, power-page, battery-usage scan and suspend-transaction hot paths. No physical suspend/resume endurance result.
 
 Run `swiftq run swift test --filter TarwinPowerTests` on macOS. For object-only checks, run `SWIFTC=swiftc sh check-energy-profile.sh` (the complete package and its scheduler boundary as non-allocating Embedded Swift, plus focused energy/wake profiles on three ISAs) or `../tarwin-device/check-profile.sh "$PWD"` for the shared dependency-light profile. The package's profile and Embedded-object checks source `swiftq.sh` and submit every compiler invocation through `swiftq` (`TARWIN_SWIFTQ` names the queue command when it is not on `PATH`). Host tests and cross-compiled objects do not demonstrate a booted Tarwin kernel.
 
@@ -1490,31 +1490,47 @@ external holds, unchanged occupants, contradictory input, duplicate rows and
 64/1,024-device planning cost.
 
 `deviceTreePowerSupplies` reads the devicetree power-supply binding in the
-same atomic style (PW-279): battery rows preserve every `simple-battery`
-design and charging fact as the exact optional one-cell value firmware
-published, plus the exact chemistry vocabulary, ordered signed operating,
-ambient and alert Celsius ranges, resistance-temperature pairs and
-open-circuit-voltage Celsius selector. Open-circuit-voltage capacity tables
-are validated as whole voltage/percent pair tables and published keyed by
-their exact carrying node; when the Celsius selector exists it must densely
-select table zero through the last table, because entry N is exactly table
-N's temperature. Each battery row carries the head and count of its exact
-same-node table chain, so lookup follows that battery's tables rather than
-scanning the machine-wide rows. The lookup surface implements the binding's
-arithmetic exactly: nearest-Celsius table selection with firmware-order ties,
-strictly descending voltage and resistance-temperature tables, endpoint
-clamping and full-cell-range integer linear interpolation
-truncated toward zero. Unsorted or duplicate-coordinate tables produce no
-estimate rather than a fabricated state of charge or resistance.
+same atomic style (PW-279, PW-280): battery rows preserve every
+`simple-battery` design and charging fact as the exact optional one-cell
+value firmware published, plus the exact chemistry vocabulary, ordered signed
+operating, ambient and alert Celsius ranges, resistance-temperature pairs,
+open-circuit-voltage Celsius selector and voltage-drop correction evidence.
+Open-circuit-voltage capacity tables are validated as whole voltage/percent
+pair tables and published keyed by their exact carrying node; when the
+Celsius selector exists it must densely select table zero through the last
+table, because entry N is exactly table N's temperature. Each battery row
+carries the head and count of its exact same-node table chain, so lookup
+follows that battery's tables rather than scanning the machine-wide rows.
+The lookup surface implements the binding's arithmetic exactly:
+nearest-Celsius table selection with firmware-order ties, strictly descending
+voltage and resistance-temperature tables, endpoint clamping and
+full-cell-range integer linear interpolation truncated toward zero. Unsorted
+or duplicate-coordinate tables produce no estimate rather than a fabricated
+state of charge or resistance. Voltage-drop evidence is likewise exact:
+`volt-drop-thresh-microvolt` may not exceed the binding's 48-volt limit, the
+basis-point capacity and signed millicelsius arrays remain immutable tree
+cells, and every exact single-digit `volt-drop-N-microvolt` table is chained
+to its carrying node. On a battery a published table must have the same
+entry count as `volt-drop-soc-bp` and its index must select an existing
+temperature entry; sparse indices remain valid because only entry N gives
+table N its temperature. `voltageDropTable(atTableIndex:)` follows only the
+battery's chain and validates those associations, deliberately without
+inventing charger-vendor correction arithmetic the binding does not define.
 `monitored-battery` references resolve against the complete phandle
 population after one cold-boot heap sort of the caller-pinned handle scratch,
 so a charger or fuel gauge naming nothing, a non-battery or a disabled
-battery is malformed firmware rather than a silently dropped wire and each
-resolution is logarithmic rather than a scan of unrelated machine nodes.
-Unit conversion, live charge/rate and temperature measurement, deciding when
-terminal voltage is open-circuit evidence, applying resistance compensation
-and which facts the power page publishes remain machine composition, as they
-are on the ACPI smart-battery surface.
+battery is malformed firmware rather than a silently dropped wire. Each
+`power-supplies` reference is a flat supplier-topology row in exact cell
+order, resolved by the same sorted population to an enabled phandled node;
+unknown or disabled suppliers are malformed wiring evidence. Topology rows
+preserve the consumer-to-supplier meaning, firmware order and duplicates
+without inferring device types, runtime online state or graph policy. Every
+reference resolution is logarithmic rather than a scan of unrelated machine
+nodes. Unit conversion, live charge/rate and temperature measurement,
+deciding when terminal voltage is open-circuit evidence, applying resistance
+or voltage-drop compensation, supply-driver ownership and which facts the
+power page publishes remain machine composition, as they are on the ACPI
+smart-battery surface.
 
 Devicetree terminal platform primitives are exact fixed evidence rather than
 last-minute property parsing. `deviceTreeSystemPowerMethods` validates

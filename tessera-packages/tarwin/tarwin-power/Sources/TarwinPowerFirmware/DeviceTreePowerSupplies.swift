@@ -3,13 +3,15 @@ import TarwinBoot
 
 // Devicetree power-supply evidence (Tarwin §26.4's battery and external
 // supply facts). The flattened tree carries a battery's fixed design,
-// chemistry and temperature evidence on `simple-battery` nodes and names the
-// battery a charger or fuel gauge monitors through a single-phandle
-// `monitored-battery` reference. These readers validate the whole shape and
-// preserve the exact cells firmware published; they do not convert energy or
-// charge units, decide which facts the power service publishes, or infer
-// present charge, voltage or discharge rate, because those are live
-// measurements of the monitoring device and remain machine composition.
+// chemistry, temperature and voltage-drop correction evidence on
+// `simple-battery` nodes, names the battery a charger or fuel gauge monitors
+// through a single-phandle `monitored-battery` reference, and carries static
+// supply topology through `power-supplies` phandle arrays. These readers
+// validate the whole shape and preserve the exact cells firmware published;
+// they do not convert energy or charge units, decide which facts the power
+// service publishes, infer present charge, voltage, discharge rate or online
+// state, or implement a charger vendor's voltage-drop correction arithmetic,
+// because those are live measurements and machine/charger composition.
 
 /// The exact chemical technology a `simple-battery` node publishes.
 ///
@@ -95,8 +97,27 @@ public struct DeviceTreeBattery: Equatable, Sendable {
   public let rechargeVoltageMicrovolt: UInt32?
   /// `trickle-charge-current-microamp`: the trickle-charge current limit.
   public let trickleChargeCurrentMicroamp: UInt32?
+  /// `tricklecharge-upper-limit-microvolt`: the trickle-to-precharge limit.
+  public let trickleChargeUpperLimitMicrovolt: UInt32?
   /// `precharge-upper-limit-microvolt`: the precharge-to-constant-charge limit.
   public let prechargeUpperLimitMicrovolt: UInt32?
+  /// `volt-drop-thresh-microvolt`: the terminal-voltage threshold at which
+  /// voltage-drop-rate correction evidence starts to apply.
+  public let voltageDropThresholdMicrovolt: UInt32?
+  /// Absolute byte offset of the first `volt-drop-soc-bp` capacity cell, or nil.
+  public let voltageDropSocOffset: UInt64?
+  /// The exact count of basis-point capacity entries in that array.
+  public let voltageDropSocCount: UInt32
+  /// Absolute byte offset of the first `volt-drop-temperatures-millicelsius`
+  /// cell, or nil.
+  public let voltageDropTemperaturesOffset: UInt64?
+  /// The exact count of millicelsius entries in that array.
+  public let voltageDropTemperatureCount: UInt32
+  /// Index of this battery's first voltage-drop-rate table row in the decoder's
+  /// flattened output, or `UInt32.max` when it has none.
+  public let firstVoltageDropTable: UInt32
+  /// The exact count of voltage-drop-rate table rows owned by this battery.
+  public let voltageDropTableCount: UInt32
   /// Absolute byte offset of the first `resistance-temp-table` cell, or nil.
   public let resistanceTemperatureTableOffset: UInt64?
   /// The exact count of temperature/resistance-percent pairs in that table.
@@ -129,7 +150,12 @@ public struct DeviceTreeBattery: Equatable, Sendable {
     factoryInternalResistanceMicroohms: UInt32?,
     chemistry: DeviceTreeBatteryChemistry?, overVoltageThresholdMicrovolt: UInt32?,
     rechargeVoltageMicrovolt: UInt32?, trickleChargeCurrentMicroamp: UInt32?,
-    prechargeUpperLimitMicrovolt: UInt32?, resistanceTemperatureTableOffset: UInt64?,
+    trickleChargeUpperLimitMicrovolt: UInt32?, prechargeUpperLimitMicrovolt: UInt32?,
+    voltageDropThresholdMicrovolt: UInt32?,
+    voltageDropSocOffset: UInt64?, voltageDropSocCount: UInt32,
+    voltageDropTemperaturesOffset: UInt64?, voltageDropTemperatureCount: UInt32,
+    firstVoltageDropTable: UInt32, voltageDropTableCount: UInt32,
+    resistanceTemperatureTableOffset: UInt64?,
     resistanceTemperaturePairs: UInt32, ocvCapacityCelsiusOffset: UInt64?,
     ocvCapacityCelsiusCount: UInt32, firstOcvTable: UInt32, ocvTableCount: UInt32,
     operatingRangeCelsius: DeviceTreeBatteryTemperatureRange?,
@@ -153,7 +179,15 @@ public struct DeviceTreeBattery: Equatable, Sendable {
     self.overVoltageThresholdMicrovolt = overVoltageThresholdMicrovolt
     self.rechargeVoltageMicrovolt = rechargeVoltageMicrovolt
     self.trickleChargeCurrentMicroamp = trickleChargeCurrentMicroamp
+    self.trickleChargeUpperLimitMicrovolt = trickleChargeUpperLimitMicrovolt
     self.prechargeUpperLimitMicrovolt = prechargeUpperLimitMicrovolt
+    self.voltageDropThresholdMicrovolt = voltageDropThresholdMicrovolt
+    self.voltageDropSocOffset = voltageDropSocOffset
+    self.voltageDropSocCount = voltageDropSocCount
+    self.voltageDropTemperaturesOffset = voltageDropTemperaturesOffset
+    self.voltageDropTemperatureCount = voltageDropTemperatureCount
+    self.firstVoltageDropTable = firstVoltageDropTable
+    self.voltageDropTableCount = voltageDropTableCount
     self.resistanceTemperatureTableOffset = resistanceTemperatureTableOffset
     self.resistanceTemperaturePairs = resistanceTemperaturePairs
     self.ocvCapacityCelsiusOffset = ocvCapacityCelsiusOffset
@@ -188,6 +222,27 @@ public struct DeviceTreeBattery: Equatable, Sendable {
   /// same-indexed `ocv-capacity-table-N`, or nil when absent or out of range.
   public func ocvCapacityCelsius<Tree: ByteSource>(_ tree: Tree, at index: UInt32) -> Int32? {
     guard let table = ocvCapacityCelsiusOffset, index < ocvCapacityCelsiusCount else { return nil }
+    return Int32(bitPattern: treeCell(tree, at: table + UInt64(index) * 4))
+  }
+
+  /// Entry `at` of `volt-drop-soc-bp`, the capacity in basis points (1/100
+  /// percent) corresponding to the same-indexed entry of every voltage-drop
+  /// table, or nil when absent or out of range.
+  public func voltageDropSocBasisPoints<Tree: ByteSource>(
+    _ tree: Tree, at index: UInt32
+  ) -> UInt32? {
+    guard let table = voltageDropSocOffset, index < voltageDropSocCount else { return nil }
+    return treeCell(tree, at: table + UInt64(index) * 4)
+  }
+
+  /// Entry `at` of `volt-drop-temperatures-millicelsius`, the measured
+  /// temperature of same-indexed `volt-drop-N-microvolt` evidence, or nil
+  /// when absent or out of range.
+  public func voltageDropTemperatureMillicelsius<Tree: ByteSource>(
+    _ tree: Tree, at index: UInt32
+  ) -> Int32? {
+    guard let table = voltageDropTemperaturesOffset, index < voltageDropTemperatureCount
+    else { return nil }
     return Int32(bitPattern: treeCell(tree, at: table + UInt64(index) * 4))
   }
 }
@@ -248,6 +303,55 @@ public struct DeviceTreeBatteryOcvTable: Equatable, Sendable {
   }
 }
 
+/// One validated voltage-drop-rate table of a battery node.
+///
+/// The table is not copied: `tableOffset` is the absolute offset of its first
+/// cell in the immutable tree and `entries` is the exact count of microvolt
+/// entries. `index` is the single decimal digit of the binding's
+/// `volt-drop-N-microvolt` property; that index selects the temperature in
+/// the carrying battery's `volt-drop-temperatures-millicelsius` array. Entry
+/// positions correspond one-for-one to `volt-drop-soc-bp`. The decoder
+/// preserves this correction evidence exactly and does not invent the
+/// charger vendor's correction arithmetic, which the binding does not define.
+public struct DeviceTreeBatteryVoltageDropTable: Equatable, Sendable {
+  /// Absolute byte offset of the owning battery node name in the tree.
+  public let batteryNameOffset: UInt64
+  /// Byte length of the battery node name, excluding its NUL terminator.
+  public let batteryNameLength: UInt64
+  /// The exact single-digit table index.
+  public let index: UInt32
+  /// Absolute byte offset of the table's first cell in the immutable tree.
+  public let tableOffset: UInt64
+  /// The exact count of microvolt entries in the table.
+  public let entries: UInt32
+  /// The next flattened-output row belonging to the same carrying node, or
+  /// `UInt32.max` at the end of that node's chain.
+  public let nextVoltageDropTable: UInt32
+
+  public init(
+    batteryNameOffset: UInt64, batteryNameLength: UInt64, index: UInt32,
+    tableOffset: UInt64, entries: UInt32, nextVoltageDropTable: UInt32
+  ) {
+    self.batteryNameOffset = batteryNameOffset
+    self.batteryNameLength = batteryNameLength
+    self.index = index
+    self.tableOffset = tableOffset
+    self.entries = entries
+    self.nextVoltageDropTable = nextVoltageDropTable
+  }
+
+  /// Whether the owning battery node is named `name` in `tree`.
+  public func batteryIsNamed<Tree: ByteSource>(_ name: StaticString, in tree: Tree) -> Bool {
+    treeBytesEqual(tree, at: batteryNameOffset, length: batteryNameLength, name)
+  }
+
+  /// Entry `at` of the exact table in microvolts, or nil when out of range.
+  public func entry<Tree: ByteSource>(_ tree: Tree, at index: UInt32) -> UInt32? {
+    guard index < entries else { return nil }
+    return treeCell(tree, at: tableOffset + UInt64(index) * 4)
+  }
+}
+
 /// One validated `monitored-battery` reference: a charger or fuel gauge
 /// node naming the battery whose design facts it measures.
 ///
@@ -292,19 +396,81 @@ public struct DeviceTreeMonitoredBattery: Equatable, Sendable {
   }
 }
 
+/// One validated `power-supplies` reference: a power consumer naming one
+/// node that supplies it power.
+///
+/// Rows are flat because the property is a variable-length phandle array:
+/// `index` is the reference's exact cell position in firmware order, while
+/// consumer and supplier identity are immutable node positions. Resolution
+/// proves that the supplier is an enabled phandled node, but the decoder does
+/// not infer device type, graph ordering or runtime online state; those are
+/// properties of the supplier driver, not of the static topology evidence.
+public struct DeviceTreePowerSupplyLink: Equatable, Sendable {
+  /// Absolute byte offset of the consuming node name in the immutable tree.
+  public let consumerNameOffset: UInt64
+  /// Byte length of the consumer node name, excluding its NUL terminator.
+  public let consumerNameLength: UInt64
+  /// The consumer's nonzero `phandle`, or zero when it has none.
+  public let consumerHandle: UInt32
+  /// Whether the consumer node has an `okay`/`ok` status or no status.
+  public let consumerEnabled: Bool
+  /// The reference's exact zero-based position in the consumer's property.
+  public let index: UInt32
+  /// Absolute byte offset of the resolved supplier node name.
+  public let supplierNameOffset: UInt64
+  /// Byte length of the supplier node name, excluding its NUL terminator.
+  public let supplierNameLength: UInt64
+  /// The resolved supplier's nonzero phandle.
+  public let supplierHandle: UInt32
+
+  public init(
+    consumerNameOffset: UInt64, consumerNameLength: UInt64, consumerHandle: UInt32,
+    consumerEnabled: Bool, index: UInt32, supplierNameOffset: UInt64,
+    supplierNameLength: UInt64, supplierHandle: UInt32
+  ) {
+    self.consumerNameOffset = consumerNameOffset
+    self.consumerNameLength = consumerNameLength
+    self.consumerHandle = consumerHandle
+    self.consumerEnabled = consumerEnabled
+    self.index = index
+    self.supplierNameOffset = supplierNameOffset
+    self.supplierNameLength = supplierNameLength
+    self.supplierHandle = supplierHandle
+  }
+
+  /// Whether the consuming node is named `name` in `tree`.
+  public func consumerIsNamed<Tree: ByteSource>(_ name: StaticString, in tree: Tree) -> Bool {
+    treeBytesEqual(tree, at: consumerNameOffset, length: consumerNameLength, name)
+  }
+
+  /// Whether the resolved supplier node is named `name` in `tree`.
+  public func supplierIsNamed<Tree: ByteSource>(_ name: StaticString, in tree: Tree) -> Bool {
+    treeBytesEqual(tree, at: supplierNameOffset, length: supplierNameLength, name)
+  }
+}
+
 /// How much caller-pinned storage a power-supply read initialized.
 public struct DeviceTreePowerSupplyTables: Equatable, Sendable {
   /// Initialized leading elements of the battery output.
   public let batteryCount: Int
   /// Initialized leading elements of the open-circuit-voltage table output.
   public let ocvTableCount: Int
+  /// Initialized leading elements of the voltage-drop-rate table output.
+  public let voltageDropTableCount: Int
   /// Initialized leading elements of the monitored-battery output.
   public let monitorCount: Int
+  /// Initialized leading elements of the supplier-topology output.
+  public let linkCount: Int
 
-  public init(batteryCount: Int, ocvTableCount: Int, monitorCount: Int) {
+  public init(
+    batteryCount: Int, ocvTableCount: Int, voltageDropTableCount: Int,
+    monitorCount: Int, linkCount: Int
+  ) {
     self.batteryCount = batteryCount
     self.ocvTableCount = ocvTableCount
+    self.voltageDropTableCount = voltageDropTableCount
     self.monitorCount = monitorCount
+    self.linkCount = linkCount
   }
 }
 
@@ -315,9 +481,9 @@ public enum DeviceTreePowerSupplyFailure: UInt8, Equatable, Sendable, Error {
   /// nonzero phandle.
   case malformedTree = 1
   /// A `simple-battery` node repeats or misshapes a design-fact, chemistry,
-  /// temperature-range, resistance-table or Celsius-selector property, or
-  /// carries an open-circuit-voltage table whose name, width, pair count,
-  /// capacity entries, index, duplication or selector correspondence violates
+  /// temperature-range, voltage-drop, resistance-table or Celsius-selector
+  /// property, or carries an open-circuit-voltage or voltage-drop table whose
+  /// name, width, entries, index, duplication or array correspondence violates
   /// the binding.
   case malformedBattery = 2
   /// A `monitored-battery` property is repeated, not exactly one cell,
@@ -326,6 +492,9 @@ public enum DeviceTreePowerSupplyFailure: UInt8, Equatable, Sendable, Error {
   case malformedMonitor = 3
   /// The caller's output, handle-scratch or node-depth storage is too small.
   case capacity = 4
+  /// A `power-supplies` property is repeated, empty or misaligned, carries a
+  /// zero or maximum handle, or names a handle no enabled node carries.
+  case malformedSupplyLink = 5
 }
 
 /// Per-node scan state of the battery's one-cell design facts, chemistry,
@@ -371,9 +540,23 @@ struct DeviceTreePowerSupplyFacts {
   var trickleChargeCurrent: UInt32?
   var sawTrickleChargeCurrent = false
   var malformedTrickleChargeCurrent = false
+  var trickleChargeUpperLimit: UInt32?
+  var sawTrickleChargeUpperLimit = false
+  var malformedTrickleChargeUpperLimit = false
   var prechargeUpperLimit: UInt32?
   var sawPrechargeUpperLimit = false
   var malformedPrechargeUpperLimit = false
+  var voltageDropThreshold: UInt32?
+  var sawVoltageDropThreshold = false
+  var malformedVoltageDropThreshold = false
+  var voltageDropSocOffset: UInt64?
+  var voltageDropSocCount: UInt32 = 0
+  var sawVoltageDropSoc = false
+  var malformedVoltageDropSoc = false
+  var voltageDropTemperaturesOffset: UInt64?
+  var voltageDropTemperatureCount: UInt32 = 0
+  var sawVoltageDropTemperatures = false
+  var malformedVoltageDropTemperatures = false
   var resistanceTableOffset: UInt64?
   var resistanceTablePairs: UInt32 = 0
   var sawResistanceTable = false
@@ -400,9 +583,10 @@ struct DeviceTreePowerSupplyFacts {
       || malformedChargeTerminationCurrent || malformedConstantChargeCurrentMaximum
       || malformedConstantChargeVoltageMaximum || malformedFactoryInternalResistance
       || malformedChemistry || malformedOverVoltageThreshold || malformedRechargeVoltage
-      || malformedTrickleChargeCurrent || malformedPrechargeUpperLimit
-      || malformedResistanceTable || malformedOcvCelsius || malformedOperatingRange
-      || malformedAmbientRange || malformedAlertRange
+      || malformedTrickleChargeCurrent || malformedTrickleChargeUpperLimit
+      || malformedPrechargeUpperLimit || malformedVoltageDropThreshold || malformedVoltageDropSoc
+      || malformedVoltageDropTemperatures || malformedResistanceTable || malformedOcvCelsius
+      || malformedOperatingRange || malformedAmbientRange || malformedAlertRange
   }
 }
 
@@ -433,6 +617,16 @@ public struct DeviceTreePowerSupplyScanFrame {
   var ocvTableCount = 0
   var firstOcvTable = UInt32.max
   var lastOcvTable = UInt32.max
+  var malformedVoltageDrop = false
+  var voltageDropIndices: UInt32 = 0
+  var voltageDropEntries = InlineArray<10, UInt32>(repeating: 0)
+  var voltageDropTableCount = 0
+  var firstVoltageDropTable = UInt32.max
+  var lastVoltageDropTable = UInt32.max
+  var powerSuppliesOffset: UInt64?
+  var powerSuppliesCount: UInt32 = 0
+  var sawPowerSupplies = false
+  var malformedPowerSupplies = false
 
   public init() {}
 }
@@ -440,9 +634,10 @@ public struct DeviceTreePowerSupplyScanFrame {
 /// One phandled node of a power-supply scan, in caller-pinned scratch.
 ///
 /// Allocate and initialize one element for every node the input may carry.
-/// Resolution of `monitored-battery` references scans this table rather than
-/// rescanning the tree for a match, so reference cost is proportional to the
-/// phandled population rather than the whole blob.
+/// Resolution of `monitored-battery` and `power-supplies` references binary-
+/// searches this table rather than rescanning the tree for a match, so each
+/// reference costs logarithmically in the phandled population rather than in
+/// the whole blob.
 public struct DeviceTreePowerSupplyHandleRow {
   var handle: UInt32 = 0
   var nameOffset: UInt64 = 0
@@ -513,11 +708,11 @@ private func powerSupplyOcvIndex<Tree: ByteSource>(
 }
 
 // Validate one open-circuit-voltage table value: a nonzero count of at most
-// the binding's 100 voltage/capacity cell pairs, every capacity inside its
+// the binding's 101 voltage/capacity cell pairs, every capacity inside its
 // percent range. The voltage cells are exact firmware facts and are neither
 // reordered nor range-checked here.
 private func powerSupplyOcvValueValid<Tree: ByteSource>(_ tree: Tree, _ item: FdtItem) -> Bool {
-  guard item.valueLength != 0, item.valueLength & 7 == 0, item.valueLength / 8 <= 100
+  guard item.valueLength != 0, item.valueLength & 7 == 0, item.valueLength / 8 <= 101
   else { return false }
   var position = item.valueAt + 4
   let end = item.valueAt + item.valueLength
@@ -578,6 +773,57 @@ private func powerSupplyResistanceTableValid(_ item: FdtItem) -> Bool {
 // temperatures are exact firmware evidence and have no binding-imposed range.
 private func powerSupplyCelsiusArrayValid(_ item: FdtItem) -> Bool {
   item.valueLength != 0 && item.valueLength & 3 == 0
+    && item.valueLength / 4 <= UInt64(UInt32.max)
+}
+
+// The exact `volt-drop-N-microvolt` property-name shape of the binding: the
+// fixed prefix, exactly one decimal digit and the fixed suffix. Three-state
+// result follows the OCV parser: nil is not a table property, .some(nil) is
+// table-shaped but malformed, and .some(index) is the exact index.
+private func powerSupplyVoltageDropIndex<Tree: ByteSource>(
+  _ tree: Tree, _ item: FdtItem
+) -> UInt32?? {
+  let prefix: StaticString = "volt-drop-"
+  let suffix: StaticString = "-microvolt"
+  let prefixCount = prefix.utf8CodeUnitCount
+  let suffixCount = suffix.utf8CodeUnitCount
+  guard item.nameLength >= UInt64(prefixCount) else { return nil }
+  for index in 0..<prefixCount {
+    guard tree.byteAt(item.nameAt + UInt64(index)) == prefix.utf8Start[index] else { return nil }
+  }
+  let suffixAt = item.nameAt + item.nameLength - UInt64(suffixCount)
+  for index in 0..<suffixCount {
+    guard tree.byteAt(suffixAt + UInt64(index)) == suffix.utf8Start[index] else { return nil }
+  }
+  guard item.nameLength == UInt64(prefixCount + 1 + suffixCount) else { return .some(nil) }
+  let digit = tree.byteAt(item.nameAt + UInt64(prefixCount))
+  guard digit >= 0x30, digit <= 0x39 else { return .some(nil) }
+  return .some(UInt32(digit - 0x30))
+}
+
+// A voltage-drop-rate table is a nonempty whole number of microvolt cells.
+// Correspondence to the capacity and temperature arrays is checked when the
+// carrying node closes because all three properties may appear in any order.
+private func powerSupplyCellArrayValid(_ item: FdtItem) -> Bool {
+  item.valueLength != 0 && item.valueLength & 3 == 0
+    && item.valueLength / 4 <= UInt64(UInt32.max)
+}
+
+// Validate the shape and immediate cells of one `power-supplies` phandle
+// array. Resolution against the complete enabled phandle population happens
+// after the first pass has recorded and sorted that population.
+private func powerSuppliesValueValid<Tree: ByteSource>(_ tree: Tree, _ item: FdtItem) -> Bool {
+  guard item.valueLength != 0, item.valueLength & 3 == 0,
+    item.valueLength / 4 <= UInt64(UInt32.max)
+  else { return false }
+  var position = item.valueAt
+  let end = item.valueAt + item.valueLength
+  while position < end {
+    let handle = treeCell(tree, at: position)
+    guard handle != 0, handle != .max else { return false }
+    position += 4
+  }
+  return true
 }
 
 // Scan one repeated-is-malformed battery string, range or table property.
@@ -619,7 +865,9 @@ private struct PowerSupplyScanMode {
   var resolveAgainst: (rows: UnsafeMutableBufferPointer<DeviceTreePowerSupplyHandleRow>, count: Int)?
   var batteries: UnsafeMutableBufferPointer<DeviceTreeBattery>?
   var ocvTables: UnsafeMutableBufferPointer<DeviceTreeBatteryOcvTable>?
+  var voltageDropTables: UnsafeMutableBufferPointer<DeviceTreeBatteryVoltageDropTable>?
   var monitors: UnsafeMutableBufferPointer<DeviceTreeMonitoredBattery>?
+  var links: UnsafeMutableBufferPointer<DeviceTreePowerSupplyLink>?
 }
 
 // Heap-sort the initialized leading handle rows by phandle at scan end.
@@ -661,9 +909,10 @@ private func sortPowerSupplyHandleRows(
   }
 }
 
-// Resolve one monitor handle against the complete sorted phandle population.
-// The reference is good only when it names an enabled simple-battery node.
-private func powerSupplyResolve(
+// Resolve one handle against the complete sorted phandle population. The
+// reference kind decides whether the target must be enabled or a battery;
+// this shared half is only the exact binary search.
+private func powerSupplyResolveHandle(
   _ handle: UInt32,
   _ rows: UnsafeMutableBufferPointer<DeviceTreePowerSupplyHandleRow>, count: Int
 ) -> DeviceTreePowerSupplyHandleRow? {
@@ -672,10 +921,7 @@ private func powerSupplyResolve(
   while low < high {
     let middle = low + (high - low) / 2
     let row = rows[middle]
-    if row.handle == handle {
-      guard row.battery, row.enabled else { return nil }
-      return row
-    }
+    if row.handle == handle { return row }
     if row.handle < handle {
       low = middle + 1
     } else {
@@ -683,6 +929,28 @@ private func powerSupplyResolve(
     }
   }
   return nil
+}
+
+// Resolve one monitor handle. The reference is good only when it names an
+// enabled simple-battery node.
+private func powerSupplyResolveMonitor(
+  _ handle: UInt32,
+  _ rows: UnsafeMutableBufferPointer<DeviceTreePowerSupplyHandleRow>, count: Int
+) -> DeviceTreePowerSupplyHandleRow? {
+  guard let row = powerSupplyResolveHandle(handle, rows, count: count), row.battery, row.enabled
+  else { return nil }
+  return row
+}
+
+// Resolve one supplier handle. Any enabled phandled node may carry a power
+// supply driver; the flattened topology itself carries no narrower type.
+private func powerSupplyResolveSupplier(
+  _ handle: UInt32,
+  _ rows: UnsafeMutableBufferPointer<DeviceTreePowerSupplyHandleRow>, count: Int
+) -> DeviceTreePowerSupplyHandleRow? {
+  guard let row = powerSupplyResolveHandle(handle, rows, count: count), row.enabled
+  else { return nil }
+  return row
 }
 
 // One pass over the immutable tree. Every pass validates the complete
@@ -701,7 +969,9 @@ private func scanDeviceTreePowerSupplies<Tree: ByteSource>(
   var depth = 0
   var batteryCount = 0
   var ocvCount = 0
+  var voltageDropCount = 0
   var monitorCount = 0
+  var linkCount = 0
   var phandled = 0
 
   while !c.ended {
@@ -755,6 +1025,20 @@ private func scanDeviceTreePowerSupplies<Tree: ByteSource>(
           continue
         }
         frame.monitor = handle
+      } else if powerSupplyProperty(tree, item, "power-supplies") {
+        guard !frame.sawPowerSupplies else {
+          frame.malformedPowerSupplies = true
+          scratchNodes[depth - 1] = frame
+          continue
+        }
+        frame.sawPowerSupplies = true
+        guard powerSuppliesValueValid(tree, item) else {
+          frame.malformedPowerSupplies = true
+          scratchNodes[depth - 1] = frame
+          continue
+        }
+        frame.powerSuppliesOffset = item.valueAt
+        frame.powerSuppliesCount = UInt32(item.valueLength / 4)
       } else if powerSupplyProperty(tree, item, "voltage-min-design-microvolt") {
         scanPowerSupplyFact(
           cell, saw: &frame.facts.sawVoltageMinimum,
@@ -811,11 +1095,57 @@ private func scanDeviceTreePowerSupplies<Tree: ByteSource>(
           cell, saw: &frame.facts.sawTrickleChargeCurrent,
           malformed: &frame.facts.malformedTrickleChargeCurrent,
           store: &frame.facts.trickleChargeCurrent)
+      } else if powerSupplyProperty(tree, item, "tricklecharge-upper-limit-microvolt") {
+        scanPowerSupplyFact(
+          cell, saw: &frame.facts.sawTrickleChargeUpperLimit,
+          malformed: &frame.facts.malformedTrickleChargeUpperLimit,
+          store: &frame.facts.trickleChargeUpperLimit)
       } else if powerSupplyProperty(tree, item, "precharge-upper-limit-microvolt") {
         scanPowerSupplyFact(
           cell, saw: &frame.facts.sawPrechargeUpperLimit,
           malformed: &frame.facts.malformedPrechargeUpperLimit,
           store: &frame.facts.prechargeUpperLimit)
+      } else if powerSupplyProperty(tree, item, "volt-drop-thresh-microvolt") {
+        guard !frame.facts.sawVoltageDropThreshold else {
+          frame.facts.malformedVoltageDropThreshold = true
+          scratchNodes[depth - 1] = frame
+          continue
+        }
+        frame.facts.sawVoltageDropThreshold = true
+        guard let threshold = cell, threshold <= 48_000_000 else {
+          frame.facts.malformedVoltageDropThreshold = true
+          scratchNodes[depth - 1] = frame
+          continue
+        }
+        frame.facts.voltageDropThreshold = threshold
+      } else if powerSupplyProperty(tree, item, "volt-drop-soc-bp") {
+        guard !frame.facts.sawVoltageDropSoc else {
+          frame.facts.malformedVoltageDropSoc = true
+          scratchNodes[depth - 1] = frame
+          continue
+        }
+        frame.facts.sawVoltageDropSoc = true
+        guard powerSupplyCellArrayValid(item) else {
+          frame.facts.malformedVoltageDropSoc = true
+          scratchNodes[depth - 1] = frame
+          continue
+        }
+        frame.facts.voltageDropSocOffset = item.valueAt
+        frame.facts.voltageDropSocCount = UInt32(item.valueLength / 4)
+      } else if powerSupplyProperty(tree, item, "volt-drop-temperatures-millicelsius") {
+        guard !frame.facts.sawVoltageDropTemperatures else {
+          frame.facts.malformedVoltageDropTemperatures = true
+          scratchNodes[depth - 1] = frame
+          continue
+        }
+        frame.facts.sawVoltageDropTemperatures = true
+        guard powerSupplyCellArrayValid(item) else {
+          frame.facts.malformedVoltageDropTemperatures = true
+          scratchNodes[depth - 1] = frame
+          continue
+        }
+        frame.facts.voltageDropTemperaturesOffset = item.valueAt
+        frame.facts.voltageDropTemperatureCount = UInt32(item.valueLength / 4)
       } else if powerSupplyProperty(tree, item, "device-chemistry") {
         scanPowerSupplyUnique(
           powerSupplyChemistry(tree, item), saw: &frame.facts.sawChemistry,
@@ -902,6 +1232,48 @@ private func scanDeviceTreePowerSupplies<Tree: ByteSource>(
         }
         frame.lastOcvTable = rowIndex
         ocvCount += 1
+      } else if let voltageDropIndex = powerSupplyVoltageDropIndex(tree, item) {
+        // Voltage-drop tables follow the same exact carrying-node chain as
+        // OCV tables. The binding gives N exactly one digit, so per-node
+        // duplicate detection needs only ten bits and remains fixed-size.
+        guard let index = voltageDropIndex, powerSupplyCellArrayValid(item)
+        else {
+          frame.malformedVoltageDrop = true
+          scratchNodes[depth - 1] = frame
+          continue
+        }
+        let bit = UInt32(1) << index
+        if frame.voltageDropIndices & bit != 0 {
+          frame.malformedVoltageDrop = true
+          scratchNodes[depth - 1] = frame
+          continue
+        }
+        frame.voltageDropIndices |= bit
+        frame.voltageDropEntries[Int(index)] = UInt32(item.valueLength / 4)
+        frame.voltageDropTableCount += 1
+        guard UInt64(voltageDropCount) <= UInt64(UInt32.max) else { return .failure(.capacity) }
+        let rowIndex = UInt32(voltageDropCount)
+        if frame.firstVoltageDropTable == UInt32.max { frame.firstVoltageDropTable = rowIndex }
+        if let voltageDropTables = mode.voltageDropTables {
+          guard voltageDropCount < voltageDropTables.count else { return .failure(.capacity) }
+          if frame.lastVoltageDropTable != UInt32.max {
+            let previousIndex = Int(frame.lastVoltageDropTable)
+            let previous = voltageDropTables[previousIndex]
+            voltageDropTables[previousIndex] = DeviceTreeBatteryVoltageDropTable(
+              batteryNameOffset: previous.batteryNameOffset,
+              batteryNameLength: previous.batteryNameLength,
+              index: previous.index, tableOffset: previous.tableOffset,
+              entries: previous.entries, nextVoltageDropTable: rowIndex)
+          }
+          voltageDropTables.initializeElement(
+            at: voltageDropCount,
+            to: DeviceTreeBatteryVoltageDropTable(
+              batteryNameOffset: frame.nameOffset, batteryNameLength: frame.nameLength,
+              index: index, tableOffset: item.valueAt,
+              entries: UInt32(item.valueLength / 4), nextVoltageDropTable: UInt32.max))
+        }
+        frame.lastVoltageDropTable = rowIndex
+        voltageDropCount += 1
       }
       scratchNodes[depth - 1] = frame
 
@@ -913,9 +1285,25 @@ private func scanDeviceTreePowerSupplies<Tree: ByteSource>(
         return .failure(.malformedTree)
       }
       if frame.malformedMonitor { return .failure(.malformedMonitor) }
-      if frame.malformedOcv { return .failure(.malformedBattery) }
+      if frame.malformedPowerSupplies { return .failure(.malformedSupplyLink) }
+      if frame.malformedOcv || frame.malformedVoltageDrop { return .failure(.malformedBattery) }
       if frame.battery {
         if frame.facts.malformed { return .failure(.malformedBattery) }
+        if frame.voltageDropTableCount != 0 {
+          // A table entry has meaning only as the voltage drop measured at
+          // the same position of the capacity array and at the temperature
+          // selected by its table index. Firmware publishing a table without
+          // those exact correspondences has not published correction evidence
+          // a charger can use without inventing positions.
+          guard frame.facts.voltageDropSocOffset != nil,
+            frame.facts.voltageDropTemperaturesOffset != nil
+          else { return .failure(.malformedBattery) }
+          for index in 0..<10 where frame.voltageDropIndices & (UInt32(1) << UInt32(index)) != 0 {
+            guard index < Int(frame.facts.voltageDropTemperatureCount),
+              frame.voltageDropEntries[index] == frame.facts.voltageDropSocCount
+            else { return .failure(.malformedBattery) }
+          }
+        }
         if frame.facts.sawOcvCelsius {
           // The Celsius array is indexed exactly as the table suffixes are:
           // entry zero selects table zero. Sparse table numbering would make
@@ -955,7 +1343,15 @@ private func scanDeviceTreePowerSupplies<Tree: ByteSource>(
               overVoltageThresholdMicrovolt: frame.facts.overVoltageThreshold,
               rechargeVoltageMicrovolt: frame.facts.rechargeVoltage,
               trickleChargeCurrentMicroamp: frame.facts.trickleChargeCurrent,
+              trickleChargeUpperLimitMicrovolt: frame.facts.trickleChargeUpperLimit,
               prechargeUpperLimitMicrovolt: frame.facts.prechargeUpperLimit,
+              voltageDropThresholdMicrovolt: frame.facts.voltageDropThreshold,
+              voltageDropSocOffset: frame.facts.voltageDropSocOffset,
+              voltageDropSocCount: frame.facts.voltageDropSocCount,
+              voltageDropTemperaturesOffset: frame.facts.voltageDropTemperaturesOffset,
+              voltageDropTemperatureCount: frame.facts.voltageDropTemperatureCount,
+              firstVoltageDropTable: frame.firstVoltageDropTable,
+              voltageDropTableCount: UInt32(frame.voltageDropTableCount),
               resistanceTemperatureTableOffset: frame.facts.resistanceTableOffset,
               resistanceTemperaturePairs: frame.facts.resistanceTablePairs,
               ocvCapacityCelsiusOffset: frame.facts.ocvCelsiusOffset,
@@ -971,7 +1367,7 @@ private func scanDeviceTreePowerSupplies<Tree: ByteSource>(
       if let monitor = frame.monitor {
         var resolved: DeviceTreePowerSupplyHandleRow?
         if let resolution = mode.resolveAgainst {
-          guard let found = powerSupplyResolve(
+          guard let found = powerSupplyResolveMonitor(
             monitor, resolution.rows, count: resolution.count)
           else { return .failure(.malformedMonitor) }
           resolved = found
@@ -989,6 +1385,31 @@ private func scanDeviceTreePowerSupplies<Tree: ByteSource>(
               batteryHandle: resolved.handle))
         }
         monitorCount += 1
+      }
+      if let suppliesOffset = frame.powerSuppliesOffset {
+        for referenceIndex in 0..<frame.powerSuppliesCount {
+          let supplierHandle = treeCell(
+            tree, at: suppliesOffset + UInt64(referenceIndex) * 4)
+          var resolved: DeviceTreePowerSupplyHandleRow?
+          if let resolution = mode.resolveAgainst {
+            guard let found = powerSupplyResolveSupplier(
+              supplierHandle, resolution.rows, count: resolution.count)
+            else { return .failure(.malformedSupplyLink) }
+            resolved = found
+          }
+          if let links = mode.links {
+            guard linkCount < links.count, let resolved else { return .failure(.capacity) }
+            links.initializeElement(
+              at: linkCount,
+              to: DeviceTreePowerSupplyLink(
+                consumerNameOffset: frame.nameOffset, consumerNameLength: frame.nameLength,
+                consumerHandle: frame.handle ?? 0, consumerEnabled: frame.enabled,
+                index: referenceIndex,
+                supplierNameOffset: resolved.nameOffset, supplierNameLength: resolved.nameLength,
+                supplierHandle: resolved.handle))
+          }
+          linkCount += 1
+        }
       }
       if let recording = mode.recordHandles, let handle = frame.handle {
         guard phandled < recording.count else { return .failure(.capacity) }
@@ -1018,7 +1439,9 @@ private func scanDeviceTreePowerSupplies<Tree: ByteSource>(
   return .success(
     (
       DeviceTreePowerSupplyTables(
-        batteryCount: batteryCount, ocvTableCount: ocvCount, monitorCount: monitorCount),
+        batteryCount: batteryCount, ocvTableCount: ocvCount,
+        voltageDropTableCount: voltageDropCount, monitorCount: monitorCount,
+        linkCount: linkCount),
       phandled
     ))
 }
@@ -1027,14 +1450,20 @@ private func scanDeviceTreePowerSupplies<Tree: ByteSource>(
 ///
 /// `batteries` receives one initialized row per node whose `compatible`
 /// string list holds `simple-battery`, with every design fact, chemistry,
-/// temperature range, resistance table and Celsius selector preserved as the
-/// exact value firmware published. `ocvTables` receives one row per
-/// `ocv-capacity-table-N` property wherever one appears, keyed by the exact
-/// carrying node. `monitors` receives one row per `monitored-battery`
+/// temperature range, voltage-drop correction fact, resistance table and
+/// Celsius selector preserved as the exact value firmware published.
+/// `ocvTables` receives one row per `ocv-capacity-table-N` property and
+/// `voltageDropTables` one row per exact single-digit
+/// `volt-drop-N-microvolt` property wherever one appears, both keyed by the
+/// exact carrying node. `monitors` receives one row per `monitored-battery`
 /// property, its battery half resolved against the complete scan: a reference
 /// that names no enabled `simple-battery` node is malformed firmware, because
 /// a charger or gauge monitoring nothing is a wiring mistake composition must
-/// not silently drop.
+/// not silently drop. `links` receives one row per `power-supplies` reference
+/// in exact cell order, its supplier half resolved to an enabled phandled
+/// node; topology preserves firmware order and does not infer device types,
+/// graph direction beyond the binding's consumer-to-supplier meaning, online
+/// state or graph policy.
 ///
 /// `scratchNodes` needs one element per level of node nesting and
 /// `scratchHandles` one per phandled node the input may carry. The first
@@ -1048,7 +1477,9 @@ public func deviceTreePowerSupplies<Tree: ByteSource>(
   _ tree: Tree,
   batteries: UnsafeMutableBufferPointer<DeviceTreeBattery>,
   ocvTables: UnsafeMutableBufferPointer<DeviceTreeBatteryOcvTable>,
+  voltageDropTables: UnsafeMutableBufferPointer<DeviceTreeBatteryVoltageDropTable>,
   monitors: UnsafeMutableBufferPointer<DeviceTreeMonitoredBattery>,
+  links: UnsafeMutableBufferPointer<DeviceTreePowerSupplyLink>,
   scratchNodes: UnsafeMutableBufferPointer<DeviceTreePowerSupplyScanFrame>,
   scratchHandles: UnsafeMutableBufferPointer<DeviceTreePowerSupplyHandleRow>
 ) -> Result<DeviceTreePowerSupplyTables, DeviceTreePowerSupplyFailure> {
@@ -1072,14 +1503,18 @@ public func deviceTreePowerSupplies<Tree: ByteSource>(
 
   guard recorded.batteryCount <= batteries.count,
     recorded.ocvTableCount <= ocvTables.count,
-    recorded.monitorCount <= monitors.count
+    recorded.voltageDropTableCount <= voltageDropTables.count,
+    recorded.monitorCount <= monitors.count,
+    recorded.linkCount <= links.count
   else { return .failure(.capacity) }
 
   var writing = PowerSupplyScanMode()
   writing.resolveAgainst = (scratchHandles, handleCount)
   writing.batteries = batteries
   writing.ocvTables = ocvTables
+  writing.voltageDropTables = voltageDropTables
   writing.monitors = monitors
+  writing.links = links
   switch scanDeviceTreePowerSupplies(tree, mode: writing, scratchNodes: scratchNodes) {
   case .failure(let failure): return .failure(failure)
   case .success(let written):

@@ -273,6 +273,156 @@ def u64(b, o):
     return int.from_bytes(b[o:o + 8], "little")
 
 
+def aliased_object_image(trfs_write):
+    """Write a structurally authentic chain whose final state hard-links a file.
+
+    TRFS v1 has no hard-link creation record.  This uses the independent
+    writer's sector and index machinery so chain and tree agree exactly; only
+    the namespace invariant is broken, which is why the reader must reject it
+    rather than treating authentication as proof of semantic validity.
+    """
+    writer = trfs_write.Writer(64)
+    obj = writer.create(1, b"original.bin", "file")
+    post = writer.state.copy()
+    trfs_write.dirent_insert(post.dirents.setdefault(1, {}), b"alias.bin", obj)
+    final = trfs_write.record_spec(1, 0, obj, 1, name=b"alias.bin")
+    writer.commit([], post, final)
+    return writer
+
+
+def unbarried_shrink_image(trfs_write):
+    """Write a shrink that leaves its old mappings eligible for revival.
+
+    The chain and index agree with each other here too: with no barrier the
+    page above the new length remains live, so a later sparse growth would
+    expose the old bytes again.
+    """
+    writer = trfs_write.Writer(64)
+    obj = writer.create(1, b"shrinking.bin", "file")
+    writer.write_page(obj, 0, bytes((byte * 3 + 1) & 0xff for byte in range(SECTOR)))
+    writer.write_page(obj, 1, bytes((byte * 5 + 7) & 0xff for byte in range(SECTOR)))
+    post = writer.state.copy()
+    post.inodes[obj]["value"] = SECTOR
+    final = trfs_write.record_spec(obj, 0, SECTOR, 2, subtype=1)
+    writer.commit([], post, final)
+    return writer
+
+
+def nonzero_preallocation_image(trfs_write):
+    """Write nonzero backing beyond EOF while the inode length stays fixed."""
+    writer = trfs_write.Writer(64)
+    obj = writer.create(1, b"preallocated.bin", "file")
+    writer.write_page(obj, 0, bytes((byte * 3 + 1) & 0xff for byte in range(SECTOR)))
+    sector = bytes((byte * 11 + 17) & 0xff for byte in range(SECTOR))
+    position = writer.tail
+    blob = (position, trfs_write.sha256(sector))
+    post = writer.state.copy()
+    post.pages[(obj, 1)] = blob
+    pre = [
+        ("raw", sector),
+        ("record", trfs_write.record_spec(obj, 1, 0, 3, blob=blob)),
+    ]
+    final = trfs_write.record_spec(obj, 0, SECTOR, 2, subtype=1)
+    writer.commit(pre, post, final)
+    return writer
+
+
+def partial_tail_shrink_image(trfs_write):
+    """Write a shrink that leaves old bytes in its final partial page."""
+    writer = trfs_write.Writer(64)
+    obj = writer.create(1, b"partial.bin", "file")
+    writer.write_page(obj, 0, bytes((byte * 3 + 1) & 0xff for byte in range(SECTOR)))
+    post = writer.state.copy()
+    post.inodes[obj]["value"] = 100
+    final = trfs_write.record_spec(obj, 0, 100, 2, subtype=1)
+    writer.commit([], post, final)
+    return writer
+
+
+def valid_partial_shrink_image(trfs_write):
+    """Write a valid partial-page shrink whose new tail is zeroed."""
+    writer = trfs_write.Writer(64)
+    obj = writer.create(1, b"partial.bin", "file")
+    writer.write_page(obj, 0, bytes((byte * 3 + 1) & 0xff for byte in range(SECTOR)))
+    writer.resize(obj, 100)
+    return writer
+
+
+def rewritten_tail_shrink_image(trfs_write):
+    """Write a shrink whose tail page was rewritten after an earlier barrier.
+
+    The first truncation is valid.  Rewriting the tail then makes that page
+    live evidence again, so a second shrink without retiring it can still
+    revive bytes even though an older barrier once covered the same key.
+    """
+    writer = trfs_write.Writer(80)
+    obj = writer.create(1, b"rewritten.bin", "file")
+    writer.write_page(obj, 0, bytes((byte * 3 + 1) & 0xff for byte in range(SECTOR)))
+    writer.write_page(obj, 1, bytes((byte * 5 + 7) & 0xff for byte in range(SECTOR)))
+    writer.resize(obj, SECTOR)
+    writer.write_page(obj, 1, bytes((byte * 7 + 13) & 0xff for byte in range(SECTOR)))
+    post = writer.state.copy()
+    post.inodes[obj]["value"] = SECTOR
+    final = trfs_write.record_spec(obj, 0, SECTOR, 2, subtype=1)
+    writer.commit([], post, final)
+    return writer
+
+
+def high_barrier_shrink_image(trfs_write):
+    """Write a shrink whose barrier starts above the pages it must retire."""
+    writer = trfs_write.Writer(64)
+    obj = writer.create(1, b"shrinking.bin", "file")
+    for page in range(3):
+        content = bytes((byte * (2 * page + 1) + page) & 0xff for byte in range(SECTOR))
+        writer.write_page(obj, page, content)
+    post = writer.state.copy()
+    for key in list(post.pages):
+        if key[0] == obj and key[1] >= 2:
+            del post.pages[key]
+    post.inodes[obj]["value"] = SECTOR
+    pre = [("record", trfs_write.record_spec(obj, 2, 0, 4))]
+    final = trfs_write.record_spec(obj, 0, SECTOR, 2, subtype=1)
+    writer.commit(pre, post, final)
+    return writer
+
+
+def shrinking_clone_image(trfs_write):
+    """Write a valid clone whose source is shorter than its destination.
+
+    The clone's leading barrier at key zero retires every older destination
+    mapping.  That is stronger than the barrier a resize to the same length
+    needs, so the smaller cloned length cannot revive the destination's old
+    bytes on later growth.
+    """
+    writer = trfs_write.Writer(80)
+    source = writer.create(1, b"source.bin", "file")
+    writer.write_page(source, 0, bytes((byte * 3 + 5) & 0xff for byte in range(SECTOR)))
+    destination = writer.create(1, b"destination.bin", "file")
+    for page in range(3):
+        writer.write_page(
+            destination, page,
+            bytes((byte * (2 * page + 3) + 11) & 0xff for byte in range(SECTOR)))
+    writer.clone_file(source, destination)
+    return writer
+
+
+def expect_invalid_image(trfs_ref, label, writer):
+    root = writer.root_digest().hex()
+    try:
+        trfs_ref.check_image(bytes(writer.data), root)
+    except trfs_ref.Damage:
+        return
+    raise SystemExit(f"{label}: a semantically invalid image still authenticated")
+
+
+def expect_valid_image(trfs_ref, label, writer):
+    root = writer.root_digest().hex()
+    try:
+        trfs_ref.check_image(bytes(writer.data), root)
+    except trfs_ref.Damage as damage:
+        raise SystemExit(f"{label}: a semantically valid image was refused: {damage}")
+
+
 def cmd_write_corpus(a):
     try:
         import trfs_ref
@@ -320,6 +470,18 @@ def cmd_write_corpus(a):
         row["tail"] = tail
         row["records"] = len(records)
         del row["path"]
+    expect_invalid_image(trfs_ref, "hard-linked file", aliased_object_image(trfs_write))
+    expect_invalid_image(
+        trfs_ref, "nonzero preallocation", nonzero_preallocation_image(trfs_write))
+    expect_invalid_image(trfs_ref, "shrink without a barrier", unbarried_shrink_image(trfs_write))
+    expect_invalid_image(
+        trfs_ref, "partial-tail shrink", partial_tail_shrink_image(trfs_write))
+    expect_invalid_image(
+        trfs_ref, "rewritten tail shrink", rewritten_tail_shrink_image(trfs_write))
+    expect_invalid_image(
+        trfs_ref, "shrink with a high barrier", high_barrier_shrink_image(trfs_write))
+    expect_valid_image(trfs_ref, "shrinking clone", shrinking_clone_image(trfs_write))
+    expect_valid_image(trfs_ref, "partial shrink", valid_partial_shrink_image(trfs_write))
     print(json.dumps({"images": rows}))
 
 

@@ -25,15 +25,15 @@ public protocol ClientTransport: Sendable {
 }
 
 /// `URLSession` doing the real requests — Rust's
-/// `reqwest::blocking::Client` with a 120-second request timeout
-/// (reqwest also sets a 2-second connect timeout, which `URLSession`
-/// does not expose separately).
+/// `reqwest::blocking::Client`.
 ///
-/// The 120 seconds bound how long a request may wait without a byte
+/// The 15 seconds bound how long a request may wait without a byte
 /// arriving, not how long it may take: a 32 MB blob pack from a busy
-/// server is still moving after two minutes, and cutting it off then
+/// server is still moving after fifteen seconds, and cutting it off then
 /// failed whole fetches that were making progress. A transfer that keeps
-/// moving gets up to an hour.
+/// moving gets up to an hour. The shorter idle bound is also the connect
+/// bound `URLSession` exposes: a blackholed server must fail into failover
+/// and backoff in seconds, not after minutes.
 private final class HeaderPreservingRedirectDelegate: NSObject, URLSessionTaskDelegate, @unchecked Sendable {
   func urlSession(
     _ session: URLSession,
@@ -51,6 +51,11 @@ private final class HeaderPreservingRedirectDelegate: NSObject, URLSessionTaskDe
   }
 }
 
+/// The idle ceiling for an ordinary API request. It is repeated on each
+/// request because some `URLSession` implementations let the request's own
+/// timeout win over the session configuration's.
+private let ordinaryRequestTimeout: TimeInterval = 15
+
 public struct URLSessionTransport: ClientTransport {
   private let session: URLSession
 
@@ -60,7 +65,7 @@ public struct URLSessionTransport: ClientTransport {
     // sessions still keep an in-memory cache unless told not to.
     configuration.urlCache = nil
     configuration.requestCachePolicy = .reloadIgnoringLocalCacheData
-    configuration.timeoutIntervalForRequest = 120
+    configuration.timeoutIntervalForRequest = ordinaryRequestTimeout
     configuration.timeoutIntervalForResource = 3600
     #if canImport(Darwin)
       configuration.waitsForConnectivity = false
@@ -153,9 +158,14 @@ public actor ClientApi {
   /// The file this client follows, and the version of it last read.
   private let followed: FollowedConfig?
   private var followedStamp: FollowedConfig.Stamp?
-  /// How a read that met a transient failure is tried again: the first
-  /// pause, doubled after each try up to 30 seconds, for at most `window`.
+  /// How a failure that cannot have changed the server is tried again:
+  /// the first pause, doubled after each try up to 30 seconds, for at most
+  /// `window`.
   private let transientRetry: TransientRetry
+  /// Reachability evidence and the recovery probes shared by concurrent
+  /// retries. It is in memory only: no negative verdict can survive a
+  /// process restart, and even here it never gates a request.
+  private let health = ServerHealthMonitor()
   /// Refresh is best-effort and serialized; a failure waits this long before
   /// another request tries it again, so an outage never adds one credential
   /// round-trip to every operation.
@@ -244,6 +254,28 @@ public actor ClientApi {
     return (server, token)
   }
 
+  /// What this process currently knows about reaching the server group.
+  ///
+  /// The answer is diagnostic and backoff input only. It is intentionally
+  /// not a gate: callers do not have to clear a remembered `offline` verdict,
+  /// because every operation still attempts the request it was asked to make.
+  public func serverHealth() async -> ServerHealthState {
+    await health.state
+  }
+
+  /// Asks each server's public `/health` once and records the answer.
+  ///
+  /// A positive answer is immediate online evidence. A negative one only
+  /// means no healthy server answered this probe now; subsequent operations
+  /// still run and their own answers supersede it, so a false negative can
+  /// never become sticky.
+  @discardableResult
+  public func checkServerHealth() async -> Bool {
+    await health.check {
+      await self.probeServersOnce()
+    }
+  }
+
   /// Takes in the followed `config.json` when it changed since it was last
   /// read. One `stat` when it did not.
   private func followConfig() {
@@ -291,6 +323,25 @@ public actor ClientApi {
       lifetime = Self.cliTokenLifetime
     }
     return (token, Date().timeIntervalSince1970 + lifetime)
+  }
+
+  /// Whether the CLI credential in use is close enough to expiry to rotate.
+  /// A missing expiry is how configs written before credential refresh say
+  /// "unknown": rotate once, then carry every replacement's expiry forward.
+  private func cliTokenNeedsRefresh(_ token: String, expiresAt: TimeInterval?, now: TimeInterval) -> Bool {
+    guard token.hasPrefix("cairn_") else { return false }
+    guard let expiresAt else { return true }
+    return expiresAt <= now + Self.cliTokenRefreshMargin
+  }
+
+  /// Takes in the followed config and rotates its credential when due. The
+  /// daemon calls this on its maintenance clock as well as requests calling
+  /// it before use: a machine idle through the whole refresh margin still
+  /// has its credential renewed before expiry. It never throws; a failure is
+  /// retried on a later maintenance pass or request.
+  public func maintainCredentials() async {
+    followConfig()
+    await refreshFollowedCliTokenIfNeeded()
   }
 
   /// Whether the CLI credential in use is close enough to expiry to rotate.
@@ -416,6 +467,8 @@ public actor ClientApi {
       }
       let transient: Bool
       var wait = pause
+      var waitIsRetryAfterFloor = false
+      var probeWhileWaiting = false
       switch outcome {
       case .success((_, let response)):
         let retryAfter = Self.loadShedRetryAfter(response)
@@ -426,16 +479,54 @@ public actor ClientApi {
           || retryAfter != nil
         if transient, let retryAfter {
           wait = max(pause, .seconds(retryAfter))
+          waitIsRetryAfterFloor = true
         }
       case .failure(let error as URLError):
         transient = idempotent
           ? error.code.retriesAfterAPause
           : error.code.provesTheRequestNeverArrived
+        probeWhileWaiting = transient && error.code.healthProbeCanShortenBackoff
       case .failure:
         transient = false
       }
-      guard transient, wait < clock.now.duration(to: deadline) else { return try outcome.get() }
-      try await Task.sleep(for: wait)
+      let remaining = clock.now.duration(to: deadline)
+      guard transient, wait < remaining else { return try outcome.get() }
+      // Exponential backoff without jitter makes every concurrent client
+      // wake in lockstep after the same outage: each retry wave is itself a
+      // small fleet-wide thundering herd. Keep the same mean pause but spread
+      // it around the nominal backoff; a Retry-After floor instead gets only
+      // extra spread, so no client returns before the server asked it to.
+      let baseNanoseconds =
+        wait.components.seconds * 1_000_000_000
+        + wait.components.attoseconds / 1_000_000_000
+      if baseNanoseconds > 0 {
+        let half = max(1, baseNanoseconds / 2)
+        let jittered = waitIsRetryAfterFloor
+          ? baseNanoseconds + Int64.random(in: 0...half)
+          : Int64.random(in: half...baseNanoseconds + half)
+        let remainingNanoseconds =
+          remaining.components.seconds * 1_000_000_000
+          + remaining.components.attoseconds / 1_000_000_000
+        // Spread never extends the retry window either: the next attempt
+        // still starts inside the budget `wait` itself fitted into.
+        let backoff = Duration.nanoseconds(min(jittered, remainingNanoseconds))
+        if probeWhileWaiting {
+          // A refused connection left the server's state unknown. While the
+          // backoff runs, the shared monitor probes `/health`; positive
+          // evidence shortens the pause, negative evidence never extends or
+          // gates it, and the retried request remains the ultimate check.
+          try await health.waitForRecovery(for: backoff) {
+            await self.probeServersOnce()
+          }
+        } else {
+          // An HTTP 502/503/504 is already fresh evidence from the server
+          // path, and a timeout may mean saturation rather than absence.
+          // Health can answer while the route's memory budget is still full,
+          // and Retry-After is explicit backpressure, so none of these waits
+          // may be short-circuited by a probe.
+          try await Task.sleep(for: backoff)
+        }
+      }
       pause = min(pause * 2, .seconds(30))
     }
   }
@@ -470,6 +561,7 @@ public actor ClientApi {
     for offset in 0..<roots.count {
       let index = (start + offset) % roots.count
       var request = try makeRequest(roots[index])
+      request.timeoutInterval = ordinaryRequestTimeout
       request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
       // The server refuses clients older than it serves, saying to update.
       request.setValue(String(CairnClientRelease.current), forHTTPHeaderField: CairnClientRelease.header)
@@ -478,18 +570,37 @@ public actor ClientApi {
       request.setValue(PackEncoding.lzfse.rawValue, forHTTPHeaderField: PackEncoding.acceptHeader)
       do {
         let reply = try await transport.data(for: request)
-        if reply.1.statusCode == 503, offset + 1 < roots.count,
-          idempotent || Self.loadShedRetryAfter(reply.1) != nil
+        if Self.loadShedRetryAfter(reply.1) != nil {
+          // The load shedder is part of the server application and answers
+          // before routing. Busy is not offline.
+          await health.noteRequestAnswered()
+        } else if [502, 503, 504].contains(reply.1.statusCode) {
+          await health.noteRequestUnreachable()
+        } else {
+          // Any other HTTP answer proves that the server application was
+          // reached, even when it refuses this particular request.
+          await health.noteRequestAnswered()
+        }
+        if offset + 1 < roots.count,
+          (idempotent && [502, 503, 504].contains(reply.1.statusCode))
+            || Self.loadShedRetryAfter(reply.1) != nil
         {
           lastError = ClientError("\(roots[index]) is unavailable")
           continue
         }
         current = index
         return reply
-      } catch let error as URLError
-      where error.code.retriesOnNextServer
-        && (idempotent || error.code.provesTheRequestNeverArrived)
-      {
+      } catch let error as URLError {
+        // Cancellation and client-side URL mistakes are not evidence about
+        // the server; network reachability failures are.
+        if error.code.retriesOnNextServer {
+          await health.noteRequestUnreachable()
+        }
+        guard error.code.retriesOnNextServer
+          && (idempotent || error.code.provesTheRequestNeverArrived)
+        else {
+          throw error
+        }
         lastError = error
         continue
       }
@@ -497,6 +608,37 @@ public actor ClientApi {
       // fails the request, Rust `Err(e) => return Err(e.into())`.
     }
     throw lastError ?? ClientError("no server answered")
+  }
+
+  /// One round of lightweight health probes, trying the server that answered
+  /// last first. The probe uses the transport directly rather than `send`:
+  /// recovery detection must never recursively enter the retry machinery it
+  /// is feeding. Any server whose health route answers `ok` makes the group
+  /// reachable; a request that needs a route that is still down will discover
+  /// that authoritative fact when it is retried.
+  private func probeServersOnce() async -> Bool {
+    followConfig()
+    guard !roots.isEmpty else { return false }
+    let start = current
+    for offset in 0..<roots.count {
+      let index = (start + offset) % roots.count
+      do {
+        var request = URLRequest(url: try endpoint(roots[index], "/health"))
+        request.httpMethod = "GET"
+        request.timeoutInterval = transientRetry.probeTimeoutInterval
+        request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
+        request.setValue(String(CairnClientRelease.current), forHTTPHeaderField: CairnClientRelease.header)
+        let (body, response) = try await transport.data(for: request)
+        guard response.statusCode == 200 else { continue }
+        let answer = try? JSONDecoder().decode(JSONValue.self, from: body)
+        if answer?["ok"]?.boolean == true {
+          return true
+        }
+      } catch {
+        continue
+      }
+    }
+    return false
   }
 
   /// Non-2xx becomes a `ClientError` carrying the server's
@@ -592,6 +734,12 @@ public actor ClientApi {
   public func get(_ path: String) async throws -> JSONValue {
     let reply = try await send(idempotent: true) { root in try self.get(root, "/vcs\(path)") }
     return try Self.decodeJSON(of: Self.check(reply))
+  }
+
+  /// Rust `Api::post` as the workspace protocol asks it: exactly two
+  /// arguments, with the idempotent form below carrying the retry flag.
+  public func post(_ path: String, body: JSONValue) async throws -> JSONValue {
+    try await post(path, body: body, idempotent: false)
   }
 
   /// Rust `Api::post`. `idempotent` marks a POST that is a read in
@@ -856,6 +1004,15 @@ extension URLError.Code {
     default:
       return false
     }
+  }
+
+  /// A healthy probe is meaningful recovery evidence for a refused
+  /// connection: the server was absent and is now back. It is not meaningful
+  /// for a timeout or dropped connection, which a busy server also produces:
+  /// health can answer quickly while the route that failed is still
+  /// saturated, so those failures keep their full exponential backoff.
+  fileprivate var healthProbeCanShortenBackoff: Bool {
+    self == .cannotConnectToHost
   }
 
   /// The connection was refused: not a byte of the request reached the

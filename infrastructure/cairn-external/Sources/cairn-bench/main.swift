@@ -130,6 +130,41 @@ actor BenchApi: WorkspaceApi {
   func main(repo: String) async throws -> UInt64 { newest }
 }
 
+/// An in-memory transport that is down for every first concurrent read and
+/// answers health only once all of those first failures are in. It makes the
+/// transport-recovery benchmark measure the recovery of a whole fleet of
+/// waiters rather than whichever read happened to start first.
+actor RecoveryBenchTransport: ClientTransport {
+  let waiters: Int
+  private var serving = false
+  private var failedAPIRequests = 0
+  private(set) var healthRequests = 0
+
+  init(waiters: Int) {
+    self.waiters = waiters
+  }
+
+  func data(for request: URLRequest) async throws -> (Data, HTTPURLResponse) {
+    let url = request.url ?? URL(filePath: "/")
+    guard let response = HTTPURLResponse(
+      url: url, statusCode: 200, httpVersion: nil, headerFields: nil)
+    else { throw ClientError("could not build a benchmark response") }
+    if url.path.hasSuffix("/api/health") {
+      healthRequests += 1
+      while failedAPIRequests < waiters {
+        try? await Task.sleep(for: .milliseconds(1))
+      }
+      serving = true
+      return (Data(#"{"ok":true}"#.utf8), response)
+    }
+    guard serving else {
+      failedAPIRequests += 1
+      throw URLError(.cannotConnectToHost)
+    }
+    return (Data("{}".utf8), response)
+  }
+}
+
 /// A transport that must never be used by a credential-maintenance pass whose
 /// token is comfortably inside its lifetime: any request is a benchmark bug.
 private actor CredentialBenchTransport: ClientTransport {
@@ -224,6 +259,8 @@ func usage() -> Never {
     output-remove         iterative removal of a generated-output tree
     inode-renames         2,000 build-output renames with --files paths already
                           numbered (the file system's path ↔ inode map)
+    transport-recovery    --files concurrent reads recovering together;
+                          `changes` is the number of shared health probes
     credential-maintenance  --files daemon maintenance checks against an unchanged,
                           unexpired credential (one config stat each, no request)
 
@@ -618,6 +655,28 @@ do {
     print(
       "{\"label\":\"\(jsonEscape(options.label))\",\"case\":\"fetch-prefetch-pack-requests\",\"files\":\(options.files),\"packRequestsServed\":\(packs / options.repeats)}"
     )
+  }
+  if options.cases.contains("transport-recovery") {
+    for repeatIndex in 0..<options.repeats {
+      let transport = RecoveryBenchTransport(waiters: options.files)
+      let api = try ClientApi(
+        config: ClientConfig(server: "http://bench", token: "bench"), transport: transport)
+      _ = try await measure(
+        label: options.label, caseName: "transport-recovery", files: options.files,
+        fileBytes: options.fileBytes, repeatIndex: repeatIndex,
+        changes: { probes in probes }
+      ) {
+        try await withThrowingTaskGroup(of: Void.self) { group in
+          for _ in 0..<options.files {
+            group.addTask {
+              _ = try await api.get("/repos")
+            }
+          }
+          for try await _ in group {}
+        }
+        return await transport.healthRequests
+      }
+    }
   }
   if options.cases.contains("output-size") {
     for repeatIndex in 0..<options.repeats {
