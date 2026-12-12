@@ -1192,18 +1192,23 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   /// Section 13.10.3: one step of reclamation under memory pressure, with
   /// the translations of each page taken out of every address space before
   /// its frame is. nil when the composition owns no backing, or the caller
-  /// is not a thread that may sleep; neither is reclamation exhaustion.
+  /// is not a thread that may sleep; neither is reclamation exhaustion. When
+  /// `pressure` is present, the completed serialized step is sampled for a
+  /// free-memory threshold crossing.
   // Invariant: `composition` is the pinned composition the initializer was
-  // promised, under the memory lock.
+  // promised, under the memory lock; a non-nil `pressure` is pinned for the
+  // kernel lifetime by the composition.
   @_semantics("tarwin.context.sleepable")
   public func reclaimStep<T: KernelAddressTranslations>(
     device: SwapDeviceClass, coldThreshold: UInt8, translations: T,
     director: UnsafePointer<VirtFaultDirector>? = nil,
-    invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
+    invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool,
+    pressure: UnsafePointer<KernelMemoryPressure<MemoryLock>>? = nil
   ) -> ReclaimMechanism? {
     unsafe reclaimStep(
       device: device, compressionColdThreshold: coldThreshold, swapColdThreshold: coldThreshold,
-      translations: translations, director: director, invalidateDevice: invalidateDevice)
+      translations: translations, director: director, invalidateDevice: invalidateDevice,
+      pressure: pressure)
   }
 
   /// The translating composition's step with the exact age boundaries of
@@ -1219,7 +1224,8 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
     device: SwapDeviceClass, compressionColdThreshold: UInt8, swapColdThreshold: UInt8,
     translations: T,
     director: UnsafePointer<VirtFaultDirector>? = nil,
-    invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
+    invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool,
+    pressure: UnsafePointer<KernelMemoryPressure<MemoryLock>>? = nil
   ) -> ReclaimMechanism? {
     let step: ReclaimMechanism?? = serialized {
       unsafe composition.pointee.reclaimStep(
@@ -1231,6 +1237,13 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
           .all, of: object, pageRange: pages, translations: translations,
           director: director, invalidateDevice: invalidateDevice)
       }
+    }
+    // Purge, compression and clean-file eviction are upward free-memory
+    // edges; swap and restoration work inside the same serialized attempt
+    // can allocate as well. Sampling here keeps manual reclamation on the
+    // same threshold baseline as the pressure thread's own pass.
+    if step != nil, let pressure {
+      _ = unsafe pressure.pointee.sampleFreeMemory()  // Invariant: `pressure` is the composition's pinned pressure object, alive for the kernel lifetime; the sample itself serializes with memory ownership.
     }
     return step ?? nil
   }
@@ -1249,14 +1262,19 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   /// unchanged; translations already revoked are restored only by later
   /// faults. `.moved` means the source slot has been permanently withdrawn in
   /// the object frame pool, so the platform health monitor may retire the
-  /// physical page without racing reuse.
+  /// physical page without racing reuse. When `pressure` is present, the
+  /// completed serialized evacuation attempt is sampled for a free-memory
+  /// threshold crossing because retirement permanently removes ordinary
+  /// inventory.
   // Invariant: `composition` is the pinned composition the initializer was
-  // promised, under the memory lock.
+  // promised, under the memory lock; a non-nil `pressure` is pinned for the
+  // kernel lifetime by the composition.
   @_semantics("tarwin.context.sleepable")
   public func evacuateResidentFrameForRetirement<T: KernelAddressTranslations>(
     _ frame: Int, translations: T,
     director: UnsafePointer<VirtFaultDirector>? = nil,
-    invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
+    invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool,
+    pressure: UnsafePointer<KernelMemoryPressure<MemoryLock>>? = nil
   ) -> ResidentFrameEvacuation? {
     let result: ResidentFrameEvacuation?? = serialized {
       unsafe composition.pointee.objects.evacuateResidentFrameForRetirement(frame) {
@@ -1265,6 +1283,13 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
           .all, of: object, pageRange: pages, translations: translations,
           director: director, invalidateDevice: invalidateDevice)
       }
+    }
+    // A successful health evacuation retires the source frame from the
+    // ordinary inventory even though its bytes moved to another frame. That
+    // permanent loss is a downward free-memory edge and belongs to the same
+    // threshold observation discipline as allocation.
+    if result != nil, let pressure {
+      _ = unsafe pressure.pointee.sampleFreeMemory()  // Invariant: as for `reclaimStep`.
     }
     return result ?? nil
   }
@@ -1409,14 +1434,19 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   /// retire the same reverse-index consumers in the memory-owner operation.
   /// False when the pin is refused, the tables refuse, or the caller is not
   /// a thread that may sleep; nothing is pinned then. The work is the pages
-  /// pinned and the address spaces that map the ones copied.
+  /// pinned and the address spaces that map the ones copied. When `pressure`
+  /// is present, the completed serialized pin attempt is sampled for a
+  /// free-memory threshold crossing because restoration for pinning is
+  /// backing allocation even when a later refusal retains no pin.
   // Invariant: `composition` is the pinned composition the initializer was
-  // promised, under the memory lock.
+  // promised, under the memory lock; a non-nil `pressure` is pinned for the
+  // kernel lifetime by the composition.
   @_semantics("tarwin.context.sleepable")
   public func pinObject<T: KernelAddressTranslations>(
     _ object: MemoryObjectHandle, pageRange: Range<Int>, translations: T,
     director: UnsafePointer<VirtFaultDirector>? = nil,
-    invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
+    invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool,
+    pressure: UnsafePointer<KernelMemoryPressure<MemoryLock>>? = nil
   ) -> Bool {
     let pinned: Bool? = serialized {
       var page = pageRange.lowerBound
@@ -1431,6 +1461,9 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
         page += 1
       }
       return unsafe composition.pointee.pinObject(object, pageRange: pageRange)
+    }
+    if pinned != nil, let pressure {
+      _ = unsafe pressure.pointee.sampleFreeMemory()  // Invariant: `pressure` is the composition's pinned pressure object, alive for the kernel lifetime; the sample itself serializes with memory ownership.
     }
     return pinned ?? false
   }
@@ -1457,17 +1490,22 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
   /// frame. The last case rolls the whole pin back before answering rather
   /// than letting a device program partial ownership. The caller still
   /// releases a successful pin through `unpinObject` exactly once after its
-  /// device translations and writes are drained.
+  /// device translations and writes are drained. When `pressure` is present,
+  /// the completed serialized pin attempt is sampled for a free-memory
+  /// threshold crossing because restoration for pinning is backing allocation
+  /// even when a later refusal publishes no frame.
   // Invariant: `composition` is the pinned composition the initializer was
   // promised, under the memory lock. `output` is caller-pinned storage valid
-  // for its whole count and not aliased with the object bytes being pinned.
+  // for its whole count and not aliased with the object bytes being pinned; a
+  // non-nil `pressure` is pinned for the kernel lifetime by the composition.
   @_semantics("tarwin.context.sleepable")
   public func pinObject<T: KernelAddressTranslations>(
     _ object: MemoryObjectHandle, pageRange: Range<Int>,
     into output: UnsafeMutableBufferPointer<TranslationFrame>,
     translations: T,
     director: UnsafePointer<VirtFaultDirector>? = nil,
-    invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
+    invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool,
+    pressure: UnsafePointer<KernelMemoryPressure<MemoryLock>>? = nil
   ) -> Bool {
     guard pageRange.lowerBound >= 0, pageRange.lowerBound < pageRange.upperBound,
       output.count == pageRange.upperBound - pageRange.lowerBound
@@ -1509,6 +1547,9 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
         page += 1
       }
       return true
+    }
+    if pinned != nil, let pressure {
+      _ = unsafe pressure.pointee.sampleFreeMemory()  // Invariant: as for the pinning operation above.
     }
     return pinned ?? false
   }
@@ -1923,10 +1964,14 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
       unsafe space.pointee.pending.load(ordering: .acquiring) != 0
         || space.pointee.pendingSpaces.load(ordering: .acquiring) != 0
     else { return }
-    _ = unsafe space.pointee.serialized {
+    let settled: Void? = unsafe space.pointee.serialized {
       unsafe space.pointee.settleAddressSpaces(at: space, machine: machine, director: nil)
       unsafe space.pointee.settleObjects()
     }
+    // Retiring a dead address space can return its whole backing inventory.
+    // The machine's pressure object observes that upward edge here as well
+    // as through a Memory call that happened to settle a process.
+    if settled != nil { sampleFreeMemoryPressure(machine) }
   }
 
   /// `settle` for a kernel whose faults run through the section 13.5 virt
@@ -1949,10 +1994,14 @@ public struct KernelMemorySpace<Lock: KernelSleepLockBackend>: ~Copyable, @unche
       unsafe space.pointee.pending.load(ordering: .acquiring) != 0
         || space.pointee.pendingSpaces.load(ordering: .acquiring) != 0
     else { return }
-    _ = unsafe space.pointee.serialized {
+    let settled: Void? = unsafe space.pointee.serialized {
       unsafe space.pointee.settleAddressSpaces(at: space, machine: machine, director: director)
       unsafe space.pointee.settleObjects()
     }
+    // Directed teardown frees the same backing inventory as the undirected
+    // settle path; cancellation and reverse-index retirement do not change
+    // that free-memory threshold edge.
+    if settled != nil { sampleFreeMemoryPressure(machine) }
   }
 
   // Invariant: `composition` is the pinned composition the initializer was

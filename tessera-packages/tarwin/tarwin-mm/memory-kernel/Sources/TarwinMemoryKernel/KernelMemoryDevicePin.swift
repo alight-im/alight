@@ -73,17 +73,22 @@ extension KernelMemorySpace {
   /// means the complete frame proof failed after pinning and the pin was
   /// rolled back in the same serialization. The caller releases `.pinned`
   /// ownership through `unpinObject` exactly once, only after the device's
-  /// translations and writes are drained.
+  /// translations and writes are drained. When `pressure` is present, the
+  /// completed serialized admission attempt is sampled for a free-memory
+  /// threshold crossing because restoration for pinning is backing allocation
+  /// even when a later refusal publishes no frame.
   // Invariant: `composition` is the pinned composition the initializer was
   // promised, under the memory lock. `output` is caller-pinned storage valid
-  // for its whole count and not aliased with the object bytes being pinned.
+  // for its whole count and not aliased with the object bytes being pinned; a
+  // non-nil `pressure` is pinned for the kernel lifetime by the composition.
   @_semantics("tarwin.context.sleepable")
   public func pinObjectForDevice<T: KernelAddressTranslations>(
     _ object: MemoryObjectHandle, pageRange: Range<Int>,
     into output: UnsafeMutableBufferPointer<TranslationFrame>,
     translations: T,
     director: UnsafePointer<VirtFaultDirector>? = nil,
-    invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool
+    invalidateDevice: (UInt64, UInt32, UInt64, UInt64) -> Bool,
+    pressure: UnsafePointer<KernelMemoryPressure<MemoryLock>>? = nil
   ) -> KernelMemoryDevicePinResult {
     guard pageRange.lowerBound >= 0, pageRange.lowerBound < pageRange.upperBound,
       output.count == pageRange.upperBound - pageRange.lowerBound
@@ -137,6 +142,13 @@ extension KernelMemorySpace {
         page += 1
       }
       return .pinned
+    }
+    // Restoration for pinning allocates ordinary backing even when a later
+    // pin or frame proof refuses. Sampling every completed serialized attempt
+    // keeps device-DMA admission on the same free-memory threshold baseline
+    // as caller writes, faults and composition lifecycle operations.
+    if admitted != nil, let pressure {
+      _ = unsafe pressure.pointee.sampleFreeMemory()  // Invariant: `pressure` is the composition's pinned pressure object, alive for the kernel lifetime; the sample itself serializes with memory ownership.
     }
     return admitted ?? .unsleepable
   }

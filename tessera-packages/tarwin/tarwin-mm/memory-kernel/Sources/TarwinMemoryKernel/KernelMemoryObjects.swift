@@ -41,6 +41,11 @@ extension KernelMemorySpace {
   /// copy-on-write or sealing could later change write authority without the
   /// translation withdrawal the memory space proves.
   ///
+  /// When `pressure` is present, the completed serialized creation attempt
+  /// is sampled for a free-memory threshold crossing before this function
+  /// returns. Contiguous creation and discardable rollback are backing edges;
+  /// passing nil leaves the observation to an explicit pressure sample.
+  ///
   /// The outer nil is a caller that may not sleep. The inner nil is every
   /// creation refusal of the object space — an unsupported kind or physical
   /// parameter shape, a discardable kind the object space cannot admit,
@@ -48,15 +53,17 @@ extension KernelMemorySpace {
   /// created.
   // Invariant: `space` is the pinned memory space, the caller's promise, as
   // for `settle`; the returned object is the caller's until it is mapped or
-  // destroyed through this same memory space.
+  // destroyed through this same memory space; a non-nil `pressure` is pinned
+  // for the kernel lifetime by the composition.
   @_semantics("tarwin.context.sleepable")
   public static func createObject(
     _ space: UnsafePointer<KernelMemorySpace<Lock>>,
     kind: MemoryObjectKind, pages: Int,
     physicalBase: UInt64? = nil, physicalUse: PhysicalMemoryUse? = nil,
-    discardable: Bool = false
+    discardable: Bool = false,
+    pressure: UnsafePointer<KernelMemoryPressure<Lock>>? = nil
   ) -> MemoryObjectHandle?? {
-    return unsafe space.pointee.serialized {
+    let created: MemoryObjectHandle?? = unsafe space.pointee.serialized {
       switch kind {
       case .anonymous, .code:
         guard physicalBase == nil, physicalUse == nil else { return nil }
@@ -91,6 +98,14 @@ extension KernelMemorySpace {
       }
       return object
     }
+    // Contiguous creation reserves ordinary backing immediately and a
+    // discardable rollback can release it. Anonymous creation usually leaves
+    // its pages demand-zero, but sampling the completed serialized attempt is
+    // still the one edge discipline every mutation path shares.
+    if created != nil, let pressure {
+      _ = unsafe pressure.pointee.sampleFreeMemory()  // Invariant: `pressure` is the composition's pinned pressure object, alive for the kernel lifetime; the sample itself serializes with memory ownership.
+    }
+    return created
   }
 
   /// The composition's memory-object page quantum (decision MM-255), for
@@ -124,22 +139,35 @@ extension KernelMemorySpace {
   /// copies nothing, though backing restoration before it may already have
   /// changed residency exactly as fault restoration can.
   ///
+  /// When `pressure` is present, the completed serialized read attempt is
+  /// sampled for a free-memory threshold crossing before this function
+  /// returns, because restoration is backing allocation even when a later
+  /// refusal copies nothing.
+  ///
   /// The result is nil when the caller is not a thread that may sleep and
   /// false when the range is outside the object or backing restoration
   /// refuses. True means exactly the output bytes were written.
   // Invariant: `space` is the pinned memory space, the caller's promise, as
   // for `settle`; `output` is the caller's storage, valid for its count for
-  // the duration of the call.
+  // the duration of the call; a non-nil `pressure` is pinned for the kernel
+  // lifetime by the composition.
   @_semantics("tarwin.context.sleepable")
   public static func readObject(
     _ space: UnsafePointer<KernelMemorySpace<Lock>>,
-    object: MemoryObjectHandle, offset: Int, into output: UnsafeMutableRawBufferPointer
+    object: MemoryObjectHandle, offset: Int, into output: UnsafeMutableRawBufferPointer,
+    pressure: UnsafePointer<KernelMemoryPressure<Lock>>? = nil
   ) -> Bool? {
-    return unsafe space.pointee.serialized {
+    let read: Bool? = unsafe space.pointee.serialized {
       // Invariant: as for the function; the read is of the composition's
       // own live state under the memory lock.
       unsafe space.pointee.memory.readObject(object, offset: offset, into: output)
     }
+    // Restoration allocates ordinary backing even when a later byte-range
+    // refusal makes the read itself false.
+    if read != nil, let pressure {
+      _ = unsafe pressure.pointee.sampleFreeMemory()  // Invariant: as for `createObject`.
+    }
+    return read
   }
 
   /// Make the full-object copy-on-write snapshot of the composition-owned
@@ -337,6 +365,11 @@ extension KernelMemorySpace {
   /// object has no such caller, so the memory owner may resize it when the
   /// mapping and backing proofs above pass.
   ///
+  /// When `pressure` is present, the completed serialized resize attempt is
+  /// sampled for a free-memory threshold crossing before this function
+  /// returns, because truncation releases backing and reshaping can restore
+  /// backing even when the operation later refuses.
+  ///
   /// The result is nil when the caller is not a thread that may sleep and
   /// false for a stale object, malformed size, caller-visible object,
   /// blocked truncation or backing-provider refusal. False changes no
@@ -344,12 +377,14 @@ extension KernelMemorySpace {
   /// the requested page count.
   // Invariant: `space` is the pinned memory space, the caller's promise, as
   // for `settle`; the caller owns the object under the composition-owned
-  // lifecycle contract.
+  // lifecycle contract; a non-nil `pressure` is pinned for the kernel lifetime
+  // by the composition.
   @_semantics("tarwin.context.sleepable")
   public static func resizeObject(
-    _ space: UnsafePointer<KernelMemorySpace<Lock>>, object: MemoryObjectHandle, size: UInt64
+    _ space: UnsafePointer<KernelMemorySpace<Lock>>, object: MemoryObjectHandle, size: UInt64,
+    pressure: UnsafePointer<KernelMemoryPressure<Lock>>? = nil
   ) -> Bool? {
-    return unsafe space.pointee.serialized {
+    let resized: Bool? = unsafe space.pointee.serialized {
       guard let info = unsafe space.pointee.memory.objects.info(object) else { return false }  // Invariant: as for `cloneObject`.
       let pageSize = UInt64(unsafe space.pointee.memory.objects.pageSize)  // Invariant: as for `cloneObject`.
       guard size % pageSize == 0, size / pageSize <= UInt64(Int.max) else { return false }
@@ -376,6 +411,12 @@ extension KernelMemorySpace {
       // and pager providers.
       return unsafe space.pointee.memory.resizeObject(object, pages: pages)
     }
+    // Truncation releases backing, and compressed or swapped backing can be
+    // restored while the object space reshapes the object.
+    if resized != nil, let pressure {
+      _ = unsafe pressure.pointee.sampleFreeMemory()  // Invariant: as for `createObject`.
+    }
+    return resized
   }
 
   /// Take the composition-owned purgeable object `object` out of the
@@ -511,16 +552,23 @@ extension KernelMemorySpace {
   /// nothing and may be retried after the owner of the blocking reference
   /// releases it.
   ///
+  /// When `pressure` is present, the completed serialized destruction
+  /// attempt is sampled for a free-memory threshold crossing before this
+  /// function returns, because destruction is one of the composition-owned
+  /// lifecycle's largest upward free-memory edges.
+  ///
   /// The result is nil when the caller is not a thread that may sleep and
   /// false for a stale object, nonexclusive ownership or a backing-owned
   /// refusal. True means the object handle names nothing afterwards.
   // Invariant: `space` is the pinned memory space, the caller's promise, as
-  // for `settle`.
+  // for `settle`; a non-nil `pressure` is pinned for the kernel lifetime by
+  // the composition.
   @_semantics("tarwin.context.sleepable")
   public static func destroyObject(
-    _ space: UnsafePointer<KernelMemorySpace<Lock>>, object: MemoryObjectHandle
+    _ space: UnsafePointer<KernelMemorySpace<Lock>>, object: MemoryObjectHandle,
+    pressure: UnsafePointer<KernelMemoryPressure<Lock>>? = nil
   ) -> Bool? {
-    return unsafe space.pointee.serialized {
+    let destroyed: Bool? = unsafe space.pointee.serialized {
       guard let info = unsafe space.pointee.memory.objects.info(object) else { return false }  // Invariant: as for `cloneObject`.
       let pageSize = UInt64(unsafe space.pointee.memory.objects.pageSize)  // Invariant: as for `cloneObject`.
       let (bytes, overflow) = UInt64(info.pages).multipliedReportingOverflow(by: pageSize)
@@ -540,5 +588,12 @@ extension KernelMemorySpace {
       // composition's own live state under the memory lock.
       return unsafe space.pointee.memory.destroyObject(object)
     }
+    // Destruction is one of the largest upward free-memory edges in the
+    // composition-owned lifecycle: it can release resident, compressed,
+    // swapped and contiguous reservation ownership in one serialized attempt.
+    if destroyed != nil, let pressure {
+      _ = unsafe pressure.pointee.sampleFreeMemory()  // Invariant: as for `createObject`.
+    }
+    return destroyed
   }
 }

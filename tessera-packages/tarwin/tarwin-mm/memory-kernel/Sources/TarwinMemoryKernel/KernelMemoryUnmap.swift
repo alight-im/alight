@@ -150,12 +150,17 @@ extension KernelMemorySpace {
     _ space: UnsafePointer<KernelMemorySpace<M.MemoryLock>>,
     base: UInt64, size: UInt64, in map: UInt64, machine: M
   ) -> Bool? {
-    return unsafe space.pointee.serialized {
+    let unmapped: Bool? = unsafe space.pointee.serialized {
       guard let slot = unsafe space.pointee.slot(ofAddressSpace: map) else { return false }
       let unmap = unsafe MemorySyncCalls(  // Invariant: `space` is the pinned memory space, alive for the kernel lifetime as for the function.
         LiveSpaceCallContext(space: space, slot: slot, machine: machine))
       return unmap.unmapEverything(base: base, length: size)
     }
+    // Releasing the range can drop the last ownership of private backing.
+    // That upward free-memory edge belongs to the same serialized threshold
+    // baseline as allocation through a fault or Memory call.
+    if unmapped != nil { sampleFreeMemoryPressure(machine) }
+    return unmapped
   }
 
   /// Change the protection of exactly `[base, base + size)` of the live

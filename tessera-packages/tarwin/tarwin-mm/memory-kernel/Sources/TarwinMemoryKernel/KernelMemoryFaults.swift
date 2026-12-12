@@ -29,6 +29,12 @@ extension KernelMemorySpace {
       let result = pageFault(
         fault, in: map, translations: translations, fileReadAhead: fileReadAhead,
         preferredNode: preferredNode, invalidateDevice: invalidateDevice)
+      // Every fault attempt is a serialized memory-mutation edge: backing
+      // allocation, restoration, copy-on-write separation and table-backed
+      // publication may all have crossed a pressure boundary even when the
+      // attempt succeeded. The observation itself is serialized with memory
+      // ownership, so success cannot outrun the section 13.10 kick.
+      _ = unsafe pressure.pointee.sampleFreeMemory()  // Invariant: pressure is the composition-pinned pressure object, alive for the kernel lifetime; observation takes the memory lock after the attempt has released it.
       guard result == .waitForMemory else { return result }
       let ticket = waiting.requestReclamation(since: mark)
       switch waiting.waitForReclamation(ticket) {
@@ -63,6 +69,7 @@ extension KernelMemorySpace {
         request, translations: translations, fileReadAhead: fileReadAhead,
         invalidateDevice: invalidateDevice)
       else { return nil }
+      _ = unsafe pressure.pointee.sampleFreeMemory()  // Invariant: pressure is composition-pinned for the kernel lifetime; the serialized backing attempt has completed before the sample.
       guard attempt.waitForMemory else { return attempt.resolution }
       let ticket = waiting.requestReclamation(since: mark)
       switch waiting.waitForReclamation(ticket) {
@@ -108,6 +115,7 @@ extension KernelMemorySpace {
         fault, in: map, translations: translations, director: director,
         fileReadAhead: fileReadAhead, preferredNode: preferredNode,
         invalidateDevice: invalidateDevice)
+      _ = unsafe pressure.pointee.sampleFreeMemory()  // Invariant: pressure is composition-pinned for the kernel lifetime; the directed attempt's transaction is complete before the sample.
       guard result == .waitForMemory else { return result }
       let ticket = waiting.requestReclamation(since: mark)
       switch waiting.waitForReclamation(ticket) {
@@ -155,6 +163,7 @@ extension KernelMemorySpace {
         publishDevice: publishDevice, fileReadAhead: fileReadAhead,
         invalidateDevice: invalidateDevice)
       else { return nil }
+      _ = unsafe pressure.pointee.sampleFreeMemory()  // Invariant: pressure is composition-pinned for the kernel lifetime; no device publication is outstanding when this sample runs.
       guard attempt.waitForMemory else { return attempt.resolution }
       let ticket = waiting.requestReclamation(since: mark)
       switch waiting.waitForReclamation(ticket) {

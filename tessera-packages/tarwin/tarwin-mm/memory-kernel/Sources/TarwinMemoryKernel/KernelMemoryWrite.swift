@@ -50,7 +50,7 @@ extension KernelMemorySpace {
     _ space: UnsafePointer<KernelMemorySpace<M.MemoryLock>>,
     object: MemoryObjectHandle, offset: Int, from input: UnsafeRawBufferPointer, machine: M
   ) -> Bool? {
-    return unsafe space.pointee.serialized {
+    let written: Bool? = unsafe space.pointee.serialized {
       let size = unsafe space.pointee.memory.objects.pageSize
       let inputCount = input.count
       if offset >= 0, inputCount != 0, inputCount <= Int.max - offset {
@@ -84,5 +84,10 @@ extension KernelMemorySpace {
       // own live state under the memory lock.
       return unsafe space.pointee.memory.writeObject(object, offset: offset, from: input)
     }
+    // Restoration or copy-on-write separation inside the composition write
+    // is backing allocation even when the write itself later refuses. Sample
+    // every completed serialized attempt, not only success.
+    if written != nil { sampleFreeMemoryPressure(machine) }
+    return written
   }
 }

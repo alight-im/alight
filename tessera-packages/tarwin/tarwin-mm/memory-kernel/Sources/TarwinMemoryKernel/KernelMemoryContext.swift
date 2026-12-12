@@ -389,12 +389,25 @@ public struct KernelMemoryCalls<M: MemoryCallMachine>: CallProvider {
       // materialization — is first touch by this caller. Keep the hint
       // scoped to the serialized call so backing helpers need no placement
       // parameter in their own public contracts.
-      return context.memory.objects.withAllocationNode(allocationNode) {
+      let answer = context.memory.objects.withAllocationNode(allocationNode) {
         var provider = MemorySyncCalls(context)
         return unsafe provider.invoke(number: number, words: words)
       }
+      // The call's serialized edge is also the memory owner's exact threshold
+      // edge. Sampling before this serialization is released means a mutation
+      // cannot cross a pressure boundary and then be hidden behind another
+      // thread's sample; `sampleFreeMemory` re-enters the lock rather than
+      // sleeping because this thread already owns it. Compositions without a
+      // pressure object keep the historical manual `kick` contract.
+      if let pressure = machine.memoryPressureForFreeMemoryObservation {
+        _ = unsafe pressure.pointee.sampleFreeMemory()  // Invariant: pressure is the machine's pinned pressure object, alive for the kernel lifetime; this thread already holds the memory lock whose serialized state the observation samples.
+      }
+      return answer
     }
-    // A call that dropped the last reference to an object queued it.
+    // A call that dropped the last reference to an object queued it. Settle
+    // that teardown before publishing the call's footprint consequences; the
+    // settle path itself samples this second memory-mutation edge through
+    // the machine's pressure object.
     unsafe KernelMemorySpace.settle(space, machine: machine)
     unsafe space.pointee.takeFootprintChanges { slot, map, bytes in
       machine.memoryFootprintChanged(slot: slot, addressSpace: map, bytes: bytes)

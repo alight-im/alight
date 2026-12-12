@@ -150,7 +150,8 @@ public enum FrameworkAliases {
     // Application services used by SwiftUI apps outside the curated UIKit
     // umbrella itself.
     FrameworkAlias("ActivityKit", unavailableOn: [
-      .tvOS, .tvOSSimulator, .watchOS, .watchOSSimulator, .visionOS, .visionOSSimulator,
+      .macOS, .macCatalyst, .tvOS, .tvOSSimulator, .watchOS, .watchOSSimulator,
+      .visionOS, .visionOSSimulator,
     ]),
     FrameworkAlias("AppIntents"),
     FrameworkAlias("Charts"),

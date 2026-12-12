@@ -2,6 +2,7 @@ import Foundation
 import KCore
 import TarwinCallKernel
 import TarwinMM
+import TarwinMMCalls
 import TarwinMMReclaim
 import TarwinMMVirt
 import XCTest
@@ -67,6 +68,7 @@ final class Pressure: @unchecked Sendable {
           swapColdThreshold: swapColdness, backend: HostLock(sleepers: host.sleepers),
           agingWatermarks: agingWatermarks, reclaimOwnership: reclaimOwnership)!)
     }
+    host.pressureForFreeMemoryObservation = pointer
   }
 
   deinit {
@@ -79,6 +81,12 @@ final class Pressure: @unchecked Sendable {
 
   var value: KernelMemoryPressure<HostLock> {
     unsafeAddress { UnsafePointer(pointer) }
+  }
+
+  /// The pinned pressure object in the form production waiting-fault entries
+  /// take it. The fixture object itself owns the allocation's lifetime.
+  var pressurePointer: UnsafePointer<KernelMemoryPressure<HostLock>> {
+    UnsafePointer(pointer)
   }
 
   func step() -> KernelMemoryPressureStep {
@@ -128,6 +136,235 @@ final class PressureTests: XCTestCase {
       XCTAssertEqual(host.fault(client.process, address + UInt64(page) * Host.pageSize), .resume)
     }
     return (object, written)
+  }
+
+  // MARK: Free-memory threshold notices (section 13.10)
+
+  private func writeOneWord(
+    _ client: inout Client, object: UInt64, page: Int,
+    file: StaticString = #filePath, line: UInt = #line
+  ) {
+    XCTAssertEqual(
+      client.write(object, offset: UInt64(page) * Host.pageSize, [UInt64(page + 1)]), 0,
+      file: file, line: line)
+  }
+
+  private func assertObservation(
+    _ observation: KernelFreeMemoryObservation?, freePages expectedPages: Int,
+    critical: Bool = false, warning: Bool = false,
+    criticalRelief: Bool = false, warningRelief: Bool = false,
+    file: StaticString = #filePath, line: UInt = #line
+  ) {
+    guard let observation else { return XCTFail("no free-memory observation", file: file, line: line) }
+    XCTAssertEqual(observation.freeBytes, UInt64(expectedPages) * Host.pageSize, file: file, line: line)
+    XCTAssertEqual(observation.crossedCritical, critical, file: file, line: line)
+    XCTAssertEqual(observation.crossedWarning, warning, file: file, line: line)
+    XCTAssertEqual(observation.crossedCriticalRelief, criticalRelief, file: file, line: line)
+    XCTAssertEqual(observation.crossedWarningRelief, warningRelief, file: file, line: line)
+    XCTAssertEqual(
+      observation.crossedBoundary, critical || warning || criticalRelief || warningRelief,
+      file: file, line: line)
+  }
+
+  func testFreeMemoryObservationReportsExactSerializedPressureBoundaryCrossings() {
+    let host = Host(pagesPerObject: 32)
+    let pressure = Pressure(host, warning: 24, critical: 8, relief: 4)
+    // This test is the observation edge's exact report contract, so the
+    // machine's automatic call integration is detached and the test consumes
+    // every sample explicitly. The automatic edge has its own test below.
+    host.pressureForFreeMemoryObservation = nil
+    var client = Client(host)
+    let object = client.create(pages: 24, options: MemoryCallConstants.optionResizable).first
+
+    // The first sample only installs the serialized baseline when memory is
+    // outside every boundary. The relief boundaries are warning + 4 pages
+    // (28) and critical + 4 pages (12).
+    assertObservation(pressure.value.sampleFreeMemory(), freePages: 32)
+
+    // Allocation is first touch by the synchronous writer. Sampling after
+    // each bounded batch names exactly the boundaries between the serialized
+    // memory states, including boundaries crossed only as hysteresis edges.
+    for page in 0..<6 { writeOneWord(&client, object: object, page: page) }
+    assertObservation(pressure.value.sampleFreeMemory(), freePages: 26, warningRelief: true)
+    for page in 6..<9 { writeOneWord(&client, object: object, page: page) }
+    assertObservation(pressure.value.sampleFreeMemory(), freePages: 23, warning: true)
+    for page in 9..<20 { writeOneWord(&client, object: object, page: page) }
+    assertObservation(pressure.value.sampleFreeMemory(), freePages: 12, criticalRelief: true)
+    for page in 20..<24 { writeOneWord(&client, object: object, page: page) }
+    assertObservation(pressure.value.sampleFreeMemory(), freePages: 8, critical: true)
+
+    // A sample with no intervening serialized memory change is not a new
+    // crossing merely because memory remains below a threshold.
+    assertObservation(pressure.value.sampleFreeMemory(), freePages: 8)
+
+    // Shrinking the object returns backing through the same memory owner.
+    // Upward crossings are reported at each boundary in reverse order.
+    XCTAssertEqual(client.resize(object, pages: 20), 0)
+    assertObservation(pressure.value.sampleFreeMemory(), freePages: 12, critical: true)
+    XCTAssertEqual(client.resize(object, pages: 9), 0)
+    assertObservation(pressure.value.sampleFreeMemory(), freePages: 23, criticalRelief: true)
+    XCTAssertEqual(client.resize(object, pages: 6), 0)
+    assertObservation(pressure.value.sampleFreeMemory(), freePages: 26, warning: true)
+    XCTAssertEqual(client.resize(object, pages: 0), 0)
+    assertObservation(pressure.value.sampleFreeMemory(), freePages: 32, warningRelief: true)
+  }
+
+  func testFreeMemoryObservationConsumesAnAlreadyLowFirstSampleAsADownwardCrossing() {
+    let host = Host(pagesPerObject: 32)
+    var client = Client(host)
+    let object = client.create(pages: 25).first
+    for page in 0..<25 { writeOneWord(&client, object: object, page: page) }
+
+    // Install observation after memory is already critical. Comparing the
+    // empty initial observation with the current reading is a downward
+    // crossing of every boundary above that reading, so a composition that
+    // starts pressure observation late cannot leave existing pressure
+    // unnoticed until memory changes again.
+    let pressure = Pressure(host, warning: 24, critical: 8, relief: 4)
+    assertObservation(
+      pressure.value.sampleFreeMemory(), freePages: 7,
+      critical: true, warning: true, criticalRelief: true, warningRelief: true)
+  }
+
+  func testPressureStepSynchronizesTheObservationBaselineWithCurrentMemory() {
+    let host = Host(pagesPerObject: 32)
+    let pressure = Pressure(host, warning: 24, critical: 8, relief: 0)
+    host.pressureForFreeMemoryObservation = nil
+    var client = Client(host)
+    let object = client.create(pages: 9, options: MemoryCallConstants.optionResizable).first
+
+    assertObservation(pressure.value.sampleFreeMemory(), freePages: 32)
+    for page in 0..<9 { writeOneWord(&client, object: object, page: page) }
+    assertObservation(
+      pressure.value.sampleFreeMemory(), freePages: 23, warning: true, warningRelief: true)
+
+    // Return most of the backing without consuming the upward sample, then
+    // run one pressure step. The step reads and may mutate memory itself; its
+    // closing observation is what makes that current serialized state the
+    // baseline.
+    XCTAssertEqual(client.resize(object, pages: 1), 0)
+    _ = pressure.step()
+
+    // If the pressure step had not synchronized the baseline, allocating back
+    // to the same low-water state would compare 23 with 23 and miss the new
+    // downward crossing after pressure had visibly left the low state.
+    XCTAssertEqual(client.resize(object, pages: 9), 0)
+    for page in 0..<9 { writeOneWord(&client, object: object, page: page) }
+    assertObservation(
+      pressure.value.sampleFreeMemory(), freePages: 23, warning: true, warningRelief: true)
+  }
+
+  func testMemoryCallObservationKicksExactlyWhenBackingAllocationCrossesAPressureBoundary() {
+    let host = Host()
+    // Zero relief makes the entry and relief boundaries coincide, isolating
+    // the exact first crossing of the warning boundary from the conservative
+    // hysteresis-edge notices the observer also reports.
+    let pressure = Pressure(host, warning: 24, critical: 8, relief: 0)
+    var client = Client(host)
+    let object = client.create(pages: 8).first
+    let wakes = host.sleepers.wakes
+
+    // Thirty-two frames less seven allocated pages leaves twenty-five, still
+    // above the twenty-four-page warning boundary. Every one of these calls
+    // is sampled, and none may kick merely because memory was allocated.
+    for page in 0..<7 {
+      writeOneWord(&client, object: object, page: page)
+      XCTAssertEqual(host.sleepers.wakes, wakes)
+    }
+
+    // The eighth page takes free memory from twenty-five to twenty-four, the
+    // inclusive warning entry boundary. The call itself samples before its
+    // memory serialization is released, so the pressure kick is part of the
+    // same memory-mutation edge rather than a later test-only observation.
+    writeOneWord(&client, object: object, page: 7)
+    XCTAssertEqual(host.sleepers.wakes, wakes + 1)
+
+    // A nonmutating call is still sampled but is not another crossing; kicks
+    // are edge-triggered, not level-triggered on every Memory call.
+    XCTAssertEqual(client.read(object, count: 1), [1])
+    XCTAssertEqual(host.sleepers.wakes, wakes + 1)
+    _ = pressure.freePages
+  }
+
+  func testWaitingFaultObservationKicksExactlyWhenBackingAllocationCrossesAPressureBoundary() {
+    let host = Host()
+    let pressure = Pressure(host, warning: 24, critical: 8, relief: 0)
+    var client = Client(host)
+    let object = client.create(pages: 8).first
+    XCTAssertEqual(client.map(object, pages: 8, at: base).status, 0)
+    guard let map = client.process.pointee.initialMap else { return XCTFail("client has no address space") }
+    let wakes = host.sleepers.wakes
+
+    func writeFault(_ page: Int) -> PageFaultDisposition {
+      host.memory.pointee.pageFaultWaitingForMemory(
+        PageFault(
+          address: base + UInt64(page) * Host.pageSize, access: .write,
+          origin: .user, cause: .translation),
+        in: map, translations: host.translations,
+        pressure: pressure.pressurePointer, host: host.machine()
+      ) { device, pasid, base, size in
+        host.machine().invalidateDeviceTranslations(device: device, pasid: pasid, base: base, size: size)
+      }
+    }
+
+    // Fault-backed allocation takes the same observation edge as synchronous
+    // object writes. The first seven pages end above warning; the eighth
+    // lands exactly on the inclusive boundary and produces exactly one kick.
+    for page in 0..<7 {
+      XCTAssertEqual(writeFault(page), .resume)
+      XCTAssertEqual(host.sleepers.wakes, wakes)
+    }
+    XCTAssertEqual(writeFault(7), .resume)
+    XCTAssertEqual(host.sleepers.wakes, wakes + 1)
+    XCTAssertNotNil(host.translation(client.process, base + UInt64(7) * Host.pageSize))
+  }
+
+  func testCompositionWriteObservationKicksExactlyWhenBackingAllocationCrossesAPressureBoundary() {
+    let host = Host()
+    let pressure = Pressure(host, warning: 24, critical: 8, relief: 0)
+    guard
+      let creation = KernelMemorySpace<HostLock>.createObject(
+        UnsafePointer(host.memory), kind: .anonymous, pages: 8),
+      let object = creation
+    else { return XCTFail("composition object creation refused") }
+    let wakes = host.sleepers.wakes
+
+    func writeWord(_ page: Int) {
+      var word = UInt64(page + 1)
+      withUnsafeBytes(of: &word) { input in
+        XCTAssertEqual(
+          KernelMemorySpace<HostLock>.writeObject(
+            UnsafePointer(host.memory), object: object,
+            offset: page * Int(Host.pageSize), from: input, machine: host.machine()),
+          true)
+      }
+    }
+
+    // Loader-style composition writes are the same backing-allocation edge
+    // as caller writes: seven pages remain above warning, the eighth lands on
+    // it and produces exactly one pressure kick.
+    for page in 0..<7 {
+      writeWord(page)
+      XCTAssertEqual(host.sleepers.wakes, wakes)
+    }
+    writeWord(7)
+    XCTAssertEqual(host.sleepers.wakes, wakes + 1)
+
+    // The composition lifecycle edges use the same explicit pressure object.
+    // Truncating seven resident pages crosses the zero-relief warning boundary
+    // upward exactly once; destroying the one remaining resident page does not
+    // cross it again.
+    XCTAssertEqual(
+      KernelMemorySpace<HostLock>.resizeObject(
+        UnsafePointer(host.memory), object: object, size: Host.pageSize,
+        pressure: pressure.pressurePointer),
+      true)
+    XCTAssertEqual(host.sleepers.wakes, wakes + 2)
+    XCTAssertEqual(
+      KernelMemorySpace<HostLock>.destroyObject(
+        UnsafePointer(host.memory), object: object, pressure: pressure.pressurePointer), true)
+    XCTAssertEqual(host.sleepers.wakes, wakes + 2)
+    _ = pressure.freePages
   }
 
   // MARK: The footprint limit (section 13.10 rule 4)

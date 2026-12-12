@@ -82,6 +82,17 @@ public protocol MemoryCallMachine: CallMachine {
   @_semantics("tarwin.context.any")
   func addressSpaceReleased(_ storage: AddressSpaceStorage, slot: Int)
 
+  /// The pinned memory-pressure object whose free-memory observation edge
+  /// belongs to this kernel, or nil in a composition without one. Memory
+  /// calls sample it while the memory lock is still held after their
+  /// serialized operation: allocation, restoration, copy-on-write separation,
+  /// commit, unmapping and object destruction can all cross a pressure
+  /// boundary, and section 13.10 requires the pressure thread to be kicked
+  /// when free memory crosses one. The machine only returns the pinned
+  /// pointer; it neither waits nor inspects memory state here.
+  @_semantics("tarwin.context.any")
+  var memoryPressureForFreeMemoryObservation: UnsafePointer<KernelMemoryPressure<MemoryLock>>? { get }
+
   /// The memory footprint of the address space `addressSpace` names, in
   /// `slot`, is now `bytes`: its resident private memory and its compressed
   /// memory at compressed size (Tarwin section 13.13). The machine adds
@@ -131,8 +142,30 @@ extension MemoryCallMachine {
     false
   }
 
+  /// A composition without a wired pressure thread has no serialized
+  /// threshold-observation edge to sample. Supplying one is a composition
+  /// requirement for a production kernel, never a source of backing behavior.
+  @_semantics("tarwin.context.any")
+  public var memoryPressureForFreeMemoryObservation: UnsafePointer<KernelMemoryPressure<MemoryLock>>? {
+    nil
+  }
+
   /// A machine with no footprint ledger keeps none; the memory space still
   /// answers `footprintBytes(ofAddressSpace:)`.
   @_semantics("tarwin.context.any")
   public func memoryFootprintChanged(slot: Int, addressSpace: UInt64, bytes: UInt64) {}
+}
+
+/// Sample the machine's wired pressure object after one composition-owned
+/// memory mutation edge. This helper keeps the direct loader/mapping paths on
+/// exactly the same serialized threshold baseline as Memory calls without
+/// making every one of those paths repeat the optional-pointer and pinning
+/// proof. It is a no-op in a composition that has no pressure object.
+// Invariant: `machine` is the composition's machine value; the pressure
+// pointer it returns is pinned for the kernel lifetime by the machine
+// protocol contract above.
+@_semantics("tarwin.context.sleepable")
+func sampleFreeMemoryPressure<M: MemoryCallMachine>(_ machine: M) {
+  guard let pressure = machine.memoryPressureForFreeMemoryObservation else { return }
+  _ = unsafe pressure.pointee.sampleFreeMemory()  // Invariant: pressure is the machine's pinned pressure object, alive for the kernel lifetime; the sample itself serializes with memory ownership.
 }

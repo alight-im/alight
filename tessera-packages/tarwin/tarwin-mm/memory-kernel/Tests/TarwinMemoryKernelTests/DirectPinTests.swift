@@ -112,7 +112,8 @@ final class DirectPinTests: XCTestCase {
 
   private func pinForDevice(
     _ host: Host, _ object: MemoryObjectHandle, _ pages: Range<Int>, sentinel: TranslationFrame,
-    outputCount: Int? = nil
+    outputCount: Int? = nil,
+    pressure: UnsafePointer<KernelMemoryPressure<HostLock>>? = nil
   ) -> (admission: KernelMemoryDevicePinResult, frames: [TranslationFrame]) {
     var output = [TranslationFrame](repeating: sentinel, count: outputCount ?? pages.count)
     let admission = output.withUnsafeMutableBufferPointer { buffer in
@@ -121,7 +122,7 @@ final class DirectPinTests: XCTestCase {
         invalidateDevice: { device, pasid, base, size in
           host.machine().invalidateDeviceTranslations(
             device: device, pasid: pasid, base: base, size: size)
-        })
+        }, pressure: pressure)
     }
     return (admission, output)
   }
@@ -346,6 +347,31 @@ final class DirectPinTests: XCTestCase {
     XCTAssertFalse(host.memory.pointee.unpinObject(object, pageRange: 0..<2))
     XCTAssertEqual(destroy(host, object), true)
     XCTAssertEqual(destroy(host, sentinelObject), true)
+  }
+
+  /// Device-DMA admission is a backing-allocation edge too: restoring and
+  /// pinning the range observes the exact free-memory threshold crossing in
+  /// the same way as a fault or loader write, so the pressure thread is not
+  /// left asleep until a later allocation happens to notice the crossing.
+  func testDevicePinObservationKicksWhenBackingAllocationCrossesAPressureBoundary() {
+    let host = Host()
+    let pressure = Pressure(host, warning: 24, critical: 8, relief: 0)
+    guard let object = create(host, pages: 8) else { return XCTFail("object creation refused") }
+    guard let sentinelObject = create(host, pages: 1),
+      write(host, sentinelObject, bytes: [0x92], offset: 0) == true,
+      let sentinel = host.memory.pointee.objectTranslationFrame(sentinelObject, page: 0)
+    else { return XCTFail("sentinel object fixture") }
+    let wakes = host.sleepers.wakes
+
+    let pinned = pinForDevice(
+      host, object, 0..<8, sentinel: sentinel, pressure: pressure.pressurePointer)
+    XCTAssertEqual(pinned.admission, .pinned)
+    XCTAssertEqual(host.sleepers.wakes, wakes + 1)
+
+    XCTAssertTrue(host.memory.pointee.unpinObject(object, pageRange: 0..<8))
+    XCTAssertEqual(destroy(host, object), true)
+    XCTAssertEqual(destroy(host, sentinelObject), true)
+    _ = pressure.freePages
   }
 
   /// Every pre-pin refusal carries its exact admission class, writes no

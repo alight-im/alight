@@ -112,6 +112,14 @@ public struct KernelMemoryPressureState: ~Copyable {
   /// selecting a newer low-utilization shard and never emptying either one.
   var evacuationWorkPending = false
   var evacuationVictim = -1
+  /// The last free-memory byte count sampled through
+  /// `KernelMemoryPressure.sampleFreeMemory`. This word is written only
+  /// while the memory lock serializes the sampling edge; it is not pressure
+  /// thread state in the sense of the turn because the sampling edge itself
+  /// is what compares one serialized memory mutation point with the next.
+  /// `.max` is the empty initial observation: a first sample below a pressure
+  /// boundary is a real downward crossing and wakes the thread.
+  var freeMemoryObserved: UInt64 = .max
   /// Evidence of the measured virt pressure-maintenance pass of the step
   /// currently running, valid only under the pressure thread's turn and only
   /// in compositions that wire `KernelMemoryReclaimOwnership`. The pass runs
@@ -164,6 +172,44 @@ public struct KernelMemoryEvacuationReport: Equatable, Sendable {
     bytesMoved = report.bytesMoved
     exhaustedVictim = report.exhaustedVictim
     targetExhausted = report.targetExhausted
+  }
+}
+
+/// Exact evidence of one serialized free-memory sample taken for pressure
+/// notification. The pressure service's two entry thresholds and its two
+/// relief boundaries are reported independently because their ordering is a
+/// machine-policy fact rather than a nesting guarantee: `relief` may make a
+/// relief boundary lie on either side of the other entry threshold.
+public struct KernelFreeMemoryObservation: Equatable, Sendable {
+  /// Free ordinary memory in bytes at the serialized sample point.
+  public let freeBytes: UInt64
+  /// Whether the sample crossed the critical-entry boundary in either
+  /// direction since the previous observation.
+  public let crossedCritical: Bool
+  /// Whether the sample crossed the warning-entry boundary in either
+  /// direction since the previous observation.
+  public let crossedWarning: Bool
+  /// Whether the sample crossed the critical-pressure relief boundary in
+  /// either direction since the previous observation.
+  public let crossedCriticalRelief: Bool
+  /// Whether the sample crossed the warning-pressure relief boundary in
+  /// either direction since the previous observation.
+  public let crossedWarningRelief: Bool
+
+  public init(
+    freeBytes: UInt64, crossedCritical: Bool, crossedWarning: Bool,
+    crossedCriticalRelief: Bool, crossedWarningRelief: Bool
+  ) {
+    self.freeBytes = freeBytes
+    self.crossedCritical = crossedCritical
+    self.crossedWarning = crossedWarning
+    self.crossedCriticalRelief = crossedCriticalRelief
+    self.crossedWarningRelief = crossedWarningRelief
+  }
+
+  /// Whether the pressure thread was woken for this sample.
+  public var crossedBoundary: Bool {
+    crossedCritical || crossedWarning || crossedCriticalRelief || crossedWarningRelief
   }
 }
 
@@ -287,6 +333,15 @@ private func compressedPoolEvacuationVictim(
 /// Waiting. The thread sleeps on a wake count that every `kick` advances; a
 /// kick that arrives during a step is seen when the step ends. Allocations
 /// wait on a count that every answer advances.
+///
+/// Threshold observation. `sampleFreeMemory` is the exact memory-owner edge
+/// at which free-memory samples are compared: Memory calls and waiting fault
+/// entries sample it around their backing mutations, composition timers may
+/// sample it directly for a reading period, and each pressure step closes by
+/// synchronizing the baseline with memory the step itself read or reclaimed.
+/// The comparison is therefore never a pair of racy allocation-path snapshots
+/// and a persistent crossing cannot be hidden behind pressure-thread
+/// reclamation.
 ///
 /// Storage is the caller's, pinned for the life of the kernel; the value
 /// itself is pinned and reached through a pointer. Nothing here allocates.
@@ -585,6 +640,56 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
   public func kick() {
     _ = wakes.wrappingAddSeqCst(1)
     _ = unsafe backend.wake(wordAddress: wakes.waitQueueAddress, count: UInt32.max)
+  }
+
+  /// Sample free ordinary memory at one serialized memory-owner point and
+  /// wake the pressure thread if the sample crossed any pressure boundary
+  /// since the previous sample. This is the composition edge for MM-224's
+  /// threshold notice: memory-mutating operations call it after a bounded
+  /// batch of mutations (or inside the memory lock, where `serialized`
+  /// re-enters), and the composition's reading-period timer calls the same
+  /// edge when it fires. One call therefore carries both the exact current
+  /// reading and the crossing evidence rather than requiring the composition
+  /// to duplicate the service's warning/critical/relief arithmetic.
+  ///
+  /// The comparison is of the memory owner's serialized states, not of two
+  /// racy lockless reads. Because the memory lock serializes every sample and
+  /// every mutation the sample describes, concurrent callers cannot invert
+  /// the previous/current pair. A transitory crossing that both begins and
+  /// ends between two samples is not reported: at every serialized sample
+  /// point the pressure state is exactly the current one, and there is no
+  /// live allocation waiting on the intermediate value. A persistent crossing
+  /// cannot be missed, because the previous sample is updated only inside
+  /// this same serialization.
+  ///
+  /// The first sample is compared against the empty observation `.max`, so
+  /// composing memory that is already below a boundary when observation is
+  /// installed wakes the pressure thread rather than leaving pressure
+  /// unnoticed until it changes again. The result is nil when the calling
+  /// context cannot take the memory lock; no sample is consumed then.
+  // Invariant: `memory` and `state` are the pinned objects the initializer
+  // was promised. The sample word is accessed only under the memory lock by
+  // this method, while the pressure thread never reads it.
+  @_semantics("tarwin.context.sleepable")
+  public func sampleFreeMemory() -> KernelFreeMemoryObservation? {
+    unsafe memory.pointee.serialized {
+      let pages = unsafe UInt64(memory.pointee.memory.objects.freeOrdinaryPages())  // Invariant: memory is the pinned memory space, alive for the kernel lifetime; the access is of its live state under the memory lock.
+      let product = pages.multipliedReportingOverflow(by: memoryPageSize)
+      let free = product.overflow ? UInt64.max : product.partialValue
+      let previous = unsafe state.pointee.freeMemoryObserved  // Invariant: state is the pinned pressure state, alive for the kernel lifetime; this word is accessed only under the memory lock as documented.
+      let thresholds = unsafe state.pointee.service.thresholds  // Invariant: as above; thresholds are immutable service configuration.
+      let criticalRelief = thresholds.critical + thresholds.relief
+      let warningRelief = thresholds.warning + thresholds.relief
+      let observation = KernelFreeMemoryObservation(
+        freeBytes: free,
+        crossedCritical: (previous <= thresholds.critical) != (free <= thresholds.critical),
+        crossedWarning: (previous <= thresholds.warning) != (free <= thresholds.warning),
+        crossedCriticalRelief: (previous <= criticalRelief) != (free <= criticalRelief),
+        crossedWarningRelief: (previous <= warningRelief) != (free <= warningRelief))
+      unsafe state.pointee.freeMemoryObserved = free  // Invariant: as for the read above; publication follows the crossing comparison in the same serialized edge.
+      if observation.crossedBoundary { kick() }
+      return observation
+    }
   }
 
   /// Wake the pressure thread for one additional compressed-memory aging
@@ -1190,6 +1295,13 @@ public struct KernelMemoryPressure<Lock: KernelSleepLockBackend>: ~Copyable, @un
       compactionWorkRemains = measuredSummary.recompressionContinuationPending
       evacuationWorkRemains = measuredSummary.evacuationContinuationPending
     }
+    // Reclamation is itself a serialized memory-mutation edge. Sampling it
+    // keeps the observation baseline synchronized with memory the pressure
+    // thread freed rather than comparing a later allocation with the low
+    // watermark that first started reclamation; when the freed memory crosses
+    // a relief boundary the resulting kick also gives the service the fresh
+    // reading it needs to leave the pressure level.
+    _ = sampleFreeMemory()
     return KernelMemoryPressureStep(
       settled: settled, overLimit: overLimit, pressure: report,
       aged: aged, compaction: compaction, compactionReport: compactionReport,

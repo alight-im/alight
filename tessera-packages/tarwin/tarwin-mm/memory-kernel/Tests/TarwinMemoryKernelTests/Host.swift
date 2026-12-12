@@ -19,6 +19,7 @@ import XCTest
 /// it is given the first time it asks, and sleeps on a condition.
 final class Sleepers: @unchecked Sendable {
   private let condition = NSCondition()
+  private var wakeCount = 0
   /// One sequence for every host: a thread keeps its number for life, so
   /// a number handed out by one host must not be handed out by another.
   private static let next = Atomic<UInt32>(1)
@@ -42,8 +43,18 @@ final class Sleepers: @unchecked Sendable {
   }
   func wake() {
     condition.lock()
+    wakeCount += 1
     condition.broadcast()
     condition.unlock()
+  }
+
+  /// Count of scheduler wake operations, for tests that need to distinguish
+  /// a real pressure-threshold kick from a memory mutation that only changed
+  /// state below the same side of every boundary.
+  var wakes: Int {
+    condition.lock()
+    defer { condition.unlock() }
+    return wakeCount
   }
 }
 
@@ -456,6 +467,12 @@ final class Host: @unchecked Sendable {
   /// one live. Production kernels wire the equivalent machine property once;
   /// the fixture leaves it nil in legacy undirected tests.
   var faultDirector: UnsafePointer<VirtFaultDirector>? = nil
+  /// The pinned pressure object a test has composed with this machine. The
+  /// fixture wires it exactly as a production machine wires its kernel-wide
+  /// pressure thread, so Memory calls and waiting faults exercise the
+  /// automatic free-memory threshold observation edge rather than sampling
+  /// through test-only side entrances.
+  var pressureForFreeMemoryObservation: UnsafeMutablePointer<KernelMemoryPressure<HostLock>>? = nil
   var deviceBindingCapacity = 8
   func deviceInvalidationCount() -> Int {
     condition.lock()
@@ -985,6 +1002,9 @@ final class Host: @unchecked Sendable {
     }
     var translations: HostTranslations { host.translations }
     var virtFaultDirector: UnsafePointer<VirtFaultDirector>? { host.faultDirector }
+    var memoryPressureForFreeMemoryObservation: UnsafePointer<KernelMemoryPressure<HostLock>>? {
+      host.pressureForFreeMemoryObservation.map { UnsafePointer($0) }
+    }
     func memoryFootprintChanged(slot: Int, addressSpace: UInt64, bytes: UInt64) {
       host.record { $0.reportedFootprints[addressSpace] = bytes }
       host.pressureLog.footprintChanged?(addressSpace, bytes)

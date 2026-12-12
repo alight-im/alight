@@ -66,6 +66,13 @@ struct FrameworkAliasesTests {
     let catalyst = FrameworkAliases.swiftPMFlags(availableModules: modules, platform: .macCatalyst)
     #expect(catalyst.contains("UIKit=KUIKit"))
     #expect(!catalyst.contains("AppKit=KAppKit"))
+
+    // Apple's ActivityKit surface is iOS-only even in Catalyst. Keeping the
+    // alias out of macOS and Catalyst flags preserves `#if canImport(ActivityKit)`
+    // branches in application sources.
+    #expect(!mac.contains("ActivityKit=KActivityKit"))
+    #expect(ios.contains("ActivityKit=KActivityKit"))
+    #expect(!catalyst.contains("ActivityKit=KActivityKit"))
   }
 
   @Test func flagsOnlyCoverAvailableModules() {

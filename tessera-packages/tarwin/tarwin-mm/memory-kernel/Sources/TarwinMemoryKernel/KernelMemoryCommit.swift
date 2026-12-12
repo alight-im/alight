@@ -71,12 +71,17 @@ extension KernelMemorySpace {
     _ space: UnsafePointer<KernelMemorySpace<M.MemoryLock>>,
     base: UInt64, size: UInt64, in map: UInt64, machine: M
   ) -> Bool? {
-    return unsafe space.pointee.serialized {
+    let committed: Bool? = unsafe space.pointee.serialized {
       guard let slot = unsafe space.pointee.slot(ofAddressSpace: map) else { return false }
       let commit = unsafe MemorySyncCalls(  // Invariant: `space` is the pinned memory space, alive for the kernel lifetime as for the function.
         LiveSpaceCallContext(space: space, slot: slot, machine: machine))
       return unsafe commit.commitRangeInCaller(base: base, length: size)  // Invariant: as above; the context only names pinned state under the memory lock.
     }
+    // Even a refused commit can have restored backing for an earlier fragment
+    // before the refusal; the threshold sample belongs to the completed
+    // serialized attempt rather than to success alone.
+    if committed != nil { sampleFreeMemoryPressure(machine) }
+    return committed
   }
 
   /// Decommit the backing of exactly `[base, base + size)` of the live
@@ -122,11 +127,16 @@ extension KernelMemorySpace {
     _ space: UnsafePointer<KernelMemorySpace<M.MemoryLock>>,
     base: UInt64, size: UInt64, in map: UInt64, machine: M
   ) -> Bool? {
-    return unsafe space.pointee.serialized {
+    let decommitted: Bool? = unsafe space.pointee.serialized {
       guard let slot = unsafe space.pointee.slot(ofAddressSpace: map) else { return false }
       let decommit = unsafe MemorySyncCalls(  // Invariant: as for `commitRange`.
         LiveSpaceCallContext(space: space, slot: slot, machine: machine))
       return unsafe decommit.decommitRangeInCaller(base: base, length: size)  // Invariant: as above; the context only names pinned state under the memory lock.
     }
+    // Released backing is the upward half of the same threshold edge. A
+    // fragment refusal can also follow earlier released fragments, so every
+    // completed serialized attempt is sampled.
+    if decommitted != nil { sampleFreeMemoryPressure(machine) }
+    return decommitted
   }
 }
