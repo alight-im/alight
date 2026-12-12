@@ -559,6 +559,12 @@ func busyWait(nanoseconds wait: UInt64) {
         eventSelectOr: probe_evidence(72), pebsEnable: probe_evidence(73),
         pebsDataConfiguration: probe_evidence(74), debugStoreArea: probe_evidence(75),
         ibsOpControl: probe_evidence(76))
+      // HFI is asynchronous feedback hardware can write into memory
+      // independently of interrupt masking. The valid pointer and enable are
+      // therefore ownership evidence rather than power-policy residue that
+      // may cross the jump.
+      && SoftRebootTrampolineEntryControl.x64HardwareFeedbackControlNeutral(
+        pointer: probe_evidence(104), configuration: probe_evidence(105))
       // Branch-trace generation shares the debug-store area proof above;
       // IA32_DEBUGCTL itself, architectural LBR control/depth, OR-reduced
       // implemented entries and the Last Event Record are explicit

@@ -32,6 +32,11 @@
 //   is idle, and direct runnable-to-runnable switches between them prove
 //   same-processor preemption rather than mere machine-wide progress
 //   (sections 12.2, 12.6 rule 3 and 12.8);
+// - a synchronous-IPC server runs on its caller's interactive scheduling
+//   context while the machine-accounting boundary keeps the service charged
+//   to that caller, and priority inheritance raises a Background owner
+//   through a full machine of Default work until the wait ends (sections
+//   12.2 rule 3, 12.5 and 16.4);
 // - a UserInteractive thread runs at once on every wake-up while Default
 //   threads occupy every processor (section 12.2);
 // - with processors offline their threads share the rest, and periodic
@@ -157,6 +162,20 @@ func preemptionRequiredFeatures(for thread: UInt64) -> UInt64 {
   return 0
 }
 
+// Synchronous-IPC donation evidence (sections 12.5 and 16.4). The server
+// thread publishes one receiver token; the controller publishes the loan it
+// receives before its direct operation yields the processor. While the
+// scenario is installed the machine boundary treats a server executing with
+// the controller charging as the only legitimate non-idle accounting pair
+// whose two threads differ, and counts those boundaries as direct evidence.
+let donationService: UInt64 = 23
+let donationCallerThread: UInt64 = 1
+let donationServerThread: UInt64 = 2
+nonisolated(unsafe) var donationReceiver: BootstrapCPU.Receiver? = nil
+nonisolated(unsafe) var donationLoan: BootstrapCPU.Donation? = nil
+nonisolated(unsafe) var donationProbeEnabled: UInt64 = 0
+nonisolated(unsafe) var donationAccountingPairs: UInt64 = 0
+
 /// Hot-plug evacuation scans every resident in one pass. Sixteen words are
 /// the coordinator's thread limit; narrower scans can report a transient
 /// timer-owner fault before that owner's thread slot has been visited.
@@ -217,6 +236,8 @@ enum Mode {
   static let periodic: UInt64 = 2
   /// Sleep to a deadline far away, record how the sleep ended, and stop.
   static let nap: UInt64 = 3
+  /// Park as a synchronous-service receiver, serve one call, reply, and stop.
+  static let donationServer: UInt64 = 4
 }
 
 /// A word of a thread's record, shared between the thread, the scheduler's
@@ -271,7 +292,8 @@ struct ProbeMachine: SchedulerMachine {
   var live: UInt64 = 0
   var consistent = true
   var switches: UInt64 = 0
-  var accounted: UInt64 = 0
+  var accountedExecuting: UInt64 = 0
+  var accountedCharging: UInt64 = 0
   /// The machine model's lazy-vector traffic. Only the controller first-uses
   /// SVE, so every nonzero extended-vector mask is exactly that one bit of
   /// thread 1; anything else is a scheduler contract violation.
@@ -295,13 +317,37 @@ struct ProbeMachine: SchedulerMachine {
   mutating func enterIdle() {
     if live != 0 { consistent = false }
   }
+  /// A split accounting pair is exact evidence of synchronous-IPC donation
+  /// while that scenario is installed, and impossible at every other time
+  /// in this probe: ordinary execution is charged to the thread executing.
+  mutating func checkCPUAccounting(executing: UInt64, charging: UInt64) {
+    if executing == charging { return }
+    guard donationProbeEnabled != 0, executing == donationServerThread,
+      charging == donationCallerThread
+    else {
+      consistent = false
+      return
+    }
+    donationAccountingPairs &+= 1
+  }
+
   mutating func endCPUAccounting(executing: UInt64, charging: UInt64) {
-    if accounted != executing || charging != executing { consistent = false }
-    accounted = 0
+    if accountedExecuting != executing || accountedCharging != charging {
+      consistent = false
+    } else {
+      checkCPUAccounting(executing: executing, charging: charging)
+    }
+    accountedExecuting = 0
+    accountedCharging = 0
   }
   mutating func beginCPUAccounting(executing: UInt64, charging: UInt64) {
-    if accounted != 0 || charging != executing { consistent = false }
-    accounted = executing
+    if accountedExecuting != 0 || accountedCharging != 0 {
+      consistent = false
+    } else {
+      checkCPUAccounting(executing: executing, charging: charging)
+    }
+    accountedExecuting = executing
+    accountedCharging = charging
   }
   mutating func saveExtendedVectors(thread: UInt64, mask: UInt8) {
     guard thread == 1, mask == ExtendedVectorUnit.sve.bit else {
@@ -747,6 +793,44 @@ func worker(_ thread: UInt64) -> Never {
       let end = scheduler.sleep(until: deadline, tolerance: .strict)
       word(thread, Field.finished).pointee = end == .woken ? 1 : 2
       park()
+    case Mode.donationServer:
+      let waited = scheduler.direct { queue in
+        donationReceiver = queue.waitForService(donationService, now: 0)
+        word(thread, Field.work).pointee = UInt64(queue.cpu)
+      }
+      guard donationReceiver != nil, waited?.1 == .resumed else { fail(0xb0) }
+
+      // Control returns here only because a call lent this server its
+      // caller's scheduling context. The machine thread is the server; the
+      // scheduled and charged context is the caller's interactive one.
+      let cpu = Int(word(thread, Field.work).pointee)
+      let servingMask = scheduler.enter()
+      let serving = scheduler.withRunQueue(cpu) { queue in
+        (queue.running, queue.runningEffectiveClass(now: monotonic()) ?? UInt8.max)
+      } ?? (0, UInt8.max)
+      scheduler.leave(servingMask)
+      word(thread, Field.jitterMax).pointee = serving.0
+      word(thread, Field.latencyMax).pointee = UInt64(serving.1)
+      guard serving.0 == thread, serving.1 == SchedClass.interactive else { fail(0xb1) }
+      busy(for: 5 * millisecond)
+
+      let replied = scheduler.direct { queue -> Bool in
+        guard let loan = donationLoan else { return false }
+        return queue.reply(loan, now: 0) { true }
+      }
+      guard replied?.0 == true, replied?.1 == .resumed else { fail(0xb2) }
+
+      // Once the reply has returned the loan, the server's own Background
+      // context is what runs it again.
+      let ownMask = scheduler.enter()
+      let own = scheduler.withRunQueue(cpu) { queue in
+        (queue.running, queue.runningEffectiveClass(now: monotonic()) ?? UInt8.max)
+      } ?? (0, UInt8.max)
+      scheduler.leave(ownMask)
+      word(thread, Field.latencySum).pointee = UInt64(own.1)
+      guard own.0 == thread, own.1 == SchedClass.background else { fail(0xb3) }
+      word(thread, Field.finished).pointee = 1
+      park()
     default:
       fail(0x2b)
     }
@@ -792,6 +876,17 @@ func startDeadline(_ thread: UInt64, budget: UInt64, period: UInt64, mode: UInt6
       thread: thread, budget: budget, period: period, deadline: period)
   else { fail(0x32) }
   launch(thread, on: cpu)
+}
+
+/// Reset the probe-private record of a removed thread before its number is
+/// reused. Scheduler state is reset by creation; these words are not, and
+/// wake/migration counters are exact evidence in later scenarios.
+func clearWords(_ thread: UInt64) {
+  var field = 0
+  while field < 16 {
+    word(thread, field).pointee = 0
+    field &+= 1
+  }
 }
 
 /// Take a runnable thread off the run queue where it stands, and wait until
@@ -1080,6 +1175,149 @@ func controller() -> Never {
     preemptionPairEnabled = 0
     guard case .removed = scheduler.remove(preemptionFirstThread) else { fail(0xa7) }
     guard case .removed = scheduler.remove(preemptionSecondThread) else { fail(0xa8) }
+  }
+
+  // Synchronous-IPC donation (sections 12.5 and 16.4): leave only the
+  // controller's processor in placement so the caller and receiver are one
+  // run queue's direct-operation pair. The Background server parks as a
+  // receiver, the interactive controller calls it, and the server observes
+  // itself executing as machine thread while the run queue's effective class
+  // is the caller's. Its work is then charged to the caller's service total,
+  // not to the server's, and the machine boundary sees exactly the split
+  // executing/charging pair. The reply returns the loan and the server runs
+  // again in its own Background class.
+  do {
+    let interrupts = platformMaskInterrupts()
+    let donationCPU = platformCurrentCPU()
+    platformRestoreInterrupts(interrupts)
+    for cpu in 0..<cpuCount { setOnline(cpu, cpu == donationCPU) }
+
+    donationReceiver = nil
+    donationLoan = nil
+    donationAccountingPairs = 0
+    start(donationServerThread, qos: SchedClass.background, mode: Mode.donationServer)
+    var waited: UInt64 = 0
+    while donationReceiver == nil {
+      guard waited < 20 else { fail(0xb4) }
+      rest(millisecond)
+      waited &+= 1
+    }
+    guard resident(donationServerThread) == donationCPU else { fail(0xb5) }
+
+    let callerBefore = service(donationCallerThread)
+    let serverBefore = service(donationServerThread)
+    donationProbeEnabled = 1
+    let called = scheduler.direct { queue -> Bool in
+      guard let receiver = donationReceiver else { return false }
+      donationLoan = queue.call(donationService, waiting: receiver, now: 0) { true }
+      return donationLoan != nil
+    }
+    donationProbeEnabled = 0
+    guard called?.0 == true, called?.1 == .resumed, donationLoan != nil else { fail(0xb6) }
+
+    let donated = service(donationCallerThread) &- callerBefore
+    let serverCharged = service(donationServerThread) &- serverBefore
+    guard donated >= 4 * millisecond, serverCharged == 0, donationAccountingPairs >= 2
+    else { fail(0xb7) }
+    note("donation.charged.caller.ns", donated)
+    note("donation.charged.server.ns", serverCharged)
+    note("donation.accounting.boundaries", donationAccountingPairs)
+
+    waited = 0
+    while word(donationServerThread, Field.finished).pointee == 0 {
+      guard waited < 20 else { fail(0xb8) }
+      rest(millisecond)
+      waited &+= 1
+    }
+    guard word(donationServerThread, Field.jitterMax).pointee == donationServerThread,
+      word(donationServerThread, Field.latencyMax).pointee == UInt64(SchedClass.interactive),
+      word(donationServerThread, Field.latencySum).pointee == UInt64(SchedClass.background)
+    else { fail(0xb9) }
+    note("donation.serving.class", UInt64(SchedClass.interactive))
+    note("donation.returned.class", UInt64(SchedClass.background))
+
+    guard case .removed = scheduler.remove(donationServerThread) else { fail(0xba) }
+    clearWords(donationServerThread)
+    donationReceiver = nil
+    donationLoan = nil
+    for cpu in 0..<cpuCount { setOnline(cpu, true) }
+  }
+
+  // Wait propagation across processors (section 12.2 rule 3): five Default
+  // threads that never yield overfill the four processors, so a Background
+  // owner receives no processor time even while the controller sleeps on
+  // its own resident processor. An interactive waiter's edge to that owner
+  // raises the owner through the strict class boundary and it receives
+  // nearly a whole processor; ending the wait cascades back down and the
+  // boundary closes again.
+  do {
+    var spinner = firstSpinner
+    while spinner <= lastSpinner {
+      clearWords(spinner)
+      start(spinner, qos: SchedClass.normal, mode: Mode.spin)
+      spinner &+= 1
+    }
+    clearWords(7)
+    start(7, qos: SchedClass.background, mode: Mode.spin)
+    clearWords(8)
+    start(8, qos: SchedClass.interactive, mode: Mode.nap)
+    rest(20 * millisecond)
+
+    let unboostedBefore = service(7)
+    var began = monotonic()
+    rest(40 * millisecond)
+    var elapsed = monotonic() &- began
+    let unboosted = service(7) &- unboostedBefore
+    guard unboosted == 0 else { fail(0xc0) }
+    note("inheritance.unboosted.service.ns", unboosted)
+
+    scheduler.withPropagation { graph, own, inherit in
+      guard let waiterClass = own(8), let ownerClass = own(7),
+        waiterClass == SchedClass.interactive, ownerClass == SchedClass.background,
+        let propagated = graph.begin(
+          .mutex, waiter: 8, owner: 7,
+          waiterClass: waiterClass, ownerClass: ownerClass),
+        propagated == SchedClass.interactive,
+        graph.forEachPropagationUpdate(from: 7, baseClass: own, body: inherit)
+      else { fail(0xc1) }
+    }
+    rest(5 * millisecond)
+    let boostedBefore = service(7)
+    began = monotonic()
+    rest(40 * millisecond)
+    elapsed = monotonic() &- began
+    let boosted = service(7) &- boostedBefore
+    guard boosted * 100 >= elapsed * 75 else { fail(0xc2) }
+    note("inheritance.boosted.share.percent", boosted * 100 / elapsed)
+
+    scheduler.withPropagation { graph, own, inherit in
+      guard graph.end(.mutex, waiter: 8, owner: 7),
+        graph.forEachPropagationUpdate(from: 7, baseClass: own, body: inherit)
+      else { fail(0xc3) }
+    }
+    // Remote processors first take the reschedule interrupt the cascade
+    // requested; the strict class boundary is required only after that.
+    rest(5 * millisecond)
+    let clearedBefore = service(7)
+    began = monotonic()
+    rest(40 * millisecond)
+    elapsed = monotonic() &- began
+    let cleared = service(7) &- clearedBefore
+    guard cleared == 0 else { fail(0xc4) }
+    note("inheritance.cleared.service.ns", cleared)
+
+    guard case .removed = scheduler.remove(8) else { fail(0xc5) }
+    clearWords(8)
+    stop(7)
+    guard case .removed = scheduler.remove(7) else { fail(0xc6) }
+    clearWords(7)
+    spinner = firstSpinner
+    while spinner <= lastSpinner {
+      stop(spinner)
+      guard case .removed = scheduler.remove(spinner) else { fail(0xc7) }
+      clearWords(spinner)
+      spinner &+= 1
+    }
   }
 
   // Wake placement and ticklessness (sections 12.8, 12.7 rule 2 and 17.2

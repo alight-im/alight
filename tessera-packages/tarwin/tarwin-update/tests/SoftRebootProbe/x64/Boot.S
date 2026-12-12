@@ -1289,6 +1289,31 @@ _start:
     or %rdx, %rax
     mov %rax, probe_evidence_words + 824(%rip)  /* 103: XFD error */
 .Lprobe_xfd_done:
+    /* Hardware Feedback Interface state is sampled before any power or
+     * scheduler composition can publish a new table.  Both MSRs exist with
+     * the same CPUID mechanism evidence; absent implementations keep the
+     * zero padding already in the evidence page. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $6, %eax
+    jb .Lprobe_hfi_done
+    mov $6, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x80000, %eax             /* CPUID.6:EAX bit 19: HFI */
+    jz .Lprobe_hfi_done
+    mov $0x17d0, %ecx               /* IA32_HW_FEEDBACK_PTR */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 832(%rip)  /* 104: HFI pointer */
+    mov $0x17d1, %ecx               /* IA32_HW_FEEDBACK_CONFIG */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 840(%rip)  /* 105: HFI configuration */
+.Lprobe_hfi_done:
     /* Vector-register data is entry evidence independent of the component
      * controls above.  Capture the legacy x87 environment before touching
      * vector state.  FNSTENV also masks x87 exceptions after storing, but
@@ -1900,6 +1925,33 @@ function probe_enter_trampoline
     mov $0xc0000103, %ecx           /* IA32_TSC_AUX */
     wrmsr
 .Lprobe_tsc_aux_poison_done:
+    /* Positive Hardware Feedback Interface residue where the machine
+     * enumerates it.  The probe table page is valid aligned memory, so a
+     * nonzero valid pointer plus enable is architectural positive ownership
+     * rather than malformed poison; hardware may update it freely before the
+     * jump.  The copied trampoline must close the writer and invalidate the
+     * pointer before memory ownership transfers. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $6, %eax
+    jb .Lprobe_hfi_poison_done
+    mov $6, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x80000, %eax             /* CPUID.6:EAX bit 19: HFI */
+    jz .Lprobe_hfi_poison_done
+    lea probe_hfi_area(%rip), %rax
+    mov %rax, %rdx
+    shr $32, %rdx
+    or $1, %eax                     /* valid hardware table pointer */
+    mov $0x17d0, %ecx               /* IA32_HW_FEEDBACK_PTR */
+    wrmsr
+    mov $1, %eax                    /* enable feedback updates */
+    xor %edx, %edx
+    mov $0x17d1, %ecx               /* IA32_HW_FEEDBACK_CONFIG */
+    wrmsr
+.Lprobe_hfi_poison_done:
     /* Positive vector-state-control residue.  Tarwin's admitted machine has
      * XSAVE and AVX, so the data lane can be poisoned under XCR0=7 and every
      * valid optional component before the final narrowing below.  CR0.EM/TS
@@ -2664,6 +2716,11 @@ probe_far64:
     .long probe_la57_64
     .word 0x08
     .word 0
+/* A valid page-aligned hardware-feedback table for the positive HFI
+ * poison.  Its contents are deliberately unimportant: hardware may write
+ * capability feedback there while the old kernel still owns the machine. */
+.balign 4096
+probe_hfi_area: .zero 4096
 /* A valid page-aligned debug-store area for the PEBS positive-poison
  * composition.  Counter zero is rewound before any enable, so this memory
  * proves ownership without depending on a record actually being written. */

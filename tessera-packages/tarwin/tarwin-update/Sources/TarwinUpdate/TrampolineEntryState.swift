@@ -1109,6 +1109,30 @@ public enum SoftRebootTrampolineEntryControl {
     return pat == 0x0007_0406_0007_0406
   }
 
+  /// x64: whether inherited hardware-feedback memory ownership is neutral.
+  ///
+  /// `pointer` is the `IA32_HW_FEEDBACK_PTR` sample and `configuration` the
+  /// `IA32_HW_FEEDBACK_CONFIG` sample at the entered kernel's first
+  /// instruction where the machine enumerates the Hardware Feedback
+  /// Interface, and zero padding where it does not. Both must be exactly
+  /// zero. The pointer's valid bit publishes the physical page hardware may
+  /// update asynchronously; the configuration's enable bit controls that
+  /// writer. Neither is reset by stopping user execution or masking ordinary
+  /// interrupts. A surviving pair would let hardware keep writing feedback
+  /// into memory whose ownership the handoff has transferred, or make a
+  /// partial later composition reinterpret the replaced kernel's table.
+  /// Zero is the architectural unowned handoff: the entered kernel allocates,
+  /// publishes and enables its own feedback table only after its power and
+  /// scheduler composition has run. On a multi-package machine this evidence
+  /// is exact for the package executing the trampoline; HFI instances of
+  /// other packages are machine/power quiesce state because the memory-free
+  /// copied page cannot execute MSR writes there.
+  public static func x64HardwareFeedbackControlNeutral(pointer: UInt64, configuration: UInt64)
+    -> Bool
+  {
+    pointer == 0 && configuration == 0
+  }
+
   /// x64: whether inherited performance-monitor and statistical-profiling
   /// control is neutral.
   ///

@@ -1002,6 +1002,26 @@ import Testing
     #expect(!neutral(ibs: 1 << 17))
   }
 
+  /// Hardware-feedback pointer validity and enable state are exact memory
+  /// ownership rather than performance information: any surviving bit in
+  /// either word leaves part of the replaced kernel's asynchronous writer
+  /// composition behind.
+  @Test func x64HardwareFeedbackControlNeutralStateIsExact() {
+    #expect(
+      SoftRebootTrampolineEntryControl.x64HardwareFeedbackControlNeutral(
+        pointer: 0, configuration: 0))
+    for residue in [UInt64(1), 0x1000, 0xffff_ffff_ffff_f001, UInt64.max] {
+      #expect(
+        !SoftRebootTrampolineEntryControl.x64HardwareFeedbackControlNeutral(
+          pointer: residue, configuration: 0))
+    }
+    for residue in [UInt64(1), 2, 0x8000_0000, UInt64.max] {
+      #expect(
+        !SoftRebootTrampolineEntryControl.x64HardwareFeedbackControlNeutral(
+          pointer: 0, configuration: residue))
+    }
+  }
+
   /// Branch-trace generation, architectural LBR composition and explicit
   /// control-flow records are independently observable. Zero depth padding is
   /// neutral only for a machine without the architectural feature; with the

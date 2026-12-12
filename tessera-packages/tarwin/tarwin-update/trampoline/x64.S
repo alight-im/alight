@@ -21,9 +21,10 @@
  * compatibility-entry/SYSENTER and segment-base control, AMD SVM host-state
  * ownership, and the descriptor tables belong to the old kernel and are
  * turned off. Architectural
- * performance-monitor counting, sticky overflow state, and dormant PEBS/IBS
- * statistical-profiling composition are neutralized as well: they are active
- * interrupt or memory-writing machinery, not user-visible register contents.
+ * performance-monitor counting, sticky overflow state, dormant PEBS/IBS
+ * statistical-profiling composition and Hardware Feedback Interface table
+ * ownership are neutralized as well: they are active interrupt or
+ * memory-writing machinery, not user-visible register contents.
  * Intel Processor Trace control, output, filtering, trigger and sticky
  * status state is neutralized behind its CPUID feature evidence for the same
  * asynchronous memory-writing ownership reason.  Branch-trace generation and
@@ -207,6 +208,58 @@ tarwin_soft_reboot_trampoline_long:
     mov $0x176, %ecx                /* IA32_SYSENTER_EIP */
     wrmsr
 .Luser_entry_reset_done:
+    /* Intel's Hardware Feedback Interface is an asynchronous memory writer
+     * whose table belongs to the kernel being replaced.  CPUID.06H:EAX bit
+     * 19 enumerates both MSRs.  Close the enable first, wait in a bounded
+     * architectural acknowledgement window for hardware to finish accepted
+     * updates, and only then invalidate the table pointer.  The wait is
+     * bounded rather than a hang of the ownership boundary: one hundred
+     * thousand MSR-read/pause iterations are the conservative drain window.
+     * Expiry stops the machine rather than transferring memory while an
+     * asynchronous writer may still own it.  Absent machines contribute zero
+     * padding because neither MSR exists.  The MSRs are package-scoped:
+     * instances outside the package executing this page are machine/power
+     * quiesce state because the memory-free copied page cannot execute
+     * writes there. */
+    xor %eax, %eax
+    xor %ecx, %ecx
+    cpuid
+    cmp $6, %eax
+    jb .Lhfi_done
+    mov $6, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $0x80000, %eax             /* CPUID.6:EAX bit 19: HFI */
+    jz .Lhfi_done
+    mov $0x17d0, %ecx               /* IA32_HW_FEEDBACK_PTR */
+    rdmsr
+    mov %eax, %r12d                 /* prior valid-table evidence */
+    mov $0x17d1, %ecx               /* IA32_HW_FEEDBACK_CONFIG */
+    rdmsr
+    mov %eax, %r11d                 /* prior enable evidence */
+    xor %eax, %eax
+    xor %edx, %edx
+    wrmsr
+    mov %r12d, %eax
+    or %r11d, %eax
+    test $1, %eax                   /* a valid table can still have updates in flight */
+    jz .Lhfi_pointer
+    mov $100000, %r10d
+.Lhfi_drain:
+    mov $0x1b1, %ecx                /* IA32_PACKAGE_THERM_STATUS */
+    rdmsr
+    test $0x4000000, %eax           /* HFI update acknowledgement */
+    jnz .Lhfi_pointer
+    pause
+    dec %r10d
+    jnz .Lhfi_drain
+    jmp tarwin_soft_reboot_trampoline_halt
+.Lhfi_pointer:
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0x17d0, %ecx               /* IA32_HW_FEEDBACK_PTR */
+    wrmsr
+.Lhfi_done:
     /* Branch tracing is execution/memory composition of the kernel being
      * replaced.  IA32_DEBUGCTL's LBR, BTF, TR, BTS and interrupt/CPL bits can
      * emit branch messages or write branch records through the debug-store
