@@ -925,6 +925,74 @@ final class DirectedFaultTests: XCTestCase {
     XCTAssertNil(host.translation(client.process, base))
   }
 
+  /// MM-247's composition unmap is exactly as much backing ownership
+  /// evidence as the call layer's unmap: the same serialized operation that
+  /// removes the mapping retires the CPU consumer's reverse-index relation,
+  /// so fixed handoff storage never counts a translation the unmap withdrew.
+  func testDirectedCompositionUnmapDropsReverseRelation() {
+    let host = Host()
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
+
+    withDirectedFaultDirector { director in
+      withUnsafePointer(to: director) { directorPointer in
+        host.faultDirector = directorPointer
+        defer { host.faultDirector = nil }
+        XCTAssertEqual(directed(host, client, base, .write, director: director), .resume)
+        XCTAssertEqual(director.shares.activeCount(), 1)
+
+        guard let map = client.process.pointee.initialMap else {
+          return XCTFail("the client has no address space")
+        }
+        XCTAssertEqual(
+          KernelMemorySpace<HostLock>.unmapRange(UnsafePointer(host.memory), 
+            base: base, size: Host.pageSize, in: map, machine: host.machine()),
+          true)
+
+        XCTAssertEqual(
+          director.shares.activeCount(), 0,
+          "the composition unmap left a reverse-index relation of a translation it withdrew")
+        XCTAssertNil(host.translation(client.process, base))
+      }
+    }
+  }
+
+  /// The device consumers of the same unmap: every active binding's PRI and
+  /// ATS relations drop with the whole-range device invalidation even though
+  /// the CPU companion's relation is the one the range names. A device fault
+  /// must re-enter and republish rather than keeping cached access.
+  func testDirectedCompositionUnmapDropsDeviceConsumerRelations() {
+    let host = Host()
+    var client = Client(host)
+    let object = client.create(pages: 1).first
+    XCTAssertEqual(client.map(object, pages: 1, at: base).status, 0)
+    guard let map = client.process.pointee.initialMap,
+      host.memory.pointee.bindDeviceMemory(device: 9, pasid: 4, ofAddressSpace: map) != nil
+    else { return XCTFail("bind") }
+
+    withDirectedFaultDirector { director in
+      withUnsafePointer(to: director) { directorPointer in
+        host.faultDirector = directorPointer
+        defer { host.faultDirector = nil }
+        let attempt = directedDevice(
+          host, process: map, address: base, write: true, director: director)
+        XCTAssertEqual(attempt?.resolution, .mapWritable)
+        XCTAssertEqual(director.shares.activeCount(), 2)
+
+        XCTAssertEqual(
+          KernelMemorySpace<HostLock>.unmapRange(UnsafePointer(host.memory), 
+            base: base, size: Host.pageSize, in: map, machine: host.machine()),
+          true)
+
+        XCTAssertEqual(
+          director.shares.activeCount(), 0,
+          "the composition unmap left device consumer relations of a range it invalidated")
+        XCTAssertNil(host.translation(client.process, base))
+      }
+    }
+  }
+
   /// Scale behavior of the synchronous composition: repeated faults through
   /// the same fixed director storage neither consume transaction slots nor
   /// leak handoff admissions. Each successful first fault publishes once;

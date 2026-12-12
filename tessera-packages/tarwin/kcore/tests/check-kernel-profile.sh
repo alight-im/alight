@@ -325,10 +325,22 @@ x64_object() { # module, extra swiftc arguments..., sources
 }
 x64_object_is_general_only() { # module
   module=$1
-  llvm-objdump -d --no-show-raw-insn "$out/x64-$module.o" \
-    | awk -F'\t' 'NF >= 3 { print $2 "\t" $3 }' | sed 's/<[^>]*>//g' \
-    | grep -E '%([xyz]mm[0-9]+|mm[0-7]|st(\([0-7]\))?|k[0-7])([ ,)}]|$)|[ ,]-0x[0-9a-f]+\(%rsp\)' \
-      >"$out/x64-$module.fp" || true
+  # xmm, ymm, zmm: SSE and AVX; mm, st: MMX and x87; k: AVX-512 masks; tmm:
+  # AMX tiles. The x87, MXCSR, XSAVE and tile-configuration instructions
+  # touch the same thread state without naming a register — `fninit` has no
+  # operands at all — so the mnemonic is read beside the operand list, the
+  # same rule `check-image-general-registers.sh` applies to a linked kernel.
+  # (XCR0 and the XSS register are not that state: they hold no data of a
+  # thread.) A store below the stack pointer is the red zone.
+  llvm-objdump -d --no-show-raw-insn "$out/x64-$module.o" | awk -F'\t' '
+    /^[ \t]*[0-9a-f]+:/ {
+      mnemonic = $2; gsub(/[ \t]+/, "", mnemonic)
+      operands = $3; gsub(/<[^>]*>/, "", operands)
+      if (operands ~ /%([xyz]mm[0-9]+|mm[0-7]|tmm[0-7]|st(\([0-7]\))?|k[0-7])([ ,)}]|$)/ \
+          || operands ~ /[ ,]-0x[0-9a-f]+\(%rsp\)/ \
+          || mnemonic ~ /^(f[a-z0-9]+|xsave[a-z0-9]*|xrstor[a-z0-9]*|v?ldmxcsr|v?stmxcsr|emms|ldtilecfg|sttilecfg|tilerelease)$/)
+        print $2 "\t" operands
+    }' >"$out/x64-$module.fp"
   if [ -s "$out/x64-$module.fp" ]; then
     head -n 20 "$out/x64-$module.fp" >&2
     echo "$module uses floating-point or vector registers, or a red zone, for x86-64" >&2
@@ -383,6 +395,44 @@ if (x64_object_has_landing_pads X64VectorZero) 2>/dev/null; then
   echo "missing landing pads in an unprotected x86-64 object were not found" >&2
   exit 1
 fi
+# The scan fixtures are assembled, not compiled: no compile of kernel Swift
+# emits them, so the proof that the scan sees them needs hand-written machine
+# code. The harness names the Embedded toolchain's clang; outside it the
+# compiler's own companion is the clang beside the objects the rest of this
+# script inspects.
+asm_clang=${TARWIN_EMBEDDED_TOOLCHAIN_CLANG:-clang}
+
+# The scan also sees what the restrictions prevent in machine code of the
+# families a register scan alone cannot reach: an x87 operation names no
+# operand register at all (`fninit`), the MXCSR and XSAVE families and the
+# tile-configuration instructions name memory or nothing, and a red-zone
+# store names only the stack pointer. Each assembled fixture must be
+# refused, and the refusal must be the instruction scan — the fixtures carry
+# no unwind tables, so an empty scan file would mean the refusal came from
+# the wrong half of the rule.
+x64_scan_fixture() { # name, assembly on standard input
+  name=$1
+  cat >"$out/$name.S"
+  "$asm_clang" --target=x86_64-unknown-elf -c "$out/$name.S" -o "$out/x64-$name.o" 2>"$out/x64-$name.asm.log" \
+    || { cat "$out/x64-$name.asm.log" >&2; exit 1; }
+  if (x64_object_is_general_only "$name") 2>/dev/null; then
+    echo "the x86-64 machine-code scan accepted \`$2\`" >&2; exit 1
+  fi
+  [ -s "$out/x64-$name.fp" ] \
+    || { echo "the x86-64 machine-code scan did not see \`$2\`" >&2; exit 1; }
+}
+for body in 'fninit' 'fld %st(1)' 'ldmxcsr (%rdi)' 'stmxcsr (%rdi)' \
+  'xsave64 (%rdi)' 'xrstor64 (%rsi)' 'emms' 'movq %mm3, %rax' \
+  'kmovq %k1, %rax' 'movq %rax, -8(%rsp)' 'vmovdqa %ymm1, (%rdi)' \
+  'vpxord %zmm2, %zmm2, %zmm2'; do
+  x64_scan_fixture x64stranger "$body" <<ASM
+.text
+.globl ordinary
+.type ordinary, @function
+ordinary: $body
+ ret
+ASM
+done
 x64_object X64VectorZero "$here/KernelProfileFixture/VectorZero.swift"
 x64_object KCore "$root"/Sources/KCore/*.swift
 
@@ -404,10 +454,31 @@ rv64_object() { # module, extra swiftc arguments..., sources
 }
 rv64_object_is_general_only() { # module
   module=$1
-  llvm-objdump -d --no-show-raw-insn "$out/rv64-$module.o" \
-    | awk -F'\t' 'NF >= 3 { print $2 "\t" $3 }' | sed 's/<[^>]*>//g' \
-    | grep -E '(^|[[:space:],(])(f[tsa][0-9]+|v[0-9]+)([ ,)]|$)|^(f[rs](csr|rm|flags)|vset[a-z]*)[[:space:]]' \
-      >"$out/rv64-$module.fp" || true
+  # Every scalar floating-point instruction of the F, D and Zfa families has
+  # a mnemonic starting with `f` — flw and fsd, the arithmetic and conversion
+  # families, the fmv moves and the fcsr access forms — while the only
+  # integer mnemonics that start the same way are the fence family. The
+  # compressed floating-point forms print as `c.f*`. Reading the mnemonic
+  # rather than the operand list is deliberate: objdump prints branch
+  # targets as bare hex addresses, and a target such as `f4` is
+  # indistinguishable from a floating-point register name in an operand
+  # scan, so an object-scan operand rule cannot require the ft/fs/fa prefix
+  # without missing the plain f0..f31 names and cannot accept them without
+  # mistaking control flow for floating point. The vector registers
+  # (v0..v31, never a hexadecimal token), the vector-length mnemonics and
+  # the thread-state CSRs are still read in the operands. (sstatus.FS and
+  # sstatus.VS are not thread data: they hold no data of a thread.)
+  llvm-objdump -d --no-show-raw-insn "$out/rv64-$module.o" | awk -F'\t' '
+    /^[ \t]*[0-9a-f]+:/ {
+      mnemonic = $2; gsub(/[ \t]+/, "", mnemonic)
+      operands = $3; gsub(/<[^>]*>/, "", operands)
+      if ((mnemonic ~ /^f/ && mnemonic !~ /^fence/) \
+          || mnemonic ~ /^c\.f/ \
+          || mnemonic ~ /^vset[a-z]*$/ \
+          || operands ~ /(^|[ ,(])v[0-9]+([ ,).]|$)/ \
+          || operands ~ /(^|[ ,])(fcsr|frm|fflags|vstart|vxsat|vxrm|vcsr)([ ,]|$)/)
+        print $2 "\t" operands
+    }' >"$out/rv64-$module.fp"
   if [ -s "$out/rv64-$module.fp" ]; then
     head -n 20 "$out/rv64-$module.fp" >&2
     echo "$module uses floating-point or vector registers for rv64" >&2
@@ -457,6 +528,55 @@ if (rv64_object_has_landing_pads Rv64VectorZero) 2>/dev/null; then
   echo "missing landing pads in an unprotected rv64 object were not found" >&2
   exit 1
 fi
+# The rv64 floating-point scan sees what the integer calling convention
+# prevents: scalar floating-point arithmetic, compiled for an rv64 with the
+# F and D extensions, names the F registers in the object. The fixture is
+# never compiled that way for the kernel; it exists to prove the scan sees
+# what the restriction prevents.
+nice -n 10 swiftc -wmo -parse-as-library -target riscv64-none-none-eabi \
+  -enable-experimental-feature Embedded -O -module-name Rv64FloatScale \
+  -Xcc -march=rv64gc -Xcc -mabi=lp64d \
+  "$here/KernelProfileFixture/FloatScale.swift" -c -o "$out/rv64-Rv64FloatScale.o" 2>>"$out/rv64-unrestricted.log" \
+  || { cat "$out/rv64-unrestricted.log" >&2; exit 1; }
+if (rv64_object_is_general_only Rv64FloatScale) 2>/dev/null; then
+  echo "floating-point registers in an unrestricted rv64 object were not found" >&2
+  exit 1
+fi
+[ -s "$out/rv64-Rv64FloatScale.fp" ] \
+  || { echo "the rv64 machine-code scan did not see the unrestricted floating-point arithmetic" >&2; exit 1; }
+# And in machine code of the forms a prefixed-register scan alone cannot
+# reach: the plain f0..f31 names carry no ft/fs/fa prefix, the CSR forms
+# name no data register at all, and the vector-length instructions are
+# mnemonics. Each assembled fixture must be refused by the instruction
+# scan, not by the unwind-table half of the rule.
+rv64_scan_fixture() { # name, march, assembly on standard input
+  name=$1; march=$2
+  cat >"$out/$name.S"
+  "$asm_clang" --target=riscv64-unknown-elf -march="$march" -c "$out/$name.S" -o "$out/rv64-$name.o" \
+    2>"$out/rv64-$name.asm.log" || { cat "$out/rv64-$name.asm.log" >&2; exit 1; }
+  if (rv64_object_is_general_only "$name") 2>/dev/null; then
+    echo "the rv64 machine-code scan accepted \`$3\`" >&2; exit 1
+  fi
+  [ -s "$out/rv64-$name.fp" ] \
+    || { echo "the rv64 machine-code scan did not see \`$3\`" >&2; exit 1; }
+}
+for body in 'fadd.d f1, f2, f3' 'fmv.x.w a0, f1' 'fadd.s fa0, fa1, fa2' \
+  'csrr a0, fcsr' 'csrrw a1, frm, a2' 'csrrs zero, fflags, a2'; do
+  rv64_scan_fixture rv64stranger rv64gc "$body" <<ASM
+.text
+.globl ordinary
+.type ordinary, @function
+ordinary: $body
+ ret
+ASM
+done
+rv64_scan_fixture rv64vlen rv64gcv 'vsetvli a0, a1, e8, m1, ta, ma' <<'ASM'
+.text
+.globl ordinary
+.type ordinary, @function
+ordinary: vsetvli a0, a1, e8, m1, ta, ma
+ ret
+ASM
 rv64_object Rv64VectorZero "$here/KernelProfileFixture/VectorZero.swift"
 rv64_object KCore "$root"/Sources/KCore/*.swift
 echo "kernel profile holds"

@@ -889,6 +889,93 @@ public struct MemorySyncCalls<C: MemoryCallContext>: CallProvider {
     }
   }
 
+  /// Change the protection of every mapping of the caller's address space
+  /// inside `[base, base + length)` to `protection`, which is the
+  /// `Memory.protect` bit set: what the kernel does when it reprotects part
+  /// of a live address space outside the Memory calls. The accounting is
+  /// `Memory.protect`'s own: the range is whole pages, every mapping record
+  /// in it carries the authority the new protection needs, and only the
+  /// translations of the authorities actually lost are revoked before the
+  /// metadata changes. False on any refusal `Memory.protect` answers;
+  /// nothing has changed then.
+  public func protectRangeInCaller(base: UInt64, length: UInt64, protection: UInt64) -> Bool {
+    var words = InlineArray<3, UInt64>(repeating: 0)
+    words[0] = base
+    words[1] = length
+    words[2] = protection
+    return withUnsafeBytes(of: &words) {
+      protect($0.assumingMemoryBound(to: UInt64.self)).status == 0
+    }
+  }
+
+  /// Map `length` whole pages of the already-owned memory object `object`
+  /// from byte `objectOffset` into the caller's address space, the kernel's
+  /// own mapping of an object no user handle names — the loader placing an
+  /// image segment, or a process operation installing part of an address
+  /// space outside the Memory calls. `rights` is the TarwinRights authority
+  /// the mapping record carries: the most a later protection change may
+  /// ever raise the range to, exactly as map derives it from the creator's
+  /// handle. `fixed` is the exact byte address when the placement is fixed;
+  /// otherwise the hint rules of `Memory.map` apply, including the drawn
+  /// placement of a zero hint.
+  ///
+  /// The accounting is `Memory.map`'s own: write and execute never combine,
+  /// the range is whole pages inside the object, the object allows the
+  /// protection, ownership is announced to the object record before the
+  /// mapping is placed and rolled back exactly when the placement fails,
+  /// and a successful map moves the object into the internal ownership
+  /// record so unmapping destroys it when it is the last mapping. Unlike
+  /// the clone paths of the Memory calls, the object is never consumed on
+  /// failure: nil leaves ownership exactly where the caller had it, with no
+  /// mapping metadata changed. `backing` and `queryKoid` are the file
+  /// backing and query identity the internal record carries, both nil and
+  /// zero for an anonymous object the composition created itself.
+  public func mapOwnedObjectInCaller(
+    _ object: MemoryObjectHandle, backing: MemoryFileBacking?, queryKoid: UInt64,
+    objectOffset: UInt64, length: UInt64, protectionBits: UInt64, rights: UInt64,
+    fixed: UInt64?, hint: UInt64, guardBelow: UInt64, guardAbove: UInt64, noCommit: Bool
+  ) -> UInt64? {
+    if protectionBits & MemoryCallConstants.protectionWrite != 0
+      && protectionBits & MemoryCallConstants.protectionExecute != 0
+    {
+      return nil
+    }
+    guard let protection = protection(protectionBits) else { return nil }
+    let pageSize = UInt64(context.memory.objects.pageSize)
+    guard length != 0, length % pageSize == 0, objectOffset % pageSize == 0 else {
+      return nil
+    }
+    cleanupInternalObjects()
+    guard extentContains(object, offset: objectOffset, length: length) else { return nil }
+    guard let allowed = objectAllowsProtection(
+      object, offset: objectOffset, length: length, protection: protection),
+      allowed
+    else { return nil }
+    guard let dynamicBase = dynamicMappingBase(
+      fixed: fixed, hint: hint, length: length, guardBelow: guardBelow, guardAbove: guardAbove)
+    else { return nil }
+    guard context.mappingAdded(object, offset: objectOffset, bytes: length) else { return nil }
+    guard let base = placeMapping(
+      object: object, objectOffset: objectOffset, length: length, protection: protection,
+      readRight: rights & TarwinRights.read != 0,
+      writeRight: rights & TarwinRights.write != 0,
+      executeRight: rights & TarwinRights.execute != 0,
+      fixed: fixed, dynamicBase: dynamicBase,
+      guardBelow: guardBelow, guardAbove: guardAbove, options: 0)
+    else {
+      context.mappingRemoved(object, offset: objectOffset, bytes: length)
+      return nil
+    }
+    guard context.memory.addInternalObject(
+      object, backing: backing, queryKoid: queryKoid, mappedBytes: length, noCommit: noCommit)
+    else {
+      rollbackMapping(base: base, length: length)
+      context.mappingRemoved(object, offset: objectOffset, bytes: length)
+      return nil
+    }
+    return base
+  }
+
   private func unmap(_ words: UnsafeBufferPointer<UInt64>) -> CallResult {
     let base = words[0], length = words[1]
     let pageSize = UInt64(context.memory.objects.pageSize)
