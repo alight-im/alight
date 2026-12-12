@@ -77,6 +77,8 @@ public func receiveDebugNetworkTransportFrame(
   memoryMapRegion: (UInt64) -> (start: UInt64, length: UInt64, type: DebugMemoryType)? = {
     _ in nil
   },
+  eraseFlash: ((UInt64, UInt64) -> Bool)? = nil,
+  writeFlashByte: ((UInt64, UInt8) -> Bool)? = nil,
   emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
 ) -> Bool {
   var interruptRequested = false
@@ -125,6 +127,8 @@ public func receiveDebugNetworkTransportFrame(
         dataOffset: dataOffset,
         memoryMapRegionCount: memoryMapRegionCount,
         memoryMapRegion: memoryMapRegion,
+        eraseFlash: eraseFlash,
+        writeFlashByte: writeFlashByte,
         resumeAll: resumeAll,
         send: { output.write($0) })
       if case .some(.interrupted) = result { interruptRequested = true }

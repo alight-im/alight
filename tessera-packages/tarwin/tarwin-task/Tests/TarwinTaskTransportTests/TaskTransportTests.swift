@@ -177,9 +177,18 @@ import Testing
   let start = TaskCommand.createThread(id: 1, entry: code, argument: 0, stack: stack, tls: data)
   try #require(try send(start) == KERN_SUCCESS)
   #expect(try send(start) == KERN_INVALID_ARGUMENT)
-  let realtime = ThreadRealtimeContract(
+  let exactRealtime = ThreadRealtimeContract(
+    period: 20_000_000, computation: 5_000_000, constraint: 10_000_000)!
+  let replacementRealtime = ThreadRealtimeContract(
+    period: 20_000_000, computation: 10_000_000, constraint: 10_000_000)!
+  let narrowRealtime = ThreadRealtimeContract(
     period: 20_000_000, computation: 100_000, constraint: 10_000_000)!
-  #expect(try send(.setThreadPolicy(id: 1, policy: .realtime(realtime))) == KERN_NOT_SUPPORTED)
+  let inexactRealtime = ThreadRealtimeContract(
+    period: 20_000_001, computation: 5_000_000, constraint: 10_000_000)!
+  #expect(try send(.setThreadPolicy(id: 1, policy: .realtime(exactRealtime))) == KERN_SUCCESS)
+  #expect(try send(.setThreadPolicy(id: 1, policy: .realtime(replacementRealtime))) == KERN_SUCCESS)
+  #expect(try send(.setThreadPolicy(id: 1, policy: .realtime(narrowRealtime))) == KERN_NOT_SUPPORTED)
+  #expect(try send(.setThreadPolicy(id: 1, policy: .realtime(inexactRealtime))) == KERN_NOT_SUPPORTED)
   #expect(try send(.setThreadPolicy(id: 1, policy: .default)) == KERN_SUCCESS)
   let registers = InlineArray<31, UInt64>(repeating: 0)
   #expect(try send(.setThreadState(id: 1, state: TaskThreadState(

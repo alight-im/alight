@@ -62,8 +62,12 @@ Thread policy values are 0 user-interactive, 1 realtime time constraint,
 2 default, 3 background, 4 user-initiated and 5 utility. Non-realtime
 policies carry zero period, computation and constraint. A realtime policy
 requires a nonzero computation no larger than its constraint, which is no
-larger than the period; all three are scaled to Mach absolute-time units by
-the task host. The Swift command type represents the policy as
+larger than the period; all three must convert exactly to Mach absolute-time
+units, because truncating the conversion would silently change the contract.
+After XNU accepts a realtime write, the task host reads the time-constraint
+record back and acknowledges only an exact period, computation, constraint and
+preemptible bit; otherwise it restores the prior realtime state or standard
+scheduling before refusing. The Swift command type represents the policy as
 `TaskThreadPolicy`: realtime commands carry a validated
 `ThreadRealtimeContract`, non-realtime classes carry no scalar triple, and the
 canonical 24-byte realtime wire codec supplies the three realtime fields.

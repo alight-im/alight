@@ -92,6 +92,47 @@ public func debugMemoryMapForbidsPatch(
   return true
 }
 
+/// Whether the composition's memory-map evidence proves every byte of the
+/// range `[address, address + length)` is flash memory. True only when a
+/// valid memory map exists, the range is nonzero and does not wrap the
+/// address space, and contiguous `flash` regions cover the whole range —
+/// abutting flash regions are one continuous flash extent because a block
+/// operation does not care which region record named its bytes. False for
+/// any hole, `ram` or `rom` byte inside the range and whenever no valid
+/// map exists at all: the flash commands mutate memory in blocks a byte
+/// write cannot undo, so they run only where the composition's own region
+/// evidence already proves the operation's exact backing.
+public func debugMemoryMapContainsOnlyFlash(
+  regionCount: UInt64,
+  region: (UInt64) -> (start: UInt64, length: UInt64, type: DebugMemoryType)?,
+  address: UInt64, length: UInt64
+) -> Bool {
+  guard length != 0, regionCount != 0,
+    validDebugMemoryMap(regionCount: regionCount, region: region),
+    length - 1 <= 0xffff_ffff_ffff_ffff - address
+  else { return false }
+  let end = address + length  // exclusive, cannot wrap now
+  var cursor = address
+  var index: UInt64 = 0
+  while index < regionCount {
+    guard let span = region(index) else { return false }
+    let spanEnd = span.start + span.length  // validation proved no wrap
+    if spanEnd <= cursor {
+      index += 1
+      continue
+    }
+    if span.start >= end { break }
+    // The region overlaps the uncovered remainder [cursor, end). It covers
+    // it only when it is flash beginning at or before the cursor; anything
+    // else is a hole or memory the block operations do not back.
+    if span.type != .flash || span.start > cursor { return false }
+    cursor = spanEnd
+    if cursor >= end { return true }
+    index += 1
+  }
+  return false
+}
+
 func emitDebugXmlAscii(_ text: StaticString, _ byte: (UInt8) -> Void) {
   var index = 0
   while index < text.utf8CodeUnitCount {

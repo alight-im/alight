@@ -666,3 +666,100 @@ private func feedThreads(
   #expect(reply("QThreadSuffixSupported") == "OK")
   #expect(reply("g;thread:2;") == "0304")
 }
+
+@Test func flashWriteCrossesTheWireExactlyThroughPacketEscaping() {
+  // The flash commands end to end through the byte pump: framing, checksum
+  // validation and the packet reader's binary unescaping all gate the wire
+  // before one byte programs. The payload carries exactly the four bytes the
+  // protocol must escape — 0x24, 0x23, 0x7d and 0x2a — so the test proves
+  // they cross as data rather than as framing.
+  final class WireFlash {
+    var eraseCalls: [(UInt64, UInt64)] = []
+    var written: [(UInt64, UInt8)] = []
+  }
+  let flash = WireFlash()
+  var transport = DebugTransport()
+  var scratch = [UInt8](repeating: 0, count: 4096)
+  var output: [UInt8] = []
+  let regions: [(start: UInt64, length: UInt64, type: DebugMemoryType)] = [
+    (start: 0x8000_0000, length: 0x1_0000, type: .flash)
+  ]
+  let connected = transport.connect(
+    verifiedDebug: true, exclusiveTransport: true, stopAll: { true })
+  #expect(connected)
+
+  func feedWire(_ bytes: [UInt8]) -> DebugPacketResult? {
+    var result: DebugPacketResult? = nil
+    for byte in bytes {
+      if let completed = transport.receive(
+        byte,
+        savePacketByte: { index, value in scratch[Int(index)] = value },
+        packetByte: { scratch[Int($0)] },
+        registerBytes: 1,
+        getRegisterByte: { _ in 0 },
+        setRegisterByte: { _, _ in true },
+        readMemory: { _ in nil },
+        writeMemory: { _, _ in false },
+        continueAll: { true },
+        stepAll: { true },
+        memoryMapRegionCount: UInt64(regions.count),
+        memoryMapRegion: { index in
+          index < UInt64(regions.count) ? regions[Int(index)] : nil
+        },
+        eraseFlash: { address, length in
+          flash.eraseCalls.append((address, length))
+          return true
+        },
+        writeFlashByte: { address, byte in
+          flash.written.append((address, byte))
+          return true
+        },
+        resumeAll: {},
+        send: { output.append($0) })
+      {
+        result = completed
+      }
+    }
+    return result
+  }
+
+  // vFlashWrite:80000040: followed by the four escaped wire bytes. On the
+  // wire each escaped byte is 0x7d followed by the byte XOR 0x20.
+  var payload = Array("vFlashWrite:80000040:".utf8)
+  for raw: UInt8 in [0x24, 0x23, 0x7d, 0x2a] {
+    payload.append(0x7d)
+    payload.append(raw ^ 0x20)
+  }
+  let result = feedWire(rspPacketBytes(payload))
+  #expect(result == .replied)
+  #expect(unpackTransportReply(output) == "OK")
+  #expect(flash.written.count == 4)
+  #expect(flash.written[0].0 == 0x8000_0040 && flash.written[0].1 == 0x24)
+  #expect(flash.written[1].0 == 0x8000_0041 && flash.written[1].1 == 0x23)
+  #expect(flash.written[2].0 == 0x8000_0042 && flash.written[2].1 == 0x7d)
+  #expect(flash.written[3].0 == 0x8000_0043 && flash.written[3].1 == 0x2a)
+
+  // Erase over the wire mutates exactly once with the packet's numbers, and
+  // vFlashDone answers without touching the machine again.
+  output.removeAll()
+  let erased = feedWire(rspPacket("vFlashErase:80000000,10000"))
+  #expect(erased == .replied)
+  #expect(unpackTransportReply(output) == "OK")
+  #expect(flash.eraseCalls.count == 1)
+  #expect(flash.eraseCalls[0].0 == 0x8000_0000 && flash.eraseCalls[0].1 == 0x1_0000)
+
+  output.removeAll()
+  let done = feedWire(rspPacket("vFlashDone"))
+  #expect(done == .replied)
+  #expect(unpackTransportReply(output) == "OK")
+  #expect(flash.eraseCalls.count == 1 && flash.written.count == 4)
+
+  // A checksum-damaged flash packet never reaches the machine: the wire
+  // gates before dispatch exactly as for every other packet.
+  output.removeAll()
+  var damaged = rspPacket("vFlashErase:80000000,10000")
+  damaged[damaged.count - 1] = damaged[damaged.count - 1] == 48 ? 49 : 48
+  let dropped = feedWire(damaged)
+  #expect(dropped == nil)
+  #expect(flash.eraseCalls.count == 1)
+}

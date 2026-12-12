@@ -80,7 +80,9 @@ public func pollDebugSerialTransport<Registers: DebugSerialRegisters>(
   memoryMapRegionCount: UInt64 = 0,
   memoryMapRegion: (UInt64) -> (start: UInt64, length: UInt64, type: DebugMemoryType)? = {
     _ in nil
-  }
+  },
+  eraseFlash: ((UInt64, UInt64) -> Bool)? = nil,
+  writeFlashByte: ((UInt64, UInt8) -> Bool)? = nil
 ) -> Bool {
   drainDebugSerialOutput(line: line, output: &output)
   guard let input = line.receive() else { return false }
@@ -132,6 +134,8 @@ public func pollDebugSerialTransport<Registers: DebugSerialRegisters>(
     dataOffset: dataOffset,
     memoryMapRegionCount: memoryMapRegionCount,
     memoryMapRegion: memoryMapRegion,
+    eraseFlash: eraseFlash,
+    writeFlashByte: writeFlashByte,
     resumeAll: resumeAll,
     send: { output.write($0) })
   if case .some(.interrupted) = result { interruptRequested = true }

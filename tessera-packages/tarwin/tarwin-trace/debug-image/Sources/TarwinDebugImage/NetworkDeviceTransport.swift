@@ -87,7 +87,9 @@ public func pollDebugNetworkDeviceTransport<Device: PolledNetworkDevice & ~Copya
   memoryMapRegionCount: UInt64 = 0,
   memoryMapRegion: (UInt64) -> (start: UInt64, length: UInt64, type: DebugMemoryType)? = {
     _ in nil
-  }
+  },
+  eraseFlash: ((UInt64, UInt64) -> Bool)? = nil,
+  writeFlashByte: ((UInt64, UInt8) -> Bool)? = nil
 ) -> DebugNetworkDevicePollResult {
   var transmissionFailed = false
   var interruptRequested = false
@@ -150,6 +152,8 @@ public func pollDebugNetworkDeviceTransport<Device: PolledNetworkDevice & ~Copya
         dataOffset: dataOffset,
         memoryMapRegionCount: memoryMapRegionCount,
         memoryMapRegion: memoryMapRegion,
+        eraseFlash: eraseFlash,
+        writeFlashByte: writeFlashByte,
         emitFrame: { length, byte in
           if !device.transmitFrame(length: length, byte: byte) {
             transmissionFailed = true

@@ -1310,6 +1310,268 @@ func scanDebugThreadExtendedInfoRequest(
   return .thread(thread)
 }
 
+/// Skip one scalar JSON leaf value. `debugJSONSkipValue` uses this after
+/// proving value position; strings, numbers and literals remain exact leaves
+/// even when they occur inside nested ignored extension input.
+func debugJSONSkipScalarValue(
+  _ n: UInt64, _ get: (UInt64) -> UInt8, _ cursor: inout UInt64
+) -> Bool {
+  debugJSONSkipWhitespace(n, get, &cursor)
+  guard cursor < n else { return false }
+  let byte = get(cursor)
+  if byte == 34 {  // "
+    guard let string = debugJSONStringEnd(n, get, cursor) else { return false }
+    cursor = string.end + 1
+    return true
+  }
+  if byte == 45 || (byte >= 48 && byte <= 57) {
+    return debugJSONSkipNumber(n, get, &cursor)
+  }
+  if byte == 116 { return debugJSONConsumeLiteral(n, get, &cursor, "true") }  // t
+  if byte == 102 { return debugJSONConsumeLiteral(n, get, &cursor, "false") }  // f
+  if byte == 110 { return debugJSONConsumeLiteral(n, get, &cursor, "null") }  // n
+  return false
+}
+
+/// Fixed typed container state for the nonrecursive JSON value parser. The
+/// deepest value this packet can spell is 2,030 nested empty arrays: the
+/// twenty-byte command prefix, the shortest outer object containing thread one
+/// and an empty-name extension member, and the final object close cost
+/// thirty-six bytes, while every additional array level needs one opening and
+/// one closing byte in the 4,096-byte input packet. Four bits of state per
+/// possible level are therefore exact rather than an artificial depth limit:
+/// bit three records object rather than array and the low three bits record
+/// the container grammar state. The stack is fixed storage because a stopped
+/// kernel debugger cannot grow recursion or heap memory in response to
+/// debugger-controlled nesting.
+struct DebugJSONContainerStack {
+  var bytes = InlineArray<1_015, UInt8>(repeating: 0)
+
+  mutating func set(_ depth: UInt64, _ value: UInt8) {
+    let byteIndex = Int(depth / 2)
+    if depth & 1 == 0 {
+      bytes[byteIndex] = (bytes[byteIndex] & 0xf0) | (value & 0x0f)
+    } else {
+      bytes[byteIndex] = (bytes[byteIndex] & 0x0f) | (value << 4)
+    }
+  }
+
+  func get(_ depth: UInt64) -> UInt8 {
+    let byte = bytes[Int(depth / 2)]
+    return depth & 1 == 0 ? byte & 0x0f : byte >> 4
+  }
+}
+
+/// Skip one complete JSON value of any shape. The iterative states are:
+/// 0 expecting the first element/member or a close, 1 after a complete
+/// element/member value, 2 expecting the next element/member after a comma,
+/// 3 expecting an object colon and 4 expecting an object member value. Only
+/// bit three of the stored nibble distinguishes array from object. Scalars use
+/// the exact grammar above; container boundaries, strings, commas and colons
+/// are all proved here, so ignored extension values cannot smuggle malformed
+/// punctuation into the outer object.
+func debugJSONSkipValue(_ n: UInt64, _ get: (UInt64) -> UInt8, _ cursor: inout UInt64) -> Bool {
+  // Most extension values documented for this packet are scalar library
+  // offsets. Prove those leaves without paying the fixed container-stack
+  // initialization cost; nested input still uses the complete iterative
+  // grammar below.
+  debugJSONSkipWhitespace(n, get, &cursor)
+  guard cursor < n else { return false }
+  if get(cursor) != 123 && get(cursor) != 91 {  // neither { nor [
+    return debugJSONSkipScalarValue(n, get, &cursor)
+  }
+  var stack = DebugJSONContainerStack()
+  var depth: UInt64 = 0
+  var needValue = true
+  var completedValue = false
+
+  while true {
+    if needValue {
+      debugJSONSkipWhitespace(n, get, &cursor)
+      guard cursor < n else { return false }
+      let byte = get(cursor)
+      if byte == 123 || byte == 91 {  // { or [
+        // 2,030 levels exactly fill the shortest representable request at the
+        // protocol input bound. This guard therefore cannot refuse a valid
+        // packet; it only prevents unsigned depth arithmetic from ever running
+        // outside the fixed state storage for impossible oversized input.
+        guard depth < 2_030 else { return false }
+        stack.set(depth, byte == 123 ? 8 : 0)  // object bit plus state 0
+        depth += 1
+        cursor += 1
+        needValue = false
+        completedValue = false
+        continue
+      }
+      guard debugJSONSkipScalarValue(n, get, &cursor) else { return false }
+      needValue = false
+      completedValue = true
+    }
+
+    if completedValue {
+      if depth == 0 { return true }
+      let parent = stack.get(depth - 1)
+      let object = parent & 8 != 0
+      let state = parent & 7
+      if object {
+        // A value inside an object is complete only in member-value state.
+        guard state == 4 else { return false }
+      } else {
+        // A value inside an array is complete as either the first element or
+        // the element after a comma.
+        guard state == 0 || state == 2 else { return false }
+      }
+      stack.set(depth - 1, (object ? 8 : 0) | 1)
+      completedValue = false
+    }
+
+    guard depth != 0 else { return false }
+    let container = stack.get(depth - 1)
+    let object = container & 8 != 0
+    let state = container & 7
+    debugJSONSkipWhitespace(n, get, &cursor)
+    guard cursor < n else { return false }
+
+    if object {
+      switch state {
+      case 0, 2:
+        // State zero also permits the empty object. State two is after a
+        // comma, where a close would be a trailing comma and is malformed.
+        if state == 0, get(cursor) == 125 {  // }
+          cursor += 1
+          depth -= 1
+          completedValue = true
+          continue
+        }
+        guard let key = debugJSONStringEnd(n, get, cursor) else { return false }
+        cursor = key.end + 1
+        stack.set(depth - 1, 8 | 3)
+      case 3:
+        guard get(cursor) == 58 else { return false }  // :
+        cursor += 1
+        stack.set(depth - 1, 8 | 4)
+      case 4:
+        needValue = true
+      case 1:
+        if get(cursor) == 44 {  // ,
+          cursor += 1
+          stack.set(depth - 1, 8 | 2)
+        } else {
+          guard get(cursor) == 125 else { return false }  // }
+          cursor += 1
+          depth -= 1
+          completedValue = true
+        }
+      default:
+        return false
+      }
+    } else {
+      switch state {
+      case 0:
+        if get(cursor) == 93 {  // ]
+          cursor += 1
+          depth -= 1
+          completedValue = true
+        } else {
+          needValue = true
+        }
+      case 2:
+        // A close here would be a trailing comma after the previous element.
+        needValue = true
+      case 1:
+        if get(cursor) == 44 {  // ,
+          cursor += 1
+          stack.set(depth - 1, 2)
+        } else {
+          guard get(cursor) == 93 else { return false }  // ]
+          cursor += 1
+          depth -= 1
+          completedValue = true
+        }
+      default:
+        return false
+      }
+    }
+  }
+}
+
+/// Read the positive decimal integer value of the required `thread` member.
+/// Thread identity is an integer, not an approximate JSON number: fractions,
+/// exponents, signs and overflow are malformed rather than truncated.
+func debugJSONThreadNumber(
+  _ n: UInt64, _ get: (UInt64) -> UInt8, _ cursor: inout UInt64
+) -> UInt64? {
+  guard cursor < n else { return nil }
+  let first = get(cursor)
+  guard first >= 48 && first <= 57 else { return nil }
+  if first == 48 {
+    cursor += 1
+    return 0
+  }
+  var value: UInt64 = 0
+  while cursor < n {
+    let digit = get(cursor)
+    guard digit >= 48 && digit <= 57 else { break }
+    let decimal = UInt64(digit - 48)
+    guard value <= (UInt64.max - decimal) / 10 else { return nil }
+    value = value * 10 + decimal
+    cursor += 1
+  }
+  return value
+}
+
+enum DebugThreadExtendedInfoScan {
+  case malformed
+  case thread(UInt64)
+}
+
+/// Scan LLDB's `jThreadExtendedInfo` object. The required `thread` member is
+/// one positive decimal integer. Additional members are the extension space
+/// documented for LLDB's thread-specific-library offsets and are ignored
+/// after their complete JSON values are proved; duplicate `thread` members,
+/// missing members and trailing input are malformed rather than interpreted
+/// by prefix. The scan allocates nothing and never decodes unknown key text.
+func scanDebugThreadExtendedInfoRequest(
+  _ n: UInt64, _ get: (UInt64) -> UInt8, start: UInt64
+) -> DebugThreadExtendedInfoScan {
+  var cursor = start
+  debugJSONSkipWhitespace(n, get, &cursor)
+  guard cursor < n, get(cursor) == 123 else { return .malformed }  // {
+  cursor += 1
+  var seenThread = false
+  var thread: UInt64 = 0
+  while true {
+    debugJSONSkipWhitespace(n, get, &cursor)
+    guard let key = debugJSONStringEnd(n, get, cursor) else { return .malformed }
+    let isThread = debugJSONStringEquals(get, cursor + 1, key.end, "thread")
+    cursor = key.end + 1
+    debugJSONSkipWhitespace(n, get, &cursor)
+    guard cursor < n, get(cursor) == 58 else { return .malformed }  // :
+    cursor += 1
+    debugJSONSkipWhitespace(n, get, &cursor)
+    if isThread {
+      guard !seenThread, let value = debugJSONThreadNumber(n, get, &cursor)
+      else { return .malformed }
+      seenThread = true
+      thread = value
+    } else {
+      guard debugJSONSkipValue(n, get, &cursor) else { return .malformed }
+    }
+    debugJSONSkipWhitespace(n, get, &cursor)
+    guard cursor < n else { return .malformed }
+    if get(cursor) == 44 {  // ,
+      cursor += 1
+      continue
+    }
+    guard get(cursor) == 125 else { return .malformed }  // }
+    cursor += 1
+    break
+  }
+  debugJSONSkipWhitespace(n, get, &cursor)
+  guard cursor == n, seenThread, thread != 0 else { return .malformed }
+  return .thread(thread)
+}
+
 /// Compare one already boundary-validated JSON string with an ASCII key.
 /// Escapes are decoded before comparison because JSON string equality is
 /// semantic rather than a property of one spelling: `\u0065` is ASCII `e`.
@@ -1905,6 +2167,8 @@ public func handleDebugPacket(
   memoryMapRegion: (UInt64) -> (start: UInt64, length: UInt64, type: DebugMemoryType)? = {
     _ in nil
   },
+  eraseFlash: ((UInt64, UInt64) -> Bool)? = nil,
+  writeFlashByte: ((UInt64, UInt8) -> Bool)? = nil,
   send: (UInt8) -> Void
 ) -> DebugPacketResult {
   if n == 0 || n > 4096 { return .ignored }
@@ -3217,6 +3481,101 @@ public func handleDebugPacket(
     finishSimpleReply(
       changed ? 1 : 2, send, errorDetail: "breakpoint operation failed",
       errorStrings: session.errorStringsEnabled)
+    return .replied
+  }
+  if command == 118 && n >= 7 && packetStartsWith(n, get, "vFlash") {
+    // The flash commands are one feature: erase and write are meaningless
+    // without each other, because flash memory can be programmed only in
+    // erased blocks. The feature exists exactly when the composition
+    // supplies both accessors; a partial composition is no flash evidence,
+    // and the packets remain the protocol's unsupported empty reply.
+    // Range evidence is the composition memory map's: erasing or
+    // reprogramming blocks a byte write cannot undo runs only where the
+    // map itself proves every byte of the range is flash.
+    let flashAvailable = eraseFlash != nil && writeFlashByte != nil
+    if n == 10 && packetStartsWith(n, get, "vFlashDone") {
+      // Every write this stub accepts completes synchronously before its
+      // reply, so the batch terminator has no deferred work to flush. Its
+      // answer is exact whenever the feature exists.
+      finishSimpleReply(flashAvailable ? 1 : 0, send)
+      return .replied
+    }
+    if n > 12 && packetStartsWith(n, get, "vFlashErase:") {
+      guard flashAvailable, let eraseFlash else {
+        finishSimpleReply(0, send)
+        return .replied
+      }
+      let address = scanHex(n, get, 12)
+      guard address.valid, address.next < n, get(address.next) == 44 else {  // ,
+        finishSimpleReply(2, send)
+        return .replied
+      }
+      let length = scanHex(n, get, address.next + 1)
+      guard length.valid, length.next == n else {
+        finishSimpleReply(2, send)
+        return .replied
+      }
+      guard debugMemoryMapContainsOnlyFlash(
+        regionCount: memoryMapRegionCount, region: memoryMapRegion,
+        address: address.value, length: length.value)
+      else {
+        // A wrapping, empty or non-flash range changes no byte of the
+        // machine: block erasure where the map names ram, rom or a hole is
+        // not the operation the debugger's memory-map reading negotiated.
+        finishSimpleReply(
+          2, send, errorDetail: "memory is not writable",
+          errorStrings: session.errorStringsEnabled)
+        return .replied
+      }
+      let erased = eraseFlash(address.value, length.value)
+      finishSimpleReply(
+        erased ? 1 : 2, send, errorDetail: "flash erase failed",
+        errorStrings: session.errorStringsEnabled)
+      return .replied
+    }
+    if n > 11 && packetStartsWith(n, get, "vFlashWrite:") {
+      guard flashAvailable, let writeFlashByte else {
+        finishSimpleReply(0, send)
+        return .replied
+      }
+      let address = scanHex(n, get, 12)
+      guard address.valid, address.next < n, get(address.next) == 58 else {  // :
+        finishSimpleReply(2, send)
+        return .replied
+      }
+      let data = address.next + 1
+      let dataBytes = n - data
+      if dataBytes == 0 {
+        // Programming zero bytes is the wire operation's successful
+        // no-access form, exactly as the empty fill pattern of QMemTags.
+        finishSimpleReply(1, send)
+        return .replied
+      }
+      guard debugMemoryMapContainsOnlyFlash(
+        regionCount: memoryMapRegionCount, region: memoryMapRegion,
+        address: address.value, length: dataBytes)
+      else {
+        finishSimpleReply(
+          2, send, errorDetail: "memory is not writable",
+          errorStrings: session.errorStringsEnabled)
+        return .replied
+      }
+      // Every byte programs ascending while the machine is stopped. A byte
+      // the machine refuses cannot be rolled back — flash has no
+      // transactionality — so a failure answer after a written prefix is
+      // exact machine evidence rather than damage to hide.
+      var offset: UInt64 = 0
+      var wrote = true
+      while offset < dataBytes {
+        if !writeFlashByte(address.value + offset, get(data + offset)) { wrote = false }
+        offset += 1
+      }
+      finishSimpleReply(
+        wrote ? 1 : 2, send, errorDetail: "flash write failed",
+        errorStrings: session.errorStringsEnabled)
+      return .replied
+    }
+    finishSimpleReply(0, send)
     return .replied
   }
   if command == 118 && n >= 5 && get(1) == 67 && get(2) == 111 && get(3) == 110

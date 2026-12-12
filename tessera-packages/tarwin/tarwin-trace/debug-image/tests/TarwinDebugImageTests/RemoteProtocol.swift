@@ -2346,3 +2346,318 @@ func registerSaveRestoreFailuresCarryNegotiatedErrorDetail() {
   #expect(machine.send("QRestoreRegisterState:1") == "OK")
   #expect(machine.send("QSaveRegisterState") == "5")
 }
+
+
+// §28.5 vFlashErase/vFlashWrite/vFlashDone evidence. The harness models one
+// machine whose flash accessors record every operation; memory-map regions
+// are composition facts supplied per case.
+private final class FlashMachine {
+  init() {}
+  var eraseCalls: [(address: UInt64, length: UInt64)] = []
+  var writeCalls: [(address: UInt64, byte: UInt8)] = []
+  var eraseResult = true
+  var writeResult = true
+}
+
+private func runFlash(
+  _ bytes: [UInt8],
+  session: RemoteStop,
+  regions: [(start: UInt64, length: UInt64, type: DebugMemoryType)],
+  machine: FlashMachine,
+  supplyAccessors: Bool = true
+) -> (DebugPacketResult, [UInt8]) {
+  var output: [UInt8] = []
+  var session = session
+  let erase: ((UInt64, UInt64) -> Bool)? = supplyAccessors ? { address, length in
+    machine.eraseCalls.append((address, length))
+    return machine.eraseResult
+  } : nil
+  let write: ((UInt64, UInt8) -> Bool)? = supplyAccessors ? { address, byte in
+    machine.writeCalls.append((address, byte))
+    return machine.writeResult
+  } : nil
+  let result = handleDebugPacket(
+    &session, UInt64(bytes.count), { bytes[Int($0)] },
+    registerBytes: 1,
+    getRegisterByte: { _ in 0 },
+    setRegisterByte: { _, _ in true },
+    readMemory: { _ in nil },
+    writeMemory: { _, _ in false },
+    continueAll: { true },
+    stepAll: { true },
+    memoryMapRegionCount: UInt64(regions.count),
+    memoryMapRegion: { index in
+      index < UInt64(regions.count) ? regions[Int(index)] : nil
+    },
+    eraseFlash: erase,
+    writeFlashByte: write,
+    send: { output.append($0) })
+  return (result, output)
+}
+
+private func runFlash(
+  _ text: String,
+  session: RemoteStop,
+  regions: [(start: UInt64, length: UInt64, type: DebugMemoryType)],
+  machine: FlashMachine,
+  supplyAccessors: Bool = true
+) -> (DebugPacketResult, [UInt8]) {
+  runFlash(
+    packetBytes(text), session: session, regions: regions, machine: machine,
+    supplyAccessors: supplyAccessors)
+}
+
+private let flashTestRegions: [(start: UInt64, length: UInt64, type: DebugMemoryType)] = [
+  (start: 0x0000, length: 0x1000, type: .ram),
+  (start: 0x8000_0000, length: 0x0001_0000, type: .flash),
+  (start: 0x8001_0000, length: 0x0001_0000, type: .flash),
+  (start: 0xc000_0000, length: 0x1000, type: .rom),
+]
+
+@Test
+func flashCommandsAreUnsupportedWithoutBothCompositionAccessors() {
+  var machine = FlashMachine()
+  let session = stoppedSession()
+  // No accessors: the whole feature is absent and every flash packet is the
+  // protocol's unsupported empty reply, exactly like any unimplemented
+  // packet, never an error that would imply the operation was understood.
+  var result = runFlash(
+    "vFlashErase:80000000,1000", session: session, regions: flashTestRegions,
+    machine: machine, supplyAccessors: false)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+  result = runFlash(
+    "vFlashDone", session: session, regions: flashTestRegions,
+    machine: machine, supplyAccessors: false)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+  #expect(machine.eraseCalls.isEmpty && machine.writeCalls.isEmpty)
+  // Unknown vFlash forms stay unsupported whether or not the feature exists.
+  result = runFlash(
+    "vFlashX", session: session, regions: flashTestRegions, machine: machine)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+  result = runFlash(
+    "vFlash", session: session, regions: flashTestRegions, machine: machine)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+}
+
+@Test
+func flashDoneAnswersExactlyWhenTheFeatureExists() {
+  var machine = FlashMachine()
+  let session = stoppedSession()
+  let result = runFlash(
+    "vFlashDone", session: session, regions: flashTestRegions, machine: machine)
+  #expect(result.0 == .replied && unpack(result.1) == "OK")
+  // Trailing bytes are not the exact packet.
+  var trailing = runFlash(
+    "vFlashDoneX", session: session, regions: flashTestRegions, machine: machine)
+  #expect(trailing.0 == .replied && unpack(trailing.1) == "")
+}
+
+@Test
+func flashEraseRunsOnlyInsideMapProvenFlash() {
+  var machine = FlashMachine()
+  let session = stoppedSession()
+  // A whole valid flash range erases exactly once with the packet's exact
+  // numbers, including across abutting flash regions, which are one
+  // continuous flash extent to a block operation.
+  var result = runFlash(
+    "vFlashErase:80000000,20000", session: session, regions: flashTestRegions,
+    machine: machine)
+  #expect(result.0 == .replied && unpack(result.1) == "OK")
+  #expect(machine.eraseCalls.count == 1)
+  #expect(machine.eraseCalls[0].address == 0x8000_0000 && machine.eraseCalls[0].length == 0x2_0000)
+
+  // A range running one byte past the contiguous flash end refuses the
+  // whole operation before any block of the machine changes.
+  machine.eraseCalls.removeAll()
+  result = runFlash(
+    "vFlashErase:8001f000,2000", session: session, regions: flashTestRegions,
+    machine: machine)
+  #expect(result.0 == .replied && unpack(result.1) == "E01")
+  #expect(machine.eraseCalls.isEmpty)
+
+  // A hole, rom and a zero length are not flash evidence either.
+  result = runFlash(
+    "vFlashErase:90000000,1000", session: session, regions: flashTestRegions,
+    machine: machine)
+  #expect(result.0 == .replied && unpack(result.1) == "E01")
+  result = runFlash(
+    "vFlashErase:c0000000,100", session: session, regions: flashTestRegions,
+    machine: machine)
+  #expect(result.0 == .replied && unpack(result.1) == "E01")
+  result = runFlash(
+    "vFlashErase:80000000,0", session: session, regions: flashTestRegions,
+    machine: machine)
+  #expect(result.0 == .replied && unpack(result.1) == "E01")
+  #expect(machine.eraseCalls.isEmpty)
+
+  // A wrapping range is malformed evidence, not a short erase.
+  result = runFlash(
+    "vFlashErase:fffffffffffffff0,20", session: session, regions: flashTestRegions,
+    machine: machine)
+  #expect(result.0 == .replied && unpack(result.1) == "E01")
+  #expect(machine.eraseCalls.isEmpty)
+
+  // Without a valid memory map no range is flash-proven at all.
+  result = runFlash(
+    "vFlashErase:80000000,1000", session: session, regions: [], machine: machine)
+  #expect(result.0 == .replied && unpack(result.1) == "E01")
+  #expect(machine.eraseCalls.isEmpty)
+}
+
+@Test
+func flashEraseMalformedFieldsAndMachineFailureAreExactErrors() {
+  var machine = FlashMachine()
+  let session = stoppedSession()
+  var result = runFlash(
+    "vFlashErase:80000000", session: session, regions: flashTestRegions, machine: machine)
+  #expect(result.0 == .replied && unpack(result.1) == "E01")
+  result = runFlash(
+    "vFlashErase:80000000,", session: session, regions: flashTestRegions, machine: machine)
+  #expect(result.0 == .replied && unpack(result.1) == "E01")
+  result = runFlash(
+    "vFlashErase:8000000z,1000", session: session, regions: flashTestRegions, machine: machine)
+  #expect(result.0 == .replied && unpack(result.1) == "E01")
+  result = runFlash(
+    "vFlashErase:80000000,1000,0", session: session, regions: flashTestRegions, machine: machine)
+  #expect(result.0 == .replied && unpack(result.1) == "E01")
+  #expect(machine.eraseCalls.isEmpty)
+
+  // The machine's own refusal is the operation's error, never a success.
+  machine.eraseResult = false
+  result = runFlash(
+    "vFlashErase:80000000,1000", session: session, regions: flashTestRegions, machine: machine)
+  #expect(result.0 == .replied && unpack(result.1) == "E01")
+  #expect(machine.eraseCalls.count == 1)
+}
+
+@Test
+func flashWriteProgramsAscendingBytesInsideProvenFlash() {
+  var machine = FlashMachine()
+  let session = stoppedSession()
+  // Two binary bytes program in ascending order through the composition
+  // accessor. The binary payload is already unescaped by the packet reader.
+  var payload = packetBytes("vFlashWrite:80000010:")
+  payload.append(contentsOf: [0xde, 0xad])
+  var result = runFlash(
+    payload, session: session, regions: flashTestRegions, machine: machine)
+  #expect(result.0 == .replied && unpack(result.1) == "OK")
+  #expect(machine.writeCalls.count == 2)
+  #expect(machine.writeCalls[0].address == 0x8000_0010 && machine.writeCalls[0].byte == 0xde)
+  #expect(machine.writeCalls[1].address == 0x8000_0011 && machine.writeCalls[1].byte == 0xad)
+
+  // Zero bytes are the wire operation's successful no-access form and touch
+  // nothing.
+  machine.writeCalls.removeAll()
+  result = runFlash(
+    "vFlashWrite:80000010:", session: session, regions: flashTestRegions, machine: machine)
+  #expect(result.0 == .replied && unpack(result.1) == "OK")
+  #expect(machine.writeCalls.isEmpty)
+
+  // Bytes past the flash end refuse the whole write before one byte is
+  // programmed.
+  payload = packetBytes("vFlashWrite:8001fff0:")
+  payload.append(contentsOf: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17])
+  result = runFlash(
+    payload, session: session, regions: flashTestRegions, machine: machine)
+  #expect(result.0 == .replied && unpack(result.1) == "E01")
+  #expect(machine.writeCalls.isEmpty)
+
+  // Ram is never flash-write evidence.
+  payload = packetBytes("vFlashWrite:0:")
+  payload.append(0xaa)
+  result = runFlash(
+    payload, session: session, regions: flashTestRegions, machine: machine)
+  #expect(result.0 == .replied && unpack(result.1) == "E01")
+  #expect(machine.writeCalls.isEmpty)
+
+  // A machine refusal after a written prefix is exact evidence: the prefix
+  // is real flash state and the error must not pretend it away.
+  machine.writeResult = false
+  payload = packetBytes("vFlashWrite:80000020:")
+  payload.append(contentsOf: [0x11, 0x22])
+  result = runFlash(
+    payload, session: session, regions: flashTestRegions, machine: machine)
+  #expect(result.0 == .replied && unpack(result.1) == "E01")
+  #expect(machine.writeCalls.count == 2)
+
+  // Malformed fields mutate nothing.
+  machine.writeCalls.removeAll()
+  machine.writeResult = true
+  result = runFlash(
+    "vFlashWrite:80000010", session: session, regions: flashTestRegions, machine: machine)
+  #expect(result.0 == .replied && unpack(result.1) == "E01")
+  result = runFlash(
+    "vFlashWrite::aa", session: session, regions: flashTestRegions, machine: machine)
+  #expect(result.0 == .replied && unpack(result.1) == "E01")
+  #expect(machine.writeCalls.isEmpty)
+}
+
+@Test
+func flashFailureDetailsCrossExactlyAfterErrorStringNegotiation() {
+  // OB-206's two detail causes join the negotiated error-string vocabulary:
+  // before negotiation the same failures are the plain numeric reply, after
+  // it they carry the stable hex-encoded detail, and the not-flash refusal
+  // reuses the memory-write vocabulary rather than inventing flash causes.
+  let machine = FlashMachine()
+  machine.eraseResult = false
+  machine.writeResult = false
+  var session = stoppedSession()
+
+  func run(_ text: String) -> String? {
+    let bytes = packetBytes(text)
+    var output: [UInt8] = []
+    _ = handleDebugPacket(
+      &session, UInt64(bytes.count), { bytes[Int($0)] },
+      registerBytes: 1,
+      getRegisterByte: { _ in 0 },
+      setRegisterByte: { _, _ in true },
+      readMemory: { _ in nil },
+      writeMemory: { _, _ in false },
+      continueAll: { true },
+      stepAll: { true },
+      memoryMapRegionCount: UInt64(flashTestRegions.count),
+      memoryMapRegion: { index in
+        index < UInt64(flashTestRegions.count) ? flashTestRegions[Int(index)] : nil
+      },
+      eraseFlash: { address, length in
+        machine.eraseCalls.append((address, length))
+        return machine.eraseResult
+      },
+      writeFlashByte: { address, byte in
+        machine.writeCalls.append((address, byte))
+        return machine.writeResult
+      },
+      send: { output.append($0) })
+    return unpack(output)
+  }
+
+  #expect(run("vFlashErase:80000000,1000") == "E01")
+  #expect(run("QEnableErrorStrings") == "OK")
+  #expect(run("vFlashErase:80000000,1000") == "E01;" + hexEncodedASCII("flash erase failed"))
+
+  // A machine write refusal carries its own detail.
+  var writeBytes = packetBytes("vFlashWrite:80000010:")
+  writeBytes.append(0xaa)
+  var writeOutput: [UInt8] = []
+  _ = handleDebugPacket(
+    &session, UInt64(writeBytes.count), { writeBytes[Int($0)] },
+    registerBytes: 1,
+    getRegisterByte: { _ in 0 },
+    setRegisterByte: { _, _ in true },
+    readMemory: { _ in nil },
+    writeMemory: { _, _ in false },
+    continueAll: { true },
+    stepAll: { true },
+    memoryMapRegionCount: UInt64(flashTestRegions.count),
+    memoryMapRegion: { index in
+      index < UInt64(flashTestRegions.count) ? flashTestRegions[Int(index)] : nil
+    },
+    eraseFlash: { _, _ in false },
+    writeFlashByte: { _, _ in false },
+    send: { writeOutput.append($0) })
+  #expect(unpack(writeOutput) == "E01;" + hexEncodedASCII("flash write failed"))
+
+  // A range the map does not prove flash is the memory-writability refusal,
+  // exactly as the patch commands already report it.
+  #expect(run("vFlashErase:0,100") == "E01;" + hexEncodedASCII("memory is not writable"))
+}

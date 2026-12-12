@@ -166,6 +166,8 @@ public struct DebugTransport: ~Copyable {
     memoryMapRegion: (UInt64) -> (start: UInt64, length: UInt64, type: DebugMemoryType)? = {
       _ in nil
     },
+    eraseFlash: ((UInt64, UInt64) -> Bool)? = nil,
+    writeFlashByte: ((UInt64, UInt8) -> Bool)? = nil,
     resumeAll: () -> Void,
     send: (UInt8) -> Void
   ) -> DebugPacketResult? {
@@ -218,6 +220,8 @@ public struct DebugTransport: ~Copyable {
         reliableTransport: reliableTransport,
         memoryMapRegionCount: memoryMapRegionCount,
         memoryMapRegion: memoryMapRegion,
+        eraseFlash: eraseFlash,
+        writeFlashByte: writeFlashByte,
         send: send)
       if case .startedNoAcknowledge = result { noAcknowledge = true }
       if case .interrupted = result { interruptRequested = true }
