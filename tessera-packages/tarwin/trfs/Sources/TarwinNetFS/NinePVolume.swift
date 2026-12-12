@@ -671,14 +671,14 @@ public final class NinePVolume: WritableVolume {
         guard mode != .noReplace else { throw FsFailure(.exists) }
         return
       }
-      let sourceIsDirectory = node(id).qid.type & 0x80 != 0
+      let sourceIsDirectory = try node(id).qid.type & 0x80 != 0
       var displaced: UInt64?
       var destinationExists = false
       var destinationIsDirectory = false
       do {
         let existing = try lookup(parent: destination, name: newName)
         destinationExists = true
-        destinationIsDirectory = node(existing).qid.type & 0x80 != 0
+        destinationIsDirectory = try node(existing).qid.type & 0x80 != 0
         if mode == .noReplace { throw FsFailure(.exists) }
         if client.dialect != .linux {
           // Base 9P wstat refuses an existing final name. Removing it first

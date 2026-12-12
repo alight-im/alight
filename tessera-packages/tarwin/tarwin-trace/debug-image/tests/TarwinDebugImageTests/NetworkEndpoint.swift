@@ -1976,3 +1976,140 @@ func networkEndpointLiveZeroWindowRefusalsRestartSilenceRetries() {
   #expect(harness.endpoint.phase == .lastAck)
   #expect(harness.emitted.count == 10)
 }
+
+private func icmpEchoFrame(
+  type: UInt8 = 8, code: UInt8 = 0, identifier: UInt16 = 0x1234, sequence: UInt16 = 7,
+  data: [UInt8] = [], damageChecksum: Bool = false,
+  sourceMAC: DebugMacAddress = endpointPeerMAC, sourceIP: UInt32 = endpointPeerIP,
+  destinationMAC: DebugMacAddress = endpointLocalMAC, destinationIP: UInt32 = endpointLocalIP
+) -> [UInt8] {
+  var icmp = [UInt8](repeating: 0, count: 8 + data.count)
+  icmp[0] = type
+  icmp[1] = code
+  icmp[4] = UInt8(identifier >> 8)
+  icmp[5] = UInt8(identifier & 0xff)
+  icmp[6] = UInt8(sequence >> 8)
+  icmp[7] = UInt8(sequence & 0xff)
+  for index in 0..<data.count { icmp[8 + index] = data[index] }
+  let sum = checksumBytes(0, icmp)
+  var checksum = UInt16(~sum & 0xffff)
+  if damageChecksum { checksum ^= 0x0001 }
+  icmp[2] = UInt8(checksum >> 8)
+  icmp[3] = UInt8(checksum & 0xff)
+
+  var frame = [UInt8](repeating: 0, count: 14 + 20 + icmp.count)
+  writeDebugEthernetHeader(
+    destination: destinationMAC, source: sourceMAC, etherType: DebugEtherType.ipv4
+  ) { frame[Int($0)] = $1 }
+  for index in 0..<icmp.count { frame[34 + index] = icmp[index] }
+  #expect(
+    writeDebugIPv4Header(
+      source: sourceIP, destination: destinationIP, proto: 1,
+      identification: 0x3000, timeToLive: 64, payloadBytes: UInt64(icmp.count)
+    ) { frame[Int($0) + 14] = $1 })
+  return frame
+}
+
+@Test
+func networkEndpointAnswersICMPv4EchoWithExactDataReturned() {
+  let harness = EndpointHarness()
+  let data: [UInt8] = (0..<56).map { UInt8(($0 * 7 + 3) & 0xff) }
+  harness.receive(icmpEchoFrame(data: data))
+  #expect(harness.emitted.count == 1)
+  guard let frame = harness.emitted.first,
+    let ethernet = parseDebugEthernetFrame(length: UInt64(frame.count), byte: { frame[Int($0)] }),
+    ethernet.etherType == DebugEtherType.ipv4,
+    let ipv4 = parseDebugIPv4Packet(length: ethernet.payloadBytes, byte: {
+      frame[Int($0 + ethernet.payloadOffset)]
+    })
+  else {
+    Issue.record("echo reply did not parse")
+    return
+  }
+  #expect(ethernet.destination == endpointPeerMAC)
+  #expect(ethernet.source == endpointLocalMAC)
+  #expect(ipv4.proto == 1)
+  #expect(ipv4.source == endpointLocalIP)
+  #expect(ipv4.destination == endpointPeerIP)
+  #expect(ipv4.payloadBytes == 64)
+  let base = Int(ethernet.payloadOffset + ipv4.payloadOffset)
+  #expect(frame[base] == 0)  // echo reply
+  #expect(frame[base + 1] == 0)
+  #expect(frame[base + 4] == 0x12)
+  #expect(frame[base + 5] == 0x34)
+  #expect(frame[base + 6] == 0)
+  #expect(frame[base + 7] == 7)
+  for index in 0..<data.count {
+    #expect(frame[base + 8 + index] == data[index])
+  }
+  // The whole reply message checks out under the internet checksum.
+  var sum: UInt64 = 0
+  for index in stride(from: 0, to: 64, by: 2) {
+    sum &+= UInt64(frame[base + index]) << 8 | UInt64(frame[base + index + 1])
+  }
+  while sum >> 16 != 0 { sum = (sum & 0xffff) + (sum >> 16) }
+  #expect(sum & 0xffff == 0xffff)
+  // The 92-byte answer exceeds Ethernet's minimum without padding games.
+  #expect(frame.count == 14 + 20 + 64)
+}
+
+@Test
+func networkEndpointPadsAMinimalICMPv4EchoReplyToTheWire() {
+  let harness = EndpointHarness()
+  harness.receive(icmpEchoFrame())
+  #expect(harness.emitted.count == 1)
+  guard let frame = harness.emitted.first else { return }
+  #expect(frame.count == 60)
+  guard let ethernet = parseDebugEthernetFrame(length: UInt64(frame.count), byte: { frame[Int($0)] }),
+    let ipv4 = parseDebugIPv4Packet(length: ethernet.payloadBytes, byte: {
+      frame[Int($0 + ethernet.payloadOffset)]
+    })
+  else {
+    Issue.record("padded echo reply did not parse")
+    return
+  }
+  #expect(ipv4.payloadBytes == 8)
+}
+
+@Test
+func networkEndpointDropsICMPv4InputThatIsNotAValidEchoRequest() {
+  let harness = EndpointHarness()
+  harness.receive(icmpEchoFrame(damageChecksum: true))
+  harness.receive(icmpEchoFrame(type: 0))   // an echo reply is not a request
+  harness.receive(icmpEchoFrame(type: 3))   // destination unreachable
+  harness.receive(icmpEchoFrame(type: 8, code: 1))
+  // A broadcast-hardware echo never reaches the IPv4 admission, and a
+  // unicast frame to another station is not this endpoint's evidence either.
+  harness.receive(icmpEchoFrame(destinationMAC: 0xffff_ffff_ffff))
+  harness.receive(icmpEchoFrame(destinationMAC: endpointMac(0x02, 0, 0, 0, 0, 9)))
+  harness.receive(icmpEchoFrame(destinationIP: endpointIP(10, 0, 2, 99)))
+  // A broadcast or multicast IPv4 destination never produces a reply even
+  // when the frame itself was unicasts to this station.
+  harness.receive(icmpEchoFrame(destinationIP: endpointIP(10, 0, 2, 255)))
+  harness.receive(icmpEchoFrame(destinationIP: endpointIP(224, 0, 0, 1)))
+  #expect(harness.emitted.isEmpty)
+}
+
+@Test
+func networkEndpointICMPv4EchoDoesNotDisturbTheDebuggerConnection() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.emitted.removeAll()
+  harness.receive(icmpEchoFrame(data: [1, 2, 3]))
+  #expect(harness.emitted.count == 1)
+  #expect(harness.endpoint.phase == .established)
+  #expect(harness.disconnects == 0)
+
+  harness.reply = { byte in byte == 97 ? [120] : [] }
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [97]))
+  #expect(harness.received == [97])
+  guard let data = parseEndpointFrame(harness.emitted.last ?? []) else {
+    Issue.record("post-echo data reply did not parse")
+    return
+  }
+  #expect(data.tcp.payloadBytes == 1)
+  #expect(data.tcp.sequence == 5001)
+}

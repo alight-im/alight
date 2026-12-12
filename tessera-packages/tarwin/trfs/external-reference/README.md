@@ -164,15 +164,19 @@ stream. Every other client operation uses the unmodified upstream helper.
 - `tools/aio9p_client.py` drives the production `NinePServer` as a real
   subprocess over a socket pair: exact-version negotiation, attach, fid
   cloning, create, contiguous and sparse positional writes through the
-  unmodified upstream write helper, exact reads, directory enumeration
-  parsed by the package's own stat record parser, a multi-component walk,
-  removal, open-time truncation, wstat truncation and same-directory rename,
+  unmodified upstream write helper, exact reads, stat records through the
+  unmodified upstream stat helper including qid-version mutation evidence
+  across a write, directory enumeration parsed by the package's own stat
+  record parser with positioned continuation at an exact entry boundary and
+  refusal of a mid-entry position, a multi-component walk, refusal of a
+  nonempty directory's removal beside removal of the emptied directory,
+  open-time truncation, wstat truncation and same-directory rename,
   read-only open-mode and unopened-fid enforcement, dot and dot-dot walk
   resolution, and a failed walk whose exact-shape base Rerror the package's
   own error parser accepts.
   The backing volume is cross-checked in Swift afterwards: the bytes the
   third-party client wrote are exactly the bytes the volume holds, and the
-  removed object is gone.
+  removed objects are gone.
 - The production `NinePVolume` mounts `tools/aio9p_server.py` (aio9p's
   in-memory example server) over a unix domain socket. Negotiation falls
   back to base 9P2000 exactly once. The harness seeds only the server's

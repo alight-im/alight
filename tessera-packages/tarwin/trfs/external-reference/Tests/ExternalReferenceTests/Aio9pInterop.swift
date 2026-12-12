@@ -375,9 +375,13 @@ final class Aio9pInteropTests: XCTestCase {
 
   /// The third-party client drives the production server through real
   /// frames: version negotiation, attach, fid cloning, create, positional
-  /// writes through aio9p's unmodified write helper, exact reads, directory
-  /// enumeration parsed by aio9p's own stat record parser, a multi-component
-  /// walk, removal, open-time and wstat truncation, read-only open-mode
+  /// writes through aio9p's unmodified write helper, exact reads, stat
+  /// records and qid-version mutation evidence through the unmodified stat
+  /// helper, directory enumeration parsed by aio9p's own stat record parser
+  /// including positioned continuation at an exact entry boundary and the
+  /// refusal of a mid-entry position, a multi-component walk, refusal of a
+  /// nonempty directory removal beside removal of the emptied directory,
+  /// open-time and wstat truncation, read-only open-mode
   /// enforcement and a failed walk whose exact-shape Rerror aio9p's own
   /// error parser accepts. Afterwards Swift cross-checks that the backing
   /// volume holds exactly the written bytes.
@@ -395,10 +399,7 @@ final class Aio9pInteropTests: XCTestCase {
     XCTAssertEqual(try backing.read(alpha, offset: 18, count: 6), [UInt8](repeating: 0, count: 6))
     let truncated = try backing.lookup(parent: 1, name: Array("trunc".utf8))
     XCTAssertEqual(try backing.read(truncated, offset: 0, count: 64), Array("z".utf8))
-    let sub = try backing.lookup(parent: 1, name: Array("sub".utf8))
-    XCTAssertEqual(try backing.attributes(sub).type, .directory)
-    XCTAssertNil(try backing.entry(parent: sub, index: 0))
-    XCTAssertThrowsError(try backing.lookup(parent: sub, name: Array("inner".utf8)))
+    XCTAssertThrowsError(try backing.lookup(parent: 1, name: Array("sub".utf8)))
     XCTAssertThrowsError(try backing.lookup(parent: 1, name: Array("beta".utf8)))
     XCTAssertThrowsError(try backing.lookup(parent: 1, name: Array("gamma".utf8)))
   }

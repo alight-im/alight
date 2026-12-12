@@ -295,6 +295,49 @@ public struct DebugNetworkEndpoint: ~Copyable {
     emitFrame(60) { frame[Int($0)] }
   }
 
+  /// Answer one valid ICMPv4 echo request with its exact data returned.
+  /// RFC 1122 makes the echo server mandatory for every IP host: it is how
+  /// the debugger operator proves the stopped machine's link and station
+  /// identity before attaching, and the reply costs one bounded synchronous
+  /// frame with no connection state. Only exact unicast requests reach here
+  /// — the IPv4 admission above has already proven the destination is this
+  /// station and the source a unicast address — so RFC 1122's broadcast and
+  /// multicast echo silence is satisfied by construction rather than by a
+  /// separate test. Requests with a damaged checksum, a nonzero code or any
+  /// type other than echo request are not echo evidence and are dropped
+  /// exactly like every other wire form the endpoint does not speak.
+  private func receiveICMPv4(
+    ethernet: DebugEthernetFrame,
+    ipv4: DebugIPv4Packet,
+    byte: (UInt64) -> UInt8,
+    emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
+  ) {
+    let icmpBase = ethernet.payloadOffset + ipv4.payloadOffset
+    guard ipv4.payloadBytes <= Self.maximumFrameBytes - 14 - 20,
+      let echo = parseDebugICMPv4EchoRequest(
+        length: ipv4.payloadBytes, byte: { byte(icmpBase + $0) })
+    else { return }
+    var frame = InlineArray<1514, UInt8>(repeating: 0)
+    writeDebugEthernetHeader(
+      destination: ethernet.source, source: configuration.localMAC,
+      etherType: DebugEtherType.ipv4
+    ) { frame[Int($0)] = $1 }
+    writeDebugICMPv4EchoReply(
+      identifier: echo.identifier, sequence: echo.sequence,
+      dataBytes: echo.dataBytes,
+      data: { byte(icmpBase + 8 + $0) }
+    ) { frame[Int($0) + 34] = $1 }
+    _ = writeDebugIPv4Header(
+      source: configuration.localIPv4, destination: ipv4.source, proto: 1,
+      identification: 0, timeToLive: 64,
+      payloadBytes: 8 + echo.dataBytes
+    ) { frame[Int($0) + 14] = $1 }
+    // Ethernet's 60-byte minimum before the FCS applies here exactly as in
+    // the TCP emission paths; bytes past the IPv4 total length are the zero
+    // padding the frame storage started with.
+    emitFrame(max(14 + 20 + 8 + echo.dataBytes, 60)) { frame[Int($0)] }
+  }
+
   private mutating func receiveIPv4(
     ethernet: DebugEthernetFrame,
     byte: (UInt64) -> UInt8,
@@ -310,9 +353,17 @@ public struct DebugNetworkEndpoint: ~Copyable {
       debugNetworkUnicastMAC(ethernet.source),
       let ipv4 = parseDebugIPv4Packet(length: ethernet.payloadBytes, byte: {
         byte(ethernet.payloadOffset + $0)
-      }), ipv4.proto == 6, ipv4.destination == configuration.localIPv4,
+      }), ipv4.destination == configuration.localIPv4,
       ipv4.source != configuration.localIPv4,
-      debugNetworkUnicastIPv4(ipv4.source),
+      debugNetworkUnicastIPv4(ipv4.source)
+    else { return }
+
+    if ipv4.proto == 1 {
+      receiveICMPv4(ethernet: ethernet, ipv4: ipv4, byte: byte, emitFrame: emitFrame)
+      return
+    }
+
+    guard ipv4.proto == 6,
       let tcp = parseDebugTCPSegment(
         length: ipv4.payloadBytes, source: ipv4.source, destination: ipv4.destination,
         byte: { byte(ethernet.payloadOffset + ipv4.payloadOffset + $0) }),

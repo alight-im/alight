@@ -375,3 +375,61 @@ public func writeDebugTCPHeader(
   }
   return true
 }
+
+/// An ICMPv4 echo request carried as an IPv4 payload, validated far enough
+/// for the stopped-machine endpoint to answer it. `dataBytes` is the count
+/// of octets after the eight-byte echo header; the data itself is never
+/// interpreted, only returned.
+public struct DebugICMPv4EchoRequest: Sendable, Equatable {
+  public let identifier: UInt16
+  public let sequence: UInt16
+  public let dataBytes: UInt64
+}
+
+/// Parse an ICMPv4 echo request already bounded to its IPv4 payload. The
+/// checksum covers the whole ICMP message and must prove it; only type 8
+/// code 0 is echo evidence here. RFC 1122's echo-server rule answers every
+/// valid request with its exact data returned, so no payload length beyond
+/// the fixed eight header bytes is refused.
+public func parseDebugICMPv4EchoRequest(
+  length: UInt64, byte: (UInt64) -> UInt8
+) -> DebugICMPv4EchoRequest? {
+  guard length >= 8, byte(0) == 8, byte(1) == 0 else { return nil }
+  guard debugInternetChecksum(bytes: length, byte: byte) == 0 else { return nil }
+  return DebugICMPv4EchoRequest(
+    identifier: debugNet16(byte, 4), sequence: debugNet16(byte, 6),
+    dataBytes: length - 8)
+}
+
+/// Write one ICMPv4 echo reply with its correct checksum. `data` reads the
+/// exact data octets the request carried; they are returned unchanged as
+/// RFC 792 requires. This writer owns bytes 0..<8+dataBytes through the same
+/// `put` destination the IPv4 writer shares.
+public func writeDebugICMPv4EchoReply(
+  identifier: UInt16, sequence: UInt16, dataBytes: UInt64,
+  data: (UInt64) -> UInt8, put: (UInt64, UInt8) -> Void
+) {
+  put(0, 0)  // echo reply
+  put(1, 0)  // code
+  put(2, 0)
+  put(3, 0)
+  debugPut16(identifier, 4, put)
+  debugPut16(sequence, 6, put)
+  var index: UInt64 = 0
+  while index < dataBytes {
+    put(8 + index, data(index))
+    index += 1
+  }
+  let checksum = debugInternetChecksum(bytes: 8 + dataBytes) { at in
+    if at == 0 { return 0 }
+    if at == 1 { return 0 }
+    if at == 2 || at == 3 { return 0 }
+    if at == 4 { return UInt8(identifier >> 8) }
+    if at == 5 { return UInt8(identifier & 0xff) }
+    if at == 6 { return UInt8(sequence >> 8) }
+    if at == 7 { return UInt8(sequence & 0xff) }
+    return data(at - 8)
+  }
+  put(2, UInt8(checksum >> 8))
+  put(3, UInt8(checksum & 0xff))
+}

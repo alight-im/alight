@@ -38,6 +38,8 @@ import sys
 import aio9p.constant as c
 from aio9p.dialect.client.Py9P2000 import (
     p9_attach,
+    p9_remove,
+    p9_stat,
     p9_walk,
     p9_write,
 )
@@ -135,6 +137,30 @@ async def scenario(client):
     assert len(qids) == 1, qids
     assert not qids[0][0] & 0x80, qids[0].hex()  # a file, not QTDIR
 
+    # TSTAT through the unmodified upstream helper: the answer is the exact
+    # object the walk qid already identified, with its mutation generation
+    # in the qid version. A write through the other open fid advances that
+    # version, so a client caching metadata by qid never serves stale bytes
+    # as current.
+    alpha_stat = await p9_stat(client, fid(3))
+    assert alpha_stat.p9name == b"alpha", alpha_stat.p9name
+    assert alpha_stat.p9length == len(sparse), alpha_stat.p9length
+    assert not alpha_stat.p9qid[0] & 0x80, alpha_stat.p9qid.hex()
+    assert alpha_stat.p9qid == qids[0], (alpha_stat.p9qid.hex(), qids[0].hex())
+    written = await p9_write(client, fid(2), 27, b"+")
+    assert written == 1, written
+    mutated_stat = await p9_stat(client, fid(3))
+    assert mutated_stat.p9qid[1:5] != alpha_stat.p9qid[1:5], (
+        alpha_stat.p9qid.hex(), mutated_stat.p9qid.hex())
+    assert mutated_stat.p9length == len(sparse) + 1, mutated_stat.p9length
+    # Restore the exact sparse shape the rest of the scenario proves. The
+    # shrink is fired without awaiting its empty reply; the exact read behind
+    # it on the same ordered stream is the proof.
+    truncating_tail = Py9P2000Stat(
+        p9qid=b"\xff" * 13, p9length=len(sparse)).to_bytes(with_envelope=True)
+    fire(client, (c.TWSTAT, 4 + len(truncating_tail), (fid(2), truncating_tail)))
+    assert (await read_fid(client, 2, 0, 64)) == sparse
+
     # Object operations require the open transaction: reading the walked but
     # not yet opened fid is an error, and the error costs the fid nothing.
     raised = None
@@ -184,6 +210,47 @@ async def scenario(client):
     assert [entry.p9name for entry in listing] == [b"inner"], [
         entry.p9name for entry in listing]
     assert listing[0].p9length == 6, listing[0].p9length
+
+    # A directory that still contains entries cannot be removed: TREMOVE
+    # must answer an error and the tree must survive unchanged. The failure
+    # reply is non-empty, so it is awaited directly with a ceiling — a
+    # successful empty reply would hit the upstream receive defect instead,
+    # which the timeout turns into the harness failure it is.
+    await p9_walk(client, fid(1), fid(16), (b"sub",))
+    raised = None
+    try:
+        await asyncio.wait_for(p9_remove(client, fid(16)), 5)
+    except Py9PError as error:
+        raised = error
+    assert raised is not None, "a nonempty directory accepted removal"
+    qids = await p9_walk(client, fid(1), fid(17), (b"sub", b"inner"))
+    assert len(qids) == 2, qids
+
+    # Directory byte streams are positioned: a read beginning at the exact
+    # byte boundary of the second entry continues the enumeration there.
+    # The root holds alpha, trunc and sub in creation order at this point;
+    # the boundary arithmetic is the upstream stat parser's own size field,
+    # never the Swift implementation's layout knowledge.
+    await p9_walk(client, fid(1), fid(20), ())
+    await open_fid(client, 20, OREAD)
+    whole = await read_fid(client, 20, 0, 4096)
+    records = stat_records(whole)
+    assert [entry.p9name for entry in records] == [b"alpha", b"trunc", b"sub"], [
+        entry.p9name for entry in records]
+    boundary = 2 + extract(whole, 0, 2)
+    rest = stat_records(await read_fid(client, 20, boundary, 4096))
+    assert [entry.p9name for entry in rest] == [b"trunc", b"sub"], [
+        entry.p9name for entry in rest]
+    # A read beginning inside an entry rather than at its boundary is not a
+    # valid positioned continuation; the server refuses it rather than
+    # inventing a parse. The refusal is protocol evidence, so it must be an
+    # error reply — awaited with the same ceiling as the removal above.
+    raised = None
+    try:
+        await asyncio.wait_for(read_fid(client, 20, boundary + 1, 4096), 5)
+    except Py9PError as error:
+        raised = error
+    assert raised is not None, "a mid-entry directory read position was accepted"
 
     # Multi-component walk to the nested file, then remove it through the
     # exact fid. Removal is fired without awaiting its empty reply; the
@@ -235,6 +302,18 @@ async def scenario(client):
     qids = await p9_walk(client, fid(1), fid(13), (b"sub", b"..", b"alpha"))
     assert len(qids) == 3, qids
     assert qids[0] != qids[1], qids
+
+    # The now empty directory accepts removal where the nonempty one was
+    # refused above. The empty reply is fired without awaiting it; the walk
+    # refusal behind it on the same ordered stream is the proof.
+    await p9_walk(client, fid(1), fid(18), (b"sub",))
+    fire(client, (c.TREMOVE, 4, (fid(18),)))
+    raised = None
+    try:
+        await p9_walk(client, fid(1), fid(19), (b"sub",))
+    except Py9PError as error:
+        raised = error
+    assert raised is not None, "removed empty directory still resolves"
 
     # A failed walk is a base Rerror of exactly one string: aio9p's own
     # error parser must accept the server's shape and raise it.
