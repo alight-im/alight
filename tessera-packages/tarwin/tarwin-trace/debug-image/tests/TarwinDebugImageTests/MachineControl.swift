@@ -35,6 +35,8 @@ private final class MachineControlRig {
   var table: DebugBreakpointTable
   var memory: [UInt8]
   var refuseMemoryWrites = false
+  var taggedMemory: Set<UInt64> = []
+  var memoryTags: [UInt64: UInt8] = [:]
   let memoryBase: UInt64 = 0xffff_8000_0000_0000
 
   init(
@@ -100,6 +102,25 @@ private final class MachineControlRig {
 
   func writeMemoryByte(at address: UInt64, _ byte: UInt8) {
     _ = writeMemory(address, byte)
+  }
+
+  func memoryTagGranule(_ address: UInt64) -> UInt64 {
+    address & ~UInt64(15)
+  }
+
+  func isTaggedMemory(_ address: UInt64) -> Bool {
+    taggedMemory.contains(memoryTagGranule(address))
+  }
+
+  func readMemoryTag(_ address: UInt64) -> UInt8? {
+    memoryTags[memoryTagGranule(address)]
+  }
+
+  func writeMemoryTag(_ address: UInt64, _ tag: UInt8) -> Bool {
+    let granule = memoryTagGranule(address)
+    guard taggedMemory.contains(granule), tag <= 15 else { return false }
+    memoryTags[granule] = tag
+    return true
   }
 }
 
@@ -704,4 +725,51 @@ private final class MachineControlRemoteMachine: @unchecked Sendable {
     thread: 3, board: rig.board, offset: pcSpan.offset, 1)
   #expect(!invalidThreadWritten)
   #expect(control.programCounter(thread: 3, board: rig.board) == nil)
+}
+
+@Test func machineControlMemoryTagsRequireAStoppedBoardAndBypassBreakpointBytes() throws {
+  let rig = MachineControlRig(architecture: .x64)
+  let address = rig.memoryBase + 32
+  let granule = rig.memoryTagGranule(address)
+  rig.taggedMemory.insert(granule)
+  rig.memoryTags[granule] = 3
+  let control = try #require(DebugMachineControl(architecture: .x64, cpus: 1, stopper: 0))
+
+  let taggedBeforeStop = control.isMemoryTagged(
+    address: address, board: rig.board, tagged: rig.isTaggedMemory)
+  let readBeforeStop = control.readMemoryTag(
+    address: address, board: rig.board, memoryTag: rig.readMemoryTag)
+  let writeBeforeStop = control.writeMemoryTag(
+    address: address, 7, board: rig.board, memoryTag: rig.writeMemoryTag)
+  #expect(!taggedBeforeStop)
+  #expect(readBeforeStop == nil)
+  #expect(!writeBeforeStop)
+
+  #expect(rig.stop())
+  let taggedWhileStopped = control.isMemoryTagged(
+    address: address, board: rig.board, tagged: rig.isTaggedMemory)
+  let initialTag = control.readMemoryTag(
+    address: address, board: rig.board, memoryTag: rig.readMemoryTag)
+  let firstTagWritten = control.writeMemoryTag(
+    address: address, 7, board: rig.board, memoryTag: rig.writeMemoryTag)
+  #expect(taggedWhileStopped)
+  #expect(initialTag == 3)
+  #expect(firstTagWritten)
+  #expect(rig.memoryTags[granule] == 7)
+
+  rig.writeMemoryByte(at: address, 0x90)
+  let breakpointInserted = control.setBreakpoint(
+    .software, address: address, kind: 1,
+    board: rig.board, breakpoints: &rig.table,
+    readMemory: rig.readMemory, writeMemory: rig.writeMemory)
+  #expect(breakpointInserted)
+  #expect(rig.memoryByte(at: address) == 0xcc)
+  let tagWrittenAtBreakpoint = control.writeMemoryTag(
+    address: address, 8, board: rig.board, memoryTag: rig.writeMemoryTag)
+  let tagReadAtBreakpoint = control.readMemoryTag(
+    address: address, board: rig.board, memoryTag: rig.readMemoryTag)
+  #expect(tagWrittenAtBreakpoint)
+  #expect(rig.memoryTags[granule] == 8)
+  #expect(tagReadAtBreakpoint == 8)
+  #expect(rig.memoryByte(at: address) == 0xcc)
 }

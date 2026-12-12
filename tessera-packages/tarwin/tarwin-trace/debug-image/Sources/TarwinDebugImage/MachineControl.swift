@@ -248,6 +248,41 @@ public struct DebugMachineControl: Sendable {
     return breakpoints.writeByte(address, byte, memory: memory)
   }
 
+  /// Whether the exact address is backed by tagged memory, or false when the
+  /// machine is not in the board-proven stopped state. Software breakpoints
+  /// patch contents, not allocation-tag metadata, so the breakpoint table is
+  /// deliberately not consulted here.
+  public func isMemoryTagged(
+    address: UInt64, board: borrowing DebugStopBoard,
+    tagged: (UInt64) -> Bool
+  ) -> Bool {
+    guard validBoard(board), board.stopped else { return false }
+    return tagged(address)
+  }
+
+  /// Read one allocation-tag granule only while every processor is stopped.
+  /// The architecture accessor owns granule alignment, translation and the
+  /// tag-checking side effects of its tagged-memory instructions.
+  public func readMemoryTag(
+    address: UInt64, board: borrowing DebugStopBoard,
+    memoryTag: (UInt64) -> UInt8?
+  ) -> UInt8? {
+    guard validBoard(board), board.stopped else { return nil }
+    return memoryTag(address)
+  }
+
+  /// Write one allocation-tag granule only while every processor is stopped.
+  /// Tag metadata is not hidden or redirected by software breakpoints: those
+  /// breakpoints own instruction bytes, not the memory-type metadata of the
+  /// granules containing them.
+  public func writeMemoryTag(
+    address: UInt64, _ tag: UInt8, board: borrowing DebugStopBoard,
+    memoryTag: (UInt64, UInt8) -> Bool
+  ) -> Bool {
+    guard validBoard(board), board.stopped else { return false }
+    return memoryTag(address, tag)
+  }
+
   /// Insert or validate one debugger breakpoint while every processor is
   /// stopped. This composition implements software breakpoints exactly.
   /// Hardware breakpoints and watchpoints are architecture machine control,

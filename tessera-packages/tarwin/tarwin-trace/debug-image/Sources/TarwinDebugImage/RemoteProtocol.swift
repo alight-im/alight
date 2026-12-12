@@ -107,7 +107,7 @@ func finishSimpleReply(_ kind: UInt8, _ send: (UInt8) -> Void) {
 
 func replyPacketSize(
   _ send: (UInt8) -> Void, targetXml: Bool, reliableTransport: Bool, memoryMap: Bool,
-  threadSuffix: Bool, listThreads: Bool, threads: Bool
+  memoryTagging: Bool, threadSuffix: Bool, listThreads: Bool, threads: Bool
 ) {
   // "PacketSize=1000" in hexadecimal, with target-description transfer only
   // when the verified composition actually supplied XML. The input reader
@@ -141,6 +141,7 @@ func replyPacketSize(
   // vocabulary, and the binary `x` memory-read command is implemented with
   // the same validation and snapshot rules as hexadecimal `m`.
   replyAscii(&out, ";swbreak+;hwbreak+;binary-upload+", send)
+  if memoryTagging { replyAscii(&out, ";memory-tagging+", send) }
   if threadSuffix { replyAscii(&out, ";QThreadSuffixSupported+", send) }
   if listThreads { replyAscii(&out, ";QListThreadsInStopReply+", send) }
   if targetXml { for i in 0..<21 { out.byte(xfer[i], send) } }
@@ -667,6 +668,11 @@ public func handleDebugPacket(
   threadProgramCounter: ((UInt64) -> UInt64?)? = nil,
   readMemory: (UInt64) -> UInt8?,
   writeMemory: (UInt64, UInt8) -> Bool,
+  memoryTagGranuleBytes: UInt64 = 0,
+  memoryTagMaximum: UInt8 = 0,
+  isMemoryTagged: ((UInt64) -> Bool)? = nil,
+  readMemoryTag: ((UInt64) -> UInt8?)? = nil,
+  writeMemoryTag: ((UInt64, UInt8) -> Bool)? = nil,
   continueAll: () -> Bool,
   stepAll: () -> Bool,
   setBreakpoint: (DebugBreakpointType, UInt64, UInt64) -> Bool = { _, _, _ in false },
@@ -735,6 +741,9 @@ public func handleDebugPacket(
       send, targetXml: targetXmlBytes != 0, reliableTransport: reliableTransport,
       memoryMap: debugMemoryMapXmlBytes(
         regionCount: memoryMapRegionCount, region: memoryMapRegion) != nil,
+      memoryTagging: debugMemoryTaggingAvailable(
+        granuleBytes: memoryTagGranuleBytes, maximumTag: memoryTagMaximum, isTagged: isMemoryTagged,
+        readTag: readMemoryTag, writeTag: writeMemoryTag),
       threadSuffix: threadRegisterByte != nil && setThreadRegisterByte != nil
         && threadCount >= 1 && threadCount <= 4096,
       listThreads: debugStopThreadListFits(threadCount),
@@ -787,6 +796,88 @@ public func handleDebugPacket(
   }
   if n == 17 && packetStartsWith(n, get, "qGDBServerVersion") {
     replyGDBServerVersion(send)
+    return .replied
+  }
+  if n >= 17 && packetStartsWith(n, get, "qIsAddressTagged:") {
+    // qIsAddressTagged:<hex address>. This probe is meaningful only with
+    // composition evidence that can classify the exact address; without it
+    // the packet is unsupported. The reply is exactly one hexadecimal byte,
+    // 00 or 01, never a word or a decimal boolean.
+    guard let isMemoryTagged else {
+      finishSimpleReply(0, send)
+      return .replied
+    }
+    let address = scanHex(n, get, 17)
+    guard address.valid, address.next == n else {
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    var out = Reply()
+    send(36)
+    out.byte(48, send)
+    out.byte(isMemoryTagged(address.value) ? 49 : 48, send)
+    out.finish(send)
+    return .replied
+  }
+  if n >= 9 && packetStartsWith(n, get, "qMemTags:") {
+    // qMemTags:<address>,<length>:<type>. Type one is allocation-tag memory.
+    // The answer is assembled before '$' so an inaccessible granule can never
+    // become a torn reply or a mixed snapshot.
+    guard debugMemoryTaggingAvailable(
+      granuleBytes: memoryTagGranuleBytes, maximumTag: memoryTagMaximum, isTagged: isMemoryTagged,
+      readTag: readMemoryTag, writeTag: writeMemoryTag)
+    else {
+      finishSimpleReply(0, send)
+      return .replied
+    }
+    let address = scanHex(n, get, 9)
+    guard address.valid, address.next < n, get(address.next) == 44 else {  // ,
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    let length = scanHex(n, get, address.next + 1)
+    guard length.valid, length.next < n, get(length.next) == 58 else {  // :
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    let type = scanHex(n, get, length.next + 1)
+    guard type.valid, type.next == n, type.value == debugMemoryTagTypeAllocation,
+      let span = debugMemoryTagSpan(
+        address: address.value, length: length.value,
+        granuleBytes: memoryTagGranuleBytes),
+      span.granules <= debugMemoryTagFetchLimit,
+      let isMemoryTagged, let readMemoryTag
+    else {
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    guard debugMemoryTagSpanTagged(
+      span, granuleBytes: memoryTagGranuleBytes, isTagged: isMemoryTagged)
+    else {
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    var tags = InlineArray<1024, UInt8>(repeating: 0)
+    var index: UInt64 = 0
+    while index < span.granules {
+      guard let tag = readMemoryTag(span.firstGranule + index * memoryTagGranuleBytes),
+        tag <= memoryTagMaximum
+      else {
+        finishSimpleReply(2, send)
+        return .replied
+      }
+      tags[Int(index)] = tag
+      index += 1
+    }
+    var out = Reply()
+    send(36)
+    out.byte(109, send)  // m
+    index = 0
+    while index < span.granules {
+      out.hex(tags[Int(index)], send)
+      index += 1
+    }
+    out.finish(send)
     return .replied
   }
   if n >= 17 && packetStartsWith(n, get, "qThreadExtraInfo,") {
@@ -868,6 +959,95 @@ public func handleDebugPacket(
       return .replied
     }
     finishSimpleReply(0, send)
+    return .replied
+  }
+  if n >= 9 && packetStartsWith(n, get, "QMemTags:") {
+    // QMemTags:<address>,<length>:<type>:<hex tags>. The tag bytes are a
+    // fill pattern: if there are fewer pattern bytes than touched granules
+    // the pattern repeats, and excess pattern bytes after the touched
+    // granules are ignored. An empty pattern is the wire operation's
+    // successful no-access operation. For a nonempty pattern every digit,
+    // range endpoint, tag value and tagged-memory admission check is
+    // validated before the first write.
+    guard debugMemoryTaggingAvailable(
+      granuleBytes: memoryTagGranuleBytes, maximumTag: memoryTagMaximum, isTagged: isMemoryTagged,
+      readTag: readMemoryTag, writeTag: writeMemoryTag)
+    else {
+      finishSimpleReply(0, send)
+      return .replied
+    }
+    let address = scanHex(n, get, 9)
+    guard address.valid, address.next < n, get(address.next) == 44 else {  // ,
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    let length = scanHex(n, get, address.next + 1)
+    guard length.valid, length.next < n, get(length.next) == 58 else {  // :
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    let type = scanHex(n, get, length.next + 1)
+    guard type.valid, type.next < n, get(type.next) == 58,
+      type.value == debugMemoryTagTypeAllocation
+    else {
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    let data = type.next + 1
+    let dataNibbles = n - data
+    let patternBytes = dataNibbles / 2
+    guard dataNibbles % 2 == 0 else {
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    if patternBytes == 0 {
+      finishSimpleReply(1, send)
+      return .replied
+    }
+    guard let span = debugMemoryTagSpan(
+      address: address.value, length: length.value,
+      granuleBytes: memoryTagGranuleBytes),
+      span.granules <= debugMemoryTagFetchLimit,
+      let isMemoryTagged, let writeMemoryTag
+    else {
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    let usedPatternBytes = min(patternBytes, span.granules)
+    var validate: UInt64 = 0
+    var validTags = true
+    while validate < patternBytes {
+      guard let tag = hexByte(get(data + validate * 2), get(data + validate * 2 + 1))
+      else {
+        validTags = false
+        break
+      }
+      if validate < usedPatternBytes && tag > memoryTagMaximum {
+        validTags = false
+        break
+      }
+      validate += 1
+    }
+    guard validTags,
+      debugMemoryTagSpanTagged(
+        span, granuleBytes: memoryTagGranuleBytes, isTagged: isMemoryTagged)
+    else {
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    var index: UInt64 = 0
+    var wrote = true
+    while index < span.granules {
+      let patternIndex = patternBytes >= span.granules ? index : index % patternBytes
+      guard let tag = hexByte(
+        get(data + patternIndex * 2), get(data + patternIndex * 2 + 1))
+      else { return .ignored }
+      if !writeMemoryTag(span.firstGranule + index * memoryTagGranuleBytes, tag) {
+        wrote = false
+      }
+      index += 1
+    }
+    finishSimpleReply(wrote ? 1 : 2, send)
     return .replied
   }
   if n == 15 && command == 81 && get(1) == 83 && get(2) == 116 && get(3) == 97
