@@ -120,6 +120,27 @@ final class ReferenceLayoutTests: XCTestCase {
     return (sectors.reduce(into: Data()) { $0.append(contentsOf: $1) }, headDigest)
   }
 
+  /// A minimal chain volume whose one root symlink has `targetSector` as its
+  /// authenticated backing and `length` as its inode's declared target length.
+  private func syntheticSymlinkImage(
+    targetSector: [UInt8], length: UInt64
+  ) -> (image: Data, root: [UInt8]) {
+    var sectors = [[UInt8]](repeating: [UInt8](repeating: 0, count: 4096), count: 5)
+    sectors[2] = targetSector
+    let targetDigest = TestSHA256.hash(targetSector)
+    let inode = record(
+      object: 3, key: 0, value: length, tag: 2, subtype: 3, blob: (2, targetDigest))
+    sectors[3] = inode
+    let inodeDigest = TestSHA256.hash(inode)
+    let head = record(
+      object: 1, key: 0, value: 3, tag: 1, subtype: 0,
+      previous: (3, inodeDigest), name: [108])
+    sectors[4] = head
+    let headDigest = TestSHA256.hash(head)
+    sectors[1] = anchor(generation: 3, tail: 5, sectors: 5, head: (4, headDigest))
+    return (sectors.reduce(into: Data()) { $0.append(contentsOf: $1) }, headDigest)
+  }
+
   /// A minimal chain volume whose head is one truncate barrier at `key`.
   private func syntheticTruncateImage(key: UInt64) -> (image: Data, root: [UInt8]) {
     var sectors = [[UInt8]](repeating: [UInt8](repeating: 0, count: 4096), count: 4)
@@ -139,7 +160,9 @@ final class ReferenceLayoutTests: XCTestCase {
   private func syntheticPageImage(key: UInt64) -> (image: Data, root: [UInt8]) {
     var sectors = [[UInt8]](repeating: [UInt8](repeating: 0, count: 4096), count: 5)
     for byte in 0..<4096 { sectors[3][byte] = UInt8(truncatingIfNeeded: byte &* 11 &+ 7) }
-    let inode = record(object: 2, key: 0, value: 4096, tag: 2, subtype: 1)
+    // UInt64.max ends 4,095 bytes into the boundary page; the byte after its end is zero.
+    sectors[3][4095] = 0
+    let inode = record(object: 2, key: 0, value: UInt64.max, tag: 2, subtype: 1)
     sectors[2] = inode
     let inodeDigest = TestSHA256.hash(inode)
     let dataDigest = TestSHA256.hash(sectors[3])
@@ -176,6 +199,7 @@ final class ReferenceLayoutTests: XCTestCase {
   private func syntheticIndexedPageImage(leafPageKey: UInt64) -> (image: Data, root: [UInt8]) {
     var sectors = [[UInt8]](repeating: [UInt8](repeating: 0, count: 4096), count: 6)
     for byte in 0..<4096 { sectors[3][byte] = UInt8(truncatingIfNeeded: byte &* 13 &+ 5) }
+    sectors[3][4095] = 0
     let boundary = UInt64.max / 4096
     let inode = record(object: 2, key: 0, value: UInt64.max, tag: 2, subtype: 1)
     sectors[2] = inode
@@ -200,6 +224,7 @@ final class ReferenceLayoutTests: XCTestCase {
   private func syntheticForwardIndexedImage() -> (image: Data, root: [UInt8]) {
     var sectors = [[UInt8]](repeating: [UInt8](repeating: 0, count: 4096), count: 7)
     for byte in 0..<4096 { sectors[3][byte] = UInt8(truncatingIfNeeded: byte &* 13 &+ 5) }
+    sectors[3][4095] = 0
     let boundary = UInt64.max / 4096
     let inode = record(object: 2, key: 0, value: UInt64.max, tag: 2, subtype: 1)
     sectors[2] = inode
@@ -326,7 +351,7 @@ final class ReferenceLayoutTests: XCTestCase {
     let python = try XCTUnwrap(python(), "python3 is required for the independent format checker")
     let scratch = UnsafeMutableRawBufferPointer.allocate(byteCount: 4096, alignment: 8)
     defer { scratch.deallocate() }
-    let disk = Disk(count: 512)
+    let disk = Disk(count: 1024)
     var volume = TrfsVolume(media: disk, scratch: scratch)!
     XCTAssertTrue(volume.formatBlank())
 
@@ -351,9 +376,62 @@ final class ReferenceLayoutTests: XCTestCase {
     XCTAssertTrue(volume.moveFile(docs, name: bytes("report.bin"), to: docs, as: bytes("renamed")))
     XCTAssertTrue(volume.unlinkFile(docs, name: bytes("copy")))
     XCTAssertNotNil(volume.reserveExtent(report, sectors: 2))
-    XCTAssertNotNil(volume.createSymlink(1, name: bytes("latest"), target: bytes("docs/renamed")))
+    let latest = try XCTUnwrap(volume.createSymlink(1, name: bytes("latest"), target: bytes("docs/renamed")))
+    let deep = try XCTUnwrap(volume.create(1, name: bytes("deep"), kind: .directory))
+    let inner = try XCTUnwrap(volume.create(deep, name: bytes("inner"), kind: .file))
+    XCTAssertNotNil(volume.createSymlink(deep, name: bytes("up"), target: bytes("../docs/renamed")))
+    XCTAssertNotNil(volume.createSymlink(deep, name: bytes("local"), target: bytes("inner")))
+    XCTAssertNotNil(volume.createSymlink(docs, name: bytes("bounded"), target: bytes("../docs/renamed")))
+    XCTAssertNotNil(volume.createSymlink(deep, name: bytes("root"), target: bytes("..")))
+    XCTAssertNotNil(volume.createSymlink(deep, name: bytes("escape"), target: bytes("../../renamed")))
+    XCTAssertNotNil(volume.createSymlink(1, name: bytes("loop"), target: bytes("loop")))
+    var linkTarget = "docs/renamed"
+    for ordinal in 1...41 {
+      let name = "link\(ordinal)"
+      XCTAssertNotNil(volume.createSymlink(1, name: bytes(name), target: bytes(linkTarget)))
+      linkTarget = name
+    }
+    let longTarget = (0..<16).map { _ in String(repeating: "a", count: 255) }.joined(separator: "/")
+    XCTAssertEqual(longTarget.count, 4095)
+    XCTAssertNotNil(volume.createSymlink(1, name: bytes("overflow"), target: bytes(longTarget)))
+    let edgeTarget = String(repeating: "./", count: 2041) + "docs/renamed"
+    XCTAssertEqual(edgeTarget.count, 4094)
+    XCTAssertNotNil(volume.createSymlink(1, name: bytes("edge"), target: bytes(edgeTarget)))
 
     let snapshot = try XCTUnwrap(volume.snapshot)
+    let walkBytes = UnsafeMutableRawBufferPointer.allocate(
+      byteCount: TrfsWalkStorage.byteCount, alignment: 8)
+    defer { walkBytes.deallocate() }
+    let walkStorage = try XCTUnwrap(TrfsWalkStorage(bytes: walkBytes))
+    func resolve(_ path: String, _ followLinks: Bool, from start: UInt64 = 1) -> Walk {
+      volume.resolve(
+        from: start, relative: bytes(path), followLinks: followLinks,
+        storage: walkStorage, in: snapshot)
+    }
+    XCTAssertEqual(resolve("latest", false), .found(latest))
+    XCTAssertEqual(resolve("latest", true), .found(report))
+    XCTAssertEqual(resolve("deep/up", true), .found(report))
+    XCTAssertEqual(resolve("deep/root", true), .found(1))
+    XCTAssertEqual(resolve("deep/escape", true), .escape)
+    XCTAssertEqual(resolve("loop", true), .loop)
+    XCTAssertEqual(resolve("link40", true), .found(report))
+    XCTAssertEqual(resolve("link41", true), .loop)
+    XCTAssertEqual(resolve("overflow/x", true), .invalid)
+    XCTAssertEqual(resolve("edge", true), .found(report))
+    XCTAssertEqual(resolve("edge/x", true), .notDirectory)
+    XCTAssertEqual(resolve("../outside", false), .invalid)
+    XCTAssertEqual(resolve("latest/inside", false), .notDirectory)
+    XCTAssertEqual(resolve("absent", false), .notFound)
+    XCTAssertEqual(resolve("docs/bounded", true), .found(report))
+    XCTAssertEqual(resolve("bounded", true, from: docs), .escape)
+    XCTAssertEqual(resolve("up", true, from: deep), .escape)
+    XCTAssertEqual(resolve("inner", false, from: deep), .found(inner))
+    XCTAssertEqual(resolve("local", true, from: deep), .found(inner))
+    XCTAssertEqual(resolve("", false, from: report), .found(report))
+    XCTAssertEqual(resolve("inside", false, from: report), .notDirectory)
+    XCTAssertEqual(resolve("anything", false, from: 4096), .damaged)
+    XCTAssertEqual(resolve("", false, from: 4096), .damaged)
+
     var root = [UInt8](repeating: 0, count: 32)
     _ = root.withUnsafeMutableBytes { snapshot.digest.encode(into: $0) }
     let image = disk.sectors.reduce(into: Data()) { $0.append($1) }
@@ -368,6 +446,46 @@ final class ReferenceLayoutTests: XCTestCase {
         "path": "latest", "kind": "symlink",
         "sha256": hex(TestSHA256.hash(bytes("docs/renamed"))),
       ],
+      [
+        "path": "latest", "kind": "file", "follow": true,
+        "sha256": hex(TestSHA256.hash(Array(fileBytes))),
+      ],
+      [
+        "path": "deep/up", "kind": "file", "follow": true,
+        "sha256": hex(TestSHA256.hash(Array(fileBytes))),
+      ],
+      ["path": "deep/root", "kind": "directory", "follow": true],
+      ["path": "deep/escape", "error": "escape", "follow": true],
+      ["path": "loop", "error": "loop", "follow": true],
+      [
+        "path": "link40", "kind": "file", "follow": true,
+        "sha256": hex(TestSHA256.hash(Array(fileBytes))),
+      ],
+      ["path": "link41", "error": "loop", "follow": true],
+      ["path": "overflow/x", "error": "invalid", "follow": true],
+      [
+        "path": "edge", "kind": "file", "follow": true,
+        "sha256": hex(TestSHA256.hash(Array(fileBytes))),
+      ],
+      ["path": "edge/x", "error": "notDirectory", "follow": true],
+      ["path": "../outside", "error": "invalid"],
+      ["path": "latest/inside", "error": "notDirectory"],
+      ["path": "absent", "error": "notFound"],
+      [
+        "path": "docs/bounded", "kind": "file", "follow": true,
+        "sha256": hex(TestSHA256.hash(Array(fileBytes))),
+      ],
+      ["path": "bounded", "root": Int(docs), "error": "escape", "follow": true],
+      ["path": "up", "root": Int(deep), "error": "escape", "follow": true],
+      ["path": "inner", "root": Int(deep), "kind": "file"],
+      ["path": "local", "root": Int(deep), "kind": "file", "follow": true],
+      [
+        "path": "", "root": Int(report), "kind": "file",
+        "sha256": hex(TestSHA256.hash(Array(fileBytes))),
+      ],
+      ["path": "inside", "root": Int(report), "error": "notDirectory"],
+      ["path": "anything", "root": 4096, "error": "damaged"],
+      ["path": "", "root": 4096, "error": "damaged"],
     ]
 
     let temporary = FileManager.default.temporaryDirectory
@@ -400,6 +518,71 @@ final class ReferenceLayoutTests: XCTestCase {
     try corrupted.write(to: corruptedURL)
     let corrupt = try runChecker(python: python, script: script, image: corruptedURL, expect: expectURL, root: rootHex)
     XCTAssertNotEqual(corrupt.0, 0, "a corrupted chain sector must not authenticate")
+  }
+
+  func testPythonFormatReferenceValidatesSymlinkTargetBytesAndPadding() throws {
+    let python = try XCTUnwrap(python(), "python3 is required for the independent format checker")
+    let temporary = FileManager.default.temporaryDirectory
+      .appendingPathComponent("trfs-layout-link-target-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: temporary) }
+    let expectURL = temporary.appendingPathComponent("expect.json")
+    try Data("[]".utf8).write(to: expectURL)
+    let package = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let script = package.appendingPathComponent("external-reference/tools/xts_ref.py").path
+    func bytes(_ string: String) -> [UInt8] { Array(string.utf8) }
+    func backing(_ raw: [UInt8], corruptPaddingAt paddingIndex: Int? = nil) -> [UInt8] {
+      var sector = [UInt8](repeating: 0, count: 4096)
+      sector.replaceSubrange(0..<raw.count, with: raw)
+      if let paddingIndex { sector[paddingIndex] = 120 }
+      return sector
+    }
+    func image(
+      _ raw: [UInt8], length: UInt64? = nil, corruptPaddingAt paddingIndex: Int? = nil
+    ) -> (image: Data, root: [UInt8]) {
+      syntheticSymlinkImage(
+        targetSector: backing(raw, corruptPaddingAt: paddingIndex),
+        length: length ?? UInt64(raw.count))
+    }
+
+    let controlURL = temporary.appendingPathComponent("control.img")
+    func accept(_ raw: [UInt8], because reason: String) throws {
+      let control = image(raw)
+      try control.image.write(to: controlURL)
+      let accepted = try runChecker(
+        python: python, script: script, image: controlURL, expect: expectURL, root: hex(control.root))
+      XCTAssertEqual(accepted.0, 0, "\(reason): \(accepted.1)")
+    }
+    try accept(bytes("../docs/file"), because: "dot-dot components are valid link contents")
+    let maximumTarget = (0..<17).map { _ in String(repeating: "a", count: 240) }.joined(separator: "/")
+    XCTAssertEqual(maximumTarget.count, 4096)
+    try accept(bytes(maximumTarget), because: "a 4096-byte target of valid components is valid")
+
+    let malformedURL = temporary.appendingPathComponent("malformed.img")
+    func refuse(
+      _ raw: [UInt8], length: UInt64? = nil, corruptPaddingAt paddingIndex: Int? = nil,
+      because reason: String
+    ) throws {
+      let malformed = image(raw, length: length, corruptPaddingAt: paddingIndex)
+      try malformed.image.write(to: malformedURL)
+      let refused = try runChecker(
+        python: python, script: script, image: malformedURL, expect: expectURL,
+        root: hex(malformed.root))
+      XCTAssertNotEqual(refused.0, 0, reason)
+    }
+    try refuse(bytes("/docs/file"), because: "an absolute target is outside the relative-link format")
+    try refuse(bytes("docs//file"), because: "an empty target component is malformed")
+    try refuse(bytes("docs/"), because: "a trailing slash makes an empty target component")
+    try refuse([97, 1, 98], because: "a control byte is not link content")
+    try refuse(
+      [UInt8](repeating: 97, count: 256), because: "a target component is at most 255 bytes")
+    try refuse(bytes("a"), length: 0, because: "a link inode cannot declare an empty target")
+    try refuse(
+      bytes("a"), length: 4097, because: "a link target cannot exceed its target sector")
+    try refuse(
+      bytes("a"), corruptPaddingAt: 1,
+      because: "bytes after the declared target length are padding and must be zero")
   }
 
   /// A multi-page frame publishes every page in one transaction. The first
@@ -716,6 +899,57 @@ final class ReferenceLayoutTests: XCTestCase {
     XCTAssertNotEqual(
       refused.0, 0,
       "a valid writer's move check can never publish a directory parent cycle")
+  }
+
+  func testPythonFormatReferenceRejectsANonemptyGenerationOneAnchor() throws {
+    let python = try XCTUnwrap(python(), "python3 is required for the independent format checker")
+    let temporary = FileManager.default.temporaryDirectory
+      .appendingPathComponent("trfs-layout-generation-one-\(UUID().uuidString)")
+    try FileManager.default.createDirectory(at: temporary, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: temporary) }
+    let expectURL = temporary.appendingPathComponent("expect.json")
+    try Data("[]".utf8).write(to: expectURL)
+    let package = URL(fileURLWithPath: #filePath)
+      .deletingLastPathComponent().deletingLastPathComponent().deletingLastPathComponent()
+    let script = package.appendingPathComponent("external-reference/tools/xts_ref.py").path
+
+    let emptyDigest = [UInt8](repeating: 0, count: 32)
+    var blank = Data(count: 8192)
+    blank.replaceSubrange(
+      4096..<8192,
+      with: anchor(generation: 1, tail: 2, sectors: 2, head: (0, emptyDigest)))
+    let blankURL = temporary.appendingPathComponent("blank.img")
+    try blank.write(to: blankURL)
+    let blankRoot = hex(emptyDigest)
+    let acceptedBlank = try runChecker(
+      python: python, script: script, image: blankURL, expect: expectURL, root: blankRoot)
+    XCTAssertEqual(acceptedBlank.0, 0, acceptedBlank.1)
+
+    let malformedBase = syntheticChainImage(pageSector: 3)
+    let malformedURL = temporary.appendingPathComponent("malformed.img")
+    func refuse(
+      tail: UInt64, head: (index: Int, digest: [UInt8]), root rootHex: String? = nil,
+      because reason: String
+    ) throws {
+      var malformed = malformedBase.image
+      malformed.replaceSubrange(
+        4096..<8192,
+        with: anchor(generation: 1, tail: tail, sectors: 6, head: head))
+      try malformed.write(to: malformedURL)
+      let refused = try runChecker(
+        python: python, script: script, image: malformedURL, expect: expectURL,
+        root: rootHex ?? hex(malformedBase.root))
+      XCTAssertNotEqual(refused.0, 0, reason)
+    }
+    try refuse(
+      tail: 2, head: (4, malformedBase.root),
+      because: "generation 1 cannot already name a written chain head")
+    try refuse(
+      tail: 6, head: (0, emptyDigest), root: blankRoot,
+      because: "generation 1 cannot move the first unused sector beyond the formatted end")
+    try refuse(
+      tail: 6, head: (4, malformedBase.root),
+      because: "generation 1 is the formatter's empty head at tail 2, never a written chain")
   }
 
   func testPythonFormatReferenceRejectsABackwardHighWaterMark() throws {

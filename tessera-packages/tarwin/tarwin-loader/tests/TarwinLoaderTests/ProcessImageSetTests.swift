@@ -167,6 +167,20 @@ final class SetInstaller: ProcessImageInstaller {
     images[image].initializerFileOwned = false
   }
 
+  /// Run `body` with the image's import-address storage moved into
+  /// caller-supplied memory, restoring the owned buffer afterwards. Tests
+  /// use this only to prove that resolution refuses backing overlapping
+  /// process-owned records before writing one import word.
+  func withImportAddresses<R>(
+    _ image: Int, in target: UnsafeMutableBufferPointer<UInt64>, _ body: () -> R
+  ) -> R {
+    precondition(target.count == images[image].addresses.count)
+    let original = images[image].addresses
+    images[image].addresses = target
+    defer { images[image].addresses = original }
+    return body()
+  }
+
   func records(_ image: Int) -> ProcessImageRecords {
     let pinned = images[image]
     let section = UnsafeRawBufferPointer(pinned.section)
@@ -537,6 +551,27 @@ final class ProcessImageSetTests: XCTestCase {
     if case .refused(let refusal) = load {
       XCTAssertEqual(refusal.runtimeReport, LoaderRuntimeReport(family: .tir, number: 200))
     }
+    XCTAssertTrue(process.isEmpty)
+  }
+
+  func testImportAddressesOverlappingProcessStorageAreInvalidBeforeResolution() {
+    let process = SetProcess()
+    let installer = process.installer
+    installer.add(
+      SetImage(name: "app", imports: [call("core", "alloc")], executable: true))
+    installer.add(SetImage(name: "core", exports: [function("alloc")]))
+    let image = installer.index("app")
+
+    // Resolution writes the import words while it walks the module table.
+    // A buffer overlapping the process's pinned registration records would
+    // let that write rewrite the very tables publication mutates, so the
+    // refusal must come before resolution rather than after the corruption.
+    let overlapping = UnsafeMutableBufferPointer<UInt64>(
+      start: UnsafeMutableRawPointer(process.registrations.baseAddress!)
+        .assumingMemoryBound(to: UInt64.self),
+      count: installer.images[image].addresses.count)
+    let load = installer.withImportAddresses(image, in: overlapping) { process.load("app") }
+    XCTAssertEqual(load, .refused(.invalid))
     XCTAssertTrue(process.isEmpty)
   }
 
@@ -1209,6 +1244,104 @@ final class ProcessImageSetClosureAdoptionTests: XCTestCase {
         LoaderImageLoadStep(image: 1, reuseExisting: false),
       ]),
       .refused(.full))
+    XCTAssertEqual(process.loaded.count, 0)
+    XCTAssertEqual(process.loaded.tables.count, 0)
+  }
+
+  /// Adopt one batch whose permutation scratch overlaps the process's
+  /// pinned module-record storage. The write that proves the permutation
+  /// would rewrite module bindings the adoption itself relies on, so the
+  /// refusal must come before the first scratch byte is written.
+  func testOrderMarksOverlappingModuleRecordsAreInvalidBeforeAnyScratchWrite() {
+    let process = SetProcess(images: 4, depth: 2)
+    let installer = process.installer
+    installer.add(SetImage(name: "core", exports: [function("alloc")]))
+    let batch = installBatch(process, names: ["core"], executable: "none")
+
+    let overlapping = UnsafeMutableBufferPointer<UInt32>(
+      start: UnsafeMutableRawPointer(process.modules.baseAddress!)
+        .assumingMemoryBound(to: UInt32.self),
+      count: 1)
+    let before = UnsafeRawPointer(process.modules.baseAddress!).load(as: UInt8.self)
+    let adopted = withPinnedArray(batch.images) { images in
+      withPinnedArray(batch.records) { records in
+        withPinnedArray(batch.installed) { installed in
+          withPinnedArray(batch.handles) { handles in
+            withPinnedArray([LoaderImageLoadStep(image: 0, reuseExisting: false)]) { order in
+              process.loaded.adoptInstalledClosure(
+                images: images, records: records, installed: installed, handles: handles,
+                order: order, orderMarks: overlapping, context: .processMainThread)
+            }
+          }
+        }
+      }
+    }
+    XCTAssertEqual(adopted, .refused(.invalid))
+    XCTAssertEqual(process.loaded.count, 0)
+    XCTAssertEqual(process.loaded.tables.count, 0)
+    XCTAssertEqual(UnsafeRawPointer(process.modules.baseAddress!).load(as: UInt8.self), before)
+  }
+
+  /// Adopt one batch whose image-index input overlaps the process's pinned
+  /// frame storage. Frames are written by the recursive load the adopted
+  /// batch replaces, and no caller input may live inside process-owned
+  /// pinned tables: the read would be evidence memory the process itself
+  /// can rewrite.
+  func testImageInputOverlappingFramesIsInvalidBeforeAnyRegistration() {
+    let process = SetProcess(images: 4, depth: 2)
+    let installer = process.installer
+    installer.add(SetImage(name: "core", exports: [function("alloc")]))
+    let batch = installBatch(process, names: ["core"], executable: "none")
+
+    let overlapping = UnsafeBufferPointer<Int>(
+      start: UnsafeRawPointer(process.frames.baseAddress!).assumingMemoryBound(to: Int.self),
+      count: 1)
+    let adopted = withPinnedArray(batch.records) { records in
+      withPinnedArray(batch.installed) { installed in
+        withPinnedArray(batch.handles) { handles in
+          withPinnedArray([LoaderImageLoadStep(image: 0, reuseExisting: false)]) { order in
+            withPinnedMutableArray([UInt32](repeating: 0, count: 1)) { marks in
+              process.loaded.adoptInstalledClosure(
+                images: overlapping, records: records, installed: installed, handles: handles,
+                order: order, orderMarks: marks, context: .processMainThread)
+            }
+          }
+        }
+      }
+    }
+    XCTAssertEqual(adopted, .refused(.invalid))
+    XCTAssertEqual(process.loaded.count, 0)
+    XCTAssertEqual(process.loaded.tables.count, 0)
+  }
+
+  /// Adopt one batch whose order input overlaps the process's pinned
+  /// trap-registration storage. Registration writes that storage while the
+  /// order is still being read, so the overlap must refuse before the first
+  /// registration rather than corrupting the evidence directing the loop.
+  func testOrderInputOverlappingRegistrationsIsInvalidBeforeAnyRegistration() {
+    let process = SetProcess(images: 4, depth: 2)
+    let installer = process.installer
+    installer.add(SetImage(name: "core", exports: [function("alloc")]))
+    let batch = installBatch(process, names: ["core"], executable: "none")
+
+    let overlapping = UnsafeBufferPointer<LoaderImageLoadStep>(
+      start: UnsafeRawPointer(process.registrations.baseAddress!)
+        .assumingMemoryBound(to: LoaderImageLoadStep.self),
+      count: 1)
+    let adopted = withPinnedArray(batch.images) { images in
+      withPinnedArray(batch.records) { records in
+        withPinnedArray(batch.installed) { installed in
+          withPinnedArray(batch.handles) { handles in
+            withPinnedMutableArray([UInt32](repeating: 0, count: 1)) { marks in
+              process.loaded.adoptInstalledClosure(
+                images: images, records: records, installed: installed, handles: handles,
+                order: overlapping, orderMarks: marks, context: .processMainThread)
+            }
+          }
+        }
+      }
+    }
+    XCTAssertEqual(adopted, .refused(.invalid))
     XCTAssertEqual(process.loaded.count, 0)
     XCTAssertEqual(process.loaded.tables.count, 0)
   }

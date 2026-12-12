@@ -5,9 +5,10 @@ This module is deliberately small and uses only Python's standard library.  It
 authenticates anchors, records, data references and index nodes, replays the
 record chain, enforces the namespace's single live link for each object,
 requires nonzero bytes beyond a file end to be absent, rejects a shrink that
-leaves backing able to reappear beyond its end, and requires the index rooted
-at the selected head to answer exactly what the chain answers.  It shares no
-code with the Swift implementation; TRFS.md is its input.
+leaves backing able to reappear beyond its end, requires the index rooted at
+the selected head to answer exactly what the chain answers, and independently
+resolves confined byte paths by the section 20.4 walk.  It shares no code
+with the Swift implementation; TRFS.md is its input.
 """
 
 import hashlib
@@ -125,9 +126,12 @@ def anchors(image):
             raise Damage(f"anchor {slot}: bad generation")
         if tail < 2 or tail > image.sectors or size != image.sectors:
             raise Damage(f"anchor {slot}: bad geometry")
+        head = parse_ref(sector, 32)
+        if generation == 1 and (tail != 2 or not empty_ref(head)):
+            raise Damage(f"anchor {slot}: generation 1 is not the empty formatted head")
         if any(sector[72:4064]):
             raise Damage(f"anchor {slot}: nonzero reserved bytes")
-        found.append((generation, tail, parse_ref(sector, 32)))
+        found.append((generation, tail, head))
     if not found:
         raise Damage("no valid anchor")
     if len(found) == 2:
@@ -640,6 +644,145 @@ def check_reserved_extents(image, extents):
         if at >= 0 and sector < ranges[at][1]:
             raise Damage(
                 f"sector {sector} used as {use} lies inside object {ranges[at][2]}'s reserved extent")
+
+
+def namespace_state(records):
+    """Index the newest directory-entry and inode records of a valid chain."""
+    dirents = {}
+    inodes = {}
+    for record in records:
+        if record["tag"] == 1:
+            key = (record["object"], record["name"])
+            if key not in dirents:
+                dirents[key] = record
+        elif record["tag"] == 2 and record["object"] not in inodes:
+            inodes[record["object"]] = record
+    return (dirents, inodes)
+
+
+def namespace_entry(records, image, parent, name, state=None):
+    """Answer one exact name lookup from a validated newest-first chain.
+
+    The result is `(kind, object, target)`, where kind is `missing`, `file`,
+    `directory`, `symlink` or `damaged`.  A symlink target is returned as its
+    exact authenticated bytes.  Damage cannot occur in a chain that
+    `validate_head` has accepted; the answer exists so this lookup has the
+    same total shape as the kernel's volume callback.  `state` is the
+    newest-record index made by `namespace_state` when several lookups use
+    one chain.
+    """
+    if state is None:
+        state = namespace_state(records)
+    dirents, inodes = state
+    dirent = dirents.get((parent, name))
+    if dirent is None or dirent["value"] == 0:
+        return ("missing", 0, b"")
+    obj = dirent["value"]
+    inode = inodes.get(obj)
+    if inode is None:
+        return ("damaged", 0, b"")
+    if inode["subtype"] == 1:
+        return ("file", obj, b"")
+    if inode["subtype"] == 2:
+        return ("directory", obj, b"")
+    if inode["subtype"] == 3:
+        _, target_sector = image.deref(
+            inode["blob"], before=inode["index"], what=f"object {obj} link target",
+            use="link target")
+        return ("symlink", obj, bytes(target_sector[:inode["value"]]))
+    return ("damaged", 0, b"")
+
+
+def resolve_scoped_path(records, image, relative, follow_links=False, root=1, state=None):
+    """Resolve one public relative path by TRFS's confined-walk rule.
+
+    `records` is a validated newest-first chain and `relative` is the exact
+    byte path.  The result is `(walk, object)` with walk one of `found`,
+    `notFound`, `notDirectory`, `invalid`, `escape`, `loop` or `damaged`.
+    The walk starts at `root`, never rises above it, expands relative symbolic
+    links in the directory containing the link when `follow_links` is true,
+    treats an absolute target as an escape, follows at most forty links and
+    keeps every expanded path inside the format's 4096-byte bound.  This is
+    an independent implementation of the same section 20.4 contract as
+    `ScopedWalk`; it deliberately uses ordinary Python values rather than
+    sharing that implementation's buffer state.
+    `state` is the newest-record index made by `namespace_state` when several
+    paths use one chain.
+    """
+    if state is None:
+        state = namespace_state(records)
+    if root == 1:
+        root_kind = 2
+    else:
+        root_inode = state[1].get(root)
+        if root_inode is None:
+            return ("damaged", 0)
+        root_kind = root_inode["subtype"]
+    if len(relative) == 0:
+        return ("found", root)
+    if root_kind != 2:
+        return ("notDirectory", 0)
+    if len(relative) > 4096 or relative.startswith(b"/"):
+        return ("invalid", 0)
+    for component in relative.split(b"/"):
+        if (len(component) == 0 or len(component) > 255
+                or component in (b".", b"..") or any(c < 32 for c in component)):
+            return ("invalid", 0)
+
+    path = bytes(relative)
+    parents = [root]
+    links = 0
+    at = 0
+    while at < len(path):
+        start = at
+        while at < len(path) and path[at] != 47:
+            at += 1
+        last = at == len(path)
+        component = path[start:at]
+        at += 1
+        if len(component) == 0 or len(component) > 255 or any(c < 32 for c in component):
+            return ("invalid", 0)
+        if component == b".":
+            continue
+        if component == b"..":
+            if len(parents) == 1:
+                return ("escape", 0)
+            parents.pop()
+            continue
+
+        kind, obj, target = namespace_entry(records, image, parents[-1], component, state=state)
+        if kind == "damaged":
+            return ("damaged", 0)
+        if kind == "missing":
+            return ("notFound", 0)
+        if kind == "file":
+            return ("found", obj) if last else ("notDirectory", 0)
+        if kind == "directory":
+            if last:
+                return ("found", obj)
+            if len(parents) >= 2048:
+                return ("invalid", 0)
+            parents.append(obj)
+            continue
+
+        # A no-follow lookup names a terminal link itself; an interior link
+        # still cannot be traversed without following it.
+        if not follow_links:
+            return ("found", obj) if last else ("notDirectory", 0)
+        if links >= 40:
+            return ("loop", 0)
+        links += 1
+        if target.startswith(b"/"):
+            return ("escape", 0)
+        if not valid_link_target(target):
+            return ("invalid", 0)
+        remainder = b"" if last else path[at:]
+        expanded = len(target) if last else len(target) + 1 + len(remainder)
+        if expanded > 4096:
+            return ("invalid", 0)
+        path = bytes(target) if last else bytes(target) + b"/" + remainder
+        at = 0
+    return ("found", parents[-1])
 
 
 def validate_head(image, head, tail):

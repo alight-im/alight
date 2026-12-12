@@ -63,6 +63,54 @@ extension KernelScheduler {
     return true
   }
 
+  /// Normalized frequency demand one active interval places on `cluster`,
+  /// using the embedded owner record's exact resident CPU. This locked form
+  /// is what the scheduler's frequency pass and the platform's
+  /// `workIntervalDemandPpb` hook must use: residency is already maintained
+  /// at every admission and migration, so rediscovering it by multiplying
+  /// interval membership by the frequency domain's width would make the hot
+  /// frequency pass scale with the wrong machine dimension. Unknown or
+  /// nonresident members contribute zero, exactly as the coordinator's
+  /// primitive defines.
+  // Invariant: as this file's header states; the scheduler lock is held.
+  @_semantics("tarwin.context.any")
+  public func workIntervalFrequencyDemandLocked(
+    cluster: UInt32, interval: borrowing WorkInterval, now: UInt64
+  ) -> UInt32? {
+    unsafe coordinator.pointee.workIntervalFrequencyDemand(
+      cluster: cluster, interval: interval, now: now,
+      resident: { thread in
+        guard let record = unsafe Platform.record(of: thread) else { return nil }
+        let resident = unsafe record.pointee.resident
+        guard resident >= 0, resident < cpuCount else { return nil }
+        return resident
+      })
+  }
+
+  /// Maximum normalized frequency demand across the interval owner's active
+  /// intervals, using exact owner residency rather than per-CPU rediscovery.
+  /// The active-list visit remains the object owner's serialized evidence:
+  /// the scheduler never scans inactive interval objects, while each active
+  /// interval costs its membership rather than membership times cluster
+  /// width.
+  // Invariant: as this file's header states; the scheduler lock is held and
+  // `forEachActive` is the object owner's serialized non-escaping visit.
+  @_semantics("tarwin.context.any")
+  public func maximumWorkIntervalFrequencyDemandLocked(
+    cluster: UInt32, at now: UInt64,
+    forEachActive: (_ body: (borrowing WorkInterval) -> Void) -> Void
+  ) -> UInt32? {
+    unsafe coordinator.pointee.maximumWorkIntervalFrequencyDemand(
+      cluster: cluster, at: now,
+      resident: { thread in
+        guard let record = unsafe Platform.record(of: thread) else { return nil }
+        let resident = unsafe record.pointee.resident
+        guard resident >= 0, resident < cpuCount else { return nil }
+        return resident
+      },
+      forEachActive: forEachActive)
+  }
+
   /// Wake a thread using its interval's completion-history demand as a floor
   /// over the thread's independent placement demand. This is the core-choice
   /// half of section 12.4: an active interval whose remaining work needs a

@@ -502,7 +502,15 @@ public struct ProcessImageSet<Installer: ProcessImageInstaller>: ~Copyable {
         }
 
       case .complete:
-        guard let addresses = installer.importAddresses(of: frame.image) else {
+        // Resolution writes the import addresses while walking the module
+        // table, and binding rereads them after the table's records are
+        // written. The installer's per-image buffer is memory the set does
+        // not own, so its disjointness from the process's pinned tables is
+        // this layer's proof: an overlap is malformed installer evidence,
+        // not a recoverable resolution failure.
+        guard let addresses = installer.importAddresses(of: frame.image),
+          scratchIsOutsideProcessStorage(addresses)
+        else {
           return fail(.invalid, depth, first, installer: &installer)
         }
         switch modules.resolve(
@@ -720,9 +728,14 @@ public struct ProcessImageSet<Installer: ProcessImageInstaller>: ~Copyable {
       orderMarks.count == closureCount
     else { return .refused(.invalid) }
 
-    // The scratch write that proves the permutation must not rewrite any
-    // input directing the adoption. Empty buffers share the canonical empty
-    // extent and therefore do not overlap one another in this proof.
+    // Every input is reread while registration, module-binding and entry
+    // writes mutate the process's tables, and the scratch write that proves
+    // the permutation must not rewrite any input directing the adoption.
+    // Each extent is therefore proved outside every pinned table of the
+    // process, not only the entries: registration and module records are
+    // written here as independently as entries are. Empty buffers share the
+    // canonical empty extent and therefore do not overlap one another in
+    // this proof.
     func extent<T>(_ buffer: UnsafeBufferPointer<T>) -> Range<UInt>? {
       guard buffer.count <= Int.max / MemoryLayout<T>.stride else { return nil }
       return relocationExtent(
@@ -735,13 +748,15 @@ public struct ProcessImageSet<Installer: ProcessImageInstaller>: ~Copyable {
       let imagesExtent = extent(images), let recordsExtent = extent(records),
       let installedExtent = extent(installed), let handlesExtent = extent(handles),
       let orderExtent = extent(order), let marksExtent = mutableExtent(orderMarks),
-      let entriesExtent = mutableExtent(entries),
+      extentIsOutsideProcessStorage(imagesExtent),
+      extentIsOutsideProcessStorage(recordsExtent),
+      extentIsOutsideProcessStorage(installedExtent),
+      extentIsOutsideProcessStorage(handlesExtent),
+      extentIsOutsideProcessStorage(orderExtent),
+      extentIsOutsideProcessStorage(marksExtent),
       !marksExtent.overlaps(imagesExtent), !marksExtent.overlaps(recordsExtent),
       !marksExtent.overlaps(installedExtent), !marksExtent.overlaps(handlesExtent),
-      !marksExtent.overlaps(orderExtent), !marksExtent.overlaps(entriesExtent),
-      !entriesExtent.overlaps(imagesExtent), !entriesExtent.overlaps(recordsExtent),
-      !entriesExtent.overlaps(installedExtent), !entriesExtent.overlaps(handlesExtent),
-      !entriesExtent.overlaps(orderExtent)
+      !marksExtent.overlaps(orderExtent)
     else { return .refused(.invalid) }
 
     for index in 0..<closureCount { orderMarks[index] = 0 }

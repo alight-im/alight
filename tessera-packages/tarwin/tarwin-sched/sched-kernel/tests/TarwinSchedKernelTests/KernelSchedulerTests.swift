@@ -206,6 +206,72 @@ final class KernelSchedulerTests: XCTestCase {
     XCTAssertTrue(world.contextSwitches.contains { $0.to == 2 })
   }
 
+  /// The kernel frequency composition reads the owner record it already
+  /// maintains for migration. The result is exact for the resident cluster
+  /// and zero for the other cluster without probing every CPU in either
+  /// frequency domain for membership.
+  func testWorkIntervalFrequencyDemandUsesKernelOwnerResidency() {
+    let world = HostWorld(
+      cpus: 2, clusters: [0, 1], capacities: [1_000, 1_000], energies: [1, 1])
+    let storage = WorkIntervalMemberStorage(capacity: 1)
+    let stop = Atomic<Bool>(false)
+    world.boot { world in
+      let scheduler = world.scheduler!
+      defer {
+        stop.store(true, ordering: .relaxed)
+        world.done.signal()
+      }
+      XCTAssertTrue(world.spawnSuspended(2, qos: SchedClass.normal) { world in
+        _ = world.spin { stop.load(ordering: .relaxed) }
+      })
+      XCTAssertTrue(scheduler.wake(2))
+      guard let resident = scheduler.resident(of: 2) else {
+        XCTFail("woken thread has no resident processor")
+        return
+      }
+      guard var interval = WorkInterval(
+        owner: 1, referenceCapacity: 1_000, members: storage.buffer)
+      else {
+        XCTFail("interval storage refused")
+        return
+      }
+      XCTAssertTrue(interval.join(2, by: 1))
+      let start = scheduler.monotonic()
+      guard let first = interval.begin(by: 1, start: start, deadline: start + 100) else {
+        XCTFail("first interval begin refused")
+        return
+      }
+      XCTAssertTrue(interval.charge(2, epoch: first, from: start, to: start + 80, capacity: 1_000))
+      XCTAssertTrue(interval.complete(by: 1, epoch: first, now: start + 100))
+      guard let current = interval.begin(by: 1, start: start + 100, deadline: start + 200) else {
+        XCTFail("current interval begin refused")
+        return
+      }
+      XCTAssertTrue(interval.charge(2, epoch: current, from: start + 100, to: start + 140, capacity: 1_000))
+
+      let now = start + 150
+      let expected = interval.frequencyDemandPpb(2, now: now)
+      XCTAssertNotEqual(expected, 0)
+      let residentCluster = world.cpuClusters[resident]
+      let otherCluster = residentCluster == 0 ? UInt32(1) : UInt32(0)
+      let mask = scheduler.enter()
+      let residentDemand = scheduler.workIntervalFrequencyDemandLocked(
+        cluster: residentCluster, interval: interval, now: now)
+      let otherDemand = scheduler.workIntervalFrequencyDemandLocked(
+        cluster: otherCluster, interval: interval, now: now)
+      let maximum = scheduler.maximumWorkIntervalFrequencyDemandLocked(
+        cluster: residentCluster, at: now
+      ) { visit in
+        visit(interval)
+      }
+      scheduler.leave(mask)
+      XCTAssertEqual(residentDemand, expected)
+      XCTAssertEqual(otherDemand, 0)
+      XCTAssertEqual(maximum, expected)
+    }
+    XCTAssertTrue(world.finish())
+  }
+
   /// Section 12.2: a local reclassification still dispatches the caller's own
   /// heart. The coordinator mutates queue state only; without this local
   /// dispatch the normal thread below would never run before the result was

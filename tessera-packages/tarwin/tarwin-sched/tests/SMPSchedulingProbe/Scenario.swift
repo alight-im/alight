@@ -1196,14 +1196,13 @@ enum ProbePlatform: KernelSchedulerPlatform {
 
   /// The probe's one interval object as the work-interval frequency input
   /// of its one cluster. This hook runs under the scheduler lock from the
-  /// frequency pass itself, so it reads residency through the coordinator
-  /// rather than taking the lock again.
+  /// frequency pass itself, so it uses the scheduler's locked owner-resident
+  /// observation rather than taking the lock again or rediscovering residency
+  /// through every CPU of the frequency domain.
   static func workIntervalDemandPpb(cluster: UInt32, at now: UInt64) -> UInt32 {
     guard cluster == 0, workIntervalAddress != 0 else { return 0 }
-    let demand = scheduler.withCoordinator { coordinator, _ in
-      unsafe coordinator.workIntervalFrequencyDemand(
-        cluster: cluster, interval: probeWorkInterval().pointee, now: now) ?? 0
-    }
+    let demand = unsafe scheduler.workIntervalFrequencyDemandLocked(
+      cluster: cluster, interval: probeWorkInterval().pointee, now: now) ?? 0
     frequencyWorkIntervalPpb = UInt64(demand)
     return demand
   }

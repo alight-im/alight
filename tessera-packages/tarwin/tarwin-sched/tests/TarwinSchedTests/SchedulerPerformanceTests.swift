@@ -451,6 +451,19 @@ final class SchedulerPerformanceTests: XCTestCase {
               cluster: 1, interval: interval, now: 150) ?? 0
           }
         }
+        var ownerResidency: [UInt64: Int] = [:]
+        for id in UInt64(1)...UInt64(memberCount - 1) { ownerResidency[id] = 0 }
+        ownerResidency[UInt64(memberCount)] = 8
+        // The kernel-composition form reads the resident CPU the thread owner
+        // already maintains. Its hot frequency pass pays membership once and
+        // does not multiply that membership by the eight CPUs of the domain.
+        measureOperations {
+          for _ in 0..<128 {
+            observed = coordinator.workIntervalFrequencyDemand(
+              cluster: 1, interval: interval, now: 150,
+              resident: { ownerResidency[$0] }) ?? 0
+          }
+        }
         // Eight in-progress intervals of this shape cost eight exact
         // evaluations, never one scan of inactive objects or unrelated
         // clusters. Repeating one interval is the fixed-memory benchmark
@@ -461,6 +474,16 @@ final class SchedulerPerformanceTests: XCTestCase {
           for _ in 0..<16 {
             observed = coordinator.maximumWorkIntervalFrequencyDemand(
               cluster: 1, at: 150
+            ) { visit in
+              for _ in 0..<8 { visit(interval) }
+            } ?? 0
+          }
+        }
+        measureOperations {
+          for _ in 0..<16 {
+            observed = coordinator.maximumWorkIntervalFrequencyDemand(
+              cluster: 1, at: 150,
+              resident: { ownerResidency[$0] }
             ) { visit in
               for _ in 0..<8 { visit(interval) }
             } ?? 0

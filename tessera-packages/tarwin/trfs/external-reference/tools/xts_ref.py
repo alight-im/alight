@@ -5,8 +5,10 @@ crypt/nist use implementations that share no code with TRFS: pyca/cryptography
 (its bundled OpenSSL) and the dependency-free Python AES-256/XTS implementation
 below. `check` is a second reading of TRFS.md, not an external reference; it
 only confirms the decrypted image layout and SHA-256 rules with Python's
-hashlib. `write-corpus` runs the separate dependency-free TRFS writer in
-trfs_write.py and validates its fixed corpus with that reader. The Python
+hashlib; its expectations can require exact confined path-walk outcomes as
+well as file and symbolic-link contents. `write-corpus` runs the separate
+dependency-free TRFS writer in trfs_write.py and validates its fixed corpus
+with that reader. The Python
 implementation is generated arithmetically from FIPS 197 and is intentionally
 separate from both TRFS's Swift cipher and OpenSSL.
 """
@@ -499,9 +501,6 @@ def cmd_check(a):
     except trfs_ref.Damage as damage:
         raise SystemExit(str(damage))
 
-    def newest(pred):
-        return next((r for r in records if pred(r)), None)
-
     def page_resolver(obj):
         # Chain order is newest first. Resolve each page key against the newest
         # exact mapping and newest barrier at or below it once, rather than
@@ -537,20 +536,30 @@ def cmd_check(a):
 
     resolvers = {}
     report = []
+    namespace = trfs_ref.namespace_state(records)
     for e in json.load(open(a.expect)):
-        node = 1
-        for comp in e["path"].split("/"):
-            d = newest(lambda r: r["tag"] == 1 and r["object"] == node and r["name"] == comp.encode())
-            if d is None or d["value"] == 0:
-                raise SystemExit(f"{e['path']}: missing")
-            node = d["value"]
-        ino = newest(lambda r: r["tag"] == 2 and r["object"] == node)
-        if ino is None:
-            raise SystemExit(f"{e['path']}: no inode")
-        kind = {1: "file", 2: "directory", 3: "symlink"}[ino["subtype"]]
+        walk, node = trfs_ref.resolve_scoped_path(
+            records, image, e["path"].encode(), follow_links=bool(e.get("follow", False)),
+            root=int(e.get("root", 1)), state=namespace)
+        expected_error = e.get("error")
+        if expected_error is not None:
+            if walk != expected_error:
+                raise SystemExit(f"{e['path']}: walk {walk}, not {expected_error}")
+            report.append({"path": e["path"], "error": walk})
+            continue
+        if walk != "found":
+            raise SystemExit(f"{e['path']}: {walk}")
+        if node == 1:
+            ino = None
+            kind = "directory"
+        else:
+            ino = namespace[1].get(node)
+            if ino is None:
+                raise SystemExit(f"{e['path']}: no inode")
+            kind = {1: "file", 2: "directory", 3: "symlink"}[ino["subtype"]]
         if kind != e["kind"]:
             raise SystemExit(f"{e['path']}: kind {kind}")
-        length = ino["value"]
+        length = 0 if ino is None else ino["value"]
         if "sha256" in e:
             digest = hashlib.sha256()
             if kind == "file":

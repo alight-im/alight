@@ -545,6 +545,127 @@ final class SMPCoordinatorTests: XCTestCase {
     }
   }
 
+  func testWorkIntervalFrequencyDemandOwnerResidencyDoesNotScanClusterCPUs() {
+    let memberCount = 64
+    for cpuCount in [8, 128] {
+      let fixture = SMPFixture((0..<cpuCount).map {
+        SMPTopology(cluster: $0 == 0 ? 0 : 1, energy: UInt32($0 + 1))
+      })
+      for id in UInt64(1)...UInt64(memberCount - 1) {
+        XCTAssertTrue(fixture.heart(0).pointee.create(id: id, qos: SchedClass.normal))
+        XCTAssertNotNil(fixture.heart(0).pointee.wake(id, now: 0))
+      }
+      XCTAssertTrue(
+        fixture.heart(cpuCount - 1).pointee.create(
+          id: UInt64(memberCount), qos: SchedClass.normal))
+      XCTAssertNotNil(fixture.heart(cpuCount - 1).pointee.wake(UInt64(memberCount), now: 0))
+
+      var ownerResidency: [UInt64: Int] = [:]
+      for id in UInt64(1)...UInt64(memberCount - 1) { ownerResidency[id] = 0 }
+      ownerResidency[UInt64(memberCount)] = cpuCount - 1
+
+      var members = [UInt64](repeating: 0, count: memberCount)
+      members.withUnsafeMutableBufferPointer { storage in
+        guard var interval = WorkInterval(owner: 9, referenceCapacity: 100, members: storage)
+        else { return XCTFail() }
+        for id in UInt64(1)...UInt64(memberCount) { XCTAssertTrue(interval.join(id, by: 9)) }
+        guard let first = interval.begin(by: 9, start: 0, deadline: 100) else { return XCTFail() }
+        XCTAssertTrue(interval.charge(1, epoch: first, from: 0, to: 80, capacity: 100))
+        XCTAssertTrue(interval.complete(by: 9, epoch: first, now: 100))
+        guard interval.begin(by: 9, start: 100, deadline: 200) != nil else { return XCTFail() }
+
+        fixture.withCoordinator { coordinator in
+          let scanned = coordinator.workIntervalFrequencyDemand(
+            cluster: 1, interval: interval, now: 150)
+          var ownerLookups = 0
+          let owned = coordinator.workIntervalFrequencyDemand(
+            cluster: 1, interval: interval, now: 150,
+            resident: { thread in
+              ownerLookups += 1
+              return ownerResidency[thread]
+            })
+          XCTAssertEqual(owned, scanned)
+          XCTAssertEqual(owned, 1_000_000_000)
+          // The contributing member is the last member. Whether the frequency
+          // domain has eight or one hundred twenty-eight CPUs, exact owner
+          // residency is read once per member and no cluster CPU is probed.
+          XCTAssertEqual(ownerLookups, memberCount)
+
+          ownerLookups = 0
+          let absent = coordinator.workIntervalFrequencyDemand(
+            cluster: 0, interval: interval, now: 150,
+            resident: { thread in
+              ownerLookups += 1
+              return ownerResidency[thread]
+            })
+          XCTAssertEqual(absent, 0)
+          XCTAssertEqual(ownerLookups, memberCount)
+        }
+      }
+    }
+  }
+
+  func testMaximumWorkIntervalFrequencyDemandOwnerResidencyMatchesScan() {
+    let fixture = SMPFixture([
+      SMPTopology(cluster: 0, energy: 10),
+      SMPTopology(cluster: 1, energy: 20),
+    ])
+    XCTAssertTrue(fixture.heart(0).pointee.create(id: 1, qos: SchedClass.normal))
+    XCTAssertTrue(fixture.heart(1).pointee.create(id: 2, qos: SchedClass.normal))
+    XCTAssertEqual(fixture.heart(0).pointee.wake(1, now: 0), .leftIdle(to: 1))
+    XCTAssertEqual(fixture.heart(1).pointee.wake(2, now: 0), .leftIdle(to: 2))
+
+    var firstMembers = [UInt64](repeating: 0, count: 1)
+    var secondMembers = [UInt64](repeating: 0, count: 1)
+    firstMembers.withUnsafeMutableBufferPointer { firstStorage in
+      secondMembers.withUnsafeMutableBufferPointer { secondStorage in
+        guard var first = WorkInterval(owner: 9, referenceCapacity: 100, members: firstStorage),
+          var second = WorkInterval(owner: 9, referenceCapacity: 100, members: secondStorage)
+        else { return XCTFail() }
+        XCTAssertTrue(first.join(1, by: 9))
+        XCTAssertTrue(second.join(2, by: 9))
+        guard let firstEpoch = first.begin(by: 9, start: 0, deadline: 100) else { return XCTFail() }
+        XCTAssertTrue(first.charge(1, epoch: firstEpoch, from: 0, to: 80, capacity: 100))
+        XCTAssertTrue(first.complete(by: 9, epoch: firstEpoch, now: 100))
+        guard let firstCurrent = first.begin(by: 9, start: 100, deadline: 200) else { return XCTFail() }
+        XCTAssertTrue(first.charge(1, epoch: firstCurrent, from: 100, to: 140, capacity: 100))
+
+        guard let secondEpoch = second.begin(by: 9, start: 0, deadline: 100) else { return XCTFail() }
+        XCTAssertTrue(second.charge(2, epoch: secondEpoch, from: 0, to: 40, capacity: 100))
+        XCTAssertTrue(second.complete(by: 9, epoch: secondEpoch, now: 100))
+        guard let secondCurrent = second.begin(by: 9, start: 100, deadline: 200) else { return XCTFail() }
+        XCTAssertTrue(second.charge(2, epoch: secondCurrent, from: 100, to: 110, capacity: 100))
+
+        fixture.withCoordinator { coordinator in
+          for cluster in UInt32(0)...UInt32(1) {
+            let scanned = coordinator.maximumWorkIntervalFrequencyDemand(
+              cluster: cluster, at: 150
+            ) { visit in
+              visit(first)
+              visit(second)
+            }
+            let owned = coordinator.maximumWorkIntervalFrequencyDemand(
+              cluster: cluster, at: 150,
+              resident: { thread in fixture.residentIfAny(of: thread) }
+            ) { visit in
+              visit(first)
+              visit(second)
+            }
+            XCTAssertEqual(owned, scanned)
+          }
+          XCTAssertNil(
+            coordinator.maximumWorkIntervalFrequencyDemand(
+              cluster: 7, at: 150,
+              resident: { thread in fixture.residentIfAny(of: thread) }
+            ) { visit in
+              visit(first)
+              visit(second)
+            })
+        }
+      }
+    }
+  }
+
   func testWorkIntervalBoostValidationFailureLeavesEveryCPUUnchanged() {
     let fixture = SMPFixture([
       SMPTopology(cluster: 0, energy: 10),

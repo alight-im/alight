@@ -650,25 +650,18 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
     return applied
   }
 
-  /// Normalized frequency demand one active work interval places on a cluster
-  /// at `now`. The interval's estimate is shared group work, so every member
-  /// has the same time-critical demand; finding one resident member in the
+  /// Shared implementation of work-interval frequency observation. The
+  /// interval's estimate is group work, so every live member has the same
+  /// time-critical demand; finding one demanding member resident in the
   /// selected cluster is sufficient and a maximum across members would only
-  /// repeat that value. Members absent from this cluster contribute nothing:
-  /// they cannot consume this cluster's frequency. Unknown members are not
-  /// errors here because this is a frequency observation rather than a queue
-  /// mutation; they simply have no resident execution to provision. Only the
-  /// selected cluster's CPUs are asked, each through its identity index, so a
-  /// per-cluster frequency update is independent of the size of every other
-  /// cluster and of the number of threads resident on any CPU. An unknown cluster fails
-  /// closed.
-  // Invariant: `cpus` is the buffer the initializer validated; its caller
-  // keeps it and every heart it names alive and serialized under the
-  // scheduler composition lock for the coordinator's lifetime. The cluster
-  // lists link only indices of `cpus`.
+  /// repeat that value. Unknown members are not errors because this is a
+  /// frequency observation rather than a queue mutation.
+  // Invariant: as `applyWorkIntervalBoosts`; `residentInCluster` is invoked
+  // only while the caller's serialization keeps residency stable.
   @_semantics("tarwin.context.any")
-  public borrowing func workIntervalFrequencyDemand(
-    cluster: UInt32, interval: borrowing WorkInterval, now: UInt64
+  private borrowing func workIntervalFrequencyDemand(
+    cluster: UInt32, interval: borrowing WorkInterval, now: UInt64,
+    residentInCluster: (UInt64) -> Bool
   ) -> UInt32? {
     guard firstCPU(inCluster: cluster) != nil else { return nil }
 
@@ -680,22 +673,72 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
     let demand = interval.frequencyDemandPpb(representative, now: now)
     guard demand != 0 else { return 0 }
 
-    // Ask each cluster CPU's identity index about each demanding member.
-    // The work is bounded by the interval's membership and the cluster's
-    // CPUs; it does not grow with the threads resident on those CPUs.
     var found = false
-    var cpuIndex = firstCPU(inCluster: cluster)
-    while let i = cpuIndex, !found {
-      interval.forEachMember { member in
-        if !found, interval.frequencyDemandPpb(member, now: now) != 0,
-          unsafe cpus[i].heart.pointee.residence(of: member) != .absent
-        {
-          found = true
-        }
-      }
-      cpuIndex = cpuAfterInCluster(i)
+    interval.forEachMember { member in
+      // The nonzero representative result is every live member's result:
+      // activity, accumulated work, estimate and deadline are group state.
+      // Recomputing it for each member would only multiply fixed arithmetic
+      // by the width of the group without changing the answer.
+      if !found, residentInCluster(member) { found = true }
     }
     return found ? demand : 0
+  }
+
+  /// Normalized frequency demand one active work interval places on a cluster
+  /// at `now`. Members absent from this cluster contribute nothing: they
+  /// cannot consume this cluster's frequency. Only the selected cluster's
+  /// CPUs are asked, each through its identity index, so a per-cluster
+  /// frequency update is independent of the size of every other cluster and
+  /// of the number of threads resident on any CPU. An unknown cluster fails
+  /// closed. This scan form remains for a composition that does not expose
+  /// the thread owner's resident-CPU record; kernel compositions use the
+  /// owner-record overload below instead, because the product of membership
+  /// and cluster width is not a scalable frequency-pass cost.
+  // Invariant: `cpus` is the buffer the initializer validated; its caller
+  // keeps it and every heart it names alive and serialized under the
+  // scheduler composition lock for the coordinator's lifetime. The cluster
+  // lists link only indices of `cpus`.
+  @_semantics("tarwin.context.any")
+  public borrowing func workIntervalFrequencyDemand(
+    cluster: UInt32, interval: borrowing WorkInterval, now: UInt64
+  ) -> UInt32? {
+    workIntervalFrequencyDemand(
+      cluster: cluster, interval: interval, now: now,
+      residentInCluster: { member in
+        var found = false
+        var cpuIndex = firstCPU(inCluster: cluster)
+        while let i = cpuIndex, !found {
+          if unsafe cpus[i].heart.pointee.residence(of: member) != .absent { found = true }
+          cpuIndex = cpuAfterInCluster(i)
+        }
+        return found
+      })
+  }
+
+  /// Normalized frequency demand one active work interval places on a cluster,
+  /// using the thread owner's authoritative resident-CPU record. The owner
+  /// already updates that record at creation and every migration, exactly as
+  /// wake placement requires, so frequency observation must not rediscover
+  /// residency by asking every CPU in the frequency domain about every member.
+  /// A member whose record is absent, outside the machine, outside the selected
+  /// cluster, or disagreed with by the named run queue contributes nothing;
+  /// under the scheduler lock a correct owner record cannot be stale for a
+  /// resident thread.
+  // Invariant: as the scan form above. `resident` is non-escaping and names
+  // the CPU the thread owner serialized under the same composition lock.
+  @_semantics("tarwin.context.any")
+  public borrowing func workIntervalFrequencyDemand(
+    cluster: UInt32, interval: borrowing WorkInterval, now: UInt64,
+    resident: (UInt64) -> Int?
+  ) -> UInt32? {
+    workIntervalFrequencyDemand(
+      cluster: cluster, interval: interval, now: now,
+      residentInCluster: { member in
+        guard let cpu = resident(member), unsafe cpus.indices.contains(cpu),
+          unsafe cpus[cpu].cluster == cluster
+        else { return false }
+        return unsafe cpus[cpu].heart.pointee.residence(of: member) != .absent
+      })
   }
 
   /// Maximum frequency demand every active work interval places on one
@@ -732,6 +775,31 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
     forEachActive { interval in
       if let demand = workIntervalFrequencyDemand(
         cluster: cluster, interval: interval, now: now)
+      { maximum = max(maximum, demand) }
+    }
+    return maximum
+  }
+
+  /// Maximum frequency demand every active work interval places on one
+  /// cluster, using the thread owner's resident-CPU record. This is the
+  /// scalable kernel-composition form: a frequency pass pays for the active
+  /// intervals and their membership, never additionally for the width of the
+  /// frequency domain. Demand remains time-dependent and exact, so it cannot
+  /// be cached as a membership or boot summary; what changes here is only
+  /// how residency evidence is read.
+  // Invariant: as the scan form above; `resident` is non-escaping and names
+  // the owner-recorded CPU under the same scheduler composition lock.
+  @_semantics("tarwin.context.any")
+  public borrowing func maximumWorkIntervalFrequencyDemand(
+    cluster: UInt32, at now: UInt64,
+    resident: (UInt64) -> Int?,
+    forEachActive: (_ body: (borrowing WorkInterval) -> Void) -> Void
+  ) -> UInt32? {
+    guard firstCPU(inCluster: cluster) != nil else { return nil }
+    var maximum = UInt32(0)
+    forEachActive { interval in
+      if let demand = workIntervalFrequencyDemand(
+        cluster: cluster, interval: interval, now: now, resident: resident)
       { maximum = max(maximum, demand) }
     }
     return maximum

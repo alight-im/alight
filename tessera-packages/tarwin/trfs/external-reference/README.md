@@ -70,20 +70,29 @@ Negative:
 
 `tools/xts_ref.py check` re-reads the decrypted image from `TRFS.md` through
 `tools/trfs_ref.py`, a dependency-free second implementation of the format's
-read side. It authenticates both anchors, walks the record chain, validates
-record and data references, parses the copy-on-write index tree with its
-levels, ordering and bounds, replays directory hash-key collision and gap
-marker state, truncate barriers and reserved extents, refuses cross-role
-reuse of a committed sector or authenticated reuse inside a reserved
+read side. It authenticates both anchors, including the empty generation-one
+formatted state, walks the record chain, validates record and data references
+(including exact symbolic-link target grammar and zero padding), parses the
+copy-on-write index tree with its levels, ordering and bounds, replays
+directory hash-key collision and gap-marker state, truncate barriers and
+reserved extents, refuses cross-role reuse of a committed sector or
+authenticated reuse inside a reserved
 extent, a second live directory entry for one object, nonzero bytes beyond
 a file end, a shrink that leaves backing able to reappear beyond its end,
 or a directory parent cycle (while allowing cloned pages and shared index
 nodes), and requires the index to answer exactly what the chain answers.
-Retained snapshot heads can be validated in the same role-use universe, so
-copy-on-write branches may share chain records, cloned pages and
-index nodes while any sector that changes roles or enters a reserved extent is
-still reuse. `check --retained SECTOR:DIGEST` adds one pinned snapshot head to
-that validation; the option may repeat.
+The check harness resolves expected paths through a second implementation
+of the section 20.4 confined walk: exact byte components, terminal-link
+no-follow lookups, relative link expansion in the containing directory,
+confinement of `..` to the starting node, the 4096-byte expanded-path
+bound and the forty-link loop bound. An expectation may choose a non-root
+starting object with `"root"`, ask for the resolved object with
+`"follow": true` or ask for an exact walk outcome with `"error"`. Retained
+snapshot heads can be validated in the same role-use universe, so
+copy-on-write branches may share chain records, cloned pages
+and index nodes while any sector that changes roles or enters a reserved
+extent is still reuse. `check --retained SECTOR:DIGEST` adds one pinned
+snapshot head to that validation; the option may repeat.
 
 `tools/xts_ref.py write-corpus` runs `tools/trfs_write.py`, the second write
 side. It emits six deterministic plaintext images and validates them with the
