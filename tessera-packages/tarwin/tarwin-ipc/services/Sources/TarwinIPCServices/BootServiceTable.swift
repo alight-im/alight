@@ -65,6 +65,36 @@ public enum BootServiceRegisterOutcome: Equatable {
   /// duplicate name.
   case conflictingObject
   case noSpace
+  /// tessera.init has taken over service supervision and the kernel-owned
+  /// boot window is terminally closed. The refusal dominates even malformed
+  /// input because no post-handoff bytes can create boot-window attribution.
+  case bootWindowClosed
+}
+
+/// Exact evidence of the handoff at which tessera.init takes over service
+/// supervision. The transition itself is constant-time: the table remains
+/// pinned, but every lookup and mutation of the kernel-owned boot registry is
+/// terminally inert after it. `registrations` and `consumedEndpoints` are
+/// the frozen census of what init received responsibility for, not a scan
+/// repeated at every query. `newlyEnded` is false for an idempotent repeated
+/// handoff edge; the census is repeated then because it cannot change after
+/// the first edge.
+public struct BootServiceHandoff: Equatable {
+  public let newlyEnded: Bool
+  public let registrations: Int
+  public let consumedEndpoints: Int
+
+  /// Registered bootstrap peer ends still visible in the kernel's boot wiring
+  /// at the handoff edge. The complement of the census had already moved into
+  /// startup messages.
+  public var unconsumedEndpoints: Int { registrations - consumedEndpoints }
+
+  @_semantics("tarwin.context.any")
+  public init(newlyEnded: Bool, registrations: Int, consumedEndpoints: Int) {
+    self.newlyEnded = newlyEnded
+    self.registrations = registrations
+    self.consumedEndpoints = consumedEndpoints
+  }
 }
 
 /// The kernel's registry of the services it starts itself (Tarwin section
@@ -79,9 +109,19 @@ public enum BootServiceRegisterOutcome: Equatable {
 /// Every operation is constant time in the number of unrelated services:
 /// a slot comes from the free chain, a name or object identifier walks one
 /// hash chain, withdrawal unchains through the embedded prev/next pairs,
-/// and nothing scans the slots. The table has no lock of its own; the
-/// caller serializes it like the other IPC tables, in the channels' lock
-/// domain or the boot CPU's single-threaded composition.
+/// the supervision handoff is one terminal flag transition, and nothing
+/// scans the slots. The table has no lock of its own; the caller serializes
+/// it like the other IPC tables, in the channels' lock domain or the boot
+/// CPU's single-threaded composition.
+///
+/// `endBootWindow` is the exact edge at which init has the service channels
+/// section 30.2 rule 3 makes it responsible for. It does not scan or destroy
+/// the registry: the census stays readable as evidence while lookups and
+/// mutations become inert in the same serialized transition, so a death
+/// ordered before the edge is kernel-fatal attribution and one ordered after
+/// it belongs to init. Registration state is never reused after handoff;
+/// the boot table is pinned boot-window storage rather than a general service
+/// broker.
 @safe
 public struct BootServiceTable {
   private let slots: IPCPinnedSlab<BootServiceSlot>
@@ -90,8 +130,24 @@ public struct BootServiceTable {
   private let endpointBuckets: UnsafeMutableBufferPointer<Int32>
   private let processBuckets: UnsafeMutableBufferPointer<Int32>
   private var freeHead = -1
-  /// Registrations live now; the table's ceiling is the slot count.
+  /// Whether the kernel-owned boot window still interprets this table. Once
+  /// false it never becomes true again; registration slots remain as frozen
+  /// census evidence but no lookup treats them as live attribution.
+  private var windowOpen = true
+  /// Registrations in the table. While the window is open this is the live
+  /// count; after `endBootWindow` it is the frozen handoff census.
   public private(set) var count = 0
+  /// Registrations whose bootstrap peer endpoint had been consumed into a
+  /// startup message and not restored by an unpublished-write rollback.
+  /// Maintained incrementally so the handoff census never scans slots.
+  public private(set) var consumedEndpointCount = 0
+
+  /// Whether the kernel-owned boot window is open. False is terminal: init
+  /// has taken over service supervision and this table no longer attributes
+  /// process or endpoint death.
+  public var bootWindowIsOpen: Bool {
+    @_semantics("tarwin.context.any") get { windowOpen }
+  }
 
   /// The three bucket arrays are storage of exactly the slot count each,
   /// pinned for the table's life. Nil when the sizes disagree or there is
@@ -129,6 +185,24 @@ public struct BootServiceTable {
     @_semantics("tarwin.context.any") get { slots.count }
   }
 
+  /// End the kernel-owned boot-service window because tessera.init has taken
+  /// over service supervision. The first edge is terminal and idempotence is
+  /// exact: later calls change nothing and report the same frozen census with
+  /// `newlyEnded == false`. The operation deliberately performs no slot scan
+  /// or withdrawal; live/death interpretation stops with the flag while the
+  /// fixed registration records remain immutable census evidence in pinned
+  /// storage.
+  // Invariant: caller serialization is the same as every other table mutation;
+  // ordering this edge against process termination is the composition's lock.
+  @_semantics("tarwin.context.any")
+  @discardableResult
+  public mutating func endBootWindow() -> BootServiceHandoff {
+    let newly = windowOpen
+    windowOpen = false
+    return BootServiceHandoff(
+      newlyEnded: newly, registrations: count, consumedEndpoints: consumedEndpointCount)
+  }
+
   // Invariant: the modulus is the nonzero slot count, so the reduction is
   // a bucket of each array.
   @inline(__always)
@@ -163,12 +237,13 @@ public struct BootServiceTable {
     UInt64(slots[index].generation) << 32 | UInt64(index + 1)
   }
 
-  /// Register `name` for a service whose process object is `process` and
-  /// whose bootstrap peer end is `endpoint`. Once per name among the live
-  /// registrations: a duplicate of an active registration is refused. A
-  /// withdrawn name may register again — withdrawal happens only on a
-  /// boot-fatal death attribution, so a correct boot never re-registers,
-  /// and fixed storage cannot hold a tombstone per name forever; the
+  /// Register `name` while the kernel-owned boot window is open, for a
+  /// service whose process object is `process` and whose bootstrap peer end
+  /// is `endpoint`. After `endBootWindow` every call is `.bootWindowClosed`.
+  /// Once per name among the live registrations: a duplicate of an active
+  /// registration is refused. A withdrawn name may register again — withdrawal
+  /// happens only on a boot-fatal death attribution, so a correct boot never
+  /// re-registers, and fixed storage cannot hold a tombstone per name forever; the
   /// generation-checked token is what keeps a stale token of the first
   /// registration from ever matching the second (decision IP-098).
   // Invariant: every index written into a chain or the free chain is a slot
@@ -177,6 +252,7 @@ public struct BootServiceTable {
   public mutating func register(
     name: UnsafeRawBufferPointer, process: UInt64, endpoint: UInt64
   ) -> BootServiceRegisterOutcome {
+    guard windowOpen else { return .bootWindowClosed }
     guard unsafe BootServiceName.valid(name), process != 0, endpoint != 0 else {
       return .invalidName
     }
@@ -249,7 +325,7 @@ public struct BootServiceTable {
   /// names that share its bucket, byte comparison only inside it.
   @_semantics("tarwin.context.any")
   public func lookup(name: UnsafeRawBufferPointer) -> BootServiceRegistration? {
-    guard unsafe BootServiceName.valid(name) else { return nil }
+    guard windowOpen, unsafe BootServiceName.valid(name) else { return nil }
     var cursor = unsafe Int(nameBuckets[bucket(ofHash: BootServiceName.hash(name))])
     while cursor >= 0 {
       let slot = slots[cursor]
@@ -285,7 +361,7 @@ public struct BootServiceTable {
   /// never answer discovery: exactly one startup message may carry one end.
   @_semantics("tarwin.context.any")
   public func lookupEndpoint(_ endpoint: UInt64) -> BootServiceRegistration? {
-    guard endpoint != 0 else { return nil }
+    guard windowOpen, endpoint != 0 else { return nil }
     var cursor = unsafe Int(endpointBuckets[bucket(ofKoid: endpoint)])
     while cursor >= 0 {
       let slot = slots[cursor]
@@ -301,7 +377,7 @@ public struct BootServiceTable {
   /// The registration whose process is `process`, or nil.
   @_semantics("tarwin.context.any")
   public func lookupProcess(_ process: UInt64) -> BootServiceRegistration? {
-    guard process != 0 else { return nil }
+    guard windowOpen, process != 0 else { return nil }
     var cursor = unsafe Int(processBuckets[bucket(ofKoid: process)])
     while cursor >= 0 {
       let slot = slots[cursor]
@@ -316,12 +392,14 @@ public struct BootServiceTable {
 
   /// Copy the registered name of the slot `token` names into `out`,
   /// answering the name's full length — at most 64 — or nil when the
-  /// token is stale or dead. The copy is at most `out.count` bytes; the
-  /// full length lets a short buffer report the truncation exactly. This
+  /// token is stale or dead or the boot window has ended. The copy is at
+  /// most `out.count` bytes; the full length lets a short buffer report
+  /// the truncation exactly. This
   /// is how a death or close attribution names its service without the
   /// table ever sharing its inline storage.
   @_semantics("tarwin.context.any")
   public func copyName(of token: UInt64, into out: UnsafeMutableBufferPointer<UInt8>) -> Int? {
+    guard windowOpen else { return nil }
     let low = token & 0xffff_ffff
     guard low >= 1, low <= UInt64(slots.count) else { return nil }
     let index = Int(low - 1)
@@ -340,13 +418,15 @@ public struct BootServiceTable {
   /// the one wirings a boot chain uses), so the kernel no longer holds it
   /// and the endpoint reverse lookup must never return it again. The
   /// registration itself stays live — the service's process is still
-  /// registered — and the consumption is exactly once: a second consume of
-  /// the same registration, or of any registration whose endpoint was
-  /// consumed already, answers false. This is what keeps one bootstrap peer
-  /// end from ever being written into two startup messages.
+  /// registered — and the consumption is exactly once. False answers a
+  /// second consume of the same registration, consumption of an endpoint
+  /// already consumed through any registration, or any use after the boot
+  /// window ended. This is what keeps one bootstrap peer end from ever
+  /// being written into two startup messages.
   @_semantics("tarwin.context.any")
   @discardableResult
   public mutating func consumeEndpoint(token: UInt64) -> Bool {
+    guard windowOpen else { return false }
     let low = token & 0xffff_ffff
     guard low >= 1, low <= UInt64(slots.count) else { return false }
     let index = Int(low - 1)
@@ -361,6 +441,7 @@ public struct BootServiceTable {
     // the same embedded pair.
     slots[index].consumedEndpoint = slot.endpoint
     slots[index].endpoint = 0
+    consumedEndpointCount += 1
     return true
   }
 
@@ -369,12 +450,13 @@ public struct BootServiceTable {
   /// it is never a way to take back an endpoint that a startup message did
   /// publish: the transport's failures before `publish` move nothing, so the
   /// kernel still owns the end and discovery must still be able to find it.
-  /// True only when the live generation-checked registration is in the
-  /// consumed state and no other registration holds the endpoint.
+  /// True only when the boot window is open, the live generation-checked
+  /// registration is in the consumed state and no other registration holds
+  /// the endpoint.
   @_semantics("tarwin.context.any")
   @discardableResult
   public mutating func restoreConsumedEndpoint(token: UInt64, endpoint: UInt64) -> Bool {
-    guard endpoint != 0 else { return false }
+    guard windowOpen, endpoint != 0 else { return false }
     let low = token & 0xffff_ffff
     guard low >= 1, low <= UInt64(slots.count) else { return false }
     let index = Int(low - 1)
@@ -389,16 +471,19 @@ public struct BootServiceTable {
     // inverse state transition, with no second insertion.
     slots[index].endpoint = endpoint
     slots[index].consumedEndpoint = 0
+    consumedEndpointCount -= 1
     return true
   }
 
-  /// Withdraw the registration `token` names; true when it was live. The
-  /// slot returns to the free chain, every chain drops it in constant time
-  /// through the embedded pairs, and no later lookup or withdrawal can
+  /// Withdraw the registration `token` names; true when the boot window is
+  /// open and it was live. The slot returns to the free chain, every chain
+  /// drops it in constant time through the embedded pairs, and no later
+  /// lookup or withdrawal can
   /// return it again.
   @_semantics("tarwin.context.any")
   @discardableResult
   public mutating func withdraw(token: UInt64) -> Bool {
+    guard windowOpen else { return false }
     let low = token & 0xffff_ffff
     guard low >= 1, low <= UInt64(slots.count) else { return false }
     let index = Int(low - 1)
@@ -447,6 +532,7 @@ public struct BootServiceTable {
     slots[index].processBucket = -1
     slots[index].processPrevious = -1
     slots[index].processNext = -1
+    if slot.consumedEndpoint != 0 { consumedEndpointCount -= 1 }
     slots[index].active = false
     slots[index].process = 0
     slots[index].endpoint = 0

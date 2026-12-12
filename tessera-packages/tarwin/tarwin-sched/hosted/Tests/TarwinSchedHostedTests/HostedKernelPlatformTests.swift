@@ -1524,8 +1524,9 @@ final class HostedKernelPlatformTests: XCTestCase {
         ready.set()
         return
       }
-      let programmed = HostedTestPlatform.programWake(
-        on: 0, schedulerWake: .atMonotonic(time.monotonic + 100_000_000), at: time)
+      let wake = KernelSchedulerWakeSources(
+        execution: .atMonotonic(time.monotonic + 100_000_000), sleepTimers: .none)
+      let programmed = HostedTestPlatform.programWake(on: 0, schedulerWake: wake, at: time)
       guard case .programmed = programmed else {
         XCTFail("the target scheduler wake must reach its deep lane")
         ready.set()
@@ -1569,7 +1570,10 @@ final class HostedKernelPlatformTests: XCTestCase {
         guard let time = fixture.clockStorage.pointee.read(counter: counter) else { return }
         guard
           case .programmed = HostedTestPlatform.programWake(
-            on: 0, schedulerWake: .atMonotonic(time.monotonic + 100_000_000), at: time)
+            on: 0,
+            schedulerWake: KernelSchedulerWakeSources(
+              execution: .atMonotonic(time.monotonic + 100_000_000), sleepTimers: .none),
+            at: time)
         else { return }
         reprogrammed.set()
       }, 1)

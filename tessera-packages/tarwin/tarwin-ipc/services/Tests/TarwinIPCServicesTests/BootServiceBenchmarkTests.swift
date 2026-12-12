@@ -65,6 +65,33 @@ final class BootServiceBenchmarkTests: XCTestCase {
     return (lookup, cycle)
   }
 
+  private func measureHandoff(capacity: Int, preload: Int, iterations: Int) -> UInt64 {
+    let storage = TableStorage(count: capacity)
+    defer { storage.destroy() }
+    var table = storage.makeTable()
+    for index in 0..<preload {
+      let name = nameBytes("handoff.service.number.\(index)")
+      guard case .registered = table.register(
+        name: name, process: UInt64(index + 1), endpoint: UInt64(index + 1) &* 41 &+ 9)
+      else { fatalError("handoff preload failed at \(index)") }
+    }
+    XCTAssertTrue(table.endBootWindow().newlyEnded)
+
+    // Repeat the terminal edge. A correct implementation is the same flag
+    // and two counters on the first and every later edge; measuring the
+    // repeated edge catches any census scan in the terminal operation while
+    // keeping table construction outside the measurement.
+    let start = Self.nanoseconds()
+    var census = 0
+    for _ in 0..<iterations {
+      let handoff = table.endBootWindow()
+      XCTAssertFalse(handoff.newlyEnded)
+      census &+= handoff.registrations
+    }
+    XCTAssertEqual(census, preload * iterations)
+    return (Self.nanoseconds() - start) / UInt64(iterations)
+  }
+
   func testRegistryCostIsFlatInUnrelatedServices() {
     let iterations = 2_000
     let small = measure(capacity: 32, preload: 16, iterations: iterations)
@@ -81,6 +108,16 @@ final class BootServiceBenchmarkTests: XCTestCase {
     XCTAssertLessThanOrEqual(
       large.cycle, max(small.cycle * 8, 400),
       "register/withdraw cost grew with unrelated registrations")
+  }
+
+  func testSupervisionHandoffCostIsFlatInUnrelatedServices() {
+    let iterations = 2_000
+    let small = measureHandoff(capacity: 32, preload: 16, iterations: iterations)
+    let large = measureHandoff(capacity: 18_000, preload: 16_384, iterations: iterations)
+    print("handoff: \(small) ns at 16 frozen, \(large) ns at 16,384 frozen")
+    XCTAssertLessThanOrEqual(
+      large, max(small * 8, 200),
+      "supervision handoff cost grew with unrelated registrations")
   }
 }
 

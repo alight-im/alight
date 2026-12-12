@@ -52,6 +52,71 @@ final class DeepTimerCompositionTests: XCTestCase {
     }
   }
 
+  /// Two pinned lane fixtures with production-shaped distinct identities.
+  /// The arrays remain borrowed for exactly the lifetime of `body`, as the
+  /// lane contract requires; no lane or backing storage escapes it.
+  private func withMigrationLanes<Result>(
+    _ body: (inout DeepTimerLane, inout DeepTimerLane) throws -> Result
+  ) throws -> Result {
+    var sourceMonotonicSlots = Array(repeating: TimerSlot(), count: 4)
+    var sourceBootSlots = Array(repeating: TimerSlot(), count: 4)
+    var sourceCenterSlots = Array(repeating: DeepDeadlineSlot(), count: 8)
+    var destinationMonotonicSlots = Array(repeating: TimerSlot(), count: 4)
+    var destinationBootSlots = Array(repeating: TimerSlot(), count: 4)
+    var destinationCenterSlots = Array(repeating: DeepDeadlineSlot(), count: 8)
+    return try sourceMonotonicSlots.withUnsafeMutableBufferPointer { sourceMonotonic in
+      try sourceBootSlots.withUnsafeMutableBufferPointer { sourceBoot in
+        try sourceCenterSlots.withUnsafeMutableBufferPointer { sourceCenter in
+          try destinationMonotonicSlots.withUnsafeMutableBufferPointer { destinationMonotonic in
+            try destinationBootSlots.withUnsafeMutableBufferPointer { destinationBoot in
+              try destinationCenterSlots.withUnsafeMutableBufferPointer { destinationCenter in
+                guard let sourceIdentities = DeepTimerLaneIdentities(
+                  monotonicQueue: 4, bootQueue: 5, center: 6),
+                  let destinationIdentities = DeepTimerLaneIdentities(
+                    monotonicQueue: 8, bootQueue: 9, center: 10),
+                  var sourceLane = DeepTimerLane(
+                    monotonicStorage: sourceMonotonic, bootStorage: sourceBoot,
+                    centerStorage: sourceCenter, identities: sourceIdentities,
+                    wakesSystem: false),
+                  var destinationLane = DeepTimerLane(
+                    monotonicStorage: destinationMonotonic, bootStorage: destinationBoot,
+                    centerStorage: destinationCenter, identities: destinationIdentities,
+                    wakesSystem: false)
+                else {
+                  XCTFail("migration lanes refused valid fixed storage")
+                  throw XCTSkip("migration lane construction failed")
+                }
+                return try body(&sourceLane, &destinationLane)
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+
+  /// Two exact processor sleep queues whose construction identities are the
+  /// nonzero scheduler namespace for CPUs zero and one.
+  private func withSchedulerSleepQueues<Result>(
+    _ body: (inout OneShotTimers, inout OneShotTimers) throws -> Result
+  ) throws -> Result {
+    var sourceSlots = Array(repeating: TimerSlot(), count: 2)
+    var destinationSlots = Array(repeating: TimerSlot(), count: 2)
+    return try sourceSlots.withUnsafeMutableBufferPointer { sourceStorage in
+      try destinationSlots.withUnsafeMutableBufferPointer { destinationStorage in
+        guard var sourceQueue = unsafe OneShotTimers(
+          storage: sourceStorage, identity: 1, domain: .monotonic, wakesSystem: false),
+          var destinationQueue = unsafe OneShotTimers(
+            storage: destinationStorage, identity: 2, domain: .monotonic, wakesSystem: false)
+        else {
+          XCTFail("scheduler sleep queues refused valid fixed storage")
+          throw XCTSkip("scheduler sleep queue construction failed")
+        }
+        return try body(&sourceQueue, &destinationQueue)
+      }
+    }
+  }
+
   func testPublicationKeepsTheSchedulerWindowInItsOwnMonotonicSource() throws {
     try withLane { lane in
       let scheduler = try XCTUnwrap(lane.registerDeadlineSource(token: 7, domain: .monotonic))
@@ -465,6 +530,163 @@ final class DeepTimerCompositionTests: XCTestCase {
 
       XCTAssertTrue(begin.schedulerWorkDue)
       XCTAssertEqual(begin.batch.deadline?.source, sleepTimer.key)
+    }
+  }
+
+  /// The scheduler migration helper is the one policy shared by hosted and
+  /// target compositions. When execution is already on the destination lane
+  /// owner, movement, projection publication and comparator repair are all
+  /// complete before remote evidence is formed; otherwise the stale pre-move
+  /// comparator belief would look like needed owner work and, worse, an
+  /// interrupt could consume the moved projection before hardware was exact.
+  func testSleepMigrationOnDestinationOwnerRepairsComparatorBeforeReturning() throws {
+    try withMigrationLanes { sourceLane, destinationLane in
+      let sourceRegistration = try XCTUnwrap(
+        registerKernelSchedulerSleepTimerDeadlineSource(lane: &sourceLane, cpu: 0))
+      let destinationRegistration = try XCTUnwrap(
+        registerKernelSchedulerSleepTimerDeadlineSource(lane: &destinationLane, cpu: 1))
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      var hardware = CompositionHardware()
+
+      try withSchedulerSleepQueues { sourceQueue, destinationQueue in
+        let now = try XCTUnwrap(clock.read(counter: 0))
+        let key = try XCTUnwrap(sourceQueue.arm(
+          deadline: now.monotonic + 200, at: now, tolerance: .strict, cookie: 91))
+        let entries = UnsafeMutableBufferPointer<DeepTimerMigrationEntry>.allocate(capacity: 1)
+        let uninitializedKey = DeepTimerKey(domain: .monotonic, timer: key)
+        entries.initialize(repeating: DeepTimerMigrationEntry(
+          domain: .monotonic, cookie: 0,
+          source: uninitializedKey, destination: uninitializedKey))
+        defer {
+          entries.deinitialize()
+          entries.deallocate()
+        }
+
+        let remote = unsafe migrateKernelSchedulerSleepTimerQueueBatch(
+          from: 0, to: 1,
+          sourceQueue: &sourceQueue, destinationQueue: &destinationQueue,
+          sourceLane: &sourceLane, destinationLane: &destinationLane,
+          sourceKey: sourceRegistration.key, destinationKey: destinationRegistration.key,
+          executingCPU: 1, clock: clock, counter: 0,
+          hardware: &hardware, output: entries)
+
+        XCTAssertEqual(
+          remote.batch, DeepTimerMigrationBatch(moved: 1, remaining: 0, refused: false))
+        XCTAssertEqual(sourceQueue.count, 0)
+        XCTAssertEqual(destinationQueue.count, 1)
+        XCTAssertEqual(entries[0].cookie, 91)
+        XCTAssertEqual(hardware.programmed, 200)
+        XCTAssertEqual(destinationLane.programmedComparator, 200)
+        XCTAssertNotNil(remote.sourceNeed)
+        XCTAssertEqual(remote.destinationNeed?.action, DeepRemoteComparatorAction.none)
+        XCTAssertEqual(remote.destinationNeed?.uncertain, false)
+        XCTAssertEqual(remote.destinationNeed?.requiresKick, false)
+      }
+    }
+  }
+
+  /// A migration not executing on the destination owner must publish the
+  /// moved projection but must never write that owner's architectural
+  /// comparator. The exact post-move evidence is the interrupt owed to the
+  /// owner; without it the earlier migrated deadline could sleep behind a
+  /// stale compare.
+  func testSleepMigrationAwayFromDestinationOwnerNeverWritesForeignHardware() throws {
+    try withMigrationLanes { sourceLane, destinationLane in
+      let sourceRegistration = try XCTUnwrap(
+        registerKernelSchedulerSleepTimerDeadlineSource(lane: &sourceLane, cpu: 0))
+      let destinationRegistration = try XCTUnwrap(
+        registerKernelSchedulerSleepTimerDeadlineSource(lane: &destinationLane, cpu: 1))
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      var hardware = CompositionHardware()
+
+      try withSchedulerSleepQueues { sourceQueue, destinationQueue in
+        let now = try XCTUnwrap(clock.read(counter: 0))
+        let key = try XCTUnwrap(sourceQueue.arm(
+          deadline: now.monotonic + 200, at: now, tolerance: .strict, cookie: 92))
+        let entries = UnsafeMutableBufferPointer<DeepTimerMigrationEntry>.allocate(capacity: 1)
+        let uninitializedKey = DeepTimerKey(domain: .monotonic, timer: key)
+        entries.initialize(repeating: DeepTimerMigrationEntry(
+          domain: .monotonic, cookie: 0,
+          source: uninitializedKey, destination: uninitializedKey))
+        defer {
+          entries.deinitialize()
+          entries.deallocate()
+        }
+
+        let remote = unsafe migrateKernelSchedulerSleepTimerQueueBatch(
+          from: 0, to: 1,
+          sourceQueue: &sourceQueue, destinationQueue: &destinationQueue,
+          sourceLane: &sourceLane, destinationLane: &destinationLane,
+          sourceKey: sourceRegistration.key, destinationKey: destinationRegistration.key,
+          executingCPU: 0, clock: clock, counter: 0,
+          hardware: &hardware, output: entries)
+
+        XCTAssertEqual(
+          remote.batch, DeepTimerMigrationBatch(moved: 1, remaining: 0, refused: false))
+        XCTAssertEqual(hardware.programs, 0)
+        XCTAssertNil(hardware.programmed)
+        XCTAssertNil(destinationLane.programmedComparator)
+        XCTAssertEqual(
+          remote.destinationNeed?.action, .program(counter: 200))
+        XCTAssertEqual(remote.destinationNeed?.requiresKick, true)
+      }
+    }
+  }
+
+  /// Refusal is nondestructive, but the destination owner's serialized access
+  /// is still a chance to repair hardware from the unchanged center. The
+  /// helper therefore applies the same destination-owner comparator contract
+  /// to plan-construction refusal instead of returning before the lane can
+  /// prove that its compare is exact.
+  func testSleepMigrationRefusalOnDestinationOwnerStillRepairsUnchangedCenter() throws {
+    try withMigrationLanes { sourceLane, destinationLane in
+      let sourceRegistration = try XCTUnwrap(
+        registerKernelSchedulerSleepTimerDeadlineSource(lane: &sourceLane, cpu: 0))
+      let destinationRegistration = try XCTUnwrap(
+        registerKernelSchedulerSleepTimerDeadlineSource(lane: &destinationLane, cpu: 1))
+      let independent = try XCTUnwrap(
+        destinationLane.registerDeadlineSource(token: 99, domain: .monotonic))
+      XCTAssertTrue(
+        destinationLane.publishDeadlineSource(independent, publication: .windowEnd(300)))
+      let clock = try XCTUnwrap(SystemClocks(frequency: 1_000_000_000, counter: 0))
+      var hardware = CompositionHardware()
+
+      try withSchedulerSleepQueues { sourceQueue, destinationQueue in
+        let now = try XCTUnwrap(clock.read(counter: 0))
+        let key = try XCTUnwrap(sourceQueue.arm(
+          deadline: now.monotonic + 200, at: now, tolerance: .strict, cookie: 93))
+        let entries = UnsafeMutableBufferPointer<DeepTimerMigrationEntry>.allocate(capacity: 1)
+        let uninitializedKey = DeepTimerKey(domain: .monotonic, timer: key)
+        entries.initialize(repeating: DeepTimerMigrationEntry(
+          domain: .monotonic, cookie: 0,
+          source: uninitializedKey, destination: uninitializedKey))
+        defer {
+          entries.deinitialize()
+          entries.deallocate()
+        }
+
+        // A missing destination key cannot form an ownership plan. This is
+        // deliberately below the migration plan's own validation: even this
+        // earliest refusal must close the owner-local hardware window.
+        let remote = unsafe migrateKernelSchedulerSleepTimerQueueBatch(
+          from: 0, to: 1,
+          sourceQueue: &sourceQueue, destinationQueue: &destinationQueue,
+          sourceLane: &sourceLane, destinationLane: &destinationLane,
+          sourceKey: sourceRegistration.key, destinationKey: nil,
+          executingCPU: 1, clock: clock, counter: 0,
+          hardware: &hardware, output: entries)
+
+        XCTAssertTrue(remote.batch.refused)
+        XCTAssertEqual(remote.batch.moved, 0)
+        XCTAssertEqual(remote.batch.remaining, 1)
+        XCTAssertNil(remote.sourceNeed)
+        XCTAssertNil(remote.destinationNeed)
+        XCTAssertEqual(hardware.programmed, 300)
+        XCTAssertEqual(destinationLane.programmedComparator, 300)
+        XCTAssertEqual(sourceQueue.count, 1)
+        XCTAssertEqual(destinationQueue.count, 0)
+        XCTAssertEqual(destinationLane.deadlineSourceDomain(destinationRegistration.key), .monotonic)
+      }
     }
   }
 

@@ -109,9 +109,21 @@ final class BootChainTests: XCTestCase {
     XCTAssertTrue(
       initMessage.handles[1] == expected1 || initMessage.handles[1] == expected2,
       "init's first peer entry is a registered service's endpoint")
-    // Consumed exactly once: the endpoint reverse lookups are retired.
+    // Consumed exactly once: the endpoint reverse lookups are retired. The
+    // census is maintained as those consumption edges happen: the driver and
+    // manager peers moved into init's message, while init's own bootstrap peer
+    // remains the one unconsumed registered end.
     XCTAssertNil(fixture.table.lookupEndpoint(initMessage.handles[1]))
     XCTAssertNil(fixture.table.lookupEndpoint(initMessage.handles[2]))
+    XCTAssertEqual(fixture.table.consumedEndpointCount, 2)
+
+    let handoff = fixture.table.endBootWindow()
+    XCTAssertEqual(
+      handoff, BootServiceHandoff(newlyEnded: true, registrations: 3, consumedEndpoints: 2))
+    XCTAssertEqual(handoff.unconsumedEndpoints, 1)
+    for index in 0..<3 {
+      XCTAssertNil(fixture.table.lookup(name: fixture.names[index]), "service \(index)")
+    }
   }
 
   func testRegistryTooSmallStartsNothing() {

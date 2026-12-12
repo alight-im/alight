@@ -610,6 +610,86 @@ public func publishKernelSchedulerWakeAndRemoteNeed(
     clock: clock, counter: counter)
 }
 
+/// Migrate one bounded batch between two processors' exact scheduler sleep
+/// queues, applying the ownership half of the comparator contract that the
+/// executing CPU can prove. Both live key/queue identity pairs are validated
+/// before destructive export. A migration executing on the destination owner
+/// uses the typed destination-owner system-clock form: export, projection
+/// publication and the architectural comparator repair are one serialized
+/// operation before the function returns. A migration executing anywhere
+/// else never writes destination hardware and instead carries the exact
+/// remote-owner evidence of the same post-migration center state.
+///
+/// When the destination owner performed the migration, its returned need is
+/// computed after the serialized repair. It is therefore ordinarily quiet:
+/// the scheduler must not pay a self-interrupt for a comparator already made
+/// exact. A lost or refused repair still leaves the lane's comparator belief
+/// absent or stale, and the same exact evidence then names the owner action
+/// needed to close that hole. The source owner's hardware is never written
+/// here; its need remains foreign evidence whenever movement occurred.
+///
+/// Validation or plan-construction refusal is nondestructive. On the
+/// destination owner the unchanged destination center is still replanned in
+/// the same invocation, because that serialized access may be the first
+/// evidence that hardware lost its compare; no queue or center mutation is
+/// invented to perform that repair.
+// Invariant: writes at most `output.count` migration entries. The caller of
+// this `@unsafe` function vouches that the output is writable, both queues
+// and lanes are distinct pinned objects, all of them are serialized together
+// for the migration, and `hardware` is the destination CPU's comparator when
+// `executingCPU == destinationCPU`. A nil executing CPU is foreign evidence:
+// it is not ownership of the destination lane. `counter` is one sample of the
+// admitted machine-wide counter epoch used for projection and remote evidence.
+@_semantics("tarwin.context.any")
+@unsafe public func migrateKernelSchedulerSleepTimerQueueBatch<Hardware: DeepDeadlineTimerHardware>(
+  from sourceCPU: Int, to destinationCPU: Int,
+  sourceQueue: inout OneShotTimers, destinationQueue: inout OneShotTimers,
+  sourceLane: inout DeepTimerLane, destinationLane: inout DeepTimerLane,
+  sourceKey: DeepDeadlineKey?, destinationKey: DeepDeadlineKey?,
+  executingCPU: Int?, clock: SystemClocks, counter: UInt64,
+  hardware: inout Hardware,
+  output: UnsafeMutableBufferPointer<DeepTimerMigrationEntry>
+) -> DeepSystemClockMigrationRemote {
+  guard let sourceKey, let destinationKey,
+    let sourceIdentity = kernelSchedulerSleepQueueIdentity(on: sourceCPU),
+    let destinationIdentity = kernelSchedulerSleepQueueIdentity(on: destinationCPU),
+    let plan = DeepSystemClockMigrationPlan(
+      domain: .monotonic, sourceKey: sourceKey, destinationKey: destinationKey,
+      sourceQueueIdentity: sourceIdentity, destinationQueueIdentity: destinationIdentity)
+  else {
+    if executingCPU == destinationCPU {
+      _ = destinationLane.replanComparator(clock: clock, hardware: &hardware)
+    }
+    return DeepSystemClockMigrationRemote(
+      batch: DeepTimerMigrationBatch(
+        moved: 0, remaining: sourceQueue.count, refused: true),
+      sourceNeed: nil, destinationNeed: nil)
+  }
+
+  if executingCPU == destinationCPU {
+    let replanned = unsafe plan.migrateAndReplan(
+      sourceQueue: &sourceQueue, destinationQueue: &destinationQueue,
+      sourceLane: &sourceLane, destinationLane: &destinationLane,
+      clock: clock, counter: counter, hardware: &hardware, output: output)
+    let batch = replanned.mutation
+    guard batch.moved != 0 else {
+      return DeepSystemClockMigrationRemote(
+        batch: batch, sourceNeed: nil, destinationNeed: nil)
+    }
+    return DeepSystemClockMigrationRemote(
+      batch: batch,
+      sourceNeed: deepRemoteComparatorNeed(
+        clock: clock, lane: sourceLane, counter: counter),
+      destinationNeed: deepRemoteComparatorNeed(
+        clock: clock, lane: destinationLane, counter: counter))
+  }
+
+  return unsafe plan.migrateAndRemoteNeed(
+    sourceQueue: &sourceQueue, destinationQueue: &destinationQueue,
+    sourceLane: &sourceLane, destinationLane: &destinationLane,
+    clock: clock, counter: counter, output: output)
+}
+
 /// Withdraw the scheduler source on its owning CPU and repair that CPU's
 /// comparator in the same serialized operation. The source owner must already
 /// have transferred every sleep timer and republished every slice or cluster

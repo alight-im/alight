@@ -69,6 +69,8 @@ final class BootTableParityTests: XCTestCase {
             XCTAssertEqual(table.count, capacity)
             // The model must agree the table is full.
             XCTAssertEqual(model.byName.count, capacity)
+          case .bootWindowClosed:
+            XCTFail("the parity sequence never performs the supervision handoff")
           }
         case 2:
           // Withdraw a live token when one exists.
@@ -117,6 +119,20 @@ final class BootTableParityTests: XCTestCase {
         XCTAssertEqual(table.lookupProcess(entry.process)?.token, registration.token)
       }
       XCTAssertEqual(table.count, model.byName.count)
+
+      // The handoff census is exactly the model population and consumed-end
+      // count, after which every shape of discovery is inert even though the
+      // census remains frozen rather than scanned or withdrawn away.
+      let handoff = table.endBootWindow()
+      XCTAssertEqual(handoff.registrations, model.byName.count)
+      XCTAssertEqual(handoff.consumedEndpoints, model.byName.values.filter { $0.endpoint == 0 }.count)
+      XCTAssertTrue(handoff.newlyEnded)
+      for (name, entry) in model.byName {
+        XCTAssertNil(table.lookup(name: nameBytes(name)))
+        XCTAssertNil(table.lookupProcess(entry.process))
+      }
+      XCTAssertEqual(table.count, model.byName.count)
+      XCTAssertEqual(table.endBootWindow().newlyEnded, false)
       storage.destroy()
     }
   }

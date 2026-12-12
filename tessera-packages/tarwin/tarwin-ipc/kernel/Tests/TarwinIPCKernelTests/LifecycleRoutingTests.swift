@@ -435,4 +435,94 @@ final class LifecycleRoutingTests: XCTestCase {
     XCTAssertEqual(registry.pointee.count, 1)
     XCTAssertNotNil(registry.pointee.lookupProcess(992))
   }
+
+  /// The post-handoff lifecycle copy removes the two boot-registry routing
+  /// words together without dropping any non-boot routing. In particular the
+  /// process-slot buffer-account table survives the copy, so replacing the
+  /// lifecycle at the supervision handoff cannot silently make later ring IPC
+  /// uncharged.
+  func testAfterBootServiceHandoffPreservesNonBootRoutingAndDropsRegistry() {
+    let slots = UnsafeMutableBufferPointer<BootServiceSlot>.allocate(capacity: 1)
+    slots.initialize(repeating: BootServiceSlot())
+    let nameBuckets = UnsafeMutableBufferPointer<Int32>.allocate(capacity: 1)
+    nameBuckets.initialize(repeating: -1)
+    let endpointBuckets = UnsafeMutableBufferPointer<Int32>.allocate(capacity: 1)
+    endpointBuckets.initialize(repeating: -1)
+    let processBuckets = UnsafeMutableBufferPointer<Int32>.allocate(capacity: 1)
+    processBuckets.initialize(repeating: -1)
+    let registry = UnsafeMutablePointer<BootServiceTable>.allocate(capacity: 1)
+    registry.initialize(
+      to: BootServiceTable(
+        slots: slots, nameBuckets: nameBuckets, endpointBuckets: endpointBuckets,
+        processBuckets: processBuckets)!)
+    let bootLock = UnsafeMutablePointer<KernelSpinLock>.allocate(capacity: 1)
+    bootLock.initialize(to: KernelSpinLock())
+    defer {
+      bootLock.deinitialize(count: 1)
+      bootLock.deallocate()
+      registry.deinitialize(count: 1)
+      registry.deallocate()
+      processBuckets.deallocate()
+      endpointBuckets.deallocate()
+      nameBuckets.deallocate()
+      slots.deallocate()
+    }
+
+    let serviceName = Array("tessera.bootdrv".utf8)
+    let registered = serviceName.withUnsafeBytes { name in
+      registry.pointee.register(name: name, process: 991, endpoint: 555)
+    }
+    guard case .registered = registered else { return XCTFail("boot service registration failed") }
+
+    let host = Host(channels: 1, processes: 4, pollCPUs: 1)
+    let storage = stampStorage(for: host)
+    defer {
+      storage.baseAddress?.deinitialize(count: storage.count)
+      storage.deallocate()
+    }
+    guard let accounts = KernelRingPollAccountTable(
+      processStates: host.processStates, stamps: storage)
+    else { return XCTFail("valid ring-polling account geometry was refused") }
+    let lifecycle = KernelObjectLifecycle(
+      channels: UnsafePointer(host.channels), ports: UnsafePointer(host.ports),
+      observers: UnsafePointer(host.observers), timers: UnsafePointer(host.timers),
+      polling: host.polling.map { UnsafePointer($0) },
+      bootServices: registry, bootServicesLock: UnsafePointer(bootLock),
+      ringPollAccounts: accounts)
+
+    XCTAssertEqual(
+      lifecycle.endBootServiceWindow(),
+      BootServiceHandoff(newlyEnded: true, registrations: 1, consumedEndpoints: 0))
+    XCTAssertEqual(
+      lifecycle.endBootServiceWindow(),
+      BootServiceHandoff(newlyEnded: false, registrations: 1, consumedEndpoints: 0))
+    XCTAssertNil(registry.pointee.lookupProcess(991))
+    XCTAssertEqual(registry.pointee.count, 1)
+
+    var death = BootServiceDeathOutcome.notBootService
+    withUnsafeMutablePointer(to: &death) { outcome in
+      _ = lifecycle.processTerminated(
+        process: 991, machine: machine(host), bootServiceDeath: outcome)
+    }
+    XCTAssertEqual(death, .notBootService)
+    XCTAssertEqual(registry.pointee.count, 1)
+
+    let handedOff = lifecycle.afterBootServiceHandoff()
+    XCTAssertNil(handedOff.endBootServiceWindow())
+    XCTAssertNil(handedOff.bootServices)
+    XCTAssertNil(handedOff.bootServicesLock)
+    XCTAssertEqual(handedOff.channels, lifecycle.channels)
+    XCTAssertEqual(handedOff.ports, lifecycle.ports)
+    XCTAssertEqual(handedOff.observers, lifecycle.observers)
+    XCTAssertEqual(handedOff.timers, lifecycle.timers)
+    XCTAssertEqual(handedOff.polling, lifecycle.polling)
+    XCTAssertEqual(handedOff.ringPollAccounts?.count, accounts.count)
+
+    let process = host.process(handles: 8)
+    guard let stamp = handedOff.openProcessBufferAccount(for: process) else {
+      return XCTFail("the post-handoff lifecycle lost buffer-account routing")
+    }
+    XCTAssertEqual(handedOff.processBufferAccount(for: process), stamp)
+    XCTAssertTrue(handedOff.closeProcessBufferAccount(for: process))
+  }
 }

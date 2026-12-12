@@ -977,10 +977,11 @@ enum ProbePlatform: KernelSchedulerPlatform {
       clock: clock, counter: counter, output: output)
   }
 
-  /// Migrate exact sleep-timer ownership through the typed system-clock
-  /// adapter. Both exact queue projections are republished before the probe
-  /// sends the destination owner the scheduler interrupt that makes it consume
-  /// any earlier comparator evidence.
+  /// Migrate exact sleep-timer ownership through the scheduler's typed
+  /// system-clock policy. A migration already executing on the destination
+  /// owner repairs that owner's architectural comparator before returning;
+  /// every other execution CPU publishes exact remote evidence and never
+  /// writes foreign hardware.
   static func migrateSleepTimerQueueBatch(
     from sourceCPU: Int, to destinationCPU: Int,
     sourceQueue: inout OneShotTimers, destinationQueue: inout OneShotTimers,
@@ -995,32 +996,15 @@ enum ProbePlatform: KernelSchedulerPlatform {
           moved: 0, remaining: sourceQueue.count, refused: true),
         sourceNeed: nil, destinationNeed: nil)
     }
-    guard let sourceKey = probeDeepSleepTimerSource(on: sourceCPU),
-      let destinationKey = probeDeepSleepTimerSource(on: destinationCPU),
-      let sourceIdentity = kernelSchedulerSleepQueueIdentity(on: sourceCPU),
-      let destinationIdentity = kernelSchedulerSleepQueueIdentity(on: destinationCPU),
-      let plan = DeepSystemClockMigrationPlan(
-        domain: .monotonic, sourceKey: sourceKey, destinationKey: destinationKey,
-        sourceQueueIdentity: sourceIdentity, destinationQueueIdentity: destinationIdentity)
-    else {
-      if destinationCPU == platformCurrentCPU() {
-        var hardware = ProbeDeepHardware()
-        _ = unsafe destinationLane.pointee.replanComparator(clock: clock, hardware: &hardware)
-      }
-      return DeepSystemClockMigrationRemote(
-        batch: DeepTimerMigrationBatch(
-          moved: 0, remaining: sourceQueue.count, refused: true),
-        sourceNeed: nil, destinationNeed: nil)
-    }
-    let remote = unsafe plan.migrateAndRemoteNeed(
+    var hardware = ProbeDeepHardware()
+    return unsafe migrateKernelSchedulerSleepTimerQueueBatch(
+      from: sourceCPU, to: destinationCPU,
       sourceQueue: &sourceQueue, destinationQueue: &destinationQueue,
       sourceLane: &sourceLane.pointee, destinationLane: &destinationLane.pointee,
-      clock: clock, counter: counter, output: output)
-    if destinationCPU == platformCurrentCPU() {
-      var hardware = ProbeDeepHardware()
-      _ = unsafe destinationLane.pointee.replanComparator(clock: clock, hardware: &hardware)
-    }
-    return remote
+      sourceKey: probeDeepSleepTimerSource(on: sourceCPU),
+      destinationKey: probeDeepSleepTimerSource(on: destinationCPU),
+      executingCPU: platformCurrentCPU(), clock: clock, counter: counter,
+      hardware: &hardware, output: output)
   }
 
   /// Withdraw an evacuated processor's scheduler registration on the lane

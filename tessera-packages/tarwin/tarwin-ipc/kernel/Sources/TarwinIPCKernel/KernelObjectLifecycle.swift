@@ -45,7 +45,10 @@ import TarwinSync
 /// - `processTerminated` is the IPC half of `CallMachine.terminated`: while
 ///   the kernel-owned boot window is live, a dead boot service is attributed
 ///   by exact process object identity and withdrawn from discovery before
-///   init could mistake it for a live service. Independently, a system
+///   init could mistake it for a live service. `endBootServiceWindow` is the
+///   serialized handoff edge after which that death belongs to init, and
+///   `afterBootServiceHandoff` is the routing copy with both boot-registry
+///   words removed together. Independently, a system
 ///   service with a dedicated polling CPU loses the grant with its process
 ///   (Tarwin §10.5 rule 2), because the handle table the CPU locks belongs
 ///   to the dead process. The rings are handed back to notifications by the
@@ -129,6 +132,56 @@ public struct KernelObjectLifecycle {
     unsafe self.bootServices = bootServices
     unsafe self.bootServicesLock = bootServicesLock
     self.ringPollAccounts = ringPollAccounts
+  }
+
+  /// End this routing's boot-service window under the registry's own leaf
+  /// lock and answer the exact census init took over. Nil means this routing
+  /// already carries no boot registry. When a registry is present the table
+  /// edge itself is idempotent, so a repeated pre-replacement call reports
+  /// `newlyEnded == false` rather than manufacturing a second transition.
+  ///
+  /// This method deliberately does not mutate `self`: lifecycle values are
+  /// copied through kernel machines, so the composition owns the one edge at
+  /// which it installs `afterBootServiceHandoff()` in future machines. That
+  /// replacement cannot reopen attribution because the table transition here
+  /// has already made every boot lookup inert; a termination that wins the
+  /// registry lock first is still attributed before the handoff.
+  // Invariant: the registry lock is a leaf. It is held only for the table's
+  // constant-time flag transition, never across an object-space call.
+  @_semantics("tarwin.context.any")
+  public func endBootServiceWindow() -> BootServiceHandoff? {
+    guard let registry = unsafe bootServices, let lock = unsafe bootServicesLock else { return nil }
+    unsafe lock.pointee.lock()
+    let handoff = unsafe registry.pointee.endBootWindow()
+    unsafe lock.pointee.unlock()
+    return handoff
+  }
+
+  /// The same object-lifecycle routing after the boot-service supervision
+  /// handoff. Constructing the post-handoff routing through this method
+  /// carries every non-boot routing word forward exactly — especially the
+  /// polling space and ring-poll account table — while removing both boot
+  /// registry words together. The composition must first end the table's
+  /// boot window under `bootServicesLock`; that order means a termination
+  /// serialized before the handoff is still kernel-fatal attribution, while
+  /// one serialized after it belongs to tessera.init. When this value still
+  /// carries a registry, the method requires that terminal table state rather
+  /// than silently dropping live attribution. The returned value is a routing
+  /// copy, not a second owner of any pinned space.
+  // Invariant: the initializer's pinning promises are unchanged; the copy
+  // intentionally has no boot-registry pointers. Correct compositions reach
+  // this copy only at the serialized handoff edge, so the table state read
+  // here cannot race the edge it verifies.
+  @_semantics("tarwin.context.any")
+  public func afterBootServiceHandoff() -> KernelObjectLifecycle {
+    if let registry = unsafe bootServices {
+      let windowOpen = unsafe registry.pointee.bootWindowIsOpen
+      precondition(
+        !windowOpen, "boot-service routing cannot be dropped before the supervision handoff")
+    }
+    return unsafe KernelObjectLifecycle(
+      channels: channels, ports: ports, observers: observers, timers: timers,
+      polling: polling, ringPollAccounts: ringPollAccounts)
   }
 
   /// `CallMachine.destroy`: the last reference to `header` is gone. True

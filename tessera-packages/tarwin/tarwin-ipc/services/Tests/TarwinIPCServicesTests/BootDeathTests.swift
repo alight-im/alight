@@ -126,4 +126,31 @@ final class BootDeathTests: XCTestCase {
     XCTAssertEqual(nameLength, "devicekit.manager".utf8.count)
     XCTAssertEqual(string(report, 5), "devic")
   }
+
+  /// After the supervision handoff a death of the same process is init's
+  /// service lifecycle, not a kernel-fatal boot death. Attribution becomes
+  /// inert without withdrawing or rewriting the frozen registration census:
+  /// the ordering edge is exactly the table's terminal handoff transition.
+  func testDeathAfterSupervisionHandoffIsNotAttributed() {
+    let (storage, initial, _, _) = makeRegisteredTable()
+    defer { storage.destroy() }
+    var table = initial
+    let report = reportBuffer(64)
+    defer {
+      report.deinitialize()
+      report.deallocate()
+    }
+
+    XCTAssertEqual(
+      table.endBootWindow(),
+      BootServiceHandoff(newlyEnded: true, registrations: 1, consumedEndpoints: 0))
+    XCTAssertEqual(
+      BootServiceDeath.processDied(777, registry: &table, report: report), .notBootService)
+    XCTAssertEqual(
+      BootServiceDeath.endpointClosed(4242, registry: &table, report: report), .notBootService)
+    XCTAssertEqual(table.count, 1)
+    XCTAssertEqual(table.consumedEndpointCount, 0)
+    XCTAssertNil(table.lookupProcess(777))
+    XCTAssertNil(table.lookupEndpoint(4242))
+  }
 }

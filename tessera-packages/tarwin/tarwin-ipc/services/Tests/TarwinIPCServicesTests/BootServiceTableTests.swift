@@ -194,4 +194,88 @@ final class BootServiceTableTests: XCTestCase {
       XCTAssertEqual(table.lookup(name: names[index])?.process, UInt64(100 + index))
     }
   }
+
+  /// The supervision handoff is a terminal constant-time edge: it freezes the
+  /// exact census init took over, repeated edges are idempotent rather than a
+  /// second transition, and no lookup or registration mutation can recreate
+  /// boot-window attribution afterward. The frozen registrations remain only
+  /// as census evidence; they are not withdrawn slots and cannot be reused.
+  func testBootWindowHandoffIsTerminalAndCarriesTheExactCensus() {
+    let storage = TableStorage(count: 4)
+    defer { storage.destroy() }
+    var table = storage.makeTable()
+    let initName = nameBytes("tessera.init")
+    let driverName = nameBytes("tessera.bootdrv")
+    guard case .registered(let initRegistration) = table.register(
+      name: initName, process: 11, endpoint: 101)
+    else { return XCTFail("init registration failed") }
+    guard case .registered(let driverRegistration) = table.register(
+      name: driverName, process: 12, endpoint: 102)
+    else { return XCTFail("driver registration failed") }
+    XCTAssertTrue(table.bootWindowIsOpen)
+    XCTAssertTrue(table.consumeEndpoint(token: driverRegistration.token))
+    XCTAssertEqual(table.consumedEndpointCount, 1)
+
+    let handoff = table.endBootWindow()
+    XCTAssertEqual(
+      handoff, BootServiceHandoff(newlyEnded: true, registrations: 2, consumedEndpoints: 1))
+    XCTAssertEqual(handoff.unconsumedEndpoints, 1)
+    XCTAssertFalse(table.bootWindowIsOpen)
+    XCTAssertEqual(table.count, 2)
+    XCTAssertEqual(table.consumedEndpointCount, 1)
+
+    XCTAssertEqual(
+      table.endBootWindow(),
+      BootServiceHandoff(newlyEnded: false, registrations: 2, consumedEndpoints: 1))
+    XCTAssertNil(table.lookup(name: initName))
+    XCTAssertNil(table.lookupEndpoint(101))
+    XCTAssertNil(table.lookupProcess(11))
+    XCTAssertNil(table.lookupProcess(12))
+
+    let output = UnsafeMutableBufferPointer<UInt8>.allocate(capacity: 1)
+    output.initialize(repeating: 0)
+    defer {
+      output.deinitialize()
+      output.deallocate()
+    }
+    XCTAssertNil(table.copyName(of: initRegistration.token, into: output))
+    XCTAssertFalse(table.consumeEndpoint(token: initRegistration.token))
+    XCTAssertFalse(table.restoreConsumedEndpoint(token: driverRegistration.token, endpoint: 102))
+    XCTAssertFalse(table.withdraw(token: initRegistration.token))
+
+    let lateName = nameBytes("late.service")
+    XCTAssertEqual(
+      table.register(name: lateName, process: 99, endpoint: 909), .bootWindowClosed)
+    XCTAssertEqual(table.count, 2)
+    XCTAssertEqual(table.consumedEndpointCount, 1)
+    XCTAssertNil(table.lookup(name: lateName))
+  }
+
+  /// Endpoint-consumption accounting follows the inverse unpublished-write
+  /// rollback and withdrawal exactly, so the eventual handoff census is a
+  /// fact maintained at each transition rather than the result of a scan.
+  func testConsumedEndpointAccountingTracksConsumeRollbackAndWithdrawal() {
+    let storage = TableStorage(count: 4)
+    defer { storage.destroy() }
+    var table = storage.makeTable()
+    let firstName = nameBytes("tessera.init")
+    let secondName = nameBytes("devicekit.manager")
+    guard case .registered(let first) = table.register(name: firstName, process: 1, endpoint: 10),
+      case .registered(let second) = table.register(name: secondName, process: 2, endpoint: 20)
+    else { return XCTFail("registration failed") }
+
+    XCTAssertTrue(table.consumeEndpoint(token: first.token))
+    XCTAssertTrue(table.consumeEndpoint(token: second.token))
+    XCTAssertEqual(table.consumedEndpointCount, 2)
+    XCTAssertTrue(table.restoreConsumedEndpoint(token: first.token, endpoint: 10))
+    XCTAssertEqual(table.consumedEndpointCount, 1)
+    XCTAssertTrue(table.consumeEndpoint(token: first.token))
+    XCTAssertEqual(table.consumedEndpointCount, 2)
+    XCTAssertTrue(table.withdraw(token: first.token))
+    XCTAssertEqual(table.consumedEndpointCount, 1)
+
+    XCTAssertEqual(
+      table.endBootWindow(),
+      BootServiceHandoff(newlyEnded: true, registrations: 1, consumedEndpoints: 1))
+  }
 }

@@ -88,8 +88,13 @@ registered, and the transactional early-service start (decision IP-102) in
 which the child end is installed before anything is written, the startup
 message is published before registration, and a failure of any step closes
 both ends and leaves nothing half-visible so death attribution is never
-ambiguous (IP-101). Service event readers, asynchronous clients and the
-service loop compose the same fixed-storage discipline.
+ambiguous (IP-101). The registry's supervision handoff is one terminal
+constant-time edge: it freezes the exact registration and consumed-endpoint
+census init took over, makes boot-window lookup and mutation inert without a
+slot scan, and lets the object lifecycle drop both boot-registry routing
+words while preserving polling and buffer-account routing. Service event
+readers, asynchronous clients and the service loop compose the same
+fixed-storage discipline.
 
 ## The round-trip gate
 

@@ -393,6 +393,40 @@ public func checkSleepTimerMigrationInstance(
   return seen
 }
 
+// Instantiate the scheduler-owned typed system-clock migration policy. This
+// is the form hosted and target platform adapters share, so the embedded
+// compiler must prove both the destination-owner comparator repair branch
+// and foreign-owner evidence branch without allocation or runtime support.
+public func checkDeepSleepTimerMigrationInstance(
+  _ sourceLane: UnsafeMutablePointer<DeepTimerLane>,
+  _ destinationLane: UnsafeMutablePointer<DeepTimerLane>,
+  _ sourceQueue: UnsafeMutablePointer<OneShotTimers>,
+  _ destinationQueue: UnsafeMutablePointer<OneShotTimers>,
+  _ output: UnsafeMutablePointer<DeepTimerMigrationEntry>, _ outputCount: Int,
+  _ executingCPU: Int, _ clocks: UnsafePointer<SystemClocks>
+) -> UInt64 {
+  guard let source = unsafe registerKernelSchedulerSleepTimerDeadlineSource(
+    lane: &sourceLane.pointee, cpu: 0),
+    let destination = unsafe registerKernelSchedulerSleepTimerDeadlineSource(
+      lane: &destinationLane.pointee, cpu: 1)
+  else { return 0 }
+  var hardware = CheckDeepHardware()
+  let entries = unsafe UnsafeMutableBufferPointer(start: output, count: outputCount)
+  let migration = unsafe migrateKernelSchedulerSleepTimerQueueBatch(
+    from: 0, to: 1, sourceQueue: &sourceQueue.pointee,
+    destinationQueue: &destinationQueue.pointee,
+    sourceLane: &sourceLane.pointee, destinationLane: &destinationLane.pointee,
+    sourceKey: source.key, destinationKey: destination.key,
+    executingCPU: executingCPU, clock: clocks.pointee, counter: checkCounter(),
+    hardware: &hardware, output: entries)
+  var seen = UInt64(migration.batch.moved)
+  seen &+= UInt64(migration.batch.remaining) &<< 8
+  if migration.batch.refused { seen &+= 1 << 16 }
+  if migration.sourceNeed?.requiresKick == true { seen &+= 1 << 17 }
+  if migration.destinationNeed?.requiresKick == true { seen &+= 1 << 18 }
+  return seen
+}
+
 // Instantiate the pinned energy-boot composition and every accessor a kernel
 // boot uses. All storage is caller supplied exactly as in the kernel; the
 // function is compiled, never run, so nil and zero are only a control-flow
