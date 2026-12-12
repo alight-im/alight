@@ -930,6 +930,26 @@ public enum SoftRebootTrampolineEntryControl {
         | (1 << 14) | (1 << 13) | (1 << 12) | (1 << 11) | (1 << 8) | (1 << 7)) == 0
   }
 
+  /// x64: whether inherited AMD SVM host-state ownership is neutral.
+  ///
+  /// `vmHsavePA` is the `VM_HSAVE_PA` sample at the entered kernel's first
+  /// instruction where CPUID enumerates the SVM instruction family, and zero
+  /// padding where the feature is absent. It must be exactly zero. Clearing
+  /// EFER.SVME makes VMRUN unavailable, but does not erase the host-state page
+  /// pointer: a surviving nonzero address is still the replaced kernel's
+  /// ownership of the save area every later VMRUN would use. The entered
+  /// kernel's cold-start activation treats nonzero `VM_HSAVE_PA` as
+  /// pre-existing ownership evidence and refuses to overwrite it, so carrying
+  /// the pointer across the jump would make the next kernel unable to publish
+  /// SVM safely even though the enable bit itself is closed. Zero is the
+  /// unowned architectural handoff; the entered kernel pins and publishes its
+  /// own host-state page before enabling SVM. Intel VMX has no equivalent
+  /// persistent host-state MSR: VMX operation teardown and VMCS ownership are
+  /// hypervisor-quiesce state rather than a copied-trampoline register file.
+  public static func x64VirtualizationHostStateNeutral(vmHsavePA: UInt64) -> Bool {
+    vmHsavePA == 0
+  }
+
   /// x64: whether inherited XSAVE component control is exactly tarboot's
   /// baseline.
   ///

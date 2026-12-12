@@ -458,6 +458,11 @@ func busyWait(nanoseconds wait: UInt64) {
       && SoftRebootTrampolineEntryControl.x64Neutral(
         cr0: probe_evidence(1), cr3: probe_evidence(2), cr4: probe_evidence(3),
         efer: probe_evidence(4), rflags: probe_evidence(5))
+      // VM_HSAVE_PA is dormant AMD host-state ownership: closing SVME alone
+      // would leave the save-area pointer whose nonzero value the entered
+      // kernel's cold-start activation must refuse as pre-existing ownership.
+      && SoftRebootTrampolineEntryControl.x64VirtualizationHostStateNeutral(
+        vmHsavePA: probe_evidence(102))
       && SoftRebootTrampolineEntryControl.x64ControlFlowMSRNeutral(controlMSRs)
       // DR7 and DR0 through DR3 are the replaced kernel's hardware-breakpoint
       // enables and address residue; DR6 is transient architectural status

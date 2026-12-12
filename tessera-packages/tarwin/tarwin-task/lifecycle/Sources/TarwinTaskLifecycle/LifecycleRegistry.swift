@@ -62,6 +62,13 @@ public struct LifecycleProcessRecord: IntrusiveTreeNode {
   /// carries the same immutable term in every footprint publication so
   /// pressure victim selection and job accounting never diverge.
   var backingFootprint: UInt64 = 0
+  /// Addresses of the process-owned `ProcessImageTables` value and its
+  /// per-process exclusion while this live generation has them bound. Zero
+  /// means no association. These are pinned backing addresses, not ownership
+  /// copies: lifecycle retirement ends the association, while the backing
+  /// owner's memory-teardown proof controls when the storage may be reused.
+  var imageTables: UInt = 0
+  var imageTableExclusion: UInt = 0
   /// Publication order of the composed footprint level state. The lifecycle
   /// gate owns every mutation. Footprint-violation enforcement uses it to
   /// recognize that its accounting edge raced another publication; a newer
@@ -502,6 +509,8 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     unsafe records[slot].memoryFootprint = memoryFootprint
     unsafe records[slot].externalFootprint = 0
     unsafe records[slot].backingFootprint = backingFootprint
+    unsafe records[slot].imageTables = 0
+    unsafe records[slot].imageTableExclusion = 0
     unsafe records[slot].footprintPublication = 1
     unsafe records[slot].memorySlot = -1
     unsafe records[slot].standing = standing
@@ -1634,6 +1643,12 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     guard isLive(token) else { gate.unlock(); return false }
     let slot = token.slot
     unsafe records[slot].state = LifecycleProcessRecord.retired
+    // Death ends the process association of its image tables. Their pinned
+    // backing remains owned by the image/memory composition until teardown,
+    // but no trap, unwind or dynamic-registration lookup may use process
+    // identity after the first death claimant has won.
+    unsafe records[slot].imageTables = 0
+    unsafe records[slot].imageTableExclusion = 0
     if unsafe records[slot].hasMap {
       // Count the dead process's memory ownership before the retired state
       // can become visible to a completion on another processor. Completion
@@ -1666,6 +1681,15 @@ public struct TaskLifecycleRegistry<Lock: KernelSleepLockBackend>: ~Copyable, @u
     gate.lock()
     let live = isLive(token)
     let hasMap = live ? unsafe records[token.slot].hasMap : false
+    if live {
+      // Termination is the first death-claimant edge. End image-table
+      // composition before memory teardown starts so a concurrent dynamic
+      // registration cannot enter a process whose death has already been
+      // accepted; the backing owner can still withdraw exact registrations
+      // directly while teardown completes.
+      unsafe records[token.slot].imageTables = 0
+      unsafe records[token.slot].imageTableExclusion = 0
+    }
     gate.unlock()
     guard live else { return false }
     if hasMap { _ = releaseMemory(of: token) }

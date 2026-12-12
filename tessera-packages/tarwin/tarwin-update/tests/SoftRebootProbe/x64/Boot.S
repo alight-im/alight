@@ -408,6 +408,25 @@ _start:
     or %rdx, %rax
     mov %rax, probe_evidence_words + 504(%rip)
 .Lprobe_user_entry_sampled:
+    /* VM_HSAVE_PA is AMD SVM's persistent host-state ownership word.  It is
+     * readable before SVME is republished by the entered kernel, exactly as
+     * cold-start activation proves it unowned; absent SVM leaves the evidence
+     * page's zero padding. */
+    mov $0x80000000, %eax
+    cpuid
+    cmp $0x80000001, %eax
+    jb .Lprobe_svm_host_state_sampled
+    mov $0x80000001, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $4, %ecx                   /* CPUID.80000001H:ECX bit 2: SVM */
+    jz .Lprobe_svm_host_state_sampled
+    mov $0xc0010117, %ecx           /* VM_HSAVE_PA */
+    rdmsr
+    shl $32, %rdx
+    or %rdx, %rax
+    mov %rax, probe_evidence_words + 816(%rip)  /* 102: VM_HSAVE_PA */
+.Lprobe_svm_host_state_sampled:
     /* IA32_TSC_ADJUST is machine-visible time-base residue.  Where the
      * mechanism is absent the evidence page's zero padding is the exact
      * absent-feature representation. */
@@ -1659,7 +1678,15 @@ function probe_enter_trampoline
     cpuid
     test $4, %ecx                 /* CPUID.80000001:ECX bit 2: SVM */
     jz 3f
-    mov $0xc0000080, %ecx         /* IA32_EFER */
+    /* The host-state page pointer is positive dormant ownership residue as
+     * well as the enable bit: no VMRUN executes, so the nonzero but aligned
+     * address is inert in the old kernel, while the entered zero sample can
+     * only come from the copied trampoline erasing it. */
+    mov $0x2000, %eax
+    xor %edx, %edx
+    mov $0xc0010117, %ecx           /* VM_HSAVE_PA */
+    wrmsr
+    mov $0xc0000080, %ecx           /* IA32_EFER */
     rdmsr
     or $0x1000, %eax              /* EFER.SVME */
     wrmsr

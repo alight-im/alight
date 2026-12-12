@@ -18,8 +18,9 @@
  * process-context identifiers, global
  * translations, user performance-counter access, Key Locker and
  * user-interrupt instruction state, system-call, vendor-exact
- * compatibility-entry/SYSENTER and segment-base control, and the descriptor
- * tables belong to the old kernel and are turned off. Architectural
+ * compatibility-entry/SYSENTER and segment-base control, AMD SVM host-state
+ * ownership, and the descriptor tables belong to the old kernel and are
+ * turned off. Architectural
  * performance-monitor counting, sticky overflow state, and dormant PEBS/IBS
  * statistical-profiling composition are neutralized as well: they are active
  * interrupt or memory-writing machinery, not user-visible register contents.
@@ -844,6 +845,30 @@ tarwin_soft_reboot_trampoline_long:
     bts $10, %rax                   /* OSXMMEXCPT */
     bts $18, %rax                   /* OSXSAVE: temporary permission for XSETBV */
     mov %rax, %cr4
+    /* AMD SVM's VM_HSAVE_PA is host-state ownership separate from EFER.SVME.
+     * Closing SVME makes VMRUN unavailable but leaves the physical page every
+     * later VMRUN would use; cold-start activation in the entered kernel
+     * correctly treats a nonzero pointer as pre-existing ownership evidence
+     * and refuses to overwrite it.  CPUID.80000001H:ECX bit 2 is the
+     * architectural existence test.  Zero is the unowned handoff, and writing
+     * it after SVME has closed is exactly the order cold-start activation
+     * itself uses in reverse.  CPUID cannot disturb rdi, rsi or ebp here, and
+     * rbx has not yet become the copied-page base register. */
+    mov $0x80000000, %eax
+    cpuid
+    cmp $0x80000001, %eax
+    jb .Lsvm_host_state_reset_done
+    mov $0x80000001, %eax
+    xor %ecx, %ecx
+    cpuid
+    test $4, %ecx                 /* CPUID.80000001H:ECX bit 2: SVM */
+    jz .Lsvm_host_state_reset_done
+    xor %eax, %eax
+    xor %edx, %edx
+    mov $0xc0010117, %ecx           /* VM_HSAVE_PA */
+    wrmsr
+.Lsvm_host_state_reset_done:
+    mov %cr4, %rax
     /* CR0.WP is likewise the replaced kernel's enforcement of read-only
      * kernel memory.  CR0.CD and CR0.NW are its cache-control state, while
      * CR0.EM and CR0.TS are its x87/vector availability and lazy-save

@@ -1,12 +1,21 @@
 import TarwinCallKernel
+import TarwinChannelCalls
+import TarwinIPC
+import TarwinIPCChannels
+import TarwinIoCompletion
 import TarwinKernelCalls
+import TarwinLaunchKernel
 import TarwinObject
 import TarwinObjectCalls
 import TarwinSched
+import TarwinStreamKernel
 import TarwinSync
 import TarwinSyncCalls
 import TarwinSyscall
+import TarwinTime
+import TarwinTimeKernel
 import TarwinWaitDonation
+import TarwinWorkIntervalKernel
 import XCTest
 
 private struct DonationTestCopy: UserCopyPrimitive {
@@ -140,7 +149,7 @@ private class RecordingThreadControlMachine: RecordingCallMachine, ThreadControl
 /// requirements are recorded rather than given fixture behavior; the generic
 /// constraint in the test below is what proves the conditional conformances
 /// remain visible through the wrapper.
-private final class RecordingProviderMachine: RecordingThreadControlMachine,
+private class RecordingProviderMachine: RecordingThreadControlMachine,
   CrashReporterMachine, PresenceCallMachine, ProcessLaunchMachine, SystemInfoMachine,
   TaskUsageMachine, ThreadSpawnMachine, DebugBreakMachine, MemoryErrorMachine
 {
@@ -454,4 +463,214 @@ final class DonationCallMachineTests: XCTestCase {
     XCTAssertEqual(machine.liveOwner32(encodedWord: 42), 42)
     XCTAssertEqual(machine.critical { 77 }, 77)
   }
+
+  /// The refinements owned by the syscall layer's composition packages
+  /// survive the adapter exactly as the provider refinements do: the generic
+  /// constraint is the compile-time proof and each recording method shows
+  /// the witness reaches the base machine rather than a stub.
+  func testCompositionMachineRefinementsSurviveComposition() {
+    let cpu = OneCPU()
+    let base = RecordingCompositionMachine()
+    guard let pinned = PinnedDonation(threads: 8) else {
+      XCTFail("the donation graph storage could not be initialized")
+      return
+    }
+    let machine = DonationCallMachine(
+      base: base, donation: UnsafePointer(pinned.value), scheduler: cpu, waiter: 3)
+    requireCompositionMachineRefinements(machine)
+
+    XCTAssertEqual(machine.clockCounter(), 12_345)
+    XCTAssertEqual(machine.cpuTimeOfCurrentThread(), 678)
+    XCTAssertEqual(base.counterReads, 1)
+    XCTAssertEqual(base.currentThreadTimeReads, 1)
+    guard let clocks = SystemClocks(frequency: 1_000_000_000, counter: 0) else {
+      XCTFail("the test clock shape is valid")
+      return
+    }
+    machine.clocksChanged(clocks, counter: 5)
+    XCTAssertEqual(base.clockChangeNotices, 1)
+
+    XCTAssertEqual(machine.withScheduler { 41 }, 41)
+    XCTAssertEqual(base.schedulerCriticals, 1)
+    XCTAssertTrue(machine.isScheduled(thread: 7))
+    XCTAssertFalse(machine.isScheduled(thread: 8))
+    XCTAssertEqual(base.scheduledLookups, [7, 8])
+    machine.memberLeft(thread: 9, now: 10)
+    XCTAssertEqual(base.memberDepartures, [9])
+
+    let memberStorage = UnsafeMutableBufferPointer<UInt64>.allocate(capacity: 4)
+    memberStorage.initialize(repeating: 0)
+    defer { memberStorage.deallocate() }
+    guard let interval = WorkInterval(
+      owner: 1, referenceCapacity: 1000, members: memberStorage)
+    else {
+      XCTFail("the test interval shape is valid")
+      return
+    }
+    machine.intervalChanged(interval, now: 11)
+    XCTAssertEqual(base.intervalChangeNotices, 1)
+
+    let process = UnsafeMutablePointer<ProcessCallState>.allocate(capacity: 1)
+    defer { process.deallocate() }
+    XCTAssertTrue(machine.permitsLaunch(of: process))
+    XCTAssertEqual(base.launchPermissionCalls, 1)
+    machine.launchRequested()
+    XCTAssertEqual(base.launchNotices, 1)
+
+    let header = UnsafePointer<ObjectHeader>(bitPattern: 0x1000)!
+    XCTAssertTrue(machine.streamBuffer(header, bytes: 4096))
+    XCTAssertFalse(machine.streamBuffer(header, bytes: 131_072))
+    XCTAssertEqual(base.streamBufferQueries, [4096, 131_072])
+    let outcome = machine.forwardStream(
+      number: 3, words: UnsafeBufferPointer(start: nil, count: 0), process: 4, stream: 5, port: 6)
+    guard case .submitted = outcome else {
+      XCTFail("stream forwarding changed the outcome")
+      return
+    }
+    XCTAssertEqual(base.streamForwards, [3])
+
+    XCTAssertNil(machine.withExceptionChannel(header) { _, _, _ in 1 })
+    XCTAssertEqual(base.channelOffers, 1)
+    XCTAssertEqual(machine.exceptionScratch.count, 0)
+  }
+
+  /// The launch and stream refinements both name the composition's ports
+  /// through one `ports()` witness of the base machine; each protocol's own
+  /// view of the wrapped machine reaches exactly that owner.
+  func testLaunchAndStreamPortsAreTheBasePortsThroughEachProtocol() {
+    let cpu = OneCPU()
+    let base = RecordingCompositionMachine()
+    guard let pinned = PinnedDonation(threads: 8) else {
+      XCTFail("the donation graph storage could not be initialized")
+      return
+    }
+    let machine = DonationCallMachine(
+      base: base, donation: UnsafePointer(pinned.value), scheduler: cpu, waiter: 3)
+    XCTAssertTrue(launchPortsOf(machine) === base.stubPorts)
+    XCTAssertTrue(streamPortsOf(machine) === base.stubPorts)
+    XCTAssertEqual(base.portsReads, 2)
+  }
+}
+
+/// The smallest ports owner the launch and stream refinements can name.
+private final class StubPorts: IoPorts {
+  var retained: [UInt64] = []
+  var released: [UInt64] = []
+  func retainPort(_ port: UInt64) -> Bool {
+    retained.append(port)
+    return true
+  }
+  func withLockedPort(_ port: UInt64, _ visit: (inout CompletionPort) -> Void) {}
+  func wakePort(_ port: UInt64, count: Int) {}
+  func releasePort(_ port: UInt64) {
+    released.append(port)
+  }
+}
+
+/// One base with the remaining syscall-layer refinements the adapter must
+/// preserve: the time, work-interval, launch, stream and exception-channel
+/// machine contracts.
+private final class RecordingCompositionMachine: RecordingProviderMachine,
+  TimeCallMachine, WorkIntervalMachine, LaunchCallMachine, StreamCallMachine,
+  ExceptionChannelMachine
+{
+  let stubPorts = StubPorts()
+  var counterReads = 0
+  var currentThreadTimeReads = 0
+  var clockChangeNotices = 0
+  var schedulerCriticals = 0
+  var scheduledLookups: [UInt64] = []
+  var intervalChangeNotices = 0
+  var memberDepartures: [UInt64] = []
+  var portsReads = 0
+  var launchPermissionCalls = 0
+  var launchNotices = 0
+  var streamBufferQueries: [UInt64] = []
+  var streamForwards: [UInt64] = []
+  var channelOffers = 0
+
+  func clockCounter() -> UInt64 {
+    counterReads += 1
+    return 12_345
+  }
+
+  func cpuTimeOfCurrentThread() -> UInt64 {
+    currentThreadTimeReads += 1
+    return 678
+  }
+
+  func clocksChanged(_ clocks: SystemClocks, counter: UInt64) {
+    clockChangeNotices += 1
+  }
+
+  func withScheduler<R>(_ body: () -> R) -> R {
+    schedulerCriticals += 1
+    return body()
+  }
+
+  func isScheduled(thread: UInt64) -> Bool {
+    scheduledLookups.append(thread)
+    return thread == 7
+  }
+
+  func intervalChanged(_ interval: borrowing WorkInterval, now: UInt64) {
+    intervalChangeNotices += 1
+  }
+
+  func memberLeft(thread: UInt64, now: UInt64) {
+    memberDepartures.append(thread)
+  }
+
+  func ports() -> StubPorts {
+    portsReads += 1
+    return stubPorts
+  }
+
+  func permitsLaunch(of process: UnsafeMutablePointer<ProcessCallState>) -> Bool {
+    launchPermissionCalls += 1
+    return true
+  }
+
+  func launchRequested() {
+    launchNotices += 1
+  }
+
+  func streamBuffer(_ memory: UnsafePointer<ObjectHeader>, bytes: UInt64) -> Bool {
+    streamBufferQueries.append(bytes)
+    return bytes <= 65_536
+  }
+
+  func forwardStream(
+    number: UInt64, words: UnsafeBufferPointer<UInt64>, process: UInt64, stream: UInt64,
+    port: UInt64
+  ) -> StreamOutcome {
+    streamForwards.append(number)
+    return .submitted
+  }
+
+  var exceptionScratch: UnsafeMutableRawBufferPointer {
+    UnsafeMutableRawBufferPointer(start: nil, count: 0)
+  }
+
+  func withExceptionChannel<R>(
+    _ handler: UnsafePointer<ObjectHeader>,
+    _ body: (inout ChannelPair, inout HandleTable, (UnsafePointer<ObjectHeader>) -> Void) -> R
+  ) -> R? {
+    channelOffers += 1
+    return nil
+  }
+}
+
+private func requireCompositionMachineRefinements<Machine>(
+  _ machine: Machine
+) where Machine: TimeCallMachine, Machine: WorkIntervalMachine, Machine: LaunchCallMachine,
+  Machine: StreamCallMachine, Machine: ExceptionChannelMachine
+{}
+
+private func launchPortsOf<Machine: LaunchCallMachine>(_ machine: Machine) -> Machine.Ports {
+  machine.ports()
+}
+
+private func streamPortsOf<Machine: StreamCallMachine>(_ machine: Machine) -> Machine.Ports {
+  machine.ports()
 }

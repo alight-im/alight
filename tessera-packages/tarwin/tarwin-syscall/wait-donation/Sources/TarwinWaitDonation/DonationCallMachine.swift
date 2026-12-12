@@ -1,9 +1,17 @@
 import TarwinCallKernel
+import TarwinChannelCalls
+import TarwinIPCChannels
 import TarwinKernelCalls
+import TarwinLaunchKernel
 import TarwinObject
 import TarwinObjectCalls
+import TarwinSched
+import TarwinStreamKernel
 import TarwinSync
 import TarwinSyscall
+import TarwinTime
+import TarwinTimeKernel
+import TarwinWorkIntervalKernel
 
 /// A `CallMachine` composition that makes wait donation an inseparable part
 /// of scheduler wait-state publication rather than a second hand-paired edge.
@@ -25,7 +33,15 @@ import TarwinSyscall
 /// requirement is forwarded unchanged. The provider refinement contracts are
 /// forwarded conditionally as well, so wrapping a complete production machine
 /// does not erase thread control, task usage, process creation, presence,
-/// exception, crash or diagnostic capabilities.
+/// exception, crash, diagnostic, time, work-interval, launch, stream or
+/// exception-channel capabilities. Machine refinements owned by packages
+/// above the syscall layer — the IPC kernel's port, channel, service and
+/// timer machines, the memory kernel, the device, GPU, power and counter
+/// machines — are outside this adapter's reach because the package may not
+/// depend upward into them; the package owning such a refinement, or the
+/// kernel composition itself, writes the same one-line conditional
+/// forwarding extension in a module where the dependency direction is
+/// legal.
 ///
 /// The wrapper is deliberately a value like the machine it wraps: it owns
 /// neither the donation storage nor scheduler storage and is cheap to
@@ -320,5 +336,88 @@ extension DonationCallMachine: MemoryErrorMachine where Base: MemoryErrorMachine
     to reporter: UnsafePointer<ObjectHeader>
   ) -> Bool {
     unsafe base.sendMemoryErrorReport(evidence, to: reporter)
+  }
+}
+
+extension DonationCallMachine: TimeCallMachine where Base: TimeCallMachine {
+  @_semantics("tarwin.context.any")
+  public func clockCounter() -> UInt64 {
+    base.clockCounter()
+  }
+
+  @_semantics("tarwin.context.any")
+  public func cpuTimeOfCurrentThread() -> UInt64 {
+    base.cpuTimeOfCurrentThread()
+  }
+
+  @_semantics("tarwin.context.any")
+  public func clocksChanged(_ clocks: SystemClocks, counter: UInt64) {
+    base.clocksChanged(clocks, counter: counter)
+  }
+}
+
+extension DonationCallMachine: WorkIntervalMachine where Base: WorkIntervalMachine {
+  public func withScheduler<R>(_ body: () -> R) -> R {
+    base.withScheduler(body)
+  }
+
+  @_semantics("tarwin.context.any")
+  public func isScheduled(thread: UInt64) -> Bool {
+    base.isScheduled(thread: thread)
+  }
+
+  @_semantics("tarwin.context.any")
+  public func intervalChanged(_ interval: borrowing WorkInterval, now: UInt64) {
+    base.intervalChanged(interval, now: now)
+  }
+
+  @_semantics("tarwin.context.any")
+  public func memberLeft(thread: UInt64, now: UInt64) {
+    base.memberLeft(thread: thread, now: now)
+  }
+}
+
+extension DonationCallMachine: LaunchCallMachine where Base: LaunchCallMachine {
+  @_semantics("tarwin.context.any")
+  public func ports() -> Base.Ports {
+    base.ports()
+  }
+
+  public func permitsLaunch(of process: UnsafeMutablePointer<ProcessCallState>) -> Bool {
+    unsafe base.permitsLaunch(of: process)
+  }
+
+  public func launchRequested() {
+    base.launchRequested()
+  }
+}
+
+extension DonationCallMachine: StreamCallMachine where Base: StreamCallMachine {
+  @_semantics("tarwin.context.any")
+  public func ports() -> Base.Ports {
+    base.ports()
+  }
+
+  @_semantics("tarwin.context.any")
+  public func streamBuffer(_ memory: UnsafePointer<ObjectHeader>, bytes: UInt64) -> Bool {
+    unsafe base.streamBuffer(memory, bytes: bytes)
+  }
+
+  public func forwardStream(
+    number: UInt64, words: UnsafeBufferPointer<UInt64>, process: UInt64, stream: UInt64,
+    port: UInt64
+  ) -> StreamOutcome {
+    unsafe base.forwardStream(number: number, words: words, process: process, stream: stream, port: port)
+  }
+}
+
+extension DonationCallMachine: ExceptionChannelMachine where Base: ExceptionChannelMachine {
+  public var exceptionScratch: UnsafeMutableRawBufferPointer { unsafe base.exceptionScratch }
+
+  public func withExceptionChannel<R>(
+    _ handler: UnsafePointer<ObjectHeader>,
+    _ body: (inout ChannelPair, inout HandleTable, (UnsafePointer<ObjectHeader>) -> Void) -> R
+  ) -> R? {
+    unsafe base.withExceptionChannel(handler, body)
   }
 }

@@ -305,6 +305,23 @@ for samples in [1_024, 16_384] {
   }
 }
 
+// x64 SVM host-state neutrality is one ownership word: its cost is constant
+// in the size or lifetime of the host-state page the replaced kernel owned.
+for samples in [1_024, 16_384] {
+  measure(
+    "x64 trampoline virtualization host-state residue, \(samples) samples",
+    units: samples, unit: "control word"
+  ) {
+    var total: UInt64 = 0
+    for _ in 0..<samples {
+      if SoftRebootTrampolineEntryControl.x64VirtualizationHostStateNeutral(vmHsavePA: 0) {
+        total &+= 1
+      }
+    }
+    return total
+  }
+}
+
 // x64 performance-monitor neutrality is a fixed nine-control-word sample
 // independent of how many counters the machine implements: the entered kernel
 // OR-reduces event selectors while sampling them, so the proof cost is linear

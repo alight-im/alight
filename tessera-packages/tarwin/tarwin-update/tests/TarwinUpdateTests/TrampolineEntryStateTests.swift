@@ -853,6 +853,18 @@ import Testing
     }
   }
 
+  /// VM_HSAVE_PA is exact ownership rather than dormant register contents:
+  /// zero is the only unowned handoff, while any surviving page pointer would
+  /// make the entered kernel's cold-start SVM activation refuse pre-existing
+  /// ownership.
+  @Test func x64VirtualizationHostStateNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.x64VirtualizationHostStateNeutral(vmHsavePA: 0))
+    for residue in [UInt64(1), 0x1000, 0x20_0000, 0xffff_ffff_ffff_f000, UInt64.max] {
+      #expect(
+        !SoftRebootTrampolineEntryControl.x64VirtualizationHostStateNeutral(vmHsavePA: residue))
+    }
+  }
+
   /// XCR0 is exact boot state rather than generic zero state: x87 alone is
   /// architectural reset state, while even mandatory SSE/AVX component use
   /// and every optional component belong to the entered kernel's composition.
