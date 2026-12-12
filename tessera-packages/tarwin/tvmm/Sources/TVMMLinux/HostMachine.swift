@@ -60,6 +60,14 @@ public struct HostMachineConfiguration {
   public var network: HostMachineNetwork?
   /// The guest's sockets with its host (nil: no socket device).
   public var sockets: HostMachineSockets?
+  /// Persistent attestation keys provisioned into the machine's TPM. They
+  /// are VM-image machine inputs: the embedder owns their private-key
+  /// custody and chooses stable handles, public areas, qualified names and
+  /// authorization values for the machine. Empty: the TPM implements the
+  /// Quote command but has no object that can answer it.
+  public var tpmAttestationKeys: [any VirtualTPMAttestationKey] = []
+  /// The vendor firmware-version evidence TPM2_Quote places in TPMS_ATTEST.
+  public var tpmFirmwareVersion: UInt64 = 0
   /// Where the guest's console writes, and where it reads (nil: no input).
   public var consoleOutput: Int32 = 1
   public var consoleInput: Int32?
@@ -1194,10 +1202,13 @@ enum HostMachine {
 
     // The machine's TPM (§24.2 Firmware, VM-061): its random numbers are the
     // host's, its monotonic clock is CLOCK_MONOTONIC, and it has no NV
-    // indexes. Nothing reaches it but through the runtime and the snapshot
-    // paths, all on the lane.
+    // indexes. Attestation keys and the firmware evidence value are explicit
+    // machine inputs, never synthesized host facts. Nothing reaches the TPM
+    // but through the runtime and the snapshot paths, all on the lane.
     guard let model = VirtualTPM(
-      entropy: TpmEntropy(), clock: TpmClock(), platformAuthorization: [], indexes: [])
+      entropy: TpmEntropy(), clock: TpmClock(), platformAuthorization: [], indexes: [],
+      attestationKeys: configuration.tpmAttestationKeys,
+      firmwareVersion: configuration.tpmFirmwareVersion)
     else { return .failure(.host) }
     let tpm = TvmmTpmWindow(tpm: model)
 

@@ -28,6 +28,10 @@ public struct LinuxGuestConfiguration {
   public var network: HostMachineNetwork?
   /// The guest's sockets with its host (nil: no socket device).
   public var sockets: HostMachineSockets?
+  /// Persistent attestation keys provisioned into the guest's virtual TPM.
+  public var tpmAttestationKeys: [any VirtualTPMAttestationKey & Sendable] = []
+  /// The vendor firmware-version evidence TPM2_Quote places in TPMS_ATTEST.
+  public var tpmFirmwareVersion: UInt64 = 0
   /// Where the guest's console writes, and where it reads (nil: no input).
   public var consoleOutput: Int32 = 1
   public var consoleInput: Int32?
@@ -97,6 +101,8 @@ public enum LinuxGuest {
     machine.input = configuration.input
     machine.network = configuration.network
     machine.sockets = configuration.sockets
+    machine.tpmAttestationKeys = configuration.tpmAttestationKeys
+    machine.tpmFirmwareVersion = configuration.tpmFirmwareVersion
     machine.consoleOutput = configuration.consoleOutput
     machine.consoleInput = configuration.consoleInput
     machine.control = configuration.control

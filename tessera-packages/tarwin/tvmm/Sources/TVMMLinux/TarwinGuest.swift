@@ -30,6 +30,12 @@ public struct TarwinGuestConfiguration: Sendable {
   public var network: HostMachineNetwork?
   /// The guest's sockets with its host (nil: no socket device).
   public var sockets: HostMachineSockets?
+  /// Persistent attestation keys provisioned into the guest's virtual TPM.
+  /// Their private-key operations cross into the machine owner's key custody;
+  /// they therefore must be safe to use from the machine's concurrency domain.
+  public var tpmAttestationKeys: [any VirtualTPMAttestationKey & Sendable] = []
+  /// The vendor firmware-version evidence TPM2_Quote places in TPMS_ATTEST.
+  public var tpmFirmwareVersion: UInt64 = 0
   public var consoleOutput: Int32 = 1
   public var consoleInput: Int32?
   public var control: HostMachineControl?
@@ -90,6 +96,8 @@ public enum TarwinGuest {
     machine.input = configuration.input
     machine.network = configuration.network
     machine.sockets = configuration.sockets
+    machine.tpmAttestationKeys = configuration.tpmAttestationKeys
+    machine.tpmFirmwareVersion = configuration.tpmFirmwareVersion
     machine.consoleOutput = configuration.consoleOutput
     machine.consoleInput = configuration.consoleInput
     machine.control = configuration.control
