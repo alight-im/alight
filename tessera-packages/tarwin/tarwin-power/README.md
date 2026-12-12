@@ -743,9 +743,23 @@ decodes performance-limited bits without masking
 reserved input, computes 32/64-bit wrapping counter deltas and
 overflow-checked delivered performance, and encodes/decodes autonomous
 activity windows exactly without rounding. Desired Performance may be absent
-only with integer-one Autonomous Selection Enable; the separate platform-wide
-`_OSC` CPPC2 negotiation, register access and autonomous policy remain
-machine composition.
+only with integer-one Autonomous Selection Enable; whether that immutable
+autonomous form is permitted additionally requires the machine's CPPC2
+permission, exposed by `desiredPerformanceMayBeAbsent` rather than guessed
+inside the package decoder (PW-282). Register access and autonomous policy
+remain machine composition. The platform-wide permission for CPPC2 and the
+other power interfaces is negotiated by `acpiPlatformOscNegotiate` (PW-281):
+query invocations reduce the offer to firmware's exact acknowledgement until
+it converges, a control invocation carries only that converged offer, and the
+final grant is taken only from the control answer. Request, UUID or revision
+failures grant nothing while capabilities masking keeps its exact partial
+meaning; `acpiPlatformOsc` remains available when composition needs the
+single invocation boundary itself. `AcpiPlatformOscNegotiationState` carries
+the sequence across capability-change notifications and S4 wake: every later
+negotiation preserves control bits already granted, because ACPI provides no
+way to relinquish them, while an empty new offer remains valid as the exact
+renegotiation of that existing control (PW-283); Notify 0x08 is exposed as
+exactly that renegotiation event and no other value is reinterpreted.
 `AcpiPerformanceEventTable` routes processor `Notify` events with fixed
 node/CPU/cluster chains: Notify 0x80 re-reads `_PPC`, aggregates the lowest
 valid limit over a coordinated frequency cluster and invalidates the cluster

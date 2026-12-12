@@ -74,6 +74,24 @@ public enum PS2DeviceKind: Equatable, Sendable {
   case alpsTouchpad(PS2ALPSTouchpadInfo)
 }
 
+/// A pointing stick behind a touchpad's pass-through port: a standard
+/// PS/2 mouse in its relative mode, probed through the pad's command
+/// tunnel and served as a pointing device of its own.
+public struct PS2PassThroughStick: Equatable, Sendable {
+  /// The stick's packet form: three bytes plain, or four with a wheel,
+  /// or four with a wheel and two more buttons.
+  public let wheel: Bool
+  public let extraButtons: Bool
+  /// The identity byte the stick answered with after its form sequences.
+  public let identity: UInt8
+
+  public init(wheel: Bool, extraButtons: Bool, identity: UInt8) {
+    self.wheel = wheel
+    self.extraButtons = extraButtons
+    self.identity = identity
+  }
+}
+
 public enum PS2Limits {
   /// Longest wait for a device to acknowledge a byte.
   public static let acknowledgeMicroseconds: UInt64 = 100_000
@@ -109,6 +127,10 @@ public final class I8042Controller {
   /// means the controller was reset meanwhile.
   private var sleeping: UInt8 = 0
   public private(set) var devices: [PS2Port: PS2DeviceKind] = [:]
+  /// The pass-through pointing stick each touchpad carries, where one
+  /// answered its probe. The stick is a pointing device of its own behind
+  /// the pad's port; its bytes arrive wrapped in the pad's absolute stream.
+  public private(set) var sticks: [PS2Port: PS2PassThroughStick] = [:]
   /// Identity bytes each device gave, for the node's properties.
   public private(set) var identities: [PS2Port: UInt16] = [:]
   /// The keyboard lights last asked for, put back after a keyboard resets.
@@ -522,16 +544,119 @@ public final class I8042Controller {
   /// Puts the touchpad in absolute mode at its high rate, with the width
   /// bits of extended firmware and without firmware tap gestures: contacts
   /// are the input service's to interpret. Advanced-gesture firmware is
-  /// asked for its second-contact packets with the model-3 command.
-  private func synapticsStart(_ port: PS2Port, _ info: PS2SynapticsTouchpadInfo) throws(DriverError) {
+  /// asked for its second-contact packets with the model-3 command. A
+  /// pass-through stick speaking four-byte packets is named in the mode's
+  /// client bit, so the pad wraps its whole packet rather than three bytes
+  /// of it.
+  private func synapticsStart(
+    _ port: PS2Port, _ info: PS2SynapticsTouchpadInfo, fourByteClient: Bool = false
+  ) throws(DriverError) {
     var mode: UInt8 = 0x80 | 0x40
     if info.majorVersion >= 4 { mode |= 0x04 }
     if info.hasExtendedCapabilities { mode |= 0x01 }
+    if fourByteClient { mode |= 0x02 }
     try slicedCommand(port, mode)
     try send(port, [0xf3, 0x14])
     if info.hasAdvancedGestureMode {
       try slicedCommand(port, 3)
       try send(port, [0xf3, 0xc8])
+    }
+  }
+
+  /// Writes one byte to the pass-through stick behind a Synaptics pad: the
+  /// byte in the sliced form, then SET_RATE with the client-command rate
+  /// that routes it to the stick rather than the pad. The pad acknowledges
+  /// the routing bytes; the stick's own acknowledgement then arrives bare
+  /// in the port's stream.
+  private func synapticsStickWrite(_ port: PS2Port, _ byte: UInt8) throws(DriverError) {
+    var acknowledged = false
+    var attempts = 0
+    while !acknowledged {
+      guard attempts < 3 else { throw .deviceNotResponding }
+      attempts += 1
+      try slicedCommand(port, byte)
+      try send(port, [0xf3, 0x28])
+      var resend = false
+      var strays = 0
+      while !acknowledged, !resend {
+        guard let (from, value) = try take(within: PS2Limits.acknowledgeMicroseconds) else {
+          throw .deviceNotResponding
+        }
+        if from == port, value == 0xfa {
+          acknowledged = true
+        } else if from == port, value == 0xfe || value == nil {
+          resend = true
+        } else {
+          keep(from, value)
+          strays += 1
+          guard strays < PS2Limits.bytesPerPoll else { throw .deviceNotResponding }
+        }
+      }
+    }
+  }
+
+  /// One command to the pass-through stick: each byte tunnelled and
+  /// acknowledged, then the stick's bare answer bytes.
+  private func synapticsStickCommand(
+    _ port: PS2Port, _ bytes: [UInt8], expecting: Int = 0,
+    within microseconds: UInt64 = PS2Limits.acknowledgeMicroseconds
+  ) throws(DriverError) -> [UInt8] {
+    for byte in bytes { try synapticsStickWrite(port, byte) }
+    var reply: [UInt8] = []
+    var strays = 0
+    while reply.count < expecting, strays < PS2Limits.bytesPerPoll {
+      guard let (from, value) = try take(within: reply.isEmpty ? microseconds : 20_000) else {
+        break
+      }
+      if from == port, let value {
+        reply.append(value)
+      } else {
+        keep(from, value)
+        strays += 1
+      }
+    }
+    return reply
+  }
+
+  /// Finds the pointing stick behind a pass-through touchpad. Every stick
+  /// command runs while the pad is still in its relative mode, because the
+  /// stick's answers arrive bare in the port's stream only there; the pad's
+  /// absolute mode wraps what the stick sends and a wrapped answer cannot be
+  /// told apart from input. The probe is the directly attached mouse's own,
+  /// tunnelled: a reset, then the wheel and five-button rate sequences and
+  /// the identity byte that says which packet form the stick took. Nil is
+  /// no stick — the pass-through capability is the pad's, and nothing need
+  /// be plugged into it. The stick is left reporting: movement in the short
+  /// window before the pad's absolute mode starts arrives bare and is noise
+  /// the absolute packet validation drops, while everything after it is
+  /// wrapped in the pass-through packets the stick is served through.
+  private func synapticsProbeStick(_ port: PS2Port) throws(DriverError) -> PS2PassThroughStick? {
+    do throws(DriverError) {
+      let test = try synapticsStickCommand(
+        port, [0xff], expecting: 1, within: PS2Limits.resetMicroseconds)
+      guard test.first == 0xaa else { return nil }
+      _ = try synapticsStickCommand(port, [0xf5])
+      // The identity byte after the self-test is reset noise, not input:
+      // drop it and anything else the reset produced before asking.
+      var drained = 0
+      while drained < PS2Limits.bytesPerPoll {
+        guard let (from, value) = try take(within: 20_000) else { break }
+        if from == port { drained += 1 } else { keep(from, value) }
+      }
+      // The wheel and five-button forms are unlocked by the sample-rate
+      // sequences of the directly attached probe.
+      _ = try synapticsStickCommand(port, [0xf3, 200, 0xf3, 100, 0xf3, 80])
+      var form = try synapticsStickCommand(port, [0xf2], expecting: 1).first ?? 0
+      if form == 3 {
+        _ = try synapticsStickCommand(port, [0xf3, 200, 0xf3, 200, 0xf3, 80])
+        form = try synapticsStickCommand(port, [0xf2], expecting: 1).first ?? 0
+      }
+      guard form == 0 || form == 3 || form == 4 else { return nil }
+      _ = try synapticsStickCommand(port, [0xf3, 100, 0xe8, 3, 0xe6, 0xf4])
+      return PS2PassThroughStick(wheel: form != 0, extraButtons: form == 4, identity: form)
+    } catch {
+      guard error == .deviceNotResponding else { throw error }
+      return nil
     }
   }
 
@@ -542,12 +667,16 @@ public final class I8042Controller {
 
   /// Detects and starts a Synaptics touchpad. Nil is both no touchpad and a
   /// touchpad whose native mode cannot be started; such a device is then
-  /// served as the relative mouse it still emulates.
+  /// served as the relative mouse it still emulates. A pass-through stick
+  /// is probed before the absolute mode it is served through exists, and
+  /// starts reporting only once that mode wraps everything it sends.
   private func synapticsTouchpad(_ port: PS2Port) throws(DriverError) -> PS2SynapticsTouchpadInfo? {
     guard try synapticsDetected(port) else { return nil }
     do throws(DriverError) {
       let info = try synapticsHardware(port)
-      try synapticsStart(port, info)
+      let stick = info.hasPassThrough ? try synapticsProbeStick(port) : nil
+      try synapticsStart(port, info, fourByteClient: stick?.wheel == true)
+      sticks[port] = stick
       return info
     } catch {
       try? synapticsRelativeMode(port)
@@ -1687,6 +1816,7 @@ public final class I8042Controller {
   func bringUp(_ port: PS2Port, preservingInput: Bool = false) throws(DriverError) {
     devices[port] = nil
     identities[port] = nil
+    sticks[port] = nil
     var held: [(port: PS2Port, byte: UInt8)] = []
     if preservingInput {
       held = backlog.filter { $0.port == port }

@@ -211,6 +211,61 @@ public enum BlockingScopedPhaserRegistrationBatchResult<R: ~Copyable>: ~Copyable
   case invalid
 }
 
+/// Result of a scoped dynamic-phase deregistration section. The body is the
+/// final work of one retiring party; except for upfront refusal it runs
+/// exactly once before the retirement edge. On normal return the body value
+/// is paired with the exact retirement evidence. `.deregistered` means the
+/// registration was retired without completing the generation. `.completed`
+/// means the retirement's denominator reduction completed the named
+/// generation and every frozen FIFO release was forwarded to the machine.
+/// `.invalidRegistration` means entry validation proved the capability live
+/// but the retirement edge answered invalid evidence, so a concurrent
+/// retirement won the interleaving race; the body result is carried because
+/// the work already happened. `.invalid` is upfront refusal — a registration
+/// already dead at entry — and runs no body. Retirement is terminal and
+/// serials never regress, so a registration dead at entry can never be
+/// retired by any later edge; that is why entry validation is exact refusal
+/// rather than a statistical sample.
+///
+/// This is completion assistance rather than registration admission: the
+/// section neither admits nor re-admits the registration, and a throwing
+/// body still performs exactly one retirement edge before its error escapes
+/// so a failing party cannot silently strand the generation's remaining
+/// parties behind a denominator it had already represented as ending.
+public enum BlockingScopedPhaserDeregistrationResult<R: ~Copyable>: ~Copyable {
+  case deregistered(R)
+  case completed(R, generation: UInt64, releases: UInt32)
+  case invalidRegistration(R)
+  case invalid
+}
+
+/// Result of a scoped dynamic-phase deregistration batch section.
+/// `.deregistered` pairs the body result with the exact count the atomic
+/// retirement edge consumed. `.completed` means the single post-batch
+/// denominator test completed the named generation once and carries its
+/// exact FIFO release count. `.invalidRegistration` names the exact input
+/// index of the stale, malformed or duplicate capability the atomic edge
+/// refused; the edge is non-destructive, no registration was retired and
+/// the body result is carried because the collective work already happened.
+/// `.invalid` is upfront refusal of empty input storage — a zero-length
+/// batch's invalidity depends on neither the body nor live state — and runs
+/// no body.
+///
+/// Unlike the constant-time single-capability validation of
+/// `withDeregistrationBlocking`, per-capability batch validation is input
+/// linear exact work the atomic edge performs once. The edge is
+/// all-or-nothing and non-destructive, so post-body refusal loses nothing:
+/// pre-scanning the batch would double the linear cost without adding
+/// exactness, because no entry scan can close the race against a concurrent
+/// retirement anyway. A throwing body still performs exactly one atomic
+/// retirement edge before its error escapes.
+public enum BlockingScopedPhaserDeregistrationBatchResult<R: ~Copyable>: ~Copyable {
+  case deregistered(R, count: Int)
+  case completed(R, generation: UInt64, releases: UInt32)
+  case invalidRegistration(R, index: Int)
+  case invalid
+}
+
 /// Result of a scoped dynamic-phase arrival section. The body is the phase
 /// work of one registered party; except for upfront refusal it runs exactly
 /// once before the arrival edge. On normal return the body value is paired
@@ -1207,6 +1262,199 @@ public struct KernelPhaser: ~Copyable {
       return .full(value)
     case .invalid:
       return .invalidRegistration(value)
+    }
+  }
+
+  /// Run `body` as the final work of one retiring dynamic-phase party and
+  /// retire its registration through the ordinary blocking adapter before
+  /// returning, including when the body throws. A registration already dead
+  /// at entry is refused before the body runs: retirement is terminal and
+  /// serials never regress, so such a capability can never be retired by
+  /// this or any later edge, and entry validation — one exact constant-time
+  /// generation-gate edge — is proof rather than a statistical sample. The
+  /// race against a retirement that lands after entry validation cannot be
+  /// closed by any validation; when it is lost, the deferred edge's invalid
+  /// answer is exact evidence and the result carries the body value as
+  /// `.invalidRegistration`.
+  ///
+  /// Otherwise the body runs outside every primitive gate, after which the
+  /// scope performs exactly one retirement edge, forwarding every frozen
+  /// FIFO release to the same machine when the denominator reduction
+  /// completes the generation. Normal return pairs the body value with the
+  /// exact retirement evidence. On throwing return the same retirement
+  /// happens before the error escapes: party failure cannot strand the
+  /// generation's remaining parties behind a denominator the composition
+  /// had already represented as ending, and the caller neither re-enters
+  /// nor compensates the edge because retirement is exactly-once terminal
+  /// state rather than transferrable ownership.
+  ///
+  /// Independently retiring the same live capability inside the body is not
+  /// an ownership contradiction of the scope — capabilities are copyable
+  /// machine evidence with no owner identity — but it deterministically
+  /// loses the race, producing `.invalidRegistration` paired with the body
+  /// result.
+  @_semantics("tarwin.context.any")
+  public borrowing func withDeregistrationBlocking<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    _ registration: PhaserRegistration,
+    pause: () -> Void = {},
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedPhaserDeregistrationResult<R> {
+    gate.lock(pause: pause)
+    let live = validRegistration(registration)
+    gate.unlock()
+    guard live else { return .invalid }
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = deregisterBlocking(registration, pause: pause, machine: &machine)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    switch deregisterBlocking(registration, pause: pause, machine: &machine) {
+    case .deregistered:
+      return .deregistered(value)
+    case .completed(let generation, let releases):
+      return .completed(value, generation: generation, releases: releases)
+    case .invalid:
+      return .invalidRegistration(value)
+    }
+  }
+
+  /// Interrupt-safe form of `withDeregistrationBlocking`. Entry validation
+  /// and the deferred retirement edge — denominator reduction, generation
+  /// completion, reset and frozen release publication — use the exact
+  /// mask/restore pairs of the underlying interrupt forms. The caller body
+  /// and the scheduler transitions represented by forwarded evidence are
+  /// never architecture-masked.
+  @_semantics("tarwin.context.any")
+  public borrowing func withDeregistrationBlockingInterrupts<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    _ registration: PhaserRegistration,
+    pause: () -> Void = {},
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedPhaserDeregistrationResult<R> {
+    let validationTicket = gate.lockInterrupts(mask: mask, pause: pause)
+    let live = validRegistration(registration)
+    gate.unlockInterrupts(validationTicket, restore: restore)
+    guard live else { return .invalid }
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = deregisterBlockingInterrupts(
+          registration, pause: pause, machine: &machine,
+          mask: mask, restore: restore)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    switch deregisterBlockingInterrupts(
+      registration, pause: pause, machine: &machine,
+      mask: mask, restore: restore)
+    {
+    case .deregistered:
+      return .deregistered(value)
+    case .completed(let generation, let releases):
+      return .completed(value, generation: generation, releases: releases)
+    case .invalid:
+      return .invalidRegistration(value)
+    }
+  }
+
+  /// Run `body` as the final collective work of one retiring dynamic-phase
+  /// population and retire exactly the caller's input batch through the
+  /// atomic batch edge before returning, including when the body throws.
+  /// Empty input storage is `.invalid` before the body runs: a zero-length
+  /// batch's invalidity depends on neither the body nor live state. Input
+  /// storage is the batch itself, initialized and pinned before entry and
+  /// neither mutated nor independently retired until the deferred edge
+  /// completes; the primitive copies no defensive batch because scoped
+  /// kernel sections cannot allocate.
+  ///
+  /// Every other validation — staleness, malformation and duplication — is
+  /// the input-linear exact work of the atomic edge itself. The edge is
+  /// all-or-nothing and non-destructive, so its refusal after the body is
+  /// complete evidence: no registration was retired, the named input index
+  /// is exact and the body result is carried because the collective work
+  /// already happened. Pre-scanning the batch at entry would double the
+  /// linear cost without adding exactness, because no entry scan can close
+  /// the race against a concurrent retirement; the composition instead pays
+  /// validation exactly once, inside the edge that consumes it. The single
+  /// post-batch denominator test, generation completion and frozen FIFO
+  /// release forwarding are exactly those of `deregisterBatchBlocking`.
+  @_semantics("tarwin.context.any")
+  public borrowing func withDeregistrationBatchBlocking<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    _ registrations: UnsafeBufferPointer<PhaserRegistration>,
+    pause: () -> Void = {},
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedPhaserDeregistrationBatchResult<R> {
+    guard registrations.count != 0 else { return .invalid }
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = unsafe deregisterBatchBlocking(registrations, pause: pause, machine: &machine)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    switch unsafe deregisterBatchBlocking(registrations, pause: pause, machine: &machine) {
+    case .deregistered(let count):
+      return .deregistered(value, count: count)
+    case .completed(let generation, let releases):
+      return .completed(value, generation: generation, releases: releases)
+    case .invalid:
+      preconditionFailure("validated nonempty phaser deregistration batch became empty")
+    case .invalidRegistration(let index):
+      return .invalidRegistration(value, index: index)
+    }
+  }
+
+  /// Interrupt-safe form of `withDeregistrationBatchBlocking`. The
+  /// primitive's one mask covers validation, duplicate marking, retirement,
+  /// the single post-batch generation test and frozen release publication,
+  /// exactly as in `deregisterBatchBlockingInterrupts`. The caller body and
+  /// the scheduler transitions represented by forwarded evidence are never
+  /// architecture-masked.
+  @_semantics("tarwin.context.any")
+  public borrowing func withDeregistrationBatchBlockingInterrupts<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    _ registrations: UnsafeBufferPointer<PhaserRegistration>,
+    pause: () -> Void = {},
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedPhaserDeregistrationBatchResult<R> {
+    guard registrations.count != 0 else { return .invalid }
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = unsafe deregisterBatchBlockingInterrupts(
+          registrations, pause: pause, machine: &machine,
+          mask: mask, restore: restore)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    switch unsafe deregisterBatchBlockingInterrupts(
+      registrations, pause: pause, machine: &machine,
+      mask: mask, restore: restore)
+    {
+    case .deregistered(let count):
+      return .deregistered(value, count: count)
+    case .completed(let generation, let releases):
+      return .completed(value, generation: generation, releases: releases)
+    case .invalid:
+      preconditionFailure("validated nonempty phaser deregistration batch became empty")
+    case .invalidRegistration(let index):
+      return .invalidRegistration(value, index: index)
     }
   }
 }

@@ -71,6 +71,11 @@ public enum PS2ByteOutcome: Equatable, Sendable {
 
 public struct PS2HIDDriver: ~Copyable {
   public var device: HIDInputDevice<PS2HIDTransport>
+  /// The pass-through pointing stick behind the port's touchpad, presented
+  /// as the plain HID mouse it is, when one answered the probe and the
+  /// driver runtime supplied its ring. Its bytes are unwrapped from the
+  /// touchpad's absolute stream by the touchpad's decoder.
+  public var stickDevice: HIDInputDevice<PS2HIDTransport>?
   public let port: PS2Port
   public let kind: PS2DeviceKind
   private let controller: I8042Controller
@@ -80,6 +85,7 @@ public struct PS2HIDDriver: ~Copyable {
   private var elantech: PS2ElantechDecoder?
   private var cypress: PS2CypressDecoder?
   private var alps: PS2ALPSDecoder?
+  private var stickMouse: PS2MouseDecoder?
 
   /// The ACPI identities of the controller's two device nodes.
   public static let keyboardHardwareIDs = ["PNP0303", "PNP030B"]
@@ -104,7 +110,8 @@ public struct PS2HIDDriver: ~Copyable {
       mouse = PS2MouseDecoder(wheel: false, extraButtons: false)
     }
     if case .synapticsTouchpad(let info) = kind {
-      touchpad = PS2SynapticsDecoder(info: info)
+      let stick = controller.sticks[port]
+      touchpad = PS2SynapticsDecoder(info: info, fourByteClient: stick?.wheel == true)
     }
     if case .elantechTouchpad(let info) = kind {
       elantech = PS2ElantechDecoder(info: info)
@@ -118,8 +125,55 @@ public struct PS2HIDDriver: ~Copyable {
     self.device = device
   }
 
-  /// Takes one byte `poll` returned for this driver's port.
+  /// Presents the pass-through stick the controller found behind the
+  /// port's Synaptics touchpad, as the plain HID mouse it is, on its own
+  /// ring, and answers what publishing its node takes. A pad without a
+  /// probed stick behind it has nothing to present.
+  public mutating func attachStick(writer: consuming InputReportWriter) throws(DriverError)
+    -> (properties: [(key: String, value: PropertyValue)], descriptorBytes: [UInt8])
+  {
+    guard case .none = stickDevice, case .synapticsTouchpad = kind,
+      let stick = controller.sticks[port]
+    else { throw .unsupported("the port has no pass-through stick") }
+    let device = try HIDInputDevice(
+      transport: PS2HIDTransport(
+        controller: controller, port: port,
+        kind: .mouse(wheel: stick.wheel, extraButtons: stick.extraButtons),
+        product: UInt16(stick.identity)),
+      writer: writer)
+    let publication = (properties: device.nodeProperties, descriptorBytes: device.descriptorBytes)
+    stickMouse = PS2MouseDecoder(wheel: stick.wheel, extraButtons: stick.extraButtons)
+    stickDevice = device
+    return publication
+  }
+
+  /// Takes one byte `poll` returned for this driver's port. Bytes the
+  /// touchpad unwrapped from a pass-through packet reach the stick's own
+  /// mouse decoder in the same interrupt; a report either device makes
+  /// wakes the port's input service.
   public mutating func received(_ byte: UInt8, timestampNanoseconds: UInt64)
+    -> Result<PS2ByteOutcome, DriverError>
+  {
+    let primary = receivedPrimary(byte, timestampNanoseconds: timestampNanoseconds)
+    guard case .success(var outcome) = primary else { return primary }
+    // The unwrapped bytes are drained whether or not the stick was ever
+    // presented: undrained ones would otherwise accumulate without bound.
+    while let stickByte = touchpad?.drainStick() {
+      guard case .report(let bytes)? = stickMouse?.accept(stickByte) else { continue }
+      if case .delivered(let notify) = deliverStick(bytes, timestampNanoseconds) {
+        if case .delivered(let existing) = outcome {
+          outcome = .delivered(notifyPeer: existing || notify)
+        } else if case .absorbed = outcome {
+          outcome = .delivered(notifyPeer: notify)
+        }
+      }
+    }
+    return .success(outcome)
+  }
+
+  /// The port device's own decoding of one byte, before the stick's share
+  /// of the same stream is drained.
+  private mutating func receivedPrimary(_ byte: UInt8, timestampNanoseconds: UInt64)
     -> Result<PS2ByteOutcome, DriverError>
   {
     let event: PS2DecoderEvent?
@@ -178,6 +232,7 @@ public struct PS2HIDDriver: ~Copyable {
   /// half-read packet is not finished by what comes next.
   public mutating func resumed(timestampNanoseconds: UInt64) -> PS2ByteOutcome {
     mouse.resynchronize()
+    stickMouse?.resynchronize()
     if case .report(let bytes)? = touchpad?.releaseAll() {
       return deliver(bytes, timestampNanoseconds)
     }
@@ -205,5 +260,38 @@ public struct PS2HIDDriver: ~Copyable {
     // marks the loss for its reader.
     case .failure: .absorbed
     }
+  }
+
+  private mutating func deliverStick(_ bytes: [UInt8], _ timestamp: UInt64) -> PS2ByteOutcome {
+    guard var device = stickDevice else { return .absorbed }
+    let outcome = device.received(bytes, timestampNanoseconds: timestamp)
+    stickDevice = device
+    // A full ring loses the report, as for every input device; the ring
+    // marks the loss for its reader.
+    guard case .success(let notify) = outcome else { return .absorbed }
+    return .delivered(notifyPeer: notify)
+  }
+
+  /// The stick endpoint's share of `report`: a report written to or read
+  /// from the stick rather than the port's own device. Nil when the stick
+  /// was never presented. The device is taken out of its optional and put
+  /// back around the work — the way the core takes a port's device out of
+  /// its table rather than reach into the storage.
+  public mutating func sendStick(_ bytes: [UInt8], kind: HIDReportKind)
+    -> Result<Void, DriverError>?
+  {
+    guard var device = stickDevice else { return nil }
+    let result = device.send(bytes, kind: kind)
+    stickDevice = device
+    return result
+  }
+
+  public mutating func readStick(_ kind: HIDReportKind, reportID: UInt8)
+    -> Result<[UInt8], DriverError>?
+  {
+    guard var device = stickDevice else { return nil }
+    let result = device.read(kind, reportID: reportID)
+    stickDevice = device
+    return result
   }
 }

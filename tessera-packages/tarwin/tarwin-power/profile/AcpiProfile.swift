@@ -130,6 +130,8 @@ public func acpiProfile(
           total += limitation.desiredExcursion ? 1 : 0
           total += limitation.minimumExcursion ? 2 : 0
         }
+        total += collaborative.desiredPerformanceMayBeAbsent(
+          collaborativePerformance2Acknowledged: true) ? 1 : 0
       }
       let range = energyRanges[cpu]
       total +=
@@ -987,6 +989,53 @@ public func acpiTimeAlarmProfile(
   }
   switch acpiTimeAlarmNotify(value: 2) {
   case .wakeAlarm: total += 1
+  case .unsupported(let value): total += Int(truncatingIfNeeded: value)
+  }
+  return total
+}
+
+// Instantiates platform-wide `_OSC` invocation and its query/control
+// negotiation in the embedded object profile. AML evaluation is cold boot
+// firmware work; the exact UUID, DWORD marshalling, error validation and
+// acknowledgement intersections are the power package's owned boundary.
+public func acpiPlatformOscProfile(
+  _ host: ProfileHost, _ table: UnsafeRawPointer, _ length: Int
+) -> Int {
+  var acpi = AcpiInterpreter(host: host)
+  guard acpi.load(PinnedTable(bytes: UnsafeRawBufferPointer(start: table, count: length))) == nil,
+    let systemBus = acpi.lookup(Array("\\_SB".utf8))
+  else { return 0 }
+  let offer = AcpiPlatformOscSupport.collaborativePerformance
+    .union(.collaborativePerformance2)
+    .union(.flexibleCollaborativeRegisters)
+    .union(.platformCoordinatedLowPowerIdle)
+    .union(.fastThermalSampling)
+    .union(.genericEventDevices)
+    .union(.batteryChargeLimiting)
+  var total = offer.contains(.collaborativePerformance2) ? 1 : 0
+  if case .success(let answer) = acpiPlatformOsc(
+    &acpi, systemBus: systemBus, query: true, support: offer)
+  {
+    total += Int(answer.statusBits) + Int(truncatingIfNeeded: answer.returnedSupportBits)
+  }
+  if case .success(let negotiation) = acpiPlatformOscNegotiate(
+    &acpi, systemBus: systemBus, support: offer)
+  {
+    total += Int(truncatingIfNeeded: negotiation.granted.bits)
+    total += negotiation.control == nil ? 0 : 1
+  }
+  var sequence = AcpiPlatformOscNegotiationState()
+  if case .success(let first) = sequence.negotiate(&acpi, systemBus: systemBus, support: offer) {
+    total += first.queries.count
+    if case .success(let resumed) = sequence.negotiate(
+      &acpi, systemBus: systemBus, support: AcpiPlatformOscSupport(bits: 0))
+    {
+      total += Int(truncatingIfNeeded: resumed.granted.bits)
+    }
+  }
+  total += Int(truncatingIfNeeded: sequence.grantedControl.bits)
+  switch acpiPlatformOscNotification(8) {
+  case .renegotiate: total += 1
   case .unsupported(let value): total += Int(truncatingIfNeeded: value)
   }
   return total

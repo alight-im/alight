@@ -151,6 +151,10 @@ private struct PS2TouchpadContact: Equatable {
 /// The stateful decoder of one touchpad's absolute packet stream.
 struct PS2SynapticsDecoder {
   let info: PS2SynapticsTouchpadInfo
+  /// Whether the pass-through stick behind the pad speaks the four-byte
+  /// packet form: its packets then carry their fourth byte at position 2 of
+  /// the wrapping absolute packet.
+  let fourByteClient: Bool
   private var packet: [UInt8] = []
   /// Nil while the first new-style packet decides whether its validation
   /// bits are strict; old-style packets have a fixed form.
@@ -163,14 +167,29 @@ struct PS2SynapticsDecoder {
   private var slots = [
     PS2TouchpadContact(id: 0), PS2TouchpadContact(id: 1),
   ]
+  /// Bytes unwrapped from pass-through packets and not yet taken by the
+  /// stick's own decoder. A whole guest packet arrives in one wrapping
+  /// packet, so the queue never holds more than one packet's bytes.
+  private var stickBytes: [UInt8] = []
 
-  init(info: PS2SynapticsTouchpadInfo) {
+  init(info: PS2SynapticsTouchpadInfo, fourByteClient: Bool = false) {
     self.info = info
+    self.fourByteClient = fourByteClient
     packet.reserveCapacity(6)
+    stickBytes.reserveCapacity(4)
+  }
+
+  /// The oldest unwrapped pass-through byte not yet drained, or nil. The
+  /// driver feeds these to the stick's mouse decoder; they are never touch
+  /// data of the pad's own.
+  mutating func drainStick() -> UInt8? {
+    guard !stickBytes.isEmpty else { return nil }
+    return stickBytes.removeFirst()
   }
 
   mutating func resynchronize() {
     packet.removeAll(keepingCapacity: true)
+    stickBytes.removeAll(keepingCapacity: true)
   }
 
   /// A report with every contact and button up, used when the device may
@@ -399,9 +418,16 @@ struct PS2SynapticsDecoder {
       }
     }
     // A pass-through pointing stick's packet is wrapped in the absolute
-    // stream. Until that stick is published as its own device its bytes are
-    // still not touchpad contacts and must not be decoded as any.
-    if info.hasPassThrough, whole[0] & 0xfc == 0x84, whole[3] & 0xcc == 0xc4 { return nil }
+    // stream: one whole guest packet of three or four bytes, the first at
+    // position 1, the second and third at positions 4 and 5, and the fourth
+    // of a four-byte client at position 2. Those bytes are the stick's own
+    // mouse stream, never touchpad contacts; the driver drains them for the
+    // stick's decoder.
+    if info.hasPassThrough, whole[0] & 0xfc == 0x84, whole[3] & 0xcc == 0xc4 {
+      stickBytes.append(contentsOf: [whole[1], whole[4], whole[5]])
+      if fourByteClient { stickBytes.append(whole[2]) }
+      return nil
+    }
     guard var state = parse(whole) else { return nil }
 
     // Firmware 8.1 and 8.2 change their extended buttons only while the

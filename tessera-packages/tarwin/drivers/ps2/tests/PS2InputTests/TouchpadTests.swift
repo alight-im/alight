@@ -4,10 +4,69 @@ import XCTest
 
 @testable import PS2Input
 
+/// A standard PS/2 mouse behind the touchpad's pass-through port: a state
+/// machine for the bytes tunnelled to it, answering as a directly attached
+/// mouse would. `capable` says the stick unlocks the wheel and five-button
+/// forms for the rate sequences; a plain stick never does.
+final class StickMouse {
+  var scanning = false
+  private(set) var identity: UInt8 = 0
+  let capable: Bool
+  private var rates: [UInt8] = []
+  private var expectArgument: UInt8?
+
+  init(capable: Bool) { self.capable = capable }
+
+  /// The packet form the probe leaves the stick in: four bytes once a
+  /// wheel form answered, three otherwise.
+  var packetBytes: Int { identity == 0 ? 3 : 4 }
+
+  /// One byte tunnelled to the stick; what it answers, in order.
+  func write(_ byte: UInt8) -> [UInt8] {
+    if let command = expectArgument {
+      expectArgument = nil
+      if command == 0xf3 {
+        rates.append(byte)
+        if rates.count > 3 { rates.removeFirst() }
+        if capable, rates == [200, 100, 80] { identity = 3 }
+        if capable, rates == [200, 200, 80], identity == 3 { identity = 4 }
+      }
+      return [0xfa]
+    }
+    switch byte {
+    case 0xff:
+      rates = []
+      identity = 0
+      scanning = false
+      return [0xfa, 0xaa, 0x00]
+    case 0xf2: return [0xfa, identity]
+    case 0xf3, 0xe8:
+      expectArgument = byte
+      return [0xfa]
+    case 0xf4:
+      scanning = true
+      return [0xfa]
+    case 0xf5:
+      scanning = false
+      return [0xfa]
+    case 0xf6:
+      rates = []
+      identity = 0
+      scanning = false
+      return [0xfa]
+    default: return [0xfa]
+    }
+  }
+}
+
 /// A scripted 8042 with a Synaptics touchpad on its auxiliary port. It
 /// answers the controller and the touchpad's sliced queries at byte level,
 /// so the controller test below proves the probe, query order and mode
-/// command rather than reimplementing them in the expectation.
+/// command rather than reimplementing them in the expectation. With
+/// `stick` set the pad has the pass-through capability and the stick
+/// behind it: the sliced byte of a client-command rate is tunnelled to the
+/// stick, whose answers arrive bare while the pad is in its relative mode
+/// and wrapped in pass-through packets once absolute.
 private final class SynapticsChip: PS2PortBackend, PS2Delay, @unchecked Sendable {
   struct Queued {
     let byte: UInt8
@@ -17,6 +76,11 @@ private final class SynapticsChip: PS2PortBackend, PS2Delay, @unchecked Sendable
   var configuration: UInt8 = 0x45
   var queue: [Queued] = []
   var accesses = 0
+  /// The pad's pass-through capability; `stick` is what is plugged into it,
+  /// which can be nothing.
+  var passThrough = false
+  var stick: StickMouse?
+  private var stickPending: [UInt8] = []
   private var pendingController: UInt8?
   private var routeAuxiliary = false
   private var expectArgument: UInt8?
@@ -28,16 +92,20 @@ private final class SynapticsChip: PS2PortBackend, PS2Delay, @unchecked Sendable
   private(set) var mode: UInt8?
   private(set) var scanning = false
 
-  private let queryAnswers: [UInt8: [UInt8]] = [
-    0: [5, 0x47, 7],  // version 7.5, a Synaptics
-    1: [0, 0, 0],
-    2: [0xc0, 0x00, 0x03],  // extended, four queries, multifinger and palm
-    3: [0, 0, 0x80],  // new absolute packets
-    8: [12, 0x80, 12],
-    9: [0, 0, 0],
-    0x0a: [0, 0, 1],
-    0x0c: [0, 0, 0],
-  ]
+  private var queryAnswers: [UInt8: [UInt8]] {
+    var answers: [UInt8: [UInt8]] = [
+      0: [5, 0x47, 7],  // version 7.5, a Synaptics
+      1: [0, 0, 0],
+      2: [0xc0, 0x00, 0x03],  // extended, four queries, multifinger and palm
+      3: [0, 0, 0x80],  // new absolute packets
+      8: [12, 0x80, 12],
+      9: [0, 0, 0],
+      0x0a: [0, 0, 1],
+      0x0c: [0, 0, 0],
+    ]
+    if passThrough { answers[2] = [0xc0, 0x00, 0x83] }  // pass-through bit
+    return answers
+  }
 
   func wait(microseconds: UInt64) { accesses += 1 }
 
@@ -134,7 +202,59 @@ private final class SynapticsChip: PS2PortBackend, PS2Delay, @unchecked Sendable
       }
     case 0xf3:
       if value == 0x14 { mode = lastSliced }
+      // The client-command rate tunnels the sliced byte to the stick.
+      if value == 0x28, let stick {
+        for byte in stick.write(lastSliced) { emitStick(byte) }
+      }
     default: break
+    }
+  }
+
+  /// One byte the stick sends. While the pad is in its relative mode the
+  /// byte is bare in the stream; the absolute mode wraps every whole guest
+  /// packet in one pass-through packet.
+  private func emitStick(_ byte: UInt8) {
+    guard let stick, mode != nil, mode! & 0x80 != 0 else {
+      answer([byte])
+      return
+    }
+    stickPending.append(byte)
+    guard stickPending.count == stick.packetBytes else { return }
+    wrapStickPacket(stickPending)
+    stickPending = []
+  }
+
+  /// One whole guest packet wrapped in the absolute stream: the first byte
+  /// at position 1, the second and third at positions 4 and 5, the fourth
+  /// of a four-byte client at position 2.
+  private func wrapStickPacket(_ guest: [UInt8]) {
+    var wrapped: [UInt8] = [0x84, guest[0], 0, 0xc4, guest[1], guest[2]]
+    if guest.count > 3 { wrapped[2] = guest[3] }
+    answer(wrapped)
+  }
+
+  /// Injects one stick movement, as the hardware would send it: bare in
+  /// the pad's relative mode, wrapped once absolute.
+  func moveStick(dx: Int, dy: Int, buttons: UInt8 = 0, wheel: Int = 0) {
+    guard let stick else { return }
+    var first: UInt8 = 0x08 | (buttons & 7)
+    var x = dx, y = dy
+    if x < 0 { first |= 0x10; x += 256 }
+    if y < 0 { first |= 0x20; y += 256 }
+    if x > 255 { first |= 0x40; x = 0 }
+    if y > 255 { first |= 0x80; y = 0 }
+    var guest: [UInt8] = [first, UInt8(truncatingIfNeeded: x), UInt8(truncatingIfNeeded: y)]
+    if stick.packetBytes == 4 {
+      var fourth = UInt8(bitPattern: Int8(truncatingIfNeeded: wheel))
+      if stick.identity == 4 {
+        fourth = UInt8(truncatingIfNeeded: wheel & 0x0f)
+      }
+      guest.append(fourth)
+    }
+    if mode != nil, mode! & 0x80 != 0 {
+      wrapStickPacket(guest)
+    } else {
+      answer(guest)
     }
   }
 }
@@ -301,5 +421,261 @@ final class TouchpadTests: XCTestCase {
     XCTAssertEqual(lifted[8], 0)
     XCTAssertEqual(lifted[9], 0)
     XCTAssertNil(decoder.releaseAll())
+  }
+
+  // MARK: The pass-through pointing stick
+
+  /// Pass-through capability bit set in the info the decoder tests use.
+  private func passThroughInfo() -> PS2SynapticsTouchpadInfo {
+    PS2SynapticsTouchpadInfo(
+      identity: 5 << 16 | 0x4700 | 7,
+      model: 0x80,
+      firmware: 1,
+      board: 0,
+      capabilities: 1 << 23 | 4 << 20 | 1 << 7 | 1 << 1 | 1,
+      extendedCapabilities: 0,
+      capabilities0c: 0,
+      capabilities10: 0,
+      xResolution: 12,
+      yResolution: 12,
+      xMinimum: 0,
+      xMaximum: 0,
+      yMinimum: 0,
+      yMaximum: 0)
+  }
+
+  /// One pass-through packet wrapping the given guest bytes, padded to the
+  /// three positions a three-byte client uses.
+  private func passThroughPacket(_ guest: [UInt8]) -> [UInt8] {
+    var wrapped: [UInt8] = [0x84, guest[0], 0, 0xc4, guest[1], guest[2]]
+    if guest.count > 3 { wrapped[2] = guest[3] }
+    return wrapped
+  }
+
+  func testTheControllerProbesTheStickAndNamesItsFormInTheClientBit() throws {
+    let chip = SynapticsChip()
+    chip.passThrough = true
+    chip.stick = StickMouse(capable: true)
+    let controller = try I8042Controller(ports: chip, delay: chip)
+    guard case .synapticsTouchpad = controller.devices[.second] else {
+      return XCTFail("no Synaptics touchpad: \(controller.devices)")
+    }
+    // A capable stick answers the wheel sequence and then the five-button
+    // one: its form is four bytes, which the pad's mode must say.
+    XCTAssertEqual(
+      controller.sticks[.second],
+      PS2PassThroughStick(wheel: true, extraButtons: true, identity: 4))
+    XCTAssertEqual(chip.mode, 0xc5 | 0x02)
+    XCTAssertTrue(chip.stick?.scanning == true)
+  }
+
+  func testAPlainStickKeepsTheModeByteOfAThreeByteClient() throws {
+    let chip = SynapticsChip()
+    chip.passThrough = true
+    chip.stick = StickMouse(capable: false)
+    let controller = try I8042Controller(ports: chip, delay: chip)
+    XCTAssertEqual(
+      controller.sticks[.second],
+      PS2PassThroughStick(wheel: false, extraButtons: false, identity: 0))
+    XCTAssertEqual(chip.mode, 0xc5)
+  }
+
+  func testThePadComesUpAloneWhenNothingAnswersOnThePassThroughPort() throws {
+    let chip = SynapticsChip()
+    chip.passThrough = true
+    let controller = try I8042Controller(ports: chip, delay: chip)
+    guard case .synapticsTouchpad = controller.devices[.second] else {
+      return XCTFail("no Synaptics touchpad: \(controller.devices)")
+    }
+    XCTAssertNil(controller.sticks[.second])
+    XCTAssertEqual(chip.mode, 0xc5)
+    XCTAssertTrue(chip.scanning)
+  }
+
+  func testAPadWithoutTheCapabilityIsNotProbedForAStick() throws {
+    let chip = SynapticsChip()
+    let accesses = chip.accesses
+    let controller = try I8042Controller(ports: chip, delay: chip)
+    XCTAssertNil(controller.sticks[.second])
+    // No client-command rate ever went to the pad: its mode commit is the
+    // one plain form the stickless path has always used.
+    XCTAssertEqual(chip.mode, 0xc5)
+    XCTAssertGreaterThan(chip.accesses, accesses)
+  }
+
+  func testPassThroughPacketsAreUnwrappedInGuestOrder() throws {
+    var decoder = PS2SynapticsDecoder(info: passThroughInfo())
+    // A three-byte guest packet: positions 1, 4 and 5 in guest order.
+    XCTAssertNil(feed(&decoder, passThroughPacket([0x0b, 0x05, 0xfa])))
+    var bytes: [UInt8] = []
+    while let byte = decoder.drainStick() { bytes.append(byte) }
+    XCTAssertEqual(bytes, [0x0b, 0x05, 0xfa])
+    XCTAssertNil(decoder.drainStick())
+    // The wrapped bytes are never a touch contact of the pad's own.
+  }
+
+  func testAFourByteClientUnwrapsItsFourthByteFromPositionTwo() throws {
+    var decoder = PS2SynapticsDecoder(info: passThroughInfo(), fourByteClient: true)
+    XCTAssertNil(feed(&decoder, passThroughPacket([0x09, 0x02, 0x03, 0x71])))
+    var bytes: [UInt8] = []
+    while let byte = decoder.drainStick() { bytes.append(byte) }
+    XCTAssertEqual(bytes, [0x09, 0x02, 0x03, 0x71])
+  }
+
+  func testASticklessPadNeverUnwrapsPassThroughBytes() throws {
+    // Without the capability the same bytes are the pad's own noise rather
+    // than a stick: nothing is ever unwrapped for a stick that cannot exist.
+    var decoder = PS2SynapticsDecoder(info: info())
+    _ = feed(&decoder, passThroughPacket([0x0b, 0x05, 0xfa]))
+    XCTAssertNil(decoder.drainStick())
+  }
+
+  func testStickMovementReachesItsOwnRingAsMouseReports() throws {
+    let chip = SynapticsChip()
+    chip.passThrough = true
+    chip.stick = StickMouse(capable: true)
+    let controller = try I8042Controller(ports: chip, delay: chip)
+    var padListener = Listener()
+    var stickListener = Listener()
+    var driver = try PS2HIDDriver(
+      controller: controller, port: .second, writer: padListener.memory.writer(device: 1))
+    _ = try driver.attachStick(writer: stickListener.memory.writer(device: 2))
+
+    // Movement with the left button down: one wrapped packet in, one mouse
+    // report on the stick's ring and nothing on the touchpad's.
+    chip.moveStick(dx: 5, dy: -3, buttons: 1)
+    let polled = try controller.poll().get()
+    XCTAssertFalse(polled.isEmpty)
+    for (port, byte) in polled {
+      XCTAssertEqual(port, .second)
+      _ = try driver.received(byte, timestampNanoseconds: 1).get()
+    }
+    let shape = try HIDReportDescriptor(bytes: PS2MouseFormat.descriptor)
+    var mouseReports: [[UInt32: Int64]] = []
+    for event in stickListener.events() {
+      let parsed = try HIDReport(event.report, kind: .input, descriptor: shape)
+      var values: [UInt32: Int64] = [:]
+      parsed.forEachControl(in: shape) { usage, value, _ in values[usage.rawValue] = Int64(value) }
+      mouseReports.append(values)
+    }
+    XCTAssertEqual(mouseReports.count, 1)
+    XCTAssertEqual(mouseReports.first?[HIDUsage(page: 1, id: 0x30).rawValue], 5)
+    XCTAssertEqual(mouseReports.first?[HIDUsage(page: 1, id: 0x31).rawValue], 3)
+    XCTAssertEqual(mouseReports.first?[HIDUsage(page: 9, id: 1).rawValue], 1)
+    XCTAssertTrue(padListener.events().isEmpty)
+  }
+
+  func testAWheeledStickCarriesItsWheelByteThroughTheWrap() throws {
+    let chip = SynapticsChip()
+    chip.passThrough = true
+    chip.stick = StickMouse(capable: true)
+    let controller = try I8042Controller(ports: chip, delay: chip)
+    var stickListener = Listener()
+    var driver = try PS2HIDDriver(
+      controller: controller, port: .second, writer: RingMemory().writer(device: 1))
+    _ = try driver.attachStick(writer: stickListener.memory.writer(device: 2))
+    chip.moveStick(dx: 0, dy: 0, buttons: 1, wheel: -1)
+    for (port, byte) in try controller.poll().get() where port == .second {
+      _ = try driver.received(byte, timestampNanoseconds: 1).get()
+    }
+    let shape = try HIDReportDescriptor(bytes: PS2MouseFormat.descriptor)
+    var wheels: [Int64] = []
+    for event in stickListener.events() {
+      let parsed = try HIDReport(event.report, kind: .input, descriptor: shape)
+      parsed.forEachControl(in: shape) { usage, value, _ in
+        if usage == HIDUsage(page: 1, id: 0x38) { wheels.append(Int64(value)) }
+      }
+    }
+    XCTAssertEqual(wheels, [1])
+  }
+
+  func testResumeDropsAHalfReadPassThroughPacket() throws {
+    let chip = SynapticsChip()
+    chip.passThrough = true
+    chip.stick = StickMouse(capable: false)
+    let controller = try I8042Controller(ports: chip, delay: chip)
+    var stickListener = Listener()
+    var driver = try PS2HIDDriver(
+      controller: controller, port: .second, writer: RingMemory().writer(device: 1))
+    _ = try driver.attachStick(writer: stickListener.memory.writer(device: 2))
+    // Three bytes of one wrapping packet, then sleep: the partial packet
+    // must not join the movement the stick sends after it.
+    chip.moveStick(dx: 9, dy: 9)
+    let first = try controller.poll().get()
+    XCTAssertEqual(first.count, 6)
+    for (port, byte) in first.prefix(3) where port == .second {
+      _ = try driver.received(byte, timestampNanoseconds: 1).get()
+    }
+    _ = driver.resumed(timestampNanoseconds: 1)
+    // The sleep switched the port off: the rest of the partial packet
+    // never arrives.
+    chip.queue = []
+    chip.moveStick(dx: 2, dy: 0)
+    for (port, byte) in try controller.poll().get() where port == .second {
+      _ = try driver.received(byte, timestampNanoseconds: 1).get()
+    }
+    let shape = try HIDReportDescriptor(bytes: PS2MouseFormat.descriptor)
+    var positions: [Int64] = []
+    for event in stickListener.events() {
+      let parsed = try HIDReport(event.report, kind: .input, descriptor: shape)
+      parsed.forEachControl(in: shape) { usage, value, _ in
+        if usage == HIDUsage(page: 1, id: 0x30) { positions.append(Int64(value)) }
+      }
+    }
+    // The only movement ever reported is the whole post-sleep packet's two.
+    XCTAssertEqual(positions, [2])
+  }
+  /// The whole controller driver, as DeviceKit runs it: the stick behind a
+  /// pass-through touchpad is published as a second Input device whose ring
+  /// carries its movement while the pad's ring stays clean of it.
+  func testTheDriverPublishesTheStickAsAnInputDeviceOfItsOwn() async throws {
+    let chip = SynapticsChip()
+    chip.passThrough = true
+    chip.stick = StickMouse(capable: true)
+    let environment = DriverTests.Environment(backend: chip, waiter: chip)
+    let manager = DriverTests.Manager()
+    let driver = PS2ControllerDriver(environment: environment, port: 70, firstKey: 71, secondKey: 72)
+    try await driver.start(context: DriverContext(backend: manager), restart: nil).get()
+
+    // The pad and the stick are both Input children of the controller, on
+    // distinct addresses of the same port, each with a ring of its own.
+    let padNode = try XCTUnwrap(manager.child("touchpad"))
+    let stickNode = try XCTUnwrap(manager.child("mouse"))
+    XCTAssertEqual(manager.families[padNode], "Input")
+    XCTAssertEqual(manager.families[stickNode], "Input")
+    XCTAssertEqual(manager.children[padNode]?.busLocalAddress, [1])
+    XCTAssertEqual(manager.children[stickNode]?.busLocalAddress, [1, 1])
+    XCTAssertEqual(environment.streams[.second]?.count, 2)
+    _ = try manager.endpoint("mouse")
+
+    chip.moveStick(dx: 5, dy: -3, buttons: 1)
+    var quiet = 0
+    while quiet < 3 {
+      let status = try chip.load8(port: 0x64).get()
+      guard status & 1 != 0 else {
+        quiet += 1
+        continue
+      }
+      driver.interruptDelivered(port: status & 0x20 != 0 ? .second : .first)
+      quiet = 0
+    }
+
+    let padEvents = environment.streams[.second]![0].events()
+    let stickEvents = environment.streams[.second]![1].events()
+    XCTAssertTrue(padEvents.isEmpty)
+    XCTAssertFalse(stickEvents.isEmpty)
+    let shape = try HIDReportDescriptor(bytes: PS2MouseFormat.descriptor)
+    var positions: [Int64] = []
+    var downs: [Int64] = []
+    for event in stickEvents {
+      let parsed = try HIDReport(event.report, kind: .input, descriptor: shape)
+      parsed.forEachControl(in: shape) { usage, value, _ in
+        if usage == HIDUsage(page: 1, id: 0x30) { positions.append(Int64(value)) }
+        if usage == HIDUsage(page: 9, id: 1) { downs.append(Int64(value)) }
+      }
+    }
+    XCTAssertEqual(positions.first, 5)
+    XCTAssertEqual(downs.first, 1)
+    XCTAssertGreaterThan(environment.signals[.second] ?? 0, 0)
   }
 }

@@ -46,6 +46,9 @@ final class PS2Core: Sendable {
   struct Device: ~Copyable {
     var driver: PS2HIDDriver
     let node: NodeHandle
+    /// The node of the pass-through stick behind the port's touchpad, where
+    /// one is published.
+    var stickNode: NodeHandle? = nil
     let epoch: UInt64
   }
 
@@ -132,7 +135,38 @@ final class PS2Core: Sendable {
         context.unpublish(child: node)
         throw error
       }
-      state.put(port, Device(driver: driver, node: node, epoch: state.epochs))
+      var device = Device(driver: driver, node: node, epoch: state.epochs)
+      // A pass-through stick is a pointing device of its own behind the
+      // pad's port: its own node and ring. One that cannot be presented is
+      // logged and left out; it does not take the pad down.
+      if state.controller.sticks[port] != nil, case .synapticsTouchpad = kind {
+        do throws(DriverError) {
+          let publication = try device.driver.attachStick(
+            writer: environment.inputStream(port: port))
+          var stickProperties = [String: PropertyValue]()
+          for (key, value) in publication.properties { stickProperties[key] = value }
+          let stickNode = try context.publish(
+            child: NodeDescriptionInput(
+              name: "mouse", busLocalAddress: [port.rawValue, 1],
+              properties: stickProperties)
+          ).get()
+          let stickEndpoint = PS2InputEndpoint(
+            core: self, port: port, epoch: state.epochs, stick: true,
+            reportDescriptor: publication.descriptorBytes)
+          if case .failure(let error) = context.register(
+            node: stickNode, implementation: stickEndpoint, as: InputFamily.self)
+          {
+            context.unpublish(child: stickNode)
+            throw error
+          }
+          device.stickNode = stickNode
+        } catch {
+          log.write(
+            level: .error, category: "lifecycle",
+            message: "stick on port \(port.rawValue) not presented: \(error)")
+        }
+      }
+      state.put(port, consume device)
     } catch {
       log.write(
         level: .error, category: "lifecycle",
@@ -143,6 +177,7 @@ final class PS2Core: Sendable {
   func detach(_ port: PS2Port, _ state: inout State) {
     guard let device = state.take(port) else { return }
     context.unpublish(child: device.node)
+    if let stickNode = device.stickNode { context.unpublish(child: stickNode) }
   }
 
   /// Moves every waiting byte to its device. Returns the ports whose ring
@@ -300,9 +335,11 @@ final class PS2Core: Sendable {
   }
 
   /// A report to or from the device an endpoint was made for: `bytes` is
-  /// sent when given, otherwise report `reportID` is read.
+  /// sent when given, otherwise report `reportID` is read. `stick` answers
+  /// the pass-through stick behind the port rather than its device.
   func report(
-    _ port: PS2Port, epoch: UInt64, kind: HIDReportKind, reportID: UInt8, sending bytes: [UInt8]?
+    _ port: PS2Port, epoch: UInt64, kind: HIDReportKind, reportID: UInt8, sending bytes: [UInt8]?,
+    stick: Bool = false
   ) -> Result<[UInt8], DriverError> {
     state.withLock { state in
       switch state.phase {
@@ -315,6 +352,13 @@ final class PS2Core: Sendable {
       let result: Result<[UInt8], DriverError>
       if device.epoch != epoch {
         result = .failure(.deviceRemoved)
+      } else if stick {
+        if let bytes {
+          result = device.driver.sendStick(bytes, kind: kind)?.map { [] }
+            ?? .failure(.deviceRemoved)
+        } else {
+          result = device.driver.readStick(kind, reportID: reportID) ?? .failure(.deviceRemoved)
+        }
       } else if let bytes {
         result = device.driver.device.send(bytes, kind: kind).map { [] }
       } else {
@@ -333,20 +377,27 @@ public final class PS2InputEndpoint: InputDeviceEndpoint {
   private let core: PS2Core
   private let epoch: UInt64
   public let port: PS2Port
+  /// Whether the endpoint answers the pass-through stick behind the port's
+  /// device rather than the device itself.
+  public let stick: Bool
   public let reportDescriptor: [UInt8]
 
-  init(core: PS2Core, port: PS2Port, epoch: UInt64, reportDescriptor: [UInt8]) {
+  init(
+    core: PS2Core, port: PS2Port, epoch: UInt64, stick: Bool = false, reportDescriptor: [UInt8]
+  ) {
     self.core = core
     self.port = port
     self.epoch = epoch
+    self.stick = stick
     self.reportDescriptor = reportDescriptor
   }
 
   public func send(_ bytes: [UInt8], kind: HIDReportKind) -> Result<Void, DriverError> {
-    core.report(port, epoch: epoch, kind: kind, reportID: 0, sending: bytes).map { _ in }
+    core.report(port, epoch: epoch, kind: kind, reportID: 0, sending: bytes, stick: stick)
+      .map { _ in }
   }
   public func read(_ kind: HIDReportKind, reportID: UInt8) -> Result<[UInt8], DriverError> {
-    core.report(port, epoch: epoch, kind: kind, reportID: reportID, sending: nil)
+    core.report(port, epoch: epoch, kind: kind, reportID: reportID, sending: nil, stick: stick)
   }
 }
 

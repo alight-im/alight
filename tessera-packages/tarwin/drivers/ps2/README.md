@@ -32,7 +32,21 @@ hardware that is not HID is translated to HID).
   the sensor's Y axis inverted, the touch hysteresis the firmware expects,
   the clickpad and wired buttons, and the contact count. Advanced-gesture
   firmware's half-resolution packets supply the second contact; image
-  sensors use their firmware finger count. Elantech touchpads are
+  sensors use their firmware finger count. A pointing stick behind the
+  pad's pass-through port is probed before the pad leaves its relative
+  mode, while the stick's answers still arrive bare: the probe is the
+  directly attached mouse's own tunnelled through the pad — a reset,
+  the wheel and five-button sample-rate sequences and the identity byte
+  that says which packet form the stick took. Nothing answering is no
+  stick: the capability is the pad's, and nothing need be plugged into
+  it. The pad's mode byte names a four-byte client when the stick speaks
+  one, and once absolute mode wraps everything the stick sends, one
+  pass-through packet carries one whole guest packet — its first byte at
+  position 1, second and third at positions 4 and 5, the fourth of a
+  four-byte client at position 2. Those bytes are the stick's own mouse
+  stream, never touchpad contacts: they feed a plain mouse decoder whose
+  reports reach the input service on the stick's own ring, and the stick
+  is published as a second input device behind the port. Elantech touchpads are
   detected by their magic knock and firmware signature. Hardware version
   1 uses its fixed application-note range, registers 16 and 17 and its
   parity-checked four-byte packets; version 2 uses its firmware range
@@ -138,10 +152,13 @@ hardware that is not HID is translated to HID).
 Every wait on the hardware is bounded and no byte it sends can trap the
 driver.
 
-Not implemented: ALPS protocol versions 9 and later, and the Synaptics,
-Cypress, Elantech or ALPS pass-through pointing stick as a second device
-(its movement is unserved; its buttons reach the pad as the combined
-state the hardware means them to be).
+Not implemented: ALPS protocol versions 9 and later, and the Cypress,
+Elantech or ALPS pass-through pointing stick as a second device. On a
+DualPoint the stick's movement is unserved while its buttons reach the
+pad as the combined state the hardware means them to be; the Synaptics
+pass-through stick is served as its own device, but a stick that appears
+or vanishes while its touchpad keeps its identity is not noticed until
+the pad is next brought up.
 
 ## Tests
 

@@ -5,8 +5,10 @@ import PackageDescription
 // sequence-lock reads, race-exact thread parking, two-phase wait-queue edge
 // handling, mutex/condition-variable composition, fixed-storage counting
 // semaphores, reusable fixed-party barriers, dynamically registered phase
-// barriers with atomic caller-sized registration and retirement batches and
-// scoped exact temporary batch membership, countdown latches including scoped
+// barriers with atomic caller-sized registration and retirement batches,
+// scoped exact temporary batch membership and scoped worker-side single or
+// serialized-batch retirement sections whose terminating deregistration edge
+// still publishes across normal or throwing return, countdown latches including scoped
 // exact single-event and serialized-batch completion publication across
 // normal or throwing return, dynamically counted work groups, resettable
 // events, permanent completions with exactly-once publication evidence and

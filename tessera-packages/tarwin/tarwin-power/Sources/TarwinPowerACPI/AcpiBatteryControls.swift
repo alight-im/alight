@@ -103,24 +103,6 @@ private let acpiBatteryOscUUID: [UInt8] = [
   0xb7, 0x93, 0x53, 0xf8, 0x33, 0xa1, 0xd3, 0x5b,
 ]
 
-private func acpiBatteryOscDwordBytes(_ first: UInt32, _ second: UInt32) -> [UInt8] {
-  var bytes: [UInt8] = []
-  bytes.reserveCapacity(8)
-  for value in [first, second] {
-    for shift in [UInt32(0), 8, 16, 24] {
-      bytes.append(UInt8(truncatingIfNeeded: value >> shift))
-    }
-  }
-  return bytes
-}
-
-private func acpiBatteryOscDword(_ bytes: [UInt8], at offset: Int) -> UInt32 {
-  UInt32(bytes[offset])
-    | UInt32(bytes[offset + 1]) << 8
-    | UInt32(bytes[offset + 2]) << 16
-    | UInt32(bytes[offset + 3]) << 24
-}
-
 /// Invoke revision-one `_OSC` for one control-method battery.
 ///
 /// The invocation always sends the battery UUID, revision one, count two and
@@ -136,7 +118,7 @@ public func acpiBatteryOscCapabilities<Host: AcpiHost>(
   query: Bool, support: AcpiBatteryOscSupport
 ) -> Result<AcpiBatteryOscResult, AcpiBatteryFailure> {
   let capabilityBits = support.capabilityBits
-  let capabilities = acpiBatteryOscDwordBytes(query ? 1 : 0, capabilityBits)
+  let capabilities = acpiOscDwordBytes(query ? 1 : 0, capabilityBits)
   switch acpiBatteryControlValue(
     &acpi, battery: node, name: acpiName("_OSC"),
     arguments: [
@@ -149,12 +131,12 @@ public func acpiBatteryOscCapabilities<Host: AcpiHost>(
     guard case .buffer(let buffer) = value, buffer.bytes.count == 8 else {
       return .failure(.malformedBattery)
     }
-    let status = acpiBatteryOscDword(buffer.bytes, at: 0)
+    let status = acpiOscDword(buffer.bytes, at: 0)
     guard status & ~UInt32(0x1e) == 0 else { return .failure(.malformedBattery) }
     return .success(
       AcpiBatteryOscResult(
         statusBits: status,
-        returnedCapabilityBits: acpiBatteryOscDword(buffer.bytes, at: 4)))
+        returnedCapabilityBits: acpiOscDword(buffer.bytes, at: 4)))
   }
 }
 

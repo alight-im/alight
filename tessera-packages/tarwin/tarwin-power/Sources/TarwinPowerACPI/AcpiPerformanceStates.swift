@@ -129,6 +129,20 @@ public struct AcpiCollaborativeControl: Equatable, Sendable {
   public let lowestFrequencyMHz: AcpiPerformanceValue
   public let nominalFrequencyMHz: AcpiPerformanceValue
 
+  /// Whether ACPI permits Desired Performance to be absent for immutable
+  /// autonomous operation under the machine's platform `_OSC` grant.
+  ///
+  /// Integer-one Autonomous Selection Enable is the `_CPC` half of that
+  /// contract; CPPC2 acknowledgement in the platform-wide `_OSC` grant is the
+  /// other half. Both must hold. A control whose Desired Performance entry is
+  /// present does not need this permission, while one whose entry is absent is
+  /// unusable without it.
+  public func desiredPerformanceMayBeAbsent(
+    collaborativePerformance2Acknowledged: Bool
+  ) -> Bool {
+    collaborativePerformance2Acknowledged && autonomousSelectionEnable == .value(1)
+  }
+
   /// The scheduler's capacity evidence for this CPU (§12.7) when firmware
   /// stated the highest and nominal performance as numbers. When they are
   /// registers the port reads them and makes the evidence from the values.
@@ -674,8 +688,9 @@ private func collaborativeControl<Host: AcpiHost>(
   }
   // Desired Performance can be absent only in the autonomous-selection form
   // ACPI defines. Whether the machine also negotiated CPPC2 through `_OSC` is
-  // composition evidence, but without even the integer-one autonomous marker
-  // there is no possible valid absent-desired package.
+  // composition evidence joined by `desiredPerformanceMayBeAbsent`, but
+  // without even the integer-one autonomous marker there is no possible valid
+  // absent-desired package.
   guard desired != .absent || autonomousSelection == .value(1) else { return nil }
   // Lowest ≤ lowest nonlinear ≤ nominal ≤ highest, wherever two neighbours
   // are both stated as numbers.

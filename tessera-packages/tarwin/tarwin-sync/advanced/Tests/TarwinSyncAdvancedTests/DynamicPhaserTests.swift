@@ -1655,6 +1655,476 @@ final class DynamicPhaserTests: XCTestCase {
     XCTAssertEqual(fixture.phaser.snapshot().queued, 0)
   }
 
+  /// A scoped deregistration runs its body once outside every gate and then
+  /// performs exactly one retirement edge. The result pairs the body value
+  /// with the exact non-completing retirement evidence, and the retired
+  /// capability is dead afterwards.
+  func testScopedDeregistrationRetiresPartyAndPairsResult() throws {
+    let fixture = try XCTUnwrap(PhaserFixture(partyCapacity: 3, waiterCapacity: 2))
+    guard let first = fixture.registerParty(), fixture.registerParty() != nil else {
+      return XCTFail("registrations were not admitted")
+    }
+    var machine = PhaserMachine()
+    var bodyRuns = 0
+
+    let result: BlockingScopedPhaserDeregistrationResult<Int> =
+      fixture.phaser.withDeregistrationBlocking(first, machine: &machine) {
+        bodyRuns += 1
+        XCTAssertEqual(fixture.phaser.snapshot().registered, 2)
+        return 31
+      }
+    guard case .deregistered(let value) = consume result else {
+      return XCTFail("scoped deregistration did not retire without completion")
+    }
+    XCTAssertEqual(value, 31)
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertTrue(machine.events.isEmpty)
+    XCTAssertEqual(
+      fixture.phaser.snapshot(),
+      KernelPhaserSnapshot(generation: 0, registered: 1, arrived: 0, queued: 0, capacity: 3))
+    XCTAssertEqual(fixture.phaser.deregister(first), .invalid)
+  }
+
+  /// Retiring the generation's missing party inside the scope completes the
+  /// generation at the deferred edge: the frozen FIFO release batch is
+  /// forwarded to the machine before the scoped result returns, and the
+  /// result carries the exact generation and release count.
+  func testScopedDeregistrationCompletionForwardsExactReleases() throws {
+    let fixture = try XCTUnwrap(PhaserFixture(partyCapacity: 2, waiterCapacity: 1))
+    guard let waiting = fixture.registerParty(), let missing = fixture.registerParty() else {
+      return XCTFail("registrations were not admitted")
+    }
+    guard case .queued = fixture.phaser.arrive(waiting, thread: 1, context: 101) else {
+      return XCTFail("initial arrival did not queue")
+    }
+    var machine = PhaserMachine()
+
+    let result: BlockingScopedPhaserDeregistrationResult<Int> =
+      fixture.phaser.withDeregistrationBlocking(missing, machine: &machine) {
+        XCTAssertEqual(fixture.phaser.snapshot().arrived, 1)
+        return 37
+      }
+    guard case .completed(let value, let generation, let releases) = consume result else {
+      return XCTFail("scoped deregistration did not complete the generation")
+    }
+    XCTAssertEqual(value, 37)
+    XCTAssertEqual(generation, 0)
+    XCTAssertEqual(releases, 1)
+    XCTAssertEqual(machine.wakes.map(\.thread), [1])
+    XCTAssertEqual(machine.wakes.map(\.context), [101])
+    XCTAssertEqual(
+      fixture.phaser.snapshot(),
+      KernelPhaserSnapshot(generation: 1, registered: 1, arrived: 0, queued: 0, capacity: 2))
+  }
+
+  /// A throwing body still performs exactly one retirement edge before the
+  /// error escapes: participant failure cannot leave the denominator
+  /// elevated behind work the composition represented as ending.
+  func testScopedDeregistrationThrowingBodyStillRetires() throws {
+    let fixture = try XCTUnwrap(PhaserFixture(partyCapacity: 2, waiterCapacity: 1))
+    guard let waiting = fixture.registerParty(), let failing = fixture.registerParty() else {
+      return XCTFail("registrations were not admitted")
+    }
+    guard case .queued = fixture.phaser.arrive(waiting, thread: 1, context: 101) else {
+      return XCTFail("initial arrival did not queue")
+    }
+    var machine = PhaserMachine()
+    var bodyRuns = 0
+
+    do {
+      let throwing: BlockingScopedPhaserDeregistrationResult<Int> =
+        try fixture.phaser.withDeregistrationBlocking(failing, machine: &machine) {
+          bodyRuns += 1
+          throw ScopedPhaserFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped deregistration body returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedPhaserFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(machine.wakes.map(\.thread), [1])
+    XCTAssertEqual(
+      fixture.phaser.snapshot(),
+      KernelPhaserSnapshot(generation: 1, registered: 1, arrived: 0, queued: 0, capacity: 2))
+  }
+
+  /// A registration already dead at entry can never be retired: retirement
+  /// is terminal and serials never regress, so the upfront refusal is exact
+  /// and neither the body nor any phaser state changes.
+  func testScopedDeregistrationInvalidRunsNoBodyAndDoesNotMutate() throws {
+    let fixture = try XCTUnwrap(PhaserFixture(partyCapacity: 2, waiterCapacity: 1))
+    guard let first = fixture.registerParty() else {
+      return XCTFail("registration was not admitted")
+    }
+    var machine = PhaserMachine()
+    var bodyRuns = 0
+
+    XCTAssertEqual(fixture.phaser.deregister(first), .completed(generation: 0, releases: 0))
+    let dead: BlockingScopedPhaserDeregistrationResult<Int> =
+      fixture.phaser.withDeregistrationBlocking(first, machine: &machine) {
+        bodyRuns += 1
+        return 2
+      }
+    guard case .invalid = consume dead else {
+      return XCTFail("dead-registration scoped deregistration was not refused upfront")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertTrue(machine.events.isEmpty)
+    XCTAssertEqual(
+      fixture.phaser.snapshot(),
+      KernelPhaserSnapshot(generation: 1, registered: 0, arrived: 0, queued: 0, capacity: 2))
+  }
+
+  /// Entry validation proves the capability live but cannot close the race
+  /// against a concurrent retirement. Retiring the registration inside the
+  /// body makes that race deterministic: the deferred edge answers invalid
+  /// evidence, which the scope carries paired with the body result because
+  /// the work already happened. No second retirement is manufactured.
+  func testScopedDeregistrationRetirementRaceCarriesResult() throws {
+    let fixture = try XCTUnwrap(PhaserFixture(partyCapacity: 3, waiterCapacity: 2))
+    guard let first = fixture.registerParty(), fixture.registerParty() != nil else {
+      return XCTFail("registrations were not admitted")
+    }
+    var machine = PhaserMachine()
+    var bodyRuns = 0
+
+    let result: BlockingScopedPhaserDeregistrationResult<Int> =
+      fixture.phaser.withDeregistrationBlocking(first, machine: &machine) {
+        bodyRuns += 1
+        XCTAssertEqual(fixture.phaser.deregister(first), .deregistered)
+        return 43
+      }
+    guard case .invalidRegistration(let value) = consume result else {
+      return XCTFail("retirement-race scoped deregistration did not carry its result")
+    }
+    XCTAssertEqual(value, 43)
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertTrue(machine.events.isEmpty)
+    XCTAssertEqual(
+      fixture.phaser.snapshot(),
+      KernelPhaserSnapshot(generation: 0, registered: 1, arrived: 0, queued: 0, capacity: 3))
+  }
+
+  /// The interrupt-safe scoped form masks exactly entry validation and the
+  /// deferred retirement edge. The body runs outside every
+  /// architecture-masked interval.
+  func testScopedDeregistrationInterruptFormMasksPrimitiveEdgesOnly() throws {
+    let fixture = try XCTUnwrap(PhaserFixture(partyCapacity: 1, waiterCapacity: 1))
+    guard let first = fixture.registerParty() else {
+      return XCTFail("registration was not admitted")
+    }
+    var machine = PhaserMachine()
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 55
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    let result: BlockingScopedPhaserDeregistrationResult<Int> =
+      fixture.phaser.withDeregistrationBlockingInterrupts(
+        first, machine: &machine, mask: mask, restore: restore
+      ) {
+        events.append("body")
+        XCTAssertEqual(events, ["mask", "restore:55", "body"])
+        return 47
+      }
+    // Retiring the only registered party completes the empty generation.
+    guard case .completed(let value, let generation, let releases) = consume result else {
+      return XCTFail("single-party scoped deregistration did not complete its generation")
+    }
+    XCTAssertEqual(value, 47)
+    XCTAssertEqual(generation, 0)
+    XCTAssertEqual(releases, 0)
+    XCTAssertEqual(events, [
+      "mask", "restore:55",
+      "body",
+      "mask", "restore:55",
+    ])
+    XCTAssertTrue(machine.events.isEmpty)
+    XCTAssertEqual(
+      fixture.phaser.snapshot(),
+      KernelPhaserSnapshot(generation: 1, registered: 0, arrived: 0, queued: 0, capacity: 1))
+  }
+
+  /// A scoped deregistration batch runs the collective body once and then
+  /// retires exactly the input population in one atomic edge. The result
+  /// pairs the body value with the exact consumed count.
+  func testScopedDeregistrationBatchRetiresExactPopulation() throws {
+    let fixture = try XCTUnwrap(PhaserFixture(partyCapacity: 4, waiterCapacity: 3))
+    guard let first = fixture.registerParty(), let second = fixture.registerParty(),
+      fixture.registerParty() != nil
+    else { return XCTFail("registrations were not admitted") }
+    var machine = PhaserMachine()
+    let backing = UnsafeMutableBufferPointer<PhaserRegistration>.allocate(capacity: 2)
+    backing.initialize(repeating: first)
+    defer {
+      backing.deinitialize()
+      backing.deallocate()
+    }
+    backing[0] = first
+    backing[1] = second
+    var bodyRuns = 0
+
+    let result: BlockingScopedPhaserDeregistrationBatchResult<Int> =
+      fixture.phaser.withDeregistrationBatchBlocking(
+        UnsafeBufferPointer(backing), machine: &machine
+      ) {
+        bodyRuns += 1
+        XCTAssertEqual(fixture.phaser.snapshot().registered, 3)
+        return 53
+      }
+    guard case .deregistered(let value, let count) = consume result else {
+      return XCTFail("scoped deregistration batch did not retire its population")
+    }
+    XCTAssertEqual(value, 53)
+    XCTAssertEqual(count, 2)
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertTrue(machine.events.isEmpty)
+    XCTAssertEqual(
+      fixture.phaser.snapshot(),
+      KernelPhaserSnapshot(generation: 0, registered: 1, arrived: 0, queued: 0, capacity: 4))
+    XCTAssertEqual(fixture.phaser.deregister(first), .invalid)
+    XCTAssertEqual(fixture.phaser.deregister(second), .invalid)
+  }
+
+  /// The batch edge is atomic: one stale capability in the input refuses
+  /// the complete retirement without changing any registration, and the
+  /// exact input index is paired with the body result because the
+  /// collective work already happened.
+  func testScopedDeregistrationBatchInvalidInputCarriesResultAndRetiresNothing() throws {
+    let fixture = try XCTUnwrap(PhaserFixture(partyCapacity: 3, waiterCapacity: 2))
+    guard let first = fixture.registerParty(), let second = fixture.registerParty(),
+      let third = fixture.registerParty()
+    else { return XCTFail("registrations were not admitted") }
+    XCTAssertEqual(fixture.phaser.deregister(third), .deregistered)
+    var machine = PhaserMachine()
+    let backing = UnsafeMutableBufferPointer<PhaserRegistration>.allocate(capacity: 2)
+    backing.initialize(repeating: first)
+    defer {
+      backing.deinitialize()
+      backing.deallocate()
+    }
+    backing[0] = first
+    backing[1] = third
+    var bodyRuns = 0
+
+    let result: BlockingScopedPhaserDeregistrationBatchResult<Int> =
+      fixture.phaser.withDeregistrationBatchBlocking(
+        UnsafeBufferPointer(backing), machine: &machine
+      ) {
+        bodyRuns += 1
+        return 59
+      }
+    guard case .invalidRegistration(let value, let index) = consume result else {
+      return XCTFail("stale batch input did not carry its exact refusal evidence")
+    }
+    XCTAssertEqual(value, 59)
+    XCTAssertEqual(index, 1)
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(
+      fixture.phaser.snapshot(),
+      KernelPhaserSnapshot(generation: 0, registered: 2, arrived: 0, queued: 0, capacity: 3))
+    // Non-destructive refusal: the live member of the refused batch is
+    // still an exact live capability afterwards.
+    XCTAssertEqual(fixture.phaser.deregister(first), .deregistered)
+    XCTAssertEqual(fixture.phaser.deregister(second), .completed(generation: 0, releases: 0))
+  }
+
+  /// Empty input storage is upfront refusal: validity of a zero-length
+  /// batch depends on neither the body nor live state, so no body runs and
+  /// nothing changes.
+  func testScopedDeregistrationBatchEmptyInputRunsNoBody() throws {
+    let fixture = try XCTUnwrap(PhaserFixture(partyCapacity: 1, waiterCapacity: 1))
+    guard fixture.registerParty() != nil else {
+      return XCTFail("registration was not admitted")
+    }
+    var machine = PhaserMachine()
+    var bodyRuns = 0
+    let empty = UnsafeBufferPointer<PhaserRegistration>(start: nil, count: 0)
+
+    let result: BlockingScopedPhaserDeregistrationBatchResult<Int> =
+      fixture.phaser.withDeregistrationBatchBlocking(empty, machine: &machine) {
+        bodyRuns += 1
+        return 61
+      }
+    guard case .invalid = consume result else {
+      return XCTFail("empty scoped deregistration batch was not refused upfront")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertTrue(machine.events.isEmpty)
+    XCTAssertEqual(fixture.phaser.snapshot().registered, 1)
+    XCTAssertEqual(fixture.phaser.snapshot().generation, 0)
+  }
+
+  /// A throwing collective body still performs exactly one atomic batch
+  /// retirement before the error escapes. When the batch holds the
+  /// generation's missing parties, the completion's frozen FIFO release
+  /// batch reaches the machine even though no scoped result exists.
+  func testScopedDeregistrationBatchThrowingBodyStillRetiresAtomically() throws {
+    let fixture = try XCTUnwrap(PhaserFixture(partyCapacity: 3, waiterCapacity: 2))
+    guard let waiting = fixture.registerParty(), let first = fixture.registerParty(),
+      let second = fixture.registerParty()
+    else { return XCTFail("registrations were not admitted") }
+    guard case .queued = fixture.phaser.arrive(waiting, thread: 1, context: 101) else {
+      return XCTFail("initial arrival did not queue")
+    }
+    var machine = PhaserMachine()
+    let backing = UnsafeMutableBufferPointer<PhaserRegistration>.allocate(capacity: 2)
+    backing.initialize(repeating: first)
+    defer {
+      backing.deinitialize()
+      backing.deallocate()
+    }
+    backing[0] = first
+    backing[1] = second
+    var bodyRuns = 0
+
+    do {
+      let throwing: BlockingScopedPhaserDeregistrationBatchResult<Int> =
+        try fixture.phaser.withDeregistrationBatchBlocking(
+          UnsafeBufferPointer(backing), machine: &machine
+        ) {
+          bodyRuns += 1
+          throw ScopedPhaserFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped deregistration batch body returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedPhaserFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(machine.wakes.map(\.thread), [1])
+    XCTAssertEqual(machine.wakes.map(\.context), [101])
+    XCTAssertEqual(
+      fixture.phaser.snapshot(),
+      KernelPhaserSnapshot(generation: 1, registered: 1, arrived: 0, queued: 0, capacity: 3))
+    XCTAssertEqual(fixture.phaser.deregister(first), .invalid)
+    XCTAssertEqual(fixture.phaser.deregister(second), .invalid)
+  }
+
+  /// Batch retirement completes the generation once through the single
+  /// post-batch denominator test even when every member had already
+  /// committed its arrival; intermediate denominator reductions inside the
+  /// batch are not separate generation edges.
+  func testScopedDeregistrationBatchArriveAndLeaveCompletesOnce() throws {
+    let fixture = try XCTUnwrap(PhaserFixture(partyCapacity: 4, waiterCapacity: 3))
+    guard let permanent = fixture.registerParty(), let first = fixture.registerParty(),
+      let second = fixture.registerParty(), fixture.registerParty() != nil
+    else { return XCTFail("registrations were not admitted") }
+    guard case .queued = fixture.phaser.arrive(permanent, thread: 1, context: 101),
+      case .queued = fixture.phaser.arrive(first, thread: 2, context: 102),
+      case .queued = fixture.phaser.arrive(second, thread: 3, context: 103)
+    else { return XCTFail("arrivals did not queue") }
+    var machine = PhaserMachine()
+    let backing = UnsafeMutableBufferPointer<PhaserRegistration>.allocate(capacity: 2)
+    backing.initialize(repeating: first)
+    defer {
+      backing.deinitialize()
+      backing.deallocate()
+    }
+    backing[0] = first
+    backing[1] = second
+
+    let result: BlockingScopedPhaserDeregistrationBatchResult<Int> =
+      fixture.phaser.withDeregistrationBatchBlocking(
+        UnsafeBufferPointer(backing), machine: &machine
+      ) {
+        XCTAssertEqual(fixture.phaser.snapshot().arrived, 3)
+        return 67
+      }
+    guard case .completed(let value, let generation, let releases) = consume result else {
+      return XCTFail("arrive-and-leave scoped batch did not complete the generation")
+    }
+    XCTAssertEqual(value, 67)
+    XCTAssertEqual(generation, 0)
+    XCTAssertEqual(releases, 3)
+    XCTAssertEqual(machine.wakes.map(\.thread), [1, 2, 3])
+    XCTAssertEqual(machine.wakes.map(\.context), [101, 102, 103])
+    XCTAssertEqual(
+      fixture.phaser.snapshot(),
+      KernelPhaserSnapshot(generation: 1, registered: 2, arrived: 0, queued: 0, capacity: 4))
+  }
+
+  /// Interrupt-safe scoped batches mask exactly the deferred atomic edge.
+  /// Empty input validation is outside the mask because it touches no
+  /// primitive state; the body remains outside every masked interval.
+  func testScopedDeregistrationBatchInterruptsMaskOnlyPrimitiveEdges() throws {
+    let fixture = try XCTUnwrap(PhaserFixture(partyCapacity: 2, waiterCapacity: 1))
+    guard let first = fixture.registerParty() else {
+      return XCTFail("registration was not admitted")
+    }
+    var machine = PhaserMachine()
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 44
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+    let backing = UnsafeMutableBufferPointer<PhaserRegistration>.allocate(capacity: 1)
+    backing.initialize(repeating: first)
+    defer {
+      backing.deinitialize()
+      backing.deallocate()
+    }
+
+    let result: BlockingScopedPhaserDeregistrationBatchResult<Int> =
+      fixture.phaser.withDeregistrationBatchBlockingInterrupts(
+        UnsafeBufferPointer(backing), machine: &machine, mask: mask, restore: restore
+      ) {
+        events.append("body")
+        XCTAssertEqual(events, ["body"])
+        return 71
+      }
+    guard case .completed(let value, let generation, let releases) = consume result else {
+      return XCTFail("interrupt scoped deregistration batch did not complete")
+    }
+    XCTAssertEqual(value, 71)
+    XCTAssertEqual(generation, 0)
+    XCTAssertEqual(releases, 0)
+    XCTAssertEqual(events, ["body", "mask", "restore:44"])
+    XCTAssertEqual(
+      fixture.phaser.snapshot(),
+      KernelPhaserSnapshot(generation: 1, registered: 0, arrived: 0, queued: 0, capacity: 2))
+  }
+
+  /// Scoped deregistration turnover is one constant-time entry validation
+  /// plus the fixed-table retirement edge. Reregistration inside the body
+  /// keeps the population exact across the measured loop with no scan of
+  /// the registration capacity.
+  func testScopedDeregistrationTurnoverBenchmark() throws {
+    let fixture = try XCTUnwrap(PhaserFixture(partyCapacity: 2, waiterCapacity: 1))
+    var machine = PhaserMachine()
+    var sections = 0
+    var failed = false
+    measure {
+      for _ in 0..<1024 {
+        guard case .registered(let registration) = fixture.phaser.register() else {
+          failed = true
+          continue
+        }
+        let section: BlockingScopedPhaserDeregistrationResult<Void> =
+          fixture.phaser.withDeregistrationBlocking(registration, machine: &machine) {}
+        guard case .completed = consume section else {
+          failed = true
+          continue
+        }
+        sections &+= 1
+      }
+    }
+    XCTAssertFalse(failed)
+    XCTAssertGreaterThan(sections, 0)
+    XCTAssertTrue(machine.events.isEmpty)
+    XCTAssertEqual(fixture.phaser.snapshot().registered, 0)
+    XCTAssertEqual(fixture.phaser.snapshot().arrived, 0)
+    XCTAssertEqual(fixture.phaser.snapshot().queued, 0)
+  }
+
   func testGenerationTurnoverBenchmark() throws {
     let fixture = try XCTUnwrap(PhaserFixture(partyCapacity: 2, waiterCapacity: 1))
     guard let first = fixture.registerParty(), let second = fixture.registerParty() else {

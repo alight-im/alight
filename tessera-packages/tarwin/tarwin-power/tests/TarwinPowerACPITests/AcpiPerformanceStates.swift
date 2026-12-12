@@ -346,8 +346,13 @@ final class AcpiPerformanceStateTests: XCTestCase {
     entries[7] = .nullRegister
     var autonomous = loaded(collaborativeControlBlock(uid: 0, entries: entries))
     let decoded = try performance(&autonomous, uids: [0]).get()
-    XCTAssertEqual(decoded.cpus[0].collaborative?.desiredPerformance, .absent)
-    XCTAssertEqual(decoded.cpus[0].collaborative?.autonomousSelectionEnable, .value(1))
+    let autonomousControl = try XCTUnwrap(decoded.cpus[0].collaborative)
+    XCTAssertEqual(autonomousControl.desiredPerformance, .absent)
+    XCTAssertEqual(autonomousControl.autonomousSelectionEnable, .value(1))
+    XCTAssertTrue(
+      autonomousControl.desiredPerformanceMayBeAbsent(collaborativePerformance2Acknowledged: true))
+    XCTAssertFalse(
+      autonomousControl.desiredPerformanceMayBeAbsent(collaborativePerformance2Acknowledged: false))
 
     entries[17] = .integer(0)
     var manual = loaded(collaborativeControlBlock(uid: 0, entries: entries))
