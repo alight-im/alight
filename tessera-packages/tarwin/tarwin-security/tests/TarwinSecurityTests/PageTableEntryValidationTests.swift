@@ -112,7 +112,10 @@ final class PageTableEntryValidationTests: XCTestCase {
     XCTAssertTrue(allowed(rv(address: page, r: true, x: true), .rv64, space: .kernel, role: .kernelCode))
     XCTAssertTrue(allowed(arm(address: page), .aarch64, space: .kernel, role: .kernelData))
     XCTAssertTrue(allowed(x64(address: page, writable: true), .x64, space: .kernel, role: .kernelData))
-    XCTAssertTrue(allowed(rv(address: page, r: true, w: true), .rv64, space: .kernel, role: .kernelData))
+    XCTAssertTrue(
+      allowed(
+        rv(address: page, r: true, w: true) | (UInt64(1) << 7),
+        .rv64, space: .kernel, role: .kernelData))
     // Removing a translation needs no role at all.
     for architecture in [CpuArchitecture.aarch64, .x64, .rv64] {
       XCTAssertTrue(allowed(0, architecture, space: .user, role: nil))
@@ -1441,7 +1444,7 @@ final class PageTableEntryValidationTests: XCTestCase {
     // The reserved fourth encoding remains refused, and the exact defined
     // selector is part of the decoded hardware meaning.
     for type in UInt64(0)...2 {
-      let word = rv(address: page, r: true, w: true) | type << 61
+      let word = rv(address: page, r: true, w: true) | type << 61 | (UInt64(1) << 7)
       XCTAssertTrue(allowed(word, .rv64, space: .kernel, role: .kernelData))
       guard case .leaf(let leaf) = decodePageTableEntry(
         word, architecture: .rv64, depthFromLeaf: 0, space: .kernel)
@@ -1556,7 +1559,8 @@ final class PageTableEntryValidationTests: XCTestCase {
 
     let rvUserGlobal = rv(address: page, r: true, w: true, user: true) | (UInt64(1) << 5)
     XCTAssertFalse(allowed(rvUserGlobal, .rv64, space: .user, role: .anonymous))
-    let rvKernelGlobal = rv(address: page, r: true, w: true) | (UInt64(1) << 5)
+    let rvKernelGlobal = rv(address: page, r: true, w: true)
+      | (UInt64(1) << 5) | (UInt64(1) << 7)
     XCTAssertTrue(allowed(rvKernelGlobal, .rv64, space: .kernel, role: .kernelData))
     guard case .leaf(let rvLeaf) = decodePageTableEntry(
       rvKernelGlobal, architecture: .rv64, depthFromLeaf: 0, space: .kernel)
@@ -1591,6 +1595,74 @@ final class PageTableEntryValidationTests: XCTestCase {
       allowed(rv(address: page, r: true, user: true), .rv64, space: .user, role: .anonymous))
     XCTAssertTrue(
       allowed(rv(address: page, w: true, user: true), .rv64, space: .user, role: .anonymous))
+
+    // Without write authority there is no architectural access that can newly
+    // set D. The only produced read-only carrier of that evidence is the
+    // marked dirty-tracking lifecycle below; an unmarked W-clear/D-set word
+    // is therefore foreign state in every backing role, not harmless
+    // historical noise. Access aging may still clear A independently because
+    // aging preserves rather than fabricates dirty evidence.
+    let unmarkedReadOnlyDirty = rv(address: page, r: true, user: true)
+      | (UInt64(1) << 6) | (UInt64(1) << 7)
+    XCTAssertFalse(
+      allowed(unmarkedReadOnlyDirty, .rv64, space: .user, role: .anonymous))
+    XCTAssertFalse(
+      allowed(
+        unmarkedReadOnlyDirty & ~(UInt64(1) << 6), .rv64,
+        space: .user, role: .anonymous))
+    XCTAssertFalse(
+      allowed(
+        rv(address: page, r: true, x: true, user: true) | (UInt64(1) << 7),
+        .rv64, space: .user, role: .signedImageCode))
+    XCTAssertFalse(
+      allowed(
+        rv(address: page, r: true, x: true) | (UInt64(1) << 7),
+        .rv64, space: .kernel, role: .kernelCode))
+    XCTAssertFalse(
+      allowed(
+        rv(address: page, r: true) | (UInt64(1) << 7) | (UInt64(2) << 61),
+        .rv64, space: .kernel, role: .deviceMemory))
+    let largeReadOnlyDirty = rv(address: 0x4200_0000, r: true, user: true)
+      | (UInt64(1) << 7)
+    XCTAssertFalse(
+      allowed(largeReadOnlyDirty, .rv64, depth: 1, space: .user, role: .anonymous))
+
+    // Supervisor leaves are published complete rather than demand-accounted:
+    // D exactly follows write authority. Access aging may clear A, but no
+    // dirty-tracking owner consumes or re-arms kernel memory, so neither a
+    // writable leaf with D clear nor a non-writable leaf with D set is a
+    // produced kernel state. This applies equally to ordinary data and the
+    // device-memory encoding.
+    let kernelWritable = rv(address: page, r: true, w: true)
+      | (UInt64(1) << 6) | (UInt64(1) << 7)
+    XCTAssertTrue(allowed(kernelWritable, .rv64, space: .kernel, role: .kernelData))
+    XCTAssertTrue(
+      allowed(
+        kernelWritable & ~(UInt64(1) << 6), .rv64, space: .kernel, role: .kernelData))
+    XCTAssertFalse(
+      allowed(
+        kernelWritable & ~(UInt64(1) << 7), .rv64, space: .kernel, role: .kernelData))
+    let kernelReadOnly = rv(address: page, r: true) | (UInt64(1) << 6)
+    XCTAssertTrue(allowed(kernelReadOnly, .rv64, space: .kernel, role: .kernelData))
+    XCTAssertFalse(
+      allowed(
+        kernelReadOnly | (UInt64(1) << 7), .rv64, space: .kernel, role: .kernelData))
+    let kernelLargeWritable = rv(address: 0x4200_0000, r: true, w: true)
+      | (UInt64(1) << 6) | (UInt64(1) << 7)
+    XCTAssertTrue(
+      allowed(kernelLargeWritable, .rv64, depth: 1, space: .kernel, role: .kernelData))
+    XCTAssertFalse(
+      allowed(
+        kernelLargeWritable & ~(UInt64(1) << 7), .rv64, depth: 1,
+        space: .kernel, role: .kernelData))
+    let kernelDeviceWritable = kernelWritable | (UInt64(2) << 61)
+    XCTAssertTrue(
+      allowed(kernelDeviceWritable, .rv64, space: .kernel, role: .deviceMemory))
+    XCTAssertFalse(
+      allowed(
+        kernelDeviceWritable & ~(UInt64(1) << 7), .rv64,
+        space: .kernel, role: .deviceMemory))
+
     let largeUntrackedDirty = rv(address: 0x4200_0000, r: true, w: true, user: true) | 0xc0
     XCTAssertTrue(
       allowed(largeUntrackedDirty, .rv64, depth: 1, space: .user, role: .anonymous))
@@ -1772,7 +1844,7 @@ final class PageTableEntryValidationTests: XCTestCase {
     // device memory.
     XCTAssertTrue(
       allowed(
-        rv(address: page, r: true, w: true) | (UInt64(2) << 61),
+        rv(address: page, r: true, w: true) | (UInt64(2) << 61) | (UInt64(1) << 7),
         .rv64, space: .kernel, role: .deviceMemory))
     for type in [UInt64(0), 1] {
       XCTAssertFalse(
@@ -1794,7 +1866,8 @@ final class PageTableEntryValidationTests: XCTestCase {
     XCTAssertFalse(
       allowed(x64Device | (UInt64(1) << 8), .x64, space: .kernel, role: .deviceMemory))
 
-    let rvDevice = rv(address: page, r: true, w: true) | (UInt64(2) << 61)
+    let rvDevice = rv(address: page, r: true, w: true)
+      | (UInt64(2) << 61) | (UInt64(1) << 7)
     XCTAssertTrue(allowed(rvDevice, .rv64, space: .kernel, role: .deviceMemory))
     XCTAssertFalse(
       allowed(rvDevice | (UInt64(1) << 5), .rv64, space: .kernel, role: .deviceMemory))
@@ -1808,7 +1881,7 @@ final class PageTableEntryValidationTests: XCTestCase {
         .x64, space: .kernel, role: .kernelData))
     XCTAssertTrue(
       allowed(
-        rv(address: page, r: true, w: true) | (UInt64(1) << 5),
+        rv(address: page, r: true, w: true) | (UInt64(1) << 5) | (UInt64(1) << 7),
         .rv64, space: .kernel, role: .kernelData))
 
     // Large translations have the same device lifetime. The x64 large-page
@@ -1979,8 +2052,11 @@ final class PageTableEntryValidationTests: XCTestCase {
     // rv64: PBMT=PMA is the ordinary-memory encoding. NC and IO are override
     // memory types no immutable or protected frame is published with.
     for role in immutableRoles {
-      let leaf = rv(address: page, r: true) | 0xc0
+      let leaf = rv(address: page, r: true) | 0x40
       XCTAssertTrue(allowed(leaf, .rv64, space: .kernel, role: role))
+      XCTAssertFalse(
+        allowed(leaf | (UInt64(1) << 7), .rv64, space: .kernel, role: role),
+        "immutable rv64 backing cannot carry write evidence without write authority")
       for type in [UInt64(1), 2] {
         XCTAssertFalse(
           allowed(leaf | type << 61, .rv64, space: .kernel, role: role),

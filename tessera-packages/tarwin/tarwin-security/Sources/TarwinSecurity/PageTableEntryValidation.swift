@@ -994,6 +994,30 @@ private func decodeRV64(
     guard user, readable, !executable, !bit(word, 5), memoryType != 2
     else { return nil }
   }
+  // D is write evidence, not a free software or lifetime bit. An ordinary
+  // writable user leaf may carry it because hardware set it; the W-without-R
+  // shadow leaf is likewise write authority. A leaf without write authority
+  // can retain D only when the memory manager's explicit dirty-tracking
+  // marker ties it to former writable anonymous data whose writeback evidence
+  // has not been consumed. Every non-writable constructor form publishes D
+  // clear, and Tarwin's dirty-sealing edit is defined only for a marked
+  // trackable leaf, so an unmarked W-clear/D-set word is foreign evidence
+  // rather than historical dirt. In particular it is not a read-only
+  // spelling of immutable code, kernel memory, device memory or an untracked
+  // user page.
+  if !writable && bit(word, 7) {
+    guard bit(word, 8) else { return nil }
+  }
+  // Supervisor publication is complete rather than demand-accounted: the
+  // kernel constructors set D exactly when the leaf carries write authority,
+  // including the control-flow write authority of a supervisor shadow stack.
+  // Hardware never clears the bit, dirty tracking is user-memory ownership,
+  // and access aging preserves D while it clears A. A supervisor leaf whose
+  // D bit disagrees with its write authority is therefore foreign evidence,
+  // not a clean or historical kernel-memory state.
+  if !user {
+    guard bit(word, 7) == writable else { return nil }
+  }
   let physicalAddress = base << 12
   // The PPN field is an architectural container, not proof of implemented
   // physical space. Both small and naturally aligned large/NAPOT extents must
