@@ -654,6 +654,16 @@ func busyWait(nanoseconds wait: UInt64) {
       // user-access state the reserved trampoline must leave clear.
       && SoftRebootTrampolineEntryControl.rv64Neutral(
         senvcfg: probe_evidence(4), sstatus: probe_evidence(3))
+      // FS/VS availability is not lane erasure. The old kernel fills every
+      // scalar floating-point register and every byte of the vector file,
+      // leaves valid nonzero vector controls and closes FS/VS again before
+      // jumping; these reductions prove the trampoline erased the physical
+      // lanes before restoring Dirty availability and the empty reset image.
+      && SoftRebootTrampolineEntryControl.rv64FloatingPointVectorStateNeutral(
+        floatingPointOr: probe_evidence(61), fcsr: probe_evidence(62),
+        vectorOr: probe_evidence(63), vectorType: probe_evidence(64),
+        vectorLength: probe_evidence(65), vectorStart: probe_evidence(66),
+        vectorCSR: probe_evidence(67))
       // stvec chooses where even a synchronous exception continues while
       // interrupts are globally disabled, and sie is the old kernel's
       // interrupt-enable policy. Both must be the trampoline's fail-closed

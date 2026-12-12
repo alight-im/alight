@@ -61,6 +61,12 @@ final class Seen {
   var created: [ThreadLaunch] = []
   var started: [UInt64] = []
   var createOutcome: ThreadCreateOutcome?
+  /// Current-thread control as the kernel-side scheduler object saw it.
+  var yields = 0
+  var sleeps: [UInt64] = []
+  var cancelSleeps = false
+  var tlsBase: UInt64 = 0
+  var refuseTlsBase = false
   /// When set, answers a raw call instead of `rawResult`.
   var rawAnswer: ((UInt64, [UInt64]) -> CallResult)?
 }
@@ -256,6 +262,25 @@ struct Model: LogCallContext, TraceCallContext, PowerCallContext, TimeCallClock,
   }
 }
 
+extension Model: ThreadControlContext {
+  mutating func yieldNow() { seen.yields += 1 }
+
+  mutating func sleep(until deadline: UInt64) -> Bool {
+    seen.sleeps.append(deadline)
+    return !seen.cancelSleeps
+  }
+
+  func tlsBase() -> UInt64 { seen.tlsBase }
+
+  mutating func setTlsBase(_ base: UInt64) { seen.tlsBase = base }
+
+  mutating func replaceTlsBase(_ base: UInt64) -> Bool {
+    guard !seen.refuseTlsBase else { return false }
+    seen.tlsBase = base
+    return true
+  }
+}
+
 extension Model: ServiceReceiveContext, ServiceReplyContext, ThreadCreationContext {
   func preflightReceive(channel: UInt64) -> ServiceCallError? { channel == 0 ? .invalidHandle : nil }
   func receive(
@@ -321,6 +346,7 @@ struct Kernel: CallProvider {
   var receive: ServiceReceiveCalls<Model>
   var reply: ServiceReplyCalls<Model>
   var creation: ThreadCreationCalls<Model>
+  var control: ThreadControlCalls<Model>
   /// Word counts of calls served elsewhere in the kernel.
   var rawCounts: [UInt64: UInt32] = [:]
 
@@ -343,6 +369,7 @@ struct Kernel: CallProvider {
     receive = ServiceReceiveCalls(context: model)
     reply = ServiceReplyCalls(context: model)
     creation = ThreadCreationCalls(context: model)
+    control = ThreadControlCalls(context: model)
   }
 
   func argumentCount(for number: UInt64) -> UInt32? {
@@ -362,6 +389,7 @@ struct Kernel: CallProvider {
     if let n = receive.argumentCount(for: number) { return n }
     if let n = reply.argumentCount(for: number) { return n }
     if let n = creation.argumentCount(for: number) { return n }
+    if let n = control.argumentCount(for: number) { return n }
     return rawCounts[number]
   }
 
@@ -409,6 +437,9 @@ struct Kernel: CallProvider {
     if reply.argumentCount(for: number) != nil { return reply.invoke(number: number, words: words) }
     if creation.argumentCount(for: number) != nil {
       return creation.invoke(number: number, words: words)
+    }
+    if control.argumentCount(for: number) != nil {
+      return control.invoke(number: number, words: words)
     }
     seen.raw.append((number, Array(words)))
     if let answer = seen.rawAnswer { return answer(number, Array(words)) }

@@ -157,6 +157,64 @@ _start:
     addi t4, t4, -1
     bnez t4, 2b
     sd t3, 480(t0)
+    /* Scalar floating-point and vector lane evidence at the same first
+     * instruction.  Publish all-one failure evidence first: if the entered
+     * baseline does not carry both FS and VS Dirty, touching either unit
+     * would trap before the wider host-control failure could be reported.
+     * The control words are sampled before this image deliberately changes
+     * vector configuration for its whole-register reduction. */
+    li t1, -1
+    sd t1, 488(t0)
+    sd t1, 496(t0)
+    sd t1, 504(t0)
+    sd t1, 512(t0)
+    sd t1, 520(t0)
+    sd t1, 528(t0)
+    sd t1, 536(t0)
+    ld t1, 24(t0)                 /* entered sstatus */
+    li t2, 0x6600                 /* FS=Dirty and VS=Dirty together */
+    and t1, t1, t2
+    bne t1, t2, .Lprobe_vector_entry_done
+    csrr t1, fcsr
+    sd t1, 496(t0)
+    csrr t1, vtype
+    sd t1, 512(t0)
+    csrr t1, vl
+    sd t1, 520(t0)
+    csrr t1, vstart
+    sd t1, 528(t0)
+    csrr t1, vcsr
+    sd t1, 536(t0)
+    xor t2, t2, t2
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    fmv.x.d t3, f\n
+    or t2, t2, t3
+.endr
+    sd t2, 488(t0)
+    /* Configure e8m1 at full VLMAX after sampling the inherited controls.
+     * v0 is a sound accumulator without clearing it first: bitwise OR is
+     * monotonic, so its original bits remain represented while every other
+     * architectural vector register is folded in.  At e8m1 VLMAX is exactly
+     * vlenb byte elements, so the following store covers every physical bit
+     * of the architectural register independent of the hart's VLEN. */
+    li t3, -1
+    xor t4, t4, t4                /* vtype zero: e8m1, tail/mask undisturbed */
+    vsetvl t3, t3, t4
+.irp n,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    vor.vv v0, v0, v\n
+.endr
+    addi t4, t0, 1024
+    vse8.v v0, (t4)
+    xor t2, t2, t2
+    mv t5, t3
+    addi t4, t0, 1024
+1:  lbu t6, 0(t4)
+    or t2, t2, t6
+    addi t4, t4, 1
+    addi t5, t5, -1
+    bnez t5, 1b
+    sd t2, 504(t0)
+.Lprobe_vector_entry_done:
     csrw sie, zero
     lla t1, probe_trap
     csrw stvec, t1
@@ -378,6 +436,38 @@ function probe_enter_trampoline
     csrw 0x150, t2
     li t1, 1
     csrw 0x151, t1
+    /* Positive scalar floating-point and vector lane residue.  Open both
+     * units only long enough to poison them, fill every architectural lane,
+     * leave valid nonzero vector controls and then close FS/VS again.  The
+     * closed fields remain the positive lazy-state residue above while the
+     * physical register bits survive underneath them; only lane erasure by
+     * the copied trampoline can produce the entered kernel's zero image.
+     * e8m1 at full VLMAX covers every byte of each vector register on every
+     * admitted VLEN.  fcsr's nonzero value keeps rounding mode four and all
+     * accrued exception flags valid rather than relying on WARL padding. */
+    li t1, 0x6600
+    csrs sstatus, t1                /* FS/VS Dirty: lane access open */
+    li t1, -1
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    fmv.d.x f\n, t1
+.endr
+    li t1, 0x9f                   /* frm=4 plus all accrued exception flags */
+    csrw fcsr, t1
+    li t1, -1
+    xor t3, t3, t3                /* vtype zero: e8m1, tail/mask undisturbed */
+    vsetvl t3, t1, t3
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    vmv.v.x v\n, t1
+.endr
+    li t1, -1
+    li t3, 0xc9                   /* vtype: e16m2, tail/mask agnostic */
+    vsetvl t3, t1, t3             /* valid nonzero type and length */
+    li t1, 7                      /* vxsat plus every vxrm encoding bit */
+    csrw vcsr, t1
+    li t1, 1
+    csrw vstart, t1
+    li t1, 0x6600
+    csrc sstatus, t1                /* FS/VS off across the jump */
     li t1, 0x5a5a
     mv ra, t1
     mv sp, t1
@@ -443,7 +533,7 @@ probe_secondary:
 
 .section .data,"aw",@progbits
 .balign 8
-probe_evidence_words: .zero 488
+probe_evidence_words: .zero 9216
 .balign 4096
 probe_table_page: .zero 4096
 .balign 16

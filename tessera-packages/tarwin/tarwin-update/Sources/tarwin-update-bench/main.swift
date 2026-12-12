@@ -632,13 +632,14 @@ for samples in [1_024, 16_384] {
 // user-access word and a virtual-count offset, x64's inverted TSD bit inside the wider CR4 proof,
 // exact x64 user/supervisor XSAVE component control, x64 vector-lane,
 // user-key and AMX tile residue, dormant x64 supervisor-key policy, one rv64
-// supervisor counter-enable word and rv64's eager FS/VS boot
-// fields. The batch sizes show the proof cost stays proportional to entries
+// supervisor counter-enable word, rv64's eager FS/VS boot fields and rv64's
+// seven-word scalar floating-point/vector lane image. The batch sizes show
+// the proof cost stays proportional to entries
 // validated, never to machine counter count.
 for samples in [1_024, 16_384] {
   measure(
     "trampoline translation/counter/vector-control residue, \(samples) samples",
-    units: samples * 79, unit: "control word"
+    units: samples * 86, unit: "control word"
   ) {
     var total: UInt64 = 0
     for _ in 0..<samples {
@@ -681,7 +682,10 @@ for samples in [1_024, 16_384] {
         SoftRebootTrampolineEntryControl.x64AMXTileControlNeutral(tileConfigurationOr: 0),
         SoftRebootTrampolineEntryControl.x64ProtectionKeyControlNeutral(pkrs: 0),
         SoftRebootTrampolineEntryControl.rv64CounterAccessNeutral(scounteren: 0),
-        SoftRebootTrampolineEntryControl.rv64Neutral(senvcfg: 0, sstatus: 0x6600)
+        SoftRebootTrampolineEntryControl.rv64Neutral(senvcfg: 0, sstatus: 0x6600),
+        SoftRebootTrampolineEntryControl.rv64FloatingPointVectorStateNeutral(
+          floatingPointOr: 0, fcsr: 0, vectorOr: 0, vectorType: 0,
+          vectorLength: 0, vectorStart: 0, vectorCSR: 0)
       {
         total &+= 1
       }

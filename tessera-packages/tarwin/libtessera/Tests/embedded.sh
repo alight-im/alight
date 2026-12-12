@@ -5,7 +5,16 @@
 # objcopy, objdump, nm. Tools are looked up on PATH; SWIFTC, CLANG, LLD,
 # OBJCOPY, OBJDUMP and NM override them.
 tarwin=$(CDPATH= cd -- "$tests/../.." && pwd)
-native=$(CDPATH= cd -- "$tarwin/../libtessera/app/Backend/Tarwin" && pwd)
+native_root="$tarwin/../libtessera/app/Backend/Tarwin"
+# The word-transport backend is a sibling checkout, not a Tarwin package. Its
+# absence is missing harness evidence: report the unrun probe in the exact
+# form the host-suite runner classifies instead of letting the first compile
+# look like a LibTessera regression.
+if [ ! -f "$native_root/Package.swift" ]; then
+    echo "LibTessera native backend: NOT RUN (libtessera/app/Backend/Tarwin is not present)" >&2
+    exit 2
+fi
+native=$(CDPATH= cd -- "$native_root" && pwd)
 swiftc=${SWIFTC:-swiftc}
 clang=${CLANG:-clang}
 lld=${LLD:-ld.lld}

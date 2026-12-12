@@ -1,7 +1,7 @@
 # LibTessera on Tarwin
 
 The user-facing API surface of the Tarwin kernel (Tarwin.md section 31):
-every call of LibTessera's 134-call index as a typed Swift method, the
+every call of LibTessera's 135-call index as a typed Swift method, the
 records those calls exchange, and the parts of LibTessera that run without
 entering the kernel.
 
@@ -178,7 +178,13 @@ the control block's reserved words stay zero while its runtime record carries
 the thread's discovery addresses, and the returned association pairs the
 thread's immutable kernel object identifier with the ring Memory handle. The
 trace-ring tests also prove that attaching to that initialized region keeps
-the shared publication position rather than reinitializing it.
+the shared publication position rather than reinitializing it. The same file
+runs the current-thread control row through the kernel's own
+`ThreadControlCalls` on all three instruction-set encodings: yield reaches
+the scheduler object exactly once, sleep carries its Monotonic deadline and
+keeps cancellation as `cancelled`, the thread-pointer base reads back what
+the machine accepted, and a machine refusal leaves the old base installed
+with `invalidArgument`.
 `DeviceKernelTests` drives the fifteen device calls through the kernel's
 providers for them (`TarwinDevice`, `TarwinGPU.FenceCalls`). Register ranges
 are listed and mapped over the kernel's job tree, handle table and hardware

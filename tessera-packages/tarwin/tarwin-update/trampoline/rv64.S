@@ -9,9 +9,10 @@
  * disabled, a0 = hart identifier, a1 = physical address of the boot
  * information block.  Trap-vector, interrupt-enable, control-flow,
  * hypervisor, state-enable and supervisor-access control of the kernel being
- * replaced is neutralized before the branch, the FS/VS fields are restored
- * to tarboot's exact eager Dirty handoff, and the branch history and
- * return-stack predictions trained before the jump are overwritten by the
+ * replaced is neutralized before the branch, scalar floating-point and vector
+ * lane state is erased, the FS/VS fields are restored to tarboot's exact
+ * eager Dirty handoff, and the branch history and return-stack predictions
+ * trained before the jump are overwritten by the
  * trampoline's own bounded instruction sequence.  The jump is made through
  * t2, the software-guarded register, so it needs no landing pad at the new
  * kernel's entry.
@@ -66,10 +67,40 @@ tarwin_soft_reboot_trampoline:
      * entered kernel's architecture entry can set the same fields again, but
      * that is too late to make the handoff equivalent: its first instruction
      * must already observe the boot contract.  Set both fields before the
-     * branch; the vector registers themselves are per-thread state, while
-     * kernel control and enablement are what cross this boundary. */
+     * lane erasure below so an inherited Off field cannot make that erasure
+     * impossible. */
     li t3, 0x6600
     csrs sstatus, t3
+    /* The floating-point and vector register lanes are stopped-thread state
+     * of the same ownership class as the integer registers erased below.
+     * Closing or changing their enablement does not erase data: an Off or
+     * narrowed lane still physically carries the replaced machine's bits and
+     * becomes observable when the entered kernel publishes its first thread.
+     * Use e8m1 at full VLMAX so one byte-element write covers every physical
+     * bit of each architectural vector register independent of the machine's
+     * VLEN, then return vector control to the exact reset image: e8m1 with
+     * tail/mask undisturbed, vl zero, vstart zero and vcsr zero.  Scalar
+     * double-width moves cover the complete architectural f register file,
+     * with fcsr's rounding and accrued-exception control returned to zero.
+     * No thread of the replaced machine survives whose lane this state could
+     * still belong to.  vstart must be empty before the first data write: an
+     * inherited nonzero element cursor would otherwise make exactly those
+     * leading lane bytes escape erasure. */
+    csrw vstart, zero
+    li t3, -1
+    li t4, 0                      /* vtype zero: e8m1, tail/mask undisturbed */
+    vsetvl t3, t3, t4
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    vmv.v.x v\n, zero
+.endr
+    li t3, 0
+    vsetvl x0, t3, t3             /* vl zero, vtype zero */
+    csrw vstart, zero
+    csrw vcsr, zero
+.irp n,0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
+    fmv.d.x f\n, zero
+.endr
+    csrw fcsr, zero
     /* Tarwin's rv64 profile requires the H extension and runs in HS-mode, so
      * there is no VMXON-like enable to remove.  The residue is instead the
      * replaced kernel's hypervisor control state.  Write hstatus exactly as

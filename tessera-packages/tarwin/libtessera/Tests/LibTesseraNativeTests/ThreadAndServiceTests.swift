@@ -20,7 +20,6 @@ final class AddressSpace {
   var terminated: Set<UInt64> = []
   var names: [UInt64: String] = [:]
   var qos: [UInt64: UInt64] = [:]
-  var tlsBase: UInt64 = 0
   var currentThread: UInt64 = 0x77
   var refuse: UInt64?
   var nextHandle: UInt64 = 0x100
@@ -34,7 +33,7 @@ final class AddressSpace {
     TarwinCall.memoryUnmap: 2, TarwinCall.memoryProtect: 3, TarwinCall.handleClose: 1,
     TarwinCall.handleDuplicate: 2,
     TarwinCall.objectSetName: 3, TarwinCall.threadSetQos: 2, TarwinCall.threadKill: 1,
-    TarwinCall.objectWait: 3, TarwinCall.threadTlsBase: 0, TarwinCall.threadCurrent: 0,
+    TarwinCall.objectWait: 3, TarwinCall.threadCurrent: 0,
     TarwinCall.handleInfo: 2,
     TarwinCall.threadExit: 1,
   ]
@@ -78,8 +77,6 @@ final class AddressSpace {
     case TarwinCall.objectWait:
       return terminated.contains(w[0])
         ? CallResult(first: UInt64(Signals.terminated.rawValue)) : CallResult(status: 25 | 1 << 32)
-    case TarwinCall.threadTlsBase:
-      return CallResult(first: tlsBase)
     case TarwinCall.threadCurrent:
       return CallResult(first: currentThread)
     case TarwinCall.handleInfo:
@@ -244,7 +241,7 @@ func withThreads(
 
     // Both threads leave: each lists itself, then exits in the kernel.
     for launch in seen.created {
-      space.tlsBase = launch.threadControlBlock
+      seen.tlsBase = launch.threadControlBlock
       let state = u64(launch.threadControlBlock, ThreadControlBlock.libraryStateOffset)
       let record = UnsafeMutablePointer<ThreadRecord>(bitPattern: UInt(state))!
       #expect(record.pointee.stackBase == launch.stackBase)
@@ -454,7 +451,7 @@ func withThreads(
     let mapOffset = try #require(MemoryLayout<ThreadRecord>.offset(of: \.traceEnableMapBase))
     #expect(u64(state, ringOffset) == association.ringBase)
     #expect(u64(state, mapOffset) == trace.enableMapBase)
-    space.tlsBase = launch.threadControlBlock
+    seen.tlsBase = launch.threadControlBlock
     let addresses = try #require(tessera.threadTraceAddresses())
     #expect(addresses.ringBase == association.ringBase)
     #expect(addresses.enableMapBase == trace.enableMapBase)
@@ -473,7 +470,7 @@ func withThreads(
     let mapOffset = try #require(MemoryLayout<ThreadRecord>.offset(of: \.traceEnableMapBase))
     #expect(u64(state, ringOffset) == 0)
     #expect(u64(state, mapOffset) == 0)
-    space.tlsBase = launch.threadControlBlock
+    seen.tlsBase = launch.threadControlBlock
     var discovered = false
     if let _ = tessera.threadTraceAddresses() { discovered = true }
     #expect(!discovered)
@@ -545,5 +542,57 @@ func withThreads(
     #expect(Wire.u32(header, 0) == UserTraceRingLayout.magic)
     #expect(Wire.u32(header, 8) == 64)
     #expect(space.unmapped.isEmpty)
+  }
+}
+
+// MARK: Current-thread control
+
+/// Thread.yield, Thread.sleep, Thread.tlsBase and Thread.setTlsBase have no
+/// handle or user-memory argument, but they still cross the same trap
+/// decoder and provider boundary as every other call. These tests run the
+/// typed methods on every instruction-set encoding against the kernel's own
+/// `ThreadControlCalls` provider rather than treating the words as an
+/// unowned raw call.
+@Test func currentThreadControlCrossesTheKernelBoundaryOnEveryISA() throws {
+  try onEveryISA { tessera, seen in
+    #expect(tessera.threadTlsBase() == 0)
+
+    let base: UInt64 = 0x0000_4000_2000_1000
+    try tessera.threadSetTlsBase(base)
+    #expect(seen.tlsBase == base)
+    #expect(tessera.threadTlsBase() == base)
+
+    #expect(seen.yields == 0)
+    tessera.threadYield()
+    #expect(seen.yields == 1)
+
+    try tessera.threadSleep(deadline: 0x1020_3040_5060_7080)
+    #expect(seen.sleeps == [0x1020_3040_5060_7080])
+    #expect(seen.raw.isEmpty)
+  }
+}
+
+@Test func currentThreadControlKeepsTheProvidersExactFailureMeaning() throws {
+  try onEveryISA { tessera, seen in
+    seen.cancelSleeps = true
+    do throws(TesseraError) {
+      try tessera.threadSleep(deadline: 777)
+      Issue.record("a cancelled sleep was accepted")
+    } catch {
+      #expect(error.code == .cancelled && error.detail == 0)
+    }
+    #expect(seen.sleeps == [777])
+
+    let base: UInt64 = 0x0000_5000_3000_7000
+    try tessera.threadSetTlsBase(base)
+    seen.refuseTlsBase = true
+    do throws(TesseraError) {
+      try tessera.threadSetTlsBase(0xFFFF_0000_0000_0000)
+      Issue.record("a thread-pointer replacement the machine refused was accepted")
+    } catch {
+      #expect(error.code == .invalidArgument && error.detail == 0)
+    }
+    #expect(seen.tlsBase == base)
+    #expect(seen.raw.isEmpty)
   }
 }

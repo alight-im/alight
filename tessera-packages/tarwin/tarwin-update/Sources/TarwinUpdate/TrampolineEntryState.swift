@@ -1404,6 +1404,36 @@ public enum SoftRebootTrampolineEntryControl {
       && sstatus & 0x6600 == 0x6600
   }
 
+  /// rv64: whether inherited scalar floating-point and vector lane state is
+  /// neutral.
+  ///
+  /// `floatingPointOr` and `vectorOr` are OR reductions of every byte of
+  /// f0...f31 and v0...v31 at the entered kernel's first instruction. The
+  /// vector reduction covers the machine's complete architectural register
+  /// width, not only the vector length selected by the stopped thread, so one
+  /// surviving bit in either file leaves a nonzero reduction. `fcsr` is the
+  /// scalar rounding/accrued-exception control word. `vectorType`,
+  /// `vectorLength`, `vectorStart` and `vectorCSR` are the RVV control image
+  /// at the same boundary. Every word must be exactly zero. Zero vtype is
+  /// the valid e8m1, tail/mask-undisturbed reset form rather than an illegal
+  /// setting, while zero length and start are the empty-vector cursor state
+  /// of tarboot's initial machine image.
+  ///
+  /// The FS/VS Dirty fields proven by `rv64Neutral` are availability state,
+  /// not data erasure. Even with those fields correct, the stopped user
+  /// thread's scalar floating-point data, vector bytes and rounding or
+  /// vector-control policy would otherwise cross the soft-reboot boundary and
+  /// become observable in the entered kernel's first use of the mandatory
+  /// units. No thread of the replaced machine survives whose lane that state
+  /// could still belong to.
+  public static func rv64FloatingPointVectorStateNeutral(
+    floatingPointOr: UInt64, fcsr: UInt64, vectorOr: UInt64,
+    vectorType: UInt64, vectorLength: UInt64, vectorStart: UInt64, vectorCSR: UInt64
+  ) -> Bool {
+    floatingPointOr == 0 && fcsr == 0 && vectorOr == 0 && vectorType == 0
+      && vectorLength == 0 && vectorStart == 0 && vectorCSR == 0
+  }
+
   /// rv64: whether inherited trap-vector and interrupt-enable control is
   /// neutral.
   ///

@@ -2,8 +2,9 @@
 # Build the soft-reboot probe for one ISA into the directory given: the new
 # kernel, a position-independent link the kernel's linker turns into a
 # signed kernel image; the boot set that carries it; and the old kernel that
-# holds the boot set as its slot B. Kernel code is compiled as kernel code is
-# (Embedded Swift, no allocation, general-purpose registers only).
+# holds the boot set as its slot B. Kernel Swift code is compiled as kernel
+# code is (Embedded Swift, no allocation, general-purpose registers only);
+# architecture assembly probes the lane-state boundary explicitly.
 #   build.sh <aarch64|x64|rv64> <output directory> [SwiftPM scratch]
 set -eu
 
@@ -25,7 +26,7 @@ case $isa in
     old=0x100000 ;;
   rv64)
     triple=riscv64-none-none-eabi; ctarget=riscv64-unknown-elf
-    cflags="-march=rv64imach_zicsr -mabi=lp64 -mno-relax"
+    cflags="-march=rv64imafdcv_zicsr -mabi=lp64 -mno-relax"
     xcc="-Xcc -march=rv64imach_zicsr -Xcc -mabi=lp64 -Xcc -mcmodel=medany -Xcc -mno-relax"
     old=0x80200000 ;;
   *) echo "build.sh: unknown ISA $isa" >&2; exit 2 ;;

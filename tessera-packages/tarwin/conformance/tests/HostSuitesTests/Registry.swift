@@ -864,6 +864,23 @@ private func hostWiringProjection(_ id: String, root: URL) -> [String] {
   }
 }
 
+@Test func libtesseraProbesClassifyAMissingNativeBackendAsUnavailable() throws {
+  let root = tarwinRoot()
+  let embedded = try String(
+    contentsOf: root.appendingPathComponent("libtessera/Tests/embedded.sh"), encoding: .utf8)
+  #expect(embedded.contains("libtessera/app/Backend/Tarwin is not present"))
+  #expect(embedded.contains("NOT RUN"))
+  #expect(embedded.contains("exit 2"))
+  for path in ["libtessera/Tests/check-embedded.sh", "libtessera/Tests/TargetProbe/run.sh"] {
+    let script = try String(contentsOf: root.appendingPathComponent(path), encoding: .utf8)
+    #expect(script.contains(". \"$tests/embedded.sh\""), Comment(rawValue: path))
+  }
+  let outcome = hostScriptOutcome(
+    expired: false, termination: .exit(2),
+    output: "LibTessera native backend: NOT RUN (libtessera/app/Backend/Tarwin is not present)\n")
+  #expect(outcome.status == .notVerified)
+}
+
 @Test func scriptEnvironmentIsWhatTheScriptRefusesToRunWithout() {
   let text = """
     #!/bin/sh

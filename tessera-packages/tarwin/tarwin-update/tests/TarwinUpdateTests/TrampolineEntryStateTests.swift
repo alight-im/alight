@@ -1192,6 +1192,32 @@ import Testing
     }
   }
 
+  /// rv64 scalar floating-point and vector neutrality is exact whole-lane
+  /// erasure, not merely the correct FS/VS availability fields: one surviving
+  /// data, rounding, type, length, start or fixed-point-control bit fails.
+  @Test func rv64FloatingPointVectorStateNeutralStateIsExact() {
+    func neutral(
+      floatingPointOr: UInt64 = 0, fcsr: UInt64 = 0, vectorOr: UInt64 = 0,
+      vectorType: UInt64 = 0, vectorLength: UInt64 = 0, vectorStart: UInt64 = 0,
+      vectorCSR: UInt64 = 0
+    ) -> Bool {
+      SoftRebootTrampolineEntryControl.rv64FloatingPointVectorStateNeutral(
+        floatingPointOr: floatingPointOr, fcsr: fcsr, vectorOr: vectorOr,
+        vectorType: vectorType, vectorLength: vectorLength, vectorStart: vectorStart,
+        vectorCSR: vectorCSR)
+    }
+    var exact = neutral()
+    exact = exact && !neutral(floatingPointOr: 1)
+    exact = exact && !neutral(fcsr: 1)
+    exact = exact && !neutral(vectorOr: 1)
+    exact = exact && !neutral(vectorType: 1)
+    exact = exact && !neutral(vectorLength: 1)
+    exact = exact && !neutral(vectorStart: 1)
+    exact = exact && !neutral(vectorCSR: 1)
+    exact = exact && !neutral(vectorType: 1 << 63)
+    #expect(exact)
+  }
+
   /// rv64 trap control is exact independently of pending status: any vector
   /// or interrupt-enable bit crosses execution-control ownership.
   @Test func rv64TrapControlNeutralStateIsExact() {

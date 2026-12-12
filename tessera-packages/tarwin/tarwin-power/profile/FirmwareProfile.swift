@@ -502,3 +502,25 @@ public func firmwareSystemPowerProfile(
   }
   return total
 }
+
+// Instantiates the fixed ACPI communications-channel decoder in the same
+// non-allocating Embedded profile.
+public func firmwarePCCProfile(
+  _ blob: UnsafeRawPointer, _ length: Int,
+  _ subspaces: UnsafeMutablePointer<FixedAcpiPCCSubspace>, _ subspaceCount: Int
+) -> Int {
+  let tree = PinnedTree(bytes: UnsafeRawBufferPointer(start: blob, count: length))
+  var total = 0
+  if case .success(let evidence) = fixedAcpiPCCSubspaces(
+    tree, into: UnsafeMutableBufferPointer(start: subspaces, count: subspaceCount))
+  {
+    total += evidence.count
+    if evidence.platformInterruptCapable { total += 1 }
+    if subspaceCount != 0 {
+      total += Int(subspaces[0].type)
+      total += Int(subspaces[0].doorbellRegister.bitWidth)
+      total += Int(subspaces[0].minimumTurnaroundTime)
+    }
+  }
+  return total
+}
