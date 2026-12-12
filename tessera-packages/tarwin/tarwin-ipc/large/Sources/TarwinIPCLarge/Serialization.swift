@@ -5,12 +5,16 @@ import TarwinSyscall
 /// messages. The implementation is the memory composition's sleeping,
 /// reentrant mutex in a production kernel; tests can supply a witness.
 ///
-/// The lock is taken before a handle-table or channel lock. Channel write,
-/// read, close settlement and nonblocking asynchronous-call work never sleep
-/// inside it. It is deliberately not held across `parkCaller`,
+/// The lock is taken before a handle-table or channel lock when the piece
+/// about to run can touch message memory beneath them. Channel write, read,
+/// close-settlement capture work and nonblocking asynchronous-call work never
+/// sleep inside it. It is deliberately not held across `parkCaller`,
 /// `Service.receive`'s parked wait, or a direct switch: the pieces of those
 /// operations that touch message captures are serialized separately by the
-/// composition that wires them.
+/// composition that wires them. In particular a service close settlement is
+/// split out of the byte/create/handle leaf and entered only after that leaf's
+/// serialization is released, because cancelling a donated call can make the
+/// scheduler boundary switch threads when the settlement body returns.
 public protocol LargeMessageSerialization: ~Copyable {
   func largeMessageSerialized<R: ~Copyable>(_ body: () -> R) -> R?
 }
@@ -30,15 +34,20 @@ public func largeMessagesSerialized<R: ~Copyable, S: LargeMessageSerialization>(
 }
 
 /// A call-provider adapter for IPC providers whose whole invocation is
-/// nonblocking once user output has been pinned: `Channel.write`,
-/// `Channel.read`, `Channel.peek`, asynchronous `Channel.call`, ring turns,
-/// port work and close settlement. It enters the memory serialization before
-/// the provider can take handle-table or channel spin locks, so the memory
-/// manager's sleeping mutex is never acquired inside them.
+/// nonblocking once user output has been pinned and whose context does not
+/// direct-switch behind the provider's back: `Channel.write`,
+/// `Channel.read`, `Channel.peek`, asynchronous `Channel.call`, ring turns and
+/// port work. It enters the memory serialization before the provider can take
+/// handle-table or channel spin locks, so the memory manager's sleeping mutex
+/// is never acquired inside them. A context that defers service close
+/// settlement keeps this property; a context that settles inside the leaf does
+/// not, because settlement can cancel a donation and reach the scheduler
+/// boundary.
 ///
-/// Do not wrap a provider invocation that itself parks the caller. Use the
-/// split blocking-call boundary and wrap `startCall`, `collectCall` and
-/// `endCall`, never `parkCaller`.
+/// Do not wrap a provider invocation that itself parks or direct-switches the
+/// caller. Blocking Channel.call passes its start and park through unchanged
+/// and serializes only collection and cleanup; Service.receive/reply likewise
+/// serialize their exact capture edges rather than the operation.
 public struct SerializedLargeMessageProvider<
   P: CallProvider, S: LargeMessageSerialization
 >: CallProvider {

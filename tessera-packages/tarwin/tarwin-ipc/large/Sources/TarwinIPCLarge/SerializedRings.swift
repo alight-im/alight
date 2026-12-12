@@ -64,6 +64,15 @@ public struct SerializedLargeMessagePrecapturingTransfers<
     precaptured.finishLargeMessageCapture(serialization: serialization)
   }
 
+  /// Close settlement is the one place channel machinery itself cannot know
+  /// the memory composition. The owner carries that edge precisely so a
+  /// deferred close can release its captures with the sleeping mutex held
+  /// before the settlement walks channel locks. The mutex is reentrant when
+  /// settlement is reached from an already serialized memory-work edge.
+  public mutating func channelSettlementSerialized<R>(_ body: (inout Self) -> R) -> R? {
+    serialization.largeMessageSerialized({ body(&self) })
+  }
+
   public mutating func captureCopyOnWrite(address: UInt64, byteCount: Int) -> ChannelCaptureResult {
     precaptured.captureCopyOnWrite(address: address, byteCount: byteCount)
   }

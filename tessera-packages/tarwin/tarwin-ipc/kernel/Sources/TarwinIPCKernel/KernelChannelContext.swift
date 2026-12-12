@@ -97,6 +97,8 @@ public struct KernelChannelContext<M: CallMachine, Transfers: ChannelPageTransfe
 
   /// Carry out pending channel closes and destructions, at most
   /// `settleLimit` of them. The caller holds no handle-table or channel lock.
+  /// The transfer owner supplies the memory serialization before the first
+  /// channel lock; a refusal leaves the close work queued and reports zero.
   @_semantics("tarwin.context.any")
   @discardableResult
   public mutating func settle() -> Int {
@@ -114,25 +116,34 @@ public struct KernelChannelContext<M: CallMachine, Transfers: ChannelPageTransfe
     guard settles, unsafe channels.pointee.pendingCount != 0 else { return 0 }
     let objects = unsafe calls.space
     let machine = calls.machine
+    var settlement = transfers
     guard let routing else {
-      return unsafe channels.pointee.settle(
-        limit: settleLimit, cpu: machine.cpuSlot, transfers: &transfers,
-        retire: { unsafe lifecycle.retire($0) },
-        notify: { unsafe publishChannelSignals(objects, machine, $0) })
+      let settled = settlement.channelSettlementSerialized({ owner in
+        unsafe channels.pointee.settle(
+          limit: settleLimit, cpu: machine.cpuSlot, transfers: &owner,
+          retire: { unsafe lifecycle.retire($0) },
+          notify: { unsafe publishChannelSignals(objects, machine, $0) })
+      })
+      transfers = settlement
+      return settled ?? 0
     }
     // The transfer owner is a handle on the memory manager, as the copies
     // the ring context makes of it are.
     var routed = transfers
-    return unsafe channels.pointee.settle(
-      limit: settleLimit, cpu: machine.cpuSlot, transfers: &transfers,
-      retire: { unsafe lifecycle.retire($0) },
-      notify: { unsafe publishChannelSignals(objects, machine, $0) },
-      closed: { _, pair in
-        unsafe routing.route(
-          &pair, objects: objects, machine: machine, transfers: &routed,
-          retire: { unsafe lifecycle.retire($0) },
-          notify: { unsafe publishChannelSignals(objects, machine, $0) })
-      })
+    let settled = settlement.channelSettlementSerialized({ owner in
+      unsafe channels.pointee.settle(
+        limit: settleLimit, cpu: machine.cpuSlot, transfers: &owner,
+        retire: { unsafe lifecycle.retire($0) },
+        notify: { unsafe publishChannelSignals(objects, machine, $0) },
+        closed: { _, pair in
+          unsafe routing.route(
+            &pair, objects: objects, machine: machine, transfers: &routed,
+            retire: { unsafe lifecycle.retire($0) },
+            notify: { unsafe publishChannelSignals(objects, machine, $0) })
+        })
+    })
+    transfers = settlement
+    return settled ?? 0
   }
 }
 

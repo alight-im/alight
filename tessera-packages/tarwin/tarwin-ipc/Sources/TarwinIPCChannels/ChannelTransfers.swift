@@ -55,11 +55,23 @@ public protocol ChannelPageTransfers: ~Copyable {
   /// consume. Exactly-once consumption is the owner's contract even when a
   /// context copies the owner inside the operation.
   mutating func finishChannelCapture()
+
+  /// Run one nonblocking close-settlement piece inside the memory-owner
+  /// serialization this transfer owner requires, returning nil when that
+  /// serialization is unavailable. The piece receives the same owner inout
+  /// for the captures the close releases. Settlement can therefore release
+  /// captures while it takes channel locks; a production owner enters its
+  /// memory mutex here, before those locks. Owners whose captures need no
+  /// such mutex run the piece directly.
+  mutating func channelSettlementSerialized<R>(_ body: (inout Self) -> R) -> R?
 }
 
 extension ChannelPageTransfers {
   public mutating func prepareChannelCapture(address: UInt64, byteCount: Int) {}
   public mutating func finishChannelCapture() {}
+  public mutating func channelSettlementSerialized<R>(_ body: (inout Self) -> R) -> R? {
+    body(&self)
+  }
 }
 
 /// Tarwin §16.1's large-message fast path. The size threshold is fixed by

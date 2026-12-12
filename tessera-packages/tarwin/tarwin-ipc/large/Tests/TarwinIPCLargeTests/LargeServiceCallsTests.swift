@@ -6,16 +6,20 @@ import TarwinIPCKernel
 import TarwinMemoryKernel
 import TarwinIPCChannels
 import TarwinObject
+import TarwinObjectCalls
 import TarwinIPCObservers
 import TarwinIPCLarge
+import TarwinKernelCalls
 import TarwinSyscall
 import XCTest
 
 private final class ServiceSerializationWitness: LargeMessageSerialization {
   var depth = 0
   var entries = 0
+  var refuses = false
 
   func largeMessageSerialized<R: ~Copyable>(_ body: () -> R) -> R? {
+    guard !refuses else { return nil }
     entries += 1
     depth += 1
     let result = body()
@@ -85,10 +89,15 @@ private struct ServiceProbeAsyncCaller: ChannelCallCaller {
 }
 
 private struct ServiceProbeContext: ServiceReceiveContext, ServiceReplyContext,
-  LargeMessageTransferCarrier
+  LargeMessageTransferCarrier, LargeMessageMemoryCarrier, LargeChannelSettlementContext
 {
-  var transfers: LargeMessagePrecapturingTransfers<ServiceOwnerProbeTransfers>
+  var transfers: SerializedLargeMessagePrecapturingTransfers<
+    ServiceOwnerProbeTransfers, ServiceSerializationWitness
+  >
+  var memory = ServiceCopyingUserInput(words: [:])
   let witness: ServiceSerializationWitness
+  var handles: ServiceProbeHandleState? = nil
+  var channels: LargeChannelHarness? = nil
   var userRange: Range<UInt64> { 4096..<65_536 }
   var receiveCount = 0
   var replyCount = 0
@@ -98,6 +107,18 @@ private struct ServiceProbeContext: ServiceReceiveContext, ServiceReplyContext,
   var consumed: ChannelCaptureResult? = nil
   var consumeInReply = false
   var blockingStarts = 0
+  var pairAccesses = 0
+  var writerAccesses = 0
+  var readAccesses = 0
+  var createAccesses = 0
+  var settlementCalls = 0
+  var settlementDepths: [Int] = []
+
+  mutating func settleLargeChannelCloses() -> Int {
+    settlementCalls += 1
+    settlementDepths.append(witness.depth)
+    return 0
+  }
 
   mutating func preflightReceive(channel: UInt64) -> ServiceCallError? { nil }
   mutating func preflightReply(channel: UInt64) -> ServiceCallError? { nil }
@@ -118,6 +139,10 @@ private struct ServiceProbeContext: ServiceReceiveContext, ServiceReplyContext,
     replyCount += 1
     replySawMarker = receiveMarker
     replyDepth = witness.depth
+    // A production reply writes through the context's pinned output owner.
+    // Mutating the probe owner here is the value-state evidence that the
+    // complete surface must publish back to its activation memory name.
+    memory.outputUses += 1
     if consumeInReply {
       consumed = transfers.captureCopyOnWrite(
         address: response, byteCount: Int(responseCount))
@@ -170,6 +195,102 @@ extension ServiceProbeContext: BlockingChannelCallCaller {
   mutating func endCall(_ wait: BlockingCallWait) {}
 }
 
+private final class ServiceProbeLifecycle: HandleRetirement {
+  var invalidated: [UInt64] = []
+  var lastClosed: [UInt64] = []
+
+  func retire(_ header: UnsafePointer<ObjectHeader>) {}
+  func invalidate(_ name: UInt64) { invalidated.append(name) }
+  func lastHandleClosed(koid: UInt64, kind: UInt32) { lastClosed.append(koid) }
+}
+
+/// A small real handle table behind the probe context. The table is class
+/// state because the probe exercises provider writeback of the context value,
+/// not HandleTable allocation or object destruction; those leaf behaviors are
+/// covered by the object-provider and channel tests.
+private final class ServiceProbeHandleState {
+  let cells = UnsafeMutableBufferPointer<HandleCell>.allocate(capacity: 4)
+  var table: HandleTable
+  var lifecycle = ServiceProbeLifecycle()
+
+  init?() {
+    guard let table = HandleTable(storage: cells, salt: 11) else {
+      cells.deallocate()
+      return nil
+    }
+    self.table = table
+  }
+
+  deinit {
+    table.drain { _ in }
+    cells.deinitialize()
+    cells.deallocate()
+  }
+
+  func withWriter<R>(_ body: (inout HandleTable, inout ServiceProbeLifecycle) -> R) -> R {
+    body(&table, &lifecycle)
+  }
+
+  func withRead<R>(_ body: (HandleReadView, inout ServiceProbeLifecycle) -> R) -> R {
+    body(table.reader, &lifecycle)
+  }
+}
+
+extension ServiceProbeContext: ChannelCreateContext {
+  /// The probe has no fresh channel pool. Resource exhaustion is a legal
+  /// creation outcome and keeps this composition test focused on routing and
+  /// context ownership rather than duplicating channel-pool behavior.
+  mutating func withNewChannel(
+    _ body: (UnsafePointer<ObjectHeader>, UnsafePointer<ObjectHeader>, inout HandleTable) ->
+      CallResult
+  ) -> CallResult {
+    createAccesses += 1
+    return CallResult(status: syscallStatus(30, 1))
+  }
+}
+
+extension ServiceProbeContext: ChannelNamespace {
+  /// When the test supplies the shared channel harness, forward to its real
+  /// pair and table. Without it no channel is bound; incrementing the
+  /// value-backed counter before that refusal is deliberate because a
+  /// complete-surface invocation must write the mutation back either way.
+  mutating func withPair(
+    named: UInt64,
+    _ body: (inout ChannelPair, inout HandleTable, (UnsafePointer<ObjectHeader>) -> Void) ->
+      CallResult
+  ) -> CallResult {
+    pairAccesses += 1
+    guard let channels else { return CallResult(status: syscallStatus(2, 1)) }
+    return channels.withPair(named: named, body)
+  }
+}
+
+extension ServiceProbeContext: HandleCallContext {
+  typealias Retirement = ServiceProbeLifecycle
+
+  mutating func readWords(
+    from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>
+  ) -> Bool { false }
+
+  mutating func writeBytes(to address: UInt64, from source: UnsafeRawBufferPointer) -> Bool {
+    false
+  }
+
+  mutating func withWriter<R>(
+    _ body: (inout HandleTable, inout ServiceProbeLifecycle) -> R
+  ) -> R {
+    writerAccesses += 1
+    guard let handles else { preconditionFailure("probe handle operation without its table") }
+    return handles.withWriter(body)
+  }
+
+  mutating func withRead<R>(_ body: (HandleReadView, inout ServiceProbeLifecycle) -> R) -> R {
+    readAccesses += 1
+    guard let handles else { preconditionFailure("probe handle operation without its table") }
+    return handles.withRead(body)
+  }
+}
+
 private func makeServiceProbeState() -> UnsafeMutablePointer<LargeMessageTransferPrecaptureState> {
   let state = UnsafeMutablePointer<LargeMessageTransferPrecaptureState>.allocate(capacity: 1)
   state.initialize(to: LargeMessageTransferPrecaptureState())
@@ -188,8 +309,8 @@ private func serviceProbeContext(
   state: UnsafeMutablePointer<LargeMessageTransferPrecaptureState>
 ) -> ServiceProbeContext {
   ServiceProbeContext(
-    transfers: unsafe LargeMessagePrecapturingTransfers(
-      base: ServiceOwnerProbeTransfers(), state: state),
+    transfers: unsafe SerializedLargeMessagePrecapturingTransfers(
+      base: ServiceOwnerProbeTransfers(), state: state, serialization: witness),
     witness: witness)
 }
 
@@ -199,6 +320,7 @@ private func serviceProbeContext(
 private struct ServiceCopyingUserInput: ChannelUserInput {
   var words: [UInt64: UInt64]
   var captures = 0
+  var outputUses = 0
   var range: Range<UInt64> = 4096..<65_536
   var userRange: Range<UInt64> { range }
 
@@ -218,6 +340,32 @@ private struct ServiceCopyingUserInput: ChannelUserInput {
       address += 8
     }
     return copy.withUnsafeBufferPointer { body($0, nil) }
+  }
+}
+
+extension ServiceCopyingUserInput: ChannelUserOutput {
+  /// Output memory is zeroed scratch for the duration of the leaf operation.
+  /// The complete-surface tests use failing channel namespaces, so exact pin
+  /// and writeback behavior remains the responsibility of the memory-boundary
+  /// tests rather than being duplicated here.
+  mutating func withWritable(
+    bytes: Range<UInt64>, names: Range<UInt64>,
+    _ body: (UnsafeMutableRawBufferPointer, UnsafeMutableBufferPointer<UInt64>) -> CallResult
+  ) -> CallResult? {
+    outputUses += 1
+    guard bytes.lowerBound >= userRange.lowerBound,
+      bytes.upperBound <= userRange.upperBound,
+      names.lowerBound >= userRange.lowerBound,
+      names.upperBound <= userRange.upperBound,
+      names.count % 8 == 0
+    else { return nil }
+    var byteScratch = [UInt8](repeating: 0, count: bytes.count)
+    var nameScratch = [UInt64](repeating: 0, count: names.count / 8)
+    return byteScratch.withUnsafeMutableBytes { byteBuffer in
+      nameScratch.withUnsafeMutableBufferPointer { nameBuffer in
+        body(byteBuffer, nameBuffer)
+      }
+    }
   }
 }
 
@@ -251,6 +399,24 @@ private func productionCallServiceCompositionShape<
   let context = unsafe kernelLargeServiceContext(
     calls: calls, services: services, areas: areas, memory: memory)
   return kernelLargeCallServiceCalls(
+    asynchronous: asynchronous, context: context, memory: memory)
+}
+
+/// Type-level proof that the complete surface factory accepts the production
+/// kernel service context, including its transfer-carrier conformance and
+/// exact retirement stream type.
+private func productionChannelServiceCompositionShape<
+  M: MemoryCallMachine & ServiceCallMachine, Async: ChannelCallCaller
+>(
+  asynchronous: Async,
+  calls: KernelCallContext<M>,
+  services: UnsafePointer<KernelServiceSpace<M.CPU>>,
+  areas: KernelServiceAreas,
+  memory: KernelLargeChannelMemory<M>
+) -> KernelLargeChannelServiceCalls<M, Async> {
+  let context = unsafe kernelLargeServiceContext(
+    calls: calls, services: services, areas: areas, memory: memory)
+  return kernelLargeChannelServiceCalls(
     asynchronous: asynchronous, context: context, memory: memory)
 }
 
@@ -393,6 +559,286 @@ final class LargeServiceCallsTests: XCTestCase {
     XCTAssertEqual(provider.context.receiveMarker, 0)
     XCTAssertEqual(witness.entries, 1)
     XCTAssertEqual(witness.depth, 0)
+  }
+
+  /// The complete surface is composition glue, so its central invariant is
+  /// canonical-context ownership: even operations that fail in their leaf
+  /// provider write back the value-backed context state they advanced. This
+  /// test deliberately uses failing namespace/table probes; exact successful
+  /// byte transfer, service parking and handle destruction behavior remains
+  /// covered by the leaf-provider tests.
+  func testCompleteSurfaceSharesOneContextAcrossByteCallServiceAndHandleHalves() {
+    let witness = ServiceSerializationWitness()
+    let state = makeServiceProbeState()
+    defer { destroyServiceProbeState(state) }
+    guard let handles = ServiceProbeHandleState() else {
+      return XCTFail("probe handle table was refused")
+    }
+    var context = serviceProbeContext(witness: witness, state: state)
+    context.handles = handles
+    var provider = LargeChannelServiceCalls(
+      asynchronous: ServiceProbeAsyncCaller(), context: context,
+      lifecycle: handles.lifecycle, serialization: witness)
+
+    let writeWords: [UInt64] = [999, 0, 0, 0, 0]
+    let writeResult = writeWords.withUnsafeBufferPointer {
+      unsafe provider.invoke(number: TarwinCall.channelWrite, words: $0)
+    }
+    XCTAssertEqual(writeResult.status, syscallStatus(2, 1))
+    XCTAssertEqual(provider.context.pairAccesses, 1)
+    XCTAssertEqual(provider.memory.captures, 0)
+
+    let callWords: [UInt64] = [1, 4096, 24, 0, 0, 8192, 128, 0, 0, 0, 0, 0]
+    let callResult = callWords.withUnsafeBufferPointer {
+      unsafe provider.invoke(number: TarwinCall.channelCall, words: $0)
+    }
+    XCTAssertEqual(callResult.status, syscallStatus(23, 1))
+    XCTAssertEqual(provider.context.blockingStarts, 1)
+    XCTAssertEqual(provider.context.receiveMarker, 1)
+    XCTAssertEqual(provider.asynchronous.portUses, 0)
+
+    let replyWords: [UInt64] = [1, 77, 4096, 24, 0, 0]
+    let replyResult = replyWords.withUnsafeBufferPointer {
+      unsafe provider.invoke(number: TarwinCall.serviceReply, words: $0)
+    }
+    XCTAssertEqual(replyResult.status, 0)
+    XCTAssertEqual(provider.context.replyCount, 1)
+    XCTAssertEqual(provider.context.replySawMarker, 1)
+    XCTAssertEqual(provider.context.memory.outputUses, 1)
+    XCTAssertEqual(provider.memory.outputUses, 1)
+
+    let closeResult = [UInt64(77)].withUnsafeBufferPointer {
+      unsafe provider.invoke(number: TarwinCall.handleClose, words: $0)
+    }
+    XCTAssertEqual(closeResult.status, syscallStatus(2, 1))
+    XCTAssertEqual(provider.context.writerAccesses, 1)
+
+    let empty = UnsafeBufferPointer<UInt64>(start: nil, count: 0)
+    let createResult = unsafe provider.invoke(number: TarwinCall.channelCreate, words: empty)
+    XCTAssertEqual(createResult.status, syscallStatus(30, 1))
+    XCTAssertEqual(provider.context.createAccesses, 1)
+
+    XCTAssertEqual(provider.context.pairAccesses, 1)
+    XCTAssertEqual(provider.context.readAccesses, 0)
+    XCTAssertEqual(handles.lifecycle.invalidated, [])
+  }
+
+  /// A real byte-channel write/read pair proves the piece independent leaf
+  /// compositions cannot preserve: the transfer owner advanced by capture,
+  /// consumption, read and release is written back into the same canonical
+  /// context value after every invocation.
+  func testCompleteSurfaceWritesBackByteTransferOwnerAcrossWriteAndRead() {
+    let witness = ServiceSerializationWitness()
+    let state = makeServiceProbeState()
+    defer { destroyServiceProbeState(state) }
+    guard let handles = ServiceProbeHandleState() else {
+      return XCTFail("probe handle table was refused")
+    }
+    let harness = LargeChannelHarness()
+    var context = serviceProbeContext(witness: witness, state: state)
+    context.handles = handles
+    context.channels = harness
+    context.memory = ServiceCopyingUserInput(words: [:], range: 0..<(UInt64(1) << 47))
+    var provider = LargeChannelServiceCalls(
+      asynchronous: ServiceProbeAsyncCaller(), context: context,
+      lifecycle: handles.lifecycle, serialization: witness)
+    let writeEnd = harness.handle(0)
+    let readEnd = harness.handle(1)
+    let payload = UnsafeMutableRawBufferPointer.allocate(byteCount: 16 * 1024, alignment: 4096)
+    defer { payload.deallocate() }
+    payload.initializeMemory(as: UInt8.self, repeating: 41)
+    let address = UInt64(UInt(bitPattern: payload.baseAddress))
+
+    let writeResult = [writeEnd, address, 16 * 1024, 0, 0].withUnsafeBufferPointer {
+      unsafe provider.invoke(number: TarwinCall.channelWrite, words: $0)
+    }
+
+    XCTAssertEqual(writeResult.status, 0)
+    XCTAssertEqual(provider.context.transfers.base.captures, 1)
+    XCTAssertEqual(provider.context.transfers.base.releases, [])
+
+    let readResult = [readEnd, 8192, 16 * 1024, 0, 0].withUnsafeBufferPointer {
+      unsafe provider.invoke(number: TarwinCall.channelRead, words: $0)
+    }
+
+    XCTAssertEqual(readResult.status, 0)
+    XCTAssertEqual(readResult.first, 16 * 1024)
+    XCTAssertEqual(readResult.second, 0)
+    XCTAssertEqual(provider.context.transfers.base.captures, 1)
+    XCTAssertEqual(provider.context.transfers.base.releases, [101])
+    XCTAssertEqual(provider.memory.outputUses, 1)
+    XCTAssertEqual(provider.context.memory.outputUses, 1)
+    XCTAssertEqual(provider.context.settlementCalls, 2)
+    XCTAssertEqual(provider.context.settlementDepths, [0, 0])
+  }
+
+  /// Creation and handle leaf operations touch no message memory: their user
+  /// copies happen outside object locks and closing a channel only enqueues
+  /// settlement. They therefore do not enter memory serialization, but they
+  /// still run the deferred settlement edge afterward. A serialization
+  /// refusal cannot refuse an operation that never needed serialization.
+  func testCompleteSurfaceLeavesCreateAndHandleOutsideMemorySerialization() {
+    let witness = ServiceSerializationWitness()
+    let state = makeServiceProbeState()
+    defer { destroyServiceProbeState(state) }
+    guard let handles = ServiceProbeHandleState() else {
+      return XCTFail("probe handle table was refused")
+    }
+    var context = serviceProbeContext(witness: witness, state: state)
+    context.handles = handles
+    var provider = LargeChannelServiceCalls(
+      asynchronous: ServiceProbeAsyncCaller(), context: context,
+      lifecycle: handles.lifecycle, serialization: witness)
+
+    let closeResult = [UInt64(77)].withUnsafeBufferPointer {
+      unsafe provider.invoke(number: TarwinCall.handleClose, words: $0)
+    }
+    XCTAssertEqual(closeResult.status, syscallStatus(2, 1))
+    XCTAssertEqual(provider.context.writerAccesses, 1)
+    XCTAssertEqual(witness.entries, 0)
+    XCTAssertEqual(provider.context.settlementCalls, 1)
+
+    let empty = UnsafeBufferPointer<UInt64>(start: nil, count: 0)
+    let createResult = unsafe provider.invoke(number: TarwinCall.channelCreate, words: empty)
+    XCTAssertEqual(createResult.status, syscallStatus(30, 1))
+    XCTAssertEqual(provider.context.createAccesses, 1)
+    XCTAssertEqual(witness.entries, 0)
+    XCTAssertEqual(provider.context.settlementCalls, 2)
+
+    witness.refuses = true
+    let refusedClose = [UInt64(77)].withUnsafeBufferPointer {
+      unsafe provider.invoke(number: TarwinCall.handleClose, words: $0)
+    }
+    XCTAssertEqual(refusedClose.status, syscallStatus(2, 1))
+    XCTAssertEqual(provider.context.writerAccesses, 2)
+    XCTAssertEqual(provider.context.settlementCalls, 3)
+
+    let refusedCreate = unsafe provider.invoke(number: TarwinCall.channelCreate, words: empty)
+    XCTAssertEqual(refusedCreate.status, syscallStatus(30, 1))
+    XCTAssertEqual(provider.context.createAccesses, 2)
+    XCTAssertEqual(witness.entries, 0)
+    XCTAssertEqual(witness.depth, 0)
+    XCTAssertEqual(provider.context.settlementCalls, 4)
+  }
+
+  /// The complete surface publishes the exact wire arities of every leaf it
+  /// owns and no arity for foreign calls.
+  func testCompleteSurfacePublishesExactArgumentCounts() {
+    let witness = ServiceSerializationWitness()
+    let state = makeServiceProbeState()
+    defer { destroyServiceProbeState(state) }
+    guard let handles = ServiceProbeHandleState() else {
+      return XCTFail("probe handle table was refused")
+    }
+    var context = serviceProbeContext(witness: witness, state: state)
+    context.handles = handles
+    let provider = LargeChannelServiceCalls(
+      asynchronous: ServiceProbeAsyncCaller(), context: context,
+      lifecycle: handles.lifecycle, serialization: witness)
+
+    XCTAssertEqual(provider.argumentCount(for: TarwinCall.channelCreate), 0)
+    XCTAssertEqual(provider.argumentCount(for: TarwinCall.channelWrite), 5)
+    XCTAssertEqual(provider.argumentCount(for: TarwinCall.channelRead), 5)
+    XCTAssertEqual(provider.argumentCount(for: TarwinCall.channelPeek), 1)
+    XCTAssertEqual(provider.argumentCount(for: TarwinCall.channelCall), 12)
+    XCTAssertEqual(provider.argumentCount(for: TarwinCall.serviceReceive), 6)
+    XCTAssertEqual(provider.argumentCount(for: TarwinCall.serviceReply), 6)
+    XCTAssertEqual(provider.argumentCount(for: TarwinCall.handleClose), 1)
+    XCTAssertEqual(provider.argumentCount(for: TarwinCall.handleCloseMany), 2)
+    XCTAssertEqual(provider.argumentCount(for: TarwinCall.handleDuplicate), 2)
+    XCTAssertEqual(provider.argumentCount(for: TarwinCall.handleInfo), 2)
+    XCTAssertEqual(provider.argumentCount(for: TarwinCall.handleReplace), 2)
+    XCTAssertNil(provider.argumentCount(for: TarwinCall.portCreate))
+    XCTAssertEqual(provider.ownership(of: TarwinCall.channelCall), .unique)
+    XCTAssertEqual(provider.ownership(of: TarwinCall.portCreate), .absent)
+  }
+
+  /// The number-aware tail hook copies only Channel.call's Appendix A.3
+  /// tail. Service, byte-channel and handle calls have no dispatcher tail;
+  /// copying one for them would extend the ABI rather than implement it.
+  func testCompleteSurfaceCopiesOnlyTheChannelCallArgumentTail() {
+    let witness = ServiceSerializationWitness()
+    let state = makeServiceProbeState()
+    defer { destroyServiceProbeState(state) }
+    guard let handles = ServiceProbeHandleState() else {
+      return XCTFail("probe handle table was refused")
+    }
+    var context = serviceProbeContext(witness: witness, state: state)
+    context.handles = handles
+    let tail: UInt64 = 6144
+    let input = ServiceCopyingUserInput(words: [
+      tail: 11, tail + 8: 22, tail + 16: 33, tail + 24: 44, tail + 32: 55,
+    ])
+    context.memory = input
+    var provider = LargeChannelServiceCalls(
+      asynchronous: ServiceProbeAsyncCaller(), context: context,
+      lifecycle: handles.lifecycle, serialization: witness)
+    var copiedWords = [UInt64](repeating: 0, count: 5)
+
+    let copied = copiedWords.withUnsafeMutableBufferPointer { storage in
+      unsafe provider.copyUserWords(
+        number: TarwinCall.channelCall, from: tail, into: storage)
+    }
+
+    XCTAssertTrue(copied)
+    XCTAssertEqual(copiedWords, [11, 22, 33, 44, 55])
+    XCTAssertEqual(provider.memory.captures, 1)
+    XCTAssertEqual(provider.context.memory.captures, 1)
+
+    for number in [
+      TarwinCall.channelWrite, TarwinCall.channelRead, TarwinCall.channelPeek,
+      TarwinCall.serviceReceive, TarwinCall.serviceReply, TarwinCall.handleClose,
+      TarwinCall.handleCloseMany,
+    ] {
+      let refused = copiedWords.withUnsafeMutableBufferPointer { storage in
+        unsafe provider.copyUserWords(number: number, from: tail, into: storage)
+      }
+      XCTAssertFalse(refused)
+    }
+    XCTAssertEqual(provider.memory.captures, 1)
+  }
+
+  /// End-to-end dispatch of the complete surface uses the number-aware hook:
+  /// aarch64's eight direct words put the tail address in logical word seven,
+  /// and the zero port word inside that tail selects the blocking form.
+  func testDispatchGathersChannelCallTailThroughCompleteSurface() {
+    let witness = ServiceSerializationWitness()
+    let state = makeServiceProbeState()
+    defer { destroyServiceProbeState(state) }
+    guard let handles = ServiceProbeHandleState() else {
+      return XCTFail("probe handle table was refused")
+    }
+    var context = serviceProbeContext(witness: witness, state: state)
+    context.handles = handles
+    let tail: UInt64 = 6144
+    let input = ServiceCopyingUserInput(words: [
+      tail: 0,
+      tail + 8: 0,
+      tail + 16: 999,
+      tail + 24: 0,
+      tail + 32: 0,
+    ])
+    context.memory = input
+    var provider = LargeChannelServiceCalls(
+      asynchronous: ServiceProbeAsyncCaller(), context: context,
+      lifecycle: handles.lifecycle, serialization: witness)
+    let registers = CallRegisters(1, 4096, 24, 0, 0, 8192, 128, tail)
+    var scratch = [UInt64](repeating: 0, count: 12)
+
+    let outcome = scratch.withUnsafeMutableBufferPointer { storage in
+      dispatchCall(
+        isa: .aarch64, savedPC: 0x1004, libraryCode: 0x1000..<0x1010,
+        userRange: 4096..<65_536, number: TarwinCall.channelCall,
+        registers: registers, scratch: storage, provider: &provider)
+    }
+
+    guard case .returned(let result) = outcome else {
+      return XCTFail("the complete surface must dispatch Channel.call")
+    }
+    XCTAssertEqual(result.status, syscallStatus(23, 1))
+    XCTAssertEqual(provider.context.blockingStarts, 1)
+    XCTAssertEqual(provider.memory.captures, 1)
+    XCTAssertEqual(provider.asynchronous.portUses, 0)
   }
 
   /// Channel.call's twelve logical words never fit one target's register

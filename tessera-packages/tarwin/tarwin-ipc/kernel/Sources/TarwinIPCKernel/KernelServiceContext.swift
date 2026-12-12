@@ -391,6 +391,12 @@ public struct KernelServiceContext<
   /// Carry out pending channel closes, at most `settleLimit`, tearing down
   /// the service state of each closed end on this CPU and notifying the
   /// CPUs that hold the rest. The caller holds no table or channel lock.
+  /// The transfer owner supplies the memory serialization for the whole
+  /// settlement piece before the first channel lock. That serialization is
+  /// entered and left inside the scheduler-state body, never across the
+  /// direct switch `onCPU` may perform after the body returns. A
+  /// serialization refusal leaves the work queued for a later settlement
+  /// edge and reports zero.
   // Invariant: `services`, its channel space and the object space are the
   // pinned storage the initializers were promised. A notified or closed
   // header is a live end of a pair whose lock is held.
@@ -406,20 +412,23 @@ public struct KernelServiceContext<
     let routed = self.transfers
     var transfers = self.transfers
     var lifecycle = calls.withWriter { _, lifecycle in lifecycle }
-    let (count, _) = machine.onCPU(deadline: .max) { cpu, index in
-      unsafe channels.pointee.settle(
-        limit: limit, cpu: machine.cpuSlot, transfers: &transfers,
-        retire: { unsafe lifecycle.retire($0) },
-        notify: { unsafe publishChannelSignals(objects, machine, $0) },
-        closed: { header, pair in
-          unsafe services.pointee.endpointClosed(
-            header, pair: pair, cpu: &cpu, on: index, now: machine.monotonic(),
-            retire: { unsafe lifecycle.retire($0) }, notify: { machine.notifyService(cpu: $0) })
-          unsafe Self.route(
-            routing, &pair, objects, machine, routed, retire: { unsafe lifecycle.retire($0) })
-        })
+    let settled = machine.onCPU(deadline: .max) { cpu, index in
+      transfers.channelSettlementSerialized { owner in
+        unsafe channels.pointee.settle(
+          limit: limit, cpu: machine.cpuSlot, transfers: &owner,
+          retire: { unsafe lifecycle.retire($0) },
+          notify: { unsafe publishChannelSignals(objects, machine, $0) },
+          closed: { header, pair in
+            unsafe services.pointee.endpointClosed(
+              header, pair: pair, cpu: &cpu, on: index, now: machine.monotonic(),
+              retire: { unsafe lifecycle.retire($0) }, notify: { machine.notifyService(cpu: $0) })
+            unsafe Self.route(
+              routing, &pair, objects, machine, routed, retire: { unsafe lifecycle.retire($0) })
+          })
+      }
     }
     self.transfers = transfers
+    guard let count = settled.0 else { return 0 }
     return count
   }
 
@@ -1265,6 +1274,20 @@ extension KernelServiceContext {
   public mutating func retirement() -> KernelRetirement<M> {
     calls.withWriter { _, lifecycle in lifecycle }
   }
+
+  /// Preserve every mutable piece the unsettled channel context advanced.
+  /// The transfer owner is value state at the large-message composition edge:
+  /// losing its mutation here would drop capture-token accounting when a
+  /// routed close releases copy-on-write payloads, even though the fixed
+  /// object storage behind the owner is shared. Routing and buffer-account
+  /// values are written back as one piece for the same reason.
+  @_semantics("tarwin.context.any")
+  private mutating func writeBackPlain(_ plain: KernelChannelContext<M, Transfers>) {
+    calls = plain.calls
+    transfers = plain.transfers
+    routing = plain.routing
+    buffers = plain.buffers
+  }
 }
 
 extension KernelServiceContext: ChannelCreateContext {
@@ -1276,6 +1299,7 @@ extension KernelServiceContext: ChannelCreateContext {
     // Invariant: `plain` is this context's own copy of the channel
     // machinery, exclusively held here.
     let result = unsafe plain.withNewChannel(body)
+    writeBackPlain(plain)
     settle()
     return result
   }
@@ -1291,6 +1315,7 @@ extension KernelServiceContext: ChannelNamespace {
     // Invariant: `plain` is this context's own copy of the channel
     // machinery, exclusively held here.
     let result = unsafe plain.withPair(named: name, body)
+    writeBackPlain(plain)
     settle()
     return result
   }
@@ -1323,5 +1348,200 @@ extension KernelServiceContext: HandleCallContext {
     let result = calls.withRead(body)
     settle()
     return result
+  }
+}
+
+
+// MARK: Deferred settlement over the same service context
+
+extension KernelServiceContext {
+  /// `withNewChannel`, leaving pending close settlement to the caller. The
+  /// settlement that follows a large-message leaf may cancel a donation and
+  /// reach the scheduler boundary, so it runs outside that leaf's memory
+  /// serialization.
+  // Invariant: exactly `withNewChannel` except that close work is deferred.
+  mutating func withNewChannelDeferringSettlement(
+    _ body: (UnsafePointer<ObjectHeader>, UnsafePointer<ObjectHeader>, inout HandleTable) ->
+      CallResult
+  ) -> CallResult {
+    var plain = self.plain
+    let result = unsafe plain.withNewChannel(body)
+    writeBackPlain(plain)
+    return result
+  }
+
+  /// `withPair`, leaving pending close settlement to the caller, as above.
+  // Invariant: exactly `withPair` except that close work is deferred.
+  mutating func withPairDeferringSettlement(
+    named name: UInt64,
+    _ body: (inout ChannelPair, inout HandleTable, (UnsafePointer<ObjectHeader>) -> Void) ->
+      CallResult
+  ) -> CallResult {
+    var plain = self.plain
+    let result = unsafe plain.withPair(named: name, body)
+    writeBackPlain(plain)
+    return result
+  }
+}
+
+/// A service context whose byte-channel, creation and handle-table leaf
+/// operations defer close settlement while its synchronous service operations
+/// keep their exact scheduler behavior.
+///
+/// This split exists for the large-message memory mutex. A byte write,
+/// channel creation or handle close is nonblocking until its deferred close
+/// settlement; cancelling a donated service call in that settlement can make
+/// the scheduler boundary switch threads. A complete provider therefore runs
+/// the leaf with settlement suppressed and calls
+/// `settleDeferredChannelCloses` afterward, outside any memory serialization
+/// the leaf used. Service.receive, Service.reply and
+/// Channel.call forward to the underlying service context unchanged: their
+/// capture work is serialized only at the memory edges and never across a
+/// park or direct switch.
+public struct KernelDeferredSettlementServiceContext<
+  M: ServiceCallMachine, Memory: ChannelUserInput & ChannelUserOutput,
+  Transfers: ChannelPageTransfers
+> {
+  /// The canonical synchronous-service context. All service and scheduler
+  /// operations forward to this value in place.
+  public var service: KernelServiceContext<M, Memory, Transfers>
+
+  public init(service: KernelServiceContext<M, Memory, Transfers>) {
+    self.service = service
+  }
+
+  /// The activation memory owner stored by the canonical context.
+  public var memory: Memory {
+    get { service.memory }
+    set { service.memory = newValue }
+  }
+
+  /// The transfer owner stored by the canonical context.
+  public var transfers: Transfers {
+    get { service.transfers }
+    set { service.transfers = newValue }
+  }
+
+  public var userRange: Range<UInt64> { service.userRange }
+
+  /// Run the close settlement deferred by the leaf operations. Memory
+  /// serialization inside this settlement is scoped by the transfer owner;
+  /// this function itself is called outside any serialization the leaf used.
+  @discardableResult
+  public mutating func settleDeferredChannelCloses() -> Int {
+    service.settle()
+  }
+}
+
+extension KernelDeferredSettlementServiceContext: ChannelCreateContext {
+  public mutating func withNewChannel(
+    _ body: (UnsafePointer<ObjectHeader>, UnsafePointer<ObjectHeader>, inout HandleTable) ->
+      CallResult
+  ) -> CallResult {
+    unsafe service.withNewChannelDeferringSettlement(body)
+  }
+}
+
+extension KernelDeferredSettlementServiceContext: ChannelNamespace {
+  public mutating func withPair(
+    named name: UInt64,
+    _ body: (inout ChannelPair, inout HandleTable, (UnsafePointer<ObjectHeader>) -> Void) ->
+      CallResult
+  ) -> CallResult {
+    unsafe service.withPairDeferringSettlement(named: name, body)
+  }
+}
+
+extension KernelDeferredSettlementServiceContext: HandleCallContext {
+  public mutating func readWords(
+    from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>
+  ) -> Bool {
+    unsafe service.calls.readWords(from: address, into: destination)
+  }
+
+  public mutating func writeBytes(to address: UInt64, from source: UnsafeRawBufferPointer) -> Bool {
+    unsafe service.calls.writeBytes(to: address, from: source)
+  }
+
+  public mutating func withWriter<R>(
+    _ body: (inout HandleTable, inout KernelRetirement<M>) -> R
+  ) -> R {
+    service.calls.withWriter(body)
+  }
+
+  public mutating func withRead<R>(
+    _ body: (HandleReadView, inout KernelRetirement<M>) -> R
+  ) -> R {
+    service.calls.withRead(body)
+  }
+}
+
+extension KernelDeferredSettlementServiceContext: BlockingChannelCallCaller {
+  public mutating func authorizeChannel(_ name: UInt64) -> UInt32 {
+    service.authorizeChannel(name)
+  }
+
+  public mutating func startCall(
+    channel: UInt64, parameters: ChannelCallParameters, deadline: UInt64
+  ) -> BlockingCallStart {
+    service.startCall(channel: channel, parameters: parameters, deadline: deadline)
+  }
+
+  public mutating func parkCaller(_ wait: BlockingCallWait) -> BlockingCallWake {
+    service.parkCaller(wait)
+  }
+
+  public mutating func collectCall(_ wait: BlockingCallWait) -> BlockingCallCollect {
+    service.collectCall(wait)
+  }
+
+  public mutating func endCall(_ wait: BlockingCallWait) {
+    service.endCall(wait)
+  }
+}
+
+extension KernelDeferredSettlementServiceContext: ServiceReceiveContext {
+  public mutating func preflightReceive(channel: UInt64) -> ServiceCallError? {
+    service.preflightReceive(channel: channel)
+  }
+
+  public mutating func receive(
+    channel: UInt64, request: UInt64, requestCapacity: UInt64,
+    requestHandles: UInt64, requestHandleCapacity: UInt32, deadline: UInt64
+  ) -> ServiceReceiveOutcome {
+    service.receive(
+      channel: channel, request: request, requestCapacity: requestCapacity,
+      requestHandles: requestHandles, requestHandleCapacity: requestHandleCapacity,
+      deadline: deadline)
+  }
+}
+
+extension KernelDeferredSettlementServiceContext: ServiceReplyContext {
+  public mutating func preflightReply(channel: UInt64) -> ServiceCallError? {
+    service.preflightReply(channel: channel)
+  }
+
+  public mutating func reply(
+    channel: UInt64, transaction: UInt64, response: UInt64, responseCount: UInt64,
+    responseHandles: UInt64, responseHandleCount: UInt32
+  ) -> ServiceReplyOutcome {
+    service.reply(
+      channel: channel, transaction: transaction, response: response,
+      responseCount: responseCount, responseHandles: responseHandles,
+      responseHandleCount: responseHandleCount)
+  }
+
+  public mutating func replyAndReceive(
+    channel: UInt64, transaction: UInt64, response: UInt64, responseCount: UInt64,
+    responseHandles: UInt64, responseHandleCount: UInt32,
+    request: UInt64, requestCapacity: UInt64,
+    requestHandles: UInt64, requestHandleCapacity: UInt32
+  ) -> ServiceReplyReceiveOutcome {
+    service.replyAndReceive(
+      channel: channel, transaction: transaction, response: response,
+      responseCount: responseCount, responseHandles: responseHandles,
+      responseHandleCount: responseHandleCount,
+      request: request, requestCapacity: requestCapacity,
+      requestHandles: requestHandles, requestHandleCapacity: requestHandleCapacity)
   }
 }

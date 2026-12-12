@@ -460,6 +460,34 @@ final class SerializationAndPlanTests: XCTestCase {
     XCTAssertEqual(witness.depth, 0)
   }
 
+  /// Deferred close settlement uses the serialization carried by the
+  /// production transfer owner and receives that same owner inout, so the
+  /// captures a close releases remain one value-owned account.
+  func testSerializedTransferOwnerSerializesSettlementAroundTheSameOwner() {
+    let witness = SerializationWitness()
+    let state = makeLargePrecaptureState()
+    defer { destroyLargePrecaptureState(state) }
+    var owner = unsafe SerializedLargeMessagePrecapturingTransfers(
+      base: OwnerProbeTransfers(), state: state, serialization: witness)
+    var depthInside = 0
+
+    let captured = owner.channelSettlementSerialized { settlement in
+      depthInside = witness.depth
+      return settlement.captureCopyOnWrite(address: 4096, byteCount: 16 * 1024)
+    }
+
+    XCTAssertEqual(captured, .captured(101))
+    XCTAssertEqual(depthInside, 1)
+    XCTAssertEqual(owner.base.captures, 1)
+    XCTAssertEqual(witness.entries, 1)
+    XCTAssertEqual(witness.depth, 0)
+
+    witness.refuses = true
+    XCTAssertNil(owner.channelSettlementSerialized { _ in 1 })
+    XCTAssertEqual(owner.base.captures, 1)
+    XCTAssertEqual(witness.entries, 1)
+  }
+
   func testPayloadPathChoosesChannelCopySnapshotAndMemoryObject() {
     XCTAssertEqual(
       largeMessagePayloadPath(address: 4096, byteCount: 16 * 1024 - 1, pageSize: 4096),

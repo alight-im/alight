@@ -1,7 +1,9 @@
 import TarwinCallKernel
+import TarwinChannelCalls
 import TarwinIPCObservers
 import TarwinIPCKernel
 import TarwinMemoryKernel
+import TarwinMM
 
 /// The production synchronous-service context over the large-message memory
 /// composition. The machine is one native kernel machine conforming both to
@@ -102,4 +104,119 @@ public func kernelLargeCallServiceCalls<
   LargeCallServiceCalls(
     asynchronous: asynchronous, context: context, serialization: memory.serialization,
     input: memory.inputOutput)
+}
+
+// KernelServiceContext already exposes its stored transfer owner under the
+// protocol's exact name. Declaring the carrier conformance here keeps the
+// IPC kernel package independent of the memory-manager composition while
+// letting the complete large-message surface exchange that owner inout.
+extension KernelServiceContext: LargeMessageTransferCarrier, LargeMessageMemoryCarrier {}
+
+/// The deferred-settlement production context used by the complete surface.
+public typealias KernelLargeDeferredServiceContext<M: MemoryCallMachine & ServiceCallMachine> =
+  KernelDeferredSettlementServiceContext<
+    M, KernelLargeChannelUserMemory<M>, KernelLargeMessageTransfers<M>
+  >
+
+extension KernelDeferredSettlementServiceContext: LargeMessageTransferCarrier,
+  LargeMessageMemoryCarrier, LargeChannelSettlementContext
+{
+  public mutating func settleLargeChannelCloses() -> Int {
+    settleDeferredChannelCloses()
+  }
+}
+
+/// The complete native channel, service and handle surface over one
+/// production synchronous-service context. Its memory value is the joined
+/// activation input/output lease and its transfer owner is the context's own
+/// per-thread precapturing owner, so byte operations, handle closes,
+/// Channel.call and Service.receive/reply advance one canonical value. The
+/// deferred context keeps close settlement outside the byte/create/handle
+/// leaf and outside its memory serialization while forwarding the synchronous
+/// service operations unchanged.
+public typealias KernelLargeChannelServiceCalls<
+  M: MemoryCallMachine & ServiceCallMachine, Async: ChannelCallCaller
+> = LargeChannelServiceCalls<
+  Async, KernelLargeDeferredServiceContext<M>, KernelLargeChannelUserMemory<M>,
+  KernelLargeMessageSerialization<M>
+>
+
+/// Build the complete provider over the canonical production service
+/// context. The lifecycle stream and activation memory owner are derived
+/// from that same context before the first invocation; afterwards the
+/// provider writes every value back together, including pinning and
+/// retirement mutations made by a byte-channel transfer or a handle close.
+public func kernelLargeChannelServiceCalls<
+  M: MemoryCallMachine & ServiceCallMachine, Async: ChannelCallCaller
+>(
+  asynchronous: Async,
+  context: KernelLargeServiceContext<M>,
+  memory: KernelLargeChannelMemory<M>
+) -> KernelLargeChannelServiceCalls<M, Async> {
+  var context = context
+  let lifecycle = context.retirement()
+  let deferred = KernelLargeDeferredServiceContext<M>(service: context)
+  return LargeChannelServiceCalls(
+    asynchronous: asynchronous, context: deferred,
+    lifecycle: lifecycle, serialization: memory.serialization)
+}
+
+/// Lease one calling context's complete large-message memory and run `body`
+/// with the complete production channel/service/handle provider over it.
+///
+/// This is the activation composition a native trap dispatcher uses when the
+/// calling thread has a service context. `captureSpace`, `outputSpace`,
+/// `pinSpace`, `captureTable`, `precapture`, `frameBase` and `mapping` have
+/// exactly the pinned-store and slot-exclusion contracts of
+/// `withKernelLargeChannelMemory`; `services` and the storage backing
+/// `areas` have the pinned-service-space contract of `KernelServiceContext`.
+/// The omitted slots are the machine thread slot, exact for a hardware
+/// thread executing one activation at a time.
+///
+/// The provider exists only inside `body`: its user-memory value borrows the
+/// capture and output leases, its transfer owner shares the caller-pinned
+/// precapture cell and its context names the pinned service space. Nil means
+/// a memory lease could not be taken or the calling process has no live
+/// memory-manager address space; in that case no service, channel or handle
+/// invocation is attempted through this surface.
+// Invariant: all pinned-store promises of `withKernelLargeChannelMemory`,
+// `kernelLargeServiceContext` and `kernelLargeChannelServiceCalls` are the
+// caller's. The provider is handed on only inside the lease body.
+@_semantics("tarwin.context.any")
+public func withKernelLargeChannelServiceCalls<
+  M: MemoryCallMachine & ServiceCallMachine,
+  Async: ChannelCallCaller,
+  R
+>(
+  calls: KernelCallContext<M>,
+  memorySpace: UnsafePointer<KernelMemorySpace<M.MemoryLock>>,
+  captureSpace: borrowing ChannelCaptureSpace,
+  outputSpace: borrowing ChannelOutputSpace,
+  pinSpace: borrowing LargeChannelOutputPinningSpace,
+  captureTable: UnsafeMutablePointer<MessageCaptureTable>,
+  precapture: UnsafeMutablePointer<LargeMessageTransferPrecaptureState>,
+  frameBase: UInt64,
+  mapping: LargeChannelOutputWindowMapping,
+  services: UnsafePointer<KernelServiceSpace<M.CPU>>,
+  areas: KernelServiceAreas,
+  asynchronous: Async,
+  inputSlot: Int? = nil,
+  outputSlot: Int? = nil,
+  settleLimit: Int = 64,
+  _ body: (inout KernelLargeChannelServiceCalls<M, Async>) -> R
+) -> R? {
+  unsafe withKernelLargeChannelMemory(
+    calls: calls, memorySpace: memorySpace,
+    captureSpace: captureSpace, outputSpace: outputSpace, pinSpace: pinSpace,
+    captureTable: captureTable, precapture: precapture,
+    frameBase: frameBase, mapping: mapping,
+    inputSlot: inputSlot, outputSlot: outputSlot
+  ) { memory in
+    let context = unsafe kernelLargeServiceContext(
+      calls: calls, services: services, areas: areas, memory: memory,
+      settleLimit: settleLimit)
+    var provider = kernelLargeChannelServiceCalls(
+      asynchronous: asynchronous, context: context, memory: memory)
+    return body(&provider)
+  }
 }

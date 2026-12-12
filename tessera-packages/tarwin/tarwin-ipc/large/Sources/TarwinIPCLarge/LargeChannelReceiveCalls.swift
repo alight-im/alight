@@ -121,12 +121,18 @@ public struct LargeChannelReceiveCalls<
     }
     guard preflight.status == 0 else { return preflight }
     var input = memory
-    return unsafe input.withWritable(bytes: bytes, names: names) { output, outputNames in
+    let result = unsafe input.withWritable(bytes: bytes, names: names) { output, outputNames in
       guard output.count == Int(byteCount), outputNames.count == Int(nameCount) else {
         return largeChannelFailure(1)
       }
       return unsafe access(name, output: (output, outputNames))
     } ?? largeChannelFailure(1)
+    // Output pinning can be value state as well as fixed kernel storage:
+    // the memory owner is advanced by the pin/reversal attempt even when the
+    // operation fails, and dropping that mutation would desynchronize every
+    // later invocation that copies this provider from a canonical context.
+    memory = input
+    return result
   }
 
   private mutating func access(
