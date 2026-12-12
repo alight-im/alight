@@ -1624,3 +1624,126 @@ private struct ContiguousLargePagePager {
     }
   }
 }
+
+/// §32 "Mappings per process" filled to the exact limit. The limit is a
+/// storage bound by design, so the evidence this adds over the admission
+/// test is that a process can genuinely hold every one of the 1,048,576
+/// mappings the section allows — insertion of ascending bases keeps the
+/// lookup index balanced, exact-base lookup stays correct across the whole
+/// population — and that the mapping one past the limit is the refusal the
+/// section promises, rather than corruption or a wrong-base success.
+@Test func aProcessHoldsExactlyTheMappingsTheLimitAllows() {
+  var objectSlots = [MemoryObjectRecord](repeating: MemoryObjectRecord(), count: 1)
+  var entrySlots = [MemoryObjectPage](repeating: MemoryObjectPage(), count: 2)
+  var pageSlots = [MemoryPageSlot](repeating: MemoryPageSlot(), count: 1)
+  var memoryIndex = MemoryObjectSpaceIndex()
+  let backing = UnsafeMutableRawPointer.allocate(byteCount: 4096, alignment: 4096)
+  defer { backing.deallocate() }
+  objectSlots.withUnsafeMutableBufferPointer { objects in
+    entrySlots.withUnsafeMutableBufferPointer { entries in
+      pageSlots.withUnsafeMutableBufferPointer { pages in
+        let bytes = UnsafeMutableRawBufferPointer(start: backing, count: 4096)
+        guard let memory = MemoryObjectSpace(
+          objects: objects, entries: entries, pages: pages, bytes: bytes,
+          index: &memoryIndex,
+          pageCapacity: 1, pageSize: 4096),
+          let data = memory.create(kind: .anonymous, pages: 1)
+        else {
+          Issue.record("objects")
+          return
+        }
+        // The records are the process's whole mapping allowance. Heap
+        // storage rather than a Swift array keeps the allocation exact;
+        // either way this is the table the section 32 limit sizes.
+        let mappingStorage = UnsafeMutableBufferPointer<MappingRecord>.allocate(
+          capacity: maximumMappingsPerProcess)
+        defer { mappingStorage.deallocate() }
+        var reservationSlots = [ReservationRecord](repeating: ReservationRecord(), count: 1)
+        reservationSlots.withUnsafeMutableBufferPointer { reservations in
+          var addressIndex = UserAddressSpaceIndex()
+          guard let space = UserAddressSpace(
+            mappings: mappingStorage, reservations: reservations, index: &addressIndex,
+            architecture: .x64, userBits: 47)
+          else {
+            Issue.record("space")
+            return
+          }
+          // Every mapping covers the same one-page object at its own
+          // ascending dynamic base inside the ordinary mapping region:
+          // object-relative correctness is not what this fill measures,
+          // and one object keeps the object space out of the measurement.
+          let firstBase = ordinaryMappingRegionBase
+          var placed = 0
+          var ascendingBases = true
+          var exact = true
+          for i in 0..<maximumMappingsPerProcess {
+            let base = firstBase + UInt64(i) * 4096
+            let mapped = space.map(
+              space: memory, object: data, objectOffset: 0, size: 4096,
+              fixedBase: nil, dynamicBase: base, protection: .read,
+              writeRight: false, executeRight: false)
+            guard mapped != nil else { break }
+            if mapped != base { exact = false }
+            if i != 0, let previous = mapped, previous <= firstBase + UInt64(i - 1) * 4096 {
+              ascendingBases = false
+            }
+            placed += 1
+          }
+          #expect(placed == maximumMappingsPerProcess)
+          #expect(exact)
+          #expect(ascendingBases)
+          #expect(addressIndex.activeMappings == maximumMappingsPerProcess)
+          #expect(addressIndex.freeMappings == 0)
+          // The mapping one past the limit is resource-exhaustion refusal:
+          // the address is free and valid in every other respect, so only
+          // the section 32 bound can be what refuses it.
+          let beyondLimit = space.map(
+            space: memory, object: data, objectOffset: 0, size: 4096,
+            fixedBase: nil, dynamicBase: firstBase + UInt64(maximumMappingsPerProcess) * 4096,
+            protection: .read, writeRight: false, executeRight: false)
+          #expect(beyondLimit == nil)
+          // Exact-base lookup across the whole population: the first, a
+          // middle and the last mapping all resolve to the object their
+          // record carries, at protection strength and nowhere else.
+          let middle = maximumMappingsPerProcess / 2
+          for i in [0, middle, maximumMappingsPerProcess - 1] {
+            let base = firstBase + UInt64(i) * 4096
+            let hit = space.lookup(base, write: false, execute: false)
+            #expect(hit?.base == base)
+            #expect(hit?.objectOffset == 0)
+            #expect(hit?.protection == .read)
+            // The interior byte of the page resolves into the same record.
+            let interior = space.lookup(base + 2048, write: false, execute: false)
+            #expect(interior?.base == base)
+            // A write fault on the read-only mapping resolves to nothing.
+            #expect(space.lookup(base, write: true, execute: false) == nil)
+          }
+          // The gap below the first mapping and the page one past the last
+          // resolve to nothing even in a full tree.
+          #expect(space.lookup(firstBase - 4096, write: false, execute: false) == nil)
+          #expect(
+            space.lookup(
+              firstBase + UInt64(maximumMappingsPerProcess) * 4096,
+              write: false, execute: false) == nil)
+          // Removal returns exactly the one record; the freed slot admits
+          // exactly one replacement before the limit binds again.
+          let middleBase = firstBase + UInt64(middle) * 4096
+          #expect(space.unmap(base: middleBase))
+          #expect(addressIndex.freeMappings == 1)
+          #expect(space.lookup(middleBase, write: false, execute: false) == nil)
+          let replacement = space.map(
+            space: memory, object: data, objectOffset: 0, size: 4096,
+            fixedBase: nil, dynamicBase: middleBase, protection: .read,
+            writeRight: false, executeRight: false)
+          #expect(replacement == middleBase)
+          #expect(addressIndex.freeMappings == 0)
+          let stillRefused = space.map(
+            space: memory, object: data, objectOffset: 0, size: 4096,
+            fixedBase: nil, dynamicBase: firstBase + UInt64(maximumMappingsPerProcess) * 4096,
+            protection: .read, writeRight: false, executeRight: false)
+          #expect(stillRefused == nil)
+        }
+      }
+    }
+  }
+}
