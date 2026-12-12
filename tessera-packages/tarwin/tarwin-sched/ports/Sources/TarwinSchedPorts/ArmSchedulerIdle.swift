@@ -13,10 +13,8 @@ public struct ArmSchedulerIdleState: Equatable, Sendable {
   public let scheduler: IdleState
   public let powerState: ArmPSCIPowerState
   /// Whether platform evidence says the CPU's own timer stops in this state.
-  /// Firmware often supplies an always-on or broadcast wake timer instead;
-  /// that replacement is a machine-composition fact, so this port treats a
-  /// stopped local timer as unsafe for a programmed scheduler wake unless a
-  /// future platform boundary proves the replacement exact.
+  /// Such a row is unsafe for a programmed scheduler wake unless the caller
+  /// first proves an independent wake alarm carries that exact deadline.
   public let localTimerStops: Bool
 
   @_semantics("tarwin.context.any")
@@ -103,17 +101,19 @@ public struct ArmSchedulerIdleTable {
   /// Resolve a governor choice before any firmware or architectural wait is
   /// entered. A state that stops the CPU timer cannot be entered while the
   /// scheduler has a programmed wake: entry would erase the very deadline
-  /// that bounded the idle prediction. With no programmed wake the state is
-  /// valid because work wakes remain interrupts.
+  /// that bounded the idle prediction. `independentWakeRegistered` is not
+  /// machine evidence by itself; callers pass it only after an alarm has
+  /// accepted that exact wake. With no programmed wake the state is valid
+  /// because work wakes remain interrupts.
   // Invariant: as `powerState(at:)`; no storage is written.
   @_semantics("tarwin.context.any")
   public func entryResolution(
-    at index: Int?, programmedWake: UInt64?
+    at index: Int?, programmedWake: UInt64?, independentWakeRegistered: Bool = false
   ) -> ArmSchedulerIdleEntryResolution {
     guard let index, let power = powerState(at: index),
       let stopsTimer = localTimerStops(at: index)
     else { return .architecturalWait }
-    if programmedWake != nil, stopsTimer { return .timerUnsafeFallback }
+    if programmedWake != nil, stopsTimer, !independentWakeRegistered { return .timerUnsafeFallback }
     return .enter(power)
   }
 }
@@ -170,6 +170,38 @@ public struct ArmSchedulerIdleLane {
     self.context = context
   }
 
+  /// Decode one firmware idle outcome without taking its shallow fallback.
+  /// The caller performs the fallback only after every independent-wake
+  /// registration used for the entry has been withdrawn, so the alarm chain
+  /// is never held across a shallow wait the firmware entry refused.
+  @_semantics("tarwin.context.any")
+  private func decodeFirmware(
+    _ result: ArmFirmwareIdleOutcome, selected: Int?
+  ) -> (outcome: ArmSchedulerIdleOutcome, fallback: Bool) {
+    switch result {
+    case .woke(let contextLost):
+      return (.firmwareWoke(state: selected ?? -1, contextLost: contextLost), false)
+    case .refused:
+      return (.firmwareRefusedFallback, true)
+    case .failure(let error):
+      return (.firmwareFailureFallback(error), true)
+    case .malformed:
+      return (.malformedFallback, true)
+    }
+  }
+
+  /// Enter one resolved firmware state. The architectural fallback is taken
+  /// inside this helper for the unalarmed lane exactly where the refused
+  /// firmware entry ended.
+  @_semantics("tarwin.context.any")
+  private func enterFirmware(
+    _ power: ArmPSCIPowerState, selected: Int?
+  ) -> ArmSchedulerIdleOutcome {
+    let decoded = decodeFirmware(client.enterIdle(power, context: context), selected: selected)
+    if decoded.fallback { armWaitForInterrupt() }
+    return decoded.outcome
+  }
+
   /// Enter the state selected by the scheduler governor. The caller is the
   /// idle loop with interrupts masked and no scheduler lock held, exactly as
   /// `KernelSchedulerPlatform.waitForInterrupt(plan:)` requires. A nil or
@@ -188,19 +220,48 @@ public struct ArmSchedulerIdleLane {
       armWaitForInterrupt()
       return .timerUnsafeFallback(state: selected ?? -1)
     case .enter(let power):
-      switch client.enterIdle(power, context: context) {
-      case .woke(let contextLost):
-        return .firmwareWoke(state: selected ?? -1, contextLost: contextLost)
-      case .refused:
-        armWaitForInterrupt()
-        return .firmwareRefusedFallback
-      case .failure(let error):
-        armWaitForInterrupt()
-        return .firmwareFailureFallback(error)
-      case .malformed:
-        armWaitForInterrupt()
-        return .malformedFallback
-      }
+      return enterFirmware(power, selected: selected)
+    }
+  }
+
+  /// Enter the selected state with an exact independent wake alarm available
+  /// for a row whose local timer stops. Registration happens before firmware
+  /// entry and withdrawal after every firmware or refusal path, so the deep
+  /// state never runs with its programmed scheduler wake uncarried and the
+  /// alarm is never held across the shallow fallback. If the alarm cannot
+  /// cover the deadline the row remains unsafe and the architectural wait is
+  /// used exactly as in the unalarmed form.
+  @_semantics("tarwin.context.any")
+  public func enter<Alarm: SchedulerIdleWakeAlarm & ~Copyable>(
+    plan: IdleGovernorPlan, cpu: Int, wakeAlarm: inout Alarm
+  ) -> ArmSchedulerIdleOutcome {
+    let selected = plan.state
+    var resolution = table.entryResolution(at: selected, programmedWake: plan.wakeAt)
+    var registered = false
+    if resolution == .timerUnsafeFallback,
+      let wakeAt = plan.wakeAt,
+      wakeAlarm.enteringIdle(on: cpu, wakeAt: wakeAt)
+    {
+      registered = true
+      resolution = table.entryResolution(
+        at: selected, programmedWake: plan.wakeAt, independentWakeRegistered: true)
+    }
+
+    switch resolution {
+    case .architecturalWait:
+      if registered { _ = wakeAlarm.leftIdle(on: cpu) }
+      armWaitForInterrupt()
+      return .architecturalWait
+    case .timerUnsafeFallback:
+      if registered { _ = wakeAlarm.leftIdle(on: cpu) }
+      armWaitForInterrupt()
+      return .timerUnsafeFallback(state: selected ?? -1)
+    case .enter(let power):
+      if !registered { return enterFirmware(power, selected: selected) }
+      let decoded = decodeFirmware(client.enterIdle(power, context: context), selected: selected)
+      _ = wakeAlarm.leftIdle(on: cpu)
+      if decoded.fallback { armWaitForInterrupt() }
+      return decoded.outcome
     }
   }
 }

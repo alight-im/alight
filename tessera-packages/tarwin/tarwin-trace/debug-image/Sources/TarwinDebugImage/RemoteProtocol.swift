@@ -393,6 +393,43 @@ func packetStartsWith(_ n: UInt64, _ get: (UInt64) -> UInt8, _ text: StaticStrin
   return true
 }
 
+enum DebugMemorySearchResult: Equatable, Sendable {
+  case notFound
+  case found(UInt64)
+  case inaccessible
+}
+
+/// Search one exact memory range in ascending address order. A read failure
+/// is not absence evidence: the debugger asked for proof over the whole range,
+/// and an unreadable byte may be the first occurrence of the pattern. The
+/// packet itself bounds the pattern; the stopped-machine memory accessor owns
+/// the cost and meaning of every byte read.
+func debugMemorySearch(
+  address: UInt64, length: UInt64, patternBytes: UInt64,
+  patternByte: (UInt64) -> UInt8, readMemory: (UInt64) -> UInt8?
+) -> DebugMemorySearchResult {
+  if patternBytes == 0 || length < patternBytes { return .notFound }
+  var position: UInt64 = 0
+  while position <= length - patternBytes {
+    guard let first = readMemory(address + position) else { return .inaccessible }
+    if first == patternByte(0) {
+      var index: UInt64 = 1
+      var matched = true
+      while index < patternBytes {
+        guard let byte = readMemory(address + position + index) else { return .inaccessible }
+        if byte != patternByte(index) {
+          matched = false
+          break
+        }
+        index += 1
+      }
+      if matched { return .found(address + position) }
+    }
+    position += 1
+  }
+  return .notFound
+}
+
 struct DebugThreadSuffix {
   let present: Bool
   let valid: Bool
@@ -650,11 +687,19 @@ public func handleDebugPacket(
   let command = get(0)
   if session.running {
     // Detach remains valid while the machine is running: it is a connection
-    // operation, not machine evidence or mutation. Every other racing packet
-    // is acknowledged but receives an empty reply without touching a CPU.
+    // operation, not machine evidence or mutation. The framed vCtrlC request
+    // is the packet form of the same protocol interrupt as the bare control-C
+    // byte: the transport returns the exact interruption event to the
+    // composition, whose later synchronous all-CPU stop publishes the stop
+    // reply. Every other racing packet is acknowledged but receives an empty
+    // reply without touching a CPU.
     if command == 68 && n == 1 {  // D
       finishSimpleReply(1, send)
       return .detached
+    }
+    if n == 6 && packetStartsWith(n, get, "vCtrlC") {
+      finishSimpleReply(1, send)
+      return .interrupted
     }
     finishSimpleReply(0, send)
     return .replied
@@ -1194,6 +1239,46 @@ public func handleDebugPacket(
     finishSimpleReply(wrote ? 1 : 2, send)
     return .replied
   }
+  if n >= 17 && packetStartsWith(n, get, "qSearch:memory:") {
+    // qSearch:memory:address;length;pattern. The pattern is binary data after
+    // PacketReader's unescaping, so bytes such as zero, '#' and '}' compare as
+    // themselves rather than as hexadecimal text or wire punctuation.
+    let address = scanHex(n, get, 15)
+    guard address.valid, address.next < n, get(address.next) == 59 else {  // ;
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    let length = scanHex(n, get, address.next + 1)
+    guard length.valid, length.next < n, get(length.next) == 59,  // ;
+      length.next + 1 < n,
+      length.value == 0
+        || length.value - 1 <= 0xffff_ffff_ffff_ffff - address.value
+    else {
+      finishSimpleReply(2, send)
+      return .replied
+    }
+    let patternStart = length.next + 1
+    switch debugMemorySearch(
+      address: address.value, length: length.value, patternBytes: n - patternStart,
+      patternByte: { get(patternStart + $0) }, readMemory: readMemory)
+    {
+    case .notFound:
+      var out = Reply()
+      send(36)
+      out.byte(48, send)  // 0
+      out.finish(send)
+    case .found(let found):
+      var out = Reply()
+      send(36)
+      out.byte(49, send)  // 1
+      out.byte(44, send)  // ,
+      replyHexNumber(&out, found, send)
+      out.finish(send)
+    case .inaccessible:
+      finishSimpleReply(2, send)
+    }
+    return .replied
+  }
   if n >= 5 && packetStartsWith(n, get, "qCRC:") {  // qCRC:address,length
     let address = scanHex(n, get, 5)
     if !address.valid || address.next >= n || get(address.next) != 44 {
@@ -1390,10 +1475,12 @@ public func handleDebugPacket(
     && get(4) == 116
   {  // vCont
     if n == 6 && get(5) == 63 {  // vCont?
-      let reply: InlineArray<9, UInt8> = [118, 67, 111, 110, 116, 59, 99, 59, 115]
+      let reply: InlineArray<11, UInt8> = [
+        118, 67, 111, 110, 116, 59, 99, 59, 115, 59, 114,
+      ]
       var out = Reply()
       send(36)
-      for i in 0..<9 { out.byte(reply[i], send) }
+      for i in 0..<11 { out.byte(reply[i], send) }
       out.finish(send)
       return .replied
     }
@@ -1405,24 +1492,65 @@ public func handleDebugPacket(
     // the rest remain stopped, and action lists would promise independent
     // processor control this transport does not have, so those forms are
     // unsupported rather than approximated.
-    guard n >= 7, get(5) == 59, n == 7 || (n > 8 && get(7) == 58) else {
+    guard n >= 7, get(5) == 59 else {
       finishSimpleReply(0, send)
       return .replied
     }
     let action = get(6)
+    var cursor: UInt64 = 7
+    if action == 114 {  // r start,end
+      // The protocol explicitly permits a degenerate range-step
+      // implementation that performs one instruction step and reports the
+      // stop even when the program counter remains inside the range. That is
+      // exactly the architecture step operation this transport already owns,
+      // so the range bounds are validated as packet evidence and the operation
+      // then takes the single-step path.
+      let rangeStart = scanHex(n, get, 7)
+      guard rangeStart.valid, rangeStart.next < n, get(rangeStart.next) == 44 else {  // ,
+        finishSimpleReply(2, send)
+        return .replied
+      }
+      let rangeEnd = scanHex(n, get, rangeStart.next + 1)
+      guard rangeEnd.valid, rangeEnd.value >= rangeStart.value else {
+        finishSimpleReply(2, send)
+        return .replied
+      }
+      cursor = rangeEnd.next
+    }
     var thread: UInt64 = 0
     var threadSpecified = false
     var allThreads = false
-    if n > 8 {
+    if cursor < n {
+      // A second action begins with ';'. Independent per-thread action lists
+      // are outside the exact all-stop machine transition rather than input
+      // damage, so they remain unsupported. Any other non-colon trailing
+      // punctuation is likewise not one exact action form.
+      guard get(cursor) == 58 else {  // :
+        finishSimpleReply(0, send)
+        return .replied
+      }
       threadSpecified = true
-      if get(8) == 45 {
-        guard n == 10 && get(9) == 49 else {
+      let threadStart = cursor + 1
+      guard threadStart < n else {
+        finishSimpleReply(2, send)
+        return .replied
+      }
+      if get(threadStart) == 45 {
+        if threadStart + 2 < n, get(threadStart + 1) == 49, get(threadStart + 2) == 59 {
+          finishSimpleReply(0, send)
+          return .replied
+        }
+        guard threadStart + 2 == n, get(threadStart + 1) == 49 else {
           finishSimpleReply(2, send)
           return .replied
         }
         allThreads = true
       } else {
-        let scanned = scanHex(n, get, 8)
+        let scanned = scanHex(n, get, threadStart)
+        if scanned.valid, scanned.next < n, get(scanned.next) == 59 {
+          finishSimpleReply(0, send)
+          return .replied
+        }
         guard scanned.valid, scanned.next == n, scanned.value <= threadCount else {
           finishSimpleReply(2, send)
           return .replied
@@ -1447,12 +1575,13 @@ public func handleDebugPacket(
       finishSimpleReply(2, send)
       return .replied
     }
-    if action == 115 {
+    if action == 115 || action == 114 {
       // The all-thread form would require simultaneous single stepping of
       // independent processors; the board's exact evidence is one stepped
-      // processor at a time. A bare step is that same all-thread action under
-      // vCont, not the composition-chosen legacy `s` shorthand.
-      guard n > 8, !allThreads else {
+      // processor at a time. A bare step or range step is that same
+      // all-thread action under vCont, not the composition-chosen legacy `s`
+      // shorthand.
+      guard threadSpecified, !allThreads else {
         finishSimpleReply(0, send)
         return .replied
       }

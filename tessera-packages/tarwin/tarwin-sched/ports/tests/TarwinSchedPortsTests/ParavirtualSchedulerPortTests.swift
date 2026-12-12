@@ -86,7 +86,7 @@ private final class ParavirtualLaneSetFixture {
     -> ParavirtualSchedulerLaneSetAdmission
   {
     lanes.withUnsafeBufferPointer { buffer in
-      unsafe admitParavirtualSchedulerLaneSet<TestParavirtualBarrier>(
+      unsafe admitParavirtualSchedulerLaneSet(
         lanes: buffer, format: format, barrierType: TestParavirtualBarrier.self, into: state, at: 1_000, visited: visited)
     }
   }

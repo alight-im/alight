@@ -208,6 +208,7 @@ public struct DebugTransport: ~Copyable {
         memoryMapRegion: memoryMapRegion,
         send: send)
       if case .startedNoAcknowledge = result { noAcknowledge = true }
+      if case .interrupted = result { interruptRequested = true }
       if case .detached = result { disconnect(resumeAll: resumeAll) }
       return result
     }

@@ -194,6 +194,33 @@ private func serviceProbeContext(
 }
 
 
+/// A user-input probe whose captured words come from a test-controlled
+/// memory image, so the argument-tail gather can be exacted end to end.
+private struct ServiceCopyingUserInput: ChannelUserInput {
+  var words: [UInt64: UInt64]
+  var captures = 0
+  var range: Range<UInt64> = 4096..<65_536
+  var userRange: Range<UInt64> { range }
+
+  mutating func withCaptured(
+    names: Range<UInt64>, bytes: Range<UInt64>?,
+    _ body: (UnsafeBufferPointer<UInt64>, UnsafeRawBufferPointer?) -> CallResult
+  ) -> CallResult? {
+    captures += 1
+    guard names.lowerBound >= userRange.lowerBound,
+      names.upperBound <= userRange.upperBound, names.count % 8 == 0
+    else { return nil }
+    var copy: [UInt64] = []
+    var address = names.lowerBound
+    while address < names.upperBound {
+      guard let word = words[address] else { return nil }
+      copy.append(word)
+      address += 8
+    }
+    return copy.withUnsafeBufferPointer { body($0, nil) }
+  }
+}
+
 /// Type-level proof that the production aliases and constructors accept the
 /// machine intersection they document. The body is compiled but never run:
 /// constructing the pinned kernel spaces is the integration harness's job.
@@ -326,7 +353,8 @@ final class LargeServiceCallsTests: XCTestCase {
     defer { destroyServiceProbeState(state) }
     let context = serviceProbeContext(witness: witness, state: state)
     var provider = LargeCallServiceCalls(
-      asynchronous: ServiceProbeAsyncCaller(), context: context, serialization: witness)
+      asynchronous: ServiceProbeAsyncCaller(), context: context, serialization: witness,
+      input: ServiceCopyingUserInput(words: [:]))
     let words: [UInt64] = [1, 4096, 24, 0, 0, 8192, 128, 0, 0, 0, 0, 0]
 
     let result = words.withUnsafeBufferPointer {
@@ -351,7 +379,8 @@ final class LargeServiceCallsTests: XCTestCase {
     defer { destroyServiceProbeState(state) }
     let context = serviceProbeContext(witness: witness, state: state)
     var provider = LargeCallServiceCalls(
-      asynchronous: ServiceProbeAsyncCaller(), context: context, serialization: witness)
+      asynchronous: ServiceProbeAsyncCaller(), context: context, serialization: witness,
+      input: ServiceCopyingUserInput(words: [:]))
     let words: [UInt64] = [1, 4096, 24, 0, 0, 8192, 128, 0, 0, 0, 9, 4]
 
     let result = words.withUnsafeBufferPointer {
@@ -364,5 +393,126 @@ final class LargeServiceCallsTests: XCTestCase {
     XCTAssertEqual(provider.context.receiveMarker, 0)
     XCTAssertEqual(witness.entries, 1)
     XCTAssertEqual(witness.depth, 0)
+  }
+
+  /// Channel.call's twelve logical words never fit one target's register
+  /// contract, so the complete provider must gather the user-memory argument
+  /// tail or dispatch refuses every form of the call before invocation.
+  /// aarch64 carries eight direct words: the tail holds words seven to
+  /// eleven, and the zero port word selecting the blocking form is in it.
+  func testDispatchGathersBlockingChannelCallTailThroughCompleteProvider() {
+    let witness = ServiceSerializationWitness()
+    let state = makeServiceProbeState()
+    defer { destroyServiceProbeState(state) }
+    let context = serviceProbeContext(witness: witness, state: state)
+    let tail: UInt64 = 6144
+    let input = ServiceCopyingUserInput(words: [
+      tail: 0,
+      tail + 8: 0,
+      tail + 16: 999,
+      tail + 24: 0,
+      tail + 32: 0,
+    ])
+    var provider = LargeCallServiceCalls(
+      asynchronous: ServiceProbeAsyncCaller(), context: context, serialization: witness,
+      input: input)
+    let registers = CallRegisters(1, 4096, 24, 0, 0, 8192, 128, tail)
+    var scratch = [UInt64](repeating: 0, count: 12)
+
+    let outcome = scratch.withUnsafeMutableBufferPointer { storage in
+      dispatchCall(
+        isa: .aarch64, savedPC: 0x1004, libraryCode: 0x1000..<0x1010,
+        userRange: 4096..<65_536, number: TarwinCall.channelCall,
+        registers: registers, scratch: storage, provider: &provider)
+    }
+
+    guard case .returned(let result) = outcome else {
+      return XCTFail("the blocking call must dispatch, not be refused")
+    }
+    XCTAssertEqual(result.status, syscallStatus(23, 1))
+    XCTAssertEqual(provider.context.blockingStarts, 1)
+    XCTAssertEqual(provider.input.captures, 1)
+    XCTAssertEqual(provider.asynchronous.portUses, 0)
+  }
+
+  /// x64 carries six direct words: the tail holds words five to eleven, and
+  /// a nonzero port word in it selects the asynchronous form. The gather is
+  /// the dispatcher's argument copy and never enters the large-message
+  /// serialization.
+  func testDispatchGathersAsynchronousChannelCallTailOnX64() {
+    let witness = ServiceSerializationWitness()
+    let state = makeServiceProbeState()
+    defer { destroyServiceProbeState(state) }
+    let context = serviceProbeContext(witness: witness, state: state)
+    let tail: UInt64 = 6144
+    let input = ServiceCopyingUserInput(words: [
+      tail: 4224,
+      tail + 8: 128,
+      tail + 16: 0,
+      tail + 24: 0,
+      tail + 32: 0,
+      tail + 40: 9,
+      tail + 48: 4,
+    ])
+    var provider = LargeCallServiceCalls(
+      asynchronous: ServiceProbeAsyncCaller(), context: context, serialization: witness,
+      input: input)
+    let registers = CallRegisters(1, 4096, 24, 0, 0, tail)
+    var scratch = [UInt64](repeating: 0, count: 12)
+
+    let outcome = scratch.withUnsafeMutableBufferPointer { storage in
+      dispatchCall(
+        isa: .x64, savedPC: 0x1002, libraryCode: 0x1000..<0x1010,
+        userRange: 4096..<65_536, number: TarwinCall.channelCall,
+        registers: registers, scratch: storage, provider: &provider)
+    }
+
+    guard case .returned(let result) = outcome else {
+      return XCTFail("the asynchronous call must dispatch, not be refused")
+    }
+    XCTAssertEqual(result.status, syscallStatus(2, 1))
+    XCTAssertEqual(provider.asynchronous.portUses, 1)
+    XCTAssertEqual(provider.context.blockingStarts, 0)
+    XCTAssertEqual(provider.input.captures, 1)
+    XCTAssertEqual(witness.entries, 1)
+  }
+
+  /// The copy hook itself: exact words through the immutable-input boundary,
+  /// written back whether the capture succeeds or fails, and a refusal for a
+  /// span outside the user range or memory the image does not hold.
+  func testCompleteProviderCopyUserWordsExactnessAndRefusals() {
+    let witness = ServiceSerializationWitness()
+    let state = makeServiceProbeState()
+    defer { destroyServiceProbeState(state) }
+    let context = serviceProbeContext(witness: witness, state: state)
+    let input = ServiceCopyingUserInput(words: [
+      4096: 11, 4104: 22, 4112: 33, 4120: 44, 4128: 55,
+    ])
+    var provider = LargeCallServiceCalls(
+      asynchronous: ServiceProbeAsyncCaller(), context: context, serialization: witness,
+      input: input)
+    var copiedWords = [UInt64](repeating: 0, count: 5)
+
+    let copied = copiedWords.withUnsafeMutableBufferPointer { storage in
+      provider.copyUserWords(from: 4096, into: storage)
+    }
+
+    XCTAssertTrue(copied)
+    XCTAssertEqual(copiedWords, [11, 22, 33, 44, 55])
+    XCTAssertEqual(provider.input.captures, 1)
+
+    // A span outside the user range is refused by the tail rule before any
+    // capture is attempted: the input is never entered for it.
+    let outOfRange = copiedWords.withUnsafeMutableBufferPointer { storage in
+      provider.copyUserWords(from: 1024, into: storage)
+    }
+    XCTAssertFalse(outOfRange)
+    XCTAssertEqual(provider.input.captures, 1)
+
+    let unmapped = copiedWords.withUnsafeMutableBufferPointer { storage in
+      provider.copyUserWords(from: 8192, into: storage)
+    }
+    XCTAssertFalse(unmapped)
+    XCTAssertEqual(provider.input.captures, 2)
   }
 }

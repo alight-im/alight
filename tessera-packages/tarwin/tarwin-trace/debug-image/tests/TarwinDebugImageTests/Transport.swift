@@ -338,6 +338,17 @@ private func putTransportRegister64(_ value: UInt64, at offset: Int, into regist
 
   result = feed(rspPacket("c"), &transport, &machine, scratch: &scratch, output: &output)
   #expect(result == .resumed)
+  output.removeAll()
+  result = feed(rspPacket("vCtrlC"), &transport, &machine, scratch: &scratch, output: &output)
+  #expect(result == .interrupted)
+  #expect(output == [43] + rspPacket("OK"))
+  output.removeAll()
+  let packetInterruptPublished = transport.machineStopped(send: { output.append($0) })
+  #expect(packetInterruptPublished)
+  #expect(output == rspPacket("S02"))
+
+  result = feed(rspPacket("c"), &transport, &machine, scratch: &scratch, output: &output)
+  #expect(result == .resumed)
   let watchStart = output.count
   let watchPublished = transport.machineStopped(
     cause: .writeWatchpoint(0x2000), send: { output.append($0) })

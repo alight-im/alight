@@ -33,10 +33,13 @@ public typealias KernelLargeBlockingServiceCallCaller<
 /// The complete Channel.call plus Service.receive/Service.reply surface over
 /// one production synchronous-service context. The asynchronous caller remains
 /// a separate edge because its completion-port state is not service state.
+/// The input is the activation's capture/input/output lease, through which
+/// dispatch gathers Channel.call's user-memory argument tail on every target.
 public typealias KernelLargeCallServiceCalls<
   M: MemoryCallMachine & ServiceCallMachine, Async: ChannelCallCaller
 > = LargeCallServiceCalls<
-  Async, KernelLargeServiceContext<M>, KernelLargeMessageSerialization<M>
+  Async, KernelLargeServiceContext<M>, KernelLargeMessageSerialization<M>,
+  KernelLargeChannelUserMemory<M>
 >
 
 /// Construct the production service context from one activation's large
@@ -97,5 +100,6 @@ public func kernelLargeCallServiceCalls<
   memory: KernelLargeChannelMemory<M>
 ) -> KernelLargeCallServiceCalls<M, Async> {
   LargeCallServiceCalls(
-    asynchronous: asynchronous, context: context, serialization: memory.serialization)
+    asynchronous: asynchronous, context: context, serialization: memory.serialization,
+    input: memory.inputOutput)
 }

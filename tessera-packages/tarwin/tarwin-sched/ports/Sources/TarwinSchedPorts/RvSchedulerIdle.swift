@@ -12,9 +12,9 @@ public struct RvSchedulerIdleState: Equatable, Sendable {
   public let scheduler: IdleState
   public let suspendType: RvHartSuspendType
   /// Whether platform evidence says the hart's own timer stops in this
-  /// state. An exact external wake-timer replacement is machine-composition
-  /// evidence outside this port; without it a programmed scheduler wake
-  /// makes the state unsafe.
+  /// state. Such a row is unsafe for a programmed scheduler wake unless the
+  /// caller first proves an independent wake alarm carries that exact
+  /// deadline.
   public let localTimerStops: Bool
 
   @_semantics("tarwin.context.any")
@@ -93,17 +93,19 @@ public struct RvSchedulerIdleTable {
   /// Resolve a governor choice before any firmware or architectural wait is
   /// entered. A programmed wake dominates a row whose local timer stops:
   /// entering it could erase the deadline that made the deep-state
-  /// prediction safe. With no programmed wake the state remains valid
-  /// because work wakes are interrupts.
+  /// prediction safe. `independentWakeRegistered` is passed only after an
+  /// alarm has accepted that exact wake, not as unsupported machine
+  /// evidence. With no programmed wake the state remains valid because work
+  /// wakes are interrupts.
   // Invariant: as `suspendType(at:)`; no storage is written.
   @_semantics("tarwin.context.any")
   public func entryResolution(
-    at index: Int?, programmedWake: UInt64?
+    at index: Int?, programmedWake: UInt64?, independentWakeRegistered: Bool = false
   ) -> RvSchedulerIdleEntryResolution {
     guard let index, let type = suspendType(at: index),
       let stopsTimer = localTimerStops(at: index)
     else { return .architecturalWait }
-    if programmedWake != nil, stopsTimer { return .timerUnsafeFallback }
+    if programmedWake != nil, stopsTimer, !independentWakeRegistered { return .timerUnsafeFallback }
     return .enter(type)
   }
 }
@@ -147,6 +149,37 @@ public struct RvSchedulerIdleLane {
     self.context = context
   }
 
+  /// Decode one firmware idle outcome without taking its shallow fallback.
+  /// The caller performs WFI only after any independent-wake registration
+  /// used for the entry has been withdrawn.
+  @_semantics("tarwin.context.any")
+  private func decodeFirmware(
+    _ result: RvFirmwareIdleOutcome, selected: Int?
+  ) -> (outcome: RvSchedulerIdleOutcome, fallback: Bool) {
+    switch result {
+    case .woke(let contextLost):
+      return (.firmwareWoke(state: selected ?? -1, contextLost: contextLost), false)
+    case .refused:
+      return (.firmwareRefusedFallback, true)
+    case .failure(let error):
+      return (.firmwareFailureFallback(error), true)
+    case .malformed:
+      return (.malformedFallback, true)
+    }
+  }
+
+  /// Enter one resolved firmware state in the unalarmed lane, whose fallback
+  /// may be taken immediately because no independent wake registration is
+  /// outstanding.
+  @_semantics("tarwin.context.any")
+  private func enterFirmware(
+    _ type: RvHartSuspendType, selected: Int?
+  ) -> RvSchedulerIdleOutcome {
+    let decoded = decodeFirmware(enterRvFirmwareIdle(type, context: context), selected: selected)
+    if decoded.fallback { rv64WaitForInterrupt() }
+    return decoded.outcome
+  }
+
   /// Enter the state selected by the scheduler governor. The caller is the
   /// idle loop with supervisor interrupts masked and no scheduler lock held.
   /// Every failure path falls back to the architectural WFI, which remains
@@ -162,19 +195,47 @@ public struct RvSchedulerIdleLane {
       rv64WaitForInterrupt()
       return .timerUnsafeFallback(state: selected ?? -1)
     case .enter(let type):
-      switch enterRvFirmwareIdle(type, context: context) {
-      case .woke(let contextLost):
-        return .firmwareWoke(state: selected ?? -1, contextLost: contextLost)
-      case .refused:
-        rv64WaitForInterrupt()
-        return .firmwareRefusedFallback
-      case .failure(let error):
-        rv64WaitForInterrupt()
-        return .firmwareFailureFallback(error)
-      case .malformed:
-        rv64WaitForInterrupt()
-        return .malformedFallback
-      }
+      return enterFirmware(type, selected: selected)
+    }
+  }
+
+  /// Enter the selected state with an exact independent wake alarm carrying
+  /// the programmed scheduler wake of a row whose hart timer stops. The
+  /// registration is paired around the firmware entry and withdrawn before
+  /// any shallow fallback, so neither a lost deadline nor a stale alarm can
+  /// cross the idle transition. Failure to register leaves the row unsafe
+  /// and uses WFI exactly as the unalarmed form does.
+  @_semantics("tarwin.context.any")
+  public func enter<Alarm: SchedulerIdleWakeAlarm & ~Copyable>(
+    plan: IdleGovernorPlan, cpu: Int, wakeAlarm: inout Alarm
+  ) -> RvSchedulerIdleOutcome {
+    let selected = plan.state
+    var resolution = table.entryResolution(at: selected, programmedWake: plan.wakeAt)
+    var registered = false
+    if resolution == .timerUnsafeFallback,
+      let wakeAt = plan.wakeAt,
+      wakeAlarm.enteringIdle(on: cpu, wakeAt: wakeAt)
+    {
+      registered = true
+      resolution = table.entryResolution(
+        at: selected, programmedWake: plan.wakeAt, independentWakeRegistered: true)
+    }
+
+    switch resolution {
+    case .architecturalWait:
+      if registered { _ = wakeAlarm.leftIdle(on: cpu) }
+      rv64WaitForInterrupt()
+      return .architecturalWait
+    case .timerUnsafeFallback:
+      if registered { _ = wakeAlarm.leftIdle(on: cpu) }
+      rv64WaitForInterrupt()
+      return .timerUnsafeFallback(state: selected ?? -1)
+    case .enter(let type):
+      if !registered { return enterFirmware(type, selected: selected) }
+      let decoded = decodeFirmware(enterRvFirmwareIdle(type, context: context), selected: selected)
+      _ = wakeAlarm.leftIdle(on: cpu)
+      if decoded.fallback { rv64WaitForInterrupt() }
+      return decoded.outcome
     }
   }
 }

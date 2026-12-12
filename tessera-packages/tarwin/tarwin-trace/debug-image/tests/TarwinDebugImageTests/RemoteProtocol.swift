@@ -589,6 +589,77 @@ func legacyContinueAndStepAtWriteTheDescribedProgramCounterBeforeRunning() {
 }
 
 @Test
+func memorySearchFindsTheFirstExactBinaryPatternOrRefusesInaccessibleEvidence() {
+  var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 256))
+  machine.memory[0x80] = 0xaa
+  machine.memory[0x81] = 0xbb
+  machine.memory[0x82] = 0xaa
+  machine.memory[0x83] = 0xbb
+  machine.memory[0x84] = 0xaa
+  machine.memory[0x85] = 0xbb
+  machine.memory[0x90] = 0
+  machine.memory[0x91] = 35
+  machine.memory[0x92] = 125
+  let session = stoppedSession()
+
+  var result = runBytes(
+    packetBytes("qSearch:memory:80;10;") + [0xaa, 0xbb], &machine, session: session)
+  #expect(result.0 == .replied && unpack(result.1) == "1,80")
+  result = runBytes(
+    packetBytes("qSearch:memory:81;10;") + [0xaa, 0xbb], &machine, session: session)
+  #expect(unpack(result.1) == "1,82")
+  result = runBytes(
+    packetBytes("qSearch:memory:80;10;") + [0xbb, 0xbb], &machine, session: session)
+  #expect(unpack(result.1) == "0")
+
+  // The pattern is decoded binary data, not hexadecimal text. Zero, '#' and
+  // '}' compare as themselves at this layer.
+  let binarySearch = packetBytes("qSearch:memory:88;20;") + [0, 35, 125]
+  result = runBytes(binarySearch, &machine, session: session)
+  #expect(result.0 == .replied && unpack(result.1) == "1,90")
+
+  // A pattern that cannot fit in the range is absence evidence without any
+  // memory access; an unreadable byte inside a possible occurrence is an
+  // error rather than proof of absence.
+  var reads = 0
+  result = runBytes(
+    packetBytes("qSearch:memory:80;2;") + [0xaa, 0xbb, 0xaa, 0xbb], &machine,
+    session: session,
+    readMemoryOverride: { address in
+      reads += 1
+      return machine.memory[Int(address)]
+    })
+  #expect(unpack(result.1) == "0" && reads == 0)
+  result = run("qSearch:memory:f0;20;aabb", &machine, session: session)
+  #expect(unpack(result.1) == "E01")
+  result = run("qSearch:memory:ffffffffffffffff;2;aa", &machine, session: session)
+  #expect(unpack(result.1) == "E01")
+  result = run("qSearch:memory:80;10;", &machine, session: session)
+  #expect(unpack(result.1) == "E01")
+  result = run("qSearch:memory:80,10,aa", &machine, session: session)
+  #expect(unpack(result.1) == "E01")
+  result = run("qSearch:memory:zz;10;aa", &machine, session: session)
+  #expect(unpack(result.1) == "E01")
+}
+
+@Test
+func framedCtrlCPacketInterruptsARunningMachineWithAnOKAcknowledgement() {
+  var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 16))
+  var running = stoppedSession()
+  running.noteResumed()
+  var result = run("vCtrlC", &machine, session: running)
+  #expect(result.0 == .interrupted && unpack(result.1) == "OK")
+
+  // While stopped the packet is not an operation on an already stopped CPU
+  // and remains unknown rather than queueing a surprise halt after the next
+  // resume. Other racing packets still receive the unsupported empty reply.
+  result = run("vCtrlC", &machine, session: stoppedSession())
+  #expect(result.0 == .replied && unpack(result.1) == "")
+  result = run("vCtrlCx", &machine, session: running)
+  #expect(result.0 == .replied && unpack(result.1) == "")
+}
+
+@Test
 func memoryChecksumUsesTheRemoteProtocolCrcExactly() {
   var machine = Machine(registers: [0], memory: .init(repeating: 0, count: 256))
   machine.memory[0x80] = 1
@@ -837,7 +908,7 @@ private struct ThreadedMachine {
 
 @Test func vContContinuesOrStepsTheNamedProcessorOnlyInAllStopForm() {
   var machine = ThreadedMachine(cpus: 4)
-  #expect(machine.send("vCont?") == "vCont;c;s")
+  #expect(machine.send("vCont?") == "vCont;c;s;r")
   machine.continued = false
   #expect(machine.send("vCont;c") == nil)
   #expect(machine.continued)
@@ -875,6 +946,33 @@ private struct ThreadedMachine {
   machine.continued = false
   #expect(machine.send("vCont;c:-1") == nil)
   #expect(machine.continued && machine.session.running)
+
+  // A range step is the protocol's explicitly permitted degenerate single
+  // step. Its bounds are exact packet evidence, but the operation itself is
+  // the one named processor step the board can perform. An empty range is
+  // exactly equivalent to a step by the protocol.
+  var stoppedForRange = machine.session.stopEvent()
+  #expect(stoppedForRange)
+  machine.stepped = false
+  #expect(machine.send("vCont;r1000,2000:2") == nil)
+  #expect(machine.stepped && machine.runThread == 2)
+  stoppedForRange = machine.session.stopEvent()
+  #expect(stoppedForRange)
+  machine.stepped = false
+  #expect(machine.send("vCont;r1000,1000:0") == nil)
+  #expect(machine.stepped && machine.runThread == 0)
+
+  stoppedForRange = machine.session.stopEvent()
+  #expect(stoppedForRange)
+  machine.stepped = false
+  #expect(machine.send("vCont;r1000,2000") == "")
+  #expect(machine.send("vCont;r1000,2000:-1") == "")
+  #expect(machine.send("vCont;r1000,fff:2") == "E01")
+  #expect(machine.send("vCont;r1000;2000:2") == "E01")
+  #expect(machine.send("vCont;r,2000:2") == "E01")
+  #expect(machine.send("vCont;r1000,2000:5") == "E01")
+  #expect(machine.send("vCont;r1000,2000:2;c") == "")
+  #expect(!machine.stepped)
 }
 
 @Test func aSingleProcessorStubAnswersAsBefore() {

@@ -161,17 +161,19 @@ public enum X64SchedulerIdleEntryDecision: Equatable, Sendable {
 /// whether entry is semantically allowed at all. A nil wake word makes
 /// MONITOR/MWAIT unavailable even when an observation exists, and a nil
 /// observation does so even when a wake word exists.
+/// `independentWakeRegistered` is passed only after an exact independent wake
+/// alarm has accepted the programmed scheduler wake.
 @_semantics("tarwin.context.any")
 public func x64SchedulerIdleEntryDecision(
   kind: X64SchedulerIdleKind?, programmedWake: UInt64?, retention: X64IdleRetention,
-  wakeWordAvailable: Bool, monitorExpected: UInt64?
+  wakeWordAvailable: Bool, monitorExpected: UInt64?, independentWakeRegistered: Bool = false
 ) -> X64SchedulerIdleEntryDecision {
   guard let kind else { return .missingStateFallback }
   switch kind {
   case .halt:
     return .enterHalt
   case .monitor(let hint, let delivery):
-    if programmedWake != nil, retention.stopsLocalTimer(hint) {
+    if programmedWake != nil, retention.stopsLocalTimer(hint), !independentWakeRegistered {
       return .timerUnsafeFallback
     }
     guard wakeWordAvailable, let expected = monitorExpected else {
@@ -179,7 +181,7 @@ public func x64SchedulerIdleEntryDecision(
     }
     return .enterMonitor(hint, delivery, expected: expected)
   case .port(let port, let stopsLocalTimer):
-    if programmedWake != nil, stopsLocalTimer { return .timerUnsafeFallback }
+    if programmedWake != nil, stopsLocalTimer, !independentWakeRegistered { return .timerUnsafeFallback }
     return .enterPort(port)
   }
 }
@@ -242,6 +244,73 @@ public struct X64SchedulerIdleLane {
     unsafe observation.pointee.arm(wakeWord.load())
   }
 
+  /// Execute one validated entry decision without taking its shallow HLT
+  /// fallback. The caller performs the fallback only after any independent
+  /// wake registration used to admit the decision has been withdrawn. HLT as
+  /// the selected state is not a fallback and executes here.
+  // Invariant: the caller has already consumed the observation whose exact
+  // value is carried in `decision`; hardware entry happens on this CPU with
+  // interrupts masked.
+  @_semantics("tarwin.context.any")
+  private func performDecision(
+    _ decision: X64SchedulerIdleEntryDecision, selected: Int?
+  ) -> (outcome: X64SchedulerIdleOutcome, fallback: Bool) {
+    switch decision {
+    case .missingStateFallback:
+      return (.missingStateFallback, true)
+    case .enterHalt:
+      _ = x64HaltWait(clearBuffers: clearBuffers)
+      return (.haltWoke, false)
+    case .timerUnsafeFallback:
+      return (.timerUnsafeFallback(state: selected ?? -1), true)
+    case .monitorObservationUnavailable:
+      return (.monitorRefusedFallback(state: selected ?? -1), true)
+    case .enterMonitor(let hint, let delivery, let expected):
+      guard let word = wakeWord else {
+        return (.monitorRefusedFallback(state: selected ?? -1), true)
+      }
+      switch x64MonitorWait(
+        hint, capabilities: capabilities, word: word, expected: expected,
+        delivery: delivery, clearBuffers: clearBuffers)
+      {
+      case .signalled:
+        return (.monitorWoke(state: selected ?? -1, signalled: true), false)
+      case .woke:
+        return (.monitorWoke(state: selected ?? -1, signalled: false), false)
+      case .refused:
+        return (.monitorRefusedFallback(state: selected ?? -1), true)
+      }
+    case .enterPort(let port):
+      switch x64PortWait(port, clearBuffers: clearBuffers) {
+      case .woke:
+        return (.portWoke(state: selected ?? -1), false)
+      case .refused:
+        return (.portRefusedFallback(state: selected ?? -1), true)
+      }
+    }
+  }
+
+  /// Finish an unalarmed decision, whose HLT fallback can be taken
+  /// immediately because no independent wake registration is outstanding.
+  // Invariant: as `performDecision`.
+  @_semantics("tarwin.context.any")
+  private func finishDecision(
+    _ decision: X64SchedulerIdleEntryDecision, selected: Int?
+  ) -> X64SchedulerIdleOutcome {
+    let result = performDecision(decision, selected: selected)
+    if result.fallback { _ = x64HaltWait(clearBuffers: clearBuffers) }
+    return result.outcome
+  }
+
+  /// Consume exactly the observation prepared for this idle iteration.
+  // Invariant: `observation` is the pinned record admitted by the
+  // initializer; no other storage is written through it.
+  @_semantics("tarwin.context.any")
+  private func takeObservation() -> UInt64? {
+    guard let observation = unsafe self.observation else { return nil }
+    return unsafe observation.pointee.take()
+  }
+
   /// Enter the state selected by the scheduler governor. The caller is the
   /// idle loop with interrupts masked and no scheduler lock held. A selected
   /// state that could stop the local APIC timer is refused whenever the
@@ -253,61 +322,51 @@ public struct X64SchedulerIdleLane {
   /// row. If `prepareWait` did not run in this idle iteration there is no
   /// correct expected value; MONITOR/MWAIT then falls back to HLT rather
   /// than risking a store-only wake being missed.
-  // Invariant: `observation` is the pinned record admitted by the
-  // initializer; the first access consumes exactly that record and no other
-  // storage is written through it.
+  // Invariant: as `takeObservation` and `performDecision`.
   @_semantics("tarwin.context.any")
   public func enter(plan: IdleGovernorPlan) -> X64SchedulerIdleOutcome {
-    let monitorExpected: UInt64?
-    if let observation = unsafe self.observation {
-      monitorExpected = unsafe observation.pointee.take()
-    } else {
-      monitorExpected = nil
-    }
     let selected = plan.state
     let decision = x64SchedulerIdleEntryDecision(
       kind: selected.flatMap { table.kind(at: $0) }, programmedWake: plan.wakeAt,
       retention: retention, wakeWordAvailable: wakeWord != nil,
-      monitorExpected: monitorExpected)
-    switch decision {
-    case .missingStateFallback:
-      _ = x64HaltWait(clearBuffers: clearBuffers)
-      return .missingStateFallback
-    case .enterHalt:
-      _ = x64HaltWait(clearBuffers: clearBuffers)
-      return .haltWoke
-    case .timerUnsafeFallback:
-      _ = x64HaltWait(clearBuffers: clearBuffers)
-      return .timerUnsafeFallback(state: selected ?? -1)
-    case .monitorObservationUnavailable:
-      _ = x64HaltWait(clearBuffers: clearBuffers)
-      return .monitorRefusedFallback(state: selected ?? -1)
-    case .enterMonitor(let hint, let delivery, let expected):
-      guard let word = wakeWord else {
-        _ = x64HaltWait(clearBuffers: clearBuffers)
-        return .monitorRefusedFallback(state: selected ?? -1)
-      }
-      switch x64MonitorWait(
-        hint, capabilities: capabilities, word: word, expected: expected,
-        delivery: delivery, clearBuffers: clearBuffers)
-      {
-      case .signalled:
-        return .monitorWoke(state: selected ?? -1, signalled: true)
-      case .woke:
-        return .monitorWoke(state: selected ?? -1, signalled: false)
-      case .refused:
-        _ = x64HaltWait(clearBuffers: clearBuffers)
-        return .monitorRefusedFallback(state: selected ?? -1)
-      }
-    case .enterPort(let port):
-      switch x64PortWait(port, clearBuffers: clearBuffers) {
-      case .woke:
-        return .portWoke(state: selected ?? -1)
-      case .refused:
-        _ = x64HaltWait(clearBuffers: clearBuffers)
-        return .portRefusedFallback(state: selected ?? -1)
-      }
+      monitorExpected: takeObservation())
+    return finishDecision(decision, selected: selected)
+  }
+
+  /// Enter the selected state with an exact independent wake alarm carrying
+  /// a programmed wake whose state may stop the local APIC timer. The alarm
+  /// registration is made before MONITOR/MWAIT or port entry, is withdrawn
+  /// after every entry or refusal, and is never held across the HLT
+  /// fallback. Failure to register leaves the decision exactly the unalarmed
+  /// timer-unsafe fallback.
+  // Invariant: as `takeObservation` and `performDecision`; the alarm owner
+  // serializes registrations across CPUs.
+  @_semantics("tarwin.context.any")
+  public func enter<Alarm: SchedulerIdleWakeAlarm & ~Copyable>(
+    plan: IdleGovernorPlan, cpu: Int, wakeAlarm: inout Alarm
+  ) -> X64SchedulerIdleOutcome {
+    let selected = plan.state
+    let kind = selected.flatMap { table.kind(at: $0) }
+    let monitorExpected = takeObservation()
+    var decision = x64SchedulerIdleEntryDecision(
+      kind: kind, programmedWake: plan.wakeAt, retention: retention,
+      wakeWordAvailable: wakeWord != nil, monitorExpected: monitorExpected)
+    var registered = false
+    if decision == .timerUnsafeFallback,
+      let wakeAt = plan.wakeAt,
+      wakeAlarm.enteringIdle(on: cpu, wakeAt: wakeAt)
+    {
+      registered = true
+      decision = x64SchedulerIdleEntryDecision(
+        kind: kind, programmedWake: plan.wakeAt, retention: retention,
+        wakeWordAvailable: wakeWord != nil, monitorExpected: monitorExpected,
+        independentWakeRegistered: true)
     }
+
+    let result = performDecision(decision, selected: selected)
+    if registered { _ = wakeAlarm.leftIdle(on: cpu) }
+    if result.fallback { _ = x64HaltWait(clearBuffers: clearBuffers) }
+    return result.outcome
   }
 }
 #endif

@@ -1,4 +1,5 @@
 import TarwinABI
+import TarwinChannelCalls
 import TarwinIPCObservers
 import TarwinSyscall
 
@@ -70,19 +71,32 @@ public struct LargeServiceCalls<C: ServiceReceiveContext & ServiceReplyContext>:
 /// its outbound capture before the operation (the production kernel service
 /// context does) and a start may direct-switch, while collect and end are
 /// serialized by `SerializedLargeBlockingChannelCallCaller`.
+///
+/// `input` is the activation's user-input boundary, the same lease the
+/// channel and service memory values copy. Channel.call's twelve logical
+/// words never fit one architecture's register contract, so dispatch gathers
+/// a user-memory tail for every form of the call — including the blocking
+/// form, whose zero port word sits in that tail. A provider that cannot copy
+/// the tail is not a Channel.call surface at all: dispatch refuses the call
+/// before invocation on every target.
 public struct LargeCallServiceCalls<
   Async: ChannelCallCaller,
   C: BlockingChannelCallCaller & ServiceReceiveContext & ServiceReplyContext,
-  Serialization: LargeMessageSerialization
+  Serialization: LargeMessageSerialization,
+  Input: ChannelUserInput
 >: CallProvider {
   public var asynchronous: Async
   public var context: C
   public let serialization: Serialization
+  public var input: Input
 
-  public init(asynchronous: Async, context: C, serialization: Serialization) {
+  public init(
+    asynchronous: Async, context: C, serialization: Serialization, input: Input
+  ) {
     self.asynchronous = asynchronous
     self.context = context
     self.serialization = serialization
+    self.input = input
   }
 
   public func argumentCount(for number: UInt64) -> UInt32? {
@@ -91,8 +105,22 @@ public struct LargeCallServiceCalls<
     return nil
   }
 
-  public func copyUserWords(from: UInt64, into: UnsafeMutableBufferPointer<UInt64>) -> Bool {
-    false
+  /// Copy the call's Appendix A.3 argument tail through the activation's
+  /// immutable user-input boundary, exactly as the byte provider of the same
+  /// composition does. This is the dispatcher's argument gather: it is not a
+  /// message capture and therefore is not part of the large-message
+  /// serialization. The memory owner can be value state, so it is written
+  /// back after the copy attempt whether it succeeded or faulted.
+  public mutating func copyUserWords(
+    from address: UInt64, into destination: UnsafeMutableBufferPointer<UInt64>
+  ) -> Bool {
+    var input = self.input
+    // Invariant: `destination` is the dispatcher's kernel scratch, handed on;
+    // the immutable-input boundary reads `address` only as user memory.
+    let copied = unsafe input.copyUserWordsThroughImmutableInput(
+      from: address, into: destination)
+    self.input = input
+    return copied
   }
 
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {

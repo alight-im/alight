@@ -40,6 +40,36 @@ struct EmptyCheckBracket: SchedulerKernelFloatingPointBracket {
   func leaveKernelBracket(depth: Int) -> Bool { false }
 }
 
+struct CheckIdleWakeAlarm: SchedulerIdleWakeAlarm {
+  mutating func enteringIdle(on cpu: Int, wakeAt: UInt64) -> Bool { true }
+  mutating func leftIdle(on cpu: Int) -> Bool { true }
+}
+
+struct CheckIdleWakeHardware: SchedulerIdleWakeHardware {
+  mutating func armIdleWake(deadline: UInt64, target cpu: Int) -> Bool { true }
+  mutating func cancelIdleWake() {}
+  mutating func idleWakeNow() -> UInt64 { 0 }
+}
+
+/// Instantiate the fixed-memory Monotonic alarm adapter used by physical
+/// idle compositions. The buffers and pinned clock are composition inputs;
+/// this function is compile evidence only and is never linked or run.
+@_semantics("tarwin.context.any")
+@unsafe public func checkMonotonicIdleWakeAlarmInstance(
+  deadlines: UnsafeMutableBufferPointer<UInt64>,
+  cpus: UnsafeMutableBufferPointer<Int>,
+  clocks: UnsafePointer<SystemClocks>
+) -> UInt64 {
+  guard
+    var alarm = unsafe SchedulerMonotonicIdleWakeAlarm(
+      cpuCount: 1, hardware: CheckIdleWakeHardware(),
+      deadlines: deadlines, cpus: cpus, clocks: clocks)
+  else { return 0 }
+  var seen = alarm.enteringIdle(on: 0, wakeAt: 1) ? 1 : 0
+  if alarm.leftIdle(on: 0) { seen &+= 2 }
+  return UInt64(seen)
+}
+
 @_semantics("tarwin.context.any")
 func exercise<Bracket: SchedulerKernelFloatingPointBracket>(
   _ bracket: Bracket, validDepths: Bool
@@ -169,12 +199,15 @@ public func checkArmSchedulerIdleLaneInstance(
   plan: IdleGovernorPlan
 ) -> UInt64 {
   let lane = ArmSchedulerIdleLane(table: table, client: client, context: context)
+  var alarm = CheckIdleWakeAlarm()
+  _ = lane.enter(plan: plan, cpu: 0, wakeAlarm: &alarm)
   switch lane.enter(plan: plan) {
   case .architecturalWait: return 1
   case .firmwareWoke: return 2
-  case .firmwareRefusedFallback: return 3
-  case .firmwareFailureFallback: return 4
-  case .malformedFallback: return 5
+  case .timerUnsafeFallback: return 3
+  case .firmwareRefusedFallback: return 4
+  case .firmwareFailureFallback: return 5
+  case .malformedFallback: return 6
   }
 }
 #endif
@@ -203,6 +236,8 @@ public func checkX64SchedulerIdleLaneInstance(
   let lane = unsafe X64SchedulerIdleLane(
     table: table, capabilities: capabilities, retention: retention, wakeWord: nil)
   lane.prepareWait()
+  var alarm = CheckIdleWakeAlarm()
+  _ = lane.enter(plan: plan, cpu: 0, wakeAlarm: &alarm)
   switch lane.enter(plan: plan) {
   case .haltWoke: return 1
   case .monitorWoke: return 2
@@ -233,12 +268,15 @@ public func checkRvSchedulerIdleLaneInstance(
   table: RvSchedulerIdleTable, context: RvSuspendContext, plan: IdleGovernorPlan
 ) -> UInt64 {
   let lane = RvSchedulerIdleLane(table: table, context: context)
+  var alarm = CheckIdleWakeAlarm()
+  _ = lane.enter(plan: plan, cpu: 0, wakeAlarm: &alarm)
   switch lane.enter(plan: plan) {
   case .architecturalWait: return 1
   case .firmwareWoke: return 2
-  case .firmwareRefusedFallback: return 3
-  case .firmwareFailureFallback: return 4
-  case .malformedFallback: return 5
+  case .timerUnsafeFallback: return 3
+  case .firmwareRefusedFallback: return 4
+  case .firmwareFailureFallback: return 5
+  case .malformedFallback: return 6
   }
 }
 #endif

@@ -265,6 +265,9 @@ final class SchedulerIdleTableTests: XCTestCase {
     XCTAssertEqual(table.localTimerStops(at: 1), true)
     XCTAssertEqual(table.entryResolution(at: 1, programmedWake: nil), .enter(powerDown))
     XCTAssertEqual(table.entryResolution(at: 1, programmedWake: 500), .timerUnsafeFallback)
+    XCTAssertEqual(
+      table.entryResolution(at: 1, programmedWake: 500, independentWakeRegistered: true),
+      .enter(powerDown))
     XCTAssertEqual(table.entryResolution(at: 0, programmedWake: 500), .enter(standby))
     XCTAssertEqual(table.entryResolution(at: nil, programmedWake: nil), .architecturalWait)
     XCTAssertEqual(table.entryResolution(at: 2, programmedWake: nil), .architecturalWait)
@@ -291,6 +294,9 @@ final class SchedulerIdleTableTests: XCTestCase {
     XCTAssertEqual(table.localTimerStops(at: 1), true)
     XCTAssertEqual(table.entryResolution(at: 1, programmedWake: nil), .enter(nonRetentive))
     XCTAssertEqual(table.entryResolution(at: 1, programmedWake: 500), .timerUnsafeFallback)
+    XCTAssertEqual(
+      table.entryResolution(at: 1, programmedWake: 500, independentWakeRegistered: true),
+      .enter(nonRetentive))
     XCTAssertEqual(table.entryResolution(at: 0, programmedWake: 500), .enter(retentive))
     XCTAssertEqual(table.entryResolution(at: nil, programmedWake: nil), .architecturalWait)
     XCTAssertEqual(table.entryResolution(at: 2, programmedWake: nil), .architecturalWait)
@@ -342,5 +348,23 @@ final class SchedulerIdleTableTests: XCTestCase {
         kind: .port(port, stopsLocalTimer: true), programmedWake: nil,
         retention: immutableTimerRetention, wakeWordAvailable: false, monitorExpected: nil),
       .enterPort(port))
+    XCTAssertEqual(
+      x64SchedulerIdleEntryDecision(
+        kind: .port(port, stopsLocalTimer: true), programmedWake: 100,
+        retention: immutableTimerRetention, wakeWordAvailable: false, monitorExpected: nil,
+        independentWakeRegistered: true),
+      .enterPort(port))
+    XCTAssertEqual(
+      x64SchedulerIdleEntryDecision(
+        kind: .monitor(deep, .heldPending), programmedWake: 100,
+        retention: immutableTimerRetention, wakeWordAvailable: true, monitorExpected: 7,
+        independentWakeRegistered: true),
+      .enterMonitor(deep, .heldPending, expected: 7))
+    XCTAssertEqual(
+      x64SchedulerIdleEntryDecision(
+        kind: .monitor(deep, .heldPending), programmedWake: 100,
+        retention: mutableRetention, wakeWordAvailable: true, monitorExpected: 7,
+        independentWakeRegistered: true),
+      .enterMonitor(deep, .heldPending, expected: 7))
   }
 }
