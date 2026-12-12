@@ -1224,25 +1224,6 @@ private final class SerialTreeWorkExecutor: @unchecked Sendable {
   }
 }
 
-/// Persistent backoff for File Provider domain cleanup. The cleanup is a
-/// migration detail, not operational state worth a log line on every daemon
-/// start: macOS can keep `NSFileProvider` unavailable for hours, while every
-/// retry used to be another daemon restart's worth of identical errors.
-struct FileProviderCleanupState: Codable, Sendable, Equatable {
-  var failures: Int
-  var lastFailureAt: Double
-
-  /// Whether enough time has passed since the last failed cleanup to retry.
-  /// The interval grows exponentially to a six-hour ceiling; a successful
-  /// cleanup deletes the record entirely.
-  func due(now: Date) -> Bool {
-    let exponent = min(max(failures, 1), 6) - 1
-    let minutes = min(15 << exponent, 360)
-    let delay = TimeInterval(minutes * 60)
-    return now.timeIntervalSince1970 - lastFailureAt >= delay
-  }
-}
-
 /// The daemon: keeps every workspace mounted and answers the `cairn`
 /// command line — Rust `control::Daemon`.
 public actor Daemon {
@@ -1275,6 +1256,13 @@ public actor Daemon {
   /// transient server, projection or volume failure must not turn a daemon
   /// restart into a manual remount for every affected workspace.
   private var reconnectRetries: [String: Task<Void, Never>] = [:]
+  /// Normalized roots with a mount in flight. `live` and the stored registry
+  /// cannot cover that race for a first-time mount: neither has the workspace
+  /// until the slow registration and first connect finish.
+  private var mountingRoots: Set<String> = []
+  /// Workspace ids with a connect in flight. Registration is reentrant and
+  /// can take minutes, so `live` alone is not ownership evidence yet.
+  private var connectingIds: Set<String> = []
   /// Set by `stop`: the daemon finishes what runs and takes nothing new.
   private var stopping = false
   /// Set by the control loop: when the last request arrived (epoch seconds).
@@ -1288,6 +1276,19 @@ public actor Daemon {
   /// `status` or every other workspace's control request behind it.
   private let removeTreeOffExecutor: @Sendable (URL) async -> UInt64
   private let treeBytesOffExecutor: @Sendable (URL) async -> UInt64
+  /// Test and benchmark projection, instead of the platform's real one.
+  private let platformOverride: (any WorkspacePlatform)?
+  /// Seconds before reconnect retry number `failures`; injectable so retry
+  /// behavior is tested rather than slept through at production backoff.
+  private let reconnectDelaySeconds: @Sendable (Int) -> Double
+
+  /// Production reconnect backoff: quick at first, bounded and jittered so
+  /// a fleet-wide server blip does not retry every workspace in lockstep.
+  private static func reconnectBackoff(failures: Int) -> Double {
+    let exponent = min(failures, 5)
+    let baseSeconds = min(1 << exponent, 30)
+    return Double(baseSeconds) * Double.random(in: 0.75 ... 1.25)
+  }
 
   /// Runs one synchronous tree walk on the serial worker. Merely wrapping
   /// the walk in `async` would still run its syscalls on the daemon actor
@@ -1322,6 +1323,8 @@ public actor Daemon {
     self.removeFileProviderDomains = Self.removeAppDomains
     self.removeTreeOffExecutor = Self.offloadingTreeWork { removeTree($0) }
     self.treeBytesOffExecutor = Self.offloadingTreeWork { treeBytes($0) }
+    self.platformOverride = nil
+    self.reconnectDelaySeconds = Self.reconnectBackoff
   }
 
   /// The real removal: every Cairn File Provider domain of this user.
@@ -1348,6 +1351,31 @@ public actor Daemon {
     self.store = store
     self.removeTreeOffExecutor = Self.offloadingTreeWork(removeTreeOperation)
     self.treeBytesOffExecutor = Self.offloadingTreeWork(treeBytesOperation)
+    platformOverride = nil
+    reconnectDelaySeconds = Self.reconnectBackoff
+  }
+
+  /// The configurable daemon package benchmarks use to measure restore and
+  /// reconnect scheduling without the machine's real projection services.
+  package init(
+    store: LocalStore, api: any WorkspaceApi,
+    removeFileProviderDomains: @escaping @Sendable (LocalStore) async throws -> Void,
+    removeTreeOperation: @escaping @Sendable (URL) -> UInt64,
+    treeBytesOperation: @escaping @Sendable (URL) -> UInt64,
+    platform: (any WorkspacePlatform)?,
+    reconnectDelaySeconds: @escaping @Sendable (Int) -> Double
+  ) {
+    self.removeFileProviderDomains = removeFileProviderDomains
+    self.api = api
+    self.settings = { ("test", "") }
+    self.binary = nil
+    self.binaryModified = nil
+    self.cache = BlobCache(directory: store.blobsDirectory)
+    self.store = store
+    self.removeTreeOffExecutor = Self.offloadingTreeWork(removeTreeOperation)
+    self.treeBytesOffExecutor = Self.offloadingTreeWork(treeBytesOperation)
+    self.platformOverride = platform
+    self.reconnectDelaySeconds = reconnectDelaySeconds
   }
 
   /// Reconnects every workspace mounted before.
@@ -1355,16 +1383,31 @@ public actor Daemon {
     restoring = true
     // Workspace records at fleet scale hold large populated and fetched sets;
     // decoding them on the daemon actor would starve even `ping` for the whole
-    // restore. Load them once on the filesystem worker and hand the same list
-    // to both restore passes.
+    // restore. Load them on the filesystem worker. Both root spellings are
+    // pending: File Provider migration below can move the user-visible root
+    // while a command is already waiting on either form.
     let states = await Self.treeWorkExecutor.run { self.store.loadWorkspaces() }
-    pendingRoots = Set(states.filter { $0.pruned == nil }.map { Control.norm($0.root) })
+    pendingRoots = Set(states.filter { $0.pruned == nil }.flatMap { state in
+      [state.root, state.requestedRoot].compactMap { $0 }.map { Control.norm($0) }
+    })
     await leaveFileProvider(states)
-    await reconnectAll(states)
-    // Failed reconnects keep their root pending while their independent
-    // backoff retry runs. Commands for them still wait for the workspace
-    // they mean, but one permanent failure no longer holds the restore
-    // phase (or every other workspace) open.
+    // Moving workspaces out of File Provider rewrites both root fields, so
+    // the pre-migration list is stale then. That migration is rare; reload
+    // off the actor only when it was possible, and use the post-migration
+    // registry for both the pending paths and the reconnect pass.
+    let restoredStates: [WorkspaceState]
+    if states.contains(where: { $0.root.contains("/Library/CloudStorage/") }) {
+      restoredStates = await Self.treeWorkExecutor.run { self.store.loadWorkspaces() }
+    } else {
+      restoredStates = states
+    }
+    pendingRoots = Set(restoredStates.filter { $0.pruned == nil }.flatMap { state in
+      [state.root, state.requestedRoot].compactMap { $0 }.map { Control.norm($0) }
+    })
+    await reconnectAll(restoredStates)
+    // Reconnect retries continue independently after this pass. Commands
+    // wait only while an attempt is actually in flight; one permanent
+    // failure holds neither the restore phase nor a later command open.
     restoring = false
   }
 
@@ -1389,9 +1432,11 @@ public actor Daemon {
     // A recorded cleanup failure is retried even once every workspace has
     // been moved out: the migration is exactly what makes the domains
     // removable, so requiring a workspace still inside one would never let
-    // a backed-off cleanup finish.
+    // a backed-off cleanup finish. The projection owns the record's schema
+    // and schedule; here its presence is only the proof that this home owns
+    // the machine-wide cleanup it started.
     guard !inProvider.isEmpty
-      || store.load(FileProviderCleanupState.self, from: backoffURL) != nil
+      || FileManager.default.fileExists(atPath: backoffURL.path(percentEncoded: false))
     else { return }
     #if canImport(FileProvider)
       for var state in inProvider {
@@ -1411,23 +1456,9 @@ public actor Daemon {
         }
       }
     #endif
-      let now = Date()
-      let previous = store.load(FileProviderCleanupState.self, from: backoffURL)
-      if let previous, !previous.due(now: now) {
-        return
-      }
       do {
         try await removeFileProviderDomains(store)
-        try? FileManager.default.removeItem(at: backoffURL)
       } catch {
-        let next = FileProviderCleanupState(
-          failures: (previous?.failures ?? 0) + 1,
-          lastFailureAt: now.timeIntervalSince1970)
-        do {
-          try store.save(next, to: backoffURL)
-        } catch {
-          noteFailure("save File Provider cleanup backoff", error)
-        }
         FileHandle.standardError.write(Data(
           "cairnd: could not remove Cairn File Provider domains: \(error)\n".utf8))
       }
@@ -1488,16 +1519,12 @@ public actor Daemon {
   /// of the initial restore pass, jittered so a fleet-wide server blip does
   /// not make every workspace (or every machine) retry in lockstep, and
   /// unbounded in count because the workspace is still registered: a later
-  /// server recovery must bring it back without a manual remount.
+  /// server recovery must bring it back without a manual remount. The root
+  /// is not pending while the task is only asleep; `retryReconnect` marks it
+  /// for the attempt itself.
   private func scheduleReconnect(_ state: WorkspaceState, failures: Int) {
     guard reconnectRetries[state.id] == nil else { return }
-    pendingRoots.insert(Control.norm(state.root))
-    if let requested = state.requestedRoot {
-      pendingRoots.insert(Control.norm(requested))
-    }
-    let exponent = min(failures, 5)
-    let baseSeconds = min(1 << exponent, 30)
-    let delay = Double(baseSeconds) * Double.random(in: 0.75 ... 1.25)
+    let delay = reconnectDelaySeconds(failures)
     reconnectRetries[state.id] = Task.detached {
       do {
         try await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
@@ -1518,6 +1545,14 @@ public actor Daemon {
       }
       return
     }
+    // Only an attempt in flight is pending. During the backoff between
+    // attempts a command for this workspace fails fast with its real state —
+    // registered but disconnected — rather than paying the two-minute
+    // reconnect wait for a task that is only asleep.
+    pendingRoots.insert(Control.norm(state.root))
+    if let requested = state.requestedRoot {
+      pendingRoots.insert(Control.norm(requested))
+    }
     do {
       try await reconnectOne(state)
       pendingRoots.remove(Control.norm(original.root))
@@ -1529,6 +1564,17 @@ public actor Daemon {
         pendingRoots.remove(Control.norm(requested))
       }
     } catch {
+      pendingRoots.remove(Control.norm(original.root))
+      pendingRoots.remove(Control.norm(state.root))
+      if let requested = original.requestedRoot {
+        pendingRoots.remove(Control.norm(requested))
+      }
+      if let requested = state.requestedRoot {
+        pendingRoots.remove(Control.norm(requested))
+      }
+      guard let latest = store.loadWorkspace(id: original.id), latest.pruned == nil else {
+        return
+      }
       // The first failure was logged by the restore pass. Retry failures
       // stay visible without turning a long outage into one line per
       // workspace per half-minute forever.
@@ -1536,7 +1582,7 @@ public actor Daemon {
         FileHandle.standardError.write(Data(
           "cairnd: could not reconnect \(state.root): \(error)\n".utf8))
       }
-      scheduleReconnect(state, failures: failures + 1)
+      scheduleReconnect(latest, failures: failures + 1)
     }
   }
 
@@ -1559,6 +1605,9 @@ public actor Daemon {
         FileHandle.standardError.write(Data(
           "cairnd: \(state.root) is gone (freed \(formatByteSize(freed)) of its cache); run `cairn unmount` to forget it\n".utf8))
         pendingRoots.remove(Control.norm(state.root))
+        if let requested = state.requestedRoot {
+          pendingRoots.remove(Control.norm(requested))
+        }
       } else {
         present.append(state)
       }
@@ -1593,6 +1642,16 @@ public actor Daemon {
       let keep = existing.base >= state.base ? existing : state
       let skip = keep.id == existing.id ? state : existing
       chosen[key] = keep
+      // The skipped registration never gets a reconnect outcome that would
+      // clear its own pending alias. Aliases shared with the kept workspace
+      // stay pending through that workspace's outcome.
+      let keptRoots = Set([keep.root, keep.requestedRoot].compactMap { $0 }.map { Control.norm($0) })
+      for skippedRoot in [skip.root, skip.requestedRoot].compactMap({ $0 }) {
+        let normalized = Control.norm(skippedRoot)
+        if !keptRoots.contains(normalized) {
+          pendingRoots.remove(normalized)
+        }
+      }
       FileHandle.standardError.write(Data(
         "cairnd: not reconnecting duplicate workspace \(skip.id) at \(skip.root); using \(keep.id) at base \(keep.base)\n".utf8))
     }
@@ -1619,7 +1678,16 @@ public actor Daemon {
         if let error = outcome.error {
           FileHandle.standardError.write(Data(
             "cairnd: could not reconnect \(outcome.state.root): \(error)\n".utf8))
-          scheduleReconnect(outcome.state, failures: 1)
+          pendingRoots.remove(Control.norm(outcome.state.root))
+          if let requested = outcome.state.requestedRoot {
+            pendingRoots.remove(Control.norm(requested))
+          }
+          // A connect can lose to an unmount while registration is in
+          // flight. That failure is the workspace going away, not a reason
+          // to keep retrying it.
+          if let latest = store.loadWorkspace(id: outcome.state.id), latest.pruned == nil {
+            scheduleReconnect(latest, failures: 1)
+          }
         } else {
           pendingRoots.remove(Control.norm(outcome.state.root))
           if let requested = outcome.state.requestedRoot {
@@ -1633,6 +1701,7 @@ public actor Daemon {
   /// The platform a workspace runs on: an FSKit volume (macOS) when the
   /// workspace was made or converted for one, else the plain folder.
   private func platform(for projection: WorkspaceProjection) -> any WorkspacePlatform {
+    if let platformOverride { return platformOverride }
     #if os(macOS)
       if projection == .fskit { return FSKitProjection(store: store) }
       return BackingPlatform(store: store)
@@ -1643,9 +1712,64 @@ public actor Daemon {
     #endif
   }
 
+  /// Whether the workspace record a connect started from still exists.
+  /// Registration can take minutes in a kernel projection; unmounting the
+  /// workspace meanwhile must win over every later write the connect makes.
+  /// Root is deliberately not compared: a projection may answer its final
+  /// user-visible root during the connect itself.
+  private func registrationIsCurrent(_ state: WorkspaceState) -> Bool {
+    guard let latest = store.loadWorkspace(id: state.id), latest.pruned == nil else {
+      return false
+    }
+    return latest.repo == state.repo && latest.prefix == state.prefix
+  }
+
+  private nonisolated static func rootsOverlap(_ first: String, _ second: String) -> Bool {
+    first == second || first.hasPrefix(second + "\\") || second.hasPrefix(first + "\\")
+  }
+
+  /// Undo a connect whose workspace was forgotten underneath it. The
+  /// unmount that won the race may have run before registration finished;
+  /// the inverse registration here is what removes artifacts that only came
+  /// into existence afterwards. Platform unregisters are idempotent for an
+  /// already-released backing, so a second one is safe.
+  private func abandonConnect(
+    _ state: WorkspaceState, platform: any WorkspacePlatform, mount: Workspace?
+  ) async {
+    if let mount {
+      await mount.retire()
+    }
+    connections.removeValue(forKey: state.id)
+    guard !state.full else { return }
+    do {
+      try await platform.unregister(
+        root: state.requestedRootURL ?? state.rootURL, id: state.id, files: state.filesURL)
+    } catch {
+      noteFailure("abandon connecting \(state.root)", error)
+    }
+  }
+
   /// Brings one workspace up: a `Workspace` plus, unless it is a `--dangerous-full-download`
   /// plain folder, the platform projection that shows it.
   private func connect(_ state: WorkspaceState) async throws -> Workspace {
+    if let existing = live.first(where: { $0.workspaceId == state.id }) {
+      return existing
+    }
+    // A duplicate reconnect is not a failure storm: registration of the
+    // first attempt can legitimately outlive an unmount's retried inverse
+    // or two overlapping restore passes. Wait off the actor until that
+    // attempt either enters `live` or releases its connect ownership.
+    while connectingIds.contains(state.id) {
+      if let existing = live.first(where: { $0.workspaceId == state.id }) {
+        return existing
+      }
+      try await Task.sleep(nanoseconds: 100_000_000)
+    }
+    if let existing = live.first(where: { $0.workspaceId == state.id }) {
+      return existing
+    }
+    connectingIds.insert(state.id)
+    defer { connectingIds.remove(state.id) }
     var state = state
     let platform = self.platform(for: state.projection)
     if !state.full {
@@ -1663,6 +1787,10 @@ public actor Daemon {
         state.requestedRoot = requestedRoot.path(percentEncoded: false)
         state.root = try await platform.userVisibleRoot(root: requestedRoot, id: state.id)
           .path(percentEncoded: false)
+        guard registrationIsCurrent(state) else {
+          await abandonConnect(state, platform: platform, mount: nil)
+          throw ClientError("\(state.root) was unmounted while it was reconnecting")
+        }
         try store.saveWorkspace(state)
       }
     }
@@ -1682,6 +1810,24 @@ public actor Daemon {
     // A full plain-folder workspace downloads every file in the background;
     // others start nothing.
     await mount.startBackgroundDownload()
+    if let existing = live.first(where: { $0.workspaceId == state.id }) {
+      // Two connects can race while their platform registrations are in
+      // flight (a retry and an explicit mount, or a retry whose unmount did
+      // not wait for it). Only the first may enter the machine's registry;
+      // the duplicate's background work and later state writes stop here.
+      await mount.retire()
+      guard registrationIsCurrent(state) else {
+        throw ClientError("\(state.root) was unmounted while it was reconnecting")
+      }
+      return existing
+    }
+    guard registrationIsCurrent(state) else {
+      // An unmount can complete while registration is still in flight. The
+      // state-record check and the registry append are one actor-serialized
+      // step, so the workspace cannot be resurrected behind that unmount.
+      await abandonConnect(state, platform: platform, mount: mount)
+      throw ClientError("\(state.root) was unmounted while it was reconnecting")
+    }
     live.append(mount)
     return mount
   }
@@ -1753,24 +1899,32 @@ public actor Daemon {
     let wanted = Control.norm(root.path(percentEncoded: false))
     for mount in live {
       let other = Control.norm(await mount.root().path(percentEncoded: false))
-      if wanted.hasPrefix(other + "\\") || other.hasPrefix(wanted + "\\") || wanted == other {
+      if Self.rootsOverlap(wanted, other) {
         throw ClientError(
           "\(root.path(percentEncoded: false)) overlaps the workspace at \(await mount.root().path(percentEncoded: false))")
       }
     }
-    // Live mounts are not enough while the daemon is still restoring: a
-    // stored workspace whose connection has not finished yet is invisible
-    // in `live`, and without this check a remount of the same folder makes
-    // a second backing store that both projections then fight over.
-    for stored in store.loadWorkspaces() where stored.pruned == nil {
-      for rootText in [stored.root, stored.requestedRoot].compactMap({ $0 }) {
-        let other = Control.norm(rootText)
-        if wanted.hasPrefix(other + "\\") || other.hasPrefix(wanted + "\\") || wanted == other {
+    // A workspace that is still reconnecting is registered even though it is
+    // not in `live` yet. Without the same overlap check here, a manual mount
+    // during that window creates a second registry entry over the same tree
+    // and races the automatic retry for it.
+    for state in store.loadWorkspaces() where state.pruned == nil {
+      for candidate in [state.requestedRoot, state.root].compactMap({ $0 }) {
+        let other = Control.norm(candidate)
+        if Self.rootsOverlap(wanted, other) {
           throw ClientError(
-            "\(root.path(percentEncoded: false)) overlaps the workspace at \(rootText)")
+            "\(root.path(percentEncoded: false)) overlaps the workspace at \(candidate)")
         }
       }
     }
+    for other in mountingRoots {
+      if Self.rootsOverlap(wanted, other) {
+        throw ClientError(
+          "\(root.path(percentEncoded: false)) overlaps a workspace being mounted at \(other)")
+      }
+    }
+    mountingRoots.insert(wanted)
+    defer { mountingRoots.remove(wanted) }
     let base: UInt64
     if let at = body["at"]?.unsignedInteger {
       base = at
@@ -1853,20 +2007,19 @@ public actor Daemon {
     ])
   }
 
-  private func missingStoredWorkspace(containing cwd: String) -> WorkspaceState? {
+  private func storedWorkspace(containing cwd: String) -> WorkspaceState? {
     let wanted = Control.norm(cwd)
-    return store.loadWorkspaces().first { state in
-      let roots = [state.requestedRoot, state.root].compactMap { $0 }
-      guard roots.contains(where: { root in
+    var best: (length: Int, state: WorkspaceState)? = nil
+    for state in store.loadWorkspaces() {
+      for root in [state.requestedRoot, state.root].compactMap({ $0 }) {
         let norm = Control.norm(root)
-        return wanted == norm || wanted.hasPrefix(norm + "\\")
-      }) else { return false }
-      if state.pruned != nil { return true }
-      // As at restore, the backing decides first: looking through a wedged
-      // user-facing mount can hang this command before it ever answers.
-      return !FileManager.default.fileExists(atPath: state.filesRootURL.path(percentEncoded: false))
-        && !FileManager.default.fileExists(atPath: state.root)
+        guard wanted == norm || wanted.hasPrefix(norm + "\\") else { continue }
+        if norm.count > (best?.length ?? -1) {
+          best = (norm.count, state)
+        }
+      }
     }
+    return best?.state
   }
 
   private func forgetMissingWorkspace(_ state: WorkspaceState) {
@@ -1889,17 +2042,36 @@ public actor Daemon {
     guard let cwd = body["root"]?.string else {
       throw ClientError("root is required")
     }
+    // Unmount is the control operation that must not wait for a workspace
+    // still reconnecting: unmounting is exactly how its owner abandons a
+    // restore or retry that cannot finish. A live workspace is retired
+    // through the full path below; a stored but disconnected one is forgotten
+    // here, and `connect` revalidates its record before entering `live` so
+    // an in-flight registration cannot resurrect it.
     let mount: Workspace
-    do {
-      mount = try await find(cwd)
-    } catch {
-      guard let state = missingStoredWorkspace(containing: cwd) else { throw error }
-      if !state.full {
-        try await platform(for: state.projection).unregister(
-          root: state.requestedRootURL ?? state.rootURL, id: state.id,
-          files: state.filesURL)
+    if let liveMount = try? await findLive(cwd) {
+      mount = liveMount
+    } else {
+      guard let state = storedWorkspace(containing: cwd) else {
+        throw ClientError("\(cwd) is not inside a Cairn workspace (see `cairn workspaces`)")
       }
       reconnectRetries.removeValue(forKey: state.id)?.cancel()
+      do {
+        if !state.full {
+          try await platform(for: state.projection).unregister(
+            root: state.requestedRootURL ?? state.rootURL, id: state.id,
+            files: state.filesURL)
+        }
+      } catch {
+        // The unmount did not happen, so the workspace is still registered.
+        // Cancelling its sleeping retry was only safe when the forget was
+        // going to win; put that retry back rather than stranding the
+        // workspace until the next daemon start.
+        if let latest = store.loadWorkspace(id: state.id), latest.pruned == nil {
+          scheduleReconnect(latest, failures: 1)
+        }
+        throw error
+      }
       forgetMissingWorkspace(state)
       pendingRoots.remove(Control.norm(state.root))
       if let requestedRoot = state.requestedRoot {

@@ -704,7 +704,7 @@ public actor Workspace {
 
   /// The workspace's id — immutable, so the non-isolated conflict lookups
   /// can re-read the state file.
-  private let workspaceId: String
+  nonisolated let workspaceId: String
   private var workspaceState: WorkspaceState
   /// The state-file inode and times belonging to `workspaceState`. Workspace
   /// records are hot enough that decoding the whole Kten document for every

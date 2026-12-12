@@ -36,6 +36,73 @@ private func tempHome(_ name: String) -> URL {
   try FileManager.default.removeItem(at: home)
 }
 
+@Test func testSavingPreservesUnknownFieldsButDropsAStaleExpiry() throws {
+  let home = tempHome("config-merge")
+  let file = home.appendingPathComponent("config.json")
+  try FileManager.default.createDirectory(at: home, withIntermediateDirectories: true)
+  try Data(#"{"server":"http://old","token":"old","tokenExpiresAt":123,"future":{"nested":true},"install":"desktop"}"#.utf8)
+    .write(to: file)
+
+  try ClientConfig(server: "http://new", token: "new").save(homeDirectory: home)
+  let object = try #require(
+    JSONSerialization.jsonObject(with: Data(contentsOf: file)) as? [String: Any])
+  #expect((object["future"] as? [String: Any])?["nested"] as? Bool == true)
+  #expect(object["install"] as? String == "desktop")
+  #expect(object["tokenExpiresAt"] == nil)
+  #expect(object["server"] as? String == "http://new")
+  #expect(object["token"] as? String == "new")
+  try FileManager.default.removeItem(at: home)
+}
+
+@Test func testSavingAnUnchangedConfigDoesNotReplaceTheFile() throws {
+  let home = tempHome("config-idempotent")
+  let config = ClientConfig(server: "http://server", token: "same")
+  try config.save(homeDirectory: home)
+  let file = home.appendingPathComponent("config.json")
+  let first = try FileManager.default.attributesOfItem(atPath: file.path)[.systemFileNumber] as? NSNumber
+  try config.save(homeDirectory: home)
+  let second = try FileManager.default.attributesOfItem(atPath: file.path)[.systemFileNumber] as? NSNumber
+  #expect(first != nil && first == second)
+  try FileManager.default.removeItem(at: home)
+}
+
+@Test func testAnExposedCredentialFileIsMadePrivateAgain() throws {
+  let home = tempHome("config-permissions")
+  let config = ClientConfig(server: "http://server", token: "same")
+  try config.save(homeDirectory: home)
+  let file = home.appendingPathComponent("config.json")
+  try FileManager.default.setAttributes(
+    [.posixPermissions: 0o644], ofItemAtPath: file.path)
+  let exposed = try FileManager.default.attributesOfItem(atPath: file.path)[.systemFileNumber] as? NSNumber
+
+  try config.save(homeDirectory: home)
+  let attributes = try FileManager.default.attributesOfItem(atPath: file.path)
+  let mode = try #require(attributes[.posixPermissions] as? Int)
+  #expect(mode & 0o077 == 0)
+  #expect((attributes[.systemFileNumber] as? NSNumber) != exposed)
+  try FileManager.default.removeItem(at: home)
+}
+
+@Test func testConcurrentSavesLeaveOneWholeCredentialConfig() async throws {
+  let home = tempHome("config-concurrent")
+  defer { try? FileManager.default.removeItem(at: home) }
+  try await withThrowingTaskGroup(of: Void.self) { group in
+    for index in 0..<32 {
+      group.addTask {
+        try ClientConfig(
+          server: "http://server\(index)", token: "server\(index)")
+          .save(homeDirectory: home)
+      }
+    }
+    try await group.waitForAll()
+  }
+  let object = try #require(
+    JSONSerialization.jsonObject(
+      with: Data(contentsOf: home.appendingPathComponent("config.json"))) as? [String: Any])
+  let server = try #require(object["server"] as? String)
+  #expect(object["token"] as? String == server.replacingOccurrences(of: "http://", with: ""))
+}
+
 @Test func testTokenExpiryRoundTripsAndNeverAppliesToAnEnvironmentToken() throws {
   let home = tempHome("token-expiry")
   let expiry = Date().timeIntervalSince1970 + 3600
@@ -85,6 +152,17 @@ private func tempHome(_ name: String) -> URL {
     #expect(after != nil)
     after?.unlock()
     try FileManager.default.removeItem(at: home)
+  }
+
+  @Test func testAWedgedConfigLockFailsInsteadOfHangingForever() throws {
+    let home = tempHome("config-lock-timeout")
+    defer { try? FileManager.default.removeItem(at: home) }
+    let held = try ConfigFileLock.acquire(homeDirectory: home, blocking: true)
+    defer { held?.unlock() }
+    #expect(throws: ClientError.self) {
+      _ = try ConfigFileLock.acquire(
+        homeDirectory: home, blocking: true, maximumWait: 0.02)
+    }
   }
 #endif
 

@@ -256,15 +256,89 @@ private actor CredentialBenchTransport: ClientTransport {
   }
 }
 
+
+/// Registration concurrency observed by the daemon-restore benchmark. The
+/// delay stands for a kernel projection registration; the exact projection
+/// is irrelevant to the scheduler being measured.
+private actor RestoreRegistrations {
+  var active = 0
+  private(set) var mostActive = 0
+  private(set) var attempts = 0
+
+  func begin() {
+    attempts += 1
+    active += 1
+    mostActive = max(mostActive, active)
+  }
+
+  func end() {
+    active -= 1
+  }
+}
+
+/// A backing projection whose registration takes a controlled amount of
+/// time, so restoring dozens of workspaces measures the daemon's reconnect
+/// scheduling rather than the test machine's kernel services.
+private struct RestoreBenchPlatform: WorkspacePlatform {
+  let backing: BackingPlatform
+  let registrations: RestoreRegistrations
+  let delayNanoseconds: UInt64
+
+  func register(root: URL, id: String) async throws -> URL? {
+    await registrations.begin()
+    do {
+      try await Task.sleep(nanoseconds: delayNanoseconds)
+      let answer = try await backing.register(root: root, id: id)
+      await registrations.end()
+      return answer
+    } catch {
+      await registrations.end()
+      throw error
+    }
+  }
+
+  func userVisibleRoot(root: URL, id: String) async throws -> URL {
+    try await backing.userVisibleRoot(root: root, id: id)
+  }
+
+  func unregister(root: URL, id: String, files: URL?) async throws {
+    try await backing.unregister(root: root, id: id, files: files)
+  }
+
+  func createPlaceholders(in directory: URL, entries: [ViewEntry]) async throws {
+    try await backing.createPlaceholders(in: directory, entries: entries)
+  }
+
+  func fillDirectory(_ directory: URL, entries: [ViewEntry]) async throws {
+    try await backing.fillDirectory(directory, entries: entries)
+  }
+
+  func updateFile(
+    at file: URL, path: String, entry: ViewEntry,
+    fetch: @Sendable () async throws -> Data
+  ) async throws {
+    try await backing.updateFile(at: file, path: path, entry: entry, fetch: fetch)
+  }
+
+  func changed(workspace: Workspace) async {
+    await backing.changed(workspace: workspace)
+  }
+
+  func isDehydrated(file: URL, metadata: FileStat) -> Bool {
+    backing.isDehydrated(file: file, metadata: metadata)
+  }
+}
+
 struct BenchOptions {
   var files = 10_000
   var fileBytes = 64
+  var workspaces = 60
   var repeats = 3
   var keep = false
   var useExisting = false
   var cases: Set<String> = [
     "status-cold", "status-warm", "status-warm-restart", "status-path", "diff-warm",
-    "credential-maintenance",
+    "credential-maintenance", "config-save",
   ]
   var label = "run"
   var root = FileManager.default.temporaryDirectory
@@ -347,8 +421,12 @@ func usage() -> Never {
                           last kernel reference)
     transport-recovery    --files concurrent reads recovering together;
                           `changes` is the number of shared health probes
+    daemon-restore        --workspaces saved workspaces reconnecting together;
+                          registration concurrency and elapsed restore time
     credential-maintenance  --files daemon maintenance checks against an unchanged,
                           unexpired credential (one config stat each, no request)
+    config-save             --files saves of an unchanged credential config
+                          (no replacement after the first)
 
   """.utf8))
   exit(2)
@@ -365,6 +443,7 @@ func parseOptions() -> BenchOptions {
     switch argument {
     case "--files": options.files = Int(value()) ?? -1
     case "--file-bytes": options.fileBytes = Int(value()) ?? -1
+    case "--workspaces": options.workspaces = Int(value()) ?? -1
     case "--repeats": options.repeats = Int(value()) ?? -1
     case "--root": options.root = URL(fileURLWithPath: value(), isDirectory: true)
     case "--label": options.label = value()
@@ -375,7 +454,9 @@ func parseOptions() -> BenchOptions {
     default: usage()
     }
   }
-  guard options.files >= 0, options.fileBytes >= 0, options.repeats >= 1 else { usage() }
+  guard options.files >= 0, options.fileBytes >= 0, options.workspaces >= 0,
+    options.repeats >= 1
+  else { usage() }
   return options
 }
 
@@ -747,6 +828,51 @@ do {
       "{\"label\":\"\(jsonEscape(options.label))\",\"case\":\"fetch-prefetch-pack-requests\",\"files\":\(options.files),\"packRequestsServed\":\(packs / options.repeats)}"
     )
   }
+  if options.cases.contains("daemon-restore") {
+    // Fleet machines commonly carry twenty to sixty workspaces. Registration
+    // is given a uniform 20 ms cost here; serial restore would cost
+    // workspaces × 20 ms, while the bounded parallel wave should be close to
+    // ceil(workspaces / parallelism) waves of it. The measurement prints the
+    // observed concurrency rather than assuming the implementation's cap.
+    for repeatIndex in 0..<options.repeats {
+      let restoreHome = options.root.appendingPathComponent(
+        "restore-home-\(repeatIndex)", isDirectory: true)
+      let restoreRoots = options.root.appendingPathComponent(
+        "restore-roots-\(repeatIndex)", isDirectory: true)
+      let store = LocalStore(home: restoreHome)
+      for index in 0..<options.workspaces {
+        let workspaceRoot = restoreRoots.appendingPathComponent("w\(index)", isDirectory: true)
+        try FileManager.default.createDirectory(at: workspaceRoot, withIntermediateDirectories: true)
+        try store.saveWorkspace(WorkspaceState(
+          id: "restore-\(repeatIndex)-\(index)", repo: "bench",
+          root: workspaceRoot.path(percentEncoded: false), base: 1, populated: [""]))
+      }
+      let registrations = RestoreRegistrations()
+      let platform = RestoreBenchPlatform(
+        backing: BackingPlatform(store: store), registrations: registrations,
+        delayNanoseconds: 20_000_000)
+      let daemon = Daemon(
+        store: store, api: BenchApi(items: []),
+        removeFileProviderDomains: { _ in },
+        removeTreeOperation: { _ in 0 }, treeBytesOperation: { _ in 0 },
+        platform: platform,
+        reconnectDelaySeconds: { _ in 0.01 })
+      _ = try await measure(
+        label: options.label, caseName: "daemon-restore", files: options.workspaces,
+        fileBytes: 0, repeatIndex: repeatIndex,
+        changes: { attempts in attempts }
+      ) {
+        await daemon.restore()
+        return await registrations.attempts
+      }
+      let registrationAttempts = await registrations.attempts
+      let mostActive = await registrations.mostActive
+      print(
+        "{\"label\":\"\(jsonEscape(options.label))\",\"case\":\"daemon-restore-concurrency\",\"workspaces\":\(options.workspaces),\"repeat\":\(repeatIndex),\"registrations\":\(registrationAttempts),\"maxConcurrentRegistrations\":\(mostActive)}"
+      )
+    }
+  }
+
   if options.cases.contains("transport-recovery") {
     for repeatIndex in 0..<options.repeats {
       let transport = RecoveryBenchTransport(waiters: options.files)
@@ -885,6 +1011,37 @@ do {
     }
     if await transport.requests != 0 {
       throw ClientError("credential maintenance made a request for an unexpired credential")
+    }
+  }
+  if options.cases.contains("config-save") {
+    // Fleet setup often has dozens of agents sign in with the same externally
+    // managed credential. Once the file already says exactly that, a save is
+    // lock + read + stat only: replacing it would wake every follower and
+    // fsync a secret whose bytes did not change.
+    let configHome = options.root.appendingPathComponent("config-home", isDirectory: true)
+    let config = ClientConfig(server: "http://bench", token: "alk_bench")
+    try config.save(homeDirectory: configHome)
+    let configFile = configHome.appendingPathComponent("config.json")
+    let initialInode = try FileManager.default.attributesOfItem(
+      atPath: configFile.path(percentEncoded: false))[.systemFileNumber] as? NSNumber
+    for repeatIndex in 0..<options.repeats {
+      _ = try await measure(
+        label: options.label, caseName: "config-save", files: options.files,
+        fileBytes: options.fileBytes, repeatIndex: repeatIndex,
+        changes: { saves in saves }
+      ) {
+        var saves = 0
+        for _ in 0..<options.files {
+          try config.save(homeDirectory: configHome)
+          saves += 1
+        }
+        return saves
+      }
+    }
+    let finalInode = try FileManager.default.attributesOfItem(
+      atPath: configFile.path(percentEncoded: false))[.systemFileNumber] as? NSNumber
+    if initialInode != finalInode {
+      throw ClientError("an unchanged config save replaced config.json")
     }
   }
   if options.cases.contains("inode-renames") {

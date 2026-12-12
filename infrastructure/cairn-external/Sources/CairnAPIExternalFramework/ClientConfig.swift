@@ -229,12 +229,35 @@ public struct ClientConfig: Codable, Sendable, Equatable {
   }
 
   /// Writes this config when the caller already holds the config lock.
+  ///
+  /// The write is a merge into the object already on disk, not a bare encode
+  /// of ``ClientConfig``: keys a newer client, the desktop app or an
+  /// installer added survive an older client's login or credential rotation.
+  /// The three credential keys themselves are always replaced as a group;
+  /// in particular a nil expiry is removed rather than left describing what
+  /// is now a different token. Rewriting an unchanged, already-private file
+  /// is skipped so fifty agents signing in with the same externally managed
+  /// key do not churn the inode every daemon follows.
   func writeUnlocked(homeDirectory: URL) throws {
-    let encoder = JSONEncoder()
-    encoder.outputFormatting = [.prettyPrinted]
-    try writePrivateFile(
-      at: homeDirectory.appendingPathComponent("config.json"),
-      contents: encoder.encode(self))
+    let path = homeDirectory.appendingPathComponent("config.json")
+    var fields: [String: Any] = [:]
+    if let existing = try? Data(contentsOf: path),
+      let object = try? JSONSerialization.jsonObject(with: existing),
+      let objectFields = object as? [String: Any]
+    {
+      fields = objectFields
+    }
+    fields["server"] = server
+    fields["token"] = token
+    if let tokenExpiresAt {
+      fields["tokenExpiresAt"] = tokenExpiresAt
+    } else {
+      fields.removeValue(forKey: "tokenExpiresAt")
+    }
+    let contents = try JSONSerialization.data(
+      withJSONObject: fields, options: [.prettyPrinted, .sortedKeys])
+    if configFileAlreadyContains(path, contents: contents) { return }
+    try writePrivateFile(at: path, contents: contents)
   }
 }
 
@@ -243,6 +266,14 @@ public struct ClientConfig: Codable, Sendable, Equatable {
 /// making every request wait behind a login or refresh would turn one stuck
 /// writer into a machine-wide outage.
 final class ConfigFileLock: @unchecked Sendable {
+  /// The longest a writer may wait for another writer. Every critical
+  /// section below is a small file read, rename and fsync and never spans a
+  /// network request, so a lock still held after this long means the holder
+  /// is wedged or stopped; failing the new write with a clear error is then
+  /// the only safe answer, since stealing a flock would race its write.
+  static let maximumLockWait: TimeInterval = 10
+  private static let lockPollInterval: TimeInterval = 0.01
+
   private var descriptor: Int32?
 
   private init(descriptor: Int32?) {
@@ -250,10 +281,12 @@ final class ConfigFileLock: @unchecked Sendable {
   }
 
   /// Locks `file` inside `homeDirectory`. A non-blocking try answers nil
-  /// while another process holds it; a blocking acquisition waits. The lock
-  /// is on a side file because `config.json` is replaced by rename.
+  /// while another process holds it; a blocking acquisition waits, but not
+  /// forever. The lock is on a side file because `config.json` is replaced
+  /// by rename.
   static func acquire(
-    homeDirectory: URL, blocking: Bool, file: String = "config.json.lock"
+    homeDirectory: URL, blocking: Bool, file: String = "config.json.lock",
+    maximumWait: TimeInterval = ConfigFileLock.maximumLockWait
   ) throws -> ConfigFileLock? {
     try FileManager.default.createDirectory(
       at: homeDirectory, withIntermediateDirectories: true)
@@ -263,17 +296,27 @@ final class ConfigFileLock: @unchecked Sendable {
       guard descriptor >= 0 else {
         throw posixFailure("open", path: path)
       }
-      var operation = LOCK_EX
-      if !blocking { operation |= LOCK_NB }
-      guard flock(descriptor, operation) == 0 else {
+      let maximumWaitMilliseconds = Int64((maximumWait * 1000).rounded(.up))
+      let deadline = ContinuousClock.now + .milliseconds(maximumWaitMilliseconds)
+      while flock(descriptor, LOCK_EX | LOCK_NB) != 0 {
         let failure = errno
-        close(descriptor)
-        if !blocking, failure == EWOULDBLOCK || failure == EAGAIN {
+        guard failure == EWOULDBLOCK || failure == EAGAIN || failure == EINTR else {
+          close(descriptor)
+          throw ClientError(
+            "lock \(path.path(percentEncoded: false))",
+            underlying: ClientError(String(cString: strerror(failure))))
+        }
+        guard blocking else {
+          close(descriptor)
           return nil
         }
-        throw ClientError(
-          "lock \(path.path(percentEncoded: false))",
-          underlying: ClientError(String(cString: strerror(failure))))
+        guard ContinuousClock.now < deadline else {
+          close(descriptor)
+          throw ClientError(
+            "\(path.path(percentEncoded: false)) is still held after "
+              + "\(maximumWaitMilliseconds) milliseconds; another cairn process is stuck writing the config")
+        }
+        Thread.sleep(forTimeInterval: lockPollInterval)
       }
       return ConfigFileLock(descriptor: descriptor)
     #else
@@ -344,6 +387,24 @@ public struct DaemonInfo: Codable, Sendable, Equatable {
       at: Self.path(homeDirectory: homeDirectory),
       contents: encoder.encode(self))
   }
+}
+
+/// Whether `path` is already a private regular file with exactly these
+/// contents. A symlink or world-readable file is never accepted as current:
+/// replacing it is what puts the credential back inside the storage contract.
+private func configFileAlreadyContains(_ path: URL, contents: Data) -> Bool {
+  #if canImport(Darwin) || canImport(Glibc)
+    var status = stat()
+    let filename = path.path(percentEncoded: false)
+    guard lstat(filename, &status) == 0,
+      (status.st_mode & S_IFMT) == S_IFREG,
+      status.st_mode & 0o077 == 0,
+      let existing = try? Data(contentsOf: path)
+    else { return false }
+    return existing == contents
+  #else
+    return (try? Data(contentsOf: path)) == contents
+  #endif
 }
 
 /// Writes a file the way a secret should be written: whole, or not at

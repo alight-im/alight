@@ -11,9 +11,7 @@ import Testing
 struct FileProviderCleanupTests {
   private actor Calls {
     var count = 0
-    var failing = false
     func record() { count += 1 }
-    func setFailing(_ value: Bool) { failing = value }
   }
 
   private func home() throws -> (URL, LocalStore) {
@@ -58,41 +56,37 @@ struct FileProviderCleanupTests {
     #expect(await calls.count == 1)
   }
 
-  /// macOS can keep the File Provider service unavailable for hours. A
-  /// failure is remembered and the next daemon starts do not multiply the
-  /// same domain removal attempt (and its identical log error) by restart
-  /// count; once the backoff has expired the cleanup is retried for real.
-  @Test func failedDomainCleanupBacksOffAndEventuallyRetries() async throws {
+  /// The projection owns the cleanup backoff record and schedule. The
+  /// daemon's part is narrower: once this home started such a cleanup, the
+  /// record must keep the retry alive even after every workspace has moved
+  /// out of the provider. Otherwise the successful migration would make the
+  /// domains it exists to remove unreachable.
+  @Test func aCleanupBackoffRecordKeepsRetryingAfterWorkspacesMoveOut() async throws {
     let (scratch, store) = try home()
     defer { try? FileManager.default.removeItem(at: scratch) }
     let inProvider = scratch.appendingPathComponent("Library/CloudStorage/Cairn/ws")
-    try store.saveWorkspace(workspace(root: inProvider))
+    var state = workspace(root: inProvider)
+    try store.saveWorkspace(state)
+    let backoffURL = store.home.appendingPathComponent("file-provider-cleanup.kten")
     let calls = Calls()
-    await calls.setFailing(true)
     let daemon = Daemon(
       store: store, api: HistoryApi([:]),
-      removeFileProviderDomains: { _ in
+      removeFileProviderDomains: { store in
         await calls.record()
-        if await calls.failing { throw ClientError("file provider unavailable") }
+        try FileManager.default.createDirectory(
+          at: store.home, withIntermediateDirectories: true)
+        try Data().write(to: backoffURL)
+        throw ClientError("file provider unavailable")
       })
 
     await daemon.leaveFileProvider()
-    await daemon.leaveFileProvider()
     #expect(await calls.count == 1)
 
-    let backoffURL = store.home.appendingPathComponent("file-provider-cleanup.kten")
-    let backoff = try #require(store.load(FileProviderCleanupState.self, from: backoffURL))
-    try store.save(
-      FileProviderCleanupState(
-        failures: backoff.failures,
-        lastFailureAt: Date().timeIntervalSince1970 - 2 * 24 * 3600),
-      to: backoffURL)
-    await calls.setFailing(false)
-
+    state.root = scratch.appendingPathComponent("plain").path(percentEncoded: false)
+    try store.saveWorkspace(state)
     await daemon.leaveFileProvider()
 
     #expect(await calls.count == 2)
-    #expect(store.load(FileProviderCleanupState.self, from: backoffURL) == nil)
   }
 }
 
@@ -180,7 +174,7 @@ struct DaemonStartTests {
     #expect(store.loadWorkspaces().isEmpty)
   }
 
-  @Test func unmountingAnExistingButDisconnectedFolderKeepsItsRecord() async throws {
+  @Test func unmountingAnExistingButDisconnectedFolderForgetsItsRecord() async throws {
     let scratch = FileManager.default.temporaryDirectory
       .appendingPathComponent("cairn-unmount-\(UUID().uuidString)", isDirectory: true)
     try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
@@ -193,10 +187,10 @@ struct DaemonStartTests {
       populated: [""]))
     let daemon = Daemon(store: store, api: HistoryApi([:]))
 
-    await #expect(throws: (any Error).self) {
-      _ = try await daemon.handle(
-        "unmount", .object(["root": .string(root.path(percentEncoded: false))]))
-    }
-    #expect(store.loadWorkspaces().count == 1)
+    let result = try await daemon.handle(
+      "unmount", .object(["root": .string(root.path(percentEncoded: false))]))
+
+    #expect(result["repo"]?.string == "repo")
+    #expect(store.loadWorkspaces().isEmpty)
   }
 }
