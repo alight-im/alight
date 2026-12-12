@@ -1,8 +1,9 @@
 #!/bin/sh
 # Build the multiprocessor scheduling probe into the directory given: the
 # image, which is kcore, the rv64 architecture package, TarwinTime and its
-# deep lane, TarwinSched and TarwinSchedKernel compiled as kernel code is
-# (Embedded Swift, integer registers only, landing pads, no allocation)
+# deep lane, TarwinSched, TarwinSchedEnergy and TarwinSchedKernel
+# compiled as kernel code is (Embedded Swift, integer registers only,
+# landing pads, no allocation)
 # linked in the upper half with the
 # architecture's entry assembly and TarwinTime's counter and timer veneer,
 # and the machine-mode firmware it runs under: this directory's entry and
@@ -53,6 +54,9 @@ object TarwinTimeDeep -emit-module -emit-module-path "$out/TarwinTimeDeep.swiftm
   "$time"/deep/Sources/TarwinTimeDeep/*.swift
 object TarwinSched -emit-module -emit-module-path "$out/TarwinSched.swiftmodule" \
   "$root"/Sources/TarwinSched/*.swift
+object TarwinSchedEnergy -strict-memory-safety -emit-module \
+  -emit-module-path "$out/TarwinSchedEnergy.swiftmodule" \
+  "$root"/energy/Sources/TarwinSchedEnergy/*.swift
 object TarwinSchedKernel -emit-module \
   -emit-module-path "$out/TarwinSchedKernel.swiftmodule" \
   "$root"/sched-kernel/Sources/TarwinSchedKernel/*.swift
@@ -79,7 +83,8 @@ LAYOUT
 
 # The probe boots by itself and its threads never return.
 ld.lld --gc-sections -T "$out/layout.ld" "$out/Boot.o" "$out/SMPSchedulingProbe.o" \
-  "$out/TarwinSchedKernel.o" "$out/TarwinSched.o" "$out/TarwinTimeDeep.o" "$out/TarwinTime.o" \
+  "$out/TarwinSchedKernel.o" "$out/TarwinSchedEnergy.o" "$out/TarwinSched.o" \
+  "$out/TarwinTimeDeep.o" "$out/TarwinTime.o" \
   "$out/TarwinArchRv64.o" "$out/KCore.o" \
   "$out/Entry.o" "$out/Memory.o" "$out/RvTimer.o" \
   --defsym=tarwin_kernel_bootstrap=probe_fail \

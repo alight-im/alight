@@ -73,7 +73,16 @@
 //   completion history reaches the pass as an independent demand floor, a
 //   thermal ceiling moves the request to the fastest point it keeps or to
 //   the slowest one with the cap unmet, and a refused request is retried by
-//   the re-armed periodic pass (sections 12.4, 12.7 rule 1 and 26.4 rule 1).
+//   the re-armed periodic pass (sections 12.4, 12.7 rule 1 and 26.4 rule 1);
+// - a thermal-pressure report drives the platform's response ladder in
+//   section 26.4 rule 1's protection order: frequency first, the class caps
+//   of the enforced rung second. A report whose frequency step the hardware
+//   accepts at once is enforced at the measured rung; one whose corrective
+//   request is refused escalates enforcement to the stricter rung without
+//   changing the measured pressure, the next periodic pass lifts that
+//   escalation once an accepted point inside the measured rung's ceiling is
+//   in force, and a cooling report returns the cluster to an unconstrained
+//   nominal reaction.
 //
 // The longest time a processor spent with interrupts masked for the
 // scheduler lock is reported through `PreemptionBudgetMonitor`
@@ -105,6 +114,7 @@
 //   `threadWork()` on the thread's own.
 import KCore
 import TarwinSched
+import TarwinSchedEnergy
 import TarwinSchedKernel
 import TarwinTime
 import TarwinTimeDeep
@@ -1957,6 +1967,111 @@ func controller() -> Never {
     note("frequency.retried.requested.hz", frequencyLastHz)
     note("frequency.requests", frequencyRequests)
     note("frequency.refusals", frequencyRefusals)
+  }
+
+  // The pressure-driven thermal ladder (section 26.4 rule 1). The platform's
+  // ladder caps the cluster's frequency to a fraction of its strongest
+  // point — three quarters at Fair, under a half at Serious, a quarter at
+  // Critical — and restricts the lower classes further at every stricter
+  // rung, Background the most. The machine is still saturated, so every
+  // frequency selection is the greatest capacity the rung's ceiling keeps.
+  do {
+    guard
+      let ladder = ThermalResponseLadder(
+        nominal: ThermalResponseStep(frequencyCeilingPpb: 1_000_000_000),
+        fair: ThermalResponseStep(
+          frequencyCeilingPpb: 750_000_000, backgroundCapPpb: 400_000_000,
+          utilityCapPpb: 600_000_000),
+        serious: ThermalResponseStep(
+          frequencyCeilingPpb: 450_000_000, backgroundCapPpb: 200_000_000,
+          utilityCapPpb: 400_000_000, initiatedCapPpb: 800_000_000),
+        critical: ThermalResponseStep(
+          frequencyCeilingPpb: 250_000_000, backgroundCapPpb: 50_000_000,
+          utilityCapPpb: 200_000_000, initiatedCapPpb: 500_000_000))
+    else { fail(0xd2) }
+
+    // A report whose corrective frequency step the hardware accepts at once
+    // is enforced at the measured rung: nine hundred megahertz is the
+    // Serious ceiling of this table, a ceiling the fastest point exceeds,
+    // so the cluster is asked for the slow point — the only one the ceiling
+    // keeps — and the accepted request is positive enforcement evidence in
+    // the same serialized reaction. Enforcement never rises above the
+    // measurement, and the class caps of the measured rung are the ones
+    // installed.
+    guard
+      let serious = scheduler.applyThermalPressure(
+        cluster: 0, pressure: .serious, ladder: ladder, throttleWindowNS: 10 * millisecond),
+      serious.reaction.level == .serious, serious.reaction.measuredLevel == .serious,
+      !serious.reaction.escalated, serious.reaction.frequencyEnforced,
+      serious.effectiveFrequencyCeilingHz == 900_000_000,
+      serious.frequency.point == 0, case .requested = serious.frequency.outcome,
+      serious.throttle.complete
+    else { fail(0xd3) }
+    note("thermal.pressure.enforced.ceiling.hz", serious.effectiveFrequencyCeilingHz)
+
+    // Cooling back to nominal asks for the fastest point again and lifts
+    // every cap: the reaction is the unconstrained absence of pressure, so
+    // its placement headroom is positive once the accepted fastest point is
+    // the enforcement evidence.
+    guard
+      let cooled = scheduler.applyThermalPressure(
+        cluster: 0, pressure: .nominal, ladder: ladder, throttleWindowNS: 10 * millisecond),
+      cooled.reaction.level == .nominal, cooled.reaction.measuredLevel == .nominal,
+      !cooled.reaction.escalated, cooled.reaction.frequencyEnforced,
+      cooled.reaction.throttlePolicy == nil, cooled.reaction.placementHeadroom,
+      cooled.frequency.point == 2, cooled.throttle.complete
+    else { fail(0xd4) }
+
+    // A Fair report whose corrective request the hardware refuses cannot
+    // prove its frequency half: the point in force is still the fastest,
+    // above even the Fair ceiling, so enforcement escalates to Serious and
+    // asks again at the stricter ceiling. The measured pressure remains
+    // Fair — processes observe the sensor-derived state, not the temporary
+    // enforcement — while the enforced rung, its lower ceiling and its
+    // stricter class caps are Serious. The retry the escalation's second
+    // pass makes is accepted, so enforcement stops there rather than
+    // reaching Critical.
+    let pressureRefusalsBefore = frequencyRefusals
+    frequencyRefuseNext = 1
+    guard
+      let escalated = scheduler.applyThermalPressure(
+        cluster: 0, pressure: .fair, ladder: ladder, throttleWindowNS: 10 * millisecond),
+      escalated.reaction.measuredLevel == .fair, escalated.reaction.level == .serious,
+      escalated.reaction.escalated, escalated.reaction.frequencyEnforced,
+      escalated.effectiveFrequencyCeilingHz == 900_000_000,
+      escalated.frequency.point == 0, case .requested = escalated.frequency.outcome,
+      frequencyRefusals == pressureRefusalsBefore &+ 1,
+      escalated.throttle.complete
+    else { fail(0xd5) }
+    note("thermal.pressure.escalated.ceiling.hz", escalated.effectiveFrequencyCeilingHz)
+
+    // The escalation is persistent enforcement, not a new measurement. The
+    // accepted slow point is already inside the measured Fair rung's
+    // ceiling, so the next periodic cluster pass finds positive frequency
+    // evidence, lifts the enforcement back to the measured rung and is free
+    // to raise the operating point to the middle one — the greatest
+    // capacity Fair keeps. Nothing but that lift can move the cluster above
+    // the nine hundred megahertz the escalated enforcement imposed.
+    rest(50 * millisecond)
+    guard frequencyLastHz == frequencyMidHz else { fail(0xd6) }
+    note("thermal.pressure.lifted.requested.hz", frequencyLastHz)
+
+    // The cooling report of the recovery ends the reaction: fastest point,
+    // no caps, positive headroom. Reports that cannot name a reaction — a
+    // cluster the machine does not have, a missing enforcement window —
+    // change nothing.
+    guard
+      let recovered = scheduler.applyThermalPressure(
+        cluster: 0, pressure: .nominal, ladder: ladder, throttleWindowNS: 10 * millisecond),
+      recovered.reaction.level == .nominal, recovered.reaction.placementHeadroom,
+      recovered.frequency.point == 2, recovered.throttle.complete
+    else { fail(0xd7) }
+    guard
+      scheduler.applyThermalPressure(
+        cluster: 1, pressure: .fair, ladder: ladder, throttleWindowNS: 10 * millisecond) == nil,
+      scheduler.applyThermalPressure(
+        cluster: 0, pressure: .fair, ladder: ladder, throttleWindowNS: 0) == nil
+    else { fail(0xd8) }
   }
 
   // What the run recorded about itself.
