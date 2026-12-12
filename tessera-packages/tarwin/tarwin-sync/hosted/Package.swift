@@ -39,7 +39,9 @@ import PackageDescription
 // transitions still release their intermediate ownership before the exact
 // evidence returns, plus bound scoped wait-queue observation sections whose
 // consumer bodies run only after exact wake evidence and edge owner-side
-// snapshot consumption, and bound scoped permanent-completion,
+// snapshot consumption, bound scoped thread-park observation sections whose
+// consumer bodies run only after exactly-once token and owner-side edge
+// consumption, and bound scoped permanent-completion,
 // countdown-latch, event and work-group observation sections whose consumer
 // bodies run only after exact completion, open, signal or drain evidence.
 let package = Package(

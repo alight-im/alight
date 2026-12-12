@@ -791,6 +791,314 @@ public struct FixedSummaryBitset: ~Copyable {
     return true
   }
 
+  /// Bits of `wordIndex` belonging to the half-open run starting at `start`
+  /// and lasting `length` bits. Capacity is word granular, so every leaf bit
+  /// is valid; malformed and out-of-capacity extents are refused before this
+  /// helper is used.
+  // Invariant: `start` and `length` already satisfy
+  // `length <= capacity - start`; every shift count is therefore below 64 by
+  // construction, except the full-width case handled without shifting.
+  @_semantics("tarwin.context.any")
+  private func runMask(wordIndex: Int, start: Int, length: Int) -> UInt64 {
+    let wordStart = wordIndex * 64
+    let lower = max(start, wordStart)
+    let upper = min(start + length, wordStart + 64)
+    guard lower < upper else { return 0 }
+    let width = upper - lower
+    let lowMask = width == 64 ? UInt64.max : (UInt64(1) << UInt64(width)) - 1
+    return lowMask << UInt64(lower - wordStart)
+  }
+
+  /// Whether every bit of an in-capacity extent is clear in the authoritative
+  /// leaves. The bitmap is serialized externally, so checking the whole
+  /// extent before mutation is exact; no rollback pass is needed.
+  // Invariant: the caller already proved the half-open extent is inside
+  // `capacity`; division by 64 then indexes only pinned leaf words.
+  @_semantics("tarwin.context.any")
+  private func extentIsClear(start: Int, length: Int) -> Bool {
+    var wordIndex = start / 64
+    let lastWord = (start + length - 1) / 64
+    while wordIndex <= lastWord {
+      if unsafe words[wordIndex] & runMask(wordIndex: wordIndex, start: start, length: length) != 0 {
+        return false
+      }
+      wordIndex += 1
+    }
+    return true
+  }
+
+  /// Apply one already validated run mutation and repair every tree from the
+  /// exact leaf populations before and after each word's mutation. Cost
+  /// follows the extent's leaf-word count plus one bounded tree path per
+  /// word, never the width of unrelated bitmap storage.
+  // Invariant: as `extentIsClear`; `words` and `summary` are externally
+  // serialized pinned storage, and each leaf index is derived from the
+  // validated extent.
+  @_semantics("tarwin.context.any")
+  private mutating func mutateValidatedRun(start: Int, length: Int, setting: Bool) {
+    var wordIndex = start / 64
+    let lastWord = (start + length - 1) / 64
+    while wordIndex <= lastWord {
+      let mask = runMask(wordIndex: wordIndex, start: start, length: length)
+      if mask != 0 {
+        let old = unsafe words[wordIndex]
+        let new = setting ? old | mask : old & ~mask
+        unsafe words[wordIndex] = new
+        updateSummary(
+          leaf: wordIndex,
+          populationDelta: new.nonzeroBitCount - old.nonzeroBitCount)
+      }
+      wordIndex += 1
+    }
+  }
+
+  /// Claim exactly the contiguous extent beginning at `start`. True means
+  /// every bit was clear and is now set; false means the extent is malformed
+  /// or at least one bit was already set, in which case no bit is mutated.
+  /// Because the bitmap is single-owner synchronization-wise, the preflight
+  /// scan is exact ownership evidence rather than the optimistic scan of the
+  /// processor-shared atomic form.
+  ///
+  /// This operation does not search for free space. Its cost follows the
+  /// number of leaf words in the extent plus their bounded summary-repair
+  /// paths, not the width of the bitmap.
+  // Invariant: the subtraction in the extent check cannot wrap because both
+  // inputs are checked nonnegative first. Preflight and mutation both use
+  // only leaf indexes derived from that proof.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public mutating func claimRun(start: Int, length: Int) -> Bool {
+    guard start >= 0, length > 0, length <= capacity - start,
+      extentIsClear(start: start, length: length)
+    else { return false }
+    mutateValidatedRun(start: start, length: length, setting: true)
+    return true
+  }
+
+  /// Clear every bit of an in-capacity contiguous extent and return whether
+  /// its geometry is valid. The caller must already own the bits when this is
+  /// used as an allocator release operation; the bitmap deliberately has no
+  /// separate owner table. Clearing an already clear bit is an exact no-op.
+  /// Every changed leaf repairs both selection trees and both population
+  /// trees before the operation returns.
+  // Invariant: the subtraction in the extent check cannot wrap because both
+  // inputs are checked nonnegative first; mutation uses only leaf indexes
+  // derived from that proof.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public mutating func clearRun(start: Int, length: Int) -> Bool {
+    guard start >= 0, length > 0, length <= capacity - start else { return false }
+    mutateValidatedRun(start: start, length: length, setting: false)
+    return true
+  }
+
+  /// Mutable evidence carried by one in-order contiguous-run scan. The scan
+  /// is private to one operation and never published; `candidate` is the
+  /// first aligned start proved inside the clear fragment visited so far.
+  private struct ClearRunScan {
+    var consecutive = 0
+    var runStart = 0
+    var candidate: Int?
+  }
+
+  /// First aligned start inside one clear run, or nil when the run cannot
+  /// hold `length` bits at a multiple of `alignment`. `runEnd` is exclusive.
+  /// Bit index zero is aligned for every valid alignment, so an alignment
+  /// wider than the bitmap is exact rather than malformed in itself.
+  // Invariant: inputs are nonnegative and `alignment` is the nonzero power
+  // of two validated by the public entry; the rounding addition is refused
+  // before it can overflow Int.
+  @_semantics("tarwin.context.any")
+  private static func alignedRunCandidate(
+    runStart: Int, runEnd: Int, length: Int, alignment: Int
+  ) -> Int? {
+    guard runEnd - runStart >= length else { return nil }
+    let remainder = runStart & (alignment - 1)
+    var start = runStart
+    if remainder != 0 {
+      let advance = alignment - remainder
+      guard runStart <= Int.max - advance else { return nil }
+      start = runStart + advance
+    }
+    return start <= runEnd - length ? start : nil
+  }
+
+  /// Fold one authoritative leaf bit into the in-order run scan. A set bit
+  /// is a hard boundary for every contiguous extent; a clear bit extends the
+  /// current fragment. Alignment can move the candidate later inside one
+  /// fragment, so the aligned-start calculation is repeated as it grows.
+  // Invariant: `position` is a valid bit index supplied by leaf scanning;
+  // length and alignment were validated before the scan started.
+  @_semantics("tarwin.context.any")
+  private static func foldClearRunBit(
+    position: Int, clear: Bool, length: Int, alignment: Int, scan: inout ClearRunScan
+  ) {
+    guard clear else {
+      scan.consecutive = 0
+      return
+    }
+    if scan.consecutive == 0 { scan.runStart = position }
+    scan.consecutive += 1
+    guard scan.consecutive >= length, scan.candidate == nil else { return }
+    scan.candidate = alignedRunCandidate(
+      runStart: scan.runStart, runEnd: position + 1, length: length, alignment: alignment)
+  }
+
+  /// Scan one authoritative leaf word for the next contiguous-run candidate.
+  /// Scan state is deliberately carried across leaf and population-subtree
+  /// boundaries because a run can cross them; a later set bit or empty
+  /// subtree resets it.
+  // Invariant: `leaf` is range-checked before the pinned word is read. Every
+  // position passed to the folder is inside this word-granular capacity.
+  @_semantics("tarwin.context.any")
+  private func scanLeafForClearRun(
+    leaf: Int, length: Int, alignment: Int, scan: inout ClearRunScan
+  ) -> Bool {
+    guard leaf >= 0, leaf < (unsafe words.count) else { return false }
+    let value = unsafe words[leaf]
+    for offset in 0..<64 {
+      Self.foldClearRunBit(
+        position: leaf * 64 + offset,
+        clear: value & (UInt64(1) << UInt64(offset)) == 0,
+        length: length, alignment: alignment, scan: &scan)
+      if scan.candidate != nil { return true }
+    }
+    return false
+  }
+
+  /// Read one clear-population counter. Level zero has one counter per leaf
+  /// word; every higher counter covers a fixed 64-way subtree.
+  // Invariant: every formed index follows the population layout arithmetic
+  // whose total size formation checked against `summary`.
+  @_semantics("tarwin.context.any")
+  private func clearPopulation(level: Int, node: Int) -> UInt64? {
+    let leafWords = unsafe words.count
+    guard node >= 0, node < Self.populationLevelWidth(leafWords: leafWords, level: level)
+    else { return nil }
+    let index = Self.populationBase(forLeafWords: leafWords, trackingSet: false)
+      + Self.populationLevelOffset(leafWords: leafWords, level: level) + node
+    return unsafe summary[index]
+  }
+
+  /// Leaf words covered by one population node at `level`. Level zero covers
+  /// one leaf directly, level one covers 64 and so on.
+  @_semantics("tarwin.context.any")
+  private static func populationLaneWeight(level: Int) -> Int {
+    var result = 1
+    for _ in 0..<level { result *= 64 }
+    return result
+  }
+
+  /// Descend the exact clear-population tree in leaf-index order until the
+  /// first aligned contiguous-run candidate is found. A zero-population
+  /// subtree is entirely set in this serialized representation, so skipping
+  /// it is also a hard boundary for the scan's cross-subtree run state.
+  ///
+  /// The recursion depth is bounded by the fixed 64-way population tree.
+  /// Even a bitmap large enough to consume every practical machine-word
+  /// index needs fewer than twenty levels; ordinary machine bitmaps need only
+  /// a few.
+  // Invariant: `clearPopulation` validates every node against the fixed
+  // level width before use. Child order is leaf-index order, preserving
+  // lowest-first selection.
+  @_semantics("tarwin.context.any")
+  @_semantics("tarwin.recursion.bound.20")
+  private func scanClearRunNode(
+    level: Int, node: Int, nodeStart: Int, weight: Int,
+    length: Int, alignment: Int, scan: inout ClearRunScan
+  ) -> Bool {
+    guard weight > 0, let population = clearPopulation(level: level, node: node)
+    else { return false }
+    if population == 0 {
+      scan.consecutive = 0
+      return false
+    }
+    if level == 0 {
+      return scanLeafForClearRun(
+        leaf: node, length: length, alignment: alignment, scan: &scan)
+    }
+
+    let childWeight = weight / 64
+    guard childWeight > 0 else { return false }
+    let leafWords = unsafe words.count
+    let firstChild = node * 64
+    let childWidth = Self.populationLevelWidth(leafWords: leafWords, level: level - 1)
+    guard firstChild < childWidth else { return false }
+    let childCount = min(64, childWidth - firstChild)
+    for slot in 0..<childCount {
+      let childStart = nodeStart + slot * childWeight
+      if childStart >= leafWords { break }
+      if scanClearRunNode(
+        level: level - 1, node: firstChild + slot, nodeStart: childStart,
+        weight: childWeight, length: length, alignment: alignment, scan: &scan)
+      {
+        return true
+      }
+    }
+    return false
+  }
+
+  /// First contiguous run of `length` clear bits whose first bit index is a
+  /// multiple of `alignment`, or nil when no such extent exists. Alignment is
+  /// in bit-index units, must be nonzero and must be a power of two. The scan
+  /// uses the exact clear-population tree to skip fully allocated subtrees;
+  /// its cost follows candidate position and clear-run fragmentation rather
+  /// than pretending contiguity is encoded in population counters. A
+  /// maximally fragmented failed scan can still be linear in bitmap width.
+  // Invariant: malformed lengths and alignments are refused before scanning.
+  // The root population node is node zero of the highest fixed level; scan
+  // state is local to this call and every leaf or summary access remains in
+  // pinned storage.
+  @_semantics("tarwin.context.any")
+  public func firstClearRun(length: Int, alignment: Int) -> Int? {
+    guard length > 0, length <= capacity, alignment > 0,
+      alignment & (alignment - 1) == 0
+    else { return nil }
+    let leafWords = unsafe words.count
+    guard leafWords != 0 else { return nil }
+    let levels = Self.populationLevelCount(leafWords: leafWords)
+    var scan = ClearRunScan()
+    _ = scanClearRunNode(
+      level: levels - 1, node: 0, nodeStart: 0,
+      weight: Self.populationLaneWeight(level: levels - 1),
+      length: length, alignment: alignment, scan: &scan)
+    return scan.candidate
+  }
+
+  /// First contiguous run of `length` clear bits with no alignment
+  /// requirement beyond bit-index alignment one.
+  // Invariant: one is a valid power-of-two alignment, so the generalized
+  // operation performs the validated tree-guided scan.
+  @_semantics("tarwin.context.any")
+  public func firstClearRun(length: Int) -> Int? {
+    firstClearRun(length: length, alignment: 1)
+  }
+
+  /// Claim the first contiguous run of `length` clear bits whose first bit
+  /// index is a multiple of `alignment`. Success returns the exact lowest
+  /// aligned start visible in the serialized bitmap and sets every bit of
+  /// the extent once. Failure mutates nothing. The scan and mutation are
+  /// exact because callers serialize the single-owner bitmap externally.
+  // Invariant: `firstClearRun` performs geometry validation and the scan;
+  // `claimRun` revalidates the whole extent before mutation and performs the
+  // bounded summary repair.
+  @_semantics("tarwin.context.any")
+  public mutating func claimFirstClearRun(length: Int, alignment: Int) -> Int? {
+    guard let start = firstClearRun(length: length, alignment: alignment),
+      claimRun(start: start, length: length)
+    else { return nil }
+    return start
+  }
+
+  /// Claim the first contiguous run of `length` clear bits with alignment
+  /// one.
+  // Invariant: one is a valid power-of-two alignment, so the generalized
+  // operation performs the validated scan and exact mutation.
+  @_semantics("tarwin.context.any")
+  public mutating func claimFirstClearRun(length: Int) -> Int? {
+    claimFirstClearRun(length: length, alignment: 1)
+  }
+
   /// Clear every leaf and summary bit.
   // Invariant: Indexes both pinned buffers only with their own indices.
   @_semantics("tarwin.context.any")

@@ -125,6 +125,29 @@ final class HostedBlockingQueueOwnerTests: XCTestCase {
       parker.parkTimedCurrentThreadBlocking(
         context: 1, deadline: .max, machine: machine,
         now: { HostedBlockingMachine.monotonicNow() }))
+    var unboundParkBodyRuns = 0
+    let unboundPark: HostedBlockingScopedThreadParkResult<Int> =
+      parker.withParkCurrentThreadBlocking(context: 1, machine: machine) {
+        unboundParkBodyRuns += 1
+        return 1
+      }
+    guard case .unbound = consume unboundPark else {
+      return XCTFail("unbound scoped park did not answer unbound")
+    }
+    let unboundTimedPark: HostedBlockingScopedThreadParkResult<Int> =
+      parker.withTimedParkCurrentThreadBlocking(
+        context: 1, deadline: .max, machine: machine,
+        now: { HostedBlockingMachine.monotonicNow() }
+      ) {
+        unboundParkBodyRuns += 1
+        return 1
+      }
+    guard case .unbound = consume unboundTimedPark else {
+      return XCTFail("unbound timed scoped park did not answer unbound")
+    }
+    XCTAssertEqual(unboundParkBodyRuns, 0)
+    XCTAssertEqual(parker.parker.queuedCount(), 0)
+    XCTAssertFalse(parker.parker.hasToken())
 
     let wordQueue = try XCTUnwrap(HostedBoundedWordQueue(capacity: 2))
     XCTAssertNil(wordQueue.enqueueCurrentThreadBlocking(1, context: 1, machine: machine))
@@ -320,6 +343,88 @@ final class HostedBlockingQueueOwnerTests: XCTestCase {
     var boundary = machine
     _ = parker.parker.unparkBlocking(machine: &boundary)
     XCTAssertEqual(finishQueueOwner(waiter), .notified)
+  }
+
+  /// The bound scoped park form resolves the waiter identity once, parks on
+  /// that exact host thread and invokes consumer work only after the real
+  /// unpark edge has completed exact token and edge-slot consumption.
+  func testThreadParkerBoundScopedObservationRunsAfterUnpark() throws {
+    let parker = try XCTUnwrap(HostedThreadParker(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    let waiter = runQueueOwnerAsync {
+      XCTAssertTrue(machine.bindCurrentThread(2))
+      defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+      let result: HostedBlockingScopedThreadParkResult<Int> =
+        parker.withParkCurrentThreadBlocking(context: 21, machine: machine) {
+          XCTAssertEqual(parker.parker.queuedCount(), 0)
+          XCTAssertFalse(parker.parker.hasToken())
+          return 47
+        }
+      guard case .notified(let value) = consume result else { return -1 }
+      return value
+    }
+
+    XCTAssertTrue(waitForQueueOwner { machine.isParked(thread: 2) })
+    var boundary = machine
+    let outcome = parker.parker.unparkBlocking(machine: &boundary)
+    XCTAssertEqual(outcome.woken, 1)
+    XCTAssertEqual(finishQueueOwner(waiter), 47)
+  }
+
+  /// Timed and interrupt-safe hosted scoped forms preserve the same positive
+  /// edge over an already-published token without reaching the host parker.
+  func testThreadParkerBoundTimedAndInterruptScopedFastToken() throws {
+    let parker = try XCTUnwrap(HostedThreadParker(capacity: 2))
+    let machine = HostedBlockingMachine()
+    XCTAssertTrue(machine.bindCurrentThread(1))
+    defer { XCTAssertTrue(machine.unbindCurrentThread()) }
+
+    var boundary = machine
+    _ = parker.parker.unparkBlocking(machine: &boundary)
+    var bodyRuns = 0
+    let timed: HostedBlockingScopedThreadParkResult<Int> =
+      parker.withTimedParkCurrentThreadBlocking(
+        context: 11,
+        deadline: HostedBlockingMachine.monotonicNow() + 1_000_000_000,
+        machine: machine,
+        now: { HostedBlockingMachine.monotonicNow() }
+      ) {
+        bodyRuns += 1
+        XCTAssertFalse(parker.parker.hasToken())
+        return 61
+      }
+    guard case .notified(let timedValue) = consume timed else {
+      return XCTFail("timed hosted scoped park did not report notification")
+    }
+    XCTAssertEqual(timedValue, 61)
+    XCTAssertFalse(machine.isParked(thread: 1))
+
+    _ = parker.parker.unparkBlocking(machine: &boundary)
+    var depth = 0
+    let interrupt: HostedBlockingScopedThreadParkResult<Int> =
+      parker.withParkCurrentThreadBlockingInterrupts(
+        context: 11,
+        machine: machine,
+        mask: {
+          depth += 1
+          return UInt64(depth)
+        },
+        restore: { _ in depth -= 1 }
+      ) {
+        bodyRuns += 1
+        XCTAssertEqual(depth, 0)
+        XCTAssertFalse(parker.parker.hasToken())
+        return 62
+      }
+    guard case .notified(let interruptValue) = consume interrupt else {
+      return XCTFail("interrupt hosted scoped park did not report notification")
+    }
+    XCTAssertEqual(interruptValue, 62)
+    XCTAssertEqual(bodyRuns, 2)
+    XCTAssertEqual(depth, 0)
   }
 
   /// A bounded word queue producer and consumer pair through the bound

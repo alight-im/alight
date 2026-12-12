@@ -280,6 +280,116 @@ extension HostedThreadParker {
       pause: pause, thread: thread, context: context, deadline: deadline,
       machine: &boundary, mask: mask, restore: restore, now: now)
   }
+
+  /// Complete one blocking park through the calling thread's machine binding
+  /// and run `body` once only after exact unpark notification. Token
+  /// consumption — and owner-side edge consumption for a queued wake — is
+  /// already complete when the body starts. Timeout, cancellation, capacity
+  /// and invalid evidence run no body; `.unbound` touches neither the parker
+  /// nor the body.
+  public func withParkCurrentThreadBlocking<R: ~Copyable>(
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedThreadParkResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try parker.withParkBlocking(
+      pause: pause, thread: thread, context: context,
+      deadline: deadline, machine: &boundary, body)
+    {
+    case .notified(let value): return .notified(value)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withParkCurrentThreadBlocking`. Primitive
+  /// admission, owner-side consumption and terminal resolution remain
+  /// masked; the host park and caller body remain outside the architecture
+  /// mask.
+  public func withParkCurrentThreadBlockingInterrupts<R: ~Copyable>(
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64 = .max,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedThreadParkResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try parker.withParkBlockingInterrupts(
+      pause: pause, thread: thread, context: context,
+      deadline: deadline, machine: &boundary,
+      mask: mask, restore: restore, body)
+    {
+    case .notified(let value): return .notified(value)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Complete one timed blocking park through the calling thread's machine
+  /// binding and run `body` once only after exact unpark notification. The
+  /// primitive retains the pre-commit clock edge and the machine retains the
+  /// post-commit deadline; `.unbound` touches neither the parker nor the
+  /// body.
+  public func withTimedParkCurrentThreadBlocking<R: ~Copyable>(
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64,
+    machine: HostedBlockingMachine,
+    now: () -> UInt64,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedThreadParkResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try parker.withTimedParkBlocking(
+      pause: pause, thread: thread, context: context, deadline: deadline,
+      machine: &boundary, now: now, body)
+    {
+    case .notified(let value): return .notified(value)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withTimedParkCurrentThreadBlocking`. Timed
+  /// admission, owner-side consumption and terminal resolution remain inside
+  /// the primitive's masked edges; the host park and caller body are
+  /// unmasked.
+  public func withTimedParkCurrentThreadBlockingInterrupts<R: ~Copyable>(
+    context: UInt64,
+    pause: () -> Void = {},
+    deadline: UInt64,
+    machine: HostedBlockingMachine,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    now: () -> UInt64,
+    _ body: () throws -> R
+  ) rethrows -> HostedBlockingScopedThreadParkResult<R> {
+    guard let thread = machine.currentBoundThread() else { return .unbound }
+    var boundary = machine
+    switch try parker.withTimedParkBlockingInterrupts(
+      pause: pause, thread: thread, context: context, deadline: deadline,
+      machine: &boundary, mask: mask, restore: restore, now: now, body)
+    {
+    case .notified(let value): return .notified(value)
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
 }
 
 extension HostedBoundedWordQueue {
@@ -539,6 +649,21 @@ public enum HostedBlockingScopedEdgeWaitResult<R: ~Copyable>: ~Copyable {
 /// binding and neither primitive state nor the body was touched.
 public enum HostedBlockingScopedCompletionWaitResult<R: ~Copyable>: ~Copyable {
   case complete(R)
+  case timeout
+  case cancelled
+  case full
+  case invalid
+  case unbound
+}
+
+/// Result of a scoped current-thread thread-park observation section.
+/// `.notified` pairs the body result with exact unpark evidence whose token
+/// and owner-side edge consumption completed before the body ran. The other
+/// advanced cases preserve admission or machine-contract evidence and run no
+/// body. `.unbound` means the calling host thread owned no machine binding
+/// and neither primitive state nor the body was touched.
+public enum HostedBlockingScopedThreadParkResult<R: ~Copyable>: ~Copyable {
+  case notified(R)
   case timeout
   case cancelled
   case full

@@ -5,6 +5,7 @@ import XCTest
 @testable import TarwinSyncAdvanced
 
 private struct ScopedUnparkFailure: Error {}
+private struct ScopedParkFailure: Error {}
 
 private final class ParkerRig: @unchecked Sendable {
   let sleepers: UnsafeMutableBufferPointer<EdgeWaitSleeper>
@@ -711,5 +712,256 @@ final class ThreadParkerTests: XCTestCase {
     // absent. The body itself remained unmasked.
     XCTAssertEqual(events, ["mask", "restore:77"])
     XCTAssertTrue(rig.parker.pointee.hasToken())
+  }
+
+  /// A scoped park over a real queued admission runs its body only after the
+  /// exact ticket wake has completed both halves of owner-side consumption:
+  /// the fixed edge slot is reusable and the exact-generation token is gone.
+  func testScopedParkRunsBodyAfterExactTicketAndTokenConsumption() throws {
+    let rig = ParkerRig()
+    var machine = ThreadParkerMachine()
+    machine.onPark = { machine, _ in
+      _ = rig.parker.pointee.unpark { wake in
+        machine.wakeThreadParker(ParkWake(wake))
+      }
+      return .woken
+    }
+
+    var bodyRuns = 0
+    let result: BlockingScopedThreadParkResult<Int> =
+      rig.parker.pointee.withParkBlocking(thread: 7, context: 8, machine: &machine) {
+        bodyRuns += 1
+        XCTAssertEqual(rig.parker.pointee.queuedCount(), 0)
+        XCTAssertFalse(rig.parker.pointee.hasToken())
+        return 33
+      }
+    guard case .notified(let value) = consume result else {
+      return XCTFail("scoped park did not preserve notification evidence")
+    }
+    XCTAssertEqual(value, 33)
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(machine.parks.count, 1)
+    XCTAssertEqual(machine.wakes.count, 1)
+    XCTAssertEqual(machine.wakes[0].ticket, machine.parks[0])
+    XCTAssertFalse(rig.parker.pointee.hasToken())
+
+    // Owner-side edge consumption completed before the body: a successor can
+    // use the one-slot parker immediately and remains an ordinary queued wait.
+    let successor = try XCTUnwrap(queuedTicket(rig.parker.pointee.park(thread: 7, context: 8)))
+    XCTAssertEqual(rig.parker.pointee.finish(successor, as: .cancelled), .ended(tokenLeft: false))
+  }
+
+  /// A token already present at admission is consumed before the scoped body
+  /// as well, even though that fast path never reaches the scheduler machine.
+  func testScopedParkFastTokenConsumesBeforeBodyWithoutMachinePark() {
+    let rig = ParkerRig()
+    var machine = ThreadParkerMachine()
+    _ = rig.parker.pointee.unpark { _ in }
+
+    var bodyRuns = 0
+    let result: BlockingScopedThreadParkResult<Int> =
+      rig.parker.pointee.withParkBlocking(thread: 7, context: 8, machine: &machine) {
+        bodyRuns += 1
+        XCTAssertFalse(rig.parker.pointee.hasToken())
+        return 18
+      }
+    guard case .notified(let value) = consume result else {
+      return XCTFail("fast-token scoped park did not report notification")
+    }
+    XCTAssertEqual(value, 18)
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertTrue(machine.parks.isEmpty)
+    XCTAssertEqual(rig.parker.pointee.queuedCount(), 0)
+  }
+
+  /// Timeout, cancellation, fixed-storage exhaustion and invalid identity are
+  /// exact refusals of the observation scope: none owns a notification, so
+  /// none runs consumer work.
+  func testScopedParkRefusalsRunNoBody() throws {
+    do {
+      let rig = ParkerRig()
+      var machine = ThreadParkerMachine()
+      machine.end = .timeout
+      var bodyRuns = 0
+      let result: BlockingScopedThreadParkResult<Int> =
+        rig.parker.pointee.withParkBlocking(thread: 7, context: 8, machine: &machine) {
+          bodyRuns += 1
+          return 1
+        }
+      guard case .timeout = consume result else {
+        return XCTFail("winning timeout was not preserved")
+      }
+      XCTAssertEqual(bodyRuns, 0)
+      XCTAssertEqual(rig.parker.pointee.queuedCount(), 0)
+    }
+
+    do {
+      let rig = ParkerRig()
+      var machine = ThreadParkerMachine()
+      machine.end = .cancelled
+      var bodyRuns = 0
+      let result: BlockingScopedThreadParkResult<Int> =
+        rig.parker.pointee.withParkBlocking(thread: 7, context: 8, machine: &machine) {
+          bodyRuns += 1
+          return 1
+        }
+      guard case .cancelled = consume result else {
+        return XCTFail("winning cancellation was not preserved")
+      }
+      XCTAssertEqual(bodyRuns, 0)
+      XCTAssertEqual(rig.parker.pointee.queuedCount(), 0)
+    }
+
+    do {
+      let rig = ParkerRig()
+      var machine = ThreadParkerMachine()
+      let occupant = try XCTUnwrap(queuedTicket(rig.parker.pointee.park(thread: 7, context: 8)))
+      var bodyRuns = 0
+      let result: BlockingScopedThreadParkResult<Int> =
+        rig.parker.pointee.withParkBlocking(thread: 7, context: 8, machine: &machine) {
+          bodyRuns += 1
+          return 1
+        }
+      guard case .full = consume result else {
+        return XCTFail("fixed-storage exhaustion was not preserved")
+      }
+      XCTAssertEqual(bodyRuns, 0)
+      XCTAssertTrue(machine.parks.isEmpty)
+      XCTAssertEqual(rig.parker.pointee.finish(occupant, as: .cancelled), .ended(tokenLeft: false))
+    }
+
+    do {
+      let rig = ParkerRig()
+      var machine = ThreadParkerMachine()
+      var bodyRuns = 0
+      let result: BlockingScopedThreadParkResult<Int> =
+        rig.parker.pointee.withParkBlocking(thread: 0, context: 8, machine: &machine) {
+          bodyRuns += 1
+          return 1
+        }
+      guard case .invalid = consume result else {
+        return XCTFail("invalid owner identity was not preserved")
+      }
+      XCTAssertEqual(bodyRuns, 0)
+      XCTAssertTrue(machine.parks.isEmpty)
+      XCTAssertEqual(rig.parker.pointee.queuedCount(), 0)
+    }
+  }
+
+  /// A throwing consumer escapes after notification has already been consumed
+  /// exactly once. The scope does not fabricate a replacement token: the next
+  /// park must really queue instead of observing a phantom unpark.
+  func testScopedParkThrowDoesNotRepublishConsumedToken() throws {
+    let rig = ParkerRig()
+    var machine = ThreadParkerMachine()
+    machine.onPark = { machine, _ in
+      _ = rig.parker.pointee.unpark { wake in
+        machine.wakeThreadParker(ParkWake(wake))
+      }
+      return .woken
+    }
+
+    var bodyRuns = 0
+    do {
+      let throwing: BlockingScopedThreadParkResult<Int> =
+        try rig.parker.pointee.withParkBlocking(thread: 7, context: 8, machine: &machine) { () -> Int in
+          bodyRuns += 1
+          throw ScopedParkFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped park returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedParkFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(rig.parker.pointee.queuedCount(), 0)
+    XCTAssertFalse(rig.parker.pointee.hasToken())
+
+    let successor = try XCTUnwrap(queuedTicket(rig.parker.pointee.park(thread: 7, context: 8)))
+    XCTAssertEqual(rig.parker.pointee.finish(successor, as: .timeout), .ended(tokenLeft: false))
+  }
+
+  /// Timed observation preserves the primitive's distinct pre-commit clock
+  /// edge: an already-expired deadline never reaches the machine and runs no
+  /// body. The interrupt form uses the same refusal without parking.
+  func testScopedTimedParkPreCommitTimeoutRunsNoBody() {
+    do {
+      let rig = ParkerRig()
+      var machine = ThreadParkerMachine()
+      var bodyRuns = 0
+      let result: BlockingScopedThreadParkResult<Int> =
+        rig.parker.pointee.withTimedParkBlocking(
+          thread: 7, context: 8, deadline: 10, machine: &machine, now: { 11 }
+        ) {
+          bodyRuns += 1
+          return 1
+        }
+      guard case .timeout = consume result else {
+        return XCTFail("pre-commit timeout was not preserved")
+      }
+      XCTAssertEqual(bodyRuns, 0)
+      XCTAssertTrue(machine.parks.isEmpty)
+      XCTAssertEqual(rig.parker.pointee.queuedCount(), 0)
+    }
+
+    do {
+      let rig = ParkerRig()
+      var machine = ThreadParkerMachine()
+      var bodyRuns = 0
+      let result: BlockingScopedThreadParkResult<Int> =
+        rig.parker.pointee.withTimedParkBlockingInterrupts(
+          thread: 7, context: 8, deadline: 10, machine: &machine,
+          mask: { 1 }, restore: { _ in }, now: { 11 }
+        ) {
+          bodyRuns += 1
+          return 1
+        }
+      guard case .timeout = consume result else {
+        return XCTFail("masked pre-commit timeout was not preserved")
+      }
+      XCTAssertEqual(bodyRuns, 0)
+      XCTAssertTrue(machine.parks.isEmpty)
+      XCTAssertEqual(rig.parker.pointee.queuedCount(), 0)
+    }
+  }
+
+  /// Interrupt-safe scoped parking masks admission and owner-side consumption
+  /// as primitive edges, while both scheduler parking and the consumer body
+  /// remain outside the architecture mask.
+  func testScopedParkInterruptsMasksPrimitiveEdgesButNotBody() {
+    let rig = ParkerRig()
+    var machine = ThreadParkerMachine()
+    machine.onPark = { machine, _ in
+      _ = rig.parker.pointee.unpark { wake in
+        machine.wakeThreadParker(ParkWake(wake))
+      }
+      return .woken
+    }
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 94
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    var bodyEvents: [String] = []
+    let result: BlockingScopedThreadParkResult<Int> =
+      rig.parker.pointee.withParkBlockingInterrupts(
+        thread: 7, context: 8, machine: &machine, mask: mask, restore: restore
+      ) {
+        bodyEvents = events
+        events.append("body")
+        return 52
+      }
+    guard case .notified(let value) = consume result else {
+      return XCTFail("masked scoped park did not report notification")
+    }
+    XCTAssertEqual(value, 52)
+    XCTAssertEqual(bodyEvents, ["mask", "restore:94", "mask", "restore:94"])
+    XCTAssertEqual(events, ["mask", "restore:94", "mask", "restore:94", "body"])
+    XCTAssertEqual(machine.parks.count, 1)
+    XCTAssertFalse(rig.parker.pointee.hasToken())
   }
 }

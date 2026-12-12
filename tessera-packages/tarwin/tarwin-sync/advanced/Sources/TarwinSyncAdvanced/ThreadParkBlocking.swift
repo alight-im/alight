@@ -70,6 +70,24 @@ public enum BlockingThreadParkEnd: Equatable, Sendable {
   case invalid
 }
 
+/// Result of a scoped thread-park observation section. `.notified` means the
+/// unpark token was already present or the exact parked ticket won its wake
+/// race; in either case exactly-once token consumption — and, for a queued
+/// admission, owner-side edge-slot consumption — completed before the body
+/// ran once. Every other case is the exact blocking admission or machine
+/// evidence and means no body ran. A throwing body escapes without
+/// republishing the consumed token or synthesizing another parked ticket:
+/// notification was already consumed exactly once, and compensation would
+/// manufacture a second notification or reorder unrelated demand for the
+/// parker's fixed storage.
+public enum BlockingScopedThreadParkResult<R: ~Copyable>: ~Copyable {
+  case notified(R)
+  case timeout
+  case cancelled
+  case full
+  case invalid
+}
+
 /// Scheduler boundary for blocking composition of `ThreadParker`.
 ///
 /// `parkThreadParker` is called after the primitive has committed a ticket and
@@ -292,6 +310,120 @@ extension ThreadParker {
     return finishBlockingParkAdmissionInterrupts(
       result, deadline: deadline, machine: &machine, pause: pause,
       mask: mask, restore: restore)
+  }
+
+  /// Complete one blocking park and run `body` once only when notification
+  /// was already present or the exact wake race won. By the time the body is
+  /// invoked, the consumed token cannot be observed as a second notification;
+  /// a queued wake's fixed edge slot has also completed owner-side
+  /// consumption. Timeout, cancellation, fixed-storage exhaustion and invalid
+  /// input or machine evidence run no body. A throwing body escapes without
+  /// republishing the consumed token or inserting synthetic state: the wait
+  /// was already resolved exactly once, and compensation would manufacture a
+  /// notification the unpark owner did not publish.
+  @_semantics("tarwin.context.any")
+  public borrowing func withParkBlocking<M: ThreadParkerBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    thread: UInt64,
+    context: UInt64,
+    deadline: UInt64 = .max,
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedThreadParkResult<R> {
+    switch parkBlocking(
+      pause: pause, thread: thread, context: context,
+      deadline: deadline, machine: &machine)
+    {
+    case .notified: return .notified(try body())
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withParkBlocking`. Primitive admission,
+  /// owner-side wake consumption and timeout or cancellation resolution use
+  /// the underlying masked edges; the scheduler park and caller body are
+  /// never architecture-masked.
+  @_semantics("tarwin.context.any")
+  public borrowing func withParkBlockingInterrupts<M: ThreadParkerBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    thread: UInt64,
+    context: UInt64,
+    deadline: UInt64 = .max,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedThreadParkResult<R> {
+    switch parkBlockingInterrupts(
+      pause: pause, thread: thread, context: context,
+      deadline: deadline, machine: &machine, mask: mask, restore: restore)
+    {
+    case .notified: return .notified(try body())
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Complete one timed blocking park and run `body` once only after exact
+  /// notification evidence. The primitive retains the pre-commit clock edge
+  /// and token samples; after commit the machine owns the monotonic deadline.
+  /// A pre-commit or post-commit timeout, cancellation, fixed-storage
+  /// exhaustion and invalid input or machine evidence run no body. As in the
+  /// untimed scope, a throwing body escapes without compensating mutation
+  /// because notification was already consumed exactly once.
+  @_semantics("tarwin.context.any")
+  public borrowing func withTimedParkBlocking<M: ThreadParkerBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    thread: UInt64,
+    context: UInt64,
+    deadline: UInt64,
+    machine: inout M,
+    now: () -> UInt64,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedThreadParkResult<R> {
+    switch parkTimedBlocking(
+      pause: pause, thread: thread, context: context,
+      deadline: deadline, machine: &machine, now: now)
+    {
+    case .notified: return .notified(try body())
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withTimedParkBlocking`. Timed admission,
+  /// owner-side consumption and terminal resolution remain inside the
+  /// primitive's masked edges; the scheduler park and arbitrary caller body
+  /// remain unmasked.
+  @_semantics("tarwin.context.any")
+  public borrowing func withTimedParkBlockingInterrupts<M: ThreadParkerBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    thread: UInt64,
+    context: UInt64,
+    deadline: UInt64,
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    now: () -> UInt64,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedThreadParkResult<R> {
+    switch parkTimedBlockingInterrupts(
+      pause: pause, thread: thread, context: context, deadline: deadline,
+      machine: &machine, mask: mask, restore: restore, now: now)
+    {
+    case .notified: return .notified(try body())
+    case .timeout: return .timeout
+    case .cancelled: return .cancelled
+    case .full: return .full
+    case .invalid: return .invalid
+    }
   }
 
   /// Publish a coalesced unpark token and forward exact parked-ticket evidence

@@ -848,3 +848,313 @@ import Testing
     }
   }
 }
+
+@Test func fixedSummaryBitsetExactRunClaimsAndReleasesAcrossWords() {
+  let leafCount = 4
+  var leaves = [UInt64](repeating: 0, count: leafCount)
+  var summary = [UInt64](
+    repeating: 0, count: FixedSummaryBitset.summaryWords(forLeafWords: leafCount))
+  leaves.withUnsafeMutableBufferPointer { leafBuffer in
+    summary.withUnsafeMutableBufferPointer { summaryBuffer in
+      guard var bits = FixedSummaryBitset(words: leafBuffer, summary: summaryBuffer) else {
+        Issue.record("valid summary run storage was refused")
+        return
+      }
+      let capacity = bits.capacity
+      var exact = capacity == 256
+      exact = bits.firstClearRun(length: capacity) == 0 && exact
+      exact = bits.firstClearRun(length: capacity, alignment: 64) == 0 && exact
+      exact = bits.firstClearRun(length: capacity + 1) == nil && exact
+      exact = bits.firstClearRun(length: 0) == nil && exact
+      exact = bits.firstClearRun(length: 1, alignment: 0) == nil && exact
+      exact = bits.firstClearRun(length: 1, alignment: 3) == nil && exact
+
+      exact = !bits.claimRun(start: -1, length: 1) && exact
+      exact = !bits.claimRun(start: 0, length: 0) && exact
+      exact = !bits.claimRun(start: capacity - 1, length: 2) && exact
+      exact = !bits.clearRun(start: capacity, length: 1) && exact
+
+      // Bits three through 127 cross three leaf-word boundaries while ending
+      // exactly at the end of leaf one. The exact mask must not touch bit two
+      // or bit 128.
+      exact = bits.claimRun(start: 3, length: 125) && exact
+      exact = bits.count() == 125 && exact
+      exact = bits.contains(3) && bits.contains(64) && bits.contains(127) && exact
+      exact = !bits.contains(2) && !bits.contains(128) && exact
+      exact = bits.firstClearRun(length: 2) == 0 && exact
+      exact = bits.validate() && exact
+
+      // A blocked exact claim is failure-atomic in this serialized bitmap:
+      // even its disjoint prefix must remain clear after refusal.
+      exact = !bits.claimRun(start: 2, length: 4) && exact
+      exact = !bits.contains(2) && exact
+      exact = bits.count() == 125 && exact
+
+      exact = bits.clearRun(start: 3, length: 125) && exact
+      exact = bits.count() == 0 && bits.countClear() == capacity && exact
+      exact = bits.firstClearRun(length: capacity) == 0 && exact
+      exact = bits.validate() && exact
+
+      // A run ending at capacity is valid, including its exact full final
+      // leaf. Releasing the same geometry restores the tail exactly.
+      exact = bits.claimRun(start: 128, length: 128) && exact
+      exact = bits.count() == 128 && exact
+      exact = bits.firstClear() == 0 && exact
+      exact = bits.firstClearRun(length: 129) == nil && exact
+      exact = bits.clearRun(start: 128, length: 128) && exact
+      exact = bits.count() == 0 && bits.validate() && exact
+      #expect(exact)
+    }
+  }
+}
+
+@Test func fixedSummaryBitsetAlignedFirstFitIsLowestFirst() {
+  let leafCount = 5
+  var leaves = [UInt64](repeating: 0, count: leafCount)
+  var summary = [UInt64](
+    repeating: 0, count: FixedSummaryBitset.summaryWords(forLeafWords: leafCount))
+  leaves.withUnsafeMutableBufferPointer { leafBuffer in
+    summary.withUnsafeMutableBufferPointer { summaryBuffer in
+      guard var bits = FixedSummaryBitset(words: leafBuffer, summary: summaryBuffer) else {
+        Issue.record("valid aligned summary storage was refused")
+        return
+      }
+      var exact = true
+      exact = bits.firstClearRun(length: 1, alignment: 512) == 0 && exact
+
+      // Leave clear fragments at bit 16 (length eight), bit 32 (length 31)
+      // and bit 64 onward. For length 32 and alignment 32 the middle fragment
+      // is too short after alignment, so the first valid candidate is 64.
+      exact = bits.claimRun(start: 0, length: 16) && exact
+      exact = bits.claimRun(start: 24, length: 8) && exact
+      exact = bits.claimRun(start: 63, length: 1) && exact
+      exact = bits.firstClearRun(length: 32, alignment: 32) == 64 && exact
+      exact = bits.firstClearRun(length: 8, alignment: 16) == 16 && exact
+      exact = bits.firstClearRun(length: 31, alignment: 32) == 32 && exact
+
+      exact = bits.claimFirstClearRun(length: 32, alignment: 32) == 64 && exact
+      exact = bits.contains(64) && bits.contains(95) && !bits.contains(96) && exact
+      exact = bits.firstClearRun(length: 32, alignment: 32) == 96 && exact
+      exact = bits.validate() && exact
+
+      // Bit index zero remains aligned for a valid alignment wider than the
+      // bitmap; once that bit is occupied no second aligned position exists
+      // inside this capacity. Malformed power-of-two geometry is not valid.
+      exact = bits.firstClearRun(length: 1, alignment: 512) == nil && exact
+      exact = bits.firstClearRun(length: 1, alignment: 6) == nil && exact
+      #expect(exact)
+    }
+  }
+}
+
+@Test func fixedSummaryBitsetRunOperationsMatchReferenceUnderChurn() {
+  let leafCount = 10
+  let capacity = leafCount * 64
+  var reference = [UInt64](repeating: 0, count: leafCount)
+  var leaves = [UInt64](repeating: 0, count: leafCount)
+  var summary = [UInt64](
+    repeating: 0, count: FixedSummaryBitset.summaryWords(forLeafWords: leafCount))
+
+  func referenceContains(_ bit: Int) -> Bool {
+    reference[bit / 64] & (UInt64(1) << UInt64(bit & 63)) != 0
+  }
+  func referenceSet(_ bit: Int) {
+    reference[bit / 64] |= UInt64(1) << UInt64(bit & 63)
+  }
+  func referenceClear(_ bit: Int) {
+    reference[bit / 64] &= ~(UInt64(1) << UInt64(bit & 63))
+  }
+  func referenceClaim(start: Int, length: Int) -> Bool {
+    guard start >= 0, length > 0, length <= capacity - start else { return false }
+    for bit in start..<(start + length) where referenceContains(bit) { return false }
+    for bit in start..<(start + length) { referenceSet(bit) }
+    return true
+  }
+  func referenceClearRun(start: Int, length: Int) -> Bool {
+    guard start >= 0, length > 0, length <= capacity - start else { return false }
+    for bit in start..<(start + length) { referenceClear(bit) }
+    return true
+  }
+  func referenceFirst(length: Int, alignment: Int) -> Int? {
+    guard length > 0, length <= capacity, alignment > 0,
+      alignment & (alignment - 1) == 0
+    else { return nil }
+    var start = 0
+    while start <= capacity - length {
+      if start % alignment == 0 {
+        var clear = true
+        for bit in start..<(start + length) where referenceContains(bit) {
+          clear = false
+          break
+        }
+        if clear { return start }
+      }
+      start += 1
+    }
+    return nil
+  }
+  func referencePopulation() -> Int {
+    var total = 0
+    for word in reference { total += word.nonzeroBitCount }
+    return total
+  }
+
+  leaves.withUnsafeMutableBufferPointer { leafBuffer in
+    summary.withUnsafeMutableBufferPointer { summaryBuffer in
+      guard var bits = FixedSummaryBitset(words: leafBuffer, summary: summaryBuffer) else {
+        Issue.record("valid churn summary storage was refused")
+        return
+      }
+      var exact = true
+      var state = UInt64(0x9e37_79b9_7f4a_7c15)
+      for step in 0..<1_200 {
+        state = state &* 6364136223846793005 &+ 1442695040888963407
+        let length = Int((state >> 17) % 49) + 1
+        let start = Int((state >> 33) % UInt64(capacity + 8)) - 4
+        switch step % 5 {
+        case 0, 1:
+          let expected = referenceClaim(start: start, length: length)
+          exact = bits.claimRun(start: start, length: length) == expected && exact
+        case 2:
+          let expected = referenceClearRun(start: start, length: length)
+          exact = bits.clearRun(start: start, length: length) == expected && exact
+        case 3:
+          let alignment = 1 << Int((state >> 49) % 7)
+          exact = bits.firstClearRun(length: length, alignment: alignment)
+            == referenceFirst(length: length, alignment: alignment) && exact
+        default:
+          let alignment = 1 << Int((state >> 49) % 7)
+          let expected = referenceFirst(length: length, alignment: alignment)
+          let claimed = bits.claimFirstClearRun(length: length, alignment: alignment)
+          exact = claimed == expected && exact
+          if let expected {
+            for bit in expected..<(expected + length) { referenceSet(bit) }
+          }
+        }
+        if step % 61 == 0 {
+          exact = bits.count() == referencePopulation() && exact
+          exact = bits.countClear() == capacity - referencePopulation() && exact
+          exact = bits.validate() && exact
+        }
+      }
+      exact = bits.count() == referencePopulation() && exact
+      exact = bits.validate() && exact
+      #expect(exact)
+    }
+  }
+}
+
+@Test func fixedSummaryBitsetRunsCrossDeepPopulationSubtreeBoundaries() {
+  let leafCount = 4_200
+  let boundary = 4_096 * 64
+  var leaves = [UInt64](repeating: 0, count: leafCount)
+  var summary = [UInt64](
+    repeating: 0, count: FixedSummaryBitset.summaryWords(forLeafWords: leafCount))
+  leaves.withUnsafeMutableBufferPointer { leafBuffer in
+    summary.withUnsafeMutableBufferPointer { summaryBuffer in
+      guard var bits = FixedSummaryBitset(words: leafBuffer, summary: summaryBuffer) else {
+        Issue.record("deep summary storage was refused")
+        return
+      }
+      var exact = true
+      // Occupy everything before the deep 64-by-64 leaf-node boundary. The
+      // crossing extent is then both visible to first-fit scanning and exact
+      // evidence that clear-run state survives population-subtree edges.
+      exact = bits.claimRun(start: 0, length: boundary - 32) && exact
+      exact = bits.claimRun(start: boundary - 32, length: 96) && exact
+      exact = bits.contains(boundary - 32) && bits.contains(boundary) && exact
+      exact = bits.contains(boundary + 63) && !bits.contains(boundary + 64) && exact
+      exact = bits.validate() && exact
+      exact = bits.firstClearRun(length: 96) == boundary + 64 && exact
+      exact = bits.clearRun(start: boundary - 32, length: 96) && exact
+      exact = bits.claimFirstClearRun(length: 96) == boundary - 32 && exact
+      exact = bits.count() == boundary + 64 && bits.validate() && exact
+      #expect(exact)
+    }
+  }
+}
+
+/// Benchmark: tree-guided contiguous-run search must skip completely
+/// allocated subtrees. Both shapes place the same first clear candidate after
+/// 32 allocated leaf words; the larger bitmap adds only bounded tree depth,
+/// not width-proportional scanning, unless fragmentation forces leaf detail.
+@Test func fixedSummaryBitsetRunSearchDoesNotScanWholeCapacity() {
+  let clock = ContinuousClock()
+  let probes = 20_000
+  var exact = true
+  func measure(leafCount: Int) -> Duration {
+    var leaves = [UInt64](repeating: 0, count: leafCount)
+    var summary = [UInt64](
+      repeating: 0, count: FixedSummaryBitset.summaryWords(forLeafWords: leafCount))
+    var best: Duration?
+    leaves.withUnsafeMutableBufferPointer { leafBuffer in
+      summary.withUnsafeMutableBufferPointer { summaryBuffer in
+        guard var bits = FixedSummaryBitset(words: leafBuffer, summary: summaryBuffer) else {
+          Issue.record("run-search benchmark storage was refused")
+          exact = false
+          return
+        }
+        exact = bits.claimRun(start: 0, length: 32 * 64) && exact
+        for _ in 0..<5 {
+          var hits = 0
+          let elapsed = clock.measure {
+            for _ in 0..<probes {
+              if bits.firstClearRun(length: 64, alignment: 64) == 32 * 64 { hits += 1 }
+            }
+          }
+          exact = hits == probes && exact
+          best = best.map { min($0, elapsed) } ?? elapsed
+        }
+      }
+    }
+    guard let best else {
+      Issue.record("run-search benchmark did not run")
+      return .zero
+    }
+    return best
+  }
+  let small = measure(leafCount: 64)
+  let large = measure(leafCount: 4_096)
+  print("summary run search: \(probes) probes in \(small) at 64 leaves, \(large) at 4096 leaves")
+  #expect(exact && large < small * 96 + .milliseconds(2))
+}
+
+@Test func fixedSummaryBitsetRunsUsePreservedAndRebuiltOwnership() {
+  let leafCount = 3
+  var leaves = [UInt64](repeating: 0, count: leafCount)
+  leaves[0] = 0x0000_0000_0000_00ff
+  leaves[1] = UInt64.max
+  leaves[2] = 0xf000_0000_0000_0000
+  var summary = [UInt64](
+    repeating: 0xaa, count: FixedSummaryBitset.summaryWords(forLeafWords: leafCount))
+  leaves.withUnsafeMutableBufferPointer { leafBuffer in
+    summary.withUnsafeMutableBufferPointer { summaryBuffer in
+      guard var bits = FixedSummaryBitset(
+        preservingWords: leafBuffer, summary: summaryBuffer)
+      else {
+        Issue.record("preserved run storage was refused")
+        return
+      }
+      var exact = bits.validate()
+      exact = bits.firstClearRun(length: 56) == 8 && exact
+      exact = bits.claimFirstClearRun(length: 56) == 8 && exact
+      exact = bits.count() == 64 + 8 + 56 + 4 && exact
+      exact = bits.firstClearRun(length: 60) == 128 && exact
+
+      // Debug recovery of leaf state is controlled ownership formation too:
+      // after rebuilding over the mutated authoritative leaves, run selection
+      // must use exactly the repaired trees rather than stale pre-rebuild
+      // population lanes.
+      leafBuffer[1] = 0
+      bits.rebuildSummaryFromLeaves()
+      exact = bits.validate() && exact
+      exact = bits.firstClearRun(length: 64) == 64 && exact
+      exact = bits.claimRun(start: 64, length: 64) && exact
+      exact = bits.count() == 64 + 8 + 56 + 4 && exact
+      exact = bits.clearRun(start: 64, length: 64) && exact
+      exact = bits.count() == 64 + 4 && exact
+      exact = bits.validate() && exact
+      #expect(exact)
+    }
+  }
+}

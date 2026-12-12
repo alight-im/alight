@@ -1296,3 +1296,206 @@ private func withBackingFailureEvidence<T>(
     }
   }
 }
+
+@Test func crashReportPublicationLifecycleSendsCanonicalReportBeforeRecording() throws {
+  try withExceptionLifecycle { lifecycle in
+    try withExceptionJobs { jobs in
+      #expect(startExceptionThread(&lifecycle, lifecycle.mainThread))
+      let outcome = withExceptionMessage(kind: .tagCheck, faultingAddress: 0xfeed) { message in
+        var events: [String] = []
+        var transported: [UInt8] = []
+        var observed: [CrashReportTransportOutcome] = []
+        var scratch = [UInt8](repeating: 0, count: 1024)
+        let result = scratch.withUnsafeMutableBytes { reportOutput in
+          lifecycle.deliverExceptionWithProjectedCrashReportPublication(
+            message,
+            faulting: lifecycle.mainThread,
+            jobs: &jobs,
+            systemCrashHandler: nil,
+            threadKoid: 0x1111,
+            processKoid: 0x2222,
+            resources: exceptionResources(),
+            reportOutput: reportOutput,
+            sendReportBytes: { bytes in
+              events.append("send")
+              transported = Array(bytes)
+              return true
+            },
+            observeCrashReportOutcome: { outcome in
+              observed.append(outcome)
+            },
+            deliver: { _, _, _ in .unavailable },
+            recordCrashReport: { _ in
+              events.append("record")
+              return true
+            })
+        }
+        return (result, events, transported, observed)
+      }
+      guard let outcome else {
+        Issue.record("message construction failed")
+        return
+      }
+      let expectedCount = 64 + 34 * 8 + 2 * 8
+      guard case .processTerminated(_, _, let crashReportRecorded) = outcome.0 else {
+        Issue.record("expected process termination, got \(outcome.0)")
+        return
+      }
+      #expect(crashReportRecorded)
+      #expect(outcome.1 == ["send", "record"])
+      #expect(outcome.3 == [.sent(byteCount: expectedCount)])
+      #expect(outcome.2.count == expectedCount)
+      let parsed = outcome.2.withUnsafeBytes { CrashReportWire.parse($0) }
+      guard case .valid(let report) = parsed else {
+        Issue.record("crash report did not parse: \(parsed)")
+        return
+      }
+      #expect(report.cause == .exception(.tagCheck))
+      #expect(report.threadKoid == 0x1111)
+      #expect(report.faultingAddress == 0xfeed)
+      #expect(report.registerCount == 34)
+      #expect(report.backtraceCount == 2)
+    }
+  }
+}
+
+@Test func crashReportPublicationLifecycleRejectsISAMismatchedVectorBeforeRouting() throws {
+  try withExceptionLifecycle { lifecycle in
+    try withExceptionJobs { jobs in
+      #expect(startExceptionThread(&lifecycle, lifecycle.mainThread))
+      let outcome = withExceptionMessage { message in
+        let x64Words = [UInt64](repeating: 0, count: 27)
+        let vector = x64Words.withUnsafeBufferPointer {
+          PublicCrashRegisterVector(isa: .x64, words: $0)!
+        }
+        var calls = 0
+        var scratch = [UInt8](repeating: 0, count: 1024)
+        let result = scratch.withUnsafeMutableBytes { reportOutput in
+          lifecycle.deliverExceptionWithCrashReportPublication(
+            message,
+            faulting: lifecycle.mainThread,
+            jobs: &jobs,
+            systemCrashHandler: nil,
+            threadKoid: 0x1111,
+            processKoid: 0x2222,
+            resources: exceptionResources(),
+            registers: vector,
+            reportOutput: reportOutput,
+            sendReportBytes: { _ in
+              calls += 1
+              return true
+            },
+            deliver: { _, _, _ in
+              calls += 1
+              return .unavailable
+            },
+            recordCrashReport: { _ in
+              calls += 1
+              return true
+            })
+        }
+        return (result, calls)
+      }
+      guard let outcome else {
+        Issue.record("message construction failed")
+        return
+      }
+      #expect(outcome.0 == .invalidExceptionEvidence)
+      #expect(outcome.1 == 0)
+    }
+  }
+}
+
+@Test func backingFailurePublicationLifecycleReportsMemoryErrorBeforeRecording() throws {
+  try withExceptionLifecycle { lifecycle in
+    try withExceptionJobs { jobs in
+      #expect(startExceptionThread(&lifecycle, lifecycle.mainThread))
+      let outcome = withBackingFailureEvidence(faultingAddress: 0xbad0) { evidence in
+        var events: [String] = []
+        var transported: [UInt8] = []
+        var observed: [CrashReportTransportOutcome] = []
+        var scratch = [UInt8](repeating: 0, count: 1024)
+        let result = scratch.withUnsafeMutableBytes { reportOutput in
+          lifecycle.terminateForBackingFailureWithCrashReportPublication(
+            evidence,
+            faulting: lifecycle.mainThread,
+            threadKoid: 0x1111,
+            resources: exceptionResources(),
+            jobs: &jobs,
+            reportOutput: reportOutput,
+            sendReportBytes: { bytes in
+              events.append("send")
+              transported = Array(bytes)
+              return false
+            },
+            observeCrashReportOutcome: { outcome in
+              observed.append(outcome)
+            },
+            recordCrashReport: { _ in
+              events.append("record")
+              return true
+            })
+        }
+        return (result, events, transported, observed)
+      }
+      guard let outcome else {
+        Issue.record("backing-failure evidence construction failed")
+        return
+      }
+      let expectedCount = 64 + 34 * 8 + 2 * 8
+      guard case .processTerminated(_, _, let crashReportRecorded) = outcome.0 else {
+        Issue.record("expected backing-failure termination, got \(outcome.0)")
+        return
+      }
+      #expect(crashReportRecorded)
+      #expect(outcome.1 == ["send", "record"])
+      #expect(outcome.3 == [.transportRefused(byteCount: expectedCount)])
+      let parsed = outcome.2.withUnsafeBytes { CrashReportWire.parse($0) }
+      guard case .valid(let report) = parsed else {
+        Issue.record("backing-failure report did not parse: \(parsed)")
+        return
+      }
+      #expect(report.cause == .memoryError)
+      #expect(report.threadKoid == 0x1111)
+      #expect(report.faultingAddress == 0xbad0)
+      #expect(report.registerCount == 34)
+      #expect(report.backtraceCount == 2)
+    }
+  }
+}
+
+@Test func backingFailurePublicationLifecycleRejectsZeroThreadKoidBeforeMutation() throws {
+  try withExceptionLifecycle { lifecycle in
+    try withExceptionJobs { jobs in
+      #expect(startExceptionThread(&lifecycle, lifecycle.mainThread))
+      let outcome = withBackingFailureEvidence { evidence in
+        var calls = 0
+        var scratch = [UInt8](repeating: 0, count: 1024)
+        let result = scratch.withUnsafeMutableBytes { reportOutput in
+          lifecycle.terminateForBackingFailureWithCrashReportPublication(
+            evidence,
+            faulting: lifecycle.mainThread,
+            threadKoid: 0,
+            resources: exceptionResources(),
+            jobs: &jobs,
+            reportOutput: reportOutput,
+            sendReportBytes: { _ in
+              calls += 1
+              return true
+            },
+            recordCrashReport: { _ in
+              calls += 1
+              return true
+            })
+        }
+        return (result, calls)
+      }
+      guard let outcome else {
+        Issue.record("backing-failure evidence construction failed")
+        return
+      }
+      #expect(outcome.0 == .invalidEvidence)
+      #expect(outcome.1 == 0)
+    }
+  }
+}

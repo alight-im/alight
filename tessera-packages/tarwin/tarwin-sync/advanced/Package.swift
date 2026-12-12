@@ -29,7 +29,9 @@ import PackageDescription
 // ownership across exact refusal evidence, exact scheduler-boundary
 // thread-park and address-wait composition including scoped unpark
 // publication sections whose terminating work still notifies the owner
-// across normal or throwing return, scoped physical-address wake and
+// across normal or throwing return, scoped thread-park observation sections
+// whose consumer work runs only after exactly-once token and owner-side edge
+// consumption, scoped physical-address wake and
 // object-signal publication sections whose exact upfront key refusal or
 // deferred FIFO release surrounds throwing bodies correctly, and scoped
 // wait-queue observation sections that run consumer work only after exact

@@ -165,6 +165,27 @@ public enum CrashReportPublication {
       threadKoid: threadKoid,
       into: output)
   }
+
+  /// Write the public crash report of memory-owner-proved backing failure.
+  /// The memory owner supplies no synchronous-fault kind or runtime
+  /// diagnostic; this composition fixes the cause to `.memoryError` while
+  /// preserving the exact faulting address, public-width register vector and
+  /// backtrace captured at the backing-failure boundary. Validation remains
+  /// total before byte one.
+  @discardableResult
+  public static func writeBackingFailure(
+    _ evidence: BackingFailureEvidence,
+    isa: TaskISA,
+    threadKoid: UInt64,
+    into output: UnsafeMutableRawBufferPointer
+  ) -> CrashReportPublicationOutcome {
+    map(
+      CrashReportWire.write(
+        backingFailure: evidence,
+        isa: isa,
+        threadKoid: threadKoid,
+        into: output))
+  }
 }
 
 extension ExceptionRouter {
