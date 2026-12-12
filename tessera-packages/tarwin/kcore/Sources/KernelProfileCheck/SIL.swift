@@ -369,6 +369,9 @@ func silMemoryBase(
   of id: Int, memoryBases: [Int: SILMemoryLocation],
   memoryContents: [SILMemoryLocation: SILMemoryContent]
 ) -> SILMemoryLocation? {
+  // Oversized SSA numerals are malformed-input placeholders and do not name
+  // memory; treating two such placeholders as one cell would launder facts.
+  guard id >= 0 else { return nil }
   if let base = memoryBases[id] { return base }
   let root = SILMemoryLocation(root: id)
   return memoryContents[root] != nil ? root : nil
@@ -719,6 +722,25 @@ struct SILParser {
     }
   }
 
+  /// The decimal numeral at `start`, consuming every digit through `limit`.
+  /// A value outside the host `Int` range is malformed input, not evidence:
+  /// returning nil lets the caller treat the construct as unknown instead of
+  /// trapping in the build tool or wrapping one SSA identity into another.
+  static func decimalInteger(in line: Line, from start: Int, to limit: Int) -> (value: Int?, end: Int) {
+    var value = 0
+    var cursor = start
+    var overflow = false
+    while cursor < limit, line.bytes[cursor] >= 0x30, line.bytes[cursor] <= 0x39 {
+      let digit = Int(line.bytes[cursor] - 0x30)
+      let (multiplied, multiplicationOverflow) = value.multipliedReportingOverflow(by: 10)
+      let (added, additionOverflow) = multiplied.addingReportingOverflow(digit)
+      overflow = overflow || multiplicationOverflow || additionOverflow
+      if !overflow { value = added }
+      cursor += 1
+    }
+    return (overflow ? nil : value, cursor)
+  }
+
   /// `loc "file":line:column` anywhere on a line. Compiler-generated
   /// positions (line 0) are not source positions.
   static func position(in line: Line) -> SourcePosition? {
@@ -727,14 +749,10 @@ struct SILParser {
     else { return nil }
     var cursor = close + 2
     func number() -> Int? {
-      var value = 0
-      var any = false
-      while cursor < line.bytes.endIndex, line.bytes[cursor] >= 0x30, line.bytes[cursor] <= 0x39 {
-        value = value * 10 + Int(line.bytes[cursor] - 0x30)
-        cursor += 1
-        any = true
-      }
-      return any ? value : nil
+      let parsed = decimalInteger(in: line, from: cursor, to: line.bytes.endIndex)
+      guard parsed.end != cursor, let value = parsed.value else { return nil }
+      cursor = parsed.end
+      return value
     }
     guard let row = number(), cursor < line.bytes.endIndex, line.bytes[cursor] == 0x3A else {
       return nil
@@ -828,10 +846,12 @@ struct SILParser {
       let parameters = SILParser.blockParameters(in: text)
       blockParameters[label] = parameters
       if seenFirstBlock {
-        for parameter in parameters { nonEntryParameterNoEscape[parameter.id] = parameter.noEscape }
+        for parameter in parameters where parameter.id >= 0 {
+          nonEntryParameterNoEscape[parameter.id] = parameter.noEscape
+        }
       } else {
         result.entryParameters = parameters.map(\.id)
-        for (position, parameter) in parameters.enumerated() {
+        for (position, parameter) in parameters.enumerated() where parameter.id >= 0 {
           var value = SILValue(origin: .parameter, noEscape: parameter.noEscape)
           value.isDeclaredNonEscapingParameter = parameter.noEscape
           value.parameterPositions = [position]
@@ -1053,15 +1073,10 @@ struct SILParser {
         while cursor < commentStart, text.bytes[cursor] != 0x20 { cursor += 1 }
         while cursor < commentStart {
           if text.bytes[cursor] == 0x25 {
-            var value = 0
-            var any = false
-            cursor += 1
-            while cursor < commentStart, text.bytes[cursor] >= 0x30, text.bytes[cursor] <= 0x39 {
-              value = value * 10 + Int(text.bytes[cursor] - 0x30)
-              cursor += 1
-              any = true
-            }
-            if any { return value }
+            let digitStart = cursor + 1
+            let parsed = SILParser.decimalInteger(in: text, from: digitStart, to: commentStart)
+            if parsed.end != digitStart { return parsed.value }
+            cursor = parsed.end
           } else {
             cursor += 1
           }
@@ -1143,7 +1158,7 @@ struct SILParser {
           result.events.append(.floatingPoint(position: result.position, terminator: false))
         }
         if firstBlock {
-          for parameter in SILParser.blockParameters(in: text) {
+          for parameter in SILParser.blockParameters(in: text) where parameter.id >= 0 {
             if let entry = entryValues[parameter.id] {
               values[parameter.id] = entry
             } else {
@@ -1156,7 +1171,7 @@ struct SILParser {
           }
           firstBlock = false
         } else {
-          for parameter in SILParser.blockParameters(in: text) {
+          for parameter in SILParser.blockParameters(in: text) where parameter.id >= 0 {
             var value = solvedBlockParameters[parameter.id]
               ?? SILValue(origin: .unknown, noEscape: parameter.noEscape)
             value.noEscape = value.noEscape || parameter.noEscape
@@ -1339,15 +1354,10 @@ struct SILParser {
     let limit = end ?? line.bytes.endIndex
     while cursor < limit {
       if line.bytes[cursor] == 0x25 {
-        var value = 0
-        var any = false
-        cursor += 1
-        while cursor < limit, line.bytes[cursor] >= 0x30, line.bytes[cursor] <= 0x39 {
-          value = value * 10 + Int(line.bytes[cursor] - 0x30)
-          cursor += 1
-          any = true
-        }
-        if any { ids.append(value) }
+        let digitStart = cursor + 1
+        let parsed = decimalInteger(in: line, from: digitStart, to: limit)
+        if parsed.end != digitStart { ids.append(parsed.value ?? -1) }
+        cursor = parsed.end
       } else {
         cursor += 1
       }
@@ -1367,17 +1377,11 @@ struct SILParser {
     while cursor < line.bytes.endIndex {
       while cursor < line.bytes.endIndex, line.bytes[cursor] == 0x20 { cursor += 1 }
       guard cursor < line.bytes.endIndex, line.bytes[cursor] == 0x25 else { break }
-      var id = 0
-      var cursorAfterID = cursor + 1
-      var anyDigit = false
-      while cursorAfterID < line.bytes.endIndex, line.bytes[cursorAfterID] >= 0x30,
-        line.bytes[cursorAfterID] <= 0x39
-      {
-        id = id * 10 + Int(line.bytes[cursorAfterID] - 0x30)
-        cursorAfterID += 1
-        anyDigit = true
-      }
-      guard anyDigit else { break }
+      let digitStart = cursor + 1
+      let parsedID = decimalInteger(in: line, from: digitStart, to: line.bytes.endIndex)
+      let cursorAfterID = parsedID.end
+      guard cursorAfterID != digitStart else { break }
+      let id = parsedID.value ?? -1
 
       var end = cursorAfterID
       var parentheses = 0
@@ -1413,11 +1417,57 @@ struct SILParser {
     return result
   }
 
+  /// Whether the identifier at `start` is either unqualified or qualified by
+  /// the standard-library module itself. A member or enum case reached through
+  /// any other qualification merely shares the standard type's terminal name.
+  static func isStandardTypeReference(in line: Line, at start: Int) -> Bool {
+    guard start > line.bytes.startIndex else { return true }
+    let preceding = line.bytes[start - 1]
+    if preceding == 0x23 { return false }
+    guard preceding == 0x2E else { return true }
+
+    return isModuleQualifiedTypeReference(in: line, at: start, module: "Swift")
+  }
+
+  /// Whether the identifier at `start` is qualified by `module` at a type
+  /// root rather than through a nested type or enum-case spelling.
+  static func isModuleQualifiedTypeReference(
+    in line: Line, at start: Int, module: String
+  ) -> Bool {
+    guard start > line.bytes.startIndex, line.bytes[start - 1] == 0x2E else { return false }
+    let qualificationLength = module.utf8.count
+    let qualificationStart = start - 1 - qualificationLength
+    guard qualificationStart >= line.bytes.startIndex,
+      line.string(qualificationStart..<(start - 1)) == module
+    else { return false }
+    guard qualificationStart > line.bytes.startIndex else { return true }
+    let beforeQualification = line.bytes[qualificationStart - 1]
+    return !isIdentifierByte(beforeQualification) && beforeQualification != 0x2E
+      && beforeQualification != 0x23
+  }
+
   /// Floating-point and vector types of Tarwin section 8.1 rule 2.
   static func mentionsFloatingPoint(_ line: Line) -> Bool {
     var cursor = line.bytes.startIndex
     let end = line.find(" // ") ?? line.bytes.endIndex
     while cursor < end {
+      if line.bytes[cursor] == 0x22 {
+        // Debug locations name source files and `string_literal` carries its
+        // payload inline. Neither quotation is SIL type evidence, however much
+        // its text resembles `Double` or a vector type.
+        cursor += 1
+        while cursor < end {
+          if line.bytes[cursor] == 0x5C {
+            cursor += 2
+          } else if line.bytes[cursor] == 0x22 {
+            cursor += 1
+            break
+          } else {
+            cursor += 1
+          }
+        }
+        continue
+      }
       guard isIdentifierByte(line.bytes[cursor]) else {
         cursor += 1
         continue
@@ -1425,31 +1475,58 @@ struct SILParser {
       let start = cursor
       while cursor < end, isIdentifierByte(line.bytes[cursor]) { cursor += 1 }
       let length = cursor - start
-      guard length >= 4, length <= 9 else { continue }
+      guard length >= 4 else { continue }
       let first = line.bytes[start]
       guard first == 0x46 || first == 0x44 || first == 0x56 || first == 0x53 || first == 0x43
       else { continue }
       let word = line.string(start..<cursor)
       switch word {
       case "Float", "Double", "Float16", "Float32", "Float64", "Float80", "CGFloat":
-        // An enum case or member that happens to be called `Double` is
-        // not the standard type.
-        if start > line.bytes.startIndex,
-          line.bytes[start - 1] == 0x23 || line.bytes[start - 1] == 0x2E
-        {
-          continue
-        }
+        guard isStandardTypeReference(in: line, at: start) else { continue }
         return true
       default:
-        if word.hasPrefix("FPIEEE") || word.hasPrefix("SIMD") && word.count <= 6
-          || word.hasPrefix("Vec") && start >= line.bytes.startIndex + 8
-            && line.string((start - 8)..<start) == "Builtin."
+        if word.hasPrefix("FPIEEE"),
+          isModuleQualifiedTypeReference(in: line, at: start, module: "Builtin")
+        {
+          return true
+        }
+        if [
+          "SIMD2", "SIMD3", "SIMD4", "SIMD8", "SIMD16", "SIMD32", "SIMD64",
+        ].contains(word), isStandardTypeReference(in: line, at: start)
+        {
+          return true
+        }
+        if isModuleQualifiedTypeReference(in: line, at: start, module: "Builtin"),
+          SILParser.isBuiltinVectorTypeName(word)
         {
           return true
         }
       }
     }
     return false
+  }
+
+  /// Whether `word` has the compiler vector type shape `Vec<lanes>x<Type>`.
+  /// The lane count is intentionally unbounded: the checker must recognize a
+  /// wide vector as vector state rather than treating a multibyte decimal
+  /// width as an ordinary scalar type. Malformed input is still SIL text the
+  /// profile cannot prove scalar, so shape recognition stays conservative.
+  static func isBuiltinVectorTypeName(_ word: String) -> Bool {
+    let utf8 = Array(word.utf8)
+    guard utf8.count > 5, utf8[0] == 0x56, utf8[1] == 0x65, utf8[2] == 0x63 else {
+      return false
+    }
+    var cursor = 3
+    let lanesStart = cursor
+    while cursor < utf8.count, utf8[cursor] >= 0x30, utf8[cursor] <= 0x39 { cursor += 1 }
+    guard cursor > lanesStart, cursor < utf8.count, utf8[cursor] == 0x78 else { return false }
+    cursor += 1
+    guard cursor < utf8.count else { return false }
+    while cursor < utf8.count {
+      guard isIdentifierByte(utf8[cursor]) else { return false }
+      cursor += 1
+    }
+    return true
   }
 
   /// Parse an integer literal in the bounded source range. SIL uses Swift's
@@ -1686,6 +1763,10 @@ struct SILParser {
     let typeStart = text.find(" : $", from: opcodeEnd) ?? commentStart
 
     func define(_ input: SILValue, for result: Int) {
+      // Negative identities are overflow placeholders from malformed textual
+      // input. They are deliberately never defined, so every use remains an
+      // opaque unknown rather than aliasing another oversized numeral.
+      guard result >= 0 else { return }
       var value = input
       value.provenanceID = result
       values[result] = value
@@ -2437,7 +2518,7 @@ struct SILParser {
       guard let id = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart).first,
         let base = memoryBase(of: id)
       else { return }
-      for result in results { memoryBases[result] = base }
+      for result in results where result >= 0 { memoryBases[result] = base }
     }
 
     func storedValue(at base: SILMemoryLocation) -> SILValue? {
@@ -2899,7 +2980,7 @@ struct SILParser {
       // stored-value address, but treating it as an alias is deliberate: if
       // the reference escapes, the cell can be projected and written
       // elsewhere, so the escape rule must apply.
-      for result in results {
+      for result in results where result >= 0 {
         let location = SILMemoryLocation(root: result)
         memoryBases[result] = location
         memoryContents[location] = .uninitialized
@@ -2919,7 +3000,7 @@ struct SILParser {
         let base = memoryBase(of: id)
       {
         let payload = base.projected(0)
-        for result in results { memoryBases[result] = payload }
+        for result in results where result >= 0 { memoryBases[result] = payload }
       }
       define(SILValue(origin: .unknown, noEscape: false))
     case "store", "store_borrow", "assign":
@@ -2935,7 +3016,7 @@ struct SILParser {
           // `store_borrow` yields the borrowed destination address as its
           // result, and correct uses of the storage go through that result
           // rather than the allocation's original address.
-          for result in results { memoryBases[result] = destination }
+          for result in results where result >= 0 { memoryBases[result] = destination }
         }
       }
     case "load", "load_borrow":
@@ -3248,7 +3329,7 @@ struct SILParser {
         } else if opcode == "tail_addr" || opcode == "vector_base_addr" {
           target = base.dynamicProjection()
         }
-        for result in results { memoryBases[result] = target }
+        for result in results where result >= 0 { memoryBases[result] = target }
       }
       define(SILValue(origin: .unknown, noEscape: false))
     case "pack_element_get":
@@ -3263,7 +3344,7 @@ struct SILParser {
         if let component = values[ids[0]]?.integerValue {
           target = base.projectedPackComponent(component)
         }
-        for result in results { memoryBases[result] = target }
+        for result in results where result >= 0 { memoryBases[result] = target }
       }
       define(SILValue(origin: .unknown, noEscape: false))
     case "pack_element_set":
@@ -3351,7 +3432,7 @@ struct SILParser {
         let borrow = memoryBase(of: id), !conflictedBorrowTargets.contains(borrow),
         let target = borrowTargets[borrow]
       {
-        for result in results { memoryBases[result] = target }
+        for result in results where result >= 0 { memoryBases[result] = target }
       }
       define(SILValue(origin: .unknown, noEscape: false))
     // Ownership and borrow operations do not change what an SSA value is.
@@ -3523,7 +3604,7 @@ struct SILParser {
         selectedMemory = base
       }
       if exactMemory, let selectedMemory {
-        for result in results { memoryBases[result] = selectedMemory }
+        for result in results where result >= 0 { memoryBases[result] = selectedMemory }
       }
     case "apply", "try_apply", "begin_apply":
       let ids = SILParser.valueIDs(in: text, from: opcodeEnd, to: typeStart)
@@ -3559,7 +3640,7 @@ struct SILParser {
         destroyMemory(at: base)
         let payload = base.projected(0)
         prepareUninitializedMemory(at: payload)
-        for result in results { memoryBases[result] = payload }
+        for result in results where result >= 0 { memoryBases[result] = payload }
       }
       define(SILValue(origin: .unknown, noEscape: false))
     case "open_existential_addr":
@@ -3570,7 +3651,7 @@ struct SILParser {
         let base = memoryBase(of: id)
       {
         let payload = base.projected(0)
-        for result in results { memoryBases[result] = payload }
+        for result in results where result >= 0 { memoryBases[result] = payload }
       }
       define(SILValue(origin: .unknown, noEscape: false))
     case "deinit_existential_addr":
@@ -3618,7 +3699,7 @@ struct SILParser {
         destroyMemory(at: base)
         let payload = base.projected(0)
         prepareUninitializedMemory(at: payload)
-        for result in results { memoryBases[result] = payload }
+        for result in results where result >= 0 { memoryBases[result] = payload }
       }
       define(SILValue(origin: .unknown, noEscape: false))
     case "unchecked_inplace_enum_data_addr", "unchecked_take_enum_data_addr",
@@ -3636,7 +3717,7 @@ struct SILParser {
         let base = memoryBase(of: id)
       {
         let payload = base.projected(0)
-        for result in results { memoryBases[result] = payload }
+        for result in results where result >= 0 { memoryBases[result] = payload }
       }
       define(SILValue(origin: .unknown, noEscape: false))
     case "enum", "inject_enum_addr":

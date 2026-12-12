@@ -89,6 +89,7 @@ public struct ContextAnnotations: Sendable {
   public init() {}
 
   public init?(text: String) {
+    var seenEntries: Set<String> = []
     for raw in text.split(separator: "\n", omittingEmptySubsequences: true) {
       let line = raw.split(separator: "#", maxSplits: 1, omittingEmptySubsequences: false)[0]
       let words = line.split(whereSeparator: { $0 == " " || $0 == "\t" || $0 == "\r" })
@@ -97,7 +98,8 @@ public struct ContextAnnotations: Sendable {
       switch words[0] {
       case "anycontext": anyContext.insert(String(words[1]))
       case "entry":
-        if !entries.contains(String(words[1])) { entries.append(String(words[1])) }
+        let symbol = String(words[1])
+        if seenEntries.insert(symbol).inserted { entries.append(symbol) }
       case "fpsave": floatingPointSaves.insert(String(words[1]))
       case "fprestore": floatingPointRestores.insert(String(words[1]))
       default: return nil
@@ -109,7 +111,13 @@ public struct ContextAnnotations: Sendable {
     anyContext.formUnion(other.anyContext)
     floatingPointSaves.formUnion(other.floatingPointSaves)
     floatingPointRestores.formUnion(other.floatingPointRestores)
-    for entry in other.entries where !entries.contains(entry) { entries.append(entry) }
+    // Duplicate removal keeps statement order, but an annotation file or a
+    // composition may name many entries; membership must not make reading
+    // them quadratic in their count.
+    var seenEntries = Set(entries)
+    for entry in other.entries {
+      if seenEntries.insert(entry).inserted { entries.append(entry) }
+    }
   }
 }
 

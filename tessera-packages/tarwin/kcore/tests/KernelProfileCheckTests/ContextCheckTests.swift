@@ -389,6 +389,10 @@ private func parameterApplicationModule(noEscape: Bool) -> String {
   #expect(ContextAnnotations(text: "anycontext a b\n") == nil)
   #expect(ContextAnnotations(text: "entry\n") == nil)
   #expect(ContextAnnotations(text: "entry a\nanycontext b\nentry a\n")!.entries == ["a"])
+  var first = ContextAnnotations(text: "entry a\nentry b\nentry a\n")!
+  let second = ContextAnnotations(text: "entry c\nentry a\nentry c\n")!
+  first.formUnion(second)
+  #expect(first.entries == ["a", "b", "c"])
 }
 
 // What the compiler prints for `@_cdecl("vector_entry") func entry()`: the
@@ -1043,6 +1047,116 @@ private func recursionDiagnostics(in sil: String, module: String) -> [String] {
       "f.swift:2:9: error: 'plain(_:)' uses a floating-point or vector type outside @KernelFloatingPoint",
       "f.swift:1:6: error: 'declared(_:)' is @KernelFloatingPoint in a program that declares no complete floating-point bracket, so its use cannot be bracketed with the section 12.10 lazy save and restore",
     ])
+}
+
+/// Standard-library qualification does not make a floating-point type a
+/// member type, and compiler vector type widths are not bounded by the number
+/// of digits in their decimal lane count. Nested or enum members with the
+/// same terminal name remain outside the scan.
+@Test func floatingPointScanSeesQualifiedStandardAndWideVectorTypes() {
+  let sil = """
+    sil_stage raw
+
+    // plain(_:), loc "fq.swift":1:6, scope 1
+    sil [ossa] @$s1F5plainyS2iF : $@convention(thin) (Int) -> Int {
+    bb0(%0 : $Int):
+      %1 = alloc_stack $Swift.Double, loc "fq.swift":2:3, scope 1
+      %2 = alloc_stack $Builtin.Vec4xInt32, loc "fq.swift":3:3, scope 1
+      %3 = alloc_stack $Builtin.Vec128xFPIEEE64, loc "fq.swift":4:3, scope 1
+      %4 = alloc_stack $Swift.SIMD4, loc "fq.swift":5:3, scope 1
+      %5 = alloc_stack $Outer.Double, loc "fq.swift":6:3, scope 1
+      %6 = enum $Precision, #Precision.Double!enumelt, loc "fq.swift":7:3, scope 1
+      %7 = alloc_stack $NotSwift.Double, loc "fq.swift":8:3, scope 1
+      %8 = alloc_stack $Outer.Swift.Double, loc "fq.swift":9:3, scope 1
+      %9 = enum $Precision, #Swift.Double!enumelt, loc "fq.swift":10:3, scope 1
+      %10 = alloc_stack $Outer.SIMD4, loc "fq.swift":11:3, scope 1
+      %11 = enum $Precision, #Precision.SIMD4!enumelt, loc "fq.swift":12:3, scope 1
+      %12 = alloc_stack $Builtin.Vector, loc "fq.swift":13:3, scope 1
+      %13 = alloc_stack $Builtin.VecxInt32, loc "fq.swift":14:3, scope 1
+      %14 = alloc_stack $Outer.FPIEEE64, loc "fq.swift":15:3, scope 1
+      %15 = alloc_stack $Outer.Builtin.FPIEEE64, loc "fq.swift":16:3, scope 1
+      %16 = enum $Precision, #Precision.FPIEEE64!enumelt, loc "fq.swift":17:3, scope 1
+      %17 = alloc_stack $Outer.Builtin.Vec4xInt32, loc "fq.swift":18:3, scope 1
+      return %0, loc "fq.swift":19:1, scope 1
+    } // end sil function '$s1F5plainyS2iF'
+    """
+  var program = SILProgram()
+  program.add(sil: sil)
+  let checker = KernelContextChecker(program: program, modules: ["F"])
+  #expect(
+    checker.floatingPointDiagnostics().map(\.rendered) == [
+      "fq.swift:2:3: error: 'plain(_:)' uses a floating-point or vector type outside @KernelFloatingPoint",
+      "fq.swift:3:3: error: 'plain(_:)' uses a floating-point or vector type outside @KernelFloatingPoint",
+      "fq.swift:4:3: error: 'plain(_:)' uses a floating-point or vector type outside @KernelFloatingPoint",
+      "fq.swift:5:3: error: 'plain(_:)' uses a floating-point or vector type outside @KernelFloatingPoint",
+    ])
+}
+
+/// Quoted source locations and string payloads are not type spellings. A
+/// scalar instruction in a file named after a floating-point type, or a
+/// string whose bytes happen to spell one, must not manufacture a diagnostic.
+@Test func floatingPointScanIgnoresQuotedNonTypeText() {
+  let sil = """
+    sil_stage raw
+
+    // plain(_:), loc "Double.swift":1:6, scope 1
+    sil [ossa] @$s1Q5plainyS2iF : $@convention(thin) (Int) -> Int {
+    bb0(%0 : $Int):
+      %1 = string_literal utf8 "Double SIMD4 Builtin.Vec4xFPIEEE64", loc "Float.swift":2:3, scope 1
+      return %0, loc "Double.swift":3:1, scope 1
+    } // end sil function '$s1Q5plainyS2iF'
+    """
+  var program = SILProgram()
+  program.add(sil: sil)
+  let checker = KernelContextChecker(program: program, modules: ["Q"])
+  #expect(checker.floatingPointDiagnostics().isEmpty)
+}
+
+/// Oversized decimal numerals are malformed textual input, not SSA facts.
+/// They must neither trap decimal parsing nor wrap two distinct large
+/// numerals onto one provenance identity; the parser leaves their uses
+/// opaque and continues with the conservative result.
+@Test func oversizedSILNumeralsRemainOpaqueMalformedInput() {
+  let huge = "9223372036854775808"
+  // Numerically this is `huge + 2^64`: unchecked host arithmetic would wrap
+  // both spellings to the same negative SSA identity.
+  let wrappedAlias = "27670116110564327424"
+  let symbol = "$s1H4hugeyyF"
+  let sil = """
+    sil_stage raw
+
+    // huge(), loc "huge.swift":\(huge):1, scope 1
+    sil [ossa] @\(symbol) : $@convention(thin) (Int) -> () {
+    bb0(%\(huge) : $Int):
+      %\(huge) = alloc_stack $Int, loc "huge.swift":1:\(huge), scope 1
+      return %\(huge) : $Int, loc "huge.swift":2:1, scope 1
+    } // end sil function '\(symbol)'
+
+    // sleeps(), loc "huge.swift":3:6, scope 2
+    sil [ossa] @$s1H6sleepsyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = tuple (), loc "huge.swift":3:20, scope 2
+      return %0, loc "huge.swift":3:20, scope 2
+    } // end sil function '$s1H6sleepsyyF'
+
+    // opaque(), loc "huge.swift":4:6, scope 3
+    sil [_semantics "tarwin.context.any"] [ossa] @$s1H6opaqueyyF : $@convention(thin) () -> () {
+    bb0:
+      %\(huge) = function_ref @$s1H6sleepsyyF : $@convention(thin) () -> (), loc "huge.swift":5:3, scope 3
+      %1 = apply %\(wrappedAlias)() : $@convention(thin) () -> (), loc "huge.swift":6:3, scope 3
+      return %1 : $(), loc "huge.swift":7:1, scope 3
+    } // end sil function '$s1H6opaqueyyF'
+    """
+  var program = SILProgram()
+  program.add(sil: sil)
+  #expect(program.functions[symbol]?.position == nil)
+  var checker = KernelContextChecker(program: program, modules: ["H"])
+  #expect(
+    checker.contextDiagnostics().map(\.rendered) == [
+      "huge.swift:6:3: error: TARWIN-K0001: 'opaque()' runs in @AnyContext but calls a function value whose context is not declared"
+    ])
+  #expect(checker.recursionDiagnostics().isEmpty)
+  #expect(checker.floatingPointDiagnostics().isEmpty)
 }
 
 /// Section 12.10 rule 2 over hand-written SIL: a correctly bracketed marked
