@@ -266,6 +266,42 @@ holds indirect-draw encode, commit and finish cost flat over thousands of
 retired batches. Run
 `nice -n 10 swift test -j 2 --filter "KMetalCommandBuffer|KMetalTextureCopy|KMetalTextureBufferCopy|KMetalMipmapGeneration|KMetalAcceleratorInvocation|KMetalComputeDispatch|KMetalDraw|KMetalCapture"`.
 
+## Execution ownership composition
+
+`KMetalExecutionLane` is the serialized family composition boundary between
+`KMetalExecutionEngine` and the pinned noncopyable command buffers whose
+records the engine publishes. Its caller-owned association storage is direct
+index storage parallel to the engine's fixed submission slots, so admission,
+publication, terminal finish and retirement never scan retired history and
+never allocate. A family submits only through the lane: admission records the
+exact buffer pointer under the same slot the successful engine admission will
+use, while an admission refusal leaves the already committed buffer with the
+caller because ownership never began.
+
+Publication supplies both `KMetalExecutionPublication` and the exact pinned
+buffer admitted for that generation ticket, allowing the family encoder to
+use the frozen private command records without resolving client-visible
+process, context or ticket numbers. Completion, reset drain and power loss
+share one terminal order: end the engine's exact execution lease first,
+finish the buffer through the complete object-aware form second, then deliver
+the execution's timeline signals and publish its terminal event in their
+engine order. Signal and event evidence therefore never runs ahead of buffer,
+texture, pipeline, video-session or video-object use accounting. Power loss
+journals the engine's terminal events and signals in fixed storage and
+publishes them in the engine's active-then-formed ownership order; the signal
+journal has one cell for every fixed timeline-operation slot because one
+power-loss drain can terminalize every live submission.
+Retirement is refused before that finish, and the lane clears its association
+only after the engine's drain proof succeeds, so an execution slot cannot be
+reused while object memory is still held by the work. A mismatch between
+engine ownership and lane association is a composition fault: the lane does
+not publish device work or terminal evidence that would falsely claim drained
+object lifetime, and the driver must reconstruct or tear down that lane
+rather than admit further work. Tests: `KMetalExecutionLaneTests`; scale
+evidence: `KMetalExecutionLaneScaleBenchmarkTests` holds submit, publication,
+object-aware finish and retirement cost flat over thousands of retired
+execution generations.
+
 ## Memory pressure
 
 `KMetalMemoryAccountant` is the driver-side adapter memory ledger of

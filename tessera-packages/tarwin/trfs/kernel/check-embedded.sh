@@ -39,6 +39,8 @@ for target in ${TARGETS:-aarch64-none-none-elf x86_64-unknown-none-elf riscv64-n
     compile_module TarwinIoCompletion tarwin-device/Sources/TarwinIoCompletion
     compile_module TarwinMM tarwin-mm/Sources/TarwinMM
     compile_module TarwinMMReclaim tarwin-mm/reclaim/Sources/TarwinMMReclaim
+    compile_module TarwinMMVirt tarwin-mm/virt/Sources/TarwinMMVirt
+    compile_module TarwinMMVirtReclaim tarwin-mm/virt/Sources/TarwinMMVirtReclaim
     compile_module TarwinFsWire trfs/Sources/TarwinFsWire
     compile_module TRFS trfs/Sources/TRFS
     compile_module TarwinObjectCalls tarwin-syscall/providers/Sources/TarwinObjectCalls

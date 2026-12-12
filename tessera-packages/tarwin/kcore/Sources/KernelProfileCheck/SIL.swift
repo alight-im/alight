@@ -226,12 +226,17 @@ private func mergedSILCaptureSuffix(
 }
 
 /// Whether dataflow knows anything about a value beyond its type. Scalar
-/// non-function values deliberately answer false: keeping them in memory would
-/// cost compile time without ever helping context or recursion evidence.
+/// non-function values without compile-time exactness deliberately answer
+/// false: keeping them in memory would cost compile time without ever helping
+/// context or recursion evidence. Exact integer and enum-case facts are the
+/// exception — they are compile-time proof rather than type-shaped noise, and
+/// losing them at a store would make every memory round trip opaque to the
+/// selection and terminator-edge proofs that consume exactness.
 func silValueHasProvenance(_ value: SILValue) -> Bool {
   if value.origin != .unknown || value.possibleOrigins != nil || !value.captures.isEmpty {
     return true
   }
+  if value.integerValue != nil || value.enumCase != nil { return true }
   return value.elements?.contains(where: silValueHasProvenance) ?? false
 }
 
@@ -355,6 +360,63 @@ struct SILMemoryLocation: Equatable, Hashable {
       && projection.count <= other.projection.count
       && other.projection.starts(with: projection)
   }
+}
+
+/// The exact local-memory location an SSA value denotes, when the dataflow
+/// can prove one: either an explicit alias fact or the allocation root the
+/// value itself created.
+func silMemoryBase(
+  of id: Int, memoryBases: [Int: SILMemoryLocation],
+  memoryContents: [SILMemoryLocation: SILMemoryContent]
+) -> SILMemoryLocation? {
+  if let base = memoryBases[id] { return base }
+  let root = SILMemoryLocation(root: id)
+  return memoryContents[root] != nil ? root : nil
+}
+
+/// Follow one exact static projection chain into an aggregate value. Indexed
+/// storage arithmetic is not aggregate structure: even a literal displacement
+/// does not identify a tuple or struct element.
+func silProjectedValue(_ value: SILValue, projection: [SILMemoryProjection]) -> SILValue? {
+  var result = value
+  for step in projection {
+    let element: Int
+    switch step {
+    case .element(let position), .packComponent(let position):
+      element = position
+    case .indexed:
+      return nil
+    }
+    guard let elements = result.elements, element >= 0, element < elements.count else {
+      return nil
+    }
+    result = elements[element]
+  }
+  return result
+}
+
+/// The exact value local memory is known to contain at `base`, following
+/// the nearest provenance-bearing aggregate ancestor when the projected
+/// field was never stored independently. Explicit unknown or uninitialized
+/// evidence at the requested location is newer overwrite evidence and
+/// deliberately blocks that reconstruction.
+func silStoredValue(
+  at base: SILMemoryLocation, memoryContents: [SILMemoryLocation: SILMemoryContent]
+) -> SILValue? {
+  guard !base.isDynamic else { return nil }
+  if case .some(.value(let stored)) = memoryContents[base] { return stored }
+  guard memoryContents[base] == nil, !base.projection.isEmpty else { return nil }
+  var ancestorLength = base.projection.count - 1
+  while ancestorLength >= 0 {
+    var ancestor = base
+    ancestor.projection = Array(base.projection.prefix(ancestorLength))
+    if case .some(.value(let stored)) = memoryContents[ancestor] {
+      let suffix = Array(base.projection.suffix(base.projection.count - ancestorLength))
+      if let projected = silProjectedValue(stored, projection: suffix) { return projected }
+    }
+    ancestorLength -= 1
+  }
+  return nil
 }
 
 /// One compile-time literal that can discriminate a selection instruction.
@@ -968,6 +1030,102 @@ struct SILParser {
       blockLabel = nil
     }
 
+    /// The terminator's successor labels reduced to the edges a compile-time
+    /// exact discriminant can actually take. Exactness is SSA-construction
+    /// evidence: an integer or enum-case fact reaches the terminator only
+    /// because every control-flow alternative the dataflow can see agrees on
+    /// it, so the edges the fact contradicts carry no defined execution. An
+    /// unknown discriminant, a malformed terminator and a case analysis that
+    /// does not account for every referenced label all keep the conservative
+    /// successor set rather than dropping control flow the proof cannot
+    /// rule out.
+    func feasibleSuccessors(of text: Line, opcode: String) -> [String] {
+      let ranges = SILParser.basicBlockReferenceRanges(in: text)
+      var all: [String] = []
+      for reference in ranges where !all.contains(reference.label) { all.append(reference.label) }
+      guard ranges.count >= 2 else { return all }
+
+      // The first SSA operand of each of these terminators is its
+      // discriminant: it precedes every label and every branch argument.
+      func discriminantID() -> Int? {
+        let commentStart = text.find(" // ") ?? text.bytes.endIndex
+        var cursor = text.bytes.startIndex
+        while cursor < commentStart, text.bytes[cursor] != 0x20 { cursor += 1 }
+        while cursor < commentStart {
+          if text.bytes[cursor] == 0x25 {
+            var value = 0
+            var any = false
+            cursor += 1
+            while cursor < commentStart, text.bytes[cursor] >= 0x30, text.bytes[cursor] <= 0x39 {
+              value = value * 10 + Int(text.bytes[cursor] - 0x30)
+              cursor += 1
+              any = true
+            }
+            if any { return value }
+          } else {
+            cursor += 1
+          }
+        }
+        return nil
+      }
+
+      switch opcode {
+      case "cond_br":
+        // The true edge is printed first. Correct SIL conditions are
+        // one-bit, so an exact 1 or 0 is the whole truth of the branch; any
+        // other exact integer is evidence the spelling was not understood
+        // and keeps both edges.
+        guard let id = discriminantID(), let integer = values[id]?.integerValue else { return all }
+        if integer == 1 { return [ranges[0].label] }
+        if integer == 0 { return [ranges[1].label] }
+        return all
+      case "switch_enum", "switch_enum_addr", "switch_value":
+        guard let id = discriminantID() else { return all }
+        let scrutinee: SILValue?
+        if opcode == "switch_enum_addr" {
+          guard let base = silMemoryBase(
+            of: id, memoryBases: memoryBases, memoryContents: memoryContents)
+          else { return all }
+          scrutinee = silStoredValue(at: base, memoryContents: memoryContents)
+        } else {
+          scrutinee = values[id]
+        }
+        guard let scrutinee, scrutinee.integerValue != nil || scrutinee.enumCase != nil
+        else { return all }
+        let edges = SILParser.terminatorCaseEdges(in: text)
+        // Trust the case analysis only when it accounts for every label the
+        // terminator references: a partially parsed edge list must not drop
+        // control flow merely because the exact discriminant names an edge
+        // the parser did understand.
+        guard !edges.isEmpty,
+          ranges.allSatisfy({ reference in edges.contains(where: { $0.label == reference.label }) })
+        else { return all }
+        var defaultLabel: String?
+        var matched: String?
+        for edge in edges {
+          guard let match = edge.match else {
+            defaultLabel = edge.label
+            continue
+          }
+          switch match {
+          case .integer(let integer):
+            if scrutinee.integerValue == integer { matched = edge.label }
+          case .enumCase(let key):
+            if scrutinee.enumCase == key { matched = edge.label }
+          }
+        }
+        if let matched { return [matched] }
+        // An exact case with no spelled alternative can only branch to the
+        // default. Without one the terminator cannot be exhaustive for the
+        // value the discriminant is known to carry, which is malformed input
+        // rather than proof of anything: keep every edge.
+        if let defaultLabel { return [defaultLabel] }
+        return all
+      default:
+        return all
+      }
+    }
+
     while index < lines.count {
       let raw = lines[index]
       if raw.hasPrefix("} // end sil function") { break }
@@ -1012,7 +1170,10 @@ struct SILParser {
       }
       let opcode = SILParser.opcode(in: text)
       if SILParser.transfersControl(opcode) {
-        blockSuccessors = SILParser.basicBlockReferences(in: text)
+        // The dataflow facts at this point are the terminator's input state:
+        // the terminator itself cannot define the discriminant it branches
+        // on, so evaluating exactness before interpreting it loses nothing.
+        blockSuccessors = feasibleSuccessors(of: text, opcode: opcode)
       }
       if opcode == "return" || opcode == "throw" {
         blockExitsFunction = true
@@ -1291,6 +1452,168 @@ struct SILParser {
     return false
   }
 
+  /// Parse an integer literal in the bounded source range. SIL uses Swift's
+  /// integer literal spelling, including radix prefixes and underscores as
+  /// digit separators; both are spelling rather than separate values. Values
+  /// outside the host `Int` range and digits outside the spelled radix are
+  /// not truncated into smaller layout facts: the instruction simply has no
+  /// exact integer evidence.
+  static func integerLiteral(in line: Line, range: Range<Int>) -> Int? {
+    var cursor = range.lowerBound
+    var negative = false
+    if cursor < range.upperBound, line.bytes[cursor] == 0x2D {
+      negative = true
+      cursor += 1
+    }
+    var base = 10
+    if cursor + 1 < range.upperBound, line.bytes[cursor] == 0x30 {
+      let marker = line.bytes[cursor + 1]
+      if marker == 0x78 || marker == 0x58 {
+        base = 16
+        cursor += 2
+      } else if marker == 0x6F || marker == 0x4F {
+        base = 8
+        cursor += 2
+      } else if marker == 0x62 || marker == 0x42 {
+        base = 2
+        cursor += 2
+      }
+    }
+    var value = 0
+    var any = false
+    while cursor < range.upperBound {
+      let byte = line.bytes[cursor]
+      if byte == 0x5F {
+        cursor += 1
+        continue
+      }
+      let digit: Int
+      if byte >= 0x30, byte <= 0x39 {
+        digit = Int(byte - 0x30)
+      } else if byte >= 0x61, byte <= 0x66 {
+        digit = Int(byte - 0x61) + 10
+      } else if byte >= 0x41, byte <= 0x46 {
+        digit = Int(byte - 0x41) + 10
+      } else {
+        break
+      }
+      guard digit < base else { break }
+      let (multiplied, multiplicationOverflow) = value.multipliedReportingOverflow(by: base)
+      let (added, additionOverflow) = negative
+        ? multiplied.subtractingReportingOverflow(digit)
+        : multiplied.addingReportingOverflow(digit)
+      guard !multiplicationOverflow, !additionOverflow else { return nil }
+      value = added
+      any = true
+      cursor += 1
+    }
+    guard any, cursor == range.upperBound else { return nil }
+    return value
+  }
+
+  /// The `bb` label spelled at `position` in a terminator line, or nil when
+  /// the bytes there are not exactly a numeric block label.
+  static func terminatorLabel(in line: Line, at position: Int) -> (label: String, end: Int)? {
+    let commentStart = line.find(" // ") ?? line.bytes.endIndex
+    guard position + 2 < commentStart, line.bytes[position] == 0x62,
+      line.bytes[position + 1] == 0x62,
+      line.bytes[position + 2] >= 0x30, line.bytes[position + 2] <= 0x39
+    else { return nil }
+    var end = position + 2
+    while end < commentStart, line.bytes[end] >= 0x30, line.bytes[end] <= 0x39 { end += 1 }
+    if end < commentStart, isIdentifierByte(line.bytes[end]) { return nil }
+    return (line.string(position..<end), end)
+  }
+
+  /// The `case` and `default` edges of a `switch_enum`, `switch_enum_addr`
+  /// or `switch_value` terminator, each paired with the basic-block label
+  /// the edge branches to. Enum keys and integer literals are distinct
+  /// evidence, exactly as in the SSA selection instructions; malformed
+  /// alternatives simply do not appear in the result, and callers compare
+  /// the coverage against the terminator's referenced labels before
+  /// trusting any of it.
+  static func terminatorCaseEdges(in line: Line) -> [(match: SILSelectionLiteral?, label: String)] {
+    let commentStart = line.find(" // ") ?? line.bytes.endIndex
+    var result: [(match: SILSelectionLiteral?, label: String)] = []
+    var cursor = line.bytes.startIndex
+    while cursor < commentStart, line.bytes[cursor] != 0x20 { cursor += 1 }
+    while cursor < commentStart {
+      let isCase = cursor + 4 < commentStart
+        && line.string(cursor..<cursor + 4) == "case"
+        && (cursor + 4 == commentStart || !isIdentifierByte(line.bytes[cursor + 4]))
+        && (cursor == line.bytes.startIndex || !isIdentifierByte(line.bytes[cursor - 1]))
+      let isDefault = !isCase && cursor + 7 < commentStart
+        && line.string(cursor..<cursor + 7) == "default"
+        && (cursor + 7 == commentStart || !isIdentifierByte(line.bytes[cursor + 7]))
+        && (cursor == line.bytes.startIndex || !isIdentifierByte(line.bytes[cursor - 1]))
+      if isCase {
+        cursor += 4
+        while cursor < commentStart, line.bytes[cursor] == 0x20 { cursor += 1 }
+        var match: SILSelectionLiteral?
+        var keyEnd = cursor
+        if cursor < commentStart, line.bytes[cursor] == 0x23 {
+          let start = cursor + 1
+          var end = start
+          while end < commentStart,
+            isIdentifierByte(line.bytes[end]) || line.bytes[end] == 0x2E
+          {
+            end += 1
+          }
+          if end > start, end < commentStart, line.bytes[end] == 0x21 {
+            match = .enumCase(line.string(start..<end))
+          }
+          keyEnd = end
+        } else {
+          var end = cursor
+          while end < commentStart, line.bytes[end] != 0x3A, line.bytes[end] != 0x20 {
+            end += 1
+          }
+          if let integer = integerLiteral(in: line, range: cursor..<end) {
+            match = .integer(integer)
+          }
+          keyEnd = end
+        }
+        guard let match else {
+          cursor += 1
+          continue
+        }
+        cursor = keyEnd
+        // The label follows the alternative's colon. A comma first means the
+        // spelling was not understood; abandoning the alternative keeps the
+        // caller's coverage check fail-closed rather than pairing the key
+        // with a later edge's label.
+        var malformed = false
+        while cursor < commentStart, line.bytes[cursor] != 0x3A {
+          if line.bytes[cursor] == 0x2C {
+            malformed = true
+            break
+          }
+          cursor += 1
+        }
+        guard !malformed, cursor < commentStart, line.bytes[cursor] == 0x3A else {
+          if malformed { continue }
+          break
+        }
+        cursor += 1
+        while cursor < commentStart, line.bytes[cursor] == 0x20 { cursor += 1 }
+        if let label = terminatorLabel(in: line, at: cursor) {
+          result.append((match: match, label: label.label))
+          cursor = label.end
+        }
+      } else if isDefault {
+        cursor += 7
+        while cursor < commentStart, line.bytes[cursor] == 0x20 { cursor += 1 }
+        if let label = terminatorLabel(in: line, at: cursor) {
+          result.append((match: nil, label: label.label))
+          cursor = label.end
+        }
+      } else {
+        cursor += 1
+      }
+    }
+    return result
+  }
+
   /// Opcodes whose use of a memory operand is either the local access the
   /// dataflow understands, control-flow handoff inside the same body or a
   /// non-escaping projection/debug use. Every other use of a local address
@@ -1400,63 +1723,239 @@ struct SILParser {
       guard any, cursor == end else { return nil }
       return value
     }
-    /// Parse an integer literal in the bounded source range. SIL uses Swift's
-    /// integer literal spelling, including radix prefixes and underscores as
-    /// digit separators; both are spelling rather than separate values. Values
-    /// outside the host `Int` range and digits outside the spelled radix are
-    /// not truncated into smaller layout facts: the instruction simply has no
-    /// exact integer evidence.
+    /// Parse an integer literal in the bounded source range of this
+    /// instruction; the shared byte-level parser carries the spelling rules.
     func integerLiteral(in range: Range<Int>) -> Int? {
-      var cursor = range.lowerBound
-      var negative = false
-      if cursor < range.upperBound, text.bytes[cursor] == 0x2D {
-        negative = true
-        cursor += 1
+      SILParser.integerLiteral(in: text, range: range)
+    }
+
+    /// The positive limit whose bit pattern means the same integer under the
+    /// signed and unsigned reading of a builtin machine integer of `width`
+    /// bits. Exactness deliberately stays inside this shared positive range:
+    /// SIL integer types are signless at the builtin layer, while selection
+    /// literals are written as mathematical integers, so admitting a value
+    /// with the sign bit set could make one correct unsigned fact an incorrect
+    /// signed fact elsewhere in the proof.
+    func unambiguousPositiveLimit(width: Int) -> Int? {
+      guard width > 0, width <= 64 else { return nil }
+      if width >= 64 { return Int.max }
+      return (1 << (width - 1)) - 1
+    }
+
+    /// The integer width suffix of a builtin named `<operation>_Int<N>`, or
+    /// nil when the spelling is not exactly that operation and nothing else.
+    func builtinWidth(_ name: String, operation: String) -> Int? {
+      let prefix = operation + "_Int"
+      guard name.hasPrefix(prefix) else { return nil }
+      let digits = name.dropFirst(prefix.count)
+      guard !digits.isEmpty, digits.allSatisfy(\.isNumber) else { return nil }
+      return Int(digits)
+    }
+
+    /// Interpret the fixed-width integer builtins whose exact result is
+    /// evidence for layout and selection. Unknown widths, overflow, division
+    /// by zero and sign-bit ambiguity all produce no fact rather than a value
+    /// that only one reading of the machine integer would justify.
+    func exactBuiltinIntegerValue() -> SILValue? {
+      guard opcode == "builtin" else { return nil }
+      var cursor = opcodeEnd
+      while cursor < commentStart, text.bytes[cursor] == 0x20 { cursor += 1 }
+      guard cursor < commentStart, text.bytes[cursor] == 0x22 else { return nil }
+      cursor += 1
+      let nameStart = cursor
+      while cursor < commentStart, text.bytes[cursor] != 0x22 { cursor += 1 }
+      guard cursor < commentStart else { return nil }
+      let name = text.string(nameStart..<cursor)
+
+      cursor += 1
+      while cursor < commentStart, text.bytes[cursor] == 0x20 { cursor += 1 }
+      // Integer arithmetic builtins are not generic. A substitution list can
+      // contain function-type parentheses, so treating its first parenthesis
+      // as the operand list could parse type structure as dataflow; leave all
+      // substituted builtins opaque instead.
+      guard cursor < commentStart, text.bytes[cursor] == 0x28 else { return nil }
+      var depth = 0
+      var close = cursor
+      while close < commentStart {
+        if text.bytes[close] == 0x28 { depth += 1 }
+        if text.bytes[close] == 0x29 {
+          depth -= 1
+          if depth == 0 { break }
+        }
+        close += 1
       }
-      var base = 10
-      if cursor + 1 < range.upperBound, text.bytes[cursor] == 0x30 {
-        let marker = text.bytes[cursor + 1]
-        if marker == 0x78 || marker == 0x58 {
-          base = 16
-          cursor += 2
-        } else if marker == 0x6F || marker == 0x4F {
-          base = 8
-          cursor += 2
-        } else if marker == 0x62 || marker == 0x42 {
-          base = 2
-          cursor += 2
+      guard close < commentStart else { return nil }
+      let operandIDs = SILParser.valueIDs(in: text, from: cursor, to: close)
+      let operands = operandIDs.map { values[$0] ?? SILValue(origin: .unknown, noEscape: false) }
+
+      func exactSmall(_ value: Int, width: Int) -> Int? {
+        guard value >= 0, let limit = unambiguousPositiveLimit(width: width), value <= limit
+        else { return nil }
+        return value
+      }
+      func smallOperands(_ width: Int, count: Int) -> [Int]? {
+        guard operands.count == count else { return nil }
+        var result: [Int] = []
+        for operand in operands {
+          guard let integer = operand.integerValue, exactSmall(integer, width: width) != nil
+          else { return nil }
+          result.append(integer)
+        }
+        return result
+      }
+      func scalar(_ integer: Int) -> SILValue {
+        var value = SILValue(origin: .unknown, noEscape: false)
+        value.integerValue = integer
+        return value
+      }
+      func binaryResult(
+        operation: String, evaluate: (Int, Int, Int) -> Int?
+      ) -> SILValue? {
+        guard let width = builtinWidth(name, operation: operation),
+          let operands = smallOperands(width, count: 2)
+        else { return nil }
+        guard let result = evaluate(operands[0], operands[1], width),
+          let exact = exactSmall(result, width: width)
+        else { return nil }
+        return scalar(exact)
+      }
+
+      for arithmetic in ["add", "sub", "mul", "and", "or", "xor", "udiv", "urem", "sdiv", "srem", "shl", "lshr", "ashr"] {
+        guard name.hasPrefix(arithmetic + "_Int") else { continue }
+        return binaryResult(operation: arithmetic) { left, right, width in
+          switch arithmetic {
+          case "add":
+            let (value, overflow) = left.addingReportingOverflow(right)
+            return overflow ? nil : value
+          case "sub":
+            let (value, overflow) = left.subtractingReportingOverflow(right)
+            return overflow ? nil : value
+          case "mul":
+            let (value, overflow) = left.multipliedReportingOverflow(by: right)
+            return overflow ? nil : value
+          case "and": return left & right
+          case "or": return left | right
+          case "xor": return left ^ right
+          case "udiv", "sdiv": return right == 0 ? nil : left / right
+          case "urem", "srem": return right == 0 ? nil : left % right
+          case "shl":
+            guard right >= 0, right < width, right < 63 else { return nil }
+            let (value, overflow) = left.multipliedReportingOverflow(by: 1 << right)
+            return overflow ? nil : value
+          case "lshr", "ashr":
+            guard right >= 0, right < width, right < 64 else { return nil }
+            return right == 0 ? left : left >> right
+          default: return nil
+          }
         }
       }
-      var value = 0
-      var any = false
-      while cursor < range.upperBound {
-        let byte = text.bytes[cursor]
-        if byte == 0x5F {
-          cursor += 1
-          continue
+
+      for comparison in ["cmp_eq", "cmp_ne", "cmp_slt", "cmp_sle", "cmp_sgt", "cmp_sge"] {
+        guard let width = builtinWidth(name, operation: comparison) else { continue }
+        guard operands.count == 2, let left = operands[0].integerValue,
+          let right = operands[1].integerValue
+        else { return nil }
+        // Signed comparisons are exact for every value representable with the
+        // mathematical spelling the parser preserved: negative literals are
+        // already negative and positive literals must not use the sign bit.
+        guard let limit = unambiguousPositiveLimit(width: width),
+          left <= limit, right <= limit
+        else { return nil }
+        let signedMinimum = width == 64 ? Int.min : -(1 << (width - 1))
+        guard left >= signedMinimum, right >= signedMinimum else { return nil }
+        let answer: Bool
+        switch comparison {
+        case "cmp_eq": answer = left == right
+        case "cmp_ne": answer = left != right
+        case "cmp_slt": answer = left < right
+        case "cmp_sle": answer = left <= right
+        case "cmp_sgt": answer = left > right
+        case "cmp_sge": answer = left >= right
+        default: answer = false
         }
-        let digit: Int
-        if byte >= 0x30, byte <= 0x39 {
-          digit = Int(byte - 0x30)
-        } else if byte >= 0x61, byte <= 0x66 {
-          digit = Int(byte - 0x61) + 10
-        } else if byte >= 0x41, byte <= 0x46 {
-          digit = Int(byte - 0x41) + 10
-        } else {
-          break
-        }
-        guard digit < base else { break }
-        let (multiplied, multiplicationOverflow) = value.multipliedReportingOverflow(by: base)
-        let (added, additionOverflow) = negative
-          ? multiplied.subtractingReportingOverflow(digit)
-          : multiplied.addingReportingOverflow(digit)
-        guard !multiplicationOverflow, !additionOverflow else { return nil }
-        value = added
-        any = true
-        cursor += 1
+        return scalar(answer ? 1 : 0)
       }
-      guard any, cursor == range.upperBound else { return nil }
-      return value
+      for comparison in ["cmp_ult", "cmp_ule", "cmp_ugt", "cmp_uge"] {
+        guard let width = builtinWidth(name, operation: comparison) else { continue }
+        guard width > 0, width <= 64, operands.count == 2, let left = operands[0].integerValue,
+          let right = operands[1].integerValue, left >= 0, right >= 0
+        else { return nil }
+        let unsignedLimit = width >= 63 ? Int.max : (1 << width) - 1
+        guard left <= unsignedLimit, right <= unsignedLimit else { return nil }
+        let answer: Bool
+        switch comparison {
+        case "cmp_ult": answer = left < right
+        case "cmp_ule": answer = left <= right
+        case "cmp_ugt": answer = left > right
+        case "cmp_uge": answer = left >= right
+        default: answer = false
+        }
+        return scalar(answer ? 1 : 0)
+      }
+
+      for overflowing in [
+        "sadd_with_overflow", "ssub_with_overflow", "smul_with_overflow",
+        "uadd_with_overflow", "usub_with_overflow", "umul_with_overflow",
+      ] {
+        guard let width = builtinWidth(name, operation: overflowing),
+          operands.count == 3, let leftOperand = operands[0].integerValue,
+          let rightOperand = operands[1].integerValue,
+          exactSmall(leftOperand, width: width) != nil,
+          exactSmall(rightOperand, width: width) != nil
+        else { continue }
+        // The third operand is the builtin's overflow-checking control, not
+        // another arithmetic input. The result tuple is a function of the
+        // first two machine integers alone.
+        let arithmeticOperands = [leftOperand, rightOperand]
+        let operation = String(overflowing.dropFirst().prefix(3))
+        let mathematical: Int?
+        switch operation {
+        case "add":
+          let (value, overflow) = arithmeticOperands[0].addingReportingOverflow(arithmeticOperands[1])
+          mathematical = overflow ? nil : value
+        case "sub":
+          let (value, overflow) = arithmeticOperands[0].subtractingReportingOverflow(arithmeticOperands[1])
+          mathematical = overflow ? nil : value
+        case "mul":
+          let (value, overflow) = arithmeticOperands[0].multipliedReportingOverflow(by: arithmeticOperands[1])
+          mathematical = overflow ? nil : value
+        default: mathematical = nil
+        }
+        // The shared positive range is deliberately narrower than the unsigned
+        // machine range. It is therefore proof of no overflow for either the
+        // signed or unsigned spelling; outside it the checker keeps no fact
+        // rather than reporting a width-dependent overflow bit incorrectly.
+        guard let mathematical, exactSmall(mathematical, width: width) != nil else { return nil }
+        var tuple = SILValue(origin: .unknown, noEscape: false)
+        tuple.elements = [scalar(mathematical), scalar(0)]
+        return tuple
+      }
+
+      for conversion in ["zext", "sext", "trunc", "zextOrBitCast", "sextOrBitCast", "truncOrBitCast"] {
+        guard name.hasPrefix(conversion + "_Int") else { continue }
+        let parts = name.split(separator: "_", omittingEmptySubsequences: false)
+        guard parts.count == 3, parts[1].hasPrefix("Int"), parts[2].hasPrefix("Int"),
+          let sourceWidth = Int(parts[1].dropFirst(3)), let destinationWidth = Int(parts[2].dropFirst(3)),
+          operands.count == 1, let input = operands[0].integerValue,
+          exactSmall(input, width: sourceWidth) != nil
+        else { return nil }
+        guard destinationWidth > 0, destinationWidth <= 64 else { return nil }
+        var result = input
+        if conversion.hasPrefix("trunc") {
+          let mask = destinationWidth >= 63 ? Int.max : (1 << destinationWidth) - 1
+          result = input & mask
+        }
+        guard let exact = exactSmall(result, width: destinationWidth) else { return nil }
+        return scalar(exact)
+      }
+
+      if let width = builtinWidth(name, operation: "assumeNonNegative"),
+        operands.count == 1, let input = operands[0].integerValue,
+        exactSmall(input, width: width) != nil
+      {
+        return scalar(input)
+      }
+      return nil
     }
 
     /// The positive limit whose bit pattern means the same integer under the
@@ -1862,9 +2361,7 @@ struct SILParser {
     }
 
     func memoryBase(of id: Int) -> SILMemoryLocation? {
-      if let base = memoryBases[id] { return base }
-      let root = SILMemoryLocation(root: id)
-      return memoryContents[root] != nil ? root : nil
+      silMemoryBase(of: id, memoryBases: memoryBases, memoryContents: memoryContents)
     }
     /// If this instruction's first operand is a local address, make every
     /// result an alias of the same slot. Access operations and address-carrying
@@ -1877,26 +2374,8 @@ struct SILParser {
       for result in results { memoryBases[result] = base }
     }
 
-    /// The exact value local memory is known to contain at `base`, following
-    /// the nearest provenance-bearing aggregate ancestor when the projected
-    /// field was never stored independently. Explicit unknown or uninitialized
-    /// evidence at the requested location is newer overwrite evidence and
-    /// deliberately blocks that reconstruction.
     func storedValue(at base: SILMemoryLocation) -> SILValue? {
-      guard !base.isDynamic else { return nil }
-      if case .some(.value(let stored)) = memoryContents[base] { return stored }
-      guard memoryContents[base] == nil, !base.projection.isEmpty else { return nil }
-      var ancestorLength = base.projection.count - 1
-      while ancestorLength >= 0 {
-        var ancestor = base
-        ancestor.projection = Array(base.projection.prefix(ancestorLength))
-        if case .some(.value(let stored)) = memoryContents[ancestor] {
-          let suffix = Array(base.projection.suffix(base.projection.count - ancestorLength))
-          if let projected = projectedValue(stored, projection: suffix) { return projected }
-        }
-        ancestorLength -= 1
-      }
-      return nil
+      silStoredValue(at: base, memoryContents: memoryContents)
     }
 
     func opaqueMemoryContent(_ existing: SILMemoryContent) -> SILMemoryContent {
@@ -2006,23 +2485,7 @@ struct SILParser {
     }
 
     func projectedValue(_ value: SILValue, projection: [SILMemoryProjection]) -> SILValue? {
-      var result = value
-      for step in projection {
-        let element: Int
-        switch step {
-        case .element(let position), .packComponent(let position):
-          element = position
-        case .indexed:
-          // Contiguous-storage arithmetic is not aggregate structure: even a
-          // literal displacement does not identify a tuple or struct element.
-          return nil
-        }
-        guard let elements = result.elements, element >= 0, element < elements.count else {
-          return nil
-        }
-        result = elements[element]
-      }
-      return result
+      silProjectedValue(value, projection: projection)
     }
 
     /// Merge a stored value and every exact aggregate element it carries into
@@ -2199,6 +2662,20 @@ struct SILParser {
       {
         let (sum, overflow) = componentStart.addingReportingOverflow(withinSlice)
         if !overflow { value.integerValue = sum }
+      }
+      define(value)
+    case "dynamic_pack_index":
+      // The result denotes the pack component at the operand's runtime
+      // position. When that position is compile-time exact the component is
+      // exactly as static as a spelled scalar index; an out-of-range operand
+      // is undefined rather than a different component, so the exact fact
+      // needs no pack-width bound to be sound.
+      var value = SILValue(origin: .unknown, noEscape: false)
+      let operandEnd = text.find(", loc", from: opcodeEnd) ?? commentStart
+      if let id = SILParser.valueIDs(in: text, from: opcodeEnd, to: operandEnd).first,
+        let index = values[id]?.integerValue, index >= 0
+      {
+        value.integerValue = index
       }
       define(value)
     case "function_ref", "dynamic_function_ref", "prev_dynamic_function_ref":

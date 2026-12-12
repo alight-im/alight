@@ -378,6 +378,37 @@ public struct KMetalExecutionEngine: ~Copyable {
     Self.ticketTag | slots[index].generation << 12 | UInt64(index)
   }
 
+  /// Number of parallel submission slots. ``KMetalExecutionLane`` uses the
+  /// same index space for its exact buffer associations; the value remains
+  /// module-internal because ticket layout is not family API.
+  internal var laneSubmissionCapacity: Int { slots.count }
+
+  /// The submission slot the next successful admission will occupy in this
+  /// serialized executor, or nil when admission is impossible for want of a
+  /// slot. Other refusal causes are still validated by ``submit``.
+  internal var laneNextSubmissionIndex: Int? {
+    freeHead >= 0 ? Int(freeHead) : nil
+  }
+
+  /// Total fixed timeline-operation storage. A power-loss drain can publish
+  /// signals for every live submission, so the lane's fixed signal journal is
+  /// dimensioned by this count rather than by a client-visible execution
+  /// count.
+  internal var laneTimelineOperationCapacity: Int { operations.count }
+
+  /// Decode only the direct index bits of a ticket for lane association
+  /// storage. This performs no generation or occupancy proof by itself; the
+  /// caller uses it after accepting a ticket from this serialized engine.
+  internal static func laneTicketIndex(_ ticket: UInt64, capacity: Int) -> Int? {
+    guard ticket & (0x7 << 61) == ticketTag else { return nil }
+    let index = Int(ticket & 0xFFF)
+    return index >= 0 && index < capacity ? index : nil
+  }
+
+  /// Resolve a live or drained generation ticket to its direct slot index
+  /// for the lane's parallel association storage.
+  internal func laneIndex(of ticket: UInt64) -> Int? { index(of: ticket) }
+
   private func index(of ticket: UInt64) -> Int? {
     guard ticket & (0x7 << 61) == Self.ticketTag else { return nil }
     let index = Int(ticket & 0xFFF)

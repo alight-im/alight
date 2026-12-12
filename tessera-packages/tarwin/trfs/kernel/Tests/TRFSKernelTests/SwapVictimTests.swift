@@ -3,6 +3,8 @@ import TRFS
 import TRFSKernel
 import TarwinMM
 import TarwinMMReclaim
+import TarwinMMVirt
+import TarwinMMVirtReclaim
 import XCTest
 
 private func victimTestFrame(_ seed: UInt8) -> [UInt8] {
@@ -27,6 +29,48 @@ private struct VictimRestoreFrame: ByteBuffer {
   mutating func putByte(_ offset: UInt64, value: UInt8) { data[Int(offset)] = value }
 }
 
+private func withVictimVirtDirector<Result>(
+  shareCapacity: Int = 48,
+  handoffCapacity: Int = 4,
+  transactionCapacity: Int = 1,
+  _ body: (borrowing VirtFaultDirector) -> Result
+) -> Result {
+  var shareRecords = [VirtShareRecord](repeating: VirtShareRecord(), count: shareCapacity)
+  var shareState = VirtShareIndexState()
+  var handoffRecords = [VirtHandoffRecord](repeating: VirtHandoffRecord(), count: handoffCapacity)
+  var handoffState = VirtHandoffIndexState()
+  var transactions = [VirtFaultTransactionRecord](
+    repeating: VirtFaultTransactionRecord(), count: transactionCapacity)
+  var transactionState = VirtFaultTransactionIndexState()
+  return shareRecords.withUnsafeMutableBufferPointer { shareBuffer in
+    handoffRecords.withUnsafeMutableBufferPointer { handoffBuffer in
+      transactions.withUnsafeMutableBufferPointer { transactionBuffer in
+        let shares = VirtShareIndex(records: shareBuffer, state: &shareState)
+        let handoffs = VirtHandoffLedger(records: handoffBuffer, state: &handoffState)
+        let director = VirtFaultDirector(
+          transactions: transactionBuffer, transactionState: &transactionState,
+          shares: shares, handoffs: handoffs)
+        return body(director)
+      }
+    }
+  }
+}
+
+private func admitVictimSwapTranslation(
+  _ director: borrowing VirtFaultDirector,
+  identity: VirtBackingIdentity,
+  consumer: VirtConsumer,
+  virtualAddress: UInt64
+) -> Bool {
+  guard let handoff = director.handoffs.openForPublication(identity, kind: .compressed, lease: nil),
+    director.handoffs.publish(handoff, write: false),
+    director.shares.insert(
+      identity, consumer: consumer, virtualAddress: virtualAddress,
+      write: false, execute: false) != nil
+  else { return false }
+  return true
+}
+
 /// Victim-ordered and governed owner-aware write-out over real TRFS reserved
 /// sectors. These tests deliberately use no memory-image swap sink: every
 /// successful conversion has crossed the sector-backed publication edge.
@@ -44,16 +88,26 @@ final class KernelSwapVictimTests: XCTestCase {
     }
   }
 
-  /// Exact victim order is preserved while every owner conversion is atomic:
-  /// the colder segment drains before the warmer one is touched, a clone-shared
+  /// Exact victim order and owner atomicity survive the virtual-memory
+  /// transfer edge: a thirty-three-consumer fan-out blocks the first pass
+  /// after one bounded revocation quantum, writes no TRFS sector and leaves
+  /// admission open through cancellation; the next serialized rung revokes
+  /// the survivor and a newly admitted consumer before publishing. The colder
+  /// segment still drains before the warmer one is touched, a clone-shared
   /// compressed block moves both of its owners to one slot in the same
   /// operation, object memory names the slots rather than any unconsumed
-  /// publication evidence, and a
-  /// swapped frame read back through TRFS authenticates and decompresses to
-  /// its original bytes.
-  func testVictimPassConvertsOwnersInOrderThroughTrfsSectors() throws {
+  /// publication evidence, and a swapped frame read back through TRFS
+  /// authenticates and decompresses to its original bytes.
+  func testVirtVictimWriteOutCancelsFanoutThenConvertsOwnersInOrderThroughTrfsSectors() throws {
     struct Outcome {
-      var report: SwapVictimPassReport
+      var blockedPass: SwapVictimPassReport
+      var report: SwapVictimRungReport
+      var invalidations: Int
+      var invalidationWriteCounts: [Int]
+      var writeCountBefore: Int
+      var firstExtentWrites: Int
+      var admittedAfterCancellation: Bool
+      var handoffClosed: Bool
       var swappedA: Int
       var swappedB: Int
       var cloneSharedSlot: Bool
@@ -64,6 +118,18 @@ final class KernelSwapVictimTests: XCTestCase {
       var restoreOutcome: SwapRestoreOutcome?
       var destroyed: Int
       var extentWrites: Int
+    }
+    struct Execution {
+      var blockedPass: SwapVictimPassReport
+      var report: SwapVictimRungReport
+      var invalidations: Int
+      var invalidationWriteCounts: [Int]
+      var writeCountBefore: Int
+      var firstExtentWrites: Int
+      var admittedAfterCancellation: Bool
+      var handoffClosed: Bool
+      var restored: [UInt8]?
+      var restoreOutcome: SwapRestoreOutcome?
     }
 
     let disk = MemoryDisk(blocks: 256)
@@ -168,11 +234,32 @@ final class KernelSwapVictimTests: XCTestCase {
 
                         var keyBytes = victimTestKey(17)
                         let writesBefore = disk.writes
-                        let reportAndRestore: (SwapVictimPassReport, [UInt8]?, SwapRestoreOutcome?)? =
-                          keyBytes.withUnsafeMutableBufferPointer { keyBuffer in
-                            guard let key = BootSwapKey(key: keyBuffer) else { return nil }
-                            let nonce = UnsafeMutableBufferPointer(start: nonceMemory, count: 24)
-                            let report = executeKernelTrfsSwapVictimPass(
+                        let execution: Execution? = keyBytes.withUnsafeMutableBufferPointer { keyBuffer in
+                          guard let key = BootSwapKey(key: keyBuffer) else { return nil }
+                          let nonce = UnsafeMutableBufferPointer(start: nonceMemory, count: 24)
+                          guard let object = objectsA.first,
+                            let backingBefore = space.backingIdentity(of: object, page: 0)
+                          else { return nil }
+                          let transferIdentity = virtBackingIdentity(
+                            of: backingBefore, object: object, page: 0)
+                          return withVictimVirtDirector { director -> Execution? in
+                            for index in 0..<33 {
+                              guard admitVictimSwapTranslation(
+                                director, identity: transferIdentity,
+                                consumer: .cpu(addressSpace: UInt64(500 + index)),
+                                virtualAddress: UInt64(0x50_000 + index * 0x1000))
+                              else { return nil }
+                            }
+                            var cursor = VirtTranslationRevocationCursor()
+                            var invalidations = 0
+                            var invalidationWriteCounts: [Int] = []
+                            let invalidate: (VirtShareEntry) -> Bool = { _ in
+                              invalidations += 1
+                              invalidationWriteCounts.append(disk.writes)
+                              return true
+                            }
+                            let firstWritesBefore = disk.writes
+                            let blockedPass = executeVirtKernelTrfsSwapVictimPass(
                               space: space, directory: &directory,
                               thresholds: machineColdnessThresholds(), blocks: 3,
                               volume: volume, store: backing.store,
@@ -188,12 +275,48 @@ final class KernelSwapVictimTests: XCTestCase {
                                 return false
                               },
                               ledger: &ledger, key: key,
-                              compressedScratch: scratch, nonceScratch: nonce)
+                              compressedScratch: scratch, nonceScratch: nonce,
+                              director: director, revocationCursor: &cursor,
+                              invalidate: invalidate)
+                            let firstExtentWrites = disk.writes - firstWritesBefore
+                            let admittedAfterCancellation = admitVictimSwapTranslation(
+                              director, identity: transferIdentity,
+                              consumer: .cpu(addressSpace: 999),
+                              virtualAddress: 0x99_000)
 
-                            guard let object = objectsA.first,
-                              let identity = space.backingIdentity(of: object, page: 0),
+                            let report = executeVirtKernelTrfsSwapVictimRung(
+                              space: space, directory: &directory,
+                              thresholds: machineColdnessThresholds(), pages: 3,
+                              volume: volume, store: backing.store,
+                              withPoolSegment: { victim, body in
+                                if victim == indexA {
+                                  body(&poolA)
+                                  return true
+                                }
+                                if victim == indexB {
+                                  body(&poolB)
+                                  return true
+                                }
+                                return false
+                              },
+                              ledger: &ledger, key: key,
+                              compressedScratch: scratch, nonceScratch: nonce,
+                              director: director, revocationCursor: &cursor,
+                              invalidate: invalidate)
+
+                            guard let identity = space.backingIdentity(of: object, page: 0),
                               identity.swapSlot >= 0
-                            else { return (report, nil, nil) }
+                            else {
+                              return Execution(
+                                blockedPass: blockedPass, report: report,
+                                invalidations: invalidations,
+                                invalidationWriteCounts: invalidationWriteCounts,
+                                writeCountBefore: firstWritesBefore,
+                                firstExtentWrites: firstExtentWrites,
+                                admittedAfterCancellation: admittedAfterCancellation,
+                                handoffClosed: director.handoffs.snapshot(of: transferIdentity) == nil,
+                                restored: nil, restoreOutcome: nil)
+                            }
                             var output = [UInt8](repeating: 0, count: 4096)
                             var frame = VictimRestoreFrame(data: output)
                             let restore = restoreKernelTrfsSwapFrame(
@@ -202,9 +325,21 @@ final class KernelSwapVictimTests: XCTestCase {
                               compressedScratch: scratch, logicalOutput: &frame,
                               nonceScratch: nonce)
                             output = frame.data
-                            return (report, output, restore)
+                            return Execution(
+                              blockedPass: blockedPass, report: report,
+                              invalidations: invalidations,
+                              invalidationWriteCounts: invalidationWriteCounts,
+                              writeCountBefore: firstWritesBefore,
+                              firstExtentWrites: firstExtentWrites,
+                              admittedAfterCancellation: admittedAfterCancellation,
+                              handoffClosed: director.handoffs.snapshot(of: transferIdentity) == nil,
+                              restored: output, restoreOutcome: restore)
                           }
-                        guard let (report, restored, restoreOutcome) = reportAndRestore else { return nil }
+                        }
+                        guard let execution else { return nil }
+                        let report = execution.report
+                        let restored = execution.restored
+                        let restoreOutcome = execution.restoreOutcome
 
                         let swappedA = objectsA.filter { space.pageSwapped($0, page: 0) == true }.count
                         let swappedB = objectsB.filter { space.pageSwapped($0, page: 0) == true }.count
@@ -228,7 +363,14 @@ final class KernelSwapVictimTests: XCTestCase {
                           }
                         }
                         return Outcome(
+                          blockedPass: execution.blockedPass,
                           report: report,
+                          invalidations: execution.invalidations,
+                          invalidationWriteCounts: execution.invalidationWriteCounts,
+                          writeCountBefore: execution.writeCountBefore,
+                          firstExtentWrites: execution.firstExtentWrites,
+                          admittedAfterCancellation: execution.admittedAfterCancellation,
+                          handoffClosed: execution.handoffClosed,
                           swappedA: swappedA,
                           swappedB: swappedB,
                           cloneSharedSlot: cloneSharedSlot,
@@ -250,12 +392,28 @@ final class KernelSwapVictimTests: XCTestCase {
     }
 
     let result = try XCTUnwrap(outcome)
+    XCTAssertEqual(result.blockedPass.victimsAttempted, 1)
+    XCTAssertEqual(result.blockedPass.attempted, 1)
+    XCTAssertEqual(result.blockedPass.swapped, 0)
+    XCTAssertEqual(result.blockedPass.failed, 0)
+    XCTAssertEqual(result.blockedPass.blocked, 1)
+    XCTAssertEqual(result.blockedPass.incompleteTransferCancellations, 1)
+    XCTAssertEqual(result.blockedPass.cancellationRefusals, 0)
+    XCTAssertEqual(result.firstExtentWrites, 0)
+    XCTAssertTrue(result.admittedAfterCancellation)
     XCTAssertEqual(result.report.victimsAttempted, 2)
     XCTAssertEqual(result.report.attempted, 3)
     XCTAssertEqual(result.report.swapped, 3)
     XCTAssertEqual(result.report.failed, 0)
+    XCTAssertEqual(result.report.blocked, 0)
+    XCTAssertEqual(result.report.transferFinishRefusals, 0)
     XCTAssertEqual(result.report.victimsDrained, 1)
+    XCTAssertTrue(result.report.complete)
     XCTAssertFalse(result.report.victimRepeated)
+    XCTAssertEqual(result.invalidations, 34)
+    XCTAssertEqual(result.invalidationWriteCounts.count, 34)
+    XCTAssertTrue(result.invalidationWriteCounts.allSatisfy { $0 == result.writeCountBefore })
+    XCTAssertTrue(result.handoffClosed)
     XCTAssertEqual(result.swappedA, 3)
     XCTAssertEqual(result.swappedB, 1)
     XCTAssertTrue(result.cloneSharedSlot)
@@ -273,17 +431,19 @@ final class KernelSwapVictimTests: XCTestCase {
     XCTAssertEqual(result.activeSlots, 0)
   }
 
-  /// Growth is planned before conversion and remains inside the ceiling boot
-  /// already reserved. Once the initial published window is full, the TRFS
-  /// extension proof admits the rest of that fixed extent, the ledger's
-  /// publication window moves with the governor, and only then do victim
-  /// conversions consume the newly published slots.
-  func testGovernedRungGrowsIntoReservedCeilingBeforeVictimConversion() throws {
+  /// Growth is planned before virt-joined conversion and remains inside the
+  /// ceiling boot already reserved. Once the initial published window is
+  /// full, the TRFS extension proof admits the rest of that fixed extent,
+  /// the ledger's publication window moves with the governor, and only then
+  /// do victim conversions whose backing transfers are ready consume the
+  /// newly published slots.
+  func testGovernedVirtRungGrowsIntoReservedCeilingBeforeVictimConversion() throws {
     struct Outcome {
-      var initialSwapped: UInt32
+      var initialSwapped: UInt64
       var preparation: SwapFileWritePreparation
       var freeSlots: UInt64
       var rung: SwapVictimRungReport
+      var invalidations: Int
       var governorSlots: UInt64
       var publishedSlots: Int
       var swappedObjects: Int
@@ -369,12 +529,18 @@ final class KernelSwapVictimTests: XCTestCase {
                       let nonce = UnsafeMutableBufferPointer(start: nonceMemory, count: 24)
                       let thresholds = machineColdnessThresholds()
                       let writesBefore = disk.writes
-                      let initial = executeKernelTrfsObjectSwapBatch(
-                        space: space, pool: &pool, volume: volume, store: backing.store,
-                        coldThreshold: thresholds.coldest, blocks: 4,
+                      let initial = executeKernelTrfsSwapVictimRung(
+                        space: space, directory: &directory,
+                        thresholds: thresholds, pages: 4,
+                        volume: volume, store: backing.store,
+                        withPoolSegment: { victim, body in
+                          guard victim == poolIndex else { return false }
+                          body(&pool)
+                          return true
+                        },
                         ledger: &ledger, key: key,
                         compressedScratch: scratch, nonceScratch: nonce)
-                      guard initial.batch.swapped == 4, ledger.activeSlotCount() == 4 else {
+                      guard initial.swapped == 4, ledger.activeSlotCount() == 4 else {
                         return nil
                       }
                       directory.noteStored(
@@ -384,17 +550,23 @@ final class KernelSwapVictimTests: XCTestCase {
 
                       guard var governor = SwapFileGovernor(device: .laptop, geometry: geometry)
                       else { return nil }
-                      let governed = executeGovernedKernelTrfsSwapVictimRung(
-                        governor: &governor, space: space, directory: &directory,
-                        thresholds: thresholds, pages: 2,
-                        volume: volume, store: backing.store,
-                        withPoolSegment: { victim, body in
-                          guard victim == poolIndex else { return false }
-                          body(&pool)
-                          return true
-                        },
-                        ledger: &ledger, key: key,
-                        compressedScratch: scratch, nonceScratch: nonce)
+                      var invalidations = 0
+                      let governed = withVictimVirtDirector { director in
+                        var cursor = VirtTranslationRevocationCursor()
+                        return executeGovernedVirtKernelTrfsSwapVictimRung(
+                          governor: &governor, space: space, directory: &directory,
+                          thresholds: thresholds, pages: 2,
+                          volume: volume, store: backing.store,
+                          withPoolSegment: { victim, body in
+                            guard victim == poolIndex else { return false }
+                            body(&pool)
+                            return true
+                          },
+                          ledger: &ledger, key: key,
+                          compressedScratch: scratch, nonceScratch: nonce,
+                          director: director, revocationCursor: &cursor,
+                          invalidate: { _ in invalidations += 1; return true })
+                      }
 
                       let swappedObjects = objectHandles.filter {
                         space.pageSwapped($0, page: 0) == true
@@ -406,10 +578,11 @@ final class KernelSwapVictimTests: XCTestCase {
                         }
                       }
                       return Outcome(
-                        initialSwapped: initial.batch.swapped,
+                        initialSwapped: initial.swapped,
                         preparation: governed.preparation,
                         freeSlots: governed.freeSlots,
                         rung: governed.rung,
+                        invalidations: invalidations,
                         governorSlots: governor.geometry.slots,
                         publishedSlots: ledger.publishedSlotCount(),
                         swappedObjects: swappedObjects,
@@ -439,6 +612,8 @@ final class KernelSwapVictimTests: XCTestCase {
     XCTAssertEqual(result.rung.swapped, 2)
     XCTAssertTrue(result.rung.complete)
     XCTAssertEqual(result.rung.failed, 0)
+    XCTAssertEqual(result.rung.transferFinishRefusals, 0)
+    XCTAssertEqual(result.invalidations, 0)
     XCTAssertEqual(result.governorSlots, 8)
     XCTAssertEqual(result.publishedSlots, 8)
     XCTAssertEqual(result.swappedObjects, 6)

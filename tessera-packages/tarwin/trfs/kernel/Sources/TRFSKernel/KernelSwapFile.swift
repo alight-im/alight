@@ -2,6 +2,8 @@ import KCore
 import TRFS
 import TarwinMM
 import TarwinMMReclaim
+import TarwinMMVirt
+import TarwinMMVirtReclaim
 
 // Kernel swap-file composition over TRFS (Tarwin section 13.7 and decisions
 // RC-008 to RC-010). TarwinMMReclaim owns slot policy and the compressed
@@ -712,6 +714,206 @@ public func executeGovernedKernelTrfsSwapVictimRung<M: TrfsMedia>(
   return GovernedSwapVictimRungReport(
     preparation: plan.preparation, freeSlots: plan.freeSlots,
     geometryBlocked: false, rung: rung)
+}
+
+/// Execute a bounded owner-aware compressed-to-swap batch through TRFS with
+/// the virtual-memory backing-transfer machine joined. This is the production
+/// form of `executeKernelTrfsObjectSwapBatch` whenever compressed backing can
+/// have translation consumers: the director must prove the compressed block's
+/// `.swapOut` transfer ready before the publisher runs, large sharing fan-out
+/// blocks the quantum after one bounded revocation batch rather than being
+/// swept inside the memory-owner lock, an incomplete transfer is cancelled
+/// before the quantum returns, and the exact pre-mutation backing snapshot is
+/// completed or cancelled after adoption. TRFS still supplies only the durable
+/// slot edge; victim selection, owner validation, clone-shared adoption and
+/// transfer ownership remain in tarwin-mm.
+// Invariant: as `executeKernelTrfsObjectSwapBatch`; director, cursor and the
+// invalidation port are the caller's serialized virtual-memory coordination
+// state for the same operation.
+public func executeVirtKernelTrfsObjectSwapBatch<M: TrfsMedia>(
+  space: borrowing MemoryObjectSpace,
+  pool: inout CompressedSegment,
+  volume: borrowing TrfsVolume<M>,
+  store: TrfsSwapStore,
+  coldThreshold: UInt8,
+  blocks: UInt32,
+  ledger: inout SwapLedger,
+  key: borrowing BootSwapKey,
+  compressedScratch: UnsafeMutableBufferPointer<UInt8>,
+  nonceScratch: UnsafeMutableBufferPointer<UInt8>,
+  director: borrowing VirtFaultDirector,
+  revocationCursor: inout VirtTranslationRevocationCursor,
+  invalidate: (VirtShareEntry) -> Bool
+) -> VirtSwapBatchReport {
+  unsafe withKernelTrfsSwapSlotPublisher(volume: volume, store: store) { publisher in
+    unsafe executeVirtSwapBatchWithPublisher(
+      space: space, pool: &pool, coldThreshold: coldThreshold, blocks: blocks,
+      ledger: &ledger, key: key,
+      compressedScratch: compressedScratch, nonceScratch: nonceScratch,
+      publisher: publisher,
+      director: director, revocationCursor: &revocationCursor,
+      invalidate: invalidate)
+  }
+}
+
+/// Exact post-batch evidence for one virt-joined directory victim. Nil is
+/// the victim pass's missing-victim case exactly as in the unjoined adapter;
+/// transfer blockage is evidence inside the batch, never a missing segment.
+private func kernelTrfsVirtSwapVictimEvidence<M: TrfsMedia>(
+  victim: Int,
+  coldThreshold: UInt8,
+  budget: UInt32,
+  space: borrowing MemoryObjectSpace,
+  volume: borrowing TrfsVolume<M>,
+  store: TrfsSwapStore,
+  withPoolSegment: PoolSegmentAccess,
+  ledger: inout SwapLedger,
+  key: borrowing BootSwapKey,
+  compressedScratch: UnsafeMutableBufferPointer<UInt8>,
+  nonceScratch: UnsafeMutableBufferPointer<UInt8>,
+  director: borrowing VirtFaultDirector,
+  revocationCursor: inout VirtTranslationRevocationCursor,
+  invalidate: (VirtShareEntry) -> Bool
+) -> SwapVictimBatchEvidence? {
+  var evidence: SwapVictimBatchEvidence?
+  // The invalidation port is non-escaping in fact: victim-segment access and
+  // every conversion run inside this one serialized call. The wrapper is the
+  // type system's re-entrancy boundary for passing that port through the
+  // segment-access closure; nothing stores either closure.
+  let present = withoutActuallyEscaping(invalidate) { invalidate in
+    withPoolSegment(victim) { segment in
+      let outcome = unsafe executeVirtKernelTrfsObjectSwapBatch(
+        space: space, pool: &segment, volume: volume, store: store,
+        coldThreshold: coldThreshold, blocks: budget,
+        ledger: &ledger, key: key,
+        compressedScratch: compressedScratch, nonceScratch: nonceScratch,
+        director: director, revocationCursor: &revocationCursor,
+        invalidate: invalidate)
+      evidence = SwapVictimBatchEvidence(
+        report: outcome.base, liveBytes: UInt32(segment.usedBytes),
+        pageCount: compressedSegmentPageCount(segment),
+        coldestAge: compressedSegmentColdestAge(segment),
+        blocked: outcome.blocked,
+        transferFinishRefusals: outcome.transferFinishRefusals,
+        incompleteTransferCancellations: outcome.incompleteTransferCancellations,
+        cancellationRefusals: outcome.cancellationRefusals)
+    }
+  }
+  guard present else { return nil }
+  return evidence
+}
+
+/// Execute one bounded victim-ordered swap pass whose conversions publish
+/// through TRFS after virtual-memory revocation. Victim choice, budget
+/// division, repeated-victim detection and accounting republication remain
+/// tarwin-mm's `executeSwapVictimPass`; the backing-transfer machine decides
+/// whether a selected compressed block may mutate in this quantum, and TRFS
+/// commits each accepted frame to reserved sectors before adoption.
+// Invariant: as `executeVirtKernelTrfsObjectSwapBatch`; all memory-owner,
+// virt-director, pool-segment, volume-media and pinned-scratch state is
+// serialized for the pass.
+public func executeVirtKernelTrfsSwapVictimPass<M: TrfsMedia>(
+  space: borrowing MemoryObjectSpace,
+  directory: inout CompressedPoolDirectory,
+  thresholds: ColdnessThresholds,
+  blocks: UInt32,
+  volume: borrowing TrfsVolume<M>,
+  store: TrfsSwapStore,
+  withPoolSegment: PoolSegmentAccess,
+  ledger: inout SwapLedger,
+  key: borrowing BootSwapKey,
+  compressedScratch: UnsafeMutableBufferPointer<UInt8>,
+  nonceScratch: UnsafeMutableBufferPointer<UInt8>,
+  director: borrowing VirtFaultDirector,
+  revocationCursor: inout VirtTranslationRevocationCursor,
+  invalidate: (VirtShareEntry) -> Bool
+) -> SwapVictimPassReport {
+  executeSwapVictimPass(
+    directory: &directory, thresholds: thresholds, blocks: blocks
+  ) { victim, cold, budget in
+    unsafe kernelTrfsVirtSwapVictimEvidence(
+      victim: victim, coldThreshold: cold, budget: budget,
+      space: space, volume: volume, store: store,
+      withPoolSegment: withPoolSegment, ledger: &ledger, key: key,
+      compressedScratch: compressedScratch, nonceScratch: nonceScratch,
+      director: director, revocationCursor: &revocationCursor,
+      invalidate: invalidate)
+  }
+}
+
+/// Execute the virt-joined swap rung over TRFS backing. This adapter is the
+/// generic victim rung with TRFS's one-frame-at-a-time durable publisher
+/// installed: every conversion first proves its compressed backing's
+/// translations revoked in the director's bounded quanta, every incomplete
+/// fan-out transfer is cancelled before the quantum ends, and clone-shared
+/// owner adoption still completes inside the conversion whose ciphertext is
+/// already on the reserved extent.
+// Invariant: as `executeVirtKernelTrfsSwapVictimPass`.
+public func executeVirtKernelTrfsSwapVictimRung<M: TrfsMedia>(
+  space: borrowing MemoryObjectSpace,
+  directory: inout CompressedPoolDirectory,
+  thresholds: ColdnessThresholds,
+  pages: UInt64,
+  volume: borrowing TrfsVolume<M>,
+  store: TrfsSwapStore,
+  withPoolSegment: PoolSegmentAccess,
+  ledger: inout SwapLedger,
+  key: borrowing BootSwapKey,
+  compressedScratch: UnsafeMutableBufferPointer<UInt8>,
+  nonceScratch: UnsafeMutableBufferPointer<UInt8>,
+  director: borrowing VirtFaultDirector,
+  revocationCursor: inout VirtTranslationRevocationCursor,
+  invalidate: (VirtShareEntry) -> Bool
+) -> SwapVictimRungReport {
+  unsafe withKernelTrfsSwapSlotPublisher(volume: volume, store: store) { publisher in
+    unsafe executeVirtSwapVictimRungWithPublisher(
+      space: space, directory: &directory, thresholds: thresholds, pages: pages,
+      ledger: &ledger, key: key,
+      compressedScratch: compressedScratch, nonceScratch: nonceScratch,
+      publisher: publisher, withPoolSegment: withPoolSegment,
+      director: director, revocationCursor: &revocationCursor,
+      invalidate: invalidate)
+  }
+}
+
+/// Execute governed victim-ordered virt write-out over TRFS. The governor's
+/// preparation runs before victim conversion and TRFS's already reserved
+/// ceiling is its exact growth backing; inside the file-limited assignment
+/// every conversion follows the virtual-memory transfer rules above. Growth
+/// policy, victim ordering, revocation and owner migration therefore meet in
+/// one serialized operation without making TRFS aware of translation consumers
+/// or making the memory owner aware of sector staging.
+// Invariant: as `executeVirtKernelTrfsSwapVictimPass`; governor, ledger,
+// directory, segment storage and director state are the caller's serialized
+// memory-owner state for the whole operation.
+public func executeGovernedVirtKernelTrfsSwapVictimRung<M: TrfsMedia>(
+  governor: inout SwapFileGovernor,
+  space: borrowing MemoryObjectSpace,
+  directory: inout CompressedPoolDirectory,
+  thresholds: ColdnessThresholds,
+  pages: UInt64,
+  volume: borrowing TrfsVolume<M>,
+  store: TrfsSwapStore,
+  withPoolSegment: PoolSegmentAccess,
+  ledger: inout SwapLedger,
+  key: borrowing BootSwapKey,
+  compressedScratch: UnsafeMutableBufferPointer<UInt8>,
+  nonceScratch: UnsafeMutableBufferPointer<UInt8>,
+  director: borrowing VirtFaultDirector,
+  revocationCursor: inout VirtTranslationRevocationCursor,
+  invalidate: (VirtShareEntry) -> Bool
+) -> GovernedSwapVictimRungReport {
+  let extendFile = kernelTrfsSwapFileExtension(store: store, geometry: governor.geometry)
+  return unsafe withKernelTrfsSwapSlotPublisher(volume: volume, store: store) { publisher in
+    unsafe executeGovernedVirtSwapVictimRungWithPublisher(
+      governor: &governor, space: space, directory: &directory,
+      thresholds: thresholds, pages: pages,
+      ledger: &ledger, key: key,
+      compressedScratch: compressedScratch, nonceScratch: nonceScratch,
+      publisher: publisher, withPoolSegment: withPoolSegment,
+      director: director, revocationCursor: &revocationCursor,
+      invalidate: invalidate, extendFile: extendFile)
+  }
 }
 
 /// Load one slot's exact ciphertext prefix from its reserved TRFS sectors.

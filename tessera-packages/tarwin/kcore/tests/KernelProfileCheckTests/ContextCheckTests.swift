@@ -1307,6 +1307,258 @@ private func recursionDiagnostics(in sil: String, module: String) -> [String] {
   #expect(diagnostics(of: indirectSaveApplication).isEmpty)
 }
 
+/// A terminator whose discriminant is compile-time exact has only the edges
+/// that value can take: the control-flow proof must not charge the bracket
+/// for what an infeasible edge would do, and must stop charging it the
+/// moment the same shape loses the exact evidence.
+@Test func floatingPointBracketFollowsExactTerminatorEdges() {
+  func program(body: String) -> String {
+    """
+    sil_stage raw
+
+    // save(), loc "ex.swift":1:6, scope 1
+    sil [_semantics "tarwin.floatingpoint.save"] [ossa] @$s1F4saveyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = tuple (), loc "ex.swift":1:20, scope 1
+      return %0, loc "ex.swift":1:20, scope 1
+    } // end sil function '$s1F4saveyyF'
+
+    // restore(), loc "ex.swift":1:6, scope 1
+    sil [_semantics "tarwin.floatingpoint.restore"] [ossa] @$s1F7restoreyyF : $@convention(thin) () -> () {
+    bb0:
+      %0 = tuple (), loc "ex.swift":1:20, scope 1
+      return %0, loc "ex.swift":1:20, scope 1
+    } // end sil function '$s1F7restoreyyF'
+
+    // bracketed(), loc "ex.swift":2:6, scope 2
+    sil [_semantics "tarwin.floatingpoint"] [ossa] @$s1F9bracketedyyF : $@convention(thin) () -> () {
+    \(body)
+    } // end sil function '$s1F9bracketedyyF'
+    """
+  }
+
+  func diagnostics(of sil: String) -> [String] {
+    var program = SILProgram()
+    program.add(sil: sil)
+    return KernelContextChecker(program: program, modules: ["F"])
+      .floatingPointDiagnostics().map(\.rendered)
+  }
+
+  func indented(_ text: String) -> String {
+    var result = ""
+    for character in text {
+      result.append(character)
+      if character == "\n" { result += "  " }
+    }
+    return result
+  }
+
+  let save = """
+    %10 = function_ref @$s1F4saveyyF : $@convention(thin) () -> (), loc "ex.swift":3:3, scope 2
+    %11 = apply %10() : $@convention(thin) () -> (), loc "ex.swift":3:3, scope 2
+    """
+  let use = """
+    %20 = float_literal $Builtin.FPIEEE64, 0x3FE0000000000000, loc "ex.swift":4:9, scope 2
+    """
+  let restore = """
+    %30 = function_ref @$s1F7restoreyyF : $@convention(thin) () -> (), loc "ex.swift":5:3, scope 2
+    %31 = apply %30() : $@convention(thin) () -> (), loc "ex.swift":5:3, scope 2
+    """
+  let epilogue = """
+    bb3:
+      %90 = tuple (), loc "ex.swift":8:1, scope 2
+      return %90, loc "ex.swift":8:1, scope 2
+    """
+
+  // The comparison of two equal literals is exact, so only the true edge of
+  // the conditional branch exists: the unbracketed use spelling on the
+  // false edge is not a control-flow path of this function at all.
+  let exactComparison = program(body: """
+    bb0:
+      %1 = integer_literal $Builtin.Int64, 4, loc "ex.swift":2:9, scope 2
+      %2 = integer_literal $Builtin.Int64, 4, loc "ex.swift":2:12, scope 2
+      %3 = builtin "cmp_eq_Int64"(%1 : $Builtin.Int64, %2 : $Builtin.Int64) : $Builtin.Int1, loc "ex.swift":2:5, scope 2
+      cond_br %3, bb1, bb2, loc "ex.swift":2:5, scope 2
+    bb1:
+      \(indented(save))
+      \(indented(use))
+      \(indented(restore))
+      br bb3, loc "ex.swift":6:3, scope 2
+    bb2:
+      \(indented(use))
+      br bb3, loc "ex.swift":7:3, scope 2
+    \(epilogue)
+    """)
+  #expect(diagnostics(of: exactComparison).isEmpty)
+
+  // The same shape with the comparison operands inverted is an exact false:
+  // only the unbracketed edge remains, and the use on it is before any save.
+  let exactInvertedComparison = program(body: """
+    bb0:
+      %1 = integer_literal $Builtin.Int64, 4, loc "ex.swift":2:9, scope 2
+      %2 = integer_literal $Builtin.Int64, 5, loc "ex.swift":2:12, scope 2
+      %3 = builtin "cmp_eq_Int64"(%1 : $Builtin.Int64, %2 : $Builtin.Int64) : $Builtin.Int1, loc "ex.swift":2:5, scope 2
+      cond_br %3, bb1, bb2, loc "ex.swift":2:5, scope 2
+    bb1:
+      \(indented(save))
+      \(indented(use))
+      \(indented(restore))
+      br bb3, loc "ex.swift":6:3, scope 2
+    bb2:
+      \(indented(use))
+      br bb3, loc "ex.swift":7:3, scope 2
+    \(epilogue)
+    """)
+  #expect(
+    diagnostics(of: exactInvertedComparison) == [
+      "ex.swift:2:6: error: 'bracketed()' uses floating-point or vector state before the bracketing lazy save"
+    ])
+
+  // One literal fewer of exactness: the condition is opaque, both edges are
+  // control flow again and the unbracketed edge is a violation.
+  let opaqueCondition = program(body: """
+    bb0:
+      %1 = integer_literal $Builtin.Int64, 4, loc "ex.swift":2:9, scope 2
+      cond_br %1, bb1, bb2, loc "ex.swift":2:5, scope 2
+    bb1:
+      \(indented(save))
+      \(indented(use))
+      \(indented(restore))
+      br bb3, loc "ex.swift":6:3, scope 2
+    bb2:
+      \(indented(use))
+      br bb3, loc "ex.swift":7:3, scope 2
+    \(epilogue)
+    """)
+  #expect(
+    diagnostics(of: opaqueCondition) == [
+      "ex.swift:2:6: error: 'bracketed()' uses floating-point or vector state before the bracketing lazy save"
+    ])
+
+  // An exact integer scrutinee selects exactly one `switch_value` edge. The
+  // case the value cannot spell carries an unbracketed use that never
+  // executes, and the default edge is equally unreachable.
+  let exactSwitchValue = program(body: """
+    bb0:
+      %1 = integer_literal $Builtin.Int64, 2, loc "ex.swift":2:9, scope 2
+      switch_value %1 : $Builtin.Int64, case 1: bb1, case 2: bb2, default bb4, loc "ex.swift":2:5, scope 2
+    bb1:
+      \(indented(use))
+      br bb3, loc "ex.swift":6:3, scope 2
+    bb2:
+      \(indented(save))
+      \(indented(use))
+      \(indented(restore))
+      br bb3, loc "ex.swift":6:3, scope 2
+    bb4:
+      \(indented(use))
+      br bb3, loc "ex.swift":7:3, scope 2
+    \(epilogue)
+    """)
+  #expect(diagnostics(of: exactSwitchValue).isEmpty)
+
+  // The same switch over a value nothing proves exact keeps every edge, and
+  // the unbracketed alternatives are violations.
+  let opaqueSwitchValue = program(body: """
+    bb0:
+      switch_value %1 : $Builtin.Int64, case 1: bb1, case 2: bb2, default bb4, loc "ex.swift":2:5, scope 2
+    bb1:
+      \(indented(use))
+      br bb3, loc "ex.swift":6:3, scope 2
+    bb2:
+      \(indented(save))
+      \(indented(use))
+      \(indented(restore))
+      br bb3, loc "ex.swift":6:3, scope 2
+    bb4:
+      \(indented(use))
+      br bb3, loc "ex.swift":7:3, scope 2
+    \(epilogue)
+    """)
+  #expect(
+    diagnostics(of: opaqueSwitchValue) == [
+      "ex.swift:2:6: error: 'bracketed()' uses floating-point or vector state before the bracketing lazy save"
+    ])
+
+  // An exact enum construction selects exactly the matching `switch_enum`
+  // case edge; the case the tag contradicts is not control flow.
+  let exactEnumCase = program(body: """
+    bb0:
+      %1 = enum $Choice, #Choice.first!enumelt, loc "ex.swift":2:9, scope 2
+      switch_enum %1 : $Choice, case #Choice.first!enumelt: bb1, case #Choice.second!enumelt: bb2, loc "ex.swift":2:5, scope 2
+    bb1:
+      \(indented(save))
+      \(indented(use))
+      \(indented(restore))
+      br bb3, loc "ex.swift":6:3, scope 2
+    bb2:
+      \(indented(use))
+      br bb3, loc "ex.swift":7:3, scope 2
+    \(epilogue)
+    """)
+  #expect(diagnostics(of: exactEnumCase).isEmpty)
+
+  // A whole-enum store seeds the exact tag in local memory, so the address
+  // form of the selection has the same single edge.
+  let exactEnumCaseThroughMemory = program(body: """
+    bb0:
+      %1 = alloc_stack $Choice, loc "ex.swift":2:9, scope 2
+      %2 = enum $Choice, #Choice.first!enumelt, loc "ex.swift":2:10, scope 2
+      store %2 to %1 : $*Choice, loc "ex.swift":2:11, scope 2
+      switch_enum_addr %1 : $*Choice, case #Choice.first!enumelt: bb1, case #Choice.second!enumelt: bb2, loc "ex.swift":2:5, scope 2
+    bb1:
+      \(indented(save))
+      \(indented(use))
+      \(indented(restore))
+      br bb3, loc "ex.swift":6:3, scope 2
+    bb2:
+      \(indented(use))
+      br bb3, loc "ex.swift":7:3, scope 2
+    \(epilogue)
+    """)
+  #expect(diagnostics(of: exactEnumCaseThroughMemory).isEmpty)
+
+  // An exact case matched by no spelled alternative branches only to the
+  // default edge.
+  let exactCaseFallsToDefault = program(body: """
+    bb0:
+      %1 = enum $Choice, #Choice.other!enumelt, loc "ex.swift":2:9, scope 2
+      switch_enum %1 : $Choice, case #Choice.first!enumelt: bb1, default bb2, loc "ex.swift":2:5, scope 2
+    bb1:
+      \(indented(use))
+      br bb3, loc "ex.swift":6:3, scope 2
+    bb2:
+      \(indented(save))
+      \(indented(use))
+      \(indented(restore))
+      br bb3, loc "ex.swift":7:3, scope 2
+    \(epilogue)
+    """)
+  #expect(diagnostics(of: exactCaseFallsToDefault).isEmpty)
+
+  // Exact integers survive a local-memory round trip: the value loaded back
+  // is the literal the store wrote, so the switch still has only the edge
+  // that integer selects.
+  let exactIntegerThroughMemory = program(body: """
+    bb0:
+      %1 = alloc_stack $Builtin.Int64, loc "ex.swift":2:9, scope 2
+      %2 = integer_literal $Builtin.Int64, 7, loc "ex.swift":2:10, scope 2
+      store %2 to %1 : $*Builtin.Int64, loc "ex.swift":2:11, scope 2
+      %3 = load %1 : $*Builtin.Int64, loc "ex.swift":2:12, scope 2
+      switch_value %3 : $Builtin.Int64, case 7: bb1, default bb2, loc "ex.swift":2:5, scope 2
+    bb1:
+      \(indented(save))
+      \(indented(use))
+      \(indented(restore))
+      br bb3, loc "ex.swift":6:3, scope 2
+    bb2:
+      \(indented(use))
+      br bb3, loc "ex.swift":7:3, scope 2
+    \(epilogue)
+    """)
+  #expect(diagnostics(of: exactIntegerThroughMemory).isEmpty)
+}
+
 /// A closure written inside a marked function may mention vector state, but
 /// executing it is use at that control-flow edge: it may no more run before
 /// the lazy save or after the restore than an inlined vector instruction may.
@@ -4133,6 +4385,64 @@ private func closureMemoryModule(
   #expect(
     check(sil) == [
       "pp.swift:8:3: error: TARWIN-K0001: 'second()' runs in @AnyContext but calls 'sleeps()', which is @Sleepable"
+    ])
+}
+
+/// A dynamic pack index over a compile-time exact operand is the one static
+/// component that operand names. The projection chain stays positional
+/// through it exactly as through a spelled scalar index, while a different
+/// exact operand on the read side correctly fails to rejoin the provenance.
+@Test func exactDynamicPackIndexPreservesStoredClosureProvenance() {
+  let closureType = "@noescape @callee_guaranteed () -> ()"
+  let packType = "Pack{\(closureType), \(closureType)}"
+  let sil = closureMemoryModule(file: "pd.swift", callerBody: """
+    %0 = alloc_pack $\(packType), loc "pd.swift":12:7, scope 4
+    %20 = integer_literal $Builtin.Word, 1, loc "pd.swift":12:8, scope 4
+    %1 = dynamic_pack_index %20 of $\(packType), loc "pd.swift":12:9, scope 4
+    %2 = function_ref @$s1M6secondyyF : $@convention(thin) () -> (), loc "pd.swift":12:24, scope 4
+    %3 = thin_to_thick_function %2 to $@noescape @callee_guaranteed () -> (), loc "pd.swift":12:24, scope 4
+    %8 = alloc_stack $@noescape @callee_guaranteed () -> (), loc "pd.swift":12:8, scope 4
+    store %3 to %8 : $*@noescape @callee_guaranteed () -> (), loc "pd.swift":12:8, scope 4
+    pack_element_set %8 : $*@noescape @callee_guaranteed () -> () into %1 of %0 : $*\(packType), loc "pd.swift":12:7, scope 4
+    %21 = integer_literal $Builtin.Word, 1, loc "pd.swift":13:8, scope 4
+    %9 = dynamic_pack_index %21 of $\(packType), loc "pd.swift":13:9, scope 4
+    %4 = pack_element_get %9 of %0 : $*\(packType) as $*@noescape @callee_guaranteed () -> (), loc "pd.swift":13:14, scope 4
+    %5 = load %4 : $*@noescape @callee_guaranteed () -> (), loc "pd.swift":13:14, scope 4
+    %6 = function_ref @$s1M3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "pd.swift":13:3, scope 4
+    %7 = apply %6(%5) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "pd.swift":13:3, scope 4
+    dealloc_stack %8 : $*@noescape @callee_guaranteed () -> (), loc "pd.swift":15:1, scope 4
+    dealloc_pack %0 : $*\(packType), loc "pd.swift":15:1, scope 4
+  """)
+  #expect(
+    check(sil) == [
+      "pd.swift:8:3: error: TARWIN-K0001: 'second()' runs in @AnyContext but calls 'sleeps()', which is @Sleepable"
+    ])
+
+  // The same shape with the read selecting a different exact component is
+  // not a coincidence of positions: component 0 was never written, so the
+  // closure context cannot be proven at the application.
+  let mismatched = closureMemoryModule(file: "pd.swift", callerBody: """
+    %0 = alloc_pack $\(packType), loc "pd.swift":12:7, scope 4
+    %20 = integer_literal $Builtin.Word, 1, loc "pd.swift":12:8, scope 4
+    %1 = dynamic_pack_index %20 of $\(packType), loc "pd.swift":12:9, scope 4
+    %2 = function_ref @$s1M6secondyyF : $@convention(thin) () -> (), loc "pd.swift":12:24, scope 4
+    %3 = thin_to_thick_function %2 to $@noescape @callee_guaranteed () -> (), loc "pd.swift":12:24, scope 4
+    %8 = alloc_stack $@noescape @callee_guaranteed () -> (), loc "pd.swift":12:8, scope 4
+    store %3 to %8 : $*@noescape @callee_guaranteed () -> (), loc "pd.swift":12:8, scope 4
+    pack_element_set %8 : $*@noescape @callee_guaranteed () -> () into %1 of %0 : $*\(packType), loc "pd.swift":12:7, scope 4
+    %21 = integer_literal $Builtin.Word, 0, loc "pd.swift":13:8, scope 4
+    %9 = dynamic_pack_index %21 of $\(packType), loc "pd.swift":13:9, scope 4
+    %4 = pack_element_get %9 of %0 : $*\(packType) as $*@noescape @callee_guaranteed () -> (), loc "pd.swift":13:14, scope 4
+    %5 = load %4 : $*@noescape @callee_guaranteed () -> (), loc "pd.swift":13:14, scope 4
+    %6 = function_ref @$s1M3runyyyyXEF : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "pd.swift":13:3, scope 4
+    %7 = apply %6(%5) : $@convention(thin) (@guaranteed @noescape @callee_guaranteed () -> ()) -> (), loc "pd.swift":13:3, scope 4
+    dealloc_stack %8 : $*@noescape @callee_guaranteed () -> (), loc "pd.swift":15:1, scope 4
+    dealloc_pack %0 : $*\(packType), loc "pd.swift":15:1, scope 4
+  """)
+  #expect(
+    check(mismatched) == [
+      "pd.swift:8:3: error: TARWIN-K0001: 'second()' runs in @AnyContext but calls 'sleeps()', which is @Sleepable",
+      "pd.swift:13:3: error: TARWIN-K0001: 'caller()' passes a non-escaping function value whose context is not declared to @AnyContext 'run(_:)'",
     ])
 }
 
