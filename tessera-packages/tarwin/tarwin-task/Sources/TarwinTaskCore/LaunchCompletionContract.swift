@@ -55,6 +55,21 @@ public struct LaunchCompletionContract: Equatable, Sendable {
     return .valid(LaunchCompletionContract(launch: launch, answer: answer))
   }
 
+  /// Assess an exact dispatcher argument-word buffer in public call order.
+  /// Wrong width is malformed input before any word can become launch,
+  /// request or handle evidence; exact-width input is projected through the
+  /// same atomic scalar assessment as the five-argument spelling.
+  public static func assess(
+    words: UnsafeBufferPointer<UInt64>
+  ) -> LaunchCompletionAssessment {
+    guard words.count == argumentCount else {
+      return .refused(.wrongArgumentCount(actual: words.count))
+    }
+    return unsafe assess(
+      launch: words[0], id: words[1], status: words[2],
+      process: words[3], channel: words[4])
+  }
+
   /// Whether the scalar authority invariants hold. `assess` never produces an
   /// invalid value; rechecking here keeps canonical encoding total even when
   /// module-internal composition constructed the contract without decoding.
@@ -125,6 +140,7 @@ public enum LaunchCompletionAnswer: Equatable, Sendable {
 }
 
 public enum LaunchCompletionIssue: Equatable, Sendable {
+  case wrongArgumentCount(actual: Int)
   case zeroLaunchHandle
   case statusOutOfRange(UInt64)
   case successWithZeroRequestID

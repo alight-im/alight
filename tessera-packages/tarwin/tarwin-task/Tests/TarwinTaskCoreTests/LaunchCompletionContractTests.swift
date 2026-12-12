@@ -122,6 +122,27 @@ import Testing
   #expect(!LaunchCompletionAnswer.success(id: 1, process: 2, channel: 3).isBulkFailure)
 }
 
+@Test func launchCompletionWordAssessmentRequiresExactWidthAndUsesPublicOrder() {
+  let words: [UInt64] = [0x11, 0x22, 0, 0x33, 0x44]
+  let result = words.withUnsafeBufferPointer {
+    LaunchCompletionContract.assess(words: $0)
+  }
+  #expect(
+    result == .valid(
+      LaunchCompletionContract(
+        launch: 0x11,
+        answer: .success(id: 0x22, process: 0x33, channel: 0x44))))
+
+  for count in [0, 1, 4, 6] {
+    var shaped = Array(words.prefix(min(count, words.count)))
+    if count > words.count { shaped.append(0x55) }
+    let refusal = shaped.withUnsafeBufferPointer {
+      LaunchCompletionContract.assess(words: $0)
+    }
+    #expect(refusal == .refused(.wrongArgumentCount(actual: count)))
+  }
+}
+
 @Test func launchCompletionWritingRevalidatesModuleConstructedContracts() {
   let invalid = LaunchCompletionContract(
     launch: 0x11,

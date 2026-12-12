@@ -27,7 +27,7 @@ private func allocateAtomicSummaryBitsetWords(
     byteCount: summaryCount * MemoryLayout<UInt64>.size,
     alignment: MemoryLayout<UInt64>.alignment)
   guard let summaryWords = KernelAtomicSummaryBitset.initializeSummaryWords(
-    summaryStorage, leafWordCount: leafCount)
+    summaryStorage, bitCount: bitCount)
   else {
     KernelAtomicSummaryBitset.deinitializeWords(leafWords)
     leafStorage.deallocate()
@@ -61,7 +61,7 @@ private func deallocateAtomicSummaryBitsetWords(
   let tooSmall = UnsafeMutableRawBufferPointer.allocate(byteCount: 8, alignment: 8)
   #expect(KernelAtomicSummaryBitset.initializeWords(tooSmall, bitCount: bitCount) == nil)
   #expect(
-    KernelAtomicSummaryBitset.initializeSummaryWords(tooSmall, leafWordCount: leafCount) == nil)
+    KernelAtomicSummaryBitset.initializeSummaryWords(tooSmall, bitCount: bitCount) == nil)
   tooSmall.deallocate()
 
   guard let allocation = allocateAtomicSummaryBitsetWords(bitCount: bitCount) else {
@@ -196,6 +196,12 @@ private func deallocateAtomicSummaryBitsetWords(
   #expect(validAfterRebuild)
   #expect(bits.firstSetSeqCst() == 3)
   #expect(bits.firstClearSeqCst() == 0)
+  #expect(bits.countSetSeqCst() == 2)
+  #expect(bits.countClearSeqCst() == bitCount - 2)
+  #expect(bits.rankSetSeqCst(before: 4) == 1)
+  #expect(bits.rankSetSeqCst(before: bitCount - 1) == 1)
+  #expect(bits.selectSetSeqCst(0) == 3)
+  #expect(bits.selectSetSeqCst(1) == bitCount - 1)
 }
 
 @Test func atomicSummaryBitsetSequentialChurnMatchesAReferenceBitmap() {
@@ -649,6 +655,276 @@ private func deallocateAtomicSummaryBitsetWords(
   // capacity; if a transition is lost the bitmap never reaches exhaustion.
   // Once every claimant has returned, the repaired clear tree must agree.
   #expect(total == bitCount && quiescentExact)
+}
+
+@Test func atomicSummaryBitsetPopulationQueriesCoverLeafBoundaryGeometries() {
+  var exact = true
+  for bitCount in [1, 2, 63, 64, 65, 511, 512, 513] {
+    guard let allocation = allocateAtomicSummaryBitsetWords(bitCount: bitCount),
+      let bits = KernelAtomicSummaryBitset(
+        words: allocation.leafWords, summary: allocation.summaryWords, bitCount: bitCount)
+    else {
+      Issue.record("atomic summary bitset boundary geometry was not initialized")
+      return
+    }
+    defer { deallocateAtomicSummaryBitsetWords(allocation) }
+
+    exact = exact && bits.countSetSeqCst() == 0
+    exact = exact && bits.countClearSeqCst() == bitCount
+    exact = exact && bits.rankClearSeqCst(before: bitCount) == bitCount
+    exact = exact && bits.selectClearSeqCst(bitCount - 1) == bitCount - 1
+    exact = exact && bits.testAndSetSeqCst(bitCount - 1) == false
+    exact = exact && bits.countSetSeqCst() == 1
+    exact = exact && bits.countClearSeqCst() == bitCount - 1
+    exact = exact && bits.rankSetSeqCst(before: bitCount - 1) == 0
+    exact = exact && bits.rankSetSeqCst(before: bitCount) == 1
+    exact = exact && bits.rankClearSeqCst(before: bitCount) == bitCount - 1
+    exact = exact && bits.selectSetSeqCst(0) == bitCount - 1
+    exact = exact && bits.selectSetSeqCst(1) == nil
+    exact = exact && bits.validate()
+  }
+  #expect(exact)
+}
+
+@Test func atomicSummaryBitsetPopulationQueriesAreExactAcrossPartialAndDeepTrees() {
+  let bitCount = 10_003
+  guard let allocation = allocateAtomicSummaryBitsetWords(bitCount: bitCount),
+    let bits = KernelAtomicSummaryBitset(
+      words: allocation.leafWords, summary: allocation.summaryWords, bitCount: bitCount)
+  else {
+    Issue.record("atomic summary bitset was not initialized")
+    return
+  }
+  defer { deallocateAtomicSummaryBitsetWords(allocation) }
+
+  var exact = bits.countSetSeqCst() == 0
+  exact = exact && bits.countClearSeqCst() == bitCount
+  exact = exact && bits.rankSetSeqCst(before: -1) == nil
+  exact = exact && bits.rankClearSeqCst(before: bitCount + 1) == nil
+  exact = exact && bits.rankSetSeqCst(before: 0) == 0
+  exact = exact && bits.rankClearSeqCst(before: bitCount) == bitCount
+  exact = exact && bits.selectSetSeqCst(0) == nil
+  exact = exact && bits.selectClearSeqCst(0) == 0
+  exact = exact && bits.selectClearSeqCst(bitCount - 1) == bitCount - 1
+  exact = exact && bits.selectClearSeqCst(bitCount) == nil
+
+  var model = [Bool](repeating: false, count: bitCount)
+  // This width gives the population trees three levels and leaves 19 valid
+  // bits in the final partial word. The deterministic
+  // churn crosses leaf and group boundaries and includes duplicate no-op
+  // mutations, whose zero population deltas must not disturb either tree.
+  for step in 0..<900 {
+    let bit = (step * 137 + step / 7) % bitCount
+    if step % 5 == 4 {
+      let wasSet = bits.testAndClearSeqCst(bit)
+      exact = exact && wasSet == model[bit]
+      model[bit] = false
+    } else {
+      let wasSet = bits.testAndSetSeqCst(bit)
+      exact = exact && wasSet == model[bit]
+      model[bit] = true
+    }
+  }
+
+  var setPositions: [Int] = []
+  var clearPositions: [Int] = []
+  var expectedSetRank = 0
+  var expectedClearRank = 0
+  for bit in 0..<bitCount {
+    exact = exact && bits.rankSetSeqCst(before: bit) == expectedSetRank
+    exact = exact && bits.rankClearSeqCst(before: bit) == expectedClearRank
+    if model[bit] {
+      setPositions.append(bit)
+      expectedSetRank += 1
+    } else {
+      clearPositions.append(bit)
+      expectedClearRank += 1
+    }
+  }
+  exact = exact && bits.rankSetSeqCst(before: bitCount) == expectedSetRank
+  exact = exact && bits.rankClearSeqCst(before: bitCount) == expectedClearRank
+  exact = exact && bits.countSetSeqCst() == expectedSetRank
+  exact = exact && bits.countClearSeqCst() == expectedClearRank
+  exact = exact && expectedSetRank + expectedClearRank == bitCount
+
+  for rank in 0..<setPositions.count {
+    exact = exact && bits.selectSetSeqCst(rank) == setPositions[rank]
+  }
+  // Clear selection is checked exhaustively at both edges and densely enough
+  // through the middle to cross every bottom group without making the test
+  // quadratic in the bitmap width.
+  if !clearPositions.isEmpty {
+    exact = exact && bits.selectClearSeqCst(0) == clearPositions.first
+    exact = exact && bits.selectClearSeqCst(clearPositions.count - 1) == clearPositions.last
+    var rank = 0
+    while rank < clearPositions.count {
+      exact = exact && bits.selectClearSeqCst(rank) == clearPositions[rank]
+      rank += 17
+    }
+  }
+  exact = exact && bits.selectSetSeqCst(setPositions.count) == nil
+  exact = exact && bits.selectClearSeqCst(clearPositions.count) == nil
+  exact = exact && bits.validate()
+  #expect(exact)
+}
+
+@Test func atomicSummaryBitsetExactRunPopulationTracksOwnershipChurn() {
+  let bitCount = 4_197
+  guard let allocation = allocateAtomicSummaryBitsetWords(bitCount: bitCount),
+    let bits = KernelAtomicSummaryBitset(
+      words: allocation.leafWords, summary: allocation.summaryWords, bitCount: bitCount)
+  else {
+    Issue.record("atomic summary bitset was not initialized")
+    return
+  }
+  defer { deallocateAtomicSummaryBitsetWords(allocation) }
+
+  var exact = true
+  exact = exact && bits.claimRun(start: 61, length: 130)
+  exact = exact && bits.countSetSeqCst() == 130
+  exact = exact && bits.countClearSeqCst() == bitCount - 130
+  exact = exact && bits.rankSetSeqCst(before: 61) == 0
+  exact = exact && bits.rankSetSeqCst(before: 191) == 130
+  exact = exact && bits.selectSetSeqCst(0) == 61
+  exact = exact && bits.selectSetSeqCst(129) == 190
+  exact = exact && bits.selectClearSeqCst(0) == 0
+  exact = exact && bits.selectClearSeqCst(61) == 191
+
+  exact = exact && bits.claimRun(start: bitCount - 67, length: 67)
+  exact = exact && bits.countSetSeqCst() == 197
+  exact = exact && bits.selectSetSeqCst(196) == bitCount - 1
+  exact = exact && bits.rankClearSeqCst(before: bitCount) == bitCount - 197
+
+  exact = exact && bits.clearRunRelease(start: 61, length: 130)
+  exact = exact && bits.countSetSeqCst() == 67
+  exact = exact && bits.countClearSeqCst() == bitCount - 67
+  exact = exact && bits.rankSetSeqCst(before: bitCount - 67) == 0
+  exact = exact && bits.selectSetSeqCst(0) == bitCount - 67
+  exact = exact && bits.validate()
+  #expect(exact)
+}
+
+@Test func atomicSummaryBitsetPopulationQueriesRemainInBoundsDuringMutationStorm() {
+  let bitCount = 1_029
+  let threadCount = 4
+  let iterations = 240
+  guard let allocation = allocateAtomicSummaryBitsetWords(bitCount: bitCount) else {
+    Issue.record("atomic summary bitset storage was not initialized")
+    return
+  }
+  defer { deallocateAtomicSummaryBitsetWords(allocation) }
+
+  let failures = UnsafeMutablePointer<Int>.allocate(capacity: threadCount)
+  failures.initialize(repeating: 0, count: threadCount)
+  defer { failures.deallocate() }
+  nonisolated(unsafe) let leafWords = allocation.leafWords
+  nonisolated(unsafe) let summaryWords = allocation.summaryWords
+  nonisolated(unsafe) let failureCounts = failures
+  let group = DispatchGroup()
+
+  for thread in 0..<threadCount {
+    group.enter()
+    Thread.detachNewThread {
+      defer { group.leave() }
+      guard let bits = KernelAtomicSummaryBitset(
+        words: leafWords, summary: summaryWords, bitCount: bitCount)
+      else {
+        failureCounts[thread] = -1
+        return
+      }
+      var failed = 0
+      for step in 0..<iterations {
+        // Each processor owns a disjoint 64-bit mutation lane, while its
+        // queries cross the whole shared index. The weakly consistent query
+        // contract permits stale answers here, never an out-of-range bit or a
+        // negative/over-capacity population.
+        let ownedBit = thread * 128 + step % 64
+        if ((step + thread) & 1) == 0 {
+          _ = bits.testAndSetSeqCst(ownedBit)
+        } else {
+          _ = bits.testAndClearSeqCst(ownedBit)
+        }
+        let rankProbe = (step * 17 + thread * 31) % bitCount
+        if let rank = bits.rankSetSeqCst(before: rankProbe) {
+          if rank < 0 || rank > rankProbe { failed += 1 }
+        } else {
+          failed += 1
+        }
+        if let rank = bits.rankClearSeqCst(before: rankProbe) {
+          if rank < 0 || rank > rankProbe { failed += 1 }
+        } else {
+          failed += 1
+        }
+        let setCount = bits.countSetSeqCst()
+        let clearCount = bits.countClearSeqCst()
+        if setCount < 0 || setCount > bitCount || clearCount < 0 || clearCount > bitCount {
+          failed += 1
+        }
+        if let selected = bits.selectSetSeqCst(step % max(1, setCount)),
+          selected < 0 || selected >= bitCount
+        {
+          failed += 1
+        }
+        if let selected = bits.selectClearSeqCst(step % max(1, clearCount)),
+          selected < 0 || selected >= bitCount
+        {
+          failed += 1
+        }
+      }
+      failureCounts[thread] = failed
+    }
+  }
+  group.wait()
+
+  var totalFailures = 0
+  for thread in 0..<threadCount { totalFailures += failureCounts[thread] }
+  var quiescentExact = false
+  if let bits = KernelAtomicSummaryBitset(
+    words: allocation.leafWords, summary: allocation.summaryWords, bitCount: bitCount)
+  {
+    quiescentExact = bits.countSetSeqCst() + bits.countClearSeqCst() == bitCount
+      && bits.validate()
+  }
+  #expect(totalFailures == 0 && quiescentExact)
+}
+
+/// Benchmark: population-order rank and selection use the counter trees
+/// rather than scanning leaf words. The large bitmap is thousands of times
+/// wider while each query descends only a few additional constant-size levels.
+@Test func atomicSummaryBitsetPopulationQueriesDoNotGrowWithCapacity() {
+  let clock = ContinuousClock()
+  let probes = 20_000
+  func measure(bitCount: Int) -> Duration {
+    guard let allocation = allocateAtomicSummaryBitsetWords(bitCount: bitCount),
+      let bits = KernelAtomicSummaryBitset(
+        words: allocation.leafWords, summary: allocation.summaryWords, bitCount: bitCount)
+    else {
+      Issue.record("atomic summary bitset population benchmark storage was refused")
+      return .zero
+    }
+    defer { deallocateAtomicSummaryBitsetWords(allocation) }
+    let selected = bitCount - 1
+    #expect(bits.testAndSetSeqCst(selected) == false)
+    var best: Duration?
+    for _ in 0..<5 {
+      var hits = 0
+      let elapsed = clock.measure {
+        for _ in 0..<probes {
+          if bits.rankSetSeqCst(before: selected) == 0 { hits += 1 }
+          if bits.selectSetSeqCst(0) == selected { hits += 1 }
+        }
+      }
+      #expect(hits == probes * 2)
+      best = best.map { min($0, elapsed) } ?? elapsed
+    }
+    return best ?? .zero
+  }
+
+  let small = measure(bitCount: 64)
+  let large = measure(bitCount: 1 << 22)
+  print(
+    "atomic summary bitset: \(probes) rank/select pairs in \(small) at 64 bits, \(large) at 4194304 bits")
+  #expect(large < small * 30 + .milliseconds(15))
 }
 
 /// Benchmark: sparse first-set selection uses the tree rather than scanning

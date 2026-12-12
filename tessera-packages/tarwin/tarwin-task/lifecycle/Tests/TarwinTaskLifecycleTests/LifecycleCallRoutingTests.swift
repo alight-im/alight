@@ -7,6 +7,7 @@ import TarwinObject
 import TarwinObjectCalls
 import TarwinSync
 import TarwinSyscall
+import TarwinTaskCore
 import XCTest
 
 @testable import TarwinTaskLifecycle
@@ -444,6 +445,52 @@ final class LifecycleCallRoutingTests: XCTestCase {
     withExtendedLifetime(fixture) {}
   }
 
+  func testMalformedLaunchNextScalarGeometryIsRefusedBeforeLaunchAuthority() {
+    var (calls, fixture) = makeLaunchServiceCalls()
+    let invalidResource: UInt64 = 99
+    XCTAssertEqual(
+      UInt64(KernelLaunchSpace.maximumRequestBytes),
+      UInt64(LaunchRequestWire.maximumByteCount),
+      "the launch queue and canonical wire maximums diverged")
+    let maximum = UInt64(KernelLaunchSpace.maximumRequestBytes)
+    let malformed: [[UInt64]] = [
+      // Short capacity cannot hold the canonical largest request.
+      [invalidResource, 0x1000, maximum - 1],
+      // The byte buffer starts below this machine's user range.
+      [invalidResource, 0xfff, maximum],
+      // The complete claimed capacity crosses the user-range end.
+      [invalidResource, 0x1_0000_0000 - maximum + 1, maximum],
+      // Wrong scalar widths are malformed before resource authority as well.
+      [invalidResource, 0x1000],
+      [invalidResource, 0x1000, maximum, 0],
+    ]
+
+    for words in malformed {
+      let result = words.withUnsafeBufferPointer { buffer in
+        calls.invoke(number: TarwinCall.launchNext, words: buffer)
+      }
+      XCTAssertEqual(result.status, syscallStatus(1, 1), "malformed input \(words)")
+    }
+    withExtendedLifetime(fixture) {}
+  }
+
+  func testLaunchNextHandleRemainsOpaqueObjectEvidenceAfterValidScalarGeometry() {
+    var (calls, fixture) = makeLaunchServiceCalls()
+    let maximum = UInt64(KernelLaunchSpace.maximumRequestBytes)
+    let zeroResource: [UInt64] = [0, 0x1000, maximum]
+    let zeroResult = zeroResource.withUnsafeBufferPointer { buffer in
+      calls.invoke(number: TarwinCall.launchNext, words: buffer)
+    }
+    XCTAssertEqual(zeroResult.status, syscallStatus(2, 1))
+
+    let byteGranular: [UInt64] = [99, 0x1001, maximum]
+    let byteResult = byteGranular.withUnsafeBufferPointer { buffer in
+      calls.invoke(number: TarwinCall.launchNext, words: buffer)
+    }
+    XCTAssertEqual(byteResult.status, syscallStatus(2, 1))
+    withExtendedLifetime(fixture) {}
+  }
+
   func testMalformedLaunchCompletionIsRefusedBeforeLaunchAuthority() {
     var (calls, fixture) = makeLaunchServiceCalls()
     let invalidResource: UInt64 = 99
@@ -458,6 +505,13 @@ final class LifecycleCallRoutingTests: XCTestCase {
       calls.invoke(number: TarwinCall.launchComplete, words: buffer)
     }
     XCTAssertEqual(successResult.status, syscallStatus(1, 1))
+
+    for words in [[invalidResource, 1, 1, 0], [invalidResource, 1, 1, 0, 0, 0]] {
+      let result = words.withUnsafeBufferPointer { buffer in
+        calls.invoke(number: TarwinCall.launchComplete, words: buffer)
+      }
+      XCTAssertEqual(result.status, syscallStatus(1, 1), "malformed width \(words.count)")
+    }
     withExtendedLifetime(fixture) {}
   }
 }

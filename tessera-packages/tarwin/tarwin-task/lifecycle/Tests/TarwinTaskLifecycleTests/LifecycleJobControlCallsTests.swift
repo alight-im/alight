@@ -427,6 +427,32 @@ final class LifecycleJobControlCallsTests: XCTestCase {
     XCTAssertEqual(fixture.tree.policy(key)?.realtimeLimitPpb, UInt64.max)
   }
 
+  func testKillFreezeAndThawMalformedScalarWidthsAreRefusedBeforeObjectProof() {
+    for number in [TarwinCall.jobKill, TarwinCall.jobFreeze, TarwinCall.jobThaw] {
+      for words in [[], [1, 1]] as [[UInt64]] {
+        let fixture = LifecycleJobFixture()!
+        var calls = LifecycleJobControlCalls(context: fixture)
+
+        let result = fixture.invoke(&calls, number, words)
+
+        XCTAssertEqual(result.code, 1, "call \(number) width \(words.count) reached object proof")
+        XCTAssertEqual(fixture.serializedLookups, 0)
+        XCTAssertTrue(fixture.stops.isEmpty)
+      }
+    }
+  }
+
+  func testKillFreezeAndThawZeroHandlesRemainObjectOwnerEvidence() {
+    for number in [TarwinCall.jobKill, TarwinCall.jobFreeze, TarwinCall.jobThaw] {
+      let fixture = LifecycleJobFixture()!
+      var calls = LifecycleJobControlCalls(context: fixture)
+
+      let result = fixture.invoke(&calls, number, [0])
+
+      XCTAssertEqual(result.code, 2, "call \(number) changed zero-handle error ownership")
+    }
+  }
+
   func testKillFreezeAndThawOwnershipBehaviorIsPreserved() {
     let fixture = LifecycleJobFixture()!
     var calls = LifecycleJobControlCalls(context: fixture)

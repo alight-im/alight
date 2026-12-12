@@ -16,9 +16,10 @@ import TarwinTaskCore
 ///
 /// The service calls remain authorizing calls: `LaunchServiceCalls` itself
 /// proves the caller's registered Launch resource on every invocation. This
-/// wrapper owns no authority and no queue state; it only proves that every
-/// call number it routes has exactly one provider and hands the dispatcher's
-/// checked words to that provider unchanged.
+/// wrapper owns no authority and no queue state; it proves the canonical
+/// scalar input shape of the service calls before provider authority, proves
+/// that every call number it routes has exactly one provider, and hands the
+/// dispatcher's checked words to that provider unchanged.
 public struct LifecycleLaunchCalls<
   TaskContext: CurrentProcessContext & ExitingProcessContext & ProcessControlContext
     & ProcessCreationContext & JobControlContext & CurrentThreadContext
@@ -91,17 +92,23 @@ public struct LifecycleLaunchCalls<
   // Invariant: `words` is the dispatcher's checked argument buffer, handed
   // unchanged only to the owner of `number`.
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
+    if number == TarwinCall.launchNext {
+      // Output capacity and range geometry are copied scalar input, not
+      // launch-queue or table state. Prove them before resource authority is
+      // consulted; the handle word itself remains opaque object-owner
+      // evidence inside the valid shape.
+      guard case .valid = LaunchNextScalarContract.assess(
+        words: words, userRange: launchService.context.userRange)
+      else {
+        return CallResult(status: syscallStatus(1, 1))
+      }
+    }
     if number == TarwinCall.launchComplete {
       // The scalar completion shape is copied input, not table state. Prove
       // it at the composition edge before the service provider can interpret
       // any handle or claim any request. Type, rights, request existence and
       // handle movement remain the provider's object-owner work.
-      guard words.count == LaunchCompletionContract.argumentCount else {
-        return CallResult(status: syscallStatus(1, 1))
-      }
-      switch unsafe LaunchCompletionContract.assess(
-        launch: words[0], id: words[1], status: words[2],
-        process: words[3], channel: words[4]) {
+      switch LaunchCompletionContract.assess(words: words) {
       case .valid: break
       case .refused: return CallResult(status: syscallStatus(1, 1))
       }

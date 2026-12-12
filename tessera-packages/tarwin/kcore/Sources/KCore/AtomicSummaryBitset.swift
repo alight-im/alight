@@ -2,11 +2,14 @@
 ///
 /// `KernelAtomicBitset` makes individual bit mutations atomic but its scans
 /// are linear in the bitmap width. `KernelAtomicSummaryBitset` adds two
-/// caller-pinned summary trees: one tracks words containing a set bit and one
-/// tracks words containing a clear bit. A first-set, first-clear or claim scan
-/// descends one tree and then examines at most one fixed group of eight
-/// leaf words, so its cost is logarithmic in the bitmap width rather than
-/// linear.
+/// caller-pinned summary trees: one counts set bits and one counts valid
+/// clear bits in every fixed subtree. A nonzero lane therefore also means
+/// that the subtree contains the tracked state. A first-set, first-clear or
+/// claim scan descends one tree and then examines at most one fixed group of
+/// eight leaf words, so its cost is logarithmic in the bitmap width rather
+/// than linear. The same exact population lanes answer whole-bitmap counts,
+/// population-order rank queries and rank selection without scanning unrelated
+/// leaf storage.
 ///
 /// The leaf word is the authoritative atomic state. Summary lanes are
 /// repaired by the mutating operation before that operation returns; a scan
@@ -17,8 +20,8 @@
 /// keeps bit mutation lock-free without requiring a multiword atomic snapshot.
 /// Every summary lane is one full machine word. Packing several small lanes
 /// into one atomic word would let transiently reordered propagation wrap a
-/// narrow counter and lose a zero crossing; full-width lanes make that wrap
-/// unreachable in any machine-configuration lifetime while also keeping
+/// narrow counter and alias distinct populations; full-width lanes make that
+/// wrap unreachable in any machine-configuration lifetime while also keeping
 /// unrelated lanes from provoking compare-exchange retries.
 ///
 /// Both bitmap and summary storage are pinned and initialized by the caller.
@@ -32,7 +35,7 @@
 public struct KernelAtomicSummaryBitset: ~Copyable, @unchecked Sendable {
   /// Leaf bitmap words. Bit order inside each word is little-endian.
   private let words: UnsafeMutableBufferPointer<KernelAtomicUInt64>
-  /// Two concatenated counter trees: first set-present, then clear-present.
+  /// Two concatenated population-count trees: first set bits, then valid clear bits.
   private let summary: UnsafeMutableBufferPointer<KernelAtomicUInt64>
   /// Number of addressable bits; spare bits in the final leaf word do not
   /// exist from the bitmap's point of view.
@@ -66,13 +69,13 @@ public struct KernelAtomicSummaryBitset: ~Copyable, @unchecked Sendable {
     return (bitCount - 1) / 64 + 1
   }
 
-  /// Number of atomic summary words required for both selection trees.
+  /// Number of atomic summary words required for both population trees.
   ///
   /// The layout is fixed for a leaf width. Level zero has one full-width
-  /// counter per group of up to eight leaf words. Each higher counter records
-  /// how many of up to eight child counters are nonzero. This keeps summary
-  /// storage at a fixed fraction of the leaf bitmap while making each
-  /// descent step a constant-size bounded scan of child counters.
+  /// population counter per group of up to eight leaf words. Each higher
+  /// counter sums up to eight child counters. This keeps summary storage at a
+  /// fixed fraction of the leaf bitmap while making each descent step a
+  /// constant-size bounded scan of child counters.
   @_semantics("tarwin.context.any")
   public static func summaryWordCount(forLeafWordCount leafWordCount: Int) -> Int {
     guard leafWordCount > 0 else { return 0 }
@@ -110,15 +113,17 @@ public struct KernelAtomicSummaryBitset: ~Copyable, @unchecked Sendable {
     return unsafe UnsafeMutableBufferPointer(start: wordBase, count: count)
   }
 
-  /// Initialize summary words for an empty bitmap in caller-pinned raw
-  /// storage. The set-present tree is zero and the clear-present tree is
-  /// populated with every valid leaf word's initial not-full state.
+  /// Initialize summary words for an empty bitmap of `bitCount` valid bits in
+  /// caller-pinned raw storage. The set-population tree is zero and the
+  /// clear-population tree is populated with the exact number of valid bits in
+  /// every subtree, including a partial final leaf word.
   // Invariant: this writes every word before publication, so no atomic cell
   // is observed before initialization.
   @_semantics("tarwin.context.any")
   @unsafe public static func initializeSummaryWords(
-    _ storage: UnsafeMutableRawBufferPointer, leafWordCount: Int
+    _ storage: UnsafeMutableRawBufferPointer, bitCount: Int
   ) -> UnsafeMutableBufferPointer<KernelAtomicUInt64>? {
+    let leafWordCount = wordCount(forBitCount: bitCount)
     let count = summaryWordCount(forLeafWordCount: leafWordCount)
     guard count != 0, let base = storage.baseAddress,
       UInt(bitPattern: base) & UInt(MemoryLayout<UInt64>.alignment - 1) == 0,
@@ -129,27 +134,31 @@ public struct KernelAtomicSummaryBitset: ~Copyable, @unchecked Sendable {
     for index in 0..<count {
       unsafe wordBase.advanced(by: index).initialize(to: KernelAtomicUInt64(0))
     }
-    unsafe seedEmptyClearTree(wordBase, leafWordCount: leafWordCount)
+    unsafe seedEmptyClearTree(wordBase, bitCount: bitCount, leafWordCount: leafWordCount)
     return unsafe UnsafeMutableBufferPointer(start: wordBase, count: count)
   }
 
-  /// Populate the clear-present tree for an empty leaf bitmap. Every valid
-  /// leaf word is initially not full, so bottom lanes count the real leaf
-  /// words in their fixed eight-word groups and upper lanes count nonzero
-  /// child lanes. The set-present tree remains zero.
+  /// Populate the clear-population tree for an empty leaf bitmap. Bottom
+  /// lanes count valid clear bits in their fixed eight-word groups, including
+  /// the exact partial final leaf, and upper lanes sum child populations. The
+  /// set-population tree remains zero.
   // Invariant: this runs inside `initializeSummaryWords` before publication,
   // so the atomic words are initialized but no processor can race the lane
   // writes; all indexes come from the same fixed layout that sized the buffer.
   @_semantics("tarwin.context.any")
   private static func seedEmptyClearTree(
-    _ wordBase: UnsafeMutablePointer<KernelAtomicUInt64>, leafWordCount: Int
+    _ wordBase: UnsafeMutablePointer<KernelAtomicUInt64>, bitCount: Int, leafWordCount: Int
   ) {
     let treeWords = summaryWordCount(forLeafWordCount: leafWordCount) / 2
     let clearBase = treeWords
     let groups = roundedUp(leafWordCount, by: leafWordsPerGroup)
     for group in 0..<groups {
       let firstWord = group * leafWordsPerGroup
-      let count = UInt64(min(leafWordsPerGroup, leafWordCount - firstWord))
+      let endWord = min(firstWord + leafWordsPerGroup, leafWordCount)
+      var count = UInt64(0)
+      for wordIndex in firstWord..<endWord {
+        count += UInt64(min(64, bitCount - wordIndex * 64))
+      }
       unsafe writeInitialSummaryLane(
         wordBase, treeBase: clearBase, leafWordCount: leafWordCount, level: 0,
         laneIndex: group, value: count)
@@ -161,18 +170,18 @@ public struct KernelAtomicSummaryBitset: ~Copyable, @unchecked Sendable {
       let laneCount = levelWidth(forLeafWordCount: leafWordCount, level: level)
       let childWidth = levelWidth(forLeafWordCount: leafWordCount, level: level - 1)
       for laneIndex in 0..<laneCount {
-        var nonzero = UInt64(0)
+        var population = UInt64(0)
         let firstChild = laneIndex * 8
         let end = min(firstChild + 8, childWidth)
         for childLane in firstChild..<end {
           let child = unsafe wordBase.advanced(
             by: clearBase + levelOffset(forLeafWordCount: leafWordCount, level: level - 1)
               + childLane)
-          if unsafe child.pointee.loadSeqCst() != 0 { nonzero += 1 }
+          population += unsafe child.pointee.loadSeqCst()
         }
         unsafe writeInitialSummaryLane(
           wordBase, treeBase: clearBase, leafWordCount: leafWordCount, level: level,
-          laneIndex: laneIndex, value: nonzero)
+          laneIndex: laneIndex, value: population)
       }
       level += 1
     }
@@ -377,7 +386,7 @@ public struct KernelAtomicSummaryBitset: ~Copyable, @unchecked Sendable {
     firstBit(set: true, ordering: .acquire)
   }
 
-  /// Return the lowest set bit using the set-present summary tree.
+  /// Return the lowest set bit using the set-population summary tree.
   ///
   /// The result is exact when no mutation overlaps the scan. A concurrent
   /// mutation may cause additional constant-size leaf-group validation or a
@@ -402,7 +411,7 @@ public struct KernelAtomicSummaryBitset: ~Copyable, @unchecked Sendable {
     firstBit(set: false, ordering: .acquire)
   }
 
-  /// Return the lowest clear bit using the clear-present summary tree.
+  /// Return the lowest clear bit using the clear-population summary tree.
   ///
   /// Spare bits above `capacity` are never returned. The concurrent-scan
   /// contract is the same as `firstSetSeqCst`.
@@ -438,6 +447,77 @@ public struct KernelAtomicSummaryBitset: ~Copyable, @unchecked Sendable {
     }
   }
 
+  /// Exact number of set bits when no mutation overlaps the query. The count
+  /// is read from the population tree root rather than by scanning leaf
+  /// storage. Concurrent propagation is deliberately weakly consistent, as
+  /// with first-bit selection; once every mutator has returned the root is
+  /// exact again.
+  // Invariant: the root lane is lane zero of the highest fixed level and is
+  // read only atomically.
+  @_semantics("tarwin.context.any")
+  public borrowing func countSetSeqCst() -> Int {
+    count(set: true)
+  }
+
+  /// Exact number of valid clear bits when no mutation overlaps the query.
+  /// Spare bits in the final leaf word are never counted.
+  // Invariant: the root lane is lane zero of the highest fixed level and is
+  // read only atomically.
+  @_semantics("tarwin.context.any")
+  public borrowing func countClearSeqCst() -> Int {
+    count(set: false)
+  }
+
+  /// Number of set bits at indices below `bit`. `bit` may equal `capacity`,
+  /// which makes the query exactly `countSetSeqCst`; outside that closed
+  /// range the query is refused. Complete covering subtrees are summed
+  /// through the population tree and at most one partial eight-word leaf
+  /// group is inspected, so quiescent cost follows tree height rather than
+  /// `bit` or the bitmap width.
+  // Invariant: the range proof keeps every leaf index inside pinned storage;
+  // summary lanes and leaf words are touched only atomically.
+  @_semantics("tarwin.context.any")
+  public borrowing func rankSetSeqCst(before bit: Int) -> Int? {
+    rank(before: bit, set: true)
+  }
+
+  /// Number of valid clear bits at indices below `bit`, with the same range,
+  /// cost and weakly consistent concurrent-scan contract as
+  /// `rankSetSeqCst(before:)`.
+  // Invariant: the range proof keeps every leaf index inside pinned storage;
+  // summary lanes and leaf words are touched only atomically.
+  @_semantics("tarwin.context.any")
+  public borrowing func rankClearSeqCst(before bit: Int) -> Int? {
+    rank(before: bit, set: false)
+  }
+
+  /// Index of the zero-based `rank`th set bit, or nil when the bitmap has at
+  /// most `rank` bits set. The descent chooses one child at every population
+  /// tree level and scans at most the fixed fanout plus one eight-word leaf
+  /// group, so sparse or dense quiescent selection does not scan the bitmap.
+  /// A concurrent mutation can make the weakly consistent tree describe an
+  /// older or newer population mixture; in that case the operation may fail
+  /// rather than inventing a multiword snapshot. Once mutation is quiescent
+  /// the result is exact.
+  // Invariant: the root-count admission bounds `rank`; every child lane index
+  // is validated against the fixed level width before use, and the final bit
+  // is read from an authoritative atomic leaf word.
+  @_semantics("tarwin.context.any")
+  public borrowing func selectSetSeqCst(_ rank: Int) -> Int? {
+    select(rank, set: true)
+  }
+
+  /// Index of the zero-based `rank`th valid clear bit, or nil when the
+  /// bitmap has at most `rank` valid clear bits. Its range, cost and
+  /// concurrent-scan contract are those of `selectSetSeqCst(_:)`.
+  // Invariant: the root-count admission bounds `rank`; every child lane index
+  // is validated against the fixed level width before use, and the final bit
+  // is read from an authoritative atomic leaf word.
+  @_semantics("tarwin.context.any")
+  public borrowing func selectClearSeqCst(_ rank: Int) -> Int? {
+    select(rank, set: false)
+  }
+
   /// Bits of `wordIndex` belonging to the half-open run starting at `start`
   /// and lasting `length` bits. Bits beyond `bitCount` are never part of the
   /// mask even when the final word has spare lanes.
@@ -458,7 +538,7 @@ public struct KernelAtomicSummaryBitset: ~Copyable, @unchecked Sendable {
   }
 
   /// Roll back exactly the run bits in successfully claimed words before
-  /// `failedWordIndex`, repairing the selection trees from the exact atomic
+  /// `failedWordIndex`, repairing the population trees from the exact atomic
   /// values of every rollback transition. Because the claiming
   /// compare-exchanges proved those bits clear before setting them, no
   /// competing claimant can own one of them; clearing the same mask therefore
@@ -487,7 +567,7 @@ public struct KernelAtomicSummaryBitset: ~Copyable, @unchecked Sendable {
   /// overlapping bit was already owned or contention made the run unavailable;
   /// every word this operation had claimed before discovering that failure is
   /// rolled back first, so no partial ownership escapes with the false result.
-  /// Every successful or rolled-back word transition repairs both summary
+  /// Every successful or rolled-back word transition repairs both population
   /// trees before this operation returns.
   ///
   /// The run is not one multiword atomic publication and other processors can
@@ -555,7 +635,7 @@ public struct KernelAtomicSummaryBitset: ~Copyable, @unchecked Sendable {
   /// word and return whether the extent is inside the bitmap. The caller must
   /// own the bits; the primitive deliberately has no owner table. Like the
   /// claiming operation this is exact independence for every bit, not one
-  /// multiword atomic transition. Every word transition repairs both summary
+  /// multiword atomic transition. Every word transition repairs both population
   /// trees before the operation returns.
   // Invariant: `start` and `length` are bounds-checked before use; every
   // word-local mask is masked to valid bits, and each atomic transition's
@@ -689,78 +769,76 @@ public struct KernelAtomicSummaryBitset: ~Copyable, @unchecked Sendable {
     }
   }
 
-  /// Update both trees after the authoritative leaf-word read-modify-write.
-  /// `oldValue` and `newValue` are the exact serialized values of that RMW,
-  /// so state transitions counted here sum to the leaf state after all
-  /// overlapping mutations complete.
+  /// Update both population trees after the authoritative leaf-word
+  /// read-modify-write. `oldValue` and `newValue` are the exact serialized
+  /// values of that RMW, so their population deltas sum to the leaf state
+  /// after all overlapping mutations complete. A no-op RMW has delta zero in
+  /// both trees and does not touch summary storage.
   @_semantics("tarwin.context.any")
   private borrowing func propagateLeafTransition(
     leafWordIndex: Int, oldValue: UInt64, newValue: UInt64
   ) {
     let valid = validMask(wordIndex: leafWordIndex)
-    let oldBits = oldValue & valid
-    let newBits = newValue & valid
-
-    let oldNonempty = oldBits != 0
-    let newNonempty = newBits != 0
-    if oldNonempty != newNonempty {
-      propagate(treeBase: 0, leafWordIndex: leafWordIndex, delta: newNonempty ? 1 : -1)
+    let validPopulation = valid.nonzeroBitCount
+    let oldSetPopulation = (oldValue & valid).nonzeroBitCount
+    let newSetPopulation = (newValue & valid).nonzeroBitCount
+    let setDelta = newSetPopulation - oldSetPopulation
+    if setDelta != 0 {
+      propagate(treeBase: 0, leafWordIndex: leafWordIndex, delta: setDelta)
     }
 
-    let oldNotFull = oldBits != valid
-    let newNotFull = newBits != valid
-    if oldNotFull != newNotFull {
-      propagate(
-        treeBase: treeWordCount, leafWordIndex: leafWordIndex, delta: newNotFull ? 1 : -1)
+    let oldClearPopulation = validPopulation - oldSetPopulation
+    let newClearPopulation = validPopulation - newSetPopulation
+    let clearDelta = newClearPopulation - oldClearPopulation
+    if clearDelta != 0 {
+      propagate(treeBase: treeWordCount, leafWordIndex: leafWordIndex, delta: clearDelta)
     }
   }
 
-  /// Propagate one bottom-level state transition. Every lane is one atomic
-  /// machine word, so an update cannot overwrite or contend with an unrelated
-  /// lane. Each lane's atomic modification order is exact even when leaf-order
-  /// propagations reach it reordered: entries into zero and exits from zero in
-  /// that modification order pair up except for the lane's initial and final
-  /// occupancy state. Parent counters therefore receive the correct net number
-  /// of nonzero-child transitions once every mutator has returned. If a parent
-  /// lane does not cross the zero/nonzero boundary the remainder of the path
-  /// is already correct.
+  /// Propagate one population delta through every ancestor. Every lane is one
+  /// atomic machine word, so an update cannot overwrite or contend with an
+  /// unrelated lane. Atomic additions and subtractions commute in each lane's
+  /// modification order; once every mutator has returned, every lane has
+  /// received exactly the sum of the serialized leaf-population deltas for its
+  /// subtree. Propagation overlapping in time can make an observer's read of
+  /// one lane omit mutations whose leaf RMW is already visible, which is the
+  /// documented weakly consistent concurrent-scan boundary rather than a
+  /// multiword snapshot.
   @_semantics("tarwin.context.any")
   private borrowing func propagate(treeBase: Int, leafWordIndex: Int, delta: Int) {
     var laneIndex = leafWordIndex / Self.leafWordsPerGroup
     var level = 0
-    var amount = delta
     while level < levelCount {
-      guard let transition = addLane(
-        treeBase: treeBase, level: level, laneIndex: laneIndex, delta: amount)
+      guard addLane(treeBase: treeBase, level: level, laneIndex: laneIndex, delta: delta)
       else { return }
-      let oldEmpty = transition.oldLane == 0
-      let newEmpty = transition.newLane == 0
-      guard oldEmpty != newEmpty, level + 1 < levelCount else { return }
-      amount = newEmpty ? -1 : 1
       laneIndex /= 8
       level += 1
     }
   }
 
-  /// Add +1 or -1 to one full-width lane. At quiescence the count never
-  /// exceeds its architectural maximum (eight at every level). Transient
-  /// propagation reordering can take the signed value below zero, but the
-  /// full-width modular representation cannot wrap all the way around in any
-  /// machine-configuration lifetime; zero crossings therefore still sum to
-  /// the exact quiescent nonzero state.
+  /// Add one signed population delta to one full-width lane. At quiescence
+  /// the count never exceeds the number of valid bits in its subtree. A
+  /// transiently reordered signed value is represented modulo the machine
+  /// word; the width is so far above every possible leaf population that the
+  /// modular value cannot alias another reachable count in any
+  /// machine-configuration lifetime.
   // Invariant: `levelOffset` keeps the index inside the pinned summary buffer;
   // the single atomic read-modify-write serializes this counter transition
-  // exactly once in the lane's modification order.
+  // exactly once in the lane's modification order. The delta magnitude is at
+  // most one 64-bit leaf word's population change.
   @_semantics("tarwin.context.any")
   private borrowing func addLane(
     treeBase: Int, level: Int, laneIndex: Int, delta: Int
-  ) -> (oldLane: UInt64, newLane: UInt64)? {
-    guard let lane = unsafe summaryWord(treeBase: treeBase, level: level, laneIndex: laneIndex)
-    else { return nil }
-    let update = delta > 0
-      ? unsafe lane.pointee.wrappingAddSeqCst(1)
-      : unsafe lane.pointee.wrappingSubSeqCst(1)
-    return (update.oldValue, update.newValue)
+  ) -> Bool {
+    guard delta != 0,
+      let lane = unsafe summaryWord(treeBase: treeBase, level: level, laneIndex: laneIndex)
+    else { return delta == 0 }
+    if delta > 0 {
+      _ = unsafe lane.pointee.wrappingAddSeqCst(UInt64(delta))
+    } else {
+      _ = unsafe lane.pointee.wrappingSubSeqCst(UInt64(-delta))
+    }
+    return true
   }
 
   /// Return the first bit in the requested state. Stale positive lanes are
@@ -878,6 +956,190 @@ public struct KernelAtomicSummaryBitset: ~Copyable, @unchecked Sendable {
     return nil
   }
 
+  /// Interpret one full-width modular population lane as a signed machine
+  /// population. Quiescent values are nonnegative. Interleaved propagation of
+  /// independent set and clear deltas can transiently expose a small negative
+  /// signed residue even though the unsigned modular bits are large; treating
+  /// the lane as two's-complement signed preserves the exact arithmetic
+  /// instead of trapping or mistaking that residue for a huge population.
+  @_semantics("tarwin.context.any")
+  private static func signedPopulation(_ raw: UInt64) -> Int {
+    Int(Int64(bitPattern: raw))
+  }
+
+  /// Population lanes are exact and nonnegative at quiescence. A negative
+  /// transient means a concurrent propagation is still in flight; clamping it
+  /// to zero keeps scans monotonic in the bits they can actually validate and
+  /// never invents ownership or population.
+  @_semantics("tarwin.context.any")
+  private static func visiblePopulation(_ raw: UInt64) -> Int {
+    max(0, signedPopulation(raw))
+  }
+
+  /// Population count of one tree's root lane. A missing lane is impossible
+  /// for a well-formed view and is reported as empty rather than used as a
+  /// memory-safety failure.
+  // Invariant: the highest fixed level has exactly one lane; `summaryWord`
+  // validates its index inside pinned summary storage before the atomic load.
+  @_semantics("tarwin.context.any")
+  private borrowing func count(set: Bool) -> Int {
+    let treeBase = set ? 0 : treeWordCount
+    guard let root = unsafe summaryWord(
+      treeBase: treeBase, level: levelCount - 1, laneIndex: 0)
+    else { return 0 }
+    return Self.visiblePopulation(unsafe root.pointee.loadSeqCst())
+  }
+
+  /// Count the bits in one authoritative leaf word selected by `mask` and
+  /// tracked by `set`. `mask` is intersected with the valid-bit mask, so a
+  /// partial final leaf never contributes spare bits to either polarity.
+  // Invariant: the caller or this proof keeps `wordIndex` below
+  // `leafWordCount`; the word is loaded only atomically.
+  @_semantics("tarwin.context.any")
+  private borrowing func populationInLeaf(
+    wordIndex: Int, mask: UInt64, set: Bool
+  ) -> Int? {
+    guard wordIndex >= 0, wordIndex < leafWordCount,
+      let base = unsafe words.baseAddress
+    else { return nil }
+    let valid = validMask(wordIndex: wordIndex) & mask
+    let word = unsafe base.advanced(by: wordIndex)
+    let value = unsafe word.pointee.loadSeqCst() & valid
+    let setPopulation = value.nonzeroBitCount
+    return set ? setPopulation : valid.nonzeroBitCount - setPopulation
+  }
+
+  /// Population-order rank implementation. The partial leaf group containing
+  /// `bit` is the only leaf storage scanned; every complete group before it
+  /// is summed through population lanes while walking toward the root. The
+  /// fanout is fixed at eight lanes per level.
+  // Invariant: `bit < bitCount` when leaf arithmetic runs, so its leaf and
+  // group indexes are inside pinned storage. `summaryWord` validates every
+  // population lane before it is atomically loaded.
+  @_semantics("tarwin.context.any")
+  private borrowing func rank(before bit: Int, set: Bool) -> Int? {
+    guard bit >= 0, bit <= bitCount else { return nil }
+    if bit == 0 { return 0 }
+    if bit == bitCount { return count(set: set) }
+
+    let leaf = bit / 64
+    let inside = bit & 63
+    let group = leaf / Self.leafWordsPerGroup
+    let firstWord = group * Self.leafWordsPerGroup
+    var total = 0
+
+    var wordIndex = firstWord
+    while wordIndex < leaf {
+      guard let population = populationInLeaf(
+        wordIndex: wordIndex, mask: UInt64.max, set: set)
+      else { return nil }
+      total += population
+      wordIndex += 1
+    }
+    if inside != 0 {
+      let lowMask = (UInt64(1) << UInt64(inside)) - 1
+      guard let population = populationInLeaf(wordIndex: leaf, mask: lowMask, set: set)
+      else { return nil }
+      total += population
+    }
+
+    let treeBase = set ? 0 : treeWordCount
+    var node = group
+    var level = 0
+    while level < levelCount {
+      let siblingStart = node - (node & 7)
+      var sibling = siblingStart
+      while sibling < node {
+        guard let lane = unsafe summaryWord(
+          treeBase: treeBase, level: level, laneIndex: sibling)
+        else { return nil }
+        total += Self.visiblePopulation(unsafe lane.pointee.loadSeqCst())
+        sibling += 1
+      }
+      node /= 8
+      level += 1
+    }
+    return total
+  }
+
+  /// Select the zero-based `rank`th bit of one polarity by descending exact
+  /// subtree populations. The final group scan validates authoritative leaf
+  /// words; it never trusts a summary lane alone to prove bit ownership.
+  // Invariant: child indexes are formed only after width validation through
+  // `summaryWord`; the bottom node names a leaf group whose leaf indexes are
+  // bounded before pinned atomic leaf words are loaded.
+  @_semantics("tarwin.context.any")
+  private borrowing func select(_ rank: Int, set: Bool) -> Int? {
+    guard rank >= 0, rank < count(set: set) else { return nil }
+    let treeBase = set ? 0 : treeWordCount
+    var remaining = rank
+    var node = 0
+    var level = levelCount - 1
+
+    while level > 0 {
+      let childLevel = level - 1
+      let childWidth = Self.levelWidth(forLeafWordCount: leafWordCount, level: childLevel)
+      let firstChild = node * 8
+      guard firstChild < childWidth else { return nil }
+      let end = min(firstChild + 8, childWidth)
+      var child = firstChild
+      var chosen = -1
+      while child < end {
+        guard let lane = unsafe summaryWord(
+          treeBase: treeBase, level: childLevel, laneIndex: child, width: childWidth)
+        else { return nil }
+        let childPopulation = Self.visiblePopulation(unsafe lane.pointee.loadSeqCst())
+        if remaining < childPopulation {
+          chosen = child
+          break
+        }
+        remaining -= childPopulation
+        child += 1
+      }
+      guard chosen >= 0 else { return nil }
+      node = chosen
+      level = childLevel
+    }
+
+    return selectInLeafGroup(group: node, rank: remaining, set: set)
+  }
+
+  /// Resolve rank selection inside one bottom leaf group. At most eight
+  /// authoritative leaf words are inspected regardless of bitmap width.
+  // Invariant: `group` is range-checked before use, so every word index is
+  // inside pinned leaf storage; every leaf load is atomic and masked to valid
+  // bits, including the partial final leaf.
+  @_semantics("tarwin.context.any")
+  private borrowing func selectInLeafGroup(group: Int, rank: Int, set: Bool) -> Int? {
+    guard group >= 0, group < leafGroupCount,
+      let base = unsafe words.baseAddress
+    else { return nil }
+    var remaining = rank
+    let firstWord = group * Self.leafWordsPerGroup
+    let end = min(firstWord + Self.leafWordsPerGroup, leafWordCount)
+    for wordIndex in firstWord..<end {
+      let valid = validMask(wordIndex: wordIndex)
+      let word = unsafe base.advanced(by: wordIndex)
+      let value = unsafe word.pointee.loadSeqCst() & valid
+      let matches = set ? value : (~value) & valid
+      let population = matches.nonzeroBitCount
+      if remaining < population {
+        for offset in 0..<64 {
+          if matches & (UInt64(1) << UInt64(offset)) != 0 {
+            if remaining == 0 {
+              let bit = wordIndex * 64 + offset
+              return bit < bitCount ? bit : nil
+            }
+            remaining -= 1
+          }
+        }
+        return nil
+      }
+      remaining -= population
+    }
+    return nil
+  }
+
   /// Rebuild all counters from existing leaf state while the bitmap is
   /// still being initialized. This is for pinned storage whose leaf bits were
   /// seeded outside the zeroed `initializeWords` path. It must finish before
@@ -904,8 +1166,8 @@ public struct KernelAtomicSummaryBitset: ~Copyable, @unchecked Sendable {
         for wordIndex in firstWord..<end {
           let valid = validMask(wordIndex: wordIndex)
           let value = unsafe leafBase.advanced(by: wordIndex).pointee.loadSeqCst() & valid
-          let present = trackingSet ? value != 0 : value != valid
-          if present { count += 1 }
+          let setPopulation = value.nonzeroBitCount
+          count += UInt64(trackingSet ? setPopulation : valid.nonzeroBitCount - setPopulation)
         }
         writeInitialLane(treeBase: treeBase, level: 0, laneIndex: group, value: count)
       }
@@ -915,17 +1177,17 @@ public struct KernelAtomicSummaryBitset: ~Copyable, @unchecked Sendable {
         let laneCount = Self.levelWidth(forLeafWordCount: leafWordCount, level: level)
         let childWidth = Self.levelWidth(forLeafWordCount: leafWordCount, level: level - 1)
         for laneIndex in 0..<laneCount {
-          var nonzero = UInt64(0)
+          var population = UInt64(0)
           let firstChild = laneIndex * 8
           let end = min(firstChild + 8, childWidth)
           for childLane in firstChild..<end {
             guard let child = unsafe summaryWord(
               treeBase: treeBase, level: level - 1, laneIndex: childLane)
             else { return }
-            if unsafe child.pointee.loadSeqCst() != 0 { nonzero += 1 }
+            population += unsafe child.pointee.loadSeqCst()
           }
           writeInitialLane(
-            treeBase: treeBase, level: level, laneIndex: laneIndex, value: nonzero)
+            treeBase: treeBase, level: level, laneIndex: laneIndex, value: population)
         }
         level += 1
       }
@@ -938,8 +1200,8 @@ public struct KernelAtomicSummaryBitset: ~Copyable, @unchecked Sendable {
   /// caller must first prove no mutation is in flight. It deliberately scans
   /// the leaf storage and every lane, so it belongs in invariant tests, debug
   /// checkpoints and controlled initialization rather than a hot path. A true
-  /// result means every bottom count and every nonzero-child count is exactly
-  /// the state the leaf words contain.
+  /// result means every bottom population count and every summed child count
+  /// is exactly the state the leaf words contain.
   // Invariant: every lane index is range-checked by `summaryWord`; leaf word
   // indexes are bounded by `leafWordCount`, the count the initializer proved
   // fits in pinned storage. Every atomic cell is only loaded.
@@ -956,8 +1218,8 @@ public struct KernelAtomicSummaryBitset: ~Copyable, @unchecked Sendable {
         for wordIndex in firstWord..<end {
           let valid = validMask(wordIndex: wordIndex)
           let value = unsafe leafBase.advanced(by: wordIndex).pointee.loadSeqCst() & valid
-          let present = trackingSet ? value != 0 : value != valid
-          if present { expected += 1 }
+          let setPopulation = value.nonzeroBitCount
+          expected += UInt64(trackingSet ? setPopulation : valid.nonzeroBitCount - setPopulation)
         }
         guard let lane = unsafe summaryWord(treeBase: treeBase, level: 0, laneIndex: group),
           unsafe lane.pointee.loadSeqCst() == expected
@@ -976,7 +1238,7 @@ public struct KernelAtomicSummaryBitset: ~Copyable, @unchecked Sendable {
             guard let child = unsafe summaryWord(
               treeBase: treeBase, level: level - 1, laneIndex: childLane)
             else { return false }
-            if unsafe child.pointee.loadSeqCst() != 0 { expected += 1 }
+            expected += unsafe child.pointee.loadSeqCst()
           }
           guard let lane = unsafe summaryWord(
             treeBase: treeBase, level: level, laneIndex: laneIndex),

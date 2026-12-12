@@ -11,10 +11,12 @@ private enum LifecycleJobControlOutcome {
 /// Job creation, replacement, kill, freeze and thaw for lifecycle
 /// composition. Object type, rights, handle-table installation, tree mutation
 /// and member kicks remain exactly where the object owner put them; this
-/// provider replaces only the wire half of the generic boundary. Scalar shape
-/// is made canonical by `JobPolicyScalarContract`, fixed input is decoded and
-/// domain-checked by `JobPolicyWire`, and zero/default resolution uses
-/// `JobPolicyWireRequest` rather than a provider-private copy of those rules.
+/// provider replaces only the wire half of the generic boundary. Policy-bearing
+/// scalar shape is made canonical by `JobPolicyScalarContract`, while the
+/// one-word kill/freeze/thaw shapes are owned by `JobLifecycleScalarContract`;
+/// fixed input is decoded and domain-checked by `JobPolicyWire`, and
+/// zero/default resolution uses `JobPolicyWireRequest` rather than a
+/// provider-private copy of those rules.
 ///
 /// The object job tree's `JobLimits` is the live owner representation. The
 /// canonical core policy is used as the normalization lattice at the edge and
@@ -166,10 +168,9 @@ public struct LifecycleJobControlCalls<C: JobControlContext>: CallProvider {
   // owner's lookup, held grant or fresh mint for the whole use. User memory
   // is copied only after the Manage-right proof required by section 9.3.2.
   public mutating func invoke(number: UInt64, words: UnsafeBufferPointer<UInt64>) -> CallResult {
-    guard let count = argumentCount(for: number) else { return Self.error(10) }
-    guard words.count == Int(count) else { return Self.error(1) }
+    guard argumentCount(for: number) != nil else { return Self.error(10) }
 
-    var jobWord = unsafe words[0]
+    let jobWord: UInt64
     var optionsAddress: UInt64 = 0
     if number == TarwinCall.jobCreate || number == TarwinCall.jobSetPolicy {
       guard case .valid(let scalar) = unsafe JobPolicyScalarContract.assess(
@@ -177,6 +178,23 @@ public struct LifecycleJobControlCalls<C: JobControlContext>: CallProvider {
       else { return Self.error(1) }
       jobWord = scalar.job
       optionsAddress = scalar.optionsAddress
+    } else {
+      let assessment: JobLifecycleScalarAssessment
+      switch number {
+      case TarwinCall.jobKill:
+        assessment = unsafe JobLifecycleScalarContract.assessKill(words: words)
+      case TarwinCall.jobFreeze:
+        assessment = unsafe JobLifecycleScalarContract.assessFreeze(words: words)
+      case TarwinCall.jobThaw:
+        assessment = unsafe JobLifecycleScalarContract.assessThaw(words: words)
+      default:
+        return Self.error(10)
+      }
+      guard case .valid(let operation) = assessment else { return Self.error(1) }
+      switch operation {
+      case .kill(let job), .freeze(let job), .thaw(let job):
+        jobWord = job
+      }
     }
 
     var ownerJob: UInt64 = 0
