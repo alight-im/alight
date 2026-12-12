@@ -6,13 +6,14 @@ import PackageDescription
 // scheduler-boundary machine that runs advanced blocking synchronization with
 // real host-thread parking, exact tickets, monotonic timeouts and cancellation,
 // including the opaque ticket protocols of scheduler-composed thread parking
-// and wait-on-address admission, plus the hosted installation that binds real
-// host threads to dense debug lock-order validator contexts, and the hosted
-// epoch owner that pins reader storage, binds participant slots and drives
-// bounded reclamation passes from retirement/timer evidence, plus the hosted
+// and wait-on-address admission and host-thread-lifetime kernel-thread binding
+// with bounded automatic identity allocation, plus the hosted installation
+// binding real host threads to dense debug lock-order validator contexts, the
+// hosted epoch owner that pins reader storage, binds participant slots and
+// drives bounded reclamation passes from retirement/timer evidence, the hosted
 // publication cell that composes exact epoch-protected read-mostly object
 // replacement with intrusive box retirement and universal type-erased
-// handback, plus fixed-storage hosted owners that adopt and pin the waiter,
+// handback, and fixed-storage hosted owners that adopt and pin the waiter,
 // state, payload, wait-table, queued-spinlock-node and lock-free-ring value
 // or cell storage of the synchronization primitive compositions for the
 // lifetime of one reference-held object.

@@ -146,6 +146,10 @@ private final class HostedAddressTable: @unchecked Sendable {
     admissions.contains { $0.thread == thread && $0.state != .completed }
   }
 
+  func hasAdmission(thread: UInt64) -> Bool {
+    admissions.contains { $0.thread == thread }
+  }
+
   var liveParkCount: Int {
     var threads = Set<UInt64>()
     for admission in admissions where admission.state != .completed {
@@ -167,6 +171,58 @@ private final class HostedParkTable<Ticket: Equatable & Sendable, Wake: Sendable
   /// A wake for it after timeout or cancellation removed the waiter is dead
   /// evidence of the lost race, not early evidence for a successor admission.
   var lastParked: [UInt64: Ticket] = [:]
+}
+
+/// Binding ownership of one host thread. The thread-local record keeps every
+/// hosted blocking machine it is bound to alive until unbind or thread exit.
+/// Its destructor is necessary rather than cosmetic: POSIX may reuse a dead
+/// thread's numeric identifier, and without this edge a later host thread
+/// could inherit the stale kernel identity while exact ticket state still
+/// named the old execution context.
+private final class HostedBlockingBindingRecord {
+  var owners: [ObjectIdentifier: HostedBlockingMachine] = [:]
+}
+
+private let hostedBlockingBindingKey: pthread_key_t = {
+  var key = pthread_key_t()
+  #if canImport(Darwin)
+    let result = pthread_key_create(&key) { raw in
+      let record = Unmanaged<HostedBlockingBindingRecord>.fromOpaque(raw).takeRetainedValue()
+      for owner in Array(record.owners.values) {
+        _ = owner.unbindCurrentThread()
+      }
+    }
+  #else
+    let result = pthread_key_create(&key) { raw in
+      if let raw {
+        let record = Unmanaged<HostedBlockingBindingRecord>.fromOpaque(raw).takeRetainedValue()
+        for owner in Array(record.owners.values) {
+          _ = owner.unbindCurrentThread()
+        }
+      }
+    }
+  #endif
+  precondition(result == 0, "hosted blocking binding key")
+  return key
+}()
+
+private func hostedBlockingBindingRecord() -> HostedBlockingBindingRecord {
+  if let existing = pthread_getspecific(hostedBlockingBindingKey) {
+    return Unmanaged<HostedBlockingBindingRecord>.fromOpaque(existing).takeUnretainedValue()
+  }
+  let record = HostedBlockingBindingRecord()
+  pthread_setspecific(hostedBlockingBindingKey, Unmanaged.passRetained(record).toOpaque())
+  return record
+}
+
+private func noteHostedBlockingBinding(_ owner: HostedBlockingMachine) {
+  hostedBlockingBindingRecord().owners[ObjectIdentifier(owner)] = owner
+}
+
+private func dropHostedBlockingBinding(_ owner: HostedBlockingMachine) {
+  guard let existing = pthread_getspecific(hostedBlockingBindingKey) else { return }
+  Unmanaged<HostedBlockingBindingRecord>.fromOpaque(existing).takeUnretainedValue()
+    .owners[ObjectIdentifier(owner)] = nil
 }
 
 /// Scheduler boundary that lets the hosted environment exercise the blocking
@@ -210,6 +266,7 @@ public final class HostedBlockingMachine:
   private let monitor = HostedBlockingMonitor()
   private var bindings: [UInt64: UInt64] = [:]
   private var boundThreads: Set<UInt64> = []
+  private var automaticThreads: Set<UInt64> = []
   private var cancelledThreads: [UInt64: HostedCancellation] = [:]
   private var edgeOrder: UInt64 = 0
 
@@ -226,8 +283,15 @@ public final class HostedBlockingMachine:
   private var eventLength = 0
   private var overwrittenEvents = 0
 
-  public init(eventCapacity: Int = 1024) {
+  /// Number of nonzero kernel thread identities the automatic binding form
+  /// may allocate. Zero disables automatic allocation without affecting
+  /// explicit bindings.
+  public let automaticThreadCapacity: Int
+
+  public init(eventCapacity: Int = 1024, automaticThreadCapacity: Int = 1024) {
+    precondition(automaticThreadCapacity >= 0, "hosted blocking automatic thread capacity")
     eventStorage = Array(repeating: nil, count: max(1, eventCapacity))
+    self.automaticThreadCapacity = automaticThreadCapacity
   }
 
   /// The host monotonic clock domain used for deadlines.
@@ -298,32 +362,90 @@ public final class HostedBlockingMachine:
     monitor.unlock()
   }
 
+  /// Caller holds the monitor. Automatic identities are execution-context
+  /// allocations, not permanent kernel-thread names: when one lifecycle ends
+  /// every pending cancellation and stale admission marker under that identity
+  /// ends with it, so recycling cannot make a successor consume an edge that
+  /// was published for the dead host thread.
+  private func clearAutomaticLifecycleLocked(_ thread: UInt64) {
+    cancelledThreads[thread] = nil
+    mutexTable.earlyWakes[thread] = nil
+    mutexTable.lastParked[thread] = nil
+    rwTable.earlyWakes[thread] = nil
+    rwTable.lastParked[thread] = nil
+    waitTable.earlyWakes[thread] = nil
+    waitTable.lastParked[thread] = nil
+    edgeTable.earlyWakes[thread] = nil
+    edgeTable.lastParked[thread] = nil
+    onceTable.earlyWakes[thread] = nil
+    onceTable.lastParked[thread] = nil
+    parkTable.earlyWakes[thread] = nil
+    parkTable.lastParked[thread] = nil
+  }
+
   /// Bind the calling host thread to the kernel thread identifier whose
   /// blocking operations it will perform. Binding the same thread twice is a
   /// successful no-op; binding two live host threads to one kernel thread is
-  /// refused because wake matching would no longer be exact.
+  /// refused because wake matching would no longer be exact. The binding is
+  /// retained in host-thread-local storage and has a thread-exit destructor,
+  /// so numeric host-thread reuse cannot transfer it to a successor thread.
   @discardableResult
   public func bindCurrentThread(_ thread: UInt64) -> Bool {
     let host = Self.currentHostThreadKey()
     monitor.lock()
     defer { monitor.unlock() }
-    if bindings[host] == thread { return true }
+    if bindings[host] == thread {
+      noteHostedBlockingBinding(self)
+      return true
+    }
     guard thread != 0, bindings[host] == nil, !boundThreads.contains(thread) else { return false }
     bindings[host] = thread
     boundThreads.insert(thread)
+    noteHostedBlockingBinding(self)
     return true
   }
 
+  /// Bind the calling host thread to the lowest free nonzero automatic
+  /// kernel-thread identity. If the thread already has a binding, that exact
+  /// identity is returned again. Nil means automatic allocation is disabled
+  /// or every identity in the configured capacity has a live owner. Ending
+  /// an automatic binding retires its pending cancellation and stale
+  /// admission markers before the identity can be recycled.
+  @discardableResult
+  public func bindCurrentThread() -> UInt64? {
+    let host = Self.currentHostThreadKey()
+    monitor.lock()
+    defer { monitor.unlock() }
+    if let thread = bindings[host] { return thread }
+    guard automaticThreadCapacity > 0 else { return nil }
+    guard let value = (1...automaticThreadCapacity).first(where: {
+      !boundThreads.contains(UInt64($0))
+    }) else { return nil }
+    let thread = UInt64(value)
+    clearAutomaticLifecycleLocked(thread)
+    bindings[host] = thread
+    boundThreads.insert(thread)
+    automaticThreads.insert(thread)
+    noteHostedBlockingBinding(self)
+    return thread
+  }
+
   /// Remove the calling host thread's kernel-thread binding. A thread still
-  /// present in any parking table cannot be unbound.
+  /// present in any parking table cannot be unbound. Successful unbinding of
+  /// an automatically allocated identity ends that identity's scheduler-edge
+  /// lifecycle before it becomes available for reuse.
   @discardableResult
   public func unbindCurrentThread() -> Bool {
     let host = Self.currentHostThreadKey()
     monitor.lock()
     defer { monitor.unlock() }
-    guard let thread = bindings[host], !hasParkedThreadLocked(thread) else { return false }
+    guard let thread = bindings[host], !hasTablePresenceLocked(thread) else { return false }
     bindings[host] = nil
     boundThreads.remove(thread)
+    if automaticThreads.remove(thread) != nil {
+      clearAutomaticLifecycleLocked(thread)
+    }
+    dropHostedBlockingBinding(self)
     return true
   }
 
@@ -340,6 +462,16 @@ public final class HostedBlockingMachine:
       || waitTable.waiters[thread] != nil || edgeTable.waiters[thread] != nil
       || onceTable.waiters[thread] != nil || parkTable.waiters[thread] != nil
       || addressTable.hasLivePark(thread: thread)
+  }
+
+  /// Table presence strong enough to prevent unbinding. Unlike live-park
+  /// evidence, a completed address admission still exists until
+  /// `finishAddressPark` consumes its scheduler-side cleanup edge.
+  private func hasTablePresenceLocked(_ thread: UInt64) -> Bool {
+    mutexTable.waiters[thread] != nil || rwTable.waiters[thread] != nil
+      || waitTable.waiters[thread] != nil || edgeTable.waiters[thread] != nil
+      || onceTable.waiters[thread] != nil || parkTable.waiters[thread] != nil
+      || addressTable.hasAdmission(thread: thread)
   }
 
   /// True while the kernel thread has an unparked primitive ticket in any of

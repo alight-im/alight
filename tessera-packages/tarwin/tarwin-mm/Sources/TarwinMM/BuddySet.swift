@@ -96,6 +96,14 @@ public struct PerCPUBuddySet: ~Copyable {
   public private(set) var lastFreeLookupProbes = 0
   /// CPUs whose lists the last allocation consulted, the caller's included.
   public private(set) var lastAllocationCPUProbes = 0
+  /// The machine's validated memory-node topology and, beside it, one CPU
+  /// membership bitmask per node in caller-owned storage, installed by the
+  /// boot composition. While present, allocation fallback walks the nodes
+  /// by distance from the allocating CPU's own rather than spreading
+  /// cyclically over the machine: memory of a near node serves before
+  /// memory of a far one (Tarwin section 5.2).
+  private var nodeTopology: MemoryNodeTopology?
+  private var nodeMembership: RecordTable<UInt64>?
 
   /// Words of `cpuAvailability` storage a set of `cpuCount` CPUs needs.
   public static func availabilityWordCount(cpuCount: Int) -> Int? {
@@ -214,6 +222,79 @@ public struct PerCPUBuddySet: ~Copyable {
     return earlier != 0 ? (word << 6) + earlier.trailingZeroBitCount : nil
   }
 
+  /// Install the machine's memory-node topology for distance-ordered
+  /// fallback. `membership` is caller-owned storage of exactly one bitmap
+  /// row per node, `availabilityWords` long each, which this fills with one
+  /// bit per CPU in the CPU's node. The same storage contract as the
+  /// initializer's applies: initialized memory kept allocated and reached
+  /// through nothing else while the set is used. False — installing
+  /// nothing — when the topology describes another CPU population or the
+  /// storage is not exactly the rows the nodes need. Installation is
+  /// independent of leaf assignment and may happen in either order around
+  /// `assignBoot(nodes:)`, as long as both precede the first allocation.
+  // Invariant: `membership` is the caller's own initialized storage of its
+  // count, handed over for the set's whole life; the table kept here holds
+  // exactly that base and count, and every position written is inside it.
+  @discardableResult
+  public mutating func installNodeTopology(
+    _ topology: MemoryNodeTopology, membership: UnsafeMutableBufferPointer<UInt64>
+  ) -> Bool {
+    guard topology.cpuCount == cpuCount,
+      membership.count == topology.nodeCount * availabilityWords
+    else { return false }
+    for i in membership.indices { unsafe membership[i] = 0 }
+    for cpu in 0..<cpuCount {
+      guard let node = topology.node(ofCPU: cpu) else { return false }
+      let at = node * availabilityWords + (cpu >> 6)
+      unsafe membership[at] |= UInt64(1) << UInt64(cpu & 63)
+    }
+    nodeTopology = topology
+    nodeMembership = unsafe RecordTable(membership)
+    return true
+  }
+
+  /// The first CPU of `node` after `cpu`, cyclically over the population,
+  /// whose availability bit for this class is set — the same indexed scan
+  /// as `nextAvailableCPU`, with every word masked to the node's membership
+  /// so memory placement reaches exactly the CPUs of one node. Nil when no
+  /// CPU of the node can presently serve the order.
+  private func nextAvailableCPUInNode(
+    node: Int, after cpu: Int, use: ArenaUse, order: UInt8,
+    membership: borrowing RecordTable<UInt64>
+  ) -> Int? {
+    let classAt = Self.classIndex(use: use, order: order)
+    let first = classAt * availabilityWords
+    let memberBase = node * availabilityWords
+    func masked(_ word: Int) -> UInt64 {
+      cpuAvailability[first + word] & membership[memberBase + word]
+    }
+    let word = cpu >> 6
+    let bit = cpu & 63
+    // Later bits of the caller's own word.
+    if bit < 63 {
+      let later = masked(word) & (~UInt64(0) << UInt64(bit + 1))
+      if later != 0 { return (word << 6) + later.trailingZeroBitCount }
+    }
+    // Later words, then wrap to the earlier ones.
+    if word + 1 < availabilityWords {
+      var scan = word + 1
+      while scan < availabilityWords {
+        let value = masked(scan)
+        if value != 0 { return (scan << 6) + value.trailingZeroBitCount }
+        scan += 1
+      }
+    }
+    var wrap = 0
+    while wrap < word {
+      let value = masked(wrap)
+      if value != 0 { return (wrap << 6) + value.trailingZeroBitCount }
+      wrap += 1
+    }
+    // Earlier bits of the caller's own word.
+    let earlier = masked(word) & ((UInt64(1) << UInt64(bit)) &- 1)
+    return earlier != 0 ? (word << 6) + earlier.trailingZeroBitCount : nil
+  }
+
   private func linked(_ arena: Int, order: UInt8) -> Bool {
     (arenas[arena].availabilityMask & (UInt8(1) << order)) != 0
   }
@@ -289,6 +370,50 @@ public struct PerCPUBuddySet: ~Copyable {
     return true
   }
 
+  /// `assignBoot` under a validated memory-node topology. The reserve split
+  /// is unchanged; what changes is which CPU owns a leaf. A leaf wholly
+  /// inside one node's memory goes to the CPUs of that node round-robin, so
+  /// the first-touch allocation a processor makes is memory near it (Tarwin
+  /// section 5.2: the kernel places memory by the firmware node statement).
+  /// Leaf ownership round-robins within the node rather than always landing
+  /// on its first CPU, because the boot memory of one node is still shared
+  /// by every processor of the node. A leaf no node owns entirely — memory
+  /// outside every range, or memory straddling two nodes — and a leaf of a
+  /// node with no CPUs keep the machine-wide round-robin of `assignBoot`:
+  /// no CPU is near them, so spreading them is the exact same placement the
+  /// machine without nodes receives. The topology must cover exactly this
+  /// set's CPU population; a mismatch refuses the whole assignment before
+  /// any leaf is taken, as every other refusal here does.
+  @discardableResult
+  public mutating func assignBoot(nodes: borrowing MemoryNodeTopology) -> Bool {
+    guard nodes.cpuCount == cpuCount else { return false }
+    guard validBootArenaSequence(arenas) else { return false }
+    for index in assignments.indices {
+      guard !assignments[index].assigned else { return false }
+    }
+    let reserveCount = bootContiguousReserveLeafCount(arenaCount: arenas.count)
+    let firstReserve = arenas.count - reserveCount
+    // Round-robin cursors within each node's own CPU list, in fixed inline
+    // storage because nodes are bounded by section 32.
+    var nodeCursors = InlineArray<64, UInt16>(repeating: 0)
+    for arena in arenas.indices {
+      let use: ArenaUse = arena >= firstReserve ? .contiguousReserve : .ordinary
+      var cpu = arena % cpuCount
+      let leaf = arenas[arena]
+      let span = leaf.pageSize * 64
+      if let node = nodes.node(forMemoryBase: leaf.base, length: span) {
+        let population = nodes.cpuCount(ofNode: node)
+        if population != 0 {
+          let position = Int(nodeCursors[node]) % population
+          cpu = nodes.cpu(ofNode: node, position: position)
+          nodeCursors[node] &+= 1
+        }
+      }
+      guard assign(arena, cpu: cpu, use: use) else { return false }
+    }
+    return true
+  }
+
   /// Boot-time composition of one leaf. CPU ownership and reserve use are
   /// immutable because pages already issued under one class must never be
   /// reclassified into another allocator policy.
@@ -349,6 +474,31 @@ public struct PerCPUBuddySet: ~Copyable {
     lastAllocationCPUProbes = 0
     let local = allocateFromClass(cpu: cpu, use: use, order: order)
     if local.ok { return local }
+    if let topology = nodeTopology, let membership = nodeMembership,
+      let ownNode = topology.node(ofCPU: cpu)
+    {
+      // Nodes by distance from the allocating CPU's own, nearest first:
+      // the node itself again for its other CPUs, then every reachable
+      // node before any unreachable one. Inside one node the scan is the
+      // same indexed availability bitmap masked to the node's membership,
+      // so the cost stays a function of the section 32 bounds, not of
+      // memory. A CPU that cannot serve the order loses its bit exactly as
+      // in the machine-wide scan, which is what terminates each node's
+      // walk.
+      for rank in 0..<topology.nodeCount {
+        let candidate = topology.rankedNode(ownNode, position: rank)
+        while let remote = nextAvailableCPUInNode(
+          node: candidate, after: cpu, use: use, order: order, membership: membership)
+        {
+          let result = allocateFromClass(cpu: remote, use: use, order: order)
+          if result.ok { return result }
+          if heads[headIndex(use: use, cpu: remote, order: order)] >= 0 {
+            setHead(use: use, cpu: remote, order: order, to: -1)
+          }
+        }
+      }
+      return Allocation(ok: false, address: 0)
+    }
     while let remote = nextAvailableCPU(after: cpu, use: use, order: order) {
       let result = allocateFromClass(cpu: remote, use: use, order: order)
       if result.ok { return result }
