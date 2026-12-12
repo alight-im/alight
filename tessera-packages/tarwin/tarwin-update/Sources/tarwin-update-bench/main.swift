@@ -565,19 +565,23 @@ for samples in [1_024, 16_384] {
   }
 }
 
-// rv64 hypervisor-entry neutrality is likewise a fixed ten-register sample:
-// hstatus plus hgatp and the eight control registers the entered kernel can
+// rv64 hypervisor-entry neutrality is likewise a fixed twenty-register
+// sample: hstatus plus hgatp and the eight machine control registers, beside
+// the ten-word dormant virtual-supervisor reset image the entered kernel can
 // observe before installing its hypervisor composition.
 for samples in [1_024, 16_384] {
   measure(
     "rv64 trampoline hypervisor residue, \(samples) samples",
-    units: samples * 10, unit: "control word"
+    units: samples * 20, unit: "control word"
   ) {
     var total: UInt64 = 0
     for _ in 0..<samples {
       if SoftRebootTrampolineEntryControl.rv64HypervisorControlNeutral(
         hstatus: 2 << 32, hgatp: 0, hedeleg: 0, hideleg: 0, hvip: 0, hie: 0,
-        hcounteren: 0, henvcfg: 0, hgeie: 0, htimedelta: 0)
+        hcounteren: 0, henvcfg: 0, hgeie: 0, htimedelta: 0),
+        SoftRebootTrampolineEntryControl.rv64GuestSystemStateNeutral(
+          vsstatus: 2 << 32, vsie: 0, vstvec: 0, vsscratch: 0, vsepc: 0,
+          vscause: 0, vstval: 0, vsip: 0, vsatp: 0, vstimecmp: 0)
       {
         total &+= 1
       }
@@ -717,14 +721,15 @@ for samples in [1_024, 16_384] {
 // user-access word and a virtual-count offset, x64's inverted TSD bit inside the wider CR4 proof,
 // exact x64 user/supervisor XSAVE component control, x64 vector-lane,
 // user-key, AMX tile, APX extended-integer, user-wait/monitor, ENQCMD-identity and MPX supervisor-bounds residue, dormant x64 supervisor-key policy, one rv64
-// supervisor counter-enable word, rv64's eager FS/VS boot fields and rv64's
-// seven-word scalar floating-point/vector lane image. The batch sizes show
+// supervisor counter-enable word, rv64's eager FS/VS boot fields, rv64's
+// ten-word dormant virtual-supervisor reset image and rv64's seven-word
+// scalar floating-point/vector lane image. The batch sizes show
 // the proof cost stays proportional to entries
 // validated, never to machine counter count.
 for samples in [1_024, 16_384] {
   measure(
     "trampoline translation/counter/vector-control residue, \(samples) samples",
-    units: samples * 121, unit: "control word"
+    units: samples * 131, unit: "control word"
   ) {
     var total: UInt64 = 0
     for _ in 0..<samples {
@@ -823,6 +828,9 @@ for samples in [1_024, 16_384] {
           cr4Enable: 0),
         SoftRebootTrampolineEntryControl.rv64CounterAccessNeutral(scounteren: 0),
         SoftRebootTrampolineEntryControl.rv64Neutral(senvcfg: 0, sstatus: 0x6600),
+        SoftRebootTrampolineEntryControl.rv64GuestSystemStateNeutral(
+          vsstatus: 2 << 32, vsie: 0, vstvec: 0, vsscratch: 0, vsepc: 0,
+          vscause: 0, vstval: 0, vsip: 0, vsatp: 0, vstimecmp: 0),
         SoftRebootTrampolineEntryControl.rv64FloatingPointVectorStateNeutral(
           floatingPointOr: 0, fcsr: 0, vectorOr: 0, vectorType: 0,
           vectorLength: 0, vectorStart: 0, vectorCSR: 0)

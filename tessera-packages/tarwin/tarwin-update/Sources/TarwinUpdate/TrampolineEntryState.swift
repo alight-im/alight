@@ -2470,18 +2470,44 @@ public enum SoftRebootTrampolineEntryControl {
   /// installed. `hgatp` must be zero so no replaced-kernel second-stage
   /// translation or VMID survives. The interrupt delegation, pending-injection,
   /// interrupt-enable, counter-access, environment-configuration,
-  /// guest-external-interrupt and time-delta controls must all be zero.
-  /// Guest virtual-supervisor register banks are per-machine state destroyed
-  /// when the hypervisor is quiesced, while transient trap-value registers are
-  /// not entry policy; neither belongs in this machine-wide baseline. There is
-  /// no `htvec`: hypervisor-host traps use `stvec`, whose fail-closed
-  /// neutrality is proven separately by `rv64TrapControlNeutral`.
+  /// guest-external-interrupt and time-delta controls must all be zero. The
+  /// dormant virtual-supervisor register bank is separate machine composition
+  /// proved by `rv64GuestSystemStateNeutral`. There is no `htvec`:
+  /// hypervisor-host traps use `stvec`, whose fail-closed neutrality is proven
+  /// separately by `rv64TrapControlNeutral`.
   public static func rv64HypervisorControlNeutral(
     hstatus: UInt64, hgatp: UInt64, hedeleg: UInt64, hideleg: UInt64, hvip: UInt64,
     hie: UInt64, hcounteren: UInt64, henvcfg: UInt64, hgeie: UInt64, htimedelta: UInt64
   ) -> Bool {
     hstatus == UInt64(2) << 32 && hgatp == 0 && hedeleg == 0 && hideleg == 0 && hvip == 0
       && hie == 0 && hcounteren == 0 && henvcfg == 0 && hgeie == 0 && htimedelta == 0
+  }
+
+  /// rv64: whether the inherited dormant virtual-supervisor system register
+  /// bank is exactly the architectural reset image.
+  ///
+  /// These ten samples are the entered kernel's first-instruction `vsstatus`,
+  /// `vsie`, `vstvec`, `vsscratch`, `vsepc`, `vscause`, `vstval`, `vsip`,
+  /// `vsatp` and `vstimecmp` values. Hypervisor quiesce stopping the last vCPU
+  /// does not erase the physical register bank: the trap vector and frame
+  /// words choose or describe a later guest's first exception, the scratch
+  /// word is its context-exchange ownership, `vsatp` names its first-stage
+  /// root and ASID, the interrupt pair is enable and pending composition, and
+  /// the timer compare is a live cursor once a later virtual machine is
+  /// published. The exact boundary is therefore the architectural reset image
+  /// used for a new rv64 vCPU: `vsstatus` carries only UXL = 2 (a 64-bit
+  /// virtual user), translation is Bare, no trap, interrupt or timer residue
+  /// survives and every other word is zero. `htimedelta` is hypervisor policy
+  /// rather than a VS bank register and remains part of
+  /// `rv64HypervisorControlNeutral`.
+  public static func rv64GuestSystemStateNeutral(
+    vsstatus: UInt64, vsie: UInt64, vstvec: UInt64, vsscratch: UInt64,
+    vsepc: UInt64, vscause: UInt64, vstval: UInt64, vsip: UInt64,
+    vsatp: UInt64, vstimecmp: UInt64
+  ) -> Bool {
+    vsstatus == UInt64(2) << 32 && vsie == 0 && vstvec == 0 && vsscratch == 0
+      && vsepc == 0 && vscause == 0 && vstval == 0 && vsip == 0 && vsatp == 0
+      && vstimecmp == 0
   }
 
   /// rv64: whether inherited supervisor and hypervisor state-enable control is

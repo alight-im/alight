@@ -76,7 +76,9 @@ final class KernelProtectedDataBenchmarks: XCTestCase {
     let data = fixture.data
     var cost: UInt64 = 0
     fixture.port.run(cpu: 0) {
-      let entry = UInt64(0x4000_0000) | 1 | 2 | 4 | (UInt64(1) << 63)
+      // The constructor's conservative already-dirty form of an untracked
+      // writable user leaf: publication is the last certain write observation.
+      let entry = UInt64(0x4000_0000) | 1 | 2 | 4 | 0x60 | (UInt64(1) << 63)
       let word = (pages - 1) * 512 + 3
       cost = best(5) {
         for _ in 0..<operations {

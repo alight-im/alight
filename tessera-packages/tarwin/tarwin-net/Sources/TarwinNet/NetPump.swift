@@ -1307,16 +1307,32 @@ public final class NetPump {
 
   /// Inbound demux with the flow already resolved. Wire input parses and
   /// keys a segment once; the per-segment public entry does the same for
-  /// callers that only have the segment.
+  /// callers that only have the segment. The array form borrows its own
+  /// byte view for the arrival, so the hosted surface and the fixed wire
+  /// path share exactly one demux implementation.
   private func input(
     _ segment: TcpSegment, flow: TcpFlow, at now: UInt64,
     admit: (TcpSegment) -> Bool
+  ) -> Bool {
+    segment.withArrival { arrival in
+      inputArrival(arrival, flow: flow, at: now, admit: { (_: TcpArrival) in admit(segment) })
+    }
+  }
+
+  /// Inbound demux of one segment standing in fixed packet memory
+  /// (decision NET-184). The arrival views the packet it was parsed from;
+  /// everything it causes — receive-queue copies, listener promotion,
+  /// acknowledgment obligations — completes inside this serialized pass,
+  /// so the pump never materializes the segment as hosted arrays.
+  private func inputArrival(
+    _ arrival: TcpArrival, flow: TcpFlow, at now: UInt64,
+    admit: (TcpArrival) -> Bool
   ) -> Bool {
     guard let id = table.find(flow) else { return false }
     signalObjects.insert(.connection(id))
     if let binding = connectionTables.subflows[id] { signalObjects.insert(.session(binding.session)) }
     let result = table.withConnection(id) { conn in
-      let accepted = conn.input(segment, at: now, admit: admit)
+      let accepted = conn.input(arrival, at: now, admit: admit)
       // Session subflows: every input drains mapping/control events into
       // the session pipe and pushes the plane's acknowledgment position
       // back down — the ordering contract MpPipe.input defines. From here
@@ -2081,6 +2097,30 @@ public final class NetPump {
     accept: (UInt64, UInt64) -> Void, publish: (NetEgress) -> Bool,
     listenerFilter: ((UInt64) -> Bool)? = nil
   ) -> Bool {
+    segment.withArrival { arrival in
+      inputListeningArrival(
+        arrival, policySegment: { segment }, path: path, interface: interface, epoch: epoch,
+        at: now, permit: permit, initial: initial, initialForPath: initialForPath,
+        canPromote: canPromote, canPromoteListener: canPromoteListener, accept: accept,
+        publish: publish, listenerFilter: listenerFilter)
+    }
+  }
+
+  /// Listener demux of one segment standing in fixed packet memory
+  /// (decision NET-184): the arrival views the wire packet for the whole
+  /// scan, and the array form the composition's admission policy consumes
+  /// is rendered through `policySegment` only when a listener actually
+  /// consults it. Promotion, refusal and accept behavior are exactly those
+  /// of the array form above, which is now only its hosted adapter.
+  private func inputListeningArrival(
+    _ arrival: TcpArrival, policySegment: () -> TcpSegment, path: TcpPath, interface: UInt64,
+    epoch: UInt64, at now: UInt64,
+    permit: (TcpSegment) -> Bool, initial: () -> (UInt32, UInt32?),
+    initialForPath: ((TcpPath) -> (UInt32, UInt32?))?, canPromote: () -> Bool,
+    canPromoteListener: ((UInt64) -> Bool)?,
+    accept: (UInt64, UInt64) -> Void, publish: (NetEgress) -> Bool,
+    listenerFilter: ((UInt64) -> Bool)?
+  ) -> Bool {
     // Token uniqueness queries hit the independent fixed multiset: no
     // snapshot, no scan, and no re-entry into the listener being mutated.
     // Reporting every fresh token as occupied once the half-open allowance
@@ -2099,40 +2139,39 @@ public final class NetPump {
       var filtered = false
       var promoted: TcpListenInput?
       listenerObjects.withListener(id) { listener in
-        segment.withArrival { arrival in
-          promoted = listener.inputPromoting(
-            arrival, path: path, interface: interface, epoch: epoch, at: now,
-            permit: { (_: TcpArrival) in
-              guard permit(segment) else { return false }
-              if let listenerFilter, !listenerFilter(id) {
-                filtered = true
-                return false
-              }
-              return true
-            },
-            initial: { initialForPath?(path) ?? initial() },
-            canPromote: { canPromote() && (canPromoteListener?(id) ?? true) },
-            emit: { p, bytes in
-              self.emitPacket(
-                id, now, self.flow(of: p), self.trafficMarks.contains(id), packetCopy(bytes), publish)
-            },
-            multipathTokenInUse: { token in
-              self.halfOpenMultipathTokenCount >= self.halfOpenMultipathTokenCapacity
-                || multipathTokens.contains(token)
-            }, multipathTokenChange: applyMultipathTokenChange,
-            makeConnection: {
-              path, localNext, peer, payload, capacity, timestampOffset, now, control,
-              multipathResponder, multipathJoinResponder, earlySynReceived in
-              table.makeConnection(
-                accepted: path, localNext: localNext, peer: peer, payload: payload,
-                capacity: capacity, timestampOffset: timestampOffset, now: now, control: control,
-                multipathResponder: multipathResponder,
-                multipathJoinResponder: multipathJoinResponder,
-                earlySynReceived: earlySynReceived)
-            })
-        }
+        promoted = listener.inputPromoting(
+          arrival, path: path, interface: interface, epoch: epoch, at: now,
+          permit: { (_: TcpArrival) in
+            guard permit(policySegment()) else { return false }
+            if let listenerFilter, !listenerFilter(id) {
+              filtered = true
+              return false
+            }
+            return true
+          },
+          initial: { initialForPath?(path) ?? initial() },
+          canPromote: { canPromote() && (canPromoteListener?(id) ?? true) },
+          emit: { p, bytes in
+            self.emitPacket(
+              id, now, self.flow(of: p), self.trafficMarks.contains(id), packetCopy(bytes), publish)
+          },
+          multipathTokenInUse: { token in
+            self.halfOpenMultipathTokenCount >= self.halfOpenMultipathTokenCapacity
+              || multipathTokens.contains(token)
+          }, multipathTokenChange: applyMultipathTokenChange,
+          makeConnection: {
+            path, localNext, peer, payload, capacity, timestampOffset, now, control,
+            multipathResponder, multipathJoinResponder, earlySynReceived in
+            table.makeConnection(
+              accepted: path, localNext: localNext, peer: peer, payload: payload,
+              capacity: capacity, timestampOffset: timestampOffset, now: now, control: control,
+              multipathResponder: multipathResponder,
+              multipathJoinResponder: multipathJoinResponder,
+              earlySynReceived: earlySynReceived)
+          })
       }
-      // Invariant: `withArrival` ran its body, which assigned the result.
+      // Invariant: the listener operation ran its body, which assigned the
+      // result.
       let result = promoted.take()!
       rearmListener(id)
       switch consume result {
@@ -3624,59 +3663,101 @@ public final class NetPump {
       endpointFilter: endpointFilter)
     switch proto {
     case 6:
-      guard var segment = tcpSegment(packet, checksumValidated: checksumValidated)
-      else { return .malformed }
-      if coalescedSegmentSize > 0 {
-        segment.coalescedSegments = tcpTrainSegments(
-          payloadBytes: segment.payload.count, segmentSize: coalescedSegmentSize)
-      }
-      guard let segmentFlow = flow(
-        local: segment.destination, remote: segment.source,
-        localPort: segment.destinationPort, remotePort: segment.sourcePort)
-      else { return .malformed }
-      if let endpointFilter,
-        let id = table.find(segmentFlow),
-        !endpointFilter(.connection(id, session: connectionTables.subflows[id]?.session), packet)
-      {
-        // Dropped on delivery: the connection never sees the segment, so
-        // the peer's retransmission is what recovers it.
-        return .endpointFiltered
-      }
-      if input(segment, flow: segmentFlow, at: now, admit: permit) {
-        // Owed ACKs — the handshake-completing one above all — are offered
-        // in this same pass. Immediate obligations have no timer of their
-        // own, while a delayed obligation either emits now (second segment)
-        // or this pump's rearm publishes its exact deadline. pump() is a
-        // cheap no-op when nothing is presently owed.
-        if let id = table.find(segmentFlow) {
-          pump(id, at: now, publish: publish)
+      // Decode the segment in place (decision NET-184). The old form copied
+      // addresses, option bodies and the cookie of every segment into a
+      // hosted array structure before demux, whether or not anything
+      // claimed the packet; the fixed parser validates one view of the
+      // wire bytes and the arrival carries payload and option bodies where
+      // they lie. The array segment the composition's admission policy
+      // consumes is rendered once, lazily, only when a connection or a
+      // listener actually consults that policy. Every use stays inside the
+      // array's byte-view lifetime.
+      return packet.withPacketBytes { wire -> WireInput in
+        guard let parsed = parseTcpSegment(wire, checksumValidated: checksumValidated)
+        else { return .malformed }
+        let trainSegments =
+          coalescedSegmentSize > 0
+          ? tcpTrainSegments(
+            payloadBytes: parsed.payload.count, segmentSize: coalescedSegmentSize)
+          : 1
+        // Invariant: `parsed` was decoded from `wire`, so its ranges lie
+        // inside the packet and the arrival cannot refuse them.
+        guard let arrival = TcpArrival(parsed, of: wire, coalescedSegments: trainSegments)
+        else { return .malformed }
+        // Demux keys on the parser's inline addresses directly: wire input
+        // always satisfies the tuple form, so no rendering or validation
+        // failure path belongs here.
+        let segmentFlow = TcpFlow(
+          local: parsed.destination, remote: parsed.source,
+          localPort: parsed.destinationPort, remotePort: parsed.sourcePort)
+        var rendered: TcpSegment?
+        func policySegment() -> TcpSegment {
+          if let rendered { return rendered }
+          var copy = TcpSegment(parsed, of: packet)
+          // The rendered form is exactly the segment the old decode handed
+          // the policy, coalesced train cardinality included.
+          copy.coalescedSegments = trainSegments
+          rendered = copy
+          return copy
         }
-        return .connection
+        if let endpointFilter,
+          let id = table.find(segmentFlow),
+          !endpointFilter(.connection(id, session: connectionTables.subflows[id]?.session), packet)
+        {
+          // Dropped on delivery: the connection never sees the segment, so
+          // the peer's retransmission is what recovers it.
+          return .endpointFiltered
+        }
+        if inputArrival(
+          arrival, flow: segmentFlow, at: now, admit: { (_: TcpArrival) in
+            permit(policySegment())
+          })
+        {
+          // Owed ACKs — the handshake-completing one above all — are offered
+          // in this same pass. Immediate obligations have no timer of their
+          // own, while a delayed obligation either emits now (second segment)
+          // or this pump's rearm publishes its exact deadline. pump() is a
+          // cheap no-op when nothing is presently owed.
+          if let id = table.find(segmentFlow) {
+            pump(id, at: now, publish: publish)
+          }
+          return .connection
+        }
+        guard
+          let path = TcpPath(
+            local: parsed.destination, remote: parsed.source,
+            localPort: parsed.destinationPort, remotePort: parsed.sourcePort, mtu: mtu)
+        else { return .undeliverable }
+        let listening = inputListeningArrival(
+          arrival, policySegment: policySegment, path: path, interface: UInt64(interface),
+          epoch: epoch, at: now,
+          permit: permit, initial: initial, initialForPath: initialForPath,
+          canPromote: canPromote, canPromoteListener: canPromoteListener, accept: accept,
+          publish: publish,
+          listenerFilter: endpointFilter.map { filter in { filter(.listener($0), packet) } })
+        if listening { return .listener }
+        // No connection, no listener: RFC 793 §3.4 reset, paced like all
+        // egress. writeTcpReset itself declines resets in response to
+        // resets. The reply is encoded once, directly into the array the
+        // hosted publication boundary owns — the reset never consults the
+        // admission policy, so this path renders nothing.
+        var reply = [UInt8](repeating: 0, count: tcpResetLength(parsed.family))
+        let owed = reply.withUnsafeMutableBytes { raw in
+          var writer = PacketWriter(raw)
+          return writeTcpReset(
+            TcpResetCause(parsed), hops: 64, checksumOffload: tcpChecksumOffload, to: &writer)
+        }
+        if owed {
+          let flow = flowKey(
+            source: parsed.destination, destination: parsed.source,
+            sourcePort: parsed.destinationPort, destinationPort: parsed.sourcePort,
+            transportProtocol: 6)
+          let notBefore = scheduleFlowPacer(flow, bytes: UInt32(reply.count), now: now)
+          _ = publish(
+            NetEgress(connection: 0, bytes: reply, notBefore: notBefore, flow: flow, background: false))
+        }
+        return .undeliverable
       }
-      guard
-        let path = TcpPath(
-          local: segment.destination, remote: segment.source,
-          localPort: segment.destinationPort, remotePort: segment.sourcePort, mtu: mtu)
-      else { return .undeliverable }
-      let listening = inputListening(
-        segment, path: path, interface: UInt64(interface), epoch: epoch, at: now,
-        permit: permit, initial: initial, initialForPath: initialForPath,
-        canPromote: canPromote, canPromoteListener: canPromoteListener, accept: accept,
-        publish: publish,
-        listenerFilter: endpointFilter.map { filter in { filter(.listener($0), packet) } })
-      if listening { return .listener }
-      // No connection, no listener: RFC 793 §3.4 reset, paced like all
-      // egress. tcpResetPacket itself declines resets in response to resets.
-      if let reply = tcpResetPacket(segment, hops: 64, checksumOffload: tcpChecksumOffload) {
-        let flow = flowKey(
-          family: segment.family, source: segment.destination, destination: segment.source,
-          sourcePort: segment.destinationPort, destinationPort: segment.sourcePort,
-          transportProtocol: 6)
-        let notBefore = scheduleFlowPacer(flow, bytes: UInt32(reply.count), now: now)
-        _ = publish(
-          NetEgress(connection: 0, bytes: reply, notBefore: notBefore, flow: flow, background: false))
-      }
-      return .undeliverable
     case 17:
       // The wire codec validates the UDP checksum in software unless the
       // driver’s receive offload already proved it — checksumValidated

@@ -1129,6 +1129,30 @@ final class PageTableEntryValidationTests: XCTestCase {
         largeUntrackedDirty & ~dirty, .x64, depth: 1,
         space: .user, role: .anonymous))
 
+    // The conservative already-dirty publication form is not anonymous-only
+    // ownership: the translation format publishes every untracked writable
+    // user leaf with D set whatever its backing, hardware never clears the
+    // bit, and the only re-arming edit is defined for a marked leaf. A
+    // writable unmarked user leaf with D clear is foreign state over guest
+    // RAM and device backing exactly as over anonymous memory. The exact
+    // device memory type is still required for device backing.
+    XCTAssertTrue(allowed(untrackedDirty, .x64, space: .user, role: .guestRam))
+    XCTAssertFalse(allowed(untrackedClean, .x64, space: .user, role: .guestRam))
+    let deviceUntrackedDirty = (untrackedDirty & ~UInt64(0x98)) | (UInt64(1) << 4) | (UInt64(1) << 3)
+    XCTAssertTrue(allowed(deviceUntrackedDirty, .x64, space: .user, role: .deviceMemory))
+    XCTAssertFalse(
+      allowed(deviceUntrackedDirty & ~dirty, .x64, space: .user, role: .deviceMemory))
+    XCTAssertFalse(
+      allowed(untrackedDirty, .x64, space: .user, role: .deviceMemory))
+    // Supervisor publication is outside the rule: kernel constructors publish
+    // writable leaves with D clear and hardware alone sets it, so both values
+    // remain live kernel state in either backing role.
+    XCTAssertTrue(
+      allowed(x64(address: page, writable: true), .x64, space: .kernel, role: .kernelData))
+    XCTAssertTrue(
+      allowed(
+        x64(address: page, writable: true) | dirty, .x64, space: .kernel, role: .kernelData))
+
     let sealedTracked = x64(address: page, user: true) | marker
     XCTAssertTrue(allowed(sealedTracked, .x64, space: .user, role: .anonymous))
     XCTAssertFalse(allowed(sealedTracked, .x64, space: .user, role: .guestRam))

@@ -59,6 +59,10 @@ private func x64Entry(
   if writable { word |= 2 }
   if user { word |= 4 }
   if !executable { word |= UInt64(1) << 63 }
+  // An untracked writable user leaf publishes in the conservative
+  // already-dirty form: publication is the last certain write observation,
+  // so the constructor carries the accessed and dirty bits.
+  if user, writable, !executable { word |= 0x60 }
   return word
 }
 

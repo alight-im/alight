@@ -1280,6 +1280,78 @@ final class NetPumpWireTests: XCTestCase {
     corrupted[30] ^= 0xff  // flip a TCP header byte past the IP header
     XCTAssertEqual(wireInput(pump, corrupted, at: 6), .malformed)
   }
+
+  func testWireAdmissionPolicyObservesRenderedSegmentFacts() {
+    // The wire path decodes segments in fixed packet memory; the array
+    // segment a composition admission policy consumes is rendered lazily
+    // from the same parse. Every fact the policy reads must be the wire's.
+    let pump = NetPump(capacity: 4)
+    let id = pump.add(connection())!
+    let sink = BoxSink()
+    pump.connect(id, at: 0) { e in sink.publish(e) }
+    let syn = tcpSegment(wire(70, [], flags: 18, ack: 1001, window: 64))!
+    XCTAssertTrue(pump.input(syn, at: 1))
+    var consulted: [TcpSegment] = []
+    let data = wire(71, [9, 8, 7], flags: 24, ack: 1001, window: 64)
+    let result = pump.inputWire(
+      data, interface: 5, epoch: 9, mtu: 1500, at: 2,
+      permit: { segment in
+        consulted.append(segment)
+        return true
+      },
+      initial: { (77, nil) }, canPromote: { true },
+      accept: { _, _ in }, datagramPermit: { _, _, _ in true },
+      publish: { e in sink.publish(e) })
+    XCTAssertEqual(result, .connection)
+    guard consulted.count == 1 else { return XCTFail("consulted \(consulted.count) times") }
+    let policy = consulted[0]
+    XCTAssertEqual(policy.source, peer)
+    XCTAssertEqual(policy.destination, local)
+    XCTAssertEqual(policy.sourcePort, 80)
+    XCTAssertEqual(policy.destinationPort, 0x8144)
+    XCTAssertEqual(policy.sequence, 71)
+    XCTAssertEqual(policy.ack, 1001)
+    XCTAssertEqual(policy.flags, 24)
+    XCTAssertEqual(Array(policy.payload), [9, 8, 7])
+  }
+
+  func testWireResetPathNeverConsultsAdmissionPolicy() {
+    // A segment no connection and no listener claims is answered by the
+    // RFC 793 reset, which is encoded straight from the in-place parse:
+    // the composition's admission policy belongs to delivery, so the reset
+    // path never consults it and never renders the array segment.
+    let pump = NetPump(capacity: 4)
+    var consultations = 0
+    let sink = BoxSink()
+    let syn = wire(500, [], flags: 2, ack: 0, window: 64)
+    let result = pump.inputWire(
+      syn, interface: 5, epoch: 9, mtu: 1500, at: 7,
+      permit: { _ in
+        consultations += 1
+        return true
+      },
+      initial: { (77, nil) }, canPromote: { true },
+      accept: { _, _ in }, datagramPermit: { _, _, _ in true },
+      publish: { e in sink.publish(e) })
+    XCTAssertEqual(result, .undeliverable)
+    XCTAssertEqual(consultations, 0)
+    guard sink.packets.count == 1 else { return XCTFail("published \(sink.packets.count)") }
+    let reset = sink.packets[0].bytes
+    XCTAssertEqual(reset.count, 40)  // v4 header plus minimal TCP header
+    // Addresses swap: the reset answers from the segment's destination.
+    XCTAssertEqual(Array(reset[12..<16]), local)
+    XCTAssertEqual(Array(reset[16..<20]), peer)
+    // Ports swap likewise: local 0x8144 first, then peer 80.
+    XCTAssertEqual(reset[20], 0x81)
+    XCTAssertEqual(reset[21], 0x44)
+    XCTAssertEqual(reset[22], 0)
+    XCTAssertEqual(reset[23], 80)
+    // A SYN is not an ACK: the reset is RST|ACK with sequence zero and
+    // acknowledgement of the SYN's consumed sequence space.
+    XCTAssertEqual(reset[33] & 0x3f, 0x14)
+    XCTAssertEqual(Array(reset[24..<28]), [0, 0, 0, 0])
+    XCTAssertEqual(Array(reset[28..<32]), [0, 0, 1, 0xf5])  // 501
+  }
 }
 
 final class NetPumpIcmpGenerationTests: XCTestCase {

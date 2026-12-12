@@ -953,6 +953,17 @@ func busyWait(nanoseconds wait: UInt64) {
         hideleg: probe_evidence(36), hvip: probe_evidence(37), hie: probe_evidence(38),
         hcounteren: probe_evidence(39), henvcfg: probe_evidence(40), hgeie: probe_evidence(41),
         htimedelta: probe_evidence(42))
+      // The physical virtual-supervisor register bank survives hypervisor
+      // quiesce. The old kernel arms a valid nonzero dormant guest image,
+      // including an in-past timer compare; only exact reset composition —
+      // UXL=2 alone in vsstatus and zero in the other nine words — proves
+      // that no replaced-kernel guest state becomes live with a later VM.
+      && SoftRebootTrampolineEntryControl.rv64GuestSystemStateNeutral(
+        vsstatus: probe_evidence(68), vsie: probe_evidence(69),
+        vstvec: probe_evidence(70), vsscratch: probe_evidence(71),
+        vsepc: probe_evidence(72), vscause: probe_evidence(73),
+        vstval: probe_evidence(74), vsip: probe_evidence(75),
+        vsatp: probe_evidence(76), vstimecmp: probe_evidence(77))
       // scounteren is the supervisor half of the same counter grant and is
       // independent of hcounteren's hypervisor half above.
       && SoftRebootTrampolineEntryControl.rv64CounterAccessNeutral(scounteren: probe_evidence(45))

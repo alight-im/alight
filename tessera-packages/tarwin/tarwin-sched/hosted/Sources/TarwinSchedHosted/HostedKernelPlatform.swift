@@ -1392,11 +1392,12 @@ public enum HostedKernelSchedulerPlatform<Owner: HostedKernelSchedulerOwner>: Ke
         sourceNeed: nil, destinationNeed: nil)
     }
 
-    // On the destination owner migration, projection publication and the
-    // architectural comparator repair are one serialized operation. The
-    // repair happens even when validation refuses destructive export,
-    // exactly as the destination-owner system-clock migration form requires;
-    // foreign destinations instead consume the remote need below.
+    // On the destination owner migration, destructive export, projection
+    // publication and the architectural comparator repair are one serialized
+    // operation through the destination-owner system-clock form. The repair
+    // happens even when validation refuses destructive export, exactly as
+    // that form requires; foreign destinations instead consume the remote
+    // need below because one CPU never writes another CPU's comparator.
     guard let sourceKey = Owner.deepTimerSleepTimerSource(on: sourceCPU),
       let destinationKey = Owner.deepTimerSleepTimerSource(on: destinationCPU),
       let sourceIdentity = kernelSchedulerSleepQueueIdentity(on: sourceCPU),
@@ -1414,15 +1415,36 @@ public enum HostedKernelSchedulerPlatform<Owner: HostedKernelSchedulerOwner>: Ke
           moved: 0, remaining: sourceQueue.count, refused: true),
         sourceNeed: nil, destinationNeed: nil)
     }
-    let remote = unsafe plan.migrateAndRemoteNeed(
+    if machine.currentCPU == destinationCPU {
+      var hardware = HostedKernelDeadlineHardware<Owner>(machine: machine)
+      let replanned = unsafe plan.migrateAndReplan(
+        sourceQueue: &sourceQueue, destinationQueue: &destinationQueue,
+        sourceLane: &sourceLane.pointee, destinationLane: &destinationLane.pointee,
+        clock: clock, counter: counter, hardware: &hardware, output: output)
+      let batch = replanned.mutation
+      guard batch.moved != 0 else {
+        return DeepSystemClockMigrationRemote(
+          batch: batch, sourceNeed: nil, destinationNeed: nil)
+      }
+      // The destination lane's hardware was repaired in the same serialized
+      // operation, so its exact post-repair evidence is ordinarily quiet:
+      // the scheduler must not pay a self-interrupt for a comparator that is
+      // already exact. When the repair itself was refused or lost the lane
+      // records that uncertainty and the evidence below is a real kick, so
+      // the owner's next settle closes the hole rather than hiding it. The
+      // source CPU's hardware is never touched here; its need remains the
+      // foreign evidence the scheduler owes that owner.
+      return DeepSystemClockMigrationRemote(
+        batch: batch,
+        sourceNeed: deepRemoteComparatorNeed(
+          clock: clock, lane: sourceLane.pointee, counter: counter),
+        destinationNeed: deepRemoteComparatorNeed(
+          clock: clock, lane: destinationLane.pointee, counter: counter))
+    }
+    return unsafe plan.migrateAndRemoteNeed(
       sourceQueue: &sourceQueue, destinationQueue: &destinationQueue,
       sourceLane: &sourceLane.pointee, destinationLane: &destinationLane.pointee,
       clock: clock, counter: counter, output: output)
-    if machine.currentCPU == destinationCPU {
-      var hardware = HostedKernelDeadlineHardware<Owner>(machine: machine)
-      _ = unsafe destinationLane.pointee.replanComparator(clock: clock, hardware: &hardware)
-    }
-    return remote
   }
 
   /// The hosted owner carries the pinned lanes and stable scheduler keys; the

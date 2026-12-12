@@ -94,6 +94,32 @@ _start:
     sd t1, 328(t0)
     csrr t1, htimedelta
     sd t1, 336(t0)
+    /* The dormant virtual-supervisor register bank at the same first
+     * instruction.  These ten words are sampled before the entered image
+     * installs any trap or virtual-machine composition: their exact reset
+     * boundary is UXL=2 alone in vsstatus and zero elsewhere, because a bank
+     * left by the replaced hypervisor becomes live again with a later guest
+     * publication rather than ceasing to exist when the last vCPU stops. */
+    csrr t1, vsstatus
+    sd t1, 544(t0)
+    csrr t1, vsie
+    sd t1, 552(t0)
+    csrr t1, vstvec
+    sd t1, 560(t0)
+    csrr t1, vsscratch
+    sd t1, 568(t0)
+    csrr t1, vsepc
+    sd t1, 576(t0)
+    csrr t1, vscause
+    sd t1, 584(t0)
+    csrr t1, vstval
+    sd t1, 592(t0)
+    csrr t1, vsip
+    sd t1, 600(t0)
+    csrr t1, vsatp
+    sd t1, 608(t0)
+    csrr t1, vstimecmp
+    sd t1, 616(t0)
     /* The trap vector and supervisor interrupt-enable file at the same
      * first instruction.  They are recorded before this image installs its
      * own trap composition below. */
@@ -370,12 +396,15 @@ function probe_enter_trampoline
     csrw hgatp, t1
     li t1, 1
     csrw hedeleg, t1
-    li t1, 4
+    li t1, 0x444                  /* delegate the three virtual interrupt causes */
     csrw hideleg, t1
+    li t1, 4
     csrw hvip, t1
     csrw hie, t1
     li t1, 1
     csrw hcounteren, t1
+    slli t1, t1, 63
+    ori t1, t1, 1                 /* STCE and FIOM */
     csrw henvcfg, t1
     /* Positive guest state-enable residue in architectural control bits.
      * These words are WARL: a control the machine does not implement reads
@@ -395,13 +424,47 @@ function probe_enter_trampoline
     csrw hgeie, t1
     li t1, 0x1000
     csrw htimedelta, t1
+    /* Positive dormant virtual-supervisor bank residue.  None of these
+     * controls executes while V=0, so the old kernel can arm the complete
+     * architectural image without changing the few instructions before the
+     * jump.  vsstatus keeps the mandatory UXL baseline beside dirty FS/VS,
+     * SIE/SPP and SUM residue; the vector is aligned direct mode, vsepc has
+     * IALIGN=16 form, vsie/vsip use the three defined supervisor interrupt
+     * positions, and vsatp is a valid Sv39 image.  The nonzero timer compare
+     * is deliberately in the past so pending timer evidence is positive too.
+     * Every word must be restored by the copied trampoline rather than
+     * inherited as a stopped guest that no quiesce operation can erase. */
+    li t1, 0x200046702            /* UXL=2, FS/VS dirty, SIE, SPP and SUM */
+    csrw vsstatus, t1
+    li t1, 0x222                  /* SSIE, STIE and SEIE */
+    csrw vsie, t1
+    lla t1, probe_trap
+    andi t1, t1, -4               /* direct mode */
+    csrw vstvec, t1
+    li t1, 0x1000
+    csrw vsscratch, t1
+    li t1, 0x4000
+    csrw vsepc, t1
+    li t1, 1
+    slli t1, t1, 63
+    addi t1, t1, 9                /* interrupt bit with supervisor external cause */
+    csrw vscause, t1
+    li t1, 0x5a5a5a5a
+    csrw vstval, t1
+    li t1, 1
+    csrw vstimecmp, t1
+    li t1, 0x222                  /* SSIP, STIP and SEIP where writable */
+    csrw vsip, t1
+    li t1, 8
+    slli t1, t1, 60               /* Sv39 */
+    csrw vsatp, t1
     /* Positive trap-control residue.  Interrupts remain globally disabled
-     * and no pending source is armed, so these bits cannot fire in the jump;
-     * they prove the copied trampoline removed the old kernel's vector and
-     * interrupt-enable policy rather than observing reset state.  The live
-     * kernel stack pointer in sscratch is positive trap-context ownership:
-     * a first trap in the replacement kernel would otherwise exchange tp
-     * with memory whose ownership ended at the jump. */
+     * and no supervisor pending source is armed, so these bits cannot fire
+     * in the jump; they prove the copied trampoline removed the old kernel's
+     * vector and interrupt-enable policy rather than observing reset state.
+     * The live kernel stack pointer in sscratch is positive trap-context
+     * ownership: a first trap in the replacement kernel would otherwise
+     * exchange tp with memory whose ownership ended at the jump. */
     lla t1, probe_trap
     csrw stvec, t1
     csrw sscratch, sp

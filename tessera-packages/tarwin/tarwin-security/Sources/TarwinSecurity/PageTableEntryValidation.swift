@@ -1180,18 +1180,25 @@ public func pageTableEntryWriteAllowed(
     // machine dirty evidence. It has the same ordinary user-data backing
     // boundary as rv64 bit 8: anonymous memory, not guest RAM or an immutable
     // or kernel-owned frame that never entered writeback/copy-out ownership.
-    // Without the mark, a writable ordinary anonymous leaf is untracked. The
-    // translation format publishes such a leaf in the conservative
-    // already-dirty form because publication itself is the last certain write
-    // observation, and no owner later clears evidence it is not tracking. A
-    // writable unmarked leaf with D clear is therefore not live conservative
-    // state and must not be reinterpreted as exact clean evidence. The
-    // control-flow W-clear/D-set encoding is outside this ordinary writable
-    // data lifecycle.
+    // Without the mark, a writable user leaf is untracked whatever its
+    // backing. The translation format publishes every untracked writable user
+    // leaf in the conservative already-dirty form — anonymous data, guest RAM
+    // and device objects alike — because publication itself is the last
+    // certain write observation, hardware never clears the bit, and the only
+    // re-arming edit is defined for a marked leaf. Dirty sealing clears the
+    // write bit and the dirty bit together because the W-clear/D-set pair is
+    // the shadow-stack encoding, and a protection downgrade constructs its
+    // read-only replacement whole rather than carrying dirty evidence across.
+    // A writable unmarked user leaf with D clear is therefore foreign state
+    // in every backing role, not live conservative evidence and not exact
+    // clean evidence. The control-flow W-clear/D-set encoding is outside this
+    // ordinary writable data lifecycle, and supervisor publication is outside
+    // it as well: kernel constructors publish writable leaves with D clear
+    // and hardware alone sets it, so both values remain live kernel state.
     if architecture == .x64 {
       if bit(word, 11) {
         guard role == .anonymous else { return false }
-      } else if user, role == .anonymous, bit(word, 1) {
+      } else if user, bit(word, 1) {
         guard bit(word, 6) else { return false }
       }
     }

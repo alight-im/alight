@@ -954,11 +954,11 @@ import Testing
     #expect(!neutral(idr: 0, count: 1))
 
     #expect(neutral(v2: 1, idr: 1 << 17, count: 0))
-    #expect(neutral(v2: 1, el3: 1, idr: 1 << 17, ctl2: UInt64(1) << 63,
-      ctl1: UInt64(1) << 63, count: 0))
-    #expect(!neutral(v2: 1, idr: 1 << 17, ctl2: 1 << 58, count: 0))
-    #expect(!neutral(v2: 1, idr: 1 << 17, vidcr: 1 << 12, count: 0))
-    #expect(!neutral(v2: 1, idr: 1 << 17, vidsr: 0x82, count: 0))
+    #expect(neutral(el3: 1, v2: 1, idr: 1 << 17, count: 0,
+      ctl2: UInt64(1) << 63, ctl1: UInt64(1) << 63))
+    #expect(!neutral(v2: 1, idr: 1 << 17, count: 0, ctl2: 1 << 58))
+    #expect(!neutral(v2: 1, idr: 1 << 17, count: 0, vidcr: 1 << 12))
+    #expect(!neutral(v2: 1, idr: 1 << 17, count: 0, vidsr: 0x82))
 
     maps[0] = 1
     #expect(!neutral())
@@ -2109,6 +2109,39 @@ import Testing
     exact = exact && !neutral(henvcfg: 1)
     exact = exact && !neutral(hgeie: 2)
     exact = exact && !neutral(htimedelta: 1)
+    #expect(exact)
+  }
+
+  /// The dormant virtual-supervisor bank is exact reset state rather than
+  /// zeroed noise: vsstatus must retain the mandatory 64-bit UXL baseline,
+  /// while every trap, interrupt, translation, scratch and timer word is zero.
+  /// One surviving bit in any independent word fails entry.
+  @Test func rv64GuestSystemStateNeutralStateIsExact() {
+    func neutral(
+      vsstatus: UInt64 = 2 << 32, vsie: UInt64 = 0, vstvec: UInt64 = 0,
+      vsscratch: UInt64 = 0, vsepc: UInt64 = 0, vscause: UInt64 = 0,
+      vstval: UInt64 = 0, vsip: UInt64 = 0, vsatp: UInt64 = 0,
+      vstimecmp: UInt64 = 0
+    ) -> Bool {
+      SoftRebootTrampolineEntryControl.rv64GuestSystemStateNeutral(
+        vsstatus: vsstatus, vsie: vsie, vstvec: vstvec, vsscratch: vsscratch,
+        vsepc: vsepc, vscause: vscause, vstval: vstval, vsip: vsip,
+        vsatp: vsatp, vstimecmp: vstimecmp)
+    }
+    var exact = neutral()
+    exact = exact && !neutral(vsstatus: 0)
+    exact = exact && !neutral(vsstatus: (2 << 32) | 2)
+    exact = exact && !neutral(vsstatus: (2 << 32) | 0x6600)
+    exact = exact && !neutral(vsie: 2)
+    exact = exact && !neutral(vstvec: 0x1000)
+    exact = exact && !neutral(vsscratch: 1)
+    exact = exact && !neutral(vsepc: 0x4000)
+    exact = exact && !neutral(vscause: (1 << 63) | 9)
+    exact = exact && !neutral(vstval: 1)
+    exact = exact && !neutral(vsip: 1 << 5)
+    exact = exact && !neutral(vsatp: 1)
+    exact = exact && !neutral(vsatp: UInt64(8) << 60)
+    exact = exact && !neutral(vstimecmp: 1)
     #expect(exact)
   }
 

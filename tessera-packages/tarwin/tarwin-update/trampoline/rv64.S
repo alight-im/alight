@@ -8,9 +8,9 @@
  * in the kernel entry state of section 6.6: S-mode, satp = 0, interrupts
  * disabled, a0 = hart identifier, a1 = physical address of the boot
  * information block.  Trap-vector, supervisor-scratch, interrupt-enable,
- * control-flow, hypervisor, state-enable, memory-access/endianness,
- * cache-maintenance/I/O-fence and supervisor-access control of the kernel
- * being replaced is neutralized
+ * control-flow, hypervisor and dormant virtual-supervisor system state,
+ * state-enable, memory-access/endianness, cache-maintenance/I/O-fence and
+ * supervisor-access control of the kernel being replaced is neutralized
  * before the branch, scalar floating-point and vector lane state is erased,
  * the FS/VS fields are restored to tarboot's exact eager Dirty handoff, and
  * the branch history and return-stack predictions trained before the jump
@@ -141,6 +141,13 @@ tarwin_soft_reboot_trampoline:
     csrw hstatus, t3
     hfence.vvma zero, zero
     csrw hgatp, zero
+    /* HFENCE.VVMA applies only to the VMID current when it executes.  The
+     * first fence evicts the outgoing virtual machine's VS-stage entries;
+     * this second fence is required independently because installing VMID
+     * zero can otherwise expose entries left by an earlier use of that VMID.
+     * HFENCE.GVMA does not architecturally guarantee removal from a separate
+     * VS-stage translation cache. */
+    hfence.vvma zero, zero
     hfence.gvma zero, zero
     csrw hedeleg, zero
     csrw hideleg, zero
@@ -154,6 +161,34 @@ tarwin_soft_reboot_trampoline:
     csrw 0x60f, zero
     csrw hgeie, zero
     csrw htimedelta, zero
+    /* The virtual-supervisor register bank is dormant machine composition,
+     * not per-guest memory that ceased to exist when hypervisor quiesce
+     * stopped the last vCPU.  vstvec and the trap-frame words choose or
+     * describe a later guest's first exception, vsscratch is that machine's
+     * context-exchange ownership word, vsatp names its first-stage root and
+     * ASID, vsie/vsip are its interrupt-enable and pending composition, and
+     * vstimecmp is its architectural timer cursor.  A surviving image is not
+     * initial machine state: it becomes live again when the entered kernel
+     * publishes a virtual machine, exactly like the dormant non-host bank of
+     * the other reference architectures.  hvip/hie are already closed above,
+     * so no injected or timer interrupt can be delivered while the compare
+     * and pending words are erased.  Their write order is the architecture's
+     * guest-state publication order.  The exact handoff is the architectural
+     * reset image used for a new rv64 vCPU: UXL=2 in vsstatus, translation
+     * Bare, no interrupt or trap residue and no timer compare.  Tarwin's
+     * admitted machine profile makes the H extension and Sstc mandatory, so
+     * these accesses are unconditional rather than feature-probed here. */
+    csrw vstimecmp, zero
+    csrw vsatp, zero
+    csrw vsip, zero
+    csrw vstval, zero
+    csrw vscause, zero
+    csrw vsepc, zero
+    csrw vsscratch, zero
+    csrw vstvec, zero
+    csrw vsie, zero
+    li t3, 0x200000000            /* UXL = 2: the mandatory 64-bit reset image */
+    csrw vsstatus, t3
     /* scounteren is the supervisor half of counter-access policy, distinct
      * from hcounteren's hypervisor half above: its time/cycle/instret grants
      * belong to the kernel being replaced.  Zero fails closed until the
