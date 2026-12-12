@@ -612,20 +612,20 @@ import Foundation
     /// `unregister`: a stale mount is lazily unmounted, then the backing
     /// folder's data moves back into `root`.
     public func unregister(root: URL, id workspaceId: String, files: URL?) async throws {
-      unmountStale(root)
+      await unmountStale(root)
       try releaseBacking(root: root, files: files)
     }
 
     /// `unmount_stale`: a workspace left mounted by a daemon that stopped.
-    func unmountStale(_ root: URL) {
-      let process = Process()
-      process.executableURL = URL(fileURLWithPath: "/usr/bin/fusermount3")
-      process.arguments = ["-u", "-z", root.path(percentEncoded: false)]
-      process.standardOutput = FileHandle.nullDevice
-      process.standardError = FileHandle.nullDevice
+    /// The unmount itself talks to the same kernel mount that may be
+    /// wedged, so it is bounded: the daemon must never join the caller it
+    /// is trying to free in an uninterruptible wait.
+    func unmountStale(_ root: URL) async {
       do {
-        try process.run()
-        process.waitUntilExit()
+        _ = try await runBoundedProcess(
+          "/usr/bin/fusermount3",
+          ["-u", "-z", root.path(percentEncoded: false)],
+          limit: .seconds(10))
       } catch {
         // Rust ignores the whole outcome; keep ignoring it, but not
         // silently — a stale mount that cannot be removed is worth a line.
@@ -641,7 +641,7 @@ import Foundation
       guard let files = state.filesURL else {
         throw ClientError("this workspace has no backing folder; mount it again")
       }
-      unmountStale(state.rootURL)
+      await unmountStale(state.rootURL)
       do {
         try FileManager.default.createDirectory(at: state.rootURL, withIntermediateDirectories: true)
       } catch {
@@ -723,12 +723,24 @@ import Foundation
 
     deinit {
       precondition(sessionAddress != 0 && contextAddress != 0)
-      let session = OpaquePointer(bitPattern: sessionAddress)
-      let context = UnsafeMutableRawPointer(bitPattern: contextAddress)!
-      // Joins every worker first: after this returns no callback can still
-      // hold `context`, so the driver may go.
-      cairn_fuse_unmount(session)
-      Unmanaged<FuseDriver>.fromOpaque(context).release()
+      let sessionAddress = self.sessionAddress
+      let contextAddress = self.contextAddress
+      // Joining the workers waits on the kernel mount being removed. That
+      // wait can outlive every cancellation when the mount is already
+      // wedged, so it must never happen on the thread releasing the
+      // connection (often Swift's cooperative executor). The teardown
+      // finishes on its own thread instead; only after every worker is
+      // joined does the driver go, so no callback can use it late. A mount
+      // wedged strongly enough to keep even this thread costs one thread,
+      // never the daemon or the caller asking it to unmount.
+      Thread.detachNewThread {
+        guard
+          let session = OpaquePointer(bitPattern: sessionAddress),
+          let context = UnsafeMutableRawPointer(bitPattern: contextAddress)
+        else { return }
+        cairn_fuse_unmount(session)
+        Unmanaged<FuseDriver>.fromOpaque(context).release()
+      }
     }
   }
 

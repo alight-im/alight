@@ -20,6 +20,7 @@
 //! Port of `client/src/backing.rs`.
 
 import CairnAPIExternalFramework
+import Dispatch
 import Foundation
 
 #if canImport(Darwin)
@@ -879,12 +880,35 @@ private final class ResumeOnce<Value: Sendable>: @unchecked Sendable {
   }
 }
 
+/// `duration` from now as a dispatch deadline, clamped only where the
+/// machine representation cannot hold it. The watchdogs using this must
+/// keep their meaning at the small durations mount operations use; the
+/// clamp is overflow protection, never the intended timeout.
+func dispatchDeadline(after duration: Duration) -> DispatchTime {
+  let components = duration.components
+  guard components.seconds > 0 || components.attoseconds > 0 else { return DispatchTime.now() }
+  let nanosecondPart = components.attoseconds / 1_000_000_000
+  let nanosecondsPerSecond: Int64 = 1_000_000_000
+  let maximum = Int64(Int.max)
+  guard components.seconds < (maximum - nanosecondPart) / nanosecondsPerSecond else {
+    return DispatchTime.now() + .nanoseconds(Int.max)
+  }
+  return DispatchTime.now()
+    + .nanoseconds(Int(components.seconds * nanosecondsPerSecond + nanosecondPart))
+}
+
 /// `body` with a hard upper bound on the wait: past `limit` the caller
 /// gets `timeout` even if the work never answers. The worker is cancelled
 /// then — every wait inside it is cancellable (a request, a sleep) — but
 /// the caller does not depend on that: whatever a stuck worker still does
 /// finishes in the background and is dropped, so even a wait that cannot
 /// be cancelled never again wedges the kernel caller.
+///
+/// The watchdog is a dispatch timer, not another task on Swift's
+/// cooperative executor. A worker stuck in a synchronous kernel call keeps
+/// its cooperative thread; enough of those would otherwise starve the very
+/// timeout task meant to bound them, recreating the uninterruptible wedge
+/// one level up.
 func withinBoundedWait<T: Sendable, Timeout: Error & Sendable>(
   _ limit: Duration, timeout failure: Timeout,
   _ body: @escaping @Sendable () async throws -> T
@@ -897,11 +921,12 @@ func withinBoundedWait<T: Sendable, Timeout: Error & Sendable>(
       once.finish(.failure(error))
     }
   }
-  let watchdog = Task {
-    do { try await Task.sleep(for: limit) } catch { return }
+  let watchdog = DispatchWorkItem {
     worker.cancel()
     once.finish(.failure(failure))
   }
+  DispatchQueue.global(qos: .userInitiated).asyncAfter(
+    deadline: dispatchDeadline(after: limit), execute: watchdog)
   let result = await once.value()
   watchdog.cancel()
   return try result.get()

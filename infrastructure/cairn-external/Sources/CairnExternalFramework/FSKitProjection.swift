@@ -160,47 +160,19 @@ import Foundation
     return firstStatus.st_dev == secondStatus.st_dev
   }
 
-  /// Runs a system tool without blocking the caller's thread, and kills it
-  /// when it takes longer than `limit` (a `mount` or `umount` waiting on a
-  /// file system that stopped answering); its error output becomes the
-  /// error.
+  /// Runs a system tool without blocking the caller's thread. At `limit`
+  /// the tool is killed; if it is stuck in the kernel strongly enough that
+  /// even the kill cannot make it exit, the caller still hears an error
+  /// after the bounded wait instead of joining the wedge. Its error output
+  /// becomes the error.
   func runTool(_ executable: String, _ arguments: [String], limit: Duration = .seconds(30))
     async throws
   {
-    let process = Process()
-    process.executableURL = URL(fileURLWithPath: executable)
-    process.arguments = arguments
-    let errors = Pipe()
-    process.standardOutput = FileHandle.nullDevice
-    process.standardError = errors
-    let command = "\(executable) \(arguments.joined(separator: " "))"
-    let (exits, exited) = AsyncStream.makeStream(of: Int32.self)
-    process.terminationHandler = { finished in
-      exited.yield(finished.terminationStatus)
-      exited.finish()
-    }
-    do {
-      try process.run()
-    } catch {
-      throw ClientError("run \(command)", underlying: error)
-    }
-    let pid = process.processIdentifier
-    // Past the limit the tool is killed, which ends the wait below; once it
-    // exits on its own the timer is cancelled, so its process id is never
-    // signalled after it could belong to another process.
-    let timer = Task {
-      try await Task.sleep(for: limit)
-      kill(pid, SIGKILL)
-    }
-    var status: Int32 = -1
-    for await exitStatus in exits {
-      status = exitStatus
-    }
-    timer.cancel()
-    guard status == 0 else {
-      let output = errors.fileHandleForReading.readDataToEndOfFile()
+    let result = try await runBoundedProcess(executable, arguments, limit: limit)
+    guard result.status == 0 else {
       throw ClientError(
-        command, underlying: ClientError(String(decoding: output, as: UTF8.self)))
+        "\(executable) \(arguments.joined(separator: " "))",
+        underlying: boundedProcessFailure(result))
     }
   }
 #endif

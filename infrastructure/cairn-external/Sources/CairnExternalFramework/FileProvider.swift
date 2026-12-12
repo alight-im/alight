@@ -593,6 +593,15 @@ public func projectionErrorKind(of message: String) -> ProjectionErrorKind {
 
   // MARK: - the Cairn domain
 
+  /// Persisted cleanup failure state for the machine-wide domains. The
+  /// provider service can stay unavailable across many daemon starts;
+  /// trying it at every start both delays restore by the provider timeout
+  /// and fills the log, while a bounded backoff still notices its recovery.
+  struct FileProviderCleanupBackoff: Codable, Sendable {
+    var failures: Int
+    var retryAfter: Double
+  }
+
   /// `file_provider::Registration`, split in two by the platform contract:
   /// `register` answers `files` (the backing shadow's folder) and
   /// `userVisibleRoot` answers `root` (the CloudStorage URL macOS chose).
@@ -601,6 +610,31 @@ public func projectionErrorKind(of message: String) -> ProjectionErrorKind {
 
     /// `DOMAIN_ID` — one shared domain holds every workspace.
     public static let domainIdentifier = "cairn"
+
+    private static let firstCleanupBackoff = 300.0
+    private static let longestCleanupBackoff = 6 * 60 * 60.0
+    private static let cleanupBackoffDoublings = 7
+
+    /// Whether a failing cleanup is before its next retry. A state farther
+    /// in the future than the longest backoff is corrupt, not a reason to
+    /// suppress cleanup for that long.
+    static func shouldSkipCleanup(prior: FileProviderCleanupBackoff?, now: Double) -> Bool {
+      guard let prior, prior.retryAfter > now else { return false }
+      return prior.retryAfter - now <= longestCleanupBackoff
+    }
+
+    /// The next cleanup failure state: retrying later after every
+    /// consecutive failure, bounded so recovery is still noticed.
+    static func cleanupBackoff(
+      after prior: FileProviderCleanupBackoff?, now: Double
+    ) -> FileProviderCleanupBackoff {
+      let failures = (prior?.failures ?? 0) + 1
+      let doubling = min(max(failures - 1, 0), cleanupBackoffDoublings)
+      return FileProviderCleanupBackoff(
+        failures: failures,
+        retryAfter: now + min(
+          firstCleanupBackoff * pow(2.0, Double(doubling)), longestCleanupBackoff))
+    }
 
     /// `SF_DATALESS`: the file's contents are not on disk, only its
     /// metadata.
@@ -814,16 +848,57 @@ public func projectionErrorKind(of message: String) -> ProjectionErrorKind {
     }
 
     /// Every Cairn domain the system still has registered — the shared
-    /// one and the legacy one-per-workspace kind — gone. The file
-    /// provider is disabled: the daemon removes these after releasing
-    /// each workspace's materialized files to a real folder.
-    public func removeAllDomains() async throws {
+    /// one and the legacy one-per-workspace kind — gone. One domain the
+    /// system refuses must not strand the rest.
+    private func removeRegisteredDomains() async throws {
+      var failures: [String] = []
       for domain in try await registeredDomains() {
-        if domain.identifier.rawValue == Self.domainIdentifier {
-          try await removeDomain(domain)
-        } else {
-          try await removeLegacyDomain(domain)
+        do {
+          if domain.identifier.rawValue == Self.domainIdentifier {
+            try await removeDomain(domain)
+          } else {
+            try await removeLegacyDomain(domain)
+          }
+        } catch {
+          failures.append("\(domain.identifier.rawValue): \(error)")
         }
+      }
+      if let failure = failures.first {
+        throw ClientError(
+          failures.count == 1
+            ? failure
+            : "\(failure) (and \(failures.count - 1) more File Provider domains)")
+      }
+    }
+
+    /// Every Cairn domain the system still has registered gone. The file
+    /// provider is disabled: the daemon removes these after releasing each
+    /// workspace's materialized files to a real folder. Failure backs off:
+    /// the domains are the user's one set, so a provider service that is
+    /// unavailable does not need a fresh removal attempt (and its timeout)
+    /// on every daemon start.
+    public func removeAllDomains() async throws {
+      let backoffFile = store.home.appendingPathComponent("file-provider-cleanup.kten")
+      let prior: FileProviderCleanupBackoff? = store.load(
+        FileProviderCleanupBackoff.self, from: backoffFile)
+      let now = Date().timeIntervalSince1970
+      if Self.shouldSkipCleanup(prior: prior, now: now) { return }
+      do {
+        try await removeRegisteredDomains()
+        if prior != nil {
+          do {
+            try FileManager.default.removeItem(at: backoffFile)
+          } catch {
+            noteFailure("clear File Provider cleanup backoff", error)
+          }
+        }
+      } catch {
+        do {
+          try store.save(Self.cleanupBackoff(after: prior, now: now), to: backoffFile)
+        } catch {
+          noteFailure("save File Provider cleanup backoff", error)
+        }
+        throw error
       }
     }
 
@@ -887,7 +962,14 @@ public func projectionErrorKind(of message: String) -> ProjectionErrorKind {
         return
       }
       do {
-        try await manager.signalEnumerator(for: .workingSet)
+        try await withProviderTimeout(
+          "timed out while signalling Cairn File Provider changes", seconds: 20
+        ) {
+          try await manager.signalEnumerator(for: .workingSet)
+        }
+      } catch let timeout as ProviderTimeout {
+        FileHandle.standardError.write(
+          Data("cairnd: File Provider refresh failed: \(timeout.message)\n".utf8))
       } catch {
         FileHandle.standardError.write(
           Data("cairnd: File Provider refresh failed: \((error as NSError).localizedDescription)\n".utf8))
@@ -978,26 +1060,19 @@ public func projectionErrorKind(of message: String) -> ProjectionErrorKind {
     /// `unmount_legacy_nfs`: old macOS workspace state used a loopback NFS
     /// mount at the requested root. During reconnection, unmount only that
     /// exact Cairn-owned mount before switching the workspace to its File
-    /// Provider URL.
-    public func unmountLegacyNfs(root: URL) throws {
-      let process = Process()
-      process.executableURL = URL(fileURLWithPath: "/sbin/mount")
-      let output = Pipe()
-      process.standardOutput = output
-      process.standardError = FileHandle.nullDevice
-      do {
-        try process.run()
-      } catch {
-        throw ClientError("inspect mounts before migrating the old Cairn workspace", underlying: error)
-      }
-      process.waitUntilExit()
-      guard process.terminationStatus == 0 else {
+    /// Provider URL. Both mount-table inspection and unmount are bounded:
+    /// an NFS mount is exactly the kind whose kernel wait must not become
+    /// the daemon's.
+    public func unmountLegacyNfs(root: URL) async throws {
+      let mounts = try await runBoundedProcess("/sbin/mount", [], limit: .seconds(10))
+      guard mounts.status == 0 else {
         throw ClientError(
-          "could not inspect mounts before migrating \(root.path(percentEncoded: false))")
+          "could not inspect mounts before migrating \(root.path(percentEncoded: false))",
+          underlying: boundedProcessFailure(mounts))
       }
       let expected = root.standardizedFileURL.resolvingSymlinksInPath().path(
         percentEncoded: false)
-      let text = String(decoding: output.fileHandleForReading.readDataToEndOfFile(), as: UTF8.self)
+      let text = String(decoding: mounts.stdout, as: UTF8.self)
       let isCairnNfs = text.split(separator: "\n").contains { line in
         guard let mountedRange = line.range(of: " on "),
           let optionsRange = line.range(of: " (", options: .backwards),
@@ -1010,20 +1085,12 @@ public func projectionErrorKind(of message: String) -> ProjectionErrorKind {
           && path.replacingOccurrences(of: "\\040", with: " ") == expected
       }
       guard isCairnNfs else { return }
-      let unmount = Process()
-      unmount.executableURL = URL(fileURLWithPath: "/sbin/umount")
-      unmount.arguments = [root.path(percentEncoded: false)]
-      do {
-        try unmount.run()
-      } catch {
+      let unmounted = try await runBoundedProcess(
+        "/sbin/umount", [root.path(percentEncoded: false)], limit: .seconds(10))
+      guard unmounted.status == 0 else {
         throw ClientError(
-          "unmount old Cairn NFS workspace at \(root.path(percentEncoded: false))",
-          underlying: error)
-      }
-      unmount.waitUntilExit()
-      guard unmount.terminationStatus == 0 else {
-        throw ClientError(
-          "could not unmount old Cairn NFS workspace at \(root.path(percentEncoded: false)); close files using it and retry")
+          "could not unmount old Cairn NFS workspace at \(root.path(percentEncoded: false)); close files using it and retry",
+          underlying: boundedProcessFailure(unmounted))
       }
     }
   }

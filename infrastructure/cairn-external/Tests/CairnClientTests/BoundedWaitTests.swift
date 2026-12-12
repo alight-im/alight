@@ -140,8 +140,10 @@ struct BoundedWaitTests {
     #expect(try await backing.read(inode, offset: 0, size: 100) == contents)
   }
 
-  /// `withinBoundedWait` drops the loser of the race: a worker that never
-  /// answers does not hold the caller, however uncancellable it is.
+  /// `withinBoundedWait` drops the loser of the race: a worker stuck in a
+  /// synchronous wait cancellation cannot end does not hold the caller.
+  /// The sleeper wakes eventually so the test suite is not left with a
+  /// permanently busy cooperative thread.
   @Test func testTheBoundedWaitDoesNotWaitForTheLoser() async throws {
     let started = ContinuousClock.now
     do {
@@ -149,18 +151,16 @@ struct BoundedWaitTests {
         .milliseconds(200),
         timeout: FileSystemFailure(ETIMEDOUT, "test")
       ) {
-        // Not even cancellation ends this wait: the caller must still
-        // hear the timeout.
-        while true {
-          try? await Task.sleep(for: .seconds(1))
-        }
+        // A synchronous sleep answers task cancellation no more than a
+        // kernel wait does: the caller must still hear the timeout.
+        Thread.sleep(forTimeInterval: 2)
         return 42
       }
       Issue.record("a worker that never answers answered")
     } catch let failure as FileSystemFailure {
       #expect(failure.code == ETIMEDOUT)
     }
-    #expect(ContinuousClock.now - started < .seconds(2))
+    #expect(ContinuousClock.now - started < .seconds(1))
   }
 
   /// A worker inside the bound answers normally.

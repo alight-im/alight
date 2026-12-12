@@ -57,6 +57,36 @@ struct FileProviderCleanupTests {
   }
 }
 
+#if canImport(FileProvider)
+  /// Cleanup of the machine-wide provider domains retries an unavailable
+  /// provider service later, not on every daemon start.
+  @Suite("File Provider cleanup backoff")
+  struct FileProviderCleanupBackoffTests {
+    @Test func aFailureSkipsCleanupOnlyUntilItsRetry() {
+      let now = 1_000.0
+      let backoff = FileProviderProjection.cleanupBackoff(after: nil, now: now)
+
+      #expect(FileProviderProjection.shouldSkipCleanup(prior: backoff, now: now + 1))
+      #expect(!FileProviderProjection.shouldSkipCleanup(prior: backoff, now: backoff.retryAfter))
+    }
+
+    @Test func consecutiveFailuresBackOffFurther() {
+      let now = 1_000.0
+      let first = FileProviderProjection.cleanupBackoff(after: nil, now: now)
+      let second = FileProviderProjection.cleanupBackoff(after: first, now: first.retryAfter)
+
+      #expect(second.failures == first.failures + 1)
+      #expect(second.retryAfter - first.retryAfter > first.retryAfter - now)
+    }
+
+    @Test func aCorruptFarFutureBackoffDoesNotSuppressCleanup() {
+      let corrupt = FileProviderCleanupBackoff(failures: 1, retryAfter: 1_000_000_000_000)
+
+      #expect(!FileProviderProjection.shouldSkipCleanup(prior: corrupt, now: 1_000))
+    }
+  }
+#endif
+
 /// Right after a start, commands wait only for their own workspace to
 /// reconnect, never for the whole restore.
 @Suite("daemon start")
