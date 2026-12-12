@@ -714,7 +714,8 @@ for samples in [1_024, 16_384] {
 // translation-composition words, four dormant non-host extended
 // translation-policy words, the two live/dormant extended system-control
 // words,
-// two aarch64 trace-filter controls, the five live/dormant scalable-vector mode/length controls,
+// two aarch64 trace-filter controls, one aarch64 user-access-override word, one aarch64 data-independent-timing word, three aarch64 stack-selection/lower-bank
+// ownership words, the five live/dormant scalable-vector mode/length controls,
 // four ordinary floating-point/vector lane words, seven scalable-vector and
 // matrix lane reductions and four hypervisor
 // translation/trap controls, five active PMU control words, one activity-monitor
@@ -729,7 +730,7 @@ for samples in [1_024, 16_384] {
 for samples in [1_024, 16_384] {
   measure(
     "trampoline translation/counter/vector-control residue, \(samples) samples",
-    units: samples * 131, unit: "control word"
+    units: samples * 136, unit: "control word"
   ) {
     var total: UInt64 = 0
     for _ in 0..<samples {
@@ -756,6 +757,9 @@ for samples in [1_024, 16_384] {
           brbcrEL2: 0, brbcrEL12: 0, brbfcrEL1: 1 << 7, brbtsEL1: 0,
           brbeEvidence: 1),
         SoftRebootTrampolineEntryControl.aarch64TraceFilterNeutral(trfcrEL2: 0, trfcrEL12: 0),
+        SoftRebootTrampolineEntryControl.aarch64UserAccessOverrideNeutral(uao: 0),
+        SoftRebootTrampolineEntryControl.aarch64DataIndependentTimingNeutral(dit: 0),
+        SoftRebootTrampolineEntryControl.aarch64StackOwnershipNeutral(spSel: 1, spEL1: 0, spEL0: 0),
         SoftRebootTrampolineEntryControl.aarch64TraceBufferNeutral(
           trblimitrEL1: 0, trbptrEL1: 0, trbbaserEL1: 0, trbsrEL1: 0,
           trbmarEL1: 0, trbtrgEL1: 0, trbmpamEL1: 0, trbeEvidence: 1),

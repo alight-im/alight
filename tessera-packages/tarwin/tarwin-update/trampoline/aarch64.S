@@ -8,8 +8,8 @@
  * the CPU in the kernel entry state of section 6.6: EL2, MMU off, the range
  * [clean_start, clean_end) clean to the point of coherency, interrupts
  * masked, x0 = physical address of the boot information block.  Security,
- * debug, timer and exception-vector control of the kernel being replaced is
- * neutralized before the branch.  The caller
+ * debug, timer, exception-vector, stack-selection and dormant user stack
+ * control of the kernel being replaced is neutralized before the branch.  The caller
  * cleans whatever else the new kernel reads before it turns its own caches
  * on (tarwin_soft_reboot_clean) and passes the loaded images here.
  *
@@ -513,8 +513,32 @@ tarwin_soft_reboot_trampoline:
     /* PAN is the same class of inherited security control: section 6.7 has
      * the entered kernel enable it in its own order, before any other kernel
      * code, rather than execute its entry shim under the replaced kernel's
-     * access policy. */
+     * access policy.  UAO is the other half of that unprivileged-access
+     * contract: with it set the LDTR/STTR forms the kernel's user-copy
+     * composition relies on execute with privileged rather than unprivileged
+     * permission, so PAN alone does not restore the architectural meaning
+     * the entered kernel proves. UAO is independently optional: clear it
+     * only where ID_AA64MMFR2_EL1.UAO enumerates FEAT_UAO, leaving exact
+     * zero padding on machines where the encoding does not exist. Zero is
+     * the exact boot boundary: the entered kernel publishes user access only
+     * through the unprivileged forms and memory permissions its own
+     * composition owns. */
     msr pan, #0
+    mrs x4, id_aa64mmfr2_el1
+    ubfx x4, x4, #4, #4             /* UAO */
+    cbz x4, .Ltarwin_uao_absent
+    msr uao, #0
+.Ltarwin_uao_absent:
+    /* DIT is likewise current execution policy, not harmless PSTATE
+     * residue: the stopped thread may have chosen data-independent timing
+     * for instructions the entered kernel has not yet classified.  Clear it
+     * only where ID_AA64PFR0_EL1.DIT (bits [51:48]) makes the encoding
+     * exist; otherwise the exact evidence is architectural zero padding. */
+    mrs x4, id_aa64pfr0_el1
+    ubfx x4, x4, #48, #4            /* DIT */
+    cbz x4, .Ltarwin_dit_absent
+    msr dit, #0
+.Ltarwin_dit_absent:
     /* Memory tagging's check modes and allocation-tag access controls are
      * optional composition policy of the same kind. TCO is current PSTATE
      * rather than a system-control field; clear it only where
@@ -1411,6 +1435,25 @@ tarwin_soft_reboot_trampoline:
     mov x28, xzr
     mov x29, xzr
     mov x30, xzr
+    /* The stack pointer is banked by PSTATE.SPSel rather than covered as one
+     * integer register.  With selection one the final `sp` write reaches only
+     * the live host SP_EL2 cursor; the dormant non-host kernel SP_EL1 and
+     * stopped user thread's SP_EL0 remain untouched and can continue to name
+     * memory whose ownership ended with the machine being replaced.  With
+     * selection zero even the meaning of the entered kernel's first stack
+     * access is inherited.  Erase the directly addressable dormant non-host
+     * bank, restore the exact host bank, erase it, select the lower bank
+     * only long enough to erase that stopped-thread cursor, then restore
+     * and erase the host bank again so the branch handoff has SPSel = 1 and
+     * every architectural cursor empty.  The copied trampoline never uses a
+     * stack, so neither transient selection nor an empty cursor can affect
+     * its own execution. */
+    msr sp_el1, x4
+    msr spsel, #1
+    mov sp, x4
+    msr spsel, #0
+    mov sp, x4
+    msr spsel, #1
     mov sp, x4
     br x16
 .globl tarwin_soft_reboot_trampoline_end

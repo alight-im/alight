@@ -106,6 +106,16 @@ func busyWait(nanoseconds wait: UInt64) {
       && SoftRebootTrampolineEntryControl.aarch64Neutral(
         sctlrEL2: probe_evidence(1), pan: probe_evidence(7), tco: probe_evidence(19),
         gcscrEL2: probe_evidence(5), gcscre0EL1: probe_evidence(6))
+      // UAO is the other half of the architectural unprivileged-access
+      // contract: the probe arms it with PAN before jumping, and zero at
+      // entry proves LDTR/STTR forms again carry their unprivileged meaning.
+      && SoftRebootTrampolineEntryControl.aarch64UserAccessOverrideNeutral(
+        uao: probe_evidence(318))
+      // DIT is stopped-thread execution timing policy of the same kind:
+      // the probe arms it where FEAT_DIT exists and exact zero at entry
+      // proves no such thread selection survived replacement.
+      && SoftRebootTrampolineEntryControl.aarch64DataIndependentTimingNeutral(
+        dit: probe_evidence(319))
       // GCSCR_EL12 is the dormant non-host kernel-half control. The old
       // kernel arms its exception-lock bit where FEAT_GCS exists; zero at entry
       // proves the copied trampoline erased control policy that the live host
@@ -154,6 +164,14 @@ func busyWait(nanoseconds wait: UInt64) {
       && SoftRebootTrampolineEntryControl.aarch64TagGenerationControlNeutral(
         rgsrEL1: probe_evidence(236), gcrEL1: probe_evidence(237))
       && SoftRebootTrampolineEntryControl.integerRegisterResidueNeutral(residue)
+      // PSTATE.SPSel must select the dedicated EL2 host bank, while the
+      // dormant non-host kernel bank and the lower-exception bank sampled
+      // through the temporary selection change must both be empty. The probe
+      // poisons all three banks and enters the trampoline with selection
+      // zero, so these three words prove restoration rather than accidental
+      // reset state.
+      && SoftRebootTrampolineEntryControl.aarch64StackOwnershipNeutral(
+        spSel: probe_evidence(315), spEL1: probe_evidence(317), spEL0: probe_evidence(316))
       // Speculative-store-bypass control is fail-closed residue of the
       // opposite polarity from the ordinary enables: current SSBS and the
       // exception-entry default must both be set at the first instruction.

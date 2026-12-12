@@ -46,6 +46,39 @@ public enum SoftRebootTrampolineEntryControl {
     return sctlrEL2 & controls == 0 && pan == 0 && tco == 0 && gcscrEL2 == 0 && gcscre0EL1 == 0
   }
 
+  /// aarch64: whether inherited user-access-override state is neutral.
+  ///
+  /// `uao` is the raw PSTATE.UAO sample at the entered kernel's first
+  /// instruction where ID_AA64MMFR2_EL1.UAO enumerates FEAT_UAO, and exact
+  /// zero padding where the feature is absent. Either way the word must be
+  /// exactly zero. UAO decides whether the unprivileged LDTR/STTR forms
+  /// execute with unprivileged or privileged permission. A nonzero inherited
+  /// value therefore changes the meaning of the same user-copy instructions
+  /// whose PAN boundary section 6.7 owns: clearing PAN alone would still let
+  /// those forms reach memory under the replaced kernel's access
+  /// interpretation. Zero is the exact boot boundary until the entered
+  /// kernel publishes user access through the permissions its own
+  /// composition proves.
+  public static func aarch64UserAccessOverrideNeutral(uao: UInt64) -> Bool {
+    uao == 0
+  }
+
+  /// aarch64: whether inherited data-independent-timing state is neutral.
+  ///
+  /// `dit` is the raw PSTATE.DIT sample at the entered kernel's first
+  /// instruction where ID_AA64PFR0_EL1.DIT enumerates FEAT_DIT, and exact
+  /// zero padding where the feature is absent. Either way the word must be
+  /// exactly zero. DIT is current thread execution policy: with it set the
+  /// machine constrains instruction timing for code the entered kernel has
+  /// not yet classified or placed under its own constant-time composition.
+  /// A stopped user thread or kernel fast path may have selected it, but no
+  /// such thread survives replacement. Zero is the architectural default
+  /// boundary until the entered kernel publishes its own thread and
+  /// execution-policy state.
+  public static func aarch64DataIndependentTimingNeutral(dit: UInt64) -> Bool {
+    dit == 0
+  }
+
   /// aarch64: whether inherited guarded-control-stack pointer state is
   /// neutral.
   ///
@@ -88,6 +121,27 @@ public enum SoftRebootTrampolineEntryControl {
   /// publishes its own control-stack composition.
   public static func aarch64DormantGCSControlNeutral(gcscrEL12: UInt64) -> Bool {
     gcscrEL12 == 0
+  }
+
+  /// aarch64: whether inherited stack-selection and lower-exception stack
+  /// ownership is neutral.
+  ///
+  /// `spSel` is the raw PSTATE.SPSel sample at the entered kernel's first
+  /// instruction and must be exactly one: in Tarwin's EL2 host regime the
+  /// executing kernel uses its dedicated SP_EL2 bank. Zero means the current
+  /// `sp` encoding instead aliases SP_EL0, changing the meaning of every
+  /// entry stack access before the entered kernel can publish its own
+  /// composition. `spEL1` is the dormant non-host kernel stack pointer and
+  /// `spEL0` the stopped user thread's stack cursor at the same boundary;
+  /// both must be exactly zero. Neither is part of the final
+  /// integer-register sweep: with SPSel one, an ordinary `sp` access reaches
+  /// only SP_EL2 and cannot erase either dormant lower bank. The live host
+  /// SP_EL2 cursor is already covered by the non-argument integer-register
+  /// residue proof. Zero in the lower banks is no inherited machine or thread
+  /// memory ownership; the entered kernel installs each cursor only for a
+  /// lower machine, thread and stack it owns.
+  public static func aarch64StackOwnershipNeutral(spSel: UInt64, spEL1: UInt64, spEL0: UInt64) -> Bool {
+    spSel == 1 && spEL1 == 0 && spEL0 == 0
   }
 
   /// aarch64: whether inherited thread-identity register state is neutral.
@@ -1219,6 +1273,8 @@ public enum SoftRebootTrampolineEntryControl {
   /// counter grant.
   /// CR0.WP (bit 16) enforces read-only kernel memory and RFLAGS.AC (bit
   /// 18) is the aperture user-copy primitives open through SMAP and LASS.
+  /// RFLAGS.DF (bit 10) is direction control rather than arithmetic residue:
+  /// while set it reverses the memory extent of every string instruction.
   /// CR0.CD (bit 30) and NW (bit 29) are the replaced kernel's cache-disable
   /// and not-write-through memory-control state. They are not mode bits of
   /// long mode: either one changes what the entered kernel's first memory
@@ -1246,7 +1302,8 @@ public enum SoftRebootTrampolineEntryControl {
   /// non-address control bit is zero: PCID, page-write-through/cache-disable
   /// controls and the CR3-resident user LAM mode must not cross the root
   /// switch. The trampoline closes AC before clearing SMAP, clears CET with
-  /// the other CR4 controls, then clears WP before writing CR3; other
+  /// the other CR4 controls, clears WP before writing CR3 and clears DF
+  /// before the final branch; other
   /// architectural CR4, CR0 and EFER bits, such as PAE, PE, PG, LME, LMA and
   /// NXE, are part of long mode rather than old-kernel state.
   public static func x64Neutral(
@@ -1256,7 +1313,7 @@ public enum SoftRebootTrampolineEntryControl {
     return cr0 & ((1 << 30) | (1 << 29) | (1 << 16) | (1 << 3) | (1 << 2)) == 0
       && cr3 & ~physicalRootMask == 0
       && efer & (1 << 12) == 0
-      && rflags & (1 << 18) == 0 && efer & 1 == 0 && cr4 & (1 << 2) != 0
+      && rflags & ((1 << 18) | (1 << 10)) == 0 && efer & 1 == 0 && cr4 & (1 << 2) != 0
       && cr4 & ((1 << 9) | (1 << 10)) == ((1 << 9) | (1 << 10))
       && cr4 & ((UInt64(1) << 32) | (1 << 28) | (1 << 27) | (1 << 25) | (1 << 24) | (1 << 23)
         | (1 << 22) | (1 << 21) | (1 << 20) | (1 << 19) | (1 << 18) | (1 << 17) | (1 << 16)

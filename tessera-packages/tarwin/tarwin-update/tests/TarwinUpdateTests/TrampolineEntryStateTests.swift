@@ -32,6 +32,27 @@ import Testing
         sctlrEL2: 0, pan: 0, tco: 0, gcscrEL2: 0, gcscre0EL1: 1 << 63))
   }
 
+  /// aarch64 user-access override is exact: the entered kernel must meet
+  /// the architectural unprivileged-access meaning rather than the replaced
+  /// kernel's privileged override, and reserved upper read state is not
+  /// tolerated in the one-bit field.
+  @Test func aarch64UserAccessOverrideNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.aarch64UserAccessOverrideNeutral(uao: 0))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64UserAccessOverrideNeutral(uao: 1))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64UserAccessOverrideNeutral(uao: 3))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64UserAccessOverrideNeutral(uao: 1 << 63))
+  }
+
+  /// aarch64 data-independent timing is exact: the entered kernel must not
+  /// execute under a stopped thread's timing-policy selection, and reserved
+  /// upper read state is not tolerated in the one-bit field.
+  @Test func aarch64DataIndependentTimingNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.aarch64DataIndependentTimingNeutral(dit: 0))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64DataIndependentTimingNeutral(dit: 1))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64DataIndependentTimingNeutral(dit: 3))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64DataIndependentTimingNeutral(dit: 1 << 63))
+  }
+
   /// Every aarch64 guarded-control-stack pointer is independently
   /// observable: one surviving memory cursor makes the handoff non-neutral.
   @Test func aarch64GCSPointerNeutralStateIsExact() {
@@ -50,6 +71,21 @@ import Testing
     #expect(!SoftRebootTrampolineEntryControl.aarch64DormantGCSControlNeutral(gcscrEL12: 1))
     #expect(!SoftRebootTrampolineEntryControl.aarch64DormantGCSControlNeutral(gcscrEL12: 1 << 6))
     #expect(!SoftRebootTrampolineEntryControl.aarch64DormantGCSControlNeutral(gcscrEL12: 1 << 63))
+  }
+
+  /// aarch64 stack ownership is exact: the host must select its dedicated
+  /// EL2 bank and both lower banks' dormant machine and thread cursors must
+  /// be empty. Reserved upper read state is not tolerated in the selection
+  /// sample because the architectural field is one bit.
+  @Test func aarch64StackOwnershipNeutralStateIsExact() {
+    #expect(SoftRebootTrampolineEntryControl.aarch64StackOwnershipNeutral(spSel: 1, spEL1: 0, spEL0: 0))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64StackOwnershipNeutral(spSel: 0, spEL1: 0, spEL0: 0))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64StackOwnershipNeutral(spSel: 3, spEL1: 0, spEL0: 0))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64StackOwnershipNeutral(spSel: 1, spEL1: 0, spEL0: 1))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64StackOwnershipNeutral(spSel: 1, spEL1: 0, spEL0: 1 << 63))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64StackOwnershipNeutral(spSel: 0, spEL1: 0, spEL0: 0x5151))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64StackOwnershipNeutral(spSel: 1, spEL1: 1, spEL0: 0))
+    #expect(!SoftRebootTrampolineEntryControl.aarch64StackOwnershipNeutral(spSel: 1, spEL1: 1 << 63, spEL0: 0))
   }
 
   /// Every aarch64 thread-identity register is independently observable:
@@ -1099,7 +1135,7 @@ import Testing
 
   /// CET, event delivery, address-space separation and linear-address
   /// masking, segment-control instructions, supervisor and user protection
-  /// keys, supervisor access protections, write enforcement, user counter,
+  /// keys, supervisor access protections, write enforcement, direction control, user counter,
   /// Key Locker and user-interrupt activation, process-context
   /// identifiers and global translations must not cross the x64 trampoline's
   /// root switch, while the long-mode enables of the machine remain
@@ -1147,6 +1183,9 @@ import Testing
     #expect(
       !SoftRebootTrampolineEntryControl.x64Neutral(
         cr0: architecturalCR0, cr3: 0x1000, cr4: architecturalCR4, efer: 0xd00, rflags: flags | (1 << 18)))
+    #expect(
+      !SoftRebootTrampolineEntryControl.x64Neutral(
+        cr0: architecturalCR0, cr3: 0x1000, cr4: architecturalCR4, efer: 0xd00, rflags: flags | (1 << 10)))
     // CR3 control bits are not part of the root's physical address: PCID,
     // cache controls and user linear-address masking are old-kernel residue.
     for control in [UInt64(1), UInt64(1) << 3, UInt64(1) << 4, UInt64(1) << 61, UInt64(1) << 62] {

@@ -4072,6 +4072,11 @@ function probe_enter_trampoline
     mov %rax, %r13
     mov %rax, %r14
     mov %rax, %r15
+    /* DF is positive execution-control residue of the same kind as AC: no
+     * string instruction remains before the jump, while the entered kernel's
+     * raw first-instruction RFLAGS sample proves the copied trampoline
+     * restored the forward-copy boundary rather than inheriting reset state. */
+    std
     jmp tarwin_soft_reboot_x64_enter
 
 /* What an application processor runs after its start-up message: real mode

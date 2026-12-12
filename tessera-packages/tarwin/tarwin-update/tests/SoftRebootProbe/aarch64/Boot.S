@@ -50,6 +50,23 @@ _start:
     mov x10, sp
     str x10, [x16, #160]
     mov x9, x16
+    /* The stack-selection bit and the two lower stack banks are entry state
+     * independent of the current SP_EL2 sample above.  Record the original
+     * selection and directly readable dormant non-host kernel bank first,
+     * briefly select SP_EL0 only to observe its inherited cursor, then
+     * restore Tarwin's dedicated-host-bank selection before the rest of
+     * this image uses ordinary kernel stack discipline.  The three evidence
+     * words make every half positive or zero without depending on which
+     * selection the trampoline incorrectly left: a wrong zero selection is
+     * preserved in word 315 before normalization. */
+    mrs x10, spsel
+    str x10, [x9, #2520]
+    mrs x10, sp_el1
+    str x10, [x9, #2536]
+    msr spsel, #0
+    mov x10, sp
+    str x10, [x9, #2528]
+    msr spsel, #1
     /* The ordinary vector lane cannot be sampled with vector instructions
      * unless the entered baseline's FPEN field is open.  Publish all-one
      * failure evidence first: if the field is wrong, skip the lane rather
@@ -126,6 +143,28 @@ _start:
     str x11, [x9, #1592]
 5:  mrs x10, pan                  /* privileged-access state at entry */
     str x10, [x9, #56]
+    /* UAO exists only where ID_AA64MMFR2_EL1.UAO enumerates FEAT_UAO;
+     * otherwise architectural zero padding is the exact evidence. */
+    mrs x10, id_aa64mmfr2_el1
+    ubfx x10, x10, #4, #4
+    cbz x10, .Lprobe_entry_uao_absent
+    mrs x10, uao                  /* unprivileged-access override at entry */
+    b .Lprobe_entry_uao_record
+.Lprobe_entry_uao_absent:
+    mov x10, xzr
+.Lprobe_entry_uao_record:
+    str x10, [x9, #2544]
+    /* DIT exists only where ID_AA64PFR0_EL1.DIT enumerates FEAT_DIT;
+     * otherwise architectural zero padding is the exact evidence. */
+    mrs x10, id_aa64pfr0_el1
+    ubfx x10, x10, #48, #4
+    cbz x10, .Lprobe_entry_dit_absent
+    mrs x10, dit                  /* data-independent-timing state at entry */
+    b .Lprobe_entry_dit_record
+.Lprobe_entry_dit_absent:
+    mov x10, xzr
+.Lprobe_entry_dit_record:
+    str x10, [x9, #2552]
     mrs x10, ssbs                 /* speculative-store-bypass state at entry */
     str x10, [x9, #1040]
     /* PAC key material at entry, in the storage order of section 6.7. */
@@ -1420,6 +1459,16 @@ _start:
     /* Give the old kernel the section 6.7 state it owns so the probe proves
      * the reserved trampoline clears it before entry. */
     msr pan, #1
+    mrs x10, id_aa64mmfr2_el1
+    ubfx x10, x10, #4, #4         /* UAO */
+    cbz x10, .Lprobe_old_uao_absent
+    msr uao, #1
+.Lprobe_old_uao_absent:
+    mrs x10, id_aa64pfr0_el1
+    ubfx x10, x10, #48, #4        /* DIT */
+    cbz x10, .Lprobe_old_dit_absent
+    msr dit, #1
+.Lprobe_old_dit_absent:
     mov x10, #0x51
     msr apiakeylo_el1, x10
     msr apiakeyhi_el1, x10
@@ -2587,7 +2636,20 @@ function probe_enter_trampoline
     mov x28, x15
     mov x29, x15
     mov x30, x15
+    /* Poison every architectural stack bank and carry the wrong selection
+     * into the trampoline.  SP_EL1 is the dormant non-host kernel cursor,
+     * SP_EL0 the stopped user thread's cursor and SP_EL2 the live host
+     * cursor; the ordinary integer-register sweep cannot cover any of them
+     * as one unbanked register.  The copied trampoline uses no stack, so
+     * the few instructions before the jump do not depend on a serviceable
+     * pointer, and correct neutralization must restore selection one with
+     * all three banks empty rather than merely leaving the residue inert. */
+    msr sp_el1, x15
+    msr spsel, #0
     mov sp, x15
+    msr spsel, #1
+    mov sp, x15
+    msr spsel, #0
     br x4
 
 /* void probe_mmu_on(table): 39-bit stage-one translation at EL2 with the
