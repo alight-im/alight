@@ -122,6 +122,18 @@ public enum BlockingScopedWorkResult<R: ~Copyable>: ~Copyable {
   case invalid
 }
 
+/// Result of a scoped work-group batch activity section. `.completed` means
+/// the complete batch was admitted as one all-or-nothing edge, the body ran
+/// exactly once while every item in it was active and exactly that batch was
+/// completed before the result returned, including when the body threw.
+/// `.atMaximum` and `.invalid` are the exact batch admission evidence and
+/// mean the body did not run and no item became active.
+public enum BlockingScopedWorkBatchResult<R: ~Copyable>: ~Copyable {
+  case completed(R)
+  case atMaximum
+  case invalid
+}
+
 /// Fixed-storage dynamically counted work-completion group.
 ///
 /// A work group is the reusable fan-in edge neither a countdown latch nor a
@@ -556,6 +568,75 @@ public struct KernelWorkGroup: ~Copyable {
           break
         case .underflow, .invalid:
           preconditionFailure("scoped work completion contradicted proven admission")
+        }
+      }
+      return .completed(try body())
+    case .atMaximum:
+      return .atMaximum
+    case .invalid:
+      return .invalid
+    }
+  }
+
+  /// Run `body` as exactly `count` active work items admitted in one
+  /// all-or-nothing batch and complete exactly that batch before returning,
+  /// including when the body throws. A zero count or a batch that would
+  /// exceed maximum capacity is refused before the body runs. Admission never
+  /// parks, and the deferred completion forwards any exact FIFO drain release
+  /// batch to the same machine before the result or error escapes.
+  ///
+  /// As in the single-item scope, the admitted units carry no owner identity;
+  /// the exact-completion guarantee is structural because this composition
+  /// never completes them through another path. Underflow or invalid evidence
+  /// after proven batch admission is accounting corruption and traps.
+  @_semantics("tarwin.context.any")
+  public borrowing func withActiveWorkBatchBlocking<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    count: UInt32,
+    pause: () -> Void = {},
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedWorkBatchResult<R> {
+    switch add(pause: pause, count: count) {
+    case .added:
+      defer {
+        switch doneBlocking(count: count, pause: pause, machine: &machine) {
+        case .active, .inactive:
+          break
+        case .underflow, .invalid:
+          preconditionFailure("scoped work batch completion contradicted proven admission")
+        }
+      }
+      return .completed(try body())
+    case .atMaximum:
+      return .atMaximum
+    case .invalid:
+      return .invalid
+    }
+  }
+
+  /// Interrupt-safe form of `withActiveWorkBatchBlocking`. Admission and the
+  /// deferred batch completion each use the primitive's masked activity-gate
+  /// edge; the arbitrary caller body remains outside the architecture mask.
+  @_semantics("tarwin.context.any")
+  public borrowing func withActiveWorkBatchBlockingInterrupts<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    count: UInt32,
+    pause: () -> Void = {},
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedWorkBatchResult<R> {
+    switch addInterrupts(pause: pause, count: count, mask: mask, restore: restore) {
+    case .added:
+      defer {
+        switch doneBlockingInterrupts(
+          count: count, pause: pause, machine: &machine,
+          mask: mask, restore: restore)
+        {
+        case .active, .inactive:
+          break
+        case .underflow, .invalid:
+          preconditionFailure("scoped work batch completion contradicted proven admission")
         }
       }
       return .completed(try body())

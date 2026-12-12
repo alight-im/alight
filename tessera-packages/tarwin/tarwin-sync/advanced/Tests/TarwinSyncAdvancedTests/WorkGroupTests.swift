@@ -795,4 +795,131 @@ final class WorkGroupTests: XCTestCase {
     ])
     XCTAssertEqual(fixture.group.snapshot().active, 0)
   }
+
+  /// A scoped activity batch is admitted as one all-or-nothing accounting
+  /// edge. The body observes every admitted unit active, and the deferred
+  /// completion restores exactly that batch across normal and throwing
+  /// return rather than completing a partial prefix.
+  func testScopedWorkBatchReturnsValueAndCompletesAcrossThrow() throws {
+    let fixture = try XCTUnwrap(WorkGroupFixture(initialActive: 1, maximumActive: 8))
+    var machine = WorkGroupMachine()
+
+    let result: BlockingScopedWorkBatchResult<Int> =
+      fixture.group.withActiveWorkBatchBlocking(count: 3, machine: &machine) {
+        XCTAssertEqual(fixture.group.snapshot().active, 4)
+        return 41
+      }
+    guard case .completed(let value) = consume result else {
+      return XCTFail("valid scoped work batch did not complete")
+    }
+    XCTAssertEqual(value, 41)
+    XCTAssertEqual(fixture.group.snapshot().active, 1)
+
+    var bodyRuns = 0
+    do {
+      let throwing: BlockingScopedWorkBatchResult<Int> =
+        try fixture.group.withActiveWorkBatchBlocking(count: 2, machine: &machine) { () -> Int in
+          bodyRuns += 1
+          XCTAssertEqual(fixture.group.snapshot().active, 3)
+          throw ScopedWorkFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped work batch returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedWorkFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(fixture.group.snapshot().active, 1)
+  }
+
+  /// Batch refusal is exact admission evidence: a zero count and capacity
+  /// overflow both run no body and change no active accounting. In particular
+  /// overflow is not partially admitted even when some prefix would fit.
+  func testScopedWorkBatchRefusalRunsNoBodyAndActivatesNothing() throws {
+    let fixture = try XCTUnwrap(WorkGroupFixture(initialActive: 2, maximumActive: 4))
+    var machine = WorkGroupMachine()
+    var bodyRuns = 0
+
+    let zero: BlockingScopedWorkBatchResult<Int> =
+      fixture.group.withActiveWorkBatchBlocking(count: 0, machine: &machine) {
+        bodyRuns += 1
+        return 1
+      }
+    guard case .invalid = consume zero else {
+      return XCTFail("zero scoped work batch was not invalid")
+    }
+
+    let overflow: BlockingScopedWorkBatchResult<Int> =
+      fixture.group.withActiveWorkBatchBlocking(count: 3, machine: &machine) {
+        bodyRuns += 1
+        return 2
+      }
+    guard case .atMaximum = consume overflow else {
+      return XCTFail("overflowing scoped work batch was not exact capacity evidence")
+    }
+    XCTAssertEqual(bodyRuns, 0)
+    XCTAssertEqual(fixture.group.snapshot().active, 2)
+  }
+
+  /// When a scoped batch drains the activity epoch, the machine receives the
+  /// exact FIFO release batch before the scoped result escapes. The batch
+  /// completion is one accounting edge rather than independent per-item
+  /// completions that could interleave with wait admission.
+  func testScopedWorkBatchDrainReleasesWaiterThroughMachine() throws {
+    let fixture = try XCTUnwrap(WorkGroupFixture(capacity: 2, initialActive: 0, maximumActive: 4))
+    var machine = WorkGroupMachine()
+
+    let result: BlockingScopedWorkBatchResult<Int> =
+      fixture.group.withActiveWorkBatchBlocking(count: 2, machine: &machine) {
+        guard case .queued = fixture.group.wait(thread: 7, context: 70) else {
+          XCTFail("drain waiter did not queue inside scoped batch")
+          return 0
+        }
+        return 9
+      }
+    guard case .completed(let value) = consume result else {
+      return XCTFail("valid scoped work batch did not complete")
+    }
+    XCTAssertEqual(value, 9)
+    XCTAssertEqual(machine.wakes.count, 1)
+    XCTAssertEqual(machine.wakes[0].thread, 7)
+    XCTAssertEqual(machine.wakes[0].context, 70)
+    XCTAssertEqual(
+      fixture.group.snapshot(),
+      KernelWorkGroupSnapshot(maximum: 4, active: 0, queued: 0))
+  }
+
+  /// The interrupt-safe batch form masks exactly its two primitive accounting
+  /// edges: all-or-nothing admission and the deferred completion. The caller
+  /// body runs between those edges outside every architecture mask.
+  func testScopedWorkBatchInterruptFormMasksPrimitiveEdgesOnly() throws {
+    let fixture = try XCTUnwrap(WorkGroupFixture(initialActive: 0, maximumActive: 4))
+    var machine = WorkGroupMachine()
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 88
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    let result: BlockingScopedWorkBatchResult<Int> =
+      fixture.group.withActiveWorkBatchBlockingInterrupts(
+        count: 2, machine: &machine, mask: mask, restore: restore
+      ) {
+        XCTAssertEqual(events, ["mask", "restore:88"])
+        XCTAssertEqual(fixture.group.snapshot().active, 2)
+        return 12
+      }
+    guard case .completed(let value) = consume result else {
+      return XCTFail("valid interrupt scoped work batch did not complete")
+    }
+    XCTAssertEqual(value, 12)
+    XCTAssertEqual(events, [
+      "mask", "restore:88",
+      "mask", "restore:88",
+    ])
+    XCTAssertEqual(fixture.group.snapshot().active, 0)
+  }
 }

@@ -441,7 +441,7 @@ func networkEndpointResetsForeignTcpTuplesDuringHalfOpenHandshake() {
 }
 
 @Test
-func networkEndpointAcknowledgesOnlyInOrderInputOnce() {
+func networkEndpointReassemblesBufferedInputAndAcknowledgesTheCurrentEnd() {
   let harness = EndpointHarness()
   harness.handshake()
   harness.emitted.removeAll()
@@ -467,12 +467,15 @@ func networkEndpointAcknowledgesOnlyInOrderInputOnce() {
     peerTCPFrame(
       sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
       payload: [97]))
-  #expect(harness.received == [97])
+  // Filling the one-byte hole also delivers the previously buffered byte at
+  // sequence 1002. The later exact retransmission of sequence 1001 is old
+  // input and must not deliver a second copy of either byte.
+  #expect(harness.received == [97, 99])
   guard let ack = parseEndpointFrame(harness.emitted.last ?? []) else {
     Issue.record("in-order ACK did not parse")
     return
   }
-  #expect(ack.tcp.acknowledgement == 1002)
+  #expect(ack.tcp.acknowledgement == 1003)
 }
 
 @Test
@@ -494,9 +497,20 @@ func networkEndpointRetransmitsTheSameSegmentAndThenResetsSilence() {
   #expect(harness.emitted.count == 2)
   #expect(harness.emitted.last == original)
 
-  for retry in 1...8 {
-    harness.poll(now: 200 + UInt64(retry + 1) * 200)
+  // After the first interval each timer-driven retransmission doubles the
+  // next one: 400, 800, 1,600 and so on while the frame itself never changes.
+  var expectedEmissions = 2
+  for deadline in [UInt64(600), 1_400, 3_000, 6_200, 12_600, 25_400, 51_000] {
+    harness.poll(now: deadline - 1)
+    #expect(harness.emitted.count == expectedEmissions)
+    harness.poll(now: deadline)
+    expectedEmissions += 1
+    #expect(harness.emitted.count == expectedEmissions)
+    #expect(harness.emitted.last == original)
   }
+  harness.poll(now: 102_199)
+  #expect(harness.emitted.count == 9)
+  harness.poll(now: 102_200)
   #expect(harness.endpoint.phase == .listen)
   #expect(harness.disconnects == 1)
   // The data frame, exactly eight unchanged retransmissions, and the reset.
@@ -525,6 +539,17 @@ func networkEndpointSynLossResponseRestartsTheRetransmissionDeadline() {
   harness.poll(now: 399)
   #expect(harness.emitted.count == 3)
   #expect(harness.emitted[2] == harness.emitted[0])
+
+  // The timer retransmission backed the next interval off to 400 ns. A
+  // repeated synchronizer emits immediately and anchors that backed-off
+  // deadline without either resetting or increasing the backoff exponent.
+  harness.receive(peerTCPFrame(sequence: 1000, acknowledgement: 0, flags: DebugTCPFlag.syn), now: 500)
+  #expect(harness.emitted.count == 4)
+  harness.poll(now: 899)
+  #expect(harness.emitted.count == 4)
+  harness.poll(now: 900)
+  #expect(harness.emitted.count == 5)
+  #expect(harness.emitted[4] == harness.emitted[0])
 }
 
 @Test
@@ -2146,17 +2171,18 @@ func networkEndpointLiveZeroWindowRefusalsRestartSilenceRetries() {
 
   harness.receive(peerTCPFrame(sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.ack, window: 0))
   harness.close()
-  var now: UInt64 = 0
-  for _ in 0..<9 {
-    now += 200
-    harness.poll(now: now)
-    now += 50
+  // Binary backoff stretches each probe deadline, while every live refusal
+  // restarts only the silence-retry streak. The tenth probe therefore still
+  // exists: without that restart the eighth consecutive silence retry would
+  // have reset the connection at the ninth deadline.
+  for deadline in [UInt64(200), 600, 1_400, 3_000, 6_200, 12_600, 25_400, 51_000, 102_200, 153_400] {
+    harness.poll(now: deadline)
     harness.receive(
       peerTCPFrame(sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.ack, window: 0),
-      now: now)
+      now: deadline + 50)
   }
   #expect(harness.endpoint.phase == .lastAck)
-  #expect(harness.emitted.count == 10)
+  #expect(harness.emitted.count == 11)
 }
 
 private func icmpEchoFrame(
@@ -2717,4 +2743,249 @@ func networkEndpointUnsupportedIPv4ProtocolDoesNotDisturbTheDebuggerConnection()
   #expect(harness.emitted.count == 1)
   #expect(harness.endpoint.phase == .established)
   #expect(harness.disconnects == 0)
+}
+
+@Test
+func networkEndpointReassemblesOutOfOrderInputInSequenceOrder() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.emitted.removeAll()
+
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1011, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [10, 11, 12, 13, 14]))
+  #expect(harness.received.isEmpty)
+  #expect(harness.emitted.count == 1)
+  guard let duplicate = parseEndpointFrame(harness.emitted[0]) else {
+    Issue.record("out-of-order duplicate ACK did not parse")
+    return
+  }
+  #expect(duplicate.tcp.flags & DebugTCPFlag.ack != 0)
+  #expect(duplicate.tcp.acknowledgement == 1001)
+
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9]))
+  #expect(harness.received == (0...14).map { UInt8($0) })
+  #expect(harness.emitted.count == 2)
+  guard let complete = parseEndpointFrame(harness.emitted[1]) else {
+    Issue.record("filled-hole ACK did not parse")
+    return
+  }
+  #expect(complete.tcp.acknowledgement == 1016)
+  #expect(harness.endpoint.phase == .established)
+  #expect(harness.disconnects == 0)
+}
+
+@Test
+func networkEndpointClipsARetransmittedOverlappingPrefixBeforeDeliveringNewBytes() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.emitted.removeAll()
+
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [0, 1, 2]))
+  #expect(harness.received == [0, 1, 2])
+
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1002, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [1, 2, 3, 4]))
+  #expect(harness.received == [0, 1, 2, 3, 4])
+  guard let ack = parseEndpointFrame(harness.emitted.last ?? []) else {
+    Issue.record("overlap ACK did not parse")
+    return
+  }
+  #expect(ack.tcp.acknowledgement == 1006)
+  #expect(harness.endpoint.phase == .established)
+  #expect(harness.disconnects == 0)
+}
+
+@Test
+func networkEndpointBuffersAFutureFINAndClosesAfterTheHoleIsFilled() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.emitted.removeAll()
+
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1003, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack | DebugTCPFlag.fin,
+      payload: [99, 100]))
+  #expect(harness.received.isEmpty)
+  #expect(harness.endpoint.phase == .established)
+  #expect(harness.disconnects == 0)
+
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [97, 98]))
+  #expect(harness.received == [97, 98, 99, 100])
+  // The debugger transport was disconnected by the peer's FIN, so the
+  // endpoint's own close drains immediately in the same ordered operation.
+  #expect(harness.endpoint.phase == .lastAck)
+  #expect(harness.disconnects == 1)
+  guard let ack = parseEndpointFrame(harness.emitted.last ?? []) else {
+    Issue.record("FIN-completion ACK did not parse")
+    return
+  }
+  #expect(ack.tcp.flags & DebugTCPFlag.fin != 0)
+  #expect(ack.tcp.acknowledgement == 1006)
+}
+
+@Test
+func networkEndpointContradictoryOverlappingInputResetsTheConnection() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.emitted.removeAll()
+
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1002, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [65]))
+  #expect(harness.endpoint.phase == .established)
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1002, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [66]))
+
+  #expect(harness.endpoint.phase == .listen)
+  #expect(harness.disconnects == 1)
+  #expect(harness.received.isEmpty)
+  guard let reset = parseEndpointFrame(harness.emitted.last ?? []) else {
+    Issue.record("contradictory-input reset did not parse")
+    return
+  }
+  #expect(reset.tcp.flags & DebugTCPFlag.rst != 0)
+  #expect(reset.tcp.acknowledgement == 1001)
+}
+
+@Test
+func networkEndpointReassemblesInputAcrossSequenceNumberWrap() {
+  let harness = EndpointHarness()
+  let peerInitial = UInt32.max - 1
+  harness.receive(peerTCPFrame(sequence: peerInitial, acknowledgement: 0, flags: DebugTCPFlag.syn))
+  harness.receive(
+    peerTCPFrame(
+      sequence: peerInitial &+ 1, acknowledgement: 5001, flags: DebugTCPFlag.ack))
+  harness.emitted.removeAll()
+
+  // peerNext is UInt32.max. The future segment begins at sequence 2, leaving
+  // exactly the three positions max, 0 and 1 as the hole.
+  harness.receive(
+    peerTCPFrame(
+      sequence: 2, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [5, 6]))
+  #expect(harness.received.isEmpty)
+  harness.receive(
+    peerTCPFrame(
+      sequence: UInt32.max, acknowledgement: 5001,
+      flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [2, 3, 4]))
+  #expect(harness.received == [2, 3, 4, 5, 6])
+  guard let ack = parseEndpointFrame(harness.emitted.last ?? []) else {
+    Issue.record("wrapping reassembly ACK did not parse")
+    return
+  }
+  #expect(ack.tcp.acknowledgement == 4)
+}
+
+@Test
+func networkEndpointDistinctFutureFinPositionsResetTheConnection() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.emitted.removeAll()
+
+  harness.receive(
+    peerTCPFrame(sequence: 1002, acknowledgement: 5001, flags: DebugTCPFlag.fin | DebugTCPFlag.ack))
+  #expect(harness.endpoint.phase == .established)
+  harness.receive(
+    peerTCPFrame(sequence: 1003, acknowledgement: 5001, flags: DebugTCPFlag.fin | DebugTCPFlag.ack))
+
+  #expect(harness.endpoint.phase == .listen)
+  #expect(harness.disconnects == 1)
+  guard let reset = parseEndpointFrame(harness.emitted.last ?? []) else {
+    Issue.record("distinct-FIN reset did not parse")
+    return
+  }
+  #expect(reset.tcp.flags & DebugTCPFlag.rst != 0)
+  #expect(reset.tcp.acknowledgement == 1001)
+}
+
+@Test
+func networkEndpointDataAtOrAfterABufferedFinResetsTheConnection() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.emitted.removeAll()
+
+  harness.receive(
+    peerTCPFrame(sequence: 1002, acknowledgement: 5001, flags: DebugTCPFlag.fin | DebugTCPFlag.ack))
+  #expect(harness.endpoint.phase == .established)
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1002, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [65]))
+
+  #expect(harness.endpoint.phase == .listen)
+  #expect(harness.disconnects == 1)
+  #expect(harness.received.isEmpty)
+  guard let reset = parseEndpointFrame(harness.emitted.last ?? []) else {
+    Issue.record("data-after-FIN reset did not parse")
+    return
+  }
+  #expect(reset.tcp.flags & DebugTCPFlag.rst != 0)
+}
+
+@Test
+func networkEndpointFinContradictedByAlreadyBufferedDataResetsTheConnection() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.emitted.removeAll()
+
+  harness.receive(
+    peerTCPFrame(
+      sequence: 1003, acknowledgement: 5001, flags: DebugTCPFlag.psh | DebugTCPFlag.ack,
+      payload: [65]))
+  #expect(harness.endpoint.phase == .established)
+  harness.receive(
+    peerTCPFrame(sequence: 1003, acknowledgement: 5001, flags: DebugTCPFlag.fin | DebugTCPFlag.ack))
+
+  #expect(harness.endpoint.phase == .listen)
+  #expect(harness.disconnects == 1)
+  #expect(harness.received.isEmpty)
+  guard let reset = parseEndpointFrame(harness.emitted.last ?? []) else {
+    Issue.record("FIN-contradiction reset did not parse")
+    return
+  }
+  #expect(reset.tcp.flags & DebugTCPFlag.rst != 0)
+}
+
+@Test
+func networkEndpointZeroWindowLivenessDoesNotCollapseRetransmissionBackoff() {
+  let harness = EndpointHarness()
+  harness.handshake()
+  harness.emitted.removeAll()
+
+  harness.receive(peerTCPFrame(sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.ack, window: 0))
+  harness.close(now: 0)
+  #expect(harness.emitted.count == 1)
+  harness.poll(now: 200)
+  #expect(harness.emitted.count == 2)
+
+  // The duplicate zero-window acknowledgement is live peer evidence and
+  // restarts the silence streak, but it neither moves the emission timestamp
+  // nor claims the retransmitted probe arrived. The next deadline therefore
+  // remains the backed-off 400 ns after the 200 ns emission.
+  harness.receive(
+    peerTCPFrame(sequence: 1001, acknowledgement: 5001, flags: DebugTCPFlag.ack, window: 0),
+    now: 250)
+  #expect(harness.emitted.count == 2)
+  harness.poll(now: 599)
+  #expect(harness.emitted.count == 2)
+  harness.poll(now: 600)
+  #expect(harness.emitted.count == 3)
+  #expect(harness.emitted[2] == harness.emitted[1])
 }

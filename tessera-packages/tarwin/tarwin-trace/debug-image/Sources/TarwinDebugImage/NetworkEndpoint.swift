@@ -1,10 +1,10 @@
 // §28.5 polled network endpoint for the kernel debugger. While the machine is
 // stopped this endpoint speaks enough Ethernet/IPv4/TCP to carry the GDB byte
 // stream: one fixed listening port, one connection, no allocation, one data
-// segment in flight, ordered peer-window flow control with zero-window
-// persistence, bounded retransmission and canonical refusal of wire
-// forms the endpoint did not negotiate. The network stack of the stopped
-// kernel is never touched.
+// segment in flight, fixed in-window input reassembly, ordered peer-window
+// flow control with zero-window persistence, bounded retransmission and
+// canonical refusal of wire forms the endpoint did not negotiate. The
+// network stack of the stopped kernel is never touched.
 
 public struct DebugNetworkConfiguration: Sendable, Equatable {
   /// The endpoint's only station identity. It must be a nonzero unicast MAC
@@ -18,6 +18,9 @@ public struct DebugNetworkConfiguration: Sendable, Equatable {
   /// The connection's initial sequence number. The composition supplies it;
   /// the endpoint does not pretend a fixed value is random.
   public let initialSequence: UInt32
+  /// Initial retransmission interval. Every timer-driven retransmission of
+  /// one unacknowledged frame doubles the following interval under RFC 6298
+  /// binary backoff; a newly tracked frame starts again at this value.
   public let retransmitNanoseconds: UInt64
   /// Minimum interval between emitted ICMP destination-unreachable errors.
   /// The first validated error is emitted immediately; zero deliberately
@@ -120,6 +123,14 @@ public struct DebugNetworkEndpoint: ~Copyable {
   private var finPending = false
   private var peerInputClosed = false
   private var disconnectReported = false
+  /// Fixed receive reassembly for the advertised 4,096-byte window. Data is
+  /// indexed by sequence number modulo the power-of-two window; because only
+  /// positions inside one window are ever stored, one slot cannot name two
+  /// live positions. Coverage is cleared as bytes are delivered in order.
+  private var inputData = InlineArray<4_096, UInt8>(repeating: 0)
+  private var inputDataCoverage = InlineArray<512, UInt8>(repeating: 0)
+  private var inputFinBuffered = false
+  private var inputFinSequence: UInt32 = 0
   private var icmpErrorAt: UInt64 = 0
   private var icmpErrorEmitted = false
 
@@ -143,6 +154,11 @@ public struct DebugNetworkEndpoint: ~Copyable {
   private var inFlightEnd: UInt32 = 0
   private var inFlightAt: UInt64 = 0
   private var inFlightRetries: UInt64 = 0
+  /// Binary backoff exponent for timer-driven retransmission of this exact
+  /// frame. Unlike `inFlightRetries` — the silence streak live zero-window
+  /// refusals may restart — this count survives them because they prove the
+  /// peer responsive without proving that the retransmitted frame arrived.
+  private var inFlightBackoff: UInt64 = 0
   private var inFlightZeroWindowProbe = false
   private var hasInFlight = false
 
@@ -150,6 +166,8 @@ public struct DebugNetworkEndpoint: ~Copyable {
   private static let tcpHeaderAndIPv4AndEthernetBytes: UInt64 = 14 + 20 + 20
   private static let maximumRetries: UInt64 = 8
   private static let receiveWindow: UInt16 = 4096
+  private static let receiveWindowSlots: UInt32 = 4096
+  private static let receiveWindowSlotMask: UInt32 = 4095
 
   public init(configuration: DebugNetworkConfiguration) {
     self.configuration = configuration
@@ -222,7 +240,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
       sendReset(emitFrame: emitFrame)
       return
     }
-    if hasInFlight, now &- inFlightAt >= configuration.retransmitNanoseconds {
+    if hasInFlight, now &- inFlightAt >= retransmissionInterval() {
       guard inFlightRetries < Self.maximumRetries else {
         if connected { reportDisconnect(disconnect) }
         stream.removeAll()
@@ -230,6 +248,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
         return
       }
       inFlightRetries += 1
+      if inFlightBackoff < Self.maximumRetries { inFlightBackoff += 1 }
       emitStoredFrame(now: now, emitFrame: emitFrame)
     }
     drainOutput(now: now, stream: &stream, emitFrame: emitFrame)
@@ -286,13 +305,84 @@ public struct DebugNetworkEndpoint: ~Copyable {
     finPending = false
     peerInputClosed = false
     disconnectReported = false
+    clearInputReassembly()
     hasInFlight = false
     inFlightFrameBytes = 0
     inFlightStart = 0
     inFlightEnd = 0
     inFlightAt = 0
     inFlightRetries = 0
+    inFlightBackoff = 0
     inFlightZeroWindowProbe = false
+  }
+
+  /// Clear all undelivered input evidence. Consumed bytes have already had
+  /// their coverage bits cleared; this operation is for connection teardown
+  /// and deliberately leaves the payload bytes themselves inaccessible rather
+  /// than spending teardown time erasing memory nothing can reach.
+  private mutating func clearInputReassembly() {
+    inputDataCoverage = InlineArray<512, UInt8>(repeating: 0)
+    inputFinBuffered = false
+    inputFinSequence = 0
+  }
+
+  private func inputSlot(_ sequence: UInt32) -> UInt32 {
+    sequence & Self.receiveWindowSlotMask
+  }
+
+  private func inputDataCovered(sequence: UInt32) -> Bool {
+    let slot = inputSlot(sequence)
+    return inputDataCoverage[Int(slot / 8)] & (UInt8(1) << UInt8(slot & 7)) != 0
+  }
+
+  private mutating func clearInputDataCoverage(sequence: UInt32) {
+    let slot = inputSlot(sequence)
+    inputDataCoverage[Int(slot / 8)] &= ~(UInt8(1) << UInt8(slot & 7))
+  }
+
+  /// True when `sequence` lies inside the receive window currently advertised
+  /// to the peer. Modular subtraction makes positions already consumed by the
+  /// byte stream appear far behind `peerNext`, while a position within the
+  /// window is a small forward distance even across sequence-number wrap.
+  private func inputSequenceInWindow(_ sequence: UInt32) -> Bool {
+    sequence &- peerNext < Self.receiveWindowSlots
+  }
+
+  /// Store one in-window payload byte without overwriting contradictory
+  /// evidence. Exact retransmissions are harmless duplicates; a different byte
+  /// at the same sequence position cannot be ordered or trusted, so the caller
+  /// treats it as connection-ending wire damage. Bytes after a buffered FIN
+  /// are equally impossible in one TCP sequence space.
+  private mutating func storeInputDataByte(sequence: UInt32, value: UInt8) -> Bool {
+    if inputFinBuffered,
+      debugTCPSequenceAtOrBefore(inputFinSequence, sequence)
+    { return false }
+    let slot = inputSlot(sequence)
+    let mask = UInt8(1) << UInt8(slot & 7)
+    if inputDataCoverage[Int(slot / 8)] & mask != 0 {
+      return inputData[Int(slot)] == value
+    }
+    inputData[Int(slot)] = value
+    inputDataCoverage[Int(slot / 8)] |= mask
+    return true
+  }
+
+  /// A FIN is one sequence position, not a bit of payload storage. Keeping its
+  /// exact position lets a FIN retransmission be recognized as duplicate while
+  /// a FIN at any other position is contradictory sequence evidence.
+  private mutating func storeInputFin(sequence: UInt32) -> Bool {
+    if inputFinBuffered { return inputFinSequence == sequence }
+    var offset: UInt32 = 0
+    while offset < Self.receiveWindowSlots {
+      let at = peerNext &+ offset
+      if inputDataCovered(sequence: at),
+        debugTCPSequenceAtOrBefore(sequence, at)
+      { return false }
+      offset += 1
+    }
+    inputFinBuffered = true
+    inputFinSequence = sequence
+    return true
   }
 
   private func fragmentCovered(_ unit: UInt64) -> Bool {
@@ -1038,26 +1128,65 @@ public struct DebugNetworkEndpoint: ~Copyable {
     if acknowledgementState == .complete { clearInFlight() }
     updatePeerWindow(tcp)
 
-    var acceptedBytes = false
-    if tcp.sequence == peerNext {
+    // Copy the sequence-consuming part into fixed window-indexed reassembly
+    // storage first, then drain exactly the contiguous prefix. This preserves
+    // TCP's ordered byte-stream semantics when frames arrive out of order and
+    // clips retransmitted leading/trailing bytes by sequence position rather
+    // than by trusting segment boundaries. Positions outside the advertised
+    // window and positions already consumed are not stored at all.
+    if !peerInputClosed {
       var index: UInt64 = 0
+      var contradiction = false
       while index < tcp.payloadBytes {
-        receiveByte(frameByte(tcpBase + tcp.payloadOffset + index), &stream)
+        let sequence = tcp.sequence &+ UInt32(truncatingIfNeeded: index)
+        if inputSequenceInWindow(sequence),
+          !storeInputDataByte(
+            sequence: sequence,
+            value: frameByte(tcpBase + tcp.payloadOffset + index))
+        {
+          contradiction = true
+          break
+        }
         index += 1
       }
-      if tcp.payloadBytes != 0 {
-        peerNext = peerNext &+ UInt32(truncatingIfNeeded: tcp.payloadBytes)
-        acceptedBytes = true
-      }
-      if tcp.flags & DebugTCPFlag.fin != 0 {
-        peerNext = peerNext &+ 1
-        acceptedBytes = true
-        peerInputClosed = true
-        if phase == .established {
-          phase = .closeWait
-          reportDisconnect(disconnect)
-          finPending = true
+      if !contradiction, tcp.flags & DebugTCPFlag.fin != 0 {
+        let finSequence = tcp.sequence
+          &+ UInt32(truncatingIfNeeded: tcp.payloadBytes)
+        if inputSequenceInWindow(finSequence), !storeInputFin(sequence: finSequence) {
+          contradiction = true
         }
+      }
+      if contradiction {
+        // Identical overlap is ordinary retransmission, but contradictory
+        // bytes or two different end-of-stream positions mean there is no one
+        // byte stream this connection can be said to carry. Refuse the whole
+        // connection rather than choosing whichever wire copy arrived first.
+        reportDisconnect(disconnect)
+        stream.removeAll()
+        sendReset(emitFrame: emitFrame)
+        return
+      }
+    }
+
+    var acceptedBytes = false
+    while inputDataCovered(sequence: peerNext) {
+      let slot = inputSlot(peerNext)
+      let value = inputData[Int(slot)]
+      clearInputDataCoverage(sequence: peerNext)
+      receiveByte(value, &stream)
+      peerNext = peerNext &+ 1
+      acceptedBytes = true
+    }
+    if inputFinBuffered, inputFinSequence == peerNext {
+      inputFinBuffered = false
+      inputFinSequence = 0
+      peerNext = peerNext &+ 1
+      acceptedBytes = true
+      peerInputClosed = true
+      if phase == .established {
+        phase = .closeWait
+        reportDisconnect(disconnect)
+        finPending = true
       }
     }
     if acceptedBytes || tcp.sequence != peerNext || tcp.payloadBytes != 0 {
@@ -1131,6 +1260,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
     inFlightStart = 0
     inFlightEnd = 0
     inFlightRetries = 0
+    inFlightBackoff = 0
     inFlightZeroWindowProbe = false
   }
 
@@ -1238,6 +1368,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
     hasInFlight = true
     inFlightAt = now
     inFlightRetries = 0
+    inFlightBackoff = 0
     inFlightZeroWindowProbe = zeroWindowProbe
     // Emit Ethernet's 60-byte minimum before the FCS; bytes past the IPv4
     // total length are zero padding because the frame storage started zeroed.
@@ -1262,6 +1393,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
     hasInFlight = true
     inFlightAt = now
     inFlightRetries = 0
+    inFlightBackoff = 0
     inFlightZeroWindowProbe = zeroWindowProbe
     emitFrame(max(total, 60)) { frame[Int($0)] }
   }
@@ -1292,6 +1424,23 @@ public struct DebugNetworkEndpoint: ~Copyable {
       identification: 0, timeToLive: 64,
       payloadBytes: DebugNetworkLayout.tcpHeaderBytes
     ) { frame[Int($0) + 14] = $1 }
+  }
+
+  /// RFC 6298 binary backoff for the current retransmission generation. The
+  /// composition value is the initial interval. Each timer-driven emission
+  /// doubles the next interval, while the eight-generation cap keeps the
+  /// exponent itself bounded. Saturating doubling makes even an
+  /// extreme composition value total rather than wrapping into immediate
+  /// retransmission.
+  private func retransmissionInterval() -> UInt64 {
+    var interval = configuration.retransmitNanoseconds
+    var doublings = inFlightBackoff
+    while doublings != 0 {
+      if interval > UInt64.max / 2 { return UInt64.max }
+      interval *= 2
+      doublings -= 1
+    }
+    return interval
   }
 
   private mutating func emitStoredFrame(

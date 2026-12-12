@@ -154,6 +154,39 @@ public enum BlockingLatchEnd: Equatable, Sendable {
   case invalid
 }
 
+/// Result of a scoped single-event latch count-down section. The body is the
+/// work whose completion contributes one already-counted event; it runs
+/// exactly once in every case. On normal return the exact deferred count-down
+/// evidence is paired with the body result: `.counted` leaves the latch
+/// closed, `.opened` is the permanent open edge and `.alreadyOpen` means
+/// racing or extra producers had consumed the count before this body's event.
+/// When the body throws, the same one-event publication still runs before the
+/// error escapes, but no result exists to carry its evidence.
+///
+/// This is a completion scope, not an admission scope: latch events are
+/// anonymous and the initial count is fixed, so there is no individual unit
+/// capability to acquire before the body. A composition that needs exact
+/// admission/backpressure uses `KernelWorkGroup` or a semaphore instead.
+public enum BlockingScopedLatchCountDownResult<R: ~Copyable>: ~Copyable {
+  case counted(R, remaining: UInt64)
+  case opened(R, releases: UInt32)
+  case alreadyOpen(R)
+}
+
+/// Result of a scoped serialized-batch latch count-down section. The body is
+/// the fixed batch of work whose completion contributes `count` events; it
+/// runs exactly once for every nonzero count. Normal return pairs the body
+/// result with exact prefix-consumption evidence. `.alreadyOpen` means no
+/// event was needed, while `.invalid` means a zero count was refused before
+/// the body ran. A throwing body still publishes its complete batch before
+/// the error escapes.
+public enum BlockingScopedLatchCountDownBatchResult<R: ~Copyable>: ~Copyable {
+  case counted(R, consumed: UInt32, remaining: UInt64)
+  case opened(R, consumed: UInt32, releases: UInt32)
+  case alreadyOpen(R)
+  case invalid
+}
+
 /// Completion of a blocking kernel-event wait.
 public enum BlockingEventEnd: Equatable, Sendable {
   /// The event was already signaled or its signal-transfer edge won. This
@@ -2632,6 +2665,156 @@ extension KernelLatch {
     return countDownBatchInterrupts(
       pause: pause, count: count, mask: mask, restore: restore,
       release: { wake in machine.wakeWait(wake) })
+  }
+
+  /// Run `body` as the work represented by one already-counted latch event
+  /// and consume exactly one count-down before returning, including when the
+  /// body throws. The body runs outside every primitive gate. On normal
+  /// return its value is paired with the exact evidence of the deferred
+  /// publication; on throwing return the publication is still performed
+  /// before the same error escapes, so producer failure cannot strand the
+  /// fan-in count merely because no caller remembered a manual `defer`.
+  ///
+  /// This does not reserve one anonymous event before the body: countdown
+  /// events have no per-producer capability. `.alreadyOpen` is therefore exact
+  /// publication evidence rather than a contradiction, and compositions that
+  /// need exclusive unit admission must use a primitive that has one.
+  @_semantics("tarwin.context.any")
+  public borrowing func withCountDownBlocking<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedLatchCountDownResult<R> {
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = countDownBlocking(pause: pause, machine: &machine)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    switch countDownBlocking(pause: pause, machine: &machine) {
+    case .counted(let remaining):
+      return .counted(value, remaining: remaining)
+    case .opened(let releases):
+      return .opened(value, releases: releases)
+    case .alreadyOpen:
+      return .alreadyOpen(value)
+    }
+  }
+
+  /// Interrupt-safe form of `withCountDownBlocking`. The mask/restore pair
+  /// wraps only the latch state-gate publication edge, exactly as in the
+  /// underlying count-down form. The caller body is never architecture-masked.
+  @_semantics("tarwin.context.any")
+  public borrowing func withCountDownBlockingInterrupts<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    pause: () -> Void = {},
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedLatchCountDownResult<R> {
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = countDownBlockingInterrupts(
+          pause: pause, machine: &machine, mask: mask, restore: restore)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    switch countDownBlockingInterrupts(
+      pause: pause, machine: &machine, mask: mask, restore: restore)
+    {
+    case .counted(let remaining):
+      return .counted(value, remaining: remaining)
+    case .opened(let releases):
+      return .opened(value, releases: releases)
+    case .alreadyOpen:
+      return .alreadyOpen(value)
+    }
+  }
+
+  /// Run `body` as one fixed batch of countdown work and consume that exact
+  /// serialized event batch before returning, including when the body throws.
+  /// A zero count is invalid producer input and is refused before the body
+  /// runs. Otherwise normal return pairs the body value with exact prefix
+  /// evidence: consumption stops at the permanent open edge, events beyond it
+  /// are unneeded, and every waiter release is forwarded to the same machine
+  /// before the result escapes.
+  ///
+  /// The throwing path publishes the same complete batch in its defer edge.
+  /// As with the single-event form this is completion assistance over
+  /// anonymous latch events, not admission or ownership of those events.
+  @_semantics("tarwin.context.any")
+  public borrowing func withCountDownBatchBlocking<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    count: UInt32,
+    pause: () -> Void = {},
+    machine: inout M,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedLatchCountDownBatchResult<R> {
+    guard count != 0 else { return .invalid }
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = countDownBatchBlocking(count: count, pause: pause, machine: &machine)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    switch countDownBatchBlocking(count: count, pause: pause, machine: &machine) {
+    case .counted(let consumed, let remaining):
+      return .counted(value, consumed: consumed, remaining: remaining)
+    case .opened(let consumed, let releases):
+      return .opened(value, consumed: consumed, releases: releases)
+    case .alreadyOpen:
+      return .alreadyOpen(value)
+    case .invalid:
+      preconditionFailure("scoped latch batch validity changed after admission")
+    }
+  }
+
+  /// Interrupt-safe form of `withCountDownBatchBlocking`. One mask/restore
+  /// pair covers the complete prefix-consumption/open/release publication
+  /// edge. Neither the arbitrary body nor any waiter scheduling transition
+  /// outside the primitive's bounded publication callback is masked.
+  @_semantics("tarwin.context.any")
+  public borrowing func withCountDownBatchBlockingInterrupts<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    count: UInt32,
+    pause: () -> Void = {},
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: () throws -> R
+  ) rethrows -> BlockingScopedLatchCountDownBatchResult<R> {
+    guard count != 0 else { return .invalid }
+    var bodySucceeded = false
+    defer {
+      if !bodySucceeded {
+        _ = countDownBatchBlockingInterrupts(
+          count: count, pause: pause, machine: &machine,
+          mask: mask, restore: restore)
+      }
+    }
+    let value = try body()
+    bodySucceeded = true
+
+    switch countDownBatchBlockingInterrupts(
+      count: count, pause: pause, machine: &machine,
+      mask: mask, restore: restore)
+    {
+    case .counted(let consumed, let remaining):
+      return .counted(value, consumed: consumed, remaining: remaining)
+    case .opened(let consumed, let releases):
+      return .opened(value, consumed: consumed, releases: releases)
+    case .alreadyOpen:
+      return .alreadyOpen(value)
+    case .invalid:
+      preconditionFailure("scoped latch batch validity changed after admission")
+    }
   }
 }
 

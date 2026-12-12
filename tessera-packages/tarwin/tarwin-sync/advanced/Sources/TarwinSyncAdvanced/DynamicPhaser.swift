@@ -53,6 +53,19 @@ public enum PhaserRegisterResult: Equatable, Sendable {
   case serialExhausted
 }
 
+/// Result of one atomically serialized batch of dynamic-phase registrations.
+/// `.registered` means every requested registration was admitted in the same
+/// generation edge and its exact capability was published to the operation's
+/// bounded callback in fixed-slot allocation order. Every other case is
+/// non-destructive: no registration became live and no callback ran.
+public enum PhaserRegisterBatchResult: Equatable, Sendable {
+  case registered(count: UInt32)
+  case full
+  case serialExhausted
+  /// The batch count was zero.
+  case invalid
+}
+
 /// Result of removing one registration from phase accounting.
 public enum PhaserDeregisterResult: Equatable, Sendable {
   /// The registration was retired. If it had already arrived, that committed
@@ -63,6 +76,21 @@ public enum PhaserDeregisterResult: Equatable, Sendable {
   case completed(generation: UInt64, releases: UInt32)
   /// The registration was stale, already retired or malformed.
   case invalid
+}
+
+/// Result of one atomically serialized batch of dynamic-phase retirements.
+/// `.deregistered` means every input capability was retired without reaching
+/// the current generation's denominator. `.completed` means the single
+/// post-batch denominator test completed the generation once; intermediate
+/// denominator reductions inside the batch are not separate generation edges.
+/// `.invalid` is a zero-length input. `.invalidRegistration` names the exact
+/// input index of a stale, malformed or duplicate capability; every refusal
+/// is non-destructive.
+public enum PhaserDeregisterBatchResult: Equatable, Sendable {
+  case deregistered(count: Int)
+  case completed(generation: UInt64, releases: UInt32)
+  case invalid
+  case invalidRegistration(index: Int)
 }
 
 /// One committed non-final dynamic-phase arrival.
@@ -166,6 +194,21 @@ public enum BlockingScopedPhaserRegistrationResult<R: ~Copyable>: ~Copyable {
   case completed(R)
   case full
   case serialExhausted
+}
+
+/// Result of a scoped dynamic-phase registration batch section.
+/// `.completed` means every capability in the caller-pinned output storage
+/// was admitted as one batch, the body ran once with that exact live batch
+/// and the complete batch was retired before the result returned, including
+/// when the body threw. Every other case is exact batch admission evidence:
+/// the body did not run and no registration became live.
+public enum BlockingScopedPhaserRegistrationBatchResult<R: ~Copyable>: ~Copyable {
+  case completed(R)
+  case full
+  case serialExhausted
+  /// The caller supplied empty output storage or storage too large for the
+  /// primitive's exact `UInt32` batch count representation.
+  case invalid
 }
 
 /// Fixed-storage phase barrier with dynamic registration.
@@ -318,6 +361,80 @@ public struct KernelPhaser: ~Copyable {
     return result
   }
 
+  // Caller holds the outer generation gate. Validate the longest exact free
+  // prefix before any mutation or callback so refusal is non-destructive.
+  @_semantics("tarwin.context.any")
+  private borrowing func registerBatchCritical(
+    count: UInt32,
+    publish: (PhaserRegistration) -> Void
+  ) -> PhaserRegisterBatchResult {
+    guard count != 0 else { return .invalid }
+    var scan = state.pointee.partyFreeHead
+    for _ in 0..<Int(count) {
+      guard scan != -1 else { return .full }
+      guard parties[scan].serial != .max else { return .serialExhausted }
+      scan = parties[scan].nextFree
+    }
+
+    for _ in 0..<Int(count) {
+      let slot = state.pointee.partyFreeHead
+      guard slot != -1 else {
+        preconditionFailure("validated phaser registration batch lost its free prefix")
+      }
+      state.pointee.partyFreeHead = parties[slot].nextFree
+      parties[slot].serial &+= 1
+      parties[slot].active = true
+      parties[slot].nextFree = -1
+      parties[slot].arrivedGeneration = .max
+      state.pointee.registered &+= 1
+      publish(PhaserRegistration(slot: slot, serial: parties[slot].serial))
+    }
+    return .registered(count: count)
+  }
+
+  /// Register a caller-selected batch of parties as one serialized edge in
+  /// the generation currently collecting arrivals. The complete batch is
+  /// validated before mutation: capacity exhaustion, serial exhaustion and a
+  /// zero count change no registration and run no callback. On success every
+  /// exact capability is passed to `publish` in fixed-slot allocation order
+  /// before the gate edge ends. `publish` runs inside synchronization gates,
+  /// so it must be bounded, non-sleeping, non-faulting and non-allocating
+  /// fixed work such as copying the capability into caller-pinned machine
+  /// registration storage.
+  ///
+  /// Newly registered parties have not arrived, so the batch itself never
+  /// completes the generation. Atomic admission means unrelated arrival or
+  /// retirement cannot interleave between members of a machine population
+  /// whose registration is already known to be one fixed batch.
+  @_semantics("tarwin.context.any")
+  public borrowing func registerBatch(
+    pause: () -> Void = {},
+    count: UInt32,
+    publish: (PhaserRegistration) -> Void
+  ) -> PhaserRegisterBatchResult {
+    gate.lock(pause: pause)
+    let result = registerBatchCritical(count: count, publish: publish)
+    gate.unlock()
+    return result
+  }
+
+  /// Interrupt-safe form of `registerBatch`. Prefix validation, every fixed
+  /// table admission and the complete capability publication sequence are
+  /// one architecture-masked generation-gate edge.
+  @_semantics("tarwin.context.any")
+  public borrowing func registerBatchInterrupts(
+    pause: () -> Void = {},
+    count: UInt32,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    publish: (PhaserRegistration) -> Void
+  ) -> PhaserRegisterBatchResult {
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
+    let result = registerBatchCritical(count: count, publish: publish)
+    gate.unlockInterrupts(ticket, restore: restore)
+    return result
+  }
+
   // Caller holds the outer generation gate.
   @_semantics("tarwin.context.any")
   private borrowing func deregisterCritical(
@@ -366,6 +483,93 @@ public struct KernelPhaser: ~Copyable {
   ) -> PhaserDeregisterResult {
     let ticket = gate.lockInterrupts(mask: mask, pause: pause)
     let result = deregisterCritical(registration, release: release)
+    gate.unlockInterrupts(ticket, restore: restore)
+    return result
+  }
+
+  // Caller holds the outer generation gate. Active records always carry
+  // `nextFree == -1`; while the batch is validated, `-2` is a private
+  // duplicate-detection mark. The mark is either overwritten by retirement
+  // or exactly retracted on refusal, so failed validation remains externally
+  // non-destructive without allocation or a capacity-sized scratch bitmap.
+  @_semantics("tarwin.context.any")
+  private borrowing func deregisterBatchCritical(
+    _ registrations: UnsafeBufferPointer<PhaserRegistration>,
+    release: (WaitWake) -> Void
+  ) -> PhaserDeregisterBatchResult {
+    guard registrations.count != 0 else { return .invalid }
+
+    for index in 0..<registrations.count {
+      guard validRegistration(unsafe registrations[index]) else {
+        return .invalidRegistration(index: index)
+      }
+    }
+
+    for index in 0..<registrations.count {
+      let registration = unsafe registrations[index]
+      if parties[registration.slot].nextFree == -2 {
+        for prior in 0..<index {
+          parties[unsafe registrations[prior].slot].nextFree = -1
+        }
+        return .invalidRegistration(index: index)
+      }
+      parties[registration.slot].nextFree = -2
+    }
+
+    for index in 0..<registrations.count {
+      let registration = unsafe registrations[index]
+      parties[registration.slot].active = false
+      parties[registration.slot].nextFree = state.pointee.partyFreeHead
+      state.pointee.partyFreeHead = registration.slot
+      state.pointee.registered &-= 1
+    }
+
+    if state.pointee.arrived >= state.pointee.registered {
+      let completion = completeCritical(release: release)
+      return .completed(generation: completion.generation, releases: completion.releases)
+    }
+    return .deregistered(count: registrations.count)
+  }
+
+  /// Retire a caller-selected batch of live registrations as one serialized
+  /// edge. Input storage must be initialized and pinned for the call. Every
+  /// capability is validated before any retirement; a zero-length input, a
+  /// stale or malformed capability, or a repeated live capability is refused
+  /// without changing the phaser. Duplicate detection uses fixed metadata
+  /// already present in the registration table, keeping the edge linear in
+  /// the batch rather than quadratic in machine population size.
+  ///
+  /// Unlike repeated single retirements, intermediate denominator reductions
+  /// cannot complete the generation. The batch first retires the whole
+  /// population, then performs exactly one denominator test; if it completes
+  /// the generation, `release` receives the frozen FIFO evidence inside the
+  /// same gate and must be bounded, non-sleeping, non-faulting and
+  /// non-allocating fixed work.
+  @_semantics("tarwin.context.any")
+  public borrowing func deregisterBatch(
+    pause: () -> Void = {},
+    _ registrations: UnsafeBufferPointer<PhaserRegistration>,
+    release: (WaitWake) -> Void = { _ in }
+  ) -> PhaserDeregisterBatchResult {
+    gate.lock(pause: pause)
+    let result = unsafe deregisterBatchCritical(registrations, release: release)
+    gate.unlock()
+    return result
+  }
+
+  /// Interrupt-safe form of `deregisterBatch`. Validation, duplicate marking,
+  /// retirement, the single post-batch generation test and release publication
+  /// are one architecture-masked generation-gate edge.
+  @_semantics("tarwin.context.any")
+  public borrowing func deregisterBatchInterrupts(
+    pause: () -> Void = {},
+    _ registrations: UnsafeBufferPointer<PhaserRegistration>,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    release: (WaitWake) -> Void = { _ in }
+  ) -> PhaserDeregisterBatchResult {
+    let ticket = gate.lockInterrupts(mask: mask, pause: pause)
+    let result = unsafe deregisterBatchCritical(registrations, release: release)
     gate.unlockInterrupts(ticket, restore: restore)
     return result
   }
@@ -625,6 +829,37 @@ public struct KernelPhaser: ~Copyable {
       release: { machine.wakeWait($0) })
   }
 
+  /// Scheduler-boundary form of `deregisterBatch`, forwarding the single
+  /// post-batch generation completion's exact FIFO release batch to the
+  /// machine in publication order.
+  @_semantics("tarwin.context.any")
+  public borrowing func deregisterBatchBlocking<M: WaitQueueBlockingMachine>(
+    _ registrations: UnsafeBufferPointer<PhaserRegistration>,
+    pause: () -> Void = {},
+    machine: inout M
+  ) -> PhaserDeregisterBatchResult {
+    unsafe deregisterBatch(
+      pause: pause, registrations,
+      release: { machine.wakeWait($0) })
+  }
+
+  /// Interrupt-safe form of `deregisterBatchBlocking`. The primitive's one
+  /// mask covers validation, retirement, completion and release publication;
+  /// forwarding remains the bounded fixed evidence operation required of the
+  /// machine.
+  @_semantics("tarwin.context.any")
+  public borrowing func deregisterBatchBlockingInterrupts<M: WaitQueueBlockingMachine>(
+    _ registrations: UnsafeBufferPointer<PhaserRegistration>,
+    pause: () -> Void = {},
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void
+  ) -> PhaserDeregisterBatchResult {
+    unsafe deregisterBatchInterrupts(
+      pause: pause, registrations, mask: mask, restore: restore,
+      release: { machine.wakeWait($0) })
+  }
+
   /// Run `body` with exactly one live dynamic-phase registration and retire
   /// that registration before returning, including when the body throws.
   /// Registration itself never parks: `.full` and `.serialExhausted` are the
@@ -698,6 +933,122 @@ public struct KernelPhaser: ~Copyable {
       return .full
     case .serialExhausted:
       return .serialExhausted
+    }
+  }
+
+  /// Run `body` with one atomically admitted batch of live dynamic-phase
+  /// registrations and retire exactly that batch before returning, including
+  /// when the body throws. `registrations` is caller-pinned output storage
+  /// whose length is the batch size; admission writes every capability to it
+  /// in fixed-slot allocation order before the body receives the same storage
+  /// as initialized read-only input. The body and every nested operation it
+  /// invokes must not mutate or independently retire those capabilities or
+  /// their storage: the scoped composition owns the complete batch retirement
+  /// edge, and contradiction of the proven live input traps as fixed-table or
+  /// storage corruption.
+  ///
+  /// Batch admission never parks, so refusal is immediate evidence rather
+  /// than timeout or cancellation. The deferred retirement is the atomic
+  /// `deregisterBatch` edge, not a loop of independent retirements: the
+  /// complete population leaves before one denominator test runs, and any
+  /// resulting FIFO release batch is forwarded to the same machine before the
+  /// result or error escapes. Empty or unrepresentably large storage is
+  /// `.invalid` and admits nothing.
+  @_semantics("tarwin.context.any")
+  public borrowing func withRegistrationBatchBlocking<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    _ registrations: UnsafeMutableBufferPointer<PhaserRegistration>,
+    pause: () -> Void = {},
+    machine: inout M,
+    _ body: (UnsafeBufferPointer<PhaserRegistration>) throws -> R
+  ) rethrows -> BlockingScopedPhaserRegistrationBatchResult<R> {
+    guard registrations.count != 0, registrations.count <= Int(UInt32.max) else {
+      return .invalid
+    }
+    var written = 0
+    let admission = registerBatch(
+      pause: pause,
+      count: UInt32(registrations.count),
+      publish: { registration in
+        unsafe registrations[written] = registration
+        written += 1
+      })
+
+    switch admission {
+    case .registered(let count):
+      precondition(
+        count == UInt32(registrations.count) && written == registrations.count,
+        "phaser registration batch publication count contradicted its admission edge")
+      defer {
+        let live = UnsafeBufferPointer(registrations)
+        switch unsafe deregisterBatchBlocking(live, pause: pause, machine: &machine) {
+        case .deregistered, .completed:
+          break
+        case .invalid, .invalidRegistration:
+          preconditionFailure("scoped phaser batch retirement contradicted proven registrations")
+        }
+      }
+      return unsafe .completed(try body(UnsafeBufferPointer(registrations)))
+    case .full:
+      return .full
+    case .serialExhausted:
+      return .serialExhausted
+    case .invalid:
+      preconditionFailure("validated phaser registration batch storage became invalid")
+    }
+  }
+
+  /// Interrupt-safe form of `withRegistrationBatchBlocking`. Masking is
+  /// exactly that of the underlying atomic admission and retirement batches:
+  /// validation, capability publication, retirement, generation completion
+  /// and frozen release forwarding occur inside their gates, while the caller
+  /// body and the scheduler transitions represented by forwarded evidence are
+  /// outside every architecture mask.
+  @_semantics("tarwin.context.any")
+  public borrowing func withRegistrationBatchBlockingInterrupts<M: WaitQueueBlockingMachine, R: ~Copyable>(
+    _ registrations: UnsafeMutableBufferPointer<PhaserRegistration>,
+    pause: () -> Void = {},
+    machine: inout M,
+    mask: () -> UInt64,
+    restore: (UInt64) -> Void,
+    _ body: (UnsafeBufferPointer<PhaserRegistration>) throws -> R
+  ) rethrows -> BlockingScopedPhaserRegistrationBatchResult<R> {
+    guard registrations.count != 0, registrations.count <= Int(UInt32.max) else {
+      return .invalid
+    }
+    var written = 0
+    let admission = registerBatchInterrupts(
+      pause: pause,
+      count: UInt32(registrations.count),
+      mask: mask,
+      restore: restore,
+      publish: { registration in
+        unsafe registrations[written] = registration
+        written += 1
+      })
+
+    switch admission {
+    case .registered(let count):
+      precondition(
+        count == UInt32(registrations.count) && written == registrations.count,
+        "phaser registration batch publication count contradicted its admission edge")
+      defer {
+        let live = UnsafeBufferPointer(registrations)
+        switch unsafe deregisterBatchBlockingInterrupts(
+          live, pause: pause, machine: &machine, mask: mask, restore: restore)
+        {
+        case .deregistered, .completed:
+          break
+        case .invalid, .invalidRegistration:
+          preconditionFailure("scoped phaser batch retirement contradicted proven registrations")
+        }
+      }
+      return unsafe .completed(try body(UnsafeBufferPointer(registrations)))
+    case .full:
+      return .full
+    case .serialExhausted:
+      return .serialExhausted
+    case .invalid:
+      preconditionFailure("validated phaser registration batch storage became invalid")
     }
   }
 }

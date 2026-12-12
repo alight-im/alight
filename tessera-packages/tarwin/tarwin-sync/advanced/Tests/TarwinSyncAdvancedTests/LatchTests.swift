@@ -6,6 +6,8 @@ import XCTest
 @testable import TarwinSync
 @testable import TarwinSyncAdvanced
 
+private struct ScopedLatchFailure: Error {}
+
 /// Fixed pinned storage for one countdown latch. The reference object is only
 /// the host test's pinning box; the primitive remains noncopyable and performs
 /// no allocation after initialization.
@@ -549,6 +551,239 @@ final class LatchTests: XCTestCase {
     XCTAssertEqual(
       fixture.latch.snapshot(),
       KernelLatchSnapshot(count: 3, remaining: 0, queued: 0))
+  }
+
+  /// A scoped count-down pairs the body result with exact publication
+  /// evidence on normal return. When the body throws, the same one event is
+  /// still consumed before the error escapes; the latch cannot remain
+  /// stranded because producer work failed after representing one fan-in unit.
+  func testScopedCountDownReturnsEvidenceAndPublishesAcrossThrow() throws {
+    let fixture = try XCTUnwrap(LatchFixture(capacity: 1, count: 2))
+    var machine = LatchMachine()
+
+    let result: BlockingScopedLatchCountDownResult<Int> =
+      fixture.latch.withCountDownBlocking(machine: &machine) {
+        XCTAssertEqual(fixture.latch.snapshot().remaining, 2)
+        return 17
+      }
+    switch consume result {
+    case .counted(let value, remaining: let remaining):
+      XCTAssertEqual(value, 17)
+      XCTAssertEqual(remaining, 1)
+    default:
+      XCTFail("first scoped count-down did not preserve counted evidence")
+    }
+    XCTAssertEqual(fixture.latch.snapshot().remaining, 1)
+
+    var bodyRuns = 0
+    do {
+      let throwing: BlockingScopedLatchCountDownResult<Int> =
+        try fixture.latch.withCountDownBlocking(machine: &machine) { () -> Int in
+          bodyRuns += 1
+          throw ScopedLatchFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped count-down body returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedLatchFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    // The throwing body's deferred event was the final one: the latch opened
+    // even though no result exists to carry that publication evidence.
+    XCTAssertEqual(
+      fixture.latch.snapshot(),
+      KernelLatchSnapshot(count: 2, remaining: 0, queued: 0))
+
+    // An extra scoped producer still runs its body, but its exact evidence is
+    // post-open rather than another consumed count.
+    var extraBodyRuns = 0
+    let extra: BlockingScopedLatchCountDownResult<Int> =
+      fixture.latch.withCountDownBlocking(machine: &machine) {
+        extraBodyRuns += 1
+        return 4
+      }
+    guard case .alreadyOpen(let extraValue) = consume extra else {
+      return XCTFail("post-open scoped count-down did not preserve already-open evidence")
+    }
+    XCTAssertEqual(extraValue, 4)
+    XCTAssertEqual(extraBodyRuns, 1)
+    XCTAssertEqual(fixture.latch.snapshot().remaining, 0)
+  }
+
+  /// The opening scoped event forwards the exact FIFO release batch through
+  /// the scheduler machine before the scoped result returns. The result
+  /// carries both the body value and that same open-edge evidence.
+  func testScopedCountDownOpeningReleasesWaiterThroughMachine() throws {
+    let fixture = try XCTUnwrap(LatchFixture(capacity: 2, count: 1))
+    for thread in UInt64(1)...UInt64(2) {
+      guard case .queued = fixture.latch.wait(thread: thread, context: 500 + thread) else {
+        return XCTFail("waiter \(thread) did not queue")
+      }
+    }
+    var machine = LatchMachine()
+
+    let result: BlockingScopedLatchCountDownResult<Int> =
+      fixture.latch.withCountDownBlocking(machine: &machine) { 23 }
+    guard case .opened(let value, releases: let releases) = consume result else {
+      return XCTFail("final scoped count-down did not preserve open evidence")
+    }
+    XCTAssertEqual(value, 23)
+    XCTAssertEqual(releases, 2)
+    XCTAssertEqual(machine.wakes.map(\.thread), [1, 2])
+    XCTAssertEqual(machine.wakes.map(\.context), [501, 502])
+    XCTAssertEqual(machine.events, ["wake1", "wake2"])
+    XCTAssertEqual(
+      fixture.latch.snapshot(),
+      KernelLatchSnapshot(count: 1, remaining: 0, queued: 0))
+  }
+
+  /// The interrupt-safe single-event scope has no admission edge: the body is
+  /// entirely outside the architecture mask, and exactly one mask pair covers
+  /// the deferred publication. A throwing body uses the same masked publication
+  /// edge before its error escapes.
+  func testScopedCountDownInterruptsMaskPublicationOnly() throws {
+    let fixture = try XCTUnwrap(LatchFixture(capacity: 1, count: 2))
+    var machine = LatchMachine()
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 91
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    let result: BlockingScopedLatchCountDownResult<Int> =
+      fixture.latch.withCountDownBlockingInterrupts(
+        machine: &machine, mask: mask, restore: restore
+      ) {
+        XCTAssertTrue(events.isEmpty)
+        return 6
+      }
+    guard case .counted(let value, remaining: let remaining) = consume result else {
+      return XCTFail("masked scoped count-down did not preserve counted evidence")
+    }
+    XCTAssertEqual(value, 6)
+    XCTAssertEqual(remaining, 1)
+    XCTAssertEqual(events, ["mask", "restore:91"])
+
+    do {
+      let throwing: BlockingScopedLatchCountDownResult<Void> =
+        try fixture.latch.withCountDownBlockingInterrupts(
+          machine: &machine, mask: mask, restore: restore
+        ) {
+          XCTAssertEqual(events, ["mask", "restore:91"])
+          throw ScopedLatchFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing masked scoped count-down returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedLatchFailure)
+    }
+    XCTAssertEqual(events, [
+      "mask", "restore:91",
+      "mask", "restore:91",
+    ])
+    XCTAssertEqual(fixture.latch.snapshot().remaining, 0)
+  }
+
+  /// A scoped batch validates its event count before running the body. For a
+  /// valid batch the result preserves exact prefix consumption: events beyond
+  /// the open edge are unneeded, and the machine receives every frozen FIFO
+  /// release before the value escapes.
+  func testScopedCountDownBatchPreservesPrefixEvidenceAndReleaseBatch() throws {
+    let fixture = try XCTUnwrap(LatchFixture(capacity: 2, count: 3))
+    for thread in UInt64(1)...UInt64(2) {
+      guard case .queued = fixture.latch.wait(thread: thread, context: 600 + thread) else {
+        return XCTFail("waiter \(thread) did not queue")
+      }
+    }
+    var machine = LatchMachine()
+
+    var invalidBodyRuns = 0
+    let invalid: BlockingScopedLatchCountDownBatchResult<Int> =
+      fixture.latch.withCountDownBatchBlocking(count: 0, machine: &machine) {
+        invalidBodyRuns += 1
+        return 1
+      }
+    guard case .invalid = consume invalid else {
+      return XCTFail("zero scoped batch was not invalid")
+    }
+    XCTAssertEqual(invalidBodyRuns, 0)
+    XCTAssertEqual(fixture.latch.snapshot().remaining, 3)
+
+    let result: BlockingScopedLatchCountDownBatchResult<Int> =
+      fixture.latch.withCountDownBatchBlocking(count: 5, machine: &machine) {
+        XCTAssertEqual(fixture.latch.snapshot().remaining, 3)
+        return 29
+      }
+    guard case .opened(
+      let value, consumed: let consumed, releases: let releases) = consume result
+    else {
+      return XCTFail("scoped batch did not preserve exact opening prefix evidence")
+    }
+    XCTAssertEqual(value, 29)
+    XCTAssertEqual(consumed, 3)
+    XCTAssertEqual(releases, 2)
+    XCTAssertEqual(machine.wakes.map(\.thread), [1, 2])
+    XCTAssertEqual(machine.wakes.map(\.context), [601, 602])
+    XCTAssertEqual(fixture.latch.snapshot().remaining, 0)
+  }
+
+  /// A throwing batch body publishes its complete batch before the error
+  /// escapes. The interrupt form keeps the arbitrary body outside the mask
+  /// and uses one token pair for the serialized publication edge.
+  func testScopedCountDownBatchThrowsAfterPublicationAndInterruptMaskIsExact() throws {
+    let fixture = try XCTUnwrap(LatchFixture(capacity: 1, count: 4))
+    var machine = LatchMachine()
+    var events: [String] = []
+    func mask() -> UInt64 {
+      events.append("mask")
+      return 77
+    }
+    func restore(_ token: UInt64) {
+      events.append("restore:\(token)")
+    }
+
+    var bodyRuns = 0
+    do {
+      let throwing: BlockingScopedLatchCountDownBatchResult<Int> =
+        try fixture.latch.withCountDownBatchBlockingInterrupts(
+          count: 3, machine: &machine, mask: mask, restore: restore
+        ) { () -> Int in
+          bodyRuns += 1
+          XCTAssertTrue(events.isEmpty)
+          throw ScopedLatchFailure()
+        }
+      _ = consume throwing
+      XCTFail("throwing scoped batch returned normally")
+    } catch {
+      XCTAssertTrue(error is ScopedLatchFailure)
+    }
+    XCTAssertEqual(bodyRuns, 1)
+    XCTAssertEqual(events, ["mask", "restore:77"])
+    XCTAssertEqual(fixture.latch.snapshot().remaining, 1)
+
+    let result: BlockingScopedLatchCountDownBatchResult<Int> =
+      fixture.latch.withCountDownBatchBlockingInterrupts(
+        count: 4, machine: &machine, mask: mask, restore: restore
+      ) {
+        XCTAssertEqual(events, ["mask", "restore:77"])
+        return 8
+      }
+    guard case .opened(
+      let value, consumed: let consumed, releases: let releases) = consume result
+    else {
+      return XCTFail("final scoped interrupt batch did not open")
+    }
+    XCTAssertEqual(value, 8)
+    XCTAssertEqual(consumed, 1)
+    XCTAssertEqual(releases, 0)
+    XCTAssertEqual(events, [
+      "mask", "restore:77",
+      "mask", "restore:77",
+    ])
+    XCTAssertEqual(fixture.latch.snapshot().remaining, 0)
   }
 
   /// Batch countdown is the high-throughput fan-in edge: fixed producer
