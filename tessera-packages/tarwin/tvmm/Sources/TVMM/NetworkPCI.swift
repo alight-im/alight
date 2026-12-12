@@ -266,11 +266,32 @@ struct NetSteering {
   }
 
   /// The pair to receive on, among the first `active`; the first pair for
-  /// a flow the guest has not sent on.
-  func pair(for frame: [UInt8], active: Int) -> Int {
-    guard let slot = Self.slot(of: frame), pairs[slot] != 0 else { return 0 }
-    let pair = Int(pairs[slot]) - 1
-    return pair < active ? pair : 0
+  /// a flow the guest has not sent on. `usable` is the transport's current
+  /// receive-queue usability. When the steered queue is being reset, virtio's
+  /// automatic-steering rule selects another queue and drops only when every
+  /// active receive queue is being reset.
+  func pair(for frame: [UInt8], active: Int, usable: (Int) -> Bool = { _ in true }) -> Int? {
+    var preferred = 0
+    if let slot = Self.slot(of: frame), pairs[slot] != 0 {
+      let pair = Int(pairs[slot]) - 1
+      if pair < active { preferred = pair }
+    }
+    if usable(preferred) { return preferred }
+    var candidates: [Int] = []
+    for candidate in 0..<active where usable(candidate) { candidates.append(candidate) }
+    guard !candidates.isEmpty else { return nil }
+    let choice: Int
+    if let slot = Self.slot(of: frame) {
+      choice = slot
+    } else {
+      // Frames outside a flow have no ordering constraint. Their bytes still
+      // give the device a stable pseudo-random reselection input without a
+      // host-randomness dependency in the serialized packet lane.
+      var hash: UInt32 = 2_166_136_261
+      for byte in frame { hash = (hash ^ UInt32(byte)) &* 16_777_619 }
+      choice = Int(hash % UInt32(candidates.count))
+    }
+    return candidates[choice % candidates.count]
   }
 
   mutating func clear() { pairs = [UInt8](repeating: 0, count: NetSteering.slots) }
@@ -604,7 +625,7 @@ public struct VirtioNet {
     else { return nil }
     let queueCount = profile.pairs * 2 + 1
     let backend = NetBackend(host, profile: profile)
-    var features: UInt64 = (1 << 32) | VirtioPCITransportFeature.indirectAndEventIndex
+    var features: UInt64 = (1 << 32) | VirtioPCITransportFeature.standardRingFeatures
       | (1 << 3) | (1 << 5) | (1 << 16)
     features |= 1 << Self.controlGuestOffloadsFeature
     features |= 1 << Self.controlQueueFeature | 1 << Self.receiveModeFeature
@@ -1044,6 +1065,19 @@ private final class NetBackend: VirtioPCIBackend {
     return true
   }
 
+  func resetQueue(queue: Int) -> Bool {
+    // Feature support restricts pin. Resetting a valid but never enabled
+    // queue is trivially complete because it has no ring state.
+    guard queue >= 0, queue <= controlQueue else { return false }
+    pumps[queue] = nil
+    // Only a transmit queue can retain a packet. The link had not accepted
+    // it, so queue reset cancels that retry without consuming or completing
+    // it; control effects and already accepted receive frames are device
+    // state rather than ring state and survive.
+    retainedPackets[queue] = nil
+    return true
+  }
+
   private func forget() {
     pumps.removeAll()
     // Reset is the cancellation point of pre-transfer backpressure. No link
@@ -1345,10 +1379,10 @@ private final class NetBackend: VirtioPCIBackend {
       guard let pump = pumps[pair * 2], !pump.broken else { return nil }
       return pair
     }
-    let pair = steering.pair(for: frame, active: activePairs)
-    if let pump = pumps[pair * 2], !pump.broken { return pair }
-    if let pump = pumps[0], !pump.broken { return 0 }
-    return nil
+    return steering.pair(for: frame, active: activePairs) { candidate in
+      guard let pump = pumps[candidate * 2] else { return false }
+      return !pump.broken
+    }
   }
 
   private var guestChecksum: Bool {

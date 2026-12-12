@@ -153,7 +153,7 @@ public struct VirtioRTC {
     guard let state = VirtioRTCState(clocks: clocks), !clocks.isEmpty else { return nil }
     let offersAlarm = clocks.contains { $0.alarm }
     let backend = RTCBackend(host, state: state)
-    let features = (UInt64(1) << 32) | VirtioPCITransportFeature.indirectAndEventIndex
+    let features = (UInt64(1) << 32) | VirtioPCITransportFeature.standardRingFeatures
       | (offersAlarm ? 1 : 0)
     guard
       let function = VirtioPCIFunction(
@@ -474,6 +474,16 @@ private final class RTCBackend: VirtioPCIBackend {
     if queue == 1 && !alarmNegotiated { return false }
     guard host.pin(queue: queue, layout: layout) else { return false }
     pumps[queue] = QueuePump(slots: Int(layout.size))
+    return true
+  }
+
+  func resetQueue(queue: Int) -> Bool {
+    let queueCount = state.clocks.contains { $0.alarm } ? 2 : 1
+    guard queue >= 0, queue < queueCount else { return false }
+    pumps[queue] = nil
+    // Clock readings, alarm ownership and pending expirations are completed
+    // device state, not available/used ring state, so they survive a reset
+    // of either queue.
     return true
   }
 

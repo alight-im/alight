@@ -38,7 +38,7 @@ public struct VirtioVsock {
     guard
       let function = VirtioPCIFunction(
         device: 19, classCode: 0xff0000,
-        features: (1 << 32) | VirtioPCITransportFeature.indirectAndEventIndex
+        features: (1 << 32) | VirtioPCITransportFeature.standardRingFeatures
           | (seqpacket ? (1 << 1) : 0),
         queues: Array(repeating: queueSize, count: Self.queueCount),
         vectors: vectors, configLength: 8, backend: backend)
@@ -288,6 +288,16 @@ private final class VsockBackend: VirtioPCIBackend {
       host.pin(queue: queue, layout: layout)
     else { return false }
     pumps[queue] = QueuePump(slots: Int(layout.size))
+    return true
+  }
+
+  func resetQueue(queue: Int) -> Bool {
+    guard queue >= 0, queue < VirtioVsock.queueCount else { return false }
+    pumps[queue] = nil
+    // A retained transmit packet had not moved to the socket switch. Queue
+    // reset cancels exactly that retry; connection state and packets already
+    // accepted by the switch are not ring state.
+    retainedPackets[queue] = nil
     return true
   }
 

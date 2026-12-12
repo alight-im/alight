@@ -105,15 +105,13 @@ private func writeVsockBytes(_ host: VsockPort, _ address: UInt64, _ contents: [
   #expect(device.function.read(256, 8) == cid)
   #expect(
     device.function.common.transport.offered
-      == ((1 << 32) | VirtioPCITransportFeature.indirectDescriptors
-        | VirtioPCITransportFeature.eventIndex | (1 << 1)))
+      == ((1 << 32) | VirtioPCITransportFeature.standardRingFeatures | (1 << 1)))
   #expect(!device.function.write(256, 1, 9))
   let streamOnly = try #require(
     VirtioVsock(queueSize: 8, vectors: 5, guestCid: 3, seqpacket: false, host: host))
   #expect(
     streamOnly.function.common.transport.offered
-      == ((1 << 32) | VirtioPCITransportFeature.indirectDescriptors
-        | VirtioPCITransportFeature.eventIndex))
+      == ((1 << 32) | VirtioPCITransportFeature.standardRingFeatures))
   #expect(VirtioVsock(queueSize: 8, vectors: 5, guestCid: 2, seqpacket: true, host: host) == nil)
   #expect(
     VirtioVsock(queueSize: 8, vectors: 5, guestCid: 0xffff_ffff, seqpacket: true, host: host)
@@ -383,4 +381,63 @@ private func vsockScaleBatchesAreConstant(_ times: [UInt64], floor: UInt64) -> B
   #expect(host.messagesAccepted == [true])
   try #require(put(20, 1, 0))
   #expect(host.messagesAccepted == [true, false])
+}
+
+@Test func virtioVsockQueueResetCancelsRetainedTransmitAndPermitsReenable() throws {
+  let host = VsockPort()
+  let device = try #require(
+    VirtioVsock(queueSize: 4, vectors: 5, guestCid: 3, seqpacket: true, host: host))
+  let base: UInt64 = 0xc000_0000
+  let bridge = try #require(VirtioPCIBridge(aperture: .init(base: base, length: 1 << 20)))
+  try #require(bridge.install(device.function, slot: 0))
+  func put(_ at: UInt64, _ width: Int, _ value: UInt64) -> Bool {
+    bridge.write(address: base + at, width: width, value: value)
+  }
+  try #require(bridge.configWrite(offset: 16, width: 4, value: base))
+  try #require(bridge.configWrite(offset: 4, width: 2, value: 6))
+  // Seqpacket, VERSION_1 and VIRTIO_F_RING_RESET.
+  try #require(
+    put(20, 1, 1) && put(20, 1, 3) && put(8, 4, 0) && put(12, 4, 2) && put(8, 4, 1)
+      && put(12, 4, 0x101))
+  try #require(put(20, 1, 11))
+  try #require(put(22, 2, 0) && put(32, 8, 0) && put(40, 8, 128) && put(48, 8, 256))
+  try #require(put(28, 2, 1))
+  try #require(put(22, 2, 1) && put(32, 8, 512) && put(40, 8, 640) && put(48, 8, 768))
+  try #require(put(28, 2, 1))
+  try #require(put(22, 2, 2) && put(32, 8, 1024) && put(40, 8, 1152) && put(48, 8, 1280))
+  try #require(put(28, 2, 1) && put(20, 1, 15))
+
+  // One readable TX descriptor at guest byte 3000 waits on switch backpressure.
+  let txPacket = vsockPacket(source: 3, destination: 2, payload: Array(0..<32))
+  writeVsockBytes(host, 3000, txPacket)
+  host.put(512, 3000, 8)
+  host.put(520, UInt64(txPacket.count), 4)
+  host.put(524, 0, 2)
+  host.put(642, 1, 2)
+  host.transmitAnswer = .wait
+  #expect(put(4100, 2, 1))
+  #expect(host.transmitAttempts == 1 && host.txPackets.isEmpty)
+  #expect(host.load16Acquire(770) == 0)
+
+  // Resetting the transmit queue completes synchronously, disables only that
+  // queue and cancels the retained packet. Switch readiness afterwards cannot
+  // complete the old epoch's bytes or publish used state.
+  try #require(put(22, 2, 1))
+  #expect(put(58, 2, 1))
+  #expect(bridge.read(address: base + 28, width: 2) == 0)
+  #expect(bridge.read(address: base + 58, width: 2) == 0)
+  host.transmitAnswer = .completed
+  #expect(!device.resume(queue: 1))
+  #expect(host.transmitAttempts == 1 && host.txPackets.isEmpty)
+  #expect(host.load16Acquire(770) == 0)
+
+  // The driver configures the new epoch as during initial discovery, posts
+  // the packet again and the first fresh kick transmits it exactly once.
+  try #require(put(24, 2, 4))
+  try #require(put(32, 8, 512) && put(40, 8, 640) && put(48, 8, 768))
+  try #require(put(28, 2, 1))
+  #expect(put(4100, 2, 1))
+  #expect(host.transmitAttempts == 2 && host.txPackets == [txPacket])
+  #expect(host.load16Acquire(770) == 1)
+  #expect(vword(host.bytes, 772, 4) == 0 && vword(host.bytes, 776, 4) == 0)
 }

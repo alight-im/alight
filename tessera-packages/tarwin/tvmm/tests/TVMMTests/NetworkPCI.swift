@@ -135,6 +135,29 @@ private func ipv4TransmitFrame(transport: UInt8, payloadBytes: Int = 100) -> [UI
   return frame
 }
 
+@Test func virtioNetAutomaticSteeringReselectsAnotherQueueWhenTheDestinationIsReset() {
+  var steering = NetSteering()
+  let frame = ipv4TransmitFrame(transport: 6)
+  #expect(steering.pair(for: frame, active: 2, usable: { _ in true }) == 0)
+
+  steering.sent(frame, pair: 1)
+  #expect(steering.pair(for: frame, active: 2, usable: { _ in true }) == 1)
+  // With receive pair one being reset, pair zero is the only other active
+  // queue. With every active queue being reset, the packet has no destination.
+  #expect(steering.pair(for: frame, active: 2, usable: { $0 == 0 }) == 0)
+  #expect(steering.pair(for: frame, active: 2, usable: { _ in false }) == nil)
+
+  // Non-flow frames have no flow-order constraint, but reselection is still
+  // deterministic for one frame and excludes the reset destination.
+  var arp = [UInt8](repeating: 0, count: 60)
+  arp[12] = 0x08
+  arp[13] = 0x06
+  arp[59] = 1
+  let reselected = steering.pair(for: arp, active: 4, usable: { $0 != 0 })
+  #expect(reselected != nil && reselected != 0 && reselected! < 4)
+  #expect(steering.pair(for: arp, active: 4, usable: { $0 != 0 }) == reselected)
+}
+
 @Test func virtioNetTransmitCompletesChecksumAndRetriesAtomically() throws {
   let host = NetPort()
   var command = netHeader(flags: 1, checksumStart: 0, checksumOffset: 0)

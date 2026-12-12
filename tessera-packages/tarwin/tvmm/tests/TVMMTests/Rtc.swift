@@ -333,6 +333,69 @@ private func transfer(
   #expect(restored.function.stoppedState() == stopped)
 }
 
+@Test func rtcRingResetCancelsOnlyTheAlarmQueueEpoch() throws {
+  let host = ClockPort()
+  host.readings[0] = 100
+  let device = try #require(VirtioRTC(queueSize: 4, vectors: 3, clocks: clocks(), host: host))
+  let base: UInt64 = 0xc000_0000
+  let bridge = try #require(VirtioPCIBridge(aperture: .init(base: base, length: 1 << 20)))
+  try #require(bridge.install(device.function, slot: 0))
+  func put(_ at: UInt64, _ width: Int, _ value: UInt64) -> Bool {
+    bridge.write(address: base + at, width: width, value: value)
+  }
+  try #require(bridge.configWrite(offset: 16, width: 4, value: base))
+  try #require(bridge.configWrite(offset: 4, width: 2, value: 6))
+  try #require(put(20, 1, 1) && put(20, 1, 3))
+  try #require(put(8, 4, 0) && put(12, 4, 1))
+  try #require(put(8, 4, 1) && put(12, 4, 0x101))  // VERSION_1 and RING_RESET
+  try #require(put(20, 1, 11))
+  try #require(put(22, 2, 0) && put(32, 8, 0) && put(40, 8, 128) && put(48, 8, 256))
+  try #require(put(28, 2, 1))
+  try #require(put(22, 2, 1) && put(32, 8, 512) && put(40, 8, 640) && put(48, 8, 768))
+  try #require(put(28, 2, 1))
+  try #require(put(20, 1, 15))
+
+  // Retain one empty alarmq buffer, then make an alarm already expired. The
+  // expiration is completed device state while the buffer is only ring state.
+  host.put(512, 1200, 8)
+  host.put(520, 16, 4)
+  host.put(524, 2, 2)
+  host.put(642, 1, 2)
+  #expect(put(4096 + 4, 2, 1))
+  let command = rtcRequest(0x1004, alarm: 50, flags: 1)
+  for (index, byte) in command.enumerated() { host.bytes[1500 + index] = byte }
+  host.put(0, 1500, 8)
+  host.put(8, 24, 4)
+  host.put(12, 1, 2)
+  host.put(14, 1, 1)
+  host.put(16, 1024, 8)
+  host.put(24, 24, 4)
+  host.put(28, 2, 2)
+  host.put(130, 1, 2)
+  #expect(put(4096, 2, 0))
+  #expect(host.bytes[1024] == VirtioRTCStatus.ok.rawValue)
+
+  // Queue reset cancels the old buffer epoch without consuming it. Re-enabling
+  // the same logical alarmq at new addresses exposes the still-pending alarm
+  // exactly once; alarm ownership is not ring state and is not reset.
+  try #require(put(22, 2, 1))
+  #expect(put(58, 2, 1))
+  #expect(bridge.read(address: base + 28, width: 2) == 0)
+  #expect(host.load16Acquire(770) == 0)
+  #expect(!device.resume(queue: 1))
+  try #require(put(32, 8, 2048) && put(40, 8, 2176) && put(48, 8, 2304))
+  try #require(put(28, 2, 1))
+  host.put(2048, 2500, 8)
+  host.put(2056, 16, 4)
+  host.put(2060, 2, 2)
+  host.put(2178, 1, 2)
+  #expect(put(4096 + 4, 2, 1))
+  #expect(vword(host.bytes, 2500, 2) == 0x2000)
+  #expect(vword(host.bytes, 2508, 2) == 0)
+  #expect(host.load16Acquire(2306) == 1)
+  #expect(host.alarmWrites.count == 1)
+}
+
 
 private func alarmFreeClocks() throws -> [VirtioRTCClock] {
   [

@@ -201,3 +201,153 @@ extension EdgeOracleBenchmarks {
     XCTAssertEqual(accepted, iterations * 20)
   }
 }
+
+
+extension EdgeOracleBenchmarks {
+  func testProcessJobCreationWireBenchmark() {
+    let iterations = 300_000
+    var accepted = 0
+    let range: Range<UInt64> = 0x1000..<0x100_0000
+    var control = [UInt8](repeating: 0, count: 64)
+    control[0] = 0x00
+    control[2] = 0x50
+    var processOptions = [UInt8](repeating: 0, count: 64)
+    processOptions[0] = 1
+    processOptions[8] = 2
+    processOptions[48] = 1
+    processOptions[52] = 3
+    var policy = [UInt8](repeating: 0, count: 64)
+    policy[0] = 8
+    policy[4] = 64
+    policy[8] = 128
+    policy[24] = 20
+    policy[28] = 5
+    policy[32] = 7
+    reportOracleBest("processJobCreationWireValidation", iterations: iterations) {
+      for _ in 0..<iterations {
+        control.withUnsafeBytes { copied in
+          if case .valid = assessThreadCreateWire(
+            entry: 0x3000, argument: 0xabcd, stackBase: 0x40_0000,
+            stackSize: 128 * 1024 + 1, threadControlBlock: 0x50_0000,
+            controlBlockCopied: copied, userRange: range)
+          {
+            accepted += 1
+          }
+        }
+        processOptions.withUnsafeBytes { copied in
+          if case .valid = assessProcessCreateWire(
+            optionsAddress: 0x2001, optionsCopied: copied, userRange: range,
+            defaultStackSize: 128 * 1024)
+          {
+            accepted += 1
+          }
+        }
+        policy.withUnsafeBytes { copied in
+          if case .valid = assessJobPolicyOperandWire(
+            policyAddress: 0x2008, policyCopied: copied, userRange: range)
+          {
+            accepted += 1
+          }
+        }
+      }
+    }
+    XCTAssertEqual(accepted, iterations * 15)
+  }
+}
+
+
+extension EdgeOracleBenchmarks {
+  func testLaunchServiceWireBenchmark() {
+    let iterations = 400_000
+    var accepted = 0
+    let range: Range<UInt64> = 0x1000..<0x10000
+    var request = [UInt8](
+      repeating: 0,
+      count: Int(LaunchServiceWireShape.headerByteCount
+        + LaunchServiceWireShape.entryByteCount))
+    // One entry in the packed flags/count word, with a zero-length name.
+    request[0] = 1
+    request[8] = 2
+    request[16] = 3
+    request[28] = 1
+    request[128] = 14
+    request[136] = 1
+    reportOracleBest("launchServiceWireValidation", iterations: iterations) {
+      for index in 0..<iterations {
+        if case .valid = assessLaunchNextWire(
+          outputAddress: 0x2001, capacity: LaunchServiceWireShape.maximumByteCount,
+          userRange: range)
+        {
+          accepted += 1
+        }
+        if case .validSuccess = assessLaunchCompleteWire(
+          id: UInt64(index + 1), statusWord: 0, process: 42, channel: 43)
+        {
+          accepted += 1
+        }
+        request.withUnsafeBytes { bytes in
+          if case .valid = assessLaunchRequestWire(bytes) {
+            accepted += 1
+          }
+          if case .valid = assessLaunchRequestEntrySequence(bytes) {
+            accepted += 1
+          }
+          if case .valid = assessLaunchRequestPublicationWire(bytes) {
+            accepted += 1
+          }
+        }
+      }
+    }
+    XCTAssertEqual(accepted, iterations * 25)
+  }
+}
+
+
+extension EdgeOracleBenchmarks {
+  func testStartupIdentityWireBenchmark() {
+    let iterations = 400_000
+    var accepted = 0
+    var payload = [UInt8](repeating: 0, count: 64)
+    payload[0] = 0x54
+    payload[1] = 0x52
+    payload[2] = 0x53
+    payload[3] = 0x54
+    payload[4] = 1
+    payload[8] = 2
+    payload[12] = 3
+    payload[24] = 42
+    payload[32] = 11
+    payload[48] = 13
+    payload[56] = 16
+    payload[60] = 1
+    let names: [UInt64] = [440, 660]
+    let tags: [UInt32] = [13, 16]
+    reportOracleBest("startupIdentityWireValidation", iterations: iterations) {
+      for _ in 0..<iterations {
+        payload.withUnsafeBytes { bytes in
+          names.withUnsafeBufferPointer { received in
+            if case .valid = assessStartupIdentityWire(bytes, received: received) {
+              accepted += 1
+            }
+            if case .valid = assessStartupIdentityDecodeWire(
+              bytes, received: received, outputCapacity: 2)
+            {
+              accepted += 1
+            }
+            if unsafe startupIdentityEntryWire(bytes, received: received, index: 1)
+              == StartupIdentityEntryWireFacts(tag: 16, receivedIndex: 1, name: 660)
+            {
+              accepted += 1
+            }
+          }
+        }
+        tags.withUnsafeBufferPointer { table in
+          if case .valid = unsafe assessStartupIdentityEncodeWire(table, outputCapacity: 64) {
+            accepted += 1
+          }
+        }
+      }
+    }
+    XCTAssertEqual(accepted, iterations * 20)
+  }
+}

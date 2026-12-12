@@ -190,6 +190,150 @@ private func allocateAtomicBitsetWords(
   #expect(exact)
 }
 
+@Test func atomicBitsetAlignedRunClaimsChooseOnlyAlignedLowestStarts() {
+  let bitCount = 149
+  guard let allocation = allocateAtomicBitsetWords(bitCount: bitCount),
+    let bits = KernelAtomicBitset(words: allocation.words, bitCount: bitCount)
+  else {
+    Issue.record("atomic bitset was not initialized")
+    return
+  }
+  defer {
+    KernelAtomicBitset.deinitializeWords(allocation.words)
+    allocation.storage.deallocate()
+  }
+
+  var exact = true
+  exact = exact && bits.testAndSetAcqRel(0) == false
+  exact = exact && bits.claimFirstClearRun(length: 4, alignment: 8) == 8
+  exact = exact && bits.containsAcquire(8) && bits.containsAcquire(11)
+  exact = exact && !bits.containsAcquire(12)
+  exact = exact && bits.claimFirstClearRun(length: 4, alignment: 8) == 16
+
+  exact = exact && bits.clearRunRelease(start: 8, length: 8)
+  exact = exact && bits.clearRunRelease(start: 16, length: 4)
+  exact = exact && bits.testAndSetAcqRel(8) == false
+  exact = exact && bits.testAndSetAcqRel(9) == false
+  exact = exact && bits.testAndSetAcqRel(10) == false
+  // The clear run beginning at 11 is long enough in unaligned first-fit
+  // order but has no aligned four-bit start before the set bits at 16/17;
+  // the next valid choice is 24.
+  exact = exact && bits.testAndSetAcqRel(16) == false
+  exact = exact && bits.testAndSetAcqRel(17) == false
+  exact = exact && bits.claimFirstClearRun(length: 4, alignment: 8) == 24
+
+  exact = exact && bits.claimFirstClearRun(length: 4, alignment: 0) == nil
+  exact = exact && bits.claimFirstClearRun(length: 4, alignment: 3) == nil
+  exact = exact && bits.claimFirstClearRun(length: 4, alignment: -8) == nil
+  exact = exact && bits.claimFirstClearRun(length: 150, alignment: 8) == nil
+  // Zero is aligned for every power-of-two alignment. Even an alignment
+  // wider than the bitmap can therefore select bit zero when its run fits.
+  exact = exact && bits.clearRunRelease(start: 24, length: 4)
+  exact = exact && bits.claimFirstClearRun(length: 1, alignment: 256) == nil
+  exact = exact && bits.clearRunRelease(start: 0, length: 1)
+  exact = exact && bits.claimFirstClearRun(length: 1, alignment: 256) == 0
+  #expect(exact)
+}
+
+@Test func atomicBitsetAlignedRunChurnMatchesAReferenceBitmap() {
+  let bitCount = 233
+  guard let allocation = allocateAtomicBitsetWords(bitCount: bitCount),
+    let bits = KernelAtomicBitset(words: allocation.words, bitCount: bitCount)
+  else {
+    Issue.record("atomic bitset was not initialized")
+    return
+  }
+  defer {
+    KernelAtomicBitset.deinitializeWords(allocation.words)
+    allocation.storage.deallocate()
+  }
+
+  var model = [Bool](repeating: false, count: bitCount)
+  var owned: [(start: Int, length: Int)] = []
+  var exact = true
+  for step in 0..<900 {
+    if step % 4 == 3, !owned.isEmpty {
+      let run = owned.removeFirst()
+      exact = exact && bits.clearRunRelease(start: run.start, length: run.length)
+      for bit in run.start..<(run.start + run.length) { model[bit] = false }
+    } else {
+      let length = step % 11 + 1
+      let alignment = [1, 2, 8, 16][step % 4]
+      var candidate: Int?
+      var position = 0
+      while position + length <= bitCount {
+        if position % alignment == 0 {
+          var clear = true
+          for bit in position..<(position + length) where model[bit] {
+            clear = false
+          }
+          if clear {
+            candidate = position
+            break
+          }
+        }
+        position += 1
+      }
+      let claimed = bits.claimFirstClearRun(length: length, alignment: alignment)
+      exact = exact && claimed == candidate
+      if let claimed {
+        for bit in claimed..<(claimed + length) { model[bit] = true }
+        owned.append((claimed, length))
+      }
+    }
+    if step % 89 == 0 {
+      let sample = (step * 37 + 5) % bitCount
+      exact = exact && bits.containsAcquire(sample) == model[sample]
+    }
+  }
+  for bit in 0..<bitCount { exact = exact && bits.containsAcquire(bit) == model[bit] }
+  #expect(exact)
+}
+
+@Test func atomicBitsetExactRunClaimsAreAllOrNothingAcrossWordBoundaries() {
+  let bitCount = 140
+  guard let allocation = allocateAtomicBitsetWords(bitCount: bitCount),
+    let bits = KernelAtomicBitset(words: allocation.words, bitCount: bitCount)
+  else {
+    Issue.record("atomic bitset was not initialized")
+    return
+  }
+  defer {
+    KernelAtomicBitset.deinitializeWords(allocation.words)
+    allocation.storage.deallocate()
+  }
+
+  var exact = true
+  exact = exact && bits.claimRun(start: 17, length: 9)
+  exact = exact && !bits.claimRun(start: 17, length: 9)
+  exact = exact && !bits.claimRun(start: 25, length: 2)
+  exact = exact && bits.claimRun(start: 26, length: 2)
+  for bit in 0..<bitCount {
+    let expected = (bit >= 17 && bit < 28)
+    exact = exact && bits.containsAcquire(bit) == expected
+  }
+
+  exact = exact && !bits.claimRun(start: -1, length: 1)
+  exact = exact && !bits.claimRun(start: 0, length: 0)
+  exact = exact && !bits.claimRun(start: bitCount - 2, length: 3)
+  exact = exact && !bits.claimRun(start: bitCount, length: 1)
+
+  // The occupied bits at 70 and 71 make this crossing claim fail only after
+  // bits 62 and 63 were claimed in the first word. Those partial claims must
+  // be rolled back while the foreign ownership at 70/71 remains untouched.
+  exact = exact && bits.testAndSetAcqRel(70) == false
+  exact = exact && bits.testAndSetAcqRel(71) == false
+  exact = exact && !bits.claimRun(start: 62, length: 10)
+  for bit in 62..<72 {
+    exact = exact && bits.containsAcquire(bit) == (bit == 70 || bit == 71)
+  }
+  exact = exact && bits.claimRun(start: 62, length: 8)
+  exact = exact && bits.clearRunRelease(start: 62, length: 8)
+  exact = exact && bits.clearRunRelease(start: 70, length: 2)
+  exact = exact && bits.clearRunRelease(start: 17, length: 11)
+  #expect(exact)
+}
+
 @Test func atomicBitsetRunChurnMatchesAReferenceBitmap() {
   let bitCount = 311
   guard let allocation = allocateAtomicBitsetWords(bitCount: bitCount) else {
@@ -279,7 +423,9 @@ private func allocateAtomicBitsetWords(
         return
       }
       var count = 0
-      while let start = bits.claimFirstClearRun(length: length), count < perThreadCapacity {
+      while let start = bits.claimFirstClearRun(length: length, alignment: 4),
+        count < perThreadCapacity
+      {
         resultStorage[thread * perThreadCapacity + count] = start
         count += 1
       }
@@ -299,7 +445,7 @@ private func allocateAtomicBitsetWords(
     valid = valid && counts[thread] >= 0
     for index in 0..<max(0, counts[thread]) {
       let start = results[thread * perThreadCapacity + index]
-      valid = valid && start >= 0 && start + length <= bitCount
+      valid = valid && start >= 0 && start + length <= bitCount && start % 4 == 0
       if start >= 0 && start + length <= bitCount {
         for bit in start..<(start + length) { claims[bit] += 1 }
       }
@@ -309,6 +455,53 @@ private func allocateAtomicBitsetWords(
   for bit in 0..<bitCount {
     exact = exact && claims[bit] <= 1
     exact = exact && bits.containsAcquire(bit) == (claims[bit] == 1)
+  }
+  #expect(exact)
+}
+
+@Test func atomicBitsetExactRunClaimAdmitsOneOwnerAcrossContendingProcessors() {
+  let bitCount = 160
+  let threadCount = 8
+  guard let allocation = allocateAtomicBitsetWords(bitCount: bitCount),
+    let bits = KernelAtomicBitset(words: allocation.words, bitCount: bitCount)
+  else {
+    Issue.record("atomic bitset was not initialized")
+    return
+  }
+  defer {
+    KernelAtomicBitset.deinitializeWords(allocation.words)
+    allocation.storage.deallocate()
+  }
+
+  let outcomes = UnsafeMutablePointer<Int>.allocate(capacity: threadCount)
+  outcomes.initialize(repeating: -1, count: threadCount)
+  defer { outcomes.deallocate() }
+  nonisolated(unsafe) let words = allocation.words
+  nonisolated(unsafe) let resultStorage = outcomes
+  let group = DispatchGroup()
+  for thread in 0..<threadCount {
+    group.enter()
+    Thread.detachNewThread {
+      guard let contender = KernelAtomicBitset(words: words, bitCount: bitCount) else {
+        resultStorage[thread] = -1
+        group.leave()
+        return
+      }
+      resultStorage[thread] = contender.claimRun(start: 61, length: 19) ? 1 : 0
+      group.leave()
+    }
+  }
+  group.wait()
+
+  var winners = 0
+  var losers = 0
+  for thread in 0..<threadCount {
+    if outcomes[thread] == 1 { winners += 1 }
+    if outcomes[thread] == 0 { losers += 1 }
+  }
+  var exact = winners == 1 && losers == threadCount - 1
+  for bit in 0..<bitCount {
+    exact = exact && bits.containsAcquire(bit) == (bit >= 61 && bit < 80)
   }
   #expect(exact)
 }

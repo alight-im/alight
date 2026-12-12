@@ -333,6 +333,41 @@ private func tagged(_ frame: [UInt8], vlan: UInt16, type: UInt16 = 0x8100) -> [U
   #expect(driver.used(0) == 3 && driver.used(2) == 2 && driver.used(4) == 2)
 }
 
+@Test func virtioNetQueueResetReselectsAHeldFlowAndPermitsReceiveReenable() throws {
+  let driver = try NetDriver(pairs: 2)
+  try driver.start(features: NetDriver.everything | VirtioPCITransportFeature.ringReset)
+  #expect(driver.command(4, 0, [2, 0]) == 0)
+  try driver.send(outbound(port: 4000), pair: 1)
+
+  // The reply's steered receive queue has no buffers, so the frame is held
+  // before any ring state for it exists. Pair zero does have a buffer.
+  let fallback = driver.postReceive(0)
+  driver.host.incoming = [inbound(port: 4000, mark: 7)]
+  driver.device.linkReady()
+  #expect(driver.used(0) == 0 && driver.used(2) == 0)
+
+  // Resetting the destination receive queue makes automatic steering select
+  // another active queue rather than dropping the frame. The frame had not
+  // been committed to the old ring epoch and is delivered exactly once.
+  try #require(driver.register(22, 2, 2))
+  #expect(driver.register(58, 2, 1))
+  #expect(driver.bridge.read(address: driver.base + 28, width: 2) == 0)
+  driver.device.linkReady()
+  #expect(driver.used(0) == 1 && driver.used(2) == 0)
+  #expect(driver.frame(at: fallback, length: driver.usedLength(0, 0)) == inbound(port: 4000, mark: 7))
+
+  // Re-enabling queue two is ordinary initial queue configuration. Once its
+  // pump exists again, the flow's steering entry still selects pair one.
+  let at = UInt64(0x1000 + 2 * 0x200)
+  #expect(driver.register(32, 8, at) && driver.register(40, 8, at + 0x100))
+  #expect(driver.register(48, 8, at + 0x140) && driver.register(28, 2, 1))
+  let restored = driver.postReceive(1)
+  driver.host.incoming = [inbound(port: 4000, mark: 8)]
+  driver.device.linkReady()
+  #expect(driver.used(2) == 1)
+  #expect(driver.frame(at: restored, length: driver.usedLength(2, 0)) == inbound(port: 4000, mark: 8))
+}
+
 @Test func virtioNetHoldsAFrameForItsQueueAndKeepsOrderAcrossQueues() throws {
   let driver = try NetDriver(pairs: 2)
   try driver.start()

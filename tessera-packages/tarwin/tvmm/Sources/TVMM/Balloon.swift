@@ -79,7 +79,7 @@ public struct VirtioBalloon {
   public init?(queueSize: UInt16, vectors: UInt16, host: any BalloonHost) {
     let backend = BalloonBackend(host)
     // MUST_TELL_HOST, DEFLATE_ON_OOM and PAGE_REPORTING with VERSION_1.
-    let features: UInt64 = (1 << 32) | VirtioPCITransportFeature.indirectAndEventIndex
+    let features: UInt64 = (1 << 32) | VirtioPCITransportFeature.standardRingFeatures
       | (1 << 0) | (1 << 2) | (1 << 5)
     guard
       let function = VirtioPCIFunction(
@@ -218,6 +218,19 @@ private final class BalloonBackend: VirtioPCIBackend {
     else { return false }
     pumps[queue] = QueuePump(slots: Int(layout.size))
     if queue >= 2 { reporting = queue }
+    return true
+  }
+
+  func resetQueue(queue: Int) -> Bool {
+    // An optional queue that was never enabled has no ring state to drop, so
+    // resetting it is trivially complete; feature support restricts pin, not
+    // the transport's queue-reset completion.
+    guard queue >= 0 && queue < 5 else { return false }
+    pumps[queue] = nil
+    // A retained command had not changed memory ownership; queue reset is
+    // its cancellation point exactly as device reset is.
+    retainedCommands[queue] = nil
+    if reporting == queue { reporting = nil }
     return true
   }
 

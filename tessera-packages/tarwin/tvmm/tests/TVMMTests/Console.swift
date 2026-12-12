@@ -85,7 +85,7 @@ private final class Port: QueueTestRAM, ConsoleHost {
   host.bytes.replaceSubrange(1040..<1044, with: [72, 105, 13, 10])
   #expect(put(4096, 2, 0) && put(4100, 2, 1))
   #expect(host.waits == [0, 1] && !host.line && host.writes.isEmpty)
-  #expect(device.function.stoppedState() == nil)
+  #expect(device.function.stoppedState() != nil)
   // The TX head is still uncompleted and driver-owned. Even though the driver
   // may overwrite it, the retry must be the output the device first copied.
   host.bytes.replaceSubrange(1040..<1044, with: [120, 121, 122, 123])
@@ -112,4 +112,104 @@ private final class Port: QueueTestRAM, ConsoleHost {
   try #require(put(20, 1, 0))
   device.resume(queue: 0)
   #expect(host.input == [67] && host.waits.isEmpty)
+}
+
+@Test func guestConsoleStoppedStateRestoresRetainedInputAndOutputExactly() throws {
+  let host = Port()
+  let device = try #require(VirtioConsole(queueSize: 4, vectors: 2, host: host))
+  let base: UInt64 = 0xc000_0000
+  let bridge = try #require(VirtioPCIBridge(aperture: .init(base: base, length: 1 << 20)))
+  try #require(bridge.install(device.function, slot: 0))
+  func put(_ at: UInt64, _ width: Int, _ value: UInt64) -> Bool {
+    bridge.write(address: base + at, width: width, value: value)
+  }
+  try #require(bridge.configWrite(offset: 16, width: 4, value: base))
+  try #require(bridge.configWrite(offset: 4, width: 2, value: 6))
+  try #require(put(20, 1, 1) && put(20, 1, 3) && put(8, 4, 1) && put(12, 4, 1) && put(20, 1, 11))
+  for q in UInt64(0)...1 {
+    let d = q * 256
+    try #require(put(22, 2, q) && put(32, 8, d) && put(40, 8, d + 64))
+    try #require(put(48, 8, d + 128) && put(28, 2, 1))
+    host.put(d, 1024 + q * 16, 8)
+    host.put(d + 8, 4, 4)
+    host.put(d + 12, q == 0 ? 2 : 0, 2)
+    host.put(d + 66, 1, 2)
+  }
+  try #require(put(20, 1, 15))
+  host.bytes.replaceSubrange(1040..<1044, with: [72, 105, 13, 10])
+  #expect(put(4096, 2, 0) && put(4100, 2, 1))
+  #expect(host.waits == [0, 1])
+
+  // Both retained heads are still driver-owned. The stopped state carries
+  // their decoded chains, and the TX bytes as first copied, rather than
+  // trusting whatever the uncompleted driver wrote over that memory.
+  host.bytes.replaceSubrange(1040..<1044, with: [120, 121, 122, 123])
+  let state = try #require(device.function.stoppedState())
+
+  let restoredHost = Port()
+  restoredHost.bytes = host.bytes
+  let restored = try #require(VirtioConsole(queueSize: 4, vectors: 2, host: restoredHost))
+  #expect(restored.function.restoreStoppedState(state))
+  #expect(restored.function.stoppedState() == state)
+
+  restoredHost.input = [65, 66]
+  restoredHost.writable = true
+  #expect(restored.resume(queue: 0))
+  #expect(restored.resume(queue: 1))
+  #expect(restoredHost.bytes[1024..<1026] == [65, 66])
+  #expect(restoredHost.output == [72, 105, 13, 10])
+  #expect(restoredHost.load16Acquire(130) == 1 && vword(restoredHost.bytes, 136, 4) == 2)
+  #expect(restoredHost.load16Acquire(386) == 1 && vword(restoredHost.bytes, 392, 4) == 0)
+}
+
+@Test func guestConsoleQueueResetCancelsRetainedOutputAndPermitsReenable() throws {
+  let host = Port()
+  let device = try #require(VirtioConsole(queueSize: 4, vectors: 2, host: host))
+  let base: UInt64 = 0xc000_0000
+  let bridge = try #require(VirtioPCIBridge(aperture: .init(base: base, length: 1 << 20)))
+  try #require(bridge.install(device.function, slot: 0))
+  func put(_ at: UInt64, _ width: Int, _ value: UInt64) -> Bool {
+    bridge.write(address: base + at, width: width, value: value)
+  }
+  try #require(bridge.configWrite(offset: 16, width: 4, value: base))
+  try #require(bridge.configWrite(offset: 4, width: 2, value: 6))
+  // VERSION_1 and VIRTIO_F_RING_RESET.
+  try #require(put(20, 1, 1) && put(20, 1, 3) && put(8, 4, 1) && put(12, 4, 0x101) && put(20, 1, 11))
+  for q in UInt64(0)...1 {
+    let d = q * 256
+    try #require(put(22, 2, q) && put(32, 8, d) && put(40, 8, d + 64))
+    try #require(put(48, 8, d + 128) && put(28, 2, 1))
+    host.put(d, 1024 + q * 16, 8)
+    host.put(d + 8, 4, 4)
+    host.put(d + 12, q == 0 ? 2 : 0, 2)
+    host.put(d + 66, 1, 2)
+  }
+  try #require(put(20, 1, 15))
+  host.bytes.replaceSubrange(1040..<1044, with: [72, 105, 13, 10])
+
+  // The transmit chain waits on an unwritable port; neither ring moves.
+  #expect(put(4100, 2, 1))
+  #expect(host.waits == [1] && host.output.isEmpty)
+  #expect(host.load16Acquire(386) == 0)
+
+  // Resetting the transmit queue completes synchronously, disables only that
+  // queue and cancels the retained output. Port readiness afterwards cannot
+  // complete the old epoch's bytes or publish used state.
+  try #require(put(22, 2, 1))
+  #expect(put(58, 2, 1))
+  #expect(bridge.read(address: base + 28, width: 2) == 0)
+  #expect(bridge.read(address: base + 58, width: 2) == 0)
+  host.writable = true
+  #expect(!device.resume(queue: 1))
+  #expect(host.output.isEmpty)
+  #expect(host.load16Acquire(386) == 0)
+
+  // The driver configures the new epoch as during initial discovery, posts
+  // the output again and the first fresh kick transmits it exactly once.
+  try #require(put(24, 2, 4))
+  try #require(put(32, 8, 256) && put(40, 8, 320) && put(48, 8, 384))
+  try #require(put(28, 2, 1))
+  #expect(put(4100, 2, 1))
+  #expect(host.output == [72, 105, 13, 10])
+  #expect(host.load16Acquire(386) == 1 && vword(host.bytes, 392, 4) == 0)
 }

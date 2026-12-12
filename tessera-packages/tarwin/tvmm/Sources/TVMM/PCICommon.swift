@@ -31,7 +31,18 @@ public enum VirtioPCITransportFeature {
   public static let indirectDescriptors: UInt64 = 1 << 28
   public static let eventIndex: UInt64 = 1 << 29
   public static let version1: UInt64 = 1 << 32
-  static let indirectAndEventIndex: UInt64 = indirectDescriptors | eventIndex
+  /// VIRTIO_F_IN_ORDER, feature bit 35. QueuePump services at most one head
+  /// at a time and never skips a waiting head, so every PCI queue is in order.
+  public static let inOrder: UInt64 = 1 << 35
+  /// VIRTIO_F_NOTIFICATION_DATA (virtio 1.3 section 2.9), feature bit 38.
+  public static let notificationData: UInt64 = 1 << 38
+  /// VIRTIO_F_NOTIF_CONFIG_DATA (virtio 1.3 section 4.1.5.2), feature bit 39.
+  public static let notifConfigData: UInt64 = 1 << 39
+  /// VIRTIO_F_RING_RESET (virtio 1.3 section 2.6.1), feature bit 40.
+  public static let ringReset: UInt64 = 1 << 40
+  /// The split-ring transport features every tvmm PCI device implements.
+  static let standardRingFeatures: UInt64 =
+    indirectDescriptors | eventIndex | inOrder | notificationData | notifConfigData | ringReset
 }
 
 public struct PCICommon {
@@ -48,8 +59,8 @@ public struct PCICommon {
 
   public init?(features: UInt64, sizes: [UInt16], vectors: UInt16) {
     // Device-specific and explicitly offered ring features plus VERSION_1: no
-    // packed queues, in-order use, notification data, access platform or ring
-    // reset. Virtio's original device-specific range is bits 0...23, but
+    // packed queues or access platform.
+    // Virtio's original device-specific range is bits 0...23, but
     // virtio-net's UDP segmentation, HASH_REPORT, exact-header-length and RSS
     // bits are architecturally assigned at 54...57, 59 and 60, so the transport
     // admits those device bits explicitly rather than treating the old range as
@@ -57,6 +68,10 @@ public struct PCICommon {
     let supported: UInt64 = VirtioPCITransportFeature.version1
       | VirtioPCITransportFeature.indirectDescriptors
       | VirtioPCITransportFeature.eventIndex
+      | VirtioPCITransportFeature.inOrder
+      | VirtioPCITransportFeature.notificationData
+      | VirtioPCITransportFeature.notifConfigData
+      | VirtioPCITransportFeature.ringReset
       | ((1 << 24) - 1)
       | (1 << 54) | (1 << 55) | (1 << 56) | (1 << 57) | (1 << 59) | (1 << 60)
     guard features & VirtioPCITransportFeature.version1 != 0,
@@ -88,6 +103,20 @@ public struct PCICommon {
     case (26, 2): return UInt64(q?.vector ?? .max)
     case (28, 2): return q?.enabled == true ? 1 : 0
     case (30, 2): return q == nil ? 0 : UInt64(select)
+    case (56, 2):
+      // tvmm uses the trivial lawful notification-config mapping: each queue's
+      // notification data is its queue index. The field exists only after
+      // VIRTIO_F_NOTIF_CONFIG_DATA negotiation, so before that it reads zero.
+      guard transport.accepted & VirtioPCITransportFeature.notifConfigData != 0, q != nil
+      else { return 0 }
+      return UInt64(select)
+    case (58, 2):
+      // Reset is synchronous on tvmm's serialized device lane, so a guest
+      // can never observe the in-progress value. Before negotiation the
+      // register is inert reserved configuration space and reads as zero;
+      // writes still fail until RING_RESET is accepted.
+      return 0
+    case (60, 2), (62, 2): return 0  // no administration virtqueues are offered
     default:
       guard (32..<56).contains(offset), let q else { return nil }
       let base = (offset - 32) / 8
@@ -99,11 +128,14 @@ public struct PCICommon {
   }
 
   // Caller serializes config access. pin must acquire all three ring ranges
-  // in this VM atomically; reset drains I/O and releases all pins before reuse.
+  // in this VM atomically; whole-device reset drains I/O and releases all pins
+  // before reuse. Individual queue reset drops every device reference to that
+  // ring before the driver may release or reuse its backing memory.
   public mutating func write(
     offset: Int, width: Int, value: UInt64, ram: GuestAperture,
     pin: (Int, SplitQueueLayout) -> Bool, reset: () -> Bool,
-    validateFeatures: (UInt64) -> Bool
+    validateFeatures: (UInt64) -> Bool,
+    resetQueue: (Int) -> Bool = { _ in false }
   ) -> Bool {
     guard [1, 2, 4, 8].contains(width), width == 8 || value >> (width * 8) == 0 else {
       return false
@@ -132,6 +164,18 @@ public struct PCICommon {
         queues = sizes.map(SplitQueueLayout.init)
       }
     case (22, 2): select = UInt16(value)
+    case (58, 2):
+      // VIRTIO_F_RING_RESET makes this register exist. Writing one resets
+      // only the selected virtqueue. The backend drops its available/used
+      // ownership, and the transport returns every per-queue configuration
+      // field to the same default as initial discovery: maximum size, no
+      // ring addresses, no MSI-X vector and queue_enable zero. Reset
+      // completion is synchronous here, so the reset bit never reads as one.
+      guard idx < queues.count, transport.status & 8 != 0, transport.status & 128 == 0,
+        transport.accepted & VirtioPCITransportFeature.ringReset != 0, value == 1,
+        resetQueue(idx)
+      else { return false }
+      queues[idx] = SplitQueueLayout(size: sizes[idx])
     default:
       guard idx < queues.count, transport.status & 8 != 0, transport.status & 128 == 0 else {
         return false

@@ -23,6 +23,10 @@ public protocol SoundHost: AnyObject, PinnedQueueMemory {
   func writeByte(_ address: UInt64, _ value: UInt8)
   /// Apply a PCM control transition in the host audio service. The stream
   /// state in tvmm commits only when this returns true; false is VIRTIO_SND_S_IO_ERR.
+  /// Stopped-state restore reaches the recorded lifecycle through the same
+  /// atomic transitions before the guest may run. Audio bytes whose ownership
+  /// already completed into the service are outside the machine record, just
+  /// as input not yet produced by the service is.
   func transition(stream: UInt64, operation: UInt64, bufferBytes: UInt64, periodBytes: UInt64,
     channels: UInt64) -> Bool
   /// Consume the complete output frame bytes or consume nothing. This is the
@@ -52,7 +56,7 @@ public struct VirtioSound {
     guard
       let function = VirtioPCIFunction(
         device: 25, classCode: 0x040100,
-        features: (1 << 32) | VirtioPCITransportFeature.indirectAndEventIndex,
+        features: (1 << 32) | VirtioPCITransportFeature.standardRingFeatures,
         queues: [queueSize, queueSize, queueSize, queueSize], vectors: vectors,
         configLength: 16, backend: backend)
     else { return nil }
@@ -93,7 +97,7 @@ public struct VirtioSound {
   /// Validate the byte-stream shape before pinning. `descriptorChain` already
   /// enforces readable-before-writable order; repeating it here keeps direct
   /// composition of the transfer function fail-closed as well.
-  private static func shape(_ segments: [Segment]) -> (readable: UInt64, writable: UInt64)? {
+  fileprivate static func shape(_ segments: [Segment]) -> (readable: UInt64, writable: UInt64)? {
     var readable: UInt64 = 0
     var writable: UInt64 = 0
     var writableSeen = false
@@ -351,6 +355,66 @@ public struct VirtioSound {
   }
 }
 
+private func soundStateByte(_ state: AudioState) -> UInt64 {
+  switch state {
+  case .idle: return 0
+  case .configured: return 1
+  case .prepared: return 2
+  case .started: return 3
+  case .stopped: return 4
+  }
+}
+
+private func soundState(byte: UInt64) -> AudioState? {
+  switch byte {
+  case 0: return .idle
+  case 1: return .configured
+  case 2: return .prepared
+  case 3: return .started
+  case 4: return .stopped
+  default: return nil
+  }
+}
+
+private func soundLE32(_ value: UInt64) -> [UInt8] {
+  [
+    UInt8(value & 255), UInt8((value >> 8) & 255), UInt8((value >> 16) & 255),
+    UInt8((value >> 24) & 255),
+  ]
+}
+
+/// One PCM stream's device-visible stopped state. `pending` travels so the
+/// record format has a place for the stream accounting invariant; the present
+/// atomic data plane never exposes a nonzero value and refuses one rather
+/// than inventing the bytes it would represent.
+private struct SoundStreamStoppedState {
+  var state: AudioState
+  var buffer: UInt64
+  var period: UInt64
+  var frame: UInt64
+  var pending: UInt64
+}
+
+/// The decoded chain and immutable input bytes of one queue head retained
+/// behind pre-transfer host-audio backpressure. The bytes travel in the
+/// record because the uncompleted driver can still overwrite their memory;
+/// a maximal waiting message can therefore make the logical record too large
+/// for one revision-1 migration state frame, which migration refuses closed.
+/// The event queue has no input bytes; its permanent wait is still
+/// exactly-once device state because the buffer remains uncompleted.
+private struct SoundWaitingStoppedState {
+  var head: UInt64
+  var segments: [Segment]
+  var input: [UInt8]?
+}
+
+private struct SoundStoppedRecord {
+  var master: Bool
+  var queues: [QueueState?]
+  var streams: [SoundStreamStoppedState]
+  var waiting: [Int: SoundWaitingStoppedState]
+}
+
 private final class SoundBackend: VirtioPCIBackend {
   let host: any SoundHost
   let initialStreams: [PcmStream]
@@ -376,6 +440,17 @@ private final class SoundBackend: VirtioPCIBackend {
       host.pin(queue: queue, layout: layout)
     else { return false }
     pumps[queue] = QueuePump(slots: Int(layout.size))
+    return true
+  }
+
+  func resetQueue(queue: Int) -> Bool {
+    guard pumps.indices.contains(queue) else { return false }
+    pumps[queue] = nil
+    // Host-audio backpressure is pre-transfer, so this queue's retained input
+    // is cancelled without consuming bytes or changing stream state. Stream
+    // state committed by completed control requests is device state and
+    // survives the individual queue reset.
+    retainedInputs[queue] = nil
     return true
   }
 
@@ -452,10 +527,10 @@ private final class SoundBackend: VirtioPCIBackend {
 
   func writeConfig(offset: Int, width: Int, value: UInt64) -> Bool { false }
 
-  // Host-audio stream state is not part of a queue record. While every stream
-  // is still idle the host owns no stream resource, so the transport queues
-  // are the whole device model state; once a control transition committed,
-  // snapshotting only tvmm's half would detach it from the host service's half.
+  // A fresh restore target has no guest-committed stream state. Consumed
+  // output and input the host has not produced yet are outside the machine's
+  // ownership boundary; the stream facts below are the device state from
+  // which host stream ownership is recreated.
   private var streamsAreIdle: Bool {
     guard retainedInputs.isEmpty else { return false }
     return streams.allSatisfy {
@@ -463,18 +538,240 @@ private final class SoundBackend: VirtioPCIBackend {
     }
   }
 
+  private func waitingShape(queue: Int, segments: [Segment], layout: SplitQueueLayout? = nil)
+    -> (readable: UInt64, writable: UInt64)?
+  {
+    guard queue != 0, !segments.isEmpty,
+      let layout, segments.count <= Int(layout.size),
+      segments.allSatisfy({ containsSpan(ram, $0.address, $0.length) }),
+      let sizes = VirtioSound.shape(segments)
+    else { return nil }
+    switch queue {
+    case 1:
+      guard sizes.readable == 0, sizes.writable >= 8 else { return nil }
+    case 2:
+      guard sizes.readable > 4, sizes.writable == 8 else { return nil }
+    case 3:
+      guard sizes.readable == 4, sizes.writable > 8 else { return nil }
+    default:
+      return nil
+    }
+    return sizes
+  }
+
+  private func validStoppedStream(_ record: SoundStreamStoppedState, matching initial: PcmStream)
+    -> Bool
+  {
+    // The data plane is atomic: ownership of a message moves only in the same
+    // serialized transfer that completes it. A nonzero pending count therefore
+    // has no byte sequence this record could carry and is refused.
+    guard record.pending == 0 else { return false }
+    if record.state == .idle {
+      return record.buffer == 0 && record.period == 0 && record.frame == 0
+    }
+    guard record.buffer <= initial.maxBuffer, record.buffer <= UInt64(UInt32.max),
+      record.period <= UInt64(UInt32.max), record.period != 0,
+      record.buffer >= record.period, record.buffer % record.period == 0,
+      record.frame == 2 || record.frame == 4,
+      record.period % record.frame == 0
+    else { return false }
+    return true
+  }
+
+  private func streamRecord(_ stream: PcmStream) -> SoundStreamStoppedState {
+    SoundStreamStoppedState(
+      state: stream.state, buffer: stream.buffer, period: stream.period,
+      frame: stream.frame, pending: stream.pending)
+  }
+
+  private func encodeStoppedState() -> [UInt8]? {
+    guard stoppedMasterMatches(master, function: function),
+      streams.count == initialStreams.count,
+      streams.indices.allSatisfy({ validStoppedStream(streamRecord(streams[$0]), matching: initialStreams[$0]) })
+    else { return nil }
+
+    var waiting: [Int: SoundWaitingStoppedState] = [:]
+    for queue in pumps.indices {
+      guard let pump = pumps[queue] else { continue }
+      let head = pump.stoppedWaitingHead
+      let segments = pump.stoppedWaitingSegments
+      guard (head == nil) == (segments == nil) else { return nil }
+      guard let head, let segments else { continue }
+      guard let function, function.common.queues.indices.contains(queue),
+        let sizes = waitingShape(
+          queue: queue, segments: segments, layout: function.common.queues[queue])
+      else { return nil }
+      if queue == 1 {
+        guard retainedInputs[queue] == nil else { return nil }
+        waiting[queue] = SoundWaitingStoppedState(head: head, segments: segments, input: nil)
+      } else {
+        guard let input = retainedInputs[queue], UInt64(input.count) == sizes.readable
+        else { return nil }
+        waiting[queue] = SoundWaitingStoppedState(head: head, segments: segments, input: input)
+      }
+    }
+    guard retainedInputs.keys.allSatisfy({ waiting[$0] != nil }) else { return nil }
+
+    var out = StateWriter()
+    out.put(counted: encodeQueues(pumps, master: master))
+    out.put(UInt64(streams.count), 1)
+    for stream in streams {
+      let record = streamRecord(stream)
+      out.put(soundStateByte(record.state), 1)
+      out.put(record.buffer, 8)
+      out.put(record.period, 8)
+      out.put(record.frame, 8)
+      out.put(record.pending, 8)
+    }
+    var mask: UInt64 = 0
+    for queue in waiting.keys { mask |= UInt64(1) << UInt64(queue) }
+    out.put(mask, 1)
+    for queue in 0..<4 {
+      guard let record = waiting[queue] else { continue }
+      out.put(record.head, 2)
+      out.put(UInt64(record.segments.count), 2)
+      for segment in record.segments {
+        out.put(segment.address, 8)
+        out.put(segment.length, 8)
+        out.put(segment.writable)
+      }
+      out.put(record.input != nil)
+      if let input = record.input { out.put(counted: input) }
+    }
+    return out.bytes
+  }
+
+  private func decodeStoppedState(_ bytes: [UInt8], layouts: [SplitQueueLayout])
+    -> SoundStoppedRecord?
+  {
+    // The first stopped-state format was exactly the fixed 27-byte queue
+    // record and existed only for an idle, unretained device. Keep accepting
+    // that whole record; the extended format instead carries the queue record
+    // as a counted field because variable-length stream and retention state
+    // follows it.
+    if bytes.count == 3 + 6 * 4, layouts.count >= 4,
+      let legacy = decodeQueues(bytes, count: 4, layouts: layouts)
+    {
+      return SoundStoppedRecord(
+        master: legacy.master, queues: legacy.queues,
+        streams: initialStreams.map { _ in
+          SoundStreamStoppedState(state: .idle, buffer: 0, period: 0, frame: 0, pending: 0)
+        }, waiting: [:])
+    }
+
+    var input = StateReader(bytes)
+    let positions = input.counted()
+    guard let decoded = decodeQueues(positions, count: 4, layouts: layouts),
+      layouts.count >= 4
+    else { return nil }
+
+    let streamCount = Int(input.take(1))
+    guard streamCount == initialStreams.count else { return nil }
+    var streamRecords: [SoundStreamStoppedState] = []
+    for index in 0..<streamCount {
+      guard let state = soundState(byte: input.take(1)) else { return nil }
+      let record = SoundStreamStoppedState(
+        state: state, buffer: input.take(8), period: input.take(8),
+        frame: input.take(8), pending: input.take(8))
+      guard validStoppedStream(record, matching: initialStreams[index]) else { return nil }
+      streamRecords.append(record)
+    }
+
+    let mask = input.take(1)
+    guard mask & ~UInt64(0xf) == 0 else { return nil }
+    var waiting: [Int: SoundWaitingStoppedState] = [:]
+    for queue in 0..<4 where mask & (UInt64(1) << UInt64(queue)) != 0 {
+      let head = input.take(2)
+      let count = Int(input.take(2))
+      guard count != 0, let position = decoded.queues[queue], !position.broken,
+        head < UInt64(layouts[queue].size)
+      else { return nil }
+      var segments: [Segment] = []
+      for _ in 0..<count {
+        segments.append(
+          Segment(address: input.take(8), length: input.take(8), writable: input.flag()))
+      }
+      let hasInput = input.flag()
+      let retained = hasInput ? input.counted() : nil
+      guard input.failed == false,
+        let sizes = waitingShape(queue: queue, segments: segments, layout: layouts[queue])
+      else { return nil }
+      if queue == 1 {
+        guard retained == nil else { return nil }
+      } else {
+        guard let retained, UInt64(retained.count) == sizes.readable else { return nil }
+      }
+      waiting[queue] = SoundWaitingStoppedState(head: head, segments: segments, input: retained)
+    }
+    guard input.finished else { return nil }
+    return SoundStoppedRecord(
+      master: decoded.master, queues: decoded.queues, streams: streamRecords, waiting: waiting)
+  }
+
+  private func streamControlCommand(
+    _ operation: UInt64, stream: UInt64, record: SoundStreamStoppedState? = nil
+  ) -> [UInt8] {
+    var command = soundLE32(operation) + soundLE32(stream)
+    if operation == 257, let record {
+      command += soundLE32(record.buffer) + soundLE32(record.period) + soundLE32(0)
+      command.append(UInt8(record.frame / 2))
+      command.append(5)  // VIRTIO_SND_PCM_FMT_S16
+      command.append(7)  // VIRTIO_SND_PCM_RATE_48000
+      command.append(0)
+    }
+    return command
+  }
+
+  /// Recreate the host service's stream resources from device-visible stream
+  /// facts. No audio bytes are fabricated: output already consumed by the
+  /// service is outside the machine, input not yet produced belongs to the
+  /// service, and a retained descriptor head is restored separately below.
+  private func restoreHostStreams(_ records: [SoundStreamStoppedState]) -> Bool {
+    guard records.count == initialStreams.count else { return false }
+    for index in records.indices {
+      let record = records[index]
+      var stream = initialStreams[index]
+      let streamID = stream.id
+      var operations: [UInt64] = []
+      switch record.state {
+      case .idle: break
+      case .configured: operations = [257]
+      case .prepared: operations = [257, 258]
+      case .started: operations = [257, 258, 260]
+      case .stopped: operations = [257, 258, 260, 261]
+      }
+      for operation in operations {
+        let command = streamControlCommand(
+          operation, stream: streamID, record: operation == 257 ? record : nil)
+        let status = stream.control(command, host.audioGranted) {
+          operation, buffer, period, channels in
+          host.transition(
+            stream: streamID, operation: operation, bufferBytes: buffer,
+            periodBytes: period, channels: channels)
+        }
+        guard status == 0x8000 else { return false }
+      }
+      guard stream.state == record.state, stream.buffer == record.buffer,
+        stream.period == record.period, stream.frame == record.frame,
+        stream.pending == record.pending
+      else { return false }
+      streams[index] = stream
+    }
+    return true
+  }
+
   func stoppedState() -> [UInt8]? {
-    guard streamsAreIdle, stoppedMasterMatches(master, function: function) else { return nil }
-    return encodeQueues(pumps, master: master)
+    encodeStoppedState()
   }
 
   func restoreStoppedState(_ bytes: [UInt8], queues: [SplitQueueLayout]) -> Bool {
     guard streamsAreIdle, pumps.allSatisfy({ $0 == nil }),
-      let decoded = decodeQueues(bytes, count: 4, layouts: queues),
-      stoppedMasterMatches(decoded.master, function: function)
+      let record = decodeStoppedState(bytes, layouts: queues),
+      stoppedMasterMatches(record.master, function: function)
     else { return false }
+
     transportStateDidChange()
-    for (queue, position) in decoded.queues.enumerated() {
+    for (queue, position) in record.queues.enumerated() {
       guard let position else { continue }
       guard pin(queue: queue, layout: queues[queue]) else {
         _ = reset()
@@ -484,6 +781,19 @@ private final class SoundBackend: VirtioPCIBackend {
       pumps[queue]?.nextUsed = position.nextUsed
       pumps[queue]?.broken = position.broken
     }
-    return setBusMaster(decoded.master)
+    for (queue, waiting) in record.waiting {
+      guard pumps[queue] != nil,
+        pumps[queue]?.restoreStoppedWaiting(head: waiting.head, segments: waiting.segments) == true
+      else {
+        _ = reset()
+        return false
+      }
+      if let input = waiting.input { retainedInputs[queue] = input }
+    }
+    guard restoreHostStreams(record.streams), setBusMaster(record.master) else {
+      _ = reset()
+      return false
+    }
+    return true
   }
 }

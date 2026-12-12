@@ -2,9 +2,10 @@
 // stopped this endpoint speaks enough Ethernet/IPv4/TCP to carry the GDB byte
 // stream: one fixed listening port, one connection, no allocation, one data
 // segment in flight, fixed in-window input reassembly, ordered peer-window
-// flow control with zero-window persistence, bounded retransmission and
-// canonical refusal of wire forms the endpoint did not negotiate. The
-// network stack of the stopped kernel is never touched.
+// flow control with zero-window persistence, bounded backoff retransmission
+// plus exact fast-retransmit loss evidence, exactly attributed ICMP error
+// evidence and canonical refusal of wire forms the endpoint did not
+// negotiate. The network stack of the stopped kernel is never touched.
 
 public struct DebugNetworkConfiguration: Sendable, Equatable {
   /// The endpoint's only station identity. It must be a nonzero unicast MAC
@@ -63,6 +64,45 @@ private enum DebugTCPAcknowledgementState: UInt8 {
   case duplicate
   case complete
   case invalid
+}
+
+public enum DebugNetworkICMPErrorSeverity: UInt8, Sendable, Equatable {
+  case soft
+  case hard
+}
+
+/// ICMP error evidence attributed to the debugger's TCP connection. The
+/// endpoint stores only the newest validated error: it is diagnostic
+/// evidence for the transport owner, not a queue whose growth a remote
+/// network could control. Counters saturate rather than wrapping.
+public struct DebugNetworkICMPErrorEvidence: Sendable, Equatable {
+  public let severity: DebugNetworkICMPErrorSeverity
+  public let type: UInt8
+  public let code: UInt8
+  /// The outer IPv4 source of the ICMP message, normally a router rather
+  /// than the TCP peer.
+  public let reportingIPv4: UInt32
+  /// The first sequence number of the exact in-flight segment quoted by the
+  /// error.
+  public let sequence: UInt32
+  /// RFC 1191's next-hop MTU when `type`/`code` is fragmentation-needed;
+  /// every other error carries zero here.
+  public let nextHopMTU: UInt16
+  /// The endpoint's monotonic receive clock when the error was attributed.
+  public let at: UInt64
+
+  public init(
+    severity: DebugNetworkICMPErrorSeverity, type: UInt8, code: UInt8,
+    reportingIPv4: UInt32, sequence: UInt32, nextHopMTU: UInt16, at: UInt64
+  ) {
+    self.severity = severity
+    self.type = type
+    self.code = code
+    self.reportingIPv4 = reportingIPv4
+    self.sequence = sequence
+    self.nextHopMTU = nextHopMTU
+    self.at = at
+  }
 }
 
 /// TCP sequence ordering modulo 2^32. `left` is after `right` when their
@@ -133,6 +173,13 @@ public struct DebugNetworkEndpoint: ~Copyable {
   private var inputFinSequence: UInt32 = 0
   private var icmpErrorAt: UInt64 = 0
   private var icmpErrorEmitted = false
+  /// Newest RFC 9293 soft/hard ICMP error exactly attributed to this TCP
+  /// connection. It survives connection teardown precisely so the transport
+  /// owner can inspect why the byte stream disappeared; a later error
+  /// replaces it rather than allocating history.
+  public private(set) var lastTCPICMPError: DebugNetworkICMPErrorEvidence?
+  public private(set) var softTCPICMPErrorCount: UInt64 = 0
+  public private(set) var hardTCPICMPErrorCount: UInt64 = 0
 
   private var fragmentActive = false
   private var fragmentSource: UInt32 = 0
@@ -160,6 +207,10 @@ public struct DebugNetworkEndpoint: ~Copyable {
   /// peer responsive without proving that the retransmitted frame arrived.
   private var inFlightBackoff: UInt64 = 0
   private var inFlightZeroWindowProbe = false
+  /// Count of consecutive exact pure duplicate acknowledgements for the
+  /// current in-flight frame. RFC 5681 fast retransmission uses the third;
+  /// zero-window refusals and window-carrying progress evidence never count.
+  private var inFlightDuplicateAcknowledgements: UInt8 = 0
   private var hasInFlight = false
 
   private static let maximumFrameBytes: UInt64 = 1514
@@ -314,6 +365,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
     inFlightRetries = 0
     inFlightBackoff = 0
     inFlightZeroWindowProbe = false
+    inFlightDuplicateAcknowledgements = 0
   }
 
   /// Clear all undelivered input evidence. Consumed bytes have already had
@@ -614,36 +666,121 @@ public struct DebugNetworkEndpoint: ~Copyable {
   /// separate test. Requests with a damaged checksum, a nonzero code or any
   /// type other than echo request are not echo evidence and are dropped
   /// exactly like every other wire form the endpoint does not speak.
-  private func receiveICMPv4(
+  private mutating func receiveICMPv4(
     ethernet: DebugEthernetFrame,
     ipv4: DebugIPv4Packet,
     byte: (UInt64) -> UInt8,
+    now: UInt64,
+    stream: inout DebugOutputBuffer,
+    disconnect: () -> Void,
     emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
   ) {
     let icmpBase = ethernet.payloadOffset + ipv4.payloadOffset
-    guard ipv4.payloadBytes <= Self.maximumFrameBytes - 14 - 20,
-      let echo = parseDebugICMPv4EchoRequest(
-        length: ipv4.payloadBytes, byte: { byte(icmpBase + $0) })
+    guard ipv4.payloadBytes <= Self.maximumFrameBytes - 14 - 20 else { return }
+    if let echo = parseDebugICMPv4EchoRequest(
+      length: ipv4.payloadBytes, byte: { byte(icmpBase + $0) })
+    {
+      var frame = InlineArray<1514, UInt8>(repeating: 0)
+      writeDebugEthernetHeader(
+        destination: ethernet.source, source: configuration.localMAC,
+        etherType: DebugEtherType.ipv4
+      ) { frame[Int($0)] = $1 }
+      writeDebugICMPv4EchoReply(
+        identifier: echo.identifier, sequence: echo.sequence,
+        dataBytes: echo.dataBytes,
+        data: { byte(icmpBase + 8 + $0) }
+      ) { frame[Int($0) + 34] = $1 }
+      _ = writeDebugIPv4Header(
+        source: configuration.localIPv4, destination: ipv4.source, proto: 1,
+        identification: 0, timeToLive: 64,
+        payloadBytes: 8 + echo.dataBytes
+      ) { frame[Int($0) + 14] = $1 }
+      // Ethernet's 60-byte minimum before the FCS applies here exactly as in
+      // the TCP emission paths; bytes past the IPv4 total length are the zero
+      // padding the frame storage started with.
+      emitFrame(max(14 + 20 + 8 + echo.dataBytes, 60)) { frame[Int($0)] }
+      return
+    }
+
+    guard let error = parseDebugICMPv4TCPError(
+      length: ipv4.payloadBytes, byte: { byte(icmpBase + $0) })
     else { return }
-    var frame = InlineArray<1514, UInt8>(repeating: 0)
-    writeDebugEthernetHeader(
-      destination: ethernet.source, source: configuration.localMAC,
-      etherType: DebugEtherType.ipv4
-    ) { frame[Int($0)] = $1 }
-    writeDebugICMPv4EchoReply(
-      identifier: echo.identifier, sequence: echo.sequence,
-      dataBytes: echo.dataBytes,
-      data: { byte(icmpBase + 8 + $0) }
-    ) { frame[Int($0) + 34] = $1 }
-    _ = writeDebugIPv4Header(
-      source: configuration.localIPv4, destination: ipv4.source, proto: 1,
-      identification: 0, timeToLive: 64,
-      payloadBytes: 8 + echo.dataBytes
-    ) { frame[Int($0) + 14] = $1 }
-    // Ethernet's 60-byte minimum before the FCS applies here exactly as in
-    // the TCP emission paths; bytes past the IPv4 total length are the zero
-    // padding the frame storage started with.
-    emitFrame(max(14 + 20 + 8 + echo.dataBytes, 60)) { frame[Int($0)] }
+    receiveTCPICMPError(
+      error, reportingIPv4: ipv4.source, now: now, stream: &stream,
+      disconnect: disconnect, emitFrame: emitFrame)
+  }
+
+  /// Apply one validated ICMP error to the one connection this endpoint can
+  /// own. RFC 9293 requires TCP to act on errors passed up by IPv4, but the
+  /// quote alone is not enough authority: the endpoint additionally requires
+  /// the quoted addresses, port pair, fixed IPv4 header shape, identification,
+  /// total length and first sequence number to equal the one
+  /// sequence-consuming frame actually in flight. Source Quench is silently
+  /// discarded as RFC 9293 requires.
+  /// Soft errors are recorded without aborting; hard errors are recorded and
+  /// abort the narrow debug connection instead of leaving its peer to wait
+  /// for retransmissions the network has already refused.
+  private mutating func receiveTCPICMPError(
+    _ error: DebugICMPv4TCPError,
+    reportingIPv4: UInt32,
+    now: UInt64,
+    stream: inout DebugOutputBuffer,
+    disconnect: () -> Void,
+    emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
+  ) {
+    // Source Quench is deprecated wire noise under RFC 9293, not congestion
+    // or connection evidence. Even a perfectly quoted message has no effect.
+    guard error.type != 4 else { return }
+    guard phase != .listen, hasInFlight,
+      error.source == configuration.localIPv4,
+      error.destination == peerIPv4,
+      error.sourcePort == configuration.port,
+      error.destinationPort == peerPort,
+      error.sequence == inFlightStart
+    else { return }
+
+    let inFlightIPv4Total = UInt64(inFlightFrame[16]) << 8 | UInt64(inFlightFrame[17])
+    let inFlightIdentification = UInt16(inFlightFrame[18]) << 8 | UInt16(inFlightFrame[19])
+    let inFlightFragmentField = UInt16(inFlightFrame[20]) << 8 | UInt16(inFlightFrame[21])
+    guard error.totalBytes == inFlightIPv4Total,
+      error.identification == inFlightIdentification,
+      error.headerBytes == UInt64(inFlightFrame[14] & 0x0f) * 4,
+      error.typeOfService == inFlightFrame[15],
+      error.fragmentField == inFlightFragmentField,
+      error.timeToLive == inFlightFrame[22]
+    else { return }
+
+    let severity: DebugNetworkICMPErrorSeverity
+    if error.type == 3 {
+      switch error.code {
+      case 0, 1, 5:
+        severity = .soft
+      case 2, 3, 4:
+        severity = .hard
+      default:
+        // RFC 9293 names the exact TCP treatment only for the code classes
+        // above. Additional unreachable codes are validated wire forms but
+        // have no defined debugger-stream action here.
+        return
+      }
+    } else {
+      // Time Exceeded and Parameter Problem are RFC 9293 soft errors.
+      severity = .soft
+    }
+
+    let evidence = DebugNetworkICMPErrorEvidence(
+      severity: severity, type: error.type, code: error.code,
+      reportingIPv4: reportingIPv4, sequence: error.sequence,
+      nextHopMTU: error.nextHopMTU, at: now)
+    lastTCPICMPError = evidence
+    if severity == .soft {
+      if softTCPICMPErrorCount != UInt64.max { softTCPICMPErrorCount += 1 }
+      return
+    }
+    if hardTCPICMPErrorCount != UInt64.max { hardTCPICMPErrorCount += 1 }
+    if connected { reportDisconnect(disconnect) }
+    stream.removeAll()
+    sendReset(emitFrame: emitFrame)
   }
 
   /// Admit one ICMP error emission under the endpoint-wide rate limit. RFC
@@ -822,7 +959,9 @@ public struct DebugNetworkEndpoint: ~Copyable {
     emitFrame: (UInt64, (UInt64) -> UInt8) -> Void
   ) {
     if ipv4.proto == 1 {
-      receiveICMPv4(ethernet: ethernet, ipv4: ipv4, byte: byte, emitFrame: emitFrame)
+      receiveICMPv4(
+        ethernet: ethernet, ipv4: ipv4, byte: byte, now: now, stream: &stream,
+        disconnect: disconnect, emitFrame: emitFrame)
       return
     }
 
@@ -1111,6 +1250,35 @@ public struct DebugNetworkEndpoint: ~Copyable {
       return
     }
     guard tcp.flags & DebugTCPFlag.ack != 0 else { return }
+
+    // RFC 5681 fast retransmission is exact loss evidence only for a pure
+    // duplicate acknowledgement: no sequence-consuming input, no reset, the
+    // next expected input sequence, the first sequence number of the one
+    // frame in flight and an unchanged advertised window. Input-bearing
+    // acknowledgements and window updates are progress evidence rather than
+    // the receiver's repeated report of a hole. Only the third consecutive
+    // duplicate retransmits; because this endpoint never has a second
+    // sequence-consuming frame outstanding, later duplicates add no new loss
+    // evidence and must not turn the recovery heuristic into a packet train.
+    let exactPureDuplicateAcknowledgement = hasInFlight
+      && !inFlightZeroWindowProbe
+      && acknowledgementState == .duplicate
+      && tcp.acknowledgement == inFlightStart
+      && tcp.sequence == peerNext
+      && tcp.payloadBytes == 0
+      && tcp.flags & DebugTCPFlag.fin == 0
+      && peerWindowBytes == UInt32(tcp.window)
+    if exactPureDuplicateAcknowledgement {
+      if inFlightDuplicateAcknowledgements != UInt8.max {
+        inFlightDuplicateAcknowledgements += 1
+      }
+      if inFlightDuplicateAcknowledgements == 3 {
+        emitStoredFrame(now: now, emitFrame: emitFrame)
+      }
+    } else {
+      inFlightDuplicateAcknowledgements = 0
+    }
+
     // A zero-window probe is retransmitted to learn whether the peer can
     // accept its sequence-consuming byte or FIN; a duplicate ACK at its first
     // sequence number is the expected live refusal, not silence or loss. The
@@ -1262,6 +1430,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
     inFlightRetries = 0
     inFlightBackoff = 0
     inFlightZeroWindowProbe = false
+    inFlightDuplicateAcknowledgements = 0
   }
 
   private mutating func eraseInFlightFrame() {
@@ -1370,6 +1539,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
     inFlightRetries = 0
     inFlightBackoff = 0
     inFlightZeroWindowProbe = zeroWindowProbe
+    inFlightDuplicateAcknowledgements = 0
     // Emit Ethernet's 60-byte minimum before the FCS; bytes past the IPv4
     // total length are zero padding because the frame storage started zeroed.
     emitFrame(max(total, 60)) { frame[Int($0)] }
@@ -1395,6 +1565,7 @@ public struct DebugNetworkEndpoint: ~Copyable {
     inFlightRetries = 0
     inFlightBackoff = 0
     inFlightZeroWindowProbe = zeroWindowProbe
+    inFlightDuplicateAcknowledgements = 0
     emitFrame(max(total, 60)) { frame[Int($0)] }
   }
 

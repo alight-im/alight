@@ -208,7 +208,7 @@ private final class InputPort: QueueTestRAM, InputHost {
   #expect(host.statusCalls == 1 && host.acceptedStatus.isEmpty)
   #expect(host.schedules.last?.0 == 1 && host.schedules.last?.1 == true)
   #expect(host.load16Acquire(386) == 0)
-  #expect(device.function.stoppedState() == nil)
+  #expect(device.function.stoppedState() != nil)
 
   // New status credit retries the same head and the exact bytes validated
   // before backpressure. The chain is still driver-owned, so writes racing
@@ -218,4 +218,64 @@ private final class InputPort: QueueTestRAM, InputHost {
   #expect(device.resume(queue: 1))
   #expect(host.acceptedStatus == [[key, sync]])
   #expect(host.load16Acquire(386) == 1 && vword(host.bytes, 392, 4) == 0)
+}
+
+@Test func virtioInputStoppedStateRestoresRetainedEventAndStatusExactly() throws {
+  let host = InputPort()
+  let device = try #require(VirtioInput(queueSize: 4, vectors: 3, description: inputDescription(), host: host))
+  let base: UInt64 = 0xc000_0000
+  let bridge = try #require(VirtioPCIBridge(aperture: .init(base: base, length: 1 << 20)))
+  try #require(bridge.install(device.function, slot: 0))
+  func put(_ at: UInt64, _ width: Int, _ value: UInt64) -> Bool {
+    bridge.write(address: base + at, width: width, value: value)
+  }
+  try #require(bridge.configWrite(offset: 16, width: 4, value: base))
+  try #require(bridge.configWrite(offset: 4, width: 2, value: 6))
+  try #require(put(20, 1, 1) && put(20, 1, 3) && put(8, 4, 1) && put(12, 4, 1))
+  try #require(put(20, 1, 11))
+  try #require(put(22, 2, 0) && put(32, 8, 0) && put(40, 8, 64) && put(48, 8, 128))
+  try #require(put(28, 2, 1))
+  try #require(put(22, 2, 1) && put(32, 8, 256) && put(40, 8, 320) && put(48, 8, 384))
+  try #require(put(28, 2, 1) && put(20, 1, 15))
+
+  // Post one event buffer with no input ready and one status command while
+  // the input router has no credit. Both heads remain driver-owned.
+  let key = VirtioInputEvent(type: 1, code: 30, value: 1)
+  let sync = VirtioInputEvent(type: 0, code: 0, value: 0)
+  host.put(0, 1024, 8)
+  host.put(8, 16, 4)
+  host.put(12, 2, 2)
+  host.put(66, 1, 2)
+  for (index, byte) in (key.bytes + sync.bytes).enumerated() {
+    host.bytes[1152 + index] = byte
+  }
+  host.put(256, 1152, 8)
+  host.put(264, 16, 4)
+  host.put(276, 0, 2)
+  host.put(322, 1, 2)
+  host.acceptStatusResult = false
+  #expect(put(4096, 2, 0) && put(4100, 2, 1))
+  #expect(host.load16Acquire(130) == 0 && host.load16Acquire(386) == 0)
+
+  // The stopped state carries both decoded chains and the exact status bytes
+  // validated before backpressure, not the overwritten driver memory.
+  for index in 1152..<1168 { host.bytes[index] = 0xff }
+  let state = try #require(device.function.stoppedState())
+
+  let restoredHost = InputPort()
+  restoredHost.bytes = host.bytes
+  let restored = try #require(
+    VirtioInput(queueSize: 4, vectors: 3, description: inputDescription(), host: restoredHost))
+  #expect(restored.function.restoreStoppedState(state))
+  #expect(restored.function.stoppedState() == state)
+
+  restoredHost.inputEvents = [key, sync]
+  restoredHost.acceptStatusResult = true
+  #expect(restored.resume(queue: 0))
+  #expect(restored.resume(queue: 1))
+  #expect(Array(restoredHost.bytes[1024..<1032]) == key.bytes)
+  #expect(Array(restoredHost.bytes[1032..<1040]) == sync.bytes)
+  #expect(restoredHost.acceptedStatus == [[key, sync]])
+  #expect(restoredHost.load16Acquire(130) == 1 && vword(restoredHost.bytes, 136, 4) == 16)
+  #expect(restoredHost.load16Acquire(386) == 1 && vword(restoredHost.bytes, 392, 4) == 0)
 }

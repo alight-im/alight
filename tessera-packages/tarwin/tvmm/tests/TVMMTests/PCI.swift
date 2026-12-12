@@ -26,6 +26,22 @@ class QueueTestRAM: PinnedQueueMemory {
   }
 }
 
+private final class DoorbellBackend: VirtioPCIBackend {
+  let ram = GuestAperture(base: 0, length: 4096)
+  var kicks: [Int] = []
+  func pin(queue: Int, layout: SplitQueueLayout) -> Bool { true }
+  func reset() -> Bool { true }
+  func setBusMaster(_ enabled: Bool) -> Bool { true }
+  func kick(queue: Int, layout: SplitQueueLayout) -> Bool {
+    kicks.append(queue)
+    return true
+  }
+  func readConfig(offset: Int, width: Int) -> UInt64? { nil }
+  func writeConfig(offset: Int, width: Int, value: UInt64) -> Bool { false }
+  func inject(message: UInt64, data: UInt32) -> Bool { true }
+  func setINTx(asserted: Bool) {}
+}
+
 @Test func pciKickCompletesBlockReadAndPublishesThenInterrupts() throws {
   let aperture = GuestAperture(base: 0, length: 4096)
   let m = QueueTestRAM()
@@ -413,4 +429,144 @@ private func writeTestDescriptor(
     ])
   #expect(memory.load16Acquire(258) == 1)
   #expect(vword(memory.bytes, 260, 4) == 0)
+}
+
+@Test func pciNotificationDataUsesWideIdentityDoorbellsAndConfigData() throws {
+  let backend = DoorbellBackend()
+  let function = try #require(
+    VirtioPCIFunction(
+      device: 1, classCode: 0x010000,
+      features: VirtioPCITransportFeature.version1
+        | VirtioPCITransportFeature.standardRingFeatures,
+      queues: [8, 8], vectors: 1, configLength: 0, backend: backend))
+  let base: UInt64 = 0xc000_0000
+  let bridge = try #require(VirtioPCIBridge(aperture: .init(base: base, length: 1 << 20)))
+  try #require(bridge.install(function, slot: 0))
+  func put(_ at: UInt64, _ width: Int, _ value: UInt64) -> Bool {
+    bridge.write(address: base + at, width: width, value: value)
+  }
+  try #require(bridge.configWrite(offset: 16, width: 4, value: base))
+  try #require(bridge.configWrite(offset: 4, width: 2, value: 6))
+
+  // Before negotiation the notification-config field does not exist.
+  #expect(put(22, 2, 1))
+  #expect(bridge.read(address: base + 56, width: 2) == 0)
+  #expect(put(20, 1, 1) && put(20, 1, 3))
+  #expect(put(8, 4, 0) && put(12, 4, VirtioPCITransportFeature.standardRingFeatures & 0xffff_ffff))
+  #expect(
+    put(8, 4, 1)
+      && put(12, 4, ((VirtioPCITransportFeature.standardRingFeatures >> 32) | 1)))
+  #expect(put(20, 1, 11))
+  #expect(function.common.transport.accepted & VirtioPCITransportFeature.inOrder != 0)
+
+  // The trivial lawful config-data mapping is the queue index itself.
+  #expect(bridge.read(address: base + 56, width: 2) == 1)
+  #expect(put(22, 2, 0) && put(32, 8, 0) && put(40, 8, 128) && put(48, 8, 256))
+  #expect(put(28, 2, 1) && put(20, 1, 15))
+
+  // Once NOTIFICATION_DATA is accepted the doorbell is exactly 32 bits. Its
+  // upper bits carry next_off/next_wrap; the queue identity remains the low
+  // half and must still match the queue's notify address.
+  #expect(!put(4096, 2, 0))
+  #expect(!put(4096, 4, 1 | (1 << 16)))
+  #expect(put(4096, 4, 0 | (1 << 16)))
+  #expect(backend.kicks == [0])
+  #expect(put(4096, 4, 0 | (1 << 16) | (1 << 31)))
+  #expect(backend.kicks == [0, 0])
+}
+
+@Test func pciRingResetDiscardsOneQueuesStateAndPermitsReenable() throws {
+  let aperture = GuestAperture(base: 0, length: 4096)
+  var bus = try #require(
+    PCICommon(
+      features: VirtioPCITransportFeature.version1 | VirtioPCITransportFeature.ringReset,
+      sizes: [8, 4], vectors: 2))
+  var pins: [Int] = []
+  var resets: [Int] = []
+  var failReset = false
+  func write(_ offset: Int, _ width: Int, _ value: UInt64) -> Bool {
+    bus.write(
+      offset: offset, width: width, value: value, ram: aperture,
+      pin: { queue, _ in
+        pins.append(queue)
+        return true
+      },
+      reset: { true },
+      validateFeatures: { _ in true },
+      resetQueue: { queue in
+        resets.append(queue)
+        return !failReset
+      })
+  }
+
+  // Before the feature is accepted the register is an inert zero: a write
+  // cannot reset a queue through a transport that never negotiated bit 40.
+  #expect(bus.read(offset: 58, width: 2) == 0)
+  #expect(!write(58, 2, 1))
+  #expect(write(20, 1, 1))
+  #expect(write(20, 1, 3))
+  #expect(write(0, 4, 1))
+  #expect((bus.read(offset: 4, width: 4) ?? 0) & 0x101 == 0x101)
+  #expect(write(8, 4, 1))
+  #expect(write(12, 4, 0x101))  // VERSION_1 in bit 32 and RING_RESET in bit 40
+  #expect(write(20, 1, 11))
+  #expect(bus.transport.accepted & VirtioPCITransportFeature.ringReset != 0)
+  #expect(bus.read(offset: 58, width: 2) == 0)
+
+  // Enable both queues. Queue zero is deliberately smaller than its maximum;
+  // queue reset returns size, placement and interrupt vector to the same
+  // defaults initial queue discovery exposes.
+  #expect(write(24, 2, 4))
+  #expect(write(26, 2, 0))
+  #expect(write(32, 8, 32))
+  #expect(write(40, 8, 128))
+  #expect(write(48, 8, 256))
+  #expect(write(28, 2, 1))
+  #expect(write(22, 2, 1))
+  #expect(write(32, 8, 512))
+  #expect(write(40, 8, 640))
+  #expect(write(48, 8, 768))
+  #expect(write(28, 2, 1))
+  #expect(pins == [0, 1])
+  #expect(write(20, 1, 15))
+
+  // A backend failure is exact: no queue-enable or device-side ring state
+  // changes. Once it succeeds, only the selected queue is disabled and reset;
+  // the sibling queue remains live.
+  #expect(write(22, 2, 0))
+  failReset = true
+  #expect(!write(58, 2, 1))
+  #expect(bus.read(offset: 28, width: 2) == 1)
+  failReset = false
+  #expect(write(58, 2, 1))
+  #expect(resets == [0, 0])
+  #expect(bus.read(offset: 28, width: 2) == 0)
+  #expect(bus.read(offset: 58, width: 2) == 0)
+  #expect(bus.read(offset: 24, width: 2) == 8)
+  #expect(bus.read(offset: 26, width: 2) == 0xffff)
+  #expect(bus.read(offset: 32, width: 8) == 0)
+  #expect(bus.read(offset: 40, width: 8) == 0)
+  #expect(bus.read(offset: 48, width: 8) == 0)
+  #expect(!bus.notify(slot: 0, queue: 0, service: { _, _ in true }))
+  #expect(bus.notify(slot: 1, queue: 1, service: { _, _ in true }))
+
+  // Re-enable is the initialization of one queue: the driver writes every
+  // placement field again, optionally with different values. It is a fresh
+  // pin because the backend dropped every position and retained chain of the
+  // old queue epoch.
+  #expect(write(24, 2, 4))
+  #expect(write(32, 8, 1024))
+  #expect(write(40, 8, 1152))
+  #expect(write(48, 8, 1280))
+  #expect(write(28, 2, 1))
+  #expect(pins == [0, 1, 0])
+  #expect(bus.notify(slot: 0, queue: 0, service: { _, _ in true }))
+
+  // Resetting queue one does not disturb the re-enabled queue zero.
+  #expect(write(22, 2, 1))
+  #expect(write(58, 2, 1))
+  #expect(resets == [0, 0, 1])
+  #expect(bus.read(offset: 28, width: 2) == 0)
+  #expect(write(22, 2, 0))
+  #expect(bus.read(offset: 28, width: 2) == 1)
 }

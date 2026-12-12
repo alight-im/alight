@@ -119,6 +119,63 @@ private final class EntropyPort: QueueTestRAM, EntropyHost {
   #expect(bridge.read(address: base + 64, width: 1) == 1 && !host.line)
 }
 
+/// VIRTIO_F_RING_RESET cancellation is visible at the device boundary: the
+/// retained pre-entropy head is dropped with the old queue epoch, entropy is
+/// not consumed while the queue is disabled, and a freshly re-enabled queue
+/// starts both ring positions at zero.
+@Test func virtioRngQueueResetCancelsRetainedChainAndReenablesFreshQueue() throws {
+  let host = EntropyPort()
+  let device = try #require(VirtioRNG(queueSize: 4, vectors: 2, quota: 8, host: host))
+  let base: UInt64 = 0xc000_0000
+  let bridge = try #require(VirtioPCIBridge(aperture: .init(base: base, length: 1 << 20)))
+  try #require(bridge.install(device.function, slot: 0))
+  func put(_ at: UInt64, _ width: Int, _ value: UInt64) -> Bool {
+    bridge.write(address: base + at, width: width, value: value)
+  }
+  try #require(bridge.configWrite(offset: 16, width: 4, value: base))
+  try #require(bridge.configWrite(offset: 4, width: 2, value: 6))
+  try #require(put(20, 1, 1) && put(20, 1, 3))
+  try #require(put(8, 4, 1) && put(12, 4, 0x101))  // VERSION_1 and RING_RESET
+  try #require(put(20, 1, 11))
+  try #require(put(22, 2, 0) && put(32, 8, 0) && put(40, 8, 64) && put(48, 8, 128))
+  try #require(put(28, 2, 1) && put(20, 1, 15))
+  #expect(host.pinCount == 1)
+
+  // A posted four-byte buffer waits because the entropy service is empty.
+  host.put(0, 1024, 8)
+  host.put(8, 4, 4)
+  host.put(12, 2, 2)
+  host.put(66, 1, 2)
+  #expect(put(4096, 2, 0))
+  #expect(host.entropyRequests == [4])
+  #expect(host.waiting == [true])
+  #expect(host.load16Acquire(130) == 0)
+
+  // Resetting the queue completes synchronously, disables only that queue and
+  // cancels the retained chain without consuming entropy or publishing used
+  // state. Later entropy readiness cannot make the old epoch complete.
+  #expect(put(58, 2, 1))
+  #expect(bridge.read(address: base + 28, width: 2) == 0)
+  #expect(bridge.read(address: base + 58, width: 2) == 0)
+  host.entropyBytes = [0xde, 0xad, 0xbe, 0xef]
+  #expect(!device.resume())
+  #expect(host.entropyRequests == [4])
+  #expect(host.entropyBytes == [0xde, 0xad, 0xbe, 0xef])
+  #expect(host.load16Acquire(130) == 0)
+
+  // The driver may reuse the same memory for the new epoch, but it must
+  // configure the queue as during initial discovery because reset returned
+  // those fields to their defaults. Pinning happens again, indices are the
+  // default zeroes, and the first fresh kick fills the reposted buffer once.
+  #expect(put(24, 2, 4) && put(32, 8, 0) && put(40, 8, 64) && put(48, 8, 128))
+  #expect(put(28, 2, 1))
+  #expect(host.pinCount == 2)
+  #expect(put(4096, 2, 0))
+  #expect(host.entropyRequests == [4, 4])
+  #expect(host.bytes[1024...1027] == [0xde, 0xad, 0xbe, 0xef])
+  #expect(host.load16Acquire(130) == 1 && vword(host.bytes, 136, 4) == 4)
+}
+
 /// A driver's start of the entropy function at `base` with its queue at
 /// guest bytes 0 (descriptors), 64 (driver area) and 128 (device area).
 private func startRng(_ device: VirtioRNG, base: UInt64) throws -> VirtioPCIBridge {
@@ -158,6 +215,10 @@ private func startRng(_ device: VirtioRNG, base: UInt64) throws -> VirtioPCIBrid
   #expect(bridge.write(address: base + 4096, width: 2, value: 0))
   #expect(host.load16Acquire(130) == 1)
   #expect(host.bytes[1024...1031] == [1, 2, 3, 4, 0, 0, 0, 0])
+  // The second chain is still driver-owned while it waits for entropy. The
+  // stopped state therefore carries the chain decoded before backpressure,
+  // not whatever the driver writes over its descriptor meanwhile.
+  host.put(16, 2048, 8)
   let record = try #require(device.function.stoppedState())
 
   let restoredHost = EntropyPort()
@@ -165,6 +226,7 @@ private func startRng(_ device: VirtioRNG, base: UInt64) throws -> VirtioPCIBrid
   restoredHost.entropyBytes = [9, 8, 7, 6, 5]
   let restored = try #require(VirtioRNG(queueSize: 4, vectors: 2, quota: 8, host: restoredHost))
   try #require(restored.function.restoreStoppedState(record))
+  #expect(restored.function.stoppedState() == record)
   #expect(restoredHost.pinCount == 1 && restoredHost.master)
   // The restore asks for a turn; the turn fills the request left waiting.
   #expect(restoredHost.waiting == [false])

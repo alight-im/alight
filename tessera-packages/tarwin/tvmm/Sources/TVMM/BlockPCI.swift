@@ -68,7 +68,7 @@ public struct VirtioBlock {
       (!backing.discard && !backing.zero || (backing.maxRanges != 0 && backing.maxSectors != 0))
     else { return nil }
     let backend = BlockBackend(host, backing: backing, queueCount: queues)
-    var offered: UInt64 = (1 << 32) | VirtioPCITransportFeature.indirectAndEventIndex
+    var offered: UInt64 = (1 << 32) | VirtioPCITransportFeature.standardRingFeatures
       | (1 << 1) | (1 << 2) | (1 << 6)
     if backing.readOnly { offered |= 1 << 5 }
     if backing.flush { offered |= 1 << 9 }
@@ -305,6 +305,17 @@ private final class BlockBackend: VirtioPCIBackend {
       host.pin(queue: queue, layout: layout)
     else { return false }
     pumps[queue] = QueuePump(slots: Int(layout.size))
+    return true
+  }
+
+  func resetQueue(queue: Int) -> Bool {
+    // Multiqueue feature support restricts pin. Resetting a valid but never
+    // enabled queue is trivially complete because it has no ring state.
+    guard queue >= 0, queue < queueCount else { return false }
+    pumps[queue] = nil
+    // A retained command had not reached the backing image; queue reset is
+    // its cancellation point exactly as device reset is.
+    retainedCommands[queue] = nil
     return true
   }
 

@@ -7,7 +7,11 @@
 /// The type is a shared atomic view rather than a synchronized owner. It is
 /// correct for concurrent bit claims, publication bits and clearing when each
 /// bit's meaning is independent or the surrounding protocol supplies the rest
-/// of the state machine. It does not make multiword masks atomic as one unit;
+/// of the state machine. Contiguous allocation supports exact extents,
+/// lowest-first extents and power-of-two-aligned lowest-first extents; every
+/// successful form is all-or-nothing for the run's ownership even though
+/// other processors can transiently observe partial claim or rollback bits.
+/// It does not make multiword masks atomic as one unit;
 /// use a sequence lock, lock or bespoke atomic protocol when a multiword
 /// transition must be observed atomically. Its first-set and first-clear
 /// scans are linear in the pinned word count; `KernelAtomicSummaryBitset` is
@@ -307,27 +311,60 @@ public struct KernelAtomicBitset: ~Copyable, @unchecked Sendable {
     return lowMask << UInt64(lower - wordStart)
   }
 
+  /// First aligned start inside one clear run, or nil when the run cannot
+  /// hold `length` bits at a multiple of `alignment`. `runEnd` is exclusive.
+  /// The bit index zero is aligned for every valid alignment, so an alignment
+  /// wider than the bitmap is still exact rather than invalid in itself.
+  // Invariant: All inputs are nonnegative, `runEnd >= runStart`, and the
+  // power-of-two alignment was validated by the caller. The rounding addition
+  // is explicitly refused before it can overflow Int.
+  @_semantics("tarwin.context.any")
+  private static func alignedRunCandidate(
+    runStart: Int, runEnd: Int, length: Int, alignment: Int
+  ) -> Int? {
+    guard runEnd - runStart >= length else { return nil }
+    let remainder = runStart & (alignment - 1)
+    var start = runStart
+    if remainder != 0 {
+      let advance = alignment - remainder
+      guard runStart <= Int.max - advance else { return nil }
+      start = runStart + advance
+    }
+    return start <= runEnd - length ? start : nil
+  }
+
   /// Locate a clear run in a per-word snapshot. The snapshot is not one
   /// atomic multiword value; the claiming half of the operation validates
   /// every word again with compare-exchange. This scan exists only to choose
-  /// the first candidate in index order.
+  /// the first candidate in index order. With an alignment above one it is
+  /// the first start in index order that is a multiple of that power of two
+  /// and begins a sufficiently long clear run.
   // Invariant: Word indexes are formed below `wordCount`, which the backing
-  // initializer proved is inside `words`; every load is atomic.
+  // initializer proved is inside `words`; every load is atomic. `runStart`
+  // and the exclusive end passed to `alignedRunCandidate` are bit positions
+  // already formed below or equal to `bitCount`, so their subtraction cannot
+  // wrap.
   @_semantics("tarwin.context.any")
-  private borrowing func firstClearRunCandidate(length: Int) -> Int? {
+  private borrowing func firstClearRunCandidate(length: Int, alignment: Int) -> Int? {
     let count = Self.wordCount(forBitCount: bitCount)
     guard let base = unsafe words.baseAddress else { return nil }
     var consecutive = 0
-    var candidateStart = 0
+    var runStart = 0
     for wordIndex in 0..<count {
       let free = unsafe ~base.advanced(by: wordIndex).pointee.loadAcquire()
         & validMask(wordIndex: wordIndex)
       let bitsInWord = min(64, bitCount - wordIndex * 64)
       for offset in 0..<bitsInWord {
+        let position = wordIndex * 64 + offset
         if free & (UInt64(1) << UInt64(offset)) != 0 {
-          if consecutive == 0 { candidateStart = wordIndex * 64 + offset }
+          if consecutive == 0 { runStart = position }
           consecutive += 1
-          if consecutive == length { return candidateStart }
+          if consecutive >= length,
+            let candidate = Self.alignedRunCandidate(
+              runStart: runStart, runEnd: position + 1, length: length, alignment: alignment)
+          {
+            return candidate
+          }
         } else {
           consecutive = 0
         }
@@ -357,12 +394,72 @@ public struct KernelAtomicBitset: ~Copyable, @unchecked Sendable {
     }
   }
 
-  /// Claim the first contiguous run of `length` clear bits. A successful
-  /// claimant owns every bit of the returned run exactly once: no overlapping
-  /// claimant can win any of those bits because each word transition is
-  /// compare-exchanged from a value in which the whole word-local part of the
-  /// run is clear. Contention after some words have been claimed rolls those
-  /// words back before retrying, so failure and retry never leak ownership.
+  /// Claim every bit of a run already chosen inside the bitmap. True means
+  /// the caller owns the whole extent exactly once. False means either an
+  /// overlapping bit was already owned or contention made the run unavailable;
+  /// every word this operation had claimed before discovering that failure is
+  /// rolled back first, so no partial ownership escapes with the false result.
+  ///
+  /// The run is not one multiword atomic publication and other processors can
+  /// transiently observe a partial claim or rollback. As with first-fit
+  /// claiming this is correct for allocation maps whose bits mean only
+  /// “unavailable”, not for multiword state publication.
+  // Invariant: The public entry checks the closed extent against `bitCount`
+  // before this helper runs. Every word-local mask is masked to valid bits,
+  // every claim is an atomic compare-exchange, and rollback receives the first
+  // unclaimed word index so it cannot clear another owner's bit.
+  @_semantics("tarwin.context.any")
+  private borrowing func claimValidatedRun(start: Int, length: Int) -> Bool {
+    guard let base = unsafe words.baseAddress else { return false }
+    let firstWord = start / 64
+    let lastWord = (start + length - 1) / 64
+    var wordIndex = firstWord
+    var failed = false
+    while wordIndex <= lastWord {
+      let mask = runMask(wordIndex: wordIndex, start: start, length: length)
+      let word = unsafe base.advanced(by: wordIndex)
+      while true {
+        let old = unsafe word.pointee.loadAcquire()
+        if old & mask != 0 {
+          failed = true
+          break
+        }
+        if unsafe word.pointee.compareExchangeAcqRel(expected: old, desired: old | mask).exchanged {
+          break
+        }
+      }
+      if failed { break }
+      wordIndex += 1
+    }
+    if !failed { return true }
+    rollbackRun(start: start, length: length, before: wordIndex)
+    return false
+  }
+
+  /// Claim exactly the contiguous extent beginning at `start`. This is the
+  /// reservation form for memory or device resources whose placement is fixed
+  /// by external evidence; use the first-fit forms when placement is the
+  /// allocator's choice. A false answer transfers no ownership: every bit this
+  /// operation claimed is restored and bits owned by others are never touched.
+  // Invariant: The subtraction in the extent check cannot wrap because both
+  // inputs are checked nonnegative first. `claimValidatedRun` performs every
+  // atomic mutation and rollback under the extent proof.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public borrowing func claimRun(start: Int, length: Int) -> Bool {
+    guard start >= 0, length > 0, length <= bitCount - start else { return false }
+    return claimValidatedRun(start: start, length: length)
+  }
+
+  /// Claim the first contiguous run of `length` clear bits whose first bit
+  /// is a multiple of `alignment`. The alignment must be a nonzero power of
+  /// two in bit-index units; alignment one is the ordinary first-fit form.
+  /// A successful claimant owns every bit of the returned run exactly once:
+  /// no overlapping claimant can win any of those bits because each word
+  /// transition is compare-exchanged from a value in which the whole
+  /// word-local part of the run is clear. Contention after some words have
+  /// been claimed rolls those words back before retrying, so failure and
+  /// retry never leak ownership.
   ///
   /// The run is not one multiword atomic publication and other processors can
   /// transiently observe a partially claimed or partially rolled-back run.
@@ -373,35 +470,29 @@ public struct KernelAtomicBitset: ~Copyable, @unchecked Sendable {
   /// serialized allocator when a bounded multiword transaction is required.
   // Invariant: Word indexes are derived from a run first checked against
   // `bitCount`; `runMask` removes spare final-word bits and every mutation is
-  // an atomic compare-exchange or rollback read-modify-write.
+  // an atomic compare-exchange or rollback read-modify-write. The alignment
+  // power-of-two proof is established before candidate scanning relies on it.
+  @_semantics("tarwin.context.any")
+  public borrowing func claimFirstClearRun(length: Int, alignment: Int) -> Int? {
+    guard length > 0, length <= bitCount, alignment > 0,
+      alignment & (alignment - 1) == 0
+    else { return nil }
+    while true {
+      guard let start = firstClearRunCandidate(length: length, alignment: alignment) else {
+        return nil
+      }
+      if claimValidatedRun(start: start, length: length) { return start }
+    }
+  }
+
+  /// Claim the first contiguous run of `length` clear bits. This is the
+  /// alignment-one form of `claimFirstClearRun(length:alignment:)`; its
+  /// ownership and publication boundaries are exactly those documented there.
+  // Invariant: One is a valid power-of-two alignment, so the generalized
+  // operation performs the validated scan, atomic claims and rollback.
   @_semantics("tarwin.context.any")
   public borrowing func claimFirstClearRun(length: Int) -> Int? {
-    guard length > 0, length <= bitCount, let base = unsafe words.baseAddress else { return nil }
-    while true {
-      guard let start = firstClearRunCandidate(length: length) else { return nil }
-      let firstWord = start / 64
-      let lastWord = (start + length - 1) / 64
-      var wordIndex = firstWord
-      var failed = false
-      while wordIndex <= lastWord {
-        let mask = runMask(wordIndex: wordIndex, start: start, length: length)
-        let word = unsafe base.advanced(by: wordIndex)
-        while true {
-          let old = unsafe word.pointee.loadAcquire()
-          if old & mask != 0 {
-            failed = true
-            break
-          }
-          if unsafe word.pointee.compareExchangeAcqRel(expected: old, desired: old | mask).exchanged {
-            break
-          }
-        }
-        if failed { break }
-        wordIndex += 1
-      }
-      if !failed { return start }
-      rollbackRun(start: start, length: length, before: wordIndex)
-    }
+    claimFirstClearRun(length: length, alignment: 1)
   }
 
   /// Clear an owned contiguous run with release ordering on every affected

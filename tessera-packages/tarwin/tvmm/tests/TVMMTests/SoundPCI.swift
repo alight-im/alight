@@ -27,6 +27,7 @@ private final class SoundPort: QueueTestRAM, SoundHost {
   var outputCalls = 0
   var inputAnswer: SoundInputAnswer = .wait
   var inputCalls = 0
+  var inputStreams: [UInt64] = []
   var waiting: [(Int, Bool)] = []
   var line = false
 
@@ -64,6 +65,7 @@ private final class SoundPort: QueueTestRAM, SoundHost {
   }
   func produceInput(stream: UInt64, count: Int) -> SoundInputAnswer {
     inputCalls += 1
+    inputStreams.append(stream)
     return inputAnswer
   }
   func schedule(queue: Int, waitingForAudio: Bool) { waiting.append((queue, waitingForAudio)) }
@@ -484,7 +486,7 @@ private func prepareOutput(_ host: SoundPort, _ streams: inout [PcmStream]) {
   #expect(host.line)
 }
 
-@Test func virtioSoundStoppedStateRestoresOnlyAHostResourceFreeDevice() throws {
+@Test func virtioSoundStoppedStateRestoresIdleAndConfiguredStreams() throws {
   func enable(_ device: VirtioSound) throws -> VirtioPCIBridge {
     let base: UInt64 = 0xc000_0000
     let bridge = try #require(VirtioPCIBridge(aperture: .init(base: base, length: 1 << 20)))
@@ -514,8 +516,9 @@ private func prepareOutput(_ host: SoundPort, _ streams: inout [PcmStream]) {
   #expect(restored.function.restoreStoppedState(state))
   #expect(restored.function.stoppedState() == state)
 
-  // Once a stream transition has committed in the host audio service, queue
-  // positions alone are not the machine's complete sound state.
+  // A configured stream is part of the device record. Restore recreates the
+  // host service's stream ownership with the same parameter transition rather
+  // than dropping the configured half of the machine.
   let activeHost = SoundPort()
   let activeDevice = try #require(
     VirtioSound(queueSize: 4, vectors: 6, streams: soundStreams(), host: activeHost))
@@ -530,8 +533,295 @@ private func prepareOutput(_ host: SoundPort, _ streams: inout [PcmStream]) {
   putBytes(activeHost, 2000, setParamsRequest())
   activeHost.put(1090, 1, 2)
   #expect(activeBridge.write(address: 0xc000_0000 + 4096, width: 2, value: 0))
-  #expect(!activeHost.transitions.isEmpty)
-  #expect(activeDevice.function.stoppedState() == nil)
+  #expect(activeHost.transitions.count == 1)
+  let activeState = try #require(activeDevice.function.stoppedState())
+
+  let restoredActiveHost = SoundPort()
+  let restoredActive = try #require(
+    VirtioSound(queueSize: 4, vectors: 6, streams: soundStreams(), host: restoredActiveHost))
+  #expect(restoredActive.function.restoreStoppedState(activeState))
+  #expect(restoredActive.function.stoppedState() == activeState)
+  #expect(restoredActiveHost.transitions.count == 1)
+  let transition = try #require(restoredActiveHost.transitions.first)
+  #expect(transition.0 == 0 && transition.1 == 257 && transition.2 == 1024)
+  #expect(transition.3 == 256 && transition.4 == 2)
+
+  // PREPARE, START and STOP are likewise restored as host-resource ownership,
+  // not as a bare tvmm enum value. The queue positions advance normally while
+  // each control message completes.
+  for (avail, operation) in [(UInt64(2), UInt64(0x0102)), (3, 0x0104), (4, 0x0105)] {
+    activeHost.put(1032, 8, 4)
+    putBytes(activeHost, 2000, soundRequest(operation))
+    activeHost.put(1090, avail, 2)
+    #expect(activeBridge.write(address: 0xc000_0000 + 4096, width: 2, value: 0))
+    #expect(soundStatus(activeHost.bytes, 2100) == 0x8000)
+  }
+  let stoppedStreamState = try #require(activeDevice.function.stoppedState())
+  let restoredStoppedHost = SoundPort()
+  let restoredStopped = try #require(
+    VirtioSound(queueSize: 4, vectors: 6, streams: soundStreams(), host: restoredStoppedHost))
+  #expect(restoredStopped.function.restoreStoppedState(stoppedStreamState))
+  #expect(restoredStopped.function.stoppedState() == stoppedStreamState)
+  #expect(restoredStoppedHost.transitions.map { $0.1 } == [257, 258, 260, 261])
+
+  // A host that cannot recreate the stream refuses the whole record before
+  // the device can run with only tvmm's half of the state.
+  let failingHost = SoundPort()
+  failingHost.transitionResult = false
+  let failingRestore = try #require(
+    VirtioSound(queueSize: 4, vectors: 6, streams: soundStreams(), host: failingHost))
+  #expect(!failingRestore.function.restoreStoppedState(activeState))
+
+  // Stream state is outside input: an unknown lifecycle value is rejected
+  // before queues are pinned or a host transition is attempted. The first
+  // stream-state byte follows the counted fixed queue record and stream count.
+  var malformed = activeState
+  malformed[4 + (3 + 6 * 4) + 1] = 99
+  let malformedHost = SoundPort()
+  let malformedRestore = try #require(
+    VirtioSound(queueSize: 4, vectors: 6, streams: soundStreams(), host: malformedHost))
+  #expect(!malformedRestore.function.restoreStoppedState(malformed))
+  #expect(malformedHost.transitions.isEmpty)
+}
+
+@Test func virtioSoundStoppedStateRestoresRetainedOutputInputExactly() throws {
+  let base: UInt64 = 0xc000_0000
+  let host = SoundPort()
+  let device = try #require(VirtioSound(queueSize: 4, vectors: 6, streams: soundStreams(), host: host))
+  let bridge = try #require(VirtioPCIBridge(aperture: .init(base: base, length: 1 << 20)))
+  try #require(bridge.install(device.function, slot: 0))
+  func put(_ at: UInt64, _ width: Int, _ value: UInt64) -> Bool {
+    bridge.write(address: base + at, width: width, value: value)
+  }
+  try #require(bridge.configWrite(offset: 16, width: 4, value: base))
+  try #require(bridge.configWrite(offset: 4, width: 2, value: 6))
+  try #require(put(20, 1, 1) && put(20, 1, 3))
+  try #require(put(8, 4, 0) && put(12, 4, 0))
+  try #require(put(8, 4, 1) && put(12, 4, 1))
+  try #require(put(20, 1, 11))
+  try #require(put(22, 2, 0) && put(32, 8, 1024) && put(40, 8, 1088) && put(48, 8, 1152))
+  try #require(put(28, 2, 1) && put(20, 1, 15))
+
+  func postControl(_ request: [UInt8], avail: UInt64) {
+    host.put(1024, 2000, 8)
+    host.put(1032, UInt64(request.count), 4)
+    host.put(1036, 1, 2)
+    host.put(1038, 1, 2)
+    host.put(1040, 2100, 8)
+    host.put(1048, 4, 4)
+    host.put(1052, 2, 2)
+    putBytes(host, 2000, request)
+    host.put(1090, avail, 2)
+    #expect(bridge.write(address: base + 4096, width: 2, value: 0))
+    #expect(soundStatus(host.bytes, 2100) == 0x8000)
+  }
+  postControl(setParamsRequest(), avail: 1)
+  postControl(soundRequest(0x0102), avail: 2)
+  postControl(soundRequest(0x0104), avail: 3)
+  #expect(host.transitions.count == 3)
+
+  // Enable TX at an independent ring and make the host answer definite
+  // backpressure. Neither ring index advances; the device retains the decoded
+  // head and the exact input bytes.
+  try #require(put(22, 2, 2))
+  try #require(put(32, 8, 4096) && put(40, 8, 4160) && put(48, 8, 4224))
+  try #require(put(28, 2, 1))
+  let frames = Array(repeating: UInt8(0x2a), count: 512)
+  let output = le32(0) + frames
+  host.put(4096, 5000, 8)
+  host.put(4104, UInt64(output.count), 4)
+  host.put(4108, 1, 2)
+  host.put(4110, 1, 2)
+  host.put(4112, 5500, 8)
+  host.put(4120, 8, 4)
+  host.put(4124, 2, 2)
+  putBytes(host, 5000, output)
+  host.put(4162, 1, 2)
+  host.outputAnswer = .wait
+  #expect(bridge.write(address: base + 4096 + 8, width: 2, value: 2))
+  #expect(host.outputCalls == 1)
+  #expect(host.outputBytes.isEmpty)
+
+  // Even if the still-uncompleted driver-side memory is rewritten before the
+  // machine stops, the retained input bytes are the state of the transfer.
+  for index in 0..<output.count { host.bytes[5000 + index] = 0xff }
+  let state = try #require(device.function.stoppedState())
+
+  let restoredHost = SoundPort()
+  restoredHost.bytes = host.bytes
+  let restored = try #require(
+    VirtioSound(queueSize: 4, vectors: 6, streams: soundStreams(), host: restoredHost))
+  #expect(restored.function.restoreStoppedState(state))
+  #expect(restored.function.stoppedState() == state)
+  #expect(restoredHost.transitions.map { $0.1 } == [257, 258, 260])
+
+  restoredHost.outputAnswer = .completed
+  _ = restored.resume(queue: 2)
+  #expect(restoredHost.outputBytes == [frames])
+  #expect(vword(restoredHost.bytes, 5500, 4) == 0x8000)
+}
+
+@Test func virtioSoundStoppedStateRestoresRetainedInputAndEventQueuesExactly() throws {
+  let base: UInt64 = 0xc000_0000
+  let host = SoundPort()
+  let device = try #require(VirtioSound(queueSize: 4, vectors: 6, streams: soundStreams(), host: host))
+  let bridge = try #require(VirtioPCIBridge(aperture: .init(base: base, length: 1 << 20)))
+  try #require(bridge.install(device.function, slot: 0))
+  func put(_ at: UInt64, _ width: Int, _ value: UInt64) -> Bool {
+    bridge.write(address: base + at, width: width, value: value)
+  }
+  func configure(_ queue: UInt64, descriptor: UInt64, driver: UInt64, used: UInt64) throws {
+    try #require(put(22, 2, queue))
+    try #require(put(32, 8, descriptor) && put(40, 8, driver) && put(48, 8, used))
+    try #require(put(28, 2, 1))
+  }
+  try #require(bridge.configWrite(offset: 16, width: 4, value: base))
+  try #require(bridge.configWrite(offset: 4, width: 2, value: 6))
+  try #require(put(20, 1, 1) && put(20, 1, 3))
+  try #require(put(8, 4, 0) && put(12, 4, 0))
+  try #require(put(8, 4, 1) && put(12, 4, 1))
+  try #require(put(20, 1, 11))
+  try configure(0, descriptor: 1024, driver: 1088, used: 1152)
+  try configure(1, descriptor: 2048, driver: 2112, used: 2176)
+  try configure(3, descriptor: 6144, driver: 6208, used: 6272)
+  try #require(put(20, 1, 15))
+
+  func postControl(_ request: [UInt8], avail: UInt64) {
+    host.put(1024, 2000, 8)
+    host.put(1032, UInt64(request.count), 4)
+    host.put(1036, 1, 2)
+    host.put(1038, 1, 2)
+    host.put(1040, 2100, 8)
+    host.put(1048, 4, 4)
+    host.put(1052, 2, 2)
+    putBytes(host, 2000, request)
+    host.put(1090, avail, 2)
+    #expect(bridge.write(address: base + 4096, width: 2, value: 0))
+    #expect(soundStatus(host.bytes, 2100) == 0x8000)
+  }
+  postControl(setParamsRequest(stream: 1), avail: 1)
+  postControl(soundRequest(0x0102, stream: 1), avail: 2)
+
+  // A permanent no-event wait and an input wait are both retained, but only
+  // the input queue has guest byte input to snapshot.
+  host.put(2048, 2300, 8)
+  host.put(2056, 16, 4)
+  host.put(2060, 2, 2)
+  host.put(2062, 0, 2)
+  host.put(2114, 1, 2)
+  #expect(bridge.write(address: base + 4096 + 4, width: 2, value: 1))
+
+  host.put(6144, 6500, 8)
+  host.put(6152, 4, 4)
+  host.put(6156, 1, 2)
+  host.put(6158, 1, 2)
+  host.put(6160, 7000, 8)
+  host.put(6168, 520, 4)
+  host.put(6172, 2, 2)
+  host.put(6174, 0, 2)
+  putBytes(host, 6500, le32(1))
+  host.put(6210, 1, 2)
+  #expect(bridge.write(address: base + 4096 + 12, width: 2, value: 3))
+  #expect(host.inputStreams == [1])
+
+  // The retained input is the bytes read when the chain first became the
+  // device's retry, not whatever the still-uncompleted driver memory holds
+  // when the machine stops.
+  putBytes(host, 6500, le32(0))
+  let state = try #require(device.function.stoppedState())
+
+  let restoredHost = SoundPort()
+  restoredHost.bytes = host.bytes
+  let restored = try #require(
+    VirtioSound(queueSize: 4, vectors: 6, streams: soundStreams(), host: restoredHost))
+  #expect(restored.function.restoreStoppedState(state))
+  #expect(restored.function.stoppedState() == state)
+  #expect(restoredHost.transitions.map { $0.1 } == [257, 258])
+
+  let frames = Array(repeating: UInt8(0x31), count: 512)
+  restoredHost.inputAnswer = .frames(frames, final: false)
+  _ = restored.resume(queue: 3)
+  #expect(restoredHost.inputStreams == [1])
+  #expect(Array(restoredHost.bytes[7000..<7512]) == frames)
+  #expect(vword(restoredHost.bytes, 7512, 4) == 0x8000)
+}
+
+@Test func virtioSoundQueueResetCancelsRetainedOutputWithoutStreamReset() throws {
+  let base: UInt64 = 0xc000_0000
+  let host = SoundPort()
+  let device = try #require(VirtioSound(queueSize: 4, vectors: 6, streams: soundStreams(), host: host))
+  let bridge = try #require(VirtioPCIBridge(aperture: .init(base: base, length: 1 << 20)))
+  try #require(bridge.install(device.function, slot: 0))
+  func put(_ at: UInt64, _ width: Int, _ value: UInt64) -> Bool {
+    bridge.write(address: base + at, width: width, value: value)
+  }
+  try #require(bridge.configWrite(offset: 16, width: 4, value: base))
+  try #require(bridge.configWrite(offset: 4, width: 2, value: 6))
+  try #require(put(20, 1, 1) && put(20, 1, 3))
+  try #require(put(8, 4, 0) && put(12, 4, 0))
+  try #require(put(8, 4, 1) && put(12, 4, 0x101))  // VERSION_1 and RING_RESET
+  try #require(put(20, 1, 11))
+  try #require(put(22, 2, 0) && put(32, 8, 1024) && put(40, 8, 1088) && put(48, 8, 1152))
+  try #require(put(28, 2, 1))
+  try #require(put(22, 2, 2) && put(32, 8, 4096) && put(40, 8, 4160) && put(48, 8, 4224))
+  try #require(put(28, 2, 1) && put(20, 1, 15))
+
+  func postControl(_ request: [UInt8], avail: UInt64) {
+    host.put(1024, 2000, 8)
+    host.put(1032, UInt64(request.count), 4)
+    host.put(1036, 1, 2)
+    host.put(1038, 1, 2)
+    host.put(1040, 2100, 8)
+    host.put(1048, 4, 4)
+    host.put(1052, 2, 2)
+    putBytes(host, 2000, request)
+    host.put(1090, avail, 2)
+    #expect(bridge.write(address: base + 4096, width: 2, value: 0))
+    #expect(soundStatus(host.bytes, 2100) == 0x8000)
+  }
+  postControl(setParamsRequest(), avail: 1)
+  postControl(soundRequest(0x0102), avail: 2)
+  postControl(soundRequest(0x0104), avail: 3)
+
+  let first = Array(repeating: UInt8(0x2a), count: 512)
+  host.put(4096, 5000, 8)
+  host.put(4104, UInt64(first.count + 4), 4)
+  host.put(4108, 1, 2)
+  host.put(4110, 1, 2)
+  host.put(4112, 5500, 8)
+  host.put(4120, 8, 4)
+  host.put(4124, 2, 2)
+  putBytes(host, 5000, le32(0) + first)
+  host.put(4162, 1, 2)
+  host.outputAnswer = .wait
+  #expect(bridge.write(address: base + 4096 + 8, width: 2, value: 2))
+  #expect(host.outputCalls == 1 && host.outputBytes.isEmpty)
+
+  // Reset only TX. The unaccepted first message is cancelled, while stream
+  // lifecycle state committed through the control queue survives.
+  try #require(put(22, 2, 2))
+  #expect(put(58, 2, 1))
+  #expect(bridge.read(address: base + 28, width: 2) == 0)
+  host.outputAnswer = .completed
+  #expect(!device.resume(queue: 2))
+  #expect(host.outputCalls == 1 && host.outputBytes.isEmpty)
+
+  try #require(put(32, 8, 8192) && put(40, 8, 8256) && put(48, 8, 8320))
+  try #require(put(28, 2, 1))
+  let second = Array(repeating: UInt8(0x2b), count: 512)
+  host.put(8192, 9000, 8)
+  host.put(8200, UInt64(second.count + 4), 4)
+  host.put(8204, 1, 2)
+  host.put(8206, 1, 2)
+  host.put(8208, 9500, 8)
+  host.put(8216, 8, 4)
+  host.put(8220, 2, 2)
+  putBytes(host, 9000, le32(0) + second)
+  host.put(8258, 1, 2)
+  #expect(bridge.write(address: base + 4096 + 8, width: 2, value: 2))
+  #expect(host.outputCalls == 2)
+  #expect(host.outputBytes == [second])
+  #expect(vword(host.bytes, 9500, 4) == 0x8000)
 }
 
 private func soundTimerNanoseconds() -> UInt64 {

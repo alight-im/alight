@@ -451,6 +451,110 @@ public func writeDebugICMPv4EchoReply(
   put(3, UInt8(checksum & 0xff))
 }
 
+/// An ICMPv4 error validated far enough to demultiplex the TCP segment its
+/// quote blames. RFC 792 and RFC 1122 put the original IPv4 header and the
+/// first sixty-four bits of its payload in the error; for TCP those eight
+/// bytes are exactly the port pair and first sequence number. The parser
+/// validates the complete outer checksum, the type-specific unused field,
+/// the quoted IPv4 header checksum and the quote's minimum extent before any
+/// of those fields become connection evidence. It does not validate or use
+/// payload beyond the first eight quoted transport bytes because the ICMP
+/// grammar does not require more.
+public struct DebugICMPv4TCPError: Sendable, Equatable {
+  public let type: UInt8
+  public let code: UInt8
+  /// RFC 1191's next-hop MTU field for destination-unreachable code 4;
+  /// every other message carries zero here.
+  public let nextHopMTU: UInt16
+  public let source: UInt32
+  public let destination: UInt32
+  public let identification: UInt16
+  public let headerBytes: UInt64
+  public let typeOfService: UInt8
+  public let timeToLive: UInt8
+  /// The quoted datagram's raw flags-plus-fragment-offset field.
+  public let fragmentField: UInt16
+  /// The quoted datagram's whole IPv4 total length, including bytes the
+  /// fixed quote does not carry.
+  public let totalBytes: UInt64
+  public let sourcePort: UInt16
+  public let destinationPort: UInt16
+  public let sequence: UInt32
+}
+
+/// Parse an ICMPv4 error already bounded to its IPv4 payload as evidence
+/// about a TCP datagram. Messages with malformed checksums, reserved or
+/// inconsistent type/code forms, a damaged quoted IPv4 header or fewer than
+/// the required eight quoted transport bytes are not error evidence at all.
+/// The TCP endpoint additionally matches the returned tuple, fixed header
+/// shape, identification, total length and sequence number with state only it
+/// owns.
+public func parseDebugICMPv4TCPError(
+  length: UInt64, byte: (UInt64) -> UInt8
+) -> DebugICMPv4TCPError? {
+  guard length >= 8 + DebugNetworkLayout.ipv4HeaderBytes + 8,
+    debugInternetChecksum(bytes: length, byte: byte) == 0
+  else { return nil }
+  let type = byte(0)
+  let code = byte(1)
+  var nextHopMTU: UInt16 = 0
+  switch type {
+  case 3:  // destination unreachable
+    // RFC 1122 defines codes 0 through 12 and later IANA assignments fill
+    // through 15. Codes outside that assigned space are not canonical input.
+    guard code <= 15 else { return nil }
+    if code == 4 {
+      // RFC 1191 puts the next-hop MTU in the low half of the formerly
+      // unused field; the high half remains zero.
+      guard byte(4) == 0, byte(5) == 0 else { return nil }
+      nextHopMTU = debugNet16(byte, 6)
+    } else {
+      guard byte(4) == 0, byte(5) == 0, byte(6) == 0, byte(7) == 0
+      else { return nil }
+    }
+  case 4:  // source quench, deprecated but still a parseable historical form
+    guard code == 0,
+      byte(4) == 0, byte(5) == 0, byte(6) == 0, byte(7) == 0
+    else { return nil }
+  case 11:  // time exceeded
+    guard code <= 1,
+      byte(4) == 0, byte(5) == 0, byte(6) == 0, byte(7) == 0
+    else { return nil }
+  case 12:  // parameter problem
+    // Byte four is the pointer/meaning byte. It is not interpreted here, but
+    // the remaining three bytes are reserved zero in every assigned form.
+    guard code <= 2,
+      byte(5) == 0, byte(6) == 0, byte(7) == 0
+    else { return nil }
+  default:
+    return nil
+  }
+
+  let quoteBase: UInt64 = 8
+  guard byte(quoteBase) >> 4 == 4 else { return nil }
+  let headerBytes = UInt64(byte(quoteBase) & 0x0f) * 4
+  guard headerBytes >= DebugNetworkLayout.ipv4HeaderBytes, headerBytes <= 60,
+    length >= quoteBase + headerBytes + 8
+  else { return nil }
+  let totalBytes = UInt64(debugNet16(byte, quoteBase + 2))
+  guard totalBytes >= headerBytes + DebugNetworkLayout.tcpHeaderBytes,
+    byte(quoteBase + 9) == 6,
+    debugInternetChecksum(bytes: headerBytes, byte: { byte(quoteBase + $0) }) == 0
+  else { return nil }
+  let tcpQuote = quoteBase + headerBytes
+  return DebugICMPv4TCPError(
+    type: type, code: code, nextHopMTU: nextHopMTU,
+    source: debugNet32(byte, quoteBase + 12),
+    destination: debugNet32(byte, quoteBase + 16),
+    identification: debugNet16(byte, quoteBase + 4),
+    headerBytes: headerBytes, typeOfService: byte(quoteBase + 1),
+    timeToLive: byte(quoteBase + 8), fragmentField: debugNet16(byte, quoteBase + 6),
+    totalBytes: totalBytes,
+    sourcePort: debugNet16(byte, tcpQuote),
+    destinationPort: debugNet16(byte, tcpQuote + 2),
+    sequence: debugNet32(byte, tcpQuote + 4))
+}
+
 /// A UDP/IPv4 datagram validated far enough for the endpoint to know whether
 /// it is input to a closed user-datagram port. The stopped-machine debugger
 /// itself has no UDP listener; this evidence exists so the endpoint can emit

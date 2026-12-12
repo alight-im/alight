@@ -59,7 +59,7 @@ public struct VirtioPmem {
     guard
       let function = VirtioPCIFunction(
         device: 27, classCode: 0x058000,
-        features: (1 << 32) | VirtioPCITransportFeature.indirectAndEventIndex,
+        features: (1 << 32) | VirtioPCITransportFeature.standardRingFeatures,
         queues: [queueSize],
         vectors: vectors, configLength: 16, backend: backend)
     else { return nil }
@@ -169,6 +169,19 @@ private final class PmemBackend: VirtioPCIBackend {
   func pin(queue: Int, layout: SplitQueueLayout) -> Bool {
     guard queue == 0, pump == nil, host.pin(layout: layout) else { return false }
     pump = QueuePump(slots: Int(layout.size))
+    return true
+  }
+
+  func resetQueue(queue: Int) -> Bool {
+    guard queue == 0 else { return false }
+    // This device has only the request queue, so its host-wide drain/drop
+    // operation is also the exact queue-reset boundary. In particular a
+    // backing flush generation that had already begun cannot be forgotten
+    // while the host still owns it.
+    guard host.reset() else { return false }
+    pump = nil
+    flushActive = false
+    retainedCommand = nil
     return true
   }
 

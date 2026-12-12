@@ -236,7 +236,7 @@ public struct VirtioInput {
     guard
       let function = VirtioPCIFunction(
         device: 18, classCode: 0x098000,
-        features: (1 << 32) | VirtioPCITransportFeature.indirectAndEventIndex,
+        features: (1 << 32) | VirtioPCITransportFeature.standardRingFeatures,
         queues: [queueSize, queueSize],
         vectors: vectors, configLength: 136, backend: backend)
     else { return nil }
@@ -323,6 +323,20 @@ public struct VirtioInput {
   }
 }
 
+/// The decoded chain and immutable command bytes of one queue head retained
+/// behind pre-transfer host-input backpressure. Status bytes travel in the
+/// record because the uncompleted driver can still overwrite their memory; a
+/// maximal waiting status command can therefore make the logical record too
+/// large for one revision-1 migration state frame, which migration refuses
+/// closed. An eventq record has no bytes: its waiting buffer remains
+/// exactly-once device state because the device has not yet filled or
+/// completed it.
+private struct InputWaitingStoppedState {
+  var head: UInt64
+  var segments: [Segment]
+  var status: [UInt8]?
+}
+
 private final class InputBackend: VirtioPCIBackend {
   let host: any InputHost
   var configuration: VirtioInputConfiguration
@@ -343,6 +357,15 @@ private final class InputBackend: VirtioPCIBackend {
     pumps[queue] = QueuePump(slots: Int(layout.size))
     return true
   }
+  func resetQueue(queue: Int) -> Bool {
+    guard (0...1).contains(queue) else { return false }
+    pumps[queue] = nil
+    // Only the status queue can retain an uncommitted command. Input events
+    // already accepted by the device are port state, not ring state.
+    if queue == 1 { retainedStatus = nil }
+    return true
+  }
+
   func reset() -> Bool {
     guard host.reset() else { return false }
     pumps.removeAll()
@@ -401,28 +424,122 @@ private final class InputBackend: VirtioPCIBackend {
     configuration.write(offset: offset, width: width, value: value)
   }
 
+  /// Total payload bytes when every span has the direction and granularity of
+  /// this queue. Chains that would complete immediately rather than wait are
+  /// not representable as retained stopped state.
+  private func waitingShape(queue: Int, segments: [Segment], layout: SplitQueueLayout)
+    -> UInt64?
+  {
+    guard (0...1).contains(queue), !segments.isEmpty,
+      segments.count <= Int(layout.size)
+    else { return nil }
+    var size: UInt64 = 0
+    for segment in segments {
+      guard segment.writable == (queue == 0),
+        containsSpan(ram, segment.address, segment.length),
+        segment.length <= DeviceIoLimit.bytes - size,
+        segment.length == 0 || segment.length - 1 <= UInt64.max - segment.address
+      else { return nil }
+      size += segment.length
+    }
+    if queue == 0 { return size / 8 != 0 ? size : nil }
+    return size >= 8 && size % 8 == 0 ? size : nil
+  }
+
   // What a guest can observe of the device: where its queues stand, the
-  // configuration selectors, and the input its host holds for it.
+  // configuration selectors, the input its host holds for it, and any queue
+  // heads retained behind pre-transfer host backpressure.
   func stoppedState() -> [UInt8]? {
-    // A retained status command is pre-completion driver input. Until the
-    // stopped-state format carries retained chains and their exact bytes, a
-    // record without it would silently drop or reinterpret the command.
-    guard retainedStatus == nil, stoppedMasterMatches(master, function: function) else { return nil }
+    guard stoppedMasterMatches(master, function: function) else { return nil }
+    let queuePumps = [pumps[0], pumps[1]]
+    var waiting: [Int: InputWaitingStoppedState] = [:]
+    for queue in 0...1 {
+      guard let pump = pumps[queue] else { continue }
+      let head = pump.stoppedWaitingHead
+      let segments = pump.stoppedWaitingSegments
+      guard (head == nil) == (segments == nil) else { return nil }
+      guard let head, let segments else { continue }
+      guard let function, function.common.queues.indices.contains(queue),
+        let size = waitingShape(
+          queue: queue, segments: segments, layout: function.common.queues[queue])
+      else { return nil }
+      if queue == 0 {
+        waiting[queue] = InputWaitingStoppedState(head: head, segments: segments, status: nil)
+      } else {
+        guard let status = retainedStatus, UInt64(status.count) == size else { return nil }
+        waiting[queue] = InputWaitingStoppedState(head: head, segments: segments, status: status)
+      }
+    }
+    if waiting[1] == nil, retainedStatus != nil { return nil }
+
     var out = StateWriter()
-    out.put(counted: encodeQueues([pumps[0], pumps[1]], master: master))
+    out.put(counted: encodeQueues(queuePumps, master: master))
     out.put(UInt64(configuration.selectors.select), 1)
     out.put(UInt64(configuration.selectors.subsel), 1)
     out.put(counted: host.stoppedInput())
+    var mask: UInt64 = 0
+    for queue in waiting.keys { mask |= UInt64(1) << UInt64(queue) }
+    out.put(mask, 1)
+    for queue in 0...1 {
+      guard let record = waiting[queue] else { continue }
+      out.put(record.head, 2)
+      out.put(UInt64(record.segments.count), 2)
+      for segment in record.segments {
+        out.put(segment.address, 8)
+        out.put(segment.length, 8)
+        out.put(segment.writable)
+      }
+      out.put(record.status != nil)
+      if let status = record.status { out.put(counted: status) }
+    }
     return out.bytes
   }
+
   func restoreStoppedState(_ bytes: [UInt8], queues: [SplitQueueLayout]) -> Bool {
     var input = StateReader(bytes)
     let positions = input.counted()
     let select = UInt8(input.take(1))
     let subsel = UInt8(input.take(1))
     let held = input.counted()
-    guard input.finished, pumps.isEmpty,
-      let state = decodeQueues(positions, count: 2, layouts: queues),
+    // The first input stopped-state format ended after the host-input field
+    // and therefore had no retained pre-transfer waits. A mask and records
+    // follow only in the extended format.
+    var waiting: [Int: InputWaitingStoppedState] = [:]
+    var decoded: (master: Bool, queues: [QueueState?])?
+    if !input.failed {
+      let state = decodeQueues(positions, count: 2, layouts: queues)
+      if input.finished {
+        decoded = state.map { ($0.master, $0.queues) }
+      } else if let state {
+        let mask = input.take(1)
+        guard mask & ~UInt64(0x3) == 0 else { return false }
+        for queue in 0...1 where mask & (UInt64(1) << UInt64(queue)) != 0 {
+          let head = input.take(2)
+          let count = Int(input.take(2))
+          guard count != 0, let position = state.queues[queue], !position.broken,
+            queues.indices.contains(queue), head < UInt64(queues[queue].size)
+          else { return false }
+          var segments: [Segment] = []
+          for _ in 0..<count {
+            segments.append(
+              Segment(address: input.take(8), length: input.take(8), writable: input.flag()))
+          }
+          let hasStatus = input.flag()
+          let status = hasStatus ? input.counted() : nil
+          guard input.failed == false,
+            let size = waitingShape(queue: queue, segments: segments, layout: queues[queue])
+          else { return false }
+          if queue == 0 {
+            guard status == nil else { return false }
+          } else {
+            guard let status, UInt64(status.count) == size else { return false }
+          }
+          waiting[queue] = InputWaitingStoppedState(head: head, segments: segments, status: status)
+        }
+        if input.finished { decoded = (state.master, state.queues) }
+      }
+    }
+    guard let state = decoded, pumps.isEmpty, retainedStatus == nil,
       stoppedMasterMatches(state.master, function: function)
     else { return false }
     for (queue, position) in state.queues.enumerated() {
@@ -435,12 +552,25 @@ private final class InputBackend: VirtioPCIBackend {
       pumps[queue]?.nextUsed = position.nextUsed
       pumps[queue]?.broken = position.broken
     }
+    for (queue, retained) in waiting {
+      guard pumps[queue] != nil,
+        pumps[queue]?.restoreStoppedWaiting(head: retained.head, segments: retained.segments) == true
+      else {
+        _ = reset()
+        return false
+      }
+      if let status = retained.status { retainedStatus = status }
+    }
     guard host.restoreInput(held) else {
       _ = reset()
       return false
     }
     configuration.selectors = (select, subsel)
     // Buffers the driver posted before the state was taken are filled now.
-    return setBusMaster(state.master)
+    guard setBusMaster(state.master) else {
+      _ = reset()
+      return false
+    }
+    return true
   }
 }

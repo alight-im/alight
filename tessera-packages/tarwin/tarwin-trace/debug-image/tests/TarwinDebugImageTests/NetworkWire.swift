@@ -182,6 +182,102 @@ func arpPacketRoundTripsAndWrongShapesAreRefused() {
   #expect(parseDebugArpPacket(length: UInt64(padded.count), byte: { padded[Int($0)] }) == parsed)
 }
 
+private func icmpTCPErrorMessage(
+  type: UInt8, code: UInt8, quote: [UInt8],
+  unused: (UInt8, UInt8, UInt8, UInt8) = (0, 0, 0, 0)
+) -> [UInt8] {
+  var icmp = [UInt8](repeating: 0, count: 8 + quote.count)
+  icmp[0] = type
+  icmp[1] = code
+  icmp[4] = unused.0
+  icmp[5] = unused.1
+  icmp[6] = unused.2
+  icmp[7] = unused.3
+  for index in 0..<quote.count { icmp[8 + index] = quote[index] }
+  let checksum = debugInternetChecksum(bytes: UInt64(icmp.count)) { icmp[Int($0)] }
+  icmp[2] = UInt8(checksum >> 8)
+  icmp[3] = UInt8(checksum & 0xff)
+  return icmp
+}
+
+@Test
+func icmpTCPErrorParsingValidatesTheQuoteBeforeExposingDemultiplexing() {
+  let frame = wireFrame(payloadBytes: 32)
+  var quote: [UInt8] = []
+  for index in 0..<28 { quote.append(frame[14 + index]) }
+
+  let fragmentationNeeded = icmpTCPErrorMessage(
+    type: 3, code: 4, quote: quote, unused: (0, 0, 5, 120))
+  guard let parsed = parseDebugICMPv4TCPError(
+    length: UInt64(fragmentationNeeded.count), byte: { fragmentationNeeded[Int($0)] })
+  else {
+    Issue.record("valid TCP ICMP error did not parse")
+    return
+  }
+  #expect(parsed.type == 3)
+  #expect(parsed.code == 4)
+  #expect(parsed.nextHopMTU == 1_400)
+  #expect(parsed.source == ip(10, 0, 2, 15))
+  #expect(parsed.destination == ip(10, 0, 2, 2))
+  #expect(parsed.identification == 0x3456)
+  #expect(parsed.headerBytes == 20)
+  #expect(parsed.typeOfService == 0)
+  #expect(parsed.timeToLive == 64)
+  #expect(parsed.fragmentField == 0x4000)
+  #expect(parsed.totalBytes == 72)
+  #expect(parsed.sourcePort == 49_000)
+  #expect(parsed.destinationPort == 2_159)
+  #expect(parsed.sequence == 0x1020_3040)
+
+  // Source Quench is still a parseable historical error form even though
+  // RFC 9293 requires the TCP endpoint to discard it without action.
+  let quench = icmpTCPErrorMessage(type: 4, code: 0, quote: quote)
+  #expect(
+    parseDebugICMPv4TCPError(length: UInt64(quench.count), byte: { quench[Int($0)] })?.type == 4)
+
+  var damagedOuter = icmpTCPErrorMessage(type: 3, code: 3, quote: quote)
+  damagedOuter[2] ^= 1
+  #expect(
+    parseDebugICMPv4TCPError(length: UInt64(damagedOuter.count), byte: { damagedOuter[Int($0)] }) == nil)
+  let shortQuote = icmpTCPErrorMessage(type: 3, code: 3, quote: Array(quote.prefix(27)))
+  #expect(
+    parseDebugICMPv4TCPError(length: UInt64(shortQuote.count), byte: { shortQuote[Int($0)] }) == nil)
+  let noisyUnused = icmpTCPErrorMessage(type: 3, code: 3, quote: quote, unused: (1, 0, 0, 0))
+  #expect(
+    parseDebugICMPv4TCPError(length: UInt64(noisyUnused.count), byte: { noisyUnused[Int($0)] }) == nil)
+  let noisyMTU = icmpTCPErrorMessage(type: 3, code: 4, quote: quote, unused: (1, 0, 5, 120))
+  #expect(
+    parseDebugICMPv4TCPError(length: UInt64(noisyMTU.count), byte: { noisyMTU[Int($0)] }) == nil)
+  let unassignedCode = icmpTCPErrorMessage(type: 3, code: 16, quote: quote)
+  #expect(
+    parseDebugICMPv4TCPError(length: UInt64(unassignedCode.count), byte: { unassignedCode[Int($0)] }) == nil)
+  let parameterProblem = icmpTCPErrorMessage(type: 12, code: 0, quote: quote)
+  #expect(
+    parseDebugICMPv4TCPError(length: UInt64(parameterProblem.count), byte: { parameterProblem[Int($0)] })?.type == 12)
+
+  // Damage inside the quoted IPv4 header is not made trustworthy again by a
+  // correct outer ICMP checksum: the inner header checksum must prove it.
+  var badHeaderQuote = quote
+  badHeaderQuote[8] ^= 1
+  let badHeader = icmpTCPErrorMessage(type: 3, code: 3, quote: badHeaderQuote)
+  #expect(
+    parseDebugICMPv4TCPError(length: UInt64(badHeader.count), byte: { badHeader[Int($0)] }) == nil)
+
+  // A quote whose Internet protocol is not TCP has no TCP demultiplexing
+  // evidence even if its first eight payload bytes happen to fit the field
+  // positions.
+  var udpQuote = quote
+  udpQuote[9] = 17
+  udpQuote[10] = 0
+  udpQuote[11] = 0
+  let quoteChecksum = debugInternetChecksum(bytes: 20) { udpQuote[Int($0)] }
+  udpQuote[10] = UInt8(quoteChecksum >> 8)
+  udpQuote[11] = UInt8(quoteChecksum & 0xff)
+  let nonTCP = icmpTCPErrorMessage(type: 3, code: 3, quote: udpQuote)
+  #expect(
+    parseDebugICMPv4TCPError(length: UInt64(nonTCP.count), byte: { nonTCP[Int($0)] }) == nil)
+}
+
 @Test
 func wireParsingIsOnePassAtFrameScale() {
   func passCost(_ payloadBytes: Int) -> (nanosecondsPerByte: Double, checksumReads: UInt64) {

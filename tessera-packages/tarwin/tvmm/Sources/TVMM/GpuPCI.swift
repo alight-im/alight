@@ -29,7 +29,7 @@ public struct VirtioGPU {
     guard
       let function = VirtioPCIFunction(
         device: 16, classCode: 0x038000,
-        features: (1 << 32) | VirtioPCITransportFeature.indirectAndEventIndex
+        features: (1 << 32) | VirtioPCITransportFeature.standardRingFeatures
           | (edid ? 1 << 1 : 0),
         queues: [queueSize, queueSize], vectors: vectors, configLength: 16,
         backend: backend)
@@ -201,6 +201,12 @@ private final class GpuBackend: VirtioPCIBackend {
       host.pin(queue: queue, layout: layout)
     else { return false }
     pumps[queue] = QueuePump(slots: Int(layout.size))
+    return true
+  }
+
+  func resetQueue(queue: Int) -> Bool {
+    guard pumps.indices.contains(queue) else { return false }
+    pumps[queue] = nil
     return true
   }
 

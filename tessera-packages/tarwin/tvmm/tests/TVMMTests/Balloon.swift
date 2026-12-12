@@ -430,3 +430,60 @@ private func startBalloon(
   try #require(put(32, 8, 192) && put(40, 8, 256) && put(48, 8, 320))
   #expect(put(28, 2, 1))
 }
+
+@Test func virtioBalloonQueueResetCancelsRetainedInflateAndPermitsReenable() throws {
+  let host = BalloonPort()
+  let device = try #require(VirtioBalloon(queueSize: 4, vectors: 8, host: host))
+  let base: UInt64 = 0xc000_0000
+  let bridge = try #require(VirtioPCIBridge(aperture: .init(base: base, length: 1 << 20)))
+  try #require(bridge.install(device.function, slot: 0))
+  func put(_ at: UInt64, _ width: Int, _ value: UInt64) -> Bool {
+    bridge.write(address: base + at, width: width, value: value)
+  }
+  try #require(bridge.configWrite(offset: 16, width: 4, value: base))
+  try #require(bridge.configWrite(offset: 4, width: 2, value: 6))
+  try #require(put(20, 1, 1) && put(20, 1, 3))
+  // The balloon low feature bits with VERSION_1 and VIRTIO_F_RING_RESET.
+  try #require(put(8, 4, 0) && put(12, 4, 0x25))
+  try #require(put(8, 4, 1) && put(12, 4, 0x101))
+  try #require(put(20, 1, 11))
+  try #require(put(22, 2, 0))
+  try #require(put(32, 8, 0) && put(40, 8, 64) && put(48, 8, 128))
+  try #require(put(28, 2, 1))
+  try #require(put(20, 1, 15))
+  #expect(host.pinQueues == [0])
+
+  // Inflate PFN one. Memory-service backpressure retains the chain with
+  // neither ring advanced nor any page applied.
+  host.put(0, 1024, 8)
+  host.put(8, 4, 4)
+  host.put(12, 2, 0)
+  host.put(1024, 1, 4)
+  host.put(66, 1, 1)
+  host.applyReady = false
+  #expect(put(4096, 2, 0))
+  #expect(host.waiting.count == 1 && host.applications.isEmpty)
+  #expect(host.load16Acquire(130) == 0)
+
+  // Resetting the queue completes synchronously, disables only that queue
+  // and cancels the retained transfer. Memory-service readiness afterwards
+  // cannot apply the old epoch's pages or publish used state.
+  #expect(put(58, 2, 1))
+  #expect(bridge.read(address: base + 28, width: 2) == 0)
+  #expect(bridge.read(address: base + 58, width: 2) == 0)
+  host.applyReady = true
+  #expect(!device.resume(queue: 0))
+  #expect(host.applications.isEmpty)
+  #expect(host.load16Acquire(130) == 0)
+
+  // The driver configures the new epoch as during initial discovery, posts
+  // the inflate again and the first fresh kick applies it exactly once.
+  try #require(put(24, 2, 4))
+  try #require(put(32, 8, 0) && put(40, 8, 64) && put(48, 8, 128))
+  try #require(put(28, 2, 1))
+  #expect(host.pinQueues == [0, 0])
+  #expect(put(4096, 2, 0))
+  #expect(host.applications.count == 1)
+  #expect(host.applications[0].0 == .inflate && host.applications[0].1 == [4096])
+  #expect(host.load16Acquire(130) == 1 && vword(host.bytes, 136, 4) == 0)
+}

@@ -275,7 +275,7 @@ public struct VirtioFS {
     guard
       let function = VirtioPCIFunction(
         device: 26, classCode: 0xff0000,
-        features: (1 << 32) | VirtioPCITransportFeature.indirectAndEventIndex,
+        features: (1 << 32) | VirtioPCITransportFeature.standardRingFeatures,
         queues: sizes,
         vectors: vectors, configLength: 40, backend: backend, sharedMemory: shared)
     else { return nil }
@@ -707,6 +707,15 @@ private final class FileSystemBackend: VirtioPCIBackend {
     guard supported(queue), pumps[queue] == nil, host.pin(queue: queue, layout: layout)
     else { return false }
     pumps[queue] = QueuePump(slots: Int(layout.size))
+    return true
+  }
+
+  func resetQueue(queue: Int) -> Bool {
+    guard supported(queue) else { return false }
+    pumps[queue] = nil
+    // A retained FUSE frame had no folder-service effect. Dropping it with
+    // the queue cannot therefore change session, node, handle or DAX state.
+    retainedInputs[queue] = nil
     return true
   }
 

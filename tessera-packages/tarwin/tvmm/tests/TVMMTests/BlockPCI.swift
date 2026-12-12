@@ -453,6 +453,73 @@ private func writeBytes(_ host: BlockPort, _ at: Int, _ bytes: [UInt8]) {
   #expect(host.load16Acquire(130) == 1 && vword(host.bytes, 136, 4) == 1)
 }
 
+@Test func virtioBlockQueueResetCancelsARetainedWriteAndPermitsReenable() throws {
+  let host = BlockPort()
+  let device = try #require(
+    VirtioBlock(queueSize: 4, queues: 1, vectors: 8, backing: blockBacking(), host: host))
+  let base: UInt64 = 0xc000_0000
+  let bridge = try #require(VirtioPCIBridge(aperture: .init(base: base, length: 1 << 20)))
+  try #require(bridge.install(device.function, slot: 0))
+  func put(_ at: UInt64, _ width: Int, _ value: UInt64) -> Bool {
+    bridge.write(address: base + at, width: width, value: value)
+  }
+  try #require(bridge.configWrite(offset: 16, width: 4, value: base))
+  try #require(bridge.configWrite(offset: 4, width: 2, value: 6))
+  try #require(put(20, 1, 1) && put(20, 1, 3))
+  // The block low feature bits with VERSION_1 and VIRTIO_F_RING_RESET.
+  try #require(put(8, 4, 0) && put(12, 4, 0x6246))
+  try #require(put(8, 4, 1) && put(12, 4, 0x101))
+  try #require(put(20, 1, 11))
+  try #require(put(22, 2, 0))
+  try #require(put(32, 8, 0) && put(40, 8, 64) && put(48, 8, 128))
+  try #require(put(28, 2, 1))
+  try #require(put(20, 1, 15))
+  #expect(host.pinQueues == [0])
+
+  // A posted write waits on definite image backpressure; neither ring moves.
+  var command = requestHeader(1, 1)
+  command.append(contentsOf: Array(repeating: 99, count: 512))
+  writeBytes(host, 1024, command)
+  host.put(0, 1024, 8)
+  host.put(8, 16, 4)
+  host.put(12, 1, 2)
+  host.put(14, 1, 2)
+  host.put(16, 1040, 8)
+  host.put(24, 512, 4)
+  host.put(28, 1, 2)
+  host.put(30, 2, 2)
+  host.put(32, 2048, 8)
+  host.put(40, 1, 4)
+  host.put(44, 2, 2)
+  host.put(66, 1, 1)
+  host.writeAnswer = .wait
+  #expect(put(4096, 2, 0))
+  #expect(host.waiting.count == 1 && host.waiting[0].0 == 0 && host.waiting[0].1)
+  #expect(host.load16Acquire(130) == 0 && host.writeOffsets.isEmpty)
+
+  // Resetting the queue completes synchronously and cancels the retained
+  // command: readiness afterwards cannot complete the old epoch's write,
+  // publish used state or consume the backing image.
+  #expect(put(58, 2, 1))
+  #expect(bridge.read(address: base + 28, width: 2) == 0)
+  #expect(bridge.read(address: base + 58, width: 2) == 0)
+  host.writeAnswer = .completed
+  #expect(!device.resume(queue: 0))
+  #expect(host.writeOffsets.isEmpty)
+  #expect(host.load16Acquire(130) == 0)
+
+  // The driver configures the new epoch as during initial discovery, posts
+  // the write again and is served exactly once from the first kick.
+  try #require(put(24, 2, 4))
+  try #require(put(32, 8, 0) && put(40, 8, 64) && put(48, 8, 128))
+  try #require(put(28, 2, 1))
+  #expect(host.pinQueues == [0, 0])
+  #expect(put(4096, 2, 0))
+  #expect(host.writeOffsets == [512] && host.bytes[4096] == 99 && host.bytes[4607] == 99)
+  #expect(host.bytes[2048] == 0)
+  #expect(host.load16Acquire(130) == 1 && vword(host.bytes, 136, 4) == 1)
+}
+
 private func blockTimerNanoseconds() -> UInt64 {
   var time = timespec()
   clock_gettime(CLOCK_THREAD_CPUTIME_ID, &time)

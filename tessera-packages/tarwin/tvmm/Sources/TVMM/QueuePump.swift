@@ -16,6 +16,26 @@ public struct QueuePump {
   private var waitingHead: UInt64?
   private var waitingSegments: [Segment]?
 
+  /// The retained chain a device must include in its stopped state when its
+  /// transfer ownership is pre-transfer. Nil once the chain completed or was
+  /// cancelled by reset. These are module-internal facts: a caller may restore
+  /// them only into the same validated queue construction.
+  var stoppedWaitingHead: UInt64? { waitingHead }
+  var stoppedWaitingSegments: [Segment]? { waitingSegments }
+
+  /// Install the retained chain of a stopped-state record. The device model
+  /// validates the shape for its own transfer profile before calling this;
+  /// the pump checks only that the head can belong to this queue and that no
+  /// other retention exists.
+  mutating func restoreStoppedWaiting(head: UInt64, segments: [Segment]) -> Bool {
+    guard waitingHead == nil, waitingSegments == nil, !segments.isEmpty,
+      slots > 0, head < UInt64(slots)
+    else { return false }
+    waitingHead = head
+    waitingSegments = segments
+    return true
+  }
+
   public init(slots: Int) {
     self.slots = slots
   }

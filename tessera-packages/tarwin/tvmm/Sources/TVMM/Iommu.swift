@@ -534,7 +534,7 @@ public struct VirtioIOMMU {
     guard
       let function = VirtioPCIFunction(
         device: 23, classCode: 0xff0000,
-        features: (1 << 32) | VirtioPCITransportFeature.indirectAndEventIndex
+        features: (1 << 32) | VirtioPCITransportFeature.standardRingFeatures
           | 1 | 2 | 4 | 16 | 32 | 64,
         queues: [queueSize, queueSize], vectors: vectors,
         configLength: 40, backend: backend)
@@ -688,6 +688,15 @@ private final class IommuBackend: VirtioPCIBackend {
     }
     guard queue == 1, eventPump == nil, host.pin(queue: queue, layout: layout) else { return false }
     eventPump = QueuePump(slots: Int(layout.size))
+    return true
+  }
+
+  func resetQueue(queue: Int) -> Bool {
+    guard queue == 0 || queue == 1 else { return false }
+    if queue == 0 { requestPump = nil } else { eventPump = nil }
+    // Translation domains and accepted fault reports are device state rather
+    // than ring state; completed control effects and undelivered faults
+    // survive resetting one queue exactly as virtio requires.
     return true
   }
 

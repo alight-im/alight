@@ -3,6 +3,10 @@
 public protocol VirtioPCIBackend: AnyObject {
   var ram: GuestAperture { get }
   func pin(queue: Int, layout: SplitQueueLayout) -> Bool
+  /// Reset one queue's device-side available/used ownership without touching
+  /// the rest of the device. The transport calls this only after
+  /// VIRTIO_F_RING_RESET negotiation. False leaves the whole queue unchanged.
+  func resetQueue(queue: Int) -> Bool
   func reset() -> Bool
   func setBusMaster(_ enabled: Bool) -> Bool
   func kick(queue: Int, layout: SplitQueueLayout) -> Bool
@@ -47,6 +51,7 @@ extension VirtioPCIBackend {
     false
   }
   public func validateFeatures(_ requested: UInt64) -> Bool { true }
+  public func resetQueue(queue: Int) -> Bool { false }
   public func transportStateDidChange() {}
   public func stoppedState() -> [UInt8]? { nil }
   public func restoreStoppedState(_ bytes: [UInt8], queues: [SplitQueueLayout]) -> Bool { false }
@@ -171,7 +176,7 @@ public final class VirtioPCIFunction {
     put(0x2c, 4, id << 16 | 0x1af4)
     config[0x34] = 0x40
     config[0x3d] = 1
-    capability(0x40, next: 0x50, kind: 1, offset: 0, length: 56)
+    capability(0x40, next: 0x50, kind: 1, offset: 0, length: 64)
     capability(0x50, next: 0x64, kind: 2, offset: 4096, length: notifyLength)
     put(0x60, 4, 4)
     capability(0x64, next: configLength > 0 ? 0x74 : 0x84, kind: 3, offset: 64, length: 1)
@@ -398,7 +403,7 @@ public final class VirtioPCIFunction {
     if let (region, offset) = sharedRegion(at, width) {
       return backend.readSharedMemory(region: region.id, offset: offset, width: width)
     }
-    if at < 56 { return common.read(offset: at, width: width) }
+    if at < 64 { return common.read(offset: at, width: width) }
     if at == 64 && width == 1 {
       let old = isr
       isr = 0
@@ -426,11 +431,12 @@ public final class VirtioPCIFunction {
     if let (region, offset) = sharedRegion(at, width) {
       return backend.writeSharedMemory(region: region.id, offset: offset, width: width, value: value)
     }
-    if at < 56 {
+    if at < 64 {
       let ok = common.write(
         offset: at, width: width, value: value, ram: backend.ram,
         pin: { [backend] in backend.pin(queue: $0, layout: $1) }, reset: backend.reset,
-        validateFeatures: backend.validateFeatures)
+        validateFeatures: backend.validateFeatures,
+        resetQueue: { [backend] in backend.resetQueue(queue: $0) })
       if ok && at == 20 && value == 0 {
         isr = 0
         updateLine()
@@ -442,9 +448,17 @@ public final class VirtioPCIFunction {
       return backend.writeConfig(offset: at - 256, width: width, value: value)
     }
     if at >= 4096 && at < 4096 + notifyLength {
-      guard master, width == 2, at % 4 == 0 else { return false }
+      // Without VIRTIO_F_NOTIFICATION_DATA the doorbell is exactly the 16-bit
+      // queue identity. With it the doorbell is a 32-bit value whose low half
+      // is that identity (tvmm's notification-config data is the queue index)
+      // and whose upper half carries the driver's next avail index and wrap
+      // bit. Those upper bits are an optimization hint; the authoritative
+      // ring is still in guest memory, so only the identity is consumed here.
+      let wide = common.transport.accepted & VirtioPCITransportFeature.notificationData != 0
+      guard master, width == (wide ? 4 : 2), at % 4 == 0 else { return false }
       return common.notify(
-        slot: UInt16((at - 4096) / 4), queue: UInt16(value), service: backend.kick)
+        slot: UInt16((at - 4096) / 4), queue: UInt16(truncatingIfNeeded: value),
+        service: backend.kick)
     }
     if at >= table && at + width <= pending && (width == 4 || width == 8) {
       guard
