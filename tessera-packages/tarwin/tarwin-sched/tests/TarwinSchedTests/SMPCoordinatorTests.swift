@@ -600,6 +600,43 @@ final class SMPCoordinatorTests: XCTestCase {
             })
           XCTAssertEqual(absent, 0)
           XCTAssertEqual(ownerLookups, memberCount)
+
+          let policy = FrequencyBoostPolicy(
+            background: 0, utility: 0, normal: 0, initiated: 0, interactive: 0,
+            deadline: 0)!
+          let points = [
+            FrequencyPoint(hz: 100, capacity: 500_000_000, energy: 1),
+            FrequencyPoint(hz: 200, capacity: 900_000_000, energy: 2),
+          ]
+          points.withUnsafeBufferPointer { points in
+            var ownedGovernor = ClusterFrequencyGovernor()
+            ownerLookups = 0
+            XCTAssertEqual(
+              coordinator.updateClusterFrequencyGovernor(
+                cluster: 1, now: 150, busyNS: 0, elapsedNS: 1_000,
+                workInterval: interval,
+                resident: { thread in
+                  ownerLookups += 1
+                  return ownerResidency[thread]
+                },
+                points: points, thermalCeilingHz: 200,
+                boostPolicy: policy, governor: &ownedGovernor), 1)
+            XCTAssertEqual(ownerLookups, memberCount)
+
+            var scannedGovernor = ClusterFrequencyGovernor()
+            XCTAssertEqual(
+              coordinator.updateClusterFrequencyGovernor(
+                cluster: 1, now: 150, busyNS: 0, elapsedNS: 1_000,
+                workInterval: interval, points: points, thermalCeilingHz: 200,
+                boostPolicy: policy, governor: &scannedGovernor), 1)
+            XCTAssertEqual(
+              coordinator.updateClusterFrequencyGovernor(
+                cluster: 7, now: 150, busyNS: 0, elapsedNS: 1_000,
+                workInterval: interval,
+                resident: { thread in ownerResidency[thread] },
+                points: points, thermalCeilingHz: 200,
+                boostPolicy: policy, governor: &ownedGovernor), nil)
+          }
         }
       }
     }

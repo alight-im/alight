@@ -1453,9 +1453,13 @@ final class PageTableEntryValidationTests: XCTestCase {
     // DBM with the direct read-only bit is the writable-clean dirty-tracking
     // encoding. It is already backing-store write authority even though the
     // first write has not yet happened.
+    let tracked = ProtectedPageTableFormat.aarch64(
+      lpa2: false, permissionIndirection: false, dirtyTracking: true)
     let writableClean = arm(address: page, userAccess: true, readOnly: true) | (UInt64(1) << 51)
-    XCTAssertTrue(allowed(writableClean, .aarch64, space: .user, role: .anonymous))
-    XCTAssertFalse(allowed(writableClean, .aarch64, space: .user, role: .signedImageCode))
+    XCTAssertTrue(
+      allowed(writableClean, .aarch64, space: .user, role: .anonymous, format: tracked))
+    XCTAssertFalse(
+      allowed(writableClean, .aarch64, space: .user, role: .signedImageCode, format: tracked))
 
     // Under the guarded layout bit 7 is outside the permission index but
     // remains exact software ownership rather than noise.
@@ -1513,44 +1517,84 @@ final class PageTableEntryValidationTests: XCTestCase {
   func testAarch64DirectDirtyTrackingIsExactUserDataOwnership() {
     let page: UInt64 = 0x4000_0000
     let dbm = UInt64(1) << 51
+    let tracked = ProtectedPageTableFormat.aarch64(
+      lpa2: false, permissionIndirection: false, dirtyTracking: true)
     let writableClean = arm(address: page, userAccess: true, readOnly: true) | dbm
     let writableDirty = arm(address: page, userAccess: true) | dbm
+
+    // DBM is composition-owned exact dirty evidence, not an optional stronger
+    // bit. Without machine evidence the encoding is absent even over otherwise
+    // valid anonymous backing.
+    XCTAssertFalse(allowed(writableClean, .aarch64, space: .user, role: .anonymous))
 
     // Both the initial clean form and the post-write form are valid only for
     // anonymous user backing. Guest RAM and immutable or kernel-owned frames
     // are not memory-object writeback/copy-out ownership.
-    XCTAssertTrue(allowed(writableClean, .aarch64, space: .user, role: .anonymous))
-    XCTAssertTrue(allowed(writableDirty, .aarch64, space: .user, role: .anonymous))
-    XCTAssertFalse(allowed(writableClean, .aarch64, space: .user, role: .guestRam))
-    XCTAssertFalse(allowed(writableClean, .aarch64, space: .user, role: .signedImageCode))
-    XCTAssertFalse(allowed(writableClean, .aarch64, space: .user, role: .sealedCompileCode))
-    XCTAssertFalse(allowed(writableClean, .aarch64, space: .kernel, role: .kernelData))
+    XCTAssertTrue(
+      allowed(writableClean, .aarch64, space: .user, role: .anonymous, format: tracked))
+    XCTAssertTrue(
+      allowed(writableDirty, .aarch64, space: .user, role: .anonymous, format: tracked))
+    XCTAssertFalse(
+      allowed(writableClean, .aarch64, space: .user, role: .guestRam, format: tracked))
+    XCTAssertFalse(
+      allowed(writableClean, .aarch64, space: .user, role: .signedImageCode, format: tracked))
+    XCTAssertFalse(
+      allowed(writableClean, .aarch64, space: .user, role: .sealedCompileCode, format: tracked))
+    XCTAssertFalse(
+      allowed(writableClean, .aarch64, space: .kernel, role: .kernelData, format: tracked))
+
+    // In the tracked composition every writable anonymous memory-object leaf
+    // outside the device cache policy carries DBM. The untracked form remains
+    // valid without that composition evidence, for guest RAM outside object
+    // writeback ownership, and for device-policy memory whose constructor is
+    // deliberately untracked.
+    let untracked = arm(address: page, userAccess: true)
+    XCTAssertTrue(allowed(untracked, .aarch64, space: .user, role: .anonymous))
+    XCTAssertFalse(
+      allowed(untracked, .aarch64, space: .user, role: .anonymous, format: tracked))
+    XCTAssertTrue(
+      allowed(untracked, .aarch64, space: .user, role: .guestRam, format: tracked))
+    let uncachedUntracked = (untracked & ~(UInt64(7) << 2)) | (UInt64(3) << 2)
+    XCTAssertFalse(
+      allowed(uncachedUntracked, .aarch64, space: .user, role: .anonymous, format: tracked))
+    let deviceUntracked = (untracked & ~(UInt64(7) << 2)) | (UInt64(1) << 2)
+    XCTAssertTrue(
+      allowed(deviceUntracked, .aarch64, space: .user, role: .deviceMemory, format: tracked))
+    XCTAssertTrue(
+      allowed(deviceUntracked, .aarch64, space: .user, role: .anonymous, format: tracked))
 
     // Tagged ordinary memory has explicit dirty-tracked constructors once the
     // tagged memory type itself is evidenced; a large user block carries the
     // same lifecycle for its whole translation extent.
     let taggedFormat = ProtectedPageTableFormat.aarch64(
-      lpa2: false, permissionIndirection: false, taggedMemory: true)
+      lpa2: false, permissionIndirection: false, taggedMemory: true, dirtyTracking: true)
     let taggedDirty = (writableDirty & ~(UInt64(7) << 2)) | (UInt64(4) << 2)
-    XCTAssertFalse(allowed(taggedDirty, .aarch64, space: .user, role: .anonymous))
+    XCTAssertFalse(
+      allowed(taggedDirty, .aarch64, space: .user, role: .anonymous, format: tracked))
     XCTAssertTrue(
       allowed(taggedDirty, .aarch64, space: .user, role: .anonymous, format: taggedFormat))
+    let blockUntracked = arm(address: 0x200_0000, block: true, userAccess: true)
+    XCTAssertFalse(
+      allowed(blockUntracked, .aarch64, depth: 1, space: .user, role: .anonymous, format: tracked))
     let blockDirty = arm(address: 0x200_0000, block: true, userAccess: true) | dbm
-    XCTAssertTrue(allowed(blockDirty, .aarch64, depth: 1, space: .user, role: .anonymous))
-    XCTAssertFalse(allowed(blockDirty, .aarch64, depth: 1, space: .user, role: .guestRam))
+    XCTAssertTrue(
+      allowed(blockDirty, .aarch64, depth: 1, space: .user, role: .anonymous, format: tracked))
+    XCTAssertFalse(
+      allowed(blockDirty, .aarch64, depth: 1, space: .user, role: .guestRam, format: tracked))
     // The 128-entry contiguous hint is orthogonal TLB state on the same
     // dirty-tracked small-page lifecycle.
     XCTAssertTrue(
       allowed(
         writableDirty | (UInt64(1) << 52), .aarch64,
-        space: .user, role: .anonymous))
+        space: .user, role: .anonymous, format: tracked))
 
     // Device memory has no ordinary dirty-data lifecycle even when its leaf is
     // otherwise writable. Under the guarded permission-indirection layout bit
     // 51 is instead part of the architectural permission index, so the dirty
     // ownership conclusion does not apply there.
     let deviceDirty = (writableDirty & ~(UInt64(7) << 2)) | (UInt64(1) << 2)
-    XCTAssertFalse(allowed(deviceDirty, .aarch64, space: .user, role: .deviceMemory))
+    XCTAssertFalse(
+      allowed(deviceDirty, .aarch64, space: .user, role: .deviceMemory, format: tracked))
     let guarded = ProtectedPageTableFormat.aarch64(lpa2: false, permissionIndirection: true)
     let guardedIndex = arm(address: page, userAccess: true, readOnly: true) | dbm
     XCTAssertTrue(
@@ -1562,14 +1606,21 @@ final class PageTableEntryValidationTests: XCTestCase {
     let marker = UInt64(1) << 11
     let accessed = UInt64(1) << 5
     let dirty = UInt64(1) << 6
+    let tracked = ProtectedPageTableFormat.x64(
+      la57: false, page1GiB: false, dirtyTracking: true)
     let writableClean = x64(address: page, writable: true, user: true) | accessed | marker
     let writableDirty = writableClean | dirty
+
+    // Bit 11 is composition-owned exact dirty evidence, not an optional stronger
+    // annotation. Without machine evidence the encoding is absent even over
+    // otherwise valid anonymous backing.
+    XCTAssertFalse(allowed(writableClean, .x64, space: .user, role: .anonymous))
 
     // Bit 11 distinguishes exact machine dirty evidence from the conservative
     // already-dirty form of untracked writable memory. Both writable epochs and
     // a sealed tracked leaf retain anonymous user-data ownership.
-    XCTAssertTrue(allowed(writableClean, .x64, space: .user, role: .anonymous))
-    XCTAssertTrue(allowed(writableDirty, .x64, space: .user, role: .anonymous))
+    XCTAssertTrue(allowed(writableClean, .x64, space: .user, role: .anonymous, format: tracked))
+    XCTAssertTrue(allowed(writableDirty, .x64, space: .user, role: .anonymous, format: tracked))
 
     // Without the marker there is no exact clean-evidence owner. Publication
     // of untracked writable anonymous memory is the conservative dirty form;
@@ -1579,12 +1630,16 @@ final class PageTableEntryValidationTests: XCTestCase {
     let untrackedClean = x64(address: page, writable: true, user: true) | accessed
     XCTAssertTrue(allowed(untrackedDirty, .x64, space: .user, role: .anonymous))
     XCTAssertFalse(allowed(untrackedClean, .x64, space: .user, role: .anonymous))
+    XCTAssertFalse(
+      allowed(untrackedDirty, .x64, space: .user, role: .anonymous, format: tracked))
     XCTAssertTrue(
       allowed(x64(address: page, user: true), .x64, space: .user, role: .anonymous))
     let largeUntrackedDirty = x64(address: 0x4020_0000, writable: true, user: true, large: true)
       | accessed | dirty
     XCTAssertTrue(
       allowed(largeUntrackedDirty, .x64, depth: 1, space: .user, role: .anonymous))
+    XCTAssertFalse(
+      allowed(largeUntrackedDirty, .x64, depth: 1, space: .user, role: .anonymous, format: tracked))
     XCTAssertFalse(
       allowed(
         largeUntrackedDirty & ~dirty, .x64, depth: 1,
@@ -1599,8 +1654,27 @@ final class PageTableEntryValidationTests: XCTestCase {
     // device memory type is still required for device backing.
     XCTAssertTrue(allowed(untrackedDirty, .x64, space: .user, role: .guestRam))
     XCTAssertFalse(allowed(untrackedClean, .x64, space: .user, role: .guestRam))
-    let deviceUntrackedDirty = (untrackedDirty & ~UInt64(0x98)) | (UInt64(1) << 4) | (UInt64(1) << 3)
+    XCTAssertTrue(
+      allowed(untrackedDirty, .x64, space: .user, role: .guestRam, format: tracked))
+    // x64 uncached RAM and device-policy memory share the UC encoding, so a
+    // word-local gate cannot tell an untracked uncached object from the
+    // device-policy form the constructors deliberately leave untracked. The
+    // unambiguous write-combining encoding remains positively exact.
+    let uncachedOrDeviceUntrackedDirty = (untrackedDirty & ~UInt64(0x98))
+      | (UInt64(1) << 4) | (UInt64(1) << 3)
+    XCTAssertTrue(
+      allowed(
+        uncachedOrDeviceUntrackedDirty, .x64, space: .user,
+        role: .anonymous, format: tracked))
+    let writeCombiningUntrackedDirty = untrackedDirty | UInt64(0x90)
+    XCTAssertFalse(
+      allowed(
+        writeCombiningUntrackedDirty, .x64, space: .user,
+        role: .anonymous, format: tracked))
+    let deviceUntrackedDirty = uncachedOrDeviceUntrackedDirty
     XCTAssertTrue(allowed(deviceUntrackedDirty, .x64, space: .user, role: .deviceMemory))
+    XCTAssertTrue(
+      allowed(deviceUntrackedDirty, .x64, space: .user, role: .deviceMemory, format: tracked))
     XCTAssertFalse(
       allowed(deviceUntrackedDirty & ~dirty, .x64, space: .user, role: .deviceMemory))
     XCTAssertFalse(
@@ -1615,36 +1689,54 @@ final class PageTableEntryValidationTests: XCTestCase {
         x64(address: page, writable: true) | dirty, .x64, space: .kernel, role: .kernelData))
 
     let sealedTracked = x64(address: page, user: true) | marker
-    XCTAssertTrue(allowed(sealedTracked, .x64, space: .user, role: .anonymous))
-    XCTAssertFalse(allowed(sealedTracked, .x64, space: .user, role: .guestRam))
-    XCTAssertFalse(allowed(sealedTracked, .x64, space: .user, role: .signedImageCode))
-    XCTAssertFalse(allowed(sealedTracked, .x64, space: .user, role: .sealedCompileCode))
+    XCTAssertTrue(allowed(sealedTracked, .x64, space: .user, role: .anonymous, format: tracked))
+    XCTAssertFalse(allowed(sealedTracked, .x64, space: .user, role: .guestRam, format: tracked))
+    XCTAssertFalse(allowed(sealedTracked, .x64, space: .user, role: .signedImageCode, format: tracked))
+    XCTAssertFalse(allowed(sealedTracked, .x64, space: .user, role: .sealedCompileCode, format: tracked))
     let uncachedTracked = writableClean | (UInt64(1) << 4) | (UInt64(1) << 3)
-    XCTAssertTrue(allowed(uncachedTracked, .x64, space: .user, role: .anonymous))
-    XCTAssertFalse(allowed(uncachedTracked, .x64, space: .user, role: .deviceMemory))
+    XCTAssertTrue(allowed(uncachedTracked, .x64, space: .user, role: .anonymous, format: tracked))
+    XCTAssertFalse(allowed(uncachedTracked, .x64, space: .user, role: .deviceMemory, format: tracked))
 
     // Dirty evidence is per large translation as well as per base page.
     let largeTracked = x64(address: 0x4020_0000, writable: true, user: true, large: true)
       | accessed | marker
-    XCTAssertTrue(allowed(largeTracked, .x64, depth: 1, space: .user, role: .anonymous))
-    XCTAssertFalse(allowed(largeTracked, .x64, depth: 1, space: .user, role: .guestRam))
+    XCTAssertTrue(
+      allowed(largeTracked, .x64, depth: 1, space: .user, role: .anonymous, format: tracked))
+    XCTAssertFalse(
+      allowed(largeTracked, .x64, depth: 1, space: .user, role: .guestRam, format: tracked))
 
     // Bits 9:10 and 52:58 have no Tarwin owner. Bit 11 itself is not valid on a
     // kernel, executable or shadow-stack leaf: those are outside ordinary
     // dirty-data writeback ownership even when a permission combination would
     // otherwise decode.
-    XCTAssertFalse(allowed(writableClean | (UInt64(1) << 9), .x64, space: .user, role: .anonymous))
-    XCTAssertFalse(allowed(writableClean | (UInt64(1) << 10), .x64, space: .user, role: .anonymous))
-    XCTAssertFalse(allowed(writableClean | (UInt64(1) << 52), .x64, space: .user, role: .anonymous))
-    XCTAssertFalse(allowed(writableClean | (UInt64(1) << 58), .x64, space: .user, role: .anonymous))
     XCTAssertFalse(
-      allowed(x64(address: page, writable: true) | marker, .x64, space: .kernel, role: .kernelData))
+      allowed(
+        writableClean | (UInt64(1) << 9), .x64, space: .user,
+        role: .anonymous, format: tracked))
+    XCTAssertFalse(
+      allowed(
+        writableClean | (UInt64(1) << 10), .x64, space: .user,
+        role: .anonymous, format: tracked))
+    XCTAssertFalse(
+      allowed(
+        writableClean | (UInt64(1) << 52), .x64, space: .user,
+        role: .anonymous, format: tracked))
+    XCTAssertFalse(
+      allowed(
+        writableClean | (UInt64(1) << 58), .x64, space: .user,
+        role: .anonymous, format: tracked))
+    XCTAssertFalse(
+      allowed(
+        x64(address: page, writable: true) | marker, .x64, space: .kernel,
+        role: .kernelData, format: tracked))
     XCTAssertFalse(
       allowed(
         x64(address: page, user: true, noExecute: false) | marker, .x64,
-        space: .user, role: .anonymous))
+        space: .user, role: .anonymous, format: tracked))
     XCTAssertFalse(
-      allowed(x64(address: page, user: true) | dirty | marker, .x64, space: .user, role: .anonymous))
+      allowed(
+        x64(address: page, user: true) | dirty | marker, .x64, space: .user,
+        role: .anonymous, format: tracked))
   }
 
   func testShadowStackControlFlowWritesCountAsWriteAuthority() {
@@ -2059,11 +2151,17 @@ final class PageTableEntryValidationTests: XCTestCase {
     let marker = UInt64(1) << 8
 
     // The low RSW bit is Tarwin's explicit dirty-tracking ownership marker.
-    // It is valid on ordinary user data while writable and after write
-    // authority has been sealed away with dirty evidence preserved.
+    // It is composition evidence, not an optional stronger annotation: without
+    // machine evidence the encoding is absent even over otherwise valid backing.
+    let tracked = ProtectedPageTableFormat.rv64(
+      sv57: false, extendedSoftwareBits: false, dirtyTracking: true)
     let writableTracked = rv(address: page, r: true, w: true, user: true)
       | marker | (UInt64(1) << 6)
-    XCTAssertTrue(allowed(writableTracked, .rv64, space: .user, role: .anonymous))
+    XCTAssertFalse(allowed(writableTracked, .rv64, space: .user, role: .anonymous))
+    // It is valid on ordinary user data while writable and after write
+    // authority has been sealed away with dirty evidence preserved.
+    XCTAssertTrue(
+      allowed(writableTracked, .rv64, space: .user, role: .anonymous, format: tracked))
 
     // An unmarked writable ordinary anonymous leaf is untracked. Its only
     // produced writable form is conservatively dirty: the walker may set D,
@@ -2075,6 +2173,8 @@ final class PageTableEntryValidationTests: XCTestCase {
       | (UInt64(1) << 6)
     XCTAssertTrue(allowed(untrackedDirty, .rv64, space: .user, role: .anonymous))
     XCTAssertFalse(allowed(untrackedClean, .rv64, space: .user, role: .anonymous))
+    XCTAssertFalse(
+      allowed(untrackedDirty, .rv64, space: .user, role: .anonymous, format: tracked))
     XCTAssertTrue(
       allowed(rv(address: page, r: true, user: true), .rv64, space: .user, role: .anonymous))
     XCTAssertTrue(
@@ -2151,6 +2251,8 @@ final class PageTableEntryValidationTests: XCTestCase {
     XCTAssertTrue(
       allowed(largeUntrackedDirty, .rv64, depth: 1, space: .user, role: .anonymous))
     XCTAssertFalse(
+      allowed(largeUntrackedDirty, .rv64, depth: 1, space: .user, role: .anonymous, format: tracked))
+    XCTAssertFalse(
       allowed(
         largeUntrackedDirty & ~(UInt64(1) << 7), .rv64, depth: 1,
         space: .user, role: .anonymous))
@@ -2164,8 +2266,18 @@ final class PageTableEntryValidationTests: XCTestCase {
     // device memory type is still required for device backing.
     XCTAssertTrue(allowed(untrackedDirty, .rv64, space: .user, role: .guestRam))
     XCTAssertFalse(allowed(untrackedClean, .rv64, space: .user, role: .guestRam))
+    XCTAssertTrue(
+      allowed(untrackedDirty, .rv64, space: .user, role: .guestRam, format: tracked))
+    let uncachedUntrackedDirty = untrackedDirty | (UInt64(1) << 61)
+    XCTAssertFalse(
+      allowed(
+        uncachedUntrackedDirty, .rv64, space: .user, role: .anonymous, format: tracked))
     let deviceUntrackedDirty = untrackedDirty | (UInt64(2) << 61)
     XCTAssertTrue(allowed(deviceUntrackedDirty, .rv64, space: .user, role: .deviceMemory))
+    XCTAssertTrue(
+      allowed(deviceUntrackedDirty, .rv64, space: .user, role: .deviceMemory, format: tracked))
+    XCTAssertTrue(
+      allowed(deviceUntrackedDirty, .rv64, space: .user, role: .anonymous, format: tracked))
     XCTAssertFalse(
       allowed(deviceUntrackedDirty & ~(UInt64(1) << 7), .rv64, space: .user, role: .deviceMemory))
     XCTAssertFalse(
@@ -2173,24 +2285,25 @@ final class PageTableEntryValidationTests: XCTestCase {
 
     let sealedTracked = rv(address: page, r: true, user: true)
       | marker | (UInt64(1) << 6) | (UInt64(1) << 7)
-    XCTAssertTrue(allowed(sealedTracked, .rv64, space: .user, role: .anonymous))
-    XCTAssertFalse(allowed(sealedTracked, .rv64, space: .user, role: .guestRam))
-    XCTAssertFalse(allowed(sealedTracked, .rv64, space: .user, role: .signedImageCode))
-    XCTAssertFalse(allowed(sealedTracked, .rv64, space: .user, role: .sealedCompileCode))
+    XCTAssertTrue(allowed(sealedTracked, .rv64, space: .user, role: .anonymous, format: tracked))
+    XCTAssertFalse(allowed(sealedTracked, .rv64, space: .user, role: .guestRam, format: tracked))
+    XCTAssertFalse(allowed(sealedTracked, .rv64, space: .user, role: .signedImageCode, format: tracked))
+    XCTAssertFalse(allowed(sealedTracked, .rv64, space: .user, role: .sealedCompileCode, format: tracked))
     let largeTracked = rv(address: 0x4200_0000, r: true, w: true, user: true) | marker
-    XCTAssertTrue(allowed(largeTracked, .rv64, depth: 1, space: .user, role: .anonymous))
+    XCTAssertTrue(
+      allowed(largeTracked, .rv64, depth: 1, space: .user, role: .anonymous, format: tracked))
     // Svnapot's grouped user publication can carry the same ownership for
     // its whole 64 KiB translation grain.
     let napotTracked = rv(address: 0x4001_8000, r: true, w: true, user: true)
       | marker | (UInt64(1) << 63) | (UInt64(1) << 6)
-    XCTAssertTrue(allowed(napotTracked, .rv64, space: .user, role: .anonymous))
+    XCTAssertTrue(allowed(napotTracked, .rv64, space: .user, role: .anonymous, format: tracked))
 
     // Bit 9 has no Tarwin owner, and neither software bit belongs to a
     // branch entry.
     XCTAssertFalse(
       allowed(
         writableTracked | (UInt64(1) << 9), .rv64,
-        space: .user, role: .anonymous))
+        space: .user, role: .anonymous, format: tracked))
     let branch = rv(address: 0x1_0000_0000)
     XCTAssertFalse(
       allowed(branch | marker, .rv64, depth: 1, space: .user, role: .pageTable))
@@ -2203,23 +2316,25 @@ final class PageTableEntryValidationTests: XCTestCase {
     // executable, device and shadow-stack leaves all have different evidence
     // lifecycles even when their permission bits otherwise decode.
     XCTAssertFalse(
-      allowed(rv(address: page, r: true, w: true) | marker, .rv64, space: .kernel, role: .kernelData))
+      allowed(
+        rv(address: page, r: true, w: true) | marker, .rv64, space: .kernel,
+        role: .kernelData, format: tracked))
     XCTAssertFalse(
       allowed(
         writableTracked | (UInt64(1) << 5), .rv64,
-        space: .user, role: .anonymous))
+        space: .user, role: .anonymous, format: tracked))
     XCTAssertFalse(
       allowed(
         rv(address: page, r: true, x: true, user: true) | marker,
-        .rv64, space: .user, role: .signedImageCode))
+        .rv64, space: .user, role: .signedImageCode, format: tracked))
     XCTAssertFalse(
       allowed(
         rv(address: page, r: true, w: true, user: true) | marker | (UInt64(2) << 61),
-        .rv64, space: .user, role: .deviceMemory))
+        .rv64, space: .user, role: .deviceMemory, format: tracked))
     XCTAssertFalse(
       allowed(
         rv(address: page, w: true, user: true) | marker,
-        .rv64, space: .user, role: .anonymous))
+        .rv64, space: .user, role: .anonymous, format: tracked))
   }
 
   func testRv64NapotIsExactUserLeafPublication() {
@@ -2788,7 +2903,7 @@ final class PageTableEntryValidationTests: XCTestCase {
         amdEncryptionBitPosition: 46))
     let format = ProtectedPageTableFormat.x64(
       la57: false, page1GiB: false, addressing: addressing,
-      protectedMemoryEncryption: .amdEncrypted)
+      protectedMemoryEncryption: .amdEncrypted, dirtyTracking: true)
     let encryptionBit = UInt64(1) << 46
     func perEntry(_ count: Int) -> Double {
       var best = UInt64.max
@@ -2802,6 +2917,8 @@ final class PageTableEntryValidationTests: XCTestCase {
           if branch {
             word = x64(address: address, writable: true, user: true, noExecute: false)
               | encryptionBit
+          } else {
+            word |= UInt64(1) << 11
           }
           if pageTableEntryWriteAllowed(
             word, architecture: .x64,

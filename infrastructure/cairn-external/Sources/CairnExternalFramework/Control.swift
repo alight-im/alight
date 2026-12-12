@@ -1211,12 +1211,16 @@ public final class LoopbackHTTP: Sendable {
 private final class SerialTreeWorkExecutor: @unchecked Sendable {
   private let queue = DispatchQueue(label: "cairn.daemon.tree-work", qos: .utility)
 
-  func run(_ url: URL, operation: @escaping @Sendable (URL) -> UInt64) async -> UInt64 {
+  func run<T: Sendable>(_ operation: @escaping @Sendable () -> T) async -> T {
     await withCheckedContinuation { continuation in
       queue.async {
-        continuation.resume(returning: operation(url))
+        continuation.resume(returning: operation())
       }
     }
+  }
+
+  func run(_ url: URL, operation: @escaping @Sendable (URL) -> UInt64) async -> UInt64 {
+    await run { operation(url) }
   }
 }
 
@@ -1349,10 +1353,14 @@ public actor Daemon {
   /// Reconnects every workspace mounted before.
   public func restore() async {
     restoring = true
-    pendingRoots = Set(
-      store.loadWorkspaces().filter { $0.pruned == nil }.map { Control.norm($0.root) })
-    await leaveFileProvider()
-    await reconnectAll()
+    // Workspace records at fleet scale hold large populated and fetched sets;
+    // decoding them on the daemon actor would starve even `ping` for the whole
+    // restore. Load them once on the filesystem worker and hand the same list
+    // to both restore passes.
+    let states = await Self.treeWorkExecutor.run { self.store.loadWorkspaces() }
+    pendingRoots = Set(states.filter { $0.pruned == nil }.map { Control.norm($0.root) })
+    await leaveFileProvider(states)
+    await reconnectAll(states)
     // Failed reconnects keep their root pending while their independent
     // backoff retry runs. Commands for them still wait for the workspace
     // they mean, but one permanent failure no longer holds the restore
@@ -1371,7 +1379,12 @@ public actor Daemon {
   /// build run beside the installed one) leaves them alone: removing them
   /// from there pulled the domain out from under the home still using it.
   func leaveFileProvider() async {
-    let inProvider = store.loadWorkspaces().filter { $0.root.contains("/Library/CloudStorage/") }
+    let states = await Self.treeWorkExecutor.run { self.store.loadWorkspaces() }
+    await leaveFileProvider(states)
+  }
+
+  func leaveFileProvider(_ states: [WorkspaceState]) async {
+    let inProvider = states.filter { $0.root.contains("/Library/CloudStorage/") }
     let backoffURL = store.home.appendingPathComponent("file-provider-cleanup.kten")
     // A recorded cleanup failure is retried even once every workspace has
     // been moved out: the migration is exactly what makes the domains
@@ -1527,9 +1540,9 @@ public actor Daemon {
     }
   }
 
-  private func reconnectAll() async {
+  private func reconnectAll(_ stored: [WorkspaceState]) async {
     // A pruned workspace has no folder until it is mounted again.
-    var states = store.loadWorkspaces().filter { $0.pruned == nil }
+    var states = stored.filter { $0.pruned == nil }
     states.sort { $0.root < $1.root }
     var present: [WorkspaceState] = []
     for state in states {
@@ -1563,6 +1576,27 @@ public actor Daemon {
         }
       #endif
     }
+
+    // Older daemons could register the same folder twice when a remount raced
+    // restore (often differing only by a trailing slash). Mounting both stacks
+    // two FUSE projections over one path and makes status arbitrarily choose
+    // one backing store. Keep every record on disk for salvage, but restore
+    // only the newest registration for a root; the skipped backing store is
+    // not deleted or overwritten.
+    var chosen: [String: WorkspaceState] = [:]
+    for state in present {
+      let key = Control.norm(state.root)
+      guard let existing = chosen[key] else {
+        chosen[key] = state
+        continue
+      }
+      let keep = existing.base >= state.base ? existing : state
+      let skip = keep.id == existing.id ? state : existing
+      chosen[key] = keep
+      FileHandle.standardError.write(Data(
+        "cairnd: not reconnecting duplicate workspace \(skip.id) at \(skip.root); using \(keep.id) at base \(keep.base)\n".utf8))
+    }
+    present = Array(chosen.values)
 
     // Registration and projection setup are independent per workspace. A
     // bounded wave restores a machine of dozens of workspaces in parallel
@@ -1722,6 +1756,19 @@ public actor Daemon {
       if wanted.hasPrefix(other + "\\") || other.hasPrefix(wanted + "\\") || wanted == other {
         throw ClientError(
           "\(root.path(percentEncoded: false)) overlaps the workspace at \(await mount.root().path(percentEncoded: false))")
+      }
+    }
+    // Live mounts are not enough while the daemon is still restoring: a
+    // stored workspace whose connection has not finished yet is invisible
+    // in `live`, and without this check a remount of the same folder makes
+    // a second backing store that both projections then fight over.
+    for stored in store.loadWorkspaces() where stored.pruned == nil {
+      for rootText in [stored.root, stored.requestedRoot].compactMap({ $0 }) {
+        let other = Control.norm(rootText)
+        if wanted.hasPrefix(other + "\\") || other.hasPrefix(wanted + "\\") || wanted == other {
+          throw ClientError(
+            "\(root.path(percentEncoded: false)) overlaps the workspace at \(rootText)")
+        }
       }
     }
     let base: UInt64
@@ -2415,17 +2462,27 @@ public actor Daemon {
     trimCacheRegularly()
     keepFileSystemsMounted()
     // Rust blocks in `incoming_requests` and spawns a thread per request.
-    // The blocking `accept` runs on a detached task so it never holds the
-    // actor; each request is answered on another.
-    try await Task.detached {
+    // The blocking `accept` must run on a real thread, not merely a detached
+    // task: on Linux a blocking task can occupy the cooperative executor that
+    // would answer the connection it just accepted, so even `ping` starves
+    // while workspaces restore. Requests themselves still enter Swift
+    // concurrency one at a time.
+    Thread.detachNewThread {
       while true {
-        guard let connection = try server.accept() else { continue }
-        await self.noteRequest()
-        Task.detached {
-          await self.answer(connection, secret: secret)
+        do {
+          guard let connection = try server.accept() else { continue }
+          Task.detached {
+            await self.noteRequest()
+            await self.answer(connection, secret: secret)
+          }
+        } catch {
+          return
         }
       }
-    }.value
+    }
+    while true {
+      try await Task.sleep(nanoseconds: 3_600_000_000_000)
+    }
   }
 
   /// One request: check the secret, dispatch, answer. Any failure to read

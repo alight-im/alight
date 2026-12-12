@@ -738,15 +738,16 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
   // thread named by the outcome.
   @_semantics("tarwin.context.any")
   func finishWakeLocked(
-    _ outcome: SchedulerWakeOutcome,
+    _ outcome: SchedulerWakeOutcome, now: UInt64,
     record: UnsafeMutablePointer<KernelSchedulerThread>, from here: Int
   ) -> Bool {
     switch outcome {
     case .woke(let cpu, _):
       notify(cpu, from: here)
       return true
-    case .migrated(_, let to, _):
+    case .migrated(let source, let to, _):
       unsafe record.pointee.resident = to
+      noteMigrationFrequencyEvidence(from: source, to: to, now: now, from: here)
       notify(to, from: here)
       return true
     case .rejected:
@@ -777,7 +778,7 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
       environments: environmentBuffer, ledger: &ledger.pointee, owedAt: owedAt,
       energyEvaluation: { cpu, demand in wakeEnergyEvaluation(cpu: cpu, demandPpb: demand) },
       migrateMachineFrame: { thread, from, to in frameMayMove(thread, from, to) })
-    return unsafe finishWakeLocked(outcome, record: record, from: here)
+    return unsafe finishWakeLocked(outcome, now: now, record: record, from: here)
   }
 
   // MARK: Interrupts
@@ -908,13 +909,15 @@ public struct KernelScheduler<Platform: KernelSchedulerPlatform>: @unchecked Sen
       Platform.prepareIdleWait(on: cpu)
       var again = false
       if unsafe heart(cpu).pointee.running == 0, unsafe environments[cpu].online {
+        let now = monotonic()
         let outcome = unsafe coordinator.pointee.pullIntoIdleCPU(
-          cpu, now: monotonic(), environments: environmentBuffer, ledger: &ledger.pointee,
+          cpu, now: now, environments: environmentBuffer, ledger: &ledger.pointee,
           placement: { thread, _ in Platform.placement(of: thread) },
           migrateMachineFrame: { thread, from, to in frameMayMove(thread, from, to) })
         switch outcome {
-        case .migrated(let thread, _, let to, _):
+        case .migrated(let thread, let source, let to, _):
           setResident(thread, to)
+          noteMigrationFrequencyEvidence(from: source, to: to, now: now, from: cpu)
           unsafe processor(cpu).pointee.pulls &+= 1
         case .rejected(.machineFrameMigrationFailed):
           // The thread is still on the processor that was told to give it up.

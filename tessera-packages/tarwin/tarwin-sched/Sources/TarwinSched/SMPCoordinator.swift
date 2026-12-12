@@ -666,21 +666,20 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
     guard firstCPU(inCluster: cluster) != nil else { return nil }
 
     var representative = UInt64(0)
-    interval.forEachMember { thread in
-      if representative == 0 { representative = thread }
-    }
-    guard representative != 0 else { return 0 }
-    let demand = interval.frequencyDemandPpb(representative, now: now)
-    guard demand != 0 else { return 0 }
-
+    var demand = UInt32(0)
     var found = false
     interval.forEachMember { member in
-      // The nonzero representative result is every live member's result:
-      // activity, accumulated work, estimate and deadline are group state.
-      // Recomputing it for each member would only multiply fixed arithmetic
-      // by the width of the group without changing the answer.
-      if !found, residentInCluster(member) { found = true }
+      if representative == 0 {
+        representative = member
+        demand = interval.frequencyDemandPpb(member, now: now)
+      }
+      // The representative result is every live member's result: activity,
+      // accumulated work, estimate and deadline are group state. Recomputing
+      // it for each member would only multiply fixed arithmetic by the width
+      // of the group without changing the answer.
+      if demand != 0, !found, residentInCluster(member) { found = true }
     }
+    guard representative != 0, demand != 0 else { return 0 }
     return found ? demand : 0
   }
 
@@ -958,6 +957,33 @@ public struct SchedulerSMPCoordinator<Machine: SchedulerMachine & ~Copyable>: ~C
   ) -> Int? {
     guard let demand = workIntervalFrequencyDemand(
       cluster: cluster, interval: workInterval, now: now)
+    else { return nil }
+    return unsafe updateClusterFrequencyGovernor(
+      cluster: cluster, now: now, busyNS: busyNS, elapsedNS: elapsedNS,
+      workIntervalPpb: demand, points: points, thermalCeilingHz: thermalCeilingHz,
+      boostPolicy: boostPolicy, governor: &governor)
+  }
+
+  /// The owner-resident form of the single-interval frequency composition.
+  /// It is exact for an interval object owner that already serializes the
+  /// scheduler's resident-owner projection: demand costs the interval's
+  /// membership once, never membership multiplied by the frequency domain's
+  /// width, and otherwise selects exactly as the scan form above.
+  // Invariant: Passes the caller's buffers on unchanged to the primitive
+  // composition above. `resident` is the owner's serialized non-escaping
+  // projection of the same scheduler state this coordinator is serialized
+  // under, answering nil for a thread outside the machine.
+  @discardableResult
+  @_semantics("tarwin.context.any")
+  public borrowing func updateClusterFrequencyGovernor(
+    cluster: UInt32, now: UInt64, busyNS: UInt64, elapsedNS: UInt64,
+    workInterval: borrowing WorkInterval, resident: (UInt64) -> Int?,
+    points: UnsafeBufferPointer<FrequencyPoint>, thermalCeilingHz: UInt64,
+    boostPolicy: FrequencyBoostPolicy,
+    governor: inout ClusterFrequencyGovernor
+  ) -> Int? {
+    guard let demand = workIntervalFrequencyDemand(
+      cluster: cluster, interval: workInterval, now: now, resident: resident)
     else { return nil }
     return unsafe updateClusterFrequencyGovernor(
       cluster: cluster, now: now, busyNS: busyNS, elapsedNS: elapsedNS,

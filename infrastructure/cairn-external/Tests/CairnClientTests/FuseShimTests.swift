@@ -133,6 +133,32 @@ import Testing
       #expect(fresh > known)
     }
 
+    /// Dead rewrites compact while the journal is live, and appends after
+    /// the replacement still replay: a build cannot grow the file without
+    /// bound merely by creating and removing numbered files.
+    @Test
+    func testInodeJournalCompactsWhileRunning() async throws {
+      let file = FileManager.default.temporaryDirectory
+        .appendingPathComponent("inodes-\(UUID().uuidString)")
+      defer {
+        do {
+          try FileManager.default.removeItem(at: file)
+        } catch {
+          noteFailure("clean up \(file.path(percentEncoded: false))", error)
+        }
+      }
+      let running = InodeJournal(journal: file)
+      for index in 0 ..< 600 {
+        _ = await running.number(for: "temporary/\(index)")
+        await running.forget("temporary/\(index)")
+      }
+      let survivor = await running.number(for: "temporary/survivor")
+      let replayed = InodeJournal(journal: file)
+      #expect(await replayed.number(for: "temporary/survivor") == survivor)
+      let text = try String(contentsOf: file, encoding: .utf8)
+      #expect(text.split(separator: "\n").count < 100)
+    }
+
     private func fileStat(
       isFile: Bool = true, isDirectory: Bool = false,
       isSymbolicLink: Bool = false

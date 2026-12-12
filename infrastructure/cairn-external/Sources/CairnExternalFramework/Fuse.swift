@@ -12,6 +12,7 @@
 //! release verbs like Rust's `pub use backing::{...}`.
 
 import CairnAPIExternalFramework
+import Dispatch
 import Foundation
 
 #if canImport(Darwin)
@@ -428,17 +429,26 @@ import Foundation
     return Unmanaged<FuseDriver>.fromOpaque(context).takeUnretainedValue()
   }
 
-  /// Dispatches one operation off the worker thread, counted in the
-  /// driver's in-flight operations from before the task exists until its
-  /// reply is made: the session teardown can then outlive every reply.
+  /// Runs one filesystem operation on the request worker that received it,
+  /// counted in the driver's in-flight operations from before the task
+  /// exists until its reply is made. Spawning an unbounded task per request
+  /// let thousands of writes queue behind the backing layer with their
+  /// payload copies retained. The worker pool is the concurrency bound: a
+  /// worker waits until its operation has replied, while teardown still
+  /// joins the same count before destroying the session.
   private func dispatchFuseOperation(
     _ driver: FuseDriver, _ body: @escaping @Sendable () async -> Void
   ) {
     driver.inFlight.enter()
+    let finished = DispatchSemaphore(value: 0)
     Task {
-      defer { driver.inFlight.leave() }
+      defer {
+        driver.inFlight.leave()
+        finished.signal()
+      }
       await body()
     }
+    finished.wait()
   }
 
   private func fuseRequestInvalid(_ request: OpaquePointer?) {

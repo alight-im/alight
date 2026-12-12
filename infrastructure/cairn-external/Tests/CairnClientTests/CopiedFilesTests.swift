@@ -93,6 +93,25 @@ struct CopiedFilesTests {
     #expect(try await changedPaths(fixture)["app/copied.txt"] == "added")
   }
 
+  @Test func placeholderAppearsAtomicallyWithItsMarker() async throws {
+    let scratch = FileManager.default.temporaryDirectory
+      .appendingPathComponent("placeholder-\(UUID().uuidString)", isDirectory: true)
+    try FileManager.default.createDirectory(at: scratch, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: scratch) }
+    let file = scratch.appendingPathComponent("p.txt")
+    let blob = blobId(of: Data(base.utf8))
+    try writeSparsePlaceholder(file, blob: blob, size: UInt64(base.utf8.count), executable: false)
+
+    let metadata = try FileStat.lookup(file)
+    #expect(metadata != nil)
+    #expect(isPlaceholder(file, metadata!))
+    #expect(getXattr(file, BackingAttributes.blob).flatMap { String(data: $0, encoding: .utf8) } == blob)
+    #expect((listDirectory(scratch) ?? []).allSatisfy { !$0.hasSuffix(".cairn-tmp") })
+    #expect(throws: (any Error).self) {
+      try writeSparsePlaceholder(file, blob: blob, size: UInt64(base.utf8.count), executable: false)
+    }
+  }
+
   @Test func fetchNeverOverwritesAMarkedFileHoldingWork() async throws {
     let (_, fixture) = try workspace()
     defer { try? FileManager.default.removeItem(at: fixture.scratch) }

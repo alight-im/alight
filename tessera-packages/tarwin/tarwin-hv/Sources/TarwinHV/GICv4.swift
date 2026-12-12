@@ -109,7 +109,7 @@ public enum GICv4Command {
   /// Architectural LPIs occupy the twenty-four-bit INTID space from 8192.
   /// Higher UInt32 values are reserved INTID encodings, never doorbells or
   /// vLPI numbers the physical ITS can be commanded to use.
-  private static func validLpi(_ id: UInt32) -> Bool { id >= 8192 && id <= 0x00ff_ffff }
+  static func isArchitecturalLpi(_ id: UInt32) -> Bool { id >= 8192 && id <= 0x00ff_ffff }
 
   private static func command(_ opcode: UInt64) -> ItsCommand { [opcode, 0, 0, 0] }
 
@@ -122,7 +122,7 @@ public enum GICv4Command {
   ) -> ItsCommand? {
     guard pendingTable & 0xffff == 0, configurationTable & 0xffff == 0,
       redistributor & 0xffff == 0, pendingTable >> 52 == 0, configurationTable >> 52 == 0,
-      redistributor >> 52 == 0, tableBits >= 14 && tableBits <= 32, validLpi(doorbell)
+      redistributor >> 52 == 0, tableBits >= 14 && tableBits <= 32, isArchitecturalLpi(doorbell)
     else { return nil }
     var c = command(0x29)
     c[0] |= configurationTable | 1 << 8 | (pendingTableZeroed ? 1 << 9 : 0)
@@ -146,7 +146,7 @@ public enum GICv4Command {
   public static func mapInterrupt(device: UInt32, event: UInt32, vpe: UInt16, intid: UInt32)
     -> ItsCommand?
   {
-    guard validLpi(intid) else { return nil }
+    guard isArchitecturalLpi(intid) else { return nil }
     var c = command(0x2a)
     c[0] |= UInt64(device) << 32
     c[1] = UInt64(vpe) << 32 | UInt64(event)
@@ -191,7 +191,7 @@ public enum GICv4Command {
   public static func moveVpe(
     vpe: UInt16, redistributor: UInt64, sequence: UInt16, itsList: UInt16, doorbell: UInt32
   ) -> ItsCommand? {
-    guard redistributor & 0xffff == 0, redistributor >> 52 == 0, validLpi(doorbell) else {
+    guard redistributor & 0xffff == 0, redistributor >> 52 == 0, isArchitecturalLpi(doorbell) else {
       return nil
     }
     var c = command(0x22)
@@ -219,7 +219,7 @@ public enum GICv4Command {
   /// GICR_INVLPIR value reloading one vLPI's configuration after the guest
   /// changed its priority or enable in its own property table.
   public static func invalidateRegister(vpe: UInt16, intid: UInt32) -> UInt64? {
-    guard validLpi(intid) else { return nil }
+    guard isArchitecturalLpi(intid) else { return nil }
     return 1 << 63 | UInt64(vpe) << 32 | UInt64(intid)
   }
 
@@ -378,13 +378,15 @@ public enum GICv4Route: Equatable {
 
 /// Direct injection is used for a route only when the hardware has GICv4.1,
 /// the route's source is a physical device assigned to this machine, the
-/// target vCPU has a mapped vPE and the guest's INTID fits the vPE's tables.
+/// target vCPU has a mapped vPE and the guest's INTID is an architectural
+/// LPI that fits the vPE's tables.
 public func gicv4Route(
   capabilities: GICv4Capabilities?, assignedDevice: Bool, vpeMapped: Bool,
   translation: VGicItsTranslation, tableBits: UInt8
 ) -> GICv4Route {
   guard capabilities != nil, assignedDevice, vpeMapped, tableBits >= 14 && tableBits <= 32,
-    translation.intid >= 8192, UInt64(translation.intid) < UInt64(1) << UInt64(tableBits)
+    GICv4Command.isArchitecturalLpi(translation.intid),
+    UInt64(translation.intid) < UInt64(1) << UInt64(tableBits)
   else { return .software }
   return .direct
 }

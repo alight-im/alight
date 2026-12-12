@@ -274,6 +274,37 @@ extension KernelScheduler {
     }
   }
 
+  /// Mark the frequency evidence of a migration that crossed a cluster
+  /// boundary. A migrated thread changes both where its future utilization
+  /// is charged and, when it belongs to a work interval, which cluster the
+  /// interval's demand floor names. The input change belongs to the migration
+  /// itself: a queued or sleeping member would otherwise leave both clusters
+  /// stale until an unrelated dispatch. The ordinary pass bound remains the
+  /// cluster period; this only schedules the next pass and never runs
+  /// frequency work inside the migration.
+  // Invariant: as this file's header; both processors are valid migration
+  // endpoints accepted by the coordinator.
+  @_semantics("tarwin.context.any")
+  func noteMigrationFrequencyEvidence(
+    from sourceCPU: Int, to destinationCPU: Int, now: UInt64, from here: Int
+  ) {
+    guard sourceCPU != destinationCPU,
+      sourceCPU >= 0, sourceCPU < cpuCount,
+      destinationCPU >= 0, destinationCPU < cpuCount
+    else { return }
+    let source = unsafe clusterRecord(of: sourceCPU)
+    let destination = unsafe clusterRecord(of: destinationCPU)
+    guard unsafe source.pointee.id != destination.pointee.id else { return }
+    if unsafe source.pointee.governed {
+      unsafe source.pointee.frequencyDue = true
+      unsafe armClusterPass(source, now: now, from: here)
+    }
+    if unsafe destination.pointee.governed {
+      unsafe destination.pointee.frequencyDue = true
+      unsafe armClusterPass(destination, now: now, from: here)
+    }
+  }
+
   /// A processor's part in its cluster's pass at the end of a scheduler
   /// operation: whether the pass must be armed, who carries it, and the
   /// time this processor's timer owes it, if this is the carrier.

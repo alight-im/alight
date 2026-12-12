@@ -30,6 +30,13 @@ private func targetBitmap(
   return buffer
 }
 
+// Swift Testing's generic assertion syntax requires copyable operands.
+// Evaluate each kernel-object condition before entering that machinery; the
+// recorded value is still an ordinary test expectation.
+private func expectKernelCondition(_ condition: Bool) {
+  #expect(condition)
+}
+
 @Test func fanoutRefusesBadGeometryAndMalformedTargetBitmaps() {
   let cpuCount = 8
   let words = KernelRemoteCallFanout.bitmapWordCount(cpuCount: cpuCount)
@@ -50,13 +57,12 @@ private func targetBitmap(
   }
   // Too little storage is refused.
   let shortSlots = UnsafeMutableBufferPointer(start: slots, count: cpuCount - 1)
-  #expect(
-    KernelRemoteCallFanout(
-      slots: shortSlots,
-      evidence: UnsafeMutableBufferPointer(start: evidence, count: 2 * words),
-      cpuCount: cpuCount
-    ) == nil
-  )
+  let shortGeometryRefused = KernelRemoteCallFanout(
+    slots: shortSlots,
+    evidence: UnsafeMutableBufferPointer(start: evidence, count: 2 * words),
+    cpuCount: cpuCount
+  ) == nil
+  #expect(shortGeometryRefused)
 
   let queues = makeQueues(cpuCount)
   defer { queues.deallocate() }
@@ -66,23 +72,23 @@ private func targetBitmap(
   // before mutation: the control word stays idle and nothing is posted.
   let short = targetBitmap([1], words: 0)
   defer { short.deallocate() }
-  #expect(fanout.begin(routine: 1, argument: 0, targets: .init(short), queue: queueFor) == .malformed)
+  expectKernelCondition(fanout.begin(routine: 1, argument: 0, targets: .init(short), queue: queueFor) == .malformed)
 
   let tailBits = targetBitmap([cpuCount], words: words)
   defer { tailBits.deallocate() }
   // cpuCount itself is outside a machine of cpuCount CPUs 0..<cpuCount.
-  #expect(fanout.begin(routine: 1, argument: 0, targets: .init(tailBits), queue: queueFor) == .malformed)
+  expectKernelCondition(fanout.begin(routine: 1, argument: 0, targets: .init(tailBits), queue: queueFor) == .malformed)
 
   let empty = targetBitmap([], words: words)
   defer { empty.deallocate() }
-  #expect(fanout.begin(routine: 1, argument: 0, targets: .init(empty), queue: queueFor) == .malformed)
+  expectKernelCondition(fanout.begin(routine: 1, argument: 0, targets: .init(empty), queue: queueFor) == .malformed)
 
-  #expect(fanout.isIdle())
+  expectKernelCondition(fanout.isIdle())
   for cpu in 0..<cpuCount {
-    #expect((queues + cpu).pointee.isEmpty())
+    expectKernelCondition((queues + cpu).pointee.isEmpty())
   }
-  #expect(fanout.completion() == nil)
-  #expect(!fanout.finish())
+  expectKernelCondition(fanout.completion() == nil)
+  expectKernelCondition(!fanout.finish())
 }
 
 @Test func fanoutPostsExactlyTheNamedTargetsWithExactSignalEvidence() {
@@ -108,23 +114,23 @@ private func targetBitmap(
   let foreign = UnsafeMutablePointer<KernelRemoteCall>.allocate(capacity: 1)
   foreign.initialize(to: KernelRemoteCall())
   defer { foreign.deallocate() }
-  #expect((queues + 2).pointee.post(foreign, routine: 99, argument: 0) == .queued(interruptTarget: true))
+  expectKernelCondition((queues + 2).pointee.post(foreign, routine: 99, argument: 0) == .queued(interruptTarget: true))
 
   let targets = targetBitmap([0, 2, 3], words: words)
   defer { targets.deallocate() }
   let outcome = fanout.begin(routine: 7, argument: 42, targets: .init(targets), queue: queueFor)
   #expect(outcome == .begun(targets: 3, posted: 3, signalsRequired: 2))
-  #expect(!fanout.isIdle())
+  expectKernelCondition(!fanout.isIdle())
 
   // The posted bitmap names exactly the three targets; the signal bitmap
   // names only the two whose queues were empty.
-  #expect(fanout.postedWord(0) == UInt64(1) | (UInt64(1) << 2) | (UInt64(1) << 3))
-  #expect(fanout.signalWord(0) == UInt64(1) | (UInt64(1) << 3))
-  #expect(fanout.postedWord(1) == 0 && fanout.signalWord(1) == 0)
-  #expect(fanout.postedWord(-1) == 0)
+  expectKernelCondition(fanout.postedWord(0) == UInt64(1) | (UInt64(1) << 2) | (UInt64(1) << 3))
+  expectKernelCondition(fanout.signalWord(0) == UInt64(1) | (UInt64(1) << 3))
+  expectKernelCondition(fanout.postedWord(1) == 0 && fanout.signalWord(1) == 0)
+  expectKernelCondition(fanout.postedWord(-1) == 0)
 
   // Untargeted queues are empty; targeted ones hold the fanout's words.
-  #expect((queues + 1).pointee.isEmpty())
+  expectKernelCondition((queues + 1).pointee.isEmpty())
   var ran: [Int: (UInt64, UInt64)] = [:]
   for cpu in [0, 2, 3] {
     let count = (queues + cpu).pointee.drain { routine, argument in
@@ -138,15 +144,15 @@ private func targetBitmap(
     }
     #expect(ran[cpu]?.0 == 7 && ran[cpu]?.1 == 42)
   }
-  #expect((queues + 1).pointee.isEmpty())
+  expectKernelCondition((queues + 1).pointee.isEmpty())
 
   // Whole-operation completion is exact once every posted slot went idle,
   // and finish releases the fanout.
-  #expect(fanout.completion()?.completed == 3)
-  #expect(fanout.completion()?.posted == 3)
-  #expect(fanout.finish())
-  #expect(fanout.isIdle())
-  #expect(fanout.postedWord(0) == 0 && fanout.signalWord(0) == 0)
+  expectKernelCondition(fanout.completion()?.completed == 3)
+  expectKernelCondition(fanout.completion()?.posted == 3)
+  expectKernelCondition(fanout.finish())
+  expectKernelCondition(fanout.isIdle())
+  expectKernelCondition(fanout.postedWord(0) == 0 && fanout.signalWord(0) == 0)
 }
 
 @Test func fanoutRefusesConcurrentBeginAndFinishBeforeCompletion() {
@@ -168,33 +174,33 @@ private func targetBitmap(
 
   let first = targetBitmap([1, 3], words: words)
   defer { first.deallocate() }
-  #expect(fanout.begin(routine: 1, argument: 0, targets: .init(first), queue: queueFor)
+  expectKernelCondition(fanout.begin(routine: 1, argument: 0, targets: .init(first), queue: queueFor)
     == .begun(targets: 2, posted: 2, signalsRequired: 2))
 
   // A second begin while the operation is active is refused whole.
   let second = targetBitmap([0], words: words)
   defer { second.deallocate() }
-  #expect(fanout.begin(routine: 2, argument: 0, targets: .init(second), queue: queueFor) == .busy)
-  #expect((queues + 0).pointee.isEmpty())
+  expectKernelCondition(fanout.begin(routine: 2, argument: 0, targets: .init(second), queue: queueFor) == .busy)
+  expectKernelCondition((queues + 0).pointee.isEmpty())
 
   // Completion is partial while one target owes the routine, and finish is
   // refused without mutation.
   _ = (queues + 1).pointee.drain { _, _ in }
-  #expect(fanout.completion()?.completed == 1)
-  #expect(!fanout.finish())
-  #expect(!fanout.isIdle())
+  expectKernelCondition(fanout.completion()?.completed == 1)
+  expectKernelCondition(!fanout.finish())
+  expectKernelCondition(!fanout.isIdle())
   // The busy refusal above is still exact after the failed finish.
-  #expect(fanout.begin(routine: 2, argument: 0, targets: .init(second), queue: queueFor) == .busy)
+  expectKernelCondition(fanout.begin(routine: 2, argument: 0, targets: .init(second), queue: queueFor) == .busy)
 
   _ = (queues + 3).pointee.drain { _, _ in }
-  #expect(fanout.finish())
+  expectKernelCondition(fanout.finish())
 
   // After release the next operation begins normally, even naming a CPU
   // that the earlier refused operation would have named.
-  #expect(fanout.begin(routine: 2, argument: 0, targets: .init(second), queue: queueFor)
+  expectKernelCondition(fanout.begin(routine: 2, argument: 0, targets: .init(second), queue: queueFor)
     == .begun(targets: 1, posted: 1, signalsRequired: 1))
   _ = (queues + 0).pointee.drain { _, _ in }
-  #expect(fanout.finish())
+  expectKernelCondition(fanout.finish())
 }
 
 @Test func fanoutReuseAcrossGenerationsKeepsExactEvidence() {
@@ -233,7 +239,7 @@ private func targetBitmap(
         drained += count
       }
     }
-    #expect(fanout.finish())
+    expectKernelCondition(fanout.finish())
   }
   // CPU 2 is named in every round; the others alternate in and out.
   #expect(totals[2] == 200)
@@ -263,9 +269,9 @@ private func targetBitmap(
     defer { highest.deallocate() }
     let accepted = fanout.begin(routine: 1, argument: 0, targets: .init(highest), queue: queueFor)
     #expect(accepted == .begun(targets: 1, posted: 1, signalsRequired: 1))
-    #expect(fanout.postedWord(words - 1) == UInt64(1) << ((cpuCount - 1) % 64))
+    expectKernelCondition(fanout.postedWord(words - 1) == UInt64(1) << ((cpuCount - 1) % 64))
     _ = (queues + cpuCount - 1).pointee.drain { _, _ in }
-    #expect(fanout.finish())
+    expectKernelCondition(fanout.finish())
 
     // One past the machine is a tail-bit refusal where the final word is
     // partial; for an exact word multiple the bit is not representable in
@@ -273,8 +279,8 @@ private func targetBitmap(
     if cpuCount % 64 != 0 {
       let beyond = targetBitmap([cpuCount], words: words)
       defer { beyond.deallocate() }
-      #expect(fanout.begin(routine: 1, argument: 0, targets: .init(beyond), queue: queueFor) == .malformed)
-      #expect(fanout.isIdle())
+      expectKernelCondition(fanout.begin(routine: 1, argument: 0, targets: .init(beyond), queue: queueFor) == .malformed)
+      expectKernelCondition(fanout.isIdle())
     }
 
     // A target set spanning word boundaries posts exactly its members.
@@ -298,9 +304,9 @@ private func targetBitmap(
     }
     // No neighbour of a word boundary ran without being named.
     for cpu in [1, 62, 65] where cpu < cpuCount && !spread.contains(cpu) {
-      #expect((queues + cpu).pointee.isEmpty())
+      expectKernelCondition((queues + cpu).pointee.isEmpty())
     }
-    #expect(fanout.finish())
+    expectKernelCondition(fanout.finish())
   }
 }
 
@@ -436,9 +442,9 @@ private final class FanoutHarness: @unchecked Sendable {
   // initiator finished, and the fanout ends idle with empty queues.
   #expect(runTotal == finishedTotal)
   #expect(runTotal == UInt64(3 * rounds * 3))
-  #expect(shared.fanout.isIdle())
+  expectKernelCondition(shared.fanout.isIdle())
   for cpu in 0..<cpuCount {
-    #expect((shared.queues + cpu).pointee.isEmpty())
+    expectKernelCondition((shared.queues + cpu).pointee.isEmpty())
   }
 }
 

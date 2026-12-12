@@ -29,6 +29,10 @@ struct FlatState {
   var draining = false
   var points: UnsafeMutableBufferPointer<FrequencyPoint>?
   var frequencyRequests = 0
+  var frequencyRequestLog: [(cluster: UInt32, hz: UInt64)] = []
+  var cpuClusters: [UInt32] = []
+  var workIntervalMembers: Set<UInt64> = []
+  var workIntervalDemandPpb: UInt32 = 0
   var programWakes = 0
   var publishWakes = 0
   /// Positive owner evidence supplied by direct-comparator test platforms.
@@ -111,8 +115,24 @@ enum FlatPlatform: KernelSchedulerPlatform {
       boost: FrequencyBoostPolicy(
         background: 0, utility: 0, normal: 0, initiated: 0, interactive: 0, deadline: 0)!)
   }
+  static func workIntervalDemandPpb(cluster: UInt32, at now: UInt64) -> UInt32 {
+    guard state.workIntervalDemandPpb != 0, !state.workIntervalMembers.isEmpty,
+      let records = state.records
+    else { return 0 }
+    for thread in state.workIntervalMembers {
+      guard thread >= 1, thread <= UInt64(state.threadLimit) else { continue }
+      let resident = unsafe records.advanced(by: Int(thread)).pointee.resident
+      guard resident >= 0, resident < state.cpuClusters.count,
+        state.cpuClusters[resident] == cluster
+      else { continue }
+      return state.workIntervalDemandPpb
+    }
+    return 0
+  }
+
   static func requestFrequency(cluster: UInt32, hz: UInt64, now: UInt64) -> UInt64? {
     state.frequencyRequests += 1
+    state.frequencyRequestLog.append((cluster: cluster, hz: hz))
     return now
   }
 

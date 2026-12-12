@@ -280,6 +280,7 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
   let aarch64UserPermissionOverlay: Bool
   let aarch64TableAccessFlag: Bool
   let aarch64TaggedMemory: Bool
+  let aarch64DirtyTracking: Bool
   let aarch64ProtectedOverlayIndex: UInt8
   let aarch64Addressing: Aarch64PageTableAddressing
   let x64LA57: Bool
@@ -289,8 +290,10 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
   let x64UserProtectionKeys: Bool
   let x64SupervisorProtectionKeys: Bool
   let x64ProtectedSupervisorKey: UInt8
+  let x64DirtyTracking: Bool
   let rv64Sv57: Bool
   let rv64ExtendedSoftwareBits: Bool
+  let rv64DirtyTracking: Bool
   let rv64Addressing: Rv64PageTableAddressing
 
   private init(
@@ -299,14 +302,16 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
     aarch64KernelPermissionOverlay: Bool = false,
     aarch64UserPermissionOverlay: Bool = false,
     aarch64TableAccessFlag: Bool = false, aarch64TaggedMemory: Bool = false,
+    aarch64DirtyTracking: Bool = false,
     aarch64ProtectedOverlayIndex: UInt8 = 0,
     aarch64Addressing: Aarch64PageTableAddressing = .minimum,
     x64LA57: Bool = false, x64Page1GiB: Bool = false,
     x64Addressing: X64PageTableAddressing = .minimumUnencrypted,
     x64ProtectedMemoryEncryption: X64ProtectedMemoryEncryptionEvidence = .unencrypted,
     x64UserProtectionKeys: Bool = false, x64SupervisorProtectionKeys: Bool = false,
-    x64ProtectedSupervisorKey: UInt8 = 0,
+    x64ProtectedSupervisorKey: UInt8 = 0, x64DirtyTracking: Bool = false,
     rv64Sv57: Bool = false, rv64ExtendedSoftwareBits: Bool = false,
+    rv64DirtyTracking: Bool = false,
     rv64Addressing: Rv64PageTableAddressing = .minimum
   ) {
     self.architecture = architecture
@@ -316,6 +321,7 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
     self.aarch64UserPermissionOverlay = aarch64UserPermissionOverlay
     self.aarch64TableAccessFlag = aarch64TableAccessFlag
     self.aarch64TaggedMemory = aarch64TaggedMemory
+    self.aarch64DirtyTracking = aarch64DirtyTracking
     self.aarch64ProtectedOverlayIndex = aarch64ProtectedOverlayIndex
     self.aarch64Addressing = aarch64Addressing
     self.x64LA57 = x64LA57
@@ -325,8 +331,10 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
     self.x64UserProtectionKeys = x64UserProtectionKeys
     self.x64SupervisorProtectionKeys = x64SupervisorProtectionKeys
     self.x64ProtectedSupervisorKey = x64ProtectedSupervisorKey
+    self.x64DirtyTracking = x64DirtyTracking
     self.rv64Sv57 = rv64Sv57
     self.rv64ExtendedSoftwareBits = rv64ExtendedSoftwareBits
+    self.rv64DirtyTracking = rv64DirtyTracking
     self.rv64Addressing = rv64Addressing
   }
 
@@ -344,6 +352,14 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
   /// FEAT_MTE2 evidence plus exact evidence that MAIR index 4 is programmed
   /// as tagged normal write-back memory in the active translation regime;
   /// without it that memory-type selector is not a Tarwin encoding.
+  /// `dirtyTracking` is exact composition evidence that the memory manager
+  /// uses the direct layout's DBM user dirty-tracking lifecycle; without it
+  /// a set DBM bit is foreign state rather than a harmless stronger marker.
+  /// With it every writable memory-object user leaf outside the device cache
+  /// policy carries DBM; guest RAM and device-policy memory remain outside
+  /// that lifecycle. Under permission indirection DBM is part of the
+  /// architectural permission index instead, so this evidence applies only to
+  /// the direct layout.
   /// `protectedOverlayIndex` is exact composition evidence for the nonzero
   /// kernel-half POIndex whose closed/open write state protects protected
   /// records and page-table memory. Zero is ordinary memory's index, not a
@@ -355,7 +371,8 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
   public static func aarch64(
     lpa2: Bool, permissionIndirection: Bool, hardwareTableAccessFlag: Bool = false,
     kernelPermissionOverlay: Bool = false, userPermissionOverlay: Bool = false,
-    taggedMemory: Bool = false, protectedOverlayIndex: UInt8 = 0,
+    taggedMemory: Bool = false, dirtyTracking: Bool = false,
+    protectedOverlayIndex: UInt8 = 0,
     addressing: Aarch64PageTableAddressing = .minimum
   ) -> Self {
     Self(
@@ -365,6 +382,7 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
       aarch64UserPermissionOverlay: userPermissionOverlay,
       aarch64TableAccessFlag: hardwareTableAccessFlag,
       aarch64TaggedMemory: taggedMemory,
+      aarch64DirtyTracking: dirtyTracking,
       aarch64ProtectedOverlayIndex: protectedOverlayIndex,
       aarch64Addressing: addressing)
   }
@@ -380,6 +398,13 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
   /// the nonzero supervisor key whose closed/open write state protects
   /// protected records and page-table memory. Key zero is ordinary kernel
   /// memory's unrestricted key, never protected ownership evidence.
+  /// `dirtyTracking` is exact composition evidence that the memory manager
+  /// uses bit 11 as its ordinary-user-data dirty-tracking ownership marker;
+  /// without it the bit is foreign state rather than a harmless annotation.
+  /// With it every writable memory-object user leaf outside the device cache
+  /// policy carries the marker; guest RAM and device-policy memory remain
+  /// outside that lifecycle. x64's uncached and device policies share the UC
+  /// encoding, so that one leaf memory type cannot positively separate them.
   /// `protectedMemoryEncryption` is exact composition evidence for the
   /// encryption domain of protected records and page-table memory, exposed by
   /// the protected-memory port's writable alias. It is deliberately scoped to
@@ -392,31 +417,39 @@ public struct ProtectedPageTableFormat: Equatable, Sendable {
     addressing: X64PageTableAddressing = .minimumUnencrypted,
     protectedMemoryEncryption: X64ProtectedMemoryEncryptionEvidence = .unencrypted,
     userProtectionKeys: Bool = false, supervisorProtectionKeys: Bool = false,
-    protectedSupervisorKey: UInt8 = 0
+    protectedSupervisorKey: UInt8 = 0, dirtyTracking: Bool = false
   ) -> Self {
     Self(
       architecture: .x64, x64LA57: la57, x64Page1GiB: page1GiB,
       x64Addressing: addressing, x64ProtectedMemoryEncryption: protectedMemoryEncryption,
       x64UserProtectionKeys: userProtectionKeys,
       x64SupervisorProtectionKeys: supervisorProtectionKeys,
-      x64ProtectedSupervisorKey: protectedSupervisorKey)
+      x64ProtectedSupervisorKey: protectedSupervisorKey,
+      x64DirtyTracking: dirtyTracking)
   }
 
   /// RISC-V first-stage paging. `sv57` is exact evidence that the active SATP
   /// mode is Sv57 rather than Sv48. `extendedSoftwareBits` is machine-wide
   /// Svrsw60t59b evidence; without it PTE bits 60:59 remain nonzero-reserved.
-  /// `addressing` is exact machine-wide evidence for the admitted
-  /// physical-address width; its conservative default is the 32-bit minimum
-  /// rather than the architectural PPN field's full 56-bit span. Svpbmt,
-  /// Svnapot and Zicfiss are mandatory Tarwin rv64 features and are therefore
-  /// part of both profiles rather than optional inputs.
+  /// `dirtyTracking` is exact composition evidence that the memory manager
+  /// uses the low reserved-for-software bit as its ordinary-user-data
+  /// dirty-tracking ownership marker; without it the bit is foreign state
+  /// rather than a harmless annotation. With it every writable memory-object
+  /// user leaf outside the device cache policy carries the marker; guest RAM
+  /// and device-policy memory remain outside that lifecycle. `addressing` is
+  /// exact machine-wide evidence for the admitted physical-address width; its
+  /// conservative default is the 32-bit minimum rather than the architectural
+  /// PPN field's full 56-bit span. Svpbmt, Svnapot and Zicfiss are mandatory
+  /// Tarwin rv64 features and are therefore part of both profiles rather than
+  /// optional inputs.
   public static func rv64(
-    sv57: Bool, extendedSoftwareBits: Bool,
+    sv57: Bool, extendedSoftwareBits: Bool, dirtyTracking: Bool = false,
     addressing: Rv64PageTableAddressing = .minimum
   ) -> Self {
     Self(
       architecture: .rv64, rv64Sv57: sv57,
-      rv64ExtendedSoftwareBits: extendedSoftwareBits, rv64Addressing: addressing)
+      rv64ExtendedSoftwareBits: extendedSoftwareBits,
+      rv64DirtyTracking: dirtyTracking, rv64Addressing: addressing)
   }
 
   static func base(for architecture: CpuArchitecture) -> Self {
@@ -752,14 +785,16 @@ private func decodeAArch64(
     guard userAccess || bit(word, 54) else { return nil }
   }
   // In the direct permission layout DBM is not an independent attribute:
-  // setting it places the leaf in Tarwin's user dirty-tracking lifecycle.
-  // Device memory is outside ordinary dirty-data ownership, and no kernel
+  // setting it places the leaf in Tarwin's user dirty-tracking lifecycle,
+  // which exists only after exact machine composition evidence. Device
+  // memory is outside ordinary dirty-data ownership, and no kernel
   // constructor publishes a dirty-tracked kernel leaf. Writability is not
   // tested here because the writable-clean encoding carries AP[2] exactly so
   // its first write can be observed; the decoder has already accounted that
   // future write authority in `writable`.
   if !format.aarch64PermissionIndirection && bit(word, 51) {
-    guard userAccessible, memoryAttribute != 1 else { return nil }
+    guard format.aarch64DirtyTracking, userAccessible, memoryAttribute != 1
+    else { return nil }
   }
   // Kernel device registers are mapped one final-level page at a time. The
   // kernel device constructor has no block form and no executable form:
@@ -994,13 +1029,15 @@ private func decodeX64(
   }
   // Architecturally ignored software bits are not noise in a protected write.
   // Bits 9:10 and 52:58 have no Tarwin owner. Bit 11 is the memory manager's
-  // sole x64 dirty-tracking ownership mark: ordinary user data only, never an
-  // executable or shadow-stack leaf. Writability itself is not required
+  // sole x64 dirty-tracking ownership mark, admitted only after exact machine
+  // composition evidence: ordinary user data only, never an executable or
+  // shadow-stack leaf. Writability itself is not required
   // because dirty sealing removes W and D together while preserving the
   // ownership mark until writeback ownership is released.
   guard word & 0x600 == 0, word & 0x07F0_0000_0000_0000 == 0 else { return nil }
   if bit(word, 11) {
-    guard user, !executable, !controlFlowWritable else { return nil }
+    guard format.x64DirtyTracking, user, !executable, !controlFlowWritable
+    else { return nil }
   }
   let memoryEncrypted = word & addressing.encryptionMetadataMask != 0
   // With SMEP mandatory (section 5.1) the kernel never executes a
@@ -1119,7 +1156,8 @@ private func decodeRV64(
     guard depth == 0, user, readable, !contiguous else { return nil }
   }
   // Tarwin uses only the low architecturally ignored RSW bit, and only as
-  // dirty-tracking ownership of ordinary user data. Bit 9 has no Tarwin
+  // dirty-tracking ownership of ordinary user data after exact machine
+  // composition evidence establishes that lifecycle. Bit 9 has no Tarwin
   // owner. The marker must never appear on kernel, global, executable,
   // device or shadow-stack memory: those leaves are outside the memory
   // manager's ordinary dirty-data lifecycle, so a marker there is foreign
@@ -1129,7 +1167,8 @@ private func decodeRV64(
   // ownership is released.
   guard !bit(word, 9) else { return nil }
   if bit(word, 8) {
-    guard user, readable, !executable, !bit(word, 5), memoryType != 2
+    guard format.rv64DirtyTracking, user, readable, !executable, !bit(word, 5),
+      memoryType != 2
     else { return nil }
   }
   // D is write evidence, not a free software or lifetime bit. An ordinary
@@ -1343,11 +1382,20 @@ public func pageTableEntryWriteAllowed(
     // boundary as rv64 bit 8: anonymous memory, not guest RAM or an immutable
     // or kernel-owned frame that never entered writeback/copy-out ownership.
     // Without the mark, a writable user leaf is untracked whatever its
-    // backing. The translation format publishes every untracked writable user
-    // leaf in the conservative already-dirty form — anonymous data, guest RAM
-    // and device objects alike — because publication itself is the last
-    // certain write observation, hardware never clears the bit, and the only
-    // re-arming edit is defined for a marked leaf. Dirty sealing clears the
+    // backing. In an untracked composition the translation format publishes
+    // every writable user leaf in the conservative already-dirty form —
+    // anonymous data, guest RAM and device objects alike — because
+    // publication itself is the last certain write observation, hardware
+    // never clears the bit, and the only re-arming edit is defined for a
+    // marked leaf. Once dirty tracking is exact machine composition evidence
+    // the same unmarked form is foreign over anonymous memory: the format
+    // tracks writable memory-object user leaves outside the device cache
+    // policy. Guest RAM is not memory-object writeback/copy-out ownership,
+    // and device-policy memory is deliberately outside dirty tracking; both
+    // keep the conservative untracked lifecycle. Because x64 uncached and
+    // device object policies share the UC encoding, that one memory type
+    // cannot prove which positive rule applies in a single word. Dirty
+    // sealing clears the
     // write bit and the dirty bit together because the W-clear/D-set pair is
     // the shadow-stack encoding, and a protection downgrade constructs its
     // read-only replacement whole rather than carrying dirty evidence across.
@@ -1362,6 +1410,9 @@ public func pageTableEntryWriteAllowed(
         guard role == .anonymous else { return false }
       } else if user, bit(word, 1) {
         guard bit(word, 6) else { return false }
+        if activeFormat.x64DirtyTracking {
+          guard role != .anonymous || leaf.memoryAttribute == 3 else { return false }
+        }
       }
     }
     // In the direct layout an aarch64 leaf with DBM set is in the same
@@ -1370,22 +1421,36 @@ public func pageTableEntryWriteAllowed(
     // hardware or software write. Anonymous memory is the user-reachable
     // ordinary-data role in that lifecycle; guest RAM and immutable or
     // kernel-owned frames never become writeback evidence this way.
-    if architecture == .aarch64 && !activeFormat.aarch64PermissionIndirection
-      && word & (UInt64(1) << 51) != 0
-    {
-      guard role == .anonymous else { return false }
+    if architecture == .aarch64 && !activeFormat.aarch64PermissionIndirection {
+      if word & (UInt64(1) << 51) != 0 {
+        guard role == .anonymous else { return false }
+      } else if activeFormat.aarch64DirtyTracking, user, leaf.writable {
+        // In a tracked direct-layout composition every writable memory-object
+        // user leaf outside the device cache policy carries DBM. An unmarked
+        // writable leaf over ordinary memory-object backing is not a weaker
+        // spelling of the same mapping there; guest RAM is outside
+        // memory-object writeback ownership and device-policy memory is
+        // deliberately untracked.
+        guard role != .anonymous || leaf.memoryAttribute == 1 else { return false }
+      }
     }
     // rv64's dirty-tracking marker is ordinary data ownership, not merely a
     // user/non-executable encoding. A signed or sealed code frame can be
     // mapped read-only for inspection, but it was never writable data whose
     // writeback lifecycle the memory manager may own. Anonymous memory is the
     // user-reachable ordinary-data role in that lifecycle. As on x64, an
-    // unmarked writable user leaf is untracked whatever its backing, and the
-    // translation format publishes every untracked writable user leaf in the
-    // conservative already-dirty form — anonymous data, guest RAM and device
-    // objects alike — because publication itself is the last certain write
-    // observation, hardware never clears D, and the only re-arming edit is
-    // defined for a marked leaf. A writable unmarked user leaf with D clear
+    // unmarked writable user leaf is untracked whatever its backing. In an
+    // untracked composition the translation format publishes every writable
+    // user leaf in the conservative already-dirty form — anonymous data,
+    // guest RAM and device objects alike — because publication itself is the
+    // last certain write observation, hardware never clears D, and the only
+    // re-arming edit is defined for a marked leaf. Once dirty tracking is
+    // exact machine composition evidence the same unmarked form is foreign
+    // over anonymous memory: the format tracks writable memory-object user
+    // leaves outside the device cache policy. Guest RAM is not memory-object
+    // writeback/copy-out ownership, and device-policy memory is deliberately
+    // outside dirty tracking; both keep the conservative untracked lifecycle.
+    // A writable unmarked user leaf with D clear
     // is therefore foreign state in every backing role, not live conservative
     // evidence and not exact clean evidence. The write-without-read
     // shadow-stack encoding is control-flow memory, not ordinary writable
@@ -1395,6 +1460,9 @@ public func pageTableEntryWriteAllowed(
         guard role == .anonymous else { return false }
       } else if user, bit(word, 1), bit(word, 2) {
         guard bit(word, 7) else { return false }
+        if activeFormat.rv64DirtyTracking {
+          guard role != .anonymous || leaf.memoryAttribute == 2 else { return false }
+        }
       }
     }
     // Tarwin's x64 encrypted-memory constructors never encrypt device MMIO:

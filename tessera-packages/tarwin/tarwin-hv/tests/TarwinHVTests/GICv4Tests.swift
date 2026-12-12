@@ -356,6 +356,19 @@ private struct PhysicalITSQueue: GICv4PhysicalCommandQueue {
   #expect(route(caps, assigned: false) == .software)  // VMM-emulated device
   #expect(route(caps, vpe: false) == .software)
   #expect(route(caps, bits: 13) == .software)  // INTID outside the vPE tables
+
+  let widestUsable = VGicItsTranslation(
+    device: 1, event: 3, collection: 0, intid: 0x00ff_ffff, cpu: 1, priority: 0x80)
+  let beyondArchitectural = VGicItsTranslation(
+    device: 1, event: 4, collection: 0, intid: 0x0100_0000, cpu: 1, priority: 0x80)
+  #expect(
+    gicv4Route(
+      capabilities: caps, assignedDevice: true, vpeMapped: true,
+      translation: widestUsable, tableBits: 32) == .direct)
+  #expect(
+    gicv4Route(
+      capabilities: caps, assignedDevice: true, vpeMapped: true,
+      translation: beyondArchitectural, tableBits: 32) == .software)
 }
 
 /// vPE scheduling is on every guest entry and exit: its cost must not depend

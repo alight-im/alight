@@ -769,21 +769,41 @@ private func writePlaceholder(_ full: URL, _ entry: ViewEntry) throws {
 
 /// Creates a new placeholder file at `full`: `size` bytes, none of them
 /// written (sparse), marked with `blob`. The only way Cairn makes one, so
-/// every placeholder satisfies ``isPlaceholder(_:_:)``.
+/// every placeholder satisfies ``isPlaceholder(_:_:)``. The sparse file is
+/// linked into place only after its marker is on it: a crash or failure in
+/// the middle must never leave an unmarked zero-filled file that reads as
+/// user data.
 func writeSparsePlaceholder(_ full: URL, blob: String, size: UInt64, executable: Bool) throws {
-  let descriptor = open(
-    full.path(percentEncoded: false), O_WRONLY | O_CREAT | O_EXCL, 0o666)
+  let name = full.lastPathComponent
+  let temporary = full.deletingLastPathComponent()
+    .appendingPathComponent(".\(name).\(randomSuffix()).cairn-tmp", isDirectory: false)
+  let temporaryPath = temporary.path(percentEncoded: false)
+  let fullPath = full.path(percentEncoded: false)
+  var descriptor = open(temporaryPath, O_WRONLY | O_CREAT | O_EXCL, 0o666)
   guard descriptor >= 0 else {
-    throw ClientError("create \(full.path(percentEncoded: false))", underlying: posixError())
+    throw ClientError("create \(fullPath)", underlying: posixError())
   }
-  defer { close(descriptor) }
+  var linked = false
+  defer {
+    if descriptor >= 0 { close(descriptor) }
+    if !linked { unlink(temporaryPath) }
+  }
   if ftruncate(descriptor, off_t(size)) != 0 {
     throw posixFailure("size", path: full)
   }
   if fchmod(descriptor, mode_t(executable ? 0o755 : 0o644)) != 0 {
     throw posixFailure("set mode of", path: full)
   }
-  try setXattr(full, BackingAttributes.blob, Data(blob.utf8))
+  try setXattr(temporary, BackingAttributes.blob, Data(blob.utf8))
+  close(descriptor)
+  descriptor = -1
+  // A hard-link attach is atomic and fails when the destination exists,
+  // unlike rename, so the placeholder cannot replace work that won the race.
+  if link(temporaryPath, fullPath) != 0 {
+    throw ClientError("create \(fullPath)", underlying: posixError())
+  }
+  linked = true
+  unlink(temporaryPath)
 }
 
 /// `errno` as a `ClientError`.
@@ -1029,6 +1049,7 @@ public actor InodeJournal {
   private var orphans: [UInt64: String] = [:]
   private var next: UInt64
   private var journal: FileHandle?
+  private var journalFile: URL?
   private var lines: Int
 
   /// Replays the journal at `file` (created when missing); `nil` keeps the
@@ -1039,7 +1060,9 @@ public actor InodeJournal {
     next = 2
     lines = 0
     journal = nil
+    journalFile = nil
     guard let file else { return }
+    journalFile = file
     let text: String?
     do {
       text = try String(contentsOf: file, encoding: .utf8)
@@ -1075,25 +1098,18 @@ public actor InodeJournal {
       }
     }
     // A journal mostly made of old changes is written again, compact.
-    if lines > 4 * paths.count + 1000 {
-      var compact = ""
-      for (number, path) in paths where number != 1 {
-        compact += "\(number)\t\(path)\n"
-      }
-      let temporary = siblingURL(file, extension: "inodes-tmp")
-      do {
-        try Data(compact.utf8).write(to: temporary)
-        if posixRename(temporary.path(percentEncoded: false), file.path(percentEncoded: false)) == 0 {
-          lines = paths.count
-        }
-      } catch {
-        noteFailure("compact \(file.path(percentEncoded: false))", error)
-      }
+    if lines > 4 * paths.count + 1000,
+      let compacted = Self.makeCompactedJournal(file: file, paths: paths)
+    {
+      journal = compacted
+      lines = paths.count
     }
-    do {
-      journal = try FileHandle(forWritingTo: file)
-    } catch {
-      journal = nil
+    if journal == nil {
+      do {
+        journal = try FileHandle(forWritingTo: file)
+      } catch {
+        journal = nil
+      }
     }
     if journal == nil {
       do {
@@ -1112,6 +1128,67 @@ public actor InodeJournal {
     }
   }
 
+  /// The live mapping as a complete replacement journal, opened at its end
+  /// and renamed into place. Opening before the rename means appends after
+  /// it go to the compact file rather than to the unlinked journal they
+  /// replace.
+  private static func makeCompactedJournal(file: URL, paths: [UInt64: String]) -> FileHandle? {
+    var compact = ""
+    for (number, path) in paths where number != 1 {
+      compact += "\(number)\t\(path)\n"
+    }
+    let temporary = siblingURL(file, extension: "inodes-tmp")
+    var renamed = false
+    defer {
+      if !renamed {
+        do {
+          try FileManager.default.removeItem(at: temporary)
+        } catch {
+          if FileManager.default.fileExists(atPath: temporary.path(percentEncoded: false)) {
+            noteFailure("remove temporary inode journal", error)
+          }
+        }
+      }
+    }
+    do {
+      try Data(compact.utf8).write(to: temporary)
+      let replacement = try FileHandle(forWritingTo: temporary)
+      do {
+        _ = try replacement.seekToEnd()
+      } catch {
+        try? replacement.close()
+        throw error
+      }
+      guard posixRename(temporary.path(percentEncoded: false), file.path(percentEncoded: false)) == 0
+      else {
+        let failure = errno
+        try? replacement.close()
+        throw ClientError(
+          "replace \(file.path(percentEncoded: false))",
+          underlying: ClientError(String(cString: strerror(failure))))
+      }
+      renamed = true
+      return replacement
+    } catch {
+      noteFailure("compact \(file.path(percentEncoded: false))", error)
+      return nil
+    }
+  }
+
+  /// Replaces a journal mostly made of old changes while the workspace is
+  /// running. Waiting until the next daemon start let builds grow the file
+  /// without bound, and replaying those dead renames dominated restore time.
+  private func compactIfNeeded() {
+    guard let file = journalFile, lines > 4 * paths.count + 1000,
+      let compacted = Self.makeCompactedJournal(file: file, paths: paths)
+    else { return }
+    if let old = journal {
+      try? old.close()
+    }
+    journal = compacted
+    lines = paths.count
+  }
+
   /// `record`: one `number<TAB>path` line appended.
   private func record(_ number: UInt64, _ path: String) {
     guard let journal else { return }
@@ -1121,6 +1198,7 @@ public actor InodeJournal {
     } catch {
       noteFailure("journal inode \(number)", error)
     }
+    compactIfNeeded()
   }
 
   /// `number`: the path's inode, assigning and journaling a new one.

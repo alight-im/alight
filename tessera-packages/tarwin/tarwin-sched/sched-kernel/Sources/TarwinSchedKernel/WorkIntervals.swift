@@ -145,7 +145,7 @@ extension KernelScheduler {
       ledger: &ledger.pointee, owedAt: owedAt,
       energyEvaluation: { cpu, demand in wakeEnergyEvaluation(cpu: cpu, demandPpb: demand) },
       migrateMachineFrame: { thread, from, to in frameMayMove(thread, from, to) })
-    return unsafe finishWakeLocked(outcome, record: record, from: here)
+    return unsafe finishWakeLocked(outcome, now: now, record: record, from: here)
   }
 
   /// Wake a thread with one interval's placement demand and complete the

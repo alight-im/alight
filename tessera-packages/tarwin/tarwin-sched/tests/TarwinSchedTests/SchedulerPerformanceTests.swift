@@ -464,6 +464,29 @@ final class SchedulerPerformanceTests: XCTestCase {
               resident: { ownerResidency[$0] }) ?? 0
           }
         }
+        let frequencyPoints = [
+          FrequencyPoint(hz: 100, capacity: 500_000_000, energy: 1),
+          FrequencyPoint(hz: 200, capacity: 1_000_000_000, energy: 2),
+        ]
+        let boostPolicy = FrequencyBoostPolicy(
+          background: 0, utility: 0, normal: 0, initiated: 0, interactive: 0,
+          deadline: 0)!
+        frequencyPoints.withUnsafeBufferPointer { points in
+          var governor = ClusterFrequencyGovernor()
+          // The single-interval governor fast path pays the same owner-resident
+          // membership cost and then the fixed cluster governor composition;
+          // it never reintroduces the scan form's membership-times-width term.
+          measureOperations {
+            for _ in 0..<128 {
+              _ = coordinator.updateClusterFrequencyGovernor(
+                cluster: 1, now: 150, busyNS: 0, elapsedNS: 1_000,
+                workInterval: interval,
+                resident: { ownerResidency[$0] },
+                points: points, thermalCeilingHz: 200,
+                boostPolicy: boostPolicy, governor: &governor)
+            }
+          }
+        }
         // Eight in-progress intervals of this shape cost eight exact
         // evaluations, never one scan of inactive objects or unrelated
         // clusters. Repeating one interval is the fixed-memory benchmark

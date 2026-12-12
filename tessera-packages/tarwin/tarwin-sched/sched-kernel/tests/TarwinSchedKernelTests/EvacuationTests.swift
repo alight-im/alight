@@ -28,6 +28,9 @@ final class EvacuationTests: XCTestCase {
     FlatPlatform.state = FlatState(
       pending: [Bool](repeating: false, count: processors), records: records,
       threadLimit: population)
+    FlatPlatform.state.cpuClusters = (0..<processors).map {
+      clusterWidth == 0 ? 0 : UInt32($0 / clusterWidth)
+    }
     let clocks = UnsafeMutablePointer<SystemClocks>.allocate(capacity: 1)
     clocks.initialize(to: SystemClocks(frequency: 1_000_000_000, counter: 0)!)
     let memory = UnsafeMutableRawBufferPointer.allocate(
@@ -574,6 +577,127 @@ final class EvacuationTests: XCTestCase {
     for thread in sleepers {
       XCTAssertNotEqual(scheduler.resident(of: thread), cpu)
     }
+  }
+
+  /// Sections 12.4, 12.7 and 12.8: when evacuation migrates a work-interval
+  /// member across a frequency boundary, the destination's frequency input
+  /// changes before the sleeping member ever runs there. The migration only
+  /// arms the ordinary bounded pass; the destination's interrupt then asks
+  /// for the interval's high floor while the member is still asleep.
+  func testCrossClusterEvacuationSuppliesWorkIntervalFrequencyDemandBeforeWake() {
+    let scheduler = filled(
+      threads: 1, cpus: 3, threadsPerCPU: 2, timerSlots: 2, clusterWidth: 1)
+    let low = UInt64(1_000_000_000)
+    let high = UInt64(2_000_000_000)
+    let points = UnsafeMutableBufferPointer<FrequencyPoint>.allocate(capacity: 2)
+    points.initializeElement(
+      at: 0, to: FrequencyPoint(hz: low, capacity: 500_000_000, energy: 1))
+    points.initializeElement(
+      at: 1, to: FrequencyPoint(hz: high, capacity: 1_000_000_000, energy: 2))
+    defer {
+      FlatPlatform.state.points = nil
+      points.deallocate()
+    }
+    FlatPlatform.state.points = points
+
+    XCTAssertTrue(scheduler.setOnline(1, false))
+    XCTAssertTrue(scheduler.setOnline(2, false))
+    XCTAssertEqual(
+      sendToSleep(scheduler, thread: 1, deadline: scheduler.monotonic() + 3_600_000_000_000), 0)
+    XCTAssertTrue(scheduler.setOnline(1, true))
+    XCTAssertTrue(scheduler.setOnline(2, true))
+    FlatPlatform.drain()
+
+    // Driver arrival activates the two domains under test. Then put the
+    // fixture in the state a real machine reaches after both initial passes
+    // have gone quiet; only the migration below may rearm frequency work.
+    XCTAssertTrue(scheduler.reviewFrequency(clusterOf: 0))
+    XCTAssertTrue(scheduler.reviewFrequency(clusterOf: 1))
+    let mask = scheduler.enter()
+    for cpu in 0..<2 {
+      let cluster = scheduler.clusterRecord(of: cpu)
+      unsafe cluster.pointee.lastPassAt = 0
+      unsafe cluster.pointee.nextPassAt = KernelSchedulerCluster.never
+      unsafe cluster.pointee.carrier = -1
+      unsafe cluster.pointee.frequencyDue = false
+    }
+    scheduler.leave(mask)
+    FlatPlatform.drain()
+
+    FlatPlatform.state.workIntervalMembers = [1]
+    FlatPlatform.state.workIntervalDemandPpb = 1_000_000_000
+    FlatPlatform.state.now += 20_000_000
+    FlatPlatform.state.frequencyRequests = 0
+    FlatPlatform.state.frequencyRequestLog.removeAll()
+
+    FlatPlatform.state.cpu = 2
+    let storage = scanStorage(1)
+    defer { storage.deallocate() }
+    let (evacuation, _) = evacuateFully(scheduler, 0, storage: storage)
+    XCTAssertEqual(evacuation.migratedThreads, 1)
+    XCTAssertEqual(evacuation.migratedTimers, 1)
+    XCTAssertEqual(scheduler.resident(of: 1), 1)
+    XCTAssertTrue(FlatPlatform.state.frequencyRequestLog.isEmpty)
+
+    FlatPlatform.drain()
+    XCTAssertTrue(
+      FlatPlatform.state.frequencyRequestLog.contains { $0.cluster == 1 && $0.hz == high })
+  }
+
+  /// The wake migration path supplies the same frequency evidence before the
+  /// destination dispatches the member. With the source offline the wake must
+  /// cross the frequency boundary; without the migration's own evidence the
+  /// quiet destination would dispatch first and discover the input only from
+  /// that switch.
+  func testCrossClusterWakeSuppliesWorkIntervalFrequencyDemandBeforeDispatch() {
+    let scheduler = filled(
+      threads: 1, cpus: 3, threadsPerCPU: 2, timerSlots: 2, clusterWidth: 1)
+    let points = UnsafeMutableBufferPointer<FrequencyPoint>.allocate(capacity: 2)
+    points.initializeElement(
+      at: 0, to: FrequencyPoint(hz: 1_000_000_000, capacity: 500_000_000, energy: 1))
+    points.initializeElement(
+      at: 1, to: FrequencyPoint(hz: 2_000_000_000, capacity: 1_000_000_000, energy: 2))
+    defer {
+      FlatPlatform.state.points = nil
+      points.deallocate()
+    }
+    FlatPlatform.state.points = points
+
+    XCTAssertTrue(scheduler.setOnline(1, false))
+    XCTAssertTrue(scheduler.setOnline(2, false))
+    XCTAssertEqual(
+      sendToSleep(scheduler, thread: 1, deadline: scheduler.monotonic() + 3_600_000_000_000), 0)
+    XCTAssertTrue(scheduler.setOnline(1, true))
+    XCTAssertTrue(scheduler.setOnline(2, true))
+    FlatPlatform.drain()
+
+    XCTAssertTrue(scheduler.reviewFrequency(clusterOf: 0))
+    XCTAssertTrue(scheduler.reviewFrequency(clusterOf: 1))
+    let mask = scheduler.enter()
+    for cpu in 0..<2 {
+      let cluster = scheduler.clusterRecord(of: cpu)
+      unsafe cluster.pointee.lastPassAt = 0
+      unsafe cluster.pointee.nextPassAt = KernelSchedulerCluster.never
+      unsafe cluster.pointee.carrier = -1
+      unsafe cluster.pointee.frequencyDue = false
+    }
+    scheduler.leave(mask)
+    XCTAssertTrue(scheduler.setOnline(0, false))
+    FlatPlatform.drain()
+
+    FlatPlatform.state.workIntervalMembers = [1]
+    FlatPlatform.state.workIntervalDemandPpb = 1_000_000_000
+    FlatPlatform.state.now += 20_000_000
+    FlatPlatform.state.frequencyRequestLog.removeAll()
+
+    FlatPlatform.state.cpu = 2
+    XCTAssertTrue(scheduler.wake(1))
+    XCTAssertEqual(scheduler.resident(of: 1), 1)
+    XCTAssertTrue(FlatPlatform.state.frequencyRequestLog.isEmpty)
+
+    FlatPlatform.drain()
+    XCTAssertTrue(
+      FlatPlatform.state.frequencyRequestLog.contains { $0.cluster == 1 && $0.hz == 2_000_000_000 })
   }
 
   /// A thread that wakes after its migration runs on a surviving processor

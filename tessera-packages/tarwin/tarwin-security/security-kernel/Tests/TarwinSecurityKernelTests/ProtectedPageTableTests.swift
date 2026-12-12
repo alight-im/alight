@@ -385,6 +385,37 @@ final class KernelProtectedPageTableTests: XCTestCase {
     }
   }
 
+  func testConstructionDirtyTrackingEvidenceReachesTheProtocolEntryPoint() throws {
+    let format = ProtectedPageTableFormat.x64(
+      la57: false, page1GiB: false, dirtyTracking: true)
+    let fixture = try XCTUnwrap(Fixture(pageTablePages: 1, pageTableFormat: format))
+    let (port, data) = (fixture.port, fixture.data)
+    let tracked = x64Entry(address: 0x4000_0000, writable: true, user: true)
+      | (UInt64(1) << 11)
+    port.run(cpu: 0) {
+      // The memory manager's no-extra-argument gate uses the immutable boot
+      // composition evidence. With exact dirty-tracking evidence the marked
+      // ordinary user-data lifecycle reaches the protected table; the same
+      // word remains foreign state in a boot whose format omits that owner.
+      XCTAssertEqual(
+        data.writeProtectedPageTableEntry(
+          0, value: tracked, architecture: .x64, depthFromLeaf: 0, space: .user,
+          targetRole: { _, _ in .anonymous }),
+        .written)
+      XCTAssertEqual(data.readPageTableEntry(0), tracked)
+    }
+
+    let baseFixture = try XCTUnwrap(Fixture(pageTablePages: 1))
+    baseFixture.port.run(cpu: 0) {
+      XCTAssertEqual(
+        baseFixture.data.writeProtectedPageTableEntry(
+          0, value: tracked, architecture: .x64, depthFromLeaf: 0, space: .user,
+          targetRole: { _, _ in .anonymous }),
+        .invalid)
+      XCTAssertEqual(baseFixture.data.readPageTableEntry(0), 0)
+    }
+  }
+
   func testANestedProtectedStoreFromTheRoleLookupIsRefusedBusy() throws {
     let fixture = try XCTUnwrap(Fixture(pageTablePages: 1))
     let (port, data) = (fixture.port, fixture.data)

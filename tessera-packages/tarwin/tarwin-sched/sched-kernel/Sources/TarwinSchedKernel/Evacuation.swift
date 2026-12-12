@@ -240,14 +240,16 @@ extension KernelScheduler {
       unsafe coordinator.pointee.setOnline(cpu: cpu, false)
     }
 
+    let migrationNow = monotonic()
     let outcome = unsafe coordinator.pointee.evacuateOfflineCPU(
-      cpu, now: monotonic(), environments: environmentBuffer, ledger: &ledger.pointee,
+      cpu, now: migrationNow, environments: environmentBuffer, ledger: &ledger.pointee,
       threads: storage,
       placement: { thread, _ in Platform.placement(of: thread) },
       energyEvaluation: { cpu, demand in wakeEnergyEvaluation(cpu: cpu, demandPpb: demand) },
       migrateMachineFrame: { thread, from, to in frameMayMove(thread, from, to) },
-      didMigrate: { thread, _, to in
+      didMigrate: { thread, source, to in
         setResident(thread, to)
+        noteMigrationFrequencyEvidence(from: source, to: to, now: migrationNow, from: here)
         notify(to, from: here)
       })
     if case .report(let report) = outcome {

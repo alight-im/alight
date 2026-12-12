@@ -379,16 +379,29 @@ public struct GICv4DirectInjectionCoordinator<Queue: GICv4PhysicalCommandQueue> 
   /// processor-collection SYNC. Publication itself remains the caller's
   /// ordering responsibility because this coordinator never owns table memory.
   public mutating func invalidateRoute(device: UInt32, event: UInt32, vpe: GICv4Vpe) -> Bool {
+    invalidateRoute(device: device, event: event, vpeID: vpe.id)
+  }
+
+  /// The identifier form used by machine route tables, which already own the
+  /// immutable target identity and must not manufacture a live `GICv4Vpe`
+  /// value merely to name it in the synchronizing command.
+  public mutating func invalidateRoute(device: UInt32, event: UInt32, vpeID: UInt16) -> Bool {
     let command = GICv4Command.invalidateInterrupt(device: device, event: event)
-    let batch = synchronizedBatch(command, GICv4Command.sync(vpe: vpe.id))
+    let batch = synchronizedBatch(command, GICv4Command.sync(vpe: vpeID))
     return synchronized(batch)
   }
 
   /// Discard a physical route and synchronize the discard before the caller
   /// releases the interrupt's software bookkeeping.
   public mutating func discardRoute(device: UInt32, event: UInt32, vpe: GICv4Vpe) -> Bool {
+    discardRoute(device: device, event: event, vpeID: vpe.id)
+  }
+
+  /// The identifier form used when the route owner rather than the caller's
+  /// live vCPU object is the authority for the target identity.
+  public mutating func discardRoute(device: UInt32, event: UInt32, vpeID: UInt16) -> Bool {
     let command = GICv4Command.discard(device: device, event: event)
-    let batch = synchronizedBatch(command, GICv4Command.sync(vpe: vpe.id))
+    let batch = synchronizedBatch(command, GICv4Command.sync(vpe: vpeID))
     return synchronized(batch)
   }
 

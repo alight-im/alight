@@ -162,6 +162,16 @@ enum KernelCorePrimitives {
         Broadcast invalidation is used only when it is synchronous completion evidence for every captured target. IPI delivery is merely acceptance of delivery: completion still requires per-CPU acknowledgment. Abandonment is therefore deliberately not success. It withdraws the exact ticket so memory ownership can retry instead of waiting forever behind a removed or nonresponsive CPU, while backing remains unsafe until the repair generation completes.
         """#)
 
+        DocText("Secondary processor entry evidence").docHeading(1).tocID("cpu-entry")
+
+        DocText(#"""
+        KernelCPUEntryBoard is the fixed kernel-memory rendezvous for secondary processor startup. Firmware acceptance that a start operation was issued is not evidence that the processor reached kernel code. The board therefore separates control-plane expectation from arrival evidence: each accepted processor must publish its security evidence first, and only then publish kernel entry. The architecture entry composition must bind each publication to the processor executing it; the board carries the resulting evidence but cannot authenticate the identity by itself. Arrival without a live expectation is terminal corruption evidence rather than a processor the control plane may silently adopt.
+        """#)
+
+        DocText(#"""
+        Arriving processors write their own arrival order. One machine-wide atomic ticket makes completed entries unique and contiguous, while the finite interval between ticket allocation and state publication is treated as uncertainty instead of a partial order. Nested or interrupted publishers observe finite security and entry transition ownership distinctly from completed evidence. Boot's deadline scans read only the compact expected-CPU list and distinguish a processor missing security evidence from one whose security evidence is complete but kernel entry is missing. Signalling, retry and deadline policy remain composition decisions; the board carries only the evidence those decisions consume.
+        """#)
+
         DocText("Static stack analysis").docHeading(1).tocID("stack-analysis")
 
         DocText(#"""
